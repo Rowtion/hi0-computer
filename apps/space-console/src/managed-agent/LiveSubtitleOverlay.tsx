@@ -367,11 +367,11 @@ export function LiveSubtitleOverlay({
     return null;
   }
 
-  // One unified borderless floating cinema subtitle style everywhere: never morph into a dark
-  // box, shrink font size, or jump placement when a browser or desktop window opens/closes.
+  // Unoccluded captions over bare desktop wallpaper stay frameless; occluded captions over open
+  // windows switch to docTheme ink with a localized legibility cushion for >= 3.0:1 contrast.
   const palette = resolveSubtitleDisplayPalette(style, docTheme, {
     wallpaperTone,
-    backdropOccluded: false,
+    backdropOccluded: windowBelow,
   });
 
   const effectivePlacement: 'top' | 'bottom' = style.placement;
@@ -399,6 +399,7 @@ export function LiveSubtitleOverlay({
     <div
       className="hi0-live-subtitles"
       data-placement={effectivePlacement}
+      data-occluded={windowBelow ? 'true' : undefined}
       data-window-below={windowBelow ? 'true' : undefined}
       data-top-banner={topBannerVisible ? 'true' : undefined}
       data-hidden-by-popover={hiddenByTopPopover ? 'true' : undefined}

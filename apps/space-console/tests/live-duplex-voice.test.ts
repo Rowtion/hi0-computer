@@ -1205,7 +1205,7 @@ test('Independent Skydive-style LiveSubtitleOverlay voice styling, Q2 minimal ca
   assert.doesNotMatch(airLightHtml, /-webkit-text-stroke:/);
   assert.match(airLightHtml, /color:rgb\(14 17 24 \/ 0\.96\)/);
 
-  // Open window behind subtitles -> keeps ONE unified borderless floating cinema style (no dark box morph)
+  // Open window behind subtitles -> switches to occluded docTheme palette and activates legibility cushion
   const occludedDarkHtml = renderToStaticMarkup(
     React.createElement(
       I18nProvider,
@@ -1228,16 +1228,17 @@ test('Independent Skydive-style LiveSubtitleOverlay voice styling, Q2 minimal ca
     ),
   );
   assert.doesNotMatch(occludedDarkHtml, /hi0-live-subtitles__scrim/);
-  assert.doesNotMatch(occludedDarkHtml, /data-occluded="true"/);
+  assert.match(occludedDarkHtml, /data-occluded="true"/);
   assert.match(occludedDarkHtml, /data-window-below="true"/);
   assert.match(occludedDarkHtml, /top:10px/);
   assert.match(occludedDarkHtml, /data-placement="top"/);
-  assert.match(occludedDarkHtml, /data-tone="light"/);
-  assert.match(occludedDarkHtml, /color:rgb\(14 17 24 \/ 0\.96\)/);
+  assert.match(occludedDarkHtml, /data-tone="dark"/);
+  assert.match(occludedDarkHtml, /data-scrim="dark"/);
+  assert.match(occludedDarkHtml, /color:rgb\(255 255 255 \/ 0\.98\)/);
   assert.match(occludedDarkHtml, /font-size:24px/);
   assert.doesNotMatch(occludedDarkHtml, /-webkit-text-stroke:/);
 
-  // Open window + Top Workspace Strip -> sits at 56px with layout-only 2-line rolling cap and zero dark box
+  // Open window + Top Workspace Strip -> sits at 56px with 2-line rolling cap and occluded legibility cushion
   const occludedWithBannerHtml = renderToStaticMarkup(
     React.createElement(
       I18nProvider,
@@ -1260,7 +1261,7 @@ test('Independent Skydive-style LiveSubtitleOverlay voice styling, Q2 minimal ca
       }),
     ),
   );
-  assert.doesNotMatch(occludedWithBannerHtml, /data-occluded="true"/);
+  assert.match(occludedWithBannerHtml, /data-occluded="true"/);
   assert.match(occludedWithBannerHtml, /data-window-below="true"/);
   assert.match(occludedWithBannerHtml, /data-top-banner="true"/);
   assert.match(occludedWithBannerHtml, /top:56px/);

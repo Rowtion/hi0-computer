@@ -323,4 +323,182 @@ test('Calibrated localized overlay scrims meet >= 3.0:1 WCAG 2.1 AA large-text c
       `${hex} on light localized scrim (${lightScrimRgba}) over #000000 = ${ratio.toFixed(2)}:1 < 3.0:1`,
     );
   }
+
+  // Occluded auto ink on dark/light localized scrims also meets >= 3.0:1 over opposite-brightness windows
+  assert.ok(
+    contrastRatio('rgb(255 255 255 / 0.98)', darkScrimRgba, '#FFFFFF') >= 3.0,
+    'Occluded dark auto ink on dark scrim over #FFFFFF must meet >= 3.0:1',
+  );
+  assert.ok(
+    contrastRatio('rgb(12 15 22 / 0.98)', lightScrimRgba, '#000000') >= 3.0,
+    'Occluded light auto ink on light scrim over #000000 must meet >= 3.0:1',
+  );
+});
+
+test('LiveSubtitleOverlay emits data-occluded and docTheme palette when occluded, and stays frameless when unoccluded', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const { DEFAULT_LIVE_SUBTITLE_STYLE } = await import(
+    '../src/managed-agent/live-subtitle-style'
+  );
+  const { LiveSubtitleOverlay } = await import('../src/managed-agent/LiveSubtitleOverlay');
+
+  const now = Date.now();
+  const renderOverlay = (opts: {
+    docTheme: 'light' | 'dark';
+    wallpaperTone: 'light' | 'dark';
+    backdropOccluded: boolean;
+    color?: string;
+  }) =>
+    renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        null,
+        React.createElement(LiveSubtitleOverlay, {
+          active: true,
+          style: {
+            ...DEFAULT_LIVE_SUBTITLE_STYLE,
+            visible: true,
+            color: opts.color ?? 'auto',
+          },
+          docTheme: opts.docTheme,
+          wallpaperTone: opts.wallpaperTone,
+          backdropOccluded: opts.backdropOccluded,
+          usePortal: false,
+          userCaption: null,
+          assistantCaption: {
+            speaker: 'assistant',
+            text: 'Checking occluded subtitle legibility over open windows.',
+            final: true,
+            updatedAt: now,
+          },
+        }),
+      ),
+    );
+
+  // Light docTheme window over dark wallpaper -> occluded light palette from docTheme
+  const occludedLightHtml = renderOverlay({
+    docTheme: 'light',
+    wallpaperTone: 'dark',
+    backdropOccluded: true,
+  });
+  assert.match(occludedLightHtml, /data-occluded="true"/);
+  assert.match(occludedLightHtml, /data-window-below="true"/);
+  assert.match(occludedLightHtml, /data-scrim="light"/);
+  assert.match(occludedLightHtml, /data-tone="light"/);
+  assert.match(occludedLightHtml, /color:rgb\(12 15 22 \/ 0\.98\)/);
+
+  // Dark docTheme window over light wallpaper -> occluded dark palette from docTheme
+  const occludedDarkHtml = renderOverlay({
+    docTheme: 'dark',
+    wallpaperTone: 'light',
+    backdropOccluded: true,
+  });
+  assert.match(occludedDarkHtml, /data-occluded="true"/);
+  assert.match(occludedDarkHtml, /data-window-below="true"/);
+  assert.match(occludedDarkHtml, /data-scrim="dark"/);
+  assert.match(occludedDarkHtml, /data-tone="dark"/);
+  assert.match(occludedDarkHtml, /color:rgb\(255 255 255 \/ 0\.98\)/);
+
+  // Occluded custom color keeps exact ink color, data-occluded, data-custom-color, and polarity scrim
+  const occludedCustomBlueHtml = renderOverlay({
+    docTheme: 'light',
+    wallpaperTone: 'dark',
+    backdropOccluded: true,
+    color: '#3888F0',
+  });
+  assert.match(occludedCustomBlueHtml, /data-occluded="true"/);
+  assert.match(occludedCustomBlueHtml, /data-custom-color="true"/);
+  assert.match(occludedCustomBlueHtml, /data-scrim="dark"/);
+  assert.match(occludedCustomBlueHtml, /color:#3888F0/i);
+
+  // Unoccluded over bare desktop wallpaper -> omits data-occluded, keeps wallpaperTone & data-scrim="none"
+  const unoccludedDarkWallpaperHtml = renderOverlay({
+    docTheme: 'light',
+    wallpaperTone: 'dark',
+    backdropOccluded: false,
+  });
+  assert.doesNotMatch(unoccludedDarkWallpaperHtml, /data-occluded=/);
+  assert.doesNotMatch(unoccludedDarkWallpaperHtml, /data-window-below=/);
+  assert.match(unoccludedDarkWallpaperHtml, /data-scrim="none"/);
+  assert.match(unoccludedDarkWallpaperHtml, /data-tone="dark"/);
+  assert.match(unoccludedDarkWallpaperHtml, /color:rgb\(255 255 255 \/ 0\.96\)/);
+});
+
+test('Narrow-viewport CSS overrides companion-open horizontal insets and stacks captions above companion sheet', () => {
+  const consoleRoot = resolve(import.meta.dirname, '..');
+  const overlayCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/live-voice-overlays.css'),
+    'utf8',
+  );
+  const drawerCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/right-companion-drawer.css'),
+    'utf8',
+  );
+
+  // Desktop companion-open insets (> 760px) remain preserved for both sides
+  const desktopRightIdx = overlayCss.indexOf(
+    ".hi0-live-subtitles[data-companion-open='true'][data-companion-side='right']",
+  );
+  const desktopLeftIdx = overlayCss.indexOf(
+    ".hi0-live-subtitles[data-companion-open='true'][data-companion-side='left']",
+  );
+  assert.ok(desktopRightIdx > -1, 'Desktop right companion inset rule must exist');
+  assert.ok(desktopLeftIdx > -1, 'Desktop left companion inset rule must exist');
+  assert.match(
+    overlayCss,
+    /\.hi0-live-subtitles\[data-companion-open='true'\]\[data-companion-side='right'\]\s*\{[^}]*left:\s*84px;[^}]*right:\s*424px;/,
+  );
+  assert.match(
+    overlayCss,
+    /\.hi0-live-subtitles\[data-companion-open='true'\]\[data-companion-side='left'\]\s*\{[^}]*left:\s*424px;[^}]*right:\s*84px;/,
+  );
+
+  // Narrow-viewport media query appears AFTER desktop companion rules and matches 0,3,0 specificity
+  const narrowMediaMatch = overlayCss.match(/@media\s*\(max-width:\s*760px\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(narrowMediaMatch, '@media (max-width: 760px) block must exist');
+  assert.ok(
+    (narrowMediaMatch.index ?? -1) > Math.max(desktopRightIdx, desktopLeftIdx),
+    '@media (max-width: 760px) must appear after desktop companion-open rules',
+  );
+
+  const narrowBody = narrowMediaMatch[1]!;
+  assert.match(
+    narrowBody,
+    /\.hi0-live-subtitles\[data-companion-open='true'\]\[data-companion-side='right'\]/,
+    'Narrow breakpoint must match right companion-open selector specificity (0,3,0)',
+  );
+  assert.match(
+    narrowBody,
+    /\.hi0-live-subtitles\[data-companion-open='true'\]\[data-companion-side='left'\]/,
+    'Narrow breakpoint must match left companion-open selector specificity (0,3,0)',
+  );
+  assert.match(narrowBody, /left:\s*24px;/);
+  assert.match(narrowBody, /right:\s*24px;/);
+
+  // Narrow breakpoint raises companion-open subtitle z-index above .hi0-companion-sheet
+  const drawerZMatch = drawerCss.match(/\.hi0-companion-sheet\s*\{[^}]*z-index:\s*(\d+);/);
+  assert.ok(drawerZMatch, '.hi0-companion-sheet z-index must be declared');
+  const drawerZ = Number(drawerZMatch[1]);
+
+  const narrowZMatch = narrowBody.match(
+    /\.hi0-live-subtitles\[data-companion-open='true'\]\s*\{[^}]*z-index:\s*var\(--z-overlay-subtitles,\s*(\d+)\);/,
+  );
+  assert.ok(
+    narrowZMatch,
+    'Narrow breakpoint must restore .hi0-live-subtitles[data-companion-open=\'true\'] z-index',
+  );
+  assert.ok(
+    Number(narrowZMatch[1]) > drawerZ,
+    `Narrow companion subtitle z-index (${narrowZMatch[1]}) must exceed .hi0-companion-sheet (${drawerZ})`,
+  );
+
+  // Inverse-surface override must not clobber calibrated custom-color scrim contrast
+  assert.match(
+    overlayCss,
+    /\.hi0-live-subtitles\[data-occluded='true'\]\[data-tone='dark'\]:not\(\[data-custom-color='true'\]\)/,
+  );
+  assert.match(
+    overlayCss,
+    /\.hi0-live-subtitles\[data-occluded='true'\]\[data-tone='light'\]:not\(\[data-custom-color='true'\]\)/,
+  );
 });

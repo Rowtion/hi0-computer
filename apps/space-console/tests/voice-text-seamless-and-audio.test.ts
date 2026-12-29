@@ -585,14 +585,16 @@ test('Goal 2: LiveSubtitleOverlay stays unified borderless across light/dark wal
   const browserLight = renderSub({ wallpaperTone: 'light', backdropOccluded: true, topBannerVisible: false });
   const browserWithStripDark = renderSub({ wallpaperTone: 'dark', backdropOccluded: true, topBannerVisible: true });
 
-  // Never morph into a black pill/box when a browser window opens
+  // Unoccluded wallpaper captions stay frameless; occluded window captions emit data-occluded="true"
   assert.doesNotMatch(emptyLight, /data-occluded="true"/);
-  assert.doesNotMatch(browserLight, /data-occluded="true"/);
-  assert.doesNotMatch(browserWithStripDark, /data-occluded="true"/);
+  assert.match(emptyLight, /data-scrim="none"/);
+  assert.match(browserLight, /data-occluded="true"/);
+  assert.match(browserLight, /data-scrim="light"/);
+  assert.match(browserWithStripDark, /data-occluded="true"/);
+  assert.match(browserWithStripDark, /data-scrim="dark"/);
 
-  // Unified font size and identical borderless color/shadow regardless of browser occlusion;
-  // when a browser sits below, layout-only data-window-below="true" tightens top offset (10px)
-  // and caps the viewport to 2 rolling lines without changing borderless visual styling.
+  // Unified font size regardless of browser occlusion; when a browser sits below,
+  // data-window-below="true" tightens top offset (10px) and caps the viewport to 2 rolling lines.
   assert.doesNotMatch(emptyLight, /data-window-below="true"/);
   assert.match(emptyLight, /top:18px/);
   assert.match(browserLight, /data-window-below="true"/);
@@ -615,15 +617,8 @@ test('Goal 2: LiveSubtitleOverlay stays unified borderless across light/dark wal
     /\.hi0-live-subtitles__token\s*\{[^}]*display:\s*inline\s*;/,
     '.hi0-live-subtitles__token must stay display: inline to preserve inter-word spaces',
   );
-  assert.match(browserLight, /color:rgb\(14 17 24 \/ 0\.96\)/);
-  assert.match(browserWithStripDark, /color:rgb\(255 255 255 \/ 0\.96\)/);
-  const extractLineStyle = (html: string) =>
-    html.match(/<p[^>]*class="hi0-live-subtitles__line[^"]*"[^>]*style="([^"]+)"/)?.[1] ?? '';
-  assert.equal(
-    extractLineStyle(emptyLight),
-    extractLineStyle(browserLight),
-    'Opening 2048 must NOT morph borderless subtitle color, textShadow, or fontSize',
-  );
+  assert.match(browserLight, /color:rgb\(12 15 22 \/ 0\.98\)/);
+  assert.match(browserWithStripDark, /color:rgb\(255 255 255 \/ 0\.98\)/);
 });
 
 test('Goal 1 & 4: HostBrowserViewport non-fighting resize arbitration + App/WlandStage Task Desktop wiring invariants', async () => {
