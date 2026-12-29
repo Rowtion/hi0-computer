@@ -5941,6 +5941,208 @@ print(json.dumps({{"loaded": loaded, "has_handler": hasattr(auth_proxy, "AuthPro
             server.server_close()
             echo_srv.close()
 
+    def test_dev_ports_endpoint_coalesces_concurrent_requests_on_threading_server(
+        self,
+    ) -> None:
+        import time
+        import urllib.error
+        import urllib.request
+        from concurrent.futures import ThreadPoolExecutor
+
+        guest_launcher._reset_dev_ports_cache()
+        scan_started = threading.Event()
+        release_scan = threading.Event()
+        scan_calls = 0
+        scan_lock = threading.Lock()
+        expected_ports = [
+            {
+                "port": 5173,
+                "bind": "127.0.0.1",
+                "protocol": "tcp",
+                "pid": 1234,
+                "process": "vite",
+                "cmdline": "vite --port 5173",
+                "suggestedName": "web",
+            }
+        ]
+
+        def slow_discover() -> list[dict]:
+            nonlocal scan_calls
+            with scan_lock:
+                scan_calls += 1
+            scan_started.set()
+            release_scan.wait(timeout=5.0)
+            return [dict(item) for item in expected_ports]
+
+        server = guest_launcher.ThreadingHTTPServer(
+            ("127.0.0.1", 0), guest_launcher.Handler
+        )
+        port = server.server_address[1]
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            with (
+                mock.patch.object(guest_launcher, "_LAUNCHER_TOKEN", "coal-tok"),
+                mock.patch.object(
+                    guest_launcher, "discover_dev_ports", side_effect=slow_discover
+                ),
+            ):
+                headers = {"X-Hi0-Launcher-Token": "coal-tok"}
+
+                def fetch_ports() -> dict:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/dev/ports", headers=headers
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+                        return json.loads(resp.read().decode("utf-8"))
+
+                with ThreadPoolExecutor(max_workers=6) as pool:
+                    futures = [pool.submit(fetch_ports) for _ in range(6)]
+                    self.assertTrue(scan_started.wait(timeout=3.0))
+
+                    # Unauthorized request must still be rejected with 403 while scan is in-flight
+                    unauth_req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/dev/ports"
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(unauth_req, timeout=5)
+                    self.assertEqual(ctx.exception.code, 403)
+                    ctx.exception.close()
+
+                    # Give sibling threads time to queue on the in-flight scan
+                    time.sleep(0.05)
+                    self.assertEqual(scan_calls, 1)
+                    release_scan.set()
+                    results = [fut.result(timeout=5.0) for fut in futures]
+
+                self.assertEqual(scan_calls, 1)
+                for body in results:
+                    self.assertTrue(body["ok"])
+                    self.assertEqual(body["ports"], expected_ports)
+
+                # Mutating a copy returned by _get_cached_dev_ports must not mutate cached state
+                cached_copy = guest_launcher._get_cached_dev_ports()
+                cached_copy[0]["suggestedName"] = "mutated"
+                self.assertEqual(
+                    guest_launcher._get_cached_dev_ports()[0]["suggestedName"], "web"
+                )
+        finally:
+            release_scan.set()
+            guest_launcher._reset_dev_ports_cache()
+            server.shutdown()
+            server.server_close()
+
+    def test_dev_ports_endpoint_ttl_cache_expiry_and_non_cached_errors(self) -> None:
+        import time
+        import urllib.error
+        import urllib.request
+        from concurrent.futures import ThreadPoolExecutor
+
+        guest_launcher._reset_dev_ports_cache()
+        fake_now = [100.0]
+        scan_calls = 0
+        fail_next = [False]
+        error_started = threading.Event()
+        release_error = threading.Event()
+
+        def fake_discover() -> list[dict]:
+            nonlocal scan_calls
+            scan_calls += 1
+            if fail_next[0]:
+                error_started.set()
+                release_error.wait(timeout=5.0)
+                raise RuntimeError("proc scan failed")
+            return [
+                {
+                    "port": 3000 + scan_calls,
+                    "bind": "127.0.0.1",
+                    "protocol": "tcp",
+                    "pid": 100 + scan_calls,
+                    "process": "node",
+                    "cmdline": "node index.js",
+                    "suggestedName": f"app-{scan_calls}",
+                }
+            ]
+
+        server = guest_launcher.ThreadingHTTPServer(
+            ("127.0.0.1", 0), guest_launcher.Handler
+        )
+        port = server.server_address[1]
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            with (
+                mock.patch.object(guest_launcher, "_LAUNCHER_TOKEN", "ttl-tok"),
+                mock.patch.object(
+                    guest_launcher, "discover_dev_ports", side_effect=fake_discover
+                ),
+                mock.patch.object(
+                    guest_launcher.time, "monotonic", side_effect=lambda: fake_now[0]
+                ),
+            ):
+                headers = {"X-Hi0-Launcher-Token": "ttl-tok"}
+
+                def get_ports() -> tuple[int, dict]:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/dev/ports", headers=headers
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=5) as resp:
+                            return resp.status, json.loads(resp.read().decode("utf-8"))
+                    except urllib.error.HTTPError as err:
+                        body = json.loads(err.read().decode("utf-8"))
+                        err.close()
+                        return err.code, body
+
+                # 1. First request scans and populates cache
+                status1, body1 = get_ports()
+                self.assertEqual(status1, 200)
+                self.assertEqual(scan_calls, 1)
+                self.assertEqual(body1["ports"][0]["port"], 3001)
+
+                # 2. Second request inside TTL hits cache without re-scanning
+                fake_now[0] += guest_launcher._DEV_PORTS_CACHE_TTL_SEC * 0.5
+                status2, body2 = get_ports()
+                self.assertEqual(status2, 200)
+                self.assertEqual(scan_calls, 1)
+                self.assertEqual(body2["ports"], body1["ports"])
+
+                # 3. Request after TTL expiry triggers a fresh scan
+                fake_now[0] += guest_launcher._DEV_PORTS_CACHE_TTL_SEC
+                status3, body3 = get_ports()
+                self.assertEqual(status3, 200)
+                self.assertEqual(scan_calls, 2)
+                self.assertEqual(body3["ports"][0]["port"], 3002)
+
+                # 4. After TTL expiry, an error wakes all concurrent waiters with 500 and is not cached
+                fake_now[0] += guest_launcher._DEV_PORTS_CACHE_TTL_SEC + 0.1
+                fail_next[0] = True
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    futures = [pool.submit(get_ports) for _ in range(4)]
+                    self.assertTrue(error_started.wait(timeout=3.0))
+                    time.sleep(0.05)
+                    release_error.set()
+                    err_results = [fut.result(timeout=5.0) for fut in futures]
+
+                self.assertEqual(scan_calls, 3)
+                for status, body in err_results:
+                    self.assertEqual(status, 500)
+                    self.assertFalse(body["ok"])
+                    self.assertIn("proc scan failed", body["error"])
+
+                # 5. Next request immediately retries (error was not cached) and succeeds
+                fail_next[0] = False
+                status5, body5 = get_ports()
+                self.assertEqual(status5, 200)
+                self.assertEqual(scan_calls, 4)
+                self.assertEqual(body5["ports"][0]["port"], 3004)
+        finally:
+            release_error.set()
+            guest_launcher._reset_dev_ports_cache()
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

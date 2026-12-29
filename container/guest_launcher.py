@@ -2559,6 +2559,78 @@ __all__ = [
     "discover_dev_ports",  # noqa: F822
 ]
 
+_DEV_PORTS_CACHE_TTL_SEC = 0.75
+_DEV_PORTS_CACHE_LOCK = threading.Lock()
+_DEV_PORTS_CACHE_COND = threading.Condition(_DEV_PORTS_CACHE_LOCK)
+_DEV_PORTS_CACHE: tuple[float, list[dict]] | None = None
+
+
+class _DevPortsFlight:
+    __slots__ = ("done", "error", "ports")
+
+    def __init__(self) -> None:
+        self.done = False
+        self.ports: list[dict] | None = None
+        self.error: BaseException | None = None
+
+
+_DEV_PORTS_INFLIGHT: _DevPortsFlight | None = None
+
+
+def _copy_dev_ports(entries: list[dict]) -> list[dict]:
+    return [dict(entry) if isinstance(entry, dict) else entry for entry in entries]
+
+
+def _reset_dev_ports_cache() -> None:
+    """Clear the cached guest dev-port list (primarily for tests)."""
+    global _DEV_PORTS_CACHE
+    with _DEV_PORTS_CACHE_COND:
+        _DEV_PORTS_CACHE = None
+
+
+def _get_cached_dev_ports() -> list[dict]:
+    """Coalesce concurrent dev-port scans and cache successful results briefly."""
+    global _DEV_PORTS_CACHE, _DEV_PORTS_INFLIGHT
+    with _DEV_PORTS_CACHE_COND:
+        now = time.monotonic()
+        if (
+            _DEV_PORTS_CACHE is not None
+            and now - _DEV_PORTS_CACHE[0] < _DEV_PORTS_CACHE_TTL_SEC
+        ):
+            return _copy_dev_ports(_DEV_PORTS_CACHE[1])
+        flight = _DEV_PORTS_INFLIGHT
+        if flight is not None:
+            while not flight.done:
+                _DEV_PORTS_CACHE_COND.wait()
+            if flight.error is not None:
+                raise flight.error
+            return _copy_dev_ports(flight.ports or [])
+        flight = _DevPortsFlight()
+        _DEV_PORTS_INFLIGHT = flight
+
+    # Release lock while discover_dev_ports() scans /proc so other endpoints stay responsive.
+    try:
+        discovered = list(_load_hi0_guest_symbol("discover_dev_ports")())
+        snapshot = _copy_dev_ports(discovered)
+    except BaseException as err:
+        with _DEV_PORTS_CACHE_COND:
+            flight.error = err
+            flight.done = True
+            if _DEV_PORTS_INFLIGHT is flight:
+                _DEV_PORTS_INFLIGHT = None
+            _DEV_PORTS_CACHE_COND.notify_all()
+        raise
+
+    completed_at = time.monotonic()
+    with _DEV_PORTS_CACHE_COND:
+        flight.ports = snapshot
+        flight.done = True
+        _DEV_PORTS_CACHE = (completed_at, snapshot)
+        if _DEV_PORTS_INFLIGHT is flight:
+            _DEV_PORTS_INFLIGHT = None
+        _DEV_PORTS_CACHE_COND.notify_all()
+    return _copy_dev_ports(snapshot)
+
 
 class Handler(LiteHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -2614,7 +2686,7 @@ class Handler(LiteHTTPRequestHandler):
                     200,
                     {
                         "ok": True,
-                        "ports": _load_hi0_guest_symbol("discover_dev_ports")(),
+                        "ports": _get_cached_dev_ports(),
                     },
                 )
             except (OSError, ValueError, RuntimeError) as err:

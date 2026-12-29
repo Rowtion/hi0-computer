@@ -1250,3 +1250,259 @@ test('DevPortProxyManager allocates dedicated tunnels for handlePortlessUpgrade 
     await new Promise<void>((r) => tcpServer.close(() => r()));
   }
 });
+
+test('DevPortProxyManager coalesces concurrent discoverPorts and resolvePortForHost bursts after cache expiry', async () => {
+  let fetchCount = 0;
+  const gate: { release: (() => void) | null } = { release: null };
+  const discovered = [
+    {
+      port: 5173,
+      bind: '127.0.0.1',
+      protocol: 'tcp' as const,
+      pid: 101,
+      process: 'vite',
+      cmdline: 'vite --port 5173',
+      suggestedName: 'frontend',
+    },
+  ];
+
+  const proxy = new DevPortProxyManager({
+    getLauncherPort: () => 48081,
+    getHubPort: () => 18789,
+    fetchGuestPorts: async () => {
+      fetchCount += 1;
+      await new Promise<void>((resolve) => {
+        gate.release = resolve;
+      });
+      return discovered;
+    },
+  });
+
+  try {
+    const burst = Promise.all([
+      proxy.discoverPorts(false),
+      proxy.discoverPorts(false),
+      proxy.discoverPorts(true),
+      proxy.resolvePortForHost({ label: '5173', directPort: 5173 }),
+      proxy.resolvePortForHost({ label: 'frontend', directPort: null }),
+      proxy.resolvePortForHost({ label: 'frontend', directPort: null }),
+    ]);
+
+    // Wait a microtask tick so all callers enter discoverPortsWithMeta while fetch is in-flight
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(fetchCount, 1, 'concurrent callers must share one in-flight fetch');
+    gate.release?.();
+
+    const [p1, p2, p3, directPort, aliasPort1, aliasPort2] = await burst;
+    assert.equal(fetchCount, 1);
+    assert.deepEqual(p1, discovered);
+    assert.deepEqual(p2, discovered);
+    assert.deepEqual(p3, discovered);
+    assert.equal(directPort, 5173);
+    assert.equal(aliasPort1, 5173);
+    assert.equal(aliasPort2, 5173);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test('DevPortProxyManager skips redundant fresh retry on miss after fresh fetch and coalesces warm-cache miss retries', async () => {
+  let fetchCount = 0;
+  const gate: { release: (() => void) | null } = { release: null };
+  let currentPorts: Array<{
+    port: number;
+    bind: string;
+    protocol: 'tcp';
+    pid: number | null;
+    process: string;
+    cmdline: string;
+    suggestedName: string;
+  }> = [
+    {
+      port: 3000,
+      bind: '127.0.0.1',
+      protocol: 'tcp',
+      pid: 200,
+      process: 'node',
+      cmdline: 'node server.js',
+      suggestedName: 'api',
+    },
+  ];
+
+  const proxy = new DevPortProxyManager({
+    getLauncherPort: () => 48081,
+    getHubPort: () => 18789,
+    fetchGuestPorts: async () => {
+      fetchCount += 1;
+      await new Promise<void>((resolve) => {
+        gate.release = resolve;
+      });
+      return currentPorts;
+    },
+  });
+
+  try {
+    // 1. Cold/expired cache: K=8 concurrent misses for missing port & alias must trigger only 1 fetch (not 2K)
+    const coldMissBurst = Promise.all([
+      proxy.resolvePortForHost({ label: '9999', directPort: 9999 }),
+      proxy.resolvePortForHost({ label: '9999', directPort: 9999 }),
+      proxy.resolvePortForHost({ label: '9999', directPort: 9999 }),
+      proxy.resolvePortForHost({ label: '9999', directPort: 9999 }),
+      proxy.resolvePortForHost({ label: 'missing-app', directPort: null }),
+      proxy.resolvePortForHost({ label: 'missing-app', directPort: null }),
+      proxy.resolvePortForHost({ label: 'missing-app', directPort: null }),
+      proxy.resolvePortForHost({ label: 'missing-app', directPort: null }),
+    ]);
+
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(fetchCount, 1);
+    gate.release?.();
+    const coldResults = await coldMissBurst;
+    assert.deepEqual(coldResults, [null, null, null, null, null, null, null, null]);
+    assert.equal(
+      fetchCount,
+      1,
+      'expired-cache miss burst must not trigger fallback discoverPorts(true) calls',
+    );
+
+    // 2. Warm cache: a new server starts on port 5173; K=4 concurrent misses coalesce fallback fresh fetch into 1 RPC
+    currentPorts = [
+      ...currentPorts,
+      {
+        port: 5173,
+        bind: '127.0.0.1',
+        protocol: 'tcp',
+        pid: 201,
+        process: 'vite',
+        cmdline: 'vite --port 5173',
+        suggestedName: 'web',
+      },
+    ];
+    gate.release = null;
+    const releaseWarmFetch = () => {
+      gate.release?.();
+    };
+
+    const warmMissBurst = Promise.all([
+      proxy.resolvePortForHost({ label: '5173', directPort: 5173 }),
+      proxy.resolvePortForHost({ label: '5173', directPort: 5173 }),
+      proxy.resolvePortForHost({ label: 'web', directPort: null }),
+      proxy.resolvePortForHost({ label: 'web', directPort: null }),
+    ]);
+
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(fetchCount, 2, 'warm-cache miss burst must coalesce fallback fresh fetch to 1 RPC');
+    releaseWarmFetch();
+    const warmResults = await warmMissBurst;
+    assert.deepEqual(warmResults, [5173, 5173, 5173, 5173]);
+    assert.equal(fetchCount, 2);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test('DevPortProxyManager stamps cachedPorts.at with fetch completion time so slow fetches keep full 2s TTL', async (t) => {
+  let fakeNow = 10_000;
+  t.mock.method(Date, 'now', () => fakeNow);
+
+  let fetchCount = 0;
+  const proxy = new DevPortProxyManager({
+    getLauncherPort: () => 48081,
+    getHubPort: () => 18789,
+    fetchGuestPorts: async () => {
+      fetchCount += 1;
+      // Simulate a slow 1,800ms guest response
+      fakeNow += 1_800;
+      return [
+        {
+          port: 4173,
+          bind: '127.0.0.1',
+          protocol: 'tcp',
+          pid: 300,
+          process: 'vite',
+          cmdline: 'vite preview --port 4173',
+          suggestedName: 'preview',
+        },
+      ];
+    },
+  });
+
+  try {
+    const first = await proxy.discoverPorts(false);
+    assert.equal(first.length, 1);
+    assert.equal(fetchCount, 1);
+
+    // 1,500ms after completion (3,300ms after start) must still hit the 2s post-completion TTL
+    fakeNow += 1_500;
+    const second = await proxy.discoverPorts(false);
+    assert.equal(second.length, 1);
+    assert.equal(fetchCount, 1, 'request within 2s after slow fetch completion must hit cache');
+
+    // 2,000ms after completion must expire and trigger a fresh fetch
+    fakeNow += 500;
+    const third = await proxy.discoverPorts(false);
+    assert.equal(third.length, 1);
+    assert.equal(fetchCount, 2, 'request at or after 2s post-completion TTL must refresh');
+  } finally {
+    await proxy.close();
+  }
+});
+
+test('DevPortProxyManager resets cached and in-flight discovery state when getLauncherPort changes', async () => {
+  let launcherPort: number | null = 48081;
+  let fetchCount = 0;
+  const gate: { releaseFirst: (() => void) | null } = { releaseFirst: null };
+
+  const proxy = new DevPortProxyManager({
+    getLauncherPort: () => launcherPort,
+    getHubPort: () => 18789,
+    fetchGuestPorts: async () => {
+      fetchCount += 1;
+      const seenLauncherPort = launcherPort;
+      if (fetchCount === 1) {
+        await new Promise<void>((resolve) => {
+          gate.releaseFirst = resolve;
+        });
+      }
+      return [
+        {
+          port: seenLauncherPort === 48081 ? 3001 : 3002,
+          bind: '127.0.0.1',
+          protocol: 'tcp',
+          pid: seenLauncherPort ?? 0,
+          process: 'node',
+          cmdline: 'node app.js',
+          suggestedName: seenLauncherPort === 48081 ? 'old-vm' : 'new-vm',
+        },
+      ];
+    },
+  });
+
+  try {
+    // Start an in-flight discovery on launcher port 48081
+    const firstPromise = proxy.discoverPorts(false);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(fetchCount, 1);
+
+    // Simulate VM restart with a new launcher port while the old fetch is still in-flight
+    launcherPort = 49081;
+    const secondPorts = await proxy.discoverPorts(false);
+    assert.equal(fetchCount, 2, 'launcher port change must bypass stale in-flight discovery');
+    assert.equal(secondPorts[0]?.port, 3002);
+
+    // Complete the stale first fetch; it must not overwrite the new VM's cache
+    gate.releaseFirst?.();
+    await firstPromise;
+
+    const cachedAfterRestart = await proxy.discoverPorts(false);
+    assert.equal(fetchCount, 2, 'new VM discovery result must remain cached');
+    assert.equal(
+      cachedAfterRestart[0]?.port,
+      3002,
+      'stale in-flight fetch must not overwrite cache after launcher port change',
+    );
+  } finally {
+    await proxy.close();
+  }
+});
+
