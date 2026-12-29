@@ -705,5 +705,6 @@
   "settings.network.proxyErrorAuth": "Proxy requires authentication (HTTP 407). Check the username and password.",
   "settings.network.proxyErrorTimeout": "Connection timed out. Verify the proxy host, port, and network reachability.",
   "settings.network.proxyErrorUnreachable": "Could not reach the proxy server. Check the hostname, port, and firewall rules.",
-  "settings.network.proxyErrorGeneric": "Proxy connection test failed."
+  "settings.network.proxyErrorGeneric": "Proxy connection test failed.",
+  "settings.actionContextSuffix": ", {{name}}"
 }

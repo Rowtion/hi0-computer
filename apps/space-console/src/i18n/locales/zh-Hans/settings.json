@@ -705,5 +705,6 @@
   "settings.network.proxyErrorAuth": "代理需要身份认证（HTTP 407），请检查用户名和密码。",
   "settings.network.proxyErrorTimeout": "代理连接超时，请检查代理地址、端口和网络连通性。",
   "settings.network.proxyErrorUnreachable": "无法连接到代理服务器，请检查主机名、端口和防火墙规则。",
-  "settings.network.proxyErrorGeneric": "代理连通性测试失败。"
+  "settings.network.proxyErrorGeneric": "代理连通性测试失败。",
+  "settings.actionContextSuffix": "，{{name}}"
 }

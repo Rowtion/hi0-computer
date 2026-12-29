@@ -439,6 +439,7 @@ export interface WrapStreamWithIdleWatchdogOptions {
   signal?: AbortSignal;
   label?: string;
   onTimeout?: (error: LlmFetchTimeoutError) => void;
+  onAbort?: (reason?: unknown) => void;
   onComplete?: () => void;
 }
 
@@ -452,10 +453,20 @@ export function wrapStreamWithIdleWatchdog(
 ): ReadableStream<Uint8Array> {
   const reader = upstreamBody.getReader();
   let completed = false;
+  let aborted = false;
   const markComplete = () => {
     if (completed) return;
     completed = true;
     options.onComplete?.();
+  };
+  const notifyAbort = (reason?: unknown) => {
+    if (aborted) return;
+    aborted = true;
+    try {
+      options.onAbort?.(reason);
+    } catch {
+      // Never allow abort callback errors to mask stream error delivery.
+    }
   };
 
   const watched: BrandedIdleWatchdogStream = new ReadableStream<Uint8Array>({
@@ -464,7 +475,10 @@ export function wrapStreamWithIdleWatchdog(
         const { done, value } = await readWithIdleTimeout(reader, options.idleTimeoutMs, {
           signal: options.signal,
           label: options.label,
-          onTimeout: options.onTimeout,
+          onTimeout: (timeoutErr) => {
+            notifyAbort(timeoutErr);
+            options.onTimeout?.(timeoutErr);
+          },
         });
         if (done) {
           markComplete();
@@ -474,15 +488,17 @@ export function wrapStreamWithIdleWatchdog(
         controller.enqueue(value);
       } catch (err) {
         markComplete();
-        await reader.cancel(err).catch(() => {});
+        notifyAbort(err);
+        void reader.cancel(err).catch(() => {});
         controller.error(err);
       }
     },
     async cancel(reason) {
       markComplete();
+      notifyAbort(reason);
       await reader.cancel(reason).catch(() => {});
     },
-  });
+  }, { highWaterMark: 0 });
   watched[IDLE_WATCHDOG_STREAM_BRAND] = options.idleTimeoutMs;
   return watched;
 }
@@ -563,22 +579,11 @@ export function createResilientFetch(
       }
 
       const attemptController = new AbortController();
+      const attemptSignal = callerSignal
+        ? AbortSignal.any([callerSignal, attemptController.signal])
+        : attemptController.signal;
       let timedOut = false;
-      let callerAborted = false;
       let headerTimer: ReturnType<typeof setTimeout> | undefined;
-
-      const onCallerAbort = () => {
-        callerAborted = true;
-        attemptController.abort(callerSignal?.reason ?? createAbortError());
-      };
-
-      if (callerSignal) {
-        if (callerSignal.aborted) {
-          onCallerAbort();
-        } else {
-          callerSignal.addEventListener('abort', onCallerAbort, { once: true });
-        }
-      }
 
       const timeoutError = new LlmFetchTimeoutError(
         'header',
@@ -601,24 +606,21 @@ export function createResilientFetch(
         headerTimer.unref?.();
       }
 
-      const detachCallerAbort = () => {
-        callerSignal?.removeEventListener('abort', onCallerAbort);
-      };
-
       let settled = false;
       let res: Response;
+      let onAttemptAbort: (() => void) | undefined;
       try {
         const abortPromise = new Promise<never>((_, reject) => {
-          const onAttemptAbort = () => {
+          onAttemptAbort = () => {
             reject(
-              attemptController.signal.reason ??
+              attemptSignal.reason ??
                 (timedOut ? timeoutError : createAbortError()),
             );
           };
-          if (attemptController.signal.aborted) {
+          if (attemptSignal.aborted) {
             onAttemptAbort();
           } else {
-            attemptController.signal.addEventListener('abort', onAttemptAbort, {
+            attemptSignal.addEventListener('abort', onAttemptAbort, {
               once: true,
             });
           }
@@ -628,7 +630,7 @@ export function createResilientFetch(
         const fetchPromise = Promise.resolve().then(() =>
           underlying(input, {
             ...forwardedInit,
-            signal: attemptController.signal,
+            signal: attemptSignal,
           }),
         );
         // Cancel late-resolving response bodies if aborted/timed out before settlement.
@@ -649,10 +651,9 @@ export function createResilientFetch(
           clearTimeout(headerTimer);
           headerTimer = undefined;
         }
-        detachCallerAbort();
 
-        if (callerAborted || callerSignal?.aborted) {
-          throw callerSignal?.reason ?? err;
+        if (callerSignal?.aborted) {
+          throw callerSignal.reason ?? err;
         }
 
         const effectiveErr = timedOut ? timeoutError : err;
@@ -681,11 +682,13 @@ export function createResilientFetch(
           clearTimeout(headerTimer);
           headerTimer = undefined;
         }
+        if (onAttemptAbort) {
+          attemptSignal.removeEventListener('abort', onAttemptAbort);
+        }
       }
 
       // Headers have arrived! Never retry 2xx or non-retryable 4xx (400/401/403/404/422).
       if (isRetryableHttpStatus(res.status) && attempt < maxRetries) {
-        detachCallerAbort();
         const retryAfterMs = parseRetryAfterMs(
           res.headers.get('retry-after'),
           now(),
@@ -715,7 +718,7 @@ export function createResilientFetch(
       }
 
       // Hand response to caller. For any response with a body, attach the
-      // per-chunk idle watchdog and keep caller abort forwarding active until stream ends.
+      // per-chunk idle watchdog and abort the transport on timeout, error, or cancel.
       if (
         res.body &&
         effectiveStreamIdleTimeoutMs > 0 &&
@@ -732,7 +735,11 @@ export function createResilientFetch(
               timeoutMs: effectiveStreamIdleTimeoutMs,
             });
           },
-          onComplete: detachCallerAbort,
+          onAbort: (reason) => {
+            if (!attemptController.signal.aborted) {
+              attemptController.abort(reason);
+            }
+          },
         });
         return new Response(watchedBody, {
           status: res.status,
@@ -741,7 +748,6 @@ export function createResilientFetch(
         });
       }
 
-      detachCallerAbort();
       return res;
     }
 

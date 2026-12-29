@@ -76,6 +76,7 @@ __pycache__/
 !/scripts/build-preview-mac-app.sh
 !/scripts/build-win.ps1
 !/scripts/check-version-parity.mjs
+!/scripts/check-version-parity.test.mjs
 !/scripts/e2e-mac-smoke.sh
 !/scripts/e2e-win-smoke.ps1
 !/scripts/export-runtime-image.sh

@@ -22,6 +22,17 @@
   animation: hi0-suspense-fade-in 140ms ease-out both;
 }
 
+.hi0-suspense-fallback--fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 6000;
+  background: var(--hi0-canvas);
+}
+
+.hi0-suspense-fallback--fullscreen .hi0-suspense-fallback__pill {
+  animation: hi0-suspense-fade-in 140ms ease-out both;
+}
+
 .hi0-suspense-fallback__pill {
   display: inline-flex;
   align-items: center;
@@ -33,7 +44,7 @@
   -webkit-backdrop-filter: var(--hi0-os-surface-blur);
   border: 1px solid var(--hi0-os-surface-border);
   box-shadow: var(--hi0-os-surface-shadow);
-  color: var(--hi0-os-ink-secondary);
+  color: var(--hi0-ink-secondary);
   font-size: 13px;
   line-height: 1.3;
 }
@@ -69,6 +80,7 @@
 @media (prefers-reduced-motion: reduce) {
   .hi0-suspense-fallback--modal,
   .hi0-suspense-fallback--inline,
+  .hi0-suspense-fallback--fullscreen .hi0-suspense-fallback__pill,
   .hi0-suspense-fallback__dot {
     animation: none;
   }
