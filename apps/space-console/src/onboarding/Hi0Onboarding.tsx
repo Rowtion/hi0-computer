@@ -27,7 +27,7 @@ import {
   resolvePlatformLogPath,
   type DoctorReport,
 } from '../settings/diagnostics-helpers';
-import { selectSpaceDir } from '../settings/space-types';
+import { selectSpaceDir, type SpaceSelectResponse } from '../settings/space-types';
 import { Hi0Wordmark } from '../components/Hi0BootLogo';
 import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
 import { SUPPORTED_LOCALES, useI18n, type LocaleId, type MessageKey } from '../i18n';
@@ -70,6 +70,7 @@ import {
 import {
   awaitAgentChangedRefresh,
   computeOnboardingErrorVisibility,
+  ensureOnboardingSpaceInitialized,
   requestBootstrapStart,
   runOnboardingPrewarm,
   shouldClearBootstrapStartError,
@@ -454,6 +455,18 @@ export function Hi0Onboarding({
   const geminiKeyInputRef = useRef<HTMLInputElement | null>(null);
   const silentPrewarmStartedRef = useRef(false);
   const spaceSelectStartedRef = useRef(false);
+  const spaceInitializedRef = useRef(spaceInitialized);
+  const prevSpaceInitializedPropRef = useRef(spaceInitialized);
+  if (spaceInitialized !== prevSpaceInitializedPropRef.current) {
+    prevSpaceInitializedPropRef.current = spaceInitialized;
+    spaceInitializedRef.current = spaceInitialized;
+  } else if (spaceInitialized) {
+    spaceInitializedRef.current = true;
+  }
+  const spaceSelectInFlightRef = useRef<{
+    dir: string;
+    promise: Promise<SpaceSelectResponse>;
+  } | null>(null);
   const [geminiVaultStatus, setGeminiVaultStatus] = useState<{
     configured: boolean;
     maskedKey?: string;
@@ -680,6 +693,76 @@ export function Hi0Onboarding({
   const onSpaceInitializedRef = useRef(onSpaceInitialized);
   onSpaceInitializedRef.current = onSpaceInitialized;
 
+  const applySpaceInitialized = useCallback((resolvedDir: string) => {
+    const alreadyInitialized = spaceInitializedRef.current;
+    spaceInitializedRef.current = true;
+    spaceSelectStartedRef.current = true;
+    setChosenDir(resolvedDir);
+    setDraftDir(resolvedDir);
+    setWsError(null);
+    if (!alreadyInitialized) {
+      onSpaceInitializedRef.current(resolvedDir);
+    }
+  }, []);
+
+  const selectSpaceDirDeduped = useCallback(
+    (dir: string): Promise<SpaceSelectResponse> => {
+      const trimmed = dir.trim();
+      if (spaceSelectInFlightRef.current && spaceSelectInFlightRef.current.dir === trimmed) {
+        return spaceSelectInFlightRef.current.promise;
+      }
+      const promise = selectSpaceDir(trimmed)
+        .then((res) => {
+          if (res.ok) {
+            const resolvedDir = res.spaceDir?.trim() || trimmed;
+            applySpaceInitialized(resolvedDir);
+            return { ...res, ok: true, spaceDir: resolvedDir };
+          }
+          spaceSelectStartedRef.current = false;
+          return { ok: false, error: res.error };
+        })
+        .catch((err: unknown) => {
+          spaceSelectStartedRef.current = false;
+          const msg = err instanceof Error ? err.message.trim() : '';
+          return { ok: false, error: msg || undefined };
+        })
+        .finally(() => {
+          if (spaceSelectInFlightRef.current?.promise === promise) {
+            spaceSelectInFlightRef.current = null;
+          }
+        });
+      spaceSelectInFlightRef.current = { dir: trimmed, promise };
+      return promise;
+    },
+    [applySpaceInitialized],
+  );
+
+  const ensureSpaceInitialized = useCallback(
+    () =>
+      ensureOnboardingSpaceInitialized({
+        reconfigureMode,
+        isSpaceInitialized: () => spaceInitialized || spaceInitializedRef.current,
+        candidateDir: editingDir ? draftDir : chosenDir || defaultSpaceDir || '',
+        fetchFn: hubFetch,
+        selectSpaceDir: selectSpaceDirDeduped,
+        onSpaceSelected: applySpaceInitialized,
+        onClearWsError: () => setWsError(null),
+        onError: (message) => setWsError(message),
+        fallbackError: t('onboarding.os.sError'),
+      }),
+    [
+      applySpaceInitialized,
+      chosenDir,
+      defaultSpaceDir,
+      draftDir,
+      editingDir,
+      reconfigureMode,
+      selectSpaceDirDeduped,
+      spaceInitialized,
+      t,
+    ],
+  );
+
   // On mount in first-boot mode, inspect bootstrap status AND silently prewarm the default
   // visible workspace directory + `POST /api/system/bootstrap/start` in the background while
   // the user pastes their Gemini API Key in Act 0.
@@ -700,14 +783,10 @@ export function Hi0Onboarding({
       resetSpaceSelectStarted: () => {
         spaceSelectStartedRef.current = false;
       },
-      spaceInitialized,
+      spaceInitialized: spaceInitialized || spaceInitializedRef.current,
       targetDir: prewarmTargetDir,
-      selectSpaceDir,
-      onSpaceSelected: (resolvedDir) => {
-        setChosenDir(resolvedDir);
-        setDraftDir(resolvedDir);
-        onSpaceInitializedRef.current(resolvedDir);
-      },
+      selectSpaceDir: selectSpaceDirDeduped,
+      onSpaceSelected: applySpaceInitialized,
       onBootstrap: (snapshot) => {
         setBootstrap(snapshot);
       },
@@ -748,7 +827,7 @@ export function Hi0Onboarding({
     return () => {
       cancelled = true;
     };
-  }, [open, reconfigureMode, spaceInitialized, prewarmTargetDir]);
+  }, [open, reconfigureMode, spaceInitialized, prewarmTargetDir, applySpaceInitialized, selectSpaceDirDeduped]);
 
   // Poll bootstrap status while setup is running, stopping immediately once ready
   useEffect(() => {
@@ -1343,7 +1422,9 @@ export function Hi0Onboarding({
       if (isError) {
         void triggerBootstrapStart({ recordStartError: false });
       }
-      if (!reconfigureMode && !directWakeAllowed) {
+      if (!reconfigureMode && !directWakeAllowed) return;
+      if (!(await ensureSpaceInitialized())) {
+        onCancelVoiceBootstrapPrep?.();
         return;
       }
       if (!reconfigureMode && !isReady && onStartVoiceBootstrap) {
@@ -1359,19 +1440,24 @@ export function Hi0Onboarding({
     },
     [
       directWakeAllowed,
+      ensureSpaceInitialized,
       handleEnterDesktop,
       isError,
       isReady,
       onAgentChanged,
+      onCancelVoiceBootstrapPrep,
       onStartVoiceBootstrap,
       reconfigureMode,
       triggerBootstrapStart,
     ],
   );
 
-  const handleSkipAct0 = useCallback(() => {
-    if (exiting || wakingToAbyss) return;
-    if (!reconfigureMode && !directWakeAllowed) return;
+  const handleSkipAct0 = useCallback(async () => {
+    if (exiting || wakingToAbyss || (!reconfigureMode && !directWakeAllowed)) return;
+    if (!(await ensureSpaceInitialized())) {
+      onCancelVoiceBootstrapPrep?.();
+      return;
+    }
     if (!reconfigureMode && !isReady && onStartVoiceBootstrap) {
       setWakingToAbyss(true);
       onStartVoiceBootstrap({ runtimeReady: false, silent: true, skipLiveVoice: true });
@@ -1380,9 +1466,11 @@ export function Hi0Onboarding({
     handleEnterDesktop();
   }, [
     directWakeAllowed,
+    ensureSpaceInitialized,
     exiting,
     handleEnterDesktop,
     isReady,
+    onCancelVoiceBootstrapPrep,
     onStartVoiceBootstrap,
     reconfigureMode,
     wakingToAbyss,
@@ -1501,18 +1589,10 @@ export function Hi0Onboarding({
           return;
         }
         if (onStartVoiceBootstrap && directWakeAllowed) {
-          if (!spaceInitialized) {
-            const targetDir = (editingDir ? draftDir : chosenDir || defaultSpaceDir || '').trim();
-            if (targetDir) {
-              const selRes = await selectSpaceDir(targetDir).catch(() => ({ ok: false as const }));
-              if (selRes.ok) {
-                const resolvedDir = selRes.spaceDir || targetDir;
-                spaceSelectStartedRef.current = true;
-                setChosenDir(resolvedDir);
-                setDraftDir(resolvedDir);
-                onSpaceInitialized(resolvedDir);
-              }
-            }
+          const spaceReady = await ensureSpaceInitialized();
+          if (!spaceReady) {
+            onCancelVoiceBootstrapPrep?.();
+            return;
           }
           setWakingToAbyss(true);
           onStartVoiceBootstrap({ runtimeReady: isReady, silent });
@@ -1530,23 +1610,18 @@ export function Hi0Onboarding({
       }
     },
     [
-      chosenDir,
-      defaultSpaceDir,
       directWakeAllowed,
-      draftDir,
-      editingDir,
+      ensureSpaceInitialized,
       exiting,
       handleEnterDesktop,
       isReady,
       onAgentChanged,
       onCancelVoiceBootstrapPrep,
       onPrepareVoiceBootstrap,
-      onSpaceInitialized,
       onStartVoiceBootstrap,
       reconfigureMode,
       refreshGeminiVaultStatus,
       savingVoiceKey,
-      spaceInitialized,
       t,
       voiceKeyDraft,
     ],
@@ -1580,6 +1655,8 @@ export function Hi0Onboarding({
         reconfigureMode,
         geminiVoiceAlreadyReady,
         activeProviderConfigured: Boolean(managedProbe?.activeProviderConfigured),
+        spaceInitialized: spaceInitialized || spaceInitializedRef.current,
+        ensureSpaceInitialized,
         onPrepareVoiceBootstrap,
         onCancelVoiceBootstrapPrep,
         onStartSaving: () => {
@@ -1616,6 +1693,7 @@ export function Hi0Onboarding({
     },
     [
       directWakeAllowed,
+      ensureSpaceInitialized,
       exiting,
       geminiVoiceAlreadyReady,
       handleEnterDesktop,
@@ -1629,6 +1707,7 @@ export function Hi0Onboarding({
       reconfigureMode,
       refreshGeminiVaultStatus,
       savingVoiceKey,
+      spaceInitialized,
       t,
       wakingToAbyss,
     ],
@@ -3251,8 +3330,8 @@ export function Hi0Onboarding({
               type="button"
               className="hi0-os-ob__skip-btn"
               data-action="skip-onboarding"
-              disabled={exiting || (showAct0KeyGate && !directWakeAllowed)}
-              onClick={handleSkipAct0}
+              disabled={exiting || startingAction || wakingToAbyss || (showAct0KeyGate && !directWakeAllowed)}
+              onClick={() => void handleSkipAct0()}
             >
               {t('onboarding.os.ctaSkipKey')}
             </ChromeButton>
@@ -3314,7 +3393,11 @@ export function Hi0Onboarding({
                 </ChromeButton>
               </>
             )}
-            {wsError ? <div className="hi0-os-ob__ws-err">{wsError}</div> : null}
+          </div>
+        ) : null}
+        {wsError ? (
+          <div className="hi0-os-ob__ws-err" role="alert">
+            {wsError}
           </div>
         ) : null}
       </footer>

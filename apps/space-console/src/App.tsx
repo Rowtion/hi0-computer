@@ -1109,6 +1109,7 @@ export function App() {
   const [resuming, setResuming] = useState(false);
   const [onboardingDefaultDir, setOnboardingDefaultDir] = useState<string | null>(null);
   const [spaceInitialized, setSpaceInitialized] = useState(false);
+  const spaceInitializedRef = useRef(false);
   const [desktopRevealing, setDesktopRevealing] = useState(false);
   const autoConnectPromptedRef = useRef(false);
 
@@ -1284,6 +1285,7 @@ export function App() {
       if (cancelled || !data?.ok) return;
       if (data.spaceDir) setHubWorkspaceDir(data.spaceDir);
       const initialized = Boolean(data.initialized);
+      spaceInitializedRef.current = initialized;
       setSpaceInitialized(initialized);
       if (!initialized) {
         setOnboardingDefaultDir(data.defaultSpaceDir || data.spaceDir);
@@ -3509,6 +3511,7 @@ export function App() {
 
   const handleStartVoiceBootstrap = useCallback(
     (opts: { runtimeReady: boolean; silent?: boolean; skipLiveVoice?: boolean }) => {
+      if (!spaceInitializedRef.current) return;
       const readyNow = Boolean(opts.runtimeReady || waylandReady);
       setVoiceBootstrapRuntime({ ready: readyNow, percent: readyNow ? 100 : 12 });
       setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
@@ -3532,6 +3535,7 @@ export function App() {
       onboardingWakeExitTimerRef.current = window.setTimeout(
         () => {
           onboardingWakeExitTimerRef.current = null;
+          if (!spaceInitializedRef.current) return;
           setOsOnboardingOpen(false);
           setOnboardingDefaultDir(null);
         },
@@ -5759,6 +5763,7 @@ export function App() {
               initialStep={onboardingStepReq.step}
               stepSeq={onboardingStepReq.seq}
               onSpaceInitialized={(dir) => {
+                spaceInitializedRef.current = true;
                 setSpaceInitialized(true);
                 setOsOnboardingOpen(true);
                 setOnboardingDefaultDir(null);
