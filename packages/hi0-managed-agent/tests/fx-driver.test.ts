@@ -2492,4 +2492,324 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
     );
     assert.equal(turnStarted?.model, 'gemini-2.5-pro');
   });
+
+  it('settles buffered steer and auto promises on setup failure, pre-turn budget cap denial, cancelSession during setup, and normal turn startup', async () => {
+    const baseConfig: ManagedResolvedProviderConfig = {
+      providerId: 'openai',
+      model: 'gpt-5',
+      baseUrl: 'https://api.example.test/v1',
+      apiKey: 'sk-test-buffered-steer',
+      effortMode: 'auto_fast',
+    };
+
+    // 1. Setup failure rejects concurrent buffered `steer` and `auto` inputs instead of hanging
+    {
+      let rejectConfig!: (err: Error) => void;
+      const configGate = new Promise<ManagedResolvedProviderConfig>((_, reject) => {
+        rejectConfig = reject;
+      });
+
+      const driver = new ManagedFxDriver({
+        agentName: 'hi0-buffered-steer-setup-fail',
+        resolveProviderConfig: () => configGate,
+        instructions: () => 'Test buffered steer setup failure.',
+      });
+      cleanups.push(() => driver.close());
+
+      const started = await driver.submitInput('sess_steer_setup_fail', 'Initial prompt');
+      assert.equal(started.action, 'started');
+
+      const steerPromise = driver.submitInput('sess_steer_setup_fail', 'Buffered explicit steer', {
+        mode: 'steer',
+      });
+      const autoPromise = driver.submitInput('sess_steer_setup_fail', 'Buffered auto steer', {
+        mode: 'auto',
+      });
+
+      rejectConfig(new Error('Provider credentials missing'));
+
+      const [steerRes, autoRes, done] = await Promise.all([
+        steerPromise.then(
+          () => ({ ok: true as const }),
+          (err) => ({ ok: false as const, err }),
+        ),
+        autoPromise.then(
+          () => ({ ok: true as const }),
+          (err) => ({ ok: false as const, err }),
+        ),
+        started.completion,
+      ]);
+
+      assert.equal(done.stopReason, 'error');
+      assert.match(done.error ?? '', /Provider credentials missing/);
+      assert.equal(steerRes.ok, false);
+      assert.match(String(steerRes.err), /Provider credentials missing/);
+      assert.equal(autoRes.ok, false);
+      assert.match(String(autoRes.err), /Provider credentials missing/);
+    }
+
+    // 2. Pre-turn budget cap denial rejects concurrent buffered `steer` and `auto` inputs
+    {
+      let resolveConfig!: (cfg: ManagedResolvedProviderConfig) => void;
+      const configGate = new Promise<ManagedResolvedProviderConfig>((resolve) => {
+        resolveConfig = resolve;
+      });
+      let promptCalled = false;
+
+      const driver = new ManagedFxDriver({
+        agentName: 'hi0-buffered-steer-budget-deny',
+        resolveProviderConfig: () => configGate,
+        instructions: () => 'Test buffered steer pre-turn budget cap denial.',
+        getSessionBudgetState: () => ({
+          currentSteps: 1,
+          maxSteps: 1,
+        }),
+        onEvent: (ev) => {
+          if (ev.type === 'question.asked' && ev.request.requestId.startsWith('qreq_budget_')) {
+            driver.answerQuestion('sess_steer_budget_deny', ev.request.requestId, {
+              budget_cap_action: 'stop',
+            });
+          }
+        },
+        createAgent: () =>
+          ({
+            newSessionId: async () => 'wrun_steer_budget_deny',
+            session: () => ({
+              prompt: () => {
+                promptCalled = true;
+                throw new Error('prompt should not be called when budget cap denies turn');
+              },
+              steer: async () => ({ messageId: 'msg_steer' }),
+              cancel: async () => {},
+            }),
+            close: async () => {},
+          }) as unknown as ReturnType<NonNullable<ConstructorParameters<typeof ManagedFxDriver>[0]['createAgent']>>,
+      });
+      cleanups.push(() => driver.close());
+
+      const started = await driver.submitInput('sess_steer_budget_deny', 'Start turn');
+      assert.equal(started.action, 'started');
+
+      const steerPromise = driver.submitInput('sess_steer_budget_deny', 'Steer before budget cap', {
+        mode: 'steer',
+      });
+      const autoPromise = driver.submitInput('sess_steer_budget_deny', 'Auto before budget cap', {
+        mode: 'auto',
+      });
+
+      resolveConfig(baseConfig);
+
+      const [steerRes, autoRes, done] = await Promise.all([
+        steerPromise.then(
+          () => ({ ok: true as const }),
+          (err) => ({ ok: false as const, err }),
+        ),
+        autoPromise.then(
+          () => ({ ok: true as const }),
+          (err) => ({ ok: false as const, err }),
+        ),
+        started.completion,
+      ]);
+
+      assert.equal(promptCalled, false);
+      assert.equal(done.stopReason, 'cancelled');
+      assert.equal(steerRes.ok, false);
+      assert.match(String(steerRes.err), /cancelled/i);
+      assert.equal(autoRes.ok, false);
+      assert.match(String(autoRes.err), /cancelled/i);
+    }
+
+    // 3. cancelSession during setup immediately rejects buffered `steer` and `auto` inputs
+    {
+      let resolveConfig!: (cfg: ManagedResolvedProviderConfig) => void;
+      const configGate = new Promise<ManagedResolvedProviderConfig>((resolve) => {
+        resolveConfig = resolve;
+      });
+
+      const driver = new ManagedFxDriver({
+        agentName: 'hi0-buffered-steer-cancel-setup',
+        resolveProviderConfig: () => configGate,
+        instructions: () => 'Test buffered steer cancel during setup.',
+        createAgent: () =>
+          ({
+            newSessionId: async () => 'wrun_steer_cancel_setup',
+            session: () => ({
+              prompt: () => {
+                const stream = (async function* () {})();
+                return {
+                  [Symbol.asyncIterator]: () => stream[Symbol.asyncIterator](),
+                  result: Promise.resolve({ stopReason: 'cancelled' }),
+                };
+              },
+              steer: async () => ({ messageId: 'msg_steer' }),
+              cancel: async () => {},
+            }),
+            close: async () => {},
+          }) as unknown as ReturnType<NonNullable<ConstructorParameters<typeof ManagedFxDriver>[0]['createAgent']>>,
+      });
+      cleanups.push(() => driver.close());
+
+      const started = await driver.submitInput('sess_steer_cancel_setup', 'Start slow setup');
+      assert.equal(started.action, 'started');
+
+      const steerPromise = driver.submitInput('sess_steer_cancel_setup', 'Steer during setup', {
+        mode: 'steer',
+      });
+      const autoPromise = driver.submitInput('sess_steer_cancel_setup', 'Auto during setup', {
+        mode: 'auto',
+      });
+
+      // Cancel while resolveProviderConfig is still pending; buffered steers must reject immediately
+      const cancelled = await driver.cancelSession('sess_steer_cancel_setup');
+      assert.equal(cancelled, true);
+
+      const [steerRes, autoRes] = await Promise.all([
+        steerPromise.then(
+          () => ({ ok: true as const }),
+          (err) => ({ ok: false as const, err }),
+        ),
+        autoPromise.then(
+          () => ({ ok: true as const }),
+          (err) => ({ ok: false as const, err }),
+        ),
+      ]);
+
+      assert.equal(steerRes.ok, false);
+      assert.match(String(steerRes.err), /cancelled/i);
+      assert.equal(autoRes.ok, false);
+      assert.match(String(autoRes.err), /cancelled/i);
+
+      // Unblock setup so the turn finishes cleanly
+      resolveConfig(baseConfig);
+      const done = await started.completion;
+      assert.equal(done.stopReason, 'cancelled');
+    }
+
+    // 4. Normal turn startup still flushes buffered `steer` and `auto` inputs to fxSession.steer
+    {
+      let resolveConfig!: (cfg: ManagedResolvedProviderConfig) => void;
+      const configGate = new Promise<ManagedResolvedProviderConfig>((resolve) => {
+        resolveConfig = resolve;
+      });
+      const deliveredSteers: Array<{ text: string; messageId?: string }> = [];
+
+      const driver = new ManagedFxDriver({
+        agentName: 'hi0-buffered-steer-normal',
+        resolveProviderConfig: () => configGate,
+        instructions: () => 'Test buffered steer normal startup.',
+        createAgent: () =>
+          ({
+            newSessionId: async () => 'wrun_steer_normal',
+            session: () => ({
+              prompt: () => {
+                const stream = (async function* () {
+                  yield { type: 'text_delta', delta: 'Completed with buffered steers' };
+                })();
+                return {
+                  [Symbol.asyncIterator]: () => stream[Symbol.asyncIterator](),
+                  result: Promise.resolve({ stopReason: 'end_turn' }),
+                };
+              },
+              steer: async (text: unknown, opts?: { messageId?: string }) => {
+                const messageId = opts?.messageId ?? `msg_steered_${deliveredSteers.length + 1}`;
+                deliveredSteers.push({ text: String(text), messageId });
+                return { messageId };
+              },
+              cancel: async () => {},
+            }),
+            close: async () => {},
+          }) as unknown as ReturnType<NonNullable<ConstructorParameters<typeof ManagedFxDriver>[0]['createAgent']>>,
+      });
+      cleanups.push(() => driver.close());
+
+      const started = await driver.submitInput('sess_steer_normal', 'Start normal turn');
+      assert.equal(started.action, 'started');
+
+      const steerPromise = driver.submitInput('sess_steer_normal', 'First buffered steer', {
+        mode: 'steer',
+        messageId: 'msg_buf_1',
+      });
+      const autoPromise = driver.submitInput('sess_steer_normal', 'Second buffered auto', {
+        mode: 'auto',
+        messageId: 'msg_buf_2',
+      });
+
+      resolveConfig(baseConfig);
+
+      const [steerRes, autoRes, done] = await Promise.all([
+        steerPromise,
+        autoPromise,
+        started.completion,
+      ]);
+
+      assert.equal(steerRes.action, 'steered');
+      assert.equal(steerRes.messageId, 'msg_buf_1');
+      assert.equal(autoRes.action, 'steered');
+      assert.equal(autoRes.messageId, 'msg_buf_2');
+      assert.deepEqual(deliveredSteers, [
+        { text: 'First buffered steer', messageId: 'msg_buf_1' },
+        { text: 'Second buffered auto', messageId: 'msg_buf_2' },
+      ]);
+      assert.equal(done.stopReason, 'end_turn');
+      assert.equal(done.text, 'Completed with buffered steers');
+    }
+
+    // 5. Synchronous throw in fxSession.prompt before drainBufferedSteers rejects remaining buffered steers
+    {
+      let resolveConfig!: (cfg: ManagedResolvedProviderConfig) => void;
+      const configGate = new Promise<ManagedResolvedProviderConfig>((resolve) => {
+        resolveConfig = resolve;
+      });
+
+      const driver = new ManagedFxDriver({
+        agentName: 'hi0-buffered-steer-prompt-throw',
+        resolveProviderConfig: () => configGate,
+        instructions: () => 'Test buffered steer prompt throw.',
+        createAgent: () =>
+          ({
+            newSessionId: async () => 'wrun_steer_prompt_throw',
+            session: () => ({
+              prompt: () => {
+                throw new Error('Prompt startup failed before drain');
+              },
+              steer: async () => ({ messageId: 'msg_steer' }),
+              cancel: async () => {},
+            }),
+            close: async () => {},
+          }) as unknown as ReturnType<NonNullable<ConstructorParameters<typeof ManagedFxDriver>[0]['createAgent']>>,
+      });
+      cleanups.push(() => driver.close());
+
+      const started = await driver.submitInput('sess_steer_prompt_throw', 'Start turn');
+      assert.equal(started.action, 'started');
+
+      const steerPromise = driver.submitInput('sess_steer_prompt_throw', 'Steer before prompt throw', {
+        mode: 'steer',
+      });
+      const autoPromise = driver.submitInput('sess_steer_prompt_throw', 'Auto before prompt throw', {
+        mode: 'auto',
+      });
+
+      resolveConfig(baseConfig);
+
+      const [steerRes, autoRes, done] = await Promise.all([
+        steerPromise.then(
+          () => ({ ok: true as const }),
+          (err) => ({ ok: false as const, err }),
+        ),
+        autoPromise.then(
+          () => ({ ok: true as const }),
+          (err) => ({ ok: false as const, err }),
+        ),
+        started.completion,
+      ]);
+
+      assert.equal(done.stopReason, 'error');
+      assert.match(done.error ?? '', /Prompt startup failed before drain/);
+      assert.equal(steerRes.ok, false);
+      assert.match(String(steerRes.err), /Prompt startup failed before drain/);
+      assert.equal(autoRes.ok, false);
+      assert.match(String(autoRes.err), /Prompt startup failed before drain/);
+    }
+  });
 });
