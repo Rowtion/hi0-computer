@@ -1504,6 +1504,13 @@ export class HostBrowserManager {
     };
   }
 
+  getActiveTabUrl(): string | null {
+    if (!this.isRunning() || !this.activeTabId) return null;
+    const tab = this.tabs.get(this.activeTabId);
+    const url = typeof tab?.url === 'string' ? tab.url.trim() : '';
+    return url || null;
+  }
+
   private snapshotTabs(): HostBrowserTabItem[] {
     const out: HostBrowserTabItem[] = [];
     for (const tab of this.tabs.values()) {

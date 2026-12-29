@@ -3235,7 +3235,34 @@ export async function createHubServer(options: HubServerOptions = {}) {
     getShadow: () => shadow,
     hasLiveHostBrowserTab: () => {
       if (!hostBrowserInstance?.isRunning()) return false;
-      return hostBrowserInstance.getStatus().tabCount > 0;
+      const status = hostBrowserInstance.getStatus();
+      if (status.tabCount <= 0) return false;
+      if (typeof hostBrowserInstance.getActiveTabUrl === 'function') {
+        const activeUrl = hostBrowserInstance.getActiveTabUrl();
+        if (typeof activeUrl !== 'string') return false;
+        const trimmed = activeUrl.trim();
+        if (!trimmed) return false;
+        try {
+          const parsed = new URL(trimmed);
+          if (
+            (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+            parsed.hostname.length === 0
+          ) {
+            return false;
+          }
+          const newTabUrl = workspacePreview.getNewTabUrl();
+          if (newTabUrl) {
+            const parsedNewTab = new URL(newTabUrl);
+            if (parsed.origin === parsedNewTab.origin && parsed.pathname === parsedNewTab.pathname) {
+              return false;
+            }
+          }
+          return true;
+        } catch {
+          return false;
+        }
+      }
+      return true;
     },
     getUiLanguage: () => systemPreferences.language,
     tryLaunchHostBrowser: (app, args) =>
