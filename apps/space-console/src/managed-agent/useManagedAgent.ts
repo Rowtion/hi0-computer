@@ -63,14 +63,9 @@ import {
 } from "./managed-agent-sse";
 
 export {
-  applyManagedEventToSnapshot,
-  createManagedSseEventBatcher,
-  formatSessionTitlePreview,
   isManagedProviderConfigured,
   listConnectedManagedProviders,
-  parseManagedSseChunk,
   type ConnectedManagedProviderCard,
-  type ManagedAgentSnapshot,
 };
 
 interface ManagedAgentShellSnapshot {

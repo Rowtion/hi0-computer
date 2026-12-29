@@ -268,11 +268,11 @@ test('IntelligentUiRenderer renders keyboard-focusable semantic links for table 
 
 test('SpiritOrbDock exposes keyboard-accessible edge-anchor picker and resolves all 6 magnetic anchors', async () => {
   const { setLocale } = await import('../src/i18n');
+  const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
   const {
     SPIRIT_ORB_MAGNETIC_ANCHORS,
-    SpiritOrbDock,
     resolveRailForMagneticAnchor,
-  } = await import('../src/managed-agent/SpiritOrbDock');
+  } = await import('../src/managed-agent/spirit-orb-geometry');
 
   await setLocale('en', { persist: false, syncStorage: false });
 

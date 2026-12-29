@@ -252,7 +252,7 @@ test('December 2026 frontier presets, capability inference, latency tone, and re
 });
 
 test('parseManagedSseChunk parses incremental SSE frames, ignores : ping heartbeats, and buffers partial chunks', async () => {
-  const { parseManagedSseChunk } = await import('../src/managed-agent/useManagedAgent');
+  const { parseManagedSseChunk } = await import('../src/managed-agent/managed-agent-sse');
 
   const part1 =
     ': ping\n\n' +
@@ -271,8 +271,8 @@ test('parseManagedSseChunk parses incremental SSE frames, ignores : ping heartbe
 });
 
 test('applyManagedEventToSnapshot handles full turn lifecycle, tool traces, question pause/resume, steer, and cancellation', async () => {
+  const { applyManagedEventToSnapshot } = await import('../src/managed-agent/managed-agent-reducer');
   const {
-    applyManagedEventToSnapshot,
     getManagedAgentSnapshot,
     isManagedProviderConfigured,
     listConnectedManagedProviders,
@@ -1269,8 +1269,8 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
 });
 
 test('applyManagedEventToSnapshot reconciles local_user_* optimistic messages and @hi0/protocol { tool } payloads', async () => {
+  const { applyManagedEventToSnapshot } = await import('../src/managed-agent/managed-agent-reducer');
   const {
-    applyManagedEventToSnapshot,
     getManagedAgentSnapshot,
     resetManagedAgentStoreForTest,
   } = await import('../src/managed-agent/useManagedAgent');
@@ -1355,8 +1355,8 @@ test('applyManagedEventToSnapshot reconciles local_user_* optimistic messages an
 });
 
 test('formatSessionTitlePreview appends ellipsis cleanly and sendManagedPrompt avoids chopped 60-char titles', async () => {
+  const { formatSessionTitlePreview } = await import('../src/managed-agent/managed-agent-sse');
   const {
-    formatSessionTitlePreview,
     resetManagedAgentStoreForTest,
     sendManagedPrompt,
   } = await import('../src/managed-agent/useManagedAgent');
@@ -1562,13 +1562,13 @@ test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D
   const { ZeroSpiritOrb, resolveZeroOrbState } = await import(
     '../src/managed-agent/ZeroSpiritOrb'
   );
+  const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
   const {
     ORB_RADIUS_PX,
     ORB_TOP_ISLAND_EXCLUSION_HALF_PX,
-    SpiritOrbDock,
     resolveSafeRailPoint,
     snapPointToSafeEdgeRail,
-  } = await import('../src/managed-agent/SpiritOrbDock');
+  } = await import('../src/managed-agent/spirit-orb-geometry');
   const {
     countNeedsYouDecisions,
     isTrustedPhysicalEvent,
@@ -1779,8 +1779,8 @@ test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D
 
 test('Duplex sidecar ask + turn.heartbeat SSE reducer & store preserve active worker turn without interruption', async () => {
   const { setMcpViewerTokenForTest } = await import('../src/lib/hub-auth.js');
+  const { applyManagedEventToSnapshot } = await import('../src/managed-agent/managed-agent-reducer.js');
   const {
-    applyManagedEventToSnapshot,
     askManagedSession,
     dismissManagedSidecar,
     getManagedAgentSnapshot,
@@ -1933,15 +1933,15 @@ test('Shell convergence: retires legacy AgentActivityDrawer, surfaces NeedsYouTr
   const { ZeroSpiritOrb, resolveZeroOrbState } = await import(
     '../src/managed-agent/ZeroSpiritOrb'
   );
+  const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
   const {
     ORB_TOP_ISLAND_EXCLUSION_HALF_PX,
     SPIRIT_ORB_MAGNETIC_ANCHORS,
-    SpiritOrbDock,
     anchorToRailPosition,
     resolveMagneticAnchorPoints,
     resolveSafeRailPoint,
     snapPointToMagneticAnchor,
-  } = await import('../src/managed-agent/SpiritOrbDock');
+  } = await import('../src/managed-agent/spirit-orb-geometry');
 
   // 1. NeedsYouTray surfaces explicit human takeover interventions cleanly
   const interventionHtml = renderToStaticMarkup(
@@ -2129,9 +2129,9 @@ test('SpiritOrbDock guards against accidental voice click-through and background
     ORB_COLLAPSE_VOICE_GUARD_MS,
     shouldObserveRemoteTurnInWindow,
     shouldOrbClickToggleVoice,
-  } = await import('../src/managed-agent/SpiritOrbDock.js');
+  } = await import('../src/managed-agent/spirit-orb-geometry.js');
+  const { applyManagedEventToSnapshot } = await import('../src/managed-agent/managed-agent-reducer.js');
   const {
-    applyManagedEventToSnapshot,
     fetchManagedSessionDetail,
     getManagedAgentSnapshot,
     resetManagedAgentStoreForTest,
@@ -2453,7 +2453,7 @@ test('Live Voice activation chime synthesizer and full-viewport ambient wake ove
     formatCompactElapsedClock,
     formatManagedActivityLabel,
     shouldCollapsePastedTextToChip,
-  } = await import('../src/managed-agent/SpiritOrbDock.js');
+  } = await import('../src/managed-agent/spirit-orb-geometry.js');
   const mockT = (key: string) => key;
   assert.equal(formatManagedActivityLabel('quick_web_search', mockT), 'managed.activity.searching');
   assert.equal(
@@ -2992,8 +2992,8 @@ test('Hi0BrowserWindow and SpiritOrbDock obey React Rules of Hooks with zero hoo
 });
 
 test('useManagedAgent accumulates usage and estimated cost on turn.completed and turn.failed, and ManagedSessionDetailView displays estimates, unavailable notice, and budget caps', async () => {
+  const { applyManagedEventToSnapshot } = await import('../src/managed-agent/managed-agent-reducer');
   const {
-    applyManagedEventToSnapshot,
     getManagedAgentSnapshot,
     resetManagedAgentStoreForTest,
   } = await import('../src/managed-agent/useManagedAgent');
@@ -3993,9 +3993,8 @@ test('Public Gemini keys disable Auto in OnboardingModelSystemStep and filter un
 });
 
 test('SpiritOrbDock decouples resting-orb text-default routing from explicit Live Voice controls and renders voice errors across all dock stages', async () => {
-  const { SpiritOrbDock, resolveOrbPrimaryAction } = await import(
-    '../src/managed-agent/SpiritOrbDock'
-  );
+  const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
+  const { resolveOrbPrimaryAction } = await import('../src/managed-agent/spirit-orb-geometry');
 
   assert.equal(
     resolveOrbPrimaryAction({

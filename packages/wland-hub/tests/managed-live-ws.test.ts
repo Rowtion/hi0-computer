@@ -24,17 +24,19 @@ import {
   resolveReflexAppId,
 } from '../src/managed-live-reflex.js';
 import {
-  attachManagedLiveWebSocketUpgrade,
   canonicalizeReflexKey,
-  createManagedLiveWebSocketController,
-  downscaleJpegForLiveVision,
-  isAllowedLiveWebSocketOrigin,
   isExplicitWindowCloseIntent,
   isExplicitWorkerStopIntent,
   matchInstantCasualPlayReflex,
   matchInstantInteractiveControlReflex,
   parseInstantDirectionalKeys,
   type InstantInteractiveControlMatch,
+} from '../src/live/live-action-arbiter.js';
+import { downscaleJpegForLiveVision } from '../src/live/live-vision-streamer.js';
+import {
+  attachManagedLiveWebSocketUpgrade,
+  createManagedLiveWebSocketController,
+  isAllowedLiveWebSocketOrigin,
 } from '../src/managed-live-ws.js';
 import { createDurableManagedAgentBackend } from '../src/managed-agent-durable-backend.js';
 import { createHubServer } from '../src/server.js';

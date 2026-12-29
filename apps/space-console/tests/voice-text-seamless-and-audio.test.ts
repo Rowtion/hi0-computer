@@ -281,8 +281,8 @@ test('live-pcm-player worklet sustains 40ms-140ms randomized WebSocket jitter wi
 });
 
 test('Goal 5: partial SSE live voice turns hydrate full history without loss and merge chronologically without clobbering', async () => {
+  const { applyManagedEventToSnapshot } = await import('../src/managed-agent/managed-agent-reducer');
   const {
-    applyManagedEventToSnapshot,
     ensureManagedSessionHydrated,
     getManagedAgentSnapshot,
     mergeServerSessionDetail,

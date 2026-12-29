@@ -505,7 +505,7 @@ test('static i18n bypass guardrails: zero inline getLocale()/startsWith(zh) bran
 test('voice error codes, deliverable fallback titles, onboarding/picker/orb labels, and formatNumber localize cleanly across en and zh-Hans', async () => {
   const originalLocale = getLocale();
   try {
-    const { resolveLiveVoiceErrorMessage } = await import('../src/managed-agent/useLiveDuplexVoice');
+    const { resolveLiveVoiceErrorMessage } = await import('../src/managed-agent/live-voice-helpers');
     for (const code of ['mic_unavailable', 'mic_permission_denied', 'audiocontext_failed']) {
       const zhMsg = resolveLiveVoiceErrorMessage(code, undefined, 'zh-Hans');
       const enMsg = resolveLiveVoiceErrorMessage(code, undefined, 'en');

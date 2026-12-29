@@ -457,7 +457,7 @@ test('WSL2 readiness gating wiring holds across Hi0Onboarding, App, and SpiritOr
 });
 
 test('Spirit Orb mouse/trackpad clicks activate voice during abyss without enabling drag gestures', async () => {
-  const { shouldOrbClickToggleVoice } = await import('../src/managed-agent/SpiritOrbDock.js');
+  const { shouldOrbClickToggleVoice } = await import('../src/managed-agent/spirit-orb-geometry.js');
   const dockSrc = readFileSync(resolve(SRC, 'managed-agent/SpiritOrbDock.tsx'), 'utf8');
 
   // Mouse/trackpad click (`detail > 0`) during abyss (`allowPointerClick: true`) toggles/retries Live Voice

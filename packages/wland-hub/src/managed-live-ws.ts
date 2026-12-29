@@ -32,35 +32,17 @@ import {
   type ManagedLiveRequestAuth,
 } from './live/live-ws-gateway.js';
 import {
-  canonicalizeReflexKey,
-  isExplicitWindowCloseIntent,
-  isExplicitWorkerStopIntent,
-  matchInstantCasualPlayReflex,
-  matchInstantInteractiveControlReflex,
-  parseInstantDirectionalKeys,
-  type InstantInteractiveControlMatch,
-} from './live/live-action-arbiter.js';
-import {
   runLiveClientSession,
   type ManagedLiveWebSocketDeps,
 } from './live/live-session-controller.js';
 import { buildLiveStageExtras } from './live/live-session-helpers.js';
-import { downscaleJpegForLiveVision } from './live/live-vision-streamer.js';
 
 export {
   MANAGED_LIVE_WS_PATH,
   isLoopbackRemoteAddress,
   isAllowedLiveWebSocketOrigin,
-  canonicalizeReflexKey,
-  parseInstantDirectionalKeys,
-  matchInstantCasualPlayReflex,
-  matchInstantInteractiveControlReflex,
-  isExplicitWindowCloseIntent,
-  isExplicitWorkerStopIntent,
-  downscaleJpegForLiveVision,
   type ManagedLiveRequestAuth,
   type ManagedLiveWebSocketDeps,
-  type InstantInteractiveControlMatch,
 };
 
 interface LivePrewarmRequestOptions {
