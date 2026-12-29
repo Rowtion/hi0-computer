@@ -3796,11 +3796,12 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.equal(restCalls[1]?.path, '/v1beta/interactions/int_live_webrtc_1:webrtc');
     assert.match(String(restCalls[1]?.body.offer_sdp ?? ''), /browser-offer/);
 
-    // Browser notifies DataChannel open -> Hub emits live.ready with transport='webrtc'
+    // Browser notifies DataChannel open with negotiated SCTP maxMessageSize -> Hub emits live.ready with transport='webrtc'
     webrtcWs.send(
       JSON.stringify({
         type: 'webrtc.connected',
         interactionId: 'int_live_webrtc_1',
+        maxMessageSize: 65_536,
       }),
     );
     await waitForCondition(
@@ -3811,6 +3812,38 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     const readyMsg = webrtcMsgs.find((m) => m.type === 'live.ready')!;
     assert.equal(readyMsg.transport, 'webrtc');
     assert.equal(readyMsg.model, 'gemini-live-1');
+
+    // Routine interaction.requires_reconnection pauses hub WebRTC emission and emits webrtc.renegotiate,
+    // then webrtc.connected reattaches the bridge cleanly without fallback or duplicate live.ready.
+    webrtcWs.send(
+      JSON.stringify({
+        type: 'webrtc.dc_event',
+        event: {
+          event_type: 'interaction.requires_reconnection',
+        },
+      }),
+    );
+    await waitForCondition(
+      () =>
+        webrtcMsgs.some(
+          (m) => m.type === 'webrtc.renegotiate' && m.interactionId === 'int_live_webrtc_1',
+        ),
+      2_000,
+      'webrtc.renegotiate on interaction.requires_reconnection',
+    );
+    webrtcWs.send(
+      JSON.stringify({
+        type: 'webrtc.connected',
+        interactionId: 'int_live_webrtc_1',
+        maxMessageSize: 65_536,
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(
+      webrtcMsgs.filter((m) => m.type === 'live.ready').length,
+      1,
+      'Renegotiated webrtc.connected must not emit duplicate live.ready',
+    );
 
     // DataChannel transcript + function_call -> Hub executes local tool & relays function_result via webrtc.dc_send
     webrtcWs.send(
@@ -3881,11 +3914,16 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       }),
     );
     await waitForCondition(
-      () => webrtcMsgs.some((m) => m.type === 'webrtc.renegotiate'),
+      () =>
+        webrtcMsgs.some(
+          (m) => m.type === 'webrtc.renegotiate' && m.interactionId === 'int_live_webrtc_2',
+        ),
       2_000,
       'webrtc.renegotiate on voice.switch',
     );
-    const renegotiateMsg = webrtcMsgs.find((m) => m.type === 'webrtc.renegotiate')!;
+    const renegotiateMsg = webrtcMsgs.find(
+      (m) => m.type === 'webrtc.renegotiate' && m.interactionId === 'int_live_webrtc_2',
+    )!;
     assert.equal(renegotiateMsg.interactionId, 'int_live_webrtc_2');
     assert.equal(renegotiateMsg.voice, 'Puck');
     webrtcWs.close();
@@ -10482,7 +10520,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.equal(closeEvent?.code, 4403, 'Expected WS close code 4403 for post-connect 1008');
   });
 
-  it('bootstrap.complete without speech creates zero ghost sessions, enables stage vision, and lazily promotes bootstrap_<uuid> on the first subsequent voice turn', async () => {
+  it('bootstrap.complete without speech promotes bootstrap_<uuid> to main immediately with zero empty messages, swaps upstream to desktop prompt without live.closed, enables stage vision, and persists subsequent voice turns', async () => {
     const baseDir = makeTempDir('hub-bootstrap-lazy-promote');
     const workspaceDir = makeTempDir('ws-bootstrap-lazy-promote');
     const secretGeminiKey = 'AIzaSyBootstrapLazyPromote_123';
@@ -10571,20 +10609,54 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
 
     // Explicit bootstrap.complete (e.g., pill dismiss or desktop occlusion) without speaking
     clientWs.send(JSON.stringify({ type: 'bootstrap.complete' }));
+    // Duplicate bootstrap.complete (e.g., SpiritOrbDock phase cleanup) must be strictly idempotent
+    clientWs.send(JSON.stringify({ type: 'bootstrap.complete' }));
 
-    // Stage vision starts streaming once bootstrapMode clears, while Task History still has 0 ghost sessions
+    // Immediately promotes to main, enables stage vision, and swaps upstream out of bootstrap mode
     await waitForCondition(
-      () => stageVisionCaptureCount >= 1,
+      () =>
+        stageVisionCaptureCount >= 1 &&
+        clientMsgs.some(
+          (m) => m.type === 'session.switched' && !String(m.sessionId).startsWith('bootstrap_'),
+        ) &&
+        upstreamMessages.filter((m) => m.event_type === 'interaction.create').length >= 2,
       3_000,
-      'stage vision capture enabled after bootstrap.complete',
+      'immediate promotion, stage vision, and upstream swap after bootstrap.complete',
     );
+    const switchedMsgs = clientMsgs.filter(
+      (m) => m.type === 'session.switched' && !String(m.sessionId).startsWith('bootstrap_'),
+    );
+    assert.equal(switchedMsgs.length, 1, 'Duplicate bootstrap.complete must emit session.switched once');
     assert.equal(
-      hub.managedAgentHost.listSessions(20).sessions.length,
+      clientMsgs.filter((m) => m.type === 'live.closed').length,
       0,
-      'bootstrap.complete without user speech/text must create ZERO ghost sessions',
+      'In-place upstream swap must never emit live.closed to the client',
+    );
+    const createPayloads = upstreamMessages.filter((m) => m.event_type === 'interaction.create');
+    assert.equal(createPayloads.length, 2, 'Duplicate bootstrap.complete must trigger at most one upstream swap');
+    const postExitTools = Array.isArray(createPayloads[1]?.tools)
+      ? (createPayloads[1]!.tools as Array<{ name?: string }>)
+      : [];
+    assert.equal(
+      postExitTools.some((t) => t.name === 'complete_bootstrap_identity'),
+      false,
+      'Post-exit upstream interaction must omit BOOTSTRAP_IDENTITY_TOOL',
+    );
+    assert.ok(
+      String(createPayloads[1]?.system_instruction ?? '').includes('open_url_or_app'),
+      'Post-exit upstream interaction must switch to desktop control system instruction',
     );
 
-    // Now simulate a natural voice turn (user speaks + assistant responds)
+    const promotedId = String(switchedMsgs[0]!.sessionId);
+    const promotedBeforeSpeech = hub.managedAgentHost.getSession(promotedId);
+    assert.ok(promotedBeforeSpeech);
+    assert.equal(
+      promotedBeforeSpeech.messages.length,
+      0,
+      'Silent bootstrap.complete must not write empty user messages',
+    );
+
+    // Now simulate a natural voice turn on the newly promoted upstream socket
     assert.ok(upstreamSock);
     const sock = upstreamSock as WebSocket;
     sock.send(
@@ -10629,21 +10701,11 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     );
 
     await waitForCondition(
-      () =>
-        clientMsgs.some(
-          (m) => m.type === 'session.switched' && !String(m.sessionId).startsWith('bootstrap_'),
-        ) &&
-        hub.managedAgentHost.listSessions(20).sessions.length === 1 &&
-        (hub.managedAgentHost.getSession(hub.managedAgentHost.listSessions(20).sessions[0]!.id)
-          ?.messages.length ?? 0) >= 2,
+      () => (hub.managedAgentHost.getSession(promotedId)?.messages.length ?? 0) >= 2,
       3_000,
-      'lazy session promotion and persisted user + assistant transcripts',
+      'persisted user + assistant transcripts after promotion',
     );
 
-    const switchedMsg = clientMsgs.find(
-      (m) => m.type === 'session.switched' && !String(m.sessionId).startsWith('bootstrap_'),
-    )!;
-    const promotedId = String(switchedMsg.sessionId);
     const detail = hub.managedAgentHost.getSession(promotedId);
     assert.ok(detail);
     assert.equal(detail.messages.length, 2);
@@ -10661,6 +10723,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     const secretGeminiKey = 'AIzaSyBootstrapSpeechPromote_456';
 
     let upstreamSock: WebSocket | null = null;
+    let upstreamCreateCount = 0;
     const upstreamHttp = createServer();
     const upstreamWss = new WebSocketServer({ server: upstreamHttp });
 
@@ -10669,9 +10732,10 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       sock.on('message', (raw) => {
         const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
         if (parsed.event_type === 'interaction.create') {
+          upstreamCreateCount += 1;
           sock.send(
             JSON.stringify({
-              interaction_id: 'v1_bootstrap_speech_promote',
+              interaction_id: `v1_bootstrap_speech_promote_${upstreamCreateCount}`,
               event_type: 'interaction.created',
             }),
           );
@@ -10756,38 +10820,45 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     );
     assert.equal(hub.managedAgentHost.listSessions(20).sessions.length, 0);
 
-    // Client dismisses pills and sends bootstrap.complete with userTranscript
+    // Client dismisses pills and sends bootstrap.complete with userTranscript (followed by duplicate cleanup call)
     wsA.send(
       JSON.stringify({
         type: 'bootstrap.complete',
         userTranscript: 'Summarize my downloads folder',
       }),
     );
+    wsA.send(JSON.stringify({ type: 'bootstrap.complete' }));
     await waitForCondition(
       () =>
         clientMsgsA.some(
           (m) => m.type === 'session.switched' && !String(m.sessionId).startsWith('bootstrap_'),
-        ),
+        ) && upstreamCreateCount >= 2,
       2_000,
-      'session.switched emitted on bootstrap.complete with userTranscript',
+      'session.switched and upstream swap emitted on bootstrap.complete with userTranscript',
+    );
+    assert.equal(
+      clientMsgsA.filter((m) => m.type === 'session.switched').length,
+      1,
+      'Duplicate bootstrap.complete must emit session.switched only once',
     );
 
-    // Assistant replies in the newly promoted session
-    sockA.send(
+    // Assistant replies in the newly promoted upstream socket
+    const promotedSockA = upstreamSock! as WebSocket;
+    promotedSockA.send(
       JSON.stringify({
         event_type: 'output.transcript.start',
         transcript_id: 'tr_a_docked',
         source: 'model',
       }),
     );
-    sockA.send(
+    promotedSockA.send(
       JSON.stringify({
         event_type: 'output.transcript.delta',
         transcript_id: 'tr_a_docked',
         text: 'You have 3 PDFs in your downloads folder.',
       }),
     );
-    sockA.send(
+    promotedSockA.send(
       JSON.stringify({
         event_type: 'output.transcript.stop',
         transcript_id: 'tr_a_docked',
@@ -10834,22 +10905,29 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
 
     const countBeforeB = hub.managedAgentHost.listSessions(20).sessions.length;
     wsB.send(JSON.stringify({ type: 'bootstrap.complete' }));
-    await new Promise((r) => setTimeout(r, 40));
-    assert.equal(hub.managedAgentHost.listSessions(20).sessions.length, countBeforeB);
-
-    wsB.send(JSON.stringify({ type: 'text.input', text: 'Check system status' }));
     await waitForCondition(
       () =>
         clientMsgsB.some(
           (m) => m.type === 'session.switched' && !String(m.sessionId).startsWith('bootstrap_'),
         ),
       2_000,
-      'text.input lazily promoted bootstrap session',
+      'bootstrap.complete promoted wsB session immediately',
     );
+    assert.equal(hub.managedAgentHost.listSessions(20).sessions.length, countBeforeB);
+
     const promotedB = String(
       clientMsgsB.find(
         (m) => m.type === 'session.switched' && !String(m.sessionId).startsWith('bootstrap_'),
       )!.sessionId,
+    );
+    wsB.send(JSON.stringify({ type: 'text.input', text: 'Check system status' }));
+    await waitForCondition(
+      () =>
+        hub.managedAgentHost
+          .getSession(promotedB)
+          ?.messages.some((m) => m.role === 'user' && m.text === 'Check system status') ?? false,
+      2_000,
+      'text.input persisted in promoted session',
     );
     const detailB = hub.managedAgentHost.getSession(promotedB)!;
     const lastMsgB = detailB.messages[detailB.messages.length - 1];
@@ -11361,5 +11439,424 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       2_000,
       'audio.output resumed after audio.mute_output(muted: false)',
     );
+  });
+
+  it('enforces end-to-end WebRTC handshakeEpoch fencing across voice.switch and interaction.requires_reconnection', async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'hi0-live-epoch-fence-'));
+    const workspaceDir = mkdtempSync(join(tmpdir(), 'hi0-live-epoch-fence-ws-'));
+    tempDirs.push(baseDir, workspaceDir);
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      initialControlLocked: false,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyEpochFenceKey_01',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      setActive: true,
+    });
+    let createCalls = 0;
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', resolve));
+    const port = (testHttp.address() as AddressInfo).port;
+    const ctrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => port,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      fetchImpl: (async (url: string | URL) => {
+        const urlStr = String(url);
+        if (urlStr.endsWith(':webrtc')) {
+          return new Response(JSON.stringify({ answer_sdp: 'v=0\r\ns=hub-answer\r\n' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        createCalls += 1;
+        return new Response(
+          JSON.stringify({ id: `int_epoch_fence_${createCalls}`, status: 'idle' }),
+          {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          },
+        );
+      }) as typeof fetch,
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      ctrl.handleUpgrade(req, socket, head, new URL(req.url ?? '/', `http://127.0.0.1:${port}`));
+    });
+    closers.push(async () => {
+      await ctrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    const msgs: Array<Record<string, unknown>> = [];
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${port}/api/managed/live?transport=webrtc&model=gemini-live-1&voice=Aoede`,
+      { headers: { Origin: `http://127.0.0.1:${port}` } },
+    );
+    closers.push(async () => {
+      if (ws.readyState === WebSocket.OPEN) ws.close();
+    });
+    ws.on('message', (d, isBinary) => {
+      if (isBinary) return;
+      msgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+    await new Promise<void>((resolve) => ws.once('open', resolve));
+
+    // Epoch 1: initial offer -> answer -> connected
+    ws.send(
+      JSON.stringify({
+        type: 'webrtc.offer',
+        handshakeEpoch: 1,
+        offerSdp: 'v=0\r\ns=offer-1\r\n',
+      }),
+    );
+    await waitForCondition(
+      () => msgs.some((m) => m.type === 'webrtc.answer' && m.handshakeEpoch === 1),
+      2_000,
+      'webrtc.answer epoch 1',
+    );
+    ws.send(
+      JSON.stringify({
+        type: 'webrtc.connected',
+        handshakeEpoch: 1,
+        interactionId: 'int_epoch_fence_1',
+      }),
+    );
+    await waitForCondition(() => msgs.some((m) => m.type === 'live.ready'), 2_000, 'live.ready');
+
+    // Scenario 1: mid-call voice.switch advances handshakeEpoch -> 2
+    ws.send(JSON.stringify({ type: 'voice.switch', voice: 'Puck', announce: false }));
+    await waitForCondition(
+      () =>
+        msgs.some(
+          (m) => m.type === 'webrtc.renegotiate' && m.interactionId === 'int_epoch_fence_2',
+        ),
+      2_000,
+      'webrtc.renegotiate for voice.switch',
+    );
+    const renegVoice = msgs.find(
+      (m) => m.type === 'webrtc.renegotiate' && m.interactionId === 'int_epoch_fence_2',
+    )!;
+    assert.equal(renegVoice.handshakeEpoch, 2);
+
+    // Delayed epoch 1 webrtc.connected and webrtc.dc_event(interaction.completed) must be ignored
+    ws.send(
+      JSON.stringify({
+        type: 'webrtc.connected',
+        handshakeEpoch: 1,
+        interactionId: 'int_epoch_fence_1',
+      }),
+    );
+    ws.send(
+      JSON.stringify({
+        type: 'webrtc.dc_event',
+        handshakeEpoch: 1,
+        interactionId: 'int_epoch_fence_1',
+        event: {
+          event_type: 'interaction.completed',
+          interaction_id: 'int_epoch_fence_1',
+        },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(
+      msgs.some((m) => m.type === 'live.closed'),
+      false,
+      'Stale epoch 1 interaction.completed during voice switch must not close the session',
+    );
+
+    // Complete epoch 2 handshake
+    ws.send(
+      JSON.stringify({
+        type: 'webrtc.offer',
+        handshakeEpoch: 2,
+        interactionId: 'int_epoch_fence_2',
+        offerSdp: 'v=0\r\ns=offer-2\r\n',
+      }),
+    );
+    await waitForCondition(
+      () => msgs.some((m) => m.type === 'webrtc.answer' && m.handshakeEpoch === 2),
+      2_000,
+      'webrtc.answer epoch 2',
+    );
+    ws.send(
+      JSON.stringify({
+        type: 'webrtc.connected',
+        handshakeEpoch: 2,
+        interactionId: 'int_epoch_fence_2',
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Late epoch 1 interaction.completed arriving AFTER epoch 2 is connected must also be dropped
+    ws.send(
+      JSON.stringify({
+        type: 'webrtc.dc_event',
+        handshakeEpoch: 1,
+        interactionId: 'int_epoch_fence_1',
+        event: {
+          event_type: 'interaction.completed',
+          interaction_id: 'int_epoch_fence_1',
+        },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(
+      msgs.some((m) => m.type === 'live.closed'),
+      false,
+      'Late epoch 1 terminal event after epoch 2 connect must not close the session',
+    );
+
+    // Scenario 2: interaction.requires_reconnection advances handshakeEpoch -> 3 for same interactionId
+    ws.send(
+      JSON.stringify({
+        type: 'webrtc.dc_event',
+        handshakeEpoch: 2,
+        interactionId: 'int_epoch_fence_2',
+        event: { event_type: 'interaction.requires_reconnection' },
+      }),
+    );
+    await waitForCondition(
+      () => msgs.some((m) => m.type === 'webrtc.renegotiate' && m.handshakeEpoch === 3),
+      2_000,
+      'webrtc.renegotiate epoch 3 on requires_reconnection',
+    );
+    const renegReconnect = msgs.find(
+      (m) => m.type === 'webrtc.renegotiate' && m.handshakeEpoch === 3,
+    )!;
+    assert.equal(renegReconnect.interactionId, 'int_epoch_fence_2');
+
+    // Complete epoch 3 handshake
+    ws.send(
+      JSON.stringify({
+        type: 'webrtc.offer',
+        handshakeEpoch: 3,
+        interactionId: 'int_epoch_fence_2',
+        offerSdp: 'v=0\r\ns=offer-3\r\n',
+      }),
+    );
+    await waitForCondition(
+      () => msgs.some((m) => m.type === 'webrtc.answer' && m.handshakeEpoch === 3),
+      2_000,
+      'webrtc.answer epoch 3',
+    );
+    ws.send(
+      JSON.stringify({
+        type: 'webrtc.connected',
+        handshakeEpoch: 3,
+        interactionId: 'int_epoch_fence_2',
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Delayed epoch 2 terminal event with the SAME interactionId must still be dropped by epoch fencing
+    ws.send(
+      JSON.stringify({
+        type: 'webrtc.dc_event',
+        handshakeEpoch: 2,
+        interactionId: 'int_epoch_fence_2',
+        event: {
+          event_type: 'interaction.completed',
+          interaction_id: 'int_epoch_fence_2',
+        },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(
+      msgs.some((m) => m.type === 'live.closed'),
+      false,
+      'Delayed epoch 2 interaction.completed with same interactionId must be dropped',
+    );
+
+    // Valid epoch 3 terminal event matching current epoch & interactionId closes cleanly
+    ws.send(
+      JSON.stringify({
+        type: 'webrtc.dc_event',
+        handshakeEpoch: 3,
+        interactionId: 'int_epoch_fence_2',
+        event: {
+          event_type: 'interaction.completed',
+          interaction_id: 'int_epoch_fence_2',
+        },
+      }),
+    );
+    await waitForCondition(
+      () => msgs.some((m) => m.type === 'live.closed' && m.closeKind === 'clean'),
+      2_000,
+      'live.closed on valid epoch 3 interaction.completed',
+    );
+    ws.close();
+  });
+
+  it('bootstrap.complete on WebRTC promotes activeSessionId to main, swaps to desktop prompt without BOOTSTRAP_IDENTITY_TOOL, emits webrtc.renegotiate with promoted main sessionId, and ignores duplicate calls', async () => {
+    const baseDir = makeTempDir('hub-bootstrap-webrtc-promote');
+    const workspaceDir = makeTempDir('ws-bootstrap-webrtc-promote');
+    const createdBodies: Array<Record<string, unknown>> = [];
+    let createSeq = 0;
+
+    const upstreamServer = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+      req.on('end', () => {
+        const path = req.url ?? '';
+        if (req.method === 'POST' && path === '/v1beta/interactions') {
+          createSeq += 1;
+          createdBodies.push(
+            JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown>,
+          );
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ id: `int_rtc_promote_${createSeq}`, status: 'idle' }));
+          return;
+        }
+        if (req.method === 'POST' && /^\/v1beta\/interactions\/[^/]+:webrtc$/.test(path)) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              answer_sdp: 'v=0\r\ns=google-gemini-live\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n',
+            }),
+          );
+          return;
+        }
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'not found' } }));
+      });
+    });
+
+    await new Promise<void>((resolve) => upstreamServer.listen(0, '127.0.0.1', resolve));
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+    closers.push(
+      async () =>
+        new Promise<void>((resolve) => {
+          upstreamServer.close(() => resolve());
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyBootstrapWebRtcPromote_789',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      model: 'gemini-4-neon',
+      setActive: true,
+    });
+
+    const clientMsgs: Array<Record<string, unknown>> = [];
+    const clientWs = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?bootstrap=1&locale=en&transport=webrtc`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
+      },
+    );
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (data, isBinary) => {
+      if (isBinary) return;
+      clientMsgs.push(JSON.parse(data.toString('utf8')) as Record<string, unknown>);
+    });
+    await new Promise<void>((resolve) => clientWs.once('open', resolve));
+
+    // Complete initial WebRTC handshake
+    clientWs.send(
+      JSON.stringify({
+        type: 'webrtc.offer',
+        offerSdp: 'v=0\r\ns=client-offer\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n',
+      }),
+    );
+    await waitForCondition(
+      () => clientMsgs.some((m) => m.type === 'webrtc.answer'),
+      3_000,
+      'webrtc.answer received',
+    );
+    assert.equal(createdBodies.length, 1);
+    assert.equal(
+      ((createdBodies[0]!.tools as Array<{ name?: string }>) ?? []).some(
+        (t) => t.name === 'complete_bootstrap_identity',
+      ),
+      true,
+    );
+    clientWs.send(JSON.stringify({ type: 'webrtc.connected', interactionId: 'int_rtc_promote_1' }));
+    await waitForCondition(
+      () => clientMsgs.some((m) => m.type === 'live.ready'),
+      3_000,
+      'live.ready received for WebRTC',
+    );
+    const initialReady = clientMsgs.find((m) => m.type === 'live.ready')!;
+    assert.match(String(initialReady.sessionId), /^bootstrap_/);
+
+    // Send bootstrap.complete twice without userTranscript
+    clientWs.send(JSON.stringify({ type: 'bootstrap.complete' }));
+    clientWs.send(JSON.stringify({ type: 'bootstrap.complete' }));
+
+    await waitForCondition(
+      () =>
+        clientMsgs.some(
+          (m) => m.type === 'session.switched' && !String(m.sessionId).startsWith('bootstrap_'),
+        ) && clientMsgs.some((m) => m.type === 'webrtc.renegotiate'),
+      3_000,
+      'session.switched and webrtc.renegotiate emitted after bootstrap.complete',
+    );
+
+    const switchedMsgs = clientMsgs.filter(
+      (m) => m.type === 'session.switched' && !String(m.sessionId).startsWith('bootstrap_'),
+    );
+    const renegotiateMsgs = clientMsgs.filter((m) => m.type === 'webrtc.renegotiate');
+    assert.equal(switchedMsgs.length, 1, 'session.switched must be emitted once');
+    assert.equal(renegotiateMsgs.length, 1, 'webrtc.renegotiate must be emitted once');
+
+    const promotedMainId = String(switchedMsgs[0]!.sessionId);
+    assert.equal(
+      renegotiateMsgs[0]!.sessionId,
+      promotedMainId,
+      'webrtc.renegotiate must carry the promoted main sessionId',
+    );
+    assert.equal(renegotiateMsgs[0]!.interactionId, 'int_rtc_promote_2');
+    assert.equal(renegotiateMsgs[0]!.announcePrompt, undefined);
+    assert.equal(createdBodies.length, 2);
+    assert.equal(
+      ((createdBodies[1]!.tools as Array<{ name?: string }>) ?? []).some(
+        (t) => t.name === 'complete_bootstrap_identity',
+      ),
+      false,
+      'Renegotiated WebRTC interaction must omit BOOTSTRAP_IDENTITY_TOOL',
+    );
+    assert.ok(
+      String(createdBodies[1]!.system_instruction ?? '').includes('open_url_or_app'),
+      'Renegotiated WebRTC interaction must use desktop control instructions',
+    );
+
+    // Client completes renegotiation and sends webrtc.connected again -> must NOT trigger duplicate greeting
+    const wakePromptsBefore = clientMsgs.filter(
+      (m) =>
+        m.type === 'webrtc.dc_send' && (m.payload as Record<string, unknown>)?.event_type === 'input',
+    ).length;
+    clientWs.send(JSON.stringify({ type: 'webrtc.connected', interactionId: 'int_rtc_promote_2' }));
+    await new Promise((r) => setTimeout(r, 180));
+    const wakePromptsAfter = clientMsgs.filter(
+      (m) =>
+        m.type === 'webrtc.dc_send' && (m.payload as Record<string, unknown>)?.event_type === 'input',
+    ).length;
+    assert.equal(
+      wakePromptsAfter,
+      wakePromptsBefore,
+      'Re-attaching WebRTC after bootstrap.complete must never re-trigger awakening greeting',
+    );
+
+    clientWs.close();
   });
 });

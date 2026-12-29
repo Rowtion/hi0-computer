@@ -13,6 +13,8 @@ import { DevPortProxyManager } from '../src/dev-port-proxy.js';
 import { HostEgressProxy } from '../src/egress-proxy.js';
 import {
   attachServerErrorGuard,
+  attachTunnelHandoffGuard,
+  consumeTunnelHandoffError,
   formatEmitterError,
   guardProxySocket,
   listenServerSafely,
@@ -171,6 +173,57 @@ test('guardProxySocket logs once, destroys socket and linked peer, and absorbs r
   assert.equal(onErrorCalls, 1);
   assert.equal(client.destroyed, true);
   assert.equal(upstream.destroyed, true);
+});
+
+test('guardProxySocket destroys peer on errorless close by default and respects destroyPeerOnClose and dispose', async () => {
+  const client = new FakeDestroyableSocket();
+  const upstream = new FakeDestroyableSocket();
+  let onCloseCalls = 0;
+
+  const guard = guardProxySocket(
+    client,
+    { subsystem: 'egress-proxy', operation: 'connect.client-socket' },
+    {
+      peer: upstream,
+      onClose: () => {
+        onCloseCalls += 1;
+      },
+    },
+  );
+  assert.ok(guard);
+
+  const clientClosed = new Promise<void>((resolve) => client.once('close', () => resolve()));
+  client.destroy();
+  await clientClosed;
+  assert.equal(onCloseCalls, 1);
+  assert.equal(upstream.destroyed, true);
+
+  // destroyPeerOnClose: false preserves peer on errorless close
+  const reqStream = new FakeDestroyableSocket();
+  const upReqStream = new FakeDestroyableSocket();
+  guardProxySocket(
+    reqStream,
+    { subsystem: 'egress-proxy', operation: 'http-forward.client-request' },
+    { peer: upReqStream, destroyPeerOnClose: false },
+  );
+  const reqClosed = new Promise<void>((resolve) => reqStream.once('close', () => resolve()));
+  reqStream.destroy();
+  await reqClosed;
+  assert.equal(upReqStream.destroyed, false);
+
+  // dispose() detaches close listener so peer is not destroyed
+  const sockA = new FakeDestroyableSocket();
+  const sockB = new FakeDestroyableSocket();
+  const disposableGuard = guardProxySocket(
+    sockA,
+    { subsystem: 'egress-proxy', operation: 'connect.disposable' },
+    { peer: sockB },
+  );
+  disposableGuard.dispose();
+  const sockAClosed = new Promise<void>((resolve) => sockA.once('close', () => resolve()));
+  sockA.destroy();
+  await sockAClosed;
+  assert.equal(sockB.destroyed, false);
 });
 
 test('spawnDetachedSafely attaches error listener before unref and handles ENOENT/EACCES without crashing', async () => {
@@ -565,5 +618,135 @@ test('killProcessTree handles missing taskkill binary asynchronously on win32 wi
     );
   } finally {
     captured.restore();
+  }
+});
+
+test('openGuestTcpTunnel keeps a zero-gap error guard across promise resolution for fast ECONNRESET and EPIPE faults', async () => {
+  // Mock guest_launcher.py CONNECT server that accepts CONNECT and writes HTTP 200.
+  const mockLauncher = net.createServer((sock) => {
+    sock.once('data', () => {
+      sock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    });
+    sock.on('error', () => sock.destroy());
+  });
+  await new Promise<void>((r) => mockLauncher.listen(0, '127.0.0.1', r));
+  const launcherPort = (mockLauncher.address() as net.AddressInfo).port;
+
+  const uncaughtErrors: Error[] = [];
+  const onUncaught = (err: Error) => {
+    uncaughtErrors.push(err);
+  };
+  process.on('uncaughtException', onUncaught);
+
+  const manager = new DevPortProxyManager({
+    getLauncherPort: () => launcherPort,
+    getHubPort: () => 4317,
+    fetchGuestPorts: async () => [
+      {
+        port: 5173,
+        bind: '127.0.0.1',
+        protocol: 'tcp',
+        pid: 555,
+        process: 'vite',
+        cmdline: 'vite',
+        suggestedName: 'handoff',
+      },
+    ],
+  });
+
+  try {
+    // 1. Direct openTunnel: immediately after promise resolves and BEFORE any caller attaches an
+    //    error listener, socket must still have the temporary handoff guard attached.
+    const { socket: sockReset } = await manager.openTunnel(5173);
+    assert.ok(
+      sockReset.listenerCount('error') >= 1,
+      'Expected temporary handoff error guard to remain attached after openTunnel resolves',
+    );
+    sockReset.emit('error', makeErrnoError('ECONNRESET', 'fast post-handshake reset'));
+    assert.equal(sockReset.destroyed, true);
+    const resetErr = consumeTunnelHandoffError(sockReset);
+    assert.equal((resetErr as NodeJS.ErrnoException | null)?.code, 'ECONNRESET');
+
+    // 2. Same check for EPIPE before caller attaches a listener, and verify automatic handoff
+    //    removal when a caller attaches its own error listener.
+    const { socket: sockPipe } = await manager.openTunnel(5173);
+    sockPipe.emit('error', makeErrnoError('EPIPE', 'fast post-handshake broken pipe'));
+    assert.equal(sockPipe.destroyed, true);
+    const pipeErr = consumeTunnelHandoffError(sockPipe);
+    assert.equal((pipeErr as NodeJS.ErrnoException | null)?.code, 'EPIPE');
+
+    // 3. Normal handoff: once caller attaches its own error listener, the temporary guard detaches.
+    const { socket: sockNormal } = await manager.openTunnel(5173);
+    assert.equal(sockNormal.listenerCount('error'), 1);
+    const seenByCaller: Error[] = [];
+    sockNormal.on('error', (err) => {
+      seenByCaller.push(err);
+    });
+    assert.equal(
+      sockNormal.listenerCount('error'),
+      1,
+      'Temporary handoff guard must detach automatically when caller attaches its own error listener',
+    );
+    sockNormal.emit('error', makeErrnoError('ECONNRESET', 'runtime error after handoff'));
+    assert.equal(seenByCaller.length, 1);
+    assert.equal(consumeTunnelHandoffError(sockNormal), null);
+    sockNormal.destroy();
+
+    // 4. Simulated microtask-gap error surfaced cleanly by handlePortlessUpgrade (returns 502)
+    const upgradeManager = new DevPortProxyManager({
+      getLauncherPort: () => launcherPort,
+      getHubPort: () => 4317,
+      fetchGuestPorts: async () => [
+        {
+          port: 5173,
+          bind: '127.0.0.1',
+          protocol: 'tcp',
+          pid: 556,
+          process: 'vite',
+          cmdline: 'vite',
+          suggestedName: 'handoff-upgrade',
+        },
+      ],
+      openTunnel: async () => {
+        const up = new FakeDestroyableSocket();
+        attachTunnelHandoffGuard(up);
+        // Emit ECONNRESET synchronously before returning (simulating pre-microtask error)
+        up.emit('error', makeErrnoError('ECONNRESET', 'pre-microtask reset'));
+        return { socket: up as unknown as net.Socket, initialData: Buffer.alloc(0) };
+      },
+    });
+    try {
+      const clientSock = new FakeDestroyableSocket();
+      const chunks: string[] = [];
+      clientSock.write = ((chunk: string | Uint8Array) => {
+        chunks.push(Buffer.from(chunk).toString('latin1'));
+        return true;
+      }) as typeof clientSock.write;
+      await upgradeManager.handlePortlessUpgrade(
+        {
+          method: 'GET',
+          url: '/ws',
+          headers: { host: '5173.hi0.localhost:4317', origin: 'http://5173.hi0.localhost:4317' },
+          rawHeaders: ['Host', '5173.hi0.localhost:4317'],
+        } as unknown as IncomingMessage,
+        clientSock,
+        Buffer.alloc(0),
+        { label: '5173', directPort: 5173 },
+      );
+      assert.equal(clientSock.destroyed, true);
+      assert.match(chunks.join(''), /502 Bad Gateway/);
+    } finally {
+      await upgradeManager.close();
+    }
+
+    assert.equal(
+      uncaughtErrors.length,
+      0,
+      `Expected zero unhandled EventEmitter errors, got: ${uncaughtErrors.map((e) => e.message).join('; ')}`,
+    );
+  } finally {
+    process.off('uncaughtException', onUncaught);
+    await manager.close();
+    await new Promise<void>((r) => mockLauncher.close(() => r()));
   }
 });

@@ -7,6 +7,7 @@ import {
   type AgentOrbStyle,
 } from './orb-style';
 import type { LiveVoiceLevelChannel } from './live-voice-preferences';
+import { useDocumentTheme, type DocumentTheme } from '../lib/use-document-theme';
 import {
   buildGlslFbm,
   FULLSCREEN_QUAD_VERT,
@@ -684,16 +685,6 @@ function sleepCrescentPath(cx: number, cy: number, halfW: number): string {
   return `M ${(cx - halfW).toFixed(2)} ${(cy + yOff).toFixed(2)} A ${halfW.toFixed(2)} ${cRy} 0 0 0 ${(cx + halfW).toFixed(2)} ${(cy + yOff).toFixed(2)}`;
 }
 
-function readDocumentTheme(): 'light' | 'dark' {
-  if (
-    typeof document !== 'undefined' &&
-    document.documentElement.getAttribute('data-theme') === 'dark'
-  ) {
-    return 'dark';
-  }
-  return 'light';
-}
-
 export const ZeroSpiritOrb = memo(function ZeroSpiritOrb({
   state,
   orbStyle,
@@ -711,26 +702,11 @@ export const ZeroSpiritOrb = memo(function ZeroSpiritOrb({
   const rawUid = useId();
   const filterId = `hi0-orb-fblur-${rawUid.replace(/[^a-zA-Z0-9_-]/g, '')}`;
 
-  const [docTheme, setDocTheme] = useState<'light' | 'dark'>(() => readDocumentTheme());
-  const docThemeRef = useRef<'light' | 'dark'>(docTheme);
+  const docTheme = useDocumentTheme();
+  const docThemeRef = useRef<DocumentTheme>(docTheme);
   docThemeRef.current = docTheme;
   const darkSurfaceRef = useRef(darkSurface);
   darkSurfaceRef.current = darkSurface;
-  useEffect(() => {
-    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
-    const sync = () => {
-      const next = readDocumentTheme();
-      docThemeRef.current = next;
-      setDocTheme(next);
-    };
-    sync();
-    const obs = new MutationObserver(sync);
-    obs.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['data-theme'],
-    });
-    return () => obs.disconnect();
-  }, []);
 
   const effectiveTheme: 'light' | 'dark' = darkSurface ? 'dark' : docTheme;
   const style = resolveThemeAwareOrbStyle(orbStyle ?? DEFAULT_ORB_STYLE, effectiveTheme);
