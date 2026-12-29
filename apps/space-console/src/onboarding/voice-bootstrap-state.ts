@@ -136,6 +136,57 @@ export function canStartDirectWake(input: {
   return true;
 }
 
+type Act0PendingBrainWakeAction =
+  | 'none'
+  | 'clear'
+  | 'wait'
+  | 'wake_abyss'
+  | 'enter_desktop';
+
+/**
+ * Resolves the lifecycle action for a saved Act 0 BYOK brain waiting for `directWakeAllowed`
+ * to resume after initial engine checks complete. Clears stale pending wakes on modal close,
+ * back navigation, reconfigure mode, or engine recovery / error transitions.
+ */
+export function resolveAct0PendingBrainWakeAction(input: {
+  hasPendingWake: boolean;
+  open: boolean;
+  reconfigureMode: boolean;
+  setupStep: string;
+  exiting: boolean;
+  wakingToAbyss: boolean;
+  isReady: boolean;
+  isNeedEngine: boolean;
+  isError: boolean;
+  bootstrap: Act0BootstrapSnapshotLike | null | undefined;
+  wslNeedsReboot?: boolean;
+  directWakeAllowed: boolean;
+  hasVoiceBootstrapHandler: boolean;
+}): Act0PendingBrainWakeAction {
+  if (!input.hasPendingWake) return 'none';
+  if (!input.open || input.reconfigureMode || input.setupStep !== 'byok-brain') {
+    return 'clear';
+  }
+  if (
+    input.isNeedEngine ||
+    input.isError ||
+    input.bootstrap?.phase === 'need_container_cli' ||
+    input.bootstrap?.phase === 'error' ||
+    Boolean(input.bootstrap?.needsReboot || input.wslNeedsReboot)
+  ) {
+    return 'clear';
+  }
+  if (input.exiting || input.wakingToAbyss) {
+    return 'clear';
+  }
+  if (!input.directWakeAllowed) {
+    return 'wait';
+  }
+  return !input.isReady && input.hasVoiceBootstrapHandler
+    ? 'wake_abyss'
+    : 'enter_desktop';
+}
+
 type AbyssBootstrapPollOutcome =
   | { kind: 'recover'; reason: 'need_container_cli' | 'needs_reboot' | 'error' }
   | { kind: 'progress'; ready: boolean; percent: number };

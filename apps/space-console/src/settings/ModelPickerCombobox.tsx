@@ -289,6 +289,7 @@ export function ModelPickerCombobox({
 
         {onFetchModels ? (
           <Button
+            type="button"
             size="sm"
             variant="secondary"
             loading={fetching}
