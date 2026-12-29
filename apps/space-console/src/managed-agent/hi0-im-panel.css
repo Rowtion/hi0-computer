@@ -306,29 +306,6 @@
   }
 }
 
-.hi0-im__question {
-  padding: 12px 14px;
-  border-radius: var(--md-sys-shape-corner-md);
-  background: var(--hi0-os-surface-inner);
-  border: 1px solid var(--hi0-os-surface-hairline);
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-}
-
-.hi0-im__question-text {
-  margin: 0;
-  font-size: 13px;
-  line-height: 1.48;
-  color: var(--md-sys-color-on-surface);
-}
-
-.hi0-im__question-options {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
 .hi0-im__error {
   flex-shrink: 0;
   margin: 0 14px 10px;

@@ -118,11 +118,14 @@ import {
 } from './managed-agent-durable-backend.js';
 import {
   diffWorkspaceTree,
+  normalizeWorkspaceOutputPath,
   resolveWorkspaceOpenTarget,
   snapshotWorkspaceTree,
+  statWorkspaceTargetPath,
   type ActivityEntry,
   type ActivitySessionTracker,
   type ActivityStreamEvent,
+  type OutputOwnerInfo,
   type WorkspaceOutputItem,
 } from './activity.js';
 import { isExplicitPrivacyTakeoverActive, type InputArbiter } from './arbiter.js';
@@ -431,7 +434,10 @@ export interface ManagedAgentBackend {
     budget: ManagedSessionBudget | null,
   ): ManagedSessionSummary | null;
   deleteSession(sessionId: string): Promise<boolean>;
-  readStepScreenshot?(sessionId: string, filename: string): ManagedStepScreenshotFile | null;
+  readStepScreenshot?(
+    sessionId: string,
+    filename: string,
+  ): Promise<ManagedStepScreenshotFile | null>;
   askSession(
     sessionId: string,
     question: string,
@@ -618,6 +624,7 @@ export interface ManagedAgentHostDeps {
   osUsers: OsUserManager;
   shellRuns: ShellRunRegistry;
   declaredOutputs: DeclaredOutputsStore;
+  outputOwners?: Map<string, OutputOwnerInfo>;
   activityLog: ActivityEntry[];
   vm?: {
     status: () => Promise<VmStatus>;
@@ -664,6 +671,9 @@ export interface ManagedAgentHostDeps {
   makeStateEvent: () => HubServerEvent;
   broadcastControlEvent: (ev: HubServerEvent) => void;
   broadcastActivityEvent: (ev: ActivityStreamEvent) => void;
+  hasActivitySubscribers?: () => boolean;
+  snapshotWorkspaceTree?: typeof snapshotWorkspaceTree;
+  statWorkspaceTargetPath?: typeof statWorkspaceTargetPath;
   /** Mints an isolated separate-origin preview URL for `/workspace/out/*` HTML & image deliverables. */
   issueFilePreviewUrl?: (spaceDir: string, relPath: string) => string | null;
   /** Broadcasts a presented HTML report or image directly onto Hi0's Spatial Canvas window strip. */
@@ -825,7 +835,7 @@ export interface ManagedAgentHost {
     budget: ManagedSessionBudget | null,
   ): ManagedSessionSummary | null;
   deleteSession(sessionId: string): Promise<boolean>;
-  readStepScreenshot(sessionId: string, filename: string): ManagedStepScreenshotFile | null;
+  readStepScreenshot(sessionId: string, filename: string): Promise<ManagedStepScreenshotFile | null>;
   askSession(
     sessionId: string,
     question: string,
@@ -1595,7 +1605,7 @@ function createDefaultInMemoryBackend(
                 ? (out as FxToolResult).images!
                 : null;
             if (rawImages) {
-              const savedShots = ensureScreenshotStore().saveStepScreenshots(
+              const savedShots = await ensureScreenshotStore().saveStepScreenshots(
                 rec.id,
                 callId,
                 rawImages,
@@ -2439,7 +2449,7 @@ function createDefaultInMemoryBackend(
         }
       }
       sessions.delete(sessionId);
-      lazyScreenshotStore?.deleteSessionScreenshots(sessionId);
+      await lazyScreenshotStore?.deleteSessionScreenshots(sessionId);
       if (activeSessionId === sessionId) {
         const nextLatest = Array.from(sessions.values()).sort(
           (a, b) => b.updatedAt - a.updatedAt,
@@ -2448,8 +2458,8 @@ function createDefaultInMemoryBackend(
       }
       return true;
     },
-    readStepScreenshot(sessionId, filename) {
-      return lazyScreenshotStore?.readStepScreenshot(sessionId, filename) ?? null;
+    async readStepScreenshot(sessionId, filename) {
+      return (await lazyScreenshotStore?.readStepScreenshot(sessionId, filename)) ?? null;
     },
     async askSession(sessionId, question, askOptions) {
       const rec = sessions.get(sessionId);
@@ -3262,15 +3272,36 @@ function createDefaultInMemoryBackend(
  */
 export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgentHost {
   let kernelActionSeq = 0;
+  const takeWorkspaceSnapshot = deps.snapshotWorkspaceTree ?? snapshotWorkspaceTree;
+  const checkWorkspaceTargetPath = deps.statWorkspaceTargetPath ?? statWorkspaceTargetPath;
   const inflightKernelEntries = new Map<
     string,
     {
       entry: ActivityEntry;
       wsBefore: ReturnType<typeof snapshotWorkspaceTree> | null;
+      explicitWrittenPath: string | null;
       shellRunId: string | null;
       streamRedactors: Record<'stdout' | 'stderr', StreamingSecretRedactor>;
     }
   >();
+
+  function resolveExplicitWrittenRelPath(
+    toolName: string,
+    input: Record<string, unknown> | undefined,
+  ): string | null {
+    if (toolName !== 'write_file' && toolName !== 'edit_file') return null;
+    const rawPath = typeof input?.path === 'string' ? input.path.trim() : '';
+    if (!rawPath) return null;
+    let normalized = rawPath.replace(/\\/g, '/');
+    if (normalized.startsWith('/workspace/')) {
+      normalized = normalized.slice('/workspace/'.length);
+    } else if (normalized.startsWith('/')) {
+      return null;
+    }
+    normalized = normalized.replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
+    if (!normalized || normalized.split('/').some((seg) => seg === '..')) return null;
+    return normalized;
+  }
 
   function resolveBuiltinUser() {
     const admin = deps.osUsers.get('admin');
@@ -3413,17 +3444,14 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         deps.activityLog.length = MAX_ACTIVITY_ENTRIES;
       }
 
-      // Skip full recursive workspace walk on `write_file`/`edit_file` when an explicit
-      // relative `/workspace` path is already supplied in `ev.input.path` — `applyExplicitWrittenPath`
-      // records exact `savedPath` & `workspaceDiff` in O(1) without walking thousands of files.
-      const hasExplicitWritePath =
-        (ev.toolName === 'write_file' || ev.toolName === 'edit_file') &&
-        typeof ev.input?.path === 'string' &&
-        ev.input.path.trim().length > 0 &&
-        (!ev.input.path.trim().startsWith('/') || ev.input.path.trim().startsWith('/workspace/'));
+      const startExplicitWrittenPath = resolveExplicitWrittenRelPath(ev.toolName, ev.input);
+      const isOpaqueKernelTool = ev.toolName === 'shell';
+      const hasSubscribersAtStart = deps.hasActivitySubscribers
+        ? deps.hasActivitySubscribers()
+        : true;
       const wsBefore =
-        isMutatingKernelTool && !hasExplicitWritePath
-          ? snapshotWorkspaceTree(wsRoot).catch(
+        isOpaqueKernelTool && hasSubscribersAtStart
+          ? takeWorkspaceSnapshot(wsRoot).catch(
               () => new Map<string, { mtimeMs: number; size: number }>(),
             )
           : null;
@@ -3448,6 +3476,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       inflightKernelEntries.set(key, {
         entry,
         wsBefore,
+        explicitWrittenPath: startExplicitWrittenPath,
         shellRunId,
         streamRedactors: {
           stdout: new StreamingSecretRedactor(),
@@ -3568,15 +3597,20 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
           ...(inflight.entry.errorCode ? { errorCode: inflight.entry.errorCode } : {}),
           ...(inflight.entry.workspaceDiff ? { workspaceDiff: inflight.entry.workspaceDiff } : {}),
         });
-        const outputsOrPromise = deps.listOutputsWithOwners(wsRoot);
-        const emitDone = (recentOutputs: WorkspaceOutputItem[]) => {
+        const hasSubscribers = deps.hasActivitySubscribers ? deps.hasActivitySubscribers() : true;
+        const emitDone = (recentOutputs?: WorkspaceOutputItem[]) => {
           deps.broadcastActivityEvent({
             type: 'activity.done',
             entry: { ...inflight.entry },
-            recentOutputs,
+            ...(recentOutputs !== undefined ? { recentOutputs } : {}),
             ...(completedMeta?.liveHierarchy ? { liveHierarchy: completedMeta.liveHierarchy } : {}),
           });
         };
+        if (!hasSubscribers) {
+          emitDone();
+          return;
+        }
+        const outputsOrPromise = deps.listOutputsWithOwners(wsRoot);
         if (Array.isArray(outputsOrPromise)) {
           emitDone(outputsOrPromise);
         } else {
@@ -3586,22 +3620,17 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         }
       };
 
-      const resolveExplicitWrittenRelPath = (): string | null => {
-        if (!ok || (ev.toolName !== 'write_file' && ev.toolName !== 'edit_file')) return null;
-        const rawPath = typeof ev.input?.path === 'string' ? ev.input.path.trim() : '';
-        if (!rawPath) return null;
-        let normalized = rawPath.replace(/\\/g, '/');
-        if (normalized.startsWith('/workspace/')) {
-          normalized = normalized.slice('/workspace/'.length);
-        } else if (normalized.startsWith('/')) {
-          return null;
-        }
-        normalized = normalized.replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
-        if (!normalized || normalized.split('/').some((seg) => seg === '..')) return null;
-        return normalized;
+      const ownerInfo: OutputOwnerInfo = {
+        userId: user.userId,
+        displayName: user.displayName,
+        color: user.color,
       };
-
-      const explicitWrittenPath = resolveExplicitWrittenRelPath();
+      const explicitWrittenPath = ok
+        ? (resolveExplicitWrittenRelPath(ev.toolName, ev.input) ?? inflight.explicitWrittenPath)
+        : null;
+      const explicitWorkspacePath = explicitWrittenPath
+        ? normalizeWorkspaceOutputPath(explicitWrittenPath)
+        : null;
       const applyExplicitWrittenPath = () => {
         if (!explicitWrittenPath) return;
         if (!inflight.entry.savedPath) {
@@ -3616,27 +3645,52 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         }
       };
 
-      if (inflight.wsBefore) {
+      const hasSubscribersAtDone = deps.hasActivitySubscribers
+        ? deps.hasActivitySubscribers()
+        : true;
+
+      if (explicitWorkspacePath) {
+        void (async () => {
+          try {
+            if (!inflight.entry.savedPath && explicitWrittenPath) {
+              inflight.entry.savedPath = explicitWrittenPath;
+            }
+            const verifiedPath = await checkWorkspaceTargetPath(wsRoot, explicitWorkspacePath);
+            if (verifiedPath) {
+              inflight.entry.workspaceDiff = [verifiedPath];
+              deps.outputOwners?.set(verifiedPath, ownerInfo);
+            }
+          } catch {
+            // Never drop action.result or activity.done on filesystem errors
+          } finally {
+            finalizeDone();
+          }
+        })();
+      } else if (explicitWrittenPath) {
+        applyExplicitWrittenPath();
+        finalizeDone();
+      } else if (inflight.wsBefore && hasSubscribersAtDone) {
         const beforePromise = inflight.wsBefore;
         void (async () => {
           try {
             const before = await beforePromise;
-            const wsAfter = await snapshotWorkspaceTree(wsRoot).catch(
+            const wsAfter = await takeWorkspaceSnapshot(wsRoot).catch(
               () => new Map<string, { mtimeMs: number; size: number }>(),
             );
             const diff = diffWorkspaceTree(before, wsAfter);
             if (diff.length > 0) {
               inflight.entry.workspaceDiff = diff;
+              for (const p of diff) {
+                deps.outputOwners?.set(p, ownerInfo);
+              }
             }
           } catch {
             // Never drop action.result or activity.done on filesystem errors
           } finally {
-            applyExplicitWrittenPath();
             finalizeDone();
           }
         })();
       } else {
-        applyExplicitWrittenPath();
         finalizeDone();
       }
     }
@@ -5375,8 +5429,8 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     async deleteSession(sessionId) {
       return await backend.deleteSession(sessionId);
     },
-    readStepScreenshot(sessionId, filename) {
-      return backend.readStepScreenshot?.(sessionId, filename) ?? null;
+    async readStepScreenshot(sessionId, filename) {
+      return (await backend.readStepScreenshot?.(sessionId, filename)) ?? null;
     },
     async askSession(sessionId, question, options) {
       return await backend.askSession(sessionId, question, options);

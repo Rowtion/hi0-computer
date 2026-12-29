@@ -873,16 +873,52 @@ const hi0 = {
     },
     pointer: (action, opts = {}) => rpc('ui_pointer', { action, ...opts }),
     batch: async (steps = [], opts = {}) => {
-      const stopOnError = opts.stopOnError !== false;
+      const stopOnError =
+        typeof opts === 'boolean'
+          ? opts
+          : opts && typeof opts === 'object'
+            ? opts.stopOnError !== undefined
+              ? opts.stopOnError !== false
+              : opts.stop_on_error !== undefined
+                ? opts.stop_on_error !== false
+                : true
+            : true;
+      const rawSteps = Array.isArray(steps) ? steps.slice(0, 20) : [];
+      const assertionKeys = [
+        'id',
+        'assertBefore',
+        'assertUrlContains',
+        'assert_url_contains',
+        'assertTitleContains',
+        'assert_title_contains',
+        'assertRef',
+        'assert_ref',
+        'requireNoActiveDialog',
+        'settleMs',
+        'settle_ms',
+      ];
+      const reservedKeys = new Set(['action', 'params', ...assertionKeys]);
       const normalized = [];
-      for (let i = 0; i < Math.min(20, steps.length); i += 1) {
-        const step = steps[i] || {};
-        const action = String(step.action || 'click');
+      for (const raw of rawSteps) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+        const action = String(raw.action || 'click');
         const params =
-          step.params && typeof step.params === 'object'
-            ? { ...step.params }
-            : Object.fromEntries(Object.entries(step).filter(([k]) => k !== 'action'));
-        normalized.push({ action, params });
+          raw.params && typeof raw.params === 'object' && !Array.isArray(raw.params)
+            ? { ...raw.params }
+            : {};
+        const entry = { action };
+        for (const akey of assertionKeys) {
+          if (Object.prototype.hasOwnProperty.call(raw, akey) && raw[akey] !== undefined) {
+            entry[akey] = raw[akey];
+          }
+        }
+        for (const [k, v] of Object.entries(raw)) {
+          if (!reservedKeys.has(k) && !(k in params)) {
+            params[k] = v;
+          }
+        }
+        entry.params = params;
+        normalized.push(entry);
       }
       return rpc('__hi0_ui_batch__', { steps: normalized, stopOnError });
     },

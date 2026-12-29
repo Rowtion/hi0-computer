@@ -3274,7 +3274,7 @@ export function App() {
   );
 
   const filteredLauncherApps = useMemo(() => {
-    const base = filterLauncherApps(apps, 'all', searchQuery);
+    const base = filterLauncherApps(apps, searchQuery);
     const q = searchQuery.trim().toLowerCase();
     const systemEntries: GuestAppInfo[] = [];
     const settingsTitle = t('catalog.app.settings');
@@ -4623,7 +4623,7 @@ export function App() {
                   onCloseTaskDesktop={handleCloseTaskDesktop}
                   onCancelTask={(sid) => void managedActions.cancel(sid)}
                   onAnswerQuestion={(requestId, answers, action, sid) =>
-                    void managedActions.answerQuestion(requestId, answers, action, sid)
+                    managedActions.answerQuestion(requestId, answers, action, sid)
                   }
                   onNewTask={() => openTextVenue()}
                   onPopoverOpenChange={setWorkspacePopoverOpen}
