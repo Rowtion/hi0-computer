@@ -747,6 +747,7 @@ export class RuntimeBootstrapManager {
   private inflight: Promise<RuntimeBootstrapSnapshot> | null = null;
   private activeAbortController: AbortController | null = null;
   private runGeneration = 0;
+  private startRequestSeq = 0;
   private vmReconfiguring = false;
   private vhdxDisabledForSession = false;
   private backgroundUpdateAbortController: AbortController | null = null;
@@ -1144,6 +1145,7 @@ export class RuntimeBootstrapManager {
     imagePresent?: boolean | null;
     containerCliInstalled?: boolean | null;
   }): RuntimeBootstrapSnapshot {
+    this.startRequestSeq += 1;
     this.cancel();
     this.runGeneration += 1;
     this.vmReconfiguring = false;
@@ -1246,25 +1248,52 @@ export class RuntimeBootstrapManager {
   }
 
   async start(opts: RuntimeBootstrapStartOptions = {}): Promise<RuntimeBootstrapSnapshot> {
-    if (this.inflight) {
-      if (!opts.forceRetry) {
-        return this.inflight;
+    const requestSeq = opts.forceRetry ? ++this.startRequestSeq : this.startRequestSeq;
+
+    while (true) {
+      if (this.inflight) {
+        if (!opts.forceRetry) {
+          return this.inflight;
+        }
+        // Abort a stalled/active run before starting a fresh retry
+        const pendingInflight = this.inflight;
+        this.cancel();
+        await pendingInflight.catch(() => undefined);
+        if (requestSeq !== this.startRequestSeq) {
+          return this.inflight ?? this.getSnapshot();
+        }
+        continue;
       }
-      // Abort a stalled/active run before starting a fresh retry
-      this.cancel();
-      await this.inflight.catch(() => undefined);
+
+      if (this.state.phase === 'ready' && !opts.forceRetry) {
+        return this.getSnapshot();
+      }
+
+      if (this.backgroundUpdatePromise) {
+        const pendingBackgroundUpdate = this.backgroundUpdatePromise;
+        this.cancelBackgroundUpdate();
+        await pendingBackgroundUpdate.catch(() => undefined);
+        if (requestSeq !== this.startRequestSeq) {
+          return this.inflight ?? this.getSnapshot();
+        }
+        continue;
+      }
+
+      break;
     }
-    if (this.state.phase === 'ready' && !opts.forceRetry) {
-      return this.getSnapshot();
+
+    if (requestSeq !== this.startRequestSeq) {
+      return this.inflight ?? this.getSnapshot();
     }
-    if (this.backgroundUpdatePromise) {
-      this.cancelBackgroundUpdate();
-      await this.backgroundUpdatePromise.catch(() => undefined);
-    }
+
     if (opts.forceRetry) {
       this.driver.invalidateProbeCache?.();
     }
     const gen = ++this.runGeneration;
+    if (this.activeAbortController) {
+      this.activeAbortController.abort(new Error('Bootstrap superseded'));
+      this.activeAbortController = null;
+    }
     const controller = new AbortController();
     this.activeAbortController = controller;
     const job = this.run(opts, controller.signal, gen).finally(() => {
