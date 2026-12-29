@@ -54,11 +54,18 @@ const DIRECTIONAL_ZH_CMD_RE = /^(?:按|往|向|朝|滑|移)?([上下左右])(?:�
 const DIRECTIONAL_EN_CMD_RE =
   /^(?:(?:press|go|move|swipe|slide|arrow)\s+)?(up|down|left|right)(?![a-z])/i;
 
+function normalizeCjkSpaces(raw: string): string {
+  return raw
+    .replace(/([\u3400-\u9fff])\s+(?=[\u3400-\u9fff])/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 /**
  * Ultra-low-latency (`< 0.1ms`) strict total-consumption parser for rapid directional commands.
  */
 export function parseInstantDirectionalKeys(rawTranscript: string): string[] | null {
-  const clean = rawTranscript.trim();
+  const clean = normalizeCjkSpaces(rawTranscript);
   if (!clean || clean.length > 96) return null;
   if (DIRECTIONAL_NEGATION_RE.test(clean) || DIRECTIONAL_PROSE_GUARD_RE.test(clean)) {
     return null;
@@ -131,22 +138,37 @@ const CAPABILITY_QUESTION_GUARD_RE =
   /(?:[?？]|能不能|可不可以|可以.{0,12}吗|能.{0,12}吗|会.{0,12}吗|是不是能|是否能|能否|\bcan\s+you\b|\bcould\s+you\b|\bare\s+you\s+able\b|\bdo\s+you\s+(?:know\s+how\s+to|play)\b|\bwould\s+you\s+be\s+able\b)/i;
 
 const INSTANT_CASUAL_PLAY_ZH_RE =
-  /^(?:好了?|那|请|帮我|替我)?(?:你自己玩|自己玩|你来玩|你玩|帮我玩|替我玩|你接手玩|你接手|自动玩)(?:吧|啊|呀|一下|一会|一会儿|几步)?[。！!.,\s]*$/;
+  /^(?:好了?|那|请|帮我|替我)?(?:(?:你自己|自己|你来|你亲自|帮我|替我)(?:看着(?:屏幕|画面|棋盘)?|看(?:屏|着))?(?:自己)?(?:玩|操作)|你看着(?:屏幕|画面|棋盘)?(?:自己)?玩|你玩|你接手(?:玩)?|自动玩)(?:一下|一会|一会儿|几步|几不|幾步|幾不|几下|几轮|两步|几回合)?(?:吧|啊|呀)?[。！!.,，\s]*$/;
 const INSTANT_CASUAL_PLAY_EN_RE =
-  /^(?:ok(?:ay)?[\s,]+)?(?:please\s+)?(?:play(?:\s+it|\s+the\s+game)?\s+yourself|play\s+for\s+me|you\s+play(?:\s+it|\s+the\s+game)?|take\s+over(?:\s+and\s+play)?|play\s+on\s+your\s+own|auto[\s-]?play)[.!,\s]*$/i;
+  /^(?:ok(?:ay)?[\s,]+)?(?:please\s+)?(?:(?:watch\s+(?:the\s+)?screen\s+and\s+)?play(?:\s+(?:it|the\s+game|a\s+few\s+moves|a\s+couple\s+(?:of\s+)?moves|some\s+moves|a\s+bit))?\s+(?:yourself|on\s+your\s+own|for\s+me)|(?:watch\s+(?:the\s+)?screen\s+and\s+)?play\s+(?:a\s+few\s+moves|a\s+couple\s+(?:of\s+)?moves|some\s+moves)|you\s+play(?:\s+(?:it|the\s+game|a\s+few\s+moves|a\s+bit))?|take\s+over(?:\s+and\s+play)?|auto[\s-]?play)[.!,\s]*$/i;
+const CASUAL_PLAY_FEW_MOVES_RE =
+  /(?:几步|几不|幾步|幾不|两步|几下|几回合|a\s+few\s+moves|a\s+couple\s+(?:of\s+)?moves|some\s+moves|a\s+bit)/i;
 
-export function matchInstantCasualPlayReflex(rawTranscript: string): boolean {
-  const clean = rawTranscript.replace(/\s+/g, ' ').trim();
-  if (!clean || clean.length > 64) return false;
+type InstantCasualPlayMode = 'few_moves' | 'continuous';
+
+export function classifyInstantCasualPlayReflex(
+  rawTranscript: string,
+): InstantCasualPlayMode | null {
+  const clean = normalizeCjkSpaces(rawTranscript);
+  if (!clean || clean.length > 72) return null;
   if (
     CAPABILITY_QUESTION_GUARD_RE.test(clean) ||
     INTERACTIVE_CONTROL_NEGATION_RE.test(clean) ||
     SCRIPT_ESCALATION_GUARD_RE.test(clean)
   ) {
-    return false;
+    return null;
   }
   const compactZh = clean.replace(/\s+/g, '');
-  return INSTANT_CASUAL_PLAY_ZH_RE.test(compactZh) || INSTANT_CASUAL_PLAY_EN_RE.test(clean);
+  if (!INSTANT_CASUAL_PLAY_ZH_RE.test(compactZh) && !INSTANT_CASUAL_PLAY_EN_RE.test(clean)) {
+    return null;
+  }
+  return CASUAL_PLAY_FEW_MOVES_RE.test(compactZh) || CASUAL_PLAY_FEW_MOVES_RE.test(clean)
+    ? 'few_moves'
+    : 'continuous';
+}
+
+export function matchInstantCasualPlayReflex(rawTranscript: string): boolean {
+  return classifyInstantCasualPlayReflex(rawTranscript) !== null;
 }
 
 export function matchInstantInteractiveControlReflex(
@@ -179,7 +201,7 @@ export function matchInstantInteractiveControlReflex(
 }
 
 export function isExplicitWindowCloseIntent(rawTranscript: string): boolean {
-  const clean = rawTranscript.replace(/\s+/g, ' ').trim();
+  const clean = normalizeCjkSpaces(rawTranscript);
   if (!clean || clean.length > 96) return false;
   if (
     /(?:[?？]|怎么|如何|\bhow\s+to\b|\bdon'?t\b|\bdo\s+not\b|\bnever\b|不要|别关|不用关|先别)/i.test(
@@ -205,7 +227,7 @@ const EXPLICIT_WORKER_STOP_RE =
   /(?:停止|停下来|停一下|停掉|别跑了|别做了|不用做了|别刷了|取消|中止|终止|中断|算了|停手|\bstop\b|\bcancel\b|\babort\b|\bhalt\b|\bterminate\b|\bkill\b|^(?:好了?|请|先)?(?:停|别动|别玩了)(?:吧|啊|呀)?[。！!.,\s]*$)/i;
 
 export function isExplicitWorkerStopIntent(rawTranscript: string): boolean {
-  const clean = rawTranscript.replace(/\s+/g, ' ').trim();
+  const clean = normalizeCjkSpaces(rawTranscript);
   if (!clean || clean.length > 120) return false;
   if (WORKER_STOP_NEGATION_RE.test(clean)) return false;
   return EXPLICIT_WORKER_STOP_RE.test(clean);

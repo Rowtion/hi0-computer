@@ -18,6 +18,12 @@ const StandaloneArtifactViewer = lazy(() =>
   })),
 );
 
+const AgentCursorLab = lazy(() =>
+  import('./components/AgentCursorLab').then((m) => ({
+    default: m.AgentCursorLab,
+  })),
+);
+
 function getStandaloneArtifactIdFromLocation(): string | null {
   if (typeof window === 'undefined') return null;
   try {
@@ -25,6 +31,15 @@ function getStandaloneArtifactIdFromLocation(): string | null {
     return /^[a-z2-7]{26}$/.test(raw) ? raw : null;
   } catch {
     return null;
+  }
+}
+
+function isAgentCursorLabLocation(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return new URLSearchParams(window.location.search).get('lab')?.trim() === 'cursor';
+  } catch {
+    return false;
   }
 }
 
@@ -66,6 +81,7 @@ const loadMotionFeatures = () =>
   import('./lib/motion-features').then((mod) => mod.default);
 
 const standaloneArtifactId = getStandaloneArtifactIdFromLocation();
+const showAgentCursorLab = !standaloneArtifactId && isAgentCursorLabLocation();
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
@@ -78,6 +94,10 @@ createRoot(document.getElementById('root')!).render(
                 {standaloneArtifactId ? (
                   <Suspense fallback={null}>
                     <StandaloneArtifactViewer artifactId={standaloneArtifactId} />
+                  </Suspense>
+                ) : showAgentCursorLab ? (
+                  <Suspense fallback={null}>
+                    <AgentCursorLab />
                   </Suspense>
                 ) : (
                   <App />

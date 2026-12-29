@@ -74,7 +74,6 @@ swiftc -O -target arm64-apple-macosx15.0 \
   -framework AVFoundation \
   -framework Security \
   "$ROOT_DIR/apps/mac-shell/Sources/MacShellCore/"*.swift \
-  "$ROOT_DIR/apps/mac-shell/Sources/LifecycleGuards.swift" \
   "$ROOT_DIR/apps/mac-shell/Sources/main.swift" \
   -o "$MACOS_DIR/Hi0"
 
@@ -282,7 +281,13 @@ if [[ "${HI0_BUNDLE_RUNTIME:-0}" == "1" ]]; then
   rm -rf "$DEPLOY_TMP"
   trap - EXIT
   # Strip pnpm package-manager metadata (.modules.yaml embeds builder machine's local storeDir path)
+  # and TypeScript declaration/sourcemap dev artifacts not used at Node runtime
   find "$RUNTIME_DIR" -name '.modules.yaml' -type f -delete
+  find "$RUNTIME_DIR/packages" -type f \( \
+    -name '*.d.ts' -o -name '*.d.mts' -o -name '*.d.cts' \
+    -o -name '*.js.map' -o -name '*.mjs.map' -o -name '*.cjs.map' \
+    -o -name '*.d.ts.map' -o -name '*.tsbuildinfo' \
+  \) -delete
   cp -R "$ROOT_DIR/apps/space-console/dist" "$RUNTIME_DIR/apps/space-console/dist"
   if [[ -d "$ROOT_DIR/skills" ]]; then
     cp -R "$ROOT_DIR/skills" "$RUNTIME_DIR/skills"

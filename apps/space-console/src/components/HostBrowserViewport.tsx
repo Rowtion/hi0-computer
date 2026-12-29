@@ -997,6 +997,7 @@ export function HostBrowserViewport({
   const keyboardHintId = useId();
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const canvasCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const wakeReconnectRef = useRef<(force?: boolean) => void>(() => {});
@@ -1197,7 +1198,7 @@ export function HostBrowserViewport({
     ) {
       return;
     }
-    const dpr = Math.min(Math.max(window.devicePixelRatio || 2, 1), 3);
+    const dpr = Math.min(Math.max(window.devicePixelRatio || 2, 1), 2);
     const sig = `${target.width}x${target.height}@${dpr}`;
     const sv = serverViewportRef.current;
     const serverMatchesTarget = Boolean(
@@ -1358,10 +1359,19 @@ export function HostBrowserViewport({
     let pendingFrame: DecodedHostBrowserFrame | null = null;
     let decoding = false;
 
+    const getCanvasCtx = (canvas: HTMLCanvasElement): CanvasRenderingContext2D | null => {
+      if (canvasCtxRef.current && canvasCtxRef.current.canvas === canvas) {
+        return canvasCtxRef.current;
+      }
+      const nextCtx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+      canvasCtxRef.current = nextCtx;
+      return nextCtx;
+    };
+
     const drawDecodedFrame = async (frame: DecodedHostBrowserFrame) => {
       const canvas = canvasRef.current;
       if (!canvas || disposed) return;
-      const ctx = canvas.getContext('2d');
+      const ctx = getCanvasCtx(canvas);
       if (!ctx) return;
 
       const syncDecodedFrameMetrics = (decodedWidth: number, decodedHeight: number) => {
@@ -1426,7 +1436,7 @@ export function HostBrowserViewport({
           img.onload = () => {
             if (!disposed && canvasRef.current) {
               const target = canvasRef.current;
-              const targetCtx = target.getContext('2d');
+              const targetCtx = getCanvasCtx(target);
               if (targetCtx) {
                 const w = img.naturalWidth || frame.width;
                 const h = img.naturalHeight || frame.height;

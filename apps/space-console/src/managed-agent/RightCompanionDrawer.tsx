@@ -10,7 +10,10 @@ import type {
   ManagedSessionSummary,
   ManagedStreamingTurnState,
 } from './types';
-import type { ManagedPromptImageAttachment } from './useManagedAgent';
+import {
+  useManagedSessionStreaming,
+  type ManagedPromptImageAttachment,
+} from './useManagedAgent';
 import './right-companion-drawer.css';
 
 export interface RightCompanionDrawerProps {
@@ -22,7 +25,8 @@ export interface RightCompanionDrawerProps {
   prefillDraft?: { text: string; seq: number } | null;
   configured: boolean;
   session: ManagedSessionDetail | ManagedSessionSummary | null;
-  streaming: ManagedStreamingTurnState | null;
+  /** Optional streaming override (used by unit tests); when omitted, subscribes locally so root `App` stays 0Hz during token streaming. */
+  streaming?: ManagedStreamingTurnState | null;
   artifactsBySessionId?: ReadonlyMap<string, Hi0ImLinkedArtifactInfo>;
   sending?: boolean;
   lastError?: string | null;
@@ -74,6 +78,10 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
   onOpenAgentSettings,
 }: RightCompanionDrawerProps) {
   const { t } = useI18n();
+  const liveStreaming = useManagedSessionStreaming(
+    open && streaming === undefined ? (session?.id ?? null) : null,
+  );
+  const effectiveStreaming = streaming !== undefined ? streaming : liveStreaming;
 
   useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.AGENT_ACTIVITY_DRAWER, () => {
     onOpenChange(false);
@@ -118,7 +126,7 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
           <Hi0ImPanel
             configured={configured}
             session={session}
-            streaming={streaming}
+            streaming={effectiveStreaming}
             artifactsBySessionId={artifactsBySessionId}
             focusInputSeq={focusInputSeq}
             prefillDraft={prefillDraft}

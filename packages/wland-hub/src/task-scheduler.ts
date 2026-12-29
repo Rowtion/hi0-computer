@@ -6,6 +6,7 @@ import {
   type ManagedScheduleMisfirePolicy,
   type ManagedSessionDetail,
   type ManagedSessionKind,
+  type ManagedSessionSummary,
   type ManagedTaskPriority,
   type ManagedTaskSchedule,
   type ManagedTaskScheduleStatus,
@@ -125,6 +126,7 @@ export interface ManagedTaskSchedulerBackend {
   isSessionActive?(sessionId: string): boolean;
   listActiveSessionIds?(): string[];
   getSession(sessionId: string): ManagedSessionDetail | null;
+  getSessionSummary?(sessionId: string): ManagedSessionSummary | null;
   createSession(input?: {
     title?: string;
     sessionKind?: ManagedSessionKind;
@@ -245,7 +247,9 @@ export class ManagedTaskScheduler {
       try {
         const curTask = this.backend.getQueuedTask(taskId);
         if (curTask && curTask.status === 'running') {
-          const sess = this.backend.getSession(info.sessionId);
+          const sess = this.backend.getSessionSummary
+            ? this.backend.getSessionSummary(info.sessionId)
+            : this.backend.getSession(info.sessionId);
           const now = this.safeNow();
           if (sess?.status === 'cancelled') {
             this.backend.updateQueuedTask(taskId, {
@@ -500,7 +504,11 @@ export class ManagedTaskScheduler {
         continue;
       }
       try {
-        const sess = task.sessionId ? this.backend.getSession(task.sessionId) : null;
+        const sess = task.sessionId
+          ? this.backend.getSessionSummary
+            ? this.backend.getSessionSummary(task.sessionId)
+            : this.backend.getSession(task.sessionId)
+          : null;
         if (sess?.status === 'running' || sess?.status === 'waiting_question') {
           continue;
         }
@@ -596,7 +604,12 @@ export class ManagedTaskScheduler {
         this.acquireAgentControlIfUnlocked();
 
         targetSessionId = claimed.sessionId;
-        if (!targetSessionId || !this.backend.getSession(targetSessionId)) {
+        const existingTarget = targetSessionId
+          ? this.backend.getSessionSummary
+            ? this.backend.getSessionSummary(targetSessionId)
+            : this.backend.getSession(targetSessionId)
+          : null;
+        if (!targetSessionId || !existingTarget) {
           const created = this.backend.createSession({
             title: claimed.title,
             sessionKind: 'task',

@@ -1596,7 +1596,7 @@ test('Wave 1 HostBrowserManager: switchProfileDir, idle shutdown timer, screenca
   };
 
   assert.equal(DEFAULT_HOST_BROWSER_IDLE_MS, 0);
-  assert.equal(DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY, 95);
+  assert.equal(DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY, 82);
 
   const mgr = new HostBrowserManager({
     profileDir: profileA,
@@ -1642,7 +1642,7 @@ test('Wave 1 HostBrowserManager: switchProfileDir, idle shutdown timer, screenca
 
     const startSc = cdpSent.find((c) => c.method === 'Page.startScreencast');
     assert.ok(startSc, 'Expected Page.startScreencast to be sent');
-    assert.equal(startSc.params?.quality, 95);
+    assert.equal(startSc.params?.quality, 82);
     assert.equal(startSc.params?.maxWidth, 1200);
     assert.equal(startSc.params?.maxHeight, 3200, 'Tall narrow sidebar @2x must NOT be truncated to 2560');
 
@@ -3218,15 +3218,10 @@ test('HostBrowserManager: gates background load snapshots and settle timers on a
     assert.ok((internals.tabs.get(tab2Id)?.snapshotSeq ?? 0) > 0, 'snapshotSeq must increment for active UI session');
     assert.equal(internals.tabSnapshotSettleTimers.has(tab2Id), true, '750ms settle timer must be scheduled');
 
-    // +750ms pass
+    // +750ms single settle pass (no redundant 3rd +2,200ms capture storm)
     await new Promise((r) => setTimeout(r, 800));
     assert.equal(captureCalls.length, beforeTab2 + 2, 'Active UI subscriber must run +750ms settle pass');
-    assert.equal(internals.tabSnapshotSettleTimers.has(tab2Id), true, 'Late +2,200ms settle timer must be scheduled');
-
-    // +2,200ms pass (+1,450ms after the 750ms timer)
-    await new Promise((r) => setTimeout(r, 1_550));
-    assert.equal(captureCalls.length, beforeTab2 + 3, 'Active UI subscriber must run +2,200ms late settle pass');
-    assert.equal(internals.tabSnapshotSettleTimers.has(tab2Id), false, 'Settle timer must clear after late pass');
+    assert.equal(internals.tabSnapshotSettleTimers.has(tab2Id), false, 'Settle timer must clear after single +750ms pass');
 
     // 4. Unsubscribing the last UI subscriber during 0-2.2s cancels pending settle timers
     const unsubFrames = mgr.subscribeFrames(() => undefined);
