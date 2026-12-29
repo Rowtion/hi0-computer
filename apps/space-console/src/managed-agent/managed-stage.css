@@ -303,6 +303,36 @@
   justify-content: center;
   text-align: center;
   font-family: var(--font-ui);
+  opacity: 1;
+  transition:
+    opacity 160ms var(--md-sys-motion-easing-standard),
+    left var(--md-sys-motion-duration-medium) var(--md-sys-motion-easing-emphasized-decelerate),
+    right var(--md-sys-motion-duration-medium) var(--md-sys-motion-easing-emphasized-decelerate);
+}
+
+.hi0-spirit-text-receipt[data-hidden-by-popover='true'],
+:root:has(.hi0-workspace-strip-host[data-popover-open='true']) .hi0-spirit-text-receipt {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.hi0-spirit-text-receipt[data-hidden-by-popover='true'] .hi0-spirit-text-receipt__pill,
+:root:has(.hi0-workspace-strip-host[data-popover-open='true']) .hi0-spirit-text-receipt .hi0-spirit-text-receipt__pill {
+  pointer-events: none;
+}
+
+.hi0-spirit-text-receipt[data-companion-open='true'] {
+  z-index: 4241;
+}
+
+.hi0-spirit-text-receipt[data-companion-open='true'][data-companion-side='right'] {
+  left: 84px;
+  right: 424px;
+}
+
+.hi0-spirit-text-receipt[data-companion-open='true'][data-companion-side='left'] {
+  left: 424px;
+  right: 84px;
 }
 
 :root[data-hi0-shell='windows']:not([data-hi0-fullscreen='true']) .hi0-spirit-text-receipt[data-placement='top'] {
@@ -310,7 +340,7 @@
 }
 
 @media (min-width: 1120px) {
-  .hi0-spirit-text-receipt[data-placement='top']:not([data-occluded='true']) {
+  .hi0-spirit-text-receipt[data-placement='top']:not([data-occluded='true']):not([data-companion-open='true']) {
     left: 340px;
     right: 340px;
   }
@@ -319,6 +349,7 @@
 .hi0-spirit-text-receipt__pill {
   position: relative;
   pointer-events: auto;
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -338,14 +369,30 @@
 .hi0-spirit-text-receipt[data-occluded='true'] .hi0-spirit-text-receipt__pill {
   padding: 4px 14px;
   border-radius: var(--radius-md);
-  max-width: min(680px, calc(100vw - 136px));
-  background: color-mix(in oklab, var(--md-sys-color-surface) 64%, transparent);
+  max-width: min(680px, 100%);
+  background: color-mix(in oklab, var(--hi0-overlay) 92%, transparent);
+  border: 1px solid var(--hi0-border-subtle);
   box-shadow: var(--hi0-shadow-resting);
 }
 
-.hi0-spirit-text-receipt[data-occluded='true'][data-tone='light'] .hi0-spirit-text-receipt__pill {
-  background: color-mix(in oklab, var(--hi0-card) 84%, transparent);
-  box-shadow: var(--hi0-shadow-resting);
+:root:not([data-theme='dark']) .hi0-spirit-text-receipt[data-occluded='true'][data-tone='dark']:not([data-error='true']) .hi0-spirit-text-receipt__pill,
+:root[data-theme='dark'] .hi0-spirit-text-receipt[data-occluded='true'][data-tone='light']:not([data-error='true']) .hi0-spirit-text-receipt__pill {
+  background: color-mix(in oklab, var(--md-sys-color-inverse-surface) 92%, transparent);
+}
+
+/* Localized matte polarity-conflict scrim for custom subtitle ink colors (zero backdrop-filter blur) */
+.hi0-spirit-text-receipt[data-scrim='dark'] .hi0-spirit-text-receipt__pill,
+.hi0-spirit-text-receipt[data-scrim='light'] .hi0-spirit-text-receipt__pill {
+  padding: 6px 16px;
+  border-radius: var(--md-sys-shape-corner-lg);
+}
+
+.hi0-spirit-text-receipt[data-scrim='dark'] .hi0-spirit-text-receipt__pill {
+  background: color-mix(in oklab, var(--md-sys-color-scrim) 88%, transparent);
+}
+
+.hi0-spirit-text-receipt[data-scrim='light'] .hi0-spirit-text-receipt__pill {
+  background: color-mix(in oklab, white 96%, transparent);
 }
 
 .hi0-spirit-text-receipt[data-error='true'] .hi0-spirit-text-receipt__pill {
@@ -421,6 +468,15 @@
   transition: opacity 140ms ease, background-color 120ms ease;
 }
 
+.hi0-spirit-text-receipt[data-occluded='true'] .hi0-spirit-text-receipt__close,
+.hi0-spirit-text-receipt[data-companion-open='true'] .hi0-spirit-text-receipt__close {
+  position: static;
+  left: auto;
+  top: auto;
+  transform: none;
+  flex-shrink: 0;
+}
+
 .hi0-spirit-text-receipt[data-tone='light'] .hi0-spirit-text-receipt__close {
   background: color-mix(in oklab, var(--hi0-card) 72%, transparent);
   color: var(--hi0-ink-strong);
@@ -444,6 +500,14 @@
     left: 24px;
     right: 24px;
   }
+
+  .hi0-spirit-text-receipt__close {
+    position: static;
+    left: auto;
+    top: auto;
+    transform: none;
+    flex-shrink: 0;
+  }
 }
 
 @media (forced-colors: active) {
@@ -460,6 +524,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .hi0-spirit-text-receipt,
   .hi0-spirit-text-receipt__pill,
   .hi0-spirit-text-receipt__more,
   .hi0-spirit-text-receipt__close {
