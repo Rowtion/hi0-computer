@@ -114,47 +114,14 @@ jobs:
             echo "is_draft=$IS_DRAFT"
           } >> "$GITHUB_OUTPUT"
 
-  verify-workspace:
-    name: Verify Workspace (Build, Typecheck, Checks & Tests)
+  verify-gates:
+    name: Verify Gates
     needs: [validate]
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version-file: .node-version
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build workspace
-        run: pnpm build
-
-      - name: Typecheck workspace
-        run: pnpm typecheck:only
-
-      - name: Verify design system tokens
-        run: pnpm design:check
-
-      - name: Check dead code, cycles & duplicates
-        run: pnpm deadcode:check
-
-      - name: Allow Chromium user-namespace sandbox on Ubuntu 24.04 runners
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-
-      - name: Run unit tests
-        env:
-          HI0_WLAND_TEST_CONCURRENCY: '2'
-        run: pnpm -r test
+    uses: ./.github/workflows/verify-gates.yml
 
   package-macos:
     name: Package macOS DMG (arm64)
-    needs: [validate, verify-workspace]
+    needs: [validate, verify-gates]
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
@@ -169,6 +136,14 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Cache SwiftPM build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/mac-shell/.build
+          key: swiftpm-${{ runner.os }}-${{ hashFiles('apps/mac-shell/Package.swift', 'apps/mac-shell/Sources/**/*.swift', 'apps/mac-shell/Tests/**/*.swift') }}
+          restore-keys: |
+            swiftpm-${{ runner.os }}-
 
       - name: Test Swift mac-shell unit tests
         shell: bash
@@ -307,7 +282,7 @@ jobs:
 
   package-windows:
     name: Package Windows Installer (${{ matrix.arch }})
-    needs: [validate, verify-workspace]
+    needs: [validate, verify-gates]
     runs-on: windows-latest
     timeout-minutes: 30
     strategy:
@@ -605,6 +580,8 @@ jobs:
           RELEASE_TAG: ${{ needs.validate.outputs.tag }}
           RELEASE_REPO: ${{ github.repository }}
           SHOULD_PUBLISH: ${{ needs.validate.outputs.should_publish }}
+          IS_PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+          IS_DRAFT: ${{ needs.validate.outputs.is_draft }}
           HI0_UPDATE_PRIVATE_KEY: ${{ secrets.HI0_UPDATE_PRIVATE_KEY }}
           HI0_UPDATE_PUBLIC_KEY: ${{ secrets.HI0_UPDATE_PUBLIC_KEY }}
         run: |
@@ -618,6 +595,9 @@ jobs:
           )
           if [[ "$SHOULD_PUBLISH" == "true" ]]; then
             MANIFEST_ARGS+=(--require-signature)
+            if [[ "$IS_PRERELEASE" != "true" && "$IS_DRAFT" != "true" ]]; then
+              MANIFEST_ARGS+=(--download-base-url "https://dl.hi0.dev/releases/${RELEASE_TAG}")
+            fi
           fi
           node --import tsx scripts/generate-release-manifest.mjs "${MANIFEST_ARGS[@]}"
           (cd release-assets && sha256sum -c SHA256SUMS.txt)
@@ -672,12 +652,17 @@ jobs:
     needs: [validate, prepare-manifest]
     if: needs.validate.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
+    environment: release
     timeout-minutes: 15
     permissions:
       contents: write
       id-token: write
       attestations: write
     steps:
+      - name: Checkout repository for post-publish verification
+        if: needs.validate.outputs.prerelease != 'true' && needs.validate.outputs.is_draft != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
       - name: Download combined release bundle artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -767,3 +752,186 @@ jobs:
             fi
             gh release create "$RELEASE_TAG" --repo "${GITHUB_REPOSITORY}" "${ASSETS[@]}" "${CREATE_ARGS[@]}"
           fi
+
+      - name: Publish installers and signed latest.json to dl.hi0.dev (R2)
+        if: needs.validate.outputs.prerelease != 'true' && needs.validate.outputs.is_draft != 'true'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          IS_PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+          IS_DRAFT: ${{ needs.validate.outputs.is_draft }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: 'true'
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: |
+          set -euo pipefail
+          if [[ "$IS_PRERELEASE" == "true" || "$IS_DRAFT" == "true" ]]; then
+            echo "Skipping dl.hi0.dev latest.json publish for draft or prerelease ($RELEASE_TAG)."
+            exit 0
+          fi
+
+          for var_name in R2_ACCOUNT_ID R2_BUCKET AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
+            if [[ -z "${!var_name:-}" ]]; then
+              echo "Error: Required release environment secret is missing ($var_name)." >&2
+              exit 1
+            fi
+          done
+
+          R2_ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          shopt -s nullglob
+          VERSIONED_ASSETS=(
+            "release-assets/Hi0-${RELEASE_VERSION}.dmg"
+            release-assets/Hi0-"${RELEASE_VERSION}"-win-*-setup.exe
+            release-assets/Hi0-"${RELEASE_VERSION}"-win-*-portable.zip
+            "release-assets/SHA256SUMS.txt"
+          )
+
+          if ((${#VERSIONED_ASSETS[@]} < 4)); then
+            echo "Error: Expected at least 4 versioned release assets before R2 upload, found ${#VERSIONED_ASSETS[@]}." >&2
+            exit 1
+          fi
+
+          for asset in "${VERSIONED_ASSETS[@]}"; do
+            if [[ ! -f "$asset" ]]; then
+              echo "Error: Missing expected release asset for R2 upload: $asset" >&2
+              exit 1
+            fi
+            file_name="$(basename "$asset")"
+            content_type="application/octet-stream"
+            case "$file_name" in
+              *.txt) content_type="text/plain; charset=utf-8" ;;
+              *.zip) content_type="application/zip" ;;
+            esac
+            echo "Uploading $file_name to s3://${R2_BUCKET}/releases/${RELEASE_TAG}/${file_name}..."
+            aws s3 cp "$asset" "s3://${R2_BUCKET}/releases/${RELEASE_TAG}/${file_name}" \
+              --endpoint-url "$R2_ENDPOINT" \
+              --content-type "$content_type" \
+              --cache-control "public, max-age=31536000, immutable"
+          done
+
+          echo "Uploading signed latest.json to s3://${R2_BUCKET}/releases/latest.json..."
+          aws s3 cp "release-assets/latest.json" "s3://${R2_BUCKET}/releases/latest.json" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --content-type "application/json" \
+            --cache-control "public, max-age=60, must-revalidate"
+
+      - name: Setup pnpm for post-publish verification
+        if: needs.validate.outputs.prerelease != 'true' && needs.validate.outputs.is_draft != 'true'
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Setup Node.js for post-publish verification
+        if: needs.validate.outputs.prerelease != 'true' && needs.validate.outputs.is_draft != 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - name: Verify live dl.hi0.dev latest.json signature and asset URLs
+        if: needs.validate.outputs.prerelease != 'true' && needs.validate.outputs.is_draft != 'true'
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          HI0_UPDATE_PUBLIC_KEY: ${{ secrets.HI0_UPDATE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --filter @hi0/wland-hub... build
+          env -u HI0_UPDATE_PUBLIC_KEY RELEASE_VERSION="$RELEASE_VERSION" node --input-type=module <<'EOF'
+            import { DEFAULT_UPDATE_PUBLIC_KEYS } from "./packages/wland-hub/dist/update-checker.js";
+            import { verifyReleaseManifestSignature } from "./packages/wland-hub/dist/update-signature.js";
+
+            if (!Array.isArray(DEFAULT_UPDATE_PUBLIC_KEYS) || DEFAULT_UPDATE_PUBLIC_KEYS.length === 0) {
+              console.error("Error: DEFAULT_UPDATE_PUBLIC_KEYS must be non-empty for post-publish verification.");
+              process.exit(1);
+            }
+
+            const expectedVersion = String(process.env.RELEASE_VERSION || "").trim();
+            const manifestUrl = "https://dl.hi0.dev/releases/latest.json";
+            const maxAttempts = 6;
+            let manifest = null;
+            let lastErr = null;
+
+            for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+              try {
+                const res = await fetch(manifestUrl, { cache: "no-store" });
+                if (res.status !== 200) {
+                  throw new Error(`GET ${manifestUrl} returned HTTP ${res.status}`);
+                }
+                const candidate = await res.json();
+                if (candidate?.version !== expectedVersion) {
+                  throw new Error(`Expected live version ${expectedVersion}, got ${candidate?.version ?? "missing"}`);
+                }
+                manifest = candidate;
+                lastErr = null;
+                break;
+              } catch (err) {
+                lastErr = err;
+                if (attempt < maxAttempts) {
+                  console.log(`Waiting for CDN propagation (${attempt}/${maxAttempts}): ${err instanceof Error ? err.message : String(err)}`);
+                  await new Promise((r) => setTimeout(r, 10_000));
+                }
+              }
+            }
+
+            if (!manifest) {
+              console.error(`Error: Live manifest check failed: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`);
+              process.exit(1);
+            }
+
+            const sig = typeof manifest.signature === "string" ? manifest.signature.trim() : "";
+            const sigAlg = typeof manifest.signatureAlg === "string" ? manifest.signatureAlg.trim() : "";
+            if (!sig || !sigAlg) {
+              console.error("Error: Live latest.json is missing non-empty signature or signatureAlg.");
+              process.exit(1);
+            }
+
+            let matched = false;
+            let lastReason = "verification failed";
+            for (const key of DEFAULT_UPDATE_PUBLIC_KEYS) {
+              const verification = verifyReleaseManifestSignature(manifest, key);
+              if (verification.valid) {
+                matched = true;
+                break;
+              }
+              if (verification.reason) lastReason = verification.reason;
+            }
+            if (!matched) {
+              console.error("Error: Live latest.json failed Ed25519 verification against DEFAULT_UPDATE_PUBLIC_KEYS: " + lastReason);
+              process.exit(1);
+            }
+
+            const platforms = manifest.platforms && typeof manifest.platforms === "object" ? manifest.platforms : {};
+            const entries = Object.entries(platforms);
+            if (entries.length === 0) {
+              console.error("Error: Live latest.json has no platform entries.");
+              process.exit(1);
+            }
+
+            for (const [platformKey, entry] of entries) {
+              const url = typeof entry?.url === "string" ? entry.url : "";
+              if (!url.startsWith("https://dl.hi0.dev/")) {
+                console.error(`Error: Platform ${platformKey} URL must point to https://dl.hi0.dev/: ${url}`);
+                process.exit(1);
+              }
+              const head = await fetch(url, { method: "HEAD", cache: "no-store" });
+              if (head.status !== 200) {
+                console.error(`Error: HEAD ${url} (${platformKey}) returned HTTP ${head.status}`);
+                process.exit(1);
+              }
+              const contentLength = Number(head.headers.get("content-length") || 0);
+              const expectedBytes = typeof entry?.sizeBytes === "number" ? entry.sizeBytes : 0;
+              if (expectedBytes > 0 && contentLength !== expectedBytes) {
+                console.error(`Error: Content-Length mismatch for ${url}: expected ${expectedBytes}, got ${contentLength}`);
+                process.exit(1);
+              }
+              console.log(`Verified live ${platformKey}: ${url} (${contentLength} bytes)`);
+            }
+
+            console.log(`Verified live ${manifestUrl} v${manifest.version} against ${DEFAULT_UPDATE_PUBLIC_KEYS.length} pinned DEFAULT_UPDATE_PUBLIC_KEYS entry(s).`);
+          EOF

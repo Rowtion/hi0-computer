@@ -1,4 +1,4 @@
-import { memo, useMemo, useRef, type CSSProperties } from 'react';
+import { memo, useMemo, type CSSProperties } from 'react';
 import { Layers, LayoutGrid, Settings } from 'lucide-react';
 import {
   DEFAULT_SHELL_STYLE,
@@ -6,7 +6,7 @@ import {
   type Hi0ShellStyleSpec,
 } from '@hi0/protocol';
 import { useI18n } from '../i18n';
-import { ChromeButton, Tooltip, useInertSubtree } from '../ui';
+import { ChromeButton, InertLayer, Tooltip } from '../ui';
 import './hi0-shell-rail.css';
 
 export interface Hi0ShellRailProps {
@@ -38,8 +38,6 @@ export const Hi0ShellRail = memo(function Hi0ShellRail({
   onOpenControlCenter,
 }: Hi0ShellRailProps) {
   const { t } = useI18n();
-  const navRef = useRef<HTMLElement | null>(null);
-  useInertSubtree(navRef, receded);
 
   const customTokenVars = useMemo<CSSProperties>(() => {
     const vars: Record<string, string> = {};
@@ -70,7 +68,6 @@ export const Hi0ShellRail = memo(function Hi0ShellRail({
 
   const isSplit = shellStyle.layout === 'split';
   const tooltipSide = shellStyle.edge === 'right' ? 'left' : 'right';
-  const isSsr = typeof window === 'undefined' || typeof document === 'undefined';
   const artifactsLabel = t('shellRail.artifactsAria' as never);
   const appsLabel = t('shellRail.appsAria' as never);
   const settingsLabel = t('shellRail.settingsAria' as never);
@@ -127,13 +124,12 @@ export const Hi0ShellRail = memo(function Hi0ShellRail({
       {safeScopedCss ? (
         <style data-hi0-shell-scoped="true">{safeScopedCss}</style>
       ) : null}
-      <nav
-        ref={navRef}
+      <InertLayer
+        as="nav"
+        active={receded}
         className="hi0-m3-rail"
         data-hi0-shell="true"
         aria-label={t('shellRail.aria' as never)}
-        aria-hidden={receded}
-        inert={isSsr && receded ? true : undefined}
         data-shell-form={shellStyle.form}
         data-shell-edge={shellStyle.edge}
         data-shell-layout={shellStyle.layout}
@@ -154,7 +150,7 @@ export const Hi0ShellRail = memo(function Hi0ShellRail({
             </div>
           </div>
         )}
-      </nav>
+      </InertLayer>
     </>
   );
 });

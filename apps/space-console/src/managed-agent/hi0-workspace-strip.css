@@ -11,7 +11,7 @@
   position: fixed;
   top: 12px;
   left: 84px;
-  right: 84px;
+  right: max(84px, calc(var(--hi0-shell-safe-right, 0px) + 12px));
   z-index: 4565;
   display: flex;
   justify-content: center;
@@ -405,6 +405,7 @@
   pointer-events: auto;
   margin-top: 10px;
   width: min(420px, calc(100vw - 36px));
+  max-height: calc(100vh - 88px);
   padding: 16px 18px 14px;
   box-sizing: border-box;
   border-radius: var(--md-sys-shape-corner-xl);
@@ -417,6 +418,7 @@
   display: flex;
   flex-direction: column;
   gap: 11px;
+  overflow: hidden;
 }
 
 @media (prefers-reduced-motion: no-preference) {
@@ -441,6 +443,7 @@
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-shrink: 0;
   overflow-x: auto;
   scrollbar-width: none;
   padding-bottom: 2px;
@@ -477,6 +480,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  flex-shrink: 0;
 }
 
 .hi0-execution-popover__title-wrap {
@@ -509,6 +513,7 @@
   font-size: 13px;
   line-height: 1.45;
   color: var(--md-sys-color-on-surface-variant);
+  flex-shrink: 0;
 }
 
 .hi0-execution-popover__steps {
@@ -521,6 +526,7 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
+  flex-shrink: 0;
 }
 
 .hi0-execution-popover__step {
@@ -582,25 +588,13 @@
 }
 
 .hi0-execution-popover__question {
-  padding: 10px 12px;
-  border-radius: var(--md-sys-shape-corner-md);
-  background: var(--hi0-warning-soft);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.hi0-execution-popover__question-text {
-  margin: 0;
-  font-size: 12.5px;
-  line-height: 1.45;
-  color: var(--md-sys-color-on-surface);
-}
-
-.hi0-execution-popover__question-options {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: min(46vh, 360px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  user-select: text;
 }
 
 .hi0-execution-popover__footer {
@@ -609,6 +603,7 @@
   justify-content: space-between;
   gap: 10px;
   padding-top: 2px;
+  flex-shrink: 0;
 }
 
 .hi0-execution-popover__hint {
@@ -671,7 +666,11 @@
 
 .hi0-mission-band {
   width: 100%;
-  padding: 20px 28px 18px;
+  padding:
+    calc(20px + var(--hi0-shell-safe-top, 0px))
+    calc(28px + var(--hi0-shell-safe-right, 0px))
+    18px
+    calc(28px + var(--hi0-shell-safe-left, 0px));
   box-sizing: border-box;
   background: var(--hi0-os-surface-bg);
   border-bottom: 1px solid var(--hi0-os-surface-border);

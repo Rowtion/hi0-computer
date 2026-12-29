@@ -89,7 +89,7 @@ test('Cold-start SpiritOrbDock AudioContext pre-unlock, handoff, silent-start cl
   const activeHooks: Array<{ stop: () => void }> = [];
 
   try {
-    // 1. Synchronous pre-unlock helper creates/reuses AudioContext (and webkitAudioContext) and disposes cleanly
+    // 1. Synchronous pre-unlock helper creates/reuses AudioContext and disposes cleanly
     {
       const created: Array<{
         state: AudioContextState;
@@ -118,11 +118,11 @@ test('Cold-start SpiritOrbDock AudioContext pre-unlock, handoff, silent-start cl
       }
 
       (globalThis as { window?: unknown }).window = {
-        webkitAudioContext: MockSyncAudioContext,
+        AudioContext: MockSyncAudioContext,
       };
       const ref: { current: AudioContext | null } = { current: null };
       const first = preUnlockAudioContext(ref);
-      assert.ok(first, 'preUnlockAudioContext must support webkitAudioContext fallback');
+      assert.ok(first, 'preUnlockAudioContext must create an AudioContext');
       assert.equal(created.length, 1);
       assert.equal(created[0]!.resumeCalls, 1, 'must invoke resume() synchronously');
       assert.equal(ref.current, first);
@@ -1526,8 +1526,7 @@ test('Independent Skydive-style LiveSubtitleOverlay voice styling, Q2 minimal ca
   );
   resetSpatialDeliverableForTest();
 
-  // 6. Saved `hi0-ui` deliverables in Outputs (`SpaceOutputsBoard` snippet + `SpaceQuickLookOverlay` interactive compilation)
-  const { formatOutputPreviewSnippet } = await import('../src/lib/outputs-model');
+  // 6. Saved `hi0-ui` deliverables in Outputs (`SpaceQuickLookOverlay` interactive compilation)
   const { SpaceQuickLookOverlay } = await import('../src/components/SpaceQuickLookOverlay');
   const { ManagedMarkdown } = await import('../src/managed-agent/ManagedMarkdown');
 
@@ -1586,12 +1585,6 @@ test('Independent Skydive-style LiveSubtitleOverlay voice styling, Q2 minimal ca
     '```',
     '',
   ].join('\n');
-
-  const previewSnippet = formatOutputPreviewSnippet(archivedHi0UiMarkdown);
-  assert.doesNotMatch(previewSnippet, /```hi0-ui|"version"\s*:/);
-  assert.match(previewSnippet, /Interactive display latency model/);
-  assert.match(previewSnippet, /Calculator · Specs/);
-  assert.match(previewSnippet, /Refresh Rate/);
 
   const archivedMdHtml = renderToStaticMarkup(
     React.createElement(
@@ -1676,8 +1669,16 @@ test('Live captions strip <hidden> control tags and SpatialDeliverableCard rende
     '我为您调出棋盘，我们开始吧。',
   );
   assert.equal(
+    formatRollingLiveCaption('<hidden reason="asr">こん にち は \u3400 \u3401\n안녕 하세요 Apple 2026</hidden>'),
+    'こんにちは\u3400\u3401 안녕 하세요 Apple 2026',
+  );
+  assert.equal(
     normalizeLiveSpeechTranscript('我 为 您 调 出 棋 盘 <hidden> <noise>'),
     '我为您调出棋盘',
+  );
+  assert.equal(
+    normalizeLiveSpeechTranscript('<ctrl46 id="1">こん にち は \u3400 \u3401\n안녕 하세요   Apple 2026'),
+    'こんにちは\u3400\u3401\n안녕 하세요 Apple 2026',
   );
 
   resetSpatialDeliverableForTest();
@@ -8215,6 +8216,74 @@ test('useLiveDuplexVoice Hub frame protocol sequences: retry on abnormal live.cl
       assert.equal(env.sockets.length, 1, 'Fatal live.error must schedule 0 retries');
     }
 
+    // 5b. Legacy live.error (code: 'missing_api_key') followed by close 4400 -> normalized fatal teardown & settings redirect
+    {
+      const env = setupHarness({ configured: false });
+      const startPromise = env.hook.start();
+      assert.equal(env.sockets.length, 1);
+      env.sockets[0]!.simulateOpen();
+
+      env.sockets[0]!.simulateJsonMessage({
+        type: 'live.error',
+        code: 'missing_api_key',
+        error: 'Configure your Google Gemini API key in Settings before starting Live Voice.',
+      });
+      assert.equal(
+        env.sockets[0]!.closedWith.length,
+        1,
+        'Legacy missing_api_key must tear down immediately via releaseAllResources()',
+      );
+      assert.equal(env.sockets[0]!.onclose, null, 'Legacy missing_api_key must detach nextWs.onclose');
+      assert.equal(
+        env.getOpenSettingsCalls(),
+        1,
+        'Legacy missing_api_key with configured=false must invoke onOpenAgentSettings once',
+      );
+
+      env.sockets[0]!.simulateClose(4400, 'Google Gemini API key not configured');
+      await startPromise;
+      assert.equal(env.mic.isStopped(), true, 'Legacy missing_api_key must stop microphone tracks');
+      await new Promise((r) => setTimeout(r, 900));
+      assert.equal(env.sockets.length, 1, 'Legacy missing_api_key must schedule 0 retries');
+      assert.equal(
+        env.getOpenSettingsCalls(),
+        1,
+        'Subsequent 4400 close must not double-invoke onOpenAgentSettings',
+      );
+    }
+
+    // 5c. Direct WebSocket close 4400 without prior fatal live.error -> invokes onOpenAgentSettings only when configured=false
+    {
+      const envUnconfigured = setupHarness({ configured: false });
+      const startPromise = envUnconfigured.hook.start();
+      assert.equal(envUnconfigured.sockets.length, 1);
+      envUnconfigured.sockets[0]!.simulateOpen();
+
+      envUnconfigured.sockets[0]!.simulateClose(4400, 'Google Gemini API key not configured');
+      await startPromise;
+      assert.equal(
+        envUnconfigured.getOpenSettingsCalls(),
+        1,
+        'Direct close 4400 with configured=false must invoke onOpenAgentSettings',
+      );
+      assert.equal(envUnconfigured.mic.isStopped(), true, 'Direct close 4400 must stop microphone tracks');
+      await new Promise((r) => setTimeout(r, 900));
+      assert.equal(envUnconfigured.sockets.length, 1, 'Direct close 4400 must schedule 0 retries');
+
+      const envConfigured = setupHarness({ configured: true });
+      const startConfiguredPromise = envConfigured.hook.start();
+      assert.equal(envConfigured.sockets.length, 1);
+      envConfigured.sockets[0]!.simulateOpen();
+
+      envConfigured.sockets[0]!.simulateClose(4400, 'Google Gemini API key not configured');
+      await startConfiguredPromise;
+      assert.equal(
+        envConfigured.getOpenSettingsCalls(),
+        0,
+        'Direct close 4400 with configured=true must not auto-open settings',
+      );
+    }
+
     // 6. Verify hook source passes stored lastLiveErrorRef code/reason into handleWebSocketDisconnect
     //    and clears it on live.ready and releaseAllResources().
     {
@@ -8262,4 +8331,508 @@ test('useLiveDuplexVoice Hub frame protocol sequences: retry on abnormal live.cl
     (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame =
       prevCancelAnimationFrame;
   }
+});
+
+test('AssistantCaptionSyncScheduler enforces monotonic release order, turn isolation, fallback coalescing, and user-turn resets', async () => {
+  const { AssistantCaptionSyncScheduler } = await import(
+    '../src/managed-agent/live-voice-helpers'
+  );
+
+  interface FakeTimer {
+    id: number;
+    dueAt: number;
+    callback: () => void;
+    cancelled: boolean;
+    fired: boolean;
+  }
+
+  const createHarness = (initialNow = 10_000) => {
+    let nowMs = initialNow;
+    let nextTimerId = 1;
+    const timers = new Map<number, FakeTimer>();
+    const allTimers: FakeTimer[] = [];
+    const released: Array<{
+      assistantText?: string;
+      captionText?: string;
+      isFinal: boolean;
+      updatedAt: number;
+    }> = [];
+
+    const scheduler = new AssistantCaptionSyncScheduler({
+      now: () => nowMs,
+      setTimer: (callback, delayMs) => {
+        const id = nextTimerId++;
+        const record: FakeTimer = {
+          id,
+          dueAt: nowMs + delayMs,
+          callback,
+          cancelled: false,
+          fired: false,
+        };
+        timers.set(id, record);
+        allTimers.push(record);
+        return id as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: (timer) => {
+        const id = timer as unknown as number;
+        const record = timers.get(id);
+        if (record) {
+          record.cancelled = true;
+          timers.delete(id);
+        }
+      },
+      onRelease: (entry) => {
+        released.push(entry);
+      },
+    });
+
+    const advanceBy = (deltaMs: number) => {
+      const target = nowMs + deltaMs;
+      while (true) {
+        let nextDue: FakeTimer | null = null;
+        for (const t of timers.values()) {
+          if (t.dueAt <= target && (!nextDue || t.dueAt < nextDue.dueAt)) {
+            nextDue = t;
+          }
+        }
+        if (!nextDue) break;
+        nowMs = nextDue.dueAt;
+        timers.delete(nextDue.id);
+        nextDue.fired = true;
+        nextDue.callback();
+      }
+      nowMs = target;
+    };
+
+    return {
+      scheduler,
+      released,
+      timers,
+      allTimers,
+      advanceBy,
+      setNow: (ms: number) => {
+        nowMs = ms;
+      },
+    };
+  };
+
+  // 1. Shrinking playout latency: later chunk fires earlier, cancels older pending timer, and
+  //    even a manually invoked stale callback is dropped by seq <= lastReleasedSeq.
+  {
+    const h = createHarness(10_000);
+    h.scheduler.notifyVoicedAudio(600);
+    h.scheduler.schedule(
+      'q1',
+      { assistantText: 'Hello', captionText: 'Hello', isFinal: false, updatedAt: 10_000 },
+      { estimatedPlayoutLatencyMs: 600 },
+    );
+    const firstTimer = h.allTimers[0]!;
+    assert.ok(firstTimer, 'first chunk must schedule a timer');
+
+    h.advanceBy(100);
+    h.scheduler.schedule(
+      'q1',
+      { assistantText: 'Hello world', captionText: 'Hello world', isFinal: true, updatedAt: 10_100 },
+      { estimatedPlayoutLatencyMs: 200 },
+    );
+
+    h.advanceBy(200);
+    assert.deepEqual(
+      h.released.map((e) => e.assistantText),
+      ['Hello world'],
+      'later chunk with shorter latency must release without being overwritten',
+    );
+    assert.equal(firstTimer.cancelled, true, 'older pending timer must be cancelled on newer release');
+
+    h.advanceBy(500);
+    firstTimer.callback();
+    assert.deepEqual(
+      h.released.map((e) => e.assistantText),
+      ['Hello world'],
+      'stale earlier callback must be dropped even if invoked directly',
+    );
+  }
+
+  // 2. Immediate delayMs <= 20 release cancels older pending timers in the same turn.
+  {
+    const h = createHarness(20_000);
+    h.scheduler.notifyVoicedAudio(500);
+    h.scheduler.schedule(
+      'q1',
+      { assistantText: 'Draft', captionText: 'Draft', isFinal: false, updatedAt: 20_000 },
+      { estimatedPlayoutLatencyMs: 500 },
+    );
+    assert.equal(h.timers.size, 1);
+
+    h.advanceBy(50);
+    h.scheduler.schedule(
+      'q1',
+      { assistantText: 'Draft complete', captionText: 'Draft complete', isFinal: true, updatedAt: 20_050 },
+      { estimatedPlayoutLatencyMs: 15 },
+    );
+    assert.deepEqual(
+      h.released.map((e) => e.assistantText),
+      ['Draft complete'],
+      'delayMs <= 20 must release synchronously',
+    );
+    assert.equal(h.timers.size, 0, 'synchronous release must cancel older pending timers');
+
+    h.advanceBy(1_000);
+    assert.deepEqual(
+      h.released.map((e) => e.assistantText),
+      ['Draft complete'],
+    );
+  }
+
+  // 3. Mid-turn mute (immediate: true) cancels older pending timers and staged fallback timers.
+  {
+    const h = createHarness(30_000);
+    h.scheduler.notifyVoicedAudio(500);
+    h.scheduler.schedule(
+      'q1',
+      { assistantText: 'Before mute', captionText: 'Before mute', isFinal: false, updatedAt: 30_000 },
+      { estimatedPlayoutLatencyMs: 500 },
+    );
+    assert.equal(h.timers.size, 1);
+
+    h.scheduler.schedule(
+      'q1',
+      { assistantText: 'After mute', captionText: 'After mute', isFinal: true, updatedAt: 30_050 },
+      { immediate: true },
+    );
+    assert.deepEqual(
+      h.released.map((e) => e.assistantText),
+      ['After mute'],
+    );
+    assert.equal(h.timers.size, 0, 'mid-turn mute release must clear pending timers');
+
+    h.advanceBy(1_000);
+    assert.deepEqual(h.released.map((e) => e.assistantText), ['After mute']);
+
+    // Also verify mid-turn mute clears staged entries & 1,450ms fallbackTimer when !voicedSeen
+    h.scheduler.clear();
+    h.scheduler.schedule(
+      'q2',
+      { assistantText: 'Staged prefix', captionText: 'Staged prefix', isFinal: false, updatedAt: 31_000 },
+      { estimatedPlayoutLatencyMs: 400 },
+    );
+    assert.equal(h.timers.size, 1, 'fallbackTimer must be armed while unvoiced');
+    h.scheduler.schedule(
+      'q2',
+      { assistantText: 'Muted immediate', captionText: 'Muted immediate', isFinal: true, updatedAt: 31_050 },
+      { immediate: true },
+    );
+    assert.equal(h.timers.size, 0, 'immediate release must cancel staged fallbackTimer');
+    h.advanceBy(2_000);
+    assert.deepEqual(
+      h.released.map((e) => e.assistantText),
+      ['After mute', 'Muted immediate'],
+    );
+  }
+
+  // 4. Direct queryId transition cancels prior turn timers, isolates prior lastVoicedAtMs,
+  //    and drops stale callbacks via generation check.
+  {
+    const h = createHarness(40_000);
+    h.scheduler.notifyVoicedAudio(500);
+    h.scheduler.schedule(
+      'q1',
+      { assistantText: 'Turn 1', captionText: 'Turn 1', isFinal: false, updatedAt: 40_000 },
+      { estimatedPlayoutLatencyMs: 500 },
+    );
+    const q1Timer = h.allTimers[0]!;
+    assert.equal(h.timers.size, 1);
+
+    // Voiced PCM arrives for q1 right before q2 starts (within 350ms)
+    h.advanceBy(50);
+    h.scheduler.notifyVoicedAudio(400);
+
+    // Direct transition to q2 50ms later
+    h.advanceBy(50);
+    h.scheduler.schedule(
+      'q2',
+      { assistantText: 'Turn 2 prefix', captionText: 'Turn 2 prefix', isFinal: false, updatedAt: 40_100 },
+      { estimatedPlayoutLatencyMs: 10 },
+    );
+    assert.equal(q1Timer.cancelled, true, 'queryId transition must cancel prior turn timers');
+    assert.equal(
+      h.released.length,
+      0,
+      'prior turn PCM must not unlock new non-empty queryId even within 350ms',
+    );
+    assert.equal(h.timers.size, 1, 'q2 must stage and arm the 1,450ms fallback timer');
+
+    // Manually invoke stale q1 timer callback -> must be dropped by generation mismatch
+    q1Timer.callback();
+    assert.equal(h.released.length, 0, 'stale generation callback must be ignored');
+
+    // Add a second staged chunk for q2 and let fallback fire -> only latest staged snapshot releases
+    h.advanceBy(100);
+    h.scheduler.schedule(
+      'q2',
+      { assistantText: 'Turn 2 full', captionText: 'Turn 2 full', isFinal: true, updatedAt: 40_200 },
+      { estimatedPlayoutLatencyMs: 10 },
+    );
+    h.advanceBy(1_350);
+    assert.deepEqual(
+      h.released.map((e) => e.assistantText),
+      ['Turn 2 full'],
+      '1,450ms fallback must release only the latest staged snapshot',
+    );
+  }
+
+  // 5. Empty-queryId 350ms grace window after clear() vs. reset of prior-turn lastVoicedAtMs.
+  {
+    const h = createHarness(50_000);
+    h.scheduler.notifyVoicedAudio(100);
+    h.scheduler.schedule(
+      'q1',
+      { assistantText: 'Old turn', captionText: 'Old turn', isFinal: true, updatedAt: 50_000 },
+      { estimatedPlayoutLatencyMs: 10 },
+    );
+    assert.deepEqual(h.released.map((e) => e.assistantText), ['Old turn']);
+
+    // Clear resets lastVoicedAtMs to 0 so prior PCM cannot unlock next turn
+    h.scheduler.clear();
+    h.advanceBy(50);
+    h.scheduler.schedule(
+      'q2',
+      { assistantText: 'Should stage', captionText: 'Should stage', isFinal: false, updatedAt: 50_050 },
+      { estimatedPlayoutLatencyMs: 10 },
+    );
+    assert.equal(
+      h.released.length,
+      1,
+      'clear() must reset lastVoicedAtMs so prior turn PCM cannot unlock q2',
+    );
+
+    // After clear(), fresh voiced PCM arriving while queryId is empty preserves the 350ms grace window
+    h.scheduler.clear();
+    h.advanceBy(50);
+    h.scheduler.notifyVoicedAudio(100);
+    h.advanceBy(200); // within 350ms
+    h.scheduler.schedule(
+      'q3',
+      { assistantText: 'Grace unlocked', captionText: 'Grace unlocked', isFinal: true, updatedAt: 50_300 },
+      { estimatedPlayoutLatencyMs: 10 },
+    );
+    assert.deepEqual(
+      h.released.map((e) => e.assistantText),
+      ['Old turn', 'Grace unlocked'],
+      'voiced PCM arriving after clear() while queryId is empty must unlock within 350ms',
+    );
+
+    // Beyond 350ms grace window, new turn must stage
+    h.scheduler.clear();
+    h.scheduler.notifyVoicedAudio(100);
+    h.advanceBy(400);
+    h.scheduler.schedule(
+      'q4',
+      { assistantText: 'Expired grace', captionText: 'Expired grace', isFinal: false, updatedAt: 50_700 },
+      { estimatedPlayoutLatencyMs: 10 },
+    );
+    assert.equal(h.released.length, 2, 'grace window must expire after 350ms');
+  }
+
+  // 6. User turn clear cancels pending timers and fallbackTimer, and hook source invokes
+  //    clearAssistantCaptionSync() on transcript.input when clearCompletedPrevAssistant is true.
+  {
+    const h = createHarness(60_000);
+    h.scheduler.schedule(
+      'q1',
+      { assistantText: 'Completed turn pending', captionText: 'Completed turn pending', isFinal: true, updatedAt: 60_000 },
+      { estimatedPlayoutLatencyMs: 400 },
+    );
+    const fallbackTimer = h.allTimers[0]!;
+    assert.equal(h.timers.size, 1);
+
+    h.scheduler.clear();
+    assert.equal(h.timers.size, 0, 'clear() on new user turn must cancel fallbackTimer');
+    assert.equal(fallbackTimer.cancelled, true);
+
+    h.advanceBy(2_000);
+    fallbackTimer.callback();
+    assert.equal(h.released.length, 0, 'cancelled fallback callback must not leak into user turn');
+
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const source = readFileSync(
+      resolve(import.meta.dirname, '../src/managed-agent/useLiveDuplexVoice.ts'),
+      'utf8',
+    );
+    assert.match(
+      source,
+      /case 'transcript\.input':[\s\S]{0,450}if \(clearCompletedPrevAssistant\)[\s\S]{0,120}clearAssistantCaptionSync\(\);/,
+      'transcript.input must call clearAssistantCaptionSync() when clearCompletedPrevAssistant is true',
+    );
+  }
+});
+
+test('hasActiveLiveVoiceTakeoverResources and stopSilentlyForTakeover tear down retry-backoff supervisors, silent-mode trackers, and prewarm refs', async () => {
+  const { hasActiveLiveVoiceTakeoverResources } = await import(
+    '../src/managed-agent/useLiveDuplexVoice'
+  );
+  const { LiveTransportSupervisor, WebSocketReadinessTracker } = await import(
+    '../src/managed-agent/live-transport-supervisor'
+  );
+
+  const idleRefs = {
+    ws: null,
+    webrtcClient: null,
+    fallbackCtx: null,
+    mediaStream: null,
+    transportSupervisor: null,
+    wsReadiness: null,
+    pendingFallbackSink: null,
+    prewarmedMic: null,
+    preUnlockedAudioCtx: null,
+  };
+
+  // 1. Idle / already-in-error state keeps all refs null -> early return
+  assert.equal(
+    hasActiveLiveVoiceTakeoverResources(idleRefs),
+    false,
+    'Idle tab with all refs null must not trigger takeover teardown',
+  );
+
+  // 2. Each individual active/startup/supervisor ref triggers takeover teardown
+  const refKeys = Object.keys(idleRefs) as Array<keyof typeof idleRefs>;
+  for (const key of refKeys) {
+    assert.equal(
+      hasActiveLiveVoiceTakeoverResources({ ...idleRefs, [key]: {} }),
+      true,
+      `Takeover predicate must return true when ${key} is active`,
+    );
+  }
+
+  // 3. Silent-mode / pre-media retry backoff: ws/webrtc/fallbackCtx/mediaStream are all null,
+  //    while transportSupervisor holds an armed retry timer and wsReadiness is retrying.
+  let retryDueCalls = 0;
+  let scheduleRetryCalls = 0;
+  const supervisor = new LiveTransportSupervisor({
+    epoch: 1,
+    retryBaseDelayMs: 40,
+    retryMaxDelayMs: 40,
+    retryJitterRatio: 0,
+    onScheduleRetry: () => {
+      scheduleRetryCalls += 1;
+    },
+    onRetryDue: () => {
+      retryDueCalls += 1;
+    },
+  });
+  const wsReadiness = new WebSocketReadinessTracker();
+  const attempt = wsReadiness.beginAttempt();
+  const outcome = supervisor.handleWebSocketDisconnect({
+    code: 1011,
+    reason: 'Transient silent-mode disconnect',
+  });
+  assert.equal(outcome, 'retrying');
+  assert.equal(scheduleRetryCalls, 1);
+  wsReadiness.markRetrying(attempt);
+
+  const backoffRefs: {
+    ws: unknown;
+    webrtcClient: unknown;
+    fallbackCtx: unknown;
+    mediaStream: unknown;
+    transportSupervisor: typeof supervisor | null;
+    wsReadiness: typeof wsReadiness | null;
+    pendingFallbackSink: unknown;
+    prewarmedMic: unknown;
+    preUnlockedAudioCtx: unknown;
+  } = {
+    ...idleRefs,
+    transportSupervisor: supervisor,
+    wsReadiness,
+  };
+  assert.equal(
+    hasActiveLiveVoiceTakeoverResources(backoffRefs),
+    true,
+    'Silent-mode retry backoff with null wsRef must still trigger takeover teardown',
+  );
+
+  // Simulate stopSilentlyForTakeover -> releaseAllResources disposing supervisor & readiness tracker
+  backoffRefs.transportSupervisor?.dispose();
+  backoffRefs.transportSupervisor = null;
+  backoffRefs.wsReadiness?.markTerminalFailure();
+  backoffRefs.wsReadiness = null;
+
+  assert.equal(supervisor.isDisposed, true, 'Takeover must dispose LiveTransportSupervisor');
+  assert.equal(
+    wsReadiness.currentState,
+    'failed',
+    'Takeover must mark WebSocketReadinessTracker as failed',
+  );
+  assert.equal(
+    hasActiveLiveVoiceTakeoverResources(backoffRefs),
+    false,
+    'Repeated takeover broadcasts must be idempotent once refs are cleared',
+  );
+
+  // Wait past the 40ms retry timer to confirm no stale retry fires and reclaims Live Voice
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.equal(
+    retryDueCalls,
+    0,
+    'Disposing LiveTransportSupervisor on takeover must cancel pending retry timer',
+  );
+
+  // 4. Prewarm state (prewarmedMic + preUnlockedAudioCtx) triggers takeover teardown
+  assert.equal(
+    hasActiveLiveVoiceTakeoverResources({
+      ...idleRefs,
+      prewarmedMic: { cancelled: false },
+      preUnlockedAudioCtx: { state: 'running' },
+    }),
+    true,
+    'Prewarmed mic and pre-unlocked AudioContext must trigger takeover teardown',
+  );
+
+  // 5. Verify stopSilentlyForTakeover in useLiveDuplexVoice.ts checks all 9 refs via the predicate
+  //    and closes unclaimed preUnlockedAudioCtxRef before releaseAllResources({ playStopChime: false }).
+  const { readFileSync } = await import('node:fs');
+  const { resolve } = await import('node:path');
+  const source = readFileSync(
+    resolve(import.meta.dirname, '../src/managed-agent/useLiveDuplexVoice.ts'),
+    'utf8',
+  );
+  const takeoverStart = source.indexOf('const stopSilentlyForTakeover = useCallback(');
+  assert.notEqual(takeoverStart, -1, 'stopSilentlyForTakeover must exist in useLiveDuplexVoice.ts');
+  const takeoverEnd = source.indexOf('const liveVoiceTabIdRef', takeoverStart);
+  assert.notEqual(takeoverEnd, -1);
+  const takeoverBlock = source.slice(takeoverStart, takeoverEnd);
+
+  assert.match(
+    takeoverBlock,
+    /!hasActiveLiveVoiceTakeoverResources\(\{/,
+    'stopSilentlyForTakeover must guard via hasActiveLiveVoiceTakeoverResources',
+  );
+  for (const refExpr of [
+    'wsRef.current',
+    'webrtcClientRef.current',
+    'fallbackCtxRef.current',
+    'mediaStreamRef.current',
+    'transportSupervisorRef.current',
+    'wsReadinessRef.current',
+    'pendingFallbackSinkRef.current',
+    'prewarmedMicRef.current',
+    'preUnlockedAudioCtxRef.current',
+  ]) {
+    assert.ok(
+      takeoverBlock.includes(refExpr),
+      `stopSilentlyForTakeover must inspect ${refExpr}`,
+    );
+  }
+  const closeIdx = takeoverBlock.indexOf('closeAudioContextTracked(unclaimedCtx)');
+  const releaseIdx = takeoverBlock.indexOf('releaseAllResources({ playStopChime: false })');
+  assert.ok(
+    closeIdx !== -1 && releaseIdx !== -1 && closeIdx < releaseIdx,
+    'stopSilentlyForTakeover must close unclaimed preUnlockedAudioCtxRef before releaseAllResources',
+  );
+  assert.match(
+    takeoverBlock,
+    /preUnlockedAudioCtxRef\.current\s*=\s*null;/,
+    'stopSilentlyForTakeover must clear preUnlockedAudioCtxRef.current before closing',
+  );
 });

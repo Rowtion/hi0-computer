@@ -30,6 +30,10 @@
     opacity var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
 }
 
+:root[data-hi0-shell='windows'] .hi0-companion-sheet:not([data-dock-side='left']) {
+  top: calc(16px + var(--hi0-shell-safe-top, 0px));
+}
+
 .hi0-companion-sheet[data-dock-side='left'] {
   right: auto;
   left: 16px;

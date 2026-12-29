@@ -2,7 +2,7 @@ import { memo, useEffect, useLayoutEffect, useRef } from 'react';
 import { X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
-import { ChromeButton, useInertSubtree } from '../ui';
+import { ChromeButton, InertLayer } from '../ui';
 import { Hi0ImPanel, type Hi0ImLinkedArtifactInfo } from './Hi0ImPanel';
 import type {
   ManagedInputMode,
@@ -81,7 +81,7 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
   onOpenAgentSettings,
 }: RightCompanionDrawerProps) {
   const { t } = useI18n();
-  const sheetRef = useRef<HTMLElement | null>(null);
+  const handleRef = useRef<HTMLButtonElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const wasOpenRef = useRef(open);
 
@@ -97,9 +97,6 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
     }
     wasOpenRef.current = open;
   }, [open]);
-
-  useInertSubtree(sheetRef, !open, { fallbackFocusRef: previousFocusRef });
-
   const liveStreaming = useManagedSessionStreaming(
     open && streaming === undefined ? (session?.id ?? null) : null,
   );
@@ -113,12 +110,12 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
   if (!visible) return null;
 
   const dockSide = shellEdge === 'right' ? 'left' : 'right';
-  const isSsr = typeof window === 'undefined' || typeof document === 'undefined';
 
   return (
     <>
       {!open && !hideHandle ? (
         <ChromeButton
+          ref={handleRef}
           className="hi0-companion-handle"
           data-companion-handle="true"
           aria-label={t('companionDrawer.handleAria' as never)}
@@ -129,15 +126,15 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
         </ChromeButton>
       ) : null}
 
-      <aside
-        ref={sheetRef}
+      <InertLayer
+        as="aside"
+        active={!open}
+        fallbackFocusRef={hideHandle ? previousFocusRef : handleRef}
         className="hi0-companion-sheet"
         data-companion-drawer="true"
         data-open={open ? 'true' : 'false'}
         data-dock-side={dockSide}
         aria-label={t('companionDrawer.aria' as never)}
-        aria-hidden={!open}
-        inert={isSsr && !open ? true : undefined}
       >
         <ChromeButton
           className="hi0-companion-sheet__close"
@@ -164,7 +161,7 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
             onOpenAgentSettings={onOpenAgentSettings}
           />
         ) : null}
-      </aside>
+      </InertLayer>
     </>
   );
 });

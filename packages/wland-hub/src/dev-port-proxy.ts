@@ -239,7 +239,7 @@ export interface DevPortProxyManagerOptions {
   /** Optional override for unit tests. */
   fetchGuestPorts?: () => Promise<DiscoveredGuestPort[]>;
   /** Optional tunnel opener override for unit tests. */
-  openTunnel?: (guestPort: number) => Promise<{ socket: net.Socket; initialData: Buffer }>;
+  openTunnel?: (guestPort: number, timeoutMs?: number) => Promise<{ socket: net.Socket; initialData: Buffer }>;
 }
 
 interface ActiveHostForward {
@@ -426,6 +426,7 @@ export class DevPortProxyManager {
   private readonly fetchGuestPortsOverride?: () => Promise<DiscoveredGuestPort[]>;
   private readonly openTunnelOverride?: (
     guestPort: number,
+    timeoutMs?: number,
   ) => Promise<{ socket: net.Socket; initialData: Buffer }>;
 
   private readonly aliases = new Map<string, number>();
@@ -434,6 +435,9 @@ export class DevPortProxyManager {
   private readonly portAgents = new Map<number, PortAgentEntry>();
   private lastPoolLauncherPort: number | null | undefined = undefined;
   private cachedPorts: { at: number; ports: DiscoveredGuestPort[] } | null = null;
+  private pendingDiscovery: Promise<DiscoveredGuestPort[]> | null = null;
+  private discoveryGeneration = 0;
+  private lastDiscoveryLauncherPort: number | null | undefined = undefined;
 
   constructor(options: DevPortProxyManagerOptions) {
     this.getLauncherPort = options.getLauncherPort;
@@ -620,33 +624,78 @@ export class DevPortProxyManager {
     }));
   }
 
-  async discoverPorts(forceFresh = false): Promise<DiscoveredGuestPort[]> {
+  private syncDiscoveryLauncherPort(): number | null {
+    const currentLauncherPort = this.getLauncherPort();
+    if (
+      this.lastDiscoveryLauncherPort !== undefined &&
+      this.lastDiscoveryLauncherPort !== currentLauncherPort
+    ) {
+      this.cachedPorts = null;
+      this.pendingDiscovery = null;
+      this.discoveryGeneration += 1;
+    }
+    this.lastDiscoveryLauncherPort = currentLauncherPort;
+    return currentLauncherPort;
+  }
+
+  private async discoverPortsWithMeta(
+    forceFresh = false,
+  ): Promise<{ ports: DiscoveredGuestPort[]; fromCache: boolean }> {
+    const startLauncherPort = this.syncDiscoveryLauncherPort();
     const now = Date.now();
     if (!forceFresh && this.cachedPorts && now - this.cachedPorts.at < 2_000) {
-      return this.cachedPorts.ports;
+      return { ports: this.cachedPorts.ports, fromCache: true };
     }
-    let ports: DiscoveredGuestPort[] = [];
-    if (this.fetchGuestPortsOverride) {
-      ports = await this.fetchGuestPortsOverride();
-    } else {
-      const launcherPort = this.getLauncherPort();
-      if (!launcherPort) return [];
-      try {
-        const res = await fetch(`http://127.0.0.1:${launcherPort}/dev/ports`, {
-          headers: this.getLauncherAuthHeaders?.(),
-          signal: AbortSignal.timeout(3_000),
-        });
-        if (res.ok) {
-          const body = (await res.json()) as { ok?: boolean; ports?: DiscoveredGuestPort[] };
-          if (body.ok && Array.isArray(body.ports)) {
-            ports = body.ports;
+    if (this.pendingDiscovery) {
+      return { ports: await this.pendingDiscovery, fromCache: false };
+    }
+    if (!this.fetchGuestPortsOverride && !startLauncherPort) {
+      return { ports: [], fromCache: false };
+    }
+
+    const generation = this.discoveryGeneration;
+    const job = (async (): Promise<DiscoveredGuestPort[]> => {
+      let ports: DiscoveredGuestPort[] = [];
+      if (this.fetchGuestPortsOverride) {
+        ports = await this.fetchGuestPortsOverride();
+      } else {
+        try {
+          const res = await fetch(`http://127.0.0.1:${startLauncherPort}/dev/ports`, {
+            headers: this.getLauncherAuthHeaders?.(),
+            signal: AbortSignal.timeout(3_000),
+          });
+          if (res.ok) {
+            const body = (await res.json()) as { ok?: boolean; ports?: DiscoveredGuestPort[] };
+            if (body.ok && Array.isArray(body.ports)) {
+              ports = body.ports;
+            }
           }
+        } catch {
+          ports = [];
         }
-      } catch {
-        ports = [];
+      }
+      const completedAt = Date.now();
+      if (
+        this.discoveryGeneration === generation &&
+        this.getLauncherPort() === startLauncherPort
+      ) {
+        this.cachedPorts = { at: completedAt, ports };
+      }
+      return ports;
+    })();
+
+    this.pendingDiscovery = job;
+    try {
+      return { ports: await job, fromCache: false };
+    } finally {
+      if (this.pendingDiscovery === job) {
+        this.pendingDiscovery = null;
       }
     }
-    this.cachedPorts = { at: now, ports };
+  }
+
+  async discoverPorts(forceFresh = false): Promise<DiscoveredGuestPort[]> {
+    const { ports } = await this.discoverPortsWithMeta(forceFresh);
     return ports;
   }
 
@@ -715,33 +764,50 @@ export class DevPortProxyManager {
       for (const aliasedPort of this.aliases.values()) {
         if (aliasedPort === parsed.directPort) return parsed.directPort;
       }
-      const ports = await this.discoverPorts(false);
-      if (ports.some((p) => p.port === parsed.directPort)) return parsed.directPort;
-      const fresh = await this.discoverPorts(true);
-      if (fresh.some((p) => p.port === parsed.directPort)) return parsed.directPort;
+      const initial = await this.discoverPortsWithMeta(false);
+      if (initial.ports.some((p) => p.port === parsed.directPort)) return parsed.directPort;
+      if (initial.fromCache) {
+        const fresh = await this.discoverPorts(true);
+        if (fresh.some((p) => p.port === parsed.directPort)) return parsed.directPort;
+      }
       return null;
     }
     const explicit = this.aliases.get(parsed.label);
     if (explicit !== undefined) return this.isAllowedPort(explicit) ? explicit : null;
-    const ports = await this.discoverPorts(false);
-    const bySuggested = ports.find((p) => p.suggestedName?.trim().toLowerCase() === parsed.label);
+    const initial = await this.discoverPortsWithMeta(false);
+    const bySuggested = initial.ports.find(
+      (p) => p.suggestedName?.trim().toLowerCase() === parsed.label,
+    );
     if (bySuggested && this.isAllowedPort(bySuggested.port)) return bySuggested.port;
-    // Retry once fresh in case a server just started
-    const fresh = await this.discoverPorts(true);
-    const found =
-      fresh.find((p) => p.suggestedName?.trim().toLowerCase() === parsed.label)?.port ?? null;
-    return found && this.isAllowedPort(found) ? found : null;
+    if (initial.fromCache) {
+      // Retry once fresh in case a server just started
+      const fresh = await this.discoverPorts(true);
+      const found =
+        fresh.find((p) => p.suggestedName?.trim().toLowerCase() === parsed.label)?.port ?? null;
+      return found && this.isAllowedPort(found) ? found : null;
+    }
+    return null;
   }
 
-  async openTunnel(guestPort: number): Promise<{ socket: net.Socket; initialData: Buffer }> {
+  async openTunnel(
+    guestPort: number,
+    timeoutMs?: number,
+  ): Promise<{ socket: net.Socket; initialData: Buffer }> {
     if (this.openTunnelOverride) {
-      return await this.openTunnelOverride(guestPort);
+      return await this.openTunnelOverride(guestPort, timeoutMs);
     }
     const launcherPort = this.getLauncherPort();
     if (!launcherPort) {
       throw new Error('Hi0 guest runtime is not running');
     }
-    return await openGuestTcpTunnel(launcherPort, guestPort, 5_000, this.getLauncherAuthHeaders?.());
+    const effectiveTimeoutMs =
+      timeoutMs !== undefined && Number.isFinite(timeoutMs) ? Math.max(1, Math.floor(timeoutMs)) : 5_000;
+    return await openGuestTcpTunnel(
+      launcherPort,
+      guestPort,
+      effectiveTimeoutMs,
+      this.getLauncherAuthHeaders?.(),
+    );
   }
 
   private destroyPortAgentEntry(guestPort: number, entry: PortAgentEntry): void {
@@ -1260,6 +1326,10 @@ export class DevPortProxyManager {
     this.oauthCallbacks.clear();
     this.destroyAllPortAgents();
     this.lastPoolLauncherPort = undefined;
+    this.cachedPorts = null;
+    this.pendingDiscovery = null;
+    this.discoveryGeneration += 1;
+    this.lastDiscoveryLauncherPort = undefined;
     const entries = Array.from(this.forwards.values());
     this.forwards.clear();
     await Promise.all(

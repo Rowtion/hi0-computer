@@ -43,8 +43,34 @@ function isStaticallyReachableFromEntry(
 
 const staticReachabilityCache = new Map<string, boolean>();
 
+function isSharedCoreModule(normalized: string, id: string, meta: { getModuleInfo: GetModuleInfo }): boolean {
+  if (
+    (/\/(?:packages\/protocol|node_modules\/@hi0\/protocol)\//.test(normalized) &&
+      !/\/intelligent-ui\.(?:js|ts)$/.test(normalized)) ||
+    (/\/src\/i18n\//.test(normalized) &&
+      !/\/src\/i18n\/locales\/[^/]+\/(?:settings|artifacts)\.json$/.test(normalized))
+  ) {
+    return isStaticallyReachableFromEntry(id, meta.getModuleInfo, staticReachabilityCache);
+  }
+  return (
+    /\/src\/managed-agent\/(types|orb-style|live-subtitle-style|hi0-ui-compiler-registry|spatial-deliverable-store|workspace-attachments|live-voice-preferences|live-voice-bridge-registry|spirit-orb-geometry)\.ts$/.test(
+      normalized,
+    ) ||
+    /\/src\/lib\/(escape-stack|keyboard-shortcut-guard|hub-auth|hub-mutation|host-platform|lazy-with-reload|action-feedback|clipboard|activity-summary|human-copy-utils|human-copy|space-upload|webgl-utils|error-format|hub-response|use-in-app-updater|use-document-theme)\.(ts|tsx)$/.test(
+      normalized,
+    ) ||
+    /\/src\/stores\/(approvals-store|hub-status-store|mcp-clients-store)\.ts$/.test(normalized) ||
+    /\/src\/(wallpapers|app-catalog|ui\/live-announcer|onboarding\/voice-bootstrap-state|onboarding\/ai-agents|artifacts\/artifact-url-helpers|agent-island\/needs-you-count|settings\/diagnostics-links)\.(ts|tsx)$/.test(
+      normalized,
+    )
+  );
+}
+
 function resolveManualChunk(id: string, meta: { getModuleInfo: GetModuleInfo }): string | undefined {
   const normalized = id.replace(/\\/g, '/');
+  if (isSharedCoreModule(normalized, id, meta)) {
+    return 'shared-core';
+  }
   if (!normalized.includes('/node_modules/')) {
     if (
       normalized.includes('/src/WlandStage.tsx') ||
@@ -59,11 +85,20 @@ function resolveManualChunk(id: string, meta: { getModuleInfo: GetModuleInfo }):
     ) {
       return 'managed-agent-store';
     }
-    if (/\/src\/(ui|components\/arc)\//.test(normalized)) {
+    if (
+      /\/src\/(ui|components\/arc)\//.test(normalized) ||
+      /\/src\/components\/(TechnicalDetailsDisclosure\.tsx|technical-details\.css)$/.test(
+        normalized,
+      ) ||
+      /\/src\/agent-island\/(MotionPrimitives\.tsx|motion-primitives\.css|NeedsYouTray\.tsx|DesktopToastLayer\.tsx|dynamic-island-morph\.css)$/.test(
+        normalized,
+      ) ||
+      /\/src\/managed-agent\/ManagedQuestionCard\.tsx$/.test(normalized)
+    ) {
       return 'vendor-ui';
     }
     if (
-      /\/src\/managed-agent\/(SpiritOrbDock|ZeroSpiritOrb|spirit-orb-geometry|orb-style|live-subtitle-style)\.(ts|tsx)$/.test(
+      /\/src\/managed-agent\/(SpiritOrbDock|ZeroSpiritOrb)\.(ts|tsx)$/.test(
         normalized,
       )
     ) {

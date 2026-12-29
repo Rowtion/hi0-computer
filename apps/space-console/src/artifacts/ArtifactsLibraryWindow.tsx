@@ -1,10 +1,11 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Globe, Layers, LayoutGrid, List, Plus, Search, Trash2, X } from 'lucide-react';
+import { OverlayDragStrip } from '../components/OverlayDragStrip';
 import { useI18n } from '../i18n';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer } from '../lib/escape-stack';
 import { hubFetch } from '../lib/hub-auth';
-import { Button, ChromeButton, Input, OverlayDialog } from '../ui';
+import { Button, ChromeButton, Input, OverlayDialog, useLiveAnnouncer } from '../ui';
 import {
   buildAuthenticatedArtifactThumbUrl,
   notifyArtifactsChanged,
@@ -59,12 +60,45 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
   onCreateNew,
 }: ArtifactsLibraryWindowProps) {
   const { t, locale } = useI18n();
+  const { announce } = useLiveAnnouncer();
   const [tab, setTab] = useState<LibraryTab>('all');
   const [view, setView] = useState<LibraryView>('grid');
   const [query, setQuery] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const searchWrapRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleCopyPublicLink = useCallback(
+    async (id: string, url: string) => {
+      const ok = await copyTextToClipboard(url);
+      if (!ok || !mountedRef.current) return;
+      setCopiedId(id);
+      announce(t('artifactsLibrary.copied' as never), { politeness: 'polite' });
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
+        if (mountedRef.current) {
+          setCopiedId((cur) => (cur === id ? null : cur));
+        }
+      }, 1500);
+    },
+    [announce, t],
+  );
 
   // ⌘F / Ctrl+F focuses library search while open
   useEffect(() => {
@@ -136,6 +170,7 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
           if (ev.target === ev.currentTarget) onClose();
         }}
       >
+        <OverlayDragStrip zIndex={4236} />
         <section
           className="hi0-artlib-window"
           onClick={(ev) => ev.stopPropagation()}
@@ -252,7 +287,7 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
         <div className="hi0-artlib-body-wrap">
           <div className="hi0-artlib-body">
             {filtered.length === 0 ? (
-              <div className="hi0-artlib-empty">
+              <div className="hi0-artlib-empty" role="status" aria-live="polite">
                 {artifacts.length === 0
                   ? t('artifactsLibrary.empty' as never)
                   : t('artifactsLibrary.emptyFiltered' as never)}
@@ -324,7 +359,11 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
                           <ChromeButton
                             className="hi0-artlib-globe-btn"
                             data-copied={isCopied ? 'true' : undefined}
-                            aria-label={t('artifactsLibrary.copyLinkAria' as never)}
+                            aria-label={
+                              isCopied
+                                ? t('artifactsLibrary.copied' as never)
+                                : t('artifactsLibrary.copyLinkAria' as never)
+                            }
                             title={
                               isCopied
                                 ? t('artifactsLibrary.copied' as never)
@@ -332,12 +371,7 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
                             }
                             onClick={(ev) => {
                               ev.stopPropagation();
-                              void copyTextToClipboard(publicUrl).then(() => {
-                                setCopiedId(item.id);
-                                window.setTimeout(() => {
-                                  setCopiedId((cur) => (cur === item.id ? null : cur));
-                                }, 1500);
-                              });
+                              void handleCopyPublicLink(item.id, publicUrl);
                             }}
                           >
                             {isCopied ? (
@@ -388,14 +422,18 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
                           <ChromeButton
                             className="hi0-artlib-globe-btn"
                             data-copied={isCopied ? 'true' : undefined}
-                            aria-label={t('artifactsLibrary.copyLinkAria' as never)}
+                            aria-label={
+                              isCopied
+                                ? t('artifactsLibrary.copied' as never)
+                                : t('artifactsLibrary.copyLinkAria' as never)
+                            }
+                            title={
+                              isCopied
+                                ? t('artifactsLibrary.copied' as never)
+                                : t('artifactsLibrary.copyLinkAria' as never)
+                            }
                             onClick={() => {
-                              void copyTextToClipboard(publicUrl).then(() => {
-                                setCopiedId(item.id);
-                                window.setTimeout(() => {
-                                  setCopiedId((cur) => (cur === item.id ? null : cur));
-                                }, 1500);
-                              });
+                              void handleCopyPublicLink(item.id, publicUrl);
                             }}
                           >
                             {isCopied ? (

@@ -222,7 +222,7 @@ test('Hi0ShellRail marks receded nav inert + aria-hidden and wraps icon buttons 
   assert.match(recededHtml, /\binert(?:="")?/);
 
   const railSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/Hi0ShellRail.tsx'), 'utf8');
-  assert.match(railSrc, /useInertSubtree\(navRef,\s*receded\)/);
+  assert.match(railSrc, /<InertLayer[\s\S]*?as="nav"[\s\S]*?active=\{receded\}/);
   assert.match(railSrc, /<Tooltip content=\{artifactsLabel\}/);
   assert.match(railSrc, /<Tooltip content=\{appsLabel\}/);
   assert.match(railSrc, /<Tooltip content=\{settingsLabel\}/);
@@ -254,7 +254,7 @@ test('RightCompanionDrawer stays mounted after first open, applies useInertSubtr
     resolve(consoleRoot, 'src/managed-agent/RightCompanionDrawer.tsx'),
     'utf8',
   );
-  assert.match(drawerSrc, /useInertSubtree\(sheetRef,\s*!open/);
+  assert.match(drawerSrc, /<InertLayer[\s\S]*?as="aside"[\s\S]*?active=\{!open\}/);
 
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
   assert.match(appSrc, /companionDrawerOpen \|\| companionDrawerMounted/);
