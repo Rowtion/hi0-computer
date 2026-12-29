@@ -1545,3 +1545,27 @@ test('POST /api/gemini/key returns discoveredModels and persists them across ini
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('validateGeminiApiKey maps both TimeoutError and AbortError to the timeout error message', async () => {
+  const sampleKey = 'AIzaSyTimeoutTestKey1234567890ABCDEF';
+
+  for (const err of [
+    new DOMException('The operation was aborted due to timeout', 'TimeoutError'),
+    Object.assign(new Error('This operation was aborted'), { name: 'AbortError' }),
+  ]) {
+    const res = await validateGeminiApiKey(sampleKey, {
+      fetchImpl: (async () => {
+        throw err;
+      }) as typeof fetch,
+    });
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.equal(res.code, 'NETWORK_ERROR');
+      assert.equal(res.status, 502);
+      assert.equal(
+        res.error,
+        'Connection to the Gemini API timed out. Check your internet connection or proxy settings and retry.',
+      );
+    }
+  }
+});

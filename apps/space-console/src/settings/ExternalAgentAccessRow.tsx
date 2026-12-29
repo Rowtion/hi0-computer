@@ -389,6 +389,10 @@ export function ExternalAgentAccessRow({
               <Badge size="sm" tone={statusTone} data-mcp-status={statusTone}>
                 {statusLabel}
               </Badge>
+            ) : enabled && !mcpStore.loaded && mcpStore.error ? (
+              <Badge size="sm" tone="warning" data-mcp-status="unavailable">
+                {t('settings.mcp.status.unavailable')}
+              </Badge>
             ) : null}
           </span>
           <span className="hi0-macset__row-sub">{t('settings.externalAgent.desc')}</span>

@@ -26,6 +26,7 @@ export const MAX_SHELL_TIMEOUT_MS = 180_000;
 export const MAX_TOOL_RESULT_BYTES = 48 * 1024;
 const WALK_DIR_CONCURRENCY = 8;
 const GREP_FILE_CONCURRENCY = 8;
+const SANDBOX_ROOT_CACHE_TTL_MS = 1_500;
 
 export const SANDBOX_KERNEL_TOOL_NAMES = [
   'read_file',
@@ -147,6 +148,7 @@ interface AllowedSandboxRoot {
   kind: 'workspace' | 'project';
   virtualPrefix: string; // '/workspace' or '/projects/<mountName>'
   mountName?: string;
+  resolvedHostPath: string;
   hostRealPath: string;
   readOnly: boolean;
 }
@@ -154,6 +156,7 @@ interface AllowedSandboxRoot {
 interface ResolvedSandboxTarget {
   root: AllowedSandboxRoot;
   allRoots: readonly AllowedSandboxRoot[];
+  getAllRoots: () => Promise<readonly AllowedSandboxRoot[]>;
   relSegments: string[];
   virtualPath: string;
   hostPath: string;
@@ -203,13 +206,248 @@ async function lstatOrNull(targetPath: string): Promise<Stats | null> {
   }
 }
 
-async function pathExists(targetPath: string): Promise<boolean> {
-  try {
-    await fsPromises.access(targetPath);
-    return true;
-  } catch {
-    return false;
-  }
+function isMissingOrNotDirError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+function isValidMountName(mountName: string): boolean {
+  return Boolean(mountName) && mountName !== '.' && mountName !== '..' && /^[A-Za-z0-9._-]+$/.test(mountName);
+}
+
+interface ResolvedRootLookup {
+  root: AllowedSandboxRoot;
+  fromCache: boolean;
+}
+
+interface SandboxRootResolver {
+  requireWorkspaceRootRaw: () => Promise<string>;
+  resolveWorkspaceRoot: (trimmedWs: string) => Promise<ResolvedRootLookup>;
+  resolveProjectRoot: (mountName: string) => Promise<ResolvedRootLookup | null>;
+  resolveAllRoots: (trimmedWs: string) => Promise<{
+    workspace: AllowedSandboxRoot;
+    projects: Map<string, AllowedSandboxRoot>;
+    all: AllowedSandboxRoot[];
+  }>;
+  invalidateHostPath: (resolvedHostPath: string) => void;
+}
+
+function createSandboxRootResolver(
+  backend: SandboxExecutionBackend,
+  ttlMs: number = SANDBOX_ROOT_CACHE_TTL_MS,
+): SandboxRootResolver {
+  const canonicalCache = new Map<string, { realPath: string; expiresAt: number }>();
+  const inflight = new Map<string, Promise<string | null>>();
+  const invalidationVersions = new Map<string, number>();
+
+  const getVersion = (resolvedHostPath: string): number =>
+    invalidationVersions.get(resolvedHostPath) ?? 0;
+
+  const invalidateHostPath = (resolvedHostPath: string): void => {
+    canonicalCache.delete(resolvedHostPath);
+    invalidationVersions.set(resolvedHostPath, getVersion(resolvedHostPath) + 1);
+  };
+
+  const resolveCanonicalDir = async (
+    resolvedHostPath: string,
+    createIfMissing: boolean,
+  ): Promise<{ realPath: string | null; fromCache: boolean }> => {
+    const now = Date.now();
+    const cached = canonicalCache.get(resolvedHostPath);
+    if (cached && cached.expiresAt > now) {
+      return { realPath: cached.realPath, fromCache: true };
+    }
+    if (cached) {
+      canonicalCache.delete(resolvedHostPath);
+    }
+
+    const inflightKey = `${createIfMissing ? 'ws:' : 'proj:'}${resolvedHostPath}`;
+    const existingPromise = inflight.get(inflightKey);
+    if (existingPromise) {
+      const realPath = await existingPromise;
+      return { realPath, fromCache: false };
+    }
+
+    const startVersion = getVersion(resolvedHostPath);
+    const pending = (async (): Promise<string | null> => {
+      if (createIfMissing) {
+        let wsStat: Stats;
+        try {
+          wsStat = await fsPromises.stat(resolvedHostPath);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+            await fsPromises.mkdir(resolvedHostPath, { recursive: true });
+            wsStat = await fsPromises.stat(resolvedHostPath);
+          } else {
+            throw err;
+          }
+        }
+        if (!wsStat.isDirectory()) {
+          throw new SandboxJailError(
+            'SANDBOX_UNINITIALIZED',
+            'Configured Hi0 Space /workspace path is not a directory.',
+          );
+        }
+        const wsReal = await fsPromises.realpath(resolvedHostPath);
+        if (getVersion(resolvedHostPath) === startVersion) {
+          canonicalCache.set(resolvedHostPath, {
+            realPath: wsReal,
+            expiresAt: Date.now() + ttlMs,
+          });
+        }
+        return wsReal;
+      }
+
+      try {
+        const st = await fsPromises.stat(resolvedHostPath);
+        if (!st.isDirectory()) return null;
+        const real = await fsPromises.realpath(resolvedHostPath);
+        if (getVersion(resolvedHostPath) === startVersion) {
+          canonicalCache.set(resolvedHostPath, {
+            realPath: real,
+            expiresAt: Date.now() + ttlMs,
+          });
+        }
+        return real;
+      } catch {
+        return null;
+      }
+    })();
+
+    inflight.set(inflightKey, pending);
+    try {
+      const realPath = await pending;
+      return { realPath, fromCache: false };
+    } finally {
+      if (inflight.get(inflightKey) === pending) {
+        inflight.delete(inflightKey);
+      }
+    }
+  };
+
+  const requireWorkspaceRootRaw = async (): Promise<string> => {
+    const rawWs = await backend.getWorkspaceRoot();
+    const trimmedWs = typeof rawWs === 'string' ? rawWs.trim() : '';
+    if (!trimmedWs) {
+      throw new SandboxJailError(
+        'SANDBOX_UNINITIALIZED',
+        'Hi0 Space /workspace directory is not initialized.',
+      );
+    }
+    return trimmedWs;
+  };
+
+  const resolveWorkspaceRoot = async (trimmedWs: string): Promise<ResolvedRootLookup> => {
+    const resolvedWs = resolve(trimmedWs);
+    const { realPath, fromCache } = await resolveCanonicalDir(resolvedWs, true);
+    if (!realPath) {
+      throw new SandboxJailError(
+        'SANDBOX_UNINITIALIZED',
+        'Configured Hi0 Space /workspace path is not a directory.',
+      );
+    }
+    return {
+      root: {
+        kind: 'workspace',
+        virtualPrefix: '/workspace',
+        resolvedHostPath: resolvedWs,
+        hostRealPath: realPath,
+        readOnly: false,
+      },
+      fromCache,
+    };
+  };
+
+  const resolveProjectRoot = async (mountName: string): Promise<ResolvedRootLookup | null> => {
+    if (!isValidMountName(mountName)) {
+      return null;
+    }
+    const linkedList = (await backend.getLinkedRoots?.()) ?? [];
+    // Scan from the end so duplicate mountName entries preserve last-valid-entry-wins semantics.
+    for (let i = linkedList.length - 1; i >= 0; i -= 1) {
+      const item = linkedList[i];
+      if (!item || typeof item.mountName !== 'string' || typeof item.hostPath !== 'string') {
+        continue;
+      }
+      if (item.mountName.trim() !== mountName) continue;
+      const hostAbs = resolve(item.hostPath);
+      const { realPath, fromCache } = await resolveCanonicalDir(hostAbs, false);
+      if (!realPath) continue;
+      return {
+        root: {
+          kind: 'project',
+          virtualPrefix: `/projects/${mountName}`,
+          mountName,
+          resolvedHostPath: hostAbs,
+          hostRealPath: realPath,
+          readOnly: Boolean(item.readOnly),
+        },
+        fromCache,
+      };
+    }
+    return null;
+  };
+
+  const resolveAllRoots = async (
+    trimmedWs: string,
+  ): Promise<{
+    workspace: AllowedSandboxRoot;
+    projects: Map<string, AllowedSandboxRoot>;
+    all: AllowedSandboxRoot[];
+  }> => {
+    const [wsResult, linkedList] = await Promise.all([
+      resolveWorkspaceRoot(trimmedWs),
+      Promise.resolve(backend.getLinkedRoots?.() ?? []),
+    ]);
+    const workspace = wsResult.root;
+
+    const validItems: Array<{ mountName: string; hostAbs: string; readOnly: boolean }> = [];
+    for (const item of linkedList) {
+      if (!item || typeof item.mountName !== 'string' || typeof item.hostPath !== 'string') {
+        continue;
+      }
+      const mountName = item.mountName.trim();
+      if (!isValidMountName(mountName)) continue;
+      validItems.push({
+        mountName,
+        hostAbs: resolve(item.hostPath),
+        readOnly: Boolean(item.readOnly),
+      });
+    }
+
+    const resolvedLinked = await Promise.all(
+      validItems.map(async (item): Promise<AllowedSandboxRoot | null> => {
+        const { realPath } = await resolveCanonicalDir(item.hostAbs, false);
+        if (!realPath) return null;
+        return {
+          kind: 'project',
+          virtualPrefix: `/projects/${item.mountName}`,
+          mountName: item.mountName,
+          resolvedHostPath: item.hostAbs,
+          hostRealPath: realPath,
+          readOnly: item.readOnly,
+        };
+      }),
+    );
+
+    const projects = new Map<string, AllowedSandboxRoot>();
+    const all: AllowedSandboxRoot[] = [workspace];
+    for (const root of resolvedLinked) {
+      if (!root || !root.mountName) continue;
+      projects.set(root.mountName, root);
+      all.push(root);
+    }
+
+    return { workspace, projects, all };
+  };
+
+  return {
+    requireWorkspaceRootRaw,
+    resolveWorkspaceRoot,
+    resolveProjectRoot,
+    resolveAllRoots,
+    invalidateHostPath,
+  };
 }
 
 async function enforceControlGate(backend: SandboxExecutionBackend): Promise<void> {
@@ -234,67 +472,6 @@ async function enforceControlGate(backend: SandboxExecutionBackend): Promise<voi
   }
 }
 
-async function loadAllowedSandboxRoots(
-  backend: SandboxExecutionBackend,
-): Promise<{ workspace: AllowedSandboxRoot; projects: Map<string, AllowedSandboxRoot>; all: AllowedSandboxRoot[] }> {
-  const rawWs = await backend.getWorkspaceRoot();
-  const trimmedWs = typeof rawWs === 'string' ? rawWs.trim() : '';
-  if (!trimmedWs) {
-    throw new SandboxJailError(
-      'SANDBOX_UNINITIALIZED',
-      'Hi0 Space /workspace directory is not initialized.',
-    );
-  }
-  const resolvedWs = resolve(trimmedWs);
-  if (!(await pathExists(resolvedWs))) {
-    await fsPromises.mkdir(resolvedWs, { recursive: true });
-  }
-  const wsStat = await fsPromises.stat(resolvedWs);
-  if (!wsStat.isDirectory()) {
-    throw new SandboxJailError(
-      'SANDBOX_UNINITIALIZED',
-      'Configured Hi0 Space /workspace path is not a directory.',
-    );
-  }
-  const wsReal = await fsPromises.realpath(resolvedWs);
-  const workspace: AllowedSandboxRoot = {
-    kind: 'workspace',
-    virtualPrefix: '/workspace',
-    hostRealPath: wsReal,
-    readOnly: false,
-  };
-
-  const projects = new Map<string, AllowedSandboxRoot>();
-  const all: AllowedSandboxRoot[] = [workspace];
-  const linkedList = (await backend.getLinkedRoots?.()) ?? [];
-  for (const item of linkedList) {
-    if (!item || typeof item.mountName !== 'string' || typeof item.hostPath !== 'string') continue;
-    const mountName = item.mountName.trim();
-    if (!mountName || mountName === '.' || mountName === '..' || !/^[A-Za-z0-9._-]+$/.test(mountName)) {
-      continue;
-    }
-    const hostAbs = resolve(item.hostPath);
-    try {
-      const st = await fsPromises.stat(hostAbs);
-      if (!st.isDirectory()) continue;
-      const real = await fsPromises.realpath(hostAbs);
-      const root: AllowedSandboxRoot = {
-        kind: 'project',
-        virtualPrefix: `/projects/${mountName}`,
-        mountName,
-        hostRealPath: real,
-        readOnly: Boolean(item.readOnly),
-      };
-      projects.set(mountName, root);
-      all.push(root);
-    } catch {
-      continue;
-    }
-  }
-
-  return { workspace, projects, all };
-}
-
 function isInsideAllowedRoots(
   realCandidate: string,
   roots: readonly AllowedSandboxRoot[],
@@ -310,7 +487,7 @@ function isInsideAllowedRoots(
 }
 
 async function resolveSandboxedPath(
-  backend: SandboxExecutionBackend,
+  rootResolver: SandboxRootResolver,
   rawInputPath: string | undefined,
   options: {
     allowRootDir: boolean;
@@ -320,7 +497,7 @@ async function resolveSandboxedPath(
     rejectLeafSymlink: boolean;
   },
 ): Promise<ResolvedSandboxTarget> {
-  const { workspace, projects, all } = await loadAllowedSandboxRoots(backend);
+  const trimmedWs = await rootResolver.requireWorkspaceRootRaw();
   const raw = typeof rawInputPath === 'string' ? rawInputPath.trim() : '';
 
   if (raw.includes('\0')) {
@@ -340,18 +517,23 @@ async function resolveSandboxedPath(
   }
 
   const normalized = raw.replace(/\\/g, '/');
-  let selectedRoot: AllowedSandboxRoot = workspace;
+  let targetKind: 'workspace' | 'project' = 'workspace';
+  let targetMountName: string | undefined;
+  let virtualPrefix = '/workspace';
   let relPart = normalized;
 
   if (!normalized || normalized === '.') {
-    selectedRoot = workspace;
+    targetKind = 'workspace';
+    virtualPrefix = '/workspace';
     relPart = '';
   } else if (normalized.startsWith('/')) {
     if (normalized === '/workspace') {
-      selectedRoot = workspace;
+      targetKind = 'workspace';
+      virtualPrefix = '/workspace';
       relPart = '';
     } else if (normalized.startsWith('/workspace/')) {
-      selectedRoot = workspace;
+      targetKind = 'workspace';
+      virtualPrefix = '/workspace';
       relPart = normalized.slice('/workspace/'.length);
     } else if (normalized === '/projects' || normalized === '/projects/') {
       throw new SandboxJailError(
@@ -368,14 +550,9 @@ async function resolveSandboxedPath(
           `Path "${raw}" escapes sandbox roots.`,
         );
       }
-      const linked = projects.get(mountName);
-      if (!linked) {
-        throw new SandboxJailError(
-          'SANDBOX_PATH_ESCAPED',
-          `Project root "/projects/${mountName}" is not linked to this Hi0 Space.`,
-        );
-      }
-      selectedRoot = linked;
+      targetKind = 'project';
+      targetMountName = mountName;
+      virtualPrefix = `/projects/${mountName}`;
       relPart = slashIdx === -1 ? '' : afterProjects.slice(slashIdx + 1);
     } else {
       throw new SandboxJailError(
@@ -393,7 +570,7 @@ async function resolveSandboxedPath(
       if (cleanSegments.length === 0) {
         throw new SandboxJailError(
           'SANDBOX_PATH_ESCAPED',
-          `Path traversal "${raw}" escapes sandbox root "${selectedRoot.virtualPrefix}".`,
+          `Path traversal "${raw}" escapes sandbox root "${virtualPrefix}".`,
         );
       }
       cleanSegments.pop();
@@ -405,9 +582,25 @@ async function resolveSandboxedPath(
   if (cleanSegments.length === 0 && !options.allowRootDir) {
     throw new SandboxJailError(
       'INVALID_INPUT',
-      `Path "${raw || selectedRoot.virtualPrefix}" points to a root directory; expected a file path.`,
+      `Path "${raw || virtualPrefix}" points to a root directory; expected a file path.`,
     );
   }
+
+  const resolveTargetRoot = async (): Promise<ResolvedRootLookup> => {
+    if (targetKind === 'workspace') {
+      return rootResolver.resolveWorkspaceRoot(trimmedWs);
+    }
+    const linked = await rootResolver.resolveProjectRoot(targetMountName!);
+    if (!linked) {
+      throw new SandboxJailError(
+        'SANDBOX_PATH_ESCAPED',
+        `Project root "/projects/${targetMountName}" is not linked to this Hi0 Space.`,
+      );
+    }
+    return linked;
+  };
+
+  let { root: selectedRoot, fromCache: rootFromCache } = await resolveTargetRoot();
 
   if (options.requireWritable && selectedRoot.readOnly) {
     throw new SandboxJailError(
@@ -421,8 +614,114 @@ async function resolveSandboxedPath(
       ? selectedRoot.virtualPrefix
       : `${selectedRoot.virtualPrefix}/${cleanSegments.join('/')}`;
 
-  // Walk every component from selectedRoot.hostRealPath to enforce symlink & realpath confinement.
+  let loadedAllRoots: readonly AllowedSandboxRoot[] | null = null;
+  const ensureAllRoots = async (): Promise<readonly AllowedSandboxRoot[]> => {
+    if (!loadedAllRoots) {
+      loadedAllRoots = (await rootResolver.resolveAllRoots(trimmedWs)).all;
+    }
+    return loadedAllRoots;
+  };
+
+  const checkInsideAllowedRoots = async (
+    realCandidate: string,
+    requireWritable: boolean,
+  ): Promise<boolean> => {
+    if (isInsideAllowedRoots(realCandidate, [selectedRoot], requireWritable)) {
+      return true;
+    }
+    const allRoots = await ensureAllRoots();
+    return isInsideAllowedRoots(realCandidate, allRoots, requireWritable);
+  };
+
+  const revalidateCachedRoot = async (): Promise<boolean> => {
+    if (!rootFromCache) return false;
+    rootResolver.invalidateHostPath(selectedRoot.resolvedHostPath);
+    rootFromCache = false;
+    const refreshed = await resolveTargetRoot();
+    selectedRoot = refreshed.root;
+    if (options.requireWritable && selectedRoot.readOnly) {
+      throw new SandboxJailError(
+        'READ_ONLY_ROOT',
+        `Linked root "${selectedRoot.virtualPrefix}" is read-only; writes and edits are not permitted.`,
+      );
+    }
+    return true;
+  };
+
+  // Fast path for existing non-symlink paths whose canonical realpath equals the exact joined path.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const joinedCandidate =
+      cleanSegments.length === 0
+        ? selectedRoot.hostRealPath
+        : join(selectedRoot.hostRealPath, ...cleanSegments);
+
+    let fastLst: Stats | null = null;
+    let fastErr: unknown = null;
+    try {
+      fastLst = await fsPromises.lstat(joinedCandidate);
+    } catch (err) {
+      fastErr = err;
+    }
+
+    if (fastErr) {
+      if (isMissingOrNotDirError(fastErr)) {
+        if (await revalidateCachedRoot()) {
+          const nextCandidate =
+            cleanSegments.length === 0
+              ? selectedRoot.hostRealPath
+              : join(selectedRoot.hostRealPath, ...cleanSegments);
+          if (nextCandidate !== joinedCandidate) {
+            continue;
+          }
+        }
+      }
+      break;
+    }
+
+    if (fastLst && !fastLst.isSymbolicLink()) {
+      if (cleanSegments.length === 0 && !fastLst.isDirectory()) {
+        if (await revalidateCachedRoot()) {
+          continue;
+        }
+      } else {
+        let fastReal: string | null = null;
+        let realErr: unknown = null;
+        try {
+          fastReal = await fsPromises.realpath(joinedCandidate);
+        } catch (err) {
+          realErr = err;
+        }
+
+        if (realErr) {
+          if (isMissingOrNotDirError(realErr)) {
+            if (await revalidateCachedRoot()) {
+              continue;
+            }
+          }
+          break;
+        }
+
+        if (
+          fastReal === joinedCandidate &&
+          isInsideAllowedRoots(fastReal, [selectedRoot], options.requireWritable)
+        ) {
+          return {
+            root: selectedRoot,
+            allRoots: [selectedRoot],
+            getAllRoots: ensureAllRoots,
+            relSegments: cleanSegments,
+            virtualPath,
+            hostPath: fastReal,
+          };
+        }
+      }
+    }
+    break;
+  }
+
+  // Fallback: walk every component from selectedRoot.hostRealPath to enforce symlink & realpath confinement.
   let curHost = selectedRoot.hostRealPath;
+  let deepestExisting = selectedRoot.hostRealPath;
   for (let i = 0; i < cleanSegments.length; i += 1) {
     const seg = cleanSegments[i]!;
     const isLeaf = i === cleanSegments.length - 1;
@@ -457,7 +756,7 @@ async function resolveSandboxedPath(
           `Dangling or cyclic symbolic link rejected in sandbox: ${virtualPath}`,
         );
       }
-      if (!isInsideAllowedRoots(realTarget, all, options.requireWritable)) {
+      if (!(await checkInsideAllowedRoots(realTarget, options.requireWritable))) {
         throw new SandboxJailError(
           'SANDBOX_SYMLINK_ESCAPED',
           `Symbolic link escapes allowed sandbox roots: ${virtualPath}`,
@@ -473,6 +772,7 @@ async function resolveSandboxedPath(
         }
       }
       curHost = realTarget;
+      deepestExisting = realTarget;
       continue;
     }
 
@@ -483,17 +783,20 @@ async function resolveSandboxedPath(
       );
     }
     curHost = candidate;
+    deepestExisting = candidate;
   }
 
-  // Final realpath check on the deepest existing path
-  let checkPath = curHost;
-  while (!(await pathExists(checkPath))) {
-    const parent = dirname(checkPath);
-    if (parent === checkPath) break;
-    checkPath = parent;
+  // Final realpath check on the deepest existing path tracked during the walk.
+  let checkReal: string;
+  try {
+    checkReal = await fsPromises.realpath(deepestExisting);
+  } catch (err) {
+    if (isMissingOrNotDirError(err)) {
+      rootResolver.invalidateHostPath(selectedRoot.resolvedHostPath);
+    }
+    throw err;
   }
-  const checkReal = await fsPromises.realpath(checkPath);
-  if (!isInsideAllowedRoots(checkReal, all, options.requireWritable)) {
+  if (!(await checkInsideAllowedRoots(checkReal, options.requireWritable))) {
     throw new SandboxJailError(
       'SANDBOX_PATH_ESCAPED',
       `Resolved path escapes allowed sandbox roots: ${virtualPath}`,
@@ -502,7 +805,8 @@ async function resolveSandboxedPath(
 
   return {
     root: selectedRoot,
-    allRoots: all,
+    allRoots: loadedAllRoots ?? [selectedRoot],
+    getAllRoots: ensureAllRoots,
     relSegments: cleanSegments,
     virtualPath,
     hostPath: curHost,
@@ -510,12 +814,15 @@ async function resolveSandboxedPath(
 }
 
 async function resolveSandboxedContainerCwd(
-  backend: SandboxExecutionBackend,
+  rootResolver: SandboxRootResolver,
   rawCwd: string | undefined,
 ): Promise<string> {
-  const { projects } = await loadAllowedSandboxRoots(backend);
+  const trimmedWs = await rootResolver.requireWorkspaceRootRaw();
   const trimmed = typeof rawCwd === 'string' ? rawCwd.trim() : '';
-  if (!trimmed || trimmed === '.') return '/workspace';
+  if (!trimmed || trimmed === '.') {
+    await rootResolver.resolveWorkspaceRoot(trimmedWs);
+    return '/workspace';
+  }
   if (trimmed.includes('\0') || /^[A-Za-z]:/.test(trimmed) || trimmed.startsWith('~')) {
     throw new SandboxJailError(
       'SANDBOX_PATH_ESCAPED',
@@ -524,27 +831,33 @@ async function resolveSandboxedContainerCwd(
   }
 
   const normalized = trimmed.replace(/\\/g, '/');
+  let targetKind: 'workspace' | 'project' = 'workspace';
+  let mountName: string | undefined;
   let prefix = '/workspace';
   let relPart = normalized;
 
   if (normalized.startsWith('/')) {
     if (normalized === '/workspace') {
+      await rootResolver.resolveWorkspaceRoot(trimmedWs);
       return '/workspace';
     }
     if (normalized.startsWith('/workspace/')) {
+      targetKind = 'workspace';
       prefix = '/workspace';
       relPart = normalized.slice('/workspace/'.length);
     } else if (normalized.startsWith('/projects/')) {
       const after = normalized.slice('/projects/'.length);
       const slashIdx = after.indexOf('/');
-      const mountName = slashIdx === -1 ? after : after.slice(0, slashIdx);
-      if (!mountName || !projects.has(mountName)) {
+      const parsedMount = slashIdx === -1 ? after : after.slice(0, slashIdx);
+      if (!parsedMount) {
         throw new SandboxJailError(
           'SANDBOX_PATH_ESCAPED',
-          `Shell cwd "${trimmed}" references unlinked project "/projects/${mountName}".`,
+          `Shell cwd "${trimmed}" references unlinked project "/projects/${parsedMount}".`,
         );
       }
-      prefix = `/projects/${mountName}`;
+      targetKind = 'project';
+      mountName = parsedMount;
+      prefix = `/projects/${parsedMount}`;
       relPart = slashIdx === -1 ? '' : after.slice(slashIdx + 1);
     } else {
       throw new SandboxJailError(
@@ -568,6 +881,18 @@ async function resolveSandboxedContainerCwd(
       continue;
     }
     cleanSegments.push(seg);
+  }
+
+  if (targetKind === 'workspace') {
+    await rootResolver.resolveWorkspaceRoot(trimmedWs);
+  } else {
+    const linked = await rootResolver.resolveProjectRoot(mountName!);
+    if (!linked) {
+      throw new SandboxJailError(
+        'SANDBOX_PATH_ESCAPED',
+        `Shell cwd "${trimmed}" references unlinked project "/projects/${mountName}".`,
+      );
+    }
   }
 
   return cleanSegments.length === 0 ? prefix : `${prefix}/${cleanSegments.join('/')}`;
@@ -1596,6 +1921,7 @@ function formatBoundedShellOutput(
  * `{ idempotent: false, writes: true }` so `libfx` serializes them safely.
  */
 export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAgentHostTool[] {
+  const rootResolver = createSandboxRootResolver(backend);
   const wrapTool = <TInput extends Record<string, unknown>>(
     toolName: SandboxKernelToolName,
     summarize: (input: TInput) => string,
@@ -1715,7 +2041,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
         if (typeof input.path !== 'string' || !input.path.trim()) {
           throw new SandboxJailError('INVALID_INPUT', '`path` is required for read_file.');
         }
-        const resolved = await resolveSandboxedPath(backend, input.path, {
+        const resolved = await resolveSandboxedPath(rootResolver, input.path, {
           allowRootDir: false,
           allowMissingParents: false,
           allowMissingLeaf: false,
@@ -1902,7 +2228,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           );
         }
 
-        const resolved = await resolveSandboxedPath(backend, input.path, {
+        const resolved = await resolveSandboxedPath(rootResolver, input.path, {
           allowRootDir: true,
           allowMissingParents: false,
           allowMissingLeaf: false,
@@ -1927,10 +2253,11 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
 
         const matcher = compileGlobMatcher(input.pattern);
         const shouldDescendDir = compileGlobDirPruner(input.pattern);
+        const allowedRoots = await resolved.getAllRoots();
         const candidates = await walkConfinedFiles({
           baseHostPath: resolved.hostPath,
           baseVirtualPath: resolved.virtualPath,
-          allowedRoots: resolved.allRoots,
+          allowedRoots,
           includeGit,
           includeNodeModules,
           signal: context.signal,
@@ -2029,7 +2356,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           );
         }
 
-        const resolved = await resolveSandboxedPath(backend, input.path, {
+        const resolved = await resolveSandboxedPath(rootResolver, input.path, {
           allowRootDir: true,
           allowMissingParents: false,
           allowMissingLeaf: false,
@@ -2074,10 +2401,11 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           const includeNodeModules =
             patternExplicitlyNamesDir(includeRaw, 'node_modules') ||
             patternExplicitlyNamesDir(resolved.virtualPath, 'node_modules');
+          const allowedRoots = await resolved.getAllRoots();
           filesToScan = await walkConfinedFiles({
             baseHostPath: resolved.hostPath,
             baseVirtualPath: resolved.virtualPath,
-            allowedRoots: resolved.allRoots,
+            allowedRoots,
             includeGit,
             includeNodeModules,
             signal: context.signal,
@@ -2479,7 +2807,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           );
         }
 
-        const resolved = await resolveSandboxedPath(backend, input.path, {
+        const resolved = await resolveSandboxedPath(rootResolver, input.path, {
           allowRootDir: false,
           allowMissingParents: false,
           allowMissingLeaf: false,
@@ -2582,7 +2910,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           throw new SandboxJailError('INVALID_INPUT', '`content` string is required for write_file.');
         }
 
-        const resolved = await resolveSandboxedPath(backend, input.path, {
+        const resolved = await resolveSandboxedPath(rootResolver, input.path, {
           allowRootDir: false,
           allowMissingParents: true,
           allowMissingLeaf: true,
@@ -2648,7 +2976,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           throw new SandboxJailError('CANCELLED', 'Shell command cancelled before execution.');
         }
 
-        const containerCwd = await resolveSandboxedContainerCwd(backend, input.cwd);
+        const containerCwd = await resolveSandboxedContainerCwd(rootResolver, input.cwd);
         const timeoutMs = clampInt(
           input.timeout_ms,
           DEFAULT_SHELL_TIMEOUT_MS,

@@ -4,17 +4,19 @@ import {
   Copy,
   Database,
   GitCompare,
+  Loader2,
   MessageSquare,
   RefreshCw,
+  RotateCcw,
   Send,
   Trash2,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
-import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
-import { Badge, Button, ChromeButton, Select, Textarea } from '../ui';
+import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
+import { Alert, Badge, Button, ChromeButton, OverlayDialog, Select, Tabs, Textarea } from '../ui';
 import {
   createArtifactComment,
   deleteArtifactComment,
@@ -62,30 +64,104 @@ function FocusableScrollRegion({
   );
 }
 
+const DIFF_LINE_CAP = 220;
+
+function formatAnchorDisplay(anchor?: ArtifactCommentAnchor | null): string | null {
+  if (!anchor) return null;
+  const label = anchor.label?.trim();
+  if (label && label !== 'region') return label;
+  const quote = anchor.quote?.trim();
+  if (quote) return quote.length > 48 ? `${quote.slice(0, 47)}…` : quote;
+  if (label) return label;
+  const selector = anchor.selector?.trim();
+  return selector || null;
+}
+
 export interface ArtifactInspectorDrawerProps {
+  open?: boolean;
   artifactId: string;
   activeVersion: number;
   versions: readonly ArtifactVersionSummary[];
   initialTab?: ArtifactInspectorTab;
   pendingAnchor?: ArtifactCommentAnchor | null;
   onClearPendingAnchor?: () => void;
+  onRestoreVersion?: (version: number) => void | Promise<boolean>;
+  restoringVersion?: boolean;
   overlayMode?: boolean;
+  overlayContainer?: HTMLElement | null;
+  returnFocusRef?: RefObject<HTMLElement | null>;
   onClose: () => void;
 }
 
 export function ArtifactInspectorDrawer({
+  open = true,
   artifactId,
   activeVersion,
   versions,
   initialTab = 'source',
   pendingAnchor = null,
   onClearPendingAnchor,
+  onRestoreVersion,
+  restoringVersion = false,
   overlayMode = false,
+  overlayContainer,
+  returnFocusRef,
   onClose,
 }: ArtifactInspectorDrawerProps) {
   const { t } = useI18n();
   useI18nNamespace('artifacts');
   const [tab, setTab] = useState<ArtifactInspectorTab>(initialTab);
+  const drawerRef = useRef<HTMLElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
+
+  const focusDrawer = useCallback(() => {
+    const el = drawerRef.current;
+    if (!el) return;
+    const activeTab = el.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+    (activeTab ?? el).focus({ preventScroll: true });
+  }, []);
+
+  const restoreFocus = useCallback(() => {
+    const target =
+      (previousFocusRef.current && previousFocusRef.current.isConnected
+        ? previousFocusRef.current
+        : null) ??
+      (returnFocusRef?.current && returnFocusRef.current.isConnected
+        ? returnFocusRef.current
+        : null);
+    previousFocusRef.current = null;
+    target?.focus({ preventScroll: true });
+  }, [returnFocusRef]);
+
+  useLayoutEffect(() => {
+    if (open && !wasOpenRef.current) {
+      const active = typeof document !== 'undefined' ? document.activeElement : null;
+      previousFocusRef.current =
+        active instanceof HTMLElement &&
+        active !== document.body &&
+        active !== document.documentElement &&
+        !drawerRef.current?.contains(active)
+          ? active
+          : null;
+      if (!overlayMode) {
+        focusDrawer();
+      }
+    } else if (!open && wasOpenRef.current) {
+      if (!overlayMode) {
+        restoreFocus();
+      }
+    }
+    wasOpenRef.current = open;
+  }, [focusDrawer, open, overlayMode, restoreFocus]);
+
+  useEffect(() => {
+    return () => {
+      if (wasOpenRef.current) {
+        restoreFocus();
+      }
+    };
+  }, [restoreFocus]);
 
   useEffect(() => {
     setTab(initialTab);
@@ -98,7 +174,7 @@ export function ArtifactInspectorDrawer({
   }, [pendingAnchor]);
 
   useEscapeLayer(
-    true,
+    open,
     ESCAPE_LAYER_PRIORITY.ARTIFACT_INSPECTOR,
     () => {
       onClose();
@@ -108,6 +184,8 @@ export function ArtifactInspectorDrawer({
 
   // Source state
   const [sourceFiles, setSourceFiles] = useState<ArtifactSourceFile[]>([]);
+  const [sourceStatus, setSourceStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [sourceError, setSourceError] = useState<string | null>(null);
   const [selectedFile, setSelectedFile] = useState<string>('index.html');
   const { copied: copiedSrc, copy: copySrc } = useCopyFeedback(1400, {
     announceMessage: () => t('artifact.source.copied'),
@@ -118,73 +196,142 @@ export function ArtifactInspectorDrawer({
   const [diffFrom, setDiffFrom] = useState<number>(Math.max(1, latestVer - 1));
   const [diffTo, setDiffTo] = useState<number>(latestVer);
   const [diffFiles, setDiffFiles] = useState<ArtifactDiffFile[]>([]);
+  const [expandedDiffPaths, setExpandedDiffPaths] = useState<Record<string, boolean>>({});
+  const [diffStatus, setDiffStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [diffError, setDiffError] = useState<string | null>(null);
 
   // Comments state
   const [threads, setThreads] = useState<ArtifactCommentThread[]>([]);
+  const [commentsStatus, setCommentsStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [commentsLoadError, setCommentsLoadError] = useState<string | null>(null);
   const [draftText, setDraftText] = useState('');
   const [submittingComment, setSubmittingComment] = useState(false);
   const [commentNotice, setCommentNotice] = useState<string | null>(null);
-  const [commentError, setCommentError] = useState<string | null>(null);
+  const [commentError, setCommentError] = useState<{
+    title: string;
+    detail: string;
+    retry?: () => void;
+  } | null>(null);
 
   // DB state
   const [dbDocs, setDbDocs] = useState<ArtifactDbDoc[]>([]);
+  const [dbStatus, setDbStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [dbLoadError, setDbLoadError] = useState<string | null>(null);
   const [editingDocPath, setEditingDocPath] = useState<string | null>(null);
   const [editingDocJson, setEditingDocJson] = useState('');
-  const [dbError, setDbError] = useState<string | null>(null);
+  const [dbError, setDbError] = useState<{
+    title: string;
+    detail: string;
+    retry?: () => void;
+  } | null>(null);
+
+  const mountedRef = useRef(true);
+  const sourceSeqRef = useRef(0);
+  const diffSeqRef = useRef(0);
+  const commentsSeqRef = useRef(0);
+  const dbSeqRef = useRef(0);
 
   useEffect(() => {
-    setTab(initialTab);
-  }, [initialTab]);
-
-  useEffect(() => {
-    if (pendingAnchor) {
-      setTab('comments');
-    }
-  }, [pendingAnchor]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     const newest = versions[versions.length - 1]?.n ?? activeVersion;
     setDiffTo(newest);
-    setDiffFrom(Math.max(1, newest - 1));
+    setDiffFrom(activeVersion < newest ? activeVersion : Math.max(1, newest - 1));
   }, [versions, activeVersion]);
 
-  const loadSources = useCallback(async () => {
-    const res = await fetchArtifactSources(artifactId, activeVersion);
-    setSourceFiles(res.files);
-    if (res.files.length > 0 && !res.files.some((f) => f.path === selectedFile)) {
-      setSelectedFile(res.files[0].path);
-    }
-  }, [artifactId, activeVersion, selectedFile]);
+  useEffect(() => {
+    setExpandedDiffPaths({});
+  }, [artifactId, diffFrom, diffTo]);
 
-  const loadDiff = useCallback(async () => {
-    if (versions.length < 2) {
-      setDiffFiles([]);
+  const loadSources = useCallback(async () => {
+    const seq = ++sourceSeqRef.current;
+    setSourceStatus('loading');
+    setSourceError(null);
+    const res = await fetchArtifactSources(artifactId, activeVersion);
+    if (!mountedRef.current || seq !== sourceSeqRef.current) return;
+    if (!res.ok) {
+      setSourceStatus('error');
+      setSourceError(res.error);
       return;
     }
+    setSourceFiles(res.data.files);
+    setSourceStatus('ready');
+    setSourceError(null);
+    if (res.data.files.length > 0) {
+      setSelectedFile((cur) =>
+        res.data.files.some((f) => f.path === cur) ? cur : res.data.files[0]!.path,
+      );
+    }
+  }, [artifactId, activeVersion]);
+
+  const loadDiff = useCallback(async () => {
+    const seq = ++diffSeqRef.current;
+    if (versions.length < 2) {
+      setDiffFiles([]);
+      setDiffStatus('ready');
+      setDiffError(null);
+      return;
+    }
+    setDiffStatus('loading');
+    setDiffError(null);
     const res = await fetchArtifactDiff(artifactId, diffFrom, diffTo);
-    setDiffFiles(res);
+    if (!mountedRef.current || seq !== diffSeqRef.current) return;
+    if (!res.ok) {
+      setDiffStatus('error');
+      setDiffError(res.error);
+      return;
+    }
+    setDiffFiles(res.data);
+    setDiffStatus('ready');
+    setDiffError(null);
   }, [artifactId, diffFrom, diffTo, versions.length]);
 
   const loadComments = useCallback(async () => {
-    const list = await fetchArtifactComments(artifactId);
-    setThreads(list);
+    const seq = ++commentsSeqRef.current;
+    setCommentsStatus('loading');
+    setCommentsLoadError(null);
+    const res = await fetchArtifactComments(artifactId);
+    if (!mountedRef.current || seq !== commentsSeqRef.current) return;
+    if (!res.ok) {
+      setCommentsStatus('error');
+      setCommentsLoadError(res.error);
+      return;
+    }
+    setThreads(res.data);
+    setCommentsStatus('ready');
+    setCommentsLoadError(null);
   }, [artifactId]);
 
   const loadDb = useCallback(async () => {
+    const seq = ++dbSeqRef.current;
+    setDbStatus('loading');
+    setDbLoadError(null);
     const res = await fetchArtifactDbDocs(artifactId);
-    setDbDocs(res.docs);
+    if (!mountedRef.current || seq !== dbSeqRef.current) return;
+    if (!res.ok) {
+      setDbStatus('error');
+      setDbLoadError(res.error);
+      return;
+    }
+    setDbDocs(res.data.docs);
+    setDbStatus('ready');
+    setDbLoadError(null);
   }, [artifactId]);
 
   useEffect(() => {
+    if (!open) return;
     if (tab === 'source') void loadSources();
     else if (tab === 'diff') void loadDiff();
     else if (tab === 'comments') void loadComments();
     else if (tab === 'db') void loadDb();
-  }, [tab, loadSources, loadDiff, loadComments, loadDb]);
+  }, [open, tab, loadSources, loadDiff, loadComments, loadDb]);
 
   const currentSource = sourceFiles.find((f) => f.path === selectedFile) ?? sourceFiles[0];
-  const editingRowActive =
-    editingDocPath !== null && dbDocs.some((doc) => doc.path === editingDocPath);
 
   const handleSubmitComment = async (sendToAgent: boolean) => {
     const text = draftText.trim();
@@ -200,7 +347,11 @@ export function ArtifactInspectorDrawer({
         sendToAgent,
       });
       if (!res.ok) {
-        setCommentError(res.error || 'Failed');
+        setCommentError({
+          title: t('artifact.comments.saveFailedTitle'),
+          detail: res.error || t('artifact.mutationFailedDesc'),
+          retry: () => void handleSubmitComment(sendToAgent),
+        });
         return;
       }
       setDraftText('');
@@ -209,7 +360,10 @@ export function ArtifactInspectorDrawer({
         if (res.agentDispatch?.ok) {
           setCommentNotice(t('artifact.comments.sent'));
         } else if (res.agentDispatch?.error) {
-          setCommentError(res.agentDispatch.error);
+          setCommentError({
+            title: t('artifact.comments.saveFailedTitle'),
+            detail: res.agentDispatch.error,
+          });
         }
       }
       await loadComments();
@@ -218,91 +372,138 @@ export function ArtifactInspectorDrawer({
     }
   };
 
+  const handleToggleResolveComment = async (threadId: string, nextResolved: boolean) => {
+    setCommentError(null);
+    const res = await updateArtifactComment(artifactId, threadId, { resolved: nextResolved });
+    if (!res.ok) {
+      setCommentError({
+        title: t('artifact.comments.resolveFailedTitle'),
+        detail: res.error || t('artifact.mutationFailedDesc'),
+        retry: () => void handleToggleResolveComment(threadId, nextResolved),
+      });
+      return;
+    }
+    await loadComments();
+  };
+
+  const handleDeleteComment = async (threadId: string) => {
+    setCommentError(null);
+    const res = await deleteArtifactComment(artifactId, threadId);
+    if (!res.ok) {
+      setCommentError({
+        title: t('artifact.comments.deleteFailedTitle'),
+        detail: res.error || t('artifact.mutationFailedDesc'),
+        retry: () => void handleDeleteComment(threadId),
+      });
+      return;
+    }
+    await loadComments();
+  };
+
   const handleSaveDbDoc = async (docPath: string) => {
     setDbError(null);
     let parsed: unknown;
     try {
       parsed = JSON.parse(editingDocJson);
     } catch {
-      setDbError(t('artifact.db.invalidJson'));
+      setDbError({
+        title: t('artifact.db.saveFailedTitle'),
+        detail: t('artifact.db.invalidJson'),
+      });
       return;
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      setDbError(t('artifact.db.invalidJson'));
+      setDbError({
+        title: t('artifact.db.saveFailedTitle'),
+        detail: t('artifact.db.invalidJson'),
+      });
       return;
     }
     const res = await saveArtifactDbDoc(artifactId, docPath, parsed as Record<string, unknown>);
     if (!res.ok) {
-      setDbError(res.error || 'Save failed');
+      setDbError({
+        title: t('artifact.db.saveFailedTitle'),
+        detail: res.error || t('artifact.mutationFailedDesc'),
+        retry: () => void handleSaveDbDoc(docPath),
+      });
       return;
     }
     setEditingDocPath(null);
     await loadDb();
   };
 
-  return (
+  const handleClearDb = async () => {
+    setDbError(null);
+    const res = await deleteArtifactDbDoc(artifactId);
+    if (!res.ok) {
+      setDbError({
+        title: t('artifact.db.clearFailedTitle'),
+        detail: res.error || t('artifact.mutationFailedDesc'),
+        retry: () => void handleClearDb(),
+      });
+      return;
+    }
+    await loadDb();
+  };
+
+  const handleDeleteDbDoc = async (docPath: string) => {
+    setDbError(null);
+    const res = await deleteArtifactDbDoc(artifactId, docPath);
+    if (!res.ok) {
+      setDbError({
+        title: t('artifact.db.deleteFailedTitle'),
+        detail: res.error || t('artifact.mutationFailedDesc'),
+        retry: () => void handleDeleteDbDoc(docPath),
+      });
+      return;
+    }
+    await loadDb();
+  };
+
+  const drawerContent = (
     <aside
+      ref={drawerRef}
       className="hi0-art-drawer"
       data-overlay={overlayMode ? 'true' : undefined}
+      tabIndex={-1}
       aria-label={t('artifact.inspect')}
     >
-      <div className="hi0-art-drawer__head">
-        <div className="hi0-art-drawer__tabs" role="tablist">
+      <Tabs.Root
+        value={tab}
+        onValueChange={(next) => setTab(next as ArtifactInspectorTab)}
+        style={{ display: 'contents' }}
+      >
+        <div className="hi0-art-drawer__head">
+          <Tabs.List className="hi0-art-drawer__tabs" aria-label={t('artifact.inspect')}>
+            <Tabs.Trigger value="source" className="hi0-art-drawer__tab">
+              <Code2 size={13} aria-hidden="true" />
+              <span>{t('artifact.tabs.source')}</span>
+            </Tabs.Trigger>
+            <Tabs.Trigger value="diff" className="hi0-art-drawer__tab">
+              <GitCompare size={13} aria-hidden="true" />
+              <span>{t('artifact.tabs.diff')}</span>
+            </Tabs.Trigger>
+            <Tabs.Trigger value="comments" className="hi0-art-drawer__tab">
+              <MessageSquare size={13} aria-hidden="true" />
+              <span>{t('artifact.tabs.comments')}</span>
+            </Tabs.Trigger>
+            <Tabs.Trigger value="db" className="hi0-art-drawer__tab">
+              <Database size={13} aria-hidden="true" />
+              <span>{t('artifact.tabs.db')}</span>
+            </Tabs.Trigger>
+          </Tabs.List>
+
           <ChromeButton
-            role="tab"
-            aria-selected={tab === 'source'}
-            className="hi0-art-drawer__tab"
-            data-active={tab === 'source' ? 'true' : 'false'}
-            onClick={() => setTab('source')}
+            className="hi0-art-vp-btn"
+            aria-label={t('artifact.closeInspector')}
+            title={t('artifact.closeInspector')}
+            onClick={onClose}
           >
-            <Code2 size={13} aria-hidden="true" />
-            <span>{t('artifact.tabs.source')}</span>
-          </ChromeButton>
-          <ChromeButton
-            role="tab"
-            aria-selected={tab === 'diff'}
-            className="hi0-art-drawer__tab"
-            data-active={tab === 'diff' ? 'true' : 'false'}
-            onClick={() => setTab('diff')}
-          >
-            <GitCompare size={13} aria-hidden="true" />
-            <span>{t('artifact.tabs.diff')}</span>
-          </ChromeButton>
-          <ChromeButton
-            role="tab"
-            aria-selected={tab === 'comments'}
-            className="hi0-art-drawer__tab"
-            data-active={tab === 'comments' ? 'true' : 'false'}
-            onClick={() => setTab('comments')}
-          >
-            <MessageSquare size={13} aria-hidden="true" />
-            <span>{t('artifact.tabs.comments')}</span>
-          </ChromeButton>
-          <ChromeButton
-            role="tab"
-            aria-selected={tab === 'db'}
-            className="hi0-art-drawer__tab"
-            data-active={tab === 'db' ? 'true' : 'false'}
-            onClick={() => setTab('db')}
-          >
-            <Database size={13} aria-hidden="true" />
-            <span>{t('artifact.tabs.db')}</span>
+            <X size={14} aria-hidden="true" />
           </ChromeButton>
         </div>
 
-        <ChromeButton
-          className="hi0-art-vp-btn"
-          aria-label={t('artifact.closeInspector')}
-          title={t('artifact.closeInspector')}
-          onClick={onClose}
-        >
-          <X size={14} aria-hidden="true" />
-        </ChromeButton>
-      </div>
-
-      <div className="hi0-art-drawer__body">
-        {tab === 'source' ? (
-          <>
+        <Tabs.Content value="source" className="hi0-art-drawer__body">
             <div className="hi0-art-code-bar">
               <Select
                 label={t('artifact.tabs.source')}
@@ -328,7 +529,21 @@ export function ArtifactInspectorDrawer({
                 </Button>
               ) : null}
             </div>
-            {currentSource?.text ? (
+            {sourceStatus === 'loading' && sourceFiles.length === 0 ? (
+              <div className="hi0-art-loading-hint" data-inspector-state="loading" role="status">
+                <Loader2 size={14} className="hi0-art-spin" aria-hidden="true" />
+                <span>{t('artifact.inspector.loading')}</span>
+              </div>
+            ) : sourceStatus === 'error' ? (
+              <Alert tone="danger" title={t('artifact.source.loadErrorTitle')}>
+                <div className="hi0-art-alert-body">
+                  <span>{sourceError || t('artifact.loadErrorDesc')}</span>
+                  <Button size="sm" variant="secondary" onClick={() => void loadSources()}>
+                    {t('artifact.retry')}
+                  </Button>
+                </div>
+              </Alert>
+            ) : currentSource?.text ? (
               <FocusableScrollRegion
                 as="pre"
                 className="hi0-art-code-pre"
@@ -339,37 +554,75 @@ export function ArtifactInspectorDrawer({
             ) : (
               <div className="hi0-art-empty-hint">{t('artifact.source.empty')}</div>
             )}
-          </>
-        ) : null}
+        </Tabs.Content>
 
-        {tab === 'diff' ? (
-          versions.length < 2 ? (
+        <Tabs.Content value="diff" className="hi0-art-drawer__body">
+          {versions.length < 2 ? (
             <div className="hi0-art-empty-hint">{t('artifact.diff.needTwo')}</div>
           ) : (
             <>
               <div className="hi0-art-diff-controls">
-                <span>{t('artifact.diff.from')}</span>
-                <Select
-                  label={t('artifact.diff.from')}
-                  hideLabel
-                  size="sm"
-                  className="hi0-art-version-select"
-                  value={String(diffFrom)}
-                  onValueChange={(val) => setDiffFrom(Number(val))}
-                  options={versions.map((v) => ({ value: String(v.n), label: `v${v.n}` }))}
-                />
-                <span>{t('artifact.diff.to')}</span>
-                <Select
-                  label={t('artifact.diff.to')}
-                  hideLabel
-                  size="sm"
-                  className="hi0-art-version-select"
-                  value={String(diffTo)}
-                  onValueChange={(val) => setDiffTo(Number(val))}
-                  options={versions.map((v) => ({ value: String(v.n), label: `v${v.n}` }))}
-                />
+                <div className="hi0-art-diff-controls__pickers">
+                  <span>{t('artifact.diff.from')}</span>
+                  <Select
+                    label={t('artifact.diff.from')}
+                    hideLabel
+                    size="sm"
+                    className="hi0-art-version-select"
+                    value={String(diffFrom)}
+                    onValueChange={(val) => setDiffFrom(Number(val))}
+                    options={versions.map((v) => ({ value: String(v.n), label: `v${v.n}` }))}
+                  />
+                  <span>{t('artifact.diff.to')}</span>
+                  <Select
+                    label={t('artifact.diff.to')}
+                    hideLabel
+                    size="sm"
+                    className="hi0-art-version-select"
+                    value={String(diffTo)}
+                    onValueChange={(val) => setDiffTo(Number(val))}
+                    options={versions.map((v) => ({ value: String(v.n), label: `v${v.n}` }))}
+                  />
+                </div>
+                {(() => {
+                  const restoreTarget =
+                    diffFrom !== latestVer ? diffFrom : diffTo !== latestVer ? diffTo : null;
+                  if (!onRestoreVersion || restoreTarget === null) return null;
+                  return (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      className="hi0-art-diff-controls__restore tabular-nums"
+                      data-action="artifact-diff-restore"
+                      disabled={restoringVersion}
+                      onClick={() => void onRestoreVersion(restoreTarget)}
+                    >
+                      <RotateCcw size={12} aria-hidden="true" />
+                      <span>
+                        {restoringVersion
+                          ? t('artifact.history.restoring')
+                          : t('artifact.history.restoreVersion', { version: restoreTarget })}
+                      </span>
+                    </Button>
+                  );
+                })()}
               </div>
-              {diffFiles.filter((f) => f.status !== 'unchanged').length === 0 ? (
+              {diffStatus === 'loading' && diffFiles.length === 0 ? (
+                <div className="hi0-art-loading-hint" data-inspector-state="loading" role="status">
+                  <Loader2 size={14} className="hi0-art-spin" aria-hidden="true" />
+                  <span>{t('artifact.inspector.loading')}</span>
+                </div>
+              ) : diffStatus === 'error' ? (
+                <Alert tone="danger" title={t('artifact.diff.loadErrorTitle')}>
+                  <div className="hi0-art-alert-body">
+                    <span>{diffError || t('artifact.loadErrorDesc')}</span>
+                    <Button size="sm" variant="secondary" onClick={() => void loadDiff()}>
+                      {t('artifact.retry')}
+                    </Button>
+                  </div>
+                </Alert>
+              ) : diffFiles.filter((f) => f.status !== 'unchanged').length === 0 ? (
                 <div className="hi0-art-empty-hint">{t('artifact.diff.unchanged')}</div>
               ) : (
                 diffFiles
@@ -380,64 +633,103 @@ export function ArtifactInspectorDrawer({
                         <span>{file.path}</span>
                         <span>{file.status}</span>
                       </div>
-                      <FocusableScrollRegion
-                        as="div"
-                        className="hi0-art-diff-lines"
-                        label={t('artifact.diff.regionLabel', { file: file.path })}
-                      >
-                        {(() => {
-                          const keep = new Uint8Array(file.lines.length);
-                          const ctx = 3;
-                          for (let i = 0; i < file.lines.length; i += 1) {
-                            if (file.lines[i]!.kind !== 'context') {
-                              const lo = Math.max(0, i - ctx);
-                              const hi = Math.min(file.lines.length - 1, i + ctx);
-                              for (let k = lo; k <= hi; k += 1) keep[k] = 1;
-                            }
+                      {(() => {
+                        const keep = new Uint8Array(file.lines.length);
+                        const ctx = 3;
+                        for (let i = 0; i < file.lines.length; i += 1) {
+                          if (file.lines[i]!.kind !== 'context') {
+                            const lo = Math.max(0, i - ctx);
+                            const hi = Math.min(file.lines.length - 1, i + ctx);
+                            for (let k = lo; k <= hi; k += 1) keep[k] = 1;
                           }
-                          const rendered: Array<
-                            | { type: 'gap'; key: string }
-                            | { type: 'line'; key: string; kind: 'context' | 'add' | 'del'; text: string }
-                          > = [];
-                          let skipping = false;
-                          for (let i = 0; i < file.lines.length && rendered.length < 220; i += 1) {
-                            if (!keep[i]) {
-                              if (!skipping && rendered.length > 0) {
-                                rendered.push({ type: 'gap', key: `gap-${i}` });
-                              }
-                              skipping = true;
-                              continue;
+                        }
+                        const allItems: Array<
+                          | { type: 'gap'; key: string }
+                          | { type: 'line'; key: string; kind: 'context' | 'add' | 'del'; text: string }
+                        > = [];
+                        let skipping = false;
+                        for (let i = 0; i < file.lines.length; i += 1) {
+                          if (!keep[i]) {
+                            if (!skipping && allItems.length > 0) {
+                              allItems.push({ type: 'gap', key: `gap-${i}` });
                             }
-                            skipping = false;
-                            const row = file.lines[i]!;
-                            rendered.push({ type: 'line', key: `l-${i}`, kind: row.kind, text: row.text });
+                            skipping = true;
+                            continue;
                           }
-                          return rendered.map((item) =>
-                            item.type === 'gap' ? (
-                              <div key={item.key} className="hi0-art-diff-line" data-kind="context">
-                                {'  ···'}
+                          skipping = false;
+                          const row = file.lines[i]!;
+                          allItems.push({ type: 'line', key: `l-${i}`, kind: row.kind, text: row.text });
+                        }
+                        const isExpanded = Boolean(expandedDiffPaths[file.path]);
+                        const hiddenCount =
+                          !isExpanded && allItems.length > DIFF_LINE_CAP
+                            ? allItems.length - DIFF_LINE_CAP
+                            : 0;
+                        const rendered = hiddenCount > 0 ? allItems.slice(0, DIFF_LINE_CAP) : allItems;
+                        return (
+                          <>
+                            <FocusableScrollRegion
+                              as="div"
+                              className="hi0-art-diff-lines"
+                              label={t('artifact.diff.regionLabel', { file: file.path })}
+                            >
+                              {rendered.map((item) =>
+                                item.type === 'gap' ? (
+                                  <div key={item.key} className="hi0-art-diff-line" data-kind="context">
+                                    {'  ···'}
+                                  </div>
+                                ) : (
+                                  <div key={item.key} className="hi0-art-diff-line" data-kind={item.kind}>
+                                    {`${item.kind === 'add' ? '+' : item.kind === 'del' ? '-' : ' '} ${item.text}`}
+                                  </div>
+                                ),
+                              )}
+                            </FocusableScrollRegion>
+                            {hiddenCount > 0 ? (
+                              <div className="hi0-art-diff-truncated">
+                                <span>{t('artifact.diff.truncatedNotice', { count: hiddenCount })}</span>
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  onClick={() =>
+                                    setExpandedDiffPaths((prev) => ({ ...prev, [file.path]: true }))
+                                  }
+                                >
+                                  {t('artifact.diff.showAll')}
+                                </Button>
                               </div>
-                            ) : (
-                              <div key={item.key} className="hi0-art-diff-line" data-kind={item.kind}>
-                                {`${item.kind === 'add' ? '+' : item.kind === 'del' ? '-' : ' '} ${item.text}`}
-                              </div>
-                            ),
-                          );
-                        })()}
-                      </FocusableScrollRegion>
+                            ) : null}
+                          </>
+                        );
+                      })()}
                     </div>
                   ))
               )}
             </>
-          )
-        ) : null}
+          )}
+        </Tabs.Content>
 
-        {tab === 'comments' ? (
-          <>
+        <Tabs.Content value="comments" className="hi0-art-drawer__body">
+            {commentError ? (
+              <Alert
+                tone="danger"
+                title={commentError.title}
+                onDismiss={() => setCommentError(null)}
+              >
+                <div className="hi0-art-alert-body">
+                  <span>{commentError.detail}</span>
+                  {commentError.retry ? (
+                    <Button size="sm" variant="secondary" onClick={commentError.retry}>
+                      {t('artifact.retry')}
+                    </Button>
+                  ) : null}
+                </div>
+              </Alert>
+            ) : null}
             {pendingAnchor ? (
               <div className="hi0-art-anchor-pill">
-                <span>
-                  {`${t('artifact.comments.pinnedTarget')}: ${pendingAnchor.selector || pendingAnchor.label || 'region'}`}
+                <span title={pendingAnchor.selector}>
+                  {`${t('artifact.comments.pinnedTarget')}: ${formatAnchorDisplay(pendingAnchor) || 'region'}`}
                 </span>
                 {onClearPendingAnchor ? (
                   <ChromeButton
@@ -458,7 +750,7 @@ export function ArtifactInspectorDrawer({
                 rows={3}
                 value={draftText}
                 placeholder={t('artifact.comments.placeholder')}
-                error={commentError ?? undefined}
+                error={commentError?.detail}
                 onChange={(ev) => {
                   setDraftText(ev.target.value);
                   if (commentError) setCommentError(null);
@@ -494,7 +786,21 @@ export function ArtifactInspectorDrawer({
               ) : null}
             </div>
 
-            {threads.length === 0 ? (
+            {commentsStatus === 'loading' && threads.length === 0 ? (
+              <div className="hi0-art-loading-hint" data-inspector-state="loading" role="status">
+                <Loader2 size={14} className="hi0-art-spin" aria-hidden="true" />
+                <span>{t('artifact.inspector.loading')}</span>
+              </div>
+            ) : commentsStatus === 'error' ? (
+              <Alert tone="danger" title={t('artifact.comments.loadErrorTitle')}>
+                <div className="hi0-art-alert-body">
+                  <span>{commentsLoadError || t('artifact.loadErrorDesc')}</span>
+                  <Button size="sm" variant="secondary" onClick={() => void loadComments()}>
+                    {t('artifact.retry')}
+                  </Button>
+                </div>
+              </Alert>
+            ) : threads.length === 0 ? (
               <div className="hi0-art-empty-hint">{t('artifact.comments.empty')}</div>
             ) : (
               threads.map((th) => (
@@ -508,7 +814,10 @@ export function ArtifactInspectorDrawer({
                     {th.visitor ? (
                       <Badge tone="info" size="sm">{t('artifact.comments.visitorBadge')}</Badge>
                     ) : null}
-                    {th.anchor?.selector ? <span>{th.anchor.selector}</span> : null}
+                    {(() => {
+                      const anchorText = formatAnchorDisplay(th.anchor);
+                      return anchorText ? <span title={th.anchor?.selector}>{anchorText}</span> : null;
+                    })()}
                   </div>
                   {th.messages.map((m) => (
                     <div key={m.id} className="hi0-art-comment-body">
@@ -520,10 +829,7 @@ export function ArtifactInspectorDrawer({
                       <Button
                         size="sm"
                         variant="ghost"
-                        onClick={async () => {
-                          await updateArtifactComment(artifactId, th.id, { resolved: !th.resolved });
-                          await loadComments();
-                        }}
+                        onClick={() => void handleToggleResolveComment(th.id, !th.resolved)}
                       >
                         {th.resolved
                           ? t('artifact.comments.reopen')
@@ -532,10 +838,7 @@ export function ArtifactInspectorDrawer({
                       <Button
                         size="sm"
                         variant="ghost"
-                        onClick={async () => {
-                          await deleteArtifactComment(artifactId, th.id);
-                          await loadComments();
-                        }}
+                        onClick={() => void handleDeleteComment(th.id)}
                       >
                         <Trash2 size={12} aria-hidden="true" />
                         <span>{t('artifact.comments.delete')}</span>
@@ -545,11 +848,9 @@ export function ArtifactInspectorDrawer({
                 </div>
               ))
             )}
-          </>
-        ) : null}
+        </Tabs.Content>
 
-        {tab === 'db' ? (
-          <>
+        <Tabs.Content value="db" className="hi0-art-drawer__body">
             <div className="hi0-art-code-bar">
               <span className="hi0-art-empty-hint">
                 {t('artifact.db.docsCount', { count: dbDocs.length })}
@@ -563,22 +864,44 @@ export function ArtifactInspectorDrawer({
                   <Button
                     size="sm"
                     variant="danger"
-                    onClick={async () => {
-                      await deleteArtifactDbDoc(artifactId);
-                      await loadDb();
-                    }}
+                    onClick={() => void handleClearDb()}
                   >
                     <span>{t('artifact.db.clearAll')}</span>
                   </Button>
                 ) : null}
               </div>
             </div>
-            {dbError && !editingRowActive ? (
-              <div className="hi0-art-error-msg" role="alert">
-                {dbError}
-              </div>
+            {dbError ? (
+              <Alert
+                tone="danger"
+                title={dbError.title}
+                onDismiss={() => setDbError(null)}
+              >
+                <div className="hi0-art-alert-body">
+                  <span>{dbError.detail}</span>
+                  {dbError.retry ? (
+                    <Button size="sm" variant="secondary" onClick={dbError.retry}>
+                      {t('artifact.retry')}
+                    </Button>
+                  ) : null}
+                </div>
+              </Alert>
             ) : null}
-            {dbDocs.length === 0 ? (
+            {dbStatus === 'loading' && dbDocs.length === 0 ? (
+              <div className="hi0-art-loading-hint" data-inspector-state="loading" role="status" aria-live="polite">
+                <Loader2 size={14} className="hi0-art-spin" aria-hidden="true" />
+                <span>{t('artifact.inspector.loading')}</span>
+              </div>
+            ) : dbStatus === 'error' ? (
+              <Alert tone="danger" title={t('artifact.db.loadErrorTitle')}>
+                <div className="hi0-art-alert-body">
+                  <span>{dbLoadError || t('artifact.loadErrorDesc')}</span>
+                  <Button size="sm" variant="secondary" onClick={() => void loadDb()}>
+                    {t('artifact.retry')}
+                  </Button>
+                </div>
+              </Alert>
+            ) : dbDocs.length === 0 ? (
               <div className="hi0-art-empty-hint">{t('artifact.db.empty')}</div>
             ) : (
               <div className="hi0-art-db-list">
@@ -590,34 +913,46 @@ export function ArtifactInspectorDrawer({
                         <span>{doc.path}</span>
                         <div className="hi0-art-comment-actions">
                           {isEditing ? (
-                            <Button
-                              size="sm"
-                              variant="primary"
-                              onClick={() => void handleSaveDbDoc(doc.path)}
-                            >
-                              {t('artifact.db.saveDoc')}
-                            </Button>
+                            <>
+                              <Button
+                                size="sm"
+                                variant="primary"
+                                onClick={() => void handleSaveDbDoc(doc.path)}
+                              >
+                                {t('artifact.db.saveDoc')}
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                onClick={() => {
+                                  setEditingDocPath(null);
+                                  setEditingDocJson('');
+                                  setDbError(null);
+                                }}
+                              >
+                                {t('artifact.db.cancelEdit')}
+                              </Button>
+                            </>
                           ) : (
                             <Button
                               size="sm"
-                              variant="ghost"
+                              variant="secondary"
+                              aria-label={t('artifact.db.editDocAria', { path: doc.path })}
                               onClick={() => {
                                 setEditingDocPath(doc.path);
                                 setEditingDocJson(JSON.stringify(doc.data, null, 2));
                                 setDbError(null);
                               }}
                             >
-                              {t('artifact.tabs.source')}
+                              {t('artifact.db.editDoc')}
                             </Button>
                           )}
                           <Button
                             size="sm"
                             variant="ghost"
-                            aria-label={t('artifact.comments.delete')}
-                            onClick={async () => {
-                              await deleteArtifactDbDoc(artifactId, doc.path);
-                              await loadDb();
-                            }}
+                            aria-label={t('artifact.db.deleteDocAria', { path: doc.path })}
+                            title={t('artifact.db.deleteDocAria', { path: doc.path })}
+                            onClick={() => void handleDeleteDbDoc(doc.path)}
                           >
                             <Trash2 size={12} aria-hidden="true" />
                           </Button>
@@ -629,7 +964,7 @@ export function ArtifactInspectorDrawer({
                           hideLabel
                           rows={6}
                           value={editingDocJson}
-                          error={dbError ?? undefined}
+                          error={dbError?.detail}
                           onChange={(ev) => {
                             setEditingDocJson(ev.target.value);
                             if (dbError) setDbError(null);
@@ -649,9 +984,45 @@ export function ArtifactInspectorDrawer({
                 })}
               </div>
             )}
-          </>
-        ) : null}
-      </div>
+        </Tabs.Content>
+      </Tabs.Root>
     </aside>
   );
+
+  if (overlayMode) {
+    return (
+      <OverlayDialog
+        open={open}
+        modal={true}
+        asChild
+        container={overlayContainer}
+        aria-label={t('artifact.inspect')}
+        returnFocusRef={returnFocusRef}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) onClose();
+        }}
+        onEscapeKeyDown={(ev) => {
+          if (hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.ARTIFACT_INSPECTOR)) {
+            ev.preventDefault();
+          }
+        }}
+        onPointerDownOutside={(ev) => {
+          const target = (ev.detail?.originalEvent?.target ?? ev.target) as Element | null;
+          if (
+            target?.closest?.(
+              '.hi0-art-menu-trigger, .hi0-art-version-pill, [data-artifact-inspector-toggle="true"]',
+            )
+          ) {
+            ev.preventDefault();
+          }
+        }}
+      >
+        {open ? drawerContent : null}
+      </OverlayDialog>
+    );
+  }
+
+  if (!open) return null;
+
+  return drawerContent;
 }
