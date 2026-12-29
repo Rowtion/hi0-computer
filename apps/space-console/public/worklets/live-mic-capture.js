@@ -50,15 +50,39 @@ class Hi0LiveMicCaptureProcessor extends AudioWorkletProcessor {
     }
 
     const ratio = sampleRate / this._targetRate;
-    while (this._phase <= len - 1) {
-      const idx = Math.floor(this._phase);
-      const frac = this._phase - idx;
-      const s0 = idx < 0
-        ? (this._hasPrev ? this._prevSample : channel[0])
-        : channel[idx];
-      const s1 = idx + 1 < len ? channel[idx + 1] : s0;
-      this._emitSample(s0 + (s1 - s0) * frac);
-      this._phase += ratio;
+    if (ratio > 1.05) {
+      // Box-averaging anti-aliasing LPF over each decimation window prevents high-frequency
+      // aliasing (48kHz -> 16kHz 3:1) from degrading downstream voice ASR accuracy.
+      const halfWin = Math.max(1, Math.floor(ratio * 0.5));
+      while (this._phase <= len - 1) {
+        const center = Math.floor(this._phase);
+        let acc = 0;
+        let count = 0;
+        for (let k = center - halfWin; k <= center + halfWin; k += 1) {
+          if (k < 0) {
+            if (this._hasPrev) {
+              acc += this._prevSample;
+              count += 1;
+            }
+          } else if (k < len) {
+            acc += channel[k];
+            count += 1;
+          }
+        }
+        this._emitSample(count > 0 ? acc / count : channel[Math.max(0, Math.min(len - 1, center))]);
+        this._phase += ratio;
+      }
+    } else {
+      while (this._phase <= len - 1) {
+        const idx = Math.floor(this._phase);
+        const frac = this._phase - idx;
+        const s0 = idx < 0
+          ? (this._hasPrev ? this._prevSample : channel[0])
+          : channel[idx];
+        const s1 = idx + 1 < len ? channel[idx + 1] : s0;
+        this._emitSample(s0 + (s1 - s0) * frac);
+        this._phase += ratio;
+      }
     }
     this._prevSample = channel[len - 1];
     this._hasPrev = true;

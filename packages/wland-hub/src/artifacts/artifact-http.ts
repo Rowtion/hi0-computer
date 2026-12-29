@@ -296,6 +296,7 @@ export class ArtifactHttpController {
   private readonly sampleLimiter = new SlidingMinuteLimiter();
   private readonly publishLimiter = new SlidingMinuteLimiter();
   private readonly sseStreams = new Map<string, Set<ServerResponse>>();
+  private readonly transpiledScriptCache = new Map<string, Buffer>();
 
   constructor(deps: ArtifactHttpHandlerDeps) {
     this.deps = deps;
@@ -330,6 +331,9 @@ export class ArtifactHttpController {
   }
 
   isAllowedArtifactPathname(rawPathname: string): boolean {
+    if (rawPathname === '/favicon.ico') {
+      return true;
+    }
     if (rawPathname.startsWith('/_blob/')) {
       return isValidAssetId(rawPathname.slice('/_blob/'.length));
     }
@@ -342,6 +346,14 @@ export class ArtifactHttpController {
 
   handleHttp(req: IncomingMessage, res: ServerResponse, url: URL): boolean {
     const pathname = url.pathname;
+    if (pathname === '/favicon.ico' && (req.method === 'GET' || req.method === 'HEAD')) {
+      res.writeHead(204, {
+        'Cache-Control': 'public, max-age=86400',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end();
+      return true;
+    }
     if (pathname.startsWith('/_blob/')) {
       this.handleBlobGet(req, res, pathname.slice('/_blob/'.length));
       return true;
@@ -404,15 +416,19 @@ export class ArtifactHttpController {
       sendJsonResponse(res, 405, { ok: false, error: 'Method not allowed' });
       return;
     }
-    const resolved = this.deps.assets.resolveBlob(assetId);
+    const hostSubMatch = /^([a-z2-7]{26})\.a\.localhost(?::\d+)?$/i.exec(
+      String(req.headers.host ?? '').trim(),
+    );
+    const restrictToArtifactId = hostSubMatch ? hostSubMatch[1]!.toLowerCase() : undefined;
+    const resolved = this.deps.assets.resolveBlob(assetId, restrictToArtifactId);
     if (!resolved) {
       sendJsonResponse(res, 404, { ok: false, error: 'Asset not found' });
       return;
     }
     const st = statSync(resolved.absPath);
-    const headers: Record<string, string> = {
+    const totalSize = st.size;
+    const baseHeaders: Record<string, string> = {
       'Content-Type': resolved.meta.contentType,
-      'Content-Length': String(st.size),
       'Accept-Ranges': 'bytes',
       'Access-Control-Allow-Origin': '*',
       'Cross-Origin-Resource-Policy': 'cross-origin',
@@ -421,9 +437,51 @@ export class ArtifactHttpController {
       'Cache-Control': 'public, max-age=31536000, immutable',
     };
     if (resolved.meta.contentType !== 'application/pdf') {
-      headers['Content-Security-Policy'] = "sandbox; default-src 'none'";
+      baseHeaders['Content-Security-Policy'] = "sandbox; default-src 'none'";
     }
-    res.writeHead(200, headers);
+
+    const rawRange = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
+    const rangeMatch = /^bytes=(\d*)-(\d*)$/i.exec(rawRange);
+    if (rangeMatch && totalSize > 0 && (rangeMatch[1] !== '' || rangeMatch[2] !== '')) {
+      let start: number;
+      let end: number;
+      if (rangeMatch[1] === '') {
+        const suffix = Number(rangeMatch[2]);
+        start = Math.max(0, totalSize - suffix);
+        end = totalSize - 1;
+      } else {
+        start = Number(rangeMatch[1]);
+        end = rangeMatch[2] === '' ? totalSize - 1 : Math.min(totalSize - 1, Number(rangeMatch[2]));
+      }
+      if (
+        !Number.isInteger(start) ||
+        !Number.isInteger(end) ||
+        start < 0 ||
+        start > end ||
+        start >= totalSize
+      ) {
+        res.writeHead(416, {
+          ...baseHeaders,
+          'Content-Range': `bytes */${totalSize}`,
+        });
+        res.end();
+        return;
+      }
+      const chunkLen = end - start + 1;
+      res.writeHead(206, {
+        ...baseHeaders,
+        'Content-Range': `bytes ${start}-${end}/${totalSize}`,
+        'Content-Length': String(chunkLen),
+      });
+      if (method === 'HEAD') res.end();
+      else pipeline(createReadStream(resolved.absPath, { start, end }), res, () => {});
+      return;
+    }
+
+    res.writeHead(200, {
+      ...baseHeaders,
+      'Content-Length': String(totalSize),
+    });
     if (method === 'HEAD') res.end();
     else pipeline(createReadStream(resolved.absPath), res, () => {});
   }
@@ -535,12 +593,25 @@ export class ArtifactHttpController {
       payloadBuf = Buffer.from(htmlOut, 'utf8');
       contentType = 'text/html; charset=utf-8';
     } else if (isTranspilableArtifactScript(relPath) && url.searchParams.get('raw') !== '1') {
-      const compiled = transformArtifactScript(relPath, read.data.toString('utf8'));
-      if (!compiled.ok) {
-        sendJsonResponse(res, 422, { ok: false, error: compiled.error });
-        return;
+      const cacheKey = `${ref.id}@${read.version.n}:${relPath}`;
+      const cachedJs = this.transpiledScriptCache.get(cacheKey);
+      if (cachedJs) {
+        this.transpiledScriptCache.delete(cacheKey);
+        this.transpiledScriptCache.set(cacheKey, cachedJs);
+        payloadBuf = cachedJs;
+      } else {
+        const compiled = transformArtifactScript(relPath, read.data.toString('utf8'));
+        if (!compiled.ok) {
+          sendJsonResponse(res, 422, { ok: false, error: compiled.error });
+          return;
+        }
+        payloadBuf = Buffer.from(compiled.code, 'utf8');
+        if (this.transpiledScriptCache.size >= 128) {
+          const oldestKey = this.transpiledScriptCache.keys().next().value;
+          if (oldestKey !== undefined) this.transpiledScriptCache.delete(oldestKey);
+        }
+        this.transpiledScriptCache.set(cacheKey, payloadBuf);
       }
-      payloadBuf = Buffer.from(compiled.code, 'utf8');
       contentType = 'text/javascript; charset=utf-8';
     }
 

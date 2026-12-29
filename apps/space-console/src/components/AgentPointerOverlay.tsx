@@ -1,7 +1,30 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { LiveActivityHighlight } from '../types/activity';
 import { useI18n } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
+import type {
+  AgentCursorMorphMode,
+  AgentCursorStyleFamily,
+} from './agent-cursor-morph';
+
+type AgentCursorMorphModule = typeof import('./agent-cursor-morph');
+let cachedMorphModule: AgentCursorMorphModule | null = null;
+let morphModulePromise: Promise<AgentCursorMorphModule> | null = null;
+export function loadAgentCursorMorphModule(): Promise<AgentCursorMorphModule> {
+  if (cachedMorphModule) return Promise.resolve(cachedMorphModule);
+  if (!morphModulePromise) {
+    morphModulePromise = import('./agent-cursor-morph')
+      .then((mod) => {
+        cachedMorphModule = mod;
+        return mod;
+      })
+      .catch((err) => {
+        morphModulePromise = null;
+        throw err;
+      });
+  }
+  return morphModulePromise;
+}
 
 interface WindowRect {
   x: number;
@@ -13,6 +36,10 @@ interface WindowRect {
 interface AgentPointerOverlayProps {
   highlight: LiveActivityHighlight;
   win: WindowRect;
+  /** Optional cursor morph strategy (defaults to `'static'` to keep production visual behavior unchanged). */
+  cursorMorphMode?: AgentCursorMorphMode;
+  /** Optional stylized cursor geometry family (used when `cursorMorphMode !== 'static'`). */
+  cursorStyleFamily?: AgentCursorStyleFamily;
 }
 
 interface Point2D {
@@ -140,7 +167,27 @@ function formatCursorTransform(xPct: number, yPct: number): string {
  * Live multiplayer-style Agent cursor + gesture trajectory overlay inside the focused window.
  * Renders element highlights, click ripples, real-time drag glides (start -> end), and freehand strokes.
  */
-export function AgentPointerOverlay({ highlight, win }: AgentPointerOverlayProps) {
+export const AgentPointerOverlay = memo(function AgentPointerOverlay({
+  highlight,
+  win,
+  cursorMorphMode = 'static',
+  cursorStyleFamily = 'volantes-aero',
+}: AgentPointerOverlayProps) {
+  const [morphMod, setMorphMod] = useState<AgentCursorMorphModule | null>(() =>
+    cursorMorphMode === 'static' ? null : cachedMorphModule,
+  );
+  useEffect(() => {
+    if (cursorMorphMode === 'static' || morphMod) return;
+    let cancelled = false;
+    void loadAgentCursorMorphModule()
+      .then((mod) => {
+        if (!cancelled) setMorphMod(mod);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [cursorMorphMode, morphMod]);
   const winX = win.x;
   const winY = win.y;
   const winW = Math.max(1, win.width);
@@ -434,6 +481,20 @@ export function AgentPointerOverlay({ highlight, win }: AgentPointerOverlayProps
       : localizedSummary;
   }, [highlight, locale]);
 
+  const taskIntent = useMemo(
+    () =>
+      cursorMorphMode === 'static' || !morphMod
+        ? null
+        : morphMod.resolveCursorTaskIntent(highlight),
+    [cursorMorphMode, highlight, morphMod],
+  );
+  const isBeaconOnly = Boolean(
+    cursorMorphMode === 'hybrid' &&
+      taskIntent &&
+      morphMod?.isNonSpatialTaskIntent(taskIntent),
+  );
+  const isActivelyDragging = kind === 'drag' && initialProgress < 0.99;
+
   return (
     <div
       className="hi0-agent-pointer-layer"
@@ -566,26 +627,40 @@ export function AgentPointerOverlay({ highlight, win }: AgentPointerOverlayProps
         className="hi0-agent-cursor"
         data-animated={isAnimatedGesture}
         data-ambient={highlight.windowKey === 'stage' ? 'true' : undefined}
-        data-dragging={kind === 'drag' && initialProgress < 0.99}
+        data-dragging={isActivelyDragging}
+        data-morph-mode={cursorMorphMode !== 'static' ? cursorMorphMode : undefined}
+        data-style-family={cursorMorphMode !== 'static' ? cursorStyleFamily : undefined}
+        data-task-intent={taskIntent ?? undefined}
+        data-beacon-only={isBeaconOnly ? 'true' : undefined}
         style={{
           transform: formatCursorTransform(cursorXPct, cursorYPct),
         }}
       >
-        <svg
-          className="hi0-agent-cursor__arrow"
-          width="20"
-          height="22"
-          viewBox="0 0 20 22"
-          fill="none"
-        >
-          <path
-            d="M2.2 1.8L17.4 11.4L10.3 12.7L7.3 19.6L2.2 1.8Z"
-            fill={accentColor}
-            stroke="#ffffff"
-            strokeWidth="1.65"
-            strokeLinejoin="round"
+        {cursorMorphMode === 'static' || !taskIntent || !morphMod ? (
+          <svg
+            className="hi0-agent-cursor__arrow"
+            width="20"
+            height="22"
+            viewBox="0 0 20 22"
+            fill="none"
+          >
+            <path
+              d="M2.2 1.8L17.4 11.4L10.3 12.7L7.3 19.6L2.2 1.8Z"
+              fill={accentColor}
+              stroke="#ffffff"
+              strokeWidth="1.65"
+              strokeLinejoin="round"
+            />
+          </svg>
+        ) : isBeaconOnly ? null : (
+          <morphMod.AgentCursorHead
+            mode={cursorMorphMode}
+            intent={taskIntent}
+            styleFamily={cursorStyleFamily}
+            accentColor={accentColor}
+            isDragging={isActivelyDragging}
           />
-        </svg>
+        )}
         <span
           ref={pillRef}
           className="hi0-agent-cursor__pill"
@@ -593,12 +668,20 @@ export function AgentPointerOverlay({ highlight, win }: AgentPointerOverlayProps
           data-flip-up={flipUp}
           style={{ backgroundColor: accentColor }}
         >
+          {isBeaconOnly && taskIntent && morphMod ? (
+            <morphMod.AgentCursorPillEmblem intent={taskIntent} />
+          ) : null}
           <span className="hi0-agent-cursor__name">{agentName}</span>
           {shortSummary ? (
-            <span className="hi0-agent-cursor__summary">· {shortSummary}</span>
+            <>
+              <span className="hi0-agent-cursor__sep" aria-hidden="true">
+                ·
+              </span>
+              <span className="hi0-agent-cursor__summary">{shortSummary}</span>
+            </>
           ) : null}
         </span>
       </div>
     </div>
   );
-}
+});

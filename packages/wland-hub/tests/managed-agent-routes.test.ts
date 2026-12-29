@@ -558,7 +558,7 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
 
           if (ctx.text === 'steerable-turn') {
             ctx.emitTextDelta('Working step 1... ');
-            await new Promise((r) => setTimeout(r, 120));
+            await new Promise((r) => setTimeout(r, 400));
             observedSteers.push(...ctx.consumeSteers());
             ctx.emitTextDelta(`Steers=[${observedSteers.join('|')}]`);
             return { stopReason: 'end_turn' };

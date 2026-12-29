@@ -418,6 +418,8 @@ export class ArtifactStore {
     return root;
   }
 
+  private readonly secretCache = new Map<string, Buffer>();
+
   private nextTimestampMs(): number {
     const now = Date.now();
     this.lastStampMs = now > this.lastStampMs ? now : this.lastStampMs + 1;
@@ -426,10 +428,17 @@ export class ArtifactStore {
 
   private ensureSecret(): Buffer {
     const root = this.ensureRootDir();
+    const cached = this.secretCache.get(root);
+    if (cached && cached.byteLength >= 32) {
+      return cached;
+    }
     const secretPath = join(root, SECRET_FILENAME);
     if (existsSync(secretPath)) {
       const existing = readFileSync(secretPath);
-      if (existing.byteLength >= 32) return existing;
+      if (existing.byteLength >= 32) {
+        this.secretCache.set(root, existing);
+        return existing;
+      }
     }
     const fresh = randomBytes(32);
     atomicWriteFile(secretPath, fresh, 0o600);
@@ -438,6 +447,7 @@ export class ArtifactStore {
     } catch {
       // Non-fatal
     }
+    this.secretCache.set(root, fresh);
     return fresh;
   }
 
@@ -548,6 +558,18 @@ export class ArtifactStore {
   getVersion(meta: ArtifactMeta, n?: number): ArtifactVersionRecord | null {
     if (!n || n <= 0) return this.getLatestVersion(meta);
     return meta.versions.find((v) => v.n === n) ?? null;
+  }
+
+  listAllIds(): string[] {
+    const root = this.getArtifactsRootDir();
+    if (!root || !existsSync(root)) return [];
+    const ids: string[] = [];
+    for (const ent of readdirSync(root, { withFileTypes: true })) {
+      if (ent.isDirectory() && isValidArtifactId(ent.name)) {
+        ids.push(ent.name);
+      }
+    }
+    return ids;
   }
 
   list(options?: {
@@ -924,11 +946,25 @@ export class ArtifactStore {
 
     // Apply `files` updates/deletions
     if (input.files) {
+      const backendCap =
+        input.agent === 'page' && nextCapabilities?.backend && typeof nextCapabilities.backend === 'object'
+          ? (nextCapabilities.backend as ArtifactBackendCapabilityConfig)
+          : null;
+      const protectedBackendEntry =
+        backendCap && typeof backendCap.entry === 'string'
+          ? cleanArtifactRelPath(backendCap.entry, true)?.toLowerCase() ?? null
+          : null;
       for (const [rawRel, spec] of Object.entries(input.files)) {
         const allowIndex = rawRel.trim().toLowerCase() === ARTIFACT_PAGE_FILE;
         const clean = cleanArtifactRelPath(rawRel, allowIndex);
         if (!clean) {
           throw new ArtifactStoreError('invalid_content', `Invalid file path: "${rawRel}".`);
+        }
+        if (protectedBackendEntry && clean.toLowerCase() === protectedBackendEntry) {
+          throw new ArtifactStoreError(
+            'invalid_content',
+            'Page cannot modify its own backend handler script.',
+          );
         }
         if (spec === null || (typeof spec === 'object' && 'delete' in spec && spec.delete)) {
           if (clean === ARTIFACT_PAGE_FILE) {

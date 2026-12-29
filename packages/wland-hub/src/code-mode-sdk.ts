@@ -874,33 +874,17 @@ const hi0 = {
     pointer: (action, opts = {}) => rpc('ui_pointer', { action, ...opts }),
     batch: async (steps = [], opts = {}) => {
       const stopOnError = opts.stopOnError !== false;
-      const outcomes = [];
-      let lastTs = Date.now();
-      const tStart = lastTs;
+      const normalized = [];
       for (let i = 0; i < Math.min(20, steps.length); i += 1) {
-        const nowTs = Date.now();
-        const elapsed_ms = Math.max(0, nowTs - lastTs);
-        lastTs = nowTs;
         const step = steps[i] || {};
         const action = String(step.action || 'click');
-        const params = step.params || {};
-        const method = action === 'type' ? 'ui_type' : action === 'pointer' ? 'ui_pointer' : 'ui_act';
-        const payload = method === 'ui_act' ? { action, ...params } : params;
-        try {
-          const res = await rpc(method, payload);
-          const ok = !(res && typeof res === 'object' && res.ok === false);
-          outcomes.push({ index: i, action, ok, elapsed_ms, result: res });
-          if (!ok && stopOnError) {
-            return { ok: false, aborted: true, abortedAtIndex: i, completedSteps: i, totalElapsedMs: Date.now() - tStart, steps: outcomes };
-          }
-        } catch (err) {
-          outcomes.push({ index: i, action, ok: false, elapsed_ms, error: String(err) });
-          if (stopOnError) {
-            return { ok: false, aborted: true, abortedAtIndex: i, completedSteps: i, totalElapsedMs: Date.now() - tStart, steps: outcomes };
-          }
-        }
+        const params =
+          step.params && typeof step.params === 'object'
+            ? { ...step.params }
+            : Object.fromEntries(Object.entries(step).filter(([k]) => k !== 'action'));
+        normalized.push({ action, params });
       }
-      return { ok: true, aborted: false, completedSteps: outcomes.length, totalElapsedMs: Date.now() - tStart, steps: outcomes };
+      return rpc('__hi0_ui_batch__', { steps: normalized, stopOnError });
     },
     wait: async (ms = 500, opts = {}) => {
       if (!opts || Object.keys(opts).length === 0) {

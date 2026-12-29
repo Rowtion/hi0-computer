@@ -130,7 +130,8 @@ test('outputs-model SNIPPET_CACHE keys by rel:mtimeMs with bounded LRU eviction 
   assert.equal(received.length, 12);
   assert.ok(maxConcurrent <= 4, `concurrency ${maxConcurrent} exceeded cap 4`);
 
-  const now = Date.now();
+  // Use a fixed midday timestamp so `now - 60_000` never crosses local midnight.
+  const now = new Date(2026, 5, 15, 12, 0, 0).getTime();
   const { groups, orderedFlat } = groupAndSortOutputs(
     [
       { path: 'out/a.png', name: 'a.png', area: 'out', size: 100, mtimeMs: now - 60_000, isDirectory: false },

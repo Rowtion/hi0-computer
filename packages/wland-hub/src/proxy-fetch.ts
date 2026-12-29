@@ -391,6 +391,100 @@ async function openProxyConnectTunnel(params: {
   return tunneledSocket;
 }
 
+const MAX_POOLED_PROXY_AGENTS = 32;
+const PROXY_KEEP_ALIVE_MS = 15_000;
+const PROXY_MAX_SOCKETS_PER_ORIGIN = 16;
+const PROXY_MAX_FREE_SOCKETS_PER_ORIGIN = 6;
+const PROXY_IDLE_SOCKET_TIMEOUT_MS = 45_000;
+
+function getOrCreatePooledProxyAgent(
+  pool: Map<string, http.Agent>,
+  params: {
+    proxyUrl: URL;
+    targetUrl: URL;
+    cleanTargetHost: string;
+    tlsOptions?: tls.ConnectionOptions;
+  },
+): http.Agent {
+  const key = `${params.proxyUrl.origin}\0${params.targetUrl.origin}`;
+  const existing = pool.get(key);
+  if (existing) {
+    // Refresh LRU order
+    pool.delete(key);
+    pool.set(key, existing);
+    return existing;
+  }
+
+  if (pool.size >= MAX_POOLED_PROXY_AGENTS) {
+    const oldestKey = pool.keys().next().value;
+    if (oldestKey !== undefined) {
+      const oldest = pool.get(oldestKey);
+      pool.delete(oldestKey);
+      try {
+        oldest?.destroy();
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+  }
+
+  const agent = new http.Agent({
+    keepAlive: true,
+    keepAliveMsecs: PROXY_KEEP_ALIVE_MS,
+    maxSockets: PROXY_MAX_SOCKETS_PER_ORIGIN,
+    maxFreeSockets: PROXY_MAX_FREE_SOCKETS_PER_ORIGIN,
+    timeout: PROXY_IDLE_SOCKET_TIMEOUT_MS,
+    scheduling: 'lifo',
+  });
+
+  // Override `createConnection` to establish a TLS-over-HTTP-CONNECT tunnel on demand.
+  // Idle sockets are reused across subsequent requests to the same (proxy, target) origin.
+  const customAgent = agent as unknown as {
+    createConnection: (
+      options: http.ClientRequestArgs,
+      callback?: (err: Error | null, socket?: net.Socket) => void,
+    ) => net.Socket | undefined;
+  };
+  customAgent.createConnection = (_reqOpts, callback) => {
+    void openProxyConnectTunnel({
+      targetUrl: params.targetUrl,
+      proxyUrl: params.proxyUrl,
+      tlsOptions: params.tlsOptions,
+    }).then(
+      (tunneledSocket) => {
+        const tlsSocket = tls.connect({
+          socket: tunneledSocket,
+          host: params.cleanTargetHost,
+          ...(net.isIP(params.cleanTargetHost) === 0
+            ? { servername: params.cleanTargetHost }
+            : undefined),
+          ...params.tlsOptions,
+        });
+        tlsSocket.on('error', () => {});
+        tlsSocket.once('close', () => {
+          if (!tunneledSocket.destroyed) {
+            tunneledSocket.destroy();
+          }
+        });
+        tlsSocket.on('free', () => {
+          tlsSocket.unref?.();
+        });
+        tlsSocket.on('timeout', () => {
+          tlsSocket.destroy();
+        });
+        callback?.(null, tlsSocket);
+      },
+      (err) => {
+        callback?.(err instanceof Error ? err : new Error(String(err)), undefined);
+      },
+    );
+    return undefined;
+  };
+
+  pool.set(key, agent);
+  return agent;
+}
+
 async function sendSingleProxiedRequest(params: {
   targetUrl: URL;
   proxyUrl: URL;
@@ -399,8 +493,9 @@ async function sendSingleProxiedRequest(params: {
   body: Buffer | null;
   signal?: AbortSignal | null;
   tlsOptions?: tls.ConnectionOptions;
+  agentPool?: Map<string, http.Agent>;
 }): Promise<Response> {
-  const { targetUrl, proxyUrl, method, headers, body, signal, tlsOptions } = params;
+  const { targetUrl, proxyUrl, method, headers, body, signal, tlsOptions, agentPool } = params;
   if (signal?.aborted) {
     throw createAbortError(signal);
   }
@@ -486,8 +581,84 @@ async function sendSingleProxiedRequest(params: {
     });
   }
 
-  // HTTPS target: establish HTTP CONNECT tunnel through proxy, then TLS handshake
+  // HTTPS target: reuse pooled keep-alive TLS-over-CONNECT tunnel when available,
+  // eliminating per-request +150-400ms proxy CONNECT + TLS handshake overhead.
   const targetPort = targetUrl.port ? Number(targetUrl.port) : 443;
+  const pooledAgent = agentPool
+    ? getOrCreatePooledProxyAgent(agentPool, {
+        proxyUrl,
+        targetUrl,
+        cleanTargetHost,
+        tlsOptions,
+      })
+    : null;
+
+  if (pooledAgent) {
+    return await new Promise<Response>((resolvePromise, rejectPromise) => {
+      const reqHeaders: Record<string, string> = {
+        ...headers,
+        host: targetUrl.host,
+      };
+      if (body && !('content-length' in reqHeaders)) {
+        reqHeaders['content-length'] = String(body.byteLength);
+      }
+
+      let settled = false;
+      const req = http.request(
+        {
+          agent: pooledAgent,
+          host: cleanTargetHost,
+          port: targetPort,
+          method,
+          path: `${targetUrl.pathname}${targetUrl.search}`,
+          headers: reqHeaders,
+        },
+        (res) => {
+          if (settled) {
+            res.destroy();
+            return;
+          }
+          settled = true;
+          cleanup();
+          resolvePromise(
+            incomingMessageToResponse(res, method, targetUrl.toString(), signal, (err) => {
+              req.destroy(err);
+            }),
+          );
+        },
+      );
+
+      req.on('socket', (sock) => {
+        sock.ref?.();
+      });
+
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        const err = createAbortError(signal);
+        req.destroy(err);
+        cleanup();
+        rejectPromise(err);
+      };
+      const cleanup = () => {
+        signal?.removeEventListener('abort', onAbort);
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      req.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectPromise(err);
+      });
+
+      if (body) {
+        req.write(body);
+      }
+      req.end();
+    });
+  }
+
   const tunneledSocket = await openProxyConnectTunnel({
     targetUrl,
     proxyUrl,
@@ -592,6 +763,7 @@ export function createProxyAwareFetch(
   options: CreateProxyAwareFetchOptions = {},
 ): typeof fetch {
   const baseFetch = options.baseFetch ?? fetch;
+  const proxyAgentPool = new Map<string, http.Agent>();
 
   return (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const env = options.env ?? process.env;
@@ -641,6 +813,7 @@ export function createProxyAwareFetch(
             body: currentBody,
             signal,
             tlsOptions: options.tlsOptions,
+            agentPool: proxyAgentPool,
           })
         : await baseFetch(currentUrl.toString(), {
             method: currentMethod,
