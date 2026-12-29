@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
+  chmodSync,
   createReadStream,
   existsSync,
   mkdirSync,
@@ -138,12 +139,10 @@ import {
   type HostFolderLinkApprovalResult,
   type McpVmController,
 } from './mcp-runtime.js';
-import {
-  normalizeAllowedDomains,
-  normalizeNetworkEgressMode,
-  type NetworkEgressApplyOptions,
-  type NetworkEgressApplyStatus,
-  type NetworkEgressPolicy,
+import type {
+  NetworkEgressApplyOptions,
+  NetworkEgressApplyStatus,
+  NetworkEgressPolicy,
 } from './network-egress.js';
 import {
   getDefaultGuestArch,
@@ -170,7 +169,7 @@ import { createConnectorRouteController } from './routes/connector-routes.js';
 import { createManagedAgentRouteController } from './routes/managed-agent-routes.js';
 import { GeminiKeyVault, type GeminiKeyVaultOptions } from './gemini-key-vault.js';
 import { ProviderSecretVault } from './provider-secret-vault.js';
-import { proxyFetch } from './proxy-fetch.js';
+import { DEFAULT_PROXY_BYPASS, proxyFetch, setRuntimeProxyConfig } from './proxy-fetch.js';
 import { createGeminiKeyRouteController } from './routes/gemini-key-routes.js';
 import {
   createManagedLiveWebSocketController,
@@ -198,6 +197,7 @@ import { createSpaceRouteHandler, type PendingFolderLinkItem } from './routes/sp
 import {
   createSystemRouteHandler,
   normalizeSharedWallpaperState,
+  normalizeNetworkPrefs,
   saveCustomWallpaperFromBuffer,
   type ExternalAgentAccessStatus,
   type OnboardingSceneId,
@@ -1267,23 +1267,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
     return fallback;
   }
 
-  function normalizeNetworkPrefs(
-    value: unknown,
-    fallback: SystemPreferences['network'],
-  ): SystemPreferences['network'] {
-    if (!value || typeof value !== 'object') return fallback;
-    const raw = value as Record<string, unknown>;
-    return {
-      mode: normalizeNetworkEgressMode(raw.mode, fallback.mode),
-      allowedDomains:
-        raw.allowedDomains !== undefined
-          ? normalizeAllowedDomains(raw.allowedDomains)
-          : [...fallback.allowedDomains],
-      followHostProxy: typeof raw.followHostProxy === 'boolean' ? raw.followHostProxy : fallback.followHostProxy,
-      cnMirror: typeof raw.cnMirror === 'boolean' ? raw.cnMirror : fallback.cnMirror,
-    };
-  }
-
   function normalizeScenes(value: unknown, fallback: OnboardingSceneId[]): OnboardingSceneId[] {
     if (!Array.isArray(value)) return fallback;
     const seen = new Set<OnboardingSceneId>();
@@ -1310,6 +1293,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
         allowedDomains: [],
         followHostProxy: false,
         cnMirror: false,
+        proxyMode: 'system',
+        proxyUrl: '',
+        proxyBypass: DEFAULT_PROXY_BYPASS,
       },
       scenes: [],
     };
@@ -1370,6 +1356,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
   }
 
   let systemPreferences = loadSystemPreferences();
+  setRuntimeProxyConfig({
+    mode: systemPreferences.network.proxyMode ?? 'system',
+    proxyUrl: systemPreferences.network.proxyUrl ?? '',
+    bypass: systemPreferences.network.proxyBypass ?? DEFAULT_PROXY_BYPASS,
+  });
   currentTheme = systemPreferences.theme ?? null;
   currentThemePreference = systemPreferences.themePreference ?? null;
   let appliedQuota = { ...systemPreferences.resourceQuota };
@@ -1558,6 +1549,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
   function saveSystemPreferences(next: SystemPreferences): void {
     systemPreferences = next;
+    setRuntimeProxyConfig({
+      mode: next.network.proxyMode ?? 'system',
+      proxyUrl: next.network.proxyUrl ?? '',
+      bypass: next.network.proxyBypass ?? DEFAULT_PROXY_BYPASS,
+    });
     options.vm?.setResourceQuota?.({
       cpus: next.resourceQuota.cpuCores,
       memoryGb: next.resourceQuota.memoryGb,
@@ -1567,7 +1563,14 @@ export async function createHubServer(options: HubServerOptions = {}) {
     try {
       mkdirSync(dirname(preferencesStorePath), { recursive: true });
       const tmp = `${preferencesStorePath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
-      writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8');
+      writeFileSync(tmp, JSON.stringify(next, null, 2), { encoding: 'utf8', mode: 0o600 });
+      if (process.platform !== 'win32') {
+        try {
+          chmodSync(tmp, 0o600);
+        } catch {
+          // Best-effort permission tightening
+        }
+      }
       renameSync(tmp, preferencesStorePath);
     } catch {
       // Ignore write failures in ephemeral test contexts

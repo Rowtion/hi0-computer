@@ -190,11 +190,18 @@ test('checkForHi0Update reads R2 latest.json manifest with sha256 and falls back
     const url = String(input);
     if (url.includes('latest.json')) {
       return new Promise<Response>((_resolve, reject) => {
-        init?.signal?.addEventListener(
-          'abort',
-          () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })),
-          { once: true },
-        );
+        let keepAlive: ReturnType<typeof setTimeout> | null = null;
+        const onAbort = () => {
+          if (keepAlive) clearTimeout(keepAlive);
+          reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+        };
+        if (init?.signal?.aborted) {
+          onAbort();
+          return;
+        }
+        // Simulate an in-flight socket keeping the event loop alive while awaiting unref'd AbortSignal.timeout()
+        keepAlive = setTimeout(() => {}, 60_000);
+        init?.signal?.addEventListener('abort', onAbort, { once: true });
       });
     }
     assert.equal(init?.signal?.aborted, false, 'GitHub API fallback must not receive an aborted signal');
