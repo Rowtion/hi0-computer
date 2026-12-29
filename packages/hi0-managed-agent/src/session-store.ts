@@ -466,6 +466,8 @@ export class ManagedSessionStore {
   private readonly stmtGetSession: StatementSync;
   private readonly stmtInsertEvent: StatementSync;
   private readonly stmtListRecentMessages: StatementSync;
+  private readonly stmtFindDeltaPruneCutoff: StatementSync;
+  private readonly stmtDeleteSupersededDeltas: StatementSync;
   private rawSecretsCache: string[] | null = null;
   private rawSecretsVolatileCache: { secrets: string[]; expiresAt: number } | null = null;
   private txCounter = 0;
@@ -524,6 +526,20 @@ export class ManagedSessionStore {
        WHERE session_id = ?
        ORDER BY seq DESC
        LIMIT ?`,
+    );
+    this.stmtFindDeltaPruneCutoff = this.db.prepare(
+      `SELECT seq
+       FROM managed_events
+       WHERE session_id = ?
+         AND type IN ('text.delta', 'thought.delta', 'sidecar.delta')
+       ORDER BY seq DESC
+       LIMIT 1 OFFSET 200`,
+    );
+    this.stmtDeleteSupersededDeltas = this.db.prepare(
+      `DELETE FROM managed_events
+       WHERE session_id = ?
+         AND type IN ('text.delta', 'thought.delta', 'sidecar.delta')
+         AND seq <= ?`,
     );
     this.backfillMessageSearchIndex();
     this.seedDefaultAgentBlueprint();
@@ -642,6 +658,10 @@ export class ManagedSessionStore {
 
       CREATE INDEX IF NOT EXISTS idx_managed_events_session_seq
         ON managed_events (session_id, seq ASC);
+
+      CREATE INDEX IF NOT EXISTS idx_managed_events_session_delta_seq
+        ON managed_events (session_id, seq DESC)
+        WHERE type IN ('text.delta', 'thought.delta', 'sidecar.delta');
 
       CREATE TABLE IF NOT EXISTS managed_task_schedules (
         id TEXT PRIMARY KEY,
@@ -3531,28 +3551,9 @@ export class ManagedSessionStore {
    */
   private pruneSupersededDeltaEvents(sessionId: string): void {
     try {
-      const row = this.db
-        .prepare(
-          `SELECT COUNT(*) AS cnt
-           FROM managed_events
-           WHERE session_id = ? AND type IN ('text.delta', 'thought.delta', 'sidecar.delta')`,
-        )
-        .get(sessionId) as { cnt?: number } | undefined;
-      if ((row?.cnt ?? 0) <= 200) return;
-      this.db
-        .prepare(
-          `DELETE FROM managed_events
-           WHERE session_id = ?
-             AND type IN ('text.delta', 'thought.delta', 'sidecar.delta')
-             AND seq NOT IN (
-               SELECT seq FROM managed_events
-               WHERE session_id = ?
-                 AND type IN ('text.delta', 'thought.delta', 'sidecar.delta')
-               ORDER BY seq DESC
-               LIMIT 200
-             )`,
-        )
-        .run(sessionId, sessionId);
+      const row = this.stmtFindDeltaPruneCutoff.get(sessionId) as { seq?: number } | undefined;
+      if (typeof row?.seq !== 'number') return;
+      this.stmtDeleteSupersededDeltas.run(sessionId, row.seq);
     } catch {
       // Best-effort housekeeping; never fail turn completion
     }
