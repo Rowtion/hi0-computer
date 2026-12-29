@@ -650,7 +650,6 @@ export class ManagedDuplexSidecar {
     messageIdPrefix: string;
     signal: AbortSignal;
     promptPayload: FxSessionPromptInput | (() => FxSessionPromptInput);
-    trackUsage: boolean;
     strictStopReason: boolean;
     errorMessages: {
       cancelled: string;
@@ -707,13 +706,11 @@ export class ManagedDuplexSidecar {
           typeof params.promptPayload === 'function'
             ? params.promptPayload()
             : params.promptPayload;
-        if (params.trackUsage) {
-          this.recordGenerationUsage(
-            params.sidecarAgent,
-            1,
-            estimatePromptPayloadBytes(promptPayload),
-          );
-        }
+        this.recordGenerationUsage(
+          params.sidecarAgent,
+          1,
+          estimatePromptPayloadBytes(promptPayload),
+        );
         const result = await this.googleWireModelStorage.run(params.activeModel, async () => {
           const fxSession = params.sidecarAgent.session(ephemeralSessionId, {
             model: modelOpts,
@@ -735,7 +732,7 @@ export class ManagedDuplexSidecar {
 
           return await turn.result;
         });
-        if (params.trackUsage && text.length > 0) {
+        if (text.length > 0) {
           this.recordGenerationUsage(params.sidecarAgent, 0, estimateTextBytes(text));
         }
         if (params.signal.aborted || result.stopReason === 'cancelled') {
@@ -1209,7 +1206,6 @@ export class ManagedDuplexSidecar {
         messageIdPrefix: 'smsg',
         signal: abortController.signal,
         promptPayload: () => buildSidecarPromptInput(snapshotBlock, question, candidateImages),
-        trackUsage: true,
         strictStopReason: true,
         errorMessages: {
           cancelled: 'Sidecar query cancelled.',
@@ -1414,7 +1410,6 @@ export class ManagedDuplexSidecar {
         messageIdPrefix: 'uimsg',
         signal: abortController.signal,
         promptPayload,
-        trackUsage: true,
         strictStopReason: true,
         errorMessages: {
           cancelled: 'Intelligent UI synthesis cancelled.',
@@ -1477,7 +1472,6 @@ export class ManagedDuplexSidecar {
               messageIdPrefix: 'uirepair',
               signal: abortController.signal,
               promptPayload: repairPrompt,
-              trackUsage: true,
               strictStopReason: true,
               errorMessages: {
                 cancelled: 'Intelligent UI synthesis cancelled.',
@@ -1560,6 +1554,9 @@ export class ManagedDuplexSidecar {
    * configured model provider without disturbing active worker sessions or exposing tools.
    */
   async sampleText(input: ManagedSidecarSampleInput): Promise<ManagedSidecarSampleResult> {
+    if (this.closed) {
+      throw new Error('ManagedDuplexSidecar is closed.');
+    }
     const promptText =
       typeof input.input === 'string'
         ? input.input.trim()
@@ -1582,9 +1579,18 @@ export class ManagedDuplexSidecar {
     let acquiredAgent: FxAgent | null = null;
 
     try {
+      if (abortController.signal.aborted) {
+        throw new Error('Sample request cancelled.');
+      }
       const config =
         input.providerConfigOverride ??
         (await this.options.resolveProviderConfig(input.sessionId));
+      if (this.closed) {
+        throw new Error('ManagedDuplexSidecar is closed.');
+      }
+      if (abortController.signal.aborted) {
+        throw new Error('Sample request cancelled.');
+      }
       const preset = getManagedProviderPreset(config.providerId);
       const rawBaseUrl = (config.baseUrl || preset.defaultBaseUrl).trim().replace(/\/+$/, '');
       const isNativeGoogle =
@@ -1599,6 +1605,12 @@ export class ManagedDuplexSidecar {
 
       const sidecarAgent = await this.ensureSidecarAgent(config);
       acquiredAgent = sidecarAgent;
+      if (this.closed) {
+        throw new Error('ManagedDuplexSidecar is closed.');
+      }
+      if (abortController.signal.aborted) {
+        throw new Error('Sample request cancelled.');
+      }
 
       const baseSystem =
         input.system?.trim() ||
@@ -1620,7 +1632,6 @@ export class ManagedDuplexSidecar {
         messageIdPrefix: 'asmp',
         signal: abortController.signal,
         promptPayload: promptText,
-        trackUsage: false,
         strictStopReason: false,
         errorMessages: {
           cancelled: 'Sample request cancelled.',

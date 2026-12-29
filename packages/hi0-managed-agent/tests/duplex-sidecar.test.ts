@@ -2129,4 +2129,426 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
     assert.equal(closeCasePromptCalls, 0);
     assert.equal(sidecarClose.activeQueryCount, 0);
   });
+
+  it('rotates memory-backed generations during sampleText on session and byte budgets and defers retirement while active queries drain', async () => {
+    let fakeNow = 2_000_000;
+    const createdAgents: Array<{
+      id: number;
+      durability: unknown;
+      closed: boolean;
+      closeCount: number;
+      sessions: number;
+    }> = [];
+
+    const largePrompt = 'P'.repeat(4_096);
+    const largeResponse = 'R'.repeat(4_096);
+
+    let holdFirstPromptEntered!: () => void;
+    let releaseHeldPrompt!: () => void;
+    const heldPromptEnteredPromise = new Promise<void>((r) => {
+      holdFirstPromptEntered = r;
+    });
+    const heldPromptGate = new Promise<void>((r) => {
+      releaseHeldPrompt = r;
+    });
+
+    const sidecar = new ManagedDuplexSidecar({
+      maxSessionsPerGeneration: 3,
+      maxBytesPerGeneration: 4_000,
+      idleReclaimMs: 60_000,
+      now: () => fakeNow,
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-5.4',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        effortMode: 'low',
+        apiKey: 'sk-test-sample-generation-rotation',
+      }),
+      buildSnapshot: (sessionId) => ({
+        sessionId,
+        isRunning: true,
+        recentMessages: [],
+      }),
+      createAgent: (opts) => {
+        const record = {
+          id: createdAgents.length,
+          durability: opts.durability,
+          closed: false,
+          closeCount: 0,
+          sessions: 0,
+        };
+        createdAgents.push(record);
+        return {
+          newSessionId: async () => {
+            record.sessions += 1;
+            return `eph_sample_gen_${record.id}_${record.sessions}`;
+          },
+          session: () => ({
+            prompt: (payload: unknown) => {
+              const promptStr = typeof payload === 'string' ? payload : '';
+              if (promptStr === 'hold-open') {
+                const iter = (async function* () {
+                  holdFirstPromptEntered();
+                  await heldPromptGate;
+                  yield { type: 'text_delta', delta: 'held-done' };
+                })();
+                return Object.assign(iter, {
+                  result: heldPromptGate.then(() => ({ stopReason: 'end_turn' as const })),
+                });
+              }
+              const reply = promptStr === 'large-reply' ? largeResponse : 'ok';
+              const iter = (async function* () {
+                yield { type: 'text_delta', delta: reply };
+              })();
+              return Object.assign(iter, {
+                result: Promise.resolve({ stopReason: 'end_turn' as const }),
+              });
+            },
+          }),
+          close: async () => {
+            record.closed = true;
+            record.closeCount += 1;
+          },
+        } as never;
+      },
+    });
+    cleanups.push(() => sidecar.close());
+
+    // 1. Session-count rotation: 3 small sampleText calls exhaust maxSessionsPerGeneration=3
+    for (let i = 0; i < 3; i += 1) {
+      const res = await sidecar.sampleText({
+        sessionId: 'sess_sample_rot',
+        input: `small sample ${i}`,
+      });
+      assert.equal(res.text, 'ok');
+      assert.equal(res.model, 'gpt-5.4');
+    }
+    assert.equal(createdAgents.length, 1);
+    assert.equal(createdAgents[0]!.sessions, 3);
+    assert.equal(
+      createdAgents[0]!.closed,
+      true,
+      'Generation #0 must close automatically once sampleText reaches session limit',
+    );
+    assert.equal(createdAgents[0]!.closeCount, 1);
+
+    // 2. Prompt-byte rotation: 1 large sampleText prompt exceeds maxBytesPerGeneration=4000
+    const largePromptRes = await sidecar.sampleText({
+      sessionId: 'sess_sample_rot',
+      input: largePrompt,
+    });
+    assert.equal(largePromptRes.text, 'ok');
+    assert.equal(createdAgents.length, 2);
+    assert.equal(
+      createdAgents[1]!.closed,
+      true,
+      'Generation #1 must close automatically after large sampleText prompt exceeds byte budget',
+    );
+    assert.equal(createdAgents[1]!.closeCount, 1);
+
+    // 3. Response-byte rotation: 1 large sampleText response exceeds maxBytesPerGeneration=4000
+    const largeReplyRes = await sidecar.sampleText({
+      sessionId: 'sess_sample_rot',
+      input: 'large-reply',
+    });
+    assert.equal(largeReplyRes.text, largeResponse);
+    assert.equal(createdAgents.length, 3);
+    assert.equal(
+      createdAgents[2]!.closed,
+      true,
+      'Generation #2 must close automatically after large sampleText response exceeds byte budget',
+    );
+    assert.equal(createdAgents[2]!.closeCount, 1);
+
+    // 4. Deferred retirement when sampleText hits rotation limit while another query is active
+    const heldPromise = sidecar.sampleText({
+      sessionId: 'sess_sample_rot',
+      input: 'hold-open',
+    });
+    await heldPromptEnteredPromise;
+    assert.equal(createdAgents.length, 4);
+    assert.equal(createdAgents[3]!.closed, false);
+
+    // Two more sampleText calls exhaust generation #3's 3-session limit while heldPromise is active
+    await sidecar.sampleText({ sessionId: 'sess_sample_rot', input: 'concurrent-1' });
+    await sidecar.sampleText({ sessionId: 'sess_sample_rot', input: 'concurrent-2' });
+    assert.equal(createdAgents.length, 4);
+    assert.equal(
+      createdAgents[3]!.closed,
+      false,
+      'Generation #3 must stay open while an active query is still running on it',
+    );
+
+    // Next sampleText call rotates to generation #4 and retires generation #3 without closing it yet
+    const rotatedRes = await sidecar.sampleText({
+      sessionId: 'sess_sample_rot',
+      input: 'after-rotation',
+    });
+    assert.equal(rotatedRes.text, 'ok');
+    assert.equal(createdAgents.length, 5);
+    assert.equal(
+      createdAgents[3]!.closed,
+      false,
+      'Retiring generation #3 must defer closing until its active query drains to zero',
+    );
+
+    // Releasing the held query drains generation #3 and triggers its deferred close
+    releaseHeldPrompt();
+    const heldRes = await heldPromise;
+    assert.equal(heldRes.text, 'held-done');
+    assert.equal(
+      createdAgents[3]!.closed,
+      true,
+      'Retiring generation #3 must close once its final active query finishes',
+    );
+    assert.equal(createdAgents[3]!.closeCount, 1);
+
+    const uniqueDurabilities = new Set(createdAgents.map((a) => a.durability));
+    assert.equal(uniqueDurabilities.size, createdAgents.length);
+
+    await sidecar.close();
+    assert.equal(createdAgents[4]!.closed, true);
+    assert.equal(createdAgents[4]!.closeCount, 1);
+  });
+
+  it('rejects sampleText immediately when closed, pre-aborted, or racing with close or abort', async () => {
+    // Case 1: Closed sidecar rejects immediately without calling resolveProviderConfig or createAgent
+    let closedResolveCalls = 0;
+    let closedCreateCalls = 0;
+    const closedSidecar = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => {
+        closedResolveCalls += 1;
+        return {
+          providerId: 'openai',
+          model: 'gpt-5.4',
+          baseUrl: 'http://127.0.0.1:1/v1',
+          effortMode: 'low',
+          apiKey: 'sk-test-sample-closed',
+        };
+      },
+      buildSnapshot: (sessionId) => ({ sessionId, isRunning: true, recentMessages: [] }),
+      createAgent: () => {
+        closedCreateCalls += 1;
+        throw new Error('createAgent should not be called on closed sidecar');
+      },
+    });
+    await closedSidecar.close();
+    await assert.rejects(
+      () => closedSidecar.sampleText({ sessionId: 'sess_closed', input: 'hello' }),
+      /ManagedDuplexSidecar is closed\./,
+    );
+    assert.equal(closedResolveCalls, 0);
+    assert.equal(closedCreateCalls, 0);
+    assert.equal(closedSidecar.activeQueryCount, 0);
+
+    // Case 2: Pre-aborted signal rejects immediately without calling resolveProviderConfig or createAgent
+    let preAbortedResolveCalls = 0;
+    let preAbortedCreateCalls = 0;
+    const preAbortedSidecar = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => {
+        preAbortedResolveCalls += 1;
+        return {
+          providerId: 'openai',
+          model: 'gpt-5.4',
+          baseUrl: 'http://127.0.0.1:1/v1',
+          effortMode: 'low',
+          apiKey: 'sk-test-sample-pre-aborted',
+        };
+      },
+      buildSnapshot: (sessionId) => ({ sessionId, isRunning: true, recentMessages: [] }),
+      createAgent: () => {
+        preAbortedCreateCalls += 1;
+        throw new Error('createAgent should not be called on pre-aborted sample');
+      },
+    });
+    cleanups.push(() => preAbortedSidecar.close());
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await assert.rejects(
+      () =>
+        preAbortedSidecar.sampleText({
+          sessionId: 'sess_pre_aborted',
+          input: 'hello',
+          signal: preAborted.signal,
+        }),
+      /Sample request cancelled\./,
+    );
+    assert.equal(preAbortedResolveCalls, 0);
+    assert.equal(preAbortedCreateCalls, 0);
+    assert.equal(preAbortedSidecar.activeQueryCount, 0);
+
+    // Case 3: close() while resolveProviderConfig is pending
+    let configEnteredClose!: () => void;
+    let releaseConfigClose!: () => void;
+    const configEnteredClosePromise = new Promise<void>((r) => {
+      configEnteredClose = r;
+    });
+    const configCloseGate = new Promise<void>((r) => {
+      releaseConfigClose = r;
+    });
+    let raceCloseCreateCalls = 0;
+    const raceCloseSidecar = new ManagedDuplexSidecar({
+      resolveProviderConfig: async () => {
+        configEnteredClose();
+        await configCloseGate;
+        return {
+          providerId: 'openai',
+          model: 'gpt-5.4',
+          baseUrl: 'http://127.0.0.1:1/v1',
+          effortMode: 'low',
+          apiKey: 'sk-test-sample-race-close',
+        };
+      },
+      buildSnapshot: (sessionId) => ({ sessionId, isRunning: true, recentMessages: [] }),
+      createAgent: () => {
+        raceCloseCreateCalls += 1;
+        throw new Error('createAgent should not be called after close() during resolveProviderConfig');
+      },
+    });
+    const pendingSampleClose = raceCloseSidecar.sampleText({
+      sessionId: 'sess_race_close',
+      input: 'hello',
+    });
+    await configEnteredClosePromise;
+    const closePromise = raceCloseSidecar.close();
+    releaseConfigClose();
+    await closePromise;
+    await assert.rejects(() => pendingSampleClose, /ManagedDuplexSidecar is closed\./);
+    assert.equal(raceCloseCreateCalls, 0);
+    assert.equal(raceCloseSidecar.activeQueryCount, 0);
+
+    // Case 4: signal.abort() while resolveProviderConfig is pending
+    let configEnteredAbort!: () => void;
+    let releaseConfigAbort!: () => void;
+    const configEnteredAbortPromise = new Promise<void>((r) => {
+      configEnteredAbort = r;
+    });
+    const configAbortGate = new Promise<void>((r) => {
+      releaseConfigAbort = r;
+    });
+    let raceAbortCreateCalls = 0;
+    const raceAbortSidecar = new ManagedDuplexSidecar({
+      resolveProviderConfig: async () => {
+        configEnteredAbort();
+        await configAbortGate;
+        return {
+          providerId: 'openai',
+          model: 'gpt-5.4',
+          baseUrl: 'http://127.0.0.1:1/v1',
+          effortMode: 'low',
+          apiKey: 'sk-test-sample-race-abort',
+        };
+      },
+      buildSnapshot: (sessionId) => ({ sessionId, isRunning: true, recentMessages: [] }),
+      createAgent: () => {
+        raceAbortCreateCalls += 1;
+        throw new Error('createAgent should not be called after abort during resolveProviderConfig');
+      },
+    });
+    cleanups.push(() => raceAbortSidecar.close());
+    const configRaceAbort = new AbortController();
+    const pendingSampleAbort = raceAbortSidecar.sampleText({
+      sessionId: 'sess_race_abort',
+      input: 'hello',
+      signal: configRaceAbort.signal,
+    });
+    await configEnteredAbortPromise;
+    configRaceAbort.abort();
+    releaseConfigAbort();
+    await assert.rejects(() => pendingSampleAbort, /Sample request cancelled\./);
+    assert.equal(raceAbortCreateCalls, 0);
+    assert.equal(raceAbortSidecar.activeQueryCount, 0);
+
+    // Case 5: Caller signal aborts while ensureSidecarAgent is executing
+    let postEnsureAbortNewSessionCalls = 0;
+    let postEnsureAbortPromptCalls = 0;
+    const postEnsureAbort = new AbortController();
+    const postEnsureAbortSidecar = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-5.4',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        effortMode: 'low',
+        apiKey: 'sk-test-sample-post-ensure-abort',
+      }),
+      buildSnapshot: (sessionId) => ({ sessionId, isRunning: true, recentMessages: [] }),
+      createAgent: () => {
+        postEnsureAbort.abort();
+        return {
+          newSessionId: async () => {
+            postEnsureAbortNewSessionCalls += 1;
+            return 'eph_should_not_run';
+          },
+          session: () => ({
+            prompt: () => {
+              postEnsureAbortPromptCalls += 1;
+              throw new Error('prompt should not be called');
+            },
+          }),
+          close: async () => {},
+        } as never;
+      },
+    });
+    cleanups.push(() => postEnsureAbortSidecar.close());
+    await assert.rejects(
+      () =>
+        postEnsureAbortSidecar.sampleText({
+          sessionId: 'sess_sample_post_ensure_abort',
+          input: 'hello',
+          signal: postEnsureAbort.signal,
+        }),
+      /Sample request cancelled\./,
+    );
+    assert.equal(postEnsureAbortNewSessionCalls, 0);
+    assert.equal(postEnsureAbortPromptCalls, 0);
+    assert.equal(postEnsureAbortSidecar.activeQueryCount, 0);
+
+    // Case 6: sidecar.close() is invoked while ensureSidecarAgent is executing
+    let postEnsureCloseNewSessionCalls = 0;
+    let postEnsureClosePromptCalls = 0;
+    let postEnsureAgentClosed = false;
+    let pendingPostEnsureClose: Promise<void> | null = null;
+    const postEnsureCloseSidecar = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-5.4',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        effortMode: 'low',
+        apiKey: 'sk-test-sample-post-ensure-close',
+      }),
+      buildSnapshot: (sessionId) => ({ sessionId, isRunning: true, recentMessages: [] }),
+      createAgent: () => {
+        pendingPostEnsureClose = postEnsureCloseSidecar.close();
+        return {
+          newSessionId: async () => {
+            postEnsureCloseNewSessionCalls += 1;
+            return 'eph_should_not_run';
+          },
+          session: () => ({
+            prompt: () => {
+              postEnsureClosePromptCalls += 1;
+              throw new Error('prompt should not be called');
+            },
+          }),
+          close: async () => {
+            postEnsureAgentClosed = true;
+          },
+        } as never;
+      },
+    });
+    await assert.rejects(
+      () =>
+        postEnsureCloseSidecar.sampleText({
+          sessionId: 'sess_sample_post_ensure_close',
+          input: 'hello',
+        }),
+      /ManagedDuplexSidecar is closed\./,
+    );
+    assert.ok(pendingPostEnsureClose, 'Expected close() to have been triggered during ensureSidecarAgent');
+    await pendingPostEnsureClose;
+    assert.equal(postEnsureCloseNewSessionCalls, 0);
+    assert.equal(postEnsureClosePromptCalls, 0);
+    assert.equal(postEnsureAgentClosed, true);
+    assert.equal(postEnsureCloseSidecar.activeQueryCount, 0);
+  });
 });
