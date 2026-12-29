@@ -1671,9 +1671,14 @@ export async function createHubServer(options: HubServerOptions = {}) {
       .slice(0, 8);
   }
 
+  function isInternalMcpClientName(name: string): boolean {
+    const low = name.trim().toLowerCase();
+    return low === 'hi0-builtin' || low === 'admin' || low === 'hi0-admin' || low === 'hi0 admin';
+  }
+
   function recordMcpClient(clientName: string | undefined): string {
     const clean = (clientName ?? '').trim().slice(0, 64) || 'external-mcp';
-    if (clean !== 'hi0-builtin') {
+    if (!isInternalMcpClientName(clean)) {
       recentMcpClients.set(clean, Date.now());
     }
     return clean;
@@ -3124,6 +3129,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
     baseDataDir: options.baseDataDir, workspaceDir: options.workspaceDir, autoYieldOnAgentTask,
     arbiter, osUsers, shellRuns, declaredOutputs, activityLog, vm: options.vm,
     getShadow: () => shadow,
+    hasLiveHostBrowserTab: () => {
+      if (!hostBrowserInstance?.isRunning()) return false;
+      return hostBrowserInstance.getStatus().tabCount > 0;
+    },
     getUiLanguage: () => systemPreferences.language,
     tryLaunchHostBrowser: (app, args) =>
       hostBrowserRoutes.isEnabled()
@@ -5483,6 +5492,29 @@ export async function createHubServer(options: HubServerOptions = {}) {
     ensureVaultReady: () => providerSecretVault.ensureLoadedAsync(),
     fetchImpl: proxyFetch,
     arbiter,
+    acquireAgentControlIfUnlocked: () => {
+      const snap = arbiter.getSnapshot();
+      if (snap.state === 'HUMAN_TAKEOVER' && !snap.locked) {
+        if (snap.controllerClientId) {
+          setLastHumanClientId(snap.controllerClientId);
+        }
+        arbiter.handback(snap.controllerClientId ?? getLastHumanClientId(), {
+          clearClipboard: false,
+          preserveEpochIfIdle: true,
+        });
+        broadcastControlEvent(makeStateEvent());
+        if (shadow) {
+          void shadow.ensureConnected().catch(() => null);
+        }
+        return true;
+      }
+      return false;
+    },
+    releaseTransientAgentControl: () => {
+      if (autoYieldOnAgentTask) {
+        settleExternalAgentIdle();
+      }
+    },
     broadcastActivityEvent,
     getMcpRuntime: () => mcpRuntime,
     getShadow: () => shadow,
@@ -5700,8 +5732,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const addr = httpServer.address();
   actualPort = typeof addr === 'object' && addr ? addr.port : port;
 
-  const previewInfo = await workspacePreview.start();
-
   if (shadow) {
     // Route ShadowCompositor through DisplayMux with per-process secret token so external clients cannot spoof __hi0_shadow__.
     shadow.setUpstreamWsUrl(
@@ -5709,33 +5739,45 @@ export async function createHubServer(options: HubServerOptions = {}) {
     );
   }
 
-  if (options.hostHomeDir || (port !== 0 && options.vm)) {
-    try {
-      await syncOsUsersWithHostMcpClients();
-    } catch {
-      // Non-fatal if host home config cannot be inspected during startup
-    }
-  }
-  if (options.hostBrowser === undefined) {
-    const reapFn = options.reapOrphanedHostBrowserImpl ?? reapOrphanedHostBrowser;
-    try {
-      await reapFn(hostBrowserProfileDir);
-    } catch (err) {
-      recordDegradedStartup('reapOrphanedHostBrowser', err);
-    }
-  }
-
+  // Run independent startup socket binds + host MCP sync + orphan browser reap concurrently
+  // instead of serially awaiting 5 separate startup steps.
   const egressProxyStartupErrors: string[] = [];
-  try {
-    await egressProxy.start();
-  } catch (err) {
-    egressProxyStartupErrors.push(recordDegradedStartup('egressProxy.start', err));
-  }
-  try {
-    await egressProxy.startBrowserListener();
-  } catch (err) {
-    egressProxyStartupErrors.push(recordDegradedStartup('egressProxy.startBrowserListener', err));
-  }
+  const [previewInfo] = await Promise.all([
+    workspacePreview.start(),
+    (async () => {
+      if (options.hostHomeDir || (port !== 0 && options.vm)) {
+        try {
+          await syncOsUsersWithHostMcpClients();
+        } catch {
+          // Non-fatal if host home config cannot be inspected during startup
+        }
+      }
+    })(),
+    (async () => {
+      if (options.hostBrowser === undefined) {
+        const reapFn = options.reapOrphanedHostBrowserImpl ?? reapOrphanedHostBrowser;
+        try {
+          await reapFn(hostBrowserProfileDir);
+        } catch (err) {
+          recordDegradedStartup('reapOrphanedHostBrowser', err);
+        }
+      }
+    })(),
+    (async () => {
+      try {
+        await egressProxy.start();
+      } catch (err) {
+        egressProxyStartupErrors.push(recordDegradedStartup('egressProxy.start', err));
+      }
+    })(),
+    (async () => {
+      try {
+        await egressProxy.startBrowserListener();
+      } catch (err) {
+        egressProxyStartupErrors.push(recordDegradedStartup('egressProxy.startBrowserListener', err));
+      }
+    })(),
+  ]);
 
   if (egressProxyStartupErrors.length > 0) {
     lastEgressStatus = {

@@ -289,3 +289,95 @@ test('AgentPointerOverlay avoids per-frame setProgress state updates and uses tr
     '.hi0-agent-cursor must not declare will-change: left, top',
   );
 });
+
+test('resolveCursorTaskIntent and opt-in cursorMorphMode map all 9 task states cleanly', async () => {
+  const { resolveCursorTaskIntent } = await import('../src/components/agent-cursor-morph');
+  const { AgentPointerOverlay, loadAgentCursorMorphModule } = await import(
+    '../src/components/AgentPointerOverlay'
+  );
+  await loadAgentCursorMorphModule();
+  const win = { x: 0, y: 0, width: 1280, height: 800 };
+  const base: LiveActivityHighlight = {
+    actionId: 'morph-test',
+    space: 'viewport_logical',
+    x: 640,
+    y: 400,
+    width: 0,
+    height: 0,
+    userDisplayName: 'Hi0',
+    summary: '测试状态',
+  };
+
+  assert.equal(resolveCursorTaskIntent({ ...base, kind: 'move', tool: 'ui_pointer' }), 'move');
+  assert.equal(resolveCursorTaskIntent({ ...base, kind: 'click', tool: 'ui_act' }), 'click');
+  assert.equal(resolveCursorTaskIntent({ ...base, kind: 'drag', tool: 'ui_pointer' }), 'drag');
+  assert.equal(resolveCursorTaskIntent({ ...base, kind: 'stroke', tool: 'ui_pointer' }), 'stroke');
+  assert.equal(resolveCursorTaskIntent({ ...base, kind: 'move', tool: 'ui_type' }), 'type');
+  assert.equal(resolveCursorTaskIntent({ ...base, kind: 'move', tool: 'ui_observe' }), 'inspect');
+  assert.equal(resolveCursorTaskIntent({ ...base, kind: 'move', tool: 'shell_exec' }), 'code');
+  assert.equal(
+    resolveCursorTaskIntent({ ...base, kind: 'move', windowKey: 'stage' }),
+    'thinking',
+  );
+  assert.equal(
+    resolveCursorTaskIntent({ ...base, kind: 'move', tool: 'human_takeover' }),
+    'takeover',
+  );
+
+  // Hybrid mode: spatial intent renders morph glyph; non-spatial intent collapses to arrowless beacon
+  const inspectHtml = renderToStaticMarkup(
+    React.createElement(AgentPointerOverlay, {
+      highlight: { ...base, kind: 'move', tool: 'ui_observe' },
+      win,
+      cursorMorphMode: 'hybrid',
+    }),
+  );
+  assert.match(inspectHtml, /data-morph-mode="hybrid"/);
+  assert.match(inspectHtml, /data-task-intent="inspect"/);
+  assert.match(inspectHtml, /hi0-cursor-glyph--inspect/);
+  assert.doesNotMatch(inspectHtml, /data-beacon-only="true"/);
+
+  const thinkingHtml = renderToStaticMarkup(
+    React.createElement(AgentPointerOverlay, {
+      highlight: { ...base, kind: 'move', tool: 'thinking', windowKey: 'stage' },
+      win,
+      cursorMorphMode: 'hybrid',
+    }),
+  );
+  assert.match(thinkingHtml, /data-beacon-only="true"/);
+  assert.match(thinkingHtml, /hi0-cursor-pill-emblem/);
+  assert.doesNotMatch(thinkingHtml, /hi0-agent-cursor__arrow/);
+
+  // Anchor-badge mode keeps stylized pointer + micro state badge
+  const anchorHtml = renderToStaticMarkup(
+    React.createElement(AgentPointerOverlay, {
+      highlight: { ...base, kind: 'move', tool: 'shell_exec' },
+      win,
+      cursorMorphMode: 'anchor-badge',
+      cursorStyleFamily: 'bibata-drop',
+    }),
+  );
+  assert.match(anchorHtml, /hi0-cursor-glyph--bibata/);
+  assert.match(anchorHtml, /hi0-cursor-anchor-badge/);
+
+  // All 6 stylized cursor families render distinct silhouettes cleanly
+  const families = [
+    ['bibata-drop', /hi0-cursor-glyph--bibata/],
+    ['volantes-aero', /hi0-cursor-glyph--volantes/],
+    ['hi0-spirit', /hi0-cursor-glyph--spirit/],
+    ['googledot-geo', /hi0-cursor-glyph--googledot/],
+    ['future-cyber', /hi0-cursor-glyph--future/],
+    ['catppuccin-kite', /hi0-cursor-glyph--catppuccin/],
+  ] as const;
+  for (const [family, pattern] of families) {
+    const html = renderToStaticMarkup(
+      React.createElement(AgentPointerOverlay, {
+        highlight: { ...base, kind: 'move', tool: 'ui_pointer' },
+        win,
+        cursorMorphMode: 'hybrid',
+        cursorStyleFamily: family,
+      }),
+    );
+    assert.match(html, pattern, `Expected family ${family} silhouette`);
+  }
+});

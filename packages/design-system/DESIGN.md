@@ -364,9 +364,9 @@ All components draw exclusively from the Material Design 3 corner radius scale:
 ## Components
 
 - **Buttons (`src/ui` `Button`, `IconButton`)**: Full-pill (`9999px`) M3 Filled, Filled Tonal, Text/Ghost, and Error Tonal variants. Zero glossy top bevels.
-- **Fixed System Navigation Rail (`Hi0ShellRail`)**: Floating `54px` concentric pill (`--hi0-os-pill-bg`, `0.5px` top rim light, `glassBlur: 0px`) hosting strictly Artifacts Library, Apps Launchpad, and Settings.
-- **Top Agent-Task Spaces Bar (`Hi0WorkspaceStrip`)**: Strictly centered matte pill bar exposing active delegated Task Desktops, external MCP desktops, calm Execution Flow popover, and Mission Control Spaces Overview (`⊞` / `Ctrl+↑`).
-- **Right Companion IM Sheet (`RightCompanionDrawer` + `Hi0ImPanel`)**: Single persistent borderless matte drawer sharing the unified `main` timeline with Spirit Orb Live Voice.
+- **Fixed System Navigation Rail (`Hi0ShellRail`)**: Floating `54px` concentric pill (`--hi0-os-pill-bg`, `--hi0-os-surface-blur`, `0.5px` top rim light) hosting strictly Artifacts Library, Apps Launchpad, and Settings.
+- **Top Agent-Task Spaces Bar (`Hi0WorkspaceStrip`)**: Strictly centered frosted OS pill bar (`--hi0-os-surface-blur`) exposing active delegated Task Desktops, external MCP desktops, calm Execution Flow popover, and Mission Control Spaces Overview (`⊞` / `Ctrl+↑`).
+- **Right Companion IM Sheet (`RightCompanionDrawer` + `Hi0ImPanel`)**: Single persistent borderless frosted OS drawer (`--hi0-os-surface-blur`) sharing the unified `main` timeline with Spirit Orb Live Voice.
 - **Native Activity & Schedule Manager (`Hi0ActivityApp`)**: Houses historical `ActivityTimeline` traces, `OutputsGalleryView`, and `ManagedQueueScheduleView` without overlapping desktop drawers.
 - **Settings Sheet & Inline Provider Manager (`SettingsModal`, `AgentModelsSettingsSection`, `StageModelPopover`)**: Unified single-column M3 sheet where active model selection uses a clean dark-obsidian M3 combobox popover (inset search bar without clipped rectangular focus rings, themed scrollbar, zero duplicate thinking bar, and zero repetitive capability pill spam), and provider API keys expand inline for editing, testing (with localized `formatUserError` messages), and removal without ever kicking back to first-boot Onboarding.
 
@@ -377,4 +377,4 @@ All components draw exclusively from the Material Design 3 corner radius scale:
 - **DO** keep task cards strictly 2-line minimalist items (monochrome icon + title + relative timestamp) that drill down inside the `活动记录` sidebar.
 - **DON'T** add archive buttons, `+ 定期任务` creation buttons, pin-to-schedule buttons, step counters, or progress bars onto task cards.
 - **DON'T** introduce raw HTML `<button>`, `<input>`, `<select>`, `<textarea>`, `role="dialog"`, hardcoded hex/rgb colors, or pixel `border-radius` values in feature `.tsx`/`.css` files (enforced by `pnpm design:check`).
-- **DON'T** use `backdrop-filter: blur(...)`, skeuomorphic `inset 0 1px 0` specular bevels on buttons/cards, or banned AI cliché sparkles (`Sparkles` / `✨`).
+- **DON'T** write raw `backdrop-filter: blur(...)` literals (floating OS shell surfaces must use `var(--hi0-os-surface-blur)`, standard cards stay `glassBlur: 0px`), skeuomorphic `inset 0 1px 0` specular bevels on buttons/cards, or banned AI cliché sparkles (`Sparkles` / `✨`).

@@ -8,7 +8,7 @@ class Hi0LivePcmPlayerProcessor extends AudioWorkletProcessor {
     this._buffered = 0;
     this._playing = false;
     // Adaptive jitter cushion: 140ms baseline (3,360 samples @ 24 kHz) absorbs cross-region
-    // packet jitter with zero underrun dropouts, expanding up to 240ms if a harsh network stall occurs.
+    // WebSocket packet jitter with zero underrun dropouts, expanding up to 240ms on harsh stalls.
     this._minStartThreshold = Math.max(256, Math.round(sampleRate * 0.14));
     this._maxStartThreshold = Math.max(this._minStartThreshold, Math.round(sampleRate * 0.24));
     this._startThreshold = this._minStartThreshold;
@@ -31,7 +31,8 @@ class Hi0LivePcmPlayerProcessor extends AudioWorkletProcessor {
     this._underrunCount = 0;
     this._cleanTurnQuanta = 0;
     this._lastSample = 0;
-    this._metricsIntervalQuanta = Math.max(8, Math.round((sampleRate * 0.048) / 128));
+    // Post telemetry at 4Hz (250ms) instead of 20Hz to minimize audio-thread structured-clone overhead.
+    this._metricsIntervalQuanta = Math.max(16, Math.round((sampleRate * 0.25) / 128));
     this._metricsCounter = 0;
 
     // Phase-continuous streaming linear resampler state across chunk boundaries
@@ -114,34 +115,46 @@ class Hi0LivePcmPlayerProcessor extends AudioWorkletProcessor {
     const ratio = inRate / sampleRate;
     const basePhase = this._resampleHasPrev ? this._resamplePhase : 0;
     const limit = src.length - 1;
-    const estLen = basePhase < limit ? Math.ceil((limit - basePhase) / ratio) + 2 : 0;
 
-    if (estLen > 0) {
-      const resampled = new Float32Array(estLen);
+    if (basePhase < limit) {
+      // Zero-allocation in-place linear resampling directly into the ring buffer.
+      const cap = this._capacity;
+      const ring = this._ring;
+      let writeIdx = this._writeIdx;
+      let readIdx = this._readIdx;
+      let buffered = this._buffered;
       let outCount = 0;
       let pos = basePhase;
       while (pos < limit) {
+        let sample;
         if (pos < 0) {
           const frac = pos + 1;
           const s0 = this._resamplePrevSample;
-          const s1 = src[0];
-          resampled[outCount] = s0 + (s1 - s0) * frac;
+          sample = s0 + (src[0] - s0) * frac;
         } else {
           const idx = Math.floor(pos);
           const frac = pos - idx;
           const s0 = src[idx];
-          const s1 = src[idx + 1];
-          resampled[outCount] = s0 + (s1 - s0) * frac;
+          sample = s0 + (src[idx + 1] - s0) * frac;
+        }
+        ring[writeIdx] = sample;
+        writeIdx += 1;
+        if (writeIdx >= cap) writeIdx = 0;
+        if (buffered < cap) {
+          buffered += 1;
+        } else {
+          readIdx += 1;
+          if (readIdx >= cap) readIdx = 0;
         }
         outCount += 1;
         pos = basePhase + outCount * ratio;
       }
+      this._writeIdx = writeIdx;
+      this._readIdx = readIdx;
+      this._buffered = buffered;
       this._resamplePhase = pos - src.length;
       this._resamplePrevSample = src[limit];
       this._resampleHasPrev = true;
-      if (outCount > 0) {
-        this._pushSamples(outCount === resampled.length ? resampled : resampled.subarray(0, outCount));
-      }
     } else {
       this._resamplePhase = basePhase - src.length;
       this._resamplePrevSample = src[limit];

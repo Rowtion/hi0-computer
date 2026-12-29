@@ -148,6 +148,43 @@ export function inspectRawScreencastFrame(
   };
 }
 
+const DATA_FIELD_MARKER = Buffer.from('"data":"', 'ascii');
+const QUOTE_BYTE = 0x22;
+const BACKSLASH_BYTE = 0x5c;
+
+/**
+ * Extracts the base64 `"data"` field and `deviceWidth`/`deviceHeight` directly from the
+ * raw CDP JSON bytes without decoding or running `JSON.parse()` over a multi-megabyte
+ * base64 payload. Falls back to `JSON.parse()` only for non-compact whitespace formatting.
+ */
+function extractScreencastFieldsFast(
+  buf: Buffer,
+): { dataB64: string; deviceWidth?: number; deviceHeight?: number } | null {
+  const markerIdx = buf.indexOf(DATA_FIELD_MARKER);
+  if (markerIdx < 0) return null;
+  const valStart = markerIdx + DATA_FIELD_MARKER.length;
+  const valEnd = buf.indexOf(QUOTE_BYTE, valStart);
+  if (valEnd <= valStart) return null;
+  // Bail out to JSON.parse if an escape sequence appears inside the base64 field
+  if (buf.indexOf(BACKSLASH_BYTE, valStart) >= 0 && buf.indexOf(BACKSLASH_BYTE, valStart) < valEnd) {
+    return null;
+  }
+
+  const dataB64 = buf.subarray(valStart, valEnd).toString('latin1');
+  const metaTailStart = Math.max(0, valEnd);
+  const metaTail = buf.subarray(metaTailStart, Math.min(buf.length, metaTailStart + 1024)).toString('utf8');
+  const headText =
+    markerIdx > 0 ? buf.subarray(0, Math.min(markerIdx, 512)).toString('utf8') : '';
+  const metaSearch = `${metaTail}\n${headText}`;
+  const wMatch = /"deviceWidth"\s*:\s*([\d.]+)/.exec(metaSearch);
+  const hMatch = /"deviceHeight"\s*:\s*([\d.]+)/.exec(metaSearch);
+  return {
+    dataB64,
+    deviceWidth: wMatch ? Number(wMatch[1]) : undefined,
+    deviceHeight: hMatch ? Number(hMatch[1]) : undefined,
+  };
+}
+
 /**
  * Parses a raw `Page.screencastFrame` JSON buffer, decodes the base64 JPEG payload
  * directly into an ArrayBuffer-backed framed binary packet with the 10-byte host
@@ -157,33 +194,43 @@ export function decodeScreencastFrameBuffer(
   rawBuffer: Uint8Array,
   options: DecodeScreencastFrameOptions,
 ): DecodedScreencastPacket | null {
-  const text = Buffer.from(rawBuffer.buffer, rawBuffer.byteOffset, rawBuffer.byteLength).toString(
-    'utf8',
-  );
-  const parsed = JSON.parse(text) as {
-    params?: {
-      data?: unknown;
-      metadata?: {
-        deviceWidth?: number;
-        deviceHeight?: number;
+  const buf = Buffer.from(rawBuffer.buffer, rawBuffer.byteOffset, rawBuffer.byteLength);
+  let dataB64 = '';
+  let rawDeviceWidth: number | undefined;
+  let rawDeviceHeight: number | undefined;
+
+  const fast = extractScreencastFieldsFast(buf);
+  if (fast) {
+    dataB64 = fast.dataB64;
+    rawDeviceWidth = fast.deviceWidth;
+    rawDeviceHeight = fast.deviceHeight;
+  } else {
+    const parsed = JSON.parse(buf.toString('utf8')) as {
+      params?: {
+        data?: unknown;
+        metadata?: {
+          deviceWidth?: number;
+          deviceHeight?: number;
+        };
       };
     };
-  };
-  const params = parsed?.params;
-  const dataB64 = typeof params?.data === 'string' ? params.data : '';
+    const params = parsed?.params;
+    dataB64 = typeof params?.data === 'string' ? params.data : '';
+    rawDeviceWidth = params?.metadata?.deviceWidth;
+    rawDeviceHeight = params?.metadata?.deviceHeight;
+  }
   if (!dataB64) {
     return null;
   }
 
-  const meta = params?.metadata ?? {};
   const width = clampViewportDimension(
-    meta.deviceWidth ?? options.viewportWidth,
+    rawDeviceWidth ?? options.viewportWidth,
     1,
     0xffff,
     options.viewportWidth,
   );
   const height = clampViewportDimension(
-    meta.deviceHeight ?? options.viewportHeight,
+    rawDeviceHeight ?? options.viewportHeight,
     1,
     0xffff,
     options.viewportHeight,

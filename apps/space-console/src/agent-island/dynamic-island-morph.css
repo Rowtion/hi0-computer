@@ -41,7 +41,7 @@
   width: 100%;
   box-sizing: border-box;
   pointer-events: auto;
-  border-radius: var(--md-sys-shape-corner-large);
+  border-radius: var(--md-sys-shape-corner-lg);
   background: var(--hi0-os-surface-bg);
   border: 1px solid var(--hi0-os-surface-border);
   box-shadow: var(--hi0-os-surface-shadow);

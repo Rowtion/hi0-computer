@@ -45,7 +45,12 @@ export async function downscaleJpegForLiveVision(
     { width: 480, q: 12 },
     { width: 384, q: 18 },
   ];
-  for (const tier of tiers) {
+  // Estimate starting tier directly from input/budget byte ratio so large 1080p/4K JPEGs
+  // finish in 1 single ffmpeg invocation instead of 3-4 sequential process spawns.
+  const byteRatio = jpegBuf.length / Math.max(1, maxBytes);
+  const startTierIdx = byteRatio > 7 ? 2 : byteRatio > 3.2 ? 1 : 0;
+  for (let i = startTierIdx; i < tiers.length; i += 1) {
+    const tier = tiers[i]!;
     const scaled = await new Promise<Buffer | null>((resolveOut) => {
       let settled = false;
       const done = (val: Buffer | null) => {

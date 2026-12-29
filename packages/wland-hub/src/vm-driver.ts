@@ -1696,6 +1696,7 @@ export abstract class BaseHttpGuestVmDriver {
     waylandReady: boolean;
     firewallActive: boolean;
     blockedCidrs: string[];
+    mountIds?: { apps?: string; workspace?: string };
     resources?: RuntimeResources;
     gpu?: GpuAccelerationStatus;
     apps: GuestAppInfo[];
@@ -1721,18 +1722,31 @@ export abstract class BaseHttpGuestVmDriver {
         waylandReady?: boolean;
         firewallActive?: boolean;
         blockedCidrs?: unknown;
+        mountIds?: Record<string, unknown>;
         resources?: RuntimeResources;
         gpu?: GpuAccelerationStatus;
         apps?: GuestAppInfo[];
         recentLaunchIssues?: LaunchCompatibilityIssue[];
       };
       if (!body.ok) return null;
+      const rawMountIds = body.mountIds && typeof body.mountIds === 'object' ? body.mountIds : null;
+      const mountIds: { apps?: string; workspace?: string } | undefined = rawMountIds
+        ? {
+            ...(typeof rawMountIds.apps === 'string' && rawMountIds.apps.trim()
+              ? { apps: rawMountIds.apps.trim() }
+              : {}),
+            ...(typeof rawMountIds.workspace === 'string' && rawMountIds.workspace.trim()
+              ? { workspace: rawMountIds.workspace.trim() }
+              : {}),
+          }
+        : undefined;
       return {
         waylandReady: Boolean(body.waylandReady),
         firewallActive: Boolean(body.firewallActive),
         blockedCidrs: Array.isArray(body.blockedCidrs)
           ? body.blockedCidrs.filter((c): c is string => typeof c === 'string' && c.length > 0)
           : [],
+        ...(mountIds && (mountIds.apps || mountIds.workspace) ? { mountIds } : {}),
         resources:
           body.resources && typeof body.resources === 'object'
             ? {
@@ -3973,31 +3987,44 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
       }
     }
     if (already) {
-      const mountChecks: Array<[string, string]> = [
-        [join(this.appsDir, '.hi0-mount-id'), '/opt/hi0-apps/.hi0-mount-id'],
-        [join(this.workspaceDir, '.hi0', '.hi0-mount-id'), '/workspace/.hi0/.hi0-mount-id'],
-      ];
-      for (const [hostMountIdPath, guestMountIdPath] of mountChecks) {
-        if (!existsSync(hostMountIdPath)) continue;
-        try {
-          const expectedId = readFileSync(hostMountIdPath, 'utf8').trim();
-          const guestId = (
-            await this.execContainerCli(['exec', this.vmName, 'cat', guestMountIdPath], 8_000)
-          ).trim();
-          if (expectedId && guestId !== expectedId) {
-            already = false;
-            break;
-          }
-        } catch {
-          already = false;
-          break;
-        }
-      }
-    }
-    if (already) {
       const existingHealth = await this.fetchGuestHealth();
       if (existingHealth === null) {
         already = false;
+      } else {
+        const mountChecks: Array<['apps' | 'workspace', string, string]> = [
+          ['apps', join(this.appsDir, '.hi0-mount-id'), '/opt/hi0-apps/.hi0-mount-id'],
+          [
+            'workspace',
+            join(this.workspaceDir, '.hi0', '.hi0-mount-id'),
+            '/workspace/.hi0/.hi0-mount-id',
+          ],
+        ];
+        for (const [mountKey, hostMountIdPath, guestMountIdPath] of mountChecks) {
+          if (!existsSync(hostMountIdPath)) continue;
+          try {
+            const expectedId = readFileSync(hostMountIdPath, 'utf8').trim();
+            if (!expectedId) continue;
+            // Fast path: verify mount ID directly from `/health` JSON without spawning `container exec cat`!
+            const healthId = existingHealth.mountIds?.[mountKey];
+            if (healthId !== undefined) {
+              if (healthId !== expectedId) {
+                already = false;
+                break;
+              }
+              continue;
+            }
+            const guestId = (
+              await this.execContainerCli(['exec', this.vmName, 'cat', guestMountIdPath], 8_000)
+            ).trim();
+            if (guestId !== expectedId) {
+              already = false;
+              break;
+            }
+          } catch {
+            already = false;
+            break;
+          }
+        }
       }
     }
     if (wasRunning && !already) {
