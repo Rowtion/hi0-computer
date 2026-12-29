@@ -42,6 +42,7 @@ from hi0_guest.http_lite import (
 )
 
 WAYLAND_PROBE_TIMEOUT_SEC = 0.25
+CLIPBOARD_WRITE_TIMEOUT_SEC = 2.5
 
 PROC_ROOT = "/proc"
 DPKG_STATUS_PATH = "/var/lib/dpkg/status"
@@ -2445,11 +2446,76 @@ def is_wayland_socket_ready(
         return False
 
 
-def set_clipboard(text: str) -> dict:
+def _write_pipe_with_timeout(stdin, payload: bytes, timeout: float) -> None:
+    """Write payload to a subprocess stdin pipe within timeout seconds."""
+    if not payload:
+        return
+    try:
+        fd = stdin.fileno()
+    except (AttributeError, OSError, ValueError):
+        fd = None
+    if not isinstance(fd, int) or isinstance(fd, bool) or fd < 0:
+        stdin.write(payload)
+        return
+
+    import selectors
+
+    deadline = time.monotonic() + max(0.0, timeout)
+    view = memoryview(payload)
+    offset = 0
+    total = len(payload)
+    os.set_blocking(fd, False)
+    with selectors.DefaultSelector() as sel:
+        sel.register(fd, selectors.EVENT_WRITE)
+        while offset < total:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"wl-copy stdin write timed out after {timeout:.2f}s"
+                )
+            events = sel.select(timeout=remaining)
+            if not events:
+                raise TimeoutError(
+                    f"wl-copy stdin write timed out after {timeout:.2f}s"
+                )
+            try:
+                written = os.write(fd, view[offset:])
+            except BlockingIOError:
+                continue
+            if written <= 0:
+                raise BrokenPipeError("wl-copy stdin closed before write completed")
+            offset += written
+
+
+def _cleanup_failed_clipboard_proc(proc) -> None:
+    """Terminate a failed/stalled wl-copy child and track it for reaping."""
     import subprocess
 
+    if proc.poll() is None:
+        terminated = False
+        try:
+            proc.terminate()
+            terminated = True
+        except OSError:
+            with contextlib.suppress(OSError):
+                proc.kill()
+        if terminated:
+            try:
+                proc.wait(timeout=0.2)
+            except (OSError, subprocess.SubprocessError):
+                with contextlib.suppress(OSError):
+                    proc.kill()
+    with PROC_LOCK:
+        RETIRED_PROCS.append(proc)
+
+
+def set_clipboard(text: str, timeout: float = CLIPBOARD_WRITE_TIMEOUT_SEC) -> dict:
+    import subprocess
+
+    payload = text.encode("utf-8")
     env = _gui_env()
     reap_retired_procs(scan_orphans=False)
+    proc = None
     try:
         proc = subprocess.Popen(
             ["wl-copy"],
@@ -2460,12 +2526,21 @@ def set_clipboard(text: str) -> dict:
             start_new_session=True,
         )
         assert proc.stdin is not None
-        proc.stdin.write(text.encode("utf-8"))
-        proc.stdin.close()
+        try:
+            _write_pipe_with_timeout(proc.stdin, payload, timeout)
+        finally:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
         with PROC_LOCK:
             RETIRED_PROCS.append(proc)
-        return {"ok": True, "bytes": len(text.encode("utf-8"))}
+        return {"ok": True, "bytes": len(payload)}
+    except TimeoutError as err:
+        if proc is not None:
+            _cleanup_failed_clipboard_proc(proc)
+        return {"ok": False, "error": str(err)}
     except (OSError, subprocess.SubprocessError) as err:
+        if proc is not None:
+            _cleanup_failed_clipboard_proc(proc)
         return {"ok": False, "error": str(err)}
 
 
