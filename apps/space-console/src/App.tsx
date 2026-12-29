@@ -135,6 +135,7 @@ import { classifyWorkspaceFile, isImageFile } from './lib/file-types';
 import type { OnboardingSetupStep, ThemePreference } from './onboarding/Hi0Onboarding';
 import {
   evaluateAbyssBootstrapPoll,
+  shouldPersistOnboardingCompletion,
   shouldPersistOnboardingOnPhaseChange,
   stripOnboardingQueryParam,
   type VoiceBootstrapPhase,
@@ -5776,16 +5777,10 @@ export function App() {
                 return managedActions.refreshStatus();
               }}
               onComplete={() => {
-                try {
-                  localStorage.setItem('hi0.onboarding.v1.done', 'true');
-                } catch {
-                  // Ignore
+                if (shouldPersistOnboardingCompletion({ reconfigureMode: onboardingStepReq.reconfigure, waylandReady, bootstrapRuntimeReady: voiceBootstrapRuntime.ready })) {
+                  try { localStorage.setItem('hi0.onboarding.v1.done', 'true'); } catch { /* Ignore */ }
+                  void hubFetch('/api/space/voice-bootstrap/complete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ completedAt: new Date().toISOString() }) }).catch(() => null);
                 }
-                void hubFetch('/api/space/voice-bootstrap/complete', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ completedAt: new Date().toISOString() }),
-                }).catch(() => null);
                 if (typeof window !== 'undefined') {
                   const cleaned = stripOnboardingQueryParam(window.location.href);
                   if (cleaned) {
@@ -5813,10 +5808,18 @@ export function App() {
               onStartVoiceBootstrap={handleStartVoiceBootstrap}
               onHeroOrbSlotChange={setOnboardingHeroSlot}
               onStartVoiceSession={() => {
-                try {
-                  localStorage.setItem('hi0.onboarding.v1.done', 'true');
-                } catch {
-                  // Ignore
+                if (
+                  shouldPersistOnboardingCompletion({
+                    reconfigureMode: onboardingStepReq.reconfigure,
+                    waylandReady,
+                    bootstrapRuntimeReady: voiceBootstrapRuntime.ready,
+                  })
+                ) {
+                  try {
+                    localStorage.setItem('hi0.onboarding.v1.done', 'true');
+                  } catch {
+                    // Ignore
+                  }
                 }
                 setDesktopRevealing(true);
                 window.setTimeout(() => setDesktopRevealing(false), 640);
