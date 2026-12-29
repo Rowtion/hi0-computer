@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type * as net from 'node:net';
 import type { OffscreenPageVerificationResult } from '../deliverable-quality-gate.js';
+import { runIsolatedTeardown } from '../lifecycle.js';
 import { ArtifactAssetManager } from './artifact-assets.js';
 import { ArtifactBackendSupervisor } from './artifact-backend-supervisor.js';
 import {
@@ -14,7 +15,11 @@ import { ArtifactDbManager } from './artifact-db.js';
 import { exportArtifactAsStandaloneHtml, exportArtifactAsZip } from './artifact-exporter.js';
 import { ArtifactHttpController, type ArtifactSampleRequest, type ArtifactSampleResult } from './artifact-http.js';
 import { ArtifactLanShareManager } from './artifact-lan-share.js';
-import { ArtifactPublicShareManager } from './artifact-public-share.js';
+import {
+  ArtifactPublicShareManager,
+  type ArtifactPublicShareManagerOptions,
+  type PendingPublicShareTakedown,
+} from './artifact-public-share.js';
 import {
   ARTIFACT_REFERENCE_FILE,
   formatAgentReferenceDocument,
@@ -61,6 +66,7 @@ export interface ArtifactServiceOptions {
     title: string;
     previewUrl: string;
   }) => void;
+  publicShare?: Omit<ArtifactPublicShareManagerOptions, 'store' | 'getAgentReference'>;
 }
 
 export interface ServicePublishInput extends PublishArtifactInput {
@@ -114,6 +120,7 @@ export class ArtifactService {
       getAgentReference: (id, ver) => this.getAgentReference(id, ver),
     });
     this.publicShare = new ArtifactPublicShareManager({
+      ...options.publicShare,
       store: this.store,
       getAgentReference: (id, ver) => this.getAgentReference(id, ver),
     });
@@ -301,13 +308,27 @@ export class ArtifactService {
     return exportArtifactAsStandaloneHtml(this.store, this.db, this.assets, id, versionNum);
   }
 
-  async deleteArtifact(id: string): Promise<boolean> {
+  async deleteArtifactWithStatus(id: string): Promise<{
+    deleted: boolean;
+    publicShareTakedown: 'none' | 'completed' | 'queued';
+    pendingTakedown: PendingPublicShareTakedown | null;
+  }> {
     await this.lanShare.unshare(id).catch(() => undefined);
-    await this.publicShare.unpublish(id).catch(() => undefined);
+    const takedown = await this.publicShare.unpublishForDeletion(id);
     await this.backend.stopArtifact(id).catch(() => undefined);
     this.db.closeArtifact(id);
     this.assets.clearArtifact(id);
-    return this.store.delete(id);
+    const deleted = this.store.delete(id);
+    return {
+      deleted,
+      publicShareTakedown: takedown.status,
+      pendingTakedown: takedown.pendingTakedown,
+    };
+  }
+
+  async deleteArtifact(id: string): Promise<boolean> {
+    const result = await this.deleteArtifactWithStatus(id);
+    return result.deleted;
   }
 
   handlePreviewHttp(req: IncomingMessage, res: ServerResponse, url: URL): boolean {
@@ -319,9 +340,15 @@ export class ArtifactService {
   }
 
   async close(): Promise<void> {
-    this.http.closeAllStreams();
-    await this.lanShare.close().catch(() => undefined);
-    await this.backend.stopAll().catch(() => undefined);
-    this.db.closeAll();
+    await runIsolatedTeardown(
+      [
+        { name: 'artifactHttp.closeAllStreams', run: () => this.http.closeAllStreams() },
+        { name: 'artifactPublicShare.close', run: () => this.publicShare.close() },
+        { name: 'artifactLanShare.close', run: () => this.lanShare.close() },
+        { name: 'artifactBackend.stopAll', run: () => this.backend.stopAll() },
+        { name: 'artifactDb.closeAll', run: () => this.db.closeAll() },
+      ],
+      { stepTimeoutMs: 200 },
+    );
   }
 }

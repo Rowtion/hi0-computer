@@ -1,8 +1,25 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { ArtifactService } from './artifact-service.js';
 import type { ArtifactCommentAnchor } from './artifact-comments.js';
+import { ArtifactPublicShareError } from './artifact-public-share.js';
 import { ARTIFACT_CONTENT_SIGNAL } from './artifact-reference.js';
 import { isValidArtifactId } from './artifact-store.js';
+
+function classifyPublicShareErrorStatus(err: unknown): number {
+  if (err instanceof ArtifactPublicShareError) {
+    if (err.code === 'TIMEOUT') return 504;
+    if (err.code === 'UPSTREAM_TRANSPORT') return 502;
+    if (err.code === 'UPSTREAM_HTTP') {
+      if (err.upstreamStatus === 504) return 504;
+      if (err.upstreamStatus !== undefined && err.upstreamStatus >= 500) return 502;
+    }
+    return 400;
+  }
+  if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+    return 504;
+  }
+  return 400;
+}
 
 export interface ArtifactHubRouteDeps {
   service: ArtifactService;
@@ -180,8 +197,14 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
         sendJson(res, 403, { ok: false, error: 'Forbidden' });
         return true;
       }
-      const deleted = await service.deleteArtifact(id);
-      sendJson(res, 200, { ok: true, deleted });
+      const result = await service.deleteArtifactWithStatus(id);
+      sendJson(res, 200, {
+        ok: true,
+        deleted: result.deleted,
+        publicShareTakedown: result.publicShareTakedown,
+        takedownQueued: result.publicShareTakedown === 'queued',
+        ...(result.pendingTakedown ? { pendingTakedown: result.pendingTakedown } : {}),
+      });
       return true;
     }
 
@@ -460,7 +483,10 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
         }
         sendJson(res, 200, { ok: true, publicShare: state });
       } catch (err) {
-        sendJson(res, 400, { ok: false, error: (err as Error).message });
+        sendJson(res, classifyPublicShareErrorStatus(err), {
+          ok: false,
+          error: (err as Error).message,
+        });
       }
       return true;
     }

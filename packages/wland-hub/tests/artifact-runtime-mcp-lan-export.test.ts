@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { inflateRawSync } from 'node:zlib';
 import { ArtifactBackendSupervisor } from '../src/artifacts/artifact-backend-supervisor.js';
-import { buildZipArchive, renderUrlQrSvg } from '../src/artifacts/index.js';
+import { ArtifactService, buildZipArchive, renderUrlQrSvg } from '../src/artifacts/index.js';
 import { createHubServer } from '../src/server.js';
 
 test('Unified Artifact Platform e2e: isolated preview runtime, PageToken auth, DB/Assets/Export/LAN Share, and external+builtin MCP tools (VM offline)', async () => {
@@ -363,4 +363,182 @@ test('Pure-Node ZIP builder and QR SVG encoder produce valid output with zero ex
   const svg = renderUrlQrSvg('http://192.168.1.42:54321/s/abcdef1234567890/');
   assert.match(svg, /^<svg[^>]+viewBox="0 0 \d+ \d+"[^>]*>[\s\S]*<path d="M/);
   assert.match(svg, /<\/svg>$/);
+});
+
+test('ArtifactLanShareManager coalesces concurrent share() calls, force-closes keep-alive sockets on teardown, isolates close() errors, and returns 500 on unexpected handler errors', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-lan-harden-'));
+  const service = new ArtifactService({
+    getSpaceDir: () => wsDir,
+    getPreviewOrigin: () => 'http://127.0.0.1:43210',
+    getTheme: () => 'dark',
+  });
+
+  try {
+    const pubA = await service.publish({
+      title: 'LAN Concurrent A',
+      html: '<!doctype html><html><body><h1>A</h1></body></html>',
+    });
+    const pubB = await service.publish({
+      title: 'LAN Concurrent B',
+      html: '<!doctype html><html><body><h1>B</h1></body></html>',
+    });
+
+    // 1. Concurrent share() calls bind exactly one port
+    const [stateA, stateB] = await Promise.all([
+      service.lanShare.share(pubA.artifact.id),
+      service.lanShare.share(pubB.artifact.id),
+    ]);
+    assert.equal(stateA.shared, true);
+    assert.equal(stateB.shared, true);
+    assert.ok(stateA.port && stateB.port);
+    assert.equal(stateA.port, stateB.port, 'Concurrent share() calls must share a single bound port');
+    assert.ok(stateA.token && stateB.token);
+    const boundPort = stateA.port;
+
+    // 2. Unexpected error inside handleRequest() returns HTTP 500 instead of 404
+    const origGet = service.store.get.bind(service.store);
+    const origConsoleError = console.error;
+    const loggedErrors: string[] = [];
+    console.error = (...args: unknown[]) => {
+      loggedErrors.push(args.map(String).join(' '));
+    };
+    try {
+      service.store.get = ((id: string) => {
+        if (id === pubA.artifact.id) {
+          throw new Error('simulated store failure');
+        }
+        return origGet(id);
+      }) as typeof service.store.get;
+
+      const errRes = await fetch(`http://127.0.0.1:${boundPort}/${stateA.token}/`);
+      assert.equal(errRes.status, 500);
+      assert.ok(
+        loggedErrors.some((line) => line.includes('simulated store failure')),
+        'Expected unexpected handler error to be logged',
+      );
+    } finally {
+      service.store.get = origGet;
+      console.error = origConsoleError;
+    }
+
+    // 3. Open HTTP keep-alive socket does NOT stall unshare() past 500ms
+    const keepAliveSocket = net.createConnection({ host: '127.0.0.1', port: boundPort });
+    await new Promise<void>((resolve, reject) => {
+      keepAliveSocket.once('connect', resolve);
+      keepAliveSocket.once('error', reject);
+    });
+    keepAliveSocket.write(
+      `GET /${stateB.token}/ HTTP/1.1\r\nHost: 127.0.0.1:${boundPort}\r\nConnection: keep-alive\r\n\r\n`,
+    );
+    await new Promise<void>((resolve) => {
+      keepAliveSocket.once('data', () => resolve());
+    });
+
+    const unshareStart = Date.now();
+    await service.lanShare.unshare(pubA.artifact.id);
+    await service.lanShare.unshare(pubB.artifact.id);
+    const unshareElapsed = Date.now() - unshareStart;
+    assert.ok(
+      unshareElapsed < 500,
+      `Expected unshare() with open keep-alive socket to resolve within 500ms, took ${unshareElapsed}ms`,
+    );
+    keepAliveSocket.destroy();
+
+    // Verify no leaked listener remains on the previously bound port
+    await assert.rejects(
+      async () => {
+        await new Promise<void>((resolve, reject) => {
+          const probe = net.createConnection({ host: '127.0.0.1', port: boundPort });
+          probe.once('connect', () => {
+            probe.destroy();
+            resolve();
+          });
+          probe.once('error', reject);
+        });
+      },
+      'Expected no listening socket to remain after unshare()',
+    );
+
+    // 4. ArtifactService.close() with an open keep-alive socket resolves within 500ms and executes backend.stopAll() and db.closeAll()
+    const stateA2 = await service.lanShare.share(pubA.artifact.id);
+    assert.equal(stateA2.shared, true);
+    assert.ok(stateA2.port && stateA2.token);
+
+    const keepAlive2 = net.createConnection({ host: '127.0.0.1', port: stateA2.port });
+    await new Promise<void>((resolve, reject) => {
+      keepAlive2.once('connect', resolve);
+      keepAlive2.once('error', reject);
+    });
+    keepAlive2.write(
+      `GET /${stateA2.token}/ HTTP/1.1\r\nHost: 127.0.0.1:${stateA2.port}\r\nConnection: keep-alive\r\n\r\n`,
+    );
+    await new Promise<void>((resolve) => {
+      keepAlive2.once('data', () => resolve());
+    });
+
+    let backendStopped = false;
+    let dbClosed = false;
+    const origStopAll = service.backend.stopAll.bind(service.backend);
+    const origCloseAll = service.db.closeAll.bind(service.db);
+    service.backend.stopAll = async () => {
+      backendStopped = true;
+      await origStopAll();
+    };
+    service.db.closeAll = () => {
+      dbClosed = true;
+      origCloseAll();
+    };
+
+    const closeStart = Date.now();
+    await service.close();
+    const closeElapsed = Date.now() - closeStart;
+    keepAlive2.destroy();
+
+    assert.ok(
+      closeElapsed < 500,
+      `Expected service.close() with keep-alive socket to resolve within 500ms, took ${closeElapsed}ms`,
+    );
+    assert.equal(backendStopped, true);
+    assert.equal(dbClosed, true);
+  } finally {
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('ArtifactService.close() isolates errors across lanShare.close(), backend.stopAll(), and db.closeAll()', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-close-iso-'));
+  const service = new ArtifactService({
+    getSpaceDir: () => wsDir,
+    getPreviewOrigin: () => 'http://127.0.0.1:43210',
+    getTheme: () => 'dark',
+  });
+
+  const calls: string[] = [];
+  service.lanShare.close = async () => {
+    calls.push('lanShare.close');
+    throw new Error('lan close boom');
+  };
+  const origStopAll = service.backend.stopAll.bind(service.backend);
+  service.backend.stopAll = async () => {
+    calls.push('backend.stopAll');
+    await origStopAll();
+  };
+  const origCloseAll = service.db.closeAll.bind(service.db);
+  service.db.closeAll = () => {
+    calls.push('db.closeAll');
+    origCloseAll();
+  };
+
+  const origConsoleError = console.error;
+  console.error = () => {};
+  try {
+    await assert.rejects(
+      () => service.close(),
+      (err: unknown) => err instanceof AggregateError && err.errors.length === 1,
+    );
+    assert.deepEqual(calls, ['lanShare.close', 'backend.stopAll', 'db.closeAll']);
+  } finally {
+    console.error = origConsoleError;
+    rmSync(wsDir, { recursive: true, force: true });
+  }
 });

@@ -1,6 +1,16 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { extname, join } from 'node:path';
+import { proxyFetch } from '../proxy-fetch.js';
+import { redactSecretText } from '../redaction.js';
 import type { ResolvedAgentReference } from './artifact-reference.js';
 import { ARTIFACT_PAGE_FILE, type ArtifactStore } from './artifact-store.js';
 
@@ -28,17 +38,54 @@ export interface ArtifactPublicShareState {
   suggestedSlug: string;
 }
 
+export interface PendingPublicShareTakedown {
+  artifactId: string;
+  slug: string;
+  endpoint: string;
+  queuedAt: number;
+  attempts: number;
+  lastAttemptAt: number | null;
+  lastError?: string;
+}
+
 export interface ArtifactPublicShareManagerOptions {
   store: ArtifactStore;
   getAgentReference: (id: string, version?: number) => ResolvedAgentReference | null;
   defaultEndpoint?: string | null;
   fetchImpl?: typeof fetch;
+  publishTimeoutMs?: number;
+  renameTimeoutMs?: number;
+  unpublishTimeoutMs?: number;
+  retryBaseDelayMs?: number;
+  retryMaxDelayMs?: number;
+}
+
+export class ArtifactPublicShareError extends Error {
+  readonly code: 'TIMEOUT' | 'UPSTREAM_TRANSPORT' | 'UPSTREAM_HTTP';
+  readonly upstreamStatus?: number;
+
+  constructor(
+    code: 'TIMEOUT' | 'UPSTREAM_TRANSPORT' | 'UPSTREAM_HTTP',
+    message: string,
+    options?: { upstreamStatus?: number; cause?: unknown },
+  ) {
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = 'ArtifactPublicShareError';
+    this.code = code;
+    this.upstreamStatus = options?.upstreamStatus;
+  }
 }
 
 const DEFAULT_PUBLIC_SHARE_ENDPOINT = 'https://hi0.app';
+const DEFAULT_PUBLISH_TIMEOUT_MS = 30_000;
+const DEFAULT_RENAME_TIMEOUT_MS = 10_000;
+const DEFAULT_UNPUBLISH_TIMEOUT_MS = 5_000;
+const DEFAULT_RETRY_BASE_DELAY_MS = 5_000;
+const DEFAULT_RETRY_MAX_DELAY_MS = 60_000;
 
 const OWNER_KEY_FILE = '.share-owner-key';
 const SHARE_CONFIG_FILE = '.share-config.json';
+const PENDING_TAKEDOWNS_FILE = '.pending-share-takedowns.json';
 const PUBLIC_SHARE_RECORD_FILE = 'public-share.json';
 const TEXT_EXTS = new Set([
   '.html',
@@ -54,6 +101,16 @@ const TEXT_EXTS = new Set([
   '.csv',
   '.xml',
 ]);
+
+function resolvePositiveMs(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function sanitizeTakedownError(raw: unknown): string {
+  const msg = raw instanceof Error ? raw.message : typeof raw === 'string' ? raw : String(raw);
+  const cleaned = redactSecretText(msg).replace(/\s+/g, ' ').trim();
+  return cleaned.length > 300 ? `${cleaned.slice(0, 299)}…` : cleaned || 'Unknown error';
+}
 
 function normalizeShareEndpoint(raw: string | null | undefined): string | null {
   const trimmed = (raw ?? '').trim().replace(/\/+$/, '');
@@ -93,6 +150,16 @@ export class ArtifactPublicShareManager {
   private readonly getAgentReference: (id: string, version?: number) => ResolvedAgentReference | null;
   private readonly defaultEndpoint: string | null;
   private readonly fetchImpl: typeof fetch;
+  private readonly publishTimeoutMs: number;
+  private readonly renameTimeoutMs: number;
+  private readonly unpublishTimeoutMs: number;
+  private readonly retryBaseDelayMs: number;
+  private readonly retryMaxDelayMs: number;
+  private readonly closeAbortController = new AbortController();
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private drainPromise: Promise<{ drained: number; remaining: number }> | null = null;
+  private consecutiveFailedDrains = 0;
+  private closed = false;
 
   constructor(options: ArtifactPublicShareManagerOptions) {
     this.store = options.store;
@@ -102,7 +169,301 @@ export class ArtifactPublicShareManager {
         ? options.defaultEndpoint
         : (process.env.HI0_SHARE_ENDPOINT ?? DEFAULT_PUBLIC_SHARE_ENDPOINT),
     );
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl = options.fetchImpl ?? proxyFetch;
+    this.publishTimeoutMs = resolvePositiveMs(options.publishTimeoutMs, DEFAULT_PUBLISH_TIMEOUT_MS);
+    this.renameTimeoutMs = resolvePositiveMs(options.renameTimeoutMs, DEFAULT_RENAME_TIMEOUT_MS);
+    this.unpublishTimeoutMs = resolvePositiveMs(options.unpublishTimeoutMs, DEFAULT_UNPUBLISH_TIMEOUT_MS);
+    this.retryBaseDelayMs = resolvePositiveMs(options.retryBaseDelayMs, DEFAULT_RETRY_BASE_DELAY_MS);
+    this.retryMaxDelayMs = Math.max(
+      this.retryBaseDelayMs,
+      resolvePositiveMs(options.retryMaxDelayMs, DEFAULT_RETRY_MAX_DELAY_MS),
+    );
+
+    if (this.readPendingTakedowns().length > 0) {
+      this.scheduleRetry();
+    }
+  }
+
+  private async fetchWithTimeout(
+    url: string,
+    init: RequestInit,
+    timeoutMs: number,
+    extraSignal?: AbortSignal,
+  ): Promise<Response> {
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const signal = extraSignal ? AbortSignal.any([timeoutSignal, extraSignal]) : timeoutSignal;
+
+    let onAbort: (() => void) | null = null;
+    try {
+      const fetchPromise = this.fetchImpl(url, { ...init, signal });
+      void fetchPromise.catch(() => undefined);
+
+      return await Promise.race([
+        fetchPromise,
+        new Promise<never>((_, reject) => {
+          if (signal.aborted) {
+            reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+            return;
+          }
+          onAbort = () => {
+            reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+        }),
+      ]);
+    } catch (err) {
+      if (extraSignal?.aborted && !timeoutSignal.aborted) {
+        throw new ArtifactPublicShareError(
+          'UPSTREAM_TRANSPORT',
+          'Public share request aborted during shutdown.',
+          { cause: err },
+        );
+      }
+      const isTimeout =
+        timeoutSignal.aborted ||
+        (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError'));
+      if (isTimeout) {
+        throw new ArtifactPublicShareError(
+          'TIMEOUT',
+          `Public share request timed out after ${timeoutMs}ms.`,
+          { cause: err },
+        );
+      }
+      throw new ArtifactPublicShareError(
+        'UPSTREAM_TRANSPORT',
+        err instanceof Error ? err.message : String(err),
+        { cause: err },
+      );
+    } finally {
+      if (onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    }
+  }
+
+  private getPendingTakedownsPath(): string | null {
+    const root = this.store.getArtifactsRootDir();
+    return root ? join(root, PENDING_TAKEDOWNS_FILE) : null;
+  }
+
+  private readPendingTakedowns(): PendingPublicShareTakedown[] {
+    const journalPath = this.getPendingTakedownsPath();
+    if (!journalPath || !existsSync(journalPath)) return [];
+    try {
+      const parsed = JSON.parse(readFileSync(journalPath, 'utf8')) as unknown;
+      if (!Array.isArray(parsed)) return [];
+      const out: PendingPublicShareTakedown[] = [];
+      for (const item of parsed) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Partial<PendingPublicShareTakedown>;
+        const endpoint = normalizeShareEndpoint(typeof rec.endpoint === 'string' ? rec.endpoint : null);
+        if (typeof rec.slug !== 'string' || !rec.slug.trim() || !endpoint) continue;
+        out.push({
+          artifactId: typeof rec.artifactId === 'string' ? rec.artifactId : '',
+          slug: rec.slug.trim(),
+          endpoint,
+          queuedAt: typeof rec.queuedAt === 'number' && Number.isFinite(rec.queuedAt) ? rec.queuedAt : Date.now(),
+          attempts: typeof rec.attempts === 'number' && Number.isFinite(rec.attempts) && rec.attempts >= 0 ? rec.attempts : 0,
+          lastAttemptAt:
+            typeof rec.lastAttemptAt === 'number' && Number.isFinite(rec.lastAttemptAt)
+              ? rec.lastAttemptAt
+              : null,
+          ...(typeof rec.lastError === 'string' && rec.lastError ? { lastError: rec.lastError } : {}),
+        });
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  private writePendingTakedowns(entries: PendingPublicShareTakedown[]): void {
+    const root = this.store.getArtifactsRootDir();
+    if (!root) return;
+    const journalPath = join(root, PENDING_TAKEDOWNS_FILE);
+    if (entries.length === 0) {
+      rmSync(journalPath, { force: true });
+      return;
+    }
+    mkdirSync(root, { recursive: true });
+    const tmpPath = join(root, `${PENDING_TAKEDOWNS_FILE}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`);
+    const payload = `${JSON.stringify(entries, null, 2)}\n`;
+    writeFileSync(tmpPath, payload, { mode: 0o600 });
+    try {
+      chmodSync(tmpPath, 0o600);
+    } catch {
+      // Ignore on filesystems that do not support POSIX chmod
+    }
+    renameSync(tmpPath, journalPath);
+  }
+
+  private enqueuePendingTakedown(input: {
+    artifactId: string;
+    slug: string;
+    endpoint: string;
+    lastError?: string;
+  }): PendingPublicShareTakedown {
+    const now = Date.now();
+    const entries = this.readPendingTakedowns();
+    const idx = entries.findIndex(
+      (e) => e.endpoint === input.endpoint && e.slug === input.slug,
+    );
+    const sanitizedErr = input.lastError ? sanitizeTakedownError(input.lastError) : undefined;
+    let saved: PendingPublicShareTakedown;
+    if (idx >= 0) {
+      const prev = entries[idx]!;
+      saved = {
+        ...prev,
+        artifactId: input.artifactId || prev.artifactId,
+        attempts: prev.attempts + 1,
+        lastAttemptAt: now,
+        ...(sanitizedErr ? { lastError: sanitizedErr } : {}),
+      };
+      entries[idx] = saved;
+    } else {
+      saved = {
+        artifactId: input.artifactId,
+        slug: input.slug,
+        endpoint: input.endpoint,
+        queuedAt: now,
+        attempts: 1,
+        lastAttemptAt: now,
+        ...(sanitizedErr ? { lastError: sanitizedErr } : {}),
+      };
+      entries.push(saved);
+    }
+    this.writePendingTakedowns(entries);
+    this.scheduleRetry();
+    return saved;
+  }
+
+  private removePendingTakedown(endpoint: string, slug: string): void {
+    const entries = this.readPendingTakedowns();
+    const filtered = entries.filter(
+      (e) => !(e.endpoint === endpoint && e.slug === slug),
+    );
+    if (filtered.length !== entries.length) {
+      this.writePendingTakedowns(filtered);
+    }
+  }
+
+  private updatePendingTakedownFailure(endpoint: string, slug: string, lastError: string): void {
+    const entries = this.readPendingTakedowns();
+    const idx = entries.findIndex((e) => e.endpoint === endpoint && e.slug === slug);
+    if (idx < 0) return;
+    const prev = entries[idx]!;
+    entries[idx] = {
+      ...prev,
+      attempts: prev.attempts + 1,
+      lastAttemptAt: Date.now(),
+      lastError: sanitizeTakedownError(lastError),
+    };
+    this.writePendingTakedowns(entries);
+  }
+
+  private clearRetryTimer(): void {
+    if (this.retryTimer !== null) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+  }
+
+  private scheduleRetry(): void {
+    if (this.closed || this.retryTimer !== null) return;
+    const exponent = Math.min(this.consecutiveFailedDrains, 6);
+    const delayMs = Math.min(this.retryBaseDelayMs * 2 ** exponent, this.retryMaxDelayMs);
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      void this.drainPendingTakedowns().catch(() => undefined);
+    }, delayMs);
+    this.retryTimer.unref?.();
+  }
+
+  private triggerBackgroundDrain(): void {
+    if (this.closed) return;
+    if (this.readPendingTakedowns().length === 0) return;
+    void this.drainPendingTakedowns().catch(() => undefined);
+  }
+
+  listPendingTakedowns(): PendingPublicShareTakedown[] {
+    return this.readPendingTakedowns();
+  }
+
+  async drainPendingTakedowns(): Promise<{ drained: number; remaining: number }> {
+    if (this.closed) {
+      return { drained: 0, remaining: this.readPendingTakedowns().length };
+    }
+    if (this.drainPromise) {
+      return this.drainPromise;
+    }
+
+    const task = (async () => {
+      const snapshot = this.readPendingTakedowns();
+      if (snapshot.length === 0) {
+        this.consecutiveFailedDrains = 0;
+        this.clearRetryTimer();
+        return { drained: 0, remaining: 0 };
+      }
+
+      const ownerKey = this.getOrCreateOwnerKey();
+      let drained = 0;
+
+      for (const entry of snapshot) {
+        if (this.closed) break;
+        try {
+          const res = await this.fetchWithTimeout(
+            `${entry.endpoint}/api/v1/shares/${encodeURIComponent(entry.slug)}`,
+            {
+              method: 'DELETE',
+              headers: { 'x-hi0-owner-key': ownerKey },
+            },
+            this.unpublishTimeoutMs,
+            this.closeAbortController.signal,
+          );
+          if (res.ok || res.status === 404 || res.status === 410) {
+            this.removePendingTakedown(entry.endpoint, entry.slug);
+            drained += 1;
+          } else {
+            const body = (await res.json().catch(() => null)) as { error?: string } | null;
+            this.updatePendingTakedownFailure(
+              entry.endpoint,
+              entry.slug,
+              body?.error || `Failed to unpublish share (HTTP ${res.status}).`,
+            );
+          }
+        } catch (err) {
+          if (this.closed) break;
+          this.updatePendingTakedownFailure(
+            entry.endpoint,
+            entry.slug,
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+      }
+
+      const remaining = this.readPendingTakedowns().length;
+      if (remaining === 0) {
+        this.consecutiveFailedDrains = 0;
+        this.clearRetryTimer();
+      } else if (!this.closed) {
+        this.consecutiveFailedDrains = drained > 0 ? 0 : this.consecutiveFailedDrains + 1;
+        this.scheduleRetry();
+      }
+      return { drained, remaining };
+    })().finally(() => {
+      this.drainPromise = null;
+    });
+
+    this.drainPromise = task;
+    return task;
+  }
+
+  close(): void {
+    this.closed = true;
+    this.clearRetryTimer();
+    if (!this.closeAbortController.signal.aborted) {
+      this.closeAbortController.abort(new Error('ArtifactPublicShareManager closed'));
+    }
   }
 
   private getOrCreateOwnerKey(): string {
@@ -275,22 +636,26 @@ export class ArtifactPublicShareManager {
     const thumb = this.store.readThumbnail(id);
     const requestedSlug = options?.slug?.trim() || existing?.slug || undefined;
 
-    const res = await this.fetchImpl(`${endpoint}/api/v1/shares`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-hi0-owner-key': ownerKey,
+    const res = await this.fetchWithTimeout(
+      `${endpoint}/api/v1/shares`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-hi0-owner-key': ownerKey,
+        },
+        body: JSON.stringify({
+          artifactId: meta.id,
+          ...(requestedSlug ? { slug: requestedSlug } : {}),
+          title: meta.title,
+          description: meta.description ?? '',
+          files,
+          ...(ref?.markdown ? { referenceMarkdown: ref.markdown } : {}),
+          ...(thumb?.data ? { thumbBase64: thumb.data.toString('base64') } : {}),
+        }),
       },
-      body: JSON.stringify({
-        artifactId: meta.id,
-        ...(requestedSlug ? { slug: requestedSlug } : {}),
-        title: meta.title,
-        description: meta.description ?? '',
-        files,
-        ...(ref?.markdown ? { referenceMarkdown: ref.markdown } : {}),
-        ...(thumb?.data ? { thumbBase64: thumb.data.toString('base64') } : {}),
-      }),
-    });
+      this.publishTimeoutMs,
+    );
 
     const body = (await res.json().catch(() => null)) as {
       ok?: boolean;
@@ -302,7 +667,11 @@ export class ArtifactPublicShareManager {
     } | null;
 
     if (!res.ok || !body?.ok || !body.slug || !body.url) {
-      throw new Error(body?.error || `Public share failed (HTTP ${res.status}).`);
+      throw new ArtifactPublicShareError(
+        'UPSTREAM_HTTP',
+        body?.error || `Public share failed (HTTP ${res.status}).`,
+        { upstreamStatus: res.status },
+      );
     }
 
     const now = Date.now();
@@ -315,6 +684,8 @@ export class ArtifactPublicShareManager {
       sharedAt: existing?.sharedAt ?? now,
       updatedAt: typeof body.updatedAt === 'number' ? body.updatedAt : now,
     });
+    this.removePendingTakedown(endpoint, body.slug);
+    this.triggerBackgroundDrain();
     return this.getState(id);
   }
 
@@ -328,7 +699,7 @@ export class ArtifactPublicShareManager {
     if (cleanSlug === existing.slug) return this.getState(id);
 
     const ownerKey = this.getOrCreateOwnerKey();
-    const res = await this.fetchImpl(
+    const res = await this.fetchWithTimeout(
       `${existing.endpoint}/api/v1/shares/${encodeURIComponent(existing.slug)}`,
       {
         method: 'PATCH',
@@ -338,6 +709,7 @@ export class ArtifactPublicShareManager {
         },
         body: JSON.stringify({ slug: cleanSlug }),
       },
+      this.renameTimeoutMs,
     );
     const body = (await res.json().catch(() => null)) as {
       ok?: boolean;
@@ -348,7 +720,11 @@ export class ArtifactPublicShareManager {
       updatedAt?: number;
     } | null;
     if (!res.ok || !body?.ok || !body.slug || !body.url) {
-      throw new Error(body?.error || `Failed to rename subdomain (HTTP ${res.status}).`);
+      throw new ArtifactPublicShareError(
+        'UPSTREAM_HTTP',
+        body?.error || `Failed to rename subdomain (HTTP ${res.status}).`,
+        { upstreamStatus: res.status },
+      );
     }
 
     this.writeRecord(id, {
@@ -358,27 +734,85 @@ export class ArtifactPublicShareManager {
       referenceUrl: body.referenceUrl || `${body.url.replace(/\/+$/, '')}/agent.md`,
       updatedAt: typeof body.updatedAt === 'number' ? body.updatedAt : Date.now(),
     });
+    this.removePendingTakedown(existing.endpoint, body.slug);
+    this.triggerBackgroundDrain();
     return this.getState(id);
   }
 
   async unpublish(id: string): Promise<ArtifactPublicShareState> {
     const existing = this.readRecord(id);
-    if (!existing) return this.getState(id);
+    if (!existing) {
+      this.triggerBackgroundDrain();
+      return this.getState(id);
+    }
 
     const ownerKey = this.getOrCreateOwnerKey();
-    const res = await this.fetchImpl(
+    const res = await this.fetchWithTimeout(
       `${existing.endpoint}/api/v1/shares/${encodeURIComponent(existing.slug)}`,
       {
         method: 'DELETE',
         headers: { 'x-hi0-owner-key': ownerKey },
       },
+      this.unpublishTimeoutMs,
     );
     // Treat 404/410 as already unpublished remotely
     if (!res.ok && res.status !== 404 && res.status !== 410) {
       const body = (await res.json().catch(() => null)) as { error?: string } | null;
-      throw new Error(body?.error || `Failed to unpublish share (HTTP ${res.status}).`);
+      throw new ArtifactPublicShareError(
+        'UPSTREAM_HTTP',
+        body?.error || `Failed to unpublish share (HTTP ${res.status}).`,
+        { upstreamStatus: res.status },
+      );
     }
     this.removeRecord(id);
+    this.removePendingTakedown(existing.endpoint, existing.slug);
+    this.triggerBackgroundDrain();
     return this.getState(id);
+  }
+
+  async unpublishForDeletion(id: string): Promise<{
+    status: 'none' | 'completed' | 'queued';
+    pendingTakedown: PendingPublicShareTakedown | null;
+  }> {
+    const existing = this.readRecord(id);
+    if (!existing) {
+      return { status: 'none', pendingTakedown: null };
+    }
+
+    try {
+      const ownerKey = this.getOrCreateOwnerKey();
+      const res = await this.fetchWithTimeout(
+        `${existing.endpoint}/api/v1/shares/${encodeURIComponent(existing.slug)}`,
+        {
+          method: 'DELETE',
+          headers: { 'x-hi0-owner-key': ownerKey },
+        },
+        this.unpublishTimeoutMs,
+      );
+      if (res.ok || res.status === 404 || res.status === 410) {
+        this.removeRecord(id);
+        this.removePendingTakedown(existing.endpoint, existing.slug);
+        this.triggerBackgroundDrain();
+        return { status: 'completed', pendingTakedown: null };
+      }
+      const body = (await res.json().catch(() => null)) as { error?: string } | null;
+      const pending = this.enqueuePendingTakedown({
+        artifactId: id,
+        slug: existing.slug,
+        endpoint: existing.endpoint,
+        lastError: body?.error || `Failed to unpublish share (HTTP ${res.status}).`,
+      });
+      this.removeRecord(id);
+      return { status: 'queued', pendingTakedown: pending };
+    } catch (err) {
+      const pending = this.enqueuePendingTakedown({
+        artifactId: id,
+        slug: existing.slug,
+        endpoint: existing.endpoint,
+        lastError: err instanceof Error ? err.message : String(err),
+      });
+      this.removeRecord(id);
+      return { status: 'queued', pendingTakedown: pending };
+    }
   }
 }

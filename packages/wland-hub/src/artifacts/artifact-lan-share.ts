@@ -462,6 +462,7 @@ export class ArtifactLanShareManager {
   private readonly activeByPageKey = new Map<string, ActiveLanShare>();
   private server: Server | null = null;
   private boundPort: number | null = null;
+  private startServerPromise: Promise<number> | null = null;
 
   constructor(deps: {
     store: ArtifactStore;
@@ -477,32 +478,58 @@ export class ArtifactLanShareManager {
 
   private async ensureServerStarted(): Promise<number> {
     if (this.server && this.boundPort !== null) return this.boundPort;
-    const srv = createServer((req, res) => {
-      void this.handleRequest(req, res).catch(() => {
-        if (!res.headersSent) res.writeHead(404);
-        if (!res.writableEnded) res.end();
+    if (this.startServerPromise) return this.startServerPromise;
+
+    const startTask = (async () => {
+      const srv = createServer((req, res) => {
+        void this.handleRequest(req, res).catch((err: unknown) => {
+          const message = err instanceof Error ? err.message : String(err);
+          console.error(`[artifact-lan-share] unexpected request error: ${message}`, err);
+          if (!res.headersSent) {
+            res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+          }
+          if (!res.writableEnded) {
+            res.end('Internal Server Error');
+          }
+        });
       });
+      await listenServerSafely(srv, 0, '0.0.0.0', {
+        subsystem: 'artifact-lan-share',
+        operation: 'http-server',
+      });
+      const addr = srv.address() as AddressInfo | null;
+      if (!addr || typeof addr.port !== 'number') {
+        const closePromise = new Promise<void>((r) => srv.close(() => r()));
+        srv.closeIdleConnections?.();
+        srv.closeAllConnections?.();
+        await closePromise;
+        throw new Error('Failed to bind LAN share port.');
+      }
+      this.server = srv;
+      this.boundPort = addr.port;
+      return this.boundPort;
+    })().finally(() => {
+      if (this.startServerPromise === startTask) {
+        this.startServerPromise = null;
+      }
     });
-    await listenServerSafely(srv, 0, '0.0.0.0', {
-      subsystem: 'artifact-lan-share',
-      operation: 'http-server',
-    });
-    const addr = srv.address() as AddressInfo | null;
-    if (!addr || typeof addr.port !== 'number') {
-      await new Promise<void>((r) => srv.close(() => r()));
-      throw new Error('Failed to bind LAN share port.');
-    }
-    this.server = srv;
-    this.boundPort = addr.port;
-    return this.boundPort;
+
+    this.startServerPromise = startTask;
+    return startTask;
   }
 
   private async stopServerIfEmpty(): Promise<void> {
+    if (this.startServerPromise) {
+      await this.startServerPromise.catch(() => undefined);
+    }
     if (this.activeByArtifact.size > 0 || !this.server) return;
     const srv = this.server;
     this.server = null;
     this.boundPort = null;
-    await new Promise<void>((r) => srv.close(() => r()));
+    const closePromise = new Promise<void>((r) => srv.close(() => r()));
+    srv.closeIdleConnections?.();
+    srv.closeAllConnections?.();
+    await closePromise;
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -837,6 +864,10 @@ export class ArtifactLanShareManager {
       };
     }
     await this.ensureServerStarted();
+    const existingAfterStart = this.activeByArtifact.get(artifactId);
+    if (existingAfterStart) {
+      return this.getState(artifactId);
+    }
     const entry: ActiveLanShare = {
       artifactId,
       token: randomBytes(20).toString('hex'),
