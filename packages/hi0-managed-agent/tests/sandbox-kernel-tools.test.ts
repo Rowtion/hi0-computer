@@ -563,6 +563,10 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
     const hugeErr = 'WARN_STDERR_LINE_🔥\n'.repeat(1_500);
 
     let activeBackendOpts: SandboxShellExecOptions | null = null;
+    let onHangStarted: (() => void) | null = null;
+    const hangStarted = new Promise<void>((resolve) => {
+      onHangStarted = resolve;
+    });
     const onlineTools = getToolMap(
       createSandboxKernelTools({
         checkControlGate: () => 'AGENT_CONTROL',
@@ -583,6 +587,7 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
                   }),
                 { once: true },
               );
+              onHangStarted?.();
             });
           }
           // Stream in chunks to exercise HeadTailByteRing UTF-8 boundary slicing
@@ -614,7 +619,8 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
       { command: 'hang', timeout_ms: 30_000 },
       makeToolContext(abortCtrl.signal),
     );
-    setTimeout(() => abortCtrl.abort(), 25);
+    await hangStarted;
+    abortCtrl.abort();
     const cancelledRes = await pendingPromise;
     assert.equal(isErrorResult(cancelledRes), true);
     assert.match(asText(cancelledRes), /cancelled: true/);
@@ -633,6 +639,10 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
       const chunkEvents: Array<{ stream?: string; chunk?: string }> = [];
       const deferredRejects: Array<(err: Error) => void> = [];
       let capturedOnChunk: SandboxShellExecOptions['onChunk'];
+      let onHangAbortStarted: (() => void) | null = null;
+      const hangAbortStarted = new Promise<void>((resolve) => {
+        onHangAbortStarted = resolve;
+      });
 
       const tools = getToolMap(
         createSandboxKernelTools({
@@ -665,6 +675,9 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
                 },
                 { once: true },
               );
+              if (cmd === 'hang-abort') {
+                onHangAbortStarted?.();
+              }
             });
           },
         }),
@@ -677,7 +690,8 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
         { command: 'hang-abort', timeout_ms: 30_000 },
         makeToolContext(abortCtrl.signal),
       );
-      setTimeout(() => abortCtrl.abort(), 15);
+      await hangAbortStarted;
+      abortCtrl.abort();
       const abortRes = await abortPromise;
       assert.equal(isErrorResult(abortRes), true);
       assert.match(asText(abortRes), /exit_code: 130/);
