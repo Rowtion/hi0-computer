@@ -483,6 +483,36 @@ export function normalizeNetworkPrefs(
   };
 }
 
+function sanitizeSystemPreferencesForResponse(prefs: SystemPreferences): SystemPreferences {
+  const proxyUrl = prefs.network?.proxyUrl;
+  if (typeof proxyUrl !== 'string' || !proxyUrl) {
+    return prefs;
+  }
+  const redactedUrl = redactProxyCredentials(proxyUrl);
+  if (redactedUrl === proxyUrl) {
+    return prefs;
+  }
+  return {
+    ...prefs,
+    network: {
+      ...prefs.network,
+      proxyUrl: redactedUrl,
+    },
+  };
+}
+
+function resolveSubmittedProxyUrl(submitted: unknown, savedProxyUrl?: string): string {
+  const saved = typeof savedProxyUrl === 'string' ? savedProxyUrl.trim() : '';
+  if (typeof submitted !== 'string') {
+    return saved;
+  }
+  const trimmed = submitted.trim();
+  if (saved && trimmed === redactProxyCredentials(saved)) {
+    return saved;
+  }
+  return trimmed;
+}
+
 export async function saveCustomWallpaperFromBuffer(
   wallpaperDir: string,
   body: Buffer,
@@ -1303,7 +1333,7 @@ export function createSystemRouteHandler(deps: {
       deps.sendJson(res, 200, {
         ok: true,
         persisted: Boolean(deps.preferencesStorePath && existsSync(deps.preferencesStorePath)),
-        preferences: deps.getSystemPreferences(),
+        preferences: sanitizeSystemPreferencesForResponse(deps.getSystemPreferences()),
         appliedQuota: deps.getAppliedQuota(),
         egressStatus: deps.getLastEgressStatus(),
         restartRequired: deps.isQuotaRestartRequired(),
@@ -1342,11 +1372,18 @@ export function createSystemRouteHandler(deps: {
           ? Math.max(2, Math.min(maxMem, Math.round(quotaIn.memoryGb)))
           : currentPrefs.resourceQuota.memoryGb;
 
-      const nextNetwork = deps.normalizeNetworkPrefs(body.network, currentPrefs.network);
       const rawNetwork =
         body.network && typeof body.network === 'object' && !Array.isArray(body.network)
           ? (body.network as Record<string, unknown>)
           : null;
+      const effectiveNetworkInput =
+        rawNetwork && typeof rawNetwork.proxyUrl === 'string'
+          ? {
+              ...rawNetwork,
+              proxyUrl: resolveSubmittedProxyUrl(rawNetwork.proxyUrl, currentPrefs.network.proxyUrl),
+            }
+          : body.network;
+      const nextNetwork = deps.normalizeNetworkPrefs(effectiveNetworkInput, currentPrefs.network);
       const proxyFieldTouched = Boolean(
         rawNetwork &&
           (rawNetwork.proxyMode !== undefined ||
@@ -1421,7 +1458,7 @@ export function createSystemRouteHandler(deps: {
 
       deps.sendJson(res, 200, {
         ok: true,
-        preferences: deps.getSystemPreferences(),
+        preferences: sanitizeSystemPreferencesForResponse(deps.getSystemPreferences()),
         appliedQuota: deps.getAppliedQuota(),
         egressStatus,
         restartRequired: deps.isQuotaRestartRequired(),
@@ -1447,22 +1484,16 @@ export function createSystemRouteHandler(deps: {
               savedNetwork.proxyMode === 'system'
             ? savedNetwork.proxyMode
             : 'system';
-      const proxyUrl =
-        typeof body.proxyUrl === 'string' ? body.proxyUrl.trim() : (savedNetwork.proxyUrl ?? '');
+      const proxyUrl = resolveSubmittedProxyUrl(body.proxyUrl, savedNetwork.proxyUrl);
       const bypass =
         typeof body.proxyBypass === 'string'
           ? body.proxyBypass.trim()
           : (savedNetwork.proxyBypass ?? DEFAULT_PROXY_BYPASS);
-      const targetUrl =
-        typeof body.targetUrl === 'string' && body.targetUrl.trim()
-          ? body.targetUrl.trim()
-          : undefined;
       const runProxyTest = deps.testProxyConnection ?? testProxyConnection;
       const result = await runProxyTest({
         mode,
         proxyUrl,
         bypass,
-        targetUrl,
       });
       deps.sendJson(res, 200, {
         ...result,

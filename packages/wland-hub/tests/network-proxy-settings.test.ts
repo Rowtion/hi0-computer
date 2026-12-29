@@ -19,7 +19,11 @@ import {
   testProxyConnection,
   validateProxyUrl,
 } from '../src/proxy-fetch.js';
-import { normalizeNetworkPrefs, type SystemPreferences } from '../src/routes/system-routes.js';
+import {
+  createSystemRouteHandler,
+  normalizeNetworkPrefs,
+  type SystemPreferences,
+} from '../src/routes/system-routes.js';
 import { createHubServer } from '../src/server.js';
 
 function restoreDefaultRuntimeProxy(): void {
@@ -34,6 +38,7 @@ async function startMockProxy(opts: {
   requireAuth?: string;
   hangConnect?: boolean;
   rejectStatus?: number;
+  mockConnectOk?: boolean;
 } = {}): Promise<{
   proxyUrl: string;
   port: number;
@@ -118,6 +123,11 @@ async function startMockProxy(opts: {
     if (opts.rejectStatus) {
       clientSocket.write(`HTTP/1.1 ${opts.rejectStatus} Proxy Error\r\n\r\n`);
       clientSocket.destroy();
+      return;
+    }
+
+    if (opts.mockConnectOk) {
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
       return;
     }
 
@@ -255,6 +265,11 @@ test('validateProxyUrl rejects non-HTTP schemes and redactProxyCredentials strip
   assert.ok(!redacted.includes('TopSecret123'));
   assert.ok(!redacted.includes('alice:'));
   assert.ok(redacted.includes('http://***@proxy.corp.internal:8080/path'));
+
+  const redactedPassOnly = redactProxyCredentials(
+    'http://:TopSecret123@proxy.corp.internal:8080',
+  );
+  assert.equal(redactedPassOnly, 'http://***@proxy.corp.internal:8080');
 });
 
 test('runtime proxy resolution honors System, Custom, and Off modes immediately for fetch and WebSocket', async () => {
@@ -394,9 +409,82 @@ test('setRuntimeProxyConfig invalidates pooled proxy agents when settings change
   }
 });
 
-test('testProxyConnection and POST /api/system/network/proxy-test classify healthy, 407, unreachable, timeout, and redact passwords', async () => {
+test('POST /api/system/network/proxy-test strips client-supplied body.targetUrl across all modes', async () => {
+  const capturedCalls: Array<Record<string, unknown>> = [];
+  const handler = createSystemRouteHandler({
+    wallpaperDir: null,
+    preferencesStorePath: null,
+    hostCpuCores: 4,
+    hostMemoryGb: 16,
+    appUpdater: { canSelfUpdate: () => false, getSnapshot: () => ({ state: 'idle' }) } as never,
+    egressProxy: null,
+    spaceConfig: null,
+    devPortProxy: { close: async () => undefined } as never,
+    recentMcpClients: new Map(),
+    getSystemPreferences: () => ({
+      language: 'en',
+      resourceQuota: { cpuCores: 2, memoryGb: 4 },
+      network: {
+        mode: 'all',
+        allowedDomains: [],
+        followHostProxy: true,
+        cnMirror: false,
+        proxyMode: 'system',
+        proxyUrl: '',
+        proxyBypass: DEFAULT_PROXY_BYPASS,
+      },
+      scenes: [],
+    }),
+    saveSystemPreferences: () => undefined,
+    normalizeLanguage: (_v, fallback) => fallback,
+    normalizeNetworkPrefs,
+    normalizeScenes: (_v, fallback) => fallback,
+    getAppliedQuota: () => ({ cpuCores: 2, memoryGb: 4 }),
+    getLastEgressStatus: () => ({ ok: true, firewallActive: false, mode: 'all', allowedDomains: [] }),
+    isQuotaRestartRequired: () => false,
+    applyAndRecordEgressPolicy: async () => ({
+      ok: true,
+      firewallActive: false,
+      mode: 'all',
+      allowedDomains: [],
+    }),
+    testProxyConnection: async (opts) => {
+      capturedCalls.push({ ...opts });
+      return {
+        ok: true,
+        mode: opts.mode,
+        usedProxy: false,
+        latencyMs: 1,
+        proxyHost: null,
+      };
+    },
+    buildUninstallerDeps: () => ({}) as never,
+    abortActiveCodeModeRuns: () => undefined,
+    setCurrentSpaceState: () => undefined,
+    readJsonBody: async () => ({
+      proxyMode: 'off',
+      targetUrl: 'http://127.0.0.1:6379/internal-probe',
+    }),
+    sendJson: () => undefined,
+  });
+
+  const handled = await handler(
+    { method: 'POST' } as http.IncomingMessage,
+    {} as http.ServerResponse,
+    new URL('http://127.0.0.1/api/system/network/proxy-test'),
+  );
+  assert.equal(handled, true);
+  assert.equal(capturedCalls.length, 1);
+  assert.equal(capturedCalls[0]?.mode, 'off');
+  assert.equal(capturedCalls[0]?.targetUrl, undefined);
+  assert.equal('targetUrl' in (capturedCalls[0] ?? {}), false);
+});
+
+test('testProxyConnection and POST /api/system/network/proxy-test classify healthy, 407, unreachable, timeout, strip targetUrl, and redact passwords', async () => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-proxy-settings-test-'));
+  let targetServerHits = 0;
   const targetServer = http.createServer((_req, res) => {
+    targetServerHits += 1;
     res.writeHead(204);
     res.end();
   });
@@ -404,9 +492,10 @@ test('testProxyConnection and POST /api/system/network/proxy-test classify healt
   const targetPort = (targetServer.address() as net.AddressInfo).port;
   const targetHttpUrl = `http://127.0.0.1:${targetPort}/generate_204`;
 
-  const healthyProxy = await startMockProxy();
+  const healthyProxy = await startMockProxy({ mockConnectOk: true });
   const authProxy = await startMockProxy({
     requireAuth: `Basic ${Buffer.from('corpuser:ValidPass99').toString('base64')}`,
+    mockConnectOk: true,
   });
   const hangingProxy = await startMockProxy({ hangConnect: true });
   const unusedPort = await getUnusedPort();
@@ -436,7 +525,8 @@ test('testProxyConnection and POST /api/system/network/proxy-test classify healt
   };
 
   try {
-    // 1. Healthy proxy via POST /api/system/network/proxy-test (does not mutate saved prefs)
+    // 1. Healthy proxy via POST /api/system/network/proxy-test ignores client-supplied targetUrl
+    //    and does not mutate saved prefs
     const okRes = await fetch(`${hub.url}/api/system/network/proxy-test`, {
       method: 'POST',
       headers: authHeaders,
@@ -452,6 +542,9 @@ test('testProxyConnection and POST /api/system/network/proxy-test classify healt
     assert.equal(okBody.ok, true);
     assert.equal(okBody.usedProxy, true);
     assert.equal(typeof okBody.latencyMs, 'number');
+    assert.equal(targetServerHits, 0, 'Client-supplied targetUrl must never be probed');
+    assert.equal(healthyProxy.httpRequests.length, 0);
+    assert.deepEqual(healthyProxy.connectTargets, ['www.gstatic.com:443']);
 
     // Saved preferences must remain unchanged (still system mode, empty proxyUrl)
     const prefsAfterTest = (await (
@@ -468,7 +561,6 @@ test('testProxyConnection and POST /api/system/network/proxy-test classify healt
       body: JSON.stringify({
         proxyMode: 'custom',
         proxyUrl: `http://corpuser:${secretPassword}@127.0.0.1:${authProxy.port}`,
-        targetUrl: targetHttpUrl,
       }),
     });
     assert.equal(authRes.status, 200);
@@ -486,7 +578,6 @@ test('testProxyConnection and POST /api/system/network/proxy-test classify healt
       body: JSON.stringify({
         proxyMode: 'custom',
         proxyUrl: `http://corpuser:${secretPassword}@127.0.0.1:${unusedPort}`,
-        targetUrl: targetHttpUrl,
       }),
     });
     const unreachRawText = await unreachRes.text();
@@ -502,7 +593,6 @@ test('testProxyConnection and POST /api/system/network/proxy-test classify healt
       body: JSON.stringify({
         proxyMode: 'custom',
         proxyUrl: 'socks5://127.0.0.1:1080',
-        targetUrl: targetHttpUrl,
       }),
     });
     const socksBody = (await socksRes.json()) as Record<string, unknown>;
@@ -532,25 +622,71 @@ test('testProxyConnection and POST /api/system/network/proxy-test classify healt
     });
     assert.equal(badPut.status, 400);
 
-    // 7. PUT /api/system/preferences saves Custom mode, updates live runtime config, and survives restart
+    // 7. PUT & GET /api/system/preferences redact user:pass@ in HTTP responses while keeping
+    //    real credentials in runtime config, round-trip updates, proxy-test, and across restart
+    const authenticatedProxyUrl = `http://corpuser:ValidPass99@127.0.0.1:${authProxy.port}`;
+    const expectedRedactedProxyUrl = `http://***@127.0.0.1:${authProxy.port}`;
+
     const goodPut = await fetch(`${hub.url}/api/system/preferences`, {
       method: 'PUT',
       headers: authHeaders,
       body: JSON.stringify({
         network: {
           proxyMode: 'custom',
-          proxyUrl: healthyProxy.proxyUrl,
-          proxyBypass: 'localhost, 127.0.0.1, ::1, *.corp.internal',
+          proxyUrl: authenticatedProxyUrl,
+          proxyBypass: 'localhost, 127.0.0.1, ::1',
         },
       }),
     });
     assert.equal(goodPut.status, 200);
+    const goodPutRaw = await goodPut.text();
+    assert.ok(!goodPutRaw.includes('ValidPass99'), 'PUT response must not leak proxy password');
+    assert.ok(!goodPutRaw.includes('corpuser:'), 'PUT response must not leak proxy username');
+    const goodPutJson = JSON.parse(goodPutRaw) as { preferences: SystemPreferences };
+    assert.equal(goodPutJson.preferences.network.proxyUrl, expectedRedactedProxyUrl);
     assert.equal(getRuntimeProxyConfig().mode, 'custom');
-    assert.equal(getRuntimeProxyConfig().proxyUrl, healthyProxy.proxyUrl);
+    assert.equal(getRuntimeProxyConfig().proxyUrl, authenticatedProxyUrl);
+
+    // GET /api/system/preferences also redacts credentials
+    const getPrefsRes = await fetch(`${hub.url}/api/system/preferences`, { headers: authHeaders });
+    const getPrefsRaw = await getPrefsRes.text();
+    assert.ok(!getPrefsRaw.includes('ValidPass99'), 'GET /api/system/preferences must redact password');
+    assert.ok(!getPrefsRaw.includes('corpuser:'), 'GET /api/system/preferences must redact username');
+    const getPrefsJson = JSON.parse(getPrefsRaw) as { preferences: SystemPreferences };
+    assert.equal(getPrefsJson.preferences.network.proxyUrl, expectedRedactedProxyUrl);
+
+    // Clicking Test Connection with the redacted URL uses the saved credentials
+    const redactedTestRes = await fetch(`${hub.url}/api/system/network/proxy-test`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        proxyMode: 'custom',
+        proxyUrl: expectedRedactedProxyUrl,
+        proxyBypass: 'localhost, 127.0.0.1, ::1',
+      }),
+    });
+    const redactedTestJson = (await redactedTestRes.json()) as Record<string, unknown>;
+    assert.equal(redactedTestJson.ok, true);
+    assert.equal(redactedTestJson.usedProxy, true);
+
+    // Updating proxyBypass while submitting back the redacted proxyUrl preserves stored credentials
+    const bypassPut = await fetch(`${hub.url}/api/system/preferences`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        network: {
+          proxyMode: 'custom',
+          proxyUrl: expectedRedactedProxyUrl,
+          proxyBypass: 'localhost, 127.0.0.1, ::1, *.corp.internal',
+        },
+      }),
+    });
+    assert.equal(bypassPut.status, 200);
+    assert.equal(getRuntimeProxyConfig().proxyUrl, authenticatedProxyUrl);
 
     await hub.close();
 
-    // Restart hub with same baseDataDir and verify persisted preferences survive
+    // Restart hub with same baseDataDir and verify persisted preferences survive & stay redacted on GET
     const restartedHub = await createHubServer({
       host: '127.0.0.1',
       port: 0,
@@ -570,20 +706,23 @@ test('testProxyConnection and POST /api/system/network/proxy-test classify healt
       } as never,
     });
     try {
-      const reloaded = (await (
-        await fetch(`${restartedHub.url}/api/system/preferences`, {
-          headers: {
-            Authorization: `Bearer ${restartedHub.sessionToken}`,
-          },
-        })
-      ).json()) as { preferences: SystemPreferences };
+      const reloadedRes = await fetch(`${restartedHub.url}/api/system/preferences`, {
+        headers: {
+          Authorization: `Bearer ${restartedHub.sessionToken}`,
+        },
+      });
+      const reloadedRaw = await reloadedRes.text();
+      assert.ok(!reloadedRaw.includes('ValidPass99'));
+      assert.ok(!reloadedRaw.includes('corpuser:'));
+      const reloaded = JSON.parse(reloadedRaw) as { preferences: SystemPreferences };
       assert.equal(reloaded.preferences.network.proxyMode, 'custom');
-      assert.equal(reloaded.preferences.network.proxyUrl, healthyProxy.proxyUrl);
+      assert.equal(reloaded.preferences.network.proxyUrl, expectedRedactedProxyUrl);
       assert.equal(
         reloaded.preferences.network.proxyBypass,
         'localhost, 127.0.0.1, ::1, *.corp.internal',
       );
       assert.equal(getRuntimeProxyConfig().mode, 'custom');
+      assert.equal(getRuntimeProxyConfig().proxyUrl, authenticatedProxyUrl);
     } finally {
       await restartedHub.close();
     }

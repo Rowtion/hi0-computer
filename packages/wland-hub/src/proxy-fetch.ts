@@ -124,7 +124,7 @@ export function getRuntimeProxyConfig(): RuntimeProxyConfig {
 export function redactProxyCredentials(text: string): string {
   if (!text) return text;
   return text.replace(
-    /([a-z][a-z0-9+.-]*:\/\/)([^\s/@:?#]+(?::[^\s/@?#]*)?)@/gi,
+    /([a-z][a-z0-9+.-]*:\/\/)([^\s/@?#]+)@/gi,
     '$1***@',
   );
 }
