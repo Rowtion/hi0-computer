@@ -10,7 +10,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
@@ -35,6 +35,32 @@ import {
 import './artifact-shell.css';
 
 export type ArtifactInspectorTab = 'source' | 'diff' | 'comments' | 'db';
+
+interface FocusableScrollRegionProps {
+  as?: 'pre' | 'div';
+  className: string;
+  label: string;
+  children: ReactNode;
+}
+
+function FocusableScrollRegion({
+  as = 'div',
+  className,
+  label,
+  children,
+}: FocusableScrollRegionProps) {
+  const Tag = as;
+  return (
+    <Tag
+      tabIndex={0}
+      role="region"
+      aria-label={label}
+      className={`${className} hi0-art-scroll-region`}
+    >
+      {children}
+    </Tag>
+  );
+}
 
 export interface ArtifactInspectorDrawerProps {
   artifactId: string;
@@ -299,7 +325,13 @@ export function ArtifactInspectorDrawer({
               ) : null}
             </div>
             {currentSource?.text ? (
-              <pre className="hi0-art-code-pre">{currentSource.text}</pre>
+              <FocusableScrollRegion
+                as="pre"
+                className="hi0-art-code-pre"
+                label={t('artifact.source.regionLabel', { file: currentSource.path })}
+              >
+                {currentSource.text}
+              </FocusableScrollRegion>
             ) : (
               <div className="hi0-art-empty-hint">{t('artifact.source.empty')}</div>
             )}
@@ -344,7 +376,11 @@ export function ArtifactInspectorDrawer({
                         <span>{file.path}</span>
                         <span>{file.status}</span>
                       </div>
-                      <div className="hi0-art-diff-lines">
+                      <FocusableScrollRegion
+                        as="div"
+                        className="hi0-art-diff-lines"
+                        label={t('artifact.diff.regionLabel', { file: file.path })}
+                      >
                         {(() => {
                           const keep = new Uint8Array(file.lines.length);
                           const ctx = 3;
@@ -384,7 +420,7 @@ export function ArtifactInspectorDrawer({
                             ),
                           );
                         })()}
-                      </div>
+                      </FocusableScrollRegion>
                     </div>
                   ))
               )}
@@ -581,9 +617,13 @@ export function ArtifactInspectorDrawer({
                           onChange={(ev) => setEditingDocJson(ev.target.value)}
                         />
                       ) : (
-                        <pre className="hi0-art-code-pre">
+                        <FocusableScrollRegion
+                          as="pre"
+                          className="hi0-art-code-pre"
+                          label={t('artifact.db.regionLabel', { path: doc.path })}
+                        >
                           {JSON.stringify(doc.data, null, 2)}
-                        </pre>
+                        </FocusableScrollRegion>
                       )}
                     </div>
                   );

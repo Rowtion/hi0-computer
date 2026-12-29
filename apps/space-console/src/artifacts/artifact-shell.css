@@ -280,6 +280,22 @@
   padding: var(--space-1) 0;
 }
 
+.hi0-art-scroll-region:focus-visible,
+.hi0-art-code-pre:focus-visible,
+.hi0-art-diff-lines:focus-visible {
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--hi0-accent));
+  outline-offset: -2px;
+}
+
+@media (forced-colors: active) {
+  .hi0-art-scroll-region:focus-visible,
+  .hi0-art-code-pre:focus-visible,
+  .hi0-art-diff-lines:focus-visible {
+    outline: var(--hi0-focus-ring-width, 2px) solid Highlight;
+    outline-offset: -2px;
+  }
+}
+
 .hi0-art-diff-line {
   padding: 0 var(--space-3);
   white-space: pre;

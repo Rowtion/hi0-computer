@@ -502,16 +502,138 @@ function buildArtifactRuntimeInjectionHtml(config: ArtifactRuntimeInjectConfig):
   // Shell bridge: theme sync, QuickLook Escape, and DOM element annotation picker
   var annotateActive = false;
   var hoverBox = null;
+  var cornerMarker = null;
+  var statusRegion = null;
+  var annotateToolbar = null;
+  var regionToggleBtn = null;
+  var annotateStyleEl = null;
   var dragStart = null;
+  var regionMode = false;
+  var regionFirstCorner = null;
+  var kbTargets = [];
+  var kbIndex = -1;
+  var kbCursor = { x: 0, y: 0 };
+
+  function ensureAnnotateStyles() {
+    if (annotateStyleEl) return annotateStyleEl;
+    var st = document.createElement("style");
+    st.setAttribute("data-hi0-annotate-ui", "1");
+    st.textContent = [
+      "@media (forced-colors: active) {",
+      "  [data-hi0-annotate-highlight='1'] { border-color: Highlight !important; outline-color: Canvas !important; box-shadow: none !important; }",
+      "  [data-hi0-annotate-corner='1'] { border-color: Highlight !important; background: Highlight !important; }",
+      "  [data-hi0-annotate-control='1'] button:focus-visible { outline: 2px solid Highlight !important; outline-offset: 2px !important; }",
+      "}",
+      "[data-hi0-annotate-control='1'] button:focus-visible { outline: 2px solid #ffffff; outline-offset: 2px; box-shadow: 0 0 0 4px #2563eb; }"
+    ].join("\\n");
+    (document.head || document.documentElement).appendChild(st);
+    annotateStyleEl = st;
+    return st;
+  }
 
   function ensureHoverBox() {
+    ensureAnnotateStyles();
     if (hoverBox) return hoverBox;
     var el = document.createElement("div");
     el.setAttribute("data-hi0-annotate-ui", "1");
-    el.style.cssText = "position:fixed;pointer-events:none;z-index:2147483646;border:2px solid #529bff;background:rgba(82,155,255,0.12);border-radius:6px;display:none;transition:all 60ms ease;";
+    el.setAttribute("data-hi0-annotate-highlight", "1");
+    el.style.cssText = "position:fixed;pointer-events:none;z-index:2147483646;border:2px solid #2563eb;outline:2px solid #ffffff;outline-offset:1px;box-shadow:0 0 0 3px rgba(15,23,42,0.55);background:rgba(37,99,235,0.14);border-radius:6px;display:none;transition:all 60ms ease;box-sizing:border-box;";
     document.documentElement.appendChild(el);
     hoverBox = el;
     return el;
+  }
+
+  function ensureCornerMarker() {
+    if (cornerMarker) return cornerMarker;
+    var el = document.createElement("div");
+    el.setAttribute("data-hi0-annotate-ui", "1");
+    el.setAttribute("data-hi0-annotate-corner", "1");
+    el.style.cssText = "position:fixed;pointer-events:none;z-index:2147483647;width:12px;height:12px;margin-left:-6px;margin-top:-6px;border-radius:999px;border:2px solid #ffffff;background:#2563eb;box-shadow:0 0 0 2px rgba(15,23,42,0.7);display:none;";
+    document.documentElement.appendChild(el);
+    cornerMarker = el;
+    return el;
+  }
+
+  function hideCornerMarker() {
+    if (cornerMarker) {
+      cornerMarker.style.display = "none";
+    }
+  }
+
+  function showCornerMarker(x, y) {
+    var m = ensureCornerMarker();
+    m.style.left = Math.round(x) + "px";
+    m.style.top = Math.round(y) + "px";
+    m.style.display = "block";
+  }
+
+  function ensureStatusRegion() {
+    if (statusRegion) return statusRegion;
+    var el = document.createElement("div");
+    el.setAttribute("data-hi0-annotate-ui", "1");
+    el.setAttribute("data-hi0-annotate-status", "1");
+    el.setAttribute("role", "status");
+    el.setAttribute("aria-live", "polite");
+    el.setAttribute("aria-atomic", "true");
+    el.style.cssText = "position:fixed;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0;pointer-events:none;";
+    document.documentElement.appendChild(el);
+    statusRegion = el;
+    return el;
+  }
+
+  function announceStatus(message) {
+    var text = String(message || "").trim();
+    if (!text) return;
+    var el = ensureStatusRegion();
+    if (el.textContent === text) {
+      el.textContent = "";
+    }
+    el.textContent = text;
+  }
+
+  function isAnnotateUiNode(node) {
+    if (!node || node.nodeType !== 1) return false;
+    if (node.getAttribute("data-hi0-annotate-ui")) return true;
+    return Boolean(node.closest && node.closest("[data-hi0-annotate-ui='1']"));
+  }
+
+  function isAnnotateControlNode(node) {
+    if (!node || node.nodeType !== 1) return false;
+    return Boolean(node.closest && node.closest("[data-hi0-annotate-control='1']"));
+  }
+
+  function updateRegionToggleUi() {
+    if (!regionToggleBtn) return;
+    regionToggleBtn.setAttribute("aria-pressed", regionMode ? "true" : "false");
+    regionToggleBtn.textContent = regionMode ? "Region mode: ON (R)" : "Region box (R)";
+    regionToggleBtn.style.background = regionMode ? "#2563eb" : "rgba(15,23,42,0.88)";
+    regionToggleBtn.style.color = "#ffffff";
+  }
+
+  function ensureAnnotateToolbar() {
+    ensureAnnotateStyles();
+    if (annotateToolbar) return annotateToolbar;
+    var bar = document.createElement("div");
+    bar.setAttribute("data-hi0-annotate-ui", "1");
+    bar.setAttribute("data-hi0-annotate-control", "1");
+    bar.style.cssText = "position:fixed;top:10px;right:10px;z-index:2147483647;display:none;align-items:center;gap:6px;padding:4px 6px;border-radius:8px;background:rgba(15,23,42,0.86);color:#ffffff;border:1px solid rgba(255,255,255,0.24);box-shadow:0 4px 16px rgba(0,0,0,0.32);font:500 12px/1.2 system-ui,-apple-system,sans-serif;";
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.setAttribute("data-hi0-annotate-ui", "1");
+    btn.setAttribute("data-hi0-annotate-region-toggle", "1");
+    btn.setAttribute("aria-pressed", "false");
+    btn.style.cssText = "appearance:none;border:1px solid rgba(255,255,255,0.32);border-radius:6px;padding:4px 8px;background:rgba(15,23,42,0.88);color:#ffffff;font:inherit;cursor:pointer;";
+    btn.textContent = "Region box (R)";
+    btn.addEventListener("click", function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      toggleRegionMode();
+    });
+    bar.appendChild(btn);
+    document.documentElement.appendChild(bar);
+    annotateToolbar = bar;
+    regionToggleBtn = btn;
+    return bar;
   }
 
   function computeSelector(el) {
@@ -533,6 +655,204 @@ function buildArtifactRuntimeInjectionHtml(config: ArtifactRuntimeInjectConfig):
     return parts.join(" > ") || "body";
   }
 
+  var SKIP_TAGS = {
+    SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, META: 1, LINK: 1, HEAD: 1, TITLE: 1,
+    BR: 1, WBR: 1, TEMPLATE: 1, SLOT: 1, PARAM: 1, SOURCE: 1, TRACK: 1
+  };
+  var MEANINGFUL_TAGS = {
+    A: 1, BUTTON: 1, INPUT: 1, TEXTAREA: 1, SELECT: 1, SUMMARY: 1, DETAILS: 1,
+    LABEL: 1, IMG: 1, SVG: 1, CANVAS: 1, VIDEO: 1, AUDIO: 1, IFRAME: 1,
+    H1: 1, H2: 1, H3: 1, H4: 1, H5: 1, H6: 1, P: 1, LI: 1, TABLE: 1, TH: 1, TD: 1,
+    BLOCKQUOTE: 1, PRE: 1, CODE: 1, FIGURE: 1, FIGCAPTION: 1, FORM: 1,
+    NAV: 1, HEADER: 1, FOOTER: 1, MAIN: 1, SECTION: 1, ARTICLE: 1, ASIDE: 1
+  };
+  var MEANINGFUL_ROLES = {
+    button: 1, link: 1, tab: 1, tabpanel: 1, menuitem: 1, checkbox: 1, radio: 1,
+    switch: 1, slider: 1, combobox: 1, listbox: 1, option: 1, textbox: 1,
+    searchbox: 1, dialog: 1, region: 1, heading: 1, img: 1, gridcell: 1
+  };
+
+  function hasDirectText(el) {
+    if (!el || !el.childNodes) return false;
+    for (var i = 0; i < el.childNodes.length; i++) {
+      var n = el.childNodes[i];
+      if (n.nodeType === 3 && String(n.nodeValue || "").trim().length > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isElementVisible(el, vw, vh) {
+    if (!el || el.nodeType !== 1 || SKIP_TAGS[el.tagName] || isAnnotateUiNode(el)) return false;
+    if (el.hidden || el.getAttribute("aria-hidden") === "true") return false;
+    var st = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    if (st) {
+      if (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity) === 0) return false;
+    }
+    var r = el.getBoundingClientRect();
+    if (r.width < 4 || r.height < 4) return false;
+    if (vw > 0 && vh > 0 && (r.bottom <= 0 || r.right <= 0 || r.top >= vh || r.left >= vw)) return false;
+    return true;
+  }
+
+  function isMeaningfulTarget(el) {
+    if (MEANINGFUL_TAGS[el.tagName]) return true;
+    var role = (el.getAttribute("role") || "").trim().toLowerCase();
+    if (role && MEANINGFUL_ROLES[role]) return true;
+    if (el.getAttribute("aria-label")) return true;
+    var tabIdx = el.getAttribute("tabindex");
+    if (tabIdx !== null && parseInt(tabIdx, 10) >= 0) return true;
+    if (hasDirectText(el)) return true;
+    if (!el.children || el.children.length === 0) return true;
+    return false;
+  }
+
+  function collectAnnotatableTargets() {
+    var root = document.body || document.documentElement;
+    if (!root) return [];
+    var vw = window.innerWidth || 0;
+    var vh = window.innerHeight || 0;
+    var all = root.querySelectorAll("*");
+    var raw = [];
+    for (var i = 0; i < all.length; i++) {
+      var el = all[i];
+      if (!isElementVisible(el, vw, vh)) continue;
+      if (!isMeaningfulTarget(el)) continue;
+      raw.push({ el: el, rect: el.getBoundingClientRect() });
+    }
+    var out = [];
+    for (var j = 0; j < raw.length; j++) {
+      var item = raw[j];
+      var next = j + 1 < raw.length ? raw[j + 1] : null;
+      if (
+        next &&
+        item.el.contains(next.el) &&
+        Math.abs(item.rect.left - next.rect.left) < 2 &&
+        Math.abs(item.rect.top - next.rect.top) < 2 &&
+        Math.abs(item.rect.width - next.rect.width) < 2 &&
+        Math.abs(item.rect.height - next.rect.height) < 2 &&
+        !MEANINGFUL_TAGS[item.el.tagName]
+      ) {
+        continue;
+      }
+      out.push(item.el);
+    }
+    if (out.length === 0 && document.body && isElementVisible(document.body, vw, vh)) {
+      out.push(document.body);
+    }
+    return out;
+  }
+
+  function describeTarget(el) {
+    if (!el) return "region";
+    var role = (el.getAttribute("role") || "").trim();
+    var tag = el.tagName ? el.tagName.toLowerCase() : "element";
+    var ariaLabel = (el.getAttribute("aria-label") || "").trim();
+    var text = String(el.innerText || el.textContent || "").replace(/\\s+/g, " ").trim().slice(0, 60);
+    var head = role || tag;
+    var detail = ariaLabel || text || computeSelector(el);
+    return detail ? (head + ": " + detail) : head;
+  }
+
+  function showBoxRect(left, top, width, height) {
+    var box = ensureHoverBox();
+    box.style.left = Math.round(left) + "px";
+    box.style.top = Math.round(top) + "px";
+    box.style.width = Math.max(2, Math.round(width)) + "px";
+    box.style.height = Math.max(2, Math.round(height)) + "px";
+    box.style.display = "block";
+  }
+
+  function highlightKeyboardTarget(index, announceHint) {
+    if (!kbTargets.length) {
+      kbTargets = collectAnnotatableTargets();
+    }
+    if (!kbTargets.length) return;
+    var len = kbTargets.length;
+    kbIndex = ((index % len) + len) % len;
+    var el = kbTargets[kbIndex];
+    if (!el || !el.isConnected) {
+      kbTargets = collectAnnotatableTargets();
+      if (!kbTargets.length) return;
+      kbIndex = Math.min(kbIndex, kbTargets.length - 1);
+      el = kbTargets[kbIndex];
+    }
+    if (el.scrollIntoView) {
+      try { el.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch (_) {}
+    }
+    var r = el.getBoundingClientRect();
+    showBoxRect(r.left, r.top, r.width, r.height);
+    kbCursor = { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    var summary = describeTarget(el) + " (" + (kbIndex + 1) + " of " + kbTargets.length + ")";
+    if (announceHint) {
+      summary += ". Use Tab or arrow keys to move, Enter to pin, R for region box, Escape to exit.";
+    }
+    announceStatus(summary);
+  }
+
+  function updateRegionPreview(x, y) {
+    if (!regionFirstCorner) {
+      showCornerMarker(x, y);
+      showBoxRect(x - 6, y - 6, 12, 12);
+      return;
+    }
+    var bx = Math.min(regionFirstCorner.x, x);
+    var by = Math.min(regionFirstCorner.y, y);
+    var bw = Math.abs(x - regionFirstCorner.x);
+    var bh = Math.abs(y - regionFirstCorner.y);
+    showCornerMarker(regionFirstCorner.x, regionFirstCorner.y);
+    showBoxRect(bx, by, Math.max(2, bw), Math.max(2, bh));
+  }
+
+  function placeRegionCorner(x, y) {
+    var cx = Math.round(x);
+    var cy = Math.round(y);
+    if (!regionFirstCorner) {
+      var target = document.elementFromPoint ? document.elementFromPoint(cx, cy) : null;
+      if (isAnnotateUiNode(target)) target = null;
+      regionFirstCorner = { x: cx, y: cy, target: target };
+      kbCursor = { x: cx, y: cy };
+      updateRegionPreview(cx, cy);
+      announceStatus("First corner set at " + cx + ", " + cy + ". Click or move with arrow keys and press Enter for the opposite corner.");
+      return;
+    }
+    var first = regionFirstCorner;
+    regionFirstCorner = null;
+    hideCornerMarker();
+    var bx = Math.min(first.x, cx);
+    var by = Math.min(first.y, cy);
+    var bw = Math.max(1, Math.abs(cx - first.x));
+    var bh = Math.max(1, Math.abs(cy - first.y));
+    var midTarget = document.elementFromPoint ? document.elementFromPoint(bx + bw / 2, by + bh / 2) : null;
+    if (isAnnotateUiNode(midTarget)) midTarget = null;
+    var pickTarget = first.target || midTarget;
+    finishAnnotatePick(pickTarget, cx, cy, { x: bx, y: by, w: bw, h: bh });
+  }
+
+  function toggleRegionMode(forceState) {
+    regionMode = typeof forceState === "boolean" ? forceState : !regionMode;
+    regionFirstCorner = null;
+    hideCornerMarker();
+    updateRegionToggleUi();
+    if (regionMode) {
+      var vw = window.innerWidth || 800;
+      var vh = window.innerHeight || 600;
+      if (!kbCursor.x && !kbCursor.y) {
+        kbCursor = { x: Math.round(vw / 2), y: Math.round(vh / 2) };
+      }
+      updateRegionPreview(kbCursor.x, kbCursor.y);
+      announceStatus("Region box mode enabled. Click once or press Enter to place the first corner, then click or press Enter for the opposite corner.");
+    } else {
+      if (kbTargets.length && kbIndex >= 0) {
+        highlightKeyboardTarget(kbIndex, false);
+      } else {
+        hideHoverBox();
+        announceStatus("Element selection mode enabled.");
+      }
+    }
+  }
+
   function hideHoverBox() {
     if (hoverBox) {
       hoverBox.style.display = "none";
@@ -542,9 +862,30 @@ function buildArtifactRuntimeInjectionHtml(config: ArtifactRuntimeInjectConfig):
   function setAnnotateMode(on) {
     annotateActive = Boolean(on);
     document.documentElement.style.cursor = annotateActive ? "crosshair" : "";
+    dragStart = null;
+    regionMode = false;
+    regionFirstCorner = null;
+    hideCornerMarker();
     if (!annotateActive) {
       hideHoverBox();
-      dragStart = null;
+      kbTargets = [];
+      kbIndex = -1;
+      if (annotateToolbar) {
+        annotateToolbar.style.display = "none";
+      }
+      updateRegionToggleUi();
+      return;
+    }
+    var bar = ensureAnnotateToolbar();
+    bar.style.display = "flex";
+    updateRegionToggleUi();
+    ensureStatusRegion();
+    kbTargets = collectAnnotatableTargets();
+    kbIndex = -1;
+    if (kbTargets.length > 0) {
+      highlightKeyboardTarget(0, true);
+    } else {
+      announceStatus("Annotation mode active. Press R for region box mode or Escape to exit.");
     }
   }
 
@@ -553,33 +894,38 @@ function buildArtifactRuntimeInjectionHtml(config: ArtifactRuntimeInjectConfig):
 
   window.addEventListener("pointermove", function (e) {
     if (!annotateActive) return;
-    var box = ensureHoverBox();
+    if (isAnnotateControlNode(e.target)) return;
     if (dragStart) {
       var x = Math.min(dragStart.x, e.clientX);
       var y = Math.min(dragStart.y, e.clientY);
       var w = Math.abs(e.clientX - dragStart.x);
       var h = Math.abs(e.clientY - dragStart.y);
-      box.style.left = x + "px"; box.style.top = y + "px";
-      box.style.width = w + "px"; box.style.height = h + "px";
-      box.style.display = "block";
+      showBoxRect(x, y, w, h);
+      return;
+    }
+    if (regionMode) {
+      kbCursor = { x: Math.round(e.clientX), y: Math.round(e.clientY) };
+      updateRegionPreview(e.clientX, e.clientY);
       return;
     }
     var t = document.elementFromPoint(e.clientX, e.clientY);
-    if (!t || t.getAttribute("data-hi0-annotate-ui")) return;
+    if (!t || isAnnotateUiNode(t)) return;
     var r = t.getBoundingClientRect();
-    box.style.left = r.left + "px"; box.style.top = r.top + "px";
-    box.style.width = r.width + "px"; box.style.height = r.height + "px";
-    box.style.display = "block";
+    showBoxRect(r.left, r.top, r.width, r.height);
+    var idx = kbTargets.indexOf(t);
+    if (idx >= 0) kbIndex = idx;
   }, true);
 
   function finishAnnotatePick(target, x, y, box) {
     hideHoverBox();
+    hideCornerMarker();
     var selector = computeSelector(target);
     var label = target ? (target.getAttribute("aria-label") || target.tagName.toLowerCase()) : "region";
     var quote = target ? String(target.innerText || target.textContent || "").replace(/\\s+/g, " ").trim().slice(0, 220) : "";
     var anchor = box
       ? { selector: selector, x: box.x, y: box.y, w: box.w, h: box.h, label: label, quote: quote }
       : { selector: selector, x: x, y: y, label: label, quote: quote };
+    announceStatus("Pinned annotation on " + (label || selector) + ".");
     setAnnotateMode(false);
     try {
       window.parent.postMessage({ type: "hi0-artifact-anchor-picked", artifactId: CFG.id, version: CFG.version, anchor: anchor }, "*");
@@ -588,6 +934,10 @@ function buildArtifactRuntimeInjectionHtml(config: ArtifactRuntimeInjectConfig):
 
   window.addEventListener("mousedown", function (e) {
     if (!annotateActive || e.button !== 0) return;
+    if (isAnnotateControlNode(e.target)) {
+      e.stopPropagation();
+      return;
+    }
     e.preventDefault();
     e.stopPropagation();
     e.stopImmediatePropagation();
@@ -595,6 +945,9 @@ function buildArtifactRuntimeInjectionHtml(config: ArtifactRuntimeInjectConfig):
 
   var suppressNextClick = false;
   window.addEventListener("click", function (e) {
+    if (isAnnotateControlNode(e.target)) {
+      return;
+    }
     if (suppressNextClick) {
       suppressNextClick = false;
       e.preventDefault();
@@ -607,7 +960,11 @@ function buildArtifactRuntimeInjectionHtml(config: ArtifactRuntimeInjectConfig):
     e.stopPropagation();
     e.stopImmediatePropagation();
     dragStart = null;
-    var target = (e.target && e.target.nodeType === 1 && !e.target.getAttribute("data-hi0-annotate-ui"))
+    if (regionMode) {
+      placeRegionCorner(e.clientX || 0, e.clientY || 0);
+      return;
+    }
+    var target = (e.target && e.target.nodeType === 1 && !isAnnotateUiNode(e.target))
       ? e.target
       : document.elementFromPoint(e.clientX, e.clientY);
     finishAnnotatePick(target, e.clientX || 0, e.clientY || 0, null);
@@ -615,14 +972,24 @@ function buildArtifactRuntimeInjectionHtml(config: ArtifactRuntimeInjectConfig):
 
   window.addEventListener("pointerdown", function (e) {
     if (!annotateActive || e.button !== 0) return;
+    if (isAnnotateControlNode(e.target)) {
+      e.stopPropagation();
+      return;
+    }
     e.preventDefault();
     e.stopPropagation();
     e.stopImmediatePropagation();
-    dragStart = { x: e.clientX, y: e.clientY, target: document.elementFromPoint(e.clientX, e.clientY) };
+    var target = document.elementFromPoint(e.clientX, e.clientY);
+    if (isAnnotateUiNode(target)) target = null;
+    dragStart = { x: e.clientX, y: e.clientY, target: target };
   }, true);
 
   window.addEventListener("pointerup", function (e) {
     if (!annotateActive || !dragStart) return;
+    if (isAnnotateControlNode(e.target)) {
+      dragStart = null;
+      return;
+    }
     e.preventDefault();
     e.stopPropagation();
     e.stopImmediatePropagation();
@@ -632,11 +999,98 @@ function buildArtifactRuntimeInjectionHtml(config: ArtifactRuntimeInjectConfig):
     dragStart = null;
     var dx = Math.abs(e.clientX - start.x);
     var dy = Math.abs(e.clientY - start.y);
+    if (regionMode && dx < 12 && dy < 12) {
+      placeRegionCorner(e.clientX, e.clientY);
+      return;
+    }
     var target = start.target || document.elementFromPoint(e.clientX, e.clientY);
+    if (isAnnotateUiNode(target)) target = null;
     var box = dx >= 12 || dy >= 12
       ? { x: Math.min(start.x, e.clientX), y: Math.min(start.y, e.clientY), w: dx, h: dy }
       : null;
     finishAnnotatePick(target, e.clientX, e.clientY, box);
+  }, true);
+
+  window.addEventListener("keydown", function (e) {
+    if (!annotateActive) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      setAnnotateMode(false);
+      try { window.parent.postMessage({ type: "hi0-artifact-annotate-exited", artifactId: CFG.id }, "*"); } catch (_) {}
+      return;
+    }
+    if ((e.key === "r" || e.key === "R") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      toggleRegionMode();
+      return;
+    }
+    if (regionMode) {
+      var step = e.shiftKey ? 40 : 12;
+      var vw = window.innerWidth || 800;
+      var vh = window.innerHeight || 600;
+      if (e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        if (e.key === "ArrowUp") kbCursor.y = Math.max(0, kbCursor.y - step);
+        else if (e.key === "ArrowDown") kbCursor.y = Math.min(vh, kbCursor.y + step);
+        else if (e.key === "ArrowLeft") kbCursor.x = Math.max(0, kbCursor.x - step);
+        else if (e.key === "ArrowRight") kbCursor.x = Math.min(vw, kbCursor.x + step);
+        updateRegionPreview(kbCursor.x, kbCursor.y);
+        if (regionFirstCorner) {
+          var rw = Math.abs(kbCursor.x - regionFirstCorner.x);
+          var rh = Math.abs(kbCursor.y - regionFirstCorner.y);
+          announceStatus("Second corner " + kbCursor.x + ", " + kbCursor.y + ", region " + rw + " by " + rh + " pixels.");
+        } else {
+          announceStatus("First corner position " + kbCursor.x + ", " + kbCursor.y + ".");
+        }
+        return;
+      }
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        placeRegionCorner(kbCursor.x, kbCursor.y);
+        return;
+      }
+      if (e.key === "Tab") {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        return;
+      }
+      return;
+    }
+    if (e.key === "Tab" || e.key === "ArrowDown" || e.key === "ArrowRight" || e.key === "ArrowUp" || e.key === "ArrowLeft") {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      var delta = (e.key === "ArrowUp" || e.key === "ArrowLeft" || (e.key === "Tab" && e.shiftKey)) ? -1 : 1;
+      if (kbIndex < 0) {
+        highlightKeyboardTarget(delta > 0 ? 0 : -1, false);
+      } else {
+        highlightKeyboardTarget(kbIndex + delta, false);
+      }
+      return;
+    }
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      if (!kbTargets.length) {
+        kbTargets = collectAnnotatableTargets();
+      }
+      var picked = (kbIndex >= 0 && kbIndex < kbTargets.length) ? kbTargets[kbIndex] : kbTargets[0];
+      if (picked) {
+        var pr = picked.getBoundingClientRect();
+        finishAnnotatePick(picked, Math.round(pr.left + pr.width / 2), Math.round(pr.top + pr.height / 2), null);
+      }
+      return;
+    }
   }, true);
 
   window.addEventListener("keydown", function (e) {
