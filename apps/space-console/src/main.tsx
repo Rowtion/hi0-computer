@@ -18,9 +18,9 @@ const StandaloneArtifactViewer = lazy(() =>
   })),
 );
 
-const AgentCursorLab = lazy(() =>
-  import('./components/AgentCursorLab').then((m) => ({
-    default: m.AgentCursorLab,
+const Hi0CraftLab = lazy(() =>
+  import('./components/Hi0CraftLab').then((m) => ({
+    default: m.Hi0CraftLab,
   })),
 );
 
@@ -34,10 +34,11 @@ function getStandaloneArtifactIdFromLocation(): string | null {
   }
 }
 
-function isAgentCursorLabLocation(): boolean {
+function isCraftLabLocation(): boolean {
   if (typeof window === 'undefined') return false;
   try {
-    return new URLSearchParams(window.location.search).get('lab')?.trim() === 'cursor';
+    const raw = new URLSearchParams(window.location.search).get('lab')?.trim().toLowerCase();
+    return raw === 'cursor' || raw === 'capsule' || raw === 'ui';
   } catch {
     return false;
   }
@@ -81,7 +82,7 @@ const loadMotionFeatures = () =>
   import('./lib/motion-features').then((mod) => mod.default);
 
 const standaloneArtifactId = getStandaloneArtifactIdFromLocation();
-const showAgentCursorLab = !standaloneArtifactId && isAgentCursorLabLocation();
+const showCraftLab = !standaloneArtifactId && isCraftLabLocation();
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
@@ -95,9 +96,9 @@ createRoot(document.getElementById('root')!).render(
                   <Suspense fallback={null}>
                     <StandaloneArtifactViewer artifactId={standaloneArtifactId} />
                   </Suspense>
-                ) : showAgentCursorLab ? (
+                ) : showCraftLab ? (
                   <Suspense fallback={null}>
-                    <AgentCursorLab />
+                    <Hi0CraftLab />
                   </Suspense>
                 ) : (
                   <App />
