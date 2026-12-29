@@ -411,6 +411,46 @@ test('share-worker publishes, serves dual-surface HTML/Markdown, renames, enforc
   );
   assert.equal(goneRes.status, 410);
   assert.equal(goneRes.headers.get('content-security-policy'), "default-src 'none'; sandbox");
+
+  // 9. P0 XSS Guard: titles/descriptions containing "$'" or "$`" must never expand via String.prototype.replace
+  const dollarSlug = 'dollar-safety';
+  const dollarHtml = '<!doctype html><html><head><title>Safe</title></head><body><div id="marker">AFTER_HEAD</div></body></html>';
+  const pubDollarRes = await worker.fetch(
+    new Request('https://hi0.app/api/v1/shares', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-hi0-owner-key': ownerA,
+      },
+      body: JSON.stringify({
+        artifactId: 'art_dollar_001',
+        slug: dollarSlug,
+        title: "Price $' & $` Demo",
+        description: "Desc $' safe",
+        files: [{ path: 'index.html', data: dollarHtml }],
+      }),
+    }),
+    env,
+    ctx,
+  );
+  assert.equal(pubDollarRes.status, 200);
+  await flush();
+
+  const dollarGetRes = await worker.fetch(
+    new Request(`https://${dollarSlug}.hi0.app/`, {
+      headers: { accept: 'text/html' },
+    }),
+    env,
+    ctx,
+  );
+  assert.equal(dollarGetRes.status, 200);
+  const dollarBody = await dollarGetRes.text();
+  assert.ok(dollarBody.includes('content="Price $&#39; &amp; $` Demo"'));
+  assert.equal(
+    (dollarBody.match(/AFTER_HEAD/g) ?? []).length,
+    1,
+    'Replacement must not expand $\' into duplicate document tail inside <meta>',
+  );
 });
 
 test('share-worker derives MIME types strictly from allowlist, enforces CSP, and isolates path-routed shares', async () => {

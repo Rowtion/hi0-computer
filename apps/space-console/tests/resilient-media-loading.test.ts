@@ -119,13 +119,13 @@ test('ModalSuspenseFallback enforces 150ms reveal delay and renders accessible r
   assert.match(inlineHtml, /role="status"/);
   assert.match(inlineHtml, /hi0-suspense-fallback--inline/);
 
-  // Verify App.tsx, WlandStage.tsx, Hi0BrowserWindow.tsx, and NativeAppManager.tsx use ModalSuspenseFallback instead of fallback={null},
-  // while SettingsModal is statically imported for 0ms instant open (zero loading pill).
+  // Verify App.tsx, WlandStage.tsx, Hi0BrowserWindow.tsx, and NativeAppManager.tsx use ModalSuspenseFallback
+  // instead of fallback={null}, with SettingsModal lazy-loaded alongside settings i18n so initial boot stays lean.
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
   assert.match(appSrc, /<Suspense fallback=\{<ModalSuspenseFallback \/>\}>[\s\S]*?<SpaceQuickLookOverlay/);
-  assert.match(appSrc, /import\s*\{\s*SettingsModal\s*\}\s*from\s*'\.\/settings\/SettingsModal'/);
-  assert.doesNotMatch(appSrc, /<Suspense fallback=\{<ModalSuspenseFallback \/>\}>\s*<SettingsModal/);
-  assert.match(appSrc, /void loadI18nNamespace\('settings'\)/);
+  assert.match(appSrc, /const SettingsModal = lazyWithReload\(/);
+  assert.match(appSrc, /<Suspense fallback=\{<ModalSuspenseFallback \/>\}>\s*<SettingsModal/);
+  assert.match(appSrc, /loadI18nNamespace\('settings'\)/);
   assert.match(appSrc, /<Suspense fallback=\{<ModalSuspenseFallback \/>\}>[\s\S]*?<Hi0Onboarding/);
   assert.doesNotMatch(appSrc, /<Suspense fallback=\{null\}>/);
 

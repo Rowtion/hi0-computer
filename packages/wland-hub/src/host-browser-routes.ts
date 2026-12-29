@@ -47,8 +47,8 @@ import type {
 } from './vm-driver.js';
 
 const MAX_WS_INCOMING_BYTES = 64 * 1024;
-const MAX_WS_BACKPRESSURE_BYTES = 512 * 1024;
-const MAX_WS_BUFFERED_BYTES = 4 * 1024 * 1024;
+const MAX_WS_BACKPRESSURE_BYTES = 2 * 1024 * 1024;
+const MAX_WS_BUFFERED_BYTES = 6 * 1024 * 1024;
 const MAX_CLIENT_FRAMES_IN_FLIGHT = 2;
 const MAX_CLIENT_INPUT_IN_FLIGHT = 4;
 const CLIENT_RESIZE_DEBOUNCE_MS = 50;
@@ -147,6 +147,7 @@ export interface HostBrowserLike {
     capturedAt?: number;
     targetId?: string;
     seq?: number;
+    hash?: string;
   } | null;
   onScreencastFrame?(
     listener: (info: { targetId: string; seq: number }) => void,
@@ -224,6 +225,7 @@ export interface HostBrowserRuntimeBridge {
     capturedAt?: number;
     targetId?: string;
     seq?: number;
+    hash?: string;
   } | null;
   onScreencastFrame?(
     listener: (info: { targetId: string; seq: number }) => void,

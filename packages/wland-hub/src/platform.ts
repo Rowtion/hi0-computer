@@ -2,7 +2,7 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { realpath as realpathAsync } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { delimiter, dirname, join, resolve, win32 } from 'node:path';
+import { dirname, join, resolve, win32 } from 'node:path';
 import { promisify } from 'node:util';
 import { spawnDetachedSafely } from './emitter-lifecycle.js';
 
@@ -80,7 +80,8 @@ export function buildHostToolEnv(
     return { ...baseEnv };
   }
   const currentPath = baseEnv.PATH ?? '';
-  const pathEntries = currentPath.split(delimiter).filter(Boolean);
+  const pathSep = ':';
+  const pathEntries = currentPath.split(pathSep).filter(Boolean);
   const missingDirs = ['/opt/homebrew/bin', '/usr/local/bin'].filter(
     (dir) => !pathEntries.includes(dir),
   );
@@ -88,8 +89,8 @@ export function buildHostToolEnv(
     missingDirs.length === 0
       ? currentPath
       : currentPath
-        ? `${missingDirs.join(delimiter)}${delimiter}${currentPath}`
-        : missingDirs.join(delimiter);
+        ? `${missingDirs.join(pathSep)}${pathSep}${currentPath}`
+        : missingDirs.join(pathSep);
   return {
     ...baseEnv,
     PATH: nextPath,

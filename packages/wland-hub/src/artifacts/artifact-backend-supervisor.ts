@@ -220,6 +220,13 @@ export class ArtifactBackendSupervisor {
     config: ArtifactBackendCapabilityConfig,
     backendPathWithQuery: string,
   ): Promise<void> {
+    // Pause incoming request stream immediately so POST/PUT bodies are never lost
+    // while waiting for cold-start container exec or tunnel establishment.
+    const needsBody = req.method !== 'GET' && req.method !== 'HEAD';
+    if (needsBody && !req.readableEnded) {
+      req.pause();
+    }
+
     let backend: RunningArtifactBackend;
     try {
       backend = await this.ensureStarted(artifactId, version, config);
@@ -297,6 +304,7 @@ export class ArtifactBackendSupervisor {
           method: req.method ?? 'GET',
           path: backendPathWithQuery.startsWith('/') ? backendPathWithQuery : `/${backendPathWithQuery}`,
           headers: fwdHeaders,
+          timeout: 60_000,
           createConnection: () => upstream,
         },
         (proxyRes) => {
@@ -342,6 +350,10 @@ export class ArtifactBackendSupervisor {
         done();
       });
 
+      proxyReq.on('timeout', () => {
+        proxyReq.destroy(new Error('Artifact backend request timed out after 60s'));
+      });
+
       res.on('close', () => {
         if (!res.writableEnded) {
           proxyReq.destroy();
@@ -350,9 +362,10 @@ export class ArtifactBackendSupervisor {
         done();
       });
 
-      if (req.method === 'GET' || req.method === 'HEAD' || req.readableEnded) {
+      if (!needsBody || req.readableEnded) {
         proxyReq.end();
       } else {
+        req.resume();
         req.pipe(proxyReq);
       }
     });

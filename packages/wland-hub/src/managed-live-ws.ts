@@ -408,12 +408,20 @@ export function createManagedLiveWebSocketController(
         .startsWith('zh')
         ? 'zh-Hans'
         : 'en';
+      const existingMain = deps.host
+        .listSessions?.(50)
+        .sessions.find((s) => s.sessionKind === 'main');
       const mainSessionId =
-        typeof deps.host.getOrCreateMainSession === 'function'
+        existingMain?.id ||
+        (typeof deps.host.getOrCreateMainSession === 'function'
           ? deps.host.getOrCreateMainSession().id
-          : '';
+          : '');
       const rawSessionId = options?.sessionId?.trim() || '';
-      const requestedSession = rawSessionId ? deps.host.getSession(rawSessionId) : null;
+      const requestedSession = rawSessionId
+        ? deps.host.getSessionSummary
+          ? deps.host.getSessionSummary(rawSessionId)
+          : deps.host.getSession(rawSessionId)
+        : null;
       const targetSessionId = bootstrapMode
         ? 'bootstrap'
         : requestedSession?.sessionKind === 'task' && requestedSession.parentSessionId

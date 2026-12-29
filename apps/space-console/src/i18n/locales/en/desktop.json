@@ -794,6 +794,8 @@
   "workspaceStrip.needsInputFallback": "Waiting for your confirmation to continue",
   "workspaceStrip.newSpaceAria": "Start a new task space",
   "workspaceStrip.newSpaceLabel": "New Task",
+  "workspaceStrip.deliveredLabel": "Delivered",
+  "workspaceStrip.completedLabel": "Done",
   "taskStage.phaseStarting": "Starting task…",
   "taskStage.phaseDesigning": "Designing and writing code…",
   "taskStage.phasePublishingArtifact": "Publishing interactive artifact to stage…",
