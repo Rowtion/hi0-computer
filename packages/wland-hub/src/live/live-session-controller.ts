@@ -414,6 +414,7 @@ export async function runLiveClientSession(
   }
 
   let cleanedUp = false;
+  let bootstrapCompleted = !bootstrapParam;
   let muteAudioOutput = false;
   let muteNextReplyAudio = false;
   let upstreamReadyLogged = false;
@@ -3847,7 +3848,14 @@ export async function runLiveClientSession(
         })
         .catch(() => undefined);
     } else if (msgType === 'bootstrap.complete') {
+      if (bootstrapCompleted) return;
+      bootstrapCompleted = true;
       bootstrapOrchestrator.complete();
+      try {
+        ensurePersistedLiveSession();
+      } catch {
+        // Non-fatal
+      }
       if (typeof parsed.userTranscript === 'string') {
         const cleanUserTranscript = sanitizeLiveTranscriptText(
           redactSecretText(parsed.userTranscript),
@@ -3855,7 +3863,6 @@ export async function runLiveClientSession(
         );
         if (cleanUserTranscript && shouldPersistUserTranscript(cleanUserTranscript)) {
           try {
-            ensurePersistedLiveSession();
             deps.host.appendLiveMessage?.(resolveVoiceTranscriptSessionId(), {
               role: 'user',
               text: cleanUserTranscript,
@@ -3867,6 +3874,7 @@ export async function runLiveClientSession(
           }
         }
       }
+      void transport.exitBootstrapMode();
       void visionStreamer.pushImmediateFrame();
     } else if (msgType === 'bootstrap.stage_cue') {
       bootstrapOrchestrator.handleStageCue(
