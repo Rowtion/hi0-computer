@@ -1,7 +1,7 @@
 import { createReadStream, statSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { extname } from 'node:path';
 import { pipeline } from 'node:stream';
+import { lookupArtifactMime } from '@hi0/protocol/artifact-mime';
 import { ArtifactAssetError, isValidAssetId, type ArtifactAssetManager } from './artifact-assets.js';
 import type { ArtifactBackendSupervisor } from './artifact-backend-supervisor.js';
 import { ArtifactDbError, type ArtifactDbBatchOp, type ArtifactDbManager, type ArtifactDbQuery, type ArtifactDbTxReadCheck } from './artifact-db.js';
@@ -57,96 +57,6 @@ const MAX_API_JSON_BODY = 2 * 1024 * 1024;
 const MAX_UPLOAD_BODY = 22 * 1024 * 1024;
 const MAX_SAMPLE_CALLS_PER_MINUTE = 30;
 const MAX_PUBLISH_CALLS_PER_MINUTE = 30;
-
-function lookupStaticMime(filePath: string): string {
-  switch (extname(filePath).toLowerCase()) {
-    case '.html':
-    case '.htm':
-      return 'text/html; charset=utf-8';
-    case '.css':
-      return 'text/css; charset=utf-8';
-    case '.js':
-    case '.mjs':
-    case '.jsx':
-    case '.ts':
-    case '.tsx':
-      return 'text/javascript; charset=utf-8';
-    case '.json':
-    case '.map':
-      return 'application/json; charset=utf-8';
-    case '.wgsl':
-    case '.glsl':
-    case '.vert':
-    case '.frag':
-    case '.vs':
-    case '.fs':
-    case '.obj':
-    case '.mtl':
-    case '.txt':
-      return 'text/plain; charset=utf-8';
-    case '.md':
-      return 'text/markdown; charset=utf-8';
-    case '.csv':
-      return 'text/csv; charset=utf-8';
-    case '.xml':
-      return 'application/xml; charset=utf-8';
-    case '.glb':
-      return 'model/gltf-binary';
-    case '.gltf':
-      return 'model/gltf+json; charset=utf-8';
-    case '.svg':
-      return 'image/svg+xml';
-    case '.png':
-      return 'image/png';
-    case '.jpg':
-    case '.jpeg':
-      return 'image/jpeg';
-    case '.webp':
-      return 'image/webp';
-    case '.avif':
-      return 'image/avif';
-    case '.gif':
-      return 'image/gif';
-    case '.ico':
-      return 'image/x-icon';
-    case '.woff':
-      return 'font/woff';
-    case '.woff2':
-      return 'font/woff2';
-    case '.ttf':
-      return 'font/ttf';
-    case '.otf':
-      return 'font/otf';
-    case '.wasm':
-      return 'application/wasm';
-    case '.pdf':
-      return 'application/pdf';
-    case '.mp4':
-      return 'video/mp4';
-    case '.webm':
-      return 'video/webm';
-    case '.mp3':
-      return 'audio/mpeg';
-    case '.wav':
-      return 'audio/wav';
-    case '.ogg':
-    case '.oga':
-    case '.opus':
-      return 'audio/ogg';
-    case '.m4a':
-    case '.aac':
-      return 'audio/mp4';
-    case '.flac':
-      return 'audio/flac';
-    case '.bin':
-    case '.hdr':
-    case '.exr':
-    case '.ktx2':
-    case '.dds':
-    default:
-      return 'application/octet-stream';
-  }
-}
 
 function sendJsonResponse(
   res: ServerResponse,
@@ -475,7 +385,7 @@ export class ArtifactHttpController {
       lowerRel.endsWith('.htm');
 
     let payloadBuf = read.data;
-    let contentType = lookupStaticMime(relPath);
+    let contentType = lookupArtifactMime(relPath);
 
     if (isHtml) {
       let htmlOut = read.data.toString('utf8');

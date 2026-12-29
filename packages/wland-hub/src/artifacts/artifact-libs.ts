@@ -1,7 +1,8 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { dirname, extname, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
+import { lookupArtifactMime } from '@hi0/protocol/artifact-mime';
 
 export const HI0_ARTIFACT_LIBS_PREFIX = '/__hi0_libs/';
 export const COMPAT_ARTIFACT_LIBS_PREFIX = '/a/_libs/';
@@ -577,26 +578,6 @@ function cleanArtifactLibName(rawName: string): string | null {
   return name;
 }
 
-function libContentType(name: string): string {
-  switch (extname(name).toLowerCase()) {
-    case '.js':
-    case '.mjs':
-      return 'text/javascript; charset=utf-8';
-    case '.css':
-      return 'text/css; charset=utf-8';
-    case '.json':
-      return 'application/json; charset=utf-8';
-    case '.woff2':
-      return 'font/woff2';
-    case '.woff':
-      return 'font/woff';
-    case '.svg':
-      return 'image/svg+xml';
-    default:
-      return 'application/octet-stream';
-  }
-}
-
 export function getArtifactImportMapJson(prefix = HI0_ARTIFACT_LIBS_PREFIX): string {
   const p = prefix.endsWith('/') ? prefix : `${prefix}/`;
   const imports: Record<string, string> = {
@@ -752,7 +733,7 @@ export function listArtifactLibs(prefix = HI0_ARTIFACT_LIBS_PREFIX): ArtifactLib
     entries.push({
       name: canonical,
       url: `${p}${canonical}`,
-      contentType: libContentType(canonical),
+      contentType: lookupArtifactMime(canonical),
       size,
       ...(meta ? { version: meta.version, global: meta.global, description: meta.description } : {}),
     });
@@ -802,7 +783,7 @@ export function readArtifactLib(
   return {
     ok: true,
     data: raw,
-    contentType: libContentType(clean),
+    contentType: lookupArtifactMime(clean),
     cacheable: true,
   };
 }
