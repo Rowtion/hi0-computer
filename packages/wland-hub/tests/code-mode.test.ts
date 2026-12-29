@@ -4615,14 +4615,18 @@ endpoint = os.environ["HI0_RPC_SOCK"]
 if endpoint.startswith("tcp://"):
     host, port = endpoint[len("tcp://"):].rsplit(":", 1)
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    except OSError:
+        pass
     sock.connect((host, int(port)))
 else:
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    except OSError:
+        pass
     sock.connect(endpoint)
-try:
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-except OSError:
-    pass
 
 for idx in range(${stallSentCount}):
     frame = json.dumps({
@@ -4642,7 +4646,7 @@ time.sleep(15)
         return {
           id: req.id,
           ok: true,
-          data: { blob: 'x'.repeat(256 * 1024), idx: req.params.idx },
+          data: { blob: 'x'.repeat(1024 * 1024), idx: req.params.idx },
         };
       },
     });
@@ -4726,8 +4730,8 @@ test('CodeModeDispatcher delivers RPC replies to healthy concurrent runs while e
     await dispatcher.warmup();
     assert.equal(dispatcher.stats().spawns, 1);
 
-    // 1. Write-stall deadline eviction: 6 x 256 KiB = 1.5 MiB fills the socket buffer (< 8 MiB queue cap)
-    // and stalls without reading until _RPC_WRITE_STALL_TIMEOUT_SEC (5.0s) evicts only this connection.
+    // 1. Write-stall deadline eviction: 6 x 1 MiB = 6 MiB fills both AF_UNIX and Windows TCP loopback buffers
+    // (< 8 MiB queue cap, <= MAX_CONCURRENT_RPCS=8) and stalls without reading until _RPC_WRITE_STALL_TIMEOUT_SEC (5.0s) evicts only this connection.
     const stallSentCount = 6;
     let stallRepliesSent = 0;
     const stalledRunPromise = dispatcher.execute({
@@ -4744,14 +4748,18 @@ endpoint = os.environ["HI0_RPC_SOCK"]
 if endpoint.startswith("tcp://"):
     host, port = endpoint[len("tcp://"):].rsplit(":", 1)
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    except OSError:
+        pass
     sock.connect((host, int(port)))
 else:
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    except OSError:
+        pass
     sock.connect(endpoint)
-try:
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-except OSError:
-    pass
 
 for idx in range(${stallSentCount}):
     frame = json.dumps({
@@ -4785,7 +4793,7 @@ hi0.result({"evicted": evicted, "elapsedSec": elapsed})
         return {
           id: req.id,
           ok: true,
-          data: { blob: 's'.repeat(256 * 1024), idx: req.params.idx },
+          data: { blob: 's'.repeat(1024 * 1024), idx: req.params.idx },
         };
       },
     });
@@ -4852,9 +4860,9 @@ return { ok: a.tag === 'js' && b.tag === 'js', count: 2 };
     assert.deepEqual(teardownReasons, []);
     assert.equal(dispatcher.stats().spawns, 1);
 
-    // 2. Outbound queue-limit breach eviction: 10 x 1 MiB = 10 MiB > 8 MiB _MAX_RPC_OUTBUF_BYTES
-    // should evict the stalled connection immediately (well before the 5.0s write-stall timeout).
-    const burstCount = 10;
+    // 2. Outbound queue-limit breach eviction: 6 x 2.5 MiB = 15 MiB (<= MAX_CONCURRENT_RPCS=8)
+    // exceeds _MAX_RPC_OUTBUF_BYTES (8 MiB) even after kernel TCP loopback buffering, evicting immediately.
+    const burstCount = 6;
     const burstRes = await dispatcher.execute({
       language: 'python',
       cwd: tmp,
@@ -4869,14 +4877,18 @@ endpoint = os.environ["HI0_RPC_SOCK"]
 if endpoint.startswith("tcp://"):
     host, port = endpoint[len("tcp://"):].rsplit(":", 1)
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    except OSError:
+        pass
     sock.connect((host, int(port)))
 else:
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    except OSError:
+        pass
     sock.connect(endpoint)
-try:
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-except OSError:
-    pass
 
 for idx in range(${burstCount}):
     frame = json.dumps({
@@ -4910,7 +4922,7 @@ hi0.result({"evicted": evicted, "elapsedSec": elapsed})
       onRpcCall: async (req) => ({
         id: req.id,
         ok: true,
-        data: { blob: 'q'.repeat(1024 * 1024), idx: req.params.idx },
+        data: { blob: 'q'.repeat(Math.floor(2.5 * 1024 * 1024)), idx: req.params.idx },
       }),
     });
     assert.equal(burstRes.ok, true, burstRes.stderrTail);
