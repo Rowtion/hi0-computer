@@ -6577,6 +6577,7 @@ class GuestLauncherAppIconTests(unittest.TestCase):
             proxy_srv.server_close()
             backend_srv.shutdown()
             backend_srv.server_close()
+
     def test_dev_ports_endpoint_coalesces_concurrent_requests_on_threading_server(
         self,
     ) -> None:
