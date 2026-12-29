@@ -65,6 +65,7 @@ import {
 } from '../onboarding/bootstrap-start';
 import type { OnboardingSetupStep, ThemePreference } from '../onboarding/Hi0Onboarding';
 import { lazyWithReload } from '../lib/lazy-with-reload';
+import { AgentCursorSettingsSection } from './AgentCursorSettingsSection';
 import { AgentModelsSettingsSection } from './AgentModelsSettingsSection';
 import { DataBackupSettingsSection } from './DataBackupSettingsSection';
 import { buildPrefilledIssueUrl, HI0_DOCS_URL } from './diagnostics-helpers';
@@ -1798,6 +1799,8 @@ export function SettingsModal({
                         onUploadWallpaper={onUploadWallpaper}
                         onRemoveCustomWallpaper={onRemoveCustomWallpaper}
                       />
+
+                      <AgentCursorSettingsSection />
                     </>
                   ) : null}
 

@@ -32,6 +32,7 @@ def _default_max_response_body_bytes() -> int:
 
 
 MAX_JSON_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB request body cap
+MAX_CLIPBOARD_IMAGE_BYTES = 16 * 1024 * 1024  # 16 MiB image/png clipboard cap
 MAX_RESPONSE_BODY_BYTES = _default_max_response_body_bytes()
 CLIENT_SOCKET_TIMEOUT_SEC = 15.0
 UNIX_POOL_MAX_SIZE = 16
@@ -606,16 +607,48 @@ class LiteHTTPRequestHandler(socketserver.StreamRequestHandler):
         except ValueError:
             return True
 
-    def _send_json(self, status: int, body: dict) -> None:
+    def _send_json(
+        self,
+        status: int,
+        body: dict,
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         raw = json.dumps(body).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         if self.close_connection:
             self.send_header("Connection", "close")
         try:
             self.end_headers()
             self.wfile.write(raw)
+        except OSError:
+            self.close_connection = True
+
+    def _send_bytes(
+        self,
+        status: int,
+        content_type: str,
+        data: bytes,
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        try:
+            self.end_headers()
+            if self.command != "HEAD" and data:
+                self.wfile.write(data)
         except OSError:
             self.close_connection = True
 

@@ -12,9 +12,10 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { Button, Tooltip } from '../ui';
+import { Button, ChromeButton, Tooltip } from '../ui';
 import type { QuickLookOriginRect } from '../components/quick-look-helpers';
 import { ManagedSessionDetailView } from '../managed-agent/ManagedSessionDetailView';
+import type { ManagedHistorySearchItem } from '../managed-agent/types';
 import { useManagedAgent } from '../managed-agent/useManagedAgent';
 import { ManagedQueueScheduleView } from './ManagedQueueScheduleView';
 import { OutputsGalleryView } from './OutputsGalleryView';
@@ -62,6 +63,7 @@ import {
   formatByteSize,
   formatClockTime,
   selectRegisteredActivityAgents,
+  splitSnippetHighlights,
 } from './activity-helpers';
 
 export interface Hi0ActivityAppProps {
@@ -238,6 +240,9 @@ export function Hi0ActivityApp({
   const [galleryViewActive, setGalleryViewActive] = useState(() => Boolean(initialGalleryView));
   const [queueViewActive, setQueueViewActive] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [messageMatches, setMessageMatches] = useState<ManagedHistorySearchItem[]>([]);
+  const [searchingMessages, setSearchingMessages] = useState(false);
+  const [highlightMessageId, setHighlightMessageId] = useState<string | null>(null);
   const [taskFilter, setTaskFilter] = useState<'tasks' | 'all'>('tasks');
   const [manualCollapsed, setManualCollapsed] = useState<boolean | null>(null);
   const [autoNarrow, setAutoNarrow] = useState(false);
@@ -262,17 +267,18 @@ export function Hi0ActivityApp({
 
   useEffect(() => {
     const next = Boolean(initialGalleryView);
+    if (next === prevInitialGalleryViewRef.current) return;
+    prevInitialGalleryViewRef.current = next;
     if (next) {
       autoSelectedOnceRef.current = true;
       setGalleryViewActive(true);
       setQueueViewActive(false);
-    } else if (prevInitialGalleryViewRef.current) {
+    } else {
       if (!managedViewId && !selectedUserId) {
         autoSelectedOnceRef.current = false;
       }
       setGalleryViewActive(false);
     }
-    prevInitialGalleryViewRef.current = next;
   }, [initialGalleryView, managedViewId, selectedUserId]);
 
   useEffect(() => {
@@ -380,8 +386,46 @@ export function Hi0ActivityApp({
     [enrichedSessions],
   );
 
+  const trimmedSearchQuery = searchQuery.trim();
+
+  useEffect(() => {
+    if (!trimmedSearchQuery) {
+      setMessageMatches([]);
+      setSearchingMessages(false);
+      return;
+    }
+    const controller = new AbortController();
+    setSearchingMessages(true);
+    const timer = window.setTimeout(() => {
+      void managed
+        .searchHistory(trimmedSearchQuery, { limit: 12, signal: controller.signal })
+        .then((items) => {
+          if (controller.signal.aborted) return;
+          setMessageMatches(items);
+          setSearchingMessages(false);
+        })
+        .catch(() => {
+          if (controller.signal.aborted) return;
+          setMessageMatches([]);
+          setSearchingMessages(false);
+        });
+    }, 200);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [trimmedSearchQuery, managed.searchHistory]);
+
+  const handleSelectMessageMatch = (item: ManagedHistorySearchItem) => {
+    setGalleryViewActive(false);
+    setQueueViewActive(false);
+    setManagedViewId(item.sessionId);
+    setHighlightMessageId(item.messageId);
+    void managed.selectSession(item.sessionId);
+  };
+
   const filteredSessions = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = trimmedSearchQuery.toLowerCase();
     const base =
       taskFilter === 'tasks' && substantiveCount > 0
         ? enrichedSessions.filter((item) => item.substantive)
@@ -1083,77 +1127,157 @@ export function Hi0ActivityApp({
 
             <div className="hi0-act-rail__divider" aria-hidden="true" />
 
+            {/* Full-text FTS5 Message Matches (when searching) */}
+            {!railCollapsed && trimmedSearchQuery && (searchingMessages || messageMatches.length > 0) ? (
+              <div className="hi0-act-rail__bucket hi0-act-rail__matches">
+                <div className="hi0-act-rail__bucket-head">
+                  <span className="hi0-act-rail__bucket-label">
+                    {t('activity.historyPanel.messageMatches')}
+                  </span>
+                  {messageMatches.length > 0 ? (
+                    <span className="hi0-act-rail__bucket-count tabular-nums">
+                      {messageMatches.length}
+                    </span>
+                  ) : null}
+                </div>
+                {searchingMessages && messageMatches.length === 0 ? (
+                  <div className="hi0-act-rail__searching">
+                    {t('activity.historyPanel.searchingMessages')}
+                  </div>
+                ) : (
+                  messageMatches.map((item) => {
+                    const isMatchActive =
+                      !galleryViewActive &&
+                      !queueViewActive &&
+                      managedViewId === item.sessionId &&
+                      highlightMessageId === item.messageId;
+                    const roleLabel =
+                      item.role === 'user'
+                        ? t('activity.managed.roleUser')
+                        : item.role === 'system'
+                          ? t('activity.managed.roleSystem')
+                          : t('activity.managed.roleAssistant');
+                    const matchTime = formatClockTime(item.createdAt, false);
+                    const segments = splitSnippetHighlights(item.snippet, trimmedSearchQuery);
+                    return (
+                      <ChromeButton
+                        key={`match-${item.sessionId}-${item.messageId}-${item.seq}`}
+                        type="button"
+                        className="hi0-act-match-row"
+                        data-active={isMatchActive ? 'true' : 'false'}
+                        data-session-id={item.sessionId}
+                        data-message-id={item.messageId}
+                        onClick={() => handleSelectMessageMatch(item)}
+                      >
+                        <span className="hi0-act-match-row__title">{item.sessionTitle}</span>
+                        <span className="hi0-act-match-row__meta">
+                          {matchTime ? `${roleLabel} · ${matchTime}` : roleLabel}
+                        </span>
+                        <span className="hi0-act-match-row__snippet">
+                          {segments.map((seg, idx) =>
+                            seg.match ? (
+                              <mark key={idx} className="hi0-act-match-row__mark">
+                                {seg.text}
+                              </mark>
+                            ) : (
+                              <span key={idx}>{seg.text}</span>
+                            ),
+                          )}
+                        </span>
+                      </ChromeButton>
+                    );
+                  })
+                )}
+                {groupedSessions.length > 0 ? (
+                  <div className="hi0-act-rail__divider" aria-hidden="true" />
+                ) : null}
+              </div>
+            ) : null}
+
             {/* Grouped Historical Tasks (Built-in Agent Sessions) */}
             {groupedSessions.length > 0 ? (
-              groupedSessions.map((group) => (
-                <div key={group.id} className="hi0-act-rail__bucket">
-                  {!railCollapsed ? (
-                    <div className="hi0-act-rail__bucket-label">{group.label}</div>
-                  ) : null}
-                  {group.items.map(({ sess, displayTitle, linkedOutputs }) => {
-                    const isLive =
-                      sess.status === 'running' ||
-                      sess.status === 'waiting_question' ||
-                      sess.status === 'waiting_human';
-                    const isActive = !galleryViewActive && !queueViewActive && managedViewId === sess.id;
-                    const clock = formatClockTime(sess.updatedAt || sess.createdAt, false);
-                    const statusKey = isLive
-                      ? 'running'
-                      : sess.status === 'error'
-                        ? 'error'
-                        : linkedOutputs.length > 0
-                          ? 'delivered'
-                          : 'idle';
+              <>
+                {!railCollapsed && trimmedSearchQuery ? (
+                  <div className="hi0-act-rail__bucket-head">
+                    <span className="hi0-act-rail__bucket-label">
+                      {t('activity.historyPanel.matchingTasks')}
+                    </span>
+                    <span className="hi0-act-rail__bucket-count tabular-nums">
+                      {filteredSessions.length}
+                    </span>
+                  </div>
+                ) : null}
+                {groupedSessions.map((group) => (
+                  <div key={group.id} className="hi0-act-rail__bucket">
+                    {!railCollapsed && !trimmedSearchQuery ? (
+                      <div className="hi0-act-rail__bucket-label">{group.label}</div>
+                    ) : null}
+                    {group.items.map(({ sess, displayTitle, linkedOutputs }) => {
+                      const isLive =
+                        sess.status === 'running' ||
+                        sess.status === 'waiting_question' ||
+                        sess.status === 'waiting_human';
+                      const isActive = !galleryViewActive && !queueViewActive && managedViewId === sess.id;
+                      const clock = formatClockTime(sess.updatedAt || sess.createdAt, false);
+                      const statusKey = isLive
+                        ? 'running'
+                        : sess.status === 'error'
+                          ? 'error'
+                          : linkedOutputs.length > 0
+                            ? 'delivered'
+                            : 'idle';
 
-                    return (
-                      <button
-                        key={`task-${sess.id}`}
-                        type="button"
-                        className="hi0-act-task-row"
-                        data-active={isActive ? 'true' : 'false'}
-                        title={railCollapsed ? displayTitle : undefined}
-                        aria-current={isActive ? 'page' : undefined}
-                        onClick={() => {
-                          setGalleryViewActive(false);
-                          setQueueViewActive(false);
-                          setManagedViewId(sess.id);
-                          void managed.selectSession(sess.id);
-                        }}
-                      >
-                        {isActive ? (
-                          <m.span
-                            layoutId="hi0-act-rail-active-pill"
-                            className="hi0-act-rail__pill"
-                            transition={reducedMotion ? { duration: 0 } : PILL_SPRING}
-                            aria-hidden="true"
-                          />
-                        ) : null}
+                      return (
+                        <button
+                          key={`task-${sess.id}`}
+                          type="button"
+                          className="hi0-act-task-row"
+                          data-active={isActive ? 'true' : 'false'}
+                          title={railCollapsed ? displayTitle : undefined}
+                          aria-current={isActive ? 'page' : undefined}
+                          onClick={() => {
+                            setGalleryViewActive(false);
+                            setQueueViewActive(false);
+                            setHighlightMessageId(null);
+                            setManagedViewId(sess.id);
+                            void managed.selectSession(sess.id);
+                          }}
+                        >
+                          {isActive ? (
+                            <m.span
+                              layoutId="hi0-act-rail-active-pill"
+                              className="hi0-act-rail__pill"
+                              transition={reducedMotion ? { duration: 0 } : PILL_SPRING}
+                              aria-hidden="true"
+                            />
+                          ) : null}
 
-                        <span className="hi0-act-task-row__dot-wrap" aria-hidden="true">
-                          <span className="hi0-act-task-row__dot" data-status={statusKey} />
-                        </span>
-
-                        {!railCollapsed ? (
-                          <span className="hi0-act-task-row__content">
-                            <span className="hi0-act-task-row__title">{displayTitle}</span>
-                            <span className="hi0-act-task-row__sub">
-                              {clock ? <span>{clock}</span> : null}
-                              {linkedOutputs.length > 0 ? (
-                                <span className="hi0-act-task-row__outs tabular-nums">
-                                  {tp('activity.run.deliverables', linkedOutputs.length)}
-                                </span>
-                              ) : null}
-                            </span>
+                          <span className="hi0-act-task-row__dot-wrap" aria-hidden="true">
+                            <span className="hi0-act-task-row__dot" data-status={statusKey} />
                           </span>
-                        ) : null}
-                      </button>
-                    );
-                  })}
-                </div>
-              ))
-            ) : !railCollapsed ? (
+
+                          {!railCollapsed ? (
+                            <span className="hi0-act-task-row__content">
+                              <span className="hi0-act-task-row__title">{displayTitle}</span>
+                              <span className="hi0-act-task-row__sub">
+                                {clock ? <span>{clock}</span> : null}
+                                {linkedOutputs.length > 0 ? (
+                                  <span className="hi0-act-task-row__outs tabular-nums">
+                                    {tp('activity.run.deliverables', linkedOutputs.length)}
+                                  </span>
+                                ) : null}
+                              </span>
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ))}
+              </>
+            ) : !railCollapsed && !searchingMessages && messageMatches.length === 0 ? (
               <div className="hi0-act-rail__empty">
-                {searchQuery.trim()
+                {trimmedSearchQuery
                   ? t('activity.historyPanel.noMatch')
                   : t('activity.historyPanel.emptyTasks')}
               </div>
@@ -1287,6 +1411,7 @@ export function Hi0ActivityApp({
                     outputsByRel={outputByRel}
                     sending={managed.sending}
                     lastError={managed.lastError}
+                    highlightMessageId={highlightMessageId}
                     onOpenOutput={onOpenOutput}
                     onCreateSession={handleCreateManagedSession}
                     onRerunSession={async (promptText) => {

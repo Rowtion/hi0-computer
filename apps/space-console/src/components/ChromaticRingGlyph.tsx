@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import './chromatic-ring-glyph.css';
 
 export type ChromaticRingState =
   | 'pointer'
@@ -11,6 +12,89 @@ export type ChromaticRingState =
   | 'takeover';
 
 export type ChromaticPaletteId = 'saltlake' | 'saltlake-vivid' | 'saltlake-pastel' | 'classic';
+
+export type ChromaticCursorVariant =
+  | 'saltlake-teal'
+  | 'saltlake-rose'
+  | 'slate-precision'
+  | 'minimal-dot'
+  | 'full-chroma-sharp'
+  | 'full-chroma-blunt';
+
+export const CHROMA_CURSOR_VARIANTS: readonly {
+  id: ChromaticCursorVariant;
+  badge: string;
+  label: string;
+  tagline: string;
+  tipStyle: 'sharp' | 'blunt' | 'dot';
+  hotspot: { x: number; y: number };
+  swatch: readonly string[];
+}[] = [
+  {
+    id: 'saltlake-teal',
+    badge: '方案 A1 · 推荐',
+    label: '盐湖海湾青 · 单色锐尖',
+    tagline: '日常全单色海湾青 + 锐尖贴合白边；仅在思考环 / 读屏框 / 点击瞬间释放盐湖四色',
+    tipStyle: 'sharp',
+    hotspot: { x: 23.0, y: 7.2 },
+    swatch: ['oklch(0.55 0.132 212)'],
+  },
+  {
+    id: 'saltlake-rose',
+    badge: '方案 A2',
+    label: '盐湖珊瑚粉 · 单色锐尖',
+    tagline: '温润高辨识单色珊瑚粉 + 锐尖白边，绝不撞黑针或蓝选区；思考与扫框绽放四色',
+    tipStyle: 'sharp',
+    hotspot: { x: 23.0, y: 7.2 },
+    swatch: ['oklch(0.63 0.195 14)'],
+  },
+  {
+    id: 'slate-precision',
+    badge: '方案 B · 极致克制',
+    label: '深海曜石 · 精工锐尖',
+    tagline: '接近 macOS / Linear 原生的极简深海蓝灰锐针；只在思考/扫框/点击微光露盐湖四色',
+    tipStyle: 'sharp',
+    hotspot: { x: 23.0, y: 7.2 },
+    swatch: ['oklch(0.28 0.044 232)'],
+  },
+  {
+    id: 'minimal-dot',
+    badge: '方案 C · 极简准星',
+    label: '单色双环圆点 · 展开四色环',
+    tagline: '移动时收成 14px 单色同心准星圆点（圆心即精准落点），思考原地舒展成四色旋转环',
+    tipStyle: 'dot',
+    hotspot: { x: 50, y: 50 },
+    swatch: ['oklch(0.55 0.132 212)'],
+  },
+  {
+    id: 'full-chroma-sharp',
+    badge: '对照 · 锐尖版四色',
+    label: '四色折纸 · 新版锐尖',
+    tagline: '保留四色拼接，只把厚圆角钝边换成薄贴合 miter 锐尖，单独检验尖端手感的提升',
+    tipStyle: 'sharp',
+    hotspot: { x: 23.0, y: 7.2 },
+    swatch: [
+      'oklch(0.67 0.195 14)',
+      'oklch(0.74 0.178 48)',
+      'oklch(0.76 0.128 192)',
+      'oklch(0.62 0.122 214)',
+    ],
+  },
+  {
+    id: 'full-chroma-blunt',
+    badge: '现版对照',
+    label: '现版四色 · 厚圆角钝尖',
+    tagline: '当前版本（4 色常驻 + halo 10 圆角白边包住尖端），用于同屏直觉对比“花哨与发肉”',
+    tipStyle: 'blunt',
+    hotspot: { x: 26, y: 13 },
+    swatch: [
+      'oklch(0.67 0.195 14)',
+      'oklch(0.74 0.178 48)',
+      'oklch(0.76 0.128 192)',
+      'oklch(0.62 0.122 214)',
+    ],
+  },
+];
 
 export const CHROMA_PALETTES: Record<
   ChromaticPaletteId,
@@ -459,6 +543,10 @@ function makeHalfPausePillar(
 
 const ARROW_TIP_X = 26;
 const ARROW_TIP_Y = 13;
+const SHARP_ARROW_OUTLINE_PATH = 'M26 13 L76 51 L48 54 L28 82 Z';
+const SHARP_ARROW_HALO_WIDTH = 5.4;
+const SHARP_CLICK_ORIGIN_X = 24.0;
+const SHARP_CLICK_ORIGIN_Y = 9.4;
 
 // Exact outer-collinear 4-facet origami arrow
 const ARROW_HALO: [Ribbon24, Ribbon24, Ribbon24, Ribbon24] = [
@@ -480,7 +568,77 @@ const ARROW_FILL: [Ribbon24, Ribbon24, Ribbon24, Ribbon24] = [
   ARROW_HALO[3],
 ];
 
+// Minimal concentric reticle dot pose for Variant C (expands seamlessly into the 4-color wait ring!)
+const DOT_POSE: CursorPose = {
+  haloRibbons: [
+    makeArcRibbon(-90, 0, 22.5, 9.5),
+    makeArcRibbon(0, 90, 22.5, 9.5),
+    makeArcRibbon(90, 180, 22.5, 9.5),
+    makeArcRibbon(180, 270, 22.5, 9.5),
+  ],
+  fillRibbons: [
+    makeArcRibbon(-91.8, 1.8, 22.5, 9.5),
+    makeArcRibbon(0, 91.8, 22.5, 9.5),
+    makeArcRibbon(90, 181.8, 22.5, 9.5),
+    makeArcRibbon(180, 270, 22.5, 9.5),
+  ],
+  haloWidth: 6.4,
+  ringDiscR: 25.7,
+  spinSpeed: 0,
+};
+
 const CLICK_SPARK_ANGLES_RAD = [-40, -92, -144, 164].map((deg) => (deg * Math.PI) / 180);
+const DOT_SPARK_ANGLES_RAD = [-45, 45, 135, -135].map((deg) => (deg * Math.PI) / 180);
+
+function resolvePoseForVariant(
+  state: ChromaticRingState,
+  variant: ChromaticCursorVariant,
+): CursorPose {
+  if (variant === 'minimal-dot' && (state === 'pointer' || state === 'click')) {
+    return DOT_POSE;
+  }
+  const base = POSES[state];
+  if (variant === 'full-chroma-blunt') {
+    return base;
+  }
+  // Refined precision optical halo weight across non-blunt variants
+  if (state === 'pointer' || state === 'click') {
+    return { ...base, haloWidth: SHARP_ARROW_HALO_WIDTH };
+  }
+  if (state === 'drag') {
+    return { ...base, haloWidth: 6.4 };
+  }
+  if (state === 'inspect' || state === 'scroll' || state === 'type' || state === 'takeover') {
+    return { ...base, haloWidth: 7.8 };
+  }
+  return base;
+}
+
+function resolveVariantFillColors(
+  variant: ChromaticCursorVariant,
+  state: ChromaticRingState,
+  paletteColors: readonly [string, string, string, string],
+): readonly [string, string, string, string] {
+  if (
+    variant === 'full-chroma-blunt' ||
+    variant === 'full-chroma-sharp' ||
+    state === 'wait' ||
+    state === 'inspect'
+  ) {
+    return paletteColors;
+  }
+  if (variant === 'saltlake-teal' || variant === 'minimal-dot') {
+    const mono = state === 'takeover' ? 'oklch(0.65 0.175 14)' : 'oklch(0.55 0.132 212)';
+    return [mono, mono, mono, mono];
+  }
+  if (variant === 'saltlake-rose') {
+    const mono = 'oklch(0.63 0.195 14)';
+    return [mono, mono, mono, mono];
+  }
+  // slate-precision: ultra-restrained Deep Ocean Slate with warm amber-rose takeover cue
+  const mono = state === 'takeover' ? 'oklch(0.71 0.175 48)' : 'oklch(0.28 0.044 232)';
+  return [mono, mono, mono, mono];
+}
 
 function buildPose(state: ChromaticRingState): CursorPose {
   switch (state) {
@@ -660,6 +818,8 @@ function ribbonToPath(v: number[], offset: number): string {
   );
 }
 
+const ARROW_FLAT_REF = flattenPose(POSES.pointer);
+
 /**
  * Real 60-120fps Spring-Physics Morphing 8-State AI Agent Cursor Primitive.
  * Dual halo/trapped-fill topology delivers 0-overhang, 0-gap, subpixel-sharp vector craft.
@@ -667,32 +827,38 @@ function ribbonToPath(v: number[], offset: number): string {
 export function ChromaticRingGlyph({
   state,
   palette = 'saltlake',
+  variant = 'saltlake-teal',
   size = 44,
   slowMo = false,
   burstSeq = 0,
 }: {
   state: ChromaticRingState;
   palette?: ChromaticPaletteId;
+  variant?: ChromaticCursorVariant;
   size?: number;
   slowMo?: boolean;
   burstSeq?: number;
 }) {
   const paletteDef = CHROMA_PALETTES[palette];
-  const colors = paletteDef.colors;
+  const sparkColors = paletteDef.colors;
+  const fillColors = resolveVariantFillColors(variant, state, paletteDef.colors);
   const haloColor = paletteDef.halo;
-  const targetRef = useRef<number[]>(flattenPose(POSES[state]));
-  const spinSpeedRef = useRef<number>(POSES[state].spinSpeed);
+  const initialPose = resolvePoseForVariant(state, variant);
+  const targetRef = useRef<number[]>(flattenPose(initialPose));
+  const spinSpeedRef = useRef<number>(initialPose.spinSpeed);
   const stateRef = useRef<ChromaticRingState>(state);
+  const variantRef = useRef<ChromaticCursorVariant>(variant);
   const slowMoRef = useRef<boolean>(slowMo);
 
   const curRef = useRef<number[]>([...targetRef.current]);
   const velRef = useRef<number[]>(new Array(targetRef.current.length).fill(0));
   const spinAngleRef = useRef<number>(0);
-  const spinVelRef = useRef<number>(POSES[state].spinSpeed);
+  const spinVelRef = useRef<number>(initialPose.spinSpeed);
   const phaseRef = useRef<number>(0);
 
   const spinGroupRef = useRef<SVGGElement | null>(null);
   const ringDiscRef = useRef<SVGCircleElement | null>(null);
+  const sharpArrowHaloRef = useRef<SVGPathElement | null>(null);
   const haloPathRefs = useRef<(SVGPathElement | null)[]>([null, null, null, null]);
   const fillPathRefs = useRef<(SVGPathElement | null)[]>([null, null, null, null]);
   const clickRingRef = useRef<SVGCircleElement | null>(null);
@@ -700,13 +866,15 @@ export function ChromaticRingGlyph({
   const sparkCoreRefs = useRef<(SVGLineElement | null)[]>([null, null, null, null]);
 
   useEffect(() => {
-    targetRef.current = flattenPose(POSES[state]);
-    spinSpeedRef.current = POSES[state].spinSpeed;
+    const nextPose = resolvePoseForVariant(state, variant);
+    targetRef.current = flattenPose(nextPose);
+    spinSpeedRef.current = nextPose.spinSpeed;
     stateRef.current = state;
+    variantRef.current = variant;
     if (state === 'click') {
       phaseRef.current = 0;
     }
-  }, [state, burstSeq]);
+  }, [state, variant, burstSeq]);
 
   useEffect(() => {
     slowMoRef.current = slowMo;
@@ -723,6 +891,13 @@ export function ChromaticRingGlyph({
 
     const applyClickBurst = (isClick: boolean, u: number) => {
       const ringEl = clickRingRef.current;
+      const activeVariant = variantRef.current;
+      const isDot = activeVariant === 'minimal-dot';
+      const isSharp = activeVariant !== 'full-chroma-blunt' && !isDot;
+      const originX = isDot ? 50 : isSharp ? SHARP_CLICK_ORIGIN_X : ARROW_TIP_X;
+      const originY = isDot ? 50 : isSharp ? SHARP_CLICK_ORIGIN_Y : ARROW_TIP_Y;
+      const sparkAngles = isDot ? DOT_SPARK_ANGLES_RAD : CLICK_SPARK_ANGLES_RAD;
+
       if (!isClick) {
         if (ringEl) ringEl.setAttribute('opacity', '0');
         for (let i = 0; i < 4; i += 1) {
@@ -733,13 +908,17 @@ export function ChromaticRingGlyph({
       }
 
       if (ringEl) {
+        ringEl.setAttribute('cx', originX.toFixed(1));
+        ringEl.setAttribute('cy', originY.toFixed(1));
         if (u >= 0.08 && u <= 0.50) {
           const q = (u - 0.08) / 0.42;
-          const r = 3.5 + 17.5 * (1 - Math.pow(1 - q, 2.6));
-          const sw = Math.max(0.4, 4.4 * Math.pow(1 - q, 1.35));
+          const rStart = isDot ? 22 : 3.5;
+          const rSpan = isDot ? 21 : 16.5;
+          const r = rStart + rSpan * (1 - Math.pow(1 - q, 2.6));
+          const sw = Math.max(0.4, (isSharp || isDot ? 3.2 : 4.4) * Math.pow(1 - q, 1.35));
           ringEl.setAttribute('r', r.toFixed(2));
           ringEl.setAttribute('stroke-width', sw.toFixed(2));
-          ringEl.setAttribute('opacity', q < 0.85 ? '0.96' : (((1 - q) / 0.15) * 0.96).toFixed(2));
+          ringEl.setAttribute('opacity', q < 0.85 ? '0.94' : (((1 - q) / 0.15) * 0.94).toFixed(2));
         } else {
           ringEl.setAttribute('opacity', '0');
         }
@@ -752,19 +931,21 @@ export function ChromaticRingGlyph({
 
         if (u >= 0.09 && u <= 0.56) {
           const p = (u - 0.09) / 0.47;
-          const rHead = 8 + 16.5 * (1 - Math.pow(1 - p, 3));
-          const tailP = Math.max(0, (p - 0.2) / 0.8);
-          const rTail = 8 + 16.5 * (1 - Math.pow(1 - tailP, 2.2));
+          const rBase = isDot ? 27 : 7.5;
+          const rTravel = isDot ? 15 : 15.5;
+          const rHead = rBase + rTravel * (1 - Math.pow(1 - p, 3));
+          const tailP = Math.max(0, (p - 0.22) / 0.78);
+          const rTail = rBase + rTravel * (1 - Math.pow(1 - tailP, 2.2));
           if (rHead - rTail > 0.6) {
-            const ang = CLICK_SPARK_ANGLES_RAD[i];
+            const ang = sparkAngles[i];
             const ca = Math.cos(ang);
             const sa = Math.sin(ang);
-            const x1 = (ARROW_TIP_X + rTail * ca).toFixed(2);
-            const y1 = (ARROW_TIP_Y + rTail * sa).toFixed(2);
-            const x2 = (ARROW_TIP_X + rHead * ca).toFixed(2);
-            const y2 = (ARROW_TIP_Y + rHead * sa).toFixed(2);
-            const coreW = Math.max(1.2, 4.0 * (1 - p * 0.55));
-            const haloW = coreW + 3.8;
+            const x1 = (originX + rTail * ca).toFixed(2);
+            const y1 = (originY + rTail * sa).toFixed(2);
+            const x2 = (originX + rHead * ca).toFixed(2);
+            const y2 = (originY + rHead * sa).toFixed(2);
+            const coreW = Math.max(1.0, (isSharp || isDot ? 2.8 : 4.0) * (1 - p * 0.55));
+            const haloW = coreW + (isSharp || isDot ? 2.6 : 3.8);
 
             hLine.setAttribute('x1', x1);
             hLine.setAttribute('y1', y1);
@@ -800,6 +981,10 @@ export function ChromaticRingGlyph({
     ) => {
       const haloW = Math.max(4, v[192]);
       const ringDiscR = Math.max(0, v[193]);
+      const activeVariant = variantRef.current;
+      const activeSt = stateRef.current;
+      const isSharpArrowVariant =
+        activeVariant !== 'full-chroma-blunt' && activeVariant !== 'minimal-dot';
 
       const grp = spinGroupRef.current;
       if (grp) {
@@ -819,11 +1004,32 @@ export function ChromaticRingGlyph({
         disc.setAttribute('opacity', ringDiscR > 1 ? '1' : '0');
       }
 
+      // Compute proximity to pointer arrow so sharp variants swap cleanly to a single
+      // miter-joined 4-vertex polygon halo (razor-sharp tip apex, 0 interior seam bumps).
+      let useSharpPolygonHalo = false;
+      if (isSharpArrowVariant && (activeSt === 'pointer' || activeSt === 'click')) {
+        let maxDiff = 0;
+        for (let idx = 0; idx < 96; idx += 2) {
+          const d = Math.abs(v[idx] - ARROW_FLAT_REF[idx]);
+          if (d > maxDiff) maxDiff = d;
+        }
+        useSharpPolygonHalo = maxDiff < 1.8;
+      }
+
+      const sharpHaloEl = sharpArrowHaloRef.current;
+      if (sharpHaloEl) {
+        sharpHaloEl.setAttribute('opacity', useSharpPolygonHalo ? '1' : '0');
+      }
+
+      const pieceJoin =
+        activeVariant !== 'full-chroma-blunt' && activeSt === 'drag' ? 'miter' : 'round';
       for (let i = 0; i < 4; i += 1) {
         const hEl = haloPathRefs.current[i];
         if (hEl) {
           hEl.setAttribute('d', ribbonToPath(v, i * 24));
           hEl.setAttribute('stroke-width', haloW.toFixed(2));
+          hEl.setAttribute('stroke-linejoin', pieceJoin);
+          hEl.setAttribute('opacity', useSharpPolygonHalo ? '0' : '1');
         }
         const fEl = fillPathRefs.current[i];
         if (fEl) {
@@ -890,8 +1096,9 @@ export function ChromaticRingGlyph({
       if (st === 'scroll') {
         offsetY = Math.sin(phaseRef.current * 4.8) * 2.6;
       } else if (st === 'click') {
-        pivotX = ARROW_TIP_X;
-        pivotY = ARROW_TIP_Y;
+        const isDot = variantRef.current === 'minimal-dot';
+        pivotX = isDot ? 50 : ARROW_TIP_X;
+        pivotY = isDot ? 50 : ARROW_TIP_Y;
         clickU = (phaseRef.current % 1.2) / 1.2;
         if (clickU < 0.13) {
           const t = clickU / 0.13;
@@ -919,7 +1126,11 @@ export function ChromaticRingGlyph({
     return () => window.cancelAnimationFrame(rafId);
   }, []);
 
-  const initial = flattenPose(POSES[state]);
+  const initial = flattenPose(initialPose);
+  const initialSharpArrow =
+    variant !== 'full-chroma-blunt' &&
+    variant !== 'minimal-dot' &&
+    (state === 'pointer' || state === 'click');
 
   return (
     <span
@@ -970,7 +1181,7 @@ export function ChromaticRingGlyph({
             y1={ARROW_TIP_Y}
             x2={ARROW_TIP_X}
             y2={ARROW_TIP_Y}
-            stroke={colors[idx]}
+            stroke={sparkColors[idx]}
             strokeWidth="3.5"
             strokeLinecap="round"
             opacity="0"
@@ -987,7 +1198,19 @@ export function ChromaticRingGlyph({
             opacity={initial[193] > 1 ? 1 : 0}
           />
 
-          {/* Exact mathematical white die-cut outline */}
+          {/* Razor-sharp single-polygon miter halo for precision pointer & click states */}
+          <path
+            ref={sharpArrowHaloRef}
+            d={SHARP_ARROW_OUTLINE_PATH}
+            fill={haloColor}
+            stroke={haloColor}
+            strokeWidth={SHARP_ARROW_HALO_WIDTH}
+            strokeLinejoin="miter"
+            strokeMiterlimit={4}
+            opacity={initialSharpArrow ? 1 : 0}
+          />
+
+          {/* Exact mathematical white die-cut outline for morphing & non-arrow poses */}
           {[0, 1, 2, 3].map((idx) => (
             <path
               key={`h-${idx}`}
@@ -998,8 +1221,10 @@ export function ChromaticRingGlyph({
               fill={haloColor}
               stroke={haloColor}
               strokeWidth={initial[192]}
-              strokeLinejoin="round"
+              strokeLinejoin={variant !== 'full-chroma-blunt' && state === 'drag' ? 'miter' : 'round'}
+              strokeMiterlimit={4}
               strokeLinecap="round"
+              opacity={initialSharpArrow ? 0 : 1}
             />
           ))}
 
@@ -1010,8 +1235,9 @@ export function ChromaticRingGlyph({
               ref={(el) => {
                 fillPathRefs.current[idx] = el;
               }}
+              className="hi0-cring__fill"
               d={ribbonToPath(initial, 96 + idx * 24)}
-              fill={colors[idx]}
+              fill={fillColors[idx]}
             />
           ))}
         </g>

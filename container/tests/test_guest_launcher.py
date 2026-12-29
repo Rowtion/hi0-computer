@@ -6026,16 +6026,16 @@ print(json.dumps({{"loaded": loaded, "has_handler": hasattr(auth_proxy, "AuthPro
                 with open(out_path, "rb") as f:
                     self.assertEqual(f.read(), large_text.encode("utf-8"))
 
-                res_empty = guest_launcher.set_clipboard("", timeout=2.5)
-                self.assertEqual(res_empty, {"ok": True, "bytes": 0})
-                proc_empty = spawned[-1]
-                self.assertIsNotNone(proc_empty.stdin)
-                assert proc_empty.stdin is not None
-                self.assertTrue(proc_empty.stdin.closed)
-                self.assertIn(proc_empty, guest_launcher.RETIRED_PROCS)
-                self.assertEqual(proc_empty.wait(timeout=5.0), 0)
-                with open(out_path, "rb") as f:
-                    self.assertEqual(f.read(), b"")
+                clear_calls: list[tuple[list[str], object]] = []
+
+                def _fake_clear(cmd, **kwargs):
+                    clear_calls.append((list(cmd), kwargs.get("timeout")))
+                    return subprocess.CompletedProcess(cmd, 0)
+
+                with mock.patch.object(subprocess, "run", side_effect=_fake_clear):
+                    res_empty = guest_launcher.set_clipboard("", timeout=2.5)
+                self.assertEqual(res_empty, {"ok": True, "bytes": 0, "cleared": True})
+                self.assertEqual(clear_calls, [(["wl-copy", "--clear"], 2.5)])
         finally:
             for proc in spawned:
                 if proc.poll() is None:
@@ -6777,6 +6777,340 @@ class GuestLauncherAppIconTests(unittest.TestCase):
         finally:
             release_error.set()
             guest_launcher._reset_dev_ports_cache()
+            server.shutdown()
+            server.server_close()
+
+    def test_clipboard_mime_image_sync_limits_and_clear(self) -> None:
+        import hashlib
+        import http.client
+        import io
+        import tempfile
+
+        from hi0_guest import auth_proxy, http_lite
+
+        self.assertEqual(http_lite.MAX_CLIPBOARD_IMAGE_BYTES, 16 * 1024 * 1024)
+        self.assertEqual(guest_launcher.MAX_CLIPBOARD_TEXT_BYTES, 1024 * 1024)
+
+        png_sample = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake-png-payload"
+        png_sha256 = hashlib.sha256(png_sample).hexdigest()
+        text_sample = "hello-clipboard"
+        text_sha256 = hashlib.sha256(text_sample.encode("utf-8")).hexdigest()
+        test_token = "clip-test-token-" + "c" * 32
+
+        server = guest_launcher.ThreadingHTTPServer(
+            ("127.0.0.1", 0), guest_launcher.Handler
+        )
+        port = server.server_address[1]
+        t_srv = threading.Thread(target=server.serve_forever, daemon=True)
+        t_srv.start()
+
+        clipboard_types = "image/png\ntext/plain\n"
+        clipboard_png = png_sample
+        clipboard_text = text_sample
+        run_calls: list[list[str]] = []
+        popen_calls: list[tuple[list[str], bytes]] = []
+        terminated_paste_cmds: list[list[str]] = []
+
+        def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+            run_calls.append(list(cmd))
+            if cmd == ["wl-copy", "--clear"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+            return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"")
+
+        def _fake_popen(cmd: list[str], **kwargs: object) -> mock.MagicMock:
+            if cmd and cmd[0] == "wl-paste":
+                if cmd == ["wl-paste", "--list-types"]:
+                    stream = io.BytesIO(clipboard_types.encode("utf-8"))
+                elif cmd == ["wl-paste", "--no-newline", "--type", "image/png"]:
+                    stream = io.BytesIO(clipboard_png)
+                elif cmd == ["wl-paste", "--no-newline"]:
+                    stream = io.BytesIO(clipboard_text.encode("utf-8"))
+                else:
+                    stream = io.BytesIO(b"")
+                proc = mock.MagicMock()
+                proc.stdout = stream
+                proc.returncode = 0
+                proc.poll.return_value = None
+                proc.wait.return_value = 0
+                proc.terminate.side_effect = lambda: terminated_paste_cmds.append(
+                    list(cmd)
+                )
+                return proc
+
+            buf = bytearray()
+            proc = mock.MagicMock()
+            proc.poll.return_value = None
+            proc.stdin = mock.MagicMock()
+            proc.stdin.write.side_effect = lambda b: buf.extend(b)
+            proc.stdin.close.side_effect = lambda: popen_calls.append(
+                (list(cmd), bytes(buf))
+            )
+            return proc
+
+        try:
+            with (
+                mock.patch.object(http_lite, "_LAUNCHER_TOKEN", test_token),
+                mock.patch.object(guest_launcher, "_LAUNCHER_TOKEN", test_token),
+                mock.patch.object(subprocess, "run", side_effect=_fake_run),
+                mock.patch.object(subprocess, "Popen", side_effect=_fake_popen),
+            ):
+                # 1. GET /clipboard with Accept: image/png returns raw PNG + SHA-256 header
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+                conn.request(
+                    "GET",
+                    "/clipboard",
+                    headers={
+                        "X-Hi0-Launcher-Token": test_token,
+                        "Accept": "image/png, application/json",
+                    },
+                )
+                resp = conn.getresponse()
+                body = resp.read()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.getheader("Content-Type"), "image/png")
+                self.assertEqual(resp.getheader("Cache-Control"), "no-store")
+                self.assertEqual(resp.getheader("X-Content-Type-Options"), "nosniff")
+                self.assertEqual(resp.getheader("X-Hi0-Clipboard-Sha256"), png_sha256)
+                self.assertEqual(body, png_sample)
+                conn.close()
+
+                # 2. GET /clipboard without Accept: image/png returns JSON text (backwards compatible)
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+                conn.request(
+                    "GET",
+                    "/clipboard",
+                    headers={"X-Hi0-Launcher-Token": test_token},
+                )
+                resp = conn.getresponse()
+                data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(data, {"ok": True, "text": text_sample})
+                self.assertEqual(resp.getheader("X-Hi0-Clipboard-Sha256"), text_sha256)
+                conn.close()
+
+                # 3. GET /clipboard with Accept: image/png falls back to JSON text when image/png is absent
+                clipboard_types = "text/plain;charset=utf-8\n"
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+                conn.request(
+                    "GET",
+                    "/clipboard",
+                    headers={
+                        "X-Hi0-Launcher-Token": test_token,
+                        "Accept": "image/png, application/json",
+                    },
+                )
+                resp = conn.getresponse()
+                data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(data, {"ok": True, "text": text_sample})
+                conn.close()
+
+                # 4. GET /clipboard terminates oversized wl-paste early and returns 413
+                clipboard_types = "image/png\n"
+                clipboard_png = b"x" * 128
+                terminated_paste_cmds.clear()
+                with mock.patch.object(guest_launcher, "MAX_CLIPBOARD_IMAGE_BYTES", 64):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+                    conn.request(
+                        "GET",
+                        "/clipboard",
+                        headers={
+                            "X-Hi0-Launcher-Token": test_token,
+                            "Accept": "image/png, application/json",
+                        },
+                    )
+                    resp = conn.getresponse()
+                    err_body = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(resp.status, 413)
+                    self.assertFalse(err_body["ok"])
+                    self.assertIn(
+                        ["wl-paste", "--no-newline", "--type", "image/png"],
+                        terminated_paste_cmds,
+                    )
+                    conn.close()
+
+                # 5. POST /clipboard with image/png pipes raw bytes to wl-copy --type image/png
+                popen_calls.clear()
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+                conn.request(
+                    "POST",
+                    "/clipboard",
+                    body=png_sample,
+                    headers={
+                        "X-Hi0-Launcher-Token": test_token,
+                        "Content-Type": "image/png",
+                    },
+                )
+                resp = conn.getresponse()
+                post_data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(resp.status, 200)
+                self.assertTrue(post_data["ok"])
+                self.assertEqual(post_data["bytes"], len(png_sample))
+                self.assertEqual(post_data["mimeType"], "image/png")
+                self.assertEqual(
+                    popen_calls, [(["wl-copy", "--type", "image/png"], png_sample)]
+                )
+                conn.close()
+
+                # 6. POST /clipboard with empty or non-PNG image/png returns 400
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+                conn.request(
+                    "POST",
+                    "/clipboard",
+                    body=b"",
+                    headers={
+                        "X-Hi0-Launcher-Token": test_token,
+                        "Content-Type": "image/png",
+                    },
+                )
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 400)
+                conn.close()
+
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+                conn.request(
+                    "POST",
+                    "/clipboard",
+                    body=b"<html>not-a-png</html>",
+                    headers={
+                        "X-Hi0-Launcher-Token": test_token,
+                        "Content-Type": "image/png",
+                    },
+                )
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 400)
+                conn.close()
+
+                # 7. POST /clipboard with image/png > MAX_CLIPBOARD_IMAGE_BYTES returns 413
+                with mock.patch.object(guest_launcher, "MAX_CLIPBOARD_IMAGE_BYTES", 64):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+                    conn.request(
+                        "POST",
+                        "/clipboard",
+                        body=b"p" * 65,
+                        headers={
+                            "X-Hi0-Launcher-Token": test_token,
+                            "Content-Type": "image/png",
+                        },
+                    )
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(resp.status, 413)
+                    conn.close()
+
+                # 8. POST /clipboard with empty JSON text invokes wl-copy --clear
+                run_calls.clear()
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+                conn.request(
+                    "POST",
+                    "/clipboard",
+                    body=json.dumps({"text": ""}).encode("utf-8"),
+                    headers={
+                        "X-Hi0-Launcher-Token": test_token,
+                        "Content-Type": "application/json",
+                    },
+                )
+                resp = conn.getresponse()
+                clear_data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(resp.status, 200)
+                self.assertTrue(clear_data["ok"])
+                self.assertTrue(clear_data["cleared"])
+                self.assertIn(["wl-copy", "--clear"], run_calls)
+                conn.close()
+
+                # 9. AuthProxyHandler allows image/png > MAX_JSON_BODY_BYTES on POST /clipboard
+                #    while keeping MAX_JSON_BODY_BYTES on other endpoints and rejecting > MAX_CLIPBOARD_IMAGE_BYTES.
+                with tempfile.TemporaryDirectory(prefix="hi0-clip-proxy-") as tmp_dir:
+                    sock_path = os.path.join(tmp_dir, "backend.sock")
+                    backend_srv = guest_launcher.ThreadingUnixStreamHTTPServer(
+                        sock_path, guest_launcher.Handler
+                    )
+                    backend_srv.allowed_peer_uid = os.getuid()
+                    t_backend = threading.Thread(
+                        target=backend_srv.serve_forever, daemon=True
+                    )
+                    t_backend.start()
+                    proxy_srv = auth_proxy.AuthProxyHTTPServer(
+                        ("127.0.0.1", 0),
+                        auth_proxy.AuthProxyHandler,
+                    )
+                    proxy_srv.backend_socket = sock_path
+                    proxy_port = proxy_srv.server_address[1]
+                    t_proxy = threading.Thread(
+                        target=proxy_srv.serve_forever, daemon=True
+                    )
+                    t_proxy.start()
+                    try:
+                        with (
+                            mock.patch.object(auth_proxy, "MAX_JSON_BODY_BYTES", 32),
+                            mock.patch.object(
+                                auth_proxy, "MAX_CLIPBOARD_IMAGE_BYTES", 128
+                            ),
+                            mock.patch.object(
+                                guest_launcher, "MAX_CLIPBOARD_IMAGE_BYTES", 128
+                            ),
+                        ):
+                            # 64-byte PNG passes proxy (> 32 JSON cap, <= 128 image cap)
+                            conn = http.client.HTTPConnection(
+                                "127.0.0.1", proxy_port, timeout=3.0
+                            )
+                            conn.request(
+                                "POST",
+                                "/clipboard",
+                                body=b"\x89PNG\r\n\x1a\n" + b"P" * 56,
+                                headers={
+                                    "X-Hi0-Launcher-Token": test_token,
+                                    "Content-Type": "image/png",
+                                },
+                            )
+                            resp = conn.getresponse()
+                            resp.read()
+                            self.assertEqual(resp.status, 200)
+                            conn.close()
+
+                            # 129-byte PNG rejected with 413 by proxy
+                            conn = http.client.HTTPConnection(
+                                "127.0.0.1", proxy_port, timeout=3.0
+                            )
+                            conn.request(
+                                "POST",
+                                "/clipboard",
+                                body=b"P" * 129,
+                                headers={
+                                    "X-Hi0-Launcher-Token": test_token,
+                                    "Content-Type": "image/png",
+                                },
+                            )
+                            resp = conn.getresponse()
+                            resp.read()
+                            self.assertEqual(resp.status, 413)
+                            conn.close()
+
+                            # 64-byte JSON on /launch still rejected with 413 (> 32 JSON cap)
+                            conn = http.client.HTTPConnection(
+                                "127.0.0.1", proxy_port, timeout=3.0
+                            )
+                            conn.request(
+                                "POST",
+                                "/launch",
+                                body=b'{"app":"' + b"a" * 50 + b'"}',
+                                headers={
+                                    "X-Hi0-Launcher-Token": test_token,
+                                    "Content-Type": "application/json",
+                                },
+                            )
+                            resp = conn.getresponse()
+                            resp.read()
+                            self.assertEqual(resp.status, 413)
+                            conn.close()
+                    finally:
+                        proxy_srv.shutdown()
+                        proxy_srv.server_close()
+                        backend_srv.shutdown()
+                        backend_srv.server_close()
+        finally:
             server.shutdown()
             server.server_close()
 

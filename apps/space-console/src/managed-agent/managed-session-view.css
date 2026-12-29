@@ -324,6 +324,17 @@
   border-bottom: 0;
 }
 
+.hi0-msess__turn[data-highlighted='true'] {
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--hi0-accent) 42%, var(--hi0-border));
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--hi0-accent) 7%, var(--hi0-card));
+}
+
+.hi0-msess__turn[data-highlighted='true'] .hi0-msess__role {
+  color: var(--hi0-accent-text);
+}
+
 .hi0-msess__turn-head {
   display: flex;
   align-items: center;

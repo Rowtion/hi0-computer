@@ -1,0 +1,26 @@
+/* Shared styling for ChromaticRingGlyph (used by AgentPointerOverlay, Settings, and Cursor Lab) */
+
+.hi0-cring {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+}
+
+.hi0-cring__svg {
+  position: relative;
+  z-index: 1;
+  display: block;
+  overflow: visible;
+  filter: drop-shadow(0 2px 6px oklch(0.18 0.03 218 / 0.24));
+}
+
+.hi0-cring__fill {
+  transition: fill 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hi0-cring__fill {
+    transition: none;
+  }
+}

@@ -150,6 +150,17 @@ export interface ManagedStreamingTurnState {
   lastError?: string | null;
 }
 
+export interface ManagedHistorySearchItem {
+  seq: number;
+  messageId: string;
+  sessionId: string;
+  sessionTitle: string;
+  role: 'user' | 'assistant' | 'system';
+  snippet: string;
+  createdAt: number;
+  createdAtIso: string;
+}
+
 const PROVIDER_MONOGRAMS: Readonly<Record<string, string>> = {
   anthropic: 'AN',
   openai: 'OA',

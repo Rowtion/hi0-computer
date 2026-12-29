@@ -807,6 +807,33 @@ export function createManagedAgentRouteController(
       return true;
     }
 
+    // GET /api/managed/sessions/search
+    if (method === 'GET' && pathname === '/api/managed/sessions/search') {
+      const query = (url.searchParams.get('q') ?? '').trim().slice(0, 500);
+      if (!query) {
+        sendJson(res, 200, { ok: true, query: '', items: [] });
+        return true;
+      }
+      const limitParam = url.searchParams.get('limit');
+      const rawLimit = limitParam !== null && limitParam.trim() !== '' ? Number(limitParam) : Number.NaN;
+      const limit = Number.isFinite(rawLimit)
+        ? Math.max(1, Math.min(20, Math.floor(rawLimit)))
+        : undefined;
+      const daysParam = url.searchParams.get('days');
+      const rawDays = daysParam !== null && daysParam.trim() !== '' ? Number(daysParam) : Number.NaN;
+      const days = Number.isFinite(rawDays)
+        ? Math.max(1, Math.min(365, Math.floor(rawDays)))
+        : undefined;
+      const items =
+        host.searchHistory?.({
+          query,
+          ...(limit !== undefined ? { limit } : {}),
+          ...(days !== undefined ? { days } : {}),
+        }) ?? [];
+      sendJson(res, 200, { ok: true, query, items });
+      return true;
+    }
+
     // POST /api/managed/sessions
     if (method === 'POST' && pathname === '/api/managed/sessions') {
       try {

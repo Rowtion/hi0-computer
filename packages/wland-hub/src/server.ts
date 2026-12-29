@@ -235,9 +235,14 @@ import {
 } from './users.js';
 import {
   computeDynamicResourceQuota,
+  GuestClipboardPayloadTooLargeError,
+  isValidPngBuffer,
+  MAX_GUEST_CLIPBOARD_IMAGE_BYTES,
+  MAX_GUEST_CLIPBOARD_TEXT_BYTES,
   VmLifecycleError,
   type CreateVmSnapshotOptions,
   type GuestAppInfo,
+  type GuestClipboardPayload,
   type GuestPythonSpawnOptions,
   type VmSnapshotInfo,
   type VmSnapshotLimits,
@@ -331,7 +336,7 @@ export function isAllowedViewerApiRoute(
   if (m === 'POST' && pathname === '/api/workspace/input') {
     return canControl;
   }
-  if (m === 'GET' && pathname === '/api/clipboard') {
+  if ((m === 'GET' || m === 'POST') && pathname === '/api/clipboard') {
     return canControl;
   }
   if (isRead && (pathname === '/api/wallpaper' || pathname.startsWith('/api/wallpaper/'))) {
@@ -400,6 +405,10 @@ export type VmController = McpVmController & {
     appId: string,
   ) => Promise<{ data: Buffer; contentType: string; ext: string } | null>;
   getGuestClipboard?: () => Promise<string>;
+  getGuestClipboardPayload?: (options?: {
+    acceptImage?: boolean;
+  }) => Promise<GuestClipboardPayload>;
+  setGuestClipboardPayload?: (payload: GuestClipboardPayload) => Promise<void>;
   getGuestSystemStatus?: () => Promise<Record<string, unknown>>;
   setTheme?: (theme: 'light' | 'dark') => Promise<Record<string, unknown>>;
   getEnvironment?: () => Promise<Record<string, unknown>>;
@@ -4896,17 +4905,46 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
-    if (req.method === 'GET' && url.pathname === '/api/clipboard') {
-      const MAX_CLIPBOARD_BYTES = 1024 * 1024;
-      const sendClipboardJson = (status: number, payload: unknown): void => {
+    if ((req.method === 'GET' || req.method === 'POST') && url.pathname === '/api/clipboard') {
+      const sendClipboardJson = (
+        status: number,
+        payload: unknown,
+        extraHeaders?: Record<string, string>,
+      ): void => {
         const body = JSON.stringify(payload);
         res.writeHead(status, {
           'Content-Type': 'application/json; charset=utf-8',
           'Content-Length': Buffer.byteLength(body),
           'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          ...extraHeaders,
         });
         res.end(body);
       };
+      const acceptsImagePng = (acceptHeader: string | string[] | undefined): boolean => {
+        const raw = Array.isArray(acceptHeader) ? acceptHeader.join(',') : acceptHeader || '';
+        for (const rawPart of raw.split(',')) {
+          const part = rawPart.trim();
+          if (!part) continue;
+          const segments = part.split(';').map((s) => s.trim());
+          if (segments[0]?.toLowerCase() !== 'image/png') continue;
+          let q = 1;
+          for (const param of segments.slice(1)) {
+            if (param.toLowerCase().startsWith('q=')) {
+              const parsed = Number(param.slice(2).trim());
+              q = Number.isFinite(parsed) ? parsed : 0;
+            }
+          }
+          if (q > 0) return true;
+        }
+        return false;
+      };
+      const isClipboardTooLargeErr = (err: unknown): boolean =>
+        err instanceof GuestClipboardPayloadTooLargeError ||
+        (typeof err === 'object' &&
+          err !== null &&
+          (err as { statusCode?: unknown }).statusCode === 413);
+
       if (hubAuth?.kind === 'viewer') {
         const snap = arbiter.getSnapshot();
         const isLocalPrivacyTakeover =
@@ -4920,27 +4958,255 @@ export async function createHubServer(options: HubServerOptions = {}) {
           return;
         }
       }
-      if (typeof options.vm?.getGuestClipboard !== 'function') {
-        sendClipboardJson(503, { ok: false, error: 'Guest clipboard is unavailable' });
+
+      if (req.method === 'GET') {
+        const wantsImage = acceptsImagePng(req.headers.accept);
+        if (
+          typeof options.vm?.getGuestClipboardPayload !== 'function' &&
+          typeof options.vm?.getGuestClipboard !== 'function'
+        ) {
+          sendClipboardJson(503, { ok: false, error: 'Guest clipboard is unavailable' });
+          return;
+        }
+        try {
+          if (typeof options.vm?.getGuestClipboardPayload === 'function') {
+            const payload = await options.vm.getGuestClipboardPayload({
+              acceptImage: wantsImage,
+            });
+            if (payload.kind === 'image' && wantsImage) {
+              if (payload.data.byteLength > MAX_GUEST_CLIPBOARD_IMAGE_BYTES) {
+                sendClipboardJson(413, {
+                  ok: false,
+                  error: 'Guest clipboard image exceeds 16 MiB limit',
+                });
+                return;
+              }
+              if (!isValidPngBuffer(payload.data)) {
+                sendClipboardJson(502, {
+                  ok: false,
+                  error: 'Guest clipboard returned invalid PNG data',
+                });
+                return;
+              }
+              const sha256 =
+                payload.sha256 || createHash('sha256').update(payload.data).digest('hex');
+              res.writeHead(200, {
+                'Content-Type': 'image/png',
+                'Content-Length': payload.data.byteLength,
+                'Cache-Control': 'no-store',
+                'X-Content-Type-Options': 'nosniff',
+                'X-Hi0-Clipboard-Sha256': sha256,
+              });
+              res.end(payload.data);
+              return;
+            }
+            const text = payload.kind === 'text' ? payload.text : '';
+            if (Buffer.byteLength(text, 'utf8') > MAX_GUEST_CLIPBOARD_TEXT_BYTES) {
+              sendClipboardJson(413, {
+                ok: false,
+                error: 'Guest clipboard payload exceeds 1 MiB limit',
+              });
+              return;
+            }
+            const sha256 =
+              (payload.kind === 'text' ? payload.sha256 : undefined) ||
+              (text ? createHash('sha256').update(text, 'utf8').digest('hex') : '');
+            sendClipboardJson(
+              200,
+              { ok: true, text },
+              sha256 ? { 'X-Hi0-Clipboard-Sha256': sha256 } : undefined,
+            );
+            return;
+          }
+          const rawText = await options.vm!.getGuestClipboard!();
+          const text = typeof rawText === 'string' ? rawText : '';
+          if (Buffer.byteLength(text, 'utf8') > MAX_GUEST_CLIPBOARD_TEXT_BYTES) {
+            sendClipboardJson(413, {
+              ok: false,
+              error: 'Guest clipboard payload exceeds 1 MiB limit',
+            });
+            return;
+          }
+          const sha256 = text ? createHash('sha256').update(text, 'utf8').digest('hex') : '';
+          sendClipboardJson(
+            200,
+            { ok: true, text },
+            sha256 ? { 'X-Hi0-Clipboard-Sha256': sha256 } : undefined,
+          );
+        } catch (err) {
+          if (isClipboardTooLargeErr(err)) {
+            sendClipboardJson(413, {
+              ok: false,
+              error: err instanceof Error ? err.message : 'Guest clipboard payload too large',
+            });
+            return;
+          }
+          sendClipboardJson(503, {
+            ok: false,
+            error: err instanceof Error ? err.message : 'Failed to read guest clipboard',
+          });
+        }
         return;
       }
-      try {
-        const rawText = await options.vm.getGuestClipboard();
-        const text = typeof rawText === 'string' ? rawText : '';
-        if (Buffer.byteLength(text, 'utf8') > MAX_CLIPBOARD_BYTES) {
-          sendClipboardJson(413, {
+
+      // POST /api/clipboard
+      const rawContentType =
+        typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : '';
+      const contentType = rawContentType.split(';', 1)[0].trim().toLowerCase();
+      const readRawRequestBody = async (maxBytes: number): Promise<Buffer> => {
+        const declaredLen = Number(req.headers['content-length'] || '');
+        if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+          req.resume();
+          throw new GuestClipboardPayloadTooLargeError(
+            `Clipboard payload exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit`,
+          );
+        }
+        const chunks: Buffer[] = [];
+        let total = 0;
+        await new Promise<void>((resolveBody, rejectBody) => {
+          let settled = false;
+          const finish = (err?: Error) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timeoutHandle);
+            if (err) rejectBody(err);
+            else resolveBody();
+          };
+          const timeoutHandle = setTimeout(() => {
+            finish(new Error('Clipboard upload timed out'));
+            req.destroy();
+          }, 10_000);
+          req.on('data', (chunk: Buffer) => {
+            if (settled) return;
+            total += chunk.byteLength;
+            if (total > maxBytes) {
+              finish(
+                new GuestClipboardPayloadTooLargeError(
+                  `Clipboard payload exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit`,
+                ),
+              );
+              req.destroy();
+              return;
+            }
+            chunks.push(chunk);
+          });
+          req.on('end', () => finish());
+          req.on('aborted', () => finish(new Error('Clipboard upload aborted')));
+          req.on('close', () => {
+            if (!req.complete) {
+              finish(new Error('Clipboard upload connection closed prematurely'));
+            }
+          });
+          req.on('error', (err) => finish(err instanceof Error ? err : new Error(String(err))));
+        });
+        return Buffer.concat(chunks, total);
+      };
+
+      if (contentType === 'image/png') {
+        if (typeof options.vm?.setGuestClipboardPayload !== 'function') {
+          sendClipboardJson(503, {
             ok: false,
-            error: 'Guest clipboard payload exceeds 1 MiB limit',
+            error: 'Guest clipboard image write is unavailable',
           });
           return;
         }
-        sendClipboardJson(200, { ok: true, text });
-      } catch (err) {
-        sendClipboardJson(503, {
-          ok: false,
-          error: err instanceof Error ? err.message : 'Failed to read guest clipboard',
-        });
+        try {
+          const bytes = await readRawRequestBody(MAX_GUEST_CLIPBOARD_IMAGE_BYTES);
+          if (bytes.byteLength === 0) {
+            sendClipboardJson(400, { ok: false, error: 'Clipboard image payload is empty' });
+            return;
+          }
+          if (!isValidPngBuffer(bytes)) {
+            sendClipboardJson(400, { ok: false, error: 'Invalid image/png signature' });
+            return;
+          }
+          await options.vm.setGuestClipboardPayload({
+            kind: 'image',
+            mimeType: 'image/png',
+            data: bytes,
+          });
+          const sha256 = createHash('sha256').update(bytes).digest('hex');
+          sendClipboardJson(200, {
+            ok: true,
+            mimeType: 'image/png',
+            bytes: bytes.byteLength,
+            sha256,
+          });
+        } catch (err) {
+          if (isClipboardTooLargeErr(err)) {
+            sendClipboardJson(413, {
+              ok: false,
+              error: 'Clipboard image payload exceeds 16 MiB limit',
+            });
+            return;
+          }
+          sendClipboardJson(503, {
+            ok: false,
+            error: err instanceof Error ? err.message : 'Failed to write guest clipboard image',
+          });
+        }
+        return;
       }
+
+      if (!contentType || contentType === 'application/json') {
+        if (
+          typeof options.vm?.setGuestClipboardPayload !== 'function' &&
+          typeof options.vm?.setGuestClipboard !== 'function'
+        ) {
+          sendClipboardJson(503, { ok: false, error: 'Guest clipboard is unavailable' });
+          return;
+        }
+        try {
+          const rawBytes = await readRawRequestBody(2 * 1024 * 1024);
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(rawBytes.toString('utf8'));
+          } catch {
+            sendClipboardJson(400, { ok: false, error: 'Invalid JSON body' });
+            return;
+          }
+          const text =
+            typeof parsed === 'object' && parsed !== null
+              ? (parsed as { text?: unknown }).text
+              : undefined;
+          if (typeof text !== 'string') {
+            sendClipboardJson(400, { ok: false, error: 'Missing text string' });
+            return;
+          }
+          const textBytes = Buffer.byteLength(text, 'utf8');
+          if (textBytes > MAX_GUEST_CLIPBOARD_TEXT_BYTES) {
+            sendClipboardJson(413, {
+              ok: false,
+              error: 'Guest clipboard payload exceeds 1 MiB limit',
+            });
+            return;
+          }
+          if (typeof options.vm?.setGuestClipboardPayload === 'function') {
+            await options.vm.setGuestClipboardPayload({ kind: 'text', text });
+          } else {
+            await options.vm!.setGuestClipboard!(text);
+          }
+          sendClipboardJson(200, { ok: true, mimeType: 'text/plain', bytes: textBytes });
+        } catch (err) {
+          if (isClipboardTooLargeErr(err)) {
+            sendClipboardJson(413, {
+              ok: false,
+              error: 'Guest clipboard payload exceeds 1 MiB limit',
+            });
+            return;
+          }
+          sendClipboardJson(503, {
+            ok: false,
+            error: err instanceof Error ? err.message : 'Failed to write guest clipboard',
+          });
+        }
+        return;
+      }
+
+      sendClipboardJson(415, {
+        ok: false,
+        error: 'Unsupported Content-Type; expected image/png or application/json',
+      });
       return;
     }
 

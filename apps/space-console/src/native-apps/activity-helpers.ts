@@ -220,3 +220,43 @@ export function parseDelimitedRowsBounded(
 export function parseDelimitedRows(text: string, delimiter: ',' | '\t', maxRows = 100): string[][] {
   return parseDelimitedRowsBounded(text, delimiter, maxRows).rows;
 }
+
+export interface SnippetHighlightSegment {
+  text: string;
+  match: boolean;
+}
+
+export function splitSnippetHighlights(
+  snippet: string,
+  query: string,
+): SnippetHighlightSegment[] {
+  if (!snippet) return [];
+  const cleanQuery = query.trim().slice(0, 200);
+  if (!cleanQuery) return [{ text: snippet, match: false }];
+
+  const rawTerms = [cleanQuery, ...cleanQuery.split(/\s+/).filter(Boolean)];
+  const uniqueTerms: string[] = [];
+  const seen = new Set<string>();
+  for (const term of rawTerms) {
+    const key = term.toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    uniqueTerms.push(term);
+    if (uniqueTerms.length >= 16) break;
+  }
+  if (uniqueTerms.length === 0) return [{ text: snippet, match: false }];
+
+  uniqueTerms.sort((a, b) => b.length - a.length);
+  const pattern = uniqueTerms
+    .map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('|');
+  const re = new RegExp(`(${pattern})`, 'gi');
+  const parts = snippet.split(re);
+  const segments: SnippetHighlightSegment[] = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (!part) continue;
+    segments.push({ text: part, match: i % 2 === 1 });
+  }
+  return segments.length > 0 ? segments : [{ text: snippet, match: false }];
+}

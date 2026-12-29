@@ -4099,6 +4099,137 @@ test('SpiritOrbDock decouples resting-orb text-default routing from explicit Liv
   }
 });
 
+test('FTS5 history search client, snippet highlighting, and jump-to-message rendering work end-to-end', async () => {
+  const { searchManagedHistory } = await import('../src/managed-agent/useManagedAgent.js');
+  const { splitSnippetHighlights } = await import('../src/native-apps/activity-helpers.js');
+  const { ManagedSessionDetailView } = await import(
+    '../src/managed-agent/ManagedSessionDetailView.js'
+  );
+  const { I18nProvider } = await import('../src/i18n/index.js');
+
+  // 1. Empty/whitespace query skips network calls completely
+  let fetchCalls = 0;
+  const emptyResult = await searchManagedHistory('   ', {
+    fetchImpl: (async () => {
+      fetchCalls += 1;
+      return new Response(JSON.stringify({ ok: true, query: '', items: [] }));
+    }) as typeof fetch,
+  });
+  assert.deepEqual(emptyResult, []);
+  assert.equal(fetchCalls, 0);
+
+  // 2. Non-empty query encodes params, clamps limit/days, and forwards AbortSignal
+  const controller = new AbortController();
+  let capturedUrl = '';
+  let capturedSignal: AbortSignal | null | undefined;
+  const mockItems = [
+    {
+      seq: 42,
+      messageId: 'msg-hit-2',
+      sessionId: 'sess-1',
+      sessionTitle: 'Fix hub crash on startup',
+      role: 'assistant' as const,
+      snippet: '…resolved the SQLite lock timeout by enabling WAL mode…',
+      createdAt: 1_735_000_000_000,
+      createdAtIso: '2024-12-24T00:00:00.000Z',
+    },
+  ];
+  const items = await searchManagedHistory('SQLite lock', {
+    limit: 99,
+    days: 500,
+    signal: controller.signal,
+    fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+      capturedUrl = String(input);
+      capturedSignal = init?.signal;
+      return new Response(JSON.stringify({ ok: true, query: 'SQLite lock', items: mockItems }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch,
+  });
+  assert.equal(items.length, 1);
+  assert.equal(items[0]!.messageId, 'msg-hit-2');
+  assert.match(capturedUrl, /\/api\/managed\/sessions\/search\?/);
+  assert.match(capturedUrl, /q=SQLite\+lock/);
+  assert.match(capturedUrl, /limit=20/);
+  assert.match(capturedUrl, /days=365/);
+  assert.ok(capturedSignal, 'Expected AbortSignal to be forwarded to hubFetch');
+  assert.equal(capturedSignal.aborted, false);
+  controller.abort();
+  assert.equal(capturedSignal.aborted, true, 'Aborting caller controller must abort request signal');
+
+  // 3. Snippet highlight splitter highlights phrase and individual tokens case-insensitively
+  const segs = splitSnippetHighlights(
+    '…resolved the SQLite lock timeout on sqlite…',
+    'sqlite lock',
+  );
+  assert.deepEqual(
+    segs.filter((s) => s.match).map((s) => s.text),
+    ['SQLite lock', 'sqlite'],
+  );
+
+  // 4. ManagedSessionDetailView renders data-message-id and highlights target message with Matched badge
+  const noop = () => {};
+  const session = {
+    id: 'sess-1',
+    agentId: 'default',
+    provider: 'anthropic' as const,
+    model: 'claude-sonnet-4-6',
+    title: 'Fix hub crash on startup',
+    status: 'idle' as const,
+    createdAt: 1_735_000_000_000,
+    updatedAt: 1_735_000_060_000,
+    messageCount: 2,
+    messages: [
+      {
+        id: 'msg-1',
+        role: 'user' as const,
+        text: 'Can you inspect session-store.ts?',
+        createdAt: 1_735_000_000_000,
+      },
+      {
+        id: 'msg-hit-2',
+        role: 'assistant' as const,
+        text: 'I resolved the SQLite lock timeout by enabling WAL mode.',
+        createdAt: 1_735_000_030_000,
+      },
+    ],
+  };
+
+  const detailHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(ManagedSessionDetailView, {
+        configured: true,
+        session,
+        streaming: null,
+        highlightMessageId: 'msg-hit-2',
+        onCreateSession: noop,
+        onDeleteSession: noop,
+        onSendPrompt: noop,
+        onSteer: noop,
+        onCancel: noop,
+        onAnswerQuestion: noop,
+      }),
+    ),
+  );
+  assert.match(detailHtml, /data-message-id="msg-1"/);
+  assert.match(detailHtml, /data-message-id="msg-hit-2"[^>]*data-highlighted="true"/);
+  assert.match(detailHtml, /Matched/);
+
+  // 5. Hi0ActivityApp debounces searchQuery, cancels stale requests with AbortController, and wires jump-to-message
+  const activitySrc = readFileSync(
+    resolve(consoleRoot, 'src/native-apps/Hi0ActivityApp.tsx'),
+    'utf8',
+  );
+  assert.match(activitySrc, /new AbortController\(\)/);
+  assert.match(activitySrc, /managed\s*\.\s*searchHistory\(trimmedSearchQuery/);
+  assert.match(activitySrc, /activity\.historyPanel\.messageMatches/);
+  assert.match(activitySrc, /setHighlightMessageId\(item\.messageId\)/);
+  assert.match(activitySrc, /highlightMessageId=\{highlightMessageId\}/);
+});
+
 test('MANAGED_AGENT_ACTIONS.updateSessionBudget and renameSession preserve messages, fallback merges, and 401 token refresh', async () => {
   const { setMcpViewerTokenForTest } = await import('../src/lib/hub-auth');
   const {
