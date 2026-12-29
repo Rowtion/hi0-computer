@@ -17,6 +17,11 @@
       "hi0-source": "./src/intelligent-ui.ts",
       "types": "./dist/intelligent-ui.d.ts",
       "import": "./dist/intelligent-ui.js"
+    },
+    "./artifact-markdown": {
+      "hi0-source": "./src/artifact-markdown.ts",
+      "types": "./dist/artifact-markdown.d.ts",
+      "import": "./dist/artifact-markdown.js"
     }
   },
   "scripts": {

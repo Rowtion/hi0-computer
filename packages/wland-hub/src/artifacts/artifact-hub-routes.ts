@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { ArtifactService } from './artifact-service.js';
 import type { ArtifactCommentAnchor } from './artifact-comments.js';
-import { ARTIFACT_CONTENT_SIGNAL } from './artifact-reference.js';
+import { sendArtifactMarkdownResponse } from './artifact-reference.js';
 import { isValidArtifactId } from './artifact-store.js';
 
 export interface ArtifactHubRouteDeps {
@@ -228,21 +228,14 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
         });
         return true;
       }
-      const buf = Buffer.from(resolvedRef.markdown, 'utf8');
-      const headers: Record<string, string> = {
-        'Content-Type': 'text/markdown; charset=utf-8',
-        'Content-Length': String(buf.byteLength),
-        'X-Markdown-Tokens': String(resolvedRef.tokens),
-        'Content-Signal': ARTIFACT_CONTENT_SIGNAL,
-        'X-Hi0-Agent-Reference': resolvedRef.explicit ? 'authored' : 'synthesized',
-        'Cache-Control': 'no-store',
-      };
-      if (url.searchParams.get('download') === '1') {
-        headers['Content-Disposition'] =
-          `attachment; filename*=UTF-8''${encodeURIComponent(resolvedRef.filename)}`;
-      }
-      res.writeHead(200, headers);
-      res.end(method === 'HEAD' ? undefined : buf);
+      sendArtifactMarkdownResponse(res, method, resolvedRef, {
+        cacheControl: 'no-store',
+        ...(url.searchParams.get('download') === '1'
+          ? {
+              contentDisposition: `attachment; filename*=UTF-8''${encodeURIComponent(resolvedRef.filename)}`,
+            }
+          : {}),
+      });
       return true;
     }
 

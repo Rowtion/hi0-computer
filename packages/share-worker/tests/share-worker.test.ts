@@ -241,6 +241,10 @@ test('validateShareSlug and generateShareSlug enforce safety and reserved-name r
   assert.equal(acceptsMarkdown('text/markdown, text/html;q=0.8'), true);
   assert.equal(acceptsMarkdown('text/html, application/xhtml+xml'), false);
   assert.ok(estimateMarkdownTokens('# 番茄钟\nHello world') >= 4);
+  assert.equal(estimateMarkdownTokens('こんにちは世界'), 9);
+  assert.equal(estimateMarkdownTokens('カタカナ'), 5);
+  assert.equal(estimateMarkdownTokens('안녕하세요'), 6);
+  assert.equal(estimateMarkdownTokens('# 日本語ガイド\nこんにちは・カタカナ・안녕하세요'), 27);
 });
 
 test('share-worker publishes, serves dual-surface HTML/Markdown, renames, enforces owner auth, and takes down cleanly', async () => {
