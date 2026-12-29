@@ -429,6 +429,9 @@ export async function runLiveClientSession(
   let lastInstantSpeedMode: 'faster' | 'max' | 'slower' | null = null;
   let lastCasualPlayCommandAt = 0;
   let lastLocalOrSidecarActionAt = 0;
+  let lastSidecarUiActTurnSeq = 0;
+  let lastSidecarUiActAt = 0;
+  let sidecarUiActStep2InFlight = false;
   let lastVoiceToolCallAt = 0;
   const inFlightVoiceToolCalls = new Set<string>();
   const suppressedRefusalQueryIds = new Set<string>();
@@ -595,7 +598,8 @@ export async function runLiveClientSession(
             height: rect.height,
             ...(rect.from ? { from: rect.from } : {}),
             to: { x: cx, y: cy },
-            durationMs: 2200,
+            durationMs:
+              rect.kind === 'drag' || rect.kind === 'stroke' ? 1200 : 650,
           });
         },
       });
@@ -786,7 +790,7 @@ export async function runLiveClientSession(
     dispatchWakePrompt: (prompt) => transport.notifySystemEvent(prompt),
   });
 
-  const heliumSidecarGraceMs = Math.max(0, Math.floor(deps.heliumSidecarGraceMs ?? 550));
+  const heliumSidecarGraceMs = Math.max(0, Math.floor(deps.heliumSidecarGraceMs ?? 280));
   const heliumSidecarTimeoutMs = Math.max(800, Math.floor(deps.heliumSidecarTimeoutMs ?? 3_800));
 
   const recordSidecarTurn = (role: 'user' | 'assistant', text: string): void => {
@@ -1291,17 +1295,27 @@ export async function runLiveClientSession(
       };
     },
     onToolCall: (telemetry) => {
-      // A late cloud `desktop_input` echo from a prior directional streak must never abort
-      // the Helium sidecar for a brand-new non-directional turn (e.g. "不对，重开一局").
+      // A late cloud `desktop_input` echo from a prior directional streak—or a late cloud UI click/observe
+      // while Helium sidecar already clicked & is finishing a 2-step confirmation dialog on the SAME turn—
+      // must never abort the active sidecar confirmation step!
+      const nowMs = Date.now();
       const isLateDirectionalEcho =
         telemetry.name === 'desktop_input' &&
         lastDirectionalReflexAt > 0 &&
-        Date.now() - lastDirectionalReflexAt < LOCAL_KEY_REFLEX_DEDUPE_WINDOW_MS &&
+        nowMs - lastDirectionalReflexAt < LOCAL_KEY_REFLEX_DEDUPE_WINDOW_MS &&
         lastDirectionalTurnSeq < currentUserTurnSeq;
+      const isLateSidecarUiDuplicate =
+        (telemetry.name === 'ui_act' ||
+          telemetry.name === 'browser_action' ||
+          telemetry.name === 'ui_observe') &&
+        (sidecarUiActStep2InFlight ||
+          (lastSidecarUiActTurnSeq > 0 &&
+            lastSidecarUiActTurnSeq === currentUserTurnSeq &&
+            nowMs - lastSidecarUiActAt < 10_000));
       if (telemetry.status === 'started') {
-        if (!isLateDirectionalEcho) {
+        if (!isLateDirectionalEcho && !isLateSidecarUiDuplicate) {
           inFlightVoiceToolCalls.add(telemetry.callId);
-          lastVoiceToolCallAt = Date.now();
+          lastVoiceToolCallAt = nowMs;
           abortActiveSidecar();
         }
       } else {
@@ -1360,6 +1374,22 @@ export async function runLiveClientSession(
         ),
       uiAct: async (input) => {
         clearCasualPlayFallbackTimer();
+        // If Helium sidecar already executed (or is completing Step 2 confirm for) a click on this exact
+        // user turn, short-circuit the late cloud duplicate so buttons like "New Game" are never clicked twice!
+        if (
+          (input.action === 'click' || input.action === 'dblclick') &&
+          (sidecarUiActStep2InFlight ||
+            (lastSidecarUiActTurnSeq > 0 &&
+              lastSidecarUiActTurnSeq === currentUserTurnSeq &&
+              Date.now() - lastSidecarUiActAt < 10_000))
+        ) {
+          return {
+            ok: true,
+            action: input.action,
+            alreadyAppliedImmediately: true,
+            note: 'Already executed for this user turn — do not click again.',
+          };
+        }
         return actionArbiter.execute(
           {
             tool: 'ui_act',
@@ -1464,6 +1494,21 @@ export async function runLiveClientSession(
         clearCasualPlayFallbackTimer();
         if (input.action === 'close' && Date.now() - lastInstantCloseReflexAt < 3_000) {
           return { ok: true, action: 'close', closed: true, alreadyClosed: true };
+        }
+        if (
+          input.action === 'click_text' &&
+          (sidecarUiActStep2InFlight ||
+            (lastSidecarUiActTurnSeq > 0 &&
+              lastSidecarUiActTurnSeq === currentUserTurnSeq &&
+              Date.now() - lastSidecarUiActAt < 10_000))
+        ) {
+          return {
+            ok: true,
+            action: 'click_text',
+            text: input.text,
+            alreadyAppliedImmediately: true,
+            note: 'Already executed for this user turn — do not click again.',
+          };
         }
         return actionArbiter.execute(
           {
@@ -2331,60 +2376,73 @@ export async function runLiveClientSession(
         };
 
         const step1Res = await runSidecarUiAct(fc, callId);
+        if (step1Res?.ok) {
+          lastSidecarUiActTurnSeq = turnSeq;
+          lastSidecarUiActAt = Date.now();
+        }
         // Optional 2nd step: re-observe after click so newly opened confirmation modals (e.g. New Game -> Start New Game) complete in one utterance!
         if (step1Res?.ok && deps.getMcpRuntime?.() && !isSuperseded() && fc.args.action === 'click') {
-          await new Promise((r) => setTimeout(r, 180));
-          if (!isSuperseded()) {
-            const preNames = new Set(
-              (observedRaw && Array.isArray(observedRaw.nodes) ? observedRaw.nodes : [])
-                .map((n) => String(((n ?? {}) as Record<string, unknown>).name ?? '').trim().toLowerCase())
-                .filter(Boolean),
-            );
-            const postObsRaw = await executeMcpComputerUse('ui_observe', { maxNodes: 50 }).catch(() => null);
-            const postNodes = postObsRaw && Array.isArray(postObsRaw.nodes) ? postObsRaw.nodes : [];
-            const hasConfirmCue = postNodes.some((n) => {
-              const rec = (n ?? {}) as Record<string, unknown>;
-              const roleStr = String(rec.role ?? '');
-              const nameStr = String(rec.name ?? '').trim();
-              const nm = `${roleStr} ${nameStr} ${String(rec.text ?? '')}`;
-              const isDialogOrNewConfirm =
-                /dialog|alertdialog/i.test(roleStr) ||
-                (!preNames.has(nameStr.toLowerCase()) &&
-                  /confirm|start new|restart|reset|yes,?\s*(?:start|restart|reset)|continue|proceed|确定|确认|开始新|重新开始/i.test(
-                    nm,
-                  ));
-              return isDialogOrNewConfirm;
-            });
-            if (hasConfirmCue && postObsRaw) {
-              const cachedAfter = deps.hostBrowser?.getLatestScreencastJpeg?.();
-              const afterFrame =
-                cachedAfter?.buffer &&
-                cachedAfter.buffer.byteLength > 0 &&
-                cachedAfter.buffer.byteLength <= 180 * 1024
-                  ? cachedAfter.buffer.toString('base64')
-                  : null;
-              const step2 = await queryHeliumToolSidecar({
-                apiKey,
-                baseUrl: effectiveBaseUrl,
-                fetchFn,
-                signal: turnAbort.signal,
-                timeoutMs: heliumSidecarTimeoutMs,
-                promptText: JSON.stringify({
-                  userUtterance: utterance,
-                  observedUi: formatCompactObserveForLlm(postObsRaw),
-                  instruction:
-                    'A confirmation dialog appeared right after your first click. If clicking a safe non-destructive button completes the user request, call ui_act with its exact ref; otherwise NOOP.',
-                }),
-                includeBrowserTools: true,
-                screenshotJpegBase64: afterFrame,
+          sidecarUiActStep2InFlight = true;
+          try {
+            await new Promise((r) => setTimeout(r, 120));
+            if (!isSuperseded()) {
+              const preNames = new Set(
+                (observedRaw && Array.isArray(observedRaw.nodes) ? observedRaw.nodes : [])
+                  .map((n) => String(((n ?? {}) as Record<string, unknown>).name ?? '').trim().toLowerCase())
+                  .filter(Boolean),
+              );
+              const postObsRaw = await executeMcpComputerUse('ui_observe', { maxNodes: 50 }).catch(() => null);
+              const postNodes = postObsRaw && Array.isArray(postObsRaw.nodes) ? postObsRaw.nodes : [];
+              const hasConfirmCue = postNodes.some((n) => {
+                const rec = (n ?? {}) as Record<string, unknown>;
+                const roleStr = String(rec.role ?? '');
+                const nameStr = String(rec.name ?? '').trim();
+                const nm = `${roleStr} ${nameStr} ${String(rec.text ?? '')}`;
+                const isDialogOrNewConfirm =
+                  /dialog|alertdialog/i.test(roleStr) ||
+                  (!preNames.has(nameStr.toLowerCase()) &&
+                    /confirm|start new|restart|reset|yes,?\s*(?:start|restart|reset)|continue|proceed|确定|确认|开始新|重新开始/i.test(
+                      nm,
+                    ));
+                return isDialogOrNewConfirm;
               });
-              if (!isSuperseded() && !step2.error && step2.functionCall?.name === 'ui_act') {
-                await runSidecarUiAct(
-                  step2.functionCall,
-                  `helium2_${Date.now()}_${randomUUID().slice(0, 6)}`,
-                );
+              if (hasConfirmCue && postObsRaw) {
+                const cachedAfter = deps.hostBrowser?.getLatestScreencastJpeg?.();
+                const afterFrame =
+                  cachedAfter?.buffer &&
+                  cachedAfter.buffer.byteLength > 0 &&
+                  cachedAfter.buffer.byteLength <= 180 * 1024
+                    ? cachedAfter.buffer.toString('base64')
+                    : null;
+                const step2 = await queryHeliumToolSidecar({
+                  apiKey,
+                  baseUrl: effectiveBaseUrl,
+                  fetchFn,
+                  signal: turnAbort.signal,
+                  timeoutMs: heliumSidecarTimeoutMs,
+                  promptText: JSON.stringify({
+                    userUtterance: utterance,
+                    observedUi: formatCompactObserveForLlm(postObsRaw),
+                    instruction:
+                      'A confirmation dialog appeared right after your first click. If clicking a safe non-destructive button completes the user request, call ui_act with its exact ref; otherwise NOOP.',
+                  }),
+                  includeBrowserTools: true,
+                  screenshotJpegBase64: afterFrame,
+                });
+                if (!isSuperseded() && !step2.error && step2.functionCall?.name === 'ui_act') {
+                  const step2Res = await runSidecarUiAct(
+                    step2.functionCall,
+                    `helium2_${Date.now()}_${randomUUID().slice(0, 6)}`,
+                  );
+                  if (step2Res?.ok) {
+                    lastSidecarUiActTurnSeq = turnSeq;
+                    lastSidecarUiActAt = Date.now();
+                  }
+                }
               }
             }
+          } finally {
+            sidecarUiActStep2InFlight = false;
           }
         }
         return;

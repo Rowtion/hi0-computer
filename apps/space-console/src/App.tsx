@@ -883,7 +883,10 @@ export function App() {
       if (prevKeyTimer !== undefined) {
         window.clearTimeout(prevKeyTimer);
       }
-      const holdMs = Math.max(1800, (incoming.durationMs ?? 0) + 1200);
+      const holdMs =
+        incoming.kind === 'click'
+          ? Math.max(950, (incoming.durationMs ?? 0) + 450)
+          : Math.max(1800, (incoming.durationMs ?? 0) + 1200);
       const timerId = window.setTimeout(() => {
         highlightTimersByKeyRef.current.delete(key);
         setHighlightsByDesktop((prev) => {
