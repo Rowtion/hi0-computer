@@ -1,5 +1,5 @@
 import './live-voice-overlays.css';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useI18n } from '../i18n';
 import { useLiveAnnouncer } from '../ui';
@@ -70,6 +70,75 @@ function sanitizeSpokenSubtitleText(raw: string): string {
     .trim();
 }
 
+export interface SubtitleScrollViewport {
+  readonly scrollHeight: number;
+  readonly clientHeight: number;
+  scrollTop: number;
+  scrollTo?: (options: ScrollToOptions) => void;
+}
+
+export function resolveSubtitleLineHeightPx(
+  lineEl: HTMLElement | null,
+  fontSizePx: number,
+  getComputedStyleFn?: (el: Element) => { lineHeight: string },
+): number {
+  const fallback = fontSizePx * 1.42;
+  const computeStyle =
+    getComputedStyleFn ??
+    (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+      ? window.getComputedStyle
+      : undefined);
+  if (!lineEl || !computeStyle) {
+    return fallback;
+  }
+  const rawLineH = Number.parseFloat(computeStyle(lineEl).lineHeight);
+  return Number.isFinite(rawLineH) && rawLineH > 0 ? rawLineH : fallback;
+}
+
+export function syncSubtitleViewportScroll(
+  vp: SubtitleScrollViewport,
+  options: {
+    windowBelow: boolean;
+    isBrowserMotion: boolean;
+    lineHeightPx: number;
+    fontSizePx: number;
+    lastScrollTarget: number;
+    setScrolledTopMask: (scrolled: boolean) => void;
+  },
+): number {
+  const maxScroll = Math.max(0, vp.scrollHeight - vp.clientHeight);
+  if (maxScroll <= 2) {
+    if (vp.scrollTop !== 0) vp.scrollTop = 0;
+    options.setScrolledTopMask(false);
+    return 0;
+  }
+  options.setScrolledTopMask(true);
+  let targetTop = maxScroll;
+  if (options.windowBelow) {
+    const lineH =
+      Number.isFinite(options.lineHeightPx) && options.lineHeightPx > 0
+        ? options.lineHeightPx
+        : options.fontSizePx * 1.42;
+    const snapped = Math.round(maxScroll / lineH) * lineH;
+    if (snapped > 0) {
+      targetTop = Math.min(maxScroll, snapped);
+    }
+    if (Math.abs(vp.scrollTop - targetTop) > 0.5) {
+      vp.scrollTop = targetTop;
+    }
+    return targetTop;
+  }
+  if (Math.abs(options.lastScrollTarget - targetTop) <= 1) {
+    return options.lastScrollTarget;
+  }
+  if (typeof vp.scrollTo === 'function' && options.isBrowserMotion) {
+    vp.scrollTo({ top: targetTop, behavior: 'smooth' });
+  } else {
+    vp.scrollTop = targetTop;
+  }
+  return targetTop;
+}
+
 export function LiveSubtitleOverlay({
   active,
   style,
@@ -115,6 +184,7 @@ export function LiveSubtitleOverlay({
   const lastAnnouncedSubtitleRef = useRef('');
   const subtitleDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const lineRef = useRef<HTMLParagraphElement | null>(null);
   const [scrolledTopMask, setScrolledTopMask] = useState(false);
   const [revealState, setRevealState] = useState<{
     epoch: number;
@@ -311,57 +381,120 @@ export function LiveSubtitleOverlay({
   const renderEpoch = isSameSentence ? revealState.epoch : revealState.epoch + 1;
 
   const windowBelow = Boolean(backdropOccluded);
+  const hasSubtitleDom = Boolean(aiTrack && displayText);
+  const isSubtitleEmpty = !displayText || (isBrowserMotion && renderVisibleCount === 0);
   const lastScrollTargetRef = useRef<number>(0);
+  const cachedLineHeightRef = useRef<number>(style.fontSizePx * 1.42);
+  const prevRenderEpochRef = useRef<number>(renderEpoch);
+  const scrollSyncStateRef = useRef({
+    windowBelow,
+    isBrowserMotion,
+    fontSizePx: style.fontSizePx,
+    isSubtitleEmpty,
+    scrolledTopMask,
+  });
+  scrollSyncStateRef.current = {
+    windowBelow,
+    isBrowserMotion,
+    fontSizePx: style.fontSizePx,
+    isSubtitleEmpty,
+    scrolledTopMask,
+  };
+
+  const syncScrollFromDom = useCallback(() => {
+    const vp = viewportRef.current;
+    const state = scrollSyncStateRef.current;
+    if (!vp || state.isSubtitleEmpty) return;
+    if (!state.windowBelow && !state.scrolledTopMask) {
+      const maxScroll = Math.max(0, vp.scrollHeight - vp.clientHeight);
+      if (maxScroll <= 2) {
+        if (vp.scrollTop !== 0) vp.scrollTop = 0;
+        lastScrollTargetRef.current = 0;
+        return;
+      }
+      // On empty desktop, the viewport starts as `overflow: visible` until `data-scrolled="true"`
+      // commits. Flip the mask first so the follow-up effect scrolls a real scroll container.
+      setScrolledTopMask(true);
+      return;
+    }
+    lastScrollTargetRef.current = syncSubtitleViewportScroll(vp, {
+      windowBelow: state.windowBelow,
+      isBrowserMotion: state.isBrowserMotion,
+      lineHeightPx: cachedLineHeightRef.current,
+      fontSizePx: state.fontSizePx,
+      lastScrollTarget: lastScrollTargetRef.current,
+      setScrolledTopMask,
+    });
+  }, []);
+
+  // Once `data-scrolled="true"` commits (switching empty-desktop viewport from `overflow: visible`
+  // to `overflow: hidden`), perform the initial scroll sync on the now-scrollable container.
+  useEffect(() => {
+    if (!scrolledTopMask || !hasSubtitleDom) return;
+    syncScrollFromDom();
+  }, [scrolledTopMask, hasSubtitleDom, syncScrollFromDom]);
+
+  // Reset scroll state when the subtitle clears, resets to 0 visible tokens, or starts a new turn.
+  useEffect(() => {
+    const epochAdvanced = renderEpoch > prevRenderEpochRef.current;
+    prevRenderEpochRef.current = renderEpoch;
+    if (!isSubtitleEmpty && !epochAdvanced) {
+      return;
+    }
+    const vp = viewportRef.current;
+    if (vp) {
+      vp.scrollTop = 0;
+    }
+    lastScrollTargetRef.current = 0;
+    setScrolledTopMask(false);
+  }, [isSubtitleEmpty, renderEpoch]);
+
+  // Cache resolved pixel line-height and re-sync scroll only when the subtitle DOM mounts or
+  // layout/typography mode changes (never per streaming token).
+  useEffect(() => {
+    if (!hasSubtitleDom) {
+      cachedLineHeightRef.current = style.fontSizePx * 1.42;
+      return;
+    }
+    cachedLineHeightRef.current = resolveSubtitleLineHeightPx(
+      lineRef.current,
+      style.fontSizePx,
+    );
+    syncScrollFromDom();
+  }, [
+    hasSubtitleDom,
+    style.fontSizePx,
+    windowBelow,
+    companionOpen,
+    isBrowserMotion,
+    syncScrollFromDom,
+  ]);
 
   // Roll the subtitle viewport upward line-by-line (3 lines on empty desktop, strictly capped to
-  // 2 exact whole lines when a window sits below) so long replies never collide with browser chrome
-  // and scrolled-off lines never peek half-sliced at the top edge.
+  // 2 exact whole lines when a window sits below) using ResizeObserver so scroll synchronization
+  // runs after browser layout only when line wrapping or viewport dimensions change.
   useEffect(() => {
+    if (!hasSubtitleDom || typeof ResizeObserver !== 'function') {
+      return;
+    }
     const vp = viewportRef.current;
-    if (!vp) return;
-    if (!displayText || renderVisibleCount === 0) {
-      vp.scrollTop = 0;
-      lastScrollTargetRef.current = 0;
-      setScrolledTopMask(false);
+    const lineEl = lineRef.current;
+    if (!vp && !lineEl) {
       return;
     }
-    const maxScroll = Math.max(0, vp.scrollHeight - vp.clientHeight);
-    if (maxScroll <= 2) {
-      if (vp.scrollTop !== 0) vp.scrollTop = 0;
-      lastScrollTargetRef.current = 0;
-      setScrolledTopMask(false);
-      return;
+    const observer = new ResizeObserver(() => {
+      syncScrollFromDom();
+    });
+    if (lineEl) {
+      observer.observe(lineEl);
     }
-    setScrolledTopMask(true);
-    let targetTop = maxScroll;
-    if (windowBelow) {
-      const lineEl = vp.querySelector<HTMLElement>('.hi0-live-subtitles__line');
-      const rawLineH =
-        lineEl && typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
-          ? Number.parseFloat(window.getComputedStyle(lineEl).lineHeight)
-          : NaN;
-      const lineH =
-        Number.isFinite(rawLineH) && rawLineH > 0 ? rawLineH : style.fontSizePx * 1.42;
-      const snapped = Math.round(maxScroll / lineH) * lineH;
-      if (snapped > 0) {
-        targetTop = Math.min(maxScroll, snapped);
-      }
-      if (Math.abs(vp.scrollTop - targetTop) > 0.5) {
-        vp.scrollTop = targetTop;
-      }
-      lastScrollTargetRef.current = targetTop;
-      return;
+    if (vp) {
+      observer.observe(vp);
     }
-    if (Math.abs(lastScrollTargetRef.current - targetTop) <= 1) {
-      return;
-    }
-    lastScrollTargetRef.current = targetTop;
-    if (typeof vp.scrollTo === 'function' && isBrowserMotion) {
-      vp.scrollTo({ top: targetTop, behavior: 'smooth' });
-    } else {
-      vp.scrollTop = targetTop;
-    }
-  }, [displayText, renderVisibleCount, renderEpoch, isBrowserMotion, windowBelow, companionOpen, style.fontSizePx]);
+    return () => {
+      observer.disconnect();
+    };
+  }, [hasSubtitleDom, syncScrollFromDom]);
 
   if (!aiTrack || !displayText) {
     return null;
@@ -427,6 +560,7 @@ export function LiveSubtitleOverlay({
         style={{ fontSize: `${effectiveFontSizePx}px` }}
       >
         <p
+          ref={lineRef}
           className="hi0-live-subtitles__line hi0-live-subtitles__line--primary"
           data-speaker={aiTrack.speaker}
           data-final={aiTrack.final ? 'true' : undefined}
