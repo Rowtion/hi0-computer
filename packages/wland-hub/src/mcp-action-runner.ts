@@ -61,7 +61,11 @@ import {
 import type { McpAppHostProfile } from './mcp-app.js';
 import type { createMcpRuntime, HostFolderLinkApprovalResult } from './mcp-runtime.js';
 import type { NetworkEgressPolicy } from './network-egress.js';
-import { redactSecretText, redactStructuredValue } from './redaction.js';
+import {
+  redactSecretText,
+  redactStructuredValue,
+  StreamingSecretRedactor,
+} from './redaction.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
 import type { ShellRunRegistry } from './shell-stream.js';
 import type { ShellWakeTrigger } from './shell-wake.js';
@@ -528,18 +532,37 @@ export function createMcpActionRunner(deps: {
     let fgShellRunId: string | null = null;
     let onCallerAbortShell: (() => void) | null = null;
 
-    const appendOutput = (stream: 'stdout' | 'stderr', rawChunk: string) => {
-      if (!rawChunk) return;
-      const chunk = redactSecretText(rawChunk);
+    const streamRedactors: Record<'stdout' | 'stderr', StreamingSecretRedactor> = {
+      stdout: new StreamingSecretRedactor(),
+      stderr: new StreamingSecretRedactor(),
+    };
+
+    const emitSafeChunk = (stream: 'stdout' | 'stderr', chunk: string) => {
+      if (!chunk) return;
       entry.outputTail = (entry.outputTail + chunk).slice(-MAX_OUTPUT_TAIL_CHARS);
       if (fgShellRunId) {
-        deps.shellRuns.appendChunk(fgShellRunId, stream, rawChunk);
+        deps.shellRuns.appendChunk(fgShellRunId, stream, chunk, { preRedacted: true });
       }
       if (stream === 'stdout') pendingOut += chunk;
       else pendingErr += chunk;
       if (!flushTimer) {
         flushTimer = setTimeout(flushChunks, 100);
       }
+    };
+
+    const appendOutput = (stream: 'stdout' | 'stderr', rawChunk: string) => {
+      if (!rawChunk) return;
+      const chunk = streamRedactors[stream].push(rawChunk);
+      if (chunk) {
+        emitSafeChunk(stream, chunk);
+      }
+    };
+
+    const flushStreamRedactors = () => {
+      const outTail = streamRedactors.stdout.flush();
+      if (outTail) emitSafeChunk('stdout', outTail);
+      const errTail = streamRedactors.stderr.flush();
+      if (errTail) emitSafeChunk('stderr', errTail);
     };
 
     const isBuiltinToolCall = meta?.client === 'hi0-builtin';
@@ -2870,10 +2893,11 @@ export function createMcpActionRunner(deps: {
       }
     }
 
+    flushStreamRedactors();
     if (flushTimer) {
       clearTimeout(flushTimer);
-      flushChunks();
     }
+    flushChunks();
 
     const resAt = Date.now();
     const elapsedMs = resAt - startedAt;
@@ -2935,7 +2959,7 @@ export function createMcpActionRunner(deps: {
           .filter(Boolean)
           .join('\n');
         if (!entry.outputTail && combined) {
-          entry.outputTail = redactSecretText(combined).slice(-MAX_OUTPUT_TAIL_CHARS);
+          entry.outputTail = combined.slice(-MAX_OUTPUT_TAIL_CHARS);
         }
         const rawResPreview = formatToolResultPreview(tool, result!.data);
         if (rawResPreview) {
@@ -2953,8 +2977,13 @@ export function createMcpActionRunner(deps: {
         ]
           .filter(Boolean)
           .join('\n');
-        if (!entry.outputTail && combined) {
-          entry.outputTail = redactSecretText(combined).slice(-MAX_OUTPUT_TAIL_CHARS);
+        const needOutputTail = !entry.outputTail && Boolean(combined);
+        const needShellFallback = Boolean(
+          fgShellRunId && combined && !deps.shellRuns.getRun(fgShellRunId)?.output,
+        );
+        const safeCombined = needOutputTail || needShellFallback ? redactSecretText(combined) : '';
+        if (needOutputTail) {
+          entry.outputTail = safeCombined.slice(-MAX_OUTPUT_TAIL_CHARS);
         }
         if (fgShellRunId) {
           const exitCode = typeof sh.exitCode === 'number' ? sh.exitCode : 0;
@@ -2966,7 +2995,7 @@ export function createMcpActionRunner(deps: {
           deps.shellRuns.finishRun(fgShellRunId, {
             status,
             exitCode,
-            ...(combined ? { outputFallback: combined } : {}),
+            ...(needShellFallback ? { outputFallback: safeCombined, preRedacted: true } : {}),
           });
         }
       } else if (result!.data !== undefined) {
@@ -2999,7 +3028,7 @@ export function createMcpActionRunner(deps: {
           .filter(Boolean)
           .join('\n');
         if (!entry.outputTail && combined) {
-          entry.outputTail = redactSecretText(combined).slice(-MAX_OUTPUT_TAIL_CHARS);
+          entry.outputTail = combined.slice(-MAX_OUTPUT_TAIL_CHARS);
         }
       }
       if (fgShellRunId) {
@@ -3198,6 +3227,11 @@ export function createMcpActionRunner(deps: {
 
     return finalResult;
     } finally {
+      flushStreamRedactors();
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+      }
+      flushChunks();
       if (meta?.signal && onCallerAbortShell) {
         meta.signal.removeEventListener('abort', onCallerAbortShell);
       }

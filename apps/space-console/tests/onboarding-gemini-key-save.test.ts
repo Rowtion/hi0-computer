@@ -4,6 +4,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import {
+  resolveOnboardingGeminiModel,
   runDirectWakeWithGeminiActivation,
   saveOnboardingGeminiKey,
 } from '../src/onboarding/gemini-key-save';
@@ -95,6 +96,54 @@ test('Hi0Onboarding Act 0 handleVerifyGeminiKeyAndWake uses saveOnboardingGemini
     1,
     'handleVerifyGeminiKeyAndWake must call /api/gemini/key at most once',
   );
+  assert.ok(
+    fnBody.includes('resolveOnboardingGeminiModel(') && fnBody.includes('keyData.discoveredModels'),
+    'handleVerifyGeminiKeyAndWake must reuse discoveredModels from /api/gemini/key before falling back to fetchManagedProviderModels',
+  );
+});
+
+test('resolveOnboardingGeminiModel skips fallback probe when /api/gemini/key returns discoveredModels', async () => {
+  let fallbackCalls = 0;
+  const fallbackFetch = async () => {
+    fallbackCalls += 1;
+    return { ok: true, models: [{ id: 'gemini-2.5-flash' }] };
+  };
+
+  const publicModel = await resolveOnboardingGeminiModel(
+    ['gemini-2.5-flash', 'gemini-2.5-pro'],
+    fallbackFetch,
+  );
+  assert.equal(publicModel, 'gemini-2.5-pro');
+  assert.equal(fallbackCalls, 0);
+
+  const internalModel = await resolveOnboardingGeminiModel(
+    ['gemini-4-neon', 'gemini-2.5-pro'],
+    fallbackFetch,
+  );
+  assert.equal(internalModel, 'auto');
+  assert.equal(fallbackCalls, 0);
+});
+
+test('resolveOnboardingGeminiModel falls back to fetchManagedProviderModels when discoveredModels is absent or empty', async () => {
+  let fallbackCalls = 0;
+  const fallbackFetch = async () => {
+    fallbackCalls += 1;
+    return { ok: true, models: [{ id: 'gemini-2.5-flash' }, { id: 'gemini-3-pro' }] };
+  };
+
+  const whenUndefined = await resolveOnboardingGeminiModel(undefined, fallbackFetch);
+  assert.equal(whenUndefined, 'gemini-3-pro');
+  assert.equal(fallbackCalls, 1);
+
+  const whenEmpty = await resolveOnboardingGeminiModel([], fallbackFetch);
+  assert.equal(whenEmpty, 'gemini-3-pro');
+  assert.equal(fallbackCalls, 2);
+
+  const whenFallbackFails = await resolveOnboardingGeminiModel([], async () => ({
+    ok: false,
+    models: [],
+  }));
+  assert.equal(whenFallbackFails, 'gemini-2.5-pro');
 });
 
 test('runDirectWakeWithGeminiActivation resolves a public model and activates Gemini when active provider is unconfigured', async () => {
@@ -416,4 +465,203 @@ test('Hi0Onboarding tracks activeProviderConfigured and wires handleDirectWakeCl
     readyPanelBody.includes('{voiceKeyError ? ('),
     'geminiVoiceAlreadyReady panel must display voiceKeyError on Act 0 activation failure',
   );
+});
+
+test('runDirectWakeWithGeminiActivation prepares audio synchronously before awaiting ensureSpaceInitialized and cancels on failure', async () => {
+  const failEvents: string[] = [];
+  let resolveSpace!: (ok: boolean) => void;
+  const pendingSpace = new Promise<boolean>((resolve) => {
+    resolveSpace = resolve;
+  });
+
+  const failPromise = runDirectWakeWithGeminiActivation({
+    silent: false,
+    reconfigureMode: false,
+    geminiVoiceAlreadyReady: true,
+    activeProviderConfigured: true,
+    spaceInitialized: false,
+    ensureSpaceInitialized: () => {
+      failEvents.push('ensureSpace');
+      return pendingSpace;
+    },
+    onPrepareVoiceBootstrap: (opts) => {
+      failEvents.push(`prepare:${String(opts?.silent)}`);
+    },
+    onCancelVoiceBootstrapPrep: () => {
+      failEvents.push('cancel');
+    },
+    onStartSaving: () => {
+      failEvents.push('startSaving');
+    },
+    onFinishSaving: () => {
+      failEvents.push('finishSaving');
+    },
+    onError: () => {
+      failEvents.push('error');
+    },
+    fetchModels: async () => {
+      throw new Error('should not fetch models when active provider is configured');
+    },
+    fetchFn: async () => {
+      throw new Error('should not save provider config when active provider is configured');
+    },
+    fallbackError: 'Fallback save error',
+    networkError: 'Network error',
+    onActivated: () => {
+      failEvents.push('activated');
+    },
+    onProceed: () => {
+      failEvents.push('proceed');
+    },
+  });
+
+  // Audio prep must run synchronously inside the click handler before awaiting space init
+  assert.deepEqual(failEvents, ['prepare:false', 'startSaving', 'ensureSpace']);
+
+  resolveSpace(false);
+  const failOk = await failPromise;
+  assert.equal(failOk, false);
+  assert.deepEqual(failEvents, ['prepare:false', 'startSaving', 'ensureSpace', 'cancel', 'finishSaving']);
+
+  // Succeeding ensureSpaceInitialized proceeds to wake without cancelling prep
+  const okEvents: string[] = [];
+  const ok = await runDirectWakeWithGeminiActivation({
+    silent: true,
+    reconfigureMode: false,
+    geminiVoiceAlreadyReady: true,
+    activeProviderConfigured: true,
+    spaceInitialized: false,
+    ensureSpaceInitialized: async () => {
+      okEvents.push('ensureSpace');
+      return true;
+    },
+    onPrepareVoiceBootstrap: (opts) => {
+      okEvents.push(`prepare:${String(opts?.silent)}`);
+    },
+    onCancelVoiceBootstrapPrep: () => {
+      okEvents.push('cancel');
+    },
+    onStartSaving: () => {
+      okEvents.push('startSaving');
+    },
+    onFinishSaving: () => {
+      okEvents.push('finishSaving');
+    },
+    onError: () => {
+      okEvents.push('error');
+    },
+    fetchModels: async () => ({ ok: true, models: [] }),
+    fetchFn: async () => ({ ok: true, json: async () => ({ ok: true }) }),
+    fallbackError: 'Fallback save error',
+    networkError: 'Network error',
+    onActivated: () => {},
+    onProceed: () => {
+      okEvents.push('proceed');
+    },
+  });
+
+  assert.equal(ok, true);
+  assert.deepEqual(okEvents, ['prepare:true', 'startSaving', 'ensureSpace', 'proceed', 'finishSaving']);
+
+  // Failed ensureSpaceInitialized after Gemini activation also cancels prep and blocks wake
+  const afterActivationEvents: string[] = [];
+  const afterActivationOk = await runDirectWakeWithGeminiActivation({
+    silent: false,
+    reconfigureMode: false,
+    geminiVoiceAlreadyReady: true,
+    activeProviderConfigured: false,
+    spaceInitialized: false,
+    ensureSpaceInitialized: async () => {
+      afterActivationEvents.push('ensureSpace');
+      return false;
+    },
+    onPrepareVoiceBootstrap: () => {
+      afterActivationEvents.push('prepare');
+    },
+    onCancelVoiceBootstrapPrep: () => {
+      afterActivationEvents.push('cancel');
+    },
+    onStartSaving: () => {
+      afterActivationEvents.push('startSaving');
+    },
+    onFinishSaving: () => {
+      afterActivationEvents.push('finishSaving');
+    },
+    onError: () => {
+      afterActivationEvents.push('error');
+    },
+    fetchModels: async () => ({ ok: true, models: [{ id: 'gemini-2.5-pro' }] }),
+    fetchFn: async () => ({ ok: true, json: async () => ({ ok: true }) }),
+    fallbackError: 'Fallback save error',
+    networkError: 'Network error',
+    onActivated: () => {
+      afterActivationEvents.push('activated');
+    },
+    onProceed: () => {
+      afterActivationEvents.push('proceed');
+    },
+  });
+
+  assert.equal(afterActivationOk, false);
+  assert.deepEqual(afterActivationEvents, [
+    'prepare',
+    'startSaving',
+    'activated',
+    'ensureSpace',
+    'cancel',
+    'finishSaving',
+  ]);
+});
+
+test('Hi0Onboarding gates all four Act 0 exits on ensureSpaceInitialized, shows wsError in Act 0 footer, and App.tsx guards dismissal', () => {
+  const onboardingSrc = readFileSync(ONBOARDING_SRC_PATH, 'utf8');
+  const appSrc = readFileSync(resolve(__dirname, '../src/App.tsx'), 'utf8');
+
+  // 1. handleAct0BrainSaved
+  const brainSavedIdx = onboardingSrc.indexOf('const handleAct0BrainSaved = useCallback(');
+  const skipAct0Idx = onboardingSrc.indexOf('const handleSkipAct0 = useCallback(', brainSavedIdx);
+  assert.ok(brainSavedIdx >= 0 && skipAct0Idx > brainSavedIdx);
+  const brainSavedBody = onboardingSrc.slice(brainSavedIdx, skipAct0Idx);
+  assert.ok(brainSavedBody.includes('await ensureSpaceInitialized()'));
+  assert.ok(brainSavedBody.includes('onCancelVoiceBootstrapPrep?.()'));
+
+  // 2. handleSkipAct0
+  const verifyIdx = onboardingSrc.indexOf('const handleVerifyGeminiKeyAndWake = useCallback(', skipAct0Idx);
+  assert.ok(verifyIdx > skipAct0Idx);
+  const skipAct0Body = onboardingSrc.slice(skipAct0Idx, verifyIdx);
+  assert.ok(skipAct0Body.includes('await ensureSpaceInitialized()'));
+  assert.ok(skipAct0Body.includes('onCancelVoiceBootstrapPrep?.()'));
+
+  // 3. handleVerifyGeminiKeyAndWake
+  const directWakeIdx = onboardingSrc.indexOf('const handleDirectWakeClick = useCallback(', verifyIdx);
+  assert.ok(directWakeIdx > verifyIdx);
+  const verifyBody = onboardingSrc.slice(verifyIdx, directWakeIdx);
+  assert.ok(verifyBody.includes('await ensureSpaceInitialized()'));
+  assert.ok(verifyBody.includes('onCancelVoiceBootstrapPrep?.()'));
+
+  // 4. handleDirectWakeClick
+  const saveVoiceIdx = onboardingSrc.indexOf('const handleSaveVoiceAndEnter = useCallback(', directWakeIdx);
+  assert.ok(saveVoiceIdx > directWakeIdx);
+  const directWakeBody = onboardingSrc.slice(directWakeIdx, saveVoiceIdx);
+  assert.ok(directWakeBody.includes('ensureSpaceInitialized'));
+  assert.ok(directWakeBody.includes('spaceInitialized:'));
+
+  // Footer renders wsError outside the showAct0KeyGate conditional
+  const footerIdx = onboardingSrc.indexOf('<footer className="hi0-os-ob__bottom">');
+  const footerEndIdx = onboardingSrc.indexOf('</footer>', footerIdx);
+  assert.ok(footerIdx >= 0 && footerEndIdx > footerIdx);
+  const footerBody = onboardingSrc.slice(footerIdx, footerEndIdx);
+  const wsErrIdx = footerBody.indexOf('className="hi0-os-ob__ws-err"');
+  const conditionalEndIdx = footerBody.indexOf(') : null}');
+  assert.ok(conditionalEndIdx >= 0 && wsErrIdx > conditionalEndIdx, 'wsError must render outside the showAct0KeyGate / !isReady ternary');
+
+  // App.tsx tracks spaceInitializedRef and guards handleStartVoiceBootstrap dismissal
+  assert.ok(appSrc.includes('const spaceInitializedRef = useRef(false);'));
+  assert.ok(appSrc.includes('spaceInitializedRef.current = initialized;'));
+  assert.ok(appSrc.includes('spaceInitializedRef.current = true;'));
+  const startVoiceIdx = appSrc.indexOf('const handleStartVoiceBootstrap = useCallback(');
+  const replayVoiceIdx = appSrc.indexOf('const handleReplayVoiceBootstrap = useCallback(', startVoiceIdx);
+  assert.ok(startVoiceIdx >= 0 && replayVoiceIdx > startVoiceIdx);
+  const startVoiceBody = appSrc.slice(startVoiceIdx, replayVoiceIdx);
+  assert.ok(startVoiceBody.includes('if (!spaceInitializedRef.current) return;'));
 });

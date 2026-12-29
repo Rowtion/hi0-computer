@@ -33,7 +33,7 @@ import {
   type CustomAgentSummary,
   type McpOsUser,
 } from '../stores/mcp-clients-store';
-import { Badge, Button, useLiveAnnouncer } from '../ui';
+import { Badge, Button, IconButton, useLiveAnnouncer } from '../ui';
 import { ExternalAgentAccessRow } from './ExternalAgentAccessRow';
 
 interface ExternalMcpSettingsSectionProps {
@@ -409,6 +409,7 @@ export function ExternalMcpSettingsSection({
     const isOpening = openingId === client.id;
     const copied = Boolean(copiedKeys[client.id]);
     const rowFeedback = feedback?.clientId === client.id ? feedback : null;
+    const clientContext = t('settings.actionContextSuffix', { name: meta.name });
 
     const statusTone =
       state === 'connected'
@@ -427,7 +428,7 @@ export function ExternalMcpSettingsSection({
             : t('settings.mcp.status.notInstalled');
 
     return (
-      <div
+      <li
         key={client.id}
         className="hi0-macset__row hi0-macset__row--col"
         data-mcp-client-row={client.id}
@@ -472,6 +473,7 @@ export function ExternalMcpSettingsSection({
                   variant="ghost"
                   loading={isTesting}
                   disabled={Boolean(testingId)}
+                  accessibleContext={clientContext}
                   data-action="test-mcp-client"
                   onClick={() => void handleTestClient(client)}
                 >
@@ -487,6 +489,7 @@ export function ExternalMcpSettingsSection({
                     variant="secondary"
                     loading={isOpening}
                     disabled={isOpening}
+                    accessibleContext={clientContext}
                     data-action="open-mcp-client"
                     onClick={() => void handleOpenClient(client.id)}
                   >
@@ -496,7 +499,7 @@ export function ExternalMcpSettingsSection({
                 ) : null}
 
                 {client.manualCommand ? (
-                  <Button
+                  <IconButton
                     size="sm"
                     variant="ghost"
                     className="hi0-macset__icon-act"
@@ -513,7 +516,7 @@ export function ExternalMcpSettingsSection({
                     ) : (
                       <Copy size={13} aria-hidden="true" />
                     )}
-                  </Button>
+                  </IconButton>
                 ) : null}
 
                 <Button
@@ -521,6 +524,7 @@ export function ExternalMcpSettingsSection({
                   variant="secondary"
                   loading={isBusy}
                   disabled={Boolean(busyId)}
+                  accessibleContext={clientContext}
                   data-action="disconnect-mcp-client"
                   onClick={() => void handleToggleClient(client)}
                 >
@@ -536,10 +540,10 @@ export function ExternalMcpSettingsSection({
                     variant="ghost"
                     loading={isCopying}
                     disabled={Boolean(copyingId)}
+                    accessibleContext={clientContext}
                     data-action="copy-client-config"
                     onClick={() => void handleCopyManualConfig(client)}
                     title={t('settings.mcp.copyManualConfig')}
-                    aria-label={`${t('settings.mcp.copyManualConfig')} — ${meta.name}`}
                   >
                     {copied ? (
                       <Check size={13} aria-hidden="true" />
@@ -555,6 +559,7 @@ export function ExternalMcpSettingsSection({
                   variant={client.detected || client.needsUpgrade ? 'primary' : 'secondary'}
                   loading={isBusy}
                   disabled={Boolean(busyId)}
+                  accessibleContext={clientContext}
                   data-action="connect-mcp-client"
                   onClick={() => void handleToggleClient(client)}
                 >
@@ -580,7 +585,7 @@ export function ExternalMcpSettingsSection({
             {rowFeedback.text}
           </div>
         ) : null}
-      </div>
+      </li>
     );
   };
 
@@ -609,8 +614,8 @@ export function ExternalMcpSettingsSection({
             <span>{t('common.refresh')}</span>
           </Button>
         </div>
-        <div className="hi0-macset__group">
-          {!store.loaded && discoveryError && detectedOrConfigured.length === 0 ? (
+        {!store.loaded && discoveryError && detectedOrConfigured.length === 0 ? (
+          <div className="hi0-macset__group">
             <div className="hi0-macset__row" data-mcp-discovery-error="true">
               <div className="hi0-macset__mcp-error-card" role="alert">
                 <div className="hi0-macset__mcp-error-main">
@@ -642,74 +647,94 @@ export function ExternalMcpSettingsSection({
                 </Button>
               </div>
             </div>
-          ) : !store.loaded && detectedOrConfigured.length === 0 ? (
+          </div>
+        ) : !store.loaded && detectedOrConfigured.length === 0 ? (
+          <div className="hi0-macset__group">
             <div className="hi0-macset__row">
               <div className="hi0-macset__row-left">
                 <LoaderCircle size={15} className="hi0-spin" aria-hidden="true" />
                 <span className="hi0-macset__row-sub">{t('settings.mcp.testing')}</span>
               </div>
             </div>
-          ) : (
-            <>
-              {store.loaded && discoveryError ? (
-                <div className="hi0-macset__row" data-mcp-refresh-warning="true">
-                  <div className="hi0-macset__mcp-refresh-warning" role="alert">
-                    <div className="hi0-macset__mcp-error-main">
-                      <AlertCircle
-                        size={16}
-                        className="hi0-macset__mcp-error-icon"
-                        aria-hidden="true"
-                      />
-                      <div className="hi0-macset__mcp-error-body">
-                        <span className="hi0-macset__mcp-error-title">
-                          {t('settings.mcp.discoveryRefreshWarning')}
-                        </span>
-                        <TechnicalDetailsDisclosure
-                          compact
-                          details={discoveryError.technicalDetail}
-                        />
-                      </div>
-                    </div>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      loading={store.loading || refreshing}
-                      disabled={store.loading || refreshing}
-                      data-action="retry-mcp-discovery"
-                      onClick={() => void handleRetryDiscovery()}
-                    >
-                      <RefreshCw size={13} aria-hidden="true" />
-                      <span>{t('settings.mcp.retryDiscovery')}</span>
-                    </Button>
-                  </div>
-                </div>
-              ) : null}
-              {detectedOrConfigured.length > 0 ? (
-                detectedOrConfigured.map(renderClientRow)
-              ) : (
-                <div className="hi0-macset__row">
-                  <div className="hi0-macset__row-text">
-                    <span className="hi0-macset__row-title">
-                      {t('settings.mcp.noneDetectedRow')}
+          </div>
+        ) : store.loaded && discoveryError ? (
+          <div className="hi0-macset__group">
+            <div className="hi0-macset__row" data-mcp-refresh-warning="true">
+              <div className="hi0-macset__mcp-refresh-warning" role="alert">
+                <div className="hi0-macset__mcp-error-main">
+                  <AlertCircle
+                    size={16}
+                    className="hi0-macset__mcp-error-icon"
+                    aria-hidden="true"
+                  />
+                  <div className="hi0-macset__mcp-error-body">
+                    <span className="hi0-macset__mcp-error-title">
+                      {t('settings.mcp.discoveryRefreshWarning')}
                     </span>
-                    <span className="hi0-macset__row-sub">{t('settings.mcp.emptyHint')}</span>
+                    <TechnicalDetailsDisclosure
+                      compact
+                      details={discoveryError.technicalDetail}
+                    />
                   </div>
                 </div>
-              )}
-            </>
-          )}
-        </div>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  loading={store.loading || refreshing}
+                  disabled={store.loading || refreshing}
+                  data-action="retry-mcp-discovery"
+                  onClick={() => void handleRetryDiscovery()}
+                >
+                  <RefreshCw size={13} aria-hidden="true" />
+                  <span>{t('settings.mcp.retryDiscovery')}</span>
+                </Button>
+              </div>
+            </div>
+            {detectedOrConfigured.length > 0 ? (
+              <ul className="hi0-macset__group" role="list">
+                {detectedOrConfigured.map(renderClientRow)}
+              </ul>
+            ) : (
+              <div className="hi0-macset__row">
+                <div className="hi0-macset__row-text">
+                  <span className="hi0-macset__row-title">
+                    {t('settings.mcp.noneDetectedRow')}
+                  </span>
+                  <span className="hi0-macset__row-sub">{t('settings.mcp.emptyHint')}</span>
+                </div>
+              </div>
+            )}
+          </div>
+        ) : detectedOrConfigured.length > 0 ? (
+          <ul className="hi0-macset__group" role="list">
+            {detectedOrConfigured.map(renderClientRow)}
+          </ul>
+        ) : (
+          <div className="hi0-macset__group">
+            <div className="hi0-macset__row">
+              <div className="hi0-macset__row-text">
+                <span className="hi0-macset__row-title">
+                  {t('settings.mcp.noneDetectedRow')}
+                </span>
+                <span className="hi0-macset__row-sub">{t('settings.mcp.emptyHint')}</span>
+              </div>
+            </div>
+          </div>
+        )}
       </section>
 
       {store.customUsers.length > 0 ? (
         <section className="hi0-macset__section" data-section="mcp-clients-custom">
           <h3 className="hi0-macset__section-label">{t('settings.mcp.registeredSection')}</h3>
-          <div className="hi0-macset__group">
+          <ul className="hi0-macset__group" role="list">
             {store.customUsers.map((user) => {
               const isRemoving = removingCustomId === user.id;
               const rowFeedback = feedback?.clientId === user.id ? feedback : null;
+              const customAgentContext = t('settings.actionContextSuffix', {
+                name: user.displayName,
+              });
               return (
-                <div
+                <li
                   key={user.id}
                   className="hi0-macset__row hi0-macset__row--col"
                   data-mcp-custom-row={user.id}
@@ -737,6 +762,7 @@ export function ExternalMcpSettingsSection({
                         variant="ghost"
                         loading={isRemoving}
                         disabled={Boolean(removingCustomId)}
+                        accessibleContext={customAgentContext}
                         data-action="remove-custom-mcp-user"
                         onClick={() => void handleRemoveCustomAgent(user)}
                       >
@@ -750,17 +776,19 @@ export function ExternalMcpSettingsSection({
                       {rowFeedback.text}
                     </div>
                   ) : null}
-                </div>
+                </li>
               );
             })}
-          </div>
+          </ul>
         </section>
       ) : null}
 
       {otherClients.length > 0 ? (
         <section className="hi0-macset__section" data-section="mcp-clients-other">
           <h3 className="hi0-macset__section-label">{t('settings.mcp.customAddLabel')}</h3>
-          <div className="hi0-macset__group">{otherClients.map(renderClientRow)}</div>
+          <ul className="hi0-macset__group" role="list">
+            {otherClients.map(renderClientRow)}
+          </ul>
         </section>
       ) : null}
     </>

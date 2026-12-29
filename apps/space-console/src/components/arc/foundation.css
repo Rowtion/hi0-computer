@@ -89,6 +89,6 @@
 [data-hi0-theme="dark"] .arc-ui {
   color-scheme: dark;
   --control-thumb-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.35), 0 1px 2px rgba(0, 0, 0, 0.42), 0 2px 4px rgba(0, 0, 0, 0.24);
-  --focus-ring: var(--hi0-focus-ring, #2474DB);
-  --focus-outline: var(--hi0-focus-ring, #2474DB);
+  --focus-ring: var(--hi0-focus-ring, #A8C7FA);
+  --focus-outline: var(--hi0-focus-ring, #A8C7FA);
 }

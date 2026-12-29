@@ -1,3 +1,4 @@
+import { collapseIntraCjkWhitespace, sanitizeLiveTranscriptText } from '@hi0/protocol';
 import type { LiveVoiceCaption } from './useLiveDuplexVoice';
 
 /** Auto-fade TTL (`4.5 s`) for completed caption tracks so finished lines clear cleanly. */
@@ -5,10 +6,6 @@ export const LIVE_CAPTION_COMPLETED_TTL_MS = 4_500;
 
 const CJK_CAPTION_CHAR_TEST =
   /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/;
-const INTRA_CJK_WHITESPACE_REGEX =
-  /([\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])\s+(?=[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])/g;
-const LIVE_CAPTION_CONTROL_TAG_RE =
-  /<\/?(?:hidden|noise|silence|inaudible|music|laughter|cough|applause|breathing|sigh|ctrl\d+)[^>]*>/gi;
 
 function measureCaptionDisplayUnits(str: string): number {
   let units = 0;
@@ -29,11 +26,9 @@ function measureCaptionDisplayUnits(str: string): number {
  *   sentence/clause boundary to the newest 1–2 lines.
  */
 export function formatRollingLiveCaption(raw: string, maxUnits = 132): string {
-  const clean = raw
-    .replace(LIVE_CAPTION_CONTROL_TAG_RE, '')
-    .replace(/\s+/g, ' ')
-    .replace(INTRA_CJK_WHITESPACE_REGEX, '$1')
-    .trim();
+  const clean = collapseIntraCjkWhitespace(
+    sanitizeLiveTranscriptText(raw).replace(/\s+/g, ' '),
+  ).trim();
   if (!clean) return '';
   if (measureCaptionDisplayUnits(clean) <= maxUnits) {
     return clean;

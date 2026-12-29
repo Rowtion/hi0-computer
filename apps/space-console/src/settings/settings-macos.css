@@ -218,14 +218,21 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
   border-radius: var(--md-sys-shape-corner-xl);
   background: var(--md-sys-color-surface-container);
   border: 0;
   overflow: hidden;
 }
 
-.hi0-macset__group:has(> .hi0-macset__row, > .hi0-macset__row-block, > .hi0-conn-card, > .hi0-macset__diag-item) {
+.hi0-macset__group:has(> .hi0-macset__row, > .hi0-macset__row-block, > .hi0-macset__group, > .hi0-conn-card, > .hi0-macset__diag-item) {
   background: transparent;
+}
+
+.hi0-macset__group > .hi0-macset__group {
+  border-radius: 0;
 }
 
 .hi0-macset__row {
@@ -470,7 +477,6 @@
   color: var(--md-sys-color-on-surface);
   text-align: left;
   cursor: pointer;
-  outline: none;
   user-select: none;
   transition: background-color 110ms var(--md-sys-motion-easing-standard);
 }
@@ -478,6 +484,18 @@
 .hi0-macset__copy-item[data-highlighted],
 .hi0-macset__copy-item:hover {
   background: var(--md-sys-color-surface-container-highest);
+}
+
+.hi0-macset__copy-item[data-highlighted]:not([data-disabled]) {
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--hi0-accent));
+  outline-offset: -2px;
+}
+
+@media (forced-colors: active) {
+  .hi0-macset__copy-item[data-highlighted]:not([data-disabled]) {
+    outline: var(--hi0-focus-ring-width, 2px) solid Highlight;
+    outline-offset: -2px;
+  }
 }
 
 .hi0-macset__copy-item[data-disabled] {
@@ -722,6 +740,12 @@
 }
 
 .hi0-macset__theme-preview {
+  --hi0-theme-preview-light-bg: var(--hi0-preview-light-surface);
+  --hi0-theme-preview-light-win: var(--hi0-preview-light-window);
+  --hi0-theme-preview-light-ink: var(--hi0-preview-light-ink);
+  --hi0-theme-preview-dark-bg: var(--hi0-preview-dark-surface);
+  --hi0-theme-preview-dark-win: var(--hi0-preview-dark-window);
+  --hi0-theme-preview-dark-ink: var(--hi0-preview-dark-ink);
   position: relative;
   width: 100%;
   aspect-ratio: 16 / 10;
@@ -738,23 +762,13 @@
 }
 
 .hi0-macset__theme-preview--light {
-  background: var(--md-sys-color-inverse-surface);
-  color: var(--md-sys-color-inverse-primary);
-}
-
-:root[data-theme='light'] .hi0-macset__theme-preview--light {
-  background: var(--md-sys-color-surface-container-lowest);
-  color: var(--md-sys-color-primary);
+  background: var(--hi0-theme-preview-light-bg);
+  color: var(--hi0-theme-preview-light-ink);
 }
 
 .hi0-macset__theme-preview--dark {
-  background: var(--md-sys-color-surface-container-lowest);
-  color: var(--md-sys-color-primary);
-}
-
-:root[data-theme='light'] .hi0-macset__theme-preview--dark {
-  background: var(--md-sys-color-inverse-surface);
-  color: var(--md-sys-color-inverse-on-surface);
+  background: var(--hi0-theme-preview-dark-bg);
+  color: var(--hi0-theme-preview-dark-ink);
 }
 
 .hi0-macset__theme-preview--system {
@@ -769,12 +783,14 @@
 }
 
 .hi0-macset__theme-half--light {
-  background: var(--md-sys-color-surface-bright);
+  background: var(--hi0-theme-preview-light-bg);
+  color: var(--hi0-theme-preview-light-ink);
   clip-path: inset(0 50% 0 0);
 }
 
 .hi0-macset__theme-half--dark {
-  background: var(--md-sys-color-surface-container-lowest);
+  background: var(--hi0-theme-preview-dark-bg);
+  color: var(--hi0-theme-preview-dark-ink);
   clip-path: inset(0 0 0 50%);
 }
 
@@ -798,6 +814,16 @@
   flex-direction: column;
   gap: 5px;
   background: color-mix(in oklab, currentColor 10%, var(--md-sys-color-surface-container));
+}
+
+.hi0-macset__theme-win--light {
+  color: var(--hi0-theme-preview-light-ink);
+  background: color-mix(in oklab, var(--hi0-theme-preview-light-ink) 8%, var(--hi0-theme-preview-light-win));
+}
+
+.hi0-macset__theme-win--dark {
+  color: var(--hi0-theme-preview-dark-ink);
+  background: color-mix(in oklab, var(--hi0-theme-preview-dark-ink) 10%, var(--hi0-theme-preview-dark-win));
 }
 
 .hi0-macset__theme-dots {
@@ -1782,6 +1808,12 @@
   height: 18px;
   display: block;
   object-fit: contain;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .hi0-macset__mcp-brand-img--invert {
+    filter: invert(1);
+  }
 }
 
 :root[data-theme='dark'] .hi0-macset__mcp-brand-img--invert {
