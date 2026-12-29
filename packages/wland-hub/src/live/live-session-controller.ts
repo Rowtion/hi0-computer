@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import { performance } from 'node:perf_hooks';
 import {
@@ -127,6 +127,9 @@ interface LiveMcpRuntimeLike {
         from?: { x: number; y: number };
         to?: { x: number; y: number };
         label?: string;
+        refLabel?: string;
+        deltaY?: number;
+        keyLabel?: string;
       }) => void;
       sessionId?: string;
     },
@@ -495,10 +498,23 @@ export async function runLiveClientSession(
 
   let lastRealCursorPoint: { x: number; y: number } | null = null;
 
+  const isHostBrowserForegroundSurface = (): boolean => {
+    if (!deps.hostBrowser?.isRunning()) return false;
+    const shadow = deps.getShadow?.();
+    const visibleWaylandCount = shadow
+      ? shadow
+          .windows()
+          .filter((w) => !w.minimized && !w.hidden && w.width > 0 && w.height > 0).length
+      : 0;
+    return deps.hostBrowser.shouldPreferForDesktopScreenshot
+      ? deps.hostBrowser.shouldPreferForDesktopScreenshot(visibleWaylandCount)
+      : visibleWaylandCount === 0;
+  };
+
   const emitLiveAgentCursor = (opts: {
     summary: string;
     tool?: McpToolName;
-    windowKey?: 'host-browser' | 'stage';
+    windowKey?: string;
     kind?: ActivityHighlightKind;
     x?: number;
     y?: number;
@@ -507,6 +523,11 @@ export async function runLiveClientSession(
     from?: { x: number; y: number };
     to?: { x: number; y: number };
     durationMs?: number;
+    sessionId?: string;
+    targetId?: string;
+    refLabel?: string;
+    deltaY?: number;
+    keyLabel?: string;
   }): void => {
     if (cleanedUp || !deps.broadcastActivityEvent) return;
     const cleanSummary = redactSecretText(opts.summary).replace(/\s+/g, ' ').trim().slice(0, 72);
@@ -536,6 +557,11 @@ export async function runLiveClientSession(
         space: 'viewport_logical',
         kind: opts.kind ?? 'move',
         windowKey: opts.windowKey ?? 'stage',
+        sessionId: opts.sessionId ?? activeSessionId,
+        ...(opts.targetId ? { targetId: opts.targetId } : {}),
+        ...(opts.refLabel ? { refLabel: opts.refLabel } : {}),
+        ...(opts.deltaY !== undefined ? { deltaY: opts.deltaY } : {}),
+        ...(opts.keyLabel ? { keyLabel: opts.keyLabel } : {}),
         durationMs: opts.durationMs ?? 2400,
       },
     });
@@ -573,10 +599,12 @@ export async function runLiveClientSession(
         onHighlight: (rect) => {
           const cx = Math.round(rect.to?.x ?? rect.x + rect.width / 2);
           const cy = Math.round(rect.to?.y ?? rect.y + rect.height / 2);
-          const resolvedWindowKey: 'host-browser' | 'stage' =
-            rect.windowKey === 'host-browser'
-              ? 'host-browser'
-              : !rect.windowKey && deps.hostBrowser?.isRunning()
+          // Preserve real Wayland window keys (e.g. `c1s3`) so WlandStage renders in exact window bounds
+          // instead of clamping native apps onto the synthetic 1000x1000 `stage` fallback!
+          const resolvedWindowKey: string =
+            rect.windowKey
+              ? rect.windowKey
+              : isHostBrowserForegroundSurface()
                 ? 'host-browser'
                 : 'stage';
           const fallbackLabel =
@@ -584,9 +612,13 @@ export async function runLiveClientSession(
               ? isZhUi
                 ? '操作指针'
                 : 'Pointer action'
-              : isZhUi
-                ? '操作界面元素'
-                : 'Clicking control';
+              : tool === 'ui_type'
+                ? isZhUi
+                  ? '输入文本'
+                  : 'Typing text'
+                : isZhUi
+                  ? '操作界面元素'
+                  : 'Clicking control';
           emitLiveAgentCursor({
             summary: rect.label?.trim() || fallbackLabel,
             tool,
@@ -598,8 +630,12 @@ export async function runLiveClientSession(
             height: rect.height,
             ...(rect.from ? { from: rect.from } : {}),
             to: { x: cx, y: cy },
+            sessionId: activeSessionId,
+            ...(rect.refLabel ? { refLabel: rect.refLabel } : {}),
+            ...(rect.deltaY !== undefined ? { deltaY: rect.deltaY } : {}),
+            ...(rect.keyLabel ? { keyLabel: rect.keyLabel } : {}),
             durationMs:
-              rect.kind === 'drag' || rect.kind === 'stroke' ? 1200 : 650,
+              rect.kind === 'drag' || rect.kind === 'stroke' ? 1200 : 750,
           });
         },
       });
@@ -630,28 +666,75 @@ export async function runLiveClientSession(
       return {
         ...(typeof rec.ref === 'string' ? { ref: rec.ref } : {}),
         ...(typeof rec.role === 'string' ? { role: rec.role } : {}),
-        ...(typeof rec.name === 'string' && rec.name.trim() ? { name: rec.name.trim().slice(0, 80) } : {}),
+        ...(typeof rec.name === 'string' && rec.name.trim()
+          ? { name: rec.name.trim().slice(0, 80) }
+          : {}),
         ...(typeof rec.text === 'string' && rec.text.trim() && rec.text !== rec.name
           ? { text: rec.text.trim().slice(0, 60) }
           : {}),
+        ...(typeof rec.value === 'string' && rec.value !== ''
+          ? { value: rec.value.slice(0, 60) }
+          : {}),
+        ...(typeof rec.inputType === 'string' && rec.inputType ? { inputType: rec.inputType } : {}),
+        ...(typeof rec.checked === 'boolean' ? { checked: rec.checked } : {}),
+        ...(typeof rec.selected === 'boolean' ? { selected: rec.selected } : {}),
+        ...(rec.disabled === true ? { disabled: true } : {}),
         ...(typeof rec.x === 'number' ? { x: Math.round(rec.x) } : {}),
         ...(typeof rec.y === 'number' ? { y: Math.round(rec.y) } : {}),
-        ...(typeof rec.width === 'number' ? { w: Math.round(rec.width) } : {}),
-        ...(typeof rec.height === 'number' ? { h: Math.round(rec.height) } : {}),
+        ...(typeof rec.width === 'number' ? { width: Math.round(rec.width) } : {}),
+        ...(typeof rec.height === 'number' ? { height: Math.round(rec.height) } : {}),
         ...(rec.inViewport === false ? { inViewport: false } : {}),
       };
     });
+    const rawChannel = typeof rawObserve.channel === 'string' ? rawObserve.channel : undefined;
+    const rawVp =
+      rawObserve.viewport && typeof rawObserve.viewport === 'object'
+        ? (rawObserve.viewport as { width?: unknown; height?: unknown })
+        : undefined;
     const hbVp = deps.hostBrowser?.getStatus?.()?.viewport;
+    const resolvedViewport =
+      typeof rawVp?.width === 'number' &&
+      rawVp.width > 0 &&
+      typeof rawVp?.height === 'number' &&
+      rawVp.height > 0
+        ? { width: Math.round(rawVp.width), height: Math.round(rawVp.height) }
+        : rawChannel === 'atspi'
+          ? { width: 1280, height: 800 }
+          : hbVp && hbVp.width > 0 && hbVp.height > 0
+            ? { width: hbVp.width, height: hbVp.height }
+            : { width: 1280, height: 800 };
+    const rawTextSample =
+      typeof rawObserve.textSample === 'string' && rawObserve.textSample.trim()
+        ? rawObserve.textSample.replace(/\s+/g, ' ').trim().slice(0, 240)
+        : undefined;
     return {
       ok: rawObserve.ok !== false,
       ...(typeof rawObserve.url === 'string' ? { url: rawObserve.url } : {}),
-      ...(typeof rawObserve.title === 'string' ? { title: rawObserve.title } : {}),
-      ...(typeof rawObserve.channel === 'string' ? { channel: rawObserve.channel } : {}),
-      ...(typeof rawObserve.app === 'string' ? { app: rawObserve.app } : {}),
-      viewport:
-        hbVp && hbVp.width > 0 && hbVp.height > 0
-          ? { width: hbVp.width, height: hbVp.height }
-          : { width: 1280, height: 800 },
+      ...(typeof rawObserve.title === 'string'
+        ? { title: rawObserve.title }
+        : typeof rawObserve.windowTitle === 'string'
+          ? { title: rawObserve.windowTitle }
+          : {}),
+      ...(rawChannel ? { channel: rawChannel } : {}),
+      ...(typeof rawObserve.coordinateSpace === 'string'
+        ? { coordinateSpace: rawObserve.coordinateSpace }
+        : {}),
+      ...(typeof rawObserve.app === 'string'
+        ? { app: rawObserve.app }
+        : typeof rawObserve.appName === 'string'
+          ? { app: rawObserve.appName }
+          : {}),
+      ...(typeof rawObserve.windowId === 'string' ? { windowId: rawObserve.windowId } : {}),
+      ...(rawObserve.modalBlocking === true
+        ? {
+            modalBlocking: true,
+            ...(typeof rawObserve.modalTitle === 'string' && rawObserve.modalTitle
+              ? { modalTitle: rawObserve.modalTitle }
+              : {}),
+          }
+        : {}),
+      ...(rawTextSample ? { textSample: rawTextSample } : {}),
+      viewport: resolvedViewport,
       nodeCount: compactNodes.length,
       nodes: compactNodes,
     };
@@ -813,6 +896,14 @@ export async function runLiveClientSession(
   const actionArbiter = new LiveActionArbiter({
     arbiter: deps.arbiter,
     getCleanFrameDigest: () => {
+      if (isHostBrowserForegroundSurface()) {
+        const latest = deps.hostBrowser?.getLatestScreencastJpeg?.();
+        if (latest && latest.buffer && latest.buffer.byteLength > 0) {
+          const sha1 = createHash('sha1').update(latest.buffer).digest('hex');
+          return `hb:${latest.targetId ?? 'active'}:${sha1}`;
+        }
+        return null;
+      }
       const shadow = deps.getShadow?.();
       if (!shadow || typeof shadow.getDesktopFrameDigest !== 'function') return null;
       try {
@@ -1415,6 +1506,7 @@ export async function runLiveClientSession(
               ...(deltaY !== undefined ? { deltaY } : {}),
               ...(input.submit === true ? { submit: true } : {}),
               ...(input.app ? { app: input.app } : {}),
+              ...(input.confirm === true ? { confirm: true } : {}),
             });
           },
         );
@@ -2135,6 +2227,21 @@ export async function runLiveClientSession(
       // Never invoke `ui_observe` or capture stage screenshots on a clean empty desktop:
       // calling default-CDP `ui_observe` when no browser/window is open would cold-launch
       // Host Chrome (and attach the Wayland shadow viewer) on any casual greeting!
+      const captureActiveSidecarFrameBase64 = async (): Promise<string | null> => {
+        if (isHostBrowserForegroundSurface()) {
+          const cached = deps.hostBrowser?.getLatestScreencastJpeg?.();
+          if (
+            cached?.buffer &&
+            cached.buffer.byteLength > 0 &&
+            cached.buffer.byteLength <= 180 * 1024
+          ) {
+            return cached.buffer.toString('base64');
+          }
+        }
+        const compact = await visionStreamer.captureCompactStageJpeg(activeSessionId).catch(() => null);
+        return compact?.data || null;
+      };
+
       const hasAnyOpenWindow = browserRunning || liveOpenWindows.length > 0;
       const hasMcpRuntime = Boolean(deps.getMcpRuntime?.());
       const [observedRaw, liveFrame] = hasAnyOpenWindow
@@ -2144,14 +2251,7 @@ export async function runLiveClientSession(
               : browserRunning
                 ? reflexActuators.probeActivePageState().catch(() => null)
                 : Promise.resolve(null),
-            (async (): Promise<string | null> => {
-              const cached = deps.hostBrowser?.getLatestScreencastJpeg?.();
-              if (cached?.buffer && cached.buffer.byteLength > 0 && cached.buffer.byteLength <= 180 * 1024) {
-                return cached.buffer.toString('base64');
-              }
-              const compact = await visionStreamer.captureCompactStageJpeg(activeSessionId).catch(() => null);
-              return compact?.data || null;
-            })(),
+            captureActiveSidecarFrameBase64(),
           ])
         : [null, null];
       if (isSuperseded()) return;
@@ -2407,13 +2507,7 @@ export async function runLiveClientSession(
                 return isDialogOrNewConfirm;
               });
               if (hasConfirmCue && postObsRaw) {
-                const cachedAfter = deps.hostBrowser?.getLatestScreencastJpeg?.();
-                const afterFrame =
-                  cachedAfter?.buffer &&
-                  cachedAfter.buffer.byteLength > 0 &&
-                  cachedAfter.buffer.byteLength <= 180 * 1024
-                    ? cachedAfter.buffer.toString('base64')
-                    : null;
+                const afterFrame = await captureActiveSidecarFrameBase64();
                 const step2 = await queryHeliumToolSidecar({
                   apiKey,
                   baseUrl: effectiveBaseUrl,

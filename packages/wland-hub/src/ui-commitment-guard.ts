@@ -133,11 +133,63 @@ export function buildCdpHelperKey(prefix: string, expression: string): string {
 
 /**
  * Parameterized zero-side-effect DOM helper checking whether `document.activeElement` (or an
- * element at `(pt.x, pt.y)`) is a password or payment-card secret input field.
+ * element at `(pt.x, pt.y)`) — piercing open shadow roots AND same-origin `<iframe>`/`<frame>`
+ * elements — is a password or payment-card secret input field.
  */
 export const DETECT_DOM_SECRET_FIELD_EXPRESSION = `(pt) => {
   ${DOM_SECRET_FIELD_CHECK_HELPER}
-  const el = pt ? document.elementFromPoint(pt.x, pt.y) : document.activeElement;
+  let el = null;
+  if (pt) {
+    let doc = document;
+    let px = pt.x;
+    let py = pt.y;
+    for (let d = 0; d < 16 && doc; d += 1) {
+      const hit =
+        doc === document
+          ? (typeof document.elementFromPoint === 'function' ? document.elementFromPoint(px, py) : null)
+          : (typeof doc.elementFromPoint === 'function' ? doc.elementFromPoint(px, py) : null);
+      if (!hit || hit === el) break;
+      el = hit;
+      if (el.shadowRoot && typeof el.shadowRoot.elementFromPoint === 'function') {
+        const inner = el.shadowRoot.elementFromPoint(px, py);
+        if (inner && inner !== el) {
+          el = inner;
+          continue;
+        }
+      }
+      const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+      if (tag === 'IFRAME' || tag === 'FRAME') {
+        try {
+          if (el.contentDocument) {
+            const rect = el.getBoundingClientRect();
+            px -= rect.left;
+            py -= rect.top;
+            doc = el.contentDocument;
+            continue;
+          }
+        } catch {}
+      }
+      break;
+    }
+  } else {
+    el = document.activeElement;
+    for (let d = 0; d < 16 && el; d += 1) {
+      if (el.shadowRoot && el.shadowRoot.activeElement) {
+        el = el.shadowRoot.activeElement;
+        continue;
+      }
+      const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+      if (tag === 'IFRAME' || tag === 'FRAME') {
+        try {
+          if (el.contentDocument && el.contentDocument.activeElement) {
+            el = el.contentDocument.activeElement;
+            continue;
+          }
+        } catch {}
+      }
+      break;
+    }
+  }
   return classifyDomSecretElement(el);
 }`;
 

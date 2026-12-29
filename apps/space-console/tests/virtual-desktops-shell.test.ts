@@ -485,6 +485,91 @@ test('Pass 7b: Execution popover z-index exceeds subtitles, fades subtitles whil
   assert.match(appSrc, /subtitleSuppressed=\{workspacePopoverOpen\}/);
 });
 
+test('Top capsule 3-zone polish & IM running inline status: auto-compact tags ("2048 冲高分" -> "2048"), persistent center log trigger when idle, main-task visibility, and localized IM tool status', async () => {
+  const { Hi0WorkspaceStrip } = await import('../src/managed-agent/Hi0WorkspaceStrip');
+  const { Hi0ImPanel } = await import('../src/managed-agent/Hi0ImPanel');
+
+  // 1. "2048 冲高分" compresses to "2048", idle completed task still renders persistent center flow pill, 3 distinct zones
+  const idle2048 = makeTaskDesktop({
+    id: 'task_2048',
+    title: '2048 冲高分',
+    status: 'idle',
+    desktopSlot: 1,
+  });
+  const stripHtml = renderToStaticMarkup(
+    React.createElement(Hi0WorkspaceStrip, {
+      visible: true,
+      activeDesktopId: 'task_2048',
+      taskDesktops: [idle2048],
+      externalDesktops: [],
+      artifactSessionIds: new Set<string>(),
+      onSelectDesktop: () => undefined,
+      onCloseTaskDesktop: () => undefined,
+    }),
+  );
+  assert.match(stripHtml, /hi0-workspace-strip__zone--spaces/);
+  assert.match(stripHtml, /hi0-workspace-strip__zone--flow/);
+  assert.match(stripHtml, /hi0-workspace-strip__zone--switcher/);
+  assert.match(stripHtml, />2048<\/span>/);
+  assert.match(stripHtml, /data-execution-flow-trigger="true"/);
+  assert.match(stripHtml, /data-mission-control-trigger="true"/);
+
+  // 2. Main-space running task surfaces top capsule even with 0 background Task Desktops
+  const mainRun = makeTaskDesktop({
+    id: 'main_run',
+    sessionKind: 'main',
+    title: 'Main',
+    status: 'running',
+    desktopSlot: null,
+  });
+  const mainStripHtml = renderToStaticMarkup(
+    React.createElement(Hi0WorkspaceStrip, {
+      visible: true,
+      activeDesktopId: 'home',
+      taskDesktops: [],
+      externalDesktops: [],
+      mainRunningTask: mainRun,
+      artifactSessionIds: new Set<string>(),
+      onSelectDesktop: () => undefined,
+      onCloseTaskDesktop: () => undefined,
+    }),
+  );
+  assert.match(mainStripHtml, /data-workspace-strip="true"/);
+  assert.match(mainStripHtml, /data-running="true"/);
+
+  // 3. Hi0ImRunningStatus localizes tool names (never leaks `hi0_execute`) and stays visible under streaming prose during active tool calls
+  const imHtml = renderToStaticMarkup(
+    React.createElement(Hi0ImPanel, {
+      configured: true,
+      session: {
+        ...mainRun,
+        messages: [],
+      },
+      streaming: {
+        sessionId: 'main_run',
+        startedAt: Date.now() - 3_000,
+        text: '正在为你整理结果…',
+        thought: '',
+        tools: [
+          {
+            callId: 'c_exec_1',
+            toolName: 'hi0_execute',
+            status: 'running',
+            startedAt: Date.now() - 2_000,
+          },
+        ],
+      },
+      onSendPrompt: () => undefined,
+      onCancel: () => undefined,
+      onAnswerQuestion: () => undefined,
+    }),
+  );
+  assert.match(imHtml, /正在为你整理结果…/);
+  assert.match(imHtml, /data-im-running-status="true"/);
+  assert.match(imHtml, /hi0-im__typing--followup/);
+  assert.doesNotMatch(imHtml, /hi0_execute/);
+});
+
 test('Hi0WorkspaceStrip recedes on full-screen modals, disables pointer events and focus, and respects reduced motion', async () => {
   const { Hi0WorkspaceStrip } = await import('../src/managed-agent/Hi0WorkspaceStrip');
   const runningTask = makeTaskDesktop({
