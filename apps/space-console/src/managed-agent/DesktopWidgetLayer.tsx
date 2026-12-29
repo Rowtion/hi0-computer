@@ -160,10 +160,11 @@ export function DesktopWidgetLayer({
     void import('../artifacts/artifact-api').then(({ getArtifactDetail }) => {
       if (cancelled) return;
       for (const id of missingIds) {
-        void getArtifactDetail(id).then((detail) => {
-          if (!cancelled && detail?.previewUrl) {
+        void getArtifactDetail(id).then((res) => {
+          if (!cancelled && res.ok && res.data.previewUrl) {
+            const previewUrl = res.data.previewUrl;
             setArtifactPreviewById((prev) =>
-              prev[id] === detail.previewUrl ? prev : { ...prev, [id]: detail.previewUrl! },
+              prev[id] === previewUrl ? prev : { ...prev, [id]: previewUrl },
             );
           }
         });

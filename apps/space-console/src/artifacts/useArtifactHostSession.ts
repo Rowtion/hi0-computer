@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import {
   buildArtifactVersionPreviewUrl,
   getArtifactDetail,
@@ -11,6 +11,8 @@ import {
   type ArtifactViewportPreset,
 } from './artifact-api';
 import type { ArtifactInspectorTab } from './ArtifactInspectorDrawer';
+
+export type ArtifactDetailStatus = 'loading' | 'ready' | 'not_found' | 'error';
 
 export interface UseArtifactHostSessionOptions {
   artifactId: string | null;
@@ -28,6 +30,10 @@ export function useArtifactHostSession({
   onEscapeFromIframe,
 }: UseArtifactHostSessionOptions) {
   const [detail, setDetail] = useState<ArtifactDetailResponse | null>(null);
+  const [detailStatus, setDetailStatus] = useState<ArtifactDetailStatus>(
+    artifactId ? 'loading' : 'ready',
+  );
+  const [detailError, setDetailError] = useState<string | null>(null);
   const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
   const [viewport, setViewportState] = useState<ArtifactViewportPreset>('full');
   const [hasExplicitViewport, setHasExplicitViewport] = useState(false);
@@ -42,6 +48,16 @@ export function useArtifactHostSession({
   const [pendingAnchor, setPendingAnchor] = useState<ArtifactCommentAnchor | null>(null);
   const [lanDialogOpen, setLanDialogOpen] = useState(false);
   const [lanState, setLanState] = useState<ArtifactLanShareState | null>(null);
+  const requestSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestSeqRef.current += 1;
+    };
+  }, []);
 
   const setViewport = useCallback((next: ArtifactViewportPreset) => {
     setHasExplicitViewport(true);
@@ -49,18 +65,42 @@ export function useArtifactHostSession({
   }, []);
 
   const refreshDetail = useCallback(async () => {
+    const seq = ++requestSeqRef.current;
     if (!artifactId) {
       setDetail(null);
+      setLanState(null);
+      setDetailStatus('ready');
+      setDetailError(null);
       return;
     }
+    setDetailStatus('loading');
+    setDetailError(null);
     const res = await getArtifactDetail(artifactId, selectedVersion ?? undefined);
-    if (res) {
-      setDetail(res);
-      setLanState(res.lan);
+    if (!mountedRef.current || seq !== requestSeqRef.current) return;
+    if (res.ok) {
+      setDetail(res.data);
+      setLanState(res.data.lan);
+      setDetailStatus('ready');
+      setDetailError(null);
+      return;
     }
+    if (res.kind === 'not_found') {
+      setDetail(null);
+      setLanState(null);
+      setDetailStatus('not_found');
+      setDetailError(res.error);
+      return;
+    }
+    setDetailStatus('error');
+    setDetailError(res.error);
   }, [artifactId, selectedVersion]);
 
   useEffect(() => {
+    requestSeqRef.current += 1;
+    setDetail(null);
+    setLanState(null);
+    setDetailStatus(artifactId ? 'loading' : 'ready');
+    setDetailError(null);
     setSelectedVersion(null);
     setViewportState('full');
     setHasExplicitViewport(false);
@@ -160,6 +200,8 @@ export function useArtifactHostSession({
 
   return {
     detail,
+    detailStatus,
+    detailError,
     versions,
     activeVersion,
     selectedVersion,

@@ -4,17 +4,18 @@ import {
   Copy,
   Database,
   GitCompare,
+  Loader2,
   MessageSquare,
   RefreshCw,
   Send,
   Trash2,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
-import { Badge, Button, ChromeButton, Select, Textarea } from '../ui';
+import { Alert, Badge, Button, ChromeButton, Select, Textarea } from '../ui';
 import {
   createArtifactComment,
   deleteArtifactComment,
@@ -82,6 +83,8 @@ export function ArtifactInspectorDrawer({
 
   // Source state
   const [sourceFiles, setSourceFiles] = useState<ArtifactSourceFile[]>([]);
+  const [sourceStatus, setSourceStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [sourceError, setSourceError] = useState<string | null>(null);
   const [selectedFile, setSelectedFile] = useState<string>('index.html');
   const { copied: copiedSrc, copy: copySrc } = useCopyFeedback(1400);
 
@@ -90,29 +93,46 @@ export function ArtifactInspectorDrawer({
   const [diffFrom, setDiffFrom] = useState<number>(Math.max(1, latestVer - 1));
   const [diffTo, setDiffTo] = useState<number>(latestVer);
   const [diffFiles, setDiffFiles] = useState<ArtifactDiffFile[]>([]);
+  const [diffStatus, setDiffStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [diffError, setDiffError] = useState<string | null>(null);
 
   // Comments state
   const [threads, setThreads] = useState<ArtifactCommentThread[]>([]);
+  const [commentsStatus, setCommentsStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [commentsLoadError, setCommentsLoadError] = useState<string | null>(null);
   const [draftText, setDraftText] = useState('');
   const [submittingComment, setSubmittingComment] = useState(false);
   const [commentNotice, setCommentNotice] = useState<string | null>(null);
-  const [commentError, setCommentError] = useState<string | null>(null);
+  const [commentError, setCommentError] = useState<{
+    title: string;
+    detail: string;
+    retry?: () => void;
+  } | null>(null);
 
   // DB state
   const [dbDocs, setDbDocs] = useState<ArtifactDbDoc[]>([]);
+  const [dbStatus, setDbStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [dbLoadError, setDbLoadError] = useState<string | null>(null);
   const [editingDocPath, setEditingDocPath] = useState<string | null>(null);
   const [editingDocJson, setEditingDocJson] = useState('');
-  const [dbError, setDbError] = useState<string | null>(null);
+  const [dbError, setDbError] = useState<{
+    title: string;
+    detail: string;
+    retry?: () => void;
+  } | null>(null);
+
+  const mountedRef = useRef(true);
+  const sourceSeqRef = useRef(0);
+  const diffSeqRef = useRef(0);
+  const commentsSeqRef = useRef(0);
+  const dbSeqRef = useRef(0);
 
   useEffect(() => {
-    setTab(initialTab);
-  }, [initialTab]);
-
-  useEffect(() => {
-    if (pendingAnchor) {
-      setTab('comments');
-    }
-  }, [pendingAnchor]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     const newest = versions[versions.length - 1]?.n ?? activeVersion;
@@ -121,30 +141,78 @@ export function ArtifactInspectorDrawer({
   }, [versions, activeVersion]);
 
   const loadSources = useCallback(async () => {
+    const seq = ++sourceSeqRef.current;
+    setSourceStatus('loading');
+    setSourceError(null);
     const res = await fetchArtifactSources(artifactId, activeVersion);
-    setSourceFiles(res.files);
-    if (res.files.length > 0 && !res.files.some((f) => f.path === selectedFile)) {
-      setSelectedFile(res.files[0].path);
-    }
-  }, [artifactId, activeVersion, selectedFile]);
-
-  const loadDiff = useCallback(async () => {
-    if (versions.length < 2) {
-      setDiffFiles([]);
+    if (!mountedRef.current || seq !== sourceSeqRef.current) return;
+    if (!res.ok) {
+      setSourceStatus('error');
+      setSourceError(res.error);
       return;
     }
+    setSourceFiles(res.data.files);
+    setSourceStatus('ready');
+    setSourceError(null);
+    if (res.data.files.length > 0) {
+      setSelectedFile((cur) =>
+        res.data.files.some((f) => f.path === cur) ? cur : res.data.files[0]!.path,
+      );
+    }
+  }, [artifactId, activeVersion]);
+
+  const loadDiff = useCallback(async () => {
+    const seq = ++diffSeqRef.current;
+    if (versions.length < 2) {
+      setDiffFiles([]);
+      setDiffStatus('ready');
+      setDiffError(null);
+      return;
+    }
+    setDiffStatus('loading');
+    setDiffError(null);
     const res = await fetchArtifactDiff(artifactId, diffFrom, diffTo);
-    setDiffFiles(res);
+    if (!mountedRef.current || seq !== diffSeqRef.current) return;
+    if (!res.ok) {
+      setDiffStatus('error');
+      setDiffError(res.error);
+      return;
+    }
+    setDiffFiles(res.data);
+    setDiffStatus('ready');
+    setDiffError(null);
   }, [artifactId, diffFrom, diffTo, versions.length]);
 
   const loadComments = useCallback(async () => {
-    const list = await fetchArtifactComments(artifactId);
-    setThreads(list);
+    const seq = ++commentsSeqRef.current;
+    setCommentsStatus('loading');
+    setCommentsLoadError(null);
+    const res = await fetchArtifactComments(artifactId);
+    if (!mountedRef.current || seq !== commentsSeqRef.current) return;
+    if (!res.ok) {
+      setCommentsStatus('error');
+      setCommentsLoadError(res.error);
+      return;
+    }
+    setThreads(res.data);
+    setCommentsStatus('ready');
+    setCommentsLoadError(null);
   }, [artifactId]);
 
   const loadDb = useCallback(async () => {
+    const seq = ++dbSeqRef.current;
+    setDbStatus('loading');
+    setDbLoadError(null);
     const res = await fetchArtifactDbDocs(artifactId);
-    setDbDocs(res.docs);
+    if (!mountedRef.current || seq !== dbSeqRef.current) return;
+    if (!res.ok) {
+      setDbStatus('error');
+      setDbLoadError(res.error);
+      return;
+    }
+    setDbDocs(res.data.docs);
+    setDbStatus('ready');
+    setDbLoadError(null);
   }, [artifactId]);
 
   useEffect(() => {
@@ -170,7 +238,11 @@ export function ArtifactInspectorDrawer({
         sendToAgent,
       });
       if (!res.ok) {
-        setCommentError(res.error || 'Failed');
+        setCommentError({
+          title: t('artifact.comments.saveFailedTitle'),
+          detail: res.error || t('artifact.mutationFailedDesc'),
+          retry: () => void handleSubmitComment(sendToAgent),
+        });
         return;
       }
       setDraftText('');
@@ -179,7 +251,10 @@ export function ArtifactInspectorDrawer({
         if (res.agentDispatch?.ok) {
           setCommentNotice(t('artifact.comments.sent'));
         } else if (res.agentDispatch?.error) {
-          setCommentError(res.agentDispatch.error);
+          setCommentError({
+            title: t('artifact.comments.saveFailedTitle'),
+            detail: res.agentDispatch.error,
+          });
         }
       }
       await loadComments();
@@ -188,25 +263,91 @@ export function ArtifactInspectorDrawer({
     }
   };
 
+  const handleToggleResolveComment = async (threadId: string, nextResolved: boolean) => {
+    setCommentError(null);
+    const res = await updateArtifactComment(artifactId, threadId, { resolved: nextResolved });
+    if (!res.ok) {
+      setCommentError({
+        title: t('artifact.comments.resolveFailedTitle'),
+        detail: res.error || t('artifact.mutationFailedDesc'),
+        retry: () => void handleToggleResolveComment(threadId, nextResolved),
+      });
+      return;
+    }
+    await loadComments();
+  };
+
+  const handleDeleteComment = async (threadId: string) => {
+    setCommentError(null);
+    const res = await deleteArtifactComment(artifactId, threadId);
+    if (!res.ok) {
+      setCommentError({
+        title: t('artifact.comments.deleteFailedTitle'),
+        detail: res.error || t('artifact.mutationFailedDesc'),
+        retry: () => void handleDeleteComment(threadId),
+      });
+      return;
+    }
+    await loadComments();
+  };
+
   const handleSaveDbDoc = async (docPath: string) => {
     setDbError(null);
     let parsed: unknown;
     try {
       parsed = JSON.parse(editingDocJson);
     } catch {
-      setDbError(t('artifact.db.invalidJson'));
+      setDbError({
+        title: t('artifact.db.saveFailedTitle'),
+        detail: t('artifact.db.invalidJson'),
+      });
       return;
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      setDbError(t('artifact.db.invalidJson'));
+      setDbError({
+        title: t('artifact.db.saveFailedTitle'),
+        detail: t('artifact.db.invalidJson'),
+      });
       return;
     }
     const res = await saveArtifactDbDoc(artifactId, docPath, parsed as Record<string, unknown>);
     if (!res.ok) {
-      setDbError(res.error || 'Save failed');
+      setDbError({
+        title: t('artifact.db.saveFailedTitle'),
+        detail: res.error || t('artifact.mutationFailedDesc'),
+        retry: () => void handleSaveDbDoc(docPath),
+      });
       return;
     }
     setEditingDocPath(null);
+    await loadDb();
+  };
+
+  const handleClearDb = async () => {
+    setDbError(null);
+    const res = await deleteArtifactDbDoc(artifactId);
+    if (!res.ok) {
+      setDbError({
+        title: t('artifact.db.clearFailedTitle'),
+        detail: res.error || t('artifact.mutationFailedDesc'),
+        retry: () => void handleClearDb(),
+      });
+      return;
+    }
+    await loadDb();
+  };
+
+  const handleDeleteDbDoc = async (docPath: string) => {
+    setDbError(null);
+    const res = await deleteArtifactDbDoc(artifactId, docPath);
+    if (!res.ok) {
+      setDbError({
+        title: t('artifact.db.deleteFailedTitle'),
+        detail: res.error || t('artifact.mutationFailedDesc'),
+        retry: () => void handleDeleteDbDoc(docPath),
+      });
+      return;
+    }
     await loadDb();
   };
 
@@ -298,7 +439,21 @@ export function ArtifactInspectorDrawer({
                 </Button>
               ) : null}
             </div>
-            {currentSource?.text ? (
+            {sourceStatus === 'loading' && sourceFiles.length === 0 ? (
+              <div className="hi0-art-loading-hint" data-inspector-state="loading" role="status">
+                <Loader2 size={14} className="hi0-art-spin" aria-hidden="true" />
+                <span>{t('artifact.inspector.loading')}</span>
+              </div>
+            ) : sourceStatus === 'error' ? (
+              <Alert tone="danger" title={t('artifact.source.loadErrorTitle')}>
+                <div className="hi0-art-alert-body">
+                  <span>{sourceError || t('artifact.loadErrorDesc')}</span>
+                  <Button size="sm" variant="secondary" onClick={() => void loadSources()}>
+                    {t('artifact.retry')}
+                  </Button>
+                </div>
+              </Alert>
+            ) : currentSource?.text ? (
               <pre className="hi0-art-code-pre">{currentSource.text}</pre>
             ) : (
               <div className="hi0-art-empty-hint">{t('artifact.source.empty')}</div>
@@ -333,7 +488,21 @@ export function ArtifactInspectorDrawer({
                   options={versions.map((v) => ({ value: String(v.n), label: `v${v.n}` }))}
                 />
               </div>
-              {diffFiles.filter((f) => f.status !== 'unchanged').length === 0 ? (
+              {diffStatus === 'loading' && diffFiles.length === 0 ? (
+                <div className="hi0-art-loading-hint" data-inspector-state="loading" role="status">
+                  <Loader2 size={14} className="hi0-art-spin" aria-hidden="true" />
+                  <span>{t('artifact.inspector.loading')}</span>
+                </div>
+              ) : diffStatus === 'error' ? (
+                <Alert tone="danger" title={t('artifact.diff.loadErrorTitle')}>
+                  <div className="hi0-art-alert-body">
+                    <span>{diffError || t('artifact.loadErrorDesc')}</span>
+                    <Button size="sm" variant="secondary" onClick={() => void loadDiff()}>
+                      {t('artifact.retry')}
+                    </Button>
+                  </div>
+                </Alert>
+              ) : diffFiles.filter((f) => f.status !== 'unchanged').length === 0 ? (
                 <div className="hi0-art-empty-hint">{t('artifact.diff.unchanged')}</div>
               ) : (
                 diffFiles
@@ -394,6 +563,23 @@ export function ArtifactInspectorDrawer({
 
         {tab === 'comments' ? (
           <>
+            {commentError ? (
+              <Alert
+                tone="danger"
+                title={commentError.title}
+                onDismiss={() => setCommentError(null)}
+              >
+                <div className="hi0-art-alert-body">
+                  <span>{commentError.detail}</span>
+                  {commentError.retry ? (
+                    <Button size="sm" variant="secondary" onClick={commentError.retry}>
+                      {t('artifact.retry')}
+                    </Button>
+                  ) : null}
+                </div>
+              </Alert>
+            ) : null}
+
             {pendingAnchor ? (
               <div className="hi0-art-anchor-pill">
                 <span>
@@ -444,10 +630,23 @@ export function ArtifactInspectorDrawer({
                 </Button>
               </div>
               {commentNotice ? <div className="hi0-art-status-msg">{commentNotice}</div> : null}
-              {commentError ? <div className="hi0-art-error-msg">{commentError}</div> : null}
             </div>
 
-            {threads.length === 0 ? (
+            {commentsStatus === 'loading' && threads.length === 0 ? (
+              <div className="hi0-art-loading-hint" data-inspector-state="loading" role="status">
+                <Loader2 size={14} className="hi0-art-spin" aria-hidden="true" />
+                <span>{t('artifact.inspector.loading')}</span>
+              </div>
+            ) : commentsStatus === 'error' ? (
+              <Alert tone="danger" title={t('artifact.comments.loadErrorTitle')}>
+                <div className="hi0-art-alert-body">
+                  <span>{commentsLoadError || t('artifact.loadErrorDesc')}</span>
+                  <Button size="sm" variant="secondary" onClick={() => void loadComments()}>
+                    {t('artifact.retry')}
+                  </Button>
+                </div>
+              </Alert>
+            ) : threads.length === 0 ? (
               <div className="hi0-art-empty-hint">{t('artifact.comments.empty')}</div>
             ) : (
               threads.map((th) => (
@@ -473,10 +672,7 @@ export function ArtifactInspectorDrawer({
                       <Button
                         size="sm"
                         variant="ghost"
-                        onClick={async () => {
-                          await updateArtifactComment(artifactId, th.id, { resolved: !th.resolved });
-                          await loadComments();
-                        }}
+                        onClick={() => void handleToggleResolveComment(th.id, !th.resolved)}
                       >
                         {th.resolved
                           ? t('artifact.comments.reopen')
@@ -485,10 +681,7 @@ export function ArtifactInspectorDrawer({
                       <Button
                         size="sm"
                         variant="ghost"
-                        onClick={async () => {
-                          await deleteArtifactComment(artifactId, th.id);
-                          await loadComments();
-                        }}
+                        onClick={() => void handleDeleteComment(th.id)}
                       >
                         <Trash2 size={12} aria-hidden="true" />
                         <span>{t('artifact.comments.delete')}</span>
@@ -516,18 +709,44 @@ export function ArtifactInspectorDrawer({
                   <Button
                     size="sm"
                     variant="danger"
-                    onClick={async () => {
-                      await deleteArtifactDbDoc(artifactId);
-                      await loadDb();
-                    }}
+                    onClick={() => void handleClearDb()}
                   >
                     <span>{t('artifact.db.clearAll')}</span>
                   </Button>
                 ) : null}
               </div>
             </div>
-            {dbError ? <div className="hi0-art-error-msg">{dbError}</div> : null}
-            {dbDocs.length === 0 ? (
+            {dbError ? (
+              <Alert
+                tone="danger"
+                title={dbError.title}
+                onDismiss={() => setDbError(null)}
+              >
+                <div className="hi0-art-alert-body">
+                  <span>{dbError.detail}</span>
+                  {dbError.retry ? (
+                    <Button size="sm" variant="secondary" onClick={dbError.retry}>
+                      {t('artifact.retry')}
+                    </Button>
+                  ) : null}
+                </div>
+              </Alert>
+            ) : null}
+            {dbStatus === 'loading' && dbDocs.length === 0 ? (
+              <div className="hi0-art-loading-hint" data-inspector-state="loading" role="status">
+                <Loader2 size={14} className="hi0-art-spin" aria-hidden="true" />
+                <span>{t('artifact.inspector.loading')}</span>
+              </div>
+            ) : dbStatus === 'error' ? (
+              <Alert tone="danger" title={t('artifact.db.loadErrorTitle')}>
+                <div className="hi0-art-alert-body">
+                  <span>{dbLoadError || t('artifact.loadErrorDesc')}</span>
+                  <Button size="sm" variant="secondary" onClick={() => void loadDb()}>
+                    {t('artifact.retry')}
+                  </Button>
+                </div>
+              </Alert>
+            ) : dbDocs.length === 0 ? (
               <div className="hi0-art-empty-hint">{t('artifact.db.empty')}</div>
             ) : (
               <div className="hi0-art-db-list">
@@ -563,10 +782,7 @@ export function ArtifactInspectorDrawer({
                             size="sm"
                             variant="ghost"
                             aria-label={t('artifact.comments.delete')}
-                            onClick={async () => {
-                              await deleteArtifactDbDoc(artifactId, doc.path);
-                              await loadDb();
-                            }}
+                            onClick={() => void handleDeleteDbDoc(doc.path)}
                           >
                             <Trash2 size={12} aria-hidden="true" />
                           </Button>

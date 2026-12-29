@@ -1,14 +1,28 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Globe, Layers, LayoutGrid, List, Plus, Search, Trash2, X } from 'lucide-react';
+import {
+  AlertCircle,
+  Check,
+  Globe,
+  Layers,
+  LayoutGrid,
+  List,
+  Loader2,
+  Plus,
+  RefreshCw,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { useI18n } from '../i18n';
-import { copyTextToClipboard } from '../lib/clipboard';
+import { useKeyedCopyFeedback } from '../lib/clipboard';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
-import { hubFetch } from '../lib/hub-auth';
-import { Button, ChromeButton, Input } from '../ui';
+import { Alert, Button, ChromeButton, EmptyState, Input } from '../ui';
+import { deleteArtifactById } from './artifact-api';
 import {
   buildAuthenticatedArtifactThumbUrl,
   notifyArtifactsChanged,
   removeArtifactLocally,
+  type ArtifactsListStatus,
   type ArtifactSummaryItem,
 } from './artifacts-list-store';
 import './artifacts-library-window.css';
@@ -16,6 +30,9 @@ import './artifacts-library-window.css';
 export interface ArtifactsLibraryWindowProps {
   open: boolean;
   artifacts: readonly ArtifactSummaryItem[];
+  status?: ArtifactsListStatus;
+  error?: string | null;
+  onRetry?: () => void;
   onClose: () => void;
   onOpenArtifact: (artifact: ArtifactSummaryItem) => void;
   onCreateNew?: () => void;
@@ -54,6 +71,9 @@ function formatOpenedRelative(ts: number, locale: string): string {
 export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
   open,
   artifacts,
+  status = 'ready',
+  error = null,
+  onRetry,
   onClose,
   onOpenArtifact,
   onCreateNew,
@@ -62,8 +82,9 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
   const [tab, setTab] = useState<LibraryTab>('all');
   const [view, setView] = useState<LibraryView>('grid');
   const [query, setQuery] = useState('');
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const { copiedKeys, copyKey } = useKeyedCopyFeedback(1500);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const searchWrapRef = useRef<HTMLDivElement | null>(null);
 
   useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.LAUNCHER, () => {
@@ -85,20 +106,24 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open]);
 
-  const handleDeleteArtifact = useCallback(async (id: string) => {
-    setDeletingId(id);
-    try {
-      const res = await hubFetch(`/api/artifacts/${encodeURIComponent(id)}`, {
-        method: 'DELETE',
-      });
-      if (res.ok) {
-        removeArtifactLocally(id);
-        notifyArtifactsChanged();
+  const handleDeleteArtifact = useCallback(
+    async (id: string) => {
+      setDeletingId(id);
+      setDeleteError(null);
+      try {
+        const res = await deleteArtifactById(id);
+        if (res.ok) {
+          removeArtifactLocally(id);
+          notifyArtifactsChanged();
+        } else {
+          setDeleteError(res.error || t('artifactsLibrary.deleteFailedDesc' as never));
+        }
+      } finally {
+        setDeletingId((cur) => (cur === id ? null : cur));
       }
-    } finally {
-      setDeletingId((cur) => (cur === id ? null : cur));
-    }
-  }, []);
+    },
+    [t],
+  );
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -245,7 +270,42 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
 
         <div className="hi0-artlib-body-wrap">
           <div className="hi0-artlib-body">
-            {filtered.length === 0 ? (
+            {deleteError ? (
+              <div className="hi0-artlib-alert">
+                <Alert
+                  tone="danger"
+                  title={t('artifactsLibrary.deleteFailedTitle' as never)}
+                  onDismiss={() => setDeleteError(null)}
+                >
+                  {deleteError}
+                </Alert>
+              </div>
+            ) : null}
+
+            {(status === 'loading' || status === 'idle') && artifacts.length === 0 ? (
+              <div className="hi0-artlib-state" data-library-state="loading" role="status">
+                <EmptyState
+                  icon={<Loader2 size={22} strokeWidth={1.75} className="hi0-artlib-spin" aria-hidden="true" />}
+                  title={t('artifactsLibrary.loading' as never)}
+                />
+              </div>
+            ) : status === 'error' && artifacts.length === 0 ? (
+              <div className="hi0-artlib-state" data-library-state="error">
+                <EmptyState
+                  icon={<AlertCircle size={22} strokeWidth={1.75} aria-hidden="true" />}
+                  title={t('artifactsLibrary.loadErrorTitle' as never)}
+                  description={error || t('artifactsLibrary.loadErrorDesc' as never)}
+                  action={
+                    onRetry ? (
+                      <Button size="sm" variant="primary" onClick={onRetry}>
+                        <RefreshCw size={14} aria-hidden="true" />
+                        <span>{t('artifactsLibrary.retry' as never)}</span>
+                      </Button>
+                    ) : undefined
+                  }
+                />
+              </div>
+            ) : filtered.length === 0 ? (
               <div className="hi0-artlib-empty">
                 {artifacts.length === 0
                   ? t('artifactsLibrary.empty' as never)
@@ -256,7 +316,7 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
                 {filtered.map((item) => {
                   const thumbUrl = buildAuthenticatedArtifactThumbUrl(item);
                   const publicUrl = item.publicShare?.url ?? null;
-                  const isCopied = copiedId === item.id;
+                  const isCopied = Boolean(copiedKeys[item.id]);
                   return (
                     <article key={item.id} className="hi0-artlib-card">
                       <div className="hi0-artlib-thumb-shell">
@@ -326,12 +386,7 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
                             }
                             onClick={(ev) => {
                               ev.stopPropagation();
-                              void copyTextToClipboard(publicUrl).then(() => {
-                                setCopiedId(item.id);
-                                window.setTimeout(() => {
-                                  setCopiedId((cur) => (cur === item.id ? null : cur));
-                                }, 1500);
-                              });
+                              void copyKey(item.id, publicUrl);
                             }}
                           >
                             {isCopied ? (
@@ -351,7 +406,7 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
                 {filtered.map((item) => {
                   const thumbUrl = buildAuthenticatedArtifactThumbUrl(item);
                   const publicUrl = item.publicShare?.url ?? null;
-                  const isCopied = copiedId === item.id;
+                  const isCopied = Boolean(copiedKeys[item.id]);
                   return (
                     <div key={item.id} className="hi0-artlib-list-row">
                       <ChromeButton
@@ -384,12 +439,7 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
                             data-copied={isCopied ? 'true' : undefined}
                             aria-label={t('artifactsLibrary.copyLinkAria' as never)}
                             onClick={() => {
-                              void copyTextToClipboard(publicUrl).then(() => {
-                                setCopiedId(item.id);
-                                window.setTimeout(() => {
-                                  setCopiedId((cur) => (cur === item.id ? null : cur));
-                                }, 1500);
-                              });
+                              void copyKey(item.id, publicUrl);
                             }}
                           >
                             {isCopied ? (

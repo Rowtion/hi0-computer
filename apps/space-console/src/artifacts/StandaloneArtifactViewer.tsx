@@ -1,8 +1,8 @@
-import { Crosshair, Home, Share2 } from 'lucide-react';
+import { AlertCircle, Crosshair, FileX2, Home, Loader2, RefreshCw, Share2 } from 'lucide-react';
 import { useEffect, useRef } from 'react';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { appendViewerTokenToUrl } from '../lib/hub-auth';
-import { Button, ChromeButton, ToggleButton } from '../ui';
+import { Button, ChromeButton, EmptyState, ToggleButton } from '../ui';
 import {
   ARTIFACT_IFRAME_ALLOW,
   getArtifactIframeSandbox,
@@ -110,9 +110,51 @@ export function StandaloneArtifactViewer({ artifactId }: StandaloneArtifactViewe
       </header>
 
       <main className="hi0-art-viewer__main">
-        {effectiveUrl ? (
-          <div className="hi0-art-stage-split">
-            <div className="hi0-art-viewport-canvas">
+        <div className="hi0-art-stage-split">
+          <div className="hi0-art-viewport-canvas">
+            {session.detailStatus === 'not_found' ? (
+              <div className="hi0-art-viewer__empty" data-artifact-state="not-found">
+                <EmptyState
+                  icon={<FileX2 size={22} strokeWidth={1.75} aria-hidden="true" />}
+                  title={t('artifact.notFoundTitle')}
+                  description={t('artifact.notFoundDesc')}
+                  action={
+                    <div className="hi0-art-empty-actions">
+                      <a href={homeHref} className="hi0-art-empty-link">
+                        <Button size="sm" variant="primary">
+                          {t('artifact.home')}
+                        </Button>
+                      </a>
+                    </div>
+                  }
+                />
+              </div>
+            ) : session.detailStatus === 'error' ? (
+              <div className="hi0-art-viewer__empty" data-artifact-state="error">
+                <EmptyState
+                  icon={<AlertCircle size={22} strokeWidth={1.75} aria-hidden="true" />}
+                  title={t('artifact.loadErrorTitle')}
+                  description={session.detailError || t('artifact.loadErrorDesc')}
+                  action={
+                    <div className="hi0-art-empty-actions">
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        onClick={() => void session.refreshDetail()}
+                      >
+                        <RefreshCw size={14} aria-hidden="true" />
+                        <span>{t('artifact.retry')}</span>
+                      </Button>
+                      <a href={homeHref} className="hi0-art-empty-link">
+                        <Button size="sm" variant="secondary">
+                          {t('artifact.home')}
+                        </Button>
+                      </a>
+                    </div>
+                  }
+                />
+              </div>
+            ) : effectiveUrl ? (
               <div
                 className="hi0-art-viewport-frame-wrap"
                 data-constrained={session.viewport !== 'full' ? 'true' : 'false'}
@@ -136,30 +178,37 @@ export function StandaloneArtifactViewer({ artifactId }: StandaloneArtifactViewe
                   referrerPolicy="no-referrer"
                 />
               </div>
-            </div>
+            ) : (
+              <div className="hi0-art-viewer__empty" data-artifact-state="loading" role="status">
+                <EmptyState
+                  icon={<Loader2 size={22} strokeWidth={1.75} className="hi0-art-spin" aria-hidden="true" />}
+                  title={t('artifact.loading')}
+                  action={
+                    <div className="hi0-art-empty-actions">
+                      <a href={homeHref} className="hi0-art-empty-link">
+                        <Button size="sm" variant="secondary">
+                          {t('artifact.home')}
+                        </Button>
+                      </a>
+                    </div>
+                  }
+                />
+              </div>
+            )}
+          </div>
 
-            {session.inspectorOpen ? (
-              <ArtifactInspectorDrawer
-                artifactId={artifactId}
-                activeVersion={session.activeVersion}
-                versions={session.versions}
-                initialTab={session.inspectorTab}
-                pendingAnchor={session.pendingAnchor}
-                onClearPendingAnchor={() => session.setPendingAnchor(null)}
-                onClose={() => session.setInspectorOpen(false)}
-              />
-            ) : null}
-          </div>
-        ) : (
-          <div className="hi0-art-viewer__empty">
-            <span>{session.detail === null ? t('artifact.loading') : t('artifact.notFound')}</span>
-            <a href={homeHref} style={{ textDecoration: 'none' }}>
-              <Button size="sm" variant="secondary">
-                {t('artifact.home')}
-              </Button>
-            </a>
-          </div>
-        )}
+          {session.inspectorOpen ? (
+            <ArtifactInspectorDrawer
+              artifactId={artifactId}
+              activeVersion={session.activeVersion}
+              versions={session.versions}
+              initialTab={session.inspectorTab}
+              pendingAnchor={session.pendingAnchor}
+              onClearPendingAnchor={() => session.setPendingAnchor(null)}
+              onClose={() => session.setInspectorOpen(false)}
+            />
+          ) : null}
+        </div>
       </main>
 
       <ArtifactLanShareDialog

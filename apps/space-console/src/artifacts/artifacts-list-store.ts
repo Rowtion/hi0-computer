@@ -21,9 +21,22 @@ export interface ArtifactSummaryItem {
   publicShare?: { url: string; slug: string } | null;
 }
 
+export type ArtifactsListStatus = 'idle' | 'loading' | 'ready' | 'error';
+
+interface ArtifactsListSnapshot {
+  items: readonly ArtifactSummaryItem[];
+  status: ArtifactsListStatus;
+  error: string | null;
+}
+
 const EMPTY_ARTIFACTS: readonly ArtifactSummaryItem[] = [];
-let snapshot: readonly ArtifactSummaryItem[] = EMPTY_ARTIFACTS;
+let storeSnapshot: ArtifactsListSnapshot = {
+  items: EMPTY_ARTIFACTS,
+  status: 'idle',
+  error: null,
+};
 let hasFetched = false;
+let hasLoadedOnce = false;
 let inflightRefresh: Promise<readonly ArtifactSummaryItem[]> | null = null;
 const listeners = new Set<() => void>();
 
@@ -34,7 +47,11 @@ function emit(): void {
 }
 
 export function getArtifactsListSnapshot(): readonly ArtifactSummaryItem[] {
-  return snapshot;
+  return storeSnapshot.items;
+}
+
+function getArtifactsListStateSnapshot(): ArtifactsListSnapshot {
+  return storeSnapshot;
 }
 
 export function buildAuthenticatedArtifactThumbUrl(
@@ -44,28 +61,71 @@ export function buildAuthenticatedArtifactThumbUrl(
   return appendViewerTokenToUrl(item.thumbUrl);
 }
 
-async function refreshArtifactsList(): Promise<readonly ArtifactSummaryItem[]> {
+async function refreshArtifactsList(forceLoading = false): Promise<readonly ArtifactSummaryItem[]> {
   if (inflightRefresh) return inflightRefresh;
+  if (forceLoading || !hasLoadedOnce || storeSnapshot.status === 'error') {
+    storeSnapshot = {
+      items: storeSnapshot.items,
+      status: 'loading',
+      error: null,
+    };
+    emit();
+  }
   inflightRefresh = (async () => {
     try {
       const res = await hubFetch('/api/artifacts');
       const body = (await res.json().catch(() => null)) as {
         ok?: boolean;
+        error?: string;
         artifacts?: ArtifactSummaryItem[];
       } | null;
       if (res.ok && body?.ok && Array.isArray(body.artifacts)) {
-        snapshot = body.artifacts;
         hasFetched = true;
+        hasLoadedOnce = true;
+        storeSnapshot = {
+          items: body.artifacts,
+          status: 'ready',
+          error: null,
+        };
+        emit();
+      } else {
+        const msg =
+          typeof body?.error === 'string' && body.error.trim().length > 0
+            ? body.error.trim()
+            : `HTTP ${res.status}`;
+        if (forceLoading || !hasLoadedOnce) {
+          storeSnapshot = {
+            items: storeSnapshot.items,
+            status: 'error',
+            error: msg,
+          };
+          emit();
+        }
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message.trim().length > 0
+          ? err.message.trim()
+          : 'Network error';
+      if (forceLoading || !hasLoadedOnce) {
+        storeSnapshot = {
+          items: storeSnapshot.items,
+          status: 'error',
+          error: msg,
+        };
         emit();
       }
-    } catch {
-      // Keep last known snapshot on transient network error
     } finally {
       inflightRefresh = null;
     }
-    return snapshot;
+    return storeSnapshot.items;
   })();
   return inflightRefresh;
+}
+
+function retryArtifactsList(): Promise<readonly ArtifactSummaryItem[]> {
+  hasFetched = true;
+  return refreshArtifactsList(true);
 }
 
 export function notifyArtifactsChanged(): void {
@@ -73,17 +133,20 @@ export function notifyArtifactsChanged(): void {
 }
 
 export function patchArtifactPinnedLocally(id: string, pinned: boolean): void {
-  const idx = snapshot.findIndex((a) => a.id === id);
+  const idx = storeSnapshot.items.findIndex((a) => a.id === id);
   if (idx < 0) return;
-  const next = snapshot.slice();
+  const next = storeSnapshot.items.slice();
   next[idx] = { ...next[idx]!, pinned };
-  snapshot = next;
+  storeSnapshot = { ...storeSnapshot, items: next };
   emit();
 }
 
 export function removeArtifactLocally(id: string): void {
-  if (!snapshot.some((a) => a.id === id)) return;
-  snapshot = snapshot.filter((a) => a.id !== id);
+  if (!storeSnapshot.items.some((a) => a.id === id)) return;
+  storeSnapshot = {
+    ...storeSnapshot,
+    items: storeSnapshot.items.filter((a) => a.id !== id),
+  };
   emit();
 }
 
@@ -106,9 +169,33 @@ export function useArtifactsList(): readonly ArtifactSummaryItem[] {
   );
 }
 
+export function useArtifactsListState(): {
+  items: readonly ArtifactSummaryItem[];
+  status: ArtifactsListStatus;
+  error: string | null;
+  retry: () => Promise<readonly ArtifactSummaryItem[]>;
+} {
+  const state = useSyncExternalStore(
+    subscribeArtifacts,
+    getArtifactsListStateSnapshot,
+    getArtifactsListStateSnapshot,
+  );
+  return {
+    items: state.items,
+    status: state.status,
+    error: state.error,
+    retry: retryArtifactsList,
+  };
+}
+
 export function resetArtifactsListStoreForTest(): void {
-  snapshot = EMPTY_ARTIFACTS;
+  storeSnapshot = {
+    items: EMPTY_ARTIFACTS,
+    status: 'idle',
+    error: null,
+  };
   hasFetched = false;
+  hasLoadedOnce = false;
   inflightRefresh = null;
   emit();
 }

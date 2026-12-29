@@ -73,7 +73,7 @@ import {
   buildAuthenticatedArtifactThumbUrl,
   getArtifactsListSnapshot,
   notifyArtifactsChanged,
-  useArtifactsList,
+  useArtifactsListState,
 } from './artifacts/artifacts-list-store';
 import { useDesktopCustomization } from './managed-agent/useDesktopCustomization';
 import {
@@ -686,7 +686,8 @@ export function App() {
     if (quickLookPath) setQuickLookMounted(true);
   }, [quickLookPath]);
 
-  const artifactsList = useArtifactsList();
+  const artifactsListState = useArtifactsListState();
+  const artifactsList = artifactsListState.items;
   const [activeArtifactWorkbench, setActiveArtifactWorkbench] = useState<{
     artifactId: string;
     title?: string;
@@ -4612,7 +4613,10 @@ export function App() {
               <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
                 <ArtifactsLibraryWindow
                   open={artifactsLibraryOpen}
-                  artifacts={artifactsList}
+                  artifacts={artifactsListState.items}
+                  status={artifactsListState.status}
+                  error={artifactsListState.error}
+                  onRetry={() => void artifactsListState.retry()}
                   onClose={() => setArtifactsLibraryOpen(false)}
                   onOpenArtifact={handleOpenArtifactFromLibrary}
                   onCreateNew={() => openTextVenue()}

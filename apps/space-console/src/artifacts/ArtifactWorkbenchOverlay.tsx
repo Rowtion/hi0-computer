@@ -1,9 +1,10 @@
-import { Layers, X } from 'lucide-react';
+import { AlertCircle, FileX2, Layers, Loader2, RefreshCw, X } from 'lucide-react';
 import { m, useReducedMotion } from 'motion/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useI18n, useI18nNamespace } from '../i18n';
+import { useActionFeedback } from '../lib/action-feedback';
 import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
-import { ChromeButton } from '../ui';
+import { Alert, Button, ChromeButton, EmptyState } from '../ui';
 import {
   ARTIFACT_IFRAME_ALLOW,
   deleteArtifactById,
@@ -57,10 +58,12 @@ export function ArtifactWorkbenchOverlay({
 }: ArtifactWorkbenchOverlayProps) {
   const { t } = useI18n();
   useI18nNamespace('artifacts');
+  const { notifyWarning } = useActionFeedback();
   const reducedMotion = useReducedMotion() ?? false;
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const [bodyWidth, setBodyWidth] = useState<number>(1200);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const desktopCustom = useDesktopCustomization();
   const desktopWidget = desktopCustom.widgets.find(
     (w) => w.kind === 'artifact-card' && w.artifactId === artifactId,
@@ -279,12 +282,17 @@ export function ArtifactWorkbenchOverlay({
                 });
               }}
               onDelete={() => {
-                void deleteArtifactById(artifactId).then((ok) => {
-                  if (ok) {
+                setDeleteError(null);
+                void deleteArtifactById(artifactId).then((res) => {
+                  if (res.ok) {
                     removeArtifactLocally(artifactId);
                     notifyArtifactsChanged();
                     onClose();
+                    return;
                   }
+                  const detailMsg = res.error || t('artifact.deleteFailedDesc');
+                  setDeleteError(detailMsg);
+                  notifyWarning(t('artifact.deleteFailedTitle'), detailMsg);
                 });
               }}
             />
@@ -300,10 +308,60 @@ export function ArtifactWorkbenchOverlay({
           </div>
         </header>
 
+        {deleteError ? (
+          <div className="hi0-art-workbench-alert">
+            <Alert
+              tone="danger"
+              title={t('artifact.deleteFailedTitle')}
+              onDismiss={() => setDeleteError(null)}
+            >
+              {deleteError}
+            </Alert>
+          </div>
+        ) : null}
+
         <div ref={bodyRef} className="hi0-art-workbench-body">
           <div className="hi0-art-stage-split hi0-art-stage-split--workbench">
             <div className="hi0-art-viewport-canvas">
-              {previewUrl ? (
+              {session.detailStatus === 'not_found' ? (
+                <div className="hi0-art-viewer__empty" data-artifact-state="not-found">
+                  <EmptyState
+                    icon={<FileX2 size={22} strokeWidth={1.75} aria-hidden="true" />}
+                    title={t('artifact.notFoundTitle')}
+                    description={t('artifact.notFoundDesc')}
+                    action={
+                      <div className="hi0-art-empty-actions">
+                        <Button size="sm" variant="secondary" onClick={onClose}>
+                          {t('common.close')}
+                        </Button>
+                      </div>
+                    }
+                  />
+                </div>
+              ) : session.detailStatus === 'error' ? (
+                <div className="hi0-art-viewer__empty" data-artifact-state="error">
+                  <EmptyState
+                    icon={<AlertCircle size={22} strokeWidth={1.75} aria-hidden="true" />}
+                    title={t('artifact.loadErrorTitle')}
+                    description={session.detailError || t('artifact.loadErrorDesc')}
+                    action={
+                      <div className="hi0-art-empty-actions">
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          onClick={() => void session.refreshDetail()}
+                        >
+                          <RefreshCw size={14} aria-hidden="true" />
+                          <span>{t('artifact.retry')}</span>
+                        </Button>
+                        <Button size="sm" variant="secondary" onClick={onClose}>
+                          {t('common.close')}
+                        </Button>
+                      </div>
+                    }
+                  />
+                </div>
+              ) : previewUrl ? (
                 <div className="hi0-art-viewport-frame-wrap">
                   <iframe
                     ref={iframeRef}
@@ -319,7 +377,12 @@ export function ArtifactWorkbenchOverlay({
                   />
                 </div>
               ) : (
-                <div className="hi0-art-viewer__empty">{t('artifact.loading')}</div>
+                <div className="hi0-art-viewer__empty" data-artifact-state="loading" role="status">
+                  <EmptyState
+                    icon={<Loader2 size={22} strokeWidth={1.75} className="hi0-art-spin" aria-hidden="true" />}
+                    title={t('artifact.loading')}
+                  />
+                </div>
               )}
             </div>
 

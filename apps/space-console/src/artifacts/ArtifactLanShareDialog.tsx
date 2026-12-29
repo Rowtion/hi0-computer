@@ -2,7 +2,7 @@ import { Bot, Check, Copy, ExternalLink, Globe, QrCode, RefreshCw, Wifi } from '
 import { useEffect, useId, useRef, useState } from 'react';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
-import { Button, ChromeButton, Dialog, DialogContent, Input } from '../ui';
+import { Alert, Button, ChromeButton, Dialog, DialogContent, Input } from '../ui';
 import {
   getArtifactPublicShare,
   mutateArtifactPublicShare,
@@ -59,8 +59,9 @@ export function ArtifactLanShareDialog({
     setErrorMsg(null);
     setEndpointError(null);
     let cancelled = false;
-    void getArtifactPublicShare(artifactId).then((st) => {
-      if (cancelled || !st) return;
+    void getArtifactPublicShare(artifactId).then((res) => {
+      if (cancelled || !res.ok) return;
+      const st = res.data;
       setPubState(st);
       setSlugInput(st.slug || st.suggestedSlug || '');
       const savedEndpoint = st.endpoint || st.configuredEndpoint || '';
@@ -84,10 +85,12 @@ export function ArtifactLanShareDialog({
     setBusy(true);
     setErrorMsg(null);
     try {
-      const next = await toggleArtifactLanShare(artifactId, enable);
-      if (next) {
-        setLanState(next);
-        onStateChange?.(next);
+      const res = await toggleArtifactLanShare(artifactId, enable);
+      if (res.ok) {
+        setLanState(res.data);
+        onStateChange?.(res.data);
+      } else {
+        setErrorMsg(res.error || t('artifact.shareLanFailed'));
       }
     } finally {
       setBusy(false);
@@ -289,6 +292,12 @@ export function ArtifactLanShareDialog({
                   </div>
                   <p className="hi0-art-lan-notice">{t('artifact.shareLanVisitorNotice')}</p>
                 </div>
+              ) : null}
+
+              {errorMsg ? (
+                <Alert tone="danger" title={t('artifact.shareErrorTitle')}>
+                  {errorMsg}
+                </Alert>
               ) : null}
             </div>
           ) : (
@@ -514,9 +523,9 @@ export function ArtifactLanShareDialog({
               ) : null}
 
               {errorMsg ? (
-                <p className="hi0-art-share-error" role="alert">
+                <Alert tone="danger" title={t('artifact.shareErrorTitle')}>
                   {errorMsg}
-                </p>
+                </Alert>
               ) : null}
             </div>
           )}
