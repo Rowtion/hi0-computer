@@ -119,13 +119,17 @@ test('parseAllowedExternalHostUrl permits official Hi0 release & OAuth HTTPS URL
 
 function abortableHang(signal: AbortSignal | null | undefined): Promise<Response> {
   return new Promise<Response>((_resolve, reject) => {
+    let keepAlive: ReturnType<typeof setTimeout> | null = null;
     const onAbort = () => {
+      if (keepAlive) clearTimeout(keepAlive);
       reject(Object.assign(new Error('This operation was aborted'), { name: 'AbortError' }));
     };
     if (signal?.aborted) {
       onAbort();
       return;
     }
+    // Simulate an in-flight socket keeping the event loop alive while awaiting unref'd AbortSignal.timeout()
+    keepAlive = setTimeout(() => {}, 60_000);
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
@@ -541,5 +545,35 @@ test('checkForHi0Update returns releaseUrl and canSelfUpdate=false for Windows p
     } else {
       process.env.HI0_WINDOWS_SIGNER_SUBJECT = prevSubject;
     }
+  }
+});
+
+test('checkForHi0Update maps both TimeoutError and AbortError to Timeout across manifest and fallback paths', async () => {
+  for (const createErr of [
+    () => new DOMException('The operation was aborted due to timeout', 'TimeoutError'),
+    () => Object.assign(new Error('This operation was aborted'), { name: 'AbortError' }),
+  ]) {
+    clearUpdateCheckCache();
+    const rejectFetch = (async () => {
+      throw createErr();
+    }) as unknown as typeof fetch;
+
+    const manifestOnlyRes = await checkForHi0Update({
+      currentVersion: '0.4.0',
+      force: true,
+      allowUnsignedFallback: false,
+      fetchImpl: rejectFetch,
+    });
+    assert.equal(manifestOnlyRes.ok, false);
+    assert.equal(manifestOnlyRes.error, 'Timeout');
+
+    const fallbackRes = await checkForHi0Update({
+      currentVersion: '0.4.0',
+      force: true,
+      allowUnsignedFallback: true,
+      fetchImpl: rejectFetch,
+    });
+    assert.equal(fallbackRes.ok, false);
+    assert.equal(fallbackRes.error, 'Timeout');
   }
 });

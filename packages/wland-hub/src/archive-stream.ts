@@ -19,15 +19,7 @@ export function createAbortError(reason?: unknown): Error {
 }
 
 export function createZstdDecompressorStream(): NodeJS.ReadWriteStream {
-  const fn = (
-    zlib as unknown as {
-      createZstdDecompress?: (options?: { chunkSize?: number }) => NodeJS.ReadWriteStream;
-    }
-  ).createZstdDecompress;
-  if (typeof fn !== 'function') {
-    throw new Error('Native zstd streaming requires Node.js >= 22.15.0');
-  }
-  return fn({ chunkSize: ARCHIVE_STREAM_BUFFER_BYTES });
+  return zlib.createZstdDecompress({ chunkSize: ARCHIVE_STREAM_BUFFER_BYTES });
 }
 
 export function detectArchiveCompression(filePath: string): 'gzip' | 'zstd' | 'none' {
