@@ -4714,6 +4714,7 @@ export function App() {
                 <DesktopWidgetLayer
                   widgets={desktopCustom.widgets}
                   receded={
+                    companionDrawerOpen ||
                     browserCanvasSummary.stageVisible ||
                     browserCanvasSummary.overviewActive ||
                     activityFullscreenOpen ||
