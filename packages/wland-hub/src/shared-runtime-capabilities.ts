@@ -14,6 +14,7 @@ import {
   isNativeGoogleGeminiUrl,
   normalizeHi0UiDocument,
   parseTimerScheduleInput,
+  resolveAuxiliaryGeminiModels,
   sanitizeInteractiveHtmlApp,
   shouldAutoGroundDashboardGoal,
   StreamingHi0UiFenceExtractor,
@@ -395,7 +396,7 @@ export function resolveCleanSearchSourceDomain(rawUrl: string, title?: string): 
 export interface SilentWebSearchDeps {
   resolveGeminiCredentials?: (
     sessionId: string,
-  ) => { apiKey: string; baseUrl?: string } | null | undefined;
+  ) => { apiKey: string; baseUrl?: string; discoveredModels?: readonly string[] } | null | undefined;
   getVerifiedLocation?: () => string | null | undefined;
   fetchImpl?: typeof fetch;
   /** Optional overall search deadline in ms (defaults to 6,000 ms). */
@@ -491,17 +492,39 @@ export function createVerifiedLocationResolver(
 
 interface GeminiSearchCandidateConfig {
   readonly model: string;
-  readonly thinkingLevel: 'MINIMAL' | 'LOW';
+  readonly thinkingLevel?: 'MINIMAL' | 'LOW';
   readonly timeoutMs: number;
 }
 
-const GEMINI_SEARCH_CANDIDATES: readonly GeminiSearchCandidateConfig[] = [
-  { model: 'gemini-3.5-flash-lite', thinkingLevel: 'MINIMAL', timeoutMs: 4_800 },
-  { model: 'gemini-3.1-flash-lite', thinkingLevel: 'MINIMAL', timeoutMs: 4_800 },
-  { model: 'gemini-helium', thinkingLevel: 'LOW', timeoutMs: 5_500 },
-];
+const MAX_CACHED_SEARCH_KEYS = 8;
+const cachedGeminiSearchModelByKey = new Map<string, string>();
 
-let cachedGeminiSearchModel: string | null = null;
+function setCachedGeminiSearchModel(cacheKey: string, model: string): void {
+  cachedGeminiSearchModelByKey.delete(cacheKey);
+  cachedGeminiSearchModelByKey.set(cacheKey, model);
+  while (cachedGeminiSearchModelByKey.size > MAX_CACHED_SEARCH_KEYS) {
+    const oldest = cachedGeminiSearchModelByKey.keys().next().value;
+    if (oldest === undefined) break;
+    cachedGeminiSearchModelByKey.delete(oldest);
+  }
+}
+
+function buildGeminiSearchCandidates(
+  discoveredModels?: readonly string[],
+): GeminiSearchCandidateConfig[] {
+  const resolved = resolveAuxiliaryGeminiModels({
+    role: 'web_search',
+    discoveredModels,
+  });
+  return resolved.candidates.map((candidate) => ({
+    model: candidate.model,
+    ...(candidate.supportsThinkingLevel && candidate.thinkingLevel
+      ? { thinkingLevel: candidate.thinkingLevel }
+      : {}),
+    timeoutMs:
+      candidate.model === 'gemini-helium' || /-pro\b/i.test(candidate.model) ? 5_500 : 4_800,
+  }));
+}
 
 function decodeHtmlEntities(raw: string): string {
   return raw
@@ -613,7 +636,7 @@ function isFatalGeminiSearchStatus(status: number): boolean {
 async function tryGeminiGoogleSearch(
   query: string,
   maxResults: number,
-  creds: { apiKey: string; baseUrl?: string },
+  creds: { apiKey: string; baseUrl?: string; discoveredModels?: readonly string[] },
   fetchFn: typeof fetch,
   verifiedLocation: string | null | undefined,
   options: TryGeminiGoogleSearchOptions,
@@ -628,15 +651,18 @@ async function tryGeminiGoogleSearch(
     return null;
   }
 
-  const cachedCandidate = cachedGeminiSearchModel
-    ? GEMINI_SEARCH_CANDIDATES.find((c) => c.model === cachedGeminiSearchModel) ?? null
+  const resolvedCandidates = buildGeminiSearchCandidates(creds.discoveredModels);
+  const searchCacheKey = creds.apiKey.trim();
+  const cachedModel = cachedGeminiSearchModelByKey.get(searchCacheKey) ?? null;
+  const cachedCandidate = cachedModel
+    ? resolvedCandidates.find((c) => c.model === cachedModel) ?? null
     : null;
   const orderedCandidates = cachedCandidate
     ? [
         cachedCandidate,
-        ...GEMINI_SEARCH_CANDIDATES.filter((c) => c.model !== cachedCandidate.model),
+        ...resolvedCandidates.filter((c) => c.model !== cachedCandidate.model),
       ]
-    : [...GEMINI_SEARCH_CANDIDATES];
+    : [...resolvedCandidates];
 
   const nowInfo = formatCurrentLocalTimeInfo();
   const prompt = [
@@ -665,8 +691,11 @@ async function tryGeminiGoogleSearch(
     };
 
     const evictIfCached = (model: string) => {
-      if (!options.parentSignal?.aborted && cachedGeminiSearchModel === model) {
-        cachedGeminiSearchModel = null;
+      if (
+        !options.parentSignal?.aborted &&
+        cachedGeminiSearchModelByKey.get(searchCacheKey) === model
+      ) {
+        cachedGeminiSearchModelByKey.delete(searchCacheKey);
       }
     };
 
@@ -676,7 +705,7 @@ async function tryGeminiGoogleSearch(
       clearHedgeTimer();
       groupAbort.signal.removeEventListener('abort', onGroupAbort);
       if (result) {
-        cachedGeminiSearchModel = result.model;
+        setCachedGeminiSearchModel(searchCacheKey, result.model);
         groupAbort.controller.abort(new DOMException('Gemini search winner found', 'AbortError'));
       } else if (cachedCandidate && startedCachedModel) {
         evictIfCached(cachedCandidate.model);
@@ -717,7 +746,9 @@ async function tryGeminiGoogleSearch(
               generationConfig: {
                 temperature: 0.1,
                 maxOutputTokens: 1024,
-                thinkingConfig: { thinkingLevel: candidate.thinkingLevel },
+                ...(candidate.thinkingLevel
+                  ? { thinkingConfig: { thinkingLevel: candidate.thinkingLevel } }
+                  : {}),
               },
             }),
             signal: attemptAbort.signal,
