@@ -507,6 +507,7 @@ jobs:
   publish-runtime-amd64:
     name: Publish Linux amd64 Runtime Release Assets
     runs-on: ubuntu-latest
+    environment: release
     needs: [build-runtime-amd64]
     if: github.event_name == 'workflow_dispatch' && inputs.build_runtime_image
     permissions:
@@ -585,3 +586,141 @@ jobs:
             release-assets/hi0-runtime-v1-amd64.tar.zst.sha256 \
             release-assets/manifest.json \
             --clobber
+
+      - name: Publish amd64 runtime assets and manifest to dl.hi0.dev (R2)
+        shell: bash
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: 'true'
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: |
+          set -euo pipefail
+          for var_name in R2_ACCOUNT_ID R2_BUCKET AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
+            if [[ -z "${!var_name:-}" ]]; then
+              echo "Error: Required release environment secret is missing ($var_name)." >&2
+              exit 1
+            fi
+          done
+
+          python3 - <<'PY'
+          import json
+          with open("release-assets/manifest.json", "r", encoding="utf-8") as f:
+              manifest = json.load(f)
+          platforms = manifest.get("platforms") or {}
+          for required_key in ("linux/arm64:oci", "linux/amd64:oci", "linux/amd64:wsl-rootfs", "linux/amd64:wsl-vhdx"):
+              assert isinstance(platforms.get(required_key), dict), (
+                  f"Refusing to overwrite dl.hi0.dev/runtime/v1/manifest.json: missing {required_key}"
+              )
+          print("Verified merged runtime manifest preserves:", sorted(platforms.keys()))
+          PY
+
+          R2_ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          RUNTIME_ASSETS=(
+            "release-assets/hi0-runtime-v1-amd64.vhdx.zst"
+            "release-assets/hi0-runtime-v1-amd64.vhdx.zst.sha256"
+            "release-assets/hi0-runtime-v1-amd64-rootfs.tar.zst"
+            "release-assets/hi0-runtime-v1-amd64-rootfs.tar.zst.sha256"
+            "release-assets/hi0-runtime-v1-amd64.tar.zst"
+            "release-assets/hi0-runtime-v1-amd64.tar.zst.sha256"
+          )
+
+          for asset in "${RUNTIME_ASSETS[@]}"; do
+            if [[ ! -f "$asset" ]]; then
+              echo "Error: Missing expected runtime asset for R2 upload: $asset" >&2
+              exit 1
+            fi
+            file_name="$(basename "$asset")"
+            content_type="application/zstd"
+            if [[ "$file_name" == *.sha256 ]]; then
+              content_type="text/plain; charset=utf-8"
+            fi
+            echo "Uploading $file_name to s3://${R2_BUCKET}/runtime/v1/${file_name}..."
+            aws s3 cp "$asset" "s3://${R2_BUCKET}/runtime/v1/${file_name}" \
+              --endpoint-url "$R2_ENDPOINT" \
+              --content-type "$content_type" \
+              --cache-control "public, max-age=31536000, immutable"
+          done
+
+          echo "Uploading merged manifest.json to s3://${R2_BUCKET}/runtime/v1/manifest.json..."
+          aws s3 cp "release-assets/manifest.json" "s3://${R2_BUCKET}/runtime/v1/manifest.json" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --content-type "application/json" \
+            --cache-control "public, max-age=60, must-revalidate"
+
+      - name: Verify live dl.hi0.dev runtime manifest and assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'EOF'
+            import { readFileSync } from "node:fs";
+
+            const localManifest = JSON.parse(readFileSync("release-assets/manifest.json", "utf8"));
+            const localPlatforms = localManifest.platforms || {};
+            const manifestUrl = "https://dl.hi0.dev/runtime/v1/manifest.json";
+            const expectedAmd64Keys = ["linux/amd64:oci", "linux/amd64:wsl-rootfs", "linux/amd64:wsl-vhdx"];
+            const maxAttempts = 6;
+            let liveManifest = null;
+            let lastErr = null;
+
+            for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+              try {
+                const res = await fetch(manifestUrl, { cache: "no-store" });
+                if (res.status !== 200) {
+                  throw new Error(`GET ${manifestUrl} returned HTTP ${res.status}`);
+                }
+                const candidate = await res.json();
+                const platforms = candidate?.platforms || {};
+                for (const key of ["linux/arm64:oci", ...expectedAmd64Keys]) {
+                  if (!platforms[key] || typeof platforms[key] !== "object") {
+                    throw new Error(`Live runtime manifest missing ${key}`);
+                  }
+                }
+                for (const key of expectedAmd64Keys) {
+                  const expectedSha = localPlatforms[key]?.sha256;
+                  const actualSha = platforms[key]?.sha256;
+                  if (expectedSha && actualSha !== expectedSha) {
+                    throw new Error(`Live ${key} sha256 mismatch: expected ${expectedSha}, got ${actualSha}`);
+                  }
+                }
+                liveManifest = candidate;
+                lastErr = null;
+                break;
+              } catch (err) {
+                lastErr = err;
+                if (attempt < maxAttempts) {
+                  console.log(`Waiting for CDN propagation (${attempt}/${maxAttempts}): ${err instanceof Error ? err.message : String(err)}`);
+                  await new Promise((r) => setTimeout(r, 10_000));
+                }
+              }
+            }
+
+            if (!liveManifest) {
+              console.error(`Error: Live runtime manifest verification failed: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`);
+              process.exit(1);
+            }
+
+            for (const [platformKey, entry] of Object.entries(liveManifest.platforms || {})) {
+              const url = typeof entry?.url === "string" ? entry.url : "";
+              if (!url.startsWith("https://")) {
+                console.error(`Error: Invalid URL for ${platformKey}: ${url}`);
+                process.exit(1);
+              }
+              const head = await fetch(url, { method: "HEAD", cache: "no-store" });
+              if (head.status !== 200) {
+                console.error(`Error: HEAD ${url} (${platformKey}) returned HTTP ${head.status}`);
+                process.exit(1);
+              }
+              const contentLength = Number(head.headers.get("content-length") || 0);
+              const expectedBytes = typeof entry?.sizeBytes === "number" ? entry.sizeBytes : 0;
+              if (expectedBytes > 0 && contentLength !== expectedBytes) {
+                console.error(`Error: Content-Length mismatch for ${url}: expected ${expectedBytes}, got ${contentLength}`);
+                process.exit(1);
+              }
+              console.log(`Verified live runtime ${platformKey}: ${url} (${contentLength} bytes)`);
+            }
+          EOF
