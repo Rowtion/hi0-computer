@@ -42,6 +42,19 @@ export interface RightCompanionDrawerProps {
     images?: readonly ManagedPromptImageAttachment[],
   ) => void | Promise<unknown>;
   onCancel: (sessionId?: string | null) => void | Promise<unknown>;
+  onEditMessage?: (
+    sessionId: string,
+    messageId: string,
+    text: string,
+  ) => void | Promise<unknown>;
+  onRegenerateMessage?: (
+    sessionId: string,
+    messageId: string,
+  ) => void | Promise<unknown>;
+  onSwitchBranch?: (
+    sessionId: string,
+    messageId: string,
+  ) => void | Promise<unknown>;
   onAnswerQuestion: (
     requestId: string,
     answers: Record<string, string | string[]>,
@@ -74,6 +87,9 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
   onOpenLinkedArtifact,
   onSendPrompt,
   onCancel,
+  onEditMessage,
+  onRegenerateMessage,
+  onSwitchBranch,
   onAnswerQuestion,
   onOpenAgentSettings,
 }: RightCompanionDrawerProps) {
@@ -135,6 +151,9 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
             onOpenArtifact={onOpenLinkedArtifact}
             onSendPrompt={onSendPrompt}
             onCancel={onCancel}
+            onEditMessage={onEditMessage}
+            onRegenerateMessage={onRegenerateMessage}
+            onSwitchBranch={onSwitchBranch}
             onAnswerQuestion={onAnswerQuestion}
             onOpenAgentSettings={onOpenAgentSettings}
           />

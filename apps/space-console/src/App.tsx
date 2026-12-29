@@ -4676,6 +4676,15 @@ export function App() {
                     const targetId = sid ?? companionSession?.id;
                     return managedActions.cancel(targetId);
                   }}
+                  onEditMessage={(sid, msgId, text) =>
+                    managedActions.editMessage(sid, msgId, text)
+                  }
+                  onRegenerateMessage={(sid, msgId) =>
+                    managedActions.regenerateMessage(sid, msgId)
+                  }
+                  onSwitchBranch={(sid, msgId) =>
+                    managedActions.switchBranch(sid, msgId)
+                  }
                   onAnswerQuestion={(requestId, answers, action, sid) =>
                     managedActions.answerQuestion(
                       requestId,

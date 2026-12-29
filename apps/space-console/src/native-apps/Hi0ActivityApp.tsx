@@ -1313,6 +1313,15 @@ export function Hi0ActivityApp({
                     }
                     onSteer={(text, sid) => managed.steer(text, sid)}
                     onCancel={(sid) => managed.cancel(sid)}
+                    onEditMessage={(sid, msgId, text) =>
+                      managed.editMessage(sid, msgId, text)
+                    }
+                    onRegenerateMessage={(sid, msgId) =>
+                      managed.regenerateMessage(sid, msgId)
+                    }
+                    onSwitchBranch={(sid, msgId) =>
+                      managed.switchBranch(sid, msgId)
+                    }
                     onAnswerQuestion={(reqId, answers, action, sid) =>
                       managed.answerQuestion(reqId, answers, action, sid)
                     }

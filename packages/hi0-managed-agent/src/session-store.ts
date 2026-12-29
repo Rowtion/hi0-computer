@@ -215,6 +215,9 @@ const STRUCTURAL_UNSCRUBBED_KEYS = new Set<string>([
   'activeTurnId',
   'queryId',
   'messageId',
+  'parentMessageId',
+  'activeLeafMessageId',
+  'siblingIds',
   'callId',
   'toolName',
   'activeToolName',
@@ -367,6 +370,7 @@ interface SessionRow {
   step_count: number | null;
   max_steps: number | null;
   max_spend_usd: number | null;
+  active_leaf_message_id: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -387,6 +391,8 @@ interface MessageRow {
   usage_json: string | null;
   estimated_cost_usd: number | null;
   stop_reason: string | null;
+  parent_message_id: string | null;
+  active_child_id: string | null;
   created_at: number;
 }
 
@@ -395,10 +401,12 @@ const SESSION_SELECT_COLUMNS = `id, agent_id, title, status, provider, model,
   last_message_preview, pending_question_json,
   input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
   estimated_cost_usd, step_count, max_steps, max_spend_usd,
+  active_leaf_message_id,
   created_at, updated_at`;
 
 const MESSAGE_SELECT_COLUMNS = `seq, id, session_id, role, text, thought, mode, is_sidecar,
-  query_id, linked_session_id, channel, tool_traces_json, usage_json, estimated_cost_usd, stop_reason, created_at`;
+  query_id, linked_session_id, channel, tool_traces_json, usage_json, estimated_cost_usd, stop_reason,
+  parent_message_id, active_child_id, created_at`;
 
 export interface ManagedSessionFxContext {
   sessionId: string;
@@ -465,7 +473,6 @@ export class ManagedSessionStore {
   private readonly maxPendingDeltaBytes: number;
   private readonly stmtGetSession: StatementSync;
   private readonly stmtInsertEvent: StatementSync;
-  private readonly stmtListRecentMessages: StatementSync;
   private rawSecretsCache: string[] | null = null;
   private rawSecretsVolatileCache: { secrets: string[]; expiresAt: number } | null = null;
   private txCounter = 0;
@@ -517,13 +524,6 @@ export class ManagedSessionStore {
     this.stmtInsertEvent = this.db.prepare(
       `INSERT INTO managed_events (session_id, type, payload_json, timestamp)
        VALUES (?, ?, ?, ?)`,
-    );
-    this.stmtListRecentMessages = this.db.prepare(
-      `SELECT ${MESSAGE_SELECT_COLUMNS}
-       FROM managed_messages
-       WHERE session_id = ?
-       ORDER BY seq DESC
-       LIMIT ?`,
     );
     this.backfillMessageSearchIndex();
     this.seedDefaultAgentBlueprint();
@@ -603,6 +603,7 @@ export class ManagedSessionStore {
         step_count INTEGER NOT NULL DEFAULT 0,
         max_steps INTEGER,
         max_spend_usd REAL,
+        active_leaf_message_id TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
@@ -626,6 +627,8 @@ export class ManagedSessionStore {
         usage_json TEXT,
         estimated_cost_usd REAL,
         stop_reason TEXT,
+        parent_message_id TEXT,
+        active_child_id TEXT,
         created_at INTEGER NOT NULL
       );
 
@@ -762,6 +765,7 @@ export class ManagedSessionStore {
       ['desktop_slot', 'INTEGER'],
       ['parent_session_id', 'TEXT'],
       ['desktop_closed_at', 'INTEGER'],
+      ['active_leaf_message_id', 'TEXT'],
     ];
     for (const [colName, colType] of addSessCols) {
       if (!existingSessCols.has(colName)) {
@@ -785,12 +789,18 @@ export class ManagedSessionStore {
       ['channel', 'TEXT'],
       ['usage_json', 'TEXT'],
       ['estimated_cost_usd', 'REAL'],
+      ['parent_message_id', 'TEXT'],
+      ['active_child_id', 'TEXT'],
     ];
     for (const [colName, colType] of addMsgCols) {
       if (!existingMsgCols.has(colName)) {
         this.db.exec(`ALTER TABLE managed_messages ADD COLUMN ${colName} ${colType}`);
       }
     }
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_managed_messages_session_parent
+        ON managed_messages (session_id, parent_message_id, seq ASC);
+    `);
   }
 
   private backfillMessageSearchIndex(): void {
@@ -2190,7 +2200,19 @@ export class ManagedSessionStore {
     return summary;
   }
 
-  private hydrateMessageRow(row: MessageRow): ManagedMessage {
+  private isSidecarRow(row: Pick<MessageRow, 'is_sidecar' | 'mode' | 'stop_reason'>): boolean {
+    return row.is_sidecar === 1 || row.mode === 'ask' || row.stop_reason === 'sidecar';
+  }
+
+  private hydrateMessageRow(
+    row: MessageRow,
+    branchMeta?: {
+      parentMessageId: string | null;
+      siblingIndex: number;
+      siblingCount: number;
+      siblingIds: string[];
+    },
+  ): ManagedMessage {
     let toolTraces: ManagedToolTrace[] | undefined;
     if (row.tool_traces_json) {
       try {
@@ -2218,7 +2240,7 @@ export class ManagedSessionStore {
         ? row.estimated_cost_usd
         : undefined;
 
-    const isSidecar = row.is_sidecar === 1 || row.mode === 'ask' || row.stop_reason === 'sidecar';
+    const isSidecar = this.isSidecarRow(row);
     const msg: ManagedMessage = {
       id: row.id,
       sessionId: row.session_id,
@@ -2243,8 +2265,157 @@ export class ManagedSessionStore {
       ...(estimatedCostUsd !== undefined ? { estimatedCostUsd } : {}),
       createdAt: row.created_at,
       ...(row.stop_reason ? { stopReason: row.stop_reason } : {}),
+      ...(!isSidecar && branchMeta
+        ? {
+            parentMessageId: branchMeta.parentMessageId,
+            siblingIndex: branchMeta.siblingIndex,
+            siblingCount: branchMeta.siblingCount,
+            siblingIds: branchMeta.siblingIds,
+          }
+        : !isSidecar
+          ? { parentMessageId: row.parent_message_id ?? null }
+          : {}),
     };
     return msg;
+  }
+
+  private loadSessionTreeState(sessionId: string): {
+    activeLeafMessageId: string | null;
+    allRows: MessageRow[];
+    spineRows: MessageRow[];
+    sidecarRows: MessageRow[];
+    isLegacyFlat: boolean;
+    byId: Map<string, MessageRow>;
+    effectiveParentById: Map<string, string | null>;
+    childrenByParent: Map<string | null, MessageRow[]>;
+    activeSpineRows: MessageRow[];
+  } {
+    const sessRow = this.db
+      .prepare('SELECT active_leaf_message_id FROM managed_sessions WHERE id = ?')
+      .get(sessionId) as { active_leaf_message_id?: string | null } | undefined;
+    const activeLeafMessageId = sessRow?.active_leaf_message_id ?? null;
+
+    const allRows = this.db
+      .prepare(
+        `SELECT ${MESSAGE_SELECT_COLUMNS}
+         FROM managed_messages
+         WHERE session_id = ?
+         ORDER BY seq ASC`,
+      )
+      .all(sessionId) as unknown as MessageRow[];
+
+    const spineRows: MessageRow[] = [];
+    const sidecarRows: MessageRow[] = [];
+    for (const row of allRows) {
+      if (this.isSidecarRow(row)) {
+        sidecarRows.push(row);
+      } else {
+        spineRows.push(row);
+      }
+    }
+
+    const isLegacyFlat =
+      activeLeafMessageId === null &&
+      spineRows.length > 0 &&
+      spineRows.every((r) => r.parent_message_id === null && r.active_child_id === null);
+
+    const byId = new Map<string, MessageRow>();
+    const effectiveParentById = new Map<string, string | null>();
+    const childrenByParent = new Map<string | null, MessageRow[]>();
+
+    for (let i = 0; i < spineRows.length; i += 1) {
+      const row = spineRows[i]!;
+      byId.set(row.id, row);
+      const effectiveParent = isLegacyFlat
+        ? i === 0
+          ? null
+          : spineRows[i - 1]!.id
+        : (row.parent_message_id ?? null);
+      effectiveParentById.set(row.id, effectiveParent);
+      const siblings = childrenByParent.get(effectiveParent);
+      if (siblings) {
+        siblings.push(row);
+      } else {
+        childrenByParent.set(effectiveParent, [row]);
+      }
+    }
+
+    let activeSpineRows: MessageRow[];
+    if (spineRows.length === 0) {
+      activeSpineRows = [];
+    } else if (isLegacyFlat) {
+      activeSpineRows = spineRows;
+    } else {
+      const leafRow =
+        (activeLeafMessageId ? byId.get(activeLeafMessageId) : undefined) ??
+        spineRows[spineRows.length - 1]!;
+      const reversed: MessageRow[] = [];
+      const visited = new Set<string>();
+      let cursor: MessageRow | undefined = leafRow;
+      while (cursor && !visited.has(cursor.id)) {
+        visited.add(cursor.id);
+        reversed.push(cursor);
+        const parentId: string | null = effectiveParentById.get(cursor.id) ?? null;
+        cursor = parentId ? byId.get(parentId) : undefined;
+      }
+      reversed.reverse();
+      activeSpineRows = reversed;
+    }
+
+    return {
+      activeLeafMessageId,
+      allRows,
+      spineRows,
+      sidecarRows,
+      isLegacyFlat,
+      byId,
+      effectiveParentById,
+      childrenByParent,
+      activeSpineRows,
+    };
+  }
+
+  private hydrateSpineRowWithTree(
+    row: MessageRow,
+    tree: ReturnType<ManagedSessionStore['loadSessionTreeState']>,
+  ): ManagedMessage {
+    const parentId = tree.effectiveParentById.get(row.id) ?? null;
+    const siblings = tree.childrenByParent.get(parentId) ?? [row];
+    const siblingIds = siblings.map((s) => s.id);
+    const siblingIndex = Math.max(0, siblingIds.indexOf(row.id));
+    return this.hydrateMessageRow(row, {
+      parentMessageId: parentId,
+      siblingIndex,
+      siblingCount: siblingIds.length,
+      siblingIds,
+    });
+  }
+
+  ensureSessionTreeInitialized(sessionId: string): void {
+    const tree = this.loadSessionTreeState(sessionId);
+    if (!tree.isLegacyFlat || tree.spineRows.length === 0) return;
+
+    this.runInSavepoint(() => {
+      const setParentStmt = this.db.prepare(
+        'UPDATE managed_messages SET parent_message_id = ? WHERE id = ? AND session_id = ?',
+      );
+      const setActiveChildStmt = this.db.prepare(
+        'UPDATE managed_messages SET active_child_id = ? WHERE id = ? AND session_id = ?',
+      );
+      for (let i = 0; i < tree.spineRows.length; i += 1) {
+        const cur = tree.spineRows[i]!;
+        if (i > 0) {
+          setParentStmt.run(tree.spineRows[i - 1]!.id, cur.id, sessionId);
+        }
+        if (i < tree.spineRows.length - 1) {
+          setActiveChildStmt.run(tree.spineRows[i + 1]!.id, cur.id, sessionId);
+        }
+      }
+      const leafId = tree.spineRows[tree.spineRows.length - 1]!.id;
+      this.db
+        .prepare('UPDATE managed_sessions SET active_leaf_message_id = ? WHERE id = ?')
+        .run(leafId, sessionId);
+    });
   }
 
   allocateDesktopSlot(): number {
@@ -2896,6 +3067,7 @@ export class ManagedSessionStore {
     usage?: ManagedTurnUsage;
     estimatedCostUsd?: number | null;
     stopReason?: string;
+    parentMessageId?: string | null;
     createdAt?: number;
     updateSessionPreview?: boolean;
   }): ManagedMessage {
@@ -2924,19 +3096,34 @@ export class ManagedSessionStore {
 
     this.runInSavepoint(() => {
       const session = this.db
-        .prepare('SELECT id, title FROM managed_sessions WHERE id = ?')
-        .get(input.sessionId) as { id: string; title: string } | undefined;
+        .prepare('SELECT id, title, active_leaf_message_id FROM managed_sessions WHERE id = ?')
+        .get(input.sessionId) as
+        | { id: string; title: string; active_leaf_message_id: string | null }
+        | undefined;
 
       if (!session) {
         throw new Error(`Managed session "${input.sessionId}" not found`);
+      }
+
+      let resolvedParentId: string | null = null;
+      if (!isSidecar) {
+        this.ensureSessionTreeInitialized(input.sessionId);
+        if (input.parentMessageId !== undefined) {
+          resolvedParentId = input.parentMessageId;
+        } else {
+          const refreshed = this.db
+            .prepare('SELECT active_leaf_message_id FROM managed_sessions WHERE id = ?')
+            .get(input.sessionId) as { active_leaf_message_id: string | null } | undefined;
+          resolvedParentId = refreshed?.active_leaf_message_id ?? null;
+        }
       }
 
       const insertRes = this.db
         .prepare(
           `INSERT INTO managed_messages (
             id, session_id, role, text, thought, mode, is_sidecar, query_id, linked_session_id, channel, tool_traces_json,
-            usage_json, estimated_cost_usd, stop_reason, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            usage_json, estimated_cost_usd, stop_reason, parent_message_id, active_child_id, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
         )
         .run(
           id,
@@ -2953,8 +3140,41 @@ export class ManagedSessionStore {
           usageJson,
           estimatedCostUsd,
           input.stopReason ?? null,
+          resolvedParentId,
           now,
         );
+
+      if (!isSidecar) {
+        if (resolvedParentId !== null) {
+          this.db
+            .prepare(
+              'UPDATE managed_messages SET active_child_id = ? WHERE id = ? AND session_id = ?',
+            )
+            .run(id, resolvedParentId, input.sessionId);
+          // Ensure ancestor active_child_id pointers also point down to this branch
+          const setActiveChild = this.db.prepare(
+            'UPDATE managed_messages SET active_child_id = ? WHERE id = ? AND session_id = ?',
+          );
+          const getParent = this.db.prepare(
+            'SELECT parent_message_id FROM managed_messages WHERE id = ? AND session_id = ?',
+          );
+          let childId = resolvedParentId;
+          const visited = new Set<string>([id, resolvedParentId]);
+          while (true) {
+            const pRow = getParent.get(childId, input.sessionId) as
+              | { parent_message_id?: string | null }
+              | undefined;
+            const ancestorId = pRow?.parent_message_id ?? null;
+            if (!ancestorId || visited.has(ancestorId)) break;
+            visited.add(ancestorId);
+            setActiveChild.run(childId, ancestorId, input.sessionId);
+            childId = ancestorId;
+          }
+        }
+        this.db
+          .prepare('UPDATE managed_sessions SET active_leaf_message_id = ? WHERE id = ?')
+          .run(id, input.sessionId);
+      }
 
       if (!isSidecar && this.fts5Enabled) {
         const indexed = tokenizeForCjkFts(safeText);
@@ -2992,15 +3212,30 @@ export class ManagedSessionStore {
       }
     });
 
-    const row = this.db
+    if (isSidecar) {
+      const row = this.db
+        .prepare(
+          `SELECT ${MESSAGE_SELECT_COLUMNS}
+           FROM managed_messages
+           WHERE id = ?`,
+        )
+        .get(id) as unknown as MessageRow;
+      return this.hydrateMessageRow(row);
+    }
+
+    const tree = this.loadSessionTreeState(input.sessionId);
+    const insertedRow = tree.byId.get(id);
+    if (insertedRow) {
+      return this.hydrateSpineRowWithTree(insertedRow, tree);
+    }
+    const fallbackRow = this.db
       .prepare(
         `SELECT ${MESSAGE_SELECT_COLUMNS}
          FROM managed_messages
          WHERE id = ?`,
       )
       .get(id) as unknown as MessageRow;
-
-    return this.hydrateMessageRow(row);
+    return this.hydrateMessageRow(fallbackRow);
   }
 
   appendMessages(
@@ -3010,17 +3245,35 @@ export class ManagedSessionStore {
     return this.runInSavepoint(() => inputs.map((input) => this.appendMessage(input)));
   }
 
-  listMessages(sessionId: string): ManagedMessage[] {
-    const rows = this.db
-      .prepare(
-        `SELECT ${MESSAGE_SELECT_COLUMNS}
-         FROM managed_messages
-         WHERE session_id = ?
-         ORDER BY seq ASC`,
-      )
-      .all(sessionId) as unknown as MessageRow[];
+  getMessage(sessionId: string, messageId: string): ManagedMessage | null {
+    const tree = this.loadSessionTreeState(sessionId);
+    const spineRow = tree.byId.get(messageId);
+    if (spineRow) {
+      return this.hydrateSpineRowWithTree(spineRow, tree);
+    }
+    const sidecarRow = tree.sidecarRows.find((r) => r.id === messageId);
+    return sidecarRow ? this.hydrateMessageRow(sidecarRow) : null;
+  }
 
-    return rows.map((row) => this.hydrateMessageRow(row));
+  listMessages(sessionId: string): ManagedMessage[] {
+    const tree = this.loadSessionTreeState(sessionId);
+    if (tree.allRows.length === 0) return [];
+
+    const activeItems: Array<{ seq: number; message: ManagedMessage }> = [];
+    for (const row of tree.activeSpineRows) {
+      activeItems.push({
+        seq: Number(row.seq),
+        message: this.hydrateSpineRowWithTree(row, tree),
+      });
+    }
+    for (const row of tree.sidecarRows) {
+      activeItems.push({
+        seq: Number(row.seq),
+        message: this.hydrateMessageRow(row),
+      });
+    }
+    activeItems.sort((a, b) => a.seq - b.seq);
+    return activeItems.map((item) => item.message);
   }
 
   listRecentMessages(sessionId: string, limit: number): ManagedMessage[] {
@@ -3028,12 +3281,182 @@ export class ManagedSessionStore {
     if (!Number.isFinite(safeLimit) || safeLimit <= 0) {
       return [];
     }
-    const rows = this.stmtListRecentMessages.all(
-      sessionId,
-      safeLimit,
-    ) as unknown as MessageRow[];
-    rows.reverse();
-    return rows.map((row) => this.hydrateMessageRow(row));
+    const active = this.listMessages(sessionId);
+    return active.length <= safeLimit ? active : active.slice(-safeLimit);
+  }
+
+  listActiveBranchMessagesWithSeq(
+    sessionId: string,
+    afterSeq = 0,
+    limit = 200,
+  ): ManagedSequencedMessage[] {
+    const safeAfter = Math.max(0, Math.floor(afterSeq));
+    const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+    const tree = this.loadSessionTreeState(sessionId);
+    const filtered = tree.activeSpineRows
+      .filter((row) => Number(row.seq) > safeAfter)
+      .slice(0, safeLimit);
+    return filtered.map((row) => ({
+      seq: Number(row.seq),
+      message: this.hydrateSpineRowWithTree(row, tree),
+    }));
+  }
+
+  getAncestorChainWithSeq(
+    sessionId: string,
+    upToMessageId: string | null,
+  ): ManagedSequencedMessage[] {
+    if (!upToMessageId) return [];
+    const tree = this.loadSessionTreeState(sessionId);
+    const target = tree.byId.get(upToMessageId);
+    if (!target) return [];
+
+    const reversed: MessageRow[] = [];
+    const visited = new Set<string>();
+    let cursor: MessageRow | undefined = target;
+    while (cursor && !visited.has(cursor.id)) {
+      visited.add(cursor.id);
+      reversed.push(cursor);
+      const parentId: string | null = tree.effectiveParentById.get(cursor.id) ?? null;
+      cursor = parentId ? tree.byId.get(parentId) : undefined;
+    }
+    reversed.reverse();
+    return reversed.map((row) => ({
+      seq: Number(row.seq),
+      message: this.hydrateSpineRowWithTree(row, tree),
+    }));
+  }
+
+  switchActiveBranch(
+    sessionId: string,
+    targetMessageId: string,
+  ): {
+    detail: ManagedSessionDetail;
+    activeLeafMessageId: string;
+    ancestors: ManagedSequencedMessage[];
+  } | null {
+    const session = this.getSession(sessionId);
+    if (!session) return null;
+
+    let leafId = targetMessageId;
+    const found = this.runInSavepoint(() => {
+      this.ensureSessionTreeInitialized(sessionId);
+      const tree = this.loadSessionTreeState(sessionId);
+      const target = tree.byId.get(targetMessageId);
+      if (!target) return false;
+
+      const setActiveChild = this.db.prepare(
+        'UPDATE managed_messages SET active_child_id = ? WHERE id = ? AND session_id = ?',
+      );
+
+      // Walk UP from target to root and update parent.active_child_id along the path
+      let child = target;
+      const visitedUp = new Set<string>([target.id]);
+      while (true) {
+        const parentId = tree.effectiveParentById.get(child.id) ?? null;
+        if (!parentId || visitedUp.has(parentId)) break;
+        const parent = tree.byId.get(parentId);
+        if (!parent) break;
+        visitedUp.add(parentId);
+        setActiveChild.run(child.id, parent.id, sessionId);
+        child = parent;
+      }
+
+      // Walk DOWN from target following active_child_id (falling back to latest child by seq) to reach leaf
+      let cursor = target;
+      const visitedDown = new Set<string>([target.id]);
+      while (true) {
+        const children = tree.childrenByParent.get(cursor.id);
+        if (!children || children.length === 0) break;
+        const preferred =
+          (cursor.active_child_id
+            ? children.find((c) => c.id === cursor.active_child_id)
+            : undefined) ?? children[children.length - 1]!;
+        if (visitedDown.has(preferred.id)) break;
+        visitedDown.add(preferred.id);
+        if (cursor.active_child_id !== preferred.id) {
+          setActiveChild.run(preferred.id, cursor.id, sessionId);
+        }
+        cursor = preferred;
+      }
+      leafId = cursor.id;
+
+      const now = Date.now();
+      const preview = summarizePreview(cursor.text);
+      this.db
+        .prepare(
+          `UPDATE managed_sessions
+           SET active_leaf_message_id = ?,
+               last_message_preview = COALESCE(?, last_message_preview),
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(leafId, preview || null, now, sessionId);
+
+      return true;
+    });
+
+    if (!found) return null;
+    const detail = this.getSessionDetail(sessionId);
+    if (!detail) return null;
+    const ancestors = this.getAncestorChainWithSeq(sessionId, leafId);
+    return {
+      detail,
+      activeLeafMessageId: leafId,
+      ancestors,
+    };
+  }
+
+  setActiveLeafForRegenerate(
+    sessionId: string,
+    parentUserMessageId: string,
+  ): {
+    detail: ManagedSessionDetail;
+    ancestorsBeforeParent: ManagedSequencedMessage[];
+  } | null {
+    const session = this.getSession(sessionId);
+    if (!session) return null;
+
+    let parentOfUser: string | null = null;
+    const ok = this.runInSavepoint(() => {
+      this.ensureSessionTreeInitialized(sessionId);
+      const tree = this.loadSessionTreeState(sessionId);
+      const userRow = tree.byId.get(parentUserMessageId);
+      if (!userRow || userRow.role !== 'user') return false;
+      parentOfUser = tree.effectiveParentById.get(userRow.id) ?? null;
+
+      const setActiveChild = this.db.prepare(
+        'UPDATE managed_messages SET active_child_id = ? WHERE id = ? AND session_id = ?',
+      );
+      let child = userRow;
+      const visitedUp = new Set<string>([userRow.id]);
+      while (true) {
+        const parentId = tree.effectiveParentById.get(child.id) ?? null;
+        if (!parentId || visitedUp.has(parentId)) break;
+        const parent = tree.byId.get(parentId);
+        if (!parent) break;
+        visitedUp.add(parentId);
+        setActiveChild.run(child.id, parent.id, sessionId);
+        child = parent;
+      }
+
+      const now = Date.now();
+      this.db
+        .prepare(
+          `UPDATE managed_sessions
+           SET active_leaf_message_id = ?,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(userRow.id, now, sessionId);
+      return true;
+    });
+
+    if (!ok) return null;
+    const detail = this.getSessionDetail(sessionId);
+    if (!detail) return null;
+    const ancestorsBeforeParent = this.getAncestorChainWithSeq(sessionId, parentOfUser);
+    return { detail, ancestorsBeforeParent };
   }
 
   listMessagesWithSeqAfter(
@@ -3085,48 +3508,29 @@ export class ManagedSessionStore {
     if (!row) return null;
 
     const compactedThroughSeq = Math.max(0, Number(row.compacted_through_seq ?? 0));
-    const msgRows = this.db
-      .prepare(
-        `SELECT role, is_sidecar, tool_traces_json, created_at
-         FROM managed_messages
-         WHERE session_id = ? AND seq > ?
-         ORDER BY seq ASC`,
-      )
-      .all(sessionId, compactedThroughSeq) as Array<{
-      role: string;
-      is_sidecar: number | null;
-      tool_traces_json: string | null;
-      created_at: number;
-    }>;
+    const activeEpochMsgs = this.listActiveBranchMessagesWithSeq(
+      sessionId,
+      compactedThroughSeq,
+      500,
+    );
 
     let epochTurnCount = 0;
     let epochImageStepCount = 0;
     let lastMsgAt = 0;
 
-    for (const m of msgRows) {
-      if (m.created_at > lastMsgAt) lastMsgAt = m.created_at;
-      if (m.is_sidecar === 1) continue;
+    for (const entry of activeEpochMsgs) {
+      const m = entry.message;
+      if (m.createdAt > lastMsgAt) lastMsgAt = m.createdAt;
+      if (m.sidecar) continue;
       if (m.role === 'user') {
         epochTurnCount += 1;
       }
-      if (m.tool_traces_json) {
-        try {
-          const traces = JSON.parse(m.tool_traces_json) as Array<{
-            toolName?: string;
-            screenshots?: unknown[];
-          }>;
-          if (Array.isArray(traces)) {
-            for (const tr of traces) {
-              if (
-                (Array.isArray(tr.screenshots) && tr.screenshots.length > 0) ||
-                (typeof tr.toolName === 'string' && IMAGE_BEARING_TOOL_NAMES.has(tr.toolName))
-              ) {
-                epochImageStepCount += 1;
-              }
-            }
-          }
-        } catch {
-          // Ignore malformed JSON
+      for (const tr of m.toolTraces ?? []) {
+        if (
+          (Array.isArray(tr.screenshots) && tr.screenshots.length > 0) ||
+          (typeof tr.toolName === 'string' && IMAGE_BEARING_TOOL_NAMES.has(tr.toolName))
+        ) {
+          epochImageStepCount += 1;
         }
       }
     }
@@ -3162,27 +3566,40 @@ export class ManagedSessionStore {
     sessionId: string,
     input: {
       fxSessionId: string;
-      compactionSummary: string;
+      compactionSummary: string | null;
       compactedThroughSeq: number;
+      resetWatermark?: boolean;
       now?: number;
     },
   ): ManagedSessionFxContext | null {
     const cleanFxId = input.fxSessionId.trim();
     if (!cleanFxId) return null;
     const now = input.now ?? Date.now();
-    const safeSummary = this.scrubString(input.compactionSummary).trim();
+    const safeSummary =
+      typeof input.compactionSummary === 'string'
+        ? this.scrubString(input.compactionSummary).trim()
+        : '';
     const nextWatermark = Math.max(0, Math.floor(input.compactedThroughSeq));
 
     const res = this.db
       .prepare(
-        `UPDATE managed_sessions
-         SET fx_session_id = ?,
-             compaction_summary = ?,
-             compaction_count = COALESCE(compaction_count, 0) + 1,
-             compacted_through_seq = MAX(COALESCE(compacted_through_seq, 0), ?),
-             fx_epoch_started_at = ?,
-             last_turn_prompt_tokens = 0
-         WHERE id = ?`,
+        input.resetWatermark
+          ? `UPDATE managed_sessions
+             SET fx_session_id = ?,
+                 compaction_summary = ?,
+                 compaction_count = COALESCE(compaction_count, 0) + 1,
+                 compacted_through_seq = ?,
+                 fx_epoch_started_at = ?,
+                 last_turn_prompt_tokens = 0
+             WHERE id = ?`
+          : `UPDATE managed_sessions
+             SET fx_session_id = ?,
+                 compaction_summary = ?,
+                 compaction_count = COALESCE(compaction_count, 0) + 1,
+                 compacted_through_seq = MAX(COALESCE(compacted_through_seq, 0), ?),
+                 fx_epoch_started_at = ?,
+                 last_turn_prompt_tokens = 0
+             WHERE id = ?`,
       )
       .run(cleanFxId, safeSummary || null, nextWatermark, now, sessionId);
 

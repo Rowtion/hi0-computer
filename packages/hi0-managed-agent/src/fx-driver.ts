@@ -1639,6 +1639,15 @@ export class ManagedFxDriver {
     });
   }
 
+  setFxSessionId(sessionId: string, fxSessionId: string | null): void {
+    const clean = fxSessionId?.trim();
+    if (clean) {
+      this.fxSessionIds.set(sessionId, clean);
+    } else {
+      this.fxSessionIds.delete(sessionId);
+    }
+  }
+
   private async ensureFxSessionId(sessionId: string, fxAgent: FxAgent): Promise<string> {
     const cached = this.fxSessionIds.get(sessionId);
     if (cached) return cached;

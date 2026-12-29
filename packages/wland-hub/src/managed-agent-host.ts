@@ -436,6 +436,20 @@ export interface ManagedAgentBackend {
     options?: ManagedSubmitInputOptions,
   ): Promise<ManagedSubmitInputResult>;
   steerSession(sessionId: string, text: string): Promise<ManagedSubmitInputResult>;
+  editMessage?(
+    sessionId: string,
+    messageId: string,
+    text: string,
+    options?: { images?: readonly ManagedPromptImageInput[] },
+  ): Promise<ManagedSubmitInputResult>;
+  regenerateMessage?(
+    sessionId: string,
+    messageId: string,
+  ): Promise<ManagedSubmitInputResult>;
+  switchBranch?(
+    sessionId: string,
+    messageId: string,
+  ): Promise<ManagedSessionDetail>;
   cancelSession(sessionId: string): Promise<ManagedSessionSummary | null>;
   answerQuestion(
     sessionId: string,
@@ -829,6 +843,20 @@ export interface ManagedAgentHost {
     options?: ManagedSubmitInputOptions,
   ): Promise<ManagedSubmitInputResult>;
   steerSession(sessionId: string, text: string): Promise<ManagedSubmitInputResult>;
+  editMessage(
+    sessionId: string,
+    messageId: string,
+    text: string,
+    options?: { images?: readonly ManagedPromptImageInput[] },
+  ): Promise<ManagedSubmitInputResult>;
+  regenerateMessage(
+    sessionId: string,
+    messageId: string,
+  ): Promise<ManagedSubmitInputResult>;
+  switchBranch(
+    sessionId: string,
+    messageId: string,
+  ): Promise<ManagedSessionDetail>;
   cancelSession(sessionId: string): Promise<ManagedSessionSummary | null>;
   answerQuestion(
     sessionId: string,
@@ -2715,6 +2743,161 @@ function createDefaultInMemoryBackend(
     },
     async steerSession(sessionId, text) {
       return await this.submitInput(sessionId, text, { mode: 'steer' });
+    },
+    async editMessage(sessionId, messageId, text, options) {
+      const rec = sessions.get(sessionId);
+      if (!rec) {
+        const err = new Error(`Session not found: ${sessionId}`) as Error & { statusCode?: number };
+        err.statusCode = 404;
+        throw err;
+      }
+      if (activeTurns.has(sessionId) || rec.status === 'running') {
+        const err = new Error(
+          'Stop the active turn before editing, regenerating, or switching branches.',
+        ) as Error & { statusCode?: number };
+        err.statusCode = 409;
+        throw err;
+      }
+      const cleanText = text.trim();
+      if (!cleanText && (!options?.images || options.images.length === 0)) {
+        const err = new Error('Non-empty text is required to edit a message.') as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = 400;
+        throw err;
+      }
+      const idx = rec.messages.findIndex((m) => m.id === messageId);
+      if (idx < 0) {
+        const err = new Error(`Message not found: ${messageId}`) as Error & { statusCode?: number };
+        err.statusCode = 404;
+        throw err;
+      }
+      const target = rec.messages[idx]!;
+      if (target.role !== 'user' || target.sidecar) {
+        const err = new Error('Only non-sidecar user messages can be edited.') as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = 400;
+        throw err;
+      }
+      const parentMessageId =
+        target.parentMessageId !== undefined
+          ? target.parentMessageId
+          : idx > 0
+            ? rec.messages[idx - 1]!.id
+            : null;
+      const newMsg: ManagedMessage = {
+        id: `msg_${randomBytes(8).toString('hex')}`,
+        sessionId,
+        role: 'user',
+        text: cleanText,
+        mode: 'prompt',
+        parentMessageId,
+        createdAt: Date.now(),
+      };
+      rec.messages = [...rec.messages.slice(0, idx), newMsg];
+      rec.lastMessagePreview = cleanText.slice(0, 140);
+      rec.status = 'running';
+      rec.updatedAt = Date.now();
+      const detail = toDetail(rec);
+      emitEvent({
+        sessionId,
+        type: 'session.updated',
+        session: toSummary(rec),
+        messages: detail.messages,
+      });
+      void runTurnLoop(rec, cleanText, options?.images);
+      return {
+        accepted: true,
+        mode: 'prompt',
+        session: detail,
+      };
+    },
+    async regenerateMessage(sessionId, messageId) {
+      const rec = sessions.get(sessionId);
+      if (!rec) {
+        const err = new Error(`Session not found: ${sessionId}`) as Error & { statusCode?: number };
+        err.statusCode = 404;
+        throw err;
+      }
+      if (activeTurns.has(sessionId) || rec.status === 'running') {
+        const err = new Error(
+          'Stop the active turn before editing, regenerating, or switching branches.',
+        ) as Error & { statusCode?: number };
+        err.statusCode = 409;
+        throw err;
+      }
+      const idx = rec.messages.findIndex((m) => m.id === messageId);
+      if (idx < 0) {
+        const err = new Error(`Message not found: ${messageId}`) as Error & { statusCode?: number };
+        err.statusCode = 404;
+        throw err;
+      }
+      const target = rec.messages[idx]!;
+      if (target.role !== 'assistant' || target.sidecar) {
+        const err = new Error('Only non-sidecar assistant messages can be regenerated.') as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = 400;
+        throw err;
+      }
+      const parentUser =
+        (target.parentMessageId
+          ? rec.messages.find((m) => m.id === target.parentMessageId)
+          : idx > 0
+            ? rec.messages[idx - 1]
+            : undefined) ?? null;
+      if (!parentUser || parentUser.role !== 'user' || parentUser.sidecar) {
+        const err = new Error(
+          'Cannot regenerate an assistant message without a parent user prompt.',
+        ) as Error & { statusCode?: number };
+        err.statusCode = 400;
+        throw err;
+      }
+      rec.messages = rec.messages.slice(0, idx);
+      rec.status = 'running';
+      rec.updatedAt = Date.now();
+      const detail = toDetail(rec);
+      emitEvent({
+        sessionId,
+        type: 'session.updated',
+        session: toSummary(rec),
+        messages: detail.messages,
+      });
+      void runTurnLoop(rec, parentUser.text, undefined);
+      return {
+        accepted: true,
+        mode: 'prompt',
+        session: detail,
+      };
+    },
+    async switchBranch(sessionId, messageId) {
+      const rec = sessions.get(sessionId);
+      if (!rec) {
+        const err = new Error(`Session not found: ${sessionId}`) as Error & { statusCode?: number };
+        err.statusCode = 404;
+        throw err;
+      }
+      if (activeTurns.has(sessionId) || rec.status === 'running') {
+        const err = new Error(
+          'Stop the active turn before editing, regenerating, or switching branches.',
+        ) as Error & { statusCode?: number };
+        err.statusCode = 409;
+        throw err;
+      }
+      if (!rec.messages.some((m) => m.id === messageId)) {
+        const err = new Error(`Message not found: ${messageId}`) as Error & { statusCode?: number };
+        err.statusCode = 404;
+        throw err;
+      }
+      const detail = toDetail(rec);
+      emitEvent({
+        sessionId,
+        type: 'session.updated',
+        session: toSummary(rec),
+        messages: detail.messages,
+      });
+      return detail;
     },
     async cancelSession(sessionId) {
       const rec = sessions.get(sessionId);
@@ -4796,7 +4979,8 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
               (m.role === 'user' || m.role === 'assistant') &&
               typeof m.text === 'string' &&
               m.text.trim().length > 0 &&
-              (m.createdAt ?? 0) >= cutoff,
+              (m.createdAt ?? 0) >= cutoff &&
+              m.linkedSessionId !== sessionId,
           )
           .slice(-10);
 
@@ -5316,6 +5500,39 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       return await runWithManagedPromptOverlay(overlay, () =>
         backend.steerSession(sessionId, text),
       );
+    },
+    async editMessage(sessionId, messageId, text, options) {
+      if (!backend.editMessage) {
+        const err = new Error('Message editing is not supported by this backend.') as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = 501;
+        throw err;
+      }
+      const overlay = await buildCrossChannelPromptOverlay(sessionId, text);
+      return await runWithManagedPromptOverlay(overlay, () =>
+        backend.editMessage!(sessionId, messageId, text, options),
+      );
+    },
+    async regenerateMessage(sessionId, messageId) {
+      if (!backend.regenerateMessage) {
+        const err = new Error(
+          'Message regeneration is not supported by this backend.',
+        ) as Error & { statusCode?: number };
+        err.statusCode = 501;
+        throw err;
+      }
+      return await backend.regenerateMessage(sessionId, messageId);
+    },
+    async switchBranch(sessionId, messageId) {
+      if (!backend.switchBranch) {
+        const err = new Error('Branch switching is not supported by this backend.') as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = 501;
+        throw err;
+      }
+      return await backend.switchBranch(sessionId, messageId);
     },
     async cancelSession(sessionId) {
       return await backend.cancelSession(sessionId);

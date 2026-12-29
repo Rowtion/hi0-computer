@@ -1558,6 +1558,59 @@ export function createManagedAgentRouteController(
       return true;
     }
 
+    // Session message branching routes:
+    // POST /api/managed/sessions/:id/messages/:messageId/(edit|regenerate|branch)
+    const messageActionMatch = pathname.match(
+      /^\/api\/managed\/sessions\/([^/]+)\/messages\/([^/]+)\/(edit|regenerate|branch)$/,
+    );
+    if (messageActionMatch) {
+      if (method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: 'Method not allowed' });
+        return true;
+      }
+      let sessionId: string;
+      let messageId: string;
+      try {
+        sessionId = decodeURIComponent(messageActionMatch[1]!);
+        messageId = decodeURIComponent(messageActionMatch[2]!);
+      } catch {
+        sendJson(res, 400, { ok: false, code: 'INVALID_PATH', error: 'Malformed message path' });
+        return true;
+      }
+      const action = messageActionMatch[3] as 'edit' | 'regenerate' | 'branch';
+      try {
+        if (action === 'edit') {
+          const body = await readJsonBody(req);
+          const text = typeof body.text === 'string' ? body.text : '';
+          const images = parseImagesInput(body.images);
+          if (!text.trim() && !images) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'EMPTY_PROMPT',
+              error: 'Non-empty text is required to edit a message.',
+            });
+            return true;
+          }
+          const result = await host.editMessage(sessionId, messageId, text, {
+            ...(images ? { images } : {}),
+          });
+          sendJson(res, 200, { ok: true, ...result });
+          return true;
+        }
+        if (action === 'regenerate') {
+          const result = await host.regenerateMessage(sessionId, messageId);
+          sendJson(res, 200, { ok: true, ...result });
+          return true;
+        }
+        const detail = await host.switchBranch(sessionId, messageId);
+        sendJson(res, 200, { ok: true, session: detail });
+        return true;
+      } catch (err) {
+        sendErrorFromException(sendJson, res, err);
+        return true;
+      }
+    }
+
     // Session item & sub-resource routes: /api/managed/sessions/:id(/...)
     const sessionMatch = pathname.match(
       /^\/api\/managed\/sessions\/([^/]+)(?:\/(prompt|steer|ask|cancel|answer|desktop))?$/,

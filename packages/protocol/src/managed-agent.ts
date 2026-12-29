@@ -275,6 +275,10 @@ export interface ManagedMessage {
   estimatedCostUsd?: number | null;
   createdAt: number;
   stopReason?: string;
+  parentMessageId?: string | null;
+  siblingIndex?: number;
+  siblingCount?: number;
+  siblingIds?: string[];
 }
 
 
@@ -338,6 +342,8 @@ export type ManagedSessionEvent =
       session: ManagedSessionSummary;
       /** Present when a live/mirrored message was appended directly to this session (enables instant SSE sync). */
       appendedMessage?: ManagedMessage;
+      /** Present when the active message branch changed (fork, regenerate, or sibling switch) for instant SSE sync. */
+      messages?: ManagedMessage[];
     })
   | (ManagedSessionEventBase & {
       type: 'turn.started';

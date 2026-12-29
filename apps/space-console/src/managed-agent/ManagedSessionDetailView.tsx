@@ -50,6 +50,7 @@ import { formatByteSize, formatClockTime } from '../native-apps/activity-helpers
 import type { LiveWorkspaceOutput } from '../types/activity';
 import { ManagedMarkdown } from './ManagedMarkdown';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
+import { MessageInlineEditor, MessageTurnActions } from './MessageBranchControls';
 import {
   buildStepScreenshotUrl,
   collectSessionReplayFrames,
@@ -134,6 +135,19 @@ export interface ManagedSessionDetailViewProps {
   ) => void | Promise<unknown>;
   onSteer: (text: string, sessionId?: string | null) => void | Promise<unknown>;
   onCancel: (sessionId?: string | null) => void | Promise<unknown>;
+  onEditMessage?: (
+    sessionId: string,
+    messageId: string,
+    text: string,
+  ) => void | Promise<unknown>;
+  onRegenerateMessage?: (
+    sessionId: string,
+    messageId: string,
+  ) => void | Promise<unknown>;
+  onSwitchBranch?: (
+    sessionId: string,
+    messageId: string,
+  ) => void | Promise<unknown>;
   onAnswerQuestion: (
     requestId: string,
     answers: Record<string, string | string[]>,
@@ -489,6 +503,13 @@ const ManagedHistoryTurnItem = memo(function ManagedHistoryTurnItem({
   taskOutputs,
   frameIndexByKey,
   compactCompanion = false,
+  isRunning = false,
+  editing = false,
+  onStartEdit,
+  onCancelEdit,
+  onSaveEdit,
+  onRegenerate,
+  onSwitchBranch,
   onOpenOutput,
   onOpenReplayAt,
 }: {
@@ -500,6 +521,13 @@ const ManagedHistoryTurnItem = memo(function ManagedHistoryTurnItem({
   taskOutputs: LiveWorkspaceOutput[];
   frameIndexByKey: ReadonlyMap<string, number>;
   compactCompanion?: boolean;
+  isRunning?: boolean;
+  editing?: boolean;
+  onStartEdit?: (msgId: string) => void;
+  onCancelEdit?: () => void;
+  onSaveEdit?: (msgId: string, text: string) => void | Promise<unknown>;
+  onRegenerate?: (msgId: string) => void | Promise<unknown>;
+  onSwitchBranch?: (targetMsgId: string) => void | Promise<unknown>;
   onOpenOutput?: (
     path: string,
     siblings?: LiveWorkspaceOutput[],
@@ -611,13 +639,29 @@ const ManagedHistoryTurnItem = memo(function ManagedHistoryTurnItem({
         />
       ) : null}
 
-      {msg.text.trim() ? (
+      {editing && msg.role === 'user' && onSaveEdit && onCancelEdit ? (
+        <MessageInlineEditor
+          initialText={msg.text}
+          disabled={isRunning}
+          onCancel={onCancelEdit}
+          onSave={(nextText) => onSaveEdit(msg.id, nextText)}
+        />
+      ) : msg.text.trim() ? (
         msg.role === 'user' ? (
           <p className="hi0-msess__text">{msg.text}</p>
         ) : (
           <ManagedMarkdown text={msg.text} className="hi0-msess__markdown" />
         )
       ) : null}
+
+      <MessageTurnActions
+        msg={msg}
+        disabled={isRunning}
+        editing={editing}
+        onStartEdit={onStartEdit ? () => onStartEdit(msg.id) : undefined}
+        onRegenerate={onRegenerate ? () => onRegenerate(msg.id) : undefined}
+        onSwitchBranch={onSwitchBranch}
+      />
     </article>
   );
 });
@@ -767,12 +811,16 @@ export function ManagedSessionDetailView({
   onSendPrompt,
   onSteer,
   onCancel,
+  onEditMessage,
+  onRegenerateMessage,
+  onSwitchBranch,
   onAnswerQuestion,
   onUpdateBudget,
   onOpenAgentSettings,
 }: ManagedSessionDetailViewProps) {
   const { t, tp, locale } = useI18n();
   const [draft, setDraft] = useState('');
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [liveMode, setLiveMode] = useState<'steer' | 'followup'>('steer');
   const [openThoughts, setOpenThoughts] = useState<Record<string, boolean>>({});
   const [submittingQuestion, setSubmittingQuestion] = useState(false);
@@ -1346,6 +1394,28 @@ export function ManagedSessionDetailView({
                 taskOutputs={mutableTaskOutputs}
                 frameIndexByKey={frameIndexByKey}
                 compactCompanion={compactCompanion}
+                isRunning={isRunning}
+                editing={editingMessageId === msg.id}
+                onStartEdit={onEditMessage ? (id) => setEditingMessageId(id) : undefined}
+                onCancelEdit={() => setEditingMessageId(null)}
+                onSaveEdit={
+                  onEditMessage
+                    ? async (id, nextText) => {
+                        await onEditMessage(session.id, id, nextText);
+                        setEditingMessageId(null);
+                      }
+                    : undefined
+                }
+                onRegenerate={
+                  onRegenerateMessage
+                    ? (id) => onRegenerateMessage(session.id, id)
+                    : undefined
+                }
+                onSwitchBranch={
+                  onSwitchBranch
+                    ? (targetId) => onSwitchBranch(session.id, targetId)
+                    : undefined
+                }
                 onOpenOutput={onOpenOutput}
                 onOpenReplayAt={handleOpenReplayAt}
               />

@@ -282,8 +282,19 @@ export function applyManagedEventToSnapshot(
       if (ev.session.sessionKind === 'main') {
         mainSessionId = ev.session.id;
       }
-      patchSummary(ev.session);
-      if (ev.appendedMessage) {
+      const updatedSummary = patchSummary(ev.session);
+      if (Array.isArray(ev.messages)) {
+        sharedThreadStateLedger.recordLiveWrite(sid);
+        const existingDetail = sessionDetails[sid];
+        sessionDetails = {
+          ...sessionDetails,
+          [sid]: {
+            ...(existingDetail ?? updatedSummary),
+            ...updatedSummary,
+            messages: ev.messages,
+          },
+        };
+      } else if (ev.appendedMessage) {
         appendMessageToDetail(ev.appendedMessage);
       }
       break;

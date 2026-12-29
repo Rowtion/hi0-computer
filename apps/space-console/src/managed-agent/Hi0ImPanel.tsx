@@ -12,6 +12,7 @@ import { ArrowUp, ArrowUpRight, Layers, Square, X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { Button, ChromeButton, Textarea } from '../ui';
 import { ManagedMarkdown } from './ManagedMarkdown';
+import { MessageInlineEditor, MessageTurnActions } from './MessageBranchControls';
 import type {
   ManagedInputMode,
   ManagedSessionDetail,
@@ -74,6 +75,19 @@ export interface Hi0ImPanelProps {
     images?: readonly ManagedPromptImageAttachment[],
   ) => void | Promise<unknown>;
   onCancel: (sessionId?: string | null) => void | Promise<unknown>;
+  onEditMessage?: (
+    sessionId: string,
+    messageId: string,
+    text: string,
+  ) => void | Promise<unknown>;
+  onRegenerateMessage?: (
+    sessionId: string,
+    messageId: string,
+  ) => void | Promise<unknown>;
+  onSwitchBranch?: (
+    sessionId: string,
+    messageId: string,
+  ) => void | Promise<unknown>;
   onAnswerQuestion: (
     requestId: string,
     answers: Record<string, string | string[]>,
@@ -377,11 +391,15 @@ export const Hi0ImPanel = memo(function Hi0ImPanel({
   onOpenArtifact,
   onSendPrompt,
   onCancel,
+  onEditMessage,
+  onRegenerateMessage,
+  onSwitchBranch,
   onAnswerQuestion,
   onOpenAgentSettings,
 }: Hi0ImPanelProps) {
   const { t, locale } = useI18n();
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
 
   const messages = useMemo(() => {
     if (!session || !('messages' in session) || !Array.isArray(session.messages)) {
@@ -478,11 +496,40 @@ export const Hi0ImPanel = memo(function Hi0ImPanel({
 
                   {msg.role === 'user' ? (
                     <div className="hi0-im__row hi0-im__row--user">
-                      <div className="hi0-im__bubble-user">
-                        <p className="hi0-im__user-text">
-                          {formatImDisplayMessageText(msg.text, msg.channel)}
-                        </p>
-                      </div>
+                      {editingMessageId === msg.id && session?.id && onEditMessage ? (
+                        <MessageInlineEditor
+                          initialText={msg.text}
+                          disabled={isMainRunning}
+                          compact
+                          onCancel={() => setEditingMessageId(null)}
+                          onSave={async (nextText) => {
+                            await onEditMessage(session.id, msg.id, nextText);
+                            setEditingMessageId(null);
+                          }}
+                        />
+                      ) : (
+                        <div className="hi0-im__bubble-user">
+                          <p className="hi0-im__user-text">
+                            {formatImDisplayMessageText(msg.text, msg.channel)}
+                          </p>
+                        </div>
+                      )}
+                      {session?.id ? (
+                        <MessageTurnActions
+                          msg={msg}
+                          disabled={isMainRunning}
+                          compact
+                          editing={editingMessageId === msg.id}
+                          onStartEdit={
+                            onEditMessage ? () => setEditingMessageId(msg.id) : undefined
+                          }
+                          onSwitchBranch={
+                            onSwitchBranch
+                              ? (targetId) => onSwitchBranch(session.id, targetId)
+                              : undefined
+                          }
+                        />
+                      ) : null}
                     </div>
                   ) : (
                     <div className="hi0-im__row hi0-im__row--assistant">
@@ -522,6 +569,23 @@ export const Hi0ImPanel = memo(function Hi0ImPanel({
                             <ArrowUpRight size={14} strokeWidth={2} aria-hidden="true" />
                           </div>
                         </ChromeButton>
+                      ) : null}
+                      {session?.id ? (
+                        <MessageTurnActions
+                          msg={msg}
+                          disabled={isMainRunning}
+                          compact
+                          onRegenerate={
+                            onRegenerateMessage
+                              ? () => onRegenerateMessage(session.id, msg.id)
+                              : undefined
+                          }
+                          onSwitchBranch={
+                            onSwitchBranch
+                              ? (targetId) => onSwitchBranch(session.id, targetId)
+                              : undefined
+                          }
+                        />
                       ) : null}
                     </div>
                   )}

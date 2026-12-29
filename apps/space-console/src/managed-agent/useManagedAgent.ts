@@ -117,6 +117,19 @@ interface ManagedAgentActions {
     },
   ) => Promise<ManagedSessionDetail | null>;
   steer: (text: string, sessionId?: string | null) => Promise<boolean>;
+  editMessage: (
+    sessionId: string,
+    messageId: string,
+    text: string,
+  ) => Promise<ManagedSessionDetail | null>;
+  regenerateMessage: (
+    sessionId: string,
+    messageId: string,
+  ) => Promise<ManagedSessionDetail | null>;
+  switchBranch: (
+    sessionId: string,
+    messageId: string,
+  ) => Promise<ManagedSessionDetail | null>;
   cancel: (sessionId?: string | null) => Promise<boolean>;
   answerQuestion: (
     requestId: string,
@@ -2146,6 +2159,175 @@ export async function steerManagedSession(
   }
 }
 
+async function editManagedMessage(
+  sessionId: string,
+  messageId: string,
+  rawText: string,
+  opts?: { fetchImpl?: typeof fetch },
+): Promise<ManagedSessionDetail | null> {
+  const text = rawText.trim();
+  if (!sessionId || !messageId || !text) return null;
+
+  setSnapshot((prev) => ({ ...prev, sending: true, lastError: null }));
+  try {
+    const res = await hubFetch(
+      `/api/managed/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/edit`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text }),
+      },
+      opts?.fetchImpl,
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      error?: string;
+      session?: ManagedSessionDetail;
+    };
+    if (!res.ok || data.ok === false) {
+      setSnapshot((prev) => ({
+        ...prev,
+        sending: false,
+        lastError: data.error || `HTTP ${res.status}`,
+      }));
+      return null;
+    }
+    const detail = data.session ?? null;
+    if (detail) {
+      hydratedSessionIds.add(detail.id);
+      sharedThreadStateLedger.recordLiveWrite(detail.id);
+      setSnapshot((prev) => ({
+        ...prev,
+        sending: false,
+        lastError: null,
+        sessions: upsertSessionSummary(prev.sessions, detail),
+        activeSession: detail,
+        sessionDetails: {
+          ...prev.sessionDetails,
+          [detail.id]: detail,
+        },
+      }));
+      ensureRunningTurnPoll(detail.id, opts?.fetchImpl);
+    } else {
+      setSnapshot((prev) => ({ ...prev, sending: false }));
+    }
+    return detail;
+  } catch (err) {
+    setSnapshot((prev) => ({
+      ...prev,
+      sending: false,
+      lastError: err instanceof Error ? err.message : String(err),
+    }));
+    return null;
+  }
+}
+
+async function regenerateManagedMessage(
+  sessionId: string,
+  messageId: string,
+  opts?: { fetchImpl?: typeof fetch },
+): Promise<ManagedSessionDetail | null> {
+  if (!sessionId || !messageId) return null;
+
+  setSnapshot((prev) => ({ ...prev, sending: true, lastError: null }));
+  try {
+    const res = await hubFetch(
+      `/api/managed/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/regenerate`,
+      { method: 'POST' },
+      opts?.fetchImpl,
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      error?: string;
+      session?: ManagedSessionDetail;
+    };
+    if (!res.ok || data.ok === false) {
+      setSnapshot((prev) => ({
+        ...prev,
+        sending: false,
+        lastError: data.error || `HTTP ${res.status}`,
+      }));
+      return null;
+    }
+    const detail = data.session ?? null;
+    if (detail) {
+      hydratedSessionIds.add(detail.id);
+      sharedThreadStateLedger.recordLiveWrite(detail.id);
+      setSnapshot((prev) => ({
+        ...prev,
+        sending: false,
+        lastError: null,
+        sessions: upsertSessionSummary(prev.sessions, detail),
+        activeSession: detail,
+        sessionDetails: {
+          ...prev.sessionDetails,
+          [detail.id]: detail,
+        },
+      }));
+      ensureRunningTurnPoll(detail.id, opts?.fetchImpl);
+    } else {
+      setSnapshot((prev) => ({ ...prev, sending: false }));
+    }
+    return detail;
+  } catch (err) {
+    setSnapshot((prev) => ({
+      ...prev,
+      sending: false,
+      lastError: err instanceof Error ? err.message : String(err),
+    }));
+    return null;
+  }
+}
+
+async function switchManagedMessageBranch(
+  sessionId: string,
+  messageId: string,
+  opts?: { fetchImpl?: typeof fetch },
+): Promise<ManagedSessionDetail | null> {
+  if (!sessionId || !messageId) return null;
+
+  try {
+    const res = await hubFetch(
+      `/api/managed/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/branch`,
+      { method: 'POST' },
+      opts?.fetchImpl,
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      error?: string;
+      session?: ManagedSessionDetail;
+    };
+    if (!res.ok || data.ok === false) {
+      setSnapshot((prev) => ({
+        ...prev,
+        lastError: data.error || `HTTP ${res.status}`,
+      }));
+      return null;
+    }
+    const detail = data.session ?? null;
+    if (detail) {
+      hydratedSessionIds.add(detail.id);
+      sharedThreadStateLedger.recordLiveWrite(detail.id);
+      setSnapshot((prev) => ({
+        ...prev,
+        lastError: null,
+        sessions: upsertSessionSummary(prev.sessions, detail),
+        sessionDetails: {
+          ...prev.sessionDetails,
+          [detail.id]: detail,
+        },
+      }));
+    }
+    return detail;
+  } catch (err) {
+    setSnapshot((prev) => ({
+      ...prev,
+      lastError: err instanceof Error ? err.message : String(err),
+    }));
+    return null;
+  }
+}
+
 export async function cancelManagedSession(
   opts?: { sessionId?: string | null; fetchImpl?: typeof fetch },
 ): Promise<boolean> {
@@ -3067,6 +3249,9 @@ export function acquireManagedAgentLeaseForTest(): () => void {
 export const MANAGED_AGENT_ACTIONS: ManagedAgentActions = Object.freeze<ManagedAgentActions>({
   sendPrompt: (text, mode = 'auto', opts) => sendManagedPrompt(text, mode, opts),
   steer: (text, sessionId) => steerManagedSession(text, { sessionId }),
+  editMessage: (sessionId, messageId, text) => editManagedMessage(sessionId, messageId, text),
+  regenerateMessage: (sessionId, messageId) => regenerateManagedMessage(sessionId, messageId),
+  switchBranch: (sessionId, messageId) => switchManagedMessageBranch(sessionId, messageId),
   cancel: (sessionId) => cancelManagedSession({ sessionId }),
   answerQuestion: (requestId, answers, action = 'answered', sessionId) =>
     answerManagedQuestionWithResult(requestId, answers, action, { sessionId }),

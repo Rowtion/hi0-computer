@@ -5,6 +5,7 @@ import {
   buildStructuredCompactionSummary,
   classifyRunningInputIntent,
   composeManagedAgentInstructions,
+  createDurableSessionId,
   createSqliteDurability,
   estimateUsageCostUsd,
   EXTERNAL_CATALOG_CACHE_TTL_MS,
@@ -42,6 +43,7 @@ import {
   type ManagedInputImage,
   type ManagedLiveExecutionSnapshot,
   type ManagedResolvedProviderConfig,
+  type ManagedSequencedMessage,
   type ManagedSessionEventPayload,
   type ProviderSecretStore,
   type RememberUserProfileResult,
@@ -526,7 +528,7 @@ export function createDurableManagedAgentBackend(
           const fxCtxNow = store.getFxSessionContext(sessionId);
           const precompactThreshold = fxCtxNow && fxCtxNow.epochImageStepCount > 0 ? 28_000 : 84_000;
           if (fxCtxNow && fxCtxNow.lastTurnPromptTokens >= precompactThreshold) {
-            const rawEpochMsgs = store.listMessagesWithSeqAfter(
+            const rawEpochMsgs = store.listActiveBranchMessagesWithSeq(
               sessionId,
               fxCtxNow.compactedThroughSeq,
               240,
@@ -916,7 +918,7 @@ export function createDurableManagedAgentBackend(
       const fxCtx = store.getFxSessionContext(sessionId);
       if (!fxCtx) return null;
 
-      const rawEpochMessages = store.listMessagesWithSeqAfter(
+      const rawEpochMessages = store.listActiveBranchMessagesWithSeq(
         sessionId,
         fxCtx.compactedThroughSeq,
         240,
@@ -1633,6 +1635,344 @@ export function createDurableManagedAgentBackend(
 
     async steerSession(sessionId, text) {
       return await this.submitInput(sessionId, text, { mode: 'steer' });
+    },
+
+    async editMessage(sessionId, messageId, text, editOptions) {
+      const existing = store.getSession(sessionId);
+      if (!existing) {
+        const err = new Error(`Session not found: ${sessionId}`) as Error & { statusCode?: number };
+        err.statusCode = 404;
+        throw err;
+      }
+      const isRunning = fxDriver.isSessionRunning(sessionId) || turnState.isSessionActive(sessionId);
+      if (isRunning) {
+        const err = new Error(
+          'Stop the active turn before editing, regenerating, or switching branches.',
+        ) as Error & { statusCode?: number };
+        err.statusCode = 409;
+        throw err;
+      }
+      const cleanText = text.trim();
+      const driverImages: ManagedInputImage[] | undefined = editOptions?.images?.map((img) => ({
+        mimeType: img.mimeType,
+        data: img.data,
+      }));
+      if (!cleanText && (!driverImages || driverImages.length === 0)) {
+        const err = new Error('Non-empty text is required to edit a message.') as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = 400;
+        throw err;
+      }
+
+      store.ensureSessionTreeInitialized(sessionId);
+      const target = store.getMessage(sessionId, messageId);
+      if (!target) {
+        const err = new Error(`Message not found: ${messageId}`) as Error & { statusCode?: number };
+        err.statusCode = 404;
+        throw err;
+      }
+      if (target.role !== 'user' || target.sidecar) {
+        const err = new Error('Only non-sidecar user messages can be edited.') as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const parentMessageId = target.parentMessageId ?? null;
+      const ancestors = store.getAncestorChainWithSeq(sessionId, parentMessageId);
+
+      // Rotate fxDriver epoch to seed ONLY the active ancestor prefix before the edited turn.
+      pinnedUserContextBySession.delete(sessionId);
+      preCompactor.invalidate(sessionId);
+      let compactionSummary = '';
+      let compactedThroughSeq = 0;
+      if (ancestors.length > 0) {
+        const summaryResult = await buildStructuredCompactionSummary({
+          mode: 'standard',
+          previousSummary: null,
+          messages: ancestors,
+        });
+        compactionSummary = summaryResult.summary;
+        compactedThroughSeq = ancestors[ancestors.length - 1]!.seq;
+      }
+      const nextFxSessionId = createDurableSessionId();
+      store.rotateFxSessionContext(sessionId, {
+        fxSessionId: nextFxSessionId,
+        compactionSummary,
+        compactedThroughSeq,
+        resetWatermark: true,
+      });
+      fxDriver.setFxSessionId(sessionId, nextFxSessionId);
+
+      if (existing.sessionKind !== 'main') {
+        store.setActiveSessionId(sessionId);
+      }
+
+      const newMessageId = `mmsg_${randomBytes(12).toString('hex')}`;
+      turnState.beginSessionTurn(sessionId);
+
+      let submitted;
+      try {
+        const userMsg = store.appendMessage({
+          id: newMessageId,
+          sessionId,
+          role: 'user',
+          text: cleanText,
+          mode: 'prompt',
+          parentMessageId,
+        });
+        turnState.rememberUserMessage(sessionId, newMessageId, userMsg);
+
+        const activeCreds = store.getProviderCredentials();
+        const updatedSummary = store.updateSession(sessionId, {
+          status: 'running',
+          provider: activeCreds.provider,
+          model: activeCreds.model,
+          pendingQuestion: null,
+          emitEvent: false,
+        });
+        const forkedDetail = store.getSessionDetail(sessionId);
+        if (updatedSummary && forkedDetail) {
+          store.appendEvent({
+            type: 'session.updated',
+            sessionId,
+            session: updatedSummary,
+            messages: forkedDetail.messages,
+          });
+        }
+
+        submitted = await fxDriver.submitInput(sessionId, cleanText, {
+          mode: 'prompt',
+          ...(driverImages ? { images: driverImages } : {}),
+          messageId: newMessageId,
+        });
+      } catch (err) {
+        turnState.rollbackSubmission(sessionId, newMessageId);
+        try {
+          store.updateSession(sessionId, {
+            status: 'error',
+            pendingQuestion: null,
+            emitEvent: true,
+          });
+        } catch {
+          // Best-effort cleanup
+        }
+        throw err;
+      }
+
+      if (submitted.action === 'started' || submitted.action === 'queued_followup') {
+        attachCompletionCleanup(sessionId, submitted);
+      }
+
+      return {
+        accepted: true,
+        mode: 'prompt',
+        session: store.getSessionDetail(sessionId) ?? store.getSession(sessionId)!,
+      };
+    },
+
+    async regenerateMessage(sessionId, messageId) {
+      const existing = store.getSession(sessionId);
+      if (!existing) {
+        const err = new Error(`Session not found: ${sessionId}`) as Error & { statusCode?: number };
+        err.statusCode = 404;
+        throw err;
+      }
+      const isRunning = fxDriver.isSessionRunning(sessionId) || turnState.isSessionActive(sessionId);
+      if (isRunning) {
+        const err = new Error(
+          'Stop the active turn before editing, regenerating, or switching branches.',
+        ) as Error & { statusCode?: number };
+        err.statusCode = 409;
+        throw err;
+      }
+
+      store.ensureSessionTreeInitialized(sessionId);
+      const target = store.getMessage(sessionId, messageId);
+      if (!target) {
+        const err = new Error(`Message not found: ${messageId}`) as Error & { statusCode?: number };
+        err.statusCode = 404;
+        throw err;
+      }
+      if (target.role !== 'assistant' || target.sidecar) {
+        const err = new Error('Only non-sidecar assistant messages can be regenerated.') as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const parentUserId = target.parentMessageId ?? null;
+      const parentUser = parentUserId ? store.getMessage(sessionId, parentUserId) : null;
+      if (!parentUser || parentUser.role !== 'user' || parentUser.sidecar) {
+        const err = new Error(
+          'Cannot regenerate an assistant message without a parent user prompt.',
+        ) as Error & { statusCode?: number };
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const prepared = store.setActiveLeafForRegenerate(sessionId, parentUser.id);
+      if (!prepared) {
+        const err = new Error(`Failed to prepare branch regeneration for ${messageId}`) as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = 400;
+        throw err;
+      }
+
+      // Rotate fxDriver epoch to seed ONLY ancestors before the parent user prompt,
+      // then re-submit parentUser.text so the model generates a fresh sibling assistant turn.
+      pinnedUserContextBySession.delete(sessionId);
+      preCompactor.invalidate(sessionId);
+      let compactionSummary = '';
+      let compactedThroughSeq = 0;
+      if (prepared.ancestorsBeforeParent.length > 0) {
+        const summaryResult = await buildStructuredCompactionSummary({
+          mode: 'standard',
+          previousSummary: null,
+          messages: prepared.ancestorsBeforeParent,
+        });
+        compactionSummary = summaryResult.summary;
+        compactedThroughSeq =
+          prepared.ancestorsBeforeParent[prepared.ancestorsBeforeParent.length - 1]!.seq;
+      }
+      const nextFxSessionId = createDurableSessionId();
+      store.rotateFxSessionContext(sessionId, {
+        fxSessionId: nextFxSessionId,
+        compactionSummary,
+        compactedThroughSeq,
+        resetWatermark: true,
+      });
+      fxDriver.setFxSessionId(sessionId, nextFxSessionId);
+
+      if (existing.sessionKind !== 'main') {
+        store.setActiveSessionId(sessionId);
+      }
+
+      const regenSubmitMsgId = `mmsg_regen_${randomBytes(10).toString('hex')}`;
+      turnState.beginSessionTurn(sessionId);
+
+      let submitted;
+      try {
+        const activeCreds = store.getProviderCredentials();
+        const updatedSummary = store.updateSession(sessionId, {
+          status: 'running',
+          provider: activeCreds.provider,
+          model: activeCreds.model,
+          pendingQuestion: null,
+          emitEvent: false,
+        });
+        const regenDetail = store.getSessionDetail(sessionId);
+        if (updatedSummary && regenDetail) {
+          store.appendEvent({
+            type: 'session.updated',
+            sessionId,
+            session: updatedSummary,
+            messages: regenDetail.messages,
+          });
+        }
+
+        submitted = await fxDriver.submitInput(sessionId, parentUser.text, {
+          mode: 'prompt',
+          messageId: regenSubmitMsgId,
+        });
+      } catch (err) {
+        turnState.rollbackSubmission(sessionId, regenSubmitMsgId);
+        // Restore active leaf to prior assistant message on immediate failure so nothing disappears
+        store.switchActiveBranch(sessionId, target.id);
+        try {
+          const restoredSummary = store.updateSession(sessionId, {
+            status: 'error',
+            pendingQuestion: null,
+            emitEvent: false,
+          });
+          const restoredDetail = store.getSessionDetail(sessionId);
+          if (restoredSummary && restoredDetail) {
+            store.appendEvent({
+              type: 'session.updated',
+              sessionId,
+              session: restoredSummary,
+              messages: restoredDetail.messages,
+            });
+          }
+        } catch {
+          // Best-effort cleanup
+        }
+        throw err;
+      }
+
+      if (submitted.action === 'started' || submitted.action === 'queued_followup') {
+        attachCompletionCleanup(sessionId, submitted);
+      }
+
+      return {
+        accepted: true,
+        mode: 'prompt',
+        session: store.getSessionDetail(sessionId) ?? store.getSession(sessionId)!,
+      };
+    },
+
+    async switchBranch(sessionId, messageId) {
+      const existing = store.getSession(sessionId);
+      if (!existing) {
+        const err = new Error(`Session not found: ${sessionId}`) as Error & { statusCode?: number };
+        err.statusCode = 404;
+        throw err;
+      }
+      const isRunning = fxDriver.isSessionRunning(sessionId) || turnState.isSessionActive(sessionId);
+      if (isRunning) {
+        const err = new Error(
+          'Stop the active turn before editing, regenerating, or switching branches.',
+        ) as Error & { statusCode?: number };
+        err.statusCode = 409;
+        throw err;
+      }
+
+      const switched = store.switchActiveBranch(sessionId, messageId);
+      if (!switched) {
+        const err = new Error(`Message not found: ${messageId}`) as Error & { statusCode?: number };
+        err.statusCode = 404;
+        throw err;
+      }
+
+      // Rotate fxDriver epoch so subsequent prompts run with ONLY the selected branch's ancestor chain.
+      pinnedUserContextBySession.delete(sessionId);
+      preCompactor.invalidate(sessionId);
+      const branchAncestors: readonly ManagedSequencedMessage[] = switched.ancestors;
+      let compactionSummary = '';
+      let compactedThroughSeq = 0;
+      if (branchAncestors.length > 0) {
+        const summaryResult = await buildStructuredCompactionSummary({
+          mode: 'standard',
+          previousSummary: null,
+          messages: branchAncestors,
+        });
+        compactionSummary = summaryResult.summary;
+        compactedThroughSeq = branchAncestors[branchAncestors.length - 1]!.seq;
+      }
+      const nextFxSessionId = createDurableSessionId();
+      store.rotateFxSessionContext(sessionId, {
+        fxSessionId: nextFxSessionId,
+        compactionSummary,
+        compactedThroughSeq,
+        resetWatermark: true,
+      });
+      fxDriver.setFxSessionId(sessionId, nextFxSessionId);
+
+      const summary = store.getSession(sessionId);
+      if (summary) {
+        store.appendEvent({
+          type: 'session.updated',
+          sessionId,
+          session: summary,
+          messages: switched.detail.messages,
+        });
+      }
+
+      return switched.detail;
     },
 
     async cancelSession(sessionId) {
