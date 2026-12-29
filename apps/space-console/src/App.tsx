@@ -5994,7 +5994,7 @@ export function App() {
         onLaunchBootstrapMission={handleLaunchBootstrapMission}
         dockHandleRef={spiritOrbDockRef}
         topBannerVisible={topBannerVisible || workspaceStripVisible}
-        subtitleSuppressed={workspacePopoverOpen}
+        subtitleSuppressed={workspacePopoverOpen || settingsOpen || launcherOpen}
         wallpaperTone={shownWallpaper ? (shownWallpaper.luma >= 0.54 ? 'light' : 'dark') : theme}
         backdropOccluded={
           windows.some((w) => !w.minimized) ||

@@ -535,7 +535,7 @@ test('Pass 7b: Execution popover z-index exceeds subtitles, fades subtitles whil
 
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
   assert.match(appSrc, /onPopoverOpenChange=\{setWorkspacePopoverOpen\}/);
-  assert.match(appSrc, /subtitleSuppressed=\{workspacePopoverOpen\}/);
+  assert.match(appSrc, /subtitleSuppressed=\{workspacePopoverOpen \|\| settingsOpen \|\| launcherOpen\}/);
 });
 
 test('Top capsule 3-zone polish & IM running inline status: auto-compact tags ("2048 冲高分" -> "2048"), persistent center log trigger when idle, main-task visibility, and localized IM tool status', async () => {

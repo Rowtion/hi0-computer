@@ -550,9 +550,11 @@ test('Goal 2: LiveSubtitleOverlay stays unified borderless across light/dark wal
   const { DEFAULT_LIVE_SUBTITLE_STYLE } = await import('../src/managed-agent/live-subtitle-style');
 
   const renderSub = (opts: {
+    docTheme?: 'light' | 'dark';
     wallpaperTone: 'light' | 'dark';
     backdropOccluded: boolean;
     topBannerVisible: boolean;
+    hiddenByTopPopover?: boolean;
   }) =>
     renderToStaticMarkup(
       React.createElement(
@@ -564,10 +566,11 @@ test('Goal 2: LiveSubtitleOverlay stays unified borderless across light/dark wal
           React.createElement(LiveSubtitleOverlay, {
             active: true,
             style: DEFAULT_LIVE_SUBTITLE_STYLE,
-            docTheme: opts.wallpaperTone,
+            docTheme: opts.docTheme ?? opts.wallpaperTone,
             wallpaperTone: opts.wallpaperTone,
             backdropOccluded: opts.backdropOccluded,
             topBannerVisible: opts.topBannerVisible,
+            hiddenByTopPopover: opts.hiddenByTopPopover,
             userCaption: null,
             assistantCaption: {
               speaker: 'assistant',
@@ -584,6 +587,25 @@ test('Goal 2: LiveSubtitleOverlay stays unified borderless across light/dark wal
   const emptyLight = renderSub({ wallpaperTone: 'light', backdropOccluded: false, topBannerVisible: false });
   const browserLight = renderSub({ wallpaperTone: 'light', backdropOccluded: true, topBannerVisible: false });
   const browserWithStripDark = renderSub({ wallpaperTone: 'dark', backdropOccluded: true, topBannerVisible: true });
+  const darkWindowOverLightWallpaper = renderSub({
+    docTheme: 'dark',
+    wallpaperTone: 'light',
+    backdropOccluded: true,
+    topBannerVisible: false,
+  });
+  const lightWindowOverDarkWallpaper = renderSub({
+    docTheme: 'light',
+    wallpaperTone: 'dark',
+    backdropOccluded: true,
+    topBannerVisible: false,
+  });
+  const suppressedBySettings = renderSub({
+    docTheme: 'dark',
+    wallpaperTone: 'light',
+    backdropOccluded: true,
+    topBannerVisible: false,
+    hiddenByTopPopover: true,
+  });
 
   // Never morph into a black pill/box when a browser window opens
   assert.doesNotMatch(emptyLight, /data-occluded="true"/);
@@ -624,6 +646,18 @@ test('Goal 2: LiveSubtitleOverlay stays unified borderless across light/dark wal
     extractLineStyle(browserLight),
     'Opening 2048 must NOT morph borderless subtitle color, textShadow, or fontSize',
   );
+
+  // Cross-polarity occlusion guard: dark UI windows over bright-sky wallpapers MUST switch to
+  // crisp white borderless cinema ink (never black text with ghostly white halo on dark UI),
+  // and light UI windows over dark wallpapers MUST switch to crisp dark ink — still zero box.
+  assert.match(darkWindowOverLightWallpaper, /data-tone="dark"/);
+  assert.match(darkWindowOverLightWallpaper, /data-scrim="none"/);
+  assert.match(darkWindowOverLightWallpaper, /color:rgb\(255 255 255 \/ 0\.96\)/);
+  assert.match(lightWindowOverDarkWallpaper, /data-tone="light"/);
+  assert.match(lightWindowOverDarkWallpaper, /data-scrim="none"/);
+  assert.match(lightWindowOverDarkWallpaper, /color:rgb\(14 17 24 \/ 0\.96\)/);
+  assert.match(suppressedBySettings, /data-hidden-by-popover="true"/);
+  assert.match(suppressedBySettings, /aria-hidden="true"/);
 });
 
 test('Goal 1 & 4: HostBrowserViewport non-fighting resize arbitration + App/WlandStage Task Desktop wiring invariants', async () => {

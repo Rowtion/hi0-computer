@@ -1214,7 +1214,8 @@ test('Independent Skydive-style LiveSubtitleOverlay voice styling, Q2 minimal ca
   assert.doesNotMatch(airLightHtml, /-webkit-text-stroke:/);
   assert.match(airLightHtml, /color:rgb\(14 17 24 \/ 0\.96\)/);
 
-  // Open window behind subtitles -> keeps ONE unified borderless floating cinema style (no dark box morph)
+  // Open dark window over bright wallpaper -> keeps unified borderless cinema style (no dark box morph),
+  // while switching ink polarity to crisp white (`docTheme: 'dark'`) so subtitles never turn black-on-dark.
   const occludedDarkHtml = renderToStaticMarkup(
     React.createElement(
       I18nProvider,
@@ -1241,8 +1242,9 @@ test('Independent Skydive-style LiveSubtitleOverlay voice styling, Q2 minimal ca
   assert.match(occludedDarkHtml, /data-window-below="true"/);
   assert.match(occludedDarkHtml, /top:10px/);
   assert.match(occludedDarkHtml, /data-placement="top"/);
-  assert.match(occludedDarkHtml, /data-tone="light"/);
-  assert.match(occludedDarkHtml, /color:rgb\(14 17 24 \/ 0\.96\)/);
+  assert.match(occludedDarkHtml, /data-tone="dark"/);
+  assert.match(occludedDarkHtml, /data-scrim="none"/);
+  assert.match(occludedDarkHtml, /color:rgb\(255 255 255 \/ 0\.96\)/);
   assert.match(occludedDarkHtml, /font-size:24px/);
   assert.doesNotMatch(occludedDarkHtml, /-webkit-text-stroke:/);
 

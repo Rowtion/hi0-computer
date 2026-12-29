@@ -8,6 +8,12 @@ import {
 } from 'react';
 import { Bold, Check, Code2, Crosshair, Italic, Link2, Pause, Play, Trash2, X } from 'lucide-react';
 import { Button, ChromeButton } from '../ui';
+import {
+  setAgentCursorStyle,
+  useAgentCursorStyle,
+  USER_AGENT_CURSOR_STYLES,
+  type UserAgentCursorStyle,
+} from '../lib/agent-cursor-style';
 import { AgentWorkflowTheater } from './AgentWorkflowTheater';
 import {
   CHROMA_CURSOR_VARIANTS,
@@ -35,8 +41,9 @@ const DEMO_ORDER: readonly ChromaticRingState[] = [
 ];
 
 export function ChromaticRingLab() {
+  const persistedStyle = useAgentCursorStyle();
   const [palette, setPalette] = useState<ChromaticPaletteId>('saltlake');
-  const [selectedVariant, setSelectedVariant] = useState<ChromaticCursorVariant>('saltlake-teal');
+  const [selectedVariant, setSelectedVariant] = useState<ChromaticCursorVariant>(persistedStyle);
   const [compareBg, setCompareBg] = useState<CompareBg>('clean-light');
   const [surface, setSurface] = useState<LabSurface>('salt-sand');
   const [activeState, setActiveState] = useState<ChromaticRingState>('pointer');
@@ -258,6 +265,9 @@ export function ChromaticRingLab() {
                 data-variant-id={v.id}
                 onClick={() => {
                   setSelectedVariant(v.id);
+                  if ((USER_AGENT_CURSOR_STYLES as readonly string[]).includes(v.id)) {
+                    setAgentCursorStyle(v.id as UserAgentCursorStyle);
+                  }
                   setBurstSeq((n) => n + 1);
                 }}
               >

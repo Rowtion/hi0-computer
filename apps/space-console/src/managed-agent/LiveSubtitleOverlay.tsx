@@ -368,9 +368,14 @@ export function LiveSubtitleOverlay({
   }
 
   // One unified borderless floating cinema subtitle style everywhere: never morph into a dark
-  // box, shrink font size, or jump placement when a browser or desktop window opens/closes.
+  // box, shrink font size, or jump placement when a browser or desktop window opens/closes,
+  // while still matching ink polarity to `docTheme` whenever a window/modal sits behind the strip
+  // (preventing black-on-dark ink when a dark window opens over a bright-sky wallpaper).
+  const effectiveSurfaceTone: 'light' | 'dark' = windowBelow
+    ? docTheme
+    : (wallpaperTone ?? docTheme);
   const palette = resolveSubtitleDisplayPalette(style, docTheme, {
-    wallpaperTone,
+    wallpaperTone: effectiveSurfaceTone,
     backdropOccluded: false,
   });
 
@@ -404,7 +409,7 @@ export function LiveSubtitleOverlay({
       data-hidden-by-popover={hiddenByTopPopover ? 'true' : undefined}
       data-companion-open={companionOpen ? 'true' : undefined}
       data-companion-side={companionSide}
-      data-tone={palette.scrimTone !== 'none' ? palette.scrimTone : wallpaperTone ?? docTheme}
+      data-tone={palette.scrimTone !== 'none' ? palette.scrimTone : effectiveSurfaceTone}
       data-scrim={palette.scrimTone}
       data-custom-color={style.color !== 'auto' ? 'true' : undefined}
       role="region"
