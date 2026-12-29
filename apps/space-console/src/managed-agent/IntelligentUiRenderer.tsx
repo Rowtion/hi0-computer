@@ -1,6 +1,7 @@
 import './intelligent-ui.css';
 import { ArrowUpRight, Check, Pin, Search } from 'lucide-react';
 import {
+  memo,
   useCallback,
   useEffect,
   useId,
@@ -852,6 +853,905 @@ function resolveIntelligentUiSurfaceName(
   return 'Interactive UI';
 }
 
+function isHi0UiNodeVisible(node: Hi0UiNode, suppressSendPrompt: boolean): boolean {
+  switch (node.type) {
+    case 'action-button':
+      return !(suppressSendPrompt && node.intent === 'send_prompt');
+    case 'stack':
+    case 'row':
+    case 'grid':
+      return node.children.some((child) => isHi0UiNodeVisible(child, suppressSendPrompt));
+    default:
+      return true;
+  }
+}
+
+interface Hi0UiNodeViewProps {
+  node: Hi0UiNode;
+  pathKey: string;
+  state: Hi0UiStateMap;
+  baseId: string;
+  suppressSendPrompt: boolean;
+  sentButtonKeys: Record<string, boolean>;
+  handlers: Hi0UiHostActionHandlers;
+  setField: (stateKey: string, value: Hi0UiStateValue) => void;
+  handleActionButton: (node: Hi0UiActionButtonNode, pathKey: string) => void;
+  t: ReturnType<typeof useI18n>['t'];
+}
+
+const MemoizedHi0UiNode = memo(function Hi0UiNodeView({
+  node,
+  pathKey,
+  state,
+  baseId,
+  suppressSendPrompt,
+  sentButtonKeys,
+  handlers,
+  setField,
+  handleActionButton,
+  t,
+}: Hi0UiNodeViewProps): ReactNode {
+  const renderChild = (child: Hi0UiNode, childPathKey: string): ReactNode => (
+    <MemoizedHi0UiNode
+      key={childPathKey}
+      node={child}
+      pathKey={childPathKey}
+      state={state}
+      baseId={baseId}
+      suppressSendPrompt={suppressSendPrompt}
+      sentButtonKeys={sentButtonKeys}
+      handlers={handlers}
+      setField={setField}
+      handleActionButton={handleActionButton}
+      t={t}
+    />
+  );
+
+  const renderList = (listNode: Hi0UiListNode, key: string): ReactNode => {
+    const ListTag = listNode.ordered ? 'ol' : 'ul';
+    return (
+      <div key={key} className="hi0-iui__list">
+        {listNode.title ? <div className="hi0-iui__section-title">{listNode.title}</div> : null}
+        <ListTag
+          className="hi0-iui__list-items"
+          data-ordered={listNode.ordered ? 'true' : undefined}
+        >
+          {listNode.items.map((item, idx) => {
+            const indexLabel =
+              item.index ?? (listNode.ordered ? String(idx + 1).padStart(2, '0') : undefined);
+            const url = isValidHi0UiActionUrl(item.sourceUrl) ? item.sourceUrl : null;
+            const inner = (
+              <>
+                {indexLabel ? (
+                  <span className="hi0-iui__list-index tabular-nums" aria-hidden="true">
+                    {indexLabel}
+                  </span>
+                ) : item.icon ? (
+                  <span className="hi0-iui__list-icon">
+                    {renderEditorialIcon(item.icon, 20)}
+                  </span>
+                ) : (
+                  <span className="hi0-iui__list-bullet" data-tone={item.tone} aria-hidden="true" />
+                )}
+                <div className="hi0-iui__list-copy">
+                  <div className="hi0-iui__list-title">{item.title}</div>
+                  {item.detail ? <p className="hi0-iui__list-detail">{item.detail}</p> : null}
+                </div>
+                {item.meta || url ? (
+                  <div className="hi0-iui__list-tail">
+                    {item.meta ? (
+                      <span
+                        className="hi0-iui__list-meta tabular-nums"
+                        data-tone={item.tone}
+                      >
+                        {item.meta}
+                      </span>
+                    ) : null}
+                    {url ? (
+                      <ArrowUpRight
+                        size={13}
+                        strokeWidth={2}
+                        className="hi0-iui__list-link-icon"
+                        aria-hidden="true"
+                      />
+                    ) : null}
+                  </div>
+                ) : null}
+              </>
+            );
+            return (
+              <li
+                key={`${idx}-${item.title}`}
+                className="hi0-iui__list-row"
+                data-has-source={url ? 'true' : undefined}
+                data-tone={item.tone}
+              >
+                {url ? (
+                  <button
+                    type="button"
+                    className="hi0-iui__list-btn"
+                    title={url}
+                    onPointerEnter={() => handlers.onHoverUrl?.(url)}
+                    onPointerLeave={() => handlers.onHoverUrl?.(null)}
+                    onFocus={() => handlers.onHoverUrl?.(url)}
+                    onBlur={() => handlers.onHoverUrl?.(null)}
+                    onClick={() => {
+                      handlers.onHoverUrl?.(null);
+                      if (handlers.onOpenUrl) {
+                        handlers.onOpenUrl(url);
+                      } else if (typeof window !== 'undefined') {
+                        window.open(url, '_blank', 'noopener,noreferrer');
+                      }
+                    }}
+                  >
+                    {inner}
+                  </button>
+                ) : (
+                  <div className="hi0-iui__list-static">{inner}</div>
+                )}
+              </li>
+            );
+          })}
+        </ListTag>
+      </div>
+    );
+  };
+
+  const renderMetric = (metricNode: Hi0UiMetricNode, key: string): ReactNode => {
+    const evaluated = metricNode.expression
+      ? evaluateHi0UiExpression(metricNode.expression, state)
+      : null;
+    let displayValue = '—';
+    if (evaluated !== null) {
+      displayValue = formatHi0UiNumber(evaluated, {
+        format: metricNode.format,
+        decimals: metricNode.decimals,
+        prefix: metricNode.prefix,
+      });
+    } else if (typeof metricNode.value === 'number') {
+      displayValue = formatHi0UiNumber(metricNode.value, {
+        format: metricNode.format,
+        decimals: metricNode.decimals,
+        prefix: metricNode.prefix,
+      });
+    } else if (typeof metricNode.value === 'string') {
+      displayValue = `${metricNode.prefix ?? ''}${metricNode.value}`;
+    }
+
+    let deltaLabel = metricNode.delta;
+    let resolvedTone: Hi0UiTone | undefined = metricNode.tone;
+    if (metricNode.deltaExpression) {
+      const deltaNum = evaluateHi0UiExpression(metricNode.deltaExpression, state);
+      if (deltaNum !== null) {
+        const sign = deltaNum > 0 ? '+' : '';
+        deltaLabel = `${sign}${formatHi0UiNumber(deltaNum, { decimals: 1 })}%`;
+        if (!resolvedTone) {
+          resolvedTone = deltaNum > 0 ? 'success' : deltaNum < 0 ? 'danger' : 'neutral';
+        }
+      }
+    } else if (deltaLabel && !resolvedTone) {
+      const trimmedDelta = deltaLabel.trim();
+      if (/^\+/.test(trimmedDelta)) {
+        resolvedTone = 'success';
+      } else if (/^[-−]/.test(trimmedDelta)) {
+        resolvedTone = 'danger';
+      }
+    }
+
+    return (
+      <div key={key} className="hi0-iui__metric" data-tone={resolvedTone}>
+        <div className="hi0-iui__metric-label">{metricNode.label}</div>
+        <div className="hi0-iui__metric-main">
+          <span className="hi0-iui__metric-value tabular-nums">
+            {displayValue}
+            {metricNode.unit ? <span className="hi0-iui__metric-unit">{metricNode.unit}</span> : null}
+          </span>
+          {deltaLabel ? (
+            <span
+              className="hi0-iui__metric-delta tabular-nums"
+              data-tone={resolvedTone ?? 'neutral'}
+            >
+              {deltaLabel}
+            </span>
+          ) : null}
+        </div>
+      </div>
+    );
+  };
+
+  const renderProgress = (progressNode: Hi0UiProgressNode, key: string): ReactNode => {
+    const rawVal = progressNode.expression
+      ? (evaluateHi0UiExpression(progressNode.expression, state) ?? progressNode.value ?? 0)
+      : (progressNode.value ?? 0);
+    const max = progressNode.max && progressNode.max > 0 ? progressNode.max : 100;
+    const pct = Math.max(0, Math.min(100, (rawVal / max) * 100));
+    const display = progressNode.unit
+      ? `${formatHi0UiNumber(rawVal)} ${progressNode.unit}`
+      : max === 100
+        ? `${formatHi0UiNumber(pct, { decimals: 0 })}%`
+        : `${formatHi0UiNumber(rawVal)} / ${formatHi0UiNumber(max)}`;
+
+    return (
+      <div key={key} className="hi0-iui__progress" data-tone={progressNode.tone ?? 'info'}>
+        <div className="hi0-iui__progress-head">
+          {progressNode.label ? <span className="hi0-iui__label">{progressNode.label}</span> : <span />}
+          <span className="hi0-iui__progress-val tabular-nums">{display}</span>
+        </div>
+        <div
+          className="hi0-iui__progress-track"
+          role="progressbar"
+          aria-valuenow={Math.round(rawVal)}
+          aria-valuemin={0}
+          aria-valuemax={max}
+          aria-label={progressNode.label || 'Progress'}
+        >
+          <div className="hi0-iui__progress-fill" style={{ width: `${pct}%` }} />
+        </div>
+      </div>
+    );
+  };
+
+  const renderSlider = (sliderNode: Hi0UiSliderNode, key: string): ReactNode => {
+    const rawCurrent = state[sliderNode.stateKey];
+    const currentNum =
+      typeof rawCurrent === 'number' && Number.isFinite(rawCurrent)
+        ? Math.min(sliderNode.max, Math.max(sliderNode.min, rawCurrent))
+        : (sliderNode.defaultValue ?? sliderNode.min);
+    const step = sliderNode.step ?? (sliderNode.max - sliderNode.min <= 10 ? 0.1 : 1);
+    const pct = Math.max(
+      0,
+      Math.min(100, ((currentNum - sliderNode.min) / (sliderNode.max - sliderNode.min)) * 100),
+    );
+    const inputId = `${baseId}-slider-${sliderNode.stateKey}`;
+
+    return (
+      <div key={key} className="hi0-iui__control hi0-iui__slider">
+        <div className="hi0-iui__slider-head">
+          <label htmlFor={inputId} className="hi0-iui__label">
+            {sliderNode.label}
+          </label>
+          <span className="hi0-iui__slider-readout tabular-nums">
+            {formatHi0UiNumber(currentNum)}
+            {sliderNode.unit ? ` ${sliderNode.unit}` : ''}
+          </span>
+        </div>
+        <input
+          id={inputId}
+          type="range"
+          className="hi0-iui__slider-input"
+          min={sliderNode.min}
+          max={sliderNode.max}
+          step={step}
+          value={currentNum}
+          title={t('managed.iui.resetSliderHint')}
+          style={{ '--hi0-iui-pct': `${pct}%` } as CSSProperties}
+          onChange={(ev) => setField(sliderNode.stateKey, Number(ev.target.value))}
+          onDoubleClick={() =>
+            setField(sliderNode.stateKey, sliderNode.defaultValue ?? sliderNode.min)
+          }
+        />
+      </div>
+    );
+  };
+
+  const renderChecklist = (checklistNode: Hi0UiChecklistNode, key: string): ReactNode => {
+    const rawChecked = state[checklistNode.stateKey];
+    const checkedList: string[] = Array.isArray(rawChecked)
+      ? rawChecked.filter((x): x is string => typeof x === 'string')
+      : checklistNode.items.filter((it) => it.defaultChecked).map((it) => it.id);
+    const checkedSet = new Set(checkedList);
+    const checkedCount = checklistNode.items.reduce(
+      (acc, it) => acc + (checkedSet.has(it.id) ? 1 : 0),
+      0,
+    );
+
+    const toggleItem = (itemId: string) => {
+      const next = checkedSet.has(itemId)
+        ? checkedList.filter((x) => x !== itemId)
+        : [...checkedList, itemId];
+      setField(checklistNode.stateKey, next);
+    };
+
+    return (
+      <div key={key} className="hi0-iui__checklist" role="group" aria-label={checklistNode.label}>
+        {checklistNode.label ? (
+          <div className="hi0-iui__checklist-head">
+            <span className="hi0-iui__section-title">{checklistNode.label}</span>
+            <span className="hi0-iui__checklist-count tabular-nums">
+              {checkedCount}/{checklistNode.items.length}
+            </span>
+          </div>
+        ) : null}
+        <ul className="hi0-iui__checklist-list">
+          {checklistNode.items.map((it) => {
+            const isChecked = checkedSet.has(it.id);
+            return (
+              <li key={it.id}>
+                <button
+                  type="button"
+                  role="checkbox"
+                  aria-checked={isChecked}
+                  className="hi0-iui__checklist-btn"
+                  data-checked={isChecked || undefined}
+                  onClick={() => toggleItem(it.id)}
+                >
+                  <span className="hi0-iui__check-box" data-checked={isChecked || undefined}>
+                    {isChecked ? <Check size={11} aria-hidden="true" /> : null}
+                  </span>
+                  <span className="hi0-iui__checklist-label">{it.label}</span>
+                  {it.meta ? (
+                    <span className="hi0-iui__checklist-meta tabular-nums">{it.meta}</span>
+                  ) : null}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      </div>
+    );
+  };
+
+  const renderTabs = (tabsNode: Hi0UiTabsNode, key: string): ReactNode => {
+    const stateKey = tabsNode.stateKey ?? `__tabs_${tabsNode.id ?? key}`;
+    const rawActive = state[stateKey];
+    const activeTabId =
+      typeof rawActive === 'string' && tabsNode.tabs.some((tab) => tab.id === rawActive)
+        ? rawActive
+        : (tabsNode.defaultTab && tabsNode.tabs.some((tab) => tab.id === tabsNode.defaultTab)
+            ? tabsNode.defaultTab
+            : tabsNode.tabs[0]?.id);
+    const activeTab = tabsNode.tabs.find((tab) => tab.id === activeTabId) ?? tabsNode.tabs[0];
+
+    return (
+      <div key={key} className="hi0-iui__tabs">
+        <SegmentedControl
+          options={tabsNode.tabs.map((tab) => ({
+            value: tab.id,
+            label: tab.badge ? `${tab.label} · ${tab.badge}` : tab.label,
+          }))}
+          value={activeTab?.id ?? ''}
+          onValueChange={(nextId) => setField(stateKey, nextId)}
+        />
+        {activeTab ? (
+          <div className="hi0-iui__tab-panel">
+            {activeTab.children.map((child, idx) =>
+              renderChild(child, `${key}.tab-${activeTab.id}.${idx}`),
+            )}
+          </div>
+        ) : null}
+      </div>
+    );
+  };
+
+  const renderTable = (tableNode: Hi0UiTableNode, key: string): ReactNode => {
+    const filterKey = tableNode.stateKey ?? `__table_${tableNode.id ?? key}`;
+    const query = typeof state[filterKey] === 'string' ? (state[filterKey] as string) : '';
+    const qLower = query.trim().toLowerCase();
+
+    const filteredRows = qLower
+      ? tableNode.rows.filter((row) =>
+          tableNode.columns.some((col) =>
+            String(row[col.key] ?? '')
+              .toLowerCase()
+              .includes(qLower),
+          ),
+        )
+      : tableNode.rows;
+
+    const showFilter =
+      Boolean(tableNode.filterable) && (tableNode.rows.length >= 7 || query.length > 0);
+
+    return (
+      <div key={key} className="hi0-iui__table-block">
+        {showFilter ? (
+          <div className="hi0-iui__table-filter">
+            <Search size={13} className="hi0-iui__table-filter-icon" aria-hidden="true" />
+            <Input
+              label={tableNode.filterPlaceholder || t('managed.iui.filterPlaceholder')}
+              hideLabel
+              type="search"
+              className="hi0-iui__table-filter-input"
+              placeholder={tableNode.filterPlaceholder || t('managed.iui.filterPlaceholder')}
+              value={query}
+              onChange={(ev) => setField(filterKey, ev.target.value)}
+            />
+          </div>
+        ) : null}
+        <div
+          className="hi0-iui__table-wrap"
+          tabIndex={0}
+          role="region"
+          aria-label={tableNode.columns.map((c) => c.label).join(' · ') || 'Data table'}
+        >
+          <table className="hi0-iui__table">
+            <thead>
+              <tr>
+                {tableNode.columns.map((col) => (
+                  <th
+                    key={col.key}
+                    scope="col"
+                    style={{ textAlign: col.align ?? (col.numeric ? 'right' : 'left') }}
+                  >
+                    {col.label}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {filteredRows.length === 0 ? (
+                <tr>
+                  <td colSpan={tableNode.columns.length} className="hi0-iui__table-empty">
+                    {t('managed.iui.noMatchingRows')}
+                  </td>
+                </tr>
+              ) : (
+                filteredRows.map((row, rIdx) => {
+                  const rowSourceUrl =
+                    typeof row.__sourceUrl === 'string' && isValidHi0UiActionUrl(row.__sourceUrl)
+                      ? row.__sourceUrl
+                      : null;
+                  const openRowSource = (url: string) => {
+                    handlers.onHoverUrl?.(null);
+                    if (handlers.onOpenUrl) {
+                      handlers.onOpenUrl(url);
+                    } else if (typeof window !== 'undefined') {
+                      window.open(url, '_blank', 'noopener,noreferrer');
+                    }
+                  };
+                  return (
+                    <tr
+                      key={rIdx}
+                      data-has-source={rowSourceUrl ? 'true' : undefined}
+                      onPointerEnter={
+                        rowSourceUrl ? () => handlers.onHoverUrl?.(rowSourceUrl) : undefined
+                      }
+                      onPointerLeave={
+                        rowSourceUrl ? () => handlers.onHoverUrl?.(null) : undefined
+                      }
+                      onClick={
+                        rowSourceUrl
+                          ? (ev) => {
+                              const target = ev.target as HTMLElement | null;
+                              if (target?.closest('a, button')) return;
+                              openRowSource(rowSourceUrl);
+                            }
+                          : undefined
+                      }
+                    >
+                      {tableNode.columns.map((col, colIdx) => {
+                        const rawCell = row[col.key];
+                        const isNumeric = col.numeric || typeof rawCell === 'number';
+                        const isFirstCol = colIdx === 0;
+                        const isLastCol = colIdx === tableNode.columns.length - 1;
+                        const text =
+                          typeof rawCell === 'number'
+                            ? formatHi0UiNumber(rawCell)
+                            : typeof rawCell === 'boolean'
+                              ? rawCell
+                                ? 'Yes'
+                                : 'No'
+                              : String(rawCell ?? '—');
+                        return (
+                          <td
+                            key={col.key}
+                            className={isNumeric ? 'tabular-nums' : undefined}
+                            style={{ textAlign: col.align ?? (isNumeric ? 'right' : 'left') }}
+                          >
+                            {rowSourceUrl && isFirstCol ? (
+                              <a
+                                href={rowSourceUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="hi0-iui__table-row-link"
+                                aria-label={t('managed.iui.openRowSourceAria', {
+                                  label: text === '—' ? rowSourceUrl : text,
+                                })}
+                                onFocus={() => handlers.onHoverUrl?.(rowSourceUrl)}
+                                onBlur={() => handlers.onHoverUrl?.(null)}
+                                onClick={(ev) => {
+                                  ev.stopPropagation();
+                                  handlers.onHoverUrl?.(null);
+                                  if (handlers.onOpenUrl) {
+                                    ev.preventDefault();
+                                    handlers.onOpenUrl(rowSourceUrl);
+                                  }
+                                }}
+                              >
+                                {text}
+                              </a>
+                            ) : (
+                              text
+                            )}
+                            {rowSourceUrl && isLastCol ? (
+                              <ArrowUpRight
+                                size={11.5}
+                                strokeWidth={2}
+                                className="hi0-iui__table-link-icon"
+                                aria-hidden="true"
+                              />
+                            ) : null}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    );
+  };
+
+  switch (node.type) {
+    case 'card': {
+      const cardSourceUrl =
+        node.sourceUrl && isValidHi0UiActionUrl(node.sourceUrl) ? node.sourceUrl : null;
+      let cardSourceHost = '';
+      if (cardSourceUrl) {
+        try {
+          const parsedHost = new URL(cardSourceUrl).hostname.replace(/^www\./, '');
+          if (
+            !/(?:^|\.)(?:vertexaisearch\.cloud\.google\.com|grounding\.googleapis\.com)$/i.test(
+              parsedHost,
+            )
+          ) {
+            cardSourceHost = parsedHost;
+          }
+        } catch {
+          cardSourceHost = '';
+        }
+      }
+      return (
+        <div
+          key={pathKey}
+          className="hi0-iui__subcard"
+          data-has-source={cardSourceUrl ? 'true' : undefined}
+          onPointerEnter={
+            cardSourceUrl ? () => handlers.onHoverUrl?.(cardSourceUrl) : undefined
+          }
+          onPointerLeave={cardSourceUrl ? () => handlers.onHoverUrl?.(null) : undefined}
+        >
+          {node.title || node.subtitle || node.badge || cardSourceUrl ? (
+            <div className="hi0-iui__subcard-head">
+              <div className="hi0-iui__subcard-titles">
+                {node.title ? <div className="hi0-iui__subcard-title">{node.title}</div> : null}
+                {node.subtitle ? (
+                  <div className="hi0-iui__subcard-sub">{node.subtitle}</div>
+                ) : null}
+              </div>
+              <div className="hi0-iui__subcard-badges">
+                {cardSourceUrl && cardSourceHost ? (
+                  <button
+                    type="button"
+                    className="hi0-iui__source-chip"
+                    title={cardSourceUrl}
+                    onFocus={() => handlers.onHoverUrl?.(cardSourceUrl)}
+                    onBlur={() => handlers.onHoverUrl?.(null)}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      handlers.onHoverUrl?.(null);
+                      if (handlers.onOpenUrl) {
+                        handlers.onOpenUrl(cardSourceUrl);
+                      } else if (typeof window !== 'undefined') {
+                        window.open(cardSourceUrl, '_blank', 'noopener,noreferrer');
+                      }
+                    }}
+                  >
+                    <span>{cardSourceHost}</span>
+                    <ArrowUpRight size={11} strokeWidth={1.9} aria-hidden="true" />
+                  </button>
+                ) : null}
+                {node.badge ? (
+                  <Badge size="sm" tone={mapBadgeTone(node.badgeTone)}>
+                    {node.badge}
+                  </Badge>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+          <div className="hi0-iui__stack" style={{ gap: '10px' }}>
+            {node.children.map((child, idx) => renderChild(child, `${pathKey}.${idx}`))}
+          </div>
+        </div>
+      );
+    }
+
+    case 'stack': {
+      const rendered = node.children
+        .map((child, idx) =>
+          isHi0UiNodeVisible(child, suppressSendPrompt)
+            ? renderChild(child, `${pathKey}.${idx}`)
+            : null,
+        )
+        .filter((item) => item !== null && item !== undefined);
+      if (rendered.length === 0) return null;
+      return (
+        <div
+          key={pathKey}
+          className="hi0-iui__stack"
+          style={{ gap: `${resolveGapPx(node.gap, 10)}px` }}
+        >
+          {rendered}
+        </div>
+      );
+    }
+
+    case 'row': {
+      const hasWeightedChild = node.children.some((child) => typeof child.weight === 'number');
+      const rendered = node.children
+        .map((child, idx) => {
+          if (!isHi0UiNodeVisible(child, suppressSendPrompt)) return null;
+          const el = renderChild(child, `${pathKey}.${idx}`);
+          if (!hasWeightedChild) return el;
+          const weight = typeof child.weight === 'number' ? child.weight : 1;
+          return (
+            <div
+              key={`${pathKey}.${idx}.w`}
+              className="hi0-iui__row-slot"
+              style={{ flex: `${weight} 1 0%` }}
+            >
+              {el}
+            </div>
+          );
+        })
+        .filter((item) => item !== null && item !== undefined);
+      if (rendered.length === 0) return null;
+      return (
+        <div
+          key={pathKey}
+          className="hi0-iui__row"
+          data-align={node.align ?? (hasWeightedChild ? 'stretch' : 'center')}
+          data-wrap={!hasWeightedChild && node.wrap !== false ? 'true' : undefined}
+          data-weighted={hasWeightedChild ? 'true' : undefined}
+          style={{ gap: `${resolveGapPx(node.gap, hasWeightedChild ? 16 : 8)}px` }}
+        >
+          {rendered}
+        </div>
+      );
+    }
+
+    case 'grid': {
+      const rendered = node.children
+        .map((child, idx) =>
+          isHi0UiNodeVisible(child, suppressSendPrompt)
+            ? renderChild(child, `${pathKey}.${idx}`)
+            : null,
+        )
+        .filter((item) => item !== null && item !== undefined);
+      if (rendered.length === 0) return null;
+      return (
+        <div
+          key={pathKey}
+          className="hi0-iui__grid"
+          style={
+            {
+              '--hi0-iui-cols': node.columns ?? 2,
+              gap: `${resolveGapPx(node.gap, 8)}px`,
+            } as CSSProperties
+          }
+        >
+          {rendered}
+        </div>
+      );
+    }
+
+    case 'tabs':
+      return renderTabs(node, pathKey);
+
+    case 'divider':
+      return (
+        <div key={pathKey} className="hi0-iui__divider" role="separator">
+          {node.label ? <span className="hi0-iui__divider-label">{node.label}</span> : null}
+        </div>
+      );
+
+    case 'metric':
+      return renderMetric(node, pathKey);
+
+    case 'hero-stat':
+      return renderHeroStatNode(node, state, pathKey);
+
+    case 'range-list':
+      return renderRangeListNode(node, pathKey);
+
+    case 'donut':
+      return renderDonutNode(node, state, pathKey);
+
+    case 'callout':
+      return renderCalloutNode(node, pathKey);
+
+    case 'list':
+      return renderList(node, pathKey);
+
+    case 'timeline':
+      return renderTimelineNode(node, pathKey);
+
+    case 'sparkline':
+      return renderSparklineNode(node, pathKey);
+
+    case 'bar-chart':
+      return renderBarChartNode(node, state, pathKey);
+
+    case 'progress':
+      return renderProgress(node, pathKey);
+
+    case 'key-value':
+      return (
+        <dl key={pathKey} className="hi0-iui__kv">
+          {node.items.map((entry, idx) => {
+            const evalVal = entry.expression
+              ? evaluateHi0UiExpression(entry.expression, state)
+              : null;
+            const valStr =
+              evalVal !== null
+                ? formatHi0UiNumber(evalVal)
+                : typeof entry.value === 'number'
+                  ? formatHi0UiNumber(entry.value)
+                  : String(entry.value ?? '—');
+            return (
+              <div
+                key={`${idx}-${entry.key}`}
+                className="hi0-iui__kv-row"
+                data-tone={entry.tone}
+              >
+                <dt className="hi0-iui__kv-key">{entry.key}</dt>
+                <dd
+                  className={[
+                    'hi0-iui__kv-val',
+                    'tabular-nums',
+                    entry.mono ? 'hi0-iui__kv-val--mono' : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' ')}
+                >
+                  {valStr}
+                  {entry.unit ? ` ${entry.unit}` : ''}
+                </dd>
+              </div>
+            );
+          })}
+        </dl>
+      );
+
+    case 'table':
+      return renderTable(node, pathKey);
+
+    case 'badge':
+      return (
+        <Badge key={pathKey} size="sm" tone={mapBadgeTone(node.tone)}>
+          {node.label}
+        </Badge>
+      );
+
+    case 'text':
+      return (
+        <p
+          key={pathKey}
+          className={`hi0-iui__text hi0-iui__text--${node.variant ?? 'body'}`}
+        >
+          {node.content}
+        </p>
+      );
+
+    case 'code':
+      return (
+        <pre key={pathKey} className="hi0-iui__code">
+          <code>{renderHighlightedCode(node.code, parseCodeLanguage(node.language))}</code>
+        </pre>
+      );
+
+    case 'slider':
+      return renderSlider(node, pathKey);
+
+    case 'toggle': {
+      const checked =
+        typeof state[node.stateKey] === 'boolean'
+          ? (state[node.stateKey] as boolean)
+          : (node.defaultValue ?? false);
+      return (
+        <div key={pathKey} className="hi0-iui__toggle-row">
+          <div className="hi0-iui__toggle-copy">
+            <span className="hi0-iui__label">{node.label}</span>
+            {node.description ? (
+              <span className="hi0-iui__toggle-desc">{node.description}</span>
+            ) : null}
+          </div>
+          <Switch
+            checked={checked}
+            aria-label={node.label}
+            onCheckedChange={(next) => setField(node.stateKey, next)}
+          />
+        </div>
+      );
+    }
+
+    case 'segmented': {
+      const rawVal = state[node.stateKey];
+      const current =
+        typeof rawVal === 'string' && node.options.some((o) => o.value === rawVal)
+          ? rawVal
+          : (node.defaultValue && node.options.some((o) => o.value === node.defaultValue)
+              ? node.defaultValue
+              : (node.options[0]?.value ?? ''));
+      return (
+        <div key={pathKey} className="hi0-iui__control">
+          {node.label ? <div className="hi0-iui__control-label">{node.label}</div> : null}
+          <SegmentedControl
+            label={node.label}
+            options={node.options.map((o) => ({ value: o.value, label: o.label }))}
+            value={current}
+            onValueChange={(val) => setField(node.stateKey, val)}
+          />
+        </div>
+      );
+    }
+
+    case 'select': {
+      const rawVal = state[node.stateKey];
+      const current =
+        typeof rawVal === 'string' && node.options.some((o) => o.value === rawVal)
+          ? rawVal
+          : (node.defaultValue && node.options.some((o) => o.value === node.defaultValue)
+              ? node.defaultValue
+              : (node.options[0]?.value ?? ''));
+      return (
+        <div key={pathKey} className="hi0-iui__control">
+          <Select
+            size="sm"
+            label={node.label}
+            hideLabel={node.hideLabel}
+            options={node.options}
+            value={current}
+            onValueChange={(val) => setField(node.stateKey, val)}
+          />
+        </div>
+      );
+    }
+
+    case 'checklist':
+      return renderChecklist(node, pathKey);
+
+    case 'action-button': {
+      if (suppressSendPrompt && node.intent === 'send_prompt') {
+        return null;
+      }
+      const hoverUrl =
+        node.intent === 'open_url' && isValidHi0UiActionUrl(node.url) ? node.url : null;
+      const isSent = Boolean(sentButtonKeys[pathKey]);
+      return (
+        <Button
+          key={pathKey}
+          size="sm"
+          variant={node.variant ?? 'secondary'}
+          data-intent={node.intent}
+          onPointerEnter={hoverUrl ? () => handlers.onHoverUrl?.(hoverUrl) : undefined}
+          onPointerLeave={hoverUrl ? () => handlers.onHoverUrl?.(null) : undefined}
+          onFocus={hoverUrl ? () => handlers.onHoverUrl?.(hoverUrl) : undefined}
+          onBlur={hoverUrl ? () => handlers.onHoverUrl?.(null) : undefined}
+          onClick={() => {
+            if (hoverUrl) handlers.onHoverUrl?.(null);
+            handleActionButton(node, pathKey);
+          }}
+        >
+          {isSent ? (
+            <>
+              <Check size={12} strokeWidth={2.2} aria-hidden="true" />
+              <span>{t('managed.iui.promptSent')}</span>
+            </>
+          ) : (
+            <>
+              <span>{node.label}</span>
+              {hoverUrl ? <ArrowUpRight size={12} strokeWidth={2} aria-hidden="true" /> : null}
+            </>
+          )}
+        </Button>
+      );
+    }
+  }
+});
+
 function IntelligentUiRendererInner({
   document,
   scopeKey,
@@ -1013,831 +1913,6 @@ function IntelligentUiRendererInner({
     [handlers, state],
   );
 
-  const renderList = (node: Hi0UiListNode, key: string): ReactNode => {
-    const ListTag = node.ordered ? 'ol' : 'ul';
-    return (
-      <div key={key} className="hi0-iui__list">
-        {node.title ? <div className="hi0-iui__section-title">{node.title}</div> : null}
-        <ListTag className="hi0-iui__list-items" data-ordered={node.ordered ? 'true' : undefined}>
-          {node.items.map((item, idx) => {
-            const indexLabel =
-              item.index ?? (node.ordered ? String(idx + 1).padStart(2, '0') : undefined);
-            const url = isValidHi0UiActionUrl(item.sourceUrl) ? item.sourceUrl : null;
-            const inner = (
-              <>
-                {indexLabel ? (
-                  <span className="hi0-iui__list-index tabular-nums" aria-hidden="true">
-                    {indexLabel}
-                  </span>
-                ) : item.icon ? (
-                  <span className="hi0-iui__list-icon">
-                    {renderEditorialIcon(item.icon, 20)}
-                  </span>
-                ) : (
-                  <span className="hi0-iui__list-bullet" data-tone={item.tone} aria-hidden="true" />
-                )}
-                <div className="hi0-iui__list-copy">
-                  <div className="hi0-iui__list-title">{item.title}</div>
-                  {item.detail ? <p className="hi0-iui__list-detail">{item.detail}</p> : null}
-                </div>
-                {item.meta || url ? (
-                  <div className="hi0-iui__list-tail">
-                    {item.meta ? (
-                      <span
-                        className="hi0-iui__list-meta tabular-nums"
-                        data-tone={item.tone}
-                      >
-                        {item.meta}
-                      </span>
-                    ) : null}
-                    {url ? (
-                      <ArrowUpRight
-                        size={13}
-                        strokeWidth={2}
-                        className="hi0-iui__list-link-icon"
-                        aria-hidden="true"
-                      />
-                    ) : null}
-                  </div>
-                ) : null}
-              </>
-            );
-            return (
-              <li
-                key={`${idx}-${item.title}`}
-                className="hi0-iui__list-row"
-                data-has-source={url ? 'true' : undefined}
-                data-tone={item.tone}
-              >
-                {url ? (
-                  <button
-                    type="button"
-                    className="hi0-iui__list-btn"
-                    title={url}
-                    onPointerEnter={() => handlers.onHoverUrl?.(url)}
-                    onPointerLeave={() => handlers.onHoverUrl?.(null)}
-                    onFocus={() => handlers.onHoverUrl?.(url)}
-                    onBlur={() => handlers.onHoverUrl?.(null)}
-                    onClick={() => {
-                      handlers.onHoverUrl?.(null);
-                      if (handlers.onOpenUrl) {
-                        handlers.onOpenUrl(url);
-                      } else if (typeof window !== 'undefined') {
-                        window.open(url, '_blank', 'noopener,noreferrer');
-                      }
-                    }}
-                  >
-                    {inner}
-                  </button>
-                ) : (
-                  <div className="hi0-iui__list-static">{inner}</div>
-                )}
-              </li>
-            );
-          })}
-        </ListTag>
-      </div>
-    );
-  };
-
-  const renderMetric = (node: Hi0UiMetricNode, key: string): ReactNode => {
-    const evaluated = node.expression
-      ? evaluateHi0UiExpression(node.expression, state)
-      : null;
-    let displayValue = '—';
-    if (evaluated !== null) {
-      displayValue = formatHi0UiNumber(evaluated, {
-        format: node.format,
-        decimals: node.decimals,
-        prefix: node.prefix,
-      });
-    } else if (typeof node.value === 'number') {
-      displayValue = formatHi0UiNumber(node.value, {
-        format: node.format,
-        decimals: node.decimals,
-        prefix: node.prefix,
-      });
-    } else if (typeof node.value === 'string') {
-      displayValue = `${node.prefix ?? ''}${node.value}`;
-    }
-
-    let deltaLabel = node.delta;
-    let resolvedTone: Hi0UiTone | undefined = node.tone;
-    if (node.deltaExpression) {
-      const deltaNum = evaluateHi0UiExpression(node.deltaExpression, state);
-      if (deltaNum !== null) {
-        const sign = deltaNum > 0 ? '+' : '';
-        deltaLabel = `${sign}${formatHi0UiNumber(deltaNum, { decimals: 1 })}%`;
-        if (!resolvedTone) {
-          resolvedTone = deltaNum > 0 ? 'success' : deltaNum < 0 ? 'danger' : 'neutral';
-        }
-      }
-    } else if (deltaLabel && !resolvedTone) {
-      const trimmedDelta = deltaLabel.trim();
-      if (/^\+/.test(trimmedDelta)) {
-        resolvedTone = 'success';
-      } else if (/^[-−]/.test(trimmedDelta)) {
-        resolvedTone = 'danger';
-      }
-    }
-
-    return (
-      <div key={key} className="hi0-iui__metric" data-tone={resolvedTone}>
-        <div className="hi0-iui__metric-label">{node.label}</div>
-        <div className="hi0-iui__metric-main">
-          <span className="hi0-iui__metric-value tabular-nums">
-            {displayValue}
-            {node.unit ? <span className="hi0-iui__metric-unit">{node.unit}</span> : null}
-          </span>
-          {deltaLabel ? (
-            <span
-              className="hi0-iui__metric-delta tabular-nums"
-              data-tone={resolvedTone ?? 'neutral'}
-            >
-              {deltaLabel}
-            </span>
-          ) : null}
-        </div>
-      </div>
-    );
-  };
-
-  const renderProgress = (node: Hi0UiProgressNode, key: string): ReactNode => {
-    const rawVal = node.expression
-      ? (evaluateHi0UiExpression(node.expression, state) ?? node.value ?? 0)
-      : (node.value ?? 0);
-    const max = node.max && node.max > 0 ? node.max : 100;
-    const pct = Math.max(0, Math.min(100, (rawVal / max) * 100));
-    const display = node.unit
-      ? `${formatHi0UiNumber(rawVal)} ${node.unit}`
-      : max === 100
-        ? `${formatHi0UiNumber(pct, { decimals: 0 })}%`
-        : `${formatHi0UiNumber(rawVal)} / ${formatHi0UiNumber(max)}`;
-
-    return (
-      <div key={key} className="hi0-iui__progress" data-tone={node.tone ?? 'info'}>
-        <div className="hi0-iui__progress-head">
-          {node.label ? <span className="hi0-iui__label">{node.label}</span> : <span />}
-          <span className="hi0-iui__progress-val tabular-nums">{display}</span>
-        </div>
-        <div
-          className="hi0-iui__progress-track"
-          role="progressbar"
-          aria-valuenow={Math.round(rawVal)}
-          aria-valuemin={0}
-          aria-valuemax={max}
-          aria-label={node.label || 'Progress'}
-        >
-          <div className="hi0-iui__progress-fill" style={{ width: `${pct}%` }} />
-        </div>
-      </div>
-    );
-  };
-
-  const renderSlider = (node: Hi0UiSliderNode, key: string): ReactNode => {
-    const rawCurrent = state[node.stateKey];
-    const currentNum =
-      typeof rawCurrent === 'number' && Number.isFinite(rawCurrent)
-        ? Math.min(node.max, Math.max(node.min, rawCurrent))
-        : (node.defaultValue ?? node.min);
-    const step = node.step ?? (node.max - node.min <= 10 ? 0.1 : 1);
-    const pct = Math.max(0, Math.min(100, ((currentNum - node.min) / (node.max - node.min)) * 100));
-    const inputId = `${baseId}-slider-${node.stateKey}`;
-
-    return (
-      <div key={key} className="hi0-iui__control hi0-iui__slider">
-        <div className="hi0-iui__slider-head">
-          <label htmlFor={inputId} className="hi0-iui__label">
-            {node.label}
-          </label>
-          <span className="hi0-iui__slider-readout tabular-nums">
-            {formatHi0UiNumber(currentNum)}
-            {node.unit ? ` ${node.unit}` : ''}
-          </span>
-        </div>
-        <input
-          id={inputId}
-          type="range"
-          className="hi0-iui__slider-input"
-          min={node.min}
-          max={node.max}
-          step={step}
-          value={currentNum}
-          title={t('managed.iui.resetSliderHint')}
-          style={{ '--hi0-iui-pct': `${pct}%` } as CSSProperties}
-          onChange={(ev) => setField(node.stateKey, Number(ev.target.value))}
-          onDoubleClick={() => setField(node.stateKey, node.defaultValue ?? node.min)}
-        />
-      </div>
-    );
-  };
-
-  const renderChecklist = (node: Hi0UiChecklistNode, key: string): ReactNode => {
-    const rawChecked = state[node.stateKey];
-    const checkedList: string[] = Array.isArray(rawChecked)
-      ? rawChecked.filter((x): x is string => typeof x === 'string')
-      : node.items.filter((it) => it.defaultChecked).map((it) => it.id);
-    const checkedSet = new Set(checkedList);
-    const checkedCount = node.items.reduce(
-      (acc, it) => acc + (checkedSet.has(it.id) ? 1 : 0),
-      0,
-    );
-
-    const toggleItem = (itemId: string) => {
-      const next = checkedSet.has(itemId)
-        ? checkedList.filter((x) => x !== itemId)
-        : [...checkedList, itemId];
-      setField(node.stateKey, next);
-    };
-
-    return (
-      <div key={key} className="hi0-iui__checklist" role="group" aria-label={node.label}>
-        {node.label ? (
-          <div className="hi0-iui__checklist-head">
-            <span className="hi0-iui__section-title">{node.label}</span>
-            <span className="hi0-iui__checklist-count tabular-nums">
-              {checkedCount}/{node.items.length}
-            </span>
-          </div>
-        ) : null}
-        <ul className="hi0-iui__checklist-list">
-          {node.items.map((it) => {
-            const isChecked = checkedSet.has(it.id);
-            return (
-              <li key={it.id}>
-                <button
-                  type="button"
-                  role="checkbox"
-                  aria-checked={isChecked}
-                  className="hi0-iui__checklist-btn"
-                  data-checked={isChecked || undefined}
-                  onClick={() => toggleItem(it.id)}
-                >
-                  <span className="hi0-iui__check-box" data-checked={isChecked || undefined}>
-                    {isChecked ? <Check size={11} aria-hidden="true" /> : null}
-                  </span>
-                  <span className="hi0-iui__checklist-label">{it.label}</span>
-                  {it.meta ? (
-                    <span className="hi0-iui__checklist-meta tabular-nums">{it.meta}</span>
-                  ) : null}
-                </button>
-              </li>
-            );
-          })}
-        </ul>
-      </div>
-    );
-  };
-
-  const renderTabs = (node: Hi0UiTabsNode, pathKey: string): ReactNode => {
-    const stateKey = node.stateKey ?? `__tabs_${node.id ?? pathKey}`;
-    const rawActive = state[stateKey];
-    const activeTabId =
-      typeof rawActive === 'string' && node.tabs.some((tab) => tab.id === rawActive)
-        ? rawActive
-        : (node.defaultTab && node.tabs.some((tab) => tab.id === node.defaultTab)
-            ? node.defaultTab
-            : node.tabs[0]?.id);
-    const activeTab = node.tabs.find((tab) => tab.id === activeTabId) ?? node.tabs[0];
-
-    return (
-      <div key={pathKey} className="hi0-iui__tabs">
-        <SegmentedControl
-          options={node.tabs.map((tab) => ({
-            value: tab.id,
-            label: tab.badge ? `${tab.label} · ${tab.badge}` : tab.label,
-          }))}
-          value={activeTab?.id ?? ''}
-          onValueChange={(nextId) => setField(stateKey, nextId)}
-        />
-        {activeTab ? (
-          <div className="hi0-iui__tab-panel">
-            {activeTab.children.map((child, idx) =>
-              renderNode(child, `${pathKey}.tab-${activeTab.id}.${idx}`),
-            )}
-          </div>
-        ) : null}
-      </div>
-    );
-  };
-
-  const renderTable = (node: Hi0UiTableNode, pathKey: string): ReactNode => {
-    const filterKey = node.stateKey ?? `__table_${node.id ?? pathKey}`;
-    const query = typeof state[filterKey] === 'string' ? (state[filterKey] as string) : '';
-    const qLower = query.trim().toLowerCase();
-
-    const filteredRows = qLower
-      ? node.rows.filter((row) =>
-          node.columns.some((col) =>
-            String(row[col.key] ?? '')
-              .toLowerCase()
-              .includes(qLower),
-          ),
-        )
-      : node.rows;
-
-    const showFilter = Boolean(node.filterable) && (node.rows.length >= 7 || query.length > 0);
-
-    return (
-      <div key={pathKey} className="hi0-iui__table-block">
-        {showFilter ? (
-          <div className="hi0-iui__table-filter">
-            <Search size={13} className="hi0-iui__table-filter-icon" aria-hidden="true" />
-            <Input
-              label={node.filterPlaceholder || t('managed.iui.filterPlaceholder')}
-              hideLabel
-              type="search"
-              className="hi0-iui__table-filter-input"
-              placeholder={node.filterPlaceholder || t('managed.iui.filterPlaceholder')}
-              value={query}
-              onChange={(ev) => setField(filterKey, ev.target.value)}
-            />
-          </div>
-        ) : null}
-        <div
-          className="hi0-iui__table-wrap"
-          tabIndex={0}
-          role="region"
-          aria-label={node.columns.map((c) => c.label).join(' · ') || 'Data table'}
-        >
-          <table className="hi0-iui__table">
-            <thead>
-              <tr>
-                {node.columns.map((col) => (
-                  <th
-                    key={col.key}
-                    scope="col"
-                    style={{ textAlign: col.align ?? (col.numeric ? 'right' : 'left') }}
-                  >
-                    {col.label}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {filteredRows.length === 0 ? (
-                <tr>
-                  <td colSpan={node.columns.length} className="hi0-iui__table-empty">
-                    {t('managed.iui.noMatchingRows')}
-                  </td>
-                </tr>
-              ) : (
-                filteredRows.map((row, rIdx) => {
-                  const rowSourceUrl =
-                    typeof row.__sourceUrl === 'string' && isValidHi0UiActionUrl(row.__sourceUrl)
-                      ? row.__sourceUrl
-                      : null;
-                  const openRowSource = (url: string) => {
-                    handlers.onHoverUrl?.(null);
-                    if (handlers.onOpenUrl) {
-                      handlers.onOpenUrl(url);
-                    } else if (typeof window !== 'undefined') {
-                      window.open(url, '_blank', 'noopener,noreferrer');
-                    }
-                  };
-                  return (
-                    <tr
-                      key={rIdx}
-                      data-has-source={rowSourceUrl ? 'true' : undefined}
-                      onPointerEnter={
-                        rowSourceUrl ? () => handlers.onHoverUrl?.(rowSourceUrl) : undefined
-                      }
-                      onPointerLeave={
-                        rowSourceUrl ? () => handlers.onHoverUrl?.(null) : undefined
-                      }
-                      onClick={
-                        rowSourceUrl
-                          ? (ev) => {
-                              const target = ev.target as HTMLElement | null;
-                              if (target?.closest('a, button')) return;
-                              openRowSource(rowSourceUrl);
-                            }
-                          : undefined
-                      }
-                    >
-                      {node.columns.map((col, colIdx) => {
-                        const rawCell = row[col.key];
-                        const isNumeric = col.numeric || typeof rawCell === 'number';
-                        const isFirstCol = colIdx === 0;
-                        const isLastCol = colIdx === node.columns.length - 1;
-                        const text =
-                          typeof rawCell === 'number'
-                            ? formatHi0UiNumber(rawCell)
-                            : typeof rawCell === 'boolean'
-                              ? rawCell
-                                ? 'Yes'
-                                : 'No'
-                              : String(rawCell ?? '—');
-                        return (
-                          <td
-                            key={col.key}
-                            className={isNumeric ? 'tabular-nums' : undefined}
-                            style={{ textAlign: col.align ?? (isNumeric ? 'right' : 'left') }}
-                          >
-                            {rowSourceUrl && isFirstCol ? (
-                              <a
-                                href={rowSourceUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="hi0-iui__table-row-link"
-                                aria-label={t('managed.iui.openRowSourceAria', {
-                                  label: text === '—' ? rowSourceUrl : text,
-                                })}
-                                onFocus={() => handlers.onHoverUrl?.(rowSourceUrl)}
-                                onBlur={() => handlers.onHoverUrl?.(null)}
-                                onClick={(ev) => {
-                                  ev.stopPropagation();
-                                  handlers.onHoverUrl?.(null);
-                                  if (handlers.onOpenUrl) {
-                                    ev.preventDefault();
-                                    handlers.onOpenUrl(rowSourceUrl);
-                                  }
-                                }}
-                              >
-                                {text}
-                              </a>
-                            ) : (
-                              text
-                            )}
-                            {rowSourceUrl && isLastCol ? (
-                              <ArrowUpRight
-                                size={11.5}
-                                strokeWidth={2}
-                                className="hi0-iui__table-link-icon"
-                                aria-hidden="true"
-                              />
-                            ) : null}
-                          </td>
-                        );
-                      })}
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
-    );
-  };
-
-  const renderNode = (node: Hi0UiNode, pathKey: string): ReactNode => {
-    switch (node.type) {
-      case 'card': {
-        const cardSourceUrl =
-          node.sourceUrl && isValidHi0UiActionUrl(node.sourceUrl) ? node.sourceUrl : null;
-        let cardSourceHost = '';
-        if (cardSourceUrl) {
-          try {
-            const parsedHost = new URL(cardSourceUrl).hostname.replace(/^www\./, '');
-            if (!/(?:^|\.)(?:vertexaisearch\.cloud\.google\.com|grounding\.googleapis\.com)$/i.test(parsedHost)) {
-              cardSourceHost = parsedHost;
-            }
-          } catch {
-            cardSourceHost = '';
-          }
-        }
-        return (
-          <div
-            key={pathKey}
-            className="hi0-iui__subcard"
-            data-has-source={cardSourceUrl ? 'true' : undefined}
-            onPointerEnter={
-              cardSourceUrl ? () => handlers.onHoverUrl?.(cardSourceUrl) : undefined
-            }
-            onPointerLeave={cardSourceUrl ? () => handlers.onHoverUrl?.(null) : undefined}
-          >
-            {node.title || node.subtitle || node.badge || cardSourceUrl ? (
-              <div className="hi0-iui__subcard-head">
-                <div className="hi0-iui__subcard-titles">
-                  {node.title ? <div className="hi0-iui__subcard-title">{node.title}</div> : null}
-                  {node.subtitle ? (
-                    <div className="hi0-iui__subcard-sub">{node.subtitle}</div>
-                  ) : null}
-                </div>
-                <div className="hi0-iui__subcard-badges">
-                  {cardSourceUrl && cardSourceHost ? (
-                    <button
-                      type="button"
-                      className="hi0-iui__source-chip"
-                      title={cardSourceUrl}
-                      onFocus={() => handlers.onHoverUrl?.(cardSourceUrl)}
-                      onBlur={() => handlers.onHoverUrl?.(null)}
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        handlers.onHoverUrl?.(null);
-                        if (handlers.onOpenUrl) {
-                          handlers.onOpenUrl(cardSourceUrl);
-                        } else if (typeof window !== 'undefined') {
-                          window.open(cardSourceUrl, '_blank', 'noopener,noreferrer');
-                        }
-                      }}
-                    >
-                      <span>{cardSourceHost}</span>
-                      <ArrowUpRight size={11} strokeWidth={1.9} aria-hidden="true" />
-                    </button>
-                  ) : null}
-                  {node.badge ? (
-                    <Badge size="sm" tone={mapBadgeTone(node.badgeTone)}>
-                      {node.badge}
-                    </Badge>
-                  ) : null}
-                </div>
-              </div>
-            ) : null}
-            <div className="hi0-iui__stack" style={{ gap: '10px' }}>
-              {node.children.map((child, idx) => renderNode(child, `${pathKey}.${idx}`))}
-            </div>
-          </div>
-        );
-      }
-
-      case 'stack': {
-        const rendered = node.children
-          .map((child, idx) => renderNode(child, `${pathKey}.${idx}`))
-          .filter((item) => item !== null && item !== undefined);
-        if (rendered.length === 0) return null;
-        return (
-          <div
-            key={pathKey}
-            className="hi0-iui__stack"
-            style={{ gap: `${resolveGapPx(node.gap, 10)}px` }}
-          >
-            {rendered}
-          </div>
-        );
-      }
-
-      case 'row': {
-        const hasWeightedChild = node.children.some((child) => typeof child.weight === 'number');
-        const rendered = node.children
-          .map((child, idx) => {
-            const el = renderNode(child, `${pathKey}.${idx}`);
-            if (el === null || el === undefined) return null;
-            if (!hasWeightedChild) return el;
-            const weight = typeof child.weight === 'number' ? child.weight : 1;
-            return (
-              <div
-                key={`${pathKey}.${idx}.w`}
-                className="hi0-iui__row-slot"
-                style={{ flex: `${weight} 1 0%` }}
-              >
-                {el}
-              </div>
-            );
-          })
-          .filter((item) => item !== null && item !== undefined);
-        if (rendered.length === 0) return null;
-        return (
-          <div
-            key={pathKey}
-            className="hi0-iui__row"
-            data-align={node.align ?? (hasWeightedChild ? 'stretch' : 'center')}
-            data-wrap={!hasWeightedChild && node.wrap !== false ? 'true' : undefined}
-            data-weighted={hasWeightedChild ? 'true' : undefined}
-            style={{ gap: `${resolveGapPx(node.gap, hasWeightedChild ? 16 : 8)}px` }}
-          >
-            {rendered}
-          </div>
-        );
-      }
-
-      case 'grid': {
-        const rendered = node.children
-          .map((child, idx) => renderNode(child, `${pathKey}.${idx}`))
-          .filter((item) => item !== null && item !== undefined);
-        if (rendered.length === 0) return null;
-        return (
-          <div
-            key={pathKey}
-            className="hi0-iui__grid"
-            style={
-              {
-                '--hi0-iui-cols': node.columns ?? 2,
-                gap: `${resolveGapPx(node.gap, 8)}px`,
-              } as CSSProperties
-            }
-          >
-            {rendered}
-          </div>
-        );
-      }
-
-      case 'tabs':
-        return renderTabs(node, pathKey);
-
-      case 'divider':
-        return (
-          <div key={pathKey} className="hi0-iui__divider" role="separator">
-            {node.label ? <span className="hi0-iui__divider-label">{node.label}</span> : null}
-          </div>
-        );
-
-      case 'metric':
-        return renderMetric(node, pathKey);
-
-      case 'hero-stat':
-        return renderHeroStatNode(node, state, pathKey);
-
-      case 'range-list':
-        return renderRangeListNode(node, pathKey);
-
-      case 'donut':
-        return renderDonutNode(node, state, pathKey);
-
-      case 'callout':
-        return renderCalloutNode(node, pathKey);
-
-      case 'list':
-        return renderList(node, pathKey);
-
-      case 'timeline':
-        return renderTimelineNode(node, pathKey);
-
-      case 'sparkline':
-        return renderSparklineNode(node, pathKey);
-
-      case 'bar-chart':
-        return renderBarChartNode(node, state, pathKey);
-
-      case 'progress':
-        return renderProgress(node, pathKey);
-
-      case 'key-value':
-        return (
-          <dl key={pathKey} className="hi0-iui__kv">
-            {node.items.map((entry, idx) => {
-              const evalVal = entry.expression
-                ? evaluateHi0UiExpression(entry.expression, state)
-                : null;
-              const valStr =
-                evalVal !== null
-                  ? formatHi0UiNumber(evalVal)
-                  : typeof entry.value === 'number'
-                    ? formatHi0UiNumber(entry.value)
-                    : String(entry.value ?? '—');
-              return (
-                <div
-                  key={`${idx}-${entry.key}`}
-                  className="hi0-iui__kv-row"
-                  data-tone={entry.tone}
-                >
-                  <dt className="hi0-iui__kv-key">{entry.key}</dt>
-                  <dd
-                    className={[
-                      'hi0-iui__kv-val',
-                      'tabular-nums',
-                      entry.mono ? 'hi0-iui__kv-val--mono' : '',
-                    ]
-                      .filter(Boolean)
-                      .join(' ')}
-                  >
-                    {valStr}
-                    {entry.unit ? ` ${entry.unit}` : ''}
-                  </dd>
-                </div>
-              );
-            })}
-          </dl>
-        );
-
-      case 'table':
-        return renderTable(node, pathKey);
-
-      case 'badge':
-        return (
-          <Badge key={pathKey} size="sm" tone={mapBadgeTone(node.tone)}>
-            {node.label}
-          </Badge>
-        );
-
-      case 'text':
-        return (
-          <p
-            key={pathKey}
-            className={`hi0-iui__text hi0-iui__text--${node.variant ?? 'body'}`}
-          >
-            {node.content}
-          </p>
-        );
-
-      case 'code':
-        return (
-          <pre key={pathKey} className="hi0-iui__code">
-            <code>{renderHighlightedCode(node.code, parseCodeLanguage(node.language))}</code>
-          </pre>
-        );
-
-      case 'slider':
-        return renderSlider(node, pathKey);
-
-      case 'toggle': {
-        const checked =
-          typeof state[node.stateKey] === 'boolean'
-            ? (state[node.stateKey] as boolean)
-            : (node.defaultValue ?? false);
-        return (
-          <div key={pathKey} className="hi0-iui__toggle-row">
-            <div className="hi0-iui__toggle-copy">
-              <span className="hi0-iui__label">{node.label}</span>
-              {node.description ? (
-                <span className="hi0-iui__toggle-desc">{node.description}</span>
-              ) : null}
-            </div>
-            <Switch
-              checked={checked}
-              aria-label={node.label}
-              onCheckedChange={(next) => setField(node.stateKey, next)}
-            />
-          </div>
-        );
-      }
-
-      case 'segmented': {
-        const rawVal = state[node.stateKey];
-        const current =
-          typeof rawVal === 'string' && node.options.some((o) => o.value === rawVal)
-            ? rawVal
-            : (node.defaultValue && node.options.some((o) => o.value === node.defaultValue)
-                ? node.defaultValue
-                : (node.options[0]?.value ?? ''));
-        return (
-          <div key={pathKey} className="hi0-iui__control">
-            {node.label ? <div className="hi0-iui__control-label">{node.label}</div> : null}
-            <SegmentedControl
-              label={node.label}
-              options={node.options.map((o) => ({ value: o.value, label: o.label }))}
-              value={current}
-              onValueChange={(val) => setField(node.stateKey, val)}
-            />
-          </div>
-        );
-      }
-
-      case 'select': {
-        const rawVal = state[node.stateKey];
-        const current =
-          typeof rawVal === 'string' && node.options.some((o) => o.value === rawVal)
-            ? rawVal
-            : (node.defaultValue && node.options.some((o) => o.value === node.defaultValue)
-                ? node.defaultValue
-                : (node.options[0]?.value ?? ''));
-        return (
-          <div key={pathKey} className="hi0-iui__control">
-            <Select
-              size="sm"
-              label={node.label}
-              hideLabel={node.hideLabel}
-              options={node.options}
-              value={current}
-              onValueChange={(val) => setField(node.stateKey, val)}
-            />
-          </div>
-        );
-      }
-
-      case 'checklist':
-        return renderChecklist(node, pathKey);
-
-      case 'action-button': {
-        if (suppressSendPrompt && node.intent === 'send_prompt') {
-          return null;
-        }
-        const hoverUrl =
-          node.intent === 'open_url' && isValidHi0UiActionUrl(node.url) ? node.url : null;
-        const isSent = Boolean(sentButtonKeys[pathKey]);
-        return (
-          <Button
-            key={pathKey}
-            size="sm"
-            variant={node.variant ?? 'secondary'}
-            data-intent={node.intent}
-            onPointerEnter={hoverUrl ? () => handlers.onHoverUrl?.(hoverUrl) : undefined}
-            onPointerLeave={hoverUrl ? () => handlers.onHoverUrl?.(null) : undefined}
-            onFocus={hoverUrl ? () => handlers.onHoverUrl?.(hoverUrl) : undefined}
-            onBlur={hoverUrl ? () => handlers.onHoverUrl?.(null) : undefined}
-            onClick={() => {
-              if (hoverUrl) handlers.onHoverUrl?.(null);
-              handleActionButton(node, pathKey);
-            }}
-          >
-            {isSent ? (
-              <>
-                <Check size={12} strokeWidth={2.2} aria-hidden="true" />
-                <span>{t('managed.iui.promptSent')}</span>
-              </>
-            ) : (
-              <>
-                <span>{node.label}</span>
-                {hoverUrl ? <ArrowUpRight size={12} strokeWidth={2} aria-hidden="true" /> : null}
-              </>
-            )}
-          </Button>
-        );
-      }
-    }
-  };
-
   const resolvedTitle = titleOverride ?? document.title;
   const resolvedSubtitle = subtitleOverride ?? document.subtitle;
   const resolvedBadge = badgeOverride ?? document.badge;
@@ -1900,7 +1975,20 @@ function IntelligentUiRendererInner({
         </header>
       ) : null}
 
-      <div className="hi0-iui__body">{renderNode(document.root, 'root')}</div>
+      <div className="hi0-iui__body">
+        <MemoizedHi0UiNode
+          node={document.root}
+          pathKey="root"
+          state={state}
+          baseId={baseId}
+          suppressSendPrompt={suppressSendPrompt}
+          sentButtonKeys={sentButtonKeys}
+          handlers={handlers}
+          setField={setField}
+          handleActionButton={handleActionButton}
+          t={t}
+        />
+      </div>
     </section>
   );
 }
