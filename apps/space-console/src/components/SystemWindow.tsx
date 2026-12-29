@@ -11,6 +11,7 @@ import {
 import { Maximize2, Minimize2, Minus, X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { ChromeButton } from '../ui';
+import { createRafCoalescer } from '../window-layout';
 import './system-window.css';
 
 export interface SystemWindowRect {
@@ -266,6 +267,19 @@ export function SystemWindow({
   const winRef = useRef<HTMLElement | null>(null);
   const prevOpenRef = useRef(false);
   const previousActiveRef = useRef<HTMLElement | null>(null);
+  const activePointerCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      activePointerCleanupRef.current?.();
+      activePointerCleanupRef.current = null;
+      return undefined;
+    }
+    return () => {
+      activePointerCleanupRef.current?.();
+      activePointerCleanupRef.current = null;
+    };
+  }, [open]);
 
   // Track live open SystemWindow z-order so Escape always dismisses the topmost window first.
   useEffect(() => {
@@ -342,14 +356,31 @@ export function SystemWindow({
             clamped.x = workArea.x;
           }
         }
+        if (
+          clamped.x === prev.x &&
+          clamped.y === prev.y &&
+          clamped.width === prev.width &&
+          clamped.height === prev.height
+        ) {
+          return prev;
+        }
         return clamped;
       });
       prevOpenRef.current = true;
     };
 
     syncToViewport();
-    window.addEventListener('resize', syncToViewport);
-    return () => window.removeEventListener('resize', syncToViewport);
+    const resizeCoalescer = createRafCoalescer<void>(() => {
+      syncToViewport();
+    });
+    const onWindowResize = () => {
+      resizeCoalescer.schedule(undefined);
+    };
+    window.addEventListener('resize', onWindowResize);
+    return () => {
+      resizeCoalescer.cancel();
+      window.removeEventListener('resize', onWindowResize);
+    };
   }, [
     open,
     windowId,
@@ -378,11 +409,18 @@ export function SystemWindow({
       if (maximized) return;
 
       ev.preventDefault();
+      activePointerCleanupRef.current?.();
+
       const pointerId = ev.pointerId;
       const startX = ev.clientX;
       const startY = ev.clientY;
       const origin = rectRef.current;
       const dragEl = ev.currentTarget;
+      const winEl = winRef.current;
+      const workArea = computeSystemWindowWorkArea({ companionOpen, companionSide });
+      let latestRect = origin;
+      let hasMoved = false;
+      let finished = false;
 
       try {
         dragEl.setPointerCapture(pointerId);
@@ -391,31 +429,50 @@ export function SystemWindow({
       }
       setInteracting(true);
 
+      const rafBatch = createRafCoalescer<{ clientX: number; clientY: number }>(
+        ({ clientX, clientY }) => {
+          const dx = clientX - startX;
+          const dy = clientY - startY;
+          const next = clampSystemWindowRect(
+            {
+              x: origin.x + dx,
+              y: origin.y + dy,
+              width: origin.width,
+              height: origin.height,
+            },
+            workArea,
+            minWidth,
+            minHeight,
+          );
+          latestRect = next;
+          rectRef.current = next;
+          hasMoved = true;
+          if (winEl) {
+            const tx = next.x - origin.x;
+            const ty = next.y - origin.y;
+            winEl.style.transform = `translate3d(${tx}px, ${ty}px, 0)`;
+          }
+        },
+      );
+
       const onMove = (moveEv: PointerEvent) => {
-        const dx = moveEv.clientX - startX;
-        const dy = moveEv.clientY - startY;
-        const workArea = computeSystemWindowWorkArea({ companionOpen, companionSide });
-        const next = clampSystemWindowRect(
-          {
-            x: origin.x + dx,
-            y: origin.y + dy,
-            width: origin.width,
-            height: origin.height,
-          },
-          workArea,
-          minWidth,
-          minHeight,
-        );
-        rectRef.current = next;
-        setRect(next);
+        rafBatch.schedule({ clientX: moveEv.clientX, clientY: moveEv.clientY });
       };
 
-      const onUp = () => {
-        setInteracting(false);
-        persistedRects.set(windowId, rectRef.current);
+      const cleanup = () => {
+        if (finished) return;
+        finished = true;
+        rafBatch.cancel();
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
-        window.removeEventListener('pointercancel', onUp);
+        window.removeEventListener('pointercancel', onCancel);
+        if (activePointerCleanupRef.current === onCancel) {
+          activePointerCleanupRef.current = null;
+        }
+        if (winEl) {
+          winEl.style.transform = '';
+        }
+        setInteracting(false);
         try {
           if (dragEl.hasPointerCapture(pointerId)) {
             dragEl.releasePointerCapture(pointerId);
@@ -425,9 +482,30 @@ export function SystemWindow({
         }
       };
 
+      const onUp = () => {
+        if (finished) return;
+        rafBatch.flush();
+        if (hasMoved && winEl) {
+          winEl.style.left = `${latestRect.x}px`;
+          winEl.style.top = `${latestRect.y}px`;
+        }
+        cleanup();
+        if (hasMoved) {
+          setRect(latestRect);
+        }
+        persistedRects.set(windowId, latestRect);
+      };
+
+      const onCancel = () => {
+        if (finished) return;
+        rectRef.current = origin;
+        cleanup();
+      };
+
+      activePointerCleanupRef.current = onCancel;
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
-      window.addEventListener('pointercancel', onUp);
+      window.addEventListener('pointercancel', onCancel);
     },
     [onFocus, maximized, companionOpen, companionSide, minWidth, minHeight, windowId],
   );
@@ -438,6 +516,7 @@ export function SystemWindow({
       ev.preventDefault();
       ev.stopPropagation();
       onFocus?.();
+      activePointerCleanupRef.current?.();
 
       const pointerId = ev.pointerId;
       const startX = ev.clientX;
@@ -447,6 +526,9 @@ export function SystemWindow({
       const workArea = computeSystemWindowWorkArea({ companionOpen, companionSide });
       const waRight = workArea.x + workArea.width;
       const waBottom = workArea.y + workArea.height;
+      const minW = Math.min(minWidth, workArea.width);
+      const minH = Math.min(minHeight, workArea.height);
+      let finished = false;
 
       try {
         handleEl.setPointerCapture(pointerId);
@@ -455,52 +537,70 @@ export function SystemWindow({
       }
       setInteracting(true);
 
+      const rafBatch = createRafCoalescer<{ clientX: number; clientY: number }>(
+        ({ clientX, clientY }) => {
+          const dx = clientX - startX;
+          const dy = clientY - startY;
+
+          let nextX = origin.x;
+          let nextY = origin.y;
+          let nextW = origin.width;
+          let nextH = origin.height;
+
+          if (edge.includes('e')) {
+            nextW = Math.max(minW, Math.min(waRight - origin.x, origin.width + dx));
+          }
+          if (edge.includes('s')) {
+            nextH = Math.max(minH, Math.min(waBottom - origin.y, origin.height + dy));
+          }
+          if (edge.includes('w')) {
+            const right = origin.x + origin.width;
+            const proposedW = Math.max(minW, Math.min(right - workArea.x, origin.width - dx));
+            nextX = right - proposedW;
+            nextW = proposedW;
+          }
+          if (edge.includes('n')) {
+            const bottom = origin.y + origin.height;
+            const proposedH = Math.max(minH, Math.min(bottom - workArea.y, origin.height - dy));
+            nextY = bottom - proposedH;
+            nextH = proposedH;
+          }
+
+          const next: SystemWindowRect = {
+            x: Math.round(nextX),
+            y: Math.round(nextY),
+            width: Math.round(nextW),
+            height: Math.round(nextH),
+          };
+          const prev = rectRef.current;
+          if (
+            next.x === prev.x &&
+            next.y === prev.y &&
+            next.width === prev.width &&
+            next.height === prev.height
+          ) {
+            return;
+          }
+          rectRef.current = next;
+          setRect(next);
+        },
+      );
+
       const onMove = (moveEv: PointerEvent) => {
-        const dx = moveEv.clientX - startX;
-        const dy = moveEv.clientY - startY;
-        const minW = Math.min(minWidth, workArea.width);
-        const minH = Math.min(minHeight, workArea.height);
-
-        let nextX = origin.x;
-        let nextY = origin.y;
-        let nextW = origin.width;
-        let nextH = origin.height;
-
-        if (edge.includes('e')) {
-          nextW = Math.max(minW, Math.min(waRight - origin.x, origin.width + dx));
-        }
-        if (edge.includes('s')) {
-          nextH = Math.max(minH, Math.min(waBottom - origin.y, origin.height + dy));
-        }
-        if (edge.includes('w')) {
-          const right = origin.x + origin.width;
-          const proposedW = Math.max(minW, Math.min(right - workArea.x, origin.width - dx));
-          nextX = right - proposedW;
-          nextW = proposedW;
-        }
-        if (edge.includes('n')) {
-          const bottom = origin.y + origin.height;
-          const proposedH = Math.max(minH, Math.min(bottom - workArea.y, origin.height - dy));
-          nextY = bottom - proposedH;
-          nextH = proposedH;
-        }
-
-        const next: SystemWindowRect = {
-          x: Math.round(nextX),
-          y: Math.round(nextY),
-          width: Math.round(nextW),
-          height: Math.round(nextH),
-        };
-        rectRef.current = next;
-        setRect(next);
+        rafBatch.schedule({ clientX: moveEv.clientX, clientY: moveEv.clientY });
       };
 
-      const onUp = () => {
-        setInteracting(false);
-        persistedRects.set(windowId, rectRef.current);
+      const cleanup = () => {
+        if (finished) return;
+        finished = true;
+        rafBatch.cancel();
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
-        window.removeEventListener('pointercancel', onUp);
+        window.removeEventListener('pointercancel', cleanup);
+        if (activePointerCleanupRef.current === cleanup) {
+          activePointerCleanupRef.current = null;
+        }
+        setInteracting(false);
         try {
           if (handleEl.hasPointerCapture(pointerId)) {
             handleEl.releasePointerCapture(pointerId);
@@ -510,9 +610,17 @@ export function SystemWindow({
         }
       };
 
+      const onUp = () => {
+        if (finished) return;
+        rafBatch.flush();
+        cleanup();
+        persistedRects.set(windowId, rectRef.current);
+      };
+
+      activePointerCleanupRef.current = cleanup;
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
-      window.addEventListener('pointercancel', onUp);
+      window.addEventListener('pointercancel', cleanup);
     },
     [maximized, onFocus, minWidth, minHeight, windowId, companionOpen, companionSide],
   );
