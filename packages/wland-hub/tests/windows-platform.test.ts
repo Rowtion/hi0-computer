@@ -1685,6 +1685,72 @@ test('Windows release pipeline signs installer, uninstaller, and binaries with o
   assert.match(winRuntimeRs, /option_env!\("HI0_WINDOWS_SIGNER_THUMBPRINT"\)/);
 });
 
+test('Windows E2E smoke script stages zstd, gzip, and raw VHDX archives with magic-byte detection and validation', () => {
+  const repoRoot = join(import.meta.dirname, '..', '..', '..');
+  const smokeWin = readFileSync(join(repoRoot, 'scripts', 'e2e-win-smoke.ps1'), 'utf8');
+
+  // Static contract checks for shared Node staging, magic-byte detection, and post-stage validation
+  assert.match(smokeWin, /\$stageVhdxScript\s*=\s*@'/);
+  assert.match(smokeWin, /0x28[\s\S]*0xb5[\s\S]*0x2f[\s\S]*0xfd/);
+  assert.match(smokeWin, /0x1f[\s\S]*0x8b/);
+  assert.match(smokeWin, /typeof zlib\.createZstdDecompress !== 'function'/);
+  assert.match(smokeWin, /zlib\.createZstdDecompress\(/);
+  assert.match(smokeWin, /zlib\.createGunzip\(/);
+  assert.match(smokeWin, /&\s+\$BundledNode\s+-e\s+\$stageVhdxScript\s+\$resolvedVhdxArchive\s+\$stagedVhdxPath/);
+  assert.match(smokeWin, /\$LASTEXITCODE\s+-ne\s+0\s+-or\s+-not\s+\(Test-Path\s+-LiteralPath\s+\$stagedVhdxPath\)/);
+  assert.match(smokeWin, /\$stagedVhdxItem\.Length\s+-le\s+0/);
+
+  // Extract and execute the embedded staging script against real zstd, gzip, raw, and corrupt fixtures
+  const scriptMatch = smokeWin.match(/\$stageVhdxScript\s*=\s*@'\r?\n([\s\S]*?)\r?\n'@/);
+  assert.ok(scriptMatch, 'expected $stageVhdxScript here-string in scripts/e2e-win-smoke.ps1');
+  const stageScript = scriptMatch[1];
+
+  const tempDir = mkdtempSync(join(tmpdir(), 'hi0-smoke-vhdx-stage-'));
+  try {
+    const rawPayload = Buffer.from('vhdxfile-smoke-test-payload-' + 'x'.repeat(2048), 'utf8');
+    const zstdPayload = zstdCompressSync(rawPayload);
+    const gzipPayload = gzipSync(rawPayload);
+
+    const cases: Array<{ name: string; content: Buffer }> = [
+      { name: 'hi0-runtime-v1-amd64.vhdx.zst', content: zstdPayload },
+      { name: 'HI0-RUNTIME-V1-AMD64.VHDX.ZST', content: zstdPayload },
+      { name: 'zstd-without-extension', content: zstdPayload },
+      { name: 'hi0-runtime-v1-amd64.vhdx.gz', content: gzipPayload },
+      { name: 'gzip-without-extension', content: gzipPayload },
+      { name: 'ext4.vhdx', content: rawPayload },
+    ];
+
+    for (const [idx, testCase] of cases.entries()) {
+      const inputPath = join(tempDir, testCase.name);
+      const outputPath = join(tempDir, `staged-${idx}.vhdx`);
+      writeFileSync(inputPath, testCase.content);
+      execFileSync(process.execPath, ['-e', stageScript, inputPath, outputPath], { stdio: 'pipe' });
+      const staged = readFileSync(outputPath);
+      assert.deepEqual(staged, rawPayload, `expected ${testCase.name} to stage exact raw VHDX bytes`);
+    }
+
+    // Truncated zstd stream must fail before wsl.exe --import-in-place runs
+    const truncatedZstdPath = join(tempDir, 'truncated.vhdx.zst');
+    const truncatedOutPath = join(tempDir, 'truncated-out.vhdx');
+    writeFileSync(truncatedZstdPath, zstdPayload.subarray(0, Math.max(8, Math.floor(zstdPayload.length / 2))));
+    assert.throws(
+      () => execFileSync(process.execPath, ['-e', stageScript, truncatedZstdPath, truncatedOutPath], { stdio: 'pipe' }),
+      'expected truncated .vhdx.zst archive to fail staging',
+    );
+
+    // Corrupt non-zstd bytes with .vhdx.zst extension must also fail rather than copying verbatim
+    const corruptZstdPath = join(tempDir, 'corrupt.vhdx.zst');
+    const corruptOutPath = join(tempDir, 'corrupt-out.vhdx');
+    writeFileSync(corruptZstdPath, Buffer.from('not-a-valid-zstd-archive', 'utf8'));
+    assert.throws(
+      () => execFileSync(process.execPath, ['-e', stageScript, corruptZstdPath, corruptOutPath], { stdio: 'pipe' }),
+      'expected corrupt .vhdx.zst archive to fail staging',
+    );
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
 function dirOr(p: string): string {
   return p;
 }
