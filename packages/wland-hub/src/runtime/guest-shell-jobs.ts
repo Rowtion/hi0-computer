@@ -1,13 +1,15 @@
 import { randomBytes } from 'node:crypto';
-import { close as closeFd, lstatSync, readdirSync, write as writeFd } from 'node:fs';
+import { close as closeFd, write as writeFd } from 'node:fs';
+import * as fsPromises from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { ErrorCode, ToolResponse } from '@hi0/protocol';
 import { appendRing, trimIncompleteUtf8Tail } from '../platform.js';
 import type { ShellExecResult } from '../vm-driver.js';
 import {
-  openWorkspaceSubpathForWriteNoSymlink,
-  unlinkWorkspaceSubpathNoSymlink,
-  writeWorkspaceSubpathNoSymlink,
+  openWorkspaceSubpathForWriteNoSymlinkAsync,
+  unlinkWorkspaceSubpathNoSymlinkAsync,
+  writeWorkspaceSubpathNoSymlinkAsync,
 } from '../space-config.js';
 
 export interface BackgroundShellJob {
@@ -29,17 +31,54 @@ const MAX_SPILL_LOG_FILES = 50;
 const MAX_JOB_RING_BYTES = 262_144;
 export const MAX_BG_LOG_FILE_BYTES = 8 * 1024 * 1024;
 const SPILL_THRESHOLD = 65_536;
+const PRUNE_FS_CONCURRENCY = 16;
+const SPILL_PRUNE_THROTTLE_MS = 1_000;
+const SPILL_PRUNE_BURST_THRESHOLD = 16;
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  let nextIndex = 0;
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const idx = nextIndex;
+        nextIndex += 1;
+        await worker(items[idx]!);
+      }
+    }),
+  );
+}
+
+interface ShellSpillPruneCoordinator {
+  inFlight: Promise<void> | null;
+  timer: ReturnType<typeof setTimeout> | null;
+  dirty: boolean;
+  pendingSpills: number;
+  lastPruneAtMs: number;
+}
 
 export class BoundedAsyncLogWriter {
   private fd: number | null;
+  private handle: FileHandle | null;
   private readonly maxBytes: number;
   private bytesWritten = 0;
   private capped = false;
   private closed = false;
   private queue: Promise<void> = Promise.resolve();
 
-  constructor(fd: number, maxBytes = MAX_BG_LOG_FILE_BYTES) {
-    this.fd = fd;
+  constructor(target: number | FileHandle, maxBytes = MAX_BG_LOG_FILE_BYTES) {
+    if (typeof target === 'number') {
+      this.fd = target;
+      this.handle = null;
+    } else {
+      this.fd = null;
+      this.handle = target;
+    }
     this.maxBytes = maxBytes;
   }
 
@@ -48,7 +87,7 @@ export class BoundedAsyncLogWriter {
   }
 
   append(text: string): void {
-    if (this.closed || this.capped || this.fd === null || !text) return;
+    if (this.closed || this.capped || (this.fd === null && this.handle === null) || !text) return;
     const buf = Buffer.from(text, 'utf8');
     const remaining = this.maxBytes - this.bytesWritten;
     if (remaining <= 0) {
@@ -67,32 +106,45 @@ export class BoundedAsyncLogWriter {
       this.capped = true;
     }
     this.queue = this.queue
-      .then(
-        () =>
-          new Promise<void>((resolve) => {
-            if (this.fd === null) {
-              resolve();
-              return;
-            }
-            writeFd(this.fd, slice, 0, slice.length, null, () => resolve());
-          }),
-      )
+      .then(async () => {
+        if (this.handle !== null) {
+          let offset = 0;
+          while (offset < slice.length) {
+            const { bytesWritten } = await this.handle.write(slice, offset, slice.length - offset);
+            if (bytesWritten <= 0) break;
+            offset += bytesWritten;
+          }
+          return;
+        }
+        if (this.fd === null) return;
+        const fd = this.fd;
+        await new Promise<void>((resolveWrite) => {
+          writeFd(fd, slice, 0, slice.length, null, () => resolveWrite());
+        });
+      })
       .catch(() => undefined);
   }
 
   close(): Promise<void> {
     if (this.closed) return this.queue;
     this.closed = true;
+    const handleToClose = this.handle;
     const fdToClose = this.fd;
-    if (fdToClose === null) return this.queue;
+    if (handleToClose === null && fdToClose === null) return this.queue;
     this.queue = this.queue
-      .then(
-        () =>
-          new Promise<void>((resolve) => {
+      .then(async () => {
+        if (handleToClose !== null) {
+          this.handle = null;
+          await handleToClose.close();
+          return;
+        }
+        if (fdToClose !== null) {
+          await new Promise<void>((resolveClose) => {
             this.fd = null;
-            closeFd(fdToClose, () => resolve());
-          }),
-      )
+            closeFd(fdToClose, () => resolveClose());
+          });
+        }
+      })
       .catch(() => undefined);
     return this.queue;
   }
@@ -134,6 +186,7 @@ export function createGuestShellJobManager(deps: {
   const activeLogWriters = new Map<string, BoundedAsyncLogWriter>();
   const closingLogWriters = new Map<string, Promise<void>>();
   const jobLogFiles = new Map<string, string>();
+  const spillPruneCoordinators = new Map<string, ShellSpillPruneCoordinator>();
   let jobSeq = 0;
   let spillSeq = 0;
 
@@ -148,39 +201,168 @@ export function createGuestShellJobManager(deps: {
     return closingLogWriters.get(jobId);
   }
 
-  function pruneSpillLogs(wsRoot: string): void {
+  async function pruneSpillLogsAsync(wsRoot: string): Promise<void> {
     try {
       const root = resolve(wsRoot);
       const outDir = join(root, 'out');
       const logsDir = join(outDir, 'logs');
       for (const dir of [root, outDir, logsDir]) {
-        const st = lstatSync(dir);
+        const st = await fsPromises.lstat(dir);
         if (st.isSymbolicLink() || !st.isDirectory()) return;
       }
+      const names = (await fsPromises.readdir(logsDir)).filter(
+        (name) => name.startsWith('shell-') && name.endsWith('.log'),
+      );
+      if (names.length <= maxSpillLogFiles) return;
       const spillEntries: Array<{ name: string; mtimeMs: number }> = [];
-      for (const name of readdirSync(logsDir)) {
-        if (!name.startsWith('shell-') || !name.endsWith('.log')) continue;
+      await runWithConcurrency(names, PRUNE_FS_CONCURRENCY, async (name) => {
         try {
-          const st = lstatSync(join(logsDir, name));
-          if (st.isSymbolicLink() || !st.isFile()) continue;
+          const st = await fsPromises.lstat(join(logsDir, name));
+          if (st.isSymbolicLink() || !st.isFile()) return;
           spillEntries.push({ name, mtimeMs: st.mtimeMs });
         } catch {
           // Ignore disappeared or unreadable entries
         }
-      }
+      });
       if (spillEntries.length <= maxSpillLogFiles) return;
       spillEntries.sort((a, b) => a.mtimeMs - b.mtimeMs || a.name.localeCompare(b.name));
-      while (spillEntries.length > maxSpillLogFiles) {
-        const oldest = spillEntries.shift();
-        if (!oldest) break;
+      const toDelete = spillEntries.slice(0, spillEntries.length - maxSpillLogFiles);
+      await runWithConcurrency(toDelete, PRUNE_FS_CONCURRENCY, async (oldest) => {
         try {
-          unlinkWorkspaceSubpathNoSymlink(wsRoot, ['out', 'logs', oldest.name]);
+          await unlinkWorkspaceSubpathNoSymlinkAsync(wsRoot, ['out', 'logs', oldest.name]);
         } catch {
           // Best-effort symlink-safe deletion
         }
-      }
+      });
     } catch {
       // Best-effort spill log pruning
+    }
+  }
+
+  function scheduleSpillCoordinatorTimer(
+    key: string,
+    state: ShellSpillPruneCoordinator,
+    delayMs: number,
+  ): void {
+    if (state.timer) {
+      clearTimeout(state.timer);
+      state.timer = null;
+    }
+    const timer = setTimeout(() => {
+      if (spillPruneCoordinators.get(key) !== state) return;
+      state.timer = null;
+      if (state.inFlight) return;
+      if (state.dirty) {
+        startSpillCoordinatorPrune(key, state);
+      } else {
+        spillPruneCoordinators.delete(key);
+      }
+    }, Math.max(0, delayMs));
+    timer.unref?.();
+    state.timer = timer;
+  }
+
+  function startSpillCoordinatorPrune(key: string, state: ShellSpillPruneCoordinator): void {
+    if (state.inFlight) return;
+    if (state.timer) {
+      clearTimeout(state.timer);
+      state.timer = null;
+    }
+    state.dirty = false;
+    state.pendingSpills = 0;
+
+    const run = pruneSpillLogsAsync(key)
+      .catch(() => {
+        // Non-fatal background prune error
+      })
+      .finally(() => {
+        if (spillPruneCoordinators.get(key) !== state) return;
+        state.inFlight = null;
+        state.lastPruneAtMs = Date.now();
+
+        if (state.dirty) {
+          if (state.pendingSpills >= SPILL_PRUNE_BURST_THRESHOLD) {
+            startSpillCoordinatorPrune(key, state);
+          } else {
+            scheduleSpillCoordinatorTimer(key, state, SPILL_PRUNE_THROTTLE_MS);
+          }
+        } else {
+          scheduleSpillCoordinatorTimer(key, state, SPILL_PRUNE_THROTTLE_MS);
+        }
+      });
+
+    state.inFlight = run;
+  }
+
+  function scheduleSpillPrune(wsRoot: string): void {
+    const key = resolve(wsRoot);
+    let state = spillPruneCoordinators.get(key);
+    if (!state) {
+      state = {
+        inFlight: null,
+        timer: null,
+        dirty: false,
+        pendingSpills: 0,
+        lastPruneAtMs: 0,
+      };
+      spillPruneCoordinators.set(key, state);
+    }
+
+    state.dirty = true;
+    state.pendingSpills += 1;
+
+    if (state.inFlight) {
+      return;
+    }
+
+    const now = Date.now();
+    const elapsed =
+      state.lastPruneAtMs > 0 ? now - state.lastPruneAtMs : Number.POSITIVE_INFINITY;
+    const hitBurst = state.pendingSpills >= SPILL_PRUNE_BURST_THRESHOLD;
+
+    if (hitBurst || elapsed >= SPILL_PRUNE_THROTTLE_MS) {
+      startSpillCoordinatorPrune(key, state);
+    } else if (!state.timer) {
+      scheduleSpillCoordinatorTimer(key, state, SPILL_PRUNE_THROTTLE_MS - elapsed);
+    }
+  }
+
+  async function flushSpillCoordinator(key: string): Promise<void> {
+    while (true) {
+      const state = spillPruneCoordinators.get(key);
+      if (!state) return;
+
+      if (state.timer) {
+        clearTimeout(state.timer);
+        state.timer = null;
+      }
+
+      if (state.inFlight) {
+        await state.inFlight;
+        continue;
+      }
+
+      if (state.dirty) {
+        startSpillCoordinatorPrune(key, state);
+        if (state.inFlight) {
+          await state.inFlight;
+        }
+        continue;
+      }
+
+      spillPruneCoordinators.delete(key);
+      return;
+    }
+  }
+
+  async function flushSpillPrune(wsRoot?: string): Promise<void> {
+    if (wsRoot !== undefined) {
+      await flushSpillCoordinator(resolve(wsRoot));
+      return;
+    }
+    while (spillPruneCoordinators.size > 0) {
+      const keys = Array.from(spillPruneCoordinators.keys());
+      await Promise.all(keys.map((key) => flushSpillCoordinator(key)));
     }
   }
 
@@ -202,7 +384,7 @@ export function createGuestShellJobManager(deps: {
           .catch(() => undefined)
           .then(async () => {
             const wsRoot = await deps.resolveWorkspaceRoot();
-            unlinkWorkspaceSubpathNoSymlink(wsRoot, ['out', 'logs', logFileName]);
+            await unlinkWorkspaceSubpathNoSymlinkAsync(wsRoot, ['out', 'logs', logFileName]);
           })
           .catch(() => undefined);
       }
@@ -314,12 +496,18 @@ export function createGuestShellJobManager(deps: {
       let logWriter: BoundedAsyncLogWriter | null = null;
       try {
         const wsRoot = await deps.resolveWorkspaceRoot();
-        const opened = openWorkspaceSubpathForWriteNoSymlink(wsRoot, ['out', 'logs', logFileName]);
-        logWriter = new BoundedAsyncLogWriter(opened.fd);
-        activeLogWriters.set(jobId, logWriter);
-        jobLogFiles.set(jobId, logFileName);
-        logWriter.append(`$ ${command}\n`);
-        logPath = `/workspace/out/logs/${logFileName}`;
+        const opened = await openWorkspaceSubpathForWriteNoSymlinkAsync(wsRoot, [
+          'out',
+          'logs',
+          logFileName,
+        ]);
+        if (opened.handle) {
+          logWriter = new BoundedAsyncLogWriter(opened.handle);
+          activeLogWriters.set(jobId, logWriter);
+          jobLogFiles.set(jobId, logFileName);
+          logWriter.append(`$ ${command}\n`);
+          logPath = `/workspace/out/logs/${logFileName}`;
+        }
       } catch {
         // Optional log file (also safely refuses planted symlinks at out/ or out/logs/)
         logWriter = null;
@@ -448,9 +636,9 @@ export function createGuestShellJobManager(deps: {
         const wsRoot = await deps.resolveWorkspaceRoot();
         spillSeq += 1;
         const fname = `shell-${Date.now()}-${runtimeToken}-${String(spillSeq).padStart(6, '0')}.log`;
-        writeWorkspaceSubpathNoSymlink(wsRoot, ['out', 'logs', fname], out.stdout);
+        await writeWorkspaceSubpathNoSymlinkAsync(wsRoot, ['out', 'logs', fname], out.stdout);
         logPath = `/workspace/out/logs/${fname}`;
-        pruneSpillLogs(wsRoot);
+        scheduleSpillPrune(wsRoot);
       } catch {
         // Best effort (also safely refuses planted symlinks)
       }
@@ -469,6 +657,13 @@ export function createGuestShellJobManager(deps: {
   }
 
   function close(): void {
+    for (const state of spillPruneCoordinators.values()) {
+      if (state.timer) {
+        clearTimeout(state.timer);
+        state.timer = null;
+      }
+    }
+    spillPruneCoordinators.clear();
     for (const jobId of Array.from(activeLogWriters.keys())) {
       void closeJobLogWriter(jobId);
     }
@@ -487,6 +682,7 @@ export function createGuestShellJobManager(deps: {
 
   return {
     executeShellTool,
+    flushSpillPrune,
     close,
   };
 }

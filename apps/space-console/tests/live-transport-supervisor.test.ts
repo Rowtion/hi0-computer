@@ -342,7 +342,7 @@ test('GeminiLiveWebRtcClient reproduces [repro:webrtc-post-open-dc-close] and tr
   assert.equal(fallbacks.length, 1);
   assert.equal(fallbacks[0], 'datachannel_closed_after_open');
   assert.equal(runtimeErrors.length, 0);
-  assert.equal(client.sendEvent({ event_type: 'function_result', call_id: 'c1' }), false);
+  assert.equal(client.sendEvent({ event_type: 'function_result', call_id: 'c1' }).status, 'channel_closed');
   client.close();
 
   // Post-open DataChannel error also triggers onFallbackNeeded
@@ -533,15 +533,107 @@ test('GeminiLiveWebRtcClient generation guards prevent stale handleAnswer and be
   env2.mockSink.dispose();
 });
 
-test('dispatchWebRtcDataChannelSend detects false sendEvent return after DC drop and triggers fallback or explicit failure', () => {
+test('GeminiLiveWebRtcClient.sendEvent classifies sent, deferred_renegotiating, rejected_oversized, channel_closed, and send_error and reports negotiated maxMessageSize', async () => {
+  const { pcs, factory, mockStream, mockSink } = createMockWebRtcEnv();
+  const signalingOut: Array<Record<string, unknown>> = [];
+  const fallbacks: string[] = [];
+
+  const client = new GeminiLiveWebRtcClient({
+    mediaStream: mockStream,
+    audioSink: mockSink,
+    sendSignaling: (msg) => {
+      signalingOut.push(msg);
+      return true;
+    },
+    onFallbackNeeded: (reason) => fallbacks.push(reason),
+    peerConnectionFactory: factory,
+    connectTimeoutMs: 2_000,
+  });
+
+  // Before DataChannel opens (outside renegotiation) -> channel_closed
+  assert.equal(
+    client.sendEvent({ event_type: 'function_result', call_id: 'c_pre' }).status,
+    'channel_closed',
+  );
+
+  await client.start();
+  await client.handleAnswer({ interactionId: 'int_typed_1', answerSdp: 'v=0\r\n' });
+  pcs[0]?.dc?.simulateOpen();
+
+  // webrtc.connected includes negotiated pc.sctp.maxMessageSize
+  const connectedMsg = signalingOut.find((m) => m.type === 'webrtc.connected');
+  assert.equal(connectedMsg?.maxMessageSize, 65_536);
+  assert.equal(client.isRenegotiating, false);
+
+  // Healthy send -> sent
+  const sentRes = client.sendEvent({
+    event_type: 'function_result',
+    call_id: 'c_ok',
+    result: '{"ok":true}',
+  });
+  assert.equal(sentRes.status, 'sent');
+  assert.equal(sentRes.maxBytes, 65_536);
+
+  // Oversized payload -> rejected_oversized without triggering fallback
+  const oversizedRes = client.sendEvent({
+    event_type: 'function_result',
+    call_id: 'c_big',
+    result: 'X'.repeat(70_117),
+  });
+  assert.equal(oversizedRes.status, 'rejected_oversized');
+  assert.ok((oversizedRes.byteLength ?? 0) > 65_536);
+  assert.equal(oversizedRes.maxBytes, 65_536);
+  assert.equal(fallbacks.length, 0);
+
+  // Real dc.send() exception -> send_error
+  const origSend = pcs[0]!.dc!.send.bind(pcs[0]!.dc!);
+  pcs[0]!.dc!.send = () => {
+    throw new Error('SCTP write failure');
+  };
+  const errRes = client.sendEvent({ event_type: 'input', content: [{ type: 'text', text: 'hi' }] });
+  assert.equal(errRes.status, 'send_error');
+  assert.match(errRes.error ?? '', /SCTP write failure/);
+  pcs[0]!.dc!.send = origSend;
+
+  // During renegotiation -> deferred_renegotiating until replacement DC opens
+  await client.renegotiate({ interactionId: 'int_typed_1' });
+  assert.equal(client.isRenegotiating, true);
+  assert.equal(
+    client.sendEvent({ event_type: 'function_result', call_id: 'c_reneg' }).status,
+    'deferred_renegotiating',
+  );
+  assert.equal(fallbacks.length, 0);
+
+  // Once replacement DC opens -> isRenegotiating clears and sends succeed again
+  await client.handleAnswer({ interactionId: 'int_typed_1', answerSdp: 'v=0\r\n' });
+  pcs[1]?.dc?.simulateOpen();
+  assert.equal(client.isRenegotiating, false);
+  assert.equal(
+    client.sendEvent({ event_type: 'function_result', call_id: 'c_after' }).status,
+    'sent',
+  );
+  assert.equal(fallbacks.length, 0);
+
+  client.close();
+  assert.equal(client.isRenegotiating, false);
+  assert.equal(
+    client.sendEvent({ event_type: 'function_result', call_id: 'c_closed' }).status,
+    'channel_closed',
+  );
+  mockSink.dispose();
+});
+
+test('dispatchWebRtcDataChannelSend handles typed outcomes and triggers fallback/failure only on channel_closed or send_error', () => {
   const supervisor = new LiveTransportSupervisor({ epoch: 10 });
   const fallbackReasons: string[] = [];
   const failures: Array<{ code: string; message: string }> = [];
+  const deferredCount: number[] = [];
+  const oversizedCount: number[] = [];
 
   // 1. Healthy DC write returns 'sent'
   assert.equal(
     dispatchWebRtcDataChannelSend({
-      sendEvent: () => true,
+      sendEvent: () => ({ status: 'sent', byteLength: 42, maxBytes: 65_536 }),
       payload: { event_type: 'function_result', call_id: 'c_ok' },
       onFallback: (reason) => {
         fallbackReasons.push(reason);
@@ -554,10 +646,46 @@ test('dispatchWebRtcDataChannelSend detects false sendEvent return after DC drop
   assert.equal(fallbackReasons.length, 0);
   assert.equal(failures.length, 0);
 
-  // 2. Closed DC write (sendEvent === false) triggers WebSocket fallback
+  // 2. Deferred during renegotiation must NOT trigger fallback or terminal failure
   assert.equal(
     dispatchWebRtcDataChannelSend({
-      sendEvent: () => false,
+      sendEvent: () => ({ status: 'deferred_renegotiating' }),
+      payload: { event_type: 'function_result', call_id: 'c_reneg' },
+      onDeferred: () => deferredCount.push(1),
+      onFallback: (reason) => {
+        fallbackReasons.push(reason);
+        return supervisor.beginFallbackToWebSocket(reason);
+      },
+      onFailure: (code, message) => failures.push({ code, message }),
+    }),
+    'deferred',
+  );
+  assert.equal(deferredCount.length, 1);
+  assert.equal(fallbackReasons.length, 0);
+  assert.equal(failures.length, 0);
+
+  // 3. Oversized payload rejection must NOT trigger fallback or terminal failure
+  assert.equal(
+    dispatchWebRtcDataChannelSend({
+      sendEvent: () => ({ status: 'rejected_oversized', byteLength: 70_117, maxBytes: 65_536 }),
+      payload: { event_type: 'function_result', call_id: 'c_big' },
+      onOversized: () => oversizedCount.push(1),
+      onFallback: (reason) => {
+        fallbackReasons.push(reason);
+        return supervisor.beginFallbackToWebSocket(reason);
+      },
+      onFailure: (code, message) => failures.push({ code, message }),
+    }),
+    'rejected_oversized',
+  );
+  assert.equal(oversizedCount.length, 1);
+  assert.equal(fallbackReasons.length, 0);
+  assert.equal(failures.length, 0);
+
+  // 4. Unexpected closed DC write (channel_closed) triggers WebSocket fallback once
+  assert.equal(
+    dispatchWebRtcDataChannelSend({
+      sendEvent: () => ({ status: 'channel_closed' }),
       payload: { event_type: 'function_result', call_id: 'c_drop' },
       onFallback: (reason) => {
         if (!supervisor.beginFallbackToWebSocket(reason)) return false;
@@ -571,10 +699,10 @@ test('dispatchWebRtcDataChannelSend detects false sendEvent return after DC drop
   assert.deepEqual(fallbackReasons, ['webrtc_dc_send_failed']);
   assert.equal(failures.length, 0);
 
-  // 3. Subsequent failed write after fallback already ran reports explicit failure
+  // 5. Subsequent send_error after fallback already ran reports explicit terminal failure
   assert.equal(
     dispatchWebRtcDataChannelSend({
-      sendEvent: () => false,
+      sendEvent: () => ({ status: 'send_error', error: 'broken_pipe' }),
       payload: { event_type: 'function_result', call_id: 'c_drop_2' },
       onFallback: (reason) => {
         if (!supervisor.beginFallbackToWebSocket(reason)) return false;

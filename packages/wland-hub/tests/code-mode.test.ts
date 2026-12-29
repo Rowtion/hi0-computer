@@ -7,7 +7,11 @@ import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
 import { MAX_TOOL_RESULT_BYTES, type FxToolResult } from '@hi0/managed-agent';
 import { InputArbiter } from '../src/arbiter.js';
-import { CodeModeDispatcher } from '../src/code-mode-bridge.js';
+import {
+  CODE_MODE_ALLOWED_RPC_TOOLS,
+  CodeModeDispatcher,
+  isAllowedCodeModeRpcMethod,
+} from '../src/code-mode-bridge.js';
 import { searchCodeModeRecipes } from '../src/code-mode-recipes.js';
 import { HI0_PYTHON_SDK_SOURCE } from '../src/code-mode-sdk.js';
 import { DeclaredOutputsStore } from '../src/declared-outputs.js';
@@ -3691,6 +3695,486 @@ test('CodeModeDispatcher tears down stalled startup on bootTimeoutMs and recover
     assert.equal(recoveringDispatcher.stats().alive, true);
   } finally {
     recoveringDispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('CODE_MODE_ALLOWED_RPC_TOOLS allows __hi0_ui_batch__ and both Python and JS hi0.ui.batch() dispatch 1 RPC with step normalization and maxRpcCalls accounting', async () => {
+  assert.equal(CODE_MODE_ALLOWED_RPC_TOOLS.has('__hi0_ui_batch__'), true);
+  assert.equal(isAllowedCodeModeRpcMethod('__hi0_ui_batch__'), true);
+
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-batch-rpc-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec);
+  try {
+    // 1. Python hi0.ui.batch() reaches onRpcCall in 1 RPC call instead of ACTION_BLOCKED
+    const pyRpcLog: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const pyRes = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      maxRpcCalls: 1,
+      code: `
+res = hi0.ui.batch([
+    {"id": "s1", "action": "click", "ref": "@e1", "assertUrlContains": "example.com", "settleMs": 10},
+    {"action": "type", "params": {"text": "hello"}, "extra": "kept", "settle_ms": 5},
+], stop_on_error=False)
+hi0.result(res)
+`,
+      onRpcCall: async (req) => {
+        pyRpcLog.push({ method: req.method, params: req.params });
+        return {
+          id: req.id,
+          ok: true,
+          data: { ok: true, aborted: false, completedSteps: 2, totalSteps: 2, totalElapsedMs: 1, elapsed_ms: 0, steps: [] },
+        };
+      },
+    });
+    assert.equal(pyRes.ok, true, `Expected Python batch ok, got stderr: ${pyRes.stderrTail}`);
+    assert.equal(pyRes.rpcCount, 1);
+    assert.equal(pyRpcLog.length, 1);
+    assert.equal(pyRpcLog[0]!.method, '__hi0_ui_batch__');
+    assert.equal(pyRpcLog[0]!.params.stopOnError, false);
+    const pySteps = pyRpcLog[0]!.params.steps as Array<Record<string, unknown>>;
+    assert.equal(pySteps.length, 2);
+    assert.deepEqual(pySteps[0], {
+      action: 'click',
+      id: 's1',
+      assertUrlContains: 'example.com',
+      settleMs: 10,
+      params: { ref: '@e1' },
+    });
+    assert.deepEqual(pySteps[1], {
+      action: 'type',
+      settle_ms: 5,
+      params: { text: 'hello', extra: 'kept' },
+    });
+
+    // 2. JavaScript hi0.ui.batch() normalizes steps (including flat assertions, settleMs, extra keys, stop_on_error, non-array edge cases) and dispatches 1 RPC
+    const jsRpcLog: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const jsRes = await dispatcher.execute({
+      language: 'javascript',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      maxRpcCalls: 3,
+      code: `
+const r1 = await hi0.ui.batch([
+  {
+    id: 'step-a',
+    action: 'click',
+    ref: '@btn1',
+    params: { ref: '@explicit', app: 'chromium' },
+    assertBefore: { urlIncludes: 'docs.example' },
+    assert_title_contains: 'Docs',
+    requireNoActiveDialog: true,
+    settleMs: 25,
+    extraFlat: 'folded',
+  },
+  {
+    action: 'type',
+    text: 'hello world',
+    assert_ref: '@input1',
+    settle_ms: 15,
+  },
+  null,
+  'ignored-primitive',
+], { stop_on_error: false });
+const rEmpty = await hi0.ui.batch('not-an-array', { stopOnError: false });
+const rNull = await hi0.ui.batch(null);
+return { r1, rEmpty, rNull };
+`,
+      onRpcCall: async (req) => {
+        jsRpcLog.push({ method: req.method, params: req.params });
+        const steps = Array.isArray(req.params.steps) ? req.params.steps : [];
+        return {
+          id: req.id,
+          ok: true,
+          data: {
+            ok: true,
+            aborted: false,
+            completedSteps: steps.length,
+            totalSteps: steps.length,
+            totalElapsedMs: 1,
+            elapsed_ms: 0,
+            steps: [],
+          },
+        };
+      },
+    });
+    assert.equal(jsRes.ok, true, `Expected JS batch ok, got stderr: ${jsRes.stderrTail}`);
+    assert.equal(jsRes.rpcCount, 3);
+    assert.deepEqual(
+      jsRpcLog.map((r) => r.method),
+      ['__hi0_ui_batch__', '__hi0_ui_batch__', '__hi0_ui_batch__'],
+    );
+    assert.equal(jsRpcLog[0]!.params.stopOnError, false);
+    const jsSteps = jsRpcLog[0]!.params.steps as Array<Record<string, unknown>>;
+    assert.equal(jsSteps.length, 2);
+    assert.deepEqual(jsSteps[0], {
+      action: 'click',
+      id: 'step-a',
+      assertBefore: { urlIncludes: 'docs.example' },
+      assert_title_contains: 'Docs',
+      requireNoActiveDialog: true,
+      settleMs: 25,
+      params: { ref: '@explicit', app: 'chromium', extraFlat: 'folded' },
+    });
+    assert.deepEqual(jsSteps[1], {
+      action: 'type',
+      assert_ref: '@input1',
+      settle_ms: 15,
+      params: { text: 'hello world' },
+    });
+    assert.deepEqual(jsRpcLog[1]!.params, { steps: [], stopOnError: false });
+    assert.deepEqual(jsRpcLog[2]!.params, { steps: [], stopOnError: true });
+
+    // 3. maxRpcCalls enforcement still applies to __hi0_ui_batch__ (1 slot per batch call)
+    const quotaRes = await dispatcher.execute({
+      language: 'javascript',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      maxRpcCalls: 1,
+      code: `
+await hi0.ui.batch([{ action: 'click', ref: '@e1' }]);
+await hi0.ui.batch([{ action: 'click', ref: '@e2' }]);
+`,
+      onRpcCall: async (req) => ({
+        id: req.id,
+        ok: true,
+        data: { ok: true, aborted: false, completedSteps: 1, totalSteps: 1, totalElapsedMs: 0, elapsed_ms: 0, steps: [] },
+      }),
+    });
+    assert.equal(quotaRes.ok, false);
+    assert.match(quotaRes.stderrTail, /Exceeded maximum 1/);
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('Hub __hi0_ui_batch__ executes up to 20 steps in 1 RPC for Python and JS, enforces assertBefore/stopOnError/HUMAN_IN_CONTROL, and reduces round-trips', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-batch-hub-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec);
+  try {
+    const executedTools: Array<{ tool: string; params: Record<string, unknown> }> = [];
+    let observeState: Record<string, unknown> = {
+      url: 'https://app.example.test/dashboard',
+      title: 'Dashboard',
+      nodes: [{ ref: '@btn1' }, { ref: '@btn2' }],
+      modalBlocking: false,
+    };
+    let failOnCallIndex: number | null = null;
+    let lockArbiterOnCallIndex: number | null = null;
+    let actionCallCount = 0;
+
+    const arbiter = new InputArbiter({ initialState: 'AGENT_CONTROL' });
+    const fakeMcpRuntime = {
+      executeTool: async (tool: string, params: Record<string, unknown>) => {
+        const blocked = arbiter.guardMcpTool(tool as 'ui_act');
+        if (blocked) {
+          return blocked;
+        }
+        if (tool === 'ui_observe') {
+          return {
+            ok: true as const,
+            epoch: 0,
+            controlState: 'AGENT_CONTROL' as const,
+            data: observeState,
+          };
+        }
+        if (tool === 'ui_act' || tool === 'ui_pointer' || tool === 'ui_type') {
+          actionCallCount += 1;
+          executedTools.push({ tool, params });
+          if (lockArbiterOnCallIndex === actionCallCount) {
+            arbiter.takeover('human', { locked: true });
+          }
+          if (failOnCallIndex === actionCallCount) {
+            return {
+              ok: false as const,
+              epoch: 0,
+              controlState: 'AGENT_CONTROL' as const,
+              error: { code: 'EXEC_FAILED' as const, message: `simulated_failure_at_${actionCallCount}` },
+            };
+          }
+          return {
+            ok: true as const,
+            epoch: 0,
+            controlState: 'AGENT_CONTROL' as const,
+            data: { executed: true, stepNum: actionCallCount },
+          };
+        }
+        return {
+          ok: true as const,
+          epoch: 0,
+          controlState: 'AGENT_CONTROL' as const,
+          data: {},
+        };
+      },
+    };
+
+    const osUsers = new OsUserManager();
+    const { runMcpTool } = createMcpActionRunner({
+      autoYieldOnAgentTask: false,
+      workspaceDir: tmp,
+      arbiter,
+      osUsers,
+      shellRuns: new ShellRunRegistry(),
+      declaredOutputs: new DeclaredOutputsStore({ getSpaceDir: () => tmp }),
+      outputOwners: new Map(),
+      activityLog: [],
+      activeCodeModeAborts: new Set(),
+      getMcpRuntime: () =>
+        fakeMcpRuntime as unknown as ReturnType<typeof import('../src/mcp-runtime.js').createMcpRuntime>,
+      getShadow: () => undefined,
+      getSessionTracker: () => null,
+      getCurrentSpaceState: () => ({ initialized: true, spaceDir: tmp, defaultSpaceDir: tmp, linkedFolders: [] }),
+      getEffectiveSpaceRoots: () => [],
+      getNetworkEgressPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+      getOrCreateCodeModeDispatcher: () => dispatcher,
+      recordMcpClient: () => 'test-client',
+      listOutputsWithOwners: async () => [],
+      findLinkedFolderForHostPath: () => ({ approved: false }),
+      requestHostFolderLinkFromMcp: async () => ({ approved: false, reason: 'denied' }),
+      isFolderApprovalTakeoverActive: () => false,
+      setFolderApprovalTakeoverActive: () => {},
+      hasPendingFolderLinkRequests: () => false,
+      cancelAllPendingFolderLinkRequests: () => {},
+      getLastHumanClientId: () => 'human',
+      setLastHumanClientId: () => {},
+      clearExternalAgentIdleTimer: () => {},
+      incrementActiveExternalAgentTools: () => {},
+      decrementActiveExternalAgentTools: () => 0,
+      scheduleExternalAgentIdleYield: () => {},
+      nextSeq: () => 1,
+      makeStateEvent: () => ({
+        type: 'session.state',
+        seq: 1,
+        state: 'AGENT_CONTROL',
+        epoch: 0,
+        controllerClientId: null,
+        locked: false,
+      }),
+      broadcastControlEvent: () => {},
+      broadcastActivityEvent: () => {},
+    });
+
+    // 1. 20-step batch in JavaScript executes all 20 steps (not truncated at 12) in 1 RPC call
+    executedTools.length = 0;
+    actionCallCount = 0;
+    const js20Start = performance.now();
+    const js20Res = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'javascript',
+        code: `
+const steps = Array.from({ length: 20 }, (_, i) => ({
+  id: 'js_' + (i + 1),
+  action: i % 3 === 1 ? 'type' : 'click',
+  ...(i % 3 === 1 ? { text: 'v' + i } : { ref: '@btn1' }),
+}));
+return await hi0.ui.batch(steps);
+`,
+      },
+      { client: 'test', userId: 'admin', trustedInternalAdmin: true, sessionId: 'sess-batch-js20' },
+    );
+    const js20ElapsedMs = performance.now() - js20Start;
+    assert.equal(js20Res.ok, true, JSON.stringify(js20Res));
+    const js20Data = js20Res.data as {
+      rpcCount: number;
+      result: { ok: boolean; aborted: boolean; completedSteps: number; totalSteps: number; steps: unknown[] };
+    };
+    assert.equal(js20Data.rpcCount, 1, 'JS 20-step batch must consume only 1 RPC round-trip');
+    assert.equal(js20Data.result.ok, true);
+    assert.equal(js20Data.result.aborted, false);
+    assert.equal(js20Data.result.completedSteps, 20);
+    assert.equal(js20Data.result.totalSteps, 20);
+    assert.equal(js20Data.result.steps.length, 20);
+    assert.equal(executedTools.length, 20);
+
+    // 2. Compare against 20 serial JS hi0.ui.act() RPC calls on the same step count
+    executedTools.length = 0;
+    actionCallCount = 0;
+    const jsSerialStart = performance.now();
+    const jsSerialRes = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'javascript',
+        code: `
+for (let i = 0; i < 20; i += 1) {
+  if (i % 3 === 1) {
+    await hi0.ui.type('v' + i);
+  } else {
+    await hi0.ui.click('@btn1');
+  }
+}
+return { completed: 20 };
+`,
+      },
+      { client: 'test', userId: 'admin', trustedInternalAdmin: true, sessionId: 'sess-batch-serial20' },
+    );
+    const jsSerialElapsedMs = performance.now() - jsSerialStart;
+    assert.equal(jsSerialRes.ok, true, JSON.stringify(jsSerialRes));
+    const jsSerialData = jsSerialRes.data as { rpcCount: number };
+    assert.equal(jsSerialData.rpcCount, 20, 'Serial JS loop uses 20 RPC round-trips');
+    assert.ok(js20Data.rpcCount < jsSerialData.rpcCount);
+    assert.ok(Number.isFinite(js20ElapsedMs) && Number.isFinite(jsSerialElapsedMs));
+
+    // 3. 20-step batch in Python executes all 20 steps in 1 RPC call
+    executedTools.length = 0;
+    actionCallCount = 0;
+    const py20Res = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'python',
+        code: `
+steps = [{"id": f"py_{i+1}", "action": "click", "ref": "@btn1"} for i in range(20)]
+hi0.result(hi0.ui.batch(steps))
+`,
+      },
+      { client: 'test', userId: 'admin', trustedInternalAdmin: true, sessionId: 'sess-batch-py20' },
+    );
+    assert.equal(py20Res.ok, true, JSON.stringify(py20Res));
+    const py20Data = py20Res.data as {
+      rpcCount: number;
+      result: { ok: boolean; completedSteps: number; totalSteps: number };
+    };
+    assert.equal(py20Data.rpcCount, 1);
+    assert.equal(py20Data.result.ok, true);
+    assert.equal(py20Data.result.completedSteps, 20);
+    assert.equal(py20Data.result.totalSteps, 20);
+    assert.equal(executedTools.length, 20);
+
+    // 4. assertBefore fail-fast abort stops before executing the failing step
+    executedTools.length = 0;
+    actionCallCount = 0;
+    const assertAbortRes = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'javascript',
+        code: `
+return await hi0.ui.batch([
+  { id: 'ok1', action: 'click', ref: '@btn1', assertBefore: { urlIncludes: 'dashboard', requireRefPresent: '@btn1' } },
+  { id: 'bad2', action: 'click', ref: '@missing', assert_ref: '@missing' },
+  { id: 'never3', action: 'click', ref: '@btn2' },
+]);
+`,
+      },
+      { client: 'test', userId: 'admin', trustedInternalAdmin: true, sessionId: 'sess-batch-assert' },
+    );
+    assert.equal(assertAbortRes.ok, true, JSON.stringify(assertAbortRes));
+    const assertAbortData = assertAbortRes.data as {
+      rpcCount: number;
+      result: { ok: boolean; aborted: boolean; abortedAtIndex?: number; abortReason?: string; completedSteps: number };
+    };
+    assert.equal(assertAbortData.rpcCount, 1);
+    assert.equal(assertAbortData.result.ok, false);
+    assert.equal(assertAbortData.result.aborted, true);
+    assert.equal(assertAbortData.result.abortedAtIndex, 1);
+    assert.match(assertAbortData.result.abortReason ?? '', /missing_ref:@missing/);
+    assert.equal(assertAbortData.result.completedSteps, 1);
+    assert.equal(executedTools.length, 1);
+
+    // 5. stopOnError: true aborts on step error, while stopOnError: false continues
+    executedTools.length = 0;
+    actionCallCount = 0;
+    failOnCallIndex = 2;
+    const stopTrueRes = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'javascript',
+        code: `
+return await hi0.ui.batch([
+  { action: 'click', ref: '@btn1' },
+  { action: 'click', ref: '@btn2' },
+  { action: 'click', ref: '@btn1' },
+], { stopOnError: true });
+`,
+      },
+      { client: 'test', userId: 'admin', trustedInternalAdmin: true, sessionId: 'sess-batch-stop-true' },
+    );
+    assert.equal(stopTrueRes.ok, true, JSON.stringify(stopTrueRes));
+    const stopTrueData = stopTrueRes.data as {
+      result: { ok: boolean; aborted: boolean; abortedAtIndex?: number; completedSteps: number; steps: unknown[] };
+    };
+    assert.equal(stopTrueData.result.ok, false);
+    assert.equal(stopTrueData.result.aborted, true);
+    assert.equal(stopTrueData.result.abortedAtIndex, 1);
+    assert.equal(stopTrueData.result.completedSteps, 1);
+    assert.equal(stopTrueData.result.steps.length, 2);
+
+    executedTools.length = 0;
+    actionCallCount = 0;
+    failOnCallIndex = 2;
+    const stopFalseRes = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'javascript',
+        code: `
+return await hi0.ui.batch([
+  { action: 'click', ref: '@btn1' },
+  { action: 'click', ref: '@btn2' },
+  { action: 'click', ref: '@btn1' },
+], { stop_on_error: false });
+`,
+      },
+      { client: 'test', userId: 'admin', trustedInternalAdmin: true, sessionId: 'sess-batch-stop-false' },
+    );
+    failOnCallIndex = null;
+    assert.equal(stopFalseRes.ok, true, JSON.stringify(stopFalseRes));
+    const stopFalseData = stopFalseRes.data as {
+      result: { ok: boolean; aborted: boolean; completedSteps: number; steps: unknown[] };
+    };
+    assert.equal(stopFalseData.result.ok, false);
+    assert.equal(stopFalseData.result.aborted, false);
+    assert.equal(stopFalseData.result.completedSteps, 2);
+    assert.equal(stopFalseData.result.steps.length, 3);
+
+    // 6. Mid-batch HUMAN_IN_CONTROL lock aborts cleanly on the next step
+    executedTools.length = 0;
+    actionCallCount = 0;
+    lockArbiterOnCallIndex = 1;
+    const midLockRes = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'javascript',
+        code: `
+return await hi0.ui.batch([
+  { action: 'click', ref: '@btn1' },
+  { action: 'click', ref: '@btn2' },
+  { action: 'click', ref: '@btn1' },
+]);
+`,
+      },
+      { client: 'test', userId: 'admin', trustedInternalAdmin: true, sessionId: 'sess-batch-mid-lock' },
+    );
+    lockArbiterOnCallIndex = null;
+    assert.equal(midLockRes.ok, true, JSON.stringify(midLockRes));
+    const midLockData = midLockRes.data as {
+      result: { ok: boolean; aborted: boolean; abortedAtIndex?: number; completedSteps: number };
+    };
+    assert.equal(midLockData.result.ok, false);
+    assert.equal(midLockData.result.aborted, true);
+    assert.equal(midLockData.result.abortedAtIndex, 1);
+    assert.equal(midLockData.result.completedSteps, 1);
+    assert.equal(executedTools.length, 1);
+
+    // 7. Pre-batch HUMAN_IN_CONTROL lock blocks immediately at the hub guard before running any steps
+    executedTools.length = 0;
+    actionCallCount = 0;
+    const preLockRes = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'python',
+        code: `
+hi0.result(hi0.ui.batch([{"action": "click", "ref": "@btn1"}]))
+`,
+      },
+      { client: 'test', userId: 'admin', trustedInternalAdmin: true, sessionId: 'sess-batch-pre-lock' },
+    );
+    assert.equal(preLockRes.ok, false);
+    assert.equal(preLockRes.error?.code, 'HUMAN_IN_CONTROL');
+    assert.equal(executedTools.length, 0);
+  } finally {
+    dispatcher.close();
     rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

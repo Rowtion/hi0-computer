@@ -12,7 +12,6 @@ import {
   formatAppTitle,
   isDesktopGuiApp,
   matchesLauncherTab,
-  resolveUnifiedAppCategory,
   resolveWindowAppBadge,
   type GuestAppInfo,
 } from '../src/app-catalog';
@@ -167,12 +166,10 @@ test('computeDockApps includes pinned builtins plus running GUI apps only and ne
 test('matchesLauncherTab and filterLauncherApps display ONLY installed desktop GUI apps in default view and search', () => {
   const uninstalledGimp = SAMPLE_APPS.find((a) => a.id === 'gimp')!;
   const installedInkscape = SAMPLE_APPS.find((a) => a.id === 'inkscape')!;
-  assert.equal(matchesLauncherTab(uninstalledGimp, 'all'), false);
-  assert.equal(matchesLauncherTab(uninstalledGimp, 'installed'), false);
-  assert.equal(matchesLauncherTab(installedInkscape, 'all'), true);
-  assert.equal(matchesLauncherTab(installedInkscape, 'installed'), true);
+  assert.equal(matchesLauncherTab(uninstalledGimp), false);
+  assert.equal(matchesLauncherTab(installedInkscape), true);
 
-  const all = filterLauncherApps(SAMPLE_APPS, 'all', '');
+  const all = filterLauncherApps(SAMPLE_APPS, '');
   assert.deepEqual(
     all.map((a) => a.id),
     ['inkscape', 'chromium', 'foot', 'blender'],
@@ -181,24 +178,22 @@ test('matchesLauncherTab and filterLauncherApps display ONLY installed desktop G
   assert.equal(all.some((a) => a.kind === 'cli'), false);
   assert.equal(all.some((a) => a.id === 'footclient'), false);
 
-  const installed = filterLauncherApps(SAMPLE_APPS, 'installed', '');
   assert.deepEqual(
-    installed.map((a) => a.id),
+    filterLauncherApps(SAMPLE_APPS).map((a) => a.id),
     ['inkscape', 'chromium', 'foot', 'blender'],
   );
 
   // Searching for an uninstalled app MUST NOT surface phantom uninstalled catalog entries
-  assert.deepEqual(filterLauncherApps(SAMPLE_APPS, 'all', 'gimp'), []);
-  assert.deepEqual(filterLauncherApps(SAMPLE_APPS, 'installed', 'gimp'), []);
+  assert.deepEqual(filterLauncherApps(SAMPLE_APPS, 'gimp'), []);
 
   // Searching for an installed dynamic .desktop app returns it cleanly
   assert.deepEqual(
-    filterLauncherApps(SAMPLE_APPS, 'all', 'blend').map((a) => a.id),
+    filterLauncherApps(SAMPLE_APPS, 'blend').map((a) => a.id),
     ['blender'],
   );
 
   // CLI tools never appear even when searched explicitly
-  assert.deepEqual(filterLauncherApps(SAMPLE_APPS, 'all', 'ffmpeg'), []);
+  assert.deepEqual(filterLauncherApps(SAMPLE_APPS, 'ffmpeg'), []);
 });
 
 test('findMatchingWindows prioritizes Host GPU Browser (__hi0_browser__) and matches reverse-DNS appIds without cross-matching', () => {
@@ -308,20 +303,6 @@ test('resolveWindowAppBadge resolves builtins, dynamic .desktop apps, LibreOffic
   });
 });
 
-test('resolveUnifiedAppCategory unifies builtins, dynamic .desktop categories, and uncategorized apps into 5+1 categories', () => {
-  assert.equal(resolveUnifiedAppCategory({ id: 'gimp', category: 'graphics' }), 'create');
-  assert.equal(resolveUnifiedAppCategory({ id: 'blender', category: 'media' }), 'create');
-  assert.equal(resolveUnifiedAppCategory({ id: 'obsidian', category: 'productivity' }), 'work');
-  assert.equal(resolveUnifiedAppCategory({ id: 'foot', category: 'terminal' }), 'dev');
-  assert.equal(resolveUnifiedAppCategory({ id: 'vscode', category: 'development' }), 'dev');
-  assert.equal(resolveUnifiedAppCategory({ id: 'chromium' }), 'utility');
-  assert.equal(resolveUnifiedAppCategory({ id: '__hi0_activity__' }), 'utility');
-  assert.equal(resolveUnifiedAppCategory({ id: '__hi0_settings__' }), 'utility');
-  // Sideloaded or user-registered app without known category gracefully falls back to "other"
-  assert.equal(resolveUnifiedAppCategory({ id: 'my-custom-app' }), 'other');
-  assert.equal(resolveUnifiedAppCategory({ id: 'agent-demo', category: 'desktop' }), 'other');
-});
-
 test('wmAppIds precisely match dynamically installed VS Code and Obsidian windows without false merges', () => {
   const installedApps: GuestAppInfo[] = [
     ...SAMPLE_APPS,
@@ -413,6 +394,9 @@ test('space-console source has zero legacy store, capability-pack, or on-demand 
   assert.match(appSrc, /\/api\/apps\/uninstall/);
 
   assert.doesNotMatch(iconSrc, /__hi0_store__|SystemStoreIcon|StoreVectorIcon/);
-  assert.doesNotMatch(catalogSrc, /__hi0_store__|LAUNCHER_TABS|getLocalizedLauncherTabLabel/);
+  assert.doesNotMatch(
+    catalogSrc,
+    /__hi0_store__|LAUNCHER_TABS|getLocalizedLauncherTabLabel|UnifiedAppCategory|CORE_APP_CATEGORIES|resolveUnifiedAppCategory|\bLauncherTab\b/,
+  );
   assert.doesNotMatch(extAccessSrc, /\binstallApps\b/);
 });

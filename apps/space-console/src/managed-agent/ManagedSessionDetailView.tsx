@@ -774,6 +774,7 @@ export function ManagedSessionDetailView({
 }: ManagedSessionDetailViewProps) {
   const { t, tp, locale } = useI18n();
   const [draft, setDraft] = useState('');
+  const [submitting, setSubmitting] = useState(false);
   const [liveMode, setLiveMode] = useState<'steer' | 'followup'>('steer');
   const [openThoughts, setOpenThoughts] = useState<Record<string, boolean>>({});
   const [submittingQuestion, setSubmittingQuestion] = useState(false);
@@ -991,6 +992,7 @@ export function ManagedSessionDetailView({
   const hasPendingAttachments = pendingImages.length > 0 || pendingFiles.length > 0;
   const canSubmitIdle =
     !sending &&
+    !submitting &&
     !hasUploadingFiles &&
     !hasFailedAttachments &&
     (Boolean(draft.trim()) || hasPendingAttachments);
@@ -1006,20 +1008,28 @@ export function ManagedSessionDetailView({
     }
   };
 
-  const handleSubmit = () => {
+  const handleSubmit = async () => {
     if (!configured && onOpenAgentSettings) {
       onOpenAgentSettings();
       return;
     }
-    if (hasUploadingFiles || hasFailedAttachments) return;
+    if (submitting || hasUploadingFiles || hasFailedAttachments) return;
     if (isRunning) {
       const clean = draft.trim();
       if (!clean) return;
-      setDraft('');
-      if (liveMode === 'steer') {
-        void onSteer(clean, session.id);
-      } else {
-        void onSendPrompt(clean, 'followup', session.id);
+      setSubmitting(true);
+      try {
+        const result =
+          liveMode === 'steer'
+            ? await onSteer(clean, session.id)
+            : await onSendPrompt(clean, 'followup', session.id);
+        if (result !== false && result != null) {
+          setDraft('');
+        }
+      } catch {
+        // Keep draft intact so the user can retry after a failed steer/follow-up
+      } finally {
+        setSubmitting(false);
       }
       return;
     }
@@ -1031,14 +1041,23 @@ export function ManagedSessionDetailView({
       fileFallbackText: t('managed.orb.filePromptFallback'),
     });
     if (!payload) return;
-    setDraft('');
-    clearAttachments();
-    void onSendPrompt(
-      payload.text,
-      'prompt',
-      session.id,
-      payload.images.length > 0 ? payload.images : undefined,
-    );
+    setSubmitting(true);
+    try {
+      const result = await onSendPrompt(
+        payload.text,
+        'prompt',
+        session.id,
+        payload.images.length > 0 ? payload.images : undefined,
+      );
+      if (result !== false && result != null) {
+        setDraft('');
+        clearAttachments();
+      }
+    } catch {
+      // Keep draft and attachments intact so the user can retry after a failed send
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const sessionTotalTokens = sumTurnTokens(session.usage);
@@ -1433,7 +1452,7 @@ export function ManagedSessionDetailView({
           />
         ) : null}
 
-        {session.status === 'error' && lastError ? (
+        {lastError ? (
           <Alert tone="danger" title={lastError} />
         ) : null}
         <div ref={streamEndRef} aria-hidden="true" />
@@ -1492,7 +1511,7 @@ export function ManagedSessionDetailView({
                 onKeyDown={(ev) => {
                   if (ev.key === 'Enter' && !ev.nativeEvent.isComposing) {
                     ev.preventDefault();
-                    handleSubmit();
+                    void handleSubmit();
                   }
                 }}
               />
@@ -1501,12 +1520,14 @@ export function ManagedSessionDetailView({
               <IconButton
                 size="sm"
                 variant="primary"
+                disabled={submitting}
+                aria-busy={submitting || undefined}
                 aria-label={
                   liveMode === 'steer'
                     ? t('managed.sendSteerAria')
                     : t('managed.sendFollowupAria')
                 }
-                onClick={handleSubmit}
+                onClick={() => void handleSubmit()}
               >
                 <CornerDownLeft size={13} aria-hidden="true" />
               </IconButton>

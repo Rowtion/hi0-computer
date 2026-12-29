@@ -1497,10 +1497,15 @@ export function createWorkspacePreviewController(
     boundPort = null;
     grantsByToken.clear();
     tokenByScopeKey.clear();
-    await Promise.all([
-      srv ? new Promise<void>((r) => srv.close(() => r())) : Promise.resolve(),
-      srv6 ? new Promise<void>((r) => srv6.close(() => r())) : Promise.resolve(),
-    ]);
+    const closeServer = (target: Server | null): Promise<void> => {
+      if (!target) return Promise.resolve();
+      return new Promise<void>((r) => {
+        target.close(() => r());
+        target.closeIdleConnections?.();
+        target.closeAllConnections?.();
+      });
+    };
+    await Promise.all([closeServer(srv), closeServer(srv6)]);
   };
 
   return {

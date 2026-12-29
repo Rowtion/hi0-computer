@@ -58,6 +58,13 @@ test('acceptsMarkdown follows RFC 9110 quality precedence for Dual-Surface conte
   assert.equal(acceptsMarkdown(undefined), false);
 });
 
+test('estimateMarkdownTokens matches shared CJK, Japanese Kana, and Korean Hangul token counts', () => {
+  assert.equal(estimateMarkdownTokens('こんにちは世界'), 9);
+  assert.equal(estimateMarkdownTokens('カタカナ'), 5);
+  assert.equal(estimateMarkdownTokens('안녕하세요'), 6);
+  assert.equal(estimateMarkdownTokens('# 日本語ガイド\nこんにちは・カタカナ・안녕하세요'), 27);
+});
+
 test('sanitizeAgentReferenceMarkdown scrubs secrets and local host paths, and HTML embedding neutralizes </script> breakouts', () => {
   const dirty = [
     '# Research Brief',
@@ -290,11 +297,33 @@ test('Dual-Surface Artifacts e2e: explicit agent.md, fallback synthesis, Accept:
       assert.equal(lanNegMd.status, 200);
       assert.match(String(lanNegMd.headers['content-type'] ?? ''), /^text\/markdown/);
       assert.equal(lanNegMd.headers['content-signal'], ARTIFACT_CONTENT_SIGNAL);
+      assert.equal(lanNegMd.headers['access-control-allow-origin'], '*');
+      assert.equal(lanNegMd.headers['vary'], 'Accept');
+      assert.equal(lanNegMd.headers['x-hi0-agent-reference'], 'authored');
+      assert.equal(lanNegMd.headers['cache-control'], 'no-store');
+      assert.equal(lanNegMd.headers['x-content-type-options'], 'nosniff');
+      assert.equal(lanNegMd.headers['referrer-policy'], 'no-referrer');
       assert.match(lanNegMd.body, /Freenet 1\.0 release/);
 
       const lanAgentMd = await httpGetRaw(`${lanBase}/${lanBody.lan.token}/agent.md`);
       assert.equal(lanAgentMd.status, 200);
       assert.equal(lanAgentMd.body, lanNegMd.body);
+      assert.equal(lanAgentMd.headers['content-signal'], ARTIFACT_CONTENT_SIGNAL);
+      assert.equal(lanAgentMd.headers['access-control-allow-origin'], '*');
+      assert.equal(lanAgentMd.headers['vary'], 'Accept');
+      assert.equal(lanAgentMd.headers['x-markdown-tokens'], lanNegMd.headers['x-markdown-tokens']);
+      assert.equal(lanAgentMd.headers['x-hi0-agent-reference'], 'authored');
+
+      const pageKeyMatch = /\/p\/([a-f0-9]+)\//.exec(lanShell.body);
+      assert.ok(pageKeyMatch, 'LAN viewer shell should embed /p/<pageKey>/ iframe URL');
+      const lanPageMd = await httpGetRaw(`${lanBase}/p/${pageKeyMatch[1]}/agent.md`);
+      assert.equal(lanPageMd.status, 200);
+      assert.equal(lanPageMd.body, lanNegMd.body);
+      assert.equal(lanPageMd.headers['content-signal'], ARTIFACT_CONTENT_SIGNAL);
+      assert.equal(lanPageMd.headers['access-control-allow-origin'], '*');
+      assert.equal(lanPageMd.headers['vary'], 'Accept');
+      assert.equal(lanPageMd.headers['x-markdown-tokens'], lanNegMd.headers['x-markdown-tokens']);
+      assert.equal(lanPageMd.headers['x-hi0-agent-reference'], 'authored');
 
       await fetch(`${hub.url}/api/artifacts/${dataA.id}/lan`, {
         method: 'POST',
