@@ -964,6 +964,14 @@ export class ArtifactHttpController {
           sanitizedFiles = Object.create(null) as Record<string, ArtifactFileSpec>;
           const seenLower = new Set<string>();
           for (const [rawKey, rawSpec] of Object.entries(body.files as Record<string, unknown>)) {
+            if (rawKey === '__proto__' || rawKey === 'constructor' || rawKey === 'prototype') {
+              sendJsonResponse(res, 400, {
+                ok: false,
+                code: 'invalid_content',
+                error: `Invalid file key: "${rawKey}".`,
+              });
+              return;
+            }
             const allowIndex = rawKey.trim().toLowerCase() === ARTIFACT_PAGE_FILE;
             const cleanKey = cleanArtifactRelPath(rawKey, allowIndex);
             if (!cleanKey) {
@@ -1011,6 +1019,7 @@ export class ArtifactHttpController {
           html: typeof body.html === 'string' ? body.html : undefined,
           files: sanitizedFiles,
           agent: 'page',
+          allowExternalRefs: false,
           label: 'Saved from page',
         });
         this.notifyVersionPublished(ref.id, pub.version.n);
