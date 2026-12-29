@@ -413,10 +413,29 @@ const rpc = (id, method, params) => new Promise((resolve, reject) => {
   try {
     const init = await rpc(1, 'initialize', { protocolVersion: '2024-11-05' });
     if (init?.result?.serverInfo?.name !== 'hi0-computer') throw new Error('Bad serverInfo: ' + JSON.stringify(init));
+    const expectedTools = [
+      'hi0_search',
+      'hi0_execute',
+      'hi0_screenshot',
+      'human_takeover',
+      'hi0_artifact_publish',
+      'hi0_artifact_read',
+      'hi0_artifact_check',
+      'hi0_artifact_data',
+    ];
     const list = await rpc(2, 'tools/list');
-    const count = list?.result?.tools?.length ?? 0;
-    if (count !== 4) throw new Error('Expected 4 Code Mode MCP tools, got ' + count);
-    console.log('MCP_E2E_OK tools=' + count);
+    const actualTools = (list?.result?.tools ?? []).map((t) => t?.name);
+    const missing = expectedTools.filter((name) => !actualTools.includes(name));
+    const extra = actualTools.filter((name) => !expectedTools.includes(name));
+    if (actualTools.length !== expectedTools.length || missing.length > 0 || extra.length > 0) {
+      throw new Error(
+        'Expected ' + expectedTools.length + ' external MCP tools (' + expectedTools.join(', ') + '), got ' +
+        actualTools.length + ' (' + actualTools.join(', ') + ')' +
+        (missing.length > 0 ? '; missing: ' + missing.join(', ') : '') +
+        (extra.length > 0 ? '; unexpected: ' + extra.join(', ') : ''),
+      );
+    }
+    console.log('MCP_E2E_OK tools=' + actualTools.length);
   } finally {
     rl.close();
     child.kill();
@@ -424,7 +443,7 @@ const rpc = (id, method, params) => new Promise((resolve, reject) => {
 })().catch((err) => { console.error(err); process.exit(1); });
 "@
   $mcpOut = & $BundledNode -e $mcpCheckJs $BundledMcp "http://127.0.0.1:$TestPort"
-  if ($LASTEXITCODE -ne 0 -or ($mcpOut -join "`n") -notmatch 'MCP_E2E_OK tools=4') {
+  if ($LASTEXITCODE -ne 0 -or ($mcpOut -join "`n") -notmatch 'MCP_E2E_OK tools=8') {
     throw "Bundled MCP stdio smoke test failed: $mcpOut"
   }
   Write-Information "  OK: $($mcpOut -join ' ')"
