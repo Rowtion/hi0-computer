@@ -1349,6 +1349,10 @@ export async function deleteManagedSession(
         sidecarBySession: nextSidecar,
         selectedSessionId:
           prev.selectedSessionId === id ? (remaining[0]?.id ?? null) : prev.selectedSessionId,
+        mainSessionId:
+          prev.mainSessionId === id
+            ? (remaining.find((s) => s.sessionKind === 'main')?.id ?? null)
+            : prev.mainSessionId,
         stageSessionId: prev.stageSessionId === id ? null : prev.stageSessionId,
         activeSession: prev.activeSession?.id === id ? (remaining[0] ?? null) : prev.activeSession,
       };

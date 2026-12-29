@@ -296,5 +296,8 @@
   "activity.queue.validationCron": "请输入有效的 5 段 Cron 表达式。",
   "quickLook.copyFailed": "复制失败",
   "activity.historyPanel.connectApps": "连接 AI 应用",
-  "activity.historyPanel.expandSidebar": "展开侧栏"
+  "activity.historyPanel.expandSidebar": "展开侧栏",
+  "activity.managed.deleteConfirmTitle": "删除历史任务？",
+  "activity.managed.deleteConfirmDesc": "将永久删除「{{title}}」及其全部对话与执行记录，此操作无法撤销。",
+  "activity.queue.form.runAtRequiredLabel": "执行时间"
 }

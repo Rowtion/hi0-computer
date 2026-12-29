@@ -951,6 +951,7 @@
 }
 
 .hi0-mission-band {
+  position: relative;
   width: 100%;
   padding:
     calc(20px + var(--hi0-shell-safe-top, 0px))
@@ -963,13 +964,35 @@
   box-shadow: var(--hi0-os-surface-shadow);
 }
 
+.hi0-mission-band__close {
+  position: absolute;
+  top: calc(14px + var(--hi0-shell-safe-top, 0px));
+  right: calc(16px + var(--hi0-shell-safe-right, 0px));
+  z-index: 3;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--hi0-os-surface-inner);
+  border: 1px solid var(--hi0-os-surface-hairline);
+  color: var(--md-sys-color-on-surface-variant);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.hi0-mission-band__close:hover {
+  background: var(--hi0-os-surface-inner-hover);
+  color: var(--md-sys-color-on-surface);
+}
+
 .hi0-mission-band__track {
   display: flex;
   align-items: flex-start;
   justify-content: safe center;
   gap: 18px;
   overflow-x: auto;
-  padding: 6px 4px 4px;
+  padding: 6px 40px 4px;
   scrollbar-width: none;
 }
 

@@ -651,10 +651,12 @@ export function App() {
   }, [theme, themePreference, vmRunning, waylandReady, mcpEmbedMode]);
 
   // Unified desktop window z-index allocator shared by Wayland windows, Chromium, and First-Party Native Apps.
-  // Normal windows sit in 100..3099 (below Pinned 3200..3799, Dock 4000, Dynamic Island 4250).
+  // Steps by 2 so every window owns an exclusive [z, z + 1] band (spatial stage frame = z, projected Wayland canvas = z + 1),
+  // eliminating any possibility of z-index tearing between guest surfaces and first-party SystemWindows.
+  // Normal windows sit in 100..3090 (below Pinned 3200..3799, Dock 4000, Dynamic Island 4250).
   const windowZRef = useRef(100);
   const allocateWindowZ = useCallback(() => {
-    windowZRef.current = windowZRef.current >= 3090 ? 101 : windowZRef.current + 1;
+    windowZRef.current = windowZRef.current >= 3088 ? 102 : windowZRef.current + 2;
     return windowZRef.current;
   }, []);
   const getTopWindowZ = useCallback(() => windowZRef.current, []);
@@ -4773,25 +4775,41 @@ export function App() {
                     Boolean(fullscreenWindow)
                   }
                   shellStyle={desktopCustom.shellStyle}
-                  artifactsLibraryOpen={artifactsLibraryOpen}
+                  artifactsLibraryOpen={
+                    artifactsLibraryOpen && focusedSystemWindow === 'artifacts-library'
+                  }
                   launchpadOpen={launcherOpen}
-                  settingsOpen={settingsOpen}
+                  settingsOpen={settingsOpen && focusedSystemWindow === 'settings'}
                   onToggleArtifactsLibrary={() => {
-                    setArtifactsLibraryOpen((v) => {
-                      const next = !v;
-                      if (next) focusSystemWindow('artifacts-library');
-                      return next;
-                    });
+                    if (artifactsLibraryOpen && focusedSystemWindow !== 'artifacts-library') {
+                      focusSystemWindow('artifacts-library');
+                      return;
+                    }
+                    const next = !artifactsLibraryOpen;
+                    setArtifactsLibraryOpen(next);
+                    if (next) {
+                      focusSystemWindow('artifacts-library');
+                    } else {
+                      setFocusedSystemWindow((curr) =>
+                        curr === 'artifacts-library' ? null : curr,
+                      );
+                    }
                   }}
                   onToggleLaunchpad={() => {
                     setLauncherOpen((v) => !v);
                   }}
                   onOpenControlCenter={() => {
-                    setSettingsOpen((v) => {
-                      const next = !v;
-                      if (next) focusSystemWindow('settings');
-                      return next;
-                    });
+                    if (settingsOpen && focusedSystemWindow !== 'settings') {
+                      focusSystemWindow('settings');
+                      return;
+                    }
+                    const next = !settingsOpen;
+                    setSettingsOpen(next);
+                    if (next) {
+                      focusSystemWindow('settings');
+                    } else {
+                      setFocusedSystemWindow((curr) => (curr === 'settings' ? null : curr));
+                    }
                   }}
                 />
               </Suspense>
@@ -5000,7 +5018,7 @@ export function App() {
         companionOpen={companionDrawerOpen}
         companionSide={companionSide}
         topStripVisible={topBannerVisible || workspaceStripVisible}
-        nativeFocused={focusedNativeApp !== null}
+        nativeFocused={focusedNativeApp !== null || focusedSystemWindow !== null}
         allocateWindowZ={allocateWindowZ}
         getTopWindowZ={getTopWindowZ}
         onWaylandWindowFocus={handleStageWaylandWindowFocus}

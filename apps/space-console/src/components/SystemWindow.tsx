@@ -265,6 +265,8 @@ export function SystemWindow({
 
   const winRef = useRef<HTMLElement | null>(null);
   const prevOpenRef = useRef(false);
+  const prevCompanionOpenRef = useRef(companionOpen);
+  const preCompanionRectRef = useRef<SystemWindowRect | null>(null);
   const previousActiveRef = useRef<HTMLElement | null>(null);
 
   // Track live open SystemWindow z-order so Escape always dismisses the topmost window first.
@@ -311,26 +313,40 @@ export function SystemWindow({
   }, [open, returnFocusRef]);
 
   // Re-clamp cleanly whenever the window opens or viewport / companion drawer changes.
+  // When Companion Drawer opens, snapshot the pre-companion geometry so closing it restores cleanly.
   useEffect(() => {
     if (!open) {
       prevOpenRef.current = false;
+      prevCompanionOpenRef.current = companionOpen;
+      preCompanionRectRef.current = null;
       return;
+    }
+
+    const companionJustOpened = companionOpen && !prevCompanionOpenRef.current;
+    const companionJustClosed = !companionOpen && prevCompanionOpenRef.current;
+    prevCompanionOpenRef.current = companionOpen;
+
+    if (companionJustOpened && prevOpenRef.current && !preCompanionRectRef.current) {
+      preCompanionRectRef.current = { ...rectRef.current };
     }
 
     const syncToViewport = () => {
       const workArea = computeSystemWindowWorkArea({ companionOpen, companionSide });
       setRect((prev) => {
-        const base =
-          !prevOpenRef.current && !persistedRects.has(windowId)
-            ? computeInitialSystemWindowRect({
-                defaultWidth,
-                defaultHeight,
-                minWidth,
-                minHeight,
-                cascadeIndex,
-                workArea,
-              })
-            : prev;
+        let base = prev;
+        if (!prevOpenRef.current && !persistedRects.has(windowId)) {
+          base = computeInitialSystemWindowRect({
+            defaultWidth,
+            defaultHeight,
+            minWidth,
+            minHeight,
+            cascadeIndex,
+            workArea,
+          });
+        } else if (companionJustClosed && preCompanionRectRef.current) {
+          base = preCompanionRectRef.current;
+          preCompanionRectRef.current = null;
+        }
         const clamped = clampSystemWindowRect(base, workArea, minWidth, minHeight);
         // On fresh open, also ensure the right edge doesn't overlap an open companion drawer.
         if (!prevOpenRef.current && companionOpen) {

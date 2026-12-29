@@ -304,8 +304,10 @@
   scroll-padding-block-end: var(--hi0-sheet-scroll-pad-end, 0px);
 }
 
-.hi0-act-sheet__scroll:has(.hi0-msess__composer) {
-  scroll-padding-block-end: var(--hi0-sheet-scroll-pad-end, 132px);
+.hi0-act-sheet__scroll:has(.hi0-msess) {
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
 }
 
 .hi0-act-sheet__scroll::-webkit-scrollbar {
@@ -322,11 +324,7 @@
 }
 
 .hi0-act-sheet__scroll:hover::-webkit-scrollbar-thumb {
-  background: rgba(17, 19, 24, 0.14);
-}
-
-:root[data-theme='dark'] .hi0-act-sheet__scroll:hover::-webkit-scrollbar-thumb {
-  background: rgba(196, 226, 248, 0.16);
+  background: color-mix(in srgb, var(--hi0-ink) 16%, transparent);
 }
 
 .hi0-act-flow {
@@ -337,11 +335,15 @@
 }
 
 .hi0-act-flow:has(.hi0-msess) {
-  max-width: 860px;
-  min-height: 100%;
-  padding-bottom: 0;
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+  max-width: none;
+  width: 100%;
+  padding: 0;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
 }
 
 /* ── 3. Focused Run Header & Segmented Circular Progress Ring ────────────── */

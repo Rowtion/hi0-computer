@@ -1524,7 +1524,7 @@ export const WlandStage = memo(function WlandStage({
 
   const allocZ = (): number => {
     if (allocateWindowZRef.current) return allocateWindowZRef.current();
-    localZFallbackRef.current = localZFallbackRef.current >= 3090 ? 101 : localZFallbackRef.current + 1;
+    localZFallbackRef.current = localZFallbackRef.current >= 3088 ? 102 : localZFallbackRef.current + 2;
     return localZFallbackRef.current;
   };
   const topZ = (): number => getTopWindowZRef.current?.() ?? localZFallbackRef.current;
@@ -1560,9 +1560,14 @@ export const WlandStage = memo(function WlandStage({
     // instead of stealing focus and popping over the user's active panel.
     const preserveNativeFocus =
       nativeFocusedRef.current && controlStateRef.current !== 'AGENT_CONTROL';
-    const nextZ = preserveNativeFocus ? Math.max(100, topZ() - 1) : allocZ();
+    const nextZ = preserveNativeFocus ? Math.max(100, topZ() - 2) : allocZ();
     windowZMapRef.current.set(key, nextZ);
     if (notifyIfNew && !preserveNativeFocus) {
+      if (unifiedSpatialStageRef.current) {
+        windowZMapRef.current.set(HOST_BROWSER_WINDOW_KEY, nextZ);
+        browserZIndexRef.current = nextZ;
+        setBrowserZIndex(nextZ);
+      }
       nativeFocusedRef.current = false;
       onWaylandWindowFocusRef.current?.();
     }
@@ -1578,9 +1583,18 @@ export const WlandStage = memo(function WlandStage({
         const target = ev.target as HTMLElement | null;
         if (target?.closest('.hi0-win-ghost--minimize, .hi0-win-ghost--close')) return;
         lastFocusedRef.current = vw.key;
-        setBrowserFocused(false);
-        browserFocusedRef.current = false;
-        raiseWindowKey(vw.key, vw.element, true);
+        if (unifiedSpatialStageRef.current) {
+          const nextZ = raiseWindowKey(HOST_BROWSER_WINDOW_KEY, null, true);
+          browserZIndexRef.current = nextZ;
+          setBrowserZIndex(nextZ);
+          setBrowserFocused(true);
+          browserFocusedRef.current = true;
+          vw.element.style.zIndex = String(nextZ + 1);
+        } else {
+          setBrowserFocused(false);
+          browserFocusedRef.current = false;
+          raiseWindowKey(vw.key, vw.element, true);
+        }
         if (ev.target === vw.element && controlStateRef.current !== 'AGENT_CONTROL') {
           wlandRef.current?.input.focus(vw.conn, vw.surface);
         }
@@ -2003,6 +2017,9 @@ export const WlandStage = memo(function WlandStage({
     setBrowserFocused(true);
     browserFocusedRef.current = true;
     wlandRef.current?.input.blur();
+    if (unifiedSpatialStageRef.current) {
+      applyWaylandCanvasProjection(waylandProjectionRef.current);
+    }
   };
 
   const restoreHostBrowser = (preferOverview = false) => {
@@ -2318,7 +2335,9 @@ export const WlandStage = memo(function WlandStage({
       wl.engine.requestResize(vw.conn, vw.surface, w, h);
     };
 
-    const overlayZ = Math.max(121, browserZIndexRef.current + 1);
+    // Pair every projected Wayland canvas strictly at browserZIndex + 1 (within the 2-slot band
+    // allocated by allocateWindowZ), so guest frames + canvases never tear across SystemWindows.
+    const overlayZ = browserZIndexRef.current + 1;
     const hideAllProjected = proj.mode === 'hidden' || browserMinimizedRef.current;
     for (const vw of viewWins) {
       vw.element.dataset.spatialCard = 'true';
@@ -2346,7 +2365,7 @@ export const WlandStage = memo(function WlandStage({
       vw.element.dataset.spatialNeighbor = slot.stripNeighbor ? 'true' : 'false';
       vw.element.dataset.spatialPanning = proj.panning ? 'true' : 'false';
       vw.element.style.display = '';
-      vw.element.style.zIndex = String(isInteractive ? overlayZ + 1 : overlayZ);
+      vw.element.style.zIndex = String(overlayZ);
       vw.element.style.pointerEvents = isInteractive ? 'auto' : 'none';
       vw.element.style.left = '0px';
       vw.element.style.top = '0px';
@@ -4476,7 +4495,7 @@ export const WlandStage = memo(function WlandStage({
           return;
         }
         const target = ev.target as HTMLElement | null;
-        if (target?.closest('.hi0-browser-win, .hi0-window')) {
+        if (target?.closest('.hi0-browser-win, .hi0-window, .hi0-syswin')) {
           return;
         }
         const totalCards =
