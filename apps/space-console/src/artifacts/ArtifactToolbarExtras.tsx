@@ -1,7 +1,10 @@
 import {
+  Archive,
+  ArchiveRestore,
   Bot,
   Check,
   Code2,
+  Copy,
   Crosshair,
   Database,
   ExternalLink,
@@ -55,6 +58,9 @@ export interface ArtifactToolbarExtrasProps {
   onToggleDesktopPin?: () => void;
   pinned?: boolean;
   onTogglePin?: () => void;
+  archived?: boolean;
+  onDuplicate?: () => void;
+  onToggleArchive?: () => void;
   onDelete?: () => void;
   compact?: boolean;
   hideAnnotate?: boolean;
@@ -81,6 +87,9 @@ export function ArtifactToolbarExtras({
   onToggleDesktopPin,
   pinned = false,
   onTogglePin,
+  archived = false,
+  onDuplicate,
+  onToggleArchive,
   onDelete,
   compact = false,
   hideAnnotate = false,
@@ -529,7 +538,7 @@ export function ArtifactToolbarExtras({
               </div>
             </div>
 
-            {onDelete || (!onToggleDesktopPin && onTogglePin) ? (
+            {onDelete || onDuplicate || onToggleArchive || (!onToggleDesktopPin && onTogglePin) ? (
               <>
                 <div className="hi0-art-menu-divider" />
                 <div className="hi0-art-menu-section">
@@ -551,6 +560,40 @@ export function ArtifactToolbarExtras({
                       )}
                       <span>
                         {pinned ? t('artifact.unpinFromDesktop') : t('artifact.pinToDesktop')}
+                      </span>
+                    </ChromeButton>
+                  ) : null}
+                  {onDuplicate ? (
+                    <ChromeButton
+                      role="menuitem"
+                      className="hi0-art-menu-item"
+                      data-action="artifact-duplicate"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onDuplicate();
+                      }}
+                    >
+                      <Copy size={14} aria-hidden="true" />
+                      <span>{t('artifact.gallery.duplicate')}</span>
+                    </ChromeButton>
+                  ) : null}
+                  {onToggleArchive ? (
+                    <ChromeButton
+                      role="menuitem"
+                      className="hi0-art-menu-item"
+                      data-action={archived ? 'artifact-unarchive' : 'artifact-archive'}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onToggleArchive();
+                      }}
+                    >
+                      {archived ? (
+                        <ArchiveRestore size={14} aria-hidden="true" />
+                      ) : (
+                        <Archive size={14} aria-hidden="true" />
+                      )}
+                      <span>
+                        {archived ? t('artifact.gallery.unarchive') : t('artifact.gallery.archive')}
                       </span>
                     </ChromeButton>
                   ) : null}

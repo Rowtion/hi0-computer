@@ -176,17 +176,49 @@ export async function getArtifactDetail(
   return body;
 }
 
+export interface ArtifactMetaPatch {
+  title?: string;
+  description?: string;
+  icon?: string;
+  folder?: string | null;
+  pinned?: boolean;
+  archived?: boolean;
+}
+
+export interface DuplicateArtifactResult {
+  ok: boolean;
+  artifact?: {
+    id: string;
+    title: string;
+    description?: string;
+    icon?: string;
+    folder?: string;
+    pinned?: boolean;
+    archived?: boolean;
+    createdAt: number;
+    updatedAt: number;
+    versions?: ArtifactVersionSummary[];
+  };
+  previewUrl?: string | null;
+  error?: string;
+}
+
 export async function patchArtifactMeta(
   id: string,
-  patch: {
+  patch: ArtifactMetaPatch,
+): Promise<{
+  ok: boolean;
+  pinned?: boolean;
+  artifact?: {
     title?: string;
     description?: string;
     icon?: string;
-    folder?: string | null;
+    folder?: string;
     pinned?: boolean;
     archived?: boolean;
-  },
-): Promise<{ ok: boolean; pinned?: boolean }> {
+    updatedAt?: number;
+  };
+}> {
   const res = await hubFetch(`/api/artifacts/${encodeURIComponent(id)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
@@ -194,9 +226,44 @@ export async function patchArtifactMeta(
   });
   const body = (await res.json().catch(() => null)) as {
     ok?: boolean;
-    artifact?: { pinned?: boolean };
+    artifact?: {
+      title?: string;
+      description?: string;
+      icon?: string;
+      folder?: string;
+      pinned?: boolean;
+      archived?: boolean;
+      updatedAt?: number;
+    };
   } | null;
-  return res.ok && body?.ok ? { ok: true, pinned: body.artifact?.pinned } : { ok: false };
+  return res.ok && body?.ok
+    ? { ok: true, pinned: body.artifact?.pinned, artifact: body.artifact }
+    : { ok: false };
+}
+
+export async function duplicateArtifactById(
+  id: string,
+  title?: string,
+): Promise<DuplicateArtifactResult> {
+  const res = await hubFetch(`/api/artifacts/${encodeURIComponent(id)}/duplicate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(title ? { title } : {}),
+  });
+  const body = (await res.json().catch(() => null)) as {
+    ok?: boolean;
+    artifact?: DuplicateArtifactResult['artifact'];
+    previewUrl?: string | null;
+    error?: string;
+  } | null;
+  if (!res.ok || !body?.ok || !body.artifact) {
+    return { ok: false, error: body?.error || `HTTP ${res.status}` };
+  }
+  return {
+    ok: true,
+    artifact: body.artifact,
+    previewUrl: body.previewUrl ?? null,
+  };
 }
 
 export async function deleteArtifactById(id: string): Promise<boolean> {
