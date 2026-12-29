@@ -24,6 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ManagedDesktopDigestItem, ManagedSessionSummary } from '@hi0/protocol';
+import { OverlayDragStrip } from '../components/OverlayDragStrip';
 import { useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { Button, ChromeButton } from '../ui';
@@ -747,6 +748,8 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
             if (ev.target === ev.currentTarget) setOverviewOpen(false);
           }}
         >
+          <OverlayDragStrip zIndex={4576} />
+
           <div
             className="hi0-mission-band"
             role="region"
