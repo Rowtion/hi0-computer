@@ -81,7 +81,11 @@ import {
   saveOnboardingGeminiKey,
 } from './gemini-key-save';
 import { resolveGeminiModelFromDiscovered } from './gemini-model-resolver';
-import { canStartDirectWake, isAct0EngineCheckPending } from './voice-bootstrap-state';
+import {
+  canStartDirectWake,
+  isAct0EngineCheckPending,
+  resolveOnboardingExitAction,
+} from './voice-bootstrap-state';
 import { OnboardingByokBrainForm, type SavedBrainSummary } from './OnboardingByokBrainForm';
 import { OnboardingModelSystemStep } from './OnboardingModelSystemStep';
 import '../settings/agent-models.css';
@@ -1297,14 +1301,35 @@ export function Hi0Onboarding({
   }, [open]);
 
   const handleEnterDesktop = useCallback(() => {
-    if (exiting) return;
+    if (exiting || wakingToAbyss) return;
+    const exitAction = resolveOnboardingExitAction({
+      reconfigureMode,
+      directWakeAllowed,
+      isReady,
+      hasVoiceBootstrap: Boolean(onStartVoiceBootstrap),
+    });
+    if (exitAction === 'block') return;
+    if (exitAction === 'abyss' && onStartVoiceBootstrap) {
+      setWakingToAbyss(true);
+      onStartVoiceBootstrap({ runtimeReady: false, silent: true, skipLiveVoice: true });
+      return;
+    }
     setExiting(true);
     const delayMs = reducedMotion ? 120 : reconfigureMode ? 240 : 480;
     exitTimerRef.current = window.setTimeout(() => {
       exitTimerRef.current = null;
       onComplete();
     }, delayMs);
-  }, [exiting, onComplete, reconfigureMode, reducedMotion]);
+  }, [
+    directWakeAllowed,
+    exiting,
+    isReady,
+    onComplete,
+    onStartVoiceBootstrap,
+    reconfigureMode,
+    reducedMotion,
+    wakingToAbyss,
+  ]);
 
   const toggleClientSelection = useCallback((id: BuiltinClientId) => {
     setConnectError(null);
@@ -1779,12 +1804,24 @@ export function Hi0Onboarding({
   }, [stopMicCheck]);
 
   const handleStartVoiceFromOnboarding = useCallback(async () => {
-    if (exiting) return;
+    if (exiting || wakingToAbyss) return;
+    const exitAction = resolveOnboardingExitAction({
+      reconfigureMode,
+      directWakeAllowed,
+      isReady,
+      hasVoiceBootstrap: Boolean(onStartVoiceBootstrap),
+    });
+    if (exitAction === 'block') return;
     if (micCheckState !== 'ready') {
       const granted = await startMicCheck();
       if (!granted) return;
     }
     stopMicCheck();
+    if (exitAction === 'abyss' && onStartVoiceBootstrap) {
+      setWakingToAbyss(true);
+      onStartVoiceBootstrap({ runtimeReady: false, silent: false, skipLiveVoice: false });
+      return;
+    }
     setExiting(true);
     if (exitTimerRef.current !== null) {
       window.clearTimeout(exitTimerRef.current);
@@ -1796,10 +1833,24 @@ export function Hi0Onboarding({
         onComplete();
       }
     }, reducedMotion ? 16 : 220);
-  }, [exiting, micCheckState, onComplete, onStartVoiceSession, reducedMotion, startMicCheck, stopMicCheck]);
+  }, [
+    directWakeAllowed,
+    exiting,
+    isReady,
+    micCheckState,
+    onComplete,
+    onStartVoiceBootstrap,
+    onStartVoiceSession,
+    reconfigureMode,
+    reducedMotion,
+    startMicCheck,
+    stopMicCheck,
+    wakingToAbyss,
+  ]);
 
   const handleUseExternalAgentEnter = useCallback(async () => {
-    if (exiting || connectingClients) return;
+    if (exiting || connectingClients || wakingToAbyss) return;
+    if (!reconfigureMode && !directWakeAllowed) return;
     setConnectingClients(true);
     try {
       await hubFetch('/api/system/external-agent-access', {
@@ -1812,7 +1863,15 @@ export function Hi0Onboarding({
       setConnectingClients(false);
     }
     handleEnterDesktop();
-  }, [connectingClients, exiting, handleEnterDesktop, onAgentChanged]);
+  }, [
+    connectingClients,
+    directWakeAllowed,
+    exiting,
+    handleEnterDesktop,
+    onAgentChanged,
+    reconfigureMode,
+    wakingToAbyss,
+  ]);
 
   const handleOpenHandoffClient = useCallback(async (clientId: BuiltinClientId) => {
     if (openingClientId) return;
@@ -1829,7 +1888,7 @@ export function Hi0Onboarding({
   }, [openingClientId]);
 
   const handleConnectAgentsContinue = useCallback(async () => {
-    if (exiting || connectingClients) return;
+    if (exiting || connectingClients || wakingToAbyss) return;
     if (pendingSelectedClients.length === 0) {
       handleEnterDesktop();
       return;
@@ -1903,7 +1962,16 @@ export function Hi0Onboarding({
     } finally {
       setConnectingClients(false);
     }
-  }, [connectingClients, exiting, handleEnterDesktop, hostClients, onAgentChanged, pendingSelectedClients, t]);
+  }, [
+    connectingClients,
+    exiting,
+    handleEnterDesktop,
+    hostClients,
+    onAgentChanged,
+    pendingSelectedClients,
+    t,
+    wakingToAbyss,
+  ]);
 
   const hasVoiceDraft = voiceKeyDraft.trim().length > 0;
   const hostPlatform =
@@ -1929,6 +1997,13 @@ export function Hi0Onboarding({
             : hostPlatform === 'windows'
               ? 'onboarding.os.voiceVaultBadgeWin'
               : 'onboarding.os.voiceVaultBadgeEncrypted';
+
+  const wizardExitBlocked = !reconfigureMode && !directWakeAllowed;
+  const footerExitBlocked =
+    !isError &&
+    wizardExitBlocked &&
+    (setupStep === 'byo-agent-handoff' ||
+      (setupStep === 'byo-agent' && pendingSelectedClients.length === 0));
 
   const showWizardCta =
     !needsEngineRecovery &&
@@ -2626,7 +2701,7 @@ export function Hi0Onboarding({
                     type="button"
                     className="hi0-os-ob__choice-row"
                     data-choice="byo-agent"
-                    disabled={connectingClients || exiting}
+                    disabled={connectingClients || exiting || wakingToAbyss || wizardExitBlocked}
                     onClick={() => void handleUseExternalAgentEnter()}
                   >
                     <PlugZap size={17} strokeWidth={1.85} className="hi0-os-ob__choice-glyph" aria-hidden="true" />
@@ -2963,6 +3038,7 @@ export function Hi0Onboarding({
                     active={open && isReady && setupStep === 'byok-models'}
                     savedBrain={savedBrain}
                     geminiVoiceConfigured={Boolean(managedProbe?.geminiConfigured)}
+                    finishDisabled={exiting || wakingToAbyss || wizardExitBlocked}
                     onChanged={onAgentChanged}
                     onFinish={handleEnterDesktop}
                   />
@@ -3070,6 +3146,7 @@ export function Hi0Onboarding({
                             <ChromeButton
                               type="button"
                               className="hi0-os-ob__quiet-link"
+                              disabled={exiting || wakingToAbyss || wizardExitBlocked}
                               onClick={handleEnterDesktop}
                             >
                               {t('onboarding.os.voiceFallbackText')}
@@ -3126,7 +3203,12 @@ export function Hi0Onboarding({
                         <ChromeButton
                           type="button"
                           className="hi0-os-ob__email-submit"
-                          disabled={exiting || micCheckState === 'checking'}
+                          disabled={
+                            exiting ||
+                            wakingToAbyss ||
+                            micCheckState === 'checking' ||
+                            wizardExitBlocked
+                          }
                           onClick={() => void handleStartVoiceFromOnboarding()}
                         >
                           {t('onboarding.os.voiceStartSession')}
@@ -3134,7 +3216,7 @@ export function Hi0Onboarding({
                         <ChromeButton
                           type="button"
                           className="hi0-os-ob__quiet-skip"
-                          disabled={exiting}
+                          disabled={exiting || wakingToAbyss || wizardExitBlocked}
                           onClick={handleEnterDesktop}
                         >
                           {t('onboarding.os.voiceFallbackText')}
@@ -3191,7 +3273,12 @@ export function Hi0Onboarding({
                       <ChromeButton
                         type="submit"
                         className="hi0-os-ob__email-submit"
-                        disabled={savingVoiceKey || exiting}
+                        disabled={
+                          savingVoiceKey ||
+                          exiting ||
+                          wakingToAbyss ||
+                          (!hasVoiceDraft && wizardExitBlocked)
+                        }
                       >
                         {savingVoiceKey
                           ? t('onboarding.os.voiceValidating')
@@ -3204,7 +3291,7 @@ export function Hi0Onboarding({
                         <ChromeButton
                           type="button"
                           className="hi0-os-ob__quiet-skip"
-                          disabled={savingVoiceKey || exiting}
+                          disabled={savingVoiceKey || exiting || wakingToAbyss || wizardExitBlocked}
                           onClick={handleEnterDesktop}
                         >
                           {t('onboarding.os.voiceSkipFinish')}
@@ -3225,7 +3312,9 @@ export function Hi0Onboarding({
           type="button"
           className="hi0-os-ob__cta"
           data-hidden={(hidePrimaryFooterCta && !showWizardCta) || showAct0KeyGate || undefined}
-          disabled={startingAction || exiting || connectingClients}
+          disabled={
+            startingAction || exiting || wakingToAbyss || connectingClients || footerExitBlocked
+          }
           onClick={() => {
             if (isError) {
               void handleRetryBootstrap();
@@ -3249,7 +3338,7 @@ export function Hi0Onboarding({
               type="button"
               className="hi0-os-ob__skip-btn"
               data-action="skip-onboarding"
-              disabled={exiting || (showAct0KeyGate && !directWakeAllowed)}
+              disabled={exiting || wakingToAbyss || wizardExitBlocked}
               onClick={handleSkipAct0}
             >
               {t('onboarding.os.ctaSkipKey')}
@@ -3260,7 +3349,7 @@ export function Hi0Onboarding({
             <ChromeButton
               type="button"
               className="hi0-os-ob__skip-btn"
-              disabled={connectingClients || exiting}
+              disabled={connectingClients || exiting || wakingToAbyss || wizardExitBlocked}
               onClick={handleEnterDesktop}
             >
               {t('onboarding.os.ctaSkipConnect')}

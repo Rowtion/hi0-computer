@@ -26,6 +26,7 @@ export interface OnboardingModelSystemStepProps {
   active: boolean;
   savedBrain: SavedBrainSummary | null;
   geminiVoiceConfigured: boolean;
+  finishDisabled?: boolean;
   onFinish: () => void;
   onChanged?: () => void;
 }
@@ -39,6 +40,7 @@ export function OnboardingModelSystemStep({
   active,
   savedBrain,
   geminiVoiceConfigured,
+  finishDisabled = false,
   onFinish,
   onChanged,
 }: OnboardingModelSystemStepProps) {
@@ -210,7 +212,7 @@ export function OnboardingModelSystemStep({
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   const handleFinish = async () => {
-    if (submitting) return;
+    if (submitting || finishDisabled) return;
     setSubmitting(true);
     setSubmitError(null);
 
@@ -497,7 +499,7 @@ export function OnboardingModelSystemStep({
       <button
         type="button"
         className="hi0-os-ob__email-submit"
-        disabled={submitting}
+        disabled={submitting || finishDisabled}
         data-action="finish-model-system"
         onClick={() => void handleFinish()}
       >
