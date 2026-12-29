@@ -1,15 +1,14 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { redactSecretText } from '../redaction.js';
+import {
+  type AesGcmSealedBox,
+  safeChmod,
+  sealAesGcmBox,
+  unsealAesGcmBox,
+  writeAtomicSecure,
+} from '../vault-storage.js';
 
 export type ConnectorId = 'github' | 'slack' | 'telegram';
 
@@ -108,13 +107,6 @@ export interface TelegramConnectorSecrets {
 interface SealedConnectorSecrets {
   github: GitHubConnectorSecrets | null;
   slack: SlackConnectorSecrets | null;
-}
-
-interface AesGcmSealedBox {
-  alg: 'aes-256-gcm';
-  iv: string;
-  tag: string;
-  ciphertext: string;
 }
 
 type PersistedGitHubStatus = Omit<GitHubConnectorPublicStatus, keyof ConnectorRuntimeHealth>;
@@ -392,32 +384,6 @@ function deriveMasterKeyBytes(raw: Buffer | string): Buffer {
   return createHash('sha256').update(trimmed, 'utf8').digest();
 }
 
-function safeChmod(targetPath: string, mode: number): void {
-  if (process.platform === 'win32') return;
-  try {
-    chmodSync(targetPath, mode);
-  } catch {
-    // Best-effort POSIX permission hardening
-  }
-}
-
-function writeAtomic0600(filePath: string, content: string | Buffer): void {
-  const tmpPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  try {
-    writeFileSync(tmpPath, content, { mode: 0o600 });
-    safeChmod(tmpPath, 0o600);
-    renameSync(tmpPath, filePath);
-    safeChmod(filePath, 0o600);
-  } catch (err) {
-    try {
-      rmSync(tmpPath, { force: true });
-    } catch {
-      // Ignore cleanup failure
-    }
-    throw err;
-  }
-}
-
 /**
  * Host-Only AES-256-GCM Connector Vault (`<dataDir>/connectors/vault.enc.json`).
  *
@@ -508,41 +474,19 @@ export class HostConnectorVault {
         }
       }
       const fresh = randomBytes(32);
-      writeAtomic0600(this.keyFilePath, `${fresh.toString('hex')}\n`);
+      writeAtomicSecure(this.keyFilePath, `${fresh.toString('hex')}\n`);
       return fresh;
     }
 
     return randomBytes(32);
   }
 
-  private sealBox(plaintextJson: string, aad: Buffer): AesGcmSealedBox {
-    const iv = randomBytes(12);
-    const cipher = createCipheriv('aes-256-gcm', this.masterKey, iv);
-    cipher.setAAD(aad);
-    const plaintext = Buffer.from(plaintextJson, 'utf8');
-    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-    const tag = cipher.getAuthTag();
-    return {
-      alg: 'aes-256-gcm',
-      iv: iv.toString('base64'),
-      tag: tag.toString('base64'),
-      ciphertext: ciphertext.toString('base64'),
-    };
-  }
-
-  private unsealBox(sealed: AesGcmSealedBox, aad: Buffer): string {
+  private unsealConnectorBox(sealed: AesGcmSealedBox, aad: Buffer): string {
     if (sealed.alg !== 'aes-256-gcm') {
       throw new Error(`Unsupported connector vault cipher: ${String(sealed.alg)}`);
     }
-    const iv = Buffer.from(sealed.iv, 'base64');
-    const tag = Buffer.from(sealed.tag, 'base64');
-    const ciphertext = Buffer.from(sealed.ciphertext, 'base64');
-    const decipher = createDecipheriv('aes-256-gcm', this.masterKey, iv);
-    decipher.setAAD(aad);
-    decipher.setAuthTag(tag);
     try {
-      const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-      return plaintext.toString('utf8');
+      return unsealAesGcmBox(sealed, this.masterKey, aad);
     } catch {
       throw new Error(
         'HostConnectorVault authentication failed: tampered metadata/ciphertext or wrong master key.',
@@ -551,11 +495,11 @@ export class HostConnectorVault {
   }
 
   private sealSecrets(secrets: SealedConnectorSecrets, aad: Buffer): AesGcmSealedBox {
-    return this.sealBox(JSON.stringify(secrets), aad);
+    return sealAesGcmBox(JSON.stringify(secrets), this.masterKey, aad);
   }
 
   private unsealSecrets(sealed: AesGcmSealedBox, aad: Buffer): SealedConnectorSecrets {
-    const raw = this.unsealBox(sealed, aad);
+    const raw = this.unsealConnectorBox(sealed, aad);
     const parsed = JSON.parse(raw) as Partial<SealedConnectorSecrets>;
     return {
       github: parsed.github && typeof parsed.github.pem === 'string' ? { ...parsed.github } : null,
@@ -570,8 +514,9 @@ export class HostConnectorVault {
 
   private sealTelegramSecretBox(secrets: TelegramConnectorSecrets | null): AesGcmSealedBox | null {
     if (!secrets || !secrets.botToken) return null;
-    return this.sealBox(
+    return sealAesGcmBox(
       JSON.stringify({ botToken: secrets.botToken }),
+      this.masterKey,
       Buffer.from(TELEGRAM_SECRET_AAD, 'utf8'),
     );
   }
@@ -580,7 +525,7 @@ export class HostConnectorVault {
     sealed: AesGcmSealedBox | null | undefined,
   ): TelegramConnectorSecrets | null {
     if (!sealed) return null;
-    const raw = this.unsealBox(sealed, Buffer.from(TELEGRAM_SECRET_AAD, 'utf8'));
+    const raw = this.unsealConnectorBox(sealed, Buffer.from(TELEGRAM_SECRET_AAD, 'utf8'));
     const parsed = JSON.parse(raw) as Partial<TelegramConnectorSecrets>;
     if (typeof parsed.botToken === 'string' && parsed.botToken.trim()) {
       return { botToken: parsed.botToken.trim() };
@@ -687,7 +632,7 @@ export class HostConnectorVault {
       sealed: this.sealSecrets(this.secrets, aad),
       sealedTelegram: this.sealTelegramSecretBox(this.telegramSecrets),
     };
-    writeAtomic0600(this.vaultFilePath, `${JSON.stringify(envelope, null, 2)}\n`);
+    writeAtomicSecure(this.vaultFilePath, `${JSON.stringify(envelope, null, 2)}\n`);
   }
 
   /**
