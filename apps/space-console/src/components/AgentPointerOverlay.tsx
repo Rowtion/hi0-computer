@@ -2,6 +2,7 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { LiveActivityHighlight } from '../types/activity';
 import { useI18n } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
+import { useAgentCursorStyle } from '../lib/agent-cursor-style';
 import {
   CHROMA_PALETTES,
   ChromaticRingGlyph,
@@ -534,12 +535,17 @@ export const AgentPointerOverlay = memo(function AgentPointerOverlay({
       : localizedSummary;
   }, [highlight, locale]);
 
+  const agentCursorStyle = useAgentCursorStyle();
   const saltLakeState = useMemo(
     () => resolveSaltLakeCursorState(highlight),
     [highlight],
   );
   const saltLakeHotspot: 'tip' | 'center' =
-    saltLakeState === 'pointer' || saltLakeState === 'click' ? 'tip' : 'center';
+    agentCursorStyle === 'minimal-dot'
+      ? 'center'
+      : saltLakeState === 'pointer' || saltLakeState === 'click'
+        ? 'tip'
+        : 'center';
   const [clickPulse, setClickPulse] = useState(0);
   useEffect(() => {
     if (saltLakeState === 'click') {
@@ -742,11 +748,13 @@ export const AgentPointerOverlay = memo(function AgentPointerOverlay({
             className="hi0-agent-cursor__saltlake"
             data-hotspot={saltLakeHotspot}
             data-state={saltLakeState}
+            data-cursor-style={agentCursorStyle}
           >
             <ChromaticRingGlyph
               state={saltLakeState}
               palette="saltlake"
-              size={34}
+              variant={agentCursorStyle}
+              size={32}
               burstSeq={clickPulse}
             />
           </span>

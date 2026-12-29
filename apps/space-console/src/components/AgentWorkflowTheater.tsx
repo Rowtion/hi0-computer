@@ -28,6 +28,7 @@ import {
   ChromaticRingGlyph,
   CHROMA_PALETTES,
   CHROMA_RING_STATES,
+  type ChromaticCursorVariant,
   type ChromaticPaletteId,
   type ChromaticRingState,
 } from './ChromaticRingGlyph';
@@ -373,9 +374,11 @@ function buildPixelCometPath(ax: number, ay: number, bx: number, by: number): st
 
 export function AgentWorkflowTheater({
   palette,
+  variant = 'saltlake-teal',
   slowMo,
 }: {
   palette: ChromaticPaletteId;
+  variant?: ChromaticCursorVariant;
   slowMo: boolean;
 }) {
   const [scenarioId, setScenarioId] = useState<WorkflowScenarioId>('game-2048');
@@ -1309,7 +1312,8 @@ export function AgentWorkflowTheater({
             <ChromaticRingGlyph
               state={currentStep.state}
               palette={palette}
-              size={34}
+              variant={variant}
+              size={32}
               slowMo={slowMo}
               burstSeq={burstSeq}
             />
@@ -1334,6 +1338,7 @@ export function AgentWorkflowTheater({
               <ChromaticRingGlyph
                 state={currentStep.state}
                 palette={palette}
+                variant={variant}
                 size={58}
                 slowMo={slowMo}
                 burstSeq={burstSeq}

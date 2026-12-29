@@ -430,3 +430,51 @@ test('Salt Lake 8-state production cursor maps all spatial kinds and renders ref
   assert.match(scrollHtml, /hi0-agent-cursor__telemetry">\+520px<\/span>/);
   assert.match(scrollHtml, /hi0-agent-cursor__key">PageDown<\/kbd>/);
 });
+
+test('Agent cursor style preference defaults to saltlake-teal (A1), persists switches, and switches hotspot for minimal-dot', async () => {
+  const {
+    DEFAULT_AGENT_CURSOR_STYLE,
+    normalizeAgentCursorStyle,
+    setAgentCursorStyle,
+    USER_AGENT_CURSOR_STYLES,
+  } = await import('../src/lib/agent-cursor-style');
+  const { AgentPointerOverlay } = await import('../src/components/AgentPointerOverlay');
+
+  assert.equal(DEFAULT_AGENT_CURSOR_STYLE, 'saltlake-teal');
+  assert.equal(normalizeAgentCursorStyle('unknown'), 'saltlake-teal');
+  assert.equal(normalizeAgentCursorStyle('full-chroma-blunt'), 'saltlake-teal');
+  assert.equal(USER_AGENT_CURSOR_STYLES[0], 'saltlake-teal');
+
+  const win = { x: 0, y: 0, width: 1280, height: 800 };
+  const base: LiveActivityHighlight = {
+    actionId: 'cursor-style-test',
+    space: 'viewport_logical',
+    x: 400,
+    y: 300,
+    width: 120,
+    height: 36,
+    kind: 'click',
+    tool: 'ui_act',
+    userId: 'hi0-builtin',
+    userDisplayName: 'Hi0',
+    summary: 'Clicking button',
+  };
+
+  try {
+    setAgentCursorStyle('saltlake-teal');
+    const a1Html = renderToStaticMarkup(
+      React.createElement(AgentPointerOverlay, { highlight: base, win }),
+    );
+    assert.match(a1Html, /data-cursor-style="saltlake-teal"/);
+    assert.match(a1Html, /data-hotspot="tip"/);
+
+    setAgentCursorStyle('minimal-dot');
+    const dotHtml = renderToStaticMarkup(
+      React.createElement(AgentPointerOverlay, { highlight: base, win }),
+    );
+    assert.match(dotHtml, /data-cursor-style="minimal-dot"/);
+    assert.match(dotHtml, /data-hotspot="center"/);
+  } finally {
+    setAgentCursorStyle(DEFAULT_AGENT_CURSOR_STYLE);
+  }
+});

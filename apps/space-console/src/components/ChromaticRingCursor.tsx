@@ -6,19 +6,22 @@ import {
   type PointerEvent as ReactPointerEvent,
   type WheelEvent as ReactWheelEvent,
 } from 'react';
-import { Pause, Play } from 'lucide-react';
+import { Bold, Check, Code2, Crosshair, Italic, Link2, Pause, Play, Trash2, X } from 'lucide-react';
 import { Button, ChromeButton } from '../ui';
 import { AgentWorkflowTheater } from './AgentWorkflowTheater';
 import {
+  CHROMA_CURSOR_VARIANTS,
   ChromaticRingGlyph,
   CHROMA_PALETTES,
   CHROMA_RING_STATES,
+  type ChromaticCursorVariant,
   type ChromaticPaletteId,
   type ChromaticRingState,
 } from './ChromaticRingGlyph';
 import './chromatic-ring-lab.css';
 
 type LabSurface = 'salt-lagoon' | 'salt-sand' | 'studio-dark';
+type CompareBg = 'clean-light' | 'warm-2048' | 'dark-code';
 
 const DEMO_ORDER: readonly ChromaticRingState[] = [
   'pointer',
@@ -33,11 +36,22 @@ const DEMO_ORDER: readonly ChromaticRingState[] = [
 
 export function ChromaticRingLab() {
   const [palette, setPalette] = useState<ChromaticPaletteId>('saltlake');
+  const [selectedVariant, setSelectedVariant] = useState<ChromaticCursorVariant>('saltlake-teal');
+  const [compareBg, setCompareBg] = useState<CompareBg>('clean-light');
   const [surface, setSurface] = useState<LabSurface>('salt-sand');
   const [activeState, setActiveState] = useState<ChromaticRingState>('pointer');
   const [slowMo, setSlowMo] = useState<boolean>(false);
   const [autoChoreo, setAutoChoreo] = useState<boolean>(false);
   const [burstSeq, setBurstSeq] = useState<number>(1);
+
+  // Precision Tiny-Button Target Practice Range (1:1 real mouse hotspot feel)
+  const targetRangeRef = useRef<HTMLDivElement | null>(null);
+  const [rangePos, setRangePos] = useState<{ x: number; y: number } | null>(null);
+  const [rangeState, setRangeState] = useState<ChromaticRingState>('pointer');
+  const [rangeBurst, setRangeBurst] = useState<number>(1);
+  const [hitTargets, setHitTargets] = useState<Record<string, number>>({});
+  const [lastHitLabel, setLastHitLabel] = useState<string>('移入下方靶场，用针尖精准点点这些 16~20px 小按钮');
+  const rangeClickTimerRef = useRef<number | null>(null);
 
   // Real-Mouse Interactive 1:1 2048 Sandbox
   const sandboxRef = useRef<HTMLDivElement | null>(null);
@@ -64,9 +78,30 @@ export function ChromaticRingLab() {
   useEffect(
     () => () => {
       if (scrollTimerRef.current !== null) window.clearTimeout(scrollTimerRef.current);
+      if (rangeClickTimerRef.current !== null) window.clearTimeout(rangeClickTimerRef.current);
     },
     [],
   );
+
+  const handleRangeMove = useCallback((ev: ReactPointerEvent<HTMLDivElement>) => {
+    const rect = targetRangeRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return;
+    setRangePos({
+      x: Math.max(2, Math.min(rect.width - 2, ev.clientX - rect.left)),
+      y: Math.max(2, Math.min(rect.height - 2, ev.clientY - rect.top)),
+    });
+  }, []);
+
+  const triggerRangeClick = useCallback((label: string, key: string) => {
+    setRangeState('click');
+    setRangeBurst((n) => n + 1);
+    setHitTargets((prev) => ({ ...prev, [key]: (prev[key] ?? 0) + 1 }));
+    setLastHitLabel(`精准命中「${label}」`);
+    if (rangeClickTimerRef.current !== null) window.clearTimeout(rangeClickTimerRef.current);
+    rangeClickTimerRef.current = window.setTimeout(() => {
+      setRangeState('pointer');
+    }, 340);
+  }, []);
 
   const selectHeroState = useCallback((next: ChromaticRingState) => {
     setAutoChoreo(false);
@@ -136,12 +171,299 @@ export function ChromaticRingLab() {
   );
 
   const activeInfo = CHROMA_RING_STATES.find((s) => s.id === activeState) ?? CHROMA_RING_STATES[0];
+  const selectedVariantMeta =
+    CHROMA_CURSOR_VARIANTS.find((v) => v.id === selectedVariant) ?? CHROMA_CURSOR_VARIANTS[0];
   const liveEffectiveState = sandboxLock ?? sandboxState;
   const isTipAnchored = liveEffectiveState === 'pointer' || liveEffectiveState === 'click';
+  const liveAnchorMode =
+    selectedVariantMeta.tipStyle === 'dot'
+      ? 'center'
+      : isTipAnchored
+        ? selectedVariantMeta.tipStyle
+        : 'center';
 
   return (
     <div className="hi0-clab" data-surface={surface}>
-      {/* Global Palette & Speed Controls (Shared Across All 3 Focused Sections) */}
+      {/* SECTION 0 (PRIMARY): Restraint Comparison (A1 / A2 / B / C vs Blunt Baseline) + Sharp-Tip Precision Lab */}
+      <section
+        className="hi0-cursor-lab__section hi0-crestraint"
+        aria-label="克制度 4 方案对比与锐尖精度靶心实验室"
+      >
+        <div className="hi0-cursor-lab__section-head">
+          <div>
+            <h2 className="hi0-cursor-lab__section-title">
+              一、克制度 4 方案同屏对比 × 锐尖精度靶心检验
+            </h2>
+            <p className="hi0-cursor-lab__section-note">
+              对比「常驻单色克制 + 高光放彩」vs「现版四色钝尖」，并用下方 16px 极小按钮靶场亲手试手感
+            </p>
+          </div>
+
+          <div className="hi0-clab__ctrl-group">
+            <ChromeButton
+              className="hi0-cursor-lab__pill-btn hi0-cursor-lab__pill-btn--compact"
+              data-active={compareBg === 'clean-light' ? 'true' : undefined}
+              onClick={() => setCompareBg('clean-light')}
+            >
+              纯净白界面
+            </ChromeButton>
+            <ChromeButton
+              className="hi0-cursor-lab__pill-btn hi0-cursor-lab__pill-btn--compact"
+              data-active={compareBg === 'warm-2048' ? 'true' : undefined}
+              onClick={() => setCompareBg('warm-2048')}
+            >
+              2048 暖米
+            </ChromeButton>
+            <ChromeButton
+              className="hi0-cursor-lab__pill-btn hi0-cursor-lab__pill-btn--compact"
+              data-active={compareBg === 'dark-code' ? 'true' : undefined}
+              onClick={() => setCompareBg('dark-code')}
+            >
+              深色代码
+            </ChromeButton>
+            <Button
+              size="sm"
+              variant={autoChoreo ? 'primary' : 'secondary'}
+              onClick={() => setAutoChoreo((v) => !v)}
+            >
+              {autoChoreo ? <Pause size={13} aria-hidden="true" /> : <Play size={13} aria-hidden="true" />}
+              <span>{autoChoreo ? '暂停 8 态连播' : '全方案同步 8 态连播'}</span>
+            </Button>
+          </div>
+        </div>
+
+        {/* Synchronized 8-State Switcher Bar */}
+        <div className="hi0-crestraint__state-bar" role="toolbar" aria-label="同步切换 8 个动作状态">
+          {CHROMA_RING_STATES.map((st) => (
+            <ChromeButton
+              key={st.id}
+              className="hi0-cursor-lab__pill-btn hi0-cursor-lab__pill-btn--compact"
+              data-active={activeState === st.id ? 'true' : undefined}
+              onClick={() => selectHeroState(st.id)}
+            >
+              <span>{st.label}</span>
+            </ChromeButton>
+          ))}
+        </div>
+
+        {/* 6-Card Side-by-Side Comparison Matrix */}
+        <div className="hi0-crestraint__grid">
+          {CHROMA_CURSOR_VARIANTS.map((v) => {
+            const isPicked = selectedVariant === v.id;
+            return (
+              <ChromeButton
+                key={v.id}
+                className="hi0-crestraint__card"
+                data-active={isPicked ? 'true' : undefined}
+                data-variant-id={v.id}
+                onClick={() => {
+                  setSelectedVariant(v.id);
+                  setBurstSeq((n) => n + 1);
+                }}
+              >
+                <div className="hi0-crestraint__card-top">
+                  <span className="hi0-crestraint__badge" data-recommended={v.id === 'saltlake-teal' ? 'true' : undefined}>
+                    {v.badge}
+                  </span>
+                  <span className="hi0-crestraint__swatches" aria-hidden="true">
+                    {v.swatch.map((c, idx) => (
+                      <span key={idx} style={{ background: c }} />
+                    ))}
+                  </span>
+                </div>
+
+                <div className="hi0-crestraint__stage" data-bg={compareBg}>
+                  <div className="hi0-crestraint__macro">
+                    <ChromaticRingGlyph
+                      state={activeState}
+                      palette={palette}
+                      variant={v.id}
+                      size={78}
+                      slowMo={slowMo}
+                      burstSeq={burstSeq}
+                    />
+                  </div>
+                  <div className="hi0-crestraint__mini-ui" aria-hidden="true">
+                    <span className="hi0-crestraint__mini-label">24px 真实比例</span>
+                    <div className="hi0-crestraint__mini-bar">
+                      <span className="hi0-crestraint__mini-chip">保存</span>
+                      <span className="hi0-crestraint__mini-icon">×</span>
+                      <span className="hi0-crestraint__mini-cursor">
+                        <ChromaticRingGlyph
+                          state={activeState}
+                          palette={palette}
+                          variant={v.id}
+                          size={24}
+                          slowMo={slowMo}
+                          burstSeq={burstSeq}
+                        />
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="hi0-crestraint__meta">
+                  <strong className="hi0-crestraint__name">{v.label}</strong>
+                  <span className="hi0-crestraint__desc">{v.tagline}</span>
+                </div>
+              </ChromeButton>
+            );
+          })}
+        </div>
+
+        {/* Sharp vs Blunt 4x Crosshair Microscope + 1:1 Tiny-Button Precision Range */}
+        <div className="hi0-crestraint__precision-grid">
+          {/* Left: 4x Crosshair Hotspot Dissection */}
+          <div className="hi0-crestraint__dissect">
+            <div className="hi0-crestraint__subhead">
+              <Crosshair size={14} aria-hidden="true" />
+              <strong>尖端锚点 4x 微距剖析（红十字 = 真实 1px 点击落点）</strong>
+            </div>
+            <div className="hi0-crestraint__dissect-pair" data-bg={compareBg}>
+              <div className="hi0-crestraint__dissect-item">
+                <div className="hi0-crestraint__reticle-box">
+                  <span className="hi0-crestraint__axis-x" style={{ top: '13%' }} />
+                  <span className="hi0-crestraint__axis-y" style={{ left: '26%' }} />
+                  <ChromaticRingGlyph
+                    state="pointer"
+                    palette={palette}
+                    variant="full-chroma-blunt"
+                    size={116}
+                  />
+                </div>
+                <div className="hi0-crestraint__dissect-caption">
+                  <strong>旧版钝尖（halo 10 · round）</strong>
+                  <span>圆角厚白边把针尖包出 ~3px 钝头，点小钮明显“发肉”</span>
+                </div>
+              </div>
+
+              <div className="hi0-crestraint__dissect-item">
+                <div className="hi0-crestraint__reticle-box">
+                  <span className="hi0-crestraint__axis-x" style={{ top: '7.2%' }} />
+                  <span className="hi0-crestraint__axis-y" style={{ left: '23.0%' }} />
+                  <ChromaticRingGlyph
+                    state="pointer"
+                    palette={palette}
+                    variant={selectedVariant === 'full-chroma-blunt' || selectedVariant === 'minimal-dot' ? 'saltlake-teal' : selectedVariant}
+                    size={116}
+                  />
+                </div>
+                <div className="hi0-crestraint__dissect-caption">
+                  <strong>新版锐尖（halo 5.4 · miter 单廓）</strong>
+                  <span>0.75px 薄贴合白边 + 锐角外尖直指红十字，指哪打哪</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Right: 1:1 Real-Mouse Tiny-Button Precision Range */}
+          <div className="hi0-crestraint__range-wrap">
+            <div className="hi0-crestraint__subhead">
+              <strong>1:1 极小按钮手感实测台</strong>
+              <span className="hi0-crestraint__range-status">
+                当前试用：<b>{selectedVariantMeta.label}</b> · {lastHitLabel}
+              </span>
+            </div>
+
+            <div
+              ref={targetRangeRef}
+              className="hi0-crestraint__range"
+              data-bg={compareBg}
+              onPointerMove={handleRangeMove}
+              onPointerLeave={() => setRangePos(null)}
+            >
+              {/* Tiny Toolbar Row (18px icons) */}
+              <div className="hi0-crestraint__tiny-toolbar">
+                <span className="hi0-crestraint__tiny-group-label">18px 密集工具栏</span>
+                {(
+                  [
+                    { k: 'bold', label: '加粗', icon: <Bold size={11} /> },
+                    { k: 'italic', label: '斜体', icon: <Italic size={11} /> },
+                    { k: 'code', label: '代码', icon: <Code2 size={11} /> },
+                    { k: 'link', label: '链接', icon: <Link2 size={11} /> },
+                    { k: 'del', label: '删除', icon: <Trash2 size={11} /> },
+                  ] as const
+                ).map((btn) => (
+                  <ChromeButton
+                    key={btn.k}
+                    className="hi0-crestraint__tiny-btn"
+                    data-hit={hitTargets[btn.k] ? 'true' : undefined}
+                    onClick={() => triggerRangeClick(btn.label, btn.k)}
+                    aria-label={btn.label}
+                  >
+                    {btn.icon}
+                  </ChromeButton>
+                ))}
+              </div>
+
+              {/* Tiny Tab Chips with 14px close buttons */}
+              <div className="hi0-crestraint__tiny-tabs">
+                <span className="hi0-crestraint__tiny-group-label">14px 标签关闭钮</span>
+                {['App.tsx', 'proxy-fetch.ts', '2048.html'].map((name) => (
+                  <span key={name} className="hi0-crestraint__tiny-tab">
+                    <span>{name}</span>
+                    <ChromeButton
+                      className="hi0-crestraint__tiny-close"
+                      data-hit={hitTargets[`close-${name}`] ? 'true' : undefined}
+                      onClick={() => triggerRangeClick(`关闭 ${name}`, `close-${name}`)}
+                      aria-label={`关闭 ${name}`}
+                    >
+                      <X size={9} />
+                    </ChromeButton>
+                  </span>
+                ))}
+              </div>
+
+              {/* Tiny Checkboxes + Precision Bullseyes */}
+              <div className="hi0-crestraint__tiny-row">
+                <span className="hi0-crestraint__tiny-group-label">14px 复选框 &amp; 靶心</span>
+                {['c1', 'c2', 'c3'].map((cid, idx) => (
+                  <ChromeButton
+                    key={cid}
+                    className="hi0-crestraint__tiny-check"
+                    data-hit={hitTargets[cid] ? 'true' : undefined}
+                    onClick={() => triggerRangeClick(`复选框 #${idx + 1}`, cid)}
+                    aria-label={`复选框 ${idx + 1}`}
+                  >
+                    {hitTargets[cid] ? <Check size={9} strokeWidth={3} /> : null}
+                  </ChromeButton>
+                ))}
+                {[12, 16, 20].map((px) => (
+                  <ChromeButton
+                    key={px}
+                    className="hi0-crestraint__bullseye"
+                    style={{ width: `${px}px`, height: `${px}px` }}
+                    data-hit={hitTargets[`bull-${px}`] ? 'true' : undefined}
+                    onClick={() => triggerRangeClick(`${px}px 靶心`, `bull-${px}`)}
+                    aria-label={`${px}px 靶心`}
+                  >
+                    <span className="hi0-crestraint__bullseye-dot" />
+                  </ChromeButton>
+                ))}
+              </div>
+
+              {rangePos ? (
+                <div
+                  className="hi0-crestraint__range-cursor"
+                  data-anchor={selectedVariantMeta.tipStyle}
+                  style={{ left: `${rangePos.x}px`, top: `${rangePos.y}px` }}
+                >
+                  <ChromaticRingGlyph
+                    state={rangeState}
+                    palette={palette}
+                    variant={selectedVariant}
+                    size={26}
+                    slowMo={slowMo}
+                    burstSeq={rangeBurst}
+                  />
+                </div>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Global Palette & Speed Controls (Shared Across All Sections) */}
       <section className="hi0-clab__controls" aria-label="四色 AI Agent 指针全局控制条">
         <div className="hi0-clab__ctrl-group">
           <span className="hi0-clab__ctrl-label">四色盘</span>
@@ -174,7 +496,7 @@ export function ChromaticRingLab() {
       </section>
 
       {/* SECTION 1 (PRIMARY): Live End-to-End Hi0 Agent Workflow Theater */}
-      <AgentWorkflowTheater palette={palette} slowMo={slowMo} />
+      <AgentWorkflowTheater palette={palette} variant={selectedVariant} slowMo={slowMo} />
 
       {/* SECTION 2: 8-State Seamless Microscope Stage */}
       <section className="hi0-cursor-lab__section" aria-label="8 态无缝一体显微镜">
@@ -232,6 +554,7 @@ export function ChromaticRingLab() {
                 <ChromaticRingGlyph
                   state={activeState}
                   palette={palette}
+                  variant={selectedVariant}
                   size={126}
                   slowMo={slowMo}
                   burstSeq={burstSeq}
@@ -251,6 +574,7 @@ export function ChromaticRingLab() {
                   <ChromaticRingGlyph
                     state={activeState}
                     palette={palette}
+                    variant={selectedVariant}
                     size={28}
                     slowMo={slowMo}
                     burstSeq={burstSeq}
@@ -274,6 +598,7 @@ export function ChromaticRingLab() {
                     <ChromaticRingGlyph
                       state={item.id}
                       palette={palette}
+                      variant={selectedVariant}
                       size={32}
                       slowMo={slowMo}
                       burstSeq={selected ? burstSeq : 0}
@@ -415,6 +740,7 @@ export function ChromaticRingLab() {
           <div
             className="hi0-clab__live-actor"
             data-tip-anchored={isTipAnchored ? 'true' : undefined}
+            data-anchor={liveAnchorMode}
             style={{
               left: `${cursorPos.x}%`,
               top: `${cursorPos.y}%`,
@@ -423,7 +749,8 @@ export function ChromaticRingLab() {
             <ChromaticRingGlyph
               state={liveEffectiveState}
               palette={palette}
-              size={34}
+              variant={selectedVariant}
+              size={30}
               slowMo={slowMo}
               burstSeq={sandboxBurst}
             />
