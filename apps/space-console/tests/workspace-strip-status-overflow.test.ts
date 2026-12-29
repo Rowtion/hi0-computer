@@ -14,7 +14,6 @@ import {
 import { getLocale, setLocale } from '../src/i18n';
 import {
   getExternalDesktopId,
-  partitionExternalDesktops,
   resolveDesktopStatus,
 } from '../src/managed-agent/desktop-status';
 
@@ -135,36 +134,12 @@ test('resolveDesktopStatus maps all six MANAGED_SESSION_STATUSES and delivered p
   assert.equal(idle.terminalSummary, 'Task completed.');
 });
 
-test('partitionExternalDesktops caps inline at 4 and promotes an active overflow desktop into inline slots', () => {
-  const six = ['claude', 'codex', 'gemini', 'terminal', 'deepseek', 'qwen'].map((name) =>
-    makeExternalDesktop({
-      sessionId: `ext:${name}`,
-      client: name,
-      title: name,
-      displayName: name,
-    }),
+test('getExternalDesktopId normalizes external desktop ids cleanly', () => {
+  assert.equal(getExternalDesktopId(makeExternalDesktop({ sessionId: 'ext:claude' })), 'ext:claude');
+  assert.equal(
+    getExternalDesktopId(makeExternalDesktop({ sessionId: 'raw-1', client: 'codex' })),
+    'ext:codex',
   );
-
-  // Under limit: no overflow
-  const under = partitionExternalDesktops(six.slice(0, 4), 'home', 4);
-  assert.equal(under.inline.length, 4);
-  assert.equal(under.overflow.length, 0);
-
-  // Six desktops, active on home: first 4 inline, 5th & 6th in overflow
-  const defaultPart = partitionExternalDesktops(six, 'home', 4);
-  assert.deepEqual(
-    defaultPart.inline.map(getExternalDesktopId),
-    ['ext:claude', 'ext:codex', 'ext:gemini', 'ext:terminal'],
-  );
-  assert.deepEqual(defaultPart.overflow.map(getExternalDesktopId), ['ext:deepseek', 'ext:qwen']);
-
-  // Active on 5th desktop (deepseek): promoted into 4th inline slot; terminal moves to overflow
-  const promoted = partitionExternalDesktops(six, 'ext:deepseek', 4);
-  assert.deepEqual(
-    promoted.inline.map(getExternalDesktopId),
-    ['ext:claude', 'ext:codex', 'ext:gemini', 'ext:deepseek'],
-  );
-  assert.deepEqual(promoted.overflow.map(getExternalDesktopId), ['ext:terminal', 'ext:qwen']);
 });
 
 test('Hi0WorkspaceStrip renders error and cancelled states accurately across flow pill, terminal popover (without Stop), and Mission Control', async () => {
@@ -196,7 +171,7 @@ test('Hi0WorkspaceStrip renders error and cancelled states accurately across flo
     );
 
     assert.match(errorHtml, /data-execution-flow-trigger="true"[^>]*data-status="error"/);
-    assert.match(errorHtml, /<span class="hi0-workspace-strip__flow-text">Failed<\/span>/);
+    assert.match(errorHtml, /hi0-workspace-strip__flow-text[^>]*>[\s\S]*?Failed<\/span>/);
     assert.match(errorHtml, /data-execution-flow-popover="true"[^>]*data-status="error"/);
     assert.match(errorHtml, /class="hi0-execution-popover__status" data-status="error">Failed</);
     assert.match(errorHtml, /Task stopped with an error\./);
@@ -230,7 +205,7 @@ test('Hi0WorkspaceStrip renders error and cancelled states accurately across flo
     );
 
     assert.match(cancelledPopoverHtml, /data-execution-flow-trigger="true"[^>]*data-status="cancelled"/);
-    assert.match(cancelledPopoverHtml, /<span class="hi0-workspace-strip__flow-text">Stopped<\/span>/);
+    assert.match(cancelledPopoverHtml, /hi0-workspace-strip__flow-text[^>]*>[\s\S]*?Stopped<\/span>/);
     assert.match(
       cancelledPopoverHtml,
       /class="hi0-execution-popover__status" data-status="cancelled">Stopped</,
@@ -286,7 +261,7 @@ test('Hi0WorkspaceStrip renders error and cancelled states accurately across flo
   }
 });
 
-test('Hi0WorkspaceStrip renders 4 inline external tabs + +2 overflow menu and all 6 external cards in Mission Control', async () => {
+test('Hi0WorkspaceStrip shows total space count on left detached switcher button and all 6 external cards in Mission Control', async () => {
   const originalLocale = getLocale();
   await setLocale('en', { persist: false });
   try {
@@ -308,7 +283,7 @@ test('Hi0WorkspaceStrip renders 4 inline external tabs + +2 overflow menu and al
       }),
     );
 
-    const overflowHtml = renderToStaticMarkup(
+    const collapsedHtml = renderToStaticMarkup(
       React.createElement(Hi0WorkspaceStrip, {
         visible: true,
         activeDesktopId: 'home',
@@ -317,17 +292,13 @@ test('Hi0WorkspaceStrip renders 4 inline external tabs + +2 overflow menu and al
         artifactSessionIds: new Set<string>(),
         onSelectDesktop: () => undefined,
         onCloseTaskDesktop: () => undefined,
-        initialExternalOverflowOpen: true,
       }),
     );
 
-    // Strip has 4 inline tabs + +2 trigger
-    assert.match(overflowHtml, /data-external-overflow-trigger="true"[^>]*>\+2</);
-    assert.match(overflowHtml, /data-external-overflow-menu="true"/);
-    assert.match(overflowHtml, /role="menuitem"[^>]*data-desktop-id="ext:deepseek"/);
-    assert.match(overflowHtml, /role="menuitem"[^>]*data-desktop-id="ext:qwen"/);
-    assert.match(overflowHtml, /DeepSeek/);
-    assert.match(overflowHtml, /Qwen/);
+    // Left detached switcher button reflects total count (1 Home + 6 external = 7)
+    assert.match(collapsedHtml, /hi0-workspace-strip__spaces-orb/);
+    assert.match(collapsedHtml, /data-mission-control-trigger="true"/);
+    assert.match(collapsedHtml, /aria-label="7"/);
 
     // Mission Control displays all 6 external desktop cards without slicing
     const missionHtml = renderToStaticMarkup(

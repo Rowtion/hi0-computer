@@ -64,7 +64,7 @@ export function Hi0CraftLab() {
           <div>
             <h1 className="hi0-cursor-lab__title">Hi0 交互方案实验室</h1>
             <p className="hi0-cursor-lab__subtitle">
-              顶部胶囊 4 套方向 × Hi0 四色 AI Agent 指针（8 态无缝变形）
+              原版黑曜石灵动岛 + 左侧独立切屏圆钮 × Hi0 盐湖锐尖指针（8 态无缝变形）
             </p>
           </div>
         </div>

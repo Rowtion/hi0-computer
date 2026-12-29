@@ -538,8 +538,6 @@
   "workspaceStrip.terminalSummaryCancelled": "Task was stopped.",
   "workspaceStrip.terminalSummaryDelivered": "Deliverable is ready on this desktop.",
   "workspaceStrip.terminalSummaryCompleted": "Task completed.",
-  "workspaceStrip.externalOverflowAria": "Show {{count}} more external desktops",
-  "workspaceStrip.externalOverflowMenuAria": "More external desktops",
   "workspaceStrip.flowIdleLabel": "Execution Log",
   "workspaceStrip.flowEmptySteps": "No recent step logs for this space.",
   "workspaceStrip.switchSpacesAria": "Switch desktops (Ctrl+↑)",

@@ -7,9 +7,8 @@ import {
   useMemo,
   useRef,
   useState,
-  type CSSProperties,
-  type KeyboardEvent,
 } from 'react';
+import { m, useReducedMotion } from 'motion/react';
 import {
   AlertCircle,
   ArrowUpRight,
@@ -24,6 +23,13 @@ import {
   X,
 } from 'lucide-react';
 import type { ManagedDesktopDigestItem, ManagedSessionSummary } from '@hi0/protocol';
+import {
+  MorphingLabel,
+  PixelStatusMatrix,
+  RollingNumber,
+  resolvePixelVariantForPhase,
+  type PixelStatusVariant,
+} from '../agent-island/MotionPrimitives';
 import { OverlayDragStrip } from '../components/OverlayDragStrip';
 import { useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
@@ -37,7 +43,6 @@ import {
 import {
   getExternalDesktopId,
   isRunningOrWaitingStatus,
-  partitionExternalDesktops,
   resolveDesktopStatus,
 } from './desktop-status';
 import type { ManagedStreamingTurnState, ManagedTurnHeartbeat } from './types';
@@ -69,13 +74,12 @@ function formatElapsedClock(ms: number): string {
 /**
  * Compresses verbose prompt-derived task titles (e.g. `"2048 冲高分"` or
  * `"现在全力以最快速度冲击最高分，把 2048 刷爆"`) into a crisp, scan-friendly desktop tag
- * (`"2048"`, `"暗夜幸存者"`, `"HN 调研看板"`) for the left desktop tab zone while preserving
- * the full title on hover tooltips and popovers.
+ * (`"2048"`, `"暗夜幸存者"`, `"HN 调研看板"`) while preserving the full title on hover tooltips
+ * and popovers.
  */
 function summarizeCompactDesktopLabel(rawTitle: string): string {
   const clean = rawTitle.replace(/\s+/g, ' ').trim();
   if (!clean) return '';
-  // Prefer crisp known app/game/product token when paired with action/goal words (e.g. "2048 冲高分" -> "2048")
   const tokenMatch = clean.match(
     /\b(2048|Tetris|Chess|Snake|Spotify|GitHub|Figma|Notion|Linear|Slack|YouTube\s*Music|YouTube|Twitter|Reddit|Wikipedia|Excalidraw|VS\s*Code|Hacker\s*News)\b/i,
   );
@@ -100,10 +104,55 @@ function summarizeCompactDesktopLabel(rawTitle: string): string {
     .replace(/[，。！？,.!?;；：:]+.*$/, '')
     .trim();
   const base = stripped || clean;
-  // Compact to <= 8 CJK chars or <= 14 Latin chars
   const hasCjk = /[\u4e00-\u9fff]/.test(base);
   const maxLen = hasCjk ? 8 : 14;
   return base.length > maxLen ? `${base.slice(0, maxLen - 1)}…` : base;
+}
+
+function resolveIslandPixelVariant(
+  streaming: ManagedStreamingTurnState | null,
+  status: string | null | undefined,
+): PixelStatusVariant {
+  if (status === 'waiting_human' || status === 'waiting_question') {
+    return resolvePixelVariantForPhase('wait');
+  }
+  const tools = streaming?.tools ?? [];
+  for (let i = tools.length - 1; i >= 0; i -= 1) {
+    const tool = tools[i];
+    if (tool?.status !== 'running') continue;
+    const name = tool.toolName.toLowerCase();
+    if (
+      name.includes('script') ||
+      name.includes('execute') ||
+      name.includes('shell') ||
+      name.includes('bash') ||
+      name.includes('test')
+    ) {
+      return resolvePixelVariantForPhase('run');
+    }
+    if (
+      name.includes('desktop_input') ||
+      name.includes('browser_action') ||
+      name.includes('ui_act') ||
+      name.includes('click') ||
+      name.includes('type') ||
+      name.includes('edit') ||
+      name.includes('write')
+    ) {
+      return resolvePixelVariantForPhase('gui');
+    }
+    if (
+      name.includes('observe') ||
+      name.includes('open_url') ||
+      name.includes('search') ||
+      name.includes('browse') ||
+      name.includes('read') ||
+      name.includes('fetch')
+    ) {
+      return resolvePixelVariantForPhase('browse');
+    }
+  }
+  return resolvePixelVariantForPhase(null);
 }
 
 export interface Hi0WorkspaceStripProps {
@@ -132,19 +181,21 @@ export interface Hi0WorkspaceStripProps {
   onNewTask?: () => void;
   onPopoverOpenChange?: (open: boolean) => void;
   initialFlowPopoverOpen?: boolean;
-  initialExternalOverflowOpen?: boolean;
   initialOverviewOpen?: boolean;
 }
 
 /**
- * Top Floating Agent-Task Spaces Bar + Calm Matte Execution Flow Popover
- * + macOS Mission Control Spaces Overview (`⊞` / `Ctrl+↑`).
+ * Top Floating Split Dynamic Island:
+ * - Left detached round button (`[⊞ N]`): dedicated desktop switcher opening macOS Mission Control.
+ * - Main original Dark-Obsidian Dynamic Island: spring-morphing live status pill with 5×5
+ *   `PixelStatusMatrix`, `MorphingLabel`, `RollingNumber`, inline Stop pill, and expandable
+ *   obsidian Execution Flow Popover (always clickable to review logs even when idle).
  *
  * Design invariants:
  * - Strictly centered (`left: 50%`); never shifts left when Right IM Drawer opens.
  * - Hidden completely when idle/alone on Home (`主空间`).
- * - Unified Cloud × Abyss + M3 frosted OS shell material (`--hi0-os-pill-bg`, `--hi0-os-surface-blur`, `0.5px` top rim light) with ZERO rainbow borders.
- * - ZERO duplicate `••` Spirit Orb icons (Home uses `<Home />` + semantic label `主空间`).
+ * - Canonical dark-obsidian tokens (`[data-hi0-scope="dark-obsidian"]`, zero raw blur literals,
+ *   zero rainbow borders).
  */
 export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
   visible,
@@ -166,27 +217,19 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
   onNewTask,
   onPopoverOpenChange,
   initialFlowPopoverOpen = false,
-  initialExternalOverflowOpen = false,
   initialOverviewOpen = false,
 }: Hi0WorkspaceStripProps) {
   const { t } = useI18n();
   const translate = t as unknown as (key: string, params?: Record<string, string | number>) => string;
   const hostRef = useRef<HTMLElement | null>(null);
-  const listRef = useRef<HTMLDivElement | null>(null);
-  const overflowTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const overflowMenuRef = useRef<HTMLDivElement | null>(null);
+  const reducedMotion = useReducedMotion() ?? false;
 
   const [flowPopoverOpen, setFlowPopoverOpen] = useState(initialFlowPopoverOpen);
   const [selectedFlowSessionId, setSelectedFlowSessionId] = useState<string | null>(null);
-  const [externalOverflowOpen, setExternalOverflowOpen] = useState(initialExternalOverflowOpen);
   const [overviewOpen, setOverviewOpen] = useState(initialOverviewOpen);
   const [confirmCloseSessionId, setConfirmCloseSessionId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  const { inline: visibleExternal, overflow: overflowExternal } = useMemo(
-    () => partitionExternalDesktops(externalDesktops, activeDesktopId, 4),
-    [activeDesktopId, externalDesktops],
-  );
   const hasMainActive = Boolean(mainRunningTask && isRunningOrWaitingStatus(mainRunningTask.status));
   const hasDynamicDesktops =
     taskDesktops.length > 0 || externalDesktops.length > 0 || hasMainActive;
@@ -205,7 +248,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
   );
 
   // Keep a valid focused task for the Execution Flow Popover even when all tasks have finished
-  // so the user can always inspect recent execution flow logs from the persistent center segment.
+  // so the user can always inspect recent execution flow logs from the Dynamic Island.
   const resolvedFlowTask = useMemo(() => {
     const pool = activeTasks.length > 0 ? activeTasks : flowPool;
     if (pool.length === 0) return null;
@@ -221,28 +264,17 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     return pool[0] ?? null;
   }, [activeDesktopId, activeTasks, flowPool, mainRunningTask, selectedFlowSessionId]);
 
+  const activeExternalDesktop = useMemo(
+    () => externalDesktops.find((ext) => getExternalDesktopId(ext) === activeDesktopId) ?? null,
+    [activeDesktopId, externalDesktops],
+  );
+
   // Auto-close popover only when no spaces remain
   useEffect(() => {
     if (!hasDynamicDesktops && flowPopoverOpen) {
       setFlowPopoverOpen(false);
     }
   }, [flowPopoverOpen, hasDynamicDesktops]);
-
-  // Auto-close external overflow menu when overflow empties
-  useEffect(() => {
-    if (overflowExternal.length === 0 && externalOverflowOpen) {
-      setExternalOverflowOpen(false);
-    }
-  }, [externalOverflowOpen, overflowExternal.length]);
-
-  // Focus first item when external overflow menu opens
-  useEffect(() => {
-    if (!externalOverflowOpen) return;
-    const firstItem = overflowMenuRef.current?.querySelector<HTMLButtonElement>(
-      'button[role="menuitem"]:not(:disabled)',
-    );
-    firstItem?.focus();
-  }, [externalOverflowOpen]);
 
   // Live 1s elapsed clock ONLY while popover or overview is open and tasks are running
   useEffect(() => {
@@ -254,18 +286,17 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
 
   // Close popovers on outside click
   useEffect(() => {
-    if (!flowPopoverOpen && !externalOverflowOpen && !confirmCloseSessionId) return;
+    if (!flowPopoverOpen && !confirmCloseSessionId) return;
     const onPointerDown = (ev: PointerEvent) => {
       const host = hostRef.current;
       if (host && ev.target instanceof Node && !host.contains(ev.target)) {
         setFlowPopoverOpen(false);
-        setExternalOverflowOpen(false);
         setConfirmCloseSessionId(null);
       }
     };
     window.addEventListener('pointerdown', onPointerDown);
     return () => window.removeEventListener('pointerdown', onPointerDown);
-  }, [confirmCloseSessionId, externalOverflowOpen, flowPopoverOpen]);
+  }, [confirmCloseSessionId, flowPopoverOpen]);
 
   // Dismiss open popovers, close confirmations, and Mission Control overview when receding behind a modal
   useEffect(() => {
@@ -283,7 +314,6 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
         if (shouldYieldGlobalShortcut(ev)) return;
         ev.preventDefault();
         setFlowPopoverOpen(false);
-        setExternalOverflowOpen(false);
         setConfirmCloseSessionId(null);
         setOverviewOpen((prev) => !prev);
       }
@@ -293,17 +323,11 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
   }, [hasDynamicDesktops, receded, visible]);
 
   useEscapeLayer(
-    !receded &&
-      (overviewOpen || flowPopoverOpen || externalOverflowOpen || Boolean(confirmCloseSessionId)),
+    !receded && (overviewOpen || flowPopoverOpen || Boolean(confirmCloseSessionId)),
     ESCAPE_LAYER_PRIORITY.LAUNCHER,
     () => {
       if (confirmCloseSessionId) {
         setConfirmCloseSessionId(null);
-        return true;
-      }
-      if (externalOverflowOpen) {
-        setExternalOverflowOpen(false);
-        overflowTriggerRef.current?.focus();
         return true;
       }
       if (flowPopoverOpen) {
@@ -318,76 +342,12 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     },
   );
 
-  const handleOverflowMenuKeyDown = useCallback((ev: KeyboardEvent<HTMLDivElement>) => {
-    const key = ev.key;
-    if (key !== 'ArrowDown' && key !== 'ArrowUp' && key !== 'Home' && key !== 'End') {
-      return;
-    }
-    const container = overflowMenuRef.current;
-    if (!container) return;
-    const items = Array.from(
-      container.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)'),
-    );
-    if (items.length === 0) return;
-    const currentIdx = items.findIndex((el) => el === document.activeElement);
-
-    ev.preventDefault();
-    let nextIdx = 0;
-    if (key === 'ArrowDown') nextIdx = currentIdx < 0 ? 0 : (currentIdx + 1) % items.length;
-    else if (key === 'ArrowUp')
-      nextIdx = currentIdx <= 0 ? items.length - 1 : (currentIdx - 1) % items.length;
-    else if (key === 'Home') nextIdx = 0;
-    else if (key === 'End') nextIdx = items.length - 1;
-
-    items[nextIdx]?.focus();
-  }, []);
-
-  const handleTabKeyDown = useCallback((ev: KeyboardEvent<HTMLDivElement>) => {
-    const key = ev.key;
-    if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'Home' && key !== 'End') {
-      return;
-    }
-    const container = listRef.current;
-    if (!container) return;
-    const tabs = Array.from(
-      container.querySelectorAll<HTMLButtonElement>('button[role="tab"]:not(:disabled)'),
-    );
-    if (tabs.length <= 1) return;
-    const currentIdx = tabs.findIndex((el) => el === document.activeElement);
-    if (currentIdx < 0) return;
-
-    ev.preventDefault();
-    let nextIdx = currentIdx;
-    if (key === 'ArrowRight') nextIdx = (currentIdx + 1) % tabs.length;
-    else if (key === 'ArrowLeft') nextIdx = (currentIdx - 1 + tabs.length) % tabs.length;
-    else if (key === 'Home') nextIdx = 0;
-    else if (key === 'End') nextIdx = tabs.length - 1;
-
-    const target = tabs[nextIdx];
-    if (target) {
-      target.focus();
-      target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-    }
-  }, []);
-
   const getTaskDisplayTitle = useCallback(
     (sess: ManagedSessionSummary): string =>
       artifactTitlesBySessionId?.get(sess.id)?.trim() ||
       sess.title?.trim() ||
       t('managed.reopenSessionFallback'),
     [artifactTitlesBySessionId, t],
-  );
-
-  const handleRequestCloseTask = useCallback(
-    (sess: ManagedSessionSummary) => {
-      if (isRunningOrWaitingStatus(sess.status)) {
-        setConfirmCloseSessionId(sess.id);
-        return;
-      }
-      setConfirmCloseSessionId(null);
-      onCloseTaskDesktop(sess.id);
-    },
-    [onCloseTaskDesktop],
   );
 
   const handleConfirmStopAndClose = useCallback(
@@ -412,7 +372,6 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
       !receded &&
       hasDynamicDesktops &&
       ((effectiveFlowPopoverOpen && !effectiveConfirmTargetTask) ||
-        (externalOverflowOpen && overflowExternal.length > 0 && !effectiveConfirmTargetTask) ||
         effectiveConfirmTargetTask ||
         effectiveOverviewOpen),
   );
@@ -442,9 +401,13 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
       )
     : null;
   const isFlowActive = Boolean(resolvedFlowTask && flowStatus?.isActive);
+  const isWaitingHuman =
+    resolvedFlowTask?.status === 'waiting_human' ||
+    resolvedFlowTask?.status === 'waiting_question';
   const resolvedFlowDotStatus = flowStatus
     ? flowStatus.dotStatus
-    : externalDesktops.some((e) => e.status === 'running')
+    : activeExternalDesktop?.status === 'running' ||
+        externalDesktops.some((e) => e.status === 'running')
       ? 'running'
       : 'idle';
   const flowStreaming = resolvedFlowTask ? (streamingBySession?.[resolvedFlowTask.id] ?? null) : null;
@@ -453,11 +416,15 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     resolvedFlowTask && isFlowActive
       ? resolveLiveTaskPhaseLabel(flowStreaming, flowHeartbeat, translate)
       : '';
-  const flowPillLabel = flowStatus
-    ? isFlowActive
-      ? flowPhaseLabel
-      : flowStatus.shortLabel
-    : translate('workspaceStrip.flowIdleLabel');
+  const flowPillLabel = activeExternalDesktop
+    ? activeExternalDesktop.status === 'running'
+      ? translate('workspaceStrip.runningLabel')
+      : translate('workspaceStrip.flowIdleLabel')
+    : flowStatus
+      ? isFlowActive
+        ? flowPhaseLabel
+        : flowStatus.shortLabel
+      : translate('workspaceStrip.flowIdleLabel');
   const flowStartedAt = flowStreaming?.startedAt || resolvedFlowTask?.updatedAt || nowMs;
   const flowElapsedMs = Math.max(flowHeartbeat?.elapsedMs ?? 0, nowMs - flowStartedAt);
   const flowSteps = isFlowActive
@@ -466,6 +433,58 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
   const flowTerminalPreview =
     resolvedFlowTask && !isFlowActive ? (resolvedFlowTask.lastMessagePreview?.trim() ?? '') : '';
   const totalSpacesCount = 1 + taskDesktops.length + externalDesktops.length;
+
+  // Compact desktop context tag inside the obsidian Dynamic Island (e.g. "2048" or "Claude Code")
+  const islandSpaceTag = activeExternalDesktop
+    ? activeExternalDesktop.displayName ||
+      activeExternalDesktop.title ||
+      activeExternalDesktop.client ||
+      'Agent'
+    : resolvedFlowTask && resolvedFlowTask.sessionKind !== 'main'
+      ? summarizeCompactDesktopLabel(getTaskDisplayTitle(resolvedFlowTask))
+      : null;
+
+  const activeExternalBrandId = activeExternalDesktop
+    ? mapExternalClientToProviderIcon(activeExternalDesktop.client ?? activeExternalDesktop.title)
+    : null;
+
+  // Original Dynamic Island visual state (working blue rim / alert amber rim / error / serene ready)
+  const islandVisualState: 'working' | 'alert' | 'error' | 'ready' = isWaitingHuman
+    ? 'alert'
+    : resolvedFlowDotStatus === 'error'
+      ? 'error'
+      : isFlowActive || activeExternalDesktop?.status === 'running'
+        ? 'working'
+        : 'ready';
+
+  const islandPixelVariant = resolveIslandPixelVariant(
+    flowStreaming,
+    resolvedFlowTask?.status ?? (activeExternalDesktop?.status === 'running' ? 'running' : null),
+  );
+  const showPixelMatrix = isFlowActive || activeExternalDesktop?.status === 'running';
+  const showInlineStop = Boolean(
+    isFlowActive && !isWaitingHuman && !activeExternalDesktop && resolvedFlowTask && onCancelTask,
+  );
+
+  // Subtle background-space indicator on the left [⊞ N] round button when another desktop is waiting/running
+  const otherSpaceAttention: 'waiting' | 'running' | null = useMemo(() => {
+    const hasWaitingElsewhere = taskDesktops.some(
+      (s) =>
+        s.id !== activeDesktopId &&
+        (s.status === 'waiting_human' || s.status === 'waiting_question'),
+    );
+    if (hasWaitingElsewhere) return 'waiting';
+    const hasRunningElsewhere =
+      taskDesktops.some((s) => s.id !== activeDesktopId && s.status === 'running') ||
+      externalDesktops.some(
+        (e) => getExternalDesktopId(e) !== activeDesktopId && e.status === 'running',
+      );
+    return hasRunningElsewhere ? 'running' : null;
+  }, [activeDesktopId, externalDesktops, taskDesktops]);
+
+  const diSpring = reducedMotion
+    ? { duration: 0.12 }
+    : { type: 'spring' as const, stiffness: 400, damping: 30, mass: 0.8 };
 
   return (
     <>
@@ -479,322 +498,173 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
       >
         <div className="hi0-workspace-strip-shell">
           <div
-            className="hi0-workspace-strip"
+            className="hi0-workspace-strip-row"
             role="toolbar"
             aria-label={t('workspaceStrip.aria' as never)}
           >
-            {/* Zone 1 (Left): Compact Desktop Tags */}
-            <div
-              ref={listRef}
-              className="hi0-workspace-strip__zone hi0-workspace-strip__zone--spaces"
-              role="tablist"
-              aria-label={t('workspaceStrip.aria' as never)}
-              onKeyDown={handleTabKeyDown}
+            {/* Left Detached Round Desktop Switcher Button ([⊞ N]) */}
+            <ChromeButton
+              className="hi0-workspace-strip__spaces-orb"
+              data-hi0-scope="dark-obsidian"
+              data-mission-control-trigger="true"
+              data-open={overviewOpen ? 'true' : undefined}
+              data-multi={totalSpacesCount > 1 ? 'true' : undefined}
+              data-attention={otherSpaceAttention ?? undefined}
+              aria-label={t('workspaceStrip.switchSpacesAria' as never)}
+              aria-expanded={overviewOpen}
+              title={t('workspaceStrip.switchSpacesAria' as never)}
+              onClick={() => {
+                setFlowPopoverOpen(false);
+                setConfirmCloseSessionId(null);
+                setOverviewOpen((prev) => !prev);
+              }}
             >
-              <ChromeButton
-                role="tab"
-                aria-selected={homeActive}
-                tabIndex={homeActive ? 0 : -1}
-                className="hi0-workspace-strip__tab hi0-workspace-strip__tab--home"
-                data-desktop-id="home"
-                data-active={homeActive ? 'true' : undefined}
-                title={t('shellRail.homeAria' as never)}
-                onClick={() => {
-                  setFlowPopoverOpen(false);
-                  setExternalOverflowOpen(false);
-                  setConfirmCloseSessionId(null);
-                  onSelectDesktop('home');
-                }}
-              >
-                <Home size={14} strokeWidth={homeActive ? 2.15 : 1.8} aria-hidden="true" />
-                <span className="hi0-workspace-strip__label">
-                  {t('workspaceStrip.homeLabel' as never)}
+              <LayoutGrid size={15} strokeWidth={2} aria-hidden="true" />
+              {totalSpacesCount > 1 ? (
+                <span className="hi0-workspace-strip__switcher-count tabular-nums">
+                  <RollingNumber value={String(totalSpacesCount)} />
                 </span>
-              </ChromeButton>
-
-              {taskDesktops.map((sess, idx) => {
-                const slot = sess.desktopSlot && sess.desktopSlot > 0 ? sess.desktopSlot : idx + 1;
-                const isActive = activeDesktopId === sess.id;
-                const status = resolveDesktopStatus(
-                  sess.status,
-                  artifactSessionIds.has(sess.id),
-                  translate,
-                );
-                const dotStatus = status.dotStatus;
-                const label = getTaskDisplayTitle(sess);
-
-                return (
-                  <div
-                    key={sess.id}
-                    className="hi0-workspace-strip__item"
-                    data-active={isActive ? 'true' : undefined}
-                    data-status={dotStatus}
-                  >
-                    <ChromeButton
-                      role="tab"
-                      aria-selected={isActive}
-                      tabIndex={isActive ? 0 : -1}
-                      className="hi0-workspace-strip__tab"
-                      data-desktop-id={sess.id}
-                      data-desktop-slot={slot}
-                      data-active={isActive ? 'true' : undefined}
-                      data-status={dotStatus !== 'idle' ? dotStatus : undefined}
-                      title={label}
-                      onClick={() => {
-                        setConfirmCloseSessionId(null);
-                        setExternalOverflowOpen(false);
-                        if (isActive && status.isActive) {
-                          setSelectedFlowSessionId(sess.id);
-                          setFlowPopoverOpen((prev) => !prev);
-                        } else {
-                          setFlowPopoverOpen(false);
-                          onSelectDesktop(sess.id);
-                        }
-                      }}
-                    >
-                      <span
-                        className="hi0-workspace-strip__dot"
-                        data-status={dotStatus}
-                        aria-hidden="true"
-                      />
-                      <span className="hi0-workspace-strip__label">
-                        {summarizeCompactDesktopLabel(label)}
-                      </span>
-                    </ChromeButton>
-
-                    <ChromeButton
-                      className="hi0-workspace-strip__close"
-                      aria-label={t('workspaceStrip.closeSpaceAria' as never, { title: label })}
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        handleRequestCloseTask(sess);
-                      }}
-                    >
-                      <X size={12} strokeWidth={2.2} aria-hidden="true" />
-                    </ChromeButton>
-                  </div>
-                );
-              })}
-
-              {visibleExternal.length > 0 ? (
-                <>
-                  <span className="hi0-workspace-strip__divider" aria-hidden="true" />
-                  {visibleExternal.map((ext) => {
-                    const extId = getExternalDesktopId(ext);
-                    const isActive = activeDesktopId === extId;
-                    const brandId = mapExternalClientToProviderIcon(ext.client ?? ext.title);
-                    const name = ext.displayName || ext.title || ext.client || 'Agent';
-                    const dotStyle = ext.color
-                      ? ({ '--hi0-ext-dot-color': ext.color } as CSSProperties)
-                      : undefined;
-
-                    return (
-                      <ChromeButton
-                        key={extId}
-                        role="tab"
-                        aria-selected={isActive}
-                        tabIndex={isActive ? 0 : -1}
-                        className="hi0-workspace-strip__tab hi0-workspace-strip__tab--external"
-                        data-desktop-id={extId}
-                        data-external-client={ext.client ?? ext.title}
-                        data-active={isActive ? 'true' : undefined}
-                        title={t('shellRail.externalDesktopAria' as never, { name })}
-                        onClick={() => {
-                          setFlowPopoverOpen(false);
-                          setExternalOverflowOpen(false);
-                          setConfirmCloseSessionId(null);
-                          onSelectDesktop(extId);
-                        }}
-                      >
-                        <span className="hi0-workspace-strip__brand" aria-hidden="true">
-                          {brandId ? (
-                            <Suspense fallback={<Bot size={14} strokeWidth={1.8} aria-hidden="true" />}>
-                              <ProviderBrandIcon providerId={brandId} size={14} />
-                            </Suspense>
-                          ) : (ext.client ?? '').toLowerCase().includes('terminal') ? (
-                            <Terminal size={14} strokeWidth={1.8} aria-hidden="true" />
-                          ) : (
-                            <Bot size={14} strokeWidth={1.8} aria-hidden="true" />
-                          )}
-                        </span>
-                        <span className="hi0-workspace-strip__label">{name}</span>
-                        <span
-                          className="hi0-workspace-strip__dot"
-                          data-status={ext.status === 'running' ? 'running' : 'external'}
-                          style={dotStyle}
-                          aria-hidden="true"
-                        />
-                      </ChromeButton>
-                    );
-                  })}
-                  {overflowExternal.length > 0 ? (
-                    <ChromeButton
-                      ref={overflowTriggerRef}
-                      className="hi0-workspace-strip__overflow-btn tabular-nums"
-                      data-external-overflow-trigger="true"
-                      data-open={externalOverflowOpen ? 'true' : undefined}
-                      aria-haspopup="menu"
-                      aria-expanded={externalOverflowOpen}
-                      aria-label={translate('workspaceStrip.externalOverflowAria', {
-                        count: overflowExternal.length,
-                      })}
-                      title={translate('workspaceStrip.externalOverflowAria', {
-                        count: overflowExternal.length,
-                      })}
-                      onKeyDown={(ev) => {
-                        if (ev.key === 'ArrowDown' && !externalOverflowOpen) {
-                          ev.preventDefault();
-                          setFlowPopoverOpen(false);
-                          setOverviewOpen(false);
-                          setConfirmCloseSessionId(null);
-                          setExternalOverflowOpen(true);
-                        }
-                      }}
-                      onClick={() => {
-                        setConfirmCloseSessionId(null);
-                        setFlowPopoverOpen(false);
-                        setOverviewOpen(false);
-                        setExternalOverflowOpen((prev) => !prev);
-                      }}
-                    >
-                      +{overflowExternal.length}
-                    </ChromeButton>
-                  ) : null}
-                </>
               ) : null}
-            </div>
+              {otherSpaceAttention ? (
+                <span
+                  className="hi0-workspace-strip__orb-attention"
+                  data-attention={otherSpaceAttention}
+                  aria-hidden="true"
+                />
+              ) : null}
+            </ChromeButton>
 
-            <span className="hi0-workspace-strip__divider" role="separator" aria-orientation="vertical" />
-
-            {/* Zone 2 (Center): Persistent Execution Status / Flow History Trigger */}
-            <div className="hi0-workspace-strip__zone hi0-workspace-strip__zone--flow">
+            {/* Main Original Obsidian Dynamic Island */}
+            <m.div
+              layout={!reducedMotion}
+              transition={{ layout: diSpring }}
+              className="hi0-workspace-strip"
+              data-hi0-scope="dark-obsidian"
+              data-state={islandVisualState}
+              data-open={effectiveFlowPopoverOpen ? 'true' : undefined}
+            >
               <ChromeButton
                 className="hi0-workspace-strip__flow-pill"
                 data-execution-flow-trigger="true"
                 data-running={isFlowActive ? 'true' : undefined}
                 data-status={resolvedFlowDotStatus}
-                data-open={flowPopoverOpen ? 'true' : undefined}
+                data-open={effectiveFlowPopoverOpen ? 'true' : undefined}
                 aria-label={t('workspaceStrip.executionFlowAria' as never)}
-                aria-expanded={flowPopoverOpen}
+                aria-expanded={effectiveFlowPopoverOpen}
                 title={
-                  resolvedFlowTask && flowStatus
-                    ? isFlowActive
-                      ? flowPhaseLabel || getTaskDisplayTitle(resolvedFlowTask)
-                      : `${getTaskDisplayTitle(resolvedFlowTask)} · ${flowStatus.shortLabel}`
-                    : flowPillLabel
+                  activeExternalDesktop
+                    ? `${islandSpaceTag ?? 'Agent'} · ${flowPillLabel}`
+                    : resolvedFlowTask && flowStatus
+                      ? isFlowActive
+                        ? `${getTaskDisplayTitle(resolvedFlowTask)} · ${flowPhaseLabel}`
+                        : `${getTaskDisplayTitle(resolvedFlowTask)} · ${flowStatus.shortLabel}`
+                      : flowPillLabel
                 }
                 onClick={() => {
                   setConfirmCloseSessionId(null);
-                  setExternalOverflowOpen(false);
                   setOverviewOpen(false);
                   setFlowPopoverOpen((prev) => !prev);
                 }}
               >
-                <span
-                  className="hi0-workspace-strip__dot"
-                  data-status={resolvedFlowDotStatus}
-                  aria-hidden="true"
-                />
-                <span className="hi0-workspace-strip__flow-text">{flowPillLabel}</span>
-                {activeTasks.length > 1 ? (
-                  <span className="hi0-workspace-strip__count tabular-nums">
-                    {activeTasks.length}
-                  </span>
-                ) : null}
-                <ChevronDown size={13} strokeWidth={2.1} aria-hidden="true" />
-              </ChromeButton>
-            </div>
-
-            <span className="hi0-workspace-strip__divider" role="separator" aria-orientation="vertical" />
-
-            {/* Zone 3 (Right): Desktop Spaces Switcher Button */}
-            <div className="hi0-workspace-strip__zone hi0-workspace-strip__zone--switcher">
-              <ChromeButton
-                className="hi0-workspace-strip__icon-btn"
-                data-mission-control-trigger="true"
-                data-open={overviewOpen ? 'true' : undefined}
-                aria-label={t('workspaceStrip.switchSpacesAria' as never)}
-                aria-expanded={overviewOpen}
-                title={t('workspaceStrip.switchSpacesAria' as never)}
-                onClick={() => {
-                  setFlowPopoverOpen(false);
-                  setExternalOverflowOpen(false);
-                  setConfirmCloseSessionId(null);
-                  setOverviewOpen((prev) => !prev);
-                }}
-              >
-                <LayoutGrid size={14} strokeWidth={1.95} aria-hidden="true" />
-                {totalSpacesCount > 1 ? (
-                  <span className="hi0-workspace-strip__switcher-count tabular-nums">
-                    {totalSpacesCount}
-                  </span>
-                ) : null}
-              </ChromeButton>
-            </div>
-          </div>
-
-          {/* External desktop overflow dropdown menu */}
-          {externalOverflowOpen && overflowExternal.length > 0 && !confirmTargetTask ? (
-            <div
-              ref={overflowMenuRef}
-              className="hi0-external-overflow-popover"
-              role="menu"
-              data-external-overflow-menu="true"
-              aria-label={t('workspaceStrip.externalOverflowMenuAria' as never)}
-              onKeyDown={handleOverflowMenuKeyDown}
-            >
-              {overflowExternal.map((ext) => {
-                const extId = getExternalDesktopId(ext);
-                const brandId = mapExternalClientToProviderIcon(ext.client ?? ext.title);
-                const name = ext.displayName || ext.title || ext.client || 'Agent';
-                const dotStyle = ext.color
-                  ? ({ '--hi0-ext-dot-color': ext.color } as CSSProperties)
-                  : undefined;
-
-                return (
-                  <ChromeButton
-                    key={extId}
-                    role="menuitem"
-                    className="hi0-external-overflow-popover__item"
-                    data-desktop-id={extId}
-                    data-external-client={ext.client ?? ext.title}
-                    onClick={() => {
-                      setExternalOverflowOpen(false);
-                      setFlowPopoverOpen(false);
-                      setConfirmCloseSessionId(null);
-                      onSelectDesktop(extId);
-                    }}
-                  >
-                    <span className="hi0-external-overflow-popover__item-main">
-                      <span className="hi0-workspace-strip__brand" aria-hidden="true">
-                        {brandId ? (
-                          <Suspense fallback={<Bot size={14} strokeWidth={1.8} aria-hidden="true" />}>
-                            <ProviderBrandIcon providerId={brandId} size={14} />
-                          </Suspense>
-                        ) : (ext.client ?? '').toLowerCase().includes('terminal') ? (
-                          <Terminal size={14} strokeWidth={1.8} aria-hidden="true" />
-                        ) : (
-                          <Bot size={14} strokeWidth={1.8} aria-hidden="true" />
-                        )}
-                      </span>
-                      <span className="hi0-external-overflow-popover__item-label">{name}</span>
+                <span className="hi0-di-island__left">
+                  {activeExternalDesktop ? (
+                    <span
+                      className="hi0-di-island__avatar"
+                      data-working={activeExternalDesktop.status === 'running' ? 'true' : undefined}
+                      aria-hidden="true"
+                    >
+                      {activeExternalBrandId ? (
+                        <Suspense fallback={<Bot size={13} strokeWidth={1.9} aria-hidden="true" />}>
+                          <ProviderBrandIcon providerId={activeExternalBrandId} size={13} />
+                        </Suspense>
+                      ) : (activeExternalDesktop.client ?? '').toLowerCase().includes('terminal') ? (
+                        <Terminal size={13} strokeWidth={1.9} aria-hidden="true" />
+                      ) : (
+                        <Bot size={13} strokeWidth={1.9} aria-hidden="true" />
+                      )}
                     </span>
+                  ) : isFlowActive && !isWaitingHuman ? (
+                    <span
+                      className="hi0-di-island__avatar"
+                      data-working="true"
+                      aria-hidden="true"
+                    >
+                      <span className="hi0-di-island__core-dot" />
+                    </span>
+                  ) : (
                     <span
                       className="hi0-workspace-strip__dot"
-                      data-status={ext.status === 'running' ? 'running' : 'external'}
-                      style={dotStyle}
+                      data-status={resolvedFlowDotStatus}
                       aria-hidden="true"
                     />
-                  </ChromeButton>
-                );
-              })}
-            </div>
-          ) : null}
+                  )}
 
-          {/* Running-task close guard confirmation bar (calm matte surface) */}
+                  {islandSpaceTag ? (
+                    <>
+                      <span className="hi0-di-island__space-tag">{islandSpaceTag}</span>
+                      <span className="hi0-di-island__sep" aria-hidden="true">
+                        ·
+                      </span>
+                    </>
+                  ) : null}
+
+                  <MorphingLabel
+                    text={flowPillLabel}
+                    className="hi0-workspace-strip__flow-text"
+                    title={flowPillLabel}
+                  />
+                </span>
+
+                <span className="hi0-di-island__right">
+                  {showPixelMatrix ? (
+                    <PixelStatusMatrix
+                      variant={islandPixelVariant}
+                      color={isWaitingHuman ? 'var(--hi0-warning)' : 'var(--hi0-accent-text)'}
+                      size={14}
+                      active={!reducedMotion}
+                    />
+                  ) : null}
+
+                  {activeTasks.length > 1 ? (
+                    <span className="hi0-workspace-strip__count tabular-nums">
+                      <RollingNumber value={String(activeTasks.length)} />
+                    </span>
+                  ) : null}
+
+                  {!showInlineStop ? (
+                    <ChevronDown
+                      size={13}
+                      strokeWidth={2.1}
+                      className="hi0-di-island__chevron"
+                      aria-hidden="true"
+                    />
+                  ) : null}
+                </span>
+              </ChromeButton>
+
+              {showInlineStop && resolvedFlowTask && onCancelTask ? (
+                <ChromeButton
+                  className="hi0-di-island__stop-cta"
+                  data-action="stop-agent"
+                  aria-label={t('managed.stopAction')}
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    onCancelTask(resolvedFlowTask.id);
+                    setFlowPopoverOpen(false);
+                  }}
+                >
+                  <Square size={9} fill="currentColor" aria-hidden="true" />
+                  <span>{t('managed.stopAction')}</span>
+                </ChromeButton>
+              ) : null}
+            </m.div>
+          </div>
+
+          {/* Running-task close guard confirmation bar (obsidian surface) */}
           {effectiveConfirmTargetTask ? (
             <div
               className="hi0-workspace-confirm-popover"
+              data-hi0-scope="dark-obsidian"
               role="alertdialog"
               aria-label={t('workspaceStrip.confirmCloseRunningTitle' as never)}
             >
@@ -822,10 +692,11 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
             </div>
           ) : null}
 
-          {/* Option A: Calm Matte Execution Flow Popover (ZERO rainbow border!) */}
+          {/* Obsidian Dynamic Island Expanded Execution Flow Popover */}
           {effectiveFlowPopoverOpen && !effectiveConfirmTargetTask ? (
             <section
               className="hi0-execution-popover"
+              data-hi0-scope="dark-obsidian"
               data-execution-flow-popover="true"
               data-status={resolvedFlowDotStatus}
               aria-label={t('workspaceStrip.executionFlowAria' as never)}
@@ -873,7 +744,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                 </div>
                 {isFlowActive ? (
                   <span className="hi0-execution-popover__clock tabular-nums">
-                    {formatElapsedClock(flowElapsedMs)}
+                    <RollingNumber value={formatElapsedClock(flowElapsedMs)} />
                   </span>
                 ) : flowStatus ? (
                   <span

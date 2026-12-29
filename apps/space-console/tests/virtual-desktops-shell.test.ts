@@ -168,15 +168,33 @@ test('Hi0WorkspaceStrip hides when idle, stays strictly centered, and renders se
 
   assert.match(activeHtml, /data-workspace-strip="true"/);
   assert.doesNotMatch(activeHtml, /data-companion-open="true"/);
-  assert.match(activeHtml, /data-desktop-id="home"/);
-  assert.match(activeHtml, /data-desktop-id="task_run"/);
-  assert.match(activeHtml, /暗夜幸存者/);
-  assert.match(activeHtml, /data-desktop-id="task_done"/);
-  assert.match(activeHtml, /HN 调研看板/);
-  assert.match(activeHtml, /data-desktop-id="ext:claude-code"/);
-  assert.match(activeHtml, /Claude Code/);
-  assert.match(activeHtml, /data-execution-flow-trigger="true"/);
+  assert.match(activeHtml, /hi0-workspace-strip__spaces-orb/);
   assert.match(activeHtml, /data-mission-control-trigger="true"/);
+  assert.match(activeHtml, /aria-label="4"/);
+  assert.match(activeHtml, /data-hi0-scope="dark-obsidian"/);
+  assert.match(activeHtml, /data-state="working"/);
+  assert.match(activeHtml, /暗夜幸存者/);
+  assert.match(activeHtml, /data-execution-flow-trigger="true"/);
+  assert.match(activeHtml, /<canvas\b/);
+
+  // Clicking the left standalone round switcher button opens Mission Control showing all spaces
+  const overviewHtml = renderToStaticMarkup(
+    React.createElement(Hi0WorkspaceStrip, {
+      visible: true,
+      activeDesktopId: 'task_run',
+      taskDesktops: [runningTask, doneTask],
+      externalDesktops: [extClaude],
+      artifactSessionIds: new Set<string>(['task_done']),
+      onSelectDesktop: () => undefined,
+      onCloseTaskDesktop: () => undefined,
+      initialOverviewOpen: true,
+    }),
+  );
+  assert.match(overviewHtml, /data-mission-control="true"/);
+  assert.match(overviewHtml, /暗夜幸存者/);
+  assert.match(overviewHtml, /HN 调研看板/);
+  assert.match(overviewHtml, /data-desktop-id="ext:claude-code"/);
+  assert.match(overviewHtml, /Claude Code/);
 });
 
 test('ArtifactsLibraryWindow renders frameless matte gallery with underline tabs, grid/list toggle, New button, and share globe', async () => {
@@ -560,12 +578,18 @@ test('Top capsule 3-zone polish & IM running inline status: auto-compact tags ("
       onCloseTaskDesktop: () => undefined,
     }),
   );
-  assert.match(stripHtml, /hi0-workspace-strip__zone--spaces/);
-  assert.match(stripHtml, /hi0-workspace-strip__zone--flow/);
-  assert.match(stripHtml, /hi0-workspace-strip__zone--switcher/);
-  assert.match(stripHtml, />2048<\/span>/);
+  assert.match(stripHtml, /hi0-workspace-strip-row/);
+  assert.match(stripHtml, /hi0-workspace-strip__spaces-orb/);
+  assert.match(stripHtml, /data-hi0-scope="dark-obsidian"/);
+  assert.match(stripHtml, /hi0-di-island__space-tag">2048<\/span>/);
   assert.match(stripHtml, /data-execution-flow-trigger="true"/);
   assert.match(stripHtml, /data-mission-control-trigger="true"/);
+  // Left standalone switcher button must appear before the main Dynamic Island in DOM order
+  assert.ok(
+    stripHtml.indexOf('data-mission-control-trigger="true"') <
+      stripHtml.indexOf('data-execution-flow-trigger="true"'),
+    'Left detached switcher button must precede the main obsidian Dynamic Island',
+  );
 
   // 2. Main-space running task surfaces top capsule even with 0 background Task Desktops
   const mainRun = makeTaskDesktop({

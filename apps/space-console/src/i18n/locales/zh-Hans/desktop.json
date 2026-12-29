@@ -538,8 +538,6 @@
   "workspaceStrip.terminalSummaryCancelled": "任务已停止。",
   "workspaceStrip.terminalSummaryDelivered": "交付成品已在当前桌面就绪。",
   "workspaceStrip.terminalSummaryCompleted": "任务已完成。",
-  "workspaceStrip.externalOverflowAria": "查看其余 {{count}} 个外部桌面",
-  "workspaceStrip.externalOverflowMenuAria": "更多外部桌面",
   "workspaceStrip.flowIdleLabel": "执行记录",
   "workspaceStrip.flowEmptySteps": "当前空间暂无更多执行步骤记录。",
   "workspaceStrip.switchSpacesAria": "切换桌面 (Ctrl+↑)",
