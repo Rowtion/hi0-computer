@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, Globe, Shield, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Globe, RefreshCw, Shield, Trash2, X } from 'lucide-react';
 import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
-import { Alert, Button, Input, SegmentedControl, useLiveAnnouncer } from '../ui';
+import { Alert, Button, ChromeButton, Input, SegmentedControl, useLiveAnnouncer } from '../ui';
 import { useI18n, type LocaleId } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { formatUserError, type FormattedUserError } from '../lib/error-format';
@@ -21,6 +21,39 @@ type ProxyTestErrorCategory =
 
 const DEFAULT_PROXY_BYPASS = 'localhost, 127.0.0.1, ::1';
 const PROXY_TEST_CLIENT_TIMEOUT_MS = 8_500;
+
+interface EgressLedgerEntry {
+  id: number;
+  timestamp: number;
+  action: 'allowed' | 'blocked';
+  method: 'CONNECT' | 'HTTP';
+  host: string;
+  port: number;
+  source: 'container' | 'browser';
+  reason?: string;
+  detail?: string;
+}
+
+interface EgressLedgerResponse {
+  ok?: boolean;
+  entries?: EgressLedgerEntry[];
+  counts?: { total: number; allowed: number; blocked: number };
+}
+
+type LedgerFilter = 'all' | 'allowed' | 'blocked';
+
+function formatLedgerTime(ts: number): string {
+  try {
+    return new Date(ts).toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    });
+  } catch {
+    return '--:--:--';
+  }
+}
 
 interface NetworkEgressStatus {
   ok?: boolean;
@@ -133,7 +166,6 @@ export function NetworkSettingsSection({
   const [egressError, setEgressError] = useState<FormattedUserError | null>(null);
   const [savingNetwork, setSavingNetwork] = useState(false);
   const [restartRequired, setRestartRequired] = useState(false);
-
   const [proxyMode, setProxyMode] = useState<ProxyMode>('system');
   const [proxyUrl, setProxyUrl] = useState('');
   const [proxyBypass, setProxyBypass] = useState(DEFAULT_PROXY_BYPASS);
@@ -141,7 +173,14 @@ export function NetworkSettingsSection({
   const [proxyFeedback, setProxyFeedback] = useState<ProxyFeedbackState | null>(null);
   const [savingProxy, setSavingProxy] = useState(false);
   const [testingProxy, setTestingProxy] = useState(false);
-
+  const [ledgerFilter, setLedgerFilter] = useState<LedgerFilter>('all');
+  const [ledgerEntries, setLedgerEntries] = useState<EgressLedgerEntry[]>([]);
+  const [ledgerCounts, setLedgerCounts] = useState<{ total: number; allowed: number; blocked: number }>({
+    total: 0,
+    allowed: 0,
+    blocked: 0,
+  });
+  const [loadingLedger, setLoadingLedger] = useState(false);
   const domainInputRef = useRef<HTMLInputElement>(null);
   const proxyUrlInputRef = useRef<HTMLInputElement>(null);
   const proxyTestAbortRef = useRef<AbortController | null>(null);
@@ -231,6 +270,49 @@ export function NetworkSettingsSection({
     }
   }, [locale, t]);
 
+  const loadLedger = useCallback(
+    async (filterOverride?: LedgerFilter) => {
+      const targetFilter = filterOverride ?? ledgerFilter;
+      setLoadingLedger(true);
+      try {
+        const qs = new URLSearchParams({ limit: '60' });
+        if (targetFilter !== 'all') {
+          qs.set('action', targetFilter);
+        }
+        const res = await hubFetch(`/api/system/egress/ledger?${qs.toString()}`);
+        if (!res.ok) return;
+        const data = (await res.json()) as EgressLedgerResponse;
+        if (data.ok) {
+          setLedgerEntries(Array.isArray(data.entries) ? data.entries : []);
+          if (data.counts) {
+            setLedgerCounts({
+              total: Number(data.counts.total) || 0,
+              allowed: Number(data.counts.allowed) || 0,
+              blocked: Number(data.counts.blocked) || 0,
+            });
+          }
+        }
+      } catch {
+        // Ignore transient polling errors
+      } finally {
+        setLoadingLedger(false);
+      }
+    },
+    [ledgerFilter],
+  );
+
+  const handleClearLedger = useCallback(async () => {
+    try {
+      const res = await hubFetch('/api/system/egress/ledger', { method: 'DELETE' });
+      if (res.ok) {
+        setLedgerEntries([]);
+        setLedgerCounts({ total: 0, allowed: 0, blocked: 0 });
+      }
+    } catch {
+      // Ignore
+    }
+  }, []);
+
   useEffect(() => {
     if (!active) return;
     void loadPreferences();
@@ -243,6 +325,17 @@ export function NetworkSettingsSection({
       proxyTestInFlightRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!active) return;
+    void loadLedger();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadLedger();
+      }
+    }, 5_000);
+    return () => window.clearInterval(timer);
+  }, [active, loadLedger]);
 
   useEffect(() => {
     if (egressError && !errorBoundToDomainField) {
@@ -689,6 +782,144 @@ export function NetworkSettingsSection({
               <TechnicalDetailsDisclosure compact details={egressError.technicalDetail} />
             </div>
           ) : null}
+
+          <div className="hi0-macset__row hi0-macset__row--col hi0-net-ledger" data-testid="egress-network-ledger">
+            <div className="hi0-net-ledger__header">
+              <div className="hi0-macset__row-left">
+                <span className="hi0-macset__row-icon" aria-hidden="true">
+                  <Globe size={16} strokeWidth={1.9} />
+                </span>
+                <div className="hi0-macset__row-text">
+                  <span className="hi0-macset__row-title">{t('settings.network.ledgerTitle')}</span>
+                  <span className="hi0-macset__row-desc tabular-nums">
+                    {t('settings.network.ledgerSummary', {
+                      allowed: ledgerCounts.allowed,
+                      blocked: ledgerCounts.blocked,
+                    })}
+                  </span>
+                </div>
+              </div>
+              <div className="hi0-net-ledger__controls">
+                <SegmentedControl
+                  label={t('settings.network.ledgerTitle')}
+                  value={ledgerFilter}
+                  options={[
+                    { value: 'all', label: t('settings.network.ledgerFilterAll') },
+                    { value: 'allowed', label: t('settings.network.ledgerFilterAllowed') },
+                    { value: 'blocked', label: t('settings.network.ledgerFilterBlocked') },
+                  ]}
+                  onValueChange={(next) => {
+                    const f = next as LedgerFilter;
+                    setLedgerFilter(f);
+                    void loadLedger(f);
+                  }}
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  aria-label={t('settings.network.ledgerRefresh')}
+                  title={t('settings.network.ledgerRefresh')}
+                  disabled={loadingLedger}
+                  onClick={() => void loadLedger()}
+                >
+                  <RefreshCw size={13} aria-hidden="true" />
+                </Button>
+                {ledgerCounts.total > 0 ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    aria-label={t('settings.network.ledgerClear')}
+                    title={t('settings.network.ledgerClear')}
+                    onClick={() => void handleClearLedger()}
+                  >
+                    <Trash2 size={13} aria-hidden="true" />
+                  </Button>
+                ) : null}
+              </div>
+            </div>
+
+            {ledgerEntries.length === 0 ? (
+              <div className="hi0-net-ledger__empty">
+                {ledgerCounts.total > 0 && ledgerFilter !== 'all'
+                  ? t('settings.network.ledgerEmptyFiltered')
+                  : t('settings.network.ledgerEmpty')}
+              </div>
+            ) : (
+              <div
+                tabIndex={0}
+                role="region"
+                aria-label={t('settings.network.ledgerRegionAria')}
+                className="hi0-net-ledger__table-wrap"
+              >
+                <table className="hi0-net-ledger__table">
+                  <thead>
+                    <tr>
+                      <th scope="col">{t('settings.network.ledgerColTime')}</th>
+                      <th scope="col">{t('settings.network.ledgerColHost')}</th>
+                      <th scope="col">{t('settings.network.ledgerColSource')}</th>
+                      <th scope="col">{t('settings.network.ledgerColStatus')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {ledgerEntries.map((entry) => {
+                      const canQuickAllow =
+                        entry.action === 'blocked' &&
+                        entry.reason === 'domain_not_allowlisted' &&
+                        egressMode === 'allowlist' &&
+                        !allowedDomains.includes(entry.host.toLowerCase());
+                      return (
+                        <tr key={entry.id} data-action={entry.action}>
+                          <td className="hi0-net-ledger__time tabular-nums">
+                            {formatLedgerTime(entry.timestamp)}
+                          </td>
+                          <td className="hi0-net-ledger__host hi0-macset__mono" title={entry.detail ?? `${entry.host}:${entry.port}`}>
+                            <span>{entry.host}</span>
+                            {entry.port !== 443 && entry.port !== 80 ? (
+                              <span className="hi0-net-ledger__port">:{entry.port}</span>
+                            ) : null}
+                          </td>
+                          <td className="hi0-net-ledger__source">
+                            {entry.source === 'browser'
+                              ? t('settings.network.ledgerSourceBrowser')
+                              : t('settings.network.ledgerSourceContainer')}
+                          </td>
+                          <td className="hi0-net-ledger__status-cell">
+                            <span
+                              className={`hi0-net-ledger__pill hi0-net-ledger__pill--${entry.action}`}
+                              title={entry.detail}
+                            >
+                              {entry.action === 'allowed'
+                                ? t('settings.network.ledgerStatusAllowed')
+                                : t('settings.network.ledgerStatusBlocked')}
+                            </span>
+                            {canQuickAllow ? (
+                              <ChromeButton
+                                className="hi0-net-ledger__allow-btn"
+                                disabled={savingNetwork}
+                                onClick={() => {
+                                  const merged = Array.from(
+                                    new Set([...allowedDomains, entry.host.toLowerCase()]),
+                                  );
+                                  void saveNetworkPolicy({
+                                    mode: 'allowlist',
+                                    allowedDomains: merged,
+                                  });
+                                }}
+                              >
+                                {t('settings.network.ledgerAllowDomain')}
+                              </ChromeButton>
+                            ) : null}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
         </div>
       </section>
 
