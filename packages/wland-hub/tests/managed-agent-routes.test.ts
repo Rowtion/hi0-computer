@@ -2416,4 +2416,125 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     assert.equal(fullStatusRes.status, 200);
     assert.equal(getStatusCalls, 1);
   });
+
+  it('GET /api/managed/sessions/search supports FTS5 BM25, CJK/substring fallback, clamping, empty queries, and centered snippets', async () => {
+    const dataDir = makeTempDir('sessions-search-data');
+    const workspaceDir = makeTempDir('sessions-search-ws');
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: dataDir,
+      workspaceDir,
+      hostBrowser: null,
+      vm: {
+        status: async () => makeMockVmStatus(workspaceDir),
+      } as never,
+    });
+    closers.push(() => hub.close());
+
+    const authHeaders = {
+      'X-Hi0-Session-Token': hub.sessionToken,
+      'Content-Type': 'application/json',
+    };
+
+    // Seed sessions and messages via host.appendLiveMessage
+    const s1 = hub.managedAgentHost.createSession({ title: 'Fix hub crash on startup' });
+    const s2 = hub.managedAgentHost.createSession({ title: 'Migrate local cache DB' });
+    const s3 = hub.managedAgentHost.createSession({ title: 'Tokyo travel notes' });
+
+    const longPrefix = 'Background diagnostic log line showing normal boot behavior without errors. '.repeat(6);
+    assert.ok(hub.managedAgentHost.appendLiveMessage);
+    hub.managedAgentHost.appendLiveMessage(s1.id, {
+      role: 'assistant',
+      text: `${longPrefix}Resolved the SQLite lock timeout by enabling WAL mode and setting busy_timeout = 5000.`,
+    });
+    hub.managedAgentHost.appendLiveMessage(s2.id, {
+      role: 'user',
+      text: 'Seeing SQLite lock errors when two workers write concurrently. SQLite lock reproduced twice.',
+    });
+    hub.managedAgentHost.appendLiveMessage(s3.id, {
+      role: 'user',
+      text: '请帮我查询东京酒店预订信息，编号 #ERR-9941/alpha。',
+    });
+
+    // 1. Empty and whitespace-only queries return empty items without error
+    const emptyRes = await fetch(`${hub.url}/api/managed/sessions/search?q=%20%20`, {
+      headers: authHeaders,
+    });
+    assert.equal(emptyRes.status, 200);
+    const emptyJson = (await emptyRes.json()) as { ok: boolean; query: string; items: unknown[] };
+    assert.deepEqual(emptyJson, { ok: true, query: '', items: [] });
+
+    // 2. BM25 full-text match returns both sessions and centers the late-match snippet
+    const ftsRes = await fetch(`${hub.url}/api/managed/sessions/search?q=SQLite+lock`, {
+      headers: authHeaders,
+    });
+    assert.equal(ftsRes.status, 200);
+    const ftsJson = (await ftsRes.json()) as {
+      ok: boolean;
+      query: string;
+      items: Array<{
+        sessionId: string;
+        sessionTitle: string;
+        messageId: string;
+        role: string;
+        snippet: string;
+      }>;
+    };
+    assert.equal(ftsJson.ok, true);
+    assert.equal(ftsJson.query, 'SQLite lock');
+    assert.equal(ftsJson.items.length, 2);
+    const s1Hit = ftsJson.items.find((item) => item.sessionId === s1.id);
+    assert.ok(s1Hit, 'Expected match from s1');
+    assert.equal(s1Hit.sessionTitle, 'Fix hub crash on startup');
+    assert.match(s1Hit.snippet, /SQLite lock/i);
+    assert.ok(s1Hit.snippet.startsWith('…'), 'Expected centered snippet with leading ellipsis');
+    assert.ok(s1Hit.snippet.length <= 260);
+
+    // 3. limit clamping: limit=0 clamps to 1; limit=50 clamps to 20
+    const clampLowRes = await fetch(
+      `${hub.url}/api/managed/sessions/search?q=SQLite+lock&limit=0`,
+      { headers: authHeaders },
+    );
+    assert.equal(clampLowRes.status, 200);
+    const clampLowJson = (await clampLowRes.json()) as { items: unknown[] };
+    assert.equal(clampLowJson.items.length, 1);
+
+    const clampHighRes = await fetch(
+      `${hub.url}/api/managed/sessions/search?q=SQLite+lock&limit=50&days=999`,
+      { headers: authHeaders },
+    );
+    assert.equal(clampHighRes.status, 200);
+    const clampHighJson = (await clampHighRes.json()) as { ok: boolean; items: unknown[] };
+    assert.equal(clampHighJson.ok, true);
+    assert.equal(clampHighJson.items.length, 2);
+
+    // 4. CJK search works via CJK 2-gram FTS5 tokenization
+    const cjkRes = await fetch(
+      `${hub.url}/api/managed/sessions/search?q=${encodeURIComponent('东京酒店')}`,
+      { headers: authHeaders },
+    );
+    assert.equal(cjkRes.status, 200);
+    const cjkJson = (await cjkRes.json()) as {
+      ok: boolean;
+      items: Array<{ sessionId: string; snippet: string }>;
+    };
+    assert.equal(cjkJson.items.length, 1);
+    assert.equal(cjkJson.items[0]!.sessionId, s3.id);
+    assert.ok(cjkJson.items[0]!.snippet.includes('东京酒店'));
+
+    // 5. Substring/punctuation fallback works when FTS5 tokenization does not match directly
+    const subRes = await fetch(
+      `${hub.url}/api/managed/sessions/search?q=${encodeURIComponent('#ERR-9941/alpha')}`,
+      { headers: authHeaders },
+    );
+    assert.equal(subRes.status, 200);
+    const subJson = (await subRes.json()) as {
+      ok: boolean;
+      items: Array<{ sessionId: string; snippet: string }>;
+    };
+    assert.equal(subJson.items.length, 1);
+    assert.equal(subJson.items[0]!.sessionId, s3.id);
+    assert.ok(subJson.items[0]!.snippet.includes('#ERR-9941/alpha'));
+  });
 });
