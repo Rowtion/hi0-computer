@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, createSign, generateKeyPairSync } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -2342,6 +2345,258 @@ test('WslRuntimeInstaller rejects disallowed redirects and allows official GitHu
     );
     assert.ok(requested.includes('https://release-assets.githubusercontent.com/microsoft/wsl.msi'));
   } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+function createEphemeralSelfSignedCert(): { key: string; cert: string } {
+  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const encodeLen = (len: number): Buffer => {
+    if (len < 0x80) return Buffer.from([len]);
+    const bytes: number[] = [];
+    let n = len;
+    while (n > 0) {
+      bytes.unshift(n & 0xff);
+      n >>= 8;
+    }
+    return Buffer.from([0x80 | bytes.length, ...bytes]);
+  };
+  const tlv = (tag: number, value: Buffer): Buffer =>
+    Buffer.concat([Buffer.from([tag]), encodeLen(value.length), value]);
+  const seq = (...parts: Buffer[]): Buffer => tlv(0x30, Buffer.concat(parts));
+  const oid = (bytes: number[]): Buffer => tlv(0x06, Buffer.from(bytes));
+  const bitString = (buf: Buffer): Buffer => tlv(0x03, Buffer.concat([Buffer.from([0x00]), buf]));
+  const utcTime = (str: string): Buffer => tlv(0x17, Buffer.from(str, 'ascii'));
+
+  // ecdsa-with-SHA256 (1.2.840.10045.4.3.2)
+  const sigAlg = seq(oid([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]));
+  // CN=localhost (OID 2.5.4.3)
+  const name = seq(tlv(0x31, seq(oid([0x55, 0x04, 0x03]), tlv(0x0c, Buffer.from('localhost', 'utf8')))));
+  const validity = seq(utcTime('200101000000Z'), utcTime('491231235959Z'));
+  const spki = publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
+
+  const tbs = seq(
+    tlv(0xa0, tlv(0x02, Buffer.from([0x02]))), // version v3
+    tlv(0x02, Buffer.from([0x01])), // serialNumber
+    sigAlg,
+    name,
+    validity,
+    name,
+    spki,
+  );
+  const signature = createSign('SHA256').update(tbs).sign(privateKey);
+  const certDer = seq(tbs, sigAlg, bitString(signature));
+  const certB64 = certDer.toString('base64').replace(/.{1,64}/g, '$&\n');
+  return {
+    key: privateKey.export({ type: 'pkcs8', format: 'pem' }) as string,
+    cert: `-----BEGIN CERTIFICATE-----\n${certB64}-----END CERTIFICATE-----\n`,
+  };
+}
+
+test('WslRuntimeInstaller defaults fetchFn to proxyFetch: routes via HTTPS_PROXY, honors NO_PROXY, and validates redirects', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-proxy-'));
+  const { key, cert } = createEphemeralSelfSignedCert();
+  const payload = Buffer.alloc(1500, 0x5a);
+  const sha256 = createHash('sha256').update(payload).digest('hex');
+
+  const serverRequests: Array<{ host: string; method: string; url: string }> = [];
+  const httpsServer = https.createServer({ key, cert }, (req, res) => {
+    const host = String(req.headers.host ?? '').toLowerCase();
+    const method = (req.method ?? 'GET').toUpperCase();
+    const urlPath = req.url ?? '/';
+    serverRequests.push({ host, method, url: urlPath });
+
+    if (host === 'dl.hi0.dev') {
+      res.writeHead(302, { Location: 'http://127.0.0.1:9999/internal-probe-canary' });
+      res.end();
+      return;
+    }
+    if (host === 'github.com') {
+      res.writeHead(302, {
+        Location: 'https://release-assets.githubusercontent.com/microsoft/wsl.msi',
+      });
+      res.end();
+      return;
+    }
+    if (method === 'HEAD') {
+      res.writeHead(200, {
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(payload.length),
+      });
+      res.end();
+      return;
+    }
+    const range = req.headers.range;
+    if (range) {
+      const m = /^bytes=(\d+)-(\d*)$/.exec(range);
+      if (m) {
+        const start = Number(m[1]);
+        const end = m[2] ? Math.min(payload.length - 1, Number(m[2])) : payload.length - 1;
+        const slice = payload.subarray(start, end + 1);
+        res.writeHead(206, {
+          'Accept-Ranges': 'bytes',
+          'Content-Range': `bytes ${start}-${end}/${payload.length}`,
+          'Content-Length': String(slice.length),
+        });
+        res.end(slice);
+        return;
+      }
+    }
+    res.writeHead(200, {
+      'Accept-Ranges': 'bytes',
+      'Content-Length': String(payload.length),
+    });
+    res.end(payload);
+  });
+
+  await new Promise<void>((resolve) => httpsServer.listen(0, '127.0.0.1', () => resolve()));
+  const httpsPort = (httpsServer.address() as net.AddressInfo).port;
+
+  const connectTargets: string[] = [];
+  const proxyHttpRequests: string[] = [];
+  const openSockets = new Set<net.Socket>();
+  const proxyServer = http.createServer((req, res) => {
+    proxyHttpRequests.push(`${req.method ?? 'GET'} ${req.url ?? ''}`);
+    res.writeHead(502);
+    res.end('Unexpected plain HTTP proxy request');
+  });
+  proxyServer.on('connect', (req, clientSocket, head) => {
+    const authority = req.url ?? '';
+    connectTargets.push(authority);
+    openSockets.add(clientSocket as net.Socket);
+    clientSocket.once('close', () => openSockets.delete(clientSocket as net.Socket));
+
+    // Tunnel all allowed test authorities to our local HTTPS server
+    const upstream = net.connect(httpsPort, '127.0.0.1', () => {
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head && head.length > 0) {
+        upstream.write(head);
+      }
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+    openSockets.add(upstream);
+    upstream.once('close', () => openSockets.delete(upstream));
+    upstream.on('error', () => {
+      clientSocket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+      clientSocket.destroy();
+    });
+    clientSocket.on('error', () => {
+      upstream.destroy();
+    });
+  });
+
+  await new Promise<void>((resolve) => proxyServer.listen(0, '127.0.0.1', () => resolve()));
+  const proxyPort = (proxyServer.address() as net.AddressInfo).port;
+  const proxyUrl = `http://127.0.0.1:${proxyPort}`;
+
+  const envKeys = [
+    'HTTPS_PROXY',
+    'https_proxy',
+    'HTTP_PROXY',
+    'http_proxy',
+    'ALL_PROXY',
+    'all_proxy',
+    'NO_PROXY',
+    'no_proxy',
+    'NODE_TLS_REJECT_UNAUTHORIZED',
+  ] as const;
+  const savedEnv = new Map<string, string | undefined>(envKeys.map((k) => [k, process.env[k]]));
+
+  try {
+    for (const k of envKeys) {
+      delete process.env[k];
+    }
+    process.env.HTTPS_PROXY = proxyUrl;
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+
+    // 1. Construct WslRuntimeInstaller WITHOUT fetchFn: must route via HTTPS_PROXY,
+    //    reject the disallowed redirect from dl.hi0.dev, and follow the allowed GitHub CDN redirect.
+    const proxiedInstaller = new WslRuntimeInstaller({
+      cacheDir: join(dir, 'proxied'),
+      mirrorUrl: 'https://dl.hi0.dev/runtime/v1/wsl-test.msi',
+      upstreamUrl: 'https://github.com/microsoft/WSL/releases/download/2.7.14/wsl.2.7.14.0.x64.msi',
+      expectedSha256: sha256,
+      expectedSizeBytes: payload.length,
+      minParallelBytes: 1024,
+      chunkSizeBytes: 512,
+      parallelConcurrency: 2,
+      installMsiFn: async () => ({ ok: true, needsReboot: false, output: 'installed' }),
+    });
+
+    const proxiedSnap = await proxiedInstaller.installAndWait();
+    assert.equal(proxiedSnap.phase, 'done', `expected proxied install to succeed, got: ${proxiedSnap.error}`);
+    assert.ok(
+      connectTargets.includes('dl.hi0.dev:443'),
+      `expected CONNECT tunnel for dl.hi0.dev:443, got ${JSON.stringify(connectTargets)}`,
+    );
+    assert.ok(
+      connectTargets.includes('github.com:443'),
+      `expected CONNECT tunnel for github.com:443, got ${JSON.stringify(connectTargets)}`,
+    );
+    assert.ok(
+      connectTargets.includes('release-assets.githubusercontent.com:443'),
+      `expected CONNECT tunnel for release-assets.githubusercontent.com:443, got ${JSON.stringify(connectTargets)}`,
+    );
+    assert.equal(
+      connectTargets.some((t) => t.includes('127.0.0.1:9999')),
+      false,
+      'WslRuntimeInstaller must reject disallowed redirect targets even when routing through HTTPS_PROXY',
+    );
+    assert.equal(
+      proxyHttpRequests.some((r) => r.includes('127.0.0.1:9999')),
+      false,
+      'WslRuntimeInstaller must never send plain HTTP proxy requests to disallowed redirect targets',
+    );
+
+    // 2. Respect NO_PROXY: bypass HTTPS_PROXY completely for excluded host
+    connectTargets.length = 0;
+    proxyHttpRequests.length = 0;
+    serverRequests.length = 0;
+    process.env.NO_PROXY = '127.0.0.1';
+
+    const directInstaller = new WslRuntimeInstaller({
+      cacheDir: join(dir, 'direct'),
+      mirrorUrl: `https://127.0.0.1:${httpsPort}/direct-wsl.msi`,
+      upstreamUrl: `https://127.0.0.1:${httpsPort}/direct-wsl-fallback.msi`,
+      expectedSha256: sha256,
+      expectedSizeBytes: payload.length,
+      minParallelBytes: 1024,
+      chunkSizeBytes: 512,
+      parallelConcurrency: 2,
+      installMsiFn: async () => ({ ok: true, needsReboot: false, output: 'installed' }),
+    });
+
+    const directSnap = await directInstaller.installAndWait();
+    assert.equal(directSnap.phase, 'done', `expected NO_PROXY install to succeed, got: ${directSnap.error}`);
+    assert.equal(
+      connectTargets.length,
+      0,
+      `expected NO_PROXY to bypass HTTPS_PROXY CONNECT, got ${JSON.stringify(connectTargets)}`,
+    );
+    assert.equal(
+      proxyHttpRequests.length,
+      0,
+      `expected NO_PROXY to bypass proxy HTTP requests, got ${JSON.stringify(proxyHttpRequests)}`,
+    );
+    assert.ok(
+      serverRequests.some((r) => r.url === '/direct-wsl.msi'),
+      'expected direct HTTPS server to receive /direct-wsl.msi request when NO_PROXY matches',
+    );
+  } finally {
+    for (const k of envKeys) {
+      const prev = savedEnv.get(k);
+      if (prev === undefined) delete process.env[k];
+      else process.env[k] = prev;
+    }
+    for (const sock of openSockets) {
+      sock.destroy();
+    }
+    openSockets.clear();
+    proxyServer.closeAllConnections();
+    await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
+    httpsServer.closeAllConnections();
+    await new Promise<void>((resolve) => httpsServer.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
