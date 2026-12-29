@@ -1221,9 +1221,14 @@ export function ManagedSessionDetailView({
                 })}
               </Badge>
             ) : null}
-            {updatedClock ? <span>{updatedClock}</span> : null}
+            {updatedClock ? <span className="hi0-msess__meta-item">{updatedClock}</span> : null}
+            {updatedClock && mutableTaskOutputs.length > 0 ? (
+              <span className="hi0-msess__meta-sep" aria-hidden="true">·</span>
+            ) : null}
             {mutableTaskOutputs.length > 0 ? (
-              <span>· {tp('activity.run.deliverables', mutableTaskOutputs.length)}</span>
+              <span className="hi0-msess__meta-item">
+                {tp('activity.run.deliverables', mutableTaskOutputs.length)}
+              </span>
             ) : null}
           </div>
         </div>
@@ -1299,7 +1304,12 @@ export function ManagedSessionDetailView({
             <Plus size={13} aria-hidden="true" />
             <span>{t('activity.managed.newSession')}</span>
           </Button>
-          <Button size="sm" variant="ghost" onClick={() => void onDeleteSession(session.id)}>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="hi0-msess__action-delete"
+            onClick={() => void onDeleteSession(session.id)}
+          >
             <Trash2 size={13} aria-hidden="true" />
             <span>{t('activity.managed.deleteAction')}</span>
           </Button>
@@ -1516,37 +1526,37 @@ export function ManagedSessionDetailView({
         <div ref={streamEndRef} aria-hidden="true" />
       </div>
 
-      <div
-        ref={composerRef}
-        className="hi0-msess__composer"
-        data-drag-active={dragActive ? 'true' : 'false'}
-        onDragEnter={(ev) => {
-          if (isRunning) return;
-          if (ev.dataTransfer?.types?.includes('Files')) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            setDragActive(true);
-          }
-        }}
-        onDragOver={(ev) => {
-          if (isRunning) return;
-          if (ev.dataTransfer?.types?.includes('Files')) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            setDragActive(true);
-          }
-        }}
-        onDragLeave={() => setDragActive(false)}
-        onDrop={(ev) => {
-          setDragActive(false);
-          if (isRunning) return;
-          if (ev.dataTransfer?.files && ev.dataTransfer.files.length > 0) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            ingestFiles(ev.dataTransfer.files);
-          }
-        }}
-      >
+      <div ref={composerRef} className="hi0-msess__composer-dock">
+        <div
+          className="hi0-msess__composer"
+          data-drag-active={dragActive ? 'true' : 'false'}
+          onDragEnter={(ev) => {
+            if (isRunning) return;
+            if (ev.dataTransfer?.types?.includes('Files')) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              setDragActive(true);
+            }
+          }}
+          onDragOver={(ev) => {
+            if (isRunning) return;
+            if (ev.dataTransfer?.types?.includes('Files')) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              setDragActive(true);
+            }
+          }}
+          onDragLeave={() => setDragActive(false)}
+          onDrop={(ev) => {
+            setDragActive(false);
+            if (isRunning) return;
+            if (ev.dataTransfer?.files && ev.dataTransfer.files.length > 0) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              ingestFiles(ev.dataTransfer.files);
+            }
+          }}
+        >
         {isRunning ? (
           <div className="hi0-msess__composer-row">
             <SegmentedControl
@@ -1753,6 +1763,7 @@ export function ManagedSessionDetailView({
             </div>
           </>
         )}
+        </div>
       </div>
 
       <StepReplayModal

@@ -370,6 +370,14 @@
   box-sizing: border-box;
 }
 
+.hi0-act-flow:has(.hi0-msess) {
+  max-width: 860px;
+  min-height: 100%;
+  padding-bottom: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 /* ── 3. Focused Run Header & Segmented Circular Progress Ring ────────────── */
 
 .hi0-act-primary {

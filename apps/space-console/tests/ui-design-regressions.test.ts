@@ -2484,3 +2484,64 @@ test('v0.4.0 pre-release polish: single Help & Support location, neutral optiona
   assert.match(macShellSrc, /beginActivity\([\s\S]*?\.idleSystemSleepDisabled/);
   assert.match(macShellSrc, /endActivity\(activity\)/);
 });
+
+test('ManagedSessionDetailView prevents header flex-crush, egg-shaped usage pills, and unbacked sticky composer overlap', () => {
+  const sessionViewCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/managed-session-view.css'),
+    'utf8',
+  );
+  const activityCss = readFileSync(
+    resolve(consoleRoot, 'src/native-apps/hi0-activity.css'),
+    'utf8',
+  );
+  const detailTsx = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/ManagedSessionDetailView.tsx'),
+    'utf8',
+  );
+
+  assert.match(
+    sessionViewCss,
+    /\.hi0-msess__header\s*\{[^}]*flex-direction:\s*column;/s,
+    'Session header must stack title/metadata above actions so heading never collapses into a narrow column',
+  );
+  assert.match(
+    sessionViewCss,
+    /\.hi0-msess__usage-pill\s*\{[^}]*white-space:\s*nowrap;[^}]*flex-shrink:\s*0;/s,
+    'Usage pill must stay single-line and never wrap into a tall oval',
+  );
+  assert.match(
+    sessionViewCss,
+    /\.hi0-msess__actions\s*\{[^}]*flex-wrap:\s*wrap;/s,
+    'Session action bar must wrap cleanly on narrow containers',
+  );
+  assert.match(
+    sessionViewCss,
+    /\.hi0-msess__action-delete\s*\{[^}]*margin-inline-start:\s*auto;/s,
+    'Destructive delete action must separate cleanly to the trailing edge of the action row',
+  );
+  assert.match(
+    sessionViewCss,
+    /\.hi0-msess__composer-dock\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*0;[^}]*background:\s*var\(--hi0-card\);/s,
+    'Sticky composer dock must provide a solid opaque card apron to bottom: 0 so scrolling text never peeks beneath rounded corners',
+  );
+  assert.match(
+    sessionViewCss,
+    /\.hi0-msess__composer-dock::before\s*\{[^}]*linear-gradient\(/s,
+    'Sticky composer dock must feather scrolled content above the input box',
+  );
+  assert.match(
+    sessionViewCss,
+    /\.hi0-msess__composer\s*\{[^}]*background:\s*var\(--hi0-control\);/s,
+    'Composer surface must visually separate from --hi0-sunken user message bubbles',
+  );
+  assert.match(
+    activityCss,
+    /\.hi0-act-flow:has\(\.hi0-msess\)\s*\{[^}]*max-width:\s*860px;[^}]*min-height:\s*100%;/s,
+    'Session detail flow must give comfortable reading width and full-height flex anchoring',
+  );
+  assert.match(
+    detailTsx,
+    /ref=\{composerRef\}\s+className="hi0-msess__composer-dock"/,
+    'ManagedSessionDetailView must measure and pin the full sticky composer dock for scroll-padding focus visibility',
+  );
+});
