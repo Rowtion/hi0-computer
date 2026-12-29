@@ -1806,46 +1806,59 @@ test('ArtifactBackendSupervisor settles proxyRequest when upstream closes proxyR
   });
 
   // Seed a running backend entry pointing at our raw TCP server
-  (
-    supervisor as unknown as {
-      running: Map<
-        string,
-        {
-          artifactId: string;
-          version: number;
-          port: number;
-          pidFile: string;
-          idleSleepMs: number;
-          lastActivityAt: number;
-          startedAt: number;
-        }
-      >;
-    }
-  ).running.set('art-premature', {
-    artifactId: 'art-premature',
-    version: 1,
-    port: backendPort,
-    pidFile: '/tmp/nonexistent.pid',
-    idleSleepMs: 60_000,
-    lastActivityAt: Date.now(),
-    startedAt: Date.now(),
-  });
-
-  let proxyPromise: Promise<void> | null = null;
-  const hostServer = http.createServer((req, res) => {
-    proxyPromise = supervisor.proxyRequest(
-      req,
-      res,
-      'art-premature',
-      1,
-      { runtime: 'node', entry: 'server.js' },
-      '/truncated',
-    );
-  });
-  await new Promise<void>((r) => hostServer.listen(0, '127.0.0.1', r));
-  const hostPort = (hostServer.address() as net.AddressInfo).port;
-
+  let hostServer: http.Server | null = null;
   try {
+    (
+      supervisor as unknown as {
+        entries: Map<
+          string,
+          {
+            phase: 'idle' | 'starting' | 'running' | 'stopping';
+            running: {
+              artifactId: string;
+              version: number;
+              port: number;
+              pidFile: string;
+              idleSleepMs: number;
+              lastActivityAt: number;
+              startedAt: number;
+              activeRequests: number;
+            } | null;
+            starting: null;
+            transitionChain: Promise<void>;
+          }
+        >;
+      }
+    ).entries.set('art-premature', {
+      phase: 'running',
+      running: {
+        artifactId: 'art-premature',
+        version: 1,
+        port: backendPort,
+        pidFile: '/tmp/nonexistent.pid',
+        idleSleepMs: 60_000,
+        lastActivityAt: Date.now(),
+        startedAt: Date.now(),
+        activeRequests: 0,
+      },
+      starting: null,
+      transitionChain: Promise.resolve(),
+    });
+
+    let proxyPromise: Promise<void> | null = null;
+    hostServer = http.createServer((req, res) => {
+      proxyPromise = supervisor.proxyRequest(
+        req,
+        res,
+        'art-premature',
+        1,
+        { runtime: 'node', entry: 'server.js' },
+        '/truncated',
+      );
+    });
+    await new Promise<void>((r) => hostServer!.listen(0, '127.0.0.1', r));
+    const hostPort = (hostServer.address() as net.AddressInfo).port;
+
     await new Promise<void>((resolveReq) => {
       const req = http.request({ host: '127.0.0.1', port: hostPort, path: '/truncated', method: 'GET' }, (res) => {
         res.resume();
@@ -1865,8 +1878,10 @@ test('ArtifactBackendSupervisor settles proxyRequest when upstream closes proxyR
     ]);
   } finally {
     await supervisor.stopAll();
-    hostServer.closeAllConnections?.();
-    await new Promise<void>((r) => hostServer.close(() => r()));
+    if (hostServer) {
+      hostServer.closeAllConnections?.();
+      await new Promise<void>((r) => hostServer!.close(() => r()));
+    }
     await new Promise<void>((r) => rawServer.close(() => r()));
   }
 });
