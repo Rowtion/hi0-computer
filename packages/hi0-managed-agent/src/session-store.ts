@@ -389,6 +389,7 @@ interface MessageRow {
   query_id: string | null;
   linked_session_id: string | null;
   channel: string | null;
+  image_count: number | null;
   tool_traces_json: string | null;
   usage_json: string | null;
   estimated_cost_usd: number | null;
@@ -407,7 +408,7 @@ const SESSION_SELECT_COLUMNS = `id, agent_id, title, status, provider, model,
   created_at, updated_at`;
 
 const MESSAGE_SELECT_COLUMNS = `seq, id, session_id, role, text, thought, mode, is_sidecar,
-  query_id, linked_session_id, channel, tool_traces_json, usage_json, estimated_cost_usd, stop_reason,
+  query_id, linked_session_id, channel, image_count, tool_traces_json, usage_json, estimated_cost_usd, stop_reason,
   parent_message_id, active_child_id, created_at`;
 
 export interface ManagedSessionFxMetadata {
@@ -695,6 +696,7 @@ export class ManagedSessionStore {
         query_id TEXT,
         linked_session_id TEXT,
         channel TEXT,
+        image_count INTEGER,
         tool_traces_json TEXT,
         image_step_count INTEGER NOT NULL DEFAULT 0,
         usage_json TEXT,
@@ -867,6 +869,7 @@ export class ManagedSessionStore {
       ['query_id', 'TEXT'],
       ['linked_session_id', 'TEXT'],
       ['channel', 'TEXT'],
+      ['image_count', 'INTEGER'],
       ['usage_json', 'TEXT'],
       ['estimated_cost_usd', 'REAL'],
       ['parent_message_id', 'TEXT'],
@@ -2407,6 +2410,9 @@ export class ManagedSessionStore {
       ...(row.query_id ? { queryId: row.query_id } : {}),
       ...(row.linked_session_id ? { linkedSessionId: row.linked_session_id } : {}),
       ...(row.channel === 'voice' || row.channel === 'text' ? { channel: row.channel } : {}),
+      ...(typeof row.image_count === 'number' && Number.isFinite(row.image_count) && row.image_count > 0
+        ? { imageCount: Math.floor(row.image_count) }
+        : {}),
       ...(toolTraces ? { toolTraces } : {}),
       ...(usage ? { usage } : {}),
       ...(estimatedCostUsd !== undefined ? { estimatedCostUsd } : {}),
@@ -3210,6 +3216,7 @@ export class ManagedSessionStore {
     queryId?: string;
     linkedSessionId?: string;
     channel?: 'voice' | 'text';
+    imageCount?: number;
     toolTraces?: ManagedToolTrace[];
     usage?: ManagedTurnUsage;
     estimatedCostUsd?: number | null;
@@ -3229,6 +3236,10 @@ export class ManagedSessionStore {
         ? input.linkedSessionId.trim()
         : null;
     const channel = input.channel === 'voice' || input.channel === 'text' ? input.channel : null;
+    const imageCount =
+      typeof input.imageCount === 'number' && Number.isFinite(input.imageCount) && input.imageCount > 0
+        ? Math.floor(input.imageCount)
+        : null;
     const toolTracesJson = input.toolTraces
       ? JSON.stringify(this.scrubStructured(input.toolTraces))
       : null;
@@ -3276,9 +3287,9 @@ export class ManagedSessionStore {
       const insertRes = this.db
         .prepare(
           `INSERT INTO managed_messages (
-            id, session_id, role, text, thought, mode, is_sidecar, query_id, linked_session_id, channel, tool_traces_json,
+            id, session_id, role, text, thought, mode, is_sidecar, query_id, linked_session_id, channel, image_count, tool_traces_json,
             image_step_count, usage_json, estimated_cost_usd, stop_reason, parent_message_id, active_child_id, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
         )
         .run(
           id,
@@ -3291,6 +3302,7 @@ export class ManagedSessionStore {
           queryId,
           linkedSessionId,
           channel,
+          imageCount,
           toolTracesJson,
           imageStepCount,
           usageJson,

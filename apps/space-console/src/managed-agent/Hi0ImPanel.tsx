@@ -1,14 +1,25 @@
 import {
+  forwardRef,
   memo,
   useCallback,
   useEffect,
+  useImperativeHandle,
   useMemo,
   useRef,
   useState,
   type ClipboardEvent,
   type KeyboardEvent,
 } from 'react';
-import { ArrowUp, ArrowUpRight, Layers, Square, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowUp,
+  ArrowUpRight,
+  Image as ImageIcon,
+  Layers,
+  Loader2,
+  Square,
+  X,
+} from 'lucide-react';
 import { useI18n } from '../i18n';
 import { Button, ChromeButton, Textarea } from '../ui';
 import { ManagedMarkdown } from './ManagedMarkdown';
@@ -66,6 +77,7 @@ export interface Hi0ImPanelProps {
   prefillDraft?: { text: string; seq: number } | null;
   sending?: boolean;
   lastError?: string | null;
+  onDismissError?: () => void;
   onOpenArtifact?: (
     artifactId: string,
     meta?: { title?: string; previewUrl?: string | null },
@@ -138,6 +150,10 @@ function readBlobAsDataUrl(file: Blob): Promise<string> {
   });
 }
 
+interface Hi0ImComposerHandle {
+  retrySend: () => void;
+}
+
 interface Hi0ImComposerProps {
   configured: boolean;
   isMainRunning: boolean;
@@ -205,185 +221,252 @@ const Hi0ImRunningStatus = memo(function Hi0ImRunningStatus({
   );
 });
 
-const Hi0ImComposer = memo(function Hi0ImComposer({
-  configured,
-  isMainRunning,
-  sending,
-  sessionId,
-  focusInputSeq,
-  prefillDraft,
-  onSendPrompt,
-  onCancel,
-  onAfterSend,
-}: Hi0ImComposerProps) {
-  const { t } = useI18n();
-  const [draft, setDraft] = useState('');
-  const [pendingImages, setPendingImages] = useState<
-    Array<ManagedPromptImageAttachment & { id: string; name: string; previewUrl: string }>
-  >([]);
-  const [submitting, setSubmitting] = useState(false);
+const MAX_IM_PENDING_IMAGES = 4;
 
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const lastPrefillSeqRef = useRef<number>(0);
-  const lastCompositionEndAtRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    if (focusInputSeq <= 0) return;
-    const raf = window.requestAnimationFrame(() => {
-      textareaRef.current?.focus();
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [focusInputSeq]);
-
-  useEffect(() => {
-    if (!prefillDraft || prefillDraft.seq === lastPrefillSeqRef.current) return;
-    lastPrefillSeqRef.current = prefillDraft.seq;
-    setDraft(prefillDraft.text);
-    window.requestAnimationFrame(() => {
-      textareaRef.current?.focus();
-    });
-  }, [prefillDraft]);
-
-  const handlePaste = useCallback(async (ev: ClipboardEvent<HTMLTextAreaElement>) => {
-    const items = ev.clipboardData?.items;
-    if (!items || items.length === 0) return;
-    const imageFiles: File[] = [];
-    for (const item of Array.from(items)) {
-      if (item.kind === 'file' && item.type.startsWith('image/')) {
-        const f = item.getAsFile();
-        if (f) imageFiles.push(f);
-      }
-    }
-    if (imageFiles.length === 0) return;
-    ev.preventDefault();
-    const additions: Array<
-      ManagedPromptImageAttachment & { id: string; name: string; previewUrl: string }
-    > = [];
-    for (const file of imageFiles.slice(0, 4)) {
-      try {
-        const dataUrl = await readBlobAsDataUrl(file);
-        const commaIdx = dataUrl.indexOf(',');
-        if (commaIdx < 0) continue;
-        const base64 = dataUrl.slice(commaIdx + 1);
-        additions.push({
-          id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          name: file.name || 'image.png',
-          mimeType: file.type || 'image/png',
-          data: base64,
-          previewUrl: dataUrl,
-        });
-      } catch {
-        // Ignore unreadable pasted blob
-      }
-    }
-    if (additions.length > 0) {
-      setPendingImages((prev) => [...prev, ...additions].slice(0, 4));
-    }
-  }, []);
-
-  const handleSend = useCallback(async () => {
-    const clean = draft.trim();
-    if ((!clean && pendingImages.length === 0) || submitting || sending) return;
-    const imgsToSend: ManagedPromptImageAttachment[] = pendingImages.map(
-      ({ mimeType, data }) => ({ mimeType, data }),
-    );
-    setDraft('');
-    setPendingImages([]);
-    setSubmitting(true);
-    try {
-      await onSendPrompt(
-        clean,
-        'auto',
-        sessionId,
-        imgsToSend.length > 0 ? imgsToSend : undefined,
-      );
-    } finally {
-      setSubmitting(false);
-      onAfterSend();
-    }
-  }, [draft, onAfterSend, onSendPrompt, pendingImages, sending, sessionId, submitting]);
-
-  const handleKeyDown = useCallback(
-    (ev: KeyboardEvent<HTMLTextAreaElement>) => {
-      if (ev.key !== 'Enter' || ev.shiftKey) return;
-      if (ev.nativeEvent.isComposing || ev.nativeEvent.keyCode === 229) return;
-      const lastEnd = lastCompositionEndAtRef.current;
-      if (lastEnd !== null && Math.abs(ev.nativeEvent.timeStamp - lastEnd) < 120) return;
-      ev.preventDefault();
-      void handleSend();
+const Hi0ImComposer = memo(
+  forwardRef<Hi0ImComposerHandle, Hi0ImComposerProps>(function Hi0ImComposer(
+    {
+      configured,
+      isMainRunning,
+      sending,
+      sessionId,
+      focusInputSeq,
+      prefillDraft,
+      onSendPrompt,
+      onCancel,
+      onAfterSend,
     },
-    [handleSend],
-  );
+    ref,
+  ) {
+    const { t } = useI18n();
+    const [draft, setDraft] = useState('');
+    const [pendingImages, setPendingImages] = useState<
+      Array<ManagedPromptImageAttachment & { id: string; name: string; previewUrl: string }>
+    >([]);
+    const [pasteNotice, setPasteNotice] = useState<string | null>(null);
+    const [submitting, setSubmitting] = useState(false);
 
-  const canSend =
-    (draft.trim().length > 0 || pendingImages.length > 0) && !submitting && !sending;
+    const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+    const pendingImagesCountRef = useRef(0);
+    pendingImagesCountRef.current = pendingImages.length;
+    const lastPrefillSeqRef = useRef<number>(0);
+    const lastCompositionEndAtRef = useRef<number | null>(null);
 
-  return (
-    <div className="hi0-im__composer-wrap">
-      {pendingImages.length > 0 ? (
-        <div className="hi0-im__pending-images">
-          {pendingImages.map((img) => (
-            <span key={img.id} className="hi0-im__pending-chip">
-              <img src={img.previewUrl} alt={img.name} className="hi0-im__pending-thumb" />
-              <span className="hi0-im__pending-name">{img.name}</span>
-              <ChromeButton
-                className="hi0-im__pending-remove"
-                aria-label={t('common.remove' as never)}
-                onClick={() =>
-                  setPendingImages((prev) => prev.filter((item) => item.id !== img.id))
-                }
-              >
-                <X size={11} strokeWidth={2.2} aria-hidden="true" />
-              </ChromeButton>
-            </span>
-          ))}
+    useEffect(() => {
+      if (focusInputSeq <= 0) return;
+      const raf = window.requestAnimationFrame(() => {
+        textareaRef.current?.focus();
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }, [focusInputSeq]);
+
+    useEffect(() => {
+      if (!prefillDraft || prefillDraft.seq === lastPrefillSeqRef.current) return;
+      lastPrefillSeqRef.current = prefillDraft.seq;
+      setDraft(prefillDraft.text);
+      window.requestAnimationFrame(() => {
+        textareaRef.current?.focus();
+      });
+    }, [prefillDraft]);
+
+    const handlePaste = useCallback(
+      async (ev: ClipboardEvent<HTMLTextAreaElement>) => {
+        const items = ev.clipboardData?.items;
+        if (!items || items.length === 0) return;
+        const imageFiles: File[] = [];
+        for (const item of Array.from(items)) {
+          if (item.kind === 'file' && item.type.startsWith('image/')) {
+            const f = item.getAsFile();
+            if (f) imageFiles.push(f);
+          }
+        }
+        if (imageFiles.length === 0) return;
+        ev.preventDefault();
+        const remainingSlots = Math.max(0, MAX_IM_PENDING_IMAGES - pendingImagesCountRef.current);
+        const exceededLimit = imageFiles.length > remainingSlots;
+        const filesToDecode = imageFiles.slice(0, remainingSlots);
+        const additions: Array<
+          ManagedPromptImageAttachment & { id: string; name: string; previewUrl: string }
+        > = [];
+        let decodeFailed = false;
+        for (const file of filesToDecode) {
+          try {
+            const dataUrl = await readBlobAsDataUrl(file);
+            const commaIdx = dataUrl.indexOf(',');
+            if (commaIdx < 0) {
+              decodeFailed = true;
+              continue;
+            }
+            const base64 = dataUrl.slice(commaIdx + 1);
+            additions.push({
+              id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              name: file.name || 'image.png',
+              mimeType: file.type || 'image/png',
+              data: base64,
+              previewUrl: dataUrl,
+            });
+          } catch {
+            decodeFailed = true;
+          }
+        }
+        if (additions.length > 0) {
+          setPendingImages((prev) => [...prev, ...additions].slice(0, MAX_IM_PENDING_IMAGES));
+        }
+        if (exceededLimit) {
+          setPasteNotice(t('companionDrawer.pasteLimitNotice' as never));
+        } else if (decodeFailed) {
+          setPasteNotice(t('companionDrawer.pasteDecodeErrorNotice' as never));
+        } else {
+          setPasteNotice(null);
+        }
+      },
+      [t],
+    );
+
+    const handleSend = useCallback(async () => {
+      const clean = draft.trim();
+      if ((!clean && pendingImages.length === 0) || submitting || sending) return;
+      const imgsToSend: ManagedPromptImageAttachment[] = pendingImages.map(
+        ({ mimeType, data }) => ({ mimeType, data }),
+      );
+      setSubmitting(true);
+      try {
+        const result = await onSendPrompt(
+          clean,
+          'auto',
+          sessionId,
+          imgsToSend.length > 0 ? imgsToSend : undefined,
+        );
+        if (result != null && result !== false) {
+          setDraft('');
+          setPendingImages([]);
+          setPasteNotice(null);
+          onAfterSend();
+        }
+      } catch {
+        // Keep draft and pendingImages intact so the user can retry
+      } finally {
+        setSubmitting(false);
+      }
+    }, [draft, onAfterSend, onSendPrompt, pendingImages, sending, sessionId, submitting]);
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        retrySend: () => {
+          void handleSend();
+        },
+      }),
+      [handleSend],
+    );
+
+    const handleKeyDown = useCallback(
+      (ev: KeyboardEvent<HTMLTextAreaElement>) => {
+        if (ev.key !== 'Enter' || ev.shiftKey) return;
+        if (ev.nativeEvent.isComposing || ev.nativeEvent.keyCode === 229) return;
+        const lastEnd = lastCompositionEndAtRef.current;
+        if (lastEnd !== null && Math.abs(ev.nativeEvent.timeStamp - lastEnd) < 120) return;
+        ev.preventDefault();
+        void handleSend();
+      },
+      [handleSend],
+    );
+
+    const isBusy = submitting || sending;
+    const hasInput = draft.trim().length > 0 || pendingImages.length > 0;
+    const canSend = hasInput && !isBusy;
+
+    return (
+      <div className="hi0-im__composer-wrap">
+        {pasteNotice ? (
+          <div className="hi0-im__paste-notice" role="status">
+            <span className="hi0-im__paste-notice-text">{pasteNotice}</span>
+            <ChromeButton
+              className="hi0-im__pending-remove"
+              aria-label={t('companionDrawer.dismiss' as never)}
+              onClick={() => setPasteNotice(null)}
+            >
+              <X size={11} strokeWidth={2.2} aria-hidden="true" />
+            </ChromeButton>
+          </div>
+        ) : null}
+
+        {pendingImages.length > 0 ? (
+          <div className="hi0-im__pending-images">
+            {pendingImages.map((img) => (
+              <span key={img.id} className="hi0-im__pending-chip">
+                <img src={img.previewUrl} alt={img.name} className="hi0-im__pending-thumb" />
+                <span className="hi0-im__pending-name">{img.name}</span>
+                <ChromeButton
+                  className="hi0-im__pending-remove"
+                  aria-label={t('common.remove' as never)}
+                  onClick={() =>
+                    setPendingImages((prev) => prev.filter((item) => item.id !== img.id))
+                  }
+                >
+                  <X size={11} strokeWidth={2.2} aria-hidden="true" />
+                </ChromeButton>
+              </span>
+            ))}
+          </div>
+        ) : null}
+
+        <div className="hi0-im__composer">
+          <div className="hi0-im__input-wrap">
+            <Textarea
+              ref={textareaRef}
+              label={t('companionDrawer.placeholder' as never)}
+              hideLabel
+              rows={1}
+              autoGrow
+              maxHeightPx={128}
+              value={draft}
+              disabled={!configured}
+              placeholder={t('companionDrawer.placeholder' as never)}
+              onChange={(ev) => setDraft(ev.target.value)}
+              onKeyDown={handleKeyDown}
+              onCompositionEnd={(ev) => {
+                lastCompositionEndAtRef.current = ev.nativeEvent.timeStamp;
+              }}
+              onPaste={(ev) => void handlePaste(ev)}
+            />
+          </div>
+
+          {isMainRunning && !hasInput && !isBusy ? (
+            <ChromeButton
+              className="hi0-im__send-btn hi0-im__send-btn--stop"
+              aria-label={t('managed.stopAction')}
+              onClick={() => void onCancel(sessionId)}
+            >
+              <Square size={12} strokeWidth={2.2} aria-hidden="true" />
+            </ChromeButton>
+          ) : (
+            <ChromeButton
+              className="hi0-im__send-btn"
+              data-ready={canSend ? 'true' : undefined}
+              data-busy={isBusy ? 'true' : undefined}
+              aria-busy={isBusy || undefined}
+              disabled={!canSend}
+              aria-label={t('managed.sendAction' as never)}
+              onClick={() => void handleSend()}
+            >
+              {isBusy ? (
+                <Loader2
+                  size={15}
+                  strokeWidth={2.3}
+                  className="hi0-im__send-spinner"
+                  aria-hidden="true"
+                />
+              ) : (
+                <ArrowUp size={15} strokeWidth={2.3} aria-hidden="true" />
+              )}
+            </ChromeButton>
+          )}
         </div>
-      ) : null}
-
-      <div className="hi0-im__composer">
-        <div className="hi0-im__input-wrap">
-          <Textarea
-            ref={textareaRef}
-            label={t('companionDrawer.placeholder' as never)}
-            hideLabel
-            rows={1}
-            autoGrow
-            maxHeightPx={128}
-            value={draft}
-            disabled={!configured}
-            placeholder={t('companionDrawer.placeholder' as never)}
-            onChange={(ev) => setDraft(ev.target.value)}
-            onKeyDown={handleKeyDown}
-            onCompositionEnd={(ev) => {
-              lastCompositionEndAtRef.current = ev.nativeEvent.timeStamp;
-            }}
-            onPaste={(ev) => void handlePaste(ev)}
-          />
-        </div>
-
-        {isMainRunning && !canSend ? (
-          <ChromeButton
-            className="hi0-im__send-btn hi0-im__send-btn--stop"
-            aria-label={t('managed.stopAction')}
-            onClick={() => void onCancel(sessionId)}
-          >
-            <Square size={12} strokeWidth={2.2} aria-hidden="true" />
-          </ChromeButton>
-        ) : (
-          <ChromeButton
-            className="hi0-im__send-btn"
-            data-ready={canSend ? 'true' : undefined}
-            disabled={!canSend}
-            aria-label={t('managed.sendAction' as never)}
-            onClick={() => void handleSend()}
-          >
-            <ArrowUp size={15} strokeWidth={2.3} aria-hidden="true" />
-          </ChromeButton>
-        )}
       </div>
-    </div>
-  );
-});
+    );
+  }),
+);
 
 /**
  * Pure Standalone Right IM Conversation Panel (`Hi0ImPanel`).
@@ -404,6 +487,7 @@ export const Hi0ImPanel = memo(function Hi0ImPanel({
   prefillDraft = null,
   sending = false,
   lastError = null,
+  onDismissError,
   onOpenArtifact,
   onSendPrompt,
   onCancel,
@@ -417,6 +501,23 @@ export const Hi0ImPanel = memo(function Hi0ImPanel({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const prevQuestionIdRef = useRef<string>('');
+  const composerRef = useRef<Hi0ImComposerHandle | null>(null);
+  const [dismissedError, setDismissedError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!lastError || lastError !== dismissedError) {
+      setDismissedError(null);
+    }
+  }, [dismissedError, lastError]);
+
+  const visibleError = lastError && lastError !== dismissedError ? lastError : null;
+
+  const handleDismissError = useCallback(() => {
+    if (lastError) {
+      setDismissedError(lastError);
+    }
+    onDismissError?.();
+  }, [lastError, onDismissError]);
 
   const messages = useMemo(() => {
     if (!session || !('messages' in session) || !Array.isArray(session.messages)) {
@@ -428,7 +529,9 @@ export const Hi0ImPanel = memo(function Hi0ImPanel({
       // pure text IM conversation so noisy voice ASR fragments never clutter the chat window.
       if (m.channel === 'voice') return false;
       if (m.role !== 'user' && m.role !== 'assistant') return false;
-      return typeof m.text === 'string' && m.text.trim().length > 0;
+      const hasText = typeof m.text === 'string' && m.text.trim().length > 0;
+      const hasImages = typeof m.imageCount === 'number' && m.imageCount > 0;
+      return hasText || hasImages;
     });
   }, [session]);
 
@@ -514,44 +617,61 @@ export const Hi0ImPanel = memo(function Hi0ImPanel({
                     </div>
                   ) : null}
 
-                  {msg.role === 'user' ? (
-                    <div className="hi0-im__row hi0-im__row--user">
-                      {editingMessageId === msg.id && session?.id && onEditMessage ? (
-                        <MessageInlineEditor
-                          initialText={msg.text}
-                          disabled={isMainRunning}
-                          compact
-                          onCancel={() => setEditingMessageId(null)}
-                          onSave={async (nextText) => {
-                            await onEditMessage(session.id, msg.id, nextText);
-                            setEditingMessageId(null);
-                          }}
-                        />
-                      ) : (
-                        <div className="hi0-im__bubble-user">
-                          <p className="hi0-im__user-text">
-                            {formatImDisplayMessageText(msg.text, msg.channel)}
-                          </p>
-                        </div>
-                      )}
-                      {session?.id ? (
-                        <MessageTurnActions
-                          msg={msg}
-                          disabled={isMainRunning}
-                          compact
-                          editing={editingMessageId === msg.id}
-                          onStartEdit={
-                            onEditMessage ? () => setEditingMessageId(msg.id) : undefined
-                          }
-                          onSwitchBranch={
-                            onSwitchBranch
-                              ? (targetId) => onSwitchBranch(session.id, targetId)
-                              : undefined
-                          }
-                        />
-                      ) : null}
-                    </div>
-                  ) : (
+                  {msg.role === 'user' ? (() => {
+                    const displayText = formatImDisplayMessageText(msg.text, msg.channel);
+                    const imageCount =
+                      typeof msg.imageCount === 'number' && msg.imageCount > 0 ? msg.imageCount : 0;
+                    return (
+                      <div className="hi0-im__row hi0-im__row--user">
+                        {editingMessageId === msg.id && session?.id && onEditMessage ? (
+                          <MessageInlineEditor
+                            initialText={msg.text}
+                            disabled={isMainRunning}
+                            compact
+                            onCancel={() => setEditingMessageId(null)}
+                            onSave={async (nextText) => {
+                              await onEditMessage(session.id, msg.id, nextText);
+                              setEditingMessageId(null);
+                            }}
+                          />
+                        ) : (
+                          <div className="hi0-im__bubble-user">
+                            {imageCount > 0 ? (
+                              <div className="hi0-im__attachments-grid">
+                                <span className="hi0-im__img-badge">
+                                  <ImageIcon size={13} strokeWidth={2} aria-hidden="true" />
+                                  <span>
+                                    {imageCount === 1
+                                      ? t('companionDrawer.imageBadgeOne' as never)
+                                      : t('companionDrawer.imageBadgeMany' as never, {
+                                          count: imageCount,
+                                        })}
+                                  </span>
+                                </span>
+                              </div>
+                            ) : null}
+                            {displayText ? <p className="hi0-im__user-text">{displayText}</p> : null}
+                          </div>
+                        )}
+                        {session?.id ? (
+                          <MessageTurnActions
+                            msg={msg}
+                            disabled={isMainRunning}
+                            compact
+                            editing={editingMessageId === msg.id}
+                            onStartEdit={
+                              onEditMessage ? () => setEditingMessageId(msg.id) : undefined
+                            }
+                            onSwitchBranch={
+                              onSwitchBranch
+                                ? (targetId) => onSwitchBranch(session.id, targetId)
+                                : undefined
+                            }
+                          />
+                        ) : null}
+                      </div>
+                    );
+                  })() : (
                     <div className="hi0-im__row hi0-im__row--assistant">
                       <div className="hi0-im__prose">
                         <ManagedMarkdown
@@ -658,18 +778,39 @@ export const Hi0ImPanel = memo(function Hi0ImPanel({
                 }
               />
             ) : null}
-
-            {lastError ? (
-              <p className="hi0-im__error" role="alert">
-                {lastError}
-              </p>
-            ) : null}
           </div>
         )}
       </div>
 
+      {visibleError ? (
+        <div className="hi0-im__error" role="alert">
+          <AlertTriangle
+            size={15}
+            strokeWidth={2}
+            className="hi0-im__error-icon"
+            aria-hidden="true"
+          />
+          <p className="hi0-im__error-text">{visibleError}</p>
+          <div className="hi0-im__error-actions">
+            <ChromeButton
+              className="hi0-im__error-btn hi0-im__error-btn--retry"
+              onClick={() => composerRef.current?.retrySend()}
+            >
+              {t('companionDrawer.retry' as never)}
+            </ChromeButton>
+            <ChromeButton
+              className="hi0-im__error-btn hi0-im__error-btn--dismiss"
+              onClick={handleDismissError}
+            >
+              {t('companionDrawer.dismiss' as never)}
+            </ChromeButton>
+          </div>
+        </div>
+      ) : null}
+
       {/* Fixed Pinned Bottom Single-Line Pill Composer */}
       <Hi0ImComposer
+        ref={composerRef}
         configured={configured}
         isMainRunning={isMainRunning}
         sending={sending}

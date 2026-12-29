@@ -634,11 +634,10 @@ async function checkHubStatus(
       params: { hubUrl },
     };
   }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 2_500);
+  const timeoutSignal = AbortSignal.timeout(2_500);
   const effectiveSignal = signal
-    ? AbortSignal.any([controller.signal, signal])
-    : controller.signal;
+    ? AbortSignal.any([timeoutSignal, signal])
+    : timeoutSignal;
   try {
     const res = await fetchFn(`${hubUrl}/api/status`, {
       method: 'GET',
@@ -701,8 +700,6 @@ async function checkHubStatus(
       code: 'hub_unreachable',
       params: { hubUrl },
     };
-  } finally {
-    clearTimeout(timer);
   }
 }
 

@@ -188,6 +188,7 @@ interface ManagedAgentActions {
     },
   ) => Promise<ManagedQueuedTask | null>;
   deleteQueuedTask: (taskId: string) => Promise<boolean>;
+  clearError: () => void;
   createSchedule: (input: {
     title?: string;
     prompt: string;
@@ -2095,6 +2096,8 @@ export async function steerManagedSession(
     snapshot.selectedSessionId;
   if (!text || !targetId) return false;
 
+  setSnapshot((prev) => (prev.lastError ? { ...prev, lastError: null } : prev));
+
   try {
     const res = await hubFetch(
       `/api/managed/sessions/${encodeURIComponent(targetId)}/steer`,
@@ -2105,13 +2108,21 @@ export async function steerManagedSession(
       },
       opts?.fetchImpl,
     );
-    if (!res.ok) return false;
+    if (!res.ok) {
+      const data = (await res.json().catch(() => null)) as { error?: string } | null;
+      setSnapshot((prev) => ({
+        ...prev,
+        lastError: data?.error || `HTTP ${res.status}`,
+      }));
+      return false;
+    }
     const now = Date.now();
     setSnapshot((prev) => {
       const existingDetail = prev.sessionDetails[targetId];
-      if (!existingDetail) return prev;
+      if (!existingDetail) return prev.lastError ? { ...prev, lastError: null } : prev;
       return {
         ...prev,
+        lastError: null,
         sessionDetails: {
           ...prev.sessionDetails,
           [targetId]: {
@@ -2133,7 +2144,11 @@ export async function steerManagedSession(
       };
     });
     return true;
-  } catch {
+  } catch (err) {
+    setSnapshot((prev) => ({
+      ...prev,
+      lastError: err instanceof Error ? err.message : String(err),
+    }));
     return false;
   }
 }
@@ -2943,7 +2958,8 @@ async function interactWithManagedHi0(
   session: ManagedSessionDetail | ManagedSessionSummary | null;
 } | null> {
   const cleanText = text.trim();
-  if (!cleanText && (!opts?.images || opts.images.length === 0)) return null;
+  const imageCount = opts?.images?.length ?? 0;
+  if (!cleanText && imageCount === 0) return null;
   const optimisticMainId =
     opts?.channel === 'drawer'
       ? (snapshot.mainSessionId ??
@@ -2951,7 +2967,7 @@ async function interactWithManagedHi0(
         null)
       : null;
   const optimisticMsgId =
-    optimisticMainId && cleanText
+    optimisticMainId && (cleanText || imageCount > 0)
       ? `local_user_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
       : null;
   const rollbackOptimisticDrawerMessage = () => {
@@ -2984,6 +3000,7 @@ async function interactWithManagedHi0(
       role: 'user',
       text: cleanText,
       channel: 'text',
+      ...(imageCount > 0 ? { imageCount } : {}),
       createdAt: now,
     };
     const existingDetail = prev.sessionDetails[optimisticMainId];
@@ -3202,6 +3219,9 @@ export const MANAGED_AGENT_ACTIONS: ManagedAgentActions = Object.freeze<ManagedA
   enqueueTask: (input) => enqueueManagedTask(input),
   updateQueuedTask: (taskId, patch) => updateManagedQueuedTask(taskId, patch),
   deleteQueuedTask: (taskId) => deleteManagedQueuedTask(taskId),
+  clearError: () => {
+    setSnapshot((prev) => (prev.lastError ? { ...prev, lastError: null } : prev));
+  },
   createSchedule: (input) => createManagedSchedule(input),
   updateSchedule: (scheduleId, patch) => updateManagedSchedule(scheduleId, patch),
   deleteSchedule: (scheduleId) => deleteManagedSchedule(scheduleId),

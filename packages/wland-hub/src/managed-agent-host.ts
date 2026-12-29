@@ -475,6 +475,7 @@ export interface ManagedAgentBackend {
     apiKey: string;
     baseUrl?: string;
     model?: string;
+    discoveredModels?: string[];
   } | null;
   getLiveExecutionSnapshot?(
     sessionId: string,
@@ -495,6 +496,7 @@ export interface ManagedAgentBackend {
       titleHint?: string;
       linkedSessionId?: string;
       channel?: 'voice' | 'text';
+      imageCount?: number;
     },
   ): void;
   getUserContextBlock?(fallbackLocale?: string | null): string;
@@ -910,6 +912,7 @@ export interface ManagedAgentHost {
     apiKey: string;
     baseUrl?: string;
     model?: string;
+    discoveredModels?: string[];
   } | null;
   getLiveExecutionSnapshot(
     sessionId: string,
@@ -930,6 +933,7 @@ export interface ManagedAgentHost {
       titleHint?: string;
       linkedSessionId?: string;
       channel?: 'voice' | 'text';
+      imageCount?: number;
     },
   ): void;
   getUserContextBlock?(fallbackLocale?: string | null): string;
@@ -2378,7 +2382,11 @@ function createDefaultInMemoryBackend(
       const rec = sessions.get(sessionId);
       if (!rec) return;
       const cleanText = scrubInMemoryText(input.text).trim();
-      if (!cleanText) return;
+      const imageCount =
+        typeof input.imageCount === 'number' && Number.isFinite(input.imageCount) && input.imageCount > 0
+          ? Math.floor(input.imageCount)
+          : undefined;
+      if (!cleanText && !imageCount) return;
       const now = Date.now();
       const recentTail = rec.messages.slice(-2);
       if (
@@ -2386,6 +2394,7 @@ function createDefaultInMemoryBackend(
           (m) =>
             m.role === input.role &&
             m.text.trim() === cleanText &&
+            (m.imageCount ?? 0) === (imageCount ?? 0) &&
             now - m.createdAt < 4_000,
         )
       ) {
@@ -2398,6 +2407,7 @@ function createDefaultInMemoryBackend(
         text: cleanText,
         ...(input.linkedSessionId ? { linkedSessionId: input.linkedSessionId } : {}),
         ...(input.channel ? { channel: input.channel } : {}),
+        ...(imageCount ? { imageCount } : {}),
         createdAt: now,
       };
       rec.messages.push(appended);
@@ -3022,6 +3032,7 @@ function createDefaultInMemoryBackend(
         return {
           apiKey: geminiEntry.apiKey.trim(),
           baseUrl: geminiEntry.baseUrl,
+          ...(geminiEntry.models?.length ? { discoveredModels: [...geminiEntry.models] } : {}),
         };
       }
       for (const [, entry] of providerStore.entries()) {
@@ -3029,6 +3040,7 @@ function createDefaultInMemoryBackend(
           return {
             apiKey: entry.apiKey.trim(),
             baseUrl: entry.baseUrl,
+            ...(entry.models?.length ? { discoveredModels: [...entry.models] } : {}),
           };
         }
       }
@@ -5438,7 +5450,8 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       const cleanText = input.text.trim();
       const channel = input.channel ?? 'orb';
       const messageChannel: 'voice' | 'text' = channel === 'drawer' ? 'text' : 'text';
-      const hasImages = Boolean(input.images && input.images.length > 0);
+      const imageCount = input.images?.length ?? 0;
+      const hasImages = imageCount > 0;
       const mainSession = this.getOrCreateMainSession();
       const activeSession =
         input.activeSessionId && input.activeSessionId !== 'home'
@@ -5467,12 +5480,13 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
           parentSessionId: mainSession.id,
         });
         // Mirror the user turn + instant natural Hi0 acknowledgment into the single persistent `main` IM thread
-        if (cleanText) {
+        if (cleanText || imageCount > 0) {
           this.appendLiveMessage?.(mainSession.id, {
             role: 'user',
             text: cleanText,
             linkedSessionId: created.id,
             channel: messageChannel,
+            ...(imageCount > 0 ? { imageCount } : {}),
           });
           const ackText = detectZhText(cleanText)
             ? `好的，已经在「${title}」空间里开工了，做好后直接给你打开。`
@@ -5512,12 +5526,13 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
               : channel === 'orb' && CROSS_DESKTOP_STATUS_RE.test(cleanText)
                 ? 'ask'
                 : 'auto';
-        if (cleanText && effectiveMode !== 'ask') {
+        if ((cleanText || imageCount > 0) && effectiveMode !== 'ask') {
           this.appendLiveMessage?.(mainSession.id, {
             role: 'user',
             text: cleanText,
             linkedSessionId: activeSession.id,
             channel: messageChannel,
+            ...(imageCount > 0 ? { imageCount } : {}),
           });
         }
         const res = await this.submitInput(activeSession.id, input.text, {
@@ -5526,12 +5541,13 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
           ...(input.images ? { images: input.images } : {}),
           ...(input.priority ? { priority: input.priority } : {}),
         });
-        if (cleanText && res.mode === 'ask') {
+        if ((cleanText || imageCount > 0) && res.mode === 'ask') {
           this.appendLiveMessage?.(mainSession.id, {
             role: 'user',
             text: cleanText,
             linkedSessionId: activeSession.id,
             channel: messageChannel,
+            ...(imageCount > 0 ? { imageCount } : {}),
           });
           if (typeof res.answer === 'string' && res.answer.trim()) {
             this.appendLiveMessage?.(mainSession.id, {
@@ -5731,7 +5747,11 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     },
     appendLiveMessage(sessionId, input) {
       const cleanText = redactSecretText(input.text).trim();
-      if (!cleanText) return;
+      const imageCount =
+        typeof input.imageCount === 'number' && Number.isFinite(input.imageCount) && input.imageCount > 0
+          ? Math.floor(input.imageCount)
+          : undefined;
+      if (!cleanText && !imageCount) return;
       const existing = backend.getSession(sessionId);
       if (existing && Array.isArray(existing.messages) && existing.messages.length > 0) {
         const now = Date.now();
@@ -5741,6 +5761,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
             (m) =>
               m.role === input.role &&
               m.text.trim() === cleanText &&
+              (m.imageCount ?? 0) === (imageCount ?? 0) &&
               now - m.createdAt < 4_000,
           )
         ) {
