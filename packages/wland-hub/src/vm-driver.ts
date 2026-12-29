@@ -2957,12 +2957,9 @@ export abstract class BaseHttpGuestVmDriver {
     }
   }
 
-  async readAppIcon(
-    appId: string,
+  private async readAppIconViaExec(
+    cleanId: string,
   ): Promise<{ data: Buffer; contentType: string; ext: string } | null> {
-    const cleanId = appId.trim();
-    if (!/^[a-zA-Z0-9._-]{1,64}$/.test(cleanId)) return null;
-
     try {
       const { stdout } = this.localMode
         ? await execHostCommand('python3', ['-c', APP_ICON_PY_SCRIPT, cleanId], {
@@ -2984,8 +2981,59 @@ export abstract class BaseHttpGuestVmDriver {
       const parsed = JSON.parse(trimmed) as { ext?: string; mime?: string; b64?: string };
       if (!parsed.b64 || !parsed.ext || !parsed.mime) return null;
       const data = Buffer.from(parsed.b64, 'base64');
-      if (data.length === 0) return null;
+      if (data.length === 0 || data.length > 512 * 1024) return null;
       return { data, contentType: parsed.mime, ext: parsed.ext };
+    } catch {
+      return null;
+    }
+  }
+
+  async readAppIcon(
+    appId: string,
+  ): Promise<{ data: Buffer; contentType: string; ext: string } | null> {
+    const cleanId = appId.trim();
+    if (!/^[a-zA-Z0-9._-]{1,64}$/.test(cleanId) || cleanId.includes('..')) return null;
+
+    if (this.localMode) {
+      return this.readAppIconViaExec(cleanId);
+    }
+
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${this.launcherPort}/apps/${encodeURIComponent(cleanId)}/icon`,
+        {
+          method: 'GET',
+          headers: this.launcherHeaders(),
+          signal: AbortSignal.timeout(4_000),
+        },
+      );
+      if (res.status === 200) {
+        const contentType = (res.headers.get('content-type') ?? '')
+          .split(';')[0]
+          .trim()
+          .toLowerCase();
+        const ext =
+          contentType === 'image/svg+xml'
+            ? 'svg'
+            : contentType === 'image/png'
+              ? 'png'
+              : contentType === 'image/webp'
+                ? 'webp'
+                : contentType === 'image/jpeg'
+                  ? 'jpg'
+                  : null;
+        if (!ext) return null;
+        const data = Buffer.from(await res.arrayBuffer());
+        if (data.length === 0 || data.length > 512 * 1024) return null;
+        return { data, contentType, ext };
+      }
+      if (res.status === 204) {
+        return null;
+      }
+      if (res.status === 404) {
+        return this.readAppIconViaExec(cleanId);
+      }
+      return null;
     } catch {
       return null;
     }

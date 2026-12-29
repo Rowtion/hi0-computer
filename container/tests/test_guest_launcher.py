@@ -6314,5 +6314,224 @@ class TestHealthScopedViews(unittest.TestCase):
             server.server_close()
 
 
+class GuestLauncherAppIconTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.desktop_dir = os.path.join(self.tmp.name, "applications")
+        self.icons_user = os.path.join(self.tmp.name, "user-icons")
+        self.icons_sys = os.path.join(self.tmp.name, "sys-icons")
+        self.outside_dir = os.path.join(self.tmp.name, "outside")
+        self.runtime_dir = os.path.join(self.tmp.name, "runtime")
+        self.fw_path = os.path.join(self.tmp.name, "hi0-firewall.json")
+        for d in (
+            self.desktop_dir,
+            self.icons_user,
+            self.icons_sys,
+            self.outside_dir,
+            self.runtime_dir,
+        ):
+            os.makedirs(d, exist_ok=True)
+
+        self.patches: list[Any] = [
+            mock.patch.object(guest_launcher, "DESKTOP_APP_DIRS", [self.desktop_dir]),
+            mock.patch.object(
+                guest_launcher,
+                "APP_ICON_SEARCH_DIRS",
+                (self.icons_user, self.icons_sys),
+            ),
+            mock.patch.object(
+                guest_launcher,
+                "APP_ICON_ALLOWED_ROOTS",
+                (self.icons_user, self.icons_sys),
+            ),
+            mock.patch.object(guest_launcher, "RUNTIME_DIR", self.runtime_dir),
+            mock.patch.object(
+                guest_launcher,
+                "WAYLAND_SOCKET",
+                os.path.join(self.runtime_dir, "wayland-0"),
+            ),
+            mock.patch.object(guest_launcher, "FIREWALL_STATUS_PATH", self.fw_path),
+        ]
+        for p in self.patches:
+            p.start()
+        guest_launcher.invalidate_app_discovery_caches()
+
+    def tearDown(self) -> None:
+        for p in reversed(self.patches):
+            p.stop()
+        self.tmp.cleanup()
+
+    def _write_desktop(self, filename: str, name: str, icon: str | None = None) -> str:
+        path = os.path.join(self.desktop_dir, filename)
+        lines = [
+            "[Desktop Entry]",
+            "Type=Application",
+            f"Name={name}",
+            f"Exec={sys.executable}",
+        ]
+        if icon is not None:
+            lines.append(f"Icon={icon}")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        return path
+
+    def test_parse_desktop_file_captures_icon_internally_without_changing_status_payload(
+        self,
+    ) -> None:
+        desktop_path = self._write_desktop("demo.desktop", "Demo", icon="demo-custom")
+        parsed = guest_launcher.parse_desktop_file(desktop_path)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed.get("icon"), "demo-custom")
+
+        payload = guest_launcher.status_payload()
+        demo = next((a for a in payload["apps"] if a["id"] == "demo"), None)
+        self.assertIsNotNone(demo)
+        assert demo is not None
+        self.assertNotIn("icon", demo)
+
+    def test_icon_endpoint_hit_miss_validation_auth_confinement_and_size_cap(
+        self,
+    ) -> None:
+        import http.client
+
+        from hi0_guest import auth_proxy, http_lite
+
+        svg_bytes = b'<svg xmlns="http://www.w3.org/2000/svg"><circle r="4"/></svg>'
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+        webp_bytes = b"RIFF\x10\x00\x00\x00WEBPVP8 "
+        jpg_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 16
+
+        self._write_desktop("demo.desktop", "Demo", icon="demo-icon")
+        with open(os.path.join(self.icons_user, "demo-icon.svg"), "wb") as f:
+            f.write(svg_bytes)
+
+        abs_png = os.path.join(self.icons_sys, "direct.png")
+        with open(abs_png, "wb") as f:
+            f.write(png_bytes)
+        self._write_desktop("absapp.desktop", "AbsApp", icon=abs_png)
+
+        with open(os.path.join(self.icons_sys, "webpapp.webp"), "wb") as f:
+            f.write(webp_bytes)
+        with open(os.path.join(self.icons_sys, "jpgapp.jpg"), "wb") as f:
+            f.write(jpg_bytes)
+
+        # Outside secret + symlink escape + oversized + empty
+        outside_svg = os.path.join(self.outside_dir, "secret.svg")
+        with open(outside_svg, "wb") as f:
+            f.write(b"<svg>secret</svg>")
+        os.symlink(outside_svg, os.path.join(self.icons_user, "escape-app.svg"))
+        self._write_desktop("outside-abs.desktop", "OutsideAbs", icon=outside_svg)
+
+        with open(os.path.join(self.icons_user, "oversize.png"), "wb") as f:
+            f.write(b"x" * (512 * 1024 + 1))
+        with open(os.path.join(self.icons_user, "empty.svg"), "wb") as f:
+            f.write(b"")
+
+        backend_sock = os.path.join(self.tmp.name, "launcher-backend.sock")
+        backend_srv = http_lite.ThreadingUnixStreamHTTPServer(
+            backend_sock, guest_launcher.Handler
+        )
+        backend_srv.allowed_peer_uid = os.getuid()
+        t_backend = threading.Thread(target=backend_srv.serve_forever, daemon=True)
+        t_backend.start()
+
+        proxy_srv = auth_proxy.AuthProxyHTTPServer(
+            ("127.0.0.1", 0), auth_proxy.AuthProxyHandler
+        )
+        proxy_srv.backend_socket = backend_sock
+        proxy_port = proxy_srv.server_address[1]
+        t_proxy = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+        t_proxy.start()
+
+        test_token = "icon-endpoint-token-0123456789abcdef"
+
+        def _req(
+            url_path: str, token: str | None = test_token
+        ) -> tuple[int, dict[str, str], bytes]:
+            conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=3.0)
+            try:
+                headers = {"X-Hi0-Launcher-Token": token} if token is not None else {}
+                conn.request("GET", url_path, headers=headers)
+                resp = conn.getresponse()
+                body = resp.read()
+                hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                return resp.status, hdrs, body
+            finally:
+                conn.close()
+
+        try:
+            with mock.patch.object(http_lite, "_LAUNCHER_TOKEN", test_token):
+                # Unauthorized requests -> 403
+                status, _, _ = _req("/apps/demo/icon", token=None)
+                self.assertEqual(status, 403)
+                status, _, _ = _req("/apps/demo/icon", token="wrong-token")
+                self.assertEqual(status, 403)
+
+                # Valid hits across allowed extensions
+                status, hdrs, body = _req("/apps/demo/icon")
+                self.assertEqual(status, 200)
+                self.assertEqual(hdrs.get("content-type"), "image/svg+xml")
+                self.assertEqual(body, svg_bytes)
+
+                status, hdrs, body = _req("/apps/absapp/icon")
+                self.assertEqual(status, 200)
+                self.assertEqual(hdrs.get("content-type"), "image/png")
+                self.assertEqual(body, png_bytes)
+
+                status, hdrs, body = _req("/apps/webpapp/icon")
+                self.assertEqual(status, 200)
+                self.assertEqual(hdrs.get("content-type"), "image/webp")
+                self.assertEqual(body, webp_bytes)
+
+                status, hdrs, body = _req("/apps/jpgapp/icon")
+                self.assertEqual(status, 200)
+                self.assertEqual(hdrs.get("content-type"), "image/jpeg")
+                self.assertEqual(body, jpg_bytes)
+
+                # Miss -> 204 No Content (no Content-Length header, empty body)
+                status, hdrs, body = _req("/apps/no-such-app/icon")
+                self.assertEqual(status, 204)
+                self.assertNotIn("content-length", hdrs)
+                self.assertEqual(body, b"")
+
+                # Invalid IDs -> 400
+                for bad_path in (
+                    "/apps/../icon",
+                    "/apps/%2e%2e/icon",
+                    "/apps/a%2fb/icon",
+                    "/apps/a/b/icon",
+                    "/apps//icon",
+                    f"/apps/{'a' * 65}/icon",
+                    "/apps/bad$id/icon",
+                ):
+                    status, _, _ = _req(bad_path)
+                    self.assertEqual(status, 400, f"Expected 400 for {bad_path}")
+
+                # Symlink escape, outside absolute path, oversized (>512 KiB), empty -> 204
+                for blocked_id in ("escape-app", "outside-abs", "oversize", "empty"):
+                    status, _, body = _req(f"/apps/{blocked_id}/icon")
+                    self.assertEqual(
+                        status, 204, f"Expected 204 for blocked icon {blocked_id}"
+                    )
+                    self.assertEqual(body, b"")
+
+                # Verify cached desktop discovery is reused without re-parsing .desktop files
+                with mock.patch.object(
+                    guest_launcher,
+                    "parse_desktop_file",
+                    wraps=guest_launcher.parse_desktop_file,
+                ) as spy_parse:
+                    status, _, body = _req("/apps/demo/icon")
+                    self.assertEqual(status, 200)
+                    self.assertEqual(body, svg_bytes)
+                    self.assertEqual(spy_parse.call_count, 0)
+        finally:
+            proxy_srv.shutdown()
+            proxy_srv.server_close()
+            backend_srv.shutdown()
+            backend_srv.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()
