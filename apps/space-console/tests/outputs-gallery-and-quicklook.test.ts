@@ -184,9 +184,10 @@ test('filterAndSortGalleryOutputs supports modified_desc, modified_asc, and crea
 });
 
 test('isTextReadableQuickLookFile distinguishes text-readable formats from binary files', async () => {
-  const { isTextReadableQuickLookFile } = await import(
+  const { isTextReadableQuickLookFile, resolveQuickLookKind } = await import(
     '../src/components/SpaceQuickLookOverlay'
   );
+  const { AUDIO_EXTS, VIDEO_EXTS } = await import('../src/lib/file-types');
   for (const name of [
     'brief.md',
     'notes.txt',
@@ -212,6 +213,24 @@ test('isTextReadableQuickLookFile distinguishes text-readable formats from binar
       isTextReadableQuickLookFile(name),
       false,
       `Expected ${name} to be non-text binary`,
+    );
+  }
+  for (const ext of VIDEO_EXTS) {
+    const name = `clip${ext}`;
+    assert.equal(resolveQuickLookKind(name), 'video', `Expected ${name} to resolve as video`);
+    assert.equal(
+      isTextReadableQuickLookFile(name),
+      false,
+      `Expected video ${name} to be non-text`,
+    );
+  }
+  for (const ext of AUDIO_EXTS) {
+    const name = `recording${ext}`;
+    assert.equal(resolveQuickLookKind(name), 'audio', `Expected ${name} to resolve as audio`);
+    assert.equal(
+      isTextReadableQuickLookFile(name),
+      false,
+      `Expected audio ${name} to be non-text`,
     );
   }
 });
@@ -338,8 +357,14 @@ test('SpaceQuickLookOverlay toolbar exposes Download and Delete for all types an
     assert.match(html, /data-action="ql-delete"/, `Delete missing for ${path}`);
   }
 
-  // Binary files: Download + Delete, NO Copy Content
-  for (const path of ['out/chart.png', 'out/deck.pdf', 'out/model.xlsx']) {
+  // Binary files (including video and audio): Download + Delete, NO Copy Content
+  for (const path of [
+    'out/chart.png',
+    'out/deck.pdf',
+    'out/model.xlsx',
+    'out/demo.mp4',
+    'out/podcast.mp3',
+  ]) {
     const html = renderForPath(path);
     assert.match(html, /data-action="ql-download"/, `Download missing for ${path}`);
     assert.match(html, /download=1/, `download=1 URL missing for ${path}`);
@@ -350,6 +375,138 @@ test('SpaceQuickLookOverlay toolbar exposes Download and Delete for all types an
     );
     assert.match(html, /data-action="ql-delete"/, `Delete missing for ${path}`);
   }
+
+  // Video renders native <video controls playsInline preload="metadata"> backed by /api/space/file
+  const videoHtml = renderForPath('out/demo.mp4');
+  assert.match(
+    videoHtml,
+    /<video[^>]*src="\/api\/space\/file\?path=out%2Fdemo\.mp4"[^>]*controls=""[^>]*playsInline=""[^>]*preload="metadata"/i,
+  );
+
+  // Audio renders styled audio preview card with <audio controls preload="metadata"> backed by /api/space/file
+  const audioHtml = renderForPath('out/podcast.mp3');
+  assert.match(audioHtml, /hi0-ql-audio-card/);
+  assert.match(
+    audioHtml,
+    /<audio[^>]*src="\/api\/space\/file\?path=out%2Fpodcast\.mp3"[^>]*controls=""[^>]*preload="metadata"/i,
+  );
+});
+
+test('Quick Look arrow key guard stands down for focused video and audio elements', async () => {
+  const { shouldIgnoreQuickLookArrowKey } = await import('../src/components/quick-look-helpers');
+  assert.equal(
+    shouldIgnoreQuickLookArrowKey({ target: { tagName: 'VIDEO' } }, null),
+    true,
+  );
+  assert.equal(
+    shouldIgnoreQuickLookArrowKey({ target: { tagName: 'AUDIO' } }, null),
+    true,
+  );
+  assert.equal(
+    shouldIgnoreQuickLookArrowKey({}, { tagName: 'VIDEO' }),
+    true,
+  );
+  assert.equal(
+    shouldIgnoreQuickLookArrowKey({}, { tagName: 'AUDIO' }),
+    true,
+  );
+  assert.equal(
+    shouldIgnoreQuickLookArrowKey({ target: { tagName: 'DIV' } }, { tagName: 'DIV' }),
+    false,
+  );
+});
+
+test('copyQuickLookTextContent invokes onFetchFailed when /api/space/text returns non-OK or rejects', async () => {
+  const { copyQuickLookTextContent } = await import('../src/components/quick-look-helpers');
+
+  // Non-OK response triggers onFetchFailed with error detail and does not call copyText
+  const nonOkWarnings: Array<string | undefined> = [];
+  const nonOkCopied: string[] = [];
+  const nonOkResult = await copyQuickLookTextContent({
+    relPath: 'out/report.md',
+    cachedText: null,
+    fetchText: async () => ({
+      ok: false,
+      json: async () => ({ ok: false, error: 'File too large' }),
+    }),
+    copyText: async (text) => {
+      nonOkCopied.push(text);
+      return true;
+    },
+    onFetchFailed: (detail) => {
+      nonOkWarnings.push(detail);
+    },
+  });
+  assert.equal(nonOkResult, false);
+  assert.deepEqual(nonOkCopied, []);
+  assert.deepEqual(nonOkWarnings, ['File too large']);
+
+  // Rejected fetch triggers onFetchFailed without throwing
+  const rejectedWarnings: Array<string | undefined> = [];
+  const rejectedCopied: string[] = [];
+  const rejectedResult = await copyQuickLookTextContent({
+    relPath: 'out/report.md',
+    cachedText: null,
+    fetchText: async () => {
+      throw new Error('Network unreachable');
+    },
+    copyText: async (text) => {
+      rejectedCopied.push(text);
+      return true;
+    },
+    onFetchFailed: (detail) => {
+      rejectedWarnings.push(detail);
+    },
+  });
+  assert.equal(rejectedResult, false);
+  assert.deepEqual(rejectedCopied, []);
+  assert.equal(rejectedWarnings.length, 1);
+
+  // OK fetch copies returned content without warning
+  const okWarnings: Array<string | undefined> = [];
+  const okCopied: string[] = [];
+  const okResult = await copyQuickLookTextContent({
+    relPath: 'out/report.md',
+    cachedText: null,
+    fetchText: async () => ({
+      ok: true,
+      json: async () => ({ ok: true, content: 'hello world' }),
+    }),
+    copyText: async (text) => {
+      okCopied.push(text);
+      return true;
+    },
+    onFetchFailed: (detail) => {
+      okWarnings.push(detail);
+    },
+  });
+  assert.equal(okResult, true);
+  assert.deepEqual(okCopied, ['hello world']);
+  assert.deepEqual(okWarnings, []);
+
+  // Cached text copies directly without calling fetchText
+  let fetchCalled = false;
+  const cachedWarnings: Array<string | undefined> = [];
+  const cachedCopied: string[] = [];
+  const cachedResult = await copyQuickLookTextContent({
+    relPath: 'out/report.md',
+    cachedText: 'cached body',
+    fetchText: async () => {
+      fetchCalled = true;
+      return { ok: true, json: async () => ({ ok: true, content: 'remote' }) };
+    },
+    copyText: async (text) => {
+      cachedCopied.push(text);
+      return true;
+    },
+    onFetchFailed: (detail) => {
+      cachedWarnings.push(detail);
+    },
+  });
+  assert.equal(cachedResult, true);
+  assert.equal(fetchCalled, false);
+  assert.deepEqual(cachedCopied, ['cached body']);
+  assert.deepEqual(cachedWarnings, []);
 });
 
 test('parseActivityTarget routes outputs to gallery view, managed:<id> to session, and null/other to default history', async () => {
