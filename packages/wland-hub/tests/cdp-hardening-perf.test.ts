@@ -18,7 +18,6 @@ import {
 } from '../src/mcp-runtime.js';
 import {
   buildObserveHelperKey,
-  buildSensitiveRectsProbeExpression,
   CDP_NAVIGATE_SETTLE_EXPRESSION,
   CDP_NAVIGATE_SETTLE_HELPER_KEY,
   CDP_POST_ACTION_SETTLE_EXPRESSION,
@@ -35,7 +34,6 @@ import {
 import { createGuiSnapshotStore } from '../src/runtime/gui-snapshot-store.js';
 import {
   buildCdpHelperKey,
-  buildCheckSecretAndClearActiveFieldExpr,
   buildDetectDomSecretFieldExpr,
   CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_EXPRESSION,
   CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_HELPER_KEY,
@@ -2469,7 +2467,7 @@ test('ui_observe caches versioned helper lazily per isolated world, recovers on 
   assert.equal(mainWorldSandbox[OBSERVE_HELPER_KEY], undefined);
 });
 
-test('buildSensitiveRectsProbeExpression filters non-sensitive inputs before layout reads and avoids querySelectorAll("*")', () => {
+test('SENSITIVE_RECTS_PROBE_EXPRESSION filters non-sensitive inputs before layout reads and avoids querySelectorAll("*")', () => {
   type MockElement = {
     tagName: string;
     id: string;
@@ -2606,7 +2604,7 @@ test('buildSensitiveRectsProbeExpression filters non-sensitive inputs before lay
   };
   createContext(sandbox);
 
-  const res = runInContext(buildSensitiveRectsProbeExpression(false), sandbox) as {
+  const res = runInContext(`(${SENSITIVE_RECTS_PROBE_EXPRESSION})(false)`, sandbox) as {
     width: number;
     height: number;
     dpr: number;
@@ -2705,7 +2703,7 @@ test('buildSensitiveRectsProbeExpression filters non-sensitive inputs before lay
   };
   createContext(nestedSandbox);
 
-  const nestedRes = runInContext(buildSensitiveRectsProbeExpression(true), nestedSandbox) as {
+  const nestedRes = runInContext(`(${SENSITIVE_RECTS_PROBE_EXPRESSION})(true)`, nestedSandbox) as {
     sensitiveRects: Array<{ x: number; y: number; width: number; height: number }>;
   };
 
@@ -3354,24 +3352,12 @@ test('all migrated CDP helper keys are deterministic, distinct, version on sourc
 
   // Thin wrapper compatibility checks
   assert.equal(
-    buildSensitiveRectsProbeExpression(true),
-    `(${SENSITIVE_RECTS_PROBE_EXPRESSION})(true)`,
-  );
-  assert.equal(
-    buildSensitiveRectsProbeExpression(false),
-    `(${SENSITIVE_RECTS_PROBE_EXPRESSION})(false)`,
-  );
-  assert.equal(
     buildDetectDomSecretFieldExpr(),
     `(${DETECT_DOM_SECRET_FIELD_EXPRESSION})(null)`,
   );
   assert.equal(
     buildDetectDomSecretFieldExpr({ x: 12.6, y: 34.2 }),
     `(${DETECT_DOM_SECRET_FIELD_EXPRESSION})({ x: 13, y: 34 })`,
-  );
-  assert.equal(
-    buildCheckSecretAndClearActiveFieldExpr(),
-    `(${CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_EXPRESSION})()`,
   );
 });
 
@@ -3661,9 +3647,7 @@ test('regression: mcp-runtime routes all migrated hot CDP scripts through evalPa
     'CDP_NAVIGATE_SETTLE_EXPRESSION',
     'DETECT_DOM_SECRET_FIELD_EXPRESSION',
     'CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_EXPRESSION',
-    'buildSensitiveRectsProbeExpression',
     'buildDetectDomSecretFieldExpr',
-    'buildCheckSecretAndClearActiveFieldExpr',
   ];
 
   // Extract balanced-parenthesis argument spans for every raw `evalPage(` / `evalPage<...>(...)` call

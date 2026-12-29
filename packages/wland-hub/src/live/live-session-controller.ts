@@ -414,6 +414,7 @@ export async function runLiveClientSession(
   }
 
   let cleanedUp = false;
+  let bootstrapCompleted = !bootstrapParam;
   let muteAudioOutput = false;
   let muteNextReplyAudio = false;
   let upstreamReadyLogged = false;
@@ -1383,9 +1384,15 @@ export async function runLiveClientSession(
     fetchImpl: deps.fetchImpl ?? proxyFetch,
     onWebRtcRenegotiate: (payload) => {
       if (cleanedUp || !webrtcActiveMode || clientWs.readyState !== WebSocket.OPEN) return;
+      visionStreamer?.stop();
+      webrtcHandshakeEpoch += 1;
+      const renegotiateEpoch = webrtcHandshakeEpoch;
+      activeWebRtcInteractionId = payload.interactionId;
+      abortAllWebRtcSignaling('webrtc_renegotiate');
       sendClientJson({
         type: 'webrtc.renegotiate',
         sessionId: activeSessionId,
+        handshakeEpoch: renegotiateEpoch,
         interactionId: payload.interactionId,
         model: payload.model,
         voice: payload.voice,
@@ -2063,6 +2070,7 @@ export async function runLiveClientSession(
   let webrtcActiveMode = requestedTransport === 'webrtc';
   let webrtcFallbackTriggered = false;
   let webrtcHandshakeEpoch = 0;
+  let activeWebRtcInteractionId: string | null = null;
   let pendingWebRtcPrepEpoch = 0;
   let pendingWebRtcPrepController: AbortController | null = null;
   const activeWebRtcOfferControllers = new Set<AbortController>();
@@ -2349,6 +2357,7 @@ export async function runLiveClientSession(
       const step1 = await queryHeliumToolSidecar({
         apiKey,
         baseUrl: effectiveBaseUrl,
+        discoveredModels: latestCreds.discoveredModels,
         fetchFn,
         signal: turnAbort.signal,
         timeoutMs: heliumSidecarTimeoutMs,
@@ -2584,6 +2593,7 @@ export async function runLiveClientSession(
                 const step2 = await queryHeliumToolSidecar({
                   apiKey,
                   baseUrl: effectiveBaseUrl,
+                  discoveredModels: latestCreds.discoveredModels,
                   fetchFn,
                   signal: turnAbort.signal,
                   timeoutMs: heliumSidecarTimeoutMs,
@@ -3439,6 +3449,7 @@ export async function runLiveClientSession(
     cleanedUp = true;
     flushPendingAssistantTranscripts();
     webrtcHandshakeEpoch += 1;
+    activeWebRtcInteractionId = null;
     abortAllWebRtcSignaling('client_teardown');
     reflexActuators.stopActiveKeyBurst();
     abortActiveSidecar();
@@ -3618,6 +3629,7 @@ export async function runLiveClientSession(
           ) {
             return;
           }
+          activeWebRtcInteractionId = exchanged.interactionId;
           sendClientJson({
             type: 'webrtc.answer',
             sessionId: activeSessionId,
@@ -3655,10 +3667,35 @@ export async function runLiveClientSession(
       })();
     } else if (msgType === 'webrtc.connected') {
       if (!webrtcActiveMode || cleanedUp) return;
+      const msgEpoch = parseHandshakeEpoch(parsed.handshakeEpoch);
+      if (msgEpoch !== null && msgEpoch !== webrtcHandshakeEpoch) return;
+      const msgInteractionId =
+        typeof parsed.interactionId === 'string' && parsed.interactionId.trim()
+          ? parsed.interactionId.trim()
+          : undefined;
+      if (
+        msgInteractionId &&
+        activeWebRtcInteractionId &&
+        msgInteractionId !== activeWebRtcInteractionId
+      ) {
+        return;
+      }
+      const bridgeEpoch = webrtcHandshakeEpoch;
       const isRenegotiated = upstreamReadyLogged;
+      const negotiatedMaxMessageSize =
+        typeof parsed.maxMessageSize === 'number' &&
+        Number.isFinite(parsed.maxMessageSize) &&
+        parsed.maxMessageSize > 0
+          ? Math.floor(parsed.maxMessageSize)
+          : undefined;
       transport.attachWebRtcDataChannelBridge(
         (payload) => {
-          if (cleanedUp || clientWs.readyState !== WebSocket.OPEN || !webrtcActiveMode) {
+          if (
+            cleanedUp ||
+            clientWs.readyState !== WebSocket.OPEN ||
+            !webrtcActiveMode ||
+            webrtcHandshakeEpoch !== bridgeEpoch
+          ) {
             return false;
           }
           sendClientJson({
@@ -3668,7 +3705,13 @@ export async function runLiveClientSession(
           });
           return true;
         },
-        { emitReady: !isRenegotiated },
+        {
+          emitReady: !isRenegotiated,
+          ...(bridgeEpoch > 0 ? { handshakeEpoch: bridgeEpoch } : {}),
+          ...(negotiatedMaxMessageSize !== undefined
+            ? { maxMessageSize: negotiatedMaxMessageSize }
+            : {}),
+        },
       );
       visionStreamer.start();
     } else if (
@@ -3678,7 +3721,23 @@ export async function runLiveClientSession(
       !Array.isArray(parsed.event)
     ) {
       if (!webrtcActiveMode || cleanedUp) return;
-      transport.handleExternalUpstreamEvent(parsed.event as Record<string, unknown>);
+      const msgEpoch = parseHandshakeEpoch(parsed.handshakeEpoch);
+      if (msgEpoch !== null && msgEpoch !== webrtcHandshakeEpoch) return;
+      const msgInteractionId =
+        typeof parsed.interactionId === 'string' && parsed.interactionId.trim()
+          ? parsed.interactionId.trim()
+          : undefined;
+      if (
+        msgInteractionId &&
+        activeWebRtcInteractionId &&
+        msgInteractionId !== activeWebRtcInteractionId
+      ) {
+        return;
+      }
+      transport.handleExternalUpstreamEvent(parsed.event as Record<string, unknown>, {
+        ...(msgEpoch !== null ? { handshakeEpoch: msgEpoch } : {}),
+        ...(msgInteractionId ? { interactionId: msgInteractionId } : {}),
+      });
     } else if (msgType === 'webrtc.fallback') {
       const msgEpoch = parseHandshakeEpoch(parsed.handshakeEpoch);
       if (msgEpoch !== null && msgEpoch < webrtcHandshakeEpoch) return;
@@ -3686,6 +3745,7 @@ export async function runLiveClientSession(
       webrtcFallbackTriggered = true;
       webrtcActiveMode = false;
       webrtcHandshakeEpoch = Math.max(webrtcHandshakeEpoch, msgEpoch ?? 0) + 1;
+      activeWebRtcInteractionId = null;
       abortAllWebRtcSignaling('webrtc_fallback');
       registry.preconnectPool?.invalidateAll();
       bootstrapOrchestrator.onWebRtcFallback(firstAudioOutLogged || rollingOutputByQuery.size > 0);
@@ -3790,7 +3850,14 @@ export async function runLiveClientSession(
         })
         .catch(() => undefined);
     } else if (msgType === 'bootstrap.complete') {
+      if (bootstrapCompleted) return;
+      bootstrapCompleted = true;
       bootstrapOrchestrator.complete();
+      try {
+        ensurePersistedLiveSession();
+      } catch {
+        // Non-fatal
+      }
       if (typeof parsed.userTranscript === 'string') {
         const cleanUserTranscript = sanitizeLiveTranscriptText(
           redactSecretText(parsed.userTranscript),
@@ -3798,7 +3865,6 @@ export async function runLiveClientSession(
         );
         if (cleanUserTranscript && shouldPersistUserTranscript(cleanUserTranscript)) {
           try {
-            ensurePersistedLiveSession();
             deps.host.appendLiveMessage?.(resolveVoiceTranscriptSessionId(), {
               role: 'user',
               text: cleanUserTranscript,
@@ -3810,6 +3876,7 @@ export async function runLiveClientSession(
           }
         }
       }
+      void transport.exitBootstrapMode();
       void visionStreamer.pushImmediateFrame();
     } else if (msgType === 'bootstrap.stage_cue') {
       bootstrapOrchestrator.handleStageCue(

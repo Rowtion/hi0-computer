@@ -53,10 +53,10 @@ function isSharedCoreModule(normalized: string, id: string, meta: { getModuleInf
     return isStaticallyReachableFromEntry(id, meta.getModuleInfo, staticReachabilityCache);
   }
   return (
-    /\/src\/managed-agent\/(types|orb-style|live-subtitle-style|hi0-ui-compiler-registry|spatial-deliverable-store|workspace-attachments|live-voice-preferences|live-voice-bridge-registry)\.ts$/.test(
+    /\/src\/managed-agent\/(types|orb-style|live-subtitle-style|hi0-ui-compiler-registry|spatial-deliverable-store|workspace-attachments|live-voice-preferences|live-voice-bridge-registry|spirit-orb-geometry)\.ts$/.test(
       normalized,
     ) ||
-    /\/src\/lib\/(escape-stack|hub-auth|hub-mutation|host-platform|lazy-with-reload|action-feedback|clipboard|activity-summary|human-copy-utils|human-copy|space-upload|webgl-utils|error-format|hub-response|use-in-app-updater)\.(ts|tsx)$/.test(
+    /\/src\/lib\/(escape-stack|hub-auth|hub-mutation|host-platform|lazy-with-reload|action-feedback|clipboard|activity-summary|human-copy-utils|human-copy|space-upload|webgl-utils|error-format|hub-response|use-in-app-updater|use-document-theme)\.(ts|tsx)$/.test(
       normalized,
     ) ||
     /\/src\/stores\/(approvals-store|hub-status-store|mcp-clients-store)\.ts$/.test(normalized) ||
@@ -98,7 +98,7 @@ function resolveManualChunk(id: string, meta: { getModuleInfo: GetModuleInfo }):
       return 'vendor-ui';
     }
     if (
-      /\/src\/managed-agent\/(SpiritOrbDock|ZeroSpiritOrb|spirit-orb-geometry)\.(ts|tsx)$/.test(
+      /\/src\/managed-agent\/(SpiritOrbDock|ZeroSpiritOrb)\.(ts|tsx)$/.test(
         normalized,
       )
     ) {

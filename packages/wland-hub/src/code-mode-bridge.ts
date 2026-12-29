@@ -161,6 +161,7 @@ export const CODE_MODE_ALLOWED_RPC_TOOLS = new Set<string>([
   '__hi0_dev_port_unexpose__',
   '__hi0_oauth_callback__',
   '__hi0_desktop_customize__',
+  '__hi0_ui_batch__',
 ]);
 
 export function isAllowedCodeModeRpcMethod(
@@ -178,7 +179,8 @@ export function isAllowedCodeModeRpcMethod(
   | '__hi0_dev_port_expose__'
   | '__hi0_dev_port_unexpose__'
   | '__hi0_oauth_callback__'
-  | '__hi0_desktop_customize__' {
+  | '__hi0_desktop_customize__'
+  | '__hi0_ui_batch__' {
   return CODE_MODE_ALLOWED_RPC_TOOLS.has(method);
 }
 

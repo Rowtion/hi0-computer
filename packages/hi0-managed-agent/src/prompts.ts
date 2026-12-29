@@ -88,5 +88,3 @@ export function composeManagedAgentInstructions(context: ManagedPromptContext = 
 
   return sections.join('\n');
 }
-
-export const DEFAULT_MANAGED_AGENT_INSTRUCTIONS = composeManagedAgentInstructions();
