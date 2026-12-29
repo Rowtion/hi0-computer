@@ -46,7 +46,7 @@
 
 - **macOS（Apple Silicon · macOS 15+）：** 从 **[GitHub Releases](https://github.com/Rowtion/hi0-computer/releases/latest)** 下载 `.dmg`，将 `Hi0.app` 拖入 `/Applications` 并打开。首次引导会按需协助安装 [Apple `container`](https://github.com/apple/container)，经你确认后下载 ARM64 Linux 运行时。
 - **Windows（Windows 11 x64）：** 从 **[GitHub Releases](https://github.com/Rowtion/hi0-computer/releases/latest)** 下载安装版 `.exe` 或便携版 `.zip` 并启动。首次引导会检测并开启 WSL 2，导入 Linux amd64 运行时（支持 `/dev/dxg` DirectX 12 GPU 加速）。
-- **Linux：** 直接从源码配合 Docker 或 Podman 启动（`HI0_VM_RUNTIME=docker` 或 `podman`，见下方[从源码构建](#从源码构建)）。
+- **Linux（x64 / arm64）：** 从 **[GitHub Releases](https://github.com/Rowtion/hi0-computer/releases/latest)** 下载便携版 `.AppImage`（支持应用内自动更新）或 Debian/Ubuntu `.deb` 安装包，从桌面应用菜单或终端（`hi0`）直接启动。仅需 Docker（默认）或 Podman（`HI0_VM_RUNTIME=podman`）运行隔离桌面，无需在本机安装 Node.js 或 `pnpm`。
 
 ### 2. 30 秒唤醒 Hi0
 
@@ -138,7 +138,7 @@ npx skills add Rowtion/hi0-computer
 - **自带 API Key（BYOK）。** 实时全双工语音需要 Gemini API Key（所有凭据仅加密保存在你本机密钥链/私有保险库，Hi0 不设云端代理或遥测）；文本与桌面操控支持 Gemini、OpenAI、Anthropic、OpenRouter、Ollama、LM Studio 及兼容中转站。
 - **macOS 暂不支持硬件 GPU 直通。** Apple `container` 尚未开放 VirtIO-GPU，macOS 下虚拟机内 Chromium WebGL 走软件光栅化（Windows 11 x64 走 WSL 2 `/dev/dxg` DirectX 12 GPU 加速）。
 - **纯 Wayland，不含 XWayland。** 仅支持 X11 的旧 Linux GUI 应用无法运行，请优先使用 Wayland 原生应用（Chromium、VS Code、LibreOffice、Inkscape、GIMP、Obsidian、Foot、Nautilus）或 Web 应用。
-- **Linux 宿主目前需从源码运行。** 预构建安装包当前提供 macOS（Apple Silicon）与 Windows 11（x64）。
+- **Linux 桌面安装包。** 预构建安装包覆盖 macOS（Apple Silicon `.dmg`）、Windows 11（`x64` `.exe` / `.zip`）与 Linux（`x64` / `arm64` `.AppImage` 与 `.deb`）。Linux 安装包内置独立 Node.js 运行时与 Hub，通过系统浏览器（Chromium `--app` 模式或 `xdg-open`）打开 Space Console。
 
 ## 从源码构建
 
@@ -152,11 +152,12 @@ pnpm hub:start                        # http://127.0.0.1:1108
 # HI0_VM_RUNTIME=docker pnpm hub:start
 ```
 
-构建自包含 macOS 应用包或 DMG：
+构建自包含 macOS 应用包 / DMG 或 Linux `.AppImage` / `.deb` 安装包：
 
 ```bash
 HI0_BUNDLE_RUNTIME=1 pnpm mac:build   # dist/Hi0.app
 pnpm mac:dmg                          # dist/Hi0-0.4.0.dmg
+pnpm linux:build                      # dist/Hi0-0.4.0-linux-<arch>.AppImage 与 .deb
 ```
 
 运行类型检查、单元测试、设计系统、死代码及发版契约校验：

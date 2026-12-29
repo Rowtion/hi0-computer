@@ -73,6 +73,7 @@ __pycache__/
 /apps/win-installer/target/
 /scripts/*
 !/scripts/build-dmg.sh
+!/scripts/build-linux.sh
 !/scripts/build-preview-mac-app.sh
 !/scripts/build-win.ps1
 !/scripts/check-version-parity.mjs

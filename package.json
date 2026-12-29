@@ -37,6 +37,9 @@
     "mac:build": "bash apps/mac-shell/build.sh",
     "preview:mac-app": "bash scripts/build-preview-mac-app.sh",
     "mac:dmg": "bash scripts/build-dmg.sh",
+    "linux:build": "bash scripts/build-linux.sh",
+    "linux:appimage": "bash scripts/build-linux.sh --format appimage",
+    "linux:deb": "bash scripts/build-linux.sh --format deb",
     "win:build": "pwsh -File scripts/build-win.ps1 -Arch x64",
     "win:portable": "pwsh -File scripts/build-win.ps1 -Arch x64 -SkipInstaller"
   },

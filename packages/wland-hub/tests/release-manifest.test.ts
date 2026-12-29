@@ -413,4 +413,129 @@ test('release workflow gates macOS and Windows packaging behind Ubuntu verify-wo
   const winMatch = workflow.match(/^  package-windows:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
   assert.ok(winMatch, 'expected package-windows job in release.yml');
   assert.match(winMatch[1], /^\s+needs:\s*\[validate,\s*verify-workspace\]/m);
+
+  const linuxMatch = workflow.match(/^  package-linux:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+  assert.ok(linuxMatch, 'expected package-linux job in release.yml');
+  assert.match(linuxMatch[1], /^\s+needs:\s*\[validate,\s*verify-workspace\]/m);
+  assert.match(linuxMatch[1], /ubuntu-24\.04/);
+  assert.match(linuxMatch[1], /ubuntu-24\.04-arm/);
+  assert.match(linuxMatch[1], /Verify pinned Ed25519 update public key in Linux bundle/);
+  assert.match(workflow, /release-assets\/Hi0-\$\{RELEASE_VERSION\}-linux-x64\.AppImage/);
+  assert.match(workflow, /release-assets\/Hi0-\$\{RELEASE_VERSION\}-linux-arm64\.AppImage/);
+  assert.match(workflow, /release-assets\/Hi0-\$\{RELEASE_VERSION\}-linux-x64\.deb/);
+  assert.match(workflow, /release-assets\/Hi0-\$\{RELEASE_VERSION\}-linux-arm64\.deb/);
+  assert.match(workflow, /release-assets\/Hi0-\*\.AppImage/);
+  assert.match(workflow, /release-assets\/Hi0-\*\.deb/);
+});
+
+test('generateReleaseArtifacts emits signed Linux x64 and arm64 AppImage entries and checksums .deb assets', async () => {
+  const mod = await import(pathToFileURL(SCRIPT_PATH).href);
+  const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-release-manifest-linux-'));
+
+  try {
+    assert.equal(
+      mod.resolvePlatformKeyForAsset('Hi0-0.4.0-linux-x64.AppImage', '0.4.0'),
+      'linux-x64-appimage',
+    );
+    assert.equal(
+      mod.resolvePlatformKeyForAsset('Hi0-0.4.0-linux-arm64.AppImage', '0.4.0'),
+      'linux-arm64-appimage',
+    );
+    assert.equal(mod.resolvePlatformKeyForAsset('Hi0-0.4.0-linux-x64.deb', '0.4.0'), null);
+    assert.equal(mod.resolvePlatformKeyForAsset('Hi0-0.4.0-linux-arm64.deb', '0.4.0'), null);
+
+    const x64AppImageBuf = Buffer.from('\x7fELFfake-linux-x64-appimage-v0.4.0');
+    const arm64AppImageBuf = Buffer.from('\x7fELFfake-linux-arm64-appimage-v0.4.0');
+    const x64DebBuf = Buffer.from('!<arch>\nfake-linux-x64-deb-v0.4.0');
+    const arm64DebBuf = Buffer.from('!<arch>\nfake-linux-arm64-deb-v0.4.0');
+
+    writeFileSync(join(tmpDir, 'Hi0-0.4.0-linux-x64.AppImage'), x64AppImageBuf);
+    writeFileSync(join(tmpDir, 'Hi0-0.4.0-linux-arm64.AppImage'), arm64AppImageBuf);
+    writeFileSync(join(tmpDir, 'Hi0-0.4.0-linux-x64.deb'), x64DebBuf);
+    writeFileSync(join(tmpDir, 'Hi0-0.4.0-linux-arm64.deb'), arm64DebBuf);
+
+    const kp = generateUpdateSigningKeyPair();
+    const res = await mod.generateReleaseArtifacts({
+      assetsDir: tmpDir,
+      outDir: tmpDir,
+      version: '0.4.0',
+      tag: 'v0.4.0',
+      repo: 'Rowtion/hi0-computer',
+      publishedAt: '2026-12-28T00:00:00.000Z',
+      privateKey: kp.privateKeyPem,
+      publicKey: kp.publicKeyBase64,
+      requireSignature: true,
+    });
+
+    assert.equal(res.signed, true);
+
+    const sumsText = readFileSync(res.sha256SumsPath, 'utf8');
+    const sumLines = sumsText.trim().split('\n');
+    assert.equal(sumLines.length, 4);
+    assert.deepEqual(sumLines, [
+      `${sha256Hex(arm64AppImageBuf)}  Hi0-0.4.0-linux-arm64.AppImage`,
+      `${sha256Hex(arm64DebBuf)}  Hi0-0.4.0-linux-arm64.deb`,
+      `${sha256Hex(x64AppImageBuf)}  Hi0-0.4.0-linux-x64.AppImage`,
+      `${sha256Hex(x64DebBuf)}  Hi0-0.4.0-linux-x64.deb`,
+    ]);
+
+    const manifestRaw = readFileSync(res.manifestPath, 'utf8');
+    const manifestJson = JSON.parse(manifestRaw);
+    assert.deepEqual(Object.keys(manifestJson.platforms), [
+      'linux-arm64',
+      'linux-arm64-appimage',
+      'linux-x64',
+      'linux-x64-appimage',
+    ]);
+
+    const mockFetch = (async () =>
+      new Response(manifestRaw, {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })) as unknown as typeof fetch;
+
+    clearUpdateCheckCache();
+    const linuxX64AppImage = await checkForHi0Update({
+      currentVersion: '0.3.4',
+      force: true,
+      platform: 'linux',
+      arch: 'x64',
+      linuxPackageFormat: 'appimage',
+      fetchImpl: mockFetch,
+      publicKey: kp.publicKeyBase64,
+      requireSignature: true,
+    });
+    assert.equal(linuxX64AppImage.ok, true);
+    assert.equal(linuxX64AppImage.updateAvailable, true);
+    assert.equal(linuxX64AppImage.signatureVerified, true);
+    assert.notEqual(linuxX64AppImage.canSelfUpdate, false);
+    assert.equal(
+      linuxX64AppImage.downloadUrl,
+      'https://github.com/Rowtion/hi0-computer/releases/download/v0.4.0/Hi0-0.4.0-linux-x64.AppImage',
+    );
+    assert.equal(linuxX64AppImage.sha256, sha256Hex(x64AppImageBuf));
+    assert.equal(linuxX64AppImage.sizeBytes, x64AppImageBuf.byteLength);
+
+    clearUpdateCheckCache();
+    const linuxArm64Generic = await checkForHi0Update({
+      currentVersion: '0.3.4',
+      force: true,
+      platform: 'linux',
+      arch: 'arm64',
+      fetchImpl: mockFetch,
+      publicKey: kp.publicKeyBase64,
+      requireSignature: true,
+    });
+    assert.equal(linuxArm64Generic.ok, true);
+    assert.equal(linuxArm64Generic.updateAvailable, true);
+    assert.equal(linuxArm64Generic.signatureVerified, true);
+    assert.equal(
+      linuxArm64Generic.downloadUrl,
+      'https://github.com/Rowtion/hi0-computer/releases/download/v0.4.0/Hi0-0.4.0-linux-arm64.AppImage',
+    );
+    assert.equal(linuxArm64Generic.sha256, sha256Hex(arm64AppImageBuf));
+    assert.equal(linuxArm64Generic.sizeBytes, arm64AppImageBuf.byteLength);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

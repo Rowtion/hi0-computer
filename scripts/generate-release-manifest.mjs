@@ -86,6 +86,18 @@ export function resolvePlatformKeyForAsset(fileName, version) {
   if (winSetupMatch) {
     return `win32-${winSetupMatch[1].toLowerCase()}`;
   }
+  const linuxAppImageMatch = fileName.match(
+    new RegExp(`^Hi0-${escapedVersion}-linux-(x64|arm64)\\.AppImage$`, 'i'),
+  );
+  if (linuxAppImageMatch) {
+    return `linux-${linuxAppImageMatch[1].toLowerCase()}-appimage`;
+  }
+  const linuxTarballMatch = fileName.match(
+    new RegExp(`^Hi0-${escapedVersion}-linux-(x64|arm64)\\.tar\\.gz$`, 'i'),
+  );
+  if (linuxTarballMatch) {
+    return `linux-${linuxTarballMatch[1].toLowerCase()}-tarball`;
+  }
   return null;
 }
 
@@ -139,11 +151,19 @@ export async function generateReleaseArtifacts(options) {
 
     const platformKey = resolvePlatformKeyForAsset(fileName, version);
     if (platformKey) {
-      platforms[platformKey] = {
+      const artifactEntry = {
         url: `${downloadBaseUrl}/${encodeURIComponent(fileName)}`,
         sha256,
         sizeBytes: stat.size,
       };
+      platforms[platformKey] = artifactEntry;
+      const linuxAppImageKey = platformKey.match(/^linux-(x64|arm64)-appimage$/);
+      if (linuxAppImageKey) {
+        const genericLinuxKey = `linux-${linuxAppImageKey[1]}`;
+        if (!platforms[genericLinuxKey]) {
+          platforms[genericLinuxKey] = { ...artifactEntry };
+        }
+      }
     }
   }
 

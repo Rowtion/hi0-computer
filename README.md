@@ -46,7 +46,7 @@ Already using **Claude Code, Codex, Antigravity, Grok Build, or another MCP clie
 
 - **macOS (Apple Silicon · macOS 15+):** Download the `.dmg` from **[GitHub Releases](https://github.com/Rowtion/hi0-computer/releases/latest)**, drag `Hi0.app` to `/Applications`, and launch it. First-run setup guides you through installing [Apple `container`](https://github.com/apple/container) if needed and downloads the ARM64 Linux runtime after your confirmation.
 - **Windows (Windows 11 x64):** Download the installer (`.exe`) or portable `.zip` from **[GitHub Releases](https://github.com/Rowtion/hi0-computer/releases/latest)** and launch it. First-run setup checks/enables WSL 2 and imports the Linux amd64 runtime (with `/dev/dxg` DirectX 12 GPU acceleration).
-- **Linux:** Run directly from source using Docker or Podman (`HI0_VM_RUNTIME=docker` or `podman`; see [Build from Source](#build-from-source)).
+- **Linux (x64 & arm64):** Download the portable `.AppImage` (supports in-app self-updates) or Debian/Ubuntu `.deb` package from **[GitHub Releases](https://github.com/Rowtion/hi0-computer/releases/latest)** and launch **Hi0 Computer** from your desktop menu or terminal (`hi0`). Requires Docker (default) or Podman (`HI0_VM_RUNTIME=podman`) for the isolated Linux desktop — no local Node.js or `pnpm` installation needed.
 
 ### 2. Wake Hi0 in 30 Seconds
 
@@ -139,7 +139,7 @@ npx skills add Rowtion/hi0-computer
 - **Bring Your Own API Key (BYOK).** Live Duplex Voice requires a Gemini API key (configured locally and stored in your OS keychain/encrypted vault; Hi0 runs no cloud proxy or telemetry). Text & desktop agent modes work with Gemini, OpenAI, Anthropic, OpenRouter, Ollama, LM Studio, and compatible relays.
 - **No hardware GPU on macOS yet.** Apple `container` does not currently expose VirtIO-GPU, so in-VM Chromium WebGL uses software rasterization on macOS. (Windows 11 x64 uses WSL 2 `/dev/dxg` DirectX 12 GPU acceleration.)
 - **Pure Wayland, no XWayland.** X11-only Linux GUI apps will not run; use Wayland-native apps (Chromium, VS Code, LibreOffice, Inkscape, GIMP, Obsidian, Foot, Nautilus) or web apps.
-- **Linux hosts run from source.** Pre-built desktop installers currently ship for macOS (Apple Silicon) and Windows 11 (x64).
+- **Linux desktop packaging.** Pre-built installers ship for macOS (Apple Silicon `.dmg`), Windows 11 (`x64` `.exe` / `.zip`), and Linux (`x64` & `arm64` `.AppImage` and `.deb`). Linux packages bundle the standalone Node.js runtime and Hub and open Space Console in your system browser (Chromium `--app` mode or default browser via `xdg-open`).
 
 ## Build from Source
 
@@ -153,11 +153,12 @@ pnpm hub:start                        # http://127.0.0.1:1108
 # HI0_VM_RUNTIME=docker pnpm hub:start
 ```
 
-Build the self-contained macOS app bundle or DMG:
+Build the self-contained macOS app bundle or DMG, or Linux `.AppImage` / `.deb` packages:
 
 ```bash
 HI0_BUNDLE_RUNTIME=1 pnpm mac:build   # dist/Hi0.app
 pnpm mac:dmg                          # dist/Hi0-0.4.0.dmg
+pnpm linux:build                      # dist/Hi0-0.4.0-linux-<arch>.AppImage & .deb
 ```
 
 Run typecheck, unit tests, design checks, dead-code checks, and Layer-1 release verification:

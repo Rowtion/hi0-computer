@@ -555,9 +555,98 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  package-linux:
+    name: Package Linux AppImage & Deb (${{ matrix.arch }})
+    needs: [validate, verify-workspace]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build self-contained Hi0 Linux AppImage & .deb
+        shell: bash
+        env:
+          HI0_VERSION: ${{ needs.validate.outputs.version }}
+          TARGET_ARCH: ${{ matrix.arch }}
+          HI0_UPDATE_PUBLIC_KEY: ${{ secrets.HI0_UPDATE_PUBLIC_KEY }}
+        run: bash scripts/build-linux.sh --arch "$TARGET_ARCH"
+
+      - name: Verify pinned Ed25519 update public key in Linux bundle
+        if: needs.validate.outputs.should_publish == 'true'
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          CHECKER_PATH="./dist/Hi0-linux-${TARGET_ARCH}/runtime/packages/wland-hub/dist/update-checker.js"
+          node --input-type=module -e '
+            import { pathToFileURL } from "node:url";
+            const mod = await import(pathToFileURL(process.argv[1]).href);
+            if (!Array.isArray(mod.DEFAULT_UPDATE_PUBLIC_KEYS) || mod.DEFAULT_UPDATE_PUBLIC_KEYS.length === 0) {
+              console.error("Error: DEFAULT_UPDATE_PUBLIC_KEYS is empty in bundled Linux wland-hub.");
+              process.exit(1);
+            }
+            console.log("Verified Linux bundle pins " + mod.DEFAULT_UPDATE_PUBLIC_KEYS.length + " Ed25519 update public key(s).");
+          ' "$CHECKER_PATH"
+
+      - name: Smoke-test Linux AppImage and .deb packages
+        shell: bash
+        env:
+          HI0_VERSION: ${{ needs.validate.outputs.version }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          APPIMAGE_PATH="dist/Hi0-${HI0_VERSION}-linux-${TARGET_ARCH}.AppImage"
+          DEB_PATH="dist/Hi0-${HI0_VERSION}-linux-${TARGET_ARCH}.deb"
+          test -x "$APPIMAGE_PATH"
+          test -f "$DEB_PATH"
+
+          MAGIC="$(od -An -tx1 -N4 "$APPIMAGE_PATH" | tr -d ' \n')"
+          if [[ "$MAGIC" != "7f454c46" ]]; then
+            echo "Error: $APPIMAGE_PATH does not have a valid ELF header (got $MAGIC)." >&2
+            exit 1
+          fi
+
+          APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGE_PATH" --version | grep -Fq "$HI0_VERSION"
+
+          dpkg-deb --info "$DEB_PATH"
+          DEB_CONTENTS="$(dpkg-deb --contents "$DEB_PATH")"
+          echo "$DEB_CONTENTS" | grep -q './usr/bin/hi0'
+          echo "$DEB_CONTENTS" | grep -q './usr/lib/hi0/runtime/node'
+          echo "$DEB_CONTENTS" | grep -q './usr/share/applications/hi0.desktop'
+          echo "$DEB_CONTENTS" | grep -q './usr/share/icons/hicolor/scalable/apps/hi0.svg'
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hi0-linux-${{ matrix.arch }}
+          path: |
+            dist/Hi0-*-linux-${{ matrix.arch }}.AppImage
+            dist/Hi0-*-linux-${{ matrix.arch }}.deb
+          retention-days: 7
+          if-no-files-found: error
+
   prepare-manifest:
     name: Prepare Release Manifest & Checksums
-    needs: [validate, package-macos, package-windows]
+    needs: [validate, package-macos, package-windows, package-linux]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -590,7 +679,11 @@ jobs:
           for f in \
             "release-assets/Hi0-${RELEASE_VERSION}.dmg" \
             "release-assets/Hi0-${RELEASE_VERSION}-win-x64-setup.exe" \
-            "release-assets/Hi0-${RELEASE_VERSION}-win-x64-portable.zip"
+            "release-assets/Hi0-${RELEASE_VERSION}-win-x64-portable.zip" \
+            "release-assets/Hi0-${RELEASE_VERSION}-linux-x64.AppImage" \
+            "release-assets/Hi0-${RELEASE_VERSION}-linux-arm64.AppImage" \
+            "release-assets/Hi0-${RELEASE_VERSION}-linux-x64.deb" \
+            "release-assets/Hi0-${RELEASE_VERSION}-linux-arm64.deb"
           do
             if [[ ! -f "$f" ]]; then
               echo "Error: Expected release asset missing: $f" >&2
@@ -700,6 +793,8 @@ jobs:
             release-assets/Hi0-*.dmg
             release-assets/Hi0-*.exe
             release-assets/Hi0-*.zip
+            release-assets/Hi0-*.AppImage
+            release-assets/Hi0-*.deb
 
       - name: Verify latest.json signature before publishing
         if: needs.validate.outputs.should_publish == 'true'
@@ -734,6 +829,8 @@ jobs:
             "release-assets/Hi0-${RELEASE_VERSION}.dmg"
             release-assets/Hi0-"${RELEASE_VERSION}"-win-*-setup.exe
             release-assets/Hi0-"${RELEASE_VERSION}"-win-*-portable.zip
+            release-assets/Hi0-"${RELEASE_VERSION}"-linux-*.AppImage
+            release-assets/Hi0-"${RELEASE_VERSION}"-linux-*.deb
             "release-assets/SHA256SUMS.txt"
             "release-assets/latest.json"
           )
