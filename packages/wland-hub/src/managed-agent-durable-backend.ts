@@ -778,37 +778,37 @@ export function createDurableManagedAgentBackend(
       pinnedUserContextBySession.set(sessionId, cached);
     }
     const compactionHandoffBlock = formatCompactionHandoffBlock(fxCtx?.compactionSummary);
-    const activeDesktops =
-      sess?.sessionKind === 'main' ? (factoryCtx.getActiveDesktopDigests?.() ?? []) : [];
-    const desktopDigestNote =
-      activeDesktops.length > 0
-        ? [
-            'Current active Virtual Desktops you are coordinating right now (speak as one unified Hi0, never mention "subagents"):',
-            ...activeDesktops.slice(0, 8).map((d) => {
-              const tag =
-                d.desktopKind === 'external_agent'
-                  ? `[External ${d.client ?? d.title}]`
-                  : `[Desktop ${d.desktopSlot ?? '?'}]`;
-              const detail = [d.status, d.phase, d.artifactTitle ? `Artifact: ${d.artifactTitle}` : '']
-                .filter(Boolean)
-                .join(' · ');
-              return `- ${tag} ${d.title}: ${detail}`;
-            }),
-          ].join('\n')
-        : '';
-    const extraParts = [
+    const customPrompt =
       blueprint && !blueprint.isBuiltin && blueprint.systemPrompt.trim()
         ? blueprint.systemPrompt
-        : '',
-      desktopDigestNote,
-    ].filter(Boolean);
+        : '';
     return composeManagedAgentInstructions({
       workspaceRoot: '/workspace',
       linkedProjectPaths: linked,
       ...(cached.block ? { userContextBlock: cached.block } : {}),
       ...(compactionHandoffBlock ? { compactionHandoffBlock } : {}),
-      ...(extraParts.length > 0 ? { extraInstructions: extraParts.join('\n\n') } : {}),
+      ...(customPrompt ? { extraInstructions: customPrompt } : {}),
     });
+  };
+
+  const composeDynamicTurnContext = (sessionId: string): string | undefined => {
+    const sess = store.getSession(sessionId);
+    const activeDesktops =
+      sess?.sessionKind === 'main' ? (factoryCtx.getActiveDesktopDigests?.() ?? []) : [];
+    if (activeDesktops.length === 0) return undefined;
+    return [
+      'Current active Virtual Desktops you are coordinating right now (speak as one unified Hi0, never mention "subagents"):',
+      ...activeDesktops.slice(0, 8).map((d) => {
+        const tag =
+          d.desktopKind === 'external_agent'
+            ? `[External ${d.client ?? d.title}]`
+            : `[Desktop ${d.desktopSlot ?? '?'}]`;
+        const detail = [d.status, d.phase, d.artifactTitle ? `Artifact: ${d.artifactTitle}` : '']
+          .filter(Boolean)
+          .join(' · ');
+        return `- ${tag} ${d.title}: ${detail}`;
+      }),
+    ].join('\n');
   };
 
   const runAuxiliaryGoogleCompactionSummary = async (
@@ -1082,6 +1082,7 @@ export function createDurableManagedAgentBackend(
       };
     },
     instructions: ({ sessionId }) => composeSessionInstructions(sessionId),
+    getTurnContextOverlay: (sessionId) => composeDynamicTurnContext(sessionId),
     emitEvent: (sessionId, payload) => {
       handleDriverEvent(sessionId, payload);
     },
@@ -1467,6 +1468,14 @@ export function createDurableManagedAgentBackend(
 
     getSession(sessionId) {
       return store.getSessionDetail(sessionId);
+    },
+
+    getSessionSummary(sessionId) {
+      return store.getSession(sessionId);
+    },
+
+    listRecentMessages(sessionId, limit) {
+      return store.listRecentMessages(sessionId, limit);
     },
 
     renameSession(sessionId, title) {

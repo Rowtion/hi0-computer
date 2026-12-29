@@ -24,7 +24,7 @@ const HELIUM_SIDECAR_SYSTEM_INSTRUCTION = [
   '(b) `ui_act`: PRIMARY Computer Use tool for ANY button, icon-only `×` popup close button, tutorial overlay, menu, dialog, link, input field, scroll, or desktop app control. Prefer passing exact `ref` from `observedUi.nodes` whenever a matching node exists; if an icon/popup control is visible in the screenshot without a matching node, pass exact logical `x, y` coordinates scaled to `observedUi.viewport`!',
   '(c) `ui_pointer`: direct pointer `click`, `dblclick`, `right_click`, `drag`, or `wheel` at logical `(x, y)` for unlabeled canvases or drag interactions.',
   '(d) `close_window`: close the active browser tab or desktop window when explicitly commanded (NOT when asking to close an in-page modal/tutorial popup—use `ui_act` to click the popup’s close button or `press` Escape!).',
-  '(e) `desktop_input`: keyboard keys/sequences, casual autonomous key loop, or `stop` an active burst.',
+  '(e) `desktop_input`: keyboard keys/sequences, live-vision autonomous play, or `stop` an active burst. When the user asks you to play a game on screen yourself (e.g. "play a few moves", "你自己看着屏幕玩几步", "play on your own"), inspect the live screenshot and IMMEDIATELY call `desktop_input({ action: "key", keys: [...4-8 smart moves for the visible board...], intervalMs: 170, repeat: <1-2 for a few moves, 30-60 for continuous play> })`—NEVER return NOOP when explicitly asked to play!',
   '(f) `configure_system`: immediately change Hi0 OS theme, voice, language, wallpaper, or open/close settings.',
   '(g) `dispatch_or_steer_worker`: spawn/steer a Task Desktop background worker for multi-step coding, scripting, solver automation, or all-out high-score scripting.',
   'STRICT NOOP RULES:',
@@ -279,7 +279,6 @@ export async function queryHeliumToolSidecar(options: {
         headers: {
           'content-type': 'application/json',
           'x-goog-api-key': options.apiKey,
-          connection: 'close',
         },
         body: JSON.stringify({
           systemInstruction: {

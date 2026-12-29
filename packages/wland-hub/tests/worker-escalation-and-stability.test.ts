@@ -4,7 +4,10 @@ import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
-import { composeManagedAgentInstructions } from '@hi0/managed-agent';
+import {
+  composeManagedAgentInstructions,
+  getActiveManagedPromptOverlay,
+} from '@hi0/managed-agent';
 import { WebSocket, WebSocketServer } from 'ws';
 import { detectHostBrowser } from '../src/host-browser-launcher.js';
 import {
@@ -410,6 +413,7 @@ describe('Worker escalation, browser stability, and Voice<->Text backend continu
     const baseDataDir = makeTempDir('chrome-script-data');
     const workspaceDir = makeTempDir('chrome-script-ws');
     const turnCapturedInstructions: string[] = [];
+    const turnCapturedOverlays: string[] = [];
     const hub = await createHubServer({
       port: 0,
       host: '127.0.0.1',
@@ -421,6 +425,7 @@ describe('Worker escalation, browser stability, and Voice<->Text backend continu
       managedAgentHooks: {
         turnExecutor: async () => {
           turnCapturedInstructions.push(composeManagedAgentInstructions());
+          turnCapturedOverlays.push(getActiveManagedPromptOverlay() ?? '');
           return { text: 'ok' };
         },
       },
@@ -501,7 +506,7 @@ describe('Worker escalation, browser stability, and Voice<->Text backend continu
     );
 
     // 0b. Turn-1 auto-snapshot injection: escalating a heavy task into a new Task Desktop automatically
-    // attaches <untrusted_active_browser_page> to composeManagedAgentInstructions()!
+    // attaches <untrusted_active_browser_page> to the per-turn overlay (keeping system_instruction static for KV cache!).
     const escalateRes = await fetch(`${hub.url}/api/managed/interact`, {
       method: 'POST',
       headers: authHeaders,
@@ -514,13 +519,18 @@ describe('Worker escalation, browser stability, and Voice<->Text backend continu
     assert.equal(escalateRes.status, 200);
     await new Promise((r) => setTimeout(r, 80));
     assert.equal(turnCapturedInstructions.length, 1);
-    assert.match(
+    assert.doesNotMatch(
       turnCapturedInstructions[0]!,
+      /Trusted Input Arena/,
+      'Static system_instruction must stay free of volatile browser page snapshots to preserve KV cache',
+    );
+    assert.match(
+      turnCapturedOverlays[0]!,
       /<untrusted_active_browser_page>[\s\S]*Trusted Input Arena[\s\S]*board-cell[\s\S]*<\/untrusted_active_browser_page>/,
       'Turn 1 of a fresh Task Desktop must auto-receive active page snapshot without exploratory probes',
     );
     assert.doesNotMatch(
-      turnCapturedInstructions[0]!,
+      turnCapturedOverlays[0]!,
       /sk-secret-must-never-leak/,
       'Auto-injected page snapshot must never leak secret localStorage keys',
     );
@@ -676,7 +686,12 @@ describe('Worker escalation, browser stability, and Voice<->Text backend continu
   it('Goal 4 & 5: Voice<->Text backend continuity injects recent voice turns into prompts, dedupes appendLiveMessage, mirrors Task Desktop Q&A, and escalates heavy scripting into new Task Desktops', async () => {
     const baseDataDir = makeTempDir('continuity-data');
     const workspaceDir = makeTempDir('continuity-ws');
-    const capturedPrompts: Array<{ sessionId: string; text: string; instructions: string }> = [];
+    const capturedPrompts: Array<{
+      sessionId: string;
+      text: string;
+      instructions: string;
+      overlay: string;
+    }> = [];
 
     const hub = await createHubServer({
       port: 0,
@@ -685,9 +700,10 @@ describe('Worker escalation, browser stability, and Voice<->Text backend continu
       hostBrowser: null,
       managedAgentHooks: {
         turnExecutor: async (ctx) => {
-          // Verify composeManagedAgentInstructions() inside the active turn inherits the AsyncLocalStorage overlay
+          // Verify system_instruction stays static (KV cache-safe) while per-turn AsyncLocalStorage overlay carries dynamic context
           const instructions = composeManagedAgentInstructions();
-          capturedPrompts.push({ sessionId: ctx.sessionId, text: ctx.text, instructions });
+          const overlay = getActiveManagedPromptOverlay() ?? '';
+          capturedPrompts.push({ sessionId: ctx.sessionId, text: ctx.text, instructions, overlay });
           return { text: `reply:${ctx.text}` };
         },
         sidecarExecutor: async (ctx) => ({ answer: `status:${ctx.question}` }),
@@ -742,12 +758,17 @@ describe('Worker escalation, browser stability, and Voice<->Text backend continu
 
     assert.equal(capturedPrompts.length, 1);
     assert.equal(capturedPrompts[0]!.text, '刚才分数是多少？', 'User visible prompt must stay clean');
-    assert.match(
+    assert.doesNotMatch(
       capturedPrompts[0]!.instructions,
       /Recent Cross-Channel Conversation Continuity/,
-      'Text IM turn must receive recent Live Voice turns via AsyncLocalStorage overlay',
+      'Static system_instruction must stay free of volatile per-turn continuity to preserve KV cache',
     );
-    assert.match(capturedPrompts[0]!.instructions, /现在分数是 32 分/);
+    assert.match(
+      capturedPrompts[0]!.overlay,
+      /Recent Cross-Channel Conversation Continuity/,
+      'Text IM turn must receive recent Live Voice turns via AsyncLocalStorage per-turn overlay',
+    );
+    assert.match(capturedPrompts[0]!.overlay, /现在分数是 32 分/);
 
     // 3. Heavy breakout scripting request ("全力以最快速度冲击最高分，开个桌面写脚本把分刷爆") spawns a new Task Desktop AND inherits voice/IM context!
     const escalateRes = await fetch(`${hub.url}/api/managed/interact`, {
@@ -777,7 +798,7 @@ describe('Worker escalation, browser stability, and Voice<->Text backend continu
     assert.equal(capturedPrompts.length, 2);
     assert.equal(capturedPrompts[1]!.sessionId, escalateJson.desktopSessionId);
     assert.match(
-      capturedPrompts[1]!.instructions,
+      capturedPrompts[1]!.overlay,
       /现在分数是 32 分/,
       'Newly spawned Task Desktop must inherit recent mainSession voice/IM continuity',
     );

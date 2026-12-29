@@ -9,7 +9,13 @@ import { afterEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import WebSocket, { WebSocketServer } from 'ws';
 import { InputArbiter } from '../src/arbiter.js';
-import { LiveActionArbiter } from '../src/live/live-action-arbiter.js';
+import {
+  classifyInstantCasualPlayReflex,
+  isExplicitWindowCloseIntent,
+  isExplicitWorkerStopIntent,
+  LiveActionArbiter,
+  parseInstantDirectionalKeys,
+} from '../src/live/live-action-arbiter.js';
 import { LiveBootstrapOrchestrator } from '../src/live/live-bootstrap-orchestrator.js';
 import {
   CONTRADICTORY_ACTION_REFUSAL_RE,
@@ -146,6 +152,11 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
     assert.match(sentInputs[1]?.text ?? '', /\$4\.2M/);
     assert.equal(bridge.hasDelegatedTask('task_bg_42'), false);
     assert.equal(mainSessionId, 'main_unified_1');
+    assert.equal(
+      mirroredToMain.some((m) => m.role === 'system' && m.text.includes('[Task completed')),
+      false,
+      'LiveImBridge must not append a duplicate [Task completed] system bubble (ManagedAgentHost mirrors the assistant completion)',
+    );
 
     bridge.stop();
   });
@@ -1217,5 +1228,309 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
       name: 'ui_act',
       args: { action: 'click', ref: 's1:n9' },
     });
+  });
+
+  it('handles CJK-spaced ASR transcripts across directional, casual play, close, and worker-stop reflexes', () => {
+    assert.deepEqual(parseInstantDirectionalKeys('往 上,'), ['ArrowUp']);
+    assert.deepEqual(parseInstantDirectionalKeys('向 左 滑'), ['ArrowLeft']);
+    assert.deepEqual(parseInstantDirectionalKeys('再 往 下'), ['ArrowDown']);
+    assert.deepEqual(parseInstantDirectionalKeys('Go left'), ['ArrowLeft']);
+    assert.equal(parseInstantDirectionalKeys('不 要 往 上'), null);
+    assert.equal(parseInstantDirectionalKeys('左 边 按 钮'), null);
+
+    assert.equal(classifyInstantCasualPlayReflex('你 自己 看着 屏幕 玩 几 不'), 'few_moves');
+    assert.equal(classifyInstantCasualPlayReflex('你 自己 看着 屏幕 玩 幾不 吧,'), 'few_moves');
+    assert.equal(classifyInstantCasualPlayReflex('你自己看着屏幕玩几步吧'), 'few_moves');
+    assert.equal(classifyInstantCasualPlayReflex('play a few moves yourself'), 'few_moves');
+    assert.equal(classifyInstantCasualPlayReflex('你自己玩吧'), 'continuous');
+    assert.equal(classifyInstantCasualPlayReflex('play on your own'), 'continuous');
+    assert.equal(classifyInstantCasualPlayReflex('你能自己玩吗？'), null);
+    assert.equal(classifyInstantCasualPlayReflex('写脚本把分刷爆'), null);
+
+    assert.equal(isExplicitWindowCloseIntent('把 窗口 关 掉'), true);
+    assert.equal(isExplicitWorkerStopIntent('停 下来'), true);
+  });
+
+  it('acquires transient AGENT_CONTROL on unlocked idle-yielded desktop for Live ui_act while still blocking locked privacy takeover', async () => {
+    const baseDir = makeTempDir('live-transient-ctrl');
+    const workspaceDir = makeTempDir('live-transient-ctrl-work');
+    const upstreamMsgs: Record<string, unknown>[] = [];
+    const observedControlStates: string[] = [];
+    const activityEvents: Array<Record<string, unknown>> = [];
+    let releaseCalls = 0;
+
+    const arbiter = new InputArbiter();
+    // Simulate idle-yielded unlocked desktop (the exact default state when human opens Hi0!)
+    arbiter.takeover('local-console', { locked: false, idleYield: true });
+    const initialEpoch = arbiter.getSnapshot().epoch;
+
+    const upstreamServer = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamServer });
+    upstreamWss.on('connection', (ws) => {
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        upstreamMsgs.push(msg);
+        if (msg.event_type === 'interaction.create') {
+          ws.send(JSON.stringify({ event_type: 'interaction.created', interaction_id: 'int_tc_1' }));
+          setTimeout(() => {
+            ws.send(
+              JSON.stringify({
+                event_type: 'function_call',
+                call_id: 'fc_tc_act_unlocked',
+                name: 'ui_act',
+                arguments: { action: 'click', ref: `@e${initialEpoch}:s1:n4` },
+              }),
+            );
+          }, 20);
+        }
+        if (msg.event_type === 'function_result' && msg.call_id === 'fc_tc_act_unlocked') {
+          // Now explicitly LOCK human privacy takeover and issue another ui_act -> MUST fail closed!
+          arbiter.takeover('local-console', { locked: true });
+          ws.send(
+            JSON.stringify({
+              event_type: 'function_call',
+              call_id: 'fc_tc_act_locked',
+              name: 'ui_act',
+              arguments: { action: 'click', ref: `@e${initialEpoch}:s1:n4` },
+            }),
+          );
+        }
+      });
+    });
+    await new Promise<void>((r) => upstreamServer.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+    closers.push(async () => {
+      for (const c of upstreamWss.clients) c.terminate();
+      await new Promise<void>((r) => upstreamWss.close(() => r()));
+      await new Promise<void>((r) => upstreamServer.close(() => r()));
+    });
+
+    const hub = await createHubServer({ port: 0, baseDataDir: baseDir, workspaceDir });
+    closers.push(() => hub.close());
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyTransientCtrlKey_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const liveHttp = createServer();
+    await new Promise<void>((r) => liveHttp.listen(0, '127.0.0.1', r));
+    const livePort = (liveHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter,
+      acquireAgentControlIfUnlocked: () => {
+        const snap = arbiter.getSnapshot();
+        if (snap.state === 'HUMAN_TAKEOVER' && !snap.locked) {
+          arbiter.handback(snap.controllerClientId ?? 'local-console', {
+            clearClipboard: false,
+            preserveEpochIfIdle: true,
+          });
+          return true;
+        }
+        return false;
+      },
+      releaseTransientAgentControl: () => {
+        releaseCalls += 1;
+        if (arbiter.getSnapshot().state === 'AGENT_CONTROL') {
+          arbiter.takeover('local-console', { locked: false, idleYield: true });
+        }
+      },
+      heartbeatIntervalMs: 0,
+      broadcastActivityEvent: (ev) => {
+        activityEvents.push(ev as unknown as Record<string, unknown>);
+      },
+      getMcpRuntime: () => ({
+        executeTool: async (tool, input = {}, hooks) => {
+          const blocked = arbiter.guardMcpTool(tool, {
+            ...(typeof input.ref === 'string' ? { ref: input.ref } : {}),
+          });
+          if (blocked) return blocked;
+          observedControlStates.push(`${tool}:${arbiter.getSnapshot().state}:e${arbiter.getSnapshot().epoch}`);
+          hooks?.onHighlight?.({
+            x: 900,
+            y: 40,
+            width: 80,
+            height: 28,
+            windowKey: 'host-browser',
+            kind: 'click',
+            to: { x: 940, y: 54 },
+            label: 'Clicking New Game',
+          });
+          return { ok: true, data: { acted: true, uiChanged: true } };
+        },
+      }),
+    });
+    liveHttp.on('upgrade', (req, sock, head) => {
+      liveCtrl.handleUpgrade(req, sock, head, new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`));
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((r) => liveHttp.close(() => r()));
+    });
+
+    const clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+    closers.push(() => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+
+    await waitForCondition(
+      () => upstreamMsgs.some((m) => m.event_type === 'function_result' && m.call_id === 'fc_tc_act_locked'),
+      2_500,
+      'both unlocked and locked ui_act results',
+    );
+
+    const parseFnResult = (callId: string): Record<string, unknown> => {
+      const raw = upstreamMsgs.find(
+        (m) => m.event_type === 'function_result' && m.call_id === callId,
+      )?.result;
+      if (typeof raw === 'string') return JSON.parse(raw) as Record<string, unknown>;
+      return (raw as Record<string, unknown>) ?? {};
+    };
+    const unlockedRes = parseFnResult('fc_tc_act_unlocked');
+    const lockedRes = parseFnResult('fc_tc_act_locked');
+
+    assert.equal(unlockedRes?.ok, true, 'Unlocked idle-yielded desktop must allow transient AGENT_CONTROL for ui_act');
+    assert.deepEqual(observedControlStates, [`ui_act:AGENT_CONTROL:e${initialEpoch}`]);
+    assert.equal(releaseCalls, 1, 'Transient control must be released cleanly in finally');
+    assert.equal(
+      activityEvents.filter((e) => e.type === 'activity.highlight').length,
+      1,
+      'Real Agent Cursor highlight must fire on unlocked ui_act',
+    );
+    assert.equal(lockedRes?.ok, false, 'Explicit locked privacy takeover MUST fail closed');
+    assert.equal(lockedRes?.code, 'HUMAN_IN_CONTROL');
+  });
+
+  it('spawns a second parallel Task Desktop instead of steering when user asks for another desktop, and serves 204 for artifact /favicon.ico', async () => {
+    const baseDir = makeTempDir('live-parallel-tasks');
+    const workspaceDir = makeTempDir('live-parallel-tasks-work');
+    const upstreamMsgs: Record<string, unknown>[] = [];
+    const clientMsgs: Array<Record<string, unknown>> = [];
+
+    const upstreamServer = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamServer });
+    upstreamWss.on('connection', (ws) => {
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        upstreamMsgs.push(msg);
+        if (msg.event_type === 'interaction.create') {
+          ws.send(JSON.stringify({ event_type: 'interaction.created', interaction_id: 'int_par_1' }));
+          setTimeout(() => {
+            ws.send(
+              JSON.stringify({
+                event_type: 'function_call',
+                call_id: 'fc_par_1',
+                name: 'dispatch_or_steer_worker',
+                arguments: { instruction: 'Analyze inference cost trends in Python' },
+              }),
+            );
+          }, 20);
+        }
+        if (msg.event_type === 'function_result' && msg.call_id === 'fc_par_1') {
+          // While task 1 is still running, dispatch a second parallel desktop with default mode='auto'
+          ws.send(
+            JSON.stringify({
+              event_type: 'function_call',
+              call_id: 'fc_par_2',
+              name: 'dispatch_or_steer_worker',
+              arguments: {
+                instruction: '同时再开第二个后台任务桌面，写一个番茄钟小程序',
+                mode: 'auto',
+              },
+            }),
+          );
+        }
+      });
+    });
+    await new Promise<void>((r) => upstreamServer.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+    closers.push(async () => {
+      for (const c of upstreamWss.clients) c.terminate();
+      await new Promise<void>((r) => upstreamWss.close(() => r()));
+      await new Promise<void>((r) => upstreamServer.close(() => r()));
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      managedAgentHooks: {
+        turnExecutor: async (ctx) => {
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 1_500);
+            ctx.signal.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(t);
+                resolve();
+              },
+              { once: true },
+            );
+          });
+          ctx.emitTextDelta(`Done: ${ctx.text}`);
+          return { stopReason: 'end_turn' };
+        },
+      },
+    });
+    closers.push(() => hub.close());
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyParallelTasksKey_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const liveHttp = createServer();
+    await new Promise<void>((r) => liveHttp.listen(0, '127.0.0.1', r));
+    const livePort = (liveHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: new InputArbiter(),
+      heartbeatIntervalMs: 0,
+    });
+    liveHttp.on('upgrade', (req, sock, head) => {
+      liveCtrl.handleUpgrade(req, sock, head, new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`));
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((r) => liveHttp.close(() => r()));
+    });
+
+    const clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+    clientWs.on('message', (d, bin) => {
+      if (!bin) clientMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+    closers.push(() => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+
+    await waitForCondition(
+      () => upstreamMsgs.some((m) => m.event_type === 'function_result' && m.call_id === 'fc_par_2'),
+      2_500,
+      'both parallel task dispatches returned',
+    );
+
+    const spawned = clientMsgs.filter((m) => m.type === 'desktop.spawned');
+    assert.equal(spawned.length, 2, 'Explicit parallel desktop request must spawn a 2nd Task Desktop');
+    assert.notEqual(spawned[0]?.sessionId, spawned[1]?.sessionId);
+
+    // Also verify artifact preview server returns 204 No Content for /favicon.ico (never 403)
+    const statusRes = await fetch(`${hub.url}/api/status`, {
+      headers: { 'X-Hi0-Session-Token': hub.sessionToken },
+    });
+    const statusJson = (await statusRes.json()) as { previewOrigin?: string };
+    assert.ok(statusJson.previewOrigin, 'previewOrigin should be exposed on /api/status');
+    const favRes = await fetch(`${statusJson.previewOrigin}/favicon.ico`);
+    assert.equal(favRes.status, 204, 'Artifact preview server must return 204 for /favicon.ico');
   });
 });

@@ -2359,6 +2359,24 @@ def inspect_environment() -> dict:
     }
 
 
+def _read_mount_ids() -> dict[str, str]:
+    """Read host-generated `.hi0-mount-id` tokens for warm-start verification without extra `exec` calls."""
+    out: dict[str, str] = {}
+    for key, path in (
+        ("apps", "/opt/hi0-apps/.hi0-mount-id"),
+        ("workspace", "/workspace/.hi0/.hi0-mount-id"),
+    ):
+        try:
+            if os.path.isfile(path) and not os.path.islink(path):
+                with open(path, encoding="utf-8", errors="ignore") as f:
+                    val = f.read(128).strip()
+                if val:
+                    out[key] = val
+        except OSError:
+            pass
+    return out
+
+
 def status_payload() -> dict:
     reap_retired_procs(scan_orphans=False)
     entries, _ = _resolve_all_apps()
@@ -2391,6 +2409,7 @@ def status_payload() -> dict:
 
     fw = read_firewall_status()
     recent_issues = get_recent_launch_issues()
+    mount_ids = _read_mount_ids()
     out: dict = {
         "ok": True,
         "waylandReady": is_wayland_socket_ready(),
@@ -2401,6 +2420,8 @@ def status_payload() -> dict:
         "gpu": read_gpu_status(),
         "apps": apps,
     }
+    if mount_ids:
+        out["mountIds"] = mount_ids
     if recent_issues:
         out["recentLaunchIssues"] = recent_issues
     if fw.get("firewallError"):

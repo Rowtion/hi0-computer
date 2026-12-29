@@ -34,7 +34,7 @@ import { buildLibfxAgentOptionsAndSignature } from './libfx-provider-builder.js'
 import type { ManagedOAuthRefreshCoordinator } from './oauth.js';
 import { estimateUsageCostUsd } from './pricing.js';
 import type { ResilientFetchOptions } from './resilient-fetch.js';
-import { composeManagedAgentInstructions } from './prompts.js';
+import { composeManagedAgentInstructions, getActiveManagedPromptOverlay } from './prompts.js';
 import {
   getManagedProviderPreset,
   isNativeGoogleGeminiUrl,
@@ -305,6 +305,10 @@ export interface ManagedFxDriverOptions {
    * and cancelling the turn cleanly (defaults to 30 minutes). Set `0` to disable timeout.
    */
   budgetPromptTimeoutMs?: number;
+  /** Optional dynamic per-turn context overlay prepended to user input (keeps `system_instruction` static for KV cache hits). */
+  getTurnContextOverlay?: (
+    sessionId: string,
+  ) => string | undefined | Promise<string | undefined>;
   /** Optional factory override for unit testing. */
   createAgent?: (options: FxNodeAgentOptions) => FxAgent;
 }
@@ -2063,7 +2067,26 @@ export class ManagedFxDriver {
         : {}),
     });
 
-    const promptInput = buildPromptInput(params.text, params.images);
+    const overlayParts: string[] = [];
+    const scopedOverlay = getActiveManagedPromptOverlay();
+    if (scopedOverlay) {
+      overlayParts.push(scopedOverlay);
+    }
+    if (this.options.getTurnContextOverlay) {
+      try {
+        const dynamicOverlay = await this.options.getTurnContextOverlay(sessionId);
+        if (dynamicOverlay?.trim()) {
+          overlayParts.push(dynamicOverlay.trim());
+        }
+      } catch {
+        // Best-effort turn context overlay; never block turn execution
+      }
+    }
+    const effectivePromptText =
+      overlayParts.length > 0
+        ? `<hi0_turn_context>\n${overlayParts.join('\n\n')}\n</hi0_turn_context>\n\n${params.text}`
+        : params.text;
+    const promptInput = buildPromptInput(effectivePromptText, params.images);
     const turnStartedAt = Date.now();
     runRecord.liveState.startedAt = turnStartedAt;
     runRecord.liveState.lastStreamActivityAt = turnStartedAt;

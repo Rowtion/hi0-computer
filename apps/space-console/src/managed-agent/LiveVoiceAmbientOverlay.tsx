@@ -433,8 +433,10 @@ export function LiveVoiceAmbientOverlay({
     const STRIP_HEIGHT_CSS = 180;
     const syncBackingSize = () => {
       const vw = Math.max(320, window.innerWidth || 1280);
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const bw = Math.max(320, Math.min(3200, Math.round(vw * dpr)));
+      // Soft ambient horizon glow does not need 2x-3x Retina shader supersampling; capping at
+      // 1.25x cuts GPU fragment fill by ~2.5x while staying visually silky-smooth.
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.25);
+      const bw = Math.max(320, Math.min(2400, Math.round(vw * dpr)));
       const bh = Math.round(STRIP_HEIGHT_CSS * dpr);
       if (canvas.width !== bw || canvas.height !== bh) {
         canvas.width = bw;
@@ -460,6 +462,10 @@ export function LiveVoiceAmbientOverlay({
     let rafId = 0;
 
     const renderFrame = (now: number) => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        rafId = 0;
+        return;
+      }
       const dt = Math.min((now - lastTs) / 1000, 0.05);
       lastTs = now;
       simTime += dt;
@@ -553,14 +559,34 @@ export function LiveVoiceAmbientOverlay({
 
     renderOnceRef.current = () => {
       if (!reducedMotionRef.current || rafId) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
       rafId = window.requestAnimationFrame(renderFrame);
     };
 
-    rafId = window.requestAnimationFrame(renderFrame);
+    const onVisibilityChange = () => {
+      if (typeof document === 'undefined') return;
+      if (document.hidden) {
+        if (rafId) {
+          window.cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        return;
+      }
+      lastTs = performance.now();
+      if (!rafId && (activeRef.current || presence > 0.008)) {
+        rafId = window.requestAnimationFrame(renderFrame);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    if (typeof document === 'undefined' || !document.hidden) {
+      rafId = window.requestAnimationFrame(renderFrame);
+    }
 
     return () => {
       renderOnceRef.current = null;
       window.removeEventListener('resize', onResize);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       if (rafId) {
         window.cancelAnimationFrame(rafId);
       }

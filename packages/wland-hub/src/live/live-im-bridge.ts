@@ -15,6 +15,7 @@ interface LiveImBridgeTransportLike {
 interface LiveImBridgeHostLike {
   getOrCreateMainSession(): { id: string; sessionKind?: string };
   getSession(sessionId: string): { id: string; sessionKind?: string; title?: string } | null | undefined;
+  getSessionSummary?(sessionId: string): { id: string; sessionKind?: string; title?: string } | null | undefined;
   subscribeEvents(listener: (ev: ManagedSessionEvent) => void): () => void;
   appendLiveMessage?(
     sessionId: string,
@@ -60,10 +61,20 @@ export class LiveImBridge {
   private readonly options: LiveImBridgeOptions;
   private readonly delegatedTaskIds = new Set<string>();
   private readonly mirroredMainImMessageIds = new Set<string>();
+  private cachedMainSessionId: string | null = null;
   private unsubscribeHost: (() => void) | null = null;
 
   constructor(options: LiveImBridgeOptions) {
     this.options = options;
+  }
+
+  private resolveMainSessionId(): string {
+    if (this.cachedMainSessionId) {
+      return this.cachedMainSessionId;
+    }
+    const id = this.options.host.getOrCreateMainSession().id;
+    this.cachedMainSessionId = id;
+    return id;
   }
 
   registerDelegatedTask(taskSessionId: string): void {
@@ -155,8 +166,13 @@ export class LiveImBridge {
       }
     }
 
+    const getSessMeta = (id: string) =>
+      this.options.host.getSessionSummary
+        ? this.options.host.getSessionSummary(id)
+        : this.options.host.getSession(id);
+
     if (ev.type === 'turn.completed') {
-      const sess = this.options.host.getSession(ev.sessionId);
+      const sess = getSessMeta(ev.sessionId);
       if (!bootstrapMode && sess?.sessionKind === 'main' && ev.message?.channel !== 'voice') {
         if (!this.rememberImMessageId(ev.message?.id)) {
           const rawText = ev.message?.text?.replace(/\s+/g, ' ').trim() ?? '';
@@ -177,8 +193,7 @@ export class LiveImBridge {
       return;
     }
 
-    const mainSession = this.options.host.getOrCreateMainSession();
-    const taskSession = this.options.host.getSession(ev.sessionId);
+    const taskSession = getSessMeta(ev.sessionId);
     const taskLabel = taskSession?.title ? `"${redactSecretText(taskSession.title).slice(0, 48)}"` : 'Background task';
 
     if (ev.type === 'turn.completed') {
@@ -190,18 +205,9 @@ export class LiveImBridge {
       const rawText = ev.message?.text?.replace(/\s+/g, ' ').trim() ?? '';
       const summary = redactSecretText(rawText || 'Background task completed.').slice(0, 260);
 
-      // Persist structured milestone into `main` when a delegated Task Desktop finishes
-      if (isDelegated && ev.sessionId !== mainSession.id) {
-        try {
-          this.options.host.appendLiveMessage?.(mainSession.id, {
-            role: 'system',
-            text: `[Task completed · ${taskLabel}] ${summary}`,
-            linkedSessionId: ev.sessionId,
-          });
-        } catch {
-          // Non-fatal
-        }
-      }
+      // Note: `ManagedAgentHost.onTurnFinished` already mirrors the completed Task Desktop's
+      // assistant reply (`linkedSessionId: ev.sessionId, channel: 'text'`) into `main` so we
+      // avoid appending a duplicate `[Task completed ...]` system bubble here.
 
       this.options.transport.pushWorkerMilestone({
         kind: 'turn.completed',
@@ -232,9 +238,10 @@ export class LiveImBridge {
       const firstPrompt = ev.question?.questions?.[0]?.question ?? 'Worker needs confirmation.';
       const summary = redactSecretText(firstPrompt).slice(0, 260);
 
-      if (isDelegated && ev.sessionId !== mainSession.id) {
+      const mainSessionId = isDelegated ? this.resolveMainSessionId() : '';
+      if (isDelegated && mainSessionId && ev.sessionId !== mainSessionId) {
         try {
-          this.options.host.appendLiveMessage?.(mainSession.id, {
+          this.options.host.appendLiveMessage?.(mainSessionId, {
             role: 'system',
             text: `[Task needs approval · ${taskLabel}] ${summary}`,
             linkedSessionId: ev.sessionId,
@@ -274,9 +281,10 @@ export class LiveImBridge {
       this.options.onAllowedModelReplyTrigger?.();
       const summary = redactSecretText(ev.error || 'Background task failed.').slice(0, 260);
 
-      if (isDelegated && ev.sessionId !== mainSession.id) {
+      const mainSessionId = isDelegated ? this.resolveMainSessionId() : '';
+      if (isDelegated && mainSessionId && ev.sessionId !== mainSessionId) {
         try {
-          this.options.host.appendLiveMessage?.(mainSession.id, {
+          this.options.host.appendLiveMessage?.(mainSessionId, {
             role: 'system',
             text: `[Task failed · ${taskLabel}] ${summary}`,
             linkedSessionId: ev.sessionId,

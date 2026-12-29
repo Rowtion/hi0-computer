@@ -162,9 +162,13 @@ export async function buildLiveStageExtras(
     const existingMain = deps.host
       .listSessions(100)
       .sessions.find((sess) => sess.sessionKind === 'main');
-    const mainSess = existingMain ? deps.host.getSession(existingMain.id) : null;
-    if (mainSess && Array.isArray(mainSess.messages) && mainSess.messages.length > 0) {
-      for (const msg of mainSess.messages.slice(-10)) {
+    const recentMsgs = existingMain
+      ? deps.host.listRecentMessages
+        ? deps.host.listRecentMessages(existingMain.id, 10)
+        : (deps.host.getSession(existingMain.id)?.messages?.slice(-10) ?? [])
+      : [];
+    if (recentMsgs.length > 0) {
+      for (const msg of recentMsgs) {
         const text = typeof msg.text === 'string' ? msg.text.replace(/\s+/g, ' ').trim() : '';
         if (!text) continue;
         if (msg.role === 'user' || msg.role === 'assistant') {

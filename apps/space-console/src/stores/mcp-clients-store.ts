@@ -338,12 +338,10 @@ function useMcpClientsStore(): McpClientsSnapshot {
 }
 
 /**
- * Registers a visible consumer lease on the shared `/api/mcp/clients` store.
- * Unifies all UI surfaces (App, Activity, Settings, DynamicIslandConnect, Onboarding)
- * into ONE shared poller that pauses automatically when hidden or unused.
+ * Registers a background polling lease on the shared `/api/mcp/clients` store WITHOUT
+ * subscribing the calling component to store re-renders (keeps root `App` render-free on polls).
  */
-export function useMcpClientsLease(enabled: boolean, fast = false): McpClientsSnapshot {
-  const snap = useMcpClientsStore();
+export function useMcpClientsBackgroundLease(enabled: boolean, fast = false): void {
   useEffect(() => {
     if (!enabled) return;
     const lease: PollLease = { fast };
@@ -357,5 +355,15 @@ export function useMcpClientsLease(enabled: boolean, fast = false): McpClientsSn
       reconcilePollingTimer();
     };
   }, [enabled, fast]);
+}
+
+/**
+ * Registers a visible consumer lease on the shared `/api/mcp/clients` store.
+ * Unifies all UI surfaces (App, Activity, Settings, DynamicIslandConnect, Onboarding)
+ * into ONE shared poller that pauses automatically when hidden or unused.
+ */
+export function useMcpClientsLease(enabled: boolean, fast = false): McpClientsSnapshot {
+  const snap = useMcpClientsStore();
+  useMcpClientsBackgroundLease(enabled, fast);
   return snap;
 }

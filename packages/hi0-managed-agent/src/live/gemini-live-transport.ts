@@ -307,9 +307,9 @@ function readOptionalFiniteNumber(value: unknown): number | undefined {
 
 /**
  * Native Real-Time Bidirectional Audio-Visual Transport for Google Live Interactions `v1beta`
- * supporting both **`gemini-live-1`** (default production engine: mid-session `input` queue/immediate,
- * idle auto-suspend with zero silence keepalive, 70+ languages) and **`gemini-live-duplex-1`**
- * (opt-in experimental full-duplex preview with WebRTC `standby_config` and WS zero-PCM keepalive).
+ * supporting both **`gemini-live-duplex-1`** (default full-duplex engine: sub-second overlap,
+ * interim ASR, WebRTC `standby_config`, and WS zero-PCM keepalive) and **`gemini-live-1`**
+ * (turn-based fallback with mid-session `input` queue/immediate and server-side idle auto-suspend).
  */
 export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
   readonly id: string;
@@ -1420,8 +1420,8 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
   }
 
   /**
-   * Only experimental `gemini-live-duplex-1` WebSocket mode requires continuous zero-PCM
-   * keepalive frames (to avoid its 60s `session_idle_timeout`). Default `gemini-live-1`
+   * Default `gemini-live-duplex-1` WebSocket mode requires continuous zero-PCM
+   * keepalive frames (to avoid its 60s `session_idle_timeout`). Fallback `gemini-live-1`
    * supports server-side idle auto-suspend at $0 idle cost, so keepalive is disabled.
    */
   private startSilenceKeepaliveLoop(): void {
@@ -1972,28 +1972,40 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       this.hasSessionActivity = true;
       const transcriptId =
         typeof msg.transcript_id === 'string' ? msg.transcript_id : `tr_${Date.now()}`;
-      const rawSource =
-        typeof msg.source === 'string'
-          ? msg.source
-          : typeof msg.role === 'string'
-            ? msg.role
-            : 'model';
-      const source: 'user' | 'model' = rawSource === 'user' ? 'user' : 'model';
-      this.transcriptSources.set(transcriptId, source);
-      if (this.transcriptSources.size > 64) {
-        const oldestKey = this.transcriptSources.keys().next().value;
-        if (oldestKey !== undefined) {
-          this.transcriptSources.delete(oldestKey);
-        }
-      }
       const transcriptionType =
         msg.transcription_type === 'interim'
           ? 'interim'
           : msg.transcription_type === 'final'
             ? 'final'
             : undefined;
+      const explicitSourceRaw =
+        typeof msg.source === 'string'
+          ? msg.source.trim().toLowerCase()
+          : typeof msg.role === 'string'
+            ? msg.role.trim().toLowerCase()
+            : '';
+      const resolvedSource: 'user' | 'model' | null =
+        explicitSourceRaw === 'user'
+          ? 'user'
+          : explicitSourceRaw === 'model' || explicitSourceRaw === 'assistant'
+            ? 'model'
+            : transcriptionType
+              ? 'user'
+              : (this.transcriptSources.get(transcriptId) ?? null);
+      // Never blindly fall back to 'model' when source/role is missing on a modern transcript frame,
+      // or user speech can be misattributed as an assistant message and corrupt conversation memory.
+      if (!resolvedSource) {
+        return;
+      }
+      this.transcriptSources.set(transcriptId, resolvedSource);
+      if (this.transcriptSources.size > 64) {
+        const oldestKey = this.transcriptSources.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.transcriptSources.delete(oldestKey);
+        }
+      }
       this.transcripts.set(transcriptId, {
-        source,
+        source: resolvedSource,
         text: '',
         ...(transcriptionType ? { transcriptionType } : {}),
       });
@@ -2002,8 +2014,12 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
 
     if (eventType === 'output.transcript.delta') {
       this.hasSessionActivity = true;
-      const transcriptId =
-        typeof msg.transcript_id === 'string' ? msg.transcript_id : 'tr_default';
+      const hasModernTranscriptId = typeof msg.transcript_id === 'string';
+      const transcriptId = hasModernTranscriptId
+        ? (msg.transcript_id as string)
+        : typeof msg.query_id === 'string'
+          ? msg.query_id
+          : 'tr_default';
       const rawDelta =
         typeof msg.text === 'string'
           ? msg.text
@@ -2023,19 +2039,30 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       let track = this.transcripts.get(transcriptId);
       if (!track) {
         const rememberedSource = this.transcriptSources.get(transcriptId);
-        const rawSource: 'user' | 'model' =
+        const explicitSourceRaw =
           typeof msg.source === 'string'
-            ? msg.source === 'user'
-              ? 'user'
-              : 'model'
+            ? msg.source.trim().toLowerCase()
             : typeof msg.role === 'string'
-              ? msg.role === 'user'
-                ? 'user'
-                : 'model'
-              : (rememberedSource ?? 'model');
-        this.transcriptSources.set(transcriptId, rawSource);
+              ? msg.role.trim().toLowerCase()
+              : '';
+        const resolvedSource: 'user' | 'model' | null =
+          explicitSourceRaw === 'user'
+            ? 'user'
+            : explicitSourceRaw === 'model' || explicitSourceRaw === 'assistant'
+              ? 'model'
+              : rememberedSource
+                ? rememberedSource
+                : deltaTranscriptionType
+                  ? 'user'
+                  : !hasModernTranscriptId && typeof msg.query_id === 'string'
+                    ? 'model'
+                    : null;
+        if (!resolvedSource) {
+          return;
+        }
+        this.transcriptSources.set(transcriptId, resolvedSource);
         track = {
-          source: rawSource,
+          source: resolvedSource,
           text: '',
           ...(deltaTranscriptionType ? { transcriptionType: deltaTranscriptionType } : {}),
         };

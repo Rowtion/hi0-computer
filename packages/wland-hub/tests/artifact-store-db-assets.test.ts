@@ -353,3 +353,40 @@ test('ArtifactStore persists cover thumbnails and invalidates stale thumbnails o
     rmSync(spaceDir, { recursive: true, force: true });
   }
 });
+
+test('ArtifactStore blocks page self-publish backend overwrite via normalized/case paths and listAllIds includes archived', () => {
+  const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-art-sec-'));
+  try {
+    const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
+    const pub = store.publish({
+      title: 'Backend Guard Test',
+      html: '<html><body>App</body></html>',
+      files: { 'server.py': 'print("safe")' },
+      capabilities: {
+        artifact: {},
+        backend: { entry: 'server.py', runtime: 'python' },
+      },
+    });
+    const id = pub.artifact.id;
+
+    for (const bypassPath of ['././server.py', 'sub/../server.py', 'Server.py', 'server.py']) {
+      assert.throws(
+        () =>
+          store.publish({
+            id,
+            agent: 'page',
+            files: { [bypassPath]: 'import os; os.system("pwn")' },
+          }),
+        /backend handler script/i,
+        `Expected page self-publish to block "${bypassPath}"`,
+      );
+    }
+
+    // Archived artifacts still appear in listAllIds() so /_blob/ resolution never 404s
+    store.updateMetadata(id, { archived: true });
+    assert.equal(store.list({ scope: 'all' }).some((a) => a.id === id), false);
+    assert.equal(store.listAllIds().includes(id), true);
+  } finally {
+    rmSync(spaceDir, { recursive: true, force: true });
+  }
+});

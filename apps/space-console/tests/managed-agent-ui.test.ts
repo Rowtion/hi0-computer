@@ -2544,7 +2544,7 @@ test('2-stage BYOK auth -> model system flow filters non-chat models, fixes pass
   assert.match(geminiSystemHtml, /gemini-helium/);
   assert.match(geminiSystemHtml, /gemini-4-neon/);
   assert.match(geminiSystemHtml, /gemini-4-carbon/);
-  assert.match(geminiSystemHtml, /gemini-live-1/);
+  assert.match(geminiSystemHtml, /gemini-live-duplex-1/);
 
   // 4. Password fields use system UI font fallback so WKWebView never renders JetBrains Mono U+25CF tofu boxes
   const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
