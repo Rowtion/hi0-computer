@@ -308,7 +308,9 @@ export function ArtifactWorkbenchOverlay({
                   />
                 </div>
               ) : (
-                <div className="hi0-art-viewer__empty">{t('artifact.loading')}</div>
+                <div className="hi0-art-viewer__empty" role="status" aria-live="polite">
+                  {t('artifact.loading')}
+                </div>
               )}
             </div>
 
