@@ -1276,4 +1276,108 @@ describe('Hub shared runtime capabilities', () => {
     assert.equal(envRes.model, 'gemini-2.5-flash');
     assert.ok(envModelsTried.includes('gemini-2.5-flash'));
   });
+
+  it('Hi0TimerManager serializes overlapping async persist() writes and restores cleanly after flushPersist()', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hi0-timers-async-'));
+    const persistPath = join(dir, 'nested', 'hi0-timers.json');
+    const manager = new Hi0TimerManager({
+      persistPath,
+      enableOsNotification: false,
+    });
+    try {
+      const ids: string[] = [];
+      for (let i = 0; i < 10; i += 1) {
+        const res = manager.execute({
+          action: 'set',
+          label: `timer-${i}`,
+          durationSeconds: 600 + i,
+        });
+        assert.equal(res.ok, true);
+        ids.push((res.timer as { id: string }).id);
+      }
+      // Cancel odd timers rapidly while async writes are in flight
+      for (let i = 1; i < ids.length; i += 2) {
+        const cancelled = manager.execute({ action: 'cancel', timerId: ids[i] });
+        assert.equal(cancelled.ok, true);
+      }
+      await manager.flushPersist();
+
+      const restored = new Hi0TimerManager({
+        persistPath,
+        enableOsNotification: false,
+      });
+      try {
+        const listed = restored.execute({ action: 'list' }) as {
+          ok: boolean;
+          count: number;
+          timers: Array<{ label: string }>;
+        };
+        assert.equal(listed.ok, true);
+        assert.equal(listed.count, 5);
+        assert.deepEqual(
+          listed.timers.map((t) => t.label),
+          ['timer-0', 'timer-2', 'timer-4', 'timer-6', 'timer-8'],
+        );
+      } finally {
+        restored.dispose();
+      }
+    } finally {
+      manager.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('browser_script saves, reads, and reports missing scriptPath asynchronously', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hi0-browser-script-async-'));
+    const executedCodes: string[] = [];
+    const bundle = createHubSharedCapabilities({
+      dataDir: dir,
+      getWorkspaceDir: () => dir,
+      resolveGeminiCredentials: () => null,
+      getPlaybackVolume: () => 1,
+      setPlaybackVolume: () => undefined,
+      recallHistory: () => [],
+      rememberPreference: () => ({ ok: true }),
+      enableOsNotification: false,
+      getHostBrowser: () =>
+        ({
+          isEnabled: () => true,
+          isRunning: () => true,
+          getActiveTabId: () => 'tab_1',
+          runBrowserScript: async (opts: { code: string }) => {
+            executedCodes.push(opts.code);
+            return { ok: true, result: { ran: true } };
+          },
+        }) as never,
+    });
+    try {
+      const missingRes = await bundle.registry.execute(
+        'browser_script',
+        { scriptPath: '/workspace/scripts/missing.js' },
+        { surface: 'text_worker', sessionId: 'sess_script_missing' },
+      );
+      assert.equal(missingRes.ok, false);
+      assert.match(String(missingRes.error), /Script file not found/);
+
+      const saveRes = await bundle.registry.execute(
+        'browser_script',
+        { scriptPath: '/workspace/scripts/demo.js', code: 'return 42;' },
+        { surface: 'text_worker', sessionId: 'sess_script_save' },
+      );
+      assert.equal(saveRes.ok, true);
+      assert.equal(saveRes.scriptPath, '/workspace/scripts/demo.js');
+
+      const readRes = await bundle.registry.execute(
+        'browser_script',
+        { scriptPath: '/workspace/scripts/demo.js' },
+        { surface: 'text_worker', sessionId: 'sess_script_read' },
+      );
+      assert.equal(readRes.ok, true);
+      assert.equal(readRes.scriptPath, '/workspace/scripts/demo.js');
+      assert.deepEqual(executedCodes, ['return 42;', 'return 42;']);
+    } finally {
+      bundle.timerManager.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
