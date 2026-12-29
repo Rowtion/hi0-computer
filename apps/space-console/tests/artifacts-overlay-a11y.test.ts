@@ -177,12 +177,12 @@ test('Artifacts overlays adopt OverlayDialog, InertLayer, .hi0-focus-ring-within
   assert.match(librarySrc, /hi0-artlib-search hi0-focus-ring-within/);
   assert.doesNotMatch(
     libraryCss,
-    /\.hi0-artlib-search\s+input:focus-visible[\s\S]*?outline:\s*none/,
+    /\.hi0-artlib-search\s+input:focus-visible[^{]*\{[^}]*outline:\s*none/,
     'artifacts-library-window.css must not strip outline on input:focus-visible',
   );
   assert.doesNotMatch(
     libraryCss,
-    /\.hi0-artlib-search\s+input:focus-visible[\s\S]*?box-shadow:\s*none/,
+    /\.hi0-artlib-search\s+input:focus-visible[^{]*\{[^}]*box-shadow:\s*none/,
     'artifacts-library-window.css must not strip box-shadow on input:focus-visible',
   );
 

@@ -5,18 +5,22 @@ import { OverlayDragStrip } from '../components/OverlayDragStrip';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { dispatchEscape, ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
-import { Alert, Button, ChromeButton, EmptyState, InertLayer, OverlayDialog } from '../ui';
+import { Alert, Button, ChromeButton, EmptyState, InertLayer, Input, OverlayDialog } from '../ui';
 import {
   ARTIFACT_IFRAME_ALLOW,
   deleteArtifactById,
+  duplicateArtifactById,
   getArtifactIframeSandbox,
   isDedicatedArtifactSubdomainUrl,
   patchArtifactMeta,
 } from './artifact-api';
+import { ArtifactDeleteConfirmDialog } from './ArtifactDeleteConfirmDialog';
 import {
   notifyArtifactsChanged,
+  patchArtifactMetaLocally,
   patchArtifactPinnedLocally,
   removeArtifactLocally,
+  upsertArtifactLocally,
 } from './artifacts-list-store';
 import {
   patchDesktopCustomization,
@@ -131,7 +135,14 @@ function ArtifactWorkbenchOverlayBody({
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const [stageSplitEl, setStageSplitEl] = useState<HTMLDivElement | null>(null);
   const inspectorTriggerRef = useRef<HTMLElement | null>(null);
+  const titleEditWrapRef = useRef<HTMLDivElement | null>(null);
+  const titleRenameDoneRef = useRef(false);
   const [bodyWidth, setBodyWidth] = useState<number>(1200);
+  const [editingTitleOpen, setEditingTitleOpen] = useState(false);
+  const [editingTitleValue, setEditingTitleValue] = useState('');
+  const [optimisticTitle, setOptimisticTitle] = useState<string | null>(null);
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const desktopCustom = useDesktopCustomization();
   const desktopWidget = desktopCustom.widgets.find(
@@ -180,10 +191,125 @@ function ArtifactWorkbenchOverlayBody({
     return () => ro.disconnect();
   }, []);
 
-  const title = session.detail?.artifact.title || initialTitle || artifactId;
+  const cancelTitleRename = useCallback(() => {
+    titleRenameDoneRef.current = true;
+    setEditingTitleOpen(false);
+    setEditingTitleValue('');
+  }, []);
+
+  useEscapeLayer(
+    editingTitleOpen,
+    ESCAPE_LAYER_PRIORITY.ARTIFACT_WORKBENCH + 15,
+    () => {
+      cancelTitleRename();
+      return true;
+    },
+  );
+
+  useEffect(() => {
+    if (!editingTitleOpen) return;
+    const timer = window.setTimeout(() => {
+      const inputEl = titleEditWrapRef.current?.querySelector('input');
+      inputEl?.focus();
+      inputEl?.select();
+    }, 10);
+    return () => window.clearTimeout(timer);
+  }, [editingTitleOpen]);
+
+  useEffect(() => {
+    setOptimisticTitle(null);
+    setEditingTitleOpen(false);
+  }, [artifactId]);
+
+  const title = optimisticTitle ?? session.detail?.artifact.title ?? initialTitle ?? artifactId;
   const previewUrl = session.effectivePreviewUrl;
   const pinned = Boolean(session.detail?.artifact.pinned);
+  const archived = Boolean(session.detail?.artifact.archived);
   const hasDbCapability = Boolean(session.detail?.version?.capabilities?.db);
+
+  const startTitleRename = useCallback(() => {
+    titleRenameDoneRef.current = false;
+    setEditingTitleValue(title);
+    setEditingTitleOpen(true);
+  }, [title]);
+
+  const commitTitleRename = useCallback(async () => {
+    if (titleRenameDoneRef.current) return;
+    titleRenameDoneRef.current = true;
+    const trimmed = editingTitleValue.trim();
+    setEditingTitleOpen(false);
+    setEditingTitleValue('');
+    if (!trimmed || trimmed === title) return;
+
+    const prevTitle = optimisticTitle;
+    setOptimisticTitle(trimmed);
+    const rollbackStore = patchArtifactMetaLocally(artifactId, { title: trimmed });
+    const res = await patchArtifactMeta(artifactId, { title: trimmed });
+    if (res.ok) {
+      void session.refreshDetail();
+      notifyArtifactsChanged();
+    } else {
+      setOptimisticTitle(prevTitle);
+      rollbackStore();
+    }
+  }, [artifactId, editingTitleValue, optimisticTitle, session, title]);
+
+  const handleDuplicate = useCallback(async () => {
+    const res = await duplicateArtifactById(artifactId);
+    if (res.ok && res.artifact) {
+      const created = res.artifact;
+      upsertArtifactLocally({
+        id: created.id,
+        title: created.title,
+        description: created.description,
+        icon: created.icon,
+        folder: created.folder,
+        pinned: created.pinned,
+        archived: created.archived,
+        createdAt: created.createdAt,
+        updatedAt: created.updatedAt,
+        latestVersion: created.versions?.[created.versions.length - 1]?.n ?? 1,
+        capabilities: Object.keys(session.detail?.version?.capabilities ?? {}),
+        previewUrl: res.previewUrl ?? null,
+        hasThumbnail: false,
+        thumbUrl: null,
+      });
+      notifyArtifactsChanged();
+    }
+  }, [artifactId, session.detail?.version?.capabilities]);
+
+  const handleToggleArchive = useCallback(async () => {
+    const nextArchived = !archived;
+    const rollback = patchArtifactMetaLocally(artifactId, { archived: nextArchived });
+    const res = await patchArtifactMeta(artifactId, { archived: nextArchived });
+    if (res.ok) {
+      void session.refreshDetail();
+      notifyArtifactsChanged();
+    } else {
+      rollback();
+    }
+  }, [archived, artifactId, session]);
+
+  const handleConfirmDelete = useCallback(async () => {
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      const res = await deleteArtifactById(artifactId);
+      if (res.ok) {
+        removeArtifactLocally(artifactId);
+        notifyArtifactsChanged();
+        setDeleteConfirmOpen(false);
+        onClose();
+        return;
+      }
+      const detailMsg = res.error || t('artifact.deleteFailedDesc');
+      setDeleteError(detailMsg);
+      notifyWarning(t('artifact.deleteFailedTitle'), detailMsg);
+      setDeleteConfirmOpen(false);
+    } finally {
+      setDeleting(false);
+    }
+  }, [artifactId, notifyWarning, onClose, t]);
   const isCompactLayout =
     Boolean(session.detectedLayout?.compact) &&
     !session.hasExplicitViewport &&
@@ -279,9 +405,47 @@ function ArtifactWorkbenchOverlayBody({
             <span className="hi0-art-workbench-bar__icon" aria-hidden="true">
               <Layers size={14} strokeWidth={1.9} />
             </span>
-            <h2 id={titleId} className="hi0-art-workbench-bar__title" title={title}>
-              {title}
-            </h2>
+            {editingTitleOpen ? (
+              <div
+                ref={titleEditWrapRef}
+                className="hi0-art-workbench-bar__title-edit"
+                onClick={(ev) => ev.stopPropagation()}
+              >
+                <h2 id={titleId} className="sr-only">
+                  {title}
+                </h2>
+                <Input
+                  label={t('artifact.gallery.renameAria')}
+                  hideLabel
+                  value={editingTitleValue}
+                  onChange={(ev) => setEditingTitleValue(ev.target.value)}
+                  onBlur={() => void commitTitleRename()}
+                  onKeyDown={(ev) => {
+                    if (ev.key === 'Enter') {
+                      ev.preventDefault();
+                      void commitTitleRename();
+                    } else if (ev.key === 'Escape') {
+                      ev.preventDefault();
+                      ev.stopPropagation();
+                      cancelTitleRename();
+                    }
+                  }}
+                />
+              </div>
+            ) : (
+              <ChromeButton
+                type="button"
+                className="hi0-art-workbench-bar__title-btn"
+                data-action="artifact-workbench-rename"
+                title={t('artifact.gallery.renameHint')}
+                aria-label={t('artifact.gallery.renameAria')}
+                onClick={startTitleRename}
+              >
+                <h2 id={titleId} className="hi0-art-workbench-bar__title" title={title}>
+                  {title}
+                </h2>
+              </ChromeButton>
+            )}
             {stageToggle?.hasStage ? (
               <div className="hi0-art-workbench-mode-switch">
                 <ChromeButton
@@ -329,6 +493,7 @@ function ArtifactWorkbenchOverlayBody({
               desktopPinned={desktopPinned}
               onToggleDesktopPin={handleToggleDesktopPin}
               pinned={pinned}
+              archived={archived}
               onTogglePin={() => {
                 const nextPinned = !pinned;
                 patchArtifactPinnedLocally(artifactId, nextPinned);
@@ -341,20 +506,9 @@ function ArtifactWorkbenchOverlayBody({
                   }
                 });
               }}
-              onDelete={() => {
-                setDeleteError(null);
-                void deleteArtifactById(artifactId).then((res) => {
-                  if (res.ok) {
-                    removeArtifactLocally(artifactId);
-                    notifyArtifactsChanged();
-                    onClose();
-                    return;
-                  }
-                  const detailMsg = res.error || t('artifact.deleteFailedDesc');
-                  setDeleteError(detailMsg);
-                  notifyWarning(t('artifact.deleteFailedTitle'), detailMsg);
-                });
-              }}
+              onDuplicate={() => void handleDuplicate()}
+              onToggleArchive={() => void handleToggleArchive()}
+              onDelete={() => setDeleteConfirmOpen(true)}
             />
             <ChromeButton
               type="button"
@@ -477,6 +631,20 @@ function ArtifactWorkbenchOverlayBody({
         initialState={session.lanState}
         onOpenChange={session.setLanDialogOpen}
         onStateChange={session.setLanState}
+      />
+
+      <ArtifactDeleteConfirmDialog
+        open={deleteConfirmOpen}
+        artifactTitle={title}
+        lanShared={Boolean(session.lanState?.shared)}
+        publicShared={Boolean(
+          session.detail?.publicShare?.shared || session.detail?.publicShare?.url,
+        )}
+        deleting={deleting}
+        onCancel={() => {
+          if (!deleting) setDeleteConfirmOpen(false);
+        }}
+        onConfirm={() => void handleConfirmDelete()}
       />
     </m.div>
   );

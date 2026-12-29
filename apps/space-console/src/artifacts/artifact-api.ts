@@ -234,17 +234,53 @@ export async function getArtifactDetail(
   return { ok: true, data: body };
 }
 
-export async function patchArtifactMeta(
-  id: string,
-  patch: {
-    title?: string;
+export interface ArtifactMetaPatch {
+  title?: string;
+  description?: string;
+  icon?: string;
+  folder?: string | null;
+  pinned?: boolean;
+  archived?: boolean;
+}
+
+export interface DuplicateArtifactResult {
+  ok: boolean;
+  artifact?: {
+    id: string;
+    title: string;
     description?: string;
     icon?: string;
-    folder?: string | null;
+    folder?: string;
     pinned?: boolean;
     archived?: boolean;
-  },
-): Promise<{ ok: true; pinned?: boolean; archived?: boolean } | ArtifactApiError> {
+    createdAt: number;
+    updatedAt: number;
+    versions?: ArtifactVersionSummary[];
+  };
+  previewUrl?: string | null;
+  error?: string;
+}
+
+export async function patchArtifactMeta(
+  id: string,
+  patch: ArtifactMetaPatch,
+): Promise<
+  | {
+      ok: true;
+      pinned?: boolean;
+      archived?: boolean;
+      artifact?: {
+        title?: string;
+        description?: string;
+        icon?: string;
+        folder?: string;
+        pinned?: boolean;
+        archived?: boolean;
+        updatedAt?: number;
+      };
+    }
+  | ArtifactApiError
+> {
   const fetched = await safeHubFetch(`/api/artifacts/${encodeURIComponent(id)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
@@ -255,12 +291,54 @@ export async function patchArtifactMeta(
   const body = (await res.json().catch(() => null)) as {
     ok?: boolean;
     error?: string;
-    artifact?: { pinned?: boolean; archived?: boolean };
+    artifact?: {
+      title?: string;
+      description?: string;
+      icon?: string;
+      folder?: string;
+      pinned?: boolean;
+      archived?: boolean;
+      updatedAt?: number;
+    };
   } | null;
   if (!res.ok || !body?.ok) {
     return makeHttpError(res.status, body?.error);
   }
-  return { ok: true, pinned: body.artifact?.pinned, archived: body.artifact?.archived };
+  return {
+    ok: true,
+    pinned: body.artifact?.pinned,
+    archived: body.artifact?.archived,
+    artifact: body.artifact,
+  };
+}
+
+export async function duplicateArtifactById(
+  id: string,
+  title?: string,
+): Promise<DuplicateArtifactResult> {
+  const fetched = await safeHubFetch(`/api/artifacts/${encodeURIComponent(id)}/duplicate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(title ? { title } : {}),
+  });
+  if (!fetched.ok) {
+    return { ok: false, error: fetched.error };
+  }
+  const { res } = fetched;
+  const body = (await res.json().catch(() => null)) as {
+    ok?: boolean;
+    artifact?: DuplicateArtifactResult['artifact'];
+    previewUrl?: string | null;
+    error?: string;
+  } | null;
+  if (!res.ok || !body?.ok || !body.artifact) {
+    return { ok: false, error: body?.error || `HTTP ${res.status}` };
+  }
+  return {
+    ok: true,
+    artifact: body.artifact,
+    previewUrl: body.previewUrl ?? null,
+  };
 }
 
 export async function deleteArtifactById(id: string): Promise<ArtifactApiResult<null>> {

@@ -1113,6 +1113,24 @@
   flex-shrink: 0;
 }
 
+.hi0-art-workbench-bar__title-btn {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 6px;
+  margin-left: -6px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  cursor: text;
+  transition: background var(--duration-fast) var(--ease-standard);
+}
+
+.hi0-art-workbench-bar__title-btn:hover {
+  background: var(--hi0-control-hover);
+}
+
 .hi0-art-workbench-bar__title {
   margin: 0;
   font-size: var(--text-small);
@@ -1121,6 +1139,25 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.hi0-art-workbench-bar__title-edit {
+  min-width: 160px;
+  max-width: 320px;
+  flex: 1;
+}
+
+.hi0-art-workbench-bar__title-edit .arc-ui {
+  width: 100%;
+}
+
+.hi0-art-workbench-bar__title-edit input {
+  height: 26px;
+  min-height: 26px;
+  padding: 2px 8px;
+  font-size: var(--text-small);
+  font-weight: 560;
+  border-radius: var(--radius-sm);
 }
 
 .hi0-art-workbench-bar__right {

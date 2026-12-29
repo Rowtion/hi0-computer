@@ -1,7 +1,10 @@
 import {
+  Archive,
+  ArchiveRestore,
   Bot,
   Check,
   Code2,
+  Copy,
   Crosshair,
   Database,
   ExternalLink,
@@ -56,6 +59,9 @@ export interface ArtifactToolbarExtrasProps {
   onToggleDesktopPin?: () => void;
   pinned?: boolean;
   onTogglePin?: () => void;
+  archived?: boolean;
+  onDuplicate?: () => void;
+  onToggleArchive?: () => void;
   onDelete?: () => void;
   compact?: boolean;
   hideAnnotate?: boolean;
@@ -83,6 +89,9 @@ export function ArtifactToolbarExtras({
   onToggleDesktopPin,
   pinned = false,
   onTogglePin,
+  archived = false,
+  onDuplicate,
+  onToggleArchive,
   onDelete,
   compact = false,
   hideAnnotate = false,
@@ -442,7 +451,7 @@ export function ArtifactToolbarExtras({
         </div>
       </DropdownMenu.Group>
 
-      {onDelete || (!onToggleDesktopPin && onTogglePin) ? (
+      {onDelete || onDuplicate || onToggleArchive || (!onToggleDesktopPin && onTogglePin) ? (
         <>
           <DropdownMenu.Separator className="hi0-art-menu-divider" />
           <DropdownMenu.Group className="hi0-art-menu-section">
@@ -460,6 +469,32 @@ export function ArtifactToolbarExtras({
                 )}
                 <span>
                   {pinned ? t('artifact.unpinFromDesktop') : t('artifact.pinToDesktop')}
+                </span>
+              </DropdownMenu.Item>
+            ) : null}
+            {onDuplicate ? (
+              <DropdownMenu.Item
+                className="hi0-art-menu-item"
+                data-action="artifact-duplicate"
+                onSelect={() => onDuplicate()}
+              >
+                <Copy size={14} aria-hidden="true" />
+                <span>{t('artifact.gallery.duplicate')}</span>
+              </DropdownMenu.Item>
+            ) : null}
+            {onToggleArchive ? (
+              <DropdownMenu.Item
+                className="hi0-art-menu-item"
+                data-action={archived ? 'artifact-unarchive' : 'artifact-archive'}
+                onSelect={() => onToggleArchive()}
+              >
+                {archived ? (
+                  <ArchiveRestore size={14} aria-hidden="true" />
+                ) : (
+                  <Archive size={14} aria-hidden="true" />
+                )}
+                <span>
+                  {archived ? t('artifact.gallery.unarchive') : t('artifact.gallery.archive')}
                 </span>
               </DropdownMenu.Item>
             ) : null}
@@ -579,7 +614,7 @@ export function ArtifactToolbarExtras({
               <MoreHorizontal size={15} aria-hidden="true" />
             </ChromeButton>
           </DropdownMenu.Trigger>
-          {typeof document === 'undefined' ? (
+          {typeof document === 'undefined' || !document.body ? (
             overflowMenuContent
           ) : (
             <DropdownMenu.Portal>{overflowMenuContent}</DropdownMenu.Portal>
