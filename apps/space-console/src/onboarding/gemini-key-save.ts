@@ -43,6 +43,27 @@ interface RunDirectWakeWithGeminiActivationOptions {
 }
 
 /**
+ * Resolves the Gemini model for Act 0 wake using `discoveredModels` returned by
+ * `POST /api/gemini/key`, falling back to `fallbackFetchModels` only when the
+ * validation response did not include any discovered models.
+ */
+export async function resolveOnboardingGeminiModel(
+  discoveredModels: readonly string[] | undefined,
+  fallbackFetchModels: () => Promise<DirectWakeModelProbeResult>,
+): Promise<string> {
+  const fromResponse = Array.isArray(discoveredModels)
+    ? discoveredModels
+        .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+        .map((id) => ({ id: id.trim() }))
+    : [];
+  if (fromResponse.length > 0) {
+    return resolveGeminiModelFromDiscovered(fromResponse).model;
+  }
+  const probeRes = await fallbackFetchModels();
+  return resolveGeminiModelFromDiscovered(probeRes.ok ? probeRes.models : []).model;
+}
+
+/**
  * Activates Gemini with the resolved model during Act 0 onboarding via a single
  * `/api/managed/providers/config` request without re-sending `apiKey` (the secret
  * is already persisted once by the preceding `POST /api/gemini/key` validation call).

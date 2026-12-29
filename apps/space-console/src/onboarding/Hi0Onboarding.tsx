@@ -77,10 +77,10 @@ import {
   type RuntimeBootstrapSnapshot,
 } from './bootstrap-start';
 import {
+  resolveOnboardingGeminiModel,
   runDirectWakeWithGeminiActivation,
   saveOnboardingGeminiKey,
 } from './gemini-key-save';
-import { resolveGeminiModelFromDiscovered } from './gemini-model-resolver';
 import { canStartDirectWake, isAct0EngineCheckPending } from './voice-bootstrap-state';
 import { OnboardingByokBrainForm, type SavedBrainSummary } from './OnboardingByokBrainForm';
 import { OnboardingModelSystemStep } from './OnboardingModelSystemStep';
@@ -1433,6 +1433,7 @@ export function Hi0Onboarding({
           maskedKey?: string;
           storageBackend?: string;
           verifiedAt?: number;
+          discoveredModels?: string[];
         };
         if (!keyRes.ok || keyData.ok === false) {
           if (!reconfigureMode) {
@@ -1453,12 +1454,13 @@ export function Hi0Onboarding({
           return;
         }
 
-        const probeRes = await fetchManagedProviderModels({
-          providerId: 'gemini',
-          apiKey: trimmedKey,
-        });
-        const { model: resolvedModel } = resolveGeminiModelFromDiscovered(
-          probeRes.ok ? probeRes.models : [],
+        const resolvedModel = await resolveOnboardingGeminiModel(
+          keyData.discoveredModels,
+          () =>
+            fetchManagedProviderModels({
+              providerId: 'gemini',
+              apiKey: trimmedKey,
+            }),
         );
 
         const saveResult = await saveOnboardingGeminiKey(

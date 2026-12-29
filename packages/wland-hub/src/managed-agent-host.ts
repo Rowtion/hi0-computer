@@ -244,6 +244,9 @@ export interface ManagedProviderConfigPatch {
   clearApiKey?: boolean;
   effortMode?: ManagedEffortMode;
   setActive?: boolean;
+  discoveredModels?: string[];
+  discoveredModelInfos?: ManagedModelInfo[];
+  latencyMs?: number;
 }
 
 export interface ManagedProviderModelsInput {
@@ -2010,6 +2013,17 @@ function createDefaultInMemoryBackend(
         rec.apiKey = '';
       } else if (typeof patch.apiKey === 'string' && patch.apiKey.trim()) {
         rec.apiKey = patch.apiKey.trim();
+      }
+      if (patch.discoveredModels && patch.discoveredModels.length > 0) {
+        rec.models = [...patch.discoveredModels];
+        rec.modelInfos =
+          patch.discoveredModelInfos && patch.discoveredModelInfos.length > 0
+            ? [...patch.discoveredModelInfos]
+            : undefined;
+        if (typeof patch.latencyMs === 'number' && patch.latencyMs > 0) {
+          rec.lastLatencyMs = Math.round(patch.latencyMs);
+        }
+        rec.lastTestedAt = Date.now();
       }
       rec.updatedAt = Date.now();
       if (patch.effortMode !== undefined) {
