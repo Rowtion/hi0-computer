@@ -2,7 +2,7 @@ import { Layers, X } from 'lucide-react';
 import { m, useReducedMotion } from 'motion/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useI18n, useI18nNamespace } from '../i18n';
-import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
+import { dispatchEscape, ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { ChromeButton } from '../ui';
 import {
   ARTIFACT_IFRAME_ALLOW,
@@ -67,29 +67,15 @@ export function ArtifactWorkbenchOverlay({
   );
   const desktopPinned = Boolean(desktopWidget);
 
-  const handleEscapeRequest = useCallback(() => {
-    if (hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.ARTIFACT_WORKBENCH)) {
-      return false;
-    }
-    onClose();
-    return true;
-  }, [onClose]);
+  const handleEscapeFromIframe = useCallback(() => {
+    dispatchEscape();
+  }, []);
 
   const session = useArtifactHostSession({
     artifactId,
     basePreviewUrl: initialPreviewUrl,
     iframeRef,
-    onEscapeFromIframe: () => {
-      if (session.annotateMode) {
-        session.setAnnotateMode(false);
-        return;
-      }
-      if (session.inspectorOpen) {
-        session.setInspectorOpen(false);
-        return;
-      }
-      handleEscapeRequest();
-    },
+    onEscapeFromIframe: handleEscapeFromIframe,
   });
 
   useEscapeLayer(
