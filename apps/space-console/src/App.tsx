@@ -844,6 +844,12 @@ export function App() {
   const [desktopViewMode, setDesktopViewMode] = useState<'artifact' | 'stage'>('artifact');
   const [artifactsLibraryOpen, setArtifactsLibraryOpen] = useState(false);
   const [companionDrawerOpen, setCompanionDrawerOpen] = useState(false);
+  const [companionDrawerMounted, setCompanionDrawerMounted] = useState(false);
+  useEffect(() => {
+    if (companionDrawerOpen) {
+      setCompanionDrawerMounted(true);
+    }
+  }, [companionDrawerOpen]);
   const [imFocusInputSeq, setImFocusInputSeq] = useState(0);
   const [imPrefillDraft, setImPrefillDraft] = useState<{ text: string; seq: number } | null>(null);
   const autoOpenedArtifactVersionKeysRef = useRef<Set<string>>(new Set());
@@ -4678,7 +4684,7 @@ export function App() {
               </ChromeButton>
             ) : null}
 
-            {companionDrawerOpen ? (
+            {companionDrawerOpen || companionDrawerMounted ? (
               <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
                 <RightCompanionDrawer
                   visible={!embedMode && voiceBootstrapPhase === 'inactive'}
@@ -4692,6 +4698,7 @@ export function App() {
                   artifactsBySessionId={imArtifactsBySessionId}
                   sending={managedAgent.sending}
                   lastError={managedAgent.lastError}
+                  onDismissError={() => managedActions.clearError()}
                   onOpenChange={setCompanionDrawerOpen}
                   onOpenLinkedArtifact={(artifactId, meta) => {
                     openArtifactWorkbench(artifactId, meta);
