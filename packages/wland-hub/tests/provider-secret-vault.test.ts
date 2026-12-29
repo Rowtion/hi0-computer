@@ -1086,3 +1086,61 @@ if (action === 'get') {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('Live Voice WebSocket emits gemini_api_key_required and closes with 4400 when no Gemini API key is configured', async () => {
+  const testHttp = createServer();
+  await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+  const livePort = (testHttp.address() as AddressInfo).port;
+
+  const liveCtrl = createManagedLiveWebSocketController({
+    host: {
+      listSessions: () => ({ sessions: [], activeSessionId: null }),
+      getSession: () => null,
+      createSession: () => ({ id: 'live-missing-key-sess' }),
+      resolveLiveVoiceCredentials: () => null,
+      subscribeEvents: () => () => undefined,
+    } as never,
+    getServerPort: () => livePort,
+    authenticateRequest: () => ({ kind: 'session', canControl: true }),
+  });
+
+  testHttp.on('upgrade', (req, socket, head) => {
+    const u = new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`);
+    liveCtrl.handleUpgrade(req, socket, head, u);
+  });
+
+  let clientWs: WebSocket | null = null;
+  try {
+    clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+
+    const frames: Array<{ type?: string; code?: string; error?: string }> = [];
+    const closeInfo = await new Promise<{ code: number; reason: string }>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for 4400 close')), 4_000);
+      clientWs!.on('message', (raw) => {
+        frames.push(JSON.parse(String(raw)) as { type?: string; code?: string; error?: string });
+      });
+      clientWs!.once('close', (code, reasonBuf) => {
+        clearTimeout(timer);
+        resolve({ code, reason: reasonBuf.toString('utf8') });
+      });
+      clientWs!.once('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+
+    assert.equal(closeInfo.code, 4400);
+    const errFrame = frames.find((f) => f.type === 'live.error');
+    assert.ok(errFrame, `expected live.error frame, got ${JSON.stringify(frames)}`);
+    assert.equal(errFrame.code, 'gemini_api_key_required');
+  } finally {
+    if (clientWs && clientWs.readyState === WebSocket.OPEN) {
+      clientWs.close();
+    }
+    await liveCtrl.close();
+    await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+  }
+});
+

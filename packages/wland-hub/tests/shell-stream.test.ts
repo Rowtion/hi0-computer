@@ -502,3 +502,191 @@ test('appendRing aligns truncation to UTF-16 surrogate pairs and ANSI escape seq
   // Plain text without ESC is not erroneously stripped
   assert.equal(appendRing('abc', '31mhello', 8), '31mhello');
 });
+
+test('ShellRunRegistry.appendChunk and finishRun redact raw input by default and skip redaction when preRedacted is true', () => {
+  const events: ShellStreamEvent[] = [];
+  const registry = new ShellRunRegistry({
+    flushIntervalMs: 60_000,
+    onEvent: (ev) => events.push(ev),
+  });
+  const rawSecret = 'token=ghp_1234567890abcdefghij1234567890abcd\n';
+
+  try {
+    // 1. appendChunk: omitted options and { preRedacted: false } must redact; { preRedacted: true } skips redaction
+    registry.startRun(
+      {
+        runId: 'run-default',
+        actionId: 'act-default',
+        client: 'test-agent',
+        command: 'echo test',
+        cwd: '/workspace',
+        background: false,
+      },
+      null,
+    );
+    const outOmitted = registry.appendChunk('run-default', 'stdout', rawSecret);
+    assert.doesNotMatch(outOmitted, /ghp_1234567890/);
+    assert.match(outOmitted, /\[redacted\]/);
+
+    const outFalse = registry.appendChunk('run-default', 'stdout', rawSecret, { preRedacted: false });
+    assert.doesNotMatch(outFalse, /ghp_1234567890/);
+    assert.match(outFalse, /\[redacted\]/);
+
+    // Passing a raw secret with preRedacted: true proves redactSecretText was skipped
+    const outPreRedacted = registry.appendChunk('run-default', 'stdout', rawSecret, {
+      preRedacted: true,
+    });
+    assert.equal(outPreRedacted, rawSecret);
+    registry.finishRun('run-default', { status: 'completed', exitCode: 0 });
+
+    // 2. finishRun outputFallback: omitted and preRedacted: false redact; preRedacted: true skips redaction
+    registry.startRun(
+      {
+        runId: 'run-fb-default',
+        actionId: 'act-fb-default',
+        client: 'test-agent',
+        command: 'echo fb1',
+        cwd: '/workspace',
+        background: false,
+      },
+      null,
+    );
+    const fbDefault = registry.finishRun('run-fb-default', {
+      status: 'completed',
+      exitCode: 0,
+      outputFallback: rawSecret,
+    });
+    assert.ok(fbDefault);
+    assert.doesNotMatch(fbDefault.output, /ghp_1234567890/);
+    assert.match(fbDefault.output, /\[redacted\]/);
+
+    registry.startRun(
+      {
+        runId: 'run-fb-false',
+        actionId: 'act-fb-false',
+        client: 'test-agent',
+        command: 'echo fb2',
+        cwd: '/workspace',
+        background: false,
+      },
+      null,
+    );
+    const fbFalse = registry.finishRun('run-fb-false', {
+      status: 'completed',
+      exitCode: 0,
+      outputFallback: rawSecret,
+      preRedacted: false,
+    });
+    assert.ok(fbFalse);
+    assert.doesNotMatch(fbFalse.output, /ghp_1234567890/);
+    assert.match(fbFalse.output, /\[redacted\]/);
+
+    registry.startRun(
+      {
+        runId: 'run-fb-preredacted',
+        actionId: 'act-fb-preredacted',
+        client: 'test-agent',
+        command: 'echo fb3',
+        cwd: '/workspace',
+        background: false,
+      },
+      null,
+    );
+    const fbPreRedacted = registry.finishRun('run-fb-preredacted', {
+      status: 'completed',
+      exitCode: 0,
+      outputFallback: rawSecret,
+      preRedacted: true,
+    });
+    assert.ok(fbPreRedacted);
+    assert.equal(fbPreRedacted.output, rawSecret);
+  } finally {
+    registry.dispose();
+  }
+});
+
+test('foreground shell_exec appendOutput redacts cross-chunk secrets once and flushes trailing buffered text on completion', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'hi0-shell-crosschunk-'));
+  const hub = await createHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    workspaceDir: workDir,
+    usersStorePath: join(workDir, 'users.json'),
+    hostHomeDir: join(workDir, 'home'),
+    autoYieldOnAgentTask: false,
+    vm: {
+      async status() {
+        return { running: true, state: 'running', apps: [] };
+      },
+      async execShell(
+        _command: string,
+        opts?: { onChunk?: (stream: 'stdout' | 'stderr', chunk: string) => void },
+      ) {
+        // Split a GitHub PAT across two stdout chunks, then end with a held-back potential prefix ("sk-proj-end")
+        opts?.onChunk?.('stdout', 'prefix ghp_1234567890abc');
+        opts?.onChunk?.('stdout', 'defghij1234567890abcd done sk-proj-short');
+        return {
+          exitCode: 0,
+          stdout: 'prefix ghp_1234567890abcdefghij1234567890abcd done sk-proj-short',
+          stderr: '',
+          timedOut: false,
+        };
+      },
+    } as never,
+  });
+
+  const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+  const wsEvents: Array<Record<string, unknown>> = [];
+  let ws: WebSocket | null = null;
+  try {
+    ws = new WebSocket(
+      `${hub.url.replace('http', 'ws')}/ws/activity?sessionToken=${encodeURIComponent(hub.sessionToken)}`,
+    );
+    await new Promise<void>((resolve, reject) => {
+      ws!.once('open', () => resolve());
+      ws!.once('error', reject);
+    });
+    ws.on('message', (data) => {
+      wsEvents.push(JSON.parse(String(data)) as Record<string, unknown>);
+    });
+
+    const userRes = await fetch(`${hub.url}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ id: 'chunk-agent', displayName: 'Chunk Agent' }),
+    });
+    const userJson = (await userRes.json()) as { token?: string };
+    assert.ok(userJson.token);
+
+    const res = await hub.runMcpTool(
+      'shell_exec',
+      { command: 'echo split-secret' },
+      { client: 'chunk-agent', userId: 'chunk-agent', token: userJson.token },
+    );
+    assert.equal(res.ok, true);
+    await new Promise((r) => setTimeout(r, 120));
+
+    const shellChunks = wsEvents
+      .filter((ev) => ev.type === 'shell.chunk')
+      .map((ev) => String(ev.chunk ?? ''))
+      .join('');
+    const activityChunks = wsEvents
+      .filter((ev) => ev.type === 'activity.chunk')
+      .map((ev) => String(ev.chunk ?? ''))
+      .join('');
+    const shellDone = wsEvents.find((ev) => ev.type === 'shell.done') as
+      | { run?: { output?: string } }
+      | undefined;
+
+    for (const text of [shellChunks, activityChunks, String(shellDone?.run?.output ?? '')]) {
+      assert.doesNotMatch(text, /ghp_1234567890/);
+      assert.doesNotMatch(text, /defghij1234567890abcd/);
+      assert.match(text, /prefix \[redacted\] done sk-proj-short/);
+    }
+  } finally {
+    ws?.close();
+    await hub.close();
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+

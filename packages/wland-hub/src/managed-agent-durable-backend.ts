@@ -749,7 +749,7 @@ export function createDurableManagedAgentBackend(
     const sess = store.getSession(sessionId);
     const blueprint = sess ? store.getAgent(sess.agentId) : store.getAgent();
     const linked = factoryCtx.getLinkedProjectPaths?.() ?? [];
-    const fxCtx = overrideFxContext ?? store.getFxSessionContext(sessionId);
+    const fxCtx = overrideFxContext ?? store.getFxSessionMetadata(sessionId);
     const epochKey = fxCtx?.fxSessionId ?? sessionId;
     let cached = pinnedUserContextBySession.get(sessionId);
     if (!cached || cached.fxSessionId !== epochKey) {
@@ -904,13 +904,40 @@ export function createDurableManagedAgentBackend(
     resolveProviderConfig: resolveSessionProviderConfig,
     oauthCoordinator,
     onOAuthCredentialsRefreshed: persistRefreshedOAuth,
-    resolveFxSessionId: (sessionId) => store.getFxSessionContext(sessionId)?.fxSessionId ?? sessionId,
+    resolveFxSessionId: (sessionId) => store.getFxSessionMetadata(sessionId)?.fxSessionId ?? sessionId,
     saveFxSessionId: (sessionId, fxSessionId) => {
       store.setFxSessionId(sessionId, fxSessionId);
     },
     maybePrepareCleanEpoch: async (sessionId, reason, ctx) => {
       const fxCtx = store.getFxSessionContext(sessionId);
       if (!fxCtx) return null;
+
+      const priorStats = store.getPriorEpochMessageStats(
+        sessionId,
+        fxCtx.compactedThroughSeq,
+        ctx.currentMessageId,
+      );
+      if (!priorStats.hasPriorMessages) {
+        return { rotated: false };
+      }
+
+      if (reason === 'proactive') {
+        const priorUserTurns = Math.max(
+          0,
+          fxCtx.epochTurnCount - (priorStats.excludedIsUserMessage ? 1 : 0),
+        );
+        const lastPriorCreatedAt = priorStats.lastPriorCreatedAt ?? 0;
+        const idleMs = Math.max(0, Date.now() - lastPriorCreatedAt);
+        const decision = shouldProactivelyRotateEpoch({
+          epochTurnCount: priorUserTurns,
+          lastTurnPromptTokens: fxCtx.lastTurnPromptTokens,
+          epochImageStepCount: fxCtx.epochImageStepCount,
+          idleMs,
+        });
+        if (!decision.rotate) {
+          return { rotated: false };
+        }
+      }
 
       const rawEpochMessages = store.listMessagesWithSeqAfter(
         sessionId,
@@ -924,24 +951,12 @@ export function createDurableManagedAgentBackend(
         return { rotated: false };
       }
 
-      if (reason === 'proactive') {
-        const priorUserTurns = priorMessages.filter((entry) => entry.message.role === 'user').length;
-        const lastPriorCreatedAt = priorMessages[priorMessages.length - 1]!.message.createdAt;
-        const idleMs = Math.max(0, Date.now() - lastPriorCreatedAt);
-        const decision = shouldProactivelyRotateEpoch({
-          epochTurnCount: priorUserTurns,
-          lastTurnPromptTokens: fxCtx.lastTurnPromptTokens,
-          epochImageStepCount: fxCtx.epochImageStepCount,
-          idleMs,
-        });
-        if (!decision.rotate) {
-          return { rotated: false };
-        }
-      }
-
       const compactionMode =
         reason === 'content_blocked' ? 'sanitized_content_blocked' : 'standard';
       const latestPriorSeq = priorMessages[priorMessages.length - 1]!.seq;
+      if (compactionMode !== 'standard') {
+        preCompactor.invalidate(sessionId);
+      }
       let summaryResult =
         compactionMode === 'standard'
           ? (await preCompactor.takeReady(sessionId, latestPriorSeq)).result
@@ -965,6 +980,7 @@ export function createDurableManagedAgentBackend(
         compactionSummary: summaryResult.summary,
         compactedThroughSeq: summaryResult.compactedThroughSeq,
       });
+      preCompactor.invalidate(sessionId);
       const effectiveSummary = rotatedCtx?.compactionSummary ?? summaryResult.summary;
       const refreshedInstructions = composeSessionInstructions(sessionId, {
         fxSessionId: nextFxSessionId,
@@ -1286,7 +1302,7 @@ export function createDurableManagedAgentBackend(
           ? targetProvider
           : undefined);
 
-      return store.updateProviderConfig({
+      const updated = store.updateProviderConfig({
         provider: targetProvider,
         ...(nextActive !== undefined ? { activeProvider: nextActive } : {}),
         ...(patch.label !== undefined ? { label: patch.label } : {}),
@@ -1299,6 +1315,18 @@ export function createDurableManagedAgentBackend(
         ...(patch.clearApiKey === true ? { clearApiKey: true } : {}),
         ...(patch.effortMode !== undefined ? { effortMode: patch.effortMode } : {}),
       });
+      if (patch.discoveredModels && patch.discoveredModels.length > 0) {
+        return store.recordProviderProbe(targetProvider, {
+          models: patch.discoveredModels,
+          ...(patch.discoveredModelInfos && patch.discoveredModelInfos.length > 0
+            ? { modelInfos: patch.discoveredModelInfos }
+            : {}),
+          ...(typeof patch.latencyMs === 'number' && patch.latencyMs > 0
+            ? { latencyMs: patch.latencyMs }
+            : {}),
+        });
+      }
+      return updated;
     },
 
     async upsertCustomProfile(input) {
@@ -1386,6 +1414,7 @@ export function createDurableManagedAgentBackend(
       if (!store.getSession(sessionId)) {
         existingSessionIds.delete(sessionId);
         pinnedUserContextBySession.delete(sessionId);
+        preCompactor.invalidate(sessionId);
         const released = turnState.releaseSession(sessionId);
         if (released.wasActive) {
           factoryCtx.onTurnFinished({
@@ -1397,10 +1426,12 @@ export function createDurableManagedAgentBackend(
       }
       existingSessionIds.delete(sessionId);
       pinnedUserContextBySession.delete(sessionId);
+      preCompactor.invalidate(sessionId);
       await fxDriver.cancelSession(sessionId);
       const released = turnState.releaseSession(sessionId);
       const deleted = store.deleteSession(sessionId);
       existingSessionIds.delete(sessionId);
+      preCompactor.invalidate(sessionId);
       if (released.wasActive) {
         factoryCtx.onTurnFinished({
           sessionId,

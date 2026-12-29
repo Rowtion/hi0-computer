@@ -252,10 +252,7 @@ function escapeHtmlAttr(raw: string): string {
     .replace(/>/g, '&gt;');
 }
 
-function guessContentType(path: string, explicit?: string): string {
-  if (explicit && explicit.trim() && !explicit.includes('\r') && !explicit.includes('\n')) {
-    return explicit.trim();
-  }
+function guessContentType(path: string): string {
   const dot = path.lastIndexOf('.');
   if (dot >= 0) {
     const ext = path.slice(dot).toLowerCase();
@@ -407,6 +404,15 @@ export function estimateMarkdownTokens(markdown: string): number {
   return Math.max(1, Math.ceil(cjkChars * 1.15 + otherChars / 4));
 }
 
+function isPathFallbackHost(hostname: string, cleanRoot: string): boolean {
+  return (
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1' ||
+    hostname.endsWith('.workers.dev') ||
+    !cleanRoot
+  );
+}
+
 function buildPublicUrls(
   reqUrl: URL,
   rootDomain: string,
@@ -414,11 +420,7 @@ function buildPublicUrls(
 ): { url: string; referenceUrl: string; thumbUrl: string } {
   const cleanRoot = rootDomain.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/+$/, '');
   const reqHost = reqUrl.hostname.toLowerCase();
-  const isLocalDev =
-    reqHost === 'localhost' ||
-    reqHost === '127.0.0.1' ||
-    reqHost.endsWith('.workers.dev') ||
-    !cleanRoot;
+  const isLocalDev = isPathFallbackHost(reqHost, cleanRoot);
 
   if (isLocalDev) {
     const base = `${reqUrl.origin}/s/${encodeURIComponent(slug)}`;
@@ -436,10 +438,14 @@ function buildPublicUrls(
   };
 }
 
+type IncomingSlugRoute =
+  | { kind: 'serve'; slug: string; assetPath: string; isSubdomain: boolean }
+  | { kind: 'redirect'; location: string };
+
 function resolveIncomingSlugRoute(
   reqUrl: URL,
   rootDomain: string,
-): { slug: string; assetPath: string; isSubdomain: boolean } | null {
+): IncomingSlugRoute | null {
   const cleanRoot = rootDomain.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/+$/, '');
   const host = reqUrl.hostname.toLowerCase();
 
@@ -448,6 +454,7 @@ function resolveIncomingSlugRoute(
     const sub = host.slice(0, host.length - cleanRoot.length - 1);
     if (sub && !sub.includes('.') && sub !== 'www' && sub !== 'api') {
       return {
+        kind: 'serve',
         slug: sub,
         assetPath: reqUrl.pathname.replace(/^\/+/, ''),
         isSubdomain: true,
@@ -456,13 +463,23 @@ function resolveIncomingSlugRoute(
   }
 
   // 2. Path fallback routing for local `cf dev` or `workers.dev`: `/s/<slug>/<assetPath>`
+  //    On configured custom domains (e.g. apex `hi0.app`), redirect valid slugs to their isolated subdomain.
   if (reqUrl.pathname.startsWith('/s/')) {
     const rest = reqUrl.pathname.slice('/s/'.length);
     const slashIdx = rest.indexOf('/');
     const slug = (slashIdx >= 0 ? rest.slice(0, slashIdx) : rest).trim().toLowerCase();
     const assetPath = slashIdx >= 0 ? rest.slice(slashIdx + 1).replace(/^\/+/, '') : '';
     if (slug) {
-      return { slug, assetPath, isSubdomain: false };
+      if (isPathFallbackHost(host, cleanRoot)) {
+        return { kind: 'serve', slug, assetPath, isSubdomain: false };
+      }
+      const checked = validateShareSlug(slug);
+      if (checked.ok && cleanRoot) {
+        return {
+          kind: 'redirect',
+          location: `https://${checked.slug}.${cleanRoot}/${assetPath}${reqUrl.search}`,
+        };
+      }
     }
   }
 
@@ -548,8 +565,34 @@ async function purgeR2Prefix(bucket: R2BucketLike, prefix: string): Promise<void
   } while (cursor);
 }
 
-function publicArtifactSecurityHeaders(): Record<string, string> {
+interface PublicSecurityHeaderOptions {
+  isSubdomain?: boolean;
+  isHtml?: boolean;
+}
+
+function publicArtifactSecurityHeaders(
+  opts: PublicSecurityHeaderOptions = {},
+): Record<string, string> {
+  const { isSubdomain = false, isHtml = false } = opts;
+  const csp = isHtml
+    ? [
+        "default-src 'self' blob: data:",
+        "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob: data:",
+        "style-src 'self' 'unsafe-inline' blob: data:",
+        "img-src 'self' blob: data: https:",
+        "font-src 'self' blob: data:",
+        "media-src 'self' blob: data:",
+        "connect-src 'self' blob: data:",
+        "worker-src 'self' blob:",
+        "object-src 'none'",
+        "base-uri 'none'",
+        "frame-ancestors 'none'",
+        ...(isSubdomain ? [] : ['sandbox allow-scripts']),
+      ].join('; ')
+    : "default-src 'none'; sandbox";
+
   return {
+    'content-security-policy': csp,
     'x-robots-tag': 'noindex, nofollow',
     'x-content-type-options': 'nosniff',
     'referrer-policy': 'no-referrer',
@@ -792,7 +835,7 @@ export function createShareWorkerHandler() {
           decodedFiles.push({
             path: normPath,
             bytes,
-            contentType: guessContentType(normPath, f.contentType),
+            contentType: guessContentType(normPath),
           });
         }
 
@@ -1105,6 +1148,16 @@ export function createShareWorkerHandler() {
         return new Response('Method Not Allowed', { status: 405 });
       }
 
+      if (resolved.kind === 'redirect') {
+        return new Response(null, {
+          status: 302,
+          headers: {
+            ...publicArtifactSecurityHeaders({ isSubdomain: false, isHtml: false }),
+            location: resolved.location,
+          },
+        });
+      }
+
       // Edge cache check before hitting D1 or R2 (saves 1 D1 read + 1 R2 read per static asset hit)
       const edgeCache =
         typeof caches !== 'undefined' && caches && 'default' in caches
@@ -1146,12 +1199,15 @@ export function createShareWorkerHandler() {
         .first<SharedArtifactRow>();
 
       if (!row) {
-        return new Response('Artifact not found', { status: 404, headers: publicArtifactSecurityHeaders() });
+        return new Response('Artifact not found', {
+          status: 404,
+          headers: publicArtifactSecurityHeaders({ isSubdomain: resolved.isSubdomain, isHtml: false }),
+        });
       }
       if (row.abuse_state !== 'active') {
         return new Response('This shared artifact is no longer available.', {
           status: 410,
-          headers: publicArtifactSecurityHeaders(),
+          headers: publicArtifactSecurityHeaders({ isSubdomain: resolved.isSubdomain, isHtml: false }),
         });
       }
 
@@ -1176,7 +1232,7 @@ export function createShareWorkerHandler() {
           new Response(method === 'HEAD' ? null : md, {
             status: 200,
             headers: {
-              ...publicArtifactSecurityHeaders(),
+              ...publicArtifactSecurityHeaders({ isSubdomain: resolved.isSubdomain, isHtml: false }),
               'content-type': 'text/markdown; charset=utf-8',
               'x-markdown-tokens': String(tokens),
               'content-signal': ARTIFACT_CONTENT_SIGNAL,
@@ -1191,13 +1247,16 @@ export function createShareWorkerHandler() {
       if (assetPath === '_hi0_thumb.jpg') {
         const thumbObj = await env.ARTIFACTS_BUCKET.get(`${versionPrefix}_hi0_thumb.jpg`);
         if (!thumbObj) {
-          return new Response('Not Found', { status: 404 });
+          return new Response('Not Found', {
+            status: 404,
+            headers: publicArtifactSecurityHeaders({ isSubdomain: resolved.isSubdomain, isHtml: false }),
+          });
         }
         return cacheAndReturn(
           new Response(method === 'HEAD' ? null : thumbObj.body, {
             status: 200,
             headers: {
-              ...publicArtifactSecurityHeaders(),
+              ...publicArtifactSecurityHeaders({ isSubdomain: resolved.isSubdomain, isHtml: false }),
               'content-type': 'image/jpeg',
               'cache-control': 'public, max-age=86400',
             },
@@ -1232,12 +1291,18 @@ export function createShareWorkerHandler() {
       // 5d. Main HTML entrypoint or static asset
       const targetRel = assetPath === '' ? 'index.html' : normalizeRelativeAssetPath(assetPath);
       if (!targetRel) {
-        return new Response('Invalid path', { status: 400 });
+        return new Response('Invalid path', {
+          status: 400,
+          headers: publicArtifactSecurityHeaders({ isSubdomain: resolved.isSubdomain, isHtml: false }),
+        });
       }
 
       const obj = await env.ARTIFACTS_BUCKET.get(`${versionPrefix}${targetRel}`);
       if (!obj) {
-        return new Response('Not Found', { status: 404, headers: publicArtifactSecurityHeaders() });
+        return new Response('Not Found', {
+          status: 404,
+          headers: publicArtifactSecurityHeaders({ isSubdomain: resolved.isSubdomain, isHtml: false }),
+        });
       }
 
       if (targetRel === 'index.html') {
@@ -1259,7 +1324,7 @@ export function createShareWorkerHandler() {
           new Response(method === 'HEAD' ? null : enhancedHtml, {
             status: 200,
             headers: {
-              ...publicArtifactSecurityHeaders(),
+              ...publicArtifactSecurityHeaders({ isSubdomain: resolved.isSubdomain, isHtml: true }),
               'content-type': 'text/html; charset=utf-8',
               vary: 'Accept',
               'cache-control': 'public, max-age=60, stale-while-revalidate=300',
@@ -1268,12 +1333,14 @@ export function createShareWorkerHandler() {
         );
       }
 
+      const contentType = guessContentType(targetRel);
+      const isHtmlAsset = contentType.startsWith('text/html');
       return cacheAndReturn(
         new Response(method === 'HEAD' ? null : obj.body, {
           status: 200,
           headers: {
-            ...publicArtifactSecurityHeaders(),
-            'content-type': obj.httpMetadata?.contentType || guessContentType(targetRel),
+            ...publicArtifactSecurityHeaders({ isSubdomain: resolved.isSubdomain, isHtml: isHtmlAsset }),
+            'content-type': contentType,
             'cache-control': 'public, max-age=31536000, immutable',
           },
         }),

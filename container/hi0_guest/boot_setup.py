@@ -18,9 +18,12 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import threading
+import time
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from typing import Any
 
 GUI_UID = 1000
@@ -33,6 +36,19 @@ _OPT_APP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _MOUNT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _MOUNTINFO_OCTAL_RE = re.compile(r"\\([0-7]{3})")
 _WSL_MOUNT_MAX_WORKERS = 4
+
+# Per-category timeout budgets sized to keep worst-case guest boot setup well
+# inside the 20s entrypoint outer timeout and the 30s Hub readiness deadline.
+_TIMEOUT_EXIT_CODE = 124
+_UMOUNT_TIMEOUT_SEC = 3.0
+_MOUNT_DRVFS_TIMEOUT_SEC = 6.0
+_SHM_REMOUNT_TIMEOUT_SEC = 3.0
+_WSL_MOUNT_POOL_TIMEOUT_SEC = 10.0
+_USER_GROUP_TIMEOUT_SEC = 5.0
+_PROBE_TIMEOUT_SEC = 3.0
+_SETFACL_TIMEOUT_SEC = 5.0
+_LDCONFIG_TIMEOUT_SEC = 10.0
+_LDCONFIG_JOIN_TIMEOUT_SEC = 5.0
 
 _ROOT_SYS_DIRS = (
     "/opt/hi0-apps",
@@ -223,6 +239,45 @@ _STATE_SEED_LINKS = (
     ("/var/lib/hi0-state/config/foot", "/home/guiuser/.config/foot"),
     ("/var/lib/hi0-state/local-share", "/home/guiuser/.local/share/hi0-desktop"),
 )
+
+
+def _format_cmd_for_log(cmd: list[str]) -> str:
+    """Format a subprocess argv as a single bounded line without leaking env/secrets."""
+    rendered = " ".join(" ".join(str(arg).split()) for arg in cmd)
+    if len(rendered) > 240:
+        return f"{rendered[:237]}..."
+    return rendered
+
+
+def _run_bounded(
+    cmd: list[str],
+    *,
+    timeout: float,
+    stdout: int | None = None,
+    stderr: int | None = None,
+    context: str = "",
+) -> tuple[int, bool]:
+    """Run ``cmd`` with an explicit timeout, logging diagnostics to stderr on timeout.
+
+    Returns ``(returncode, timed_out)``.
+    """
+    try:
+        res = subprocess.run(
+            cmd,
+            stdout=stdout,
+            stderr=stderr,
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        ctx_suffix = f" ({context})" if context else ""
+        sys.stderr.write(
+            f"[hi0-boot] subprocess timed out after {timeout:g}s{ctx_suffix}: "
+            f"{_format_cmd_for_log(cmd)}\n"
+        )
+        sys.stderr.flush()
+        return _TIMEOUT_EXIT_CODE, True
+    return res.returncode, False
 
 
 def _strip_trailing_slashes(path: str) -> str:
@@ -726,20 +781,25 @@ def _mount_drvfs_target(
     *,
     read_only: bool,
     mounted_targets: set[str] | None,
+    mount_timeout: float = _MOUNT_DRVFS_TIMEOUT_SEC,
+    umount_timeout: float = _UMOUNT_TIMEOUT_SEC,
 ) -> int:
     """Unmount active target if needed and mount a Windows directory via drvfs."""
     if not path_has_no_symlinks(target):
         return 1
     norm_target = _strip_trailing_slashes(target)
     if mounted_targets is None or norm_target in mounted_targets:
-        subprocess.run(
+        _, umount_timed_out = _run_bounded(
             ["umount", target],
+            timeout=umount_timeout,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            check=False,
+            context=f"target={target}",
         )
+        if umount_timed_out:
+            return _TIMEOUT_EXIT_CODE
     suffix = ",ro" if read_only else ""
-    res = subprocess.run(
+    rc, timed_out = _run_bounded(
         [
             "mount",
             "-t",
@@ -749,10 +809,13 @@ def _mount_drvfs_target(
             "-o",
             f"metadata,uid=1000,gid=1000,umask=022{suffix}",
         ],
-        check=False,
+        timeout=mount_timeout,
+        context=f"target={target}",
     )
-    if res.returncode != 0:
-        fallback = subprocess.run(
+    if timed_out:
+        return _TIMEOUT_EXIT_CODE
+    if rc != 0:
+        fallback_rc, _ = _run_bounded(
             [
                 "mount",
                 "-t",
@@ -762,9 +825,10 @@ def _mount_drvfs_target(
                 "-o",
                 f"uid=1000,gid=1000,umask=022{suffix}",
             ],
-            check=False,
+            timeout=mount_timeout,
+            context=f"target={target}",
         )
-        return fallback.returncode
+        return fallback_rc
     return 0
 
 
@@ -774,6 +838,7 @@ def setup_wsl_mounts(
     workspace_dir: str = "/workspace",
     projects_dir: str = "/projects",
     max_workers: int = _WSL_MOUNT_MAX_WORKERS,
+    mount_timeout: float = _WSL_MOUNT_POOL_TIMEOUT_SEC,
 ) -> None:
     """Mount explicitly authorized Windows host directories via drvfs in WSL2 mode."""
     if os.environ.get("HI0_WSL_MODE") != "1":
@@ -781,11 +846,12 @@ def setup_wsl_mounts(
 
     shm_size = (os.environ.get("HI0_SHM_SIZE") or "").strip()
     if shm_size and os.path.isdir("/dev/shm"):
-        subprocess.run(
+        _run_bounded(
             ["mount", "-o", f"remount,size={shm_size}", "/dev/shm"],
+            timeout=_SHM_REMOUNT_TIMEOUT_SEC,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            check=False,
+            context="target=/dev/shm",
         )
 
     # Each entry is (win_path, target, read_only, fatal).
@@ -843,6 +909,8 @@ def setup_wsl_mounts(
         return
 
     mounted_targets = _read_mounted_targets(mountinfo_path)
+    per_mount_timeout = min(_MOUNT_DRVFS_TIMEOUT_SEC, mount_timeout)
+    per_umount_timeout = min(_UMOUNT_TIMEOUT_SEC, mount_timeout)
 
     if len(mount_specs) == 1:
         win_path, target, read_only, fatal = mount_specs[0]
@@ -851,16 +919,27 @@ def setup_wsl_mounts(
             target,
             read_only=read_only,
             mounted_targets=mounted_targets,
+            mount_timeout=per_mount_timeout,
+            umount_timeout=per_umount_timeout,
         )
         if fatal and rc != 0:
             raise SystemExit(rc)
+        if not fatal and rc == _TIMEOUT_EXIT_CODE:
+            sys.stderr.write(
+                f"[hi0-boot] skipping timed-out non-fatal mount {target}\n"
+            )
+            sys.stderr.flush()
         return
 
     worker_count = max(1, min(max_workers, len(mount_specs)))
     fatal_rc: int | None = None
-    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+    timed_out_any = False
+    deadline = time.monotonic() + mount_timeout
+    executor = ThreadPoolExecutor(max_workers=worker_count)
+    try:
         futures = [
             (
+                target,
                 fatal,
                 executor.submit(
                     _mount_drvfs_target,
@@ -868,14 +947,40 @@ def setup_wsl_mounts(
                     target,
                     read_only=read_only,
                     mounted_targets=mounted_targets,
+                    mount_timeout=per_mount_timeout,
+                    umount_timeout=per_umount_timeout,
                 ),
             )
             for win_path, target, read_only, fatal in mount_specs
         ]
-        for fatal, fut in futures:
-            rc = fut.result()
+        for target, fatal, fut in futures:
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                rc = fut.result(timeout=remaining)
+            except FutureTimeoutError:
+                timed_out_any = True
+                action = "fatal" if fatal else "non-fatal, skipping"
+                sys.stderr.write(
+                    f"[hi0-boot] mount timed out after {mount_timeout:g}s for "
+                    f"{target} ({action})\n"
+                )
+                sys.stderr.flush()
+                if fatal and fatal_rc is None:
+                    fatal_rc = _TIMEOUT_EXIT_CODE
+                    break
+                continue
+            if rc == _TIMEOUT_EXIT_CODE:
+                timed_out_any = True
             if fatal and rc != 0 and fatal_rc is None:
                 fatal_rc = rc
+                break
+            if not fatal and rc == _TIMEOUT_EXIT_CODE:
+                sys.stderr.write(
+                    f"[hi0-boot] skipping timed-out non-fatal mount {target}\n"
+                )
+                sys.stderr.flush()
+    finally:
+        executor.shutdown(wait=not timed_out_any, cancel_futures=True)
     if fatal_rc is not None:
         raise SystemExit(fatal_rc)
 
@@ -1091,24 +1196,24 @@ def ensure_host_groups(
             grp_name = grp.getgrgid(gid).gr_name
         except KeyError:
             grp_name = f"hi0host_{gid}"
-            subprocess.run(
+            _run_bounded(
                 ["groupadd", "--gid", str(gid), grp_name],
+                timeout=_USER_GROUP_TIMEOUT_SEC,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                check=False,
             )
             try:
                 grp_name = grp.getgrgid(gid).gr_name
             except KeyError:
                 grp_name = ""
         if grp_name:
-            res = subprocess.run(
+            rc, _ = _run_bounded(
                 ["usermod", "-aG", grp_name, username],
+                timeout=_USER_GROUP_TIMEOUT_SEC,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                check=False,
             )
-            if res.returncode == 0:
+            if rc == 0:
                 current_gids.add(gid)
                 added.append(gid)
     return added
@@ -1126,10 +1231,13 @@ def _run_as_guiuser(cmd: list[str]) -> int:
         ]
     else:
         full = ["runuser", "-u", "guiuser", "--", *cmd]
-    res = subprocess.run(
-        full, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False
+    rc, _ = _run_bounded(
+        full,
+        timeout=_PROBE_TIMEOUT_SEC,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
-    return res.returncode
+    return rc
 
 
 def _can_rw_dir(path: str) -> bool:
@@ -1228,11 +1336,12 @@ def align_workspace_groups_and_permissions() -> None:
             except OSError:
                 pass
         if not _can_rw_dir(ws_dir) and has_setfacl:
-            subprocess.run(
+            _run_bounded(
                 ["setfacl", "-m", "u:guiuser:rwx", ws_dir],
+                timeout=_SETFACL_TIMEOUT_SEC,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                check=False,
+                context=f"target={ws_dir}",
             )
         if not _can_rw_dir(ws_dir):
             try:
@@ -1320,13 +1429,13 @@ def ensure_wsl_ldconfig(
             needs_run = True
 
     if needs_run:
-        subprocess.run(
+        _, timed_out = _run_bounded(
             ldconfig_cmd or ["ldconfig"],
+            timeout=_LDCONFIG_TIMEOUT_SEC,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            check=False,
         )
-        return True
+        return not timed_out
     return False
 
 
@@ -1455,13 +1564,13 @@ def _ensure_hi0launcher_user() -> None:
         return
     except KeyError:
         pass
-    subprocess.run(
+    _run_bounded(
         ["groupadd", "--gid", str(LAUNCHER_GID), "hi0launcher"],
+        timeout=_USER_GROUP_TIMEOUT_SEC,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        check=False,
     )
-    subprocess.run(
+    _run_bounded(
         [
             "useradd",
             "--uid",
@@ -1473,9 +1582,9 @@ def _ensure_hi0launcher_user() -> None:
             "/usr/sbin/nologin",
             "hi0launcher",
         ],
+        timeout=_USER_GROUP_TIMEOUT_SEC,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        check=False,
     )
 
 
@@ -1542,10 +1651,11 @@ def stage_launcher_token(
     return True
 
 
-def main() -> None:
+def main(*, ldconfig_join_timeout: float = _LDCONFIG_JOIN_TIMEOUT_SEC) -> None:
     ldconfig_thread = threading.Thread(
         target=ensure_wsl_ldconfig,
         name="hi0-wsl-ldconfig",
+        daemon=True,
     )
     ldconfig_thread.start()
     try:
@@ -1558,7 +1668,13 @@ def main() -> None:
             pass
         stage_launcher_token()
     finally:
-        ldconfig_thread.join()
+        ldconfig_thread.join(timeout=ldconfig_join_timeout)
+        if ldconfig_thread.is_alive():
+            sys.stderr.write(
+                f"[hi0-boot] ldconfig thread still running after "
+                f"{ldconfig_join_timeout:g}s; continuing boot\n"
+            )
+            sys.stderr.flush()
 
 
 if __name__ == "__main__":
