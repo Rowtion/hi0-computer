@@ -3173,6 +3173,23 @@ export function createMcpRuntime(options: {
 
         // Default T1: Chromium / WebApp / Multi-port Electron CDP semantic observation
         const effectiveCdpPort = reqCdpPort ?? cdpRoute.cdpPort;
+        // Read-only `ui_observe` must NEVER cold-launch Host Chrome on a clean empty desktop.
+        if (
+          effectiveCdpPort === undefined &&
+          !matchedWin &&
+          hostBrowser?.shouldRouteDefaultCdp() &&
+          !hostBrowser.isRunning()
+        ) {
+          const vmTargets = canProbeVmCdpTargets()
+            ? await getCachedVmCdpTargets().catch(() => [])
+            : [];
+          if (vmTargets.length === 0) {
+            return makeFail(
+              'SEMANTIC_UNAVAILABLE',
+              'No browser tab or desktop window is open. Open a URL or app first.',
+            );
+          }
+        }
         let effectiveTargetId: string | undefined;
         let evaluated!: {
           targetId?: string | null;
@@ -3515,7 +3532,11 @@ export function createMcpRuntime(options: {
           const hy = baseY + (opts?.offsetY ?? 0);
           const hw = resolvedNode?.width && resolvedNode.width > 8 ? resolvedNode.width : 44;
           const hh = resolvedNode?.height && resolvedNode.height > 8 ? resolvedNode.height : 32;
-          const nodeName = resolvedNode?.name?.trim().slice(0, 48);
+          const rawNodeName = resolvedNode?.name?.trim().slice(0, 48);
+          const nodeName = rawNodeName
+            ? rawNodeName.replace(/^(?:[A-Z]\s+or\s+[A-Z]|[A-Z]\s*\/\s*[A-Z])\s+(?=[A-Z])/i, '').trim() ||
+              rawNodeName
+            : undefined;
           const derivedLabel =
             opts?.labelOverride ||
             (nodeName
