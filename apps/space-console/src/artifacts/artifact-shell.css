@@ -255,6 +255,7 @@
 }
 
 .hi0-art-diff-file {
+  flex-shrink: 0;
   border: 1px solid var(--hi0-border-subtle);
   border-radius: var(--radius-sm);
   overflow: hidden;
@@ -293,6 +294,18 @@
 .hi0-art-diff-line[data-kind="del"] {
   background: var(--hi0-danger-soft);
   color: var(--hi0-danger);
+}
+
+.hi0-art-diff-truncated {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-top: 1px solid var(--hi0-border-subtle);
+  background: var(--hi0-chrome);
+  font-size: var(--text-caption);
+  color: var(--hi0-ink-secondary);
 }
 
 /* Comments & Annotations */
@@ -737,10 +750,6 @@
   font-weight: 600;
   color: var(--hi0-ink-tertiary);
   letter-spacing: 0.02em;
-}
-
-.hi0-art-menu-select {
-  width: 100%;
 }
 
 .hi0-art-viewport-group--menu {

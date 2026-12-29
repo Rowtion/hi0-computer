@@ -23,7 +23,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
-import { ChromeButton, Select, ToggleButton } from '../ui';
+import { ChromeButton, ToggleButton } from '../ui';
 import {
   fetchArtifactReference,
   getArtifactExportUrl,
@@ -381,32 +381,6 @@ export function ArtifactToolbarExtras({
               </ChromeButton>
             </div>
 
-            {versions.length > 1 ? (
-              <>
-                <div className="hi0-art-menu-divider" />
-                <div className="hi0-art-menu-section">
-                  <div className="hi0-art-menu-label">{t('artifact.versions')}</div>
-                  <Select
-                    label={t('artifact.versions')}
-                    hideLabel
-                    size="sm"
-                    className="hi0-art-version-select hi0-art-menu-select"
-                    value={selectedVersion !== null ? String(selectedVersion) : ''}
-                    onValueChange={(val) => {
-                      onSelectVersion(val ? Number(val) : null);
-                    }}
-                    options={[
-                      { value: '', label: `${t('artifact.latest')} (v${latestVersion})` },
-                      ...[...versions].reverse().map((v) => ({
-                        value: String(v.n),
-                        label: v.label ? `v${v.n} · ${v.label.slice(0, 24)}` : `v${v.n}`,
-                      })),
-                    ]}
-                  />
-                </div>
-              </>
-            ) : null}
-
             {!compact ? (
               <>
                 <div className="hi0-art-menu-divider" />
@@ -465,16 +439,6 @@ export function ArtifactToolbarExtras({
                 <Code2 size={14} aria-hidden="true" />
                 <span>{t('artifact.tabs.source')}</span>
               </ChromeButton>
-              {versions.length > 1 ? (
-                <ChromeButton
-                  role="menuitem"
-                  className="hi0-art-menu-item"
-                  onClick={() => openInspector('diff')}
-                >
-                  <GitCompare size={14} aria-hidden="true" />
-                  <span>{t('artifact.tabs.diff')}</span>
-                </ChromeButton>
-              ) : null}
               {hasDbCapability ? (
                 <ChromeButton
                   role="menuitem"

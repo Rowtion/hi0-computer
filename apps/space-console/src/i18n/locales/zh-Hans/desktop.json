@@ -767,6 +767,7 @@
   "artifactsLibrary.searchPlaceholder": "搜索",
   "artifactsLibrary.empty": "暂无作品，直接跟 Hi0 说一句即可开始创作。",
   "artifactsLibrary.emptyFiltered": "没有匹配的作品。",
+  "artifactsLibrary.clearFilters": "清除筛选",
   "artifactsLibrary.sharedBadge": "已上线",
   "artifactsLibrary.copyLinkAria": "复制公开链接",
   "artifactsLibrary.copied": "已复制",

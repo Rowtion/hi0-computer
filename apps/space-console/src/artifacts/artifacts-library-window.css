@@ -107,7 +107,7 @@
 .hi0-artlib-window .hi0-artlib-search input:focus,
 .hi0-artlib-window .hi0-artlib-search input:focus-visible {
   padding-left: 34px;
-  padding-right: 40px;
+  padding-right: 64px;
   height: 34px;
   min-height: 34px;
   font-size: 13px;
@@ -279,9 +279,18 @@
 
 .hi0-artlib-empty {
   padding: 72px 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
   text-align: center;
   font-size: 13.5px;
   color: var(--md-sys-color-on-surface-variant);
+}
+
+.hi0-artlib-empty__text {
+  margin: 0;
 }
 
 .hi0-artlib-grid {

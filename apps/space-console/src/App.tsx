@@ -5582,11 +5582,16 @@ export function App() {
                 setNativeApps((prev) =>
                   prev.activity.open ? { ...prev, activity: { ...prev.activity, open: false } } : prev,
                 );
-                const fullPath = relPath.startsWith('/') ? relPath : `/workspace/${relPath}`;
+                const relativeFile = relPath.replace(/^\/?workspace\//, '').replace(/^\/+/, '');
+                const cleanTitle = title.trim();
+                const targetLabel =
+                  cleanTitle && relativeFile && cleanTitle !== relativeFile
+                    ? `${cleanTitle} (${relativeFile})`
+                    : cleanTitle || relativeFile;
                 const prompt =
                   locale === 'en'
-                    ? `Build an interactive offline dashboard Artifact from \`${fullPath}\` (${title}) using \`hi0_artifact_publish\` and verify it with \`hi0_artifact_check\`.`
-                    : `基于 \`${fullPath}\`（${title}）用 \`hi0_artifact_publish\` 发布一个可交互的离线探索看板 Artifact，并用 \`hi0_artifact_check\` 做真浏览器视觉验收。`;
+                    ? `Turn ${targetLabel} into an interactive dashboard artifact.`
+                    : `请把 ${targetLabel} 做成一个可交互的数据看板作品。`;
                 void managedActions.sendPrompt(prompt);
               }}
             />

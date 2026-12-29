@@ -12,6 +12,7 @@ import { ArrowUp, ArrowUpRight, Layers, Square, X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { Button, ChromeButton, Textarea } from '../ui';
 import { ManagedMarkdown } from './ManagedMarkdown';
+import { resolveLiveTaskPhaseLabel } from './task-stage-phase';
 import type {
   ManagedInputMode,
   ManagedSessionDetail,
@@ -381,6 +382,10 @@ export const Hi0ImPanel = memo(function Hi0ImPanel({
   onOpenAgentSettings,
 }: Hi0ImPanelProps) {
   const { t, locale } = useI18n();
+  const translate = useCallback(
+    (key: string, params?: Record<string, string | number>) => t(key as never, params),
+    [t],
+  );
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   const messages = useMemo(() => {
@@ -445,7 +450,7 @@ export const Hi0ImPanel = memo(function Hi0ImPanel({
             <p className="hi0-im__empty-hint">{t('companionDrawer.unconfiguredHint' as never)}</p>
             {onOpenAgentSettings ? (
               <Button size="sm" variant="primary" onClick={onOpenAgentSettings}>
-                {t('shellRail.settingsAria' as never)}
+                {t('activity.managed.configureAction')}
               </Button>
             ) : null}
           </div>
@@ -540,8 +545,9 @@ export const Hi0ImPanel = memo(function Hi0ImPanel({
                     startedAt={streaming?.startedAt}
                     phaseLabel={
                       streaming?.latestThoughtHeading?.trim() ||
-                      streaming?.tools?.find((tr) => tr.status === 'running')?.toolName ||
-                      t('managed.stage.thinking')
+                      (streaming
+                        ? resolveLiveTaskPhaseLabel(streaming, null, translate)
+                        : t('managed.stage.thinking'))
                     }
                   />
                 )}
