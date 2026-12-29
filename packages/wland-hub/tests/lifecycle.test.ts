@@ -1,14 +1,26 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { ManagedDuplexSidecar, ManagedSessionStore } from '@hi0/managed-agent';
 import { WebSocket } from 'ws';
+import { ArtifactService } from '../src/artifacts/artifact-service.js';
+import { createConnectorSubsystem } from '../src/connectors/index.js';
 import { HostEgressProxy } from '../src/egress-proxy.js';
 import type { HostBrowserLike } from '../src/host-browser-routes.js';
 import {
   CLI_SHUTDOWN_FORCE_EXIT_MS,
   createCliShutdownHandler,
+  DEFAULT_INGRESS_TEARDOWN_WAVE_TIMEOUT_MS,
+  DEFAULT_PERSISTENCE_TEARDOWN_WAVE_TIMEOUT_MS,
+  DEFAULT_SUBSYSTEM_TEARDOWN_WAVE_TIMEOUT_MS,
   runIsolatedTeardown,
+  runPhasedTeardown,
   sanitizeDegradedMessage,
 } from '../src/lifecycle.js';
+import { createDurableManagedAgentBackend } from '../src/managed-agent-durable-backend.js';
 import type { ManagedAgentBackend } from '../src/managed-agent-host.js';
 import { createHubServer, type VmController } from '../src/server.js';
 
@@ -699,4 +711,373 @@ test('GET /api/health returns non-blocking readiness metadata without calling op
     await hub.close();
   }
 });
+
+test('runPhasedTeardown runs steps inside a wave concurrently, enforces per-wave timeouts, isolates errors, and runs final persistence wave after earlier timeouts', async () => {
+  // Verify default wave budgets fit inside 4,000ms, leaving a 1,000ms margin before CLI force-exit (5,000ms)
+  const totalWaveBudgetMs =
+    DEFAULT_INGRESS_TEARDOWN_WAVE_TIMEOUT_MS +
+    DEFAULT_SUBSYSTEM_TEARDOWN_WAVE_TIMEOUT_MS +
+    DEFAULT_PERSISTENCE_TEARDOWN_WAVE_TIMEOUT_MS;
+  assert.ok(
+    totalWaveBudgetMs <= 4_000,
+    `expected wave budgets (${totalWaveBudgetMs}ms) to sum to <= 4,000ms`,
+  );
+  assert.ok(
+    CLI_SHUTDOWN_FORCE_EXIT_MS - totalWaveBudgetMs >= 1_000,
+    `expected >= 1,000ms safety margin before CLI_SHUTDOWN_FORCE_EXIT_MS (${CLI_SHUTDOWN_FORCE_EXIT_MS}ms)`,
+  );
+
+  const events: string[] = [];
+  const logs: string[] = [];
+  let activeInWave2 = 0;
+  let maxConcurrentInWave2 = 0;
+
+  const startedAt = Date.now();
+  await assert.rejects(
+    async () => {
+      await runPhasedTeardown(
+        [
+          {
+            name: 'wave-1-ingress',
+            timeoutMs: 80,
+            steps: [
+              {
+                name: 'ingress-stop',
+                run: async () => {
+                  events.push('wave1:start');
+                  await new Promise((r) => setTimeout(r, 15));
+                  events.push('wave1:end');
+                },
+              },
+            ],
+          },
+          {
+            name: 'wave-2-subsystems',
+            timeoutMs: 90,
+            steps: [
+              {
+                name: 'parallel-a',
+                run: async () => {
+                  events.push('wave2:a:start');
+                  activeInWave2 += 1;
+                  maxConcurrentInWave2 = Math.max(maxConcurrentInWave2, activeInWave2);
+                  await new Promise((r) => setTimeout(r, 35));
+                  activeInWave2 -= 1;
+                  events.push('wave2:a:end');
+                },
+              },
+              {
+                name: 'parallel-b',
+                run: async () => {
+                  events.push('wave2:b:start');
+                  activeInWave2 += 1;
+                  maxConcurrentInWave2 = Math.max(maxConcurrentInWave2, activeInWave2);
+                  await new Promise((r) => setTimeout(r, 35));
+                  activeInWave2 -= 1;
+                  events.push('wave2:b:end');
+                },
+              },
+              {
+                name: 'sync-error-step',
+                run: () => {
+                  events.push('wave2:sync-err');
+                  throw new Error('sync boom');
+                },
+              },
+              {
+                name: 'hung-step',
+                run: () =>
+                  new Promise<void>(() => {
+                    events.push('wave2:hung');
+                  }),
+              },
+            ],
+          },
+          {
+            name: 'wave-3-persistence',
+            timeoutMs: 80,
+            steps: [
+              {
+                name: 'sqlite-close',
+                run: async () => {
+                  events.push('wave3:sqlite-close');
+                },
+              },
+            ],
+          },
+        ],
+        { logError: (msg) => logs.push(msg) },
+      );
+    },
+    (err: unknown) => {
+      assert.ok(err instanceof AggregateError);
+      assert.equal(err.errors.length, 2);
+      assert.match(err.message, /sync-error-step/);
+      assert.match(err.message, /hung-step/);
+      return true;
+    },
+  );
+  const elapsedMs = Date.now() - startedAt;
+
+  // Wave 1 finished strictly before Wave 2 started
+  assert.ok(events.indexOf('wave1:end') < events.indexOf('wave2:a:start'));
+  assert.ok(events.indexOf('wave1:end') < events.indexOf('wave2:b:start'));
+  // Wave 2 ran parallel-a and parallel-b concurrently
+  assert.ok(maxConcurrentInWave2 >= 2, `expected concurrent execution in wave 2, got max=${maxConcurrentInWave2}`);
+  assert.ok(events.includes('wave2:a:end'));
+  assert.ok(events.includes('wave2:b:end'));
+  // Wave 3 persistence ALWAYS ran after Wave 2 timed out and threw
+  assert.equal(events[events.length - 1], 'wave3:sqlite-close');
+  assert.ok(elapsedMs < 400, `expected phased teardown to finish promptly, took ${elapsedMs}ms`);
+  assert.equal(logs.length, 2);
+  assert.ok(logs.some((l) => /subsystem=sync-error-step.*sync boom/.test(l)));
+  assert.ok(logs.some((l) => /subsystem=hung-step.*Timed out after 90ms/.test(l)));
+});
+
+test('ArtifactService.close() runs share and backend stops concurrently and still closes artifactDb when artifactBackend.stopAll() stalls', async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'hi0-artifact-teardown-'));
+  const service = new ArtifactService({
+    getSpaceDir: () => tempDir,
+    getPreviewOrigin: () => 'http://127.0.0.1:0',
+    getTheme: () => 'dark',
+  });
+
+  let activeStops = 0;
+  let maxConcurrentStops = 0;
+  let publicShareCalls = 0;
+  let lanShareCalls = 0;
+  let dbCloseAllCalls = 0;
+
+  service.publicShare.close = (async () => {
+    publicShareCalls += 1;
+    activeStops += 1;
+    maxConcurrentStops = Math.max(maxConcurrentStops, activeStops);
+    await new Promise((r) => setTimeout(r, 30));
+    activeStops -= 1;
+  }) as unknown as typeof service.publicShare.close;
+
+  service.lanShare.close = async () => {
+    lanShareCalls += 1;
+    activeStops += 1;
+    maxConcurrentStops = Math.max(maxConcurrentStops, activeStops);
+    await new Promise((r) => setTimeout(r, 30));
+    activeStops -= 1;
+  };
+
+  service.backend.stopAll = () => new Promise<void>(() => {}); // stalls forever
+
+  const origCloseAll = service.db.closeAll.bind(service.db);
+  service.db.closeAll = () => {
+    dbCloseAllCalls += 1;
+    origCloseAll();
+  };
+
+  const origConsoleError = console.error;
+  console.error = () => undefined;
+  try {
+    await assert.rejects(
+      async () => service.close({ timeoutMs: 80 }),
+      (err: unknown) => {
+        assert.ok(err instanceof AggregateError);
+        assert.match(err.message, /artifactBackend\.stopAll/);
+        return true;
+      },
+    );
+    // Repeated close() is idempotent and does not double-close handles
+    await assert.rejects(async () => service.close({ timeoutMs: 80 }));
+  } finally {
+    console.error = origConsoleError;
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+
+  assert.equal(publicShareCalls, 1);
+  assert.equal(lanShareCalls, 1);
+  assert.ok(maxConcurrentStops >= 2, `expected concurrent share stops, got max=${maxConcurrentStops}`);
+  assert.equal(dbCloseAllCalls, 1, 'artifactDb.closeAll() must run once even when artifactBackend.stopAll() stalls');
+});
+
+test('managedAgentDurableBackend closes SQLite store and db even when duplexSidecar.close() stalls', async (t) => {
+  let storeCloseCalls = 0;
+  let dbCloseCalls = 0;
+
+  t.mock.method(ManagedDuplexSidecar.prototype, 'close', () => new Promise<void>(() => {}));
+  const origStoreClose = ManagedSessionStore.prototype.close;
+  t.mock.method(ManagedSessionStore.prototype, 'close', function (this: ManagedSessionStore) {
+    storeCloseCalls += 1;
+    return origStoreClose.call(this);
+  });
+  const origDbClose = DatabaseSync.prototype.close;
+  t.mock.method(DatabaseSync.prototype, 'close', function (this: DatabaseSync) {
+    dbCloseCalls += 1;
+    return origDbClose.call(this);
+  });
+
+  const backend = createDurableManagedAgentBackend(
+    {
+      tools: [],
+      getSpaceDir: () => undefined,
+      onTurnStarted: () => undefined,
+      onTurnFinished: () => undefined,
+    },
+    { dbPath: ':memory:' },
+  );
+
+  const origConsoleError = console.error;
+  console.error = () => undefined;
+  try {
+    await assert.rejects(
+      async () => backend.closeRuntime?.({ timeoutMs: 60 }),
+      (err: unknown) => {
+        assert.ok(err instanceof AggregateError);
+        assert.match(err.message, /duplexSidecar\.close/);
+        return true;
+      },
+    );
+    // Persistence wave still runs and closes SQLite store & db
+    backend.closePersistence?.();
+    // Repeated closePersistence() is idempotent
+    backend.closePersistence?.();
+  } finally {
+    console.error = origConsoleError;
+  }
+
+  assert.equal(storeCloseCalls, 1, 'store.close() must run even when duplexSidecar.close() stalls');
+  assert.equal(dbCloseCalls, 1, 'db.close() must run even when duplexSidecar.close() stalls');
+});
+
+test('connectorSubsystem.close() closes slack and telegram concurrently and always calls broker.close() when slack.close() stalls', async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'hi0-connector-teardown-'));
+  const connectors = createConnectorSubsystem({
+    dataDir: tempDir,
+    autoConnectSlackOnBoot: false,
+    autoConnectTelegramOnBoot: false,
+  });
+
+  let telegramCloseCalls = 0;
+  let brokerCloseCalls = 0;
+
+  connectors.slack.close = () => new Promise<void>(() => {}); // stalls forever
+  const origTelegramClose = connectors.telegram.close.bind(connectors.telegram);
+  connectors.telegram.close = async () => {
+    telegramCloseCalls += 1;
+    await new Promise((r) => setTimeout(r, 20));
+    await origTelegramClose();
+  };
+  const origBrokerClose = connectors.broker.close.bind(connectors.broker);
+  connectors.broker.close = () => {
+    brokerCloseCalls += 1;
+    origBrokerClose();
+  };
+
+  const origConsoleError = console.error;
+  console.error = () => undefined;
+  try {
+    const p1 = connectors.close({ timeoutMs: 80 });
+    const p2 = connectors.close({ timeoutMs: 80 });
+    assert.strictEqual(p1, p2, 'connectorSubsystem.close() must be idempotent');
+
+    await assert.rejects(
+      async () => p1,
+      (err: unknown) => {
+        assert.ok(err instanceof AggregateError);
+        assert.match(err.message, /slack\.close/);
+        return true;
+      },
+    );
+  } finally {
+    console.error = origConsoleError;
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+
+  assert.equal(telegramCloseCalls, 1, 'telegram.close() must run concurrently even when slack.close() stalls');
+  assert.equal(brokerCloseCalls, 1, 'broker.close() must always run even when slack.close() stalls');
+});
+
+test('createHubServer().close() with multiple hanging async subsystems finishes within 4,000ms, runs persistence wave, and clears CLI force-exit timer', async () => {
+  let managedPersistenceClosed = 0;
+  let telegramClosed = 0;
+  let brokerClosed = 0;
+
+  const egressProxy = new HostEgressProxy({
+    getPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+  });
+  const origEgressStop = egressProxy.stop.bind(egressProxy);
+  egressProxy.stop = () => new Promise<void>(() => {}); // hangs forever
+
+  const devPortProxy = {
+    close: () => new Promise<void>(() => {}), // hangs forever
+    hasActiveOAuthCallback: () => false,
+    listMappings: () => [],
+  };
+
+  const stubBackend: ManagedAgentBackend = {
+    ...createStubManagedBackend(() => new Promise<void>(() => {})),
+    closeRuntime: () => new Promise<void>(() => {}), // hangs forever
+    closePersistence: () => {
+      managedPersistenceClosed += 1;
+    },
+  };
+
+  const hub = await createHubServer({
+    port: 0,
+    egressProxy,
+    devPortProxy: devPortProxy as unknown as NonNullable<Parameters<typeof createHubServer>[0]>['devPortProxy'],
+    hostBrowser: createStubHostBrowser({
+      stop: () => new Promise<void>(() => {}), // hangs forever
+    }),
+    managedAgentBackend: stubBackend,
+  });
+
+  // Also stall Slack connector while verifying Telegram & broker still close
+  hub.connectors.slack.close = () => new Promise<void>(() => {});
+  const origTelegramClose = hub.connectors.telegram.close.bind(hub.connectors.telegram);
+  hub.connectors.telegram.close = async () => {
+    telegramClosed += 1;
+    await origTelegramClose();
+  };
+  const origBrokerClose = hub.connectors.broker.close.bind(hub.connectors.broker);
+  hub.connectors.broker.close = () => {
+    brokerClosed += 1;
+    origBrokerClose();
+  };
+
+  const exits: number[] = [];
+  const logs: string[] = [];
+  const shutdown = createCliShutdownHandler({
+    close: () => hub.close(),
+    exit: (code) => exits.push(code),
+    logError: (msg) => logs.push(msg),
+    forceExitMs: CLI_SHUTDOWN_FORCE_EXIT_MS,
+  });
+
+  const origConsoleError = console.error;
+  console.error = () => undefined;
+  const startedAt = Date.now();
+  try {
+    await shutdown(0);
+  } finally {
+    console.error = origConsoleError;
+    await origEgressStop();
+  }
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.ok(
+    elapsedMs < 4_000,
+    `expected full Hub shutdown with 5 hanging subsystems (${elapsedMs}ms) to finish within 4,000ms`,
+  );
+  assert.deepEqual(exits, [1], 'should exit cleanly via handler finally (not force-exit timer) with code 1 for failed steps');
+  assert.ok(
+    !logs.some((l) => l.includes('forcing exit')),
+    `5,000ms CLI force-exit timer must be cleared, got logs: ${logs.join(' | ')}`,
+  );
+  assert.equal(managedPersistenceClosed, 1, 'managedAgentHost persistence close must run in Wave 3');
+  assert.equal(telegramClosed, 1, 'telegram.close() must run despite stalled slack.close()');
+  assert.ok(brokerClosed >= 1, 'broker.close() must run despite stalled slack.close()');
+
+  // HTTP server is closed
+  await assert.rejects(async () => {
+    await fetch(`${hub.url}/api/health`);
+  });
+});
+
 
