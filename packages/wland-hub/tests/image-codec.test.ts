@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  computeLumaBlockGridChangeRatio,
+  decodeJpegLumaBlockGrid,
+  decodeJpegLumaBlockGridAsync,
   encodeJPEG,
   encodeJPEGAsync,
   shutdownJpegWorker,
@@ -468,6 +471,52 @@ test('encodeJPEGAsync supports zero-copy transferBuffer without mutating caller 
     );
     assert.equal(subView.byteLength, width * height * 4);
     assert.equal(Buffer.compare(asyncSubarray, expected), 0);
+  } finally {
+    shutdownJpegWorker();
+  }
+});
+
+test('decodeJpegLumaBlockGridAsync decodes via jpegWorkerPool matching sync output and falls back cleanly', async () => {
+  const width = 160;
+  const height = 120;
+  const data = new Uint8Array(new ArrayBuffer(width * height * 4));
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const i = (y * width + x) * 4;
+      data[i] = (x * 5 + y) & 0xff;
+      data[i + 1] = (y * 3 + 40) & 0xff;
+      data[i + 2] = ((x ^ y) * 9) & 0xff;
+      data[i + 3] = 255;
+    }
+  }
+  const jpeg = encodeJPEG({ width, height, data }, 68);
+  const expected = decodeJpegLumaBlockGrid(jpeg);
+  assert.ok(expected);
+
+  try {
+    const actual = await decodeJpegLumaBlockGridAsync(jpeg);
+    assert.ok(actual);
+    assert.equal(jpeg.byteLength > 0, true, 'caller JPEG buffer must not be detached');
+    assert.equal(actual.width, expected.width);
+    assert.equal(actual.height, expected.height);
+    assert.equal(actual.blockCols, expected.blockCols);
+    assert.equal(actual.blockRows, expected.blockRows);
+    assert.deepEqual(actual.luma, expected.luma);
+    assert.deepEqual(actual.cb, expected.cb);
+    assert.deepEqual(actual.cr, expected.cr);
+    assert.deepEqual(actual.acEnergy, expected.acEnergy);
+    assert.equal(computeLumaBlockGridChangeRatio(actual, expected), 0);
+
+    // Invalid / truncated JPEGs return null cleanly via worker
+    assert.equal(await decodeJpegLumaBlockGridAsync(Buffer.from('not-a-jpeg')), null);
+    assert.equal(await decodeJpegLumaBlockGridAsync(jpeg.subarray(0, 24)), null);
+
+    // In-flight worker shutdown falls back synchronously without throwing
+    const pending = decodeJpegLumaBlockGridAsync(jpeg);
+    shutdownJpegWorker();
+    const fallbackGrid = await pending;
+    assert.ok(fallbackGrid);
+    assert.deepEqual(fallbackGrid.luma, expected.luma);
   } finally {
     shutdownJpegWorker();
   }
