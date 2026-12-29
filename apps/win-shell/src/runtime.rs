@@ -1278,6 +1278,13 @@ pub fn attach_hub_stdout_bridge<F>(
     });
 }
 
+/// Returns `true` when the Node.js major version is 23, where standardized V8 WebAssembly JSPI
+/// (`WebAssembly.Suspending` + `WebAssembly.promising`, required by `libfx` on `win32-x64`) is
+/// gated behind `--experimental-wasm-jspi`. Node 24+ enables JSPI unflagged by default.
+pub fn node_major_version_needs_jspi_flag(major: u32) -> bool {
+    major == 23
+}
+
 /// Returns `true` when `node --version` output indicates a Node 23 runtime where standardized V8
 /// WebAssembly JSPI (`WebAssembly.Suspending` + `WebAssembly.promising`, required by `libfx` on
 /// `win32-x64`) is gated behind `--experimental-wasm-jspi`. Node 24+ enables JSPI unflagged by default.
@@ -1286,7 +1293,46 @@ pub fn parse_node_version_needs_jspi_flag(version_stdout: &str) -> bool {
     let Some(major_str) = trimmed.split('.').next() else {
         return false;
     };
-    matches!(major_str.parse::<u32>(), Ok(23))
+    major_str
+        .parse::<u32>()
+        .is_ok_and(node_major_version_needs_jspi_flag)
+}
+
+#[cfg(windows)]
+fn probe_node_version_subprocess(node_path: &Path) -> bool {
+    let mut probe = Command::new(node_path);
+    probe
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+
+    probe
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            parse_node_version_needs_jspi_flag(&stdout)
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn detect_node_needs_jspi_flag_with<F, G>(
+    node_path: &Path,
+    read_pe_major: F,
+    probe_subprocess: G,
+) -> bool
+where
+    F: FnOnce(&Path) -> Option<u32>,
+    G: FnOnce(&Path) -> bool,
+{
+    if let Some(major) = read_pe_major(node_path) {
+        return node_major_version_needs_jspi_flag(major);
+    }
+    probe_subprocess(node_path)
 }
 
 #[cfg(windows)]
@@ -1305,23 +1351,11 @@ fn node_requires_experimental_wasm_jspi(node_path: &Path) -> bool {
         return false;
     }
 
-    let mut probe = Command::new(node_path);
-    probe
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW);
-
-    let needs_flag = probe
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            parse_node_version_needs_jspi_flag(&stdout)
-        })
-        .unwrap_or(false);
+    let needs_flag = detect_node_needs_jspi_flag_with(
+        node_path,
+        crate::win32::read_pe_file_major_version,
+        probe_node_version_subprocess,
+    );
 
     if let Ok(mut guard) = cache.lock() {
         guard.insert(node_path.to_path_buf(), needs_flag);
@@ -1634,6 +1668,58 @@ mod tests {
         assert!(!super::parse_node_version_needs_jspi_flag("v25.0.0"));
         assert!(!super::parse_node_version_needs_jspi_flag("v26.15.0"));
         assert!(!super::parse_node_version_needs_jspi_flag(""));
+    }
+
+    #[test]
+    fn detects_node_major_versions_requiring_experimental_wasm_jspi_flag() {
+        assert!(!super::node_major_version_needs_jspi_flag(0));
+        assert!(!super::node_major_version_needs_jspi_flag(22));
+        assert!(super::node_major_version_needs_jspi_flag(23));
+        assert!(!super::node_major_version_needs_jspi_flag(24));
+        assert!(!super::node_major_version_needs_jspi_flag(25));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pe_version_lookup_skips_subprocess_and_falls_back_when_metadata_absent() {
+        use std::path::Path;
+
+        // When PE metadata is present, the subprocess probe must not be invoked.
+        assert!(super::detect_node_needs_jspi_flag_with(
+            Path::new("node23.exe"),
+            |_| Some(23),
+            |_| panic!("subprocess probe must not run when PE metadata is present"),
+        ));
+        assert!(!super::detect_node_needs_jspi_flag_with(
+            Path::new("node24.exe"),
+            |_| Some(24),
+            |_| panic!("subprocess probe must not run when PE metadata is present"),
+        ));
+
+        // Verify real Win32 PE metadata lookup succeeds on a system PE binary and skips subprocess.
+        let kernel32 = super::system32_exe("kernel32.dll");
+        let kernel32_major = crate::win32::read_pe_file_major_version(&kernel32);
+        assert!(
+            kernel32_major.is_some_and(|major| major > 0),
+            "expected non-zero PE major version for {}",
+            kernel32.display()
+        );
+        assert!(!super::detect_node_needs_jspi_flag_with(
+            &kernel32,
+            crate::win32::read_pe_file_major_version,
+            |_| panic!("subprocess probe must not run for PE binary with version metadata"),
+        ));
+
+        // When PE metadata is absent (e.g., a .cmd shim), fall back to the --version subprocess.
+        let dir = unique_test_dir("node-jspi-pe-fallback");
+        let shim_path = dir.join("node-shim.cmd");
+        fs::write(&shim_path, "@echo off\r\necho v23.11.0\r\n").expect("write node shim");
+        assert_eq!(crate::win32::read_pe_file_major_version(&shim_path), None);
+        assert!(
+            super::node_requires_experimental_wasm_jspi(&shim_path),
+            "expected subprocess fallback to detect Node 23 from .cmd shim"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
