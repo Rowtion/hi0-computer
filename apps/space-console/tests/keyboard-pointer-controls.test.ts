@@ -309,6 +309,176 @@ test('SpiritOrbDock exposes keyboard-accessible edge-anchor picker and resolves 
   assert.match(orbHtml, /data-satellite="keyboard"/);
 });
 
+test('resolveNextMagneticAnchorForArrowKey cycles across the 2x3 anchor grid and ignores non-arrow keys', async () => {
+  const { resolveNextMagneticAnchorForArrowKey } = await import(
+    '../src/managed-agent/spirit-orb-geometry'
+  );
+
+  // Horizontal cycling with wrap-around
+  assert.equal(resolveNextMagneticAnchorForArrowKey('bottom-center', 'ArrowLeft'), 'bottom-left');
+  assert.equal(resolveNextMagneticAnchorForArrowKey('bottom-left', 'ArrowLeft'), 'bottom-right');
+  assert.equal(resolveNextMagneticAnchorForArrowKey('bottom-right', 'ArrowRight'), 'bottom-left');
+  assert.equal(resolveNextMagneticAnchorForArrowKey('top-left', 'ArrowRight'), 'top-center');
+  assert.equal(resolveNextMagneticAnchorForArrowKey('top-center', 'ArrowRight'), 'top-right');
+  assert.equal(resolveNextMagneticAnchorForArrowKey('top-right', 'ArrowRight'), 'top-left');
+
+  // Vertical cycling between top and bottom rows in the same column
+  assert.equal(resolveNextMagneticAnchorForArrowKey('bottom-center', 'ArrowUp'), 'top-center');
+  assert.equal(resolveNextMagneticAnchorForArrowKey('top-center', 'ArrowDown'), 'bottom-center');
+  assert.equal(resolveNextMagneticAnchorForArrowKey('bottom-left', 'ArrowDown'), 'top-left');
+  assert.equal(resolveNextMagneticAnchorForArrowKey('top-right', 'ArrowUp'), 'bottom-right');
+
+  // Primary activation and navigation keys are untouched
+  for (const key of ['Enter', ' ', 'Tab', 'Escape', 'a']) {
+    assert.equal(resolveNextMagneticAnchorForArrowKey('bottom-center', key), null);
+  }
+});
+
+test('persisted Spirit Orb rail syncs across storage writes, degrades safely when localStorage throws, and respects top island exclusion', async () => {
+  const {
+    ORB_TOP_ISLAND_EXCLUSION_HALF_PX,
+    anchorToRailPosition,
+    readPersistedRail,
+    resolveRailForMagneticAnchor,
+    resolveSafeRailPoint,
+    writePersistedRail,
+  } = await import('../src/managed-agent/spirit-orb-geometry');
+
+  const originalLocalStorage = globalThis.localStorage;
+  const backing = new Map<string, string>();
+  const mockStorage: Storage = {
+    get length() {
+      return backing.size;
+    },
+    clear() {
+      backing.clear();
+    },
+    getItem(key: string) {
+      return backing.has(key) ? backing.get(key)! : null;
+    },
+    key(index: number) {
+      return Array.from(backing.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      backing.delete(key);
+    },
+    setItem(key: string, value: string) {
+      backing.set(key, value);
+    },
+  };
+
+  Object.defineProperty(globalThis, 'localStorage', {
+    value: mockStorage,
+    configurable: true,
+    writable: true,
+  });
+
+  try {
+    writePersistedRail(anchorToRailPosition('top-right'), 'top-right');
+    assert.deepEqual(readPersistedRail(), { edge: 'right', ratio: 0 });
+    assert.equal(backing.get('hi0.spiritOrb.anchor'), 'top-right');
+
+    // top-center respects the top island exclusion zone when topIslandVisible is true
+    const vp = { width: 1440, height: 900 };
+    const topCenterTarget = resolveRailForMagneticAnchor('top-center', vp, {
+      topIslandVisible: true,
+    });
+    assert.equal(topCenterTarget.anchor, 'top-center');
+    const safeTopCenter = resolveSafeRailPoint(topCenterTarget.rail, vp, {
+      topIslandVisible: true,
+    });
+    assert.ok(
+      Math.abs(safeTopCenter.x - vp.width / 2) >= ORB_TOP_ISLAND_EXCLUSION_HALF_PX,
+      'top-center must stay outside the top island exclusion zone when topIslandVisible is true',
+    );
+
+    // Restricted storage fallback: writePersistedRail still updates in-memory state when localStorage throws
+    Object.defineProperty(globalThis, 'localStorage', {
+      value: {
+        ...mockStorage,
+        setItem() {
+          throw new Error('QuotaExceededError');
+        },
+      },
+      configurable: true,
+      writable: true,
+    });
+    writePersistedRail(anchorToRailPosition('bottom-left'), 'bottom-left');
+    assert.deepEqual(readPersistedRail(), { edge: 'bottom', ratio: 0 });
+  } finally {
+    // Reset to default rail cleanly before restoring original localStorage
+    Object.defineProperty(globalThis, 'localStorage', {
+      value: mockStorage,
+      configurable: true,
+      writable: true,
+    });
+    backing.clear();
+    writePersistedRail({ edge: 'bottom', ratio: 0.5 }, 'bottom-center');
+    Object.defineProperty(globalThis, 'localStorage', {
+      value: originalLocalStorage,
+      configurable: true,
+      writable: true,
+    });
+  }
+});
+
+test('VoiceAndOrbSettingsSection renders accessible 6-anchor RadioGroup and SpiritOrbDock wires keyboard arrow cycling with polite announcements', async () => {
+  const { setLocale } = await import('../src/i18n');
+  const { VoiceAndOrbSettingsSection } = await import(
+    '../src/settings/VoiceAndOrbSettingsSection'
+  );
+  const { SPIRIT_ORB_MAGNETIC_ANCHORS } = await import(
+    '../src/managed-agent/spirit-orb-geometry'
+  );
+
+  await setLocale('en', { persist: false, syncStorage: false });
+
+  const settingsHtml = renderToStaticMarkup(React.createElement(VoiceAndOrbSettingsSection));
+  assert.match(settingsHtml, /data-section="spirit-orb-position"/);
+  assert.match(settingsHtml, /role="radiogroup"[^>]*aria-label="Move Spirit Orb position"/);
+  for (const anchor of SPIRIT_ORB_MAGNETIC_ANCHORS) {
+    assert.match(
+      settingsHtml,
+      new RegExp(`role="radio"[^>]*data-orb-anchor="${anchor}"`),
+      `Missing radio item for anchor ${anchor}`,
+    );
+  }
+  assert.match(settingsHtml, /Top Left/);
+  assert.match(settingsHtml, /Top Center/);
+  assert.match(settingsHtml, /Top Right/);
+  assert.match(settingsHtml, /Bottom Left/);
+  assert.match(settingsHtml, /Bottom Center/);
+  assert.match(settingsHtml, /Bottom Right/);
+  assert.match(
+    settingsHtml,
+    /aria-checked="true"[^>]*data-orb-anchor="bottom-center"|data-orb-anchor="bottom-center"[^>]*aria-checked="true"/,
+  );
+
+  const settingsSrc = readFileSync(
+    resolve(consoleRoot, 'src/settings/VoiceAndOrbSettingsSection.tsx'),
+    'utf8',
+  );
+  assert.match(settingsSrc, /usePersistedOrbRail\(\)/);
+  assert.match(settingsSrc, /writePersistedRail\(target\.rail,\s*nextAnchor\)/);
+  assert.match(settingsSrc, /managed\.orb\.positionMovedAnnouncement/);
+  assert.match(settingsSrc, /politeness:\s*'polite'/);
+
+  const orbSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/SpiritOrbDock.tsx'),
+    'utf8',
+  );
+  assert.match(orbSrc, /const rail = usePersistedOrbRail\(\);/);
+  assert.match(orbSrc, /onKeyDown=\{handleOrbKeyDown\}/);
+  assert.match(
+    orbSrc,
+    /if \(isAbyssOrRevealing \|\| isOnboardingHero \|\| isBootstrapActive \|\| stage !== 'orb'\) return;/,
+  );
+  assert.match(orbSrc, /resolveNextMagneticAnchorForArrowKey\(currentAnchor,\s*ev\.key\)/);
+  assert.match(orbSrc, /topIslandVisible:\s*topBannerVisible/);
+  assert.match(orbSrc, /writePersistedRail\(nextTarget\.rail,\s*nextTarget\.anchor\)/);
+  assert.match(orbSrc, /managed\.orb\.positionMovedAnnouncement/);
+});
+
 test('window-actions computePresetWindowRect respects 320x220 minimums and buildWindowActionMenuItems includes resize presets', async () => {
   const {
     buildWindowActionMenuItems,

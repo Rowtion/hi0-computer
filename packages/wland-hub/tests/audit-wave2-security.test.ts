@@ -620,7 +620,7 @@ test('Audit P1-2: Human-Takeover Privacy Fence blocks 1 FPS Live stage frames, s
     hub.arbiter.handback('local-console');
 
     const dispatcher = new CodeModeDispatcher((pyCode) => ({
-      command: 'python3',
+      command: process.platform === 'win32' ? 'python' : 'python3',
       args: ['-u', '-c', pyCode],
       env: process.env,
     }));

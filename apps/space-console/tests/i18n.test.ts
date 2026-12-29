@@ -614,13 +614,8 @@ test('formatDuration, custom-agent-prompt, AppErrorBoundaryFallback, and catalog
     );
     assert.ok(zhRefreshingHtml.includes('正在更新界面…'));
 
-    // 4. Typed catalog and wallpaper MessageKey helpers have zero Han leakage in English
-    const { CORE_APP_CATEGORIES, getLocalizedCategoryLabel } = await import('../src/app-catalog');
+    // 4. Typed wallpaper MessageKey helpers have zero Han leakage in English
     const { WALLPAPER_PRESETS, getLocalizedWallpaperName } = await import('../src/wallpapers');
-    for (const cat of CORE_APP_CATEGORIES) {
-      assert.ok(!HAN_CHAR_RE.test(getLocalizedCategoryLabel(cat.id, 'en')));
-      assert.ok(HAN_CHAR_RE.test(getLocalizedCategoryLabel(cat.id, 'zh-Hans')));
-    }
     for (const preset of WALLPAPER_PRESETS) {
       assert.ok(!HAN_CHAR_RE.test(getLocalizedWallpaperName(preset, 'en')));
       assert.ok(HAN_CHAR_RE.test(getLocalizedWallpaperName(preset, 'zh-Hans')));

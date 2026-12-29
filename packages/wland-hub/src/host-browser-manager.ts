@@ -1,12 +1,17 @@
 import { randomBytes } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync, rmSync, type Stats } from 'node:fs';
-import { BlockList, isIP } from 'node:net';
+import { isIP } from 'node:net';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import WebSocket, { type RawData } from 'ws';
 import type { CftInstallerLike, CftInstallSnapshot } from './cft-installer.js';
 import type { OffscreenPageVerificationResult } from './deliverable-quality-gate.js';
 import type { HostEgressProxy } from './egress-proxy.js';
+import {
+  hasBlockedLocalHostnameSuffix,
+  isDeniedIpAddress,
+  normalizeNetworkHostname,
+} from './network-blocklist.js';
 import { redactSecretText } from './redaction.js';
 import {
   HostBrowserDiagnosticsStore,
@@ -76,7 +81,12 @@ export {
  * `options.idleShutdownMs` to opt into automatic idle process reaping.
  */
 export const DEFAULT_HOST_BROWSER_IDLE_MS = 0;
-export const DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY = 82;
+/**
+ * Empirically calibrated for crisp Retina UI text and numeric game boards (e.g. 2048):
+ * lowering to ~82 introduces visible chroma/ringing blur on text and tiles, while q=95
+ * adds negligible latency over local 127.0.0.1 loopback.
+ */
+export const DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY = 95;
 const SCREENCAST_RESTART_DEBOUNCE_MS = 100;
 const MAX_IN_FLIGHT_SCREENCAST_DECODES = 2;
 
@@ -245,67 +255,14 @@ export interface HostBrowserNavigationUrlOptions {
   isAllowedLoopbackUrl?: (url: URL) => boolean;
 }
 
-const DENIED_NAV_V4 = (() => {
-  const bl = new BlockList();
-  bl.addSubnet('0.0.0.0', 8, 'ipv4');
-  bl.addSubnet('10.0.0.0', 8, 'ipv4'); // RFC 1918
-  bl.addSubnet('100.64.0.0', 10, 'ipv4'); // RFC 6598 CGNAT
-  bl.addSubnet('127.0.0.0', 8, 'ipv4'); // Loopback
-  bl.addSubnet('169.254.0.0', 16, 'ipv4'); // Link-local & cloud IMDS
-  bl.addSubnet('172.16.0.0', 12, 'ipv4'); // RFC 1918
-  bl.addSubnet('192.0.0.0', 24, 'ipv4');
-  bl.addSubnet('192.0.2.0', 24, 'ipv4');
-  bl.addSubnet('192.168.0.0', 16, 'ipv4'); // RFC 1918
-  bl.addSubnet('198.18.0.0', 15, 'ipv4'); // Benchmark / Fake-IP
-  bl.addSubnet('198.51.100.0', 24, 'ipv4');
-  bl.addSubnet('203.0.113.0', 24, 'ipv4');
-  bl.addSubnet('224.0.0.0', 4, 'ipv4'); // Multicast
-  bl.addSubnet('240.0.0.0', 4, 'ipv4'); // Reserved
-  bl.addAddress('168.63.129.16', 'ipv4'); // Azure WireServer
-  return bl;
-})();
-
-const DENIED_NAV_V6 = (() => {
-  const bl = new BlockList();
-  bl.addAddress('::', 'ipv6');
-  bl.addAddress('::1', 'ipv6');
-  bl.addSubnet('::ffff:0:0', 96, 'ipv6'); // IPv4-mapped IPv6
-  bl.addSubnet('64:ff9b::', 96, 'ipv6');
-  bl.addSubnet('64:ff9b:1::', 48, 'ipv6');
-  bl.addSubnet('100::', 64, 'ipv6');
-  bl.addSubnet('2001::', 32, 'ipv6');
-  bl.addSubnet('2002::', 16, 'ipv6');
-  bl.addSubnet('fc00::', 7, 'ipv6'); // Unique Local
-  bl.addSubnet('fe80::', 10, 'ipv6'); // Link-local
-  bl.addSubnet('ff00::', 8, 'ipv6'); // Multicast
-  return bl;
-})();
-
-const BLOCKED_NAV_LOCAL_SUFFIXES = [
-  '.localhost',
-  '.local',
-  '.lan',
-  '.internal',
-  '.home',
-  '.corp',
-  '.intranet',
-] as const;
-
 function isLoopbackOrLocalHostname(rawHost: string): boolean {
-  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%', 1)[0]?.replace(/\.+$/, '') ?? '';
+  const host = normalizeNetworkHostname(rawHost);
   if (!host) return true;
-  if (
-    host === 'localhost' ||
-    BLOCKED_NAV_LOCAL_SUFFIXES.some((suffix) => host.endsWith(suffix))
-  ) {
+  if (host === 'localhost' || hasBlockedLocalHostnameSuffix(host)) {
     return true;
   }
-  const ipVer = isIP(host);
-  if (ipVer === 4) {
-    return DENIED_NAV_V4.check(host, 'ipv4');
-  }
-  if (ipVer === 6) {
-    return DENIED_NAV_V6.check(host, 'ipv6');
+  if (isIP(host) !== 0) {
+    return isDeniedIpAddress(host);
   }
   if (!host.includes('.')) {
     return true;
@@ -2299,6 +2256,94 @@ export class HostBrowserManager {
     return evalRes?.result?.value ?? null;
   }
 
+  private async teardownOffscreenProbeTarget(targetId: string): Promise<void> {
+    this.clearOffscreenLoadWaiter(targetId);
+    this.offscreenLoadedTargets.delete(targetId);
+    this.offscreenProbeMainFrames.delete(targetId);
+    this.closingTargets.add(targetId);
+    await this.sendRaw('Target.closeTarget', { targetId }, undefined, 1_500).catch(
+      () => undefined,
+    );
+    this.diagnostics.deleteTarget(targetId);
+    this.offscreenProbeTargets.delete(targetId);
+    this.closingTargets.delete(targetId);
+
+    const sid = this.targetToSession.get(targetId);
+    if (sid) {
+      this.targetToSession.delete(targetId);
+      this.sessionToTarget.delete(sid);
+      this.sessionReady.delete(sid);
+    }
+    for (const [mappedSid, mappedTid] of this.sessionToTarget.entries()) {
+      if (mappedTid === targetId) {
+        this.sessionToTarget.delete(mappedSid);
+        this.sessionReady.delete(mappedSid);
+      }
+    }
+
+    const doomed = this.tabs.get(targetId);
+    if (doomed) {
+      if (doomed.loadingTimer) {
+        clearTimeout(doomed.loadingTimer);
+        doomed.loadingTimer = undefined;
+      }
+      this.tabs.delete(targetId);
+      this.tabViewportSig.delete(targetId);
+      this.tabSnapshots.delete(targetId);
+      this.tabSnapshotInFlight.delete(targetId);
+      this.tabHistoryRefreshInFlight.delete(targetId);
+      this.clearTabSnapshotSettleTimer(targetId);
+    }
+
+    if (this.screencastTargetId === targetId) {
+      this.screencastSessionId = null;
+      this.screencastTargetId = null;
+    }
+
+    const hadActiveTab = this.activeTabId === targetId;
+    if (hadActiveTab) {
+      const next = this.tabs.keys().next().value as string | undefined;
+      this.activeTabId = next ?? null;
+      if (this.frameSubscribers.size > 0) {
+        void this.syncScreencast();
+      }
+    }
+
+    if (doomed || hadActiveTab) {
+      this.emitState();
+    }
+  }
+
+  private async withOffscreenProbeTarget<T>(
+    options: {
+      initialUrl: string;
+      sessionTimeoutMs: number;
+      onMissingTargetId: () => T;
+    },
+    run: (ctx: { targetId: string; sessionId: string }) => Promise<T>,
+  ): Promise<T> {
+    await this.acquireOffscreenProbeSlot();
+    let targetId = '';
+    try {
+      const created = (await this.sendRaw('Target.createTarget', {
+        url: options.initialUrl,
+        background: true,
+      })) as { targetId?: string };
+      targetId = typeof created?.targetId === 'string' ? created.targetId.trim() : '';
+      if (!targetId) {
+        return options.onMissingTargetId();
+      }
+      this.offscreenProbeTargets.add(targetId);
+      const sessionId = await this.waitForTargetSession(targetId, options.sessionTimeoutMs);
+      return await run({ targetId, sessionId });
+    } finally {
+      if (targetId) {
+        await this.teardownOffscreenProbeTarget(targetId);
+      }
+      this.releaseOffscreenProbeSlot();
+    }
+  }
+
   /**
    * Renders a preview URL inside a hidden background CDP target excluded from `this.tabs`
    * (zero UI tab flash or focus change), captures uncaught JS exceptions and post-paint DOM
@@ -2327,105 +2372,86 @@ export class HostBrowserManager {
       ? `${urlCheck.url}&__hi0_offscreen_probe=1`
       : `${urlCheck.url}#__hi0_offscreen_probe=1`;
 
-    await this.acquireOffscreenProbeSlot();
-    let targetId = '';
-    try {
-      const created = (await this.sendRaw('Target.createTarget', {
-        url: probeUrl,
-        background: true,
-      })) as { targetId?: string };
-      targetId = typeof created?.targetId === 'string' ? created.targetId.trim() : '';
-      if (!targetId) {
-        return {
+    return this.withOffscreenProbeTarget<OffscreenPageVerificationResult>(
+      {
+        initialUrl: probeUrl,
+        sessionTimeoutMs: 2_500,
+        onMissingTargetId: () => ({
           ok: true,
           exceptions: [],
           visibleTextLength: 1,
           visualElementCount: 1,
           bodyHeight: 1,
-        };
-      }
-      this.offscreenProbeTargets.add(targetId);
-      const sessionId = await this.waitForTargetSession(targetId, 2_500);
-      const timeoutMs = Math.max(250, Math.min(4_000, Math.round(options?.timeoutMs ?? 900)));
-      const deadline = Date.now() + timeoutMs;
+        }),
+      },
+      async ({ targetId, sessionId }) => {
+        const timeoutMs = Math.max(250, Math.min(4_000, Math.round(options?.timeoutMs ?? 900)));
+        const deadline = Date.now() + timeoutMs;
 
-      // Attach event-driven load waiter before fast-path readyState probe so no load event is missed.
-      const loadWaitPromise = this.waitForOffscreenTargetLoad(targetId, timeoutMs);
-      let metrics = await this.evaluateOffscreenProbeMetrics(
-        sessionId,
-        Math.max(150, deadline - Date.now()),
-      );
+        // Attach event-driven load waiter before fast-path readyState probe so no load event is missed.
+        const loadWaitPromise = this.waitForOffscreenTargetLoad(targetId, timeoutMs);
+        let metrics = await this.evaluateOffscreenProbeMetrics(
+          sessionId,
+          Math.max(150, deadline - Date.now()),
+        );
 
-      if (metrics?.readyState === 'complete') {
-        this.clearOffscreenLoadWaiter(targetId);
-      } else {
-        const waitOutcome = await loadWaitPromise;
-        this.clearOffscreenLoadWaiter(targetId);
-        if (waitOutcome !== 'destroyed' && waitOutcome !== 'disconnected') {
-          const remainingMs = Math.max(0, deadline - Date.now());
-          const settledMetrics = await this.evaluateOffscreenProbeMetrics(
-            sessionId,
-            Math.max(150, remainingMs),
-          );
-          if (settledMetrics) {
-            metrics = settledMetrics;
+        if (metrics?.readyState === 'complete') {
+          this.clearOffscreenLoadWaiter(targetId);
+        } else {
+          const waitOutcome = await loadWaitPromise;
+          this.clearOffscreenLoadWaiter(targetId);
+          if (waitOutcome !== 'destroyed' && waitOutcome !== 'disconnected') {
+            const remainingMs = Math.max(0, deadline - Date.now());
+            const settledMetrics = await this.evaluateOffscreenProbeMetrics(
+              sessionId,
+              Math.max(150, remainingMs),
+            );
+            if (settledMetrics) {
+              metrics = settledMetrics;
+            }
           }
         }
-      }
 
-      const diag = this.diagnostics.getConsoleLogs(targetId, { limit: 20 });
-      const exceptions = diag.entries
-        .filter((e) => e.level === 'exception')
-        .map((e) => redactSecretText(e.text).slice(0, 220))
-        .filter(Boolean);
+        const diag = this.diagnostics.getConsoleLogs(targetId, { limit: 20 });
+        const exceptions = diag.entries
+          .filter((e) => e.level === 'exception')
+          .map((e) => redactSecretText(e.text).slice(0, 220))
+          .filter(Boolean);
 
-      const visibleTextLength = metrics?.visibleTextLength ?? 0;
-      const visualElementCount = metrics?.visualElementCount ?? 0;
-      const bodyHeight = metrics?.bodyHeight ?? 0;
+        const visibleTextLength = metrics?.visibleTextLength ?? 0;
+        const visualElementCount = metrics?.visualElementCount ?? 0;
+        const bodyHeight = metrics?.bodyHeight ?? 0;
 
-      if (exceptions.length > 0) {
+        if (exceptions.length > 0) {
+          return {
+            ok: false,
+            exceptions,
+            visibleTextLength,
+            visualElementCount,
+            bodyHeight,
+            reason: `Uncaught JS exception: ${exceptions.slice(0, 2).join(' | ')}`,
+          };
+        }
+        if (metrics?.readyState === 'complete' && visibleTextLength === 0 && visualElementCount === 0) {
+          return {
+            ok: false,
+            exceptions: [],
+            visibleTextLength: 0,
+            visualElementCount: 0,
+            bodyHeight,
+            reason: 'Page rendered completely blank (0 visible text and 0 visual elements after load).',
+          };
+        }
+
         return {
-          ok: false,
-          exceptions,
+          ok: true,
+          exceptions: [],
           visibleTextLength,
           visualElementCount,
           bodyHeight,
-          reason: `Uncaught JS exception: ${exceptions.slice(0, 2).join(' | ')}`,
         };
-      }
-      if (metrics?.readyState === 'complete' && visibleTextLength === 0 && visualElementCount === 0) {
-        return {
-          ok: false,
-          exceptions: [],
-          visibleTextLength: 0,
-          visualElementCount: 0,
-          bodyHeight,
-          reason: 'Page rendered completely blank (0 visible text and 0 visual elements after load).',
-        };
-      }
-
-      return {
-        ok: true,
-        exceptions: [],
-        visibleTextLength,
-        visualElementCount,
-        bodyHeight,
-      };
-    } finally {
-      if (targetId) {
-        this.clearOffscreenLoadWaiter(targetId);
-        this.offscreenLoadedTargets.delete(targetId);
-        this.offscreenProbeMainFrames.delete(targetId);
-        this.closingTargets.add(targetId);
-        await this.sendRaw('Target.closeTarget', { targetId }, undefined, 1_500).catch(
-          () => undefined,
-        );
-        this.diagnostics.deleteTarget(targetId);
-        this.offscreenProbeTargets.delete(targetId);
-        this.closingTargets.delete(targetId);
-      }
-      this.releaseOffscreenProbeSlot();
-    }
+      },
+    );
   }
 
   /**
@@ -2482,32 +2508,26 @@ export class HostBrowserManager {
       zeroSizeVisuals: number;
     }
 
-    let targetId = '';
-    try {
-      const created = (await this.sendRaw('Target.createTarget', {
-        url: 'about:blank',
-        background: true,
-      })) as { targetId?: string };
-      targetId = typeof created?.targetId === 'string' ? created.targetId.trim() : '';
-      if (!targetId) {
-        return {
+    return this.withOffscreenProbeTarget<OffscreenPageVerificationResult>(
+      {
+        initialUrl: 'about:blank#__hi0_offscreen_probe=1',
+        sessionTimeoutMs: 3_000,
+        onMissingTargetId: () => ({
           ok: false,
           exceptions: [],
           visibleTextLength: 0,
           visualElementCount: 0,
           bodyHeight: 0,
           reason: 'Failed to create offscreen CDP target.',
-        };
-      }
-      this.offscreenProbeTargets.add(targetId);
-      const sessionId = await this.waitForTargetSession(targetId, 3_000);
-
-      await this.sendRaw(
-        'Emulation.setDeviceMetricsOverride',
-        { width, height, deviceScaleFactor: 1, mobile: width <= 480 },
-        sessionId,
-        1_500,
-      ).catch(() => undefined);
+        }),
+      },
+      async ({ targetId, sessionId }) => {
+        await this.sendRaw(
+          'Emulation.setDeviceMetricsOverride',
+          { width, height, deviceScaleFactor: 1, mobile: width <= 480 },
+          sessionId,
+          1_500,
+        ).catch(() => undefined);
 
       if (theme === 'light' || theme === 'dark') {
         await this.sendRaw(
@@ -2830,17 +2850,7 @@ export class HostBrowserManager {
         ...(actionResults.length > 0 ? { actionResults } : {}),
         ...(reasons.length > 0 ? { reason: reasons.join('; ') } : {}),
       };
-    } finally {
-      if (targetId) {
-        this.closingTargets.add(targetId);
-        await this.sendRaw('Target.closeTarget', { targetId }, undefined, 1_500).catch(
-          () => undefined,
-        );
-        this.diagnostics.deleteTarget(targetId);
-        this.offscreenProbeTargets.delete(targetId);
-        this.closingTargets.delete(targetId);
-      }
-    }
+    });
   }
 
   async stop(graceMs?: number): Promise<void> {
@@ -3508,7 +3518,7 @@ export class HostBrowserManager {
       Boolean(params.waitingForDebugger),
     );
     this.sessionReady.set(sessionId, ready);
-    if (info.type === 'page' && !info.url?.startsWith('devtools://')) {
+    if (!isOffscreenProbe && info.type === 'page' && !info.url?.startsWith('devtools://')) {
       void ready.then(() => {
         if (
           this.isRunning() &&
@@ -4796,7 +4806,7 @@ export class HostBrowserManager {
         fromSurface: true,
       };
       if (format === 'jpeg') {
-        params.quality = Math.max(10, Math.min(100, Math.round(options?.quality ?? 86)));
+        params.quality = Math.max(10, Math.min(100, Math.round(options?.quality ?? 94)));
       }
       const res = (await this.sendRaw('Page.captureScreenshot', params, resolved.sessionId)) as {
         data?: string;

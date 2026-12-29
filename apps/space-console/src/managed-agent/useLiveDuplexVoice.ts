@@ -20,6 +20,7 @@ import {
 } from './live-mic-capture';
 import {
   dispatchWebRtcDataChannelSend,
+  getFatalLiveErrorCodeForCloseCode,
   isFatalLiveErrorCode,
   LiveTransportSupervisor,
   WebSocketReadinessTracker,
@@ -73,6 +74,7 @@ import {
   accumulateAssistantTranscriptOutput,
   ActiveDeliverableContextSync,
   applyLiveOutputUpdate,
+  AssistantCaptionSyncScheduler,
   attachAudioContextResumeGuard,
   attachMicDisconnectRecovery,
   buildManagedLiveWebSocketUrl,
@@ -96,6 +98,7 @@ import {
   VOICE_ERROR_CODE_TO_KEY,
   WEBRTC_REMOTE_SPEECH_HANGOVER_MS,
   WEBRTC_REMOTE_SPEECH_RMS_THRESHOLD,
+  type AssistantCaptionSyncEntry,
   type AssistantTranscriptAccumulatorState,
   type GracefulHangupState,
   type LiveVoiceDesktopSpawnedInfo,
@@ -108,6 +111,30 @@ export type {
   UseLiveDuplexVoiceOptions,
   UseLiveDuplexVoiceResult,
 };
+
+export function hasActiveLiveVoiceTakeoverResources(refs: {
+  ws: unknown;
+  webrtcClient: unknown;
+  fallbackCtx: unknown;
+  mediaStream: unknown;
+  transportSupervisor: unknown;
+  wsReadiness: unknown;
+  pendingFallbackSink: unknown;
+  prewarmedMic: unknown;
+  preUnlockedAudioCtx: unknown;
+}): boolean {
+  return Boolean(
+    refs.ws ||
+      refs.webrtcClient ||
+      refs.fallbackCtx ||
+      refs.mediaStream ||
+      refs.transportSupervisor ||
+      refs.wsReadiness ||
+      refs.pendingFallbackSink ||
+      refs.prewarmedMic ||
+      refs.preUnlockedAudioCtx,
+  );
+}
 
 export function useLiveDuplexVoice(
   options: UseLiveDuplexVoiceOptions,
@@ -262,139 +289,41 @@ export function useLiveDuplexVoice(
   // Audio-synced assistant subtitle release gate: holds pre-voice transcript tokens until the
   // first voiced PCM frame begins playing, and aligns subsequent deltas to real speaker playout
   // latency (`sink.getEstimatedPlayoutLatencyMs()`) so captions never jump ahead of speech.
-  const assistantCaptionSyncRef = useRef<{
-    queryId: string;
-    voicedSeen: boolean;
-    lastVoicedAtMs: number;
-    staged: Array<{
-      assistantText?: string;
-      captionText?: string;
-      isFinal: boolean;
-      updatedAt: number;
-    }>;
-    fallbackTimer: ReturnType<typeof setTimeout> | null;
-    timers: Set<ReturnType<typeof setTimeout>>;
-  }>({
-    queryId: '',
-    voicedSeen: false,
-    lastVoicedAtMs: 0,
-    staged: [],
-    fallbackTimer: null,
-    timers: new Set(),
-  });
+  const assistantCaptionSyncRef = useRef<AssistantCaptionSyncScheduler | null>(null);
+  if (!assistantCaptionSyncRef.current) {
+    assistantCaptionSyncRef.current = new AssistantCaptionSyncScheduler({
+      onRelease: (entry) => {
+        if (!mountedRef.current) return;
+        transcriptBatcherRef.current?.enqueueOutput({
+          assistantText: entry.assistantText,
+          captionText: entry.captionText,
+          isFinal: entry.isFinal,
+          updatedAt: Date.now(),
+        });
+      },
+    });
+  }
   const clearAssistantCaptionSync = useCallback(() => {
-    const sync = assistantCaptionSyncRef.current;
-    if (sync.fallbackTimer) {
-      clearTimeout(sync.fallbackTimer);
-      sync.fallbackTimer = null;
-    }
-    for (const timer of sync.timers) {
-      clearTimeout(timer);
-    }
-    sync.timers.clear();
-    sync.staged.length = 0;
-    sync.queryId = '';
-    sync.voicedSeen = false;
+    assistantCaptionSyncRef.current?.clear();
   }, []);
-  const releaseAssistantCaptionEntry = useCallback(
-    (entry: {
-      assistantText?: string;
-      captionText?: string;
-      isFinal: boolean;
-      updatedAt: number;
-    }) => {
-      if (!mountedRef.current) return;
-      transcriptBatcherRef.current?.enqueueOutput({
-        assistantText: entry.assistantText,
-        captionText: entry.captionText,
-        isFinal: entry.isFinal,
-        updatedAt: Date.now(),
+  const scheduleSyncedAssistantCaption = useCallback(
+    (queryId: string, entry: AssistantCaptionSyncEntry) => {
+      const sink = fallbackSinkRef.current;
+      // Silent/muted mode or direct WebRTC RTP: emit immediately without WS audio-queue staging.
+      const immediate = silentModeRef.current || !sink || sink.currentVolume <= 0.001;
+      assistantCaptionSyncRef.current?.schedule(queryId, entry, {
+        immediate,
+        estimatedPlayoutLatencyMs: immediate ? 0 : sink.getEstimatedPlayoutLatencyMs(),
       });
     },
     [],
   );
-  const scheduleSyncedAssistantCaption = useCallback(
-    (
-      queryId: string,
-      entry: {
-        assistantText?: string;
-        captionText?: string;
-        isFinal: boolean;
-        updatedAt: number;
-      },
-    ) => {
-      const sink = fallbackSinkRef.current;
-      // Silent/muted mode or direct WebRTC RTP: emit immediately without WS audio-queue staging.
-      if (silentModeRef.current || !sink || sink.currentVolume <= 0.001) {
-        releaseAssistantCaptionEntry(entry);
-        return;
-      }
-      const sync = assistantCaptionSyncRef.current;
-      if (sync.queryId !== queryId) {
-        if (sync.fallbackTimer) {
-          clearTimeout(sync.fallbackTimer);
-          sync.fallbackTimer = null;
-        }
-        sync.staged.length = 0;
-        sync.queryId = queryId;
-        // Consider audio already voiced for this queryId if voiced PCM arrived in the last 350ms
-        sync.voicedSeen = Date.now() - sync.lastVoicedAtMs <= 350;
-      }
-      if (!sync.voicedSeen) {
-        sync.staged.push(entry);
-        if (!sync.fallbackTimer) {
-          sync.fallbackTimer = setTimeout(() => {
-            sync.fallbackTimer = null;
-            if (!mountedRef.current || sync.staged.length === 0) return;
-            sync.voicedSeen = true;
-            const queued = sync.staged.splice(0, sync.staged.length);
-            for (const item of queued) {
-              releaseAssistantCaptionEntry(item);
-            }
-          }, 1_450);
-        }
-        return;
-      }
-      const delayMs = Math.max(0, Math.min(1_200, sink.getEstimatedPlayoutLatencyMs()));
-      if (delayMs <= 20) {
-        releaseAssistantCaptionEntry(entry);
-        return;
-      }
-      const timer = setTimeout(() => {
-        sync.timers.delete(timer);
-        releaseAssistantCaptionEntry(entry);
-      }, delayMs);
-      sync.timers.add(timer);
-    },
-    [releaseAssistantCaptionEntry],
-  );
   const notifyVoicedOutputAudioArrived = useCallback(() => {
-    const sync = assistantCaptionSyncRef.current;
-    sync.lastVoicedAtMs = Date.now();
-    if (sync.voicedSeen) return;
-    sync.voicedSeen = true;
-    if (sync.fallbackTimer) {
-      clearTimeout(sync.fallbackTimer);
-      sync.fallbackTimer = null;
-    }
-    if (sync.staged.length === 0) return;
     const sink = fallbackSinkRef.current;
-    const baseDelayMs = sink
-      ? Math.max(0, Math.min(900, sink.getEstimatedPlayoutLatencyMs()))
-      : 0;
-    const queued = sync.staged.splice(0, sync.staged.length);
-    const lastEntry = queued[queued.length - 1];
-    if (!lastEntry) return;
-    if (baseDelayMs <= 20) {
-      releaseAssistantCaptionEntry(lastEntry);
-      return;
-    }
-    const timer = setTimeout(() => {
-      sync.timers.delete(timer);
-      releaseAssistantCaptionEntry(lastEntry);
-    }, baseDelayMs);
-    sync.timers.add(timer);
-  }, [releaseAssistantCaptionEntry]);
+    assistantCaptionSyncRef.current?.notifyVoicedAudio(
+      sink ? sink.getEstimatedPlayoutLatencyMs() : 0,
+    );
+  }, []);
   const serverConfirmedVoiceRef = useRef<Hi0ClientVoiceId>(getPreferredLiveVoice());
   const [silentMode, setSilentMode] = useState(false);
   const silentModeRef = useRef(false);
@@ -763,9 +692,7 @@ export function useLiveDuplexVoice(
       const silent = Boolean(opts?.silent);
       triggerLivePreconnectPrewarm({ bootstrap: true, force: true });
       if (silent || typeof window === 'undefined') return;
-      const AudioCtxCtor =
-        window.AudioContext ??
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      const AudioCtxCtor = window.AudioContext;
       if (AudioCtxCtor) {
         try {
           let ctx = preUnlockedAudioCtxRef.current;
@@ -1021,8 +948,25 @@ export function useLiveDuplexVoice(
   }, [releaseAllResources, voiceLevelChannel]);
 
   const stopSilentlyForTakeover = useCallback(() => {
-    if (!wsRef.current && !webrtcClientRef.current && !fallbackCtxRef.current && !mediaStreamRef.current) {
+    if (
+      !hasActiveLiveVoiceTakeoverResources({
+        ws: wsRef.current,
+        webrtcClient: webrtcClientRef.current,
+        fallbackCtx: fallbackCtxRef.current,
+        mediaStream: mediaStreamRef.current,
+        transportSupervisor: transportSupervisorRef.current,
+        wsReadiness: wsReadinessRef.current,
+        pendingFallbackSink: pendingFallbackSinkRef.current,
+        prewarmedMic: prewarmedMicRef.current,
+        preUnlockedAudioCtx: preUnlockedAudioCtxRef.current,
+      })
+    ) {
       return;
+    }
+    const unclaimedCtx = preUnlockedAudioCtxRef.current;
+    preUnlockedAudioCtxRef.current = null;
+    if (unclaimedCtx && unclaimedCtx.state !== 'closed') {
+      closeAudioContextTracked(unclaimedCtx);
     }
     releaseAllResources({ playStopChime: false });
     abortUnfinishedSpatialDeliverable();
@@ -1039,7 +983,7 @@ export function useLiveDuplexVoice(
     setActiveTransport(null);
     playbackBlockedRef.current = false;
     setPlaybackBlocked(false);
-  }, [releaseAllResources, voiceLevelChannel]);
+  }, [closeAudioContextTracked, preUnlockedAudioCtxRef, releaseAllResources, voiceLevelChannel]);
 
   const liveVoiceTabIdRef = useRef<string>(
     `lv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
@@ -1309,11 +1253,7 @@ export function useLiveDuplexVoice(
         return;
       }
 
-      const AudioCtxCtor =
-        typeof window !== 'undefined'
-          ? (window.AudioContext ??
-            (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext)
-          : undefined;
+      const AudioCtxCtor = typeof window !== 'undefined' ? window.AudioContext : undefined;
 
       // Synchronously unlock WebAudio inside the initiating user-gesture click stack before any await
       // so Safari/WebKit/Chromium autoplay policies never stall first-boot voice playback.
@@ -2134,6 +2074,7 @@ export function useLiveDuplexVoice(
             if (cleanFull) {
               clearCompletedPrevAssistant = assistantTurnFinalRef.current;
               if (clearCompletedPrevAssistant) {
+                clearAssistantCaptionSync();
                 assistantTurnFinalRef.current = false;
                 assistantTranscriptStateRef.current = {
                   queryId: '',
@@ -2439,7 +2380,11 @@ export function useLiveDuplexVoice(
             return;
           }
           case 'live.error': {
-            const code = typeof msg.code === 'string' ? msg.code : 'live_error';
+            const rawCode = typeof msg.code === 'string' ? msg.code : 'live_error';
+            const code =
+              rawCode.trim().toLowerCase() === 'missing_api_key'
+                ? 'gemini_api_key_required'
+                : rawCode;
             const errText =
               typeof msg.error === 'string' && msg.error
                 ? msg.error
@@ -2540,9 +2485,12 @@ export function useLiveDuplexVoice(
           }
           if (outcome === 'fatal') {
             reportTerminalTransportError(
-              ev.code === 4400 ? 'gemini_api_key_required' : 'live_error',
+              getFatalLiveErrorCodeForCloseCode(ev.code) ?? lastLiveError?.code ?? 'live_error',
               closeReason,
             );
+            if (ev.code === 4400 && !configured) {
+              onOpenAgentSettings?.();
+            }
             return;
           }
           releaseAllResources();

@@ -29,6 +29,7 @@ import type { ViewportObstacleBox } from '../components/spatial-browser-canvas';
 import { useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { lazyWithReload } from '../lib/lazy-with-reload';
+import { useDocumentTheme } from '../lib/use-document-theme';
 import { ChromeButton, InertLayer, Textarea, useLiveAnnouncer } from '../ui';
 import {
   BOOTSTRAP_TRY_MISSIONS,
@@ -158,14 +159,17 @@ import {
   ORB_EDGE_MARGIN_PX,
   ORB_RADIUS_PX,
   ORB_TOP_CLEARANCE_PX,
-  readPersistedRail,
   resolveMagneticAnchorPoints,
+  resolveNextMagneticAnchorForArrowKey,
   resolveOrbPrimaryAction,
+  resolveRailForMagneticAnchor,
   resolveSafeRailPoint,
   shouldCollapsePastedTextToChip,
   shouldObserveRemoteTurnInWindow,
   shouldOrbClickToggleVoice,
   snapPointToMagneticAnchor,
+  SPIRIT_ORB_ANCHOR_LABEL_KEYS,
+  usePersistedOrbRail,
   writePersistedRail,
   type SpiritOrbAnchor,
   type SpiritOrbRailPosition,
@@ -393,7 +397,7 @@ export function SpiritOrbDock({
     [onStageChange],
   );
 
-  const [rail, setRail] = useState<SpiritOrbRailPosition>(() => readPersistedRail());
+  const rail = usePersistedOrbRail();
   const [viewport, setViewport] = useState<ViewportSize>(() => getViewportSize());
   const [orbHovered, setOrbHovered] = useState(false);
   const [composerFocused, setComposerFocused] = useState(false);
@@ -541,27 +545,7 @@ export function SpiritOrbDock({
     }
   }, [bootstrapPhase, focusCapsuleInput, onOpenTextVenue, requestedStage, setStage]);
 
-  const [docTheme, setDocTheme] = useState<'light' | 'dark'>(() =>
-    typeof document !== 'undefined' &&
-    document.documentElement.getAttribute('data-theme') === 'dark'
-      ? 'dark'
-      : 'light',
-  );
-
-  useEffect(() => {
-    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
-    const sync = () =>
-      setDocTheme(
-        document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light',
-      );
-    sync();
-    const obs = new MutationObserver(sync);
-    obs.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['data-theme'],
-    });
-    return () => obs.disconnect();
-  }, []);
+  const docTheme = useDocumentTheme();
 
   const resolvedOrbStyle = useMemo(
     () => resolveThemeAwareOrbStyle(orbStyle ?? DEFAULT_ORB_STYLE, docTheme),
@@ -2412,15 +2396,64 @@ export function SpiritOrbDock({
     const snapped = snapPointToMagneticAnchor(dropX, dropY, currentVp, {
       topIslandVisible: topBannerVisible,
     });
-    setRail(snapped.rail);
     writePersistedRail(snapped.rail, snapped.anchor);
     setDragOffset(null);
   };
 
-  const handleOrbPointerCancel = () => {
-    liveVoice.cancelPrewarmMic();
-    dragStateRef.current = null;
-    setDragOffset(null);
+  const abortOrbDrag = useCallback(
+    (pointerId?: number) => {
+      const st = dragStateRef.current;
+      if (!st) return;
+      if (pointerId !== undefined && st.pointerId !== pointerId) return;
+      dragStateRef.current = null;
+      liveCancelPrewarmMic();
+      const orbBtn = orbBtnRef.current;
+      if (orbBtn) {
+        try {
+          if (orbBtn.hasPointerCapture?.(st.pointerId)) {
+            orbBtn.releasePointerCapture(st.pointerId);
+          }
+        } catch {
+          // Ignore NotFoundError if pointer capture was already released or invalidated.
+        }
+      }
+      setDragOffset(null);
+    },
+    [liveCancelPrewarmMic],
+  );
+
+  useEffect(() => {
+    const handleWindowBlur = () => {
+      abortOrbDrag();
+    };
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        abortOrbDrag();
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('blur', handleWindowBlur);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('blur', handleWindowBlur);
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+      abortOrbDrag();
+    };
+  }, [abortOrbDrag]);
+
+  const handleOrbPointerCancel = (ev: React.PointerEvent<HTMLButtonElement>) => {
+    abortOrbDrag(ev.pointerId);
+  };
+
+  const handleOrbLostPointerCapture = (ev: React.PointerEvent<HTMLButtonElement>) => {
+    abortOrbDrag(ev.pointerId);
   };
 
   const handleOrbClick = (ev: React.MouseEvent<HTMLButtonElement>) => {
@@ -2450,6 +2483,32 @@ export function SpiritOrbDock({
 
   const { announce } = useLiveAnnouncer();
   const lastAnnouncedSidecarKeyRef = useRef<string | null>(null);
+
+  const handleOrbKeyDown = (ev: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+    if (isAbyssOrRevealing || isOnboardingHero || isBootstrapActive || stage !== 'orb') return;
+    const currentAnchor = resolveSafeRailPoint(effectiveRail, viewport, {
+      topIslandVisible: false,
+    }).anchor;
+    const nextAnchor = resolveNextMagneticAnchorForArrowKey(currentAnchor, ev.key);
+    if (!nextAnchor) return;
+    ev.preventDefault();
+    const currentVp = getViewportSize();
+    setViewport(currentVp);
+    const nextTarget = resolveRailForMagneticAnchor(nextAnchor, currentVp, {
+      topIslandVisible: topBannerVisible,
+    });
+    writePersistedRail(nextTarget.rail, nextTarget.anchor);
+    announce(
+      t('managed.orb.positionMovedAnnouncement', {
+        position: t(SPIRIT_ORB_ANCHOR_LABEL_KEYS[nextTarget.anchor]),
+      }),
+      {
+        politeness: 'polite',
+        dedupeKey: `spirit-orb:anchor:${nextTarget.anchor}`,
+      },
+    );
+  };
 
   useEffect(() => {
     if (!showOverheadSidecarCard || !latestSidecar) {
@@ -2946,7 +3005,7 @@ export function SpiritOrbDock({
             : topBannerVisible
               ? 70
               : effectiveBackdropOccluded
-                ? 16
+                ? 64
                 : 54
         }px`,
       };
@@ -2963,10 +3022,16 @@ export function SpiritOrbDock({
       className="hi0-spirit-text-receipt"
       data-occluded={effectiveBackdropOccluded ? 'true' : undefined}
       data-placement={textReceiptDockBottom ? 'bottom' : 'top'}
+      data-hidden-by-popover={subtitleSuppressed ? 'true' : undefined}
+      data-companion-open={companionOpen ? 'true' : undefined}
+      data-companion-side={companionSide}
       data-tone={
         textReceiptPalette.scrimTone !== 'none'
           ? textReceiptPalette.scrimTone
           : (wallpaperTone ?? docTheme)
+      }
+      data-scrim={
+        textReceiptPalette.scrimTone !== 'none' ? textReceiptPalette.scrimTone : undefined
       }
       data-streaming={activeTextReceipt.streaming ? 'true' : undefined}
       data-error={activeTextReceipt.error ? 'true' : undefined}
@@ -3111,6 +3176,7 @@ export function SpiritOrbDock({
         data-above-overlay={aboveOverlay ? 'true' : undefined}
         data-onboarding-hero={isOnboardingHero ? 'true' : undefined}
         data-bootstrap-phase={bootstrapPhase !== 'inactive' ? bootstrapPhase : undefined}
+        data-hi0-theme={isAbyssOrRevealing ? 'dark' : undefined}
         data-configured={configured ? 'true' : 'false'}
         data-edge={effectiveRail.edge}
         data-anchor={safePoint.anchor}
@@ -3224,35 +3290,32 @@ export function SpiritOrbDock({
               >
                 {t('managed.voice.configureKey')}
               </ChromeButton>
-            ) : (
-              <>
-                <ChromeButton
-                  type="button"
-                  className="hi0-spirit-live-caption__cta"
-                  onClick={handleToggleVoice}
-                >
-                  {t('managed.voice.retry')}
-                </ChromeButton>
-                {isBootstrapActive &&
-                (onCompleteVoiceBootstrap || onAbortVoiceBootstrapToOnboarding) ? (
-                  <ChromeButton
-                    type="button"
-                    className="hi0-spirit-live-caption__cta"
-                    onClick={handleBootstrapExitAction}
-                  >
-                    {t('onboarding.voice.continueToDesktop')}
-                  </ChromeButton>
-                ) : null}
-                <ChromeButton
-                  type="button"
-                  className="hi0-spirit-live-caption__mute"
-                  aria-label={t('common.close')}
-                  onClick={() => setDismissedVoiceError(visibleVoiceError)}
-                >
-                  <X size={12} aria-hidden="true" />
-                </ChromeButton>
-              </>
-            )}
+            ) : null}
+            <ChromeButton
+              type="button"
+              className="hi0-spirit-live-caption__cta"
+              onClick={handleToggleVoice}
+            >
+              {t('managed.voice.retry')}
+            </ChromeButton>
+            {isBootstrapActive &&
+            (onCompleteVoiceBootstrap || onAbortVoiceBootstrapToOnboarding) ? (
+              <ChromeButton
+                type="button"
+                className="hi0-spirit-live-caption__cta"
+                onClick={handleBootstrapExitAction}
+              >
+                {t('onboarding.voice.continueToDesktop')}
+              </ChromeButton>
+            ) : null}
+            <ChromeButton
+              type="button"
+              className="hi0-spirit-live-caption__mute"
+              aria-label={t('common.close')}
+              onClick={() => setDismissedVoiceError(visibleVoiceError)}
+            >
+              <X size={12} aria-hidden="true" />
+            </ChromeButton>
           </div>
         ) : null}
 
@@ -3628,6 +3691,7 @@ export function SpiritOrbDock({
                     role="tooltip"
                     data-placement={safePoint.tooltipPlacement}
                     data-halign={safePoint.horizontalAlign}
+                    onPointerEnter={scheduleHoverOpen}
                   >
                     <span
                       className="hi0-spirit-dock__hover-dot"
@@ -3693,6 +3757,8 @@ export function SpiritOrbDock({
                   onPointerMove={handleOrbPointerMove}
                   onPointerUp={handleOrbPointerUp}
                   onPointerCancel={handleOrbPointerCancel}
+                  onLostPointerCapture={handleOrbLostPointerCapture}
+                  onKeyDown={handleOrbKeyDown}
                   onClick={handleOrbClick}
                 >
                   <ZeroSpiritOrb

@@ -1819,7 +1819,7 @@ function translateAnthropicSseStream(
         buffer += decoder.decode(value, { stream: true });
         drainLines(false, controller);
       } catch (err) {
-        await reader.cancel(err).catch(() => {});
+        void reader.cancel(err).catch(() => {});
         controller.error(err);
       }
     },

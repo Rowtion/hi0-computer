@@ -130,6 +130,32 @@ class SimpleCdpClient {
     });
   }
 
+  async clickPoint(x: number, y: number): Promise<void> {
+    await this.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x,
+      y,
+      button: 'none',
+      buttons: 0,
+    });
+    await this.send('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x,
+      y,
+      button: 'left',
+      buttons: 1,
+      clickCount: 1,
+    });
+    await this.send('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x,
+      y,
+      button: 'left',
+      buttons: 0,
+      clickCount: 1,
+    });
+  }
+
   close(): void {
     try {
       this.ws.close();
@@ -710,6 +736,345 @@ createRoot(document.getElementById('root')).render(<TestHarness />);
       () => cdp!.eval<boolean>(`!document.getElementById('settings-dialog')`),
       Boolean,
     );
+  } finally {
+    cdp?.close();
+    if (chrome && chrome.exitCode === null) {
+      const exited = new Promise<void>((res) => {
+        chrome!.once('exit', () => res());
+        setTimeout(res, 1500);
+      });
+      chrome.kill('SIGTERM');
+      await exited;
+      if (chrome.exitCode === null) {
+        chrome.kill('SIGKILL');
+      }
+    }
+    await vite.close();
+    try {
+      rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    } catch {
+      // Ignore best-effort temp dir cleanup race
+    }
+  }
+});
+
+test('Onboarding header stacks above center stage, stays below drag strip, and allows clicking lower locale options on compact viewports', async (t) => {
+  const chromeBin = findChromeBinary();
+  if (!chromeBin) {
+    t.skip('No Chrome/Chromium binary available on this host');
+    return;
+  }
+
+  const harnessCode = `
+import React, { useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { OverlayDialog, Select } from '/src/ui/index.tsx';
+import { SUPPORTED_LOCALES } from '/src/i18n/index.tsx';
+import '/src/onboarding/onboarding.css';
+
+function OnboardingStackingHarness() {
+  const [langPortalContainer, setLangPortalContainer] = useState(null);
+  const [langMenuOpen, setLangMenuOpen] = useState(false);
+  const [locale, setLocale] = useState('en');
+  const [waking, setWaking] = useState(false);
+
+  const currentLocaleObj = SUPPORTED_LOCALES.find((opt) => opt.id === locale) ?? SUPPORTED_LOCALES[0];
+
+  return (
+    <OverlayDialog open aria-label="Hi0 Onboarding" asChild>
+      <div
+        className="hi0-os-ob"
+        data-waking={waking ? 'true' : undefined}
+        data-selected-locale={locale}
+      >
+        <div className="hi0-os-ob__drag-strip" aria-hidden="true" />
+        <header className="hi0-os-ob__top">
+          <div className="hi0-os-ob__mark">Hi0 Computer</div>
+          <div className="hi0-os-ob__top-actions">
+            <div className="hi0-os-ob__lang-wrap" ref={setLangPortalContainer}>
+              <Select.Root
+                open={langMenuOpen}
+                onOpenChange={setLangMenuOpen}
+                value={locale}
+                onValueChange={setLocale}
+              >
+                <Select.Trigger className="hi0-os-ob__lang-btn" aria-label="Language">
+                  <Select.Value>{currentLocaleObj.autonym}</Select.Value>
+                </Select.Trigger>
+                <Select.Portal container={langPortalContainer ?? undefined}>
+                  <Select.Content
+                    className="hi0-os-ob__lang-menu"
+                    position="popper"
+                    align="end"
+                    sideOffset={8}
+                    aria-label="Language"
+                  >
+                    <Select.Viewport>
+                      {SUPPORTED_LOCALES.map((opt) => (
+                        <Select.Item
+                          key={opt.id}
+                          value={opt.id}
+                          className="hi0-os-ob__lang-opt"
+                          data-locale-id={opt.id}
+                        >
+                          <Select.ItemText>{opt.autonym}</Select.ItemText>
+                        </Select.Item>
+                      ))}
+                    </Select.Viewport>
+                  </Select.Content>
+                </Select.Portal>
+              </Select.Root>
+            </div>
+          </div>
+        </header>
+
+        <main id="hi0-onboarding-main" className="hi0-os-ob__center" tabIndex={-1}>
+          <h1 className="hi0-os-ob__title">Meet your Hi0 Computer</h1>
+          <p className="hi0-os-ob__subtitle">Compact viewport tall step content overlapping the language menu.</p>
+          <div className="hi0-os-ob__mount" data-shown="true">
+            <div style={{ minHeight: '280px', width: '100%', background: 'var(--ob-card-bg)', borderRadius: '16px' }}>
+              <button id="toggle-waking" type="button" onClick={() => setWaking((v) => !v)}>Toggle Waking</button>
+            </div>
+          </div>
+        </main>
+      </div>
+    </OverlayDialog>
+  );
+}
+
+createRoot(document.getElementById('root')).render(<OnboardingStackingHarness />);
+`;
+
+  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-ob-stacking-test-'));
+  const vite = await createViteServer({
+    root: consoleRoot,
+    cacheDir: resolve(consoleRoot, 'node_modules/.vite-test-overlay'),
+    logLevel: 'silent',
+    optimizeDeps: {
+      entries: ['index.html', 'src/ui/index.tsx'],
+    },
+    server: {
+      port: 41000 + Math.floor(Math.random() * 5000),
+      strictPort: false,
+      host: '127.0.0.1',
+    },
+    plugins: [
+      {
+        name: 'onboarding-stacking-test-harness',
+        configureServer(server) {
+          server.middlewares.use(async (req, res, next) => {
+            if (req.url === '/__onboarding_stacking_test__.html') {
+              const rawHtml =
+                '<!doctype html><html><body style="margin:0"><div id="root"></div><script type="module" src="/__onboarding_stacking_test__.tsx"></script></body></html>';
+              const html = await server.transformIndexHtml(req.url, rawHtml);
+              res.setHeader('Content-Type', 'text/html; charset=utf-8');
+              res.end(html);
+              return;
+            }
+            next();
+          });
+        },
+        resolveId(id) {
+          if (id === '/__onboarding_stacking_test__.tsx') return '/__onboarding_stacking_test__.tsx';
+          return null;
+        },
+        load(id) {
+          if (id === '/__onboarding_stacking_test__.tsx') return harnessCode;
+          return null;
+        },
+      },
+    ],
+  });
+
+  let chrome: ChildProcess | null = null;
+  let cdp: SimpleCdpClient | null = null;
+
+  try {
+    await vite.listen();
+    const addr = vite.httpServer?.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const cdpPort = 39200 + Math.floor(Math.random() * 1000);
+    chrome = spawn(
+      chromeBin,
+      [
+        '--headless=new',
+        '--no-sandbox',
+        '--disable-gpu',
+        '--disable-dev-shm-usage',
+        `--remote-debugging-port=${cdpPort}`,
+        `--user-data-dir=${userDataDir}`,
+        `${baseUrl}/__onboarding_stacking_test__.html`,
+      ],
+      { stdio: 'ignore' },
+    );
+
+    const targets = await waitFor(
+      async () => {
+        try {
+          const r = await fetch(`http://127.0.0.1:${cdpPort}/json`);
+          if (!r.ok) return [];
+          return (await r.json()) as Array<{ type: string; webSocketDebuggerUrl?: string; url?: string }>;
+        } catch {
+          return [];
+        }
+      },
+      (list) => list.some((item) => item.type === 'page' && Boolean(item.webSocketDebuggerUrl)),
+      10_000,
+    );
+    const pageTarget = targets.find((item) => item.type === 'page' && item.webSocketDebuggerUrl);
+    assert.ok(pageTarget?.webSocketDebuggerUrl, 'Chrome page CDP target should be available');
+
+    cdp = await SimpleCdpClient.connect(pageTarget.webSocketDebuggerUrl);
+    await cdp.send('Runtime.enable');
+    await cdp.send('Page.enable');
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 760,
+      height: 480,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+
+    const mounted = await waitFor(
+      () => cdp!.eval<boolean>(`Boolean(document.querySelector('.hi0-os-ob__lang-btn'))`),
+      Boolean,
+      25_000,
+    );
+    assert.equal(mounted, true, 'Onboarding stacking harness should mount');
+
+    // 1. Verify explicit stacking context ordering: drag-strip (10) > top (2) > center (1)
+    const stacking = await cdp.eval<{
+      dragZ: number;
+      topPosition: string;
+      topZ: number;
+      centerPosition: string;
+      centerZ: number;
+    }>(`(() => {
+      const drag = getComputedStyle(document.querySelector('.hi0-os-ob__drag-strip'));
+      const top = getComputedStyle(document.querySelector('.hi0-os-ob__top'));
+      const center = getComputedStyle(document.querySelector('.hi0-os-ob__center'));
+      return {
+        dragZ: Number(drag.zIndex),
+        topPosition: top.position,
+        topZ: Number(top.zIndex),
+        centerPosition: center.position,
+        centerZ: Number(center.zIndex),
+      };
+    })()`);
+    assert.equal(stacking.dragZ, 10, '.hi0-os-ob__drag-strip must remain at z-index 10');
+    assert.equal(stacking.topPosition, 'relative', '.hi0-os-ob__top must declare position: relative');
+    assert.equal(stacking.topZ, 2, '.hi0-os-ob__top must declare z-index: 2');
+    assert.equal(stacking.centerPosition, 'relative', '.hi0-os-ob__center must declare position: relative');
+    assert.equal(stacking.centerZ, 1, '.hi0-os-ob__center must declare z-index: 1');
+    assert.ok(
+      stacking.dragZ > stacking.topZ && stacking.topZ > stacking.centerZ,
+      'Stacking order must satisfy drag-strip > top > center',
+    );
+
+    // 2. Open language menu and verify lower locale option overlaps center stage and receives pointer clicks
+    const btnRect = await cdp.eval<{ x: number; y: number }>(`(() => {
+      const rect = document.querySelector('.hi0-os-ob__lang-btn').getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    })()`);
+    await cdp.clickPoint(btnRect.x, btnRect.y);
+
+    const menuOpen = await waitFor(
+      () => cdp!.eval<boolean>(`Boolean(document.querySelector('.hi0-os-ob__lang-menu'))`),
+      Boolean,
+      5000,
+    );
+    assert.equal(menuOpen, true, 'Language menu should open');
+
+    // Wait briefly for pop-in animation to settle
+    await new Promise((r) => setTimeout(r, 220));
+
+    const targetOption = await cdp.eval<{
+      localeId: string;
+      cx: number;
+      cy: number;
+      overlapsCenter: boolean;
+      hitLocaleId: string | null;
+      hitClassName: string;
+    }>(`(() => {
+      const menu = document.querySelector('.hi0-os-ob__lang-menu');
+      const menuRect = menu.getBoundingClientRect();
+      const centerRect = document.querySelector('.hi0-os-ob__center').getBoundingClientRect();
+      const opts = Array.from(document.querySelectorAll('.hi0-os-ob__lang-opt'));
+      // Pick the lowest option visible inside the menu viewport that overlaps .hi0-os-ob__center
+      let chosen = null;
+      for (const opt of opts) {
+        const r = opt.getBoundingClientRect();
+        const cy = r.top + r.height / 2;
+        const cx = r.left + r.width / 2;
+        if (
+          r.height > 0 &&
+          cy >= menuRect.top + 4 &&
+          cy <= menuRect.bottom - 4 &&
+          cy >= centerRect.top + 4 &&
+          cy <= centerRect.bottom - 4 &&
+          opt.getAttribute('data-locale-id') !== 'en'
+        ) {
+          chosen = { opt, cx, cy, overlapsCenter: true };
+        }
+      }
+      if (!chosen) return { localeId: '', cx: 0, cy: 0, overlapsCenter: false, hitLocaleId: null, hitClassName: '' };
+      const hitEl = document.elementFromPoint(chosen.cx, chosen.cy);
+      const hitOpt = hitEl?.closest('.hi0-os-ob__lang-opt') ?? null;
+      return {
+        localeId: chosen.opt.getAttribute('data-locale-id') ?? '',
+        cx: chosen.cx,
+        cy: chosen.cy,
+        overlapsCenter: chosen.overlapsCenter,
+        hitLocaleId: hitOpt?.getAttribute('data-locale-id') ?? null,
+        hitClassName: hitEl ? String(hitEl.className || hitEl.tagName) : '',
+      };
+    })()`);
+
+    assert.equal(targetOption.overlapsCenter, true, 'Lower locale option must overlap .hi0-os-ob__center on compact viewport');
+    assert.ok(targetOption.localeId, 'Target lower locale option must exist');
+    assert.equal(
+      targetOption.hitLocaleId,
+      targetOption.localeId,
+      `Hit-testing lower locale option must hit .hi0-os-ob__lang-opt instead of "${targetOption.hitClassName}"`,
+    );
+
+    await cdp.clickPoint(targetOption.cx, targetOption.cy);
+    const selectedLocale = await waitFor(
+      () => cdp!.eval<string | null>(`document.querySelector('.hi0-os-ob')?.getAttribute('data-selected-locale') ?? null`),
+      (val) => val === targetOption.localeId,
+      4000,
+    );
+    assert.equal(
+      selectedLocale,
+      targetOption.localeId,
+      'Clicking lower locale option overlapping center stage must select that locale',
+    );
+
+    // 3. Edge case: drag-strip remains above header on macOS and Windows shells
+    for (const shell of ['macos', 'windows'] as const) {
+      const dragHit: boolean = await cdp.eval<boolean>(`(() => {
+        document.documentElement.setAttribute('data-hi0-shell', '${shell}');
+        const hit = document.elementFromPoint(200, 18);
+        return Boolean(hit?.classList.contains('hi0-os-ob__drag-strip'));
+      })()`);
+      assert.equal(dragHit, true, `.hi0-os-ob__drag-strip must receive pointer hit-tests on ${shell} shell`);
+    }
+    await cdp.eval(`document.documentElement.removeAttribute('data-hi0-shell')`);
+
+    // 4. Edge case: data-waking="true" keeps both header and center non-interactive
+    await cdp.eval(`document.getElementById('toggle-waking').click()`);
+    const wakingPointerEvents = await waitFor(
+      () =>
+        cdp!.eval<{ top: string; center: string }>(`({
+          top: getComputedStyle(document.querySelector('.hi0-os-ob__top')).pointerEvents,
+          center: getComputedStyle(document.querySelector('.hi0-os-ob__center')).pointerEvents,
+        })`),
+      (s) => s.top === 'none' && s.center === 'none',
+      3000,
+    );
+    assert.equal(wakingPointerEvents.top, 'none', '.hi0-os-ob__top must be pointer-events: none when waking');
+    assert.equal(wakingPointerEvents.center, 'none', '.hi0-os-ob__center must be pointer-events: none when waking');
   } finally {
     cdp?.close();
     if (chrome && chrome.exitCode === null) {

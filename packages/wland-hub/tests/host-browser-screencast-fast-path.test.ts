@@ -53,6 +53,18 @@ interface MockCdpHarness {
 
 const nativeJsonParse = JSON.parse;
 
+async function waitFor(
+  predicate: () => boolean,
+  timeoutMs = 5_000,
+  intervalMs = 5,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) return;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+}
+
 async function createMockHostBrowser(options?: {
   viewport?: { width: number; height: number; dpr: number };
   screencastWorkerFactory?: (workerUrl: URL) => Worker;
@@ -342,7 +354,7 @@ test('handleWsMessage skips JSON.parse for backpressured, unmatched, and worker-
     const unsub = harness.mgr.subscribeFrames((f) => frames.push(f), {
       isBackpressured: () => backpressured,
     });
-    await new Promise((r) => setTimeout(r, 80));
+    await waitFor(() => harness.cdpSent.some((c) => c.method === 'Page.startScreencast'));
 
     const startSc = harness.cdpSent.find((c) => c.method === 'Page.startScreencast');
     assert.ok(startSc?.sessionId, 'Expected Page.startScreencast to be sent');
@@ -400,7 +412,12 @@ test('handleWsMessage skips JSON.parse for backpressured, unmatched, and worker-
     // Release backpressure -> deferred ACK flushes
     backpressured = false;
     harness.mgr.notifyFrameSubscriberReady();
-    await new Promise((r) => setTimeout(r, 20));
+    await waitFor(
+      () =>
+        harness.cdpSent.some(
+          (c) => c.method === 'Page.screencastFrameAck' && c.params?.sessionId === 201,
+        ),
+    );
     assert.equal(
       harness.cdpSent.filter((c) => c.method === 'Page.screencastFrameAck' && c.params?.sessionId === 201)
         .length,
@@ -418,7 +435,15 @@ test('handleWsMessage skips JSON.parse for backpressured, unmatched, and worker-
     );
     await countParse(async () => {
       ws.send(staleSessionPayload);
-      await new Promise((r) => setTimeout(r, 15));
+      await waitFor(
+        () =>
+          harness.cdpSent.some(
+            (c) =>
+              c.method === 'Page.screencastFrameAck' &&
+              c.sessionId === 'S-OTHER' &&
+              c.params?.sessionId === 202,
+          ),
+      );
     });
     assert.equal(screencastMainThreadParseCalls, 0, 'Unmatched session frame must skip JSON.parse');
     assert.equal(
@@ -446,7 +471,13 @@ test('handleWsMessage skips JSON.parse for backpressured, unmatched, and worker-
     );
     await countParse(async () => {
       ws.send(activePayload);
-      await new Promise((r) => setTimeout(r, 50));
+      await waitFor(
+        () =>
+          frames.length >= 1 &&
+          harness.cdpSent.some(
+            (c) => c.method === 'Page.screencastFrameAck' && c.params?.sessionId === 203,
+          ),
+      );
     });
     assert.equal(
       screencastMainThreadParseCalls,
@@ -484,7 +515,13 @@ test('handleWsMessage skips JSON.parse for backpressured, unmatched, and worker-
     );
     await countParse(async () => {
       ws.send(reorderedPayload);
-      await new Promise((r) => setTimeout(r, 25));
+      await waitFor(
+        () =>
+          frames.length >= 2 &&
+          harness.cdpSent.some(
+            (c) => c.method === 'Page.screencastFrameAck' && c.params?.sessionId === 204,
+          ),
+      );
     });
     assert.equal(
       screencastMainThreadParseCalls,
@@ -519,7 +556,9 @@ test('worker decode preserves monotonic ordering, bounds in-flight jobs, and dro
     await harness.mgr.newTab('https://example.com/');
     const frames: HostBrowserFrameEvent[] = [];
     const unsub1 = harness.mgr.subscribeFrames((f) => frames.push(f));
-    await new Promise((r) => setTimeout(r, 40));
+    await waitFor(
+      () => workers.length >= 1 && harness.cdpSent.some((c) => c.method === 'Page.startScreencast'),
+    );
 
     assert.equal(workers.length, 1);
     const worker = workers[0]!;
@@ -538,7 +577,8 @@ test('worker decode preserves monotonic ordering, bounds in-flight jobs, and dro
         }),
       );
     }
-    await new Promise((r) => setTimeout(r, 25));
+    await waitFor(() => worker.posted.filter((m) => !m.warmup).length >= 2);
+    await new Promise((r) => setTimeout(r, 20));
 
     const decodeJobs = worker.posted.filter((m) => !m.warmup);
     assert.equal(decodeJobs.length, 2, 'In-flight worker decode jobs must be bounded to 2');
@@ -546,7 +586,7 @@ test('worker decode preserves monotonic ordering, bounds in-flight jobs, and dro
     // Resolve job 2 BEFORE job 1 -> monotonic ordering delivers job 2 and drops stale job 1
     worker.completeJob(decodeJobs[1]!);
     worker.completeJob(decodeJobs[0]!);
-    await new Promise((r) => setTimeout(r, 15));
+    await waitFor(() => frames.length >= 1);
     assert.equal(frames.length, 1, 'Out-of-order older worker result must be dropped');
     assert.equal(frames[0]!.seq, decodeJobs[1]!.seq);
 
@@ -558,7 +598,7 @@ test('worker decode preserves monotonic ordering, bounds in-flight jobs, and dro
         params: { sessionId: 310, data: jpegB64, metadata: { deviceWidth: 1280, deviceHeight: 800 } },
       }),
     );
-    await new Promise((r) => setTimeout(r, 20));
+    await waitFor(() => worker.posted.filter((m) => !m.warmup).length >= 3);
     const subChangeJob = worker.posted.filter((m) => !m.warmup).at(-1)!;
     const framesBeforeSubChange = frames.length;
     const unsub2 = harness.mgr.subscribeFrames(() => undefined);
@@ -579,7 +619,7 @@ test('worker decode preserves monotonic ordering, bounds in-flight jobs, and dro
         params: { sessionId: 311, data: jpegB64, metadata: { deviceWidth: 1280, deviceHeight: 800 } },
       }),
     );
-    await new Promise((r) => setTimeout(r, 20));
+    await waitFor(() => worker.posted.filter((m) => !m.warmup).length >= 4);
     const tabChangeJob = worker.posted.filter((m) => !m.warmup).at(-1)!;
     const framesBeforeTabChange = frames.length;
     await harness.mgr.newTab('https://example.org/');
@@ -619,7 +659,7 @@ test('doSyncScreencast(true) overlaps resize and self-heal restarts without drop
     await harness.mgr.newTab('https://example.com/');
     const frames: HostBrowserFrameEvent[] = [];
     const unsub = harness.mgr.subscribeFrames((f) => frames.push(f));
-    await new Promise((r) => setTimeout(r, 80));
+    await waitFor(() => harness.cdpSent.some((c) => c.method === 'Page.startScreencast'));
 
     const activeSid = harness.cdpSent.find((c) => c.method === 'Page.startScreencast')?.sessionId!;
     assert.ok(activeSid);
@@ -630,7 +670,7 @@ test('doSyncScreencast(true) overlaps resize and self-heal restarts without drop
     holdRestartCdp = true;
     await harness.mgr.resizeViewport(1024, 768, 2);
     // Wait for debounce (100ms) so doSyncScreencast(true) is mid-flight awaiting stop/start
-    await new Promise((r) => setTimeout(r, 130));
+    await waitFor(() => heldReplies.length >= 1);
     assert.ok(heldReplies.length >= 1, 'Expected restart CDP commands to be in flight');
 
     const gapJpeg = makeMinimalJpeg(2048, 1536).toString('base64');
@@ -645,7 +685,7 @@ test('doSyncScreencast(true) overlaps resize and self-heal restarts without drop
         },
       }),
     );
-    await new Promise((r) => setTimeout(r, 40));
+    await waitFor(() => frames.length >= 1);
     assert.equal(
       frames.length,
       1,
@@ -685,7 +725,7 @@ test('doSyncScreencast(true) overlaps resize and self-heal restarts without drop
         },
       }),
     );
-    await new Promise((r) => setTimeout(r, 40));
+    await waitFor(() => frames.length >= 2 && heldReplies.length >= 1);
     assert.equal(frames.length, 2);
     assert.ok(heldReplies.length >= 1, 'Expected self-heal restart CDP commands to be in flight');
 
@@ -700,7 +740,7 @@ test('doSyncScreencast(true) overlaps resize and self-heal restarts without drop
         },
       }),
     );
-    await new Promise((r) => setTimeout(r, 40));
+    await waitFor(() => frames.length >= 3);
     assert.equal(
       frames.length,
       3,
@@ -744,7 +784,9 @@ test('HostBrowserManager.stop() terminates the decode worker cleanly and worker 
     await harness.mgr.newTab('https://example.com/');
     const frames: HostBrowserFrameEvent[] = [];
     const unsub = harness.mgr.subscribeFrames((f) => frames.push(f));
-    await new Promise((r) => setTimeout(r, 40));
+    await waitFor(
+      () => workers.length >= 1 && harness.cdpSent.some((c) => c.method === 'Page.startScreencast'),
+    );
 
     assert.equal(workers.length, 1);
     const firstWorker = workers[0]!;
@@ -767,9 +809,9 @@ test('HostBrowserManager.stop() terminates the decode worker cleanly and worker 
         params: { sessionId: 501, data: jpegB64, metadata: { deviceWidth: 1280, deviceHeight: 800 } },
       }),
     );
-    await new Promise((r) => setTimeout(r, 20));
+    await waitFor(() => firstWorker.posted.filter((m) => !m.warmup).length >= 1);
     firstWorker.emit('error', new Error('simulated worker crash'));
-    await new Promise((r) => setTimeout(r, 20));
+    await waitFor(() => firstWorker.terminated >= 1);
     assert.equal(firstWorker.terminated, 1, 'Crashed worker must be terminated');
 
     // Send next frame -> must spawn replacement worker #2 and deliver frame cleanly
@@ -780,7 +822,7 @@ test('HostBrowserManager.stop() terminates the decode worker cleanly and worker 
         params: { sessionId: 502, data: jpegB64, metadata: { deviceWidth: 1280, deviceHeight: 800 } },
       }),
     );
-    await new Promise((r) => setTimeout(r, 30));
+    await waitFor(() => workers.length >= 2 && frames.length >= 1);
     assert.equal(workers.length, 2, 'Manager must spawn a fresh worker after a crash');
     const secondWorker = workers[1]!;
     assert.equal(

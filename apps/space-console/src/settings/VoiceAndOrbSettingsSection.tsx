@@ -1,5 +1,5 @@
 import { Activity, Check, FlaskConical, MessageSquareText } from 'lucide-react';
-import { RadioGroup, Switch } from '../ui';
+import { RadioGroup, Switch, useLiveAnnouncer } from '../ui';
 import { useI18n, type MessageKey } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
 import {
@@ -18,6 +18,16 @@ import {
   useDevTelemetryEnabled,
   writePersistedDevTelemetryEnabled,
 } from '../managed-agent/human-input-coordinator';
+import {
+  getViewportSize,
+  resolveRailForMagneticAnchor,
+  resolveSafeRailPoint,
+  SPIRIT_ORB_ANCHOR_LABEL_KEYS,
+  SPIRIT_ORB_MAGNETIC_ANCHORS,
+  usePersistedOrbRail,
+  writePersistedRail,
+  type SpiritOrbAnchor,
+} from '../managed-agent/spirit-orb-geometry';
 
 function persistLiveVoicePreferences(liveVoice: Record<string, unknown>): void {
   void hubFetch('/api/system/preferences', {
@@ -44,10 +54,15 @@ interface VoiceAndOrbSettingsSectionProps {
 
 export function VoiceAndOrbSettingsSection(_props: VoiceAndOrbSettingsSectionProps) {
   const { t } = useI18n();
+  const { announce } = useLiveAnnouncer();
   const preferredVoice = usePreferredLiveVoice();
   const subtitleStyle = useLiveSubtitleStyle();
   const experimentalDuplex = useExperimentalDuplexEnabled();
   const devTelemetry = useDevTelemetryEnabled();
+  const orbRail = usePersistedOrbRail();
+  const currentOrbAnchor = resolveSafeRailPoint(orbRail, getViewportSize(), {
+    topIslandVisible: false,
+  }).anchor;
 
   return (
     <div className="hi0-macset__stack" data-section="voice-orb">
@@ -92,7 +107,63 @@ export function VoiceAndOrbSettingsSection(_props: VoiceAndOrbSettingsSectionPro
         </div>
       </section>
 
-      {/* 2. Live Subtitles (Minimalist M3 Toggle Row) */}
+      {/* 2. Spirit Orb Dock Position */}
+      <section className="hi0-macset__section" data-section="spirit-orb-position">
+        <h3 className="hi0-macset__section-label">{t('managed.orb.positionSectionTitle')}</h3>
+        <div className="hi0-macset__group">
+          <p className="hi0-macset__orb-position-hint">{t('managed.orb.positionHint')}</p>
+          <RadioGroup.Root
+            className="hi0-macset__orb-position-grid"
+            aria-label={t('managed.orb.movePositionAria')}
+            value={currentOrbAnchor}
+            onValueChange={(next) => {
+              if (!(SPIRIT_ORB_MAGNETIC_ANCHORS as readonly string[]).includes(next)) {
+                return;
+              }
+              const nextAnchor = next as SpiritOrbAnchor;
+              const target = resolveRailForMagneticAnchor(nextAnchor, getViewportSize(), {
+                topIslandVisible: false,
+              });
+              writePersistedRail(target.rail, nextAnchor);
+              announce(
+                t('managed.orb.positionMovedAnnouncement', {
+                  position: t(SPIRIT_ORB_ANCHOR_LABEL_KEYS[nextAnchor]),
+                }),
+                {
+                  politeness: 'polite',
+                  dedupeKey: `spirit-orb:anchor:${nextAnchor}`,
+                },
+              );
+            }}
+          >
+            {SPIRIT_ORB_MAGNETIC_ANCHORS.map((anchor) => {
+              const selected = currentOrbAnchor === anchor;
+              return (
+                <RadioGroup.Item
+                  key={anchor}
+                  value={anchor}
+                  className="hi0-macset__voice-card"
+                  data-selected={selected}
+                  data-orb-anchor={anchor}
+                >
+                  <span className="hi0-macset__voice-card-copy">
+                    <span className="hi0-macset__voice-card-name">
+                      {t(SPIRIT_ORB_ANCHOR_LABEL_KEYS[anchor])}
+                    </span>
+                  </span>
+                  {selected ? (
+                    <span className="hi0-macset__voice-card-check" aria-hidden="true">
+                      <Check size={12} strokeWidth={2.5} />
+                    </span>
+                  ) : null}
+                </RadioGroup.Item>
+              );
+            })}
+          </RadioGroup.Root>
+        </div>
+      </section>
+
+      {/* 3. Live Subtitles (Minimalist M3 Toggle Row) */}
       <section className="hi0-macset__section">
         <h3 className="hi0-macset__section-label">{t('settings.voice.sectionSubtitles')}</h3>
         <div className="hi0-macset__group">
@@ -124,7 +195,7 @@ export function VoiceAndOrbSettingsSection(_props: VoiceAndOrbSettingsSectionPro
         </div>
       </section>
 
-      {/* 3. Developer / Experimental (collapsed native disclosure; default-off Duplex preview engine) */}
+      {/* 3. Developer / Experimental (collapsed native disclosure; default-on full-duplex engine with gemini-live-1 fallback) */}
       <section className="hi0-macset__section">
         <details className="hi0-macset__details" data-section="voice-developer-experimental">
           <summary className="hi0-macset__section-label" style={{ cursor: 'pointer' }}>

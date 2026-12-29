@@ -236,8 +236,8 @@ test('Desktop shell exposes a single top-level main landmark with dock nav outsi
   );
   assert.match(
     appSrc,
-    /<div\s+id=\{setupModalOpen \? undefined : 'hi0-main-content'\}\s+role=\{setupModalOpen \? undefined : 'main'\}\s+className="hi0-desktop-main"\s+aria-label=\{setupModalOpen \? undefined : 'Hi0 Computer workspace'\}/,
-    '.hi0-desktop-main must carry id="hi0-main-content", role="main", and aria-label when setupModalOpen is false',
+    /<div\s+id=\{setupModalOpen \|\| onboardingChecking \? undefined : 'hi0-main-content'\}\s+role=\{setupModalOpen \|\| onboardingChecking \? undefined : 'main'\}\s+className="hi0-desktop-main"\s+aria-label=\{setupModalOpen \|\| onboardingChecking \? undefined : 'Hi0 Computer workspace'\}/,
+    '.hi0-desktop-main must carry id="hi0-main-content", role="main", and aria-label when neither setupModalOpen nor onboardingChecking is true',
   );
   const mainStartIdx = appSrc.indexOf('className="hi0-desktop-main"');
   const dockNavIdx = appSrc.indexOf('className="hi0-dock"');
@@ -390,6 +390,7 @@ test('Audited components enforce accessible names, label-in-name, disclosures, t
     'src/onboarding/OnboardingByokBrainForm.tsx',
     'src/managed-agent/ManagedSessionDetailView.tsx',
     'src/settings/AgentModelsSettingsSection.tsx',
+    'src/settings/ExternalMcpSettingsSection.tsx',
     'src/managed-agent/StageModelPopover.tsx',
     'src/managed-agent/SpiritOrbDock.tsx',
     'src/onboarding/OnboardingModelSystemStep.tsx',
@@ -445,7 +446,33 @@ test('Audited components enforce accessible names, label-in-name, disclosures, t
     'utf8',
   );
   assert.match(orbSrc, /id=\{dormantTipId\}[\s\S]{0,120}role="tooltip"/);
+  assert.match(
+    orbSrc,
+    /id=\{dormantTipId\}[\s\S]{0,240}onPointerEnter=\{scheduleHoverOpen\}/,
+  );
   assert.match(orbSrc, /className="hi0-spirit-orb-btn"[\s\S]{0,260}aria-describedby=/);
+
+  const managedStageCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
+    'utf8',
+  );
+  assert.match(
+    managedStageCss,
+    /\.hi0-spirit-dock__hover-tip\s*\{[^}]*pointer-events:\s*auto;/,
+  );
+  assert.match(
+    managedStageCss,
+    /\.hi0-spirit-dock__hover-tip::before\s*\{[^}]*content:\s*['"]['"];/,
+  );
+  for (const placement of ['top', 'bottom', 'left', 'right']) {
+    assert.match(
+      managedStageCss,
+      new RegExp(
+        `\\.hi0-spirit-dock__hover-tip\\[data-placement='${placement}'\\]::before\\s*\\{`,
+      ),
+      `Expected hover bridge rule for data-placement='${placement}'`,
+    );
+  }
 
   const modelSysSrc = readFileSync(
     resolve(consoleRoot, 'src/onboarding/OnboardingModelSystemStep.tsx'),
@@ -461,4 +488,210 @@ test('Audited components enforce accessible names, label-in-name, disclosures, t
     onboardingSrc,
     /<PasswordField[\s\S]{0,1400}error=\{voiceKeyError \?\? undefined\}/,
   );
+});
+
+test('Button accessibleContext renders VisuallyHidden outside labelSlot without leaking DOM props', async () => {
+  const ui = await import('../src/ui');
+
+  const withContextHtml = renderToStaticMarkup(
+    React.createElement(
+      ui.Button,
+      { size: 'sm', variant: 'ghost', accessibleContext: ', Claude Desktop' },
+      React.createElement('span', null, 'Copy Config'),
+    ),
+  );
+  assert.doesNotMatch(withContextHtml, /accessibleContext=/i);
+  assert.match(
+    withContextHtml,
+    /<span>Copy Config<\/span><\/span><\/span><\/span><span class="hi0-sr-only">, Claude Desktop<\/span><\/button>$/,
+  );
+
+  const withoutContextHtml = renderToStaticMarkup(
+    React.createElement(
+      ui.Button,
+      { size: 'sm', variant: 'ghost', accessibleContext: '   ' },
+      React.createElement('span', null, 'Refresh'),
+    ),
+  );
+  assert.doesNotMatch(withoutContextHtml, /hi0-sr-only/);
+});
+
+test('ExternalMcpSettingsSection and AgentModelsSettingsSection render semantic lists and localized accessibleContext in en and zh-Hans', async () => {
+  const { setLocale, preloadLocale, loadI18nNamespace, getLocale } = await import('../src/i18n');
+  const { LiveAnnouncerProvider } = await import('../src/ui');
+  const { applyMcpClientsPayload } = await import('../src/stores/mcp-clients-store');
+  const {
+    refreshManagedStatus,
+    resetManagedAgentStoreForTest,
+  } = await import('../src/managed-agent/useManagedAgent');
+  const { ExternalMcpSettingsSection } = await import('../src/settings/ExternalMcpSettingsSection');
+  const { AgentModelsSettingsSection } = await import('../src/settings/AgentModelsSettingsSection');
+
+  const prevLocale = getLocale();
+  try {
+    const sampleClients: Array<import('../src/onboarding/ai-agents').HostMcpClientStatus> = [
+      {
+        id: 'claude-desktop',
+        name: 'Claude Desktop',
+        userId: 'claude-desktop',
+        detected: true,
+        configured: true,
+        connected: false,
+        liveHandshake: false,
+        lastSeenAt: null,
+        serverName: 'hi0',
+        transport: 'stdio',
+        configPath: '/Users/dev/Library/Application Support/Claude/claude_desktop_config.json',
+        endpoint: 'http://127.0.0.1:1108/mcp?user=claude-desktop',
+        manualCommand: 'npx hi0-mcp',
+      },
+      {
+        id: 'cursor',
+        name: 'Cursor',
+        userId: 'cursor',
+        detected: true,
+        configured: false,
+        connected: false,
+        liveHandshake: false,
+        lastSeenAt: null,
+        serverName: 'hi0',
+        transport: 'http',
+        configPath: '/Users/dev/.cursor/mcp.json',
+        endpoint: 'http://127.0.0.1:1108/mcp?user=cursor',
+        manualCommand: 'npx hi0-mcp',
+      },
+      {
+        id: 'windsurf',
+        name: 'Windsurf',
+        userId: 'windsurf',
+        detected: false,
+        configured: false,
+        connected: false,
+        liveHandshake: false,
+        lastSeenAt: null,
+        serverName: 'hi0',
+        transport: 'http',
+        configPath: '/Users/dev/.codeium/windsurf/mcp_config.json',
+        endpoint: 'http://127.0.0.1:1108/mcp?user=windsurf',
+        manualCommand: 'npx hi0-mcp',
+      },
+    ];
+    applyMcpClientsPayload({
+      clients: sampleClients,
+      users: [
+        {
+          id: 'agent-custom-1',
+          displayName: 'Custom Ops Bot',
+          role: 'agent',
+          source: 'manual',
+          enabled: true,
+          color: '#3b82f6',
+          trustLevel: 'collaborator',
+          homeDir: '/home/agent-custom-1',
+          tokenPreview: 'hi0_****',
+          createdAt: 1000,
+          lastSeenAt: 2000,
+          actionCount: 3,
+        },
+      ],
+    });
+
+    await refreshManagedStatus(async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          configured: true,
+          config: {
+            activeProvider: 'openai',
+            model: 'gpt-5',
+            baseUrl: 'https://api.openai.com/v1',
+            effortMode: 'auto_fast',
+            hasApiKey: true,
+            oauthConnected: false,
+            configuredProviders: {
+              openai: {
+                model: 'gpt-5',
+                baseUrl: 'https://api.openai.com/v1',
+                hasApiKey: true,
+                oauthConnected: false,
+              },
+              anthropic: {
+                model: 'claude-sonnet-4-6',
+                baseUrl: 'https://api.anthropic.com/v1',
+                hasApiKey: true,
+                oauthConnected: false,
+              },
+            },
+          },
+          activeSession: null,
+          recentSessions: [],
+        }),
+        { status: 200 },
+      ),
+    );
+
+    for (const [locale, suffix] of [
+      ['en', ', '],
+      ['zh-Hans', '，'],
+    ] as const) {
+      await preloadLocale(locale);
+      await loadI18nNamespace('settings', locale);
+      await setLocale(locale, { persist: false });
+
+      const mcpHtml = renderToStaticMarkup(
+        React.createElement(
+          LiveAnnouncerProvider,
+          null,
+          React.createElement(ExternalMcpSettingsSection, { active: true }),
+        ),
+      );
+
+      // Semantic list wrappers and listitems
+      assert.ok(
+        (mcpHtml.match(/<ul class="hi0-macset__group" role="list">/g) ?? []).length >= 3,
+        `Expected semantic <ul role="list"> groups in ExternalMcpSettingsSection (${locale})`,
+      );
+      assert.match(mcpHtml, /<li class="hi0-macset__row hi0-macset__row--col" data-mcp-client-row="claude-desktop"/);
+      assert.match(mcpHtml, /<li class="hi0-macset__row hi0-macset__row--col" data-mcp-custom-row="agent-custom-1"/);
+
+      // Unconfigured copy button must NOT override with aria-label and MUST carry VisuallyHidden client context
+      const cursorRowMatch = mcpHtml.match(
+        /<li[^>]*data-mcp-client-row="cursor"[\s\S]*?<\/li>/,
+      );
+      assert.ok(cursorRowMatch, 'Expected cursor row');
+      const cursorCopyBtnMatch = cursorRowMatch[0].match(
+        /<button[^>]*data-action="copy-client-config"[\s\S]*?<\/button>/,
+      );
+      assert.ok(cursorCopyBtnMatch, 'Expected unconfigured copy button on cursor row');
+      assert.doesNotMatch(cursorCopyBtnMatch[0], /\baria-label=/);
+      assert.ok(
+        cursorCopyBtnMatch[0].includes(`<span class="hi0-sr-only">${suffix}Cursor</span>`),
+        `Expected VisuallyHidden context for Cursor copy button (${locale})`,
+      );
+
+      // Configured row buttons carry VisuallyHidden client context
+      assert.ok(mcpHtml.includes(`<span class="hi0-sr-only">${suffix}Claude Desktop</span>`));
+      // Custom agent remove button carries VisuallyHidden displayName context
+      assert.ok(mcpHtml.includes(`<span class="hi0-sr-only">${suffix}Custom Ops Bot</span>`));
+
+      const modelsHtml = renderToStaticMarkup(
+        React.createElement(
+          LiveAnnouncerProvider,
+          null,
+          React.createElement(AgentModelsSettingsSection, {
+            active: false,
+          }),
+        ),
+      );
+
+      assert.match(modelsHtml, /<ul class="hi0-macset__group" role="list">/);
+      assert.match(modelsHtml, /<li class="hi0-macset__row-block" data-provider-id="openai"/);
+      assert.match(modelsHtml, /<li class="hi0-macset__row-block" data-provider-id="anthropic"/);
+      assert.ok(modelsHtml.includes(`<span class="hi0-sr-only">${suffix}OpenAI</span>`));
+      assert.ok(modelsHtml.includes(`<span class="hi0-sr-only">${suffix}Anthropic</span>`));
+    }
+  } finally {
+    resetManagedAgentStoreForTest();
+    await setLocale(prevLocale, { persist: false });
+  }
 });

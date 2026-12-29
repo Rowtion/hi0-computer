@@ -3919,6 +3919,212 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     fbWs.close();
   });
 
+  it('keeps WebRTC live call connected on 503 voice switch failure, reconciles client voice state, and survives concurrent webrtc.fallback', async () => {
+    const baseDir = makeTempDir('hub-webrtc-voice-rollback');
+    const workspaceDir = makeTempDir('ws-webrtc-voice-rollback');
+
+    let interactionCreateCount = 0;
+    let releaseDeferredCreate: () => void = () => {};
+    let deferredCreateStarted = false;
+
+    const upstreamServer = createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => {
+        body += chunk.toString('utf8');
+      });
+      req.on('end', () => {
+        const urlPath = req.url ?? '';
+        if (req.method === 'POST' && urlPath === '/v1beta/interactions') {
+          interactionCreateCount += 1;
+          if (interactionCreateCount === 1) {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ id: 'int_rtc_hub_rb_1', status: 'idle' }));
+            return;
+          }
+          if (interactionCreateCount === 2) {
+            res.writeHead(503, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: { message: 'Temporary upstream 503' } }));
+            return;
+          }
+          deferredCreateStarted = true;
+          void new Promise<void>((resolve) => {
+            releaseDeferredCreate = resolve;
+          }).then(() => {
+            if (!res.writableEnded) {
+              res.writeHead(200, { 'content-type': 'application/json' });
+              res.end(JSON.stringify({ id: 'int_rtc_hub_rb_stale', status: 'idle' }));
+            }
+          });
+          return;
+        }
+        if (req.method === 'POST' && urlPath.endsWith(':webrtc')) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              answer_sdp: 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=google-gemini-live\r\nt=0 0\r\n',
+            }),
+          );
+          return;
+        }
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'not found' } }));
+      });
+    });
+
+    const fallbackWss = new WebSocketServer({ server: upstreamServer });
+    fallbackWss.on('connection', (sock) => {
+      sock.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (msg.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              event_type: 'interaction.created',
+              interaction_id: 'int_ws_fb_rb_1',
+            }),
+          );
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => upstreamServer.listen(0, '127.0.0.1', resolve));
+    closers.push(async () => {
+      releaseDeferredCreate?.();
+      for (const c of fallbackWss.clients) c.terminate();
+      await new Promise<void>((resolve) => {
+        fallbackWss.close(() => upstreamServer.close(() => resolve()));
+      });
+    });
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      initialControlLocked: false,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyWebRtcRollbackHubKey_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const msgs: Record<string, unknown>[] = [];
+    let clientClosed = false;
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?transport=webrtc&model=gemini-live-1&voice=Aoede`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
+      },
+    );
+    closers.push(async () => {
+      if (ws.readyState === WebSocket.OPEN) ws.close();
+    });
+    ws.on('message', (d, isBinary) => {
+      if (!isBinary) {
+        msgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+      }
+    });
+    ws.on('close', () => {
+      clientClosed = true;
+    });
+
+    await new Promise<void>((resolve) => ws.once('open', () => resolve()));
+    ws.send(
+      JSON.stringify({
+        type: 'webrtc.offer',
+        offerSdp: 'v=0\r\ns=browser-offer\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n',
+      }),
+    );
+    await waitForCondition(
+      () => msgs.some((m) => m.type === 'webrtc.answer'),
+      2_500,
+      'webrtc.answer from Hub',
+    );
+
+    ws.send(
+      JSON.stringify({
+        type: 'webrtc.connected',
+        interactionId: 'int_rtc_hub_rb_1',
+      }),
+    );
+    await waitForCondition(
+      () => msgs.some((m) => m.type === 'live.ready' && m.transport === 'webrtc'),
+      2_500,
+      'live.ready on webrtc',
+    );
+
+    // 1. Transient HTTP 503 during WebRTC voice.switch must keep WS open and reconcile voice to Aoede
+    ws.send(JSON.stringify({ type: 'voice.switch', voice: 'Puck', announce: true }));
+    await waitForCondition(
+      () =>
+        msgs.some((m) => m.type === 'live.error' && m.code === 'upstream_error') &&
+        msgs.some((m) => m.type === 'live.voice.changed' && m.voice === 'Aoede'),
+      2_500,
+      'non-fatal live.error and reconciled live.voice.changed(Aoede)',
+    );
+    assert.equal(clientClosed, false, 'Client WS must remain open after 503 voice switch');
+    assert.equal(ws.readyState, WebSocket.OPEN);
+    assert.equal(
+      msgs.some((m) => m.type === 'live.closed'),
+      false,
+      'Hub must not emit live.closed on failed WebRTC voice switch',
+    );
+    assert.equal(
+      msgs.some((m) => m.type === 'webrtc.renegotiate'),
+      false,
+      'Hub must not emit webrtc.renegotiate on failed WebRTC voice switch',
+    );
+    assert.equal(
+      msgs.some((m) => m.type === 'live.voice.changed' && m.voice === 'Puck'),
+      false,
+      'Hub must not confirm failed voice Puck',
+    );
+
+    // 2. Concurrent webrtc.fallback while a WebRTC voice switch is in flight must not tear down WS fallback
+    const errorCountBeforeFallback = msgs.filter((m) => m.type === 'live.error').length;
+    ws.send(JSON.stringify({ type: 'voice.switch', voice: 'Puck', announce: true }));
+    await waitForCondition(
+      () => deferredCreateStarted,
+      2_000,
+      'deferred WebRTC voice switch request started',
+    );
+    ws.send(JSON.stringify({ type: 'webrtc.fallback', reason: 'ice_timeout' }));
+    await waitForCondition(
+      () => msgs.some((m) => m.type === 'live.ready' && m.transport === 'websocket'),
+      2_500,
+      'live.ready after concurrent webrtc.fallback',
+    );
+
+    releaseDeferredCreate?.();
+    await new Promise((r) => setTimeout(r, 100));
+
+    assert.equal(clientClosed, false, 'Client WS must stay connected on WebSocket fallback');
+    assert.equal(ws.readyState, WebSocket.OPEN);
+    assert.equal(
+      msgs.some((m) => m.type === 'live.closed'),
+      false,
+      'Stale WebRTC voice switch must not emit live.closed after fallback',
+    );
+    assert.equal(
+      msgs.some((m) => m.type === 'webrtc.renegotiate'),
+      false,
+      'Stale WebRTC voice switch must not emit webrtc.renegotiate after fallback',
+    );
+    assert.equal(
+      msgs.filter((m) => m.type === 'live.error').length,
+      errorCountBeforeFallback,
+      'Stale WebRTC voice switch must not emit live.error after fallback',
+    );
+    ws.close();
+  });
+
   it('never streams pitch-black Wayland frames to Gemini Live when zero visible windows and no Host Browser are open', async () => {
     const tmpDir = makeTempDir('idle-black');
 
@@ -4119,7 +4325,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       'audio delivered after transient reconnect',
     );
 
-    // 2. Non-retryable abnormal upstream close -> live.closed(abnormal) + clientWs closed with code 1011
+    // 2. Non-retryable abnormal upstream close -> live.error(invalid_api_key) + live.closed(abnormal) + clientWs closed with code 4401
     failAllSubsequentUpstream = true;
     (activeUpstreamSock as WebSocket).close(1008, 'API key revoked');
 
@@ -4128,13 +4334,16 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       3_000,
       'clientWs closed on abnormal upstream close',
     );
+    const fatalErrorMsg = browserMsgs.find((m) => m.type === 'live.error');
+    assert.ok(fatalErrorMsg, 'Expected live.error frame before fatal abnormal close');
+    assert.equal(fatalErrorMsg.code, 'invalid_api_key');
     const closedMsg = browserMsgs.find((m) => m.type === 'live.closed');
     assert.ok(closedMsg, 'Expected live.closed frame before abnormal close');
     assert.equal(closedMsg.closeKind, 'abnormal');
     assert.equal(
       (clientCloseEvent as unknown as { code: number }).code,
-      1011,
-      'Abnormal upstream close must close clientWs with code 1011',
+      4401,
+      'Non-retryable API key revoked upstream close must close clientWs with fatal code 4401',
     );
 
     // 3. Clean client-initiated close still uses code 1000
@@ -9940,6 +10149,338 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
   );
   });
 
+  it('maps HTTP 401 and 403 upgrade rejections and 1008 setup rejections to fatal live.error and 4401/4403 close codes', async (t) => {
+    const cases: Array<{
+      name: string;
+      apiKey: string;
+      setupUpstream: (server: ReturnType<typeof createServer>) => void;
+      expectedErrorCode: 'invalid_api_key' | 'unauthorized' | 'forbidden';
+      expectedCloseCode: 4401 | 4403;
+    }> = [
+      {
+        name: 'HTTP 401 upgrade rejection',
+        apiKey: 'AIzaSyLiveAuth401SecretKeyValue',
+        setupUpstream: (server) => {
+          server.on('upgrade', (_req, socket) => {
+            socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+            socket.destroy();
+          });
+        },
+        expectedErrorCode: 'unauthorized',
+        expectedCloseCode: 4401,
+      },
+      {
+        name: 'HTTP 403 upgrade rejection',
+        apiKey: 'AIzaSyLiveAuth403SecretKeyValue',
+        setupUpstream: (server) => {
+          server.on('upgrade', (_req, socket) => {
+            socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+            socket.destroy();
+          });
+        },
+        expectedErrorCode: 'forbidden',
+        expectedCloseCode: 4403,
+      },
+      {
+        name: 'WS close 1008 during setup with empty reason',
+        apiKey: 'AIzaSyLiveAuth1008EmptySecretKey',
+        setupUpstream: (server) => {
+          const wss = new WebSocketServer({ server });
+          wss.on('connection', (sock) => {
+            sock.on('message', () => {
+              sock.close(1008, '');
+            });
+          });
+        },
+        expectedErrorCode: 'forbidden',
+        expectedCloseCode: 4403,
+      },
+      {
+        name: 'WS close 1008 during setup with invalid API key reason',
+        apiKey: 'AIzaSyLiveAuth1008BadKeySecretVal',
+        setupUpstream: (server) => {
+          const wss = new WebSocketServer({ server });
+          wss.on('connection', (sock) => {
+            sock.on('message', () => {
+              sock.close(
+                1008,
+                'API key not valid: AIzaSyLiveAuth1008BadKeySecretVal',
+              );
+            });
+          });
+        },
+        expectedErrorCode: 'invalid_api_key',
+        expectedCloseCode: 4401,
+      },
+    ];
+
+    for (const tc of cases) {
+      const baseDir = mkdtempSync(join(tmpdir(), 'hi0-live-fatal-auth-'));
+      const workspaceDir = join(baseDir, 'workspace');
+      mkdirSync(workspaceDir, { recursive: true });
+      const closers: Array<() => Promise<void>> = [];
+
+      const cleanup = async () => {
+        for (const close of closers.reverse()) {
+          await close().catch(() => undefined);
+        }
+        rmSync(baseDir, { recursive: true, force: true });
+      };
+      t.after(cleanup);
+
+      const upstreamHttp = createServer();
+      tc.setupUpstream(upstreamHttp);
+      await new Promise<void>((resolve) => upstreamHttp.listen(0, '127.0.0.1', resolve));
+      const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+      closers.push(
+        () => new Promise<void>((resolve) => upstreamHttp.close(() => resolve())),
+      );
+
+      const hub = await createHubServer({
+        port: 0,
+        baseDataDir: baseDir,
+        workspaceDir,
+        initialControlLocked: false,
+        hostBrowser: null,
+      });
+      closers.push(() => hub.close());
+
+      await hub.managedAgentHost.updateProviderConfig({
+        provider: 'gemini',
+        apiKey: tc.apiKey,
+        baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+        setActive: true,
+      });
+
+      const session = hub.managedAgentHost.createSession({ title: tc.name });
+
+      const testHttp = createServer();
+      await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', resolve));
+      const port = (testHttp.address() as AddressInfo).port;
+
+      const ctrl = createManagedLiveWebSocketController({
+        host: hub.managedAgentHost,
+        getServerPort: () => port,
+        authenticateRequest: () => ({ kind: 'session', canControl: true }),
+        arbiter: hub.arbiter,
+      });
+      testHttp.on('upgrade', (req, socket, head) => {
+        ctrl.handleUpgrade(req, socket, head, new URL(req.url ?? '/', `http://127.0.0.1:${port}`));
+      });
+      closers.push(async () => {
+        await ctrl.close();
+        await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+      });
+
+      const events: Array<
+        | { kind: 'message'; payload: Record<string, unknown> }
+        | { kind: 'close'; code: number; reason: string }
+      > = [];
+
+      const clientWs = new WebSocket(
+        `ws://127.0.0.1:${port}/api/managed/live?sessionId=${encodeURIComponent(session.id)}&transport=websocket&model=gemini-live-1`,
+        { headers: { Origin: `http://127.0.0.1:${port}` } },
+      );
+      closers.push(async () => {
+        if (clientWs.readyState === WebSocket.OPEN || clientWs.readyState === WebSocket.CONNECTING) {
+          clientWs.close();
+        }
+      });
+
+      clientWs.on('message', (raw, isBinary) => {
+        if (isBinary) return;
+        events.push({
+          kind: 'message',
+          payload: JSON.parse(raw.toString('utf8')) as Record<string, unknown>,
+        });
+      });
+      clientWs.on('close', (code, reasonBuf) => {
+        events.push({
+          kind: 'close',
+          code,
+          reason: reasonBuf.toString('utf8'),
+        });
+      });
+
+      await waitForCondition(
+        () => events.some((e) => e.kind === 'close'),
+        5_000,
+        `clientWs closed for ${tc.name}`,
+      );
+
+      const errorEventIdx = events.findIndex(
+        (e) =>
+          e.kind === 'message' &&
+          e.payload.type === 'live.error' &&
+          e.payload.code === tc.expectedErrorCode,
+      );
+      const closeEventIdx = events.findIndex((e) => e.kind === 'close');
+
+      assert.ok(
+        errorEventIdx >= 0,
+        `${tc.name}: expected live.error with code ${tc.expectedErrorCode}, got ${JSON.stringify(events)}`,
+      );
+      assert.ok(
+        errorEventIdx < closeEventIdx,
+        `${tc.name}: live.error must arrive before WebSocket close frame`,
+      );
+
+      const errorEvent = events[errorEventIdx] as {
+        kind: 'message';
+        payload: Record<string, unknown>;
+      };
+      const closeEvent = events[closeEventIdx] as { kind: 'close'; code: number; reason: string };
+      assert.equal(
+        closeEvent.code,
+        tc.expectedCloseCode,
+        `${tc.name}: expected WS close code ${tc.expectedCloseCode}`,
+      );
+      assert.equal(
+        String(errorEvent.payload.error ?? '').includes(tc.apiKey),
+        false,
+        `${tc.name}: live.error must never leak raw API key`,
+      );
+      assert.equal(
+        closeEvent.reason.includes(tc.apiKey),
+        false,
+        `${tc.name}: close reason must never leak raw API key`,
+      );
+
+      await cleanup();
+    }
+  });
+
+  it('maps post-connect upstream close code 1008 to fatal live.error and 4403 close code without retrying', async (t) => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'hi0-live-post-connect-1008-'));
+    const workspaceDir = join(baseDir, 'workspace');
+    mkdirSync(workspaceDir, { recursive: true });
+    const closers: Array<() => Promise<void>> = [];
+
+    t.after(async () => {
+      for (const close of closers.reverse()) {
+        await close().catch(() => undefined);
+      }
+      rmSync(baseDir, { recursive: true, force: true });
+    });
+
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    let upstreamSock: WebSocket | null = null;
+    upstreamWss.on('connection', (sock) => {
+      upstreamSock = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: 'v1_post_connect_1008',
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+    await new Promise<void>((resolve) => upstreamHttp.listen(0, '127.0.0.1', resolve));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(async () => {
+      await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+      await new Promise<void>((resolve) => upstreamHttp.close(() => resolve()));
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      initialControlLocked: false,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyPostConnect1008TestKey',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const session = hub.managedAgentHost.createSession({ title: 'Post Connect 1008 Test' });
+
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', resolve));
+    const port = (testHttp.address() as AddressInfo).port;
+
+    const ctrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => port,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      ctrl.handleUpgrade(req, socket, head, new URL(req.url ?? '/', `http://127.0.0.1:${port}`));
+    });
+    closers.push(async () => {
+      await ctrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    const events: Array<
+      | { kind: 'message'; payload: Record<string, unknown> }
+      | { kind: 'close'; code: number; reason: string }
+    > = [];
+
+    const clientWs = new WebSocket(
+      `ws://127.0.0.1:${port}/api/managed/live?sessionId=${encodeURIComponent(session.id)}&transport=websocket&model=gemini-live-1`,
+      { headers: { Origin: `http://127.0.0.1:${port}` } },
+    );
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN || clientWs.readyState === WebSocket.CONNECTING) {
+        clientWs.close();
+      }
+    });
+
+    clientWs.on('message', (raw, isBinary) => {
+      if (isBinary) return;
+      events.push({
+        kind: 'message',
+        payload: JSON.parse(raw.toString('utf8')) as Record<string, unknown>,
+      });
+    });
+    clientWs.on('close', (code, reasonBuf) => {
+      events.push({
+        kind: 'close',
+        code,
+        reason: reasonBuf.toString('utf8'),
+      });
+    });
+
+    await waitForCondition(
+      () => events.some((e) => e.kind === 'message' && e.payload.type === 'live.ready'),
+      5_000,
+      'clientWs received live.ready',
+    );
+    assert.ok(upstreamSock, 'upstream WebSocket should be connected');
+    (upstreamSock as WebSocket).close(1008, '');
+
+    await waitForCondition(
+      () => events.some((e) => e.kind === 'close'),
+      5_000,
+      'clientWs closed after post-connect 1008',
+    );
+
+    const errorEvent = events.find(
+      (e) =>
+        e.kind === 'message' &&
+        e.payload.type === 'live.error' &&
+        e.payload.code === 'forbidden',
+    );
+    const closeEvent = events.find((e) => e.kind === 'close') as
+      | { kind: 'close'; code: number; reason: string }
+      | undefined;
+
+    assert.ok(errorEvent, `Expected live.error with code forbidden, got ${JSON.stringify(events)}`);
+    assert.equal(closeEvent?.code, 4403, 'Expected WS close code 4403 for post-connect 1008');
+  });
+
   it('bootstrap.complete without speech creates zero ghost sessions, enables stage vision, and lazily promotes bootstrap_<uuid> on the first subsequent voice turn', async () => {
     const baseDir = makeTempDir('hub-bootstrap-lazy-promote');
     const workspaceDir = makeTempDir('ws-bootstrap-lazy-promote');
@@ -10314,5 +10855,510 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.equal(lastMsgB?.role, 'user');
     assert.equal(lastMsgB?.text, 'Check system status');
     wsB.close();
+  });
+
+  it('clears muteNextReplyAudio on audio.turn_idle after muted text.input so subsequent system-triggered replies deliver transcript and audio', async () => {
+    const baseDir = makeTempDir('hub-mute-turn-idle');
+    const workspaceDir = makeTempDir('ws-mute-turn-idle');
+    let upstreamSock: WebSocket | null = null;
+
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (sock) => {
+      upstreamSock = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: 'v1_mute_turn_idle',
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+
+    await new Promise<void>((r) => upstreamHttp.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          upstreamWss.close(() => upstreamHttp.close(() => r()));
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyMuteTurnIdleTestKey_001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const browserMsgs: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${hub.port}/api/managed/live`, {
+      headers: {
+        Origin: `http://127.0.0.1:${hub.port}`,
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (raw) => {
+      browserMsgs.push(JSON.parse(raw.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready') && Boolean(upstreamSock),
+      2_500,
+      'live.ready',
+    );
+    const sendUpstream = (payload: Record<string, unknown>): void => {
+      assert.ok(upstreamSock, 'upstreamSock must be connected');
+      upstreamSock.send(JSON.stringify(payload));
+    };
+
+    // 1. Send a muted text.input turn and verify its audio is suppressed while transcript arrives
+    clientWs.send(
+      JSON.stringify({ type: 'text.input', text: 'Silent status check', muteReplyAudio: true }),
+    );
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'transcript.input' && m.text === 'Silent status check'),
+      2_000,
+      'muted text.input echoed',
+    );
+
+    const mutedAudio = Buffer.alloc(640, 0x11).toString('base64');
+    sendUpstream({ event_type: 'output.audio.append', data: mutedAudio });
+    sendUpstream({ event_type: 'output.transcript.start', transcript_id: 'tr_muted_1', source: 'model' });
+    sendUpstream({ event_type: 'output.transcript.delta', transcript_id: 'tr_muted_1', text: 'Silent reply.' });
+    sendUpstream({ event_type: 'output.transcript.stop', transcript_id: 'tr_muted_1' });
+    sendUpstream({ event_type: 'interaction.status_update', status: 'idle' });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.turn_idle'),
+      2_000,
+      'live.turn_idle emitted after muted turn',
+    );
+    assert.equal(
+      browserMsgs.some((m) => m.type === 'audio.output' && m.data === mutedAudio),
+      false,
+      'audio.output during muted text.input turn must be dropped',
+    );
+
+    // 2. Subsequent system-triggered reply after live.turn_idle must deliver both transcript.output and audio.output
+    const alertAudio = Buffer.alloc(640, 0x22).toString('base64');
+    sendUpstream({ event_type: 'output.audio.append', data: alertAudio });
+    sendUpstream({ event_type: 'output.transcript.start', transcript_id: 'tr_alert_2', source: 'model' });
+    sendUpstream({ event_type: 'output.transcript.delta', transcript_id: 'tr_alert_2', text: 'Background task finished.' });
+    sendUpstream({ event_type: 'output.transcript.stop', transcript_id: 'tr_alert_2' });
+
+    await waitForCondition(
+      () =>
+        browserMsgs.some((m) => m.type === 'audio.output' && m.data === alertAudio) &&
+        browserMsgs.some(
+          (m) =>
+            m.type === 'transcript.output' &&
+            m.final === true &&
+            String(m.text).includes('Background task finished.'),
+        ),
+      2_000,
+      'audio.output and transcript.output delivered after live.turn_idle',
+    );
+  });
+
+  it('clears muteNextReplyAudio on session.switch to another non-task session', async () => {
+    const baseDir = makeTempDir('hub-mute-switch');
+    const workspaceDir = makeTempDir('ws-mute-switch');
+    let upstreamSock: WebSocket | null = null;
+
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (sock) => {
+      upstreamSock = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: 'v1_mute_switch',
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+
+    await new Promise<void>((r) => upstreamHttp.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          upstreamWss.close(() => upstreamHttp.close(() => r()));
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyMuteSwitchTestKey_001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const sessionA = hub.managedAgentHost.createSession({ title: 'Session A', sessionKind: 'main' });
+    const sessionB = hub.managedAgentHost.createSession({ title: 'Session B', sessionKind: 'main' });
+
+    const browserMsgs: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?sessionId=${encodeURIComponent(sessionA.id)}`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
+      },
+    );
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (raw) => {
+      browserMsgs.push(JSON.parse(raw.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready') && Boolean(upstreamSock),
+      2_500,
+      'live.ready',
+    );
+    const sendUpstream = (payload: Record<string, unknown>): void => {
+      assert.ok(upstreamSock, 'upstreamSock must be connected');
+      upstreamSock.send(JSON.stringify(payload));
+    };
+
+    // Send muted text.input in session A without emitting audio.turn_idle
+    clientWs.send(
+      JSON.stringify({ type: 'text.input', text: 'Quiet note in A', muteReplyAudio: true }),
+    );
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'transcript.input' && m.text === 'Quiet note in A'),
+      2_000,
+      'muted text.input echoed in session A',
+    );
+
+    // Switch to non-task session B -> resetSessionState() must clear muteNextReplyAudio
+    clientWs.send(JSON.stringify({ type: 'session.switch', sessionId: sessionB.id }));
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'session.switched' && m.sessionId === sessionB.id),
+      2_000,
+      'session.switched to session B',
+    );
+
+    const switchedAudio = Buffer.alloc(640, 0x33).toString('base64');
+    sendUpstream({ event_type: 'output.audio.append', data: switchedAudio });
+
+    await waitForCondition(
+      () =>
+        browserMsgs.some(
+          (m) => m.type === 'audio.output' && m.sessionId === sessionB.id && m.data === switchedAudio,
+        ),
+      2_000,
+      'audio.output delivered immediately after session.switch',
+    );
+  });
+
+  it('keeps trailing refusal audio muted across audio.barge_in until audio.turn_idle, then resumes audio on the next turn', async () => {
+    const baseDir = makeTempDir('hub-mute-refusal');
+    const workspaceDir = makeTempDir('ws-mute-refusal');
+    let upstreamSock: WebSocket | null = null;
+
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (sock) => {
+      upstreamSock = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: 'v1_mute_refusal',
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+
+    await new Promise<void>((r) => upstreamHttp.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          upstreamWss.close(() => upstreamHttp.close(() => r()));
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyMuteRefusalTestKey_001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const browserMsgs: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${hub.port}/api/managed/live`, {
+      headers: {
+        Origin: `http://127.0.0.1:${hub.port}`,
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (raw) => {
+      browserMsgs.push(JSON.parse(raw.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready') && Boolean(upstreamSock),
+      2_500,
+      'live.ready',
+    );
+    const sendUpstream = (payload: Record<string, unknown>): void => {
+      assert.ok(upstreamSock, 'upstreamSock must be connected');
+      upstreamSock.send(JSON.stringify(payload));
+    };
+
+    // 1. Trigger a Tier-0 local reflex ("open settings") so lastLocalOrSidecarActionAt is recorded
+    sendUpstream({ event_type: 'output.transcript.start', transcript_id: 'tr_user_open', source: 'user' });
+    sendUpstream({ event_type: 'output.transcript.delta', transcript_id: 'tr_user_open', text: 'open settings' });
+    sendUpstream({ event_type: 'output.transcript.stop', transcript_id: 'tr_user_open' });
+    await waitForCondition(
+      () =>
+        browserMsgs.some(
+          (m) => m.type === 'transcript.input' && m.final === true && String(m.text).includes('open settings'),
+        ),
+      2_000,
+      'user reflex transcript received',
+    );
+    // Give the async Tier-0 actionArbiter.execute() microtask a tick to record onLocalActionReceipt
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 2. Upstream emits a contradictory refusal -> controller sets muteNextReplyAudio = true and calls interruptOutput() (emitting audio.barge_in)
+    sendUpstream({ event_type: 'output.transcript.start', transcript_id: 'tr_refusal_1', source: 'model' });
+    sendUpstream({
+      event_type: 'output.transcript.delta',
+      transcript_id: 'tr_refusal_1',
+      text: "I can't open settings, please open settings yourself.",
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'audio.barge_in'),
+      2_000,
+      'audio.barge_in emitted by refusal suppression',
+    );
+
+    // 3. Trailing refusal audio arriving AFTER audio.barge_in but BEFORE audio.turn_idle must still be dropped
+    const trailingRefusalAudio = Buffer.alloc(640, 0x44).toString('base64');
+    sendUpstream({ event_type: 'output.audio.append', data: trailingRefusalAudio });
+    sendUpstream({ event_type: 'output.transcript.stop', transcript_id: 'tr_refusal_1' });
+    sendUpstream({ event_type: 'interaction.status_update', status: 'idle' });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.turn_idle'),
+      2_000,
+      'live.turn_idle emitted after suppressed refusal turn',
+    );
+    assert.equal(
+      browserMsgs.some((m) => m.type === 'audio.output' && m.data === trailingRefusalAudio),
+      false,
+      'trailing refusal audio arriving before audio.turn_idle must be dropped even after audio.barge_in',
+    );
+
+    // 4. Next turn after audio.turn_idle must play audio normally
+    const nextTurnAudio = Buffer.alloc(640, 0x55).toString('base64');
+    sendUpstream({ event_type: 'output.audio.append', data: nextTurnAudio });
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'audio.output' && m.data === nextTurnAudio),
+      2_000,
+      'audio.output delivered on next turn after refusal turn_idle',
+    );
+  });
+
+  it('clears muteNextReplyAudio on upstream reconnect audio.ready while preserving persistent audio.mute_output across lifecycle boundaries', async () => {
+    const baseDir = makeTempDir('hub-mute-reconnect');
+    const workspaceDir = makeTempDir('ws-mute-reconnect');
+    let upstreamConnections = 0;
+    let activeUpstreamSock: WebSocket | null = null;
+
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (sock) => {
+      upstreamConnections += 1;
+      activeUpstreamSock = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: `v1_mute_recon_${upstreamConnections}`,
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+
+    await new Promise<void>((r) => upstreamHttp.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          upstreamWss.close(() => upstreamHttp.close(() => r()));
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyMuteReconnectTestKey_001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const browserMsgs: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${hub.port}/api/managed/live`, {
+      headers: {
+        Origin: `http://127.0.0.1:${hub.port}`,
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (raw) => {
+      browserMsgs.push(JSON.parse(raw.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready') && Boolean(activeUpstreamSock),
+      2_500,
+      'initial live.ready',
+    );
+    const getUpstream = (): WebSocket => {
+      assert.ok(activeUpstreamSock, 'activeUpstreamSock must be connected');
+      return activeUpstreamSock;
+    };
+    const sendUpstream = (payload: Record<string, unknown>): void => {
+      getUpstream().send(JSON.stringify(payload));
+    };
+
+    // 1. Set muteNextReplyAudio via muted text.input, then drop upstream socket to trigger reconnect -> audio.ready
+    clientWs.send(
+      JSON.stringify({ type: 'text.input', text: 'Muted before reconnect', muteReplyAudio: true }),
+    );
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'transcript.input' && m.text === 'Muted before reconnect'),
+      2_000,
+      'muted text.input echoed before reconnect',
+    );
+
+    getUpstream().close(1011, 'Transient upstream drop');
+    await waitForCondition(
+      () => browserMsgs.filter((m) => m.type === 'live.ready').length >= 2,
+      3_000,
+      'second live.ready after upstream reconnect',
+    );
+
+    const postReconnectAudio = Buffer.alloc(640, 0x66).toString('base64');
+    sendUpstream({ event_type: 'output.audio.append', data: postReconnectAudio });
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'audio.output' && m.data === postReconnectAudio),
+      2_000,
+      'audio.output delivered after reconnect audio.ready cleared muteNextReplyAudio',
+    );
+
+    // 2. Enable persistent muteAudioOutput via audio.mute_output(muted: true) -> must remain blocked across turn_idle and reconnect
+    clientWs.send(JSON.stringify({ type: 'audio.mute_output', muted: true }));
+    await new Promise((r) => setTimeout(r, 30));
+
+    sendUpstream({ event_type: 'interaction.status_update', status: 'idle' });
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.turn_idle'),
+      2_000,
+      'live.turn_idle while persistently muted',
+    );
+
+    getUpstream().close(1011, 'Second transient drop while persistently muted');
+    await waitForCondition(
+      () => browserMsgs.filter((m) => m.type === 'live.ready').length >= 3,
+      3_000,
+      'third live.ready after reconnect while persistently muted',
+    );
+
+    const blockedPersistentAudio = Buffer.alloc(640, 0x77).toString('base64');
+    sendUpstream({ event_type: 'output.audio.append', data: blockedPersistentAudio });
+    sendUpstream({ event_type: 'output.transcript.start', transcript_id: 'tr_persist_1', source: 'model' });
+    sendUpstream({ event_type: 'output.transcript.delta', transcript_id: 'tr_persist_1', text: 'Muted while user muted output.' });
+    sendUpstream({ event_type: 'output.transcript.stop', transcript_id: 'tr_persist_1' });
+    await waitForCondition(
+      () =>
+        browserMsgs.some(
+          (m) =>
+            m.type === 'transcript.output' &&
+            m.final === true &&
+            String(m.text).includes('Muted while user muted output.'),
+        ),
+      2_000,
+      'transcript delivered while persistently muted',
+    );
+    assert.equal(
+      browserMsgs.some((m) => m.type === 'audio.output' && m.data === blockedPersistentAudio),
+      false,
+      'persistent audio.mute_output(muted: true) must still block audio.output after turn_idle and audio.ready',
+    );
+
+    // 3. Unmute via audio.mute_output(muted: false) -> audio.output resumes
+    clientWs.send(JSON.stringify({ type: 'audio.mute_output', muted: false }));
+    await new Promise((r) => setTimeout(r, 30));
+
+    const unmutedAudio = Buffer.alloc(640, 0x88).toString('base64');
+    sendUpstream({ event_type: 'output.audio.append', data: unmutedAudio });
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'audio.output' && m.data === unmutedAudio),
+      2_000,
+      'audio.output resumed after audio.mute_output(muted: false)',
+    );
   });
 });

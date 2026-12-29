@@ -56,6 +56,8 @@ import {
   SCROLL_REF_INTO_VIEW_HELPER_KEY,
   SENSITIVE_RECTS_PROBE_EXPRESSION,
   SENSITIVE_RECTS_PROBE_HELPER_KEY,
+  VISUAL_POINT_GROUND_EXPRESSION,
+  VISUAL_POINT_GROUND_HELPER_KEY,
   validateWaitSelector,
 } from './runtime/cdp-dom-engine.js';
 export { validateWaitSelector };
@@ -104,6 +106,9 @@ export interface RuntimeHighlightPayload {
   points?: ActivityHighlightPoint[];
   durationMs?: number;
   label?: string;
+  refLabel?: string;
+  deltaY?: number;
+  keyLabel?: string;
 }
 
 function sampleStrokeHighlightPoints(
@@ -1512,6 +1517,129 @@ export function createMcpRuntime(options: {
     return shadow.findWindow(query);
   }
 
+  /**
+   * Unified foreground surface resolver shared across `ui_observe`, `ui_act`,
+   * `ui_pointer`, and `ui_type` so coordinate/keyboard actions never misfire
+   * into background Wayland windows when Host Chrome is the active surface.
+   */
+  function countVisibleWaylandWindows(): number {
+    if (!shadow) return 0;
+    return shadow
+      .windows()
+      .filter((w) => !w.minimized && !w.hidden && w.width > 0 && w.height > 0).length;
+  }
+
+  function shouldPreferHostBrowserSurface(): boolean {
+    if (!hostBrowser?.isRunning()) return false;
+    return hostBrowser.shouldPreferForDesktopScreenshot(countVisibleWaylandWindows());
+  }
+
+  const NON_SNAPPABLE_SEMANTIC_ROLES = new Set([
+    'canvas',
+    'image',
+    'img',
+    'document',
+    'region',
+    'main',
+    'generic',
+    'group',
+    'none',
+    'presentation',
+  ]);
+  const SNAP_PRIORITY_SEMANTIC_ROLES = new Set([
+    'button',
+    'link',
+    'menuitem',
+    'tab',
+    'checkbox',
+    'radio',
+    'switch',
+    'option',
+    'textbox',
+    'searchbox',
+    'combobox',
+    'spinbutton',
+    'slider',
+    'push-button',
+    'toggle-button',
+    'menu-item',
+    'check-box',
+    'radio-button',
+    'page-tab',
+    'entry',
+  ]);
+
+  /**
+   * Zero-RPC in-memory visual-to-semantic target snapping across both CDP and AT-SPI2 snapshots.
+   * When the live video stream provides approximate `(x, y)` coordinates, snaps onto the real
+   * interactive control in the current-epoch snapshot (ignoring `<canvas>` / oversized containers).
+   */
+  function snapVisualPointFromSnapshot(
+    scopeCandidates: readonly string[],
+    rawX: number,
+    rawY: number,
+    maxMarginPx = 14,
+  ): { node: ObservedNodeRecord; inside: boolean; dist: number } | null {
+    const currentEpoch = arbiter.getSnapshot().epoch;
+    let snap: SnapshotRecord | undefined;
+    for (const scopeKey of scopeCandidates) {
+      if (!scopeKey) continue;
+      const latestId = latestSnapByScope.get(scopeKey);
+      const rec = latestId ? snapshots.get(latestId) : undefined;
+      if (rec && rec.epoch === currentEpoch) {
+        snap = rec;
+        break;
+      }
+    }
+    if (!snap) return null;
+
+    let bestInside: { node: ObservedNodeRecord; area: number; priority: number } | null = null;
+    let bestNear: { node: ObservedNodeRecord; dist: number; area: number } | null = null;
+    for (const node of snap.nodes.values()) {
+      if (node.inViewport === false) continue;
+      if (
+        typeof node.x !== 'number' ||
+        typeof node.y !== 'number' ||
+        typeof node.width !== 'number' ||
+        typeof node.height !== 'number'
+      ) {
+        continue;
+      }
+      if (node.width < 4 || node.height < 4 || node.width > 480 || node.height > 180) continue;
+      const role = (node.role || '').trim().toLowerCase();
+      const tag = (node.tag || '').trim().toLowerCase();
+      if (tag === 'canvas' || tag === 'video' || NON_SNAPPABLE_SEMANTIC_ROLES.has(role)) continue;
+
+      const left = node.x - node.width / 2;
+      const right = node.x + node.width / 2;
+      const top = node.y - node.height / 2;
+      const bottom = node.y + node.height / 2;
+      const dx = Math.max(0, left - rawX, rawX - right);
+      const dy = Math.max(0, top - rawY, rawY - bottom);
+      const dist = Math.hypot(dx, dy);
+      const area = node.width * node.height;
+      const isPriority = SNAP_PRIORITY_SEMANTIC_ROLES.has(role);
+
+      if (dist === 0) {
+        const priority = isPriority ? 1 : 0;
+        if (
+          !bestInside ||
+          priority > bestInside.priority ||
+          (priority === bestInside.priority && area < bestInside.area)
+        ) {
+          bestInside = { node, area, priority };
+        }
+      } else if (dist <= maxMarginPx && isPriority) {
+        if (!bestNear || dist < bestNear.dist || (dist === bestNear.dist && area < bestNear.area)) {
+          bestNear = { node, dist, area };
+        }
+      }
+    }
+    if (bestInside) return { node: bestInside.node, inside: true, dist: 0 };
+    if (bestNear) return { node: bestNear.node, inside: false, dist: bestNear.dist };
+    return null;
+  }
+
   async function resolveCdpTargetId(
     explicitTargetId: string | undefined,
     cdpRoute: CdpRouteResolution,
@@ -2852,7 +2980,7 @@ export function createMcpRuntime(options: {
           !reqWindowId &&
           !reqApp &&
           reqChannel === 'auto' &&
-          hostBrowser?.shouldPreferForDesktopScreenshot(1)
+          shouldPreferHostBrowserSurface()
             ? undefined
             : findMatchingWindow({ windowId: reqWindowId, app: reqApp });
         const cdpRoute = resolveCdpRoute(reqApp, matchedWin, reqCdpPort);
@@ -3173,6 +3301,23 @@ export function createMcpRuntime(options: {
 
         // Default T1: Chromium / WebApp / Multi-port Electron CDP semantic observation
         const effectiveCdpPort = reqCdpPort ?? cdpRoute.cdpPort;
+        // Read-only `ui_observe` must NEVER cold-launch Host Chrome on a clean empty desktop.
+        if (
+          effectiveCdpPort === undefined &&
+          !matchedWin &&
+          hostBrowser?.shouldRouteDefaultCdp() &&
+          !hostBrowser.isRunning()
+        ) {
+          const vmTargets = canProbeVmCdpTargets()
+            ? await getCachedVmCdpTargets().catch(() => [])
+            : [];
+          if (vmTargets.length === 0) {
+            return makeFail(
+              'SEMANTIC_UNAVAILABLE',
+              'No browser tab or desktop window is open. Open a URL or app first.',
+            );
+          }
+        }
         let effectiveTargetId: string | undefined;
         let evaluated!: {
           targetId?: string | null;
@@ -3434,7 +3579,9 @@ export function createMcpRuntime(options: {
               },
             });
           }
-          effectiveRef = `${tokenCheck.snapshotId}:${tokenCheck.ref}`;
+          effectiveRef =
+            tokenCheck.node.ref ||
+            formatNodeRef(arbiter.getSnapshot().epoch, tokenCheck.snapshotId, tokenCheck.ref);
         }
         const reqQuery = typeof input.query === 'string' ? input.query.trim() : '';
         if (
@@ -3495,6 +3642,18 @@ export function createMcpRuntime(options: {
 
         let cx = typeof input.x === 'number' ? input.x : undefined;
         let cy = typeof input.y === 'number' ? input.y : undefined;
+        const allowVisualSnap = input.snapToSemantic !== false;
+        let visualGroundedTarget:
+          | {
+              source: 'snapshot' | 'live_dom';
+              ref?: string;
+              role: string;
+              name?: string;
+              snapped: boolean;
+              from: { x: number; y: number };
+              to: { x: number; y: number };
+            }
+          | undefined;
         let resolvedNode: ObservedNodeRecord | undefined;
         let snapRecord: SnapshotRecord | undefined;
         let atspiDegraded = false;
@@ -3515,7 +3674,21 @@ export function createMcpRuntime(options: {
           const hy = baseY + (opts?.offsetY ?? 0);
           const hw = resolvedNode?.width && resolvedNode.width > 8 ? resolvedNode.width : 44;
           const hh = resolvedNode?.height && resolvedNode.height > 8 ? resolvedNode.height : 32;
-          const nodeName = resolvedNode?.name?.trim().slice(0, 48);
+          const rawNodeName = resolvedNode?.name?.trim().slice(0, 48);
+          const nodeName = rawNodeName
+            ? rawNodeName.replace(/^(?:[A-Z]\s+or\s+[A-Z]|[A-Z]\s*\/\s*[A-Z])\s+(?=[A-Z])/i, '').trim() ||
+              rawNodeName
+            : undefined;
+          const scrollDeltaY =
+            action === 'scroll'
+              ? typeof input.deltaY === 'number'
+                ? Math.round(input.deltaY)
+                : 320
+              : undefined;
+          const pressKeyLabel =
+            action === 'press' && typeof input.key === 'string' && input.key.trim()
+              ? input.key.trim().slice(0, 24)
+              : undefined;
           const derivedLabel =
             opts?.labelOverride ||
             (nodeName
@@ -3525,17 +3698,39 @@ export function createMcpRuntime(options: {
                   ? `Hovering ${nodeName}`
                   : `Clicking ${nodeName}`
               : action === 'scroll'
-                ? (typeof input.deltaY === 'number' && input.deltaY < 0 ? 'Scrolling up' : 'Scrolling down')
-                : undefined);
+                ? (scrollDeltaY !== undefined && scrollDeltaY < 0 ? 'Scrolling up' : 'Scrolling down')
+                : pressKeyLabel
+                  ? `Pressing ${pressKeyLabel}`
+                  : action === 'fill' || action === 'type'
+                    ? 'Typing text'
+                    : undefined);
+          const derivedKind: ActivityHighlightKind =
+            opts?.kindOverride ??
+            (action === 'scroll'
+              ? 'scroll'
+              : action === 'fill' || action === 'type'
+                ? 'type'
+                : action === 'hover'
+                  ? 'move'
+                  : action === 'click' || action === 'dblclick'
+                    ? resolvedNode && resolvedNode.width && resolvedNode.width > 8
+                      ? 'element'
+                      : 'click'
+                    : 'element');
+          const refChip =
+            (effectiveRef || resolvedNode?.ref || '').trim() || undefined;
           hooks?.onHighlight?.({
             x: Math.max(0, Math.round(hx - hw / 2)),
             y: Math.max(0, Math.round(hy - hh / 2)),
             width: Math.round(hw),
             height: Math.round(hh),
             ...(opts?.windowKey ? { windowKey: opts.windowKey } : {}),
-            kind: opts?.kindOverride ?? (action === 'click' || action === 'dblclick' ? 'click' : 'element'),
+            kind: derivedKind,
             to: { x: Math.round(hx), y: Math.round(hy) },
             ...(derivedLabel ? { label: derivedLabel } : {}),
+            ...(refChip ? { refLabel: refChip } : {}),
+            ...(scrollDeltaY !== undefined ? { deltaY: scrollDeltaY } : {}),
+            ...(pressKeyLabel ? { keyLabel: pressKeyLabel } : {}),
           });
         };
 
@@ -3800,8 +3995,16 @@ export function createMcpRuntime(options: {
         if (shadow && effectiveRef === undefined && (reqWindowId || reqApp || reqChannel === 'auto')) {
           await shadow.ensureConnected().catch(() => null);
         }
+        const preferHostBrowserForAct =
+          effectiveRef === undefined &&
+          reqChannel === 'auto' &&
+          !reqWindowId &&
+          !reqApp &&
+          !targetId &&
+          reqCdpPort === undefined &&
+          shouldPreferHostBrowserSurface();
         const matchedActWin =
-          effectiveRef === undefined
+          effectiveRef === undefined && !preferHostBrowserForAct
             ? (findMatchingWindow({ windowId: reqWindowId, app: reqApp }) ??
               (shadow && !targetId && reqCdpPort === undefined
                 ? shadow.windows().find((w) => w.focused)
@@ -3809,7 +4012,9 @@ export function createMcpRuntime(options: {
             : undefined;
         const actCdpRoute =
           effectiveRef === undefined
-            ? resolveCdpRoute(reqApp, matchedActWin, reqCdpPort)
+            ? preferHostBrowserForAct
+              ? { useCdp: true }
+              : resolveCdpRoute(reqApp, matchedActWin, reqCdpPort)
             : { useCdp: resolvedNode?.channel === 'cdp', cdpPort };
         if (cdpPort === undefined && actCdpRoute.cdpPort !== undefined) {
           cdpPort = actCdpRoute.cdpPort;
@@ -3819,6 +4024,7 @@ export function createMcpRuntime(options: {
         // or auto coordinate/key action targeting a native non-CDP window (including currently focused native app).
         const useCompositor =
           shadow &&
+          !preferHostBrowserForAct &&
           (reqChannel === 'compositor' ||
             resolvedNode?.channel === 'atspi' ||
             (reqChannel === 'auto' &&
@@ -3867,11 +4073,78 @@ export function createMcpRuntime(options: {
               targetWin = shadow.findWindow({ windowId: targetWin.key }) ?? targetWin;
             }
           }
+
+          // Joint Visual + AT-SPI2 snapping for coordinate-based native Linux desktop actions
+          if (
+            effectiveRef === undefined &&
+            allowVisualSnap &&
+            cx !== undefined &&
+            cy !== undefined &&
+            (action === 'click' || action === 'dblclick' || action === 'hover' || action === 'fill')
+          ) {
+            const atspiScopes = [
+              ...(targetWin?.key ? [`atspi:${targetWin.key}`] : []),
+              ...(reqApp ? [`atspi:${reqApp}:${targetWin?.title || 'main'}`] : []),
+            ];
+            const snappedAtspi = snapVisualPointFromSnapshot(atspiScopes, cx, cy);
+            if (snappedAtspi) {
+              const sNode = snappedAtspi.node;
+              if (
+                action === 'fill' &&
+                isProtectedSecretControlNode(sNode).protected
+              ) {
+                return makeFail(
+                  'ACTION_BLOCKED',
+                  'Password and payment card fields are physically protected from AI input. Call human_takeover so the user can enter credentials directly.',
+                );
+              }
+              if (
+                (action === 'click' || action === 'dblclick') &&
+                input.confirm !== true &&
+                sNode.name
+              ) {
+                const commitment = classifyIrreversibleControlCommitment(sNode.name);
+                if (commitment) {
+                  return makeFail(
+                    'ACTION_BLOCKED',
+                    `Control "${redactSecretText(sNode.name).slice(0, 120)}" is an irreversible commitment (${commitment.consequence}). Ask the user for explicit confirmation first, then retry ui_act with confirm: true.`,
+                  );
+                }
+              }
+              const rawX = cx;
+              const rawY = cy;
+              const shouldCenter =
+                !snappedAtspi.inside ||
+                ((sNode.width ?? 0) <= 180 && (sNode.height ?? 0) <= 80);
+              if (shouldCenter && typeof sNode.x === 'number' && typeof sNode.y === 'number') {
+                cx = sNode.x;
+                cy = sNode.y;
+              }
+              resolvedNode = sNode;
+              visualGroundedTarget = {
+                source: 'snapshot',
+                ref: sNode.ref,
+                role: sNode.role,
+                ...(sNode.name ? { name: sNode.name } : {}),
+                snapped: cx !== rawX || cy !== rawY,
+                from: { x: Math.round(rawX), y: Math.round(rawY) },
+                to: { x: Math.round(cx), y: Math.round(cy) },
+              };
+            }
+          }
+
           emitActHighlight({
-            kindOverride: action === 'hover' || action === 'scroll' ? 'move' : undefined,
+            kindOverride:
+              action === 'hover'
+                ? 'move'
+                : action === 'scroll'
+                  ? 'scroll'
+                  : action === 'fill' || action === 'type'
+                    ? 'type'
+                    : undefined,
             windowKey: targetWin?.key,
             fallbackCenter:
-              action === 'scroll' && targetWin
+              (action === 'scroll' || action === 'press' || action === 'type') && targetWin
                 ? {
                     x: Math.round(targetWin.x + targetWin.width * 0.5),
                     y: Math.round(targetWin.y + targetWin.height * 0.5),
@@ -3943,6 +4216,7 @@ export function createMcpRuntime(options: {
               ...(cx !== undefined && cy !== undefined ? { x: cx, y: cy } : {}),
               ...(coordWinOrigin ? { coordinateSpace: 'window', windowOrigin: coordWinOrigin } : {}),
               ...(resolvedNode ? { targetLabel: resolvedNode.name } : {}),
+              ...(visualGroundedTarget ? { groundedTarget: visualGroundedTarget } : {}),
               ...(windowDelta ? { windowDelta } : {}),
             },
             { settled: true },
@@ -3956,18 +4230,171 @@ export function createMcpRuntime(options: {
             win: matchedActWin,
           });
         }
+        const useHostBrowserForAct = await resolveUseHostBrowserForCdp(cdpPort, targetId);
         const cdpActWin = await focusWindowForCdpTarget(targetId, cdpPort, {
           windowId: reqWindowId ?? resolvedNode?.windowKey ?? snapRecord?.windowKey,
           app: reqApp ?? snapRecord?.appName,
           win: matchedActWin,
         });
+
+        // Joint Visual + DOM/ARIA target snapping when live video / screenshot supplies raw `(x, y)`
+        if (
+          effectiveRef === undefined &&
+          allowVisualSnap &&
+          cx !== undefined &&
+          cy !== undefined &&
+          (action === 'click' || action === 'dblclick' || action === 'hover' || action === 'fill')
+        ) {
+          const rawX = cx;
+          const rawY = cy;
+          const activeHostTid =
+            useHostBrowserForAct ? hostBrowser?.getActiveTabId?.() ?? undefined : undefined;
+          const snapPortTag = cdpPort === undefined ? 'pipe' : String(cdpPort);
+          const cdpScopeCandidates = [
+            ...(targetId ? [`cdp:${snapPortTag}:${targetId}`] : []),
+            ...(activeHostTid && activeHostTid !== targetId
+              ? [`cdp:${snapPortTag}:${activeHostTid}`]
+              : []),
+            `cdp:${snapPortTag}:default`,
+          ];
+          const snappedSnap = snapVisualPointFromSnapshot(cdpScopeCandidates, rawX, rawY);
+          if (snappedSnap) {
+            const sNode = snappedSnap.node;
+            if (
+              action === 'fill' &&
+              isProtectedSecretControlNode(sNode).protected
+            ) {
+              return makeFail(
+                'ACTION_BLOCKED',
+                'Password and payment card fields are physically protected from AI input. Call human_takeover so the user can enter credentials directly.',
+              );
+            }
+            if (
+              (action === 'click' || action === 'dblclick') &&
+              input.confirm !== true &&
+              sNode.name
+            ) {
+              const commitment = classifyIrreversibleControlCommitment(sNode.name);
+              if (commitment) {
+                return makeFail(
+                  'ACTION_BLOCKED',
+                  `Control "${redactSecretText(sNode.name).slice(0, 120)}" is an irreversible commitment (${commitment.consequence}). Ask the user for explicit confirmation first, then retry ui_act with confirm: true.`,
+                );
+              }
+            }
+            const shouldCenter =
+              !snappedSnap.inside ||
+              ((sNode.width ?? 0) <= 180 && (sNode.height ?? 0) <= 80);
+            if (shouldCenter && typeof sNode.x === 'number' && typeof sNode.y === 'number') {
+              cx = sNode.x;
+              cy = sNode.y;
+            }
+            resolvedNode = sNode;
+            visualGroundedTarget = {
+              source: 'snapshot',
+              ref: sNode.ref,
+              role: sNode.role,
+              ...(sNode.name ? { name: sNode.name } : {}),
+              snapped: cx !== rawX || cy !== rawY,
+              from: { x: Math.round(rawX), y: Math.round(rawY) },
+              to: { x: Math.round(cx), y: Math.round(cy) },
+            };
+          } else {
+            const liveGrounded = await evalPageHelper<{
+              kind?: 'control' | 'canvas' | 'miss';
+              tag?: string;
+              role?: string;
+              name?: string;
+              cx?: number;
+              cy?: number;
+              width?: number;
+              height?: number;
+              inputType?: string;
+              protectedSecret?: boolean;
+              inside?: boolean;
+            } | null>(
+              VISUAL_POINT_GROUND_HELPER_KEY,
+              VISUAL_POINT_GROUND_EXPRESSION,
+              [Math.round(rawX), Math.round(rawY), 12],
+              targetId,
+              cdpPort,
+            ).catch(() => null);
+            const gVal = liveGrounded?.value;
+            if (gVal && gVal.kind === 'control') {
+              if (
+                action === 'fill' &&
+                (gVal.protectedSecret ||
+                  isProtectedSecretControlNode({
+                    role: gVal.role,
+                    tag: gVal.tag,
+                    inputType: gVal.inputType,
+                    name: gVal.name,
+                  }).protected)
+              ) {
+                return makeFail(
+                  'ACTION_BLOCKED',
+                  'Password and payment card fields are physically protected from AI input. Call human_takeover so the user can enter credentials directly.',
+                );
+              }
+              if (
+                (action === 'click' || action === 'dblclick') &&
+                input.confirm !== true &&
+                gVal.name
+              ) {
+                const commitment = classifyIrreversibleControlCommitment(gVal.name);
+                if (commitment) {
+                  return makeFail(
+                    'ACTION_BLOCKED',
+                    `Control "${redactSecretText(gVal.name).slice(0, 120)}" is an irreversible commitment (${commitment.consequence}). Ask the user for explicit confirmation first, then retry ui_act with confirm: true.`,
+                  );
+                }
+              }
+              const shouldCenter =
+                gVal.inside === false ||
+                ((gVal.width ?? 0) <= 180 && (gVal.height ?? 0) <= 80);
+              if (shouldCenter && typeof gVal.cx === 'number' && typeof gVal.cy === 'number') {
+                cx = gVal.cx;
+                cy = gVal.cy;
+              }
+              resolvedNode = {
+                ref: '',
+                channel: 'cdp',
+                tag: gVal.tag,
+                role: gVal.role || gVal.tag || 'control',
+                name: gVal.name || '',
+                text: gVal.name || '',
+                x: cx,
+                y: cy,
+                width: gVal.width,
+                height: gVal.height,
+                inViewport: true,
+              };
+              visualGroundedTarget = {
+                source: 'live_dom',
+                role: gVal.role || gVal.tag || 'control',
+                ...(gVal.name ? { name: gVal.name } : {}),
+                snapped: cx !== rawX || cy !== rawY,
+                from: { x: Math.round(rawX), y: Math.round(rawY) },
+                to: { x: Math.round(cx), y: Math.round(cy) },
+              };
+            }
+          }
+        }
+
         emitActHighlight({
-          kindOverride: action === 'hover' || action === 'scroll' ? 'move' : undefined,
-          windowKey: cdpActWin?.key,
+          kindOverride:
+            action === 'hover'
+              ? 'move'
+              : action === 'scroll'
+                ? 'scroll'
+                : action === 'fill' || action === 'type'
+                  ? 'type'
+                  : undefined,
+          windowKey: cdpActWin?.key ?? (useHostBrowserForAct ? 'host-browser' : undefined),
           offsetX: cdpActWin?.x ?? 0,
           offsetY: cdpActWin?.y ?? 0,
           fallbackCenter:
-            action === 'scroll'
+            action === 'scroll' || action === 'press' || action === 'type'
               ? {
                   x: cdpActWin ? Math.round(cdpActWin.width * 0.5) : 560,
                   y: cdpActWin ? Math.round(cdpActWin.height * 0.5) : 340,
@@ -4163,6 +4590,7 @@ export function createMcpRuntime(options: {
             ...(reqQuery ? { matchedQuery: reqQuery } : {}),
             ...(cx !== undefined && cy !== undefined ? { x: cx, y: cy } : {}),
             ...(resolvedNode ? { targetLabel: resolvedNode.name || resolvedNode.tag } : {}),
+            ...(visualGroundedTarget ? { groundedTarget: visualGroundedTarget } : {}),
           },
           delta,
         );
@@ -4208,6 +4636,17 @@ export function createMcpRuntime(options: {
               : 'left'
         ) as Button;
         let wantCdp = reqChannel === 'cdp' || Boolean(targetId) || reqCdpPort !== undefined;
+        if (
+          !wantCdp &&
+          reqChannel === 'auto' &&
+          !reqWindowId &&
+          !reqApp &&
+          !targetId &&
+          reqCdpPort === undefined &&
+          shouldPreferHostBrowserSurface()
+        ) {
+          wantCdp = true;
+        }
         let matchedPtrWin: ReturnType<ShadowCompositor['findWindow']>;
         if (shadow && (reqWindowId || reqApp) && (wantCdp || reqChannel !== 'compositor')) {
           await shadow.ensureConnected().catch(() => null);
@@ -4489,6 +4928,20 @@ export function createMcpRuntime(options: {
           });
         }
 
+        const ptrSnapEnabled = input.snapToSemantic !== false;
+        let ptrGroundedNode: ObservedNodeRecord | undefined;
+        let ptrGroundedMeta:
+          | {
+              source: 'snapshot';
+              ref?: string;
+              role: string;
+              name?: string;
+              snapped: boolean;
+              from: { x: number; y: number };
+              to: { x: number; y: number };
+            }
+          | undefined;
+
         const emitPointerHighlight = (opts?: { windowKey?: string; offsetX?: number; offsetY?: number }) => {
           const ox = opts?.offsetX ?? 0;
           const oy = opts?.offsetY ?? 0;
@@ -4518,14 +4971,33 @@ export function createMcpRuntime(options: {
           } else if (action !== 'key' && (inX !== undefined || inY !== undefined)) {
             const hx = x + ox;
             const hy = y + oy;
+            const hw =
+              ptrGroundedNode?.width && ptrGroundedNode.width > 8 ? ptrGroundedNode.width : 36;
+            const hh =
+              ptrGroundedNode?.height && ptrGroundedNode.height > 8 ? ptrGroundedNode.height : 36;
+            const gLabel = ptrGroundedNode?.name?.trim().slice(0, 48);
+            const wheelDeltaY =
+              action === 'wheel'
+                ? typeof input.deltaY === 'number'
+                  ? Math.round(input.deltaY)
+                  : 240
+                : undefined;
             hooks?.onHighlight?.({
-              x: Math.max(0, Math.round(hx - 18)),
-              y: Math.max(0, Math.round(hy - 18)),
-              width: 36,
-              height: 36,
+              x: Math.max(0, Math.round(hx - hw / 2)),
+              y: Math.max(0, Math.round(hy - hh / 2)),
+              width: Math.round(hw),
+              height: Math.round(hh),
               ...(opts?.windowKey ? { windowKey: opts.windowKey } : {}),
-              kind: action === 'move' ? 'move' : 'click',
+              kind: action === 'move' ? 'move' : action === 'wheel' ? 'scroll' : 'click',
               to: { x: Math.round(hx), y: Math.round(hy) },
+              ...(gLabel ? { label: `Clicking ${gLabel}` } : {}),
+              ...(ptrGroundedNode?.ref ? { refLabel: ptrGroundedNode.ref } : {}),
+              ...(wheelDeltaY !== undefined
+                ? {
+                    deltaY: wheelDeltaY,
+                    label: wheelDeltaY < 0 ? 'Scrolling up' : 'Scrolling down',
+                  }
+                : {}),
             });
           }
         };
@@ -4542,6 +5014,49 @@ export function createMcpRuntime(options: {
             y = Math.round(y + focused.dy);
             if (endX !== undefined) endX = Math.round(endX + focused.dx);
             if (endY !== undefined) endY = Math.round(endY + focused.dy);
+          }
+          if (
+            ptrSnapEnabled &&
+            hasCoords &&
+            (action === 'click' || action === 'dblclick')
+          ) {
+            const atspiScopes = [
+              ...(focused.win?.key ? [`atspi:${focused.win.key}`] : []),
+              ...(reqApp ? [`atspi:${reqApp}:${focused.win?.title || 'main'}`] : []),
+            ];
+            const snappedPtr = snapVisualPointFromSnapshot(atspiScopes, x, y);
+            if (snappedPtr) {
+              const sNode = snappedPtr.node;
+              if (input.confirm !== true && sNode.name) {
+                const commitment = classifyIrreversibleControlCommitment(sNode.name);
+                if (commitment) {
+                  return makeFail(
+                    'ACTION_BLOCKED',
+                    `Control "${redactSecretText(sNode.name).slice(0, 120)}" is an irreversible commitment (${commitment.consequence}). Ask the user for explicit confirmation first, then retry ui_pointer with confirm: true.`,
+                  );
+                }
+              }
+              const rawX = x;
+              const rawY = y;
+              if (
+                (!snappedPtr.inside || ((sNode.width ?? 0) <= 180 && (sNode.height ?? 0) <= 80)) &&
+                typeof sNode.x === 'number' &&
+                typeof sNode.y === 'number'
+              ) {
+                x = sNode.x;
+                y = sNode.y;
+              }
+              ptrGroundedNode = sNode;
+              ptrGroundedMeta = {
+                source: 'snapshot',
+                ref: sNode.ref,
+                role: sNode.role,
+                ...(sNode.name ? { name: sNode.name } : {}),
+                snapped: x !== rawX || y !== rawY,
+                from: { x: Math.round(rawX), y: Math.round(rawY) },
+                to: { x: Math.round(x), y: Math.round(y) },
+              };
+            }
           }
           emitPointerHighlight({ windowKey: focused.win?.key });
           const trackDelta = action === 'click' || action === 'dblclick' || action === 'key';
@@ -4574,6 +5089,7 @@ export function createMcpRuntime(options: {
             ...(endY !== undefined ? { endY } : {}),
             ...(ptrWinOrigin ? { coordinateSpace: 'window', windowOrigin: ptrWinOrigin, windowId: ptrOriginWinId } : {}),
             ...(!ptrWinOrigin && focused.win ? { windowId: focused.win.key } : {}),
+            ...(ptrGroundedMeta ? { groundedTarget: ptrGroundedMeta } : {}),
             ...(ptrWindowDelta ? { windowDelta: ptrWindowDelta } : {}),
           });
         }
@@ -4582,13 +5098,63 @@ export function createMcpRuntime(options: {
           app: reqApp,
           win: matchedPtrWin,
         });
+        const useHostBrowserForPtr = await resolveUseHostBrowserForCdp(ptrCdpPort, targetId);
         const cdpPtrWin = await focusWindowForCdpTarget(targetId, ptrCdpPort, {
           windowId: reqWindowId,
           app: reqApp,
           win: matchedPtrWin,
         });
+        if (
+          ptrSnapEnabled &&
+          (inX !== undefined || inY !== undefined) &&
+          (action === 'click' || action === 'dblclick')
+        ) {
+          const activeHostTid =
+            useHostBrowserForPtr ? hostBrowser?.getActiveTabId?.() ?? undefined : undefined;
+          const snapPortTag = ptrCdpPort === undefined ? 'pipe' : String(ptrCdpPort);
+          const cdpScopeCandidates = [
+            ...(targetId ? [`cdp:${snapPortTag}:${targetId}`] : []),
+            ...(activeHostTid && activeHostTid !== targetId
+              ? [`cdp:${snapPortTag}:${activeHostTid}`]
+              : []),
+            `cdp:${snapPortTag}:default`,
+          ];
+          const snappedPtr = snapVisualPointFromSnapshot(cdpScopeCandidates, x, y);
+          if (snappedPtr) {
+            const sNode = snappedPtr.node;
+            if (input.confirm !== true && sNode.name) {
+              const commitment = classifyIrreversibleControlCommitment(sNode.name);
+              if (commitment) {
+                return makeFail(
+                  'ACTION_BLOCKED',
+                  `Control "${redactSecretText(sNode.name).slice(0, 120)}" is an irreversible commitment (${commitment.consequence}). Ask the user for explicit confirmation first, then retry ui_pointer with confirm: true.`,
+                );
+              }
+            }
+            const rawX = x;
+            const rawY = y;
+            if (
+              (!snappedPtr.inside || ((sNode.width ?? 0) <= 180 && (sNode.height ?? 0) <= 80)) &&
+              typeof sNode.x === 'number' &&
+              typeof sNode.y === 'number'
+            ) {
+              x = sNode.x;
+              y = sNode.y;
+            }
+            ptrGroundedNode = sNode;
+            ptrGroundedMeta = {
+              source: 'snapshot',
+              ref: sNode.ref,
+              role: sNode.role,
+              ...(sNode.name ? { name: sNode.name } : {}),
+              snapped: x !== rawX || y !== rawY,
+              from: { x: Math.round(rawX), y: Math.round(rawY) },
+              to: { x: Math.round(x), y: Math.round(y) },
+            };
+          }
+        }
         emitPointerHighlight({
-          windowKey: cdpPtrWin?.key,
+          windowKey: cdpPtrWin?.key ?? (useHostBrowserForPtr ? 'host-browser' : undefined),
           offsetX: cdpPtrWin?.x ?? 0,
           offsetY: cdpPtrWin?.y ?? 0,
         });
@@ -4682,6 +5248,7 @@ export function createMcpRuntime(options: {
           button,
           channel: 'cdp',
           ...(ptrCdpPort !== undefined ? { cdpPort: ptrCdpPort } : {}),
+          ...(ptrGroundedMeta ? { groundedTarget: ptrGroundedMeta } : {}),
           x,
           y,
         });
@@ -4703,15 +5270,25 @@ export function createMcpRuntime(options: {
           shadow &&
           (reqChannel === 'compositor' || (!targetId && reqCdpPort === undefined && reqChannel !== 'cdp'))
         ) {
-          await shadow.ensureConnected();
-          activeWin = findMatchingWindow({ windowId, app });
+          const preferHostBrowserForType =
+            reqChannel === 'auto' &&
+            !windowId &&
+            !app &&
+            !targetId &&
+            reqCdpPort === undefined &&
+            shouldPreferHostBrowserSurface();
+          if (!preferHostBrowserForType) {
+            await shadow.ensureConnected();
+            activeWin = findMatchingWindow({ windowId, app });
+          }
           const appCdpRoute = resolveCdpRoute(app, activeWin, reqCdpPort);
           const implicitHostBrowserCdp =
-            !activeWin &&
-            !windowId &&
-            appCdpRoute.useCdp &&
-            reqChannel !== 'compositor' &&
-            (await resolveUseHostBrowserForCdp(reqCdpPort ?? appCdpRoute.cdpPort, targetId));
+            preferHostBrowserForType ||
+            (!activeWin &&
+              !windowId &&
+              appCdpRoute.useCdp &&
+              reqChannel !== 'compositor' &&
+              (await resolveUseHostBrowserForCdp(reqCdpPort ?? appCdpRoute.cdpPort, targetId)));
           if (!implicitHostBrowserCdp) {
             if (windowId || app) {
               if (!activeWin) {
@@ -4721,6 +5298,20 @@ export function createMcpRuntime(options: {
             }
             const typeRoute = resolveCdpRoute(app, activeWin, reqCdpPort);
             if (reqChannel === 'compositor' || !typeRoute.useCdp) {
+              if (activeWin) {
+                const tx = Math.round(activeWin.x + activeWin.width * 0.5);
+                const ty = Math.round(activeWin.y + activeWin.height * 0.5);
+                hooks?.onHighlight?.({
+                  x: Math.max(0, tx - 22),
+                  y: Math.max(0, ty - 16),
+                  width: 44,
+                  height: 32,
+                  windowKey: activeWin.key,
+                  kind: 'type',
+                  to: { x: tx, y: ty },
+                  label: 'Typing text',
+                });
+              }
               if (input.clear === true) {
                 await shadow.pointerAction({ action: 'key', key: 'ControlLeft+KeyA' });
                 await shadow.pointerAction({ action: 'key', key: 'Backspace' });
@@ -4750,7 +5341,8 @@ export function createMcpRuntime(options: {
         const cdpRoute = resolveCdpRoute(app, activeWin, reqCdpPort);
         const typeCdpPort = reqCdpPort ?? cdpRoute.cdpPort;
         targetId = await resolveCdpTargetId(targetId, cdpRoute, { app, win: activeWin });
-        await focusWindowForCdpTarget(targetId, typeCdpPort, {
+        const useHostBrowserForType = await resolveUseHostBrowserForCdp(typeCdpPort, targetId);
+        const cdpTypeWin = await focusWindowForCdpTarget(targetId, typeCdpPort, {
           windowId,
           app,
           win: activeWin,
@@ -4777,6 +5369,33 @@ export function createMcpRuntime(options: {
             'ACTION_BLOCKED',
             'Password and payment card fields are physically protected from AI input. Call human_takeover so the user can enter credentials directly.',
           );
+        }
+        if (hooks?.onHighlight) {
+          const vp = useHostBrowserForType ? hostBrowser?.getStatus?.()?.viewport : undefined;
+          const cxType = cdpTypeWin
+            ? Math.round(cdpTypeWin.x + cdpTypeWin.width * 0.5)
+            : vp && vp.width > 0
+              ? Math.round(vp.width * 0.5)
+              : 560;
+          const cyType = cdpTypeWin
+            ? Math.round(cdpTypeWin.y + cdpTypeWin.height * 0.5)
+            : vp && vp.height > 0
+              ? Math.round(vp.height * 0.5)
+              : 340;
+          hooks.onHighlight({
+            x: Math.max(0, cxType - 22),
+            y: Math.max(0, cyType - 16),
+            width: 44,
+            height: 32,
+            ...(cdpTypeWin?.key
+              ? { windowKey: cdpTypeWin.key }
+              : useHostBrowserForType
+                ? { windowKey: 'host-browser' }
+                : {}),
+            kind: 'type',
+            to: { x: cxType, y: cyType },
+            label: 'Typing text',
+          });
         }
         const batchCmds: CdpBatchCommand[] = [];
         if (input.clear === true) {

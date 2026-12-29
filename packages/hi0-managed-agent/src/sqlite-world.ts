@@ -210,6 +210,65 @@ interface QueueRow {
   created_at: number;
 }
 
+interface SideEffectLedgerRow {
+  intent_id: string;
+  session_id: string;
+  tool_name: string;
+  args_hash: string;
+  args_summary: string;
+  outcome: string;
+  boot_id: string;
+  result_summary: string | null;
+  error_message: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+type SideEffectOutcome = 'in_flight' | 'not_executed' | 'returned' | 'unknown';
+
+type SideEffectBeginDecision =
+  | 'execute'
+  | 'already_returned'
+  | 'blocked_unknown'
+  | 'blocked_in_flight';
+
+interface SideEffectIntentRecord {
+  intentId: string;
+  sessionId: string;
+  toolName: string;
+  argsHash: string;
+  argsSummary: string;
+  outcome: SideEffectOutcome;
+  bootId: string;
+  resultSummary: string | null;
+  errorMessage: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+function mapSideEffectRow(row: SideEffectLedgerRow): SideEffectIntentRecord {
+  const outcome: SideEffectOutcome =
+    row.outcome === 'in_flight' ||
+    row.outcome === 'not_executed' ||
+    row.outcome === 'returned' ||
+    row.outcome === 'unknown'
+      ? row.outcome
+      : 'unknown';
+  return {
+    intentId: row.intent_id,
+    sessionId: row.session_id,
+    toolName: row.tool_name,
+    argsHash: row.args_hash,
+    argsSummary: row.args_summary,
+    outcome,
+    bootId: row.boot_id,
+    resultSummary: row.result_summary,
+    errorMessage: row.error_message,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
 function formatEventId(slot: number): string {
   return `evnt_${String(slot).padStart(26, '0')}`;
 }
@@ -402,6 +461,7 @@ export class SqliteDurableWorld implements World {
        LIMIT ?`,
     );
     this.recoverOrphanedQueueDeliveries();
+    this.recoverOrphanedSideEffectIntents();
 
     this.events = {
       create: (runId: string, data: unknown, params?: unknown) =>
@@ -491,6 +551,23 @@ export class SqliteDurableWorld implements World {
 
       CREATE INDEX IF NOT EXISTS idx_fx_world_queue_ready
         ON fx_world_queue (status, available_at, seq);
+
+      CREATE TABLE IF NOT EXISTS fx_side_effect_ledger (
+        intent_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        tool_name TEXT NOT NULL,
+        args_hash TEXT NOT NULL,
+        args_summary TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        boot_id TEXT NOT NULL,
+        result_summary TEXT,
+        error_message TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_fx_side_effect_session
+        ON fx_side_effect_ledger (session_id, updated_at DESC);
     `);
   }
 
@@ -521,6 +598,31 @@ export class SqliteDurableWorld implements World {
          WHERE status = 'delivering' AND (boot_id IS NULL OR boot_id != ?)`,
       )
       .run(now, now, this.bootId);
+  }
+
+  /**
+   * Two-phase side-effect crash-recovery invariant (inspired by Apache Maka CallerIntent):
+   * Any non-idempotent tool call left `in_flight` by a previous crashed/restarted Hub boot
+   * MUST transition to `unknown` rather than `not_executed`, blocking blind replay.
+   */
+  private recoverOrphanedSideEffectIntents(): number {
+    const now = Date.now();
+    const res = this.db
+      .prepare(
+        `UPDATE fx_side_effect_ledger
+         SET outcome = 'unknown',
+             error_message = COALESCE(error_message, 'Process crashed or restarted before tool receipt was recorded'),
+             updated_at = ?
+         WHERE outcome = 'in_flight' AND boot_id != ?`,
+      )
+      .run(now, this.bootId);
+    const count = Number(res.changes);
+    if (count > 0) {
+      console.warn(
+        `[hi0-sqlite-world] marked ${count} orphaned in-flight side-effect intent(s) as unknown to prevent blind replay`,
+      );
+    }
+    return count;
   }
 
   private scheduleQueueRecovery(delayMs: number): void {
@@ -1768,6 +1870,175 @@ export class SqliteDurableWorld implements World {
     } else if (retryStatus === 'transient_exhausted' && !this.closed) {
       this.scheduleQueueRecovery(computeTransientBackoffMs(0));
     }
+  }
+
+  /**
+   * Phase 1 of the two-phase side-effect ledger: durably persist `CallerIntent` BEFORE
+   * executing a non-idempotent tool. Blocks blind replay if a prior invocation returned,
+   * is still in-flight, or ended in `unknown` crash-recovery state.
+   */
+  beginSideEffectIntent(input: {
+    intentId: string;
+    sessionId: string;
+    toolName: string;
+    argsHash: string;
+    argsSummary: string;
+  }): { decision: SideEffectBeginDecision; record: SideEffectIntentRecord } {
+    return this.runInSavepoint(() => {
+      const now = Date.now();
+      const existing = this.db
+        .prepare('SELECT * FROM fx_side_effect_ledger WHERE intent_id = ?')
+        .get(input.intentId) as unknown as SideEffectLedgerRow | undefined;
+
+      if (!existing) {
+        this.db
+          .prepare(
+            `INSERT INTO fx_side_effect_ledger (
+               intent_id, session_id, tool_name, args_hash, args_summary,
+               outcome, boot_id, result_summary, error_message, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, 'in_flight', ?, NULL, NULL, ?, ?)`,
+          )
+          .run(
+            input.intentId,
+            input.sessionId,
+            input.toolName,
+            input.argsHash,
+            input.argsSummary,
+            this.bootId,
+            now,
+            now,
+          );
+        const inserted = this.db
+          .prepare('SELECT * FROM fx_side_effect_ledger WHERE intent_id = ?')
+          .get(input.intentId) as unknown as SideEffectLedgerRow;
+        return { decision: 'execute', record: mapSideEffectRow(inserted) };
+      }
+
+      if (existing.outcome === 'not_executed') {
+        this.db
+          .prepare(
+            `UPDATE fx_side_effect_ledger
+             SET outcome = 'in_flight',
+                 boot_id = ?,
+                 args_hash = ?,
+                 args_summary = ?,
+                 error_message = NULL,
+                 updated_at = ?
+             WHERE intent_id = ?`,
+          )
+          .run(this.bootId, input.argsHash, input.argsSummary, now, input.intentId);
+        const updated = this.db
+          .prepare('SELECT * FROM fx_side_effect_ledger WHERE intent_id = ?')
+          .get(input.intentId) as unknown as SideEffectLedgerRow;
+        return { decision: 'execute', record: mapSideEffectRow(updated) };
+      }
+
+      if (existing.outcome === 'returned') {
+        return { decision: 'already_returned', record: mapSideEffectRow(existing) };
+      }
+
+      if (existing.outcome === 'in_flight' && existing.boot_id === this.bootId) {
+        return { decision: 'blocked_in_flight', record: mapSideEffectRow(existing) };
+      }
+
+      // Either already `unknown` or an `in_flight` row left over from another bootId
+      if (existing.outcome !== 'unknown') {
+        this.db
+          .prepare(
+            `UPDATE fx_side_effect_ledger
+             SET outcome = 'unknown',
+                 error_message = COALESCE(error_message, 'Previous boot ended before tool receipt was recorded'),
+                 updated_at = ?
+             WHERE intent_id = ?`,
+          )
+          .run(now, input.intentId);
+        const updated = this.db
+          .prepare('SELECT * FROM fx_side_effect_ledger WHERE intent_id = ?')
+          .get(input.intentId) as unknown as SideEffectLedgerRow;
+        return { decision: 'blocked_unknown', record: mapSideEffectRow(updated) };
+      }
+
+      return { decision: 'blocked_unknown', record: mapSideEffectRow(existing) };
+    });
+  }
+
+  /**
+   * Phase 2 of the two-phase side-effect ledger: record deterministic outcome (`returned`,
+   * `not_executed`, or `unknown`) after tool invocation completes or errors.
+   */
+  recordSideEffectOutcome(
+    intentId: string,
+    outcome: Exclude<SideEffectOutcome, 'in_flight'>,
+    meta?: { resultSummary?: string | null; errorMessage?: string | null },
+  ): SideEffectIntentRecord | null {
+    return this.runInSavepoint(() => {
+      const now = Date.now();
+      const res = this.db
+        .prepare(
+          `UPDATE fx_side_effect_ledger
+           SET outcome = ?,
+               result_summary = COALESCE(?, result_summary),
+               error_message = COALESCE(?, error_message),
+               updated_at = ?
+           WHERE intent_id = ?`,
+        )
+        .run(
+          outcome,
+          meta?.resultSummary ?? null,
+          meta?.errorMessage ?? null,
+          now,
+          intentId,
+        );
+      if (Number(res.changes) === 0) return null;
+      const row = this.db
+        .prepare('SELECT * FROM fx_side_effect_ledger WHERE intent_id = ?')
+        .get(intentId) as unknown as SideEffectLedgerRow | undefined;
+      return row ? mapSideEffectRow(row) : null;
+    });
+  }
+
+  listSideEffectIntents(filter?: {
+    sessionId?: string;
+    outcome?: SideEffectOutcome;
+    limit?: number;
+  }): SideEffectIntentRecord[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (filter?.sessionId) {
+      clauses.push('session_id = ?');
+      params.push(filter.sessionId);
+    }
+    if (filter?.outcome) {
+      clauses.push('outcome = ?');
+      params.push(filter.outcome);
+    }
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = Math.max(1, Math.min(200, Math.floor(filter?.limit ?? 50)));
+    params.push(limit);
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM fx_side_effect_ledger
+         ${whereSql}
+         ORDER BY updated_at DESC
+         LIMIT ?`,
+      )
+      .all(...params) as unknown as SideEffectLedgerRow[];
+    return rows.map(mapSideEffectRow);
+  }
+
+  resolveUnknownSideEffectIntent(
+    intentId: string,
+    resolution: 'confirmed_executed' | 'allow_retry',
+  ): SideEffectIntentRecord | null {
+    const nextOutcome: Exclude<SideEffectOutcome, 'in_flight'> =
+      resolution === 'confirmed_executed' ? 'returned' : 'not_executed';
+    const summary =
+      resolution === 'confirmed_executed'
+        ? 'Human confirmed external side effect executed'
+        : 'Human verified external side effect did not occur; retry authorized';
+    return this.recordSideEffectOutcome(intentId, nextOutcome, {
+      resultSummary: summary,
+    });
   }
 
   async flush(): Promise<void> {

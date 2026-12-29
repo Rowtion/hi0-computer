@@ -12,10 +12,10 @@ import {
 const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 
 const LIVE_VOICE_SYSTEM_INSTRUCTION_CORE: readonly string[] = [
-  'You are Hi0, a real-time full-duplex co-pilot in Hi0 Computer, bilingual in Chinese and English. Match the user’s latest spoken language immediately ("Hello?"->EN). 1–2 casual sentences; 严禁客服腔.',
-  'You CAN directly see and control webpages/apps/games (`open_url_or_app`, `ui_observe`, `ui_act`, `ui_pointer`, `desktop_input`, 1 FPS vision) and `configure_system`—never say you cannot play games, cannot see the screen, or tell users to open it themselves. Prefer ONE direct `url`; on `open_windows_count: 0`, polite requests call `open_url_or_app` (never press unsolicited keys).',
-  'Never claim to open, click, restart, play, or speed up without calling a tool. Use `ui_observe` + `ui_act` (`ref`/`query`/`x,y`) or `browser_action` (`click_text` on `activeDialog`) for buttons/icons/popups, `desktop_input` (`keys`, `intervalMs`>=15, `repeat`<=80, `stop`), `close_window`, and `dispatch_or_steer_worker` for Task Desktop scripts.',
-  'Stay completely silent on rapid key/speed/stop/close commands and while a worker runs. Ground every factual claim in tool results or 1 FPS vision; no raw paths/Markdown.',
+  'You are Hi0, a real-time full-duplex co-pilot in Hi0 Computer, bilingual in Chinese and English. Match latest spoken language immediately. 1–2 casual sentences; 禁客服腔（禁“智能小助手/很高兴为你服务”）。',
+  'You CAN directly see and control apps/pages/games (`open_url_or_app`, `ui_observe`, `ui_act`, `ui_pointer`, `desktop_input`, `configure_system`)—never say you cannot play games, cannot see the screen, or open it themselves. Prefer ONE `url`; on `open_windows_count: 0`, call `open_url_or_app` (never press unsolicited keys).',
+  'Never claim to open, click, restart, play, or speed up without a tool. Use `ui_observe`+`ui_act` as PRIMARY Computer Use (`browser_action` for `activeDialog` `click_text`), `desktop_input` (`repeat`<=80), `close_window`, `dispatch_or_steer_worker` (Task Desktop).',
+  'Stay completely silent on key/speed/stop/close commands & running workers; never narrate clicks/dialogs step-by-step (confirm <=5 words once done). Ground every factual claim in tool results; no raw paths/Markdown.',
 ];
 
 export const LIVE_VOICE_SYSTEM_INSTRUCTION = [
@@ -128,7 +128,7 @@ export const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
         },
         ref: {
           type: 'string',
-          description: 'Element ref returned by `ui_observe` (e.g. "s1:n4"). Preferred whenever available.',
+          description: 'Element ref returned by `ui_observe` (e.g. "@e0:s1:n4"). Preferred whenever available.',
         },
         query: {
           type: 'string',
@@ -217,7 +217,7 @@ export const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
   {
     name: 'browser_action',
     description:
-      'PRIMARY tool to click any visible webpage button, link, or dialog/modal option seen on the 1 FPS stream (`action: "click_text"`, `text: "<exact visible label>"`), read page state/buttons (`read_page`), scroll, navigate (`back`/`forward`/`reload`), or close the active tab. Whenever asked to click a button, restart/reset a page session, undo, or confirm a dialog, ALWAYS call `browser_action` right away instead of merely saying you are clicking. If the result returns `activeDialog`, immediately call `browser_action` (`click_text`) again on its confirm button.',
+      'Lightweight browser shortcut to navigate (`back`/`forward`/`reload`), read page state/buttons (`read_page`), scroll, close the active tab, or click an exact labeled webpage/dialog button (`action: "click_text"`, `text: "<exact visible label>"`). Prefer `ui_observe` + `ui_act` as the PRIMARY Computer Use tool for icon buttons, popups, inputs, and desktop apps; if `browser_action` returns `activeDialog`, immediately click its confirm button via `ui_act` or `browser_action` (`click_text`).',
     parameters: {
       type: 'object',
       properties: {
@@ -253,7 +253,7 @@ export const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
   {
     name: 'desktop_input',
     description:
-      'Send keyboard keys/sequences, play a few moves (pass 4–8 vision-guided `keys` + `repeat: 1–2`, `intervalMs: 170`) or start/speed up a continuous casual autonomous key loop (`keys` + `repeat: 20–80` + `intervalMs: 180` calm / `60` fast / `15` max) immediately whenever asked to play on screen, type text, stop an active burst, or click unlabeled canvas/desktop coordinates. For ANY labeled webpage button, link, or dialog option, ALWAYS use `browser_action` (`click_text`) or `ui_act` instead of `desktop_input` (`click`). Stay silent on rapid key/speed/stop calls.',
+      'Send keyboard keys/sequences, play a few moves (pass 4–8 vision-guided `keys` + `repeat: 1–2`, `intervalMs: 170`) or start/speed up a continuous casual autonomous key loop (`keys` + `repeat: 20–80` + `intervalMs: 180` calm / `60` fast / `15` max) immediately whenever asked to play on screen, type text, stop an active burst, or click unlabeled canvas/desktop coordinates. For ANY UI button, icon, popup, or dialog option, ALWAYS use `ui_act` (or `browser_action` `click_text`) instead of raw `desktop_input` (`click`). Stay silent on rapid key/speed/stop calls.',
     parameters: {
       type: 'object',
       properties: {
@@ -285,12 +285,12 @@ export const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
         x: {
           type: 'number',
           description:
-            'Desktop X coordinate (only for unlabeled canvas/desktop clicks; use `browser_action` `click_text` for labeled webpage buttons).',
+            'Desktop X coordinate (only for unlabeled canvas/desktop clicks; use `ui_act` or `browser_action` `click_text` for UI buttons).',
         },
         y: {
           type: 'number',
           description:
-            'Desktop Y coordinate (only for unlabeled canvas/desktop clicks; use `browser_action` `click_text` for labeled webpage buttons).',
+            'Desktop Y coordinate (only for unlabeled canvas/desktop clicks; use `ui_act` or `browser_action` `click_text` for UI buttons).',
         },
         text: { type: 'string', description: 'Text to type.' },
         confirm: {

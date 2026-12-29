@@ -900,3 +900,80 @@ test('docked_missions pills dismiss on finalized user speech, desktop occlusion,
   assert.ok(submitSlice.includes('liveVoice.completeBootstrap()'));
   assert.ok(voiceSrc.includes('userTranscript?: string'));
 });
+
+test('missing-key voice error toast preserves retry, bootstrap exit, and close buttons and onOpenAgentSettings exits active voiceBootstrapPhase', () => {
+  const dockSrc = readFileSync(resolve(SRC, 'managed-agent/SpiritOrbDock.tsx'), 'utf8');
+  const appSrc = readFileSync(resolve(SRC, 'App.tsx'), 'utf8');
+
+  // SpiritOrbDock voice error toast renders Configure key alongside Retry, gated bootstrap exit, and close button
+  const alertIdx = dockSrc.indexOf('className="hi0-spirit-dock__voice-alert"');
+  assert.ok(alertIdx >= 0, 'SpiritOrbDock must render voice error alert toast');
+  const alertSlice = dockSrc.slice(alertIdx, alertIdx + 1_600);
+  assert.ok(
+    alertSlice.includes("liveVoice.errorCode === 'gemini_api_key_required'"),
+    'Voice error toast must check gemini_api_key_required',
+  );
+  assert.ok(
+    alertSlice.includes("t('managed.voice.configureKey')"),
+    'Voice error toast must render Configure key button for missing key errors',
+  );
+  // Configure key branch must close with `: null}` rather than hiding Retry / bootstrap exit / close in an else branch
+  const configureKeyIdx = alertSlice.indexOf("t('managed.voice.configureKey')");
+  const retryIdx = alertSlice.indexOf("t('managed.voice.retry')");
+  const bootstrapExitIdx = alertSlice.indexOf('onClick={handleBootstrapExitAction}');
+  const closeIdx = alertSlice.indexOf("aria-label={t('common.close')}");
+  assert.ok(configureKeyIdx > 0 && retryIdx > configureKeyIdx);
+  assert.ok(bootstrapExitIdx > retryIdx);
+  assert.ok(closeIdx > bootstrapExitIdx);
+  assert.ok(
+    alertSlice.slice(configureKeyIdx, retryIdx).includes(') : null}'),
+    'Configure key CTA must be rendered alongside Retry, bootstrap exit, and close buttons',
+  );
+  assert.match(
+    alertSlice.slice(retryIdx, bootstrapExitIdx),
+    /isBootstrapActive\s*&&\s*\(onCompleteVoiceBootstrap\s*\|\|\s*onAbortVoiceBootstrapToOnboarding\)/,
+    'Bootstrap exit button must remain gated by isBootstrapActive and exit callbacks',
+  );
+
+  // App.tsx onOpenAgentSettings exits active voiceBootstrapPhase before opening Settings or Onboarding
+  assert.ok(
+    appSrc.includes('onOpenAgentSettings={handleOpenAgentSettingsFromOrb}'),
+    'SpiritOrbDock must receive handleOpenAgentSettingsFromOrb as onOpenAgentSettings',
+  );
+  const handlerIdx = appSrc.indexOf('const handleOpenAgentSettingsFromOrb = useCallback(');
+  assert.ok(handlerIdx >= 0, 'App.tsx must define handleOpenAgentSettingsFromOrb');
+  const handlerSlice = appSrc.slice(handlerIdx, handlerIdx + 700);
+  assert.ok(handlerSlice.includes("voiceBootstrapPhaseRef.current !== 'inactive'"));
+  assert.ok(handlerSlice.includes('onboardingWakeExitTimerRef.current'));
+  assert.ok(handlerSlice.includes('window.clearTimeout(onboardingWakeExitTimerRef.current)'));
+  assert.ok(handlerSlice.includes('spiritOrbDockRef.current?.stopBootstrapVoice()'));
+  assert.ok(handlerSlice.includes("voiceBootstrapPhaseRef.current = 'inactive'"));
+  assert.ok(handlerSlice.includes("setVoiceBootstrapPhase('inactive')"));
+  assert.ok(handlerSlice.includes("openSettingsAt('agent')"));
+  assert.ok(handlerSlice.includes("openOnboardingSetup('login')"));
+});
+
+test('abyss dock root scopes dark theme and bootstrap exit button uses canonical focus ring token', () => {
+  const dockSrc = readFileSync(resolve(SRC, 'managed-agent/SpiritOrbDock.tsx'), 'utf8');
+  const stageCss = readFileSync(resolve(SRC, 'managed-agent/managed-stage.css'), 'utf8');
+
+  // Root .hi0-spirit-dock (`ref={rootRef}`) scopes dark theme during abyss and revealing phases
+  const rootDockIdx = dockSrc.indexOf('ref={rootRef}');
+  assert.ok(rootDockIdx >= 0);
+  const rootDockEndIdx = dockSrc.indexOf('>', rootDockIdx);
+  assert.ok(rootDockEndIdx > rootDockIdx);
+  const rootDockTag = dockSrc.slice(rootDockIdx, rootDockEndIdx);
+  assert.ok(rootDockTag.includes('className="hi0-spirit-dock"'));
+  assert.ok(rootDockTag.includes("data-hi0-theme={isAbyssOrRevealing ? 'dark' : undefined}"));
+
+  // .hi0-spirit-bootstrap-exit:focus-visible uses canonical --hi0-focus-ring rather than undefined --hi0-accent-ring
+  const exitFocusIdx = stageCss.indexOf('.hi0-spirit-bootstrap-exit:focus-visible');
+  assert.ok(exitFocusIdx >= 0);
+  const exitFocusEndIdx = stageCss.indexOf('}', exitFocusIdx);
+  assert.ok(exitFocusEndIdx > exitFocusIdx);
+  const exitFocusRule = stageCss.slice(exitFocusIdx, exitFocusEndIdx + 1);
+  assert.ok(exitFocusRule.includes('var(--hi0-focus-ring)'));
+  assert.equal(exitFocusRule.includes('--hi0-accent-ring'), false);
+  assert.equal(stageCss.includes('--hi0-accent-ring'), false);
+});
+

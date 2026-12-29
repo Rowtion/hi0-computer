@@ -36,6 +36,8 @@ const PYTHON_SETSID_SHIM = [
   'os.execvp(sys.argv[1], sys.argv[1:])',
 ].join('\n');
 
+const PYTHON_BIN = process.platform === 'win32' ? 'python' : 'python3';
+
 function toLocalSetsidSpec(argv: string[]): GuestExecSpec {
   if (argv[0] === 'setsid' && argv[1] === '-w') {
     if (LOCAL_SETSID_BIN) {
@@ -46,7 +48,7 @@ function toLocalSetsidSpec(argv: string[]): GuestExecSpec {
       };
     }
     return {
-      command: 'python3',
+      command: PYTHON_BIN,
       args: ['-c', PYTHON_SETSID_SHIM, ...argv.slice(2)],
       env: process.env,
     };
@@ -269,7 +271,7 @@ test(
 
     protected override buildShellExecSpec(command: string): GuestExecSpec {
       return {
-        command: 'python3',
+        command: PYTHON_BIN,
         args: ['-c', command],
         env: process.env,
       };
