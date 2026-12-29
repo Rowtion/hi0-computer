@@ -1,4 +1,4 @@
-import { memo, useMemo, type CSSProperties } from 'react';
+import { memo, useMemo, useRef, type CSSProperties } from 'react';
 import { Layers, LayoutGrid, Settings } from 'lucide-react';
 import {
   DEFAULT_SHELL_STYLE,
@@ -6,7 +6,7 @@ import {
   type Hi0ShellStyleSpec,
 } from '@hi0/protocol';
 import { useI18n } from '../i18n';
-import { ChromeButton } from '../ui';
+import { ChromeButton, Tooltip, useInertSubtree } from '../ui';
 import './hi0-shell-rail.css';
 
 export interface Hi0ShellRailProps {
@@ -38,6 +38,8 @@ export const Hi0ShellRail = memo(function Hi0ShellRail({
   onOpenControlCenter,
 }: Hi0ShellRailProps) {
   const { t } = useI18n();
+  const navRef = useRef<HTMLElement | null>(null);
+  useInertSubtree(navRef, receded);
 
   const customTokenVars = useMemo<CSSProperties>(() => {
     const vars: Record<string, string> = {};
@@ -67,48 +69,56 @@ export const Hi0ShellRail = memo(function Hi0ShellRail({
   if (!visible) return null;
 
   const isSplit = shellStyle.layout === 'split';
+  const tooltipSide = shellStyle.edge === 'right' ? 'left' : 'right';
+  const isSsr = typeof window === 'undefined' || typeof document === 'undefined';
+  const artifactsLabel = t('shellRail.artifactsAria' as never);
+  const appsLabel = t('shellRail.appsAria' as never);
+  const settingsLabel = t('shellRail.settingsAria' as never);
 
   const renderSpaceGroup = () => (
     <div className="hi0-m3-rail__group" data-rail-section="space">
-      <ChromeButton
-        className="hi0-m3-rail__dest"
-        data-rail-action="artifacts-library"
-        data-active={artifactsLibraryOpen ? 'true' : undefined}
-        aria-label={t('shellRail.artifactsAria' as never)}
-        aria-pressed={artifactsLibraryOpen}
-        title={t('shellRail.artifactsAria' as never)}
-        onClick={onToggleArtifactsLibrary}
-      >
-        <Layers size={18} strokeWidth={artifactsLibraryOpen ? 2.1 : 1.75} aria-hidden="true" />
-      </ChromeButton>
+      <Tooltip content={artifactsLabel} side={tooltipSide}>
+        <ChromeButton
+          className="hi0-m3-rail__dest"
+          data-rail-action="artifacts-library"
+          data-active={artifactsLibraryOpen ? 'true' : undefined}
+          aria-label={artifactsLabel}
+          aria-pressed={artifactsLibraryOpen}
+          onClick={onToggleArtifactsLibrary}
+        >
+          <Layers size={18} strokeWidth={artifactsLibraryOpen ? 2.1 : 1.75} aria-hidden="true" />
+        </ChromeButton>
+      </Tooltip>
 
-      <ChromeButton
-        className="hi0-m3-rail__dest"
-        data-rail-action="launchpad"
-        data-active={launchpadOpen ? 'true' : undefined}
-        aria-label={t('shellRail.appsAria' as never)}
-        aria-pressed={launchpadOpen}
-        title={t('shellRail.appsAria' as never)}
-        onClick={() => (onToggleLaunchpad ? onToggleLaunchpad() : onOpenControlCenter())}
-      >
-        <LayoutGrid size={18} strokeWidth={launchpadOpen ? 2.1 : 1.75} aria-hidden="true" />
-      </ChromeButton>
+      <Tooltip content={appsLabel} side={tooltipSide}>
+        <ChromeButton
+          className="hi0-m3-rail__dest"
+          data-rail-action="launchpad"
+          data-active={launchpadOpen ? 'true' : undefined}
+          aria-label={appsLabel}
+          aria-pressed={launchpadOpen}
+          onClick={() => (onToggleLaunchpad ? onToggleLaunchpad() : onOpenControlCenter())}
+        >
+          <LayoutGrid size={18} strokeWidth={launchpadOpen ? 2.1 : 1.75} aria-hidden="true" />
+        </ChromeButton>
+      </Tooltip>
     </div>
   );
 
   const renderSettingsGroup = () => (
     <div className="hi0-m3-rail__group hi0-m3-rail__group--footer" data-rail-section="settings">
-      <ChromeButton
-        className="hi0-m3-rail__dest"
-        data-rail-action="control-center"
-        data-active={settingsOpen ? 'true' : undefined}
-        aria-label={t('shellRail.settingsAria' as never)}
-        aria-pressed={settingsOpen}
-        title={t('shellRail.settingsAria' as never)}
-        onClick={onOpenControlCenter}
-      >
-        <Settings size={18} strokeWidth={settingsOpen ? 2.1 : 1.75} aria-hidden="true" />
-      </ChromeButton>
+      <Tooltip content={settingsLabel} side={tooltipSide}>
+        <ChromeButton
+          className="hi0-m3-rail__dest"
+          data-rail-action="control-center"
+          data-active={settingsOpen ? 'true' : undefined}
+          aria-label={settingsLabel}
+          aria-pressed={settingsOpen}
+          onClick={onOpenControlCenter}
+        >
+          <Settings size={18} strokeWidth={settingsOpen ? 2.1 : 1.75} aria-hidden="true" />
+        </ChromeButton>
+      </Tooltip>
     </div>
   );
 
@@ -118,9 +128,12 @@ export const Hi0ShellRail = memo(function Hi0ShellRail({
         <style data-hi0-shell-scoped="true">{safeScopedCss}</style>
       ) : null}
       <nav
+        ref={navRef}
         className="hi0-m3-rail"
         data-hi0-shell="true"
         aria-label={t('shellRail.aria' as never)}
+        aria-hidden={receded}
+        inert={isSsr && receded ? true : undefined}
         data-shell-form={shellStyle.form}
         data-shell-edge={shellStyle.edge}
         data-shell-layout={shellStyle.layout}

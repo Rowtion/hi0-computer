@@ -140,6 +140,12 @@
   gap: 4px;
 }
 
+.hi0-m3-rail__group > .arc-ui {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
 /* ── M3 Tonal Dividers ── */
 .hi0-m3-rail__divider {
   width: 24px;

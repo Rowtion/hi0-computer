@@ -45,6 +45,7 @@ import { ShellWindowChrome } from './components/ShellWindowChrome';
 import { SurfaceErrorBoundary } from './components/SurfaceErrorBoundary';
 import { extractLiveTailLines, StageLiveStreamStrip } from './components/StageLiveStreamStrip';
 import { syncHostBrowserViewerFocus } from './components/host-browser-helpers';
+import { shouldYieldGlobalShortcut } from './lib/keyboard-shortcut-guard';
 import type { Hi0ImLinkedArtifactInfo } from './managed-agent/Hi0ImPanel';
 import {
   IntelligentUiActionProvider,
@@ -842,8 +843,22 @@ export function App() {
   const [activeDesktopId, setActiveDesktopId] = useState<'home' | string>('home');
   const [desktopViewMode, setDesktopViewMode] = useState<'artifact' | 'stage'>('artifact');
   const [artifactsLibraryOpen, setArtifactsLibraryOpen] = useState(false);
+  const [artifactsLibraryMounted, setArtifactsLibraryMounted] = useState(false);
   const [companionDrawerOpen, setCompanionDrawerOpen] = useState(false);
+  const [companionDrawerMounted, setCompanionDrawerMounted] = useState(false);
   const [imFocusInputSeq, setImFocusInputSeq] = useState(0);
+
+  useEffect(() => {
+    if (artifactsLibraryOpen) {
+      setArtifactsLibraryMounted(true);
+    }
+  }, [artifactsLibraryOpen]);
+
+  useEffect(() => {
+    if (companionDrawerOpen) {
+      setCompanionDrawerMounted(true);
+    }
+  }, [companionDrawerOpen]);
   const [imPrefillDraft, setImPrefillDraft] = useState<{ text: string; seq: number } | null>(null);
   const autoOpenedArtifactVersionKeysRef = useRef<Set<string>>(new Set());
   const prevActiveTaskStatusRef = useRef<{ id: string | null; status: string | null }>({
@@ -4155,6 +4170,13 @@ export function App() {
     if (embedMode || setupModalOpen) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (!(ev.metaKey || ev.ctrlKey) || ev.altKey) return;
+      if (
+        shouldYieldGlobalShortcut(ev, {
+          modalActive: settingsOpen || launcherOpen || artifactsLibraryOpen || setupModalOpen,
+        })
+      ) {
+        return;
+      }
       const key = ev.key.toLowerCase();
       if (key === 'l' && !ev.shiftKey) {
         ev.preventDefault();
@@ -4187,7 +4209,15 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [embedMode, handleSelectDesktop, openTaskDesktops, setupModalOpen]);
+  }, [
+    artifactsLibraryOpen,
+    embedMode,
+    handleSelectDesktop,
+    launcherOpen,
+    openTaskDesktops,
+    settingsOpen,
+    setupModalOpen,
+  ]);
 
   const { announce } = useLiveAnnouncer();
   const fallbackActivityPillVisible =
@@ -4565,6 +4595,8 @@ export function App() {
                 <Hi0WorkspaceStrip
                   visible={workspaceStripVisible}
                   activeDesktopId={activeDesktopId}
+                  companionOpen={companionDrawerOpen}
+                  companionDockSide={desktopCustom.shellStyle.edge === 'right' ? 'left' : 'right'}
                   taskDesktops={openTaskDesktops}
                   externalDesktops={mergedExternalDesktops}
                   artifactSessionIds={artifactSessionIds}
@@ -4608,7 +4640,7 @@ export function App() {
               </Suspense>
             ) : null}
 
-            {artifactsLibraryOpen ? (
+            {artifactsLibraryOpen || artifactsLibraryMounted ? (
               <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
                 <ArtifactsLibraryWindow
                   open={artifactsLibraryOpen}
@@ -4637,7 +4669,7 @@ export function App() {
               </ChromeButton>
             ) : null}
 
-            {companionDrawerOpen ? (
+            {companionDrawerOpen || companionDrawerMounted ? (
               <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
                 <RightCompanionDrawer
                   visible={!embedMode && voiceBootstrapPhase === 'inactive'}

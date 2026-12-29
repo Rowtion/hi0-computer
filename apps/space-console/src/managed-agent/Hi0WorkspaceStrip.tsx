@@ -16,8 +16,8 @@ import {
   Bot,
   Check,
   ChevronDown,
+  Columns3,
   Home,
-  LayoutGrid,
   Plus,
   Square,
   Terminal,
@@ -26,7 +26,8 @@ import {
 import type { ManagedDesktopDigestItem, ManagedSessionSummary } from '@hi0/protocol';
 import { useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
-import { Button, ChromeButton } from '../ui';
+import { shouldYieldGlobalShortcut } from '../lib/keyboard-shortcut-guard';
+import { Button, ChromeButton, Tooltip } from '../ui';
 import {
   collapseExecutionFlowSteps,
   resolveLiveTaskPhaseLabel,
@@ -93,6 +94,8 @@ function isRunningOrWaitingStatus(status: string | undefined): boolean {
 export interface Hi0WorkspaceStripProps {
   visible: boolean;
   activeDesktopId: 'home' | string;
+  companionOpen?: boolean;
+  companionDockSide?: 'left' | 'right';
   taskDesktops: readonly ManagedSessionSummary[];
   externalDesktops: readonly ManagedDesktopDigestItem[];
   artifactSessionIds: ReadonlySet<string>;
@@ -119,7 +122,7 @@ export interface Hi0WorkspaceStripProps {
  * + macOS Mission Control Spaces Overview (`⊞` / `Ctrl+↑`).
  *
  * Design invariants:
- * - Strictly centered (`left: 50%`); never shifts left when Right IM Drawer opens.
+ * - Centered within the unobstructed stage width (reserves the companion sheet + gutter when open).
  * - Hidden completely when idle/alone on Home (`主空间`).
  * - Unified Cloud × Abyss + M3 frosted OS shell material (`--hi0-os-pill-bg`, `--hi0-os-surface-blur`, `0.5px` top rim light) with ZERO rainbow borders.
  * - ZERO duplicate `••` Spirit Orb icons (Home uses `<Home />` + semantic label `主空间`).
@@ -127,6 +130,8 @@ export interface Hi0WorkspaceStripProps {
 export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
   visible,
   activeDesktopId,
+  companionOpen = false,
+  companionDockSide = 'right',
   taskDesktops,
   externalDesktops,
   artifactSessionIds,
@@ -208,6 +213,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     if (!visible || !hasDynamicDesktops) return;
     const onKeyDown = (ev: globalThis.KeyboardEvent) => {
       if (ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key === 'ArrowUp') {
+        if (shouldYieldGlobalShortcut(ev)) return;
         ev.preventDefault();
         setFlowPopoverOpen(false);
         setConfirmCloseSessionId(null);
@@ -335,6 +341,8 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
         ref={hostRef}
         className="hi0-workspace-strip-host"
         data-workspace-strip="true"
+        data-companion-open={companionOpen ? 'true' : undefined}
+        data-companion-side={companionOpen ? companionDockSide : undefined}
         data-popover-open={anyTopPopoverOpen ? 'true' : undefined}
       >
         <div className="hi0-workspace-strip-shell">
@@ -541,21 +549,22 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
 
             <span className="hi0-workspace-strip__divider" aria-hidden="true" />
 
-            <ChromeButton
-              className="hi0-workspace-strip__icon-btn"
-              data-mission-control-trigger="true"
-              data-open={overviewOpen ? 'true' : undefined}
-              aria-label={t('workspaceStrip.overviewAria' as never)}
-              aria-expanded={overviewOpen}
-              title={t('workspaceStrip.overviewAria' as never)}
-              onClick={() => {
-                setFlowPopoverOpen(false);
-                setConfirmCloseSessionId(null);
-                setOverviewOpen((prev) => !prev);
-              }}
-            >
-              <LayoutGrid size={14} strokeWidth={1.95} aria-hidden="true" />
-            </ChromeButton>
+            <Tooltip content={t('workspaceStrip.overviewAria' as never)} side="bottom">
+              <ChromeButton
+                className="hi0-workspace-strip__icon-btn"
+                data-mission-control-trigger="true"
+                data-open={overviewOpen ? 'true' : undefined}
+                aria-label={t('workspaceStrip.overviewAria' as never)}
+                aria-expanded={overviewOpen}
+                onClick={() => {
+                  setFlowPopoverOpen(false);
+                  setConfirmCloseSessionId(null);
+                  setOverviewOpen((prev) => !prev);
+                }}
+              >
+                <Columns3 size={14} strokeWidth={1.95} aria-hidden="true" />
+              </ChromeButton>
+            </Tooltip>
           </div>
 
           {/* Running-task close guard confirmation bar (calm matte surface) */}

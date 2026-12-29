@@ -28,6 +28,7 @@ import { createPortal } from 'react-dom';
 import type { ViewportObstacleBox } from '../components/spatial-browser-canvas';
 import { useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
+import { shouldYieldGlobalShortcut } from '../lib/keyboard-shortcut-guard';
 import { lazyWithReload } from '../lib/lazy-with-reload';
 import { ChromeButton, InertLayer, Textarea, useLiveAnnouncer } from '../ui';
 import {
@@ -1937,7 +1938,7 @@ export function SpiritOrbDock({
         !ev.altKey &&
         (keyLower === 'k' || keyLower === 'j')
       ) {
-        if (document.querySelector('[role="dialog"]')) return;
+        if (shouldYieldGlobalShortcut(ev)) return;
         ev.preventDefault();
         if (!configured) {
           onOpenAgentSettings();

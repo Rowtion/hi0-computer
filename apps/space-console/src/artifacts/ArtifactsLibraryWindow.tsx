@@ -2,9 +2,9 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Globe, Layers, LayoutGrid, List, Plus, Search, Trash2, X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { copyTextToClipboard } from '../lib/clipboard';
-import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
+import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer } from '../lib/escape-stack';
 import { hubFetch } from '../lib/hub-auth';
-import { Button, ChromeButton, Input } from '../ui';
+import { Button, ChromeButton, Input, OverlayDialog } from '../ui';
 import {
   buildAuthenticatedArtifactThumbUrl,
   notifyArtifactsChanged,
@@ -66,11 +66,6 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const searchWrapRef = useRef<HTMLDivElement | null>(null);
 
-  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.LAUNCHER, () => {
-    onClose();
-    return true;
-  });
-
   // ⌘F / Ctrl+F focuses library search while open
   useEffect(() => {
     if (!open) return;
@@ -119,21 +114,32 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
     return visibleItems;
   }, [artifacts, query, tab]);
 
-  if (!open) return null;
-
   return (
-    <div
-      className="hi0-artlib-backdrop"
-      data-artifacts-library="true"
-      onClick={(ev) => {
-        if (ev.target === ev.currentTarget) onClose();
+    <OverlayDialog
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onClose();
       }}
+      aria-label={t('artifactsLibrary.editorialTitle' as never)}
+      onEscapeKeyDown={(ev) => {
+        if (hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.LAUNCHER)) {
+          ev.preventDefault();
+        }
+      }}
+      onPointerDownOutside={(ev) => ev.preventDefault()}
+      asChild
     >
-      <section
-        className="hi0-artlib-window"
-        aria-label={t('artifactsLibrary.editorialTitle' as never)}
-        onClick={(ev) => ev.stopPropagation()}
+      <div
+        className="hi0-artlib-backdrop"
+        data-artifacts-library="true"
+        onClick={(ev) => {
+          if (ev.target === ev.currentTarget) onClose();
+        }}
       >
+        <section
+          className="hi0-artlib-window"
+          onClick={(ev) => ev.stopPropagation()}
+        >
         <header className="hi0-artlib-header">
           <h2 className="hi0-artlib-title">
             {t('artifactsLibrary.editorialTitle' as never)}
@@ -418,7 +424,8 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
           </div>
           <div className="hi0-artlib-bottom-fade" aria-hidden="true" />
         </div>
-      </section>
-    </div>
+        </section>
+      </div>
+    </OverlayDialog>
   );
 });

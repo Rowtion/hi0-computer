@@ -2,7 +2,7 @@
  * + macOS Mission Control Spaces Overview.
  *
  * Invariants:
- * - Strictly centered (`left: 50%`); NEVER shifts left when Right IM Drawer opens.
+ * - Centered within the unobstructed stage width (reserves companion sheet + gutter when open).
  * - Unified matte tonal Cloud × Abyss OS surface (`--hi0-os-pill-bg`, 0px backdrop blur).
  * - ZERO rainbow/pink-purple glowing borders, ZERO raw color literals, ZERO px border-radius.
  */
@@ -17,6 +17,25 @@
   justify-content: center;
   pointer-events: none;
   user-select: none;
+  transition:
+    left var(--md-sys-motion-duration-medium) var(--md-sys-motion-easing-emphasized-decelerate),
+    right var(--md-sys-motion-duration-medium) var(--md-sys-motion-easing-emphasized-decelerate);
+}
+
+.hi0-workspace-strip-host[data-companion-open='true'][data-companion-side='right'] {
+  left: 84px;
+  right: calc(min(388px, calc(100vw - 96px)) + 32px);
+}
+
+.hi0-workspace-strip-host[data-companion-open='true'][data-companion-side='left'] {
+  left: calc(min(388px, calc(100vw - 96px)) + 32px);
+  right: 84px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hi0-workspace-strip-host {
+    transition: none;
+  }
 }
 
 .hi0-workspace-strip-shell {
@@ -45,6 +64,12 @@
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
+}
+
+.hi0-workspace-strip > .arc-ui {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
 }
 
 .hi0-workspace-strip::-webkit-scrollbar {
