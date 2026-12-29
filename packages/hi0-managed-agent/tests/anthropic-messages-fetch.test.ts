@@ -2241,4 +2241,165 @@ describe('anthropic-messages-fetch fidelity bridge with real libfx@0.0.20', () =
     );
     assert.equal(blocksWithCacheControl.length, 1);
   });
+
+  it('delivers LlmFetchTimeoutError immediately on inner idle timeout even when upstream reader.cancel() never resolves', async () => {
+    const diagnostics: ResilientFetchDiagnosticEvent[] = [];
+    let cancelCalled = false;
+    const encoder = new TextEncoder();
+
+    const bridgeFetch = createAnthropicMessagesFetch({
+      baseUrl: 'https://api.anthropic.com/v1',
+      apiKey: 'sk-ant-test',
+      streamIdleTimeoutMs: 40,
+      resilientFetch: {
+        streamIdleTimeoutMs: 0, // exercise translateAnthropicSseStream's own idle watchdog directly
+        onDiagnostic: (ev) => diagnostics.push(ev),
+      },
+      upstreamFetch: async () => {
+        const stalledBody = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `event: message_start\ndata: ${JSON.stringify({
+                  type: 'message_start',
+                  message: {
+                    id: 'msg_hang_cancel_1',
+                    type: 'message',
+                    role: 'assistant',
+                    model: 'claude-sonnet-5-5',
+                    content: [],
+                    stop_reason: null,
+                    usage: { input_tokens: 5, output_tokens: 1 },
+                  },
+                })}\n\n`,
+              ),
+            );
+          },
+          cancel() {
+            cancelCalled = true;
+            return new Promise<void>(() => {});
+          },
+        });
+        return new Response(stalledBody, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+        });
+      },
+    });
+
+    const res = await bridgeFetch('https://api.anthropic.com/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'claude-sonnet-5-5',
+        stream: true,
+        messages: [{ role: 'user', content: 'hello' }],
+      }),
+    });
+
+    assert.equal(res.status, 200);
+    assert.ok(res.body);
+    const reader = res.body.getReader();
+    const firstChunk = await reader.read();
+    assert.equal(firstChunk.done, false);
+
+    const keepAlive = setInterval(() => {}, 50);
+    try {
+      await assert.rejects(
+        () => reader.read(),
+        (err: unknown) => {
+          assert.ok(err instanceof LlmFetchTimeoutError);
+          assert.equal(err.kind, 'stream_idle');
+          assert.equal(err.code, 'LLM_FETCH_STREAM_IDLE_TIMEOUT');
+          assert.equal(err.timeoutMs, 40);
+          return true;
+        },
+      );
+    } finally {
+      clearInterval(keepAlive);
+    }
+
+    assert.equal(cancelCalled, true);
+    assert.equal(
+      diagnostics.some((d) => d.type === 'stream_idle_timeout'),
+      true,
+    );
+  });
+
+  it('delivers upstream read errors immediately in translateAnthropicSseStream even when upstream reader.cancel() never resolves', async () => {
+    let cancelCalled = false;
+    const encoder = new TextEncoder();
+
+    const bridgeFetch = createAnthropicMessagesFetch({
+      baseUrl: 'https://api.anthropic.com/v1',
+      apiKey: 'sk-ant-test',
+      streamIdleTimeoutMs: 5_000,
+      resilientFetch: {
+        streamIdleTimeoutMs: 0,
+      },
+      upstreamFetch: async () => {
+        let reads = 0;
+        const failingBody = new ReadableStream<Uint8Array>({});
+        const origGetReader = failingBody.getReader.bind(failingBody);
+        failingBody.getReader = (() => {
+          const inner = origGetReader();
+          return {
+            ...inner,
+            read: async () => {
+              reads += 1;
+              if (reads === 1) {
+                return {
+                  done: false as const,
+                  value: encoder.encode(
+                    `event: message_start\ndata: ${JSON.stringify({
+                      type: 'message_start',
+                      message: {
+                        id: 'msg_hang_cancel_2',
+                        type: 'message',
+                        role: 'assistant',
+                        model: 'claude-sonnet-5-5',
+                        content: [],
+                        stop_reason: null,
+                        usage: { input_tokens: 5, output_tokens: 1 },
+                      },
+                    })}\n\n`,
+                  ),
+                };
+              }
+              throw new Error('upstream_sse_read_failure');
+            },
+            cancel: () => {
+              cancelCalled = true;
+              return new Promise<void>(() => {});
+            },
+            releaseLock: () => inner.releaseLock(),
+            closed: inner.closed,
+          };
+        }) as typeof failingBody.getReader;
+        return new Response(failingBody, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+        });
+      },
+    });
+
+    const res = await bridgeFetch('https://api.anthropic.com/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'claude-sonnet-5-5',
+        stream: true,
+        messages: [{ role: 'user', content: 'hello' }],
+      }),
+    });
+
+    assert.equal(res.status, 200);
+    assert.ok(res.body);
+    const reader = res.body.getReader();
+    const firstChunk = await reader.read();
+    assert.equal(firstChunk.done, false);
+
+    await assert.rejects(() => reader.read(), /upstream_sse_read_failure/);
+    assert.equal(cancelCalled, true);
+  });
 });

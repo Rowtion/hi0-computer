@@ -4,6 +4,7 @@ import {
   hasModernGoogleStackModels,
   resolveBestGeminiModelFromDiscovered,
 } from '@hi0/managed-agent';
+import type { ManagedModelInfo } from '@hi0/protocol';
 import {
   type GeminiKeyPublicStatus,
   type GeminiKeyVault,
@@ -89,6 +90,7 @@ export function createGeminiKeyRouteController(
       let latencyMs: number | undefined;
       let modelsCount: number | undefined;
       let discoveredModels: string[] | undefined;
+      let discoveredModelInfos: ManagedModelInfo[] | undefined;
       let verified = false;
 
       if (shouldValidate) {
@@ -106,6 +108,7 @@ export function createGeminiKeyRouteController(
         latencyMs = validation.latencyMs;
         modelsCount = validation.modelsCount;
         discoveredModels = validation.discoveredModels;
+        discoveredModelInfos = validation.discoveredModelInfos;
       }
 
       // Inspect any previously saved Gemini model before writing to the vault,
@@ -174,6 +177,15 @@ export function createGeminiKeyRouteController(
           apiKey: rawKey,
           model: resolvedModel,
           setActive,
+          ...(discoveredModels && discoveredModels.length > 0
+            ? {
+                discoveredModels,
+                ...(discoveredModelInfos && discoveredModelInfos.length > 0
+                  ? { discoveredModelInfos }
+                  : {}),
+                ...(latencyMs !== undefined ? { latencyMs } : {}),
+              }
+            : {}),
         });
       } catch {
         // Vault write already succeeded; managed host will resolve from vault directly.
@@ -184,6 +196,7 @@ export function createGeminiKeyRouteController(
         verified,
         ...(latencyMs !== undefined ? { latencyMs } : {}),
         ...(modelsCount !== undefined ? { modelsCount } : {}),
+        ...(discoveredModels !== undefined ? { discoveredModels } : {}),
         ...status,
       });
       return true;

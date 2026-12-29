@@ -24,6 +24,7 @@ import { promisify } from 'node:util';
 import { computeFileSha256, downloadSingleStream } from './download-manager.js';
 import { spawnDetachedSafely } from './emitter-lifecycle.js';
 import { proxyFetch } from './proxy-fetch.js';
+import { resolveWindowsSystem32Path } from './wsl-vm-driver.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -357,6 +358,9 @@ function shellQuote(value: string): string {
 const APPLE_TEAM_ID_RE = /^[A-Z0-9]{10}$/;
 const BUNDLE_IDENTIFIER_RE = /^[A-Za-z0-9.-]+$/;
 
+const DEFAULT_MAC_GRACE_WAIT_ITERATIONS = 50;
+const DEFAULT_MAC_TERM_WAIT_ITERATIONS = 100;
+
 export function buildMacAtomicSwapScript(params: {
   stagedAppPath: string;
   targetAppPath: string;
@@ -364,6 +368,8 @@ export function buildMacAtomicSwapScript(params: {
   shellPid: number | null;
   expectedTeamId?: string;
   expectedBundleId?: string;
+  graceWaitIterations?: number;
+  termWaitIterations?: number;
 }): string {
   const expectedTeamId = params.expectedTeamId ?? EXPECTED_APPLE_TEAM_ID;
   const expectedBundleId = params.expectedBundleId ?? EXPECTED_BUNDLE_IDENTIFIER;
@@ -372,6 +378,14 @@ export function buildMacAtomicSwapScript(params: {
   }
   if (!BUNDLE_IDENTIFIER_RE.test(expectedBundleId)) {
     throw new Error(`Invalid Bundle Identifier for macOS update script: ${expectedBundleId}`);
+  }
+  const graceWaitIterations = params.graceWaitIterations ?? DEFAULT_MAC_GRACE_WAIT_ITERATIONS;
+  const termWaitIterations = params.termWaitIterations ?? DEFAULT_MAC_TERM_WAIT_ITERATIONS;
+  if (!Number.isInteger(graceWaitIterations) || graceWaitIterations < 1) {
+    throw new Error(`Invalid graceWaitIterations for macOS update script: ${graceWaitIterations}`);
+  }
+  if (!Number.isInteger(termWaitIterations) || termWaitIterations < 1) {
+    throw new Error(`Invalid termWaitIterations for macOS update script: ${termWaitIterations}`);
   }
 
   const staged = shellQuote(params.stagedAppPath);
@@ -396,17 +410,67 @@ TARGET_DIR=${targetDir}
 STAGING_ROOT=${stagingRoot}
 EXPECTED_TEAM_ID=${teamId}
 EXPECTED_BUNDLE_ID=${bundleId}
+SCRIPT_PATH=$0
+SCRIPT_DIR=$(dirname "$SCRIPT_PATH")
 
-# Wait up to 15 seconds for the running Hi0 app to exit cleanly
-if [ -n "$SHELL_PID" ]; then
+is_shell_running() {
+  [ -n "$SHELL_PID" ] && kill -0 "$SHELL_PID" 2>/dev/null
+}
+
+wait_for_shell_exit() {
+  max_iter=$1
   i=0
-  while [ "$i" -lt 150 ]; do
-    if ! kill -0 "$SHELL_PID" 2>/dev/null; then
-      break
+  while [ "$i" -lt "$max_iter" ]; do
+    if ! is_shell_running; then
+      return 0
     fi
     sleep 0.1
     i=$((i + 1))
   done
+  ! is_shell_running
+}
+
+cleanup_and_recover() {
+  exit_code=$?
+  trap - EXIT HUP INT TERM
+
+  if [ "$exit_code" -ne 0 ] && [ ! -e "$TARGET" ] && [ -e "$BACKUP" ]; then
+    mv "$BACKUP" "$TARGET" 2>/dev/null || true
+  fi
+
+  rm -rf "$STAGING_ROOT" 2>/dev/null || true
+
+  if [ -d "$TARGET" ] && ! is_shell_running; then
+    /usr/bin/open -n "$TARGET" --args --show-window >/dev/null 2>&1 || true
+  fi
+
+  rm -f "$SCRIPT_PATH" 2>/dev/null || true
+  case "$(basename "$SCRIPT_DIR")" in
+    hi0-apply-*)
+      rm -rf "$SCRIPT_DIR" 2>/dev/null || true
+      ;;
+  esac
+
+  exit "$exit_code"
+}
+
+trap cleanup_and_recover EXIT
+trap 'exit 1' HUP INT TERM
+
+# Stage 1: Grace wait for hi0QuitForUpdate to terminate Hi0.app cleanly
+if is_shell_running; then
+  wait_for_shell_exit ${graceWaitIterations} || true
+fi
+
+# Stage 2: Escalate with SIGTERM and wait a second bounded window
+if is_shell_running; then
+  kill -TERM "$SHELL_PID" 2>/dev/null || true
+  wait_for_shell_exit ${termWaitIterations} || true
+fi
+
+# Abort before mutating TARGET or prompting for administrator privileges if shell is still alive
+if is_shell_running; then
+  exit 1
 fi
 
 if [ ! -d "$STAGED" ]; then
@@ -414,7 +478,7 @@ if [ ! -d "$STAGED" ]; then
 fi
 
 if [ -w "$TARGET_DIR" ] && [ -w "$TARGET" ]; then
-  rm -rf "$BACKUP"
+  rm -rf "$BACKUP" || exit 1
   if mv "$TARGET" "$BACKUP"; then
     if mv "$STAGED" "$TARGET"; then
       rm -rf "$BACKUP"
@@ -470,9 +534,7 @@ end run
 APPLESCRIPT
 fi
 
-rm -rf "$STAGING_ROOT" 2>/dev/null || true
-/usr/bin/open -n "$TARGET" --args --show-window >/dev/null 2>&1 || true
-rm -f "$0" 2>/dev/null || true
+exit 0
 `;
 }
 
@@ -571,6 +633,7 @@ async function defaultExecFile(
   const res = await execFileAsync(file, args, {
     timeout: opts?.timeout ?? 60_000,
     maxBuffer: 4 * 1024 * 1024,
+    windowsHide: true,
   });
   return { stdout: String(res.stdout ?? ''), stderr: String(res.stderr ?? '') };
 }
@@ -785,10 +848,12 @@ export class MacAppUpdater {
     let execErr: unknown = null;
     try {
       const res = await this.execFileFn(
-        'powershell.exe',
+        resolveWindowsSystem32Path(['WindowsPowerShell', 'v1.0', 'powershell.exe']),
         [
           '-NoProfile',
           '-NonInteractive',
+          '-WindowStyle',
+          'Hidden',
           '-Command',
           `$sig = Get-AuthenticodeSignature -FilePath '${escaped}'; if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate) { Write-Output ('INVALID:' + $sig.Status); exit 1 }; Write-Output ('VALID:' + $sig.SignerCertificate.Thumbprint + '|' + $sig.SignerCertificate.Subject)`,
         ],

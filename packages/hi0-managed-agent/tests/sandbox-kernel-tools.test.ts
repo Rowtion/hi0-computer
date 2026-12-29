@@ -17,6 +17,7 @@ import { createFxAgent, type FxAgentHostTool, type FxToolContext, type FxToolRes
 import { local } from 'libfx/durable-local';
 import {
   createSandboxKernelTools,
+  HeadTailByteRing,
   MAX_GLOB_LISTED_MATCHES,
   MAX_IMAGE_FILE_BYTES,
   MAX_READ_FILE_BYTES,
@@ -1370,5 +1371,167 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
         assert.match(res, /^No matches found for /);
       }
     }
+  });
+
+  it('HeadTailByteRing circular tail matches baseline semantics across wraps, exact/large chunks, UTF-8 splits, small budgets, and repeated renders', async () => {
+    // Reference oracle preserving exact original Buffer.concat tail behavior
+    function makeExpectedTail(chunks: string[], maxKeptBytes: number): {
+      totalBytes: number;
+      head: Buffer;
+      tail: Buffer;
+    } {
+      const headCap = Math.ceil(maxKeptBytes * 0.5);
+      const tailCap = Math.max(1024, maxKeptBytes - headCap);
+      const headChunks: Buffer[] = [];
+      let headBytes = 0;
+      let tailBuf: Buffer = Buffer.alloc(0);
+      let totalBytes = 0;
+      for (const chunk of chunks) {
+        if (!chunk) continue;
+        const buf = Buffer.from(chunk, 'utf8');
+        if (buf.length === 0) continue;
+        totalBytes += buf.length;
+        let overflow: Buffer | null = null;
+        if (headBytes < headCap) {
+          const need = headCap - headBytes;
+          if (buf.length <= need) {
+            headChunks.push(buf);
+            headBytes += buf.length;
+            continue;
+          }
+          headChunks.push(buf.subarray(0, need));
+          headBytes += need;
+          overflow = buf.subarray(need);
+        } else {
+          overflow = buf;
+        }
+        if (overflow.length >= tailCap) {
+          tailBuf = Buffer.from(overflow.subarray(overflow.length - tailCap));
+        } else if (tailBuf.length + overflow.length <= tailCap) {
+          tailBuf = Buffer.concat([tailBuf, overflow]);
+        } else {
+          const keepOld = tailCap - overflow.length;
+          tailBuf = Buffer.concat([tailBuf.subarray(tailBuf.length - keepOld), overflow], tailCap);
+        }
+      }
+      return { totalBytes, head: Buffer.concat(headChunks, headBytes), tail: tailBuf };
+    }
+
+    // 1. Empty and head-only outputs (no tail writes)
+    const smallRing = new HeadTailByteRing(2048);
+    smallRing.append('');
+    assert.equal(smallRing.getTotalBytes(), 0);
+    assert.equal(smallRing.render(2048), '');
+    smallRing.append('hello ');
+    smallRing.append('');
+    smallRing.append('world');
+    assert.equal(smallRing.getTotalBytes(), 11);
+    assert.equal(smallRing.render(2048), 'hello world');
+    assert.equal(smallRing.render(2048), 'hello world');
+
+    // 2. Unwrapped tail (totalBytes <= headBytes + tailLen)
+    const unwrappedRing = new HeadTailByteRing(2048); // headCap=1024, tailCap=1024
+    const headPart = 'H'.repeat(1024);
+    const tailPart = 'T'.repeat(500);
+    unwrappedRing.append(headPart);
+    unwrappedRing.append(tailPart);
+    assert.equal(unwrappedRing.getTotalBytes(), 1524);
+    assert.equal(unwrappedRing.render(2048), headPart + tailPart);
+    const truncatedUnwrapped = unwrappedRing.render(400);
+    assert.ok(Buffer.byteLength(truncatedUnwrapped, 'utf8') <= 400);
+    assert.match(truncatedUnwrapped, /truncated/);
+
+    // 3. Exact tailCap fill (tailWritePos wraps cleanly to 0)
+    const exactRing = new HeadTailByteRing(2048); // headCap=1024, tailCap=1024
+    exactRing.append('A'.repeat(1024));
+    exactRing.append('B'.repeat(400));
+    exactRing.append('C'.repeat(624)); // total tail = 1024 exact
+    assert.equal(exactRing.getTotalBytes(), 2048);
+    assert.equal(exactRing.render(2048), 'A'.repeat(1024) + 'B'.repeat(400) + 'C'.repeat(624));
+    // One more exact tailCap chunk overwrites full ring (tailWritePos === 0, totalBytes > head+tail)
+    exactRing.append('D'.repeat(1024));
+    assert.equal(exactRing.getTotalBytes(), 3072);
+    const exactRendered = exactRing.render(2048);
+    assert.ok(exactRendered.startsWith('A'.repeat(900)));
+    assert.ok(exactRendered.endsWith('D'.repeat(900)));
+    assert.match(exactRendered, /truncated/);
+
+    // 4. Multi-wrap with varied chunk sizes + chunks larger than tailCap
+    const wrapRing = new HeadTailByteRing(2048); // headCap=1024, tailCap=1024
+    const wrapChunks: string[] = [];
+    for (let i = 0; i < 60; i += 1) {
+      // Prime-ish sizes so writes repeatedly straddle the circular wrap boundary
+      const token = `[${String(i).padStart(3, '0')}:${'x'.repeat((i * 37) % 193)}]`;
+      wrapChunks.push(token);
+      wrapRing.append(token);
+    }
+    const oracle1 = makeExpectedTail(wrapChunks, 2048);
+    assert.equal(wrapRing.getTotalBytes(), oracle1.totalBytes);
+    const rendered1 = wrapRing.render(2048);
+    const rendered1Repeat = wrapRing.render(2048);
+    assert.equal(rendered1, rendered1Repeat, 'repeated render() calls must be identical');
+    const tailSnippet1 = oracle1.tail.subarray(oracle1.tail.length - 512).toString('utf8');
+    assert.ok(rendered1.endsWith(tailSnippet1), 'wrapped tail must match oracle byte-for-byte');
+
+    // Follow wrapped state with a chunk larger than tailCap, then more small wrapping chunks
+    const hugeChunk = `HUGE_START_${'Z'.repeat(1500)}_HUGE_END`;
+    wrapChunks.push(hugeChunk);
+    wrapRing.append(hugeChunk);
+    for (let i = 0; i < 15; i += 1) {
+      const token = `<post-${i}-${'y'.repeat(113)}>`;
+      wrapChunks.push(token);
+      wrapRing.append(token);
+    }
+    const oracle2 = makeExpectedTail(wrapChunks, 2048);
+    assert.equal(wrapRing.getTotalBytes(), oracle2.totalBytes);
+    const rendered2 = wrapRing.render(2048);
+    const tailSnippet2 = oracle2.tail.subarray(oracle2.tail.length - 512).toString('utf8');
+    assert.ok(rendered2.endsWith(tailSnippet2), 'post-huge wrapped tail must match oracle');
+
+    // 5. Small budgetBytes values below reserve + 16 (reserve = 88 -> <= 104)
+    for (const smallBudget of [16, 64, 104]) {
+      const smallRendered = wrapRing.render(smallBudget);
+      assert.ok(Buffer.byteLength(smallRendered, 'utf8') <= smallBudget);
+      assert.equal(smallRendered.includes('\uFFFD'), false);
+    }
+
+    // 6. Multi-byte UTF-8 characters split across circular wrap boundary
+    const utf8Ring = new HeadTailByteRing(2048); // headCap=1024, tailCap=1024
+    utf8Ring.append('HEAD_UTF8_🚀中文\n');
+    const utf8Line = '🚀中文🔥éß-0123456789\n'; // 4+3+3+4+2+2+12 = 30 bytes (not dividing 1024)
+    for (let i = 0; i < 200; i += 1) {
+      utf8Ring.append(utf8Line);
+    }
+    utf8Ring.append('TAIL_UTF8_END_🎉');
+    const utf8Rendered = utf8Ring.render(2048);
+    assert.ok(Buffer.byteLength(utf8Rendered, 'utf8') <= 2048);
+    assert.equal(utf8Rendered.includes('\uFFFD'), false, 'UTF-8 wrap must not emit replacement char');
+    assert.ok(utf8Rendered.startsWith('HEAD_UTF8_🚀中文\n'));
+    assert.ok(utf8Rendered.endsWith('TAIL_UTF8_END_🎉'));
+
+    // 7. End-to-end shell streaming with many small chunks
+    const ws = makeTempDir('shell-many-chunks');
+    const tools = getToolMap(
+      createSandboxKernelTools({
+        checkControlGate: () => 'AGENT_CONTROL',
+        getWorkspaceRoot: () => ws,
+        isContainerAvailable: () => true,
+        execInContainer: async (_cmd, opts): Promise<SandboxShellExecResult> => {
+          opts.onChunk?.('stdout', 'SHELL_HEAD_START\n');
+          const chunk = 'line-payload-中文-🚀-0123456789abcdef-0123456789abcdef-0123456789abcdef-0123456789abcdef\n';
+          for (let i = 0; i < 2_000; i += 1) {
+            opts.onChunk?.('stdout', chunk);
+          }
+          opts.onChunk?.('stdout', 'SHELL_TAIL_FINAL\n');
+          return { exitCode: 0, stdout: '', stderr: '' };
+        },
+      }),
+    );
+    const shellRes = asText(await tools.shell!.execute({ command: 'many-chunks' }, makeToolContext()));
+    assert.ok(Buffer.byteLength(shellRes, 'utf8') <= MAX_TOOL_RESULT_BYTES);
+    assert.match(shellRes, /SHELL_HEAD_START/);
+    assert.match(shellRes, /SHELL_TAIL_FINAL/);
+    assert.match(shellRes, /truncated/);
+    assert.equal(shellRes.includes('\uFFFD'), false);
   });
 });

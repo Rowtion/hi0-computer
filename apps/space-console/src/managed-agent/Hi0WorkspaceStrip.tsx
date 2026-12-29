@@ -24,6 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ManagedDesktopDigestItem, ManagedSessionSummary } from '@hi0/protocol';
+import { OverlayDragStrip } from '../components/OverlayDragStrip';
 import { useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { Button, ChromeButton } from '../ui';
@@ -58,23 +59,34 @@ function formatElapsedClock(ms: number): string {
 }
 
 /**
- * Compresses verbose prompt-derived task titles (e.g. `"现在全力以最快速度冲击最高分，把 2048 刷爆"`)
- * into a crisp, scan-friendly desktop tag (`"2048"`, `"Hacker News"`, `"竞品调研"`) for the
- * left desktop tab strip while preserving the full title on hover tooltips and popovers.
+ * Compresses verbose prompt-derived task titles (e.g. `"2048 冲高分"` or
+ * `"现在全力以最快速度冲击最高分，把 2048 刷爆"`) into a crisp, scan-friendly desktop tag
+ * (`"2048"`, `"暗夜幸存者"`, `"HN 调研看板"`) for the left desktop tab zone while preserving
+ * the full title on hover tooltips and popovers.
  */
 function summarizeCompactDesktopLabel(rawTitle: string): string {
   const clean = rawTitle.replace(/\s+/g, ' ').trim();
   if (!clean) return '';
-  // Prefer crisp known app/game/product token when embedded inside a verbose Chinese/English prompt
+  // Prefer crisp known app/game/product token when paired with action/goal words (e.g. "2048 冲高分" -> "2048")
   const tokenMatch = clean.match(
-    /\b(2048|Tetris|Chess|Snake|Spotify|GitHub|Figma|Notion|Linear|Slack|YouTube|Twitter|X|PDF|CSV|SQL|JSON|React|Python|Docker|Hacker\s*News|YouTube\s*Music)\b/i,
+    /\b(2048|Tetris|Chess|Snake|Spotify|GitHub|Figma|Notion|Linear|Slack|YouTube\s*Music|YouTube|Twitter|Reddit|Wikipedia|Excalidraw|VS\s*Code|Hacker\s*News)\b/i,
   );
-  if (tokenMatch?.[1] && clean.length > 10) {
-    return tokenMatch[1].trim();
+  if (tokenMatch?.[1]) {
+    const matched = tokenMatch[1].trim();
+    const rest = clean.replace(tokenMatch[0], '').trim();
+    if (
+      !rest ||
+      clean.length > 10 ||
+      /^(?:冲高分|刷高分|冲击最高分|刷爆|高分|游戏|试玩|挑战|自动玩|开局|play|game|high\s*score|run|open)$/i.test(
+        rest,
+      )
+    ) {
+      return matched;
+    }
   }
   const stripped = clean
     .replace(
-      /^(?:现在|请|帮我|帮忙|麻烦|立刻|马上|赶紧|全力以最快速度|开个?(?:新|后台)?(?:任务)?桌面|新建一个?(?:桌面)?|写(?:个|一个)?脚本|把|去|用)\s*/g,
+      /^(?:现在|请|帮我|帮忙|麻烦|立刻|马上|赶紧|全力以最快速度|开个?(?:新|后台)?(?:任务)?桌面|新建一个?(?:桌面)?|写(?:个|一个)?脚本|打开|去玩|玩一?(?:把|局)?|把|去|用|please\s+|help\s+me\s+|open\s+|play\s+|build\s+|create\s+|make\s+)\s*/gi,
       '',
     )
     .replace(/[，。！？,.!?;；：:]+.*$/, '')
@@ -86,6 +98,17 @@ function summarizeCompactDesktopLabel(rawTitle: string): string {
   return base.length > maxLen ? `${base.slice(0, maxLen - 1)}…` : base;
 }
 
+function resolveSessionDotStatus(
+  status: string | undefined,
+  hasArtifact: boolean,
+): 'running' | 'waiting_human' | 'error' | 'delivered' | 'idle' {
+  if (status === 'running') return 'running';
+  if (status === 'waiting_human' || status === 'waiting_question') return 'waiting_human';
+  if (status === 'error') return 'error';
+  if (hasArtifact) return 'delivered';
+  return 'idle';
+}
+
 function isRunningOrWaitingStatus(status: string | undefined): boolean {
   return status === 'running' || status === 'waiting_human' || status === 'waiting_question';
 }
@@ -95,6 +118,8 @@ export interface Hi0WorkspaceStripProps {
   activeDesktopId: 'home' | string;
   taskDesktops: readonly ManagedSessionSummary[];
   externalDesktops: readonly ManagedDesktopDigestItem[];
+  /** Optional active main-space session (non-null when main agent is running directly on Home). */
+  mainRunningTask?: ManagedSessionSummary | null;
   artifactSessionIds: ReadonlySet<string>;
   artifactTitlesBySessionId?: ReadonlyMap<string, string>;
   artifactThumbUrlsBySessionId?: ReadonlyMap<string, string>;
@@ -129,6 +154,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
   activeDesktopId,
   taskDesktops,
   externalDesktops,
+  mainRunningTask = null,
   artifactSessionIds,
   artifactTitlesBySessionId,
   artifactThumbUrlsBySessionId,
@@ -154,32 +180,46 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const visibleExternal = externalDesktops.slice(0, 4);
-  const hasDynamicDesktops = taskDesktops.length > 0 || visibleExternal.length > 0;
+  const hasMainActive = Boolean(mainRunningTask && isRunningOrWaitingStatus(mainRunningTask.status));
+  const hasDynamicDesktops =
+    taskDesktops.length > 0 || visibleExternal.length > 0 || hasMainActive;
+
+  const flowPool = useMemo(() => {
+    const out: ManagedSessionSummary[] = [...taskDesktops];
+    if (mainRunningTask && !out.some((s) => s.id === mainRunningTask.id)) {
+      out.unshift(mainRunningTask);
+    }
+    return out;
+  }, [mainRunningTask, taskDesktops]);
 
   const activeTasks = useMemo(
-    () => taskDesktops.filter((s) => isRunningOrWaitingStatus(s.status)),
-    [taskDesktops],
+    () => flowPool.filter((s) => isRunningOrWaitingStatus(s.status)),
+    [flowPool],
   );
 
   // Keep a valid focused task for the Execution Flow Popover even when all tasks have finished
   // so the user can always inspect recent execution flow logs from the persistent center segment.
   const resolvedFlowTask = useMemo(() => {
-    const pool = activeTasks.length > 0 ? activeTasks : taskDesktops;
+    const pool = activeTasks.length > 0 ? activeTasks : flowPool;
     if (pool.length === 0) return null;
     if (selectedFlowSessionId) {
-      const exact = pool.find((s) => s.id === selectedFlowSessionId);
+      const exact = flowPool.find((s) => s.id === selectedFlowSessionId);
       if (exact) return exact;
     }
     const viewing = pool.find((s) => s.id === activeDesktopId);
-    return viewing ?? pool[0] ?? null;
-  }, [activeDesktopId, activeTasks, selectedFlowSessionId, taskDesktops]);
+    if (viewing) return viewing;
+    if (activeDesktopId === 'home' && mainRunningTask) {
+      return mainRunningTask;
+    }
+    return pool[0] ?? null;
+  }, [activeDesktopId, activeTasks, flowPool, mainRunningTask, selectedFlowSessionId]);
 
-  // Auto-close popover only when all task desktops are closed
+  // Auto-close popover only when no spaces remain
   useEffect(() => {
-    if (taskDesktops.length === 0 && flowPopoverOpen) {
+    if (!hasDynamicDesktops && flowPopoverOpen) {
       setFlowPopoverOpen(false);
     }
-  }, [flowPopoverOpen, taskDesktops.length]);
+  }, [flowPopoverOpen, hasDynamicDesktops]);
 
   // Live 1s elapsed clock ONLY while popover or overview is open and tasks are running
   useEffect(() => {
@@ -298,9 +338,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
   const anyTopPopoverOpen = Boolean(
     visible &&
       hasDynamicDesktops &&
-      ((flowPopoverOpen && resolvedFlowTask && !confirmTargetTask) ||
-        confirmTargetTask ||
-        overviewOpen),
+      ((flowPopoverOpen && !confirmTargetTask) || confirmTargetTask || overviewOpen),
   );
 
   const onPopoverOpenChangeRef = useRef(onPopoverOpenChange);
@@ -320,14 +358,37 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
   if (!visible || !hasDynamicDesktops) return null;
 
   const homeActive = activeDesktopId === 'home';
+  const resolvedFlowRunning = Boolean(
+    resolvedFlowTask && isRunningOrWaitingStatus(resolvedFlowTask.status),
+  );
+  const resolvedFlowHasArtifact = Boolean(
+    resolvedFlowTask && artifactSessionIds.has(resolvedFlowTask.id),
+  );
+  const resolvedFlowDotStatus = resolvedFlowTask
+    ? resolveSessionDotStatus(resolvedFlowTask.status, resolvedFlowHasArtifact)
+    : visibleExternal.some((e) => e.status === 'running')
+      ? 'running'
+      : 'idle';
   const flowStreaming = resolvedFlowTask ? (streamingBySession?.[resolvedFlowTask.id] ?? null) : null;
   const flowHeartbeat = resolvedFlowTask ? (heartbeatsBySession?.[resolvedFlowTask.id] ?? null) : null;
   const flowPhaseLabel = resolvedFlowTask
-    ? resolveLiveTaskPhaseLabel(flowStreaming, flowHeartbeat, translate)
-    : '';
+    ? resolvedFlowRunning
+      ? resolveLiveTaskPhaseLabel(flowStreaming, flowHeartbeat, translate)
+      : resolvedFlowHasArtifact
+        ? translate('workspaceStrip.deliveredPhase')
+        : translate('workspaceStrip.completedPhase')
+    : translate('workspaceStrip.flowIdleLabel');
+  const flowPillLabel = resolvedFlowTask
+    ? resolvedFlowRunning
+      ? flowPhaseLabel
+      : resolvedFlowHasArtifact
+        ? translate('workspaceStrip.deliveredLabel')
+        : translate('workspaceStrip.completedLabel')
+    : translate('workspaceStrip.flowIdleLabel');
   const flowStartedAt = flowStreaming?.startedAt || resolvedFlowTask?.updatedAt || nowMs;
   const flowElapsedMs = Math.max(flowHeartbeat?.elapsedMs ?? 0, nowMs - flowStartedAt);
-  const flowSteps = collapseExecutionFlowSteps(flowStreaming?.tools ?? [], translate, 5);
+  const flowSteps = collapseExecutionFlowSteps(flowStreaming?.tools ?? [], translate, 6);
+  const totalSpacesCount = 1 + taskDesktops.length + visibleExternal.length;
 
   return (
     <>
@@ -339,168 +400,172 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
       >
         <div className="hi0-workspace-strip-shell">
           <div
-            ref={listRef}
             className="hi0-workspace-strip"
-            role="tablist"
+            role="toolbar"
             aria-label={t('workspaceStrip.aria' as never)}
-            onKeyDown={handleTabKeyDown}
           >
-            <ChromeButton
-              role="tab"
-              aria-selected={homeActive}
-              tabIndex={homeActive ? 0 : -1}
-              className="hi0-workspace-strip__tab hi0-workspace-strip__tab--home"
-              data-desktop-id="home"
-              data-active={homeActive ? 'true' : undefined}
-              title={t('shellRail.homeAria' as never)}
-              onClick={() => {
-                setFlowPopoverOpen(false);
-                setConfirmCloseSessionId(null);
-                onSelectDesktop('home');
-              }}
+            {/* Zone 1 (Left): Compact Desktop Tags */}
+            <div
+              ref={listRef}
+              className="hi0-workspace-strip__zone hi0-workspace-strip__zone--spaces"
+              role="tablist"
+              aria-label={t('workspaceStrip.aria' as never)}
+              onKeyDown={handleTabKeyDown}
             >
-              <Home size={14} strokeWidth={homeActive ? 2.15 : 1.8} aria-hidden="true" />
-              <span className="hi0-workspace-strip__label">
-                {t('workspaceStrip.homeLabel' as never)}
-              </span>
-            </ChromeButton>
+              <ChromeButton
+                role="tab"
+                aria-selected={homeActive}
+                tabIndex={homeActive ? 0 : -1}
+                className="hi0-workspace-strip__tab hi0-workspace-strip__tab--home"
+                data-desktop-id="home"
+                data-active={homeActive ? 'true' : undefined}
+                title={t('shellRail.homeAria' as never)}
+                onClick={() => {
+                  setFlowPopoverOpen(false);
+                  setConfirmCloseSessionId(null);
+                  onSelectDesktop('home');
+                }}
+              >
+                <Home size={14} strokeWidth={homeActive ? 2.15 : 1.8} aria-hidden="true" />
+                <span className="hi0-workspace-strip__label">
+                  {t('workspaceStrip.homeLabel' as never)}
+                </span>
+              </ChromeButton>
 
-            {taskDesktops.map((sess, idx) => {
-              const slot = sess.desktopSlot && sess.desktopSlot > 0 ? sess.desktopSlot : idx + 1;
-              const isActive = activeDesktopId === sess.id;
-              const isRunning = sess.status === 'running';
-              const isWaiting =
-                sess.status === 'waiting_human' || sess.status === 'waiting_question';
-              const hasArtifact = artifactSessionIds.has(sess.id);
-              const dotStatus = isRunning
-                ? 'running'
-                : isWaiting
-                  ? 'waiting_human'
-                  : sess.status === 'error'
-                    ? 'error'
-                    : hasArtifact
-                      ? 'delivered'
-                      : 'idle';
-              const label = getTaskDisplayTitle(sess);
+              {taskDesktops.map((sess, idx) => {
+                const slot = sess.desktopSlot && sess.desktopSlot > 0 ? sess.desktopSlot : idx + 1;
+                const isActive = activeDesktopId === sess.id;
+                const isRunning = sess.status === 'running';
+                const isWaiting =
+                  sess.status === 'waiting_human' || sess.status === 'waiting_question';
+                const hasArtifact = artifactSessionIds.has(sess.id);
+                const dotStatus = resolveSessionDotStatus(sess.status, hasArtifact);
+                const label = getTaskDisplayTitle(sess);
 
-              return (
-                <div
-                  key={sess.id}
-                  className="hi0-workspace-strip__item"
-                  data-active={isActive ? 'true' : undefined}
-                  data-status={dotStatus}
-                >
-                  <ChromeButton
-                    role="tab"
-                    aria-selected={isActive}
-                    tabIndex={isActive ? 0 : -1}
-                    className="hi0-workspace-strip__tab"
-                    data-desktop-id={sess.id}
-                    data-desktop-slot={slot}
+                return (
+                  <div
+                    key={sess.id}
+                    className="hi0-workspace-strip__item"
                     data-active={isActive ? 'true' : undefined}
-                    data-status={dotStatus !== 'idle' ? dotStatus : undefined}
-                    title={label}
-                    onClick={() => {
-                      setConfirmCloseSessionId(null);
-                      if (isActive && (isRunning || isWaiting)) {
-                        setSelectedFlowSessionId(sess.id);
-                        setFlowPopoverOpen((prev) => !prev);
-                      } else {
-                        setFlowPopoverOpen(false);
-                        onSelectDesktop(sess.id);
-                      }
-                    }}
+                    data-status={dotStatus}
                   >
-                    <span
-                      className="hi0-workspace-strip__dot"
-                      data-status={dotStatus}
-                      aria-hidden="true"
-                    />
-                    <span className="hi0-workspace-strip__label">
-                      {summarizeCompactDesktopLabel(label)}
-                    </span>
-                  </ChromeButton>
-
-                  <ChromeButton
-                    className="hi0-workspace-strip__close"
-                    aria-label={t('workspaceStrip.closeSpaceAria' as never, { title: label })}
-                    onClick={(ev) => {
-                      ev.stopPropagation();
-                      handleRequestCloseTask(sess);
-                    }}
-                  >
-                    <X size={12} strokeWidth={2.2} aria-hidden="true" />
-                  </ChromeButton>
-                </div>
-              );
-            })}
-
-            {visibleExternal.length > 0 ? (
-              <>
-                <span className="hi0-workspace-strip__divider" aria-hidden="true" />
-                {visibleExternal.map((ext) => {
-                  const extId = ext.sessionId.startsWith('ext:')
-                    ? ext.sessionId
-                    : `ext:${ext.client ?? ext.sessionId}`;
-                  const isActive = activeDesktopId === extId;
-                  const brandId = mapExternalClientToProviderIcon(ext.client ?? ext.title);
-                  const name = ext.displayName || ext.title || ext.client || 'Agent';
-                  const dotStyle = ext.color
-                    ? ({ '--hi0-ext-dot-color': ext.color } as CSSProperties)
-                    : undefined;
-
-                  return (
                     <ChromeButton
-                      key={extId}
                       role="tab"
                       aria-selected={isActive}
                       tabIndex={isActive ? 0 : -1}
-                      className="hi0-workspace-strip__tab hi0-workspace-strip__tab--external"
-                      data-desktop-id={extId}
-                      data-external-client={ext.client ?? ext.title}
+                      className="hi0-workspace-strip__tab"
+                      data-desktop-id={sess.id}
+                      data-desktop-slot={slot}
                       data-active={isActive ? 'true' : undefined}
-                      title={t('shellRail.externalDesktopAria' as never, { name })}
+                      data-status={dotStatus !== 'idle' ? dotStatus : undefined}
+                      title={label}
                       onClick={() => {
-                        setFlowPopoverOpen(false);
                         setConfirmCloseSessionId(null);
-                        onSelectDesktop(extId);
+                        if (isActive && (isRunning || isWaiting)) {
+                          setSelectedFlowSessionId(sess.id);
+                          setFlowPopoverOpen((prev) => !prev);
+                        } else {
+                          setFlowPopoverOpen(false);
+                          onSelectDesktop(sess.id);
+                        }
                       }}
                     >
-                      <span className="hi0-workspace-strip__brand" aria-hidden="true">
-                        {brandId ? (
-                          <Suspense fallback={<Bot size={14} strokeWidth={1.8} aria-hidden="true" />}>
-                            <ProviderBrandIcon providerId={brandId} size={14} />
-                          </Suspense>
-                        ) : (ext.client ?? '').toLowerCase().includes('terminal') ? (
-                          <Terminal size={14} strokeWidth={1.8} aria-hidden="true" />
-                        ) : (
-                          <Bot size={14} strokeWidth={1.8} aria-hidden="true" />
-                        )}
-                      </span>
-                      <span className="hi0-workspace-strip__label">{name}</span>
                       <span
                         className="hi0-workspace-strip__dot"
-                        data-status={ext.status === 'running' ? 'running' : 'external'}
-                        style={dotStyle}
+                        data-status={dotStatus}
                         aria-hidden="true"
                       />
+                      <span className="hi0-workspace-strip__label">
+                        {summarizeCompactDesktopLabel(label)}
+                      </span>
                     </ChromeButton>
-                  );
-                })}
-              </>
-            ) : null}
 
-            <span className="hi0-workspace-strip__divider" aria-hidden="true" />
+                    <ChromeButton
+                      className="hi0-workspace-strip__close"
+                      aria-label={t('workspaceStrip.closeSpaceAria' as never, { title: label })}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        handleRequestCloseTask(sess);
+                      }}
+                    >
+                      <X size={12} strokeWidth={2.2} aria-hidden="true" />
+                    </ChromeButton>
+                  </div>
+                );
+              })}
 
-            {resolvedFlowTask ? (
+              {visibleExternal.length > 0 ? (
+                <>
+                  <span className="hi0-workspace-strip__divider" aria-hidden="true" />
+                  {visibleExternal.map((ext) => {
+                    const extId = ext.sessionId.startsWith('ext:')
+                      ? ext.sessionId
+                      : `ext:${ext.client ?? ext.sessionId}`;
+                    const isActive = activeDesktopId === extId;
+                    const brandId = mapExternalClientToProviderIcon(ext.client ?? ext.title);
+                    const name = ext.displayName || ext.title || ext.client || 'Agent';
+                    const dotStyle = ext.color
+                      ? ({ '--hi0-ext-dot-color': ext.color } as CSSProperties)
+                      : undefined;
+
+                    return (
+                      <ChromeButton
+                        key={extId}
+                        role="tab"
+                        aria-selected={isActive}
+                        tabIndex={isActive ? 0 : -1}
+                        className="hi0-workspace-strip__tab hi0-workspace-strip__tab--external"
+                        data-desktop-id={extId}
+                        data-external-client={ext.client ?? ext.title}
+                        data-active={isActive ? 'true' : undefined}
+                        title={t('shellRail.externalDesktopAria' as never, { name })}
+                        onClick={() => {
+                          setFlowPopoverOpen(false);
+                          setConfirmCloseSessionId(null);
+                          onSelectDesktop(extId);
+                        }}
+                      >
+                        <span className="hi0-workspace-strip__brand" aria-hidden="true">
+                          {brandId ? (
+                            <Suspense fallback={<Bot size={14} strokeWidth={1.8} aria-hidden="true" />}>
+                              <ProviderBrandIcon providerId={brandId} size={14} />
+                            </Suspense>
+                          ) : (ext.client ?? '').toLowerCase().includes('terminal') ? (
+                            <Terminal size={14} strokeWidth={1.8} aria-hidden="true" />
+                          ) : (
+                            <Bot size={14} strokeWidth={1.8} aria-hidden="true" />
+                          )}
+                        </span>
+                        <span className="hi0-workspace-strip__label">{name}</span>
+                        <span
+                          className="hi0-workspace-strip__dot"
+                          data-status={ext.status === 'running' ? 'running' : 'external'}
+                          style={dotStyle}
+                          aria-hidden="true"
+                        />
+                      </ChromeButton>
+                    );
+                  })}
+                </>
+              ) : null}
+            </div>
+
+            <span className="hi0-workspace-strip__divider" role="separator" aria-orientation="vertical" />
+
+            {/* Zone 2 (Center): Persistent Execution Status / Flow History Trigger */}
+            <div className="hi0-workspace-strip__zone hi0-workspace-strip__zone--flow">
               <ChromeButton
                 className="hi0-workspace-strip__flow-pill"
                 data-execution-flow-trigger="true"
-                data-running={isRunningOrWaitingStatus(resolvedFlowTask.status) ? 'true' : undefined}
+                data-running={resolvedFlowRunning ? 'true' : undefined}
                 data-open={flowPopoverOpen ? 'true' : undefined}
                 aria-label={t('workspaceStrip.executionFlowAria' as never)}
                 aria-expanded={flowPopoverOpen}
-                title={flowPhaseLabel || getTaskDisplayTitle(resolvedFlowTask)}
+                title={
+                  resolvedFlowTask
+                    ? `${getTaskDisplayTitle(resolvedFlowTask)} · ${flowPhaseLabel}`
+                    : flowPhaseLabel
+                }
                 onClick={() => {
                   setConfirmCloseSessionId(null);
                   setOverviewOpen(false);
@@ -509,27 +574,10 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
               >
                 <span
                   className="hi0-workspace-strip__dot"
-                  data-status={
-                    resolvedFlowTask.status === 'running'
-                      ? 'running'
-                      : resolvedFlowTask.status === 'waiting_human' ||
-                          resolvedFlowTask.status === 'waiting_question'
-                        ? 'waiting_human'
-                        : resolvedFlowTask.status === 'error'
-                          ? 'error'
-                          : artifactSessionIds.has(resolvedFlowTask.id)
-                            ? 'delivered'
-                            : 'idle'
-                  }
+                  data-status={resolvedFlowDotStatus}
                   aria-hidden="true"
                 />
-                <span className="hi0-workspace-strip__flow-text">
-                  {isRunningOrWaitingStatus(resolvedFlowTask.status)
-                    ? flowPhaseLabel
-                    : artifactSessionIds.has(resolvedFlowTask.id)
-                      ? t('workspaceStrip.deliveredLabel' as never)
-                      : t('workspaceStrip.completedLabel' as never)}
-                </span>
+                <span className="hi0-workspace-strip__flow-text">{flowPillLabel}</span>
                 {activeTasks.length > 1 ? (
                   <span className="hi0-workspace-strip__count tabular-nums">
                     {activeTasks.length}
@@ -537,25 +585,33 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                 ) : null}
                 <ChevronDown size={13} strokeWidth={2.1} aria-hidden="true" />
               </ChromeButton>
-            ) : null}
+            </div>
 
-            <span className="hi0-workspace-strip__divider" aria-hidden="true" />
+            <span className="hi0-workspace-strip__divider" role="separator" aria-orientation="vertical" />
 
-            <ChromeButton
-              className="hi0-workspace-strip__icon-btn"
-              data-mission-control-trigger="true"
-              data-open={overviewOpen ? 'true' : undefined}
-              aria-label={t('workspaceStrip.overviewAria' as never)}
-              aria-expanded={overviewOpen}
-              title={t('workspaceStrip.overviewAria' as never)}
-              onClick={() => {
-                setFlowPopoverOpen(false);
-                setConfirmCloseSessionId(null);
-                setOverviewOpen((prev) => !prev);
-              }}
-            >
-              <LayoutGrid size={14} strokeWidth={1.95} aria-hidden="true" />
-            </ChromeButton>
+            {/* Zone 3 (Right): Desktop Spaces Switcher Button */}
+            <div className="hi0-workspace-strip__zone hi0-workspace-strip__zone--switcher">
+              <ChromeButton
+                className="hi0-workspace-strip__icon-btn"
+                data-mission-control-trigger="true"
+                data-open={overviewOpen ? 'true' : undefined}
+                aria-label={t('workspaceStrip.switchSpacesAria' as never)}
+                aria-expanded={overviewOpen}
+                title={t('workspaceStrip.switchSpacesAria' as never)}
+                onClick={() => {
+                  setFlowPopoverOpen(false);
+                  setConfirmCloseSessionId(null);
+                  setOverviewOpen((prev) => !prev);
+                }}
+              >
+                <LayoutGrid size={14} strokeWidth={1.95} aria-hidden="true" />
+                {totalSpacesCount > 1 ? (
+                  <span className="hi0-workspace-strip__switcher-count tabular-nums">
+                    {totalSpacesCount}
+                  </span>
+                ) : null}
+              </ChromeButton>
+            </div>
           </div>
 
           {/* Running-task close guard confirmation bar (calm matte surface) */}
@@ -590,16 +646,20 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
           ) : null}
 
           {/* Option A: Calm Matte Execution Flow Popover (ZERO rainbow border!) */}
-          {flowPopoverOpen && resolvedFlowTask && !confirmTargetTask ? (
+          {flowPopoverOpen && !confirmTargetTask ? (
             <section
               className="hi0-execution-popover"
               data-execution-flow-popover="true"
               aria-label={t('workspaceStrip.executionFlowAria' as never)}
             >
-              {activeTasks.length > 1 ? (
+              {flowPool.length > 1 && resolvedFlowTask ? (
                 <div className="hi0-execution-popover__switcher">
-                  {activeTasks.map((task) => {
+                  {flowPool.map((task) => {
                     const selected = task.id === resolvedFlowTask.id;
+                    const chipDot = resolveSessionDotStatus(
+                      task.status,
+                      artifactSessionIds.has(task.id),
+                    );
                     return (
                       <ChromeButton
                         key={task.id}
@@ -609,10 +669,10 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                       >
                         <span
                           className="hi0-workspace-strip__dot"
-                          data-status={task.status === 'running' ? 'running' : 'waiting_human'}
+                          data-status={chipDot}
                           aria-hidden="true"
                         />
-                        <span>{getTaskDisplayTitle(task)}</span>
+                        <span>{summarizeCompactDesktopLabel(getTaskDisplayTitle(task))}</span>
                       </ChromeButton>
                     );
                   })}
@@ -623,18 +683,20 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                 <div className="hi0-execution-popover__title-wrap">
                   <span
                     className="hi0-workspace-strip__dot"
-                    data-status={
-                      resolvedFlowTask.status === 'running' ? 'running' : 'waiting_human'
-                    }
+                    data-status={resolvedFlowDotStatus}
                     aria-hidden="true"
                   />
                   <h3 className="hi0-execution-popover__title">
-                    {getTaskDisplayTitle(resolvedFlowTask)}
+                    {resolvedFlowTask
+                      ? getTaskDisplayTitle(resolvedFlowTask)
+                      : translate('workspaceStrip.flowIdleLabel')}
                   </h3>
                 </div>
-                <span className="hi0-execution-popover__clock tabular-nums">
-                  {formatElapsedClock(flowElapsedMs)}
-                </span>
+                {resolvedFlowRunning ? (
+                  <span className="hi0-execution-popover__clock tabular-nums">
+                    {formatElapsedClock(flowElapsedMs)}
+                  </span>
+                ) : null}
               </div>
 
               <p className="hi0-execution-popover__phase">{flowPhaseLabel}</p>
@@ -665,9 +727,13 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                     </li>
                   ))}
                 </ol>
+              ) : !resolvedFlowRunning ? (
+                <p className="hi0-execution-popover__empty">
+                  {translate('workspaceStrip.flowEmptySteps')}
+                </p>
               ) : null}
 
-              {resolvedFlowTask.pendingQuestion ? (
+              {resolvedFlowTask?.pendingQuestion ? (
                 <div className="hi0-execution-popover__question">
                   <p className="hi0-execution-popover__question-text">
                     {resolvedFlowTask.pendingQuestion.questions?.[0]?.question ||
@@ -701,38 +767,43 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                 </div>
               ) : null}
 
-              <div className="hi0-execution-popover__footer">
-                {activeDesktopId !== resolvedFlowTask.id ? (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => {
-                      setFlowPopoverOpen(false);
-                      onSelectDesktop(resolvedFlowTask.id);
-                    }}
-                  >
-                    <ArrowUpRight size={13} aria-hidden="true" />
-                    <span>{t('workspaceStrip.openSpace' as never)}</span>
-                  </Button>
-                ) : (
-                  <span className="hi0-execution-popover__hint">
-                    {t('taskStage.deliverableAutoOpenHint' as never)}
-                  </span>
-                )}
-                {onCancelTask ? (
-                  <Button
-                    size="sm"
-                    variant="danger"
-                    onClick={() => {
-                      onCancelTask(resolvedFlowTask.id);
-                      setFlowPopoverOpen(false);
-                    }}
-                  >
-                    <Square size={11} aria-hidden="true" />
-                    <span>{t('managed.stopAction')}</span>
-                  </Button>
-                ) : null}
-              </div>
+              {resolvedFlowTask ? (
+                <div className="hi0-execution-popover__footer">
+                  {resolvedFlowTask.sessionKind !== 'main' &&
+                  activeDesktopId !== resolvedFlowTask.id ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => {
+                        setFlowPopoverOpen(false);
+                        onSelectDesktop(resolvedFlowTask.id);
+                      }}
+                    >
+                      <ArrowUpRight size={13} aria-hidden="true" />
+                      <span>{t('workspaceStrip.openSpace' as never)}</span>
+                    </Button>
+                  ) : resolvedFlowRunning ? (
+                    <span className="hi0-execution-popover__hint">
+                      {t('taskStage.deliverableAutoOpenHint' as never)}
+                    </span>
+                  ) : (
+                    <span />
+                  )}
+                  {resolvedFlowRunning && onCancelTask ? (
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      onClick={() => {
+                        onCancelTask(resolvedFlowTask.id);
+                        setFlowPopoverOpen(false);
+                      }}
+                    >
+                      <Square size={11} aria-hidden="true" />
+                      <span>{t('managed.stopAction')}</span>
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
             </section>
           ) : null}
         </div>
@@ -747,6 +818,8 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
             if (ev.target === ev.currentTarget) setOverviewOpen(false);
           }}
         >
+          <OverlayDragStrip zIndex={4576} />
+
           <div
             className="hi0-mission-band"
             role="region"

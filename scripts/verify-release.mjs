@@ -14,7 +14,7 @@
  */
 
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:net';
 import {
@@ -104,10 +104,19 @@ const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
 const version = String(pkg.version || '').trim();
 const targetVersion = String(process.env.HI0_VERSION || version).trim();
 
-// 0. Cross-manifest version parity (root package.json, wland-hub, win-shell Cargo.toml, Hi0.exe.manifest)
+// 0. Cross-manifest version parity (root package.json, release workspace packages, win-shell Cargo.toml, Hi0.exe.manifest, hi0-setup.iss)
 await runCheck('Cross-manifest version parity', async () => {
   const res = assertVersionParity({ rootDir: ROOT, expectedVersion: targetVersion });
   return `v${res.version} (manifest ${res.winFileVersion})`;
+});
+
+await runCheck('Version parity unit tests', async () => {
+  const testFile = join(ROOT, 'scripts', 'check-version-parity.test.mjs');
+  const res = spawnSync(process.execPath, ['--test', testFile], { encoding: 'utf8' });
+  if (res.status !== 0) {
+    throw new Error((res.stderr || res.stdout || `node --test exited with code ${res.status}`).trim());
+  }
+  return 'scripts/check-version-parity.test.mjs passed';
 });
 
 // 0.5 Node.js CVE-2026-143945 & Python site-packages .pth anomaly audit

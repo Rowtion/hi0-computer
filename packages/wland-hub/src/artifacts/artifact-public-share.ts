@@ -1,6 +1,13 @@
-import { randomBytes } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
+import { lookup as dnsLookup } from 'node:dns/promises';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { isIP } from 'node:net';
 import { extname, join } from 'node:path';
+import {
+  classifyResolvedAddress,
+  getBlockedLocalOrRebindHostnameReason,
+  type DnsLookupFn,
+} from '../egress-proxy.js';
 import type { ResolvedAgentReference } from './artifact-reference.js';
 import { ARTIFACT_PAGE_FILE, type ArtifactStore } from './artifact-store.js';
 
@@ -33,9 +40,14 @@ export interface ArtifactPublicShareManagerOptions {
   getAgentReference: (id: string, version?: number) => ResolvedAgentReference | null;
   defaultEndpoint?: string | null;
   fetchImpl?: typeof fetch;
+  /** Test-only DNS lookup override (never controllable from HTTP requests). */
+  lookupImpl?: DnsLookupFn;
+  /** Test-only escape hatch allowing loopback endpoints in unit tests (never controllable from HTTP requests). */
+  allowLoopbackForTest?: boolean;
 }
 
 const DEFAULT_PUBLIC_SHARE_ENDPOINT = 'https://hi0.app';
+const DEFAULT_PUBLIC_SHARE_ORIGIN = new URL(DEFAULT_PUBLIC_SHARE_ENDPOINT).origin;
 
 const OWNER_KEY_FILE = '.share-owner-key';
 const SHARE_CONFIG_FILE = '.share-config.json';
@@ -55,16 +67,88 @@ const TEXT_EXTS = new Set([
   '.xml',
 ]);
 
-function normalizeShareEndpoint(raw: string | null | undefined): string | null {
+interface ValidatedShareEndpoint {
+  ok: true;
+  endpoint: string;
+  origin: string;
+  hostname: string;
+}
+
+interface InvalidShareEndpoint {
+  ok: false;
+  error: string;
+}
+
+function validateShareEndpoint(
+  raw: string | null | undefined,
+  options?: { allowLoopbackForTest?: boolean },
+): ValidatedShareEndpoint | InvalidShareEndpoint {
   const trimmed = (raw ?? '').trim().replace(/\/+$/, '');
-  if (!trimmed) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
-    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
-  } catch {
-    return null;
+  if (!trimmed) {
+    return { ok: false, error: 'Share server URL is required.' };
   }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: 'Invalid share server URL. Must be a valid https:// URL.' };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, error: 'Invalid share server URL. Must start with https://.' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: 'Invalid share server URL. Embedded credentials are not allowed.' };
+  }
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!hostname) {
+    return { ok: false, error: 'Invalid share server URL. Hostname is required.' };
+  }
+  if (isIP(hostname) !== 0) {
+    const ipCheck = classifyResolvedAddress(hostname, {
+      allowLoopbackForTest: options?.allowLoopbackForTest,
+    });
+    if (!ipCheck.allowed) {
+      return { ok: false, error: `Blocked share server host: ${ipCheck.reason}.` };
+    }
+  } else {
+    const blockedReason = getBlockedLocalOrRebindHostnameReason(hostname);
+    if (
+      blockedReason &&
+      !(options?.allowLoopbackForTest && (hostname === 'localhost' || hostname.endsWith('.localhost')))
+    ) {
+      return { ok: false, error: `Blocked share server host: ${blockedReason} (${hostname}).` };
+    }
+  }
+  return {
+    ok: true,
+    endpoint: `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`,
+    origin: parsed.origin,
+    hostname,
+  };
+}
+
+function normalizeShareEndpoint(
+  raw: string | null | undefined,
+  options?: { allowLoopbackForTest?: boolean },
+): string | null {
+  const res = validateShareEndpoint(raw, options);
+  return res.ok ? res.endpoint : null;
+}
+
+function validateHttpsShareUrl(raw: unknown, fieldName: string): string {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new Error(`Share server returned an invalid ${fieldName}. Must use https://.`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw.trim());
+  } catch {
+    throw new Error(`Share server returned an invalid ${fieldName}. Must use https://.`);
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    throw new Error(`Share server returned an invalid ${fieldName}. Must use https://.`);
+  }
+  return parsed.toString();
 }
 
 function buildSuggestedSlug(title: string, artifactId: string): string {
@@ -93,16 +177,23 @@ export class ArtifactPublicShareManager {
   private readonly getAgentReference: (id: string, version?: number) => ResolvedAgentReference | null;
   private readonly defaultEndpoint: string | null;
   private readonly fetchImpl: typeof fetch;
+  private readonly hasCustomFetch: boolean;
+  private readonly lookupImpl?: DnsLookupFn;
+  private readonly allowLoopbackForTest: boolean;
 
   constructor(options: ArtifactPublicShareManagerOptions) {
     this.store = options.store;
     this.getAgentReference = options.getAgentReference;
+    this.allowLoopbackForTest = Boolean(options.allowLoopbackForTest);
     this.defaultEndpoint = normalizeShareEndpoint(
       options.defaultEndpoint !== undefined
         ? options.defaultEndpoint
         : (process.env.HI0_SHARE_ENDPOINT ?? DEFAULT_PUBLIC_SHARE_ENDPOINT),
+      { allowLoopbackForTest: this.allowLoopbackForTest },
     );
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.hasCustomFetch = Boolean(options.fetchImpl);
+    this.lookupImpl = options.lookupImpl;
   }
 
   private getOrCreateOwnerKey(): string {
@@ -121,6 +212,49 @@ export class ArtifactPublicShareManager {
     return fresh;
   }
 
+  private getOwnerKeyForEndpoint(endpoint: string): string {
+    const rootKey = this.getOrCreateOwnerKey();
+    const origin = new URL(endpoint).origin;
+    if (origin === DEFAULT_PUBLIC_SHARE_ORIGIN) {
+      return rootKey;
+    }
+    return createHmac('sha256', rootKey)
+      .update(`hi0-public-share-owner-key:v1:${origin}`)
+      .digest('hex');
+  }
+
+  private async assertSafeShareTarget(rawEndpoint: string): Promise<string> {
+    const validated = validateShareEndpoint(rawEndpoint, {
+      allowLoopbackForTest: this.allowLoopbackForTest,
+    });
+    if (!validated.ok) {
+      throw new Error(validated.error);
+    }
+    if (isIP(validated.hostname) === 0 && (!this.hasCustomFetch || this.lookupImpl)) {
+      let answers: Array<{ address: string; family: number }>;
+      try {
+        answers = this.lookupImpl
+          ? await this.lookupImpl(validated.hostname)
+          : await dnsLookup(validated.hostname, { all: true, verbatim: true });
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new Error(`Failed to resolve share server host (${validated.hostname}): ${detail}`);
+      }
+      if (!answers || answers.length === 0) {
+        throw new Error(`Failed to resolve share server host (${validated.hostname}): no DNS records.`);
+      }
+      for (const ans of answers) {
+        const check = classifyResolvedAddress(ans.address, {
+          allowLoopbackForTest: this.allowLoopbackForTest,
+        });
+        if (!check.allowed) {
+          throw new Error(`Blocked share server target (${validated.hostname}): ${check.reason}.`);
+        }
+      }
+    }
+    return validated.endpoint;
+  }
+
   getConfiguredEndpoint(): string | null {
     const root = this.store.getArtifactsRootDir();
     if (root) {
@@ -130,6 +264,7 @@ export class ArtifactPublicShareManager {
           const parsed = JSON.parse(readFileSync(cfgPath, 'utf8')) as { endpoint?: unknown };
           const saved = normalizeShareEndpoint(
             typeof parsed.endpoint === 'string' ? parsed.endpoint : null,
+            { allowLoopbackForTest: this.allowLoopbackForTest },
           );
           if (saved) return saved;
         } catch {
@@ -145,15 +280,20 @@ export class ArtifactPublicShareManager {
     if (!root) return null;
     mkdirSync(root, { recursive: true });
     const cfgPath = join(root, SHARE_CONFIG_FILE);
-    const normalized = normalizeShareEndpoint(rawEndpoint);
-    if (!normalized) {
+    if (rawEndpoint === null || rawEndpoint.trim() === '') {
       rmSync(cfgPath, { force: true });
       return this.defaultEndpoint;
     }
-    writeFileSync(cfgPath, `${JSON.stringify({ endpoint: normalized }, null, 2)}\n`, {
+    const validated = validateShareEndpoint(rawEndpoint, {
+      allowLoopbackForTest: this.allowLoopbackForTest,
+    });
+    if (!validated.ok) {
+      throw new Error(validated.error);
+    }
+    writeFileSync(cfgPath, `${JSON.stringify({ endpoint: validated.endpoint }, null, 2)}\n`, {
       mode: 0o600,
     });
-    return normalized;
+    return validated.endpoint;
   }
 
   private readRecord(id: string): ArtifactPublicShareRecord | null {
@@ -230,21 +370,30 @@ export class ArtifactPublicShareManager {
     const ver = this.store.getVersion(meta, options?.version);
     if (!ver) throw new Error('Artifact version not found.');
 
-    const explicitEndpoint = options?.endpoint ? normalizeShareEndpoint(options.endpoint) : null;
-    if (options?.endpoint && !explicitEndpoint) {
-      throw new Error('Invalid share server URL. Must start with https:// or http://.');
-    }
-    if (explicitEndpoint) {
-      this.setConfiguredEndpoint(explicitEndpoint);
+    const rawExplicitEndpoint = options?.endpoint?.trim();
+    let explicitEndpoint: string | null = null;
+    if (rawExplicitEndpoint) {
+      const validated = validateShareEndpoint(rawExplicitEndpoint, {
+        allowLoopbackForTest: this.allowLoopbackForTest,
+      });
+      if (!validated.ok) {
+        throw new Error(validated.error);
+      }
+      explicitEndpoint = validated.endpoint;
     }
 
     const existing = this.readRecord(id);
-    const endpoint = explicitEndpoint ?? existing?.endpoint ?? this.getConfiguredEndpoint();
-    if (!endpoint) {
+    const rawTargetEndpoint = explicitEndpoint ?? existing?.endpoint ?? this.getConfiguredEndpoint();
+    if (!rawTargetEndpoint) {
       throw new Error('Public share server URL is not configured.');
     }
 
-    const ownerKey = this.getOrCreateOwnerKey();
+    const endpoint = await this.assertSafeShareTarget(rawTargetEndpoint);
+    if (explicitEndpoint) {
+      this.setConfiguredEndpoint(endpoint);
+    }
+
+    const ownerKey = this.getOwnerKeyForEndpoint(endpoint);
     const files: Array<{ path: string; encoding: 'utf8' | 'base64'; data: string }> = [];
     const allPaths = Array.from(new Set([ARTIFACT_PAGE_FILE, ...ver.files]));
     for (const relPath of allPaths) {
@@ -277,6 +426,7 @@ export class ArtifactPublicShareManager {
 
     const res = await this.fetchImpl(`${endpoint}/api/v1/shares`, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         'content-type': 'application/json',
         'x-hi0-owner-key': ownerKey,
@@ -305,11 +455,17 @@ export class ArtifactPublicShareManager {
       throw new Error(body?.error || `Public share failed (HTTP ${res.status}).`);
     }
 
+    const validatedUrl = validateHttpsShareUrl(body.url, 'url');
+    const validatedReferenceUrl =
+      typeof body.referenceUrl === 'string' && body.referenceUrl.trim()
+        ? validateHttpsShareUrl(body.referenceUrl, 'referenceUrl')
+        : `${validatedUrl.replace(/\/+$/, '')}/agent.md`;
+
     const now = Date.now();
     this.writeRecord(id, {
       slug: body.slug,
-      url: body.url,
-      referenceUrl: body.referenceUrl || `${body.url.replace(/\/+$/, '')}/agent.md`,
+      url: validatedUrl,
+      referenceUrl: validatedReferenceUrl,
       version: ver.n,
       endpoint,
       sharedAt: existing?.sharedAt ?? now,
@@ -327,11 +483,13 @@ export class ArtifactPublicShareManager {
     if (!cleanSlug) throw new Error('Subdomain slug is required.');
     if (cleanSlug === existing.slug) return this.getState(id);
 
-    const ownerKey = this.getOrCreateOwnerKey();
+    const endpoint = await this.assertSafeShareTarget(existing.endpoint);
+    const ownerKey = this.getOwnerKeyForEndpoint(endpoint);
     const res = await this.fetchImpl(
-      `${existing.endpoint}/api/v1/shares/${encodeURIComponent(existing.slug)}`,
+      `${endpoint}/api/v1/shares/${encodeURIComponent(existing.slug)}`,
       {
         method: 'PATCH',
+        redirect: 'error',
         headers: {
           'content-type': 'application/json',
           'x-hi0-owner-key': ownerKey,
@@ -351,11 +509,18 @@ export class ArtifactPublicShareManager {
       throw new Error(body?.error || `Failed to rename subdomain (HTTP ${res.status}).`);
     }
 
+    const validatedUrl = validateHttpsShareUrl(body.url, 'url');
+    const validatedReferenceUrl =
+      typeof body.referenceUrl === 'string' && body.referenceUrl.trim()
+        ? validateHttpsShareUrl(body.referenceUrl, 'referenceUrl')
+        : `${validatedUrl.replace(/\/+$/, '')}/agent.md`;
+
     this.writeRecord(id, {
       ...existing,
+      endpoint,
       slug: body.slug,
-      url: body.url,
-      referenceUrl: body.referenceUrl || `${body.url.replace(/\/+$/, '')}/agent.md`,
+      url: validatedUrl,
+      referenceUrl: validatedReferenceUrl,
       updatedAt: typeof body.updatedAt === 'number' ? body.updatedAt : Date.now(),
     });
     return this.getState(id);
@@ -365,11 +530,13 @@ export class ArtifactPublicShareManager {
     const existing = this.readRecord(id);
     if (!existing) return this.getState(id);
 
-    const ownerKey = this.getOrCreateOwnerKey();
+    const endpoint = await this.assertSafeShareTarget(existing.endpoint);
+    const ownerKey = this.getOwnerKeyForEndpoint(endpoint);
     const res = await this.fetchImpl(
-      `${existing.endpoint}/api/v1/shares/${encodeURIComponent(existing.slug)}`,
+      `${endpoint}/api/v1/shares/${encodeURIComponent(existing.slug)}`,
       {
         method: 'DELETE',
+        redirect: 'error',
         headers: { 'x-hi0-owner-key': ownerKey },
       },
     );
