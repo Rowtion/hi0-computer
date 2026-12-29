@@ -256,11 +256,7 @@ function buildQuickLookFixtureHtml(): string {
     </div>
 
     <div class="hi0-di-anchor arc-ui" data-fullscreen-overlay="true" style="display: none; transition: none;">
-      <div class="hi0-di-cluster">
-        <div class="hi0-di-row">
-          <div class="hi0-di-shell" data-hi0-scope="dark-obsidian" style="width: 280px; height: 36px; border-radius: 18px;"></div>
-        </div>
-      </div>
+      <div class="hi0-di-needs-you" data-hi0-scope="dark-obsidian" style="width: 280px; height: 36px; border-radius: 18px;"></div>
     </div>
 
     <div class="hi0-di-toast-tray arc-ui" data-offset="quicklook" style="transition: none;">
@@ -525,9 +521,9 @@ test('Quick Look overlay insets, urgent Dynamic Island clearance, and quicklook 
 
     // 5. Variable-height NeedsYouTray card with --hi0-ql-island-measured-inset
     await cdp.evaluate(`(() => {
-      const shell = document.querySelector('.hi0-di-shell');
-      shell.style.height = '180px';
-      const rect = shell.getBoundingClientRect();
+      const tray = document.querySelector('.hi0-di-needs-you');
+      tray.style.height = '180px';
+      const rect = tray.getBoundingClientRect();
       document.documentElement.style.setProperty('--hi0-ql-island-measured-inset', Math.ceil(rect.bottom + 12) + 'px');
     })()`);
     const winNeedsYou = await readLayout();
@@ -542,7 +538,7 @@ test('Quick Look overlay insets, urgent Dynamic Island clearance, and quicklook 
       delete document.documentElement.dataset.hi0QlIsland;
       document.documentElement.style.removeProperty('--hi0-ql-island-measured-inset');
       document.querySelector('.hi0-di-anchor').style.display = 'none';
-      document.querySelector('.hi0-di-shell').style.height = '36px';
+      document.querySelector('.hi0-di-needs-you').style.height = '36px';
       document.documentElement.dataset.hi0Shell = 'macos';
       document.documentElement.dataset.hi0Fullscreen = 'true';
     })()`);

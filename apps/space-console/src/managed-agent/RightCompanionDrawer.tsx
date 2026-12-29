@@ -1,4 +1,4 @@
-import { memo, useRef } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef } from 'react';
 import { X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
@@ -15,6 +15,9 @@ import {
   type ManagedPromptImageAttachment,
 } from './useManagedAgent';
 import './right-companion-drawer.css';
+
+const useIsomorphicLayoutEffect =
+  typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
 export interface RightCompanionDrawerProps {
   visible: boolean;
@@ -81,6 +84,21 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
 }: RightCompanionDrawerProps) {
   const { t } = useI18n();
   const handleRef = useRef<HTMLButtonElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(open);
+
+  useIsomorphicLayoutEffect(() => {
+    if (open && !wasOpenRef.current && typeof document !== 'undefined') {
+      const active = document.activeElement;
+      previousFocusRef.current =
+        active instanceof HTMLElement &&
+        active !== document.body &&
+        active !== document.documentElement
+          ? active
+          : null;
+    }
+    wasOpenRef.current = open;
+  }, [open]);
   const liveStreaming = useManagedSessionStreaming(
     open && streaming === undefined ? (session?.id ?? null) : null,
   );
@@ -113,7 +131,7 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
       <InertLayer
         as="aside"
         active={!open}
-        fallbackFocusRef={hideHandle ? undefined : handleRef}
+        fallbackFocusRef={hideHandle ? previousFocusRef : handleRef}
         className="hi0-companion-sheet"
         data-companion-drawer="true"
         data-open={open ? 'true' : 'false'}

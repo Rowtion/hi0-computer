@@ -2496,8 +2496,8 @@ test('ManagedSessionStore retains pending deltas across transient SQLITE_BUSY/SQ
   console.error = (...args: unknown[]) => errors.push(args);
 
   const store = new ManagedSessionStore({
-    deltaCoalesceWindowMs: 40,
-    liveDeltaCoalesceWindowMs: 40,
+    deltaCoalesceWindowMs: 120,
+    liveDeltaCoalesceWindowMs: 120,
   });
 
   try {
@@ -2683,8 +2683,8 @@ test('ManagedSessionStore isolates throwing event subscribers on global and sess
   console.error = (...args: unknown[]) => errors.push(args);
 
   const store = new ManagedSessionStore({
-    deltaCoalesceWindowMs: 40,
-    liveDeltaCoalesceWindowMs: 40,
+    deltaCoalesceWindowMs: 120,
+    liveDeltaCoalesceWindowMs: 120,
   });
 
   try {
