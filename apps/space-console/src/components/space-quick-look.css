@@ -493,6 +493,49 @@
   border-top: 1px solid color-mix(in srgb, var(--hi0-border) 22%, transparent);
 }
 
+/* Inside the Quick Look desktop window, documents fill the window body like a native
+ * previewer instead of floating as a second elevated card inside the window frame. */
+.hi0-ql-window .hi0-ql-center:has(.hi0-ql-card:not(.hi0-ql-card--media):not(.hi0-ql-card--audio):not(.hi0-ql-card--video)) {
+  padding: 0;
+}
+
+.hi0-ql-window .hi0-ql-card:not(.hi0-ql-card--media):not(.hi0-ql-card--audio):not(.hi0-ql-card--video),
+:root[data-theme='dark'] .hi0-ql-window .hi0-ql-card:not(.hi0-ql-card--media):not(.hi0-ql-card--audio):not(.hi0-ql-card--video) {
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.hi0-ql-window .hi0-ql-photo,
+:root[data-theme='dark'] .hi0-ql-window .hi0-ql-photo {
+  border-radius: var(--radius-sm);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--hi0-border) 26%, transparent);
+}
+
+.hi0-ql-win-meta {
+  min-width: 0;
+}
+
+.hi0-ql-win-meta > * {
+  flex-shrink: 0;
+}
+
+.hi0-ql-win-meta > span:last-child {
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hi0-ql-tool-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .hi0-ql-tool-btn {
   height: 30px;
   padding: 0 11px;

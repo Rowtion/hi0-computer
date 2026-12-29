@@ -482,7 +482,7 @@ test('Pure-OS architectural invariants: matte Cloud × Abyss + M3 Gemini surface
   );
   assert.match(workbenchSrc, /stageToggle\?:/);
   assert.match(workbenchSrc, /companionOpen\?: boolean/);
-  assert.match(workbenchSrc, /desktopView\.deliverable/);
+  assert.match(workbenchSrc, /desktopView\.viewStage/);
   assert.match(workbenchSrc, /desktopView\.stage/);
 
   // Zero raw `backdrop-filter: blur(...)` literals; OS shell overlays use the sanctioned `--hi0-os-surface-blur` token.

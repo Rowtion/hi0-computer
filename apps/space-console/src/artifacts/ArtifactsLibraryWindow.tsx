@@ -19,7 +19,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { isTopmostSystemWindow, SystemWindow } from '../components/SystemWindow';
+import { canSystemWindowHandleEscape, SystemWindow } from '../components/SystemWindow';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
 import { ESCAPE_LAYER_PRIORITY, ESCAPE_PASS_THROUGH, useEscapeLayer } from '../lib/escape-stack';
@@ -168,7 +168,7 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
   );
 
   useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY, () => {
-    if (!isTopmostSystemWindow('artifacts-library')) return ESCAPE_PASS_THROUGH;
+    if (!canSystemWindowHandleEscape('artifacts-library')) return ESCAPE_PASS_THROUGH;
     onClose();
     return true;
   });
@@ -687,7 +687,6 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
                       title: item.title,
                     })}
                     onClick={() => {
-                      onClose();
                       onOpenArtifact(item);
                     }}
                   >
@@ -737,7 +736,6 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
                       <ChromeButton
                         className="hi0-artlib-card__title-btn"
                         onClick={() => {
-                          onClose();
                           onOpenArtifact(item);
                         }}
                       >
@@ -831,7 +829,6 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
                       title: item.title,
                     })}
                     onClick={() => {
-                      onClose();
                       onOpenArtifact(item);
                     }}
                   >

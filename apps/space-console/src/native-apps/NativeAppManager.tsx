@@ -3,7 +3,7 @@ import { FolderOpen, History, Upload } from 'lucide-react';
 import { ModalSuspenseFallback } from '../components/ModalSuspenseFallback';
 import type { QuickLookOriginRect } from '../components/quick-look-helpers';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
-import { isTopmostSystemWindow, SystemWindow } from '../components/SystemWindow';
+import { canSystemWindowHandleEscape, SystemWindow } from '../components/SystemWindow';
 import { useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, ESCAPE_PASS_THROUGH, useEscapeLayer } from '../lib/escape-stack';
 import { detectClientHostOs } from '../lib/host-platform';
@@ -94,7 +94,6 @@ export const NativeAppManager = memo(function NativeAppManager({
   companionOpen = false,
   companionSide = 'right',
   onFocus,
-  onMinimize,
   onClose,
   onOpenQuickLook,
   onOpenHostFileManager,
@@ -160,7 +159,7 @@ export const NativeAppManager = memo(function NativeAppManager({
   }, []);
 
   useEscapeLayer(isOpen, ESCAPE_LAYER_PRIORITY.ACTIVITY, () => {
-    if (!isTopmostSystemWindow('activity')) return ESCAPE_PASS_THROUGH;
+    if (!canSystemWindowHandleEscape('activity')) return ESCAPE_PASS_THROUGH;
     onClose('activity');
     return true;
   });
@@ -238,7 +237,6 @@ export const NativeAppManager = memo(function NativeAppManager({
       focused={focusedId === 'activity'}
       companionOpen={companionOpen}
       companionSide={companionSide}
-      onMinimize={() => onMinimize('activity')}
       onFocus={() => onFocus('activity')}
       onClose={() => onClose('activity')}
       closeAriaLabel={t('activity.historyPanel.closeAria')}

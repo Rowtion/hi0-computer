@@ -6,6 +6,7 @@ import {
   CalendarClock,
   ChevronRight,
   FolderOutput,
+  PanelLeftOpen,
   PlugZap,
   Plus,
   Search,
@@ -306,7 +307,7 @@ export function Hi0ActivityApp({
     if (!el || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver((items) => {
       const w = items[0]?.contentRect.width ?? 900;
-      const narrow = w < 720;
+      const narrow = w < 640;
       setAutoNarrow((prev) => {
         if (prev !== narrow) setManualCollapsed(null);
         return narrow;
@@ -918,6 +919,28 @@ export function Hi0ActivityApp({
   const earlierStories = runStories.slice(1);
   const hasExternalSection = runStories.length > 0 || agents.length > 0;
 
+  // Safety net: never show an empty "no tasks" pane while tasks exist in the sidebar.
+  useEffect(() => {
+    if (managedViewId !== null || selectedUserId !== null) return;
+    if (galleryViewActive || queueViewActive || hasExternalSection) return;
+    const preferred =
+      enrichedSessions.find((s) => s.linkedOutputs.length > 0) ??
+      enrichedSessions.find((s) => s.substantive) ??
+      enrichedSessions[0];
+    if (!preferred) return;
+    autoSelectedOnceRef.current = true;
+    setManagedViewId(preferred.sess.id);
+    void managed.selectSession(preferred.sess.id);
+  }, [
+    enrichedSessions,
+    galleryViewActive,
+    hasExternalSection,
+    managed.selectSession,
+    managedViewId,
+    queueViewActive,
+    selectedUserId,
+  ]);
+
   const activeManagedSession = useMemo(() => {
     if (!managedViewId || managedViewId === '__empty__') return null;
     return (
@@ -1102,6 +1125,16 @@ export function Hi0ActivityApp({
 
         <LayoutGroup id="hi0-act-rail-nav">
           <nav className="hi0-act-rail__group">
+            {railCollapsed
+              ? renderRailButton({
+                  key: 'expand-rail',
+                  active: false,
+                  icon: <PanelLeftOpen size={15} strokeWidth={1.9} aria-hidden="true" />,
+                  label: t('activity.historyPanel.expandSidebar'),
+                  onClick: () => setManualCollapsed(false),
+                })
+              : null}
+
             {renderRailButton({
               key: 'outputs-gallery',
               active: galleryViewActive,
@@ -1189,14 +1222,14 @@ export function Hi0ActivityApp({
                     );
                   })
                 )}
-                {groupedSessions.length > 0 ? (
+                {groupedSessions.length > 0 && !railCollapsed ? (
                   <div className="hi0-act-rail__divider" aria-hidden="true" />
                 ) : null}
               </div>
             ) : null}
 
             {/* Grouped Historical Tasks (Built-in Agent Sessions) */}
-            {groupedSessions.length > 0 ? (
+            {groupedSessions.length > 0 && !railCollapsed ? (
               <>
                 {!railCollapsed && trimmedSearchQuery ? (
                   <div className="hi0-act-rail__bucket-head">
@@ -1483,7 +1516,7 @@ export function Hi0ActivityApp({
                         onClick={onOpenMcpSettings}
                       >
                         <PlugZap size={14} aria-hidden="true" />
-                        <span>{t('settings.cat.mcp')}</span>
+                        <span>{t('activity.historyPanel.connectApps')}</span>
                       </button>
                     ) : null}
                   </div>

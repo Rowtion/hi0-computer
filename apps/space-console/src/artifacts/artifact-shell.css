@@ -1005,28 +1005,28 @@
 .hi0-art-workbench-mode-switch {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  padding: 2px;
+  flex-shrink: 0;
   margin-left: var(--space-2);
-  border-radius: var(--radius-pill);
-  background: var(--hi0-sunken);
-  border: 1px solid var(--hi0-border-subtle);
 }
 
 .hi0-art-workbench-mode-btn {
-  height: 22px;
-  padding: 0 9px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
   border-radius: var(--radius-pill);
+  border: 1px solid var(--hi0-border-subtle);
   font-size: var(--text-eyebrow);
-  font-weight: 500;
+  font-weight: 520;
+  white-space: nowrap;
   color: var(--hi0-ink-secondary);
-  background: transparent;
+  background: var(--hi0-sunken);
 }
 
-.hi0-art-workbench-mode-btn[data-active="true"] {
-  background: var(--hi0-card);
+.hi0-art-workbench-mode-btn:hover {
   color: var(--hi0-ink-strong);
-  box-shadow: var(--hi0-shadow-resting);
+  background: var(--hi0-control-hover);
 }
 
 .hi0-art-workbench-bar__left {

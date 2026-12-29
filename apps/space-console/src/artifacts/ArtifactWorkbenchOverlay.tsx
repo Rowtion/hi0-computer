@@ -1,6 +1,6 @@
-import { AlertCircle, FileX2, Layers, Loader2, RefreshCw } from 'lucide-react';
+import { AlertCircle, FileX2, Layers, Loader2, MonitorPlay, RefreshCw } from 'lucide-react';
 import { useCallback, useEffect, useId, useRef, useState, type RefObject } from 'react';
-import { isTopmostSystemWindow, SystemWindow } from '../components/SystemWindow';
+import { canSystemWindowHandleEscape, SystemWindow } from '../components/SystemWindow';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import {
@@ -132,7 +132,7 @@ function ArtifactWorkbenchOverlayBody({
     true,
     ESCAPE_LAYER_PRIORITY.ARTIFACT_WORKBENCH,
     () => {
-      if (!isTopmostSystemWindow(`artifact-workbench:${artifactId}`)) return ESCAPE_PASS_THROUGH;
+      if (!canSystemWindowHandleEscape(`artifact-workbench:${artifactId}`)) return ESCAPE_PASS_THROUGH;
       if (session.annotateMode) {
         session.setAnnotateMode(false);
         return true;
@@ -377,18 +377,11 @@ function ArtifactWorkbenchOverlayBody({
           <ChromeButton
             type="button"
             className="hi0-art-workbench-mode-btn"
-            data-active="true"
-            aria-pressed={true}
-          >
-            {t('desktopView.deliverable' as never)}
-          </ChromeButton>
-          <ChromeButton
-            type="button"
-            className="hi0-art-workbench-mode-btn"
-            aria-pressed={false}
+            title={t('desktopView.stage' as never)}
             onClick={stageToggle.onShowStage}
           >
-            {t('desktopView.stage' as never)}
+            <MonitorPlay size={13} strokeWidth={1.9} aria-hidden="true" />
+            <span>{t('desktopView.viewStage' as never)}</span>
           </ChromeButton>
         </div>
       ) : null}

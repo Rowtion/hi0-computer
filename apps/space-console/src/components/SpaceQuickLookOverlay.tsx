@@ -45,7 +45,7 @@ import {
 import { extractHi0UiCodeFromDeliverableText } from '../managed-agent/spatial-deliverable-store';
 import { renderHighlightedCode, renderMarkdownDocument } from '../native-apps/editor-render';
 import { Button, ChromeButton, Dialog, DialogContent, Tabs, useLiveAnnouncer } from '../ui';
-import { isTopmostSystemWindow, SystemWindow } from './SystemWindow';
+import { canSystemWindowHandleEscape, SystemWindow } from './SystemWindow';
 import {
   copyQuickLookTextContent,
   isIsolatedPreviewOriginUrl,
@@ -587,7 +587,7 @@ function SpaceQuickLookOverlayBody({
     currentIdx >= 0 && currentIdx < browsableList.length - 1 && Boolean(onSelectPath);
 
   useEscapeLayer(Boolean(activeMeta) && !deleteConfirmOpen, ESCAPE_LAYER_PRIORITY.QUICK_LOOK, () => {
-    if (!isTopmostSystemWindow('quick-look')) return ESCAPE_PASS_THROUGH;
+    if (!canSystemWindowHandleEscape('quick-look')) return ESCAPE_PASS_THROUGH;
     if (typeof document !== 'undefined' && document.fullscreenElement) {
       return false;
     }
@@ -920,7 +920,7 @@ function SpaceQuickLookOverlayBody({
         bodyClassName="hi0-ql-window__body"
         defaultWidth={960}
         defaultHeight={650}
-        minWidth={480}
+        minWidth={640}
         minHeight={360}
         cascadeIndex={2}
         zIndex={zIndex}

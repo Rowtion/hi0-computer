@@ -90,7 +90,7 @@ const COMPANION_DRAWER_CLEARANCE = 432;
 const persistedRects = new Map<string, SystemWindowRect>();
 const openSystemWindows = new Map<string, number>();
 
-export function isTopmostSystemWindow(windowId: string): boolean {
+function isTopmostSystemWindow(windowId: string): boolean {
   if (openSystemWindows.size <= 1) return true;
   const mine = openSystemWindows.get(windowId);
   if (mine === undefined) return true;
@@ -98,6 +98,24 @@ export function isTopmostSystemWindow(windowId: string): boolean {
     if (id !== windowId && z > mine) return false;
   }
   return true;
+}
+
+/**
+ * Whether a system window should consume an Escape keypress.
+ * - Focus inside a system window: only that window handles Escape.
+ * - Focus inside a guest app / browser window / other desktop surface: no system
+ *   window handles it, so Escape reaches vim, terminals, web pages, etc.
+ * - No meaningful focus (body): the topmost open system window handles it.
+ */
+export function canSystemWindowHandleEscape(windowId: string): boolean {
+  if (typeof document === 'undefined') return isTopmostSystemWindow(windowId);
+  const active = document.activeElement;
+  if (!active || active === document.body || active === document.documentElement) {
+    return isTopmostSystemWindow(windowId);
+  }
+  const owner = active.closest('[data-system-window]');
+  if (owner) return owner.getAttribute('data-system-window') === windowId;
+  return false;
 }
 
 export function computeSystemWindowWorkArea(opts?: {
@@ -180,31 +198,17 @@ export function clampSystemWindowRect(
   minWidth: number,
   minHeight: number,
 ): SystemWindowRect {
-  const vw =
-    typeof window !== 'undefined' && Number.isFinite(window.innerWidth)
-      ? window.innerWidth
-      : workArea.x + workArea.width + SAFE_EDGE_GUTTER;
-  const vh =
-    typeof window !== 'undefined' && Number.isFinite(window.innerHeight)
-      ? window.innerHeight
-      : workArea.y + workArea.height + SAFE_BOTTOM_INSET;
+  // Windows always stay fully inside the safe desktop work area: never under the
+  // Dynamic Island, Shell Rail, Spirit Orb, Companion Drawer, or off-screen.
+  const effectiveMinW = Math.min(minWidth, workArea.width);
+  const effectiveMinH = Math.min(minHeight, workArea.height);
+  const width = Math.round(Math.max(effectiveMinW, Math.min(rect.width, workArea.width)));
+  const height = Math.round(Math.max(effectiveMinH, Math.min(rect.height, workArea.height)));
 
-  const maxW = Math.max(320, vw - workArea.x - 16);
-  const maxH = Math.max(260, vh - workArea.y - 24);
-  const effectiveMinW = Math.min(minWidth, maxW);
-  const effectiveMinH = Math.min(minHeight, maxH);
-
-  const width = Math.round(Math.max(effectiveMinW, Math.min(rect.width, maxW)));
-  const height = Math.round(Math.max(effectiveMinH, Math.min(rect.height, maxH)));
-
-  // Keep titlebar clear of Top Dynamic Island and window left edge clear of Left Shell Rail.
-  const minX = workArea.x;
-  const maxX = Math.max(workArea.x, vw - Math.min(width, 200));
-  const minY = workArea.y;
-  const maxY = Math.max(minY, vh - 80);
-
-  const x = Math.round(Math.max(minX, Math.min(rect.x, maxX)));
-  const y = Math.round(Math.max(minY, Math.min(rect.y, maxY)));
+  const maxX = workArea.x + Math.max(0, workArea.width - width);
+  const maxY = workArea.y + Math.max(0, workArea.height - height);
+  const x = Math.round(Math.max(workArea.x, Math.min(rect.x, maxX)));
+  const y = Math.round(Math.max(workArea.y, Math.min(rect.y, maxY)));
   return { x, y, width, height };
 }
 
@@ -440,6 +444,9 @@ export function SystemWindow({
       const startY = ev.clientY;
       const origin = rectRef.current;
       const handleEl = ev.currentTarget;
+      const workArea = computeSystemWindowWorkArea({ companionOpen, companionSide });
+      const waRight = workArea.x + workArea.width;
+      const waBottom = workArea.y + workArea.height;
 
       try {
         handleEl.setPointerCapture(pointerId);
@@ -451,10 +458,8 @@ export function SystemWindow({
       const onMove = (moveEv: PointerEvent) => {
         const dx = moveEv.clientX - startX;
         const dy = moveEv.clientY - startY;
-        const vw = window.innerWidth || 1440;
-        const vh = window.innerHeight || 900;
-        const maxW = Math.max(minWidth, vw - 24);
-        const maxH = Math.max(minHeight, vh - 56);
+        const minW = Math.min(minWidth, workArea.width);
+        const minH = Math.min(minHeight, workArea.height);
 
         let nextX = origin.x;
         let nextY = origin.y;
@@ -462,20 +467,21 @@ export function SystemWindow({
         let nextH = origin.height;
 
         if (edge.includes('e')) {
-          nextW = Math.max(minWidth, Math.min(maxW, origin.width + dx));
+          nextW = Math.max(minW, Math.min(waRight - origin.x, origin.width + dx));
         }
         if (edge.includes('s')) {
-          nextH = Math.max(minHeight, Math.min(maxH, origin.height + dy));
+          nextH = Math.max(minH, Math.min(waBottom - origin.y, origin.height + dy));
         }
         if (edge.includes('w')) {
-          const proposedW = Math.max(minWidth, Math.min(maxW, origin.width - dx));
-          nextX = origin.x + (origin.width - proposedW);
+          const right = origin.x + origin.width;
+          const proposedW = Math.max(minW, Math.min(right - workArea.x, origin.width - dx));
+          nextX = right - proposedW;
           nextW = proposedW;
         }
         if (edge.includes('n')) {
-          const maxTopH = origin.y + origin.height - 48;
-          const proposedH = Math.max(minHeight, Math.min(maxTopH, origin.height - dy));
-          nextY = origin.y + (origin.height - proposedH);
+          const bottom = origin.y + origin.height;
+          const proposedH = Math.max(minH, Math.min(bottom - workArea.y, origin.height - dy));
+          nextY = bottom - proposedH;
           nextH = proposedH;
         }
 
@@ -508,7 +514,7 @@ export function SystemWindow({
       window.addEventListener('pointerup', onUp);
       window.addEventListener('pointercancel', onUp);
     },
-    [maximized, onFocus, minWidth, minHeight, windowId],
+    [maximized, onFocus, minWidth, minHeight, windowId, companionOpen, companionSide],
   );
 
   if (!open) return null;

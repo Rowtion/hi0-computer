@@ -13,9 +13,31 @@
 }
 
 .hi0-act-window__body {
-  padding: 6px 10px 10px 4px;
+  padding: 0;
   box-sizing: border-box;
   background: var(--hi0-chrome);
+}
+
+/* Inside a desktop window the content pane is a flush split view (sidebar | content),
+ * not a floating card nested inside the window frame. */
+.hi0-act-window .hi0-act-rail {
+  padding-top: 10px;
+}
+
+.hi0-act-window .hi0-act-sheet,
+:root[data-theme='dark'] .hi0-act-window .hi0-act-sheet {
+  margin: 0;
+  border-radius: 0;
+  box-shadow: none;
+  border-left: 1px solid color-mix(in srgb, var(--hi0-border) 22%, transparent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .hi0-act-window .hi0-act-sheet {
+    margin: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
 }
 
 .hi0-act-window__pill {

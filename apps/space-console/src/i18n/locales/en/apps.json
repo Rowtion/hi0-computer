@@ -294,5 +294,7 @@
   "activity.queue.validationPrompt": "Please enter a task prompt.",
   "activity.queue.validationRunAt": "Please pick a valid date and time.",
   "activity.queue.validationCron": "Please enter a valid 5-field cron expression.",
-  "quickLook.copyFailed": "Copy failed"
+  "quickLook.copyFailed": "Copy failed",
+  "activity.historyPanel.connectApps": "Connect AI apps",
+  "activity.historyPanel.expandSidebar": "Expand sidebar"
 }

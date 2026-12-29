@@ -1221,13 +1221,15 @@ export function ManagedSessionDetailView({
                 })}
               </Badge>
             ) : null}
-            {updatedClock ? <span className="hi0-msess__meta-item">{updatedClock}</span> : null}
-            {updatedClock && mutableTaskOutputs.length > 0 ? (
-              <span className="hi0-msess__meta-sep" aria-hidden="true">·</span>
-            ) : null}
-            {mutableTaskOutputs.length > 0 ? (
+            {updatedClock || mutableTaskOutputs.length > 0 ? (
               <span className="hi0-msess__meta-item">
-                {tp('activity.run.deliverables', mutableTaskOutputs.length)}
+                {updatedClock ? <span>{updatedClock}</span> : null}
+                {updatedClock && mutableTaskOutputs.length > 0 ? (
+                  <span className="hi0-msess__meta-sep" aria-hidden="true">·</span>
+                ) : null}
+                {mutableTaskOutputs.length > 0 ? (
+                  <span>{tp('activity.run.deliverables', mutableTaskOutputs.length)}</span>
+                ) : null}
               </span>
             ) : null}
           </div>

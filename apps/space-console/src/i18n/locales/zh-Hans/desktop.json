@@ -557,6 +557,6 @@
   "imTaskCard.openArtifact": "打开作品",
   "imTaskCard.viewDesktop": "查看桌面",
   "imTaskCard.viewDesktopSlot": "切到桌面 {{slot}}",
-  "desktopView.deliverable": "交付成品",
-  "desktopView.stage": "执行现场"
+  "desktopView.stage": "执行现场",
+  "desktopView.viewStage": "查看执行现场"
 }

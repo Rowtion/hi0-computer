@@ -557,6 +557,6 @@
   "imTaskCard.openArtifact": "Open Artifact",
   "imTaskCard.viewDesktop": "View Desktop",
   "imTaskCard.viewDesktopSlot": "Desktop {{slot}}",
-  "desktopView.deliverable": "Deliverable",
-  "desktopView.stage": "Live Stage"
+  "desktopView.stage": "Live Stage",
+  "desktopView.viewStage": "View live stage"
 }

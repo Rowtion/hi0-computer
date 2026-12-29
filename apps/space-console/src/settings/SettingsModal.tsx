@@ -42,7 +42,7 @@ import {
 } from '../ui';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
-import { isTopmostSystemWindow, SystemWindow } from '../components/SystemWindow';
+import { canSystemWindowHandleEscape, SystemWindow } from '../components/SystemWindow';
 import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
 import { RollingNumber } from '../agent-island/MotionPrimitives';
 import { useActionFeedback } from '../lib/action-feedback';
@@ -446,7 +446,7 @@ export function SettingsModal({
     },
   );
   useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL, () => {
-    if (!isTopmostSystemWindow('settings')) return ESCAPE_PASS_THROUGH;
+    if (!canSystemWindowHandleEscape('settings')) return ESCAPE_PASS_THROUGH;
     const activeEl =
       typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
         ? document.activeElement
