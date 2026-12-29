@@ -23,7 +23,7 @@ unset HI0_LAUNCHER_TOKEN_STDIN
 
 # Run consolidated precompiled root boot setup in a single isolated Python call
 # (WSL2 drvfs mounts, symlink-safe filesystem/dotfiles/state setup, host group
-# alignment, WSL2 ldconfig guard, GPU detection, and UID 1001 token staging from
+# alignment, GPU detection, and UID 1001 token staging from
 # /run/hi0-launcher-secrets/token, stdin, or fallback env), bounded by an outer
 # GNU timeout so an unexpected hang still fails fast before the 30s Hub deadline.
 _boot_setup_rc=0
@@ -43,6 +43,16 @@ if [ "$_boot_setup_rc" -ne 0 ]; then
   exit "$_boot_setup_rc"
 fi
 unset _boot_setup_rc
+
+# Refresh the WSL2 ldconfig cache asynchronously off the boot critical path,
+# under a capability-dropped, time-bounded isolated Python helper.
+if [ -d /usr/lib/wsl/lib ]; then
+  setpriv --no-new-privs --inh-caps=-net_admin,-net_raw,-sys_admin --bounding-set=-net_admin,-net_raw,-sys_admin -- \
+    env -u HI0_LAUNCHER_TOKEN -u _HI0_STDIN_LAUNCHER_TOKEN \
+    timeout -k 3 15 python3 -I -c \
+    "import sys; sys.path.insert(0, '/usr/local/lib/hi0/hi0_guest'); import boot_setup; boot_setup.ensure_wsl_ldconfig()" \
+    </dev/null >/dev/null 2>&1 &
+fi
 
 # Enrich /run/hi0-gui/gpu.json with the cosmetic nvidia-smi adapter name asynchronously
 # off the boot critical path, under a capability-dropped guiuser process.

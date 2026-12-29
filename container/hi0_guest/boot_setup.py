@@ -19,7 +19,6 @@ import shutil
 import stat
 import subprocess
 import sys
-import threading
 import time
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
@@ -48,7 +47,6 @@ _USER_GROUP_TIMEOUT_SEC = 5.0
 _PROBE_TIMEOUT_SEC = 3.0
 _SETFACL_TIMEOUT_SEC = 5.0
 _LDCONFIG_TIMEOUT_SEC = 10.0
-_LDCONFIG_JOIN_TIMEOUT_SEC = 5.0
 
 _ROOT_SYS_DIRS = (
     "/opt/hi0-apps",
@@ -1651,30 +1649,15 @@ def stage_launcher_token(
     return True
 
 
-def main(*, ldconfig_join_timeout: float = _LDCONFIG_JOIN_TIMEOUT_SEC) -> None:
-    ldconfig_thread = threading.Thread(
-        target=ensure_wsl_ldconfig,
-        name="hi0-wsl-ldconfig",
-        daemon=True,
-    )
-    ldconfig_thread.start()
+def main() -> None:
+    setup_wsl_mounts()
+    setup_filesystem()
+    align_workspace_groups_and_permissions()
     try:
-        setup_wsl_mounts()
-        setup_filesystem()
-        align_workspace_groups_and_permissions()
-        try:
-            detect_gpu_and_write_json()
-        except OSError:
-            pass
-        stage_launcher_token()
-    finally:
-        ldconfig_thread.join(timeout=ldconfig_join_timeout)
-        if ldconfig_thread.is_alive():
-            sys.stderr.write(
-                f"[hi0-boot] ldconfig thread still running after "
-                f"{ldconfig_join_timeout:g}s; continuing boot\n"
-            )
-            sys.stderr.flush()
+        detect_gpu_and_write_json()
+    except OSError:
+        pass
+    stage_launcher_token()
 
 
 if __name__ == "__main__":
