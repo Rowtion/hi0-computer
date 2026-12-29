@@ -143,6 +143,8 @@ export interface ManagedStreamingTurnState {
   sessionId: string;
   text: string;
   thought: string;
+  /** Incrementally tracked latest bold `**Heading**` (or opening snippet) to avoid 60Hz O(N^2) regex scans. */
+  latestThoughtHeading?: string;
   tools: ManagedToolTrace[];
   startedAt: number;
   lastError?: string | null;

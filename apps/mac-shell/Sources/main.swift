@@ -474,30 +474,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     let showWindowOnLaunch: Bool = AppDelegate.resolveShowWindowOnLaunch()
-    /// Prevents macOS App Nap and idle system sleep from suspending running Agent tasks while the screen is locked.
+    /// Dynamically prevents macOS App Nap / idle system sleep ONLY while the window is
+    /// actively visible or while Hub explicitly reports active background agent work.
     private var backgroundWorkActivity: NSObjectProtocol?
+    private var hubPowerAssertionActive: Bool = false
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        logShell("applicationDidFinishLaunching")
-        backgroundWorkActivity = ProcessInfo.processInfo.beginActivity(
-            options: [.idleSystemSleepDisabled, .suddenTerminationDisabled],
-            reason: "Keep Hi0 Computer background agent and isolated Linux desktop active while screen is locked"
-        )
-        activateObserver = DistributedNotificationCenter.default().addObserver(
-            forName: SingleInstanceLock.activateNotificationName,
-            object: singleInstanceLock.lockPath,
-            queue: .main
-        ) { [weak self] _ in
-            guard let self, !self.isTerminating else { return }
-            self.logShell("received activation request from secondary launch")
-            self.showMainWindow()
+    private func syncPowerAssertion() {
+        let shouldHold = !isTerminating && ((!userHidWindow && window?.isVisible == true) || hubPowerAssertionActive)
+        if shouldHold {
+            if backgroundWorkActivity == nil {
+                backgroundWorkActivity = ProcessInfo.processInfo.beginActivity(
+                    options: [.idleSystemSleepDisabled, .suddenTerminationDisabled],
+                    reason: "Keep Hi0 Computer active while desktop window or background agent task is running"
+                )
+            }
+        } else if let activity = backgroundWorkActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            backgroundWorkActivity = nil
         }
-        setupMenu()
-        setupStatusItem()
-        // Overlap local Hub startup with WKWebView and window construction; any early error
-        // or show request is deferred until window and webView finish initializing below.
-        ensureHubAndLoad()
+    }
 
+    private static let scriptMessageHandlerNames: [String] = [
+        "hi0Log",
+        "hi0PickFolder",
+        "hi0WindowDrag",
+        "hi0SetLocale",
+        "hi0SetTheme",
+        "hi0QuitForUpdate",
+        "hi0Retry",
+        "hi0RequestAttention",
+        "hi0OpenLogsFolder",
+    ]
+
+    private func makeWebViewConfiguration() -> WKWebViewConfiguration {
         let config = WKWebViewConfiguration()
         config.mediaTypesRequiringUserActionForPlayback = []
         #if DEBUG
@@ -611,15 +620,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         })();
         """
         let userContent = WKUserContentController()
-        userContent.add(self, name: "hi0Log")
-        userContent.add(self, name: "hi0PickFolder")
-        userContent.add(self, name: "hi0WindowDrag")
-        userContent.add(self, name: "hi0SetLocale")
-        userContent.add(self, name: "hi0SetTheme")
-        userContent.add(self, name: "hi0QuitForUpdate")
-        userContent.add(self, name: "hi0Retry")
-        userContent.add(self, name: "hi0RequestAttention")
-        userContent.add(self, name: "hi0OpenLogsFolder")
+        for name in AppDelegate.scriptMessageHandlerNames {
+            userContent.add(self, name: name)
+        }
         userContent.addUserScript(
             WKUserScript(source: bridgeScript, injectionTime: .atDocumentStart, forMainFrameOnly: true)
         )
@@ -627,25 +630,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             WKUserScript(source: nativeBridgeScript, injectionTime: .atDocumentStart, forMainFrameOnly: true)
         )
         config.userContentController = userContent
+        return config
+    }
+
+    private func ensureWebViewCreated() {
+        guard webView == nil, let containerView else { return }
+        let frame = containerView.bounds.width > 0 && containerView.bounds.height > 0
+            ? containerView.bounds
+            : NSRect(x: 0, y: 0, width: 1360, height: 880)
+        let fresh = FullBleedWebView(frame: frame, configuration: makeWebViewConfiguration())
+        fresh.navigationDelegate = self
+        fresh.uiDelegate = self
+        fresh.allowsBackForwardNavigationGestures = false
+        fresh.autoresizingMask = [.width, .height]
+        fresh.wantsLayer = true
+        fresh.underPageBackgroundColor = resolvedCanvasColor()
+        fresh.isHidden = webViewRevealGuard.isWebViewHidden
+        webView = fresh
+        containerView.hostedWebView = fresh
+        containerView.addSubview(fresh)
+        syncShellBackgroundLayers()
+    }
+
+    private func teardownHiddenWebView() {
+        guard let existing = webView else { return }
+        // Remove all WKScriptMessageHandlers first to break WKUserContentController -> self retain cycle
+        // so macOS actually terminates the 200-400 MB WebKit XPC renderer process while hidden.
+        let ucc = existing.configuration.userContentController
+        for name in AppDelegate.scriptMessageHandlerNames {
+            ucc.removeScriptMessageHandler(forName: name)
+        }
+        existing.stopLoading()
+        existing.navigationDelegate = nil
+        existing.uiDelegate = nil
+        existing.removeFromSuperview()
+        containerView?.hostedWebView = nil
+        webView = nil
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        logShell("applicationDidFinishLaunching")
+        syncPowerAssertion()
+        activateObserver = DistributedNotificationCenter.default().addObserver(
+            forName: SingleInstanceLock.activateNotificationName,
+            object: singleInstanceLock.lockPath,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, !self.isTerminating else { return }
+            self.logShell("received activation request from secondary launch")
+            self.showMainWindow()
+        }
+        setupMenu()
+        setupStatusItem()
+        // Overlap local Hub startup with WKWebView and window construction; any early error
+        // or show request is deferred until window and webView finish initializing below.
+        ensureHubAndLoad()
 
         let initialRect = NSRect(x: 0, y: 0, width: 1360, height: 880)
-        webView = FullBleedWebView(frame: initialRect, configuration: config)
-        webView.navigationDelegate = self
-        webView.uiDelegate = self
-        webView.allowsBackForwardNavigationGestures = false
-        webView.autoresizingMask = [.width, .height]
-        webView.wantsLayer = true
-        webView.underPageBackgroundColor = AppDelegate.dynamicShellBgColor
-        webView.isHidden = webViewRevealGuard.isWebViewHidden
-
         containerView = FullBleedContainerView(frame: initialRect)
         containerView.wantsLayer = true
         containerView.autoresizingMask = [.width, .height]
-        containerView.hostedWebView = webView
         containerView.onEffectiveAppearanceChanged = { [weak self] in
             self?.syncShellBackgroundLayers()
         }
-        containerView.addSubview(webView)
+        ensureWebViewCreated()
 
         window = FullBleedWindow(
             contentRect: initialRect,
@@ -1772,6 +1820,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func menuWillOpen(_ menu: NSMenu) {
         refreshStatusMenuTitles()
+        syncPowerAssertion()
     }
 
     private func cancelPendingHideUnload() {
@@ -1799,7 +1848,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func showMainWindow() {
-        guard window != nil, webView != nil else {
+        guard window != nil else {
+            pendingShowMainWindow = true
+            return
+        }
+        ensureWebViewCreated()
+        guard webView != nil else {
             pendingShowMainWindow = true
             return
         }
@@ -1828,6 +1882,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
         }
         refreshStatusMenuTitles()
+        syncPowerAssertion()
     }
 
     private func handleShellWakeWindow(
@@ -1836,7 +1891,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         sessionKey: String?,
         reason: String?
     ) {
-        guard !isTerminating, window != nil, webView != nil else { return }
+        guard !isTerminating, window != nil else { return }
+        ensureWebViewCreated()
+        guard webView != nil else { return }
         if let key = sessionKey, !key.isEmpty {
             lastWakeSessionKey = key
         }
@@ -1875,6 +1932,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         window.orderFrontRegardless()
         refreshStatusMenuTitles()
+        syncPowerAssertion()
     }
 
     private func cleanupHubStdoutBridge(expectedGeneration: UInt64? = nil) {
@@ -2010,17 +2068,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             if trimmed.hasPrefix(hi0ShellCommandPrefix) {
                 let jsonText = String(trimmed.dropFirst(hi0ShellCommandPrefix.count))
                 if let jsonData = jsonText.data(using: .utf8),
-                   let cmd = try? JSONDecoder().decode(ShellWakeCommand.self, from: jsonData),
-                   cmd.action == "show_window" {
-                    DispatchQueue.main.async { [weak self] in
-                        self?.handleShellWakeWindow(
-                            focus: cmd.focus ?? false,
-                            force: cmd.force ?? false,
-                            sessionKey: cmd.sessionKey,
-                            reason: cmd.reason
-                        )
+                   let cmd = try? JSONDecoder().decode(ShellWakeCommand.self, from: jsonData) {
+                    if cmd.action == "show_window" {
+                        DispatchQueue.main.async { [weak self] in
+                            self?.handleShellWakeWindow(
+                                focus: cmd.focus ?? false,
+                                force: cmd.force ?? false,
+                                sessionKey: cmd.sessionKey,
+                                reason: cmd.reason
+                            )
+                        }
+                        return
                     }
-                    return
+                    if cmd.action == "power_assertion" {
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self else { return }
+                            self.hubPowerAssertionActive = cmd.active ?? false
+                            self.syncPowerAssertion()
+                        }
+                        return
+                    }
                 }
             }
             if trimmed.hasPrefix(hi0HubListeningPrefix) {
@@ -2145,11 +2212,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.webViewLoadedHub = false
                 self.webViewLoadInFlight = false
                 self.hideUnloadWorkItem = nil
-                self.webView.loadHTMLString(
-                    "<!doctype html><meta name=\"color-scheme\" content=\"light dark\"><style>html,body{margin:0;height:100%;background:#F9F9FA}@media(prefers-color-scheme:dark){html,body{background:#05070A}}</style>",
-                    baseURL: nil
-                )
-                self.logShell("unloaded hidden WebView after 60s grace window")
+                self.teardownHiddenWebView()
+                self.logShell("deallocated hidden WKWebView after 60s grace window to reclaim WebKit XPC RAM")
             }
             hideUnloadWorkItem = work
             DispatchQueue.main.asyncAfter(deadline: .now() + hideUnloadGraceSeconds, execute: work)
@@ -2158,6 +2222,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             NSApp.setActivationPolicy(.accessory)
         }
         refreshStatusMenuTitles()
+        syncPowerAssertion()
     }
 
     @objc private func confirmQuitApplication() {
@@ -2426,7 +2491,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         cancelPendingWebViewRetry(resetAttempts: true)
         webViewLoadInFlight = false
         webViewLoadedHub = false
-        guard window != nil, webView != nil else {
+        guard window != nil else {
+            pendingStartupError = (title: title, detail: detail)
+            return
+        }
+        ensureWebViewCreated()
+        guard webView != nil else {
             pendingStartupError = (title: title, detail: detail)
             return
         }
@@ -3235,8 +3305,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let logDir = resolveHi0LogDir()
         try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
         let logFile = logDir.appendingPathComponent("hi0-hub.log")
-        FileManager.default.createFile(atPath: logFile.path, contents: nil)
-        let logHandle = try? FileHandle(forWritingTo: logFile)
+        // Rotate hi0-hub.log when > 5 MiB and open with atomic O_APPEND so concurrent stdout/stderr
+        // writers never interleave/truncate each other and disk usage stays strictly bounded.
+        let maxHubLogBytes: UInt64 = 5 * 1024 * 1024
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: logFile.path),
+           let size = attrs[.size] as? UInt64,
+           size > maxHubLogBytes {
+            let rotated = logDir.appendingPathComponent("hi0-hub.log.1")
+            try? FileManager.default.removeItem(at: rotated)
+            try? FileManager.default.moveItem(at: logFile, to: rotated)
+        }
+        let logFd = Darwin.open(logFile.path, O_CREAT | O_WRONLY | O_APPEND, 0o600)
+        let logHandle: FileHandle? = logFd >= 0 ? FileHandle(fileDescriptor: logFd, closeOnDealloc: true) : nil
         hubStdoutQueue.sync {
             self.hubLogHandle = logHandle
             self.hubStdoutLineBuffer.removeAll(keepingCapacity: false)
@@ -3383,7 +3463,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(
             deadline: .now() + HubLivenessTracker.probeIntervalSeconds,
-            repeating: HubLivenessTracker.probeIntervalSeconds
+            repeating: HubLivenessTracker.probeIntervalSeconds,
+            leeway: .seconds(3)
         )
         timer.setEventHandler { [weak self, weak process] in
             guard let self, let process else { return }

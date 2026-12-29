@@ -467,6 +467,7 @@ export class ManagedSessionStore {
   private readonly stmtInsertEvent: StatementSync;
   private readonly stmtListRecentMessages: StatementSync;
   private rawSecretsCache: string[] | null = null;
+  private rawSecretsVolatileCache: { secrets: string[]; expiresAt: number } | null = null;
   private txCounter = 0;
   private fts5Enabled = false;
   private closed = false;
@@ -1218,6 +1219,14 @@ export class ManagedSessionStore {
     if (this.rawSecretsCache !== null) {
       return this.rawSecretsCache;
     }
+    const secretStoreNotReady = Boolean(this.secretStore && this.secretStore.isReady?.() === false);
+    if (
+      secretStoreNotReady &&
+      this.rawSecretsVolatileCache &&
+      Date.now() < this.rawSecretsVolatileCache.expiresAt
+    ) {
+      return this.rawSecretsVolatileCache.secrets;
+    }
     const uniqueSecrets = new Set<string>();
     const rows = this.listRawCredentialRows();
     for (const row of rows) {
@@ -1270,6 +1279,12 @@ export class ManagedSessionStore {
     const secrets = [...uniqueSecrets].sort((a, b) => b.length - a.length);
     if (!this.secretStore || this.secretStore.isReady?.() !== false) {
       this.rawSecretsCache = secrets;
+      this.rawSecretsVolatileCache = null;
+    } else {
+      this.rawSecretsVolatileCache = {
+        secrets,
+        expiresAt: Date.now() + 2_000,
+      };
     }
     return secrets;
   }
@@ -3497,12 +3512,50 @@ export class ManagedSessionStore {
    */
   appendEvent(eventInput: ManagedSessionEventInput): ManagedSessionEvent {
     this.flushPendingDeltas(eventInput.sessionId);
-    if (eventInput.type === 'turn.completed' || eventInput.type === 'turn.failed') {
+    const isTurnTerminal =
+      eventInput.type === 'turn.completed' || eventInput.type === 'turn.failed';
+    if (isTurnTerminal) {
       this.lastDeltaFlushAtBySession.delete(eventInput.sessionId);
     }
     const fullEvent = this.persistEventRow(eventInput);
+    if (isTurnTerminal) {
+      this.pruneSupersededDeltaEvents(eventInput.sessionId);
+    }
     this.emitPersistedEvent(fullEvent);
     return fullEvent;
+  }
+
+  /**
+   * Keeps bounded recent delta rows per session (`<= 200`) after turn completion so SSE reconnects
+   * still replay recent turns cleanly while preventing unbounded SQLite growth across long sessions.
+   */
+  private pruneSupersededDeltaEvents(sessionId: string): void {
+    try {
+      const row = this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt
+           FROM managed_events
+           WHERE session_id = ? AND type IN ('text.delta', 'thought.delta', 'sidecar.delta')`,
+        )
+        .get(sessionId) as { cnt?: number } | undefined;
+      if ((row?.cnt ?? 0) <= 200) return;
+      this.db
+        .prepare(
+          `DELETE FROM managed_events
+           WHERE session_id = ?
+             AND type IN ('text.delta', 'thought.delta', 'sidecar.delta')
+             AND seq NOT IN (
+               SELECT seq FROM managed_events
+               WHERE session_id = ?
+                 AND type IN ('text.delta', 'thought.delta', 'sidecar.delta')
+               ORDER BY seq DESC
+               LIMIT 200
+             )`,
+        )
+        .run(sessionId, sessionId);
+    } catch {
+      // Best-effort housekeeping; never fail turn completion
+    }
   }
 
   /**
