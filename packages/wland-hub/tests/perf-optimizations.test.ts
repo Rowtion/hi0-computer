@@ -12,7 +12,9 @@ import { WebSocketServer } from 'ws';
 import {
   type ActivityStreamEvent,
   diffWorkspaceTree,
+  normalizeWorkspaceOutputPath,
   snapshotWorkspaceTree,
+  statWorkspaceTargetPath,
 } from '../src/activity.js';
 import { CodeModeDispatcher } from '../src/code-mode-bridge.js';
 import { DeclaredOutputsStore } from '../src/declared-outputs.js';
@@ -1473,30 +1475,14 @@ test('runMcpTool returns before delayed workspace snapshots resolve and skips li
       snapshotWorkspaceTree: delayedSnapshot,
     });
 
-    // 1. Headless call (hasSubscribers === false): must return immediately while pre-snapshot is still pending
+    // 1. Headless known-path call (hasSubscribers === false): 0 full snapshots, records diff & outputOwners via targeted stat, skips listOutputsWithOwners
     const res1 = await runMcpTool(
       'workspace_files',
       { action: 'write', path: '/workspace/out/async-result.txt', content: 'hello-async!' },
       { userId: 'admin', trustedInternalAdmin: true },
     );
     assert.equal(res1.ok, true);
-    assert.equal(deferredSnaps.length, 1, 'Pre-execution snapshot should be in-flight without blocking return');
-    assert.equal(
-      activityEvents.some((e) => e.type === 'activity.done'),
-      false,
-      'activity.done should not fire before deferred snapshots settle',
-    );
-
-    // Resolve pre-execution snapshot (empty before), then wait for post-execution snapshot to be queued
-    deferredSnaps[0]!.resolve(new Map());
-    const snap2Deadline = Date.now() + 2_000;
-    while (Date.now() < snap2Deadline && deferredSnaps.length < 2) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-    assert.equal(deferredSnaps.length, 2, 'Expected post-execution snapshot to start after pre-snapshot resolved');
-    deferredSnaps[1]!.resolve(
-      new Map([['/workspace/out/async-result.txt', { mtimeMs: Date.now(), size: 12 }]]),
-    );
+    assert.equal(deferredSnaps.length, 0, 'Known-path workspace_files write must issue 0 snapshotWorkspaceTree calls');
 
     const done1Deadline = Date.now() + 2_000;
     while (
@@ -1519,28 +1505,49 @@ test('runMcpTool returns before delayed workspace snapshots resolve and skips li
     assert.deepEqual(doneEv1?.entry.workspaceDiff, ['/workspace/out/async-result.txt']);
     assert.equal(doneEv1?.recentOutputs, undefined);
 
-    // 2. With connected /ws/activity subscriber: listOutputsWithOwners runs and recentOutputs is delivered
+    // 2. Headless opaque call (hasSubscribers === false): 0 snapshotWorkspaceTree calls
+    const resHeadlessShell = await runMcpTool(
+      'shell_exec',
+      { command: 'echo headless' },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(resHeadlessShell.ok, true);
+    assert.equal(deferredSnaps.length, 0, 'Headless shell_exec must issue 0 snapshotWorkspaceTree calls');
+    assert.equal(
+      activityEvents.filter((e) => e.type === 'activity.done').length,
+      2,
+      'Headless shell_exec should emit activity.done immediately',
+    );
+
+    // 3. With connected /ws/activity subscriber: opaque shell_exec returns before delayed snapshots resolve,
+    //    then listOutputsWithOwners runs and recentOutputs is delivered
     hasSubscribers = true;
     const res2 = await runMcpTool(
-      'workspace_files',
-      { action: 'write', path: '/workspace/out/async-result-2.txt', content: 'hello-ui' },
+      'shell_exec',
+      { command: 'echo ui > /workspace/out/async-result-2.txt' },
       { userId: 'admin', trustedInternalAdmin: true },
     );
     assert.equal(res2.ok, true);
-    assert.equal(deferredSnaps.length, 3);
-    deferredSnaps[2]!.resolve(new Map());
-    const snap4Deadline = Date.now() + 2_000;
-    while (Date.now() < snap4Deadline && deferredSnaps.length < 4) {
+    assert.equal(deferredSnaps.length, 1, 'Pre-execution snapshot should be in-flight without blocking return');
+    assert.equal(
+      activityEvents.filter((e) => e.type === 'activity.done').length,
+      2,
+      'activity.done for subscriber-connected shell_exec should wait for deferred snapshots',
+    );
+    deferredSnaps[0]!.resolve(new Map());
+    const snap2Deadline = Date.now() + 2_000;
+    while (Date.now() < snap2Deadline && deferredSnaps.length < 2) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
-    deferredSnaps[3]!.resolve(
+    assert.equal(deferredSnaps.length, 2, 'Expected post-execution snapshot to start after pre-snapshot resolved');
+    deferredSnaps[1]!.resolve(
       new Map([['/workspace/out/async-result-2.txt', { mtimeMs: Date.now(), size: 8 }]]),
     );
 
     const done2Deadline = Date.now() + 2_000;
     while (
       Date.now() < done2Deadline &&
-      activityEvents.filter((e) => e.type === 'activity.done').length < 2
+      activityEvents.filter((e) => e.type === 'activity.done').length < 3
     ) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
@@ -1549,47 +1556,48 @@ test('runMcpTool returns before delayed workspace snapshots resolve and skips li
     const doneEvents = activityEvents.filter(
       (e): e is Extract<ActivityStreamEvent, { type: 'activity.done' }> => e.type === 'activity.done',
     );
-    assert.deepEqual(doneEvents[1]?.entry.workspaceDiff, ['/workspace/out/async-result-2.txt']);
-    assert.equal(doneEvents[1]?.recentOutputs?.length, 1);
+    assert.deepEqual(doneEvents[2]?.entry.workspaceDiff, ['/workspace/out/async-result-2.txt']);
+    assert.equal(doneEvents[2]?.recentOutputs?.length, 1);
 
-    // 3. Snapshot rejection in background continuation must not drop action.result or activity.done
+    // 4. Snapshot rejection in background continuation must not drop action.result or activity.done
     const res3 = await runMcpTool(
-      'workspace_files',
-      { action: 'write', path: '/workspace/out/async-result-3.txt', content: 'err-case' },
+      'shell_exec',
+      { command: 'echo err-case' },
       { userId: 'admin', trustedInternalAdmin: true },
     );
     assert.equal(res3.ok, true);
-    assert.equal(deferredSnaps.length, 5);
-    deferredSnaps[4]!.reject(new Error('transient fs failure'));
-    const snap6Deadline = Date.now() + 2_000;
-    while (Date.now() < snap6Deadline && deferredSnaps.length < 6) {
+    assert.equal(deferredSnaps.length, 3);
+    deferredSnaps[2]!.reject(new Error('transient fs failure'));
+    const snap4Deadline = Date.now() + 2_000;
+    while (Date.now() < snap4Deadline && deferredSnaps.length < 4) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
-    deferredSnaps[5]!.reject(new Error('transient post-scan failure'));
+    deferredSnaps[3]!.reject(new Error('transient post-scan failure'));
 
     const done3Deadline = Date.now() + 2_000;
     while (
       Date.now() < done3Deadline &&
-      activityEvents.filter((e) => e.type === 'activity.done').length < 3
+      activityEvents.filter((e) => e.type === 'activity.done').length < 4
     ) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
 
     assert.equal(
       controlEvents.filter((e) => e.type === 'action.result').length,
-      3,
+      4,
       'action.result must still be emitted when snapshots reject',
     );
     assert.equal(
       activityEvents.filter((e) => e.type === 'activity.done').length,
-      3,
+      4,
       'activity.done must still be emitted when snapshots reject',
     );
     // Activity log ordering remains newest-first across back-to-back calls
-    assert.equal(activityLog.length, 3);
-    assert.equal(activityLog[0]?.actionId, 'act_3');
-    assert.equal(activityLog[1]?.actionId, 'act_2');
-    assert.equal(activityLog[2]?.actionId, 'act_1');
+    assert.equal(activityLog.length, 4);
+    assert.equal(activityLog[0]?.actionId, 'act_4');
+    assert.equal(activityLog[1]?.actionId, 'act_3');
+    assert.equal(activityLog[2]?.actionId, 'act_2');
+    assert.equal(activityLog[3]?.actionId, 'act_1');
   } finally {
     rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
@@ -2985,4 +2993,672 @@ test('READ_PAGE_SUMMARY_EXPR falls back to document.body.innerText when walk is 
   deepBody.innerText = '';
   const deepSummary = evalReadPageSummary(deepBody);
   assert.equal(deepSummary.textPreview, 'Deep leaf payload');
+});
+
+test('known-path MCP tools use targeted single-stat checks with 0 snapshotWorkspaceTree calls and survive stat rejection', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-targeted-mcp-'));
+  mkdirSync(join(tmp, 'out'), { recursive: true });
+  mkdirSync(join(tmp, 'downloads'), { recursive: true });
+
+  try {
+    // Path normalization unit assertions
+    assert.equal(normalizeWorkspaceOutputPath('out/report.md'), '/workspace/out/report.md');
+    assert.equal(normalizeWorkspaceOutputPath('./downloads/data.csv'), '/workspace/downloads/data.csv');
+    assert.equal(normalizeWorkspaceOutputPath('/workspace/out/sub/file.txt'), '/workspace/out/sub/file.txt');
+    assert.equal(normalizeWorkspaceOutputPath('shot.png', { defaultOutPrefix: true }), '/workspace/out/shot.png');
+    assert.equal(normalizeWorkspaceOutputPath('/workspace/downloads/pic.png', { defaultOutPrefix: true }), '/workspace/downloads/pic.png');
+    assert.equal(normalizeWorkspaceOutputPath('/workspace/notes.txt'), null);
+    assert.equal(normalizeWorkspaceOutputPath('/etc/passwd'), null);
+    assert.equal(normalizeWorkspaceOutputPath('out/../secret.txt'), null);
+
+    let snapshotCalls = 0;
+    let statCalls = 0;
+    let failNextStat = false;
+    const activityLog: ActivityEntry[] = [];
+    const outputOwners = new Map<string, { userId: string; displayName: string; color: string }>();
+    const controlEvents: HubServerEvent[] = [];
+    const activityEvents: ActivityStreamEvent[] = [];
+
+    const fakeMcpRuntime = {
+      executeTool: async (tool: string, input: Record<string, unknown>) => {
+        if (tool === 'workspace_files') {
+          const action = String(input.action ?? '');
+          if (action === 'write' || action === 'edit') {
+            const rel = String(input.path ?? '').replace(/^\/?workspace\//, '');
+            const abs = join(tmp, rel);
+            mkdirSync(join(abs, '..'), { recursive: true });
+            writeFileSync(abs, String(input.content ?? 'edited'));
+            return {
+              ok: true,
+              data: { path: `/workspace/${rel}` },
+              epoch: 0,
+              controlState: 'AGENT_CONTROL' as const,
+              disposition: { delivery: 'confirmed' as const, retry: 'safe' as const },
+            };
+          }
+          if (action === 'mkdir') {
+            const rel = String(input.path ?? '').replace(/^\/?workspace\//, '');
+            mkdirSync(join(tmp, rel), { recursive: true });
+            return {
+              ok: true,
+              data: { path: `/workspace/${rel}`, created: true },
+              epoch: 0,
+              controlState: 'AGENT_CONTROL' as const,
+              disposition: { delivery: 'confirmed' as const, retry: 'safe' as const },
+            };
+          }
+          if (action === 'copy') {
+            const destRel = String(input.destPath ?? '').replace(/^\/?workspace\//, '');
+            const abs = join(tmp, destRel);
+            mkdirSync(join(abs, '..'), { recursive: true });
+            writeFileSync(abs, 'copied');
+            return {
+              ok: true,
+              data: { path: String(input.path ?? ''), destPath: `/workspace/${destRel}`, copied: true },
+              epoch: 0,
+              controlState: 'AGENT_CONTROL' as const,
+              disposition: { delivery: 'confirmed' as const, retry: 'safe' as const },
+            };
+          }
+        }
+        if (tool === 'ui_screenshot' && typeof input.saveAs === 'string') {
+          const saved = normalizeWorkspaceOutputPath(input.saveAs, { defaultOutPrefix: true })!;
+          const abs = join(tmp, saved.slice('/workspace/'.length));
+          mkdirSync(join(abs, '..'), { recursive: true });
+          writeFileSync(abs, 'png-bytes');
+          return {
+            ok: true,
+            data: { savedPath: saved },
+            epoch: 0,
+            controlState: 'AGENT_CONTROL' as const,
+            disposition: { delivery: 'confirmed' as const, retry: 'safe' as const },
+          };
+        }
+        return {
+          ok: true,
+          data: { ok: true },
+          epoch: 0,
+          controlState: 'AGENT_CONTROL' as const,
+          disposition: { delivery: 'confirmed' as const, retry: 'safe' as const },
+        };
+      },
+    };
+
+    const { runMcpTool } = createMcpActionRunner({
+      autoYieldOnAgentTask: false,
+      workspaceDir: tmp,
+      arbiter: new InputArbiter({ initialState: 'AGENT_CONTROL' }),
+      osUsers: new OsUserManager(),
+      shellRuns: new ShellRunRegistry(),
+      declaredOutputs: new DeclaredOutputsStore({ getSpaceDir: () => tmp }),
+      outputOwners,
+      activityLog,
+      activeCodeModeAborts: new Set(),
+      getMcpRuntime: () => fakeMcpRuntime as unknown as ReturnType<typeof createMcpRuntime>,
+      getShadow: () => undefined,
+      getSessionTracker: () => null,
+      getCurrentSpaceState: () => ({
+        initialized: true,
+        spaceDir: tmp,
+        defaultSpaceDir: tmp,
+        linkedFolders: [],
+      }),
+      getEffectiveSpaceRoots: () => [],
+      getNetworkEgressPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+      getOrCreateCodeModeDispatcher: () => null,
+      recordMcpClient: () => 'test-client',
+      listOutputsWithOwners: async () => [],
+      findLinkedFolderForHostPath: () => ({ approved: false }),
+      requestHostFolderLinkFromMcp: async () => ({ approved: false, reason: 'denied' }),
+      isFolderApprovalTakeoverActive: () => false,
+      setFolderApprovalTakeoverActive: () => {},
+      hasPendingFolderLinkRequests: () => false,
+      cancelAllPendingFolderLinkRequests: () => {},
+      getLastHumanClientId: () => 'human',
+      setLastHumanClientId: () => {},
+      clearExternalAgentIdleTimer: () => {},
+      incrementActiveExternalAgentTools: () => {},
+      decrementActiveExternalAgentTools: () => 0,
+      scheduleExternalAgentIdleYield: () => {},
+      nextSeq: () => controlEvents.length + 1,
+      makeStateEvent: () => ({
+        type: 'session.state',
+        seq: 1,
+        state: 'AGENT_CONTROL',
+        epoch: 0,
+        controllerClientId: null,
+        locked: false,
+      }),
+      broadcastControlEvent: (ev) => controlEvents.push(ev),
+      broadcastActivityEvent: (ev) => activityEvents.push(ev),
+      hasActivitySubscribers: () => true,
+      snapshotWorkspaceTree: async (dir) => {
+        snapshotCalls += 1;
+        return snapshotWorkspaceTree(dir);
+      },
+      statWorkspaceTargetPath: async (dir, target) => {
+        statCalls += 1;
+        if (failNextStat) {
+          failNextStat = false;
+          throw new Error('simulated EIO on stat');
+        }
+        return statWorkspaceTargetPath(dir, target);
+      },
+    });
+
+    const waitForDoneCount = async (expected: number) => {
+      const deadline = Date.now() + 2_000;
+      while (
+        Date.now() < deadline &&
+        activityEvents.filter((e) => e.type === 'activity.done').length < expected
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    };
+
+    // 1. workspace_files write
+    await runMcpTool(
+      'workspace_files',
+      { action: 'write', path: 'out/written.txt', content: 'v1' },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    // 2. workspace_files edit
+    await runMcpTool(
+      'workspace_files',
+      { action: 'edit', path: '/workspace/out/written.txt', content: 'v2' },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    // 3. workspace_files mkdir
+    await runMcpTool(
+      'workspace_files',
+      { action: 'mkdir', path: 'out/sub-folder' },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    // 4. workspace_files copy
+    await runMcpTool(
+      'workspace_files',
+      { action: 'copy', path: 'out/written.txt', destPath: 'downloads/copied.txt' },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    // 5. ui_screenshot with saveAs
+    await runMcpTool(
+      'ui_screenshot',
+      { saveAs: 'capture.png' },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    await waitForDoneCount(5);
+
+    // 6. Targeted stat rejection must not drop action.result or activity.done
+    failNextStat = true;
+    await runMcpTool(
+      'workspace_files',
+      { action: 'write', path: 'out/stat-reject.txt', content: 'x' },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+
+    await waitForDoneCount(6);
+
+    assert.equal(snapshotCalls, 0, 'Known-path tools must issue 0 snapshotWorkspaceTree calls');
+    assert.equal(statCalls, 6, 'Each known-path tool call must issue at most 1 targeted stat call');
+
+    const doneEvents = activityEvents.filter(
+      (e): e is Extract<ActivityStreamEvent, { type: 'activity.done' }> => e.type === 'activity.done',
+    );
+    assert.equal(doneEvents.length, 6);
+    assert.equal(controlEvents.filter((e) => e.type === 'action.result').length, 6);
+
+    assert.deepEqual(doneEvents[0]?.entry.workspaceDiff, ['/workspace/out/written.txt']);
+    assert.deepEqual(doneEvents[1]?.entry.workspaceDiff, ['/workspace/out/written.txt']);
+    assert.deepEqual(doneEvents[2]?.entry.workspaceDiff, ['/workspace/out/sub-folder']);
+    assert.deepEqual(doneEvents[3]?.entry.workspaceDiff, ['/workspace/downloads/copied.txt']);
+    assert.deepEqual(doneEvents[4]?.entry.workspaceDiff, ['/workspace/out/capture.png']);
+    assert.equal(doneEvents[4]?.entry.savedPath, '/workspace/out/capture.png');
+    assert.equal(doneEvents[5]?.entry.workspaceDiff, undefined);
+
+    assert.ok(outputOwners.has('/workspace/out/written.txt'));
+    assert.ok(outputOwners.has('/workspace/out/sub-folder'));
+    assert.ok(outputOwners.has('/workspace/downloads/copied.txt'));
+    assert.ok(outputOwners.has('/workspace/out/capture.png'));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('non-mutating MCP calls emit immediately while an earlier mutating snapshot is pending, while mutating jobs stay FIFO', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-decouple-emit-'));
+  mkdirSync(join(tmp, 'out'), { recursive: true });
+
+  try {
+    type SnapMap = Map<string, { mtimeMs: number; size: number }>;
+    const deferredSnaps: Array<{ resolve: (v: SnapMap) => void }> = [];
+    const controlEvents: HubServerEvent[] = [];
+    const activityEvents: ActivityStreamEvent[] = [];
+    const activityLog: ActivityEntry[] = [];
+    const outputOwners = new Map<string, { userId: string; displayName: string; color: string }>();
+
+    const fakeMcpRuntime = {
+      executeTool: async (tool: string, input: Record<string, unknown>) => {
+        if (tool === 'workspace_files' && input.action === 'write') {
+          const rel = String(input.path ?? '').replace(/^\/?workspace\//, '');
+          writeFileSync(join(tmp, rel), String(input.content ?? ''));
+        }
+        return {
+          ok: true,
+          data: { ok: true },
+          epoch: 0,
+          controlState: 'AGENT_CONTROL' as const,
+          disposition: { delivery: 'confirmed' as const, retry: 'safe' as const },
+        };
+      },
+    };
+
+    const { runMcpTool } = createMcpActionRunner({
+      autoYieldOnAgentTask: false,
+      workspaceDir: tmp,
+      arbiter: new InputArbiter({ initialState: 'AGENT_CONTROL' }),
+      osUsers: new OsUserManager(),
+      shellRuns: new ShellRunRegistry(),
+      declaredOutputs: new DeclaredOutputsStore({ getSpaceDir: () => tmp }),
+      outputOwners,
+      activityLog,
+      activeCodeModeAborts: new Set(),
+      getMcpRuntime: () => fakeMcpRuntime as unknown as ReturnType<typeof createMcpRuntime>,
+      getShadow: () => undefined,
+      getSessionTracker: () => null,
+      getCurrentSpaceState: () => ({
+        initialized: true,
+        spaceDir: tmp,
+        defaultSpaceDir: tmp,
+        linkedFolders: [],
+      }),
+      getEffectiveSpaceRoots: () => [],
+      getNetworkEgressPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+      getOrCreateCodeModeDispatcher: () => null,
+      recordMcpClient: () => 'test-client',
+      listOutputsWithOwners: async () => [],
+      findLinkedFolderForHostPath: () => ({ approved: false }),
+      requestHostFolderLinkFromMcp: async () => ({ approved: false, reason: 'denied' }),
+      isFolderApprovalTakeoverActive: () => false,
+      setFolderApprovalTakeoverActive: () => {},
+      hasPendingFolderLinkRequests: () => false,
+      cancelAllPendingFolderLinkRequests: () => {},
+      getLastHumanClientId: () => 'human',
+      setLastHumanClientId: () => {},
+      clearExternalAgentIdleTimer: () => {},
+      incrementActiveExternalAgentTools: () => {},
+      decrementActiveExternalAgentTools: () => 0,
+      scheduleExternalAgentIdleYield: () => {},
+      nextSeq: () => controlEvents.length + 1,
+      makeStateEvent: () => ({
+        type: 'session.state',
+        seq: 1,
+        state: 'AGENT_CONTROL',
+        epoch: 0,
+        controllerClientId: null,
+        locked: false,
+      }),
+      broadcastControlEvent: (ev) => controlEvents.push(ev),
+      broadcastActivityEvent: (ev) => activityEvents.push(ev),
+      hasActivitySubscribers: () => true,
+      snapshotWorkspaceTree: () =>
+        new Promise<SnapMap>((resolve) => {
+          deferredSnaps.push({ resolve });
+        }),
+    });
+
+    // 1. Slow opaque mutating call starts and leaves its snapshot pending on postActionEmitChain
+    await runMcpTool(
+      'shell_exec',
+      { command: 'echo slow' },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(deferredSnaps.length, 1);
+
+    // 2. Second mutating call (known-path write) must queue behind act_1 on postActionEmitChain (FIFO)
+    await runMcpTool(
+      'workspace_files',
+      { action: 'write', path: 'out/second.txt', content: 'fifo' },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+
+    // 3. Non-mutating call (workspace_files read) completes while act_1's snapshot is STILL pending
+    await runMcpTool(
+      'workspace_files',
+      { action: 'read', path: 'out/second.txt' },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+
+    // Non-mutating act_3 must have emitted action.result and activity.done IMMEDIATELY without waiting
+    const resultsBeforeResolve = controlEvents.filter(
+      (e): e is Extract<HubServerEvent, { type: 'action.result' }> => e.type === 'action.result',
+    );
+    const doneBeforeResolve = activityEvents.filter(
+      (e): e is Extract<ActivityStreamEvent, { type: 'activity.done' }> => e.type === 'activity.done',
+    );
+    assert.deepEqual(
+      resultsBeforeResolve.map((e) => e.actionId),
+      ['act_3'],
+      'Non-mutating action.result must emit immediately while earlier mutating snapshot is pending',
+    );
+    assert.deepEqual(
+      doneBeforeResolve.map((e) => e.entry.actionId),
+      ['act_3'],
+      'Non-mutating activity.done must emit immediately while earlier mutating snapshot is pending',
+    );
+
+    // Now resolve act_1's before + after snapshots -> act_1 must finish BEFORE act_2 (FIFO)
+    deferredSnaps[0]!.resolve(new Map());
+    const snap2Deadline = Date.now() + 2_000;
+    while (Date.now() < snap2Deadline && deferredSnaps.length < 2) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    deferredSnaps[1]!.resolve(new Map());
+
+    const doneDeadline = Date.now() + 2_000;
+    while (
+      Date.now() < doneDeadline &&
+      activityEvents.filter((e) => e.type === 'activity.done').length < 3
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+
+    const finalDoneIds = activityEvents
+      .filter((e): e is Extract<ActivityStreamEvent, { type: 'activity.done' }> => e.type === 'activity.done')
+      .map((e) => e.entry.actionId);
+    assert.deepEqual(
+      finalDoneIds,
+      ['act_3', 'act_1', 'act_2'],
+      'Non-mutating act_3 emits immediately while mutating act_1 and act_2 stay FIFO',
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('kernel write_file/edit_file use targeted stat with 0 workspace scans and kernel shell gates scans on subscribers', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-kernel-targeted-'));
+  mkdirSync(join(tmp, 'out'), { recursive: true });
+
+  let hasSubscribers = false;
+  let snapshotCalls = 0;
+  let statCalls = 0;
+  const outputOwners = new Map<string, { userId: string; displayName: string; color: string }>();
+  const controlEvents: HubServerEvent[] = [];
+  const activityEvents: ActivityStreamEvent[] = [];
+  let seq = 0;
+
+  const host = createManagedAgentHost({
+    baseDataDir: tmp,
+    workspaceDir: tmp,
+    arbiter: new InputArbiter({ initialState: 'AGENT_CONTROL' }),
+    osUsers: new OsUserManager(),
+    shellRuns: new ShellRunRegistry(),
+    declaredOutputs: new DeclaredOutputsStore({ getSpaceDir: () => tmp }),
+    outputOwners,
+    activityLog: [],
+    vm: {
+      status: async () => ({
+        runtime: 'apple-container',
+        vmName: 'hi0-test-vm',
+        image: 'hi0-runtime:v1',
+        guestArch: 'arm64',
+        vmRunning: true,
+        waylandReady: false,
+        firewallActive: true,
+        blockedCidrs: [],
+        workspaceDir: tmp,
+        apps: [],
+      }),
+      execShell: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        writeFileSync(join(tmp, 'out', 'shell-gated.txt'), 'from-shell');
+        return {
+          exitCode: 0,
+          stdout: 'ok',
+          stderr: '',
+          cwd: '/workspace',
+          user: 'guiuser' as const,
+        };
+      },
+    },
+    getSessionTracker: () => null,
+    getCurrentSpaceState: () => ({
+      initialized: true,
+      spaceDir: tmp,
+      defaultSpaceDir: tmp,
+      linkedFolders: [],
+    }),
+    getEffectiveSpaceRoots: () => [],
+    listOutputsWithOwners: async () => [],
+    recordMcpClient: () => 'hi0-builtin',
+    getLastHumanClientId: () => 'human',
+    setLastHumanClientId: () => {},
+    settleExternalAgentIdle: () => false,
+    runMcpTool: async () => ({
+      ok: true,
+      data: {},
+      epoch: 0,
+      controlState: 'AGENT_CONTROL',
+      disposition: { delivery: 'confirmed', retry: 'safe' },
+    }),
+    nextSeq: () => {
+      seq += 1;
+      return seq;
+    },
+    makeStateEvent: () => ({
+      type: 'session.state',
+      seq: 1,
+      state: 'AGENT_CONTROL',
+      epoch: 0,
+      controllerClientId: null,
+      locked: false,
+    }),
+    broadcastControlEvent: (ev) => controlEvents.push(ev),
+    broadcastActivityEvent: (ev) => activityEvents.push(ev),
+    hasActivitySubscribers: () => hasSubscribers,
+    snapshotWorkspaceTree: async (dir) => {
+      snapshotCalls += 1;
+      return snapshotWorkspaceTree(dir);
+    },
+    statWorkspaceTargetPath: async (dir, target) => {
+      statCalls += 1;
+      return statWorkspaceTargetPath(dir, target);
+    },
+  });
+
+  const waitDone = async (expected: number) => {
+    const deadline = Date.now() + 3_000;
+    while (
+      Date.now() < deadline &&
+      activityEvents.filter((e) => e.type === 'activity.done').length < expected
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+
+  try {
+    const writeTool = host.tools.find((t) => t.name === 'write_file')!;
+    const editTool = host.tools.find((t) => t.name === 'edit_file')!;
+    const shellTool = host.tools.find((t) => t.name === 'shell')!;
+    assert.ok(writeTool && editTool && shellTool);
+
+    // 1. Headless kernel write_file & edit_file: 0 snapshotWorkspaceTree calls, targeted stat + outputOwners recorded
+    await writeTool.execute(
+      { path: 'out/kernel-note.md', content: 'hello world' },
+      { sessionId: 'sess_k1', executionId: 'exec_k1', signal: new AbortController().signal },
+    );
+    await editTool.execute(
+      { path: 'out/kernel-note.md', old_string: 'hello', new_string: 'hi' },
+      { sessionId: 'sess_k1', executionId: 'exec_k2', signal: new AbortController().signal },
+    );
+    await waitDone(2);
+
+    assert.equal(snapshotCalls, 0, 'Kernel write_file/edit_file must issue 0 snapshotWorkspaceTree calls');
+    assert.equal(statCalls, 2, 'Kernel write_file/edit_file must issue 1 targeted stat each');
+    assert.ok(outputOwners.has('/workspace/out/kernel-note.md'), 'Expected outputOwners populated even when headless');
+
+    const doneAfterWrites = activityEvents.filter(
+      (e): e is Extract<ActivityStreamEvent, { type: 'activity.done' }> => e.type === 'activity.done',
+    );
+    assert.deepEqual(doneAfterWrites[0]?.entry.workspaceDiff, ['/workspace/out/kernel-note.md']);
+    assert.deepEqual(doneAfterWrites[1]?.entry.workspaceDiff, ['/workspace/out/kernel-note.md']);
+
+    // 2. Headless kernel shell: 0 snapshotWorkspaceTree calls
+    await shellTool.execute(
+      { command: 'echo headless' },
+      { sessionId: 'sess_k1', executionId: 'exec_k3', signal: new AbortController().signal },
+    );
+    await waitDone(3);
+    assert.equal(snapshotCalls, 0, 'Headless kernel shell must issue 0 snapshotWorkspaceTree calls');
+
+    // 3. Subscriber-connected kernel shell: runs dual snapshot and detects file
+    rmSync(join(tmp, 'out', 'shell-gated.txt'), { force: true });
+    hasSubscribers = true;
+    await shellTool.execute(
+      { command: 'echo subscribed' },
+      { sessionId: 'sess_k1', executionId: 'exec_k4', signal: new AbortController().signal },
+    );
+    await waitDone(4);
+    assert.equal(snapshotCalls, 2, 'Subscriber-connected kernel shell must run 2 snapshots');
+    const doneAfterSubShell = activityEvents.filter(
+      (e): e is Extract<ActivityStreamEvent, { type: 'activity.done' }> => e.type === 'activity.done',
+    );
+    assert.deepEqual(doneAfterSubShell[3]?.entry.workspaceDiff, ['/workspace/out/shell-gated.txt']);
+    assert.ok(outputOwners.has('/workspace/out/shell-gated.txt'));
+  } finally {
+    await host.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('benchmark: targeted path check beats dual 600-entry workspace snapshots in stat calls and event delivery latency', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-bench-600-'));
+  const outDir = join(tmp, 'out');
+  mkdirSync(outDir, { recursive: true });
+
+  try {
+    // Populate 600 entries in /workspace/out to exercise MAX_SCAN_ENTRIES
+    for (let i = 0; i < 600; i += 1) {
+      writeFileSync(join(outDir, `entry-${String(i).padStart(4, '0')}.txt`), `payload-${i}`);
+    }
+
+    // Baseline ("before"): dual snapshotWorkspaceTree scan (pre + post)
+    const beforeStart = performance.now();
+    const snapBefore = await snapshotWorkspaceTree(tmp);
+    writeFileSync(join(outDir, 'bench-target.txt'), 'new-file');
+    const snapAfter = await snapshotWorkspaceTree(tmp);
+    const baselineDiff = diffWorkspaceTree(snapBefore, snapAfter);
+    const baselineElapsedMs = performance.now() - beforeStart;
+    const baselineStatCalls = snapBefore.size + snapAfter.size;
+
+    // Optimized ("after"): known-path workspace_files write through createMcpActionRunner
+    let runnerSnapshotCalls = 0;
+    let runnerStatCalls = 0;
+    const activityEvents: ActivityStreamEvent[] = [];
+    const outputOwners = new Map<string, { userId: string; displayName: string; color: string }>();
+    const fakeMcpRuntime = {
+      executeTool: async (_tool: string, input: Record<string, unknown>) => {
+        const rel = String(input.path ?? '').replace(/^\/?workspace\//, '');
+        writeFileSync(join(tmp, rel), String(input.content ?? ''));
+        return {
+          ok: true,
+          data: { path: `/workspace/${rel}` },
+          epoch: 0,
+          controlState: 'AGENT_CONTROL' as const,
+          disposition: { delivery: 'confirmed' as const, retry: 'safe' as const },
+        };
+      },
+    };
+    const { runMcpTool } = createMcpActionRunner({
+      autoYieldOnAgentTask: false,
+      workspaceDir: tmp,
+      arbiter: new InputArbiter({ initialState: 'AGENT_CONTROL' }),
+      osUsers: new OsUserManager(),
+      shellRuns: new ShellRunRegistry(),
+      declaredOutputs: new DeclaredOutputsStore({ getSpaceDir: () => tmp }),
+      outputOwners,
+      activityLog: [],
+      activeCodeModeAborts: new Set(),
+      getMcpRuntime: () => fakeMcpRuntime as unknown as ReturnType<typeof createMcpRuntime>,
+      getShadow: () => undefined,
+      getSessionTracker: () => null,
+      getCurrentSpaceState: () => ({
+        initialized: true,
+        spaceDir: tmp,
+        defaultSpaceDir: tmp,
+        linkedFolders: [],
+      }),
+      getEffectiveSpaceRoots: () => [],
+      getNetworkEgressPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+      getOrCreateCodeModeDispatcher: () => null,
+      recordMcpClient: () => 'bench-client',
+      listOutputsWithOwners: async () => [],
+      findLinkedFolderForHostPath: () => ({ approved: false }),
+      requestHostFolderLinkFromMcp: async () => ({ approved: false, reason: 'denied' }),
+      isFolderApprovalTakeoverActive: () => false,
+      setFolderApprovalTakeoverActive: () => {},
+      hasPendingFolderLinkRequests: () => false,
+      cancelAllPendingFolderLinkRequests: () => {},
+      getLastHumanClientId: () => 'human',
+      setLastHumanClientId: () => {},
+      clearExternalAgentIdleTimer: () => {},
+      incrementActiveExternalAgentTools: () => {},
+      decrementActiveExternalAgentTools: () => 0,
+      scheduleExternalAgentIdleYield: () => {},
+      nextSeq: () => 1,
+      makeStateEvent: () => ({
+        type: 'session.state',
+        seq: 1,
+        state: 'AGENT_CONTROL',
+        epoch: 0,
+        controllerClientId: null,
+        locked: false,
+      }),
+      broadcastControlEvent: () => {},
+      broadcastActivityEvent: (ev) => activityEvents.push(ev),
+      hasActivitySubscribers: () => true,
+      snapshotWorkspaceTree: async (dir) => {
+        runnerSnapshotCalls += 1;
+        return snapshotWorkspaceTree(dir);
+      },
+      statWorkspaceTargetPath: async (dir, target) => {
+        runnerStatCalls += 1;
+        return statWorkspaceTargetPath(dir, target);
+      },
+    });
+
+    const afterStart = performance.now();
+    await runMcpTool(
+      'workspace_files',
+      { action: 'write', path: '/workspace/out/bench-target-2.txt', content: 'fast-path' },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    const doneDeadline = Date.now() + 2_000;
+    while (
+      Date.now() < doneDeadline &&
+      !activityEvents.some((e) => e.type === 'activity.done')
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    const optimizedElapsedMs = performance.now() - afterStart;
+
+    console.log(
+      `[bench:workspace-diff-600] baselineStatCalls=${baselineStatCalls} baselineMs=${baselineElapsedMs.toFixed(2)} optimizedStatCalls=${runnerStatCalls} optimizedMs=${optimizedElapsedMs.toFixed(2)}`,
+    );
+
+    assert.ok(baselineStatCalls >= 1_200, `Expected >= 1200 baseline stat calls, got ${baselineStatCalls}`);
+    assert.equal(runnerSnapshotCalls, 0, 'Optimized path must issue 0 snapshotWorkspaceTree calls');
+    assert.equal(runnerStatCalls, 1, 'Optimized path must issue exactly 1 targeted stat call');
+    assert.ok(
+      optimizedElapsedMs < baselineElapsedMs,
+      `Expected optimized delivery (${optimizedElapsedMs.toFixed(2)}ms) to beat baseline dual-scan (${baselineElapsedMs.toFixed(2)}ms)`,
+    );
+    assert.ok(Array.isArray(baselineDiff));
+    const doneEv = activityEvents.find(
+      (e): e is Extract<ActivityStreamEvent, { type: 'activity.done' }> => e.type === 'activity.done',
+    );
+    assert.deepEqual(doneEv?.entry.workspaceDiff, ['/workspace/out/bench-target-2.txt']);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
 });

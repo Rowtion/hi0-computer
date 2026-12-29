@@ -29,6 +29,7 @@ import type { ViewportObstacleBox } from '../components/spatial-browser-canvas';
 import { useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { lazyWithReload } from '../lib/lazy-with-reload';
+import { useDocumentTheme } from '../lib/use-document-theme';
 import { ChromeButton, InertLayer, Textarea, useLiveAnnouncer } from '../ui';
 import {
   BOOTSTRAP_TRY_MISSIONS,
@@ -167,8 +168,8 @@ import {
   ORB_TOP_ISLAND_EXCLUSION_HALF_PX,
   ORB_TOP_LEFT_TRIGGER_INSET_PX,
   ORB_TOP_RIGHT_CONTROLS_INSET_PX,
-  readPersistedRail,
   resolveMagneticAnchorPoints,
+  resolveNextMagneticAnchorForArrowKey,
   resolveOrbPrimaryAction,
   resolveRailForMagneticAnchor,
   resolveSafeRailPoint,
@@ -177,7 +178,9 @@ import {
   shouldOrbClickToggleVoice,
   snapPointToMagneticAnchor,
   snapPointToSafeEdgeRail,
+  SPIRIT_ORB_ANCHOR_LABEL_KEYS,
   SPIRIT_ORB_MAGNETIC_ANCHORS,
+  usePersistedOrbRail,
   writePersistedRail,
   type MagneticAnchorTarget,
   type ManagedActivityMessageKey,
@@ -437,7 +440,7 @@ export function SpiritOrbDock({
     [onStageChange],
   );
 
-  const [rail, setRail] = useState<SpiritOrbRailPosition>(() => readPersistedRail());
+  const rail = usePersistedOrbRail();
   const [viewport, setViewport] = useState<ViewportSize>(() => getViewportSize());
   const [orbHovered, setOrbHovered] = useState(false);
   const [composerFocused, setComposerFocused] = useState(false);
@@ -585,27 +588,7 @@ export function SpiritOrbDock({
     }
   }, [bootstrapPhase, focusCapsuleInput, onOpenTextVenue, requestedStage, setStage]);
 
-  const [docTheme, setDocTheme] = useState<'light' | 'dark'>(() =>
-    typeof document !== 'undefined' &&
-    document.documentElement.getAttribute('data-theme') === 'dark'
-      ? 'dark'
-      : 'light',
-  );
-
-  useEffect(() => {
-    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
-    const sync = () =>
-      setDocTheme(
-        document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light',
-      );
-    sync();
-    const obs = new MutationObserver(sync);
-    obs.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['data-theme'],
-    });
-    return () => obs.disconnect();
-  }, []);
+  const docTheme = useDocumentTheme();
 
   const resolvedOrbStyle = useMemo(
     () => resolveThemeAwareOrbStyle(orbStyle ?? DEFAULT_ORB_STYLE, docTheme),
@@ -2456,7 +2439,6 @@ export function SpiritOrbDock({
     const snapped = snapPointToMagneticAnchor(dropX, dropY, currentVp, {
       topIslandVisible: topBannerVisible,
     });
-    setRail(snapped.rail);
     writePersistedRail(snapped.rail, snapped.anchor);
     setDragOffset(null);
   };
@@ -2544,6 +2526,32 @@ export function SpiritOrbDock({
 
   const { announce } = useLiveAnnouncer();
   const lastAnnouncedSidecarKeyRef = useRef<string | null>(null);
+
+  const handleOrbKeyDown = (ev: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+    if (isAbyssOrRevealing || isOnboardingHero || isBootstrapActive || stage !== 'orb') return;
+    const currentAnchor = resolveSafeRailPoint(effectiveRail, viewport, {
+      topIslandVisible: false,
+    }).anchor;
+    const nextAnchor = resolveNextMagneticAnchorForArrowKey(currentAnchor, ev.key);
+    if (!nextAnchor) return;
+    ev.preventDefault();
+    const currentVp = getViewportSize();
+    setViewport(currentVp);
+    const nextTarget = resolveRailForMagneticAnchor(nextAnchor, currentVp, {
+      topIslandVisible: topBannerVisible,
+    });
+    writePersistedRail(nextTarget.rail, nextTarget.anchor);
+    announce(
+      t('managed.orb.positionMovedAnnouncement', {
+        position: t(SPIRIT_ORB_ANCHOR_LABEL_KEYS[nextTarget.anchor]),
+      }),
+      {
+        politeness: 'polite',
+        dedupeKey: `spirit-orb:anchor:${nextTarget.anchor}`,
+      },
+    );
+  };
 
   useEffect(() => {
     if (!showOverheadSidecarCard || !latestSidecar) {
@@ -3211,6 +3219,7 @@ export function SpiritOrbDock({
         data-above-overlay={aboveOverlay ? 'true' : undefined}
         data-onboarding-hero={isOnboardingHero ? 'true' : undefined}
         data-bootstrap-phase={bootstrapPhase !== 'inactive' ? bootstrapPhase : undefined}
+        data-hi0-theme={isAbyssOrRevealing ? 'dark' : undefined}
         data-configured={configured ? 'true' : 'false'}
         data-edge={effectiveRail.edge}
         data-anchor={safePoint.anchor}
@@ -3792,6 +3801,7 @@ export function SpiritOrbDock({
                   onPointerUp={handleOrbPointerUp}
                   onPointerCancel={handleOrbPointerCancel}
                   onLostPointerCapture={handleOrbLostPointerCapture}
+                  onKeyDown={handleOrbKeyDown}
                   onClick={handleOrbClick}
                 >
                   <ZeroSpiritOrb

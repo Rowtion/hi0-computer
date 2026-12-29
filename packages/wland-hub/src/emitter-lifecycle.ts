@@ -27,8 +27,11 @@ export interface DestroyableEmitter {
   destroyed?: boolean;
   destroy(error?: Error): unknown;
   on(event: 'error', listener: (err: Error) => void): unknown;
+  on(event: 'close', listener: () => void): unknown;
   off?(event: 'error', listener: (err: Error) => void): unknown;
+  off?(event: 'close', listener: () => void): unknown;
   removeListener?(event: 'error', listener: (err: Error) => void): unknown;
+  removeListener?(event: 'close', listener: () => void): unknown;
 }
 
 export interface SocketErrorGuard {
@@ -164,22 +167,36 @@ export async function listenServerSafely(
 }
 
 /**
- * Attach an `'error'` listener to a proxy socket or stream before any async
- * `await`, write, or `pipe`. On error, emits a structured diagnostic log once,
- * runs optional `onError`, and deterministically destroys both the guarded
- * emitter and its linked peer.
+ * Attach `'error'` and `'close'` listeners to a proxy socket or stream before
+ * any async `await`, write, or `pipe`. On error, emits a structured diagnostic
+ * log once, runs optional `onError`, and deterministically destroys both the
+ * guarded emitter and its linked peer. On errorless `'close'`, destroys the
+ * linked peer as well unless `destroyPeerOnClose` is set to `false`.
  */
 export function guardProxySocket(
   socket: DestroyableEmitter,
   context: EmitterErrorContext,
   options?: {
     peer?: DestroyableEmitter | null;
+    destroyPeerOnClose?: boolean;
     onError?: (err: Error) => void;
+    onClose?: () => void;
     logger?: (message: string) => void;
   },
 ): SocketErrorGuard {
   let currentPeer: DestroyableEmitter | null = options?.peer ?? null;
+  const destroyPeerOnClose = options?.destroyPeerOnClose ?? true;
   let handled = false;
+  let closeHandled = false;
+  const destroyPeer = () => {
+    if (currentPeer && !currentPeer.destroyed) {
+      try {
+        currentPeer.destroy();
+      } catch {
+        // Ignore peer destroy failure
+      }
+    }
+  };
   const listener = (err: Error) => {
     if (handled) return;
     handled = true;
@@ -189,13 +206,7 @@ export function guardProxySocket(
     } catch {
       // Ensure deterministic resource cleanup even if callback throws
     }
-    if (currentPeer && !currentPeer.destroyed) {
-      try {
-        currentPeer.destroy();
-      } catch {
-        // Ignore peer destroy failure
-      }
-    }
+    destroyPeer();
     if (!socket.destroyed) {
       try {
         socket.destroy();
@@ -204,7 +215,20 @@ export function guardProxySocket(
       }
     }
   };
+  const closeListener = () => {
+    if (closeHandled) return;
+    closeHandled = true;
+    try {
+      options?.onClose?.();
+    } catch {
+      // Ensure deterministic resource cleanup even if callback throws
+    }
+    if (destroyPeerOnClose) {
+      destroyPeer();
+    }
+  };
   socket.on('error', listener);
+  socket.on('close', closeListener);
   return {
     setPeer(peer: DestroyableEmitter | null) {
       currentPeer = peer;
@@ -212,11 +236,101 @@ export function guardProxySocket(
     dispose() {
       if (typeof socket.off === 'function') {
         socket.off('error', listener);
+        socket.off('close', closeListener);
       } else if (typeof socket.removeListener === 'function') {
         socket.removeListener('error', listener);
+        socket.removeListener('close', closeListener);
       }
     },
   };
+}
+
+interface TunnelHandoffSocket extends DestroyableEmitter {
+  on(event: 'error', listener: (err: Error) => void): unknown;
+  on(event: 'close', listener: () => void): unknown;
+  on(event: 'newListener', listener: (event: string | symbol, listener: (...args: unknown[]) => void) => void): unknown;
+  once(event: 'close', listener: () => void): unknown;
+  off?(event: 'error', listener: (err: Error) => void): unknown;
+  off?(event: 'close', listener: () => void): unknown;
+  off?(event: 'newListener', listener: (event: string | symbol, listener: (...args: unknown[]) => void) => void): unknown;
+  removeListener?(event: 'error', listener: (err: Error) => void): unknown;
+  removeListener?(event: 'close', listener: () => void): unknown;
+  removeListener?(event: 'newListener', listener: (event: string | symbol, listener: (...args: unknown[]) => void) => void): unknown;
+}
+
+interface TunnelHandoffState {
+  capturedError: Error | null;
+}
+
+const tunnelHandoffStates = new WeakMap<object, TunnelHandoffState>();
+
+function removeErrorListener(emitter: TunnelHandoffSocket, listener: (err: Error) => void): void {
+  if (typeof emitter.off === 'function') {
+    emitter.off('error', listener);
+  } else if (typeof emitter.removeListener === 'function') {
+    emitter.removeListener('error', listener);
+  }
+}
+
+function removeNewListener(
+  emitter: TunnelHandoffSocket,
+  listener: (event: string | symbol, added: (...args: unknown[]) => void) => void,
+): void {
+  if (typeof emitter.off === 'function') {
+    emitter.off('newListener', listener);
+  } else if (typeof emitter.removeListener === 'function') {
+    emitter.removeListener('newListener', listener);
+  }
+}
+
+/**
+ * Attach a temporary `'error'` guard to a newly-handshaken tunnel socket before
+ * resolving a promise, eliminating the microtask gap before the caller attaches
+ * its own `'error'` listener. Automatically detaches as soon as any replacement
+ * `'error'` listener is added to the socket.
+ */
+export function attachTunnelHandoffGuard(socket: TunnelHandoffSocket): void {
+  const state: TunnelHandoffState = { capturedError: null };
+  tunnelHandoffStates.set(socket, state);
+
+  const onHandoffError = (err: Error) => {
+    if (!state.capturedError) {
+      state.capturedError = err;
+    }
+    if (!socket.destroyed) {
+      try {
+        socket.destroy();
+      } catch {
+        // Ignore destroy failure on already-errored socket
+      }
+    }
+  };
+
+  const onNewListener = (event: string | symbol, listener: (...args: unknown[]) => void) => {
+    if (event === 'error' && listener !== onHandoffError) {
+      removeNewListener(socket, onNewListener);
+      removeErrorListener(socket, onHandoffError);
+    }
+  };
+
+  socket.on('error', onHandoffError);
+  socket.on('newListener', onNewListener);
+  socket.once('close', () => {
+    removeNewListener(socket, onNewListener);
+  });
+}
+
+/**
+ * Retrieve and clear any error captured by `attachTunnelHandoffGuard` during
+ * the microtask handoff window. Returns `null` if no error occurred or if the
+ * socket was not guarded.
+ */
+export function consumeTunnelHandoffError(socket: object): Error | null {
+  const state = tunnelHandoffStates.get(socket);
+  if (!state || !state.capturedError) return null;
+  const err = state.capturedError;
+  state.capturedError = null;
+  return err;
 }
 
 /**

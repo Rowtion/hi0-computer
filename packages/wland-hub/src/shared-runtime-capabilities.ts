@@ -1,7 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import * as fsPromises from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
   buildGroundedFallbackHi0UiDocument,
@@ -14,6 +15,7 @@ import {
   isNativeGoogleGeminiUrl,
   normalizeHi0UiDocument,
   parseTimerScheduleInput,
+  resolveAuxiliaryGeminiModels,
   sanitizeInteractiveHtmlApp,
   shouldAutoGroundDashboardGoal,
   StreamingHi0UiFenceExtractor,
@@ -112,6 +114,9 @@ export class Hi0TimerManager {
   private readonly now: () => number;
   private readonly timers = new Map<string, PersistedHi0Timer>();
   private readonly handles = new Map<string, ReturnType<typeof setTimeout>>();
+  private persistInFlight: Promise<void> | null = null;
+  private persistDirty = false;
+  private persistSeq = 0;
 
   constructor(options: Hi0TimerManagerOptions = {}) {
     this.persistPath = options.persistPath;
@@ -168,16 +173,44 @@ export class Hi0TimerManager {
 
   private persist(): void {
     if (!this.persistPath) return;
+    this.persistDirty = true;
+    if (this.persistInFlight) return;
+    this.persistInFlight = this.drainPersistQueue();
+  }
+
+  private async drainPersistQueue(): Promise<void> {
     try {
-      const parent = dirname(this.persistPath);
-      if (!existsSync(parent)) {
-        mkdirSync(parent, { recursive: true });
+      while (this.persistDirty) {
+        this.persistDirty = false;
+        const persistPath = this.persistPath;
+        if (!persistPath) break;
+        const payload = JSON.stringify([...this.timers.values()], null, 2);
+        const parent = dirname(persistPath);
+        this.persistSeq += 1;
+        const tmp = `${persistPath}.${process.pid}.${Date.now()}.${this.persistSeq}.tmp`;
+        try {
+          await fsPromises.mkdir(parent, { recursive: true });
+          await fsPromises.writeFile(tmp, payload, 'utf8');
+          await fsPromises.rename(tmp, persistPath);
+        } catch {
+          try {
+            await fsPromises.rm(tmp, { force: true });
+          } catch {
+            // Ignore temp cleanup failure
+          }
+        }
       }
-      const tmp = `${this.persistPath}.${process.pid}.${Date.now()}.tmp`;
-      writeFileSync(tmp, JSON.stringify([...this.timers.values()], null, 2), 'utf8');
-      renameSync(tmp, this.persistPath);
-    } catch {
-      // Non-fatal persistence failure
+    } finally {
+      this.persistInFlight = null;
+      if (this.persistDirty) {
+        this.persistInFlight = this.drainPersistQueue();
+      }
+    }
+  }
+
+  async flushPersist(): Promise<void> {
+    while (this.persistInFlight) {
+      await this.persistInFlight;
     }
   }
 
@@ -395,7 +428,7 @@ export function resolveCleanSearchSourceDomain(rawUrl: string, title?: string): 
 export interface SilentWebSearchDeps {
   resolveGeminiCredentials?: (
     sessionId: string,
-  ) => { apiKey: string; baseUrl?: string } | null | undefined;
+  ) => { apiKey: string; baseUrl?: string; discoveredModels?: readonly string[] } | null | undefined;
   getVerifiedLocation?: () => string | null | undefined;
   fetchImpl?: typeof fetch;
   /** Optional overall search deadline in ms (defaults to 6,000 ms). */
@@ -491,17 +524,39 @@ export function createVerifiedLocationResolver(
 
 interface GeminiSearchCandidateConfig {
   readonly model: string;
-  readonly thinkingLevel: 'MINIMAL' | 'LOW';
+  readonly thinkingLevel?: 'MINIMAL' | 'LOW';
   readonly timeoutMs: number;
 }
 
-const GEMINI_SEARCH_CANDIDATES: readonly GeminiSearchCandidateConfig[] = [
-  { model: 'gemini-3.5-flash-lite', thinkingLevel: 'MINIMAL', timeoutMs: 4_800 },
-  { model: 'gemini-3.1-flash-lite', thinkingLevel: 'MINIMAL', timeoutMs: 4_800 },
-  { model: 'gemini-helium', thinkingLevel: 'LOW', timeoutMs: 5_500 },
-];
+const MAX_CACHED_SEARCH_KEYS = 8;
+const cachedGeminiSearchModelByKey = new Map<string, string>();
 
-let cachedGeminiSearchModel: string | null = null;
+function setCachedGeminiSearchModel(cacheKey: string, model: string): void {
+  cachedGeminiSearchModelByKey.delete(cacheKey);
+  cachedGeminiSearchModelByKey.set(cacheKey, model);
+  while (cachedGeminiSearchModelByKey.size > MAX_CACHED_SEARCH_KEYS) {
+    const oldest = cachedGeminiSearchModelByKey.keys().next().value;
+    if (oldest === undefined) break;
+    cachedGeminiSearchModelByKey.delete(oldest);
+  }
+}
+
+function buildGeminiSearchCandidates(
+  discoveredModels?: readonly string[],
+): GeminiSearchCandidateConfig[] {
+  const resolved = resolveAuxiliaryGeminiModels({
+    role: 'web_search',
+    discoveredModels,
+  });
+  return resolved.candidates.map((candidate) => ({
+    model: candidate.model,
+    ...(candidate.supportsThinkingLevel && candidate.thinkingLevel
+      ? { thinkingLevel: candidate.thinkingLevel }
+      : {}),
+    timeoutMs:
+      candidate.model === 'gemini-helium' || /-pro\b/i.test(candidate.model) ? 5_500 : 4_800,
+  }));
+}
 
 function decodeHtmlEntities(raw: string): string {
   return raw
@@ -613,7 +668,7 @@ function isFatalGeminiSearchStatus(status: number): boolean {
 async function tryGeminiGoogleSearch(
   query: string,
   maxResults: number,
-  creds: { apiKey: string; baseUrl?: string },
+  creds: { apiKey: string; baseUrl?: string; discoveredModels?: readonly string[] },
   fetchFn: typeof fetch,
   verifiedLocation: string | null | undefined,
   options: TryGeminiGoogleSearchOptions,
@@ -628,15 +683,18 @@ async function tryGeminiGoogleSearch(
     return null;
   }
 
-  const cachedCandidate = cachedGeminiSearchModel
-    ? GEMINI_SEARCH_CANDIDATES.find((c) => c.model === cachedGeminiSearchModel) ?? null
+  const resolvedCandidates = buildGeminiSearchCandidates(creds.discoveredModels);
+  const searchCacheKey = creds.apiKey.trim();
+  const cachedModel = cachedGeminiSearchModelByKey.get(searchCacheKey) ?? null;
+  const cachedCandidate = cachedModel
+    ? resolvedCandidates.find((c) => c.model === cachedModel) ?? null
     : null;
   const orderedCandidates = cachedCandidate
     ? [
         cachedCandidate,
-        ...GEMINI_SEARCH_CANDIDATES.filter((c) => c.model !== cachedCandidate.model),
+        ...resolvedCandidates.filter((c) => c.model !== cachedCandidate.model),
       ]
-    : [...GEMINI_SEARCH_CANDIDATES];
+    : [...resolvedCandidates];
 
   const nowInfo = formatCurrentLocalTimeInfo();
   const prompt = [
@@ -665,8 +723,11 @@ async function tryGeminiGoogleSearch(
     };
 
     const evictIfCached = (model: string) => {
-      if (!options.parentSignal?.aborted && cachedGeminiSearchModel === model) {
-        cachedGeminiSearchModel = null;
+      if (
+        !options.parentSignal?.aborted &&
+        cachedGeminiSearchModelByKey.get(searchCacheKey) === model
+      ) {
+        cachedGeminiSearchModelByKey.delete(searchCacheKey);
       }
     };
 
@@ -676,7 +737,7 @@ async function tryGeminiGoogleSearch(
       clearHedgeTimer();
       groupAbort.signal.removeEventListener('abort', onGroupAbort);
       if (result) {
-        cachedGeminiSearchModel = result.model;
+        setCachedGeminiSearchModel(searchCacheKey, result.model);
         groupAbort.controller.abort(new DOMException('Gemini search winner found', 'AbortError'));
       } else if (cachedCandidate && startedCachedModel) {
         evictIfCached(cachedCandidate.model);
@@ -717,7 +778,9 @@ async function tryGeminiGoogleSearch(
               generationConfig: {
                 temperature: 0.1,
                 maxOutputTokens: 1024,
-                thinkingConfig: { thinkingLevel: candidate.thinkingLevel },
+                ...(candidate.thinkingLevel
+                  ? { thinkingConfig: { thinkingLevel: candidate.thinkingLevel } }
+                  : {}),
               },
             }),
             signal: attemptAbort.signal,
@@ -2089,10 +2152,8 @@ export function createHubSharedCapabilities(
           if (effectiveCode) {
             try {
               const parent = dirname(absPath);
-              if (!existsSync(parent)) {
-                mkdirSync(parent, { recursive: true });
-              }
-              writeFileSync(absPath, effectiveCode, 'utf8');
+              await fsPromises.mkdir(parent, { recursive: true });
+              await fsPromises.writeFile(absPath, effectiveCode, 'utf8');
               savedScriptPath = `/workspace/${rel}`;
             } catch (err) {
               return {
@@ -2101,13 +2162,13 @@ export function createHubSharedCapabilities(
               };
             }
           } else {
-            if (!existsSync(absPath)) {
-              return { ok: false, error: `Script file not found: ${rawScriptPath}` };
-            }
             try {
-              effectiveCode = readFileSync(absPath, 'utf8').trim();
+              effectiveCode = (await fsPromises.readFile(absPath, 'utf8')).trim();
               savedScriptPath = `/workspace/${rel}`;
             } catch (err) {
+              if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+                return { ok: false, error: `Script file not found: ${rawScriptPath}` };
+              }
               return {
                 ok: false,
                 error: redactSecretText(err instanceof Error ? err.message : String(err)),

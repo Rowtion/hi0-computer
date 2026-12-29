@@ -18,6 +18,7 @@ import {
 } from '../ui';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
+import { readDocumentTheme } from '../lib/use-document-theme';
 import { ProviderBrandIcon } from './ProviderBrandIcon';
 import {
   classifyLatencyTone,
@@ -194,9 +195,7 @@ export function StageModelPopover({
 
   const updatePortalPosition = useCallback(() => {
     if (typeof window === 'undefined' || !triggerRef.current) return;
-    const docThemeDark =
-      typeof document !== 'undefined' &&
-      document.documentElement.getAttribute('data-theme') === 'dark';
+    const docThemeDark = readDocumentTheme() === 'dark';
     setDarkScoped(
       Boolean(
         docThemeDark ||

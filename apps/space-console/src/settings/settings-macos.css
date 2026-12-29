@@ -1213,6 +1213,21 @@
   padding: 14px;
 }
 
+.hi0-macset__orb-position-hint {
+  margin: 0;
+  padding: 14px 14px 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.hi0-macset__orb-position-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  padding: 12px 14px 14px;
+}
+
 .hi0-macset__voice-card {
   display: flex;
   flex-direction: row;
@@ -1647,6 +1662,10 @@
 
   .hi0-macset__voice-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .hi0-macset__orb-position-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 

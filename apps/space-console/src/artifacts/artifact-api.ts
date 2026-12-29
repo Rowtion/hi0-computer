@@ -1,4 +1,5 @@
 import { appendViewerTokenToUrl, hubFetch } from '../lib/hub-auth';
+import { readDocumentTheme, type DocumentTheme } from '../lib/use-document-theme';
 export {
   ARTIFACT_IFRAME_ALLOW,
   extractArtifactIdFromPreviewUrl,
@@ -135,14 +136,17 @@ export function buildArtifactVersionPreviewUrl(
   }
 }
 
-export function getCurrentConsoleTheme(): 'light' | 'dark' {
-  if (typeof document === 'undefined') return 'dark';
-  const attr = document.documentElement.getAttribute('data-theme');
-  if (attr === 'light' || attr === 'dark') return attr;
-  if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: light)').matches) {
-    return 'light';
-  }
-  return 'dark';
+export function getCurrentConsoleTheme(): DocumentTheme {
+  return readDocumentTheme(() => {
+    if (
+      typeof document !== 'undefined' &&
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-color-scheme: light)').matches
+    ) {
+      return 'light';
+    }
+    return 'dark';
+  });
 }
 
 export function postThemeToArtifactIframe(iframe: HTMLIFrameElement | null, theme?: 'light' | 'dark'): void {
