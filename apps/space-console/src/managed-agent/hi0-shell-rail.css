@@ -46,6 +46,10 @@
   transform: translate3d(16px, -50%, 0);
 }
 
+.hi0-m3-rail[data-receded='true'] .hi0-m3-rail__surface {
+  pointer-events: none;
+}
+
 /* Outlined M3 variant: flat crisp surface with subtle outline-variant stroke */
 .hi0-m3-rail[data-shell-form='outlined'] {
   --hi0-shell-rail-bg: var(--md-sys-color-surface);
@@ -119,6 +123,7 @@
 }
 
 .hi0-m3-rail[data-shell-layout='docked'][data-shell-edge='right'] .hi0-m3-rail__surface {
+  padding-top: calc(16px + var(--hi0-shell-safe-top, 0px));
   border-right: 0;
   border-left: 1px solid var(--hi0-shell-rail-border);
 }

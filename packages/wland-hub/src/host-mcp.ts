@@ -524,6 +524,17 @@ function inspectJsonMcpServerFromObject(
   return { present: false, hasCommand: false, hasUrl: false };
 }
 
+function emptyInspectedMcpServer(): InspectedJsonMcpServer {
+  return { present: false, hasCommand: false, hasUrl: false };
+}
+
+function getJsonKeyPaths(def: HostMcpClientDef): Array<readonly string[]> {
+  const keyPaths: Array<readonly string[]> = [];
+  if (def.jsonKeyPath) keyPaths.push(def.jsonKeyPath);
+  if (def.altJsonKeyPaths) keyPaths.push(...def.altJsonKeyPaths);
+  return keyPaths;
+}
+
 function inspectJsonMcpServerContent(
   rawContent: string,
   filePath: string,
@@ -533,25 +544,34 @@ function inspectJsonMcpServerContent(
     const obj = parseJsonObject(rawContent, filePath);
     return inspectJsonMcpServerFromObject(obj, keyPaths);
   } catch {
-    return { present: false, hasCommand: false, hasUrl: false };
+    return emptyInspectedMcpServer();
   }
 }
 
-function inspectJsonMcpServerAt(
+function inspectClientConfigContent(
+  def: HostMcpClientDef,
+  rawContent: string,
   filePath: string,
-  keyPaths: readonly (readonly string[])[],
 ): InspectedJsonMcpServer {
-  try {
-    const obj = readJsonObject(filePath);
-    return inspectJsonMcpServerFromObject(obj, keyPaths);
-  } catch {
-    return { present: false, hasCommand: false, hasUrl: false };
+  if (def.format === 'toml') {
+    try {
+      return inspectTomlMcpServer(rawContent, LEGACY_SERVER_KEYS);
+    } catch {
+      return emptyInspectedMcpServer();
+    }
   }
+  return inspectJsonMcpServerContent(rawContent, filePath, getJsonKeyPaths(def));
+}
+
+interface NormalizedHubOrigin {
+  key: string;
+  port: number;
+  isLoopback: boolean;
 }
 
 function parseNormalizedHubOrigin(
   rawUrl: string | undefined,
-): { key: string; port: number; isLoopback: boolean } | null {
+): NormalizedHubOrigin | null {
   if (!rawUrl) return null;
   try {
     const parsed = new URL(rawUrl.trim());
@@ -1004,6 +1024,22 @@ export function getHostMcpWinStorePackagePrefixes(id: HostMcpClientId): readonly
   return CLIENT_DEF_MAP.get(id)?.winStorePackagePrefixes ?? [];
 }
 
+function collectMatchingWinStorePackageNames(
+  entries: readonly fs.Dirent[],
+  prefixes: readonly string[],
+): string[] {
+  const lowerPrefixes = prefixes.map((p) => p.toLowerCase());
+  const matches: string[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const lower = entry.name.toLowerCase();
+    if (lowerPrefixes.some((prefix) => lower.startsWith(prefix))) {
+      matches.push(entry.name);
+    }
+  }
+  return matches;
+}
+
 /**
  * Detect Microsoft Store / MSIX desktop installs (e.g. `OpenAI.ChatGPT-Desktop_<publisherId>`)
  * via `%LOCALAPPDATA%\Packages` without requiring elevated read access to `WindowsApps`.
@@ -1016,15 +1052,11 @@ export function findWinStorePackageFamilyName(
   if (prefixes.length === 0) return null;
   const packagesDir = join(getLocalAppDataDir(homeDir), 'Packages');
   if (!checkExists(packagesDir)) return null;
-  const lowerPrefixes = prefixes.map((p) => p.toLowerCase());
   try {
-    for (const entry of fs.readdirSync(packagesDir, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      const lower = entry.name.toLowerCase();
-      if (lowerPrefixes.some((prefix) => lower.startsWith(prefix))) {
-        if (checkExists(join(packagesDir, entry.name))) {
-          return entry.name;
-        }
+    const entries = fs.readdirSync(packagesDir, { withFileTypes: true });
+    for (const name of collectMatchingWinStorePackageNames(entries, prefixes)) {
+      if (checkExists(join(packagesDir, name))) {
+        return name;
       }
     }
   } catch {
@@ -1041,22 +1073,183 @@ async function findWinStorePackageFamilyNameAsync(
   if (prefixes.length === 0) return null;
   const packagesDir = join(getLocalAppDataDir(homeDir), 'Packages');
   if (!(await checkExistsAsync(packagesDir))) return null;
-  const lowerPrefixes = prefixes.map((p) => p.toLowerCase());
   try {
     const entries = await fs.promises.readdir(packagesDir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const lower = entry.name.toLowerCase();
-      if (lowerPrefixes.some((prefix) => lower.startsWith(prefix))) {
-        if (await checkExistsAsync(join(packagesDir, entry.name))) {
-          return entry.name;
-        }
+    for (const name of collectMatchingWinStorePackageNames(entries, prefixes)) {
+      if (await checkExistsAsync(join(packagesDir, name))) {
+        return name;
       }
     }
   } catch {
     // Ignore unreadable or missing Packages directory
   }
   return null;
+}
+
+interface InspectedClientEntryResult {
+  present: boolean;
+  connected: boolean;
+  needsUpgrade: boolean;
+  configuredHubUrl?: string;
+  token?: string;
+  isLoopbackUrl: boolean;
+}
+
+interface StaleClientEntryInfo {
+  configuredHubUrl?: string;
+  token?: string;
+  isLoopbackUrl: boolean;
+}
+
+interface ClientEntryEvaluationState {
+  fallbackStale: StaleClientEntryInfo | null;
+}
+
+function shouldCheckStdioPath(
+  configuredPath: string | undefined,
+  expectedPath: string,
+): configuredPath is string {
+  return Boolean(configuredPath && configuredPath !== expectedPath && isAbsolute(configuredPath));
+}
+
+function evaluateClientEntryStep(
+  state: ClientEntryEvaluationState,
+  params: {
+    transport: HostMcpClientDef['transport'];
+    inspected: InspectedJsonMcpServer;
+    expectedOrigin: NormalizedHubOrigin | null;
+    expectedToken?: string;
+    commandBroken?: boolean;
+    scriptBroken?: boolean;
+  },
+): { matched?: InspectedClientEntryResult; state: ClientEntryEvaluationState } {
+  const { transport, inspected, expectedOrigin, expectedToken, commandBroken, scriptBroken } =
+    params;
+  const tokenMatches = !expectedToken || inspected.token === expectedToken;
+
+  if (transport === 'stdio') {
+    const transportOk = inspected.hasCommand && !inspected.hasUrl;
+    const rawConfigured = inspected.hubUrl ?? inspected.url;
+    const configuredOrigin = parseNormalizedHubOrigin(rawConfigured);
+    const urlMatches = inspected.hubUrl
+      ? Boolean(configuredOrigin && expectedOrigin && configuredOrigin.key === expectedOrigin.key)
+      : !inspected.hasUrl && (!expectedOrigin || expectedOrigin.port === DEFAULT_HI0_HUB_PORT);
+    const pathsOk = !commandBroken && !scriptBroken;
+
+    if (transportOk && urlMatches && tokenMatches && pathsOk) {
+      return {
+        matched: {
+          present: true,
+          connected: true,
+          needsUpgrade: false,
+          ...(rawConfigured ? { configuredHubUrl: rawConfigured } : {}),
+          ...(inspected.token ? { token: inspected.token } : {}),
+          isLoopbackUrl: configuredOrigin ? configuredOrigin.isLoopback : true,
+        },
+        state,
+      };
+    }
+    if (!state.fallbackStale) {
+      return {
+        state: {
+          fallbackStale: {
+            ...(rawConfigured ? { configuredHubUrl: rawConfigured } : {}),
+            ...(inspected.token ? { token: inspected.token } : {}),
+            isLoopbackUrl: configuredOrigin ? configuredOrigin.isLoopback : !rawConfigured,
+          },
+        },
+      };
+    }
+    return { state };
+  }
+
+  // HTTP transport: entry must specify a URL whose origin/port matches this Hub and valid token
+  const configuredOrigin = parseNormalizedHubOrigin(inspected.url);
+  const urlMatches = Boolean(
+    inspected.hasUrl &&
+      configuredOrigin &&
+      expectedOrigin &&
+      configuredOrigin.key === expectedOrigin.key,
+  );
+  if (urlMatches && tokenMatches) {
+    return {
+      matched: {
+        present: true,
+        connected: true,
+        needsUpgrade: false,
+        ...(inspected.url ? { configuredHubUrl: inspected.url } : {}),
+        ...(inspected.token ? { token: inspected.token } : {}),
+        isLoopbackUrl: configuredOrigin ? configuredOrigin.isLoopback : false,
+      },
+      state,
+    };
+  }
+  if (!state.fallbackStale) {
+    return {
+      state: {
+        fallbackStale: {
+          ...(inspected.url ? { configuredHubUrl: inspected.url } : {}),
+          ...(inspected.token ? { token: inspected.token } : {}),
+          isLoopbackUrl: configuredOrigin ? configuredOrigin.isLoopback : false,
+        },
+      },
+    };
+  }
+  return { state };
+}
+
+function finalizeClientEntryEvaluation(
+  state: ClientEntryEvaluationState,
+): InspectedClientEntryResult {
+  if (state.fallbackStale) {
+    return {
+      present: true,
+      connected: false,
+      needsUpgrade: true,
+      ...(state.fallbackStale.configuredHubUrl
+        ? { configuredHubUrl: state.fallbackStale.configuredHubUrl }
+        : {}),
+      ...(state.fallbackStale.token ? { token: state.fallbackStale.token } : {}),
+      isLoopbackUrl: state.fallbackStale.isLoopbackUrl,
+    };
+  }
+  return {
+    present: false,
+    connected: false,
+    needsUpgrade: false,
+    isLoopbackUrl: false,
+  };
+}
+
+function assembleClientStatus(params: {
+  def: HostMcpClientDef;
+  ctx: BuildEntryContext;
+  primaryConfigPath: string;
+  detected: boolean;
+  entry: InspectedClientEntryResult;
+  lastSeenAt: number | null | undefined;
+}): HostMcpClientStatus {
+  const { def, ctx, primaryConfigPath, detected, entry, lastSeenAt } = params;
+  const configured = entry.connected;
+  const hasLiveLookup = lastSeenAt !== undefined;
+  return {
+    id: def.id,
+    name: def.name,
+    userId: def.id,
+    transport: def.transport,
+    detected,
+    configured,
+    connected: configured,
+    ...(hasLiveLookup ? { liveHandshake: Boolean(lastSeenAt), lastSeenAt } : {}),
+    ...(entry.needsUpgrade ? { needsUpgrade: true } : {}),
+    ...(entry.needsUpgrade && entry.configuredHubUrl
+      ? { configuredHubUrl: entry.configuredHubUrl }
+      : {}),
+    serverName: SERVER_KEY,
+    configPath: primaryConfigPath,
+    endpoint: ctx.endpoint,
+    manualCommand: def.buildManualCommand(ctx),
+  };
 }
 
 interface CachedConfigInspection {
@@ -1157,20 +1350,7 @@ export class HostMcpRegistry {
   }
 
   private allConfigPathsFor(id: HostMcpClientId): string[] {
-    const def = this.defFor(id);
-    const primary = this.configPathFor(id);
-    const extras = def.resolveAllConfigPaths
-      ? def.resolveAllConfigPaths(this.home, this.platform)
-      : [];
-    const seen = new Set<string>();
-    const out: string[] = [];
-    for (const p of [primary, ...extras]) {
-      if (!seen.has(p)) {
-        seen.add(p);
-        out.push(p);
-      }
-    }
-    return out;
+    return this.allConfigPathsForWithPrimary(id, this.configPathFor(id));
   }
 
   private async configPathForAsync(id: HostMcpClientId): Promise<string> {
@@ -1307,19 +1487,7 @@ export class HostMcpRegistry {
       return { exists: false, inspected: { present: false, hasCommand: false, hasUrl: false } };
     }
 
-    let inspected: InspectedJsonMcpServer;
-    if (def.format === 'toml') {
-      try {
-        inspected = inspectTomlMcpServer(raw, LEGACY_SERVER_KEYS);
-      } catch {
-        inspected = { present: false, hasCommand: false, hasUrl: false };
-      }
-    } else {
-      const keyPaths: Array<readonly string[]> = [];
-      if (def.jsonKeyPath) keyPaths.push(def.jsonKeyPath);
-      if (def.altJsonKeyPaths) keyPaths.push(...def.altJsonKeyPaths);
-      inspected = inspectJsonMcpServerContent(raw, cfg, keyPaths);
-    }
+    const inspected = inspectClientConfigContent(def, raw, cfg);
 
     if (this.cacheGeneration === gen) {
       this.configCache.set(cacheKey, {
@@ -1331,29 +1499,61 @@ export class HostMcpRegistry {
     return { exists: true, inspected };
   }
 
+  private checkStdioPathsBroken(
+    def: HostMcpClientDef,
+    inspected: InspectedJsonMcpServer,
+  ): { commandBroken: boolean; scriptBroken: boolean } {
+    if (def.transport !== 'stdio') {
+      return { commandBroken: false, scriptBroken: false };
+    }
+    const commandBroken =
+      shouldCheckStdioPath(inspected.command, this.stdioCommand) &&
+      this.checkExists(this.stdioCommand) &&
+      !this.checkExists(inspected.command);
+    const scriptBroken =
+      shouldCheckStdioPath(inspected.scriptPath, this.stdioScriptPath) &&
+      this.checkExists(this.stdioScriptPath) &&
+      !this.checkExists(inspected.scriptPath);
+    return { commandBroken, scriptBroken };
+  }
+
+  private async checkStdioPathsBrokenAsync(
+    def: HostMcpClientDef,
+    inspected: InspectedJsonMcpServer,
+  ): Promise<{ commandBroken: boolean; scriptBroken: boolean }> {
+    if (def.transport !== 'stdio') {
+      return { commandBroken: false, scriptBroken: false };
+    }
+    let commandBroken = false;
+    if (shouldCheckStdioPath(inspected.command, this.stdioCommand)) {
+      const [expectedExists, configuredExists] = await Promise.all([
+        this.pathExistsAsync(this.stdioCommand),
+        this.pathExistsAsync(inspected.command),
+      ]);
+      commandBroken = expectedExists && !configuredExists;
+    }
+    let scriptBroken = false;
+    if (shouldCheckStdioPath(inspected.scriptPath, this.stdioScriptPath)) {
+      const [expectedExists, configuredExists] = await Promise.all([
+        this.pathExistsAsync(this.stdioScriptPath),
+        this.pathExistsAsync(inspected.scriptPath),
+      ]);
+      scriptBroken = expectedExists && !configuredExists;
+    }
+    return { commandBroken, scriptBroken };
+  }
+
   private async inspectClientEntryAsync(
     id: HostMcpClientId,
     primaryConfigPath: string,
     tokenOverride?: string,
-  ): Promise<{
-    present: boolean;
-    connected: boolean;
-    needsUpgrade: boolean;
-    configuredHubUrl?: string;
-    token?: string;
-    isLoopbackUrl: boolean;
-    anyConfigFileExists: boolean;
-  }> {
+  ): Promise<InspectedClientEntryResult & { anyConfigFileExists: boolean }> {
     const def = this.defFor(id);
     const expectedOrigin = parseNormalizedHubOrigin(this.hubUrl);
     const expectedToken = (tokenOverride ?? this.getClientToken?.(id) ?? '').trim() || undefined;
     const paths = this.allConfigPathsForWithPrimary(id, primaryConfigPath);
     let anyConfigFileExists = false;
-    let fallbackStale: {
-      configuredHubUrl?: string;
-      token?: string;
-      isLoopbackUrl: boolean;
-    } | null = null;
+    let evalState: ClientEntryEvaluationState = { fallbackStale: null };
 
     for (const cfg of paths) {
       const { exists, inspected } = await this.inspectConfigFileAsync(id, def, cfg);
@@ -1362,106 +1562,22 @@ export class HostMcpRegistry {
       }
       if (!exists || !inspected.present) continue;
 
-      const tokenMatches = !expectedToken || inspected.token === expectedToken;
-
-      if (def.transport === 'stdio') {
-        const transportOk = inspected.hasCommand && !inspected.hasUrl;
-        const rawConfigured = inspected.hubUrl ?? inspected.url;
-        const configuredOrigin = parseNormalizedHubOrigin(rawConfigured);
-        const urlMatches = inspected.hubUrl
-          ? Boolean(configuredOrigin && expectedOrigin && configuredOrigin.key === expectedOrigin.key)
-          : !inspected.hasUrl && (!expectedOrigin || expectedOrigin.port === DEFAULT_HI0_HUB_PORT);
-        let commandBroken = false;
-        if (
-          inspected.command &&
-          inspected.command !== this.stdioCommand &&
-          isAbsolute(inspected.command)
-        ) {
-          const [expectedExists, configuredExists] = await Promise.all([
-            this.pathExistsAsync(this.stdioCommand),
-            this.pathExistsAsync(inspected.command),
-          ]);
-          commandBroken = expectedExists && !configuredExists;
-        }
-        let scriptBroken = false;
-        if (
-          inspected.scriptPath &&
-          inspected.scriptPath !== this.stdioScriptPath &&
-          isAbsolute(inspected.scriptPath)
-        ) {
-          const [expectedExists, configuredExists] = await Promise.all([
-            this.pathExistsAsync(this.stdioScriptPath),
-            this.pathExistsAsync(inspected.scriptPath),
-          ]);
-          scriptBroken = expectedExists && !configuredExists;
-        }
-        const pathsOk = !commandBroken && !scriptBroken;
-
-        if (transportOk && urlMatches && tokenMatches && pathsOk) {
-          return {
-            present: true,
-            connected: true,
-            needsUpgrade: false,
-            ...(rawConfigured ? { configuredHubUrl: rawConfigured } : {}),
-            ...(inspected.token ? { token: inspected.token } : {}),
-            isLoopbackUrl: configuredOrigin ? configuredOrigin.isLoopback : true,
-            anyConfigFileExists,
-          };
-        }
-        if (!fallbackStale) {
-          fallbackStale = {
-            ...(rawConfigured ? { configuredHubUrl: rawConfigured } : {}),
-            ...(inspected.token ? { token: inspected.token } : {}),
-            isLoopbackUrl: configuredOrigin ? configuredOrigin.isLoopback : !rawConfigured,
-          };
-        }
-        continue;
-      }
-
-      // HTTP transport: entry must specify a URL whose origin/port matches this Hub and valid token
-      const configuredOrigin = parseNormalizedHubOrigin(inspected.url);
-      const urlMatches = Boolean(
-        inspected.hasUrl && configuredOrigin && expectedOrigin && configuredOrigin.key === expectedOrigin.key,
-      );
-      if (urlMatches && tokenMatches) {
-        return {
-          present: true,
-          connected: true,
-          needsUpgrade: false,
-          ...(inspected.url ? { configuredHubUrl: inspected.url } : {}),
-          ...(inspected.token ? { token: inspected.token } : {}),
-          isLoopbackUrl: configuredOrigin ? configuredOrigin.isLoopback : false,
-          anyConfigFileExists,
-        };
-      }
-      if (!fallbackStale) {
-        fallbackStale = {
-          ...(inspected.url ? { configuredHubUrl: inspected.url } : {}),
-          ...(inspected.token ? { token: inspected.token } : {}),
-          isLoopbackUrl: configuredOrigin ? configuredOrigin.isLoopback : false,
-        };
+      const { commandBroken, scriptBroken } = await this.checkStdioPathsBrokenAsync(def, inspected);
+      const step = evaluateClientEntryStep(evalState, {
+        transport: def.transport,
+        inspected,
+        expectedOrigin,
+        expectedToken,
+        commandBroken,
+        scriptBroken,
+      });
+      evalState = step.state;
+      if (step.matched) {
+        return { ...step.matched, anyConfigFileExists };
       }
     }
 
-    if (fallbackStale) {
-      return {
-        present: true,
-        connected: false,
-        needsUpgrade: true,
-        ...(fallbackStale.configuredHubUrl ? { configuredHubUrl: fallbackStale.configuredHubUrl } : {}),
-        ...(fallbackStale.token ? { token: fallbackStale.token } : {}),
-        isLoopbackUrl: fallbackStale.isLoopbackUrl,
-        anyConfigFileExists,
-      };
-    }
-
-    return {
-      present: false,
-      connected: false,
-      needsUpgrade: false,
-      isLoopbackUrl: false,
-      anyConfigFileExists,
-    };
+    return { ...finalizeClientEntryEvaluation(evalState), anyConfigFileExists };
   }
 
   private isDetected(id: HostMcpClientId): boolean {
@@ -1480,127 +1596,40 @@ export class HostMcpRegistry {
   private inspectClientEntry(
     id: HostMcpClientId,
     tokenOverride?: string,
-  ): {
-    present: boolean;
-    connected: boolean;
-    needsUpgrade: boolean;
-    configuredHubUrl?: string;
-    token?: string;
-    isLoopbackUrl: boolean;
-  } {
+  ): InspectedClientEntryResult {
     const def = this.defFor(id);
     const expectedOrigin = parseNormalizedHubOrigin(this.hubUrl);
     const expectedToken = (tokenOverride ?? this.getClientToken?.(id) ?? '').trim() || undefined;
     const paths = this.allConfigPathsFor(id);
-    let fallbackStale: {
-      configuredHubUrl?: string;
-      token?: string;
-      isLoopbackUrl: boolean;
-    } | null = null;
+    let evalState: ClientEntryEvaluationState = { fallbackStale: null };
 
     for (const cfg of paths) {
       if (!fs.existsSync(cfg)) continue;
-      let inspected: InspectedJsonMcpServer;
-      if (def.format === 'toml') {
-        try {
-          inspected = inspectTomlMcpServer(fs.readFileSync(cfg, 'utf8'), LEGACY_SERVER_KEYS);
-        } catch {
-          continue;
-        }
-      } else {
-        const keyPaths: Array<readonly string[]> = [];
-        if (def.jsonKeyPath) keyPaths.push(def.jsonKeyPath);
-        if (def.altJsonKeyPaths) keyPaths.push(...def.altJsonKeyPaths);
-        inspected = inspectJsonMcpServerAt(cfg, keyPaths);
-      }
-      if (!inspected.present) continue;
-
-      const tokenMatches = !expectedToken || inspected.token === expectedToken;
-
-      if (def.transport === 'stdio') {
-        const transportOk = inspected.hasCommand && !inspected.hasUrl;
-        const rawConfigured = inspected.hubUrl ?? inspected.url;
-        const configuredOrigin = parseNormalizedHubOrigin(rawConfigured);
-        const urlMatches = inspected.hubUrl
-          ? Boolean(configuredOrigin && expectedOrigin && configuredOrigin.key === expectedOrigin.key)
-          : !inspected.hasUrl && (!expectedOrigin || expectedOrigin.port === DEFAULT_HI0_HUB_PORT);
-        const commandBroken = Boolean(
-          inspected.command &&
-            inspected.command !== this.stdioCommand &&
-            isAbsolute(inspected.command) &&
-            this.checkExists(this.stdioCommand) &&
-            !this.checkExists(inspected.command),
-        );
-        const scriptBroken = Boolean(
-          inspected.scriptPath &&
-            inspected.scriptPath !== this.stdioScriptPath &&
-            isAbsolute(inspected.scriptPath) &&
-            this.checkExists(this.stdioScriptPath) &&
-            !this.checkExists(inspected.scriptPath),
-        );
-        const pathsOk = !commandBroken && !scriptBroken;
-
-        if (transportOk && urlMatches && tokenMatches && pathsOk) {
-          return {
-            present: true,
-            connected: true,
-            needsUpgrade: false,
-            ...(rawConfigured ? { configuredHubUrl: rawConfigured } : {}),
-            ...(inspected.token ? { token: inspected.token } : {}),
-            isLoopbackUrl: configuredOrigin ? configuredOrigin.isLoopback : true,
-          };
-        }
-        if (!fallbackStale) {
-          fallbackStale = {
-            ...(rawConfigured ? { configuredHubUrl: rawConfigured } : {}),
-            ...(inspected.token ? { token: inspected.token } : {}),
-            isLoopbackUrl: configuredOrigin ? configuredOrigin.isLoopback : !rawConfigured,
-          };
-        }
+      let raw: string;
+      try {
+        raw = fs.readFileSync(cfg, 'utf8');
+      } catch {
         continue;
       }
+      const inspected = inspectClientConfigContent(def, raw, cfg);
+      if (!inspected.present) continue;
 
-      // HTTP transport: entry must specify a URL whose origin/port matches this Hub and valid token
-      const configuredOrigin = parseNormalizedHubOrigin(inspected.url);
-      const urlMatches = Boolean(
-        inspected.hasUrl && configuredOrigin && expectedOrigin && configuredOrigin.key === expectedOrigin.key,
-      );
-      if (urlMatches && tokenMatches) {
-        return {
-          present: true,
-          connected: true,
-          needsUpgrade: false,
-          ...(inspected.url ? { configuredHubUrl: inspected.url } : {}),
-          ...(inspected.token ? { token: inspected.token } : {}),
-          isLoopbackUrl: configuredOrigin ? configuredOrigin.isLoopback : false,
-        };
-      }
-      if (!fallbackStale) {
-        fallbackStale = {
-          ...(inspected.url ? { configuredHubUrl: inspected.url } : {}),
-          ...(inspected.token ? { token: inspected.token } : {}),
-          isLoopbackUrl: configuredOrigin ? configuredOrigin.isLoopback : false,
-        };
+      const { commandBroken, scriptBroken } = this.checkStdioPathsBroken(def, inspected);
+      const step = evaluateClientEntryStep(evalState, {
+        transport: def.transport,
+        inspected,
+        expectedOrigin,
+        expectedToken,
+        commandBroken,
+        scriptBroken,
+      });
+      evalState = step.state;
+      if (step.matched) {
+        return step.matched;
       }
     }
 
-    if (fallbackStale) {
-      return {
-        present: true,
-        connected: false,
-        needsUpgrade: true,
-        ...(fallbackStale.configuredHubUrl ? { configuredHubUrl: fallbackStale.configuredHubUrl } : {}),
-        ...(fallbackStale.token ? { token: fallbackStale.token } : {}),
-        isLoopbackUrl: fallbackStale.isLoopbackUrl,
-      };
-    }
-
-    return {
-      present: false,
-      connected: false,
-      needsUpgrade: false,
-      isLoopbackUrl: false,
-    };
+    return finalizeClientEntryEvaluation(evalState);
   }
 
   hasAnyInstalledEntry(id: HostMcpClientId): boolean {
@@ -1621,6 +1650,12 @@ export class HostMcpRegistry {
     return true;
   }
 
+  private resolveClientLastSeenAt(id: HostMcpClientId): number | null | undefined {
+    return typeof this.getClientLastSeenAt === 'function'
+      ? (this.getClientLastSeenAt(id) ?? null)
+      : undefined;
+  }
+
   private async buildClientStatusAsync(
     d: HostMcpClientDef,
     tokenOverride?: string,
@@ -1629,53 +1664,29 @@ export class HostMcpRegistry {
     const primaryConfigPath = await this.configPathForAsync(d.id);
     const entry = await this.inspectClientEntryAsync(d.id, primaryConfigPath, tokenOverride);
     const detected = await this.isDetectedAsync(d.id, primaryConfigPath, entry.anyConfigFileExists);
-    const configured = entry.connected;
-    const hasLiveLookup = typeof this.getClientLastSeenAt === 'function';
-    const lastSeenAt = hasLiveLookup ? (this.getClientLastSeenAt?.(d.id) ?? null) : undefined;
-    return {
-      id: d.id,
-      name: d.name,
-      userId: d.id,
-      transport: d.transport,
+    return assembleClientStatus({
+      def: d,
+      ctx,
+      primaryConfigPath,
       detected,
-      configured,
-      connected: configured,
-      ...(hasLiveLookup ? { liveHandshake: Boolean(lastSeenAt), lastSeenAt } : {}),
-      ...(entry.needsUpgrade ? { needsUpgrade: true } : {}),
-      ...(entry.needsUpgrade && entry.configuredHubUrl
-        ? { configuredHubUrl: entry.configuredHubUrl }
-        : {}),
-      serverName: SERVER_KEY,
-      configPath: primaryConfigPath,
-      endpoint: ctx.endpoint,
-      manualCommand: d.buildManualCommand(ctx),
-    };
+      entry,
+      lastSeenAt: this.resolveClientLastSeenAt(d.id),
+    });
   }
 
   private buildClientStatus(d: HostMcpClientDef, tokenOverride?: string): HostMcpClientStatus {
     const ctx = this.buildCtx(d.id, tokenOverride);
+    const primaryConfigPath = this.configPathFor(d.id);
     const entry = this.inspectClientEntry(d.id, tokenOverride);
-    const configured = entry.connected;
-    const hasLiveLookup = typeof this.getClientLastSeenAt === 'function';
-    const lastSeenAt = hasLiveLookup ? (this.getClientLastSeenAt?.(d.id) ?? null) : undefined;
-    return {
-      id: d.id,
-      name: d.name,
-      userId: d.id,
-      transport: d.transport,
-      detected: this.isDetected(d.id),
-      configured,
-      connected: configured,
-      ...(hasLiveLookup ? { liveHandshake: Boolean(lastSeenAt), lastSeenAt } : {}),
-      ...(entry.needsUpgrade ? { needsUpgrade: true } : {}),
-      ...(entry.needsUpgrade && entry.configuredHubUrl
-        ? { configuredHubUrl: entry.configuredHubUrl }
-        : {}),
-      serverName: SERVER_KEY,
-      configPath: this.configPathFor(d.id),
-      endpoint: ctx.endpoint,
-      manualCommand: d.buildManualCommand(ctx),
-    };
+    const detected = this.isDetected(d.id);
+    return assembleClientStatus({
+      def: d,
+      ctx,
+      primaryConfigPath,
+      detected,
+      entry,
+      lastSeenAt: this.resolveClientLastSeenAt(d.id),
+    });
   }
 
   listClients(): HostMcpClientStatus[] {
@@ -1831,9 +1842,7 @@ export class HostMcpRegistry {
       writeFileAtomic(cfg, `${JSON.stringify(obj, null, 2)}\n`);
 
       // Clean stale hi0 entries from any alternate config paths (e.g. legacy Antigravity v1 when v2 is active)
-      const keyPaths: Array<readonly string[]> = [];
-      if (def.jsonKeyPath) keyPaths.push(def.jsonKeyPath);
-      if (def.altJsonKeyPaths) keyPaths.push(...def.altJsonKeyPaths);
+      const keyPaths = getJsonKeyPaths(def);
       for (const altCfg of this.allConfigPathsFor(id)) {
         if (altCfg === cfg || !fs.existsSync(altCfg)) continue;
         try {
@@ -1861,9 +1870,7 @@ export class HostMcpRegistry {
         writeFileAtomic(cfg, next);
       } else {
         const obj = readJsonObject(cfg);
-        const keyPaths: Array<readonly string[]> = [];
-        if (def.jsonKeyPath) keyPaths.push(def.jsonKeyPath);
-        if (def.altJsonKeyPaths) keyPaths.push(...def.altJsonKeyPaths);
+        const keyPaths = getJsonKeyPaths(def);
         if (deleteNestedServerEntry(obj, keyPaths)) {
           writeFileAtomic(cfg, `${JSON.stringify(obj, null, 2)}\n`);
         }

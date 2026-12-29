@@ -1,6 +1,7 @@
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { downloadVerifiedFile } from './download-manager.js';
+import { proxyFetch } from './proxy-fetch.js';
 import {
   WSL2_MODERN_MSI_GITHUB_URL,
   WSL2_MODERN_MSI_MIRROR_URL,
@@ -115,7 +116,7 @@ export class WslRuntimeInstaller {
     this.upstreamUrl = options.upstreamUrl ?? WSL2_MODERN_MSI_GITHUB_URL;
     this.expectedSha256 = (options.expectedSha256 ?? WSL2_MODERN_MSI_SHA256).toLowerCase();
     this.expectedSizeBytes = options.expectedSizeBytes ?? WSL2_MODERN_MSI_SIZE_BYTES;
-    this.fetchFn = options.fetchFn ?? fetch;
+    this.fetchFn = options.fetchFn ?? proxyFetch;
     this.installMsiFn = options.installMsiFn;
     this.removeFileFn = options.removeFileFn ?? defaultRemoveMsiFile;
     this.cleanupRetryDelaysMs = options.cleanupRetryDelaysMs

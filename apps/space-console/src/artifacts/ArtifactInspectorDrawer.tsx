@@ -88,7 +88,9 @@ export function ArtifactInspectorDrawer({
   const [pendingDiscardAction, setPendingDiscardAction] = useState<
     { kind: 'close' } | { kind: 'select-file'; path: string } | null
   >(null);
-  const { copied: copiedSrc, copy: copySrc } = useCopyFeedback(1400);
+  const { copied: copiedSrc, copy: copySrc } = useCopyFeedback(1400, {
+    announceMessage: () => t('artifact.source.copied'),
+  });
 
   // Diff state
   const latestVer = versions[versions.length - 1]?.n ?? activeVersion;
@@ -221,6 +223,9 @@ export function ArtifactInspectorDrawer({
     else if (tab === 'comments') void loadComments();
     else if (tab === 'db') void loadDb();
   }, [tab, loadSources, loadDiff, loadComments, loadDb]);
+
+  const editingRowActive =
+    editingDocPath !== null && dbDocs.some((doc) => doc.path === editingDocPath);
 
   useEffect(() => {
     setIsEditingSource(false);
@@ -752,7 +757,11 @@ export function ArtifactInspectorDrawer({
                 rows={3}
                 value={draftText}
                 placeholder={t('artifact.comments.placeholder')}
-                onChange={(ev) => setDraftText(ev.target.value)}
+                error={commentError ?? undefined}
+                onChange={(ev) => {
+                  setDraftText(ev.target.value);
+                  if (commentError) setCommentError(null);
+                }}
               />
               <div className="hi0-art-comment-actions">
                 <Button
@@ -777,8 +786,11 @@ export function ArtifactInspectorDrawer({
                   <span>{t('artifact.comments.add')}</span>
                 </Button>
               </div>
-              {commentNotice ? <div className="hi0-art-status-msg">{commentNotice}</div> : null}
-              {commentError ? <div className="hi0-art-error-msg">{commentError}</div> : null}
+              {commentNotice ? (
+                <div className="hi0-art-status-msg" role="status" aria-live="polite">
+                  {commentNotice}
+                </div>
+              ) : null}
             </div>
 
             {threads.length === 0 ? (
@@ -860,7 +872,11 @@ export function ArtifactInspectorDrawer({
                 ) : null}
               </div>
             </div>
-            {dbError ? <div className="hi0-art-error-msg">{dbError}</div> : null}
+            {dbError && !editingRowActive ? (
+              <div className="hi0-art-error-msg" role="alert">
+                {dbError}
+              </div>
+            ) : null}
             {dbDocs.length === 0 ? (
               <div className="hi0-art-empty-hint">{t('artifact.db.empty')}</div>
             ) : (
@@ -912,7 +928,11 @@ export function ArtifactInspectorDrawer({
                           hideLabel
                           rows={6}
                           value={editingDocJson}
-                          onChange={(ev) => setEditingDocJson(ev.target.value)}
+                          error={dbError ?? undefined}
+                          onChange={(ev) => {
+                            setEditingDocJson(ev.target.value);
+                            if (dbError) setDbError(null);
+                          }}
                         />
                       ) : (
                         <pre className="hi0-art-code-pre">

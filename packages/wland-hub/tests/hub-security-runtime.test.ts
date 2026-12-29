@@ -73,9 +73,11 @@ import { SpaceConfigManager } from '../src/space-config.js';
 import { AppleContainerVmDriver } from '../src/vm-driver.js';
 import { WslVmDriver } from '../src/wsl-vm-driver.js';
 
+const PYTHON_BIN = process.platform === 'win32' ? 'python' : 'python3';
+
 function localPythonSpawnSpec(runnerPyCode: string, _cwd: string) {
   return {
-    command: 'python3',
+    command: PYTHON_BIN,
     args: ['-u', '-c', runnerPyCode],
     env: process.env,
   };
@@ -311,7 +313,7 @@ test('P0-6 & P0-8: VmDriver boot HI0_EGRESS_* env vars and UTF-8 safe 4MiB execS
       }
       protected override buildShellExecSpec(command: string, _resolvedCwd: string) {
         return {
-          command: 'python3',
+          command: PYTHON_BIN,
           args: ['-c', command],
           env: process.env,
         };
@@ -383,7 +385,7 @@ except Exception as e:
 
     // 3. Host-side oversized NDJSON line discard state machine on CodeModeDispatcher (> 4MiB raw __HI0_RPC_REQ__ frame)
     const rawOversizedDispatcher = new CodeModeDispatcher(() => ({
-      command: 'python3',
+      command: PYTHON_BIN,
       args: [
         '-u',
         '-c',

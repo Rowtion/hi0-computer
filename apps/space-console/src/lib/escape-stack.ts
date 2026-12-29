@@ -7,6 +7,7 @@ import { useEffect, useRef } from 'react';
 export const ESCAPE_LAYER_PRIORITY = {
   SYSTEM_CONTEXT_MENU: 6100,
   ONBOARDING: 6000,
+  DIALOG_MODAL: 5000,
   LAUNCHER: 4500,
   SETTINGS_CONFIRM: 4460,
   SETTINGS_MODAL: 4450,
@@ -27,6 +28,7 @@ export const ESCAPE_LAYER_PRIORITY = {
 export interface EscapeStack {
   register: (priority: number, onDismiss: (ev: KeyboardEvent) => boolean | void) => () => void;
   hasHigherLayer: (priority: number) => boolean;
+  dispatch: (ev?: KeyboardEvent) => boolean;
   size: () => number;
 }
 
@@ -35,6 +37,30 @@ interface EscapeLayerEntry {
   priority: number;
   seq: number;
   onDismiss: (ev: KeyboardEvent) => boolean | void;
+}
+
+function createSyntheticEscapeEvent(): KeyboardEvent {
+  if (typeof KeyboardEvent === 'function') {
+    return new KeyboardEvent('keydown', { key: 'Escape', cancelable: true });
+  }
+  let prevented = false;
+  return {
+    type: 'keydown',
+    key: 'Escape',
+    isComposing: false,
+    shiftKey: false,
+    ctrlKey: false,
+    altKey: false,
+    metaKey: false,
+    target: null,
+    get defaultPrevented() {
+      return prevented;
+    },
+    preventDefault() {
+      prevented = true;
+    },
+    stopImmediatePropagation() {},
+  } as unknown as KeyboardEvent;
 }
 
 /**
@@ -55,8 +81,7 @@ export function createEscapeStack(
   let nextSeq = 0;
   let attached = false;
 
-  const handleKeyDown = (event: Event) => {
-    const ev = event as KeyboardEvent;
+  const dispatch = (ev: KeyboardEvent = createSyntheticEscapeEvent()): boolean => {
     if (
       ev.key !== 'Escape' ||
       ev.defaultPrevented ||
@@ -66,7 +91,7 @@ export function createEscapeStack(
       ev.altKey ||
       ev.metaKey
     ) {
-      return;
+      return false;
     }
 
     if (typeof document !== 'undefined') {
@@ -76,7 +101,7 @@ export function createEscapeStack(
         targetEl?.closest?.('[data-keyboard-captured="true"]') ||
         activeEl?.closest?.('[data-keyboard-captured="true"]')
       ) {
-        return;
+        return false;
       }
     }
 
@@ -91,7 +116,7 @@ export function createEscapeStack(
       }
     }
 
-    if (!top) return;
+    if (!top) return false;
 
     if (typeof document !== 'undefined') {
       const isRegisteredMenuLayer =
@@ -106,22 +131,27 @@ export function createEscapeStack(
           '[data-radix-popper-content-wrapper] [role="menu"], [data-radix-popper-content-wrapper] [role="listbox"]',
         )
       ) {
-        return;
+        return false;
       }
       if (
-        top.priority < 5000 &&
+        top.priority < ESCAPE_LAYER_PRIORITY.DIALOG_MODAL &&
         document.querySelector(
           '[role="dialog"]:not(.hi0-macset-shell):not(.hi0-macset__confirm-modal):not(.hi0-ql-backdrop):not(.hi0-stmp__popover):not(.hi0-os-ob-dialog), [role="alertdialog"]:not(.hi0-macset__confirm-modal)',
         )
       ) {
-        return;
+        return false;
       }
     }
 
     const handled = top.onDismiss(ev);
-    if (handled === false) return;
+    if (handled === false) return false;
     ev.preventDefault();
     ev.stopImmediatePropagation?.();
+    return true;
+  };
+
+  const handleKeyDown = (event: Event) => {
+    dispatch(event as KeyboardEvent);
   };
 
   const attachIfNeeded = () => {
@@ -155,6 +185,7 @@ export function createEscapeStack(
       }
       return false;
     },
+    dispatch,
     size() {
       return layers.size;
     },
@@ -162,6 +193,15 @@ export function createEscapeStack(
 }
 
 const defaultEscapeStack = createEscapeStack();
+
+/**
+ * Programmatically dispatches an Escape dismissal through the shared stack,
+ * applying the same priority ordering and Radix popper/dialog guards as
+ * host `keydown` events (e.g. for Escape forwarded from embedded iframes).
+ */
+export function dispatchEscape(ev?: KeyboardEvent): boolean {
+  return defaultEscapeStack.dispatch(ev);
+}
 
 /**
  * Returns true if any currently active Escape layer has a strictly higher
