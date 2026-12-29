@@ -3669,6 +3669,7 @@ export function SpiritOrbDock({
                     role="tooltip"
                     data-placement={safePoint.tooltipPlacement}
                     data-halign={safePoint.horizontalAlign}
+                    onPointerEnter={scheduleHoverOpen}
                   >
                     <span
                       className="hi0-spirit-dock__hover-dot"
