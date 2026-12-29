@@ -1,16 +1,12 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, rmSync } from 'node:fs';
 import { raceWithTimeout } from './async-timeout.js';
 import { redactSecretText } from './redaction.js';
+import {
+  loadOrCreateProtectedMasterKey,
+  type WindowsVaultProtectionRuntime,
+} from './windows-vault-protection.js';
 
 export interface AesGcmSealedBox {
   alg: 'aes-256-gcm';
@@ -44,32 +40,6 @@ const DEFAULT_FAILURE_BACKOFF_MAX_MS = 60_000;
 
 export const VAULT_UNAVAILABLE_MESSAGE =
   'The system credential vault is temporarily unavailable. Unlock your system keychain or retry in a moment.';
-
-export function safeChmod(targetPath: string, mode: number): void {
-  if (process.platform === 'win32') return;
-  try {
-    chmodSync(targetPath, mode);
-  } catch {
-    // Best-effort POSIX permission hardening
-  }
-}
-
-export function writeAtomicSecure(filePath: string, data: string | Buffer): void {
-  const tmpPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  try {
-    writeFileSync(tmpPath, data, { mode: 0o600 });
-    safeChmod(tmpPath, 0o600);
-    renameSync(tmpPath, filePath);
-    safeChmod(filePath, 0o600);
-  } catch (err) {
-    try {
-      rmSync(tmpPath, { force: true });
-    } catch {
-      // Ignore cleanup errors
-    }
-    throw err;
-  }
-}
 
 export function removeFileBestEffort(filePath: string | null): void {
   if (filePath && existsSync(filePath)) {
@@ -122,16 +92,19 @@ export class Base64MasterKeyLoader {
   private readonly vaultDir: string | null;
   private readonly masterKeyPath: string | null;
   private readonly masterKeyOverride?: Buffer;
+  private readonly vaultProtection?: WindowsVaultProtectionRuntime;
   private cachedMasterKey?: Buffer;
 
   constructor(options: {
     vaultDir: string | null;
     masterKeyPath: string | null;
     masterKeyOverride?: Buffer;
+    vaultProtection?: WindowsVaultProtectionRuntime;
   }) {
     this.vaultDir = options.vaultDir;
     this.masterKeyPath = options.masterKeyPath;
     this.masterKeyOverride = options.masterKeyOverride;
+    this.vaultProtection = options.vaultProtection;
   }
 
   getOrCreate(): Buffer {
@@ -145,21 +118,14 @@ export class Base64MasterKeyLoader {
     }
 
     if (this.masterKeyPath && this.vaultDir) {
-      mkdirSync(this.vaultDir, { recursive: true, mode: 0o700 });
-      safeChmod(this.vaultDir, 0o700);
-      if (existsSync(this.masterKeyPath)) {
-        safeChmod(this.masterKeyPath, 0o600);
-        const raw = readFileSync(this.masterKeyPath, 'utf8').trim();
-        const decoded = Buffer.from(raw, 'base64');
-        if (decoded.length === 32) {
-          this.cachedMasterKey = decoded;
-          return decoded;
-        }
-      }
-      const generated = randomBytes(32);
-      writeAtomicSecure(this.masterKeyPath, generated.toString('base64'));
-      this.cachedMasterKey = generated;
-      return generated;
+      const key = loadOrCreateProtectedMasterKey({
+        vaultDir: this.vaultDir,
+        masterKeyPath: this.masterKeyPath,
+        legacyEncoding: 'base64',
+        runtime: this.vaultProtection,
+      });
+      this.cachedMasterKey = key;
+      return key;
     }
 
     this.cachedMasterKey = randomBytes(32);

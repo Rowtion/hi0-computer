@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import { performance } from 'node:perf_hooks';
 import {
+  classifyNonRetryableLiveError,
   DEFAULT_HI0_LIVE_VOICE,
   GEMINI_LIVE_DEFAULT_MODEL,
   GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
@@ -396,7 +397,7 @@ export async function runLiveClientSession(
       clientWs,
       JSON.stringify({
         type: 'live.error',
-        code: 'missing_api_key',
+        code: 'gemini_api_key_required',
         error: 'Configure your Google Gemini API key in Settings before starting Live Voice.',
       }),
       {
@@ -1314,18 +1315,32 @@ export async function runLiveClientSession(
             : effectivePatch.voice;
         let voiceSwitched = false;
         if (nextVoice) {
-          sendClientJson({
-            type: 'live.voice.changed',
-            sessionId: activeSessionId,
-            voice: nextVoice,
-            timestamp: Date.now(),
-          });
           if (nextVoice !== prevVoice && !cleanedUp) {
             voiceSwitched = await transport.switchVoice(nextVoice, {
               announce: true,
               ...(latestUserSpeechTranscript
                 ? { userTranscript: latestUserSpeechTranscript }
                 : {}),
+            });
+            if (!cleanedUp) {
+              const confirmedVoice = voiceSwitched
+                ? nextVoice
+                : (transport.currentVoiceName ?? prevVoice);
+              if (confirmedVoice) {
+                sendClientJson({
+                  type: 'live.voice.changed',
+                  sessionId: activeSessionId,
+                  voice: confirmedVoice,
+                  timestamp: Date.now(),
+                });
+              }
+            }
+          } else if (!cleanedUp) {
+            sendClientJson({
+              type: 'live.voice.changed',
+              sessionId: activeSessionId,
+              voice: nextVoice,
+              timestamp: Date.now(),
             });
           }
         }
@@ -1362,7 +1377,7 @@ export async function runLiveClientSession(
     minVideoIntervalMs: Math.max(100, Math.floor(visionIntervalMs * 0.85)),
     fetchImpl: deps.fetchImpl ?? proxyFetch,
     onWebRtcRenegotiate: (payload) => {
-      if (cleanedUp || clientWs.readyState !== WebSocket.OPEN) return;
+      if (cleanedUp || !webrtcActiveMode || clientWs.readyState !== WebSocket.OPEN) return;
       sendClientJson({
         type: 'webrtc.renegotiate',
         sessionId: activeSessionId,
@@ -2123,14 +2138,30 @@ export async function runLiveClientSession(
     const resolved =
       normalizeExactHi0VoiceId(requestedVoice) ?? resolveHi0VoiceSelection(requestedVoice, prev);
     if (!resolved) return false;
-    sendClientJson({
-      type: 'live.voice.changed',
-      sessionId: activeSessionId,
-      voice: resolved,
-      timestamp: Date.now(),
+    if (resolved === prev && transport.connected) {
+      sendClientJson({
+        type: 'live.voice.changed',
+        sessionId: activeSessionId,
+        voice: resolved,
+        timestamp: Date.now(),
+      });
+      return true;
+    }
+    const switched = await transport.switchVoice(resolved, {
+      announce: options?.announce !== false,
     });
-    if (resolved === prev && transport.connected) return true;
-    return transport.switchVoice(resolved, { announce: options?.announce !== false });
+    if (!cleanedUp) {
+      const confirmedVoice = switched ? resolved : (transport.currentVoiceName ?? prev);
+      if (confirmedVoice) {
+        sendClientJson({
+          type: 'live.voice.changed',
+          sessionId: activeSessionId,
+          voice: confirmedVoice,
+          timestamp: Date.now(),
+        });
+      }
+    }
+    return switched;
   };
 
   const notifySessionSystemText = (text: string): boolean => {
@@ -2160,6 +2191,8 @@ export async function runLiveClientSession(
 
   const resetSessionState = (): void => {
     rollingOutputByQuery.clear();
+    suppressedRefusalQueryIds.clear();
+    muteNextReplyAudio = false;
     latestUserSpeechTranscript = '';
     transcriptDeduper.reset();
     clearPartialDirectionTimer();
@@ -2723,6 +2756,8 @@ export async function runLiveClientSession(
     switch (ev.type) {
       case 'audio.ready': {
         upstreamReadyLogged = true;
+        muteNextReplyAudio = false;
+        suppressedRefusalQueryIds.clear();
         sendClientJson({
           type: 'live.ready',
           sessionId: activeSessionId,
@@ -3279,6 +3314,7 @@ export async function runLiveClientSession(
         return;
       }
       case 'audio.turn_idle': {
+        muteNextReplyAudio = false;
         sendClientJson({
           type: 'live.turn_idle',
           sessionId: activeSessionId,
@@ -3313,10 +3349,12 @@ export async function runLiveClientSession(
         return;
       }
       case 'audio.error': {
+        const safeErr = redactSecretText(ev.error);
+        const fatal = classifyNonRetryableLiveError({ message: safeErr });
         sendClientJson({
           type: 'live.error',
-          code: 'upstream_error',
-          error: redactSecretText(ev.error),
+          code: fatal?.code ?? 'upstream_error',
+          error: safeErr,
         });
         return;
       }
@@ -3331,7 +3369,11 @@ export async function runLiveClientSession(
             closeKind,
             ...(ev.code !== undefined ? { code: ev.code } : {}),
           });
-          const wsCloseCode = closeKind === 'abnormal' ? 1011 : 1000;
+          const fatal =
+            closeKind === 'abnormal'
+              ? classifyNonRetryableLiveError({ code: ev.code, message: safeReason })
+              : null;
+          const wsCloseCode = closeKind === 'abnormal' ? (fatal?.wsCloseCode ?? 1011) : 1000;
           const wsCloseReason =
             closeKind === 'abnormal'
               ? safeReason || 'Upstream live transport closed abnormally'
@@ -3416,13 +3458,14 @@ export async function runLiveClientSession(
       );
     } catch (err) {
       const safeErr = redactSecretText(err instanceof Error ? err.message : String(err));
+      const fatal = classifyNonRetryableLiveError({ message: safeErr });
       if (!cleanedUp) {
         sendClientJson({
           type: 'live.error',
-          code: 'attach_failed',
+          code: fatal?.code ?? 'attach_failed',
           error: safeErr,
         });
-        await teardownClient({ code: 1011, reason: safeErr });
+        await teardownClient({ code: fatal?.wsCloseCode ?? 1011, reason: safeErr });
       }
       return;
     }

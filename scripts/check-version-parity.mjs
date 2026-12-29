@@ -4,9 +4,15 @@
  *
  * Compares the target release version against:
  *   - package.json
+ *   - apps/space-console/package.json
+ *   - packages/hi0-managed-agent/package.json
+ *   - packages/mcp-server/package.json
+ *   - packages/protocol/package.json
+ *   - packages/share-worker/package.json
  *   - packages/wland-hub/package.json
  *   - apps/win-shell/Cargo.toml ([package] version)
  *   - apps/win-shell/resources/Hi0.exe.manifest (assemblyIdentity version in X.Y.Z.0 format)
+ *   - apps/win-installer/hi0-setup.iss (#define MyAppVersion and #define MyAppFileVersion)
  */
 
 import { existsSync, readFileSync } from 'node:fs';
@@ -67,11 +73,33 @@ function readWinManifestVersion(filePath) {
   return match[1].trim();
 }
 
+function readInnoDefine(filePath, name) {
+  const raw = readFileSync(filePath, 'utf8');
+  const defineRe = new RegExp(`^\\s*#define\\s+${name}\\s+"([^"]*)"(?:\\s*;.*)?\\s*$`);
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const match = defineRe.exec(rawLine);
+    if (match) {
+      const value = match[1].trim();
+      if (!value) {
+        throw new Error(`Empty #define ${name} in ${filePath}`);
+      }
+      return value;
+    }
+  }
+  throw new Error(`Missing #define ${name} in ${filePath}`);
+}
+
 function checkVersionParity({ rootDir = DEFAULT_ROOT, expectedVersion = '' } = {}) {
   const rootPkgPath = join(rootDir, 'package.json');
+  const spaceConsolePkgPath = join(rootDir, 'apps', 'space-console', 'package.json');
+  const managedAgentPkgPath = join(rootDir, 'packages', 'hi0-managed-agent', 'package.json');
+  const mcpServerPkgPath = join(rootDir, 'packages', 'mcp-server', 'package.json');
+  const protocolPkgPath = join(rootDir, 'packages', 'protocol', 'package.json');
+  const shareWorkerPkgPath = join(rootDir, 'packages', 'share-worker', 'package.json');
   const hubPkgPath = join(rootDir, 'packages', 'wland-hub', 'package.json');
   const cargoTomlPath = join(rootDir, 'apps', 'win-shell', 'Cargo.toml');
   const winManifestPath = join(rootDir, 'apps', 'win-shell', 'resources', 'Hi0.exe.manifest');
+  const innoSetupPath = join(rootDir, 'apps', 'win-installer', 'hi0-setup.iss');
 
   const rootVersion = readJsonVersion(rootPkgPath);
   const targetVersion = String(expectedVersion || rootVersion).trim();
@@ -81,6 +109,36 @@ function checkVersionParity({ rootDir = DEFAULT_ROOT, expectedVersion = '' } = {
     {
       relPath: 'package.json',
       absPath: rootPkgPath,
+      expected: targetVersion,
+      read: readJsonVersion,
+    },
+    {
+      relPath: 'apps/space-console/package.json',
+      absPath: spaceConsolePkgPath,
+      expected: targetVersion,
+      read: readJsonVersion,
+    },
+    {
+      relPath: 'packages/hi0-managed-agent/package.json',
+      absPath: managedAgentPkgPath,
+      expected: targetVersion,
+      read: readJsonVersion,
+    },
+    {
+      relPath: 'packages/mcp-server/package.json',
+      absPath: mcpServerPkgPath,
+      expected: targetVersion,
+      read: readJsonVersion,
+    },
+    {
+      relPath: 'packages/protocol/package.json',
+      absPath: protocolPkgPath,
+      expected: targetVersion,
+      read: readJsonVersion,
+    },
+    {
+      relPath: 'packages/share-worker/package.json',
+      absPath: shareWorkerPkgPath,
       expected: targetVersion,
       read: readJsonVersion,
     },
@@ -101,6 +159,18 @@ function checkVersionParity({ rootDir = DEFAULT_ROOT, expectedVersion = '' } = {
       absPath: winManifestPath,
       expected: expectedWinVersion,
       read: readWinManifestVersion,
+    },
+    {
+      relPath: 'apps/win-installer/hi0-setup.iss (MyAppVersion)',
+      absPath: innoSetupPath,
+      expected: targetVersion,
+      read: (filePath) => readInnoDefine(filePath, 'MyAppVersion'),
+    },
+    {
+      relPath: 'apps/win-installer/hi0-setup.iss (MyAppFileVersion)',
+      absPath: innoSetupPath,
+      expected: expectedWinVersion,
+      read: (filePath) => readInnoDefine(filePath, 'MyAppFileVersion'),
     },
   ];
 
@@ -178,7 +248,7 @@ if (isMain) {
     const opts = parseCliArgs(process.argv.slice(2));
     const res = assertVersionParity(opts);
     console.log(
-      `Version parity OK: v${res.version} (package.json, packages/wland-hub/package.json, apps/win-shell/Cargo.toml, Hi0.exe.manifest=${res.winFileVersion})`,
+      `Version parity OK: v${res.version} (package.json, 6 workspace packages, apps/win-shell/Cargo.toml, Hi0.exe.manifest=${res.winFileVersion}, hi0-setup.iss=${res.version}/${res.winFileVersion})`,
     );
   } catch (err) {
     console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);

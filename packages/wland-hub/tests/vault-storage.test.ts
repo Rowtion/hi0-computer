@@ -17,11 +17,10 @@ import { GeminiKeyVault } from '../src/gemini-key-vault.js';
 import {
   Base64MasterKeyLoader,
   resolveNativeBackend,
-  safeChmod,
   sealAesGcmBox,
   unsealAesGcmBox,
-  writeAtomicSecure,
 } from '../src/vault-storage.js';
+import { writeAtomicSecure } from '../src/windows-vault-protection.js';
 
 test('sealAesGcmBox and unsealAesGcmBox round-trip with and without AAD and reject tampering', () => {
   const key = randomBytes(32);
@@ -90,8 +89,8 @@ test('Base64MasterKeyLoader and GeminiKeyVault enforce 0o700/0o600 permissions a
     writeFileSync(geminiMasterKey, randomBytes(32).toString('base64'), { mode: 0o644 });
     mkdirSync(geminiEnvelopeDir, { mode: 0o700 });
     if (process.platform !== 'win32') {
-      safeChmod(geminiVaultDir, 0o755);
-      safeChmod(geminiMasterKey, 0o644);
+      chmodSync(geminiVaultDir, 0o755);
+      chmodSync(geminiMasterKey, 0o644);
     }
 
     const vault = new GeminiKeyVault({ baseDataDir: geminiRoot });

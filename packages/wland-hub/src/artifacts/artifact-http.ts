@@ -148,6 +148,20 @@ function lookupStaticMime(filePath: string): string {
   }
 }
 
+function normalizeBaseMimeType(mimeType: string): string {
+  return (mimeType.split(';', 1)[0] ?? '').trim().toLowerCase();
+}
+
+function isActiveXmlOrSvgMimeType(mimeType: string): boolean {
+  const base = normalizeBaseMimeType(mimeType);
+  return (
+    base === 'image/svg+xml' ||
+    base === 'application/xml' ||
+    base === 'application/xhtml+xml' ||
+    base === 'text/xml'
+  );
+}
+
 function sendJsonResponse(
   res: ServerResponse,
   status: number,
@@ -543,12 +557,18 @@ export class ArtifactHttpController {
       'ETag': `"${ref.id}-v${read.version.n}"`,
     };
 
+    const docOrigin = url.origin && url.origin !== 'null' ? url.origin : previewOrigin;
+    const originSrc = docOrigin === "'self'" ? "'self'" : `'self' ${docOrigin}`;
+
     if (isHtml) {
-      const docOrigin = url.origin && url.origin !== 'null' ? url.origin : previewOrigin;
-      const originSrc = docOrigin === "'self'" ? "'self'" : `'self' ${docOrigin}`;
       headers['Content-Security-Policy'] =
         `default-src ${originSrc} data: blob:; script-src 'unsafe-inline' 'wasm-unsafe-eval' ${originSrc} blob:; worker-src ${originSrc} blob:; style-src 'unsafe-inline' ${originSrc}; img-src ${originSrc} data: blob:; font-src ${originSrc} data:; media-src ${originSrc} data: blob:; connect-src ${originSrc} data: blob:; object-src 'none'; base-uri 'self'; frame-ancestors ${frameAncestors}`;
       headers['Permissions-Policy'] = 'fullscreen=*, autoplay=*, clipboard-write=*';
+    } else if (isActiveXmlOrSvgMimeType(contentType)) {
+      headers['Content-Security-Policy'] =
+        `default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src ${originSrc} data: blob:; font-src ${originSrc} data:; connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'; frame-ancestors ${frameAncestors}`;
+    } else if (extraAncestors.length > 0) {
+      headers['Content-Security-Policy'] = `frame-ancestors ${frameAncestors}`;
     }
 
     res.writeHead(200, headers);

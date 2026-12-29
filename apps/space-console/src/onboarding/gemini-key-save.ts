@@ -29,6 +29,8 @@ interface RunDirectWakeWithGeminiActivationOptions {
   reconfigureMode: boolean;
   geminiVoiceAlreadyReady: boolean;
   activeProviderConfigured: boolean;
+  spaceInitialized?: boolean;
+  ensureSpaceInitialized?: () => Promise<boolean>;
   onPrepareVoiceBootstrap?: (opts?: { silent?: boolean }) => void;
   onCancelVoiceBootstrapPrep?: () => void;
   onStartSaving: () => void;
@@ -40,6 +42,27 @@ interface RunDirectWakeWithGeminiActivationOptions {
   networkError: string;
   onActivated: (resolvedModel: string) => Promise<void> | void;
   onProceed: () => void;
+}
+
+/**
+ * Resolves the Gemini model for Act 0 wake using `discoveredModels` returned by
+ * `POST /api/gemini/key`, falling back to `fallbackFetchModels` only when the
+ * validation response did not include any discovered models.
+ */
+export async function resolveOnboardingGeminiModel(
+  discoveredModels: readonly string[] | undefined,
+  fallbackFetchModels: () => Promise<DirectWakeModelProbeResult>,
+): Promise<string> {
+  const fromResponse = Array.isArray(discoveredModels)
+    ? discoveredModels
+        .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+        .map((id) => ({ id: id.trim() }))
+    : [];
+  if (fromResponse.length > 0) {
+    return resolveGeminiModelFromDiscovered(fromResponse).model;
+  }
+  const probeRes = await fallbackFetchModels();
+  return resolveGeminiModelFromDiscovered(probeRes.ok ? probeRes.models : []).model;
 }
 
 /**
@@ -93,6 +116,8 @@ export async function runDirectWakeWithGeminiActivation(
     reconfigureMode,
     geminiVoiceAlreadyReady,
     activeProviderConfigured,
+    spaceInitialized,
+    ensureSpaceInitialized,
     onPrepareVoiceBootstrap,
     onCancelVoiceBootstrapPrep,
     onStartSaving,
@@ -106,7 +131,10 @@ export async function runDirectWakeWithGeminiActivation(
     onProceed,
   } = options;
 
-  if (!geminiVoiceAlreadyReady || activeProviderConfigured) {
+  const needsGeminiActivation = geminiVoiceAlreadyReady && !activeProviderConfigured;
+  const needsSpaceInit = !reconfigureMode && !spaceInitialized && Boolean(ensureSpaceInitialized);
+
+  if (!needsGeminiActivation && !needsSpaceInit) {
     onProceed();
     return true;
   }
@@ -118,25 +146,38 @@ export async function runDirectWakeWithGeminiActivation(
 
   onStartSaving();
   try {
-    const probeRes = await fetchModels();
-    const { model: resolvedModel } = resolveGeminiModelFromDiscovered(
-      probeRes.ok ? probeRes.models : [],
-    );
+    if (needsGeminiActivation) {
+      const probeRes = await fetchModels();
+      const { model: resolvedModel } = resolveGeminiModelFromDiscovered(
+        probeRes.ok ? probeRes.models : [],
+      );
 
-    const saveResult = await saveOnboardingGeminiKey(
-      resolvedModel,
-      fetchFn,
-      fallbackError,
-    );
-    if (!saveResult.ok) {
-      if (!reconfigureMode) {
-        onCancelVoiceBootstrapPrep?.();
+      const saveResult = await saveOnboardingGeminiKey(
+        resolvedModel,
+        fetchFn,
+        fallbackError,
+      );
+      if (!saveResult.ok) {
+        if (!reconfigureMode) {
+          onCancelVoiceBootstrapPrep?.();
+        }
+        onError(saveResult.error, null);
+        return false;
       }
-      onError(saveResult.error, null);
-      return false;
+
+      await onActivated(resolvedModel);
     }
 
-    await onActivated(resolvedModel);
+    if (needsSpaceInit && ensureSpaceInitialized) {
+      const spaceReady = await ensureSpaceInitialized();
+      if (!spaceReady) {
+        if (!reconfigureMode) {
+          onCancelVoiceBootstrapPrep?.();
+        }
+        return false;
+      }
+    }
+
     onProceed();
     return true;
   } catch {

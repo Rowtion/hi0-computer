@@ -147,6 +147,7 @@ export interface StagedRuntimeUpdateState {
   uncompressedSizeBytes?: number | null;
   compression: RuntimeArchiveCompression;
   stagedAt: string;
+  failedImportAttempts?: number;
 }
 
 export interface RuntimeBootstrapStartOptions {
@@ -239,6 +240,7 @@ function isAllowedRuntimeDownloadUrl(rawUrl: string): boolean {
 }
 export const RUNTIME_IMAGE_STATE_FILENAME = 'runtime-image-state.json';
 export const STAGED_RUNTIME_UPDATE_FILENAME = 'runtime-staged-update.json';
+const MAX_STAGED_IMPORT_ATTEMPTS = 2;
 const MIN_RECOMMENDED_RUNTIME_VERSION = '1.1.0';
 export const APPLE_CONTAINER_RELEASES_URL = 'https://github.com/apple/container/releases';
 const WSL2_INSTALL_DOCS_URL = 'https://learn.microsoft.com/windows/wsl/install';
@@ -745,11 +747,13 @@ export class RuntimeBootstrapManager {
   private inflight: Promise<RuntimeBootstrapSnapshot> | null = null;
   private activeAbortController: AbortController | null = null;
   private runGeneration = 0;
+  private startRequestSeq = 0;
   private vmReconfiguring = false;
   private vhdxDisabledForSession = false;
   private backgroundUpdateAbortController: AbortController | null = null;
   private backgroundUpdatePromise: Promise<void> | null = null;
   private backgroundUpdateGeneration = 0;
+  private readonly failedStagedImportSha256s = new Set<string>();
 
   constructor(options: RuntimeBootstrapManagerOptions) {
     this.driver = options.driver;
@@ -974,6 +978,12 @@ export class RuntimeBootstrapManager {
             : 'none',
         stagedAt:
           typeof parsed.stagedAt === 'string' ? parsed.stagedAt : new Date(0).toISOString(),
+        failedImportAttempts:
+          typeof parsed.failedImportAttempts === 'number' &&
+          Number.isInteger(parsed.failedImportAttempts) &&
+          parsed.failedImportAttempts > 0
+            ? parsed.failedImportAttempts
+            : 0,
       };
     } catch {
       return null;
@@ -1135,6 +1145,7 @@ export class RuntimeBootstrapManager {
     imagePresent?: boolean | null;
     containerCliInstalled?: boolean | null;
   }): RuntimeBootstrapSnapshot {
+    this.startRequestSeq += 1;
     this.cancel();
     this.runGeneration += 1;
     this.vmReconfiguring = false;
@@ -1237,25 +1248,52 @@ export class RuntimeBootstrapManager {
   }
 
   async start(opts: RuntimeBootstrapStartOptions = {}): Promise<RuntimeBootstrapSnapshot> {
-    if (this.inflight) {
-      if (!opts.forceRetry) {
-        return this.inflight;
+    const requestSeq = opts.forceRetry ? ++this.startRequestSeq : this.startRequestSeq;
+
+    while (true) {
+      if (this.inflight) {
+        if (!opts.forceRetry) {
+          return this.inflight;
+        }
+        // Abort a stalled/active run before starting a fresh retry
+        const pendingInflight = this.inflight;
+        this.cancel();
+        await pendingInflight.catch(() => undefined);
+        if (requestSeq !== this.startRequestSeq) {
+          return this.inflight ?? this.getSnapshot();
+        }
+        continue;
       }
-      // Abort a stalled/active run before starting a fresh retry
-      this.cancel();
-      await this.inflight.catch(() => undefined);
+
+      if (this.state.phase === 'ready' && !opts.forceRetry) {
+        return this.getSnapshot();
+      }
+
+      if (this.backgroundUpdatePromise) {
+        const pendingBackgroundUpdate = this.backgroundUpdatePromise;
+        this.cancelBackgroundUpdate();
+        await pendingBackgroundUpdate.catch(() => undefined);
+        if (requestSeq !== this.startRequestSeq) {
+          return this.inflight ?? this.getSnapshot();
+        }
+        continue;
+      }
+
+      break;
     }
-    if (this.state.phase === 'ready' && !opts.forceRetry) {
-      return this.getSnapshot();
+
+    if (requestSeq !== this.startRequestSeq) {
+      return this.inflight ?? this.getSnapshot();
     }
-    if (this.backgroundUpdatePromise) {
-      this.cancelBackgroundUpdate();
-      await this.backgroundUpdatePromise.catch(() => undefined);
-    }
+
     if (opts.forceRetry) {
       this.driver.invalidateProbeCache?.();
     }
     const gen = ++this.runGeneration;
+    if (this.activeAbortController) {
+      this.activeAbortController.abort(new Error('Bootstrap superseded'));
+      this.activeAbortController = null;
+    }
     const controller = new AbortController();
     this.activeAbortController = controller;
     const job = this.run(opts, controller.signal, gen).finally(() => {
@@ -1491,6 +1529,16 @@ export class RuntimeBootstrapManager {
           stagedUpdateVersion: null,
           stagedUpdateSha256: null,
         });
+      } else if ((staged.failedImportAttempts ?? 0) >= MAX_STAGED_IMPORT_ATTEMPTS) {
+        // Staged archive already exhausted its import retry budget; clear it and boot local image
+        this.failedStagedImportSha256s.add(staged.sha256);
+        this.clearStagedUpdateFiles(staged);
+        this.patch({
+          backgroundUpdateStatus: 'idle',
+          stagedUpdateReady: false,
+          stagedUpdateVersion: null,
+          stagedUpdateSha256: null,
+        });
       } else {
         this.patch({ phase: 'verifying', speedBps: 0, etaSec: null });
         let actualSha = '';
@@ -1522,6 +1570,7 @@ export class RuntimeBootstrapManager {
           let importInputPath = stagedArchivePath;
           let createdDecompressedFile = false;
           let importSucceeded = false;
+          let shouldClearStaged = false;
           try {
             if (
               (staged.compression === 'gzip' && !supportsGzipArchive) ||
@@ -1564,16 +1613,41 @@ export class RuntimeBootstrapManager {
             });
           } catch (err) {
             if (isStale()) return this.getSnapshot();
+            const nextFailedAttempts = (staged.failedImportAttempts ?? 0) + 1;
+            let persistedRetryState = false;
+            if (nextFailedAttempts < MAX_STAGED_IMPORT_ATTEMPTS) {
+              try {
+                this.writeStagedUpdateState({
+                  ...staged,
+                  failedImportAttempts: nextFailedAttempts,
+                });
+                persistedRetryState = true;
+              } catch {
+                persistedRetryState = false;
+              }
+            }
+            if (persistedRetryState) {
+              this.patch({
+                phase: 'error',
+                ready: false,
+                error: `导入隔离桌面镜像失败：${formatErrorMessage(err)}`,
+                errorCode: 'IMPORT_FAILED',
+                canRetry: true,
+                speedBps: 0,
+                etaSec: null,
+              });
+              return this.getSnapshot();
+            }
+            // Retry budget exhausted (or retry state could not be persisted):
+            // clear staged files, remember the failing digest, and fall back to booting the local image.
+            this.failedStagedImportSha256s.add(staged.sha256);
+            shouldClearStaged = true;
             this.patch({
-              phase: 'error',
-              ready: false,
-              error: `导入隔离桌面镜像失败：${formatErrorMessage(err)}`,
-              errorCode: 'IMPORT_FAILED',
-              canRetry: true,
-              speedBps: 0,
-              etaSec: null,
+              backgroundUpdateStatus: 'idle',
+              stagedUpdateReady: false,
+              stagedUpdateVersion: null,
+              stagedUpdateSha256: null,
             });
-            return this.getSnapshot();
           } finally {
             if (createdDecompressedFile) {
               try {
@@ -1582,7 +1656,7 @@ export class RuntimeBootstrapManager {
                 // Ignore
               }
             }
-            if (importSucceeded) {
+            if (importSucceeded || shouldClearStaged) {
               this.clearStagedUpdateFiles(staged);
             }
           }
@@ -2378,8 +2452,9 @@ export class RuntimeBootstrapManager {
       }
 
       const expectedSha = remoteManifest.sha256?.trim().toLowerCase() || '';
-      if (!expectedSha) {
-        // Never stage an archive without a cryptographic SHA-256 digest
+      if (!expectedSha || this.failedStagedImportSha256s.has(expectedSha)) {
+        // Never stage an archive without a cryptographic SHA-256 digest,
+        // and avoid immediately re-staging a digest whose import already failed.
         restoreOrIdle('idle');
         return;
       }

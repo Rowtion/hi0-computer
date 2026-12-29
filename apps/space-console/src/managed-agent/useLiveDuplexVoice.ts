@@ -23,6 +23,7 @@ import {
 } from './live-mic-capture';
 import {
   dispatchWebRtcDataChannelSend,
+  getFatalLiveErrorCodeForCloseCode,
   isFatalLiveErrorCode,
   LiveTransportSupervisor,
   WebSocketReadinessTracker,
@@ -84,6 +85,7 @@ import {
   accumulateAssistantTranscriptOutput,
   ActiveDeliverableContextSync,
   applyLiveOutputUpdate,
+  AssistantCaptionSyncScheduler,
   attachAudioContextResumeGuard,
   attachMicDisconnectRecovery,
   buildActiveDeliverableContextPayload,
@@ -110,6 +112,7 @@ import {
   VOICE_ERROR_CODE_TO_KEY,
   WEBRTC_REMOTE_SPEECH_HANGOVER_MS,
   WEBRTC_REMOTE_SPEECH_RMS_THRESHOLD,
+  type AssistantCaptionSyncEntry,
   type AssistantTranscriptAccumulatorState,
   type GracefulHangupState,
   type LiveVoiceDesktopSpawnedInfo,
@@ -297,139 +300,41 @@ export function useLiveDuplexVoice(
   // Audio-synced assistant subtitle release gate: holds pre-voice transcript tokens until the
   // first voiced PCM frame begins playing, and aligns subsequent deltas to real speaker playout
   // latency (`sink.getEstimatedPlayoutLatencyMs()`) so captions never jump ahead of speech.
-  const assistantCaptionSyncRef = useRef<{
-    queryId: string;
-    voicedSeen: boolean;
-    lastVoicedAtMs: number;
-    staged: Array<{
-      assistantText?: string;
-      captionText?: string;
-      isFinal: boolean;
-      updatedAt: number;
-    }>;
-    fallbackTimer: ReturnType<typeof setTimeout> | null;
-    timers: Set<ReturnType<typeof setTimeout>>;
-  }>({
-    queryId: '',
-    voicedSeen: false,
-    lastVoicedAtMs: 0,
-    staged: [],
-    fallbackTimer: null,
-    timers: new Set(),
-  });
+  const assistantCaptionSyncRef = useRef<AssistantCaptionSyncScheduler | null>(null);
+  if (!assistantCaptionSyncRef.current) {
+    assistantCaptionSyncRef.current = new AssistantCaptionSyncScheduler({
+      onRelease: (entry) => {
+        if (!mountedRef.current) return;
+        transcriptBatcherRef.current?.enqueueOutput({
+          assistantText: entry.assistantText,
+          captionText: entry.captionText,
+          isFinal: entry.isFinal,
+          updatedAt: Date.now(),
+        });
+      },
+    });
+  }
   const clearAssistantCaptionSync = useCallback(() => {
-    const sync = assistantCaptionSyncRef.current;
-    if (sync.fallbackTimer) {
-      clearTimeout(sync.fallbackTimer);
-      sync.fallbackTimer = null;
-    }
-    for (const timer of sync.timers) {
-      clearTimeout(timer);
-    }
-    sync.timers.clear();
-    sync.staged.length = 0;
-    sync.queryId = '';
-    sync.voicedSeen = false;
+    assistantCaptionSyncRef.current?.clear();
   }, []);
-  const releaseAssistantCaptionEntry = useCallback(
-    (entry: {
-      assistantText?: string;
-      captionText?: string;
-      isFinal: boolean;
-      updatedAt: number;
-    }) => {
-      if (!mountedRef.current) return;
-      transcriptBatcherRef.current?.enqueueOutput({
-        assistantText: entry.assistantText,
-        captionText: entry.captionText,
-        isFinal: entry.isFinal,
-        updatedAt: Date.now(),
+  const scheduleSyncedAssistantCaption = useCallback(
+    (queryId: string, entry: AssistantCaptionSyncEntry) => {
+      const sink = fallbackSinkRef.current;
+      // Silent/muted mode or direct WebRTC RTP: emit immediately without WS audio-queue staging.
+      const immediate = silentModeRef.current || !sink || sink.currentVolume <= 0.001;
+      assistantCaptionSyncRef.current?.schedule(queryId, entry, {
+        immediate,
+        estimatedPlayoutLatencyMs: immediate ? 0 : sink.getEstimatedPlayoutLatencyMs(),
       });
     },
     [],
   );
-  const scheduleSyncedAssistantCaption = useCallback(
-    (
-      queryId: string,
-      entry: {
-        assistantText?: string;
-        captionText?: string;
-        isFinal: boolean;
-        updatedAt: number;
-      },
-    ) => {
-      const sink = fallbackSinkRef.current;
-      // Silent/muted mode or direct WebRTC RTP: emit immediately without WS audio-queue staging.
-      if (silentModeRef.current || !sink || sink.currentVolume <= 0.001) {
-        releaseAssistantCaptionEntry(entry);
-        return;
-      }
-      const sync = assistantCaptionSyncRef.current;
-      if (sync.queryId !== queryId) {
-        if (sync.fallbackTimer) {
-          clearTimeout(sync.fallbackTimer);
-          sync.fallbackTimer = null;
-        }
-        sync.staged.length = 0;
-        sync.queryId = queryId;
-        // Consider audio already voiced for this queryId if voiced PCM arrived in the last 350ms
-        sync.voicedSeen = Date.now() - sync.lastVoicedAtMs <= 350;
-      }
-      if (!sync.voicedSeen) {
-        sync.staged.push(entry);
-        if (!sync.fallbackTimer) {
-          sync.fallbackTimer = setTimeout(() => {
-            sync.fallbackTimer = null;
-            if (!mountedRef.current || sync.staged.length === 0) return;
-            sync.voicedSeen = true;
-            const queued = sync.staged.splice(0, sync.staged.length);
-            for (const item of queued) {
-              releaseAssistantCaptionEntry(item);
-            }
-          }, 1_450);
-        }
-        return;
-      }
-      const delayMs = Math.max(0, Math.min(1_200, sink.getEstimatedPlayoutLatencyMs()));
-      if (delayMs <= 20) {
-        releaseAssistantCaptionEntry(entry);
-        return;
-      }
-      const timer = setTimeout(() => {
-        sync.timers.delete(timer);
-        releaseAssistantCaptionEntry(entry);
-      }, delayMs);
-      sync.timers.add(timer);
-    },
-    [releaseAssistantCaptionEntry],
-  );
   const notifyVoicedOutputAudioArrived = useCallback(() => {
-    const sync = assistantCaptionSyncRef.current;
-    sync.lastVoicedAtMs = Date.now();
-    if (sync.voicedSeen) return;
-    sync.voicedSeen = true;
-    if (sync.fallbackTimer) {
-      clearTimeout(sync.fallbackTimer);
-      sync.fallbackTimer = null;
-    }
-    if (sync.staged.length === 0) return;
     const sink = fallbackSinkRef.current;
-    const baseDelayMs = sink
-      ? Math.max(0, Math.min(900, sink.getEstimatedPlayoutLatencyMs()))
-      : 0;
-    const queued = sync.staged.splice(0, sync.staged.length);
-    const lastEntry = queued[queued.length - 1];
-    if (!lastEntry) return;
-    if (baseDelayMs <= 20) {
-      releaseAssistantCaptionEntry(lastEntry);
-      return;
-    }
-    const timer = setTimeout(() => {
-      sync.timers.delete(timer);
-      releaseAssistantCaptionEntry(lastEntry);
-    }, baseDelayMs);
-    sync.timers.add(timer);
-  }, [releaseAssistantCaptionEntry]);
+    assistantCaptionSyncRef.current?.notifyVoicedAudio(
+      sink ? sink.getEstimatedPlayoutLatencyMs() : 0,
+    );
+  }, []);
   const serverConfirmedVoiceRef = useRef<Hi0ClientVoiceId>(getPreferredLiveVoice());
   const [silentMode, setSilentMode] = useState(false);
   const silentModeRef = useRef(false);
@@ -2169,6 +2074,7 @@ export function useLiveDuplexVoice(
             if (cleanFull) {
               clearCompletedPrevAssistant = assistantTurnFinalRef.current;
               if (clearCompletedPrevAssistant) {
+                clearAssistantCaptionSync();
                 assistantTurnFinalRef.current = false;
                 assistantTranscriptStateRef.current = {
                   queryId: '',
@@ -2474,7 +2380,11 @@ export function useLiveDuplexVoice(
             return;
           }
           case 'live.error': {
-            const code = typeof msg.code === 'string' ? msg.code : 'live_error';
+            const rawCode = typeof msg.code === 'string' ? msg.code : 'live_error';
+            const code =
+              rawCode.trim().toLowerCase() === 'missing_api_key'
+                ? 'gemini_api_key_required'
+                : rawCode;
             const errText =
               typeof msg.error === 'string' && msg.error
                 ? msg.error
@@ -2575,9 +2485,12 @@ export function useLiveDuplexVoice(
           }
           if (outcome === 'fatal') {
             reportTerminalTransportError(
-              ev.code === 4400 ? 'gemini_api_key_required' : 'live_error',
+              getFatalLiveErrorCodeForCloseCode(ev.code) ?? lastLiveError?.code ?? 'live_error',
               closeReason,
             );
+            if (ev.code === 4400 && !configured) {
+              onOpenAgentSettings?.();
+            }
             return;
           }
           releaseAllResources();

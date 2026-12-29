@@ -5,6 +5,7 @@ import {
   maskApiKey,
   type ProviderSecretStore,
 } from '@hi0/managed-agent';
+import type { ManagedModelInfo } from '@hi0/protocol';
 import { proxyFetch } from './proxy-fetch.js';
 import { redactSecretText } from './redaction.js';
 import {
@@ -13,11 +14,16 @@ import {
   type NativeHelperReadResult,
   NativeVaultHelperClient,
   removeFileBestEffort,
-  safeChmod,
   sealAesGcmBox,
   unsealAesGcmBox,
-  writeAtomicSecure,
 } from './vault-storage.js';
+import {
+  hardenVaultDirectory,
+  hardenVaultFile,
+  WindowsVaultProtectionError,
+  type WindowsVaultProtectionRuntime,
+  writeAtomicSecure,
+} from './windows-vault-protection.js';
 
 export type GeminiSecretStorageBackend =
   | 'macos-keychain'
@@ -45,6 +51,7 @@ export type GeminiKeyValidationResult =
       latencyMs: number;
       modelsCount: number;
       discoveredModels: string[];
+      discoveredModelInfos: ManagedModelInfo[];
     }
   | {
       ok: false;
@@ -93,6 +100,8 @@ export interface GeminiKeyVaultOptions {
   failureBackoffMaxMs?: number;
   /** Optional 32-byte master key override for deterministic testing of the encrypted vault fallback. */
   masterKey?: Buffer;
+  /** Optional Windows vault protection runtime overrides for deterministic cross-platform testing. */
+  vaultProtection?: WindowsVaultProtectionRuntime;
 }
 
 const VAULT_ACCOUNT_NAME = 'gemini-api-key';
@@ -154,17 +163,19 @@ export async function validateGeminiApiKey(
     if (res.ok) {
       const payload = (await res.json().catch(() => ({}))) as { models?: unknown[] };
       const modelsCount = Array.isArray(payload?.models) ? payload.models.length : 0;
-      const discoveredModels = extractModelInfosFromPayload(
+      const discoveredModelInfos = extractModelInfosFromPayload(
         payload,
         'gemini',
         undefined,
         'live',
-      ).map((info) => info.id);
+      );
+      const discoveredModels = discoveredModelInfos.map((info) => info.id);
       return {
         ok: true,
         latencyMs,
         modelsCount,
         discoveredModels,
+        discoveredModelInfos,
       };
     }
 
@@ -244,6 +255,7 @@ export class GeminiKeyVault {
   private readonly envelopePath: string | null;
   private readonly masterKeyLoader: Base64MasterKeyLoader;
   private readonly nativeHelper: NativeVaultHelperClient;
+  private readonly vaultProtection?: WindowsVaultProtectionRuntime;
   private storageBackend: GeminiSecretStorageBackend;
   private cachedSecret: string | null = null;
   private verifiedAt: number | undefined = undefined;
@@ -255,11 +267,13 @@ export class GeminiKeyVault {
     this.vaultDir = baseDataDir ? join(baseDataDir, 'vault') : null;
     this.envelopePath = this.vaultDir ? join(this.vaultDir, 'gemini-key.enc.json') : null;
     const masterKeyPath = this.vaultDir ? join(this.vaultDir, 'gemini-key.master.key') : null;
+    this.vaultProtection = options.vaultProtection;
 
     this.masterKeyLoader = new Base64MasterKeyLoader({
       vaultDir: this.vaultDir,
       masterKeyPath,
       masterKeyOverride: options.masterKey,
+      vaultProtection: options.vaultProtection,
     });
     this.nativeHelper = new NativeVaultHelperClient({
       accountName: VAULT_ACCOUNT_NAME,
@@ -290,7 +304,10 @@ export class GeminiKeyVault {
       return { found: false, secret: null };
     }
     try {
-      safeChmod(this.envelopePath, 0o600);
+      if (this.vaultDir && existsSync(this.vaultDir)) {
+        hardenVaultDirectory(this.vaultDir, this.vaultProtection);
+      }
+      hardenVaultFile(this.envelopePath, this.vaultProtection);
       const parsed = JSON.parse(
         readFileSync(this.envelopePath, 'utf8'),
       ) as EncryptedGeminiKeyEnvelope;
@@ -307,7 +324,10 @@ export class GeminiKeyVault {
           };
         }
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof WindowsVaultProtectionError) {
+        throw err;
+      }
       // Corrupt or unreadable envelope; treat as missing
     }
     return { found: false, secret: null };
@@ -322,14 +342,18 @@ export class GeminiKeyVault {
     }
     try {
       mkdirSync(this.vaultDir, { recursive: true, mode: 0o700 });
-      safeChmod(this.vaultDir, 0o700);
+      hardenVaultDirectory(this.vaultDir, this.vaultProtection);
       const envelope: EncryptedGeminiKeyEnvelope = {
         version: 1,
         updatedAt: Date.now(),
         verifiedAt,
         sealed: sealAesGcmBox(secret, this.masterKeyLoader.getOrCreate()),
       };
-      writeAtomicSecure(this.envelopePath, JSON.stringify(envelope, null, 2));
+      writeAtomicSecure(
+        this.envelopePath,
+        JSON.stringify(envelope, null, 2),
+        this.vaultProtection,
+      );
     } catch (err) {
       this.nativeHelper.logDiagnostic('write', err, [secret]);
       throw new GeminiVaultError(

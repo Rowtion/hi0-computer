@@ -14,11 +14,16 @@ import {
   NativeVaultHelperClient,
   VAULT_UNAVAILABLE_MESSAGE,
   removeFileBestEffort,
-  safeChmod,
   sealAesGcmBox,
   unsealAesGcmBox,
-  writeAtomicSecure,
 } from './vault-storage.js';
+import {
+  hardenVaultDirectory,
+  hardenVaultFile,
+  WindowsVaultProtectionError,
+  type WindowsVaultProtectionRuntime,
+  writeAtomicSecure,
+} from './windows-vault-protection.js';
 
 interface SealedProviderSecretsPayload {
   apiKeys: Record<string, string>;
@@ -48,6 +53,8 @@ interface ProviderSecretVaultOptions {
   failureBackoffMaxMs?: number;
   /** Optional 32-byte master key override for deterministic testing of the encrypted vault fallback. */
   masterKey?: Buffer;
+  /** Optional Windows vault protection runtime overrides for deterministic cross-platform testing. */
+  vaultProtection?: WindowsVaultProtectionRuntime;
 }
 
 const VAULT_ACCOUNT_NAME = 'provider-secrets-v1';
@@ -102,6 +109,7 @@ export class ProviderSecretVault {
   private readonly envelopePath: string | null;
   private readonly masterKeyLoader: Base64MasterKeyLoader;
   private readonly nativeHelper: NativeVaultHelperClient;
+  private readonly vaultProtection?: WindowsVaultProtectionRuntime;
   private storageBackend: GeminiSecretStorageBackend;
   private readonly geminiKeyVault?: GeminiKeyVault;
   private lastPersistedSerialized: string | null = null;
@@ -116,11 +124,13 @@ export class ProviderSecretVault {
     this.envelopePath = this.vaultDir ? join(this.vaultDir, 'provider-secrets.enc.json') : null;
     const masterKeyPath = this.vaultDir ? join(this.vaultDir, 'provider-secrets.master.key') : null;
     this.geminiKeyVault = options.geminiKeyVault;
+    this.vaultProtection = options.vaultProtection;
 
     this.masterKeyLoader = new Base64MasterKeyLoader({
       vaultDir: this.vaultDir,
       masterKeyPath,
       masterKeyOverride: options.masterKey,
+      vaultProtection: options.vaultProtection,
     });
     this.nativeHelper = new NativeVaultHelperClient({
       accountName: VAULT_ACCOUNT_NAME,
@@ -161,14 +171,20 @@ export class ProviderSecretVault {
   private readFromEnvelope(): string | null {
     if (!this.envelopePath || !existsSync(this.envelopePath)) return null;
     try {
-      safeChmod(this.envelopePath, 0o600);
+      if (this.vaultDir && existsSync(this.vaultDir)) {
+        hardenVaultDirectory(this.vaultDir, this.vaultProtection);
+      }
+      hardenVaultFile(this.envelopePath, this.vaultProtection);
       const parsed = JSON.parse(
         readFileSync(this.envelopePath, 'utf8'),
       ) as EncryptedProviderSecretsEnvelope;
       if (parsed?.version === 1 && parsed.sealed?.alg === 'aes-256-gcm') {
         return unsealAesGcmBox(parsed.sealed, this.masterKeyLoader.getOrCreate(), VAULT_AAD);
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof WindowsVaultProtectionError) {
+        throw err;
+      }
       // Corrupt or unreadable envelope
     }
     return null;
@@ -298,7 +314,10 @@ export class ProviderSecretVault {
 
     try {
       this.applyLoadedJson(this.readFromEnvelope());
-    } catch {
+    } catch (err) {
+      if (err instanceof WindowsVaultProtectionError) {
+        throw err;
+      }
       this.applyLoadedJson(null);
     }
     this.loaded = true;
@@ -345,13 +364,17 @@ export class ProviderSecretVault {
     } else if (this.envelopePath && this.vaultDir) {
       try {
         mkdirSync(this.vaultDir, { recursive: true, mode: 0o700 });
-        safeChmod(this.vaultDir, 0o700);
+        hardenVaultDirectory(this.vaultDir, this.vaultProtection);
         const envelope: EncryptedProviderSecretsEnvelope = {
           version: 1,
           updatedAt: Date.now(),
           sealed: sealAesGcmBox(serialized, this.masterKeyLoader.getOrCreate(), VAULT_AAD),
         };
-        writeAtomicSecure(this.envelopePath, `${JSON.stringify(envelope, null, 2)}\n`);
+        writeAtomicSecure(
+          this.envelopePath,
+          `${JSON.stringify(envelope, null, 2)}\n`,
+          this.vaultProtection,
+        );
       } catch (err) {
         this.nativeHelper.logDiagnostic('write', err, this.collectInMemorySecretValues());
         throw new GeminiVaultError(

@@ -1035,12 +1035,14 @@ export function truncateHeadTailUtf8(text: string, maxBytes: number): {
  * Bounded head + tail ring buffer used while streaming large container stdout/stderr
  * so memory never grows unbounded even if a command emits hundreds of megabytes.
  */
-class HeadTailByteRing {
+export class HeadTailByteRing {
   private readonly headCap: number;
   private readonly tailCap: number;
   private headChunks: Buffer[] = [];
   private headBytes = 0;
-  private tailBuf: Buffer = Buffer.alloc(0);
+  private tailRing: Buffer | null = null;
+  private tailWritePos = 0;
+  private tailLen = 0;
   private totalBytes = 0;
 
   constructor(maxKeptBytes: number) {
@@ -1071,17 +1073,47 @@ class HeadTailByteRing {
   }
 
   private appendToTail(buf: Buffer): void {
+    if (buf.length === 0) return;
+    if (this.tailRing === null) {
+      this.tailRing = Buffer.allocUnsafe(this.tailCap);
+    }
+    const ring = this.tailRing;
     if (buf.length >= this.tailCap) {
-      this.tailBuf = Buffer.from(buf.subarray(buf.length - this.tailCap));
+      buf.copy(ring, 0, buf.length - this.tailCap, buf.length);
+      this.tailWritePos = 0;
+      this.tailLen = this.tailCap;
       return;
     }
-    const combinedLen = this.tailBuf.length + buf.length;
-    if (combinedLen <= this.tailCap) {
-      this.tailBuf = Buffer.concat([this.tailBuf, buf], combinedLen);
-      return;
+    const firstPart = Math.min(buf.length, this.tailCap - this.tailWritePos);
+    buf.copy(ring, this.tailWritePos, 0, firstPart);
+    const secondPart = buf.length - firstPart;
+    if (secondPart > 0) {
+      buf.copy(ring, 0, firstPart, buf.length);
+      this.tailWritePos = secondPart;
+    } else {
+      this.tailWritePos += firstPart;
+      if (this.tailWritePos === this.tailCap) {
+        this.tailWritePos = 0;
+      }
     }
-    const keepOld = this.tailCap - buf.length;
-    this.tailBuf = Buffer.concat([this.tailBuf.subarray(this.tailBuf.length - keepOld), buf], this.tailCap);
+    this.tailLen = Math.min(this.tailCap, this.tailLen + buf.length);
+  }
+
+  private getTailBuffer(): Buffer {
+    if (this.tailRing === null || this.tailLen === 0) {
+      return Buffer.alloc(0);
+    }
+    if (this.tailLen < this.tailCap) {
+      return this.tailRing.subarray(0, this.tailLen);
+    }
+    if (this.tailWritePos === 0) {
+      return this.tailRing;
+    }
+    const linearized = Buffer.allocUnsafe(this.tailCap);
+    const firstLen = this.tailCap - this.tailWritePos;
+    this.tailRing.copy(linearized, 0, this.tailWritePos, this.tailCap);
+    this.tailRing.copy(linearized, firstLen, 0, this.tailWritePos);
+    return linearized;
   }
 
   getTotalBytes(): number {
@@ -1090,11 +1122,12 @@ class HeadTailByteRing {
 
   render(budgetBytes: number): string {
     const headRaw = Buffer.concat(this.headChunks, this.headBytes);
-    if (this.tailBuf.length === 0 && headRaw.length <= budgetBytes) {
+    if (this.tailLen === 0 && headRaw.length <= budgetBytes) {
       return headRaw.toString('utf8');
     }
-    if (this.totalBytes <= this.headBytes + this.tailBuf.length) {
-      const full = Buffer.concat([headRaw, this.tailBuf], headRaw.length + this.tailBuf.length);
+    const tailRaw = this.getTailBuffer();
+    if (this.totalBytes <= this.headBytes + tailRaw.length) {
+      const full = Buffer.concat([headRaw, tailRaw], headRaw.length + tailRaw.length);
       return truncateHeadTailUtf8(full.toString('utf8'), budgetBytes).text;
     }
     const reserve = 88;
@@ -1103,9 +1136,9 @@ class HeadTailByteRing {
     }
     const payloadBudget = budgetBytes - reserve;
     const hBudget = Math.min(headRaw.length, Math.ceil(payloadBudget * 0.5));
-    const tBudget = Math.min(this.tailBuf.length, payloadBudget - hBudget);
+    const tBudget = Math.min(tailRaw.length, payloadBudget - hBudget);
     const headStr = trimUtf8HeadBuffer(headRaw, hBudget);
-    const tailStr = trimUtf8TailBuffer(this.tailBuf, tBudget);
+    const tailStr = trimUtf8TailBuffer(tailRaw, tBudget);
     const omitted = Math.max(
       0,
       this.totalBytes - Buffer.byteLength(headStr, 'utf8') - Buffer.byteLength(tailStr, 'utf8'),
