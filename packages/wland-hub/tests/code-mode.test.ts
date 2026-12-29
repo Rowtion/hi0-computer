@@ -25,9 +25,11 @@ import {
 } from '../src/tool-result-spill.js';
 import { OsUserManager } from '../src/users.js';
 
+const PYTHON_BIN = process.platform === 'win32' ? 'python' : 'python3';
+
 function localPythonSpawnSpec(runnerPyCode: string, _cwd: string) {
   return {
-    command: 'python3',
+    command: PYTHON_BIN,
     args: ['-u', '-c', runnerPyCode],
     env: process.env,
   };
@@ -2030,7 +2032,7 @@ print(json.dumps({"dropResults": drop_results, "after": after}))
 `;
 
     const runResult = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
-      const child = spawn('python3', ['-u', '-c', script], {
+      const child = spawn(PYTHON_BIN, ['-u', '-c', script], {
         env: {
           ...process.env,
           PYTHONPATH: tmp,
@@ -2654,7 +2656,7 @@ test('CodeModeDispatcher.close() terminates all ready and in-flight Node standby
 
     // Verify HI0_NODE_STANDBY_POOL_SIZE=0 disables standby pool and falls back cleanly to cold spawn
     const coldDispatcher = new CodeModeDispatcher((runnerPyCode) => ({
-      command: 'python3',
+      command: PYTHON_BIN,
       args: ['-u', '-c', runnerPyCode],
       env: { ...process.env, HI0_NODE_STANDBY_POOL_SIZE: '0' },
     }));
@@ -2699,7 +2701,7 @@ test('CodeModeDispatcher Node standby pool scales up under burst load and decays
   const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-js-burst-'));
   const dispatcher = new CodeModeDispatcher(
     (runnerPyCode) => ({
-      command: 'python3',
+      command: PYTHON_BIN,
       args: ['-u', '-c', runnerPyCode],
       env: {
         ...process.env,
@@ -2772,6 +2774,71 @@ test('CodeModeDispatcher Node standby pool scales up under burst load and decays
         decayedCount,
         2,
         `Expected idle standby pool to decay back to baseline 2 workers, found ${decayedCount}`,
+      );
+    }
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('CodeModeDispatcher 15-call 0ms-spaced JS burst after warmup reuses standby workers with distinct PIDs and clean idle decay', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-js-burst15-'));
+  const dispatcher = new CodeModeDispatcher(
+    (runnerPyCode) => ({
+      command: 'python3',
+      args: ['-u', '-c', runnerPyCode],
+      env: {
+        ...process.env,
+        HI0_NODE_STANDBY_POOL_SIZE: '3',
+        HI0_NODE_STANDBY_BURST_POOL_SIZE: '8',
+        HI0_NODE_STANDBY_IDLE_DECAY_SEC: '0.6',
+      },
+    }),
+    { idleTimeoutMs: 60_000 },
+  );
+  try {
+    // Do NOT manually sleep/poll for standby workers: warmup() must wait for baseline Node readiness
+    await dispatcher.warmup();
+
+    const burstPids = new Set<number>();
+    let standbyScriptPath = '';
+    for (let i = 0; i < 15; i += 1) {
+      const res = await dispatcher.execute({
+        language: 'javascript',
+        cwd: tmp,
+        timeoutMs: 15_000,
+        code: `console.log('burst15-${i}'); return { i: ${i}, pid: process.pid, argv1: process.argv[1] };`,
+        onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+      });
+      assert.equal(res.ok, true, `Burst call ${i} failed: ${res.stderrTail}`);
+      assert.equal(res.exitCode, 0);
+      assert.equal(res.stdoutTail.trim(), `burst15-${i}`);
+      assert.doesNotMatch(res.stdoutTail, /__HI0_STANDBY_READY__/);
+      const data = res.result as { i: number; pid: number; argv1: string };
+      assert.equal(data.i, i);
+      assert.match(
+        data.argv1,
+        /standby_node\.mjs$/,
+        `Expected burst call ${i} to reuse a Node standby worker, got ${data.argv1}`,
+      );
+      if (!standbyScriptPath) standbyScriptPath = data.argv1;
+      burstPids.add(data.pid);
+    }
+    assert.equal(burstPids.size, 15, 'All 15 back-to-back JS burst calls must execute in distinct OS processes');
+
+    if (process.platform !== 'win32') {
+      let decayedCount = listStandbyWorkerPids(standbyScriptPath).length;
+      const decayDeadline = Date.now() + 4_000;
+      while (Date.now() < decayDeadline) {
+        decayedCount = listStandbyWorkerPids(standbyScriptPath).length;
+        if (decayedCount === 3) break;
+        await new Promise((r) => setTimeout(r, 60));
+      }
+      assert.equal(
+        decayedCount,
+        3,
+        `Expected idle standby pool to decay back to baseline 3 workers, found ${decayedCount}`,
       );
     }
   } finally {
@@ -3288,7 +3355,7 @@ while True:
         continue
 `;
   return {
-    command: 'python3',
+    command: PYTHON_BIN,
     args: ['-u', '-c', script],
     env: process.env,
   };
@@ -3552,5 +3619,81 @@ test('CodeModeDispatcher recovers once from sync and async stdin EPIPE failures,
     rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+test('CodeModeDispatcher tears down stalled startup on bootTimeoutMs and recovers on subsequent spawn', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-boot-timeout-'));
+  const stalledSpawnSpec = () => ({
+    command: process.execPath,
+    args: ['-e', 'setTimeout(() => {}, 30_000)'],
+    env: process.env,
+  });
+
+  // 1. Concurrent execute() calls waiting on a stalled child both fail cleanly with EXEC_FAILED
+  const stalledExecDispatcher = new CodeModeDispatcher(stalledSpawnSpec, { bootTimeoutMs: 150 });
+  try {
+    const [resA, resB] = await Promise.all([
+      stalledExecDispatcher.execute({
+        language: 'python',
+        cwd: tmp,
+        timeoutMs: 10_000,
+        code: 'hi0.result({"caller": "a"})',
+        onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+      }),
+      stalledExecDispatcher.execute({
+        language: 'python',
+        cwd: tmp,
+        timeoutMs: 10_000,
+        code: 'hi0.result({"caller": "b"})',
+        onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+      }),
+    ]);
+
+    for (const res of [resA, resB]) {
+      assert.equal(res.ok, false);
+      assert.equal(res.error?.code, 'EXEC_FAILED');
+      assert.match(res.error?.message ?? '', /timed out during startup/);
+    }
+    assert.equal(stalledExecDispatcher.stats().spawns, 1);
+    assert.equal(stalledExecDispatcher.stats().alive, false);
+  } finally {
+    stalledExecDispatcher.close();
+  }
+
+  // 2. warmup() swallows the startup timeout without leaving a live child, and a later execute() recovers on a healthy spawn
+  let spawnAttempt = 0;
+  const recoveringDispatcher = new CodeModeDispatcher(
+    (runnerPyCode, cwd) => {
+      spawnAttempt += 1;
+      if (spawnAttempt === 1) {
+        return stalledSpawnSpec();
+      }
+      return localPythonSpawnSpec(runnerPyCode, cwd);
+    },
+    { bootTimeoutMs: 1_500, idleTimeoutMs: 60_000 },
+  );
+  try {
+    await assert.doesNotReject(async () => {
+      await recoveringDispatcher.warmup();
+    });
+    assert.equal(recoveringDispatcher.stats().spawns, 1);
+    assert.equal(recoveringDispatcher.stats().alive, false);
+
+    const recovered = await recoveringDispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 10_000,
+      code: 'hi0.result({"recovered": True})',
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(recovered.ok, true, `Expected recovery after startup timeout, got ${JSON.stringify(recovered)}`);
+    assert.deepEqual(recovered.result, { recovered: true });
+    assert.equal(recoveringDispatcher.stats().spawns, 2);
+    assert.equal(recoveringDispatcher.stats().alive, true);
+  } finally {
+    recoveringDispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 
 

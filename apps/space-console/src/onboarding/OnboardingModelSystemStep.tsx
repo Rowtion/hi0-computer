@@ -19,7 +19,7 @@ import {
   useManagedAgent,
 } from '../managed-agent/useManagedAgent';
 import { ModelPickerCombobox } from '../settings/ModelPickerCombobox';
-import { hasModernGoogleStackModels } from './gemini-model-resolver';
+import { resolveSupportsModernGoogleStack } from './gemini-model-resolver';
 import type { SavedBrainSummary } from './OnboardingByokBrainForm';
 
 export interface OnboardingModelSystemStepProps {
@@ -117,14 +117,23 @@ export function OnboardingModelSystemStep({
   ]);
 
   const discoveredLive = managed.discoveredModelsByProvider[activeProviderId];
-  const supportsModernGoogleStack = useMemo(() => {
-    if (!isGemini) return false;
-    if (savedBrain?.supportsFullGoogleStack !== undefined) {
-      return savedBrain.supportsFullGoogleStack;
-    }
-    if (!discoveredLive || discoveredLive.length === 0) return true;
-    return hasModernGoogleStackModels(discoveredLive);
-  }, [discoveredLive, isGemini, savedBrain?.supportsFullGoogleStack]);
+  const supportsModernGoogleStack = useMemo(
+    () =>
+      resolveSupportsModernGoogleStack({
+        isGemini,
+        savedBrainSupportsFullGoogleStack: savedBrain?.supportsFullGoogleStack,
+        discoveredLive,
+        savedModelInfos: savedEntry?.modelInfos,
+        savedModels: savedEntry?.models,
+      }),
+    [
+      discoveredLive,
+      isGemini,
+      savedBrain?.supportsFullGoogleStack,
+      savedEntry?.modelInfos,
+      savedEntry?.models,
+    ],
+  );
 
   const initialModel =
     savedBrain?.model || activeCard?.model || managed.config.model || currentPreset.defaultModel;

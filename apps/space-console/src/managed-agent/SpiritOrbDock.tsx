@@ -2486,10 +2486,60 @@ export function SpiritOrbDock({
     setDragOffset(null);
   };
 
-  const handleOrbPointerCancel = () => {
-    liveVoice.cancelPrewarmMic();
-    dragStateRef.current = null;
-    setDragOffset(null);
+  const abortOrbDrag = useCallback(
+    (pointerId?: number) => {
+      const st = dragStateRef.current;
+      if (!st) return;
+      if (pointerId !== undefined && st.pointerId !== pointerId) return;
+      dragStateRef.current = null;
+      liveCancelPrewarmMic();
+      const orbBtn = orbBtnRef.current;
+      if (orbBtn) {
+        try {
+          if (orbBtn.hasPointerCapture?.(st.pointerId)) {
+            orbBtn.releasePointerCapture(st.pointerId);
+          }
+        } catch {
+          // Ignore NotFoundError if pointer capture was already released or invalidated.
+        }
+      }
+      setDragOffset(null);
+    },
+    [liveCancelPrewarmMic],
+  );
+
+  useEffect(() => {
+    const handleWindowBlur = () => {
+      abortOrbDrag();
+    };
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        abortOrbDrag();
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('blur', handleWindowBlur);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('blur', handleWindowBlur);
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+      abortOrbDrag();
+    };
+  }, [abortOrbDrag]);
+
+  const handleOrbPointerCancel = (ev: React.PointerEvent<HTMLButtonElement>) => {
+    abortOrbDrag(ev.pointerId);
+  };
+
+  const handleOrbLostPointerCapture = (ev: React.PointerEvent<HTMLButtonElement>) => {
+    abortOrbDrag(ev.pointerId);
   };
 
   const handleOrbClick = (ev: React.MouseEvent<HTMLButtonElement>) => {
@@ -3009,7 +3059,7 @@ export function SpiritOrbDock({
             : topBannerVisible
               ? 70
               : effectiveBackdropOccluded
-                ? 16
+                ? 64
                 : 54
         }px`,
       };
@@ -3026,10 +3076,16 @@ export function SpiritOrbDock({
       className="hi0-spirit-text-receipt"
       data-occluded={effectiveBackdropOccluded ? 'true' : undefined}
       data-placement={textReceiptDockBottom ? 'bottom' : 'top'}
+      data-hidden-by-popover={subtitleSuppressed ? 'true' : undefined}
+      data-companion-open={companionOpen ? 'true' : undefined}
+      data-companion-side={companionSide}
       data-tone={
         textReceiptPalette.scrimTone !== 'none'
           ? textReceiptPalette.scrimTone
           : (wallpaperTone ?? docTheme)
+      }
+      data-scrim={
+        textReceiptPalette.scrimTone !== 'none' ? textReceiptPalette.scrimTone : undefined
       }
       data-streaming={activeTextReceipt.streaming ? 'true' : undefined}
       data-error={activeTextReceipt.error ? 'true' : undefined}
@@ -3287,35 +3343,32 @@ export function SpiritOrbDock({
               >
                 {t('managed.voice.configureKey')}
               </ChromeButton>
-            ) : (
-              <>
-                <ChromeButton
-                  type="button"
-                  className="hi0-spirit-live-caption__cta"
-                  onClick={handleToggleVoice}
-                >
-                  {t('managed.voice.retry')}
-                </ChromeButton>
-                {isBootstrapActive &&
-                (onCompleteVoiceBootstrap || onAbortVoiceBootstrapToOnboarding) ? (
-                  <ChromeButton
-                    type="button"
-                    className="hi0-spirit-live-caption__cta"
-                    onClick={handleBootstrapExitAction}
-                  >
-                    {t('onboarding.voice.continueToDesktop')}
-                  </ChromeButton>
-                ) : null}
-                <ChromeButton
-                  type="button"
-                  className="hi0-spirit-live-caption__mute"
-                  aria-label={t('common.close')}
-                  onClick={() => setDismissedVoiceError(visibleVoiceError)}
-                >
-                  <X size={12} aria-hidden="true" />
-                </ChromeButton>
-              </>
-            )}
+            ) : null}
+            <ChromeButton
+              type="button"
+              className="hi0-spirit-live-caption__cta"
+              onClick={handleToggleVoice}
+            >
+              {t('managed.voice.retry')}
+            </ChromeButton>
+            {isBootstrapActive &&
+            (onCompleteVoiceBootstrap || onAbortVoiceBootstrapToOnboarding) ? (
+              <ChromeButton
+                type="button"
+                className="hi0-spirit-live-caption__cta"
+                onClick={handleBootstrapExitAction}
+              >
+                {t('onboarding.voice.continueToDesktop')}
+              </ChromeButton>
+            ) : null}
+            <ChromeButton
+              type="button"
+              className="hi0-spirit-live-caption__mute"
+              aria-label={t('common.close')}
+              onClick={() => setDismissedVoiceError(visibleVoiceError)}
+            >
+              <X size={12} aria-hidden="true" />
+            </ChromeButton>
           </div>
         ) : null}
 
@@ -3691,6 +3744,7 @@ export function SpiritOrbDock({
                     role="tooltip"
                     data-placement={safePoint.tooltipPlacement}
                     data-halign={safePoint.horizontalAlign}
+                    onPointerEnter={scheduleHoverOpen}
                   >
                     <span
                       className="hi0-spirit-dock__hover-dot"
@@ -3756,6 +3810,7 @@ export function SpiritOrbDock({
                   onPointerMove={handleOrbPointerMove}
                   onPointerUp={handleOrbPointerUp}
                   onPointerCancel={handleOrbPointerCancel}
+                  onLostPointerCapture={handleOrbLostPointerCapture}
                   onClick={handleOrbClick}
                 >
                   <ZeroSpiritOrb

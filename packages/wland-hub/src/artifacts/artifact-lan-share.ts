@@ -800,6 +800,10 @@ export class ArtifactLanShareManager {
     res.end();
   }
 
+  isShared(artifactId: string): boolean {
+    return this.boundPort !== null && this.activeByArtifact.has(artifactId);
+  }
+
   getState(artifactId: string): ArtifactLanShareState {
     const share = this.activeByArtifact.get(artifactId);
     if (!share || this.boundPort === null) {

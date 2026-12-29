@@ -14,6 +14,7 @@ import {
   buildRecallHistoryParametersSchema,
   buildRememberPreferenceParametersSchema,
   buildSynthesizeIntelligentUiParametersSchema,
+  classifyNonRetryableLiveError,
   compileStreamingHi0Ui,
   composeIntelligentUiSynthesisInstructions,
   composeInteractiveHtmlAppInstructions,
@@ -34,6 +35,8 @@ import {
   LivePreconnectPool,
   inferIntelligentUiSynthesisMode,
   INTERACTIVE_HTML_APP_CSP,
+  isNonRetryableCloseCode,
+  isNonRetryableErrorMessage,
   ManagedDuplexSidecar,
   matchInstantLiveSystemReflex,
   normalizeLiveVisualOutputInput,
@@ -2424,7 +2427,7 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     }
   });
 
-  it('smokeTestInteractiveHtmlApp pre-warms two default workers with synchronous refill, isolates consecutive single-use workers, falls back to cold spawn when empty, and leaves zero processes after disposeSmokeTestWorkerPool', async () => {
+  it('smokeTestInteractiveHtmlApp pre-warms two default workers, prefers ready workers, scales burst refill up to 6 and resets when spaced, isolates single-use workers, falls back to cold spawn when empty, and leaves zero processes after disposeSmokeTestWorkerPool', async () => {
     const listSmokeWorkerPids = async (): Promise<number[]> => {
       const psOutput = await new Promise<string>((resolve) => {
         execFile(
@@ -2452,9 +2455,9 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
       disposeSmokeTestWorkerPool();
 
       // 1. Default warmSmokeTestWorkerPool() pre-warms two standby workers and
-      //    back-to-back checkouts stay isolated while consuming pre-warmed workers with sync refill
+      //    single checkout maintains 2 workers while keeping 1 pre-warmed worker ready
       warmSmokeTestWorkerPool();
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      await new Promise((resolve) => setTimeout(resolve, 200));
 
       const initialStandbyPids = process.platform !== 'win32' ? await listSmokeWorkerPids() : [];
       if (process.platform !== 'win32') {
@@ -2477,6 +2480,7 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
       const mutatorCheck = await smokeTestInteractiveHtmlApp(mutatorHtml);
       assert.equal(mutatorCheck.ok, true);
 
+      let firstRefillPids: number[] = [];
       if (process.platform !== 'win32') {
         const afterFirstPids = await listSmokeWorkerPids();
         assert.equal(
@@ -2492,8 +2496,16 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
           1,
           `Expected first checkout to consume 1 pre-warmed worker and keep 1 warm standby ready (initial: ${initialStandbyPids.join(', ')}, after first: ${afterFirstPids.join(', ')})`,
         );
+        firstRefillPids = afterFirstPids.filter((pid) => !initialStandbyPids.includes(pid));
+        assert.equal(
+          firstRefillPids.length,
+          1,
+          `Expected 1 newly spawned refill worker after first checkout, found: ${firstRefillPids.join(', ')}`,
+        );
       }
 
+      // 2. Back-to-back checkout within the burst window stays isolated, prefers the remaining
+      //    ready pre-warmed worker over the newly spawned refill worker, and scales pool up to 6
       const verifierHtml = [
         '<!DOCTYPE html><html><head><title>Fresh</title></head><body>',
         '<script>',
@@ -2510,8 +2522,8 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
         const afterSecondPids = await listSmokeWorkerPids();
         assert.equal(
           afterSecondPids.length,
-          2,
-          `Expected synchronous refill to maintain 2 standby workers after second checkout, found: ${afterSecondPids.join(', ')}`,
+          6,
+          `Expected rapid burst checkout to scale standby pool to max size 6, found: ${afterSecondPids.join(', ')}`,
         );
         const remainingInitialAfterSecond = initialStandbyPids.filter((pid) =>
           afterSecondPids.includes(pid),
@@ -2519,11 +2531,30 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
         assert.equal(
           remainingInitialAfterSecond.length,
           0,
-          `Expected back-to-back checkouts to consume both pre-warmed workers without cold fallback (initial: ${initialStandbyPids.join(', ')}, after second: ${afterSecondPids.join(', ')})`,
+          `Expected back-to-back checkouts to consume both ready pre-warmed workers (initial: ${initialStandbyPids.join(', ')}, after second: ${afterSecondPids.join(', ')})`,
+        );
+        assert.equal(
+          afterSecondPids.includes(firstRefillPids[0]!),
+          true,
+          `Expected ready-first checkout to keep the newly spawned refill worker (${firstRefillPids[0]}) in standby while consuming the ready pre-warmed worker`,
         );
       }
 
-      // 2. Cold-spawn fallback when pool is empty and under concurrent burst
+      // 3. Once checkout spacing exceeds the burst window, refill target resets to 2 (does not
+      //    spawn a 6th replacement worker when 5 ready standby workers remain)
+      await new Promise((resolve) => setTimeout(resolve, 220));
+      const spacedCheck = await smokeTestInteractiveHtmlApp(verifierHtml);
+      assert.equal(spacedCheck.ok, true, spacedCheck.error);
+      if (process.platform !== 'win32') {
+        const afterSpacedPids = await listSmokeWorkerPids();
+        assert.equal(
+          afterSpacedPids.length,
+          5,
+          `Expected spaced checkout after burst window to reset refill target to 2 without refilling back to 6, found: ${afterSpacedPids.join(', ')}`,
+        );
+      }
+
+      // 4. Cold-spawn fallback when pool is empty and under concurrent burst
       disposeSmokeTestWorkerPool();
       const burstOkHtml =
         '<!DOCTYPE html><html><body><canvas id="c"></canvas><script>const ctx = document.getElementById("c").getContext("2d"); ctx.fillRect(0, 0, 10, 10);</script></body></html>';
@@ -2541,7 +2572,7 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
       assert.match(r2.error ?? '', /script line 2/);
       assert.equal(r3.ok, true);
 
-      // 3. Zero leftover standby worker processes after disposeSmokeTestWorkerPool()
+      // 5. Zero leftover standby worker processes after disposeSmokeTestWorkerPool()
       warmSmokeTestWorkerPool();
       disposeSmokeTestWorkerPool();
       await new Promise((resolve) => setTimeout(resolve, 100));
@@ -3020,6 +3051,168 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
       assert.equal(closedEvents[0].closeKind, 'abnormal');
       assert.equal(closedEvents[0].code, 1011);
     }
+  });
+
+  it('rolls back WebRTC switchVoice non-fatally on HTTP 503 without closing the active call', async () => {
+    const apiKey = 'AIzaSyWebRtcSwitch503Secret';
+    let postCount = 0;
+    const fetchMock: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith('/interactions')) {
+        postCount += 1;
+        if (postCount === 1) {
+          return new Response(JSON.stringify({ id: 'int_rtc_503_1', status: 'idle' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (postCount === 2) {
+          return new Response(
+            JSON.stringify({
+              error: { message: `Service Unavailable (key=${apiKey})` },
+            }),
+            {
+              status: 503,
+              headers: { 'content-type': 'application/json' },
+            },
+          );
+        }
+        return new Response(JSON.stringify({ id: 'int_rtc_503_2', status: 'idle' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ error: { message: 'unexpected url' } }), { status: 404 });
+    };
+
+    const renegotiates: Array<{ interactionId: string; model: string; voice: string }> = [];
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-1',
+      fetchImpl: fetchMock,
+      onWebRtcRenegotiate: (payload) => renegotiates.push(payload),
+      resolveCredentials: () => ({
+        apiKey,
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+    });
+    cleanups.push(() => transport.detach());
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    transport.subscribe((ev) => events.push(ev));
+
+    await transport.prepareWebRtcInteraction(
+      { sessionId: 'msess_rtc_503', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_rtc_503', isRunning: false, recentMessages: [] }),
+    );
+    transport.attachWebRtcDataChannelBridge(() => true);
+    assert.equal(transport.state, 'connected');
+    assert.equal(transport.currentVoiceName, 'Aoede');
+
+    const failedOk = await transport.switchVoice('Puck');
+    assert.equal(failedOk, false);
+    assert.equal(transport.state, 'connected');
+    assert.equal(transport.connected, true);
+    assert.equal(transport.currentVoiceName, 'Aoede');
+    assert.equal(renegotiates.length, 0);
+    assert.equal(events.filter((e) => e.type === 'audio.closed').length, 0);
+    const errorEvents = events.filter((e) => e.type === 'audio.error');
+    assert.equal(errorEvents.length, 1);
+    if (errorEvents[0]?.type === 'audio.error') {
+      assert.equal(errorEvents[0].error.includes(apiKey), false);
+    }
+
+    // Retrying once upstream recovers must succeed cleanly on the same session
+    const retryOk = await transport.switchVoice('Puck');
+    assert.equal(retryOk, true);
+    assert.equal(transport.state, 'connecting');
+    assert.equal(transport.currentVoiceName, 'Puck');
+    assert.equal(renegotiates.length, 1);
+    assert.equal(renegotiates[0]?.interactionId, 'int_rtc_503_2');
+    assert.equal(renegotiates[0]?.voice, 'Puck');
+  });
+
+  it('exits silently without closing WebSocket fallback when resetWebRtcBridgeOnly runs during in-flight WebRTC switchVoice', async () => {
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      hooks.onJson((msg) => {
+        if (msg.event_type === 'interaction.create') {
+          peer.sendJson({ interaction_id: 'v1_ws_fb_after_rtc_sw', event_type: 'interaction.created' });
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    let postCount = 0;
+    let releaseSecondFetch: (() => void) | null = null;
+    const fetchMock: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith('/interactions')) {
+        postCount += 1;
+        if (postCount === 1) {
+          return new Response(JSON.stringify({ id: 'int_rtc_fb_race_1', status: 'idle' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        await new Promise<void>((resolve) => {
+          releaseSecondFetch = resolve;
+        });
+        return new Response(JSON.stringify({ id: 'int_rtc_fb_race_stale', status: 'idle' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ error: { message: 'unexpected url' } }), { status: 404 });
+    };
+
+    const renegotiates: Array<{ interactionId: string; model: string; voice: string }> = [];
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-1',
+      fetchImpl: fetchMock,
+      onWebRtcRenegotiate: (payload) => renegotiates.push(payload),
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyWebRtcFallbackRaceKey',
+        baseUrl: mockServer.baseUrl,
+      }),
+    });
+    cleanups.push(() => transport.detach());
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    transport.subscribe((ev) => events.push(ev));
+
+    await transport.prepareWebRtcInteraction(
+      { sessionId: 'msess_rtc_fb_race', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_rtc_fb_race', isRunning: false, recentMessages: [] }),
+    );
+    transport.attachWebRtcDataChannelBridge(() => true);
+    assert.equal(transport.state, 'connected');
+
+    const switchPromise = transport.switchVoice('Puck');
+    await waitForCondition(
+      () => releaseSecondFetch !== null,
+      1_500,
+      'in-flight WebRTC switchVoice fetch started',
+    );
+
+    // Concurrent fallback resets WebRTC bridge and attaches WebSocket transport
+    transport.resetWebRtcBridgeOnly();
+    await transport.attach(
+      { sessionId: 'msess_rtc_fb_race', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_rtc_fb_race', isRunning: false, recentMessages: [] }),
+    );
+    assert.equal(transport.state, 'connected');
+    assert.equal(transport.transportKind, 'websocket');
+
+    // Stale WebRTC prepare settles after fallback -> must exit silently
+    releaseSecondFetch!();
+    const switchOk = await switchPromise;
+    assert.equal(switchOk, false);
+    assert.equal(transport.state, 'connected');
+    assert.equal(transport.connected, true);
+    assert.equal(transport.transportKind, 'websocket');
+    assert.equal(transport.currentVoiceName, 'Aoede');
+    assert.equal(events.filter((e) => e.type === 'audio.error').length, 0);
+    assert.equal(events.filter((e) => e.type === 'audio.closed').length, 0);
+    assert.equal(renegotiates.length, 0);
   });
 
   it('overlaps WebSocket dialing with parallel lightweight metadata in attach, reconnect, and voice switch, and delivers legacy stageFrame asynchronously', async () => {
@@ -4971,5 +5164,63 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     } finally {
       pool.dispose();
     }
+  });
+
+  it('classifies non-retryable Gemini auth and permission errors while keeping transient errors retryable', () => {
+    assert.deepEqual(
+      classifyNonRetryableLiveError({ message: 'API key not valid. Please pass a valid API key.' }),
+      { code: 'invalid_api_key', wsCloseCode: 4401 },
+    );
+    assert.deepEqual(
+      classifyNonRetryableLiveError({
+        code: 1008,
+        message: 'WebSocket closed during setup (1008: API key not valid)',
+      }),
+      { code: 'invalid_api_key', wsCloseCode: 4401 },
+    );
+    assert.deepEqual(
+      classifyNonRetryableLiveError({ message: 'Unexpected server response: 401' }),
+      { code: 'unauthorized', wsCloseCode: 4401 },
+    );
+    assert.deepEqual(
+      classifyNonRetryableLiveError({ code: 4401, message: 'Unauthorized' }),
+      { code: 'unauthorized', wsCloseCode: 4401 },
+    );
+    assert.deepEqual(
+      classifyNonRetryableLiveError({ message: 'Unexpected server response: 403' }),
+      { code: 'forbidden', wsCloseCode: 4403 },
+    );
+    assert.deepEqual(
+      classifyNonRetryableLiveError({ message: 'PERMISSION_DENIED: model not enabled' }),
+      { code: 'forbidden', wsCloseCode: 4403 },
+    );
+    assert.deepEqual(
+      classifyNonRetryableLiveError({
+        message: 'WebSocket closed during setup (1008: code 1008)',
+      }),
+      { code: 'forbidden', wsCloseCode: 4403 },
+    );
+    assert.deepEqual(classifyNonRetryableLiveError({ code: 1008, message: '' }), {
+      code: 'forbidden',
+      wsCloseCode: 4403,
+    });
+    assert.equal(
+      isNonRetryableErrorMessage('WebSocket closed during setup (1008: code 1008)'),
+      true,
+    );
+    assert.equal(isNonRetryableCloseCode(1008, ''), true);
+    assert.equal(isNonRetryableCloseCode(4001, ''), true);
+    assert.equal(isNonRetryableCloseCode(4003, ''), true);
+    assert.equal(isNonRetryableCloseCode(4401, ''), true);
+    assert.equal(isNonRetryableCloseCode(4403, ''), true);
+
+    assert.equal(
+      classifyNonRetryableLiveError({ message: 'Unexpected server response: 503' }),
+      null,
+    );
+    assert.equal(classifyNonRetryableLiveError({ code: 1006, message: 'ECONNRESET' }), null);
+    assert.equal(classifyNonRetryableLiveError({ code: 1011, message: 'Internal error' }), null);
+    assert.equal(isNonRetryableErrorMessage('Unexpected server response: 503'), false);
+    assert.equal(isNonRetryableCloseCode(1011, 'handshake timeout'), false);
   });
 });
