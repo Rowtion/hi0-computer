@@ -236,8 +236,8 @@ test('Desktop shell exposes a single top-level main landmark with dock nav outsi
   );
   assert.match(
     appSrc,
-    /<div\s+id=\{setupModalOpen \? undefined : 'hi0-main-content'\}\s+role=\{setupModalOpen \? undefined : 'main'\}\s+className="hi0-desktop-main"\s+aria-label=\{setupModalOpen \? undefined : 'Hi0 Computer workspace'\}/,
-    '.hi0-desktop-main must carry id="hi0-main-content", role="main", and aria-label when setupModalOpen is false',
+    /<div\s+id=\{setupModalOpen \|\| onboardingChecking \? undefined : 'hi0-main-content'\}\s+role=\{setupModalOpen \|\| onboardingChecking \? undefined : 'main'\}\s+className="hi0-desktop-main"\s+aria-label=\{setupModalOpen \|\| onboardingChecking \? undefined : 'Hi0 Computer workspace'\}/,
+    '.hi0-desktop-main must carry id="hi0-main-content", role="main", and aria-label when neither setupModalOpen nor onboardingChecking is true',
   );
   const mainStartIdx = appSrc.indexOf('className="hi0-desktop-main"');
   const dockNavIdx = appSrc.indexOf('className="hi0-dock"');
