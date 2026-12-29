@@ -21,10 +21,10 @@ import {
   readArtifactLib,
 } from './artifact-libs.js';
 import {
-  ARTIFACT_CONTENT_SIGNAL,
   ARTIFACT_REFERENCE_ALIAS,
   ARTIFACT_REFERENCE_FILE,
   acceptsMarkdown,
+  sendArtifactMarkdownResponse,
   type ResolvedAgentReference,
 } from './artifact-reference.js';
 import { injectArtifactRuntime } from './artifact-runtime-client.js';
@@ -556,21 +556,7 @@ export class ArtifactLanShareManager {
       ) {
         const resolvedRef = this.getAgentReference(share.artifactId, latest.n);
         if (resolvedRef) {
-          const mdBuf = Buffer.from(resolvedRef.markdown, 'utf8');
-          res.writeHead(200, {
-            'Content-Type': 'text/markdown; charset=utf-8',
-            'Content-Length': String(mdBuf.byteLength),
-            'Access-Control-Allow-Origin': '*',
-            'X-Content-Type-Options': 'nosniff',
-            'Referrer-Policy': 'no-referrer',
-            'Vary': 'Accept',
-            'X-Markdown-Tokens': String(resolvedRef.tokens),
-            'Content-Signal': ARTIFACT_CONTENT_SIGNAL,
-            'X-Hi0-Agent-Reference': resolvedRef.explicit ? 'authored' : 'synthesized',
-            'Cache-Control': 'no-store',
-          });
-          if (method === 'HEAD') res.end();
-          else res.end(mdBuf);
+          this.sendLanMarkdownResponse(res, method, resolvedRef);
           return;
         }
       }
@@ -656,20 +642,7 @@ export class ArtifactLanShareManager {
       if (this.getAgentReference && acceptsMarkdown(req.headers.accept)) {
         const resolvedRef = this.getAgentReference(share.artifactId, latest.n);
         if (resolvedRef) {
-          const mdBuf = Buffer.from(resolvedRef.markdown, 'utf8');
-          res.writeHead(200, {
-            'Content-Type': 'text/markdown; charset=utf-8',
-            'Content-Length': String(mdBuf.byteLength),
-            'X-Content-Type-Options': 'nosniff',
-            'Referrer-Policy': 'no-referrer',
-            'Vary': 'Accept',
-            'X-Markdown-Tokens': String(resolvedRef.tokens),
-            'Content-Signal': ARTIFACT_CONTENT_SIGNAL,
-            'X-Hi0-Agent-Reference': resolvedRef.explicit ? 'authored' : 'synthesized',
-            'Cache-Control': 'no-store',
-          });
-          if (method === 'HEAD') res.end();
-          else res.end(mdBuf);
+          this.sendLanMarkdownResponse(res, method, resolvedRef);
           return;
         }
       }
@@ -699,20 +672,7 @@ export class ArtifactLanShareManager {
         res.end();
         return;
       }
-      const mdBuf = Buffer.from(resolvedRef.markdown, 'utf8');
-      res.writeHead(200, {
-        'Content-Type': 'text/markdown; charset=utf-8',
-        'Content-Length': String(mdBuf.byteLength),
-        'X-Content-Type-Options': 'nosniff',
-        'Referrer-Policy': 'no-referrer',
-        'Vary': 'Accept',
-        'X-Markdown-Tokens': String(resolvedRef.tokens),
-        'Content-Signal': ARTIFACT_CONTENT_SIGNAL,
-        'X-Hi0-Agent-Reference': resolvedRef.explicit ? 'authored' : 'synthesized',
-        'Cache-Control': 'no-store',
-      });
-      if (method === 'HEAD') res.end();
-      else res.end(mdBuf);
+      this.sendLanMarkdownResponse(res, method, resolvedRef);
       return;
     }
 
@@ -842,6 +802,22 @@ export class ArtifactLanShareManager {
       await this.stopServerIfEmpty();
     }
     return { shared: false, artifactId };
+  }
+
+  private sendLanMarkdownResponse(
+    res: ServerResponse,
+    method: string,
+    resolvedRef: ResolvedAgentReference,
+  ): void {
+    sendArtifactMarkdownResponse(res, method, resolvedRef, {
+      cacheControl: 'no-store',
+      vary: 'Accept',
+      corsOrigin: '*',
+      securityHeaders: {
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+      },
+    });
   }
 
   async close(): Promise<void> {

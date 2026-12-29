@@ -12,6 +12,15 @@
  */
 
 import { lookupArtifactMime } from '@hi0/protocol/artifact-mime';
+import {
+  ARTIFACT_REFERENCE_ALIAS,
+  ARTIFACT_REFERENCE_FILE,
+  acceptsMarkdown,
+  buildArtifactMarkdownHeaders,
+  estimateMarkdownTokens,
+} from '@hi0/protocol/artifact-markdown';
+
+export { acceptsMarkdown, estimateMarkdownTokens };
 
 export interface R2ObjectBodyLike {
   readonly key: string;
@@ -118,7 +127,6 @@ interface PublishSharePayload {
   thumbBase64?: string;
 }
 
-const ARTIFACT_CONTENT_SIGNAL = 'ai-train=no, search=yes, ai-input=yes';
 const MAX_BUNDLE_FILES = 200;
 const MAX_BUNDLE_BYTES = 10 * 1024 * 1024; // 10 MiB total decoded bundle
 const MAX_SINGLE_FILE_BYTES = 4 * 1024 * 1024; // 4 MiB per individual file
@@ -329,50 +337,6 @@ function decodeBase64ToBytes(rawBase64: string): Uint8Array {
   return out;
 }
 
-export function acceptsMarkdown(acceptHeader: string | null | undefined): boolean {
-  const raw = (acceptHeader ?? '').trim();
-  if (!raw || !raw.toLowerCase().includes('text/markdown')) return false;
-  let markdownQ = -1;
-  let htmlQ = -1;
-  for (const part of raw.split(',')) {
-    const segs = part
-      .split(';')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const mediaType = (segs[0] ?? '').toLowerCase();
-    if (!mediaType) continue;
-    let q = 1;
-    for (let i = 1; i < segs.length; i += 1) {
-      const m = /^q\s*=\s*([0-9]+(?:\.[0-9]+)?)$/i.exec(segs[i]!);
-      if (m) {
-        const parsed = Number(m[1]);
-        if (Number.isFinite(parsed)) q = Math.max(0, Math.min(1, parsed));
-      }
-    }
-    if (mediaType === 'text/markdown' || mediaType === 'text/x-markdown') {
-      markdownQ = Math.max(markdownQ, q);
-    } else if (mediaType === 'text/html' || mediaType === 'application/xhtml+xml') {
-      htmlQ = Math.max(htmlQ, q);
-    }
-  }
-  return markdownQ > 0 && markdownQ >= htmlQ;
-}
-
-export function estimateMarkdownTokens(markdown: string): number {
-  if (!markdown) return 0;
-  let cjkChars = 0;
-  let otherChars = 0;
-  for (let i = 0; i < markdown.length; i += 1) {
-    const code = markdown.charCodeAt(i);
-    if ((code >= 0x4e00 && code <= 0x9fff) || (code >= 0x3400 && code <= 0x4dbf)) {
-      cjkChars += 1;
-    } else {
-      otherChars += 1;
-    }
-  }
-  return Math.max(1, Math.ceil(cjkChars * 1.15 + otherChars / 4));
-}
-
 function isPathFallbackHost(hostname: string, cleanRoot: string): boolean {
   return (
     hostname === 'localhost' ||
@@ -381,7 +345,6 @@ function isPathFallbackHost(hostname: string, cleanRoot: string): boolean {
     !cleanRoot
   );
 }
-
 function buildPublicUrls(
   reqUrl: URL,
   rootDomain: string,
@@ -1186,8 +1149,8 @@ export function createShareWorkerHandler() {
 
       // 5a. AI Agent Markdown Reference (`/agent.md`, `/reference.md`, or `Accept: text/markdown` on `/`)
       const wantsMarkdown =
-        assetPath === 'agent.md' ||
-        assetPath === 'reference.md' ||
+        assetPath === ARTIFACT_REFERENCE_FILE ||
+        assetPath === ARTIFACT_REFERENCE_ALIAS ||
         ((assetPath === '' || assetPath === 'index.html') &&
           acceptsMarkdown(request.headers.get('accept')));
 
@@ -1200,14 +1163,15 @@ export function createShareWorkerHandler() {
         return cacheAndReturn(
           new Response(method === 'HEAD' ? null : md, {
             status: 200,
-            headers: {
-              ...publicArtifactSecurityHeaders({ isSubdomain: resolved.isSubdomain, isHtml: false }),
-              'content-type': 'text/markdown; charset=utf-8',
-              'x-markdown-tokens': String(tokens),
-              'content-signal': ARTIFACT_CONTENT_SIGNAL,
+            headers: buildArtifactMarkdownHeaders({
+              tokens,
+              cacheControl: 'public, max-age=60',
               vary: 'Accept',
-              'cache-control': 'public, max-age=60',
-            },
+              securityHeaders: publicArtifactSecurityHeaders({
+                isSubdomain: resolved.isSubdomain,
+                isHtml: false,
+              }),
+            }),
           }),
         );
       }

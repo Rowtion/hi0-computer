@@ -9,11 +9,11 @@ import type { ArtifactBackendSupervisor } from './artifact-backend-supervisor.js
 import { ArtifactDbError, type ArtifactDbBatchOp, type ArtifactDbManager, type ArtifactDbQuery, type ArtifactDbTxReadCheck } from './artifact-db.js';
 import { isTranspilableArtifactScript, transformArtifactScript } from './artifact-jsx.js';
 import {
-  ARTIFACT_CONTENT_SIGNAL,
   ARTIFACT_REFERENCE_ALIAS,
   ARTIFACT_REFERENCE_FILE,
   acceptsMarkdown,
   injectAgentReferenceMetadataIntoHtml,
+  sendArtifactMarkdownResponse,
   type ResolvedAgentReference,
 } from './artifact-reference.js';
 import { injectArtifactRuntime } from './artifact-runtime-client.js';
@@ -428,23 +428,17 @@ export class ArtifactHttpController {
     ref: { id: string; version?: number },
     resolved: ResolvedAgentReference,
   ): void {
-    const buf = Buffer.from(resolved.markdown, 'utf8');
-    res.writeHead(200, {
-      'Content-Type': 'text/markdown; charset=utf-8',
-      'Content-Length': String(buf.byteLength),
-      'X-Content-Type-Options': 'nosniff',
-      'Referrer-Policy': 'no-referrer',
-      'Cross-Origin-Resource-Policy': 'cross-origin',
-      'Access-Control-Allow-Origin': '*',
-      'Vary': 'Accept, Sec-Fetch-Mode',
-      'X-Markdown-Tokens': String(resolved.tokens),
-      'Content-Signal': ARTIFACT_CONTENT_SIGNAL,
-      'X-Hi0-Agent-Reference': resolved.explicit ? 'authored' : 'synthesized',
-      'Cache-Control': ref.version ? 'public, max-age=31536000, immutable' : 'no-cache',
-      'ETag': `"${ref.id}-v${resolved.version}-md"`,
+    sendArtifactMarkdownResponse(res, method, resolved, {
+      cacheControl: ref.version ? 'public, max-age=31536000, immutable' : 'no-cache',
+      vary: 'Accept, Sec-Fetch-Mode',
+      corsOrigin: '*',
+      etag: `"${ref.id}-v${resolved.version}-md"`,
+      securityHeaders: {
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+        'Cross-Origin-Resource-Policy': 'cross-origin',
+      },
     });
-    if (method === 'HEAD') res.end();
-    else res.end(buf);
   }
 
   private async handleArtifactFile(
