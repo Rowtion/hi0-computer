@@ -270,6 +270,8 @@ export interface ManagedMessage {
   linkedSessionId?: string;
   /** Origin modality of the turn (`'voice'` face-to-face orb vs `'text'` IM drawer). */
   channel?: 'voice' | 'text';
+  /** Number of image attachments sent with this turn (allows image-only turns to render & persist). */
+  imageCount?: number;
   toolTraces?: ManagedToolTrace[];
   usage?: ManagedTurnUsage;
   estimatedCostUsd?: number | null;

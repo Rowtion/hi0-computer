@@ -1555,6 +1555,7 @@ export function createDurableManagedAgentBackend(
             role: 'user',
             text,
             mode: requestedMode === 'followup' ? 'followup' : requestedMode === 'steer' ? 'steer' : 'prompt',
+            ...(driverImages && driverImages.length > 0 ? { imageCount: driverImages.length } : {}),
           });
           turnState.rememberUserMessage(sessionId, messageId, userMsg);
 
@@ -1600,6 +1601,7 @@ export function createDurableManagedAgentBackend(
           role: 'user',
           text,
           mode: 'steer',
+          ...(driverImages && driverImages.length > 0 ? { imageCount: driverImages.length } : {}),
         });
         return {
           accepted: true,
@@ -1615,6 +1617,7 @@ export function createDurableManagedAgentBackend(
           role: 'user',
           text,
           mode: 'followup',
+          ...(driverImages && driverImages.length > 0 ? { imageCount: driverImages.length } : {}),
         });
         turnState.rememberUserMessage(sessionId, submitted.messageId, queuedMsg);
         return {
@@ -1781,7 +1784,11 @@ export function createDurableManagedAgentBackend(
       const existing = store.getSession(sessionId);
       if (!existing) return;
       const cleanText = redactSecretText(input.text).trim();
-      if (!cleanText) return;
+      const imageCount =
+        typeof input.imageCount === 'number' && Number.isFinite(input.imageCount) && input.imageCount > 0
+          ? Math.floor(input.imageCount)
+          : undefined;
+      if (!cleanText && !imageCount) return;
       const workerBusy = fxDriver.isSessionRunning(sessionId);
       const appended = store.appendMessage({
         id: `mmsg_live_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
@@ -1790,6 +1797,7 @@ export function createDurableManagedAgentBackend(
         text: cleanText,
         ...(input.linkedSessionId ? { linkedSessionId: input.linkedSessionId } : {}),
         ...(input.channel ? { channel: input.channel } : {}),
+        ...(imageCount ? { imageCount } : {}),
         updateSessionPreview: !workerBusy,
       });
       const rawTitleHint =
