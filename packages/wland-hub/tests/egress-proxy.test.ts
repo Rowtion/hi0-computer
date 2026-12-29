@@ -11,8 +11,6 @@ import {
   getBlockedLocalOrRebindHostnameReason,
   hasActiveFakeIpTunInterface,
   HostEgressProxy,
-  matchesAllowedDomain,
-  matchesCompiledAllowlist,
   NETWORK_INTERFACE_SNAPSHOT_TTL_MS,
   resetNetworkInterfaceSnapshotCacheForTest,
   resolveAndGuardHost,
@@ -23,15 +21,6 @@ import {
   type NetworkEgressPolicy,
 } from '../src/network-egress.js';
 import { createHubServer } from '../src/server.js';
-
-test('matchesAllowedDomain supports true wildcards and rejects IP literals', () => {
-  assert.equal(matchesAllowedDomain('api.github.com', ['*.github.com']), true);
-  assert.equal(matchesAllowedDomain('a.b.github.com', ['*.github.com']), true);
-  assert.equal(matchesAllowedDomain('github.com', ['*.github.com']), true);
-  assert.equal(matchesAllowedDomain('evilgithub.com', ['*.github.com']), false);
-  assert.equal(matchesAllowedDomain('127.0.0.1', ['*.github.com', '127.0.0.1']), false);
-  assert.equal(matchesAllowedDomain('PYPI.ORG.', ['pypi.org']), true);
-});
 
 test('classifyResolvedAddress and resolveAndGuardHost block RFC1918, metadata, Fake-IP, and IPv6-embedded SSRF', async () => {
   const deniedSamples = [
@@ -661,7 +650,7 @@ test('network interface snapshot cache reuses one snapshot within TTL, refreshes
 });
 
 test('compileAllowedDomains and HostEgressProxy cached allowlist preserve wildcard, apex, trailing-dot, IP-literal rejection, and dynamic/in-place updates', async () => {
-  const compiled = compileAllowedDomains([
+  const initialDomains = [
     ' *.GitHub.COM.. ',
     'pypi.org',
     '127.0.0.1',
@@ -669,24 +658,14 @@ test('compileAllowedDomains and HostEgressProxy cached allowlist preserve wildca
     '*.',
     '   ',
     '*.github.com',
-  ]);
+  ];
+  const compiled = compileAllowedDomains(initialDomains);
   assert.equal(compiled.exactHosts.has('github.com'), true);
   assert.equal(compiled.exactHosts.has('pypi.org'), true);
   assert.deepEqual(compiled.wildcardSuffixes, ['.github.com']);
 
-  assert.equal(matchesCompiledAllowlist('api.github.com', compiled), true);
-  assert.equal(matchesCompiledAllowlist('a.b.github.com', compiled), true);
-  assert.equal(matchesCompiledAllowlist('github.com', compiled), true);
-  assert.equal(matchesCompiledAllowlist('GITHUB.COM.', compiled), true);
-  assert.equal(matchesCompiledAllowlist('evilgithub.com', compiled), false);
-  assert.equal(matchesCompiledAllowlist('PYPI.ORG.', compiled), true);
-  assert.equal(matchesCompiledAllowlist('sub.pypi.org', compiled), false);
-  assert.equal(matchesCompiledAllowlist('127.0.0.1', compiled), false);
-  assert.equal(matchesCompiledAllowlist('::1', compiled), false);
-
-  // Verify HostEgressProxy recompiles immediately on both in-place mutation and array replacement
-  const allowedDomains = ['*.first.example'];
-  let policy: NetworkEgressPolicy = { mode: 'allowlist', allowedDomains };
+  // Verify wildcard, apex, trailing-dot, and IP-literal matching through HostEgressProxy.evaluateDestination
+  let policy: NetworkEgressPolicy = { mode: 'allowlist', allowedDomains: initialDomains };
   const proxy = new HostEgressProxy({
     getPolicy: () => policy,
     lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
@@ -701,6 +680,20 @@ test('compileAllowedDomains and HostEgressProxy cached allowlist preserve wildca
       ) => Promise<{ ok: boolean; status?: number }>;
     }
   ).evaluateDestination.bind(proxy);
+
+  assert.equal((await evaluateDestination('CONNECT', 'api.github.com', 443)).ok, true);
+  assert.equal((await evaluateDestination('CONNECT', 'a.b.github.com', 443)).ok, true);
+  assert.equal((await evaluateDestination('CONNECT', 'github.com', 443)).ok, true);
+  assert.equal((await evaluateDestination('CONNECT', 'GITHUB.COM.', 443)).ok, true);
+  assert.equal((await evaluateDestination('CONNECT', 'evilgithub.com', 443)).ok, false);
+  assert.equal((await evaluateDestination('CONNECT', 'PYPI.ORG.', 443)).ok, true);
+  assert.equal((await evaluateDestination('CONNECT', 'sub.pypi.org', 443)).ok, false);
+  assert.equal((await evaluateDestination('CONNECT', '127.0.0.1', 443)).ok, false);
+  assert.equal((await evaluateDestination('CONNECT', '::1', 443)).ok, false);
+
+  // Verify HostEgressProxy recompiles immediately on both in-place mutation and array replacement
+  const allowedDomains = ['*.first.example'];
+  policy = { mode: 'allowlist', allowedDomains };
 
   assert.equal((await evaluateDestination('CONNECT', 'api.first.example', 443)).ok, true);
   assert.equal((await evaluateDestination('CONNECT', 'first.example.', 443)).ok, true);

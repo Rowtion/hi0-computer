@@ -21,10 +21,6 @@ import {
   spawnDetachedSafely,
   type StructuredEmitterErrorLog,
 } from '../src/emitter-lifecycle.js';
-import {
-  attachManagedLiveWebSocketUpgrade,
-  type ManagedLiveWebSocketDeps,
-} from '../src/managed-live-ws.js';
 import { killProcessTree } from '../src/platform.js';
 import { createHubServer } from '../src/server.js';
 import { createWorkspacePreviewController } from '../src/workspace-preview.js';
@@ -542,40 +538,6 @@ test('DevPortProxyManager guards startHostForward server/sockets and handlePortl
   } finally {
     captured.restore();
     await manager.close();
-  }
-});
-
-test('attachManagedLiveWebSocketUpgrade guards raw upgrade sockets without crashing httpServer', async () => {
-  const captured = captureConsoleErrors();
-  const httpServer = createHttpServer();
-
-  const minimalDeps = {
-    getServerPort: () => 4317,
-    authenticateRequest: () => null,
-  } as unknown as ManagedLiveWebSocketDeps;
-
-  const controller = attachManagedLiveWebSocketUpgrade(httpServer, minimalDeps);
-
-  try {
-    const rawSocket = new FakeDestroyableSocket();
-    httpServer.emit(
-      'upgrade',
-      { url: '/api/managed/live', headers: {} } as IncomingMessage,
-      rawSocket,
-      Buffer.alloc(0),
-    );
-    rawSocket.emit('error', makeErrnoError('ECONNRESET', 'raw live upgrade reset'));
-    assert.equal(rawSocket.destroyed, true);
-
-    const entries = captured.parsed();
-    assert.ok(
-      entries.some(
-        (e) => e.subsystem === 'managed-live-ws' && e.operation === 'upgrade-socket' && e.code === 'ECONNRESET',
-      ),
-    );
-  } finally {
-    captured.restore();
-    await controller.close();
   }
 });
 

@@ -24,7 +24,6 @@ import {
   resolveReflexAppId,
 } from '../src/managed-live-reflex.js';
 import {
-  attachManagedLiveWebSocketUpgrade,
   canonicalizeReflexKey,
   createManagedLiveWebSocketController,
   downscaleJpegForLiveVision,
@@ -707,13 +706,17 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     const liveHttp = createServer();
     await new Promise<void>((r) => liveHttp.listen(0, '127.0.0.1', r));
     const livePort = (liveHttp.address() as AddressInfo).port;
-    const liveCtrl = attachManagedLiveWebSocketUpgrade(liveHttp, {
+    const liveCtrl = createManagedLiveWebSocketController({
       host: hub.managedAgentHost,
       getServerPort: () => livePort,
       authenticateRequest: () => ({ kind: 'session', canControl: true }),
       arbiter: hub.arbiter,
       getShadow: () => mockShadow as never,
       vm: mockVm,
+    });
+    liveHttp.on('upgrade', (req, socket, head) => {
+      const u = new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`);
+      liveCtrl.handleUpgrade(req, socket, head, u);
     });
     closers.push(async () => {
       await liveCtrl.close();

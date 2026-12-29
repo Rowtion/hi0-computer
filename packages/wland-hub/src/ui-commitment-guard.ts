@@ -195,12 +195,3 @@ export const CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_HELPER_KEY = buildCdpHelperKey(
   '__hi0ClearSecret',
   CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_EXPRESSION,
 );
-
-/**
- * Atomic in-page expression checking whether the currently focused element (including open shadow
- * roots and same-origin iframes) is a protected password or payment-card field, and clearing its
- * value plus dispatching an `input` event only when unprotected.
- */
-export function buildCheckSecretAndClearActiveFieldExpr(): string {
-  return `(${CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_EXPRESSION})()`;
-}

@@ -1610,10 +1610,6 @@ export const SENSITIVE_RECTS_PROBE_HELPER_KEY = buildCdpHelperKey(
   SENSITIVE_RECTS_PROBE_EXPRESSION,
 );
 
-export function buildSensitiveRectsProbeExpression(fullPage: boolean): string {
-  return `(${SENSITIVE_RECTS_PROBE_EXPRESSION})(${Boolean(fullPage)})`;
-}
-
 export const KEY_CODE_MAP: Record<string, { code: string; key: string; keyCode: number }> = {
   Enter: { code: 'Enter', key: 'Enter', keyCode: 13 },
   Return: { code: 'Enter', key: 'Enter', keyCode: 13 },
