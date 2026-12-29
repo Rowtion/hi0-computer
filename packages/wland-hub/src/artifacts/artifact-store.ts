@@ -909,7 +909,7 @@ export class ArtifactStore {
     if (!vDir) return { ok: false, error: 'Version directory unavailable' };
 
     const abs = resolve(vDir, clean);
-    if (!abs.startsWith(vDir + '/') && abs !== vDir) {
+    if (!abs.startsWith(vDir + '/') && !abs.startsWith(vDir + sep) && abs !== vDir) {
       return { ok: false, error: 'Path escapes version directory' };
     }
     if (!existsSync(abs)) {
