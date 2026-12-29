@@ -154,7 +154,9 @@ export function StandaloneArtifactViewer({ artifactId }: StandaloneArtifactViewe
           </div>
         ) : (
           <div className="hi0-art-viewer__empty">
-            <span>{session.detail === null ? t('artifact.loading') : t('artifact.notFound')}</span>
+            <span role="status" aria-live="polite">
+              {session.detail === null ? t('artifact.loading') : t('artifact.notFound')}
+            </span>
             <a href={homeHref} style={{ textDecoration: 'none' }}>
               <Button size="sm" variant="secondary">
                 {t('artifact.home')}

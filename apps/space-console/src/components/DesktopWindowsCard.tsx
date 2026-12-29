@@ -279,11 +279,11 @@ export function DesktopWindowsCard({
   const [focusWithin, setFocusWithin] = useState(false);
 
   useEffect(() => {
-    if (!visible || items.length <= 1) {
+    if (!visible || receded || items.length <= 1) {
       setHovered(false);
       setFocusWithin(false);
     }
-  }, [items.length, visible]);
+  }, [items.length, receded, visible]);
 
   if (!visible || items.length === 0) {
     return null;
@@ -309,11 +309,11 @@ export function DesktopWindowsCard({
       data-receded={receded ? 'true' : undefined}
       aria-labelledby={headingId}
       onMouseEnter={() => {
-        if (visibleItems.length >= 2) setHovered(true);
+        if (!receded && visibleItems.length >= 2) setHovered(true);
       }}
       onMouseLeave={() => setHovered(false)}
       onFocusCapture={() => {
-        if (visibleItems.length >= 2) setFocusWithin(true);
+        if (!receded && visibleItems.length >= 2) setFocusWithin(true);
       }}
       onBlurCapture={(ev) => {
         const nextTarget = ev.relatedTarget as Node | null;

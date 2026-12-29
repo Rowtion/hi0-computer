@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, createSign, generateKeyPairSync } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -1685,6 +1688,72 @@ test('Windows release pipeline signs installer, uninstaller, and binaries with o
   assert.match(winRuntimeRs, /option_env!\("HI0_WINDOWS_SIGNER_THUMBPRINT"\)/);
 });
 
+test('Windows E2E smoke script stages zstd, gzip, and raw VHDX archives with magic-byte detection and validation', () => {
+  const repoRoot = join(import.meta.dirname, '..', '..', '..');
+  const smokeWin = readFileSync(join(repoRoot, 'scripts', 'e2e-win-smoke.ps1'), 'utf8');
+
+  // Static contract checks for shared Node staging, magic-byte detection, and post-stage validation
+  assert.match(smokeWin, /\$stageVhdxScript\s*=\s*@'/);
+  assert.match(smokeWin, /0x28[\s\S]*0xb5[\s\S]*0x2f[\s\S]*0xfd/);
+  assert.match(smokeWin, /0x1f[\s\S]*0x8b/);
+  assert.match(smokeWin, /typeof zlib\.createZstdDecompress !== 'function'/);
+  assert.match(smokeWin, /zlib\.createZstdDecompress\(/);
+  assert.match(smokeWin, /zlib\.createGunzip\(/);
+  assert.match(smokeWin, /&\s+\$BundledNode\s+-e\s+\$stageVhdxScript\s+\$resolvedVhdxArchive\s+\$stagedVhdxPath/);
+  assert.match(smokeWin, /\$LASTEXITCODE\s+-ne\s+0\s+-or\s+-not\s+\(Test-Path\s+-LiteralPath\s+\$stagedVhdxPath\)/);
+  assert.match(smokeWin, /\$stagedVhdxItem\.Length\s+-le\s+0/);
+
+  // Extract and execute the embedded staging script against real zstd, gzip, raw, and corrupt fixtures
+  const scriptMatch = smokeWin.match(/\$stageVhdxScript\s*=\s*@'\r?\n([\s\S]*?)\r?\n'@/);
+  assert.ok(scriptMatch, 'expected $stageVhdxScript here-string in scripts/e2e-win-smoke.ps1');
+  const stageScript = scriptMatch[1];
+
+  const tempDir = mkdtempSync(join(tmpdir(), 'hi0-smoke-vhdx-stage-'));
+  try {
+    const rawPayload = Buffer.from('vhdxfile-smoke-test-payload-' + 'x'.repeat(2048), 'utf8');
+    const zstdPayload = zstdCompressSync(rawPayload);
+    const gzipPayload = gzipSync(rawPayload);
+
+    const cases: Array<{ name: string; content: Buffer }> = [
+      { name: 'hi0-runtime-v1-amd64.vhdx.zst', content: zstdPayload },
+      { name: 'HI0-RUNTIME-V1-AMD64.VHDX.ZST', content: zstdPayload },
+      { name: 'zstd-without-extension', content: zstdPayload },
+      { name: 'hi0-runtime-v1-amd64.vhdx.gz', content: gzipPayload },
+      { name: 'gzip-without-extension', content: gzipPayload },
+      { name: 'ext4.vhdx', content: rawPayload },
+    ];
+
+    for (const [idx, testCase] of cases.entries()) {
+      const inputPath = join(tempDir, testCase.name);
+      const outputPath = join(tempDir, `staged-${idx}.vhdx`);
+      writeFileSync(inputPath, testCase.content);
+      execFileSync(process.execPath, ['-e', stageScript, inputPath, outputPath], { stdio: 'pipe' });
+      const staged = readFileSync(outputPath);
+      assert.deepEqual(staged, rawPayload, `expected ${testCase.name} to stage exact raw VHDX bytes`);
+    }
+
+    // Truncated zstd stream must fail before wsl.exe --import-in-place runs
+    const truncatedZstdPath = join(tempDir, 'truncated.vhdx.zst');
+    const truncatedOutPath = join(tempDir, 'truncated-out.vhdx');
+    writeFileSync(truncatedZstdPath, zstdPayload.subarray(0, Math.max(8, Math.floor(zstdPayload.length / 2))));
+    assert.throws(
+      () => execFileSync(process.execPath, ['-e', stageScript, truncatedZstdPath, truncatedOutPath], { stdio: 'pipe' }),
+      'expected truncated .vhdx.zst archive to fail staging',
+    );
+
+    // Corrupt non-zstd bytes with .vhdx.zst extension must also fail rather than copying verbatim
+    const corruptZstdPath = join(tempDir, 'corrupt.vhdx.zst');
+    const corruptOutPath = join(tempDir, 'corrupt-out.vhdx');
+    writeFileSync(corruptZstdPath, Buffer.from('not-a-valid-zstd-archive', 'utf8'));
+    assert.throws(
+      () => execFileSync(process.execPath, ['-e', stageScript, corruptZstdPath, corruptOutPath], { stdio: 'pipe' }),
+      'expected corrupt .vhdx.zst archive to fail staging',
+    );
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
 function dirOr(p: string): string {
   return p;
 }
@@ -2280,6 +2349,258 @@ test('WslRuntimeInstaller rejects disallowed redirects and allows official GitHu
   }
 });
 
+function createEphemeralSelfSignedCert(): { key: string; cert: string } {
+  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const encodeLen = (len: number): Buffer => {
+    if (len < 0x80) return Buffer.from([len]);
+    const bytes: number[] = [];
+    let n = len;
+    while (n > 0) {
+      bytes.unshift(n & 0xff);
+      n >>= 8;
+    }
+    return Buffer.from([0x80 | bytes.length, ...bytes]);
+  };
+  const tlv = (tag: number, value: Buffer): Buffer =>
+    Buffer.concat([Buffer.from([tag]), encodeLen(value.length), value]);
+  const seq = (...parts: Buffer[]): Buffer => tlv(0x30, Buffer.concat(parts));
+  const oid = (bytes: number[]): Buffer => tlv(0x06, Buffer.from(bytes));
+  const bitString = (buf: Buffer): Buffer => tlv(0x03, Buffer.concat([Buffer.from([0x00]), buf]));
+  const utcTime = (str: string): Buffer => tlv(0x17, Buffer.from(str, 'ascii'));
+
+  // ecdsa-with-SHA256 (1.2.840.10045.4.3.2)
+  const sigAlg = seq(oid([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]));
+  // CN=localhost (OID 2.5.4.3)
+  const name = seq(tlv(0x31, seq(oid([0x55, 0x04, 0x03]), tlv(0x0c, Buffer.from('localhost', 'utf8')))));
+  const validity = seq(utcTime('200101000000Z'), utcTime('491231235959Z'));
+  const spki = publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
+
+  const tbs = seq(
+    tlv(0xa0, tlv(0x02, Buffer.from([0x02]))), // version v3
+    tlv(0x02, Buffer.from([0x01])), // serialNumber
+    sigAlg,
+    name,
+    validity,
+    name,
+    spki,
+  );
+  const signature = createSign('SHA256').update(tbs).sign(privateKey);
+  const certDer = seq(tbs, sigAlg, bitString(signature));
+  const certB64 = certDer.toString('base64').replace(/.{1,64}/g, '$&\n');
+  return {
+    key: privateKey.export({ type: 'pkcs8', format: 'pem' }) as string,
+    cert: `-----BEGIN CERTIFICATE-----\n${certB64}-----END CERTIFICATE-----\n`,
+  };
+}
+
+test('WslRuntimeInstaller defaults fetchFn to proxyFetch: routes via HTTPS_PROXY, honors NO_PROXY, and validates redirects', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-proxy-'));
+  const { key, cert } = createEphemeralSelfSignedCert();
+  const payload = Buffer.alloc(1500, 0x5a);
+  const sha256 = createHash('sha256').update(payload).digest('hex');
+
+  const serverRequests: Array<{ host: string; method: string; url: string }> = [];
+  const httpsServer = https.createServer({ key, cert }, (req, res) => {
+    const host = String(req.headers.host ?? '').toLowerCase();
+    const method = (req.method ?? 'GET').toUpperCase();
+    const urlPath = req.url ?? '/';
+    serverRequests.push({ host, method, url: urlPath });
+
+    if (host === 'dl.hi0.dev') {
+      res.writeHead(302, { Location: 'http://127.0.0.1:9999/internal-probe-canary' });
+      res.end();
+      return;
+    }
+    if (host === 'github.com') {
+      res.writeHead(302, {
+        Location: 'https://release-assets.githubusercontent.com/microsoft/wsl.msi',
+      });
+      res.end();
+      return;
+    }
+    if (method === 'HEAD') {
+      res.writeHead(200, {
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(payload.length),
+      });
+      res.end();
+      return;
+    }
+    const range = req.headers.range;
+    if (range) {
+      const m = /^bytes=(\d+)-(\d*)$/.exec(range);
+      if (m) {
+        const start = Number(m[1]);
+        const end = m[2] ? Math.min(payload.length - 1, Number(m[2])) : payload.length - 1;
+        const slice = payload.subarray(start, end + 1);
+        res.writeHead(206, {
+          'Accept-Ranges': 'bytes',
+          'Content-Range': `bytes ${start}-${end}/${payload.length}`,
+          'Content-Length': String(slice.length),
+        });
+        res.end(slice);
+        return;
+      }
+    }
+    res.writeHead(200, {
+      'Accept-Ranges': 'bytes',
+      'Content-Length': String(payload.length),
+    });
+    res.end(payload);
+  });
+
+  await new Promise<void>((resolve) => httpsServer.listen(0, '127.0.0.1', () => resolve()));
+  const httpsPort = (httpsServer.address() as net.AddressInfo).port;
+
+  const connectTargets: string[] = [];
+  const proxyHttpRequests: string[] = [];
+  const openSockets = new Set<net.Socket>();
+  const proxyServer = http.createServer((req, res) => {
+    proxyHttpRequests.push(`${req.method ?? 'GET'} ${req.url ?? ''}`);
+    res.writeHead(502);
+    res.end('Unexpected plain HTTP proxy request');
+  });
+  proxyServer.on('connect', (req, clientSocket, head) => {
+    const authority = req.url ?? '';
+    connectTargets.push(authority);
+    openSockets.add(clientSocket as net.Socket);
+    clientSocket.once('close', () => openSockets.delete(clientSocket as net.Socket));
+
+    // Tunnel all allowed test authorities to our local HTTPS server
+    const upstream = net.connect(httpsPort, '127.0.0.1', () => {
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head && head.length > 0) {
+        upstream.write(head);
+      }
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+    openSockets.add(upstream);
+    upstream.once('close', () => openSockets.delete(upstream));
+    upstream.on('error', () => {
+      clientSocket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+      clientSocket.destroy();
+    });
+    clientSocket.on('error', () => {
+      upstream.destroy();
+    });
+  });
+
+  await new Promise<void>((resolve) => proxyServer.listen(0, '127.0.0.1', () => resolve()));
+  const proxyPort = (proxyServer.address() as net.AddressInfo).port;
+  const proxyUrl = `http://127.0.0.1:${proxyPort}`;
+
+  const envKeys = [
+    'HTTPS_PROXY',
+    'https_proxy',
+    'HTTP_PROXY',
+    'http_proxy',
+    'ALL_PROXY',
+    'all_proxy',
+    'NO_PROXY',
+    'no_proxy',
+    'NODE_TLS_REJECT_UNAUTHORIZED',
+  ] as const;
+  const savedEnv = new Map<string, string | undefined>(envKeys.map((k) => [k, process.env[k]]));
+
+  try {
+    for (const k of envKeys) {
+      delete process.env[k];
+    }
+    process.env.HTTPS_PROXY = proxyUrl;
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+
+    // 1. Construct WslRuntimeInstaller WITHOUT fetchFn: must route via HTTPS_PROXY,
+    //    reject the disallowed redirect from dl.hi0.dev, and follow the allowed GitHub CDN redirect.
+    const proxiedInstaller = new WslRuntimeInstaller({
+      cacheDir: join(dir, 'proxied'),
+      mirrorUrl: 'https://dl.hi0.dev/runtime/v1/wsl-test.msi',
+      upstreamUrl: 'https://github.com/microsoft/WSL/releases/download/2.7.14/wsl.2.7.14.0.x64.msi',
+      expectedSha256: sha256,
+      expectedSizeBytes: payload.length,
+      minParallelBytes: 1024,
+      chunkSizeBytes: 512,
+      parallelConcurrency: 2,
+      installMsiFn: async () => ({ ok: true, needsReboot: false, output: 'installed' }),
+    });
+
+    const proxiedSnap = await proxiedInstaller.installAndWait();
+    assert.equal(proxiedSnap.phase, 'done', `expected proxied install to succeed, got: ${proxiedSnap.error}`);
+    assert.ok(
+      connectTargets.includes('dl.hi0.dev:443'),
+      `expected CONNECT tunnel for dl.hi0.dev:443, got ${JSON.stringify(connectTargets)}`,
+    );
+    assert.ok(
+      connectTargets.includes('github.com:443'),
+      `expected CONNECT tunnel for github.com:443, got ${JSON.stringify(connectTargets)}`,
+    );
+    assert.ok(
+      connectTargets.includes('release-assets.githubusercontent.com:443'),
+      `expected CONNECT tunnel for release-assets.githubusercontent.com:443, got ${JSON.stringify(connectTargets)}`,
+    );
+    assert.equal(
+      connectTargets.some((t) => t.includes('127.0.0.1:9999')),
+      false,
+      'WslRuntimeInstaller must reject disallowed redirect targets even when routing through HTTPS_PROXY',
+    );
+    assert.equal(
+      proxyHttpRequests.some((r) => r.includes('127.0.0.1:9999')),
+      false,
+      'WslRuntimeInstaller must never send plain HTTP proxy requests to disallowed redirect targets',
+    );
+
+    // 2. Respect NO_PROXY: bypass HTTPS_PROXY completely for excluded host
+    connectTargets.length = 0;
+    proxyHttpRequests.length = 0;
+    serverRequests.length = 0;
+    process.env.NO_PROXY = '127.0.0.1';
+
+    const directInstaller = new WslRuntimeInstaller({
+      cacheDir: join(dir, 'direct'),
+      mirrorUrl: `https://127.0.0.1:${httpsPort}/direct-wsl.msi`,
+      upstreamUrl: `https://127.0.0.1:${httpsPort}/direct-wsl-fallback.msi`,
+      expectedSha256: sha256,
+      expectedSizeBytes: payload.length,
+      minParallelBytes: 1024,
+      chunkSizeBytes: 512,
+      parallelConcurrency: 2,
+      installMsiFn: async () => ({ ok: true, needsReboot: false, output: 'installed' }),
+    });
+
+    const directSnap = await directInstaller.installAndWait();
+    assert.equal(directSnap.phase, 'done', `expected NO_PROXY install to succeed, got: ${directSnap.error}`);
+    assert.equal(
+      connectTargets.length,
+      0,
+      `expected NO_PROXY to bypass HTTPS_PROXY CONNECT, got ${JSON.stringify(connectTargets)}`,
+    );
+    assert.equal(
+      proxyHttpRequests.length,
+      0,
+      `expected NO_PROXY to bypass proxy HTTP requests, got ${JSON.stringify(proxyHttpRequests)}`,
+    );
+    assert.ok(
+      serverRequests.some((r) => r.url === '/direct-wsl.msi'),
+      'expected direct HTTPS server to receive /direct-wsl.msi request when NO_PROXY matches',
+    );
+  } finally {
+    for (const k of envKeys) {
+      const prev = savedEnv.get(k);
+      if (prev === undefined) delete process.env[k];
+      else process.env[k] = prev;
+    }
+    for (const sock of openSockets) {
+      sock.destroy();
+    }
+    openSockets.clear();
+    proxyServer.closeAllConnections();
+    await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
+    httpsServer.closeAllConnections();
+    await new Promise<void>((resolve) => httpsServer.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 test('WslVmDriver.loadImageArchive stream-decompresses .vhdx.gz into staged ext4.vhdx, registers via --import-in-place, retries on slot conflict, and cleans up on error/abort', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-vhdx-import-'));
   try {
@@ -2471,6 +2792,238 @@ test('WslVmDriver sets supportsZstdArchive=true, streams .tar.zst via wsl.exe --
       'aborted zstd stream import must unregister staged distro',
     );
   } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('WslVmDriver.ensureGuestStartedUnlocked handles async ENOENT/EACCES spawn errors cleanly without uncaught exceptions', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-spawn-err-'));
+  const uncaughtErrors: unknown[] = [];
+  const unhandledRejections: unknown[] = [];
+  const onUncaught = (err: unknown) => uncaughtErrors.push(err);
+  const onUnhandled = (reason: unknown) => unhandledRejections.push(reason);
+  process.on('uncaughtException', onUncaught);
+  process.on('unhandledRejection', onUnhandled);
+
+  try {
+    // 1. Real ChildProcess async ENOENT spawn failure
+    const enoentDriver = new WslVmDriver({
+      baseDataDir: join(dir, 'data-enoent'),
+      execWsl: async () => ({ stdout: '', stderr: '' }),
+      spawnWsl: () =>
+        spawn(join(dir, 'nonexistent-wsl.exe'), ['--version'], {
+          stdio: ['pipe', 'ignore', 'pipe'],
+        }),
+    });
+    const enoentInternal = enoentDriver as unknown as {
+      ensureGuestStartedUnlocked(): Promise<{ recreated: boolean }>;
+      fetchGuestHealth(): Promise<unknown>;
+      guestEntryProc: ChildProcess | null;
+      activeMappedPorts: unknown;
+      lastEntryStderr: string;
+    };
+    enoentInternal.fetchGuestHealth = async () => null;
+
+    await assert.rejects(
+      () => enoentInternal.ensureGuestStartedUnlocked(),
+      (err: unknown) =>
+        err instanceof Error && ((err as NodeJS.ErrnoException).code === 'ENOENT' || /ENOENT/i.test(err.message)),
+      'ensureGuestStartedUnlocked must reject with ENOENT when wsl.exe fails to spawn',
+    );
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    assert.equal(enoentInternal.guestEntryProc, null, 'guestEntryProc must remain null after failed spawn');
+    assert.equal(enoentInternal.activeMappedPorts, null, 'activeMappedPorts must remain null after failed spawn');
+    assert.match(enoentInternal.lastEntryStderr, /ENOENT/i, 'lastEntryStderr must record spawn error message');
+    assert.equal(
+      existsSync(join(dir, 'data-enoent', 'vm-ports.json')),
+      false,
+      'persisted ports file must not be written when spawn fails',
+    );
+
+    // 2. Async EACCES spawn error on a stub with pid: undefined, plus post-spawn error cleanup
+    const emitLateErrorRef: { fn: ((err: Error) => void) | null } = { fn: null };
+    const eaccesDriver = new WslVmDriver({
+      baseDataDir: join(dir, 'data-eacces'),
+      execWsl: async () => ({ stdout: '', stderr: '' }),
+      spawnWsl: () => {
+        const fakeProc = Object.assign(new EventEmitter(), {
+          pid: undefined as number | undefined,
+          exitCode: null as number | null,
+          stdin: Object.assign(new EventEmitter(), { end: () => undefined }),
+          stderr: new EventEmitter(),
+          kill: () => true,
+        });
+        setImmediate(() => {
+          const err = Object.assign(new Error('spawn wsl.exe EACCES'), { code: 'EACCES' });
+          fakeProc.emit('error', err);
+        });
+        return fakeProc as unknown as ChildProcess;
+      },
+    });
+    const eaccesInternal = eaccesDriver as unknown as {
+      ensureGuestStartedUnlocked(): Promise<{ recreated: boolean }>;
+      fetchGuestHealth(): Promise<unknown>;
+      guestEntryProc: ChildProcess | null;
+      activeMappedPorts: unknown;
+      lastEntryStderr: string;
+    };
+    eaccesInternal.fetchGuestHealth = async () => null;
+
+    await assert.rejects(
+      () => eaccesInternal.ensureGuestStartedUnlocked(),
+      (err: unknown) => err instanceof Error && (err as NodeJS.ErrnoException).code === 'EACCES',
+      'ensureGuestStartedUnlocked must reject with EACCES on async child error',
+    );
+    assert.equal(eaccesInternal.guestEntryProc, null);
+    assert.equal(eaccesInternal.activeMappedPorts, null);
+    assert.match(eaccesInternal.lastEntryStderr, /EACCES/i);
+
+    // 3. Post-spawn error on a running child resets driver state without uncaughtException
+    const postSpawnDriver = new WslVmDriver({
+      baseDataDir: join(dir, 'data-post-spawn'),
+      execWsl: async () => ({ stdout: '', stderr: '' }),
+      spawnWsl: () => {
+        const fakeProc = Object.assign(new EventEmitter(), {
+          pid: 42424,
+          exitCode: null as number | null,
+          stdin: Object.assign(new EventEmitter(), { end: () => undefined }),
+          stderr: new EventEmitter(),
+          kill: () => true,
+        });
+        emitLateErrorRef.fn = (err: Error) => fakeProc.emit('error', err);
+        return fakeProc as unknown as ChildProcess;
+      },
+    });
+    const postSpawnInternal = postSpawnDriver as unknown as {
+      ensureGuestStartedUnlocked(): Promise<{ recreated: boolean }>;
+      fetchGuestHealth(): Promise<unknown>;
+      guestEntryProc: ChildProcess | null;
+      activeMappedPorts: unknown;
+      lastEntryStderr: string;
+    };
+    postSpawnInternal.fetchGuestHealth = async () => null;
+
+    const started = await postSpawnInternal.ensureGuestStartedUnlocked();
+    assert.equal(started.recreated, true);
+    assert.notEqual(postSpawnInternal.guestEntryProc, null);
+    assert.notEqual(postSpawnInternal.activeMappedPorts, null);
+
+    assert.ok(emitLateErrorRef.fn, 'post-spawn mock must expose error emitter');
+    emitLateErrorRef.fn(Object.assign(new Error('late wsl.exe EACCES'), { code: 'EACCES' }));
+    assert.equal(postSpawnInternal.guestEntryProc, null, 'late error must clear guestEntryProc');
+    assert.equal(postSpawnInternal.activeMappedPorts, null, 'late error must clear activeMappedPorts');
+    assert.match(postSpawnInternal.lastEntryStderr, /late wsl\.exe EACCES/i);
+
+    assert.equal(uncaughtErrors.length, 0, 'no uncaughtException may be emitted on WSL spawn errors');
+    assert.equal(unhandledRejections.length, 0, 'no unhandledRejection may be emitted on WSL spawn errors');
+  } finally {
+    process.off('uncaughtException', onUncaught);
+    process.off('unhandledRejection', onUnhandled);
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('WslVmDriver.importStagedArchive (.tar.zst) handles async child ENOENT/EACCES spawn errors without hanging or unhandled rejections', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-zstd-spawn-err-'));
+  const uncaughtErrors: unknown[] = [];
+  const unhandledRejections: unknown[] = [];
+  const onUncaught = (err: unknown) => uncaughtErrors.push(err);
+  const onUnhandled = (reason: unknown) => unhandledRejections.push(reason);
+  process.on('uncaughtException', onUncaught);
+  process.on('unhandledRejection', onUnhandled);
+
+  try {
+    const rawTar = Buffer.from('fake-wsl2-zstd-rootfs-tar-'.repeat(2048), 'utf8');
+    const zstPath = join(dir, 'hi0-runtime-v1-amd64-rootfs.tar.zst');
+    writeFileSync(zstPath, zstdCompressSync(rawTar));
+
+    // 1. Real ChildProcess async ENOENT during .tar.zst streaming import
+    const enoentExecCalls: string[][] = [];
+    const enoentDriver = new WslVmDriver({
+      baseDataDir: join(dir, 'data-zstd-enoent'),
+      execWsl: async (args) => {
+        enoentExecCalls.push(args);
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: '', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+      spawnWsl: () =>
+        spawn(join(dir, 'nonexistent-wsl.exe'), ['--import'], {
+          stdio: ['pipe', 'ignore', 'pipe'],
+        }),
+    });
+
+    await assert.rejects(
+      () => enoentDriver.loadImageArchive(zstPath),
+      (err: unknown) =>
+        err instanceof Error && ((err as NodeJS.ErrnoException).code === 'ENOENT' || /ENOENT/i.test(err.message)),
+      'zstd import must reject cleanly with ENOENT when wsl.exe fails to spawn',
+    );
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(
+      enoentExecCalls.some((c) => c[0] === '--unregister'),
+      true,
+      'failed zstd import on ENOENT must unregister staged distro',
+    );
+
+    // 2. Async EACCES error during .tar.zst import with a paused/backpressured stdin must abort pipeline and reject cleanly
+    const { Writable } = await import('node:stream');
+    const eaccesExecCalls: string[][] = [];
+    const eaccesDriver = new WslVmDriver({
+      baseDataDir: join(dir, 'data-zstd-eacces'),
+      execWsl: async (args) => {
+        eaccesExecCalls.push(args);
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: '', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+      spawnWsl: () => {
+        // Stalled writable stdin that never invokes callback to verify pipeAbortController aborts pipeline
+        const stalledStdin = new Writable({
+          write(_chunk, _enc, _cb) {
+            // Intentionally stall until destroyed by AbortSignal
+          },
+        });
+        const fakeProc = Object.assign(new EventEmitter(), {
+          pid: undefined as number | undefined,
+          exitCode: null as number | null,
+          killed: false,
+          stdin: stalledStdin,
+          stdout: null,
+          stderr: new EventEmitter(),
+          kill: () => true,
+        });
+        setTimeout(() => {
+          fakeProc.emit('error', Object.assign(new Error('spawn wsl.exe EACCES'), { code: 'EACCES' }));
+        }, 20);
+        return fakeProc as unknown as ChildProcess;
+      },
+    });
+
+    await assert.rejects(
+      () => eaccesDriver.loadImageArchive(zstPath),
+      (err: unknown) => err instanceof Error && (err as NodeJS.ErrnoException).code === 'EACCES',
+      'zstd import must abort stalled pipeline and reject with EACCES',
+    );
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(
+      eaccesExecCalls.some((c) => c[0] === '--unregister'),
+      true,
+      'failed zstd import on EACCES must unregister staged distro',
+    );
+
+    assert.equal(uncaughtErrors.length, 0, 'no uncaughtException may be emitted during zstd import spawn failure');
+    assert.equal(
+      unhandledRejections.length,
+      0,
+      'no unhandledRejection may be emitted during zstd import spawn failure',
+    );
+  } finally {
+    process.off('uncaughtException', onUncaught);
+    process.off('unhandledRejection', onUnhandled);
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

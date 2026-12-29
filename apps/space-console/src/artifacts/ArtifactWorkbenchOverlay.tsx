@@ -1,8 +1,9 @@
 import { Layers, X } from 'lucide-react';
 import { m, useReducedMotion, type HTMLMotionProps } from 'motion/react';
 import { useCallback, useEffect, useId, useRef, useState, type Ref, type RefObject } from 'react';
+import { OverlayDragStrip } from '../components/OverlayDragStrip';
 import { useI18n, useI18nNamespace } from '../i18n';
-import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
+import { dispatchEscape, ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
 import { ChromeButton, InertLayer, OverlayDialog } from '../ui';
 import {
   ARTIFACT_IFRAME_ALLOW,
@@ -135,29 +136,15 @@ function ArtifactWorkbenchOverlayBody({
   );
   const desktopPinned = Boolean(desktopWidget);
 
-  const handleEscapeRequest = useCallback(() => {
-    if (hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.ARTIFACT_WORKBENCH)) {
-      return false;
-    }
-    onClose();
-    return true;
-  }, [onClose]);
+  const handleEscapeFromIframe = useCallback(() => {
+    dispatchEscape();
+  }, []);
 
   const session = useArtifactHostSession({
     artifactId,
     basePreviewUrl: initialPreviewUrl,
     iframeRef,
-    onEscapeFromIframe: () => {
-      if (session.annotateMode) {
-        session.setAnnotateMode(false);
-        return;
-      }
-      if (session.inspectorOpen) {
-        session.setInspectorOpen(false);
-        return;
-      }
-      handleEscapeRequest();
-    },
+    onEscapeFromIframe: handleEscapeFromIframe,
   });
 
   useEscapeLayer(
@@ -268,6 +255,8 @@ function ArtifactWorkbenchOverlayBody({
         onClose();
       }}
     >
+      <OverlayDragStrip zIndex={4226} />
+
       <m.section
         className="hi0-art-workbench-shell"
         data-viewport={String(session.viewport)}
@@ -393,7 +382,9 @@ function ArtifactWorkbenchOverlayBody({
                   />
                 </div>
               ) : (
-                <div className="hi0-art-viewer__empty">{t('artifact.loading')}</div>
+                <div className="hi0-art-viewer__empty" role="status" aria-live="polite">
+                  {t('artifact.loading')}
+                </div>
               )}
             </InertLayer>
 
