@@ -1491,6 +1491,223 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
     assert.equal(afterReset.status, 'verified');
   });
 
+  it('LiveActionArbiter: retries waiting concurrent callers when an in-flight call fails, blocks, or throws, and re-checks privacy takeover', async () => {
+    // 1. Concurrent caller retries when in-flight call returns { ok: false }
+    {
+      const actionArbiter = new LiveActionArbiter();
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      const executed: string[] = [];
+
+      const firstPromise = actionArbiter.execute(
+        { tool: 'ui_act', args: { action: 'click', ref: 's1:concurrent-fail' }, origin: 'helium_sidecar' },
+        async () => {
+          executed.push('first');
+          await firstGate;
+          return { ok: false, error: 'sidecar_transient_failure' };
+        },
+      );
+      const secondPromise = actionArbiter.execute(
+        { tool: 'ui_act', args: { action: 'click', ref: 's1:concurrent-fail' }, origin: 'voice_tool' },
+        async () => {
+          executed.push('second');
+          return { ok: true, uiChanged: true };
+        },
+      );
+
+      releaseFirst();
+      const [first, second] = await Promise.all([firstPromise, secondPromise]);
+
+      assert.deepEqual(executed, ['first', 'second']);
+      assert.equal(first.ok, false);
+      assert.equal(first.status, 'failed');
+      assert.equal(second.ok, true);
+      assert.equal(second.status, 'verified');
+      assert.equal(second.alreadyAppliedImmediately, undefined);
+      assert.equal(second.dedupedOfActionId, undefined);
+    }
+
+    // 2. Concurrent caller retries when in-flight call returns { ok: false, blocked: true }
+    {
+      const actionArbiter = new LiveActionArbiter();
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      const executed: string[] = [];
+
+      const firstPromise = actionArbiter.execute(
+        { tool: 'ui_act', args: { action: 'click', ref: 's1:concurrent-blocked' }, origin: 'helium_sidecar' },
+        async () => {
+          executed.push('first');
+          await firstGate;
+          return { ok: false, blocked: true, error: 'sidecar_policy_blocked' };
+        },
+      );
+      const secondPromise = actionArbiter.execute(
+        { tool: 'ui_act', args: { action: 'click', ref: 's1:concurrent-blocked' }, origin: 'voice_tool' },
+        async () => {
+          executed.push('second');
+          return { ok: true, uiChanged: true };
+        },
+      );
+
+      releaseFirst();
+      const [first, second] = await Promise.all([firstPromise, secondPromise]);
+
+      assert.deepEqual(executed, ['first', 'second']);
+      assert.equal(first.ok, false);
+      assert.equal(first.status, 'blocked');
+      assert.equal(second.ok, true);
+      assert.equal(second.status, 'verified');
+      assert.equal(second.alreadyAppliedImmediately, undefined);
+    }
+
+    // 3. Concurrent caller retries when in-flight call throws
+    {
+      const actionArbiter = new LiveActionArbiter();
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      const executed: string[] = [];
+
+      const firstPromise = actionArbiter.execute(
+        { tool: 'ui_act', args: { action: 'click', ref: 's1:concurrent-throw' }, origin: 'helium_sidecar' },
+        async () => {
+          executed.push('first');
+          await firstGate;
+          throw new Error('cdp_socket_closed');
+        },
+      );
+      const secondPromise = actionArbiter.execute(
+        { tool: 'ui_act', args: { action: 'click', ref: 's1:concurrent-throw' }, origin: 'voice_tool' },
+        async () => {
+          executed.push('second');
+          return { ok: true, uiChanged: true };
+        },
+      );
+
+      releaseFirst();
+      const [first, second] = await Promise.all([firstPromise, secondPromise]);
+
+      assert.deepEqual(executed, ['first', 'second']);
+      assert.equal(first.ok, false);
+      assert.equal(first.status, 'failed');
+      assert.equal(first.error, 'cdp_socket_closed');
+      assert.equal(second.ok, true);
+      assert.equal(second.status, 'verified');
+      assert.equal(second.alreadyAppliedImmediately, undefined);
+    }
+
+    // 4. Three concurrent callers: first fails, second executes and succeeds, third coalesces onto second
+    {
+      const actionArbiter = new LiveActionArbiter();
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      let releaseSecond!: () => void;
+      const secondGate = new Promise<void>((resolve) => {
+        releaseSecond = resolve;
+      });
+      const executed: string[] = [];
+
+      const firstPromise = actionArbiter.execute(
+        { tool: 'ui_act', args: { action: 'click', ref: 's1:three-way' }, origin: 'helium_sidecar' },
+        async () => {
+          executed.push('first');
+          await firstGate;
+          return { ok: false, error: 'first_failed' };
+        },
+      );
+      const secondPromise = actionArbiter.execute(
+        { tool: 'ui_act', args: { action: 'click', ref: 's1:three-way' }, origin: 'voice_tool' },
+        async () => {
+          executed.push('second');
+          await secondGate;
+          return { ok: true, uiChanged: true, winner: 'second' };
+        },
+      );
+      const thirdPromise = actionArbiter.execute(
+        { tool: 'ui_act', args: { action: 'click', ref: 's1:three-way' }, origin: 'tier0_local_fast_path' },
+        async () => {
+          executed.push('third');
+          return { ok: true, uiChanged: true, winner: 'third' };
+        },
+      );
+
+      releaseFirst();
+      await new Promise((r) => setTimeout(r, 15));
+      releaseSecond();
+      const [first, second, third] = await Promise.all([firstPromise, secondPromise, thirdPromise]);
+
+      assert.deepEqual(
+        executed,
+        ['first', 'second'],
+        'Third caller must wait on second caller instead of double-executing',
+      );
+      assert.equal(first.ok, false);
+      assert.equal(first.status, 'failed');
+      assert.equal(second.ok, true);
+      assert.equal(second.status, 'verified');
+      assert.equal(third.ok, true);
+      assert.equal(third.status, 'deduped');
+      assert.equal(third.alreadyAppliedImmediately, true);
+      assert.equal(third.dedupedOfActionId, second.actionId);
+      assert.equal(third.winner, 'second');
+    }
+
+    // 5. Privacy takeover starting while waiting prevents fallback execution
+    {
+      let privacyLocked = false;
+      const actionArbiter = new LiveActionArbiter({
+        arbiter: {
+          getSnapshot: () => ({
+            state: privacyLocked ? 'HUMAN_TAKEOVER' : 'AGENT_CONTROL',
+            locked: privacyLocked,
+          }),
+        },
+      });
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      const executed: string[] = [];
+
+      const firstPromise = actionArbiter.execute(
+        { tool: 'ui_act', args: { action: 'click', ref: 's1:privacy-fallback' }, origin: 'helium_sidecar' },
+        async () => {
+          executed.push('first');
+          await firstGate;
+          return { ok: false, error: 'aborted_before_takeover' };
+        },
+      );
+      const secondPromise = actionArbiter.execute(
+        { tool: 'ui_act', args: { action: 'click', ref: 's1:privacy-fallback' }, origin: 'voice_tool' },
+        async () => {
+          executed.push('second');
+          return { ok: true, uiChanged: true };
+        },
+      );
+
+      privacyLocked = true;
+      releaseFirst();
+      const [first, second] = await Promise.all([firstPromise, secondPromise]);
+
+      assert.deepEqual(executed, ['first'], 'Waiting caller must not execute when privacy takeover is active');
+      assert.equal(first.ok, false);
+      assert.equal(first.status, 'failed');
+      assert.equal(second.ok, false);
+      assert.equal(second.blocked, true);
+      assert.equal(second.code, 'HUMAN_IN_CONTROL');
+      assert.equal(second.status, 'blocked');
+      assert.equal(second.error, 'human_in_control');
+    }
+  });
+
   it('handles CJK-spaced ASR transcripts across directional, casual play, close, and worker-stop reflexes', () => {
     assert.deepEqual(parseInstantDirectionalKeys('往 上,'), ['ArrowUp']);
     assert.deepEqual(parseInstantDirectionalKeys('向 左 滑'), ['ArrowLeft']);
