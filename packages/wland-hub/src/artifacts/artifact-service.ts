@@ -56,6 +56,8 @@ export interface ArtifactServiceOptions {
       captureScreenshot?: boolean;
       captureFrames?: number;
       frameDelayMs?: number;
+      measureFps?: boolean;
+      screenshotFormat?: 'jpeg' | 'png';
       actions?: readonly ArtifactCheckAction[];
     },
   ) => Promise<OffscreenPageVerificationResult | null>;
@@ -262,7 +264,7 @@ export class ArtifactService {
         if (!b64) return null;
         const data = Buffer.from(b64, 'base64');
         if (data.byteLength === 0) return null;
-        this.store.writeThumbnail(id, data);
+        await this.store.writeThumbnailAsync(id, data);
         return { data, mtimeMs: Date.now() };
       } catch {
         return null;

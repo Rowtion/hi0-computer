@@ -380,12 +380,13 @@ export async function executeArtifactMcpTool(
 
     const images: Array<{ mimeType: string; data: string }> = [];
     const cleanedPreviews = report.previews?.map((p) => {
+      const mimeType = p.screenshotMimeType ?? 'image/png';
       if (p.screenshotBase64) {
-        images.push({ mimeType: 'image/png', data: p.screenshotBase64 });
+        images.push({ mimeType, data: p.screenshotBase64 });
       }
       if (Array.isArray(p.extraScreenshotsBase64)) {
         for (const frameB64 of p.extraScreenshotsBase64) {
-          if (frameB64) images.push({ mimeType: 'image/png', data: frameB64 });
+          if (frameB64) images.push({ mimeType, data: frameB64 });
         }
       }
       const { screenshotBase64: _omit, extraScreenshotsBase64: _omitFrames, ...rest } = p;

@@ -2470,6 +2470,8 @@ export class HostBrowserManager {
       captureScreenshot?: boolean;
       captureFrames?: number;
       frameDelayMs?: number;
+      measureFps?: boolean;
+      screenshotFormat?: 'jpeg' | 'png';
       actions?: ReadonlyArray<{
         type: 'eval' | 'click' | 'type' | 'wait';
         selector?: string;
@@ -2538,18 +2540,32 @@ export class HostBrowserManager {
         ).catch(() => undefined);
       }
 
-      await this.sendRaw('Page.navigate', { url: urlCheck.url }, sessionId, 3_000);
-
       const timeoutMs = Math.max(400, Math.min(8_000, Math.round(options?.timeoutMs ?? 2_200)));
       const deadline = Date.now() + timeoutMs;
-      let metrics: InspectMetrics | null = null;
 
-      while (Date.now() < deadline) {
+      // Clear any load state from the initial about:blank#__hi0_offscreen_probe=1 document
+      // before navigating so the waiter only resolves for the target artifact page.
+      this.offscreenLoadedTargets.delete(targetId);
+      this.clearOffscreenLoadWaiter(targetId);
+      const loadWaitPromise = this.waitForOffscreenTargetLoad(targetId, timeoutMs);
+
+      const navRes = (await this.sendRaw(
+        'Page.navigate',
+        { url: urlCheck.url },
+        sessionId,
+        3_000,
+      )) as { frameId?: string } | null;
+      if (typeof navRes?.frameId === 'string' && navRes.frameId) {
+        this.offscreenProbeMainFrames.set(targetId, navRes.frameId);
+      }
+
+      const evaluateInspectMetrics = async (rpcTimeoutMs: number): Promise<InspectMetrics | null> => {
         const evalRes = (await this.sendRaw(
           'Runtime.evaluate',
           {
             expression: `(() => new Promise((resolve) => {
               const sample = () => {
+                const isInitialBlank = location.href === 'about:blank#__hi0_offscreen_probe=1';
                 const body = document.body;
                 const txt = String(body ? (body.innerText || body.textContent || '') : '').replace(/\\s+/g, ' ').trim();
                 const visEls = Array.from(document.querySelectorAll('canvas, svg, img, video, iframe, table, button, input, select'));
@@ -2566,7 +2582,7 @@ export class HostBrowserManager {
                 const overflow = Boolean(docEl && docEl.scrollWidth > (window.innerWidth || ${width}) + 4);
                 const rect = body && typeof body.getBoundingClientRect === 'function' ? body.getBoundingClientRect() : { height: 0 };
                 resolve({
-                  readyState: document.readyState || 'loading',
+                  readyState: isInitialBlank ? 'loading' : (document.readyState || 'loading'),
                   visibleTextLength: txt.length,
                   visualElementCount: visEls.length,
                   bodyHeight: Math.round(Math.max(rect.height || 0, docEl?.scrollHeight || 0)),
@@ -2582,29 +2598,54 @@ export class HostBrowserManager {
             awaitPromise: true,
           },
           sessionId,
-          2_000,
+          Math.max(150, Math.min(2_000, Math.round(rpcTimeoutMs))),
         ).catch(() => null)) as { result?: { value?: InspectMetrics } } | null;
+        return evalRes?.result?.value ?? null;
+      };
 
-        const nextVal = evalRes?.result?.value;
-        if (nextVal) {
-          metrics = nextVal;
-          if (
-            nextVal.readyState === 'complete' &&
-            (nextVal.visibleTextLength > 0 || nextVal.visualElementCount > 0 || Date.now() + 180 >= deadline)
-          ) {
-            break;
+      let metrics = await evaluateInspectMetrics(Math.max(150, deadline - Date.now()));
+      if (metrics?.readyState === 'complete') {
+        this.clearOffscreenLoadWaiter(targetId);
+      } else {
+        const waitOutcome = await loadWaitPromise;
+        this.clearOffscreenLoadWaiter(targetId);
+        if (waitOutcome !== 'destroyed' && waitOutcome !== 'disconnected') {
+          const settledMetrics = await evaluateInspectMetrics(Math.max(150, deadline - Date.now()));
+          if (settledMetrics) {
+            metrics = settledMetrics;
           }
         }
-        await new Promise((r) => setTimeout(r, 90));
       }
 
+      // If load fired before client hydration populated the DOM, run one short bounded re-check
+      // before reporting a blank page so fast SPAs do not flake.
+      if (
+        metrics?.readyState === 'complete' &&
+        metrics.visibleTextLength === 0 &&
+        metrics.visualElementCount === 0
+      ) {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs > 40) {
+          await new Promise((r) => setTimeout(r, Math.min(180, remainingMs)));
+          const recheckedMetrics = await evaluateInspectMetrics(Math.max(150, deadline - Date.now()));
+          if (recheckedMetrics) {
+            metrics = recheckedMetrics;
+          }
+        }
+      }
+
+      let themeChanged = false;
       if (theme === 'light' || theme === 'dark') {
-        await this.sendRaw(
+        const themeEval = (await this.sendRaw(
           'Runtime.evaluate',
-          { expression: `document.documentElement.dataset.theme = ${JSON.stringify(theme)};` },
+          {
+            expression: `(() => { const prev = document.documentElement.dataset.theme; document.documentElement.dataset.theme = ${JSON.stringify(theme)}; return prev !== ${JSON.stringify(theme)}; })()`,
+            returnByValue: true,
+          },
           sessionId,
           1_000,
-        ).catch(() => undefined);
+        ).catch(() => null)) as { result?: { value?: boolean } } | null;
+        themeChanged = Boolean(themeEval?.result?.value);
       }
 
       // Run optional interactive REPL actions (`eval`, `click`, `type`, `wait`)
@@ -2672,7 +2713,11 @@ export class HostBrowserManager {
         }
       }
 
-      await new Promise((r) => setTimeout(r, 80));
+      if (actionResults.length > 0 || themeChanged) {
+        await new Promise((r) => setTimeout(r, 80));
+      }
+
+      const measureFps = options?.measureFps !== false;
 
       interface GraphicsProbeMetrics {
         canvasCount: number;
@@ -2728,6 +2773,17 @@ export class HostBrowserManager {
               resolve({ canvasCount: 0, nonBlankCanvasCount: 0, webgpuAvailable, webglAvailable });
               return;
             }
+            if (!${measureFps}) {
+              requestAnimationFrame(() => {
+                resolve({
+                  canvasCount: canvases.length,
+                  nonBlankCanvasCount: sampleCanvases(),
+                  webgpuAvailable,
+                  webglAvailable,
+                });
+              });
+              return;
+            }
             const t0 = performance.now();
             let frames = 0;
             const tick = () => {
@@ -2766,6 +2822,10 @@ export class HostBrowserManager {
           ? Math.max(60, Math.min(2_000, Math.round(options.frameDelayMs)))
           : 250;
 
+      const screenshotFormat: 'jpeg' | 'png' = options?.screenshotFormat === 'png' ? 'png' : 'jpeg';
+      const screenshotMimeType: 'image/jpeg' | 'image/png' =
+        screenshotFormat === 'png' ? 'image/png' : 'image/jpeg';
+
       let screenshotBase64: string | undefined;
       const extraScreenshotsBase64: string[] = [];
       for (let shotIdx = 0; shotIdx < totalShots; shotIdx += 1) {
@@ -2774,10 +2834,16 @@ export class HostBrowserManager {
         }
         const cap = (await this.sendRaw(
           'Page.captureScreenshot',
-          {
-            format: 'png',
-            fromSurface: true,
-          },
+          screenshotFormat === 'jpeg'
+            ? {
+                format: 'jpeg',
+                quality: 82,
+                fromSurface: true,
+              }
+            : {
+                format: 'png',
+                fromSurface: true,
+              },
           sessionId,
           2_500,
         ).catch(() => null)) as { data?: string } | null;
@@ -2846,6 +2912,7 @@ export class HostBrowserManager {
             }
           : {}),
         ...(screenshotBase64 ? { screenshotBase64 } : {}),
+        ...(screenshotBase64 || extraScreenshotsBase64.length > 0 ? { screenshotMimeType } : {}),
         ...(extraScreenshotsBase64.length > 0 ? { extraScreenshotsBase64 } : {}),
         ...(actionResults.length > 0 ? { actionResults } : {}),
         ...(reasons.length > 0 ? { reason: reasons.join('; ') } : {}),

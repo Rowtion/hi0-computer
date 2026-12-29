@@ -796,6 +796,22 @@ export class ArtifactStore {
     }
   }
 
+  async writeThumbnailAsync(id: string, data: Buffer): Promise<boolean> {
+    const artDir = this.getArtifactDir(id);
+    if (!artDir) return false;
+    if (!Buffer.isBuffer(data) || data.byteLength === 0 || data.byteLength > MAX_ARTIFACT_THUMB_BYTES) {
+      return false;
+    }
+    try {
+      const st = await stat(artDir);
+      if (!st.isDirectory()) return false;
+      await atomicWriteFileAsync(join(artDir, THUMB_FILENAME), data);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   clearThumbnail(id: string): void {
     const artDir = this.getArtifactDir(id);
     if (!artDir) return;
