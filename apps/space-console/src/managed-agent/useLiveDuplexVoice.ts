@@ -1393,7 +1393,22 @@ export function useLiveDuplexVoice(
       let openLiveWebSocket!: (transportForAttempt: LiveVoiceTransportMode) => WebSocket;
 
       const attachFallbackMicStream = (ctx: AudioContext, micStream: MediaStream) => {
-        if (micSourceRef.current || ctx.state === 'closed') return;
+        if (
+          micCaptureRef.current ||
+          ctx.state === 'closed' ||
+          startEpochRef.current !== myEpoch ||
+          !mountedRef.current
+        ) {
+          return;
+        }
+        if (micSourceRef.current) {
+          try {
+            micSourceRef.current.disconnect();
+          } catch {
+            // Ignore
+          }
+          micSourceRef.current = null;
+        }
         const micSource = ctx.createMediaStreamSource(micStream);
         micSourceRef.current = micSource;
 
@@ -1725,7 +1740,7 @@ export function useLiveDuplexVoice(
 
         // Attach 16 kHz mic capture when a mic stream is available; in bootstrap mic-denied
         // or pre-permission-grant mode (`stream === null`), keep WebSocket audio playback & subtitles alive.
-        if (stream && !micSourceRef.current) {
+        if (stream && !micCaptureRef.current) {
           attachFallbackMicStream(ctx, stream);
         }
 
@@ -2701,16 +2716,20 @@ export function useLiveDuplexVoice(
           } else {
             const fCtx = fallbackCtxRef.current;
             if (fCtx && fCtx.state !== 'closed') {
-              if (micSourceRef.current) {
-                try {
-                  micSourceRef.current.disconnect();
-                } catch {
-                  // Ignore
+              if (micCaptureRef.current) {
+                if (micSourceRef.current) {
+                  try {
+                    micSourceRef.current.disconnect();
+                  } catch {
+                    // Ignore
+                  }
                 }
+                const nextMicSource = fCtx.createMediaStreamSource(nextStream);
+                micCaptureRef.current.replaceSource(nextMicSource);
+                micSourceRef.current = nextMicSource;
+              } else {
+                attachFallbackMicStream(fCtx, nextStream);
               }
-              const nextMicSource = fCtx.createMediaStreamSource(nextStream);
-              micCaptureRef.current?.replaceSource(nextMicSource);
-              micSourceRef.current = nextMicSource;
             }
           }
           sendClientAudioDiag('mic_recovered', `reason=${reason}`);
@@ -2734,12 +2753,13 @@ export function useLiveDuplexVoice(
       const finishWebSocketStartup = async (fallbackReason: string) => {
         await activateWebSocketFallback(fallbackReason, false);
         if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
+        const activeMicStream = mediaStreamRef.current ?? stream;
         if (
           fallbackCtxRef.current &&
           fallbackCtxRef.current.state !== 'closed' &&
-          !micSourceRef.current
+          !micCaptureRef.current
         ) {
-          attachFallbackMicStream(fallbackCtxRef.current, stream);
+          attachFallbackMicStream(fallbackCtxRef.current, activeMicStream);
         }
       };
 
