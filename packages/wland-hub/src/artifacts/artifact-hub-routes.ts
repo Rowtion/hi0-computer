@@ -447,11 +447,25 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
             typeof body.slug === 'string' ? body.slug : '',
           );
         } else if (op === 'set_endpoint') {
+          if (
+            body.endpoint !== undefined &&
+            body.endpoint !== null &&
+            typeof body.endpoint !== 'string'
+          ) {
+            throw new Error('Invalid share server URL. Must start with https://.');
+          }
           service.publicShare.setConfiguredEndpoint(
             typeof body.endpoint === 'string' ? body.endpoint : null,
           );
           state = service.publicShare.getState(id);
         } else {
+          if (
+            body.endpoint !== undefined &&
+            body.endpoint !== null &&
+            typeof body.endpoint !== 'string'
+          ) {
+            throw new Error('Invalid share server URL. Must start with https://.');
+          }
           state = await service.publicShare.publish(id, {
             slug: typeof body.slug === 'string' ? body.slug : undefined,
             endpoint: typeof body.endpoint === 'string' ? body.endpoint : undefined,
