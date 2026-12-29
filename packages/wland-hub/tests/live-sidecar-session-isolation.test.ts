@@ -245,7 +245,7 @@ describe('Live session controller: Helium sidecar session isolation', () => {
     let systemControlCalls = 0;
 
     const harness = await setupLiveSidecarHarness({
-      heliumSidecarGraceMs: 250,
+      heliumSidecarGraceMs: 450,
       fetchImpl: async () => {
         fetchCalls += 1;
         return makeHeliumFunctionCallResponse('configure_system', { theme: 'light' });
@@ -266,11 +266,11 @@ describe('Live session controller: Helium sidecar session isolation', () => {
       'session A transcript.input',
     );
 
-    // Switch to Session B during the 250ms grace window
+    // Switch to Session B during the 450ms grace window
     await harness.switchSession(harness.sessionB.id);
 
     // Wait past the grace window to confirm the aborted timer never fires fetch or tools
-    await new Promise((r) => setTimeout(r, 320));
+    await new Promise((r) => setTimeout(r, 520));
 
     assert.equal(fetchCalls, 0, 'queryHeliumToolSidecar must not be called after grace-window session switch');
     assert.equal(systemControlCalls, 0, 'configure_system must not execute after grace-window session switch');
@@ -408,7 +408,15 @@ describe('Live session controller: Helium sidecar session isolation', () => {
     });
 
     harness.sendUserTranscript('Make the interface light themed');
-    await waitForCondition(() => actuatorStarted, 2_000, 'actuator started in session A');
+    await waitForCondition(
+      () =>
+        actuatorStarted &&
+        harness.clientMsgs.some(
+          (m) => m.type === 'tool.call' && m.status === 'started' && m.name === 'configure_system',
+        ),
+      2_000,
+      'actuator started and started telemetry received in session A',
+    );
 
     // Verify the started event was tagged with Session A
     const startedEvents = harness.clientMsgs.filter(
@@ -441,8 +449,10 @@ describe('Live session controller: Helium sidecar session isolation', () => {
 
   it('aborts multi-step ui_act between step 1 and step 2 on session.switch', async () => {
     let fetchCount = 0;
+    let observeCount = 0;
     const uiActRefs: string[] = [];
-    let step1Completed = false;
+    let step1Started = false;
+    let resolveStep1!: (val: { ok: boolean; data: { ok: boolean } }) => void;
 
     const harness = await setupLiveSidecarHarness({
       heliumSidecarGraceMs: 0,
@@ -456,20 +466,35 @@ describe('Live session controller: Helium sidecar session isolation', () => {
       getMcpRuntime: () => ({
         executeTool: async (tool, input) => {
           if (tool === 'ui_observe') {
+            observeCount += 1;
+            if (observeCount === 1) {
+              return {
+                ok: true,
+                data: {
+                  ok: true,
+                  nodes: [{ ref: 's1:n1', role: 'button', name: 'New Game' }],
+                },
+              };
+            }
             return {
               ok: true,
               data: {
                 ok: true,
                 nodes: [
                   { ref: 's1:n1', role: 'button', name: 'New Game' },
-                  { ref: 's2:confirm', role: 'button', name: 'Confirm Start New' },
+                  { ref: 's2:confirm', role: 'dialog', name: 'Confirm Start New' },
                 ],
               },
             };
           }
           if (tool === 'ui_act') {
             uiActRefs.push(String(input?.ref ?? ''));
-            step1Completed = true;
+            if (uiActRefs.length === 1) {
+              step1Started = true;
+              return await new Promise<{ ok: boolean; data: { ok: boolean } }>((resolve) => {
+                resolveStep1 = resolve;
+              });
+            }
             return { ok: true, data: { ok: true } };
           }
           return { ok: true, data: { ok: true } };
@@ -478,9 +503,10 @@ describe('Live session controller: Helium sidecar session isolation', () => {
     });
 
     harness.sendUserTranscript('Start a new game');
-    await waitForCondition(() => step1Completed, 2_000, 'step 1 ui_act completed');
+    await waitForCondition(() => step1Started, 2_000, 'step 1 ui_act started');
 
-    // Immediately switch to Session B during the 160ms post-click confirmation re-observe window
+    // Complete step 1 and immediately switch to Session B during the 180ms post-click re-observe window
+    resolveStep1({ ok: true, data: { ok: true } });
     await harness.switchSession(harness.sessionB.id);
     await new Promise((r) => setTimeout(r, 260));
 
