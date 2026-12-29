@@ -2293,6 +2293,42 @@ test('ManagedSessionStore migrates unaligned legacy FTS5 rows once on startup an
   }
 });
 
+test('ManagedSessionStore.searchMessageHistory centers 260-char snippets around late query matches', () => {
+  const store = new ManagedSessionStore();
+  try {
+    const session = store.createSession({ title: 'Long Startup Trace' });
+    const padding = 'Initialization step completed without any notable warnings or retries. '.repeat(6);
+    const lateMatchText = `${padding}Resolved the SQLite lock timeout by enabling WAL mode and setting busy_timeout = 5000 during connection init.`;
+    const msg = store.appendMessage({
+      sessionId: session.id,
+      role: 'assistant',
+      text: lateMatchText,
+    });
+
+    const hits = store.searchMessageHistory({ query: 'SQLite lock', limit: 5 });
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0]!.messageId, msg.id);
+    assert.ok(hits[0]!.snippet.length <= 260, `Expected snippet <= 260 chars, got ${hits[0]!.snippet.length}`);
+    assert.match(hits[0]!.snippet, /SQLite lock/i);
+    assert.ok(hits[0]!.snippet.startsWith('…'), 'Expected leading ellipsis for late match snippet');
+
+    const cjkPadding = '系统初始化阶段已完成全部基础配置与健康检查，暂未发现异常情况。'.repeat(12);
+    const cjkMsg = store.appendMessage({
+      sessionId: session.id,
+      role: 'user',
+      text: `${cjkPadding}最后确认东京酒店预订已经同步到日程表。`,
+    });
+    const cjkHits = store.searchMessageHistory({ query: '东京酒店', limit: 5 });
+    assert.equal(cjkHits.length, 1);
+    assert.equal(cjkHits[0]!.messageId, cjkMsg.id);
+    assert.ok(cjkHits[0]!.snippet.length <= 260);
+    assert.ok(cjkHits[0]!.snippet.includes('东京酒店'));
+    assert.ok(cjkHits[0]!.snippet.startsWith('…'));
+  } finally {
+    store.close();
+  }
+});
+
 test('ManagedSessionStore FTS5 queries use indexed rowid lookups instead of unindexed full-table scans', () => {
   const store = new ManagedSessionStore();
   try {

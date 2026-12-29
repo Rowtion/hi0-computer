@@ -19,6 +19,7 @@ import {
   type ManagedAgentStatusResponse,
   type ManagedAuthKind,
   type ManagedEffortMode,
+  type ManagedHistorySearchItem,
   type ManagedInputMode,
   type ManagedMessage,
   type ManagedModelInfo,
@@ -124,6 +125,10 @@ interface ManagedAgentActions {
     id: string | null,
     opts?: { force?: boolean },
   ) => Promise<ManagedSessionDetail | null>;
+  searchHistory: (
+    query: string,
+    opts?: { limit?: number; days?: number; signal?: AbortSignal },
+  ) => Promise<ManagedHistorySearchItem[]>;
   createNewSession: (title?: string) => Promise<ManagedSessionSummary | null>;
   renameSession: (id: string, title: string) => Promise<ManagedSessionSummary | null>;
   updateSessionBudget: (
@@ -1101,6 +1106,44 @@ export async function selectManagedSession(
     ...(opts?.openOnStage ? { stageSessionId: id, stageDismissedUpdatedAt: null } : {}),
   }));
   return fetchManagedSessionDetail(id, opts?.fetchImpl);
+}
+
+export async function searchManagedHistory(
+  query: string,
+  opts?: {
+    limit?: number;
+    days?: number;
+    signal?: AbortSignal;
+    fetchImpl?: typeof fetch;
+  },
+): Promise<ManagedHistorySearchItem[]> {
+  const cleanQuery = query.trim();
+  if (!cleanQuery) return [];
+  const params = new URLSearchParams({ q: cleanQuery });
+  if (typeof opts?.limit === 'number' && Number.isFinite(opts.limit)) {
+    params.set('limit', String(Math.max(1, Math.min(20, Math.floor(opts.limit)))));
+  }
+  if (typeof opts?.days === 'number' && Number.isFinite(opts.days)) {
+    params.set('days', String(Math.max(1, Math.min(365, Math.floor(opts.days)))));
+  }
+  const res = await hubFetch(
+    `/api/managed/sessions/search?${params.toString()}`,
+    {
+      cache: 'no-store',
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+    },
+    opts?.fetchImpl,
+  );
+  if (res.status === 401) {
+    requestMcpViewerTokenRefresh();
+    return [];
+  }
+  if (!res.ok) return [];
+  const data = (await res.json()) as {
+    ok?: boolean;
+    items?: ManagedHistorySearchItem[];
+  };
+  return Array.isArray(data?.items) ? data.items : [];
 }
 
 export async function createManagedSession(
@@ -3016,6 +3059,7 @@ export const MANAGED_AGENT_ACTIONS: ManagedAgentActions = Object.freeze<ManagedA
     answerManagedQuestionWithResult(requestId, answers, action, { sessionId }),
   selectSession: (id, openOnStage = false) => selectManagedSession(id, { openOnStage }),
   ensureSessionHydrated: (id, opts) => ensureManagedSessionHydrated(id, opts),
+  searchHistory: (query, opts) => searchManagedHistory(query, opts),
   createNewSession: (title) => createManagedSession(title),
   renameSession: (id, title) => renameManagedSession(id, title),
   updateSessionBudget: (id, budget) => updateManagedSessionBudget(id, budget),

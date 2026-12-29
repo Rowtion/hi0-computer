@@ -478,6 +478,66 @@ function summarizePreview(text: string, maxLen = 140): string {
   return `${collapsed.slice(0, maxLen - 1)}…`;
 }
 
+function buildCenteredSnippet(text: string, query: string, maxLen = 260): string {
+  const collapsed = redactSecrets(text).replace(/\s+/g, ' ').trim();
+  if (!collapsed) return '';
+  if (collapsed.length <= maxLen) return collapsed;
+
+  const cleanQuery = query.trim();
+  if (!cleanQuery) {
+    return `${collapsed.slice(0, maxLen - 1)}…`;
+  }
+
+  const lowerText = collapsed.toLowerCase();
+  const candidates: string[] = [cleanQuery];
+  for (const term of buildCjkFtsQueryTerms(cleanQuery, 12)) {
+    if (term && !candidates.includes(term)) candidates.push(term);
+  }
+  for (const rawTok of cleanQuery.split(/\s+/)) {
+    const trimmed = rawTok.trim();
+    if (trimmed && !candidates.includes(trimmed)) candidates.push(trimmed);
+  }
+
+  let matchIdx = -1;
+  let matchLen = 0;
+  for (const candidate of candidates) {
+    const idx = lowerText.indexOf(candidate.toLowerCase());
+    if (idx >= 0) {
+      matchIdx = idx;
+      matchLen = candidate.length;
+      break;
+    }
+  }
+
+  if (matchIdx < 0 || matchIdx + matchLen <= maxLen - 24) {
+    return `${collapsed.slice(0, maxLen - 1)}…`;
+  }
+
+  const lead = Math.max(24, Math.floor((maxLen - Math.min(matchLen, Math.floor(maxLen / 2))) / 2));
+  let start = Math.max(0, matchIdx - lead);
+  const maxStart = Math.max(0, collapsed.length - (maxLen - 2));
+  if (start > maxStart) start = maxStart;
+
+  // Snap forward to a word boundary when convenient without crossing the match itself
+  if (start > 0 && start < matchIdx) {
+    const nextSpace = collapsed.indexOf(' ', start);
+    if (nextSpace > start && nextSpace - start <= 16 && nextSpace + 1 <= matchIdx) {
+      start = nextSpace + 1;
+    }
+  }
+
+  const hasPrefix = start > 0;
+  const available = maxLen - (hasPrefix ? 1 : 0);
+  let end = Math.min(collapsed.length, start + available);
+  const hasSuffix = end < collapsed.length;
+  if (hasSuffix) {
+    end = Math.min(collapsed.length, start + Math.max(1, available - 1));
+  }
+
+  const slice = collapsed.slice(start, end).trim();
+  return `${hasPrefix ? '…' : ''}${slice}${hasSuffix ? '…' : ''}`;
+}
+
 function deriveSessionTitle(text: string): string {
   const clean = redactSecrets(text).replace(/\s+/g, ' ').trim();
   if (!clean) return 'New Session';
@@ -3912,7 +3972,7 @@ export class ManagedSessionStore {
           row.role === 'user' || row.role === 'assistant' || row.role === 'system'
             ? row.role
             : 'assistant',
-        snippet: summarizePreview(row.text, 260),
+        snippet: buildCenteredSnippet(this.scrubString(row.text), rawQuery, 260),
         createdAt: row.created_at,
         createdAtIso: new Date(row.created_at).toISOString(),
       }));

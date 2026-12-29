@@ -7,7 +7,7 @@
     2. Silent Inno Setup installation (/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-) + installed layout + HKLM registry metadata
     3. Launching installed Hi0.exe -> bundled node.exe Hub readiness -> /api/status, /, /api/system/bootstrap
     4. Single-instance Named Mutex guard (second Hi0.exe exits cleanly without disrupting first)
-    5. Bundled MCP stdio JSON-RPC (initialize + tools/list -> 4 Code Mode tools)
+    5. Bundled MCP stdio JSON-RPC (initialize + tools/list -> 8 MCP tools: 4 Code Mode + 4 Artifact)
     6. Silent in-place upgrade over a running Hi0.exe (sentinel file in runtime removed, old process closed, upgraded Hub healthy)
     7. Win32 Job Object cleanup (hard-killing Hi0.exe immediately tears down child node.exe Hub)
     8. Portable ZIP extraction & Hub startup verification (with guaranteed temp & process cleanup)

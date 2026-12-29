@@ -113,6 +113,8 @@ export interface ManagedSessionDetailViewProps {
   lastError?: string | null;
   /** Hide legacy session CRUD header when embedded in the Right IM Venue Sheet. */
   compactCompanion?: boolean;
+  /** Optional message ID to highlight and scroll into view once the session messages hydrate. */
+  highlightMessageId?: string | null;
   onOpenLinkedDesktop?: (sessionId: string) => void;
   onOpenLinkedArtifact?: (
     artifactId: string,
@@ -490,6 +492,7 @@ const ManagedHistoryTurnItem = memo(function ManagedHistoryTurnItem({
   taskOutputs,
   frameIndexByKey,
   compactCompanion = false,
+  highlighted = false,
   onOpenOutput,
   onOpenReplayAt,
 }: {
@@ -501,6 +504,7 @@ const ManagedHistoryTurnItem = memo(function ManagedHistoryTurnItem({
   taskOutputs: LiveWorkspaceOutput[];
   frameIndexByKey: ReadonlyMap<string, number>;
   compactCompanion?: boolean;
+  highlighted?: boolean;
   onOpenOutput?: (
     path: string,
     siblings?: LiveWorkspaceOutput[],
@@ -541,9 +545,18 @@ const ManagedHistoryTurnItem = memo(function ManagedHistoryTurnItem({
   }, [msg.usage, turnTotalTokens, t]);
 
   return (
-    <article className="hi0-msess__turn" data-role={msg.role}>
+    <article
+      className="hi0-msess__turn"
+      data-role={msg.role}
+      data-highlighted={highlighted ? 'true' : undefined}
+    >
       <div className="hi0-msess__turn-head">
         <span className="hi0-msess__role">{roleLabel}</span>
+        {highlighted ? (
+          <Badge size="sm" tone="info">
+            {t('activity.historyPanel.matchedBadge')}
+          </Badge>
+        ) : null}
         {msg.mode === 'steer' ? (
           <Badge size="sm" tone="info">
             {t('activity.managed.modeSteer')}
@@ -758,6 +771,7 @@ export function ManagedSessionDetailView({
   sending = false,
   lastError = null,
   compactCompanion = false,
+  highlightMessageId = null,
   onOpenLinkedDesktop,
   onOpenLinkedArtifact,
   onCancelLinkedSession,
@@ -799,8 +813,10 @@ export function ManagedSessionDetailView({
   const [maxSpendDraft, setMaxSpendDraft] = useState('');
   const [savingBudget, setSavingBudget] = useState(false);
   const composerRef = useRef<HTMLDivElement | null>(null);
+  const streamRef = useRef<HTMLDivElement | null>(null);
   const streamEndRef = useRef<HTMLDivElement | null>(null);
   const lastPrefillSeqRef = useRef<number>(0);
+  const lastScrolledHighlightRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!prefillDraft || prefillDraft.seq === lastPrefillSeqRef.current) return;
@@ -924,6 +940,41 @@ export function ManagedSessionDetailView({
     if (!compactCompanion) return;
     streamEndRef.current?.scrollIntoView({ block: 'end', behavior: 'auto' });
   }, [compactCompanion, messages.length, runningUnlinkedDesktops?.length]);
+
+  useEffect(() => {
+    if (!highlightMessageId) {
+      lastScrolledHighlightRef.current = null;
+      return;
+    }
+    const scrollKey = `${session?.id ?? ''}:${highlightMessageId}`;
+    if (lastScrolledHighlightRef.current === scrollKey) return;
+    if (!messages.some((m) => m.id === highlightMessageId)) return;
+    const container = streamRef.current;
+    if (!container) return;
+    const scrollToTarget = () => {
+      const escapedId =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(highlightMessageId)
+          : highlightMessageId.replace(/["\\]/g, '\\$&');
+      const target = container.querySelector<HTMLElement>(`[data-message-id="${escapedId}"]`);
+      if (!target || typeof target.scrollIntoView !== 'function') return;
+      lastScrolledHighlightRef.current = scrollKey;
+      const prefersReduced =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      target.scrollIntoView({
+        behavior: prefersReduced ? 'auto' : 'smooth',
+        block: 'center',
+      });
+    };
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      const raf = window.requestAnimationFrame(scrollToTarget);
+      return () => window.cancelAnimationFrame(raf);
+    }
+    scrollToTarget();
+    return undefined;
+  }, [highlightMessageId, session?.id, messages]);
 
   const firstUserPrompt = useMemo(() => {
     const firstUser = messages.find((m) => m.role === 'user' && m.text.trim().length > 0);
@@ -1333,7 +1384,7 @@ export function ManagedSessionDetailView({
         </section>
       ) : null}
 
-      <div className="hi0-msess__stream">
+      <div ref={streamRef} className="hi0-msess__stream">
         {compactCompanion &&
         messages.length === 0 &&
         !streaming &&
@@ -1355,8 +1406,14 @@ export function ManagedSessionDetailView({
             latestMessageIdByLinkedSession.get(msg.linkedSessionId) === msg.id
               ? linkedDesktopsById?.get(msg.linkedSessionId) ?? null
               : null;
+          const isHighlighted = Boolean(highlightMessageId && msg.id === highlightMessageId);
           return (
-            <div key={msg.id} className="hi0-msess__turn-group">
+            <div
+              key={msg.id}
+              className="hi0-msess__turn-group"
+              data-message-id={msg.id}
+              data-highlighted={isHighlighted ? 'true' : undefined}
+            >
               <ManagedHistoryTurnItem
                 sessionId={session.id}
                 msg={msg}
@@ -1366,6 +1423,7 @@ export function ManagedSessionDetailView({
                 taskOutputs={mutableTaskOutputs}
                 frameIndexByKey={frameIndexByKey}
                 compactCompanion={compactCompanion}
+                highlighted={isHighlighted}
                 onOpenOutput={onOpenOutput}
                 onOpenReplayAt={handleOpenReplayAt}
               />
