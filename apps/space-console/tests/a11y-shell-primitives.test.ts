@@ -445,7 +445,33 @@ test('Audited components enforce accessible names, label-in-name, disclosures, t
     'utf8',
   );
   assert.match(orbSrc, /id=\{dormantTipId\}[\s\S]{0,120}role="tooltip"/);
+  assert.match(
+    orbSrc,
+    /id=\{dormantTipId\}[\s\S]{0,240}onPointerEnter=\{scheduleHoverOpen\}/,
+  );
   assert.match(orbSrc, /className="hi0-spirit-orb-btn"[\s\S]{0,260}aria-describedby=/);
+
+  const managedStageCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
+    'utf8',
+  );
+  assert.match(
+    managedStageCss,
+    /\.hi0-spirit-dock__hover-tip\s*\{[^}]*pointer-events:\s*auto;/,
+  );
+  assert.match(
+    managedStageCss,
+    /\.hi0-spirit-dock__hover-tip::before\s*\{[^}]*content:\s*['"]['"];/,
+  );
+  for (const placement of ['top', 'bottom', 'left', 'right']) {
+    assert.match(
+      managedStageCss,
+      new RegExp(
+        `\\.hi0-spirit-dock__hover-tip\\[data-placement='${placement}'\\]::before\\s*\\{`,
+      ),
+      `Expected hover bridge rule for data-placement='${placement}'`,
+    );
+  }
 
   const modelSysSrc = readFileSync(
     resolve(consoleRoot, 'src/onboarding/OnboardingModelSystemStep.tsx'),
