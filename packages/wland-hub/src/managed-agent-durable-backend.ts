@@ -963,14 +963,14 @@ export function createDurableManagedAgentBackend(
             : toolCtx?.sessionId;
         const callId = toolCtx?.executionId;
         if (ctxSessionId && callId) {
-          const saved = await screenshotStore.saveStepScreenshots(
+          const scheduled = screenshotStore.scheduleStepScreenshots(
             ctxSessionId,
             callId,
             (out as FxToolResult).images!,
             Date.now(),
           );
-          if (saved.length > 0) {
-            turnState.stageScreenshots(ctxSessionId, callId, saved);
+          if (scheduled.length > 0) {
+            turnState.stageScreenshots(ctxSessionId, callId, scheduled);
           }
         }
       }
@@ -2308,6 +2308,7 @@ export function createDurableManagedAgentBackend(
       await Promise.allSettled(Array.from(sidecarPersistQueues.values()));
       sidecarPersistQueues.clear();
       await fxDriver.close();
+      await screenshotStore?.flush();
       turnState.clearAll();
       await worldInstance.close();
       storeClosed = true;
