@@ -72,9 +72,13 @@ class _DesktopAppsFlight:
 class DesktopAppsCache:
     """Thread-safe single-flight cache for parsed .desktop application entries."""
 
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
-        self.cond = threading.Condition(self.lock)
+    def __init__(
+        self,
+        lock: threading.Lock | None = None,
+        cond: threading.Condition | None = None,
+    ) -> None:
+        self.lock = lock if lock is not None else threading.Lock()
+        self.cond = cond if cond is not None else threading.Condition(self.lock)
         self.key: DesktopAppsCacheKey | None = None
         self.ts: float = 0.0
         self.entries: tuple[dict, ...] = ()

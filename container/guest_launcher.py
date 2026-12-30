@@ -24,18 +24,6 @@ _SELF_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SELF_DIR not in sys.path:
     sys.path.insert(0, _SELF_DIR)
 
-from hi0_guest.desktop_apps_cache import (
-    DesktopAppsCache,
-)
-from hi0_guest.desktop_apps_cache import (
-    clone_desktop_entry as _clone_desktop_entry,
-)
-from hi0_guest.desktop_apps_cache import (
-    list_desktop_dirs as _list_desktop_dirs,  # noqa: F401
-)
-from hi0_guest.desktop_apps_cache import (
-    stat_desktop_dirs as _stat_desktop_dirs,  # noqa: F401
-)
 from hi0_guest.http_lite import (
     CLIENT_SOCKET_TIMEOUT_SEC,
     DEFAULT_LAUNCHER_BACKEND_SOCKET,
@@ -754,9 +742,8 @@ def parse_desktop_file(path: str) -> dict | None:
 
 
 DESKTOP_APPS_CACHE_TTL_SEC = 10.0
-_DESKTOP_APPS_CACHE = DesktopAppsCache()
-_DESKTOP_APPS_CACHE_LOCK = _DESKTOP_APPS_CACHE.lock
-_DESKTOP_APPS_CACHE_COND = _DESKTOP_APPS_CACHE.cond
+_DESKTOP_APPS_CACHE_LOCK = threading.Lock()
+_DESKTOP_APPS_CACHE_COND = threading.Condition(_DESKTOP_APPS_CACHE_LOCK)
 
 _DEFAULT_EXCLUDED_DESKTOP_IDS: frozenset[str] = frozenset(
     {
@@ -791,7 +778,9 @@ def invalidate_app_discovery_caches() -> None:
     with _BINARY_AVAILABILITY_CACHE_LOCK:
         _BINARY_AVAILABILITY_CACHE.clear()
         _BINARY_AVAILABILITY_CACHE_GENERATION += 1
-    _DESKTOP_APPS_CACHE.invalidate()
+    cache = globals().get("_DESKTOP_APPS_CACHE")
+    if cache is not None:
+        cache.invalidate()
 
 
 def discover_desktop_apps(
@@ -802,7 +791,9 @@ def discover_desktop_apps(
     seen_ids = set(exclude_ids or ()) | _DEFAULT_EXCLUDED_DESKTOP_IDS
     seen_bins = set(exclude_bins or ()) | _DEFAULT_EXCLUDED_DESKTOP_BINS
 
-    cached_entries = _DESKTOP_APPS_CACHE.get_or_refresh(
+    cache = _get_desktop_apps_cache()
+    clone_entry = _load_hi0_guest_symbol("_clone_desktop_entry")
+    cached_entries = cache.get_or_refresh(
         dirs=tuple(DESKTOP_APP_DIRS),
         search_path=_binary_search_path(),
         ttl_sec=DESKTOP_APPS_CACHE_TTL_SEC,
@@ -816,7 +807,7 @@ def discover_desktop_apps(
         app_bin = entry["bin"]
         if app_id in seen_ids or app_bin in seen_bins:
             continue
-        discovered[app_id] = _clone_desktop_entry(entry)
+        discovered[app_id] = clone_entry(entry)
     return list(discovered.values())
 
 
@@ -2921,9 +2912,12 @@ _LAZY_HI0_GUEST_EXPORTS: dict[str, tuple[str, str]] = {
     "AtspiBridgeError": ("hi0_guest.atspi_bridge", "AtspiBridgeError"),
     "AuthProxyHandler": ("hi0_guest.auth_proxy", "AuthProxyHandler"),
     "AuthProxyHTTPServer": ("hi0_guest.auth_proxy", "AuthProxyHTTPServer"),
+    "DesktopAppsCache": ("hi0_guest.desktop_apps_cache", "DesktopAppsCache"),
     "_UnixConnectionPool": ("hi0_guest.auth_proxy", "_UnixConnectionPool"),
     "_UnixHTTPConnection": ("hi0_guest.auth_proxy", "_UnixHTTPConnection"),
+    "_clone_desktop_entry": ("hi0_guest.desktop_apps_cache", "clone_desktop_entry"),
     "_is_allowed_dev_port": ("hi0_guest.dev_ports", "_is_allowed_dev_port"),
+    "_list_desktop_dirs": ("hi0_guest.desktop_apps_cache", "list_desktop_dirs"),
     "_map_inodes_to_processes": ("hi0_guest.dev_ports", "_map_inodes_to_processes"),
     "_parse_proc_net_listen_inodes": (
         "hi0_guest.dev_ports",
@@ -2933,6 +2927,7 @@ _LAZY_HI0_GUEST_EXPORTS: dict[str, tuple[str, str]] = {
         "hi0_guest.dev_ports",
         "_relay_bidirectional_sockets",
     ),
+    "_stat_desktop_dirs": ("hi0_guest.desktop_apps_cache", "stat_desktop_dirs"),
     "apply_theme": ("hi0_guest.theme_sync", "apply_theme"),
     "discover_dev_ports": ("hi0_guest.dev_ports", "discover_dev_ports"),
 }
@@ -2990,9 +2985,28 @@ def _get_atspi_bridge():
         return bridge
 
 
+def _get_desktop_apps_cache():
+    cached = globals().get("_DESKTOP_APPS_CACHE")
+    if cached is not None:
+        return cached
+    with _LAZY_LOAD_LOCK:
+        cached = globals().get("_DESKTOP_APPS_CACHE")
+        if cached is not None:
+            return cached
+        cache_cls = _load_hi0_guest_symbol("DesktopAppsCache")
+        cache = cache_cls(
+            lock=_DESKTOP_APPS_CACHE_LOCK,
+            cond=_DESKTOP_APPS_CACHE_COND,
+        )
+        globals()["_DESKTOP_APPS_CACHE"] = cache
+        return cache
+
+
 def __getattr__(name: str):
     if name == "ATSPI_BRIDGE":
         return _get_atspi_bridge()
+    if name == "_DESKTOP_APPS_CACHE":
+        return _get_desktop_apps_cache()
     if name == "shutil":
         import shutil as _shutil
 

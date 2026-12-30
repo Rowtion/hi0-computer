@@ -323,6 +323,27 @@ class DesktopAppDiscoveryCacheTests(unittest.TestCase):
         with guest_launcher._BINARY_AVAILABILITY_CACHE_LOCK:
             self.assertEqual(guest_launcher._BINARY_AVAILABILITY_CACHE, {})
 
+    def test_desktop_apps_cache_is_lazily_imported_and_shares_lock(self) -> None:
+        import subprocess
+
+        container_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        probe = (
+            f"import sys; sys.path.insert(0, {container_dir!r}); "
+            "import guest_launcher; "
+            "assert 'hi0_guest.desktop_apps_cache' not in sys.modules; "
+            "cache = guest_launcher._DESKTOP_APPS_CACHE; "
+            "assert 'hi0_guest.desktop_apps_cache' in sys.modules; "
+            "assert cache.lock is guest_launcher._DESKTOP_APPS_CACHE_LOCK; "
+            "assert cache.cond is guest_launcher._DESKTOP_APPS_CACHE_COND"
+        )
+        subprocess.run(
+            [sys.executable, "-B", "-I", "-c", probe],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
