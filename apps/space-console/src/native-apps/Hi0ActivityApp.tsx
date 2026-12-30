@@ -82,6 +82,7 @@ export interface Hi0ActivityAppProps {
   initialGalleryView?: boolean;
   galleryFocusSignal?: number;
   initialManagedSessionId?: string | null;
+  initialTraceId?: string | null;
   searchFocusSignal?: number;
   onOpenOutput: (
     path: string,
@@ -226,6 +227,7 @@ export function Hi0ActivityApp({
   initialGalleryView = false,
   galleryFocusSignal = 0,
   initialManagedSessionId = null,
+  initialTraceId = null,
   searchFocusSignal = 0,
   onOpenOutput,
   onOpenOutputs,
@@ -288,6 +290,20 @@ export function Hi0ActivityApp({
       void managedActions.selectSession(initialManagedSessionId);
     }
   }, [initialManagedSessionId, managedActions.selectSession]);
+
+  useEffect(() => {
+    if (!initialTraceId) return;
+    autoSelectedOnceRef.current = true;
+    setGalleryViewActive(false);
+    setQueueViewActive(false);
+    setManagedViewId(null);
+    const match = liveHierarchies.find((h) => h.traceId === initialTraceId);
+    if (match) {
+      setSelectedUserId(match.userId || match.client || 'agent');
+      const runKey = `${match.traceId}:${match.turnId || '0'}`;
+      setExpandedHistoryRuns((prev) => (prev[runKey] ? prev : { ...prev, [runKey]: true }));
+    }
+  }, [initialTraceId, liveHierarchies]);
 
   useEffect(() => {
     const next = Boolean(initialGalleryView);

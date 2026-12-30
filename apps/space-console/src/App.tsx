@@ -4818,7 +4818,9 @@ export function App() {
                     managedActions.answerQuestion(requestId, answers, action, sid)
                   }
                   onOpenOutput={(path) => void handleOpenWorkspaceOutput(path)}
-                  onExpandActivity={() => openNativeApp('activity')}
+                  onExpandActivity={(traceId) =>
+                    openNativeApp('activity', traceId ? `trace:${traceId}` : null)
+                  }
                   onNewTask={() => openTextVenue()}
                   onPopoverOpenChange={setWorkspacePopoverOpen}
                 />
