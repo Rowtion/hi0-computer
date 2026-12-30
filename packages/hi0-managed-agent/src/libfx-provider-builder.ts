@@ -27,6 +27,7 @@ import {
   ensureResilientFetch,
   type ResilientFetchOptions,
 } from './resilient-fetch.js';
+import { createScreenshotRetentionFetch } from './screenshot-retention-fetch.js';
 import type { ManagedOAuthRefreshCoordinator } from './oauth.js';
 import type { ManagedResolvedProviderConfig } from './types.js';
 
@@ -82,6 +83,7 @@ export function buildLibfxAgentOptionsAndSignature(
   const model = config.model.trim() || preset.defaultModel;
   const rawBaseUrl = (config.baseUrl || preset.defaultBaseUrl).trim().replace(/\/+$/, '');
   const upstreamFetch: FxFetch = ensureResilientFetch(fetchImpl, resilientFetch);
+  const retainedUpstreamFetch: FxFetch = createScreenshotRetentionFetch({ upstreamFetch });
 
   const normalizedPrefix = signaturePrefix
     ? signaturePrefix.endsWith('::')
@@ -111,7 +113,7 @@ export function buildLibfxAgentOptionsAndSignature(
         apiKey,
         model,
         tools,
-        fetch: upstreamFetch,
+        fetch: retainedUpstreamFetch,
         handOffOnSigterm: false,
       },
     };
@@ -159,7 +161,7 @@ export function buildLibfxAgentOptionsAndSignature(
               onCredentials: handleRefreshed,
               model,
               tools,
-              fetch: upstreamFetch,
+              fetch: retainedUpstreamFetch,
               handOffOnSigterm: false,
             }
           : {
@@ -170,7 +172,7 @@ export function buildLibfxAgentOptionsAndSignature(
               onCredentials: handleRefreshed,
               model,
               tools,
-              fetch: upstreamFetch,
+              fetch: retainedUpstreamFetch,
               handOffOnSigterm: false,
             },
     };
@@ -249,7 +251,7 @@ export function buildLibfxAgentOptionsAndSignature(
         upstreamFetch,
         sendBearerAuthorization: config.providerId !== 'anthropic',
       })
-    : upstreamFetch;
+    : retainedUpstreamFetch;
 
   const maxSlugLength = Math.max(
     1,

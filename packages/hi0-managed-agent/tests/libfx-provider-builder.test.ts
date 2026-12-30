@@ -4,6 +4,7 @@ import { memory, type FxAgentHostTool, type FxProviderCredentials } from 'libfx/
 import * as publicExports from '../src/index.js';
 import { GoogleToolImageRegistry } from '../src/google-interactions-fetch.js';
 import { buildLibfxAgentOptionsAndSignature } from '../src/libfx-provider-builder.js';
+import { formatOmittedToolScreenshotsPlaceholder } from '../src/screenshot-retention.js';
 import type { ManagedResolvedProviderConfig } from '../src/types.js';
 
 const SAMPLE_TOOLS: readonly FxAgentHostTool[] = [
@@ -496,6 +497,181 @@ describe('buildLibfxAgentOptionsAndSignature', () => {
         assert.ok(driverResult.agentOptions.provider.name.startsWith('hi0_custom_'));
         assert.equal(driverResult.agentOptions.provider.name.length, 4 + 56);
         assert.match(driverResult.agentOptions.provider.name, /^hi0_[A-Za-z0-9_-]{56}$/);
+      }
+    });
+  });
+
+  describe('Shared wire-level screenshot retention fetch wrapping', () => {
+    it('wraps upstreamFetch for gateway, codex, grok, and non-Anthropic custom providers', async () => {
+      const dummyB64 = 'A'.repeat(128);
+      const dataUrl = `data:image/png;base64,${dummyB64}`;
+
+      const runWithCapture = async (
+        config: ManagedResolvedProviderConfig,
+        url: string,
+        body: Record<string, unknown>,
+      ): Promise<{ body: Record<string, unknown>; headers: Headers }> => {
+        let capturedBody = '';
+        let capturedHeaders = new Headers();
+        const fakeFetch: typeof fetch = async (_input, init) => {
+          capturedBody = typeof init?.body === 'string' ? init.body : '';
+          capturedHeaders = new Headers(init?.headers);
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        };
+        const result = buildLibfxAgentOptionsAndSignature(
+          makeBaseParams({ config, fetchImpl: fakeFetch }),
+        );
+        const raw = JSON.stringify(body);
+        await result.agentOptions.fetch?.(url, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'content-length': String(raw.length),
+          },
+          body: raw,
+        });
+        return {
+          body: JSON.parse(capturedBody) as Record<string, unknown>,
+          headers: capturedHeaders,
+        };
+      };
+
+      // 1. Gateway (`prompt` array)
+      const gatewayCaptured = await runWithCapture(
+        {
+          providerId: 'gateway',
+          model: 'openai/gpt-5',
+          baseUrl: '',
+          effortMode: 'auto_fast',
+          apiKey: 'gw-key',
+        },
+        'https://ai-gateway.vercel.sh/v4/ai/language-model',
+        {
+          prompt: Array.from({ length: 6 }, (_, idx) => ({
+            role: 'tool',
+            content: [
+              {
+                type: 'tool-result',
+                toolCallId: `call_${idx + 1}`,
+                toolName: 'screenshot',
+                output: {
+                  type: 'content',
+                  value: [
+                    { type: 'text', text: `gw-${idx + 1}` },
+                    { type: 'media', mediaType: 'image/png', data: dummyB64 },
+                  ],
+                },
+              },
+            ],
+          })),
+        },
+      );
+      assert.equal(gatewayCaptured.headers.has('content-length'), false);
+      const gwPrompt = gatewayCaptured.body.prompt as Array<{
+        content: Array<{ output: { value: Array<Record<string, unknown>> } }>;
+      }>;
+      assert.deepEqual(gwPrompt[0]!.content[0]!.output.value, [
+        { type: 'text', text: 'gw-1' },
+        { type: 'text', text: formatOmittedToolScreenshotsPlaceholder(1) },
+      ]);
+      assert.equal(
+        gwPrompt[5]!.content[0]!.output.value.some((p) => p.type === 'media'),
+        true,
+      );
+
+      // 2. Codex and Grok (`input` array)
+      for (const oauthProvider of ['codex', 'grok'] as const) {
+        const oauthCaptured = await runWithCapture(
+          {
+            providerId: oauthProvider,
+            model: oauthProvider === 'codex' ? 'gpt-5.3-codex' : 'grok-4',
+            baseUrl: '',
+            effortMode: 'auto_fast',
+            oauth: { accessToken: 'tok-123' },
+          },
+          oauthProvider === 'codex'
+            ? 'https://chatgpt.com/backend-api/codex/responses'
+            : 'https://api.x.ai/v1/responses',
+          {
+            model: oauthProvider === 'codex' ? 'gpt-5.3-codex' : 'grok-4',
+            input: Array.from({ length: 6 }, (_, idx) => ({
+              type: 'function_call_output',
+              call_id: `call_${idx + 1}`,
+              output: [
+                { type: 'input_text', text: `${oauthProvider}-${idx + 1}` },
+                { type: 'input_image', detail: 'auto', image_url: dataUrl },
+              ],
+            })),
+          },
+        );
+        assert.equal(oauthCaptured.headers.has('content-length'), false);
+        const items = oauthCaptured.body.input as Array<{
+          output: Array<Record<string, unknown>>;
+        }>;
+        assert.deepEqual(items[0]!.output, [
+          { type: 'input_text', text: `${oauthProvider}-1` },
+          { type: 'input_text', text: formatOmittedToolScreenshotsPlaceholder(1) },
+        ]);
+        assert.equal(
+          items[5]!.output.some((p) => p.type === 'input_image'),
+          true,
+        );
+      }
+
+      // 3. Non-Anthropic custom providers (`openai`, `openrouter`, `custom:*`)
+      for (const customConfig of [
+        {
+          providerId: 'openai' as const,
+          model: 'gpt-5',
+          baseUrl: 'https://api.openai.com/v1',
+          effortMode: 'auto_fast' as const,
+          apiKey: 'sk-oai',
+        },
+        {
+          providerId: 'openrouter' as const,
+          model: 'openai/gpt-5',
+          baseUrl: 'https://openrouter.ai/api/v1',
+          effortMode: 'auto_fast' as const,
+          apiKey: 'sk-or',
+        },
+        {
+          providerId: 'custom:my-vllm' as ManagedResolvedProviderConfig['providerId'],
+          model: 'qwen-vl',
+          baseUrl: 'https://vllm.example.com/v1',
+          effortMode: 'auto_fast' as const,
+          apiKey: 'sk-custom',
+        },
+      ]) {
+        const customCaptured = await runWithCapture(
+          customConfig,
+          `${customConfig.baseUrl}/chat/completions`,
+          {
+            model: customConfig.model,
+            messages: Array.from({ length: 6 }, (_, idx) => ({
+              role: 'tool',
+              tool_call_id: `call_${idx + 1}`,
+              content: [
+                { type: 'text', text: `msg-${idx + 1}` },
+                { type: 'image_url', image_url: { url: dataUrl } },
+              ],
+            })),
+          },
+        );
+        assert.equal(customCaptured.headers.has('content-length'), false);
+        const msgs = customCaptured.body.messages as Array<{
+          content: Array<Record<string, unknown>>;
+        }>;
+        assert.deepEqual(msgs[0]!.content, [
+          { type: 'text', text: 'msg-1' },
+          { type: 'text', text: formatOmittedToolScreenshotsPlaceholder(1) },
+        ]);
+        assert.equal(
+          msgs[5]!.content.some((p) => p.type === 'image_url'),
+          true,
+        );
       }
     });
   });
