@@ -618,3 +618,265 @@ test('Hub reconnect deduplicates firewall push between createHubServer() and boo
     rmSync(baseDir, { recursive: true, force: true });
   }
 });
+
+test('waitForGuestReadyUnlocked aborts sleepFirewallRetry immediately on waylandReady before fetchGuestHealth resolves', async () => {
+  const baseDir = makeTmpDir('hi0-fw-wake-concurrent-');
+  const events: string[] = [];
+  let fwAttempts = 0;
+
+  let signalRetrySleepEntered!: () => void;
+  const retrySleepEntered = new Promise<void>((resolve) => {
+    signalRetrySleepEntered = resolve;
+  });
+
+  let signalSecondAttemptStarted!: () => void;
+  const secondAttemptStarted = new Promise<void>((resolve) => {
+    signalSecondAttemptStarted = resolve;
+  });
+
+  let releaseHealth!: () => void;
+  const healthGate = new Promise<void>((resolve) => {
+    releaseHealth = resolve;
+  });
+
+  let releaseSecondAttempt!: () => void;
+  const secondAttemptGate = new Promise<void>((resolve) => {
+    releaseSecondAttempt = resolve;
+  });
+
+  class WakeConcurrentDriver extends AppleContainerVmDriver {
+    override async ensureSystemStarted(): Promise<void> {}
+    protected override async ensureGuestStartedUnlocked(): Promise<{ recreated: boolean }> {
+      return { recreated: true };
+    }
+    protected override async sleep(_ms: number): Promise<void> {}
+
+    protected override async sleepFirewallRetry(ms: number, signal?: AbortSignal): Promise<void> {
+      events.push(`fw:sleep-start:${ms}`);
+      signalRetrySleepEntered();
+      await super.sleepFirewallRetry(ms, signal);
+      if (signal?.aborted) {
+        events.push('fw:sleep-aborted');
+      }
+    }
+
+    protected override async probeGuestReady(): Promise<{ waylandReady: boolean } | null> {
+      await retrySleepEntered;
+      events.push('probe:ready');
+      return { waylandReady: true };
+    }
+
+    protected override async fetchGuestHealth() {
+      events.push('health:start');
+      await healthGate;
+      events.push('health:done');
+      return {
+        waylandReady: true,
+        firewallActive: false,
+        blockedCidrs: [],
+        apps: [],
+      };
+    }
+
+    override async applyNetworkEgressPolicy(
+      policy: NetworkEgressPolicy,
+    ): Promise<NetworkEgressApplyStatus> {
+      fwAttempts += 1;
+      events.push(`fw:attempt:${fwAttempts}`);
+      if (fwAttempts === 1) {
+        return {
+          ok: false,
+          firewallActive: false,
+          mode: policy.mode,
+          allowedDomains: policy.allowedDomains,
+          error: 'container not ready yet',
+          appliedAt: Date.now(),
+        };
+      }
+      signalSecondAttemptStarted();
+      await secondAttemptGate;
+      events.push('fw:done');
+      return {
+        ok: true,
+        firewallActive: true,
+        mode: policy.mode,
+        allowedDomains: policy.allowedDomains,
+        blockedCidrs: ['10.0.0.0/8', '169.254.0.0/16'],
+        appliedAt: Date.now(),
+      };
+    }
+  }
+
+  try {
+    const driver = new WakeConcurrentDriver({
+      baseDataDir: baseDir,
+      workspaceDir: join(baseDir, 'space'),
+      localMode: false,
+    });
+
+    const readyPromise = driver.ensureRunning();
+    let settled = false;
+    void readyPromise.then(() => {
+      settled = true;
+    });
+
+    // Firewall retry sleep must be aborted and the final attempt must start
+    // BEFORE fetchGuestHealth() resolves.
+    await secondAttemptStarted;
+    assert.ok(
+      events.includes('fw:sleep-aborted'),
+      'markWaylandReady() must abort sleepFirewallRetry before fetchGuestHealth() resolves',
+    );
+    assert.ok(
+      events.includes('health:start'),
+      'fetchGuestHealth() must run concurrently with the woken firewall push',
+    );
+    assert.ok(
+      !events.includes('health:done'),
+      'second firewall attempt must start while fetchGuestHealth() is still pending',
+    );
+    assert.equal(settled, false);
+
+    // Even after fetchGuestHealth() resolves, waitForGuestReadyUnlocked must still
+    // block until activeFirewallPush.promise settles.
+    releaseHealth();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(events.includes('health:done'));
+    assert.equal(
+      settled,
+      false,
+      'waitForGuestReadyUnlocked must remain blocked until activeFirewallPush.promise settles',
+    );
+
+    releaseSecondAttempt();
+    const status = await readyPromise;
+    assert.equal(status.waylandReady, true);
+    assert.equal(status.firewallActive, true);
+    assert.deepEqual(status.blockedCidrs, ['10.0.0.0/8', '169.254.0.0/16']);
+    assert.ok(events.indexOf('fw:sleep-aborted') < events.indexOf('health:done'));
+    assert.ok(events.indexOf('fw:attempt:2') < events.indexOf('health:done'));
+  } finally {
+    rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('waitForGuestReadyUnlocked blocks until woken firewall push settles and reports firewallActive=false on failure', async () => {
+  const baseDir = makeTmpDir('hi0-fw-wake-fail-closed-');
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map((a) => String(a)).join(' '));
+  };
+
+  let fwAttempts = 0;
+  let signalRetrySleepEntered!: () => void;
+  const retrySleepEntered = new Promise<void>((resolve) => {
+    signalRetrySleepEntered = resolve;
+  });
+
+  let signalSecondAttemptStarted!: () => void;
+  const secondAttemptStarted = new Promise<void>((resolve) => {
+    signalSecondAttemptStarted = resolve;
+  });
+
+  let releaseSecondAttempt!: () => void;
+  const secondAttemptGate = new Promise<void>((resolve) => {
+    releaseSecondAttempt = resolve;
+  });
+
+  let healthResolved = false;
+
+  class WakeFailClosedDriver extends AppleContainerVmDriver {
+    override async ensureSystemStarted(): Promise<void> {}
+    protected override async ensureGuestStartedUnlocked(): Promise<{ recreated: boolean }> {
+      return { recreated: true };
+    }
+    protected override async sleep(_ms: number): Promise<void> {}
+
+    protected override async sleepFirewallRetry(ms: number, signal?: AbortSignal): Promise<void> {
+      signalRetrySleepEntered();
+      await super.sleepFirewallRetry(ms, signal);
+    }
+
+    protected override async probeGuestReady(): Promise<{ waylandReady: boolean } | null> {
+      await retrySleepEntered;
+      return { waylandReady: true };
+    }
+
+    protected override async fetchGuestHealth() {
+      healthResolved = true;
+      return {
+        waylandReady: true,
+        // Guest claims active, but host-authoritative push failure must override fail-closed.
+        firewallActive: true,
+        blockedCidrs: ['10.0.0.0/8'],
+        apps: [],
+      };
+    }
+
+    override async applyNetworkEgressPolicy(
+      policy: NetworkEgressPolicy,
+    ): Promise<NetworkEgressApplyStatus> {
+      fwAttempts += 1;
+      if (fwAttempts === 1) {
+        return {
+          ok: false,
+          firewallActive: false,
+          mode: policy.mode,
+          allowedDomains: policy.allowedDomains,
+          error: 'early boot failure',
+          appliedAt: Date.now(),
+        };
+      }
+      signalSecondAttemptStarted();
+      await secondAttemptGate;
+      return {
+        ok: false,
+        firewallActive: false,
+        mode: policy.mode,
+        allowedDomains: policy.allowedDomains,
+        error: 'post-ready iptables-restore failed',
+        appliedAt: Date.now(),
+      };
+    }
+  }
+
+  try {
+    const driver = new WakeFailClosedDriver({
+      baseDataDir: baseDir,
+      workspaceDir: join(baseDir, 'space'),
+      localMode: false,
+    });
+
+    const readyPromise = driver.ensureRunning();
+    let settled = false;
+    void readyPromise.then(() => {
+      settled = true;
+    });
+
+    await secondAttemptStarted;
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(healthResolved, true, 'fetchGuestHealth() should already have resolved');
+    assert.equal(
+      settled,
+      false,
+      'waitForGuestReadyUnlocked must wait for activeFirewallPush.promise before reporting ready',
+    );
+
+    releaseSecondAttempt();
+    const status = await readyPromise;
+    assert.equal(status.waylandReady, true);
+    assert.equal(
+      status.firewallActive,
+      false,
+      'failed woken firewall push must fail closed with firewallActive=false',
+    );
+    assert.ok(
+      warnings.some((w) => w.includes('post-ready iptables-restore failed')),
+      'failed woken firewall push must log a warning',
+    );
+  } finally {
+    console.warn = origWarn;
+    rmSync(baseDir, { recursive: true, force: true });
+  }
+});

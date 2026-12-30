@@ -2284,7 +2284,24 @@ export abstract class BaseHttpGuestVmDriver {
           }
         }
         if (readyProbe?.waylandReady) {
-          const health = await this.fetchGuestHealth();
+          const needsFirewallPush =
+            !this.localMode && !(reusableVerifiedEgress && !activeFirewallPush);
+          let health: Awaited<ReturnType<BaseHttpGuestVmDriver['fetchGuestHealth']>>;
+          let fwStatus: NetworkEgressApplyStatus | null = null;
+          if (needsFirewallPush) {
+            // Host-authoritative firewall push was started concurrently with health polling;
+            // wake any retry backoff immediately and await it concurrently with full /health.
+            if (!activeFirewallPush) {
+              activeFirewallPush = this.startOverlappedFirewallPush(deadline);
+            }
+            activeFirewallPush.markWaylandReady();
+            [health, fwStatus] = await Promise.all([
+              this.fetchGuestHealth(),
+              activeFirewallPush.promise,
+            ]);
+          } else {
+            health = await this.fetchGuestHealth();
+          }
           if (health) {
             if (!this.localMode) {
               this.cleanupLauncherSecretFile();
@@ -2300,14 +2317,7 @@ export abstract class BaseHttpGuestVmDriver {
                 ) {
                   blockedCidrs = reusableVerifiedEgress.blockedCidrs;
                 }
-              } else {
-                // Host-authoritative firewall push was started concurrently with health polling;
-                // await its completion before reporting ready (fail-closed if verification fails).
-                if (!activeFirewallPush) {
-                  activeFirewallPush = this.startOverlappedFirewallPush(deadline);
-                }
-                activeFirewallPush.markWaylandReady();
-                const fwStatus = await activeFirewallPush.promise;
+              } else if (fwStatus) {
                 this.lastVerifiedEgressState = null;
                 if (fwStatus.ok) {
                   firewallActive = fwStatus.firewallActive;
