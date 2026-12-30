@@ -29,6 +29,7 @@ import {
   readArtifactLib,
 } from './artifacts/artifact-libs.js';
 import { listenServerSafely } from './emitter-lifecycle.js';
+import { isLoopbackRemoteAddress } from './network-blocklist.js';
 import {
   isPathEqualOrInside,
   normalizeComparablePath,
@@ -1423,18 +1424,10 @@ export function createWorkspacePreviewController(
           socket.destroy();
           return;
         }
-      } else {
-        const remote = (req.socket?.remoteAddress ?? '').trim().toLowerCase();
-        if (
-          remote !== '127.0.0.1' &&
-          remote !== '::1' &&
-          remote !== '::ffff:127.0.0.1' &&
-          remote !== '0:0:0:0:0:0:0:1'
-        ) {
-          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-          socket.destroy();
-          return;
-        }
+      } else if (!isLoopbackRemoteAddress(req.socket?.remoteAddress)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
       }
       let url: URL;
       try {

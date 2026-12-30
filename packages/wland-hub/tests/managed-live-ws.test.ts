@@ -1228,7 +1228,14 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     );
     assert.equal(isSafeExternalOrganicUrl('http://127.0.0.1:17700/api/status'), null);
     assert.equal(isSafeExternalOrganicUrl('https://169.254.169.254/latest/meta-data'), null);
+    assert.equal(isSafeExternalOrganicUrl('https://168.63.129.16/machine'), null);
+    assert.equal(isSafeExternalOrganicUrl('https://192.0.0.192/opc/v2/instance/'), null);
+    assert.equal(isSafeExternalOrganicUrl('https://[::1]:8443/admin'), null);
+    assert.equal(isSafeExternalOrganicUrl('https://[fd20:ce::254]/computeMetadata/v1/'), null);
     assert.equal(isSafeExternalOrganicUrl('https://localhost:8443/admin'), null);
+    for (const suffix of ['.localhost', '.local', '.lan', '.internal', '.home', '.corp', '.intranet']) {
+      assert.equal(isSafeExternalOrganicUrl(`https://service${suffix}/status`), null);
+    }
     assert.equal(isSafeExternalOrganicUrl('https://duckduckgo.com/?q=self'), null);
     assert.equal(
       isSafeExternalOrganicUrl('https://wayland.freedesktop.org/docs/html/'),

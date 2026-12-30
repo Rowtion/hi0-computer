@@ -12,6 +12,11 @@ import { networkInterfaces } from 'node:os';
 import { pipeline } from 'node:stream';
 import { lookupArtifactMime } from '@hi0/protocol/artifact-mime';
 import { listenServerSafely } from '../emitter-lifecycle.js';
+import {
+  isLoopbackRemoteAddress,
+  isRfc1918Ipv4,
+  normalizeNetworkHostname,
+} from '../network-blocklist.js';
 import type { ArtifactAssetManager } from './artifact-assets.js';
 import type { ArtifactCommentsManager } from './artifact-comments.js';
 import { isTranspilableArtifactScript, transformArtifactScriptAsync } from './artifact-jsx.js';
@@ -59,14 +64,8 @@ function pickPrivateLanIPv4Addresses(): string[] {
     for (const info of list) {
       if (info.family !== 'IPv4' || info.internal) continue;
       const ip = info.address;
-      const parts = ip.split('.').map(Number);
-      if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n))) continue;
-      const [a, b] = parts as [number, number, number, number];
-      // Exclude loopback, link-local (169.254.x.x), Tailscale CGNAT (100.64.0.0/10)
-      if (a === 127 || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127)) continue;
-      const isPrivate =
-        a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
-      if (isPrivate && !out.includes(ip)) {
+      // Strictly RFC 1918 LAN addresses; excludes loopback, link-local (169.254.0.0/16), and CGNAT (100.64.0.0/10).
+      if (isRfc1918Ipv4(ip) && !out.includes(ip)) {
         out.push(ip);
       }
     }
@@ -76,12 +75,9 @@ function pickPrivateLanIPv4Addresses(): string[] {
 
 function isPrivateRemoteIp(rawIp: string | undefined): boolean {
   if (!rawIp) return false;
-  const ip = rawIp.replace(/^::ffff:/i, '');
-  if (ip === '127.0.0.1' || ip === '::1') return true;
-  const parts = ip.split('.').map(Number);
-  if (parts.length !== 4) return false;
-  const [a, b] = parts as [number, number, number, number];
-  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+  if (isLoopbackRemoteAddress(rawIp)) return true;
+  const ip = normalizeNetworkHostname(rawIp).replace(/^::ffff:/, '');
+  return isRfc1918Ipv4(ip);
 }
 
 // ── Minimal Pure-TS QR Code SVG Encoder (Byte mode, ECC Level L, Versions 1..6) ──

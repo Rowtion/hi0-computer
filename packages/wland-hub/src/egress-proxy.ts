@@ -19,6 +19,8 @@ import {
   BLOCKED_LOCAL_HOSTNAME_SUFFIXES,
   DEFAULT_DENIED_V4,
   DEFAULT_DENIED_V6,
+  isPrivateIpv4,
+  isPrivateOrLoopbackIpv4,
   normalizeNetworkHostname,
 } from './network-blocklist.js';
 import type { VmRuntimeKind } from './platform.js';
@@ -923,24 +925,6 @@ export interface ContainerEgressProxyEndpoint {
   url: string;
 }
 
-const PRIVATE_OR_LOOPBACK_V4 = (() => {
-  const bl = new BlockList();
-  bl.addSubnet('127.0.0.0', 8, 'ipv4');
-  bl.addSubnet('10.0.0.0', 8, 'ipv4');
-  bl.addSubnet('172.16.0.0', 12, 'ipv4');
-  bl.addSubnet('192.168.0.0', 16, 'ipv4');
-  bl.addSubnet('100.64.0.0', 10, 'ipv4');
-  return bl;
-})();
-
-function isPrivateOrLoopbackIpv4(ip: string): boolean {
-  return isIP(ip) === 4 && PRIVATE_OR_LOOPBACK_V4.check(ip, 'ipv4');
-}
-
-function isNonLoopbackPrivateIpv4(ip: string): boolean {
-  return isPrivateOrLoopbackIpv4(ip) && !ip.startsWith('127.');
-}
-
 function normalizePreferredPort(port?: number): number {
   return typeof port === 'number' && Number.isInteger(port) && port >= 1 && port <= 65535
     ? port
@@ -961,7 +945,11 @@ export function detectContainerHostGatewayIp(
     for (const [name, entries] of Object.entries(ifaces)) {
       if (!entries || !namePattern.test(name)) continue;
       for (const entry of entries) {
-        if (entry.family === 'IPv4' && !entry.internal && isNonLoopbackPrivateIpv4(entry.address)) {
+        if (
+          entry.family === 'IPv4' &&
+          !entry.internal &&
+          isPrivateIpv4(entry.address, { includeCgnat: true })
+        ) {
           return entry.address;
         }
       }
@@ -1242,7 +1230,7 @@ export class HostEgressProxy {
     options?: { preferredPort?: number },
   ): Promise<ContainerEgressProxyEndpoint> {
     const cleanHost = hostIp.trim();
-    if (!isPrivateOrLoopbackIpv4(cleanHost)) {
+    if (!isPrivateOrLoopbackIpv4(cleanHost, { includeCgnat: true })) {
       throw new Error(`Refusing to bind container egress proxy on non-private address: ${cleanHost}`);
     }
     const preferred = normalizePreferredPort(options?.preferredPort);
