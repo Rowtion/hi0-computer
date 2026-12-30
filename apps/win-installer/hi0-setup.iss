@@ -98,7 +98,9 @@ chinesesimplified.UninstallDelegationFailed=Hi0 Computer 已卸载，但无法�
 Name: "desktopicon"; Description: "{cm:DesktopShortcut}"; GroupDescription: "{cm:AdditionalShortcuts}"; Flags: unchecked
 
 [Files]
-Source: "{#MySourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#MySourceDir}\*"; DestDir: "{app}"; Excludes: "runtime\images\*.zst,runtime\images\*.gz"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#MySourceDir}\runtime\images\*.zst"; DestDir: "{app}\runtime\images"; Flags: ignoreversion nocompression solidbreak skipifsourcedoesntexist
+Source: "{#MySourceDir}\runtime\images\*.gz"; DestDir: "{app}\runtime\images"; Flags: ignoreversion nocompression solidbreak skipifsourcedoesntexist
 
 [InstallDelete]
 ; Remove pre-Inno legacy custom uninstaller and previous bundled runtime on upgrade

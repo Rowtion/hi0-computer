@@ -28,7 +28,7 @@ function createStagedBundleFixture(pluginOverrides = {}) {
 
   const assetContents = [
     ['apps/space-console/dist/index.html', `${runtimePrefix}/apps/space-console/dist/index.html`, '<html></html>'],
-    ['packages/wland-hub/dist/firewall.sh', `${runtimePrefix}/packages/wland-hub/dist/firewall.sh`, '#!/bin/sh\n'],
+    ['packages/wland-hub/dist/firewall.py', `${runtimePrefix}/packages/wland-hub/dist/firewall.py`, '#!/usr/bin/env python3\n'],
     [
       'packages/hi0-managed-agent/dist/index.js',
       `${runtimePrefix}/packages/wland-hub/node_modules/@hi0/managed-agent/dist/index.js`,
@@ -224,3 +224,45 @@ test('verifyWindowsBundle rejects malformed JSON in staged plugin manifests', ()
     rmSync(fixture.rootDir, { recursive: true, force: true });
   }
 });
+
+test('verifyWindowsBundle passes when runtime/packages contains only runtime files', () => {
+  const fixture = createStagedBundleFixture({
+    'packages/wland-hub/dist/server.js': 'export {};\n',
+    'packages/wland-hub/dist/helper.mjs': 'export {};\n',
+    'packages/wland-hub/dist/legacy.cjs': 'module.exports = {};\n',
+    'packages/mcp-server/dist/stdio.js': 'export {};\n',
+  });
+  try {
+    const summary = verifyWindowsBundle(fixture);
+    assert.match(summary, /0 dev files/);
+  } finally {
+    rmSync(fixture.rootDir, { recursive: true, force: true });
+  }
+});
+
+for (const relPath of [
+  'packages/wland-hub/dist/server.d.ts',
+  'packages/wland-hub/dist/server.d.mts',
+  'packages/wland-hub/dist/server.d.cts',
+  'packages/wland-hub/dist/server.js.map',
+  'packages/wland-hub/dist/server.mjs.map',
+  'packages/wland-hub/dist/server.cjs.map',
+  'packages/wland-hub/dist/server.d.ts.map',
+  'packages/wland-hub/tsconfig.tsbuildinfo',
+  'packages/wland-hub/node_modules/some-dep/index.d.ts',
+  'packages/mcp-server/node_modules/some-dep/index.js.map',
+]) {
+  test(`verifyWindowsBundle rejects stripped TypeScript dev file ${relPath}`, () => {
+    const fixture = createStagedBundleFixture({
+      [relPath]: 'dev-artifact\n',
+    });
+    try {
+      assert.throws(
+        () => verifyWindowsBundle(fixture),
+        /Unstripped TypeScript dev files in Hi0-win-x64 runtime\/packages/,
+      );
+    } finally {
+      rmSync(fixture.rootDir, { recursive: true, force: true });
+    }
+  });
+}

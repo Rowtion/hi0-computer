@@ -67,6 +67,43 @@ function findBrokenOrExternalLinks(rootDir) {
 
 const PLACEHOLDER_TOKEN_RE = /\$\{[^}]+\}/;
 
+const STRIPPED_DEV_FILE_SUFFIXES = [
+  '.d.ts',
+  '.d.mts',
+  '.d.cts',
+  '.js.map',
+  '.mjs.map',
+  '.cjs.map',
+  '.d.ts.map',
+  '.tsbuildinfo',
+];
+
+function isStrippedDevFile(fileName) {
+  const lower = fileName.toLowerCase();
+  return STRIPPED_DEV_FILE_SUFFIXES.some((suffix) => lower.endsWith(suffix));
+}
+
+function findStrippedDevFiles(packagesDir) {
+  if (!existsSync(packagesDir)) {
+    return [];
+  }
+  const found = [];
+
+  function walk(dir) {
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full);
+      } else if (ent.isFile() && isStrippedDevFile(ent.name)) {
+        found.push(relative(packagesDir, full).replace(/\\/g, '/'));
+      }
+    }
+  }
+
+  walk(packagesDir);
+  return found;
+}
+
 function verifyWindowsPluginManifests(runtimeDir) {
   const pluginsDir = join(runtimeDir, 'plugins');
   if (!existsSync(pluginsDir)) {
@@ -225,6 +262,15 @@ export function verifyWindowsBundle({ rootDir, version, arch }) {
       .join(', ')}`,
   );
 
+  const strippedDevFiles = findStrippedDevFiles(join(runtimeDir, 'packages'));
+  assert.equal(
+    strippedDevFiles.length,
+    0,
+    `Unstripped TypeScript dev files in Hi0-win-${arch} runtime/packages (${strippedDevFiles.length}): ${strippedDevFiles
+      .slice(0, 5)
+      .join(', ')}`,
+  );
+
   const pluginCount = verifyWindowsPluginManifests(runtimeDir);
 
   const checksums = parseSha256Sums(checksumsPath);
@@ -242,7 +288,7 @@ export function verifyWindowsBundle({ rootDir, version, arch }) {
 
   const setupMb = (lstatSync(setupExe).size / (1024 * 1024)).toFixed(1);
   const zipMb = (lstatSync(portableZip).size / (1024 * 1024)).toFixed(1);
-  return `setup=${setupMb} MB, portable=${zipMb} MB, 0 stale assets, 0 bad links, ${pluginCount} plugin JSONs & SHA256SUMS verified`;
+  return `setup=${setupMb} MB, portable=${zipMb} MB, 0 stale assets, 0 bad links, 0 dev files, ${pluginCount} plugin JSONs & SHA256SUMS verified`;
 }
 
 async function waitForChildExit(child, timeoutMs = 3000) {

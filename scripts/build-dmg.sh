@@ -209,8 +209,7 @@ rm -f "$DMG_OUT"
 
 echo "Compressing final read-only DMG ($DMG_NAME)..."
 hdiutil convert "$RW_DMG" \
-  -format UDZO \
-  -imagekey zlib-level=9 \
+  -format ULFO \
   -o "$DMG_OUT" >/dev/null
 
 # Optional Developer ID signing & notarization

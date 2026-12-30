@@ -391,7 +391,12 @@ try {
   }
   Copy-Item -Recurse -Force (Join-Path $RootDir 'packages\mcp-server\dist') $McpDistDest
   # Strip pnpm package-manager metadata (.modules.yaml embeds builder machine's local storeDir path)
+  # and TypeScript declaration/sourcemap dev artifacts not used at Node runtime
   Get-ChildItem -Path $RuntimeDir -Filter '.modules.yaml' -Recurse -Force -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+  $RuntimePackagesDir = Join-Path $RuntimeDir 'packages'
+  if (Test-Path $RuntimePackagesDir) {
+    Get-ChildItem -Path $RuntimePackagesDir -Include '*.d.ts', '*.d.mts', '*.d.cts', '*.js.map', '*.mjs.map', '*.cjs.map', '*.d.ts.map', '*.tsbuildinfo' -File -Recurse -Force -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+  }
 } finally {
   Pop-Location
 }
