@@ -350,6 +350,7 @@
   z-index: var(--z-overlay-subtitles, 4550);
   pointer-events: none;
   user-select: none;
+  contain: layout style;
   display: flex;
   flex-direction: column;
   align-items: center;
