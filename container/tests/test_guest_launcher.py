@@ -6947,6 +6947,24 @@ class GuestLauncherAppIconTests(unittest.TestCase):
             backend_srv.shutdown()
             backend_srv.server_close()
 
+    def test_resolve_app_icon_miss_skips_realpath_and_open(self) -> None:
+        with (
+            mock.patch("os.path.realpath", wraps=os.path.realpath) as spy_rp,
+            mock.patch("os.open", wraps=os.open) as spy_open,
+            mock.patch("os.path.isdir", wraps=os.path.isdir) as spy_isdir,
+        ):
+            self.assertIsNone(guest_launcher.resolve_app_icon("papers"))
+        roots_len = len(guest_launcher.APP_ICON_ALLOWED_ROOTS)
+        self.assertLessEqual(spy_rp.call_count, roots_len)
+        self.assertEqual(spy_open.call_count, 0)
+        self.assertEqual(spy_isdir.call_count, len(guest_launcher.APP_ICON_SEARCH_DIRS))
+        target = os.path.join(self.icons_sys, "real.svg")
+        with open(target, "wb") as f:
+            f.write(b"<svg/>")
+        os.symlink(target, os.path.join(self.icons_user, "linked-app.svg"))
+        icon = guest_launcher.resolve_app_icon("linked-app")
+        self.assertEqual(icon, (b"<svg/>", "image/svg+xml"))
+
     def test_dev_ports_endpoint_coalesces_concurrent_requests_on_threading_server(
         self,
     ) -> None:

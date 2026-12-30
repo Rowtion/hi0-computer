@@ -862,6 +862,12 @@ def discover_desktop_apps(
     return list(discovered.values())
 
 
+def _is_resolved_path_under_roots(real_path: str, real_roots: tuple[str, ...]) -> bool:
+    return any(
+        real_path == root or real_path.startswith(root + os.sep) for root in real_roots
+    )
+
+
 def _is_under_roots(path: str, roots: tuple[str, ...]) -> bool:
     real = os.path.realpath(path)
     for root in roots:
@@ -888,12 +894,22 @@ def _read_confined_icon_file(
     candidate_path: str,
     ext: str,
     allowed_roots: tuple[str, ...],
+    *,
+    roots_resolved: bool = False,
 ) -> tuple[bytes, str] | None:
     mime = APP_ICON_MIME_TYPES.get(ext)
     if not mime:
         return None
+    try:
+        os.lstat(candidate_path)
+    except OSError:
+        return None
     real_path = os.path.realpath(candidate_path)
-    if not _is_under_roots(real_path, allowed_roots):
+    if not (
+        _is_resolved_path_under_roots(real_path, allowed_roots)
+        if roots_resolved
+        else _is_under_roots(real_path, allowed_roots)
+    ):
         return None
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -950,14 +966,16 @@ def resolve_app_icon(app_id: str) -> tuple[bytes, str] | None:
         if extra and extra not in names:
             names.append(extra)
 
-    allowed_roots = tuple(APP_ICON_ALLOWED_ROOTS)
-    search_dirs = tuple(APP_ICON_SEARCH_DIRS)
+    roots = tuple(os.path.realpath(r) for r in APP_ICON_ALLOWED_ROOTS)
+    search_dirs = tuple(d for d in APP_ICON_SEARCH_DIRS if os.path.isdir(d))
 
     for name in names:
         if name.startswith("/"):
             norm_ext = _normalize_icon_ext(os.path.splitext(name)[1])
             if norm_ext is not None:
-                found = _read_confined_icon_file(name, norm_ext, allowed_roots)
+                found = _read_confined_icon_file(
+                    name, norm_ext, roots, roots_resolved=True
+                )
                 if found is not None:
                     return found
             continue
@@ -967,16 +985,16 @@ def resolve_app_icon(app_id: str) -> tuple[bytes, str] | None:
 
         direct_ext = _normalize_icon_ext(os.path.splitext(name)[1])
         for directory in search_dirs:
-            if not os.path.isdir(directory):
-                continue
             if direct_ext is not None:
                 cand = os.path.join(directory, name)
-                found = _read_confined_icon_file(cand, direct_ext, allowed_roots)
+                found = _read_confined_icon_file(
+                    cand, direct_ext, roots, roots_resolved=True
+                )
                 if found is not None:
                     return found
             for ext in APP_ICON_EXT_ORDER:
                 cand = os.path.join(directory, f"{name}.{ext}")
-                found = _read_confined_icon_file(cand, ext, allowed_roots)
+                found = _read_confined_icon_file(cand, ext, roots, roots_resolved=True)
                 if found is not None:
                     return found
     return None
