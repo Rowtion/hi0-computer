@@ -3570,8 +3570,8 @@ test('hot CDP scripts (ui_act, ui_type, ui_screenshot, ui_wait, ui_navigate) cac
   const ref = ((obs.data as { nodes?: Array<{ ref?: string }> })?.nodes?.[0]?.ref) as string;
   assert.ok(ref, 'Expected observed ref');
 
-  // 2. ui_act fill (cold install + warm reuse for SCROLL_REF_INTO_VIEW, CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD, CDP_POST_ACTION_SETTLE)
-  const act1 = await runtime.executeTool('ui_act', { action: 'fill', ref, text: 'a@b.com', targetId: 'tab-hot' });
+  // 2. ui_act fill with submit (cold install + warm reuse for SCROLL_REF_INTO_VIEW, CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD, CDP_POST_ACTION_SETTLE)
+  const act1 = await runtime.executeTool('ui_act', { action: 'fill', ref, text: 'a@b.com', submit: true, targetId: 'tab-hot' });
   assert.equal(act1.ok, true);
   const w401 = worldContexts.get(401)!;
   assert.equal(typeof w401[SCROLL_REF_INTO_VIEW_HELPER_KEY], 'function');
@@ -3579,7 +3579,7 @@ test('hot CDP scripts (ui_act, ui_type, ui_screenshot, ui_wait, ui_navigate) cac
   assert.equal(typeof w401[CDP_POST_ACTION_SETTLE_HELPER_KEY], 'function');
 
   const logBeforeAct2 = evalLog.length;
-  const act2 = await runtime.executeTool('ui_act', { action: 'fill', ref, text: 'c@d.com', targetId: 'tab-hot' });
+  const act2 = await runtime.executeTool('ui_act', { action: 'fill', ref, text: 'c@d.com', submit: true, targetId: 'tab-hot' });
   assert.equal(act2.ok, true);
   const act2Calls = evalLog.slice(logBeforeAct2);
   assertWarmCall(SCROLL_REF_INTO_VIEW_HELPER_KEY, 'getAncestorFrames', act2Calls);

@@ -1510,6 +1510,17 @@ export class HostBrowserManager {
     return url || null;
   }
 
+  getCachedTabSummary(targetId?: string): { url: string; title: string; width: number; height: number } | null {
+    if (!this.isRunning()) return null;
+    const resolvedTid = (typeof targetId === 'string' ? targetId.trim() : '') || this.activeTabId;
+    if (!resolvedTid || this.closingTargets.has(resolvedTid) || this.offscreenProbeTargets.has(resolvedTid)) {
+      return null;
+    }
+    const tab = this.tabs.get(resolvedTid);
+    if (!tab) return null;
+    return { url: tab.url ?? '', title: tab.title ?? '', width: this.viewport.width, height: this.viewport.height };
+  }
+
   private snapshotTabs(): HostBrowserTabItem[] {
     const out: HostBrowserTabItem[] = [];
     for (const tab of this.tabs.values()) {

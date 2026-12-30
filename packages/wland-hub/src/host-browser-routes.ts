@@ -175,6 +175,7 @@ export interface HostBrowserLike {
   ): Promise<{ ok: boolean; error?: string }>;
   hasTrackedTarget?(targetId: string): boolean;
   getMainFrameId?(targetId?: string): string | null;
+  getCachedTabSummary?(targetId?: string): { url: string; title: string; width: number; height: number } | null;
   cdpTargets(options?: CdpCallOptions & { forceRefresh?: boolean }): Promise<CdpTarget[]>;
   cdpCommand<T = unknown>(
     method: string,
@@ -241,6 +242,7 @@ export interface HostBrowserRuntimeBridge {
   ): Promise<HostBrowserScriptResult>;
   getActiveSurface(): HostBrowserActiveSurface;
   getActiveTabId?(): string | null;
+  getCachedTabSummary?(targetId?: string): { url: string; title: string; width: number; height: number } | null;
   listTabs?(): Promise<HostBrowserTabsResponse | null>;
   launchApp(
     app: string,
@@ -2375,6 +2377,10 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     getActiveTabId: () => {
       if (!isEnabled() || !hostBrowser || !hostBrowser.isRunning()) return null;
       return hostBrowser.getStatus().activeTabId;
+    },
+    getCachedTabSummary: (targetId?: string) => {
+      if (!isEnabled() || !hostBrowser || !hostBrowser.isRunning()) return null;
+      return hostBrowser.getCachedTabSummary?.(targetId) ?? null;
     },
     listTabs: async () => {
       if (!isEnabled() || !hostBrowser) return null;

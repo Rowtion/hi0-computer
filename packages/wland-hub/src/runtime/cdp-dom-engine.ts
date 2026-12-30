@@ -968,7 +968,7 @@ export const PAGE_SUMMARY_EXPRESSION = `() => ({
 })`;
 
 export const CDP_POST_ACTION_SETTLE_EXPRESSION = `(isComboboxFill) => new Promise((resolve) => {
-  const maxMs = isComboboxFill ? 180 : 60;
+  const maxMs = isComboboxFill ? 180 : 30;
   let frames = 0;
   let done = false;
   const finish = () => {
@@ -985,7 +985,7 @@ export const CDP_POST_ACTION_SETTLE_EXPRESSION = `(isComboboxFill) => new Promis
   const check = () => {
     if (done) return;
     frames += 1;
-    if (frames >= 2) {
+    if (frames >= 1) {
       if (!isComboboxFill) {
         clearTimeout(timer);
         finish();

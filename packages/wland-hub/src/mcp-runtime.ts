@@ -4429,28 +4429,40 @@ export function createMcpRuntime(options: {
                 }
               : undefined,
         });
+        const isComboboxFill =
+          action === 'fill' &&
+          (typeof scrolledRefMeta?.isCombobox === 'boolean'
+            ? scrolledRefMeta.isCombobox
+            : resolvedNode?.role === 'combobox');
+        const willSubmit = Boolean(input.submit || input.pressEnter || input.press_enter);
+        const needsPostActionSettle =
+          action !== 'scroll' && ((action !== 'fill' && action !== 'type') || willSubmit || isComboboxFill);
+        const cachedTabSummary = useHostBrowserForAct
+          ? hostBrowser?.getCachedTabSummary?.(targetId) ?? null
+          : null;
         const before: {
           value: { url: string; title: string; width?: number; height?: number };
         } | null =
-          input.returnDelta !== false
-            ? typeof scrolledRefMeta?.url === 'string'
+          input.returnDelta !== false && needsPostActionSettle
+            ? typeof scrolledRefMeta?.url === 'string' && scrolledRefMeta.url.length > 0
               ? {
                   value: {
                     url: scrolledRefMeta.url,
                     title: scrolledRefMeta.title ?? '',
                     ...(scrolledRefMeta.viewport
-                      ? {
-                          width: scrolledRefMeta.viewport.width,
-                          height: scrolledRefMeta.viewport.height,
-                        }
-                      : {}),
+                      ? { width: scrolledRefMeta.viewport.width, height: scrolledRefMeta.viewport.height }
+                      : cachedTabSummary
+                        ? { width: cachedTabSummary.width, height: cachedTabSummary.height }
+                        : {}),
                   },
                 }
-              : await evalPage<{ url: string; title: string; width?: number; height?: number }>(
-                  `(${PAGE_SUMMARY_EXPRESSION})()`,
-                  targetId,
-                  cdpPort,
-                ).catch(() => null)
+              : cachedTabSummary && cachedTabSummary.url.length > 0
+                ? { value: cachedTabSummary }
+                : await evalPage<{ url: string; title: string; width?: number; height?: number }>(
+                    `(${PAGE_SUMMARY_EXPRESSION})()`,
+                    targetId,
+                    cdpPort,
+                  ).catch(() => null)
             : null;
 
         if (action === 'click' || action === 'dblclick') {
@@ -4460,8 +4472,8 @@ export function createMcpRuntime(options: {
           if (effectiveRef === undefined) {
             const metaVpWidth = scrolledRefMeta?.viewport?.width;
             const metaVpHeight = scrolledRefMeta?.viewport?.height;
-            const beforeWidth = before?.value?.width;
-            const beforeHeight = before?.value?.height;
+            const beforeWidth = before?.value?.width ?? cachedTabSummary?.width;
+            const beforeHeight = before?.value?.height ?? cachedTabSummary?.height;
             const vp =
               typeof metaVpWidth === 'number' &&
               metaVpWidth > 0 &&
@@ -4604,12 +4616,7 @@ export function createMcpRuntime(options: {
         }
 
         let delta: ToolDelta = { settled: true };
-        if (input.returnDelta !== false) {
-          const isComboboxFill =
-            action === 'fill' &&
-            (typeof scrolledRefMeta?.isCombobox === 'boolean'
-              ? scrolledRefMeta.isCombobox
-              : resolvedNode?.role === 'combobox');
+        if (input.returnDelta !== false && needsPostActionSettle) {
           const after = await evalPageHelper<{ url: string; title: string }>(
             CDP_POST_ACTION_SETTLE_HELPER_KEY,
             CDP_POST_ACTION_SETTLE_EXPRESSION,

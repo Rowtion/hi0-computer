@@ -713,6 +713,7 @@ test('coordinate fill reuses VISUAL_POINT_GROUND_EXPRESSION metadata and hitProt
     x: 240,
     y: 160,
     text: 'hello',
+    submit: true,
   });
   assert.equal(fillOk.ok, true);
   assert.equal(hControl.evalLog.filter((e) => e.includes(VISUAL_POINT_GROUND_HELPER_KEY)).length, 1);
@@ -751,7 +752,7 @@ test('coordinate fill reuses VISUAL_POINT_GROUND_EXPRESSION metadata and hitProt
 });
 
 test('coordinate ui_act falls back cleanly when grounding fails, snapToSemantic is false, or viewport dimensions are zero', async () => {
-  // 1. Grounding throws on fill -> falls back to PAGE_SUMMARY and DETECT_DOM_SECRET_FIELD
+  // 1. Grounding throws on submit fill -> falls back to PAGE_SUMMARY and DETECT_DOM_SECRET_FIELD
   const hThrow = createCdpHarness({ visualGroundResult: 'throw', secretProtected: true });
   const resThrow = await hThrow.runtime.executeTool('ui_act', {
     targetId: 'tab-1',
@@ -759,13 +760,14 @@ test('coordinate ui_act falls back cleanly when grounding fails, snapToSemantic 
     x: 200,
     y: 150,
     text: 'secret',
+    submit: true,
   });
   assert.equal(resThrow.ok, false);
   assert.equal(resThrow.error?.code, 'ACTION_BLOCKED');
   assert.equal(hThrow.evalLog.filter((e) => e.includes(PAGE_SUMMARY_EXPRESSION)).length, 1);
   assert.equal(hThrow.evalLog.filter((e) => e.includes(DETECT_DOM_SECRET_FIELD_HELPER_KEY)).length, 1);
 
-  // 2. snapToSemantic: false -> skips VISUAL_POINT_GROUND and falls back to PAGE_SUMMARY + DETECT_DOM_SECRET_FIELD
+  // 2. snapToSemantic: false on submit fill -> skips VISUAL_POINT_GROUND and falls back to PAGE_SUMMARY + DETECT_DOM_SECRET_FIELD
   const hNoSnap = createCdpHarness({
     visualGroundResult: {
       kind: 'control',
@@ -782,6 +784,7 @@ test('coordinate ui_act falls back cleanly when grounding fails, snapToSemantic 
     x: 200,
     y: 150,
     text: 'plain',
+    submit: true,
     snapToSemantic: false,
   });
   assert.equal(resNoSnap.ok, true);

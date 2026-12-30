@@ -305,8 +305,8 @@ test('ui_act(fill) folds pre-fill checks for ref fills, preserves coordinate-onl
     const comboRef = nodes[1].ref;
     const labelRef = nodes[2].ref;
 
-    // 1. Ref-based fill on standard <input type="search">: skips PAGE_SUMMARY, skips coord secret check,
-    //    uses single atomic check+clear, and calls CDP_POST_ACTION_SETTLE_EXPRESSION(false)
+    // 1. Ref-based non-submit fill on standard <input type="search">: skips PAGE_SUMMARY, skips coord secret check,
+    //    uses single atomic check+clear, and skips CDP_POST_ACTION_SETTLE_EXPRESSION
     evalLog.length = 0;
     cdpMethods.length = 0;
     afterPage = { url: 'https://example.com/search?q=hi0', title: 'Search Results', width: 1280, height: 800 };
@@ -316,8 +316,7 @@ test('ui_act(fill) folds pre-fill checks for ref fills, preserves coordinate-onl
       text: 'hi0',
     });
     assert.equal(fillSearch.ok, true);
-    assert.equal(fillSearch.delta?.urlChanged, 'https://example.com/search?q=hi0');
-    assert.equal(fillSearch.delta?.titleChanged, 'Search Results');
+    assert.deepEqual(fillSearch.delta, { settled: true });
     assert.equal(
       evalLog.some((e) => e.includes(PAGE_SUMMARY_EXPRESSION)),
       false,
@@ -333,11 +332,34 @@ test('ui_act(fill) folds pre-fill checks for ref fills, preserves coordinate-onl
       1,
       'Expected single atomic active-element secret check + clear evaluation',
     );
-    assert.ok(
-      evalLog.some((e) => e === `(${CDP_POST_ACTION_SETTLE_EXPRESSION})(false)`),
-      'Expected CDP_POST_ACTION_SETTLE_EXPRESSION(false) for standard search input',
+    assert.equal(
+      evalLog.some((e) => e.includes(CDP_POST_ACTION_SETTLE_EXPRESSION)),
+      false,
+      'Expected CDP_POST_ACTION_SETTLE_EXPRESSION to be skipped for non-submit standard search fill',
     );
     assert.ok(cdpMethods.includes('Input.insertText'));
+
+    // 1b. Ref-based submit fill on standard <input type="search"> runs CDP_POST_ACTION_SETTLE_EXPRESSION(false)
+    evalLog.length = 0;
+    cdpMethods.length = 0;
+    const fillSearchSubmit = await runtime.executeTool('ui_act', {
+      action: 'fill',
+      ref: searchRef,
+      text: 'hi0',
+      submit: true,
+    });
+    assert.equal(fillSearchSubmit.ok, true);
+    assert.equal(fillSearchSubmit.delta?.urlChanged, 'https://example.com/search?q=hi0');
+    assert.equal(fillSearchSubmit.delta?.titleChanged, 'Search Results');
+    assert.equal(
+      evalLog.some((e) => e.includes(PAGE_SUMMARY_EXPRESSION)),
+      false,
+      'Expected PAGE_SUMMARY_EXPRESSION to be skipped for ref-based submit fill',
+    );
+    assert.ok(
+      evalLog.some((e) => e === `(${CDP_POST_ACTION_SETTLE_EXPRESSION})(false)`),
+      'Expected CDP_POST_ACTION_SETTLE_EXPRESSION(false) for submit search fill',
+    );
 
     // 2. Ref-based fill on combobox input invokes CDP_POST_ACTION_SETTLE_EXPRESSION(true)
     evalLog.length = 0;
@@ -363,7 +385,7 @@ test('ui_act(fill) folds pre-fill checks for ref fills, preserves coordinate-onl
       'Expected CDP_POST_ACTION_SETTLE_EXPRESSION(true) for combobox input',
     );
 
-    // 3. Coordinate-only fill preserves PAGE_SUMMARY_EXPRESSION and coordinate secret check
+    // 3. Coordinate-only non-submit fill skips PAGE_SUMMARY and settle while preserving coordinate secret check
     evalLog.length = 0;
     scrollOverride = null;
     const fillCoords = await runtime.executeTool('ui_act', {
@@ -375,17 +397,40 @@ test('ui_act(fill) folds pre-fill checks for ref fills, preserves coordinate-onl
       text: 'hello',
     });
     assert.equal(fillCoords.ok, true);
-    assert.ok(
+    assert.equal(
       evalLog.some((e) => e.includes(PAGE_SUMMARY_EXPRESSION)),
-      'Expected PAGE_SUMMARY_EXPRESSION for coordinate-only fill',
+      false,
+      'Expected PAGE_SUMMARY_EXPRESSION to be skipped for non-submit coordinate-only fill',
     );
     assert.ok(
       evalLog.some((e) => e.includes('document.elementFromPoint')),
       'Expected coordinate secret check for coordinate-only fill',
     );
+    assert.equal(
+      evalLog.some((e) => e.includes(CDP_POST_ACTION_SETTLE_EXPRESSION)),
+      false,
+      'Expected CDP_POST_ACTION_SETTLE_EXPRESSION to be skipped for non-submit coordinate-only fill',
+    );
+
+    // 3b. Coordinate-only submit fill without hostBrowser cache preserves PAGE_SUMMARY and settle(false)
+    evalLog.length = 0;
+    const fillCoordsSubmit = await runtime.executeTool('ui_act', {
+      action: 'fill',
+      channel: 'cdp',
+      targetId: 't1',
+      x: 120,
+      y: 80,
+      text: 'hello',
+      submit: true,
+    });
+    assert.equal(fillCoordsSubmit.ok, true);
+    assert.ok(
+      evalLog.some((e) => e.includes(PAGE_SUMMARY_EXPRESSION)),
+      'Expected PAGE_SUMMARY_EXPRESSION for coordinate-only submit fill without cached tab summary',
+    );
     assert.ok(
       evalLog.some((e) => e === `(${CDP_POST_ACTION_SETTLE_EXPRESSION})(false)`),
-      'Expected CDP_POST_ACTION_SETTLE_EXPRESSION(false) for coordinate-only fill',
+      'Expected CDP_POST_ACTION_SETTLE_EXPRESSION(false) for coordinate-only submit fill',
     );
 
     // 4. Pre-click secret protection via hitProtected blocks BEFORE click or insertText
