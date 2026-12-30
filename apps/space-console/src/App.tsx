@@ -1,4 +1,6 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import './console.css';
+import './security/handoff.css';
 import {
   isSettingsRouteId,
   type ActivitySummaryI18n,
@@ -237,6 +239,9 @@ const ArtifactWorkbenchOverlay = lazyWithReload(() =>
     default: m.ArtifactWorkbenchOverlay,
   })),
 );
+const WlandStage = lazyWithReload(() =>
+  import('./WlandStage').then((m) => ({ default: m.WlandStage })),
+);
 import type { Hi0UpdateInfo } from './lib/use-in-app-updater';
 import {
   openInFinder,
@@ -294,10 +299,9 @@ import {
   useHubStatusPollingLifecycle,
 } from './stores/hub-status-store';
 import { refreshMcpClients, useMcpClientsBackgroundLease } from './stores/mcp-clients-store';
-import {
-  WlandStage,
-  type ActiveBrowserCanvasSummary,
-  type RuntimeAppId,
+import type {
+  ActiveBrowserCanvasSummary,
+  RuntimeAppId,
 } from './WlandStage';
 import {
   resolveWallpaperAmbientAccent,
@@ -5026,48 +5030,58 @@ export function App() {
         ) : null}
 
       {/* Layer 1: Live Transparent Rootless Wayland Workspace */}
-      <WlandStage
-        waylandReady={waylandReady}
-        vmLifecycleState={hubStatus.vmLifecycleState}
-        systemWaking={
+      {(() => {
+        const waylandSystemWaking =
           !setupModalOpen &&
           isWaylandSystemWaking({
             statusLoaded: hubStatus.loaded,
             vmRunning: hubStatus.vmRunning,
             waylandReady: hubStatus.waylandReady,
             bootstrapPhase: hubStatus.bootstrapPhase,
-          })
-        }
-        controlState={controlState}
-        clientId={consoleClientId}
-        bootstrapIssue={bootstrapIssue}
-        retryingBootstrap={retryingBootstrap}
-        onRetryBootstrap={handleStageRetryBootstrap}
-        onChooseSpaceFolder={handleStageChooseSpaceFolder}
-        onOpenExternalUrl={handleStageOpenExternalUrl}
-        apps={apps}
-        agentIdentity={activeAgentIdentity}
-        actionHighlight={embedMode ? actionHighlight : activeDesktopHighlight}
-        activeDesktopId={embedMode ? undefined : activeDesktopId}
-        openTaskDesktopIds={embedMode ? undefined : openTaskDesktopIds}
-        companionOpen={companionDrawerOpen}
-        companionSide={companionSide}
-        topStripVisible={topBannerVisible || workspaceStripVisible}
-        nativeFocused={focusedNativeApp !== null || focusedSystemWindow !== null}
-        allocateWindowZ={allocateWindowZ}
-        getTopWindowZ={getTopWindowZ}
-        onWaylandWindowFocus={handleStageWaylandWindowFocus}
-        onWlandReady={handleStageWlandReady}
-        onHostBrowserOpenReady={handleStageHostBrowserOpenReady}
-        onOpenContextMenu={setContextMenu}
-        onBrowserCanvasSummaryChange={setBrowserCanvasSummary}
-        floatingObstacleRect={orbObstacleRect}
-        highlightedSourceUrl={hoveredStageUrl}
-        spatialTaskWindow={spatialTaskWindowData}
-        onFilesUploaded={handleSpaceFilesUploaded}
-        onWindowsChange={handleStageWindowsChange}
-        spiritOrbVoiceActive={liveVoiceActive}
-      />
+          });
+        const shouldMountWlandStage =
+          !setupModalOpen &&
+          (waylandReady || hubStatus.vmRunning || waylandSystemWaking || Boolean(bootstrapIssue));
+        if (!shouldMountWlandStage) return null;
+        return (
+          <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
+            <WlandStage
+              waylandReady={waylandReady}
+              vmLifecycleState={hubStatus.vmLifecycleState}
+              systemWaking={waylandSystemWaking}
+              controlState={controlState}
+              clientId={consoleClientId}
+              bootstrapIssue={bootstrapIssue}
+              retryingBootstrap={retryingBootstrap}
+              onRetryBootstrap={handleStageRetryBootstrap}
+              onChooseSpaceFolder={handleStageChooseSpaceFolder}
+              onOpenExternalUrl={handleStageOpenExternalUrl}
+              apps={apps}
+              agentIdentity={activeAgentIdentity}
+              actionHighlight={embedMode ? actionHighlight : activeDesktopHighlight}
+              activeDesktopId={embedMode ? undefined : activeDesktopId}
+              openTaskDesktopIds={embedMode ? undefined : openTaskDesktopIds}
+              companionOpen={companionDrawerOpen}
+              companionSide={companionSide}
+              topStripVisible={topBannerVisible || workspaceStripVisible}
+              nativeFocused={focusedNativeApp !== null || focusedSystemWindow !== null}
+              allocateWindowZ={allocateWindowZ}
+              getTopWindowZ={getTopWindowZ}
+              onWaylandWindowFocus={handleStageWaylandWindowFocus}
+              onWlandReady={handleStageWlandReady}
+              onHostBrowserOpenReady={handleStageHostBrowserOpenReady}
+              onOpenContextMenu={setContextMenu}
+              onBrowserCanvasSummaryChange={setBrowserCanvasSummary}
+              floatingObstacleRect={orbObstacleRect}
+              highlightedSourceUrl={hoveredStageUrl}
+              spatialTaskWindow={spatialTaskWindowData}
+              onFilesUploaded={handleSpaceFilesUploaded}
+              onWindowsChange={handleStageWindowsChange}
+              spiritOrbVoiceActive={liveVoiceActive}
+            />
+          </Suspense>
+        );
+      })()}
 
       {/* Desktop toasts are now unified seamlessly beneath the Dynamic Island */}
 

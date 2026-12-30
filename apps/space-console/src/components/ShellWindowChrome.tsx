@@ -1,6 +1,5 @@
 import { isWindowsDesktopShell } from '../lib/host-platform';
 import { t } from '../i18n';
-import { ChromeButton } from '../ui/a11y-primitives';
 
 export interface ShellWindowChromeProps {
   showDragStrip?: boolean;
@@ -82,7 +81,8 @@ export function ShellWindowChrome({
             }}
           />
           {!windowsShell ? (
-            <ChromeButton
+            <button
+              type="button"
               className="hi0-shell-zoom-btn"
               aria-label={t('stage.window.maximizeToggle')}
               onClick={() => {
@@ -90,7 +90,7 @@ export function ShellWindowChrome({
               }}
             >
               {t('stage.window.maximizeToggle')}
-            </ChromeButton>
+            </button>
           ) : null}
         </>
       ) : null}

@@ -2,15 +2,18 @@ import { lazy, StrictMode, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
 import { LazyMotion, MotionConfig } from 'motion/react';
 import './styles/global.css';
-import './console.css';
-import './security/handoff.css';
-import { App } from './App';
 import { AppErrorBoundary } from './components/AppErrorBoundary';
-import { getLocale, I18nProvider } from './i18n';
+import { getLocale, I18nProvider, loadLocale } from './i18n';
 import { ActionFeedbackProvider } from './lib/action-feedback';
 import { initHubAuth } from './lib/hub-auth';
-import { requestAppReload } from './lib/lazy-with-reload';
-import { LiveAnnouncerProvider } from './ui';
+import { lazyWithReload, requestAppReload } from './lib/lazy-with-reload';
+import { LiveAnnouncerProvider } from './ui/live-announcer';
+
+const App = lazyWithReload(() =>
+  import('./App').then((m) => ({
+    default: m.App,
+  })),
+);
 
 const StandaloneArtifactViewer = lazy(() =>
   import('./artifacts/StandaloneArtifactViewer').then((m) => ({
@@ -84,30 +87,36 @@ const loadMotionFeatures = () =>
 const standaloneArtifactId = getStandaloneArtifactIdFromLocation();
 const showCraftLab = !standaloneArtifactId && isCraftLabLocation();
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <AppErrorBoundary>
-      <I18nProvider>
-        <LazyMotion features={loadMotionFeatures}>
-          <MotionConfig reducedMotion="user">
-            <LiveAnnouncerProvider>
-              <ActionFeedbackProvider>
-                {standaloneArtifactId ? (
-                  <Suspense fallback={null}>
-                    <StandaloneArtifactViewer artifactId={standaloneArtifactId} />
-                  </Suspense>
-                ) : showCraftLab ? (
-                  <Suspense fallback={null}>
-                    <Hi0CraftLab />
-                  </Suspense>
-                ) : (
-                  <App />
-                )}
-              </ActionFeedbackProvider>
-            </LiveAnnouncerProvider>
-          </MotionConfig>
-        </LazyMotion>
-      </I18nProvider>
-    </AppErrorBoundary>
-  </StrictMode>,
-);
+void loadLocale(getLocale())
+  .catch(() => undefined)
+  .finally(() => {
+    createRoot(document.getElementById('root')!).render(
+      <StrictMode>
+        <AppErrorBoundary>
+          <I18nProvider>
+            <LazyMotion features={loadMotionFeatures}>
+              <MotionConfig reducedMotion="user">
+                <LiveAnnouncerProvider>
+                  <ActionFeedbackProvider>
+                    {standaloneArtifactId ? (
+                      <Suspense fallback={null}>
+                        <StandaloneArtifactViewer artifactId={standaloneArtifactId} />
+                      </Suspense>
+                    ) : showCraftLab ? (
+                      <Suspense fallback={null}>
+                        <Hi0CraftLab />
+                      </Suspense>
+                    ) : (
+                      <Suspense fallback={null}>
+                        <App />
+                      </Suspense>
+                    )}
+                  </ActionFeedbackProvider>
+                </LiveAnnouncerProvider>
+              </MotionConfig>
+            </LazyMotion>
+          </I18nProvider>
+        </AppErrorBoundary>
+      </StrictMode>,
+    );
+  });

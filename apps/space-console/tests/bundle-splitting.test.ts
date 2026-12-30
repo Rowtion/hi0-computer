@@ -87,8 +87,32 @@ test('main.tsx wraps root App in LazyMotion with async domMax and no src file im
   }
 });
 
-test('App.tsx and WlandStage.tsx lazy-load overlays and browser views without static component imports', () => {
+test('App.tsx and WlandStage.tsx lazy-load overlays, stage, and browser views without static component imports', () => {
+  const mainSrc = readFileSync(resolve(consoleRoot, 'src/main.tsx'), 'utf8');
+  assert.doesNotMatch(
+    mainSrc,
+    /import\s*\{[^}]*\bApp\b[^}]*\}\s*from\s*['"]\.\/App['"]/,
+    'main.tsx must not statically import App',
+  );
+  assert.match(
+    mainSrc,
+    /const\s+App\s*=\s*lazyWithReload\([\s\S]*?import\(['"]\.\/App['"]\)/,
+  );
+  assert.match(
+    mainSrc,
+    /import\s*\{[^}]*\bLiveAnnouncerProvider\b[^}]*\}\s*from\s*['"]\.\/ui\/live-announcer['"]/,
+  );
+
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  assert.doesNotMatch(
+    appSrc,
+    /import\s*\{[^}]*\bWlandStage\b[^}]*\}\s*from\s*['"]\.\/WlandStage['"]/,
+    'App.tsx must not statically import WlandStage',
+  );
+  assert.match(
+    appSrc,
+    /const\s+WlandStage\s*=\s*lazyWithReload\([\s\S]*?import\(['"]\.\/WlandStage['"]\)/,
+  );
   assert.doesNotMatch(
     appSrc,
     /import\s*\{[^}]*\bSpaceQuickLookOverlay\b[^}]*\}\s*from\s*['"]\.\/components\/SpaceQuickLookOverlay['"]/,
@@ -186,8 +210,6 @@ test('Production bundle splits voice runtime, generative UI, and settings i18n i
 
   // 1. Eager JS & CSS budgets
   let totalEagerJsBytes = 0;
-  let orbJsPath: string | null = null;
-  let orbJsBytes = 0;
   const eagerJsContents = new Map<string, string>();
 
   for (const relPath of eager.js) {
@@ -196,25 +218,24 @@ test('Production bundle splits voice runtime, generative UI, and settings i18n i
     const bytes = statSync(absPath).size;
     totalEagerJsBytes += bytes;
     eagerJsContents.set(relPath, readFileSync(absPath, 'utf8'));
-    if (/assets\/managed-agent-orb-[^/]+\.js$/.test(relPath)) {
-      orbJsPath = relPath;
-      orbJsBytes = bytes;
-    }
   }
 
-  assert.ok(orbJsPath, 'Expected managed-agent-orb chunk in eager JS preloads');
+  assert.ok(
+    totalEagerJsBytes < 420 * 1024,
+    `Expected total eager JS (${(totalEagerJsBytes / 1024).toFixed(2)} KB) to be < 420 KB uncompressed`,
+  );
+
+  const orbJsAsset = allAssets.find((f) => /^managed-agent-orb-[^.]+\.js$/.test(f));
+  assert.ok(orbJsAsset, 'Expected managed-agent-orb JS chunk in dist/assets');
+  const orbJsBytes = statSync(resolve(distAssetsDir, orbJsAsset)).size;
   assert.ok(
     orbJsBytes < 420 * 1024,
     `Expected managed-agent-orb JS (${(orbJsBytes / 1024).toFixed(2)} KB) to be < 420 KB uncompressed`,
   );
-  assert.ok(
-    totalEagerJsBytes < 1650 * 1024,
-    `Expected total eager JS (${(totalEagerJsBytes / 1024).toFixed(2)} KB) to be < 1650 KB uncompressed`,
-  );
 
-  const orbCssPath = eager.css.find((p) => /assets\/managed-agent-orb-[^/]+\.css$/.test(p));
-  assert.ok(orbCssPath, 'Expected managed-agent-orb CSS in dist/index.html');
-  const orbCssBytes = statSync(resolve(distDir, orbCssPath)).size;
+  const orbCssAsset = allAssets.find((f) => /^managed-agent-orb-[^.]+\.css$/.test(f));
+  assert.ok(orbCssAsset, 'Expected managed-agent-orb CSS chunk in dist/assets');
+  const orbCssBytes = statSync(resolve(distAssetsDir, orbCssAsset)).size;
   assert.ok(
     orbCssBytes < 150 * 1024,
     `Expected managed-agent-orb CSS (${(orbCssBytes / 1024).toFixed(2)} KB) to drop below 150 KB after extracting voice/IUI CSS`,
@@ -312,6 +333,15 @@ test('Production bundle splits voice runtime, generative UI, and settings i18n i
   // 3. Expected lazy async chunks must be emitted and NOT preloaded in dist/index.html
   const eagerSet = new Set([...eager.js, ...eager.css]);
   const expectedLazyPatterns: Array<{ label: string; re: RegExp; minCount?: number }> = [
+    { label: 'App JS', re: /^App-[^.]+\.js$/ },
+    { label: 'space-stage JS', re: /^space-stage-[^.]+\.js$/ },
+    { label: 'vendor-wland JS', re: /^vendor-wland-[^.]+\.js$/ },
+    { label: 'managed-agent-orb JS', re: /^managed-agent-orb-[^.]+\.js$/ },
+    { label: 'managed-agent-orb CSS', re: /^managed-agent-orb-[^.]+\.css$/ },
+    { label: 'vendor-ui JS', re: /^vendor-ui-[^.]+\.js$/ },
+    { label: 'vendor-ui CSS', re: /^vendor-ui-[^.]+\.css$/ },
+    { label: 'en base locale JS chunk', re: /^locale-en-[^.]+\.js$/ },
+    { label: 'zh-Hans base locale JS chunk', re: /^locale-zh-Hans-[^.]+\.js$/ },
     { label: 'LiveVoiceRuntimeBridge JS', re: /^LiveVoiceRuntimeBridge-[^.]+\.js$/ },
     { label: 'LiveVoiceRuntimeBridge CSS', re: /^LiveVoiceRuntimeBridge-[^.]+\.css$/ },
     { label: 'IntelligentUiRenderer JS', re: /^IntelligentUiRenderer-[^.]+\.js$/ },
@@ -434,18 +464,47 @@ test('production build emits zero Circular chunk warnings and isolates managed-a
     }
   }
 
-  // Only direct orb consumers (the root entry chunk) should statically import managed-agent-orb.
+  // Only direct orb consumers (the lazy App shell chunk) should statically import managed-agent-orb.
   const allOrbImporters = jsAssets.filter((chunkName) =>
     extractStaticChunkImports(readFileSync(join(distAssetsDir, chunkName), 'utf8')).includes(
       orbChunk,
     ),
   );
-  assert.ok(allOrbImporters.length > 0, 'Expected root entry chunk to import managed-agent-orb');
+  assert.ok(allOrbImporters.length > 0, 'Expected lazy App chunk to import managed-agent-orb');
   for (const importer of allOrbImporters) {
     assert.match(
       importer,
-      /^index-/,
-      `Unexpected non-entry chunk ${importer} statically importing managed-agent-orb (${orbChunk})`,
+      /^App-/,
+      `Unexpected non-App chunk ${importer} statically importing managed-agent-orb (${orbChunk})`,
+    );
+  }
+
+  // Zero chunks should statically import space-stage (it must load strictly on demand via dynamic import).
+  const stageChunk = jsAssets.find((name) => name.startsWith('space-stage-'));
+  const wlandChunk = jsAssets.find((name) => name.startsWith('vendor-wland-'));
+  assert.ok(stageChunk, 'Expected dedicated space-stage-*.js chunk');
+  assert.ok(wlandChunk, 'Expected dedicated vendor-wland-*.js chunk');
+  const stageStaticImporters = jsAssets.filter((chunkName) =>
+    extractStaticChunkImports(readFileSync(join(distAssetsDir, chunkName), 'utf8')).includes(
+      stageChunk,
+    ),
+  );
+  assert.deepEqual(
+    stageStaticImporters,
+    [],
+    `No chunk should statically import space-stage (${stageChunk}), found: ${stageStaticImporters.join(', ')}`,
+  );
+  const wlandStaticImporters = jsAssets.filter((chunkName) =>
+    extractStaticChunkImports(readFileSync(join(distAssetsDir, chunkName), 'utf8')).includes(
+      wlandChunk,
+    ),
+  );
+  assert.ok(wlandStaticImporters.includes(stageChunk), 'Expected space-stage to import vendor-wland');
+  for (const importer of wlandStaticImporters) {
+    assert.match(
+      importer,
+      /^(space-stage|keymaps)-/,
+      `Unexpected chunk ${importer} statically importing vendor-wland (${wlandChunk})`,
     );
   }
 });

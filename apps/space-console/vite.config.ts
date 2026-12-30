@@ -48,11 +48,11 @@ function isSharedCoreModule(normalized: string, id: string, meta: { getModuleInf
     (/\/(?:packages\/protocol|node_modules\/@hi0\/protocol)\//.test(normalized) &&
       !/\/intelligent-ui\.(?:js|ts)$/.test(normalized)) ||
     (/\/src\/i18n\//.test(normalized) &&
-      !/\/src\/i18n\/locales\/[^/]+\/(?:settings|artifacts)\.json$/.test(normalized))
+      !/\/src\/i18n\/locales\//.test(normalized))
   ) {
     return isStaticallyReachableFromEntry(id, meta.getModuleInfo, staticReachabilityCache);
   }
-  return (
+  if (
     /\/src\/managed-agent\/(types|orb-style|live-subtitle-style|hi0-ui-compiler-registry|spatial-deliverable-store|workspace-attachments|live-voice-preferences|live-voice-bridge-registry|spirit-orb-geometry)\.ts$/.test(
       normalized,
     ) ||
@@ -63,6 +63,31 @@ function isSharedCoreModule(normalized: string, id: string, meta: { getModuleInf
     /\/src\/(wallpapers|app-catalog|window-layout|ui\/live-announcer|onboarding\/voice-bootstrap-state|onboarding\/ai-agents|artifacts\/artifact-url-helpers|agent-island\/needs-you-count|settings\/diagnostics-links)\.(ts|tsx)$/.test(
       normalized,
     )
+  ) {
+    return isStaticallyReachableFromEntry(id, meta.getModuleInfo, staticReachabilityCache);
+  }
+  return false;
+}
+
+function isLazyAppCoreModule(normalized: string): boolean {
+  return (
+    (/\/(?:packages\/protocol|node_modules\/@hi0\/protocol)\//.test(normalized) &&
+      !/\/intelligent-ui\.(?:js|ts)$/.test(normalized)) ||
+    /\/src\/managed-agent\/(types|orb-style|live-subtitle-style|hi0-ui-compiler-registry|spatial-deliverable-store|workspace-attachments|live-voice-preferences|live-voice-bridge-registry|spirit-orb-geometry|human-input-coordinator|intelligent-ui-actions|useDesktopCustomization)\.(ts|tsx)$/.test(
+      normalized,
+    ) ||
+    /\/src\/lib\/(escape-stack|keyboard-shortcut-guard|agent-cursor-style|hub-auth|hub-mutation|host-platform|lazy-with-reload|action-feedback|clipboard|activity-summary|human-copy-utils|human-copy|space-upload|webgl-utils|error-format|hub-response|use-in-app-updater|use-document-theme|pointer-session|reconnecting-ws|use-wsl-installer|window-actions|file-types|outputs-model)\.(ts|tsx)$/.test(
+      normalized,
+    ) ||
+    /\/src\/stores\/(approvals-store|hub-status-store|mcp-clients-store|activity-store)\.ts$/.test(
+      normalized,
+    ) ||
+    /\/src\/components\/(host-browser-helpers|hi0-browser-helpers|spatial-browser-canvas)\.(ts|tsx)$/.test(
+      normalized,
+    ) ||
+    /\/src\/(wallpapers|app-catalog|window-layout|outputs-seen|ui\/live-announcer|onboarding\/voice-bootstrap-state|onboarding\/ai-agents|artifacts\/artifact-url-helpers|agent-island\/needs-you-count|settings\/diagnostics-links|settings\/space-types|native-apps\/activity-helpers)\.(ts|tsx)$/.test(
+      normalized,
+    )
   );
 }
 
@@ -71,7 +96,16 @@ function resolveManualChunk(id: string, meta: { getModuleInfo: GetModuleInfo }):
   if (isSharedCoreModule(normalized, id, meta)) {
     return 'shared-core';
   }
+  if (isLazyAppCoreModule(normalized)) {
+    return 'app-core';
+  }
   if (!normalized.includes('/node_modules/')) {
+    const baseLocaleMatch = normalized.match(
+      /\/src\/i18n\/locales\/(en|zh-Hans)\/(?:index\.ts|(?:core|desktop|apps)\.json)$/,
+    );
+    if (baseLocaleMatch) {
+      return `locale-${baseLocaleMatch[1]}`;
+    }
     if (normalized.includes('/src/WlandStage.tsx')) {
       return 'space-stage';
     }
@@ -84,7 +118,8 @@ function resolveManualChunk(id: string, meta: { getModuleInfo: GetModuleInfo }):
     }
     if (
       /\/src\/(ui|components\/arc)\//.test(normalized) ||
-      /\/src\/components\/(SystemWindow\.tsx|system-window\.css|TechnicalDetailsDisclosure\.tsx|technical-details\.css)$/.test(
+      /\/src\/AppIcon\.tsx$/.test(normalized) ||
+      /\/src\/components\/(MacScrollArea\.tsx|SystemWindow\.tsx|system-window\.css|TechnicalDetailsDisclosure\.tsx|technical-details\.css|ModalSuspenseFallback\.tsx|modal-suspense-fallback\.css|SurfaceErrorBoundary\.tsx|ChromaticRingCursor\.tsx|chromatic-ring-lab\.css|ChromaticRingGlyph\.tsx|chromatic-ring-glyph\.css)$/.test(
         normalized,
       ) ||
       /\/src\/agent-island\/(MotionPrimitives\.tsx|motion-primitives\.css|NeedsYouTray\.tsx|DesktopToastLayer\.tsx|dynamic-island-morph\.css)$/.test(
@@ -107,10 +142,26 @@ function resolveManualChunk(id: string, meta: { getModuleInfo: GetModuleInfo }):
   if (/\/node_modules\/(react|react-dom|scheduler)\//.test(normalized)) {
     return 'vendor-react';
   }
+  if (
+    /\/node_modules\/wland\//.test(normalized) &&
+    !/\/node_modules\/wland\/.*keymaps/.test(normalized)
+  ) {
+    return 'vendor-wland';
+  }
+  if (
+    /\/node_modules\/(overlayscrollbars|overlayscrollbars-react|radix-ui|@radix-ui|@floating-ui)\//.test(
+      normalized,
+    )
+  ) {
+    return 'vendor-ui';
+  }
+  if (/\/node_modules\/(lucide-react|simple-icons)\//.test(normalized)) {
+    return 'vendor-icons';
+  }
 
   // Only group statically reachable vendor modules into eager vendor chunks so
-  // lazy dynamic imports (such as motion's domMax features or wland's keymaps)
-  // remain in their own on-demand async chunks.
+  // lazy dynamic imports (such as motion's domMax features) remain in their own
+  // on-demand async chunks.
   const isEager = isStaticallyReachableFromEntry(id, meta.getModuleInfo, staticReachabilityCache);
   if (!isEager) return undefined;
 
@@ -131,19 +182,6 @@ function resolveManualChunk(id: string, meta: { getModuleInfo: GetModuleInfo }):
       return 'motion-features';
     }
     return 'vendor-motion';
-  }
-  if (/\/node_modules\/wland\//.test(normalized)) {
-    return 'vendor-wland';
-  }
-  if (/\/node_modules\/(lucide-react|simple-icons)\//.test(normalized)) {
-    return 'vendor-icons';
-  }
-  if (
-    /\/node_modules\/(overlayscrollbars|overlayscrollbars-react|radix-ui|@radix-ui|@floating-ui)\//.test(
-      normalized,
-    )
-  ) {
-    return 'vendor-ui';
   }
   return undefined;
 }

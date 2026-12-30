@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useSyncExternalStore, type ReactNode } from 'react';
-import zhHans from './locales/zh-Hans';
-import en from './locales/en';
+import type zhHans from './locales/zh-Hans';
 import type zhHansArtifacts from './locales/zh-Hans/artifacts.json';
 import type zhHansSettings from './locales/zh-Hans/settings.json';
 import {
@@ -30,13 +29,81 @@ export type I18nNamespace = 'settings' | 'artifacts';
 
 const STORAGE_KEY = 'hi0.locale';
 
-// Bundle core, desktop, and apps locales statically into the local desktop app so main-desktop
-// language switching is instant (0ms) and works 100% offline. Heavy settings dictionaries load
-// lazily on demand via loadI18nNamespace('settings') when SettingsModal opens.
+// Base locale catalogs (core, desktop, apps) load dynamically on demand so cold start only
+// downloads the active locale, while heavy settings/artifacts namespaces remain lazy via
+// loadI18nNamespace().
 const DICTIONARIES: Record<LocaleId, Record<string, string>> = {
-  'zh-Hans': { ...zhHans },
-  en: { ...en },
+  'zh-Hans': {},
+  en: {},
 };
+
+const loadedLocales = new Set<LocaleId>();
+const inflightLocaleLoads = new Map<LocaleId, Promise<void>>();
+
+const LOCALE_LOADERS: Record<LocaleId, () => Promise<{ default: Record<string, string> }>> = {
+  'zh-Hans': () => import('./locales/zh-Hans'),
+  en: () => import('./locales/en'),
+};
+
+const BASE_LOCALE_FILES = ['core.json', 'desktop.json', 'apps.json'] as const;
+
+function hydrateLocaleSyncInNode(locale: LocaleId): void {
+  if (loadedLocales.has(locale)) return;
+  const getBuiltinModule = (
+    globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }
+  ).process?.getBuiltinModule;
+  if (typeof getBuiltinModule !== 'function') return;
+  try {
+    const fs = getBuiltinModule('node:fs') as {
+      readFileSync: (path: string, enc: 'utf8') => string;
+    };
+    const path = getBuiltinModule('node:path') as {
+      dirname: (p: string) => string;
+      join: (...parts: string[]) => string;
+    };
+    const url = getBuiltinModule('node:url') as {
+      fileURLToPath: (u: string) => string;
+    };
+    const localeDir = path.join(path.dirname(url.fileURLToPath(import.meta.url)), 'locales', locale);
+    for (const file of BASE_LOCALE_FILES) {
+      const parsed = JSON.parse(fs.readFileSync(path.join(localeDir, file), 'utf8')) as Record<
+        string,
+        string
+      >;
+      Object.assign(DICTIONARIES[locale], parsed);
+    }
+    loadedLocales.add(locale);
+  } catch {
+    // Non-fatal outside Node source tree
+  }
+}
+
+export async function loadLocale(locale?: LocaleId): Promise<void> {
+  const target = locale ?? currentSnapshot.locale;
+  if (loadedLocales.has(target)) return;
+
+  const existing = inflightLocaleLoads.get(target);
+  if (existing) return existing;
+
+  const loader = LOCALE_LOADERS[target];
+  if (!loader) return;
+
+  const promise = loader()
+    .then((mod) => {
+      const dict = mod.default;
+      if (dict && typeof dict === 'object') {
+        Object.assign(DICTIONARIES[target], dict);
+      }
+      loadedLocales.add(target);
+      updateSnapshot({});
+    })
+    .finally(() => {
+      inflightLocaleLoads.delete(target);
+    });
+
+  inflightLocaleLoads.set(target, promise);
+  return promise;
+}
 
 const loadedNamespaces: Record<LocaleId, Set<I18nNamespace>> = {
   'zh-Hans': new Set(),
@@ -164,8 +231,27 @@ export function applyHostSuggestedLocale(rawLocale: string | null | undefined): 
   });
   if (!target) return null;
   if (target !== currentSnapshot.locale) {
-    updateSnapshot({ locale: target, loading: false });
+    const needsLoad = !loadedLocales.has(target);
+    updateSnapshot({ locale: target, loading: needsLoad });
     syncEnvironmentLocale(target, false);
+    const pendingLoads: Promise<void>[] = [];
+    if (needsLoad) {
+      pendingLoads.push(loadLocale(target));
+    }
+    for (const ns of requestedNamespaces) {
+      if (!loadedNamespaces[target].has(ns)) {
+        pendingLoads.push(loadI18nNamespace(ns, target));
+      }
+    }
+    if (pendingLoads.length > 0) {
+      void Promise.all(pendingLoads)
+        .catch(() => undefined)
+        .finally(() => {
+          if (currentSnapshot.locale === target && currentSnapshot.loading) {
+            updateSnapshot({ loading: false });
+          }
+        });
+    }
   }
   return target;
 }
@@ -226,16 +312,22 @@ export async function setLocale(
   const normalized = normalizeLocale(next) ?? DEFAULT_LOCALE;
   const writeStorage = options?.syncStorage ?? true;
 
+  const pendingLoads: Promise<void>[] = [];
+  if (!loadedLocales.has(normalized)) {
+    hydrateLocaleSyncInNode(normalized);
+  }
+  if (!loadedLocales.has(normalized)) {
+    pendingLoads.push(loadLocale(normalized));
+  }
   if (requestedNamespaces.size > 0) {
-    const pendingLoads: Promise<void>[] = [];
     for (const ns of requestedNamespaces) {
       if (!loadedNamespaces[normalized].has(ns)) {
         pendingLoads.push(loadI18nNamespace(ns, normalized));
       }
     }
-    if (pendingLoads.length > 0) {
-      await Promise.all(pendingLoads);
-    }
+  }
+  if (pendingLoads.length > 0) {
+    await Promise.all(pendingLoads);
   }
 
   updateSnapshot({ locale: normalized, loading: false });
@@ -310,6 +402,9 @@ function interpolate(template: string, vars?: MessageVars, locale: LocaleId = DE
 }
 
 function lookupRaw(key: string, locale: LocaleId): string | undefined {
+  if (!loadedLocales.has(locale)) {
+    hydrateLocaleSyncInNode(locale);
+  }
   const primary = DICTIONARIES[locale];
   if (primary && Object.prototype.hasOwnProperty.call(primary, key)) {
     return primary[key];
@@ -530,6 +625,9 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const initial = getLocale();
     syncEnvironmentLocale(initial, false);
+    if (!loadedLocales.has(initial)) {
+      void loadLocale(initial);
+    }
 
     let cancelled = false;
     void hubFetch('/api/system/preferences', { cache: 'no-store' })
@@ -554,8 +652,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
       if (ev.key !== STORAGE_KEY) return;
       const synced = normalizeLocale(ev.newValue);
       if (synced && synced !== getLocale()) {
-        updateSnapshot({ locale: synced, loading: false });
-        syncEnvironmentLocale(synced, false);
+        void setLocale(synced, { persist: false, syncStorage: false });
       }
     };
     window.addEventListener('storage', onStorage);
