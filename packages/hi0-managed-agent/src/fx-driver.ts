@@ -34,7 +34,10 @@ import { buildLibfxAgentOptionsAndSignature } from './libfx-provider-builder.js'
 import type { ManagedOAuthRefreshCoordinator } from './oauth.js';
 import { estimateUsageCostUsd } from './pricing.js';
 import type { ResilientFetchOptions } from './resilient-fetch.js';
-import { composeManagedAgentInstructions, getActiveManagedPromptOverlay } from './prompts.js';
+import {
+  composeManagedAgentInstructions,
+  resolveActiveManagedPromptOverlay,
+} from './prompts.js';
 import {
   normalizePromptImageBlocks,
   type NormalizedPromptImageBlock,
@@ -357,45 +360,56 @@ function isConfirmedLibfxRefusalText(buffer: string): boolean {
 function formatProviderRefusalError(
   captured?: CapturedGoogleProviderError,
   fallbackText?: string,
+  options?: { hasToolActivity?: boolean },
 ): { code: string; message: string } {
-  if (captured?.kind === 'content_blocked') {
+  const withToolActivityNote = (formatted: { code: string; message: string }) => {
+    if (!options?.hasToolActivity) {
+      return formatted;
+    }
     return {
+      code: formatted.code,
+      message: `${formatted.message} Prior tool steps already executed during this turn and were not replayed; please continue in a follow-up turn.`,
+    };
+  };
+
+  if (captured?.kind === 'content_blocked') {
+    return withToolActivityNote({
       code: 'CONTENT_BLOCKED',
       message: 'Gemini safety filter blocked this request. Please try rephrasing your prompt.',
-    };
+    });
   }
   if (captured?.kind === 'context_overflow') {
-    return {
+    return withToolActivityNote({
       code: 'CONTEXT_OVERFLOW',
       message: 'The conversation context exceeded the model limit for this request.',
-    };
+    });
   }
   if (captured?.kind === 'rate_limit') {
-    return {
+    return withToolActivityNote({
       code: 'RATE_LIMITED',
       message: captured.message || 'Model provider rate limit reached. Please retry shortly.',
-    };
+    });
   }
   if (captured?.kind === 'auth_error') {
-    return {
+    return withToolActivityNote({
       code: 'AUTH_ERROR',
       message: captured.message || 'Model provider rejected the configured API credentials.',
-    };
+    });
   }
   if (captured?.message) {
-    return {
+    return withToolActivityNote({
       code: captured.code?.toUpperCase() || 'PROVIDER_REFUSED',
       message: captured.message,
-    };
+    });
   }
   const cleanedFallback =
     fallbackText && !LIBFX_REFUSAL_NOTICE_RE.test(fallbackText)
       ? fallbackText.trim().slice(0, 300)
       : '';
-  return {
+  return withToolActivityNote({
     code: 'PROVIDER_REFUSED',
     message: cleanedFallback || 'The model provider refused this request. Please try again.',
-  };
+  });
 }
 
 function truncatePreview(raw: unknown): string | undefined {
@@ -1905,14 +1919,37 @@ export class ManagedFxDriver {
       resolve: (v: { messageId: string }) => void;
       reject: (e: unknown) => void;
     }> = [];
+    let lateSteerClosed = false;
+    let lateSteerClosedError: unknown = undefined;
+    const rejectBufferedSteers = (err: unknown): void => {
+      if (!lateSteerClosed) {
+        lateSteerClosed = true;
+        lateSteerClosedError = err;
+      }
+      if (lateSteerBuffer.length === 0) {
+        return;
+      }
+      const pending = lateSteerBuffer;
+      lateSteerBuffer = [];
+      for (const pendingSteer of pending) {
+        pendingSteer.reject(lateSteerClosedError);
+      }
+    };
     const placeholderSession = {
       steer: (input: FxSessionPromptInput, opts?: { messageId?: string }) =>
         new Promise<{ messageId: string }>((resolve, reject) => {
+          if (lateSteerClosed) {
+            reject(lateSteerClosedError);
+            return;
+          }
           const textVal = typeof input === 'string' ? input : '';
           lateSteerBuffer.push({ text: textVal, messageId: opts?.messageId, resolve, reject });
         }),
       cancel: async () => {
         abortController.abort();
+        rejectBufferedSteers(
+          new Error('Active turn was cancelled before steering could be delivered.'),
+        );
       },
     } as unknown as FxSession;
 
@@ -1948,16 +1985,24 @@ export class ManagedFxDriver {
         lateSteerBuffer = [];
         return buffered;
       });
+      if (lateSteerBuffer.length > 0) {
+        const reason =
+          outcome.error ||
+          (outcome.stopReason === 'cancelled'
+            ? 'Active turn was cancelled before steering could be delivered.'
+            : `Active turn ended (${outcome.stopReason}) before steering could be delivered.`);
+        rejectBufferedSteers(new Error(reason));
+      }
       resolveRun(outcome);
       return outcome;
     } catch (err) {
-      for (const pendingSteer of lateSteerBuffer) {
-        pendingSteer.reject(err);
-      }
-      lateSteerBuffer = [];
+      rejectBufferedSteers(err);
       rejectRun(err);
       throw err;
     } finally {
+      rejectBufferedSteers(
+        new Error('Active turn exited before steering could be delivered.'),
+      );
       this.activeTurnIds.delete(params.sessionId);
       if (this.activeRuns.get(params.sessionId) === runRecord) {
         this.activeRuns.delete(params.sessionId);
@@ -2018,6 +2063,8 @@ export class ManagedFxDriver {
     let useGoogleRouter: boolean;
     let activeModel: string;
     let routingDecision: GeminiRoutingDecision | null = null;
+    let scopedOverlay: string | undefined;
+    let dynamicTurnOverlay: string | undefined;
 
     let acquiredAgent: FxAgent | null = null;
     let turnExited = false;
@@ -2035,6 +2082,18 @@ export class ManagedFxDriver {
       const toolsPromise = this.resolveTools();
       // Prevent unhandled rejection if `resolveProviderConfig` rejects before `toolsPromise` is awaited.
       void toolsPromise.catch(() => {});
+
+      // Overlap host-scoped overlay (cross-channel continuity / active browser inspect) and
+      // driver turn-context overlay with provider config, agent/session, instructions, and routing setup.
+      const scopedOverlayPromise: Promise<string | undefined> =
+        resolveActiveManagedPromptOverlay().catch(() => undefined);
+      const turnContextOverlayPromise: Promise<string | undefined> = this.options
+        .getTurnContextOverlay
+        ? Promise.resolve()
+            .then(() => this.options.getTurnContextOverlay!(sessionId))
+            .then((val) => val?.trim() || undefined)
+            .catch(() => undefined)
+        : Promise.resolve(undefined);
 
       config = await this.options.resolveProviderConfig(sessionId);
 
@@ -2082,14 +2141,27 @@ export class ManagedFxDriver {
           })
         : Promise.resolve(null);
 
-      const [{ resolvedAgent, resolvedSessionId }, resolvedInstructions, resolvedRouting] =
-        await Promise.all([agentAndSessionPromise, instructionsPromise, routingPromise]);
+      const [
+        { resolvedAgent, resolvedSessionId },
+        resolvedInstructions,
+        resolvedRouting,
+        resolvedScopedOverlay,
+        resolvedTurnContextOverlay,
+      ] = await Promise.all([
+        agentAndSessionPromise,
+        instructionsPromise,
+        routingPromise,
+        scopedOverlayPromise,
+        turnContextOverlayPromise,
+      ]);
 
       fxAgent = resolvedAgent;
       fxSessionId = resolvedSessionId;
       runRecord.fxSessionId = fxSessionId;
       instructions = resolvedInstructions;
       routingDecision = resolvedRouting;
+      scopedOverlay = resolvedScopedOverlay;
+      dynamicTurnOverlay = resolvedTurnContextOverlay;
       if (routingDecision) {
         activeModel = routingDecision.targetModel;
       }
@@ -2182,19 +2254,11 @@ export class ManagedFxDriver {
     });
 
     const overlayParts: string[] = [];
-    const scopedOverlay = getActiveManagedPromptOverlay();
     if (scopedOverlay) {
       overlayParts.push(scopedOverlay);
     }
-    if (this.options.getTurnContextOverlay) {
-      try {
-        const dynamicOverlay = await this.options.getTurnContextOverlay(sessionId);
-        if (dynamicOverlay?.trim()) {
-          overlayParts.push(dynamicOverlay.trim());
-        }
-      } catch {
-        // Best-effort turn context overlay; never block turn execution
-      }
+    if (dynamicTurnOverlay) {
+      overlayParts.push(dynamicTurnOverlay);
     }
     const effectivePromptText =
       overlayParts.length > 0
@@ -2581,8 +2645,18 @@ export class ManagedFxDriver {
             capturedGoogleError?.kind === 'context_overflow'
               ? 'context_overflow'
               : 'content_blocked';
+          const hasToolActivity =
+            runRecord.liveState.activeTools.size > 0 ||
+            runRecord.liveState.completedTools.length > 0;
+          const canRotateCleanEpoch =
+            !emittedVisibleText && !emittedStreamActivity && !hasToolActivity;
 
-          if (!didEpochRecovery && attempt < 2 && this.options.maybePrepareCleanEpoch) {
+          if (
+            canRotateCleanEpoch &&
+            !didEpochRecovery &&
+            attempt < 2 &&
+            this.options.maybePrepareCleanEpoch
+          ) {
             didEpochRecovery = true;
             try {
               const recoveryPrep = await this.options.maybePrepareCleanEpoch(
@@ -2615,6 +2689,7 @@ export class ManagedFxDriver {
           const formattedRefusal = formatProviderRefusalError(
             capturedGoogleError,
             result.error?.message || pendingRefusalProbe,
+            { hasToolActivity },
           );
           const normalizedRefusalUsage = normalizeFxUsageToManagedUsage(result.usage);
           await this.emit(sessionId, {
@@ -2646,6 +2721,8 @@ export class ManagedFxDriver {
         if (
           result.stopReason === 'error' &&
           !emittedStreamActivity &&
+          runRecord.liveState.activeTools.size === 0 &&
+          runRecord.liveState.completedTools.length === 0 &&
           isUnsupportedModelCapabilityCode(result.error?.code)
         ) {
           const downgraded = this.effortPolicy.recordUnsupportedCapability(
@@ -2779,7 +2856,12 @@ export class ManagedFxDriver {
           err && typeof err === 'object' && 'code' in err
             ? (err as { code?: unknown }).code
             : undefined;
-        if (!emittedStreamActivity && isUnsupportedModelCapabilityCode(errCode)) {
+        if (
+          !emittedStreamActivity &&
+          runRecord.liveState.activeTools.size === 0 &&
+          runRecord.liveState.completedTools.length === 0 &&
+          isUnsupportedModelCapabilityCode(errCode)
+        ) {
           const downgraded = this.effortPolicy.recordUnsupportedCapability(
             config.providerId,
             activeModel,
@@ -2911,6 +2993,22 @@ export class ManagedFxDriver {
     active.abortController.abort();
     await active.fxSession.cancel().catch(() => {});
     return true;
+  }
+
+  hasActiveRuns(): boolean {
+    return this.activeRuns.size > 0;
+  }
+
+  resetForRestore(): void {
+    this.fxSessionIds.clear();
+    this.followupQueues.clear();
+    this.activeTurnIds.clear();
+    this.latestGoogleErrorByTurn.clear();
+    this.activeGoogleWireModels.clear();
+    for (const [questionId, pending] of this.pendingQuestions.entries()) {
+      this.pendingQuestions.delete(questionId);
+      pending.resolve({ action: 'declined', answers: {} });
+    }
   }
 
   async close(): Promise<void> {

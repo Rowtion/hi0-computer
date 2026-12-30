@@ -348,6 +348,7 @@ export interface GeminiLiveDuplexTransportOptions {
   keepaliveCheckIntervalMs?: number;
   handshakeTimeoutMs?: number;
   connectMetadataTimeoutMs?: number;
+  pendingMidSessionReplyTimeoutMs?: number;
   maxReconnectAttempts?: number;
   maxReconnectElapsedMs?: number;
   reconnectBaseDelayMs?: number;
@@ -364,6 +365,7 @@ export interface GeminiLiveDuplexTransportOptions {
     interactionId: string;
     model: string;
     voice: string;
+    handshakeEpoch: number;
     announcePrompt?: string;
   }) => void;
 }

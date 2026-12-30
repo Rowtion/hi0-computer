@@ -1531,8 +1531,9 @@ class _ZygoteProc:
             self.returncode = exit_code
         self._done.set()
 
-    def wait(self):
-        self._done.wait()
+    def wait(self, timeout=None):
+        if not self._done.wait(timeout=timeout):
+            raise subprocess.TimeoutExpired(cmd="zygote-child", timeout=timeout)
         return self.returncode if self.returncode is not None else -1
 
 
@@ -1659,20 +1660,24 @@ class _ZygoteManager:
             )
             conn, _ = srv.accept()
             conn.settimeout(None)
+            should_cleanup = False
             with self._state_lock:
                 if global_shutdown.is_set():
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-                    _kill_proc(proc)
-                    return
-                self._proc = proc
-                self._conn = conn
+                    should_cleanup = True
+                else:
+                    self._proc = proc
+                    self._conn = conn
+            if should_cleanup:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                _cleanup_proc(proc)
+                return
             threading.Thread(target=self._reader_loop, args=(conn,), daemon=True).start()
         except Exception:
             if proc is not None:
-                _kill_proc(proc)
+                _cleanup_proc(proc)
         finally:
             if srv is not None:
                 try:
@@ -1710,7 +1715,7 @@ class _ZygoteManager:
             except Exception:
                 pass
         if proc is not None:
-            _kill_proc(proc)
+            _cleanup_proc(proc)
         if not global_shutdown.is_set():
             self._schedule_respawn()
 
@@ -1807,7 +1812,7 @@ class _ZygoteManager:
             except Exception:
                 pass
         if proc is not None:
-            _kill_proc(proc)
+            _cleanup_proc(proc)
 
 
 _NODE_STANDBY_READY_SENTINEL = "__HI0_STANDBY_READY__"
@@ -1918,25 +1923,7 @@ class _NodeStandbyManager:
                 self._cond.wait(timeout=remaining)
 
     def _cleanup_proc(self, proc, close_output=True):
-        if proc is None:
-            return
-        try:
-            if proc.stdin:
-                proc.stdin.close()
-        except Exception:
-            pass
-        _kill_proc(proc)
-        if close_output:
-            try:
-                proc.wait(timeout=0.5)
-            except Exception:
-                pass
-            for stream in (proc.stdout, proc.stderr):
-                try:
-                    if stream is not None:
-                        stream.close()
-                except Exception:
-                    pass
+        _cleanup_proc(proc, close_output=close_output, wait_timeout=0.5 if close_output else None)
 
     def _ensure_decay_timer_locked(self, delay_sec=None):
         if self._closed or global_shutdown.is_set() or self._target_size <= self._base_size:
@@ -2364,6 +2351,31 @@ def _kill_proc(proc):
             pass
 
 
+def _cleanup_proc(proc, close_output=True, wait_timeout=0.5):
+    if proc is None:
+        return
+    stdin = getattr(proc, "stdin", None)
+    if stdin is not None:
+        try:
+            stdin.close()
+        except Exception:
+            pass
+    _kill_proc(proc)
+    if wait_timeout is not None:
+        try:
+            proc.wait(timeout=wait_timeout)
+        except Exception:
+            pass
+    if close_output:
+        for stream_name in ("stdout", "stderr"):
+            stream = getattr(proc, stream_name, None)
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+
 def _build_base_env(tpl_dir):
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
@@ -2446,40 +2458,37 @@ def _verify_peer_uid(conn):
     return True
 
 
-def _send_all_nonblocking(conn, data, timeout=5.0):
-    view = memoryview(data)
-    total = len(view)
-    sent = 0
-    deadline = time.monotonic() + timeout
-    while sent < total:
-        try:
-            n = conn.send(view[sent:])
-            if n <= 0:
-                raise ConnectionError("RPC socket closed during write")
-            sent += n
-        except BlockingIOError:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("Timed out writing RPC reply")
-            _, writable, _ = select.select([], [conn], [], remaining)
-            if not writable:
-                raise TimeoutError("Timed out writing RPC reply")
-
-
 class _RpcConnState:
-    __slots__ = ("conn", "buf", "write_lock", "run_id", "closed", "accepted_at")
+    __slots__ = (
+        "conn",
+        "buf",
+        "run_id",
+        "closed",
+        "accepted_at",
+        "out_queue",
+        "out_offset",
+        "out_bytes",
+        "write_stalled_since",
+        "events",
+    )
 
     def __init__(self, conn):
         self.conn = conn
         self.buf = bytearray()
-        self.write_lock = threading.Lock()
         self.run_id = None
         self.closed = False
         self.accepted_at = time.monotonic()
+        self.out_queue = deque()
+        self.out_offset = 0
+        self.out_bytes = 0
+        self.write_stalled_since = None
+        self.events = selectors.EVENT_READ
 
 
 _MAX_RPC_CONNS = 128
 _UNAUTH_CONN_TTL_SEC = 5.0
+_RPC_WRITE_STALL_TIMEOUT_SEC = 5.0
+_MAX_RPC_OUTBUF_BYTES = 8 * 1024 * 1024
 
 
 class _SharedRpcServer:
@@ -2487,6 +2496,7 @@ class _SharedRpcServer:
         self._lock = threading.Lock()
         self._closed = False
         self._pending_close = deque()
+        self._pending_writes = deque()
         self._sel = selectors.DefaultSelector()
         self._sock_path = os.path.join(tpl_dir, "rpc.sock")
         if os.name != "nt" and hasattr(socket, "AF_UNIX"):
@@ -2541,26 +2551,94 @@ class _SharedRpcServer:
                 break
 
     def _close_conn_on_loop(self, cstate):
-        with cstate.write_lock:
-            if cstate.closed:
-                return
-            cstate.closed = True
-            conn = cstate.conn
-            run_id = cstate.run_id
-            try:
-                self._sel.unregister(conn)
-            except Exception:
-                pass
-            try:
-                conn.close()
-            except Exception:
-                pass
+        if cstate.closed:
+            return
+        cstate.closed = True
+        cstate.out_queue.clear()
+        cstate.out_offset = 0
+        cstate.out_bytes = 0
+        cstate.write_stalled_since = None
+        cstate.events = 0
+        conn = cstate.conn
+        run_id = cstate.run_id
+        try:
+            self._sel.unregister(conn)
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception:
+            pass
         if run_id:
             with runs_lock:
                 st = runs.get(run_id)
             if st is not None:
                 with st["pending_lock"]:
                     st["conns"].discard(cstate)
+
+    def _set_conn_events_on_loop(self, cstate, events):
+        if cstate.closed or cstate.events == events:
+            return
+        try:
+            self._sel.modify(cstate.conn, events, data=cstate)
+            cstate.events = events
+        except Exception:
+            self._close_conn_on_loop(cstate)
+
+    def enqueue_reply(self, cstate, data):
+        if not data:
+            return
+        with self._lock:
+            if self._closed:
+                return
+            self._pending_writes.append((cstate, data))
+        self._wake()
+
+    def _enqueue_write_on_loop(self, cstate, data):
+        if cstate.closed or not data:
+            return
+        if cstate.out_bytes + len(data) > _MAX_RPC_OUTBUF_BYTES:
+            self._close_conn_on_loop(cstate)
+            return
+        was_empty = not cstate.out_queue
+        cstate.out_queue.append(data)
+        cstate.out_bytes += len(data)
+        if was_empty:
+            self._handle_write(cstate)
+
+    def _handle_write(self, cstate):
+        if cstate.closed:
+            return
+        conn = cstate.conn
+        made_progress = False
+        while cstate.out_queue:
+            head = cstate.out_queue[0]
+            view = memoryview(head)[cstate.out_offset:]
+            try:
+                n = conn.send(view)
+            except BlockingIOError:
+                break
+            except OSError:
+                self._close_conn_on_loop(cstate)
+                return
+            if n <= 0:
+                self._close_conn_on_loop(cstate)
+                return
+            made_progress = True
+            cstate.out_offset += n
+            cstate.out_bytes -= n
+            if cstate.out_offset >= len(head):
+                cstate.out_queue.popleft()
+                cstate.out_offset = 0
+        if not cstate.out_queue:
+            cstate.out_bytes = 0
+            cstate.out_offset = 0
+            cstate.write_stalled_since = None
+            self._set_conn_events_on_loop(cstate, selectors.EVENT_READ)
+        else:
+            if made_progress or cstate.write_stalled_since is None:
+                cstate.write_stalled_since = time.monotonic()
+            self._set_conn_events_on_loop(cstate, selectors.EVENT_READ | selectors.EVENT_WRITE)
 
     def disconnect_conns(self, cstates):
         if not cstates:
@@ -2685,26 +2763,42 @@ class _SharedRpcServer:
                     events = self._sel.select(timeout=0.5)
                 except OSError:
                     break
-                for key, _mask in events:
+                for key, mask in events:
                     tag = key.data
                     if tag == "wake":
                         self._drain_wake()
                     elif tag == "accept":
                         self._accept_pending()
                     else:
-                        self._handle_read(tag)
+                        if mask & selectors.EVENT_READ:
+                            self._handle_read(tag)
+                        if not tag.closed and (mask & selectors.EVENT_WRITE):
+                            self._handle_write(tag)
                 while True:
                     with self._lock:
                         if not self._pending_close:
                             break
                         cstate = self._pending_close.popleft()
                     self._close_conn_on_loop(cstate)
+                while True:
+                    with self._lock:
+                        if not self._pending_writes:
+                            break
+                        cstate, data = self._pending_writes.popleft()
+                    self._enqueue_write_on_loop(cstate, data)
                 now = time.monotonic()
                 for key in list(self._sel.get_map().values()):
                     st_conn = key.data
-                    if isinstance(st_conn, _RpcConnState) and st_conn.run_id is None and (now - st_conn.accepted_at) > _UNAUTH_CONN_TTL_SEC:
+                    if not isinstance(st_conn, _RpcConnState):
+                        continue
+                    if st_conn.run_id is None and (now - st_conn.accepted_at) > _UNAUTH_CONN_TTL_SEC:
+                        self._close_conn_on_loop(st_conn)
+                    elif st_conn.write_stalled_since is not None and (now - st_conn.write_stalled_since) > _RPC_WRITE_STALL_TIMEOUT_SEC:
                         self._close_conn_on_loop(st_conn)
         finally:
+            with self._lock:
+                self._pending_writes.clear()
+                self._pending_close.clear()
             try:
                 for key in list(self._sel.get_map().values()):
                     if isinstance(key.data, _RpcConnState):
@@ -2788,8 +2882,14 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, runs_dir, rpc_server, base_env, e
 
     exit_code = -1
     took_node_standby = False
+    t_out = None
+    t_err = None
+    has_result_payload = False
+    result_payload = None
     try:
         env = base_env.copy()
+        for pk in _ALLOWED_PROXY_KEYS:
+            env.pop(pk, None)
         proxy_env = _load_proxy_env()
         if proxy_env:
             env.update(proxy_env)
@@ -2824,21 +2924,21 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, runs_dir, rpc_server, base_env, e
                     node_mgr._cleanup_proc(standby)
                 return
             if standby is not None:
-                wrapper = (
-                    "const hi0 = globalThis.hi0;\n"
-                    + body + "\n"
-                    "if (__res !== undefined) { await hi0.result(__res); }\n"
-                )
-                with open(entry_path, "w", encoding="utf-8") as f:
-                    f.write(wrapper)
                 try:
+                    wrapper = (
+                        "const hi0 = globalThis.hi0;\n"
+                        + body + "\n"
+                        "if (__res !== undefined) { await hi0.result(__res); }\n"
+                    )
+                    with open(entry_path, "w", encoding="utf-8") as f:
+                        f.write(wrapper)
                     desc = (json.dumps({"entryPath": entry_path, "cwd": work_cwd, "env": env}) + "\n").encode("utf-8")
                     standby.stdin.write(desc)
                     standby.stdin.flush()
                     standby.stdin.close()
                     proc = standby
                 except Exception:
-                    _kill_proc(standby)
+                    node_mgr._cleanup_proc(standby)
                     proc = None
 
             if proc is None:
@@ -2950,8 +3050,22 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, runs_dir, rpc_server, base_env, e
             node_mgr.release_active()
         run_shutdown.set()
         proc = state.get("proc")
-        if proc is not None and proc.poll() is None:
-            _kill_proc(proc)
+        if proc is not None:
+            if proc.poll() is None:
+                _cleanup_proc(proc, close_output=False)
+            for t in (t_out, t_err):
+                if t is not None and t.is_alive():
+                    try:
+                        t.join(timeout=2.0)
+                    except Exception:
+                        pass
+            for stream_name in ("stdin", "stdout", "stderr"):
+                stream = getattr(proc, stream_name, None)
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
         with pending_lock:
             conns_to_close = list(state["conns"])
             state["conns"].clear()
@@ -3091,9 +3205,7 @@ def main():
                     reply_obj = {k: v for k, v in msg.items() if k not in ("type", "runId")}
                     try:
                         data = (json.dumps(reply_obj, ensure_ascii=False) + "\n").encode("utf-8")
-                        with cstate.write_lock:
-                            if not cstate.closed:
-                                _send_all_nonblocking(cstate.conn, data)
+                        rpc_server.enqueue_reply(cstate, data)
                     except Exception:
                         rpc_server.disconnect_conns([cstate])
     finally:

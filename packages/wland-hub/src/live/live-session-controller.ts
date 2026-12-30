@@ -370,7 +370,15 @@ export async function runLiveClientSession(
   if (bootstrapParam) {
     activeSessionId = `bootstrap_${randomUUID().slice(0, 8)}`;
   } else if (requestedSessionId) {
-    const requestedSession = deps.host.getSession(requestedSessionId);
+    const requestedSession = getSessionMeta(requestedSessionId);
+    const requestedSessionHasNoMessages = () => {
+      if (!requestedSession) return false;
+      if (deps.host.listRecentMessages) {
+        return deps.host.listRecentMessages(requestedSession.id, 1).length === 0;
+      }
+      const detail = deps.host.getSession(requestedSession.id);
+      return (detail?.messages?.length ?? 0) === 0;
+    };
     if (requestedSession?.sessionKind === 'task' && requestedSession.parentSessionId) {
       // Never allow a delegated Task Desktop URL parameter to hijack Live Voice off the unified `main` timeline
       activeSessionId = resolveMainVoiceSessionId();
@@ -379,7 +387,7 @@ export async function runLiveClientSession(
       requestedSession &&
       (requestedSession.sessionKind === 'main' ||
         isSessionBusyStatus(requestedSession.status) ||
-        (requestedSession.status === 'idle' && requestedSession.messages.length === 0))
+        (requestedSession.status === 'idle' && requestedSessionHasNoMessages()))
     ) {
       activeSessionId = requestedSession.id;
     } else {
@@ -1384,8 +1392,9 @@ export async function runLiveClientSession(
     fetchImpl: deps.fetchImpl ?? proxyFetch,
     onWebRtcRenegotiate: (payload) => {
       if (cleanedUp || !webrtcActiveMode || clientWs.readyState !== WebSocket.OPEN) return;
+      if (payload.handshakeEpoch < webrtcHandshakeEpoch) return;
       visionStreamer?.stop();
-      webrtcHandshakeEpoch += 1;
+      webrtcHandshakeEpoch = Math.max(webrtcHandshakeEpoch, payload.handshakeEpoch);
       const renegotiateEpoch = webrtcHandshakeEpoch;
       activeWebRtcInteractionId = payload.interactionId;
       abortAllWebRtcSignaling('webrtc_renegotiate');
@@ -2093,7 +2102,10 @@ export async function runLiveClientSession(
     }
   };
 
-  const abortAllWebRtcSignaling = (reason = 'webrtc_signaling_aborted'): void => {
+  const abortAllWebRtcSignaling = (
+    reason = 'webrtc_signaling_aborted',
+    options?: { abortTransport?: boolean },
+  ): void => {
     abortPendingWebRtcPrep(reason);
     for (const ctrl of Array.from(activeWebRtcOfferControllers)) {
       if (!ctrl.signal.aborted) {
@@ -2101,12 +2113,16 @@ export async function runLiveClientSession(
       }
     }
     activeWebRtcOfferControllers.clear();
+    if (options?.abortTransport) {
+      transport.abortWebRtcSignaling(reason);
+    }
   };
 
   const startPendingWebRtcPrep = (
     epoch: number,
   ): Promise<{ interactionId: string; model: string; voice: string }> => {
     abortPendingWebRtcPrep('superseded_by_new_prep');
+    transport.syncWebRtcHandshakeEpoch(epoch);
     const controller = new AbortController();
     pendingWebRtcPrepController = controller;
     pendingWebRtcPrepEpoch = epoch;
@@ -2171,7 +2187,7 @@ export async function runLiveClientSession(
   };
 
   const notifySessionSystemText = (text: string): boolean => {
-    if (cleanedUp || !transport.connected) return false;
+    if (cleanedUp || !transport.canAcceptSystemEvents()) return false;
     return transport.notifySystemEvent(text);
   };
 
@@ -2195,7 +2211,7 @@ export async function runLiveClientSession(
   const abortMatchingSyntheses = (filter?: { outputId?: string; title?: string }): number =>
     uiSynthesisBridge.abortSynthesesMatching(filter);
 
-  const resetSessionState = (): void => {
+  const resetSessionState = (preserveSynthesisSessionId?: string): void => {
     abortActiveSidecar();
     currentUserTurnSeq += 1;
     lastSidecarUiActTurnSeq = 0;
@@ -2217,12 +2233,15 @@ export async function runLiveClientSession(
     suppressDirectionalAckUntil = 0;
     actionArbiter.reset();
     visionStreamer.reset();
-    uiSynthesisBridge.reset();
+    uiSynthesisBridge.reset(preserveSynthesisSessionId);
   };
 
   const switchActiveSession = (targetSessionId: string): string => {
     if (targetSessionId !== activeSessionId) {
-      resetSessionState();
+      const preserveSynthesisSessionId = activeSessionId.startsWith('bootstrap_')
+        ? targetSessionId
+        : undefined;
+      resetSessionState(preserveSynthesisSessionId);
       sessionEpoch += 1;
       activeSessionId = targetSessionId;
     }
@@ -3448,9 +3467,9 @@ export async function runLiveClientSession(
     if (cleanedUp) return;
     cleanedUp = true;
     flushPendingAssistantTranscripts();
-    webrtcHandshakeEpoch += 1;
+    webrtcHandshakeEpoch = transport.advanceWebRtcHandshakeEpoch('client_teardown');
     activeWebRtcInteractionId = null;
-    abortAllWebRtcSignaling('client_teardown');
+    abortAllWebRtcSignaling('client_teardown', { abortTransport: true });
     reflexActuators.stopActiveKeyBurst();
     abortActiveSidecar();
     clearPartialDirectionTimer();
@@ -3575,11 +3594,18 @@ export async function runLiveClientSession(
     if (msgType === 'webrtc.offer' && typeof parsed.offerSdp === 'string' && parsed.offerSdp) {
       if (!webrtcActiveMode) return;
       const msgEpoch = parseHandshakeEpoch(parsed.handshakeEpoch);
+      let epochAdvanced = false;
       if (msgEpoch !== null) {
         if (msgEpoch < webrtcHandshakeEpoch) return;
-        if (msgEpoch > webrtcHandshakeEpoch) webrtcHandshakeEpoch = msgEpoch;
+        if (msgEpoch > webrtcHandshakeEpoch) {
+          webrtcHandshakeEpoch = transport.syncWebRtcHandshakeEpoch(msgEpoch);
+          epochAdvanced = true;
+        }
       } else if (webrtcHandshakeEpoch === 0) {
-        webrtcHandshakeEpoch = 1;
+        webrtcHandshakeEpoch = transport.advanceWebRtcHandshakeEpoch('webrtc_offer_init');
+      }
+      if (epochAdvanced) {
+        transport.suspendWebRtcDataChannelBridge();
       }
       const activeEpoch = webrtcHandshakeEpoch;
       const offerSdp = parsed.offerSdp;
@@ -3744,12 +3770,15 @@ export async function runLiveClientSession(
       if (!webrtcActiveMode || webrtcFallbackTriggered || cleanedUp) return;
       webrtcFallbackTriggered = true;
       webrtcActiveMode = false;
-      webrtcHandshakeEpoch = Math.max(webrtcHandshakeEpoch, msgEpoch ?? 0) + 1;
+      webrtcHandshakeEpoch = transport.syncWebRtcHandshakeEpoch(
+        Math.max(webrtcHandshakeEpoch, msgEpoch ?? 0) + 1,
+      );
       activeWebRtcInteractionId = null;
-      abortAllWebRtcSignaling('webrtc_fallback');
+      abortAllWebRtcSignaling('webrtc_fallback', { abortTransport: true });
       registry.preconnectPool?.invalidateAll();
       bootstrapOrchestrator.onWebRtcFallback(firstAudioOutLogged || rollingOutputByQuery.size > 0);
       transport.resetWebRtcBridgeOnly();
+      webrtcHandshakeEpoch = Math.max(webrtcHandshakeEpoch, transport.currentWebRtcHandshakeEpoch);
       void attachWebSocketUpstream();
     } else if (msgType === 'audio.input' && typeof parsed.data === 'string' && parsed.data) {
       if (webrtcActiveMode) return;
@@ -3950,7 +3979,7 @@ export async function runLiveClientSession(
   registry.notifyPreconnectActive?.();
 
   if (webrtcActiveMode) {
-    webrtcHandshakeEpoch += 1;
+    webrtcHandshakeEpoch = transport.advanceWebRtcHandshakeEpoch('initial_webrtc_prep');
     startPendingWebRtcPrep(webrtcHandshakeEpoch);
     return;
   }

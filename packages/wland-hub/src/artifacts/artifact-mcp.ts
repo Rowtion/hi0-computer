@@ -292,7 +292,7 @@ export async function executeArtifactMcpTool(
       return { ok: true, data: { guide: getArtifactCapabilityGuide(rawArgs.guide) } };
     }
     if (rawArgs.list || !rawArgs.id) {
-      const items = service.list({
+      const items = await service.listAsync({
         query: typeof rawArgs.query === 'string' ? rawArgs.query : undefined,
       });
       return {
@@ -312,7 +312,7 @@ export async function executeArtifactMcpTool(
       };
     }
     const id = String(rawArgs.id);
-    const meta = service.store.get(id);
+    const meta = await service.store.getAsync(id);
     if (!meta) return { ok: false, error: `Artifact "${id}" not found.` };
     const ver = service.store.getVersion(
       meta,
@@ -320,7 +320,10 @@ export async function executeArtifactMcpTool(
     );
     if (!ver) return { ok: false, error: 'Artifact version not found.' };
 
-    const resolvedRef = service.getAgentReference(id, ver.n);
+    const [resolvedRef, assetList] = await Promise.all([
+      service.getAgentReferenceAsync(id, ver.n, meta),
+      service.assets.listAsync(id),
+    ]);
     const out: Record<string, unknown> = {
       id: meta.id,
       title: meta.title,
@@ -333,7 +336,7 @@ export async function executeArtifactMcpTool(
       ...(resolvedRef ? { referenceTokens: resolvedRef.tokens } : {}),
       capabilities: ver.capabilities ?? {},
       dbStats: service.db.stats(id),
-      assetsCount: service.assets.list(id).usage.files,
+      assetsCount: assetList.usage.files,
     };
 
     if (rawArgs.includeReference && resolvedRef) {
@@ -349,14 +352,14 @@ export async function executeArtifactMcpTool(
       if (targetPath.toLowerCase() === 'agent.md' && resolvedRef) {
         out.file = { path: 'agent.md', content: resolvedRef.markdown };
       } else {
-        const read = service.store.readVersionFile(id, ver.n, targetPath);
+        const read = await service.store.readVersionFileAsync(id, ver.n, targetPath, meta);
         if (!read.ok) return { ok: false, error: read.error };
         out.file = { path: targetPath, content: read.data.toString('utf8') };
       }
     }
     if (rawArgs.includeComments) {
       // Strictly exclude untrusted visitor comments from agent read path!
-      out.comments = service.comments.list(id, { includeVisitors: false });
+      out.comments = await service.comments.listAsync(id, { includeVisitors: false });
     }
     return { ok: true, data: out };
   }
@@ -380,12 +383,13 @@ export async function executeArtifactMcpTool(
 
     const images: Array<{ mimeType: string; data: string }> = [];
     const cleanedPreviews = report.previews?.map((p) => {
+      const mimeType = p.screenshotMimeType ?? 'image/png';
       if (p.screenshotBase64) {
-        images.push({ mimeType: 'image/png', data: p.screenshotBase64 });
+        images.push({ mimeType, data: p.screenshotBase64 });
       }
       if (Array.isArray(p.extraScreenshotsBase64)) {
         for (const frameB64 of p.extraScreenshotsBase64) {
-          if (frameB64) images.push({ mimeType: 'image/png', data: frameB64 });
+          if (frameB64) images.push({ mimeType, data: frameB64 });
         }
       }
       const { screenshotBase64: _omit, extraScreenshotsBase64: _omitFrames, ...rest } = p;

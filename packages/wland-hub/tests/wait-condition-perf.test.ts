@@ -1005,6 +1005,266 @@ test(
       );
       assert.equal(attachShadowFallbackRes.matched, true);
       assert.equal(attachShadowFallbackRes.hasSelector, true);
+
+      // 7. Rapid data-* and unrelated class mutations over 1,500ms while hidden matching text exists:
+      //    at most 2 body.innerText reads, <= 1 wildcard scan (no fallback querySelectorAll('*')), and full cleanup
+      await mgr.navigate(tabId, `${baseUrl}/large.html`);
+      await waitForPageReady(tabId, '/large.html');
+      const attrChurnRes = await evalValue<{
+        result: { matched: boolean };
+        wildcardScans: number;
+        innerTextReads: number;
+        activeObservers: number;
+        activeTimers: number;
+        activeIntervals: number;
+        activeRafs: number;
+        activeListeners: number;
+      }>(
+        tabId,
+        `(async () => {
+          let wildcardScans = 0;
+          let innerTextReads = 0;
+          let activeObservers = 0;
+          const activeTimerSet = new Set();
+          const activeIntervalSet = new Set();
+          const activeRafSet = new Set();
+          let activeListeners = 0;
+
+          const origQSA = document.querySelectorAll.bind(document);
+          const innerTextDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'innerText');
+          const OrigMO = window.MutationObserver;
+          const origST = window.setTimeout.bind(window);
+          const origCT = window.clearTimeout.bind(window);
+          const origSI = window.setInterval.bind(window);
+          const origCI = window.clearInterval.bind(window);
+          const origRAF = window.requestAnimationFrame.bind(window);
+          const origCAF = window.cancelAnimationFrame.bind(window);
+          const origAEL = window.addEventListener.bind(window);
+          const origREL = window.removeEventListener.bind(window);
+
+          document.querySelectorAll = (sel) => {
+            if (sel === '*') wildcardScans += 1;
+            return origQSA(sel);
+          };
+          if (innerTextDesc && innerTextDesc.get) {
+            Object.defineProperty(document.body, 'innerText', {
+              configurable: true,
+              get() {
+                innerTextReads += 1;
+                return innerTextDesc.get.call(this);
+              },
+            });
+          }
+          window.MutationObserver = class extends OrigMO {
+            observe(...args) { activeObservers += 1; return super.observe(...args); }
+            disconnect() { activeObservers = Math.max(0, activeObservers - 1); return super.disconnect(); }
+          };
+          window.setTimeout = (cb, ms, ...args) => {
+            const id = origST((...cbArgs) => { activeTimerSet.delete(id); cb(...cbArgs); }, ms, ...args);
+            activeTimerSet.add(id);
+            return id;
+          };
+          window.clearTimeout = (id) => { activeTimerSet.delete(id); return origCT(id); };
+          window.setInterval = (cb, ms, ...args) => {
+            const id = origSI(cb, ms, ...args);
+            activeIntervalSet.add(id);
+            return id;
+          };
+          window.clearInterval = (id) => { activeIntervalSet.delete(id); return origCI(id); };
+          window.requestAnimationFrame = (cb) => {
+            const id = origRAF((ts) => { activeRafSet.delete(id); cb(ts); });
+            activeRafSet.add(id);
+            return id;
+          };
+          window.cancelAnimationFrame = (id) => { activeRafSet.delete(id); return origCAF(id); };
+          window.addEventListener = (type, fn, opts) => {
+            if (type === 'popstate' || type === 'hashchange') activeListeners += 1;
+            return origAEL(type, fn, opts);
+          };
+          window.removeEventListener = (type, fn, opts) => {
+            if (type === 'popstate' || type === 'hashchange') activeListeners = Math.max(0, activeListeners - 1);
+            return origREL(type, fn, opts);
+          };
+
+          const target = document.getElementById('mut-target');
+          let mutTimer = null;
+          try {
+            const fn = ${CDP_WAIT_CONDITION_EXPRESSION};
+            const waitPromise = fn('Secret Hidden Text', '', '', 1500);
+            let tick = 0;
+            mutTimer = origSI(() => {
+              tick += 1;
+              target.setAttribute('data-tick', String(tick));
+              target.setAttribute('class', 'spinner-frame-' + (tick % 8));
+            }, 10);
+            const result = await waitPromise;
+            return {
+              result,
+              wildcardScans,
+              innerTextReads,
+              activeObservers,
+              activeTimers: activeTimerSet.size,
+              activeIntervals: activeIntervalSet.size,
+              activeRafs: activeRafSet.size,
+              activeListeners,
+            };
+          } finally {
+            if (mutTimer !== null) origCI(mutTimer);
+            document.querySelectorAll = origQSA;
+            delete document.body.innerText;
+            window.MutationObserver = OrigMO;
+            window.setTimeout = origST;
+            window.clearTimeout = origCT;
+            window.setInterval = origSI;
+            window.clearInterval = origCI;
+            window.requestAnimationFrame = origRAF;
+            window.cancelAnimationFrame = origCAF;
+            window.addEventListener = origAEL;
+            window.removeEventListener = origREL;
+          }
+        })()`,
+      );
+      assert.equal(attrChurnRes.result.matched, false);
+      assert.ok(
+        attrChurnRes.innerTextReads <= 3,
+        `Expected <= 3 body.innerText reads (initial + fallback + deadline) during 1,500ms of unrelated data-* and class mutations, got ${attrChurnRes.innerTextReads}`,
+      );
+      assert.ok(
+        attrChurnRes.wildcardScans <= 1,
+        `Expected <= 1 querySelectorAll('*') call (0 fallback wildcard rescans), got ${attrChurnRes.wildcardScans}`,
+      );
+      assert.equal(attrChurnRes.activeObservers, 0);
+      assert.equal(attrChurnRes.activeTimers, 0);
+      assert.equal(attrChurnRes.activeIntervals, 0);
+      assert.equal(attrChurnRes.activeRafs, 0);
+      assert.equal(attrChurnRes.activeListeners, 0);
+
+      // 8. Removing display:none or a hiding CSS class on the container of hidden text resolves within 60ms
+      const revealRes = await evalValue<{
+        styleResult: { matched: boolean };
+        styleLatencyMs: number;
+        classResult: { matched: boolean };
+        classLatencyMs: number;
+      }>(
+        tabId,
+        `(async () => {
+          const fn = ${CDP_WAIT_CONDITION_EXPRESSION};
+
+          const hiddenBox = document.getElementById('hidden-box');
+          let styleRevealedAt = 0;
+          const styleWait = fn('Secret Hidden Text', '', '', 1500);
+          setTimeout(() => {
+            styleRevealedAt = performance.now();
+            hiddenBox.style.display = '';
+          }, 80);
+          const styleResult = await styleWait;
+          const styleLatencyMs = performance.now() - styleRevealedAt;
+
+          const styleEl = document.createElement('style');
+          styleEl.textContent = '.hi0-hidden { display: none; }';
+          document.head.appendChild(styleEl);
+          const classBox = document.createElement('div');
+          classBox.id = 'class-hidden-box';
+          classBox.className = 'hi0-hidden';
+          classBox.textContent = 'Class Revealed Text';
+          document.body.appendChild(classBox);
+
+          let classRevealedAt = 0;
+          const classWait = fn('Class Revealed Text', '', '', 1500);
+          setTimeout(() => {
+            classRevealedAt = performance.now();
+            classBox.classList.remove('hi0-hidden');
+          }, 80);
+          const classResult = await classWait;
+          const classLatencyMs = performance.now() - classRevealedAt;
+
+          return { styleResult, styleLatencyMs, classResult, classLatencyMs };
+        })()`,
+      );
+      assert.equal(revealRes.styleResult.matched, true);
+      assert.ok(
+        revealRes.styleLatencyMs <= 60,
+        `Expected display:none removal reveal <= 60ms, got ${revealRes.styleLatencyMs.toFixed(1)}ms`,
+      );
+      assert.equal(revealRes.classResult.matched, true);
+      assert.ok(
+        revealRes.classLatencyMs <= 60,
+        `Expected hiding class removal reveal <= 60ms, got ${revealRes.classLatencyMs.toFixed(1)}ms`,
+      );
+
+      // 9. onFallbackPoll does not run unbounded querySelectorAll('*') on large pages while still catching
+      //    late attachShadow() on an already-mounted host deep in the DOM
+      await mgr.navigate(tabId, `${baseUrl}/large.html`);
+      await waitForPageReady(tabId, '/large.html');
+      const boundedFallbackShadowRes = await evalValue<{
+        result: { matched: boolean; hasSelector: boolean };
+        wildcardScans: number;
+      }>(
+        tabId,
+        `(async () => {
+          let wildcardScans = 0;
+          const origQSA = document.querySelectorAll.bind(document);
+          document.querySelectorAll = (sel) => {
+            if (sel === '*') wildcardScans += 1;
+            return origQSA(sel);
+          };
+          try {
+            const fn = ${CDP_WAIT_CONDITION_EXPRESSION};
+            const waitPromise = fn('Deep Late Shadow', '#deep-late-shadow-btn', '', 2000);
+            setTimeout(() => {
+              const host = origQSA('[data-i="2000"]')[0];
+              const sr = host.attachShadow({ mode: 'open' });
+              sr.innerHTML = '<button id="deep-late-shadow-btn">Deep Late Shadow</button>';
+            }, 60);
+            const result = await waitPromise;
+            return { result, wildcardScans };
+          } finally {
+            document.querySelectorAll = origQSA;
+          }
+        })()`,
+      );
+      assert.equal(boundedFallbackShadowRes.result.matched, true);
+      assert.equal(boundedFallbackShadowRes.result.hasSelector, true);
+      assert.ok(
+        boundedFallbackShadowRes.wildcardScans <= 1,
+        `Expected <= 1 document.querySelectorAll('*') call (0 in onFallbackPoll), got ${boundedFallbackShadowRes.wildcardScans}`,
+      );
+
+      // 10. URL-only wait skips DOM MutationObserver attachment and resolves on pushState with full cleanup
+      const urlOnlyRes = await evalValue<{
+        result: { matched: boolean; url: string };
+        observersCreated: number;
+        wildcardScans: number;
+      }>(
+        tabId,
+        `(async () => {
+          let observersCreated = 0;
+          let wildcardScans = 0;
+          const OrigMO = window.MutationObserver;
+          const origQSA = document.querySelectorAll.bind(document);
+          window.MutationObserver = class extends OrigMO {
+            constructor(cb) { super(cb); observersCreated += 1; }
+          };
+          document.querySelectorAll = (sel) => {
+            if (sel === '*') wildcardScans += 1;
+            return origQSA(sel);
+          };
+          try {
+            const fn = ${CDP_WAIT_CONDITION_EXPRESSION};
+            const p = fn('', '', '/url-only-route', 500);
+            setTimeout(() => history.pushState({}, '', '/url-only-route'), 30);
+            const result = await p;
+            return { result, observersCreated, wildcardScans };
+          } finally {
+            window.MutationObserver = OrigMO;
+            document.querySelectorAll = origQSA;
+          }
+        })()`,
+      );
+      assert.equal(urlOnlyRes.result.matched, true);
+      assert.ok(urlOnlyRes.result.url.includes('/url-only-route'));
+      assert.equal(urlOnlyRes.observersCreated, 0, 'URL-only wait must not attach DOM MutationObservers');
+      assert.equal(urlOnlyRes.wildcardScans, 0, 'URL-only wait must not scan the DOM');
     } finally {
       await mgr.stop();
       await egress.stop();

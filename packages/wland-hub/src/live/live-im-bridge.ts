@@ -171,9 +171,12 @@ export class LiveImBridge {
         ? this.options.host.getSessionSummary(id)
         : this.options.host.getSession(id);
 
-    if (ev.type === 'turn.completed') {
-      const sess = getSessMeta(ev.sessionId);
-      if (!bootstrapMode && sess?.sessionKind === 'main' && ev.message?.channel !== 'voice') {
+    let completedSessionMeta: ReturnType<typeof getSessMeta> | undefined;
+    let hasCompletedSessionMeta = false;
+    if (ev.type === 'turn.completed' && !bootstrapMode && ev.message?.channel !== 'voice') {
+      completedSessionMeta = getSessMeta(ev.sessionId);
+      hasCompletedSessionMeta = true;
+      if (completedSessionMeta?.sessionKind === 'main') {
         if (!this.rememberImMessageId(ev.message?.id)) {
           const rawText = ev.message?.text?.replace(/\s+/g, ' ').trim() ?? '';
           if (rawText) {
@@ -185,6 +188,14 @@ export class LiveImBridge {
       }
     }
 
+    if (
+      ev.type !== 'turn.completed' &&
+      ev.type !== 'question.asked' &&
+      ev.type !== 'turn.failed'
+    ) {
+      return;
+    }
+
     // 2. Delegated background Task Desktop milestones & active-session worker events
     const isDelegated = this.delegatedTaskIds.has(ev.sessionId);
     const activeSessionId = this.options.getActiveSessionId();
@@ -193,7 +204,9 @@ export class LiveImBridge {
       return;
     }
 
-    const taskSession = getSessMeta(ev.sessionId);
+    const taskSession = hasCompletedSessionMeta
+      ? completedSessionMeta
+      : getSessMeta(ev.sessionId);
     const taskLabel = taskSession?.title ? `"${redactSecretText(taskSession.title).slice(0, 48)}"` : 'Background task';
 
     if (ev.type === 'turn.completed') {
@@ -231,9 +244,6 @@ export class LiveImBridge {
     }
 
     if (ev.type === 'question.asked') {
-      if (isDelegated) {
-        this.options.onDelegatedTaskTerminal?.(ev.sessionId);
-      }
       this.options.onAllowedModelReplyTrigger?.();
       const firstPrompt = ev.question?.questions?.[0]?.question ?? 'Worker needs confirmation.';
       const summary = redactSecretText(firstPrompt).slice(0, 260);

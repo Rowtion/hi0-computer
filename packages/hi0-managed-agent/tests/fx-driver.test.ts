@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net';
 import { after, describe, it } from 'node:test';
 import { AdaptiveEffortPolicy } from '../src/adaptive-effort.js';
 import { ManagedFxDriver } from '../src/fx-driver.js';
-import { composeManagedAgentInstructions } from '../src/prompts.js';
+import { composeManagedAgentInstructions, runWithManagedPromptOverlay } from '../src/prompts.js';
 import type {
   ManagedDriverEvent,
   ManagedResolvedProviderConfig,
@@ -2491,5 +2491,528 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
       (e): e is Extract<ManagedDriverEvent, { type: 'turn.started' }> => e.type === 'turn.started',
     );
     assert.equal(turnStarted?.model, 'gemini-2.5-pro');
+  });
+
+  it('overlaps async host overlay and getTurnContextOverlay with resolveInstructions and decisionRouter.routeTurn in Promise.all', async () => {
+    const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+    const timestamps: Record<string, { start: number; end: number }> = {};
+    const t0 = Date.now();
+    const markStart = (k: string) => {
+      timestamps[k] = { start: Date.now() - t0, end: -1 };
+    };
+    const markEnd = (k: string) => {
+      if (timestamps[k]) timestamps[k].end = Date.now() - t0;
+    };
+
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const makeSse = (text: string) => {
+      const events = [
+        { event_type: 'interaction.created', interaction: { id: 'inter_ovl', status: 'in_progress' } },
+        { event_type: 'step.start', index: 0, step: { type: 'model_output', content: [] } },
+        { event_type: 'step.delta', index: 0, delta: { type: 'text', text } },
+        { event_type: 'step.stop', index: 0 },
+        {
+          event_type: 'interaction.completed',
+          interaction: {
+            id: 'inter_ovl',
+            status: 'completed',
+            usage: { total_input_tokens: 10, total_output_tokens: 5, total_tokens: 15 },
+          },
+        },
+      ];
+      return new Response(
+        events.map((ev) => `event: ${ev.event_type}\ndata: ${JSON.stringify(ev)}\n\n`).join(''),
+        { status: 200, headers: { 'content-type': 'text/event-stream; charset=utf-8' } },
+      );
+    };
+
+    const driver = new ManagedFxDriver({
+      agentName: 'test-driver-overlay-overlap',
+      resolveProviderConfig: async () => {
+        markStart('config');
+        await delay(40);
+        markEnd('config');
+        return {
+          providerId: 'gemini',
+          model: 'auto',
+          baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+          effortMode: 'auto_fast',
+          routingMode: 'official_google',
+          apiKey: 'test-official-key',
+        };
+      },
+      tools: async () => [],
+      instructions: async () => {
+        markStart('instructions');
+        await delay(110);
+        markEnd('instructions');
+        return 'Static system instruction for KV cache.';
+      },
+      getTurnContextOverlay: async () => {
+        markStart('turnOverlay');
+        await delay(120);
+        markEnd('turnOverlay');
+        return 'Active Desktops: [Desktop 1] Browser automation';
+      },
+      fetchImpl: async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.endsWith('/v1beta/decisions')) {
+          markStart('router');
+          await delay(110);
+          markEnd('router');
+          return new Response(
+            JSON.stringify({
+              answers: {
+                needs_frontier_model: { type: 'noul', noul: 0.05, confidence: 0.94 },
+                needs_deep_thinking_effort: { type: 'noul', noul: 0.04, confidence: 0.95 },
+                explicit_deep_or_audit_intent: { type: 'noul', noul: 0.02, confidence: 0.96 },
+                user_correction_or_retry_signal: { type: 'noul', noul: 0.02, confidence: 0.96 },
+              },
+              usage: { total_input_tokens: 64 },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.includes('/v1beta/interactions')) {
+          const rawText = typeof init?.body === 'string' ? init.body : '{}';
+          capturedBodies.push(JSON.parse(rawText) as Record<string, unknown>);
+          return makeSse('Overlapped overlay ok');
+        }
+        return new Response('{}', { status: 200 });
+      },
+    });
+    cleanups.push(() => driver.close());
+
+    const hostOverlayPromise = (async () => {
+      markStart('hostOverlay');
+      await delay(120);
+      markEnd('hostOverlay');
+      return '<untrusted_active_browser_page>{"title":"Demo Tab"}</untrusted_active_browser_page>';
+    })();
+
+    const submitStart = Date.now();
+    const submitted = await runWithManagedPromptOverlay(hostOverlayPromise, () =>
+      driver.submitInput('sess_ovl_par', 'Click the button on this page'),
+    );
+    const submitReturnMs = Date.now() - submitStart;
+    const completion = await submitted.completion;
+    const totalMs = Date.now() - submitStart;
+
+    assert.equal(completion.stopReason, 'end_turn');
+    assert.equal(completion.text, 'Overlapped overlay ok');
+    assert.ok(
+      submitReturnMs < 90,
+      `submitInput must not block on slow host overlay promise (took ${submitReturnMs}ms)`,
+    );
+
+    // Serial sum would be >= 120 (hostOverlay) + 40 (config) + 110 (instructions/router) + 120 (turnOverlay) = 390ms.
+    // Overlapped critical path is max(120, 40 + 110) = ~150ms.
+    assert.ok(
+      totalMs < 330,
+      `Expected overlapped overlay + setup total (${totalMs}ms) to be well below serial sum (~390ms)`,
+    );
+    assert.ok(
+      timestamps.instructions && timestamps.hostOverlay && timestamps.turnOverlay && timestamps.router,
+      'All setup and overlay branches must record timing',
+    );
+    assert.ok(
+      timestamps.hostOverlay.start < timestamps.instructions.end &&
+        timestamps.instructions.start < timestamps.hostOverlay.end,
+      `hostOverlay (${JSON.stringify(timestamps.hostOverlay)}) must overlap with instructions (${JSON.stringify(timestamps.instructions)})`,
+    );
+    assert.ok(
+      timestamps.turnOverlay.start < timestamps.router.end &&
+        timestamps.router.start < timestamps.turnOverlay.end,
+      `turnOverlay (${JSON.stringify(timestamps.turnOverlay)}) must overlap with router (${JSON.stringify(timestamps.router)})`,
+    );
+
+    assert.equal(capturedBodies.length, 1);
+    const payloadStr = JSON.stringify(capturedBodies[0]);
+    const sysInstr = String(capturedBodies[0]!.system_instruction ?? '');
+    assert.doesNotMatch(
+      sysInstr,
+      /untrusted_active_browser_page|Active Desktops/,
+      'system_instruction must stay static and free of per-turn overlays',
+    );
+    assert.match(
+      payloadStr,
+      /<hi0_turn_context>[\s\S]*<untrusted_active_browser_page>[\s\S]*Demo Tab[\s\S]*Active Desktops: \[Desktop 1\][\s\S]*<\/hi0_turn_context>/,
+      'Both host overlay and turn context overlay must be assembled inside <hi0_turn_context>',
+    );
+  });
+
+  it('never fails or aborts a turn when host overlay promise or getTurnContextOverlay rejects', async () => {
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const driver = new ManagedFxDriver({
+      agentName: 'test-driver-overlay-reject',
+      resolveProviderConfig: async () => ({
+        providerId: 'openai',
+        model: 'gpt-4o-mini',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        effortMode: 'auto_fast',
+        apiKey: 'sk-test-reject',
+      }),
+      tools: async () => [],
+      instructions: async () => 'Static system instruction.',
+      getTurnContextOverlay: async () => {
+        throw new Error('simulated turn context overlay failure');
+      },
+      fetchImpl: async (input: string | URL | Request, init?: RequestInit) => {
+        const rawBody =
+          typeof init?.body === 'string'
+            ? init.body
+            : init?.body instanceof Uint8Array
+              ? Buffer.from(init.body).toString('utf8')
+              : input instanceof Request
+                ? await input.clone().text()
+                : '';
+        if (rawBody) {
+          capturedBodies.push(JSON.parse(rawBody) as Record<string, unknown>);
+        }
+        const sse = [
+          `data: ${JSON.stringify({ id: 'cmpl_rej', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })}\n\n`,
+          `data: ${JSON.stringify({ id: 'cmpl_rej', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { content: 'Still succeeded' }, finish_reason: null }] })}\n\n`,
+          `data: ${JSON.stringify({ id: 'cmpl_rej', object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`,
+          'data: [DONE]\n\n',
+        ].join('');
+        return new Response(sse, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+        });
+      },
+    });
+    cleanups.push(() => driver.close());
+
+    const failingHostOverlay = Promise.reject(new Error('simulated host overlay failure'));
+    const submitted = await runWithManagedPromptOverlay(failingHostOverlay, () =>
+      driver.submitInput('sess_ovl_rej', 'Plain user prompt without overlays'),
+    );
+    const completion = await submitted.completion;
+    assert.equal(completion.stopReason, 'end_turn');
+    assert.equal(completion.text, 'Still succeeded');
+    assert.ok(capturedBodies.length >= 1);
+    const payloadStr = JSON.stringify(capturedBodies[0]);
+    assert.doesNotMatch(payloadStr, /<hi0_turn_context>/);
+    assert.match(payloadStr, /Plain user prompt without overlays/);
+  });
+
+  it('settles buffered steer and auto promises on setup failure, pre-turn budget cap denial, cancelSession during setup, and normal turn startup', async () => {
+    const baseConfig: ManagedResolvedProviderConfig = {
+      providerId: 'openai',
+      model: 'gpt-5',
+      baseUrl: 'https://api.example.test/v1',
+      apiKey: 'sk-test-buffered-steer',
+      effortMode: 'auto_fast',
+    };
+
+    // 1. Setup failure rejects concurrent buffered `steer` and `auto` inputs instead of hanging
+    {
+      let rejectConfig!: (err: Error) => void;
+      const configGate = new Promise<ManagedResolvedProviderConfig>((_, reject) => {
+        rejectConfig = reject;
+      });
+
+      const driver = new ManagedFxDriver({
+        agentName: 'hi0-buffered-steer-setup-fail',
+        resolveProviderConfig: () => configGate,
+        instructions: () => 'Test buffered steer setup failure.',
+      });
+      cleanups.push(() => driver.close());
+
+      const started = await driver.submitInput('sess_steer_setup_fail', 'Initial prompt');
+      assert.equal(started.action, 'started');
+
+      const steerPromise = driver.submitInput('sess_steer_setup_fail', 'Buffered explicit steer', {
+        mode: 'steer',
+      });
+      const autoPromise = driver.submitInput('sess_steer_setup_fail', 'Buffered auto steer', {
+        mode: 'auto',
+      });
+
+      rejectConfig(new Error('Provider credentials missing'));
+
+      const [steerRes, autoRes, done] = await Promise.all([
+        steerPromise.then(
+          () => ({ ok: true as const }),
+          (err) => ({ ok: false as const, err }),
+        ),
+        autoPromise.then(
+          () => ({ ok: true as const }),
+          (err) => ({ ok: false as const, err }),
+        ),
+        started.completion,
+      ]);
+
+      assert.equal(done.stopReason, 'error');
+      assert.match(done.error ?? '', /Provider credentials missing/);
+      assert.equal(steerRes.ok, false);
+      assert.match(String(steerRes.err), /Provider credentials missing/);
+      assert.equal(autoRes.ok, false);
+      assert.match(String(autoRes.err), /Provider credentials missing/);
+    }
+
+    // 2. Pre-turn budget cap denial rejects concurrent buffered `steer` and `auto` inputs
+    {
+      let resolveConfig!: (cfg: ManagedResolvedProviderConfig) => void;
+      const configGate = new Promise<ManagedResolvedProviderConfig>((resolve) => {
+        resolveConfig = resolve;
+      });
+      let promptCalled = false;
+
+      const driver = new ManagedFxDriver({
+        agentName: 'hi0-buffered-steer-budget-deny',
+        resolveProviderConfig: () => configGate,
+        instructions: () => 'Test buffered steer pre-turn budget cap denial.',
+        getSessionBudgetState: () => ({
+          currentSteps: 1,
+          maxSteps: 1,
+        }),
+        onEvent: (ev) => {
+          if (ev.type === 'question.asked' && ev.request.requestId.startsWith('qreq_budget_')) {
+            driver.answerQuestion('sess_steer_budget_deny', ev.request.requestId, {
+              budget_cap_action: 'stop',
+            });
+          }
+        },
+        createAgent: () =>
+          ({
+            newSessionId: async () => 'wrun_steer_budget_deny',
+            session: () => ({
+              prompt: () => {
+                promptCalled = true;
+                throw new Error('prompt should not be called when budget cap denies turn');
+              },
+              steer: async () => ({ messageId: 'msg_steer' }),
+              cancel: async () => {},
+            }),
+            close: async () => {},
+          }) as unknown as ReturnType<NonNullable<ConstructorParameters<typeof ManagedFxDriver>[0]['createAgent']>>,
+      });
+      cleanups.push(() => driver.close());
+
+      const started = await driver.submitInput('sess_steer_budget_deny', 'Start turn');
+      assert.equal(started.action, 'started');
+
+      const steerPromise = driver.submitInput('sess_steer_budget_deny', 'Steer before budget cap', {
+        mode: 'steer',
+      });
+      const autoPromise = driver.submitInput('sess_steer_budget_deny', 'Auto before budget cap', {
+        mode: 'auto',
+      });
+
+      resolveConfig(baseConfig);
+
+      const [steerRes, autoRes, done] = await Promise.all([
+        steerPromise.then(
+          () => ({ ok: true as const }),
+          (err) => ({ ok: false as const, err }),
+        ),
+        autoPromise.then(
+          () => ({ ok: true as const }),
+          (err) => ({ ok: false as const, err }),
+        ),
+        started.completion,
+      ]);
+
+      assert.equal(promptCalled, false);
+      assert.equal(done.stopReason, 'cancelled');
+      assert.equal(steerRes.ok, false);
+      assert.match(String(steerRes.err), /cancelled/i);
+      assert.equal(autoRes.ok, false);
+      assert.match(String(autoRes.err), /cancelled/i);
+    }
+
+    // 3. cancelSession during setup immediately rejects buffered `steer` and `auto` inputs
+    {
+      let resolveConfig!: (cfg: ManagedResolvedProviderConfig) => void;
+      const configGate = new Promise<ManagedResolvedProviderConfig>((resolve) => {
+        resolveConfig = resolve;
+      });
+
+      const driver = new ManagedFxDriver({
+        agentName: 'hi0-buffered-steer-cancel-setup',
+        resolveProviderConfig: () => configGate,
+        instructions: () => 'Test buffered steer cancel during setup.',
+        createAgent: () =>
+          ({
+            newSessionId: async () => 'wrun_steer_cancel_setup',
+            session: () => ({
+              prompt: () => {
+                const stream = (async function* () {})();
+                return {
+                  [Symbol.asyncIterator]: () => stream[Symbol.asyncIterator](),
+                  result: Promise.resolve({ stopReason: 'cancelled' }),
+                };
+              },
+              steer: async () => ({ messageId: 'msg_steer' }),
+              cancel: async () => {},
+            }),
+            close: async () => {},
+          }) as unknown as ReturnType<NonNullable<ConstructorParameters<typeof ManagedFxDriver>[0]['createAgent']>>,
+      });
+      cleanups.push(() => driver.close());
+
+      const started = await driver.submitInput('sess_steer_cancel_setup', 'Start slow setup');
+      assert.equal(started.action, 'started');
+
+      const steerPromise = driver.submitInput('sess_steer_cancel_setup', 'Steer during setup', {
+        mode: 'steer',
+      });
+      const autoPromise = driver.submitInput('sess_steer_cancel_setup', 'Auto during setup', {
+        mode: 'auto',
+      });
+
+      // Cancel while resolveProviderConfig is still pending; buffered steers must reject immediately
+      const cancelled = await driver.cancelSession('sess_steer_cancel_setup');
+      assert.equal(cancelled, true);
+
+      const [steerRes, autoRes] = await Promise.all([
+        steerPromise.then(
+          () => ({ ok: true as const }),
+          (err) => ({ ok: false as const, err }),
+        ),
+        autoPromise.then(
+          () => ({ ok: true as const }),
+          (err) => ({ ok: false as const, err }),
+        ),
+      ]);
+
+      assert.equal(steerRes.ok, false);
+      assert.match(String(steerRes.err), /cancelled/i);
+      assert.equal(autoRes.ok, false);
+      assert.match(String(autoRes.err), /cancelled/i);
+
+      // Unblock setup so the turn finishes cleanly
+      resolveConfig(baseConfig);
+      const done = await started.completion;
+      assert.equal(done.stopReason, 'cancelled');
+    }
+
+    // 4. Normal turn startup still flushes buffered `steer` and `auto` inputs to fxSession.steer
+    {
+      let resolveConfig!: (cfg: ManagedResolvedProviderConfig) => void;
+      const configGate = new Promise<ManagedResolvedProviderConfig>((resolve) => {
+        resolveConfig = resolve;
+      });
+      const deliveredSteers: Array<{ text: string; messageId?: string }> = [];
+
+      const driver = new ManagedFxDriver({
+        agentName: 'hi0-buffered-steer-normal',
+        resolveProviderConfig: () => configGate,
+        instructions: () => 'Test buffered steer normal startup.',
+        createAgent: () =>
+          ({
+            newSessionId: async () => 'wrun_steer_normal',
+            session: () => ({
+              prompt: () => {
+                const stream = (async function* () {
+                  yield { type: 'text_delta', delta: 'Completed with buffered steers' };
+                })();
+                return {
+                  [Symbol.asyncIterator]: () => stream[Symbol.asyncIterator](),
+                  result: Promise.resolve({ stopReason: 'end_turn' }),
+                };
+              },
+              steer: async (text: unknown, opts?: { messageId?: string }) => {
+                const messageId = opts?.messageId ?? `msg_steered_${deliveredSteers.length + 1}`;
+                deliveredSteers.push({ text: String(text), messageId });
+                return { messageId };
+              },
+              cancel: async () => {},
+            }),
+            close: async () => {},
+          }) as unknown as ReturnType<NonNullable<ConstructorParameters<typeof ManagedFxDriver>[0]['createAgent']>>,
+      });
+      cleanups.push(() => driver.close());
+
+      const started = await driver.submitInput('sess_steer_normal', 'Start normal turn');
+      assert.equal(started.action, 'started');
+
+      const steerPromise = driver.submitInput('sess_steer_normal', 'First buffered steer', {
+        mode: 'steer',
+        messageId: 'msg_buf_1',
+      });
+      const autoPromise = driver.submitInput('sess_steer_normal', 'Second buffered auto', {
+        mode: 'auto',
+        messageId: 'msg_buf_2',
+      });
+
+      resolveConfig(baseConfig);
+
+      const [steerRes, autoRes, done] = await Promise.all([
+        steerPromise,
+        autoPromise,
+        started.completion,
+      ]);
+
+      assert.equal(steerRes.action, 'steered');
+      assert.equal(steerRes.messageId, 'msg_buf_1');
+      assert.equal(autoRes.action, 'steered');
+      assert.equal(autoRes.messageId, 'msg_buf_2');
+      assert.deepEqual(deliveredSteers, [
+        { text: 'First buffered steer', messageId: 'msg_buf_1' },
+        { text: 'Second buffered auto', messageId: 'msg_buf_2' },
+      ]);
+      assert.equal(done.stopReason, 'end_turn');
+      assert.equal(done.text, 'Completed with buffered steers');
+    }
+
+    // 5. Synchronous throw in fxSession.prompt before drainBufferedSteers rejects remaining buffered steers
+    {
+      let resolveConfig!: (cfg: ManagedResolvedProviderConfig) => void;
+      const configGate = new Promise<ManagedResolvedProviderConfig>((resolve) => {
+        resolveConfig = resolve;
+      });
+
+      const driver = new ManagedFxDriver({
+        agentName: 'hi0-buffered-steer-prompt-throw',
+        resolveProviderConfig: () => configGate,
+        instructions: () => 'Test buffered steer prompt throw.',
+        createAgent: () =>
+          ({
+            newSessionId: async () => 'wrun_steer_prompt_throw',
+            session: () => ({
+              prompt: () => {
+                throw new Error('Prompt startup failed before drain');
+              },
+              steer: async () => ({ messageId: 'msg_steer' }),
+              cancel: async () => {},
+            }),
+            close: async () => {},
+          }) as unknown as ReturnType<NonNullable<ConstructorParameters<typeof ManagedFxDriver>[0]['createAgent']>>,
+      });
+      cleanups.push(() => driver.close());
+
+      const started = await driver.submitInput('sess_steer_prompt_throw', 'Start turn');
+      assert.equal(started.action, 'started');
+
+      const steerPromise = driver.submitInput('sess_steer_prompt_throw', 'Steer before prompt throw', {
+        mode: 'steer',
+      });
+      const autoPromise = driver.submitInput('sess_steer_prompt_throw', 'Auto before prompt throw', {
+        mode: 'auto',
+      });
+
+      resolveConfig(baseConfig);
+
+      const [steerRes, autoRes, done] = await Promise.all([
+        steerPromise.then(
+          () => ({ ok: true as const }),
+          (err) => ({ ok: false as const, err }),
+        ),
+        autoPromise.then(
+          () => ({ ok: true as const }),
+          (err) => ({ ok: false as const, err }),
+        ),
+        started.completion,
+      ]);
+
+      assert.equal(done.stopReason, 'error');
+      assert.match(done.error ?? '', /Prompt startup failed before drain/);
+      assert.equal(steerRes.ok, false);
+      assert.match(String(steerRes.err), /Prompt startup failed before drain/);
+      assert.equal(autoRes.ok, false);
+      assert.match(String(autoRes.err), /Prompt startup failed before drain/);
+    }
   });
 });

@@ -291,3 +291,294 @@ test('ManagedSessionStore persists screenshot metadata and deletes session scree
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('scheduleStepScreenshots returns before writeFile resolves and readStepScreenshot avoids 404 races', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-step-shots-async-'));
+  try {
+    const store = new ManagedStepScreenshotStore({ rootDir: root });
+    const origWriteFile = fsPromises.writeFile.bind(fsPromises);
+
+    let writeStartedResolve!: () => void;
+    const writeStarted = new Promise<void>((res) => {
+      writeStartedResolve = res;
+    });
+    let releaseWrite!: () => void;
+    const writeGate = new Promise<void>((res) => {
+      releaseWrite = res;
+    });
+    let writeResolved = false;
+
+    t.mock.method(
+      fsPromises,
+      'writeFile',
+      async (...args: Parameters<typeof fsPromises.writeFile>) => {
+        writeStartedResolve();
+        await writeGate;
+        const result = await origWriteFile(...args);
+        writeResolved = true;
+        return result;
+      },
+    );
+
+    const scheduled = store.scheduleStepScreenshots(
+      'sess_async',
+      'call_async_1',
+      [{ mimeType: 'image/png', data: TINY_PNG_BASE64 }],
+      1_700_000_001_000,
+    );
+
+    // Returns immediately before writeFile resolves
+    assert.equal(scheduled.length, 1);
+    assert.equal(writeResolved, false);
+    assert.equal(scheduled[0]!.mimeType, 'image/png');
+    assert.equal(scheduled[0]!.bytes, Buffer.from(TINY_PNG_BASE64, 'base64').length);
+
+    // Wait until writeFile has actually started (still gated), then issue readStepScreenshot
+    await writeStarted;
+    assert.equal(writeResolved, false);
+
+    const inflightReadPromise = store.readStepScreenshot('sess_async', scheduled[0]!.filename);
+    releaseWrite();
+
+    const inflightRead = await inflightReadPromise;
+    assert.ok(inflightRead, 'in-flight read should serve screenshot without 404 race');
+    assert.deepEqual(inflightRead.data, Buffer.from(TINY_PNG_BASE64, 'base64'));
+    assert.equal(inflightRead.mimeType, 'image/png');
+
+    await store.flush('sess_async');
+    assert.equal(writeResolved, true);
+
+    // Subsequent read serves from disk
+    const diskRead = await store.readStepScreenshot('sess_async', scheduled[0]!.filename);
+    assert.ok(diskRead);
+    assert.deepEqual(diskRead.data, Buffer.from(TINY_PNG_BASE64, 'base64'));
+
+    if (process.platform !== 'win32') {
+      const sessionDir = join(root, 'sess_async');
+      const filePath = join(sessionDir, scheduled[0]!.filename);
+      assert.equal(statSync(sessionDir).mode & 0o777, 0o700);
+      assert.equal(statSync(filePath).mode & 0o777, 0o600);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('scheduleStepScreenshots rolls back quota on transient write failures without unhandled rejections', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-step-shots-sched-err-'));
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const store = new ManagedStepScreenshotStore({
+      rootDir: root,
+      maxScreenshotsPerSession: 1,
+      maxBytesPerSession: 4096,
+    });
+
+    const origWriteFile = fsPromises.writeFile.bind(fsPromises);
+    let failNext = true;
+    t.mock.method(
+      fsPromises,
+      'writeFile',
+      async (...args: Parameters<typeof fsPromises.writeFile>) => {
+        if (failNext) {
+          failNext = false;
+          throw new Error('EIO: simulated background write error');
+        }
+        return origWriteFile(...args);
+      },
+    );
+
+    const first = store.scheduleStepScreenshots('sess_sched_err', 'call_fail', [
+      { mimeType: 'image/png', data: TINY_PNG_BASE64 },
+    ]);
+    assert.equal(first.length, 1);
+
+    // In-flight read for failed write resolves cleanly to null
+    const readFailed = await store.readStepScreenshot('sess_sched_err', first[0]!.filename);
+    assert.equal(readFailed, null);
+
+    await store.flush('sess_sched_err');
+
+    // Quota was rolled back to 0/1, so the next scheduled write persists
+    const second = store.scheduleStepScreenshots('sess_sched_err', 'call_ok', [
+      { mimeType: 'image/png', data: TINY_PNG_BASE64 },
+    ]);
+    assert.equal(second.length, 1);
+    await store.flush('sess_sched_err');
+
+    const readOk = await store.readStepScreenshot('sess_sched_err', second[0]!.filename);
+    assert.ok(readOk);
+    assert.deepEqual(readOk.data, Buffer.from(TINY_PNG_BASE64, 'base64'));
+    assert.equal(unhandled.length, 0);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('restarted store skips over-quota optimistic scheduled writes and readStepScreenshot returns null', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-step-shots-restart-'));
+  try {
+    const payload400 = Buffer.alloc(400, 0x33).toString('base64');
+    const initialStore = new ManagedStepScreenshotStore({
+      rootDir: root,
+      maxScreenshotsPerSession: 50,
+      maxBytesPerSession: 1600,
+      maxSingleScreenshotBytes: 1024,
+    });
+    // Seed 3 files (1200 bytes) on disk
+    const seeded = await initialStore.saveStepScreenshots('sess_restart', 'call_seed', [
+      { mimeType: 'image/png', data: payload400 },
+      { mimeType: 'image/png', data: payload400 },
+      { mimeType: 'image/png', data: payload400 },
+    ]);
+    assert.equal(seeded.length, 3);
+
+    // Simulate process restart with 400 bytes remaining in quota
+    const restartedStore = new ManagedStepScreenshotStore({
+      rootDir: root,
+      maxScreenshotsPerSession: 50,
+      maxBytesPerSession: 1600,
+      maxSingleScreenshotBytes: 1024,
+    });
+
+    const first = restartedStore.scheduleStepScreenshots('sess_restart', 'call_1', [
+      { mimeType: 'image/png', data: payload400 },
+    ]);
+    const second = restartedStore.scheduleStepScreenshots('sess_restart', 'call_2', [
+      { mimeType: 'image/png', data: payload400 },
+    ]);
+    assert.equal(first.length, 1);
+    assert.equal(second.length, 1);
+
+    const [firstRead, secondRead] = await Promise.all([
+      restartedStore.readStepScreenshot('sess_restart', first[0]!.filename),
+      restartedStore.readStepScreenshot('sess_restart', second[0]!.filename),
+    ]);
+    assert.ok(firstRead, 'within-quota write should succeed');
+    assert.equal(secondRead, null, 'over-quota optimistic write should be skipped and return null');
+
+    await restartedStore.flush();
+    const diskFiles = await fsPromises.readdir(join(root, 'sess_restart'));
+    assert.equal(diskFiles.length, 4);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('deleteSessionScreenshots drains pending writes before removal and clears directory cache', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-step-shots-del-drain-'));
+  try {
+    const store = new ManagedStepScreenshotStore({ rootDir: root });
+    const origWriteFile = fsPromises.writeFile.bind(fsPromises);
+
+    let releaseWrite!: () => void;
+    const writeGate = new Promise<void>((res) => {
+      releaseWrite = res;
+    });
+    let gatedOnce = true;
+
+    t.mock.method(
+      fsPromises,
+      'writeFile',
+      async (...args: Parameters<typeof fsPromises.writeFile>) => {
+        if (gatedOnce) {
+          gatedOnce = false;
+          await writeGate;
+        }
+        return origWriteFile(...args);
+      },
+    );
+
+    const scheduled = store.scheduleStepScreenshots('sess_del', 'call_1', [
+      { mimeType: 'image/png', data: TINY_PNG_BASE64 },
+    ]);
+    assert.equal(scheduled.length, 1);
+
+    // Queue deletion while the write is still in flight
+    const deletePromise = store.deleteSessionScreenshots('sess_del');
+    releaseWrite();
+    await deletePromise;
+
+    const sessionDir = join(root, 'sess_del');
+    assert.equal(existsSync(sessionDir), false, 'deleted session directory must not be recreated');
+    assert.equal(await store.readStepScreenshot('sess_del', scheduled[0]!.filename), null);
+
+    // Subsequent write recreates the session directory cleanly
+    const afterDelete = store.scheduleStepScreenshots('sess_del', 'call_2', [
+      { mimeType: 'image/png', data: TINY_PNG_BASE64 },
+    ]);
+    assert.equal(afterDelete.length, 1);
+    await store.flush('sess_del');
+    assert.equal(existsSync(join(sessionDir, afterDelete[0]!.filename)), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('ManagedStepScreenshotStore caches mkdir per session and lowers tool-return latency on single- and multi-frame payloads', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-step-shots-bench-'));
+  try {
+    const store = new ManagedStepScreenshotStore({ rootDir: root });
+    const origWriteFile = fsPromises.writeFile.bind(fsPromises);
+    const mkdirMock = t.mock.method(fsPromises, 'mkdir');
+
+    const SIMULATED_WRITE_MS = 20;
+    t.mock.method(
+      fsPromises,
+      'writeFile',
+      async (...args: Parameters<typeof fsPromises.writeFile>) => {
+        await new Promise((res) => setTimeout(res, SIMULATED_WRITE_MS));
+        return origWriteFile(...args);
+      },
+    );
+
+    const framePayload = Buffer.alloc(16 * 1024, 0x7f).toString('base64');
+    const singleFrame = [{ mimeType: 'image/png', data: framePayload }];
+    const multiFrame = Array.from({ length: 4 }, () => ({
+      mimeType: 'image/png',
+      data: framePayload,
+    }));
+
+    // Single-frame: blocking save vs non-blocking schedule
+    const blockSingleStart = performance.now();
+    await store.saveStepScreenshots('sess_bench_block', 'call_1', singleFrame);
+    const blockSingleMs = performance.now() - blockSingleStart;
+
+    const schedSingleStart = performance.now();
+    const schedSingle = store.scheduleStepScreenshots('sess_bench_async', 'call_1', singleFrame);
+    const schedSingleMs = performance.now() - schedSingleStart;
+    assert.equal(schedSingle.length, 1);
+    assert.ok(
+      schedSingleMs < blockSingleMs,
+      `expected single-frame schedule (${schedSingleMs.toFixed(2)}ms) < blocking save (${blockSingleMs.toFixed(2)}ms)`,
+    );
+
+    // Multi-frame: blocking save vs non-blocking schedule
+    const blockMultiStart = performance.now();
+    await store.saveStepScreenshots('sess_bench_block', 'call_2', multiFrame);
+    const blockMultiMs = performance.now() - blockMultiStart;
+
+    const schedMultiStart = performance.now();
+    const schedMulti = store.scheduleStepScreenshots('sess_bench_async', 'call_2', multiFrame);
+    const schedMultiMs = performance.now() - schedMultiStart;
+    assert.equal(schedMulti.length, 4);
+    assert.ok(
+      schedMultiMs < blockMultiMs,
+      `expected multi-frame schedule (${schedMultiMs.toFixed(2)}ms) < blocking save (${blockMultiMs.toFixed(2)}ms)`,
+    );
+
+    await store.flush();
+
+    // Verify all 5 frames persisted in each session and mkdir ran only once per session (2 total)
+    const asyncFiles = await fsPromises.readdir(join(root, 'sess_bench_async'));
+    assert.equal(asyncFiles.length, 5);
+    assert.equal(mkdirMock.mock.callCount(), 2);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

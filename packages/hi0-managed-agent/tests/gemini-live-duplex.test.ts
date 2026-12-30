@@ -5263,10 +5263,45 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
   });
 
   it('classifies non-retryable Gemini auth and permission errors while keeping transient errors retryable', () => {
-    assert.deepEqual(
-      classifyNonRetryableLiveError({ message: 'API key not valid. Please pass a valid API key.' }),
-      { code: 'invalid_api_key', wsCloseCode: 4401 },
-    );
+    const invalidApiKeyMessages = [
+      'API key not valid. Please pass a valid API key.',
+      'API_KEY_INVALID',
+      'api_key_not_found',
+      'Invalid API key',
+      'Invalid Gemini API key.',
+      'invalid_api_key',
+      'API key expired',
+      'Your API key has expired',
+      'expired api_key',
+      'API key revoked',
+      'API key was revoked',
+      'revoked api-key',
+      'API key disabled',
+      'API key has been disabled',
+      'disabled api key',
+      'Missing API key',
+      'API key is missing',
+      'missing_api_key',
+      'API key required',
+      'gemini_api_key_required',
+      'Google Gemini API key is not configured on the host.',
+      'Google Gemini API key not configured',
+      'unconfigured API key',
+      'Google Gemini API key is unavailable for WebRTC SDP exchange.',
+      'unavailable api key',
+    ];
+    for (const message of invalidApiKeyMessages) {
+      assert.deepEqual(
+        classifyNonRetryableLiveError({ message }),
+        { code: 'invalid_api_key', wsCloseCode: 4401 },
+        `expected invalid_api_key for: ${message}`,
+      );
+      assert.equal(
+        isNonRetryableErrorMessage(message),
+        true,
+        `expected non-retryable for: ${message}`,
+      );
+    }
     assert.deepEqual(
       classifyNonRetryableLiveError({
         code: 1008,
@@ -5318,6 +5353,28 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     assert.equal(classifyNonRetryableLiveError({ code: 1011, message: 'Internal error' }), null);
     assert.equal(isNonRetryableErrorMessage('Unexpected server response: 503'), false);
     assert.equal(isNonRetryableCloseCode(1011, 'handshake timeout'), false);
+
+    const retryableApiKeyMessages = [
+      'Quota exceeded for api key',
+      'Rate limit exceeded for api_key',
+      'RESOURCE_EXHAUSTED: api-key quota limit reached',
+      'Unexpected server response: 503 while validating api key',
+      'Service temporarily unavailable while checking API key',
+      'Temporary credential lookup failure for api_key',
+      'ECONNRESET while refreshing api-key from vault',
+    ];
+    for (const message of retryableApiKeyMessages) {
+      assert.equal(
+        classifyNonRetryableLiveError({ message }),
+        null,
+        `expected retryable (null) for: ${message}`,
+      );
+      assert.equal(
+        isNonRetryableErrorMessage(message),
+        false,
+        `expected retryable (false) for: ${message}`,
+      );
+    }
   });
 
   it('fences WebRTC DataChannel events by bridge attachment, handshakeEpoch, and terminal interaction_id', async () => {
@@ -6109,5 +6166,1354 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     assert.equal(renegotiates.length, 1);
 
     await transport.detach();
+  });
+
+  it('coalesces concurrent exitBootstrapMode() and switchVoice() on WebRTC (both orderings) into one renegotiation without duplicate offers', async () => {
+    // Part A: exitBootstrapMode() starts first, then switchVoice('Puck') arrives while fetch #2 is in flight
+    {
+      const createdBodies: Array<Record<string, unknown>> = [];
+      const abortedSignals: boolean[] = [];
+      let fetch2Started = false;
+      let createSeq = 0;
+
+      const fetchMock: typeof fetch = async (input, init) => {
+        const url = String(input);
+        if (!url.endsWith('/interactions') || init?.method !== 'POST') {
+          return new Response(JSON.stringify({ error: { message: 'unexpected' } }), { status: 404 });
+        }
+        createSeq += 1;
+        const seq = createSeq;
+        createdBodies.push(JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>);
+        const sig = init.signal;
+        if (seq === 2) {
+          fetch2Started = true;
+          return await new Promise<Response>((resolve, reject) => {
+            const onAbort = () => {
+              abortedSignals.push(true);
+              reject(new Error('aborted'));
+            };
+            if (sig?.aborted) {
+              onAbort();
+              return;
+            }
+            sig?.addEventListener('abort', onAbort, { once: true });
+            // Fallback resolve if never aborted (test should fail if reached)
+            const t = setTimeout(() => {
+              abortedSignals.push(false);
+              resolve(
+                new Response(JSON.stringify({ id: `int_rtc_coal_a_${seq}`, status: 'idle' }), {
+                  status: 200,
+                  headers: { 'content-type': 'application/json' },
+                }),
+              );
+            }, 2_000);
+            t.unref?.();
+          });
+        }
+        return new Response(JSON.stringify({ id: `int_rtc_coal_a_${seq}`, status: 'idle' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      };
+
+      const renegotiates: Array<{
+        interactionId: string;
+        model: string;
+        voice: string;
+        handshakeEpoch: number;
+      }> = [];
+      const transport = new GeminiLiveTransport({
+        model: 'gemini-live-1',
+        bootstrapMode: true,
+        bootstrapLocale: 'en',
+        fetchImpl: fetchMock,
+        resolveCredentials: () => ({
+          apiKey: 'AIzaSyFakeWebRtcCoalesceA',
+          baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        }),
+        onWebRtcRenegotiate: (payload) => renegotiates.push(payload),
+      });
+      cleanups.push(() => transport.detach());
+
+      await transport.prepareWebRtcInteraction(
+        { sessionId: 'boot_coal_a', voiceName: 'Aoede' },
+        () => ({ sessionId: 'boot_coal_a', isRunning: false, recentMessages: [] }),
+      );
+      transport.attachWebRtcDataChannelBridge(() => true, { handshakeEpoch: 1 });
+
+      const exitPromise = transport.exitBootstrapMode();
+      await waitForCondition(() => fetch2Started, 1_500, 'bootstrap exit fetch #2 started');
+
+      const switchPromise = transport.switchVoice('Puck', { announce: false });
+      const [exitOk, switchOk] = await Promise.all([exitPromise, switchPromise]);
+
+      assert.equal(exitOk, true);
+      assert.equal(switchOk, true);
+      assert.deepEqual(abortedSignals, [true], 'superseded bootstrap-exit fetch must be aborted');
+      assert.equal(renegotiates.length, 1, 'must emit exactly one renegotiation');
+      assert.equal(renegotiates[0]!.interactionId, 'int_rtc_coal_a_3');
+      assert.equal(renegotiates[0]!.voice, 'Puck');
+      assert.ok(renegotiates[0]!.handshakeEpoch > 1, 'renegotiation must carry advanced epoch');
+      assert.equal(transport.currentVoiceName, 'Puck');
+      const finalBody = createdBodies[2]!;
+      assert.equal(
+        ((finalBody.tools as Array<{ name?: string }>) ?? []).some(
+          (t) => t.name === BOOTSTRAP_IDENTITY_TOOL.name,
+        ),
+        false,
+        'coalesced interaction must omit BOOTSTRAP_IDENTITY_TOOL',
+      );
+      assert.equal(
+        (finalBody.generation_config as { speech_config?: Array<{ voice?: string }> })
+          ?.speech_config?.[0]?.voice,
+        'Puck',
+        'coalesced interaction must use requested voice Puck',
+      );
+      await transport.detach();
+    }
+
+    // Part B: switchVoice('Puck') starts first during bootstrap mode, then exitBootstrapMode() arrives while fetch #2 is in flight
+    {
+      const createdBodies: Array<Record<string, unknown>> = [];
+      const abortedSignals: boolean[] = [];
+      let fetch2Started = false;
+      let createSeq = 0;
+
+      const fetchMock: typeof fetch = async (input, init) => {
+        const url = String(input);
+        if (!url.endsWith('/interactions') || init?.method !== 'POST') {
+          return new Response(JSON.stringify({ error: { message: 'unexpected' } }), { status: 404 });
+        }
+        createSeq += 1;
+        const seq = createSeq;
+        createdBodies.push(JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>);
+        const sig = init.signal;
+        if (seq === 2) {
+          fetch2Started = true;
+          return await new Promise<Response>((resolve, reject) => {
+            const onAbort = () => {
+              abortedSignals.push(true);
+              reject(new Error('aborted'));
+            };
+            if (sig?.aborted) {
+              onAbort();
+              return;
+            }
+            sig?.addEventListener('abort', onAbort, { once: true });
+            const t = setTimeout(() => {
+              abortedSignals.push(false);
+              resolve(
+                new Response(JSON.stringify({ id: `int_rtc_coal_b_${seq}`, status: 'idle' }), {
+                  status: 200,
+                  headers: { 'content-type': 'application/json' },
+                }),
+              );
+            }, 2_000);
+            t.unref?.();
+          });
+        }
+        return new Response(JSON.stringify({ id: `int_rtc_coal_b_${seq}`, status: 'idle' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      };
+
+      const renegotiates: Array<{
+        interactionId: string;
+        model: string;
+        voice: string;
+        handshakeEpoch: number;
+      }> = [];
+      const transport = new GeminiLiveTransport({
+        model: 'gemini-live-1',
+        bootstrapMode: true,
+        bootstrapLocale: 'en',
+        fetchImpl: fetchMock,
+        resolveCredentials: () => ({
+          apiKey: 'AIzaSyFakeWebRtcCoalesceB',
+          baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        }),
+        onWebRtcRenegotiate: (payload) => renegotiates.push(payload),
+      });
+      cleanups.push(() => transport.detach());
+
+      await transport.prepareWebRtcInteraction(
+        { sessionId: 'boot_coal_b', voiceName: 'Aoede' },
+        () => ({ sessionId: 'boot_coal_b', isRunning: false, recentMessages: [] }),
+      );
+      transport.attachWebRtcDataChannelBridge(() => true, { handshakeEpoch: 1 });
+
+      const switchPromise = transport.switchVoice('Puck', { announce: false });
+      await waitForCondition(() => fetch2Started, 1_500, 'voice switch fetch #2 started');
+
+      const exitPromise = transport.exitBootstrapMode();
+      const [switchOk, exitOk] = await Promise.all([switchPromise, exitPromise]);
+
+      assert.equal(switchOk, true);
+      assert.equal(exitOk, true);
+      assert.deepEqual(
+        abortedSignals,
+        [true],
+        'superseded bootstrap-mode voice-switch fetch must be aborted',
+      );
+      assert.equal(renegotiates.length, 1, 'must emit exactly one renegotiation');
+      assert.equal(renegotiates[0]!.interactionId, 'int_rtc_coal_b_3');
+      assert.equal(renegotiates[0]!.voice, 'Puck');
+      assert.equal(transport.currentVoiceName, 'Puck');
+      const finalBody = createdBodies[2]!;
+      assert.equal(
+        ((finalBody.tools as Array<{ name?: string }>) ?? []).some(
+          (t) => t.name === BOOTSTRAP_IDENTITY_TOOL.name,
+        ),
+        false,
+        'coalesced interaction must omit BOOTSTRAP_IDENTITY_TOOL',
+      );
+      assert.equal(
+        (finalBody.generation_config as { speech_config?: Array<{ voice?: string }> })
+          ?.speech_config?.[0]?.voice,
+        'Puck',
+      );
+      await transport.detach();
+    }
+  });
+
+  it('delivers DataChannel events on old interactionId while replacement WebRTC interaction prepares and fences stale events after atomic commit', async () => {
+    let createSeq = 0;
+    let releaseSecondFetch: (() => void) | null = null;
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (!url.endsWith('/interactions') || init?.method !== 'POST') {
+        return new Response(JSON.stringify({ error: { message: 'unexpected' } }), { status: 404 });
+      }
+      createSeq += 1;
+      const seq = createSeq;
+      if (seq === 2) {
+        await new Promise<void>((resolve) => {
+          releaseSecondFetch = resolve;
+        });
+      }
+      return new Response(JSON.stringify({ id: `int_rtc_midswap_${seq}`, status: 'idle' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+
+    const renegotiates: Array<{ interactionId: string; voice: string; handshakeEpoch: number }> = [];
+    const transport = new GeminiLiveTransport({
+      model: 'gemini-live-1',
+      fetchImpl: fetchMock,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeWebRtcMidSwap',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+      onWebRtcRenegotiate: (payload) => renegotiates.push(payload),
+    });
+    cleanups.push(() => transport.detach());
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    transport.subscribe((ev) => events.push(ev));
+
+    await transport.prepareWebRtcInteraction(
+      { sessionId: 'sess_midswap_1', voiceName: 'Aoede' },
+      () => ({ sessionId: 'sess_midswap_1', isRunning: false, recentMessages: [] }),
+    );
+    transport.attachWebRtcDataChannelBridge(() => true, { handshakeEpoch: 1 });
+    assert.equal(transport.currentInteractionId, 'int_rtc_midswap_1');
+
+    const switchPromise = transport.switchVoice('Puck', { announce: false });
+    await waitForCondition(
+      () => releaseSecondFetch !== null,
+      1_500,
+      'replacement WebRTC interaction fetch started',
+    );
+
+    // Active state must NOT be overwritten while replacement interaction is still preparing
+    assert.equal(transport.currentInteractionId, 'int_rtc_midswap_1');
+    assert.equal(transport.currentVoiceName, 'Aoede');
+
+    // DataChannel event arriving on the still-connected old interactionId MUST be delivered
+    transport.handleExternalUpstreamEvent(
+      {
+        event_type: 'output.transcript.delta',
+        id: 'tr_midswap_1',
+        source: 'model',
+        delta: 'Still listening cleanly',
+      },
+      { handshakeEpoch: 1, interactionId: 'int_rtc_midswap_1' },
+    );
+    const midSwapTranscripts = events.filter(
+      (e) => e.type === 'audio.transcript.output' && e.delta === 'Still listening cleanly',
+    );
+    assert.equal(
+      midSwapTranscripts.length,
+      1,
+      'live DataChannel events on old interactionId must still reach handleUpstreamEvent mid-swap',
+    );
+
+    // Complete preparation -> atomic commit + detach + renegotiate
+    releaseSecondFetch!();
+    assert.equal(await switchPromise, true);
+    assert.equal(renegotiates.length, 1);
+    assert.equal(renegotiates[0]!.interactionId, 'int_rtc_midswap_2');
+    assert.equal(transport.currentInteractionId, 'int_rtc_midswap_2');
+    assert.equal(transport.currentVoiceName, 'Puck');
+
+    // Late event on old interactionId after handoff must be rejected
+    transport.handleExternalUpstreamEvent(
+      {
+        event_type: 'output.transcript.delta',
+        id: 'tr_midswap_stale',
+        source: 'model',
+        delta: 'Stale after commit',
+      },
+      { handshakeEpoch: 1, interactionId: 'int_rtc_midswap_1' },
+    );
+    assert.equal(
+      events.some((e) => e.type === 'audio.transcript.output' && e.delta === 'Stale after commit'),
+      false,
+      'stale events after atomic commit and detach must be rejected',
+    );
+    await transport.detach();
+  });
+
+  it('recovers from transient WebRTC bootstrap exit failure at the next idle turn boundary without interrupting speech', async () => {
+    let createSeq = 0;
+    const createdBodies: Array<Record<string, unknown>> = [];
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (!url.endsWith('/interactions') || init?.method !== 'POST') {
+        return new Response(JSON.stringify({ error: { message: 'unexpected' } }), { status: 404 });
+      }
+      createSeq += 1;
+      createdBodies.push(JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>);
+      if (createSeq === 2) {
+        return new Response(JSON.stringify({ error: { message: 'Transient 503' } }), {
+          status: 503,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ id: `int_rtc_retry_${createSeq}`, status: 'idle' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+
+    const renegotiates: Array<{ interactionId: string; voice: string; handshakeEpoch: number }> = [];
+    const transport = new GeminiLiveTransport({
+      model: 'gemini-live-1',
+      bootstrapMode: true,
+      bootstrapLocale: 'en',
+      fetchImpl: fetchMock,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeWebRtcBootRetry',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+      onWebRtcRenegotiate: (payload) => renegotiates.push(payload),
+    });
+    cleanups.push(() => transport.detach());
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    transport.subscribe((ev) => events.push(ev));
+
+    await transport.prepareWebRtcInteraction(
+      { sessionId: 'boot_retry_1', voiceName: 'Aoede' },
+      () => ({ sessionId: 'boot_retry_1', isRunning: false, recentMessages: [] }),
+    );
+    transport.attachWebRtcDataChannelBridge(() => true, { handshakeEpoch: 1 });
+    assert.equal(transport.currentInteractionId, 'int_rtc_retry_1');
+
+    // First bootstrap exit attempt fails with 503 -> active call stays open and pending flag is preserved
+    const firstExit = await transport.exitBootstrapMode();
+    assert.equal(firstExit, false);
+    assert.equal(transport.state, 'connected');
+    assert.equal(transport.connected, true);
+    assert.equal(transport.currentInteractionId, 'int_rtc_retry_1');
+    assert.equal(renegotiates.length, 0);
+    assert.equal(events.some((e) => e.type === 'audio.closed'), false);
+
+    // Active speech must NOT be interrupted by a retry
+    transport.handleExternalUpstreamEvent(
+      { event_type: 'output.audio.start', mime_type: 'audio/pcm;rate=24000' },
+      { handshakeEpoch: 1, interactionId: 'int_rtc_retry_1' },
+    );
+    assert.equal(createSeq, 2, 'must not retry while assistant is actively speaking');
+
+    // Next idle turn boundary (audio stop) automatically retries and succeeds
+    transport.handleExternalUpstreamEvent(
+      { event_type: 'output.audio.stop' },
+      { handshakeEpoch: 1, interactionId: 'int_rtc_retry_1' },
+    );
+    await waitForCondition(
+      () => renegotiates.length === 1,
+      1_500,
+      'bootstrap exit retry succeeded at next idle turn boundary',
+    );
+    assert.equal(renegotiates[0]!.interactionId, 'int_rtc_retry_3');
+    assert.equal(transport.currentInteractionId, 'int_rtc_retry_3');
+    assert.equal(
+      ((createdBodies[2]!.tools as Array<{ name?: string }>) ?? []).some(
+        (t) => t.name === BOOTSTRAP_IDENTITY_TOOL.name,
+      ),
+      false,
+      'retried interaction must exit bootstrap mode',
+    );
+    await transport.detach();
+  });
+
+  it('bounds repeated WebRTC bootstrap exit retries with backoff and allows recovery on fresh bridge attach', async () => {
+    let createSeq = 0;
+    let shouldFail = true;
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (!url.endsWith('/interactions') || init?.method !== 'POST') {
+        return new Response(JSON.stringify({ error: { message: 'unexpected' } }), { status: 404 });
+      }
+      createSeq += 1;
+      if (createSeq === 1) {
+        return new Response(JSON.stringify({ id: 'int_rtc_backoff_1', status: 'idle' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (shouldFail) {
+        return new Response(JSON.stringify({ error: { message: 'Still 503' } }), {
+          status: 503,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ id: `int_rtc_backoff_${createSeq}`, status: 'idle' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+
+    const renegotiates: Array<{ interactionId: string; handshakeEpoch: number }> = [];
+    const transport = new GeminiLiveTransport({
+      model: 'gemini-live-1',
+      bootstrapMode: true,
+      bootstrapLocale: 'en',
+      fetchImpl: fetchMock,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeWebRtcBackoff',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+      onWebRtcRenegotiate: (payload) => renegotiates.push(payload),
+    });
+    cleanups.push(() => transport.detach());
+
+    await transport.prepareWebRtcInteraction(
+      { sessionId: 'boot_backoff_1', voiceName: 'Aoede' },
+      () => ({ sessionId: 'boot_backoff_1', isRunning: false, recentMessages: [] }),
+    );
+    transport.attachWebRtcDataChannelBridge(() => true, { handshakeEpoch: 1 });
+
+    // 1st failure (count=1, nextRetryAt=0 so next turn boundary retries once)
+    assert.equal(await transport.exitBootstrapMode(), false);
+    assert.equal(createSeq, 2);
+
+    // 2nd failure on immediate idle turn boundary -> enters backoff cooldown
+    transport.handleExternalUpstreamEvent(
+      { event_type: 'output.audio.stop' },
+      { handshakeEpoch: 1, interactionId: 'int_rtc_backoff_1' },
+    );
+    await waitForCondition(() => createSeq === 3, 1_500, 'second attempt ran');
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Rapid subsequent idle turn boundaries during backoff must NOT hammer the network
+    for (let i = 0; i < 4; i += 1) {
+      transport.handleExternalUpstreamEvent(
+        { event_type: 'output.audio.stop' },
+        { handshakeEpoch: 1, interactionId: 'int_rtc_backoff_1' },
+      );
+    }
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(createSeq, 3, 'backoff cooldown must prevent tight retry loops');
+    assert.equal(renegotiates.length, 0);
+
+    // Fresh bridge attach resets backoff and recovers once upstream is healthy
+    shouldFail = false;
+    transport.attachWebRtcDataChannelBridge(() => true, { emitReady: false, handshakeEpoch: 4 });
+    await waitForCondition(
+      () => renegotiates.length === 1,
+      1_500,
+      'bootstrap exit recovered on fresh bridge attach',
+    );
+    assert.equal(renegotiates[0]!.interactionId, 'int_rtc_backoff_4');
+    await transport.detach();
+  });
+
+  it('never short-circuits switchVoice() retry when active WebRTC session did not apply the requested voice', async () => {
+    let createSeq = 0;
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (!url.endsWith('/interactions') || init?.method !== 'POST') {
+        return new Response(JSON.stringify({ error: { message: 'unexpected' } }), { status: 404 });
+      }
+      createSeq += 1;
+      if (createSeq === 2) {
+        return new Response(JSON.stringify({ error: { message: 'Upstream 503' } }), {
+          status: 503,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ id: `int_rtc_voice_retry_${createSeq}`, status: 'idle' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+
+    const renegotiates: Array<{ interactionId: string; voice: string }> = [];
+    const transport = new GeminiLiveTransport({
+      model: 'gemini-live-1',
+      fetchImpl: fetchMock,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeWebRtcVoiceRetry',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+      onWebRtcRenegotiate: (payload) => renegotiates.push(payload),
+    });
+    cleanups.push(() => transport.detach());
+
+    await transport.prepareWebRtcInteraction(
+      { sessionId: 'sess_voice_retry', voiceName: 'Aoede' },
+      () => ({ sessionId: 'sess_voice_retry', isRunning: false, recentMessages: [] }),
+    );
+    transport.attachWebRtcDataChannelBridge(() => true, { handshakeEpoch: 1 });
+
+    // Failed voice switch leaves active voice at Aoede
+    assert.equal(await transport.switchVoice('Puck', { announce: false }), false);
+    assert.equal(transport.currentVoiceName, 'Aoede');
+    assert.equal(renegotiates.length, 0);
+
+    // Even if attachedOptions.voiceName were stale/divergent, retry must NOT short-circuit
+    (transport as unknown as { attachedOptions: { voiceName?: string } }).attachedOptions.voiceName =
+      'Puck';
+    assert.equal(await transport.switchVoice('Puck', { announce: false }), true);
+    assert.equal(renegotiates.length, 1);
+    assert.equal(renegotiates[0]!.interactionId, 'int_rtc_voice_retry_3');
+    assert.equal(renegotiates[0]!.voice, 'Puck');
+    await transport.detach();
+  });
+
+  it('queues function_result and mid-session input when externalEventSender returns false or throws, without queuing oversized payloads', async () => {
+    const fetchMock: typeof fetch = async () =>
+      new Response(JSON.stringify({ id: 'int_fail_queue_1', status: 'idle' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    let resolveTool1!: (val: Record<string, unknown>) => void;
+    let resolveTool2!: (val: Record<string, unknown>) => void;
+    let observeCall = 0;
+
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-1',
+      fetchImpl: fetchMock,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeFailQueueKey',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+      workerBridge: {
+        dispatchOrSteer: async () => ({
+          accepted: true,
+          sessionId: 'msess_fail_queue',
+          action: 'dispatched' as const,
+          status: 'running',
+        }),
+        stopWorker: async () => ({
+          stopped: false,
+          sessionId: 'msess_fail_queue',
+          status: 'idle',
+        }),
+        uiObserve: () => {
+          observeCall += 1;
+          return new Promise<Record<string, unknown>>((resolve) => {
+            if (observeCall === 1) resolveTool1 = resolve;
+            else resolveTool2 = resolve;
+          });
+        },
+      },
+    });
+    cleanups.push(() => transport.detach());
+
+    await transport.prepareWebRtcInteraction(
+      { sessionId: 'msess_fail_queue', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_fail_queue', isRunning: false, recentMessages: [] }),
+    );
+
+    // 1. Sender returns false (e.g., epoch mismatch) during executeToolCall -> detaches stale sender and queues function_result
+    let senderShouldFail = false;
+    const dc1Sent: Array<Record<string, unknown>> = [];
+    transport.attachWebRtcDataChannelBridge((payload) => {
+      if (senderShouldFail) return false;
+      dc1Sent.push(payload);
+      return true;
+    });
+
+    transport.handleExternalUpstreamEvent({
+      event_type: 'function_call',
+      call_id: 'call_epoch_shift_1',
+      name: 'ui_observe',
+      arguments: { query: 'first' },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    senderShouldFail = true;
+    resolveTool1({ ok: true, step: 'after_epoch_shift' });
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(dc1Sent.length, 0);
+    assert.equal(transport.connected, false);
+    assert.equal(transport.state, 'connecting');
+    assert.equal(transport.canAcceptSystemEvents(), true);
+
+    // Next bridge attach flushes queued function_result
+    const dc2Sent: Array<Record<string, unknown>> = [];
+    let senderShouldThrow = false;
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        if (senderShouldThrow) throw new Error('DataChannel closing');
+        dc2Sent.push(payload);
+        return true;
+      },
+      { emitReady: false },
+    );
+    assert.equal(dc2Sent.length, 1);
+    assert.equal(dc2Sent[0]?.event_type, 'function_result');
+    assert.equal(dc2Sent[0]?.call_id, 'call_epoch_shift_1');
+
+    // 2. Sender throws during executeToolCall and sendMidSessionInput -> detaches sender and queues both
+    transport.handleExternalUpstreamEvent({
+      event_type: 'function_call',
+      call_id: 'call_throw_2',
+      name: 'ui_observe',
+      arguments: { query: 'second' },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    senderShouldThrow = true;
+    resolveTool2({ ok: true, step: 'after_throw' });
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(transport.connected, false);
+    assert.equal(transport.state, 'connecting');
+    assert.equal(transport.sendMidSessionInput('Queued after throw', 'queue'), true);
+
+    const dc3Sent: Array<Record<string, unknown>> = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        dc3Sent.push(payload);
+        return true;
+      },
+      { emitReady: false },
+    );
+    assert.equal(dc3Sent.length, 2);
+    assert.equal(dc3Sent[0]?.event_type, 'function_result');
+    assert.equal(dc3Sent[0]?.call_id, 'call_throw_2');
+    assert.equal(dc3Sent[1]?.event_type, 'input');
+
+    // 3. Oversized payload failing budgetWebRtcPayload must NOT detach sender or enqueue
+    // Force a tiny maxMessageSize where an uncompactable custom payload fails budget validation
+    const dc4Sent: Array<Record<string, unknown>> = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        dc4Sent.push(payload);
+        return true;
+      },
+      { emitReady: false, maxMessageSize: 1_024 },
+    );
+    const oversizedUncompactable = (
+      transport as unknown as {
+        sendOrQueueWebRtcPayload: (p: Record<string, unknown>) => boolean;
+        pendingWebRtcEvents: unknown[];
+      }
+    ).sendOrQueueWebRtcPayload({
+      event_type: 'custom.oversized',
+      blob: 'X'.repeat(2_048),
+    });
+    assert.equal(oversizedUncompactable, false);
+    assert.equal(transport.connected, true, 'Oversized payload must not detach healthy sender');
+    assert.equal(
+      (transport as unknown as { pendingWebRtcEvents: unknown[] }).pendingWebRtcEvents.length,
+      0,
+      'Oversized payload must not be enqueued',
+    );
+
+    // 4. suspendWebRtcDataChannelBridge() detaches bridge and preserves queued items; resetWebRtcBridgeOnly clears them
+    transport.suspendWebRtcDataChannelBridge();
+    assert.equal(transport.connected, false);
+    assert.equal(transport.state, 'connecting');
+    assert.equal(transport.canAcceptSystemEvents(), true);
+    assert.equal(transport.sendMidSessionInput('Preserved across suspend', 'queue'), true);
+    transport.suspendWebRtcDataChannelBridge(); // idempotent
+    assert.equal(
+      (transport as unknown as { pendingWebRtcEvents: unknown[] }).pendingWebRtcEvents.length,
+      1,
+    );
+
+    transport.resetWebRtcBridgeOnly();
+    assert.equal(transport.canAcceptSystemEvents(), false);
+    assert.equal(
+      (transport as unknown as { pendingWebRtcEvents: unknown[] }).pendingWebRtcEvents.length,
+      0,
+    );
+    await transport.detach();
+  });
+
+  it('preserves unsent items and exact pendingWebRtcEventBytes when flushWebRtcRenegotiationQueue hits false, throw, or sender swap, and skips superseded interactionId items', async () => {
+    const fetchMock: typeof fetch = async () =>
+      new Response(JSON.stringify({ id: 'int_flush_safe_1', status: 'idle' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-1',
+      fetchImpl: fetchMock,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeFlushSafeKey',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+    });
+    cleanups.push(() => transport.detach());
+
+    const internals = transport as unknown as {
+      pendingWebRtcEvents: Array<{
+        payload: Record<string, unknown>;
+        byteLength: number;
+        interactionId: string | null;
+      }>;
+      pendingWebRtcEventBytes: number;
+    };
+
+    const assertExactByteCount = () => {
+      const expected = internals.pendingWebRtcEvents.reduce((sum, item) => sum + item.byteLength, 0);
+      assert.equal(
+        internals.pendingWebRtcEventBytes,
+        expected,
+        'pendingWebRtcEventBytes must exactly match sum of remaining queued items',
+      );
+    };
+
+    await transport.prepareWebRtcInteraction(
+      { sessionId: 'msess_flush_safe', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_flush_safe', isRunning: false, recentMessages: [] }),
+    );
+    transport.attachWebRtcDataChannelBridge(() => true);
+
+    // 1. False return on item 1 -> items 1 and 2 remain with exact byte count and flush on next attach
+    transport.suspendWebRtcDataChannelBridge();
+    assert.equal(transport.sendMidSessionInput('msg-0', 'queue'), true);
+    assert.equal(transport.sendMidSessionInput('msg-1', 'queue'), true);
+    assert.equal(transport.sendMidSessionInput('msg-2', 'queue'), true);
+    assert.equal(internals.pendingWebRtcEvents.length, 3);
+    assertExactByteCount();
+
+    const sentBeforeFalse: string[] = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        const text = (payload.content as Array<{ text: string }>)[0]?.text ?? '';
+        if (text === 'msg-1') return false;
+        sentBeforeFalse.push(text);
+        return true;
+      },
+      { emitReady: false },
+    );
+    assert.deepEqual(sentBeforeFalse, ['msg-0']);
+    assert.equal(internals.pendingWebRtcEvents.length, 2);
+    assertExactByteCount();
+    assert.equal(transport.connected, false);
+    assert.equal(transport.state, 'connecting');
+
+    const sentAfterFalse: string[] = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        sentAfterFalse.push((payload.content as Array<{ text: string }>)[0]?.text ?? '');
+        return true;
+      },
+      { emitReady: false },
+    );
+    assert.deepEqual(sentAfterFalse, ['msg-1', 'msg-2']);
+    assert.equal(internals.pendingWebRtcEvents.length, 0);
+    assert.equal(internals.pendingWebRtcEventBytes, 0);
+
+    // 2. Thrown error on item 1 -> items 1 and 2 remain with exact byte count and flush on next attach
+    transport.suspendWebRtcDataChannelBridge();
+    assert.equal(transport.sendMidSessionInput('throw-0', 'queue'), true);
+    assert.equal(transport.sendMidSessionInput('throw-1', 'queue'), true);
+    assert.equal(transport.sendMidSessionInput('throw-2', 'queue'), true);
+
+    const sentBeforeThrow: string[] = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        const text = (payload.content as Array<{ text: string }>)[0]?.text ?? '';
+        if (text === 'throw-1') throw new Error('DC send failed');
+        sentBeforeThrow.push(text);
+        return true;
+      },
+      { emitReady: false },
+    );
+    assert.deepEqual(sentBeforeThrow, ['throw-0']);
+    assert.equal(internals.pendingWebRtcEvents.length, 2);
+    assertExactByteCount();
+
+    const sentAfterThrow: string[] = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        sentAfterThrow.push((payload.content as Array<{ text: string }>)[0]?.text ?? '');
+        return true;
+      },
+      { emitReady: false },
+    );
+    assert.deepEqual(sentAfterThrow, ['throw-1', 'throw-2']);
+    assert.equal(internals.pendingWebRtcEvents.length, 0);
+    assert.equal(internals.pendingWebRtcEventBytes, 0);
+
+    // 3. Sender swap mid-flush -> unsent items remain with exact byte count and flush on next attach
+    transport.suspendWebRtcDataChannelBridge();
+    assert.equal(transport.sendMidSessionInput('swap-0', 'queue'), true);
+    assert.equal(transport.sendMidSessionInput('swap-1', 'queue'), true);
+    assert.equal(transport.sendMidSessionInput('swap-2', 'queue'), true);
+
+    const sentBeforeSwap: string[] = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        const text = (payload.content as Array<{ text: string }>)[0]?.text ?? '';
+        sentBeforeSwap.push(text);
+        if (text === 'swap-0') {
+          transport.suspendWebRtcDataChannelBridge();
+        }
+        return true;
+      },
+      { emitReady: false },
+    );
+    assert.deepEqual(sentBeforeSwap, ['swap-0']);
+    assert.equal(internals.pendingWebRtcEvents.length, 2);
+    assertExactByteCount();
+
+    // 4. Superseded interactionId items are skipped while active interactionId items replay in FIFO order
+    const stalePayload = {
+      event_type: 'input',
+      content: [{ type: 'text', text: 'stale-interaction-msg' }],
+      mode: 'queue',
+    };
+    const staleBytes = Buffer.byteLength(JSON.stringify(stalePayload), 'utf8');
+    internals.pendingWebRtcEvents.unshift({
+      payload: stalePayload,
+      byteLength: staleBytes,
+      interactionId: 'int_superseded_0',
+    });
+    internals.pendingWebRtcEventBytes += staleBytes;
+    assertExactByteCount();
+
+    const sentAfterSwap: string[] = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        sentAfterSwap.push((payload.content as Array<{ text: string }>)[0]?.text ?? '');
+        return true;
+      },
+      { emitReady: false },
+    );
+    assert.deepEqual(sentAfterSwap, ['swap-1', 'swap-2']);
+    assert.equal(internals.pendingWebRtcEvents.length, 0);
+    assert.equal(internals.pendingWebRtcEventBytes, 0);
+
+    await transport.detach();
+  });
+
+  it('accepts notifySystemEvent during requires_reconnection, bootstrap exit, and voice switch, recording milestones and flushing on reconnect while preserving duplex-1 fallback', async () => {
+    let createSeq = 0;
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/interactions') && init?.method === 'POST') {
+        createSeq += 1;
+        return new Response(JSON.stringify({ id: `int_sys_ev_${createSeq}`, status: 'idle' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ error: { message: 'unexpected' } }), { status: 404 });
+    };
+
+    const milestones: string[] = [];
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-1',
+      bootstrapMode: true,
+      bootstrapLocale: 'en',
+      fetchImpl: fetchMock,
+      onMilestone: (m) => milestones.push(m.summary),
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeSysEvKey',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+    });
+    cleanups.push(() => transport.detach());
+
+    await transport.prepareWebRtcInteraction(
+      { sessionId: 'msess_sys_ev', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_sys_ev', isRunning: false, recentMessages: [] }),
+    );
+    transport.attachWebRtcDataChannelBridge(() => true);
+
+    // 1. During interaction.requires_reconnection
+    transport.handleExternalUpstreamEvent({ event_type: 'interaction.requires_reconnection' });
+    assert.equal(transport.connected, false);
+    assert.equal(transport.canAcceptSystemEvents(), true);
+    assert.equal(transport.notifySystemEvent('[Worker] Build completed during reconnect'), true);
+    assert.ok(milestones.includes('[Worker] Build completed during reconnect'));
+
+    const flushedAfterReconnect: Array<Record<string, unknown>> = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        flushedAfterReconnect.push(payload);
+        return true;
+      },
+      { emitReady: false },
+    );
+    assert.equal(flushedAfterReconnect.length, 1);
+    assert.equal(flushedAfterReconnect[0]?.event_type, 'input');
+    assert.equal(
+      (flushedAfterReconnect[0]?.content as Array<{ text: string }>)[0]?.text,
+      '[Worker] Build completed during reconnect',
+    );
+
+    // Complete the flushed mid-session reply turn before testing the bootstrap exit renegotiation window
+    transport.handleExternalUpstreamEvent({
+      event_type: 'interaction.status_update',
+      status: 'idle',
+    });
+
+    // 2. During bootstrap exit renegotiation window
+    const exited = await transport.exitBootstrapMode();
+    assert.equal(exited, true);
+    assert.equal(transport.connected, false);
+    assert.equal(transport.canAcceptSystemEvents(), true);
+    assert.equal(transport.notifySystemEvent('[Bootstrap] User typed during exit'), true);
+    assert.ok(milestones.includes('[Bootstrap] User typed during exit'));
+
+    const flushedAfterBootstrap: Array<Record<string, unknown>> = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        flushedAfterBootstrap.push(payload);
+        return true;
+      },
+      { emitReady: false },
+    );
+    assert.equal(flushedAfterBootstrap.length, 1);
+    assert.equal(
+      (flushedAfterBootstrap[0]?.content as Array<{ text: string }>)[0]?.text,
+      '[Bootstrap] User typed during exit',
+    );
+
+    // 3. During voice switch renegotiation window
+    const switched = await transport.switchVoice('Puck', { announce: false });
+    assert.equal(switched, true);
+    assert.equal(transport.connected, false);
+    assert.equal(transport.canAcceptSystemEvents(), true);
+    assert.equal(transport.notifySystemEvent('[VoiceSwitch] Worker milestone arrived', { immediate: true }), true);
+    assert.ok(milestones.includes('[VoiceSwitch] Worker milestone arrived'));
+
+    const flushedAfterVoiceSwitch: Array<Record<string, unknown>> = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        flushedAfterVoiceSwitch.push(payload);
+        return true;
+      },
+      { emitReady: false },
+    );
+    assert.equal(flushedAfterVoiceSwitch.length, 1);
+    assert.equal(flushedAfterVoiceSwitch[0]?.mode, 'immediate');
+    assert.equal(
+      (flushedAfterVoiceSwitch[0]?.content as Array<{ text: string }>)[0]?.text,
+      '[VoiceSwitch] Worker milestone arrived',
+    );
+
+    await transport.detach();
+
+    // 4. gemini-live-duplex-1 still records milestones/piggybacks without emitting illegal input frames
+    const duplexMilestones: string[] = [];
+    const duplexTransport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-duplex-1',
+      fetchImpl: fetchMock,
+      onMilestone: (m) => duplexMilestones.push(m.summary),
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeDuplexSysEvKey',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+    });
+    cleanups.push(() => duplexTransport.detach());
+
+    await duplexTransport.prepareWebRtcInteraction(
+      { sessionId: 'msess_duplex_sys_ev', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_duplex_sys_ev', isRunning: false, recentMessages: [] }),
+    );
+    duplexTransport.attachWebRtcDataChannelBridge(() => true);
+    duplexTransport.handleExternalUpstreamEvent({ event_type: 'interaction.requires_reconnection' });
+    assert.equal(duplexTransport.notifySystemEvent('[Duplex] Background task done'), true);
+    assert.ok(duplexMilestones.includes('[Duplex] Background task done'));
+
+    const duplexSent: Array<Record<string, unknown>> = [];
+    duplexTransport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        duplexSent.push(payload);
+        return true;
+      },
+      { emitReady: false },
+    );
+    assert.equal(
+      duplexSent.some((p) => p.event_type === 'input'),
+      false,
+      'gemini-live-duplex-1 must never emit illegal mid-session input frames on reconnect',
+    );
+
+    await duplexTransport.detach();
+  });
+
+  it('exitBootstrapMode() waits when notifySystemEvent() runs right before it on WebRTC and swaps after audio.turn_idle or safety timeout', async () => {
+    const createdBodies: Array<Record<string, unknown>> = [];
+    let createSeq = 0;
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/interactions') && init?.method === 'POST') {
+        createSeq += 1;
+        createdBodies.push(JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>);
+        return new Response(JSON.stringify({ id: `int_rtc_defer_${createSeq}`, status: 'idle' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ error: { message: 'unexpected' } }), { status: 404 });
+    };
+
+    // Part 1: notifySystemEvent right before exitBootstrapMode defers swap until audio.turn_idle
+    const sentFramesA: Array<Record<string, unknown>> = [];
+    const renegotiatesA: Array<{ interactionId: string }> = [];
+    const eventsA: ManagedDuplexAudioEvent[] = [];
+    const transportA = new GeminiLiveTransport({
+      model: 'gemini-live-1',
+      bootstrapMode: true,
+      bootstrapLocale: 'en',
+      pendingMidSessionReplyTimeoutMs: 5_000,
+      fetchImpl: fetchMock,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeWebRtcDeferIdle',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+      onWebRtcRenegotiate: (payload) => renegotiatesA.push({ interactionId: payload.interactionId }),
+    });
+    cleanups.push(() => transportA.detach());
+    transportA.subscribe((ev) => eventsA.push(ev));
+
+    await transportA.prepareWebRtcInteraction(
+      { sessionId: 'bootstrap_defer_1', voiceName: 'Aoede' },
+      () => ({ sessionId: 'bootstrap_defer_1', isRunning: false, recentMessages: [] }),
+    );
+    transportA.attachWebRtcDataChannelBridge((payload) => {
+      sentFramesA.push(payload);
+      return true;
+    });
+
+    const notified = transportA.notifySystemEvent(
+      'System update: "Daily Briefing" is already generating on screen.',
+    );
+    assert.equal(notified, true);
+    assert.equal(sentFramesA.length, 1);
+    assert.equal(sentFramesA[0]!.event_type, 'input');
+
+    const exitedA = await transportA.exitBootstrapMode();
+    assert.equal(exitedA, true);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(
+      renegotiatesA.length,
+      0,
+      'exitBootstrapMode must wait for pending mid-session reply before tearing down WebRTC',
+    );
+    assert.equal(transportA.state, 'connected');
+
+    // Upstream emits interaction.status_update(status: 'idle') -> emits audio.turn_idle and swaps
+    transportA.handleExternalUpstreamEvent({
+      event_type: 'interaction.status_update',
+      status: 'idle',
+    });
+    await waitForCondition(
+      () =>
+        eventsA.some((ev) => ev.type === 'audio.turn_idle') && renegotiatesA.length === 1,
+      1_500,
+      'deferred bootstrap-exit swap runs after audio.turn_idle',
+    );
+    assert.equal(renegotiatesA[0]!.interactionId, 'int_rtc_defer_2');
+    await transportA.detach();
+
+    // Part 2: Silent upstream model (no audio/status ever arrives) -> safety timeout clears guard and swaps
+    const renegotiatesB: Array<{ interactionId: string }> = [];
+    const transportB = new GeminiLiveTransport({
+      model: 'gemini-live-1',
+      bootstrapMode: true,
+      bootstrapLocale: 'en',
+      pendingMidSessionReplyTimeoutMs: 60,
+      fetchImpl: fetchMock,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeWebRtcDeferTimeout',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+      onWebRtcRenegotiate: (payload) => renegotiatesB.push({ interactionId: payload.interactionId }),
+    });
+    cleanups.push(() => transportB.detach());
+
+    await transportB.prepareWebRtcInteraction(
+      { sessionId: 'bootstrap_defer_timeout_1', voiceName: 'Aoede' },
+      () => ({ sessionId: 'bootstrap_defer_timeout_1', isRunning: false, recentMessages: [] }),
+    );
+    transportB.attachWebRtcDataChannelBridge(() => true);
+
+    assert.equal(
+      transportB.notifySystemEvent('System update: card is generating.'),
+      true,
+    );
+    assert.equal(await transportB.exitBootstrapMode(), true);
+    assert.equal(renegotiatesB.length, 0, 'Must wait before safety timeout elapses');
+
+    await waitForCondition(
+      () => renegotiatesB.length === 1,
+      1_500,
+      'safety timeout clears pending-reply guard and completes bootstrap-exit swap',
+    );
+    assert.equal(renegotiatesB[0]!.interactionId, 'int_rtc_defer_4');
+    await transportB.detach();
+  });
+
+  it('runPendingBootstrapExitSwap() aborts teardown and stays pending if model audio or mid-session input arrives while prepareWebRtcInteraction is in flight', async () => {
+    let createSeq = 0;
+    let releaseSecondCreate: () => void = () => {};
+    let resolveSecondStarted!: () => void;
+    const secondCreateStarted = new Promise<void>((resolve) => {
+      resolveSecondStarted = resolve;
+    });
+
+    let releaseFifthCreate: () => void = () => {};
+    let resolveFifthStarted!: () => void;
+    const fifthCreateStarted = new Promise<void>((resolve) => {
+      resolveFifthStarted = resolve;
+    });
+
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/interactions') && init?.method === 'POST') {
+        createSeq += 1;
+        const seq = createSeq;
+        if (seq === 2) {
+          resolveSecondStarted();
+          await new Promise<void>((resolve) => {
+            releaseSecondCreate = resolve;
+          });
+        } else if (seq === 5) {
+          resolveFifthStarted();
+          await new Promise<void>((resolve) => {
+            releaseFifthCreate = resolve;
+          });
+        }
+        return new Response(JSON.stringify({ id: `int_rtc_inflight_${seq}`, status: 'idle' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ error: { message: 'unexpected' } }), { status: 404 });
+    };
+
+    // Case 1: Model audio arrives while prepareWebRtcInteraction is in flight
+    const renegotiatesA: Array<{ interactionId: string }> = [];
+    const transportA = new GeminiLiveTransport({
+      model: 'gemini-live-1',
+      bootstrapMode: true,
+      bootstrapLocale: 'en',
+      fetchImpl: fetchMock,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeWebRtcInFlightAudio',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+      onWebRtcRenegotiate: (payload) => renegotiatesA.push({ interactionId: payload.interactionId }),
+    });
+    cleanups.push(() => transportA.detach());
+
+    await transportA.prepareWebRtcInteraction(
+      { sessionId: 'bootstrap_inflight_audio', voiceName: 'Aoede' },
+      () => ({ sessionId: 'bootstrap_inflight_audio', isRunning: false, recentMessages: [] }),
+    );
+    transportA.attachWebRtcDataChannelBridge(() => true);
+
+    const exitPromiseA = transportA.exitBootstrapMode();
+    await secondCreateStarted;
+
+    // Model starts speaking on the active peer while prepareWebRtcInteraction is in flight
+    transportA.handleExternalUpstreamEvent(
+      { event_type: 'output.audio.start', mime_type: 'audio/pcm;rate=24000' },
+      { interactionId: 'int_rtc_inflight_1' },
+    );
+    releaseSecondCreate?.();
+    assert.equal(await exitPromiseA, true);
+
+    assert.equal(
+      renegotiatesA.length,
+      0,
+      'Must abort teardown when model audio started during prepareWebRtcInteraction',
+    );
+    assert.equal(transportA.state, 'connected');
+    assert.equal(
+      transportA.currentInteractionId,
+      'int_rtc_inflight_1',
+      'Active interactionId must remain unchanged when teardown is deferred',
+    );
+
+    // Model finishes speaking on original interaction -> deferred swap now completes
+    transportA.handleExternalUpstreamEvent(
+      { event_type: 'output.audio.stop' },
+      { interactionId: 'int_rtc_inflight_1' },
+    );
+    await waitForCondition(
+      () => renegotiatesA.length === 1,
+      1_500,
+      'deferred swap completes after output.audio.stop on original interaction',
+    );
+    assert.equal(renegotiatesA[0]!.interactionId, 'int_rtc_inflight_3');
+    await transportA.detach();
+
+    // Case 2: Mid-session input arrives while prepareWebRtcInteraction is in flight
+    const sentFramesB: Array<Record<string, unknown>> = [];
+    const renegotiatesB: Array<{ interactionId: string }> = [];
+    const transportB = new GeminiLiveTransport({
+      model: 'gemini-live-1',
+      bootstrapMode: true,
+      bootstrapLocale: 'en',
+      fetchImpl: fetchMock,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeWebRtcInFlightInput',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+      onWebRtcRenegotiate: (payload) => renegotiatesB.push({ interactionId: payload.interactionId }),
+    });
+    cleanups.push(() => transportB.detach());
+
+    await transportB.prepareWebRtcInteraction(
+      { sessionId: 'bootstrap_inflight_input', voiceName: 'Aoede' },
+      () => ({ sessionId: 'bootstrap_inflight_input', isRunning: false, recentMessages: [] }),
+    );
+    transportB.attachWebRtcDataChannelBridge((payload) => {
+      sentFramesB.push(payload);
+      return true;
+    });
+
+    const exitPromiseB = transportB.exitBootstrapMode();
+    await fifthCreateStarted;
+
+    assert.equal(
+      transportB.notifySystemEvent('System update: starter card is now generating.'),
+      true,
+    );
+    assert.equal(sentFramesB.length, 1);
+    assert.equal(sentFramesB[0]!.event_type, 'input');
+
+    releaseFifthCreate?.();
+    assert.equal(await exitPromiseB, true);
+
+    assert.equal(
+      renegotiatesB.length,
+      0,
+      'Must abort teardown when mid-session input arrived during prepareWebRtcInteraction',
+    );
+    assert.equal(transportB.state, 'connected');
+    assert.equal(transportB.currentInteractionId, 'int_rtc_inflight_4');
+
+    // Output interrupted clears pending-reply guard and completes swap
+    transportB.handleExternalUpstreamEvent(
+      { event_type: 'output.interrupted' },
+      { interactionId: 'int_rtc_inflight_4' },
+    );
+    await waitForCondition(
+      () => renegotiatesB.length === 1,
+      1_500,
+      'deferred swap completes after output.interrupted',
+    );
+    assert.equal(renegotiatesB[0]!.interactionId, 'int_rtc_inflight_6');
+    await transportB.detach();
+  });
+
+  it('notifySystemEvent() during WebRTC connecting renegotiation returns true, records recentMilestones, and flushes on attachWebRtcDataChannelBridge', async () => {
+    let createSeq = 0;
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/interactions') && init?.method === 'POST') {
+        createSeq += 1;
+        return new Response(JSON.stringify({ id: `int_rtc_reneg_q_${createSeq}`, status: 'idle' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ error: { message: 'unexpected' } }), { status: 404 });
+    };
+
+    const milestones: Array<{ summary: string; sessionId: string }> = [];
+    const renegotiates: Array<{ interactionId: string }> = [];
+    const transport = new GeminiLiveTransport({
+      model: 'gemini-live-1',
+      bootstrapMode: true,
+      bootstrapLocale: 'en',
+      fetchImpl: fetchMock,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeWebRtcRenegQueue',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+      onMilestone: (m) => milestones.push({ summary: m.summary, sessionId: m.sessionId }),
+      onWebRtcRenegotiate: (payload) => renegotiates.push({ interactionId: payload.interactionId }),
+    });
+    cleanups.push(() => transport.detach());
+
+    // Disconnected outside WebRTC renegotiation -> must still return false
+    assert.equal(transport.notifySystemEvent('Should drop while idle'), false);
+
+    await transport.prepareWebRtcInteraction(
+      { sessionId: 'bootstrap_reneg_q_1', voiceName: 'Aoede' },
+      () => ({ sessionId: 'bootstrap_reneg_q_1', isRunning: false, recentMessages: [] }),
+    );
+    const oldChannelFrames: Array<Record<string, unknown>> = [];
+    transport.attachWebRtcDataChannelBridge((payload) => {
+      oldChannelFrames.push(payload);
+      return true;
+    });
+
+    // Trigger bootstrap-exit swap -> transport enters 'connecting' with externalEventSender = null
+    assert.equal(await transport.exitBootstrapMode(), true);
+    assert.equal(renegotiates.length, 1);
+    assert.equal(transport.state, 'connecting');
+    assert.equal(transport.connected, false);
+
+    // System notification arrives while renegotiating -> accepted, recorded in recentMilestones, queued
+    const accepted = transport.notifySystemEvent(
+      'System update: dashboard synthesis finished during renegotiation.',
+    );
+    assert.equal(accepted, true);
+    assert.equal(oldChannelFrames.length, 0);
+    assert.equal(milestones.length, 1);
+    assert.ok(
+      milestones[0]!.summary.includes('dashboard synthesis finished during renegotiation'),
+      'notifySystemEvent during renegotiation must append to recentMilestones',
+    );
+
+    // New DataChannel binds -> queued notification flushes onto new channel
+    const newChannelFrames: Array<Record<string, unknown>> = [];
+    transport.attachWebRtcDataChannelBridge((payload) => {
+      newChannelFrames.push(payload);
+      return true;
+    });
+    assert.equal(newChannelFrames.length, 1);
+    assert.equal(newChannelFrames[0]!.event_type, 'input');
+    const content = newChannelFrames[0]!.content as Array<{ type?: string; text?: string }>;
+    assert.ok(
+      content[0]?.text?.includes('dashboard synthesis finished during renegotiation'),
+      'Queued system notification must flush onto the incoming WebRTC DataChannel',
+    );
+
+    // After detach (tearing down / closed) -> must return false
+    await transport.detach();
+    assert.equal(transport.notifySystemEvent('Should drop after detach'), false);
   });
 });

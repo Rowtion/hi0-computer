@@ -2129,4 +2129,387 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
     assert.equal(closeCasePromptCalls, 0);
     assert.equal(sidecarClose.activeQueryCount, 0);
   });
+
+  it('resolves public Gemini auto fallback in sampleText from config.discoveredModels', async () => {
+    const recordedWireModels: string[] = [];
+    const makeGoogleInteractionsSse = (text: string): Response => {
+      const interId = `inter_${Math.random().toString(36).slice(2, 10)}`;
+      const events = [
+        {
+          event_type: 'interaction.created',
+          interaction: { id: interId, status: 'in_progress' },
+        },
+        {
+          event_type: 'step.start',
+          index: 0,
+          step: { type: 'model_output', content: [] },
+        },
+        {
+          event_type: 'step.delta',
+          index: 0,
+          delta: { type: 'text', text },
+        },
+        {
+          event_type: 'step.stop',
+          index: 0,
+        },
+        {
+          event_type: 'interaction.completed',
+          interaction: {
+            id: interId,
+            status: 'completed',
+            usage: { total_input_tokens: 8, total_output_tokens: 8, total_tokens: 16 },
+          },
+        },
+      ];
+      const sseBody = events
+        .map((ev) => `event: ${ev.event_type}\ndata: ${JSON.stringify(ev)}\n\n`)
+        .join('');
+      return new Response(sseBody, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+      });
+    };
+
+    const sidecar = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => ({
+        providerId: 'gemini',
+        model: 'auto',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        apiKey: 'AIzaSyFakePublicSampleKey_01',
+        effortMode: 'auto_fast',
+        discoveredModels: ['gemini-2.5-flash'],
+      }),
+      buildSnapshot: (sessionId) => ({
+        sessionId,
+        isRunning: false,
+        recentMessages: [],
+      }),
+      fetchImpl: async (_input: unknown, init?: { body?: unknown }) => {
+        const rawBody =
+          typeof init?.body === 'string'
+            ? init.body
+            : init?.body instanceof Uint8Array
+              ? Buffer.from(init.body.buffer, init.body.byteOffset, init.body.byteLength).toString(
+                  'utf8',
+                )
+              : init?.body instanceof ArrayBuffer
+                ? Buffer.from(init.body).toString('utf8')
+                : String(init?.body ?? '{}');
+        const body = JSON.parse(rawBody || '{}') as Record<string, unknown>;
+        recordedWireModels.push(String(body.model ?? ''));
+        return makeGoogleInteractionsSse('{"ok":true}');
+      },
+    });
+    cleanups.push(() => sidecar.close());
+
+    const quickResult = await sidecar.sampleText({
+      sessionId: 'sess_sample_public_gemini',
+      input: 'Return ok json',
+      modelTier: 'quick',
+      json: true,
+    });
+    assert.equal(quickResult.text, '{"ok":true}');
+    assert.equal(quickResult.model, 'gemini-2.5-flash');
+    assert.equal(recordedWireModels[0], 'gemini-2.5-flash');
+
+    // Empty discoveredModels with direct routing still falls back to preferredGoogleModel
+    const fallbackResult = await sidecar.sampleText({
+      sessionId: 'sess_sample_public_gemini',
+      input: 'Fallback test',
+      modelTier: 'quick',
+      providerConfigOverride: {
+        providerId: 'gemini',
+        model: 'auto',
+        routingMode: 'direct',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        apiKey: 'AIzaSyFakePublicSampleKey_01',
+        effortMode: 'auto_fast',
+        discoveredModels: [],
+      },
+    });
+    assert.equal(fallbackResult.model, GOOGLE_ROUTED_FAST_MODEL);
+    assert.equal(recordedWireModels[1], GOOGLE_ROUTED_FAST_MODEL);
+  });
+
+  it('tracks generation usage in sampleText and rotates FxAgent at session and byte limits', async () => {
+    const createdAgents: Array<{ id: number; sessions: number; closed: boolean; closeCount: number }> = [];
+
+    const sidecar = new ManagedDuplexSidecar({
+      maxSessionsPerGeneration: 2,
+      maxBytesPerGeneration: 4_000,
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-5.4',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        effortMode: 'low',
+        apiKey: 'sk-test-sample-rotation',
+      }),
+      buildSnapshot: (sessionId) => ({
+        sessionId,
+        isRunning: false,
+        recentMessages: [],
+      }),
+      createAgent: () => {
+        const record = { id: createdAgents.length, sessions: 0, closed: false, closeCount: 0 };
+        createdAgents.push(record);
+        return {
+          newSessionId: async () => {
+            record.sessions += 1;
+            return `eph_sample_${record.id}_${record.sessions}`;
+          },
+          session: () => ({
+            prompt: () => {
+              const iter = (async function* () {
+                yield { type: 'text_delta', delta: 'ok' };
+              })();
+              return Object.assign(iter, {
+                result: Promise.resolve({ stopReason: 'end_turn' as const }),
+              });
+            },
+          }),
+          close: async () => {
+            record.closed = true;
+            record.closeCount += 1;
+          },
+        } as never;
+      },
+    });
+    cleanups.push(() => sidecar.close());
+
+    // 1. Session-count rotation: 2 small sampleText calls hit maxSessionsPerGeneration=2
+    await sidecar.sampleText({ sessionId: 'sess_sample_rot', input: 'ping 1' });
+    assert.equal(createdAgents.length, 1);
+    assert.equal(createdAgents[0]!.closed, false);
+
+    await sidecar.sampleText({ sessionId: 'sess_sample_rot', input: 'ping 2' });
+    assert.equal(createdAgents.length, 1);
+    assert.equal(createdAgents[0]!.sessions, 2);
+    assert.equal(
+      createdAgents[0]!.closed,
+      true,
+      'Generation #0 must rotate and close once sampleText hits maxSessionsPerGeneration',
+    );
+    assert.equal(createdAgents[0]!.closeCount, 1);
+
+    // 2. Payload-byte rotation: 1 large sampleText call exceeds maxBytesPerGeneration=4000
+    await sidecar.sampleText({
+      sessionId: 'sess_sample_rot',
+      input: 'x'.repeat(5_000),
+    });
+    assert.equal(createdAgents.length, 2);
+    assert.equal(createdAgents[1]!.sessions, 1);
+    assert.equal(
+      createdAgents[1]!.closed,
+      true,
+      'Generation #1 must rotate and close once sampleText exceeds maxBytesPerGeneration',
+    );
+    assert.equal(createdAgents[1]!.closeCount, 1);
+  });
+
+  it('rejects sampleText when closed or aborted before entry, during resolveProviderConfig, or after ensureSidecarAgent', async () => {
+    // Case 1: Already closed before entry
+    let entryResolveCalls = 0;
+    let entryCreateAgentCalls = 0;
+    const sidecarClosed = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => {
+        entryResolveCalls += 1;
+        return {
+          providerId: 'openai',
+          model: 'gpt-5.4',
+          baseUrl: 'http://127.0.0.1:1/v1',
+          effortMode: 'low',
+          apiKey: 'sk-test-sample-closed-entry',
+        };
+      },
+      buildSnapshot: (sessionId) => ({ sessionId, isRunning: false, recentMessages: [] }),
+      createAgent: () => {
+        entryCreateAgentCalls += 1;
+        throw new Error('createAgent should not be called');
+      },
+    });
+    await sidecarClosed.close();
+
+    await assert.rejects(
+      () => sidecarClosed.sampleText({ sessionId: 'sess_sample_closed', input: 'hello' }),
+      /ManagedDuplexSidecar is closed\./,
+    );
+    assert.equal(entryResolveCalls, 0);
+    assert.equal(entryCreateAgentCalls, 0);
+    assert.equal(sidecarClosed.activeQueryCount, 0);
+
+    // Case 2: close() called while resolveProviderConfig is pending
+    let releaseCloseConfig!: () => void;
+    let closeConfigEntered!: () => void;
+    const closeConfigEnteredPromise = new Promise<void>((r) => {
+      closeConfigEntered = r;
+    });
+    const closeConfigGate = new Promise<void>((r) => {
+      releaseCloseConfig = r;
+    });
+    let closeConfigCreateAgentCalls = 0;
+    const sidecarCloseConfig = new ManagedDuplexSidecar({
+      resolveProviderConfig: async () => {
+        closeConfigEntered();
+        await closeConfigGate;
+        return {
+          providerId: 'openai',
+          model: 'gpt-5.4',
+          baseUrl: 'http://127.0.0.1:1/v1',
+          effortMode: 'low',
+          apiKey: 'sk-test-sample-close-config',
+        };
+      },
+      buildSnapshot: (sessionId) => ({ sessionId, isRunning: false, recentMessages: [] }),
+      createAgent: () => {
+        closeConfigCreateAgentCalls += 1;
+        throw new Error('createAgent should not be called');
+      },
+    });
+
+    const pendingCloseConfigSample = sidecarCloseConfig.sampleText({
+      sessionId: 'sess_sample_close_config',
+      input: 'hello',
+    });
+    await closeConfigEnteredPromise;
+    const closePromise = sidecarCloseConfig.close();
+    releaseCloseConfig();
+    await closePromise;
+    await assert.rejects(() => pendingCloseConfigSample, /ManagedDuplexSidecar is closed\./);
+    assert.equal(closeConfigCreateAgentCalls, 0);
+    assert.equal(sidecarCloseConfig.activeQueryCount, 0);
+
+    // Case 3: Caller signal aborted while resolveProviderConfig is pending
+    let releaseAbortConfig!: () => void;
+    let abortConfigEntered!: () => void;
+    const abortConfigEnteredPromise = new Promise<void>((r) => {
+      abortConfigEntered = r;
+    });
+    const abortConfigGate = new Promise<void>((r) => {
+      releaseAbortConfig = r;
+    });
+    let abortConfigCreateAgentCalls = 0;
+    const configAbortController = new AbortController();
+    const sidecarAbortConfig = new ManagedDuplexSidecar({
+      resolveProviderConfig: async () => {
+        abortConfigEntered();
+        await abortConfigGate;
+        return {
+          providerId: 'openai',
+          model: 'gpt-5.4',
+          baseUrl: 'http://127.0.0.1:1/v1',
+          effortMode: 'low',
+          apiKey: 'sk-test-sample-abort-config',
+        };
+      },
+      buildSnapshot: (sessionId) => ({ sessionId, isRunning: false, recentMessages: [] }),
+      createAgent: () => {
+        abortConfigCreateAgentCalls += 1;
+        throw new Error('createAgent should not be called');
+      },
+    });
+    cleanups.push(() => sidecarAbortConfig.close());
+
+    const pendingAbortConfigSample = sidecarAbortConfig.sampleText({
+      sessionId: 'sess_sample_abort_config',
+      input: 'hello',
+      signal: configAbortController.signal,
+    });
+    await abortConfigEnteredPromise;
+    configAbortController.abort();
+    releaseAbortConfig();
+    await assert.rejects(() => pendingAbortConfigSample, /Sample request cancelled\./);
+    assert.equal(abortConfigCreateAgentCalls, 0);
+    assert.equal(sidecarAbortConfig.activeQueryCount, 0);
+
+    // Case 4: close() invoked while ensureSidecarAgent is executing
+    let postEnsureCloseNewSessionCalls = 0;
+    let postEnsureClosePromptCalls = 0;
+    let pendingPostEnsureClose: Promise<void> | null = null;
+    const sidecarPostEnsureClose = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-5.4',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        effortMode: 'low',
+        apiKey: 'sk-test-sample-post-ensure-close',
+      }),
+      buildSnapshot: (sessionId) => ({ sessionId, isRunning: false, recentMessages: [] }),
+      createAgent: () => {
+        pendingPostEnsureClose = sidecarPostEnsureClose.close();
+        return {
+          newSessionId: async () => {
+            postEnsureCloseNewSessionCalls += 1;
+            return 'eph_should_not_run';
+          },
+          session: () => ({
+            prompt: () => {
+              postEnsureClosePromptCalls += 1;
+              throw new Error('prompt should not be called');
+            },
+          }),
+          close: async () => {},
+        } as never;
+      },
+    });
+
+    await assert.rejects(
+      () =>
+        sidecarPostEnsureClose.sampleText({
+          sessionId: 'sess_sample_post_ensure_close',
+          input: 'hello',
+        }),
+      /ManagedDuplexSidecar is closed\./,
+    );
+    assert.ok(pendingPostEnsureClose);
+    await pendingPostEnsureClose;
+    assert.equal(postEnsureCloseNewSessionCalls, 0);
+    assert.equal(postEnsureClosePromptCalls, 0);
+    assert.equal(sidecarPostEnsureClose.activeQueryCount, 0);
+
+    // Case 5: Caller signal aborted while ensureSidecarAgent is executing
+    let postEnsureAbortNewSessionCalls = 0;
+    let postEnsureAbortPromptCalls = 0;
+    const postEnsureAbortController = new AbortController();
+    const sidecarPostEnsureAbort = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-5.4',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        effortMode: 'low',
+        apiKey: 'sk-test-sample-post-ensure-abort',
+      }),
+      buildSnapshot: (sessionId) => ({ sessionId, isRunning: false, recentMessages: [] }),
+      createAgent: () => {
+        postEnsureAbortController.abort();
+        return {
+          newSessionId: async () => {
+            postEnsureAbortNewSessionCalls += 1;
+            return 'eph_should_not_run';
+          },
+          session: () => ({
+            prompt: () => {
+              postEnsureAbortPromptCalls += 1;
+              throw new Error('prompt should not be called');
+            },
+          }),
+          close: async () => {},
+        } as never;
+      },
+    });
+    cleanups.push(() => sidecarPostEnsureAbort.close());
+
+    await assert.rejects(
+      () =>
+        sidecarPostEnsureAbort.sampleText({
+          sessionId: 'sess_sample_post_ensure_abort',
+          input: 'hello',
+          signal: postEnsureAbortController.signal,
+        }),
+      /Sample request cancelled\./,
+    );
+    assert.equal(postEnsureAbortNewSessionCalls, 0);
+    assert.equal(postEnsureAbortPromptCalls, 0);
+    assert.equal(sidecarPostEnsureAbort.activeQueryCount, 0);
+  });
 });

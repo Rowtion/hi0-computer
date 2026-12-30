@@ -981,6 +981,8 @@ test('hub /api/status reports boolean agentConfigured for managed BYOK and exter
 test('hub GET /api/clipboard returns guest clipboard text, rejects read-only viewers, and handles missing/failing VM drivers', async () => {
   assert.equal(isAllowedViewerApiRoute('GET', '/api/clipboard', true), true);
   assert.equal(isAllowedViewerApiRoute('GET', '/api/clipboard', false), false);
+  assert.equal(isAllowedViewerApiRoute('HEAD', '/api/clipboard', true), true);
+  assert.equal(isAllowedViewerApiRoute('HEAD', '/api/clipboard', false), false);
   assert.equal(isAllowedViewerApiRoute('POST', '/api/clipboard', true), true);
   assert.equal(isAllowedViewerApiRoute('POST', '/api/clipboard', false), false);
 
@@ -1505,6 +1507,272 @@ test('hub GET/POST /api/clipboard supports image/png MIME negotiation, 16 MiB ca
     }
   } finally {
     await hub.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('hub HEAD /api/clipboard, ETag 304 conditional sync, privacy lock on HEAD, and vm-driver HEAD/304 roundtrip', async () => {
+  const { createHash } = await import('node:crypto');
+  const { createServer } = await import('node:http');
+  const { AppleContainerVmDriver } = await import('../src/vm-driver.js');
+
+  const pngBytes = Buffer.from('\x89PNG\r\n\x1a\nconditional-sync-png', 'binary');
+  const pngSha = createHash('sha256').update(pngBytes).digest('hex');
+  const pngEtag = `"image/png:${pngSha}"`;
+  const textSample = 'conditional-sync-text';
+  const textSha = createHash('sha256').update(textSample, 'utf8').digest('hex');
+  const textEtag = `"text/plain:${textSha}"`;
+
+  const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-clipboard-etag-'));
+  const wsDir = join(tmpDir, 'space');
+  mkdirSync(wsDir, { recursive: true });
+
+  const launcherToken = 'e'.repeat(64);
+  let mode: 'png' | 'text' = 'png';
+  const seenRequests: Array<{ method: string; ifNoneMatch: string | undefined }> = [];
+
+  const mockLauncher = createServer((req, res) => {
+    assert.equal(req.headers['x-hi0-launcher-token'], launcherToken);
+    if ((req.method === 'GET' || req.method === 'HEAD') && req.url === '/clipboard') {
+      const ifNoneMatch =
+        typeof req.headers['if-none-match'] === 'string'
+          ? req.headers['if-none-match']
+          : undefined;
+      seenRequests.push({ method: req.method, ifNoneMatch });
+      const wantsImage = String(req.headers.accept || '').includes('image/png');
+      if (mode === 'png' && wantsImage) {
+        if (ifNoneMatch === pngEtag) {
+          res.writeHead(304, {
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+            ETag: pngEtag,
+            'X-Hi0-Clipboard-Sha256': pngSha,
+          });
+          res.end();
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': 'image/png',
+          'Content-Length': pngBytes.byteLength,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          ETag: pngEtag,
+          'X-Hi0-Clipboard-Sha256': pngSha,
+        });
+        res.end(req.method === 'HEAD' ? undefined : pngBytes);
+        return;
+      }
+      const jsonBody = JSON.stringify({ ok: true, text: textSample });
+      if (ifNoneMatch === textEtag) {
+        res.writeHead(304, {
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          ETag: textEtag,
+          'X-Hi0-Clipboard-Sha256': textSha,
+        });
+        res.end();
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(jsonBody),
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        ETag: textEtag,
+        'X-Hi0-Clipboard-Sha256': textSha,
+      });
+      res.end(req.method === 'HEAD' ? undefined : jsonBody);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((r) => mockLauncher.listen(0, '127.0.0.1', r));
+  const launcherAddr = mockLauncher.address();
+  assert.ok(launcherAddr && typeof launcherAddr === 'object');
+
+  const vm = new AppleContainerVmDriver({
+    baseDataDir: join(tmpDir, 'vm-driver'),
+    launcherPort: launcherAddr.port,
+    launcherToken,
+  });
+
+  const hub = await createHubServer({
+    port: 0,
+    baseDataDir: join(tmpDir, 'data'),
+    workspaceDir: wsDir,
+    usersStorePath: join(tmpDir, 'users.json'),
+    vm,
+  });
+
+  try {
+    // 1. HEAD /api/clipboard for PNG returns 200 with ETag + SHA-256 and 0 body bytes
+    const headPngRes = await fetch(`${hub.url}/api/clipboard`, {
+      method: 'HEAD',
+      headers: {
+        'X-Hi0-Session-Token': hub.sessionToken,
+        Accept: 'image/png, application/json',
+      },
+    });
+    assert.equal(headPngRes.status, 200);
+    assert.equal(headPngRes.headers.get('content-type'), 'image/png');
+    assert.equal(headPngRes.headers.get('etag'), pngEtag);
+    assert.equal(headPngRes.headers.get('x-hi0-clipboard-sha256'), pngSha);
+    assert.equal(headPngRes.headers.get('cache-control'), 'no-store');
+    assert.equal(headPngRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal((await headPngRes.arrayBuffer()).byteLength, 0);
+
+    // 2. GET /api/clipboard with matching If-None-Match returns 304 with 0 body bytes
+    const notModPngRes = await fetch(`${hub.url}/api/clipboard`, {
+      headers: {
+        'X-Hi0-Session-Token': hub.sessionToken,
+        Accept: 'image/png, application/json',
+        'If-None-Match': pngEtag,
+      },
+    });
+    assert.equal(notModPngRes.status, 304);
+    assert.equal(notModPngRes.headers.get('etag'), pngEtag);
+    assert.equal(notModPngRes.headers.get('x-hi0-clipboard-sha256'), pngSha);
+    assert.equal(notModPngRes.headers.get('cache-control'), 'no-store');
+    assert.equal(notModPngRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal((await notModPngRes.arrayBuffer()).byteLength, 0);
+
+    // 3. GET /api/clipboard with non-matching If-None-Match returns 200 with PNG and ETag
+    const freshPngRes = await fetch(`${hub.url}/api/clipboard`, {
+      headers: {
+        'X-Hi0-Session-Token': hub.sessionToken,
+        Accept: 'image/png, application/json',
+        'If-None-Match': '"image/png:stale"',
+      },
+    });
+    assert.equal(freshPngRes.status, 200);
+    assert.equal(freshPngRes.headers.get('etag'), pngEtag);
+    assert.deepEqual(Buffer.from(await freshPngRes.arrayBuffer()), pngBytes);
+
+    // 4. HEAD and 304 for text clipboard
+    mode = 'text';
+    const headTextRes = await fetch(`${hub.url}/api/clipboard`, {
+      method: 'HEAD',
+      headers: {
+        'X-Hi0-Session-Token': hub.sessionToken,
+        Accept: 'image/png, application/json',
+      },
+    });
+    assert.equal(headTextRes.status, 200);
+    assert.match(headTextRes.headers.get('content-type') || '', /application\/json/);
+    assert.equal(headTextRes.headers.get('etag'), textEtag);
+    assert.equal(headTextRes.headers.get('x-hi0-clipboard-sha256'), textSha);
+    assert.equal((await headTextRes.arrayBuffer()).byteLength, 0);
+
+    const notModTextRes = await fetch(`${hub.url}/api/clipboard`, {
+      headers: {
+        'X-Hi0-Session-Token': hub.sessionToken,
+        Accept: 'image/png, application/json',
+        'If-None-Match': textEtag,
+      },
+    });
+    assert.equal(notModTextRes.status, 304);
+    assert.equal(notModTextRes.headers.get('etag'), textEtag);
+    assert.equal((await notModTextRes.arrayBuffer()).byteLength, 0);
+
+    // 5. Direct vm-driver HEAD and 304 return typed metadata results
+    mode = 'png';
+    const vmHead = await vm.getGuestClipboardPayload({ acceptImage: true, method: 'HEAD' });
+    assert.deepEqual(vmHead, {
+      kind: 'head',
+      mimeType: 'image/png',
+      etag: pngEtag,
+      sha256: pngSha,
+      contentLength: pngBytes.byteLength,
+    });
+    const vm304 = await vm.getGuestClipboardPayload({
+      acceptImage: true,
+      ifNoneMatch: pngEtag,
+    });
+    assert.deepEqual(vm304, {
+      kind: 'not-modified',
+      etag: pngEtag,
+      sha256: pngSha,
+    });
+
+    // 6. Owner privacy takeover lock rejects viewer HEAD /api/clipboard with 403
+    const adminHeaders = {
+      'Content-Type': 'application/json',
+      'X-Hi0-Session-Token': hub.sessionToken,
+    };
+    const createUserRes = await fetch(`${hub.url}/api/users`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({
+        id: 'clip-head-collab',
+        displayName: 'clip-head-collab',
+        trustLevel: 'collaborator',
+      }),
+    });
+    assert.equal(createUserRes.status, 200);
+    const { token: userToken } = (await createUserRes.json()) as { token: string };
+    const initRes = await fetch(`${hub.url}/mcp?user=clip-head-collab`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${userToken}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          clientInfo: { name: 'antigravity' },
+          capabilities: {
+            extensions: {
+              'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] },
+            },
+          },
+        },
+      }),
+    });
+    const sid = initRes.headers.get('mcp-session-id')!;
+    const callRes = await fetch(`${hub.url}/mcp?user=clip-head-collab`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${userToken}`,
+        'Mcp-Session-Id': sid,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'hi0_execute', arguments: {} },
+      }),
+    });
+    const callJson = (await callRes.json()) as {
+      result: { _meta?: { 'hi0/viewer'?: { token: string } } };
+    };
+    const viewerToken = callJson.result._meta?.['hi0/viewer']?.token;
+    assert.ok(viewerToken);
+
+    const takeoverRes = await fetch(`${hub.url}/api/control/takeover`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ clientId: 'local-owner', locked: true }),
+    });
+    assert.equal(takeoverRes.status, 200);
+
+    const lockedHeadRes = await fetch(`${hub.url}/api/clipboard`, {
+      method: 'HEAD',
+      headers: {
+        'X-Hi0-Viewer-Token': viewerToken,
+        Accept: 'image/png, application/json',
+      },
+    });
+    assert.equal(lockedHeadRes.status, 403);
+    assert.equal((await lockedHeadRes.arrayBuffer()).byteLength, 0);
+
+    assert.ok(seenRequests.some((r) => r.method === 'HEAD'));
+    assert.ok(seenRequests.some((r) => r.method === 'GET' && r.ifNoneMatch === pngEtag));
+  } finally {
+    await hub.close();
+    await new Promise<void>((r) => mockLauncher.close(() => r()));
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });

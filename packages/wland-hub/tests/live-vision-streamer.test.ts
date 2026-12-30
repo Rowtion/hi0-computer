@@ -1,13 +1,18 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { describe, it } from 'node:test';
 import { InputArbiter } from '../src/arbiter.js';
 import {
   computeLumaBlockGridChangeRatio,
   decodeJpegLumaBlockGrid,
+  decodeJpegLumaBlockGridAsync,
   encodeJPEG,
+  shutdownJpegWorker,
   type RgbaBufferImage,
 } from '../src/image-codec.js';
 import {
+  downscaleJpegForLiveVision,
   LiveVisionStreamer,
   type LiveVisionState,
 } from '../src/live/live-vision-streamer.js';
@@ -558,6 +563,593 @@ describe('LiveVisionStreamer — event-driven dirty gate, (targetId, seq) cache,
     for (const fn of frameListeners) fn({ targetId: 'tab_b', seq: 2 });
     await new Promise((r) => setTimeout(r, 60));
     assert.equal(sentFrames.length, afterTabA + 1, 'Switching to a tab with lower seq must still trigger dirty frame push');
+
+    streamer.stop();
+  });
+
+  it('retries and delivers the same dirty sequence after a one-shot sendVideoFrame rejection without a new commit', async () => {
+    let frameData = makeRealJpeg(10);
+    const commitListeners = new Set<(seq: number) => void>();
+    const sentFrames: string[] = [];
+    let sendAttempts = 0;
+    let rejectNext = false;
+
+    const mockShadow = makeMockShadow({
+      getFrameData: () => frameData,
+      onCommit: (fn) => {
+        commitListeners.add(fn);
+        return () => commitListeners.delete(fn);
+      },
+    });
+
+    const streamer = new LiveVisionStreamer({
+      getSessionId: () => 'sess_retry_oneshot',
+      isConnected: () => true,
+      isCleanedUp: () => false,
+      getShadow: () => mockShadow,
+      minIntervalMs: 25,
+      idleStandbyMs: 30_000,
+      sendVideoFrame: (frame) => {
+        sendAttempts += 1;
+        if (rejectNext) {
+          rejectNext = false;
+          return false;
+        }
+        sentFrames.push(frame.data);
+        return true;
+      },
+    });
+
+    streamer.start();
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(sentFrames.length, 1);
+    assert.equal(sendAttempts, 1);
+
+    const updatedFrame = makeRealJpeg(11);
+    frameData = updatedFrame;
+    rejectNext = true;
+    for (const fn of commitListeners) fn(2);
+
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(sendAttempts, 3, 'One-shot rejection must retry once and succeed without a new commit');
+    assert.equal(sentFrames.length, 2, 'Retried dirty sequence must be delivered upstream');
+    assert.equal(sentFrames[1], updatedFrame.toString('base64'));
+
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(sendAttempts, 3, 'No additional retries should fire after dirty sequence is delivered');
+
+    streamer.stop();
+  });
+
+  it('stops retrying after the consecutive rejection cap and resumes on a newer commit', async () => {
+    let frameData = makeRealJpeg(12);
+    const commitListeners = new Set<(seq: number) => void>();
+    const sentFrames: string[] = [];
+    let sendAccepts = true;
+    let rejectedAttempts = 0;
+
+    const mockShadow = makeMockShadow({
+      getFrameData: () => frameData,
+      onCommit: (fn) => {
+        commitListeners.add(fn);
+        return () => commitListeners.delete(fn);
+      },
+    });
+
+    const streamer = new LiveVisionStreamer({
+      getSessionId: () => 'sess_retry_cap',
+      isConnected: () => true,
+      isCleanedUp: () => false,
+      getShadow: () => mockShadow,
+      minIntervalMs: 25,
+      idleStandbyMs: 30_000,
+      sendVideoFrame: (frame) => {
+        if (!sendAccepts) {
+          rejectedAttempts += 1;
+          return false;
+        }
+        sentFrames.push(frame.data);
+        return true;
+      },
+    });
+
+    streamer.start();
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(sentFrames.length, 1);
+
+    // Sustained rejection on seq=2 -> 1 initial attempt + 5 exponential backoff retries (25+50+100+200+400 = 775ms)
+    sendAccepts = false;
+    frameData = makeRealJpeg(13);
+    for (const fn of commitListeners) fn(2);
+
+    const deadline = Date.now() + 1_500;
+    while (rejectedAttempts < 6 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(rejectedAttempts, 6, 'Expected 1 initial attempt plus 5 bounded backoff retries');
+
+    // Wait beyond what a 6th retry (800ms) would start to confirm retries have stopped
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(rejectedAttempts, 6, 'Retries must stop after hitting the consecutive rejection cap');
+    assert.equal(sentFrames.length, 1);
+
+    // Re-enable sends and emit a newer commit seq=3 -> must deliver immediately
+    sendAccepts = true;
+    const recoveredFrame = makeRealJpeg(14);
+    frameData = recoveredFrame;
+    for (const fn of commitListeners) fn(3);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(sentFrames.length, 2, 'Newer commit after cap exhaustion must resume delivery');
+    assert.equal(sentFrames[1], recoveredFrame.toString('base64'));
+
+    streamer.stop();
+  });
+
+  it('cancels pending rejection retries on stop(), reset(), standby, and paused_privacy', async () => {
+    const runCancellationCase = async (
+      mode: 'stop' | 'reset' | 'standby' | 'paused_privacy',
+    ): Promise<void> => {
+      let nowMs = 10_000;
+      let frameData = makeRealJpeg(20);
+      const commitListeners = new Set<(seq: number) => void>();
+      const arbiter = new InputArbiter();
+      let rejectSends = false;
+      let rejectedAttempts = 0;
+
+      const mockShadow = makeMockShadow({
+        getFrameData: () => frameData,
+        onCommit: (fn) => {
+          commitListeners.add(fn);
+          return () => commitListeners.delete(fn);
+        },
+      });
+
+      const streamer = new LiveVisionStreamer({
+        getSessionId: () => `sess_cancel_${mode}`,
+        isConnected: () => true,
+        isCleanedUp: () => false,
+        arbiter,
+        getShadow: () => mockShadow,
+        now: () => nowMs,
+        minIntervalMs: 45,
+        idleStandbyMs: 1_000,
+        sendVideoFrame: () => {
+          if (rejectSends) {
+            rejectedAttempts += 1;
+            return false;
+          }
+          return true;
+        },
+      });
+
+      streamer.start();
+      await new Promise((r) => setTimeout(r, 20));
+
+      nowMs += 100;
+      rejectSends = true;
+      frameData = makeRealJpeg(21);
+      for (const fn of commitListeners) fn(2);
+
+      // Wait briefly for the initial rejected attempt to schedule the 45ms backoff timer
+      const waitFirst = Date.now() + 200;
+      while (rejectedAttempts < 1 && Date.now() < waitFirst) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.equal(rejectedAttempts, 1, `Expected initial rejection before ${mode}`);
+
+      if (mode === 'stop') {
+        streamer.stop();
+      } else if (mode === 'reset') {
+        streamer.reset();
+      } else if (mode === 'standby') {
+        nowMs += 2_000;
+      } else if (mode === 'paused_privacy') {
+        arbiter.takeover('local-console', { locked: true });
+      }
+
+      await new Promise((r) => setTimeout(r, 110));
+      assert.equal(
+        rejectedAttempts,
+        1,
+        `Pending rejection retry must not fire after ${mode}`,
+      );
+      if (mode === 'standby') {
+        assert.equal(streamer.currentState, 'standby');
+      } else if (mode === 'paused_privacy') {
+        assert.equal(streamer.currentState, 'paused_privacy');
+      }
+
+      streamer.stop();
+    };
+
+    await runCancellationCase('stop');
+    await runCancellationCase('reset');
+    await runCancellationCase('standby');
+    await runCancellationCase('paused_privacy');
+  });
+
+  it('skips luma decoding and base64-to-Buffer round-trips during active interaction and forced frames, then lazily decodes baseline in quiet window', async () => {
+    let nowMs = 10_000;
+    let commitSeq = 1;
+    const baseCanvas = makeUiCanvasRgba(320, 200, 24, 28, 36);
+    const baseJpeg = encodeJPEG(baseCanvas, 62);
+    const activeCanvas = cloneRgba(baseCanvas);
+    paintRect(activeCanvas, 80, 50, 120, 60, 220, 230, 240);
+    const activeJpeg = encodeJPEG(activeCanvas, 62);
+    const cursorCanvas = cloneRgba(activeCanvas);
+    paintRect(cursorCanvas, 4, 4, 1, 1, 255, 255, 255);
+    const cursorJpeg = encodeJPEG(cursorCanvas, 62);
+    const cursor2Canvas = cloneRgba(activeCanvas);
+    paintRect(cursor2Canvas, 6, 4, 1, 1, 255, 255, 255);
+    const cursor2Jpeg = encodeJPEG(cursor2Canvas, 62);
+
+    let frameData = baseJpeg;
+    const sentFrames: string[] = [];
+    let decodeCalls = 0;
+    const commitListeners = new Set<(seq: number) => void>();
+
+    const mockShadow = makeMockShadow({
+      getFrameData: () => frameData,
+      onCommit: (fn) => {
+        commitListeners.add(fn);
+        return () => commitListeners.delete(fn);
+      },
+    });
+
+    const streamer = new LiveVisionStreamer({
+      getSessionId: () => 'sess_gate_1',
+      isConnected: () => true,
+      isCleanedUp: () => false,
+      getShadow: () => mockShadow,
+      now: () => nowMs,
+      minIntervalMs: 50,
+      idleStandbyMs: 30_000,
+      decodeLumaBlockGrid: async (buf) => {
+        decodeCalls += 1;
+        return decodeJpegLumaBlockGrid(buf);
+      },
+      sendVideoFrame: (frame) => {
+        sentFrames.push(frame.data);
+        return true;
+      },
+    });
+
+    const origBufferFrom = Buffer.from;
+    let base64DecodeCalls = 0;
+    const patchedBufferFrom = ((...args: unknown[]) => {
+      if (args.length >= 2 && args[1] === 'base64') {
+        base64DecodeCalls += 1;
+      }
+      return (origBufferFrom as (...a: unknown[]) => Buffer)(...args);
+    }) as typeof Buffer.from;
+
+    Buffer.from = patchedBufferFrom;
+    try {
+      // 1. Forced initial frame: 0 luma decodes, 0 base64->Buffer round-trips
+      await streamer.pushImmediateFrame();
+      assert.equal(sentFrames.length, 1);
+      assert.equal(decodeCalls, 0, 'Forced frame must skip luma block decoding');
+      assert.equal(base64DecodeCalls, 0, 'Shadow frame must hash raw Buffer without base64 decode');
+
+      // 2. Active-interaction frame (quietMs = 1_500 <= 3_000): 0 luma decodes, 0 base64->Buffer round-trips
+      nowMs += 1_500;
+      frameData = activeJpeg;
+      commitSeq = 2;
+      for (const fn of commitListeners) fn(commitSeq);
+      await streamer.tick(false);
+      assert.equal(sentFrames.length, 2);
+      assert.equal(decodeCalls, 0, 'Active-window frame (quietMs <= 3000) must skip luma block decoding');
+      assert.equal(base64DecodeCalls, 0, 'Active-window frame must not decode base64 back into Buffer');
+
+      // 3. Enter quiet window (quietMs = 4_500 > 3_000): lazily decodes baseline + candidate (2 calls), suppresses 1px flicker
+      nowMs += 3_000;
+      frameData = cursorJpeg;
+      commitSeq = 3;
+      for (const fn of commitListeners) fn(commitSeq);
+      await streamer.tick(false);
+      assert.equal(sentFrames.length, 2, '1px cursor flicker in quiet window must be suppressed');
+      assert.equal(decodeCalls, 2, 'First quiet-window frame must lazily decode baseline + candidate');
+      assert.equal(base64DecodeCalls, 0, 'Quiet-window decode must reuse retained raw JPEG Buffer');
+
+      // 4. Subsequent quiet-window flicker reuses cached baseline grid (only 1 additional decode)
+      nowMs += 1_000;
+      frameData = cursor2Jpeg;
+      commitSeq = 4;
+      for (const fn of commitListeners) fn(commitSeq);
+      await streamer.tick(false);
+      assert.equal(sentFrames.length, 2, 'Second 1px cursor flicker must also be suppressed');
+      assert.equal(decodeCalls, 3, 'Subsequent quiet-window frame must reuse cached baseline luma grid');
+    } finally {
+      Buffer.from = origBufferFrom;
+      streamer.stop();
+    }
+  });
+
+  it('produces identical computeLumaBlockGridChangeRatio results via worker-offloaded decodeJpegLumaBlockGridAsync', async () => {
+    const baseCanvas = makeUiCanvasRgba(320, 200, 30, 36, 44);
+    const cursorCanvas = cloneRgba(baseCanvas);
+    paintRect(cursorCanvas, 5, 5, 2, 10, 255, 255, 255);
+    const modalCanvas = cloneRgba(baseCanvas);
+    paintRect(modalCanvas, 70, 50, 140, 80, 235, 240, 248);
+
+    const baseJpeg = encodeJPEG(baseCanvas, 62);
+    const cursorJpeg = encodeJPEG(cursorCanvas, 62);
+    const modalJpeg = encodeJPEG(modalCanvas, 62);
+
+    try {
+      const [syncBase, syncCursor, syncModal] = [
+        decodeJpegLumaBlockGrid(baseJpeg),
+        decodeJpegLumaBlockGrid(cursorJpeg),
+        decodeJpegLumaBlockGrid(modalJpeg),
+      ];
+      const [asyncBase, asyncCursor, asyncModal] = await Promise.all([
+        decodeJpegLumaBlockGridAsync(baseJpeg),
+        decodeJpegLumaBlockGridAsync(cursorJpeg),
+        decodeJpegLumaBlockGridAsync(modalJpeg),
+      ]);
+
+      assert.ok(syncBase && syncCursor && syncModal);
+      assert.ok(asyncBase && asyncCursor && asyncModal);
+      assert.equal(
+        computeLumaBlockGridChangeRatio(asyncBase, asyncCursor),
+        computeLumaBlockGridChangeRatio(syncBase, syncCursor),
+      );
+      assert.equal(
+        computeLumaBlockGridChangeRatio(asyncBase, asyncModal),
+        computeLumaBlockGridChangeRatio(syncBase, syncModal),
+      );
+      assert.equal(await decodeJpegLumaBlockGridAsync(Buffer.from('not-a-jpeg')), null);
+    } finally {
+      shutdownJpegWorker();
+    }
+  });
+
+  it('remembers fitting downscale tier per target and input size, and probes higher quality when input bytes drop', async () => {
+    let nowMs = 1_000;
+    let seq = 1;
+    let currentBuf = Buffer.alloc(150 * 1024, 0xaa);
+    const tierAttemptsPerFrame: number[][] = [];
+    const browserListeners = new Set<(info: { targetId: string; seq: number }) => void>();
+
+    function makeMockSpawn(fittingMinTier: () => number) {
+      return ((_cmd: string, args: readonly string[]) => {
+        const proc = new EventEmitter() as EventEmitter & {
+          stdout: PassThrough;
+          stdin: PassThrough;
+          kill: () => boolean;
+        };
+        proc.stdout = new PassThrough();
+        proc.stdin = new PassThrough();
+        proc.stdin.resume();
+        proc.kill = () => true;
+
+        const qIdx = args.indexOf('-q:v');
+        const qVal = qIdx >= 0 ? Number(args[qIdx + 1]) : 6;
+        const tierIdx = qVal <= 6 ? 0 : qVal <= 9 ? 1 : qVal <= 12 ? 2 : 3;
+        tierAttemptsPerFrame[tierAttemptsPerFrame.length - 1]?.push(tierIdx);
+
+        proc.stdin.on('finish', () => {
+          const outBytes = tierIdx >= fittingMinTier() ? 24 * 1024 : 52 * 1024;
+          proc.stdout.end(Buffer.alloc(outBytes, tierIdx + 1));
+          queueMicrotask(() => proc.emit('close', 0));
+        });
+        return proc;
+      }) as unknown as typeof import('node:child_process').spawn;
+    }
+
+    let minFittingTier = 2;
+    const mockSpawn = makeMockSpawn(() => minFittingTier);
+
+    const hostBrowser: LiveReflexHostBrowserLike = {
+      isEnabled: () => true,
+      isRunning: () => true,
+      getActiveTabId: () => 'tab-adaptive',
+      getStatus: () => ({ viewport: { width: 1280, height: 800 }, screencastActive: true }),
+      getLatestScreencastJpeg: () => ({
+        buffer: currentBuf,
+        updatedAt: nowMs,
+        live: true,
+        targetId: 'tab-adaptive',
+        seq,
+      }),
+      onScreencastFrame: (listener) => {
+        browserListeners.add(listener);
+        return () => browserListeners.delete(listener);
+      },
+      shouldPreferForDesktopScreenshot: () => true,
+      launchApp: async () => ({ ok: true }),
+      cdpTargets: async () => [],
+      cdpCommand: async <T = unknown>() => ({ ok: true, result: {} as T }),
+    };
+
+    const streamer = new LiveVisionStreamer({
+      getSessionId: () => 'sess_tier_mem',
+      isConnected: () => true,
+      isCleanedUp: () => false,
+      hostBrowser,
+      now: () => nowMs,
+      downscaleJpeg: (buf, maxBytes, opts) => {
+        tierAttemptsPerFrame.push([]);
+        return downscaleJpegForLiveVision(buf, maxBytes, {
+          ...opts,
+          spawnFn: mockSpawn,
+        });
+      },
+      sendVideoFrame: () => true,
+    });
+
+    // Frame 1 (150 KiB -> byteRatio ~3.4 -> heuristic tier 1 -> fails -> tier 2 succeeds)
+    await streamer.pushImmediateFrame();
+    assert.deepEqual(tierAttemptsPerFrame[0], [1, 2]);
+
+    // Frames 2 & 3 (steady state ~150 KiB): start directly at remembered tier 2 -> 1 ffmpeg spawn each!
+    for (let i = 0; i < 2; i += 1) {
+      nowMs += 1_000;
+      seq += 1;
+      currentBuf = Buffer.alloc(150 * 1024 + (i + 1) * 16, 0xab + i);
+      for (const fn of browserListeners) fn({ targetId: 'tab-adaptive', seq });
+      await streamer.tick(false);
+    }
+    assert.deepEqual(tierAttemptsPerFrame[1], [2]);
+    assert.deepEqual(tierAttemptsPerFrame[2], [2]);
+
+    // Frame 4 (simpler page loads: input drops from 150 KiB to 132 KiB within same 32 KiB bucket, <= 88%? Let's drop to 130 KiB, same bucket 4 = 128..160 KiB, <= 85% with framesSinceProbe >= 2 -> probes tier 1 and recovers!)
+    minFittingTier = 1;
+    nowMs += 1_000;
+    seq += 1;
+    currentBuf = Buffer.alloc(128 * 1024 + 512, 0xcd);
+    for (const fn of browserListeners) fn({ targetId: 'tab-adaptive', seq });
+    await streamer.tick(false);
+    assert.deepEqual(tierAttemptsPerFrame[3], [1], 'Input size drop must probe one higher-quality tier and recover');
+
+    // Frame 5 (steady state at simpler page size): stays at recovered tier 1 in 1 spawn!
+    nowMs += 1_000;
+    seq += 1;
+    currentBuf = Buffer.alloc(128 * 1024 + 768, 0xce);
+    for (const fn of browserListeners) fn({ targetId: 'tab-adaptive', seq });
+    await streamer.tick(false);
+    assert.deepEqual(tierAttemptsPerFrame[4], [1]);
+
+    streamer.stop();
+  });
+
+  it('aborts after one ENOENT check and cools down when ffmpeg is missing', async () => {
+    let nowMs = 5_000;
+    let spawnCalls = 0;
+    let ffmpegMissing = true;
+
+    const mockSpawn = (() => {
+      spawnCalls += 1;
+      const proc = new EventEmitter() as EventEmitter & {
+        stdout: PassThrough;
+        stdin: PassThrough;
+        kill: () => boolean;
+      };
+      proc.stdout = new PassThrough();
+      proc.stdin = new PassThrough();
+      proc.stdin.resume();
+      proc.kill = () => true;
+
+      if (ffmpegMissing) {
+        queueMicrotask(() => {
+          const err = Object.assign(new Error('spawn ffmpeg ENOENT'), { code: 'ENOENT' });
+          proc.emit('error', err);
+        });
+      } else {
+        proc.stdin.on('finish', () => {
+          proc.stdout.end(Buffer.alloc(16 * 1024, 0x77));
+          queueMicrotask(() => proc.emit('close', 0));
+        });
+      }
+      return proc;
+    }) as unknown as typeof import('node:child_process').spawn;
+
+    const bigBuf = Buffer.alloc(100 * 1024, 0x55);
+
+    // 1. First call hits ENOENT -> aborts after 1 spawn (not 4 tiers)
+    const first = await downscaleJpegForLiveVision(bigBuf, 44 * 1024, {
+      now: () => nowMs,
+      spawnFn: mockSpawn,
+    });
+    assert.equal(first, null);
+    assert.equal(spawnCalls, 1, 'Missing ffmpeg must abort after 1 ENOENT check instead of retrying all 4 tiers');
+
+    // 2. Subsequent calls during 30s cooldown skip spawning altogether
+    nowMs += 5_000;
+    const second = await downscaleJpegForLiveVision(bigBuf, 44 * 1024, {
+      now: () => nowMs,
+      spawnFn: mockSpawn,
+    });
+    assert.equal(second, null);
+    assert.equal(spawnCalls, 1, 'Calls during ENOENT cooldown must perform 0 ffmpeg spawns');
+
+    // 3. After cooldown expires, retries ffmpeg and succeeds once available
+    ffmpegMissing = false;
+    nowMs += 30_000;
+    const third = await downscaleJpegForLiveVision(bigBuf, 44 * 1024, {
+      now: () => nowMs,
+      spawnFn: mockSpawn,
+    });
+    assert.ok(third, 'After cooldown expires, downscaleJpegForLiveVision must retry and succeed');
+    assert.equal(spawnCalls, 2);
+  });
+
+  it('remembers the last fitting CDP Page.captureScreenshot tier per viewport size', async () => {
+    let viewport = { width: 1280, height: 800 };
+    const cdpQualitiesPerCapture: number[][] = [];
+
+    const hostBrowser: LiveReflexHostBrowserLike = {
+      isEnabled: () => true,
+      isRunning: () => true,
+      getActiveTabId: () => 'tab-cdp',
+      getStatus: () => ({ viewport, screencastActive: false }),
+      getLatestScreencastJpeg: () => null,
+      shouldPreferForDesktopScreenshot: () => true,
+      launchApp: async () => ({ ok: true }),
+      cdpTargets: async () => [],
+      cdpCommand: async <T = unknown>(_method: string, params?: Record<string, unknown>) => {
+        const q = Number(params?.quality ?? 58);
+        cdpQualitiesPerCapture[cdpQualitiesPerCapture.length - 1]?.push(q);
+        // At 1280x800, quality 58 exceeds 44 KiB; quality 42 fits (32 KiB).
+        // At 1920x1080, quality 58 and 42 exceed 44 KiB; quality 30 fits (28 KiB).
+        const bytes =
+          viewport.width === 1280
+            ? q >= 58
+              ? 52 * 1024
+              : 32 * 1024
+            : q >= 42
+              ? 52 * 1024
+              : 28 * 1024;
+        return {
+          ok: true,
+          result: { data: Buffer.alloc(bytes, q).toString('base64') } as T,
+        };
+      },
+    };
+
+    const streamer = new LiveVisionStreamer({
+      getSessionId: () => 'sess_cdp_tiers',
+      isConnected: () => true,
+      isCleanedUp: () => false,
+      hostBrowser,
+      sendVideoFrame: () => true,
+    });
+
+    // 1. Initial 1280x800 capture calibrates: tries q58 -> q42
+    cdpQualitiesPerCapture.push([]);
+    const f1 = await streamer.captureCompactStageJpeg('sess_cdp_tiers');
+    assert.ok(f1);
+    assert.deepEqual(cdpQualitiesPerCapture[0], [58, 42]);
+
+    // 2. Steady-state 1280x800 captures start directly at q42 (1 CDP call each!)
+    cdpQualitiesPerCapture.push([]);
+    const f2 = await streamer.captureCompactStageJpeg('sess_cdp_tiers');
+    assert.ok(f2);
+    assert.deepEqual(cdpQualitiesPerCapture[1], [42]);
+
+    cdpQualitiesPerCapture.push([]);
+    const f3 = await streamer.captureCompactStageJpeg('sess_cdp_tiers');
+    assert.ok(f3);
+    assert.deepEqual(cdpQualitiesPerCapture[2], [42]);
+
+    // 3. Different viewport (1920x1080) calibrates independently: q58 -> q42 -> q30, then steady state at q30
+    viewport = { width: 1920, height: 1080 };
+    cdpQualitiesPerCapture.push([]);
+    const f4 = await streamer.captureCompactStageJpeg('sess_cdp_tiers');
+    assert.ok(f4);
+    assert.deepEqual(cdpQualitiesPerCapture[3], [58, 42, 30]);
+
+    cdpQualitiesPerCapture.push([]);
+    const f5 = await streamer.captureCompactStageJpeg('sess_cdp_tiers');
+    assert.ok(f5);
+    assert.deepEqual(cdpQualitiesPerCapture[4], [30]);
+
+    // 4. Returning to 1280x800 immediately reuses remembered q42 tier (1 CDP call!)
+    viewport = { width: 1280, height: 800 };
+    cdpQualitiesPerCapture.push([]);
+    const f6 = await streamer.captureCompactStageJpeg('sess_cdp_tiers');
+    assert.ok(f6);
+    assert.deepEqual(cdpQualitiesPerCapture[5], [42]);
 
     streamer.stop();
   });

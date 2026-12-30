@@ -64,7 +64,7 @@ import {
   hardenSqliteFilePermissions,
   openManagedSqliteDb,
 } from './sqlite-world.js';
-import { redactSecrets } from './secret-redaction.js';
+import { SECRET_REDACTION_VERSION, redactSecrets } from './secret-redaction.js';
 import { deleteSessionScreenshotsDir } from './step-screenshots.js';
 import {
   buildCjkFtsQueryTerms,
@@ -391,6 +391,7 @@ interface MessageRow {
   estimated_cost_usd: number | null;
   stop_reason: string | null;
   created_at: number;
+  redaction_version?: number | null;
 }
 
 const SESSION_SELECT_COLUMNS = `id, agent_id, title, status, provider, model,
@@ -401,7 +402,7 @@ const SESSION_SELECT_COLUMNS = `id, agent_id, title, status, provider, model,
   created_at, updated_at`;
 
 const MESSAGE_SELECT_COLUMNS = `seq, id, session_id, role, text, thought, mode, is_sidecar,
-  query_id, linked_session_id, channel, image_count, tool_traces_json, usage_json, estimated_cost_usd, stop_reason, created_at`;
+  query_id, linked_session_id, channel, image_count, tool_traces_json, usage_json, estimated_cost_usd, stop_reason, created_at, redaction_version`;
 
 export interface ManagedSessionFxMetadata {
   sessionId: string;
@@ -469,6 +470,7 @@ interface EventRow {
   type: string;
   payload_json: string;
   timestamp: number;
+  redaction_version?: number | null;
 }
 
 function summarizePreview(text: string, maxLen = 140): string {
@@ -633,8 +635,8 @@ export class ManagedSessionStore {
        WHERE id = ?`,
     );
     this.stmtInsertEvent = this.db.prepare(
-      `INSERT INTO managed_events (session_id, type, payload_json, timestamp)
-       VALUES (?, ?, ?, ?)`,
+      `INSERT INTO managed_events (session_id, type, payload_json, timestamp, redaction_version)
+       VALUES (?, ?, ?, ?, ?)`,
     );
     this.stmtListRecentMessages = this.db.prepare(
       `SELECT ${MESSAGE_SELECT_COLUMNS}
@@ -761,7 +763,8 @@ export class ManagedSessionStore {
         usage_json TEXT,
         estimated_cost_usd REAL,
         stop_reason TEXT,
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        redaction_version INTEGER NOT NULL DEFAULT 0
       );
 
       CREATE INDEX IF NOT EXISTS idx_managed_messages_session_seq
@@ -772,7 +775,8 @@ export class ManagedSessionStore {
         session_id TEXT NOT NULL,
         type TEXT NOT NULL,
         payload_json TEXT NOT NULL,
-        timestamp INTEGER NOT NULL
+        timestamp INTEGER NOT NULL,
+        redaction_version INTEGER NOT NULL DEFAULT 0
       );
 
       CREATE INDEX IF NOT EXISTS idx_managed_events_session_seq
@@ -929,10 +933,29 @@ export class ManagedSessionStore {
       ['usage_json', 'TEXT'],
       ['estimated_cost_usd', 'REAL'],
       ['image_step_count', 'INTEGER NOT NULL DEFAULT 0'],
+      ['redaction_version', 'INTEGER NOT NULL DEFAULT 0'],
     ];
     for (const [colName, colType] of addMsgCols) {
       if (!existingMsgCols.has(colName)) {
         this.db.exec(`ALTER TABLE managed_messages ADD COLUMN ${colName} ${colType}`);
+      }
+    }
+
+    const existingEventCols = new Set(
+      (
+        this.db.prepare('PRAGMA table_info(managed_events)').all() as Array<{
+          name?: string;
+        }>
+      )
+        .map((c) => c.name)
+        .filter((n): n is string => typeof n === 'string'),
+    );
+    const addEventCols: Array<[string, string]> = [
+      ['redaction_version', 'INTEGER NOT NULL DEFAULT 0'],
+    ];
+    for (const [colName, colType] of addEventCols) {
+      if (!existingEventCols.has(colName)) {
+        this.db.exec(`ALTER TABLE managed_events ADD COLUMN ${colName} ${colType}`);
       }
     }
   }
@@ -1525,6 +1548,44 @@ export class ManagedSessionStore {
       const out: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
         out[k] = this.scrubStructured(v, k);
+      }
+      return out as T;
+    }
+    return value;
+  }
+
+  private scrubRawSecretsOnly(text: string, rawSecrets: readonly string[]): string {
+    if (!text || rawSecrets.length === 0) return text;
+    let out = text;
+    for (const secret of rawSecrets) {
+      if (out.includes(secret)) {
+        out = out.split(secret).join('[REDACTED]');
+      }
+    }
+    return out;
+  }
+
+  private scrubStructuredRawSecretsOnly<T>(
+    value: T,
+    rawSecrets: readonly string[],
+    parentKey?: string,
+  ): T {
+    if (rawSecrets.length === 0 || value === null || value === undefined) return value;
+    if (typeof value === 'string') {
+      if (parentKey && STRUCTURAL_UNSCRUBBED_KEYS.has(parentKey)) {
+        return value;
+      }
+      return this.scrubRawSecretsOnly(value, rawSecrets) as unknown as T;
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) =>
+        this.scrubStructuredRawSecretsOnly(item, rawSecrets),
+      ) as unknown as T;
+    }
+    if (typeof value === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        out[k] = this.scrubStructuredRawSecretsOnly(v, rawSecrets, k);
       }
       return out as T;
     }
@@ -2401,12 +2462,17 @@ export class ManagedSessionStore {
   }
 
   private hydrateMessageRow(row: MessageRow): ManagedMessage {
+    const skipRegexScrub = (row.redaction_version ?? 0) >= SECRET_REDACTION_VERSION;
+    const rawSecrets = skipRegexScrub ? this.collectRawSecrets() : null;
+
     let toolTraces: ManagedToolTrace[] | undefined;
     if (row.tool_traces_json) {
       try {
         const parsed = JSON.parse(row.tool_traces_json);
         if (Array.isArray(parsed)) {
-          toolTraces = this.scrubStructured(parsed as ManagedToolTrace[]);
+          toolTraces = skipRegexScrub
+            ? this.scrubStructuredRawSecretsOnly(parsed as ManagedToolTrace[], rawSecrets!)
+            : this.scrubStructured(parsed as ManagedToolTrace[]);
         }
       } catch {
         toolTraces = undefined;
@@ -2436,8 +2502,16 @@ export class ManagedSessionStore {
         row.role === 'user' || row.role === 'assistant' || row.role === 'system'
           ? row.role
           : 'assistant',
-      text: this.scrubString(row.text),
-      ...(row.thought ? { thought: this.scrubString(row.thought) } : {}),
+      text: skipRegexScrub
+        ? this.scrubRawSecretsOnly(row.text, rawSecrets!)
+        : this.scrubString(row.text),
+      ...(row.thought
+        ? {
+            thought: skipRegexScrub
+              ? this.scrubRawSecretsOnly(row.thought, rawSecrets!)
+              : this.scrubString(row.thought),
+          }
+        : {}),
       ...(row.mode === 'prompt' ||
       row.mode === 'steer' ||
       row.mode === 'followup' ||
@@ -3156,8 +3230,8 @@ export class ManagedSessionStore {
         .prepare(
           `INSERT INTO managed_messages (
             id, session_id, role, text, thought, mode, is_sidecar, query_id, linked_session_id, channel, image_count, tool_traces_json,
-            image_step_count, usage_json, estimated_cost_usd, stop_reason, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            image_step_count, usage_json, estimated_cost_usd, stop_reason, created_at, redaction_version
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -3177,6 +3251,7 @@ export class ManagedSessionStore {
           estimatedCostUsd,
           input.stopReason ?? null,
           now,
+          SECRET_REDACTION_VERSION,
         );
 
       const msgSeq = Number(insertRes.lastInsertRowid);
@@ -3528,7 +3603,13 @@ export class ManagedSessionStore {
     };
 
     const payloadJson = JSON.stringify(restPayload);
-    const res = this.stmtInsertEvent.run(sessionId, type, payloadJson, timestamp);
+    const res = this.stmtInsertEvent.run(
+      sessionId,
+      type,
+      payloadJson,
+      timestamp,
+      SECRET_REDACTION_VERSION,
+    );
     const seq = Number(res.lastInsertRowid);
     if ((sessionId === '__queue__' || sessionId === '__schedule__') && seq % 100 === 0) {
       this.db
@@ -3876,7 +3957,7 @@ export class ManagedSessionStore {
     const rows = sessionId
       ? (this.db
           .prepare(
-            `SELECT seq, session_id, type, payload_json, timestamp
+            `SELECT seq, session_id, type, payload_json, timestamp, redaction_version
              FROM managed_events
              WHERE session_id = ? AND seq > ?
              ORDER BY seq ASC
@@ -3885,7 +3966,7 @@ export class ManagedSessionStore {
           .all(sessionId, safeAfter, safeLimit) as unknown as EventRow[])
       : (this.db
           .prepare(
-            `SELECT seq, session_id, type, payload_json, timestamp
+            `SELECT seq, session_id, type, payload_json, timestamp, redaction_version
              FROM managed_events
              WHERE seq > ?
              ORDER BY seq ASC
@@ -3893,6 +3974,7 @@ export class ManagedSessionStore {
           )
           .all(safeAfter, safeLimit) as unknown as EventRow[]);
 
+    const rawSecrets = this.collectRawSecrets();
     return rows.map((row) => {
       let rest: Record<string, unknown> = {};
       try {
@@ -3900,13 +3982,17 @@ export class ManagedSessionStore {
       } catch {
         rest = {};
       }
-      return this.scrubStructured({
+      const eventObj = {
         ...rest,
         type: row.type,
         seq: row.seq,
         sessionId: row.session_id,
         timestamp: row.timestamp,
-      } as ManagedSessionEvent);
+      } as ManagedSessionEvent;
+      if ((row.redaction_version ?? 0) >= SECRET_REDACTION_VERSION) {
+        return this.scrubStructuredRawSecretsOnly(eventObj, rawSecrets);
+      }
+      return this.scrubStructured(eventObj);
     });
   }
 

@@ -13,6 +13,7 @@ export {
   DEFAULT_VISUAL_EPOCH_PROMPT_TOKEN_CEILING,
   formatCompactionHandoffBlock,
   shouldProactivelyRotateEpoch,
+  shouldScheduleBackgroundPreCompaction,
   type BackgroundPreCompactorOptions,
   type ReadyPreCompactionOutcome,
   type StaleSummaryGuardContext,

@@ -53,6 +53,7 @@ import {
   ArtifactService,
   createArtifactAgentTools,
   createArtifactHubRouteHandler,
+  shutdownArtifactJsxWorker,
 } from './artifacts/index.js';
 import type { CftInstallerLike } from './cft-installer.js';
 import {
@@ -246,6 +247,7 @@ import {
   type CreateVmSnapshotOptions,
   type GuestAppInfo,
   type GuestClipboardPayload,
+  type GuestClipboardReadResult,
   type GuestPythonSpawnOptions,
   type VmSnapshotInfo,
   type VmSnapshotLimits,
@@ -339,7 +341,7 @@ export function isAllowedViewerApiRoute(
   if (m === 'POST' && pathname === '/api/workspace/input') {
     return canControl;
   }
-  if ((m === 'GET' || m === 'POST') && pathname === '/api/clipboard') {
+  if ((m === 'GET' || m === 'HEAD' || m === 'POST') && pathname === '/api/clipboard') {
     return canControl;
   }
   if (isRead && (pathname === '/api/wallpaper' || pathname.startsWith('/api/wallpaper/'))) {
@@ -410,7 +412,9 @@ export type VmController = McpVmController & {
   getGuestClipboard?: () => Promise<string>;
   getGuestClipboardPayload?: (options?: {
     acceptImage?: boolean;
-  }) => Promise<GuestClipboardPayload>;
+    ifNoneMatch?: string;
+    method?: 'GET' | 'HEAD';
+  }) => Promise<GuestClipboardReadResult>;
   setGuestClipboardPayload?: (payload: GuestClipboardPayload) => Promise<void>;
   getGuestSystemStatus?: () => Promise<Record<string, unknown>>;
   setTheme?: (theme: 'light' | 'dark') => Promise<Record<string, unknown>>;
@@ -3277,7 +3281,34 @@ export async function createHubServer(options: HubServerOptions = {}) {
     getShadow: () => shadow,
     hasLiveHostBrowserTab: () => {
       if (!hostBrowserInstance?.isRunning()) return false;
-      return hostBrowserInstance.getStatus().tabCount > 0;
+      const status = hostBrowserInstance.getStatus();
+      if (status.tabCount <= 0) return false;
+      if (typeof hostBrowserInstance.getActiveTabUrl === 'function') {
+        const activeUrl = hostBrowserInstance.getActiveTabUrl();
+        if (typeof activeUrl !== 'string') return false;
+        const trimmed = activeUrl.trim();
+        if (!trimmed) return false;
+        try {
+          const parsed = new URL(trimmed);
+          if (
+            (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+            parsed.hostname.length === 0
+          ) {
+            return false;
+          }
+          const newTabUrl = workspacePreview.getNewTabUrl();
+          if (newTabUrl) {
+            const parsedNewTab = new URL(newTabUrl);
+            if (parsed.origin === parsedNewTab.origin && parsed.pathname === parsedNewTab.pathname) {
+              return false;
+            }
+          }
+          return true;
+        } catch {
+          return false;
+        }
+      }
+      return true;
     },
     getUiLanguage: () => systemPreferences.language,
     tryLaunchHostBrowser: (app, args) =>
@@ -4950,7 +4981,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
-    if ((req.method === 'GET' || req.method === 'POST') && url.pathname === '/api/clipboard') {
+    if (
+      (req.method === 'GET' || req.method === 'HEAD' || req.method === 'POST') &&
+      url.pathname === '/api/clipboard'
+    ) {
+      const isHead = req.method === 'HEAD';
       const sendClipboardJson = (
         status: number,
         payload: unknown,
@@ -4964,7 +4999,37 @@ export async function createHubServer(options: HubServerOptions = {}) {
           'X-Content-Type-Options': 'nosniff',
           ...extraHeaders,
         });
-        res.end(body);
+        res.end(isHead ? undefined : body);
+      };
+      const sendClipboardNotModified = (etag?: string, sha256?: string): void => {
+        const headers: Record<string, string> = {
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        };
+        if (etag) headers.ETag = etag;
+        if (sha256) headers['X-Hi0-Clipboard-Sha256'] = sha256;
+        res.writeHead(304, headers);
+        res.end();
+      };
+      const formatClipboardEtag = (
+        mimeType: 'image/png' | 'text/plain',
+        sha256: string,
+      ): string => `"${mimeType}:${sha256}"`;
+      const ifNoneMatchMatches = (
+        headerValue: string | undefined,
+        etag: string | undefined,
+      ): boolean => {
+        if (!headerValue || !etag) return false;
+        for (const rawTag of headerValue.split(',')) {
+          let tag = rawTag.trim();
+          if (!tag) continue;
+          if (tag === '*') return true;
+          if (tag.startsWith('W/')) {
+            tag = tag.slice(2).trim();
+          }
+          if (tag === etag) return true;
+        }
+        return false;
       };
       const acceptsImagePng = (acceptHeader: string | string[] | undefined): boolean => {
         const raw = Array.isArray(acceptHeader) ? acceptHeader.join(',') : acceptHeader || '';
@@ -5004,8 +5069,15 @@ export async function createHubServer(options: HubServerOptions = {}) {
         }
       }
 
-      if (req.method === 'GET') {
+      if (req.method === 'GET' || isHead) {
         const wantsImage = acceptsImagePng(req.headers.accept);
+        const rawIfNoneMatch = Array.isArray(req.headers['if-none-match'])
+          ? req.headers['if-none-match'].join(', ')
+          : req.headers['if-none-match'];
+        const ifNoneMatch =
+          typeof rawIfNoneMatch === 'string' && rawIfNoneMatch.trim()
+            ? rawIfNoneMatch.trim()
+            : undefined;
         if (
           typeof options.vm?.getGuestClipboardPayload !== 'function' &&
           typeof options.vm?.getGuestClipboard !== 'function'
@@ -5017,7 +5089,38 @@ export async function createHubServer(options: HubServerOptions = {}) {
           if (typeof options.vm?.getGuestClipboardPayload === 'function') {
             const payload = await options.vm.getGuestClipboardPayload({
               acceptImage: wantsImage,
+              ...(ifNoneMatch ? { ifNoneMatch } : {}),
+              method: isHead ? 'HEAD' : 'GET',
             });
+            if (payload.kind === 'not-modified') {
+              sendClipboardNotModified(payload.etag, payload.sha256);
+              return;
+            }
+            if (payload.kind === 'head') {
+              const isPngHead = payload.mimeType === 'image/png' && wantsImage;
+              const etag =
+                payload.etag ||
+                (payload.sha256
+                  ? formatClipboardEtag(isPngHead ? 'image/png' : 'text/plain', payload.sha256)
+                  : '');
+              if (ifNoneMatchMatches(ifNoneMatch, etag)) {
+                sendClipboardNotModified(etag, payload.sha256);
+                return;
+              }
+              const headers: Record<string, string | number> = {
+                'Content-Type': isPngHead ? 'image/png' : 'application/json; charset=utf-8',
+                'Cache-Control': 'no-store',
+                'X-Content-Type-Options': 'nosniff',
+              };
+              if (payload.contentLength !== undefined) {
+                headers['Content-Length'] = payload.contentLength;
+              }
+              if (etag) headers.ETag = etag;
+              if (payload.sha256) headers['X-Hi0-Clipboard-Sha256'] = payload.sha256;
+              res.writeHead(200, headers);
+              res.end();
+              return;
+            }
             if (payload.kind === 'image' && wantsImage) {
               if (payload.data.byteLength > MAX_GUEST_CLIPBOARD_IMAGE_BYTES) {
                 sendClipboardJson(413, {
@@ -5035,14 +5138,20 @@ export async function createHubServer(options: HubServerOptions = {}) {
               }
               const sha256 =
                 payload.sha256 || createHash('sha256').update(payload.data).digest('hex');
+              const etag = payload.etag || formatClipboardEtag('image/png', sha256);
+              if (ifNoneMatchMatches(ifNoneMatch, etag)) {
+                sendClipboardNotModified(etag, sha256);
+                return;
+              }
               res.writeHead(200, {
                 'Content-Type': 'image/png',
                 'Content-Length': payload.data.byteLength,
                 'Cache-Control': 'no-store',
                 'X-Content-Type-Options': 'nosniff',
+                ETag: etag,
                 'X-Hi0-Clipboard-Sha256': sha256,
               });
-              res.end(payload.data);
+              res.end(isHead ? undefined : payload.data);
               return;
             }
             const text = payload.kind === 'text' ? payload.text : '';
@@ -5056,10 +5165,20 @@ export async function createHubServer(options: HubServerOptions = {}) {
             const sha256 =
               (payload.kind === 'text' ? payload.sha256 : undefined) ||
               (text ? createHash('sha256').update(text, 'utf8').digest('hex') : '');
+            const etag =
+              (payload.kind === 'text' ? payload.etag : undefined) ||
+              (sha256 ? formatClipboardEtag('text/plain', sha256) : '');
+            if (ifNoneMatchMatches(ifNoneMatch, etag)) {
+              sendClipboardNotModified(etag, sha256);
+              return;
+            }
+            const extraHeaders: Record<string, string> = {};
+            if (etag) extraHeaders.ETag = etag;
+            if (sha256) extraHeaders['X-Hi0-Clipboard-Sha256'] = sha256;
             sendClipboardJson(
               200,
               { ok: true, text },
-              sha256 ? { 'X-Hi0-Clipboard-Sha256': sha256 } : undefined,
+              Object.keys(extraHeaders).length > 0 ? extraHeaders : undefined,
             );
             return;
           }
@@ -5073,10 +5192,18 @@ export async function createHubServer(options: HubServerOptions = {}) {
             return;
           }
           const sha256 = text ? createHash('sha256').update(text, 'utf8').digest('hex') : '';
+          const etag = sha256 ? formatClipboardEtag('text/plain', sha256) : '';
+          if (ifNoneMatchMatches(ifNoneMatch, etag)) {
+            sendClipboardNotModified(etag, sha256);
+            return;
+          }
+          const extraHeaders: Record<string, string> = {};
+          if (etag) extraHeaders.ETag = etag;
+          if (sha256) extraHeaders['X-Hi0-Clipboard-Sha256'] = sha256;
           sendClipboardJson(
             200,
             { ok: true, text },
-            sha256 ? { 'X-Hi0-Clipboard-Sha256': sha256 } : undefined,
+            Object.keys(extraHeaders).length > 0 ? extraHeaders : undefined,
           );
         } catch (err) {
           if (isClipboardTooLargeErr(err)) {
@@ -6477,6 +6604,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
               { name: 'shadow.disconnect', run: () => shadow?.disconnect() },
               { name: 'shutdownJpegWorker', run: () => shutdownJpegWorker() },
               { name: 'shutdownPngWorker', run: () => shutdownPngWorker() },
+              { name: 'shutdownArtifactJsxWorker', run: () => shutdownArtifactJsxWorker() },
               { name: 'displayMux.close', run: () => displayMux.close() },
               { name: 'audioMux.close', run: () => { audioMux.close(); } },
             ],

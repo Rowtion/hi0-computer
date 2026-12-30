@@ -398,32 +398,45 @@ export function createConnectorSubsystem(
       if (!sessionId) return false;
       const inMem = telegramSessionRouting.get(sessionId);
       if (inMem) return inMem.chatId === chatId;
-      const detail = host.getSession(sessionId);
-      const parsed = detail ? parseTelegramRoutingTagFromTitle(detail.title) : null;
+      const summary = host.getSessionSummary
+        ? host.getSessionSummary(sessionId)
+        : host.getSession(sessionId);
+      const parsed = summary ? parseTelegramRoutingTagFromTitle(summary.title) : null;
       return parsed?.chatId === chatId;
     });
 
     unbindHostEvents?.();
     unbindHostEvents = host.subscribeEvents((ev) => {
       if (ev.type !== 'turn.completed' && ev.type !== 'turn.failed') return;
-      const detail = host.getSession(ev.sessionId);
+      const summary = host.getSessionSummary
+        ? host.getSessionSummary(ev.sessionId)
+        : host.getSession(ev.sessionId);
+
+      const resolveLastAssistantText = (): string => {
+        if (ev.type !== 'turn.completed') return '';
+        if (ev.message && ev.message.role === 'assistant' && ev.message.text.trim()) {
+          return ev.message.text.trim();
+        }
+        const recentMessages = host.listRecentMessages
+          ? host.listRecentMessages(ev.sessionId, 10)
+          : (host.getSession(ev.sessionId)?.messages ?? []);
+        for (let i = recentMessages.length - 1; i >= 0; i -= 1) {
+          const msg = recentMessages[i];
+          if (msg && msg.role === 'assistant' && msg.text.trim()) {
+            return msg.text.trim();
+          }
+        }
+        return '';
+      };
 
       // 1. Slack thread reply routing
       if (!options.onSlackInboundTask) {
         const slackRoute =
           slackSessionRouting.get(ev.sessionId) ??
-          (detail ? parseSlackRoutingTagFromTitle(detail.title) : null);
+          (summary ? parseSlackRoutingTagFromTitle(summary.title) : null);
         if (slackRoute) {
           if (ev.type === 'turn.completed') {
-            const messages = detail?.messages ?? [];
-            let lastAssistantText = '';
-            for (let i = messages.length - 1; i >= 0; i -= 1) {
-              const msg = messages[i];
-              if (msg && msg.role === 'assistant' && msg.text.trim()) {
-                lastAssistantText = msg.text.trim();
-                break;
-              }
-            }
+            const lastAssistantText = resolveLastAssistantText();
             if (lastAssistantText) {
               void slack
                 .postThreadReply({
@@ -469,18 +482,10 @@ export function createConnectorSubsystem(
       if (!options.onTelegramInboundTask) {
         const tgRoute =
           telegramSessionRouting.get(ev.sessionId) ??
-          (detail ? parseTelegramRoutingTagFromTitle(detail.title) : null);
+          (summary ? parseTelegramRoutingTagFromTitle(summary.title) : null);
         if (tgRoute) {
           if (ev.type === 'turn.completed') {
-            const messages = detail?.messages ?? [];
-            let lastAssistantText = '';
-            for (let i = messages.length - 1; i >= 0; i -= 1) {
-              const msg = messages[i];
-              if (msg && msg.role === 'assistant' && msg.text.trim()) {
-                lastAssistantText = msg.text.trim();
-                break;
-              }
-            }
+            const lastAssistantText = resolveLastAssistantText();
             if (lastAssistantText) {
               void telegram
                 .sendMessage({
@@ -603,8 +608,8 @@ export function createConnectorSubsystem(
   let closePromise: Promise<void> | null = null;
 
   function close(closeOptions?: { timeoutMs?: number }): Promise<void> {
-    closed = true;
     if (!closePromise) {
+      closed = true;
       const socketTimeoutMs =
         typeof closeOptions?.timeoutMs === 'number' &&
         Number.isFinite(closeOptions.timeoutMs) &&

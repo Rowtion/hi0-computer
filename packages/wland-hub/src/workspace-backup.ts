@@ -478,6 +478,9 @@ function collectArtifactFiles(
     return { entries: [], artifactCount: 0 };
   }
 
+  // Checkpoint and close open WAL-mode artifact DB handles before reading data.db files
+  artifactService.db.closeAll();
+
   const ids = artifactService.store.listAllIds();
   const entries: ZipEntryInput[] = [];
   let artifactCount = 0;
@@ -487,7 +490,12 @@ function collectArtifactFiles(
       a.name.localeCompare(b.name),
     );
     for (const ent of dirents) {
-      if (ARTIFACTS_IGNORED_FILES.has(ent.name) || ent.name.endsWith('.tmp')) {
+      if (
+        ARTIFACTS_IGNORED_FILES.has(ent.name) ||
+        ent.name.endsWith('.tmp') ||
+        ent.name.endsWith('-wal') ||
+        ent.name.endsWith('-shm')
+      ) {
         continue;
       }
       const absPath = join(absDir, ent.name);
@@ -1112,20 +1120,38 @@ export async function restoreWorkspaceBackupArchive(
   // Step 1: Full validation BEFORE touching any local files
   const verified = validateAndParseBackupArchive(archiveBuffer);
   const managedHost = deps.getManagedAgentHost?.() ?? null;
+  let quiesceAcquired = false;
   if (managedHost) {
-    try {
-      const running = managedHost
-        .listSessions(1000)
-        .sessions.some((s) => s.status === 'running');
-      if (running) {
-        throw new WorkspaceBackupError(
-          409,
-          'ACTIVE_AGENT_RUN',
-          'Stop active agent tasks before restoring a workspace backup.',
-        );
+    if (managedHost.beginRestoreQuiesce) {
+      try {
+        await managedHost.beginRestoreQuiesce();
+        quiesceAcquired = true;
+      } catch (err) {
+        const code = (err as { code?: string })?.code;
+        if (code === 'ACTIVE_AGENT_RUN') {
+          throw new WorkspaceBackupError(
+            409,
+            'ACTIVE_AGENT_RUN',
+            'Stop active agent tasks before restoring a workspace backup.',
+          );
+        }
+        throw err;
       }
-    } catch (err) {
-      if (err instanceof WorkspaceBackupError) throw err;
+    } else {
+      try {
+        const running = managedHost
+          .listSessions(1000)
+          .sessions.some((s) => s.status === 'running');
+        if (running) {
+          throw new WorkspaceBackupError(
+            409,
+            'ACTIVE_AGENT_RUN',
+            'Stop active agent tasks before restoring a workspace backup.',
+          );
+        }
+      } catch (err) {
+        if (err instanceof WorkspaceBackupError) throw err;
+      }
     }
   }
   const workDir = mkdtempSync(join(tmpdir(), 'hi0-backup-restore-'));
@@ -1144,26 +1170,9 @@ export async function restoreWorkspaceBackupArchive(
   const prevConnectors = connectorVault ? connectorVault.exportNonSecretMetadata() : null;
   const rollbackSqlitePath = join(rollbackDir, 'managed-agent.sqlite');
   let hasRollbackSqlite = false;
-  if (managedHost?.exportSqliteSnapshot) {
-    managedHost.exportSqliteSnapshot(rollbackSqlitePath);
-    hasRollbackSqlite = true;
-  }
-
   let prevProfileContent: Buffer | null = null;
-  if (profilePath && existsSync(profilePath)) {
-    prevProfileContent = readFileSync(profilePath);
-  }
-
   const rollbackArtifactsDir = join(rollbackDir, 'artifacts');
   const prevArtifactIds: string[] = [];
-  if (artifactsRootDir && existsSync(artifactsRootDir)) {
-    mkdirSync(rollbackArtifactsDir, { recursive: true });
-    for (const ent of readdirSync(artifactsRootDir, { withFileTypes: true })) {
-      if (!ent.isDirectory() || !isValidArtifactId(ent.name)) continue;
-      prevArtifactIds.push(ent.name);
-      copyDirRecursive(join(artifactsRootDir, ent.name), join(rollbackArtifactsDir, ent.name));
-    }
-  }
 
   // Track which steps were applied so we can roll back cleanly on any mid-operation failure
   let appliedSqlite = false;
@@ -1173,12 +1182,31 @@ export async function restoreWorkspaceBackupArchive(
   let appliedArtifacts = false;
 
   try {
+    if (managedHost?.exportSqliteSnapshot) {
+      managedHost.exportSqliteSnapshot(rollbackSqlitePath);
+      hasRollbackSqlite = true;
+    }
+
+    if (profilePath && existsSync(profilePath)) {
+      prevProfileContent = readFileSync(profilePath);
+    }
+
+    if (artifactsRootDir && existsSync(artifactsRootDir)) {
+      artifactService?.db.closeAll();
+      mkdirSync(rollbackArtifactsDir, { recursive: true });
+      for (const ent of readdirSync(artifactsRootDir, { withFileTypes: true })) {
+        if (!ent.isDirectory() || !isValidArtifactId(ent.name)) continue;
+        prevArtifactIds.push(ent.name);
+        copyDirRecursive(join(artifactsRootDir, ent.name), join(rollbackArtifactsDir, ent.name));
+      }
+    }
+
     // 3a. Restore SQLite database into live ManagedAgentHost
     const sqliteEntry = verified.entries.get(SQLITE_ENTRY_NAME);
     if (sqliteEntry && managedHost?.restoreSqliteSnapshot) {
       const stagedSqlitePath = join(workDir, 'restored-managed-agent.sqlite');
       writeFileSync(stagedSqlitePath, sqliteEntry.data, { mode: 0o600 });
-      managedHost.restoreSqliteSnapshot(stagedSqlitePath);
+      await managedHost.restoreSqliteSnapshot(stagedSqlitePath);
       appliedSqlite = true;
     }
 
@@ -1297,6 +1325,10 @@ export async function restoreWorkspaceBackupArchive(
         writeFileSync(dest, entry.data);
       }
 
+      // Close open artifact SQLite handles before mutating directories on disk
+      artifactService?.db.closeAll();
+      // Mark artifacts as mutated before the first deletion so any mid-loop error triggers rollback
+      appliedArtifacts = true;
       // Remove existing artifact ID directories (keep .secret intact)
       for (const ent of readdirSync(artifactsRootDir, { withFileTypes: true })) {
         if (!ent.isDirectory() || !isValidArtifactId(ent.name)) continue;
@@ -1307,7 +1339,6 @@ export async function restoreWorkspaceBackupArchive(
         copyDirRecursive(join(stagedArtifactsDir, artId), join(artifactsRootDir, artId));
       }
       artifactService?.store.invalidateCache?.();
-      appliedArtifacts = true;
     }
 
     // Best-effort live UI/egress notifications after commit
@@ -1344,9 +1375,16 @@ export async function restoreWorkspaceBackupArchive(
       configuredConnectors: verified.configuredConnectors,
     };
   } catch (err) {
-    // Automatic rollback of all applied changes
+    // Automatic rollback of all applied changes, tracking any rollback failures explicitly
+    const rollbackErrors: Array<{ step: string; message: string }> = [];
+    const recordRollbackError = (step: string, rbErr: unknown): void => {
+      const rbMsg = rbErr instanceof Error ? rbErr.message : String(rbErr);
+      rollbackErrors.push({ step, message: redactSecretText(rbMsg) });
+    };
+
     if (appliedArtifacts && artifactsRootDir) {
       try {
+        artifactService?.db.closeAll();
         for (const ent of readdirSync(artifactsRootDir, { withFileTypes: true })) {
           if (!ent.isDirectory() || !isValidArtifactId(ent.name)) continue;
           rmSync(join(artifactsRootDir, ent.name), { recursive: true, force: true });
@@ -1355,22 +1393,22 @@ export async function restoreWorkspaceBackupArchive(
           copyDirRecursive(join(rollbackArtifactsDir, artId), join(artifactsRootDir, artId));
         }
         artifactService?.store.invalidateCache?.();
-      } catch {
-        // Best-effort rollback
+      } catch (rbErr) {
+        recordRollbackError('artifacts', rbErr);
       }
     }
     if (appliedConnectors && connectorVault && prevConnectors) {
       try {
         connectorVault.restoreNonSecretMetadata(prevConnectors);
-      } catch {
-        // Best-effort rollback
+      } catch (rbErr) {
+        recordRollbackError('connectors', rbErr);
       }
     }
     if (appliedPreferences) {
       try {
         deps.saveSystemPreferences(prevPreferences);
-      } catch {
-        // Best-effort rollback
+      } catch (rbErr) {
+        recordRollbackError('preferences', rbErr);
       }
     }
     if (appliedProfile && profilePath) {
@@ -1380,26 +1418,40 @@ export async function restoreWorkspaceBackupArchive(
         } else if (existsSync(profilePath)) {
           rmSync(profilePath, { force: true });
         }
-      } catch {
-        // Best-effort rollback
+      } catch (rbErr) {
+        recordRollbackError('profile', rbErr);
       }
     }
     if (appliedSqlite && hasRollbackSqlite && managedHost?.restoreSqliteSnapshot) {
       try {
-        managedHost.restoreSqliteSnapshot(rollbackSqlitePath);
-      } catch {
-        // Best-effort rollback
+        await managedHost.restoreSqliteSnapshot(rollbackSqlitePath, {
+          preserveCredentials: true,
+        });
+      } catch (rbErr) {
+        recordRollbackError('sqlite', rbErr);
       }
     }
 
-    if (err instanceof WorkspaceBackupError) throw err;
     const msg = err instanceof Error ? err.message : String(err);
+    if (rollbackErrors.length > 0) {
+      const failedSteps = rollbackErrors.map((e) => `${e.step}: ${e.message}`).join('; ');
+      throw new WorkspaceBackupError(
+        500,
+        'RESTORE_ROLLBACK_PARTIAL',
+        `Restore failed (${redactSecretText(msg)}) and rollback was incomplete (${failedSteps})`,
+      );
+    }
+
+    if (err instanceof WorkspaceBackupError) throw err;
     throw new WorkspaceBackupError(
       500,
       'RESTORE_FAILED',
       `Restore failed and previous workspace state was rolled back: ${redactSecretText(msg)}`,
     );
   } finally {
+    if (quiesceAcquired) {
+      managedHost?.endRestoreQuiesce?.();
+    }
     rmSync(workDir, { recursive: true, force: true });
   }
 }

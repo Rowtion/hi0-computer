@@ -1057,6 +1057,7 @@ export function createMcpActionRunner(deps: {
               const wsRootLive = deps.getCurrentSpaceState().spaceDir || deps.workspaceDir;
               type DesktopFrameCheckpoint =
                 | { source: 'signature'; commitSeq: number; hash: string }
+                | { source: 'dom_signature'; targetId: string | null; hash: string }
                 | { source: 'screenshot'; hash: string };
 
               const UI_MUTATING_RPC_METHODS = new Set<string>(['ui_act', 'ui_pointer', 'ui_type']);
@@ -1072,6 +1073,9 @@ export function createMcpActionRunner(deps: {
               ): boolean => {
                 if (before.source === 'signature' && after.source === 'signature') {
                   return before.commitSeq === after.commitSeq || before.hash === after.hash;
+                }
+                if (before.source === 'dom_signature' && after.source === 'dom_signature') {
+                  return before.targetId === after.targetId && before.hash === after.hash;
                 }
                 if (before.source === 'screenshot' && after.source === 'screenshot') {
                   return before.hash === after.hash;
@@ -1116,7 +1120,9 @@ export function createMcpActionRunner(deps: {
                 };
               };
 
-              const captureDesktopFrameCheckpoint = async (): Promise<DesktopFrameCheckpoint | null> => {
+              const captureDesktopFrameCheckpoint = async (options?: {
+                allowScreenshotFallback?: boolean;
+              }): Promise<DesktopFrameCheckpoint | null> => {
                 if (deps.arbiter.guardMcpTool('ui_screenshot')) {
                   return null;
                 }
@@ -1128,6 +1134,22 @@ export function createMcpActionRunner(deps: {
                   if (sig.status === 'ok') {
                     return { source: 'signature', commitSeq: sig.commitSeq, hash: sig.hash };
                   }
+                }
+                if (typeof mcpRuntime.getDesktopDomStateSignature === 'function') {
+                  const domSig = await mcpRuntime.getDesktopDomStateSignature();
+                  if (domSig.status === 'blocked') {
+                    return null;
+                  }
+                  if (domSig.status === 'ok') {
+                    return {
+                      source: 'dom_signature',
+                      targetId: domSig.targetId ?? null,
+                      hash: domSig.hash,
+                    };
+                  }
+                }
+                if (options?.allowScreenshotFallback === false) {
+                  return null;
                 }
                 const sample = await captureDesktopFrameSample();
                 return sample ? { source: 'screenshot', hash: sample.hash } : null;
@@ -1229,6 +1251,14 @@ export function createMcpActionRunner(deps: {
                       const requireNoActiveDialog =
                         assertBeforeInput?.requireNoActiveDialog === true ||
                         rec.requireNoActiveDialog === true;
+                      const requireFrameDigest =
+                        typeof assertBeforeInput?.requireFrameDigest === 'string'
+                          ? assertBeforeInput.requireFrameDigest
+                          : typeof rec.requireFrameDigest === 'string'
+                            ? rec.requireFrameDigest
+                            : typeof rec.require_frame_digest === 'string'
+                              ? rec.require_frame_digest
+                              : undefined;
                       const settleMs =
                         typeof rec.settleMs === 'number'
                           ? rec.settleMs
@@ -1247,6 +1277,8 @@ export function createMcpActionRunner(deps: {
                         'assertRef',
                         'assert_ref',
                         'requireNoActiveDialog',
+                        'requireFrameDigest',
+                        'require_frame_digest',
                         'settleMs',
                         'settle_ms',
                       ]);
@@ -1256,7 +1288,11 @@ export function createMcpActionRunner(deps: {
                         }
                       }
                       const hasAssertion = Boolean(
-                        urlIncludes || titleIncludes || requireRefPresent || requireNoActiveDialog,
+                        urlIncludes ||
+                          titleIncludes ||
+                          requireRefPresent ||
+                          requireNoActiveDialog ||
+                          requireFrameDigest,
                       );
                       normalizedSteps.push({
                         ...(typeof rec.id === 'string' ? { id: rec.id } : {}),
@@ -1269,6 +1305,7 @@ export function createMcpActionRunner(deps: {
                                 ...(titleIncludes ? { titleIncludes } : {}),
                                 ...(requireRefPresent ? { requireRefPresent } : {}),
                                 ...(requireNoActiveDialog ? { requireNoActiveDialog: true } : {}),
+                                ...(requireFrameDigest ? { requireFrameDigest } : {}),
                               },
                             }
                           : {}),
@@ -1281,7 +1318,13 @@ export function createMcpActionRunner(deps: {
                       stopOnError,
                       sessionId: meta?.sessionId ?? 'default',
                       clock: elapsedActionClock,
-                      probeUiState: async () => {
+                      probeUiState: async (assertion) => {
+                        if (typeof mcpRuntime.probeBatchUiState === 'function') {
+                          return await mcpRuntime.probeBatchUiState(assertion, {
+                            userId: osUser.id,
+                            sessionId: meta?.sessionId,
+                          });
+                        }
                         const obs = await mcpRuntime.executeTool(
                           'ui_observe',
                           { maxNodes: 80 },
@@ -2555,10 +2598,14 @@ export function createMcpActionRunner(deps: {
                   if (UI_MUTATING_RPC_METHODS.has(rpcReq.method)) {
                     if (!preFirstUiCaptured) {
                       preFirstUiCaptured = true;
-                      preFirstUiCheckpoint = await captureDesktopFrameCheckpoint();
+                      preFirstUiCheckpoint = await captureDesktopFrameCheckpoint({
+                        allowScreenshotFallback: effectiveInput.includeScreenshot === true,
+                      });
                     } else if (uiInputActionCount === 4 && !midLoopUiCaptured) {
                       midLoopUiCaptured = true;
-                      midLoopUiCheckpoint = await captureDesktopFrameCheckpoint();
+                      midLoopUiCheckpoint = await captureDesktopFrameCheckpoint({
+                        allowScreenshotFallback: true,
+                      });
                     }
                     uiInputActionCount += 1;
                   }
@@ -2625,7 +2672,7 @@ export function createMcpActionRunner(deps: {
                   ) {
                     unchangedCount = uiInputActionCount;
                   } else if (
-                    uiInputActionCount >= 8 &&
+                    ((!preCheckpoint && uiInputActionCount >= 5) || uiInputActionCount >= 8) &&
                     midCheckpoint &&
                     isSameDesktopFrame(midCheckpoint, postCheckpoint)
                   ) {
@@ -2642,7 +2689,7 @@ export function createMcpActionRunner(deps: {
                           ? `UI_UNCHANGED_AFTER_ACTIONS: Desktop pixels did not change at all after ${uiInputActionCount} UI input action(s). Inputs were ignored or blocked by a modal, unfocused element, or terminal screen state. Inspect the screenshot/DOM directly and do NOT assume your actions succeeded or extrapolate from loop counters.`
                           : `UI_UNCHANGED_AFTER_ACTIONS: Desktop pixels stopped changing for the last ${unchangedCount} of ${uiInputActionCount} UI input actions (likely blocked by a confirmation modal, game-over overlay, or lost focus). Inspect the attached screenshot and report strictly what is visible on screen.`,
                     };
-                  } else if (uiInputActionCount > 0 && preCheckpoint) {
+                  } else if (uiInputActionCount > 0 && (preCheckpoint || midCheckpoint)) {
                     uiVerificationPayload = {
                       uiActionCount: uiInputActionCount,
                       uiChanged: true,
@@ -2669,17 +2716,20 @@ export function createMcpActionRunner(deps: {
 
                 const hasSignatureCheckpoint =
                   preCheckpoint?.source === 'signature' || midCheckpoint?.source === 'signature';
+                const hasDomSignatureCheckpoint =
+                  preCheckpoint?.source === 'dom_signature' ||
+                  midCheckpoint?.source === 'dom_signature';
 
-                let handledViaSignature = false;
+                let handledViaLightweightCheckpoint = false;
                 if (
                   hasSignatureCheckpoint &&
                   typeof mcpRuntime.getDesktopFrameSignature === 'function'
                 ) {
                   const postSig = mcpRuntime.getDesktopFrameSignature();
                   if (postSig.status === 'blocked') {
-                    handledViaSignature = true;
+                    handledViaLightweightCheckpoint = true;
                   } else if (postSig.status === 'ok') {
-                    handledViaSignature = true;
+                    handledViaLightweightCheckpoint = true;
                     const unchangedCount = applyUiVerification({
                       source: 'signature',
                       commitSeq: postSig.commitSeq,
@@ -2696,7 +2746,32 @@ export function createMcpActionRunner(deps: {
                 }
 
                 if (
-                  !handledViaSignature &&
+                  !handledViaLightweightCheckpoint &&
+                  hasDomSignatureCheckpoint &&
+                  typeof mcpRuntime.getDesktopDomStateSignature === 'function'
+                ) {
+                  const postDomSig = await mcpRuntime.getDesktopDomStateSignature();
+                  if (postDomSig.status === 'blocked') {
+                    handledViaLightweightCheckpoint = true;
+                  } else if (postDomSig.status === 'ok') {
+                    handledViaLightweightCheckpoint = true;
+                    const unchangedCount = applyUiVerification({
+                      source: 'dom_signature',
+                      targetId: postDomSig.targetId ?? null,
+                      hash: postDomSig.hash,
+                    });
+                    // Attach screenshot when requested OR automatically when a multi-step UI loop got stuck!
+                    if (effectiveInput.includeScreenshot === true || unchangedCount > 0) {
+                      const postSample = await captureDesktopFrameSample();
+                      if (postSample) {
+                        attachScreenshotPayload(postSample);
+                      }
+                    }
+                  }
+                }
+
+                if (
+                  !handledViaLightweightCheckpoint &&
                   (effectiveInput.includeScreenshot === true ||
                     preCheckpoint?.source === 'screenshot' ||
                     midCheckpoint?.source === 'screenshot')

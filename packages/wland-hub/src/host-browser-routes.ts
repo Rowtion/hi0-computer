@@ -52,6 +52,7 @@ const MAX_WS_BUFFERED_BYTES = 6 * 1024 * 1024;
 const MAX_CLIENT_FRAMES_IN_FLIGHT = 2;
 const MAX_CLIENT_INPUT_IN_FLIGHT = 4;
 const CLIENT_RESIZE_DEBOUNCE_MS = 50;
+const HOST_BROWSER_SHUTDOWN_GRACE_MS = 200;
 const BROWSER_APP_ALIASES = new Set(['chromium', 'chromium-browser', 'chrome', 'browser']);
 const VALID_MOUSE_EVENT_TYPES = new Set(['mouseMoved', 'mousePressed', 'mouseReleased']);
 const VALID_MOUSE_BUTTONS = new Set(['none', 'left', 'middle', 'right', 'back', 'forward']);
@@ -110,6 +111,7 @@ export interface HostBrowserLike {
   isAvailable(): boolean;
   isRunning(): boolean;
   getStatus(): HostBrowserStatus;
+  getActiveTabUrl?(): string | null;
   ensureStarted(): Promise<void>;
   stop(graceMs?: number): Promise<void>;
   setDownloadsDir(dir: string, spaceDir?: string): Promise<void>;
@@ -2614,7 +2616,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     wsClients.clear();
 
     if (hostBrowser) {
-      await hostBrowser.stop().catch(() => undefined);
+      await hostBrowser.stop(HOST_BROWSER_SHUTDOWN_GRACE_MS).catch(() => undefined);
     }
 
     if (deps.cleanupProfileDir) {

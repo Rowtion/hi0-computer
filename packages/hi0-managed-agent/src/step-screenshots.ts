@@ -111,6 +111,30 @@ interface SessionUsage {
   bytes: number;
 }
 
+interface PendingScreenshotWrite {
+  readonly promise: Promise<ManagedStepScreenshotFile | null>;
+}
+
+interface PlannedScreenshotItem {
+  readonly id: string;
+  readonly filename: string;
+  readonly targetPath: string;
+  readonly mimeType: string;
+  readonly rawBase64: string;
+  readonly estimatedBytes: number;
+  readonly capturedAt: number;
+  readonly resolvePending: (file: ManagedStepScreenshotFile | null) => void;
+  settled: boolean;
+}
+
+function estimateBase64DecodedBytes(rawBase64: string): number {
+  const compact = /\s/.test(rawBase64) ? rawBase64.replace(/\s+/g, '') : rawBase64;
+  const len = compact.length;
+  if (len === 0) return 0;
+  const padding = compact.endsWith('==') ? 2 : compact.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((len * 3) / 4) - padding);
+}
+
 async function measureSessionDirectoryUsage(sessionDir: string): Promise<SessionUsage> {
   let entries: string[];
   try {
@@ -118,18 +142,27 @@ async function measureSessionDirectoryUsage(sessionDir: string): Promise<Session
   } catch {
     return { count: 0, bytes: 0 };
   }
+  const validEntries = entries.filter((entry) => isValidScreenshotFilename(entry));
+  if (validEntries.length === 0) {
+    return { count: 0, bytes: 0 };
+  }
+  const sizes = await Promise.all(
+    validEntries.map(async (entry) => {
+      try {
+        const st = await fsPromises.stat(join(sessionDir, entry));
+        return st.isFile() ? st.size : null;
+      } catch {
+        // Ignore racing deletions
+        return null;
+      }
+    }),
+  );
   let count = 0;
   let bytes = 0;
-  for (const entry of entries) {
-    if (!isValidScreenshotFilename(entry)) continue;
-    try {
-      const st = await fsPromises.stat(join(sessionDir, entry));
-      if (st.isFile()) {
-        count += 1;
-        bytes += st.size;
-      }
-    } catch {
-      // Ignore racing deletions
+  for (const size of sizes) {
+    if (size !== null) {
+      count += 1;
+      bytes += size;
     }
   }
   return { count, bytes };
@@ -156,6 +189,9 @@ export class ManagedStepScreenshotStore {
   private readonly maxBytesPerSession: number;
   private readonly maxSingleScreenshotBytes: number;
   private readonly sessionUsage = new Map<string, SessionUsage>();
+  private readonly pendingUsage = new Map<string, SessionUsage>();
+  private readonly ensuredSessionDirs = new Set<string>();
+  private readonly pendingWrites = new Map<string, Map<string, PendingScreenshotWrite>>();
   private readonly sessionQueues = new Map<string, Promise<void>>();
 
   constructor(options: ManagedStepScreenshotStoreOptions) {
@@ -202,86 +238,273 @@ export class ManagedStepScreenshotStore {
     return usage;
   }
 
-  async saveStepScreenshots(
+  private settlePendingItem(
+    sessionId: string,
+    item: PlannedScreenshotItem,
+    file: ManagedStepScreenshotFile | null,
+  ): void {
+    if (item.settled) return;
+    item.settled = true;
+
+    const sessionPending = this.pendingWrites.get(sessionId);
+    if (sessionPending) {
+      sessionPending.delete(item.filename);
+      if (sessionPending.size === 0) {
+        this.pendingWrites.delete(sessionId);
+      }
+    }
+
+    const pending = this.pendingUsage.get(sessionId);
+    if (pending) {
+      pending.count = Math.max(0, pending.count - 1);
+      pending.bytes = Math.max(0, pending.bytes - item.estimatedBytes);
+      if (pending.count === 0) {
+        this.pendingUsage.delete(sessionId);
+      }
+    }
+
+    item.resolvePending(file);
+  }
+
+  private enqueueStepScreenshots(
     sessionId: string,
     callId: string,
     images: readonly StepScreenshotImageInput[],
-    capturedAt = Date.now(),
-  ): Promise<ManagedToolScreenshot[]> {
-    if (!images || images.length === 0) return [];
+    capturedAt: number,
+  ): { scheduled: ManagedToolScreenshot[]; completion: Promise<ManagedToolScreenshot[]> } {
+    if (!images || images.length === 0) {
+      return { scheduled: [], completion: Promise.resolve([]) };
+    }
     const sessionDir = resolveSessionScreenshotDir(this.rootDir, sessionId);
-    if (!sessionDir) return [];
+    if (!sessionDir) {
+      return { scheduled: [], completion: Promise.resolve([]) };
+    }
 
-    return this.enqueueSessionOp(sessionId, async () => {
-      const usage = await this.getOrInitSessionUsage(sessionId, sessionDir);
-      if (
-        usage.count >= this.maxScreenshotsPerSession ||
-        usage.bytes >= this.maxBytesPerSession
-      ) {
-        return [];
+    const confirmed = this.sessionUsage.get(sessionId);
+    let pending = this.pendingUsage.get(sessionId);
+    let effectiveCount = (confirmed?.count ?? 0) + (pending?.count ?? 0);
+    let effectiveBytes = (confirmed?.bytes ?? 0) + (pending?.bytes ?? 0);
+    if (
+      effectiveCount >= this.maxScreenshotsPerSession ||
+      effectiveBytes >= this.maxBytesPerSession
+    ) {
+      return { scheduled: [], completion: Promise.resolve([]) };
+    }
+
+    const callFrag = sanitizeCallIdFragment(callId);
+    const scheduled: ManagedToolScreenshot[] = [];
+    const planned: PlannedScreenshotItem[] = [];
+    let sessionPendingMap = this.pendingWrites.get(sessionId);
+
+    for (let idx = 0; idx < images.length; idx += 1) {
+      if (effectiveCount >= this.maxScreenshotsPerSession) break;
+      const img = images[idx];
+      if (!img || typeof img.data !== 'string' || !img.data.trim()) continue;
+
+      const rawBase64 = img.data.includes(',')
+        ? img.data.slice(img.data.indexOf(',') + 1).trim()
+        : img.data.trim();
+      if (!rawBase64) continue;
+
+      const estimatedBytes = estimateBase64DecodedBytes(rawBase64);
+      if (estimatedBytes <= 0 || estimatedBytes > this.maxSingleScreenshotBytes) continue;
+      if (effectiveBytes + estimatedBytes > this.maxBytesPerSession) continue;
+
+      const { mimeType, ext } = normalizeImageMimeType(img.mimeType || img.mediaType);
+      const id = `shot_${capturedAt.toString(36)}_${randomBytes(4).toString('hex')}`;
+      const filename = `step_${capturedAt.toString(36)}_${callFrag}_${idx}_${randomBytes(3).toString('hex')}.${ext}`;
+      const targetPath = resolveScreenshotFilePath(this.rootDir, sessionId, filename);
+      if (!targetPath) continue;
+
+      let resolvePending!: (file: ManagedStepScreenshotFile | null) => void;
+      const promise = new Promise<ManagedStepScreenshotFile | null>((res) => {
+        resolvePending = res;
+      });
+
+      if (!sessionPendingMap) {
+        sessionPendingMap = new Map<string, PendingScreenshotWrite>();
+        this.pendingWrites.set(sessionId, sessionPendingMap);
       }
+      sessionPendingMap.set(filename, { promise });
 
-      const saved: ManagedToolScreenshot[] = [];
-      const callFrag = sanitizeCallIdFragment(callId);
-      let ensuredDir = false;
+      if (!pending) {
+        pending = { count: 0, bytes: 0 };
+        this.pendingUsage.set(sessionId, pending);
+      }
+      pending.count += 1;
+      pending.bytes += estimatedBytes;
+      effectiveCount += 1;
+      effectiveBytes += estimatedBytes;
 
-      for (let idx = 0; idx < images.length; idx += 1) {
-        if (usage.count >= this.maxScreenshotsPerSession) break;
-        const img = images[idx];
-        if (!img || typeof img.data !== 'string' || !img.data.trim()) continue;
+      planned.push({
+        id,
+        filename,
+        targetPath,
+        mimeType,
+        rawBase64,
+        estimatedBytes,
+        capturedAt,
+        resolvePending,
+        settled: false,
+      });
+      scheduled.push({
+        id,
+        filename,
+        mimeType,
+        bytes: estimatedBytes,
+        capturedAt,
+      });
+    }
 
-        const rawBase64 = img.data.includes(',')
-          ? img.data.slice(img.data.indexOf(',') + 1).trim()
-          : img.data.trim();
-        if (!rawBase64) continue;
+    if (planned.length === 0) {
+      return { scheduled: [], completion: Promise.resolve([]) };
+    }
 
-        let buf: Buffer;
-        try {
-          buf = Buffer.from(rawBase64, 'base64');
-        } catch {
-          continue;
+    const completion = this.enqueueSessionOp(sessionId, async () => {
+      try {
+        const usage = await this.getOrInitSessionUsage(sessionId, sessionDir);
+        const toWrite: Array<{ item: PlannedScreenshotItem; buf: Buffer }> = [];
+
+        for (const item of planned) {
+          if (usage.count >= this.maxScreenshotsPerSession) {
+            this.settlePendingItem(sessionId, item, null);
+            continue;
+          }
+
+          let buf: Buffer;
+          try {
+            buf = Buffer.from(item.rawBase64, 'base64');
+          } catch {
+            this.settlePendingItem(sessionId, item, null);
+            continue;
+          }
+          if (
+            buf.length === 0 ||
+            buf.length > this.maxSingleScreenshotBytes ||
+            usage.bytes + buf.length > this.maxBytesPerSession
+          ) {
+            this.settlePendingItem(sessionId, item, null);
+            continue;
+          }
+
+          usage.count += 1;
+          usage.bytes += buf.length;
+          toWrite.push({ item, buf });
         }
-        if (buf.length === 0 || buf.length > this.maxSingleScreenshotBytes) continue;
-        if (usage.bytes + buf.length > this.maxBytesPerSession) continue;
 
-        const { mimeType, ext } = normalizeImageMimeType(img.mimeType || img.mediaType);
-        const id = `shot_${capturedAt.toString(36)}_${randomBytes(4).toString('hex')}`;
-        const filename = `step_${capturedAt.toString(36)}_${callFrag}_${idx}_${randomBytes(3).toString('hex')}.${ext}`;
-        const targetPath = resolveScreenshotFilePath(this.rootDir, sessionId, filename);
-        if (!targetPath) continue;
+        if (toWrite.length === 0) {
+          return [];
+        }
 
-        try {
-          if (!ensuredDir) {
+        if (!this.ensuredSessionDirs.has(sessionId)) {
+          try {
             await fsPromises.mkdir(sessionDir, { recursive: true, mode: 0o700 });
             try {
               await fsPromises.chmod(sessionDir, 0o700);
             } catch {
               // Ignore chmod errors on platforms/filesystems that don't support POSIX modes
             }
-            ensuredDir = true;
-          }
-          await fsPromises.writeFile(targetPath, buf, { mode: 0o600 });
-          try {
-            await fsPromises.chmod(targetPath, 0o600);
+            this.ensuredSessionDirs.add(sessionId);
           } catch {
-            // Ignore chmod errors on platforms/filesystems that don't support POSIX modes
+            for (const { item, buf } of toWrite) {
+              usage.count = Math.max(0, usage.count - 1);
+              usage.bytes = Math.max(0, usage.bytes - buf.length);
+              this.settlePendingItem(sessionId, item, null);
+            }
+            return [];
           }
-          usage.count += 1;
-          usage.bytes += buf.length;
-          saved.push({
-            id,
-            filename,
-            mimeType,
-            bytes: buf.length,
-            capturedAt,
-          });
-        } catch {
-          // Ignore transient write failures so tool execution is never disrupted
+        }
+
+        const results = await Promise.allSettled(
+          toWrite.map(async ({ item, buf }) => {
+            await fsPromises.writeFile(item.targetPath, buf, { mode: 0o600 });
+            try {
+              await fsPromises.chmod(item.targetPath, 0o600);
+            } catch {
+              // Ignore chmod errors on platforms/filesystems that don't support POSIX modes
+            }
+            return { item, buf };
+          }),
+        );
+
+        const saved: ManagedToolScreenshot[] = [];
+        for (let i = 0; i < results.length; i += 1) {
+          const result = results[i]!;
+          const { item, buf } = toWrite[i]!;
+          if (result.status === 'fulfilled') {
+            this.settlePendingItem(sessionId, item, {
+              data: buf,
+              mimeType: item.mimeType,
+              bytes: buf.length,
+            });
+            saved.push({
+              id: item.id,
+              filename: item.filename,
+              mimeType: item.mimeType,
+              bytes: buf.length,
+              capturedAt: item.capturedAt,
+            });
+          } else {
+            // Roll back quota reservation on failed write so tool execution is never disrupted
+            usage.count = Math.max(0, usage.count - 1);
+            usage.bytes = Math.max(0, usage.bytes - buf.length);
+            const errCode = (result.reason as NodeJS.ErrnoException | undefined)?.code;
+            if (errCode === 'ENOENT') {
+              this.ensuredSessionDirs.delete(sessionId);
+            }
+            this.settlePendingItem(sessionId, item, null);
+          }
+        }
+
+        return saved;
+      } catch {
+        return [];
+      } finally {
+        for (const item of planned) {
+          this.settlePendingItem(sessionId, item, null);
         }
       }
-
-      return saved;
     });
+
+    return { scheduled, completion };
+  }
+
+  scheduleStepScreenshots(
+    sessionId: string,
+    callId: string,
+    images: readonly StepScreenshotImageInput[],
+    capturedAt = Date.now(),
+  ): ManagedToolScreenshot[] {
+    const { scheduled, completion } = this.enqueueStepScreenshots(
+      sessionId,
+      callId,
+      images,
+      capturedAt,
+    );
+    void completion.catch(() => undefined);
+    return scheduled;
+  }
+
+  async saveStepScreenshots(
+    sessionId: string,
+    callId: string,
+    images: readonly StepScreenshotImageInput[],
+    capturedAt = Date.now(),
+  ): Promise<ManagedToolScreenshot[]> {
+    const { completion } = this.enqueueStepScreenshots(sessionId, callId, images, capturedAt);
+    return completion;
+  }
+
+  async flush(sessionId?: string): Promise<void> {
+    if (sessionId !== undefined) {
+      const pending = this.sessionQueues.get(sessionId);
+      if (pending) {
+        await pending;
+      }
+      return;
+    }
+    if (this.sessionQueues.size === 0) return;
+    await Promise.allSettled(Array.from(this.sessionQueues.values()));
   }
 
   async readStepScreenshot(
@@ -290,6 +513,12 @@ export class ManagedStepScreenshotStore {
   ): Promise<ManagedStepScreenshotFile | null> {
     const filePath = resolveScreenshotFilePath(this.rootDir, sessionId, filename);
     if (!filePath) return null;
+
+    const pending = this.pendingWrites.get(sessionId)?.get(filename);
+    if (pending) {
+      return pending.promise;
+    }
+
     try {
       const st = await fsPromises.stat(filePath);
       if (!st.isFile() || st.size <= 0 || st.size > this.maxSingleScreenshotBytes) {
@@ -316,6 +545,7 @@ export class ManagedStepScreenshotStore {
         // Best-effort cleanup
       } finally {
         this.sessionUsage.delete(sessionId);
+        this.ensuredSessionDirs.delete(sessionId);
       }
     });
   }

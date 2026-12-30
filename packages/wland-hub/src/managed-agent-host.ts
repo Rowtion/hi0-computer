@@ -31,6 +31,7 @@ import {
   normalizeTimezone,
   normalizeTurnUsage,
   rememberUserProfileFact,
+  resolveActiveManagedPromptOverlay,
   runWithManagedPromptOverlay,
   syncExternalModelCatalog,
   type FxAgentHostTool,
@@ -347,7 +348,8 @@ export interface ManagedSubmitInputOptions {
 export interface ManagedSubmitInputResult {
   accepted: true;
   mode: 'prompt' | 'steer' | 'followup' | 'ask' | 'queued';
-  session: ManagedSessionDetail | ManagedSessionSummary;
+  session: ManagedSessionSummary;
+  userMessage?: ManagedMessage;
   queued?: boolean;
   task?: ManagedQueuedTask;
   queryId?: string;
@@ -407,7 +409,7 @@ export interface ManagedAgentBackend {
   logoutOAuth(providerId: ManagedOAuthProviderId): Promise<ManagedProviderPublicConfig>;
   listSessions(limit?: number): ManagedSessionSummary[];
   getActiveSession(): ManagedSessionSummary | null;
-  getOrCreateMainSession?(): ManagedSessionDetail;
+  getOrCreateMainSession?(): ManagedSessionSummary;
   listOpenTaskDesktops?(limit?: number): ManagedSessionSummary[];
   closeDesktopSession?(sessionId: string): ManagedSessionSummary | null;
   reopenDesktopSession?(sessionId: string): ManagedSessionSummary | null;
@@ -531,7 +533,12 @@ export interface ManagedAgentBackend {
   startQueuedTaskTurn?(sessionId: string, prompt: string, taskId?: string): Promise<void>;
   migrateLegacyPlaintextSecrets?(): void;
   exportSqliteSnapshot?(destPath: string): void;
-  restoreSqliteSnapshot?(srcPath: string): { conversations: number; providerProfiles: number };
+  beginRestoreQuiesce?(): Promise<void>;
+  endRestoreQuiesce?(): void;
+  restoreSqliteSnapshot?(
+    srcPath: string,
+    options?: { preserveCredentials?: boolean },
+  ): Promise<{ conversations: number; providerProfiles: number }>;
   closeRuntime?(options?: { timeoutMs?: number }): Promise<void> | void;
   closePersistence?(): Promise<void> | void;
   close(): Promise<void> | void;
@@ -738,13 +745,39 @@ export interface ManagedAgentHostDeps {
   schedulerTickIntervalMs?: number;
 }
 
+const BROWSER_INTENT_URL_RE = /(?:https?:\/\/|www\.|localhost:\d+)/i;
+const BROWSER_INTENT_EN_RE =
+  /\b(?:browser|chromium|chrome|tabs?|pages?|webpage|website|sites?|web|url|screens?|screenshot|viewport|dom|iframe|canvas|localstorage|buttons?|inputs?|forms?|dropdown|checkbox|modal|dialog|popup|navbar|sidebar|menu|links?|selectors?|xpath|elements?|table|textbox|textarea|slider|captcha|click|double-?click|right-?click|scroll|hover|navigate|browse|reload|refresh|submit|fill|autofill|scrape|crawl|automate|browser_script|browser_action|play|game|2048|score|highscore|high\s+score|leaderboard|sign\s+in|log\s+in|login|checkout)\b/i;
+const BROWSER_INTENT_ZH_RE =
+  /浏览器|网页|页面|标签页?|网站|网址|链接|屏幕|画面|当前页|按钮|输入框|表单|下拉|弹窗|菜单|元素|选择[器框]|复选框|画布|点击|点一下|滚动|翻页|刷新|跳转|导航|浏览|打开|搜索|填写|提交|抓取|爬取|自动化|玩|游戏|分数|高分|刷分|刷爆|登录|下单|结算/;
+
+/**
+ * Positive browser-intent matcher used to gate pre-turn CDP page inspection.
+ * Returns true only when the user prompt explicitly references a URL, browser,
+ * page, tab, screen, web UI element, or active-page action.
+ */
+export function promptHasBrowserIntent(promptText: string): boolean {
+  const clean = promptText.trim();
+  if (!clean) return false;
+  return (
+    BROWSER_INTENT_URL_RE.test(clean) ||
+    BROWSER_INTENT_EN_RE.test(clean) ||
+    BROWSER_INTENT_ZH_RE.test(clean)
+  );
+}
+
 export interface ManagedAgentHost {
   readonly tools: readonly FxAgentHostTool[];
   isConfigured(): boolean;
   ensureVaultReady?(): Promise<boolean>;
   migrateLegacyPlaintextSecrets(): void;
   exportSqliteSnapshot?(destPath: string): void;
-  restoreSqliteSnapshot?(srcPath: string): { conversations: number; providerProfiles: number };
+  beginRestoreQuiesce?(): Promise<void>;
+  endRestoreQuiesce?(): void;
+  restoreSqliteSnapshot?(
+    srcPath: string,
+    options?: { preserveCredentials?: boolean },
+  ): Promise<{ conversations: number; providerProfiles: number }>;
   getStatus(): ManagedAgentStatusResponse;
   getProviders(): {
     ok: true;
@@ -794,7 +827,7 @@ export interface ManagedAgentHost {
     sessions: ManagedSessionSummary[];
     activeSessionId: string | null;
   };
-  getOrCreateMainSession(): ManagedSessionDetail;
+  getOrCreateMainSession(): ManagedSessionSummary;
   listOpenTaskDesktops(limit?: number): ManagedSessionSummary[];
   closeDesktopSession(sessionId: string): ManagedSessionSummary | null;
   reopenDesktopSession(sessionId: string): ManagedSessionSummary | null;
@@ -1615,14 +1648,14 @@ function createDefaultInMemoryBackend(
                 ? (out as FxToolResult).images!
                 : null;
             if (rawImages) {
-              const savedShots = await ensureScreenshotStore().saveStepScreenshots(
+              const scheduledShots = ensureScreenshotStore().scheduleStepScreenshots(
                 rec.id,
                 callId,
                 rawImages,
                 endedAt,
               );
-              if (savedShots.length > 0) {
-                trace.screenshots = savedShots;
+              if (scheduledShots.length > 0) {
+                trace.screenshots = scheduledShots;
               }
             }
             trace.status = isErr ? 'failed' : 'completed';
@@ -1660,6 +1693,9 @@ function createDefaultInMemoryBackend(
           );
         }
 
+        if (hooks?.turnExecutor) {
+          await resolveActiveManagedPromptOverlay();
+        }
         const execOutcome = hooks?.turnExecutor
           ? await hooks.turnExecutor({
               sessionId: rec.id,
@@ -2164,10 +2200,12 @@ function createDefaultInMemoryBackend(
     getOrCreateMainSession() {
       for (const rec of sessions.values()) {
         if (rec.sessionKind === 'main') {
-          return toDetail(rec);
+          return toSummary(rec);
         }
       }
-      return this.createSession({ title: 'Hi0', sessionKind: 'main', desktopSlot: 0 });
+      const created = this.createSession({ title: 'Hi0', sessionKind: 'main', desktopSlot: 0 });
+      const rec = sessions.get(created.id);
+      return rec ? toSummary(rec) : created;
     },
     listOpenTaskDesktops(limit = 20) {
       return Array.from(sessions.values())
@@ -2637,7 +2675,7 @@ function createDefaultInMemoryBackend(
         question: cleanQuestion,
         answer,
         durationMs,
-        session: toDetail(rec),
+        session: toSummary(rec),
       };
     },
     async submitInput(sessionId, text, options) {
@@ -2700,7 +2738,7 @@ function createDefaultInMemoryBackend(
           mode: 'queued',
           queued: true,
           task,
-          session: toDetail(rec),
+          session: toSummary(rec),
         };
       }
 
@@ -2726,7 +2764,8 @@ function createDefaultInMemoryBackend(
           return {
             accepted: true,
             mode: 'followup',
-            session: toDetail(rec),
+            session: toSummary(rec),
+            userMessage: userMsg,
           };
         }
 
@@ -2752,7 +2791,8 @@ function createDefaultInMemoryBackend(
         return {
           accepted: true,
           mode: 'steer',
-          session: toDetail(rec),
+          session: toSummary(rec),
+          userMessage: steerMsg,
         };
       }
 
@@ -2777,7 +2817,8 @@ function createDefaultInMemoryBackend(
       return {
         accepted: true,
         mode: 'prompt',
-        session: toDetail(rec),
+        session: toSummary(rec),
+        userMessage: userMsg,
       };
     },
     async steerSession(sessionId, text) {
@@ -3270,6 +3311,7 @@ function createDefaultInMemoryBackend(
         handle.abortController.abort(new Error('ManagedAgentHost closing'));
       }
       activeTurns.clear();
+      await lazyScreenshotStore?.flush();
       emitter.removeAllListeners();
     },
   };
@@ -4543,9 +4585,14 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     // and notify proactive listeners (e.g. Live Voice) when a Virtual Task Desktop finishes cleanly.
     if (backendRef) {
       try {
-        const sess = backendRef.getSession(info.sessionId);
+        const sess = backendRef.getSessionSummary
+          ? backendRef.getSessionSummary(info.sessionId)
+          : backendRef.getSession(info.sessionId);
         if (sess && sess.sessionKind === 'task' && (sess.status === 'idle' || sess.status === 'error')) {
-          const latestAsst = [...sess.messages]
+          const recentMsgs = backendRef.listRecentMessages
+            ? backendRef.listRecentMessages(info.sessionId, 10)
+            : (backendRef.getSession(info.sessionId)?.messages ?? []);
+          const latestAsst = [...recentMsgs]
             .reverse()
             .find((m) => m.role === 'assistant' && !m.sidecar && m.text.trim().length > 0);
           if (
@@ -4978,24 +5025,16 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       }
 
       // On fresh Task Desktop turns (or mainSession turns when Host Browser ALREADY has a live
-      // non-blank tab open), pre-attach a fast (<300ms) privacy-safe snapshot of the active
-      // browser tab so automation workers can launch on Turn 1 without probe turns.
-      // Gate strictly on an open non-blank Host Browser tab (when wired) + skip pure
-      // non-browser shell/code prompts so text Q&A / coding turns never stall on CDP inspect.
+      // non-blank HTTP/HTTPS tab open), pre-attach a fast (<300ms) privacy-safe snapshot of the
+      // active browser tab so automation workers can launch on Turn 1 without probe turns.
+      // Gate strictly on an open non-blank Host Browser tab (when wired) AND positive browser
+      // intent in the prompt so non-browser Q&A / coding turns never stall on CDP inspect.
       const hasLiveBrowserTab = deps.hasLiveHostBrowserTab ? deps.hasLiveHostBrowserTab() : true;
       const cleanPrompt = (promptText ?? '').trim();
-      const looksPureLocalCodeOrChat =
-        cleanPrompt.length > 0 &&
-        !/https?:\/\/|browser|tab|page|site|website|web|screen|click|scroll|play|game|2048|score|button|dom|url|浏览器|网页|页面|标签|屏幕|画面|点击|滚动|游戏|高分|刷爆|打开|搜索/i.test(
-          cleanPrompt,
-        ) &&
-        /^(?:hi|hello|hey|thanks|thank you|ok|okay|你好|谢谢|好的|git\b|npm\b|pnpm\b|python\b|node\b|ls\b|cat\b|grep\b|rg\b|explain\b|summarize\b|write a script|refactor\b|fix\b|写个|解释|总结)/i.test(
-          cleanPrompt,
-        );
 
       if (
         hasLiveBrowserTab &&
-        !looksPureLocalCodeOrChat &&
+        promptHasBrowserIntent(cleanPrompt) &&
         !isExplicitPrivacyTakeoverActive(deps.arbiter) &&
         sharedRegistry.has('browser_script') &&
         (isMainTarget || targetMessageCount <= 2)
@@ -5068,8 +5107,8 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       ? {
           ...(backend as ManagedTaskSchedulerBackend),
           startQueuedTaskTurn: async (sid, prompt, taskId) => {
-            const overlay = await buildCrossChannelPromptOverlay(sid, prompt);
-            return await runWithManagedPromptOverlay(overlay, () =>
+            const overlayPromise = buildCrossChannelPromptOverlay(sid, prompt);
+            return await runWithManagedPromptOverlay(overlayPromise, () =>
               (backend as ManagedTaskSchedulerBackend).startQueuedTaskTurn(sid, prompt, taskId),
             );
           },
@@ -5120,10 +5159,27 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
           },
         }
       : {}),
+    ...(backend.beginRestoreQuiesce
+      ? {
+          beginRestoreQuiesce(): Promise<void> {
+            return backend.beginRestoreQuiesce!();
+          },
+        }
+      : {}),
+    ...(backend.endRestoreQuiesce
+      ? {
+          endRestoreQuiesce(): void {
+            backend.endRestoreQuiesce!();
+          },
+        }
+      : {}),
     ...(backend.restoreSqliteSnapshot
       ? {
-          restoreSqliteSnapshot(srcPath: string): { conversations: number; providerProfiles: number } {
-            return backend.restoreSqliteSnapshot!(srcPath);
+          restoreSqliteSnapshot(
+            srcPath: string,
+            options?: { preserveCredentials?: boolean },
+          ): Promise<{ conversations: number; providerProfiles: number }> {
+            return backend.restoreSqliteSnapshot!(srcPath, options);
           },
         }
       : {}),
@@ -5226,8 +5282,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       }
       const existing = backend.listSessions(50).find((s) => s.sessionKind === 'main');
       if (existing) {
-        const detail = backend.getSession(existing.id);
-        if (detail) return detail;
+        return existing;
       }
       return backend.createSession({ title: 'Hi0', sessionKind: 'main', desktopSlot: 0 });
     },
@@ -5296,7 +5351,8 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       const mainSession = this.getOrCreateMainSession();
       const activeSession =
         input.activeSessionId && input.activeSessionId !== 'home'
-          ? backend.getSession(input.activeSessionId)
+          ? (this.getSessionSummary?.(input.activeSessionId) ??
+            backend.getSession(input.activeSessionId))
           : null;
       // Strict guard: only an OPEN virtual task desktop (allocated slot > 0, not closed) counts
       // as an active task desktop. Legacy/closed sessions (`desktopSlot: null`) can never hijack routing.
@@ -5465,8 +5521,8 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       return await backend.askSession(sessionId, question, options);
     },
     async submitInput(sessionId, text, options) {
-      const overlay = await buildCrossChannelPromptOverlay(sessionId, text);
-      const res = await runWithManagedPromptOverlay(overlay, () =>
+      const overlayPromise = buildCrossChannelPromptOverlay(sessionId, text);
+      const res = await runWithManagedPromptOverlay(overlayPromise, () =>
         backend.submitInput(sessionId, text, options),
       );
       if (res.mode === 'queued') {
@@ -5475,8 +5531,8 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       return res;
     },
     async steerSession(sessionId, text) {
-      const overlay = await buildCrossChannelPromptOverlay(sessionId, text);
-      return await runWithManagedPromptOverlay(overlay, () =>
+      const overlayPromise = buildCrossChannelPromptOverlay(sessionId, text);
+      return await runWithManagedPromptOverlay(overlayPromise, () =>
         backend.steerSession(sessionId, text),
       );
     },
@@ -5560,10 +5616,9 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
           ? Math.floor(input.imageCount)
           : undefined;
       if (!cleanText && !imageCount) return;
-      const existing = backend.getSession(sessionId);
-      if (existing && Array.isArray(existing.messages) && existing.messages.length > 0) {
+      const recentTail = this.listRecentMessages?.(sessionId, 2) ?? [];
+      if (recentTail.length > 0) {
         const now = Date.now();
-        const recentTail = existing.messages.slice(-2);
         if (
           recentTail.some(
             (m) =>

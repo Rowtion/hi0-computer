@@ -73,6 +73,7 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
   it('Scenario 1 & 2: keeps Live voice anchored on main when delegating tasks and delivers turn.completed (queue) + question.asked (immediate) to gemini-live-1', async () => {
     const sentInputs: Array<{ text: string; mode: 'queue' | 'immediate' }> = [];
     const mirroredToMain: Array<{ role: string; text: string; channel?: string }> = [];
+    const terminalTaskIds: string[] = [];
     let mainSessionId = 'main_unified_1';
     let hostListener: ((ev: Record<string, unknown>) => void) | null = null;
 
@@ -116,6 +117,9 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
       scheduleLegacySilentContextRefresh: () => {
         throw new Error('gemini-live-1 must NEVER trigger legacy silent reconnect');
       },
+      onDelegatedTaskTerminal: (taskSessionId) => {
+        terminalTaskIds.push(taskSessionId);
+      },
     });
     bridge.start();
 
@@ -137,6 +141,12 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
     assert.equal(sentInputs.length, 1);
     assert.equal(sentInputs[0]?.mode, 'immediate');
     assert.match(sentInputs[0]?.text ?? '', /refunds/i);
+    assert.deepEqual(
+      terminalTaskIds,
+      [],
+      'question.asked is non-terminal and must NOT invoke onDelegatedTaskTerminal',
+    );
+    assert.equal(bridge.hasDelegatedTask('task_bg_42'), true);
 
     // Scenario 1: delegated task finishes -> graceful mode='queue'!
     hostListener!({
@@ -152,6 +162,7 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
     assert.equal(sentInputs.length, 2);
     assert.equal(sentInputs[1]?.mode, 'queue');
     assert.match(sentInputs[1]?.text ?? '', /\$4\.2M/);
+    assert.deepEqual(terminalTaskIds, ['task_bg_42']);
     assert.equal(bridge.hasDelegatedTask('task_bg_42'), false);
     assert.equal(mainSessionId, 'main_unified_1');
     assert.equal(
@@ -160,6 +171,285 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
       'LiveImBridge must not append a duplicate [Task completed] system bubble (ManagedAgentHost mirrors the assistant completion)',
     );
 
+    // Also verify question.asked followed by turn.failed only calls onDelegatedTaskTerminal on turn.failed
+    bridge.registerDelegatedTask('task_bg_43');
+    hostListener!({
+      type: 'question.asked',
+      sessionId: 'task_bg_43',
+      question: {
+        id: 'q_2',
+        questions: [{ question: 'Proceed with production deployment?' }],
+      },
+      timestamp: Date.now(),
+    });
+    assert.deepEqual(terminalTaskIds, ['task_bg_42']);
+    assert.equal(bridge.hasDelegatedTask('task_bg_43'), true);
+
+    hostListener!({
+      type: 'turn.failed',
+      sessionId: 'task_bg_43',
+      error: 'Deployment timed out',
+      timestamp: Date.now(),
+    });
+    assert.deepEqual(terminalTaskIds, ['task_bg_42', 'task_bg_43']);
+    assert.equal(bridge.hasDelegatedTask('task_bg_43'), false);
+
+    bridge.stop();
+  });
+
+  it('LiveImBridge skips session metadata lookups on non-milestone events while preserving session.updated IM mirroring', () => {
+    const sentInputs: Array<{ text: string; mode: 'queue' | 'immediate' }> = [];
+    const pushedMilestones: Array<{ kind: string; sessionId: string; summary: string; timestamp: number }> = [];
+    let getSessionCalls = 0;
+    let getSessionSummaryCalls = 0;
+    let hostListener: ((ev: Record<string, unknown>) => void) | null = null;
+    const mainSessionId = 'main_guard_1';
+    const delegatedSessionId = 'task_guard_1';
+
+    const fakeHost = {
+      getOrCreateMainSession: () => ({ id: mainSessionId, sessionKind: 'main' }),
+      getSession: (sid: string) => {
+        getSessionCalls += 1;
+        return { id: sid, sessionKind: sid === mainSessionId ? 'main' : 'task', title: 'Should not be read' };
+      },
+      getSessionSummary: (sid: string) => {
+        getSessionSummaryCalls += 1;
+        return { id: sid, sessionKind: sid === mainSessionId ? 'main' : 'task', title: 'Should not be read' };
+      },
+      subscribeEvents: (fn: (ev: Record<string, unknown>) => void) => {
+        hostListener = fn;
+        return () => {
+          hostListener = null;
+        };
+      },
+    };
+
+    const fakeTransport = {
+      connected: true,
+      capabilities: { supportsMidSessionInput: true },
+      sendMidSessionInput: (text: string, mode: 'queue' | 'immediate' = 'queue') => {
+        sentInputs.push({ text, mode });
+        return true;
+      },
+      notifySystemEvent: () => true,
+      pushWorkerMilestone: (m: { kind: string; sessionId: string; summary: string; timestamp: number }) => {
+        pushedMilestones.push(m);
+      },
+    };
+
+    const bridge = new LiveImBridge({
+      host: fakeHost as never,
+      transport: fakeTransport,
+      getActiveSessionId: () => mainSessionId,
+      isCleanedUp: () => false,
+      isBootstrapMode: () => false,
+    });
+    bridge.start();
+    bridge.registerDelegatedTask(delegatedSessionId);
+
+    for (const sessionId of [mainSessionId, delegatedSessionId]) {
+      hostListener!({ type: 'text.delta', sessionId, delta: 'hello ', timestamp: 1001 });
+      hostListener!({ type: 'tool.started', sessionId, toolName: 'shell', timestamp: 1002 });
+      hostListener!({ type: 'heartbeat', sessionId, timestamp: 1003 });
+      hostListener!({
+        type: 'session.updated',
+        sessionId,
+        session: { id: sessionId, sessionKind: sessionId === mainSessionId ? 'main' : 'task' },
+        timestamp: 1004,
+      });
+    }
+
+    assert.equal(getSessionSummaryCalls, 0, 'Non-milestone events must never call getSessionSummary');
+    assert.equal(getSessionCalls, 0, 'Non-milestone events must never call getSession');
+    assert.equal(sentInputs.length, 0);
+    assert.equal(pushedMilestones.length, 0);
+
+    // session.updated with a non-voice IM message on main must still mirror into Live voice with 0 metadata lookups
+    hostListener!({
+      type: 'session.updated',
+      sessionId: mainSessionId,
+      session: { id: mainSessionId, sessionKind: 'main' },
+      appendedMessage: {
+        id: 'im_msg_1',
+        role: 'user',
+        channel: 'text',
+        text: 'Please summarize the latest report',
+      },
+      timestamp: 1005,
+    });
+
+    assert.equal(getSessionSummaryCalls, 0, 'session.updated IM mirroring must not call getSessionSummary');
+    assert.equal(getSessionCalls, 0, 'session.updated IM mirroring must not call getSession');
+    assert.equal(sentInputs.length, 1);
+    assert.deepEqual(sentInputs[0], {
+      text: '[IM user] Please summarize the latest report',
+      mode: 'queue',
+    });
+    assert.equal(pushedMilestones.length, 1);
+    assert.deepEqual(pushedMilestones[0], {
+      kind: 'tool.completed',
+      sessionId: mainSessionId,
+      summary: '[IM user] Please summarize the latest report',
+      timestamp: 1005,
+    });
+
+    bridge.stop();
+  });
+
+  it('LiveImBridge reuses session summary on turn.completed, redacts secrets in taskLabel, and falls back to Background task', () => {
+    const sentInputs: Array<{ text: string; mode: 'queue' | 'immediate' }> = [];
+    const pushedMilestones: Array<{ kind: string; sessionId: string; summary: string; timestamp: number }> = [];
+    const clientEvents: Array<{ sessionId: string; kind: string; summary: string; timestamp: number }> = [];
+    const mirroredToMain: Array<{ role: string; text: string; linkedSessionId?: string }> = [];
+    let getSessionCalls = 0;
+    let getSessionSummaryCalls = 0;
+    let hostListener: ((ev: Record<string, unknown>) => void) | null = null;
+    const mainSessionId = 'main_reuse_1';
+    const secretToken = 'ghp_1234567890abcdefghijklmnopqrstuvwxyz';
+
+    const sessionMetaById = new Map<string, { id: string; sessionKind?: string; title?: string } | null>([
+      [mainSessionId, { id: mainSessionId, sessionKind: 'main', title: 'Main' }],
+      ['task_secret_1', { id: 'task_secret_1', sessionKind: 'task', title: `Deploy ${secretToken}` }],
+      ['task_secret_fail', { id: 'task_secret_fail', sessionKind: 'task', title: `Sync ${secretToken}` }],
+      ['task_null_meta', null],
+      ['task_empty_title', { id: 'task_empty_title', sessionKind: 'task', title: '' }],
+    ]);
+
+    const fakeHost = {
+      getOrCreateMainSession: () => ({ id: mainSessionId, sessionKind: 'main' }),
+      getSession: (sid: string) => {
+        getSessionCalls += 1;
+        return sessionMetaById.get(sid) ?? null;
+      },
+      getSessionSummary: (sid: string) => {
+        getSessionSummaryCalls += 1;
+        return sessionMetaById.get(sid) ?? null;
+      },
+      subscribeEvents: (fn: (ev: Record<string, unknown>) => void) => {
+        hostListener = fn;
+        return () => {
+          hostListener = null;
+        };
+      },
+      appendLiveMessage: (sid: string, msg: { role: string; text: string; linkedSessionId?: string }) => {
+        if (sid === mainSessionId) mirroredToMain.push(msg);
+      },
+    };
+
+    const fakeTransport = {
+      connected: true,
+      capabilities: { supportsMidSessionInput: true },
+      sendMidSessionInput: (text: string, mode: 'queue' | 'immediate' = 'queue') => {
+        sentInputs.push({ text, mode });
+        return true;
+      },
+      notifySystemEvent: () => true,
+      pushWorkerMilestone: (m: { kind: string; sessionId: string; summary: string; timestamp: number }) => {
+        pushedMilestones.push(m);
+      },
+    };
+
+    const bridge = new LiveImBridge({
+      host: fakeHost as never,
+      transport: fakeTransport,
+      getActiveSessionId: () => mainSessionId,
+      isCleanedUp: () => false,
+      isBootstrapMode: () => false,
+      onMilestoneClientEvent: (payload) => {
+        clientEvents.push(payload);
+      },
+    });
+    bridge.start();
+    bridge.registerDelegatedTask('task_secret_1');
+    bridge.registerDelegatedTask('task_secret_fail');
+    bridge.registerDelegatedTask('task_null_meta');
+    bridge.registerDelegatedTask('task_empty_title');
+
+    // 1. question.asked: redacts secret in taskLabel, 1 lookup
+    hostListener!({
+      type: 'question.asked',
+      sessionId: 'task_secret_1',
+      question: { id: 'q1', questions: [{ question: 'Proceed with deploy?' }] },
+      timestamp: 2001,
+    });
+    assert.equal(getSessionSummaryCalls, 1);
+    assert.equal(getSessionCalls, 0);
+    assert.equal(sentInputs[0]?.mode, 'immediate');
+    assert.equal(sentInputs[0]?.text.includes(secretToken), false, 'Secret token must be redacted in question.asked taskLabel');
+    assert.match(sentInputs[0]?.text ?? '', /^\[Background task needs your decision: "Deploy .*"\] Proceed with deploy\?$/);
+    assert.equal(mirroredToMain[0]?.text.includes(secretToken), false);
+    assert.deepEqual(clientEvents[0], {
+      sessionId: 'task_secret_1',
+      kind: 'question.asked',
+      summary: 'Proceed with deploy?',
+      timestamp: 2001,
+    });
+
+    // 2. turn.completed: reuses session summary -> only 1 lookup (total 2), redacts secret in taskLabel
+    hostListener!({
+      type: 'turn.completed',
+      sessionId: 'task_secret_1',
+      message: { id: 'm1', role: 'assistant', text: 'Deployment finished.' },
+      timestamp: 2002,
+    });
+    assert.equal(getSessionSummaryCalls, 2, 'turn.completed must perform only 1 session metadata lookup');
+    assert.equal(getSessionCalls, 0);
+    assert.equal(sentInputs[1]?.mode, 'queue');
+    assert.equal(sentInputs[1]?.text.includes(secretToken), false, 'Secret token must be redacted in turn.completed taskLabel');
+    assert.match(sentInputs[1]?.text ?? '', /^\[Background task completed: "Deploy .*"\] Deployment finished\.$/);
+    assert.deepEqual(clientEvents[1], {
+      sessionId: 'task_secret_1',
+      kind: 'turn.completed',
+      summary: 'Deployment finished.',
+      timestamp: 2002,
+    });
+
+    // 3. turn.failed: redacts secret in taskLabel, 1 lookup (total 3)
+    hostListener!({
+      type: 'turn.failed',
+      sessionId: 'task_secret_fail',
+      error: 'Build exited with code 1',
+      timestamp: 2003,
+    });
+    assert.equal(getSessionSummaryCalls, 3);
+    assert.equal(sentInputs[2]?.mode, 'queue');
+    assert.equal(sentInputs[2]?.text.includes(secretToken), false, 'Secret token must be redacted in turn.failed taskLabel');
+    assert.match(sentInputs[2]?.text ?? '', /^\[Background task failed: "Sync .*"\] Build exited with code 1$/);
+    assert.equal(mirroredToMain[1]?.text.includes(secretToken), false);
+    assert.deepEqual(clientEvents[2], {
+      sessionId: 'task_secret_fail',
+      kind: 'turn.failed',
+      summary: 'Build exited with code 1',
+      timestamp: 2003,
+    });
+
+    // 4. turn.completed with null taskSession: still only 1 lookup (total 4), falls back to 'Background task'
+    hostListener!({
+      type: 'turn.completed',
+      sessionId: 'task_null_meta',
+      message: { id: 'm2', role: 'assistant', text: 'Null meta done.' },
+      timestamp: 2004,
+    });
+    assert.equal(getSessionSummaryCalls, 4, 'turn.completed with null metadata must not perform a second lookup');
+    assert.deepEqual(sentInputs[3], {
+      text: '[Background task completed: Background task] Null meta done.',
+      mode: 'queue',
+    });
+
+    // 5. turn.completed with empty title: still only 1 lookup (total 5), falls back to 'Background task'
+    hostListener!({
+      type: 'turn.completed',
+      sessionId: 'task_empty_title',
+      message: { id: 'm3', role: 'assistant', text: 'Empty title done.' },
+      timestamp: 2005,
+    });
+    assert.equal(getSessionSummaryCalls, 5);
+    assert.deepEqual(sentInputs[4], {
+      text: '[Background task completed: Background task] Empty title done.',
+      mode: 'queue',
+    });
+
+    assert.equal(pushedMilestones.length, 5);
     bridge.stop();
   });
 
@@ -1491,6 +1781,223 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
     assert.equal(afterReset.status, 'verified');
   });
 
+  it('LiveActionArbiter: retries waiting concurrent callers when an in-flight call fails, blocks, or throws, and re-checks privacy takeover', async () => {
+    // 1. Concurrent caller retries when in-flight call returns { ok: false }
+    {
+      const actionArbiter = new LiveActionArbiter();
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      const executed: string[] = [];
+
+      const firstPromise = actionArbiter.execute(
+        { tool: 'ui_act', args: { action: 'click', ref: 's1:concurrent-fail' }, origin: 'helium_sidecar' },
+        async () => {
+          executed.push('first');
+          await firstGate;
+          return { ok: false, error: 'sidecar_transient_failure' };
+        },
+      );
+      const secondPromise = actionArbiter.execute(
+        { tool: 'ui_act', args: { action: 'click', ref: 's1:concurrent-fail' }, origin: 'voice_tool' },
+        async () => {
+          executed.push('second');
+          return { ok: true, uiChanged: true };
+        },
+      );
+
+      releaseFirst();
+      const [first, second] = await Promise.all([firstPromise, secondPromise]);
+
+      assert.deepEqual(executed, ['first', 'second']);
+      assert.equal(first.ok, false);
+      assert.equal(first.status, 'failed');
+      assert.equal(second.ok, true);
+      assert.equal(second.status, 'verified');
+      assert.equal(second.alreadyAppliedImmediately, undefined);
+      assert.equal(second.dedupedOfActionId, undefined);
+    }
+
+    // 2. Concurrent caller retries when in-flight call returns { ok: false, blocked: true }
+    {
+      const actionArbiter = new LiveActionArbiter();
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      const executed: string[] = [];
+
+      const firstPromise = actionArbiter.execute(
+        { tool: 'ui_act', args: { action: 'click', ref: 's1:concurrent-blocked' }, origin: 'helium_sidecar' },
+        async () => {
+          executed.push('first');
+          await firstGate;
+          return { ok: false, blocked: true, error: 'sidecar_policy_blocked' };
+        },
+      );
+      const secondPromise = actionArbiter.execute(
+        { tool: 'ui_act', args: { action: 'click', ref: 's1:concurrent-blocked' }, origin: 'voice_tool' },
+        async () => {
+          executed.push('second');
+          return { ok: true, uiChanged: true };
+        },
+      );
+
+      releaseFirst();
+      const [first, second] = await Promise.all([firstPromise, secondPromise]);
+
+      assert.deepEqual(executed, ['first', 'second']);
+      assert.equal(first.ok, false);
+      assert.equal(first.status, 'blocked');
+      assert.equal(second.ok, true);
+      assert.equal(second.status, 'verified');
+      assert.equal(second.alreadyAppliedImmediately, undefined);
+    }
+
+    // 3. Concurrent caller retries when in-flight call throws
+    {
+      const actionArbiter = new LiveActionArbiter();
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      const executed: string[] = [];
+
+      const firstPromise = actionArbiter.execute(
+        { tool: 'ui_act', args: { action: 'click', ref: 's1:concurrent-throw' }, origin: 'helium_sidecar' },
+        async () => {
+          executed.push('first');
+          await firstGate;
+          throw new Error('cdp_socket_closed');
+        },
+      );
+      const secondPromise = actionArbiter.execute(
+        { tool: 'ui_act', args: { action: 'click', ref: 's1:concurrent-throw' }, origin: 'voice_tool' },
+        async () => {
+          executed.push('second');
+          return { ok: true, uiChanged: true };
+        },
+      );
+
+      releaseFirst();
+      const [first, second] = await Promise.all([firstPromise, secondPromise]);
+
+      assert.deepEqual(executed, ['first', 'second']);
+      assert.equal(first.ok, false);
+      assert.equal(first.status, 'failed');
+      assert.equal(first.error, 'cdp_socket_closed');
+      assert.equal(second.ok, true);
+      assert.equal(second.status, 'verified');
+      assert.equal(second.alreadyAppliedImmediately, undefined);
+    }
+
+    // 4. Three concurrent callers: first fails, second executes and succeeds, third coalesces onto second
+    {
+      const actionArbiter = new LiveActionArbiter();
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      let releaseSecond!: () => void;
+      const secondGate = new Promise<void>((resolve) => {
+        releaseSecond = resolve;
+      });
+      const executed: string[] = [];
+
+      const firstPromise = actionArbiter.execute(
+        { tool: 'ui_act', args: { action: 'click', ref: 's1:three-way' }, origin: 'helium_sidecar' },
+        async () => {
+          executed.push('first');
+          await firstGate;
+          return { ok: false, error: 'first_failed' };
+        },
+      );
+      const secondPromise = actionArbiter.execute(
+        { tool: 'ui_act', args: { action: 'click', ref: 's1:three-way' }, origin: 'voice_tool' },
+        async () => {
+          executed.push('second');
+          await secondGate;
+          return { ok: true, uiChanged: true, winner: 'second' };
+        },
+      );
+      const thirdPromise = actionArbiter.execute(
+        { tool: 'ui_act', args: { action: 'click', ref: 's1:three-way' }, origin: 'tier0_local_fast_path' },
+        async () => {
+          executed.push('third');
+          return { ok: true, uiChanged: true, winner: 'third' };
+        },
+      );
+
+      releaseFirst();
+      await new Promise((r) => setTimeout(r, 15));
+      releaseSecond();
+      const [first, second, third] = await Promise.all([firstPromise, secondPromise, thirdPromise]);
+
+      assert.deepEqual(
+        executed,
+        ['first', 'second'],
+        'Third caller must wait on second caller instead of double-executing',
+      );
+      assert.equal(first.ok, false);
+      assert.equal(first.status, 'failed');
+      assert.equal(second.ok, true);
+      assert.equal(second.status, 'verified');
+      assert.equal(third.ok, true);
+      assert.equal(third.status, 'deduped');
+      assert.equal(third.alreadyAppliedImmediately, true);
+      assert.equal(third.dedupedOfActionId, second.actionId);
+      assert.equal(third.winner, 'second');
+    }
+
+    // 5. Privacy takeover starting while waiting prevents fallback execution
+    {
+      let privacyLocked = false;
+      const actionArbiter = new LiveActionArbiter({
+        arbiter: {
+          getSnapshot: () => ({
+            state: privacyLocked ? 'HUMAN_TAKEOVER' : 'AGENT_CONTROL',
+            locked: privacyLocked,
+          }),
+        },
+      });
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      const executed: string[] = [];
+
+      const firstPromise = actionArbiter.execute(
+        { tool: 'ui_act', args: { action: 'click', ref: 's1:privacy-fallback' }, origin: 'helium_sidecar' },
+        async () => {
+          executed.push('first');
+          await firstGate;
+          return { ok: false, error: 'aborted_before_takeover' };
+        },
+      );
+      const secondPromise = actionArbiter.execute(
+        { tool: 'ui_act', args: { action: 'click', ref: 's1:privacy-fallback' }, origin: 'voice_tool' },
+        async () => {
+          executed.push('second');
+          return { ok: true, uiChanged: true };
+        },
+      );
+
+      privacyLocked = true;
+      releaseFirst();
+      const [first, second] = await Promise.all([firstPromise, secondPromise]);
+
+      assert.deepEqual(executed, ['first'], 'Waiting caller must not execute when privacy takeover is active');
+      assert.equal(first.ok, false);
+      assert.equal(first.status, 'failed');
+      assert.equal(second.ok, false);
+      assert.equal(second.blocked, true);
+      assert.equal(second.code, 'HUMAN_IN_CONTROL');
+      assert.equal(second.status, 'blocked');
+      assert.equal(second.error, 'human_in_control');
+    }
+  });
+
   it('handles CJK-spaced ASR transcripts across directional, casual play, close, and worker-stop reflexes', () => {
     assert.deepEqual(parseInstantDirectionalKeys('往 上,'), ['ArrowUp']);
     assert.deepEqual(parseInstantDirectionalKeys('向 左 滑'), ['ArrowLeft']);
@@ -2038,5 +2545,191 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
       name: 'ui_act',
       args: { action: 'click', ref: 's1:n9' },
     });
+  });
+
+  it('keeps activeBackgroundWorkerSessionId across question.asked so dispatch_or_steer_worker steers and stop_active_worker cancels the waiting worker instead of main', async () => {
+    const baseDir = makeTempDir('question-steer-stop');
+    const workspaceDir = makeTempDir('question-steer-stop-work');
+    const upstreamMsgs: Record<string, unknown>[] = [];
+    const clientMsgs: Array<Record<string, unknown>> = [];
+    const steeredEvents: Array<{ sessionId: string; text: string }> = [];
+    let upstreamWs: WebSocket | null = null;
+
+    const upstreamServer = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamServer });
+    upstreamWss.on('connection', (ws) => {
+      upstreamWs = ws;
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        upstreamMsgs.push(msg);
+        if (msg.event_type === 'interaction.create') {
+          ws.send(JSON.stringify({ event_type: 'interaction.created', interaction_id: 'int_q_steer_1' }));
+          setTimeout(() => {
+            ws.send(
+              JSON.stringify({
+                event_type: 'function_call',
+                call_id: 'fc_q_dispatch',
+                name: 'dispatch_or_steer_worker',
+                arguments: { instruction: 'Analyze quarterly revenue CSV' },
+              }),
+            );
+          }, 20);
+        }
+      });
+    });
+    await new Promise<void>((r) => upstreamServer.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+    closers.push(async () => {
+      for (const c of upstreamWss.clients) c.terminate();
+      await new Promise<void>((r) => upstreamWss.close(() => r()));
+      await new Promise<void>((r) => upstreamServer.close(() => r()));
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      managedAgentHooks: {
+        turnExecutor: async (ctx) => {
+          await ctx.askQuestions([
+            {
+              id: 'q_refunds',
+              question: 'Should I include refunds in gross revenue?',
+            },
+          ]);
+          ctx.emitTextDelta('Completed after question.');
+          return { stopReason: 'end_turn' };
+        },
+      },
+    });
+    closers.push(() => hub.close());
+    const unsubSteer = hub.managedAgentHost.subscribeEvents((ev) => {
+      if (ev.type === 'steer.accepted') {
+        steeredEvents.push({ sessionId: ev.sessionId, text: ev.text });
+      }
+    });
+    closers.push(() => unsubSteer());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyQuestionSteerStopKey_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const liveHttp = createServer();
+    await new Promise<void>((r) => liveHttp.listen(0, '127.0.0.1', r));
+    const livePort = (liveHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: new InputArbiter(),
+      heartbeatIntervalMs: 0,
+    });
+    liveHttp.on('upgrade', (req, sock, head) => {
+      liveCtrl.handleUpgrade(req, sock, head, new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`));
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((r) => liveHttp.close(() => r()));
+    });
+
+    const clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live?model=gemini-live-1`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+    clientWs.on('message', (d, bin) => {
+      if (!bin) clientMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+    closers.push(() => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+
+    // 1. Wait for delegated worker spawn and question.asked milestone
+    await waitForCondition(
+      () =>
+        clientMsgs.some((m) => m.type === 'desktop.spawned') &&
+        clientMsgs.some((m) => m.type === 'live.milestone' && m.kind === 'question.asked'),
+      3_000,
+      'delegated worker question.asked milestone',
+    );
+    const mainSessionId = hub.managedAgentHost.getOrCreateMainSession().id;
+    const spawnedBeforeSteer = clientMsgs.filter((m) => m.type === 'desktop.spawned');
+    assert.equal(spawnedBeforeSteer.length, 1);
+    const workerSessionId = String(spawnedBeforeSteer[0]!.sessionId);
+    assert.notEqual(workerSessionId, mainSessionId);
+    assert.equal(hub.managedAgentHost.getSessionSummary?.(workerSessionId)?.status, 'waiting_question');
+
+    const parseFnResult = (callId: string): Record<string, unknown> => {
+      const raw = upstreamMsgs.find(
+        (m) => m.event_type === 'function_result' && m.call_id === callId,
+      )?.result;
+      if (typeof raw === 'string') return JSON.parse(raw) as Record<string, unknown>;
+      return (raw as Record<string, unknown>) ?? {};
+    };
+
+    // 2. Follow-up dispatch_or_steer_worker must steer the waiting worker (NOT spawn a new Task Desktop)
+    upstreamWs!.send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_q_steer',
+        name: 'dispatch_or_steer_worker',
+        arguments: { instruction: 'Yes, include refunds in gross revenue', mode: 'auto' },
+      }),
+    );
+    await waitForCondition(
+      () =>
+        upstreamMsgs.some((m) => m.event_type === 'function_result' && m.call_id === 'fc_q_steer') &&
+        steeredEvents.some((e) => e.sessionId === workerSessionId),
+      2_500,
+      'waiting worker steered',
+    );
+    const steerResult = parseFnResult('fc_q_steer');
+    assert.equal(steerResult.ok, true);
+    assert.equal(steerResult.action, 'steered');
+    assert.equal(steerResult.sessionId, workerSessionId);
+    assert.equal(
+      clientMsgs.filter((m) => m.type === 'desktop.spawned').length,
+      1,
+      'Steering a waiting_question worker must not spawn a second Task Desktop',
+    );
+    assert.equal(
+      steeredEvents.some(
+        (e) => e.sessionId === workerSessionId && e.text === 'Yes, include refunds in gross revenue',
+      ),
+      true,
+    );
+
+    // 3. Explicit stop command + stop_active_worker must cancel the waiting worker instead of main
+    clientWs.send(JSON.stringify({ type: 'text.input', text: 'stop the task' }));
+    await waitForCondition(
+      () => clientMsgs.some((m) => m.type === 'transcript.input' && m.text === 'stop the task'),
+      2_000,
+      'explicit stop transcript recorded',
+    );
+    upstreamWs!.send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_q_stop',
+        name: 'stop_active_worker',
+        arguments: {},
+      }),
+    );
+    await waitForCondition(
+      () => upstreamMsgs.some((m) => m.event_type === 'function_result' && m.call_id === 'fc_q_stop'),
+      2_500,
+      'stop_active_worker result',
+    );
+    const stopResult = parseFnResult('fc_q_stop');
+    assert.equal(stopResult.ok, true);
+    assert.equal(stopResult.stopped, true);
+    assert.equal(stopResult.sessionId, workerSessionId);
+    assert.notEqual(stopResult.sessionId, mainSessionId);
+    await waitForCondition(
+      () => hub.managedAgentHost.getSessionSummary?.(workerSessionId)?.status === 'cancelled',
+      2_000,
+      'waiting worker cancelled',
+    );
+    assert.notEqual(hub.managedAgentHost.getSessionSummary?.(mainSessionId)?.status, 'cancelled');
   });
 });

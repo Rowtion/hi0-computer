@@ -709,17 +709,63 @@ export function encodeJPEG(image: RgbaBufferImage, quality = 82): Buffer {
   return Buffer.from(exact.buffer, 0, pos);
 }
 
+interface SerializedJpegLumaBlockGrid {
+  width: number;
+  height: number;
+  blockCols: number;
+  blockRows: number;
+  luma: ArrayBuffer;
+  cb: ArrayBuffer;
+  cr: ArrayBuffer;
+  acEnergy: ArrayBuffer;
+}
+
 interface JpegWorkerReply {
   id: number;
   ok: boolean;
+  kind?: 'encode' | 'decodeLumaGrid';
   buffer?: ArrayBuffer;
+  grid?: SerializedJpegLumaBlockGrid | null;
   error?: string;
 }
 
-const jpegWorkerPool = createSingletonWorkerPool<JpegWorkerReply, Buffer>({
+type JpegWorkerResult =
+  | { kind: 'encode'; buffer: Buffer }
+  | { kind: 'decodeLumaGrid'; grid: JpegLumaBlockGrid | null };
+
+const jpegWorkerPool = createSingletonWorkerPool<JpegWorkerReply, JpegWorkerResult>({
   label: 'JPEG',
   scriptName: 'jpeg-worker.js',
-  parseReply: (msg) => (msg.buffer ? Buffer.from(msg.buffer) : null),
+  parseReply: (msg) => {
+    if (msg.kind === 'decodeLumaGrid') {
+      if (msg.grid === null) {
+        return { kind: 'decodeLumaGrid', grid: null };
+      }
+      if (
+        msg.grid &&
+        msg.grid.luma instanceof ArrayBuffer &&
+        msg.grid.cb instanceof ArrayBuffer &&
+        msg.grid.cr instanceof ArrayBuffer &&
+        msg.grid.acEnergy instanceof ArrayBuffer
+      ) {
+        return {
+          kind: 'decodeLumaGrid',
+          grid: {
+            width: msg.grid.width,
+            height: msg.grid.height,
+            blockCols: msg.grid.blockCols,
+            blockRows: msg.grid.blockRows,
+            luma: new Uint8Array(msg.grid.luma),
+            cb: new Uint8Array(msg.grid.cb),
+            cr: new Uint8Array(msg.grid.cr),
+            acEnergy: new Uint16Array(msg.grid.acEnergy),
+          },
+        };
+      }
+      return null;
+    }
+    return msg.buffer ? { kind: 'encode', buffer: Buffer.from(msg.buffer) } : null;
+  },
 });
 
 export function shutdownJpegWorker(): void {
@@ -756,13 +802,14 @@ export async function encodeJPEGAsync(
     image.data.byteOffset === 0 &&
     image.data.byteLength === image.data.buffer.byteLength;
   try {
-    return await jpegWorkerPool.run((id) => {
+    const result = await jpegWorkerPool.run((id) => {
       const buffer = canTransferDirect
         ? image.data.buffer
         : copyToTransferableBuffer(image.data);
       return {
         message: {
           id,
+          action: 'encode',
           width: image.width,
           height: image.height,
           quality,
@@ -771,11 +818,48 @@ export async function encodeJPEGAsync(
         transferList: [buffer],
       };
     });
+    if (result.kind !== 'encode') {
+      throw new Error('Unexpected JPEG worker reply kind');
+    }
+    return result.buffer;
   } catch (err) {
     if (image.data.byteLength < image.width * image.height * 4) {
       throw err;
     }
     return encodeJPEG(image, quality);
+  }
+}
+
+/**
+ * Off-main-thread JPEG 8x8 luma/chroma/AC block grid decoding via `jpegWorkerPool`.
+ * Transfers the JPEG bytes and resulting typed arrays (`luma`, `cb`, `cr`, `acEnergy`)
+ * without main-thread Huffman decoding, falling back safely to synchronous
+ * `decodeJpegLumaBlockGrid` if the compiled worker script is unavailable.
+ */
+export async function decodeJpegLumaBlockGridAsync(
+  jpeg: Uint8Array,
+): Promise<JpegLumaBlockGrid | null> {
+  if (jpeg.length < 4 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8) {
+    return null;
+  }
+  try {
+    const result = await jpegWorkerPool.run((id) => {
+      const buffer = copyToTransferableBuffer(jpeg);
+      return {
+        message: {
+          id,
+          action: 'decodeLumaGrid',
+          buffer,
+        },
+        transferList: [buffer],
+      };
+    });
+    if (result.kind !== 'decodeLumaGrid') {
+      return decodeJpegLumaBlockGrid(jpeg);
+    }
+    return result.grid;
+  } catch {
+    return decodeJpegLumaBlockGrid(jpeg);
   }
 }
 
