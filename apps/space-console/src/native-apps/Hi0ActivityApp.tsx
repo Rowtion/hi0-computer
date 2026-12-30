@@ -9,6 +9,7 @@ import {
   PanelLeftOpen,
   PlugZap,
   Plus,
+  RotateCw,
   Search,
   Upload,
   X,
@@ -17,7 +18,10 @@ import { Button, ChromeButton, Tooltip } from '../ui';
 import type { QuickLookOriginRect } from '../components/quick-look-helpers';
 import { ManagedSessionDetailView } from '../managed-agent/ManagedSessionDetailView';
 import type { ManagedHistorySearchItem } from '../managed-agent/types';
-import { useManagedAgent } from '../managed-agent/useManagedAgent';
+import {
+  useManagedAgent,
+  type ManagedHistorySearchErrorKind,
+} from '../managed-agent/useManagedAgent';
 import { ManagedQueueScheduleView } from './ManagedQueueScheduleView';
 import { OutputsGalleryView } from './OutputsGalleryView';
 import { projectUnifiedOutputs } from './outputs-gallery-actions';
@@ -242,8 +246,15 @@ export function Hi0ActivityApp({
   const [galleryViewActive, setGalleryViewActive] = useState(() => Boolean(initialGalleryView));
   const [queueViewActive, setQueueViewActive] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [settledSearchQuery, setSettledSearchQuery] = useState('');
   const [messageMatches, setMessageMatches] = useState<ManagedHistorySearchItem[]>([]);
   const [searchingMessages, setSearchingMessages] = useState(false);
+  const [searchError, setSearchError] = useState<ManagedHistorySearchErrorKind | null>(null);
+  const [searchHasMore, setSearchHasMore] = useState(false);
+  const [searchLimit, setSearchLimit] = useState(12);
+  const [searchRetryNonce, setSearchRetryNonce] = useState(0);
+  const settledSearchQueryRef = useRef('');
+  const lastRetryNonceRef = useRef(0);
   const [highlightMessageId, setHighlightMessageId] = useState<string | null>(null);
   const [taskFilter, setTaskFilter] = useState<'tasks' | 'all'>('tasks');
   const [manualCollapsed, setManualCollapsed] = useState<boolean | null>(null);
@@ -389,34 +400,67 @@ export function Hi0ActivityApp({
   );
 
   const trimmedSearchQuery = searchQuery.trim();
+  const INITIAL_SEARCH_LIMIT = 12;
+  const SEARCH_LIMIT_STEP = 12;
+  const MAX_SEARCH_LIMIT = 50;
 
   useEffect(() => {
     if (!trimmedSearchQuery) {
+      settledSearchQueryRef.current = '';
       setMessageMatches([]);
+      setSettledSearchQuery('');
+      setSearchError(null);
+      setSearchHasMore(false);
       setSearchingMessages(false);
       return;
     }
     const controller = new AbortController();
+    const isSameSettledQuery = settledSearchQueryRef.current === trimmedSearchQuery;
+    const isRetryTrigger = searchRetryNonce !== lastRetryNonceRef.current;
+    lastRetryNonceRef.current = searchRetryNonce;
+    const delayMs = isSameSettledQuery || isRetryTrigger ? 0 : 200;
     setSearchingMessages(true);
+    setSearchError(null);
     const timer = window.setTimeout(() => {
       void managed
-        .searchHistory(trimmedSearchQuery, { limit: 12, signal: controller.signal })
-        .then((items) => {
+        .searchHistory(trimmedSearchQuery, { limit: searchLimit, signal: controller.signal })
+        .then((result) => {
           if (controller.signal.aborted) return;
-          setMessageMatches(items);
+          if (result.ok) {
+            const resolvedQuery = result.query || trimmedSearchQuery;
+            settledSearchQueryRef.current = resolvedQuery;
+            setMessageMatches(result.items);
+            setSettledSearchQuery(resolvedQuery);
+            setSearchHasMore(result.hasMore);
+            setSearchError(null);
+          } else {
+            setSearchError(result.error);
+            if (settledSearchQueryRef.current !== trimmedSearchQuery) {
+              settledSearchQueryRef.current = '';
+              setMessageMatches([]);
+              setSettledSearchQuery('');
+              setSearchHasMore(false);
+            }
+          }
           setSearchingMessages(false);
         })
         .catch(() => {
           if (controller.signal.aborted) return;
-          setMessageMatches([]);
+          setSearchError('network');
+          if (settledSearchQueryRef.current !== trimmedSearchQuery) {
+            settledSearchQueryRef.current = '';
+            setMessageMatches([]);
+            setSettledSearchQuery('');
+            setSearchHasMore(false);
+          }
           setSearchingMessages(false);
         });
-    }, 200);
+    }, delayMs);
     return () => {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [trimmedSearchQuery, managed.searchHistory]);
+  }, [trimmedSearchQuery, searchLimit, searchRetryNonce, managed.searchHistory]);
 
   const handleSelectMessageMatch = (item: ManagedHistorySearchItem) => {
     setGalleryViewActive(false);
@@ -1061,14 +1105,20 @@ export function Hi0ActivityApp({
                 value={searchQuery}
                 placeholder={t('activity.historyPanel.searchPlaceholder')}
                 aria-label={t('activity.historyPanel.searchPlaceholder')}
-                onChange={(ev) => setSearchQuery(ev.target.value)}
+                onChange={(ev) => {
+                  setSearchQuery(ev.target.value);
+                  setSearchLimit(INITIAL_SEARCH_LIMIT);
+                }}
               />
               {searchQuery ? (
                 <button
                   type="button"
                   className="hi0-act-rail__search-clear"
                   aria-label={t('desktop.launcher.clearSearchAria')}
-                  onClick={() => setSearchQuery('')}
+                  onClick={() => {
+                    setSearchQuery('');
+                    setSearchLimit(INITIAL_SEARCH_LIMIT);
+                  }}
                 >
                   <X size={12} aria-hidden="true" />
                 </button>
@@ -1162,15 +1212,24 @@ export function Hi0ActivityApp({
             <div className="hi0-act-rail__divider" aria-hidden="true" />
 
             {/* Full-text FTS5 Message Matches (when searching) */}
-            {!railCollapsed && trimmedSearchQuery && (searchingMessages || messageMatches.length > 0) ? (
+            {!railCollapsed &&
+            trimmedSearchQuery &&
+            (searchingMessages || messageMatches.length > 0 || searchError !== null) ? (
               <div className="hi0-act-rail__bucket hi0-act-rail__matches">
                 <div className="hi0-act-rail__bucket-head">
-                  <span className="hi0-act-rail__bucket-label">
-                    {t('activity.historyPanel.messageMatches')}
+                  <span className="hi0-act-rail__bucket-title-group">
+                    <span className="hi0-act-rail__bucket-label">
+                      {t('activity.historyPanel.messageMatches')}
+                    </span>
+                    {searchingMessages && messageMatches.length > 0 ? (
+                      <span className="hi0-act-rail__updating" role="status" aria-live="polite">
+                        {t('activity.historyPanel.updatingMatches')}
+                      </span>
+                    ) : null}
                   </span>
                   {messageMatches.length > 0 ? (
                     <span className="hi0-act-rail__bucket-count tabular-nums">
-                      {messageMatches.length}
+                      {searchHasMore ? `${messageMatches.length}+` : messageMatches.length}
                     </span>
                   ) : null}
                 </div>
@@ -1178,50 +1237,90 @@ export function Hi0ActivityApp({
                   <div className="hi0-act-rail__searching">
                     {t('activity.historyPanel.searchingMessages')}
                   </div>
-                ) : (
-                  messageMatches.map((item) => {
-                    const isMatchActive =
-                      !galleryViewActive &&
-                      !queueViewActive &&
-                      managedViewId === item.sessionId &&
-                      highlightMessageId === item.messageId;
-                    const roleLabel =
-                      item.role === 'user'
-                        ? t('activity.managed.roleUser')
-                        : item.role === 'system'
-                          ? t('activity.managed.roleSystem')
-                          : t('activity.managed.roleAssistant');
-                    const matchTime = formatClockTime(item.createdAt, false);
-                    const segments = splitSnippetHighlights(item.snippet, trimmedSearchQuery);
-                    return (
-                      <ChromeButton
-                        key={`match-${item.sessionId}-${item.messageId}-${item.seq}`}
-                        type="button"
-                        className="hi0-act-match-row"
-                        data-active={isMatchActive ? 'true' : 'false'}
-                        data-session-id={item.sessionId}
-                        data-message-id={item.messageId}
-                        onClick={() => handleSelectMessageMatch(item)}
-                      >
-                        <span className="hi0-act-match-row__title">{item.sessionTitle}</span>
-                        <span className="hi0-act-match-row__meta">
-                          {matchTime ? `${roleLabel} · ${matchTime}` : roleLabel}
-                        </span>
-                        <span className="hi0-act-match-row__snippet">
-                          {segments.map((seg, idx) =>
-                            seg.match ? (
-                              <mark key={idx} className="hi0-act-match-row__mark">
-                                {seg.text}
-                              </mark>
-                            ) : (
-                              <span key={idx}>{seg.text}</span>
-                            ),
-                          )}
-                        </span>
-                      </ChromeButton>
-                    );
-                  })
-                )}
+                ) : null}
+                {messageMatches.length > 0 ? (
+                  <div
+                    className="hi0-act-rail__match-list"
+                    aria-busy={searchingMessages ? 'true' : undefined}
+                    data-stale={searchingMessages ? 'true' : 'false'}
+                  >
+                    {messageMatches.map((item) => {
+                      const isMatchActive =
+                        !galleryViewActive &&
+                        !queueViewActive &&
+                        managedViewId === item.sessionId &&
+                        highlightMessageId === item.messageId;
+                      const roleLabel =
+                        item.role === 'user'
+                          ? t('activity.managed.roleUser')
+                          : item.role === 'system'
+                            ? t('activity.managed.roleSystem')
+                            : t('activity.managed.roleAssistant');
+                      const matchTime = formatClockTime(item.createdAt, false);
+                      const segments = splitSnippetHighlights(item.snippet, settledSearchQuery);
+                      return (
+                        <ChromeButton
+                          key={`match-${item.sessionId}-${item.messageId}-${item.seq}`}
+                          type="button"
+                          className="hi0-act-match-row"
+                          data-active={isMatchActive ? 'true' : 'false'}
+                          data-session-id={item.sessionId}
+                          data-message-id={item.messageId}
+                          disabled={searchingMessages}
+                          onClick={() => handleSelectMessageMatch(item)}
+                        >
+                          <span className="hi0-act-match-row__title">{item.sessionTitle}</span>
+                          <span className="hi0-act-match-row__meta">
+                            {matchTime ? `${roleLabel} · ${matchTime}` : roleLabel}
+                          </span>
+                          <span className="hi0-act-match-row__snippet">
+                            {segments.map((seg, idx) =>
+                              seg.match ? (
+                                <mark key={idx} className="hi0-act-match-row__mark">
+                                  {seg.text}
+                                </mark>
+                              ) : (
+                                <span key={idx}>{seg.text}</span>
+                              ),
+                            )}
+                          </span>
+                        </ChromeButton>
+                      );
+                    })}
+                  </div>
+                ) : null}
+                {searchError !== null ? (
+                  <div className="hi0-act-rail__search-error" role="alert">
+                    <p className="hi0-act-rail__search-error-text">
+                      {searchError === 'unauthorized'
+                        ? t('activity.historyPanel.searchErrorAuth')
+                        : t('activity.historyPanel.searchErrorFailed')}
+                    </p>
+                    <ChromeButton
+                      type="button"
+                      className="hi0-act-rail__retry-btn"
+                      onClick={() => setSearchRetryNonce((n) => n + 1)}
+                    >
+                      <RotateCw size={12} aria-hidden="true" />
+                      <span>{t('activity.historyPanel.searchRetry')}</span>
+                    </ChromeButton>
+                  </div>
+                ) : null}
+                {searchHasMore &&
+                searchLimit < MAX_SEARCH_LIMIT &&
+                searchError === null &&
+                messageMatches.length > 0 ? (
+                  <ChromeButton
+                    type="button"
+                    className="hi0-act-rail__show-more"
+                    disabled={searchingMessages}
+                    onClick={() =>
+                      setSearchLimit((prev) => Math.min(MAX_SEARCH_LIMIT, prev + SEARCH_LIMIT_STEP))
+                    }
+                  >
+                    {t('activity.historyPanel.showMoreMatches')}
+                  </ChromeButton>
+                ) : null}
                 {groupedSessions.length > 0 && !railCollapsed ? (
                   <div className="hi0-act-rail__divider" aria-hidden="true" />
                 ) : null}
@@ -1309,7 +1408,7 @@ export function Hi0ActivityApp({
                   </div>
                 ))}
               </>
-            ) : !railCollapsed && !searchingMessages && messageMatches.length === 0 ? (
+            ) : !railCollapsed && !searchingMessages && !searchError && messageMatches.length === 0 ? (
               <div className="hi0-act-rail__empty">
                 {trimmedSearchQuery
                   ? t('activity.historyPanel.noMatch')
@@ -1457,6 +1556,10 @@ export function Hi0ActivityApp({
                     onDeleteSession={async (id) => {
                       const ok = await managed.deleteSession(id);
                       if (ok) {
+                        setMessageMatches((prev) => prev.filter((item) => item.sessionId !== id));
+                        if (managedViewId === id) {
+                          setHighlightMessageId(null);
+                        }
                         const nextFirst = managed.sessions.find((s) => s.id !== id);
                         setManagedViewId(nextFirst ? nextFirst.id : '__empty__');
                         if (nextFirst) {

@@ -801,26 +801,29 @@ export function createManagedAgentRouteController(
     if (method === 'GET' && pathname === '/api/managed/sessions/search') {
       const query = (url.searchParams.get('q') ?? '').trim().slice(0, 500);
       if (!query) {
-        sendJson(res, 200, { ok: true, query: '', items: [] });
+        sendJson(res, 200, { ok: true, query: '', items: [], hasMore: false });
         return true;
       }
       const limitParam = url.searchParams.get('limit');
       const rawLimit = limitParam !== null && limitParam.trim() !== '' ? Number(limitParam) : Number.NaN;
       const limit = Number.isFinite(rawLimit)
-        ? Math.max(1, Math.min(20, Math.floor(rawLimit)))
-        : undefined;
+        ? Math.max(1, Math.min(50, Math.floor(rawLimit)))
+        : 8;
       const daysParam = url.searchParams.get('days');
       const rawDays = daysParam !== null && daysParam.trim() !== '' ? Number(daysParam) : Number.NaN;
       const days = Number.isFinite(rawDays)
         ? Math.max(1, Math.min(365, Math.floor(rawDays)))
         : undefined;
-      const items =
+      const fetched =
         host.searchHistory?.({
           query,
-          ...(limit !== undefined ? { limit } : {}),
+          limit,
+          probeOverflow: true,
           ...(days !== undefined ? { days } : {}),
         }) ?? [];
-      sendJson(res, 200, { ok: true, query, items });
+      const hasMore = fetched.length > limit;
+      const items = hasMore ? fetched.slice(0, limit) : fetched;
+      sendJson(res, 200, { ok: true, query, items, hasMore });
       return true;
     }
 

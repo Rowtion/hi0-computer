@@ -2330,6 +2330,42 @@ test('ManagedSessionStore.searchMessageHistory centers 260-char snippets around 
   }
 });
 
+test('ManagedSessionStore.searchMessageHistory clamps limit to 50 and supports probeOverflow (limit + 1)', () => {
+  const store = new ManagedSessionStore();
+  try {
+    const session = store.createSession({ title: 'Deployment flood' });
+    for (let i = 1; i <= 55; i += 1) {
+      store.appendMessage({
+        sessionId: session.id,
+        role: i % 2 === 0 ? 'assistant' : 'user',
+        text: `Canary deployment checklist entry #${i} verified.`,
+      });
+    }
+
+    const page12 = store.searchMessageHistory({ query: 'deployment', limit: 12 });
+    assert.equal(page12.length, 12);
+
+    const probe12 = store.searchMessageHistory({
+      query: 'deployment',
+      limit: 12,
+      probeOverflow: true,
+    });
+    assert.equal(probe12.length, 13);
+
+    const capped50 = store.searchMessageHistory({ query: 'deployment', limit: 99 });
+    assert.equal(capped50.length, 50);
+
+    const probe50 = store.searchMessageHistory({
+      query: 'deployment',
+      limit: 99,
+      probeOverflow: true,
+    });
+    assert.equal(probe50.length, 51);
+  } finally {
+    store.close();
+  }
+});
+
 test('ManagedSessionStore FTS5 queries use indexed rowid lookups instead of unindexed full-table scans', () => {
   const store = new ManagedSessionStore();
   try {

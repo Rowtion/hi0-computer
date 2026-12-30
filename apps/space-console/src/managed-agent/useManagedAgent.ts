@@ -102,6 +102,22 @@ interface ManagedAgentStreamingSnapshot {
   sidecarBySession: Readonly<Record<string, readonly ManagedSidecarStreamEntry[]>>;
 }
 
+export type ManagedHistorySearchErrorKind = 'unauthorized' | 'network' | 'request_failed';
+
+type ManagedHistorySearchResult =
+  | {
+      ok: true;
+      query: string;
+      items: ManagedHistorySearchItem[];
+      hasMore: boolean;
+    }
+  | {
+      ok: false;
+      query: string;
+      error: ManagedHistorySearchErrorKind;
+      status?: number;
+    };
+
 interface ManagedAgentActions {
   sendPrompt: (
     text: string,
@@ -128,7 +144,7 @@ interface ManagedAgentActions {
   searchHistory: (
     query: string,
     opts?: { limit?: number; days?: number; signal?: AbortSignal },
-  ) => Promise<ManagedHistorySearchItem[]>;
+  ) => Promise<ManagedHistorySearchResult>;
   createNewSession: (title?: string) => Promise<ManagedSessionSummary | null>;
   renameSession: (id: string, title: string) => Promise<ManagedSessionSummary | null>;
   updateSessionBudget: (
@@ -1116,34 +1132,60 @@ export async function searchManagedHistory(
     signal?: AbortSignal;
     fetchImpl?: typeof fetch;
   },
-): Promise<ManagedHistorySearchItem[]> {
+): Promise<ManagedHistorySearchResult> {
   const cleanQuery = query.trim();
-  if (!cleanQuery) return [];
+  if (!cleanQuery) {
+    return { ok: true, query: '', items: [], hasMore: false };
+  }
   const params = new URLSearchParams({ q: cleanQuery });
   if (typeof opts?.limit === 'number' && Number.isFinite(opts.limit)) {
-    params.set('limit', String(Math.max(1, Math.min(20, Math.floor(opts.limit)))));
+    params.set('limit', String(Math.max(1, Math.min(50, Math.floor(opts.limit)))));
   }
   if (typeof opts?.days === 'number' && Number.isFinite(opts.days)) {
     params.set('days', String(Math.max(1, Math.min(365, Math.floor(opts.days)))));
   }
-  const res = await hubFetch(
-    `/api/managed/sessions/search?${params.toString()}`,
-    {
-      cache: 'no-store',
-      ...(opts?.signal ? { signal: opts.signal } : {}),
-    },
-    opts?.fetchImpl,
-  );
+  let res: Response;
+  try {
+    res = await hubFetch(
+      `/api/managed/sessions/search?${params.toString()}`,
+      {
+        cache: 'no-store',
+        ...(opts?.signal ? { signal: opts.signal } : {}),
+      },
+      opts?.fetchImpl,
+    );
+  } catch (err) {
+    if (opts?.signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      throw err;
+    }
+    return { ok: false, query: cleanQuery, error: 'network' };
+  }
   if (res.status === 401) {
     requestMcpViewerTokenRefresh();
-    return [];
+    return { ok: false, query: cleanQuery, error: 'unauthorized', status: 401 };
   }
-  if (!res.ok) return [];
-  const data = (await res.json()) as {
-    ok?: boolean;
-    items?: ManagedHistorySearchItem[];
-  };
-  return Array.isArray(data?.items) ? data.items : [];
+  if (!res.ok) {
+    return { ok: false, query: cleanQuery, error: 'request_failed', status: res.status };
+  }
+  try {
+    const data = (await res.json()) as {
+      ok?: boolean;
+      query?: string;
+      items?: ManagedHistorySearchItem[];
+      hasMore?: boolean;
+    };
+    if (data?.ok === false) {
+      return { ok: false, query: cleanQuery, error: 'request_failed', status: res.status };
+    }
+    return {
+      ok: true,
+      query: typeof data?.query === 'string' && data.query.trim() ? data.query : cleanQuery,
+      items: Array.isArray(data?.items) ? data.items : [],
+      hasMore: Boolean(data?.hasMore),
+    };
+  } catch {
+    return { ok: false, query: cleanQuery, error: 'request_failed', status: res.status };
+  }
 }
 
 export async function createManagedSession(
