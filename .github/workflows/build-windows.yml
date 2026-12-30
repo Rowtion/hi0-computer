@@ -90,7 +90,7 @@ jobs:
                   ;;
               esac
               case "${file}" in
-                apps/win-shell/*|apps/win-installer/*|plugins/*|scripts/build-win.ps1|scripts/check-version-parity.mjs|scripts/e2e-win-smoke.ps1|scripts/verify-release.mjs|scripts/verify-win-bundle.mjs|package.json|pnpm-lock.yaml|pnpm-workspace.yaml|.node-version|.github/workflows/build-windows.yml)
+                apps/win-shell/*|apps/win-installer/*|plugins/*|scripts/build-win.ps1|scripts/check-version-parity.mjs|scripts/e2e-win-smoke.ps1|scripts/release-verify-lib.mjs|scripts/verify-release.mjs|scripts/verify-win-bundle.mjs|package.json|pnpm-lock.yaml|pnpm-workspace.yaml|.node-version|.github/workflows/build-windows.yml)
                   run_windows_installer="true"
                   echo "Matched Windows installer path: ${file}"
                   ;;

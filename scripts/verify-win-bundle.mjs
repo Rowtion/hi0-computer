@@ -4,25 +4,13 @@
  */
 
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import {
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-} from 'node:fs';
-import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, join, relative, sep } from 'node:path';
-
-function sha256File(filePath) {
-  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
-}
+import {
+  sha256File,
+  verifyEmbeddedCliBoot,
+  verifyRuntimeAssetFreshness,
+} from './release-verify-lib.mjs';
 
 function normalizePathForCompare(p) {
   return process.platform === 'win32' ? p.toLowerCase() : p;
@@ -178,42 +166,12 @@ export function verifyWindowsBundle({ rootDir, version, arch }) {
   assert.ok(existsSync(portableZip), `Missing Windows portable ZIP: ${portableZip}`);
   assert.ok(existsSync(checksumsPath), `Missing checksum file: ${checksumsPath}`);
 
-  const assetPairs = [
-    {
-      label: 'space-console/dist/index.html',
-      staged: join(runtimeDir, 'apps', 'space-console', 'dist', 'index.html'),
-      workspace: join(rootDir, 'apps', 'space-console', 'dist', 'index.html'),
-    },
-    {
-      label: 'wland-hub/dist/firewall.py',
-      staged: join(runtimeDir, 'packages', 'wland-hub', 'dist', 'firewall.py'),
-      workspace: join(rootDir, 'packages', 'wland-hub', 'dist', 'firewall.py'),
-    },
-    {
-      label: '@hi0/managed-agent/dist/index.js',
-      staged: join(
-        runtimeDir,
-        'packages',
-        'wland-hub',
-        'node_modules',
-        '@hi0',
-        'managed-agent',
-        'dist',
-        'index.js',
-      ),
-      workspace: join(rootDir, 'packages', 'hi0-managed-agent', 'dist', 'index.js'),
-    },
-  ];
-
-  for (const pair of assetPairs) {
-    assert.ok(existsSync(pair.staged), `Missing staged asset ${pair.label} at ${pair.staged}`);
-    assert.ok(existsSync(pair.workspace), `Missing workspace asset ${pair.label} at ${pair.workspace}`);
-    assert.equal(
-      sha256File(pair.staged),
-      sha256File(pair.workspace),
-      `dist/Hi0-win-${arch} contains stale ${pair.label} — rerun scripts/build-win.ps1`,
-    );
-  }
+  verifyRuntimeAssetFreshness({
+    runtimeDir,
+    rootDir,
+    bundleLabel: `dist/Hi0-win-${arch}`,
+    rebuildHint: 'scripts/build-win.ps1',
+  });
 
   const badLinks = findBrokenOrExternalLinks(runtimeDir);
   assert.equal(
@@ -245,146 +203,22 @@ export function verifyWindowsBundle({ rootDir, version, arch }) {
   return `setup=${setupMb} MB, portable=${zipMb} MB, 0 stale assets, 0 bad links, ${pluginCount} plugin JSONs & SHA256SUMS verified`;
 }
 
-async function waitForChildExit(child, timeoutMs = 3000) {
-  if (child.exitCode !== null) return;
-  await new Promise((resolveExit) => {
-    const timer = setTimeout(resolveExit, timeoutMs);
-    child.once('exit', () => {
-      clearTimeout(timer);
-      resolveExit();
-    });
-  });
-}
-
 export async function verifyWindowsEmbeddedCliBoot({
   stageDir,
   version,
   nodeBinary = join(stageDir, 'runtime', 'node.exe'),
 }) {
-  const rtDir = join(stageDir, 'runtime');
-  const bundledCli = join(rtDir, 'packages', 'wland-hub', 'dist', 'cli.js');
-  const bundledConsoleDist = join(rtDir, 'apps', 'space-console', 'dist');
-  assert.ok(existsSync(nodeBinary), `Missing bundled node at ${nodeBinary}`);
-  assert.ok(existsSync(bundledCli), `Missing bundled cli.js at ${bundledCli}`);
-
-  const port = await new Promise((resolvePort, rejectPort) => {
-    const s = createServer();
-    s.listen(0, '127.0.0.1', () => {
-      const addr = s.address();
-      const p = typeof addr === 'object' && addr ? addr.port : 0;
-      s.close(() => resolvePort(p));
-    });
-    s.on('error', rejectPort);
+  return verifyEmbeddedCliBoot({
+    runtimeDir: join(stageDir, 'runtime'),
+    nodeBinary,
+    version,
+    label: 'Bundled Windows cli.js',
+    tempDirPrefix: 'hi0-release-win-cli-boot-',
+    sessionToken: 'release-verify-win-session-token-0123456789ab',
+    sessionTitle: 'Release Windows CLI Smoke',
+    startupTimeoutMs: 15_000,
+    envOverrides: ({ tmpRoot }) => ({
+      USERPROFILE: tmpRoot,
+    }),
   });
-  assert.ok(port > 0, 'Failed to allocate ephemeral port');
-
-  const tmpRoot = mkdtempSync(join(tmpdir(), 'hi0-release-win-cli-boot-'));
-  const dataDir = join(tmpRoot, 'data');
-  const wsDir = join(tmpRoot, 'workspace');
-  mkdirSync(dataDir, { recursive: true });
-  mkdirSync(wsDir, { recursive: true });
-  const sessionToken = 'release-verify-win-session-token-0123456789ab';
-
-  const childEnv = {
-    ...process.env,
-    HOME: tmpRoot,
-    USERPROFILE: tmpRoot,
-    HI0_HUB_PORT: String(port),
-    HI0_DATA_DIR: dataDir,
-    HI0_WORKSPACE_DIR: wsDir,
-    HI0_CONSOLE_DIST: bundledConsoleDist,
-    HI0_HUB_SESSION_TOKEN: sessionToken,
-    HI0_DISABLE_UPDATE_CHECK: '1',
-    HI0_NO_VM: '1',
-  };
-  delete childEnv.HI0_APP_VERSION;
-
-  const child = spawn(nodeBinary, [bundledCli], {
-    env: childEnv,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-
-  let stdout = '';
-  let stderr = '';
-  child.stdout?.on('data', (d) => {
-    stdout += d.toString();
-  });
-  child.stderr?.on('data', (d) => {
-    stderr += d.toString();
-  });
-
-  try {
-    const deadline = Date.now() + 15_000;
-    let ready = false;
-    while (Date.now() < deadline) {
-      if (child.exitCode !== null) {
-        throw new Error(
-          `Bundled Windows cli.js exited early (code=${child.exitCode})\nstdout=${stdout}\nstderr=${stderr}`,
-        );
-      }
-      try {
-        const r = await fetch(`http://127.0.0.1:${port}/api/health`);
-        if (r.ok) {
-          ready = true;
-          break;
-        }
-      } catch {
-        // Retry until ready
-      }
-      await new Promise((r) => setTimeout(r, 150));
-    }
-    assert.ok(
-      ready,
-      `Bundled Windows cli.js timed out waiting for /api/health\nstdout=${stdout}\nstderr=${stderr}`,
-    );
-
-    const auth = { 'X-Hi0-Session-Token': sessionToken };
-    for (const [ep, needsAuth] of [
-      ['/', false],
-      ['/api/health', false],
-      ['/api/status', true],
-      ['/api/managed/status', true],
-      ['/api/managed/providers', true],
-      ['/api/system/bootstrap', true],
-      ['/api/space', true],
-      ['/api/desktop/customization', true],
-    ]) {
-      const res = await fetch(`http://127.0.0.1:${port}${ep}`, {
-        headers: needsAuth ? auth : {},
-      });
-      assert.equal(res.status, 200, `GET ${ep} failed with HTTP ${res.status}`);
-      if (ep === '/api/status') {
-        const statusBody = await res.json();
-        assert.equal(
-          statusBody?.appVersion,
-          version,
-          `GET /api/status reported appVersion='${statusBody?.appVersion}', expected '${version}'`,
-        );
-      }
-    }
-
-    const sessRes = await fetch(`http://127.0.0.1:${port}/api/managed/sessions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...auth },
-      body: JSON.stringify({ title: 'Release Windows CLI Smoke' }),
-    });
-    assert.ok(
-      sessRes.status === 200 || sessRes.status === 201,
-      `POST /api/managed/sessions failed with HTTP ${sessRes.status}`,
-    );
-    const sessBody = await sessRes.json();
-    assert.ok(sessBody?.ok && sessBody?.session?.id, 'Expected created session ID');
-
-    return `port=${port}, appVersion=${version}, 9 endpoints + SQLite session create verified`;
-  } finally {
-    if (child.exitCode === null) {
-      child.kill('SIGTERM');
-      await waitForChildExit(child, 2000);
-    }
-    if (child.exitCode === null) {
-      child.kill('SIGKILL');
-      await waitForChildExit(child, 2000);
-    }
-    rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  }
 }

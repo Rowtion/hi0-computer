@@ -11,10 +11,11 @@
  * resulting signature before writing/completing.
  */
 
-import { createHash, createPrivateKey, createPublicKey } from 'node:crypto';
+import { createPrivateKey, createPublicKey } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { sha256File } from './release-verify-lib.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..');
@@ -43,10 +44,6 @@ async function loadUpdateSignatureModule() {
     `Unable to load @hi0/wland-hub update-signature module. Build @hi0/wland-hub or run with 'node --import tsx'.` +
       (lastErr ? ` (${lastErr instanceof Error ? lastErr.message : String(lastErr)})` : ''),
   );
-}
-
-function sha256File(filePath) {
-  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
 }
 
 function normalizePrivateKeyInput(raw) {
