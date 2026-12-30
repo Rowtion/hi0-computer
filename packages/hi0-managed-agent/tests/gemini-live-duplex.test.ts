@@ -5263,10 +5263,45 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
   });
 
   it('classifies non-retryable Gemini auth and permission errors while keeping transient errors retryable', () => {
-    assert.deepEqual(
-      classifyNonRetryableLiveError({ message: 'API key not valid. Please pass a valid API key.' }),
-      { code: 'invalid_api_key', wsCloseCode: 4401 },
-    );
+    const invalidApiKeyMessages = [
+      'API key not valid. Please pass a valid API key.',
+      'API_KEY_INVALID',
+      'api_key_not_found',
+      'Invalid API key',
+      'Invalid Gemini API key.',
+      'invalid_api_key',
+      'API key expired',
+      'Your API key has expired',
+      'expired api_key',
+      'API key revoked',
+      'API key was revoked',
+      'revoked api-key',
+      'API key disabled',
+      'API key has been disabled',
+      'disabled api key',
+      'Missing API key',
+      'API key is missing',
+      'missing_api_key',
+      'API key required',
+      'gemini_api_key_required',
+      'Google Gemini API key is not configured on the host.',
+      'Google Gemini API key not configured',
+      'unconfigured API key',
+      'Google Gemini API key is unavailable for WebRTC SDP exchange.',
+      'unavailable api key',
+    ];
+    for (const message of invalidApiKeyMessages) {
+      assert.deepEqual(
+        classifyNonRetryableLiveError({ message }),
+        { code: 'invalid_api_key', wsCloseCode: 4401 },
+        `expected invalid_api_key for: ${message}`,
+      );
+      assert.equal(
+        isNonRetryableErrorMessage(message),
+        true,
+        `expected non-retryable for: ${message}`,
+      );
+    }
     assert.deepEqual(
       classifyNonRetryableLiveError({
         code: 1008,
@@ -5318,6 +5353,28 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     assert.equal(classifyNonRetryableLiveError({ code: 1011, message: 'Internal error' }), null);
     assert.equal(isNonRetryableErrorMessage('Unexpected server response: 503'), false);
     assert.equal(isNonRetryableCloseCode(1011, 'handshake timeout'), false);
+
+    const retryableApiKeyMessages = [
+      'Quota exceeded for api key',
+      'Rate limit exceeded for api_key',
+      'RESOURCE_EXHAUSTED: api-key quota limit reached',
+      'Unexpected server response: 503 while validating api key',
+      'Service temporarily unavailable while checking API key',
+      'Temporary credential lookup failure for api_key',
+      'ECONNRESET while refreshing api-key from vault',
+    ];
+    for (const message of retryableApiKeyMessages) {
+      assert.equal(
+        classifyNonRetryableLiveError({ message }),
+        null,
+        `expected retryable (null) for: ${message}`,
+      );
+      assert.equal(
+        isNonRetryableErrorMessage(message),
+        false,
+        `expected retryable (false) for: ${message}`,
+      );
+    }
   });
 
   it('fences WebRTC DataChannel events by bridge attachment, handshakeEpoch, and terminal interaction_id', async () => {

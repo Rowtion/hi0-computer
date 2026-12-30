@@ -249,7 +249,8 @@ function budgetWebRtcPayload(
   return null;
 }
 
-const INVALID_API_KEY_ERROR_RE = /invalid[\s_-]*(?:api[\s_-]*)?key|api[\s_-]*key/i;
+const INVALID_API_KEY_ERROR_RE =
+  /(?<![a-z])(?:invalid[\s_-]*(?:(?:google|gemini)[\s_-]+)*(?:api[\s_-]*)?key|(?:expired|revoked|disabled|missing|unconfigured|unavailable)[\s_-]+(?:(?:google|gemini)[\s_-]+)*api[\s_-]*key|api[\s_-]*key(?:[\s_-]+(?:is|was|has(?:[\s_-]+been)?))?[\s_-]+(?:invalid|not[\s_-]+valid|not[\s_-]+found|expired|revoked|disabled|missing|required|not[\s_-]+configured|unavailable))(?![a-z])/i;
 const UNAUTHORIZED_ERROR_RE =
   /\b(?:401|unauthenticated|unauthorized)\b|invalid[\s_-]*credentials?|auth(?:entication|orization)?\s+fail/i;
 const FORBIDDEN_ERROR_RE = /\b(?:403|forbidden|permission[_\s-]?denied)\b/i;
