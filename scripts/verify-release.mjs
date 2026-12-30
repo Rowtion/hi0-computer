@@ -10,7 +10,7 @@
  *      - Sandboxed HTML Quick Look (`Origin: null`, `CORP: cross-origin`, sibling PNG/JSON, no sidebar-blocking frame-ancestors)
  *      - Embedded PDF Quick Look (`viewerToken` omits restrictive `frame-ancestors 'self'`)
  *      - Session/phase hygiene (no orphan `Search Hi0` running session)
- *      - Pause/Resume arbiter contract (human input allowed while PAUSED, agent tools blocked, resume bumps epoch)
+ *      - Pause/Resume arbiter contract (human input allowed while PAUSED, agent tools blocked, pause & resume bump epoch)
  */
 
 import assert from 'node:assert/strict';
@@ -684,13 +684,14 @@ await runCheck('Isolated Hub runtime contract (port: 0)', async () => {
     const pauseRes = await fetch(`${hub.url}/api/control/pause`, { method: 'POST', headers: authHeaders });
     assert.equal(pauseRes.status, 200);
     assert.equal(hub.arbiter.getSnapshot().state, 'PAUSED');
+    assert.equal(hub.arbiter.getSnapshot().epoch, epochBefore + 1);
     assert.equal(hub.arbiter.canForwardClientDisplayCall('local-console'), true);
     assert.ok(hub.arbiter.guardMcpTool('hi0_execute'), 'Agent tools must be blocked while PAUSED');
 
     const resumeRes = await fetch(`${hub.url}/api/control/resume`, { method: 'POST', headers: authHeaders });
     assert.equal(resumeRes.status, 200);
     assert.equal(hub.arbiter.getSnapshot().state, 'AGENT_CONTROL');
-    assert.equal(hub.arbiter.getSnapshot().epoch, epochBefore + 1);
+    assert.equal(hub.arbiter.getSnapshot().epoch, epochBefore + 2);
 
     // Human takeover -> external_ready handoff resume sets idleYielded=true and allows next agent GUI tool
     hub.arbiter.requestHumanTakeover({ windowId: 'chromium', kind: 'review', reason: 'QA takeover' });

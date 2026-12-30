@@ -59,10 +59,16 @@ test('Plan B Architecture: Artifacts open in Human-First ArtifactWorkbenchOverla
     resolve(consoleRoot, 'src/native-apps/Hi0ActivityApp.tsx'),
     'utf8',
   );
-  const runtimeSrc = readFileSync(
-    resolve(repoRoot, 'packages/wland-hub/src/artifacts/artifact-runtime-client.ts'),
-    'utf8',
-  );
+  const runtimeSrc = [
+    readFileSync(
+      resolve(repoRoot, 'packages/wland-hub/src/artifacts/artifact-runtime-client.ts'),
+      'utf8',
+    ),
+    readFileSync(
+      resolve(repoRoot, 'packages/wland-hub/src/artifacts/artifact-runtime-bridge.ts'),
+      'utf8',
+    ),
+  ].join('\n');
 
   // 1. App.tsx lazy-loads ArtifactWorkbenchOverlay and routes both artifact:<id> clicks & ws artifact publishes to it (NOT Niri strip)
   assert.match(appSrc, /const\s+ArtifactWorkbenchOverlay\s*=\s*lazyWithReload\(/);
