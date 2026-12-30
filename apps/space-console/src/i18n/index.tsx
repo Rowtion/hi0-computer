@@ -11,18 +11,17 @@ import {
   normalizeLocale,
   type LocaleId,
   type LocaleOption,
-  type MessageDict,
   type MessageVars,
 } from './types';
 import { detectClientHostOs, type ClientHostOs } from '../lib/host-platform';
 import { hubFetch } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 
 export {
   DEFAULT_LOCALE,
   SUPPORTED_LOCALES,
   normalizeLocale,
   type LocaleId,
-  type MessageDict,
   type MessageVars,
 };
 
@@ -171,14 +170,6 @@ export function applyHostSuggestedLocale(rawLocale: string | null | undefined): 
   return target;
 }
 
-export function isI18nNamespaceLoaded(
-  namespace: I18nNamespace,
-  locale?: LocaleId,
-): boolean {
-  const target = locale ?? currentSnapshot.locale;
-  return loadedNamespaces[target].has(namespace);
-}
-
 export async function loadI18nNamespace(
   namespace: I18nNamespace,
   locale?: LocaleId,
@@ -224,10 +215,6 @@ export function useI18nNamespace(namespace: I18nNamespace): boolean {
   return loaded;
 }
 
-export async function preloadLocale(locale: LocaleId): Promise<MessageDict> {
-  return DICTIONARIES[locale] ?? DICTIONARIES[FALLBACK_LOCALE];
-}
-
 export function getLocale(): LocaleId {
   return currentSnapshot.locale;
 }
@@ -257,12 +244,9 @@ export async function setLocale(
   if (options?.persist) {
     hubPersistedLocale = normalized;
     if (typeof fetch === 'function') {
-      void hubFetch('/api/system/preferences', {
+      void hubMutate('/api/system/preferences', {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ language: normalized }),
-      }).catch(() => {
-        // Non-fatal while booting or offline
+        json: { language: normalized },
       });
     }
   }

@@ -23,7 +23,6 @@ import {
   ensureSubdirNoSymlinkAsync,
   openWorkspaceSubpathForWriteNoSymlink,
   openWorkspaceSubpathForWriteNoSymlinkAsync,
-  unlinkWorkspaceSubpathNoSymlink,
   unlinkWorkspaceSubpathNoSymlinkAsync,
   writeWorkspaceSubpathNoSymlinkAsync,
 } from '../src/space-config.js';
@@ -571,62 +570,6 @@ test('GuestShellJobManager: prunes evicted finished job logs and excess spill lo
   }
 });
 
-test('unlinkWorkspaceSubpathNoSymlink unlinks regular files and rejects symlinks, directories, and traversal segments', () => {
-  const workDir = mkdtempSync(join(tmpdir(), 'hi0-unlink-nosym-'));
-  const outsideDir = mkdtempSync(join(tmpdir(), 'hi0-unlink-outside-'));
-  const outsideFile = join(outsideDir, 'secret.txt');
-  writeFileSync(outsideFile, 'keep-me', 'utf8');
-
-  try {
-    const logsDir = join(workDir, 'out', 'logs');
-    mkdirSync(logsDir, { recursive: true });
-
-    // Regular file -> removed
-    const regularFile = join(logsDir, 'ok.log');
-    writeFileSync(regularFile, 'hello', 'utf8');
-    assert.equal(unlinkWorkspaceSubpathNoSymlink(workDir, ['out', 'logs', 'ok.log']), true);
-    assert.equal(existsSync(regularFile), false);
-
-    // Missing file -> false
-    assert.equal(unlinkWorkspaceSubpathNoSymlink(workDir, ['out', 'logs', 'missing.log']), false);
-
-    // Symlink leaf -> throws ELOOP and preserves outside target
-    const symLeaf = join(logsDir, 'link.log');
-    symlinkSync(outsideFile, symLeaf);
-    assert.throws(
-      () => unlinkWorkspaceSubpathNoSymlink(workDir, ['out', 'logs', 'link.log']),
-      /ELOOP/,
-    );
-    assert.equal(readFileSync(outsideFile, 'utf8'), 'keep-me');
-
-    // Directory leaf -> throws ELOOP
-    const subDir = join(logsDir, 'nested');
-    mkdirSync(subDir);
-    assert.throws(
-      () => unlinkWorkspaceSubpathNoSymlink(workDir, ['out', 'logs', 'nested']),
-      /ELOOP/,
-    );
-
-    // Traversal segment -> throws
-    assert.throws(
-      () => unlinkWorkspaceSubpathNoSymlink(workDir, ['out', '..', 'secret.txt']),
-      /Invalid workspace subpath segment/,
-    );
-
-    // Symlink ancestor directory -> throws ELOOP and preserves outside target
-    const symDir = join(workDir, 'out', 'sym-logs');
-    symlinkSync(outsideDir, symDir);
-    assert.throws(
-      () => unlinkWorkspaceSubpathNoSymlink(workDir, ['out', 'sym-logs', 'secret.txt']),
-      /ELOOP/,
-    );
-    assert.equal(readFileSync(outsideFile, 'utf8'), 'keep-me');
-  } finally {
-    rmSync(workDir, { recursive: true, force: true });
-    rmSync(outsideDir, { recursive: true, force: true });
-  }
-});
-
 test('async workspace subpath helpers (ensureSubdir/open/write/unlink) reject symlinks and preserve outside targets', async () => {
   const workDir = mkdtempSync(join(tmpdir(), 'hi0-async-subpath-'));
   const outsideDir = mkdtempSync(join(tmpdir(), 'hi0-async-subpath-out-'));
@@ -689,6 +632,17 @@ test('async workspace subpath helpers (ensureSubdir/open/write/unlink) reject sy
     await assert.rejects(
       () => unlinkWorkspaceSubpathNoSymlinkAsync(workDir, ['out', 'logs', 'link.log']),
       /ELOOP/,
+    );
+    // Directory leaf -> rejects ELOOP
+    mkdirSync(join(ensured, 'nested'));
+    await assert.rejects(
+      () => unlinkWorkspaceSubpathNoSymlinkAsync(workDir, ['out', 'logs', 'nested']),
+      /ELOOP/,
+    );
+    // Traversal segment -> rejects
+    await assert.rejects(
+      () => unlinkWorkspaceSubpathNoSymlinkAsync(workDir, ['out', '..', 'secret.txt']),
+      /Invalid workspace subpath segment/,
     );
     await assert.rejects(
       () => unlinkWorkspaceSubpathNoSymlinkAsync(workDir, ['out', 'sym-logs', 'secret.txt']),

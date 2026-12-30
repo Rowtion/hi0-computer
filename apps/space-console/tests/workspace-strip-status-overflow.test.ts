@@ -15,6 +15,7 @@ import { getLocale, setLocale } from '../src/i18n';
 import {
   getExternalDesktopId,
   resolveDesktopStatus,
+  resolveExternalDesktopStatus,
 } from '../src/managed-agent/desktop-status';
 
 (globalThis as { React?: unknown }).React = React;
@@ -140,6 +141,50 @@ test('getExternalDesktopId normalizes external desktop ids cleanly', () => {
     getExternalDesktopId(makeExternalDesktop({ sessionId: 'raw-1', client: 'codex' })),
     'ext:codex',
   );
+});
+
+test('resolveExternalDesktopStatus maps running, error, cancelled, and non-active states to Idle in en and zh-Hans', () => {
+  const enDict = JSON.parse(
+    readFileSync(resolve(consoleRoot, 'src/i18n/locales/en/desktop.json'), 'utf8'),
+  ) as Record<string, string>;
+  const zhDict = JSON.parse(
+    readFileSync(resolve(consoleRoot, 'src/i18n/locales/zh-Hans/desktop.json'), 'utf8'),
+  ) as Record<string, string>;
+  const tEn = (key: string) => enDict[key] ?? key;
+  const tZh = (key: string) => zhDict[key] ?? key;
+
+  const running = resolveExternalDesktopStatus('running', tEn);
+  assert.equal(running.key, 'running');
+  assert.equal(running.dotStatus, 'running');
+  assert.equal(running.isActive, true);
+  assert.equal(running.shortLabel, 'Running');
+  assert.equal(running.terminalSummary, null);
+
+  const errored = resolveExternalDesktopStatus('error', tEn);
+  assert.equal(errored.key, 'error');
+  assert.equal(errored.dotStatus, 'error');
+  assert.equal(errored.isActive, false);
+  assert.equal(errored.shortLabel, 'Failed');
+  assert.equal(errored.terminalSummary, 'Task stopped with an error.');
+  assert.equal(resolveExternalDesktopStatus('error', tZh).shortLabel, '已失败');
+
+  const cancelled = resolveExternalDesktopStatus('cancelled', tEn);
+  assert.equal(cancelled.key, 'cancelled');
+  assert.equal(cancelled.dotStatus, 'cancelled');
+  assert.equal(cancelled.isActive, false);
+  assert.equal(cancelled.shortLabel, 'Stopped');
+  assert.equal(cancelled.terminalSummary, 'Task was stopped.');
+  assert.equal(resolveExternalDesktopStatus('cancelled', tZh).shortLabel, '已停止');
+
+  for (const nonActive of ['idle', 'queued', 'delivered', undefined] as const) {
+    const resolved = resolveExternalDesktopStatus(nonActive, tEn);
+    assert.equal(resolved.key, 'idle');
+    assert.equal(resolved.dotStatus, 'idle');
+    assert.equal(resolved.isActive, false);
+    assert.equal(resolved.shortLabel, 'Idle');
+    assert.equal(resolved.terminalSummary, null);
+    assert.equal(resolveExternalDesktopStatus(nonActive, tZh).shortLabel, '空闲中');
+  }
 });
 
 test('Hi0WorkspaceStrip renders error and cancelled states accurately across flow pill, terminal popover (without Stop), and Mission Control', async () => {
@@ -353,6 +398,195 @@ test('Hi0WorkspaceStrip shows total space count on left detached switcher button
         `Expected Mission Control to render card for ${ext.sessionId}`,
       );
     }
+  } finally {
+    await setLocale(originalLocale, { persist: false });
+  }
+});
+
+test('Hi0WorkspaceStrip unifies external and managed spaces across collapsed pill, expanded island, and Mission Control', async () => {
+  const originalLocale = getLocale();
+  await setLocale('en', { persist: false });
+  try {
+    const { Hi0WorkspaceStrip } = await import('../src/managed-agent/Hi0WorkspaceStrip');
+
+    const managedDelivered = makeTaskDesktop({
+      id: 'task_2048',
+      title: '2048',
+      status: 'idle',
+      desktopSlot: 1,
+    });
+    const managedRunning = makeTaskDesktop({
+      id: 'task_bg',
+      title: 'Background Audit',
+      status: 'running',
+      desktopSlot: 2,
+    });
+    const extClaudeIdle = makeExternalDesktop({
+      sessionId: 'ext:claude-code',
+      client: 'claude-code',
+      displayName: 'Claude Code',
+      title: 'Claude Code',
+      status: 'idle',
+    });
+    const extClaudeRunning = makeExternalDesktop({
+      sessionId: 'ext:claude-code',
+      client: 'claude-code',
+      displayName: 'Claude Code',
+      title: 'Claude Code',
+      status: 'running',
+      phase: 'Controlling live screen…',
+      summary: 'Inspecting workspace files',
+    });
+    const extCodexIdle = makeExternalDesktop({
+      sessionId: 'ext:codex',
+      client: 'codex',
+      displayName: 'Codex',
+      title: 'Codex',
+      status: 'idle',
+    });
+
+    // 1. Idle external desktop pill displays "<Agent Name> · Idle" instead of "Execution Log"
+    const idleExtPillHtml = renderToStaticMarkup(
+      React.createElement(Hi0WorkspaceStrip, {
+        visible: true,
+        activeDesktopId: 'ext:claude-code',
+        taskDesktops: [managedRunning],
+        externalDesktops: [extClaudeIdle],
+        artifactSessionIds: new Set<string>(),
+        onSelectDesktop: () => undefined,
+        onCloseTaskDesktop: () => undefined,
+        onCancelTask: () => undefined,
+      }),
+    );
+    assert.match(idleExtPillHtml, /hi0-di-island__space-tag">Claude Code<\/span>/);
+    assert.match(idleExtPillHtml, /hi0-workspace-strip__flow-text[^>]*>[\s\S]*?Idle<\/span>/);
+    assert.doesNotMatch(idleExtPillHtml, /Execution Log/);
+    assert.doesNotMatch(idleExtPillHtml, /data-action="stop-agent"/);
+
+    // 2. Expanding Dynamic Island on an external desktop keeps that agent selected even when managed tasks exist
+    const expandedExtHtml = renderToStaticMarkup(
+      React.createElement(Hi0WorkspaceStrip, {
+        visible: true,
+        activeDesktopId: 'ext:claude-code',
+        taskDesktops: [managedDelivered, managedRunning],
+        externalDesktops: [extClaudeRunning, extCodexIdle],
+        artifactSessionIds: new Set<string>(['task_2048']),
+        liveHierarchies: [
+          {
+            client: 'claude-code',
+            userDisplayName: 'Claude Code',
+            traceId: 'trace-ext-1',
+            traceTitle: 'Workspace inspection',
+            traceSource: 'declared',
+            turnId: 'turn-ext-1',
+            turnIndex: 1,
+            turnTitle: 'Reading workspace files',
+            turnStatus: 'running',
+            turnStartedAt: 1_766_000_000_000,
+            turnElapsedMs: 5_000,
+            activePhaseId: 'ph-ext-1',
+            stepCount: 1,
+            phases: [
+              {
+                id: 'ph-ext-1',
+                index: 0,
+                title: 'Read workspace files',
+                kind: 'browse',
+                groupKey: 'browse:0',
+                source: 'declared',
+                status: 'running',
+                startedAt: 1_766_000_000_000,
+                finishedAt: 1_766_000_005_000,
+                elapsedMs: 5_000,
+                stepCount: 1,
+                stepSeqs: [1],
+                targets: [],
+                outputs: [],
+              },
+            ],
+          },
+        ],
+        onSelectDesktop: () => undefined,
+        onCloseTaskDesktop: () => undefined,
+        onCancelTask: () => undefined,
+        initialFlowPopoverOpen: true,
+      }),
+    );
+
+    // Unified switcher renders both managed and external chips, with Claude Code active
+    assert.match(expandedExtHtml, /class="hi0-execution-popover__switcher"/);
+    assert.match(
+      expandedExtHtml,
+      /class="hi0-execution-popover__chip"[^>]*data-active="true"[^>]*data-space-kind="external"[\s\S]*?Claude Code/,
+    );
+    assert.match(expandedExtHtml, /data-space-kind="managed"[\s\S]*?2048/);
+    assert.match(expandedExtHtml, /data-space-kind="external"[\s\S]*?Codex/);
+    assert.match(expandedExtHtml, /<h3 class="hi0-execution-popover__title">Claude Code<\/h3>/);
+    // Shows external phase & summary alongside ActivityTimeline
+    assert.match(expandedExtHtml, /hi0-execution-popover__phase">Controlling live screen…<\/p>/);
+    assert.match(expandedExtHtml, /Inspecting workspace files/);
+    assert.match(expandedExtHtml, /Read workspace files/);
+    // Strictly omits Stop and Close Space for external desktops
+    assert.doesNotMatch(expandedExtHtml, />Stop</);
+    assert.doesNotMatch(expandedExtHtml, /Close Space/);
+    assert.doesNotMatch(expandedExtHtml, /Open Space/);
+
+    // 3. Viewing Home while a background external desktop is running shows Open Space in expanded island (without Stop/Close)
+    const homeWithRunningExtHtml = renderToStaticMarkup(
+      React.createElement(Hi0WorkspaceStrip, {
+        visible: true,
+        activeDesktopId: 'home',
+        taskDesktops: [],
+        externalDesktops: [extClaudeRunning],
+        artifactSessionIds: new Set<string>(),
+        onSelectDesktop: () => undefined,
+        onCloseTaskDesktop: () => undefined,
+        onCancelTask: () => undefined,
+        initialFlowPopoverOpen: true,
+      }),
+    );
+    assert.match(homeWithRunningExtHtml, /<h3 class="hi0-execution-popover__title">Claude Code<\/h3>/);
+    assert.match(homeWithRunningExtHtml, /Open Space/);
+    assert.doesNotMatch(homeWithRunningExtHtml, />Stop</);
+    assert.doesNotMatch(homeWithRunningExtHtml, /Close Space/);
+
+    // 4. External Mission Control cards display data-status, status dot, status label, and running overlay when running
+    const missionHtml = renderToStaticMarkup(
+      React.createElement(Hi0WorkspaceStrip, {
+        visible: true,
+        activeDesktopId: 'ext:claude-code',
+        taskDesktops: [managedDelivered],
+        externalDesktops: [extClaudeRunning, extCodexIdle],
+        artifactSessionIds: new Set<string>(['task_2048']),
+        onSelectDesktop: () => undefined,
+        onCloseTaskDesktop: () => undefined,
+        initialOverviewOpen: true,
+      }),
+    );
+    assert.match(
+      missionHtml,
+      /class="hi0-mission-card"[^>]*data-active="true"[^>]*data-desktop-id="ext:claude-code"[^>]*data-status="running"/,
+    );
+    assert.match(
+      missionHtml,
+      /class="hi0-mission-card__running-overlay"[\s\S]*?Controlling live screen…/,
+    );
+    assert.match(
+      missionHtml,
+      /class="hi0-mission-card__label"><span class="hi0-workspace-strip__dot" data-status="running"[^>]*><\/span><span>Claude Code<\/span><\/span>/,
+    );
+    assert.match(
+      missionHtml,
+      /class="hi0-mission-card__status" data-status="running">Running<\/span>/,
+    );
+    assert.match(
+      missionHtml,
+      /class="hi0-mission-card"[^>]*data-desktop-id="ext:codex"[^>]*data-status="idle"/,
+    );
+    assert.match(
+      missionHtml,
+      /class="hi0-mission-card__status" data-status="idle">Idle<\/span>/,
+    );
   } finally {
     await setLocale(originalLocale, { persist: false });
   }

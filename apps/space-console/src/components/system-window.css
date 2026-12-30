@@ -4,6 +4,8 @@
  */
 
 .hi0-syswin {
+  container-type: inline-size;
+  container-name: hi0-syswin;
   position: fixed;
   display: flex;
   flex-direction: column;
@@ -121,13 +123,16 @@
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  flex-shrink: 0;
+  min-width: 0;
+  flex: 0 1 auto;
 }
 
 .hi0-syswin__actions {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  flex: 0 1 auto;
 }
 
 .hi0-syswin__controls {
@@ -135,6 +140,81 @@
   align-items: center;
   gap: 2px;
   padding-left: 4px;
+  flex-shrink: 0;
+}
+
+.hi0-syswin__overflow-trigger[data-open='true'] {
+  background: var(--hi0-control-hover);
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-syswin__overflow-menu {
+  z-index: var(--z-popover, 4500);
+  min-width: 176px;
+  padding: 4px;
+  border-radius: var(--radius-md);
+  background: var(--hi0-card);
+  color: var(--hi0-ink);
+  border: 1px solid color-mix(in srgb, var(--hi0-border) 34%, transparent);
+  box-shadow: var(--md-sys-elevation-3);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hi0-syswin__overflow-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--hi0-ink);
+  cursor: pointer;
+  user-select: none;
+  outline: none;
+}
+
+.hi0-syswin__overflow-item:hover,
+.hi0-syswin__overflow-item[data-highlighted] {
+  background: var(--hi0-control-hover);
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-syswin__overflow-item[data-disabled] {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+.hi0-syswin__overflow-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--hi0-ink-secondary);
+  flex-shrink: 0;
+}
+
+@container hi0-syswin (max-width: 560px) {
+  .hi0-syswin__bar {
+    padding: 0 8px 0 10px;
+    gap: 6px;
+  }
+
+  .hi0-syswin__right {
+    gap: 4px;
+  }
+
+  .hi0-syswin__actions {
+    gap: 4px;
+  }
+}
+
+@container hi0-syswin (max-width: 480px) {
+  .hi0-syswin__center {
+    display: none;
+  }
 }
 
 .hi0-syswin__ctrl {

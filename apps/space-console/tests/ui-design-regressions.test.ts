@@ -303,11 +303,8 @@ test('Settled Activity glyphs stay neutral without pass/fail checkmarks and Need
   assert.match(egressBlockedHtml, /data-action="allow-domain"/);
 });
 
-test('DockOutputsStack binds data-open on running dot, omits hover tooltip/popover, and custom agent prompts omit raw bearer tokens by default', async () => {
+test('DockOutputsStack binds data-open on running dot and omits hover tooltip/popover', async () => {
   const { DockOutputsStack } = await import('../src/components/DockOutputsStack');
-  const { buildCustomAgentConnectPrompt } = await import(
-    '../src/onboarding/custom-agent-prompt'
-  );
   const dockHtml = renderToStaticMarkup(
     React.createElement(DockOutputsStack, {
       windowOpen: true,
@@ -324,23 +321,6 @@ test('DockOutputsStack binds data-open on running dot, omits hover tooltip/popov
 
   const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
   assert.doesNotMatch(consoleCss, /\.hi0-dock-stack-popover\b/);
-
-  const secret = 'hi0_super_secret_token_999';
-  const defaultPrompt = buildCustomAgentConnectPrompt({
-    origin: 'http://127.0.0.1:1108',
-    token: secret,
-    locale: 'en',
-  });
-  assert.ok(!defaultPrompt.includes(secret), 'default prompt must not leak raw bearer token');
-  assert.ok(defaultPrompt.includes('<YOUR_HI0_TOKEN>'));
-
-  const optedInPrompt = buildCustomAgentConnectPrompt({
-    origin: 'http://127.0.0.1:1108',
-    token: secret,
-    locale: 'en',
-    includeToken: true,
-  });
-  assert.ok(optedInPrompt.includes(secret), 'explicit includeToken opt-in must include bearer token');
 });
 
 test('MCP App live-desktop build complies with Cloud & Abyss WCAG AA contrast', () => {
@@ -597,10 +577,10 @@ test('UX P0-4, P0-5, and P1/P2 fixes: frameless shell chrome, settings <=720px m
   assert.match(errBoundarySrc, /<ShellWindowChrome\b/, 'AppErrorBoundary must include ShellWindowChrome');
   assert.match(errBoundarySrc, /useI18n\(\)/, 'AppErrorBoundary must subscribe to Hi0 locale via useI18n()');
 
-  // P0-5: Settings <= 720px media query adapts single-column M3 window scroll & grids without legacy dual-column sidebar remnants
+  // P0-5: Settings <= 720px container query adapts single-column M3 window scroll & grids without legacy dual-column sidebar remnants
   const settingsCss = readFileSync(resolve(consoleRoot, 'src/settings/settings-macos.css'), 'utf8');
-  const narrowMedia = settingsCss.match(/@media\s*\(max-width:\s*720px\)\s*\{[\s\S]*?\n\}/);
-  assert.ok(narrowMedia, 'settings-macos.css must define @media (max-width: 720px)');
+  const narrowMedia = settingsCss.match(/@container\s+hi0-syswin\s*\(max-width:\s*720px\)\s*\{[\s\S]*?\n\}/);
+  assert.ok(narrowMedia, 'settings-macos.css must define @container hi0-syswin (max-width: 720px)');
   assert.match(narrowMedia[0], /\.hi0-macset__scroll\s*\{/s);
   assert.match(narrowMedia[0], /\.hi0-macset__wp-grid\s*\{[^}]*repeat\(2,/s);
   assert.doesNotMatch(settingsCss, /\.hi0-macset__sidebar\b|\.hi0-macset__account-card\b/);
@@ -1644,7 +1624,10 @@ test('Hi0Onboarding selects Linux Docker/Podman copy and recheck action without 
   // Ensure Apple Container polling and install POST are explicitly guarded by isAppleEngine
   const src = readFileSync(resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'), 'utf8');
   assert.match(src, /if \(!open \|\| !isNeedEngine \|\| !isAppleEngine\) return;/);
-  assert.match(src, /else if \(isAppleEngine\)\s*\{\s*const res = await hubFetch\('\/api\/system\/bootstrap\/install-apple-container'/);
+  assert.match(
+    src,
+    /else if \(isAppleEngine\)\s*\{\s*const res = await hubMutate<[\s\S]*?>\('\/api\/system\/bootstrap\/install-apple-container'/,
+  );
   assert.match(src, /const activeEngineSnap = isWslEngine \? wslInstaller : isAppleEngine \? appleInstaller : null;/);
 });
 

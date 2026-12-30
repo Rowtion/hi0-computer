@@ -1,17 +1,12 @@
 import { randomBytes } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync, rmSync, type Stats } from 'node:fs';
-import { isIP } from 'node:net';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import WebSocket, { type RawData } from 'ws';
 import type { CftInstallerLike, CftInstallSnapshot } from './cft-installer.js';
 import type { OffscreenPageVerificationResult } from './deliverable-quality-gate.js';
 import type { HostEgressProxy } from './egress-proxy.js';
-import {
-  hasBlockedLocalHostnameSuffix,
-  isDeniedIpAddress,
-  normalizeNetworkHostname,
-} from './network-blocklist.js';
+import { isNonPublicHostname } from './network-blocklist.js';
 import { redactSecretText } from './redaction.js';
 import { shouldDropIgnoredRawCdpEventFrame } from './host-browser-cdp-filter.js';
 import {
@@ -257,21 +252,6 @@ export interface HostBrowserNavigationUrlOptions {
   isAllowedLoopbackUrl?: (url: URL) => boolean;
 }
 
-function isLoopbackOrLocalHostname(rawHost: string): boolean {
-  const host = normalizeNetworkHostname(rawHost);
-  if (!host) return true;
-  if (host === 'localhost' || hasBlockedLocalHostnameSuffix(host)) {
-    return true;
-  }
-  if (isIP(host) !== 0) {
-    return isDeniedIpAddress(host);
-  }
-  if (!host.includes('.')) {
-    return true;
-  }
-  return false;
-}
-
 /**
  * Central security guard for external CDP commands dispatched to HostBrowserManager.
  * - Rejects tampering with the Fetch security fence (`Fetch.disable` / `Fetch.enable`)
@@ -452,7 +432,7 @@ export function validateHostBrowserNavigationUrl(
   if (parsed.username !== '' || parsed.password !== '') {
     return { ok: false, error: 'URLs with embedded credentials (userinfo) are not permitted' };
   }
-  if (isLoopbackOrLocalHostname(parsed.hostname)) {
+  if (isNonPublicHostname(parsed.hostname)) {
     // Reject obfuscated integer/hex/octal/short IPv4 host forms (e.g. 2130706433, 0x7f000001, 127.1)
     // and RFC1918/private/local hosts before consulting the narrow loopback preview / container dev-port allowlist.
     const isExplicitLoopbackOrDevPort =

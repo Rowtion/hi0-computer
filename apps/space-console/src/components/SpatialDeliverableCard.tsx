@@ -17,7 +17,8 @@ import { useI18n } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { useCopyFeedback } from '../lib/clipboard';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
-import { appendViewerTokenToUrl, hubFetch } from '../lib/hub-auth';
+import { appendViewerTokenToUrl } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 import { lazyWithReload } from '../lib/lazy-with-reload';
 import { normalizeWorkspaceRel } from '../lib/outputs-model';
 import { openInFinder } from '../settings/space-types';
@@ -408,24 +409,20 @@ export function SpatialDeliverableCard({
     const rel = normalizeWorkspaceRel(deliverable.savedOutputPath);
     if (!rel) return;
     void (async () => {
-      try {
-        const res = await hubFetch('/api/space/preview-url', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ path: rel }),
-        });
-        const body = (await res.json().catch(() => null)) as { ok?: boolean; url?: string } | null;
-        if (
-          !cancelled &&
-          res.ok &&
-          body?.ok &&
-          typeof body.url === 'string' &&
-          isIsolatedPreviewOriginUrl(body.url)
-        ) {
-          setFetchedPreviewUrl(body.url);
-        }
-      } catch {
-        // Keep graceful fallback
+      const result = await hubMutate<{ ok?: boolean; url?: string }>('/api/space/preview-url', {
+        method: 'POST',
+        json: { path: rel },
+        validate: (d) =>
+          Boolean(
+            d &&
+              typeof d === 'object' &&
+              (d as { ok?: unknown }).ok &&
+              typeof (d as { url?: unknown }).url === 'string' &&
+              isIsolatedPreviewOriginUrl((d as { url: string }).url),
+          ),
+      });
+      if (!cancelled && result.ok) {
+        setFetchedPreviewUrl(result.data.url!);
       }
     })();
     return () => {
@@ -550,25 +547,23 @@ export function SpatialDeliverableCard({
             resolvedTitle,
           )
         : deliverable.rawText;
-    const res = await hubFetch('/api/outputs', {
+    const result = await hubMutate<{
+      ok?: boolean;
+      output?: { path?: string };
+    }>('/api/outputs', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+      json: {
         title: resolvedTitle,
         content,
         ...(isHtml ? { filename: `${slugifyDeliverableWidgetId(resolvedTitle)}.html` } : {}),
         ...(deliverable.sessionId ? { sessionId: deliverable.sessionId } : {}),
-      }),
+      },
+      fallbackError: t('managed.status.error'),
     });
-    const data = (await res.json().catch(() => ({}))) as {
-      ok?: boolean;
-      error?: string;
-      output?: { path?: string };
-    };
-    if (!res.ok || data.ok === false) {
-      throw new Error(data.error || t('managed.status.error'));
+    if (!result.ok) {
+      throw new Error(result.error);
     }
-    const savedPath = data.output?.path || '/workspace/out';
+    const savedPath = result.data.output?.path || '/workspace/out';
     markSpatialDeliverableSaved(deliverable.outputId, savedPath);
     return savedPath;
   }, [deliverable, resolvedTitle, t]);

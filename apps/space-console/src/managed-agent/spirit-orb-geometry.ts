@@ -365,38 +365,6 @@ export function snapPointToMagneticAnchor(
   return best;
 }
 
-export function snapPointToSafeEdgeRail(
-  clientX: number,
-  clientY: number,
-  viewport: ViewportSize,
-): SpiritOrbRailPosition {
-  const vw = Math.max(360, viewport.width);
-  const vh = Math.max(320, viewport.height);
-  const ratioX = clampNum(clientX / vw, 0, 1);
-  const ratioY = clampNum(clientY / vh, 0, 1);
-
-  const candidates: SpiritOrbRailPosition[] = [
-    { edge: 'bottom', ratio: ratioX },
-    { edge: 'left', ratio: ratioY },
-    { edge: 'right', ratio: ratioY },
-    { edge: 'top', ratio: ratioX },
-  ];
-
-  let best: SpiritOrbRailPosition = DEFAULT_ORB_RAIL;
-  let bestDist = Infinity;
-
-  for (const cand of candidates) {
-    const pt = resolveSafeRailPoint(cand, viewport);
-    const dist = Math.hypot(clientX - pt.x, clientY - pt.y);
-    if (dist < bestDist) {
-      bestDist = dist;
-      best = { edge: cand.edge, ratio: Number(pt.safeRatio.toFixed(4)) };
-    }
-  }
-
-  return best;
-}
-
 export function inferRunningInputMode(text: string): 'ask' | 'steer' {
   const clean = text.trim();
   if (!clean) return 'ask';

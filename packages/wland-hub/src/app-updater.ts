@@ -23,8 +23,8 @@ import { basename, dirname, join, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { computeFileSha256, downloadSingleStream } from './download-manager.js';
 import { spawnDetachedSafely } from './emitter-lifecycle.js';
+import { resolveWindowsSystem32Path } from './platform.js';
 import { proxyFetch } from './proxy-fetch.js';
-import { resolveWindowsSystem32Path } from './wsl-vm-driver.js';
 
 const execFileAsync = promisify(execFile);
 

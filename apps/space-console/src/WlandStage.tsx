@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { Upload } from 'lucide-react';
 import { useLiveAnnouncer } from './ui';
 import { sharedHumanInputCoordinator } from './managed-agent/human-input-coordinator';
+import { computeReconnectDelayMs } from './lib/reconnecting-ws';
 import {
   createWland,
   createWsLink,
@@ -27,6 +28,7 @@ import {
 } from './app-catalog';
 import {
   computeAgentStageWindowFits,
+  computeMultiEdgeResizeRect,
   computeSnapRect,
   computeWaylandDragFrame,
   createRafCoalescer,
@@ -84,6 +86,7 @@ import {
   shouldConnectWaylandDisplay,
 } from './lib/display-lifecycle';
 import { detectNonUsKeymap } from './lib/keyboard-layout';
+import { startPointerSession } from './lib/pointer-session';
 import type { VmLifecycleState } from './stores/hub-status-store';
 import { lazyWithReload } from './lib/lazy-with-reload';
 
@@ -104,12 +107,16 @@ import {
   hubFetch,
   requestMcpViewerTokenRefresh,
 } from './lib/hub-auth';
+import { useActionFeedback } from './lib/action-feedback';
+import { hubMutate } from './lib/hub-mutation';
 import {
   convertImageBlobToPng,
   copyImageToClipboard,
   copyTextToClipboard,
   extractPastedImageBlob,
   MAX_CLIPBOARD_IMAGE_BYTES,
+  type ConvertImageBlobToPngFailureReason,
+  type CopyImageToClipboardFailureReason,
 } from './lib/clipboard';
 import { useWslInstaller } from './lib/use-wsl-installer';
 import {
@@ -283,11 +290,10 @@ function scheduleShadowViewportSync(width: number, decoratedWorkH: number): void
     shadowViewportSyncTimer = undefined;
     if (document.visibilityState !== 'visible') return;
     lastReportedShadowViewport = sig;
-    void hubFetch('/api/stage/viewport', {
+    void hubMutate('/api/stage/viewport', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ width: shadowW, height: shadowH }),
-    }).catch(() => undefined);
+      json: { width: shadowW, height: shadowH },
+    });
   }, 180);
 }
 
@@ -604,81 +610,52 @@ function attachWindowDecorations(
         viewportWidth: hostWidth || window.innerWidth,
         minContentTop: MAXIMIZE_TOP_OFFSET + TITLEBAR_HEIGHT,
       };
-      const pointerId = ev.pointerId;
       let activeSnapZone: DragSnapZone = null;
       let lastLeft = startLeft;
       let lastTop = startTop;
       let hasMoved = false;
-      let finished = false;
-      bar!.setPointerCapture(pointerId);
 
-      const rafBatch = createRafCoalescer<{ clientX: number; clientY: number }>(({ clientX, clientY }) => {
-        const frame = computeWaylandDragFrame(dragSnapshot, clientX, clientY);
-        lastLeft = frame.left;
-        lastTop = frame.top;
-        hasMoved = true;
-        el.style.transform = `translate3d(${frame.translateX}px, ${frame.translateY}px, 0)`;
-        wl.engine.setWindowPosition(viewWin.conn, viewWin.surface, frame.left, frame.top);
-
-        if (frame.snapZone !== activeSnapZone) {
-          activeSnapZone = frame.snapZone;
-          onDragSnapChange(frame.snapZone);
-        }
-      });
-
-      const onMove = (mv: PointerEvent) => {
-        if (mv.pointerId !== pointerId) return;
-        rafBatch.schedule({ clientX: mv.clientX, clientY: mv.clientY });
-      };
-
-      const finish = (shouldFlushAndSnap: boolean) => {
-        if (finished) return;
-        finished = true;
-        bar!.removeEventListener('pointermove', onMove);
-        bar!.removeEventListener('pointerup', onUp);
-        bar!.removeEventListener('pointercancel', onCancel);
-        bar!.removeEventListener('lostpointercapture', onCancel);
-        if (shouldFlushAndSnap) {
-          rafBatch.flush();
-        } else {
-          rafBatch.cancel();
-        }
+      const resetDragVisuals = () => {
         if (hasMoved) {
           el.style.transform = '';
           el.style.left = `${lastLeft}px`;
           el.style.top = `${lastTop}px`;
         }
-        try {
-          bar!.releasePointerCapture(pointerId);
-        } catch {
-          // Ignore
-        }
-        const finalZone = activeSnapZone;
         activeSnapZone = null;
         onDragSnapChange(null);
-        if (shouldFlushAndSnap) {
+      };
+
+      startPointerSession({
+        target: bar!,
+        captureTarget: bar!,
+        pointerId: ev.pointerId,
+        startX,
+        startY,
+        listenLostPointerCapture: true,
+        onMove: ({ clientX, clientY }) => {
+          const frame = computeWaylandDragFrame(dragSnapshot, clientX, clientY);
+          lastLeft = frame.left;
+          lastTop = frame.top;
+          hasMoved = true;
+          el.style.transform = `translate3d(${frame.translateX}px, ${frame.translateY}px, 0)`;
+          wl.engine.setWindowPosition(viewWin.conn, viewWin.surface, frame.left, frame.top);
+
+          if (frame.snapZone !== activeSnapZone) {
+            activeSnapZone = frame.snapZone;
+            onDragSnapChange(frame.snapZone);
+          }
+        },
+        onUp: () => {
+          const finalZone = activeSnapZone;
+          resetDragVisuals();
           if (finalZone === 'left' || finalZone === 'right') {
             onSnapKey(viewWin.key, finalZone);
           } else if (finalZone === 'maximize') {
             applyMaximizeToggle(true);
           }
-        }
-      };
-
-      const onUp = (up: PointerEvent) => {
-        if (up.pointerId !== pointerId) return;
-        finish(true);
-      };
-
-      const onCancel = (cancelEv: PointerEvent) => {
-        if (cancelEv.pointerId !== pointerId) return;
-        finish(false);
-      };
-
-      bar!.addEventListener('pointermove', onMove);
-      bar!.addEventListener('pointerup', onUp);
-      bar!.addEventListener('pointercancel', onCancel);
-      bar!.addEventListener('lostpointercapture', onCancel);
+        },
+        onCancel: resetDragVisuals,
+      });
     });
 
     el.appendChild(bar);
@@ -694,49 +671,22 @@ function attachWindowDecorations(
         current?.raise();
         if (current?.maximized || current?.fullscreen) return;
 
-        const startX = ev.clientX;
-        const startY = ev.clientY;
-        const startW = el.offsetWidth;
-        const startH = el.offsetHeight;
-        const pointerId = ev.pointerId;
-        let lastW = startW;
-        let lastH = startH;
-        let queued = false;
-        handle.setPointerCapture(pointerId);
-
-        const onMove = (mv: PointerEvent) => {
-          if (mv.pointerId !== pointerId) return;
-          if (edge === 'e' || edge === 'se') {
-            lastW = Math.max(320, startW + (mv.clientX - startX));
-          }
-          if (edge === 's' || edge === 'se') {
-            lastH = Math.max(220, startH + (mv.clientY - startY));
-          }
-          if (!queued) {
-            queued = true;
-            requestAnimationFrame(() => {
-              queued = false;
-              wl.engine.requestResize(viewWin.conn, viewWin.surface, lastW, lastH);
+        const origin = { x: 0, y: 0, width: el.offsetWidth, height: el.offsetHeight };
+        startPointerSession({
+          target: handle,
+          captureTarget: handle,
+          pointerId: ev.pointerId,
+          startX: ev.clientX,
+          startY: ev.clientY,
+          listenLostPointerCapture: true,
+          onMove: ({ dx, dy }) => {
+            const next = computeMultiEdgeResizeRect(origin, edge, dx, dy, {
+              minWidth: 320,
+              minHeight: 220,
             });
-          }
-        };
-
-        const onUp = (up: PointerEvent) => {
-          if (up.pointerId !== pointerId) return;
-          handle.removeEventListener('pointermove', onMove);
-          handle.removeEventListener('pointerup', onUp);
-          handle.removeEventListener('pointercancel', onUp);
-          wl.engine.requestResize(viewWin.conn, viewWin.surface, lastW, lastH);
-          try {
-            handle.releasePointerCapture(pointerId);
-          } catch {
-            // Ignore
-          }
-        };
-
-        handle.addEventListener('pointermove', onMove);
-        handle.addEventListener('pointerup', onUp);
-        handle.addEventListener('pointercancel', onUp);
+            wl.engine.requestResize(viewWin.conn, viewWin.surface, next.width, next.height);
+          },
+        });
       });
       el.appendChild(handle);
     }
@@ -1160,6 +1110,11 @@ export const WlandStage = memo(function WlandStage({
   topStripVisible = false,
 }: WlandStageProps) {
   const { t, locale } = useI18n();
+  const { pushToast, dismissToast, notifyWarning } = useActionFeedback();
+  const tRef = useRef(t);
+  tRef.current = t;
+  const actionFeedbackRef = useRef({ pushToast, dismissToast, notifyWarning });
+  actionFeedbackRef.current = { pushToast, dismissToast, notifyWarning };
   const [fileDropActive, setFileDropActive] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<SpaceUploadProgress | null>(null);
   const desktopAudioRef = useRef<DesktopAudioPlayer | null>(null);
@@ -2196,19 +2151,16 @@ export const WlandStage = memo(function WlandStage({
     windowZMapRef.current.delete(HOST_BROWSER_WINDOW_KEY);
     requestAnimationFrame(() => publishCurrent());
 
-    void hubFetch('/api/browser/close-all', {
+    void hubMutate('/api/browser/close-all', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: '{}',
-    })
-      .catch(() => null)
-      .finally(() => {
-        window.setTimeout(() => {
-          clearBrowserClosingState();
-          browserClosingIdsRef.current.clear();
-          publishCurrent();
-        }, 220);
-      });
+      json: {},
+    }).finally(() => {
+      window.setTimeout(() => {
+        clearBrowserClosingState();
+        browserClosingIdsRef.current.clear();
+        publishCurrent();
+      }, 220);
+    });
   };
 
   const handleWaylandStageSync: WaylandStageSyncCallback = (info) => {
@@ -2253,12 +2205,16 @@ export const WlandStage = memo(function WlandStage({
         return;
       }
       lastReportedWindowsJsonRef.current = serialized;
-      void hubFetch('/api/windows/state', {
+      void hubMutate('/api/windows/state', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: serialized,
-      }).catch(() => {
-        lastReportedWindowsJsonRef.current = '';
+        init: {
+          headers: { 'Content-Type': 'application/json' },
+          body: serialized,
+        },
+      }).then((res) => {
+        if (!res.ok && res.status === 0) {
+          lastReportedWindowsJsonRef.current = '';
+        }
       });
     }, 120);
   };
@@ -3132,7 +3088,10 @@ export const WlandStage = memo(function WlandStage({
       // Show quiet 'reconnecting' for transient blips (hub restart / Mac wake);
       // only escalate to the action pill after several failed attempts, while STILL retrying in background.
       setLinkStatus(retryCountRef.current >= 5 ? 'error' : 'reconnecting');
-      const delayMs = Math.min(3000, 600 + (retryCountRef.current - 1) * 500);
+      const delayMs = computeReconnectDelayMs(retryCountRef.current - 1, {
+        baseDelayMs: 600,
+        maxDelayMs: 3_000,
+      });
       retryTimer = window.setTimeout(() => {
         retryTimer = undefined;
         if (!cancelled) setReconnectTick((n) => n + 1);
@@ -3278,6 +3237,57 @@ export const WlandStage = memo(function WlandStage({
         scheduleReconnect();
       });
 
+    const notifyPasteConversionFailure = (reason: ConvertImageBlobToPngFailureReason) => {
+      const translate = tRef.current;
+      switch (reason) {
+        case 'too_large':
+          actionFeedbackRef.current.notifyWarning(
+            translate('clipboard.paste.tooLargeTitle'),
+            translate('clipboard.paste.tooLargeBody'),
+          );
+          break;
+        case 'dimensions_exceeded':
+          actionFeedbackRef.current.notifyWarning(
+            translate('clipboard.paste.dimensionsExceededTitle'),
+            translate('clipboard.paste.dimensionsExceededBody'),
+          );
+          break;
+        case 'unsupported_format':
+          actionFeedbackRef.current.notifyWarning(
+            translate('clipboard.paste.unsupportedFormatTitle'),
+            translate('clipboard.paste.unsupportedFormatBody'),
+          );
+          break;
+        case 'decode_failed':
+          actionFeedbackRef.current.notifyWarning(
+            translate('clipboard.paste.decodeFailedTitle'),
+            translate('clipboard.paste.decodeFailedBody'),
+          );
+          break;
+      }
+    };
+
+    const notifyCopyImageFailure = (reason: CopyImageToClipboardFailureReason) => {
+      const translate = tRef.current;
+      if (reason === 'too_large') {
+        actionFeedbackRef.current.notifyWarning(
+          translate('clipboard.copy.tooLargeTitle'),
+          translate('clipboard.copy.tooLargeBody'),
+        );
+        return;
+      }
+      const bodyKey =
+        reason === 'api_unsupported'
+          ? 'clipboard.copy.apiUnsupportedBody'
+          : reason === 'permission_or_gesture_blocked'
+            ? 'clipboard.copy.permissionDeniedBody'
+            : 'clipboard.copy.writeFailedBody';
+      actionFeedbackRef.current.notifyWarning(
+        translate('clipboard.copy.failedTitle'),
+        translate(bodyKey),
+      );
+    };
+
     const onExplicitPaste = (ev: ClipboardEvent) => {
       if (cancelled || !instance || isAgentControlRef.current) return;
       const imageBlob = extractPastedImageBlob(ev.clipboardData);
@@ -3285,30 +3295,60 @@ export const WlandStage = memo(function WlandStage({
         ev.preventDefault();
         void (async () => {
           try {
-            const pngBlob = await convertImageBlobToPng(imageBlob);
-            if (
-              cancelled ||
-              !instance ||
-              isAgentControlRef.current ||
-              !pngBlob ||
-              pngBlob.size === 0 ||
-              pngBlob.size > MAX_CLIPBOARD_IMAGE_BYTES
-            ) {
+            const conversion = await convertImageBlobToPng(imageBlob);
+            if (cancelled || !instance || isAgentControlRef.current) {
               return;
             }
-            const res = await hubFetch('/api/clipboard', {
+            if (!conversion.ok) {
+              notifyPasteConversionFailure(conversion.reason);
+              return;
+            }
+            const pngBlob = conversion.blob;
+            if (pngBlob.size === 0) {
+              notifyPasteConversionFailure('decode_failed');
+              return;
+            }
+            if (pngBlob.size > MAX_CLIPBOARD_IMAGE_BYTES) {
+              notifyPasteConversionFailure('too_large');
+              return;
+            }
+            const res = await hubMutate<{ ok?: boolean; sha256?: unknown }>('/api/clipboard', {
               method: 'POST',
-              headers: { 'Content-Type': 'image/png' },
-              body: pngBlob,
+              init: {
+                headers: { 'Content-Type': 'image/png' },
+                body: pngBlob,
+              },
             });
-            if (!res.ok || cancelled) return;
-            const body = (await res.json()) as { ok?: boolean; sha256?: unknown };
-            if (!cancelled && typeof body?.sha256 === 'string' && body.sha256) {
-              lastSyncedGuestDigest = `image/png:${body.sha256}`;
-              lastSyncedGuestEtag = `"image/png:${body.sha256}"`;
+            if (cancelled) return;
+            if (!res.ok) {
+              if (res.status === 413) {
+                notifyPasteConversionFailure('too_large');
+              } else if (res.status === 0) {
+                if (instance && !isAgentControlRef.current) {
+                  actionFeedbackRef.current.notifyWarning(
+                    tRef.current('clipboard.paste.uploadFailedTitle'),
+                    tRef.current('clipboard.paste.networkFailedBody'),
+                  );
+                }
+              } else {
+                actionFeedbackRef.current.notifyWarning(
+                  tRef.current('clipboard.paste.uploadFailedTitle'),
+                  tRef.current('clipboard.paste.uploadFailedHttpBody', { status: res.status }),
+                );
+              }
+              return;
+            }
+            if (!cancelled && typeof res.data.sha256 === 'string' && res.data.sha256) {
+              lastSyncedGuestDigest = `image/png:${res.data.sha256}`;
+              lastSyncedGuestEtag = `"image/png:${res.data.sha256}"`;
             }
           } catch {
-            // Fail silently if image conversion or guest clipboard upload fails.
+            if (!cancelled && instance && !isAgentControlRef.current) {
+              actionFeedbackRef.current.notifyWarning(
+                tRef.current('clipboard.paste.uploadFailedTitle'),
+                tRef.current('clipboard.paste.networkFailedBody'),
+              );
+            }
           }
         })();
         return;
@@ -3327,12 +3367,26 @@ export const WlandStage = memo(function WlandStage({
     const GUEST_CLIPBOARD_SYNC_DELAY_MS = 100;
     const GUEST_CLIPBOARD_RETRY_DELAY_MS = 150;
     const CLIPBOARD_ACCEPT_HEADER = 'image/png, application/json';
+    const PENDING_GUEST_IMAGE_TOAST_ID = 'clipboard-guest-image-blocked';
+    const PENDING_GUEST_IMAGE_TOAST_DURATION_MS = 10_000;
     let clipboardSyncTimer: number | undefined;
     let clipboardSyncSeq = 0;
     let lastSyncedGuestClipboard = '';
     let lastSyncedGuestDigest = '';
     let lastSyncedGuestEtag = '';
     let isSyncingHostClipboard = false;
+    let pendingGuestImage: {
+      blob: Blob;
+      digest: string;
+      etag: string;
+    } | null = null;
+
+    const clearPendingGuestImage = (shouldDismissToast = false) => {
+      pendingGuestImage = null;
+      if (shouldDismissToast) {
+        actionFeedbackRef.current.dismissToast(PENDING_GUEST_IMAGE_TOAST_ID);
+      }
+    };
 
     // Seed baseline guest clipboard state on mount via HEAD without downloading any payload body
     // or modifying the host clipboard so an early terminal Ctrl+C (SIGINT) never overwrites host
@@ -3398,7 +3452,20 @@ export const WlandStage = memo(function WlandStage({
           }
           return;
         }
-        if (!res.ok) return;
+        if (!res.ok) {
+          if (res.status === 413) {
+            actionFeedbackRef.current.notifyWarning(
+              tRef.current('clipboard.copy.tooLargeTitle'),
+              tRef.current('clipboard.copy.tooLargeBody'),
+            );
+          } else {
+            actionFeedbackRef.current.notifyWarning(
+              tRef.current('clipboard.copy.failedTitle'),
+              tRef.current('clipboard.copy.httpFailedBody', { status: res.status }),
+            );
+          }
+          return;
+        }
         const contentType = (res.headers.get('content-type') || '').toLowerCase();
         const digestHeader = (res.headers.get('x-hi0-clipboard-sha256') || '').trim();
         const etagHeader = (res.headers.get('etag') || '').trim();
@@ -3425,11 +3492,17 @@ export const WlandStage = memo(function WlandStage({
             }
             return;
           }
-          if (blob.size > MAX_CLIPBOARD_IMAGE_BYTES) return;
+          if (blob.size > MAX_CLIPBOARD_IMAGE_BYTES) {
+            actionFeedbackRef.current.notifyWarning(
+              tRef.current('clipboard.copy.tooLargeTitle'),
+              tRef.current('clipboard.copy.tooLargeBody'),
+            );
+            return;
+          }
           isSyncingHostClipboard = true;
           try {
-            const ok = await copyImageToClipboard(blob);
-            if (ok) {
+            const copyResult = await copyImageToClipboard(blob);
+            if (copyResult.ok) {
               if (imageDigest) {
                 lastSyncedGuestDigest = imageDigest;
               }
@@ -3438,6 +3511,59 @@ export const WlandStage = memo(function WlandStage({
               } else if (imageDigest) {
                 lastSyncedGuestEtag = `"${imageDigest}"`;
               }
+            } else if (copyResult.reason === 'permission_or_gesture_blocked') {
+              if (cancelled || !instance || isAgentControlRef.current || seq !== clipboardSyncSeq) {
+                return;
+              }
+              const retained = {
+                blob,
+                digest: imageDigest,
+                etag: etagHeader,
+              };
+              pendingGuestImage = retained;
+              actionFeedbackRef.current.pushToast(
+                {
+                  id: PENDING_GUEST_IMAGE_TOAST_ID,
+                  tone: 'warning',
+                  title: tRef.current('clipboard.copy.failedTitle'),
+                  body: tRef.current('clipboard.copy.blockedBody'),
+                  actionLabel: tRef.current('clipboard.copy.actionCopyImage'),
+                  onAction: () => {
+                    const pending = pendingGuestImage;
+                    if (!pending || pending.blob !== retained.blob || cancelled) return;
+                    pendingGuestImage = null;
+                    isSyncingHostClipboard = true;
+                    void copyImageToClipboard(pending.blob)
+                      .then((retryResult) => {
+                        if (retryResult.ok) {
+                          if (pending.digest) {
+                            lastSyncedGuestDigest = pending.digest;
+                          }
+                          if (pending.etag) {
+                            lastSyncedGuestEtag = pending.etag;
+                          } else if (pending.digest) {
+                            lastSyncedGuestEtag = `"${pending.digest}"`;
+                          }
+                          return;
+                        }
+                        if (!cancelled && instance && !isAgentControlRef.current) {
+                          notifyCopyImageFailure(retryResult.reason);
+                        }
+                      })
+                      .finally(() => {
+                        isSyncingHostClipboard = false;
+                      });
+                  },
+                  onDismiss: () => {
+                    if (pendingGuestImage?.blob === retained.blob) {
+                      pendingGuestImage = null;
+                    }
+                  },
+                },
+                PENDING_GUEST_IMAGE_TOAST_DURATION_MS,
+              );
+            } else {
+              notifyCopyImageFailure(copyResult.reason);
             }
           } finally {
             isSyncingHostClipboard = false;
@@ -3486,6 +3612,7 @@ export const WlandStage = memo(function WlandStage({
 
     const scheduleGuestClipboardSync = () => {
       if (cancelled || !instance || isAgentControlRef.current || isSyncingHostClipboard) return;
+      clearPendingGuestImage(true);
       if (clipboardSyncTimer !== undefined) {
         window.clearTimeout(clipboardSyncTimer);
         clipboardSyncTimer = undefined;
@@ -3578,6 +3705,7 @@ export const WlandStage = memo(function WlandStage({
     return () => {
       cancelled = true;
       clipboardSyncSeq += 1;
+      clearPendingGuestImage(true);
       if (clipboardSyncTimer !== undefined) {
         window.clearTimeout(clipboardSyncTimer);
         clipboardSyncTimer = undefined;
@@ -3931,13 +4059,14 @@ export const WlandStage = memo(function WlandStage({
     setBrowserNavError(null);
     focusActiveBrowserSurface();
     requestAnimationFrame(() => publishCurrent());
-    void hubFetch('/api/browser/tabs/activate', {
+    void hubMutate('/api/browser/tabs/activate', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: tabId }),
-    })
-      .then(() => refreshBrowserTabsRef.current())
-      .catch(() => null);
+      json: { id: tabId },
+    }).then((res) => {
+      if (res.status !== 0) {
+        void refreshBrowserTabsRef.current();
+      }
+    });
   };
 
   const formatBrowserNavError = (code?: string, fallback?: string): string => {
@@ -3955,76 +4084,76 @@ export const WlandStage = memo(function WlandStage({
     }
   };
 
-  const handleBrowserNewTab = (url?: string): Promise<boolean> => {
+  const handleBrowserNewTab = async (url?: string): Promise<boolean> => {
     clearBrowserClosingState();
     browserClosingIdsRef.current.clear();
     setBrowserNavError(null);
-    return hubFetch('/api/browser/tabs/new', {
+    let errorCode: string | undefined;
+    let errorText: string | undefined;
+    const res = await hubMutate<{
+      ok?: boolean;
+      code?: string;
+      error?: string;
+      tab?: BrowserTabItem;
+      tabs?: BrowserTabItem[];
+      activeTabId?: string | null;
+    }>('/api/browser/tabs/new', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(url ? { url } : {}),
-    })
-      .then(async (r) => {
-        const parsed = (await r.json().catch(() => ({ ok: false }))) as {
-          ok?: boolean;
-          code?: string;
-          error?: string;
-          tab?: BrowserTabItem;
-          tabs?: BrowserTabItem[];
-          activeTabId?: string | null;
-        };
-        return { ok: r.ok && parsed.ok !== false, data: parsed };
-      })
-      .then(({ ok, data }) => {
-        if (!ok) {
-          if (data.code === 'HOST_BROWSER_UNAVAILABLE') {
-            showBrowserInstallGuideRef.current = true;
-            setShowBrowserInstallGuide(true);
-            setBrowserMinimized(false);
-            browserMinimizedRef.current = false;
-            focusActiveBrowserSurface();
-            requestAnimationFrame(() => publishCurrent());
-            return true;
-          }
-          setBrowserNavError(formatBrowserNavError(data.code, data.error));
-          return false;
-        }
-        hostBrowser.markHostBrowserMode();
-        if (browserMinimizedRef.current) {
-          setBrowserMinimized(false);
-          browserMinimizedRef.current = false;
-          try {
-            sessionStorage.removeItem('hi0.browser.minimized');
-          } catch {
-            // Ignore
-          }
-        }
-        if (data.tab?.id) browserClosingIdsRef.current.delete(data.tab.id);
-        const nextTabs = Array.isArray(data.tabs)
-          ? data.tabs.filter((item) => !browserClosingIdsRef.current.has(item.id))
-          : data.tab
-            ? [...apiBrowserTabsRef.current.filter((item) => item.id !== data.tab!.id), data.tab]
-            : apiBrowserTabsRef.current;
-        const nextActiveId = data.tab?.id ?? data.activeTabId ?? nextTabs[0]?.id ?? null;
-        if (nextActiveId) {
-          userPickedBrowserTabRef.current = true;
-          lastServerActiveTabIdRef.current = nextActiveId;
-        }
-        if (unifiedSpatialStageRef.current && !isAgentControlRef.current) {
-          focusedWaylandKeyRef.current = null;
-          setFocusedWaylandKey(null);
-          browserPreferredLayoutRef.current = 'single';
-          setBrowserPreferredLayout('single');
-        }
-        applyHostBrowserTabs(nextTabs, nextActiveId, true);
-        focusActiveBrowserSurface();
-        if (!Array.isArray(data.tabs)) void refreshBrowserTabsRef.current();
-        return true;
-      })
-      .catch(() => {
+      json: url ? { url } : {},
+      onErrorPayload: (record) => {
+        if (typeof record?.code === 'string') errorCode = record.code;
+        if (typeof record?.error === 'string') errorText = record.error;
+      },
+    });
+    if (!res.ok) {
+      if (res.status === 0) {
         setBrowserNavError(t('browser.error.navigateFailed'));
         return false;
-      });
+      }
+      if (errorCode === 'HOST_BROWSER_UNAVAILABLE') {
+        showBrowserInstallGuideRef.current = true;
+        setShowBrowserInstallGuide(true);
+        setBrowserMinimized(false);
+        browserMinimizedRef.current = false;
+        focusActiveBrowserSurface();
+        requestAnimationFrame(() => publishCurrent());
+        return true;
+      }
+      setBrowserNavError(formatBrowserNavError(errorCode, errorText));
+      return false;
+    }
+    const data = res.data;
+    hostBrowser.markHostBrowserMode();
+    if (browserMinimizedRef.current) {
+      setBrowserMinimized(false);
+      browserMinimizedRef.current = false;
+      try {
+        sessionStorage.removeItem('hi0.browser.minimized');
+      } catch {
+        // Ignore
+      }
+    }
+    if (data.tab?.id) browserClosingIdsRef.current.delete(data.tab.id);
+    const nextTabs = Array.isArray(data.tabs)
+      ? data.tabs.filter((item) => !browserClosingIdsRef.current.has(item.id))
+      : data.tab
+        ? [...apiBrowserTabsRef.current.filter((item) => item.id !== data.tab!.id), data.tab]
+        : apiBrowserTabsRef.current;
+    const nextActiveId = data.tab?.id ?? data.activeTabId ?? nextTabs[0]?.id ?? null;
+    if (nextActiveId) {
+      userPickedBrowserTabRef.current = true;
+      lastServerActiveTabIdRef.current = nextActiveId;
+    }
+    if (unifiedSpatialStageRef.current && !isAgentControlRef.current) {
+      focusedWaylandKeyRef.current = null;
+      setFocusedWaylandKey(null);
+      browserPreferredLayoutRef.current = 'single';
+      setBrowserPreferredLayout('single');
+    }
+    applyHostBrowserTabs(nextTabs, nextActiveId, true);
+    focusActiveBrowserSurface();
+    if (!Array.isArray(data.tabs)) void refreshBrowserTabsRef.current();
+    return true;
   };
 
   const openHostBrowserRef = useRef<(url?: string) => Promise<boolean>>(async () => false);
@@ -4110,50 +4239,51 @@ export const WlandStage = memo(function WlandStage({
     }
     requestAnimationFrame(() => publishCurrent());
 
-    void hubFetch('/api/browser/tabs/close', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: tabId }),
-    })
-      .then((r) => r.json())
-      .then((data: { ok?: boolean; activeTabId?: string | null; tabs?: BrowserTabItem[] }) => {
-        if (data.ok !== false && !browserClosingAllRef.current) {
-          if (Array.isArray(data.tabs)) {
-            if (!data.tabs.some((item) => item.id === tabId)) browserClosingIdsRef.current.delete(tabId);
-            const nextTabs = data.tabs.filter((item) => !browserClosingIdsRef.current.has(item.id));
-            setApiBrowserTabs(nextTabs);
-            apiBrowserTabsRef.current = nextTabs;
+    void hubMutate<{ ok?: boolean; activeTabId?: string | null; tabs?: BrowserTabItem[] }>(
+      '/api/browser/tabs/close',
+      {
+        method: 'POST',
+        json: { id: tabId },
+      },
+    ).then((res) => {
+      if (res.ok && !browserClosingAllRef.current) {
+        if (Array.isArray(res.data.tabs)) {
+          if (!res.data.tabs.some((item) => item.id === tabId)) {
+            browserClosingIdsRef.current.delete(tabId);
           }
-          requestAnimationFrame(() => publishCurrent());
+          const nextTabs = res.data.tabs.filter((item) => !browserClosingIdsRef.current.has(item.id));
+          setApiBrowserTabs(nextTabs);
+          apiBrowserTabsRef.current = nextTabs;
         }
-      })
-      .catch(() => null);
+        requestAnimationFrame(() => publishCurrent());
+      }
+    });
   };
 
   const handleBrowserNavigate = (tabId: string, url: string) => {
     setBrowserNavError(null);
-    void hubFetch('/api/browser/tabs/navigate', {
+    let errorCode: string | undefined;
+    let errorText: string | undefined;
+    void hubMutate<{ ok?: boolean; code?: string; error?: string }>('/api/browser/tabs/navigate', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: tabId, url }),
-    })
-      .then(async (res) => {
-        const data = (await res.json().catch(() => ({}))) as {
-          ok?: boolean;
-          code?: string;
-          error?: string;
-        };
-        if (!res.ok || data.ok === false) {
-          setBrowserNavError(formatBrowserNavError(data.code, data.error));
-          return;
+      json: { id: tabId, url },
+      onErrorPayload: (record) => {
+        if (typeof record?.code === 'string') errorCode = record.code;
+        if (typeof record?.error === 'string') errorText = record.error;
+      },
+    }).then((res) => {
+      if (!res.ok) {
+        if (res.status === 0) {
+          setBrowserNavError(t('browser.error.navigateFailed'));
+        } else {
+          setBrowserNavError(formatBrowserNavError(errorCode, errorText));
         }
-        setBrowserNavError(null);
-        window.setTimeout(() => void refreshBrowserTabsRef.current(), 350);
-        window.setTimeout(() => void refreshBrowserTabsRef.current(), 1200);
-      })
-      .catch(() => {
-        setBrowserNavError(t('browser.error.navigateFailed'));
-      });
+        return;
+      }
+      setBrowserNavError(null);
+      window.setTimeout(() => void refreshBrowserTabsRef.current(), 350);
+      window.setTimeout(() => void refreshBrowserTabsRef.current(), 1200);
+    });
   };
 
   const handleBrowserReopenClosedTab = () => {
@@ -4163,15 +4293,14 @@ export const WlandStage = memo(function WlandStage({
   };
 
   const handleBrowserHistory = (tabId: string, action: BrowserHistoryAction) => {
-    void hubFetch('/api/browser/tabs/history', {
+    void hubMutate('/api/browser/tabs/history', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: tabId, action }),
-    })
-      .then(() => {
+      json: { id: tabId, action },
+    }).then((res) => {
+      if (res.status !== 0) {
         window.setTimeout(() => void refreshBrowserTabsRef.current(), 350);
-      })
-      .catch(() => null);
+      }
+    });
   };
 
   const handleBrowserContextMenuRequest = (req: HostBrowserContextRequest) => {
@@ -4181,35 +4310,28 @@ export const WlandStage = memo(function WlandStage({
       clientY: req.clientY,
     });
     const tabId = browserActiveTabIdRef.current ?? apiBrowserTabsRef.current[0]?.id ?? '';
-    void hubFetch('/api/browser/tabs/context', {
+    void hubMutate<{
+      ok?: boolean;
+      linkUrl?: string;
+      selectionText?: string;
+      isEditable?: boolean;
+    }>('/api/browser/tabs/context', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: tabId, x: req.viewportX, y: req.viewportY }),
-    })
-      .then((r) => (r.ok ? r.json() : null))
-      .then(
-        (
-          data: {
-            ok?: boolean;
-            linkUrl?: string;
-            selectionText?: string;
-            isEditable?: boolean;
-          } | null,
-        ) => {
-          if (!data?.ok || browserContextReqSeqRef.current !== seq) return;
-          setBrowserContextMenu((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  ...(data.linkUrl ? { linkUrl: data.linkUrl } : {}),
-                  ...(data.selectionText ? { selectionText: data.selectionText } : {}),
-                  isEditable: Boolean(data.isEditable),
-                }
-              : prev,
-          );
-        },
-      )
-      .catch(() => null);
+      json: { id: tabId, x: req.viewportX, y: req.viewportY },
+    }).then((res) => {
+      if (!res.ok || !res.data.ok || browserContextReqSeqRef.current !== seq) return;
+      const data = res.data;
+      setBrowserContextMenu((prev) =>
+        prev
+          ? {
+              ...prev,
+              ...(data.linkUrl ? { linkUrl: data.linkUrl } : {}),
+              ...(data.selectionText ? { selectionText: data.selectionText } : {}),
+              isEditable: Boolean(data.isEditable),
+            }
+          : prev,
+      );
+    });
   };
 
   const activeAgentLabel = agentIdentity?.label?.trim() || '';
@@ -4701,24 +4823,23 @@ export const WlandStage = memo(function WlandStage({
                     className="hi0-pill-retry hi0-pill-retry--primary"
                     disabled={busy}
                     onClick={() => {
-                      void hubFetch('/api/system/bootstrap/install-apple-container', { method: 'POST' })
-                        .then((r) =>
-                          r.json() as Promise<{
-                            ok?: boolean;
-                            installer?: {
-                              phase: 'idle' | 'downloading' | 'verifying' | 'opened' | 'error';
-                              percent: number;
-                            };
-                          }>,
-                        )
-                        .then((data) => {
-                          if (data.ok && data.installer) setStageAppleInst(data.installer);
-                        })
-                        .catch(() => {
+                      void hubMutate<{
+                        ok?: boolean;
+                        installer?: {
+                          phase: 'idle' | 'downloading' | 'verifying' | 'opened' | 'error';
+                          percent: number;
+                        };
+                      }>('/api/system/bootstrap/install-apple-container', {
+                        method: 'POST',
+                      }).then((res) => {
+                        if (res.ok && res.data.ok && res.data.installer) {
+                          setStageAppleInst(res.data.installer);
+                        } else if (!res.ok && res.status === 0) {
                           if (bootstrapIssue.containerDownloadUrl && onOpenExternalUrl) {
                             onOpenExternalUrl(bootstrapIssue.containerDownloadUrl);
                           }
-                        });
+                        }
+                      });
                     }}
                   >
                     {label}

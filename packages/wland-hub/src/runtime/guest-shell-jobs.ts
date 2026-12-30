@@ -4,6 +4,7 @@ import * as fsPromises from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { ErrorCode, ToolResponse } from '@hi0/protocol';
+import { runWithConcurrency } from '../concurrency.js';
 import { appendRing, trimIncompleteUtf8Tail } from '../platform.js';
 import type { ShellExecResult } from '../vm-driver.js';
 import {
@@ -34,25 +35,6 @@ const SPILL_THRESHOLD = 65_536;
 const PRUNE_FS_CONCURRENCY = 16;
 const SPILL_PRUNE_THROTTLE_MS = 1_000;
 const SPILL_PRUNE_BURST_THRESHOLD = 16;
-
-async function runWithConcurrency<T>(
-  items: readonly T[],
-  concurrency: number,
-  worker: (item: T) => Promise<void>,
-): Promise<void> {
-  if (items.length === 0) return;
-  const workerCount = Math.min(Math.max(1, concurrency), items.length);
-  let nextIndex = 0;
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (nextIndex < items.length) {
-        const idx = nextIndex;
-        nextIndex += 1;
-        await worker(items[idx]!);
-      }
-    }),
-  );
-}
 
 interface ShellSpillPruneCoordinator {
   inFlight: Promise<void> | null;

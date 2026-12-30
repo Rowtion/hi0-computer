@@ -288,3 +288,345 @@ export function buildRememberPreferenceParametersSchema(
     options,
   );
 }
+
+/**
+ * Shared JSON Schema builder for `open_url_or_app` across Live Voice, text worker,
+ * and Helium sidecar projections.
+ */
+export function buildOpenUrlOrAppParametersSchema(
+  options?: ToolParametersSchemaOptions,
+): Record<string, unknown> {
+  return withOptionalAdditionalProperties(
+    {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'Website URL to open.' },
+        urls: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '2–4 URLs to open in parallel tabs.',
+        },
+        query: { type: 'string', description: 'Web search query.' },
+        queries: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '2–3 web search queries to run in parallel tabs.',
+        },
+        replaceActive: {
+          type: 'boolean',
+          description: 'Navigate the active tab in-place instead of opening a new tab.',
+        },
+        app: {
+          type: 'string',
+          description: 'Desktop app ID to launch (e.g. "terminal", "chromium", "files").',
+        },
+      },
+    },
+    options,
+  );
+}
+
+/**
+ * Shared JSON Schema builder for `browser_action` across Live Voice and the text worker.
+ */
+export function buildBrowserActionParametersSchema(
+  options?: ToolParametersSchemaOptions,
+): Record<string, unknown> {
+  return withOptionalAdditionalProperties(
+    {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['read_page', 'scroll', 'click_text', 'back', 'forward', 'reload', 'close'],
+          description:
+            'Browser action (`click_text` for any labeled button/link/modal option; `read_page` to inspect visible buttons/dialogs).',
+        },
+        text: {
+          type: 'string',
+          description:
+            'Exact visible button, link, or dialog button label seen on screen or in `activeDialog.buttons` / `visibleButtons` (required when action is "click_text").',
+        },
+        direction: {
+          type: 'string',
+          enum: ['down', 'up'],
+          description: 'Scroll direction when action is "scroll".',
+        },
+        amount: {
+          type: 'number',
+          description: 'Scroll distance in pixels (default 560).',
+        },
+        confirm: {
+          type: 'boolean',
+          description:
+            'Set true only after user explicitly confirms an irreversible delete, payment, or send action.',
+        },
+      },
+      required: ['action'],
+    },
+    options,
+  );
+}
+
+/**
+ * Shared JSON Schema builder for `desktop_input` across Live Voice, text worker,
+ * and Helium sidecar projections. Reconciles `repeat` to `1–80`.
+ */
+export function buildDesktopInputParametersSchema(
+  options?: ToolParametersSchemaOptions,
+): Record<string, unknown> {
+  return withOptionalAdditionalProperties(
+    {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['key', 'click', 'type', 'stop'],
+          description: 'Desktop input action (`stop` halts any active repeating key burst).',
+        },
+        key: {
+          type: 'string',
+          description: 'Single key or shortcut chord (e.g. "ArrowDown", "Enter", "Ctrl+L").',
+        },
+        keys: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Ordered sequence of keys to press in one fast call (e.g. ["ArrowLeft", "ArrowDown"]).',
+        },
+        intervalMs: {
+          type: 'number',
+          description:
+            'Milliseconds between sequential keys (15–800; default 50; lower values run faster, e.g. 240 calm -> 90 fast -> 20 max speed).',
+        },
+        repeat: {
+          type: 'number',
+          description:
+            'Optional loop count (1–80) to repeat `keys` autonomously in the background; any newer `desktop_input` or `action: "stop"` immediately replaces/halts it.',
+        },
+        x: {
+          type: 'number',
+          description:
+            'Desktop X coordinate (only for unlabeled canvas/desktop clicks; use `ui_act` or `browser_action` `click_text` for UI buttons).',
+        },
+        y: {
+          type: 'number',
+          description:
+            'Desktop Y coordinate (only for unlabeled canvas/desktop clicks; use `ui_act` or `browser_action` `click_text` for UI buttons).',
+        },
+        text: { type: 'string', description: 'Text to type.' },
+        confirm: {
+          type: 'boolean',
+          description:
+            'Set true only after user explicitly confirms an irreversible delete, payment, or send action.',
+        },
+      },
+      required: ['action'],
+    },
+    options,
+  );
+}
+
+/**
+ * Shared JSON Schema builder for `ui_act` across Live Voice and Helium sidecar projections.
+ */
+export function buildUiActParametersSchema(
+  options?: ToolParametersSchemaOptions,
+): Record<string, unknown> {
+  return withOptionalAdditionalProperties(
+    {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['click', 'dblclick', 'fill', 'type', 'press', 'hover', 'scroll'],
+          description: 'GUI action to execute.',
+        },
+        ref: {
+          type: 'string',
+          description: 'Element ref returned by `ui_observe` (e.g. "@e0:s1:n4"). Preferred whenever available.',
+        },
+        query: {
+          type: 'string',
+          description: 'Visible label or accessible name when ref is omitted.',
+        },
+        x: { type: 'number', description: 'Logical X coordinate (when clicking/hovering visually).' },
+        y: { type: 'number', description: 'Logical Y coordinate (when clicking/hovering visually).' },
+        text: { type: 'string', description: 'Text to fill or type.' },
+        key: { type: 'string', description: 'Key/shortcut for `press` (e.g. "Escape", "Enter", "ArrowLeft").' },
+        direction: { type: 'string', enum: ['up', 'down'], description: 'Scroll direction.' },
+        amount: { type: 'number', description: 'Scroll distance in pixels.' },
+        submit: { type: 'boolean', description: 'Press Enter after filling/typing.' },
+        app: { type: 'string', description: 'Optional target desktop app ID.' },
+        confirm: { type: 'boolean', description: 'True only after explicit user confirmation for irreversible actions.' },
+      },
+      required: ['action'],
+    },
+    options,
+  );
+}
+
+/**
+ * Shared JSON Schema builder for `ui_pointer` across Live Voice and Helium sidecar projections.
+ */
+export function buildUiPointerParametersSchema(
+  options?: ToolParametersSchemaOptions,
+): Record<string, unknown> {
+  return withOptionalAdditionalProperties(
+    {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['click', 'dblclick', 'right_click', 'move', 'drag', 'wheel'],
+        },
+        x: { type: 'number', description: 'Logical X coordinate.' },
+        y: { type: 'number', description: 'Logical Y coordinate.' },
+        endX: { type: 'number', description: 'End X for drag.' },
+        endY: { type: 'number', description: 'End Y for drag.' },
+        deltaY: { type: 'number', description: 'Wheel delta Y (positive scrolls down).' },
+        app: { type: 'string', description: 'Optional target desktop app ID.' },
+        confirm: { type: 'boolean' },
+      },
+      required: ['action', 'x', 'y'],
+    },
+    options,
+  );
+}
+
+/**
+ * Shared JSON Schema builder for `close_window` across Live Voice and Helium sidecar projections.
+ */
+export function buildCloseWindowParametersSchema(
+  options?: ToolParametersSchemaOptions,
+): Record<string, unknown> {
+  return withOptionalAdditionalProperties(
+    {
+      type: 'object',
+      properties: {
+        scope: {
+          type: 'string',
+          enum: ['active', 'all'],
+          description: 'Which window or tab to close (default "active").',
+        },
+      },
+    },
+    options,
+  );
+}
+
+/**
+ * Shared JSON Schema builder for `dispatch_or_steer_worker` across Live Voice
+ * and Helium sidecar projections.
+ */
+export function buildDispatchOrSteerWorkerParametersSchema(
+  options?: ToolParametersSchemaOptions,
+): Record<string, unknown> {
+  return withOptionalAdditionalProperties(
+    {
+      type: 'object',
+      properties: {
+        instruction: {
+          type: 'string',
+          description: 'Task instruction written VERBATIM in the user’s exact spoken language.',
+        },
+        mode: {
+          type: 'string',
+          enum: ['auto', 'prompt', 'steer'],
+          description:
+            'Use "prompt" to spawn a new parallel Task Desktop, "steer" to redirect the active worker, or "auto" (default).',
+        },
+      },
+      required: ['instruction'],
+    },
+    options,
+  );
+}
+
+interface GeminiSchemaProjectionOptions {
+  allowedProperties?: readonly string[];
+  enumOverrides?: Readonly<Record<string, readonly string[]>>;
+  descriptionOverrides?: Readonly<Record<string, string>>;
+}
+
+function projectSchemaNodeToGeminiUppercase(node: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(node)) {
+    if (key === 'additionalProperties') continue;
+    if (key === 'type' && typeof value === 'string') {
+      out.type = value.toUpperCase();
+    } else if (key === 'items' && value && typeof value === 'object' && !Array.isArray(value)) {
+      out.items = projectSchemaNodeToGeminiUppercase(value as Record<string, unknown>);
+    } else if (
+      key === 'properties' &&
+      value &&
+      typeof value === 'object' &&
+      !Array.isArray(value)
+    ) {
+      const projectedProps: Record<string, unknown> = {};
+      for (const [propKey, propVal] of Object.entries(value as Record<string, unknown>)) {
+        if (propVal && typeof propVal === 'object' && !Array.isArray(propVal)) {
+          projectedProps[propKey] = projectSchemaNodeToGeminiUppercase(
+            propVal as Record<string, unknown>,
+          );
+        }
+      }
+      out.properties = projectedProps;
+    } else if (Array.isArray(value)) {
+      out[key] = [...value];
+    } else {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+/**
+ * Projects a lowercase JSON Schema object into Gemini REST `functionDeclarations`
+ * uppercase schema casing (`OBJECT`, `STRING`, `NUMBER`, `BOOLEAN`, `ARRAY`),
+ * optionally restricting top-level properties or overriding enums/descriptions.
+ */
+export function toGeminiToolParametersSchema(
+  schema: Record<string, unknown>,
+  options?: GeminiSchemaProjectionOptions,
+): Record<string, unknown> {
+  const projected = projectSchemaNodeToGeminiUppercase(schema);
+  const rawProps =
+    projected.properties &&
+    typeof projected.properties === 'object' &&
+    !Array.isArray(projected.properties)
+      ? (projected.properties as Record<string, Record<string, unknown>>)
+      : {};
+
+  const selectedKeys = options?.allowedProperties
+    ? options.allowedProperties.filter((key) => Object.prototype.hasOwnProperty.call(rawProps, key))
+    : Object.keys(rawProps);
+
+  const filteredProps: Record<string, Record<string, unknown>> = {};
+  for (const key of selectedKeys) {
+    const prop = { ...rawProps[key] };
+    const enumOverride = options?.enumOverrides?.[key];
+    if (enumOverride) {
+      prop.enum = [...enumOverride];
+    }
+    const descOverride = options?.descriptionOverrides?.[key];
+    if (descOverride !== undefined) {
+      prop.description = descOverride;
+    }
+    filteredProps[key] = prop;
+  }
+  projected.properties = filteredProps;
+
+  if (Array.isArray(projected.required)) {
+    const keptRequired = projected.required.filter(
+      (req): req is string => typeof req === 'string' && Object.prototype.hasOwnProperty.call(filteredProps, req),
+    );
+    if (keptRequired.length > 0) {
+      projected.required = keptRequired;
+    } else {
+      delete projected.required;
+    }
+  }
+
+  return projected;
+}

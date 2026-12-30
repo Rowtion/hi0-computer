@@ -1,7 +1,8 @@
-import { Activity, Check, FlaskConical, MessageSquareText } from 'lucide-react';
-import { RadioGroup, Switch, useLiveAnnouncer } from '../ui';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Activity, AlertCircle, Check, FlaskConical, Info, MessageSquareText } from 'lucide-react';
+import { Button, RadioGroup, Switch, useLiveAnnouncer } from '../ui';
 import { useI18n, type MessageKey } from '../i18n';
-import { hubFetch } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 import {
   CLIENT_LIVE_VOICE_IDS,
   patchLiveSubtitleStyle,
@@ -11,7 +12,10 @@ import {
   type Hi0ClientVoiceId,
 } from '../managed-agent/live-subtitle-style';
 import {
+  requestLiveVoiceReconnect,
+  resolvePreferredLiveVoiceModel,
   useExperimentalDuplexEnabled,
+  useLiveVoiceSessionState,
   writePersistedExperimentalDuplexEnabled,
 } from '../managed-agent/live-voice-preferences';
 import {
@@ -29,12 +33,14 @@ import {
   type SpiritOrbAnchor,
 } from '../managed-agent/spirit-orb-geometry';
 
-function persistLiveVoicePreferences(liveVoice: Record<string, unknown>): void {
-  void hubFetch('/api/system/preferences', {
+async function persistLiveVoicePreferences(
+  liveVoice: Record<string, unknown>,
+): Promise<boolean> {
+  const result = await hubMutate('/api/system/preferences', {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ liveVoice }),
-  }).catch(() => null);
+    json: { liveVoice },
+  });
+  return result.ok;
 }
 
 const VOICE_LABEL_KEYS: Record<Hi0ClientVoiceId, MessageKey> = {
@@ -58,14 +64,109 @@ export function VoiceAndOrbSettingsSection(_props: VoiceAndOrbSettingsSectionPro
   const preferredVoice = usePreferredLiveVoice();
   const subtitleStyle = useLiveSubtitleStyle();
   const experimentalDuplex = useExperimentalDuplexEnabled();
+  const preferredModel = resolvePreferredLiveVoiceModel(experimentalDuplex);
+  const liveSession = useLiveVoiceSessionState();
   const devTelemetry = useDevTelemetryEnabled();
   const orbRail = usePersistedOrbRail();
   const currentOrbAnchor = resolveSafeRailPoint(orbRail, getViewportSize(), {
     topIslandVisible: false,
   }).anchor;
 
+  const [saveErrorScope, setSaveErrorScope] = useState<'general' | 'model' | null>(null);
+  const [retryingSave, setRetryingSave] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
+  const pendingSavePatchRef = useRef<Record<string, unknown> | null>(null);
+  const saveSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const savePreferences = useCallback(
+    async (patch: Record<string, unknown>, scope: 'general' | 'model') => {
+      const mergedPatch = { ...(pendingSavePatchRef.current ?? {}), ...patch };
+      pendingSavePatchRef.current = mergedPatch;
+      const seq = ++saveSeqRef.current;
+      const ok = await persistLiveVoicePreferences(mergedPatch);
+      if (!mountedRef.current || saveSeqRef.current !== seq) return;
+      if (ok) {
+        pendingSavePatchRef.current = null;
+        setSaveErrorScope(null);
+      } else {
+        setSaveErrorScope(scope);
+      }
+    },
+    [],
+  );
+
+  const handleRetrySave = useCallback(async () => {
+    const patch = pendingSavePatchRef.current;
+    if (!patch || retryingSave) return;
+    setRetryingSave(true);
+    const seq = ++saveSeqRef.current;
+    const ok = await persistLiveVoicePreferences(patch);
+    if (!mountedRef.current || saveSeqRef.current !== seq) return;
+    setRetryingSave(false);
+    if (ok) {
+      pendingSavePatchRef.current = null;
+      setSaveErrorScope(null);
+    }
+  }, [retryingSave]);
+
+  const hasEngineMismatch =
+    liveSession.active &&
+    Boolean(liveSession.activeModel) &&
+    liveSession.activeModel !== preferredModel;
+
+  const handleReconnect = useCallback(async () => {
+    if (reconnecting) return;
+    setReconnecting(true);
+    try {
+      await requestLiveVoiceReconnect(preferredModel);
+    } finally {
+      if (mountedRef.current) {
+        setReconnecting(false);
+      }
+    }
+  }, [preferredModel, reconnecting]);
+
+  const renderSaveErrorNotice = () => (
+    <div
+      className="hi0-macset__voice-notice hi0-macset__voice-notice--error"
+      data-notice="voice-prefs-save-error"
+      role="alert"
+    >
+      <div className="hi0-macset__voice-notice-copy">
+        <AlertCircle
+          size={16}
+          className="hi0-macset__voice-notice-icon"
+          aria-hidden="true"
+        />
+        <p className="hi0-macset__voice-notice-text">{t('settings.voice.saveError')}</p>
+      </div>
+      <Button
+        type="button"
+        size="sm"
+        variant="secondary"
+        className="hi0-macset__voice-notice-cta"
+        loading={retryingSave}
+        disabled={retryingSave}
+        data-action="retry-save-voice-prefs"
+        onClick={() => void handleRetrySave()}
+      >
+        {t('settings.voice.retrySave')}
+      </Button>
+    </div>
+  );
+
   return (
     <div className="hi0-macset__stack" data-section="voice-orb">
+      {saveErrorScope === 'general' ? renderSaveErrorNotice() : null}
+
       {/* 1. Voice Persona */}
       <section className="hi0-macset__section">
         <h3 className="hi0-macset__section-label">{t('settings.voice.sectionVoice')}</h3>
@@ -76,7 +177,7 @@ export function VoiceAndOrbSettingsSection(_props: VoiceAndOrbSettingsSectionPro
             value={preferredVoice}
             onValueChange={(next) => {
               const applied = setPreferredLiveVoice(next);
-              persistLiveVoicePreferences({ voice: applied });
+              void savePreferences({ voice: applied }, 'general');
             }}
           >
             {CLIENT_LIVE_VOICE_IDS.map((voiceId) => {
@@ -187,7 +288,7 @@ export function VoiceAndOrbSettingsSection(_props: VoiceAndOrbSettingsSectionPro
                 checked={subtitleStyle.visible}
                 onCheckedChange={(visible) => {
                   const applied = patchLiveSubtitleStyle({ visible });
-                  persistLiveVoicePreferences({ subtitles: applied });
+                  void savePreferences({ subtitles: applied }, 'general');
                 }}
               />
             </div>
@@ -222,13 +323,51 @@ export function VoiceAndOrbSettingsSection(_props: VoiceAndOrbSettingsSectionPro
                   checked={experimentalDuplex}
                   onCheckedChange={(enabled) => {
                     const applied = writePersistedExperimentalDuplexEnabled(enabled);
-                    persistLiveVoicePreferences({
-                      model: applied ? 'gemini-live-duplex-1' : 'gemini-live-1',
-                    });
+                    void savePreferences(
+                      {
+                        model: applied ? 'gemini-live-duplex-1' : 'gemini-live-1',
+                      },
+                      'model',
+                    );
                   }}
                 />
               </div>
             </div>
+            {hasEngineMismatch ? (
+              <div
+                className="hi0-macset__voice-notice hi0-macset__voice-notice--reconnect"
+                data-notice="voice-engine-reconnect"
+                role="status"
+              >
+                <div className="hi0-macset__voice-notice-copy">
+                  <Info
+                    size={16}
+                    className="hi0-macset__voice-notice-icon"
+                    aria-hidden="true"
+                  />
+                  <p className="hi0-macset__voice-notice-text">
+                    {t('settings.voice.engineReconnectNotice', {
+                      model: liveSession.activeModel ?? '',
+                    })}
+                  </p>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="primary"
+                  className="hi0-macset__voice-notice-cta"
+                  loading={reconnecting}
+                  disabled={reconnecting || !liveSession.canReconnect}
+                  data-action="reconnect-live-voice"
+                  onClick={() => void handleReconnect()}
+                >
+                  {reconnecting
+                    ? t('settings.voice.reconnecting')
+                    : t('settings.voice.reconnectToApply')}
+                </Button>
+              </div>
+            ) : null}
+            {saveErrorScope === 'model' ? renderSaveErrorNotice() : null}
             <div className="hi0-macset__row" data-setting-row="developer-telemetry">
               <div className="hi0-macset__row-left">
                 <span className="hi0-macset__row-icon" aria-hidden="true">

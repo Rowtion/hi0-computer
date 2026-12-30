@@ -1,4 +1,5 @@
 import { appendViewerTokenToUrl } from './hub-auth';
+import { ReconnectingWebSocket } from './reconnecting-ws';
 
 const HI0_AUDIO_MAGIC = 0x48493041; // 'HI0A'
 const HI0_AUDIO_HEADER_BYTES = 16;
@@ -140,9 +141,7 @@ export class DesktopAudioPlayer {
   private readonly maxDecoderRecoveryAttempts: number;
   private readonly decoderRecoveryDelaysMs: readonly number[];
 
-  private ws: WebSocket | null = null;
-  private reconnectTimer: number | undefined;
-  private reconnectAttempt = 0;
+  private wsClient: ReconnectingWebSocket | null = null;
   private active = false;
   private disposed = false;
 
@@ -198,14 +197,9 @@ export class DesktopAudioPlayer {
 
   stop(): void {
     this.active = false;
-    this.clearReconnectTimer();
-    if (this.ws) {
-      try {
-        this.ws.close();
-      } catch {
-        // Ignore
-      }
-      this.ws = null;
+    if (this.wsClient) {
+      this.wsClient.dispose();
+      this.wsClient = null;
     }
     if (this.state.connected) {
       this.state.connected = false;
@@ -618,77 +612,45 @@ export class DesktopAudioPlayer {
 
   private connectWs(): void {
     if (!this.active || this.disposed || typeof window === 'undefined') return;
-    this.clearReconnectTimer();
-
-    const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-    const wsUrl = appendViewerTokenToUrl(`${protocol}://${window.location.host}/ws/audio`);
-
-    let ws: WebSocket;
-    try {
-      ws = new WebSocket(wsUrl);
-    } catch {
-      this.scheduleReconnect();
-      return;
+    if (this.wsClient) {
+      this.wsClient.dispose();
+      this.wsClient = null;
     }
-    ws.binaryType = 'arraybuffer';
-    this.ws = ws;
 
-    ws.onopen = () => {
-      if (this.ws !== ws || !this.active) {
-        ws.close();
-        return;
-      }
-      this.reconnectAttempt = 0;
-      this.state.connected = true;
-      this.emitState();
-      if (this.audioCtx && this.audioCtx.state === 'running' && !this.workletNode) {
-        void this.retryAudioGraphOnReconnect();
-      }
-    };
-
-    ws.onmessage = (event) => {
-      if (this.ws !== ws || !this.active) return;
-      if (event.data instanceof ArrayBuffer) {
-        this.handleBinaryFrame(event.data);
-      }
-    };
-
-    ws.onclose = () => {
-      if (this.ws !== ws) return;
-      this.ws = null;
-      if (this.state.connected) {
-        this.state.connected = false;
+    const client = new ReconnectingWebSocket({
+      url: () => {
+        const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
+        return appendViewerTokenToUrl(`${protocol}://${window.location.host}/ws/audio`);
+      },
+      binaryType: 'arraybuffer',
+      baseDelayMs: 600,
+      maxDelayMs: 4_000,
+      heartbeatIntervalMs: null,
+      pauseWhenHidden: false,
+      onOpen: () => {
+        if (this.wsClient !== client || !this.active) return;
+        this.state.connected = true;
         this.emitState();
-      }
-      if (this.active && !this.disposed) {
-        this.scheduleReconnect();
-      }
-    };
+        if (this.audioCtx && this.audioCtx.state === 'running' && !this.workletNode) {
+          void this.retryAudioGraphOnReconnect();
+        }
+      },
+      onMessage: (event) => {
+        if (this.wsClient !== client || !this.active) return;
+        if (event.data instanceof ArrayBuffer) {
+          this.handleBinaryFrame(event.data);
+        }
+      },
+      onClose: () => {
+        if (this.wsClient !== client) return;
+        if (this.state.connected) {
+          this.state.connected = false;
+          this.emitState();
+        }
+      },
+    });
 
-    ws.onerror = () => {
-      if (this.ws !== ws) return;
-      try {
-        ws.close();
-      } catch {
-        // Ignore
-      }
-    };
-  }
-
-  private scheduleReconnect(): void {
-    if (!this.active || this.disposed || this.reconnectTimer !== undefined) return;
-    this.reconnectAttempt += 1;
-    const delayMs = Math.min(4000, 600 + (this.reconnectAttempt - 1) * 500);
-    this.reconnectTimer = window.setTimeout(() => {
-      this.reconnectTimer = undefined;
-      this.connectWs();
-    }, delayMs);
-  }
-
-  private clearReconnectTimer(): void {
-    if (this.reconnectTimer !== undefined) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = undefined;
-    }
+    this.wsClient = client;
+    client.start();
   }
 }

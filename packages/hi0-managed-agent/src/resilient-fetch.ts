@@ -1,4 +1,5 @@
 import type { FxFetch } from 'libfx';
+import { createAbortError, isAbortError } from './runtime-utils.js';
 
 export const DEFAULT_LLM_HEADER_TIMEOUT_MS = 30_000;
 export const DEFAULT_LLM_STREAM_IDLE_TIMEOUT_MS = 45_000;
@@ -180,18 +181,6 @@ function extractUrlString(input: unknown): string {
     if (typeof u === 'string') return u;
   }
   return '';
-}
-
-function createAbortError(message = 'The operation was aborted.'): Error {
-  const err = new Error(message);
-  err.name = 'AbortError';
-  return err;
-}
-
-function isAbortError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const rec = err as { name?: unknown; code?: unknown };
-  return rec.name === 'AbortError' || rec.code === 'ABORT_ERR';
 }
 
 export function isRetryableHttpStatus(status: number): boolean {

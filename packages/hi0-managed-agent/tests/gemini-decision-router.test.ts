@@ -1400,4 +1400,44 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
     const synthEmpty = resolveAuxiliaryGeminiModels({ role: 'ui_synthesis', discoveredModels: [] });
     assert.equal(synthEmpty.primary.model, 'gemini-2.5-pro');
   });
+
+  it('normalizes /v1beta/openai, /v1/openai, /openai, and /v1 base URLs to /v1beta/decisions', async () => {
+    const cases: Array<[string | undefined, string]> = [
+      [undefined, 'https://generativelanguage.googleapis.com/v1beta/decisions'],
+      [
+        'https://generativelanguage.googleapis.com/v1beta/openai',
+        'https://generativelanguage.googleapis.com/v1beta/decisions',
+      ],
+      [
+        'https://generativelanguage.googleapis.com/v1/openai/',
+        'https://generativelanguage.googleapis.com/v1beta/decisions',
+      ],
+      ['https://proxy.example.com/gemini/openai', 'https://proxy.example.com/gemini/v1beta/decisions'],
+      ['https://proxy.example.com/gemini/v1', 'https://proxy.example.com/gemini/v1beta/decisions'],
+    ];
+
+    for (const [rawBaseUrl, expectedUrl] of cases) {
+      const seenUrls: string[] = [];
+      const router = new GeminiDecisionRouter({
+        fetchImpl: async (input: string | URL | Request) => {
+          seenUrls.push(typeof input === 'string' ? input : input.toString());
+          return makeDecisionsResponse({
+            needs_frontier_model: [0.05, 0.92],
+            needs_deep_thinking_effort: [0.05, 0.92],
+          });
+        },
+        timeoutMs: 1_000,
+      });
+
+      const decision = await router.routeTurn({
+        sessionId: `sess_url_${rawBaseUrl ?? 'default'}`,
+        apiKey: 'AIzaSyTestUrlNormKey00000000001',
+        baseUrl: rawBaseUrl,
+        promptText: '讲个冷笑话',
+      });
+
+      assert.equal(decision.targetModel, GOOGLE_ROUTED_FAST_MODEL);
+      assert.deepEqual(seenUrls, [expectedUrl]);
+    }
+  });
 });

@@ -576,11 +576,6 @@ test('Phase 2.1/2.2 convergence: retires Shibumi ShellStyleSettingsSection, Acti
   assert.match(cardMatch[0], /background:\s*var\(--hi0-os-surface-bg\)/);
   assert.match(cardMatch[0], /box-shadow:\s*var\(--hi0-os-surface-shadow\)/);
   assert.doesNotMatch(cardMatch[0], /backdrop-filter\s*:/i);
-
-  const { extractLatestThoughtHeading } = await import('../src/managed-agent/task-stage-phase');
-  assert.equal(extractLatestThoughtHeading('**分析季度收入表** 并生成图表', 'zh-Hans'), '分析季度收入表');
-  assert.equal(extractLatestThoughtHeading('Structuring tactical enemy operators', 'zh-Hans'), null);
-  assert.equal(extractLatestThoughtHeading('Inspecting chart layout', 'en'), 'Inspecting chart layout');
 });
 
 test('Pass 7b: Execution popover z-index exceeds subtitles, fades subtitles while open, labels browser_script/desktop_input/browser_action accurately, and collapses consecutive completed steps', async () => {

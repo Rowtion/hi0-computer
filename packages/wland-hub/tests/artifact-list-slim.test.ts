@@ -63,7 +63,7 @@ test('GET /api/artifacts returns slim summary by default without opening SQLite 
       openOnStage: false,
     });
     const artifactId = pub.artifact.id;
-    service.store.updateMetadata(artifactId, {
+    await service.store.updateMetadataAsync(artifactId, {
       icon: 'chart',
       folder: 'Finance',
       pinned: true,

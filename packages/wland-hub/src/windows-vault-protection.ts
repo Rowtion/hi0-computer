@@ -10,7 +10,8 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { resolve, win32 } from 'node:path';
+import { resolve } from 'node:path';
+import { resolveWindowsSystem32Path } from './platform.js';
 import { redactSecretText } from './redaction.js';
 
 export const DPAPI_SEALED_KEY_PREFIX = 'hi0-dpapi-v1:';
@@ -95,15 +96,6 @@ function resolveTimeoutMs(runtime?: WindowsVaultProtectionRuntime): number {
   return typeof raw === 'number' && Number.isFinite(raw) && raw > 0
     ? raw
     : DEFAULT_WINDOWS_CMD_TIMEOUT_MS;
-}
-
-function resolveSystem32Binary(
-  subpaths: string | readonly string[],
-  env: NodeJS.ProcessEnv = process.env,
-): string {
-  const sysRoot = env.SystemRoot?.trim() || env.WINDIR?.trim() || 'C:\\Windows';
-  const parts = Array.isArray(subpaths) ? subpaths : [subpaths];
-  return win32.join(sysRoot, 'System32', ...parts);
 }
 
 function formatSafeSubprocessError(err: unknown, sensitiveValues: readonly string[] = []): string {
@@ -222,7 +214,7 @@ export function resolveCurrentWindowsUserSid(runtime?: WindowsVaultProtectionRun
 
   const execFn = runtime?.execFileSync ?? execFileSync;
   const env = resolveEnv(runtime);
-  const whoamiBin = resolveSystem32Binary('whoami.exe', env);
+  const whoamiBin = resolveWindowsSystem32Path('whoami.exe', env);
   const out: string | Buffer = execFn(whoamiBin, ['/user', '/fo', 'csv', '/nh'], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -253,7 +245,7 @@ export async function resolveCurrentWindowsUserSidAsync(
   }
 
   const env = resolveEnv(runtime);
-  const whoamiBin = resolveSystem32Binary('whoami.exe', env);
+  const whoamiBin = resolveWindowsSystem32Path('whoami.exe', env);
   const lookup = runExecFileAsync(whoamiBin, ['/user', '/fo', 'csv', '/nh'], runtime).then(
     (out) => {
       const sid = parseWindowsUserSid(out);
@@ -293,7 +285,7 @@ function applyWindowsOwnerOnlyAcl(
   const execFn = runtime?.execFileSync ?? execFileSync;
   const env = resolveEnv(runtime);
   const userSid = resolveCurrentWindowsUserSid(runtime);
-  const icaclsBin = resolveSystem32Binary('icacls.exe', env);
+  const icaclsBin = resolveWindowsSystem32Path('icacls.exe', env);
   const args = buildIcaclsArgs(targetPath, isDirectory, userSid);
 
   execFn(icaclsBin, args, {
@@ -311,7 +303,7 @@ async function applyWindowsOwnerOnlyAclAsync(
 ): Promise<void> {
   const env = resolveEnv(runtime);
   const userSid = await resolveCurrentWindowsUserSidAsync(runtime);
-  const icaclsBin = resolveSystem32Binary('icacls.exe', env);
+  const icaclsBin = resolveWindowsSystem32Path('icacls.exe', env);
   const args = buildIcaclsArgs(targetPath, isDirectory, userSid);
   await runExecFileAsync(icaclsBin, args, runtime);
 }
@@ -576,7 +568,7 @@ function invokeWindowsDpapi(
     }
 
     try {
-      const powershellBin = resolveSystem32Binary(
+      const powershellBin = resolveWindowsSystem32Path(
         ['WindowsPowerShell', 'v1.0', 'powershell.exe'],
         env,
       );
@@ -648,7 +640,7 @@ async function invokeWindowsDpapiAsync(
     }
 
     try {
-      const powershellBin = resolveSystem32Binary(
+      const powershellBin = resolveWindowsSystem32Path(
         ['WindowsPowerShell', 'v1.0', 'powershell.exe'],
         env,
       );

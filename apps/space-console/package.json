@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
-    "test": "node scripts/run-tests.mjs",
+    "test": "node ../../scripts/run-package-tests.mjs --label space-console:test --concurrency-env HI0_CONSOLE_TEST_CONCURRENCY",
     "preview": "vite preview"
   },
   "dependencies": {

@@ -22,6 +22,7 @@ const WS_CLOSED = 3;
 
 export interface WebSocketLike {
   readonly readyState: number;
+  binaryType?: BinaryType;
   onopen: ((ev: unknown) => void) | null;
   onmessage: ((ev: { data: unknown }) => void) | null;
   onerror: ((ev: unknown) => void) | null;
@@ -44,9 +45,13 @@ type IntervalHandle = ReturnType<typeof setInterval>;
 
 export interface ReconnectingWebSocketOptions {
   url: string | (() => string);
-  onOpen?: () => void;
-  onMessage?: (event: { data: unknown }) => void;
-  onClose?: () => void;
+  binaryType?: BinaryType;
+  pauseWhenHidden?: boolean;
+  onSocketCreated?: (socket: WebSocketLike) => void;
+  onOpen?: (socket: WebSocketLike) => void;
+  onMessage?: (event: { data: unknown }, socket: WebSocketLike) => void;
+  onClose?: (socket: WebSocketLike) => void;
+  onScheduleReconnect?: (delayMs: number, attempt: number) => void;
   /**
    * Called on wake events (`online`, `focus`, visible `visibilitychange`) when the tab is
    * visible and online. Return `false` to suppress automatic reconnection (e.g. pending reload).
@@ -69,23 +74,35 @@ export interface ReconnectingWebSocketOptions {
 
 /**
  * Compute jittered exponential backoff delay in milliseconds:
- * baseDelayMs * 2^attempt capped at maxDelayMs, scaled by [0.5, 1.0].
+ * baseDelayMs * multiplier^attempt capped at maxDelayMs, scaled by [jitterMin, jitterMax],
+ * and bounded by [minDelayMs, maxDelayMs].
  */
 export function computeReconnectDelayMs(
   attempt: number,
   options?: {
     baseDelayMs?: number;
     maxDelayMs?: number;
+    multiplier?: number;
+    minDelayMs?: number;
+    jitterMin?: number;
+    jitterMax?: number;
     random?: () => number;
   },
 ): number {
   const baseDelayMs = options?.baseDelayMs ?? DEFAULT_WS_BASE_DELAY_MS;
   const maxDelayMs = options?.maxDelayMs ?? DEFAULT_WS_MAX_DELAY_MS;
+  const multiplier = options?.multiplier ?? 2;
+  const minDelayMs = Math.min(maxDelayMs, Math.max(1, options?.minDelayMs ?? 1));
+  const jitterMin = options?.jitterMin ?? 0.5;
+  const jitterMax = options?.jitterMax ?? 1.0;
+  const lowerJitter = Math.min(jitterMin, jitterMax);
+  const upperJitter = Math.max(jitterMin, jitterMax);
   const random = options?.random ?? Math.random;
-  const exp = Math.max(0, attempt);
-  const rawDelay = Math.min(maxDelayMs, baseDelayMs * 2 ** exp);
+  const exp = Number.isFinite(attempt) ? Math.max(0, Math.floor(attempt)) : 0;
+  const rawDelay = Math.min(maxDelayMs, baseDelayMs * multiplier ** exp);
   const jitter = Math.min(1, Math.max(0, random()));
-  return Math.max(1, Math.min(maxDelayMs, Math.round(rawDelay * (0.5 + 0.5 * jitter))));
+  const jitterFactor = lowerJitter + (upperJitter - lowerJitter) * jitter;
+  return Math.max(minDelayMs, Math.min(maxDelayMs, Math.round(rawDelay * jitterFactor)));
 }
 
 function isPongFrame(data: unknown): boolean {
@@ -101,6 +118,8 @@ function isPongFrame(data: unknown): boolean {
 
 export class ReconnectingWebSocket {
   private readonly options: ReconnectingWebSocketOptions;
+  private readonly binaryType?: BinaryType;
+  private readonly pauseWhenHidden: boolean;
   private readonly baseDelayMs: number;
   private readonly maxDelayMs: number;
   private readonly heartbeatIntervalMs: number | null;
@@ -125,6 +144,8 @@ export class ReconnectingWebSocket {
 
   constructor(options: ReconnectingWebSocketOptions) {
     this.options = options;
+    this.binaryType = options.binaryType;
+    this.pauseWhenHidden = options.pauseWhenHidden ?? true;
     this.baseDelayMs = options.baseDelayMs ?? DEFAULT_WS_BASE_DELAY_MS;
     this.maxDelayMs = options.maxDelayMs ?? DEFAULT_WS_MAX_DELAY_MS;
     this.heartbeatIntervalMs =
@@ -146,13 +167,17 @@ export class ReconnectingWebSocket {
     this.windowTarget =
       options.windowTarget !== undefined
         ? options.windowTarget
-        : typeof window !== 'undefined'
+        : typeof window !== 'undefined' &&
+            typeof (window as unknown as Partial<EventTargetLike>).addEventListener === 'function' &&
+            typeof (window as unknown as Partial<EventTargetLike>).removeEventListener === 'function'
           ? (window as unknown as EventTargetLike)
           : null;
     this.documentTarget =
       options.documentTarget !== undefined
         ? options.documentTarget
-        : typeof document !== 'undefined'
+        : typeof document !== 'undefined' &&
+            typeof (document as unknown as Partial<DocumentLike>).addEventListener === 'function' &&
+            typeof (document as unknown as Partial<DocumentLike>).removeEventListener === 'function'
           ? (document as unknown as DocumentLike)
           : null;
     this.isOnline =
@@ -161,7 +186,7 @@ export class ReconnectingWebSocket {
   }
 
   private isPaused(): boolean {
-    if (this.documentTarget?.hidden === true) return true;
+    if (this.pauseWhenHidden && this.documentTarget?.hidden === true) return true;
     if (!this.isOnline()) return true;
     return false;
   }
@@ -237,6 +262,7 @@ export class ReconnectingWebSocket {
       random: this.random,
     });
     this.attempt += 1;
+    this.options.onScheduleReconnect?.(delay, this.attempt);
     this.retryTimer = this.setTimeoutFn(() => {
       this.retryTimer = null;
       if (this.disposed || this.isPaused()) return;
@@ -257,7 +283,7 @@ export class ReconnectingWebSocket {
       }
     }
     if (!this.disposed) {
-      this.options.onClose?.();
+      this.options.onClose?.(sock);
       this.scheduleReconnect();
     }
   }
@@ -288,25 +314,30 @@ export class ReconnectingWebSocket {
       return;
     }
 
+    if (this.binaryType) {
+      sock.binaryType = this.binaryType;
+    }
+
     this.ws = sock;
+    this.options.onSocketCreated?.(sock);
 
     sock.onopen = () => {
       if (this.disposed || this.ws !== sock) return;
       this.attempt = 0;
       this.startHeartbeat(sock);
-      this.options.onOpen?.();
+      this.options.onOpen?.(sock);
     };
 
     sock.onmessage = (event) => {
       if (this.disposed || this.ws !== sock) return;
-      if (isPongFrame(event.data)) {
+      if (this.heartbeatIntervalMs !== null && isPongFrame(event.data)) {
         if (this.pongTimer !== null) {
           this.clearTimeoutFn(this.pongTimer);
           this.pongTimer = null;
         }
         return;
       }
-      this.options.onMessage?.(event);
+      this.options.onMessage?.(event, sock);
     };
 
     sock.onerror = () => {
@@ -338,6 +369,17 @@ export class ReconnectingWebSocket {
     }
   };
 
+  private readonly handleVisibilityChange = (): void => {
+    if (this.disposed) return;
+    if (this.documentTarget?.hidden === true) {
+      if (this.pauseWhenHidden) {
+        this.clearRetryTimer();
+      }
+      return;
+    }
+    this.handleWake();
+  };
+
   private readonly handleOffline = (): void => {
     this.clearRetryTimer();
   };
@@ -348,7 +390,7 @@ export class ReconnectingWebSocket {
     this.windowTarget?.addEventListener('online', this.handleWake);
     this.windowTarget?.addEventListener('offline', this.handleOffline);
     this.windowTarget?.addEventListener('focus', this.handleWake);
-    this.documentTarget?.addEventListener('visibilitychange', this.handleWake);
+    this.documentTarget?.addEventListener('visibilitychange', this.handleVisibilityChange);
   }
 
   private detachListeners(): void {
@@ -357,7 +399,7 @@ export class ReconnectingWebSocket {
     this.windowTarget?.removeEventListener('online', this.handleWake);
     this.windowTarget?.removeEventListener('offline', this.handleOffline);
     this.windowTarget?.removeEventListener('focus', this.handleWake);
-    this.documentTarget?.removeEventListener('visibilitychange', this.handleWake);
+    this.documentTarget?.removeEventListener('visibilitychange', this.handleVisibilityChange);
   }
 
   start(): void {
@@ -395,10 +437,7 @@ export class ReconnectingWebSocket {
     return this.send(JSON.stringify(payload));
   }
 
-  dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    this.detachListeners();
+  stop(): void {
     this.clearRetryTimer();
     this.clearHeartbeatTimers();
     if (this.ws) {
@@ -411,5 +450,12 @@ export class ReconnectingWebSocket {
         // Ignore
       }
     }
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.detachListeners();
+    this.stop();
   }
 }

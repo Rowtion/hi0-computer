@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { DEFAULT_HI0_HUB_PORT } from '@hi0/protocol';
+import { isLoopbackHostname } from './network-blocklist.js';
 import { getAppSupportDir } from './platform.js';
 
 export const HOST_MCP_CLIENT_IDS = [
@@ -577,7 +578,7 @@ function parseNormalizedHubOrigin(
     const parsed = new URL(rawUrl.trim());
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
     const rawHost = parsed.hostname.toLowerCase();
-    const isLoopback = rawHost === '127.0.0.1' || rawHost === 'localhost' || rawHost === '::1';
+    const isLoopback = isLoopbackHostname(parsed.hostname);
     const canonicalHost = isLoopback ? '127.0.0.1' : rawHost;
     const port = parsed.port
       ? Number.parseInt(parsed.port, 10)

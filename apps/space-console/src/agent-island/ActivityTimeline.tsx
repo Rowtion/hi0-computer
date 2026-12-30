@@ -396,11 +396,11 @@ function CompactActivityTimeline({
   const isRunning = active?.turnStatus === 'running';
 
   useEffect(() => {
-    if (!isRunning) return;
+    if (!isRunning || embedded) return;
     setNowTick(Date.now());
     const id = window.setInterval(() => setNowTick(Date.now()), 500);
     return () => window.clearInterval(id);
-  }, [isRunning]);
+  }, [embedded, isRunning]);
 
   const activePhase = useMemo(() => {
     if (!active || active.phases.length === 0) return null;
