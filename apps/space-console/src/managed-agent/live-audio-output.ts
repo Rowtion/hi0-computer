@@ -1308,9 +1308,12 @@ export class LoopbackWebRtcPcmSink {
       } catch {
         // Ignore
       }
-      if (!this.isOutputActive() && this.playbackActive) {
-        this.playbackActive = false;
-        this.onPlaybackActiveChange?.(false);
+      if (this.fallbackSources.size === 0) {
+        this.fallbackNextPlaySec = 0;
+        if (this.playbackActive) {
+          this.playbackActive = false;
+          this.onPlaybackActiveChange?.(false);
+        }
       }
     };
     src.start(startAt);
