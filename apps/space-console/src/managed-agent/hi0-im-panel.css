@@ -21,7 +21,7 @@
   top: 0;
   left: 0;
   right: 0;
-  height: 52px;
+  height: 44px;
   background: var(--hi0-os-scroll-fade-top);
   pointer-events: none;
   z-index: 2;
@@ -32,7 +32,7 @@
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 50px 18px 20px;
+  padding: 44px 16px 18px;
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
@@ -41,7 +41,7 @@
 }
 
 .hi0-im__empty {
-  padding: 56px 16px 24px;
+  padding: 28px 16px 20px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -380,7 +380,7 @@
 /* ── Fixed Pinned Bottom Single-Line Pill Composer ── */
 .hi0-im__composer-wrap {
   flex-shrink: 0;
-  padding: 10px 14px 14px;
+  padding: 8px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -434,8 +434,8 @@
   display: flex;
   align-items: flex-end;
   gap: 8px;
-  padding: 6px 6px 6px 14px;
-  border-radius: var(--md-sys-shape-corner-xl);
+  padding: 5px 5px 5px 14px;
+  border-radius: var(--md-sys-shape-corner-lg);
   background: var(--hi0-os-composer-bg);
   border: 1px solid var(--hi0-os-surface-hairline);
   transition: border-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);

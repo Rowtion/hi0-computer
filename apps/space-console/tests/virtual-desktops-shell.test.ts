@@ -504,6 +504,7 @@ test('Pure-OS architectural invariants: matte Cloud × Abyss + M3 Gemini surface
     'src/managed-agent/hi0-shell-rail.css',
     'src/managed-agent/hi0-workspace-strip.css',
     'src/managed-agent/right-companion-drawer.css',
+    'src/artifacts/artifacts-library-window.css',
   ]) {
     const css = readFileSync(resolve(consoleRoot, frostedCss), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
     assert.match(
@@ -518,10 +519,21 @@ test('Pure-OS architectural invariants: matte Cloud × Abyss + M3 Gemini surface
   ).replace(/\/\*[\s\S]*?\*\//g, '');
   const artLibWindowRule = artLibCss.match(/\.hi0-artlib-window\s*\{[^}]*\}/);
   assert.ok(artLibWindowRule, 'artifacts-library-window.css must define .hi0-artlib-window');
-  assert.doesNotMatch(
+  assert.match(
     artLibWindowRule[0],
-    /(?:-webkit-)?backdrop-filter\s*:/i,
-    '.hi0-artlib-window must remain matte (glassBlur: 0px) without backdrop-filter',
+    /backdrop-filter\s*:\s*var\(\s*--hi0-os-surface-blur\s*\)/i,
+    '.hi0-artlib-window must use the canonical OS frosted glass token --hi0-os-surface-blur',
+  );
+  const stripCssFrosted = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/hi0-workspace-strip.css'),
+    'utf8',
+  ).replace(/\/\*[\s\S]*?\*\//g, '');
+  const stripMainRule = stripCssFrosted.match(/\.hi0-workspace-strip\s*\{[^}]*\}/);
+  assert.ok(stripMainRule, 'hi0-workspace-strip.css must define .hi0-workspace-strip');
+  assert.match(
+    stripMainRule[0],
+    /backdrop-filter\s*:\s*var\(\s*--hi0-os-surface-blur\s*\)/i,
+    '.hi0-workspace-strip must apply the canonical OS frosted glass token --hi0-os-surface-blur',
   );
 });
 

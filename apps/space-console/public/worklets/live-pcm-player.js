@@ -216,6 +216,7 @@ class Hi0LivePcmPlayerProcessor extends AudioWorkletProcessor {
           this._pendingStartQuanta = 0;
           this._inUnderrun = false;
           this._underrunRampRemaining = 0;
+          this._activeFadeInSamples = this._fadeInSamples;
           this._fadeInPos = 0;
           this._fadeOutRemaining = 0;
           this.port.postMessage({

@@ -373,7 +373,7 @@ export const AgentPointerOverlay = memo(function AgentPointerOverlay({
     winH,
   };
 
-  const showDragTrail = Boolean(dragFromLocal && dragToLocal);
+  const showDragTrail = Boolean(resolveSaltLakeCursorState(highlight) !== 'inspect' && dragFromLocal && dragToLocal);
   const dragDone = showDragTrail && (prefersReducedMotion || completedDragKey === animationKey);
 
   useEffect(() => {

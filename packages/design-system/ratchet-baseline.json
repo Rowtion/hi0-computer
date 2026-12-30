@@ -81,7 +81,7 @@
       "pixelRadii": 2
     },
     "apps/space-console/src/console.css": {
-      "hardcodedColors": 129,
+      "hardcodedColors": 127,
       "pixelRadii": 31
     },
     "apps/space-console/src/managed-agent/DesktopWidgetLayer.tsx": {
@@ -108,7 +108,7 @@
       "pixelRadii": 18
     },
     "apps/space-console/src/managed-agent/live-voice-overlays.css": {
-      "hardcodedColors": 6,
+      "hardcodedColors": 2,
       "pixelRadii": 14
     },
     "apps/space-console/src/managed-agent/managed-session-view.css": {
@@ -149,7 +149,7 @@
       "rawButtons": 4
     },
     "apps/space-console/src/onboarding/onboarding.css": {
-      "hardcodedColors": 120,
+      "hardcodedColors": 116,
       "pixelRadii": 40
     },
     "apps/space-console/src/settings/ConnectorsSettingsSection.tsx": {

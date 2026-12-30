@@ -30,9 +30,9 @@
   pointer-events: none;
   background: radial-gradient(
     48% 92% at var(--hi0-voice-origin-x, 50%) 100%,
-    color-mix(in oklab, rgb(34 211 238) 32%, transparent) 0%,
+    color-mix(in oklab, var(--md-sys-color-secondary) 32%, transparent) 0%,
     color-mix(in oklab, var(--hi0-accent) 20%, transparent) 38%,
-    color-mix(in oklab, rgb(124 58 237) 10%, transparent) 66%,
+    color-mix(in oklab, var(--md-sys-color-tertiary) 10%, transparent) 66%,
     transparent 100%
   );
   opacity: calc(0.76 + var(--hi0-voice-level, 0) * 0.24);
@@ -46,9 +46,9 @@
 .hi0-voice-ambient[data-vzone='top'] .hi0-voice-ambient__fallback {
   background: radial-gradient(
     48% 92% at var(--hi0-voice-origin-x, 50%) 0%,
-    color-mix(in oklab, rgb(34 211 238) 32%, transparent) 0%,
+    color-mix(in oklab, var(--md-sys-color-secondary) 32%, transparent) 0%,
     color-mix(in oklab, var(--hi0-accent) 20%, transparent) 38%,
-    color-mix(in oklab, rgb(124 58 237) 10%, transparent) 66%,
+    color-mix(in oklab, var(--md-sys-color-tertiary) 10%, transparent) 66%,
     transparent 100%
   );
 }

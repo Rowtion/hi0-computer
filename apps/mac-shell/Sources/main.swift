@@ -480,7 +480,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if shouldHold {
             if backgroundWorkActivity == nil {
                 backgroundWorkActivity = ProcessInfo.processInfo.beginActivity(
-                    options: [.idleSystemSleepDisabled, .suddenTerminationDisabled],
+                    options: [.userInitiated, .idleSystemSleepDisabled, .suddenTerminationDisabled],
                     reason: "Keep Hi0 Computer active while desktop window or background agent task is running"
                 )
             }

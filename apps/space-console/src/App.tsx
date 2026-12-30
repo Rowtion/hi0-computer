@@ -44,7 +44,10 @@ import { OverlayDragStrip } from './components/OverlayDragStrip';
 import { ShellWindowChrome } from './components/ShellWindowChrome';
 import { SurfaceErrorBoundary } from './components/SurfaceErrorBoundary';
 import { extractLiveTailLines, StageLiveStreamStrip } from './components/StageLiveStreamStrip';
-import { syncHostBrowserViewerFocus } from './components/host-browser-helpers';
+import {
+  isPassiveReadOnlyHighlight,
+  syncHostBrowserViewerFocus,
+} from './components/host-browser-helpers';
 import { shouldYieldGlobalShortcut } from './lib/keyboard-shortcut-guard';
 import {
   focusSystemWindowZ,
@@ -937,6 +940,9 @@ export function App() {
 
   const recordScopedHighlight = useCallback(
     (incoming: LiveActivityHighlight) => {
+      if (isPassiveReadOnlyHighlight(incoming)) {
+        return;
+      }
       const key = resolveHighlightDesktopKey(incoming);
       setActionHighlight((prev) =>
         prev?.actionId && prev.actionId === incoming.actionId ? { ...prev, ...incoming } : incoming,
@@ -4203,11 +4209,19 @@ export function App() {
     return null;
   }, [companionSession]);
 
+  const hasActiveTopTaskOrSpace =
+    activeDesktopId !== 'home' ||
+    openTaskDesktops.length > 0 ||
+    mergedExternalDesktops.length > 0 ||
+    Boolean(mainRunningTaskForStrip) ||
+    liveHierarchies.some((h) => h.turnStatus === 'running');
+
   const workspaceStripVisible =
     !embedMode &&
     voiceBootstrapPhase === 'inactive' &&
     !setupModalOpen &&
-    !onboardingChecking;
+    !onboardingChecking &&
+    hasActiveTopTaskOrSpace;
 
   const workspaceStripReceded =
     launcherOpen ||

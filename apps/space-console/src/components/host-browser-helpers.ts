@@ -391,6 +391,23 @@ export function shouldHideWaylandStatusPill(opts: {
   );
 }
 
+const PASSIVE_READ_TOOLS = new Set([
+  'ui_observe', 'ui_screenshot', 'hi0_screenshot', 'read_page', 'browser_read', 'browser_snapshot', 'inspect',
+]);
+const PASSIVE_READ_SUMMARY_RE = /^(?:reading\b|正在读取|正在浏览)/i;
+
+export function isPassiveReadOnlyHighlight(highlight: LiveActivityHighlight | null | undefined): boolean {
+  if (!highlight) return false;
+  const tool = (highlight.tool ?? '').trim().toLowerCase();
+  const i18nKey = (highlight.summaryI18n?.key ?? '').trim().toLowerCase();
+  return (
+    highlight.kind === 'inspect' ||
+    PASSIVE_READ_TOOLS.has(tool) ||
+    i18nKey === 'managed.activity.browsing' ||
+    PASSIVE_READ_SUMMARY_RE.test((highlight.summary ?? '').trim())
+  );
+}
+
 export function resolveHostBrowserPointerHighlight(opts: {
   isHostBrowserMode: boolean;
   browserVisible: boolean;
@@ -406,6 +423,7 @@ export function resolveHostBrowserPointerHighlight(opts: {
   }
   if (
     opts.actionHighlight &&
+    !isPassiveReadOnlyHighlight(opts.actionHighlight) &&
     opts.actionHighlight.windowKey !== 'stage' &&
     !opts.targetsNonBrowserWayland
   ) {
