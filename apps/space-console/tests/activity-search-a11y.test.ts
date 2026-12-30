@@ -115,10 +115,23 @@ class CdpSession {
   static async connect(wsUrl: string): Promise<CdpSession> {
     const ws = new WebSocket(wsUrl);
     await new Promise<void>((res, rej) => {
-      ws.addEventListener('open', () => res(), { once: true });
-      ws.addEventListener('error', (err) => rej(new Error(`CDP WebSocket error: ${String(err)}`)), {
-        once: true,
-      });
+      const timer = setTimeout(() => rej(new Error('CDP WebSocket connect timeout')), 10_000);
+      ws.addEventListener(
+        'open',
+        () => {
+          clearTimeout(timer);
+          res();
+        },
+        { once: true },
+      );
+      ws.addEventListener(
+        'error',
+        (err) => {
+          clearTimeout(timer);
+          rej(new Error(`CDP WebSocket error: ${String(err)}`));
+        },
+        { once: true },
+      );
     });
     return new CdpSession(ws);
   }
@@ -126,7 +139,20 @@ class CdpSession {
   send<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
     const id = this.nextId++;
     return new Promise<T>((res, rej) => {
-      this.pending.set(id, { resolve: (v) => res(v as T), reject: rej });
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        rej(new Error(`CDP command timed out: ${method}`));
+      }, 15_000);
+      this.pending.set(id, {
+        resolve: (v) => {
+          clearTimeout(timer);
+          res(v as T);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          rej(e);
+        },
+      });
       this.ws.send(JSON.stringify({ id, method, params }));
     });
   }
@@ -155,6 +181,31 @@ class CdpSession {
       // ignore
     }
   }
+}
+
+async function waitFor<T>(
+  fn: () => Promise<T>,
+  predicate: (value: T) => boolean,
+  timeoutMs = 25_000,
+  intervalMs = 100,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  let lastValue: T | undefined;
+  let lastError: unknown;
+  while (Date.now() < deadline) {
+    try {
+      lastValue = await fn();
+      if (predicate(lastValue)) return lastValue;
+      lastError = undefined;
+    } catch (err) {
+      lastError = err;
+    }
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  if (lastError) {
+    throw lastError instanceof Error ? lastError : new Error(String(lastError));
+  }
+  throw new Error(`waitFor timed out after ${timeoutMs}ms (last value: ${JSON.stringify(lastValue)})`);
 }
 
 async function allocateFreePort(): Promise<number> {
@@ -639,19 +690,18 @@ void setLocale('en', { persist: false, syncStorage: false }).then(() => {
     });
     await cdp.send('Page.navigate', { url });
 
-    // Wait for search input and initial task list to mount
-    const mounted = await cdp.evaluate<boolean>(`(async () => {
-      for (let i = 0; i < 100; i++) {
-        if (
+    // Wait for search input and initial task list to mount (Node-side polling survives cold Vite dep optimization & reloads)
+    const mounted = await waitFor(
+      () =>
+        cdp.evaluate<boolean>(`Boolean(
           document.querySelector('.hi0-act-rail__search-input') &&
-          document.querySelectorAll('.hi0-act-task-row').length >= 2
-        ) {
-          return true;
-        }
-        await new Promise((r) => setTimeout(r, 50));
-      }
-      return false;
-    })()`);
+          document.querySelectorAll('.hi0-act-task-row').length >= 2 &&
+          Array.isArray(window.__announcements)
+        )`),
+      Boolean,
+      25_000,
+      100,
+    );
     assert.equal(mounted, true, 'Hi0ActivityApp search input and task list must mount');
 
     // 1. Type "wal" into the search input and verify live announcer + clear button geometry
@@ -670,7 +720,7 @@ void setLocale('en', { persist: false, syncStorage: false }).then(() => {
       setter.call(input, 'wal');
       input.dispatchEvent(new Event('input', { bubbles: true }));
 
-      for (let i = 0; i < 80; i++) {
+      for (let i = 0; i < 200; i++) {
         if (document.querySelectorAll('.hi0-act-match-row').length === 2) break;
         await new Promise((r) => setTimeout(r, 30));
       }
@@ -738,7 +788,7 @@ void setLocale('en', { persist: false, syncStorage: false }).then(() => {
       focusedAriaLabel: string | null;
       focusedMatchesFocusVisible: boolean;
     }>(`(async () => {
-      for (let i = 0; i < 80; i++) {
+      for (let i = 0; i < 200; i++) {
         const ae = document.activeElement;
         if (ae && ae.classList.contains('hi0-msess__turn-group') && ae.getAttribute('data-message-id') === 'msg-wal-2') {
           break;
@@ -787,7 +837,7 @@ void setLocale('en', { persist: false, syncStorage: false }).then(() => {
       const activeBefore = document.activeElement?.className ?? null;
       firstRow.click();
 
-      for (let i = 0; i < 60; i++) {
+      for (let i = 0; i < 200; i++) {
         const ae = document.activeElement;
         if (ae && ae.classList.contains('hi0-msess__turn-group') && ae.getAttribute('data-message-id') === 'msg-wal-2') {
           break;
@@ -815,7 +865,7 @@ void setLocale('en', { persist: false, syncStorage: false }).then(() => {
       setter.call(input, 'nomatchxyz');
       input.dispatchEvent(new Event('input', { bubbles: true }));
 
-      for (let i = 0; i < 80; i++) {
+      for (let i = 0; i < 200; i++) {
         if (document.querySelector('.hi0-act-rail__empty')) break;
         await new Promise((r) => setTimeout(r, 30));
       }
