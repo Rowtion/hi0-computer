@@ -6,6 +6,7 @@ import {
   buildRememberPreferenceParametersSchema,
 } from './tool-schemas.js';
 import { redactSecrets } from './secret-redaction.js';
+import { executeSharedCapabilityWithDeadline, resolveOptionalTimeoutMs } from './tool-deadline.js';
 import type {
   ForgetUserProfileResult,
   ManagedHistoryRecallItem,
@@ -29,6 +30,7 @@ export interface SharedCapabilityContext {
   readonly surface: SharedCapabilitySurface;
   readonly sessionId: string;
   readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
 }
 
 export interface LiveFunctionToolDeclaration {
@@ -47,6 +49,8 @@ export interface SharedCapabilitySpec {
   readonly idempotent?: boolean;
   /** Mutates external state; serialized in `libfx` when true. */
   readonly writes?: boolean;
+  /** Optional per-capability execution timeout in milliseconds. */
+  readonly timeoutMs?: number;
   readonly execute: (
     args: Record<string, unknown>,
     ctx: SharedCapabilityContext,
@@ -60,8 +64,15 @@ export interface SharedCapabilitySpec {
  * Each everyday capability is declared once with its JSON Schema and executor, then
  * projected automatically into both surfaces based on `exposure`.
  */
+export interface SharedCapabilityRegistryOptions {
+  readonly defaultTimeoutMs?: number;
+  readonly timeoutsByName?: Readonly<Record<string, number>>;
+}
+
 export class SharedCapabilityRegistry {
   private readonly specs = new Map<string, SharedCapabilitySpec>();
+
+  constructor(private readonly options: SharedCapabilityRegistryOptions = {}) {}
 
   register(spec: SharedCapabilitySpec): this {
     const cleanName = spec.name.trim();
@@ -151,19 +162,16 @@ export class SharedCapabilityRegistry {
     ctx: SharedCapabilityContext,
   ): Promise<Record<string, unknown>> {
     const spec = this.specs.get(name);
-    if (!spec) {
-      return { ok: false, error: 'unknown_shared_capability', name };
-    }
-    try {
-      const result = await spec.execute(args, ctx);
-      if (result && typeof result === 'object' && !Array.isArray(result)) {
-        return result;
-      }
-      return { ok: true, value: result };
-    } catch (err) {
-      const message = redactSecrets(err instanceof Error ? err.message : String(err));
-      return { ok: false, error: message || 'capability_execution_failed' };
-    }
+    if (!spec) return { ok: false, error: 'unknown_shared_capability', name };
+    const timeoutMs = resolveOptionalTimeoutMs(
+      ctx.timeoutMs,
+      this.options.timeoutsByName?.[name],
+      spec.timeoutMs,
+      this.options.defaultTimeoutMs,
+    );
+    return executeSharedCapabilityWithDeadline(name, args, ctx, timeoutMs, spec.execute, (err) =>
+      redactSecrets(err instanceof Error ? err.message : String(err)),
+    );
   }
 }
 

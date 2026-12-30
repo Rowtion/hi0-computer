@@ -226,4 +226,155 @@ describe('SharedCapabilityRegistry (Single Source of Truth for Voice + Text)', (
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('returns capability_aborted immediately when ctx.signal is already aborted without invoking handler', async () => {
+    let called = false;
+    const reg = new SharedCapabilityRegistry();
+    reg.register({
+      name: 'abort_guard_test',
+      description: 'Should not run when pre-aborted.',
+      parameters: { type: 'object', properties: {} },
+      exposure: 'both',
+      execute: () => {
+        called = true;
+        return { ok: true };
+      },
+    });
+
+    const controller = new AbortController();
+    controller.abort(new Error('already_aborted'));
+
+    const voiceRes = await reg.execute(
+      'abort_guard_test',
+      {},
+      { surface: 'live_voice', sessionId: 's_abort', signal: controller.signal },
+    );
+    assert.deepEqual(voiceRes, {
+      ok: false,
+      error: 'capability_aborted',
+      name: 'abort_guard_test',
+    });
+    assert.equal(called, false);
+
+    const fxTool = reg.toFxHostTools().find((t) => t.name === 'abort_guard_test')!;
+    const textRes = await fxTool.execute(
+      {},
+      {
+        signal: controller.signal,
+        executionId: 'exec_abort',
+        sessionId: 'fx_abort',
+        context: { hi0SessionId: 's_abort' },
+      },
+    );
+    assert.deepEqual(textRes, {
+      ok: false,
+      error: 'capability_aborted',
+      name: 'abort_guard_test',
+    });
+    assert.equal(called, false);
+  });
+
+  it('enforces configured deadlines on both live_voice and text_worker surfaces, aborts signal, and ignores late rejections', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    const keepAlive = setInterval(() => {}, 1_000);
+
+    const seenSignals: Array<AbortSignal | undefined> = [];
+    let rejectLate!: (err: Error) => void;
+
+    const reg = new SharedCapabilityRegistry({
+      defaultTimeoutMs: 40,
+      timeoutsByName: { slow_override_cap: 150 },
+    });
+    reg.registerMany([
+      {
+        name: 'hung_cap',
+        description: 'Hangs until rejected late.',
+        parameters: { type: 'object', properties: {} },
+        exposure: 'both',
+        execute: (_args, ctx) => {
+          seenSignals.push(ctx.signal);
+          return new Promise<Record<string, unknown>>((_resolve, reject) => {
+            rejectLate = reject;
+          });
+        },
+      },
+      {
+        name: 'slow_override_cap',
+        description: 'Completes within per-tool override.',
+        parameters: { type: 'object', properties: {} },
+        exposure: 'both',
+        execute: async () => {
+          await new Promise((r) => setTimeout(r, 70));
+          return { ok: true, slow: true };
+        },
+      },
+    ]);
+
+    try {
+      const voiceTimeout = await reg.execute(
+        'hung_cap',
+        {},
+        { surface: 'live_voice', sessionId: 's_voice_timeout' },
+      );
+      assert.deepEqual(voiceTimeout, {
+        ok: false,
+        error: 'tool_timeout',
+        name: 'hung_cap',
+        timeoutMs: 40,
+      });
+      assert.equal(seenSignals[0]?.aborted, true, 'timeout must abort capability signal');
+
+      rejectLate(new Error('late_shared_capability_rejection'));
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(unhandled.length, 0, 'late rejection must not trigger unhandledRejection');
+
+      const fxHung = reg.toFxHostTools().find((t) => t.name === 'hung_cap')!;
+      const textTimeout = await fxHung.execute(
+        {},
+        {
+          signal: new AbortController().signal,
+          executionId: 'exec_timeout',
+          sessionId: 'fx_timeout',
+          context: { hi0SessionId: 's_text_timeout' },
+        },
+      );
+      assert.deepEqual(textTimeout, {
+        ok: false,
+        error: 'tool_timeout',
+        name: 'hung_cap',
+        timeoutMs: 40,
+      });
+      assert.equal(seenSignals[1]?.aborted, true);
+
+      const slowRes = await reg.execute(
+        'slow_override_cap',
+        {},
+        { surface: 'live_voice', sessionId: 's_slow_ok' },
+      );
+      assert.deepEqual(slowRes, { ok: true, slow: true });
+
+      const midAbortController = new AbortController();
+      setTimeout(() => midAbortController.abort(new Error('caller_cancelled')), 25);
+      const midAbortRes = await reg.execute(
+        'hung_cap',
+        {},
+        {
+          surface: 'live_voice',
+          sessionId: 's_mid_abort',
+          signal: midAbortController.signal,
+          timeoutMs: 5_000,
+        },
+      );
+      assert.deepEqual(midAbortRes, {
+        ok: false,
+        error: 'capability_aborted',
+        name: 'hung_cap',
+      });
+    } finally {
+      clearInterval(keepAlive);
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
 });

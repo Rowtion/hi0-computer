@@ -349,6 +349,10 @@ export interface GeminiLiveDuplexTransportOptions {
   handshakeTimeoutMs?: number;
   connectMetadataTimeoutMs?: number;
   pendingMidSessionReplyTimeoutMs?: number;
+  /** Default per-call deadline in ms for live tool calls (bounded default 30_000 ms, with longer built-in defaults for slow tools). */
+  toolCallTimeoutMs?: number;
+  /** Optional per-tool deadline overrides in ms, keyed by tool name (e.g. `capture_live_audio_clip`, `synthesize_intelligent_ui`). */
+  toolCallTimeoutsByName?: Readonly<Record<string, number>>;
   maxReconnectAttempts?: number;
   maxReconnectElapsedMs?: number;
   reconnectBaseDelayMs?: number;

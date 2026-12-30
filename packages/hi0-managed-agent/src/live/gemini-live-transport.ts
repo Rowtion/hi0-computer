@@ -20,6 +20,7 @@ import {
   type LiveFunctionToolDeclaration,
 } from '../shared-capabilities.js';
 import { redactSecrets } from '../secret-redaction.js';
+import { runLiveToolWithDeadline } from '../tool-deadline.js';
 import {
   BOOTSTRAP_IDENTITY_TOOL,
   buildBootstrapSystemInstruction,
@@ -562,7 +563,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
   private readonly transcriptSources = new Map<string, 'user' | 'model'>();
   private readonly activeToolCalls = new Map<
     string,
-    { abort: AbortController; cancelled: boolean }
+    { abort: AbortController; cancelled: boolean; timedOut: boolean }
   >();
   private readonly recentMilestones: GeminiLiveWorkerMilestone[] = [];
   private readonly pendingToolSystemUpdates: string[] = [];
@@ -2889,7 +2890,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     const callSocket = this.ws;
     const callInteractionId = this.interactionId;
     const startedAt = Date.now();
-    const callState = { abort: new AbortController(), cancelled: false };
+    const callState = { abort: new AbortController(), cancelled: false, timedOut: false };
     this.activeToolCalls.set(callId, callState);
 
     try {
@@ -2901,20 +2902,20 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
         status: 'started',
       });
 
-      let resultPayload: Record<string, unknown>;
-      let isError = false;
-      try {
-        resultPayload = await this.invokeBuiltinLiveTool(sessionId, name, args);
-      } catch (err) {
-        isError = true;
-        resultPayload = {
-          ok: false,
-          error: scrubSecretText(
-            err instanceof Error ? err.message : String(err),
-            this.activeCreds?.apiKey,
-          ),
-        };
-      }
+      const toolOutcome = await runLiveToolWithDeadline(
+        name,
+        callState,
+        (signal) => this.invokeBuiltinLiveTool(sessionId, name, args, signal),
+        {
+          defaultTimeoutMs: this.options.toolCallTimeoutMs,
+          overridesByName: this.options.toolCallTimeoutsByName,
+          formatError: (err) =>
+            scrubSecretText(err instanceof Error ? err.message : String(err), this.activeCreds?.apiKey),
+        },
+      );
+      if (toolOutcome.cancelled) return;
+      let { resultPayload } = toolOutcome;
+      const { isError } = toolOutcome;
 
       if (this.pendingToolSystemUpdates.length > 0 && !isError) {
         resultPayload = {
@@ -2926,7 +2927,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
         };
       }
 
-      if (callState.cancelled || callState.abort.signal.aborted) {
+      if (callState.cancelled || (!callState.timedOut && callState.abort.signal.aborted)) {
         return;
       }
 
@@ -2943,7 +2944,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
         resultPreview: serialized.slice(0, 280),
       });
 
-      if (callState.cancelled || callState.abort.signal.aborted) {
+      if (callState.cancelled || (!callState.timedOut && callState.abort.signal.aborted)) {
         return;
       }
 
@@ -2970,7 +2971,8 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
         !this.isConnectedState() ||
         !this.ws ||
         this.ws !== callSocket ||
-        this.ws.readyState !== WS_OPEN_STATE
+        this.ws.readyState !== WS_OPEN_STATE ||
+        (callInteractionId && this.interactionId && this.interactionId !== callInteractionId)
       ) {
         return;
       }
@@ -3002,12 +3004,14 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     sessionId: string,
     name: string,
     args: Record<string, unknown>,
+    signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
     const sharedSpec = this.options.sharedCapabilities?.get(name);
     if (sharedSpec && sharedSpec.exposure !== 'worker_only') {
       return this.options.sharedCapabilities!.execute(name, args, {
         surface: 'live_voice',
         sessionId,
+        signal,
       });
     }
 
