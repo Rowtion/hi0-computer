@@ -384,6 +384,7 @@ test('Preview HTTP and LAN Share serve HTML, transpiled JSX, and streamed static
         // Clear metaCache so /p/<pageKey>/... starts from a cold cache, then verify getAsync is cached
         (lanColdStore as unknown as { metaCache: Map<string, unknown> }).metaCache.clear();
         const origPromisesReadFile = fs.promises.readFile;
+        const origPromisesOpen = fs.promises.open;
         let metaAsyncReads = 0;
         fs.promises.readFile = (async (...args: Parameters<typeof fs.promises.readFile>) => {
           if (String(args[0] ?? '').endsWith('meta.json')) {
@@ -391,6 +392,12 @@ test('Preview HTTP and LAN Share serve HTML, transpiled JSX, and streamed static
           }
           return origPromisesReadFile(...args);
         }) as typeof fs.promises.readFile;
+        fs.promises.open = (async (...args: Parameters<typeof fs.promises.open>) => {
+          if (String(args[0] ?? '').endsWith('meta.json')) {
+            metaAsyncReads += 1;
+          }
+          return origPromisesOpen(...args);
+        }) as typeof fs.promises.open;
         syncBuiltinESMExports();
 
         try {
@@ -450,6 +457,7 @@ test('Preview HTTP and LAN Share serve HTML, transpiled JSX, and streamed static
           );
         } finally {
           fs.promises.readFile = origPromisesReadFile;
+          fs.promises.open = origPromisesOpen;
           syncBuiltinESMExports();
         }
       }

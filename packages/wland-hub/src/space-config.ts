@@ -329,7 +329,7 @@ export function isSensitiveHostRoot(
   return forbiddenPrefixes.some((prefix) => isPathEqualOrInside(resolvedPath, prefix, platform));
 }
 
-function assertSafeSharedAncestors(
+export function assertSafeSharedAncestors(
   rootReal: string,
   parentDir: string,
   createParents: boolean,
@@ -472,7 +472,7 @@ function safeWriteSharedFile(
   }
 }
 
-async function assertSafeSharedAncestorsAsync(
+export async function assertSafeSharedAncestorsAsync(
   rootReal: string,
   parentDir: string,
   createParents: boolean,
