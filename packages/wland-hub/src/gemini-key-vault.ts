@@ -436,6 +436,11 @@ export class GeminiKeyVault {
   }
 
   private async prewarmWindowsVaultStateAsync(): Promise<void> {
+    const hasEnvelope = Boolean(this.envelopePath && existsSync(this.envelopePath));
+    const hasMasterKey = Boolean(this.masterKeyPath && existsSync(this.masterKeyPath));
+    if (!hasEnvelope && !hasMasterKey) {
+      return;
+    }
     const platform = this.vaultProtection?.platform ?? process.platform;
     if (platform === 'win32') {
       await resolveCurrentWindowsUserSidAsync(this.vaultProtection).catch(() => {});
@@ -446,7 +451,7 @@ export class GeminiKeyVault {
       !process.env.HI0_VAULT_MASTER_KEY?.trim() &&
       this.masterKeyPath &&
       this.vaultDir &&
-      existsSync(this.masterKeyPath)
+      hasMasterKey
     ) {
       await this.getOrCreateMasterKeyAsync();
     }

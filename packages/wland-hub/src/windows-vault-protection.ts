@@ -472,6 +472,9 @@ function decodeDpapiStdout(action: 'protect' | 'unprotect', stdout: string | Buf
   if (!outB64) {
     throw new Error(`Windows DPAPI ${action} produced empty output.`);
   }
+  if (outB64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(outB64)) {
+    throw new Error(`Windows DPAPI ${action} produced invalid base64 output.`);
+  }
   const decoded = Buffer.from(outB64, 'base64');
   if (decoded.length === 0) {
     throw new Error(`Windows DPAPI ${action} produced invalid base64 output.`);
@@ -494,6 +497,44 @@ function wrapDpapiError(
     `Windows DPAPI ${action} failed for vault master key (${detail}). Refusing to fall back to plaintext key storage.`,
     { cause: err },
   );
+}
+
+function invokeNativeDpapiHelper(
+  action: 'protect' | 'unprotect',
+  inputB64: string,
+  helperPath: string,
+  execFn: typeof execFileSync,
+  runtime?: WindowsVaultProtectionRuntime,
+): Buffer {
+  // Pass `--stdin` as argv[3] so older `Hi0.exe` binaries (which require `cli_args.len() >= 4`
+  // before entering `try_handle_vault_cli`) exit cleanly with status 1 instead of launching GUI.
+  const stdout: string | Buffer = execFn(
+    helperPath,
+    ['--hi0-vault', action, '--stdin'],
+    {
+      input: inputB64,
+      encoding: 'utf8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: resolveTimeoutMs(runtime),
+      windowsHide: true,
+    },
+  );
+  return decodeDpapiStdout(action, stdout);
+}
+
+async function invokeNativeDpapiHelperAsync(
+  action: 'protect' | 'unprotect',
+  inputB64: string,
+  helperPath: string,
+  runtime?: WindowsVaultProtectionRuntime,
+): Promise<Buffer> {
+  const stdout = await runExecFileAsync(
+    helperPath,
+    ['--hi0-vault', action, '--stdin'],
+    runtime,
+    inputB64,
+  );
+  return decodeDpapiStdout(action, stdout);
 }
 
 function invokeWindowsDpapi(
@@ -522,24 +563,49 @@ function invokeWindowsDpapi(
 
     const execFn = runtime?.execFileSync ?? execFileSync;
     const env = resolveEnv(runtime);
-    const powershellBin = resolveSystem32Binary(
-      ['WindowsPowerShell', 'v1.0', 'powershell.exe'],
-      env,
-    );
-    const script = buildDpapiPowerShellScript(action);
-    const stdout: string | Buffer = execFn(
-      powershellBin,
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
-      {
-        input: inputB64,
-        encoding: 'utf8',
-        stdio: ['pipe', 'pipe', 'pipe'],
-        timeout: resolveTimeoutMs(runtime),
-        windowsHide: true,
-      },
-    );
+    const helperPath = env.HI0_SECRET_VAULT_HELPER?.trim() || '';
+    let nativeHelperErrDetail: string | null = null;
 
-    return decodeDpapiStdout(action, stdout);
+    if (helperPath && (runtime?.execFileSync || existsSync(helperPath))) {
+      try {
+        return invokeNativeDpapiHelper(action, inputB64, helperPath, execFn, runtime);
+      } catch (nativeErr) {
+        // Fall back to PowerShell if an older Hi0.exe lacks `protect`/`unprotect` or fails.
+        nativeHelperErrDetail = formatSafeSubprocessError(nativeErr, sensitiveValues);
+      }
+    }
+
+    try {
+      const powershellBin = resolveSystem32Binary(
+        ['WindowsPowerShell', 'v1.0', 'powershell.exe'],
+        env,
+      );
+      const script = buildDpapiPowerShellScript(action);
+      const stdout: string | Buffer = execFn(
+        powershellBin,
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
+        {
+          input: inputB64,
+          encoding: 'utf8',
+          stdio: ['pipe', 'pipe', 'pipe'],
+          timeout: resolveTimeoutMs(runtime),
+          windowsHide: true,
+        },
+      );
+
+      return decodeDpapiStdout(action, stdout);
+    } catch (psErr) {
+      if (nativeHelperErrDetail) {
+        const psDetail = formatSafeSubprocessError(psErr, sensitiveValues);
+        const op = action === 'protect' ? 'dpapi-protect' : 'dpapi-unprotect';
+        throw new WindowsVaultProtectionError(
+          op,
+          `Windows DPAPI ${action} failed for vault master key (native helper: ${nativeHelperErrDetail}; powershell fallback: ${psDetail}). Refusing to fall back to plaintext key storage.`,
+          { cause: psErr },
+        );
+      }
+      throw psErr;
+    }
   } catch (err) {
     throw wrapDpapiError(action, err, sensitiveValues);
   }
@@ -570,19 +636,43 @@ async function invokeWindowsDpapiAsync(
     }
 
     const env = resolveEnv(runtime);
-    const powershellBin = resolveSystem32Binary(
-      ['WindowsPowerShell', 'v1.0', 'powershell.exe'],
-      env,
-    );
-    const script = buildDpapiPowerShellScript(action);
-    const stdout = await runExecFileAsync(
-      powershellBin,
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
-      runtime,
-      inputB64,
-    );
+    const helperPath = env.HI0_SECRET_VAULT_HELPER?.trim() || '';
+    let nativeHelperErrDetail: string | null = null;
 
-    return decodeDpapiStdout(action, stdout);
+    if (helperPath && (runtime?.execFile || existsSync(helperPath))) {
+      try {
+        return await invokeNativeDpapiHelperAsync(action, inputB64, helperPath, runtime);
+      } catch (nativeErr) {
+        nativeHelperErrDetail = formatSafeSubprocessError(nativeErr, sensitiveValues);
+      }
+    }
+
+    try {
+      const powershellBin = resolveSystem32Binary(
+        ['WindowsPowerShell', 'v1.0', 'powershell.exe'],
+        env,
+      );
+      const script = buildDpapiPowerShellScript(action);
+      const stdout = await runExecFileAsync(
+        powershellBin,
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
+        runtime,
+        inputB64,
+      );
+
+      return decodeDpapiStdout(action, stdout);
+    } catch (psErr) {
+      if (nativeHelperErrDetail) {
+        const psDetail = formatSafeSubprocessError(psErr, sensitiveValues);
+        const op = action === 'protect' ? 'dpapi-protect' : 'dpapi-unprotect';
+        throw new WindowsVaultProtectionError(
+          op,
+          `Windows DPAPI ${action} failed for vault master key (native helper: ${nativeHelperErrDetail}; powershell fallback: ${psDetail}). Refusing to fall back to plaintext key storage.`,
+          { cause: psErr },
+        );
+      }
+      throw psErr;
+    }
   } catch (err) {
     throw wrapDpapiError(action, err, sensitiveValues);
   }

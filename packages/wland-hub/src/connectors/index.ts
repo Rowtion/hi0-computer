@@ -1,6 +1,7 @@
 import type { FxAgentHostTool } from '@hi0/managed-agent';
 import type { ManagedAgentHost } from '../managed-agent-host.js';
 import { redactSecretText } from '../redaction.js';
+import type { WindowsVaultProtectionRuntime } from '../windows-vault-protection.js';
 import {
   canonicalJson,
   computeConnectorApprovalHash,
@@ -43,6 +44,7 @@ import {
   type ConnectorId,
   type ConnectorPublicSnapshot,
   type ConnectorRuntimeHealth,
+  type ConnectorVaultInitError,
   type GitHubConnectorPublicStatus,
   type GitHubConnectorSecrets,
   type HostConnectorVaultOptions,
@@ -195,6 +197,9 @@ export {
 export interface CreateConnectorSubsystemOptions {
   dataDir?: string;
   masterKey?: Buffer | string;
+  vaultProtection?: WindowsVaultProtectionRuntime;
+  /** When true, defers disk loading and background worker startup until `warmupAsync()` is called. */
+  deferLoad?: boolean;
   githubApiBase?: string;
   githubWebBase?: string;
   gitRemoteBase?: string;
@@ -228,6 +233,8 @@ export interface ConnectorSubsystem {
   broker: ConnectorBroker;
   agentTools: FxAgentHostTool[];
   bindManagedAgentHost: (host: ManagedAgentHost) => void;
+  warmupAsync: () => Promise<void>;
+  getVaultError: () => ConnectorVaultInitError | null;
   close: () => Promise<void>;
 }
 
@@ -271,6 +278,8 @@ export function createConnectorSubsystem(
   const vault = new HostConnectorVault({
     dataDir: options.dataDir,
     masterKey: options.masterKey,
+    vaultProtection: options.vaultProtection,
+    deferLoad: options.deferLoad,
   });
 
   const github = new GitHubAppConnector({
@@ -325,31 +334,52 @@ export function createConnectorSubsystem(
 
   const agentTools = createConnectorAgentTools(broker);
   let unbindHostEvents: (() => void) | null = null;
+  let closed = false;
+  let workersStarted = false;
 
-  const initialSnap = vault.getPublicSnapshot();
-  if (
-    initialSnap.github.connected &&
-    (initialSnap.github.etagPollerEnabled || initialSnap.github.autoTriageMentions)
-  ) {
-    github.startPoller();
-  }
+  function startConfiguredWorkers(): void {
+    if (closed || workersStarted) return;
+    workersStarted = true;
+    const snap = vault.getPublicSnapshot();
+    if (
+      snap.github.connected &&
+      (snap.github.etagPollerEnabled || snap.github.autoTriageMentions)
+    ) {
+      github.startPoller();
+    }
 
-  if (options.autoConnectSlackOnBoot && initialSnap.slack.connected) {
-    void slack.connectSocketMode().catch((err) => {
-      reportConnectorError({
-        vault,
-        connector: 'slack',
-        operation: 'socket.boot_connect',
-        err,
-        fallbackCode: 'SLACK_BOOT_CONNECT_FAILED',
-        onError: options.onError,
+    if (options.autoConnectSlackOnBoot && snap.slack.connected) {
+      void slack.connectSocketMode().catch((err) => {
+        reportConnectorError({
+          vault,
+          connector: 'slack',
+          operation: 'socket.boot_connect',
+          err,
+          fallbackCode: 'SLACK_BOOT_CONNECT_FAILED',
+          onError: options.onError,
+        });
+        slack.scheduleReconnect(err);
       });
-      slack.scheduleReconnect(err);
-    });
+    }
+
+    if (options.autoConnectTelegramOnBoot && snap.telegram.connected) {
+      telegram.startPolling();
+    }
   }
 
-  if (options.autoConnectTelegramOnBoot && initialSnap.telegram.connected) {
-    telegram.startPolling();
+  if (!options.deferLoad) {
+    startConfiguredWorkers();
+  }
+
+  async function warmupAsync(): Promise<void> {
+    if (closed) return;
+    await vault.warmupAsync();
+    if (closed) return;
+    startConfiguredWorkers();
+  }
+
+  function getVaultError(): ConnectorVaultInitError | null {
+    return vault.getInitError();
   }
 
   function bindManagedAgentHost(host: ManagedAgentHost): void {
@@ -570,6 +600,7 @@ export function createConnectorSubsystem(
   }
 
   async function close(): Promise<void> {
+    closed = true;
     unbindHostEvents?.();
     unbindHostEvents = null;
     githubAutonomy.close();
@@ -588,6 +619,8 @@ export function createConnectorSubsystem(
     broker,
     agentTools,
     bindManagedAgentHost,
+    warmupAsync,
+    getVaultError,
     close,
   };
 }
