@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import type { EditorLanguage } from '../src/lib/file-types';
 import {
   createIncrementalCodeHighlightCache,
+  MarkdownImageFallback,
   renderHighlightedCode,
   renderHighlightedCodeIncremental,
   renderMarkdownDocument,
@@ -251,4 +252,94 @@ test('renderHighlightedCodeIncremental matches renderHighlightedCode across 1-by
     renderToStaticMarkup(React.createElement('code', null, resetNodes)),
     renderToStaticMarkup(React.createElement('code', null, renderHighlightedCode('def py(): return 1', 'python'))),
   );
+});
+
+test('renderMarkdownDocument strips optional double-quoted, single-quoted, and parenthesized image titles and angle-bracketed paths', () => {
+  const seenSources: string[] = [];
+  const resolveImageSrc = (rawSrc: string) => {
+    seenSources.push(rawSrc);
+    return `/api/space/file?path=${encodeURIComponent(rawSrc)}`;
+  };
+
+  const md = [
+    '![Revenue chart](../images/chart.png "Quarterly revenue")',
+    '',
+    "Inline ![Sparkline](../images/spark.png 'Trend caption') and ![Diagram](<../images/q4 chart.png> (Parenthesized title)).",
+    '',
+    '![External](https://example.com/pic.png "Remote image")',
+  ].join('\n');
+
+  const html = renderToStaticMarkup(
+    React.createElement('div', null, renderMarkdownDocument(md, { resolveImageSrc })),
+  );
+
+  assert.deepEqual(seenSources, [
+    '../images/chart.png',
+    '../images/spark.png',
+    '../images/q4 chart.png',
+    'https://example.com/pic.png',
+  ]);
+  assert.match(html, /<figure class="hi0-md-figure">/);
+  assert.match(html, /src="\/api\/space\/file\?path=\.\.%2Fimages%2Fchart\.png"/);
+  assert.match(html, /title="Quarterly revenue"/);
+  assert.match(html, /<figcaption class="hi0-md-figcaption">Revenue chart<\/figcaption>/);
+  assert.match(html, /src="\/api\/space\/file\?path=\.\.%2Fimages%2Fspark\.png"/);
+  assert.match(html, /title="Trend caption"/);
+  assert.match(html, /src="\/api\/space\/file\?path=\.\.%2Fimages%2Fq4%20chart\.png"/);
+  assert.match(html, /title="Parenthesized title"/);
+  assert.match(html, /title="Remote image"/);
+});
+
+test('MarkdownImageFallback renders figure and inline fallback markup with alt text, filename, or generic label', () => {
+  const figureWithAlt = renderToStaticMarkup(
+    React.createElement(MarkdownImageFallback, {
+      alt: 'Quarterly revenue trend',
+      rawSrc: '../images/missing-diagram.png',
+      variant: 'figure',
+    }),
+  );
+  assert.match(figureWithAlt, /class="hi0-md-img-fallback hi0-md-img-fallback--figure"/);
+  assert.match(figureWithAlt, /role="img"/);
+  assert.match(figureWithAlt, /Image unavailable: Quarterly revenue trend/);
+
+  const figureWithoutAlt = renderToStaticMarkup(
+    React.createElement(MarkdownImageFallback, {
+      alt: '',
+      rawSrc: '../images/missing%20diagram.png?v=1',
+      variant: 'figure',
+    }),
+  );
+  assert.match(figureWithoutAlt, /Image unavailable: missing diagram\.png/);
+
+  const inlineGeneric = renderToStaticMarkup(
+    React.createElement(MarkdownImageFallback, {
+      alt: '',
+      rawSrc: 'data:image/png;base64,abc',
+      variant: 'inline',
+    }),
+  );
+  assert.match(inlineGeneric, /class="hi0-md-img-fallback hi0-md-img-fallback--inline"/);
+  assert.match(inlineGeneric, /Image unavailable/);
+  assert.doesNotMatch(inlineGeneric, /base64/);
+});
+
+test('renderMarkdownDocument renders Markdown task lists with hi0-md-task and hi0-md-checkbox state attributes', () => {
+  const html = renderToStaticMarkup(
+    React.createElement(
+      'div',
+      null,
+      renderMarkdownDocument(
+        [
+          '- [x] Verify relative image paths',
+          '- [X] Audit plain text log preview',
+          '- [ ] Confirm fallback state for missing assets',
+        ].join('\n'),
+      ),
+    ),
+  );
+  assert.match(html, /<li class="hi0-md-task">/);
+  assert.match(html, /class="hi0-md-checkbox"[^>]*data-checked="true"|data-checked="true"[^>]*class="hi0-md-checkbox"/);
+  assert.match(html, /class="hi0-md-checkbox"[^>]*data-checked="false"|data-checked="false"[^>]*class="hi0-md-checkbox"/);
+  assert.match(html, /Verify relative image paths/);
+  assert.match(html, /Confirm fallback state for missing assets/);
 });

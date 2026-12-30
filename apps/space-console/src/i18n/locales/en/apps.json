@@ -200,6 +200,8 @@
   "activity.rail.liveStatus": "Live activity running",
   "editor.task.completed": "Completed task",
   "editor.task.incomplete": "Incomplete task",
+  "editor.image.unavailable": "Image unavailable",
+  "editor.image.unavailableWithLabel": "Image unavailable: {{label}}",
   "outputs.upload.button": "Upload files",
   "outputs.upload.uploading": "Uploading {{completed}}/{{total}}…",
   "outputs.upload.dropTitle": "Drop files to upload",
