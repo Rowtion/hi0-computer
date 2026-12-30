@@ -231,7 +231,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var window: FullBleedWindow!
     private var containerView: FullBleedContainerView!
     private var unifiedToolbar: NSToolbar?
-    private var webView: FullBleedWebView!
+    private var webView: FullBleedWebView?
     private var hubProcess: Process?
     private var stoppingHubProcess: Process?
     private var hubStopCoordinator = HubStopCoordinator()
@@ -785,9 +785,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             if fullScreen && container.frame != targetBounds {
                 container.frame = targetBounds
             }
-            webView.frame = container.bounds
             container.needsLayout = true
-            webView.needsLayout = true
+            if let webView {
+                webView.frame = container.bounds
+                webView.needsLayout = true
+            }
         }
         syncFullScreenStateToDOM(fullScreen)
     }
@@ -801,7 +803,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             if container.frame != targetBounds {
                 container.frame = targetBounds
             }
-            if webView.frame != container.bounds {
+            if let webView, webView.frame != container.bounds {
                 webView.frame = container.bounds
             }
         }
@@ -1297,7 +1299,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let pathLiteral = path.flatMap { jsonStringLiteral($0) } ?? "null"
         let js = "window.__hi0ResolvePickFolder && window.__hi0ResolvePickFolder(\(idLiteral), \(pathLiteral));"
         DispatchQueue.main.async { [weak self] in
-            self?.webView.evaluateJavaScript(js, completionHandler: nil)
+            self?.webView?.evaluateJavaScript(js, completionHandler: nil)
         }
     }
 
@@ -1404,9 +1406,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.webViewRevealFailsafeWorkItem = nil
-            guard !self.isTerminating, self.webView != nil else { return }
-            if self.webViewRevealGuard.markFailsafeTriggered() || self.webView.isHidden {
-                self.webView.isHidden = false
+            guard !self.isTerminating, let webView = self.webView else { return }
+            if self.webViewRevealGuard.markFailsafeTriggered() || webView.isHidden {
+                webView.isHidden = false
                 self.logShell("revealed webView via failsafe timeout")
             }
         }
@@ -1452,7 +1454,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         guard hubReady else {
             webViewLoadRetryAttempts = 0
-            if webView.isHidden {
+            if webView?.isHidden == true {
                 armWebViewRevealFailsafeIfNeeded()
             }
             return
@@ -1463,7 +1465,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let attempt = webViewLoadRetryAttempts
             let delay = Double(attempt) * 0.6
             logShell("scheduling webView reload retry attempt=\(attempt)/\(maxWebViewLoadRetryAttempts) in \(delay)s")
-            if webView.isHidden {
+            if webView?.isHidden == true {
                 armWebViewRevealFailsafeIfNeeded()
             }
             let work = DispatchWorkItem { [weak self] in
@@ -1830,7 +1832,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func loadHubIntoWindowIfNeeded() {
-        guard webView != nil else { return }
+        guard let webView else { return }
         if hubReady {
             if !webViewLoadedHub && !webViewLoadInFlight {
                 cancelPendingWebViewRetry(resetAttempts: false)
@@ -1849,7 +1851,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return
         }
         ensureWebViewCreated()
-        guard webView != nil else {
+        guard let webView else {
             pendingShowMainWindow = true
             return
         }
@@ -1889,7 +1891,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     ) {
         guard !isTerminating, window != nil else { return }
         ensureWebViewCreated()
-        guard webView != nil else { return }
+        guard let webView else { return }
         if let key = sessionKey, !key.isEmpty {
             lastWakeSessionKey = key
         }
@@ -2306,9 +2308,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     self.webViewLoadedHub = false
                     return
                 }
+                self.ensureWebViewCreated()
+                guard let webView = self.webView else {
+                    self.webViewLoadInFlight = false
+                    self.webViewLoadedHub = false
+                    return
+                }
                 self.webViewLoadInFlight = true
-                self.webView.load(URLRequest(url: self.hubAuthURL))
+                webView.load(URLRequest(url: self.hubAuthURL))
             }
+            return
+        }
+        ensureWebViewCreated()
+        guard let webView else {
+            webViewLoadInFlight = false
+            webViewLoadedHub = false
             return
         }
         webView.load(URLRequest(url: hubAuthURL))
@@ -2355,7 +2369,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func showBootPage() {
-        guard webView != nil else { return }
+        guard let webView else { return }
         webViewLoadInFlight = false
         webViewLoadedHub = false
         let html = bootPageHTML(
@@ -2385,7 +2399,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return
         }
         ensureWebViewCreated()
-        guard webView != nil else {
+        guard let webView else {
             pendingStartupError = (title: title, detail: detail)
             return
         }
