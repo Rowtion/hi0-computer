@@ -43,6 +43,10 @@ import {
   isProtectedSecretControlNode,
 } from './ui-commitment-guard.js';
 import {
+  buildCdpDragCommands,
+  buildCdpDraggableProbeExpression,
+} from './runtime/cdp-drag.js';
+import {
   BATCH_ASSERT_PROBE_EXPRESSION,
   BATCH_ASSERT_PROBE_HELPER_KEY,
   CDP_NAVIGATE_SETTLE_EXPRESSION,
@@ -5231,48 +5235,37 @@ export function createMcpRuntime(options: {
             ptrCdpPort,
           );
         } else if (action === 'drag') {
-          const ex = Math.round(endX ?? x);
-          const ey = Math.round(endY ?? y);
-          const buttonsMask = button === 'right' ? 2 : button === 'middle' ? 4 : 1;
-          const dist = Math.hypot(ex - x, ey - y);
-          const steps = Math.max(4, Math.min(12, Math.ceil(dist / 24)));
-          await cdp(
-            'Input.dispatchMouseEvent',
-            { type: 'mouseMoved', x, y, button: 'none', buttons: 0, pointerType: 'mouse' },
-            targetId,
-            ptrCdpPort,
-          );
-          await cdp(
-            'Input.dispatchMouseEvent',
-            { type: 'mousePressed', x, y, button, buttons: buttonsMask, clickCount: 1, pointerType: 'mouse' },
-            targetId,
-            ptrCdpPort,
-          );
-          await new Promise((r) => setTimeout(r, 25));
-          for (let s = 1; s <= steps; s += 1) {
-            const t = s / steps;
-            await cdp(
-              'Input.dispatchMouseEvent',
-              {
-                type: 'mouseMoved',
-                x: Math.round(x + (ex - x) * t),
-                y: Math.round(y + (ey - y) * t),
-                button,
-                buttons: buttonsMask,
-                pointerType: 'mouse',
-              },
-              targetId,
-              ptrCdpPort,
-            );
-            await new Promise((r) => setTimeout(r, 12));
+          const dragStepDelayMs =
+            typeof input.stepDelayMs === 'number' && Number.isFinite(input.stepDelayMs)
+              ? Math.max(0, Math.min(Math.round(input.stepDelayMs), 60))
+              : 0;
+          const dragCmds = buildCdpDragCommands({ x, y, endX, endY, button });
+          let useSequential = dragStepDelayMs > 0;
+          if (!useSequential) {
+            try {
+              const probe = await evalPage<boolean>(
+                buildCdpDraggableProbeExpression(x, y),
+                targetId,
+                ptrCdpPort,
+              );
+              if (probe.value !== false) {
+                useSequential = true;
+              }
+            } catch {
+              useSequential = true;
+            }
           }
-          await new Promise((r) => setTimeout(r, 25));
-          await cdp(
-            'Input.dispatchMouseEvent',
-            { type: 'mouseReleased', x: ex, y: ey, button, buttons: 0, clickCount: 1, pointerType: 'mouse' },
-            targetId,
-            ptrCdpPort,
-          );
+          if (!useSequential) {
+            await cdpBatchOrSequential(dragCmds, targetId, ptrCdpPort);
+          } else {
+            for (let i = 0; i < dragCmds.length; i += 1) {
+              const cmd = dragCmds[i];
+              await cdp(cmd.method, cmd.params, targetId, ptrCdpPort);
+              if (dragStepDelayMs > 0 && i >= 2 && i < dragCmds.length - 1) {
+                await new Promise((r) => setTimeout(r, dragStepDelayMs));
+              }
+            }
+          }
         } else if (action === 'wheel') {
           const deltaX = typeof input.deltaX === 'number' ? input.deltaX : 0;
           const deltaY = typeof input.deltaY === 'number' ? input.deltaY : 240;
