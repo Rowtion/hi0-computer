@@ -1023,3 +1023,196 @@ createRoot(document.getElementById('root')).render(
     await vite.close();
   }
 });
+
+test('SystemWindow snap, nudge, resize, and preset helpers clamp strictly within work area', async () => {
+  const {
+    computeSystemWindowWorkArea,
+    computeSnappedSystemWindowRect,
+    computeNudgedSystemWindowRect,
+    computeResizedSystemWindowRect,
+    computePresetSystemWindowRect,
+  } = await import('../src/components/SystemWindow');
+  const { WINDOW_NUDGE_STEP, WINDOW_RESIZE_STEP } = await import('../src/lib/window-actions');
+
+  const work = computeSystemWindowWorkArea({ viewportWidth: 1440, viewportHeight: 900 });
+  const minW = 520;
+  const minH = 380;
+
+  // 1. Snap Left / Right / Center stay inside work area with 12px split gap
+  const left = computeSnappedSystemWindowRect('left', work, minW, minH);
+  const right = computeSnappedSystemWindowRect('right', work, minW, minH);
+  assert.equal(left.x, work.x);
+  assert.equal(left.y, work.y);
+  assert.equal(left.height, work.height);
+  assert.equal(right.y, work.y);
+  assert.equal(right.height, work.height);
+  assert.equal(right.x + right.width, work.x + work.width);
+  assert.equal(right.x - (left.x + left.width), 12);
+
+  const centered = computeSnappedSystemWindowRect('center', work, minW, minH, {
+    x: 80,
+    y: 70,
+    width: 800,
+    height: 500,
+  });
+  assert.equal(centered.width, 800);
+  assert.equal(centered.height, 500);
+  assert.equal(centered.x, work.x + Math.round((work.width - 800) / 2));
+  assert.equal(centered.y, work.y + Math.round((work.height - 500) / 2));
+
+  // Snap Right in narrow companion-open work area clamps cleanly without overflowing left or right
+  const narrowWork = computeSystemWindowWorkArea({
+    viewportWidth: 1024,
+    viewportHeight: 768,
+    companionOpen: true,
+    companionSide: 'right',
+  });
+  const narrowRight = computeSnappedSystemWindowRect('right', narrowWork, minW, minH);
+  assert.ok(narrowRight.x >= narrowWork.x);
+  assert.ok(narrowRight.x + narrowRight.width <= narrowWork.x + narrowWork.width);
+
+  // 2. Nudge moves by WINDOW_NUDGE_STEP (48px) and clamps at all 4 work-area edges
+  const baseRect = { x: 200, y: 150, width: 700, height: 480 };
+  const nudgedRight = computeNudgedSystemWindowRect(baseRect, WINDOW_NUDGE_STEP, 0, work, minW, minH);
+  assert.equal(nudgedRight.x, baseRect.x + 48);
+  assert.equal(nudgedRight.y, baseRect.y);
+
+  const nudgedUpClamped = computeNudgedSystemWindowRect(
+    { ...baseRect, y: work.y + 10 },
+    0,
+    -WINDOW_NUDGE_STEP,
+    work,
+    minW,
+    minH,
+  );
+  assert.equal(nudgedUpClamped.y, work.y);
+
+  const nudgedBottomRightClamped = computeNudgedSystemWindowRect(
+    { x: work.x + work.width - 700, y: work.y + work.height - 480, width: 700, height: 480 },
+    WINDOW_NUDGE_STEP,
+    WINDOW_NUDGE_STEP,
+    work,
+    minW,
+    minH,
+  );
+  assert.equal(nudgedBottomRightClamped.x + nudgedBottomRightClamped.width, work.x + work.width);
+  assert.equal(nudgedBottomRightClamped.y + nudgedBottomRightClamped.height, work.y + work.height);
+
+  // 3. Resize adjusts by WINDOW_RESIZE_STEP (64px) and respects minWidth/minHeight & work area bounds
+  const wider = computeResizedSystemWindowRect(baseRect, WINDOW_RESIZE_STEP, 0, work, minW, minH);
+  assert.equal(wider.width, baseRect.width + 64);
+  assert.equal(wider.height, baseRect.height);
+
+  const narrowerClamped = computeResizedSystemWindowRect(
+    { ...baseRect, width: minW + 10 },
+    -WINDOW_RESIZE_STEP,
+    0,
+    work,
+    minW,
+    minH,
+  );
+  assert.equal(narrowerClamped.width, minW);
+
+  const tallerAtBottom = computeResizedSystemWindowRect(
+    { x: work.x + work.width - 700, y: work.y + work.height - 480, width: 700, height: 480 },
+    WINDOW_RESIZE_STEP,
+    WINDOW_RESIZE_STEP,
+    work,
+    minW,
+    minH,
+  );
+  assert.ok(tallerAtBottom.x + tallerAtBottom.width <= work.x + work.width);
+  assert.ok(tallerAtBottom.y + tallerAtBottom.height <= work.y + work.height);
+
+  // 4. Size presets clamp cleanly within work area
+  const compact = computePresetSystemWindowRect(baseRect, 'compact', work, minW, minH);
+  assert.equal(compact.width, 640);
+  assert.equal(compact.height, 480);
+
+  const medium = computePresetSystemWindowRect(baseRect, 'medium', work, minW, minH);
+  assert.equal(medium.width, 960);
+  assert.equal(medium.height, 680);
+
+  const large = computePresetSystemWindowRect(baseRect, 'large', work, minW, minH);
+  assert.equal(large.width, 1280);
+  assert.equal(large.height, work.height); // 820 clamps to 740 work area height
+  assert.ok(large.x >= work.x && large.x + large.width <= work.x + work.width);
+  assert.ok(large.y >= work.y && large.y + large.height <= work.y + work.height);
+});
+
+test('SystemWindow renders titlebar actions menu trigger and ToggleButton maximize aria-pressed semantics', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { I18nProvider } = await import('../src/i18n');
+  const { LiveAnnouncerProvider } = await import('../src/ui');
+  const { SystemWindow } = await import('../src/components/SystemWindow');
+
+  const html = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(
+        LiveAnnouncerProvider,
+        null,
+        React.createElement(SystemWindow, {
+          windowId: 'test-a11y-window',
+          open: true,
+          title: 'Settings',
+          onMinimize: () => {},
+          onClose: () => {},
+          children: React.createElement('div', null, 'Body'),
+        }),
+      ),
+    ),
+  );
+
+  // Window actions trigger button is present inside titlebar controls with menu semantics
+  assert.match(
+    html,
+    /class="hi0-syswin__menu-trigger"[^>]*aria-label="Window actions"/,
+    'Titlebar must render focusable window actions menu trigger with localized aria-label without permanent MoreHorizontal clutter',
+  );
+  assert.doesNotMatch(html, /hi0-syswin__ctrl--menu/, 'Titlebar must not render permanent visible ... icon beside app actions');
+  assert.match(
+    html,
+    /aria-haspopup="menu"/,
+    'Window actions trigger must expose aria-haspopup="menu"',
+  );
+
+  // Maximize control renders via ToggleButton with aria-pressed="false" and stable label "Maximize"
+  assert.match(
+    html,
+    /aria-pressed="false"[^>]*class="hi0-syswin__ctrl"[^>]*aria-label="Maximize"/,
+    'Maximize button must render as ToggleButton with aria-pressed="false" and stable aria-label="Maximize"',
+  );
+
+  // Non-maximizable window omits maximize ToggleButton
+  const nonMaxHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(
+        LiveAnnouncerProvider,
+        null,
+        React.createElement(SystemWindow, {
+          windowId: 'test-a11y-nonmax',
+          open: true,
+          title: 'Quick Look',
+          maximizable: false,
+          onClose: () => {},
+          children: React.createElement('div', null, 'Body'),
+        }),
+      ),
+    ),
+  );
+  assert.doesNotMatch(nonMaxHtml, /aria-pressed=/, 'Non-maximizable window should omit maximize ToggleButton');
+
+  // Verify SystemWindow source wiring for portal menu, keep-open incremental items, and live announcements
+  const src = readFileSync(resolve(consoleRoot, 'src/components/SystemWindow.tsx'), 'utf8');
+  assert.match(src, /<DropdownMenu\.Root[\s\S]*modal=\{false\}/);
+  assert.match(src, /<DropdownMenu\.Portal>\{actionsMenuContent\}<\/DropdownMenu\.Portal>/);
+  assert.match(src, /ev\.preventDefault\(\);\s*handleNudge\(/);
+  assert.match(src, /ev\.preventDefault\(\);\s*handleResizeStep\(/);
+  assert.match(src, /dedupeKey:\s*`syswin:\$\{windowId\}:geometry`/);
+  assert.match(src, /dedupeKey:\s*`syswin:\$\{windowId\}:maximize`/);
+});
