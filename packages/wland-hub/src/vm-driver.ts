@@ -718,6 +718,11 @@ export interface RuntimeSnapshotRestoreTransaction {
   rollback: () => Promise<void>;
 }
 
+export interface RuntimeImageImportTransaction {
+  commit: () => Promise<void>;
+  rollback: () => Promise<void>;
+}
+
 export async function restoreDirectoryTreeStaged(
   snapshotSourceDir: string,
   targetDir: string,

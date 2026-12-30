@@ -43,6 +43,7 @@ import {
   type GuestExecSpec,
   type GuestPythonSpawnOptions,
   type GuestRootSpawnOptions,
+  type RuntimeImageImportTransaction,
   type RuntimeSnapshotRestoreTransaction,
   type VmDriverOptions,
   type VmSnapshotArtifactType,
@@ -1686,6 +1687,114 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     }
 
     this.cleanupOrphanedInstallDirs(staged.stagedInstallDir, staged.previousInstallDir);
+  }
+
+  async stageImageArchive(
+    archivePath: string,
+    signal?: AbortSignal,
+  ): Promise<RuntimeImageImportTransaction> {
+    if (this.localMode) {
+      return {
+        commit: async () => {},
+        rollback: async () => {},
+      };
+    }
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason);
+    }
+
+    const wasRunning = await this.isVmRunning();
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason);
+    }
+
+    // Stage import into a fresh WSL2 distro slot without retiring the previous distro until commit().
+    const staged = await this.stageImportImageArchive(archivePath, signal);
+
+    let finalized: 'commit' | 'rollback' | null = null;
+    let finalizePromise: Promise<void> | null = null;
+
+    const performRollback = async (): Promise<void> => {
+      if (finalized !== null) {
+        if (finalized === 'rollback' && finalizePromise) {
+          await finalizePromise;
+        }
+        return;
+      }
+      finalized = 'rollback';
+      finalizePromise = this.runSerializedLifecycle(async () => {
+        if (this._activeDistroName === staged.stagedDistro) {
+          try {
+            await this.stopAndRemoveGuestUnlocked();
+          } catch {
+            // Ignore
+          }
+        }
+        await this.cleanupFailedStagedImport(staged.stagedDistro, staged.stagedInstallDir);
+        this.writeActiveDistroPointer(staged.previousDistro, staged.previousInstallDir);
+        this._activeDistroName = staged.previousDistro;
+        this._activeInstallDir = staged.previousInstallDir;
+        this.invalidateProbeCache({ keepEngine: true });
+        if (wasRunning) {
+          try {
+            await this.ensureGuestStartedUnlocked();
+          } catch {
+            // Best-effort restart of previous distro
+          }
+        }
+      });
+      await finalizePromise;
+    };
+
+    // Stop (do not unregister) the previous managed distro so the staged distro binds launcher ports cleanly.
+    this.invalidateVerifiedEgressPolicy();
+    this.invalidateStatusCache();
+    this.resetShellDispatcher();
+    if (this.guestEntryProc && this.guestEntryProc.exitCode === null) {
+      killProcessTree(this.guestEntryProc);
+      this.guestEntryProc = null;
+    }
+    this.activeMappedPorts = null;
+    const previousDistroExisted =
+      !staged.listSucceeded ||
+      staged.existingDistros.some(
+        (d) => d.toLowerCase() === staged.previousDistro.toLowerCase(),
+      );
+    if (
+      previousDistroExisted &&
+      staged.previousDistro.toLowerCase() !== staged.stagedDistro.toLowerCase() &&
+      this.isManagedDistroName(staged.previousDistro)
+    ) {
+      try {
+        await this.execWslFn(['--terminate', staged.previousDistro], 20_000, signal);
+      } catch {
+        // Ignore if previous distro was already stopped
+      }
+    }
+
+    if (signal?.aborted) {
+      await performRollback();
+      throw createAbortError(signal.reason);
+    }
+
+    return {
+      commit: async () => {
+        if (finalized !== null) {
+          if (finalized === 'commit' && finalizePromise) {
+            await finalizePromise;
+          }
+          return;
+        }
+        finalized = 'commit';
+        finalizePromise = (async () => {
+          await this.retireOldDistrosAfterSwap(staged);
+        })();
+        await finalizePromise;
+      },
+      rollback: async () => {
+        await performRollback();
+      },
+    };
   }
 
   async loadImageArchive(archivePath: string, signal?: AbortSignal): Promise<void> {

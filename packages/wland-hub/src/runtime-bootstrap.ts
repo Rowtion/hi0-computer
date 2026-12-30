@@ -36,6 +36,7 @@ import {
   createZstdDecompressorStream,
   type EngineDiagnostics,
   type RuntimeImageFormat,
+  type RuntimeImageImportTransaction,
 } from './vm-driver.js';
 
 type RuntimeBootstrapPhase =
@@ -180,6 +181,11 @@ export interface RuntimeBootstrapDriver {
   ensureSystemStarted(signal?: AbortSignal): Promise<void>;
   hasImage(imageRef?: string): Promise<boolean>;
   loadImageArchive(tarPath: string, signal?: AbortSignal): Promise<void>;
+  /** Optional two-phase import that stages a new image without retiring the prior instance until commit(). */
+  stageImageArchive?(
+    tarPath: string,
+    signal?: AbortSignal,
+  ): Promise<RuntimeImageImportTransaction>;
   isPaused?: () => boolean;
   ensureRunning(): Promise<{ vmRunning: boolean; waylandReady: boolean }>;
   /** Optional reset hook used after upgrading an existing local runtime image so the running container is recreated. */
@@ -1292,7 +1298,26 @@ export class RuntimeBootstrapManager {
     gen: number,
   ): Promise<RuntimeBootstrapSnapshot> {
     const isStale = () => signal.aborted || gen !== this.runGeneration;
+    let pendingImport: {
+      tx: RuntimeImageImportTransaction;
+      manifest: RuntimeImageManifest;
+      source: 'staged' | 'bundled' | 'remote';
+      stagedUpdate?: StagedRuntimeUpdateState;
+      remotePartPath?: string;
+      remoteChunksMetaPath?: string;
+    } | null = null;
+    const rollbackPendingImport = async (): Promise<void> => {
+      if (!pendingImport) return;
+      const toRollback = pendingImport.tx;
+      pendingImport = null;
+      try {
+        await toRollback.rollback();
+      } catch {
+        // Best-effort rollback so caller still observes primary failure or cancellation
+      }
+    };
     try {
+      try {
       if (this.state.phase !== 'need_container_cli') {
         this.patch({
           phase: 'checking',
@@ -1563,9 +1588,7 @@ export class RuntimeBootstrapManager {
               );
               importInputPath = decompressedPath;
             }
-            await this.driver.loadImageArchive(importInputPath, signal);
-            importSucceeded = true;
-            const persisted = this.writeInstalledImageState({
+            const stagedManifest: RuntimeImageManifest = {
               image: staged.image,
               arch: staged.arch,
               format: staged.format,
@@ -1577,18 +1600,33 @@ export class RuntimeBootstrapManager {
               ...(staged.uncompressedSizeBytes
                 ? { uncompressedSizeBytes: staged.uncompressedSizeBytes }
                 : {}),
-            });
-            upgradingExistingImage = true;
-            appliedStagedUpdate = true;
-            this.patch({
-              imagePresent: true,
-              installedImageVersion: persisted.version,
-              installedImageSha256: persisted.sha256,
-              backgroundUpdateStatus: 'idle',
-              stagedUpdateReady: false,
-              stagedUpdateVersion: null,
-              stagedUpdateSha256: null,
-            });
+            };
+            if (this.driver.stageImageArchive) {
+              const tx = await this.driver.stageImageArchive(importInputPath, signal);
+              pendingImport = {
+                tx,
+                manifest: stagedManifest,
+                source: 'staged',
+                stagedUpdate: staged,
+              };
+              upgradingExistingImage = true;
+              appliedStagedUpdate = true;
+            } else {
+              await this.driver.loadImageArchive(importInputPath, signal);
+              importSucceeded = true;
+              const persisted = this.writeInstalledImageState(stagedManifest);
+              upgradingExistingImage = true;
+              appliedStagedUpdate = true;
+              this.patch({
+                imagePresent: true,
+                installedImageVersion: persisted.version,
+                installedImageSha256: persisted.sha256,
+                backgroundUpdateStatus: 'idle',
+                stagedUpdateReady: false,
+                stagedUpdateVersion: null,
+                stagedUpdateSha256: null,
+              });
+            }
           } catch (err) {
             if (isStale()) return this.getSnapshot();
             const nextFailedAttempts = (staged.failedImportAttempts ?? 0) + 1;
@@ -1702,13 +1740,22 @@ export class RuntimeBootstrapManager {
           );
           importInputPath = decompressedPath;
         }
-        await this.driver.loadImageArchive(importInputPath, signal);
-        const persisted = this.writeInstalledImageState(manifest);
-        this.patch({
-          imagePresent: true,
-          installedImageVersion: persisted.version,
-          installedImageSha256: persisted.sha256,
-        });
+        if (this.driver.stageImageArchive) {
+          const tx = await this.driver.stageImageArchive(importInputPath, signal);
+          pendingImport = {
+            tx,
+            manifest,
+            source: 'bundled',
+          };
+        } else {
+          await this.driver.loadImageArchive(importInputPath, signal);
+          const persisted = this.writeInstalledImageState(manifest);
+          this.patch({
+            imagePresent: true,
+            installedImageVersion: persisted.version,
+            installedImageSha256: persisted.sha256,
+          });
+        }
       } catch (err) {
         if (isStale()) return this.getSnapshot();
         this.patch({
@@ -2007,14 +2054,25 @@ export class RuntimeBootstrapManager {
           );
           importInputPath = decompressedPath;
         }
-        await this.driver.loadImageArchive(importInputPath, signal);
-        importSucceeded = true;
-        const persisted = this.writeInstalledImageState(manifest);
-        this.patch({
-          imagePresent: true,
-          installedImageVersion: persisted.version,
-          installedImageSha256: persisted.sha256,
-        });
+        if (this.driver.stageImageArchive) {
+          const tx = await this.driver.stageImageArchive(importInputPath, signal);
+          pendingImport = {
+            tx,
+            manifest,
+            source: 'remote',
+            remotePartPath: partPath,
+            remoteChunksMetaPath: chunksMetaPath,
+          };
+        } else {
+          await this.driver.loadImageArchive(importInputPath, signal);
+          importSucceeded = true;
+          const persisted = this.writeInstalledImageState(manifest);
+          this.patch({
+            imagePresent: true,
+            installedImageVersion: persisted.version,
+            installedImageSha256: persisted.sha256,
+          });
+        }
       } catch (err) {
         if (isStale()) return this.getSnapshot();
         if (
@@ -2099,7 +2157,7 @@ export class RuntimeBootstrapManager {
     //    unless the driver already swaps instances atomically during loadImageArchive().
     this.patch({ phase: 'starting_vm', speedBps: 0, etaSec: null });
     try {
-      if (!opts.forceRetry && !upgradingExistingImage && this.driver.isPaused?.()) {
+      if (!opts.forceRetry && !upgradingExistingImage && !pendingImport && this.driver.isPaused?.()) {
         this.patch({
           phase: 'ready',
           ready: true,
@@ -2116,11 +2174,49 @@ export class RuntimeBootstrapManager {
         upgradingExistingImage && this.driver.reset && !this.driver.swapsInstanceOnImport
           ? await this.driver.reset()
           : await this.driver.ensureRunning();
+      if (isStale()) return this.getSnapshot();
       if (!vmStatus.vmRunning) {
         throw new Error('容器未能进入运行态');
       }
       if (!vmStatus.waylandReady) {
         throw new Error('隔离桌面显示服务尚未就绪，请点击重试');
+      }
+      let committedUpdates: Partial<RuntimeBootstrapSnapshot> = {};
+      if (pendingImport) {
+        const committed = pendingImport;
+        pendingImport = null;
+        const persisted = this.writeInstalledImageState(committed.manifest);
+        if (committed.source === 'staged' && committed.stagedUpdate) {
+          this.clearStagedUpdateFiles(committed.stagedUpdate);
+        } else if (committed.source === 'remote') {
+          try {
+            if (committed.remotePartPath) {
+              rmSync(committed.remotePartPath, { force: true });
+            }
+            if (committed.remoteChunksMetaPath) {
+              rmSync(committed.remoteChunksMetaPath, { force: true });
+            }
+          } catch {
+            // Ignore cleanup failure
+          }
+        }
+        try {
+          await committed.tx.commit();
+        } catch {
+          // Best-effort old distro retirement after new distro is already ready
+        }
+        committedUpdates = {
+          installedImageVersion: persisted.version,
+          installedImageSha256: persisted.sha256,
+          ...(committed.source === 'staged'
+            ? {
+                backgroundUpdateStatus: 'idle' as const,
+                stagedUpdateReady: false,
+                stagedUpdateVersion: null,
+                stagedUpdateSha256: null,
+              }
+            : {}),
+        };
       }
       this.patch({
         phase: 'ready',
@@ -2131,6 +2227,7 @@ export class RuntimeBootstrapManager {
         error: null,
         errorCode: null,
         canRetry: false,
+        ...committedUpdates,
       });
       if (
         imageExists &&
@@ -2144,7 +2241,40 @@ export class RuntimeBootstrapManager {
       }
       return this.getSnapshot();
     } catch (err) {
+      const failedPending = pendingImport;
+      await rollbackPendingImport();
       if (isStale()) return this.getSnapshot();
+      if (failedPending?.source === 'staged' && failedPending.stagedUpdate) {
+        // Staged update failed to boot: blacklist failing digest, clear staged files,
+        // and attempt to boot the restored prior local distro to avoid an upgrade boot loop.
+        this.failedStagedImportSha256s.add(failedPending.stagedUpdate.sha256);
+        this.clearStagedUpdateFiles(failedPending.stagedUpdate);
+        this.patch({
+          backgroundUpdateStatus: 'idle',
+          stagedUpdateReady: false,
+          stagedUpdateVersion: null,
+          stagedUpdateSha256: null,
+        });
+        try {
+          const fallbackStatus = await this.driver.ensureRunning();
+          if (isStale()) return this.getSnapshot();
+          if (fallbackStatus.vmRunning && fallbackStatus.waylandReady) {
+            this.patch({
+              phase: 'ready',
+              ready: true,
+              vmPaused: false,
+              imagePresent: true,
+              percent: 100,
+              error: null,
+              errorCode: null,
+              canRetry: false,
+            });
+            return this.getSnapshot();
+          }
+        } catch {
+          if (isStale()) return this.getSnapshot();
+        }
+      }
       this.patch({
         phase: 'error',
         ready: false,
@@ -2156,28 +2286,32 @@ export class RuntimeBootstrapManager {
       });
       return this.getSnapshot();
     }
-    } catch (err) {
-      if (isStale()) return this.getSnapshot();
-      const fallbackErrorCode: RuntimeBootstrapErrorCode =
-        this.state.phase === 'downloading'
-          ? 'DOWNLOAD_FAILED'
-          : this.state.phase === 'verifying'
-            ? 'CHECKSUM_MISMATCH'
-            : this.state.phase === 'importing'
-              ? 'IMPORT_FAILED'
-              : this.state.phase === 'starting_vm'
-                ? 'VM_START_FAILED'
-                : 'ENGINE_START_FAILED';
-      this.patch({
-        phase: 'error',
-        ready: false,
-        error: `初始化运行环境时发生意外错误：${formatErrorMessage(err)}`,
-        errorCode: fallbackErrorCode,
-        canRetry: true,
-        speedBps: 0,
-        etaSec: null,
-      });
-      return this.getSnapshot();
+      } catch (err) {
+        await rollbackPendingImport();
+        if (isStale()) return this.getSnapshot();
+        const fallbackErrorCode: RuntimeBootstrapErrorCode =
+          this.state.phase === 'downloading'
+            ? 'DOWNLOAD_FAILED'
+            : this.state.phase === 'verifying'
+              ? 'CHECKSUM_MISMATCH'
+              : this.state.phase === 'importing'
+                ? 'IMPORT_FAILED'
+                : this.state.phase === 'starting_vm'
+                  ? 'VM_START_FAILED'
+                  : 'ENGINE_START_FAILED';
+        this.patch({
+          phase: 'error',
+          ready: false,
+          error: `初始化运行环境时发生意外错误：${formatErrorMessage(err)}`,
+          errorCode: fallbackErrorCode,
+          canRetry: true,
+          speedBps: 0,
+          etaSec: null,
+        });
+        return this.getSnapshot();
+      }
+    } finally {
+      await rollbackPendingImport();
     }
   }
 
