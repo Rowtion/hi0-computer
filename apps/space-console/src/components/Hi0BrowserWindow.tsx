@@ -27,18 +27,18 @@ import { AppIcon } from '../AppIcon';
 import { ChromeButton, DropdownMenu } from '../ui';
 import { ModalSuspenseFallback } from './ModalSuspenseFallback';
 import { t, useI18n } from '../i18n';
-import { createRafCoalescer } from '../window-layout';
 import { useActionFeedback } from '../lib/action-feedback';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { appendViewerTokenToUrl } from '../lib/hub-auth';
+import { startPointerSession } from '../lib/pointer-session';
 import {
   buildWindowActionMenuItems,
   computeNudgedWindowRect,
   computeResizedWindowRect,
 } from '../lib/window-actions';
 import type { ContextMenuState } from '../SystemContextMenu';
-import { computeSnapRect, type SnapSide } from '../window-layout';
+import { computeMultiEdgeResizeRect, computeSnapRect, type SnapSide } from '../window-layout';
 import {
   buildBrowserTabSnapshotUrl,
   isNewTabBrowserUrl,
@@ -1832,26 +1832,14 @@ export function Hi0BrowserWindow({
       ev.stopPropagation();
       onFocus();
       activePointerCleanupRef.current?.();
-      const startX = ev.clientX;
-      const startY = ev.clientY;
-      let moved = false;
-      const onMove = (mv: PointerEvent) => {
-        if (Math.hypot(mv.clientX - startX, mv.clientY - startY) >= 6) {
-          moved = true;
-        }
-      };
-      const cleanup = () => {
-        window.removeEventListener('pointermove', onMove);
-        window.removeEventListener('pointerup', onUp);
-        window.removeEventListener('pointercancel', cleanup);
-        if (activePointerCleanupRef.current === cleanup) {
-          activePointerCleanupRef.current = null;
-        }
-      };
-      const onUp = () => {
-        const didMove = moved;
-        cleanup();
-        if (!didMove) {
+      const cleanup = startPointerSession({
+        pointerId: ev.pointerId,
+        startX: ev.clientX,
+        startY: ev.clientY,
+        dragThreshold: 6,
+        coalesceFrames: false,
+        onUp: ({ moved }) => {
+          if (moved) return;
           if (totalCanvasCards >= 2) {
             setManualCamera(null);
             onExitWaylandFocusToOverview?.();
@@ -1861,12 +1849,14 @@ export function Hi0BrowserWindow({
           if (!agentControlActive && onParkToDesktop) {
             onParkToDesktop();
           }
-        }
-      };
+        },
+        onEnd: () => {
+          if (activePointerCleanupRef.current === cleanup) {
+            activePointerCleanupRef.current = null;
+          }
+        },
+      });
       activePointerCleanupRef.current = cleanup;
-      window.addEventListener('pointermove', onMove);
-      window.addEventListener('pointerup', onUp);
-      window.addEventListener('pointercancel', cleanup);
       return;
     }
 
@@ -1882,67 +1872,44 @@ export function Hi0BrowserWindow({
     onFocus();
     activePointerCleanupRef.current?.();
 
-    const startX = ev.clientX;
-    const startY = ev.clientY;
     const originCam = activeCameraRef.current;
-    let moved = false;
-
-    const rafBatch = createRafCoalescer<{ clientX: number; clientY: number }>(({ clientX, clientY }) => {
-      const dx = clientX - startX;
-      const dy = clientY - startY;
-      const layout = spatialLayoutRef.current;
-      const stageSize = effectiveStageSizeRef.current;
-      setManualCamera(
-        panSpatialCamera(originCam, dx, dy, {
-          worldWidth: layout.worldWidth,
-          worldHeight: layout.worldHeight,
-          viewportWidth: stageSize.width,
-          viewportHeight: stageSize.height,
-        }),
-      );
-    });
-
-    const onMove = (mv: PointerEvent) => {
-      const dx = mv.clientX - startX;
-      const dy = mv.clientY - startY;
-      if (!moved && Math.hypot(dx, dy) < 5) return;
-      if (!moved) {
-        moved = true;
+    const cleanup = startPointerSession({
+      pointerId: ev.pointerId,
+      startX: ev.clientX,
+      startY: ev.clientY,
+      dragThreshold: 5,
+      onDragStart: () => {
         setIsCanvasPanning(true);
-      }
-      rafBatch.schedule({ clientX: mv.clientX, clientY: mv.clientY });
-    };
-
-    const cleanup = () => {
-      rafBatch.cancel();
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('pointercancel', cleanup);
-      setIsCanvasPanning(false);
-      if (activePointerCleanupRef.current === cleanup) {
-        activePointerCleanupRef.current = null;
-      }
-    };
-
-    const onUp = () => {
-      const didMove = moved;
-      if (didMove) {
-        rafBatch.flush();
-      }
-      cleanup();
-      if (!didMove && isBackgroundDrag) {
-        if (!agentControlActive && onParkToDesktop) {
-          onParkToDesktop();
-          return;
+      },
+      onMove: ({ dx, dy }) => {
+        const layout = spatialLayoutRef.current;
+        const stageSize = effectiveStageSizeRef.current;
+        setManualCamera(
+          panSpatialCamera(originCam, dx, dy, {
+            worldWidth: layout.worldWidth,
+            worldHeight: layout.worldHeight,
+            viewportWidth: stageSize.width,
+            viewportHeight: stageSize.height,
+          }),
+        );
+      },
+      onUp: ({ moved }) => {
+        if (!moved && isBackgroundDrag) {
+          if (!agentControlActive && onParkToDesktop) {
+            onParkToDesktop();
+            return;
+          }
+          setManualCamera(null);
         }
-        setManualCamera(null);
-      }
-    };
-
+      },
+      onEnd: () => {
+        setIsCanvasPanning(false);
+        if (activePointerCleanupRef.current === cleanup) {
+          activePointerCleanupRef.current = null;
+        }
+      },
+    });
     activePointerCleanupRef.current = cleanup;
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-    window.addEventListener('pointercancel', cleanup);
   };
 
   const startDrag = (ev: React.PointerEvent) => {
@@ -1954,39 +1921,27 @@ export function Hi0BrowserWindow({
     if (maximized) return;
     activePointerCleanupRef.current?.();
 
-    const startX = ev.clientX;
-    const startY = ev.clientY;
     const origX = rect.x;
     const origY = rect.y;
     const viewportWidth = window.innerWidth;
     const viewportHeight = window.innerHeight;
 
-    const rafBatch = createRafCoalescer<{ clientX: number; clientY: number }>(({ clientX, clientY }) => {
-      const nextX = Math.max(16, Math.min(viewportWidth - 120, origX + (clientX - startX)));
-      const nextY = Math.max(48, Math.min(viewportHeight - 120, origY + (clientY - startY)));
-      onRectChange({ ...rect, x: nextX, y: nextY });
+    const cleanup = startPointerSession({
+      pointerId: ev.pointerId,
+      startX: ev.clientX,
+      startY: ev.clientY,
+      onMove: ({ dx, dy }) => {
+        const nextX = Math.max(16, Math.min(viewportWidth - 120, origX + dx));
+        const nextY = Math.max(48, Math.min(viewportHeight - 120, origY + dy));
+        onRectChange({ ...rect, x: nextX, y: nextY });
+      },
+      onEnd: () => {
+        if (activePointerCleanupRef.current === cleanup) {
+          activePointerCleanupRef.current = null;
+        }
+      },
     });
-
-    const onMove = (mv: PointerEvent) => {
-      rafBatch.schedule({ clientX: mv.clientX, clientY: mv.clientY });
-    };
-    const cleanup = () => {
-      rafBatch.cancel();
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('pointercancel', cleanup);
-      if (activePointerCleanupRef.current === cleanup) {
-        activePointerCleanupRef.current = null;
-      }
-    };
-    const onUp = () => {
-      rafBatch.flush();
-      cleanup();
-    };
     activePointerCleanupRef.current = cleanup;
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-    window.addEventListener('pointercancel', cleanup);
   };
 
   const startResize = (edges: 'e' | 'w' | 's' | 'se' | 'sw') => (ev: React.PointerEvent) => {
@@ -1995,50 +1950,34 @@ export function Hi0BrowserWindow({
     ev.stopPropagation();
     onFocus();
     activePointerCleanupRef.current?.();
-    const startX = ev.clientX;
-    const startY = ev.clientY;
+
     const orig = { ...rect };
     const viewportWidth = window.innerWidth;
     const viewportHeight = window.innerHeight;
 
-    const rafBatch = createRafCoalescer<{ clientX: number; clientY: number }>(({ clientX, clientY }) => {
-      const dx = clientX - startX;
-      const dy = clientY - startY;
-      let { x, y, width, height } = orig;
-      if (edges.includes('e')) {
-        width = Math.max(320, Math.min(viewportWidth - x - 8, orig.width + dx));
-      }
-      if (edges.includes('w')) {
-        const nextW = Math.max(320, orig.width - dx);
-        x = orig.x + (orig.width - nextW);
-        width = nextW;
-      }
-      if (edges.includes('s')) {
-        height = Math.max(300, Math.min(viewportHeight - y - 96, orig.height + dy));
-      }
-      onRectChange({ x, y, width, height });
+    const cleanup = startPointerSession({
+      pointerId: ev.pointerId,
+      startX: ev.clientX,
+      startY: ev.clientY,
+      onMove: ({ dx, dy }) => {
+        onRectChange(
+          computeMultiEdgeResizeRect(orig, edges, dx, dy, {
+            minWidth: 320,
+            minHeight: 300,
+            bounds: {
+              maxRight: viewportWidth - 8,
+              maxBottom: viewportHeight - 96,
+            },
+          }),
+        );
+      },
+      onEnd: () => {
+        if (activePointerCleanupRef.current === cleanup) {
+          activePointerCleanupRef.current = null;
+        }
+      },
     });
-
-    const onMove = (mv: PointerEvent) => {
-      rafBatch.schedule({ clientX: mv.clientX, clientY: mv.clientY });
-    };
-    const cleanup = () => {
-      rafBatch.cancel();
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('pointercancel', cleanup);
-      if (activePointerCleanupRef.current === cleanup) {
-        activePointerCleanupRef.current = null;
-      }
-    };
-    const onUp = () => {
-      rafBatch.flush();
-      cleanup();
-    };
     activePointerCleanupRef.current = cleanup;
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-    window.addEventListener('pointercancel', cleanup);
   };
 
   const handleSubmitUrl = (ev: React.SubmitEvent<HTMLFormElement>) => {

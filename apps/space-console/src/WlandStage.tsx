@@ -28,6 +28,7 @@ import {
 } from './app-catalog';
 import {
   computeAgentStageWindowFits,
+  computeMultiEdgeResizeRect,
   computeSnapRect,
   computeWaylandDragFrame,
   createRafCoalescer,
@@ -85,6 +86,7 @@ import {
   shouldConnectWaylandDisplay,
 } from './lib/display-lifecycle';
 import { detectNonUsKeymap } from './lib/keyboard-layout';
+import { startPointerSession } from './lib/pointer-session';
 import type { VmLifecycleState } from './stores/hub-status-store';
 import { lazyWithReload } from './lib/lazy-with-reload';
 
@@ -608,81 +610,52 @@ function attachWindowDecorations(
         viewportWidth: hostWidth || window.innerWidth,
         minContentTop: MAXIMIZE_TOP_OFFSET + TITLEBAR_HEIGHT,
       };
-      const pointerId = ev.pointerId;
       let activeSnapZone: DragSnapZone = null;
       let lastLeft = startLeft;
       let lastTop = startTop;
       let hasMoved = false;
-      let finished = false;
-      bar!.setPointerCapture(pointerId);
 
-      const rafBatch = createRafCoalescer<{ clientX: number; clientY: number }>(({ clientX, clientY }) => {
-        const frame = computeWaylandDragFrame(dragSnapshot, clientX, clientY);
-        lastLeft = frame.left;
-        lastTop = frame.top;
-        hasMoved = true;
-        el.style.transform = `translate3d(${frame.translateX}px, ${frame.translateY}px, 0)`;
-        wl.engine.setWindowPosition(viewWin.conn, viewWin.surface, frame.left, frame.top);
-
-        if (frame.snapZone !== activeSnapZone) {
-          activeSnapZone = frame.snapZone;
-          onDragSnapChange(frame.snapZone);
-        }
-      });
-
-      const onMove = (mv: PointerEvent) => {
-        if (mv.pointerId !== pointerId) return;
-        rafBatch.schedule({ clientX: mv.clientX, clientY: mv.clientY });
-      };
-
-      const finish = (shouldFlushAndSnap: boolean) => {
-        if (finished) return;
-        finished = true;
-        bar!.removeEventListener('pointermove', onMove);
-        bar!.removeEventListener('pointerup', onUp);
-        bar!.removeEventListener('pointercancel', onCancel);
-        bar!.removeEventListener('lostpointercapture', onCancel);
-        if (shouldFlushAndSnap) {
-          rafBatch.flush();
-        } else {
-          rafBatch.cancel();
-        }
+      const resetDragVisuals = () => {
         if (hasMoved) {
           el.style.transform = '';
           el.style.left = `${lastLeft}px`;
           el.style.top = `${lastTop}px`;
         }
-        try {
-          bar!.releasePointerCapture(pointerId);
-        } catch {
-          // Ignore
-        }
-        const finalZone = activeSnapZone;
         activeSnapZone = null;
         onDragSnapChange(null);
-        if (shouldFlushAndSnap) {
+      };
+
+      startPointerSession({
+        target: bar!,
+        captureTarget: bar!,
+        pointerId: ev.pointerId,
+        startX,
+        startY,
+        listenLostPointerCapture: true,
+        onMove: ({ clientX, clientY }) => {
+          const frame = computeWaylandDragFrame(dragSnapshot, clientX, clientY);
+          lastLeft = frame.left;
+          lastTop = frame.top;
+          hasMoved = true;
+          el.style.transform = `translate3d(${frame.translateX}px, ${frame.translateY}px, 0)`;
+          wl.engine.setWindowPosition(viewWin.conn, viewWin.surface, frame.left, frame.top);
+
+          if (frame.snapZone !== activeSnapZone) {
+            activeSnapZone = frame.snapZone;
+            onDragSnapChange(frame.snapZone);
+          }
+        },
+        onUp: () => {
+          const finalZone = activeSnapZone;
+          resetDragVisuals();
           if (finalZone === 'left' || finalZone === 'right') {
             onSnapKey(viewWin.key, finalZone);
           } else if (finalZone === 'maximize') {
             applyMaximizeToggle(true);
           }
-        }
-      };
-
-      const onUp = (up: PointerEvent) => {
-        if (up.pointerId !== pointerId) return;
-        finish(true);
-      };
-
-      const onCancel = (cancelEv: PointerEvent) => {
-        if (cancelEv.pointerId !== pointerId) return;
-        finish(false);
-      };
-
-      bar!.addEventListener('pointermove', onMove);
-      bar!.addEventListener('pointerup', onUp);
-      bar!.addEventListener('pointercancel', onCancel);
-      bar!.addEventListener('lostpointercapture', onCancel);
+        },
+        onCancel: resetDragVisuals,
+      });
     });
 
     el.appendChild(bar);
@@ -698,49 +671,22 @@ function attachWindowDecorations(
         current?.raise();
         if (current?.maximized || current?.fullscreen) return;
 
-        const startX = ev.clientX;
-        const startY = ev.clientY;
-        const startW = el.offsetWidth;
-        const startH = el.offsetHeight;
-        const pointerId = ev.pointerId;
-        let lastW = startW;
-        let lastH = startH;
-        let queued = false;
-        handle.setPointerCapture(pointerId);
-
-        const onMove = (mv: PointerEvent) => {
-          if (mv.pointerId !== pointerId) return;
-          if (edge === 'e' || edge === 'se') {
-            lastW = Math.max(320, startW + (mv.clientX - startX));
-          }
-          if (edge === 's' || edge === 'se') {
-            lastH = Math.max(220, startH + (mv.clientY - startY));
-          }
-          if (!queued) {
-            queued = true;
-            requestAnimationFrame(() => {
-              queued = false;
-              wl.engine.requestResize(viewWin.conn, viewWin.surface, lastW, lastH);
+        const origin = { x: 0, y: 0, width: el.offsetWidth, height: el.offsetHeight };
+        startPointerSession({
+          target: handle,
+          captureTarget: handle,
+          pointerId: ev.pointerId,
+          startX: ev.clientX,
+          startY: ev.clientY,
+          listenLostPointerCapture: true,
+          onMove: ({ dx, dy }) => {
+            const next = computeMultiEdgeResizeRect(origin, edge, dx, dy, {
+              minWidth: 320,
+              minHeight: 220,
             });
-          }
-        };
-
-        const onUp = (up: PointerEvent) => {
-          if (up.pointerId !== pointerId) return;
-          handle.removeEventListener('pointermove', onMove);
-          handle.removeEventListener('pointerup', onUp);
-          handle.removeEventListener('pointercancel', onUp);
-          wl.engine.requestResize(viewWin.conn, viewWin.surface, lastW, lastH);
-          try {
-            handle.releasePointerCapture(pointerId);
-          } catch {
-            // Ignore
-          }
-        };
-
-        handle.addEventListener('pointermove', onMove);
-        handle.addEventListener('pointerup', onUp);
-        handle.addEventListener('pointercancel', onUp);
+            wl.engine.requestResize(viewWin.conn, viewWin.surface, next.width, next.height);
+          },
+        });
       });
       el.appendChild(handle);
     }
