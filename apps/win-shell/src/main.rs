@@ -1391,10 +1391,19 @@ fn spawn_hub_crash_monitor(
                         }
                         None
                     }
-                    Ok(Some(status)) => {
+                    exited => {
+                        let exit_code = match exited {
+                            Ok(Some(status)) => status.code(),
+                            Err(err) => {
+                                log_shell(&format!("hi0-hub monitor try_wait error: {err}"));
+                                None
+                            }
+                            Ok(None) => unreachable!(),
+                        };
                         guard.child = None;
                         guard.shell_owns_hub = false;
                         guard.loaded = false;
+                        guard.listening_signal.notify();
                         if ctx.terminating.load(Ordering::SeqCst) {
                             return;
                         }
@@ -1402,21 +1411,7 @@ fn spawn_hub_crash_monitor(
                         if let HubCrashAction::Restart { attempt, .. } = action {
                             guard.restart_attempts = attempt;
                         }
-                        Some((status.code(), action))
-                    }
-                    Err(err) => {
-                        log_shell(&format!("hi0-hub monitor try_wait error: {err}"));
-                        guard.child = None;
-                        guard.shell_owns_hub = false;
-                        guard.loaded = false;
-                        if ctx.terminating.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        let action = plan_hub_crash_recovery(guard.restart_attempts);
-                        if let HubCrashAction::Restart { attempt, .. } = action {
-                            guard.restart_attempts = attempt;
-                        }
-                        Some((None, action))
+                        Some((exit_code, action))
                     }
                 }
             };
@@ -1740,6 +1735,8 @@ enum HubReadinessOutcome {
     TimedOut,
 }
 
+const HUB_LISTENING_SIGNAL_FALLBACK_DELAY: Duration = Duration::from_millis(2_500);
+
 #[allow(clippy::too_many_arguments)]
 fn wait_for_hub_readiness<P>(
     port: u16,
@@ -1755,44 +1752,62 @@ fn wait_for_hub_readiness<P>(
 where
     P: FnMut(u16) -> Option<HubStatusProbe>,
 {
-    for attempt in 0..max_attempts {
-        if terminating.load(Ordering::SeqCst) {
-            return HubReadinessOutcome::Cancelled;
-        }
-        if let Some(gen) = tracked_gen {
-            let still_running = {
-                let g = hub_state.lock().unwrap();
-                g.hub_generation == gen && g.child.is_some()
-            };
-            if !still_running {
-                // Crash monitor, manual retry, or shutdown took over this Hub lifecycle
+    let is_cancelled = || {
+        terminating.load(Ordering::SeqCst)
+            || tracked_gen.is_some_and(|gen| {
+                let mut g = hub_state.lock().unwrap();
+                g.hub_generation != gen
+                    || !g
+                        .child
+                        .as_mut()
+                        .is_some_and(|ch| matches!(ch.try_wait(), Ok(None)))
+            })
+    };
+    if is_cancelled() {
+        return HubReadinessOutcome::Cancelled;
+    }
+    if max_attempts == 0 {
+        return HubReadinessOutcome::TimedOut;
+    }
+
+    let mut remaining_attempts = max_attempts;
+    if wait_for_signal_first {
+        let max_budget = poll_interval.saturating_mul(max_attempts.min(u32::MAX as usize) as u32);
+        let started = Instant::now();
+        let fallback_deadline = started + HUB_LISTENING_SIGNAL_FALLBACK_DELAY.min(max_budget / 4);
+        while let Some(rem) = fallback_deadline.checked_duration_since(Instant::now()) {
+            if rem.is_zero() {
+                break;
+            }
+            let signaled = listening_signal.wait_timeout(rem.min(poll_interval));
+            if is_cancelled() {
                 return HubReadinessOutcome::Cancelled;
             }
+            if signaled {
+                break;
+            }
         }
-        if wait_for_signal_first || attempt > 0 {
+        if !poll_interval.is_zero() {
+            let used = (started.elapsed().as_nanos() / poll_interval.as_nanos()) as usize;
+            remaining_attempts = max_attempts.saturating_sub(used).max(1);
+        }
+    }
+
+    for attempt in 0..remaining_attempts {
+        if attempt > 0 {
             listening_signal.wait_timeout(poll_interval);
-            if terminating.load(Ordering::SeqCst) {
+            if is_cancelled() {
                 return HubReadinessOutcome::Cancelled;
-            }
-            if let Some(gen) = tracked_gen {
-                let still_running = {
-                    let g = hub_state.lock().unwrap();
-                    g.hub_generation == gen && g.child.is_some()
-                };
-                if !still_running {
-                    return HubReadinessOutcome::Cancelled;
-                }
             }
         }
         if let Some(probe) = probe_status(port) {
             return HubReadinessOutcome::Ready(probe);
         }
+        if is_cancelled() {
+            return HubReadinessOutcome::Cancelled;
+        }
     }
-    if terminating.load(Ordering::SeqCst) {
-        HubReadinessOutcome::Cancelled
-    } else {
-        HubReadinessOutcome::TimedOut
-    }
+    HubReadinessOutcome::TimedOut
 }
 
 fn run_hub_bootstrap(
@@ -6694,4 +6709,6 @@ mod tests {
             Some(1)
         );
     }
+
+    mod hub_readiness_tests;
 }

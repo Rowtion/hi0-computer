@@ -1253,6 +1253,7 @@ fn pump_hub_stdout_reader<R, W, F>(
             Err(_) => break,
         }
     }
+    listening_signal.notify();
 }
 
 fn open_hub_log_append(path: &Path) -> std::io::Result<fs::File> {
@@ -1604,6 +1605,19 @@ mod tests {
         assert!(log_text.contains("[hi0-hub] listening on http://127.0.0.1:1108"));
         assert!(log_text.contains("[hi0-hub] ready"));
         assert!(!log_text.contains(HI0_SHELL_CMD_PREFIX));
+    }
+
+    #[test]
+    fn stdout_reader_notifies_listening_signal_on_eof_without_listening_line() {
+        let signal = HubListeningSignal::new();
+        let mut logged = Vec::<u8>::new();
+        pump_hub_stdout_reader(
+            Cursor::new(b"[hi0-hub] fatal startup error\n".as_slice()),
+            Some(&mut logged),
+            &signal,
+            &|_| {},
+        );
+        assert!(signal.wait_timeout(Duration::from_millis(10)));
     }
 
     #[test]
