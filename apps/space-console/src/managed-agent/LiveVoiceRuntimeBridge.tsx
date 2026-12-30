@@ -37,7 +37,7 @@ export interface LiveVoiceRuntimeState {
 }
 
 export interface LiveVoiceRuntimeController {
-  prepareBootstrapAudio: (opts?: { silent?: boolean }) => void;
+  prepareBootstrapAudio: (opts?: { silent?: boolean; skipHubPrewarm?: boolean }) => void;
   cancelBootstrapAudioPrep: () => void;
   prewarmMic: (opts?: { force?: boolean; ttlMs?: number }) => void;
   cancelPrewarmMic: () => void;
