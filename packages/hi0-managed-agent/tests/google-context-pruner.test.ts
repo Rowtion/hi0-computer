@@ -4,6 +4,7 @@ import {
   HARD_CLEARED_TOOL_RESULT_PLACEHOLDER,
   HISTORICAL_IMAGE_OMITTED_PLACEHOLDER,
   pruneGoogleInteractionsInput,
+  type GoogleContextPruningMode,
 } from '../src/google-context-pruner.js';
 import {
   classifyGoogleInteractionsError,
@@ -90,6 +91,7 @@ describe('pruneGoogleInteractionsInput (OpenClaw/Hermes-aligned wire pruner)', (
     const raw = [...turn1, ...turn2, ...turn3, ...turn4, ...turn5];
 
     const res = pruneGoogleInteractionsInput(raw, {
+      pruningMode: 'sliding',
       keepRecentTurns: 3,
       softTrimThresholdChars: 20_000,
       hardClearThresholdChars: 200_000,
@@ -134,6 +136,7 @@ describe('pruneGoogleInteractionsInput (OpenClaw/Hermes-aligned wire pruner)', (
     ];
 
     const res = pruneGoogleInteractionsInput(raw, {
+      pruningMode: 'sliding',
       keepRecentTurns: 3,
       softTrimThresholdChars: 10_000,
       hardClearThresholdChars: 25_000,
@@ -281,6 +284,7 @@ describe('pruneGoogleInteractionsInput (OpenClaw/Hermes-aligned wire pruner)', (
     let res;
     try {
       res = pruneGoogleInteractionsInput(raw, {
+        pruningMode: 'sliding',
         keepRecentTurns: 2,
         maxRetainedScreenshots: 2,
         softTrimThresholdChars: 15_000,
@@ -308,6 +312,425 @@ describe('pruneGoogleInteractionsInput (OpenClaw/Hermes-aligned wire pruner)', (
     const tailOffset = turn1.length + turn2.length;
     assert.strictEqual(res.items[tailOffset], raw[tailOffset]);
     assert.strictEqual(res.items[tailOffset + turn3.length], raw[tailOffset + turn3.length]);
+  });
+
+  it('quantizes protectedStartIndex into causal turn epochs across turns 1..11 (keepRecentTurns=3) for byte-identical prefixes', () => {
+    const turns = Array.from({ length: 11 }, (_, idx) =>
+      makeTurnItems(idx + 1, {
+        toolOutputChars: 10_000,
+        withImage: true,
+        htmlArgChars: idx % 2 === 0 ? 8_000 : undefined,
+      }),
+    );
+
+    const resultsByTurn: Array<{
+      turn: number;
+      items: unknown[];
+      protectedTurnCount: number;
+      protectedStartIndex: number;
+      strippedImages: number;
+      softTrimmedToolResults: number;
+    }> = [];
+
+    const history: unknown[] = [];
+    const turnOffsets: number[] = [];
+    for (let t = 1; t <= 11; t += 1) {
+      turnOffsets.push(history.length);
+      history.push(...turns[t - 1]!);
+
+      // Default mode is `'epoch'`, with `turnEpochSize` defaulting to `keepRecentTurns` (3).
+      // Use maxRetainedScreenshots=5 (matching createGoogleInteractionsFetch) so Pass 1b
+      // does not fold mid-epoch during this 1-image-per-turn trace.
+      const res = pruneGoogleInteractionsInput(history, {
+        keepRecentTurns: 3,
+        maxRetainedScreenshots: 5,
+        softTrimThresholdChars: 24_000,
+        hardClearThresholdChars: 500_000,
+      });
+
+      const expectedPrunedTurns = Math.floor(Math.max(0, t - 3) / 3) * 3;
+      const expectedProtectedStart = expectedPrunedTurns > 0 ? turnOffsets[expectedPrunedTurns]! : 0;
+      assert.equal(res.totalTurns, t);
+      assert.equal(res.protectedTurnCount, t - expectedPrunedTurns);
+
+      // Purity & determinism check: repeated call on identical input yields identical serialized output.
+      const repeat = pruneGoogleInteractionsInput(history, {
+        keepRecentTurns: 3,
+        maxRetainedScreenshots: 5,
+        softTrimThresholdChars: 24_000,
+        hardClearThresholdChars: 500_000,
+      });
+      assert.equal(JSON.stringify(repeat.items), JSON.stringify(res.items));
+
+      resultsByTurn.push({
+        turn: t,
+        items: res.items,
+        protectedTurnCount: res.protectedTurnCount,
+        protectedStartIndex: expectedProtectedStart,
+        strippedImages: res.strippedImages,
+        softTrimmedToolResults: res.softTrimmedToolResults,
+      });
+    }
+
+    const assertByteIdenticalPrefix = (earlierTurn: number, laterTurn: number) => {
+      const earlier = resultsByTurn[earlierTurn - 1]!;
+      const later = resultsByTurn[laterTurn - 1]!;
+      assert.equal(
+        later.protectedStartIndex,
+        earlier.protectedStartIndex,
+        `turns ${earlierTurn} and ${laterTurn} should share protectedStartIndex`,
+      );
+      // Both the pruned prefix `0..protectedStartIndex-1` AND the full prior-turn prefix stay byte-identical.
+      assert.equal(
+        JSON.stringify(later.items.slice(0, later.protectedStartIndex)),
+        JSON.stringify(earlier.items.slice(0, earlier.protectedStartIndex)),
+        `pruned prefix before protectedStartIndex must be byte-identical between turns ${earlierTurn} and ${laterTurn}`,
+      );
+      assert.equal(
+        JSON.stringify(later.items.slice(0, earlier.items.length)),
+        JSON.stringify(earlier.items),
+        `full serialized prefix must be byte-identical between turns ${earlierTurn} and ${laterTurn}`,
+      );
+    };
+
+    // Epoch 1 (turns 1..5): protectedStartIndex stays 0 across turns 4 and 5 (no pruning yet).
+    assert.equal(resultsByTurn[3]!.strippedImages, 0);
+    assert.equal(resultsByTurn[4]!.strippedImages, 0);
+    assertByteIdenticalPrefix(4, 5);
+
+    // Epoch 2 (turns 6..8): turns 1..3 pruned once at turn 6; byte-identical across turns 6, 7, 8.
+    assert.equal(resultsByTurn[5]!.strippedImages, 6);
+    assert.equal(resultsByTurn[5]!.softTrimmedToolResults, 3);
+    assertByteIdenticalPrefix(6, 7);
+    assertByteIdenticalPrefix(7, 8);
+
+    // Epoch 3 (turns 9..11): turns 1..6 pruned at turn 9; byte-identical across turns 9, 10, 11.
+    assert.equal(resultsByTurn[8]!.strippedImages, 12);
+    assert.equal(resultsByTurn[8]!.softTrimmedToolResults, 6);
+    assertByteIdenticalPrefix(9, 10);
+    assertByteIdenticalPrefix(10, 11);
+  });
+
+  it('packs Pass 1b screenshots into forward causal epochs in epoch mode instead of sliding one per step', () => {
+    const bigImg = 'I'.repeat(10_000);
+    const items: unknown[] = [{ type: 'user_input', content: [{ type: 'text', text: 'Visual turn' }] }];
+    const epochDivergedSteps: number[] = [];
+    const slidingDivergedSteps: number[] = [];
+    let prevEpoch: unknown[] | null = null;
+    let prevSliding: unknown[] | null = null;
+
+    for (let step = 1; step <= 9; step += 1) {
+      items.push({
+        type: 'function_result',
+        call_id: `shot_${step}`,
+        name: 'hi0_screenshot',
+        result: { content: `shot ${step}`, images: [{ mimeType: 'image/jpeg', data: bigImg }] },
+      });
+
+      const epochRes = pruneGoogleInteractionsInput(items, {
+        keepRecentTurns: 3,
+        maxRetainedScreenshots: 3,
+      });
+      const slidingRes = pruneGoogleInteractionsInput(items, {
+        pruningMode: 'sliding',
+        keepRecentTurns: 3,
+        maxRetainedScreenshots: 3,
+      });
+
+      if (prevEpoch !== null) {
+        const matches =
+          JSON.stringify(epochRes.items.slice(0, prevEpoch.length)) === JSON.stringify(prevEpoch);
+        if (!matches) epochDivergedSteps.push(step);
+      }
+      if (prevSliding !== null) {
+        const matches =
+          JSON.stringify(slidingRes.items.slice(0, prevSliding.length)) ===
+          JSON.stringify(prevSliding);
+        if (!matches) slidingDivergedSteps.push(step);
+      }
+
+      prevEpoch = epochRes.items;
+      prevSliding = slidingRes.items;
+    }
+
+    // Forward epoch packing with cap=3 packs [1,2,3], [4,5,6], [7,8,9] -> diverges ONLY at steps 4 and 7.
+    assert.deepEqual(epochDivergedSteps, [4, 7]);
+    // Legacy sliding mode evicts on every step after step 3 -> diverges at steps 4, 5, 6, 7, 8, 9.
+    assert.deepEqual(slidingDivergedSteps, [4, 5, 6, 7, 8, 9]);
+  });
+
+  it('batch-clears all eligible historical function_result items once above 80,000 chars so 10 appended tool steps inside turn 6 cause zero prefix mutations', () => {
+    const buildHistoryUpToTurn6 = () => {
+      const items: unknown[] = [];
+      // Turns 1..3 (will fall into 0..protectedStartIndex-1 once turn 6 starts) each have
+      // 3 tool results of 3,500 chars (below 4,000 soft-trim max so Pass 2 preserves them,
+      // leaving 9 eligible function_result items for Pass 3).
+      for (let t = 1; t <= 3; t += 1) {
+        items.push({ type: 'user_input', content: [{ type: 'text', text: `User turn ${t}` }] });
+        for (let s = 1; s <= 3; s += 1) {
+          const callId = `t${t}_s${s}`;
+          items.push(
+            { type: 'function_call', id: callId, name: 'hi0_execute', arguments: { step: s } },
+            {
+              type: 'function_result',
+              call_id: callId,
+              name: 'hi0_execute',
+              result: { content: `RES_${callId}_` + 'R'.repeat(3_500) },
+              is_error: false,
+            },
+          );
+        }
+        items.push({ type: 'model_output', content: [{ type: 'text', text: `Reply ${t}` }] });
+      }
+      // Turns 4..5 (protected) hold enough chars so turn 6 starts > 80,000 chars total.
+      for (let t = 4; t <= 5; t += 1) {
+        items.push(...makeTurnItems(t, { toolOutputChars: 24_000 }));
+      }
+      // Start turn 6 with an initial tool step pushing total > 80,000 chars.
+      items.push(
+        { type: 'user_input', content: [{ type: 'text', text: 'User turn 6' }] },
+        { type: 'function_call', id: 't6_s0', name: 'hi0_execute', arguments: { step: 0 } },
+        {
+          type: 'function_result',
+          call_id: 't6_s0',
+          name: 'hi0_execute',
+          result: { content: 'X'.repeat(6_000) },
+          is_error: false,
+        },
+      );
+      return items;
+    };
+
+    const history = buildHistoryUpToTurn6();
+    const initialEpoch = pruneGoogleInteractionsInput(history, {
+      keepRecentTurns: 3,
+      hardClearThresholdChars: 80_000,
+    });
+    assert.ok(initialEpoch.estimatedCharsBefore > 80_000);
+    // All 9 historical function_result items in turns 1..3 are cleared in one batch.
+    assert.equal(initialEpoch.hardClearedToolResults, 9);
+
+    let prevEpochItems = initialEpoch.items;
+    let epochPrefixMutations = 0;
+
+    let prevSlidingItems = pruneGoogleInteractionsInput(history, {
+      pruningMode: 'sliding',
+      keepRecentTurns: 3,
+      hardClearThresholdChars: 80_000,
+    }).items;
+    let slidingPrefixMutations = 0;
+
+    for (let step = 1; step <= 10; step += 1) {
+      history.push(
+        { type: 'function_call', id: `t6_s${step}`, name: 'hi0_execute', arguments: { step } },
+        {
+          type: 'function_result',
+          call_id: `t6_s${step}`,
+          name: 'hi0_execute',
+          result: { content: `STEP_${step}_` + 'Y'.repeat(3_500) },
+          is_error: false,
+        },
+      );
+
+      const curEpoch = pruneGoogleInteractionsInput(history, {
+        keepRecentTurns: 3,
+        hardClearThresholdChars: 80_000,
+      });
+      if (
+        JSON.stringify(curEpoch.items.slice(0, prevEpochItems.length)) !==
+        JSON.stringify(prevEpochItems)
+      ) {
+        epochPrefixMutations += 1;
+      }
+      prevEpochItems = curEpoch.items;
+
+      const curSliding = pruneGoogleInteractionsInput(history, {
+        pruningMode: 'sliding',
+        keepRecentTurns: 3,
+        hardClearThresholdChars: 80_000,
+      });
+      if (
+        JSON.stringify(curSliding.items.slice(0, prevSlidingItems.length)) !==
+        JSON.stringify(prevSlidingItems)
+      ) {
+        slidingPrefixMutations += 1;
+      }
+      prevSlidingItems = curSliding.items;
+    }
+
+    assert.equal(
+      epochPrefixMutations,
+      0,
+      'epoch mode must produce zero prefix mutations across 10 appended tool steps after initial Pass 3 batch clear',
+    );
+    assert.ok(
+      slidingPrefixMutations >= 5,
+      `expected sliding mode to mutate prefix repeatedly above 80,000 chars, saw ${slidingPrefixMutations}`,
+    );
+  });
+
+  it('makes zero Object.entries calls and preserves exact counters and char tracking in default epoch mode', () => {
+    const bigShot = 'S'.repeat(8_000);
+    const turn1 = makeTurnItems(1, { toolOutputChars: 25_000, withImage: true, htmlArgChars: 10_000 });
+    const turn2 = makeTurnItems(2, { toolOutputChars: 25_000, withImage: true });
+    const turn3 = [
+      ...makeTurnItems(3, { toolOutputChars: 15_000, withImage: true }),
+      {
+        type: 'function_result',
+        call_id: 'shot_3a',
+        name: 'hi0_screenshot',
+        result: { content: 'shot 3a', images: [{ mimeType: 'image/jpeg', data: bigShot }] },
+      },
+      {
+        type: 'function_result',
+        call_id: 'shot_3b',
+        name: 'hi0_screenshot',
+        result: { content: 'shot 3b', images: [{ mimeType: 'image/jpeg', data: bigShot }] },
+      },
+    ];
+    const turn4 = [
+      ...makeTurnItems(4, { toolOutputChars: 15_000, withImage: true }),
+      {
+        type: 'function_result',
+        call_id: 'shot_4a',
+        name: 'hi0_screenshot',
+        result: { content: 'shot 4a', images: [{ mimeType: 'image/jpeg', data: bigShot }] },
+      },
+    ];
+    const raw = [...turn1, ...turn2, ...turn3, ...turn4];
+
+    const referenceEstimate = (value: unknown, depth = 0): number => {
+      if (depth > 8 || value === null || value === undefined) return 4;
+      if (typeof value === 'string') return value.length;
+      if (typeof value === 'number' || typeof value === 'boolean') return 8;
+      if (Array.isArray(value)) {
+        let sum = 2;
+        for (let i = 0; i < value.length; i += 1) {
+          sum += referenceEstimate(value[i], depth + 1) + 1;
+        }
+        return sum;
+      }
+      if (typeof value === 'object') {
+        let sum = 2;
+        for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+          sum += k.length + 3 + referenceEstimate(v, depth + 1);
+        }
+        return sum;
+      }
+      return 8;
+    };
+
+    const expectedBefore = referenceEstimate(raw);
+
+    const origEntries = Object.entries;
+    let entriesCalls = 0;
+    Object.entries = ((...args: Parameters<typeof Object.entries>) => {
+      entriesCalls += 1;
+      return origEntries(...args);
+    }) as typeof Object.entries;
+    let res;
+    try {
+      res = pruneGoogleInteractionsInput(raw, {
+        keepRecentTurns: 2,
+        maxRetainedScreenshots: 2,
+        softTrimThresholdChars: 15_000,
+        hardClearThresholdChars: 30_000,
+      });
+    } finally {
+      Object.entries = origEntries;
+    }
+
+    const expectedAfter = referenceEstimate(res.items);
+
+    assert.equal(entriesCalls, 0);
+    assert.equal(res.modified, true);
+    assert.equal(res.totalTurns, 4);
+    assert.equal(res.protectedTurnCount, 2);
+    assert.equal(res.strippedImages, 4);
+    // 5 protected screenshots packed into epochs of 2 -> [0,1], [2,3], [4] -> 4 folded, newest retained.
+    assert.equal(res.foldedScreenshots, 4);
+    assert.equal(res.softTrimmedToolResults, 2);
+    assert.equal(res.softTrimmedCallArgs, 1);
+    assert.equal(res.hardClearedToolResults, 2);
+    assert.equal(res.estimatedCharsBefore, expectedBefore);
+    assert.equal(res.estimatedCharsAfter, expectedAfter);
+  });
+
+  it('benchmark harness: improves prefix cache-hit rate over a 10-turn, 5-step-per-turn trace compared to sliding mode', () => {
+    const runTrace = (pruningMode: GoogleContextPruningMode) => {
+      const history: unknown[] = [];
+      let prevItems: unknown[] | null = null;
+      let transitions = 0;
+      let cacheHits = 0;
+
+      for (let turn = 1; turn <= 10; turn += 1) {
+        history.push({
+          type: 'user_input',
+          content: [{ type: 'text', text: `Turn ${turn} prompt` }],
+        });
+        for (let step = 1; step <= 5; step += 1) {
+          const callId = `t${turn}_s${step}`;
+          history.push(
+            { type: 'thought', signature: `sig_${callId}` },
+            {
+              type: 'function_call',
+              id: callId,
+              name: 'hi0_execute',
+              arguments: { turn, step },
+            },
+            {
+              type: 'function_result',
+              call_id: callId,
+              name: 'hi0_execute',
+              result: {
+                content: `OUT_${callId}_` + 'Z'.repeat(3_500),
+              },
+              is_error: false,
+            },
+          );
+
+          const res = pruneGoogleInteractionsInput(history, {
+            pruningMode,
+            keepRecentTurns: 3,
+            softTrimThresholdChars: 24_000,
+            hardClearThresholdChars: 80_000,
+          });
+
+          if (prevItems !== null) {
+            transitions += 1;
+            const hit =
+              res.items.length >= prevItems.length &&
+              JSON.stringify(res.items.slice(0, prevItems.length)) === JSON.stringify(prevItems);
+            if (hit) cacheHits += 1;
+          }
+          prevItems = res.items;
+        }
+        history.push({
+          type: 'model_output',
+          content: [{ type: 'text', text: `Turn ${turn} summary` }],
+        });
+      }
+
+      return {
+        transitions,
+        cacheHits,
+        hitRate: cacheHits / transitions,
+      };
+    };
+
+    const slidingStats = runTrace('sliding');
+    const epochStats = runTrace('epoch');
+
+    assert.equal(slidingStats.transitions, 49);
+    assert.equal(epochStats.transitions, 49);
+    assert.ok(
+      epochStats.cacheHits > slidingStats.cacheHits + 10,
+      `Expected epoch mode (${epochStats.cacheHits}/${epochStats.transitions} = ${(epochStats.hitRate * 100).toFixed(1)}%) to substantially outperform sliding mode (${slidingStats.cacheHits}/${slidingStats.transitions} = ${(slidingStats.hitRate * 100).toFixed(1)}%)`,
+    );
+    assert.ok(
+      epochStats.hitRate >= 0.9,
+      `Expected >= 90% prefix cache-hit rate in epoch mode, got ${(epochStats.hitRate * 100).toFixed(1)}%`,
+    );
   });
 });
 

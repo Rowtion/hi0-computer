@@ -502,4 +502,83 @@ describe('GoogleToolImageRegistry + createGoogleInteractionsFetch bridge', () =>
     assert.equal(jsonParseCalls, 0);
     assert.equal(forwardedBody, rawBody);
   });
+
+  it('aligns contextPruning.pruningMode with screenshotRetention.retentionMode unless explicitly overridden', async () => {
+    const buildFiveTurnPayload = () => ({
+      model: 'gemini-4-neon',
+      input: Array.from({ length: 5 }, (_, idx) => {
+        const turn = idx + 1;
+        return [
+          {
+            type: 'user_input',
+            content: [
+              { type: 'text', text: `Turn ${turn}` },
+              { type: 'image', mime_type: 'image/png', data: TINY_PNG },
+            ],
+          },
+          {
+            type: 'function_call',
+            id: `c_${turn}`,
+            name: 'hi0_execute',
+            arguments: { turn },
+          },
+          {
+            type: 'function_result',
+            call_id: `c_${turn}`,
+            name: 'hi0_execute',
+            result: { content: 'A'.repeat(6_000) },
+            is_error: false,
+          },
+          {
+            type: 'model_output',
+            content: [{ type: 'text', text: `Reply ${turn}` }],
+          },
+        ];
+      }).flat(),
+    });
+
+    const runWithOptions = async (opts: {
+      screenshotRetention?: { retentionMode?: 'epoch' | 'sliding' };
+      contextPruning?: { pruningMode?: 'epoch' | 'sliding'; keepRecentTurns?: number };
+    }) => {
+      const registry = new GoogleToolImageRegistry();
+      let captured: Array<Record<string, unknown>> | null = null;
+      const googleFetch = createGoogleInteractionsFetch({
+        registry,
+        ...opts,
+        upstreamFetch: async (_url: string | URL | Request, init?: RequestInit) => {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+            input: Array<Record<string, unknown>>;
+          };
+          captured = parsed.input;
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+      });
+      await googleFetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+        method: 'POST',
+        body: JSON.stringify(buildFiveTurnPayload()),
+      });
+      assert.ok(captured);
+      const firstUser = (captured as Array<{ content?: Array<{ type?: string }> }>)[0];
+      return firstUser?.content?.[1]?.type;
+    };
+
+    // Default (epoch): 5 turns with keepRecentTurns=3 -> prunedTurnCount=0 -> turn 1 image stays intact.
+    assert.equal(await runWithOptions({}), 'image');
+
+    // screenshotRetention.retentionMode='sliding' aligns contextPruning to sliding -> turn 1 image is stripped to text placeholder.
+    assert.equal(
+      await runWithOptions({ screenshotRetention: { retentionMode: 'sliding' } }),
+      'text',
+    );
+
+    // Explicit contextPruning.pruningMode='epoch' overrides screenshotRetention.retentionMode='sliding'.
+    assert.equal(
+      await runWithOptions({
+        screenshotRetention: { retentionMode: 'sliding' },
+        contextPruning: { pruningMode: 'epoch', keepRecentTurns: 3 },
+      }),
+      'image',
+    );
+  });
 });

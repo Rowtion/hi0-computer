@@ -431,15 +431,19 @@ export function createGoogleInteractionsFetch(options: GoogleInteractionsFetchOp
 
         if (pruningEnabled && Array.isArray(nextInput)) {
           const effectiveContextPruning: GoogleContextPruningPolicy =
-            options.contextPruning?.maxRetainedScreenshots !== undefined
+            options.contextPruning?.maxRetainedScreenshots !== undefined &&
+            options.contextPruning?.pruningMode !== undefined
               ? options.contextPruning
               : {
                   ...options.contextPruning,
-                  // Align Pass 1b's recent-turn screenshot cap with the configured
-                  // screenshotRetention ceiling (default 5 in epoch mode) so Pass 1b
-                  // never prematurely folds screenshots inside an active epoch and
-                  // breaks Gemini implicit prompt-prefix caching.
-                  maxRetainedScreenshots: retentionPolicy.maxInlineToolScreenshots,
+                  // Align context pruning mode and Pass 1b's recent-turn screenshot cap with
+                  // the configured screenshotRetention policy (default `'epoch'`, 5 screenshots)
+                  // unless explicitly overridden, so Pass 1b and turn boundaries never prematurely
+                  // mutate prefixes inside an active epoch and break Gemini implicit caching.
+                  pruningMode: options.contextPruning?.pruningMode ?? retentionPolicy.retentionMode,
+                  maxRetainedScreenshots:
+                    options.contextPruning?.maxRetainedScreenshots ??
+                    retentionPolicy.maxInlineToolScreenshots,
                 };
           const pruned = pruneGoogleInteractionsInput(nextInput, effectiveContextPruning);
           if (pruned.modified) {

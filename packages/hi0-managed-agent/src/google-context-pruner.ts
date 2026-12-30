@@ -22,6 +22,7 @@ const FOLDED_RECENT_SCREENSHOT_PLACEHOLDER =
 export const HARD_CLEARED_TOOL_RESULT_PLACEHOLDER =
   '[Earlier tool result cleared — full history remains searchable via recall_history]';
 
+const DEFAULT_PRUNING_MODE = 'epoch' as const;
 const DEFAULT_KEEP_RECENT_TURNS = 3;
 const DEFAULT_MAX_RETAINED_SCREENSHOTS = 3;
 const DEFAULT_SOFT_TRIM_THRESHOLD_CHARS = 24_000;
@@ -33,11 +34,27 @@ const DEFAULT_SOFT_TRIM_CALL_ARG_MAX_CHARS = 6_000;
 const DEFAULT_SOFT_TRIM_CALL_ARG_HEAD_CHARS = 1_000;
 const DEFAULT_SOFT_TRIM_CALL_ARG_TAIL_CHARS = 400;
 
+export type GoogleContextPruningMode = 'epoch' | 'sliding';
+
 export interface GoogleContextPruningPolicy {
   /** Disable wire-level pruning explicitly (default `true`). */
   enabled?: boolean;
+  /**
+   * Pruning boundary strategy (default `'epoch'`).
+   * - `'epoch'`: quantizes `protectedStartIndex` into fixed turn epochs, packs Pass 1b
+   *   screenshots into forward causal epochs, and clears all eligible older `function_result`
+   *   payloads in `0..protectedStartIndex-1` as one batch above `hardClearThresholdChars` so
+   *   Gemini implicit prompt-prefix caching stays warm across turns and steps.
+   * - `'sliding'`: legacy per-turn sliding boundary and incremental Pass 3 clearing.
+   */
+  pruningMode?: GoogleContextPruningMode;
   /** Number of newest user turns preserved verbatim for prompt-cache stability (default `3`). */
   keepRecentTurns?: number;
+  /**
+   * Number of turns per causal pruning epoch in `'epoch'` mode (default `keepRecentTurns`,
+   * minimum `1`). `protectedStartIndex` stays fixed for `turnEpochSize` consecutive turns.
+   */
+  turnEpochSize?: number;
   /** Total estimated payload chars before older tool results/args are soft-trimmed (default `24_000`). */
   softTrimThresholdChars?: number;
   /** Total estimated payload chars before oldest tool results are hard-cleared (default `80_000`). */
@@ -387,10 +404,16 @@ export function pruneGoogleInteractionsInput(
     };
   }
 
-  const keepRecentTurns = Math.max(
-    1,
-    Math.floor(policy?.keepRecentTurns ?? DEFAULT_KEEP_RECENT_TURNS),
-  );
+  const pruningMode: GoogleContextPruningMode =
+    policy?.pruningMode === 'sliding' ? 'sliding' : DEFAULT_PRUNING_MODE;
+  const keepRecentTurns =
+    typeof policy?.keepRecentTurns === 'number' && Number.isFinite(policy.keepRecentTurns)
+      ? Math.max(1, Math.floor(policy.keepRecentTurns))
+      : DEFAULT_KEEP_RECENT_TURNS;
+  const turnEpochSize =
+    typeof policy?.turnEpochSize === 'number' && Number.isFinite(policy.turnEpochSize)
+      ? Math.max(1, Math.floor(policy.turnEpochSize))
+      : keepRecentTurns;
   const softTrimThresholdChars = Math.max(
     1_000,
     Math.floor(policy?.softTrimThresholdChars ?? DEFAULT_SOFT_TRIM_THRESHOLD_CHARS),
@@ -437,8 +460,14 @@ export function pruneGoogleInteractionsInput(
   }
 
   const totalTurns = turnStartIndices.length;
+  const excessTurns = Math.max(0, totalTurns - keepRecentTurns);
+  const prunedTurnCount =
+    pruningMode === 'epoch'
+      ? Math.floor(excessTurns / turnEpochSize) * turnEpochSize
+      : excessTurns;
   const protectedStartIndex =
-    totalTurns > keepRecentTurns ? turnStartIndices[totalTurns - keepRecentTurns]! : 0;
+    prunedTurnCount > 0 ? turnStartIndices[prunedTurnCount]! : 0;
+  const protectedTurnCount = totalTurns - prunedTurnCount;
 
   let working: unknown[] | null = null;
   const getWorking = (): unknown[] => {
@@ -497,7 +526,11 @@ export function pruneGoogleInteractionsInput(
     }
     const protectedShotCount = toolScreenshotIndices.length - firstProtectedShot;
     if (protectedShotCount > maxRetainedScreenshots) {
-      const foldEnd = toolScreenshotIndices.length - maxRetainedScreenshots;
+      const foldedCount =
+        pruningMode === 'epoch'
+          ? Math.floor((protectedShotCount - 1) / maxRetainedScreenshots) * maxRetainedScreenshots
+          : protectedShotCount - maxRetainedScreenshots;
+      const foldEnd = firstProtectedShot + foldedCount;
       for (let k = firstProtectedShot; k < foldEnd; k += 1) {
         const idx = toolScreenshotIndices[k]!;
         const beforeItem = rawItems[idx];
@@ -515,14 +548,14 @@ export function pruneGoogleInteractionsInput(
     }
   }
 
-  if (totalTurns <= keepRecentTurns) {
+  if (prunedTurnCount === 0) {
     const beforeChars = estimatedCharsBefore ?? 0;
     const estimatedCharsAfter = modified ? currentEstimatedChars : beforeChars;
     return {
       items: working ?? (rawItems as unknown[]),
       modified,
       totalTurns,
-      protectedTurnCount: totalTurns,
+      protectedTurnCount,
       strippedImages,
       foldedScreenshots,
       softTrimmedToolResults: 0,
@@ -571,9 +604,11 @@ export function pruneGoogleInteractionsInput(
   }
 
   // Pass 3: Hard-clear oldest non-protected tool results if payload still exceeds hard threshold.
+  // In `'epoch'` mode, clear all eligible `function_result` items in `0..protectedStartIndex-1`
+  // in a single batch so subsequent tool steps in the active epoch do not mutate the prefix.
   if (currentEstimatedChars > hardClearThresholdChars) {
     for (let i = 0; i < protectedStartIndex; i += 1) {
-      if (currentEstimatedChars <= hardClearThresholdChars) break;
+      if (pruningMode === 'sliding' && currentEstimatedChars <= hardClearThresholdChars) break;
       const item = (working ?? rawItems)[i];
       const cleared = hardClearOlderFunctionResult(item);
       if (cleared.cleared) {
@@ -590,7 +625,7 @@ export function pruneGoogleInteractionsInput(
     items: working ?? (rawItems as unknown[]),
     modified,
     totalTurns,
-    protectedTurnCount: keepRecentTurns,
+    protectedTurnCount,
     strippedImages,
     foldedScreenshots,
     softTrimmedToolResults,
