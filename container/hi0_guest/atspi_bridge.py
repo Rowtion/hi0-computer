@@ -2396,77 +2396,8 @@ class AtspiBridge:
 
 
 # ── Tier-2 Execution Acceleration Primitives (Phase 2.4) ──────────────────────
-# 1. Visible-row viewport culling for large scrollable tables/lists (<20ms on 5K+ rows).
-# 2. Incremental AppStateDiff keyed by (pid, window_id) with rounded coordinates + vanished_refs.
-# 3. 3-state TypeVerification ("landed" | "failed" | "unverifiable").
-
-
-def cull_scrollable_rows(
-    rows: list[dict[str, Any]],
-    viewport_top: float,
-    viewport_bottom: float,
-    *,
-    margin_px: float = 40.0,
-    max_visible: int = 200,
-    assume_sorted: bool = False,
-) -> tuple[list[dict[str, Any]], int]:
-    """Culls offscreen rows inside a scrollable container to the visible viewport band.
-
-    Uses O(log N) binary search when ``assume_sorted=True`` and an exact linear viewport
-    clip pass otherwise (never silently dropping visible rows on sticky-header, grid, or
-    unsorted tables while keeping 5,000+ rows well under 20ms).
-
-    Returns ``(visible_rows, culled_count)``.
-    """
-    total = len(rows)
-    if total == 0:
-        return ([], 0)
-    lo_y = viewport_top - max(0.0, margin_px)
-    hi_y = viewport_bottom + max(0.0, margin_px)
-    cap = max(1, max_visible)
-
-    def _row_y_range(row: dict[str, Any]) -> tuple[float, float] | None:
-        raw_y = row.get("y")
-        if raw_y is None:
-            raw_y = row.get("top")
-        if not isinstance(raw_y, (int, float)):
-            return None
-        raw_h = row.get("height", row.get("h", 0.0))
-        h = float(raw_h) if isinstance(raw_h, (int, float)) and raw_h > 0 else 0.0
-        y = float(raw_y)
-        return (y, y + h)
-
-    visible: list[dict[str, Any]] = []
-    if assume_sorted and total >= 32:
-        # Binary search for first row whose bottom >= lo_y
-        left, right = 0, total
-        while left < right:
-            mid = (left + right) // 2
-            yr = _row_y_range(rows[mid])
-            if yr is not None and yr[1] < lo_y:
-                left = mid + 1
-            else:
-                right = mid
-        idx = left
-        while idx < total and len(visible) < cap:
-            row = rows[idx]
-            yr = _row_y_range(row)
-            if yr is None:
-                visible.append(row)
-            elif yr[0] > hi_y:
-                break
-            elif yr[1] >= lo_y:
-                visible.append(row)
-            idx += 1
-        return (visible, total - len(visible))
-
-    for row in rows:
-        yr = _row_y_range(row)
-        if yr is None or (yr[1] >= lo_y and yr[0] <= hi_y):
-            visible.append(row)
-            if len(visible) >= cap:
-                break
-    return (visible, total - len(visible))
+# 1. Incremental AppStateDiff keyed by (pid, window_id) with rounded coordinates + vanished_refs.
+# 2. 3-state TypeVerification ("landed" | "failed" | "unverifiable").
 
 
 def _round_coord(val: Any) -> int:
@@ -2558,13 +2489,6 @@ class AppStateDiffTracker:
             "vanished_refs": vanished_refs,
             "unchanged_count": unchanged_count,
         }
-
-    def invalidate(self, pid: int, window_id: str | None = None) -> None:
-        if window_id is None:
-            for k in [k for k in self._prev_by_window if k[0] == int(pid)]:
-                self._prev_by_window.pop(k, None)
-        else:
-            self._prev_by_window.pop((int(pid), str(window_id)), None)
 
 
 def verify_typed_text(

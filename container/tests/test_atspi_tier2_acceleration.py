@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import sys
-import time
 import unittest
 from pathlib import Path
 
@@ -11,31 +10,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from hi0_guest.atspi_bridge import (
     AppStateDiffTracker,
-    cull_scrollable_rows,
     verify_typed_text,
 )
 
 
 class AtspiTier2AccelerationTests(unittest.TestCase):
-    def test_cull_scrollable_rows_under_20ms_on_5000_rows(self) -> None:
-        # Simulate a 5,000-row virtualized GTK/Chromium table (each row 30px tall)
-        rows = [
-            {"ref": f"@r{i}", "role": "table-row", "y": i * 30.0, "height": 28.0}
-            for i in range(5_000)
-        ]
-        # Viewport showing pixels [60_000 .. 60_600] (20 rows visible + margin)
-        t0 = time.perf_counter()
-        visible, culled = cull_scrollable_rows(rows, 60_000.0, 60_600.0, margin_px=30.0)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-
-        self.assertLess(
-            elapsed_ms, 20.0, f"Expected <20ms culling, took {elapsed_ms:.2f}ms"
-        )
-        self.assertGreaterEqual(len(visible), 20)
-        self.assertLessEqual(len(visible), 26)
-        self.assertEqual(len(visible) + culled, 5_000)
-        self.assertTrue(all(59_940.0 <= r["y"] <= 60_630.0 for r in visible))
-
     def test_app_state_diff_tracker_keyed_by_pid_window_with_rounded_coords_and_vanished_refs(
         self,
     ) -> None:
@@ -140,13 +119,6 @@ class AtspiTier2AccelerationTests(unittest.TestCase):
 
         landed_cleared = verify_typed_text("hello", "hello", "hello", cleared=True)
         self.assertEqual(landed_cleared["status"], "landed")
-
-    def test_cull_scrollable_rows_preserves_non_monotonic_visible_rows(self) -> None:
-        # Four sample indices (0, 16, 33, 49) appear monotonic, yet index 25 sits inside viewport!
-        rows = [{"ref": f"@r{i}", "y": i * 100.0, "height": 28.0} for i in range(50)]
-        rows[25] = {"ref": "@sticky", "y": 500.0, "height": 28.0}
-        visible, _ = cull_scrollable_rows(rows, 480.0, 560.0, margin_px=10.0)
-        self.assertIn("@sticky", [r["ref"] for r in visible])
 
 
 if __name__ == "__main__":
