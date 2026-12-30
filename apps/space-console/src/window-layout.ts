@@ -326,6 +326,81 @@ export function computeAgentStageWindowFits(
   return result;
 }
 
+export type ResizeEdge = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
+
+export interface MultiEdgeResizeBounds {
+  minX?: number;
+  minY?: number;
+  maxRight?: number;
+  maxBottom?: number;
+}
+
+export interface MultiEdgeResizeOptions {
+  minWidth: number;
+  minHeight: number;
+  bounds?: MultiEdgeResizeBounds;
+  round?: boolean;
+}
+
+/**
+ * Compute clamped window bounds for single-edge or corner resizes (`n`, `s`, `e`, `w`,
+ * `ne`, `nw`, `se`, `sw`) given explicit minimum dimensions and optional work-area limits.
+ */
+export function computeMultiEdgeResizeRect(
+  origin: WindowRect,
+  edge: ResizeEdge,
+  dx: number,
+  dy: number,
+  options: MultiEdgeResizeOptions,
+): WindowRect {
+  const { minWidth, minHeight, bounds, round = false } = options;
+  let nextX = origin.x;
+  let nextY = origin.y;
+  let nextW = origin.width;
+  let nextH = origin.height;
+
+  if (edge.includes('e')) {
+    const proposedW = origin.width + dx;
+    const clampedMax =
+      bounds?.maxRight !== undefined ? Math.min(bounds.maxRight - origin.x, proposedW) : proposedW;
+    nextW = Math.max(minWidth, clampedMax);
+  }
+  if (edge.includes('s')) {
+    const proposedH = origin.height + dy;
+    const clampedMax =
+      bounds?.maxBottom !== undefined ? Math.min(bounds.maxBottom - origin.y, proposedH) : proposedH;
+    nextH = Math.max(minHeight, clampedMax);
+  }
+  if (edge.includes('w')) {
+    const right = origin.x + origin.width;
+    const proposedW = origin.width - dx;
+    const clampedMax =
+      bounds?.minX !== undefined ? Math.min(right - bounds.minX, proposedW) : proposedW;
+    const finalW = Math.max(minWidth, clampedMax);
+    nextX = right - finalW;
+    nextW = finalW;
+  }
+  if (edge.includes('n')) {
+    const bottom = origin.y + origin.height;
+    const proposedH = origin.height - dy;
+    const clampedMax =
+      bounds?.minY !== undefined ? Math.min(bottom - bounds.minY, proposedH) : proposedH;
+    const finalH = Math.max(minHeight, clampedMax);
+    nextY = bottom - finalH;
+    nextH = finalH;
+  }
+
+  if (round) {
+    return {
+      x: Math.round(nextX),
+      y: Math.round(nextY),
+      width: Math.round(nextW),
+      height: Math.round(nextH),
+    };
+  }
+  return { x: nextX, y: nextY, width: nextW, height: nextH };
+}
+
 export type DragSnapZone = 'left' | 'right' | 'maximize' | null;
 
 export interface WaylandDragSnapshot {
