@@ -69,6 +69,7 @@ const DEFAULT_SILENCE_THRESHOLD_MS = 160;
 const DEFAULT_KEEPALIVE_CHECK_MS = 50;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 3_800;
 const DEFAULT_CONNECT_METADATA_TIMEOUT_MS = 700;
+const DEFAULT_PENDING_MID_SESSION_REPLY_TIMEOUT_MS = 5_000;
 const DEFAULT_MIN_VIDEO_INTERVAL_MS = 900;
 const MAX_RECENT_MILESTONES = 12;
 const MAX_PENDING_TOOL_UPDATES = 6;
@@ -546,6 +547,8 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
   private bootstrapMode: boolean;
   private lastSessionCreatedWithBootstrapMode = false;
   private modelOutputAudioActive = false;
+  private pendingMidSessionReply = false;
+  private pendingMidSessionReplyTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingBootstrapExitSwap = false;
   private bootstrapExitSwapInFlight = false;
   private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
@@ -886,6 +889,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       isEpochCurrent?: () => boolean;
       getStageExtras?: () => Promise<GeminiLiveStageExtras | null> | GeminiLiveStageExtras | null;
       commitAttachOptions?: boolean;
+      commitSessionState?: boolean;
     },
     getSnapshot: (
       options?: { includeStageFrame?: boolean },
@@ -913,6 +917,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       isEpochCurrent: _attemptEpochCheck,
       getStageExtras: overrideGetStageExtras,
       commitAttachOptions = true,
+      commitSessionState = true,
       ...baseAttachOptions
     } = options;
     if (commitAttachOptions) {
@@ -966,19 +971,22 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       credentialFingerprint: computeLiveCredentialFingerprint(apiKey, creds.baseUrl),
     });
     if (precreatedTicket && precreatedTicket.interactionId.trim()) {
-      this.interactionId = precreatedTicket.interactionId.trim();
-      this.activeModel = model;
-      this.activeMode = 'interactions_live';
-      this.lastSessionCreatedWithBootstrapMode = createdWithBootstrapMode;
-      if (!createdWithBootstrapMode) {
-        this.pendingBootstrapExitSwap = false;
+      const preparedInteractionId = precreatedTicket.interactionId.trim();
+      if (commitSessionState) {
+        this.interactionId = preparedInteractionId;
+        this.activeModel = model;
+        this.activeMode = 'interactions_live';
+        this.lastSessionCreatedWithBootstrapMode = createdWithBootstrapMode;
+        if (!createdWithBootstrapMode) {
+          this.pendingBootstrapExitSwap = false;
+        }
+        this.hasSessionActivity = false;
+        this.receivedTerminalUsage = false;
+        this.seenUsageDedupeKeys.clear();
+        this.lastUsageTotals = null;
       }
-      this.hasSessionActivity = false;
-      this.receivedTerminalUsage = false;
-      this.seenUsageDedupeKeys.clear();
-      this.lastUsageTotals = null;
       return {
-        interactionId: this.interactionId,
+        interactionId: preparedInteractionId,
         model,
         voice: voiceName,
       };
@@ -1072,19 +1080,22 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     if (isStaleOrAborted()) {
       throw new Error('Live WebRTC interaction setup aborted.');
     }
-    this.interactionId = payload.id.trim();
-    this.activeModel = model;
-    this.activeMode = 'interactions_live';
-    this.lastSessionCreatedWithBootstrapMode = createdWithBootstrapMode;
-    if (!createdWithBootstrapMode) {
-      this.pendingBootstrapExitSwap = false;
+    const preparedInteractionId = payload.id.trim();
+    if (commitSessionState) {
+      this.interactionId = preparedInteractionId;
+      this.activeModel = model;
+      this.activeMode = 'interactions_live';
+      this.lastSessionCreatedWithBootstrapMode = createdWithBootstrapMode;
+      if (!createdWithBootstrapMode) {
+        this.pendingBootstrapExitSwap = false;
+      }
+      this.hasSessionActivity = false;
+      this.receivedTerminalUsage = false;
+      this.seenUsageDedupeKeys.clear();
+      this.lastUsageTotals = null;
     }
-    this.hasSessionActivity = false;
-    this.receivedTerminalUsage = false;
-    this.seenUsageDedupeKeys.clear();
-    this.lastUsageTotals = null;
     return {
-      interactionId: this.interactionId,
+      interactionId: preparedInteractionId,
       model,
       voice: voiceName,
     };
@@ -1219,6 +1230,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     this.clearPreConnectAudioQueue();
     this.transcripts.clear();
     this.modelOutputAudioActive = false;
+    this.clearPendingMidSessionReply();
     this.closedEventEmitted = false;
     this.activeTransportKind = 'webrtc';
     this.activeMode = 'interactions_live';
@@ -1262,6 +1274,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     this.clearWebRtcRenegotiationQueue();
     this.activeTransportKind = 'websocket';
     this.modelOutputAudioActive = false;
+    this.clearPendingMidSessionReply();
     if (!this.isTearingDown()) {
       this.lifecycleState = 'idle';
     }
@@ -1335,7 +1348,10 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
         continue;
       }
       try {
-        this.emitBudgetedWebRtcPayload(item.payload, sender);
+        const sent = this.emitBudgetedWebRtcPayload(item.payload, sender);
+        if (sent && item.payload.event_type === 'input') {
+          this.markPendingMidSessionReply();
+        }
       } catch {
         // Ignore send races on DataChannel close
       }
@@ -2123,11 +2139,15 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       if (this.activeTransportKind === 'webrtc') {
         if (this.isConnectedState() && this.externalEventSender) {
           this.hasSessionActivity = true;
-          return this.emitBudgetedWebRtcPayload(payload);
+          const sent = this.emitBudgetedWebRtcPayload(payload);
+          if (sent) {
+            this.markPendingMidSessionReply();
+          }
+          return sent;
         }
         if (this.isWebRtcRenegotiatingState()) {
           this.hasSessionActivity = true;
-          return this.enqueueWebRtcRenegotiationEvent(payload);
+          return this.enqueueWebRtcRenegotiationEvent(payload, null);
         }
         return false;
       }
@@ -2136,6 +2156,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       }
       this.hasSessionActivity = true;
       this.ws.send(JSON.stringify(payload));
+      this.markPendingMidSessionReply();
       return true;
     } catch {
       return false;
@@ -2194,7 +2215,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
    */
   notifySystemEvent(text: string, options?: { immediate?: boolean }): boolean {
     const clean = redactSecrets(text).replace(/\s+/g, ' ').trim();
-    if (!clean || this.isTearingDown() || !this.connected) {
+    if (!clean || this.isTearingDown() || (!this.connected && !this.isWebRtcRenegotiatingState())) {
       return false;
     }
     const sessionId = this.attachedOptions?.sessionId ?? '';
@@ -2306,6 +2327,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       const status = typeof msg.status === 'string' ? msg.status.trim().toLowerCase() : '';
       if (status === 'idle' || status === 'completed') {
         this.modelOutputAudioActive = false;
+        this.clearPendingMidSessionReply();
         if (this.lastUsageTotals !== null) {
           this.receivedTerminalUsage = true;
         }
@@ -2335,6 +2357,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
 
     if (eventType === 'output.audio.stop') {
       this.modelOutputAudioActive = false;
+      this.clearPendingMidSessionReply();
       this.maybeRunPendingBootstrapExitSwap();
       return;
     }
@@ -2343,6 +2366,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       // Clear buffered transcript text so stale stops never leak, while retaining `transcriptSources`
       // so any subsequent user `output.transcript.delta` (which omits `source`) never falls back to `'model'`.
       this.modelOutputAudioActive = false;
+      this.clearPendingMidSessionReply();
       this.transcripts.clear();
       this.emit({
         type: 'audio.barge_in',
@@ -3300,8 +3324,40 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     return false;
   }
 
+  private markPendingMidSessionReply(): void {
+    this.pendingMidSessionReply = true;
+    if (this.pendingMidSessionReplyTimer !== null) {
+      clearTimeout(this.pendingMidSessionReplyTimer);
+      this.pendingMidSessionReplyTimer = null;
+    }
+    const rawTimeout =
+      this.options.pendingMidSessionReplyTimeoutMs ?? DEFAULT_PENDING_MID_SESSION_REPLY_TIMEOUT_MS;
+    const timeoutMs = Math.max(
+      1,
+      Number.isFinite(rawTimeout) ? Math.floor(rawTimeout) : DEFAULT_PENDING_MID_SESSION_REPLY_TIMEOUT_MS,
+    );
+    this.pendingMidSessionReplyTimer = setTimeout(() => {
+      this.pendingMidSessionReplyTimer = null;
+      if (!this.pendingMidSessionReply) {
+        return;
+      }
+      this.pendingMidSessionReply = false;
+      this.maybeRunPendingBootstrapExitSwap();
+    }, timeoutMs);
+    this.pendingMidSessionReplyTimer.unref?.();
+  }
+
+  private clearPendingMidSessionReply(): void {
+    this.pendingMidSessionReply = false;
+    if (this.pendingMidSessionReplyTimer !== null) {
+      clearTimeout(this.pendingMidSessionReplyTimer);
+      this.pendingMidSessionReplyTimer = null;
+    }
+  }
+
   private isTurnIdleForSessionSwap(): boolean {
     return (
+      !this.pendingMidSessionReply &&
       !this.modelOutputAudioActive &&
       !this.hasActiveModelTranscript() &&
       this.activeToolCalls.size === 0
@@ -3328,7 +3384,8 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     }
     this.pendingBootstrapExitSwap = true;
     if (this.lifecycleState === 'connected' && this.isTurnIdleForSessionSwap()) {
-      return await this.runPendingBootstrapExitSwap();
+      const swapped = await this.runPendingBootstrapExitSwap();
+      return swapped || this.pendingBootstrapExitSwap;
     }
     return true;
   }
@@ -3385,12 +3442,29 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
             ...this.attachedOptions,
             handshakeEpoch: startEpoch,
             isEpochCurrent: isWebRtcAttemptCurrent,
+            commitAttachOptions: false,
+            commitSessionState: false,
           },
           this.snapshotGetter,
         );
         if (!isWebRtcAttemptCurrent()) {
           return false;
         }
+        if (this.lifecycleState !== 'connected' || !this.isTurnIdleForSessionSwap()) {
+          if (this.lastSessionCreatedWithBootstrapMode) {
+            this.pendingBootstrapExitSwap = true;
+          }
+          return false;
+        }
+        this.interactionId = prepared.interactionId;
+        this.activeModel = prepared.model;
+        this.activeMode = 'interactions_live';
+        this.lastSessionCreatedWithBootstrapMode = false;
+        this.pendingBootstrapExitSwap = false;
+        this.hasSessionActivity = false;
+        this.receivedTerminalUsage = false;
+        this.seenUsageDedupeKeys.clear();
+        this.lastUsageTotals = null;
         this.externalEventSender = null;
         this.clearWebRtcRenegotiationQueue();
         this.lifecycleState = 'connecting';
@@ -3856,6 +3930,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
           this.pendingBootstrapExitSwap = false;
         }
         this.modelOutputAudioActive = false;
+        this.clearPendingMidSessionReply();
         this.lastAudioInputAt = Date.now();
         this.transcripts.clear();
 
@@ -4079,6 +4154,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     this.clearWebRtcRenegotiationQueue();
     this.externalEventSender = null;
     this.modelOutputAudioActive = false;
+    this.clearPendingMidSessionReply();
     this.pendingBootstrapExitSwap = false;
     this.lifecycleState = 'closed';
 
@@ -4159,6 +4235,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     );
 
     this.lifecycleState = 'reconnecting';
+    this.clearPendingMidSessionReply();
     this.cleanupSocketOnly();
 
     if (maxAttempts === 0) {
@@ -4362,6 +4439,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     this.pendingVoiceSwitch = null;
     this.pendingBootstrapExitSwap = false;
     this.modelOutputAudioActive = false;
+    this.clearPendingMidSessionReply();
     if (this.externalEventSender) {
       try {
         this.externalEventSender({ event_type: 'interaction.complete' });

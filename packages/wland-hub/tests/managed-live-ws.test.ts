@@ -11861,4 +11861,161 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
 
     clientWs.close();
   });
+
+  it('back-to-back bootstrap.launch_mission and bootstrap.complete on WebRTC delivers confirmation event before peer teardown', async () => {
+    const baseDir = makeTempDir('hub-bootstrap-mission-webrtc-defer');
+    const workspaceDir = makeTempDir('ws-bootstrap-mission-webrtc-defer');
+    const createdBodies: Array<Record<string, unknown>> = [];
+    let createSeq = 0;
+
+    const upstreamServer = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+      req.on('end', () => {
+        const path = req.url ?? '';
+        if (req.method === 'POST' && path === '/v1beta/interactions') {
+          createSeq += 1;
+          createdBodies.push(
+            JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown>,
+          );
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ id: `int_rtc_mission_${createSeq}`, status: 'idle' }));
+          return;
+        }
+        if (req.method === 'POST' && /^\/v1beta\/interactions\/[^/]+:webrtc$/.test(path)) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              answer_sdp: 'v=0\r\ns=google-gemini-live\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n',
+            }),
+          );
+          return;
+        }
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'not found' } }));
+      });
+    });
+
+    await new Promise<void>((resolve) => upstreamServer.listen(0, '127.0.0.1', resolve));
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+    closers.push(
+      async () =>
+        new Promise<void>((resolve) => {
+          upstreamServer.close(() => resolve());
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyBootstrapMissionWebRtcDefer_123',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      model: 'gemini-4-neon',
+      setActive: true,
+    });
+
+    const clientMsgs: Array<Record<string, unknown>> = [];
+    const clientWs = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?bootstrap=1&locale=en&transport=webrtc&model=gemini-live-1`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
+      },
+    );
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (data, isBinary) => {
+      if (isBinary) return;
+      clientMsgs.push(JSON.parse(data.toString('utf8')) as Record<string, unknown>);
+    });
+    await new Promise<void>((resolve) => clientWs.once('open', resolve));
+
+    // Complete initial WebRTC handshake
+    clientWs.send(
+      JSON.stringify({
+        type: 'webrtc.offer',
+        offerSdp: 'v=0\r\ns=client-offer\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n',
+      }),
+    );
+    await waitForCondition(
+      () => clientMsgs.some((m) => m.type === 'webrtc.answer'),
+      3_000,
+      'webrtc.answer received',
+    );
+    clientWs.send(JSON.stringify({ type: 'webrtc.connected', interactionId: 'int_rtc_mission_1' }));
+    await waitForCondition(
+      () => clientMsgs.some((m) => m.type === 'live.ready'),
+      3_000,
+      'live.ready received',
+    );
+
+    // Send bootstrap.launch_mission and bootstrap.complete back to back (matching Act 3 card click)
+    clientWs.send(
+      JSON.stringify({
+        type: 'bootstrap.launch_mission',
+        instruction: 'Build a clean morning weather and news dashboard',
+        label: 'Morning Briefing',
+      }),
+    );
+    clientWs.send(JSON.stringify({ type: 'bootstrap.complete' }));
+
+    const isMissionConfirmationFrame = (m: Record<string, unknown>): boolean => {
+      if (m.type !== 'webrtc.dc_send') return false;
+      const payload = m.payload as { event_type?: string; content?: Array<{ text?: string }> } | undefined;
+      if (payload?.event_type !== 'input') return false;
+      const text = payload.content?.[0]?.text ?? '';
+      return text.includes('Morning Briefing') && text.includes('already generating on screen');
+    };
+
+    // Confirmation input frame must arrive on the active peer BEFORE webrtc.renegotiate tears it down
+    await waitForCondition(
+      () => clientMsgs.some(isMissionConfirmationFrame),
+      3_000,
+      'mission confirmation input frame delivered via webrtc.dc_send',
+    );
+    await new Promise((r) => setTimeout(r, 80));
+
+    const confirmIdx = clientMsgs.findIndex(isMissionConfirmationFrame);
+    const renegotiateIdxBeforeIdle = clientMsgs.findIndex((m) => m.type === 'webrtc.renegotiate');
+    assert.ok(confirmIdx >= 0, 'Confirmation input frame must be delivered');
+    assert.equal(
+      renegotiateIdxBeforeIdle,
+      -1,
+      'webrtc.renegotiate must stay deferred while confirmation reply is pending',
+    );
+
+    // Once the confirmation turn finishes (interaction.status_update idle), webrtc.renegotiate runs
+    clientWs.send(
+      JSON.stringify({
+        type: 'webrtc.dc_event',
+        interactionId: 'int_rtc_mission_1',
+        event: {
+          event_type: 'interaction.status_update',
+          status: 'idle',
+        },
+      }),
+    );
+
+    await waitForCondition(
+      () => clientMsgs.some((m) => m.type === 'webrtc.renegotiate'),
+      3_000,
+      'webrtc.renegotiate emitted after confirmation turn goes idle',
+    );
+    const renegotiateIdxAfterIdle = clientMsgs.findIndex((m) => m.type === 'webrtc.renegotiate');
+    assert.ok(
+      confirmIdx < renegotiateIdxAfterIdle,
+      'Confirmation input frame must precede webrtc.renegotiate',
+    );
+
+    clientWs.close();
+  });
 });
