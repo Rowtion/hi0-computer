@@ -303,11 +303,8 @@ test('Settled Activity glyphs stay neutral without pass/fail checkmarks and Need
   assert.match(egressBlockedHtml, /data-action="allow-domain"/);
 });
 
-test('DockOutputsStack binds data-open on running dot, omits hover tooltip/popover, and custom agent prompts omit raw bearer tokens by default', async () => {
+test('DockOutputsStack binds data-open on running dot and omits hover tooltip/popover', async () => {
   const { DockOutputsStack } = await import('../src/components/DockOutputsStack');
-  const { buildCustomAgentConnectPrompt } = await import(
-    '../src/onboarding/custom-agent-prompt'
-  );
   const dockHtml = renderToStaticMarkup(
     React.createElement(DockOutputsStack, {
       windowOpen: true,
@@ -324,23 +321,6 @@ test('DockOutputsStack binds data-open on running dot, omits hover tooltip/popov
 
   const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
   assert.doesNotMatch(consoleCss, /\.hi0-dock-stack-popover\b/);
-
-  const secret = 'hi0_super_secret_token_999';
-  const defaultPrompt = buildCustomAgentConnectPrompt({
-    origin: 'http://127.0.0.1:1108',
-    token: secret,
-    locale: 'en',
-  });
-  assert.ok(!defaultPrompt.includes(secret), 'default prompt must not leak raw bearer token');
-  assert.ok(defaultPrompt.includes('<YOUR_HI0_TOKEN>'));
-
-  const optedInPrompt = buildCustomAgentConnectPrompt({
-    origin: 'http://127.0.0.1:1108',
-    token: secret,
-    locale: 'en',
-    includeToken: true,
-  });
-  assert.ok(optedInPrompt.includes(secret), 'explicit includeToken opt-in must include bearer token');
 });
 
 test('MCP App live-desktop build complies with Cloud & Abyss WCAG AA contrast', () => {

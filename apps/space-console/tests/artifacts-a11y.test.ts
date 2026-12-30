@@ -316,7 +316,7 @@ test('resolved comment cards replace opacity: 0.65 with semantic tokens meeting 
 
 test('ArtifactWorkbenchOverlay wraps rename ChromeButton inside h2 and satisfies Label in Name in en and zh-Hans', async () => {
   const { ArtifactWorkbenchOverlay } = await import('../src/artifacts/ArtifactWorkbenchOverlay');
-  const { I18nProvider, getLocale, loadI18nNamespace, preloadLocale, setLocale } = await import(
+  const { I18nProvider, getLocale, loadI18nNamespace, setLocale } = await import(
     '../src/i18n'
   );
   const { LiveAnnouncerProvider } = await import('../src/ui');
@@ -328,7 +328,6 @@ test('ArtifactWorkbenchOverlay wraps rename ChromeButton inside h2 and satisfies
       ['en', `${visibleTitle}, Rename artifact title`],
       ['zh-Hans', `${visibleTitle}，重命名作品标题`],
     ] as const) {
-      await preloadLocale(locale);
       await loadI18nNamespace('artifacts', locale);
       await setLocale(locale, { persist: false });
 

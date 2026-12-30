@@ -4,7 +4,6 @@ import { formatDate, formatTime, getLocale, setLocale } from '../src/i18n';
 import {
   formatClockTime,
   formatFullTimestamp,
-  parseDelimitedRows,
   parseDelimitedRowsBounded,
   selectRegisteredActivityAgents,
   type ActivityOsUserSummary,
@@ -84,14 +83,14 @@ test('formatClockTime and formatFullTimestamp format locale-specific Intl timest
   }
 });
 
-test('parseDelimitedRows handles quoted CSV fields and TSV rows cleanly', () => {
+test('parseDelimitedRowsBounded handles quoted CSV fields and TSV rows cleanly', () => {
   const csv = 'gene,module,note\nODAM,ME6,"Wnt, ""CTNNB1"" target"\nGLUL,ME6,canonical\n';
-  const csvRows = parseDelimitedRows(csv, ',');
+  const csvRows = parseDelimitedRowsBounded(csv, ',').rows;
   assert.equal(csvRows.length, 3);
   assert.deepEqual(csvRows[1], ['ODAM', 'ME6', 'Wnt, "CTNNB1" target']);
 
   const tsv = 'a\tb\n1\t2\n3\t4\n';
-  const tsvRows = parseDelimitedRows(tsv, '\t', 2);
+  const tsvRows = parseDelimitedRowsBounded(tsv, '\t', 2).rows;
   assert.equal(tsvRows.length, 2);
   assert.deepEqual(tsvRows[1], ['1', '2']);
 });

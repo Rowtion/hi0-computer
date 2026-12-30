@@ -217,10 +217,6 @@ export function parseDelimitedRowsBounded(
   };
 }
 
-export function parseDelimitedRows(text: string, delimiter: ',' | '\t', maxRows = 100): string[][] {
-  return parseDelimitedRowsBounded(text, delimiter, maxRows).rows;
-}
-
 export interface SnippetHighlightSegment {
   text: string;
   match: boolean;

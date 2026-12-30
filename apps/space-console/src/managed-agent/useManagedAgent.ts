@@ -2642,16 +2642,6 @@ export async function answerManagedQuestionWithResult(
   return result;
 }
 
-export async function answerManagedQuestion(
-  requestId: string,
-  answers: Record<string, string | string[]>,
-  action: 'answered' | 'declined' = 'answered',
-  opts?: { sessionId?: string | null; fetchImpl?: typeof fetch },
-): Promise<boolean> {
-  const result = await answerManagedQuestionWithResult(requestId, answers, action, opts);
-  return result.ok;
-}
-
 export function dismissManagedStageCapsule(): void {
   writePersistedStageSessionId(null);
   setSnapshot((prev) => {
