@@ -1240,6 +1240,8 @@ export function Hi0Onboarding({
 
   const directWakeAllowedRef = useRef(directWakeAllowed);
   directWakeAllowedRef.current = directWakeAllowed;
+  const isReadyRef = useRef(isReady);
+  isReadyRef.current = isReady;
   const openRef = useRef(open);
   openRef.current = open;
   const setupStepRef = useRef(setupStep);
@@ -1404,8 +1406,8 @@ export function Hi0Onboarding({
     }) =>
       executeOnboardingExit({
         reconfigureMode,
-        directWakeAllowed: directWakeAllowedRef.current,
-        isReady,
+        directWakeAllowed: () => directWakeAllowedRef.current,
+        isReady: () => isReadyRef.current,
         isSpaceInitialized: () => spaceInitialized || spaceInitializedRef.current,
         ensureSpaceInitialized,
         isExitBlocked: () => exiting || wakingToAbyss,
@@ -1442,7 +1444,6 @@ export function Hi0Onboarding({
     [
       ensureSpaceInitialized,
       exiting,
-      isReady,
       onCancelVoiceBootstrapPrep,
       onComplete,
       onStartVoiceBootstrap,
@@ -1687,13 +1688,21 @@ export function Hi0Onboarding({
         void refreshGeminiVaultStatus();
         await awaitAgentChangedRefresh(onAgentChanged);
 
-        if (reconfigureMode) {
-          await runCoordinatedExit({
-            cancelVoicePrepOnFailure: false,
-          });
+        if (!openRef.current) {
+          if (!reconfigureMode) {
+            onCancelVoiceBootstrapPrep?.();
+          }
           return;
         }
-        if (onStartVoiceBootstrap && directWakeAllowed) {
+        if (reconfigureMode) {
+          if (directWakeAllowedRef.current) {
+            await runCoordinatedExit({
+              cancelVoicePrepOnFailure: false,
+            });
+          }
+          return;
+        }
+        if (onStartVoiceBootstrap && directWakeAllowedRef.current) {
           await runCoordinatedExit({
             preferAbyssWhenReady: true,
             silent,
@@ -1733,7 +1742,15 @@ export function Hi0Onboarding({
       if (!directWakeAllowed) return;
       if (exiting || savingVoiceKey || wakingToAbyss || exitInFlightRef.current) return;
 
+      const canStillWake = () => openRef.current && directWakeAllowedRef.current;
+
       const proceedToWake = () => {
+        if (!canStillWake()) {
+          if (!reconfigureMode) {
+            onCancelVoiceBootstrapPrep?.();
+          }
+          return;
+        }
         void runCoordinatedExit({
           preferAbyssWhenReady: true,
           silent,
@@ -1749,6 +1766,7 @@ export function Hi0Onboarding({
         activeProviderConfigured: Boolean(managedProbe?.activeProviderConfigured),
         spaceInitialized: spaceInitialized || spaceInitializedRef.current,
         ensureSpaceInitialized,
+        canProceed: canStillWake,
         onPrepareVoiceBootstrap,
         onCancelVoiceBootstrapPrep,
         onStartSaving: () => {

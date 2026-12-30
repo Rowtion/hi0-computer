@@ -8,8 +8,8 @@ export interface OnboardingVoiceBootstrapOpts {
 
 interface ExecuteOnboardingExitOptions {
   reconfigureMode: boolean;
-  directWakeAllowed: boolean;
-  isReady: boolean;
+  directWakeAllowed: boolean | (() => boolean);
+  isReady: boolean | (() => boolean);
   isSpaceInitialized: () => boolean;
   ensureSpaceInitialized: () => Promise<boolean>;
   isExitBlocked: () => boolean;
@@ -75,14 +75,18 @@ export async function executeOnboardingExit(
     onComplete,
   } = options;
 
+  const readDirectWakeAllowed = () =>
+    typeof directWakeAllowed === 'function' ? directWakeAllowed() : directWakeAllowed;
+  const readIsReady = () => (typeof isReady === 'function' ? isReady() : isReady);
+
   if (isExitBlocked() || isExitInFlight()) {
     return false;
   }
 
   const baseAction = resolveOnboardingExitAction({
     reconfigureMode,
-    directWakeAllowed,
-    isReady,
+    directWakeAllowed: readDirectWakeAllowed(),
+    isReady: readIsReady(),
     hasVoiceBootstrap: Boolean(onStartVoiceBootstrap),
   });
   if (baseAction === 'block') {
@@ -106,7 +110,7 @@ export async function executeOnboardingExit(
         }
         return false;
       }
-      if (isStillOpen && !isStillOpen()) {
+      if ((isStillOpen && !isStillOpen()) || !readDirectWakeAllowed()) {
         if (cancelVoicePrepOnFailure && !reconfigureMode) {
           onCancelVoiceBootstrapPrep?.();
         }
@@ -122,7 +126,7 @@ export async function executeOnboardingExit(
         }
         return false;
       }
-      if (isStillOpen && !isStillOpen()) {
+      if ((isStillOpen && !isStillOpen()) || !readDirectWakeAllowed()) {
         if (cancelVoicePrepOnFailure) {
           onCancelVoiceBootstrapPrep?.();
         }
@@ -132,7 +136,7 @@ export async function executeOnboardingExit(
 
     if (exitAction === 'abyss' && onStartVoiceBootstrap) {
       const wakeOpts: OnboardingVoiceBootstrapOpts = {
-        runtimeReady: preferAbyssWhenReady ? isReady : false,
+        runtimeReady: preferAbyssWhenReady ? readIsReady() : false,
         silent,
         ...(skipLiveVoice !== undefined ? { skipLiveVoice } : {}),
       };

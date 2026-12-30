@@ -32,6 +32,7 @@ interface RunDirectWakeWithGeminiActivationOptions {
   activeProviderConfigured: boolean;
   spaceInitialized?: boolean;
   ensureSpaceInitialized?: () => Promise<boolean>;
+  canProceed?: () => boolean;
   onPrepareVoiceBootstrap?: (opts?: { silent?: boolean }) => void;
   onCancelVoiceBootstrapPrep?: () => void;
   onStartSaving: () => void;
@@ -119,6 +120,7 @@ export async function runDirectWakeWithGeminiActivation(
     activeProviderConfigured,
     spaceInitialized,
     ensureSpaceInitialized,
+    canProceed,
     onPrepareVoiceBootstrap,
     onCancelVoiceBootstrapPrep,
     onStartSaving,
@@ -136,6 +138,9 @@ export async function runDirectWakeWithGeminiActivation(
   const needsSpaceInit = !reconfigureMode && !spaceInitialized && Boolean(ensureSpaceInitialized);
 
   if (!needsGeminiActivation && !needsSpaceInit) {
+    if (canProceed && !canProceed()) {
+      return false;
+    }
     onProceed();
     return true;
   }
@@ -174,9 +179,16 @@ export async function runDirectWakeWithGeminiActivation(
       await onActivated(resolvedModel);
     }
 
+    if (canProceed && !canProceed()) {
+      if (!reconfigureMode) {
+        onCancelVoiceBootstrapPrep?.();
+      }
+      return false;
+    }
+
     if (needsSpaceInit && ensureSpaceInitialized) {
       const spaceReady = await ensureSpaceInitialized();
-      if (!spaceReady) {
+      if (!spaceReady || (canProceed && !canProceed())) {
         if (!reconfigureMode) {
           onCancelVoiceBootstrapPrep?.();
         }

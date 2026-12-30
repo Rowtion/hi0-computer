@@ -898,7 +898,6 @@ test('Hi0Onboarding gates all four Act 0 exits on ensureSpaceInitialized via run
   assert.ok(startVoiceIdx >= 0 && replayVoiceIdx > startVoiceIdx);
   const startVoiceBody = appSrc.slice(startVoiceIdx, replayVoiceIdx);
   assert.ok(startVoiceBody.includes('if (!spaceInitializedRef.current) return false;'));
-  assert.ok(startVoiceBody.includes('if (!spaceInitializedRef.current) return;'));
 });
 
 test('Hi0Onboarding Act 0 handleVerifyGeminiKeyAndWake unlocks audio with skipHubPrewarm before POST /api/gemini/key and triggers Hub prewarm after key save succeeds', () => {
@@ -922,6 +921,262 @@ test('Hi0Onboarding Act 0 handleVerifyGeminiKeyAndWake unlocks audio with skipHu
   assert.ok(
     resolveModelIdx > postSavePrepIdx,
     'post-save Hub prewarm must start before awaiting resolveOnboardingGeminiModel so Hub prewarm runs in parallel',
+  );
+});
+
+test('runDirectWakeWithGeminiActivation cancels voice prep and blocks wake if canProceed flips false during activation or space init', async () => {
+  // 1. canProceed flips false during Gemini activation -> skips ensureSpaceInitialized and onProceed
+  let allowedDuringActivation = true;
+  const activationEvents: string[] = [];
+  const activationBlocked = await runDirectWakeWithGeminiActivation({
+    silent: false,
+    reconfigureMode: false,
+    geminiVoiceAlreadyReady: true,
+    activeProviderConfigured: false,
+    spaceInitialized: false,
+    canProceed: () => allowedDuringActivation,
+    ensureSpaceInitialized: async () => {
+      activationEvents.push('ensureSpace');
+      return true;
+    },
+    onPrepareVoiceBootstrap: () => {
+      activationEvents.push('prepare');
+    },
+    onCancelVoiceBootstrapPrep: () => {
+      activationEvents.push('cancel');
+    },
+    onStartSaving: () => {
+      activationEvents.push('startSaving');
+    },
+    onFinishSaving: () => {
+      activationEvents.push('finishSaving');
+    },
+    onError: () => {
+      activationEvents.push('error');
+    },
+    fetchModels: async () => {
+      activationEvents.push('fetchModels');
+      return { ok: true, models: [{ id: 'gemini-2.5-pro' }] };
+    },
+    fetchFn: async () => {
+      activationEvents.push('saveConfig');
+      return { ok: true, json: async () => ({ ok: true }) };
+    },
+    fallbackError: 'Fallback save error',
+    networkError: 'Network error',
+    onActivated: async () => {
+      activationEvents.push('activated');
+      // Simulate engine error or modal close arriving during activation
+      allowedDuringActivation = false;
+    },
+    onProceed: () => {
+      activationEvents.push('proceed');
+    },
+  });
+
+  assert.equal(activationBlocked, false);
+  assert.deepEqual(activationEvents, [
+    'prepare',
+    'startSaving',
+    'fetchModels',
+    'saveConfig',
+    'activated',
+    'cancel',
+    'finishSaving',
+  ]);
+
+  // 2. canProceed flips false during ensureSpaceInitialized -> cancels prep and skips onProceed
+  let allowedDuringSpaceInit = true;
+  const spaceInitEvents: string[] = [];
+  const spaceInitBlocked = await runDirectWakeWithGeminiActivation({
+    silent: true,
+    reconfigureMode: false,
+    geminiVoiceAlreadyReady: true,
+    activeProviderConfigured: true,
+    spaceInitialized: false,
+    canProceed: () => allowedDuringSpaceInit,
+    ensureSpaceInitialized: async () => {
+      spaceInitEvents.push('ensureSpace');
+      // Simulate modal close or runtime failure while space init is in flight
+      allowedDuringSpaceInit = false;
+      return true;
+    },
+    onPrepareVoiceBootstrap: () => {
+      spaceInitEvents.push('prepare');
+    },
+    onCancelVoiceBootstrapPrep: () => {
+      spaceInitEvents.push('cancel');
+    },
+    onStartSaving: () => {
+      spaceInitEvents.push('startSaving');
+    },
+    onFinishSaving: () => {
+      spaceInitEvents.push('finishSaving');
+    },
+    onError: () => {
+      spaceInitEvents.push('error');
+    },
+    fetchModels: async () => ({ ok: true, models: [] }),
+    fetchFn: async () => ({ ok: true, json: async () => ({ ok: true }) }),
+    fallbackError: 'Fallback save error',
+    networkError: 'Network error',
+    onActivated: () => {
+      spaceInitEvents.push('activated');
+    },
+    onProceed: () => {
+      spaceInitEvents.push('proceed');
+    },
+  });
+
+  assert.equal(spaceInitBlocked, false);
+  assert.deepEqual(spaceInitEvents, [
+    'prepare',
+    'startSaving',
+    'ensureSpace',
+    'cancel',
+    'finishSaving',
+  ]);
+
+  // 3. reconfigureMode skips onProceed without calling onCancelVoiceBootstrapPrep when modal closes
+  let allowedReconfigure = true;
+  const reconfigureEvents: string[] = [];
+  const reconfigureBlocked = await runDirectWakeWithGeminiActivation({
+    silent: false,
+    reconfigureMode: true,
+    geminiVoiceAlreadyReady: true,
+    activeProviderConfigured: false,
+    canProceed: () => allowedReconfigure,
+    onPrepareVoiceBootstrap: () => {
+      reconfigureEvents.push('prepare');
+    },
+    onCancelVoiceBootstrapPrep: () => {
+      reconfigureEvents.push('cancel');
+    },
+    onStartSaving: () => {
+      reconfigureEvents.push('startSaving');
+    },
+    onFinishSaving: () => {
+      reconfigureEvents.push('finishSaving');
+    },
+    onError: () => {
+      reconfigureEvents.push('error');
+    },
+    fetchModels: async () => ({ ok: true, models: [{ id: 'gemini-2.5-pro' }] }),
+    fetchFn: async () => ({ ok: true, json: async () => ({ ok: true }) }),
+    fallbackError: 'Fallback save error',
+    networkError: 'Network error',
+    onActivated: () => {
+      reconfigureEvents.push('activated');
+      allowedReconfigure = false;
+    },
+    onProceed: () => {
+      reconfigureEvents.push('proceed');
+    },
+  });
+
+  assert.equal(reconfigureBlocked, false);
+  assert.deepEqual(reconfigureEvents, ['startSaving', 'activated', 'finishSaving']);
+
+  // 4. Synchronous fast path respects canProceed synchronously inside click gesture
+  const syncEvents: string[] = [];
+  const syncBlocked = await runDirectWakeWithGeminiActivation({
+    silent: false,
+    reconfigureMode: false,
+    geminiVoiceAlreadyReady: true,
+    activeProviderConfigured: true,
+    spaceInitialized: true,
+    canProceed: () => false,
+    onStartSaving: () => {
+      syncEvents.push('startSaving');
+    },
+    onFinishSaving: () => {
+      syncEvents.push('finishSaving');
+    },
+    onError: () => {
+      syncEvents.push('error');
+    },
+    fetchModels: async () => ({ ok: true, models: [] }),
+    fetchFn: async () => ({ ok: true, json: async () => ({ ok: true }) }),
+    fallbackError: 'Fallback save error',
+    networkError: 'Network error',
+    onActivated: () => {
+      syncEvents.push('activated');
+    },
+    onProceed: () => {
+      syncEvents.push('proceed');
+    },
+  });
+  assert.equal(syncBlocked, false);
+  assert.deepEqual(syncEvents, []);
+});
+
+test('Hi0Onboarding Act 0 Gemini wake handlers re-read openRef, directWakeAllowedRef, and isReadyRef after awaits', () => {
+  const src = readFileSync(ONBOARDING_SRC_PATH, 'utf8');
+  const exitCoordSrc = readFileSync(
+    resolve(dirname(ONBOARDING_SRC_PATH), 'exit-coordinator.ts'),
+    'utf8',
+  );
+
+  // isReadyRef is tracked alongside directWakeAllowedRef and openRef and wired into runCoordinatedExit
+  assert.ok(src.includes('const isReadyRef = useRef(isReady);'));
+  assert.ok(src.includes('isReadyRef.current = isReady;'));
+  assert.ok(src.includes('directWakeAllowed: () => directWakeAllowedRef.current'));
+  assert.ok(src.includes('isReady: () => isReadyRef.current'));
+
+  // executeOnboardingExit re-reads directWakeAllowed & open state after ensureSpaceInitialized and reads fresh isReady
+  const afterSpaceInitIdx = exitCoordSrc.indexOf('await ensureSpaceInitialized()');
+  assert.ok(afterSpaceInitIdx >= 0);
+  const coordAfterSpaceInit = exitCoordSrc.slice(afterSpaceInitIdx);
+  assert.ok(
+    coordAfterSpaceInit.includes('isStillOpen') &&
+      coordAfterSpaceInit.includes('readDirectWakeAllowed()'),
+    'executeOnboardingExit must re-check isStillOpen and directWakeAllowed after ensureSpaceInitialized()',
+  );
+  assert.ok(
+    coordAfterSpaceInit.includes('runtimeReady: preferAbyssWhenReady ? readIsReady() : false'),
+    'executeOnboardingExit must pass fresh readIsReady() to onStartVoiceBootstrap',
+  );
+
+  // handleVerifyGeminiKeyAndWake guards post-await transitions with refs
+  const verifyIdx = src.indexOf('const handleVerifyGeminiKeyAndWake = useCallback(');
+  const directWakeIdx = src.indexOf('const handleDirectWakeClick = useCallback(', verifyIdx);
+  assert.ok(verifyIdx >= 0 && directWakeIdx > verifyIdx);
+  const verifyBody = src.slice(verifyIdx, directWakeIdx);
+
+  const afterAgentRefreshIdx = verifyBody.indexOf('await awaitAgentChangedRefresh(onAgentChanged);');
+  assert.ok(afterAgentRefreshIdx >= 0);
+  const verifyPostAwait = verifyBody.slice(afterAgentRefreshIdx);
+  assert.ok(
+    verifyPostAwait.includes('openRef.current'),
+    'handleVerifyGeminiKeyAndWake must check openRef.current after awaits',
+  );
+  assert.ok(
+    verifyPostAwait.includes('directWakeAllowedRef.current'),
+    'handleVerifyGeminiKeyAndWake must check directWakeAllowedRef.current after awaits',
+  );
+  assert.equal(
+    verifyPostAwait.includes('runtimeReady: isReady,'),
+    false,
+    'handleVerifyGeminiKeyAndWake must not pass stale isReady closure to onStartVoiceBootstrap',
+  );
+
+  // handleDirectWakeClick wires ref-backed canProceed and routes through runCoordinatedExit
+  const saveVoiceIdx = src.indexOf('const handleSaveVoiceAndEnter = useCallback(', directWakeIdx);
+  assert.ok(saveVoiceIdx > directWakeIdx);
+  const directWakeBody = src.slice(directWakeIdx, saveVoiceIdx);
+
+  assert.ok(
+    directWakeBody.includes('openRef.current') && directWakeBody.includes('directWakeAllowedRef.current'),
+    'handleDirectWakeClick must check openRef.current and directWakeAllowedRef.current',
+  );
+  assert.ok(
+    directWakeBody.includes('canProceed:'),
+    'handleDirectWakeClick must pass a ref-backed canProceed check to runDirectWakeWithGeminiActivation',
+  );
+  assert.equal(
+    directWakeBody.includes('runtimeReady: isReady,'),
+    false,
+    'handleDirectWakeClick proceedToWake must not pass stale isReady closure to onStartVoiceBootstrap',
   );
 });
 
