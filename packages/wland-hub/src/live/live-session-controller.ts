@@ -489,7 +489,7 @@ export async function runLiveClientSession(
   const transcriptDeduper = new LiveTranscriptDeduper(TRANSCRIPT_REPEAT_DEDUPE_WINDOW_MS);
 
   let teardownClientRef:
-    | ((closeOptions?: { code: number; reason: string }) => Promise<void>)
+    | ((closeOptions?: { code?: number; reason?: string; terminate?: boolean }) => Promise<void>)
     | null = null;
 
   const sendClientJson = (
@@ -503,7 +503,7 @@ export async function runLiveClientSession(
       sessionId: activeSessionId,
       isCleanedUp: () => cleanedUp,
       onTeardown: () => {
-        void teardownClientRef?.();
+        void teardownClientRef?.({ terminate: true });
       },
     });
 
@@ -2875,7 +2875,7 @@ export async function runLiveClientSession(
               sessionId: activeSessionId,
               isCleanedUp: () => cleanedUp,
               onTeardown: () => {
-                void teardownClient();
+                void teardownClient({ terminate: true });
               },
             });
           }
@@ -3461,8 +3461,9 @@ export async function runLiveClientSession(
   });
 
   const teardownClient = async (closeOptions?: {
-    code: number;
-    reason: string;
+    code?: number;
+    reason?: string;
+    terminate?: boolean;
   }): Promise<void> => {
     if (cleanedUp) return;
     cleanedUp = true;
@@ -3489,13 +3490,21 @@ export async function runLiveClientSession(
     registry.unregisterBridge(clientBridge);
 
     await transport.detach().catch(() => undefined);
-    if (
+    if (closeOptions?.terminate || clientWs.readyState === WebSocket.CLOSING) {
+      if (clientWs.readyState !== WebSocket.CLOSED) {
+        try {
+          clientWs.terminate();
+        } catch {
+          // Ignore terminate errors
+        }
+      }
+    } else if (
       clientWs.readyState === WebSocket.OPEN ||
       clientWs.readyState === WebSocket.CONNECTING
     ) {
       try {
-        if (closeOptions) {
-          clientWs.close(closeOptions.code, truncateWsCloseReason(closeOptions.reason));
+        if (closeOptions?.code !== undefined) {
+          clientWs.close(closeOptions.code, truncateWsCloseReason(closeOptions.reason ?? ''));
         } else {
           clientWs.close(1000, 'Session closed');
         }
@@ -3560,7 +3569,7 @@ export async function runLiveClientSession(
     void teardownClient();
   });
   clientWs.on('error', () => {
-    void teardownClient();
+    void teardownClient({ terminate: true });
   });
 
   clientWs.on('message', (data, isBinary) => {
@@ -3724,12 +3733,11 @@ export async function runLiveClientSession(
           ) {
             return false;
           }
-          sendClientJson({
+          return sendClientJson({
             type: 'webrtc.dc_send',
             sessionId: activeSessionId,
             payload,
           });
-          return true;
         },
         {
           emitReady: !isRenegotiated,

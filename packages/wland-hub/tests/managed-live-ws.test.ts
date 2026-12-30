@@ -5023,7 +5023,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     healthyWs.close();
   });
 
-  it('drops droppable audio.output and non-final live.output above soft bufferedAmount watermark while delivering critical frames, and closes stalled sockets with 1008 above hard limit', async () => {
+  it('drops droppable audio.output and non-final live.output above soft bufferedAmount watermark while delivering critical frames, and terminates stalled sockets above hard limit', async () => {
     const tmpDir = makeTempDir('ws-backpressure');
     let upstreamClient: WebSocket | null = null;
     let upstreamClosed = false;
@@ -5186,16 +5186,16 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     const finalCard = receivedMsgs.find((m) => m.type === 'live.output' && m.final === true)!;
     assert.equal(finalCard.text, longMarkdown.trim());
 
-    // Now exceed hard watermark (8192 > 4096) and send a frame -> socket must close with code 1008 and detach upstream
+    // Now exceed hard watermark (8192 > 4096) and send a frame -> socket must terminate (close code 1006) and detach upstream
     simulatedServerBufferedBytes = 8_192;
     clientWs.send(JSON.stringify({ type: 'ping' }));
 
     await waitForCondition(
-      () => closeCode === 1008 && upstreamClosed,
+      () => closeCode === 1006 && upstreamClosed,
       2_000,
-      'stalled socket closed with 1008 and upstream detached',
+      'stalled socket terminated (1006) and upstream detached',
     );
-    assert.equal(closeCode, 1008);
+    assert.equal(closeCode, 1006);
   });
 
   it('omits accumulated text on intermediate live.output chunks and includes full text on final: true', async () => {

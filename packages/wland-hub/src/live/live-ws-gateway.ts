@@ -23,7 +23,11 @@ export interface LiveClientBridge {
   sessionId: string;
   missedPongs: number;
   readonly autoAssignedLiveSession?: boolean;
-  readonly teardown: (closeOptions?: { code: number; reason: string }) => Promise<void>;
+  readonly teardown: (closeOptions?: {
+    code?: number;
+    reason?: string;
+    terminate?: boolean;
+  }) => Promise<void>;
 }
 
 export { isLoopbackRemoteAddress };
@@ -117,6 +121,15 @@ export function classifyOutboundJsonPriority(
   if (type === 'live.output' && payload.final !== true) {
     return 'droppable';
   }
+  if (
+    type === 'webrtc.dc_send' &&
+    payload.payload &&
+    typeof payload.payload === 'object' &&
+    !Array.isArray(payload.payload) &&
+    (payload.payload as Record<string, unknown>).event_type === 'input.video.append'
+  ) {
+    return 'droppable';
+  }
   return 'critical';
 }
 
@@ -142,9 +155,9 @@ export function sendGuardedWsPayload(
       `[hi0-live] client_stalled session=${options.sessionId} bufferedAmount=${buffered} hardLimit=${options.hardLimitBytes}`,
     );
     try {
-      ws.close(1008, 'Client bufferedAmount exceeded backpressure limit');
+      ws.terminate();
     } catch {
-      // Ignore close errors
+      // Ignore terminate errors
     }
     options.onTeardown();
     return false;
@@ -236,7 +249,7 @@ export function startLiveWsHeartbeatTimer(options: {
         } catch {
           // Ignore terminate error
         }
-        void bridge.teardown();
+        void bridge.teardown({ terminate: true });
         continue;
       }
       bridge.missedPongs += 1;
@@ -251,7 +264,7 @@ export function startLiveWsHeartbeatTimer(options: {
         } catch {
           // Ignore terminate error
         }
-        void bridge.teardown();
+        void bridge.teardown({ terminate: true });
       }
     }
   }, options.intervalMs);
