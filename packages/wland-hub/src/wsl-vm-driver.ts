@@ -45,6 +45,7 @@ import {
   type GuestPythonSpawnOptions,
   type GuestRootSpawnOptions,
   type RuntimeImageImportTransaction,
+  type PreparedRuntimeSnapshotRestore,
   type RuntimeSnapshotRestoreTransaction,
   type VmDriverOptions,
   type VmSnapshotArtifactType,
@@ -2223,10 +2224,10 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     };
   }
 
-  protected async restoreRuntimeSnapshotUnlocked(
+  protected override async validateRuntimeSnapshotUnlocked(
     manifest: VmSnapshotInfo,
     snapshotDir: string,
-  ): Promise<RuntimeSnapshotRestoreTransaction> {
+  ): Promise<void> {
     const archivePath = join(snapshotDir, manifest.artifactRef);
     if (!existsSync(archivePath)) {
       throw new VmLifecycleError(
@@ -2235,25 +2236,28 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         404,
       );
     }
+  }
+
+  protected override async prepareRuntimeSnapshotRestoreUnlocked(
+    manifest: VmSnapshotInfo,
+    snapshotDir: string,
+  ): Promise<PreparedRuntimeSnapshotRestore> {
+    const archivePath = join(snapshotDir, manifest.artifactRef);
     await this.waitForPendingRetirement();
     const wasRunning = await this.isVmRunning();
     // Stage import into a fresh WSL2 distro slot without unregistering the previous distro until commit().
     const staged = await this.stageImportImageArchive(archivePath);
-    const rollbackSlot = {
-      distroName: staged.previousDistro,
-      installDir: staged.previousInstallDir,
-    };
+    const rollbackSlot = { distroName: staged.previousDistro, installDir: staged.previousInstallDir };
     this.activeStagingSlots.add(rollbackSlot);
 
+    let startedNewDistro = false;
     let finalized = false;
     const performRollback = async (): Promise<void> => {
       if (finalized) return;
       finalized = true;
       try {
-        try {
-          await this.stopAndRemoveGuestUnlocked();
-        } catch {
-          // Ignore
+        if (startedNewDistro) {
+          try { await this.stopAndRemoveGuestUnlocked(); } catch { /* Ignore */ }
         }
         await this.cleanupFailedStagedImport(staged.stagedDistro, staged.stagedInstallDir);
         this.writeActiveDistroPointer(staged.previousDistro, staged.previousInstallDir);
@@ -2261,11 +2265,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         this._activeInstallDir = staged.previousInstallDir;
         this.invalidateProbeCache({ keepEngine: true });
         if (wasRunning) {
-          try {
-            await this.ensureGuestStartedUnlocked();
-          } catch {
-            // Best-effort restart of previous distro
-          }
+          try { await this.ensureGuestStartedUnlocked(); } catch { /* Best-effort restart */ }
         }
       } finally {
         this.activeStagingSlots.delete(rollbackSlot);
@@ -2279,28 +2279,42 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         this.guestEntryProc = null;
       }
       this.activeMappedPorts = null;
-      try {
-        await this.execWslFn(['--terminate', staged.previousDistro], 20_000);
-      } catch {
-        // Ignore if previous distro was already stopped
-      }
-      await this.ensureGuestStartedUnlocked();
+      try { await this.execWslFn(['--terminate', staged.previousDistro], 20_000); } catch { /* Ignore */ }
     } catch (err) {
       await performRollback();
       throw err;
     }
 
     return {
-      commit: async () => {
-        if (finalized) return;
-        finalized = true;
-        this.activeStagingSlots.delete(rollbackSlot);
-        this.enqueueOldDistroRetirement(staged);
+      start: async (): Promise<RuntimeSnapshotRestoreTransaction> => {
+        startedNewDistro = true;
+        try {
+          await this.ensureGuestStartedUnlocked();
+        } catch (err) {
+          await performRollback();
+          throw err;
+        }
+        return {
+          commit: async () => {
+            if (finalized) return;
+            finalized = true;
+            this.activeStagingSlots.delete(rollbackSlot);
+            this.enqueueOldDistroRetirement(staged);
+          },
+          rollback: performRollback,
+        };
       },
-      rollback: async () => {
-        await performRollback();
-      },
+      rollback: performRollback,
     };
+  }
+
+  protected async restoreRuntimeSnapshotUnlocked(
+    manifest: VmSnapshotInfo,
+    snapshotDir: string,
+  ): Promise<RuntimeSnapshotRestoreTransaction> {
+    await this.validateRuntimeSnapshotUnlocked(manifest, snapshotDir);
+    const prepared = await this.prepareRuntimeSnapshotRestoreUnlocked(manifest, snapshotDir);
+    return prepared.start();
   }
 
   protected async deleteRuntimeSnapshotUnlocked(

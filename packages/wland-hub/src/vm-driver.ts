@@ -3,7 +3,6 @@ import { StringDecoder } from 'node:string_decoder';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync,
-  constants as fsConstants,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -15,8 +14,15 @@ import {
 } from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import { cpus as osCpus, totalmem as osTotalmem } from 'node:os';
-import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
+import { dirname, join, posix, relative, resolve } from 'node:path';
 import { createAbortError } from '@hi0/managed-agent';
+import {
+  copyDirectoryTreeSafe,
+  restoreDirectoryTreeStaged,
+  type StagedDirectoryRestore,
+} from './snapshot-fs.js';
+import { VmLifecycleError } from './vm-lifecycle-error.js';
+export { copyDirectoryTreeSafe, restoreDirectoryTreeStaged, VmLifecycleError };
 import {
   createZstdDecompressorStream,
   detectArchiveCompression,
@@ -513,18 +519,6 @@ const SAFE_SNAPSHOT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/;
 const VM_PAUSED_MARKER_FILENAME = '.vm-paused';
 const ACTIVE_IMAGE_OVERRIDE_FILENAME = '.active-image-override';
 
-export class VmLifecycleError extends Error {
-  readonly code: string;
-  readonly statusCode: number;
-
-  constructor(message: string, code: string, statusCode = 400) {
-    super(message);
-    this.name = 'VmLifecycleError';
-    this.code = code;
-    this.statusCode = statusCode;
-  }
-}
-
 export function sanitizeSnapshotName(rawName: string): string {
   const cleaned = rawName
     .replace(/[\x00-\x1f\x7f]/g, ' ')
@@ -565,250 +559,20 @@ export function assertSafeSnapshotId(rawId: string): string {
   return id;
 }
 
-function isPathInsideOrEqual(candidate: string, root: string): boolean {
-  const normCandidate = resolve(candidate);
-  const normRoot = resolve(root);
-  if (normCandidate === normRoot) return true;
-  const rel = relative(normRoot, normCandidate);
-  return rel !== '' && !rel.startsWith('..') && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
-}
-
-const REFLINK_FALLBACK_ERROR_CODES = new Set(['ENOTSUP', 'EXDEV', 'ENOSYS', 'EPERM', 'EINVAL']);
-const DEFAULT_COPY_CONCURRENCY = 16;
-
-async function copyFileWithReflink(
-  srcPath: string,
-  destPath: string,
-  copyFileImpl: typeof fsp.copyFile = fsp.copyFile,
-): Promise<void> {
-  try {
-    await copyFileImpl(srcPath, destPath, fsConstants.COPYFILE_FICLONE);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | null)?.code;
-    if (code && REFLINK_FALLBACK_ERROR_CODES.has(code)) {
-      await copyFileImpl(srcPath, destPath);
-      return;
-    }
-    throw err;
-  }
-}
-
-export async function copyDirectoryTreeSafe(
-  srcDir: string,
-  destDir: string,
-  options: {
-    skipPaths?: readonly string[];
-    maxBytes?: number;
-    usedBytesRef?: { total: number };
-    concurrency?: number;
-    copyFile?: typeof fsp.copyFile;
-  } = {},
-): Promise<void> {
-  await fsp.mkdir(destDir, { recursive: true });
-  try {
-    await fsp.lstat(srcDir);
-  } catch {
-    return;
-  }
-  const resolvedSrcRoot = resolve(srcDir);
-  const skipResolved = (options.skipPaths ?? []).map((p) => resolve(p));
-  const usedBytesRef = options.usedBytesRef ?? { total: 0 };
-  const concurrency = Math.max(1, Math.floor(options.concurrency ?? DEFAULT_COPY_CONCURRENCY));
-  const copyFileImpl = options.copyFile ?? fsp.copyFile;
-  const inFlight = new Set<Promise<void>>();
-  let firstError: unknown = null;
-
-  const scheduleFileCopy = async (srcPath: string, destPath: string): Promise<void> => {
-    while (inFlight.size >= concurrency && !firstError) {
-      await Promise.race(inFlight);
-    }
-    if (firstError) return;
-    const task = (async () => {
-      await fsp.mkdir(dirname(destPath), { recursive: true });
-      await copyFileWithReflink(srcPath, destPath, copyFileImpl);
-    })()
-      .catch((err) => {
-        if (!firstError) {
-          firstError = err;
-        }
-      })
-      .finally(() => {
-        inFlight.delete(task);
-      });
-    inFlight.add(task);
-  };
-
-  const walk = async (currentSrc: string, currentDest: string): Promise<void> => {
-    if (firstError) return;
-    let entries: string[];
-    try {
-      entries = await fsp.readdir(currentSrc);
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (firstError) return;
-      const srcPath = join(currentSrc, entry);
-      const resolvedSrc = resolve(srcPath);
-      if (skipResolved.some((skip) => resolvedSrc === skip || isPathInsideOrEqual(resolvedSrc, skip))) {
-        continue;
-      }
-      let lst: Awaited<ReturnType<typeof fsp.lstat>>;
-      try {
-        lst = await fsp.lstat(srcPath);
-      } catch {
-        continue;
-      }
-      const destPath = join(currentDest, entry);
-      if (lst.isSymbolicLink()) {
-        // Preserve relative symlinks whose target remains strictly within `srcDir`
-        // (e.g. `node_modules/.bin/*`, `pnpm`, Python `venv`), while stripping any
-        // absolute or outside-root symlinks to prevent host path exfiltration / loops.
-        let linkTarget: string;
-        try {
-          linkTarget = await fsp.readlink(srcPath);
-        } catch {
-          continue;
-        }
-        if (!linkTarget || isAbsolute(linkTarget)) {
-          continue;
-        }
-        const resolvedTarget = resolve(dirname(srcPath), linkTarget);
-        if (!isPathInsideOrEqual(resolvedTarget, resolvedSrcRoot)) {
-          continue;
-        }
-        await fsp.mkdir(dirname(destPath), { recursive: true });
-        try {
-          await fsp.symlink(linkTarget, destPath);
-        } catch {
-          // Best-effort symlink copy on filesystems without symlink permissions
-        }
-        continue;
-      }
-      if (lst.isDirectory()) {
-        await fsp.mkdir(destPath, { recursive: true });
-        await walk(srcPath, destPath);
-      } else if (lst.isFile()) {
-        usedBytesRef.total += lst.size;
-        if (options.maxBytes !== undefined && usedBytesRef.total > options.maxBytes) {
-          throw new VmLifecycleError(
-            'Checkpoint storage budget reached while copying host directories. Delete older checkpoints or exclude workspace files.',
-            'SNAPSHOT_STORAGE_LIMIT_REACHED',
-            400,
-          );
-        }
-        await scheduleFileCopy(srcPath, destPath);
-      }
-    }
-  };
-
-  try {
-    await walk(srcDir, destDir);
-  } catch (err) {
-    if (!firstError) {
-      firstError = err;
-    }
-  } finally {
-    if (inFlight.size > 0) {
-      await Promise.allSettled(inFlight);
-    }
-  }
-  if (firstError) {
-    throw firstError;
-  }
-}
-
-interface StagedDirectoryRestore {
-  commit: () => Promise<void>;
-  rollback: () => Promise<void>;
-}
-
 export interface RuntimeSnapshotRestoreTransaction {
   commitSync?: () => void;
   commit: () => Promise<void>;
   rollback: () => Promise<void>;
 }
 
-export interface RuntimeImageImportTransaction {
-  commit: () => Promise<void>;
+export interface PreparedRuntimeSnapshotRestore {
+  start: () => Promise<RuntimeSnapshotRestoreTransaction>;
   rollback: () => Promise<void>;
 }
 
-export async function restoreDirectoryTreeStaged(
-  snapshotSourceDir: string,
-  targetDir: string,
-  options?: {
-    concurrency?: number;
-    copyFile?: typeof fsp.copyFile;
-  },
-): Promise<StagedDirectoryRestore> {
-  const resolvedTarget = resolve(targetDir);
-  const parent = dirname(resolvedTarget);
-  await fsp.mkdir(parent, { recursive: true });
-  const token = `${Date.now()}-${randomBytes(4).toString('hex')}`;
-  const stagedDir = join(parent, `.hi0-restore-stage-${token}`);
-  const backupDir = join(parent, `.hi0-restore-backup-${token}`);
-  let swapped = false;
-  let hadExisting = false;
-  let committed = false;
-  let rolledBack = false;
-
-  try {
-    await copyDirectoryTreeSafe(snapshotSourceDir, stagedDir, options);
-    if (existsSync(resolvedTarget)) {
-      hadExisting = true;
-      renameSync(resolvedTarget, backupDir);
-    }
-    renameSync(stagedDir, resolvedTarget);
-    swapped = true;
-  } catch (err) {
-    try {
-      await fsp.rm(stagedDir, { recursive: true, force: true });
-    } catch {
-      // Ignore cleanup errors
-    }
-    if (hadExisting && !existsSync(resolvedTarget) && existsSync(backupDir)) {
-      try {
-        renameSync(backupDir, resolvedTarget);
-      } catch {
-        // Ignore rollback failure
-      }
-    }
-    throw err;
-  }
-
-  return {
-    commit: async () => {
-      if (!swapped || committed || rolledBack) return;
-      committed = true;
-      if (existsSync(backupDir)) {
-        try {
-          await fsp.rm(backupDir, { recursive: true, force: true });
-        } catch {
-          // Best-effort cleanup
-        }
-      }
-    },
-    rollback: async () => {
-      if (!swapped || committed || rolledBack) return;
-      if (hadExisting && !existsSync(backupDir)) {
-        return;
-      }
-      rolledBack = true;
-      try {
-        await fsp.rm(resolvedTarget, { recursive: true, force: true });
-      } catch {
-        // Ignore
-      }
-      if (hadExisting && existsSync(backupDir)) {
-        try {
-          renameSync(backupDir, resolvedTarget);
-        } catch {
-          // Ignore
-        }
-      }
-    },
-  };
+export interface RuntimeImageImportTransaction {
+  commit: () => Promise<void>;
+  rollback: () => Promise<void>;
 }
 
 export interface VmStatus {
@@ -1393,6 +1157,18 @@ export abstract class BaseHttpGuestVmDriver {
     snapshotId: string,
     snapshotDir: string,
   ): Promise<{ artifactType: VmSnapshotArtifactType; artifactRef: string; runtimeBytes: number }>;
+  protected async validateRuntimeSnapshotUnlocked(
+    _manifest: VmSnapshotInfo,
+    _snapshotDir: string,
+  ): Promise<void> {
+    // Optional pre-flight artifact validation overridden by concrete drivers.
+  }
+  protected async prepareRuntimeSnapshotRestoreUnlocked(
+    _manifest: VmSnapshotInfo,
+    _snapshotDir: string,
+  ): Promise<PreparedRuntimeSnapshotRestore | null> {
+    return null;
+  }
   protected abstract restoreRuntimeSnapshotUnlocked(
     manifest: VmSnapshotInfo,
     snapshotDir: string,
@@ -3991,8 +3767,9 @@ export abstract class BaseHttpGuestVmDriver {
   protected stageDirectoryRestore(
     snapshotSourceDir: string,
     targetDir: string,
+    options?: { deferSwap?: boolean },
   ): Promise<StagedDirectoryRestore> {
-    return restoreDirectoryTreeStaged(snapshotSourceDir, targetDir);
+    return restoreDirectoryTreeStaged(snapshotSourceDir, targetDir, options);
   }
 
   async restoreSnapshot(snapshotId: string): Promise<VmStatus> {
@@ -4026,41 +3803,71 @@ export abstract class BaseHttpGuestVmDriver {
     this.invalidateProbeCache({ keepEngine: true });
     await this.ensureSystemStarted();
 
+    // Validate the runtime snapshot artifact before copying host directories or stopping the active runtime.
+    await this.validateRuntimeSnapshotUnlocked(manifest, snapshotDir);
+
     const prevPaused = this.paused;
     const rollbacks: StagedDirectoryRestore[] = [];
+    let preparedRuntime: PreparedRuntimeSnapshotRestore | null = null;
     let runtimeTx: RuntimeSnapshotRestoreTransaction | null = null;
     try {
-      // Stage host state and optional workspace directories concurrently with rollback backups first
+      // Overlap host directory staging (into .hi0-restore-stage-*) with runtime preparation / container stop.
       const stageTasks: Array<Promise<StagedDirectoryRestore>> = [];
       if (manifest.stateDir) {
         const srcState = join(snapshotDir, manifest.stateDir);
         if (existsSync(srcState)) {
-          stageTasks.push(this.stageDirectoryRestore(srcState, this.userStateDir));
+          stageTasks.push(
+            this.stageDirectoryRestore(srcState, this.userStateDir, { deferSwap: true }),
+          );
         }
       }
       if (manifest.includesWorkspace && manifest.workspaceDir) {
         const srcWorkspace = join(snapshotDir, manifest.workspaceDir);
         if (existsSync(srcWorkspace)) {
-          stageTasks.push(this.stageDirectoryRestore(srcWorkspace, this.workspaceDir));
-        }
-      }
-      if (stageTasks.length > 0) {
-        const settled = await Promise.allSettled(stageTasks);
-        let firstError: unknown = null;
-        for (const result of settled) {
-          if (result.status === 'fulfilled') {
-            rollbacks.push(result.value);
-          } else if (firstError === null) {
-            firstError = result.reason;
-          }
-        }
-        if (firstError !== null) {
-          throw firstError;
+          stageTasks.push(
+            this.stageDirectoryRestore(srcWorkspace, this.workspaceDir, { deferSwap: true }),
+          );
         }
       }
 
+      const [stageSettled, prepareSettled] = await Promise.all([
+        Promise.allSettled(stageTasks),
+        this.prepareRuntimeSnapshotRestoreUnlocked(manifest, snapshotDir).then(
+          (value) => ({ status: 'fulfilled' as const, value }),
+          (reason) => ({ status: 'rejected' as const, reason }),
+        ),
+      ]);
+
+      let firstError: unknown = null;
+      for (const result of stageSettled) {
+        if (result.status === 'fulfilled') {
+          rollbacks.push(result.value);
+        } else if (firstError === null) {
+          firstError = result.reason;
+        }
+      }
+      if (prepareSettled.status === 'fulfilled') {
+        preparedRuntime = prepareSettled.value;
+      } else if (firstError === null) {
+        firstError = prepareSettled.reason;
+      }
+      if (firstError !== null) {
+        throw firstError;
+      }
+
+      // Only swap live host directories after both staging copies and runtime teardown succeed.
+      for (const tx of rollbacks) {
+        tx.swap?.();
+      }
+
       this.ensureHostDirs();
-      runtimeTx = await this.restoreRuntimeSnapshotUnlocked(manifest, snapshotDir);
+      if (preparedRuntime) {
+        const pendingRuntime = preparedRuntime;
+        preparedRuntime = null;
+        runtimeTx = await pendingRuntime.start();
+      } else {
+        runtimeTx = await this.restoreRuntimeSnapshotUnlocked(manifest, snapshotDir);
+      }
 
       this.setPausedState(false);
       this.shellPromptApplied = false;
@@ -4102,17 +3909,34 @@ export abstract class BaseHttpGuestVmDriver {
       return status;
     } catch (err) {
       if (runtimeTx) {
+        // Post-swap failure: roll back the restored runtime before restoring directory backups in reverse order.
         try {
           await runtimeTx.rollback();
         } catch {
           // Best-effort runtime rollback; never mask primary error
         }
-      }
-      for (const tx of [...rollbacks].reverse()) {
-        try {
-          await tx.rollback();
-        } catch {
-          // Best-effort directory rollback; never mask primary error
+        for (const tx of [...rollbacks].reverse()) {
+          try {
+            await tx.rollback();
+          } catch {
+            // Best-effort directory rollback; never mask primary error
+          }
+        }
+      } else {
+        // Pre-start failure: clean up staged/partially-swapped dirs while prior container is stopped, then restore prior runtime.
+        for (const tx of [...rollbacks].reverse()) {
+          try {
+            await tx.rollback();
+          } catch {
+            // Best-effort directory rollback; never mask primary error
+          }
+        }
+        if (preparedRuntime) {
+          try {
+            await preparedRuntime.rollback();
+          } catch {
+            // Best-effort prepared runtime rollback; never mask primary error
+          }
         }
       }
       this.setPausedState(prevPaused);
@@ -5284,10 +5108,10 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     };
   }
 
-  protected async restoreRuntimeSnapshotUnlocked(
+  protected override async validateRuntimeSnapshotUnlocked(
     manifest: VmSnapshotInfo,
     snapshotDir: string,
-  ): Promise<RuntimeSnapshotRestoreTransaction> {
+  ): Promise<void> {
     const isLocalImageRef =
       manifest.artifactType === 'oci-image' && manifest.artifactRef.startsWith('hi0-snapshot:');
     const imageRef = isLocalImageRef
@@ -5316,6 +5140,17 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
         );
       }
     }
+  }
+
+  protected override async prepareRuntimeSnapshotRestoreUnlocked(
+    manifest: VmSnapshotInfo,
+    _snapshotDir: string,
+  ): Promise<PreparedRuntimeSnapshotRestore> {
+    const isLocalImageRef =
+      manifest.artifactType === 'oci-image' && manifest.artifactRef.startsWith('hi0-snapshot:');
+    const imageRef = isLocalImageRef
+      ? manifest.artifactRef
+      : this.getSnapshotImageRef(manifest.id);
 
     const currentState = await this.inspectContainerState({ bypassCache: true });
     const wasRunning = currentState.running;
@@ -5326,23 +5161,36 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     const token = `${Date.now()}-${randomBytes(4).toString('hex')}`;
     const nextSlotName = `${this.vmName}-slot-${token}`;
 
+    // Stop (without committing or deleting) the previous container slot so the new slot can bind ports cleanly.
+    if (hadPrevContainer && wasRunning) {
+      try {
+        await this.execContainerCli([...this.stopCommandArgs, prevSlotName], 20_000);
+      } catch {
+        // Proceed even if previous slot was already stopped
+      }
+    }
+    this.invalidateContainerStateCache();
+
+    let startedNewSlot = false;
     let finalized = false;
     const performRollback = async (): Promise<void> => {
       if (finalized) return;
       finalized = true;
-      this.setActiveImageOverride(prevOverride);
-      this.cleanupLauncherSecretFile();
-      this.invalidateContainerStateCache();
-      try {
-        await this.execContainerCli([...this.removeCommandArgs, nextSlotName], 15_000);
-      } catch {
-        // Best-effort removal of failed new slot container
-      }
-      this.setActiveContainerName(prevSlotName, { persist: true });
-      if (prevFingerprint) {
-        this.writePersistedContainerConfigFingerprint(prevFingerprint);
-      } else {
-        this.clearPersistedContainerConfigFingerprint();
+      if (startedNewSlot) {
+        this.setActiveImageOverride(prevOverride);
+        this.cleanupLauncherSecretFile();
+        this.invalidateContainerStateCache();
+        try {
+          await this.execContainerCli([...this.removeCommandArgs, nextSlotName], 15_000);
+        } catch {
+          // Best-effort removal of failed new slot container
+        }
+        this.setActiveContainerName(prevSlotName, { persist: true });
+        if (prevFingerprint) {
+          this.writePersistedContainerConfigFingerprint(prevFingerprint);
+        } else {
+          this.clearPersistedContainerConfigFingerprint();
+        }
       }
       this.invalidateContainerStateCache();
       if (hadPrevContainer && wasRunning) {
@@ -5358,60 +5206,68 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
       }
     };
 
-    let createdFingerprint = '';
-    try {
-      // Stop (without committing or deleting) the previous container slot so the new slot can bind ports cleanly.
-      if (hadPrevContainer && wasRunning) {
-        try {
-          await this.execContainerCli([...this.stopCommandArgs, prevSlotName], 20_000);
-        } catch {
-          // Proceed even if previous slot was already stopped
-        }
-      }
-      this.invalidateContainerStateCache();
-      this.rotateLauncherToken();
-      this.writeLauncherSecretFile();
-      await this.refreshEgressProxyEndpoint();
-      this.activeImageOverride = imageRef;
-      createdFingerprint = this.computeContainerConfigFingerprint();
-      this.setActiveContainerName(nextSlotName, { persist: false });
-      await this.execContainerCli(this.buildContainerRunArgs(imageRef, nextSlotName), 60_000);
-      this.invalidateContainerStateCache();
-    } catch (err) {
-      await performRollback();
-      throw err;
-    }
-
     return {
-      commitSync: () => {
-        if (finalized) return;
-        this.setActiveContainerName(nextSlotName, { persist: true });
-        this.setActiveImageOverride(imageRef);
-        this.writePersistedContainerConfigFingerprint(createdFingerprint);
-      },
-      commit: async () => {
-        if (finalized) return;
-        finalized = true;
-        // Ensure committed state is persisted even if commit() is called directly without commitSync().
-        this.setActiveContainerName(nextSlotName, { persist: true });
-        this.setActiveImageOverride(imageRef);
-        this.writePersistedContainerConfigFingerprint(createdFingerprint);
-        if (
-          hadPrevContainer &&
-          prevSlotName !== nextSlotName &&
-          prevSlotName !== this.getActiveContainerName()
-        ) {
-          try {
-            await this.execContainerCli([...this.removeCommandArgs, prevSlotName], 15_000);
-          } catch {
-            // Best-effort removal of retired container slot
-          }
+      start: async (): Promise<RuntimeSnapshotRestoreTransaction> => {
+        let createdFingerprint = '';
+        startedNewSlot = true;
+        try {
+          this.rotateLauncherToken();
+          this.writeLauncherSecretFile();
+          await this.refreshEgressProxyEndpoint();
+          this.activeImageOverride = imageRef;
+          createdFingerprint = this.computeContainerConfigFingerprint();
+          this.setActiveContainerName(nextSlotName, { persist: false });
+          await this.execContainerCli(this.buildContainerRunArgs(imageRef, nextSlotName), 60_000);
+          this.invalidateContainerStateCache();
+        } catch (err) {
+          await performRollback();
+          throw err;
         }
+
+        return {
+          commitSync: () => {
+            if (finalized) return;
+            this.setActiveContainerName(nextSlotName, { persist: true });
+            this.setActiveImageOverride(imageRef);
+            this.writePersistedContainerConfigFingerprint(createdFingerprint);
+          },
+          commit: async () => {
+            if (finalized) return;
+            finalized = true;
+            // Ensure committed state is persisted even if commit() is called directly without commitSync().
+            this.setActiveContainerName(nextSlotName, { persist: true });
+            this.setActiveImageOverride(imageRef);
+            this.writePersistedContainerConfigFingerprint(createdFingerprint);
+            if (
+              hadPrevContainer &&
+              prevSlotName !== nextSlotName &&
+              prevSlotName !== this.getActiveContainerName()
+            ) {
+              try {
+                await this.execContainerCli([...this.removeCommandArgs, prevSlotName], 15_000);
+              } catch {
+                // Best-effort removal of retired container slot
+              }
+            }
+          },
+          rollback: async () => {
+            await performRollback();
+          },
+        };
       },
       rollback: async () => {
         await performRollback();
       },
     };
+  }
+
+  protected async restoreRuntimeSnapshotUnlocked(
+    manifest: VmSnapshotInfo,
+    snapshotDir: string,
+  ): Promise<RuntimeSnapshotRestoreTransaction> {
+    await this.validateRuntimeSnapshotUnlocked(manifest, snapshotDir);
+    const prepared = await this.prepareRuntimeSnapshotRestoreUnlocked(manifest, snapshotDir);
+    return prepared.start();
   }
 
   private collectStoppedOrphanSlots(

@@ -409,6 +409,17 @@ test('Hub reconnect deduplicates firewall push between createHubServer() and boo
       };
     }
 
+    protected override async validateRuntimeSnapshotUnlocked() {
+      return undefined;
+    }
+
+    protected override async prepareRuntimeSnapshotRestoreUnlocked() {
+      return {
+        start: async () => this.restoreRuntimeSnapshotUnlocked(),
+        rollback: async () => undefined,
+      };
+    }
+
     protected override async restoreRuntimeSnapshotUnlocked() {
       return {
         commit: async () => undefined,
