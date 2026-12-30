@@ -140,6 +140,8 @@ function ensureTrace() {
       unmountCount: 0,
       toggleCount: 0,
       startCount: 0,
+      startOptsHistory: [],
+      completeBootstrapCount: 0,
       prewarmMicCount: 0,
       stopCount: 0,
       active: false,
@@ -221,9 +223,10 @@ export function useLiveDuplexVoice() {
     trace.statusHistory.push('idle');
   }, []);
 
-  const start = useCallback(async () => {
+  const start = useCallback(async (_overrideModel, startOpts) => {
     const trace = ensureTrace();
     trace.startCount += 1;
+    trace.startOptsHistory.push(startOpts ?? null);
     beginSession();
   }, [beginSession]);
 
@@ -264,7 +267,10 @@ export function useLiveDuplexVoice() {
     resumeBlockedAudio: async () => true,
     sendTextTurn: () => true,
     launchBootstrapMission: () => true,
-    completeBootstrap: () => {},
+    completeBootstrap: () => {
+      const trace = ensureTrace();
+      trace.completeBootstrapCount += 1;
+    },
     sendBootstrapProgress: () => true,
     sendBootstrapStageCue: () => true,
   };
@@ -292,6 +298,9 @@ function ColdLoadVoiceHarness() {
   };
   window.__START_VOICE_IMPERATIVE__ = () => {
     return dockRef.current?.startBootstrapVoice?.();
+  };
+  window.__COMPLETE_BOOTSTRAP_IMPERATIVE__ = () => {
+    return dockRef.current?.completeBootstrap?.();
   };
 
   return (
@@ -332,6 +341,8 @@ interface VoiceBridgeTrace {
   unmountCount: number;
   toggleCount: number;
   startCount: number;
+  startOptsHistory: Array<{ bootstrap?: boolean; silent?: boolean; locale?: string } | null>;
+  completeBootstrapCount: number;
   prewarmMicCount: number;
   stopCount: number;
   active: boolean;
@@ -563,6 +574,52 @@ test('SpiritOrbDock cold-load lazy bridge mounts once, drains queued toggle/star
     assert.equal(startTrace.prewarmMicCount, 1, 'Queued prewarmMic bootstrap command should drain once');
     assert.equal(startTrace.active, true, 'Voice session should remain active after startBootstrapVoice');
     assert.equal(startTrace.status, 'listening', 'Voice session should reach listening state');
+
+    // --- Scenario 3: Queued startBootstrapVoice() + completeBootstrap() coalesces to desktop mode ---
+    await cdp.send('Page.navigate', {
+      url: `${baseUrl}/__voice_cold_load_test__.html?mode=coalesce-bootstrap-exit`,
+    });
+
+    const coalesceReady = await waitFor(
+      () =>
+        cdp!.eval<boolean>(
+          `Boolean(document.querySelector('.hi0-spirit-orb-btn') && typeof window.__START_VOICE_IMPERATIVE__ === 'function' && typeof window.__COMPLETE_BOOTSTRAP_IMPERATIVE__ === 'function' && window.__GET_REGISTERED_BRIDGE__() === false)`,
+        ),
+      Boolean,
+      15_000,
+    );
+    assert.equal(coalesceReady, true, 'Reloaded cold page should start with an empty bridge registry');
+
+    // Queue start({ bootstrap: true }) and completeBootstrap() synchronously before lazy bridge loads
+    await cdp.eval<void>(
+      `window.__START_VOICE_IMPERATIVE__(); window.__COMPLETE_BOOTSTRAP_IMPERATIVE__();`,
+    );
+
+    await waitFor(
+      () =>
+        cdp!.eval<{ registered: boolean; trace: VoiceBridgeTrace | null }>(
+          `({ registered: window.__GET_REGISTERED_BRIDGE__(), trace: window.__VOICE_BRIDGE_TRACE__ ?? null })`,
+        ),
+      (v) =>
+        v.registered &&
+        v.trace !== null &&
+        (v.trace.status === 'listening' || v.trace.unmountCount > 0),
+      15_000,
+    );
+
+    const coalesceTrace = await cdp.eval<VoiceBridgeTrace>(`window.__VOICE_BRIDGE_TRACE__`);
+    assert.equal(coalesceTrace.startCount, 1, 'Coalesced start command should drain once');
+    assert.equal(
+      coalesceTrace.startOptsHistory[0]?.bootstrap,
+      false,
+      'Queued start({ bootstrap: true }) + completeBootstrap() must coalesce to bootstrap: false',
+    );
+    assert.equal(
+      coalesceTrace.completeBootstrapCount,
+      0,
+      'Cancelled bootstrap start must consume the paired completeBootstrap command',
+    );
+    assert.equal(coalesceTrace.active, true, 'Voice session should start cleanly in desktop mode');
   } finally {
     try {
       cdp?.close();

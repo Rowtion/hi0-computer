@@ -9121,6 +9121,124 @@ test('useLiveDuplexVoice reconciles live.output attribution, reconnect voice/ses
       );
       hook.stop();
     }
+
+    // 3. Mid-connect completeBootstrap delivers bootstrap.complete with userTranscript before session.switch on open,
+    //    retries after transient send failure on live.ready, and omits ?bootstrap=1 after reconnect backoff exit
+    {
+      sockets = [];
+      let capturedHook: ReturnType<typeof useLiveDuplexVoice> | null = null;
+      function EarlyExitHarness() {
+        capturedHook = useLiveDuplexVoice({ sessionId: 'msess_desktop_main', configured: true });
+        return null;
+      }
+      renderToStaticMarkup(
+        React.createElement(I18nProvider, null, React.createElement(EarlyExitHarness)),
+      );
+      assert.ok(capturedHook);
+      const hook = capturedHook as ReturnType<typeof useLiveDuplexVoice>;
+      activeHooks.push(hook);
+
+      // (a) Mid-connect exit while WebSocket is CONNECTING
+      void hook.start(undefined, { bootstrap: true, silent: true });
+      assert.equal(sockets.length, 1);
+      const bootSocket = sockets[0]!;
+      assert.equal(new URL(bootSocket.url).searchParams.get('bootstrap'), '1');
+      assert.equal(bootSocket.readyState, FakeWebSocket.CONNECTING);
+
+      hook.completeBootstrap({ userTranscript: 'Show my desktop notes' });
+      // Follow-up completeBootstrap() without transcript must preserve the pending transcript
+      hook.completeBootstrap();
+      assert.equal(bootSocket.sent.length, 0, 'Nothing sent while socket is still CONNECTING');
+
+      bootSocket.simulateOpen();
+      const parsedFrames = bootSocket.sent.map((raw) => JSON.parse(raw) as Record<string, unknown>);
+      const completeIdx = parsedFrames.findIndex((f) => f.type === 'bootstrap.complete');
+      const switchIdx = parsedFrames.findIndex((f) => f.type === 'session.switch');
+      assert.ok(completeIdx >= 0, 'bootstrap.complete must be delivered on open');
+      assert.ok(switchIdx > completeIdx, 'bootstrap.complete must be delivered before session.switch');
+      assert.equal(
+        parsedFrames[completeIdx]?.userTranscript,
+        'Show my desktop notes',
+        'userTranscript must be preserved on mid-connect bootstrap.complete',
+      );
+      assert.equal(parsedFrames[switchIdx]?.sessionId, 'msess_desktop_main');
+
+      // live.ready must not duplicate bootstrap.complete
+      bootSocket.simulateJsonMessage({
+        type: 'live.ready',
+        transport: 'websocket',
+        sessionId: 'msess_desktop_main',
+        voice: 'Zephyr',
+      });
+      const completeCountAfterReady = bootSocket.sent.filter((raw) =>
+        raw.includes('"bootstrap.complete"'),
+      ).length;
+      assert.equal(completeCountAfterReady, 1, 'bootstrap.complete must be sent at most once per socket');
+      hook.stop();
+
+      // (b) Transient send failure on onopen retries on live.ready
+      sockets = [];
+      void hook.start(undefined, { bootstrap: true, silent: true });
+      assert.equal(sockets.length, 1);
+      const retrySocket = sockets[0]!;
+      let failOnce = true;
+      const origSend = retrySocket.send.bind(retrySocket);
+      retrySocket.send = (data: unknown) => {
+        if (failOnce && typeof data === 'string' && data.includes('"bootstrap.complete"')) {
+          failOnce = false;
+          throw new Error('transient send failure');
+        }
+        origSend(data);
+      };
+
+      hook.completeBootstrap({ userTranscript: 'Retry me' });
+      retrySocket.simulateOpen();
+      assert.equal(
+        retrySocket.sent.some((raw) => raw.includes('"bootstrap.complete"')),
+        false,
+        'Failed onopen send must not record bootstrap.complete as sent',
+      );
+      assert.equal(
+        retrySocket.sent.some((raw) => raw.includes('"session.switch"')),
+        false,
+        'session.switch must wait until bootstrap.complete succeeds',
+      );
+
+      retrySocket.simulateJsonMessage({
+        type: 'live.ready',
+        transport: 'websocket',
+        sessionId: null,
+        voice: 'Zephyr',
+      });
+      const retriedFrames = retrySocket.sent.map((raw) => JSON.parse(raw) as Record<string, unknown>);
+      const retriedCompleteIdx = retriedFrames.findIndex((f) => f.type === 'bootstrap.complete');
+      const retriedSwitchIdx = retriedFrames.findIndex((f) => f.type === 'session.switch');
+      assert.ok(retriedCompleteIdx >= 0, 'live.ready must retry bootstrap.complete');
+      assert.ok(retriedSwitchIdx > retriedCompleteIdx, 'retried bootstrap.complete must precede session.switch');
+      assert.equal(retriedFrames[retriedCompleteIdx]?.userTranscript, 'Retry me');
+      hook.stop();
+
+      // (c) Exiting onboarding during reconnect backoff omits ?bootstrap=1 on the next socket
+      sockets = [];
+      void hook.start(undefined, { bootstrap: true, silent: true });
+      assert.equal(sockets.length, 1);
+      assert.equal(new URL(sockets[0]!.url).searchParams.get('bootstrap'), '1');
+      sockets[0]!.simulateClose(1011, 'Transient drop during bootstrap');
+      hook.completeBootstrap({ userTranscript: 'Left during backoff' });
+      await waitFor(() => sockets.length === 2, 2_500);
+      const reconnectUrl = new URL(sockets[1]!.url);
+      assert.equal(
+        reconnectUrl.searchParams.get('bootstrap'),
+        null,
+        'Reconnect URL after onboarding exit during backoff must omit ?bootstrap=1',
+      );
+      assert.equal(
+        reconnectUrl.searchParams.get('sessionId'),
+        'msess_desktop_main',
+        'Reconnect URL after onboarding exit during backoff must bind desktop sessionId',
+      );
+      hook.stop();
+    }
   } finally {
     for (const h of activeHooks) {
       try {

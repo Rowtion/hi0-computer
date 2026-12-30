@@ -228,10 +228,15 @@ test('Single-Orb / Single-Voice-Hook architecture invariants hold across App, Sp
   );
   assert.ok(voiceSrc.includes('(!stream && !bootstrapActiveRef.current)'));
 
-  // Fix 5: Bootstrap completion clears bootstrapActiveRef & notifies WS so reconnects never replay greeting
+  // Fix 5: Bootstrap completion clears bootstrapActiveRef & notifies WS via LiveControlStateReconciler so reconnects never replay greeting
+  const reconcilerSrc = readFileSync(
+    resolve(SRC, 'managed-agent/live-control-state-reconciler.ts'),
+    'utf8',
+  );
   assert.ok(appSrc.includes('spiritOrbDockRef.current?.completeBootstrap()'));
   assert.ok(dockSrc.includes('liveVoice.completeBootstrap()'));
-  assert.ok(voiceSrc.includes("type: 'bootstrap.complete'"));
+  assert.ok(voiceSrc.includes('controlReconcilerRef.current?.completeBootstrap('));
+  assert.ok(reconcilerSrc.includes("type: 'bootstrap.complete'"));
   assert.ok(voiceSrc.includes('const stillInBootstrap = bootstrapActiveRef.current;'));
 
   // Completion strips ?onboarding=1 via stripOnboardingQueryParam & history.replaceState

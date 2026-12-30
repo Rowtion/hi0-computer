@@ -147,6 +147,59 @@ type QueuedVoiceCommand =
       mission?: string;
     };
 
+/**
+ * Coalesces queued lazy-bridge commands when onboarding exits before `LiveVoiceRuntimeBridge`
+ * mounts. Rewrites a cancelled `start({ bootstrap: true })` to desktop mode (`bootstrap: false`)
+ * and drops the paired `completeBootstrap` and obsolete bootstrap-only cues so we never open
+ * a `?bootstrap=1` socket only to immediately discard the exit frame.
+ */
+function coalesceQueuedVoiceCommands(
+  queued: readonly QueuedVoiceCommand[],
+): QueuedVoiceCommand[] {
+  const result: QueuedVoiceCommand[] = [];
+  const skipIndices = new Set<number>();
+
+  for (let i = 0; i < queued.length; i += 1) {
+    if (skipIndices.has(i)) continue;
+    const cmd = queued[i]!;
+
+    if (cmd.type === 'start' && cmd.startOpts?.bootstrap) {
+      let lastCompleteIdx = -1;
+      for (let j = i + 1; j < queued.length; j += 1) {
+        const nextCmd = queued[j]!;
+        if (nextCmd.type === 'start') {
+          break;
+        }
+        if (nextCmd.type === 'completeBootstrap') {
+          lastCompleteIdx = j;
+        }
+      }
+
+      if (lastCompleteIdx !== -1) {
+        for (let j = i + 1; j <= lastCompleteIdx; j += 1) {
+          const midCmd = queued[j]!;
+          if (
+            midCmd.type === 'completeBootstrap' ||
+            midCmd.type === 'sendBootstrapProgress' ||
+            midCmd.type === 'sendBootstrapStageCue'
+          ) {
+            skipIndices.add(j);
+          }
+        }
+        result.push({
+          ...cmd,
+          startOpts: { ...cmd.startOpts, bootstrap: false },
+        });
+        continue;
+      }
+    }
+
+    result.push(cmd);
+  }
+
+  return result;
+}
+
 import {
   clampNum,
   formatCompactElapsedClock,
@@ -580,7 +633,7 @@ export function SpiritOrbDock({
   }, [autoStartVoiceSeq, bootstrapPhase, controlledLiveVoiceActive]);
 
   const handleVoiceBridgeReady = useCallback((controller: LiveVoiceRuntimeController) => {
-    const queued = pendingVoiceCommandsRef.current.splice(0);
+    const queued = coalesceQueuedVoiceCommands(pendingVoiceCommandsRef.current.splice(0));
     for (const cmd of queued) {
       switch (cmd.type) {
         case 'prepareBootstrapAudio':
@@ -729,7 +782,7 @@ export function SpiritOrbDock({
         controller.completeBootstrap(opts);
         return;
       }
-      if (voiceRuntimeMounted) {
+      if (voiceRuntimeMounted || pendingVoiceCommandsRef.current.length > 0) {
         pendingVoiceCommandsRef.current.push({ type: 'completeBootstrap', opts });
       }
     },
