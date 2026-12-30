@@ -310,7 +310,7 @@ test('runDirectWakeWithGeminiActivation cancels voice bootstrap prep and surface
     onError: (error, code) => {
       errors.push({ error, code });
     },
-    fetchModels: async () => ({ ok: false, models: [] }),
+    fetchModels: async () => ({ ok: true, models: [] }),
     fetchFn: async () => ({
       ok: false,
       json: async () => ({ ok: false, error: 'Hub rejected provider config' }),
@@ -372,6 +372,227 @@ test('runDirectWakeWithGeminiActivation cancels voice bootstrap prep and surface
   assert.equal(networkFail, false);
   assert.deepEqual(networkEvents, ['prepare', 'startSaving', 'cancel', 'finishSaving']);
   assert.deepEqual(networkErrors, [{ error: 'Network error', code: 'NETWORK_ERROR' }]);
+});
+
+test('runDirectWakeWithGeminiActivation aborts activation when Gemini model probe returns ok: false', async () => {
+  // 1. Server error string returned by probe
+  const events: string[] = [];
+  const errors: Array<{ error: string; code?: string | null }> = [];
+  let fetchFnCalled = false;
+  let ensureSpaceCalled = false;
+
+  const probeFail = await runDirectWakeWithGeminiActivation({
+    silent: false,
+    reconfigureMode: false,
+    geminiVoiceAlreadyReady: true,
+    activeProviderConfigured: false,
+    spaceInitialized: false,
+    ensureSpaceInitialized: async () => {
+      ensureSpaceCalled = true;
+      events.push('ensureSpace');
+      return true;
+    },
+    onPrepareVoiceBootstrap: () => {
+      events.push('prepare');
+    },
+    onCancelVoiceBootstrapPrep: () => {
+      events.push('cancel');
+    },
+    onStartSaving: () => {
+      events.push('startSaving');
+    },
+    onFinishSaving: () => {
+      events.push('finishSaving');
+    },
+    onError: (error, code) => {
+      errors.push({ error, code });
+    },
+    fetchModels: async () => {
+      events.push('fetchModels');
+      return { ok: false, models: [], error: '  API key not valid. Please pass a valid API key.  ' };
+    },
+    fetchFn: async () => {
+      fetchFnCalled = true;
+      events.push('saveConfig');
+      return { ok: true, json: async () => ({ ok: true }) };
+    },
+    fallbackError: 'Fallback save error',
+    networkError: 'Network error',
+    onActivated: () => {
+      events.push('activated');
+    },
+    onProceed: () => {
+      events.push('proceed');
+    },
+  });
+
+  assert.equal(probeFail, false);
+  assert.equal(fetchFnCalled, false);
+  assert.equal(ensureSpaceCalled, false);
+  assert.deepEqual(events, ['prepare', 'startSaving', 'fetchModels', 'cancel', 'finishSaving']);
+  assert.deepEqual(errors, [
+    { error: 'API key not valid. Please pass a valid API key.', code: null },
+  ]);
+
+  // 2. Omitted or whitespace-only error falls back to fallbackError
+  for (const probeError of [undefined, '', '   ']) {
+    const fallbackEvents: string[] = [];
+    const fallbackErrors: Array<{ error: string; code?: string | null }> = [];
+    let saveCalled = false;
+
+    const ok = await runDirectWakeWithGeminiActivation({
+      silent: true,
+      reconfigureMode: false,
+      geminiVoiceAlreadyReady: true,
+      activeProviderConfigured: false,
+      onPrepareVoiceBootstrap: () => {
+        fallbackEvents.push('prepare');
+      },
+      onCancelVoiceBootstrapPrep: () => {
+        fallbackEvents.push('cancel');
+      },
+      onStartSaving: () => {
+        fallbackEvents.push('startSaving');
+      },
+      onFinishSaving: () => {
+        fallbackEvents.push('finishSaving');
+      },
+      onError: (error, code) => {
+        fallbackErrors.push({ error, code });
+      },
+      fetchModels: async () => ({
+        ok: false,
+        models: [],
+        ...(probeError !== undefined ? { error: probeError } : {}),
+      }),
+      fetchFn: async () => {
+        saveCalled = true;
+        return { ok: true, json: async () => ({ ok: true }) };
+      },
+      fallbackError: 'Fallback save error',
+      networkError: 'Network error',
+      onActivated: () => {
+        fallbackEvents.push('activated');
+      },
+      onProceed: () => {
+        fallbackEvents.push('proceed');
+      },
+    });
+
+    assert.equal(ok, false);
+    assert.equal(saveCalled, false);
+    assert.deepEqual(fallbackEvents, ['prepare', 'startSaving', 'cancel', 'finishSaving']);
+    assert.deepEqual(fallbackErrors, [{ error: 'Fallback save error', code: null }]);
+  }
+
+  // 3. reconfigureMode skips onCancelVoiceBootstrapPrep on probe failure
+  const reconfigEvents: string[] = [];
+  const reconfigErrors: Array<{ error: string; code?: string | null }> = [];
+  let reconfigSaveCalled = false;
+
+  const reconfigFail = await runDirectWakeWithGeminiActivation({
+    silent: false,
+    reconfigureMode: true,
+    geminiVoiceAlreadyReady: true,
+    activeProviderConfigured: false,
+    onPrepareVoiceBootstrap: () => {
+      reconfigEvents.push('prepare');
+    },
+    onCancelVoiceBootstrapPrep: () => {
+      reconfigEvents.push('cancel');
+    },
+    onStartSaving: () => {
+      reconfigEvents.push('startSaving');
+    },
+    onFinishSaving: () => {
+      reconfigEvents.push('finishSaving');
+    },
+    onError: (error, code) => {
+      reconfigErrors.push({ error, code });
+    },
+    fetchModels: async () => ({
+      ok: false,
+      models: [],
+      error: 'Gemini quota exceeded',
+    }),
+    fetchFn: async () => {
+      reconfigSaveCalled = true;
+      return { ok: true, json: async () => ({ ok: true }) };
+    },
+    fallbackError: 'Fallback save error',
+    networkError: 'Network error',
+    onActivated: () => {
+      reconfigEvents.push('activated');
+    },
+    onProceed: () => {
+      reconfigEvents.push('proceed');
+    },
+  });
+
+  assert.equal(reconfigFail, false);
+  assert.equal(reconfigSaveCalled, false);
+  assert.deepEqual(reconfigEvents, ['startSaving', 'finishSaving']);
+  assert.deepEqual(reconfigErrors, [{ error: 'Gemini quota exceeded', code: null }]);
+});
+
+test('runDirectWakeWithGeminiActivation resolves fallback model and completes activation when probe succeeds with empty models', async () => {
+  const events: string[] = [];
+  const savedBodies: Array<Record<string, unknown>> = [];
+  let activatedModel: string | null = null;
+
+  const ok = await runDirectWakeWithGeminiActivation({
+    silent: false,
+    reconfigureMode: false,
+    geminiVoiceAlreadyReady: true,
+    activeProviderConfigured: false,
+    onPrepareVoiceBootstrap: () => {
+      events.push('prepare');
+    },
+    onCancelVoiceBootstrapPrep: () => {
+      events.push('cancel');
+    },
+    onStartSaving: () => {
+      events.push('startSaving');
+    },
+    onFinishSaving: () => {
+      events.push('finishSaving');
+    },
+    onError: () => {
+      events.push('error');
+    },
+    fetchModels: async () => {
+      events.push('fetchModels');
+      return { ok: true, models: [] };
+    },
+    fetchFn: async (_url, init) => {
+      events.push('saveConfig');
+      savedBodies.push(JSON.parse(init.body) as Record<string, unknown>);
+      return { ok: true, json: async () => ({ ok: true }) };
+    },
+    fallbackError: 'Fallback save error',
+    networkError: 'Network error',
+    onActivated: async (resolvedModel) => {
+      activatedModel = resolvedModel;
+      events.push(`activated:${resolvedModel}`);
+    },
+    onProceed: () => {
+      events.push('proceed');
+    },
+  });
+
+  assert.equal(ok, true);
+  assert.equal(activatedModel, 'gemini-2.5-pro');
+  assert.equal(savedBodies.length, 1);
+  assert.equal(savedBodies[0].model, 'gemini-2.5-pro');
+  assert.deepEqual(events, [
+    'prepare',
+    'startSaving',
+    'fetchModels',
+    'saveConfig',
+    'activated:gemini-2.5-pro',
+    'proceed',
+    'finishSaving',
+  ]);
 });
 
 test('runDirectWakeWithGeminiActivation skips voice bootstrap prep callbacks in reconfigureMode', async () => {

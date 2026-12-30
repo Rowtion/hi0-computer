@@ -22,6 +22,7 @@ type OnboardingGeminiKeySaveResult =
 interface DirectWakeModelProbeResult {
   ok: boolean;
   models: readonly Pick<ManagedModelInfo, 'id'>[];
+  error?: string;
 }
 
 interface RunDirectWakeWithGeminiActivationOptions {
@@ -148,9 +149,14 @@ export async function runDirectWakeWithGeminiActivation(
   try {
     if (needsGeminiActivation) {
       const probeRes = await fetchModels();
-      const { model: resolvedModel } = resolveGeminiModelFromDiscovered(
-        probeRes.ok ? probeRes.models : [],
-      );
+      if (!probeRes.ok) {
+        if (!reconfigureMode) {
+          onCancelVoiceBootstrapPrep?.();
+        }
+        onError(probeRes.error?.trim() || fallbackError, null);
+        return false;
+      }
+      const { model: resolvedModel } = resolveGeminiModelFromDiscovered(probeRes.models);
 
       const saveResult = await saveOnboardingGeminiKey(
         resolvedModel,
