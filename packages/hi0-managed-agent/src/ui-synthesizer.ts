@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { Worker } from 'node:worker_threads';
 import {
   normalizeHi0UiDocument,
   type Hi0UiCardNode,
@@ -806,215 +806,307 @@ const SMOKE_WORKER_IDLE_TTL_MS = 30_000;
 const SMOKE_TEST_TIMEOUT_MS = 800;
 const SMOKE_TEST_MAX_STDOUT_BYTES = 64 * 1024;
 
-interface StandbySmokeWorker {
-  child: ChildProcess;
-  idleTimer: NodeJS.Timeout;
-  exited: boolean;
-  ready: boolean;
-  onEarlyExit: () => void;
-  onEarlyError: () => void;
-  onStderrData: (chunk: Buffer | string) => void;
+const SMOKE_POOL_COORDINATOR_SCRIPT = `'use strict';
+const { spawn } = require('node:child_process');
+const { parentPort, workerData: cfg } = require('node:worker_threads');
+const standby = [], exiting = new Map(), activeRuns = new Map();
+let lastCheckoutAtMs = 0, pendingRefillTarget = 0, refillTimer = null;
+const isDisposed = () => Atomics.load(cfg.control, 0) !== 0;
+function setChildRef(child, keepRef) {
+  const fn = keepRef ? 'ref' : 'unref';
+  child[fn](); child.stdin?.[fn]?.(); child.stdout?.[fn]?.(); child.stderr?.[fn]?.();
 }
-
-const standbySmokeWorkers: StandbySmokeWorker[] = [];
-const exitingSmokeWorkers = new Map<ChildProcess, () => void>();
-let smokePoolExitHookRegistered = false;
-let lastSmokeCheckoutAtMs = 0;
-let pendingSmokeRefillTarget = 0;
-let smokeRefillTimer: NodeJS.Timeout | null = null;
-
-interface RefableStream {
-  ref?: () => void;
-  unref?: () => void;
+function killChild(child) {
+  try { if (child.exitCode === null && child.signalCode === null && !child.killed) child.kill('SIGKILL'); } catch {}
+  child.stdin?.destroy(); child.stdout?.destroy(); child.stderr?.destroy();
 }
-
-function unrefSmokeWorkerProcess(child: ChildProcess): void {
-  child.unref();
-  (child.stdin as unknown as RefableStream | null)?.unref?.();
-  (child.stdout as unknown as RefableStream | null)?.unref?.();
-  (child.stderr as unknown as RefableStream | null)?.unref?.();
+function spawnChild() {
+  const child = spawn(process.execPath, cfg.nodeArgs, { env: {}, stdio: ['pipe', 'pipe', 'pipe'] });
+  const pid = child.pid;
+  if (isDisposed()) { killChild(child); return child; }
+  if (typeof pid === 'number') {
+    parentPort.postMessage({ type: 'pid-add', pid });
+    let removed = false;
+    const onDone = () => { if (!removed) { removed = true; parentPort.postMessage({ type: 'pid-remove', pid }); } };
+    child.once('exit', onDone); child.once('error', onDone);
+  }
+  child.stdin?.on('error', () => {});
+  child.stdin?.write(cfg.bootstrapFrame, 'utf8');
+  return child;
 }
-
-function refSmokeWorkerProcess(child: ChildProcess): void {
-  child.ref();
-  (child.stdin as unknown as RefableStream | null)?.ref?.();
-  (child.stdout as unknown as RefableStream | null)?.ref?.();
-  (child.stderr as unknown as RefableStream | null)?.ref?.();
+function removeStandby(entry, kill) {
+  clearTimeout(entry.idleTimer);
+  entry.child.off('exit', entry.onEarly); entry.child.off('error', entry.onEarly);
+  entry.child.stderr?.off('data', entry.onStderrData);
+  const idx = standby.indexOf(entry);
+  if (idx >= 0) standby.splice(idx, 1);
+  if (kill) killChild(entry.child);
 }
-
-function killSmokeWorkerProcess(child: ChildProcess): void {
-  try {
-    if (child.exitCode === null && child.signalCode === null && !child.killed) {
-      child.kill('SIGKILL');
+function enqueueStandby() {
+  if (isDisposed() || standby.length >= cfg.maxSize) return;
+  const child = spawnChild();
+  if (isDisposed()) { killChild(child); return; }
+  let stderrBuf = '';
+  const entry = {
+    child, exited: false, ready: false,
+    idleTimer: setTimeout(() => removeStandby(entry, true), cfg.idleTtlMs),
+    onEarly: () => { entry.exited = true; removeStandby(entry, true); },
+    onStderrData: (chunk) => {
+      if (entry.ready) return;
+      stderrBuf += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : chunk;
+      let nlIdx = stderrBuf.indexOf('\\n');
+      while (nlIdx !== -1) {
+        const line = stderrBuf.slice(0, nlIdx).replace(/\\r$/, '');
+        stderrBuf = stderrBuf.slice(nlIdx + 1);
+        if (line === cfg.readySentinel) { entry.ready = true; stderrBuf = ''; return; }
+        nlIdx = stderrBuf.indexOf('\\n');
+      }
+      if (stderrBuf.length > 4096) stderrBuf = stderrBuf.slice(-256);
+    },
+  };
+  entry.idleTimer.unref();
+  child.once('exit', entry.onEarly); child.once('error', entry.onEarly);
+  child.stderr?.on('data', entry.onStderrData);
+  setChildRef(child, false);
+  standby.push(entry);
+}
+function cancelRefill() {
+  pendingRefillTarget = 0;
+  if (refillTimer) { clearTimeout(refillTimer); refillTimer = null; }
+}
+function scheduleRefill(count, isBurst) {
+  if (isDisposed()) return;
+  const target = Math.min(Math.max(0, Math.floor(count)), cfg.maxSize);
+  pendingRefillTarget = isBurst ? Math.max(pendingRefillTarget, target) : target;
+  if (standby.length >= pendingRefillTarget) { cancelRefill(); return; }
+  if (refillTimer) return;
+  const scheduleNext = (delayMs) => {
+    refillTimer = setTimeout(() => {
+      refillTimer = null;
+      if (isDisposed() || standby.length >= pendingRefillTarget) { pendingRefillTarget = 0; return; }
+      try { enqueueStandby(); } catch { pendingRefillTarget = 0; return; }
+      if (!isDisposed() && standby.length < pendingRefillTarget) scheduleNext(cfg.refillStaggerMs);
+      else pendingRefillTarget = 0;
+    }, delayMs);
+    refillTimer.unref();
+  };
+  scheduleNext(0);
+}
+function detachExiting(child) {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    child.stdin?.destroy(); child.stdout?.destroy(); child.stderr?.destroy();
+    return;
+  }
+  child.stdout?.resume(); child.stderr?.resume(); setChildRef(child, false);
+  const cleanup = () => {
+    clearTimeout(fallbackTimer); exiting.delete(child);
+    child.off('exit', cleanup); child.off('close', cleanup); child.off('error', cleanup);
+  };
+  const fallbackTimer = setTimeout(() => { cleanup(); killChild(child); }, cfg.exitFallbackMs);
+  fallbackTimer.unref();
+  exiting.set(child, () => { cleanup(); killChild(child); });
+  child.once('exit', cleanup); child.once('close', cleanup); child.once('error', cleanup);
+}
+function isStandbyAlive(entry) {
+  const c = entry.child;
+  return !entry.exited && c.exitCode === null && c.signalCode === null && !c.killed &&
+    Boolean(c.stdin && !c.stdin.destroyed && !c.stdin.writableEnded);
+}
+function checkoutChild() {
+  for (let i = standby.length - 1; i >= 0; i -= 1) {
+    if (!isStandbyAlive(standby[i])) removeStandby(standby[i], true);
+  }
+  let selectedIdx = standby.findIndex((entry) => entry.ready);
+  let consumedUnready = false;
+  if (selectedIdx === -1 && standby.length > 0) { selectedIdx = 0; consumedUnready = true; }
+  let child;
+  if (selectedIdx >= 0) {
+    const entry = standby[selectedIdx];
+    removeStandby(entry, false); setChildRef(entry.child, true); child = entry.child;
+  } else { consumedUnready = true; child = spawnChild(); }
+  const now = Date.now();
+  const isBurst = consumedUnready || (lastCheckoutAtMs > 0 && now - lastCheckoutAtMs <= cfg.burstWindowMs);
+  lastCheckoutAtMs = now;
+  scheduleRefill(isBurst ? cfg.maxSize : cfg.targetSize, isBurst);
+  return child;
+}
+function runPayload(id, payload) {
+  const replyErr = (error) => parentPort.postMessage({ type: 'result', id, ok: false, error });
+  if (isDisposed()) { replyErr({ message: 'The operation was aborted', name: 'AbortError', code: 'ABORT_ERR' }); return; }
+  const child = checkoutChild();
+  let settled = false, timedOut = false, aborted = false, maxBufferExceeded = false, stdoutBytes = 0;
+  const stdoutChunks = [];
+  const finish = (fn) => {
+    if (settled) return;
+    settled = true; clearTimeout(timeoutTimer); activeRuns.delete(id);
+    child.stdout?.off('data', onStdoutData); child.off('error', onChildError); child.off('close', onChildClose);
+    fn();
+  };
+  const onStdoutData = (chunk) => {
+    if (settled) return;
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+    const nlIdx = buf.indexOf(0x0a);
+    const part = nlIdx === -1 ? buf : buf.subarray(0, nlIdx);
+    stdoutBytes += part.length;
+    if (stdoutBytes > cfg.maxStdoutBytes) { maxBufferExceeded = true; killChild(child); return; }
+    if (part.length > 0) stdoutChunks.push(part);
+    if (nlIdx !== -1) {
+      const line = Buffer.concat(stdoutChunks).toString('utf8');
+      finish(() => { detachExiting(child); parentPort.postMessage({ type: 'result', id, ok: true, stdout: line }); });
     }
+  };
+  const onChildError = (err) => finish(() => replyErr({ message: err?.message || String(err), name: err?.name, code: err?.code }));
+  const onChildClose = (code, exitSignal) => finish(() => {
+    if (aborted) replyErr({ message: 'The operation was aborted', name: 'AbortError', code: 'ABORT_ERR' });
+    else if (timedOut) replyErr({ message: 'Command timed out', code: 'ETIMEDOUT', killed: true, signal: 'SIGKILL' });
+    else if (maxBufferExceeded) replyErr({ message: 'stdout maxBuffer length exceeded' });
+    else if (exitSignal) replyErr({ message: 'Command killed with signal ' + exitSignal, signal: exitSignal, killed: true });
+    else if (code !== 0) replyErr({ message: 'Isolated startup smoke test exited with code ' + (code ?? 'unknown') + '.' });
+    else parentPort.postMessage({ type: 'result', id, ok: true, stdout: Buffer.concat(stdoutChunks).toString('utf8') });
+  });
+  const timeoutTimer = setTimeout(() => { timedOut = true; killChild(child); }, cfg.timeoutMs);
+  activeRuns.set(id, { child, abort: () => { aborted = true; killChild(child); } });
+  child.stdout?.on('data', onStdoutData); child.stderr?.resume();
+  child.once('error', onChildError); child.once('close', onChildClose);
+  if (child.stdin) child.stdin.end(payload, 'utf8');
+  else { killChild(child); finish(() => replyErr({ message: 'Smoke test worker stdin unavailable.' })); }
+}
+function disposeAll() {
+  cancelRefill(); lastCheckoutAtMs = 0;
+  while (standby.length > 0) removeStandby(standby.pop(), true);
+  for (const run of Array.from(activeRuns.values())) killChild(run.child);
+  activeRuns.clear();
+  for (const killExiting of Array.from(exiting.values())) killExiting();
+}
+parentPort.on('message', (msg) => {
+  if (!msg || typeof msg !== 'object') return;
+  if (msg.type === 'warm') {
+    if (isDisposed()) return;
+    const target = Math.min(Math.max(0, Math.floor(msg.count || 0)), cfg.maxSize);
+    while (!isDisposed() && standby.length < target) enqueueStandby();
+    if (standby.length >= pendingRefillTarget) cancelRefill();
+  } else if (msg.type === 'run') runPayload(msg.id, msg.payload);
+  else if (msg.type === 'abort') activeRuns.get(msg.id)?.abort();
+  else if (msg.type === 'dispose') { disposeAll(); parentPort.close(); process.exit(0); }
+});`;
+
+type SmokeCoordinatorMessage =
+  | { type: 'pid-add'; pid: number }
+  | { type: 'pid-remove'; pid: number }
+  | { type: 'result'; id: number; ok: true; stdout: string }
+  | {
+      type: 'result';
+      id: number;
+      ok: false;
+      error: { message: string; name?: string; code?: string; signal?: string; killed?: boolean };
+    };
+
+interface PendingSmokeRun {
+  resolve: (stdout: string) => void;
+  reject: (err: Error) => void;
+  cleanup: () => void;
+}
+
+let smokeCoordinatorWorker: Worker | null = null;
+let smokeCoordinatorControl: Int32Array | null = null;
+const trackedSmokeChildPids = new Set<number>();
+const pendingSmokeRuns = new Map<number, PendingSmokeRun>();
+let nextSmokeRunId = 1;
+let smokePoolExitHookRegistered = false;
+
+function killTrackedSmokeChildPid(pid: number): void {
+  try {
+    process.kill(pid, 'SIGKILL');
   } catch {
     // Ignore ESRCH / already-exited errors
-  }
-  child.stdin?.destroy();
-  child.stdout?.destroy();
-  child.stderr?.destroy();
-}
-
-function removeStandbySmokeWorker(entry: StandbySmokeWorker, kill: boolean): void {
-  clearTimeout(entry.idleTimer);
-  entry.child.off('exit', entry.onEarlyExit);
-  entry.child.off('error', entry.onEarlyError);
-  entry.child.stderr?.off('data', entry.onStderrData);
-  const idx = standbySmokeWorkers.indexOf(entry);
-  if (idx >= 0) {
-    standbySmokeWorkers.splice(idx, 1);
-  }
-  if (kill) {
-    killSmokeWorkerProcess(entry.child);
   }
 }
 
 function registerSmokePoolExitHook(): void {
   if (smokePoolExitHookRegistered) return;
   smokePoolExitHookRegistered = true;
-  process.once('exit', () => {
-    disposeSmokeTestWorkerPool();
-  });
+  process.once('exit', () => disposeSmokeTestWorkerPool());
 }
 
-function spawnIsolatedSmokeWorker(): ChildProcess {
-  const child = spawn(process.execPath, ISOLATED_SMOKE_NODE_ARGS, {
-    env: {},
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
-  child.stdin?.on('error', () => {
-    // Ignore EPIPE / broken pipe if child exits before stdin finishes writing
-  });
-  child.stdin?.write(ISOLATED_SMOKE_BOOTSTRAP_FRAME, 'utf8');
-  return child;
+function syncSmokeCoordinatorRef(): void {
+  if (!smokeCoordinatorWorker) return;
+  if (pendingSmokeRuns.size > 0) smokeCoordinatorWorker.ref();
+  else smokeCoordinatorWorker.unref();
 }
 
-function enqueueStandbySmokeWorker(): void {
-  if (standbySmokeWorkers.length >= SMOKE_WORKER_POOL_MAX_SIZE) return;
+function rejectPendingSmokeRuns(err: Error): void {
+  for (const pending of Array.from(pendingSmokeRuns.values())) {
+    pending.cleanup();
+    pending.reject(err);
+  }
+  pendingSmokeRuns.clear();
+}
+
+function ensureSmokePoolCoordinator(): Worker {
+  if (smokeCoordinatorWorker) return smokeCoordinatorWorker;
   registerSmokePoolExitHook();
-  const child = spawnIsolatedSmokeWorker();
-  let stderrLineBuffer = '';
-  const entry: StandbySmokeWorker = {
-    child,
-    idleTimer: setTimeout(() => {
-      removeStandbySmokeWorker(entry, true);
-    }, SMOKE_WORKER_IDLE_TTL_MS),
-    exited: false,
-    ready: false,
-    onEarlyExit: () => {
-      entry.exited = true;
-      removeStandbySmokeWorker(entry, true);
+  const control = new Int32Array(new SharedArrayBuffer(4));
+  const worker = new Worker(SMOKE_POOL_COORDINATOR_SCRIPT, {
+    eval: true,
+    workerData: {
+      nodeArgs: ISOLATED_SMOKE_NODE_ARGS,
+      bootstrapFrame: ISOLATED_SMOKE_BOOTSTRAP_FRAME,
+      readySentinel: ISOLATED_SMOKE_READY_SENTINEL,
+      targetSize: SMOKE_WORKER_POOL_TARGET_SIZE,
+      maxSize: SMOKE_WORKER_POOL_MAX_SIZE,
+      burstWindowMs: SMOKE_WORKER_BURST_WINDOW_MS,
+      refillStaggerMs: SMOKE_WORKER_REFILL_STAGGER_MS,
+      exitFallbackMs: SMOKE_WORKER_EXIT_FALLBACK_MS,
+      idleTtlMs: SMOKE_WORKER_IDLE_TTL_MS,
+      timeoutMs: SMOKE_TEST_TIMEOUT_MS,
+      maxStdoutBytes: SMOKE_TEST_MAX_STDOUT_BYTES,
+      control,
     },
-    onEarlyError: () => {
-      entry.exited = true;
-      removeStandbySmokeWorker(entry, true);
-    },
-    onStderrData: (chunk: Buffer | string) => {
-      if (entry.ready) return;
-      stderrLineBuffer += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : chunk;
-      let nlIdx = stderrLineBuffer.indexOf('\n');
-      while (nlIdx !== -1) {
-        const line = stderrLineBuffer.slice(0, nlIdx).replace(/\r$/, '');
-        stderrLineBuffer = stderrLineBuffer.slice(nlIdx + 1);
-        if (line === ISOLATED_SMOKE_READY_SENTINEL) {
-          entry.ready = true;
-          stderrLineBuffer = '';
-          return;
-        }
-        nlIdx = stderrLineBuffer.indexOf('\n');
-      }
-      if (stderrLineBuffer.length > 4096) {
-        stderrLineBuffer = stderrLineBuffer.slice(-256);
-      }
-    },
-  };
-  entry.idleTimer.unref();
-  child.once('exit', entry.onEarlyExit);
-  child.once('error', entry.onEarlyError);
-  child.stderr?.on('data', entry.onStderrData);
-  unrefSmokeWorkerProcess(child);
-  standbySmokeWorkers.push(entry);
-}
+  });
+  worker.unref();
+  smokeCoordinatorWorker = worker;
+  smokeCoordinatorControl = control;
 
-function cancelPendingSmokeWorkerRefill(): void {
-  pendingSmokeRefillTarget = 0;
-  if (smokeRefillTimer) {
-    clearTimeout(smokeRefillTimer);
-    smokeRefillTimer = null;
-  }
-}
-
-function scheduleSmokeWorkerPoolRefill(count: number, isBurst: boolean): void {
-  const target = Math.min(Math.max(0, Math.floor(count)), SMOKE_WORKER_POOL_MAX_SIZE);
-  pendingSmokeRefillTarget = isBurst ? Math.max(pendingSmokeRefillTarget, target) : target;
-
-  if (standbySmokeWorkers.length >= pendingSmokeRefillTarget) {
-    cancelPendingSmokeWorkerRefill();
-    return;
-  }
-
-  if (smokeRefillTimer) return;
-
-  const scheduleNext = (delayMs: number): void => {
-    smokeRefillTimer = setTimeout(() => {
-      smokeRefillTimer = null;
-      if (standbySmokeWorkers.length >= pendingSmokeRefillTarget) {
-        pendingSmokeRefillTarget = 0;
-        return;
-      }
-      try {
-        enqueueStandbySmokeWorker();
-      } catch {
-        // Best-effort deferred refill: stop scheduling on spawn failure.
-        pendingSmokeRefillTarget = 0;
-        return;
-      }
-      if (standbySmokeWorkers.length < pendingSmokeRefillTarget) {
-        scheduleNext(SMOKE_WORKER_REFILL_STAGGER_MS);
-      } else {
-        pendingSmokeRefillTarget = 0;
-      }
-    }, delayMs);
-    smokeRefillTimer.unref();
-  };
-
-  scheduleNext(0);
-}
-
-function detachExitingSmokeWorker(child: ChildProcess): void {
-  if (child.exitCode !== null || child.signalCode !== null) {
-    child.stdin?.destroy();
-    child.stdout?.destroy();
-    child.stderr?.destroy();
-    return;
-  }
-  registerSmokePoolExitHook();
-  child.stdout?.resume();
-  child.stderr?.resume();
-  unrefSmokeWorkerProcess(child);
-
-  const cleanup = (): void => {
-    clearTimeout(fallbackTimer);
-    exitingSmokeWorkers.delete(child);
-    child.off('exit', cleanup);
-    child.off('close', cleanup);
-    child.off('error', cleanup);
-  };
-
-  const fallbackTimer = setTimeout(() => {
-    cleanup();
-    killSmokeWorkerProcess(child);
-  }, SMOKE_WORKER_EXIT_FALLBACK_MS);
-  fallbackTimer.unref();
-
-  exitingSmokeWorkers.set(child, () => {
-    cleanup();
-    killSmokeWorkerProcess(child);
+  worker.on('message', (msg: SmokeCoordinatorMessage) => {
+    if (msg.type === 'pid-add') {
+      if (smokeCoordinatorWorker !== worker) killTrackedSmokeChildPid(msg.pid);
+      else trackedSmokeChildPids.add(msg.pid);
+      return;
+    }
+    if (msg.type === 'pid-remove') {
+      trackedSmokeChildPids.delete(msg.pid);
+      return;
+    }
+    const pending = pendingSmokeRuns.get(msg.id);
+    if (!pending) return;
+    pendingSmokeRuns.delete(msg.id);
+    pending.cleanup();
+    syncSmokeCoordinatorRef();
+    if (msg.ok) {
+      pending.resolve(msg.stdout);
+      return;
+    }
+    const err = new Error(msg.error.message) as Error & { code?: string; signal?: string; killed?: boolean };
+    if (msg.error.name) err.name = msg.error.name;
+    if (msg.error.code !== undefined) err.code = msg.error.code;
+    if (msg.error.signal !== undefined) err.signal = msg.error.signal;
+    if (msg.error.killed !== undefined) err.killed = msg.error.killed;
+    pending.reject(err);
   });
 
-  child.once('exit', cleanup);
-  child.once('close', cleanup);
-  child.once('error', cleanup);
+  const handleUnexpectedWorkerExit = (err?: Error): void => {
+    if (smokeCoordinatorWorker !== worker) return;
+    smokeCoordinatorWorker = null;
+    smokeCoordinatorControl = null;
+    Atomics.store(control, 0, 1);
+    for (const pid of Array.from(trackedSmokeChildPids)) killTrackedSmokeChildPid(pid);
+    trackedSmokeChildPids.clear();
+    rejectPendingSmokeRuns(err ?? new Error('Smoke test coordinator worker exited unexpectedly.'));
+  };
+
+  worker.on('error', (err) => handleUnexpectedWorkerExit(err instanceof Error ? err : new Error(String(err))));
+  worker.on('exit', () => handleUnexpectedWorkerExit());
+  return worker;
 }
 
 /**
@@ -1023,200 +1115,66 @@ function detachExitingSmokeWorker(child: ChildProcess): void {
  */
 export function warmSmokeTestWorkerPool(count = SMOKE_WORKER_POOL_TARGET_SIZE): void {
   const target = Math.min(Math.max(0, Math.floor(count)), SMOKE_WORKER_POOL_MAX_SIZE);
-  while (standbySmokeWorkers.length < target) {
-    enqueueStandbySmokeWorker();
-  }
-  if (standbySmokeWorkers.length >= pendingSmokeRefillTarget) {
-    cancelPendingSmokeWorkerRefill();
-  }
+  if (target <= 0) return;
+  ensureSmokePoolCoordinator().postMessage({ type: 'warm', count: target });
 }
 
 /**
- * Immediately terminates all idle standby and exiting smoke-test workers with `SIGKILL`
+ * Immediately terminates all idle standby, active, and exiting smoke-test workers with `SIGKILL`
  * and cancels any queued deferred refill timers.
  */
 export function disposeSmokeTestWorkerPool(): void {
-  cancelPendingSmokeWorkerRefill();
-  lastSmokeCheckoutAtMs = 0;
-  while (standbySmokeWorkers.length > 0) {
-    const entry = standbySmokeWorkers.pop()!;
-    removeStandbySmokeWorker(entry, true);
-  }
-  for (const killExiting of Array.from(exitingSmokeWorkers.values())) {
-    killExiting();
-  }
-}
-
-function isStandbySmokeWorkerAlive(entry: StandbySmokeWorker): boolean {
-  return (
-    !entry.exited &&
-    entry.child.exitCode === null &&
-    entry.child.signalCode === null &&
-    !entry.child.killed &&
-    Boolean(entry.child.stdin && !entry.child.stdin.destroyed && !entry.child.stdin.writableEnded)
+  const worker = smokeCoordinatorWorker;
+  const control = smokeCoordinatorControl;
+  smokeCoordinatorWorker = null;
+  smokeCoordinatorControl = null;
+  if (control) Atomics.store(control, 0, 1);
+  for (const pid of Array.from(trackedSmokeChildPids)) killTrackedSmokeChildPid(pid);
+  trackedSmokeChildPids.clear();
+  rejectPendingSmokeRuns(
+    Object.assign(new Error('The operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR' }),
   );
-}
-
-function checkoutIsolatedSmokeWorker(): ChildProcess {
-  for (let i = standbySmokeWorkers.length - 1; i >= 0; i -= 1) {
-    const entry = standbySmokeWorkers[i]!;
-    if (!isStandbySmokeWorkerAlive(entry)) {
-      removeStandbySmokeWorker(entry, true);
+  if (worker) {
+    worker.unref();
+    try {
+      worker.postMessage({ type: 'dispose' });
+    } catch {
+      // Ignore if worker is already terminating
     }
+    const terminateTimer = setTimeout(() => void worker.terminate(), 100);
+    terminateTimer.unref();
+    worker.once('exit', () => clearTimeout(terminateTimer));
   }
-
-  let selectedIdx = standbySmokeWorkers.findIndex((entry) => entry.ready);
-  let consumedUnready = false;
-  if (selectedIdx === -1 && standbySmokeWorkers.length > 0) {
-    selectedIdx = 0;
-    consumedUnready = true;
-  }
-
-  let child: ChildProcess;
-  if (selectedIdx >= 0) {
-    const entry = standbySmokeWorkers[selectedIdx]!;
-    removeStandbySmokeWorker(entry, false);
-    refSmokeWorkerProcess(entry.child);
-    child = entry.child;
-  } else {
-    consumedUnready = true;
-    child = spawnIsolatedSmokeWorker();
-  }
-
-  const now = Date.now();
-  const isBurstCheckout =
-    consumedUnready ||
-    (lastSmokeCheckoutAtMs > 0 && now - lastSmokeCheckoutAtMs <= SMOKE_WORKER_BURST_WINDOW_MS);
-  lastSmokeCheckoutAtMs = now;
-  const refillTarget = isBurstCheckout
-    ? SMOKE_WORKER_POOL_MAX_SIZE
-    : SMOKE_WORKER_POOL_TARGET_SIZE;
-
-  scheduleSmokeWorkerPoolRefill(refillTarget, isBurstCheckout);
-  return child;
 }
 
-function runSmokePayloadInWorker(
-  child: ChildProcess,
-  payload: string,
-  signal?: AbortSignal,
-): Promise<string> {
+function runSmokePayloadInCoordinator(payload: string, signal?: AbortSignal): Promise<string> {
+  if (signal?.aborted) {
+    return Promise.reject(
+      Object.assign(new Error('The operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR' }),
+    );
+  }
+  const worker = ensureSmokePoolCoordinator();
+  const id = nextSmokeRunId++;
   return new Promise<string>((resolve, reject) => {
-    let settled = false;
-    let timedOut = false;
-    let aborted = false;
-    let maxBufferExceeded = false;
-    let stdoutBytes = 0;
-    const stdoutChunks: Buffer[] = [];
-
-    const finish = (fn: () => void): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeoutTimer);
-      if (signal) {
-        signal.removeEventListener('abort', onAbort);
-      }
-      child.stdout?.off('data', onStdoutData);
-      child.off('error', onChildError);
-      child.off('close', onChildClose);
-      fn();
-    };
-
     const onAbort = (): void => {
-      aborted = true;
-      killSmokeWorkerProcess(child);
-    };
-
-    const onStdoutData = (chunk: Buffer | string): void => {
-      if (settled) return;
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
-      const nlIdx = buf.indexOf(0x0a);
-      if (nlIdx === -1) {
-        stdoutBytes += buf.length;
-        if (stdoutBytes > SMOKE_TEST_MAX_STDOUT_BYTES) {
-          maxBufferExceeded = true;
-          killSmokeWorkerProcess(child);
-          return;
-        }
-        stdoutChunks.push(buf);
-        return;
+      if (smokeCoordinatorWorker !== worker) return;
+      try {
+        worker.postMessage({ type: 'abort', id });
+      } catch {
+        // Ignore if worker is already closed
       }
-      const framePart = buf.subarray(0, nlIdx);
-      stdoutBytes += framePart.length;
-      if (stdoutBytes > SMOKE_TEST_MAX_STDOUT_BYTES) {
-        maxBufferExceeded = true;
-        killSmokeWorkerProcess(child);
-        return;
-      }
-      if (framePart.length > 0) {
-        stdoutChunks.push(framePart);
-      }
-      const line = Buffer.concat(stdoutChunks).toString('utf8');
-      finish(() => {
-        detachExitingSmokeWorker(child);
-        resolve(line);
-      });
     };
-
-    const onChildError = (err: Error): void => {
-      finish(() => reject(err));
-    };
-
-    const onChildClose = (code: number | null, exitSignal: NodeJS.Signals | null): void => {
-      finish(() => {
-        if (aborted || signal?.aborted) {
-          reject(Object.assign(new Error('The operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR' }));
-          return;
-        }
-        if (timedOut) {
-          reject(Object.assign(new Error('Command timed out'), { code: 'ETIMEDOUT', killed: true, signal: 'SIGKILL' }));
-          return;
-        }
-        if (maxBufferExceeded) {
-          reject(new Error('stdout maxBuffer length exceeded'));
-          return;
-        }
-        if (exitSignal) {
-          reject(Object.assign(new Error(`Command killed with signal ${exitSignal}`), { signal: exitSignal, killed: true }));
-          return;
-        }
-        if (code !== 0) {
-          reject(new Error(`Isolated startup smoke test exited with code ${code ?? 'unknown'}.`));
-          return;
-        }
-        resolve(Buffer.concat(stdoutChunks).toString('utf8'));
-      });
-    };
-
-    const timeoutTimer = setTimeout(() => {
-      timedOut = true;
-      killSmokeWorkerProcess(child);
-    }, SMOKE_TEST_TIMEOUT_MS);
-
-    if (signal) {
-      if (signal.aborted) {
-        aborted = true;
-        killSmokeWorkerProcess(child);
-        finish(() => {
-          reject(Object.assign(new Error('The operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR' }));
-        });
-        return;
-      }
-      signal.addEventListener('abort', onAbort, { once: true });
-    }
-
-    child.stdout?.on('data', onStdoutData);
-
-    child.stderr?.resume();
-
-    child.once('error', onChildError);
-    child.once('close', onChildClose);
-
-    if (child.stdin) {
-      child.stdin.end(payload, 'utf8');
-    } else {
-      killSmokeWorkerProcess(child);
-      finish(() => reject(new Error('Smoke test worker stdin unavailable.')));
+    const cleanup = (): void => signal?.removeEventListener('abort', onAbort);
+    pendingSmokeRuns.set(id, { resolve, reject, cleanup });
+    syncSmokeCoordinatorRef();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      worker.postMessage({ type: 'run', id, payload });
+    } catch (err) {
+      pendingSmokeRuns.delete(id);
+      cleanup();
+      syncSmokeCoordinatorRef();
+      reject(err instanceof Error ? err : new Error(String(err)));
     }
   });
 }
@@ -1263,8 +1221,7 @@ export async function smokeTestInteractiveHtmlApp(
   });
 
   try {
-    const child = checkoutIsolatedSmokeWorker();
-    const stdout = await runSmokePayloadInWorker(child, payload, options?.signal);
+    const stdout = await runSmokePayloadInCoordinator(payload, options?.signal);
     const parsed = JSON.parse(stdout.trim()) as {
       ok?: unknown;
       error?: unknown;

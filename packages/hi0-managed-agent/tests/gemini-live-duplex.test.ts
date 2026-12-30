@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer, type IncomingMessage } from 'node:http';
 import type { AddressInfo, Socket } from 'node:net';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { after, describe, it } from 'node:test';
 import type { Duplex } from 'node:stream';
 import { SETTINGS_OPEN_TARGETS } from '@hi0/protocol';
@@ -2684,6 +2685,25 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     } finally {
       disposeSmokeTestWorkerPool();
     }
+  });
+
+  it('keeps main-thread event-loop delay below 5 ms during warmSmokeTestWorkerPool and smokeTestInteractiveHtmlApp runs', async () => {
+    const okHtml = '<!DOCTYPE html><html><body><canvas id="c"></canvas><script>document.getElementById("c").getContext("2d").fillRect(0, 0, 10, 10);</script></body></html>';
+    const p99DelaysMs: number[] = [];
+    try {
+      disposeSmokeTestWorkerPool(); warmSmokeTestWorkerPool();
+      await new Promise((resolve) => setTimeout(resolve, 160));
+      for (let i = 0; i < 3; i += 1) {
+        const monitor = monitorEventLoopDelay({ resolution: 1 });
+        monitor.enable(); warmSmokeTestWorkerPool(4);
+        const res = await smokeTestInteractiveHtmlApp(okHtml);
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        monitor.disable(); assert.equal(res.ok, true, res.error);
+        p99DelaysMs.push(monitor.percentile(99) / 1e6);
+      }
+      const medianMs = [...p99DelaysMs].sort((a, b) => a - b)[1]!;
+      assert.ok(medianMs < 5, `Expected median p99 event-loop delay < 5 ms, got ${medianMs.toFixed(2)} ms (${p99DelaysMs.map((v) => v.toFixed(2)).join(', ')})`);
+    } finally { disposeSmokeTestWorkerPool(); }
   });
 
   it('configures pure gemini-live-duplex-1 WebRTC with thinking_level="medium" default (and supports explicit override) without hard-cutting overlapping full-duplex speech', async () => {
