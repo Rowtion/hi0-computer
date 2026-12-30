@@ -696,3 +696,71 @@ test('verify-release.mjs remote helpers enforce linux/amd64:wsl-vhdx and Ed25519
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('CI workflow gates pull requests, main, schedule, and manual runs with bundled macOS smoke tests', () => {
+  const ciWorkflow = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
+
+  const changesMatch = ciWorkflow.match(/^  changes:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+  assert.ok(changesMatch, 'expected changes job in ci.yml');
+  const changesJob = changesMatch[1];
+  assert.match(
+    changesJob,
+    /"\$EVENT_NAME" == "push" \|\| "\$EVENT_NAME" == "schedule" \|\| "\$EVENT_NAME" == "workflow_dispatch"/,
+  );
+  for (const requiredPattern of [
+    'apps/mac-shell/*',
+    'apps/space-console/*',
+    'packages/wland-hub/*',
+    'packages/mcp-server/*',
+    'package.json',
+    'pnpm-lock.yaml',
+    '.node-version',
+    'scripts/build-dmg.sh',
+    'scripts/build-preview-mac-app.sh',
+    'scripts/e2e-mac-smoke.sh',
+    '.github/workflows/ci.yml',
+  ]) {
+    assert.ok(
+      changesJob.includes(requiredPattern),
+      `expected changes macOS path filter to include ${requiredPattern}`,
+    );
+  }
+
+  const macNativeMatch = ciWorkflow.match(
+    /^  verify-macos-native:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m,
+  );
+  assert.ok(macNativeMatch, 'expected verify-macos-native job in ci.yml');
+  const macNativeJob = macNativeMatch[1];
+  assert.match(macNativeJob, /github\.event_name == 'push'/);
+  assert.match(macNativeJob, /github\.event_name == 'schedule'/);
+  assert.match(macNativeJob, /github\.event_name == 'workflow_dispatch'/);
+  assert.match(
+    macNativeJob,
+    /\(github\.event_name == 'pull_request' && needs\.changes\.outputs\.macos == 'true'\)/,
+  );
+  assert.match(macNativeJob, /uses:\s*pnpm\/action-setup@/);
+  assert.match(macNativeJob, /uses:\s*actions\/setup-node@/);
+  assert.match(macNativeJob, /node-version-file:\s*\.node-version/);
+  assert.match(macNativeJob, /run:\s*pnpm install --frozen-lockfile/);
+  assert.match(macNativeJob, /run:\s*pnpm build/);
+  assert.match(macNativeJob, /path:\s*apps\/mac-shell\/\.build/);
+  assert.match(macNativeJob, /path:\s*~\/\.cache\/hi0-build/);
+  assert.match(macNativeJob, /HI0_BUNDLE_RUNTIME:\s*['"]1['"]/);
+  assert.doesNotMatch(macNativeJob, /HI0_BUNDLE_RUNTIME:\s*['"]0['"]/);
+  assert.doesNotMatch(macNativeJob, /scripts\/build-dmg\.sh/);
+
+  const pnpmBuildIdx = macNativeJob.indexOf('run: pnpm build');
+  const swiftTestIdx = macNativeJob.indexOf('swift test --package-path apps/mac-shell');
+  const macBuildIdx = macNativeJob.indexOf('run: bash apps/mac-shell/build.sh');
+  const codesignIdx = macNativeJob.indexOf('codesign --verify --deep --strict dist/Hi0.app');
+  const smokeIdx = macNativeJob.indexOf('run: bash scripts/e2e-mac-smoke.sh');
+  assert.ok(
+    pnpmBuildIdx > 0 &&
+      swiftTestIdx > pnpmBuildIdx &&
+      macBuildIdx > swiftTestIdx &&
+      codesignIdx > macBuildIdx &&
+      smokeIdx > codesignIdx,
+    'expected pnpm build -> swift test -> apps/mac-shell/build.sh -> codesign -> scripts/e2e-mac-smoke.sh order in verify-macos-native',
+  );
+});
+
