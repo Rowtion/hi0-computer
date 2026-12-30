@@ -165,6 +165,23 @@ export class ArtifactAssetManager {
     };
   }
 
+  async listAsync(artifactId: string): Promise<{
+    assets: ArtifactAssetMeta[];
+    usage: { files: number; bytes: number; maxFiles: number; maxBytes: number };
+  }> {
+    const assets = await this.readIndexAsync(artifactId);
+    const bytes = assets.reduce((sum, a) => sum + a.sizeBytes, 0);
+    return {
+      assets,
+      usage: {
+        files: assets.length,
+        bytes,
+        maxFiles: MAX_ASSETS_PER_ARTIFACT,
+        maxBytes: MAX_TOTAL_ASSET_BYTES,
+      },
+    };
+  }
+
   upload(artifactId: string, rawBytes: Buffer, rawContentType: string): ArtifactAssetMeta {
     const dir = this.getArtifactDir(artifactId);
     if (!dir || !existsSync(dir)) {
