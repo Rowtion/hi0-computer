@@ -12,7 +12,7 @@ import {
 } from '../async-timeout.js';
 import {
   computeLumaBlockGridChangeRatio,
-  decodeJpegLumaBlockGrid,
+  decodeJpegLumaBlockGridAsync,
   type JpegLumaBlockGrid,
 } from '../image-codec.js';
 import type { LiveReflexHostBrowserLike } from '../managed-live-reflex.js';
@@ -26,36 +26,79 @@ export const DEFAULT_LIVE_VISION_IDLE_STANDBY_MS = 30_000;
 const DEFAULT_MICRO_FLICKER_THRESHOLD_RATIO = 0.015;
 const MAX_SEND_REJECTION_RETRIES = 5;
 const MAX_SEND_REJECTION_DELAY_MS = 16_000;
+const FFMPEG_ENOENT_COOLDOWN_MS = 30_000;
+const DOWNSCALE_TIER_SIZE_BUCKET_BYTES = 32_768;
+const MAX_DOWNSCALE_TIER_MEMORY_ENTRIES = 32;
+const MAX_CDP_TIER_MEMORY_ENTRIES = 16;
 
-/**
- * Off-CDP JPEG downscaler for 1 FPS live vision (`<= 44 KiB`) using an in-memory ffmpeg mjpeg pipe.
- * Keeps Chromium's compositor metrics untouched while live screencast is streaming.
- */
-export async function downscaleJpegForLiveVision(
+const DOWNSCALE_TIERS: ReadonlyArray<{ width: number; q: number }> = [
+  { width: 760, q: 6 },
+  { width: 600, q: 9 },
+  { width: 480, q: 12 },
+  { width: 384, q: 18 },
+];
+
+const ffmpegMissingUntilBySpawn = new WeakMap<typeof spawn, number>();
+
+interface DownscaleJpegOptions {
+  /** Optional starting tier index hint (0..3) from adaptive tier memory. */
+  startTierHint?: number;
+  /** Optional callback invoked with the tier index that fit (or -1 on pass-through). */
+  onTierSelected?: (tierIndex: number) => void;
+  /** Optional clock override for deterministic cooldown checks. */
+  now?: () => number;
+  /** Optional spawn override for deterministic testing. */
+  spawnFn?: typeof spawn;
+}
+
+interface DownscaleBufferResult {
+  buffer: Buffer;
+  tierIndex: number;
+}
+
+function isEnoentError(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    'code' in err &&
+    (err as { code?: unknown }).code === 'ENOENT'
+  );
+}
+
+async function downscaleJpegToBufferForLiveVision(
   jpegBuf: Buffer,
   maxBytes: number,
-): Promise<string | null> {
+  options?: DownscaleJpegOptions,
+): Promise<DownscaleBufferResult | null> {
   if (jpegBuf.length === 0) {
     return null;
   }
   if (jpegBuf.length <= maxBytes) {
-    return jpegBuf.toString('base64');
+    options?.onTierSelected?.(-1);
+    return { buffer: jpegBuf, tierIndex: -1 };
   }
-  const tiers: ReadonlyArray<{ width: number; q: number }> = [
-    { width: 760, q: 6 },
-    { width: 600, q: 9 },
-    { width: 480, q: 12 },
-    { width: 384, q: 18 },
-  ];
-  // Estimate starting tier directly from input/budget byte ratio so large 1080p/4K JPEGs
-  // finish in 1 single ffmpeg invocation instead of 3-4 sequential process spawns.
+
+  const spawnFn = options?.spawnFn ?? spawn;
+  const nowFn = options?.now ?? Date.now;
+  const missingUntil = ffmpegMissingUntilBySpawn.get(spawnFn) ?? 0;
+  if (nowFn() < missingUntil) {
+    return null;
+  }
+
+  // Use adaptive tier hint when available, otherwise estimate starting tier from input/budget byte ratio
+  // so large 1080p/4K JPEGs finish in 1 single ffmpeg invocation instead of 3-4 sequential process spawns.
   const byteRatio = jpegBuf.length / Math.max(1, maxBytes);
-  const startTierIdx = byteRatio > 7 ? 2 : byteRatio > 3.2 ? 1 : 0;
-  for (let i = startTierIdx; i < tiers.length; i += 1) {
-    const tier = tiers[i]!;
-    const scaled = await new Promise<Buffer | null>((resolveOut) => {
+  const heuristicStartTierIdx = byteRatio > 7 ? 2 : byteRatio > 3.2 ? 1 : 0;
+  const startTierIdx =
+    typeof options?.startTierHint === 'number' && Number.isFinite(options.startTierHint)
+      ? Math.max(0, Math.min(DOWNSCALE_TIERS.length - 1, Math.floor(options.startTierHint)))
+      : heuristicStartTierIdx;
+
+  for (let i = startTierIdx; i < DOWNSCALE_TIERS.length; i += 1) {
+    const tier = DOWNSCALE_TIERS[i]!;
+    const attempt = await new Promise<{ buffer: Buffer | null; enoent: boolean }>((resolveOut) => {
       let settled = false;
-      const done = (val: Buffer | null) => {
+      const done = (val: { buffer: Buffer | null; enoent: boolean }) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
@@ -63,7 +106,7 @@ export async function downscaleJpegForLiveVision(
       };
       let proc;
       try {
-        proc = spawn(
+        proc = spawnFn(
           'ffmpeg',
           [
             '-hide_banner',
@@ -87,8 +130,8 @@ export async function downscaleJpegForLiveVision(
           ],
           { stdio: ['pipe', 'pipe', 'ignore'] },
         );
-      } catch {
-        done(null);
+      } catch (err) {
+        done({ buffer: null, enoent: isEnoentError(err) });
         return;
       }
       const chunks: Buffer[] = [];
@@ -98,26 +141,45 @@ export async function downscaleJpegForLiveVision(
         } catch {
           // ignore
         }
-        done(null);
+        done({ buffer: null, enoent: false });
       }, 650);
       timer.unref?.();
       proc.stdout.on('data', (c: Buffer) => chunks.push(c));
-      proc.on('error', () => done(null));
+      proc.on('error', (err) => done({ buffer: null, enoent: isEnoentError(err) }));
       proc.on('close', (code) => {
         if (code === 0 && chunks.length > 0) {
-          done(Buffer.concat(chunks));
+          done({ buffer: Buffer.concat(chunks), enoent: false });
         } else {
-          done(null);
+          done({ buffer: null, enoent: false });
         }
       });
       proc.stdin.on('error', () => undefined);
       proc.stdin.end(jpegBuf);
     });
-    if (scaled && scaled.length > 0 && scaled.length <= maxBytes) {
-      return scaled.toString('base64');
+    if (attempt.enoent) {
+      ffmpegMissingUntilBySpawn.set(spawnFn, nowFn() + FFMPEG_ENOENT_COOLDOWN_MS);
+      return null;
+    }
+    if (attempt.buffer && attempt.buffer.length > 0 && attempt.buffer.length <= maxBytes) {
+      ffmpegMissingUntilBySpawn.delete(spawnFn);
+      options?.onTierSelected?.(i);
+      return { buffer: attempt.buffer, tierIndex: i };
     }
   }
   return null;
+}
+
+/**
+ * Off-CDP JPEG downscaler for 1 FPS live vision (`<= 44 KiB`) using an in-memory ffmpeg mjpeg pipe.
+ * Keeps Chromium's compositor metrics untouched while live screencast is streaming.
+ */
+export async function downscaleJpegForLiveVision(
+  jpegBuf: Buffer,
+  maxBytes: number,
+  options?: DownscaleJpegOptions,
+): Promise<string | null> {
+  const result = await downscaleJpegToBufferForLiveVision(jpegBuf, maxBytes, options);
+  return result ? result.buffer.toString('base64') : null;
 }
 
 /**
@@ -149,7 +211,12 @@ export interface LiveVisionStreamerOptions {
   getFallbackSnapshotFrame?: (sessionId: string) => Promise<ManagedStageFrame | null>;
   sendVideoFrame: (frame: ManagedStageFrame, options?: { force?: boolean }) => boolean;
   onStateChange?: (state: LiveVisionState) => void;
-  downscaleJpeg?: (jpegBuf: Buffer, maxBytes: number) => Promise<string | null>;
+  downscaleJpeg?: (
+    jpegBuf: Buffer,
+    maxBytes: number,
+    options?: DownscaleJpegOptions,
+  ) => Promise<string | null>;
+  decodeLumaBlockGrid?: (jpegBuf: Buffer) => Promise<JpegLumaBlockGrid | null>;
   /** Minimum interval between dirty-frame pushes (default 1_000ms). */
   minIntervalMs?: number;
   /** Idle silence timeout before entering STANDBY (default 30_000ms). */
@@ -172,10 +239,34 @@ export interface LiveVisionStreamerOptions {
  * - Enforces explicit `ACTIVE` ↔ `STANDBY` ↔ `PAUSED_PRIVACY` transitions with 30s idle standby
  *   and zero-latency wake + immediate post-tool ground-truth frame flush.
  */
+interface CapturedStageFrame {
+  frame: ManagedStageFrame;
+  /** Raw JPEG bytes when available so hashing/decoding avoids base64 round-trips. */
+  rawBuffer: Buffer | null;
+}
+
+interface DownscaleTierMemoryEntry {
+  tierIndex: number;
+  lastInputBytes: number;
+  framesSinceProbe: number;
+}
+
+interface CdpTierMemoryEntry {
+  tierIndex: number;
+  smallByteStreak: number;
+}
+
 export class LiveVisionStreamer {
   private readonly options: LiveVisionStreamerOptions;
   private readonly now: () => number;
-  private readonly downscaleJpeg: (jpegBuf: Buffer, maxBytes: number) => Promise<string | null>;
+  private readonly customDownscaleJpeg:
+    | ((
+        jpegBuf: Buffer,
+        maxBytes: number,
+        options?: DownscaleJpegOptions,
+      ) => Promise<string | null>)
+    | null;
+  private readonly decodeLumaBlockGrid: (jpegBuf: Buffer) => Promise<JpegLumaBlockGrid | null>;
   private readonly minIntervalMs: number;
   private readonly idleStandbyMs: number;
   private readonly microFlickerThresholdRatio: number;
@@ -193,6 +284,8 @@ export class LiveVisionStreamer {
   private resetGeneration = 0;
   private lastSentFrameHash = '';
   private lastSentLumaGrid: JpegLumaBlockGrid | null = null;
+  private lastSentFrameRaw: Buffer | null = null;
+  private lastSentFrameB64 = '';
 
   // Monotonic dirty-tracking sequence numbers
   private latestWaylandCommitSeq = 0;
@@ -209,7 +302,13 @@ export class LiveVisionStreamer {
     seq: number;
     bufferRef: Buffer;
     b64: string;
+    rawBuffer: Buffer | null;
   } | null = null;
+
+  // Adaptive tier memory for ffmpeg downscaling (keyed by targetId + approximate input size bucket)
+  private readonly downscaleTierMemory = new Map<string, DownscaleTierMemoryEntry>();
+  // Adaptive tier memory for CDP fallback Page.captureScreenshot (keyed by viewport WxH)
+  private readonly cdpCaptureTierMemory = new Map<string, CdpTierMemoryEntry>();
 
   private unsubscribeShadow: (() => void) | null = null;
   private unsubscribeBrowser: (() => void) | null = null;
@@ -220,7 +319,8 @@ export class LiveVisionStreamer {
   constructor(options: LiveVisionStreamerOptions) {
     this.options = options;
     this.now = options.now ?? (() => Date.now());
-    this.downscaleJpeg = options.downscaleJpeg ?? downscaleJpegForLiveVision;
+    this.customDownscaleJpeg = options.downscaleJpeg ?? null;
+    this.decodeLumaBlockGrid = options.decodeLumaBlockGrid ?? decodeJpegLumaBlockGridAsync;
     this.minIntervalMs = Math.max(25, Math.floor(options.minIntervalMs ?? DEFAULT_LIVE_VISION_INTERVAL_MS));
     this.idleStandbyMs = Math.max(
       100,
@@ -332,10 +432,14 @@ export class LiveVisionStreamer {
     this.clearThrottleTimer();
     this.lastSentFrameHash = '';
     this.lastSentLumaGrid = null;
+    this.lastSentFrameRaw = null;
+    this.lastSentFrameB64 = '';
     this.lastSentWaylandCommitSeq = -1;
     this.lastSentBrowserFrameSeq = -1;
     this.lastSentBrowserTargetId = '';
     this.downscaledCache = null;
+    this.downscaleTierMemory.clear();
+    this.cdpCaptureTierMemory.clear();
     this.runner.reset();
   }
 
@@ -479,7 +583,80 @@ export class LiveVisionStreamer {
     }
   }
 
+  private getDownscaleTierKey(targetId: string, inputBytes: number): string {
+    const bucket = Math.floor(inputBytes / DOWNSCALE_TIER_SIZE_BUCKET_BYTES);
+    return `${targetId}:${bucket}`;
+  }
+
+  private pickDownscaleStartTier(
+    targetId: string,
+    inputBytes: number,
+  ): { key: string; startTierHint: number | undefined; probedHigherQuality: boolean } {
+    const key = this.getDownscaleTierKey(targetId, inputBytes);
+    const entry = this.downscaleTierMemory.get(key);
+    if (!entry) {
+      return { key, startTierHint: undefined, probedHigherQuality: false };
+    }
+    const significantDrop = inputBytes <= entry.lastInputBytes * 0.75;
+    const moderateDrop = inputBytes <= entry.lastInputBytes * 0.88 && entry.framesSinceProbe >= 2;
+    if (entry.tierIndex > 0 && (significantDrop || moderateDrop)) {
+      return {
+        key,
+        startTierHint: entry.tierIndex - 1,
+        probedHigherQuality: true,
+      };
+    }
+    return {
+      key,
+      startTierHint: entry.tierIndex,
+      probedHigherQuality: false,
+    };
+  }
+
+  private recordDownscaleTierResult(
+    key: string,
+    tierIndex: number,
+    inputBytes: number,
+    probedHigherQuality: boolean,
+  ): void {
+    if (tierIndex < 0) return;
+    const prev = this.downscaleTierMemory.get(key);
+    if (!prev && this.downscaleTierMemory.size >= MAX_DOWNSCALE_TIER_MEMORY_ENTRIES) {
+      const oldestKey = this.downscaleTierMemory.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.downscaleTierMemory.delete(oldestKey);
+      }
+    }
+    const nextFramesSinceProbe = probedHigherQuality ? 0 : (prev?.framesSinceProbe ?? 0) + 1;
+    this.downscaleTierMemory.set(key, {
+      tierIndex,
+      lastInputBytes: inputBytes,
+      framesSinceProbe: nextFramesSinceProbe,
+    });
+  }
+
+  private recordCdpTierResult(vpKey: string, tierIndex: number, byteLen: number): void {
+    const prev = this.cdpCaptureTierMemory.get(vpKey);
+    if (!prev && this.cdpCaptureTierMemory.size >= MAX_CDP_TIER_MEMORY_ENTRIES) {
+      const oldestKey = this.cdpCaptureTierMemory.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.cdpCaptureTierMemory.delete(oldestKey);
+      }
+    }
+    const isSmall = byteLen < GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES * 0.55;
+    const smallByteStreak =
+      prev && prev.tierIndex === tierIndex && isSmall ? prev.smallByteStreak + 1 : isSmall ? 1 : 0;
+    this.cdpCaptureTierMemory.set(vpKey, { tierIndex, smallByteStreak });
+  }
+
   async captureCompactStageJpeg(sessionId: string): Promise<ManagedStageFrame | null> {
+    const captured = await this.captureCompactStageJpegInternal(sessionId);
+    return captured ? captured.frame : null;
+  }
+
+  private async captureCompactStageJpegInternal(
+    sessionId: string,
+  ): Promise<CapturedStageFrame | null> {
     if (this.isPrivacyPaused()) {
       this.setState('paused_privacy');
       return null;
@@ -522,29 +699,79 @@ export class LiveVisionStreamer {
 
         if (cacheHit && this.downscaledCache) {
           return {
-            mimeType: 'image/jpeg',
-            data: this.downscaledCache.b64,
+            frame: {
+              mimeType: 'image/jpeg',
+              data: this.downscaledCache.b64,
+            },
+            rawBuffer: this.downscaledCache.rawBuffer,
           };
         }
 
-        const b64 = await this.downscaleJpeg(
-          liveCached.buffer,
-          GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES,
+        const inputBytes = liveCached.buffer.length;
+        const { key: tierKey, startTierHint, probedHigherQuality } = this.pickDownscaleStartTier(
+          cacheTargetId,
+          inputBytes,
         );
+        let b64: string | null = null;
+        let rawBuffer: Buffer | null = null;
+
+        if (this.customDownscaleJpeg) {
+          let selectedTier = -1;
+          b64 = await this.customDownscaleJpeg(
+            liveCached.buffer,
+            GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES,
+            {
+              startTierHint,
+              now: this.now,
+              onTierSelected: (idx) => {
+                selectedTier = idx;
+              },
+            },
+          );
+          if (b64 && selectedTier >= 0) {
+            this.recordDownscaleTierResult(tierKey, selectedTier, inputBytes, probedHigherQuality);
+          }
+        } else {
+          const result = await downscaleJpegToBufferForLiveVision(
+            liveCached.buffer,
+            GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES,
+            {
+              startTierHint,
+              now: this.now,
+            },
+          );
+          if (result) {
+            rawBuffer = result.buffer;
+            b64 = result.buffer.toString('base64');
+            if (result.tierIndex >= 0) {
+              this.recordDownscaleTierResult(
+                tierKey,
+                result.tierIndex,
+                inputBytes,
+                probedHigherQuality,
+              );
+            }
+          }
+        }
+
         if (b64) {
           this.downscaledCache = {
             targetId: cacheTargetId,
             seq: cacheSeq,
             bufferRef: liveCached.buffer,
             b64,
+            rawBuffer,
           };
           if (cacheSeq >= 0) {
             this.latestBrowserTargetId = cacheTargetId;
             this.latestBrowserFrameSeq = Math.max(this.latestBrowserFrameSeq, cacheSeq);
           }
           return {
-            mimeType: 'image/jpeg',
-            data: b64,
+            frame: {
+              mimeType: 'image/jpeg',
+              data: b64,
+            },
+            rawBuffer,
           };
         }
         return null;
@@ -558,12 +785,19 @@ export class LiveVisionStreamer {
       const vp = hbStatus?.viewport;
       const vpW = vp && vp.width > 0 ? vp.width : 1280;
       const vpH = vp && vp.height > 0 ? vp.height : 800;
+      const vpKey = `${vpW}x${vpH}`;
       const captureTiers: ReadonlyArray<{ quality: number; scale: number }> = [
         { quality: 58, scale: 0.55 },
         { quality: 42, scale: 0.45 },
         { quality: 30, scale: 0.35 },
       ];
-      for (const tier of captureTiers) {
+      const cdpEntry = this.cdpCaptureTierMemory.get(vpKey);
+      let cdpStartIdx = cdpEntry ? cdpEntry.tierIndex : 0;
+      if (cdpEntry && cdpEntry.tierIndex > 0 && cdpEntry.smallByteStreak >= 5) {
+        cdpStartIdx = cdpEntry.tierIndex - 1;
+      }
+      for (let i = cdpStartIdx; i < captureTiers.length; i += 1) {
+        const tier = captureTiers[i]!;
         const cdpShotOutcome = await raceWithTimeout(
           browser.cdpCommand<{ data?: string }>(
             'Page.captureScreenshot',
@@ -587,9 +821,13 @@ export class LiveVisionStreamer {
         if (b64) {
           const byteLen = Buffer.byteLength(b64, 'base64');
           if (byteLen > 0 && byteLen <= GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES) {
+            this.recordCdpTierResult(vpKey, i, byteLen);
             return {
-              mimeType: 'image/jpeg',
-              data: b64,
+              frame: {
+                mimeType: 'image/jpeg',
+                data: b64,
+              },
+              rawBuffer: null,
             };
           }
         }
@@ -632,8 +870,11 @@ export class LiveVisionStreamer {
             shot.data.length <= GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES
           ) {
             return {
-              mimeType: shot.mimeType,
-              data: shot.data.toString('base64'),
+              frame: {
+                mimeType: shot.mimeType,
+                data: shot.data.toString('base64'),
+              },
+              rawBuffer: shot.data,
             };
           }
         }
@@ -641,10 +882,16 @@ export class LiveVisionStreamer {
     }
 
     if (this.options.getFallbackSnapshotFrame) {
-      return withTimeoutOrNull(
+      const fallbackFrame = await withTimeoutOrNull(
         this.options.getFallbackSnapshotFrame(sessionId),
         this.snapshotTimeoutMs,
       );
+      if (fallbackFrame) {
+        return {
+          frame: fallbackFrame,
+          rawBuffer: null,
+        };
+      }
     }
     return null;
   }
@@ -672,15 +919,15 @@ export class LiveVisionStreamer {
     try {
       this.lastAttemptAt = this.now();
       const sessionId = this.options.getSessionId();
-      const frame = await this.captureCompactStageJpeg(sessionId);
+      const captured = await this.captureCompactStageJpegInternal(sessionId);
       if (
-        !frame ||
+        !captured ||
         this.resetGeneration !== capturedResetGen ||
         this.options.isCleanedUp() ||
         !this.options.isConnected() ||
         this.syncState() !== 'active'
       ) {
-        if (!frame && this.resetGeneration === capturedResetGen) {
+        if (!captured && this.resetGeneration === capturedResetGen) {
           // Consume captured sequence numbers so an empty/minimized stage never spin-loops
           this.consecutiveSendRejections = 0;
           this.markSequencesConsumed(capturedWaylandSeq, capturedBrowserTarget, capturedBrowserSeq);
@@ -688,25 +935,56 @@ export class LiveVisionStreamer {
         return false;
       }
 
-      const frameHash = createHash('sha1').update(frame.data).digest('hex');
+      const { frame, rawBuffer } = captured;
+      const frameHash = createHash('sha1')
+        .update(rawBuffer ?? frame.data)
+        .digest('hex');
       if (!force && frameHash === this.lastSentFrameHash) {
         this.consecutiveSendRejections = 0;
         this.markSequencesConsumed(capturedWaylandSeq, capturedBrowserTarget, capturedBrowserSeq);
         return false;
       }
 
-      const frameBuf = Buffer.from(frame.data, 'base64');
-      const nextLumaGrid = decodeJpegLumaBlockGrid(frameBuf);
+      let nextLumaGrid: JpegLumaBlockGrid | null = null;
+      const quietMs = this.now() - this.lastActivityAt;
+      const hasBaseline =
+        this.lastSentLumaGrid !== null ||
+        this.lastSentFrameRaw !== null ||
+        this.lastSentFrameB64.length > 0;
 
-      if (!force) {
-        // Suppress sub-1.5% micro-flickers (blinking cursors, clock ticks) using decoded 8x8 luma/chroma/AC blocks
-        const quietMs = this.now() - this.lastActivityAt;
+      if (!force && quietMs > 3_000 && this.microFlickerThresholdRatio > 0 && hasBaseline) {
+        // Lazily decode the baseline grid only when entering the quiet flicker-suppression window.
+        let baselineGrid = this.lastSentLumaGrid;
+        if (!baselineGrid) {
+          const baselineHash = this.lastSentFrameHash;
+          const baselineBuf =
+            this.lastSentFrameRaw ?? Buffer.from(this.lastSentFrameB64, 'base64');
+          baselineGrid = await this.decodeLumaBlockGrid(baselineBuf);
+          if (this.resetGeneration !== capturedResetGen) {
+            return false;
+          }
+          if (this.lastSentFrameHash === baselineHash) {
+            this.lastSentLumaGrid = baselineGrid;
+          }
+        }
+
+        const nextBuf = rawBuffer ?? Buffer.from(frame.data, 'base64');
+        nextLumaGrid = await this.decodeLumaBlockGrid(nextBuf);
+
         if (
-          this.lastSentLumaGrid &&
+          this.resetGeneration !== capturedResetGen ||
+          this.options.isCleanedUp() ||
+          !this.options.isConnected() ||
+          this.syncState() !== 'active'
+        ) {
+          return false;
+        }
+
+        // Suppress sub-1.5% micro-flickers (blinking cursors, clock ticks) using decoded 8x8 luma/chroma/AC blocks
+        if (
+          baselineGrid &&
           nextLumaGrid &&
-          quietMs > 3_000 &&
-          this.microFlickerThresholdRatio > 0 &&
-          estimateDecodedFrameChangeRatio(this.lastSentLumaGrid, nextLumaGrid) <
+          estimateDecodedFrameChangeRatio(baselineGrid, nextLumaGrid) <
             this.microFlickerThresholdRatio
         ) {
           this.consecutiveSendRejections = 0;
@@ -721,6 +999,8 @@ export class LiveVisionStreamer {
         this.lastSentFrameHash = frameHash;
         this.lastSentLumaGrid = nextLumaGrid;
         this.consecutiveSendRejections = 0;
+        this.lastSentFrameRaw = rawBuffer;
+        this.lastSentFrameB64 = rawBuffer ? '' : frame.data;
         this.markSequencesConsumed(capturedWaylandSeq, capturedBrowserTarget, capturedBrowserSeq);
       } else {
         this.lastAttemptAt = this.now();
