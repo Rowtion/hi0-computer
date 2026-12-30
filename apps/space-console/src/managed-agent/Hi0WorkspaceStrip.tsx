@@ -187,7 +187,7 @@ export interface Hi0WorkspaceStripProps {
     sessionId?: string,
   ) => void | Promise<unknown>;
   onOpenOutput?: (path: string) => void;
-  onExpandActivity?: () => void;
+  onExpandActivity?: (traceId?: string) => void;
   onNewTask?: () => void;
   onPopoverOpenChange?: (open: boolean) => void;
   initialFlowPopoverOpen?: boolean;
@@ -277,6 +277,55 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     [activeDesktopId, externalDesktops],
   );
 
+  // Reset manual tab override when switching spaces so the expanded island follows the active space.
+  useEffect(() => {
+    setSelectedFlowSessionId(null);
+  }, [activeDesktopId]);
+
+  const viewingExternalDesktop = Boolean(activeExternalDesktop && !selectedFlowSessionId);
+
+  const scopedHierarchy = useMemo<LiveActivityHierarchy | null>(() => {
+    if (!liveHierarchies || liveHierarchies.length === 0) return null;
+
+    if (viewingExternalDesktop && activeExternalDesktop) {
+      const targetClient = activeExternalDesktop.client?.trim().toLowerCase();
+      if (!targetClient) return null;
+      const matches = liveHierarchies.filter(
+        (h) => h.client.trim().toLowerCase() === targetClient,
+      );
+      return matches.find((h) => h.turnStatus === 'running') ?? matches[0] ?? null;
+    }
+
+    if (resolvedFlowTask) {
+      const matches = liveHierarchies.filter((h) => h.sessionId === resolvedFlowTask.id);
+      return matches.find((h) => h.turnStatus === 'running') ?? matches[0] ?? null;
+    }
+
+    return liveHierarchies.find((h) => h.turnStatus === 'running') ?? liveHierarchies[0] ?? null;
+  }, [activeExternalDesktop, liveHierarchies, resolvedFlowTask, viewingExternalDesktop]);
+
+  const scopedActivityEntries = useMemo<readonly LiveActivityEntry[]>(() => {
+    if (!activityEntries || activityEntries.length === 0) return [];
+    const targetTraceId = scopedHierarchy?.traceId ?? null;
+    const targetSessionId = viewingExternalDesktop
+      ? null
+      : (resolvedFlowTask?.id ?? scopedHierarchy?.sessionId ?? null);
+    if (!targetTraceId && !targetSessionId) return [];
+    return activityEntries.filter((entry) => {
+      if (targetTraceId && entry.traceId === targetTraceId) return true;
+      if (targetSessionId && entry.sessionId === targetSessionId) return true;
+      return false;
+    });
+  }, [
+    activityEntries,
+    resolvedFlowTask?.id,
+    scopedHierarchy?.sessionId,
+    scopedHierarchy?.traceId,
+    viewingExternalDesktop,
+  ]);
+
+  const isScopedHierarchyRunning = scopedHierarchy?.turnStatus === 'running';
+
   // Auto-close expanded island when hidden
   useEffect(() => {
     if (!visible && flowPopoverOpen) {
@@ -284,13 +333,15 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     }
   }, [flowPopoverOpen, visible]);
 
-  // Live 1s elapsed clock ONLY while expanded or overview is open and tasks are running
+  // Live 1s elapsed clock ONLY while expanded or overview is open and tasks or scoped hierarchy are running
   useEffect(() => {
-    if ((!flowPopoverOpen && !overviewOpen) || activeTasks.length === 0) return;
+    if ((!flowPopoverOpen && !overviewOpen) || (activeTasks.length === 0 && !isScopedHierarchyRunning)) {
+      return;
+    }
     setNowMs(Date.now());
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
-  }, [activeTasks.length, flowPopoverOpen, overviewOpen]);
+  }, [activeTasks.length, flowPopoverOpen, isScopedHierarchyRunning, overviewOpen]);
 
   // Collapse expanded island / confirm prompt on outside click
   useEffect(() => {
@@ -451,7 +502,10 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
             ? flowStatus.shortLabel
             : t('drawer.state.hi0Ready');
   const flowStartedAt = flowStreaming?.startedAt || resolvedFlowTask?.updatedAt || nowMs;
-  const flowElapsedMs = Math.max(flowHeartbeat?.elapsedMs ?? 0, nowMs - flowStartedAt);
+  const flowElapsedMs =
+    scopedHierarchy && isScopedHierarchyRunning
+      ? Math.max(scopedHierarchy.turnElapsedMs, nowMs - scopedHierarchy.turnStartedAt)
+      : Math.max(flowHeartbeat?.elapsedMs ?? 0, nowMs - flowStartedAt);
   const flowSteps = isFlowActive
     ? collapseExecutionFlowSteps(flowStreaming?.tools ?? [], translate, 6)
     : [];
@@ -459,8 +513,9 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     resolvedFlowTask && (flowStatus?.key === 'error' || flowStatus?.key === 'cancelled')
       ? (resolvedFlowTask.lastMessagePreview?.trim() ?? '')
       : '';
-  const hasRealTimeline = Boolean(liveHierarchies && liveHierarchies.length > 0);
+  const hasRealTimeline = Boolean(scopedHierarchy);
   const isErrorOrCancelled = flowStatus?.key === 'error' || flowStatus?.key === 'cancelled';
+  const showExpandedClock = !isErrorOrCancelled && (isFlowActive || isScopedHierarchyRunning);
   const totalSpacesCount = 1 + taskDesktops.length + externalDesktops.length;
 
   // Compact desktop tag inside the Dynamic Island (e.g. "2048" or "Claude Code")
@@ -791,15 +846,20 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                             aria-hidden="true"
                           />
                           <h3 className="hi0-execution-popover__title">
-                            {resolvedFlowTask
-                              ? getTaskDisplayTitle(resolvedFlowTask)
-                              : translate('workspaceStrip.flowIdleLabel')}
+                            {viewingExternalDesktop && activeExternalDesktop
+                              ? activeExternalDesktop.displayName ||
+                                activeExternalDesktop.title ||
+                                activeExternalDesktop.client ||
+                                'Agent'
+                              : resolvedFlowTask
+                                ? getTaskDisplayTitle(resolvedFlowTask)
+                                : translate('workspaceStrip.flowIdleLabel')}
                           </h3>
                         </div>
                       )}
 
                       <div className="hi0-di-island__expanded-tools">
-                        {isFlowActive ? (
+                        {showExpandedClock ? (
                           <span className="hi0-execution-popover__clock tabular-nums">
                             <RollingNumber value={formatElapsedClock(flowElapsedMs)} />
                           </span>
@@ -819,7 +879,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                             title={t('catalog.app.activity' as never)}
                             onClick={() => {
                               setFlowPopoverOpen(false);
-                              onExpandActivity();
+                              onExpandActivity(scopedHierarchy?.traceId);
                             }}
                           >
                             <Maximize2 size={12} strokeWidth={2.1} aria-hidden="true" />
@@ -855,19 +915,18 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                           </p>
                         ) : null}
                       </div>
-                    ) : hasRealTimeline && liveHierarchies ? (
+                    ) : hasRealTimeline && scopedHierarchy ? (
                       <MacScrollArea
                         className="hi0-di-island__timeline-scroll"
                         onWheel={(ev) => ev.stopPropagation()}
                       >
                         <ActivityTimeline
+                          key={scopedHierarchy.traceId}
                           variant="compact"
-                          hierarchies={liveHierarchies}
-                          entries={activityEntries}
-                          onOpenRun={() => {
-                            setFlowPopoverOpen(false);
-                            onExpandActivity?.();
-                          }}
+                          embedded={true}
+                          hierarchy={scopedHierarchy}
+                          hierarchies={[scopedHierarchy]}
+                          entries={scopedActivityEntries}
                           onOpenOutput={(path) => {
                             setFlowPopoverOpen(false);
                             onOpenOutput?.(path);

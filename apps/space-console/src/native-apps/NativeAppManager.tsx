@@ -145,6 +145,10 @@ export const NativeAppManager = memo(function NativeAppManager({
   const st = windows.activity;
   const isOpen = Boolean(st?.open && !st.minimized);
   const { initialGalleryView, initialManagedSessionId } = parseActivityTarget(st?.targetPath);
+  const initialTraceId =
+    st?.targetPath && st.targetPath.startsWith('trace:')
+      ? st.targetPath.slice('trace:'.length) || null
+      : null;
   const prevActivityZRef = useRef<number | undefined>(st?.zIndex);
 
   useEffect(() => {
@@ -255,6 +259,7 @@ export const NativeAppManager = memo(function NativeAppManager({
             initialGalleryView={initialGalleryView}
             galleryFocusSignal={gallerySignal}
             initialManagedSessionId={initialManagedSessionId}
+            initialTraceId={initialTraceId}
             searchFocusSignal={searchSignal}
             onOpenOutput={(p, siblings, originRect) => onOpenQuickLook(p, siblings, originRect)}
             onOpenOutputs={handleOpenOutputs}
