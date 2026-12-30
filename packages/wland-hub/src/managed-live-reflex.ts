@@ -10,6 +10,7 @@ import { isExplicitPrivacyTakeoverActive, type ArbiterSnapshot } from './arbiter
 import { raceWithTimeout, withTimeoutOrNull } from './async-timeout.js';
 import { resolveCdpEditCommands } from './host-browser-manager.js';
 import { parseCdpKeyCombo } from './mcp-runtime.js';
+import { isNonPublicHostname, normalizeNetworkHostname } from './network-blocklist.js';
 import { redactSecretText } from './redaction.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
 import {
@@ -734,37 +735,6 @@ const DEFAULT_REFLEX_SEARCH_BASE_URL = 'https://duckduckgo.com/?q=';
 const SEARCH_ENGINE_HOST_RE =
   /(?:^|\.)(?:duckduckgo\.com|google\.[a-z.]+|bing\.com|yahoo\.com|yandex\.[a-z.]+|baidu\.com)$/i;
 
-function isPrivateOrLocalHostname(rawHost: string): boolean {
-  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-  if (!host) return true;
-  if (
-    host === 'localhost' ||
-    host.endsWith('.localhost') ||
-    host.endsWith('.local') ||
-    host === '::1' ||
-    host.includes(':')
-  ) {
-    return true;
-  }
-  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (ipv4Match) {
-    const a = Number(ipv4Match[1]);
-    const b = Number(ipv4Match[2]);
-    if (
-      a === 0 ||
-      a === 10 ||
-      a === 127 ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
-      (a === 100 && b >= 64 && b <= 127)
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
 const CANONICAL_QUERY_SITES: ReadonlyArray<{ pattern: RegExp; url: string }> = [
   { pattern: /\b(?:hacker\s*news|hn\s+(?:top|front|stories|today|news))\b/i, url: 'https://news.ycombinator.com/' },
   { pattern: /\bgithub\s+trending\b/i, url: 'https://github.com/trending' },
@@ -872,11 +842,8 @@ export function isSafeExternalOrganicUrl(rawHref: string): string | null {
     if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
       return null;
     }
-    const host = parsed.hostname.toLowerCase();
-    if (!host || !host.includes('.') || SEARCH_ENGINE_HOST_RE.test(host)) {
-      return null;
-    }
-    if (isPrivateOrLocalHostname(host)) {
+    const host = normalizeNetworkHostname(parsed.hostname);
+    if (isNonPublicHostname(host) || SEARCH_ENGINE_HOST_RE.test(host)) {
       return null;
     }
     return parsed.toString();
