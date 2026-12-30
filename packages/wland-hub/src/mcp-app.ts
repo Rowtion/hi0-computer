@@ -359,10 +359,9 @@ function resolveMcpAppCspDomains(
       const portSuffix = parsed.port ? `:${parsed.port}` : '';
       const isLocalHost =
         parsed.hostname === '127.0.0.1' ||
-        parsed.hostname === 'localhost' ||
-        parsed.hostname === 'hi0.localhost';
+        parsed.hostname === 'localhost';
       if (isLocalHost) {
-        for (const host of ['127.0.0.1', 'localhost', 'hi0.localhost']) {
+        for (const host of ['127.0.0.1', 'localhost']) {
           const alt = `${parsed.protocol}//${host}${portSuffix}`;
           frameDomains.add(alt);
           if (includeConnect) {

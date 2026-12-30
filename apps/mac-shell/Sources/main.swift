@@ -1043,7 +1043,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func isLocalHubHost(_ host: String) -> Bool {
-        host == "127.0.0.1" || host == "localhost" || host == "hi0.localhost"
+        host == "127.0.0.1" || host == "localhost"
     }
 
     private func percentDecodePath(_ raw: String) -> String? {
@@ -1345,7 +1345,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let scheme = url.scheme?.lowercased() ?? ""
             if scheme == "http" || scheme == "https" {
                 let host = url.host?.lowercased() ?? ""
-                let isLocalHub = isLocalHubHost(host) || host.hasSuffix(".hi0.localhost")
+                let isLocalHub = isLocalHubHost(host) || host.hasSuffix(".devport.localhost")
                 if navigationAction.navigationType == .linkActivated && !isLocalHub {
                     NSWorkspace.shared.open(url)
                     decisionHandler(.cancel)

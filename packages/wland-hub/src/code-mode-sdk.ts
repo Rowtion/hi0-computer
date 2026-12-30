@@ -246,7 +246,7 @@ class _AppNamespace:
         return _rpc("app_window", params)
 
     def expose(self, name, port):
-        """Register a named portless preview URL (http://<name>.hi0.localhost:<hubPort>) for a container server port."""
+        """Register a named portless preview URL (http://<name>.devport.localhost:<hubPort>) for a container server port."""
         return _rpc("__hi0_dev_port_expose__", {"name": str(name), "port": int(port)})
 
     def unexpose(self, name):
@@ -3250,7 +3250,7 @@ hi0 SDK (pre-imported in hi0_execute for both Python and JavaScript):
   hi0.app.launch(app, args?, layout?, bounds?)         # Launch app/URL/file ("maximize"|"left"|"right"|"center")
   hi0.app.open_sources(urls?, query=?, queries=?)      # Open 2-6 URLs and/or search queries concurrently in parallel Niri columns without viewport flashing (JS: openSources)
   hi0.app.window(action, app?, windowId?, layout?)     # focus|close|minimize|maximize|bounds|navigate|list (accepts @w1 short refs!)
-  hi0.app.expose(name, port) / hi0.app.unexpose(name)  # Bind/remove named preview URL \`http://<name>.hi0.localhost:<hubPort>\` for a container dev server
+  hi0.app.expose(name, port) / hi0.app.unexpose(name)  # Bind/remove named preview URL \`http://<name>.devport.localhost:<hubPort>\` for a container dev server
   hi0.app.allow_oauth_callback(port, ttl_sec=300)      # Tunnel Host Browser \`http://localhost:<port>/*\` OAuth callbacks safely into container \`127.0.0.1:<port>\` (JS: allowOAuthCallback / revokeOAuthCallback)
   hi0.ui.snapshot(app?, query?, channel?, max_nodes?)  # Compact line-oriented @e text snapshot (~60% fewer tokens; preferred for LLM inspection!)
   hi0.ui.observe(app?, query?, channel?, maxNodes?)    # Structured JSON accessibility/DOM tree (filter inside script — never dump raw tree to LLM!)

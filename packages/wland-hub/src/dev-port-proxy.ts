@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import * as http from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -5,11 +6,32 @@ import * as net from 'node:net';
 import { dirname, join } from 'node:path';
 import type { Duplex } from 'node:stream';
 import {
+  buildForwardedUpgradeHeaders,
+  DEV_PORT_OAUTH_REWRITE_HEADER,
+  filterDevPortProxyResponseHeaders,
+  formatDevPortUrl,
+  hasExplicitDevPortAuthHeader,
+  isProtectedDevPortRequestHeader,
+  isValidDevPort,
+  parsePortlessHost,
+  pipeSanitizedUpgradeUpstream,
+  PORTLESS_DEV_PORT_SUFFIX,
+  sanitizeDevPortRequestPath,
+  stripProtectedRequestCookies,
+  timingSafeTokenMatch,
+  VALID_DEV_PORT_ALIAS_RE,
+  validatePortlessRequestSecurity,
+  type ParsedPortlessHost,
+  type PortlessRequestAuthContext,
+} from './dev-port-proxy-security.js';
+import {
   attachTunnelHandoffGuard,
   consumeTunnelHandoffError,
   guardProxySocket,
   listenServerSafely,
 } from './emitter-lifecycle.js';
+
+export { isValidDevPort, parsePortlessHost, type ParsedPortlessHost };
 
 export interface DiscoveredGuestPort {
   port: number;
@@ -29,17 +51,6 @@ export interface SharedDevPortEntry extends DiscoveredGuestPort {
   hostForwardUrl: string | null;
 }
 
-export interface ParsedPortlessHost {
-  /** Subdomain label before `.hi0.localhost` (e.g. "5173" or "myapp"). */
-  label: string;
-  /** Numeric guest port when label is digits, else null (resolved via alias / suggestedName). */
-  directPort: number | null;
-  /** Parsed HTTP Host port when present (e.g. hubPort), else null. */
-  hostPort?: number | null;
-}
-
-const PORTLESS_SUFFIX = '.hi0.localhost';
-const VALID_ALIAS_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 const DEFAULT_PORTLESS_HTTP_TIMEOUT_MS = 30_000;
 const DEFAULT_POOL_MAX_SOCKETS = 16;
 const DEFAULT_POOL_MAX_FREE_SOCKETS = 8;
@@ -56,61 +67,6 @@ class GuestTunnelPoolError extends Error {
     this.name = 'GuestTunnelPoolError';
     this.code = code;
   }
-}
-
-export function isValidDevPort(port: number, extraReservedPorts?: Iterable<number>): boolean {
-  if (
-    !Number.isInteger(port) ||
-    port === 48080 ||
-    port === 48081 ||
-    port === 48082 ||
-    (port >= 9222 && port <= 9299) ||
-    !(port === 80 || port === 443 || (port >= 1024 && port <= 65535))
-  ) {
-    return false;
-  }
-  const envAudioPort = Number((process.env.HI0_AUDIO_PORT ?? '').trim());
-  if (Number.isInteger(envAudioPort) && envAudioPort > 0 && port === envAudioPort) {
-    return false;
-  }
-  if (extraReservedPorts) {
-    for (const reserved of extraReservedPorts) {
-      if (port === reserved) return false;
-    }
-  }
-  return true;
-}
-
-/**
- * Parse a Vercel-portless-inspired `<port-or-name>.hi0.localhost[:<hubPort>]` Host header.
- * Returns null for normal Hub requests (`127.0.0.1`, `localhost`, etc.).
- */
-export function parsePortlessHost(hostHeader: string | undefined): ParsedPortlessHost | null {
-  if (!hostHeader) return null;
-  const trimmed = hostHeader.trim().toLowerCase();
-  if (!trimmed || /[\s@/\\?#]/.test(trimmed) || trimmed.startsWith('[')) return null;
-  // Strictly parse optional :port (reject multi-colon / non-numeric / out-of-range ports)
-  const firstColon = trimmed.indexOf(':');
-  const lastColon = trimmed.lastIndexOf(':');
-  if (firstColon !== lastColon) return null;
-  let hostname = trimmed;
-  let hostPort: number | null = null;
-  if (firstColon >= 0) {
-    hostname = trimmed.slice(0, firstColon);
-    const portStr = trimmed.slice(firstColon + 1);
-    if (!/^\d{1,5}$/.test(portStr)) return null;
-    const parsedPort = Number(portStr);
-    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) return null;
-    hostPort = parsedPort;
-  }
-  if (!hostname.endsWith(PORTLESS_SUFFIX)) return null;
-  const label = hostname.slice(0, -PORTLESS_SUFFIX.length);
-  if (!label || label.includes('.') || !VALID_ALIAS_RE.test(label)) return null;
-  if (/^\d+$/.test(label)) {
-    const num = Number(label);
-    return { label, directPort: isValidDevPort(num) ? num : null, hostPort };
-  }
-  return { label, directPort: null, hostPort };
 }
 
 /**
@@ -197,51 +153,6 @@ function openGuestTcpTunnel(
       );
     });
   });
-}
-
-function buildForwardedRawHeaders(
-  req: IncomingMessage,
-  guestPort: number,
-  isUpgrade: boolean,
-): string {
-  const method = req.method ?? 'GET';
-  const reqPath = req.url ?? '/';
-  const raw = req.rawHeaders;
-  const lines: string[] = [`${method} ${reqPath} HTTP/1.1`];
-  let hasHost = false;
-  let hasForwardedHost = false;
-  const origHost = req.headers.host ?? '';
-
-  for (let i = 0; i < raw.length; i += 2) {
-    const key = raw[i];
-    const val = raw[i + 1] ?? '';
-    const low = key.toLowerCase();
-    if (low === 'host') {
-      // Rewrite Host to localhost:<guestPort> so Vite / Next.js / Webpack dev servers never block the request
-      lines.push(`Host: localhost:${guestPort}`);
-      hasHost = true;
-      continue;
-    }
-    if (!isUpgrade && low === 'connection') {
-      lines.push('Connection: close');
-      continue;
-    }
-    if (low === 'x-forwarded-host') {
-      hasForwardedHost = true;
-    }
-    lines.push(`${key}: ${val}`);
-  }
-  if (!hasHost) {
-    lines.push(`Host: localhost:${guestPort}`);
-  }
-  if (!isUpgrade && !req.headers.connection) {
-    lines.push('Connection: close');
-  }
-  if (!hasForwardedHost && origHost) {
-    lines.push(`X-Forwarded-Host: ${origHost}`);
-    lines.push('X-Forwarded-Proto: http');
-  }
-  return `${lines.join('\r\n')}\r\n\r\n`;
 }
 
 export interface DevPortProxyManagerOptions {
@@ -542,6 +453,7 @@ export class DevPortProxyManager {
   private readonly aliases = new Map<string, number>();
   private readonly forwards = new Map<number, ActiveHostForward>();
   private readonly oauthCallbacks = new Map<number, number>();
+  private readonly oauthRewriteToken = randomBytes(24).toString('hex');
   private readonly portAgents = new Map<number, PortAgentEntry>();
   private lastPoolLauncherPort: number | null | undefined = undefined;
   private cachedPorts: { at: number; ports: DiscoveredGuestPort[] } | null = null;
@@ -608,7 +520,7 @@ export class DevPortProxyManager {
           const cleanName = name.trim().toLowerCase();
           const num = Number(port);
           if (
-            VALID_ALIAS_RE.test(cleanName) &&
+            VALID_DEV_PORT_ALIAS_RE.test(cleanName) &&
             !/^\d+$/.test(cleanName) &&
             this.isAllowedPort(num)
           ) {
@@ -641,7 +553,7 @@ export class DevPortProxyManager {
 
   setAlias(rawName: string, port: number): { ok: boolean; alias?: string; port?: number; error?: string } {
     const name = rawName.trim().toLowerCase();
-    if (!VALID_ALIAS_RE.test(name) || /^\d+$/.test(name)) {
+    if (!VALID_DEV_PORT_ALIAS_RE.test(name) || /^\d+$/.test(name)) {
       return {
         ok: false,
         error: 'Alias must be 1-32 lowercase alphanumeric/hyphen characters and not purely numeric.',
@@ -746,6 +658,19 @@ export class DevPortProxyManager {
     }));
   }
 
+  buildOAuthCallbackRewriteHeaders(): Record<string, string> {
+    return { [DEV_PORT_OAUTH_REWRITE_HEADER]: this.oauthRewriteToken };
+  }
+
+  isAuthorizedOAuthCallbackRewrite(req: IncomingMessage, parsed: ParsedPortlessHost): boolean {
+    const method = (req.method ?? 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD' && method !== 'POST') return false;
+    if (parsed.directPort === null || !this.hasActiveOAuthCallback(parsed.directPort)) return false;
+    const rawHeader = req.headers[DEV_PORT_OAUTH_REWRITE_HEADER];
+    const token = typeof rawHeader === 'string' ? rawHeader.trim() : '';
+    return timingSafeTokenMatch(this.oauthRewriteToken, token);
+  }
+
   private syncDiscoveryLauncherPort(): number | null {
     const currentLauncherPort = this.getLauncherPort();
     if (
@@ -839,43 +764,12 @@ export class DevPortProxyManager {
       return {
         ...entry,
         alias,
-        portlessUrl: `http://${alias}.hi0.localhost:${hubPort}`,
-        portUrl: `http://${entry.port}.hi0.localhost:${hubPort}`,
+        portlessUrl: formatDevPortUrl(alias, hubPort),
+        portUrl: formatDevPortUrl(entry.port, hubPort),
         hostForwardPort,
         hostForwardUrl: hostForwardPort ? `http://127.0.0.1:${hostForwardPort}` : null,
       };
     });
-  }
-
-  private isAllowedPortlessOrigin(originHeader: string | undefined, _expectedHost: string | undefined): boolean {
-    if (!originHeader) return true;
-    if (originHeader === 'null') return false;
-    try {
-      const parsedOrigin = new URL(originHeader);
-      if (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') return false;
-      const originPort = parsedOrigin.port
-        ? Number(parsedOrigin.port)
-        : parsedOrigin.protocol === 'https:'
-          ? 443
-          : 80;
-      const hubPort = this.getHubPort();
-      if (!Number.isInteger(originPort) || (hubPort > 0 && originPort !== hubPort)) {
-        return false;
-      }
-      // Explicit loopback / `.hi0.localhost` allowlist ONLY — never trust `Origin == Host`
-      // (defeats DNS rebinding attacks such as CVE-2026-160695).
-      const originHost = parsedOrigin.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-      if (originHost === 'localhost' || originHost === '127.0.0.1' || originHost === '::1') {
-        return true;
-      }
-      if (originHost.endsWith(PORTLESS_SUFFIX)) {
-        const label = originHost.slice(0, -PORTLESS_SUFFIX.length);
-        return Boolean(label) && !label.includes('.') && VALID_ALIAS_RE.test(label);
-      }
-      return false;
-    } catch {
-      return false;
-    }
   }
 
   async resolvePortForHost(parsed: ParsedPortlessHost): Promise<number | null> {
@@ -1003,16 +897,37 @@ export class DevPortProxyManager {
   }
 
   /**
-   * Proxy an incoming HTTP request targeting `<name|port>.hi0.localhost:<hubPort>`
+   * Proxy an incoming HTTP request targeting `<name|port>.devport.localhost:<hubPort>`
    * directly into the guest dev server over the pooled loopback CONNECT tunnel.
    */
   async handlePortlessHttp(
     req: IncomingMessage,
     res: ServerResponse,
     parsed: ParsedPortlessHost,
+    authCtx?: PortlessRequestAuthContext,
   ): Promise<void> {
-    if (!this.isAllowedPortlessOrigin(req.headers.origin, req.headers.host)) {
-      const body = JSON.stringify({ ok: false, error: 'Forbidden origin for Hi0 dev port proxy' });
+    const isOAuthCallbackRewrite =
+      authCtx?.isOAuthCallbackRewrite ?? this.isAuthorizedOAuthCallbackRewrite(req, parsed);
+    const hasExplicitAuthHeader =
+      authCtx?.hasExplicitAuthHeader ?? hasExplicitDevPortAuthHeader(req.headers);
+    const security = validatePortlessRequestSecurity({
+      method: req.method,
+      hostHeader: req.headers.host,
+      originHeader: req.headers.origin,
+      refererHeader: req.headers.referer,
+      secFetchSiteHeader: req.headers['sec-fetch-site'],
+      hubPort: this.getHubPort(),
+      parsed,
+      isUpgrade: false,
+      hasExplicitAuthHeader,
+      isOAuthCallbackRewrite,
+    });
+    if (!security.ok) {
+      const body = JSON.stringify({
+        ok: false,
+        code: security.code ?? 'FORBIDDEN_ORIGIN',
+        error: security.reason ?? 'Forbidden origin for Hi0 dev port proxy',
+      });
       res.writeHead(403, {
         'Content-Type': 'application/json; charset=utf-8',
         'Content-Length': Buffer.byteLength(body),
@@ -1032,8 +947,8 @@ export class DevPortProxyManager {
       req.resume();
       const body = JSON.stringify({
         ok: false,
-        error: `No active Hi0 dev server matched "${parsed.label}.hi0.localhost".`,
-        hint: 'Check GET /api/dev-ports or use <port>.hi0.localhost directly.',
+        error: `No active Hi0 dev server matched "${parsed.label}${PORTLESS_DEV_PORT_SUFFIX}".`,
+        hint: `Check GET /api/dev-ports or use <port>${PORTLESS_DEV_PORT_SUFFIX} directly.`,
       });
       res.writeHead(404, {
         'Content-Type': 'application/json; charset=utf-8',
@@ -1049,7 +964,23 @@ export class DevPortProxyManager {
     for (const [k, v] of Object.entries(req.headers)) {
       if (v === undefined) continue;
       const low = k.toLowerCase();
-      if (low === 'host' || low === 'connection' || low === 'keep-alive' || low === 'proxy-connection') {
+      if (
+        low === 'host' ||
+        low === 'connection' ||
+        low === 'keep-alive' ||
+        low === 'proxy-connection' ||
+        isProtectedDevPortRequestHeader(low)
+      ) {
+        continue;
+      }
+      if (low === 'authorization' && authCtx?.stripAuthorizationHeader) {
+        continue;
+      }
+      if (low === 'cookie') {
+        const safeCookie = stripProtectedRequestCookies(v);
+        if (safeCookie) {
+          fwdHeaders[k] = safeCookie;
+        }
         continue;
       }
       fwdHeaders[k] = v;
@@ -1061,6 +992,7 @@ export class DevPortProxyManager {
     }
 
     const method = (req.method ?? 'GET').toUpperCase();
+    const sanitizedPath = sanitizeDevPortRequestPath(req.url);
     const isIdempotent = method === 'GET' || method === 'HEAD';
     const agentEntry = this.acquirePortAgent(guestPort);
 
@@ -1094,30 +1026,13 @@ export class DevPortProxyManager {
               host: 'localhost',
               port: guestPort,
               method,
-              path: req.url ?? '/',
+              path: sanitizedPath,
               headers: fwdHeaders,
               agent: agentEntry.agent,
               timeout: this.httpRequestTimeoutMs,
             },
             (proxyRes) => {
-              const outHeaders: http.OutgoingHttpHeaders = {};
-              const raw = proxyRes.rawHeaders;
-              for (let i = 0; i < raw.length; i += 2) {
-                const key = raw[i];
-                const val = raw[i + 1] ?? '';
-                const low = key.toLowerCase();
-                if (low === 'connection' || low === 'keep-alive' || low === 'proxy-connection') {
-                  continue;
-                }
-                const existing = outHeaders[key];
-                if (existing === undefined) {
-                  outHeaders[key] = val;
-                } else if (Array.isArray(existing)) {
-                  existing.push(val);
-                } else {
-                  outHeaders[key] = [String(existing), val];
-                }
-              }
+              const outHeaders = filterDevPortProxyResponseHeaders(proxyRes.rawHeaders);
               res.writeHead(proxyRes.statusCode ?? 502, proxyRes.statusMessage, outHeaders);
               proxyRes.pipe(res);
               proxyRes.on('end', () => {
@@ -1269,20 +1184,33 @@ export class DevPortProxyManager {
 
   /**
    * Proxy an incoming WebSocket / HTTP Upgrade request (e.g. Vite HMR)
-   * targeting `<name|port>.hi0.localhost:<hubPort>`.
+   * targeting `<name|port>.devport.localhost:<hubPort>`.
    */
   async handlePortlessUpgrade(
     req: IncomingMessage,
     clientSocket: Duplex,
     head: Buffer,
     parsed: ParsedPortlessHost,
+    authCtx?: PortlessRequestAuthContext,
   ): Promise<void> {
     const clientGuard = guardProxySocket(clientSocket, {
       subsystem: 'dev-port-proxy',
       operation: 'portless-upgrade.client-socket',
     });
 
-    if (!this.isAllowedPortlessOrigin(req.headers.origin, req.headers.host)) {
+    const security = validatePortlessRequestSecurity({
+      method: req.method,
+      hostHeader: req.headers.host,
+      originHeader: req.headers.origin,
+      refererHeader: req.headers.referer,
+      secFetchSiteHeader: req.headers['sec-fetch-site'],
+      hubPort: this.getHubPort(),
+      parsed,
+      isUpgrade: true,
+      hasExplicitAuthHeader:
+        authCtx?.hasExplicitAuthHeader ?? hasExplicitDevPortAuthHeader(req.headers),
+    });
+    if (!security.ok) {
       if (!clientSocket.destroyed) {
         try {
           clientSocket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
@@ -1342,14 +1270,11 @@ export class DevPortProxyManager {
       { peer: clientSocket },
     );
 
-    upstream.write(buildForwardedRawHeaders(req, guestPort, true));
+    upstream.write(buildForwardedUpgradeHeaders(req, guestPort, authCtx));
     if (head && head.length > 0) {
       upstream.write(head);
     }
-    if (tunnel.initialData.length > 0) {
-      clientSocket.write(tunnel.initialData);
-    }
-    upstream.pipe(clientSocket);
+    pipeSanitizedUpgradeUpstream(upstream, clientSocket, tunnel.initialData);
     clientSocket.pipe(upstream);
     clientSocket.resume();
     upstream.resume();

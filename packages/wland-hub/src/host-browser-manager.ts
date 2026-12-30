@@ -438,7 +438,7 @@ export function validateHostBrowserNavigationUrl(
     const isExplicitLoopbackOrDevPort =
       /^http:\/\/127\.0\.0\.1:\d+\//i.test(trimmed) ||
       /^http:\/\/[a-z2-7]{26}\.a\.localhost:\d+\//i.test(trimmed) ||
-      /^http:\/\/[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\.hi0\.localhost:\d+(?:\/|$)/i.test(trimmed);
+      /^http:\/\/[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\.(?:devport|hi0)\.localhost:\d+(?:\/|$)/i.test(trimmed);
     if (!isExplicitLoopbackOrDevPort || !options?.isAllowedLoopbackUrl?.(parsed)) {
       return {
         ok: false,

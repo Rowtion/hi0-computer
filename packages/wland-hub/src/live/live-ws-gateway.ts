@@ -1,6 +1,7 @@
 import type { IncomingMessage } from 'node:http';
 import { parseStrictControlJson } from '@hi0/protocol';
 import WebSocket from 'ws';
+import { isLocalHubHost } from '../dev-port-proxy-security.js';
 import { isLoopbackRemoteAddress } from '../network-blocklist.js';
 import { redactSecretText } from '../redaction.js';
 
@@ -32,8 +33,8 @@ export { isLoopbackRemoteAddress };
  * Strict CSWSH-resistant Origin validation for `/api/managed/live`:
  * - Rejects `'null'` origins and cross-port / external websites (`403 Forbidden`).
  * - Allows native desktop shell custom `app://` origins from loopback.
- * - Allows `http(s)://127.0.0.1:<hubPort>`, `localhost:<hubPort>`, `[::1]:<hubPort>`,
- *   `hi0.localhost:<hubPort>` (or `HI0_CONSOLE_PORT` / `extraAllowedOrigins`).
+ * - Allows `http(s)://127.0.0.1:<hubPort>`, `localhost:<hubPort>`, `[::1]:<hubPort>`
+ *   (or `HI0_CONSOLE_PORT` / `extraAllowedOrigins`).
  * - Allows missing `Origin` header ONLY from authenticated local loopback clients (e.g. CLI QA).
  */
 export function isAllowedLiveWebSocketOrigin(
@@ -72,13 +73,7 @@ export function isAllowedLiveWebSocketOrigin(
       ? 443
       : 80;
 
-  const isLocalHost =
-    lowerHost === '127.0.0.1' ||
-    lowerHost === 'localhost' ||
-    lowerHost === '::1' ||
-    lowerHost === 'hi0.localhost';
-
-  if (isLocalHost) {
+  if (isLocalHubHost(lowerHost)) {
     if (serverPort > 0 && effectivePort === serverPort) {
       return true;
     }

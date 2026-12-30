@@ -385,8 +385,8 @@ test('Wave 1 Fake-IP TUN hardening: hard-blocks local, corporate, single-label, 
   assert.equal(proxyTunOff.getStatus().fakeIpTunDetected, false);
 });
 
-test('Wave 1 *.hi0.localhost WS/HMR Upgrade + CONNECT + named aliases on browser listener (strictly isolated from container listener)', async () => {
-  // Mock Hub server handling both HTTP and WebSocket Upgrade on <port|alias>.hi0.localhost:<hubPort>
+test('Wave 1 *.devport.localhost WS/HMR Upgrade + CONNECT + named aliases on browser listener (strictly isolated from container listener)', async () => {
+  // Mock Hub server handling both HTTP and WebSocket Upgrade on <port|alias>.devport.localhost:<hubPort>
   const upgradedSockets = new Set<import('node:stream').Duplex>();
   const fakeHub = createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -411,7 +411,7 @@ test('Wave 1 *.hi0.localhost WS/HMR Upgrade + CONNECT + named aliases on browser
     browserLoopbackAllow: ({ url, port }) =>
       url.protocol === 'http:' &&
       port === hubPort &&
-      /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\.hi0\.localhost$/i.test(url.hostname),
+      /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\.devport\.localhost$/i.test(url.hostname),
   });
   const containerListener = await proxy.start();
   const browserListener = await proxy.startBrowserListener();
@@ -424,8 +424,8 @@ test('Wave 1 *.hi0.localhost WS/HMR Upgrade + CONNECT + named aliases on browser
           host: '127.0.0.1',
           port: browserListener.port,
           method: 'GET',
-          path: `http://myapp.hi0.localhost:${hubPort}/vite`,
-          headers: { Host: `myapp.hi0.localhost:${hubPort}` },
+          path: `http://myapp.devport.localhost:${hubPort}/vite`,
+          headers: { Host: `myapp.devport.localhost:${hubPort}` },
         },
         (res) => {
           const chunks: Buffer[] = [];
@@ -437,10 +437,10 @@ test('Wave 1 *.hi0.localhost WS/HMR Upgrade + CONNECT + named aliases on browser
       req.end();
     });
     assert.equal(httpNamed.status, 200);
-    assert.match(httpNamed.body, /myapp\.hi0\.localhost/);
+    assert.match(httpNamed.body, /myapp\.devport\.localhost/);
 
     // 2. Direct HTTP Upgrade: websocket on browser listener relays named alias & numeric port HMR cleanly
-    for (const devHost of [`myapp.hi0.localhost:${hubPort}`, `5173.hi0.localhost:${hubPort}`]) {
+    for (const devHost of [`myapp.devport.localhost:${hubPort}`, `5173.devport.localhost:${hubPort}`]) {
       const wsResult = await new Promise<string>((resolve, reject) => {
         const sock = netConnect({ host: '127.0.0.1', port: browserListener.port });
         let acc = '';
@@ -466,20 +466,20 @@ test('Wave 1 *.hi0.localhost WS/HMR Upgrade + CONNECT + named aliases on browser
       assert.match(wsResult, /ECHO:ping-hmr/);
     }
 
-    // 3. CONNECT tunnel for Chromium ws:// on named alias *.hi0.localhost:<hubPort> works on browser listener
+    // 3. CONNECT tunnel for Chromium ws:// on named alias *.devport.localhost:<hubPort> works on browser listener
     const connectNamed = await new Promise<string>((resolve, reject) => {
       const sock = netConnect({ host: '127.0.0.1', port: browserListener.port });
       let acc = '';
       let upgraded = false;
       sock.once('connect', () => {
-        sock.write(`CONNECT myapp.hi0.localhost:${hubPort} HTTP/1.1\r\nHost: myapp.hi0.localhost:${hubPort}\r\n\r\n`);
+        sock.write(`CONNECT myapp.devport.localhost:${hubPort} HTTP/1.1\r\nHost: myapp.devport.localhost:${hubPort}\r\n\r\n`);
       });
       sock.on('data', (c) => {
         acc += c.toString('utf8');
         if (!upgraded && acc.includes('200 Connection Established')) {
           upgraded = true;
           sock.write(
-            `GET /hmr HTTP/1.1\r\nHost: myapp.hi0.localhost:${hubPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`,
+            `GET /hmr HTTP/1.1\r\nHost: myapp.devport.localhost:${hubPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`,
           );
         } else if (acc.includes('101 Switching Protocols')) {
           sock.destroy();
@@ -491,13 +491,13 @@ test('Wave 1 *.hi0.localhost WS/HMR Upgrade + CONNECT + named aliases on browser
     assert.match(connectNamed, /200 Connection Established/);
     assert.match(connectNamed, /101 Switching Protocols/);
 
-    // 4. Container listener MUST STILL 403-block Upgrade and CONNECT to *.hi0.localhost!
+    // 4. Container listener MUST STILL 403-block Upgrade and CONNECT to *.devport.localhost!
     const containerUpgrade = await new Promise<string>((resolve, reject) => {
       const sock = netConnect({ host: '127.0.0.1', port: containerListener.port });
       let acc = '';
       sock.once('connect', () => {
         sock.write(
-          `GET http://myapp.hi0.localhost:${hubPort}/hmr HTTP/1.1\r\nHost: myapp.hi0.localhost:${hubPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`,
+          `GET http://myapp.devport.localhost:${hubPort}/hmr HTTP/1.1\r\nHost: myapp.devport.localhost:${hubPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`,
         );
       });
       sock.on('data', (c) => (acc += c.toString('utf8')));
@@ -1196,7 +1196,7 @@ test('HostEgressProxy returns 504 Gateway Timeout, destroys clientSocket, and em
       let out = '';
       sock.once('connect', () => {
         sock.write(
-          'GET http://myapp.hi0.localhost:5173/hmr HTTP/1.1\r\nHost: myapp.hi0.localhost:5173\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n',
+          'GET http://myapp.devport.localhost:5173/hmr HTTP/1.1\r\nHost: myapp.devport.localhost:5173\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n',
         );
       });
       sock.on('data', (chunk) => {
@@ -1527,7 +1527,7 @@ test('HostEgressProxy isolates throwing browserLoopbackAllow, browserLoopbackRew
       let out = '';
       sock.once('connect', () => {
         sock.write(
-          'GET http://myapp.hi0.localhost:5173/hmr HTTP/1.1\r\nHost: myapp.hi0.localhost:5173\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n',
+          'GET http://myapp.devport.localhost:5173/hmr HTTP/1.1\r\nHost: myapp.devport.localhost:5173\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n',
         );
       });
       sock.on('data', (c) => (out += c.toString('utf8')));

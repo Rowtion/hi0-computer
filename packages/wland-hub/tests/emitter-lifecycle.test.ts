@@ -405,9 +405,9 @@ test('HostEgressProxy guards post-bind server errors and socket/stream errors in
       }
     ).handleUpgrade(
       {
-        url: 'http://5173.hi0.localhost:1/',
-        headers: { host: '5173.hi0.localhost:1', upgrade: 'websocket' },
-        rawHeaders: ['Host', '5173.hi0.localhost:1', 'Upgrade', 'websocket'],
+        url: 'http://5173.devport.localhost:1/',
+        headers: { host: '5173.devport.localhost:1', upgrade: 'websocket' },
+        rawHeaders: ['Host', '5173.devport.localhost:1', 'Upgrade', 'websocket'],
       } as unknown as IncomingMessage,
       upgradeClient,
       Buffer.alloc(0),
@@ -546,8 +546,8 @@ test('DevPortProxyManager guards startHostForward server/sockets and handlePortl
       {
         method: 'GET',
         url: '/ws',
-        headers: { host: '5173.hi0.localhost:4317', origin: 'http://5173.hi0.localhost:4317' },
-        rawHeaders: ['Host', '5173.hi0.localhost:4317'],
+        headers: { host: '5173.devport.localhost:4317', origin: 'http://5173.devport.localhost:4317' },
+        rawHeaders: ['Host', '5173.devport.localhost:4317'],
       } as unknown as IncomingMessage,
       upgradeClient,
       Buffer.alloc(0),
@@ -567,8 +567,8 @@ test('DevPortProxyManager guards startHostForward server/sockets and handlePortl
       {
         method: 'GET',
         url: '/ws',
-        headers: { host: '5173.hi0.localhost:4317', origin: 'http://5173.hi0.localhost:4317' },
-        rawHeaders: ['Host', '5173.hi0.localhost:4317'],
+        headers: { host: '5173.devport.localhost:4317', origin: 'http://5173.devport.localhost:4317' },
+        rawHeaders: ['Host', '5173.devport.localhost:4317'],
       } as unknown as IncomingMessage,
       upgradeClient2,
       Buffer.alloc(0),
@@ -726,8 +726,8 @@ test('openGuestTcpTunnel keeps a zero-gap error guard across promise resolution 
         {
           method: 'GET',
           url: '/ws',
-          headers: { host: '5173.hi0.localhost:4317', origin: 'http://5173.hi0.localhost:4317' },
-          rawHeaders: ['Host', '5173.hi0.localhost:4317'],
+          headers: { host: '5173.devport.localhost:4317', origin: 'http://5173.devport.localhost:4317' },
+          rawHeaders: ['Host', '5173.devport.localhost:4317'],
         } as unknown as IncomingMessage,
         clientSock,
         Buffer.alloc(0),

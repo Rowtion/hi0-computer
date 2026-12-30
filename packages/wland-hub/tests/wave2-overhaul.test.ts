@@ -362,16 +362,17 @@ test('Wave 2: Per-Space host-browser-profile isolation, named *.hi0.localhost de
     await hub.close();
   }
 
-  // 3. Named *.hi0.localhost:<hubPort> allowlist validation
-  assert.equal(isAllowedDevPortUrl(new URL('http://3000.hi0.localhost:1108/app'), 1108), true);
-  assert.equal(isAllowedDevPortUrl(new URL('http://web-app.hi0.localhost:1108/'), 1108), true);
-  assert.equal(isAllowedDevPortUrl(new URL('http://a.hi0.localhost:1108/'), 1108), true);
+  // 3. Named *.devport.localhost:<hubPort> allowlist validation (legacy *.hi0.localhost rejected)
+  assert.equal(isAllowedDevPortUrl(new URL('http://3000.devport.localhost:1108/app'), 1108), true);
+  assert.equal(isAllowedDevPortUrl(new URL('http://web-app.devport.localhost:1108/'), 1108), true);
+  assert.equal(isAllowedDevPortUrl(new URL('http://a.devport.localhost:1108/'), 1108), true);
+  assert.equal(isAllowedDevPortUrl(new URL('http://3000.hi0.localhost:1108/app'), 1108), false);
   assert.equal(isAllowedDevPortUrl(new URL('http://hi0.localhost:1108/'), 1108), false);
-  assert.equal(isAllowedDevPortUrl(new URL('http://sub.web.hi0.localhost:1108/'), 1108), false);
-  assert.equal(isAllowedDevPortUrl(new URL('http://1108.hi0.localhost:1108/'), 1108), false);
-  assert.equal(isAllowedDevPortUrl(new URL('http://48081.hi0.localhost:1108/'), 1108), false);
-  assert.equal(isAllowedDevPortUrl(new URL('http://3000.hi0.localhost:9999/'), 1108), false);
-  assert.equal(isAllowedDevPortUrl(new URL('https://web.hi0.localhost:1108/'), 1108), false);
+  assert.equal(isAllowedDevPortUrl(new URL('http://sub.web.devport.localhost:1108/'), 1108), false);
+  assert.equal(isAllowedDevPortUrl(new URL('http://1108.devport.localhost:1108/'), 1108), false);
+  assert.equal(isAllowedDevPortUrl(new URL('http://48081.devport.localhost:1108/'), 1108), false);
+  assert.equal(isAllowedDevPortUrl(new URL('http://3000.devport.localhost:9999/'), 1108), false);
+  assert.equal(isAllowedDevPortUrl(new URL('https://web.devport.localhost:1108/'), 1108), false);
 
   // 4. thumb-cache LRU eviction enforces maxFiles and maxBytes and skips symlinks
   const thumbDir = join(tmpDir, 'thumb-cache');

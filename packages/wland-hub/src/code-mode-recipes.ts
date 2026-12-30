@@ -168,7 +168,7 @@ hi0.result({"installed": "inkscape"})`,
       '服务',
     ],
     summary:
-      'When a user asks to deploy a project without specifying where, briefly offer plain-language options: (1) local isolated preview inside Hi0 first (zero account, `<name>.hi0.localhost`, zero host pollution), or (2) publish to an external host/platform suited to the stack. For local preview: clone into `/workspace/apps/<name>`, check stack & `.env.example` (ask for required secrets rather than crashing), start the server on a free port (avoid 48080/48081/9222-9299), call `hi0.app.expose(name, port)` for a named `http://<name>.hi0.localhost:<hubPort>` URL (HTTP + WS/HMR), open it in Chromium, and self-verify with `hi0.ui.console(level="error")` + `hi0.ui.network(failed_only=True)` + `includeScreenshot=True`. For ANY external deploy CLI inside Hi0: (a) container has no Docker daemon, no systemd, and no FUSE — run services/tools as foreground/background processes (no Docker-in-Docker, systemd units, or .AppImage); (b) if a CLI uses browser OAuth redirecting to `http://localhost:<port>/...`, call `hi0.app.allow_oauth_callback(port)` before launching the auth URL in Chromium + `human_takeover(kind="login")` so the redirect safely tunnels into container `127.0.0.1:<port>` without exposing host loopback; (c) respect `networkEgress` (`all` permits public HTTPS + public SSH while blocking private LAN; `allowlist` permits allowlisted HTTP/HTTPS domains only).',
+      'When a user asks to deploy a project without specifying where, briefly offer plain-language options: (1) local isolated preview inside Hi0 first (zero account, `<name>.devport.localhost`, zero host pollution), or (2) publish to an external host/platform suited to the stack. For local preview: clone into `/workspace/apps/<name>`, check stack & `.env.example` (ask for required secrets rather than crashing), start the server on a free port (avoid 48080/48081/9222-9299), call `hi0.app.expose(name, port)` for a named `http://<name>.devport.localhost:<hubPort>` URL (HTTP + WS/HMR), open it in Chromium, and self-verify with `hi0.ui.console(level="error")` + `hi0.ui.network(failed_only=True)` + `includeScreenshot=True`. For ANY external deploy CLI inside Hi0: (a) container has no Docker daemon, no systemd, and no FUSE — run services/tools as foreground/background processes (no Docker-in-Docker, systemd units, or .AppImage); (b) if a CLI uses browser OAuth redirecting to `http://localhost:<port>/...`, call `hi0.app.allow_oauth_callback(port)` before launching the auth URL in Chromium + `human_takeover(kind="login")` so the redirect safely tunnels into container `127.0.0.1:<port>` without exposing host loopback; (c) respect `networkEgress` (`all` permits public HTTPS + public SSH while blocking private LAN; `allowlist` permits allowlisted HTTP/HTTPS domains only).',
     language: 'python',
     example: `import os, subprocess, time
 
@@ -184,7 +184,7 @@ log_file = open("/tmp/demo-app.log", "wb")
 proc = subprocess.Popen(["python3", "-m", "http.server", "5173", "--bind", "127.0.0.1"], cwd=app_dir, stdout=log_file, stderr=log_file)
 time.sleep(1.0)
 
-exposed = hi0.app.expose("demo-app", 5173)  # -> {"url": "http://demo-app.hi0.localhost:<hubPort>", ...}
+exposed = hi0.app.expose("demo-app", 5173)  # -> {"url": "http://demo-app.devport.localhost:<hubPort>", ...}
 preview_url = exposed["url"]
 
 # 2. Open in Hi0 Host GPU Browser and verify console + network + visual output

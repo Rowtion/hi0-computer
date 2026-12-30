@@ -705,7 +705,7 @@ enum NewWindowPolicy {
 
 fn match_local_hub_path(uri: &str, hub_port: u16) -> Option<&str> {
     let trimmed = uri.trim();
-    for host in ["127.0.0.1", "localhost", "hi0.localhost"] {
+    for host in ["127.0.0.1", "localhost"] {
         let prefix = format!("http://{host}:{hub_port}");
         if trimmed.len() >= prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(&prefix) {
             let rest = &trimmed[prefix.len()..];
@@ -4479,7 +4479,7 @@ mod tests {
             1108,
             true
         ));
-        assert!(is_trusted_ipc_sender_uri(
+        assert!(!is_trusted_ipc_sender_uri(
             "http://hi0.localhost:1108/",
             1108,
             true
@@ -4838,10 +4838,10 @@ mod tests {
         );
         assert_eq!(
             classify_main_frame_navigation("http://hi0.localhost:18123/", 18123, true),
-            MainFrameNavPolicy::Allow
+            MainFrameNavPolicy::OpenExternal
         );
         assert_eq!(
-            classify_main_frame_navigation("http://hi0.localhost:18123/api/status", 18123, true),
+            classify_main_frame_navigation("http://localhost:18123/api/status", 18123, true),
             MainFrameNavPolicy::Block
         );
         assert_eq!(
@@ -5042,7 +5042,7 @@ mod tests {
             NewWindowPolicy::Block
         );
         assert_eq!(
-            classify_new_window_request("http://hi0.localhost:1108/%61pi/status", 1108),
+            classify_new_window_request("http://localhost:1108/%61pi/status", 1108),
             NewWindowPolicy::Block
         );
         assert_eq!(

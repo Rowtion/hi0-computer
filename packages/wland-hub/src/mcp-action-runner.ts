@@ -28,6 +28,7 @@ import {
   type OutputOwnerInfo,
 } from './activity.js';
 import type { InputArbiter } from './arbiter.js';
+import { formatDevPortUrl } from './dev-port-proxy-security.js';
 import {
   executeArtifactMcpTool,
   type ArtifactMcpToolName,
@@ -2372,10 +2373,7 @@ export function createMcpActionRunner(deps: {
                       };
                     }
                     const hubPort = deps.getHubPort?.() ?? 0;
-                    const url =
-                      hubPort > 0
-                        ? `http://${outcome.alias}.hi0.localhost:${hubPort}`
-                        : `http://${outcome.alias}.hi0.localhost`;
+                    const url = formatDevPortUrl(outcome.alias, hubPort);
                     codeModeExposedCount += 1;
                     return {
                       id: rpcReq.id,

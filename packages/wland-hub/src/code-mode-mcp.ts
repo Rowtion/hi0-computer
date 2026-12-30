@@ -207,7 +207,7 @@ export function buildMcpServerInstructions(ctx: McpInstructionsContext = {}): st
     );
   }
   if (ctx.hubPort) {
-    envBits.push(`dev proxy: http://<port|alias>.hi0.localhost:${ctx.hubPort}`);
+    envBits.push(`dev proxy: http://<port|alias>.devport.localhost:${ctx.hubPort}`);
   }
   parts.push(`${envBits.join('; ')}.`);
 

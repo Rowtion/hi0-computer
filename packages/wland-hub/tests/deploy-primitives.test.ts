@@ -154,7 +154,7 @@ test('E2E: HostEgressProxy browser OAuth callback bridge tunnels http://localhos
   // Minimal HTTP server standing in for Hub's DevPortProxy portless handler
   const devHub = createServer((req, res) => {
     const hostHdr = String(req.headers.host ?? '').toLowerCase();
-    const label = hostHdr.split('.hi0.localhost')[0];
+    const label = hostHdr.split('.devport.localhost')[0];
     const directPort = /^\d+$/.test(label) ? Number(label) : null;
     void devPortProxy.handlePortlessHttp(req, res, { label, directPort });
   });
@@ -168,8 +168,9 @@ test('E2E: HostEgressProxy browser OAuth callback bridge tunnels http://localhos
       return {
         dialHost: '127.0.0.1',
         dialPort: hubPortRef,
-        forwardHostHeader: `${req.port}.hi0.localhost:${hubPortRef}`,
+        forwardHostHeader: `${req.port}.devport.localhost:${hubPortRef}`,
         stripOrigin: true,
+        extraHeaders: devPortProxy.buildOAuthCallbackRewriteHeaders(),
       };
     },
   });
@@ -355,7 +356,7 @@ hi0.result({"exposed": exposed, "oauth": oauth, "revoked": revoked, "unexposed":
     assert.equal(execJson.data?.exitCode, 0);
     assert.equal(execJson.data?.result?.exposed?.alias, 'my-repo');
     assert.equal(execJson.data?.result?.exposed?.port, 5173);
-    assert.equal(execJson.data?.result?.exposed?.url, `http://my-repo.hi0.localhost:${hub.port}`);
+    assert.equal(execJson.data?.result?.exposed?.url, `http://my-repo.devport.localhost:${hub.port}`);
     assert.equal(execJson.data?.result?.oauth?.port, 8980);
     assert.equal(execJson.data?.result?.oauth?.ttlSeconds, 120);
     assert.equal(execJson.data?.result?.oauth?.callbackOrigin, 'http://localhost:8980');
@@ -367,30 +368,30 @@ hi0.result({"exposed": exposed, "oauth": oauth, "revoked": revoked, "unexposed":
   }
 });
 
-test('shouldRouteAppLaunchToHostBrowser routes named *.hi0.localhost URLs returned by hi0.app.expose to Host GPU Browser', () => {
+test('shouldRouteAppLaunchToHostBrowser routes named *.devport.localhost URLs returned by hi0.app.expose to Host GPU Browser', () => {
   const allow = (u: URL) => isAllowedDevPortUrl(u, 1108);
   const byApp = shouldRouteAppLaunchToHostBrowser(
     'chromium',
-    ['http://demo-app.hi0.localhost:1108/dashboard'],
+    ['http://demo-app.devport.localhost:1108/dashboard'],
     { isAllowedLoopbackUrl: allow },
   );
   assert.deepEqual(byApp, {
     route: true,
-    url: 'http://demo-app.hi0.localhost:1108/dashboard',
+    url: 'http://demo-app.devport.localhost:1108/dashboard',
   });
 
-  const direct = shouldRouteAppLaunchToHostBrowser('http://demo-app.hi0.localhost:1108', [], {
+  const direct = shouldRouteAppLaunchToHostBrowser('http://demo-app.devport.localhost:1108', [], {
     isAllowedLoopbackUrl: allow,
   });
   assert.deepEqual(direct, {
     route: true,
-    url: 'http://demo-app.hi0.localhost:1108/',
+    url: 'http://demo-app.devport.localhost:1108/',
   });
 
   // Unrelated loopback or wrong port still refused
   const wrongPort = shouldRouteAppLaunchToHostBrowser(
     'chromium',
-    ['http://demo-app.hi0.localhost:19999/'],
+    ['http://demo-app.devport.localhost:19999/'],
     { isAllowedLoopbackUrl: allow },
   );
   assert.equal(wrongPort.route, false);

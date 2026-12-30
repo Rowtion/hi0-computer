@@ -20,31 +20,32 @@ import { ShadowCompositor } from '../src/shadow-compositor.ts';
 import { resolveAllowedShellCwd } from '../src/vm-driver.ts';
 
 test('parsePortlessHost and isValidDevPort validate portless subdomains and reserved ports', () => {
-  assert.deepEqual(parsePortlessHost('5173.hi0.localhost:1108'), {
+  assert.deepEqual(parsePortlessHost('5173.devport.localhost:1108'), {
     label: '5173',
     directPort: 5173,
     hostPort: 1108,
   });
-  assert.deepEqual(parsePortlessHost('my-app.hi0.localhost'), {
+  assert.deepEqual(parsePortlessHost('my-app.devport.localhost'), {
     label: 'my-app',
     directPort: null,
     hostPort: null,
   });
-  assert.deepEqual(parsePortlessHost('48080.hi0.localhost:1108'), {
+  assert.deepEqual(parsePortlessHost('48080.devport.localhost:1108'), {
     label: '48080',
     directPort: null,
     hostPort: 1108,
   });
-  assert.deepEqual(parsePortlessHost('48082.hi0.localhost:18789'), {
+  assert.deepEqual(parsePortlessHost('48082.devport.localhost:18789'), {
     label: '48082',
     directPort: null,
     hostPort: 18789,
   });
-  assert.equal(parsePortlessHost('5173.hi0.localhost:abc'), null);
-  assert.equal(parsePortlessHost('5173.hi0.localhost:99999'), null);
+  assert.equal(parsePortlessHost('5173.devport.localhost:abc'), null);
+  assert.equal(parsePortlessHost('5173.devport.localhost:99999'), null);
+  assert.equal(parsePortlessHost('5173.hi0.localhost:1108'), null);
   assert.equal(parsePortlessHost('127.0.0.1:1108'), null);
   assert.equal(parsePortlessHost('localhost:1108'), null);
-  assert.equal(parsePortlessHost('a.b.hi0.localhost'), null);
+  assert.equal(parsePortlessHost('a.b.devport.localhost'), null);
   assert.equal(isValidDevPort(5173), true);
   assert.equal(isValidDevPort(48080), false);
   assert.equal(isValidDevPort(48081), false);
@@ -55,7 +56,7 @@ test('parsePortlessHost and isValidDevPort validate portless subdomains and rese
   try {
     process.env.HI0_AUDIO_PORT = '49382';
     assert.equal(isValidDevPort(49382), false);
-    assert.deepEqual(parsePortlessHost('49382.hi0.localhost:18789'), {
+    assert.deepEqual(parsePortlessHost('49382.devport.localhost:18789'), {
       label: '49382',
       directPort: null,
       hostPort: 18789,
@@ -175,7 +176,7 @@ test('Portless HTTP proxy, alias routing, and host local TCP forward work end-to
     assert.equal(listJson.ok, true);
     assert.equal(listJson.ports.length, 1);
     assert.equal(listJson.ports[0].alias, 'frontend');
-    assert.equal(listJson.ports[0].portlessUrl, `http://frontend.hi0.localhost:${hub.port}`);
+    assert.equal(listJson.ports[0].portlessUrl, `http://frontend.devport.localhost:${hub.port}`);
 
     // Register custom alias "web" -> devPort
     const aliasRes = await fetch(`${hub.url}/api/dev-ports/alias`, {
@@ -185,7 +186,7 @@ test('Portless HTTP proxy, alias routing, and host local TCP forward work end-to
     });
     assert.equal(aliasRes.status, 200);
 
-    // Hit Hub with Portless Host header `web.hi0.localhost:<hubPort>` via raw http.request
+    // Hit Hub with authenticated Portless Host header `web.devport.localhost:<hubPort>` via raw http.request
     const portlessBody = await new Promise<string>((resolveBody, rejectBody) => {
       const req = http.request(
         {
@@ -193,7 +194,10 @@ test('Portless HTTP proxy, alias routing, and host local TCP forward work end-to
           port: hub.port,
           path: '/hello?x=1',
           method: 'GET',
-          headers: { Host: `web.hi0.localhost:${hub.port}` },
+          headers: {
+            Host: `web.devport.localhost:${hub.port}`,
+            ...authHeaders,
+          },
         },
         (res) => {
           let chunks = '';
@@ -214,7 +218,7 @@ test('Portless HTTP proxy, alias routing, and host local TCP forward work end-to
     assert.equal(parsedPortless.ok, true);
     assert.equal(parsedPortless.path, '/hello?x=1');
     assert.equal(parsedPortless.seenHost, `localhost:${devPort}`);
-    assert.equal(parsedPortless.forwardedHost, `web.hi0.localhost:${hub.port}`);
+    assert.equal(parsedPortless.forwardedHost, `web.devport.localhost:${hub.port}`);
 
     // Retired /api/dev-ports/forward returns 404 while Portless Host-header routing stays live
     const retiredFwdRes = await fetch(`${hub.url}/api/dev-ports/forward`, {
@@ -453,7 +457,7 @@ test('DevPortProxyManager pins Origin port to hubPort, restricts hostForward por
   hubPort = (hostServer.address() as net.AddressInfo).port;
 
   try {
-    // 1. Cross-port localhost Origin (`http://localhost:3000`) MUST be rejected with 403, while hubPort Origin succeeds
+    // 1. Cross-port localhost Origin (`http://localhost:3000`) MUST be rejected with 403, while exact devport Origin succeeds
     const crossPortStatus = await new Promise<number>((resolveStatus, rejectReq) => {
       const req = http.request(
         {
@@ -462,7 +466,7 @@ test('DevPortProxyManager pins Origin port to hubPort, restricts hostForward por
           path: '/cookies',
           method: 'GET',
           headers: {
-            Host: `web.hi0.localhost:${hubPort}`,
+            Host: `web.devport.localhost:${hubPort}`,
             Origin: 'http://localhost:3000',
           },
         },
@@ -484,8 +488,8 @@ test('DevPortProxyManager pins Origin port to hubPort, restricts hostForward por
           path: '/cookies',
           method: 'GET',
           headers: {
-            Host: `web.hi0.localhost:${hubPort}`,
-            Origin: `http://127.0.0.1:${hubPort}`,
+            Host: `web.devport.localhost:${hubPort}`,
+            Origin: `http://web.devport.localhost:${hubPort}`,
           },
         },
         (res) => {
@@ -511,7 +515,8 @@ test('DevPortProxyManager pins Origin port to hubPort, restricts hostForward por
           path: '/upload',
           method: 'POST',
           headers: {
-            Host: `missing-app.hi0.localhost:${hubPort}`,
+            Host: `missing-app.devport.localhost:${hubPort}`,
+            Origin: `http://missing-app.devport.localhost:${hubPort}`,
             'Content-Type': 'application/octet-stream',
             'Content-Length': 1024,
           },
@@ -536,7 +541,7 @@ test('DevPortProxyManager pins Origin port to hubPort, restricts hostForward por
         port: hubPort,
         path: '/slow',
         method: 'GET',
-        headers: { Host: `web.hi0.localhost:${hubPort}` },
+        headers: { Host: `web.devport.localhost:${hubPort}`, 'Sec-Fetch-Site': 'same-origin' },
       });
       req.on('error', () => {});
       req.end();
@@ -555,7 +560,7 @@ test('DevPortProxyManager pins Origin port to hubPort, restricts hostForward por
     const badWsUpgrade = await new Promise<string>((resolveLine, rejectSock) => {
       const sock = net.createConnection({ host: '127.0.0.1', port: hubPort }, () => {
         sock.write(
-          `GET /hmr HTTP/1.1\r\nHost: web.hi0.localhost:${hubPort}\r\nOrigin: http://localhost:3000\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`,
+          `GET /hmr HTTP/1.1\r\nHost: web.devport.localhost:${hubPort}\r\nOrigin: http://localhost:3000\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`,
         );
       });
       sock.once('data', (c) => {
@@ -569,7 +574,7 @@ test('DevPortProxyManager pins Origin port to hubPort, restricts hostForward por
     const okWsUpgrade = await new Promise<string>((resolveData, rejectSock) => {
       const sock = net.createConnection({ host: '127.0.0.1', port: hubPort }, () => {
         sock.write(
-          `GET /hmr HTTP/1.1\r\nHost: web.hi0.localhost:${hubPort}\r\nOrigin: http://web.hi0.localhost:${hubPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`,
+          `GET /hmr HTTP/1.1\r\nHost: web.devport.localhost:${hubPort}\r\nOrigin: http://web.devport.localhost:${hubPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`,
         );
       });
       let acc = '';
@@ -653,7 +658,7 @@ test('DevPortProxyManager returns HTTP 504 and destroys tunnel socket when guest
           port: hubPort,
           path: '/hang',
           method: 'GET',
-          headers: { Host: `stalled.hi0.localhost:${hubPort}` },
+          headers: { Host: `stalled.devport.localhost:${hubPort}`, 'Sec-Fetch-Site': 'same-origin' },
         },
         (res) => {
           let body = '';
@@ -726,11 +731,12 @@ test('DevPortProxyManager destroys proxyReq and upstream tunnel when piped POST 
   fakeReq.method = 'POST';
   fakeReq.url = '/upload';
   fakeReq.headers = {
-    host: 'upload.hi0.localhost:1108',
+    host: 'upload.devport.localhost:1108',
+    origin: 'http://upload.devport.localhost:1108',
     'content-type': 'application/octet-stream',
     'content-length': '1024',
   };
-  fakeReq.rawHeaders = ['Host', 'upload.hi0.localhost:1108', 'Content-Length', '1024'];
+  fakeReq.rawHeaders = ['Host', 'upload.devport.localhost:1108', 'Origin', 'http://upload.devport.localhost:1108', 'Content-Length', '1024'];
 
   const fakeRes = new EventEmitter() as EventEmitter & {
     headersSent: boolean;
@@ -756,7 +762,7 @@ test('DevPortProxyManager destroys proxyReq and upstream tunnel when piped POST 
     const handlePromise = proxy.handlePortlessHttp(
       fakeReq as unknown as http.IncomingMessage,
       fakeRes as unknown as http.ServerResponse,
-      parsePortlessHost('upload.hi0.localhost:1108')!,
+      parsePortlessHost('upload.devport.localhost:1108')!,
     );
 
     // Wait for tunnel to open and piping to begin, then emit an error on the incoming POST stream
@@ -847,7 +853,7 @@ test('DevPortProxyManager reuses pooled keep-alive CONNECT tunnels across sequen
             port: hubPort,
             path: `/asset-${i}.js`,
             method: 'GET',
-            headers: { Host: `${devPort}.hi0.localhost:${hubPort}` },
+            headers: { Host: `${devPort}.devport.localhost:${hubPort}`, 'Sec-Fetch-Site': 'same-origin' },
           },
           (res) => {
             let body = '';
@@ -939,7 +945,7 @@ test('DevPortProxyManager enforces maxSockets and maxFreeSockets per port and ev
           port: hubPort,
           path,
           method: 'GET',
-          headers: { Host: `${devPort}.hi0.localhost:${hubPort}` },
+          headers: { Host: `${devPort}.devport.localhost:${hubPort}`, 'Sec-Fetch-Site': 'same-origin' },
         },
         (res) => {
           res.resume();
@@ -1068,7 +1074,10 @@ test('DevPortProxyManager retries stale pooled tunnel once for GET and HEAD and 
 
   const sendReq = (method: string, path: string, body?: string) =>
     new Promise<{ status: number; body: string }>((resolveRes, rejectReq) => {
-      const headers: http.OutgoingHttpHeaders = { Host: `${devPort}.hi0.localhost:${hubPort}` };
+      const headers: http.OutgoingHttpHeaders = {
+        Host: `${devPort}.devport.localhost:${hubPort}`,
+        Origin: `http://${devPort}.devport.localhost:${hubPort}`,
+      };
       if (body !== undefined) {
         headers['Content-Length'] = Buffer.byteLength(body);
       }
@@ -1198,7 +1207,7 @@ test('DevPortProxyManager allocates dedicated tunnels for handlePortlessUpgrade 
           port: hubPort,
           path: '/http',
           method: 'GET',
-          headers: { Host: `${targetPort}.hi0.localhost:${hubPort}` },
+          headers: { Host: `${targetPort}.devport.localhost:${hubPort}`, 'Sec-Fetch-Site': 'same-origin' },
         },
         (res) => {
           res.resume();
@@ -1214,7 +1223,7 @@ test('DevPortProxyManager allocates dedicated tunnels for handlePortlessUpgrade 
     const wsPayload = await new Promise<string>((resolveWs, rejectWs) => {
       const sock = net.createConnection({ host: '127.0.0.1', port: hubPort }, () => {
         sock.write(
-          `GET /ws HTTP/1.1\r\nHost: ${targetPort}.hi0.localhost:${hubPort}\r\nOrigin: http://${targetPort}.hi0.localhost:${hubPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`,
+          `GET /ws HTTP/1.1\r\nHost: ${targetPort}.devport.localhost:${hubPort}\r\nOrigin: http://${targetPort}.devport.localhost:${hubPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`,
         );
       });
       let acc = '';
@@ -1582,7 +1591,7 @@ test('DevPortProxyManager enforces poolMaxQueueSize (503), poolQueueTimeoutMs (5
           port: hubPort,
           path,
           method: 'GET',
-          headers: { Host: `${devPort}.hi0.localhost:${hubPort}` },
+          headers: { Host: `${devPort}.devport.localhost:${hubPort}`, 'Sec-Fetch-Site': 'same-origin' },
         },
         (res) => {
           let body = '';
@@ -1635,7 +1644,7 @@ test('DevPortProxyManager enforces poolMaxQueueSize (503), poolQueueTimeoutMs (5
       port: hubPort,
       path: '/queued-abort',
       method: 'GET',
-      headers: { Host: `${devPort}.hi0.localhost:${hubPort}` },
+      headers: { Host: `${devPort}.devport.localhost:${hubPort}`, 'Sec-Fetch-Site': 'same-origin' },
     });
     abortedReq.on('error', () => {
       // Expected on client-initiated destroy
@@ -1737,7 +1746,7 @@ test('DevPortProxyManager settles premature proxyRes close, resets activeRequest
           port: hubPort,
           path: '/truncated',
           method: 'GET',
-          headers: { Host: `${devPort}.hi0.localhost:${hubPort}` },
+          headers: { Host: `${devPort}.devport.localhost:${hubPort}`, 'Sec-Fetch-Site': 'same-origin' },
         },
         (res) => {
           res.resume();

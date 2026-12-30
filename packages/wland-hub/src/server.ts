@@ -66,9 +66,20 @@ import {
 import { DeclaredOutputsStore } from './declared-outputs.js';
 import {
   DevPortProxyManager,
-  parsePortlessHost,
   resolveDevPortsConfigPath,
 } from './dev-port-proxy.js';
+import {
+  createDevPortProxyGate,
+  formatDevPortHost,
+  formatDevPortUrl,
+  hasMatchingCookieValue,
+  HUB_SESSION_COOKIE_NAME,
+  isAllowedDevPortUrl,
+  isLocalHubHost,
+  timingSafeTokenMatch,
+} from './dev-port-proxy-security.js';
+
+export { isAllowedDevPortUrl };
 import { DisplayMux } from './display-mux.js';
 import { parseDisplayViewerQueryOptions } from './display/display-surface-filter.js';
 import {
@@ -353,30 +364,6 @@ export function isAllowedViewerApiRoute(
   return false;
 }
 
-/**
- * Validate whether a Host Browser URL targets a permitted `<port|alias>.hi0.localhost:<hubPort>`
- * dev-port proxy endpoint (blocking bare `hi0.localhost`, Hub's own port, and launcher port 48081).
- */
-export function isAllowedDevPortUrl(u: URL, hubPort: number): boolean {
-  if (u.protocol !== 'http:') return false;
-  if (!hubPort || Number(u.port) !== hubPort) return false;
-  const lowerHost = u.hostname.toLowerCase();
-  if (!lowerHost.endsWith('.hi0.localhost')) return false;
-  const label = lowerHost.slice(0, -'.hi0.localhost'.length);
-  if (!label || label.includes('.')) return false;
-  if (/^\d+$/.test(label)) {
-    const guestPort = Number(label);
-    return (
-      Number.isInteger(guestPort) &&
-      guestPort >= 1 &&
-      guestPort <= 65535 &&
-      guestPort !== hubPort &&
-      guestPort !== 48081
-    );
-  }
-  return /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/.test(label);
-}
-
 const execFileAsync = promisify(execFile);
 
 function seedSpaceDirectory(spaceDir: string): void {
@@ -582,9 +569,7 @@ function parseCsvList(raw: string | undefined): string[] {
 
 function matchesHostPattern(hostname: string, extraPatterns: readonly string[]): boolean {
   const lower = hostname.toLowerCase();
-  if (lower === '127.0.0.1' || lower === 'localhost' || lower === '::1' || lower === 'hi0.localhost') {
-    return true;
-  }
+  if (isLocalHubHost(lower)) return true;
   for (const pat of extraPatterns) {
     if (pat === '*') return true;
     if (pat.startsWith('.')) {
@@ -634,11 +619,7 @@ function parseStrictHostHeader(
     if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) return null;
     port = parsedPort;
   }
-  const isLoopback =
-    hostname === '127.0.0.1' ||
-    hostname === 'localhost' ||
-    hostname === '::1' ||
-    hostname === 'hi0.localhost';
+  const isLoopback = isLocalHubHost(hostname);
   return { hostname, port, isLoopback };
 }
 
@@ -660,12 +641,7 @@ function isAllowedOrigin(
         : 80;
     // Localhost origins MUST match this Hub's exact bound port (prevents cross-port CSRF/WS hijacking
     // from untrusted dev servers running on other local ports, e.g. 127.0.0.1:3000).
-    if (
-      lowerHost === '127.0.0.1' ||
-      lowerHost === 'localhost' ||
-      lowerHost === '::1' ||
-      lowerHost === 'hi0.localhost'
-    ) {
+    if (isLocalHubHost(lowerHost)) {
       if (serverPort > 0 && effectivePort === serverPort) return true;
       const devConsolePort = Number(process.env.HI0_CONSOLE_PORT ?? '');
       if (Number.isInteger(devConsolePort) && devConsolePort > 0 && effectivePort === devConsolePort) {
@@ -694,7 +670,7 @@ function isAllowedOrigin(
 /**
  * Strict DNS-rebinding & host-header-smuggling guard (explicit Host allowlist + exact port check):
  * - Rejects missing/empty/malformed Host headers (fail-closed, never relies on `Origin == Host`).
- * - Built-in loopback hosts (`127.0.0.1`, `localhost`, `[::1]`, `hi0.localhost`) must match
+ * - Built-in loopback hosts (`127.0.0.1`, `localhost`, `[::1]`) must match
  *   this Hub's exact bound port (or `HI0_CONSOLE_PORT` / explicit `extraAllowedHosts`).
  */
 function isAllowedHost(
@@ -727,29 +703,6 @@ function isAllowedHost(
     }
   }
   return false;
-}
-
-const HUB_SESSION_COOKIE_NAME = 'hi0_session';
-
-function parseCookieValue(cookieHeader: string | undefined, name: string): string | null {
-  if (!cookieHeader) return null;
-  for (const part of cookieHeader.split(';')) {
-    const eqIdx = part.indexOf('=');
-    if (eqIdx <= 0) continue;
-    const key = part.slice(0, eqIdx).trim();
-    if (key === name) {
-      const val = part.slice(eqIdx + 1).trim();
-      if (val) return val;
-    }
-  }
-  return null;
-}
-
-function timingSafeTokenMatch(expected: string, candidate: string | null | undefined): boolean {
-  if (!candidate || !expected) return false;
-  const a = Buffer.from(expected, 'utf8');
-  const b = Buffer.from(candidate, 'utf8');
-  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 const MAX_JSON_BODY_BYTES = 8 * 1024 * 1024;
@@ -841,11 +794,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
       : envSessionToken.length >= 32
         ? envSessionToken
         : randomBytes(32).toString('hex');
+  const devPortAuthToken = randomBytes(32).toString('hex');
   const buildSessionSetCookieHeader = (): string =>
     `${HUB_SESSION_COOKIE_NAME}=${sessionToken}; Path=/; HttpOnly; SameSite=Strict`;
   const hasValidHubSession = (req: IncomingMessage, url?: URL): boolean => {
-    const cookieTok = parseCookieValue(req.headers.cookie, HUB_SESSION_COOKIE_NAME);
-    if (timingSafeTokenMatch(sessionToken, cookieTok)) return true;
+    if (hasMatchingCookieValue(req.headers.cookie, HUB_SESSION_COOKIE_NAME, sessionToken)) {
+      return true;
+    }
     const hdrTok =
       typeof req.headers['x-hi0-session-token'] === 'string'
         ? req.headers['x-hi0-session-token'].trim()
@@ -1453,7 +1408,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     if (!hubPort || !Number.isInteger(guestPort) || guestPort < 1 || guestPort > 65535) return null;
     if (guestPort === hubPort || guestPort === 48081) return null;
     const cleanSuffix = suffix.startsWith('/') ? suffix : `/${suffix}`;
-    return `http://${guestPort}.hi0.localhost:${hubPort}${cleanSuffix}`;
+    return formatDevPortUrl(guestPort, hubPort, cleanSuffix);
   };
 
   const isAllowedHostBrowserLoopbackUrl = (u: URL): boolean =>
@@ -1483,8 +1438,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
         return {
           dialHost: '127.0.0.1',
           dialPort: hubPort,
-          forwardHostHeader: `${req.port}.hi0.localhost:${hubPort}`,
+          forwardHostHeader: formatDevPortHost(req.port, hubPort),
           stripOrigin: true,
+          extraHeaders: devPortProxyRef?.buildOAuthCallbackRewriteHeaders(),
         };
       },
     });
@@ -3470,21 +3426,23 @@ export async function createHubServer(options: HubServerOptions = {}) {
     pathname === '/api/mcp/prompts' ||
     pathname === '/api/mcp/prompts/get';
 
+  const devPortGate = createDevPortProxyGate({
+    sessionToken,
+    devPortAuthToken,
+    hasValidHubSession,
+    validateViewerToken: (tok) => Boolean(mcpViewerGrants.validate(tok)),
+    isAuthorizedOAuthCallbackRewrite: (req, parsed) =>
+      devPortProxy.isAuthorizedOAuthCallbackRewrite(req, parsed),
+    handlePortlessHttp: (req, res, parsed, authCtx) =>
+      devPortProxy.handlePortlessHttp(req, res, parsed, authCtx),
+    handlePortlessUpgrade: (req, socket, head, parsed, authCtx) =>
+      devPortProxy.handlePortlessUpgrade(req, socket, head, parsed, authCtx),
+    sendJson,
+  });
+
   const handleHttpRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    // Portless-style `<name|port>.hi0.localhost:<hubPort>` requests bypass Hub control APIs
-    // and proxy directly to the matching guest dev server over the loopback CONNECT tunnel.
     const activePort = actualPort ?? port;
-    const portlessTarget = parsePortlessHost(req.headers.host);
-    if (portlessTarget) {
-      if (
-        activePort > 0 &&
-        typeof portlessTarget.hostPort === 'number' &&
-        portlessTarget.hostPort !== activePort
-      ) {
-        sendJson(res, 403, { ok: false, error: 'Forbidden host or origin' });
-        return;
-      }
-      await devPortProxy.handlePortlessHttp(req, res, portlessTarget);
+    if (await devPortGate.tryHandleHttp(req, res, activePort)) {
       return;
     }
 
@@ -4429,7 +4387,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       sendJson(res, outcome.ok ? 200 : 400, {
         ...outcome,
         ...(outcome.ok && outcome.alias
-          ? { portlessUrl: `http://${outcome.alias}.hi0.localhost:${actualPort ?? port}` }
+          ? { portlessUrl: formatDevPortUrl(outcome.alias, actualPort ?? port) }
           : {}),
       });
       return;
@@ -6135,20 +6093,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
       subsystem: 'hub-server',
       operation: 'http-upgrade',
     });
-    // Route WebSocket upgrades (e.g. Vite / Next.js HMR) for `<name|port>.hi0.localhost` directly to guest dev server
+    // Route WebSocket upgrades (e.g. Vite / Next.js HMR) for `<name|port>.devport.localhost` via security gate
     const activePort = actualPort ?? port;
-    const portlessTarget = parsePortlessHost(req.headers.host);
-    if (portlessTarget) {
-      if (
-        activePort > 0 &&
-        typeof portlessTarget.hostPort === 'number' &&
-        portlessTarget.hostPort !== activePort
-      ) {
-        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-        socket.destroy();
-        return;
-      }
-      void devPortProxy.handlePortlessUpgrade(req, socket, head, portlessTarget);
+    if (devPortGate.tryHandleUpgrade(req, socket, head, activePort)) {
       return;
     }
 
@@ -6496,6 +6443,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     port: actualPort,
     url: `http://${host}:${actualPort}`,
     sessionToken,
+    devPortAuthToken,
     previewPort: previewInfo.port,
     previewOrigin: previewInfo.origin,
     arbiter,

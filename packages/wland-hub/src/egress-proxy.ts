@@ -9,6 +9,7 @@ import {
 import { BlockList, connect as netConnect, isIP, type Socket } from 'node:net';
 import { networkInterfaces, type NetworkInterfaceInfo } from 'node:os';
 import type { Duplex } from 'node:stream';
+import { DEV_PORT_HOST_RE } from './dev-port-proxy-security.js';
 import {
   guardProxySocket,
   listenServerSafely,
@@ -251,8 +252,6 @@ const BLOCKED_REBIND_DOMAINS = [
   'localtest.me',
   'lvh.me',
 ] as const;
-
-const DEV_PORT_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\.hi0\.localhost$/;
 
 const FAKE_IP_TUN_NAME_RE = /^(?:utun|tun|meta|clash|surge|wintun|sing)/i;
 
@@ -858,14 +857,11 @@ export type BrowserLoopbackAllowFn = (req: {
 }) => boolean;
 
 interface BrowserLoopbackRewriteResult {
-  /** Always loopback IP hosting Hi0's controlled DevPortProxy endpoint (never direct host target). */
   dialHost: '127.0.0.1';
-  /** Controlled host port to dial (e.g. Hi0 Hub port serving DevPortProxy). */
   dialPort: number;
-  /** Upstream Host header selecting the guest dev port (e.g. `8976.hi0.localhost:1108`). */
   forwardHostHeader: string;
-  /** Strip browser Origin/Authorization headers (e.g. cross-origin OAuth redirects sending Origin: null). */
   stripOrigin?: boolean;
+  extraHeaders?: Record<string, string>;
 }
 
 export type BrowserLoopbackRewriteFn = (req: {
@@ -886,7 +882,7 @@ export interface HostEgressProxyOptions {
   /**
    * Optional narrow L7 allowlist predicate evaluated ONLY on the `browser` listener
    * for controlled loopback previews (`127.0.0.1:<previewPort>` GET/HEAD) and
-   * container dev-port proxies (`<port|alias>.hi0.localhost:<hubPort>` HTTP/WS/CONNECT).
+   * container dev-port proxies (`<port|alias>.devport.localhost:<hubPort>` HTTP/WS/CONNECT).
    * Never applies to the container listener.
    */
   browserLoopbackAllow?: BrowserLoopbackAllowFn;
@@ -2284,11 +2280,10 @@ export class HostEgressProxy {
       ) {
         continue;
       }
-      if (browserRewrite?.stripOrigin && (lk === 'origin' || lk === 'authorization')) {
-        continue;
-      }
+      if (browserRewrite?.stripOrigin && (lk === 'origin' || lk === 'authorization' || lk === 'sec-fetch-site' || lk === 'referer')) continue;
       outHeaders[k] = v;
     }
+    if (browserRewrite?.extraHeaders) Object.assign(outHeaders, browserRewrite.extraHeaders);
     const dialPort = browserRewrite ? browserRewrite.dialPort : port;
     outHeaders.host = browserRewrite
       ? browserRewrite.forwardHostHeader
