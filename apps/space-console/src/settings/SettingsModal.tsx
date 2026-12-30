@@ -70,7 +70,10 @@ import { DataBackupSettingsSection } from './DataBackupSettingsSection';
 import { buildPrefilledIssueUrl, HI0_DOCS_URL } from './diagnostics-helpers';
 import { ExternalAgentAccessRow } from './ExternalAgentAccessRow';
 import { ExternalMcpSettingsSection } from './ExternalMcpSettingsSection';
-import { NetworkSettingsSection } from './NetworkSettingsSection';
+import {
+  NetworkSettingsSection,
+  type NetworkProxyDraftActions,
+} from './NetworkSettingsSection';
 import { VoiceAndOrbSettingsSection } from './VoiceAndOrbSettingsSection';
 import { WallpaperSettingsSection } from './WallpaperSettingsSection';
 import { UninstallSection } from './UninstallSection';
@@ -241,6 +244,11 @@ export function SettingsModal({
   const [clearBrowserConfirmOpen, setClearBrowserConfirmOpen] = useState(false);
   const [clearingBrowserData, setClearingBrowserData] = useState(false);
   const [browserClearStatus, setBrowserClearStatus] = useState<'idle' | 'done' | 'error'>('idle');
+  const [networkProxyDirty, setNetworkProxyDirty] = useState(false);
+  const [pendingProxyLeave, setPendingProxyLeave] = useState<
+    { type: 'close' } | { type: 'navigate'; route: SettingsRouteId } | null
+  >(null);
+  const [savingPendingProxy, setSavingPendingProxy] = useState(false);
   const [isLocalMode, setIsLocalMode] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<Hi0UpdateInfo | null>(initialUpdateInfo);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -255,6 +263,7 @@ export function SettingsModal({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const clearBrowserTriggerRef = useRef<HTMLButtonElement | null>(null);
   const resetTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const networkProxyDraftActionsRef = useRef<NetworkProxyDraftActions | null>(null);
 
   const maintenanceBusy = resetting || restarting || pausing || resuming;
 
@@ -432,6 +441,21 @@ export function SettingsModal({
     }
   }, [announce, notifyWarning, t]);
 
+  const requestCloseSettings = useCallback(() => {
+    if (route === 'network' && networkProxyDirty) {
+      setPendingProxyLeave({ type: 'close' });
+      return;
+    }
+    onOpenChange(false);
+  }, [networkProxyDirty, onOpenChange, route]);
+
+  useEscapeLayer(
+    open && Boolean(pendingProxyLeave),
+    ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM,
+    () => {
+      if (!savingPendingProxy) setPendingProxyLeave(null);
+    },
+  );
   useEscapeLayer(
     open && clearBrowserConfirmOpen,
     ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM,
@@ -459,13 +483,16 @@ export function SettingsModal({
     ) {
       return false;
     }
-    onOpenChange(false);
+    requestCloseSettings();
   });
 
   useEffect(() => {
     if (!open) {
       setResetConfirmOpen(false);
       setClearBrowserConfirmOpen(false);
+      setPendingProxyLeave(null);
+      setSavingPendingProxy(false);
+      setNetworkProxyDirty(false);
       setBrowserClearStatus('idle');
     }
   }, [open]);
@@ -481,9 +508,52 @@ export function SettingsModal({
       ? t('settings.about.rowTitleUnified')
       : t('settings.unifiedTitle');
 
-  const navigate = useCallback((next: SettingsRouteId) => {
-    setRoute(resolveVisibleRoute(next));
-  }, []);
+  const navigate = useCallback(
+    (next: SettingsRouteId) => {
+      const resolved = resolveVisibleRoute(next);
+      if (route === 'network' && resolved !== 'network' && networkProxyDirty) {
+        setPendingProxyLeave({ type: 'navigate', route: resolved });
+        return;
+      }
+      setRoute(resolved);
+    },
+    [networkProxyDirty, route],
+  );
+
+  const executePendingProxyLeave = useCallback(
+    (pending: { type: 'close' } | { type: 'navigate'; route: SettingsRouteId }) => {
+      setPendingProxyLeave(null);
+      setNetworkProxyDirty(false);
+      if (pending.type === 'close') {
+        onOpenChange(false);
+      } else {
+        setRoute(pending.route);
+      }
+    },
+    [onOpenChange],
+  );
+
+  const handleDiscardPendingProxyLeave = useCallback(() => {
+    if (!pendingProxyLeave || savingPendingProxy) return;
+    networkProxyDraftActionsRef.current?.discard();
+    executePendingProxyLeave(pendingProxyLeave);
+  }, [executePendingProxyLeave, pendingProxyLeave, savingPendingProxy]);
+
+  const handleSavePendingProxyLeave = useCallback(async () => {
+    if (!pendingProxyLeave || savingPendingProxy) return;
+    const pending = pendingProxyLeave;
+    setSavingPendingProxy(true);
+    try {
+      const ok = await networkProxyDraftActionsRef.current?.save();
+      if (ok) {
+        executePendingProxyLeave(pending);
+      } else {
+        setPendingProxyLeave(null);
+      }
+    } finally {
+      setSavingPendingProxy(false);
+    }
+  }, [executePendingProxyLeave, pendingProxyLeave, savingPendingProxy]);
 
   const effectiveThemePref: ThemePreference = themePreference ?? theme;
   const themeLabel =
@@ -585,7 +655,7 @@ export function SettingsModal({
             variant="ghost"
             size="sm"
             className="hi0-macset__back-crumb"
-            onClick={() => setRoute(backTargetRoute)}
+            onClick={() => navigate(backTargetRoute)}
           >
             <ChevronLeft size={14} aria-hidden="true" />
             <span>{backTargetLabel}</span>
@@ -604,7 +674,7 @@ export function SettingsModal({
       companionOpen={companionOpen}
       companionSide={companionSide}
       onFocus={onFocus}
-      onClose={() => onOpenChange(false)}
+      onClose={requestCloseSettings}
       closeAriaLabel={t('settings.closeAria')}
     >
         <div className="hi0-macset">
@@ -927,11 +997,112 @@ export function SettingsModal({
 
                   {/* Network & Firewall */}
                   {currentRoute === 'network' ? (
-                    <NetworkSettingsSection
-                      active={open && currentRoute === 'network'}
-                      restarting={restarting}
-                      onRestartVm={onRestartVm}
-                    />
+                    <>
+                      <NetworkSettingsSection
+                        active={open && currentRoute === 'network'}
+                        restarting={restarting}
+                        onRestartVm={onRestartVm}
+                        onProxyDirtyChange={setNetworkProxyDirty}
+                        proxyDraftActionsRef={networkProxyDraftActionsRef}
+                      />
+                      <OverlayDialog
+                        open={Boolean(pendingProxyLeave)}
+                        onOpenChange={(nextOpen) => {
+                          if (!nextOpen && !savingPendingProxy) {
+                            setPendingProxyLeave(null);
+                          }
+                        }}
+                        role="alertdialog"
+                        aria-labelledby="hi0-proxy-unsaved-title"
+                        aria-describedby="hi0-proxy-unsaved-desc"
+                        asChild
+                      >
+                        <m.div
+                          key="overlay-proxy-unsaved-confirm"
+                          className="hi0-macset__confirm-overlay arc-ui"
+                          initial={{ opacity: 0 }}
+                          animate={{ opacity: 1 }}
+                          exit={{ opacity: 0 }}
+                          transition={{ duration: reducedMotion ? 0 : motionTokens.duration.fast }}
+                          onPointerDown={(ev) => {
+                            if (ev.target === ev.currentTarget && !savingPendingProxy) {
+                              setPendingProxyLeave(null);
+                            }
+                          }}
+                        >
+                          <m.div
+                            className="hi0-macset__confirm-dialog hi0-macset__inline-confirm"
+                            data-testid="proxy-unsaved-confirm-dialog"
+                            initial={
+                              reducedMotion ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.97 }
+                            }
+                            animate={{ opacity: 1, y: 0, scale: 1 }}
+                            exit={
+                              reducedMotion ? { opacity: 0 } : { opacity: 0, y: 4, scale: 0.98 }
+                            }
+                            transition={
+                              reducedMotion
+                                ? { duration: 0 }
+                                : {
+                                    default: motionTokens.spring.smooth,
+                                    opacity: {
+                                      duration: motionTokens.duration.fast,
+                                      ease: [...motionTokens.ease.enter],
+                                    },
+                                  }
+                            }
+                          >
+                            <div className="hi0-macset__inline-confirm-head">
+                              <span className="hi0-macset__inline-confirm-ico" aria-hidden="true">
+                                <AlertTriangle size={15} />
+                              </span>
+                              <div className="hi0-macset__inline-confirm-copy">
+                                <strong
+                                  id="hi0-proxy-unsaved-title"
+                                  className="hi0-macset__inline-confirm-title"
+                                >
+                                  {t('settings.network.proxyUnsavedConfirmTitle')}
+                                </strong>
+                                <p
+                                  id="hi0-proxy-unsaved-desc"
+                                  className="hi0-macset__inline-confirm-desc"
+                                >
+                                  {t('settings.network.proxyUnsavedConfirmDesc')}
+                                </p>
+                              </div>
+                            </div>
+                            <div className="hi0-macset__inline-confirm-actions">
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={savingPendingProxy}
+                                onClick={() => setPendingProxyLeave(null)}
+                              >
+                                {t('settings.network.proxyUnsavedConfirmStay')}
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                disabled={savingPendingProxy}
+                                onClick={handleDiscardPendingProxyLeave}
+                              >
+                                {t('settings.network.proxyUnsavedConfirmDiscard')}
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="primary"
+                                loading={savingPendingProxy}
+                                onClick={() => {
+                                  void handleSavePendingProxyLeave();
+                                }}
+                              >
+                                {t('settings.network.proxyUnsavedConfirmSave')}
+                              </Button>
+                            </div>
+                          </m.div>
+                        </m.div>
+                      </OverlayDialog>
+                    </>
                   ) : null}
 
                   {/* Reset & Maintenance (4 aligned rows, zero developer voice-replay bloat) */}

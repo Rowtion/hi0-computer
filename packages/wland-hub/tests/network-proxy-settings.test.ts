@@ -622,109 +622,232 @@ test('testProxyConnection and POST /api/system/network/proxy-test classify healt
     });
     assert.equal(badPut.status, 400);
 
-    // 7. PUT & GET /api/system/preferences redact user:pass@ in HTTP responses while keeping
-    //    real credentials in runtime config, round-trip updates, proxy-test, and across restart
+    // 7. PUT & GET /api/system/preferences strip user:pass@ from proxyUrl and return
+    //    proxyHasAuth + proxyUsername while keeping real credentials in runtime config,
+    //    host/port edits, proxy-test, and across restart
     const authenticatedProxyUrl = `http://corpuser:ValidPass99@127.0.0.1:${authProxy.port}`;
-    const expectedRedactedProxyUrl = `http://***@127.0.0.1:${authProxy.port}`;
-
-    const goodPut = await fetch(`${hub.url}/api/system/preferences`, {
-      method: 'PUT',
-      headers: authHeaders,
-      body: JSON.stringify({
-        network: {
-          proxyMode: 'custom',
-          proxyUrl: authenticatedProxyUrl,
-          proxyBypass: 'localhost, 127.0.0.1, ::1',
-        },
-      }),
+    const expectedCleanProxyUrl = `http://127.0.0.1:${authProxy.port}`;
+    const secondAuthProxy = await startMockProxy({
+      requireAuth: `Basic ${Buffer.from('corpuser:ValidPass99').toString('base64')}`,
+      mockConnectOk: true,
     });
-    assert.equal(goodPut.status, 200);
-    const goodPutRaw = await goodPut.text();
-    assert.ok(!goodPutRaw.includes('ValidPass99'), 'PUT response must not leak proxy password');
-    assert.ok(!goodPutRaw.includes('corpuser:'), 'PUT response must not leak proxy username');
-    const goodPutJson = JSON.parse(goodPutRaw) as { preferences: SystemPreferences };
-    assert.equal(goodPutJson.preferences.network.proxyUrl, expectedRedactedProxyUrl);
-    assert.equal(getRuntimeProxyConfig().mode, 'custom');
-    assert.equal(getRuntimeProxyConfig().proxyUrl, authenticatedProxyUrl);
 
-    // GET /api/system/preferences also redacts credentials
-    const getPrefsRes = await fetch(`${hub.url}/api/system/preferences`, { headers: authHeaders });
-    const getPrefsRaw = await getPrefsRes.text();
-    assert.ok(!getPrefsRaw.includes('ValidPass99'), 'GET /api/system/preferences must redact password');
-    assert.ok(!getPrefsRaw.includes('corpuser:'), 'GET /api/system/preferences must redact username');
-    const getPrefsJson = JSON.parse(getPrefsRaw) as { preferences: SystemPreferences };
-    assert.equal(getPrefsJson.preferences.network.proxyUrl, expectedRedactedProxyUrl);
-
-    // Clicking Test Connection with the redacted URL uses the saved credentials
-    const redactedTestRes = await fetch(`${hub.url}/api/system/network/proxy-test`, {
-      method: 'POST',
-      headers: authHeaders,
-      body: JSON.stringify({
-        proxyMode: 'custom',
-        proxyUrl: expectedRedactedProxyUrl,
-        proxyBypass: 'localhost, 127.0.0.1, ::1',
-      }),
-    });
-    const redactedTestJson = (await redactedTestRes.json()) as Record<string, unknown>;
-    assert.equal(redactedTestJson.ok, true);
-    assert.equal(redactedTestJson.usedProxy, true);
-
-    // Updating proxyBypass while submitting back the redacted proxyUrl preserves stored credentials
-    const bypassPut = await fetch(`${hub.url}/api/system/preferences`, {
-      method: 'PUT',
-      headers: authHeaders,
-      body: JSON.stringify({
-        network: {
-          proxyMode: 'custom',
-          proxyUrl: expectedRedactedProxyUrl,
-          proxyBypass: 'localhost, 127.0.0.1, ::1, *.corp.internal',
-        },
-      }),
-    });
-    assert.equal(bypassPut.status, 200);
-    assert.equal(getRuntimeProxyConfig().proxyUrl, authenticatedProxyUrl);
-
-    await hub.close();
-
-    // Restart hub with same baseDataDir and verify persisted preferences survive & stay redacted on GET
-    const restartedHub = await createHubServer({
-      host: '127.0.0.1',
-      port: 0,
-      baseDataDir: tmpDir,
-      hostBrowser: null,
-      vm: {
-        status: async () => ({
-          running: false,
-          backend: 'docker',
-          containerName: 'test',
-          state: 'stopped',
-        }),
-        start: async () => ({ ok: true }),
-        stop: async () => ({ ok: true }),
-        restart: async () => ({ ok: true }),
-        exec: async () => ({ ok: true, stdout: '', stderr: '', exitCode: 0 }),
-      } as never,
-    });
     try {
-      const reloadedRes = await fetch(`${restartedHub.url}/api/system/preferences`, {
-        headers: {
-          Authorization: `Bearer ${restartedHub.sessionToken}`,
-        },
+      const goodPut = await fetch(`${hub.url}/api/system/preferences`, {
+        method: 'PUT',
+        headers: authHeaders,
+        body: JSON.stringify({
+          network: {
+            proxyMode: 'custom',
+            proxyUrl: expectedCleanProxyUrl,
+            proxyAuth: {
+              action: 'replace',
+              username: 'corpuser',
+              password: 'ValidPass99',
+            },
+            proxyBypass: 'localhost, 127.0.0.1, ::1',
+          },
+        }),
       });
-      const reloadedRaw = await reloadedRes.text();
-      assert.ok(!reloadedRaw.includes('ValidPass99'));
-      assert.ok(!reloadedRaw.includes('corpuser:'));
-      const reloaded = JSON.parse(reloadedRaw) as { preferences: SystemPreferences };
-      assert.equal(reloaded.preferences.network.proxyMode, 'custom');
-      assert.equal(reloaded.preferences.network.proxyUrl, expectedRedactedProxyUrl);
-      assert.equal(
-        reloaded.preferences.network.proxyBypass,
-        'localhost, 127.0.0.1, ::1, *.corp.internal',
-      );
+      assert.equal(goodPut.status, 200);
+      const goodPutRaw = await goodPut.text();
+      assert.ok(!goodPutRaw.includes('ValidPass99'), 'PUT response must not leak proxy password');
+      assert.ok(!goodPutRaw.includes('***@'), 'PUT response must not include ***@ placeholder');
+      const goodPutJson = JSON.parse(goodPutRaw) as {
+        preferences: SystemPreferences & {
+          network: SystemPreferences['network'] & {
+            proxyHasAuth?: boolean;
+            proxyUsername?: string;
+          };
+        };
+      };
+      assert.equal(goodPutJson.preferences.network.proxyUrl, expectedCleanProxyUrl);
+      assert.equal(goodPutJson.preferences.network.proxyHasAuth, true);
+      assert.equal(goodPutJson.preferences.network.proxyUsername, 'corpuser');
       assert.equal(getRuntimeProxyConfig().mode, 'custom');
       assert.equal(getRuntimeProxyConfig().proxyUrl, authenticatedProxyUrl);
+
+      // GET /api/system/preferences returns stripped proxyUrl with proxyHasAuth + proxyUsername
+      const getPrefsRes = await fetch(`${hub.url}/api/system/preferences`, { headers: authHeaders });
+      const getPrefsRaw = await getPrefsRes.text();
+      assert.ok(!getPrefsRaw.includes('ValidPass99'), 'GET /api/system/preferences must not leak password');
+      assert.ok(!getPrefsRaw.includes('***@'), 'GET /api/system/preferences must not include ***@');
+      const getPrefsJson = JSON.parse(getPrefsRaw) as {
+        preferences: SystemPreferences & {
+          network: SystemPreferences['network'] & {
+            proxyHasAuth?: boolean;
+            proxyUsername?: string;
+          };
+        };
+      };
+      assert.equal(getPrefsJson.preferences.network.proxyUrl, expectedCleanProxyUrl);
+      assert.equal(getPrefsJson.preferences.network.proxyHasAuth, true);
+      assert.equal(getPrefsJson.preferences.network.proxyUsername, 'corpuser');
+
+      // Submitting literal *** placeholder credentials is rejected on both PUT and proxy-test
+      const placeholderPut = await fetch(`${hub.url}/api/system/preferences`, {
+        method: 'PUT',
+        headers: authHeaders,
+        body: JSON.stringify({
+          network: {
+            proxyMode: 'custom',
+            proxyUrl: `http://***@127.0.0.1:${secondAuthProxy.port}`,
+          },
+        }),
+      });
+      assert.equal(placeholderPut.status, 400);
+      const placeholderPutJson = (await placeholderPut.json()) as Record<string, unknown>;
+      assert.equal(placeholderPutJson.ok, false);
+      assert.equal(placeholderPutJson.category, 'invalid_url');
+      assert.equal(
+        getRuntimeProxyConfig().proxyUrl,
+        authenticatedProxyUrl,
+        'Rejected *** placeholder must not overwrite stored credentials',
+      );
+
+      const placeholderTest = await fetch(`${hub.url}/api/system/network/proxy-test`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          proxyMode: 'custom',
+          proxyUrl: `http://corpuser:***@127.0.0.1:${authProxy.port}`,
+        }),
+      });
+      assert.equal(placeholderTest.status, 200);
+      const placeholderTestJson = (await placeholderTest.json()) as Record<string, unknown>;
+      assert.equal(placeholderTestJson.ok, false);
+      assert.equal(placeholderTestJson.category, 'invalid_url');
+
+      // Testing a new port with proxyAuth: { action: 'keep' } reuses saved credentials
+      const keptPortTestRes = await fetch(`${hub.url}/api/system/network/proxy-test`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          proxyMode: 'custom',
+          proxyUrl: `http://127.0.0.1:${secondAuthProxy.port}`,
+          proxyAuth: { action: 'keep' },
+          proxyBypass: 'localhost, 127.0.0.1, ::1',
+        }),
+      });
+      const keptPortTestJson = (await keptPortTestRes.json()) as Record<string, unknown>;
+      assert.equal(keptPortTestJson.ok, true);
+      assert.equal(keptPortTestJson.usedProxy, true);
+
+      // Testing with proxyAuth: { action: 'clear' } hits 407 auth_failed against auth proxy
+      const clearedTestRes = await fetch(`${hub.url}/api/system/network/proxy-test`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          proxyMode: 'custom',
+          proxyUrl: expectedCleanProxyUrl,
+          proxyAuth: { action: 'clear' },
+        }),
+      });
+      const clearedTestJson = (await clearedTestRes.json()) as Record<string, unknown>;
+      assert.equal(clearedTestJson.ok, false);
+      assert.equal(clearedTestJson.category, 'auth_failed');
+
+      // Editing port and bypass with proxyAuth: { action: 'keep' } preserves stored credentials
+      const secondExpectedCleanUrl = `http://127.0.0.1:${secondAuthProxy.port}`;
+      const secondAuthenticatedUrl = `http://corpuser:ValidPass99@127.0.0.1:${secondAuthProxy.port}`;
+      const portEditPut = await fetch(`${hub.url}/api/system/preferences`, {
+        method: 'PUT',
+        headers: authHeaders,
+        body: JSON.stringify({
+          network: {
+            proxyMode: 'custom',
+            proxyUrl: secondExpectedCleanUrl,
+            proxyAuth: { action: 'keep' },
+            proxyBypass: 'localhost, 127.0.0.1, ::1, *.corp.internal',
+          },
+        }),
+      });
+      assert.equal(portEditPut.status, 200);
+      assert.equal(getRuntimeProxyConfig().proxyUrl, secondAuthenticatedUrl);
+
+      await hub.close();
+
+      // Restart hub with same baseDataDir and verify persisted preferences survive & stay stripped on GET
+      const restartedHub = await createHubServer({
+        host: '127.0.0.1',
+        port: 0,
+        baseDataDir: tmpDir,
+        hostBrowser: null,
+        vm: {
+          status: async () => ({
+            running: false,
+            backend: 'docker',
+            containerName: 'test',
+            state: 'stopped',
+          }),
+          start: async () => ({ ok: true }),
+          stop: async () => ({ ok: true }),
+          restart: async () => ({ ok: true }),
+          exec: async () => ({ ok: true, stdout: '', stderr: '', exitCode: 0 }),
+        } as never,
+      });
+      try {
+        const reloadedRes = await fetch(`${restartedHub.url}/api/system/preferences`, {
+          headers: {
+            Authorization: `Bearer ${restartedHub.sessionToken}`,
+          },
+        });
+        const reloadedRaw = await reloadedRes.text();
+        assert.ok(!reloadedRaw.includes('ValidPass99'));
+        assert.ok(!reloadedRaw.includes('***@'));
+        const reloaded = JSON.parse(reloadedRaw) as {
+          preferences: SystemPreferences & {
+            network: SystemPreferences['network'] & {
+              proxyHasAuth?: boolean;
+              proxyUsername?: string;
+            };
+          };
+        };
+        assert.equal(reloaded.preferences.network.proxyMode, 'custom');
+        assert.equal(reloaded.preferences.network.proxyUrl, secondExpectedCleanUrl);
+        assert.equal(reloaded.preferences.network.proxyHasAuth, true);
+        assert.equal(reloaded.preferences.network.proxyUsername, 'corpuser');
+        assert.equal(
+          reloaded.preferences.network.proxyBypass,
+          'localhost, 127.0.0.1, ::1, *.corp.internal',
+        );
+        assert.equal(getRuntimeProxyConfig().mode, 'custom');
+        assert.equal(getRuntimeProxyConfig().proxyUrl, secondAuthenticatedUrl);
+
+        // Clearing credentials via proxyAuth: { action: 'clear' } removes auth cleanly
+        const clearPut = await fetch(`${restartedHub.url}/api/system/preferences`, {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${restartedHub.sessionToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            network: {
+              proxyMode: 'custom',
+              proxyUrl: healthyProxy.proxyUrl,
+              proxyAuth: { action: 'clear' },
+            },
+          }),
+        });
+        assert.equal(clearPut.status, 200);
+        const clearJson = (await clearPut.json()) as {
+          preferences: {
+            network: {
+              proxyUrl?: string;
+              proxyHasAuth?: boolean;
+              proxyUsername?: string;
+            };
+          };
+        };
+        assert.equal(clearJson.preferences.network.proxyUrl, healthyProxy.proxyUrl);
+        assert.equal(clearJson.preferences.network.proxyHasAuth, false);
+        assert.equal(clearJson.preferences.network.proxyUsername, undefined);
+        assert.equal(getRuntimeProxyConfig().proxyUrl, healthyProxy.proxyUrl);
+      } finally {
+        await restartedHub.close();
+      }
     } finally {
-      await restartedHub.close();
+      await secondAuthProxy.close();
     }
   } finally {
     restoreDefaultRuntimeProxy();

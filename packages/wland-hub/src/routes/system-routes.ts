@@ -573,34 +573,212 @@ export function normalizeNetworkPrefs(
   };
 }
 
-function sanitizeSystemPreferencesForResponse(prefs: SystemPreferences): SystemPreferences {
-  const proxyUrl = prefs.network?.proxyUrl;
-  if (typeof proxyUrl !== 'string' || !proxyUrl) {
-    return prefs;
+type ProxyAuthAction = 'keep' | 'replace' | 'clear';
+
+interface ProxyAuthInput {
+  action: ProxyAuthAction;
+  username?: string;
+  password?: string;
+}
+
+type SanitizedNetworkPrefs = SystemPreferences['network'] & {
+  proxyHasAuth: boolean;
+  proxyUsername?: string;
+};
+
+type SanitizedSystemPreferences = Omit<SystemPreferences, 'network'> & {
+  network: SanitizedNetworkPrefs;
+};
+
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
   }
-  const redactedUrl = redactProxyCredentials(proxyUrl);
-  if (redactedUrl === proxyUrl) {
-    return prefs;
+}
+
+function stripProxyUrlUserinfo(rawUrl: string): string {
+  return rawUrl.replace(/^([a-z][a-z0-9+.-]*:\/\/)([^/?#]*)@/i, '$1');
+}
+
+function extractProxyUrlParts(rawProxyUrl?: string): {
+  cleanUrl: string;
+  hasAuth: boolean;
+  username: string;
+  password: string;
+} {
+  const trimmed = typeof rawProxyUrl === 'string' ? rawProxyUrl.trim() : '';
+  if (!trimmed) {
+    return { cleanUrl: '', hasAuth: false, username: '', password: '' };
   }
+  try {
+    const parsed = new URL(trimmed);
+    const hasAuth = Boolean(parsed.username || parsed.password);
+    const username = parsed.username ? safeDecodeURIComponent(parsed.username) : '';
+    const password = parsed.password ? safeDecodeURIComponent(parsed.password) : '';
+    const cleanUrl = hasAuth ? stripProxyUrlUserinfo(trimmed) : trimmed;
+    return { cleanUrl, hasAuth, username, password };
+  } catch {
+    const stripped = stripProxyUrlUserinfo(trimmed);
+    return {
+      cleanUrl: stripped,
+      hasAuth: stripped !== trimmed,
+      username: '',
+      password: '',
+    };
+  }
+}
+
+function hasRedactedPlaceholderCredentials(rawProxyUrl: string): boolean {
+  const trimmed = rawProxyUrl.trim();
+  const match = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)@/i.exec(trimmed);
+  if (!match) return false;
+  const rawUserinfo = match[1] ?? '';
+  if (rawUserinfo.includes('***') || safeDecodeURIComponent(rawUserinfo).includes('***')) {
+    return true;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const user = safeDecodeURIComponent(parsed.username);
+    const pass = safeDecodeURIComponent(parsed.password);
+    return user.includes('***') || pass.includes('***');
+  } catch {
+    return false;
+  }
+}
+
+function parseProxyAuthInput(raw: unknown): ProxyAuthInput | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.action !== 'keep' && obj.action !== 'replace' && obj.action !== 'clear') {
+    return null;
+  }
+  return {
+    action: obj.action,
+    ...(typeof obj.username === 'string' ? { username: obj.username } : {}),
+    ...(typeof obj.password === 'string' ? { password: obj.password } : {}),
+  };
+}
+
+function formatProxyUrlWithCredentials(
+  baseUrl: string,
+  username: string,
+  password: string,
+): string {
+  const cleanBase = stripProxyUrlUserinfo(baseUrl.trim());
+  if (!cleanBase) return '';
+  if (!username && !password) {
+    return cleanBase;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(cleanBase);
+  } catch {
+    return cleanBase;
+  }
+  parsed.username = username;
+  parsed.password = password;
+  let formatted = parsed.toString();
+  if (
+    parsed.pathname === '/' &&
+    !parsed.search &&
+    !parsed.hash &&
+    !cleanBase.endsWith('/') &&
+    formatted.endsWith('/')
+  ) {
+    formatted = formatted.slice(0, -1);
+  }
+  return formatted;
+}
+
+function sanitizeSystemPreferencesForResponse(
+  prefs: SystemPreferences,
+): SanitizedSystemPreferences {
+  const parts = extractProxyUrlParts(prefs.network?.proxyUrl);
   return {
     ...prefs,
     network: {
       ...prefs.network,
-      proxyUrl: redactedUrl,
+      proxyUrl: parts.cleanUrl,
+      proxyHasAuth: parts.hasAuth,
+      ...(parts.hasAuth && parts.username ? { proxyUsername: parts.username } : {}),
     },
   };
 }
 
-function resolveSubmittedProxyUrl(submitted: unknown, savedProxyUrl?: string): string {
+function resolveSubmittedProxyUrl(
+  submitted: unknown,
+  savedProxyUrl?: string,
+  submittedAuth?: unknown,
+): { ok: true; proxyUrl: string } | { ok: false; category: 'invalid_url'; message: string } {
   const saved = typeof savedProxyUrl === 'string' ? savedProxyUrl.trim() : '';
-  if (typeof submitted !== 'string') {
-    return saved;
+  const auth = parseProxyAuthInput(submittedAuth);
+
+  if (typeof submitted === 'string' && hasRedactedPlaceholderCredentials(submitted)) {
+    return {
+      ok: false,
+      category: 'invalid_url',
+      message:
+        'Proxy URL cannot contain redacted placeholder credentials (***). Enter the host URL without embedded credentials and use the Username/Password fields instead.',
+    };
   }
-  const trimmed = submitted.trim();
-  if (saved && trimmed === redactProxyCredentials(saved)) {
-    return saved;
+
+  const hasSubmittedUrl = typeof submitted === 'string';
+  const trimmed = hasSubmittedUrl ? submitted.trim() : '';
+
+  if (!auth) {
+    if (!hasSubmittedUrl) {
+      return { ok: true, proxyUrl: saved };
+    }
+    if (!trimmed) {
+      return { ok: true, proxyUrl: '' };
+    }
+    const submittedParts = extractProxyUrlParts(trimmed);
+    if (submittedParts.hasAuth) {
+      return { ok: true, proxyUrl: trimmed };
+    }
+    const savedParts = extractProxyUrlParts(saved);
+    if (savedParts.hasAuth) {
+      return {
+        ok: true,
+        proxyUrl: formatProxyUrlWithCredentials(trimmed, savedParts.username, savedParts.password),
+      };
+    }
+    return { ok: true, proxyUrl: trimmed };
   }
-  return trimmed;
+
+  const baseUrl = hasSubmittedUrl ? trimmed : extractProxyUrlParts(saved).cleanUrl;
+  if (!baseUrl) {
+    return { ok: true, proxyUrl: '' };
+  }
+
+  if (auth.action === 'clear') {
+    return { ok: true, proxyUrl: stripProxyUrlUserinfo(baseUrl) };
+  }
+
+  if (auth.action === 'replace') {
+    const nextUser = (auth.username ?? '').trim();
+    const nextPass = auth.password ?? '';
+    return {
+      ok: true,
+      proxyUrl: formatProxyUrlWithCredentials(baseUrl, nextUser, nextPass),
+    };
+  }
+
+  // auth.action === 'keep'
+  const savedParts = extractProxyUrlParts(saved);
+  if (!savedParts.hasAuth) {
+    return { ok: true, proxyUrl: stripProxyUrlUserinfo(baseUrl) };
+  }
+  const keptUser =
+    auth.username !== undefined ? auth.username.trim() : savedParts.username;
+  return {
+    ok: true,
+    proxyUrl: formatProxyUrlWithCredentials(baseUrl, keptUser, savedParts.password),
+  };
 }
 
 export async function saveCustomWallpaperFromBuffer(
@@ -1648,19 +1826,36 @@ export function createSystemRouteHandler(deps: {
         body.network && typeof body.network === 'object' && !Array.isArray(body.network)
           ? (body.network as Record<string, unknown>)
           : null;
-      const effectiveNetworkInput =
-        rawNetwork && typeof rawNetwork.proxyUrl === 'string'
-          ? {
-              ...rawNetwork,
-              proxyUrl: resolveSubmittedProxyUrl(rawNetwork.proxyUrl, currentPrefs.network.proxyUrl),
-            }
-          : body.network;
+      const shouldResolveProxyUrl = Boolean(
+        rawNetwork && (typeof rawNetwork.proxyUrl === 'string' || rawNetwork.proxyAuth !== undefined),
+      );
+      let effectiveNetworkInput: unknown = body.network;
+      if (rawNetwork && shouldResolveProxyUrl) {
+        const resolvedProxy = resolveSubmittedProxyUrl(
+          rawNetwork.proxyUrl,
+          currentPrefs.network.proxyUrl,
+          rawNetwork.proxyAuth,
+        );
+        if (!resolvedProxy.ok) {
+          deps.sendJson(res, 400, {
+            ok: false,
+            error: redactProxyCredentials(resolvedProxy.message),
+            category: resolvedProxy.category,
+          });
+          return true;
+        }
+        effectiveNetworkInput = {
+          ...rawNetwork,
+          proxyUrl: resolvedProxy.proxyUrl,
+        };
+      }
       const nextNetwork = deps.normalizeNetworkPrefs(effectiveNetworkInput, currentPrefs.network);
       const proxyFieldTouched = Boolean(
         rawNetwork &&
           (rawNetwork.proxyMode !== undefined ||
             rawNetwork.proxyUrl !== undefined ||
-            rawNetwork.proxyBypass !== undefined),
+            rawNetwork.proxyBypass !== undefined ||
+            rawNetwork.proxyAuth !== undefined),
       );
       if (proxyFieldTouched && nextNetwork.proxyMode === 'custom') {
         const validation = validateProxyUrl(nextNetwork.proxyUrl ?? '');
@@ -1756,7 +1951,23 @@ export function createSystemRouteHandler(deps: {
               savedNetwork.proxyMode === 'system'
             ? savedNetwork.proxyMode
             : 'system';
-      const proxyUrl = resolveSubmittedProxyUrl(body.proxyUrl, savedNetwork.proxyUrl);
+      const resolvedProxy = resolveSubmittedProxyUrl(
+        body.proxyUrl,
+        savedNetwork.proxyUrl,
+        body.proxyAuth,
+      );
+      if (!resolvedProxy.ok) {
+        deps.sendJson(res, 200, {
+          ok: false,
+          mode,
+          usedProxy: false,
+          latencyMs: 0,
+          category: resolvedProxy.category,
+          message: redactProxyCredentials(resolvedProxy.message),
+        });
+        return true;
+      }
+      const proxyUrl = resolvedProxy.proxyUrl;
       const bypass =
         typeof body.proxyBypass === 'string'
           ? body.proxyBypass.trim()
