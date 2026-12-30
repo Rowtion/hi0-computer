@@ -1,6 +1,9 @@
 import {
+  createContext,
   useCallback,
+  useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type CSSProperties,
@@ -24,6 +27,11 @@ import {
   X,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
+import {
+  ESCAPE_PASS_THROUGH,
+  useEscapeLayer,
+  type EscapeDismissResult,
+} from '../lib/escape-stack';
 import {
   WINDOW_NUDGE_STEP,
   WINDOW_RESIZE_STEP,
@@ -111,6 +119,40 @@ const COMPANION_DRAWER_CLEARANCE = 432;
 const persistedRects = new Map<string, SystemWindowRect>();
 const openSystemWindows = new Map<string, number>();
 
+interface SystemWindowContextValue {
+  windowId: string;
+  focused: boolean;
+}
+
+const SystemWindowContext = createContext<SystemWindowContextValue | null>(null);
+
+interface SystemWindowKeydownOwnershipOptions {
+  focused?: boolean;
+  activeElement?: EventTarget | null;
+}
+
+interface SystemWindowEscapeLayerOptions {
+  windowId?: string;
+}
+
+interface SystemWindowKeydownOptions {
+  windowId?: string;
+  focused?: boolean;
+  capture?: boolean;
+}
+
+export function setSystemWindowZOrderForTest(windowId: string, zIndex: number | null): void {
+  if (zIndex === null) {
+    openSystemWindows.delete(windowId);
+  } else {
+    openSystemWindows.set(windowId, zIndex);
+  }
+}
+
+export function clearSystemWindowZOrderForTest(): void {
+  openSystemWindows.clear();
+}
+
 function isTopmostSystemWindow(windowId: string): boolean {
   if (openSystemWindows.size <= 1) return true;
   const mine = openSystemWindows.get(windowId);
@@ -143,6 +185,106 @@ export function canSystemWindowHandleEscape(windowId: string): boolean {
     );
   }
   return false;
+}
+
+/**
+ * Whether a system window currently owns keyboard focus for window-scoped shortcuts.
+ * - Must be the topmost open system window in `openSystemWindows`.
+ * - If `document.activeElement` is inside a `[data-system-window]`, only that window owns it.
+ * - If `document.activeElement` is `null`, `document.body`, or `document.documentElement`,
+ *   the window owns keyboard focus only when it holds desktop focus (`focused !== false`).
+ * - Focus inside a guest app, terminal, browser window, or other desktop surface returns `false`.
+ */
+export function canSystemWindowHandleKeydown(
+  windowId: string,
+  options?: SystemWindowKeydownOwnershipOptions,
+): boolean {
+  if (!isTopmostSystemWindow(windowId)) return false;
+  const focused = options?.focused ?? true;
+  const hasExplicitActive = Boolean(options && 'activeElement' in options);
+  const active = hasExplicitActive
+    ? options?.activeElement ?? null
+    : typeof document !== 'undefined'
+      ? document.activeElement
+      : null;
+
+  if (!hasExplicitActive && typeof document === 'undefined') {
+    return focused;
+  }
+
+  if (
+    !active ||
+    (typeof document !== 'undefined' &&
+      (active === document.body || active === document.documentElement))
+  ) {
+    return focused;
+  }
+
+  const activeEl = active as { closest?: (selector: string) => Element | null };
+  const owner =
+    typeof activeEl.closest === 'function' ? activeEl.closest('[data-system-window]') : null;
+  if (owner) {
+    return owner.getAttribute('data-system-window') === windowId;
+  }
+  return false;
+}
+
+/**
+ * Wraps `useEscapeLayer` with automatic `SystemWindow` focus and topmost gating.
+ * - Inside a `SystemWindow` (or with an explicit `options.windowId`), returns
+ *   `ESCAPE_PASS_THROUGH` whenever `canSystemWindowHandleEscape` is false.
+ * - Outside a `SystemWindow`, runs `onDismiss` directly.
+ */
+export function useSystemWindowEscapeLayer(
+  active: boolean,
+  priority: number,
+  onDismiss: (ev: KeyboardEvent) => EscapeDismissResult,
+  options?: SystemWindowEscapeLayerOptions,
+): void {
+  const ctx = useContext(SystemWindowContext);
+  const effectiveWindowId = options?.windowId ?? ctx?.windowId ?? null;
+
+  useEscapeLayer(active, priority, (ev) => {
+    if (effectiveWindowId && !canSystemWindowHandleEscape(effectiveWindowId)) {
+      return ESCAPE_PASS_THROUGH;
+    }
+    return onDismiss(ev);
+  });
+}
+
+/**
+ * Attaches a `window` `keydown` listener scoped to the enclosing (or explicitly
+ * identified) `SystemWindow`, ignoring events when the window does not own keyboard focus.
+ */
+export function useSystemWindowKeydown(
+  active: boolean,
+  onKeyDown: (ev: KeyboardEvent) => void,
+  options?: SystemWindowKeydownOptions,
+): void {
+  const ctx = useContext(SystemWindowContext);
+  const effectiveWindowId = options?.windowId ?? ctx?.windowId ?? null;
+  const effectiveFocused = options?.focused ?? ctx?.focused ?? true;
+  const capture = Boolean(options?.capture);
+
+  const onKeyDownRef = useRef(onKeyDown);
+  onKeyDownRef.current = onKeyDown;
+  const windowIdRef = useRef(effectiveWindowId);
+  windowIdRef.current = effectiveWindowId;
+  const focusedRef = useRef(effectiveFocused);
+  focusedRef.current = effectiveFocused;
+
+  useEffect(() => {
+    if (!active || typeof window === 'undefined') return;
+    const listener = (ev: KeyboardEvent) => {
+      const wid = windowIdRef.current;
+      if (wid && !canSystemWindowHandleKeydown(wid, { focused: focusedRef.current })) {
+        return;
+      }
+      onKeyDownRef.current(ev);
+    };
+    window.addEventListener('keydown', listener, capture);
+    return () => window.removeEventListener('keydown', listener, capture);
+  }, [active, capture]);
 }
 
 export function computeSystemWindowWorkArea(opts?: {
@@ -402,6 +544,10 @@ export function SystemWindow({
   const preCompanionRectRef = useRef<SystemWindowRect | null>(null);
   const previousActiveRef = useRef<HTMLElement | null>(null);
   const activePointerCleanupRef = useRef<(() => void) | null>(null);
+  const systemWindowContext = useMemo<SystemWindowContextValue>(
+    () => ({ windowId, focused }),
+    [windowId, focused],
+  );
 
   useEffect(() => {
     if (!open) {
@@ -1219,94 +1365,98 @@ export function SystemWindow({
           handleToggleMaximize();
         }}
       >
-        <div className="hi0-syswin__brand">
-          {headerLeading}
-          {icon ? (
-            <span className="hi0-syswin__icon" aria-hidden="true">
-              {icon}
-            </span>
-          ) : null}
-          <span className="hi0-syswin__title">{title}</span>
-        </div>
+        <SystemWindowContext.Provider value={systemWindowContext}>
+          <div className="hi0-syswin__brand">
+            {headerLeading}
+            {icon ? (
+              <span className="hi0-syswin__icon" aria-hidden="true">
+                {icon}
+              </span>
+            ) : null}
+            <span className="hi0-syswin__title">{title}</span>
+          </div>
 
-        {headerCenter ? <div className="hi0-syswin__center">{headerCenter}</div> : null}
+          {headerCenter ? <div className="hi0-syswin__center">{headerCenter}</div> : null}
 
-        <div className="hi0-syswin__right">
-          {headerActions ? <div className="hi0-syswin__actions">{headerActions}</div> : null}
+          <div className="hi0-syswin__right">
+            {headerActions ? <div className="hi0-syswin__actions">{headerActions}</div> : null}
 
-          <div className="hi0-syswin__controls">
-            <DropdownMenu.Root
-              open={menuOpen}
-              onOpenChange={(nextOpen) => {
-                if (nextOpen) {
-                  onFocus?.();
-                }
-                setMenuOpen(nextOpen);
-              }}
-              modal={false}
-            >
-              <DropdownMenu.Trigger asChild>
+            <div className="hi0-syswin__controls">
+              <DropdownMenu.Root
+                open={menuOpen}
+                onOpenChange={(nextOpen) => {
+                  if (nextOpen) {
+                    onFocus?.();
+                  }
+                  setMenuOpen(nextOpen);
+                }}
+                modal={false}
+              >
+                <DropdownMenu.Trigger asChild>
+                  <ChromeButton
+                    ref={menuTriggerRef}
+                    type="button"
+                    className="hi0-syswin__menu-trigger"
+                    aria-label={t('stage.window.actionsMenuAria')}
+                    title={t('stage.window.actionsMenuAria')}
+                    onPointerDown={(ev) => ev.stopPropagation()}
+                  >
+                    {t('stage.window.actionsMenuAria')}
+                  </ChromeButton>
+                </DropdownMenu.Trigger>
+                {typeof document === 'undefined' ? (
+                  actionsMenuContent
+                ) : (
+                  <DropdownMenu.Portal>{actionsMenuContent}</DropdownMenu.Portal>
+                )}
+              </DropdownMenu.Root>
+
+              {onMinimize ? (
                 <ChromeButton
-                  ref={menuTriggerRef}
                   type="button"
-                  className="hi0-syswin__menu-trigger"
-                  aria-label={t('stage.window.actionsMenuAria')}
-                  title={t('stage.window.actionsMenuAria')}
-                  onPointerDown={(ev) => ev.stopPropagation()}
+                  className="hi0-syswin__ctrl"
+                  aria-label={t('stage.window.minimize')}
+                  title={t('stage.window.minimize')}
+                  onClick={onMinimize}
                 >
-                  {t('stage.window.actionsMenuAria')}
+                  <Minus size={13} strokeWidth={2} aria-hidden="true" />
                 </ChromeButton>
-              </DropdownMenu.Trigger>
-              {typeof document === 'undefined' ? (
-                actionsMenuContent
-              ) : (
-                <DropdownMenu.Portal>{actionsMenuContent}</DropdownMenu.Portal>
-              )}
-            </DropdownMenu.Root>
+              ) : null}
 
-            {onMinimize ? (
+              {maximizable ? (
+                <ToggleButton
+                  pressed={maximized}
+                  className="hi0-syswin__ctrl"
+                  aria-label={t('stage.window.maximize')}
+                  title={t('stage.window.maximize')}
+                  onClick={handleToggleMaximize}
+                >
+                  {maximized ? (
+                    <Minimize2 size={12.5} strokeWidth={1.9} aria-hidden="true" />
+                  ) : (
+                    <Maximize2 size={12.5} strokeWidth={1.9} aria-hidden="true" />
+                  )}
+                </ToggleButton>
+              ) : null}
+
               <ChromeButton
                 type="button"
-                className="hi0-syswin__ctrl"
-                aria-label={t('stage.window.minimize')}
-                title={t('stage.window.minimize')}
-                onClick={onMinimize}
+                className="hi0-syswin__ctrl hi0-syswin__ctrl--close"
+                aria-label={closeAriaLabel || t('common.close')}
+                title={closeAriaLabel || t('common.close')}
+                onClick={onClose}
               >
-                <Minus size={13} strokeWidth={2} aria-hidden="true" />
+                <X size={14} strokeWidth={2} aria-hidden="true" />
               </ChromeButton>
-            ) : null}
-
-            {maximizable ? (
-              <ToggleButton
-                pressed={maximized}
-                className="hi0-syswin__ctrl"
-                aria-label={t('stage.window.maximize')}
-                title={t('stage.window.maximize')}
-                onClick={handleToggleMaximize}
-              >
-                {maximized ? (
-                  <Minimize2 size={12.5} strokeWidth={1.9} aria-hidden="true" />
-                ) : (
-                  <Maximize2 size={12.5} strokeWidth={1.9} aria-hidden="true" />
-                )}
-              </ToggleButton>
-            ) : null}
-
-            <ChromeButton
-              type="button"
-              className="hi0-syswin__ctrl hi0-syswin__ctrl--close"
-              aria-label={closeAriaLabel || t('common.close')}
-              title={closeAriaLabel || t('common.close')}
-              onClick={onClose}
-            >
-              <X size={14} strokeWidth={2} aria-hidden="true" />
-            </ChromeButton>
+            </div>
           </div>
-        </div>
+        </SystemWindowContext.Provider>
       </header>
 
       <div className={bodyClassName ? `hi0-syswin__body ${bodyClassName}` : 'hi0-syswin__body'}>
-        {children}
+        <SystemWindowContext.Provider value={systemWindowContext}>
+          {children}
+        </SystemWindowContext.Provider>
       </div>
 
       {!maximized

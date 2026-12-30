@@ -19,7 +19,12 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { canSystemWindowHandleEscape, SystemWindow } from '../components/SystemWindow';
+import {
+  canSystemWindowHandleEscape,
+  SystemWindow,
+  useSystemWindowEscapeLayer,
+  useSystemWindowKeydown,
+} from '../components/SystemWindow';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
 import { ESCAPE_LAYER_PRIORITY, ESCAPE_PASS_THROUGH, useEscapeLayer } from '../lib/escape-stack';
@@ -181,10 +186,15 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
     return true;
   });
 
-  useEscapeLayer(open && openMenuId !== null, ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY + 2, () => {
-    setOpenMenuId(null);
-    return true;
-  });
+  useSystemWindowEscapeLayer(
+    open && openMenuId !== null,
+    ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY + 2,
+    () => {
+      setOpenMenuId(null);
+      return true;
+    },
+    { windowId: 'artifacts-library' },
+  );
 
   const cancelRename = useCallback(() => {
     setEditingId(null);
@@ -200,19 +210,18 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
     setDeleteDialogArtifact(null);
   }, [open]);
 
-  // ⌘F / Ctrl+F focuses library search while open
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (ev: KeyboardEvent) => {
+  // ⌘F / Ctrl+F focuses library search only when Artifacts Library owns keyboard focus
+  useSystemWindowKeydown(
+    open,
+    (ev) => {
       if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && ev.key.toLowerCase() === 'f') {
         ev.preventDefault();
         const inputEl = searchWrapRef.current?.querySelector('input');
         inputEl?.focus();
       }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open]);
+    },
+    { windowId: 'artifacts-library', focused },
+  );
 
   const startRename = useCallback((item: ArtifactSummaryItem) => {
     pendingRenameFocusRef.current = true;

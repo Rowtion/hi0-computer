@@ -13,9 +13,10 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { useSystemWindowEscapeLayer } from '../components/SystemWindow';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
-import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
+import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer } from '../lib/escape-stack';
 import { Alert, Badge, Button, ChromeButton, OverlayDialog, Select, Tabs, Textarea } from '../ui';
 import {
   createArtifactComment,
@@ -147,7 +148,7 @@ export function ArtifactInspectorDrawer({
     }
   }, [pendingAnchor]);
 
-  useEscapeLayer(
+  useSystemWindowEscapeLayer(
     open,
     ESCAPE_LAYER_PRIORITY.ARTIFACT_INSPECTOR,
     () => {

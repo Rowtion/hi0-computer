@@ -24,9 +24,10 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useEffect, useRef, useState, type MutableRefObject } from 'react';
+import { useSystemWindowEscapeLayer } from '../components/SystemWindow';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
-import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
+import { ESCAPE_LAYER_PRIORITY } from '../lib/escape-stack';
 import { ChromeButton, DropdownMenu, ToggleButton } from '../ui';
 import {
   fetchArtifactReference,
@@ -151,7 +152,7 @@ export function ArtifactToolbarExtras({
     });
   };
 
-  useEscapeLayer(
+  useSystemWindowEscapeLayer(
     menuOpen || versionMenuOpen,
     ESCAPE_LAYER_PRIORITY.ARTIFACT_INSPECTOR + 2,
     () => {

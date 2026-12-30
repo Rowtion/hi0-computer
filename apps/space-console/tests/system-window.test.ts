@@ -1216,3 +1216,489 @@ test('SystemWindow renders titlebar actions menu trigger and ToggleButton maximi
   assert.match(src, /dedupeKey:\s*`syswin:\$\{windowId\}:geometry`/);
   assert.match(src, /dedupeKey:\s*`syswin:\$\{windowId\}:maximize`/);
 });
+
+test('canSystemWindowHandleKeydown and canSystemWindowHandleEscape respect concurrent z-order and activeElement ownership', async () => {
+  const {
+    canSystemWindowHandleEscape,
+    canSystemWindowHandleKeydown,
+    clearSystemWindowZOrderForTest,
+    setSystemWindowZOrderForTest,
+  } = await import('../src/components/SystemWindow');
+
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  try {
+    const body = { nodeName: 'BODY' };
+    const docEl = { nodeName: 'HTML' };
+    const makeNode = (ownerId: string | null) => ({
+      closest(sel: string) {
+        if (sel === '[data-system-window]' && ownerId) {
+          return {
+            getAttribute(attr: string) {
+              return attr === 'data-system-window' ? ownerId : null;
+            },
+          };
+        }
+        return null;
+      },
+    });
+
+    let activeElement: unknown = body;
+    (globalThis as { document?: unknown }).document = {
+      body,
+      documentElement: docEl,
+      get activeElement() {
+        return activeElement;
+      },
+    };
+
+    clearSystemWindowZOrderForTest();
+    setSystemWindowZOrderForTest('quick-look', 102);
+    setSystemWindowZOrderForTest('artifacts-library', 104);
+
+    // 1. Body focus: only topmost window holding desktop focus owns shortcuts
+    activeElement = body;
+    assert.equal(canSystemWindowHandleKeydown('artifacts-library', { focused: true }), true);
+    assert.equal(canSystemWindowHandleKeydown('artifacts-library', { focused: false }), false);
+    assert.equal(canSystemWindowHandleKeydown('quick-look', { focused: true }), false);
+    assert.equal(canSystemWindowHandleEscape('artifacts-library'), true);
+    assert.equal(canSystemWindowHandleEscape('quick-look'), false);
+
+    // 2. Focus inside topmost window: only that window owns shortcuts & Escape
+    activeElement = makeNode('artifacts-library');
+    assert.equal(canSystemWindowHandleKeydown('artifacts-library', { focused: true }), true);
+    assert.equal(canSystemWindowHandleKeydown('quick-look', { focused: false }), false);
+    assert.equal(canSystemWindowHandleEscape('artifacts-library'), true);
+    assert.equal(canSystemWindowHandleEscape('quick-look'), false);
+
+    // 3. Stale focus inside background window while another window is topmost: background still blocked
+    activeElement = makeNode('quick-look');
+    assert.equal(canSystemWindowHandleKeydown('quick-look', { focused: true }), false);
+    assert.equal(canSystemWindowHandleEscape('quick-look'), false);
+
+    // 4. Focus inside a guest app / terminal / browser (no [data-system-window]): all SystemWindows blocked
+    activeElement = makeNode(null);
+    assert.equal(canSystemWindowHandleKeydown('artifacts-library', { focused: true }), false);
+    assert.equal(canSystemWindowHandleKeydown('quick-look', { focused: true }), false);
+    assert.equal(canSystemWindowHandleEscape('artifacts-library'), false);
+    assert.equal(canSystemWindowHandleEscape('quick-look'), false);
+
+    // 5. Raise quick-look above artifacts-library: ownership flips to quick-look
+    setSystemWindowZOrderForTest('quick-look', 106);
+    activeElement = makeNode('quick-look');
+    assert.equal(canSystemWindowHandleKeydown('quick-look', { focused: true }), true);
+    assert.equal(canSystemWindowHandleKeydown('artifacts-library', { focused: false }), false);
+    assert.equal(canSystemWindowHandleEscape('quick-look'), true);
+    assert.equal(canSystemWindowHandleEscape('artifacts-library'), false);
+
+    activeElement = body;
+    assert.equal(canSystemWindowHandleKeydown('quick-look', { focused: true }), true);
+    assert.equal(canSystemWindowHandleKeydown('quick-look', { focused: false }), false);
+    assert.equal(canSystemWindowHandleKeydown('artifacts-library', { focused: true }), false);
+  } finally {
+    clearSystemWindowZOrderForTest();
+    if (prevDocument === undefined) {
+      delete (globalThis as { document?: unknown }).document;
+    } else {
+      (globalThis as { document?: unknown }).document = prevDocument;
+    }
+  }
+});
+
+test('SystemWindow context scopes Escape layers and Cmd+F/Cmd+B/Arrow shortcuts across concurrent windows in Chromium', async (t) => {
+  const chromeBin = findChromiumBinary();
+  if (!chromeBin) {
+    t.skip('No Chrome/Chromium binary available on this host');
+    return;
+  }
+
+  const harnessCode = `
+import React, { useCallback, useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import '/src/styles/tokens.css';
+import { I18nProvider } from '/src/i18n/index.tsx';
+import {
+  SystemWindow,
+  canSystemWindowHandleEscape,
+  useSystemWindowEscapeLayer,
+  useSystemWindowKeydown,
+} from '/src/components/SystemWindow.tsx';
+import { shouldIgnoreQuickLookArrowKey } from '/src/components/quick-look-helpers.ts';
+import {
+  ESCAPE_LAYER_PRIORITY,
+  ESCAPE_PASS_THROUGH,
+  useEscapeLayer,
+} from '/src/lib/escape-stack.ts';
+
+function WorkbenchToolbarMenu({ open, onClose }) {
+  useSystemWindowEscapeLayer(open, ESCAPE_LAYER_PRIORITY.ARTIFACT_INSPECTOR + 2, () => {
+    onClose();
+    return true;
+  });
+  return <span id="wb-toolbar-state">{open ? 'menu-open' : 'menu-closed'}</span>;
+}
+
+function WorkbenchInspector({ open, onClose }) {
+  useSystemWindowEscapeLayer(open, ESCAPE_LAYER_PRIORITY.ARTIFACT_INSPECTOR, () => {
+    onClose();
+    return true;
+  });
+  return <div id="wb-inspector-state">{open ? 'inspector-open' : 'inspector-closed'}</div>;
+}
+
+function ActivityChild({ onToggleRail }) {
+  useSystemWindowKeydown(true, (ev) => {
+    if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && ev.key.toLowerCase() === 'b') {
+      ev.preventDefault();
+      onToggleRail();
+    }
+  });
+  return <div id="activity-child">Activity Child</div>;
+}
+
+function StandaloneInspector({ open, onClose }) {
+  useSystemWindowEscapeLayer(open, ESCAPE_LAYER_PRIORITY.ARTIFACT_INSPECTOR, () => {
+    onClose();
+    return true;
+  });
+  return <div id="standalone-inspector">{open ? 'standalone-open' : 'standalone-closed'}</div>;
+}
+
+function ScopedHarness() {
+  const zCounter = useRef(110);
+  const [focused, setFocused] = useState('artifacts-library');
+  const [zMap, setZMap] = useState({
+    activity: 100,
+    quickLook: 102,
+    workbench: 104,
+    library: 108,
+  });
+
+  const [libraryOpen, setLibraryOpen] = useState(true);
+  const [libraryCardMenuOpen, setLibraryCardMenuOpen] = useState(true);
+  const [workbenchOpen, setWorkbenchOpen] = useState(true);
+  const [wbMenuOpen, setWbMenuOpen] = useState(true);
+  const [wbInspectorOpen, setWbInspectorOpen] = useState(true);
+  const [quickLookOpen, setQuickLookOpen] = useState(true);
+  const [quickLookIdx, setQuickLookIdx] = useState(1);
+  const [activityOpen, setActivityOpen] = useState(true);
+  const [activitySearchCount, setActivitySearchCount] = useState(0);
+  const [activityRailToggles, setActivityRailToggles] = useState(0);
+  const [standaloneInspectorOpen, setStandaloneInspectorOpen] = useState(false);
+
+  const librarySearchRef = useRef(null);
+
+  const raiseWindow = useCallback((id) => {
+    zCounter.current += 2;
+    const nextZ = zCounter.current;
+    setFocused(id);
+    setZMap((prev) => {
+      if (id === 'artifacts-library') return { ...prev, library: nextZ };
+      if (id === 'artifact-workbench:art-1') return { ...prev, workbench: nextZ };
+      if (id === 'quick-look') return { ...prev, quickLook: nextZ };
+      if (id === 'activity') return { ...prev, activity: nextZ };
+      return prev;
+    });
+  }, []);
+
+  useEscapeLayer(libraryOpen, ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY, () => {
+    if (!canSystemWindowHandleEscape('artifacts-library')) return ESCAPE_PASS_THROUGH;
+    setLibraryOpen(false);
+    return true;
+  });
+
+  useSystemWindowEscapeLayer(
+    libraryOpen && libraryCardMenuOpen,
+    ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY + 2,
+    () => {
+      setLibraryCardMenuOpen(false);
+      return true;
+    },
+    { windowId: 'artifacts-library' },
+  );
+
+  useSystemWindowKeydown(
+    libraryOpen,
+    (ev) => {
+      if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && ev.key.toLowerCase() === 'f') {
+        ev.preventDefault();
+        librarySearchRef.current?.focus();
+      }
+    },
+    { windowId: 'artifacts-library', focused: focused === 'artifacts-library' },
+  );
+
+  useEscapeLayer(workbenchOpen, ESCAPE_LAYER_PRIORITY.ARTIFACT_WORKBENCH, () => {
+    if (!canSystemWindowHandleEscape('artifact-workbench:art-1')) return ESCAPE_PASS_THROUGH;
+    setWorkbenchOpen(false);
+    return true;
+  });
+
+  useSystemWindowKeydown(
+    quickLookOpen,
+    (ev) => {
+      if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
+      if (
+        shouldIgnoreQuickLookArrowKey(ev, document.activeElement, {
+          windowId: 'quick-look',
+          focused: focused === 'quick-look',
+        })
+      ) {
+        return;
+      }
+      ev.preventDefault();
+      setQuickLookIdx((idx) => (ev.key === 'ArrowRight' ? idx + 1 : Math.max(0, idx - 1)));
+    },
+    { windowId: 'quick-look', focused: focused === 'quick-look', capture: true },
+  );
+
+  useSystemWindowKeydown(
+    activityOpen,
+    (ev) => {
+      if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && ev.key.toLowerCase() === 'f') {
+        ev.preventDefault();
+        setActivitySearchCount((n) => n + 1);
+      }
+    },
+    { windowId: 'activity', focused: focused === 'activity' },
+  );
+
+  window.__scopedSyswinTest = {
+    getState: () => ({
+      focused,
+      libraryOpen,
+      libraryCardMenuOpen,
+      workbenchOpen,
+      wbMenuOpen,
+      wbInspectorOpen,
+      quickLookOpen,
+      quickLookIdx,
+      activityOpen,
+      activitySearchCount,
+      activityRailToggles,
+      standaloneInspectorOpen,
+      activeId: document.activeElement?.id || null,
+      activeWindow: document.activeElement?.closest?.('[data-system-window]')?.getAttribute('data-system-window') || null,
+    }),
+    raiseWindow,
+    openStandaloneInspector: () => {
+      setWorkbenchOpen(false);
+      setLibraryOpen(false);
+      setQuickLookOpen(false);
+      setActivityOpen(false);
+      setStandaloneInspectorOpen(true);
+    },
+  };
+
+  return (
+    <div>
+      <SystemWindow
+        windowId="activity"
+        open={activityOpen}
+        title="Activity"
+        zIndex={zMap.activity}
+        focused={focused === 'activity'}
+        onFocus={() => raiseWindow('activity')}
+        onClose={() => setActivityOpen(false)}
+      >
+        <ActivityChild onToggleRail={() => setActivityRailToggles((n) => n + 1)} />
+      </SystemWindow>
+
+      <SystemWindow
+        windowId="quick-look"
+        open={quickLookOpen}
+        title="Quick Look"
+        zIndex={zMap.quickLook}
+        focused={focused === 'quick-look'}
+        onFocus={() => raiseWindow('quick-look')}
+        onClose={() => setQuickLookOpen(false)}
+      >
+        <div id="ql-surface" tabIndex={0}>Preview {quickLookIdx}</div>
+      </SystemWindow>
+
+      <SystemWindow
+        windowId="artifact-workbench:art-1"
+        open={workbenchOpen}
+        title="Artifact Workbench"
+        headerActions={<WorkbenchToolbarMenu open={wbMenuOpen} onClose={() => setWbMenuOpen(false)} />}
+        zIndex={zMap.workbench}
+        focused={focused === 'artifact-workbench:art-1'}
+        onFocus={() => raiseWindow('artifact-workbench:art-1')}
+        onClose={() => setWorkbenchOpen(false)}
+      >
+        <WorkbenchInspector open={wbInspectorOpen} onClose={() => setWbInspectorOpen(false)} />
+      </SystemWindow>
+
+      <SystemWindow
+        windowId="artifacts-library"
+        open={libraryOpen}
+        title="Artifacts Library"
+        zIndex={zMap.library}
+        focused={focused === 'artifacts-library'}
+        onFocus={() => raiseWindow('artifacts-library')}
+        onClose={() => setLibraryOpen(false)}
+      >
+        <input id="library-search" ref={librarySearchRef} type="text" placeholder="Search library" />
+      </SystemWindow>
+
+      <StandaloneInspector
+        open={standaloneInspectorOpen}
+        onClose={() => setStandaloneInspectorOpen(false)}
+      />
+    </div>
+  );
+}
+
+createRoot(document.getElementById('root')).render(
+  <I18nProvider>
+    <ScopedHarness />
+  </I18nProvider>,
+);
+`;
+
+  const vite = await startIsolatedViteServer({
+    root: consoleRoot,
+    prefix: 'hi0-vite-scoped-syswin-',
+    optimizeDeps: {
+      entries: ['index.html', 'src/components/SystemWindow.tsx'],
+    },
+    plugins: [
+      {
+        name: 'scoped-syswin-test-harness',
+        configureServer(server) {
+          server.middlewares.use(async (req, res, next) => {
+            if (req.url === '/__scoped_syswin.html') {
+              const rawHtml =
+                '<!doctype html><html><body><div id="root"></div><script type="module" src="/__scoped_syswin_harness.tsx"></script></body></html>';
+              const html = await server.transformIndexHtml(req.url, rawHtml);
+              res.setHeader('Content-Type', 'text/html; charset=utf-8');
+              res.end(html);
+              return;
+            }
+            next();
+          });
+        },
+        resolveId(id) {
+          if (id === '/__scoped_syswin_harness.tsx') return '/__scoped_syswin_harness.tsx';
+          return null;
+        },
+        load(id) {
+          if (id === '/__scoped_syswin_harness.tsx') return harnessCode;
+          return null;
+        },
+      },
+    ],
+  });
+  let cleanupChrome: (() => void) | null = null;
+  let cdp: SimpleCdpClient | null = null;
+  try {
+    const launched = await launchHeadlessChromium({
+      chromePath: chromeBin,
+      url: `${vite.baseUrl}/__scoped_syswin.html`,
+      windowSize: '1280,800',
+      prefix: 'hi0-scoped-syswin-test-',
+    });
+    cleanupChrome = launched.cleanup;
+    cdp = await SimpleCdpClient.connect(launched.pageWebSocketUrl);
+    await cdp.send('Runtime.enable');
+
+    await waitFor(
+      () => cdp!.eval<boolean>('Boolean(window.__scopedSyswinTest)'),
+      (ready) => ready === true,
+      10_000,
+    );
+
+    const getState = () =>
+      cdp!.eval<{
+        focused: string;
+        libraryOpen: boolean;
+        libraryCardMenuOpen: boolean;
+        workbenchOpen: boolean;
+        wbMenuOpen: boolean;
+        wbInspectorOpen: boolean;
+        quickLookOpen: boolean;
+        quickLookIdx: number;
+        activityOpen: boolean;
+        activitySearchCount: number;
+        activityRailToggles: number;
+        standaloneInspectorOpen: boolean;
+        activeId: string | null;
+        activeWindow: string | null;
+      }>('window.__scopedSyswinTest.getState()');
+
+    // Ensure artifacts-library is explicitly raised to topmost and focused before testing
+    await cdp.eval(`window.__scopedSyswinTest.raiseWindow('artifacts-library')`);
+    await waitFor(getState, (s) => s.focused === 'artifacts-library' && s.activeWindow === 'artifacts-library');
+
+    // 1. ArrowRight while Artifacts Library is focused does NOT flip background Quick Look
+    await cdp.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', cancelable: true, bubbles: true }))`);
+    assert.equal((await getState()).quickLookIdx, 1, 'Background Quick Look must ignore ArrowRight');
+
+    // 2. Ctrl+F focuses Artifacts Library search and does NOT trigger background Activity search
+    await cdp.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', ctrlKey: true, cancelable: true, bubbles: true }))`);
+    const afterCtrlF = await waitFor(getState, (s) => s.activeId === 'library-search');
+    assert.equal(afterCtrlF.activeId, 'library-search');
+    assert.equal(afterCtrlF.activitySearchCount, 0, 'Background Activity must ignore Ctrl+F');
+
+    // 3. Ctrl+B does NOT toggle background Activity rail
+    await cdp.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', ctrlKey: true, cancelable: true, bubbles: true }))`);
+    assert.equal((await getState()).activityRailToggles, 0, 'Background Activity must ignore Ctrl+B');
+
+    // 4. First Escape closes Artifacts Library card menu; background Workbench toolbar menu & inspector stay open
+    await cdp.pressKey('Escape');
+    const afterEsc1 = await waitFor(getState, (s) => s.libraryCardMenuOpen === false);
+    assert.equal(afterEsc1.libraryCardMenuOpen, false);
+    assert.equal(afterEsc1.libraryOpen, true);
+    assert.equal(afterEsc1.wbMenuOpen, true, 'Background Workbench toolbar menu must stay open');
+    assert.equal(afterEsc1.wbInspectorOpen, true, 'Background Workbench inspector drawer must stay open');
+
+    // 5. Second Escape closes Artifacts Library window; background Workbench drawer & menu STILL stay open
+    await cdp.pressKey('Escape');
+    const afterEsc2 = await waitFor(getState, (s) => s.libraryOpen === false);
+    assert.equal(afterEsc2.libraryOpen, false);
+    assert.equal(afterEsc2.wbMenuOpen, true);
+    assert.equal(afterEsc2.wbInspectorOpen, true);
+
+    // 6. Focus Quick Look on top: ArrowRight flips preview; Ctrl+F does not steal focus
+    await cdp.eval(`window.__scopedSyswinTest.raiseWindow('quick-look')`);
+    await waitFor(getState, (s) => s.activeWindow === 'quick-look');
+    await cdp.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', cancelable: true, bubbles: true }))`);
+    const afterQlArrow = await waitFor(getState, (s) => s.quickLookIdx === 2);
+    assert.equal(afterQlArrow.quickLookIdx, 2, 'Focused topmost Quick Look must handle ArrowRight');
+
+    // 7. Focus Activity on top: Ctrl+F triggers Activity search and Ctrl+B toggles rail via context
+    await cdp.eval(`window.__scopedSyswinTest.raiseWindow('activity')`);
+    await waitFor(getState, (s) => s.activeWindow === 'activity');
+    await cdp.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', ctrlKey: true, cancelable: true, bubbles: true }))`);
+    await cdp.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', ctrlKey: true, cancelable: true, bubbles: true }))`);
+    const afterActivityKeys = await waitFor(
+      getState,
+      (s) => s.activitySearchCount === 1 && s.activityRailToggles === 1,
+    );
+    assert.equal(afterActivityKeys.activitySearchCount, 1);
+    assert.equal(afterActivityKeys.activityRailToggles, 1);
+
+    // 8. Focus Workbench on top: Escape dismisses toolbar menu (4250), then inspector (4248)
+    await cdp.eval(`window.__scopedSyswinTest.raiseWindow('artifact-workbench:art-1')`);
+    await waitFor(getState, (s) => s.activeWindow === 'artifact-workbench:art-1');
+    await cdp.pressKey('Escape');
+    const afterWbEsc1 = await waitFor(getState, (s) => s.wbMenuOpen === false);
+    assert.equal(afterWbEsc1.wbMenuOpen, false);
+    assert.equal(afterWbEsc1.wbInspectorOpen, true);
+
+    await cdp.pressKey('Escape');
+    const afterWbEsc2 = await waitFor(getState, (s) => s.wbInspectorOpen === false);
+    assert.equal(afterWbEsc2.wbInspectorOpen, false);
+    assert.equal(afterWbEsc2.workbenchOpen, true);
+
+    // 9. Standalone inspector mounted outside any SystemWindow still dismisses on Escape
+    await cdp.eval(`window.__scopedSyswinTest.openStandaloneInspector()`);
+    await waitFor(getState, (s) => s.standaloneInspectorOpen === true);
+    await cdp.pressKey('Escape');
+    const afterStandaloneEsc = await waitFor(getState, (s) => s.standaloneInspectorOpen === false);
+    assert.equal(afterStandaloneEsc.standaloneInspectorOpen, false);
+  } finally {
+    cdp?.close();
+    cleanupChrome?.();
+    await vite.close();
+  }
+});

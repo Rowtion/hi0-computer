@@ -33,7 +33,7 @@ export const ESCAPE_LAYER_PRIORITY = {
  * without falling through to background layers.)
  */
 export const ESCAPE_PASS_THROUGH = 'pass' as const;
-type EscapeDismissResult = boolean | typeof ESCAPE_PASS_THROUGH | void;
+export type EscapeDismissResult = boolean | typeof ESCAPE_PASS_THROUGH | void;
 
 export interface EscapeStack {
   register: (priority: number, onDismiss: (ev: KeyboardEvent) => EscapeDismissResult) => () => void;

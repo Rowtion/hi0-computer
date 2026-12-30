@@ -45,7 +45,11 @@ import {
 import { extractHi0UiCodeFromDeliverableText } from '../managed-agent/spatial-deliverable-store';
 import { renderHighlightedCode, renderMarkdownDocument } from '../native-apps/editor-render';
 import { Button, ChromeButton, Dialog, DialogContent, Tabs, useLiveAnnouncer } from '../ui';
-import { canSystemWindowHandleEscape, SystemWindow } from './SystemWindow';
+import {
+  canSystemWindowHandleEscape,
+  SystemWindow,
+  useSystemWindowKeydown,
+} from './SystemWindow';
 import {
   copyQuickLookTextContent,
   isIsolatedPreviewOriginUrl,
@@ -602,13 +606,20 @@ function SpaceQuickLookOverlayBody({
     onClose();
   });
 
-  // Keyboard shortcuts: Left/Right arrows flip through deliverables (Esc & Tab containment handled by OverlayDialog)
-  useEffect(() => {
-    if (!activeMeta) return;
-    const onKeyDown = (ev: KeyboardEvent) => {
+  // Keyboard shortcuts: Left/Right arrows flip through deliverables only when Quick Look owns focus
+  useSystemWindowKeydown(
+    Boolean(activeMeta),
+    (ev) => {
       if (deleteConfirmOpen) return;
       if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
-      if (shouldIgnoreQuickLookArrowKey(ev, document.activeElement)) return;
+      if (
+        shouldIgnoreQuickLookArrowKey(ev, document.activeElement, {
+          windowId: 'quick-look',
+          focused,
+        })
+      ) {
+        return;
+      }
       if (ev.key === 'ArrowLeft' && canStepPrev && onSelectPath) {
         ev.preventDefault();
         onSelectPath(browsableList[currentIdx - 1].rel);
@@ -616,8 +627,12 @@ function SpaceQuickLookOverlayBody({
         ev.preventDefault();
         onSelectPath(browsableList[currentIdx + 1].rel);
       }
-    };
-    window.addEventListener('keydown', onKeyDown, true);
+    },
+    { windowId: 'quick-look', focused, capture: true },
+  );
+
+  useEffect(() => {
+    if (!activeMeta) return;
     const onMessage = (ev: MessageEvent) => {
       if (
         htmlIframeRef.current?.contentWindow &&
@@ -635,19 +650,9 @@ function SpaceQuickLookOverlayBody({
     };
     window.addEventListener('message', onMessage);
     return () => {
-      window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('message', onMessage);
     };
-  }, [
-    activeMeta,
-    canStepPrev,
-    canStepNext,
-    currentIdx,
-    browsableList,
-    deleteConfirmOpen,
-    onClose,
-    onSelectPath,
-  ]);
+  }, [activeMeta, onClose]);
 
   const fileUrl = activeMeta ? buildQuickLookFileUrl(activeMeta.rel, activeMeta.mtimeMs) : '';
   const mediaFileUrl = useMemo(() => {

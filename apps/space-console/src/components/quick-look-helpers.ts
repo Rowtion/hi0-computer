@@ -7,12 +7,20 @@ export interface QuickLookOriginRect {
 
 interface QuickLookElementLike {
   tagName?: string;
+  nodeName?: string;
   isContentEditable?: boolean;
   scrollWidth?: number;
   clientWidth?: number;
   parentElement?: QuickLookElementLike | null;
   closest?: (selector: string) => QuickLookElementLike | null;
   matches?: (selector: string) => boolean;
+  getAttribute?: (name: string) => string | null;
+}
+
+interface QuickLookArrowKeyOwnership {
+  windowId?: string;
+  focused?: boolean;
+  isTopmost?: boolean;
 }
 
 interface QuickLookArrowKeyEventLike {
@@ -105,14 +113,32 @@ function isQuickLookArrowGuardedElement(node: unknown): boolean {
   return false;
 }
 
+function isBodyOrDocumentElement(node: unknown): boolean {
+  if (!node) return true;
+  if (typeof document !== 'undefined' && (node === document.body || node === document.documentElement)) {
+    return true;
+  }
+  const el = asQuickLookElement(node);
+  const tag = (el?.tagName ?? el?.nodeName ?? '').toUpperCase();
+  return tag === 'BODY' || tag === 'HTML';
+}
+
+function getSystemWindowOwnerId(node: unknown): string | null {
+  const el = asQuickLookElement(node);
+  if (!el) return null;
+  const owner = el.closest?.('[data-system-window]') ?? null;
+  return owner?.getAttribute?.('data-system-window') ?? null;
+}
+
 /**
  * Returns true when Quick Look's capture-phase ArrowLeft/ArrowRight shortcut
- * must stand down so interactive preview controls and horizontally scrollable
- * regions can handle the keypress natively.
+ * must stand down so interactive preview controls, horizontally scrollable
+ * regions, or another active window can handle the keypress natively.
  */
 export function shouldIgnoreQuickLookArrowKey(
   ev: QuickLookArrowKeyEventLike,
   activeElement?: EventTarget | QuickLookElementLike | null,
+  ownership?: QuickLookArrowKeyOwnership,
 ): boolean {
   if (
     ev.defaultPrevented ||
@@ -131,6 +157,25 @@ export function shouldIgnoreQuickLookArrowKey(
       : typeof document !== 'undefined'
         ? document.activeElement
         : null;
+
+  if (ownership) {
+    if (ownership.isTopmost === false) return true;
+    if (ownership.windowId) {
+      if (isBodyOrDocumentElement(resolvedActiveElement)) {
+        if (ownership.focused === false) return true;
+      } else if (getSystemWindowOwnerId(resolvedActiveElement) !== ownership.windowId) {
+        return true;
+      }
+      if (
+        ev.target &&
+        !isBodyOrDocumentElement(ev.target) &&
+        asQuickLookElement(ev.target) &&
+        getSystemWindowOwnerId(ev.target) !== ownership.windowId
+      ) {
+        return true;
+      }
+    }
+  }
 
   return (
     isQuickLookArrowGuardedElement(ev.target) ||

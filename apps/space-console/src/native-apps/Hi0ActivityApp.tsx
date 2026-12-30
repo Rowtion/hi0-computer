@@ -47,6 +47,7 @@ import {
 import { OutputFileIcon } from '../components/OutputFileIcon';
 import { OutputThumbnail } from '../components/OutputThumbnail';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
+import { useSystemWindowKeydown } from '../components/SystemWindow';
 import { StatusBadge, useLiveAnnouncer, VisuallyHidden } from '../ui';
 import { useI18n } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
@@ -339,17 +340,13 @@ export function Hi0ActivityApp({
     return () => ro.disconnect();
   }, []);
 
-  useEffect(() => {
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'b') {
-        if (!shellRef.current) return;
-        ev.preventDefault();
-        setManualCollapsed((cur) => !(cur ?? autoNarrow));
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [autoNarrow]);
+  useSystemWindowKeydown(true, (ev) => {
+    if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && ev.key.toLowerCase() === 'b') {
+      if (!shellRef.current) return;
+      ev.preventDefault();
+      setManualCollapsed((cur) => !(cur ?? autoNarrow));
+    }
+  });
 
   const anyRunning = useMemo(
     () =>

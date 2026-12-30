@@ -315,6 +315,73 @@ test('SpaceQuickLookOverlay guards arrow keys for interactive widgets/tables, us
     ),
     false,
   );
+
+  // Window ownership & topmost gating when ownership options are provided
+  const makeWindowScopedElement = (ownerId: string | null) => ({
+    tagName: 'DIV',
+    matches: () => false,
+    closest(selector: string) {
+      if (selector === '[data-system-window]' && ownerId) {
+        return {
+          getAttribute: (attr: string) => (attr === 'data-system-window' ? ownerId : null),
+        };
+      }
+      return null;
+    },
+  });
+  const qlNode = makeWindowScopedElement('quick-look');
+  const libraryNode = makeWindowScopedElement('artifacts-library');
+  const guestNode = makeWindowScopedElement(null);
+  const bodyNode = { tagName: 'BODY', matches: () => false, closest: () => null };
+
+  assert.equal(
+    shouldIgnoreQuickLookArrowKey(
+      { target: qlNode },
+      qlNode,
+      { windowId: 'quick-look', focused: true, isTopmost: true },
+    ),
+    false,
+  );
+  assert.equal(
+    shouldIgnoreQuickLookArrowKey(
+      { target: qlNode },
+      qlNode,
+      { windowId: 'quick-look', focused: true, isTopmost: false },
+    ),
+    true,
+  );
+  assert.equal(
+    shouldIgnoreQuickLookArrowKey(
+      { target: libraryNode },
+      libraryNode,
+      { windowId: 'quick-look', focused: false, isTopmost: false },
+    ),
+    true,
+  );
+  assert.equal(
+    shouldIgnoreQuickLookArrowKey(
+      { target: guestNode },
+      guestNode,
+      { windowId: 'quick-look', focused: true, isTopmost: true },
+    ),
+    true,
+  );
+  assert.equal(
+    shouldIgnoreQuickLookArrowKey(
+      { target: bodyNode },
+      bodyNode,
+      { windowId: 'quick-look', focused: false, isTopmost: true },
+    ),
+    true,
+  );
+  assert.equal(
+    shouldIgnoreQuickLookArrowKey(
+      { target: bodyNode },
+      bodyNode,
+      { windowId: 'quick-look', focused: true, isTopmost: true },
+    ),
+    false,
+  );
 });
 
 test('SystemContextMenu uses Radix DropdownMenu with accessible menu label and focus management', () => {

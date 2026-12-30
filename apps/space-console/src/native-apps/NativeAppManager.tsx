@@ -3,7 +3,11 @@ import { FolderOpen, History, Upload } from 'lucide-react';
 import { ModalSuspenseFallback } from '../components/ModalSuspenseFallback';
 import type { QuickLookOriginRect } from '../components/quick-look-helpers';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
-import { canSystemWindowHandleEscape, SystemWindow } from '../components/SystemWindow';
+import {
+  canSystemWindowHandleEscape,
+  SystemWindow,
+  useSystemWindowKeydown,
+} from '../components/SystemWindow';
 import { useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, ESCAPE_PASS_THROUGH, useEscapeLayer } from '../lib/escape-stack';
 import { detectClientHostOs } from '../lib/host-platform';
@@ -164,17 +168,16 @@ export const NativeAppManager = memo(function NativeAppManager({
     return true;
   });
 
-  useEffect(() => {
-    if (!isOpen) return;
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'f') {
+  useSystemWindowKeydown(
+    isOpen,
+    (ev) => {
+      if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && ev.key.toLowerCase() === 'f') {
         ev.preventDefault();
         setSearchSignal((s) => s + 1);
       }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen]);
+    },
+    { windowId: 'activity', focused: focusedId === 'activity' },
+  );
 
   const titlebarActions = (
     <>
