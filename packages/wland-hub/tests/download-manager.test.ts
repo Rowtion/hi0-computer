@@ -12,6 +12,8 @@ import {
   downloadParallelRanges,
   downloadSingleStream,
   downloadVerifiedFile,
+  inspectDownloadPartState,
+  readChunkMetadata,
   removeFileWithRetry,
   renameFileWithRetry,
   type DownloadProgressMetrics,
@@ -1376,6 +1378,112 @@ test('downloadVerifiedFile retries transient lock errors on rename and preserves
     );
     assert.equal(existsSync(corruptDest), false);
     assert.equal(existsSync(`${corruptDest}.part`), false, 'Unverified .part file must be deleted on checksum mismatch');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('readChunkMetadata and inspectDownloadPartState classify completed, incomplete, and invalid states', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-dm-part-state-'));
+  try {
+    const partPath = join(dir, 'runtime.tar.gz.part');
+    const metaPath = `${partPath}.chunks.json`;
+
+    // 1. Missing both files
+    assert.equal(readChunkMetadata(metaPath), null);
+    assert.deepEqual(inspectDownloadPartState(partPath, 4096), {
+      status: 'missing',
+      partSize: 0,
+      completedBytes: 0,
+    });
+
+    // 2. Orphaned .chunks.json without .part -> invalid_metadata
+    writeFileSync(
+      metaPath,
+      JSON.stringify({ totalBytes: 4096, chunkSize: 1024, done: [0, 1], completed: false }),
+      'utf8',
+    );
+    const orphanState = inspectDownloadPartState(partPath, 4096);
+    assert.equal(orphanState.status, 'invalid_metadata');
+
+    // 3. Pre-allocated .part with incomplete .chunks.json -> incomplete_parallel
+    writeFileSync(partPath, Buffer.alloc(4096, 0));
+    const incompleteState = inspectDownloadPartState(partPath, 4096);
+    assert.equal(incompleteState.status, 'incomplete_parallel');
+    assert.equal(incompleteState.partSize, 4096);
+    assert.equal(incompleteState.completedBytes, 2048);
+
+    // 4. Corrupt completed: true with incomplete done list -> incomplete_parallel (not completed)
+    writeFileSync(
+      metaPath,
+      JSON.stringify({ totalBytes: 4096, chunkSize: 1024, done: [0, 0, 99, -1], completed: true }),
+      'utf8',
+    );
+    const partialCompletedFlagState = inspectDownloadPartState(partPath, 4096);
+    assert.equal(partialCompletedFlagState.status, 'incomplete_parallel');
+    assert.equal(partialCompletedFlagState.completedBytes, 1024);
+
+    // 5. Completed parallel transfer -> completed_parallel
+    writeFileSync(
+      metaPath,
+      JSON.stringify({
+        url: 'https://dl.hi0.dev/runtime.tar.gz',
+        totalBytes: 4096,
+        chunkSize: 1024,
+        done: [0, 1, 2, 3],
+        completed: true,
+      }),
+      'utf8',
+    );
+    const completedParallel = inspectDownloadPartState(partPath, 4096);
+    assert.equal(completedParallel.status, 'completed_parallel');
+    assert.equal(completedParallel.partSize, 4096);
+    assert.equal(completedParallel.completedBytes, 4096);
+
+    // 6. totalBytes mismatch against expectedSizeBytes -> invalid_metadata
+    const sizeMismatch = inspectDownloadPartState(partPath, 8192);
+    assert.equal(sizeMismatch.status, 'invalid_metadata');
+
+    // 7. .part size mismatch against meta.totalBytes -> invalid_metadata
+    writeFileSync(partPath, Buffer.alloc(2048, 0));
+    const partMismatch = inspectDownloadPartState(partPath, 4096);
+    assert.equal(partMismatch.status, 'invalid_metadata');
+
+    // 8. Malformed JSON in .chunks.json -> invalid_metadata
+    writeFileSync(partPath, Buffer.alloc(4096, 0));
+    writeFileSync(metaPath, '{"totalBytes": 4096, "chunkSize":', 'utf8');
+    assert.equal(readChunkMetadata(metaPath), null);
+    assert.equal(inspectDownloadPartState(partPath, 4096).status, 'invalid_metadata');
+
+    // 9. Missing/invalid fields in .chunks.json -> invalid_metadata
+    writeFileSync(metaPath, JSON.stringify({ totalBytes: -1, chunkSize: 1024, done: [] }), 'utf8');
+    assert.equal(readChunkMetadata(metaPath), null);
+    assert.equal(inspectDownloadPartState(partPath, 4096).status, 'invalid_metadata');
+
+    // 10. Single-stream .part without .chunks.json
+    rmSync(metaPath, { force: true });
+    assert.deepEqual(inspectDownloadPartState(partPath, 4096), {
+      status: 'completed_single',
+      partSize: 4096,
+      completedBytes: 4096,
+    });
+    assert.deepEqual(inspectDownloadPartState(partPath, 0), {
+      status: 'completed_single',
+      partSize: 4096,
+      completedBytes: 4096,
+    });
+    assert.deepEqual(inspectDownloadPartState(partPath, 8192), {
+      status: 'incomplete_single',
+      partSize: 4096,
+      completedBytes: 4096,
+    });
+    assert.equal(inspectDownloadPartState(partPath, 2048).status, 'invalid_metadata');
+    writeFileSync(partPath, Buffer.alloc(0));
+    assert.deepEqual(inspectDownloadPartState(partPath, 4096), {
+      status: 'incomplete_single',
+      partSize: 0,
+      completedBytes: 0,
+    });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

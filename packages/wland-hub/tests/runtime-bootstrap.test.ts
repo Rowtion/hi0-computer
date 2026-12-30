@@ -5175,3 +5175,395 @@ test('RuntimeBootstrapManager does not count an aborted staged import as a faile
   }
 });
 
+test('RuntimeBootstrapManager foreground retry resumes pre-allocated parallel .part with incomplete .chunks.json without hashing or re-fetching completed chunks', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-parallel-resume-'));
+  try {
+    // 16 MiB + 1 byte triggers tryDownloadParallel() (>= 16 MiB) with 3 chunks: [8 MiB, 8 MiB, 1 byte]
+    const chunkSize = 8 * 1024 * 1024;
+    const payload = Buffer.alloc(16 * 1024 * 1024 + 1);
+    payload.fill(0x21, 0, chunkSize);
+    payload.fill(0x42, chunkSize, chunkSize * 2);
+    payload[chunkSize * 2] = 0x7f;
+    const sha256 = createHash('sha256').update(payload).digest('hex');
+
+    const manifestUrl = 'https://dl.hi0.dev/runtime/v1/manifest.json';
+    const archiveUrl = 'https://dl.hi0.dev/runtime/v1/hi0-runtime-amd64.tar.gz';
+    const partPath = join(dir, 'hi0-runtime_v1-amd64.tar.gz.part');
+    const chunksMetaPath = `${partPath}.chunks.json`;
+
+    // Seed a pre-allocated sparse .part file where only chunk 0 was written before interruption
+    const sparsePart = Buffer.alloc(payload.byteLength, 0);
+    payload.subarray(0, chunkSize).copy(sparsePart, 0);
+    writeFileSync(partPath, sparsePart);
+    writeFileSync(
+      chunksMetaPath,
+      JSON.stringify({
+        url: archiveUrl,
+        totalBytes: payload.byteLength,
+        chunkSize,
+        done: [0],
+      }),
+      'utf8',
+    );
+
+    const fetchedRanges: string[] = [];
+    let partExistedAtHead = false;
+    let metaExistedAtHead = false;
+    const observedPhases: string[] = [];
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url === manifestUrl) {
+        return new Response(
+          JSON.stringify({
+            image: 'hi0-runtime:v1',
+            arch: 'amd64',
+            format: 'wsl-rootfs',
+            version: '1.2.0',
+            url: archiveUrl,
+            sizeBytes: payload.byteLength,
+            sha256,
+            compression: 'gzip',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === archiveUrl && method === 'HEAD') {
+        partExistedAtHead = existsSync(partPath);
+        metaExistedAtHead = existsSync(chunksMetaPath);
+        return new Response(null, {
+          status: 200,
+          headers: {
+            'Accept-Ranges': 'bytes',
+            'Content-Length': String(payload.byteLength),
+          },
+        });
+      }
+      if (url === archiveUrl && method === 'GET') {
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        const range = headers.Range ?? headers.range ?? '';
+        fetchedRanges.push(range);
+        const match = range.match(/^bytes=(\d+)-(\d+)$/);
+        assert.ok(match, `Expected Range header, got: ${range}`);
+        const start = Number(match[1]);
+        const end = Number(match[2]);
+        const slice = payload.subarray(start, end + 1);
+        return new Response(slice, {
+          status: 206,
+          headers: {
+            'Content-Length': String(slice.byteLength),
+            'Content-Range': `bytes ${start}-${end}/${payload.byteLength}`,
+            'Accept-Ranges': 'bytes',
+          },
+        });
+      }
+      return new Response(null, { status: 404 });
+    };
+
+    let importedSize = 0;
+    const driver: RuntimeBootstrapDriver = {
+      image: 'hi0-runtime:v1',
+      runtime: 'wsl2',
+      guestArch: 'amd64',
+      imageFormat: 'wsl-rootfs',
+      supportsGzipArchive: true,
+      async checkContainerCli() {
+        return true;
+      },
+      async ensureSystemStarted() {},
+      async hasImage() {
+        return false;
+      },
+      async loadImageArchive(archivePath) {
+        importedSize = readFileSync(archivePath).byteLength;
+      },
+      async ensureRunning() {
+        return { vmRunning: true, waylandReady: true };
+      },
+      async reset() {
+        return { vmRunning: true, waylandReady: true };
+      },
+    };
+
+    const mgr = new RuntimeBootstrapManager({
+      driver,
+      cacheDir: dir,
+      manifestUrl,
+      fetchFn: fakeFetch,
+      onChange: (snap) => {
+        if (observedPhases[observedPhases.length - 1] !== snap.phase) {
+          observedPhases.push(snap.phase);
+        }
+      },
+    });
+
+    const snap = await mgr.start({ forceRetry: true });
+    assert.equal(snap.phase, 'ready');
+    assert.equal(snap.ready, true);
+    assert.equal(partExistedAtHead, true, 'pre-allocated .part must be preserved before parallel resume');
+    assert.equal(metaExistedAtHead, true, 'incomplete .chunks.json must be preserved before parallel resume');
+    assert.deepEqual(
+      [...fetchedRanges].sort(),
+      [
+        `bytes=${chunkSize}-${chunkSize * 2 - 1}`,
+        `bytes=${chunkSize * 2}-${payload.byteLength - 1}`,
+      ].sort(),
+      'foreground retry must fetch only missing byte ranges and skip completed chunk 0',
+    );
+    const firstDownloadingIdx = observedPhases.indexOf('downloading');
+    const firstVerifyingIdx = observedPhases.indexOf('verifying');
+    assert.ok(firstDownloadingIdx >= 0, 'must enter downloading phase to resume missing chunks');
+    assert.ok(
+      firstVerifyingIdx > firstDownloadingIdx,
+      `must not enter verifying phase before downloading resumes (phases: ${observedPhases.join(' -> ')})`,
+    );
+    assert.equal(importedSize, payload.byteLength);
+    assert.equal(existsSync(partPath), false);
+    assert.equal(existsSync(chunksMetaPath), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager foreground retry after IMPORT_FAILED reuses completed single-stream .part without .chunks.json', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-single-import-retry-'));
+  try {
+    const payload = Buffer.from('single-stream-completed-archive-'.repeat(256), 'utf8');
+    const sha256 = createHash('sha256').update(payload).digest('hex');
+    const manifestUrl = 'https://dl.hi0.dev/runtime/v1/manifest.json';
+    const archiveUrl = 'https://dl.hi0.dev/runtime/v1/hi0-runtime-amd64.tar.gz';
+
+    let archiveFetchCount = 0;
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url === manifestUrl) {
+        return new Response(
+          JSON.stringify({
+            image: 'hi0-runtime:v1',
+            arch: 'amd64',
+            format: 'wsl-rootfs',
+            version: '1.2.0',
+            url: archiveUrl,
+            sizeBytes: payload.byteLength,
+            sha256,
+            compression: 'gzip',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === archiveUrl) {
+        archiveFetchCount += 1;
+        return new Response(payload, {
+          status: 200,
+          headers: { 'Content-Length': String(payload.byteLength) },
+        });
+      }
+      return new Response(null, { status: 404 });
+    };
+
+    let importAttempts = 0;
+    const driver: RuntimeBootstrapDriver = {
+      image: 'hi0-runtime:v1',
+      runtime: 'wsl2',
+      guestArch: 'amd64',
+      imageFormat: 'wsl-rootfs',
+      supportsGzipArchive: true,
+      async checkContainerCli() {
+        return true;
+      },
+      async ensureSystemStarted() {},
+      async hasImage() {
+        return false;
+      },
+      async loadImageArchive() {
+        importAttempts += 1;
+        if (importAttempts === 1) {
+          throw new Error('transient WSL2 import failure');
+        }
+      },
+      async ensureRunning() {
+        return { vmRunning: true, waylandReady: true };
+      },
+      async reset() {
+        return { vmRunning: true, waylandReady: true };
+      },
+    };
+
+    const mgr = new RuntimeBootstrapManager({
+      driver,
+      cacheDir: dir,
+      manifestUrl,
+      fetchFn: fakeFetch,
+    });
+
+    const partPath = join(dir, 'hi0-runtime_v1-amd64.tar.gz.part');
+    const chunksMetaPath = `${partPath}.chunks.json`;
+
+    const snap1 = await mgr.start();
+    assert.equal(snap1.phase, 'error');
+    assert.equal(snap1.errorCode, 'IMPORT_FAILED');
+    assert.equal(archiveFetchCount, 1);
+    assert.equal(existsSync(partPath), true);
+    assert.equal(existsSync(chunksMetaPath), false);
+
+    const snap2 = await mgr.start({ forceRetry: true });
+    assert.equal(snap2.phase, 'ready');
+    assert.equal(snap2.ready, true);
+    assert.equal(archiveFetchCount, 1, 'retry after IMPORT_FAILED with single-stream .part must make zero archive fetches');
+    assert.equal(importAttempts, 2);
+    assert.equal(existsSync(partPath), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager foreground retry clears corrupt completed .part, malformed .chunks.json, and mismatched totalBytes before re-downloading', async () => {
+  const scenarios = [
+    'corrupt-completed-parallel',
+    'corrupt-completed-single',
+    'malformed-chunks-meta',
+    'mismatched-total-bytes',
+  ] as const;
+
+  for (const scenario of scenarios) {
+    const dir = mkdtempSync(join(tmpdir(), `hi0-bs-invalid-part-${scenario}-`));
+    try {
+      const goodPayload = Buffer.from(`good-archive-${scenario}-`.repeat(256), 'utf8');
+      const goodSha = createHash('sha256').update(goodPayload).digest('hex');
+      const manifestUrl = 'https://dl.hi0.dev/runtime/v1/manifest.json';
+      const archiveUrl = 'https://dl.hi0.dev/runtime/v1/hi0-runtime-amd64.tar.gz';
+      const partPath = join(dir, 'hi0-runtime_v1-amd64.tar.gz.part');
+      const chunksMetaPath = `${partPath}.chunks.json`;
+
+      if (scenario === 'corrupt-completed-parallel') {
+        const corruptPayload = Buffer.alloc(goodPayload.byteLength, 0xee);
+        writeFileSync(partPath, corruptPayload);
+        writeFileSync(
+          chunksMetaPath,
+          JSON.stringify({
+            url: archiveUrl,
+            totalBytes: goodPayload.byteLength,
+            chunkSize: goodPayload.byteLength,
+            done: [0],
+            completed: true,
+          }),
+          'utf8',
+        );
+      } else if (scenario === 'corrupt-completed-single') {
+        const corruptPayload = Buffer.alloc(goodPayload.byteLength, 0xdd);
+        writeFileSync(partPath, corruptPayload);
+      } else if (scenario === 'malformed-chunks-meta') {
+        writeFileSync(partPath, Buffer.alloc(goodPayload.byteLength, 0x11));
+        writeFileSync(chunksMetaPath, '{"totalBytes": truncated', 'utf8');
+      } else {
+        writeFileSync(partPath, Buffer.alloc(goodPayload.byteLength - 64, 0x22));
+        writeFileSync(
+          chunksMetaPath,
+          JSON.stringify({
+            url: archiveUrl,
+            totalBytes: goodPayload.byteLength - 64,
+            chunkSize: 1024,
+            done: [0],
+          }),
+          'utf8',
+        );
+      }
+
+      let partExistedAtFirstArchiveFetch = true;
+      let metaExistedAtFirstArchiveFetch = true;
+      let archiveFetchCount = 0;
+
+      const fakeFetch: typeof fetch = async (input, init) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url === manifestUrl) {
+          return new Response(
+            JSON.stringify({
+              image: 'hi0-runtime:v1',
+              arch: 'amd64',
+              format: 'wsl-rootfs',
+              version: '1.2.0',
+              url: archiveUrl,
+              sizeBytes: goodPayload.byteLength,
+              sha256: goodSha,
+              compression: 'gzip',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url === archiveUrl) {
+          if (archiveFetchCount === 0) {
+            partExistedAtFirstArchiveFetch = existsSync(partPath);
+            metaExistedAtFirstArchiveFetch = existsSync(chunksMetaPath);
+          }
+          archiveFetchCount += 1;
+          if (method === 'HEAD') {
+            return new Response(null, {
+              status: 200,
+              headers: { 'Content-Length': String(goodPayload.byteLength) },
+            });
+          }
+          return new Response(goodPayload, {
+            status: 200,
+            headers: { 'Content-Length': String(goodPayload.byteLength) },
+          });
+        }
+        return new Response(null, { status: 404 });
+      };
+
+      let importedContent: Buffer | null = null;
+      const driver: RuntimeBootstrapDriver = {
+        image: 'hi0-runtime:v1',
+        runtime: 'wsl2',
+        guestArch: 'amd64',
+        imageFormat: 'wsl-rootfs',
+        supportsGzipArchive: true,
+        async checkContainerCli() {
+          return true;
+        },
+        async ensureSystemStarted() {},
+        async hasImage() {
+          return false;
+        },
+        async loadImageArchive(archivePath) {
+          importedContent = readFileSync(archivePath);
+        },
+        async ensureRunning() {
+          return { vmRunning: true, waylandReady: true };
+        },
+        async reset() {
+          return { vmRunning: true, waylandReady: true };
+        },
+      };
+
+      const mgr = new RuntimeBootstrapManager({
+        driver,
+        cacheDir: dir,
+        manifestUrl,
+        fetchFn: fakeFetch,
+      });
+
+      const snap = await mgr.start({ forceRetry: true });
+      assert.equal(snap.phase, 'ready', `scenario ${scenario} must recover cleanly`);
+      assert.equal(snap.ready, true);
+      assert.equal(
+        partExistedAtFirstArchiveFetch,
+        false,
+        `scenario ${scenario}: stale .part must be deleted before re-downloading`,
+      );
+      assert.equal(
+        metaExistedAtFirstArchiveFetch,
+        false,
+        `scenario ${scenario}: stale .chunks.json must be deleted before re-downloading`,
+      );
+      assert.ok(archiveFetchCount >= 1);
+      assert.ok(importedContent && Buffer.compare(importedContent, goodPayload) === 0);
+      assert.equal(existsSync(partPath), false);
+      assert.equal(existsSync(chunksMetaPath), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
