@@ -386,19 +386,21 @@ test('Hi0Onboarding routes all wizard and Act 0 exits through runCoordinatedExit
   assert.ok(appWakeBody.includes('if (!spaceInitializedRef.current) return false;'));
   assert.ok(appWakeBody.includes('return true;'));
 
-  const onCompleteIdx = appSrc.indexOf('onComplete={() => {');
-  const onPrepIdx = appSrc.indexOf('onPrepareVoiceBootstrap=', onCompleteIdx);
-  assert.ok(onCompleteIdx >= 0 && onPrepIdx > onCompleteIdx);
-  const onCompleteBody = appSrc.slice(onCompleteIdx, onPrepIdx);
-  assert.ok(onCompleteBody.includes('if (!onboardingStepReq.reconfigure && !spaceInitializedRef.current) return;'));
-  assert.ok(onCompleteBody.includes('setOnboardingDefaultDir(null);'));
+  const completeExitIdx = appSrc.indexOf('const completeOnboardingExit = useCallback(() => {');
+  const completeExitEnd = appSrc.indexOf('const handleReplayVoiceBootstrap = useCallback(', completeExitIdx);
+  assert.ok(completeExitIdx >= 0 && completeExitEnd > completeExitIdx);
+  const completeExitBody = appSrc.slice(completeExitIdx, completeExitEnd);
+  assert.ok(
+    completeExitBody.includes('if (!onboardingStepReq.reconfigure && !spaceInitializedRef.current)'),
+  );
+  assert.ok(completeExitBody.includes('setOnboardingDefaultDir(null);'));
+  assert.ok(appSrc.includes('onComplete={completeOnboardingExit}'));
 
   const onVoiceSessIdx = appSrc.indexOf('onStartVoiceSession={() => {');
   const onCloseIdx = appSrc.indexOf('onClose={() => {', onVoiceSessIdx);
   assert.ok(onVoiceSessIdx >= 0 && onCloseIdx > onVoiceSessIdx);
   const onVoiceSessBody = appSrc.slice(onVoiceSessIdx, onCloseIdx);
-  assert.ok(onVoiceSessBody.includes('if (!onboardingStepReq.reconfigure && !spaceInitializedRef.current) return;'));
-  assert.ok(onVoiceSessBody.includes('setOnboardingDefaultDir(null);'));
+  assert.ok(onVoiceSessBody.includes('if (!completeOnboardingExit()) return;'));
 
   // 5. wsError renders in footer alert and is announced assertively on every step
   assert.ok(onboardingSrc.includes("announce(wsError, { politeness: 'assertive' })"));
