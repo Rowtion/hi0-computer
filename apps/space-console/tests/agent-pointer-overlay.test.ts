@@ -478,3 +478,197 @@ test('Agent cursor style preference defaults to saltlake-teal (A1), persists swi
     setAgentCursorStyle(DEFAULT_AGENT_CURSOR_STYLE);
   }
 });
+
+test('stage agent pointer z-index token sits below dock and shell overlays without adding a stacking context to .hi0-live-stage', () => {
+  const tokensCss = readFileSync(resolve(consoleRoot, 'src/styles/tokens.css'), 'utf8');
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  const stageSrc = readFileSync(resolve(consoleRoot, 'src/WlandStage.tsx'), 'utf8');
+
+  const ptrMatch = tokensCss.match(/--hi0-z-agent-pointer:\s*(\d+);/);
+  const dockMatch = tokensCss.match(/--hi0-z-dock:\s*(\d+);/);
+  assert.ok(ptrMatch, 'tokens.css must define --hi0-z-agent-pointer');
+  assert.ok(dockMatch, 'tokens.css must define --hi0-z-dock');
+  const ptrZ = Number(ptrMatch[1]);
+  const dockZ = Number(dockMatch[1]);
+  assert.equal(ptrZ, 3950, '--hi0-z-agent-pointer must be 3950');
+  assert.ok(ptrZ > 3799 && ptrZ < dockZ, 'agent pointer z-index must sit above pinned windows and below dock');
+
+  // Verify shell overlay tokens all sit strictly above --hi0-z-agent-pointer
+  for (const token of [
+    '--z-activity-sheet',
+    '--hi0-z-workspace-strip',
+    '--hi0-z-fullscreen-activity',
+    '--hi0-z-fullscreen-outputs',
+  ]) {
+    const m = tokensCss.match(new RegExp(`${token}:\\s*(\\d+);`));
+    assert.ok(m, `tokens.css must define ${token}`);
+    assert.ok(Number(m[1]) > ptrZ, `${token} (${m[1]}) must paint above --hi0-z-agent-pointer (${ptrZ})`);
+  }
+
+  assert.match(
+    stageSrc,
+    /zIndex:\s*'var\(--hi0-z-agent-pointer\)'/,
+    'WlandStage.tsx must use var(--hi0-z-agent-pointer) on the stage pointer wrapper',
+  );
+  assert.doesNotMatch(
+    stageSrc,
+    /zIndex:\s*4300/,
+    'WlandStage.tsx must not hardcode zIndex: 4300',
+  );
+
+  const liveStageRule = consoleCss.match(/\.hi0-live-stage\s*\{([^}]*)\}/);
+  assert.ok(liveStageRule, '.hi0-live-stage rule must exist in console.css');
+  assert.doesNotMatch(
+    liveStageRule[1],
+    /\bz-index\s*:/,
+    '.hi0-live-stage must not declare z-index so unified window interleaving stays intact',
+  );
+});
+
+test('AgentPointerOverlay uses overflow: visible, flips top-edge @e ref chip inside, and clamps 210px pill on narrow windows', async () => {
+  const { AgentPointerOverlay, computeAgentPillPlacement } = await import(
+    '../src/components/AgentPointerOverlay'
+  );
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  const overlaySrc = readFileSync(resolve(consoleRoot, 'src/components/AgentPointerOverlay.tsx'), 'utf8');
+
+  assert.match(
+    consoleCss,
+    /\.hi0-agent-pointer-layer\s*\{[^}]*overflow:\s*visible;/s,
+    '.hi0-agent-pointer-layer must use overflow: visible',
+  );
+  assert.match(
+    consoleCss,
+    /\.hi0-agent-pointer-svg\s*\{[^}]*overflow:\s*hidden;/s,
+    '.hi0-agent-pointer-svg must keep SVG trajectories clipped inside viewBox',
+  );
+  assert.match(
+    consoleCss,
+    /\.hi0-action-highlight__ref\[data-flip-inside='true'\]\s*\{[^}]*top:\s*2px;/s,
+    '.hi0-action-highlight__ref[data-flip-inside="true"] must anchor inside the top border',
+  );
+  assert.match(
+    overlaySrc,
+    /new ResizeObserver\(/,
+    'AgentPointerOverlay must observe container dimensions via ResizeObserver outside rAF',
+  );
+
+  // Top-edge element at y = 0 flips @e ref badge inside
+  const win = { x: 0, y: 0, width: 320, height: 240 };
+  const topElemHtml = renderToStaticMarkup(
+    React.createElement(AgentPointerOverlay, {
+      highlight: {
+        actionId: 'top-ref',
+        space: 'viewport_logical',
+        kind: 'element',
+        x: 12,
+        y: 0,
+        width: 120,
+        height: 32,
+        refLabel: '@e0:s1:n1',
+        userId: 'hi0-builtin',
+        userDisplayName: 'Hi0',
+        summary: 'Clicking top bar',
+      },
+      win,
+    }),
+  );
+  assert.match(
+    topElemHtml,
+    /class="hi0-action-highlight__ref"[^>]*data-flip-inside="true">@e0:s1:n1<\/span>/,
+  );
+
+  // Pixel-space placement on a 320x240 narrow window with 210px pill keeps pill inside [8, 312] x [8, 232]
+  for (const [xPct, yPct] of [
+    [0, 0],
+    [50, 50],
+    [100, 0],
+    [100, 100],
+    [0, 100],
+  ] as const) {
+    const p = computeAgentPillPlacement({
+      cursorXPct: xPct,
+      cursorYPct: yPct,
+      containerWidth: 320,
+      containerHeight: 240,
+      pillWidth: 210,
+      pillHeight: 28,
+    });
+    const cursorX = (xPct / 100) * 320;
+    const cursorY = (yPct / 100) * 240;
+    const finalLeft = (p.flipLeft ? cursorX + 32 - 8 - 210 : cursorX + 14) + p.shiftX;
+    const finalRight = finalLeft + 210;
+    const finalTop = (p.flipUp ? cursorY + 32 - 22 - 28 : cursorY + 15) + p.shiftY;
+    const finalBottom = finalTop + 28;
+    assert.ok(
+      finalLeft >= 8 && finalRight <= 312,
+      `Pill horizontally out of bounds at (${xPct}%, ${yPct}%): [${finalLeft}, ${finalRight}]`,
+    );
+    assert.ok(
+      finalTop >= 8 && finalBottom <= 232,
+      `Pill vertically out of bounds at (${xPct}%, ${yPct}%): [${finalTop}, ${finalBottom}]`,
+    );
+  }
+});
+
+test('Salt Lake Teal pill uses AA pillBg oklch(0.50 0.085 212), custom user colors darken via color-mix, and summary opacity is 0.94', async () => {
+  const { CHROMA_PALETTES } = await import('../src/components/ChromaticRingGlyph');
+  const { AgentPointerOverlay } = await import('../src/components/AgentPointerOverlay');
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+
+  assert.equal(CHROMA_PALETTES.saltlake.accent, 'oklch(0.60 0.120 212)');
+  assert.equal(CHROMA_PALETTES.saltlake.pillBg, 'oklch(0.50 0.085 212)');
+  assert.match(
+    consoleCss,
+    /\.hi0-agent-cursor__summary\s*\{[^}]*opacity:\s*0\.94;/s,
+    '.hi0-agent-cursor__summary must raise opacity to 0.94 for WCAG AA contrast',
+  );
+
+  const win = { x: 0, y: 0, width: 1000, height: 600 };
+  const saltLakeHtml = renderToStaticMarkup(
+    React.createElement(AgentPointerOverlay, {
+      highlight: {
+        actionId: 'aa-saltlake',
+        space: 'viewport_logical',
+        kind: 'click',
+        x: 300,
+        y: 200,
+        width: 40,
+        height: 40,
+        userId: 'hi0-builtin',
+        userDisplayName: 'Hi0',
+        summary: 'Clicking Submit',
+      },
+      win,
+    }),
+  );
+  assert.match(
+    saltLakeHtml,
+    /class="hi0-agent-cursor__pill"[^>]*style="[^"]*background-color:oklch\(0\.50 0\.085 212\)/,
+    'Default Salt Lake pill must use AA pillBg',
+  );
+
+  const customColorHtml = renderToStaticMarkup(
+    React.createElement(AgentPointerOverlay, {
+      highlight: {
+        actionId: 'aa-custom',
+        space: 'viewport_logical',
+        kind: 'click',
+        x: 300,
+        y: 200,
+        width: 40,
+        height: 40,
+        userId: 'external-agent',
+        userColor: 'oklch(0.65 0.16 145)',
+        userDisplayName: 'External',
+        summary: 'Running step',
+      },
+      win,
+    }),
+  );
+  assert.match(
+    customColorHtml,
+    /class="hi0-agent-cursor__pill"[^>]*style="[^"]*background-color:color-mix\(in oklch, oklch\(0\.65 0\.16 145\) 78%/,
+    'Custom rawUserColor pill must darken via CSS color-mix',
+  );
+});

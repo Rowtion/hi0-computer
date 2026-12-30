@@ -105,6 +105,8 @@ export const CHROMA_PALETTES: Record<
     halo: string;
     /** Clean crisp coastal teal accent for architectural trails, borders, and target frames */
     accent: string;
+    /** WCAG AA darkened pill background under white cursor label text */
+    pillBg: string;
   }
 > = {
   saltlake: {
@@ -117,6 +119,7 @@ export const CHROMA_PALETTES: Record<
     ],
     halo: 'oklch(0.995 0.004 82)',
     accent: 'oklch(0.60 0.120 212)',
+    pillBg: 'oklch(0.50 0.085 212)',
   },
   'saltlake-vivid': {
     label: '澳洲盐湖 · 航拍高鲜',
@@ -128,6 +131,7 @@ export const CHROMA_PALETTES: Record<
     ],
     halo: 'oklch(1 0 0)',
     accent: 'oklch(0.62 0.145 220)',
+    pillBg: 'oklch(0.49 0.105 220)',
   },
   'saltlake-pastel': {
     label: '澳洲盐湖 · 柔光奶盐',
@@ -139,6 +143,7 @@ export const CHROMA_PALETTES: Record<
     ],
     halo: 'oklch(0.995 0.004 80)',
     accent: 'oklch(0.64 0.112 214)',
+    pillBg: 'oklch(0.50 0.085 214)',
   },
   classic: {
     label: '经典四色（红黄绿蓝）',
@@ -150,6 +155,7 @@ export const CHROMA_PALETTES: Record<
     ],
     halo: 'oklch(1 0 0)',
     accent: 'oklch(0.60 0.22 256)',
+    pillBg: 'oklch(0.48 0.18 256)',
   },
 };
 

@@ -4521,7 +4521,7 @@ export const WlandStage = memo(function WlandStage({
             width: `${livePointerPlacement.box.width}px`,
             height: `${livePointerPlacement.box.height}px`,
             pointerEvents: 'none',
-            zIndex: 4300,
+            zIndex: 'var(--hi0-z-agent-pointer)' as unknown as number,
           }}
         >
           <AgentPointerOverlay highlight={actionHighlight} win={livePointerPlacement.logicalWin} />

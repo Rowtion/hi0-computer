@@ -1862,7 +1862,7 @@
   position: absolute;
   inset: 0;
   pointer-events: none;
-  overflow: hidden;
+  overflow: visible;
   z-index: 4;
   container-type: size;
 }
@@ -1872,6 +1872,7 @@
   inset: 0;
   width: 100%;
   height: 100%;
+  overflow: hidden;
   pointer-events: none;
 }
 
@@ -1948,6 +1949,11 @@
   white-space: nowrap;
   pointer-events: none;
   box-shadow: 0 1px 4px color-mix(in oklch, var(--md-sys-color-shadow) 24%, transparent);
+}
+
+.hi0-action-highlight__ref[data-flip-inside='true'] {
+  top: 2px;
+  left: 2px;
 }
 
 @keyframes hi0AgentPointerRipple {
@@ -2037,7 +2043,7 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  max-width: 210px;
+  max-width: min(210px, calc(100cqw - 16px));
   padding: 2.5px 8px;
   border-radius: 999px;
   color: rgb(255 255 255 / 0.98);
@@ -2047,6 +2053,7 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  transform: translate3d(var(--hi0-pill-shift-x, 0px), var(--hi0-pill-shift-y, 0px), 0);
   box-shadow:
     0 2px 8px rgb(0 0 0 / 0.28),
     0 0 0 1px rgb(255 255 255 / 0.24);
@@ -2067,7 +2074,7 @@
 }
 
 .hi0-agent-cursor__summary {
-  opacity: 0.88;
+  opacity: 0.94;
   font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;

@@ -207,6 +207,76 @@ export function samplePrecomputedPolyline(
   return { tip: points[points.length - 1], dashOffset: 0 };
 }
 
+const PILL_MAX_WIDTH = 210;
+const PILL_DEFAULT_HEIGHT = 28;
+const PILL_OFFSET_X = 14;
+const PILL_OFFSET_Y = 15;
+const PILL_FLIP_RIGHT_OFFSET = 8;
+const PILL_FLIP_BOTTOM_OFFSET = 22;
+const PILL_EDGE_MARGIN = 8;
+const PILL_BOTTOM_MARGIN = 12;
+const CURSOR_ANCHOR_SIZE = 32;
+const REF_TOP_FLIP_THRESHOLD_PX = 20;
+
+export interface AgentPillPlacement {
+  flipLeft: boolean;
+  flipUp: boolean;
+  shiftX: number;
+  shiftY: number;
+}
+
+/**
+ * Computes pixel-space flip and clamping offsets for `.hi0-agent-cursor__pill`
+ * from cached container and pill dimensions (zero synchronous layout reads).
+ */
+export function computeAgentPillPlacement(params: {
+  cursorXPct: number;
+  cursorYPct: number;
+  containerWidth: number;
+  containerHeight: number;
+  pillWidth?: number;
+  pillHeight?: number;
+  cursorAnchorSize?: number;
+}): AgentPillPlacement {
+  const containerW = Math.max(1, params.containerWidth);
+  const containerH = Math.max(1, params.containerHeight);
+  const cursorAnchor = params.cursorAnchorSize ?? CURSOR_ANCHOR_SIZE;
+  const maxAllowedW = Math.max(0, containerW - PILL_EDGE_MARGIN * 2);
+  const effectivePillW = Math.min(
+    PILL_MAX_WIDTH,
+    maxAllowedW > 0 ? Math.min(params.pillWidth ?? PILL_MAX_WIDTH, maxAllowedW) : PILL_MAX_WIDTH,
+  );
+  const effectivePillH = Math.max(1, params.pillHeight ?? PILL_DEFAULT_HEIGHT);
+
+  const cursorX = (clamp(params.cursorXPct, 0, 100) / 100) * containerW;
+  const cursorY = (clamp(params.cursorYPct, 0, 100) / 100) * containerH;
+
+  const remainingRight = containerW - cursorX;
+  const flipLeft = remainingRight < PILL_OFFSET_X + effectivePillW + PILL_EDGE_MARGIN;
+
+  const naturalLeft = flipLeft
+    ? cursorX + cursorAnchor - PILL_FLIP_RIGHT_OFFSET - effectivePillW
+    : cursorX + PILL_OFFSET_X;
+  const minLeft = PILL_EDGE_MARGIN;
+  const maxLeft = Math.max(minLeft, containerW - PILL_EDGE_MARGIN - effectivePillW);
+  const clampedLeft = clamp(naturalLeft, minLeft, maxLeft);
+  const shiftX = Math.round(clampedLeft - naturalLeft);
+
+  const remainingBottom = containerH - cursorY;
+  const flipUpThreshold = PILL_OFFSET_Y + effectivePillH + PILL_BOTTOM_MARGIN;
+  const flipUp = remainingBottom < flipUpThreshold && cursorY > remainingBottom;
+
+  const naturalTop = flipUp
+    ? cursorY + cursorAnchor - PILL_FLIP_BOTTOM_OFFSET - effectivePillH
+    : cursorY + PILL_OFFSET_Y;
+  const minTop = PILL_EDGE_MARGIN;
+  const maxTop = Math.max(minTop, containerH - PILL_EDGE_MARGIN - effectivePillH);
+  const clampedTop = clamp(naturalTop, minTop, maxTop);
+  const shiftY = Math.round(clampedTop - naturalTop);
+
+  return { flipLeft, flipUp, shiftX, shiftY };
+}
+
 function formatCursorTransform(xPct: number, yPct: number): string {
   return `translate3d(${xPct}cqw, ${yPct}cqh, 0)`;
 }
@@ -248,6 +318,11 @@ export const AgentPointerOverlay = memo(function AgentPointerOverlay({
   const accentColor = useSaltLakePalette
     ? SALTLAKE_PALETTE.accent
     : rawUserColor || 'var(--hi0-accent)';
+  const pillBgColor = useSaltLakePalette
+    ? SALTLAKE_PALETTE.pillBg
+    : rawUserColor
+      ? `color-mix(in oklch, ${rawUserColor} 78%, var(--md-sys-color-shadow, black))`
+      : 'color-mix(in oklch, var(--hi0-accent) 78%, var(--md-sys-color-shadow, black))';
   const { t, locale } = useI18n();
   const agentName = highlight.userDisplayName || t('activity.defaultAgentName');
 
@@ -292,12 +367,74 @@ export const AgentPointerOverlay = memo(function AgentPointerOverlay({
   const rafRef = useRef<number | null>(null);
   const dragDoneRef = useRef<boolean>(false);
 
+  const layerRef = useRef<HTMLDivElement | null>(null);
   const cursorRef = useRef<HTMLDivElement | null>(null);
   const pillRef = useRef<HTMLSpanElement | null>(null);
   const dragGlowLineRef = useRef<SVGLineElement | null>(null);
   const dragGuideLineRef = useRef<SVGLineElement | null>(null);
   const strokeGlowPolylineRef = useRef<SVGPolylineElement | null>(null);
   const strokeCorePolylineRef = useRef<SVGPolylineElement | null>(null);
+
+  const [observedContainerSize, setObservedContainerSize] = useState<{
+    width: number;
+    height: number;
+  } | null>(null);
+  const [observedPillSize, setObservedPillSize] = useState<{
+    width: number;
+    height: number;
+  } | null>(null);
+  const containerSizeRef = useRef<{ width: number; height: number }>({
+    width: winW,
+    height: winH,
+  });
+  const pillSizeRef = useRef<{ width: number; height: number }>({
+    width: PILL_MAX_WIDTH,
+    height: PILL_DEFAULT_HEIGHT,
+  });
+
+  useEffect(() => {
+    const layerEl = layerRef.current;
+    const pillEl = pillRef.current;
+    if (typeof ResizeObserver !== 'function' || (!layerEl && !pillEl)) {
+      return;
+    }
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const box = entry.borderBoxSize?.[0];
+        const nextW = Math.round(box ? box.inlineSize : entry.contentRect.width);
+        const nextH = Math.round(box ? box.blockSize : entry.contentRect.height);
+        if (nextW <= 0 || nextH <= 0) continue;
+        if (entry.target === layerEl) {
+          if (
+            containerSizeRef.current.width !== nextW ||
+            containerSizeRef.current.height !== nextH
+          ) {
+            containerSizeRef.current = { width: nextW, height: nextH };
+            setObservedContainerSize({ width: nextW, height: nextH });
+          }
+        } else if (entry.target === pillEl) {
+          if (
+            pillSizeRef.current.width !== nextW ||
+            pillSizeRef.current.height !== nextH
+          ) {
+            pillSizeRef.current = { width: nextW, height: nextH };
+            setObservedPillSize({ width: nextW, height: nextH });
+          }
+        }
+      }
+    });
+    if (layerEl) observer.observe(layerEl);
+    if (pillEl) observer.observe(pillEl);
+    return () => {
+      observer.disconnect();
+    };
+  }, []);
+
+  const containerWidth = observedContainerSize?.width ?? winW;
+  const containerHeight = observedContainerSize?.height ?? winH;
+  if (!observedContainerSize) {
+    containerSizeRef.current = { width: winW, height: winH };
+  }
 
   const hasDragEndpoints = Boolean(highlight.from && highlight.to);
 
@@ -411,8 +548,14 @@ export const AgentPointerOverlay = memo(function AgentPointerOverlay({
 
       const cursorXPct = clamp((cursorLocal.x / width) * 100, 0, 100);
       const cursorYPct = clamp((cursorLocal.y / height) * 100, 0, 100);
-      const flipLeft = cursorXPct > 70;
-      const flipUp = cursorYPct > 84;
+      const placement = computeAgentPillPlacement({
+        cursorXPct,
+        cursorYPct,
+        containerWidth: containerSizeRef.current.width,
+        containerHeight: containerSizeRef.current.height,
+        pillWidth: pillSizeRef.current.width,
+        pillHeight: pillSizeRef.current.height,
+      });
 
       const cursorEl = cursorRef.current;
       if (cursorEl) {
@@ -422,8 +565,10 @@ export const AgentPointerOverlay = memo(function AgentPointerOverlay({
 
       const pillEl = pillRef.current;
       if (pillEl) {
-        pillEl.dataset.flipLeft = String(flipLeft);
-        pillEl.dataset.flipUp = String(flipUp);
+        pillEl.dataset.flipLeft = String(placement.flipLeft);
+        pillEl.dataset.flipUp = String(placement.flipUp);
+        pillEl.style.setProperty('--hi0-pill-shift-x', `${placement.shiftX}px`);
+        pillEl.style.setProperty('--hi0-pill-shift-y', `${placement.shiftY}px`);
       }
 
       if (kind === 'drag' && fromLocal && toLocal) {
@@ -506,21 +651,30 @@ export const AgentPointerOverlay = memo(function AgentPointerOverlay({
 
   const cursorXPct = clamp((renderCursorLocal.x / winW) * 100, 0, 100);
   const cursorYPct = clamp((renderCursorLocal.y / winH) * 100, 0, 100);
-  const flipLeft = cursorXPct > 70;
-  const flipUp = cursorYPct > 84;
+  const pillPlacement = computeAgentPillPlacement({
+    cursorXPct,
+    cursorYPct,
+    containerWidth,
+    containerHeight,
+    pillWidth: observedPillSize?.width,
+    pillHeight: observedPillSize?.height,
+  });
+  const { flipLeft, flipUp, shiftX: pillShiftX, shiftY: pillShiftY } = pillPlacement;
 
   const rippleLocal = dragDone && dragToLocal ? dragToLocal : renderCursorLocal;
   const rippleXPct = clamp((rippleLocal.x / winW) * 100, 0, 100);
   const rippleYPct = clamp((rippleLocal.y / winH) * 100, 0, 100);
 
   // Element aiming frame (for semantic element & type actions with concrete bounds)
+  const elemTopPct = clamp(((highlight.y - winY) / winH) * 100, 0, 98);
   const elemBox =
     (kind === 'element' || (kind === 'type' && highlight.width > 8 && highlight.height > 8))
       ? {
           left: clamp(((highlight.x - winX) / winW) * 100, 0, 98),
-          top: clamp(((highlight.y - winY) / winH) * 100, 0, 98),
+          top: elemTopPct,
           width: clamp((highlight.width / winW) * 100, 2, 100),
           height: clamp((highlight.height / winH) * 100, 2, 100),
+          flipRefInside: (elemTopPct / 100) * containerHeight < REF_TOP_FLIP_THRESHOLD_PX,
         }
       : null;
 
@@ -585,6 +739,7 @@ export const AgentPointerOverlay = memo(function AgentPointerOverlay({
 
   return (
     <div
+      ref={layerRef}
       className="hi0-agent-pointer-layer"
       style={
         {
@@ -615,7 +770,14 @@ export const AgentPointerOverlay = memo(function AgentPointerOverlay({
           <span className="hi0-action-highlight__corner hi0-action-highlight__corner--tr" />
           <span className="hi0-action-highlight__corner hi0-action-highlight__corner--br" />
           <span className="hi0-action-highlight__corner hi0-action-highlight__corner--bl" />
-          {refBadge ? <span className="hi0-action-highlight__ref">{refBadge}</span> : null}
+          {refBadge ? (
+            <span
+              className="hi0-action-highlight__ref"
+              data-flip-inside={elemBox.flipRefInside ? 'true' : undefined}
+            >
+              {refBadge}
+            </span>
+          ) : null}
         </div>
       ) : null}
 
@@ -772,7 +934,13 @@ export const AgentPointerOverlay = memo(function AgentPointerOverlay({
           className="hi0-agent-cursor__pill"
           data-flip-left={flipLeft}
           data-flip-up={flipUp}
-          style={{ backgroundColor: accentColor }}
+          style={
+            {
+              backgroundColor: pillBgColor,
+              '--hi0-pill-shift-x': `${pillShiftX}px`,
+              '--hi0-pill-shift-y': `${pillShiftY}px`,
+            } as React.CSSProperties
+          }
         >
           {isBeaconOnly && taskIntent && morphMod ? (
             <morphMod.AgentCursorPillEmblem intent={taskIntent} />
