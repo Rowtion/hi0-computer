@@ -475,11 +475,13 @@ interface StagedWebRtcInteraction {
 }
 
 interface ActiveWebRtcSwap {
+  attemptId: number;
+  baseEpoch: number;
+  abortController: AbortController;
   targetVoice: string;
   targetBootstrapMode: boolean;
   includesBootstrapExit: boolean;
   includesVoiceSwitch: boolean;
-  epoch: number;
   superseded: boolean;
   waiters: Array<(ok: boolean) => void>;
 }
@@ -587,6 +589,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
   private bootstrapExitRetryCount = 0;
   private bootstrapExitNextRetryAt = 0;
   private activeWebRtcSwap: ActiveWebRtcSwap | null = null;
+  private nextWebRtcSwapAttemptId = 0;
   private queuedWebRtcSwap: QueuedWebRtcSwap | null = null;
   private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
   private preConnectFlushTimer: ReturnType<typeof setInterval> | null = null;
@@ -706,6 +709,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
   syncWebRtcHandshakeEpoch(epoch: number): number {
     if (Number.isInteger(epoch) && epoch > this.webrtcHandshakeEpoch) {
       this.webrtcHandshakeEpoch = epoch;
+      this.activeWebRtcSwap?.abortController.abort(new Error('webrtc_epoch_synced'));
     }
     return this.webrtcHandshakeEpoch;
   }
@@ -713,6 +717,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
   advanceWebRtcHandshakeEpoch(reason = 'webrtc_epoch_advanced'): number {
     this.webrtcHandshakeEpoch += 1;
     this.abortActiveWebRtcRequest(reason);
+    this.activeWebRtcSwap?.abortController.abort(new Error(reason));
     return this.webrtcHandshakeEpoch;
   }
 
@@ -732,6 +737,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
   private cancelPendingWebRtcSwaps(): void {
     if (this.activeWebRtcSwap) {
       this.activeWebRtcSwap.superseded = true;
+      this.activeWebRtcSwap.abortController.abort(new Error('webrtc_swap_cancelled'));
     }
     if (this.queuedWebRtcSwap) {
       const waiters = this.queuedWebRtcSwap.waiters.splice(0);
@@ -1151,8 +1157,10 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
 
     const timeoutMs = Math.max(2_500, this.options.handshakeTimeoutMs ?? 10_000);
     const linkedAbort = createLinkedTimeoutAbort(timeoutMs, attemptSignal);
-    this.abortActiveWebRtcRequest('webrtc_prep_superseded');
-    this.activeWebRtcAbortController = linkedAbort.controller;
+    if (commitState) {
+      this.abortActiveWebRtcRequest('webrtc_prep_superseded');
+      this.activeWebRtcAbortController = linkedAbort.controller;
+    }
     let res: Response;
     try {
       res = await fetchFn(`${restBase}/interactions`, {
@@ -1192,7 +1200,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       );
     } finally {
       linkedAbort.cleanup();
-      if (this.activeWebRtcAbortController === linkedAbort.controller) {
+      if (commitState && this.activeWebRtcAbortController === linkedAbort.controller) {
         this.activeWebRtcAbortController = null;
       }
     }
@@ -3695,7 +3703,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
           waiters: mergedWaiters,
         };
         current.superseded = true;
-        this.advanceWebRtcHandshakeEpoch('webrtc_swap_coalesced');
+        current.abortController.abort(new Error('webrtc_swap_coalesced'));
         return;
       }
 
@@ -3739,16 +3747,29 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       const activeSessionId = this.attachedOptions.sessionId;
       const targetVoice = req.voiceName?.trim() || this.attachedOptions.voiceName?.trim() || '';
       const targetBootstrapMode = this.bootstrapMode;
-      const swapEpoch = this.advanceWebRtcHandshakeEpoch('webrtc_swap_start');
+      const includesBootstrapExit = Boolean(
+        req.includesBootstrapExit ||
+          (!targetBootstrapMode && this.lastSessionCreatedWithBootstrapMode),
+      );
+      if (
+        !req.includesVoiceSwitch &&
+        includesBootstrapExit &&
+        (this.lifecycleState !== 'connected' || !this.isTurnIdleForSessionSwap())
+      ) {
+        if (this.lastSessionCreatedWithBootstrapMode) this.pendingBootstrapExitSwap = true;
+        for (const resolve of req.waiters) resolve(true);
+        return;
+      }
+      const attemptId = (this.nextWebRtcSwapAttemptId += 1);
+      const baseEpoch = this.webrtcHandshakeEpoch;
       const swap: ActiveWebRtcSwap = {
+        attemptId,
+        baseEpoch,
+        abortController: new AbortController(),
         targetVoice,
         targetBootstrapMode,
-        includesBootstrapExit: Boolean(
-          req.includesBootstrapExit ||
-            (!targetBootstrapMode && this.lastSessionCreatedWithBootstrapMode),
-        ),
+        includesBootstrapExit,
         includesVoiceSwitch: req.includesVoiceSwitch,
-        epoch: swapEpoch,
         superseded: false,
         waiters: req.waiters,
       };
@@ -3763,8 +3784,10 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       const isWebRtcAttemptCurrent = (): boolean =>
         !this.isTearingDown() &&
         this.activeTransportKind === 'webrtc' &&
-        this.webrtcHandshakeEpoch === swapEpoch &&
-        !swap.superseded;
+        this.nextWebRtcSwapAttemptId === attemptId &&
+        this.webrtcHandshakeEpoch === baseEpoch &&
+        !swap.superseded &&
+        !swap.abortController.signal.aborted;
 
       const candidateAttachOptions: ManagedDuplexAudioAttachOptions = {
         ...this.attachedOptions,
@@ -3775,7 +3798,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
         const staged = await this.prepareWebRtcInteractionStaged(
           {
             ...candidateAttachOptions,
-            handshakeEpoch: swapEpoch,
+            signal: swap.abortController.signal,
             isEpochCurrent: isWebRtcAttemptCurrent,
             commitAttachOptions: false,
             commitState: false,
@@ -3788,10 +3811,10 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
           if (swap.superseded && this.queuedWebRtcSwap) {
             continue;
           }
-          const remainingWaiters = swap.waiters.splice(0);
-          for (const resolve of remainingWaiters) {
-            resolve(false);
+          if (this.externalEventSender !== null && this.lifecycleState === 'reconnecting') {
+            this.lifecycleState = 'connected';
           }
+          for (const resolve of swap.waiters.splice(0)) resolve(false);
           return;
         }
 
@@ -3805,20 +3828,18 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
           if (this.lastSessionCreatedWithBootstrapMode) {
             this.pendingBootstrapExitSwap = true;
           }
-          const deferredWaiters = swap.waiters.splice(0);
-          for (const resolve of deferredWaiters) {
-            resolve(true);
-          }
+          for (const resolve of swap.waiters.splice(0)) resolve(true);
           return;
         }
 
         // Atomic commit immediately before detaching the active DataChannel and emitting renegotiation
+        this.activeWebRtcSwap = null;
+        this.bootstrapExitSwapInFlight = false;
+        const swapEpoch = this.advanceWebRtcHandshakeEpoch('webrtc_swap_commit');
         this.commitStagedWebRtcInteraction(staged, this.snapshotGetter, true, true);
         this.externalEventSender = null;
         this.pruneBoundWebRtcRenegotiationQueue();
         this.lifecycleState = 'connecting';
-        this.activeWebRtcSwap = null;
-        this.bootstrapExitSwapInFlight = false;
 
         if (this.pendingVoiceSwitch && this.pendingVoiceSwitch.voiceName === staged.voice) {
           this.pendingVoiceSwitch = null;
@@ -3831,10 +3852,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
           handshakeEpoch: swapEpoch,
         });
 
-        const doneWaiters = swap.waiters.splice(0);
-        for (const resolve of doneWaiters) {
-          resolve(true);
-        }
+        for (const resolve of swap.waiters.splice(0)) resolve(true);
         return;
       } catch (err) {
         this.activeWebRtcSwap = null;
@@ -3843,10 +3861,10 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
           continue;
         }
         if (!isWebRtcAttemptCurrent()) {
-          const remainingWaiters = swap.waiters.splice(0);
-          for (const resolve of remainingWaiters) {
-            resolve(false);
+          if (this.externalEventSender !== null && this.lifecycleState === 'reconnecting') {
+            this.lifecycleState = 'connected';
           }
+          for (const resolve of swap.waiters.splice(0)) resolve(false);
           return;
         }
 
@@ -3885,7 +3903,8 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
 
         if (this.externalEventSender !== null) {
           this.lifecycleState = 'connected';
-        } else if (swap.includesVoiceSwitch) {
+          this.drainPendingVoiceSwitch();
+        } else {
           this.transitionToClosed(safeErr, 'abnormal', 1011);
         }
 
