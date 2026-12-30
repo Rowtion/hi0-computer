@@ -706,3 +706,464 @@ createRoot(document.getElementById('root')).render(<SettingsDropdownHarness />);
     await vite.close();
   }
 });
+
+test('SystemContextMenu supports portalContainer and App.tsx portals Launchpad tile menus with backdrop click guard', () => {
+  const ctxMenuSrc = readFileSync(
+    resolve(consoleRoot, 'src/SystemContextMenu.tsx'),
+    'utf8',
+  );
+  assert.match(ctxMenuSrc, /portalContainer\?:\s*HTMLElement\s*\|\s*null;/);
+  assert.match(ctxMenuSrc, /closest<HTMLElement>\('\[role="dialog"\]\[aria-modal="true"\]'\)/);
+  assert.match(ctxMenuSrc, /<DropdownMenu\.Portal\s+container=\{portalContainer\}>/);
+
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  assert.match(appSrc, /const launcherRef\s*=\s*useRef<HTMLDivElement>\(null\)/);
+  assert.match(appSrc, /const suppressLauncherBackdropClickRef\s*=\s*useRef\(false\)/);
+  assert.match(appSrc, /portalContainer:\s*source\s*===\s*'launcher'\s*\?\s*launcherRef\.current\s*:\s*null/);
+  assert.match(
+    appSrc,
+    /ref=\{launcherRef\}[\s\S]*?className="hi0-launcher"[\s\S]*?onPointerDownCapture=\{\(\)\s*=>\s*\{[\s\S]*?suppressLauncherBackdropClickRef\.current\s*=\s*Boolean\(contextMenu\);/,
+  );
+  assert.match(
+    appSrc,
+    /if\s*\(suppressLauncherBackdropClickRef\.current\)\s*\{[\s\S]*?suppressLauncherBackdropClickRef\.current\s*=\s*false;[\s\S]*?return;/,
+  );
+});
+
+test('Launchpad tile SystemContextMenu portals inside .hi0-launcher, preserves focus navigation, unwinds Escape, and requires two backdrop clicks in Chromium', async (t) => {
+  const chromeBin = findChromiumBinary();
+  if (!chromeBin) {
+    t.skip('No Chrome/Chromium binary available on this host');
+    return;
+  }
+
+  const harnessCode = `
+import React, { useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { LazyMotion, domAnimation } from 'motion/react';
+import '/src/styles/tokens.css';
+import '/src/styles/global.css';
+import '/src/console.css';
+import { OverlayDialog, LiveAnnouncerProvider } from '/src/ui/index.tsx';
+import { I18nProvider } from '/src/i18n/index.tsx';
+import { SystemContextMenu } from '/src/SystemContextMenu.tsx';
+import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer } from '/src/lib/escape-stack.ts';
+
+window.__selectedActions = [];
+
+function LaunchpadContextMenuHarness() {
+  const [launcherOpen, setLauncherOpen] = useState(true);
+  const [contextMenu, setContextMenu] = useState(null);
+  const searchInputRef = useRef(null);
+  const launcherRef = useRef(null);
+  const suppressLauncherBackdropClickRef = useRef(false);
+
+  const openTileMenu = (ev, useExplicitPortalContainer) => {
+    const triggerEl = ev.currentTarget;
+    const rect = triggerEl.getBoundingClientRect();
+    setContextMenu({
+      x: Math.round(rect.left),
+      y: Math.round(rect.bottom + 4),
+      triggerEl,
+      portalContainer: useExplicitPortalContainer ? launcherRef.current : undefined,
+      ariaLabel: 'Terminal actions',
+      items: [
+        {
+          type: 'item',
+          id: 'open',
+          label: 'Open',
+          onSelect: () => window.__selectedActions.push('open'),
+        },
+        {
+          type: 'item',
+          id: 'pin',
+          label: 'Pin to Dock',
+          onSelect: () => window.__selectedActions.push('pin'),
+        },
+        { type: 'separator', id: 'sep-1' },
+        {
+          type: 'item',
+          id: 'uninstall',
+          label: 'Uninstall',
+          tone: 'danger',
+          onSelect: () => window.__selectedActions.push('uninstall'),
+        },
+      ],
+    });
+  };
+
+  return (
+    <LazyMotion features={domAnimation}>
+      <I18nProvider>
+        <LiveAnnouncerProvider>
+          <div id="desktop-shell">
+            <button id="reopen-launcher" type="button" onClick={() => setLauncherOpen(true)}>
+              Open Launchpad
+            </button>
+            <div
+              id="launcher-state"
+              data-open={String(launcherOpen)}
+              data-menu-open={String(Boolean(contextMenu))}
+            />
+
+            <OverlayDialog
+              open={launcherOpen}
+              onOpenChange={setLauncherOpen}
+              aria-label="Applications"
+              onEscapeKeyDown={(ev) => {
+                if (hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.LAUNCHER)) {
+                  ev.preventDefault();
+                }
+              }}
+              onOpenAutoFocus={(ev) => {
+                ev.preventDefault();
+                searchInputRef.current?.focus({ preventScroll: true });
+              }}
+              onPointerDownOutside={(ev) => {
+                if (contextMenu) ev.preventDefault();
+              }}
+              asChild
+            >
+              <div
+                ref={launcherRef}
+                className="hi0-launcher"
+                onPointerDownCapture={() => {
+                  suppressLauncherBackdropClickRef.current = Boolean(contextMenu);
+                }}
+                onClick={(ev) => {
+                  if (suppressLauncherBackdropClickRef.current) {
+                    suppressLauncherBackdropClickRef.current = false;
+                    return;
+                  }
+                  if (ev.target === ev.currentTarget) {
+                    setLauncherOpen(false);
+                  }
+                }}
+              >
+                <div className="hi0-launcher__sheet">
+                  <div className="hi0-launcher__header">
+                    <div className="hi0-launcher__spotlight-row">
+                      <input
+                        ref={searchInputRef}
+                        type="text"
+                        className="hi0-launcher__spotlight-input"
+                        aria-label="Search applications"
+                        placeholder="Search"
+                      />
+                    </div>
+                  </div>
+                  <div className="hi0-launcher__grid-wrap">
+                    <div className="hi0-launcher__grid">
+                      <div className="hi0-launcher__tile-wrap" data-app="terminal">
+                        <button type="button" className="hi0-launcher__tile" data-app="terminal">
+                          <span className="hi0-launcher__name">Terminal</span>
+                        </button>
+                        <button
+                          id="tile-menu-explicit"
+                          type="button"
+                          className="hi0-launcher__tile-menu"
+                          aria-label="Manage Terminal"
+                          onClick={(ev) => openTileMenu(ev, true)}
+                        >
+                          ...
+                        </button>
+                      </div>
+                      <div className="hi0-launcher__tile-wrap" data-app="files">
+                        <button type="button" className="hi0-launcher__tile" data-app="files">
+                          <span className="hi0-launcher__name">Files</span>
+                        </button>
+                        <button
+                          id="tile-menu-fallback"
+                          type="button"
+                          className="hi0-launcher__tile-menu"
+                          aria-label="Manage Files"
+                          onClick={(ev) => openTileMenu(ev, false)}
+                        >
+                          ...
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </OverlayDialog>
+
+            {contextMenu ? (
+              <SystemContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
+            ) : null}
+          </div>
+        </LiveAnnouncerProvider>
+      </I18nProvider>
+    </LazyMotion>
+  );
+}
+
+createRoot(document.getElementById('root')).render(<LaunchpadContextMenuHarness />);
+`;
+
+  const vite = await startIsolatedViteServer({
+    root: consoleRoot,
+    prefix: 'hi0-vite-launchpad-portal-',
+    optimizeDeps: {
+      entries: ['index.html', 'src/ui/index.tsx'],
+    },
+    plugins: [
+      {
+        name: 'launchpad-context-menu-portal-harness',
+        configureServer(server) {
+          server.middlewares.use(async (req, res, next) => {
+            if (req.url === '/__launchpad_portal_test__.html') {
+              const rawHtml =
+                '<!doctype html><html data-theme="light"><body><div id="root"></div><script type="module" src="/__launchpad_portal_test__.tsx"></script></body></html>';
+              const html = await server.transformIndexHtml(req.url, rawHtml);
+              res.setHeader('Content-Type', 'text/html; charset=utf-8');
+              res.end(html);
+              return;
+            }
+            next();
+          });
+        },
+        resolveId(id) {
+          if (id === '/__launchpad_portal_test__.tsx') return '/__launchpad_portal_test__.tsx';
+          return null;
+        },
+        load(id) {
+          if (id === '/__launchpad_portal_test__.tsx') return harnessCode;
+          return null;
+        },
+      },
+    ],
+  });
+
+  let chrome: Awaited<ReturnType<typeof launchHeadlessChromium>> | null = null;
+  let cdp: SimpleCdpClient | null = null;
+
+  try {
+    chrome = await launchHeadlessChromium({
+      chromePath: chromeBin,
+      windowSize: '1100,820',
+      url: `${vite.baseUrl}/__launchpad_portal_test__.html`,
+      prefix: 'hi0-launchpad-portal-test-',
+    });
+
+    cdp = await SimpleCdpClient.connect(chrome.pageWebSocketUrl);
+    await cdp.send('Runtime.enable');
+    await cdp.send('Page.enable');
+
+    const waitForLauncherReady = async () => {
+      const ready = await waitFor(
+        () =>
+          cdp!.eval<boolean>(
+            `Boolean(document.querySelector('.hi0-launcher__sheet') && document.getElementById('tile-menu-explicit'))`,
+          ),
+        Boolean,
+        25_000,
+      );
+      assert.equal(ready, true, 'Launchpad and tile menu trigger must mount');
+      const settledTransform = await waitFor(
+        () =>
+          cdp!.eval<string>(
+            `getComputedStyle(document.querySelector('.hi0-launcher__sheet')).transform`,
+          ),
+        (tr) => tr === 'none',
+        3000,
+      );
+      assert.equal(settledTransform, 'none', 'Launchpad sheet entrance animation must settle');
+    };
+
+    await waitForLauncherReady();
+
+    const openTileMenuById = async (triggerId: 'tile-menu-explicit' | 'tile-menu-fallback') => {
+      // Focus the tile-menu button so .hi0-launcher__tile-wrap:focus-within enables pointer-events: auto
+      await cdp!.eval(`document.getElementById('${triggerId}').focus()`);
+      const pointerEvents = await waitFor(
+        () =>
+          cdp!.eval<string>(
+            `getComputedStyle(document.getElementById('${triggerId}')).pointerEvents`,
+          ),
+        (pe) => pe === 'auto',
+      );
+      assert.equal(pointerEvents, 'auto', `[${triggerId}] Tile menu button must be clickable`);
+      const triggerPos = await cdp!.eval<{ x: number; y: number }>(`(() => {
+        const r = document.getElementById('${triggerId}').getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      })()`);
+      await cdp!.clickPoint(triggerPos.x, triggerPos.y);
+      const menuOpened = await waitFor(
+        () => cdp!.eval<boolean>(`Boolean(document.querySelector('.hi0-ctx-menu'))`),
+        Boolean,
+      );
+      assert.equal(menuOpened, true, `[${triggerId}] Clicking tile menu button must open .hi0-ctx-menu`);
+    };
+
+    const verifyMenuPortalAndKeyboard = async (triggerId: 'tile-menu-explicit' | 'tile-menu-fallback') => {
+      await openTileMenuById(triggerId);
+
+      const openState = await waitFor(
+        () =>
+          cdp!.eval<{
+            launcherOpen: boolean;
+            menuExists: boolean;
+            containedInLauncher: boolean;
+            ariaHiddenInLauncher: boolean;
+            activeRole: string | null;
+            activeLabel: string | null;
+            menuWidth: number;
+            menuHeight: number;
+          }>(`(() => {
+            const launcher = document.querySelector('.hi0-launcher');
+            const menu = document.querySelector('.hi0-ctx-menu');
+            let hidden = false;
+            let cur = menu;
+            while (cur && cur !== launcher && cur !== document.body) {
+              if (cur.getAttribute && cur.getAttribute('aria-hidden') === 'true') hidden = true;
+              cur = cur.parentElement;
+            }
+            const rect = menu?.getBoundingClientRect();
+            return {
+              launcherOpen: document.getElementById('launcher-state')?.getAttribute('data-open') === 'true',
+              menuExists: Boolean(menu),
+              containedInLauncher: Boolean(launcher && menu && launcher.contains(menu)),
+              ariaHiddenInLauncher: hidden,
+              activeRole: document.activeElement?.getAttribute?.('role') ?? null,
+              activeLabel: document.activeElement?.textContent?.trim() ?? null,
+              menuWidth: rect?.width ?? 0,
+              menuHeight: rect?.height ?? 0,
+            };
+          })()`),
+        (s) => s.menuExists && s.activeRole === 'menuitem' && s.activeLabel === 'Open',
+      );
+
+      assert.equal(openState.launcherOpen, true, `[${triggerId}] Launchpad must stay open`);
+      assert.equal(openState.menuExists, true, `[${triggerId}] Context menu must open`);
+      assert.equal(openState.containedInLauncher, true, `[${triggerId}] Context menu must portal inside .hi0-launcher`);
+      assert.equal(openState.ariaHiddenInLauncher, false, `[${triggerId}] Context menu must not be aria-hidden`);
+      assert.equal(openState.activeRole, 'menuitem', `[${triggerId}] Focus must land on first menuitem`);
+      assert.equal(openState.activeLabel, 'Open');
+      assert.ok(openState.menuWidth > 80 && openState.menuHeight > 60, `[${triggerId}] Context menu must not be clipped`);
+
+      // ArrowDown -> Pin to Dock, ArrowDown -> Uninstall, ArrowUp -> Pin to Dock
+      await cdp!.pressKey('ArrowDown');
+      const secondLabel = await waitFor(
+        () => cdp!.eval<string | null>(`document.activeElement?.textContent?.trim() ?? null`),
+        (label) => label === 'Pin to Dock',
+      );
+      assert.equal(secondLabel, 'Pin to Dock', `[${triggerId}] ArrowDown must move focus to second item`);
+
+      await cdp!.pressKey('ArrowDown');
+      const thirdLabel = await waitFor(
+        () => cdp!.eval<string | null>(`document.activeElement?.textContent?.trim() ?? null`),
+        (label) => label === 'Uninstall',
+      );
+      assert.equal(thirdLabel, 'Uninstall', `[${triggerId}] ArrowDown must skip separator to third item`);
+
+      await cdp!.pressKey('ArrowUp');
+      const backToSecond = await waitFor(
+        () => cdp!.eval<string | null>(`document.activeElement?.textContent?.trim() ?? null`),
+        (label) => label === 'Pin to Dock',
+      );
+      assert.equal(backToSecond, 'Pin to Dock', `[${triggerId}] ArrowUp must move focus back to second item`);
+
+      // Escape closes only context menu, keeps Launchpad open, and restores focus to trigger
+      await cdp!.pressKey('Escape');
+      const afterEscape = await waitFor(
+        () =>
+          cdp!.eval<{
+            launcherOpen: boolean;
+            menuExists: boolean;
+            activeId: string | null;
+          }>(`({
+            launcherOpen: document.getElementById('launcher-state')?.getAttribute('data-open') === 'true',
+            menuExists: Boolean(document.querySelector('.hi0-ctx-menu')),
+            activeId: document.activeElement?.id ?? null,
+          })`),
+        (s) => !s.menuExists && s.activeId === triggerId,
+      );
+      assert.equal(afterEscape.launcherOpen, true, `[${triggerId}] Escape must not close Launchpad`);
+      assert.equal(afterEscape.menuExists, false, `[${triggerId}] Escape must close context menu`);
+      assert.equal(afterEscape.activeId, triggerId, `[${triggerId}] Escape must restore focus to tile trigger`);
+    };
+
+    // 1. Verify explicit portalContainer path and closest modal dialog fallback path
+    await verifyMenuPortalAndKeyboard('tile-menu-explicit');
+    await verifyMenuPortalAndKeyboard('tile-menu-fallback');
+
+    // 2. Verify two-click backdrop dismissal when context menu is open
+    await openTileMenuById('tile-menu-explicit');
+
+    // First click on .hi0-launcher backdrop (top-left outside .hi0-launcher__sheet) closes ONLY context menu
+    await cdp.clickPoint(16, 16);
+    const afterFirstBackdropClick = await waitFor(
+      () =>
+        cdp!.eval<{ launcherOpen: boolean; menuExists: boolean }>(`({
+          launcherOpen: document.getElementById('launcher-state')?.getAttribute('data-open') === 'true',
+          menuExists: Boolean(document.querySelector('.hi0-ctx-menu')),
+        })`),
+      (s) => !s.menuExists,
+    );
+    assert.equal(afterFirstBackdropClick.menuExists, false, 'First backdrop click must dismiss context menu');
+    assert.equal(afterFirstBackdropClick.launcherOpen, true, 'First backdrop click must keep Launchpad open');
+
+    // Second click on .hi0-launcher backdrop closes Launchpad
+    await cdp.clickPoint(16, 16);
+    const afterSecondBackdropClick = await waitFor(
+      () => cdp!.eval<boolean>(`document.getElementById('launcher-state')?.getAttribute('data-open') === 'true'`),
+      (open) => !open,
+    );
+    assert.equal(afterSecondBackdropClick, false, 'Second backdrop click must close Launchpad');
+
+    // 3. Edge case: press down on backdrop while menu is open and drag onto sheet before releasing,
+    // then a subsequent single backdrop click must still close Launchpad.
+    await cdp.eval(`document.getElementById('reopen-launcher').click()`);
+    await waitForLauncherReady();
+    await openTileMenuById('tile-menu-explicit');
+
+    const sheetCenter = await cdp.eval<{ x: number; y: number }>(`(() => {
+      const r = document.querySelector('.hi0-launcher__sheet').getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x: 16,
+      y: 16,
+      button: 'left',
+      clickCount: 1,
+    });
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: sheetCenter.x,
+      y: sheetCenter.y,
+      button: 'left',
+    });
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x: sheetCenter.x,
+      y: sheetCenter.y,
+      button: 'left',
+      clickCount: 1,
+    });
+
+    const afterDragOff = await waitFor(
+      () =>
+        cdp!.eval<{ launcherOpen: boolean; menuExists: boolean }>(`({
+          launcherOpen: document.getElementById('launcher-state')?.getAttribute('data-open') === 'true',
+          menuExists: Boolean(document.querySelector('.hi0-ctx-menu')),
+        })`),
+      (s) => !s.menuExists,
+    );
+    assert.equal(afterDragOff.menuExists, false, 'Drag-off pointerdown must dismiss context menu');
+    assert.equal(afterDragOff.launcherOpen, true, 'Drag-off must keep Launchpad open');
+
+    // Subsequent single backdrop click must close Launchpad (pointerdown resets guard to false)
+    await cdp.clickPoint(16, 16);
+    const closedAfterDrag = await waitFor(
+      () => cdp!.eval<boolean>(`document.getElementById('launcher-state')?.getAttribute('data-open') === 'true'`),
+      (open) => !open,
+    );
+    assert.equal(closedAfterDrag, false, 'Single backdrop click after drag-off must close Launchpad');
+  } finally {
+    cdp?.close();
+    chrome?.cleanup();
+    await vite.close();
+  }
+});

@@ -23,6 +23,7 @@ export interface ContextMenuState {
   y: number;
   items: ContextMenuEntry[];
   triggerEl?: HTMLElement | null;
+  portalContainer?: HTMLElement | null;
   ariaLabel?: string;
   side?: 'top' | 'bottom';
   align?: 'start' | 'end';
@@ -121,6 +122,12 @@ export function SystemContextMenu({ menu, onClose }: SystemContextMenuProps) {
   if (!menu) return null;
 
   const menuLabel = menu.ariaLabel ?? t('menu.context.aria');
+  const portalContainer =
+    (menu.portalContainer && menu.portalContainer.isConnected ? menu.portalContainer : null) ??
+    (menu.triggerEl && menu.triggerEl.isConnected
+      ? menu.triggerEl.closest<HTMLElement>('[role="dialog"][aria-modal="true"]')
+      : null) ??
+    undefined;
 
   const contentNode = (
     <DropdownMenu.Content
@@ -190,7 +197,11 @@ export function SystemContextMenu({ menu, onClose }: SystemContextMenuProps) {
           }}
         />
       </DropdownMenu.Trigger>
-      {typeof document === 'undefined' ? contentNode : <DropdownMenu.Portal>{contentNode}</DropdownMenu.Portal>}
+      {typeof document === 'undefined' ? (
+        contentNode
+      ) : (
+        <DropdownMenu.Portal container={portalContainer}>{contentNode}</DropdownMenu.Portal>
+      )}
     </DropdownMenu.Root>
   );
 }

@@ -1231,6 +1231,8 @@ export function App() {
   const hostBrowserOpenRef = useRef<((url?: string) => Promise<boolean>) | null>(null);
   const wsRef = useRef<ReconnectingWebSocket | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const launcherRef = useRef<HTMLDivElement>(null);
+  const suppressLauncherBackdropClickRef = useRef(false);
   const handoffAutoRaisedRef = useRef(false);
 
   // Sync onboarding reset & launch compatibility notifications from shared hub-status store
@@ -3103,6 +3105,7 @@ export function App() {
         y: anchor?.y ?? mouseEv?.clientY ?? Math.round(fallbackRect?.top ?? window.innerHeight / 2),
         items,
         triggerEl: fallbackEl,
+        portalContainer: source === 'launcher' ? launcherRef.current : null,
         ariaLabel: t('dock.itemMenuAria', { title: formatAppTitle(item, locale) }),
       });
     },
@@ -5638,8 +5641,16 @@ export function App() {
         asChild
       >
         <div
+          ref={launcherRef}
           className="hi0-launcher"
+          onPointerDownCapture={() => {
+            suppressLauncherBackdropClickRef.current = Boolean(contextMenu);
+          }}
           onClick={(ev) => {
+            if (suppressLauncherBackdropClickRef.current) {
+              suppressLauncherBackdropClickRef.current = false;
+              return;
+            }
             if (ev.target === ev.currentTarget) {
               setLauncherOpen(false);
             }
