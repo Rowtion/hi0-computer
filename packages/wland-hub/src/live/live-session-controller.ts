@@ -47,6 +47,7 @@ import type { CdpTarget, VmStatus } from '../vm-driver.js';
 import {
   canonicalizeReflexKey,
   classifyInstantCasualPlayReflex,
+  createArbiterEpochAbortGuard,
   isExplicitWindowCloseIntent,
   isExplicitWorkerStopIntent,
   LiveActionArbiter,
@@ -55,6 +56,7 @@ import {
 } from './live-action-arbiter.js';
 import { LiveBootstrapOrchestrator } from './live-bootstrap-orchestrator.js';
 import {
+  detectPostClickConfirmDialog,
   matchesContradictoryActionRefusal,
   queryHeliumToolSidecar,
 } from './live-helium-sidecar.js';
@@ -157,6 +159,7 @@ export interface ManagedLiveWebSocketDeps {
       controllerClientId?: string | null;
       idleYielded?: boolean;
     };
+    getEpochSignal?: () => AbortSignal;
     guardMcpTool?: (tool: McpToolName) => unknown;
     handback?: (
       clientId: string,
@@ -886,7 +889,7 @@ export async function runLiveClientSession(
   });
 
   const heliumSidecarGraceMs = Math.max(0, Math.floor(deps.heliumSidecarGraceMs ?? 280));
-  const heliumSidecarTimeoutMs = Math.max(800, Math.floor(deps.heliumSidecarTimeoutMs ?? 3_800));
+  const heliumSidecarTimeoutMs = Math.max(800, Math.floor(deps.heliumSidecarTimeoutMs ?? 6_500));
 
   const recordSidecarTurn = (role: 'user' | 'assistant', text: string): void => {
     const clean = text.replace(/\s+/g, ' ').trim();
@@ -904,6 +907,12 @@ export async function runLiveClientSession(
     }
     sidecarUiActStep2InFlight = false;
   };
+  const epochAbortGuard = createArbiterEpochAbortGuard(deps.arbiter, () => {
+    reflexActuators.stopActiveKeyBurst();
+    abortActiveSidecar();
+    clearPartialDirectionTimer();
+    clearCasualPlayFallbackTimer();
+  });
 
   // 2. Single-Authority Action Arbiter (all voice tools, Tier-0 fast paths, and Helium sidecar converge here)
   const actionArbiter = new LiveActionArbiter({
@@ -1573,6 +1582,7 @@ export async function runLiveClientSession(
       },
       desktopInput: async (input) => {
         clearCasualPlayFallbackTimer();
+        epochAbortGuard.arm();
         if (input.action === 'stop' && Date.now() - lastInstantStopReflexAt < 2_500) {
           return {
             ok: true,
@@ -2174,6 +2184,7 @@ export async function runLiveClientSession(
     }
 
     abortActiveSidecar();
+    epochAbortGuard.arm();
     const turnAbort = new AbortController();
     activeSidecarAbort = turnAbort;
 
@@ -2208,22 +2219,17 @@ export async function runLiveClientSession(
       const liveOpenWindows = await buildStageOpenWindows().catch(() => []);
       if (isSuperseded()) return;
 
-      // Never invoke `ui_observe` or capture stage screenshots on a clean empty desktop:
-      // calling default-CDP `ui_observe` when no browser/window is open would cold-launch
-      // Host Chrome (and attach the Wayland shadow viewer) on any casual greeting!
+      // Prefer compact cached 760px JPEG (<=44KiB, ~0.04ms hit) over uploading bloated raw Q95 frames to Helium.
       const captureActiveSidecarFrameBase64 = async (): Promise<string | null> => {
+        const compact = await visionStreamer.captureCompactStageJpeg(originSessionId).catch(() => null);
+        if (compact?.data) return compact.data;
         if (isHostBrowserForegroundSurface()) {
           const cached = deps.hostBrowser?.getLatestScreencastJpeg?.();
-          if (
-            cached?.buffer &&
-            cached.buffer.byteLength > 0 &&
-            cached.buffer.byteLength <= 180 * 1024
-          ) {
+          if (cached?.buffer && cached.buffer.byteLength > 0 && cached.buffer.byteLength <= 180 * 1024) {
             return cached.buffer.toString('base64');
           }
         }
-        const compact = await visionStreamer.captureCompactStageJpeg(originSessionId).catch(() => null);
-        return compact?.data || null;
+        return null;
       };
 
       const hasAnyOpenWindow = browserRunning || liveOpenWindows.length > 0;
@@ -2471,45 +2477,24 @@ export async function runLiveClientSession(
           lastSidecarUiActAt = Date.now();
         }
         // Optional 2nd step: re-observe after click so newly opened confirmation modals (e.g. New Game -> Start New Game) complete in one utterance!
-        if (step1Res?.ok && deps.getMcpRuntime?.() && !isSuperseded() && fc.args.action === 'click') {
+        if (step1Res?.ok && (deps.getMcpRuntime?.() || browserRunning) && !isSuperseded() && fc.args.action === 'click') {
           sidecarUiActStep2InFlight = true;
           try {
             await new Promise<void>((resolveWait) => {
-              const onAbort = () => {
-                clearTimeout(t);
-                resolveWait();
-              };
-              const t = setTimeout(() => {
-                turnAbort.signal.removeEventListener('abort', onAbort);
-                resolveWait();
-              }, 120);
+              const onAbort = () => { clearTimeout(t); resolveWait(); };
+              const t = setTimeout(() => { turnAbort.signal.removeEventListener('abort', onAbort); resolveWait(); }, 120);
               t.unref?.();
               turnAbort.signal.addEventListener('abort', onAbort, { once: true });
             });
             if (!isSuperseded()) {
-              const preNames = new Set(
-                (observedRaw && Array.isArray(observedRaw.nodes) ? observedRaw.nodes : [])
-                  .map((n) => String(((n ?? {}) as Record<string, unknown>).name ?? '').trim().toLowerCase())
-                  .filter(Boolean),
-              );
-              const postObsRaw = await executeMcpComputerUse('ui_observe', { maxNodes: 50 }).catch(() => null);
+              const postObsRaw = deps.getMcpRuntime?.()
+                ? await executeMcpComputerUse('ui_observe', { maxNodes: 50 }).catch(() => null)
+                : await reflexActuators.probeActivePageState().catch(() => null);
               if (isSuperseded()) return;
-              const postNodes = postObsRaw && Array.isArray(postObsRaw.nodes) ? postObsRaw.nodes : [];
-              const hasConfirmCue = postNodes.some((n) => {
-                const rec = (n ?? {}) as Record<string, unknown>;
-                const roleStr = String(rec.role ?? '');
-                const nameStr = String(rec.name ?? '').trim();
-                const nm = `${roleStr} ${nameStr} ${String(rec.text ?? '')}`;
-                const isDialogOrNewConfirm =
-                  /dialog|alertdialog/i.test(roleStr) ||
-                  (!preNames.has(nameStr.toLowerCase()) &&
-                    /confirm|start new|restart|reset|yes,?\s*(?:start|restart|reset)|continue|proceed|确定|确认|开始新|重新开始/i.test(
-                      nm,
-                    ));
-                return isDialogOrNewConfirm;
-              });
-              if (hasConfirmCue && postObsRaw && !isSuperseded()) {
-                const afterFrame = await captureActiveSidecarFrameBase64();
+              const confirm = detectPostClickConfirmDialog(observedRaw, postObsRaw);
+              if (confirm.hasConfirmCue && confirm.focusedObservedUi && !isSuperseded()) {
+                // Skip redundant screenshot upload when labeled confirm buttons are already present (~45% faster!).
+                const afterFrame = confirm.hasLabeledConfirmButtons ? null : await captureActiveSidecarFrameBase64();
                 const step2 = await queryHeliumToolSidecar({
                   apiKey,
                   baseUrl: effectiveBaseUrl,
@@ -2517,11 +2502,10 @@ export async function runLiveClientSession(
                   fetchFn,
                   signal: turnAbort.signal,
                   timeoutMs: heliumSidecarTimeoutMs,
+                  toolSubset: 'ui_confirm',
                   promptText: JSON.stringify({
                     userUtterance: utterance,
-                    observedUi: formatCompactObserveForLlm(postObsRaw),
-                    instruction:
-                      'A confirmation dialog appeared right after your first click. If clicking a safe non-destructive button completes the user request, call ui_act with its exact ref; otherwise NOOP.',
+                    observedUi: confirm.focusedObservedUi,
                   }),
                   includeBrowserTools: true,
                   screenshotJpegBase64: afterFrame,
@@ -2540,9 +2524,7 @@ export async function runLiveClientSession(
               }
             }
           } finally {
-            if (activeSidecarAbort === turnAbort) {
-              sidecarUiActStep2InFlight = false;
-            }
+            if (activeSidecarAbort === turnAbort) sidecarUiActStep2InFlight = false;
           }
         }
         return;
@@ -3064,6 +3046,7 @@ export async function runLiveClientSession(
                 ) {
                   return;
                 }
+                epochAbortGuard.arm();
                 const startedPerf = performance.now();
                 void actionArbiter
                   .execute(
@@ -3391,6 +3374,7 @@ export async function runLiveClientSession(
     activeWebRtcInteractionId = null;
     abortAllWebRtcSignaling('client_teardown', { abortTransport: true });
     reflexActuators.stopActiveKeyBurst();
+    epochAbortGuard.dispose();
     abortActiveSidecar();
     clearPartialDirectionTimer();
     clearCasualPlayFallbackTimer();

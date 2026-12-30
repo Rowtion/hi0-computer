@@ -640,6 +640,44 @@ export class LiveActionArbiter {
   }
 }
 
+export interface ArbiterEpochSignalLike {
+  getEpochSignal?: () => AbortSignal;
+}
+
+/**
+ * Arms a one-shot AbortSignal listener on the active `InputArbiter` epoch so any
+ * human takeover (including unlocked casual clicks) immediately cancels local burst
+ * timers, sidecar calls, and pending directional queues without waiting for polling.
+ */
+export function createArbiterEpochAbortGuard(
+  arbiter: ArbiterEpochSignalLike | null | undefined,
+  onEpochAborted: () => void,
+): { arm: () => void; dispose: () => void } {
+  let boundSignal: AbortSignal | null = null;
+  const listener = () => {
+    boundSignal = null;
+    onEpochAborted();
+  };
+  const dispose = (): void => {
+    if (boundSignal) {
+      boundSignal.removeEventListener('abort', listener);
+      boundSignal = null;
+    }
+  };
+  const arm = (): void => {
+    const nextSignal = arbiter?.getEpochSignal?.();
+    if (!nextSignal || nextSignal === boundSignal) return;
+    dispose();
+    if (nextSignal.aborted) {
+      onEpochAborted();
+      return;
+    }
+    boundSignal = nextSignal;
+    nextSignal.addEventListener('abort', listener, { once: true });
+  };
+  return { arm, dispose };
+}
+
 function formatLocalReceipt(
   call: LiveArbitratedActionCall,
   result: LiveArbitratedActionResult,
