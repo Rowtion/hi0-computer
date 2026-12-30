@@ -826,6 +826,12 @@ export class CodeModeDispatcher {
       if (this.child !== child) return;
       this.handleStdinError(child, err);
     });
+    child.stdout?.on('error', () => {
+      // Ignore Windows pipe ECONNRESET during teardown/taskkill
+    });
+    child.stderr?.on('error', () => {
+      // Ignore Windows pipe ECONNRESET during teardown/taskkill
+    });
     this.child = child;
     this.spawnCount += 1;
 

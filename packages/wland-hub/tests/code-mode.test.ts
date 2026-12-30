@@ -2365,7 +2365,15 @@ test('HI0_PYTHON_SDK_SOURCE fails in-flight callers with ConnectionError on mid-
 
   let connCount = 0;
   let firstConnFrames = 0;
+  const openSockets = new Set<import('node:net').Socket>();
   const server = createServer((sock) => {
+    openSockets.add(sock);
+    sock.on('error', () => {
+      // Ignore ECONNRESET when Windows child closes TCP connection on exit
+    });
+    sock.on('close', () => {
+      openSockets.delete(sock);
+    });
     connCount += 1;
     const connId = connCount;
     let buf = '';
@@ -2430,6 +2438,8 @@ print(json.dumps({"dropResults": drop_results, "after": after}))
         child.kill('SIGKILL');
         reject(new Error(`Python script timed out (stdout=${stdout}, stderr=${stderr})`));
       }, 10_000);
+      child.stdout.on('error', () => {});
+      child.stderr.on('error', () => {});
       child.stdout.on('data', (d) => {
         stdout += d.toString('utf8');
       });
@@ -2458,6 +2468,10 @@ print(json.dumps({"dropResults": drop_results, "after": after}))
     }
     assert.deepEqual(parsed.after, { reconnected: true, connId: 2 });
   } finally {
+    for (const sock of openSockets) {
+      sock.destroy();
+    }
+    openSockets.clear();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }

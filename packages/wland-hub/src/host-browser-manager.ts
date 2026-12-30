@@ -3239,17 +3239,24 @@ export class HostBrowserManager {
       // Best-effort graceful stop of screencast & browser within a short shared budget
       // so browser.stop() always runs well before Hub shutdown's 500ms step timeout.
       if (ws && ws.readyState === WebSocket.OPEN) {
-        const cdpTeardownDeadline = Date.now() + STOP_CDP_TEARDOWN_BUDGET_MS;
+        const cdpTeardownDeadline = performance.now() + STOP_CDP_TEARDOWN_BUDGET_MS;
+        let cdpBudgetExhausted = false;
         if (this.screencastSessionId) {
-          const remainingMs = cdpTeardownDeadline - Date.now();
+          const remainingMs = Math.ceil(cdpTeardownDeadline - performance.now());
           if (remainingMs > 0) {
             await this.sendRaw('Page.stopScreencast', {}, this.screencastSessionId, remainingMs).catch(
-              () => undefined,
+              (err) => {
+                if (err instanceof Error && /timed out/i.test(err.message)) {
+                  cdpBudgetExhausted = true;
+                }
+              },
             );
+          } else {
+            cdpBudgetExhausted = true;
           }
         }
-        const remainingMs = cdpTeardownDeadline - Date.now();
-        if (remainingMs > 0) {
+        const remainingMs = Math.ceil(cdpTeardownDeadline - performance.now());
+        if (!cdpBudgetExhausted && remainingMs > 0) {
           await this.sendRaw('Browser.close', {}, undefined, remainingMs).catch(() => undefined);
         }
       }
