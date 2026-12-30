@@ -809,3 +809,12 @@ export function normalizeWindowsDrivePath(hostPath: string): string {
   const resolved = resolve(hostPath);
   return resolved.replace(/\//g, '\\');
 }
+
+export function resolveWindowsSystem32Path(
+  subpaths: string | readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const sysRoot = env.SystemRoot?.trim() || env.WINDIR?.trim() || 'C:\\Windows';
+  const parts = Array.isArray(subpaths) ? subpaths : [subpaths];
+  return win32.join(sysRoot, 'System32', ...parts);
+}

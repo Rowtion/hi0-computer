@@ -24,6 +24,7 @@ import type { FileHandle } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, posix, relative, resolve, sep } from 'node:path';
 import type { Readable } from 'node:stream';
+import { lstatOrNull as lstatOrNullAsync } from '@hi0/managed-agent';
 import {
   getDefaultBaseDataDir,
   isPathEqualOrInside,
@@ -1575,15 +1576,6 @@ export async function safeMkdirNoFollowAsync(dirPath: string, boundaryRoot?: str
         code: 'ENOTDIR',
       });
     }
-  }
-}
-
-async function lstatOrNullAsync(targetPath: string): Promise<Stats | null> {
-  try {
-    return await fsPromises.lstat(targetPath);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
-    throw err;
   }
 }
 

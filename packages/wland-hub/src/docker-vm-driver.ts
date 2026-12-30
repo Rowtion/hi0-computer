@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { createAbortError } from '@hi0/managed-agent';
 import {
-  createAbortError,
   detectArchiveCompression,
   streamCompressedArchiveToChildStdin,
 } from './archive-stream.js';

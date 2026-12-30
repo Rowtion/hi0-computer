@@ -4,6 +4,7 @@ export * from './session-store.js';
 export * from './step-screenshots.js';
 export * from './secret-redaction.js';
 export * from './sandbox-kernel-tools.js';
+export * from './runtime-utils.js';
 export * from './resilient-fetch.js';
 export * from './anthropic-messages-fetch.js';
 export * from './google-interactions-fetch.js';

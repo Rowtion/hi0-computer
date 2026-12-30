@@ -1,11 +1,13 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { release } from 'node:os';
-import { join, win32 } from 'node:path';
+import { join } from 'node:path';
+import { isAbortError } from '@hi0/managed-agent';
 import {
   decodeWslOutput,
   execHostCommand,
   killProcessTree,
+  resolveWindowsSystem32Path,
   type HostCommandError,
   type HostCommandOptions,
 } from './platform.js';
@@ -30,12 +32,6 @@ export interface ExecWslOptions {
   env?: NodeJS.ProcessEnv;
   maxBuffer?: number;
   execFileFn?: WslHostExecFileFn;
-}
-
-function isAbortError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const e = err as { name?: unknown; code?: unknown };
-  return e.name === 'AbortError' || e.code === 'ABORT_ERR';
 }
 
 export function isWslBinaryPath(file: string): boolean {
@@ -131,19 +127,13 @@ export async function defaultExecWsl(
   return execWslCommand(wslBin, args, { timeoutMs, signal });
 }
 
-function resolveSystem32Binary(subpaths: string | readonly string[], env: NodeJS.ProcessEnv = process.env): string {
-  const sysRoot = env.SystemRoot?.trim() || env.WINDIR?.trim() || 'C:\\Windows';
-  const parts = Array.isArray(subpaths) ? subpaths : [subpaths];
-  return win32.join(sysRoot, 'System32', ...parts);
-}
-
 function queryWindowsRegistryKeyExists(
   keyPath: string,
   env: NodeJS.ProcessEnv = process.env,
   timeoutMs = 4_000,
 ): Promise<boolean> {
   return new Promise((resolvePromise) => {
-    const child = spawn(resolveSystem32Binary('reg.exe', env), ['query', keyPath], {
+    const child = spawn(resolveWindowsSystem32Path('reg.exe', env), ['query', keyPath], {
       stdio: ['ignore', 'ignore', 'ignore'],
       windowsHide: true,
     });
@@ -209,7 +199,7 @@ export async function detectWindowsWslRuntime(
   // Legacy Windows 10 (< build 22000) inbox WSL2 kernel (`wsl_update_x64.msi`)
   const buildMatch = release().match(/^\d+\.\d+\.(\d+)/);
   const osBuild = buildMatch ? Number(buildMatch[1]) : 0;
-  const legacyKernel = resolveSystem32Binary(['lxss', 'tools', 'kernel'], env);
+  const legacyKernel = resolveWindowsSystem32Path(['lxss', 'tools', 'kernel'], env);
   const hasLegacyWin10Kernel = osBuild > 0 && osBuild < 22000 && existsSync(legacyKernel);
   return {
     hasModernWsl: false,
