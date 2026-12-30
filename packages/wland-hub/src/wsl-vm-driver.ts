@@ -5,13 +5,13 @@ import {
   createWriteStream,
   existsSync,
   mkdirSync,
-  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
+import { readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, win32 } from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -847,6 +847,8 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   private lastImportedArchivePath: string | null = null;
   private pendingIsVmRunning: Promise<boolean> | null = null;
   private launcherKnownClosedUntil = 0;
+  private retirementTail: Promise<void> = Promise.resolve();
+  private readonly activeStagingSlots = new Set<{ distroName: string; installDir: string }>();
 
   constructor(options: WslVmDriverOptions = {}) {
     super({
@@ -1378,6 +1380,29 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     }
   }
 
+  private isStagingDistro(name: string): boolean {
+    const lower = name.toLowerCase();
+    for (const slot of this.activeStagingSlots) {
+      if (slot.distroName.toLowerCase() === lower) return true;
+    }
+    return false;
+  }
+
+  private isStagingDir(dirPath: string): boolean {
+    for (const slot of this.activeStagingSlots) {
+      if (this.samePath(slot.installDir, dirPath)) return true;
+    }
+    return false;
+  }
+
+  private isProtectedInstallDir(dirPath: string, activeDir: string): boolean {
+    if (activeDir) {
+      if (this.samePath(dirPath, activeDir)) return true;
+      if (this.samePath(dirPath, this._activeInstallDir)) return true;
+    }
+    return this.isStagingDir(dirPath);
+  }
+
   private allocateStagedSlot(
     existingDistroNamesLower: ReadonlySet<string>,
   ): { distroName: string; installDir: string } {
@@ -1389,7 +1414,9 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     while (
       existsSync(candidateDir) ||
       existingDistroNamesLower.has(candidateName.toLowerCase()) ||
-      candidateName.toLowerCase() === this._activeDistroName.toLowerCase()
+      candidateName.toLowerCase() === this._activeDistroName.toLowerCase() ||
+      this.isStagingDistro(candidateName) ||
+      this.isStagingDir(candidateDir)
     ) {
       suffix += 1;
       candidateName = `${this.baseDistroName}-${suffix}`;
@@ -1406,7 +1433,10 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   }
 
   private async terminateAndUnregisterDistro(distro: string): Promise<void> {
-    this.invalidateProbeCache({ keepEngine: true });
+    const isActiveDistro = () => distro.toLowerCase() === this._activeDistroName.toLowerCase();
+    if (isActiveDistro()) {
+      this.invalidateProbeCache({ keepEngine: true });
+    }
     try {
       await this.execWslFn(['--terminate', distro], 15_000);
     } catch {
@@ -1427,12 +1457,14 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         // Ignore
       }
     }
-    this.invalidateProbeCache({ keepEngine: true });
+    if (isActiveDistro()) {
+      this.invalidateProbeCache({ keepEngine: true });
+    }
   }
 
-  private removeDirBestEffort(dirPath: string): void {
+  private async removeDirBestEffort(dirPath: string): Promise<void> {
     try {
-      rmSync(dirPath, {
+      await rm(dirPath, {
         recursive: true,
         force: true,
         maxRetries: 6,
@@ -1445,26 +1477,30 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
 
   private async cleanupFailedStagedImport(stagedDistro: string, stagedDir: string): Promise<void> {
     await this.terminateAndUnregisterDistro(stagedDistro);
-    this.removeDirBestEffort(stagedDir);
+    await this.removeDirBestEffort(stagedDir);
   }
 
-  private cleanupOrphanedInstallDirs(activeDir: string, previousInstallDir?: string): void {
+  private async cleanupOrphanedInstallDirs(
+    activeDir: string,
+    previousInstallDir?: string,
+  ): Promise<void> {
     const parentDir = dirname(this.baseWslInstallDir);
     if (existsSync(parentDir)) {
       try {
-        for (const entry of readdirSync(parentDir, { withFileTypes: true })) {
+        const entries = await readdir(parentDir, { withFileTypes: true });
+        for (const entry of entries) {
           if (!entry.isDirectory()) continue;
           if (!this.isManagedInstallDirName(entry.name)) continue;
           const fullPath = join(parentDir, entry.name);
-          if (this.samePath(fullPath, activeDir)) continue;
-          this.removeDirBestEffort(fullPath);
+          if (this.isProtectedInstallDir(fullPath, activeDir)) continue;
+          await this.removeDirBestEffort(fullPath);
         }
       } catch {
         // Best-effort cleanup
       }
     }
-    if (previousInstallDir && !this.samePath(previousInstallDir, activeDir)) {
-      this.removeDirBestEffort(previousInstallDir);
+    if (previousInstallDir && !this.isProtectedInstallDir(previousInstallDir, activeDir)) {
+      await this.removeDirBestEffort(previousInstallDir);
     }
   }
 
@@ -1571,6 +1607,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
 
     const existingDistrosLower = new Set(existingDistros.map((d) => d.toLowerCase()));
     let staged = this.allocateStagedSlot(existingDistrosLower);
+    this.activeStagingSlots.add(staged);
     const isVhdxImport = isVhdxGzipArchivePath(archivePath) || isVhdxRawArchivePath(archivePath);
 
     const runImport = async (
@@ -1596,61 +1633,67 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     };
 
     try {
-      await runImport(staged);
-    } catch (err) {
-      const msg = (err as Error)?.message ?? String(err);
-      if (signal?.aborted || isAbortError(err)) {
-        await this.cleanupFailedStagedImport(staged.distroName, staged.installDir);
-        throw err;
-      }
-      if (!/ERROR_FILE_EXISTS|install location is already in use/i.test(msg)) {
-        await this.cleanupFailedStagedImport(staged.distroName, staged.installDir);
-        throw err;
-      }
-      existingDistrosLower.add(staged.distroName.toLowerCase());
-      const failedStaged = staged;
-      staged = this.allocateStagedSlot(existingDistrosLower);
-      let movedVhdxPath: string | undefined;
-      if (isVhdxImport) {
-        const oldVhdx = join(failedStaged.installDir, 'ext4.vhdx');
-        const nextVhdx = join(staged.installDir, 'ext4.vhdx');
-        if (existsSync(oldVhdx)) {
-          try {
-            renameSync(oldVhdx, nextVhdx);
-            movedVhdxPath = nextVhdx;
-          } catch {
-            // Fall back to re-decompressing into the new slot
+      try {
+        await runImport(staged);
+      } catch (err) {
+        const msg = (err as Error)?.message ?? String(err);
+        if (signal?.aborted || isAbortError(err)) {
+          await this.cleanupFailedStagedImport(staged.distroName, staged.installDir);
+          throw err;
+        }
+        if (!/ERROR_FILE_EXISTS|install location is already in use/i.test(msg)) {
+          await this.cleanupFailedStagedImport(staged.distroName, staged.installDir);
+          throw err;
+        }
+        existingDistrosLower.add(staged.distroName.toLowerCase());
+        const failedStaged = staged;
+        staged = this.allocateStagedSlot(existingDistrosLower);
+        this.activeStagingSlots.add(staged);
+        let movedVhdxPath: string | undefined;
+        if (isVhdxImport) {
+          const oldVhdx = join(failedStaged.installDir, 'ext4.vhdx');
+          const nextVhdx = join(staged.installDir, 'ext4.vhdx');
+          if (existsSync(oldVhdx)) {
+            try {
+              renameSync(oldVhdx, nextVhdx);
+              movedVhdxPath = nextVhdx;
+            } catch {
+              // Fall back to re-decompressing into the new slot
+            }
           }
         }
+        this.activeStagingSlots.delete(failedStaged);
+        await this.cleanupFailedStagedImport(failedStaged.distroName, failedStaged.installDir);
+        try {
+          await runImport(staged, movedVhdxPath);
+        } catch (retryErr) {
+          await this.cleanupFailedStagedImport(staged.distroName, staged.installDir);
+          throw retryErr;
+        }
       }
-      await this.cleanupFailedStagedImport(failedStaged.distroName, failedStaged.installDir);
-      try {
-        await runImport(staged, movedVhdxPath);
-      } catch (retryErr) {
+
+      if (signal?.aborted) {
         await this.cleanupFailedStagedImport(staged.distroName, staged.installDir);
-        throw retryErr;
+        throw createAbortError(signal.reason);
       }
+
+      // Atomically swap active distro pointer before retiring the old distro
+      this.writeActiveDistroPointer(staged.distroName, staged.installDir);
+      this._activeDistroName = staged.distroName;
+      this._activeInstallDir = staged.installDir;
+      this.invalidateProbeCache({ keepEngine: true });
+
+      return {
+        previousDistro,
+        previousInstallDir,
+        stagedDistro: staged.distroName,
+        stagedInstallDir: staged.installDir,
+        existingDistros,
+        listSucceeded,
+      };
+    } finally {
+      this.activeStagingSlots.delete(staged);
     }
-
-    if (signal?.aborted) {
-      await this.cleanupFailedStagedImport(staged.distroName, staged.installDir);
-      throw createAbortError(signal.reason);
-    }
-
-    // Atomically swap active distro pointer before retiring the old distro
-    this.writeActiveDistroPointer(staged.distroName, staged.installDir);
-    this._activeDistroName = staged.distroName;
-    this._activeInstallDir = staged.installDir;
-    this.invalidateProbeCache({ keepEngine: true });
-
-    return {
-      previousDistro,
-      previousInstallDir,
-      stagedDistro: staged.distroName,
-      stagedInstallDir: staged.installDir,
-      existingDistros,
-      listSucceeded,
-    };
   }
 
   private async retireOldDistrosAfterSwap(staged: {
@@ -1661,21 +1704,26 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     existingDistros: string[];
     listSucceeded: boolean;
   }): Promise<void> {
+    const isProtectedDistro = (name: string): boolean => {
+      const lower = name.toLowerCase();
+      return (
+        lower === staged.stagedDistro.toLowerCase() ||
+        lower === this._activeDistroName.toLowerCase() ||
+        this.isStagingDistro(name)
+      );
+    };
+
     // Best-effort retire old managed distros and orphaned timestamped directories
     const toRetireMap = new Map<string, string>();
     for (const d of staged.existingDistros) {
       const lower = d.toLowerCase();
-      if (
-        lower !== staged.stagedDistro.toLowerCase() &&
-        this.isManagedDistroName(d) &&
-        !toRetireMap.has(lower)
-      ) {
+      if (!isProtectedDistro(d) && this.isManagedDistroName(d) && !toRetireMap.has(lower)) {
         toRetireMap.set(lower, d);
       }
     }
     if (
       !staged.listSucceeded &&
-      staged.previousDistro.toLowerCase() !== staged.stagedDistro.toLowerCase() &&
+      !isProtectedDistro(staged.previousDistro) &&
       this.isManagedDistroName(staged.previousDistro) &&
       !toRetireMap.has(staged.previousDistro.toLowerCase())
     ) {
@@ -1683,10 +1731,38 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     }
 
     for (const distro of toRetireMap.values()) {
+      if (isProtectedDistro(distro)) continue;
       await this.terminateAndUnregisterDistro(distro);
     }
 
-    this.cleanupOrphanedInstallDirs(staged.stagedInstallDir, staged.previousInstallDir);
+    await this.cleanupOrphanedInstallDirs(staged.stagedInstallDir, staged.previousInstallDir);
+  }
+
+  private enqueueOldDistroRetirement(staged: {
+    previousDistro: string;
+    previousInstallDir: string;
+    stagedDistro: string;
+    stagedInstallDir: string;
+    existingDistros: string[];
+    listSucceeded: boolean;
+  }): void {
+    const next = this.retirementTail.then(async () => {
+      try {
+        await this.retireOldDistrosAfterSwap(staged);
+      } catch {
+        // Best-effort background retirement
+      }
+    });
+    this.retirementTail = next;
+  }
+
+  async waitForPendingRetirement(): Promise<void> {
+    let pending = this.retirementTail;
+    while (true) {
+      await pending;
+      if (this.retirementTail === pending) break;
+      pending = this.retirementTail;
+    }
   }
 
   async stageImageArchive(
@@ -1708,8 +1784,20 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       throw createAbortError(signal.reason);
     }
 
+    // Wait for any prior background retirement before starting a new two-phase import,
+    // and protect the rollback slot until commit() or rollback() finalizes.
+    await this.waitForPendingRetirement();
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason);
+    }
+
     // Stage import into a fresh WSL2 distro slot without retiring the previous distro until commit().
     const staged = await this.stageImportImageArchive(archivePath, signal);
+    const rollbackSlot = {
+      distroName: staged.previousDistro,
+      installDir: staged.previousInstallDir,
+    };
+    this.activeStagingSlots.add(rollbackSlot);
 
     let finalized: 'commit' | 'rollback' | null = null;
     let finalizePromise: Promise<void> | null = null;
@@ -1723,24 +1811,28 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       }
       finalized = 'rollback';
       finalizePromise = this.runSerializedLifecycle(async () => {
-        if (this._activeDistroName === staged.stagedDistro) {
-          try {
-            await this.stopAndRemoveGuestUnlocked();
-          } catch {
-            // Ignore
+        try {
+          if (this._activeDistroName === staged.stagedDistro) {
+            try {
+              await this.stopAndRemoveGuestUnlocked();
+            } catch {
+              // Ignore
+            }
           }
-        }
-        await this.cleanupFailedStagedImport(staged.stagedDistro, staged.stagedInstallDir);
-        this.writeActiveDistroPointer(staged.previousDistro, staged.previousInstallDir);
-        this._activeDistroName = staged.previousDistro;
-        this._activeInstallDir = staged.previousInstallDir;
-        this.invalidateProbeCache({ keepEngine: true });
-        if (wasRunning) {
-          try {
-            await this.ensureGuestStartedUnlocked();
-          } catch {
-            // Best-effort restart of previous distro
+          await this.cleanupFailedStagedImport(staged.stagedDistro, staged.stagedInstallDir);
+          this.writeActiveDistroPointer(staged.previousDistro, staged.previousInstallDir);
+          this._activeDistroName = staged.previousDistro;
+          this._activeInstallDir = staged.previousInstallDir;
+          this.invalidateProbeCache({ keepEngine: true });
+          if (wasRunning) {
+            try {
+              await this.ensureGuestStartedUnlocked();
+            } catch {
+              // Best-effort restart of previous distro
+            }
           }
+        } finally {
+          this.activeStagingSlots.delete(rollbackSlot);
         }
       });
       await finalizePromise;
@@ -1786,6 +1878,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
           return;
         }
         finalized = 'commit';
+        this.activeStagingSlots.delete(rollbackSlot);
         finalizePromise = (async () => {
           await this.retireOldDistrosAfterSwap(staged);
         })();
@@ -1800,7 +1893,15 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   async loadImageArchive(archivePath: string, signal?: AbortSignal): Promise<void> {
     if (this.localMode) return;
     const staged = await this.stageImportImageArchive(archivePath, signal);
-    await this.retireOldDistrosAfterSwap(staged);
+    if (this.guestEntryProc && this.guestEntryProc.exitCode === null) {
+      killProcessTree(this.guestEntryProc);
+      this.guestEntryProc = null;
+    }
+    this.activeMappedPorts = null;
+    this.invalidateVerifiedEgressPolicy();
+    this.invalidateStatusCache();
+    this.resetShellDispatcher();
+    this.enqueueOldDistroRetirement(staged);
   }
 
   private hasActiveGuestEntryProcess(): boolean {
@@ -2148,30 +2249,40 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         404,
       );
     }
+    await this.waitForPendingRetirement();
     const wasRunning = await this.isVmRunning();
     // Stage import into a fresh WSL2 distro slot without unregistering the previous distro until commit().
     const staged = await this.stageImportImageArchive(archivePath);
+    const rollbackSlot = {
+      distroName: staged.previousDistro,
+      installDir: staged.previousInstallDir,
+    };
+    this.activeStagingSlots.add(rollbackSlot);
 
     let finalized = false;
     const performRollback = async (): Promise<void> => {
       if (finalized) return;
       finalized = true;
       try {
-        await this.stopAndRemoveGuestUnlocked();
-      } catch {
-        // Ignore
-      }
-      await this.cleanupFailedStagedImport(staged.stagedDistro, staged.stagedInstallDir);
-      this.writeActiveDistroPointer(staged.previousDistro, staged.previousInstallDir);
-      this._activeDistroName = staged.previousDistro;
-      this._activeInstallDir = staged.previousInstallDir;
-      this.invalidateProbeCache({ keepEngine: true });
-      if (wasRunning) {
         try {
-          await this.ensureGuestStartedUnlocked();
+          await this.stopAndRemoveGuestUnlocked();
         } catch {
-          // Best-effort restart of previous distro
+          // Ignore
         }
+        await this.cleanupFailedStagedImport(staged.stagedDistro, staged.stagedInstallDir);
+        this.writeActiveDistroPointer(staged.previousDistro, staged.previousInstallDir);
+        this._activeDistroName = staged.previousDistro;
+        this._activeInstallDir = staged.previousInstallDir;
+        this.invalidateProbeCache({ keepEngine: true });
+        if (wasRunning) {
+          try {
+            await this.ensureGuestStartedUnlocked();
+          } catch {
+            // Best-effort restart of previous distro
+          }
+        }
+      } finally {
+        this.activeStagingSlots.delete(rollbackSlot);
       }
     };
 
@@ -2197,7 +2308,8 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       commit: async () => {
         if (finalized) return;
         finalized = true;
-        await this.retireOldDistrosAfterSwap(staged);
+        this.activeStagingSlots.delete(rollbackSlot);
+        this.enqueueOldDistroRetirement(staged);
       },
       rollback: async () => {
         await performRollback();
@@ -2269,6 +2381,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
    * Hard factory reset: unregister all Hi0-managed WSL2 distros and remove their VHDX directories so bootstrap can re-import cleanly.
    */
   async unregisterDistro(): Promise<void> {
+    await this.waitForPendingRetirement();
     this.invalidateProbeCache();
     await this.stopAndRemoveGuestUnlocked();
 
@@ -2289,8 +2402,8 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       await this.terminateAndUnregisterDistro(distro);
     }
 
-    this.removeDirBestEffort(this.wslInstallDir);
-    this.cleanupOrphanedInstallDirs('', this.baseWslInstallDir);
+    await this.removeDirBestEffort(this.wslInstallDir);
+    await this.cleanupOrphanedInstallDirs('', this.baseWslInstallDir);
     const parentDir = dirname(this.baseWslInstallDir);
     if (basename(parentDir).toLowerCase() === 'wsl') {
       try {

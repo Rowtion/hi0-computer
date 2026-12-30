@@ -1156,6 +1156,7 @@ test('WslVmDriver.loadImageArchive stages into a fresh slot, cleans orphaned ext
     await driver1.loadImageArchive(join(dir, 'rootfs.tar'));
     assert.notEqual(importedIntoDir1, installDir1);
     assert.ok(existsSync(importedIntoDir1));
+    await driver1.waitForPendingRetirement();
     assert.equal(existsSync(join(installDir1, 'ext4.vhdx')), false);
 
     // Case 2: First --import fails with ERROR_FILE_EXISTS -> cleans failed staged slot and retries into a fresh staged slot
@@ -1181,6 +1182,7 @@ test('WslVmDriver.loadImageArchive stages into a fresh slot, cleans orphaned ext
       },
     });
     await driver2.loadImageArchive(join(dir, 'rootfs.tar'));
+    await driver2.waitForPendingRetirement();
     assert.equal(importDirs.length, 2);
     assert.notEqual(importDirs[0], importDirs[1]);
     assert.equal(existsSync(importDirs[0]!), false);
@@ -1293,7 +1295,8 @@ test('WslVmDriver stages upgrades side-by-side, preserves active distro on impor
     assert.equal(reloadedDriver.distroName, newActiveDistro);
     assert.equal(reloadedDriver.wslInstallDir, newActiveDir);
 
-    // Old managed distros were retired, while unrelated Ubuntu was never touched
+    // Old managed distros were retired asynchronously, while unrelated Ubuntu was never touched
+    await swapDriver.waitForPendingRetirement();
     assert.ok(swapCalls.some((c) => c[0] === '--unregister' && c[1] === 'Hi0Computer'));
     assert.ok(swapCalls.some((c) => c[0] === '--unregister' && c[1] === 'Hi0Computer-1700000000001'));
     assert.equal(swapCalls.some((c) => c[1] === 'Ubuntu'), false);
@@ -4226,3 +4229,206 @@ test('WslVmDriver.stageImageArchive rollback() unregisters failed staged distro,
   }
 });
 
+
+test('WslVmDriver.loadImageArchive returns immediately while retiring old distro asynchronously, stops previous guest entrypoint, and skips probe cache invalidation for non-active distros', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-async-retire-'));
+  try {
+    const wslParent = join(dir, 'wsl');
+    const oldDir = join(wslParent, 'Hi0Computer');
+    mkdirSync(oldDir, { recursive: true });
+    writeFileSync(join(oldDir, 'ext4.vhdx'), 'old-vhdx', 'utf8');
+
+    let releaseUnregister!: () => void;
+    const unregisterBlocked = new Promise<void>((resolve) => {
+      releaseUnregister = resolve;
+    });
+    let unregisterStarted = false;
+    let unregisterFinished = false;
+    const wslCalls: string[][] = [];
+
+    const driver = new WslVmDriver({
+      baseDataDir: dir,
+      execWsl: async (args) => {
+        wslCalls.push([...args]);
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: 'Ubuntu\nHi0Computer\n', stderr: '' };
+        }
+        if (args[0] === '--unregister' && args[1] === 'Hi0Computer') {
+          unregisterStarted = true;
+          await unregisterBlocked;
+          unregisterFinished = true;
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+
+    // Simulate a running guest entrypoint and active port mapping from the previous distro
+    let killed = false;
+    const fakeProc = Object.assign(new EventEmitter(), {
+      exitCode: null,
+      pid: undefined,
+      kill: () => {
+        killed = true;
+        return true;
+      },
+    });
+    const driverInternal = driver as unknown as {
+      guestEntryProc: ChildProcess | null;
+      activeMappedPorts: { displayPort: number; launcherPort: number } | null;
+      invalidateProbeCache: (opts?: { keepEngine?: boolean }) => void;
+    };
+    driverInternal.guestEntryProc = fakeProc as unknown as ChildProcess;
+    driverInternal.activeMappedPorts = { displayPort: 48080, launcherPort: 48081 };
+
+    let probeInvalidationsAfterSwap = 0;
+    const origInvalidate = driverInternal.invalidateProbeCache.bind(driver);
+    let trackInvalidations = false;
+    driverInternal.invalidateProbeCache = (opts?: { keepEngine?: boolean }) => {
+      if (trackInvalidations) {
+        probeInvalidationsAfterSwap += 1;
+      }
+      origInvalidate(opts);
+    };
+
+    // loadImageArchive must resolve without waiting for --unregister to finish
+    await driver.loadImageArchive(join(dir, 'upgrade.tar'));
+    trackInvalidations = true;
+
+    assert.ok(driver.distroName.startsWith('Hi0Computer-'));
+    assert.equal(unregisterFinished, false, 'loadImageArchive must return before background --unregister completes');
+    assert.equal(killed, true, 'loadImageArchive must stop previous guestEntryProc before returning');
+    assert.equal(driverInternal.guestEntryProc, null);
+    assert.equal(driverInternal.activeMappedPorts, null);
+    assert.equal(existsSync(oldDir), true, 'old VHDX dir should not be removed until background retirement runs');
+
+    // Wait a tick to ensure background retirement reaches --unregister
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(unregisterStarted, true, 'background retirement should have started');
+
+    releaseUnregister();
+    await driver.waitForPendingRetirement();
+
+    assert.equal(unregisterFinished, true);
+    assert.equal(existsSync(oldDir), false, 'old VHDX dir must be removed asynchronously');
+    assert.equal(existsSync(driver.wslInstallDir), true, 'new active VHDX dir must remain intact');
+    assert.equal(
+      probeInvalidationsAfterSwap,
+      0,
+      'retiring a non-active distro in the background must not invalidate active boot probe cache',
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('WslVmDriver serializes concurrent swaps, protects active and staging slots during background retirement, and drains pending retirement in unregisterDistro', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-retire-queue-'));
+  try {
+    const wslParent = join(dir, 'wsl');
+    const initialDir = join(wslParent, 'Hi0Computer');
+    mkdirSync(initialDir, { recursive: true });
+    writeFileSync(join(initialDir, 'ext4.vhdx'), 'v0', 'utf8');
+
+    const registeredDistros = new Set<string>(['Ubuntu', 'Hi0Computer']);
+    const events: string[] = [];
+    let activeUnregisters = 0;
+    let maxConcurrentUnregisters = 0;
+
+    let releaseFirstRetire!: () => void;
+    const firstRetireGate = new Promise<void>((resolve) => {
+      releaseFirstRetire = resolve;
+    });
+    let firstRetireEntered!: () => void;
+    const firstRetireStarted = new Promise<void>((resolve) => {
+      firstRetireEntered = resolve;
+    });
+    let releaseSecondImport!: () => void;
+    const secondImportGate = new Promise<void>((resolve) => {
+      releaseSecondImport = resolve;
+    });
+    let secondImportEntered!: () => void;
+    const secondImportStarted = new Promise<void>((resolve) => {
+      secondImportEntered = resolve;
+    });
+    let importCount = 0;
+    let secondStagedDistro = '';
+    let secondStagedDir = '';
+
+    const driver = new WslVmDriver({
+      baseDataDir: dir,
+      execWsl: async (args) => {
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: `${[...registeredDistros].join('\n')}\n`, stderr: '' };
+        }
+        if (args[0] === '--import') {
+          importCount += 1;
+          const distro = args[1]!;
+          const installDir = args[2]!;
+          writeFileSync(join(installDir, 'ext4.vhdx'), `v${importCount}`, 'utf8');
+          if (importCount === 2) {
+            secondStagedDistro = distro;
+            secondStagedDir = installDir;
+            secondImportEntered();
+            await secondImportGate;
+          }
+          registeredDistros.add(distro);
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '--unregister') {
+          const distro = args[1]!;
+          activeUnregisters += 1;
+          maxConcurrentUnregisters = Math.max(maxConcurrentUnregisters, activeUnregisters);
+          events.push(`unregister:start:${distro}`);
+          if (distro === 'Hi0Computer') {
+            firstRetireEntered();
+            await firstRetireGate;
+          } else {
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          registeredDistros.delete(distro);
+          events.push(`unregister:end:${distro}`);
+          activeUnregisters -= 1;
+          return { stdout: '', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+
+    // Swap 1: Hi0Computer -> slot1 (retires Hi0Computer in background, blocked on firstRetireGate)
+    await driver.loadImageArchive(join(dir, 'v1.tar'));
+    const slot1Distro = driver.distroName;
+    const slot1Dir = driver.wslInstallDir;
+    await firstRetireStarted;
+
+    // Swap 2 starts while Swap 1's retirement is still in flight; pause inside Swap 2's --import
+    const swap2Promise = driver.loadImageArchive(join(dir, 'v2.tar'));
+    await secondImportStarted;
+
+    // Release Swap 1's retirement while Swap 2 is actively staging in secondStagedDir!
+    // Swap 1's cleanupOrphanedInstallDirs MUST NOT delete secondStagedDir or slot1Dir.
+    releaseFirstRetire();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(existsSync(secondStagedDir), true, 'active staging dir must be protected from background cleanup');
+    assert.equal(existsSync(slot1Dir), true, 'active slot1 dir must remain intact while swap 2 is staging');
+    assert.equal(existsSync(initialDir), false, 'retired initial dir should be deleted by swap 1 cleanup');
+
+    // Finish Swap 2: slot1 -> slot2 (enqueues retirement of slot1)
+    releaseSecondImport();
+    await swap2Promise;
+    assert.equal(driver.distroName, secondStagedDistro);
+
+    // Call unregisterDistro() immediately while Swap 2's retirement is still pending -> must drain first!
+    events.push('factory-reset:requested');
+    await driver.unregisterDistro();
+
+    assert.equal(maxConcurrentUnregisters, 1, 'background retirements must be strictly serialized');
+    const slot1EndIdx = events.indexOf(`unregister:end:${slot1Distro}`);
+    const slot2StartIdx = events.indexOf(`unregister:start:${secondStagedDistro}`);
+    assert.ok(slot1EndIdx >= 0, 'slot1 must be retired by queued background cleanup');
+    assert.ok(slot2StartIdx > slot1EndIdx, 'unregisterDistro must wait for pending background retirement before unregistering active slot2');
+    assert.equal(registeredDistros.has('Ubuntu'), true, 'unrelated Ubuntu distro must never be touched');
+    assert.equal(registeredDistros.size, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
