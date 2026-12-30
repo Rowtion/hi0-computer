@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 const CONCURRENCY_ENV = 'HI0_WLAND_TEST_CONCURRENCY';
 const TIMEOUT_ENV = 'HI0_WLAND_TEST_TIMEOUT_MS';
+const FORCE_EXIT_ENV = 'HI0_WLAND_TEST_FORCE_EXIT';
 
 function parsePositiveIntEnv(envName, rawValue) {
   if (rawValue === undefined || rawValue === '') {
@@ -59,6 +60,12 @@ export function buildNodeTestArgs({ pkgRoot, env = process.env, extraArgs = [] }
   );
   if (timeoutMs !== undefined && !hasExplicitTimeout) {
     args.push(`--test-timeout=${timeoutMs}`);
+  }
+  if (
+    env[FORCE_EXIT_ENV] === '1' &&
+    !normalizedExtraArgs.includes('--test-force-exit')
+  ) {
+    args.push('--test-force-exit');
   }
   const hasExplicitTargets = normalizedExtraArgs.some((arg) => !arg.startsWith('-'));
   if (hasExplicitTargets) {

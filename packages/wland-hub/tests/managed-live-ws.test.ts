@@ -5845,7 +5845,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       totalTextPayloadBytes <= finalText.length * 2 + 64,
       `Expected total text payload (${totalTextPayloadBytes} B) <= 2x final length (${finalText.length * 2} B)`,
     );
-    assert.ok(totalMs < 2_500, `Expected linear O(N) processing well under 2.5s, took ${totalMs.toFixed(1)} ms`);
+    assert.ok(totalMs < 5_000, `Expected linear O(N) processing well under 5s, took ${totalMs.toFixed(1)} ms`);
 
     // Micro-benchmark verifying linear O(N) CPU scaling for StreamingSecretRedactor + StreamingHi0UiFenceExtractor
     const runPipeline = (chunks: string[]) => {

@@ -3387,7 +3387,13 @@ await new Promise((r) => setTimeout(r, 30000));
     assert.deepEqual(quickRes.result, { ok: true });
 
     // Verify grandchild process in the aborted JS process group was killed by os.killpg
-    if (process.platform !== 'win32') {
+    if (process.platform === 'win32') {
+      try {
+        process.kill(grandPid);
+      } catch {
+        // Ignore if already exited
+      }
+    } else {
       let alive = true;
       for (let i = 0; i < 20; i += 1) {
         try {
