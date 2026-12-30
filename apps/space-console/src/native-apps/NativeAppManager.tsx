@@ -3,7 +3,11 @@ import { FolderOpen, History, Upload } from 'lucide-react';
 import { ModalSuspenseFallback } from '../components/ModalSuspenseFallback';
 import type { QuickLookOriginRect } from '../components/quick-look-helpers';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
-import { canSystemWindowHandleEscape, SystemWindow } from '../components/SystemWindow';
+import {
+  canSystemWindowHandleEscape,
+  SystemWindow,
+  type SystemWindowHeaderAction,
+} from '../components/SystemWindow';
 import { useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, ESCAPE_PASS_THROUGH, useEscapeLayer } from '../lib/escape-stack';
 import { detectClientHostOs } from '../lib/host-platform';
@@ -18,7 +22,6 @@ import type {
   LiveActivityHierarchy,
   LiveWorkspaceOutput,
 } from '../types/activity';
-import { ChromeButton } from '../ui';
 
 const Hi0ActivityApp = lazyWithReload(() =>
   import('./Hi0ActivityApp').then((m) => ({ default: m.Hi0ActivityApp })),
@@ -180,48 +183,36 @@ export const NativeAppManager = memo(function NativeAppManager({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isOpen]);
 
-  const titlebarActions = (
-    <>
-      <input
-        ref={uploadInputRef}
-        type="file"
-        multiple
-        style={{ display: 'none' }}
-        aria-hidden="true"
-        tabIndex={-1}
-        onChange={(ev) => void handleUploadInputChange(ev)}
-      />
-      <ChromeButton
-        type="button"
-        className="hi0-act-window__pill"
-        disabled={uploadProgress !== null}
-        title={t('outputs.upload.button')}
-        onClick={handleOpenUploadPicker}
-      >
-        <Upload size={12.5} aria-hidden="true" />
-        <span>
-          {uploadProgress
-            ? t('outputs.upload.uploading', {
-                completed: Math.min(uploadProgress.completed + 1, uploadProgress.total),
-                total: uploadProgress.total,
-              })
-            : t('outputs.upload.button')}
-        </span>
-      </ChromeButton>
+  const uploadLabel = uploadProgress
+    ? t('outputs.upload.uploading', {
+        completed: Math.min(uploadProgress.completed + 1, uploadProgress.total),
+        total: uploadProgress.total,
+      })
+    : t('outputs.upload.button');
 
-      {onOpenHostFileManager ? (
-        <ChromeButton
-          type="button"
-          className="hi0-act-window__pill"
-          title={openHostLabel}
-          onClick={onOpenHostFileManager}
-        >
-          <FolderOpen size={12.5} aria-hidden="true" />
-          <span>{openHostLabel}</span>
-        </ChromeButton>
-      ) : null}
-    </>
-  );
+  const secondaryTitlebarActions: SystemWindowHeaderAction[] = [
+    {
+      id: 'activity-upload',
+      label: uploadLabel,
+      title: t('outputs.upload.button'),
+      icon: <Upload size={12.5} aria-hidden="true" />,
+      disabled: uploadProgress !== null,
+      className: 'hi0-act-window__pill',
+      onSelect: handleOpenUploadPicker,
+    },
+    ...(onOpenHostFileManager
+      ? [
+          {
+            id: 'activity-open-host-files',
+            label: openHostLabel,
+            title: openHostLabel,
+            icon: <FolderOpen size={12.5} aria-hidden="true" />,
+            className: 'hi0-act-window__pill',
+            onSelect: onOpenHostFileManager,
+          },
+        ]
+      : []),
+  ];
 
   return (
     <SystemWindow
@@ -229,7 +220,7 @@ export const NativeAppManager = memo(function NativeAppManager({
       open={isOpen}
       title={t('activity.historyPanel.title')}
       icon={<History size={14.5} strokeWidth={1.9} />}
-      headerActions={titlebarActions}
+      headerSecondaryActions={secondaryTitlebarActions}
       className="hi0-act-window"
       bodyClassName="hi0-act-window__body"
       defaultWidth={1020}
@@ -245,6 +236,15 @@ export const NativeAppManager = memo(function NativeAppManager({
       onClose={() => onClose('activity')}
       closeAriaLabel={t('activity.historyPanel.closeAria')}
     >
+      <input
+        ref={uploadInputRef}
+        type="file"
+        multiple
+        style={{ display: 'none' }}
+        aria-hidden="true"
+        tabIndex={-1}
+        onChange={(ev) => void handleUploadInputChange(ev)}
+      />
       <SurfaceErrorBoundary
         surfaceName={t('activity.historyPanel.title')}
         presentation="inline"

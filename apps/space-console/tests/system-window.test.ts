@@ -181,6 +181,85 @@ test('ESCAPE_PASS_THROUGH lets non-topmost SystemWindows yield Escape to the top
   assert.deepEqual(closed, ['quick-look', 'settings']);
 });
 
+test('SystemWindow declares hi0-syswin container, live width context, pinned controls, and compact overflow menu', () => {
+  const syswinTsx = readFileSync(resolve(consoleRoot, 'src/components/SystemWindow.tsx'), 'utf8');
+  const syswinCss = readFileSync(resolve(consoleRoot, 'src/components/system-window.css'), 'utf8');
+
+  assert.match(syswinCss, /\.hi0-syswin\s*\{[^}]*container-type:\s*inline-size;/);
+  assert.match(syswinCss, /\.hi0-syswin\s*\{[^}]*container-name:\s*hi0-syswin;/);
+  assert.match(syswinCss, /\.hi0-syswin__right\s*\{[^}]*min-width:\s*0;/);
+  assert.match(syswinCss, /\.hi0-syswin__actions\s*\{[^}]*min-width:\s*0;/);
+  assert.match(syswinCss, /\.hi0-syswin__controls\s*\{[^}]*flex-shrink:\s*0;/);
+  assert.match(syswinCss, /@container\s+hi0-syswin\s*\(max-width:\s*560px\)/);
+
+  assert.match(syswinTsx, /export\s+function\s+useSystemWindowWidth\b/);
+  assert.match(syswinTsx, /SystemWindowWidthContext\.Provider\s+value=\{displayRect\.width\}/);
+  assert.match(syswinTsx, /const\s+COMPACT_HEADER_BREAKPOINT\s*=\s*560;/);
+  assert.match(syswinTsx, /data-syswin-overflow="true"/);
+});
+
+test('All five system apps adapt to container dimensions instead of viewport media queries or vh caps', () => {
+  const workbenchTsx = readFileSync(
+    resolve(consoleRoot, 'src/artifacts/ArtifactWorkbenchOverlay.tsx'),
+    'utf8',
+  );
+  const artifactShellCss = readFileSync(
+    resolve(consoleRoot, 'src/artifacts/artifact-shell.css'),
+    'utf8',
+  );
+  const artLibCss = readFileSync(
+    resolve(consoleRoot, 'src/artifacts/artifacts-library-window.css'),
+    'utf8',
+  );
+  const settingsCss = readFileSync(
+    resolve(consoleRoot, 'src/settings/settings-macos.css'),
+    'utf8',
+  );
+  const activityCss = readFileSync(
+    resolve(consoleRoot, 'src/native-apps/hi0-activity.css'),
+    'utf8',
+  );
+  const nativeAppMgrTsx = readFileSync(
+    resolve(consoleRoot, 'src/native-apps/NativeAppManager.tsx'),
+    'utf8',
+  );
+  const quickLookCss = readFileSync(
+    resolve(consoleRoot, 'src/components/space-quick-look.css'),
+    'utf8',
+  );
+
+  // Artifact Workbench drives toolbar compact mode from useSystemWindowWidth() and relaxes title-edit min-width
+  assert.match(workbenchTsx, /useSystemWindowWidth\(\)/);
+  assert.doesNotMatch(workbenchTsx, /compact=\{isCompactLayout\}/);
+  assert.match(
+    artifactShellCss,
+    /@container\s+hi0-syswin\s*\(max-width:\s*560px\)\s*\{[\s\S]*?\.hi0-art-workbench-bar__title-edit/,
+  );
+
+  // Artifacts Library shrinks search fluidly and scrolls subbar tabs horizontally
+  assert.match(artLibCss, /\.hi0-artlib-search\s*\{[^}]*min-width:\s*0;/);
+  assert.match(artLibCss, /\.hi0-artlib-tabs\s*\{[^}]*overflow-x:\s*auto;/);
+  assert.match(artLibCss, /\.hi0-artlib-controls\s*\{[^}]*flex-shrink:\s*0;/);
+
+  // Settings uses @container hi0-syswin instead of viewport @media width queries
+  assert.match(settingsCss, /@container\s+hi0-syswin\s*\(max-width:\s*720px\)/);
+  assert.match(settingsCss, /@container\s+hi0-syswin\s*\(max-width:\s*540px\)/);
+  assert.doesNotMatch(settingsCss, /@media\s*\(max-width:\s*(720|540)px\)/);
+
+  // Activity uses @container hi0-act for .hi0-qs-form__pair and headerSecondaryActions for titlebar pills
+  assert.match(
+    activityCss,
+    /@container\s+hi0-act\s*\(max-width:\s*560px\)\s*\{\s*\.hi0-qs-form__pair\s*\{/,
+  );
+  assert.doesNotMatch(activityCss, /@media\s*\(max-width:\s*560px\)/);
+  assert.match(nativeAppMgrTsx, /headerSecondaryActions=\{secondaryTitlebarActions\}/);
+
+  // Quick Look video uses container-relative flex sizing rather than calc(100vh - 220px)
+  assert.doesNotMatch(quickLookCss, /calc\(100vh\s*-\s*220px\)/);
+  assert.match(quickLookCss, /\.hi0-ql-card--video\s*\{[^}]*min-height:\s*0;/);
+  assert.match(quickLookCss, /\.hi0-ql-video\s*\{[^}]*max-height:\s*100%;/);
+});
+
 test('focusSystemWindowZ guards already-topmost updates, raises lower windows, and avoids first-open z-index ties', async () => {
   const { focusSystemWindowZ, INITIAL_SYSTEM_WINDOW_Z } = await import(
     '../src/lib/system-window-z'

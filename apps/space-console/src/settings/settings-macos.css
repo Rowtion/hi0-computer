@@ -1498,8 +1498,8 @@
   }
 }
 
-/* Single-Column Responsive Narrow Viewport */
-@media (max-width: 720px) {
+/* Single-Column Responsive Narrow Container */
+@container hi0-syswin (max-width: 720px) {
   .hi0-macset__scroll {
     padding: 12px 14px 24px;
   }
@@ -2115,7 +2115,7 @@
   color: var(--md-sys-color-on-surface);
 }
 
-@media (max-width: 540px) {
+@container hi0-syswin (max-width: 540px) {
   .hi0-backup__top-row,
   .hi0-backup__footer-row,
   .hi0-macset__uninstall-backup-callout {
