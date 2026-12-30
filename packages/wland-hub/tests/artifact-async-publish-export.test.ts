@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs, {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -230,7 +231,8 @@ test('ArtifactStore mtime-checked meta.json cache avoids redundant reads and rel
       html: '<!doctype html><html><body>v1</body></html>',
     });
     const id = pub.artifact.id;
-    const metaPath = join(store.getArtifactDir(id)!, 'meta.json');
+    assert.equal(existsSync(join(store.getArtifactDir(id)!, 'meta.json')), false);
+    const metaPath = join(store.getHostArtifactDir(id)!, 'meta.json');
 
     const freshStore = new ArtifactStore({ getSpaceDir: () => wsDir });
     let metaReads = 0;

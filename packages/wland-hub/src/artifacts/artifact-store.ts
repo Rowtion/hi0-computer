@@ -17,6 +17,8 @@ import {
   writeFileSync,
 } from 'node:fs';
 import {
+  access,
+  chmod,
   copyFile,
   link,
   lstat,
@@ -29,7 +31,9 @@ import {
   stat,
   writeFile,
 } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { basename, dirname, extname, join, posix, resolve, sep } from 'node:path';
+import { getDefaultBaseDataDir, isPathEqualOrInside, normalizeComparablePath } from '../platform.js';
 import { wrapStandaloneReactArtifact } from './artifact-jsx.js';
 import {
   ARTIFACT_REFERENCE_FILE,
@@ -185,6 +189,19 @@ const BASE32_ALPHABET = 'abcdefghijklmnopqrstuvwxyz234567';
 const VALID_ARTIFACT_ID_RE = /^[a-z2-7]{26}$/;
 const META_FILENAME = 'meta.json';
 const SECRET_FILENAME = '.secret';
+const SHARE_OWNER_KEY_FILENAME = '.share-owner-key';
+const MIGRATED_MARKER_FILENAME = '.migrated-v1';
+
+/**
+ * Compute the host-only per-Space artifact state directory:
+ * `<baseDataDir>/artifact-state/<sha256(normalizedSpaceDir).slice(0,16)>`.
+ * Never mounted inside guest VMs.
+ */
+export function computeHostArtifactStateDir(baseDataDir: string, spaceDir: string): string {
+  const norm = normalizeComparablePath(resolve(spaceDir));
+  const hash = createHash('sha256').update(norm).digest('hex').slice(0, 16);
+  return join(resolve(baseDataDir), 'artifact-state', hash);
+}
 
 export function isValidArtifactId(id: string): boolean {
   return VALID_ARTIFACT_ID_RE.test(id);
@@ -593,21 +610,41 @@ function diffLines(oldText: string, newText: string): { lines: ArtifactDiffLine[
 
 export interface ArtifactStoreOptions {
   getSpaceDir: () => string | undefined;
+  /** Optional host-only state directory resolver (outside `<spaceDir>`) for `.secret`, `meta.json`, and share secrets. */
+  getHostArtifactStateDir?: () => string | undefined;
+  /** Optional explicit host-only state directory override (primarily for unit tests). */
+  hostStateDir?: string;
   /** Optional safe local file resolver for `pageFromPath` / `{ fromPath }` reads inside workspace/linked roots. */
   resolveAllowedSourceFile?: (rawPath: string) => string | null;
 }
 
 /**
- * Immutable, versioned Artifact store persisted under `<spaceDir>/.hi0/artifacts/`.
+ * Immutable, versioned Artifact store whose version content files live under `<spaceDir>/.hi0/artifacts/`,
+ * while host-trusted signing secrets (`.secret`) and authoritative manifests (`meta.json`) are persisted
+ * exclusively in a host-only state directory outside `<spaceDir>`.
  */
 export class ArtifactStore {
   private readonly getSpaceDir: () => string | undefined;
+  private readonly getHostArtifactStateDirOption?: () => string | undefined;
+  private readonly hostStateDirOverride?: string;
   private readonly resolveAllowedSourceFile?: (rawPath: string) => string | null;
   private lastStampMs = 0;
 
   constructor(options: ArtifactStoreOptions) {
     this.getSpaceDir = options.getSpaceDir;
+    this.getHostArtifactStateDirOption = options.getHostArtifactStateDir;
+    this.hostStateDirOverride = options.hostStateDir;
     this.resolveAllowedSourceFile = options.resolveAllowedSourceFile;
+    // Perform one-time legacy migration eagerly if Space is already initialized
+    // so guest processes cannot race to plant fake legacy files before first access.
+    try {
+      const hostRoot = this.getHostArtifactStateDir();
+      if (hostRoot) {
+        this.ensureMigrated(hostRoot);
+      }
+    } catch {
+      // Deferred until first explicit access (e.g. if spaceDir is not ready yet)
+    }
   }
 
   getArtifactsRootDir(): string | null {
@@ -615,6 +652,45 @@ export class ArtifactStore {
     if (!spaceDir) return null;
     const root = resolve(spaceDir, '.hi0', 'artifacts');
     return root;
+  }
+
+  getHostArtifactStateDir(): string | null {
+    const spaceDir = this.getSpaceDir()?.trim();
+    let candidate: string | null = null;
+    if (this.hostStateDirOverride?.trim()) {
+      candidate = resolve(this.hostStateDirOverride.trim());
+    } else if (this.getHostArtifactStateDirOption) {
+      const resolvedOpt = this.getHostArtifactStateDirOption()?.trim();
+      if (resolvedOpt) {
+        candidate = resolve(resolvedOpt);
+      }
+    }
+    if (!candidate) {
+      if (!spaceDir) return null;
+      const resolvedSpace = resolve(spaceDir);
+      const envDataDir = process.env.HI0_DATA_DIR?.trim();
+      if (envDataDir) {
+        candidate = computeHostArtifactStateDir(envDataDir, resolvedSpace);
+      } else if (isPathEqualOrInside(resolvedSpace, resolve(tmpdir()))) {
+        candidate = computeHostArtifactStateDir(join(tmpdir(), 'hi0-artifact-state'), resolvedSpace);
+      } else {
+        candidate = computeHostArtifactStateDir(getDefaultBaseDataDir(), resolvedSpace);
+      }
+    }
+    if (spaceDir && isPathEqualOrInside(candidate, resolve(spaceDir))) {
+      throw new ArtifactStoreError(
+        'unavailable',
+        'Host artifact state directory must be outside the Space workspace directory.',
+      );
+    }
+    return candidate;
+  }
+
+  getHostArtifactDir(id: string): string | null {
+    if (!isValidArtifactId(id)) return null;
+    const hostRoot = this.getHostArtifactStateDir();
+    if (!hostRoot) return null;
+    return join(hostRoot, id);
   }
 
   private ensureRootDir(): string {
@@ -635,10 +711,217 @@ export class ArtifactStore {
     return root;
   }
 
+  private ensureHostStateDir(): string {
+    const hostRoot = this.getHostArtifactStateDir();
+    if (!hostRoot) {
+      throw new ArtifactStoreError('unavailable', 'Host artifact state directory is not initialized.');
+    }
+    mkdirSync(hostRoot, { recursive: true, mode: 0o700 });
+    try {
+      if (process.platform !== 'win32') chmodSync(hostRoot, 0o700);
+    } catch {
+      // Non-fatal
+    }
+    this.ensureMigrated(hostRoot);
+    return hostRoot;
+  }
+
+  private async ensureHostStateDirAsync(): Promise<string> {
+    const hostRoot = this.getHostArtifactStateDir();
+    if (!hostRoot) {
+      throw new ArtifactStoreError('unavailable', 'Host artifact state directory is not initialized.');
+    }
+    await mkdir(hostRoot, { recursive: true, mode: 0o700 });
+    try {
+      if (process.platform !== 'win32') await chmod(hostRoot, 0o700);
+    } catch {
+      // Non-fatal
+    }
+    await this.ensureMigratedAsync(hostRoot);
+    return hostRoot;
+  }
+
   private readonly secretCache = new Map<string, Buffer>();
   private readonly metaCache = new Map<string, CachedMetaEntry>();
   private readonly publishLocks = new Map<string, Promise<void>>();
+  private readonly migratedRoots = new Set<string>();
   private metaMutationEpoch = 0;
+
+  private ensureMigrated(hostRoot: string): void {
+    if (this.migratedRoots.has(hostRoot)) return;
+    const markerPath = join(hostRoot, MIGRATED_MARKER_FILENAME);
+    if (existsSync(markerPath)) {
+      this.migratedRoots.add(hostRoot);
+      return;
+    }
+    mkdirSync(hostRoot, { recursive: true, mode: 0o700 });
+    try {
+      if (process.platform !== 'win32') chmodSync(hostRoot, 0o700);
+    } catch {
+      // Non-fatal
+    }
+
+    const legacyRoot = this.getArtifactsRootDir();
+    if (legacyRoot && existsSync(legacyRoot)) {
+      // Rotate any legacy .secret found in <spaceDir>/.hi0/artifacts/.secret (never trust it)
+      const legacySecretPath = join(legacyRoot, SECRET_FILENAME);
+      if (existsSync(legacySecretPath)) {
+        try {
+          rmSync(legacySecretPath, { force: true });
+        } catch {
+          // Non-fatal
+        }
+        this.writeFreshSecretSync(hostRoot);
+      }
+      // Remove any legacy public-share owner key in <spaceDir>/.hi0/artifacts/
+      const legacyOwnerKeyPath = join(legacyRoot, SHARE_OWNER_KEY_FILENAME);
+      if (existsSync(legacyOwnerKeyPath)) {
+        try {
+          rmSync(legacyOwnerKeyPath, { force: true });
+        } catch {
+          // Non-fatal
+        }
+      }
+      // Migrate legacy meta.json records into host-only state and remove from <spaceDir>
+      try {
+        for (const ent of readdirSync(legacyRoot, { withFileTypes: true })) {
+          if (!ent.isDirectory() || !isValidArtifactId(ent.name)) continue;
+          const legacyMetaPath = join(legacyRoot, ent.name, META_FILENAME);
+          if (!existsSync(legacyMetaPath)) continue;
+          try {
+            const st = lstatSync(legacyMetaPath);
+            if (st.isSymbolicLink() || !st.isFile()) continue;
+            const hostMetaPath = join(hostRoot, ent.name, META_FILENAME);
+            if (!existsSync(hostMetaPath)) {
+              const raw = readFileSync(legacyMetaPath, 'utf8');
+              const parsed = JSON.parse(raw) as ArtifactMeta;
+              if (parsed && parsed.id === ent.name && Array.isArray(parsed.versions)) {
+                atomicWriteFile(hostMetaPath, `${JSON.stringify(parsed, null, 2)}\n`, 0o600);
+              }
+            }
+            rmSync(legacyMetaPath, { force: true });
+          } catch {
+            // Skip malformed legacy meta.json
+          }
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    try {
+      atomicWriteFile(markerPath, '1\n', 0o600);
+    } catch {
+      // Non-fatal
+    }
+    this.migratedRoots.add(hostRoot);
+  }
+
+  private async ensureMigratedAsync(hostRoot: string): Promise<void> {
+    if (this.migratedRoots.has(hostRoot)) return;
+    const markerPath = join(hostRoot, MIGRATED_MARKER_FILENAME);
+    try {
+      await access(markerPath);
+      this.migratedRoots.add(hostRoot);
+      return;
+    } catch {
+      // Not yet migrated
+    }
+    await mkdir(hostRoot, { recursive: true, mode: 0o700 });
+    try {
+      if (process.platform !== 'win32') await chmod(hostRoot, 0o700);
+    } catch {
+      // Non-fatal
+    }
+
+    const legacyRoot = this.getArtifactsRootDir();
+    if (legacyRoot) {
+      let legacyExists = false;
+      try {
+        await access(legacyRoot);
+        legacyExists = true;
+      } catch {
+        legacyExists = false;
+      }
+      if (legacyExists) {
+        const legacySecretPath = join(legacyRoot, SECRET_FILENAME);
+        try {
+          await access(legacySecretPath);
+          await rm(legacySecretPath, { force: true }).catch(() => undefined);
+          await this.writeFreshSecretAsync(hostRoot);
+        } catch {
+          // No legacy secret
+        }
+        const legacyOwnerKeyPath = join(legacyRoot, SHARE_OWNER_KEY_FILENAME);
+        await rm(legacyOwnerKeyPath, { force: true }).catch(() => undefined);
+
+        try {
+          const entries = await readdir(legacyRoot, { withFileTypes: true });
+          for (const ent of entries) {
+            if (!ent.isDirectory() || !isValidArtifactId(ent.name)) continue;
+            const legacyMetaPath = join(legacyRoot, ent.name, META_FILENAME);
+            try {
+              const st = await lstat(legacyMetaPath);
+              if (st.isSymbolicLink() || !st.isFile()) continue;
+              const hostMetaPath = join(hostRoot, ent.name, META_FILENAME);
+              let hostMetaExists = false;
+              try {
+                await access(hostMetaPath);
+                hostMetaExists = true;
+              } catch {
+                hostMetaExists = false;
+              }
+              if (!hostMetaExists) {
+                const raw = await readFile(legacyMetaPath, 'utf8');
+                const parsed = JSON.parse(raw) as ArtifactMeta;
+                if (parsed && parsed.id === ent.name && Array.isArray(parsed.versions)) {
+                  await atomicWriteFileAsync(hostMetaPath, `${JSON.stringify(parsed, null, 2)}\n`, 0o600);
+                }
+              }
+              await rm(legacyMetaPath, { force: true }).catch(() => undefined);
+            } catch {
+              // Skip missing or malformed legacy meta.json
+            }
+          }
+        } catch {
+          // Non-fatal
+        }
+      }
+    }
+
+    try {
+      await atomicWriteFileAsync(markerPath, '1\n', 0o600);
+    } catch {
+      // Non-fatal
+    }
+    this.migratedRoots.add(hostRoot);
+  }
+
+  private writeFreshSecretSync(hostRoot: string): Buffer {
+    const secretPath = join(hostRoot, SECRET_FILENAME);
+    const fresh = randomBytes(32);
+    atomicWriteFile(secretPath, fresh, 0o600);
+    try {
+      if (process.platform !== 'win32') chmodSync(secretPath, 0o600);
+    } catch {
+      // Non-fatal
+    }
+    this.secretCache.set(hostRoot, fresh);
+    return fresh;
+  }
+
+  private async writeFreshSecretAsync(hostRoot: string): Promise<Buffer> {
+    const secretPath = join(hostRoot, SECRET_FILENAME);
+    const fresh = randomBytes(32);
+    await atomicWriteFileAsync(secretPath, fresh, 0o600);
+    try {
+      if (process.platform !== 'win32') await chmod(secretPath, 0o600);
+    } catch {
+      // Non-fatal
+    }
+    this.secretCache.set(hostRoot, fresh);
+    return fresh;
+  }
 
   private async withArtifactLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.publishLocks.get(id) ?? Promise.resolve();
@@ -688,6 +971,22 @@ export class ArtifactStore {
   invalidateCache(): void {
     this.metaMutationEpoch += 1;
     this.metaCache.clear();
+    this.secretCache.clear();
+    this.migratedRoots.clear();
+  }
+
+  /** Rotate the host-only HMAC signing secret (e.g. after workspace backup restore or migration). */
+  rotateSecret(): Buffer {
+    const hostRoot = this.ensureHostStateDir();
+    const legacyRoot = this.getArtifactsRootDir();
+    if (legacyRoot) {
+      try {
+        rmSync(join(legacyRoot, SECRET_FILENAME), { force: true });
+      } catch {
+        // Non-fatal
+      }
+    }
+    return this.writeFreshSecretSync(hostRoot);
   }
 
   private nextTimestampMs(): number {
@@ -697,28 +996,20 @@ export class ArtifactStore {
   }
 
   private ensureSecret(): Buffer {
-    const root = this.ensureRootDir();
-    const cached = this.secretCache.get(root);
+    const hostRoot = this.ensureHostStateDir();
+    const cached = this.secretCache.get(hostRoot);
     if (cached && cached.byteLength >= 32) {
       return cached;
     }
-    const secretPath = join(root, SECRET_FILENAME);
+    const secretPath = join(hostRoot, SECRET_FILENAME);
     if (existsSync(secretPath)) {
       const existing = readFileSync(secretPath);
       if (existing.byteLength >= 32) {
-        this.secretCache.set(root, existing);
+        this.secretCache.set(hostRoot, existing);
         return existing;
       }
     }
-    const fresh = randomBytes(32);
-    atomicWriteFile(secretPath, fresh, 0o600);
-    try {
-      if (process.platform !== 'win32') chmodSync(secretPath, 0o600);
-    } catch {
-      // Non-fatal
-    }
-    this.secretCache.set(root, fresh);
-    return fresh;
+    return this.writeFreshSecretSync(hostRoot);
   }
 
   mintPageToken(artifactId: string): string {
@@ -817,24 +1108,26 @@ export class ArtifactStore {
   }
 
   get(id: string): ArtifactMeta | null {
-    const artDir = this.getArtifactDir(id);
-    if (!artDir) return null;
-    const metaPath = join(artDir, META_FILENAME);
+    const hostRoot = this.getHostArtifactStateDir();
+    if (!hostRoot || !isValidArtifactId(id)) return null;
+    this.ensureMigrated(hostRoot);
+    const hostArtDir = join(hostRoot, id);
+    const metaPath = join(hostArtDir, META_FILENAME);
     let st: Stats;
     try {
       st = statSync(metaPath);
     } catch {
-      this.invalidateCachedMeta(artDir);
+      this.invalidateCachedMeta(hostArtDir);
       return null;
     }
-    const cached = this.getCachedMetaEntry(artDir);
+    const cached = this.getCachedMetaEntry(hostArtDir);
     if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
       return cached.meta;
     }
     try {
       const parsed = JSON.parse(readFileSync(metaPath, 'utf8')) as ArtifactMeta;
       if (!parsed || parsed.id !== id || !Array.isArray(parsed.versions)) return null;
-      this.setCachedMeta(artDir, parsed, st.mtimeMs, st.size);
+      this.setCachedMeta(hostArtDir, parsed, st.mtimeMs, st.size);
       return parsed;
     } catch {
       return null;
@@ -842,20 +1135,22 @@ export class ArtifactStore {
   }
 
   async getAsync(id: string): Promise<ArtifactMeta | null> {
-    const artDir = this.getArtifactDir(id);
-    if (!artDir) return null;
-    const metaPath = join(artDir, META_FILENAME);
+    const hostRoot = this.getHostArtifactStateDir();
+    if (!hostRoot || !isValidArtifactId(id)) return null;
+    await this.ensureMigratedAsync(hostRoot);
+    const hostArtDir = join(hostRoot, id);
+    const metaPath = join(hostArtDir, META_FILENAME);
     const epochBefore = this.metaMutationEpoch;
     let st: Stats;
     try {
       st = await stat(metaPath);
     } catch {
       if (this.metaMutationEpoch === epochBefore) {
-        this.invalidateCachedMeta(artDir);
+        this.invalidateCachedMeta(hostArtDir);
       }
       return null;
     }
-    const cached = this.getCachedMetaEntry(artDir);
+    const cached = this.getCachedMetaEntry(hostArtDir);
     if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
       return cached.meta;
     }
@@ -864,7 +1159,7 @@ export class ArtifactStore {
       const parsed = JSON.parse(raw) as ArtifactMeta;
       if (!parsed || parsed.id !== id || !Array.isArray(parsed.versions)) return null;
       if (this.metaMutationEpoch === epochBefore) {
-        this.setCachedMeta(artDir, parsed, st.mtimeMs, st.size);
+        this.setCachedMeta(hostArtDir, parsed, st.mtimeMs, st.size);
       }
       return parsed;
     } catch {
@@ -883,10 +1178,12 @@ export class ArtifactStore {
   }
 
   listAllIds(): string[] {
-    const root = this.getArtifactsRootDir();
-    if (!root || !existsSync(root)) return [];
+    const hostRoot = this.getHostArtifactStateDir();
+    if (!hostRoot) return [];
+    this.ensureMigrated(hostRoot);
+    if (!existsSync(hostRoot)) return [];
     const ids: string[] = [];
-    for (const ent of readdirSync(root, { withFileTypes: true })) {
+    for (const ent of readdirSync(hostRoot, { withFileTypes: true })) {
       if (ent.isDirectory() && isValidArtifactId(ent.name)) {
         ids.push(ent.name);
       }
@@ -900,11 +1197,13 @@ export class ArtifactStore {
     folder?: string;
     limit?: number;
   }): ArtifactMeta[] {
-    const root = this.getArtifactsRootDir();
-    if (!root || !existsSync(root)) return [];
+    const hostRoot = this.getHostArtifactStateDir();
+    if (!hostRoot) return [];
+    this.ensureMigrated(hostRoot);
+    if (!existsSync(hostRoot)) return [];
 
     const items: ArtifactMeta[] = [];
-    for (const ent of readdirSync(root, { withFileTypes: true })) {
+    for (const ent of readdirSync(hostRoot, { withFileTypes: true })) {
       if (!ent.isDirectory() || !isValidArtifactId(ent.name)) continue;
       const meta = this.get(ent.name);
       if (meta) items.push(meta);
@@ -1263,15 +1562,16 @@ export class ArtifactStore {
       ...(typeof patch.archived === 'boolean' ? { archived: patch.archived } : {}),
       updatedAt: this.nextTimestampMs(),
     };
-    const artDir = this.getArtifactDir(id)!;
-    const metaPath = join(artDir, META_FILENAME);
-    atomicWriteFile(metaPath, `${JSON.stringify(next, null, 2)}\n`);
+    const hostRoot = this.ensureHostStateDir();
+    const hostArtDir = join(hostRoot, id);
+    const metaPath = join(hostArtDir, META_FILENAME);
+    atomicWriteFile(metaPath, `${JSON.stringify(next, null, 2)}\n`, 0o600);
     this.metaMutationEpoch += 1;
     try {
       const st = statSync(metaPath);
-      this.setCachedMeta(artDir, next, st.mtimeMs, st.size);
+      this.setCachedMeta(hostArtDir, next, st.mtimeMs, st.size);
     } catch {
-      this.invalidateCachedMeta(artDir);
+      this.invalidateCachedMeta(hostArtDir);
     }
     return next;
   }
@@ -1324,15 +1624,16 @@ export class ArtifactStore {
       ...(typeof patch.archived === 'boolean' ? { archived: patch.archived } : {}),
       updatedAt: this.nextTimestampMs(),
     };
-    const artDir = this.getArtifactDir(id)!;
-    const metaPath = join(artDir, META_FILENAME);
-    await atomicWriteFileAsync(metaPath, `${JSON.stringify(next, null, 2)}\n`);
+    const hostRoot = await this.ensureHostStateDirAsync();
+    const hostArtDir = join(hostRoot, id);
+    const metaPath = join(hostArtDir, META_FILENAME);
+    await atomicWriteFileAsync(metaPath, `${JSON.stringify(next, null, 2)}\n`, 0o600);
     this.metaMutationEpoch += 1;
     try {
       const st = await stat(metaPath);
-      this.setCachedMeta(artDir, next, st.mtimeMs, st.size);
+      this.setCachedMeta(hostArtDir, next, st.mtimeMs, st.size);
     } catch {
-      this.invalidateCachedMeta(artDir);
+      this.invalidateCachedMeta(hostArtDir);
     }
     return next;
   }
@@ -1834,14 +2135,16 @@ export class ArtifactStore {
       versions: [...(existing?.versions ?? []), versionRec],
     };
 
-    const metaPath = join(artDir, META_FILENAME);
-    atomicWriteFile(metaPath, `${JSON.stringify(nextMeta, null, 2)}\n`);
+    const hostRoot = this.ensureHostStateDir();
+    const hostArtDir = join(hostRoot, id);
+    const metaPath = join(hostArtDir, META_FILENAME);
+    atomicWriteFile(metaPath, `${JSON.stringify(nextMeta, null, 2)}\n`, 0o600);
     this.metaMutationEpoch += 1;
     try {
       const st = statSync(metaPath);
-      this.setCachedMeta(artDir, nextMeta, st.mtimeMs, st.size);
+      this.setCachedMeta(hostArtDir, nextMeta, st.mtimeMs, st.size);
     } catch {
-      this.invalidateCachedMeta(artDir);
+      this.invalidateCachedMeta(hostArtDir);
     }
     this.clearThumbnail(id);
     return {
@@ -2399,14 +2702,16 @@ export class ArtifactStore {
       versions: [...(existing?.versions ?? []), versionRec],
     };
 
-    const metaPath = join(artDir, META_FILENAME);
-    await atomicWriteFileAsync(metaPath, `${JSON.stringify(nextMeta, null, 2)}\n`);
+    const hostRoot = await this.ensureHostStateDirAsync();
+    const hostArtDir = join(hostRoot, id);
+    const metaPath = join(hostArtDir, META_FILENAME);
+    await atomicWriteFileAsync(metaPath, `${JSON.stringify(nextMeta, null, 2)}\n`, 0o600);
     this.metaMutationEpoch += 1;
     try {
       const st = await stat(metaPath);
-      this.setCachedMeta(artDir, nextMeta, st.mtimeMs, st.size);
+      this.setCachedMeta(hostArtDir, nextMeta, st.mtimeMs, st.size);
     } catch {
-      this.invalidateCachedMeta(artDir);
+      this.invalidateCachedMeta(hostArtDir);
     }
     await this.clearThumbnailAsync(id);
     return {
@@ -2539,14 +2844,16 @@ export class ArtifactStore {
       versions: [...meta.versions, versionRec],
     };
 
-    const metaPath = join(artDir, META_FILENAME);
-    atomicWriteFile(metaPath, `${JSON.stringify(nextMeta, null, 2)}\n`);
+    const hostRoot = this.ensureHostStateDir();
+    const hostArtDir = join(hostRoot, id);
+    const metaPath = join(hostArtDir, META_FILENAME);
+    atomicWriteFile(metaPath, `${JSON.stringify(nextMeta, null, 2)}\n`, 0o600);
     this.metaMutationEpoch += 1;
     try {
       const st = statSync(metaPath);
-      this.setCachedMeta(artDir, nextMeta, st.mtimeMs, st.size);
+      this.setCachedMeta(hostArtDir, nextMeta, st.mtimeMs, st.size);
     } catch {
-      this.invalidateCachedMeta(artDir);
+      this.invalidateCachedMeta(hostArtDir);
     }
     this.clearThumbnail(id);
     return {
@@ -2594,13 +2901,24 @@ export class ArtifactStore {
   }
 
   delete(id: string): boolean {
+    if (!isValidArtifactId(id)) return false;
     const artDir = this.getArtifactDir(id);
-    if (!artDir) return false;
+    const hostArtDir = this.getHostArtifactDir(id);
+    if (!artDir && !hostArtDir) return false;
     this.metaMutationEpoch += 1;
-    this.invalidateCachedMeta(artDir);
-    if (!existsSync(artDir)) return false;
-    rmSync(artDir, { recursive: true, force: true });
-    return true;
+    if (hostArtDir) {
+      this.invalidateCachedMeta(hostArtDir);
+    }
+    let deleted = false;
+    if (hostArtDir && existsSync(hostArtDir)) {
+      rmSync(hostArtDir, { recursive: true, force: true });
+      deleted = true;
+    }
+    if (artDir && existsSync(artDir)) {
+      rmSync(artDir, { recursive: true, force: true });
+      deleted = true;
+    }
+    return deleted;
   }
 
   listVersionSources(

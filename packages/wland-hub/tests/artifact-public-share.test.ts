@@ -370,9 +370,12 @@ test('ArtifactPublicShareManager scopes x-hi0-owner-key per origin, sets redirec
       lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
     });
 
-    // 1. Default https://hi0.app origin receives the raw .share-owner-key
+    // 1. Default https://hi0.app origin receives the raw .share-owner-key stored in host-only state
     await mgr.publish(pub1.artifact.id, { slug: 'default-one' });
-    const rawOwnerKey = readFileSync(join(store.getArtifactsRootDir()!, '.share-owner-key'), 'utf8').trim();
+    const hostStateDir = store.getHostArtifactStateDir();
+    assert.ok(hostStateDir);
+    assert.equal(existsSync(join(store.getArtifactsRootDir()!, '.share-owner-key')), false);
+    const rawOwnerKey = readFileSync(join(hostStateDir, '.share-owner-key'), 'utf8').trim();
     assert.equal(seenRequests[0]?.ownerKey, rawOwnerKey);
     assert.equal(seenRequests[0]?.redirect, 'error');
 
@@ -755,9 +758,12 @@ test('deleteArtifact() persists failed/timed-out takedowns to 0600 journal witho
 
       // Inspect journal file permissions and verify no owner key secret is stored
       const rootDir = service.store.getArtifactsRootDir();
+      const hostStateDir = service.store.getHostArtifactStateDir();
       assert.ok(rootDir);
+      assert.ok(hostStateDir);
       const journalPath = join(rootDir, '.pending-share-takedowns.json');
-      const ownerKey = readFileSync(join(rootDir, '.share-owner-key'), 'utf8').trim();
+      assert.equal(existsSync(join(rootDir, '.share-owner-key')), false);
+      const ownerKey = readFileSync(join(hostStateDir, '.share-owner-key'), 'utf8').trim();
       assert.equal(existsSync(journalPath), true);
       if (process.platform !== 'win32') {
         const mode = statSync(journalPath).mode & 0o777;
