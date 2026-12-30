@@ -678,8 +678,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         setupMenu()
         setupStatusItem()
-        // Overlap local Hub startup with WKWebView and window construction; any early error
-        // or show request is deferred until window and webView finish initializing below.
+        // Overlap local Hub startup with window construction; any early error or show
+        // request is deferred until window initialization finishes below, keeping WKWebView
+        // unallocated during hidden launches.
         ensureHubAndLoad()
 
         let initialRect = NSRect(x: 0, y: 0, width: 1360, height: 880)
@@ -689,7 +690,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         containerView.onEffectiveAppearanceChanged = { [weak self] in
             self?.syncShellBackgroundLayers()
         }
-        ensureWebViewCreated()
 
         window = FullBleedWindow(
             contentRect: initialRect,
@@ -714,12 +714,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         window.contentView = containerView
         syncShellBackgroundLayers()
 
-        if let pendingError = pendingStartupError {
-            pendingStartupError = nil
-            showStartupErrorPage(title: pendingError.title, detail: pendingError.detail)
-        } else if showWindowOnLaunch || pendingShowMainWindow {
+        switch HiddenWebViewTeardownPolicy.launchAction(
+            showWindowOnLaunch: showWindowOnLaunch,
+            pendingShowMainWindow: pendingShowMainWindow,
+            hasPendingStartupError: pendingStartupError != nil
+        ) {
+        case .showStartupError:
+            if let pendingError = pendingStartupError {
+                pendingStartupError = nil
+                showStartupErrorPage(title: pendingError.title, detail: pendingError.detail)
+            }
+        case .showMainWindow:
             pendingShowMainWindow = false
             showMainWindow()
+        case .stayHidden:
+            break
         }
     }
 
@@ -785,9 +794,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             if fullScreen && container.frame != targetBounds {
                 container.frame = targetBounds
             }
-            webView.frame = container.bounds
+            webView?.frame = container.bounds
             container.needsLayout = true
-            webView.needsLayout = true
+            webView?.needsLayout = true
         }
         syncFullScreenStateToDOM(fullScreen)
     }
@@ -801,7 +810,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             if container.frame != targetBounds {
                 container.frame = targetBounds
             }
-            if webView.frame != container.bounds {
+            if let webView, webView.frame != container.bounds {
                 webView.frame = container.bounds
             }
         }
@@ -1297,7 +1306,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let pathLiteral = path.flatMap { jsonStringLiteral($0) } ?? "null"
         let js = "window.__hi0ResolvePickFolder && window.__hi0ResolvePickFolder(\(idLiteral), \(pathLiteral));"
         DispatchQueue.main.async { [weak self] in
-            self?.webView.evaluateJavaScript(js, completionHandler: nil)
+            self?.webView?.evaluateJavaScript(js, completionHandler: nil)
         }
     }
 
@@ -1888,47 +1897,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         reason: String?
     ) {
         guard !isTerminating, window != nil else { return }
-        ensureWebViewCreated()
-        guard webView != nil else { return }
         if let key = sessionKey, !key.isEmpty {
             lastWakeSessionKey = key
         }
-        if !force {
-            if window.isVisible && !window.isMiniaturized {
-                return
-            }
-            if userHidWindow,
-               let key = sessionKey,
-               !key.isEmpty,
-               dismissedWakeSessionKey == key {
-                return
-            }
-        }
-        logShell("shell wake window focus=\(focus) force=\(force) reason=\(reason ?? "unknown")")
-        if focus || force {
+        let action = ShellWakePolicy.evaluate(
+            focus: focus,
+            force: force,
+            isWindowVisible: window.isVisible,
+            isWindowMiniaturized: window.isMiniaturized,
+            userHidWindow: userHidWindow,
+            sessionKey: sessionKey,
+            dismissedWakeSessionKey: dismissedWakeSessionKey
+        )
+        switch action {
+        case .suppress:
+            return
+        case .showMainWindow(let requestAttention):
+            logShell("shell wake window focus=\(focus) force=\(force) reason=\(reason ?? "unknown")")
             dismissedWakeSessionKey = nil
             showMainWindow()
-            if focus {
+            if requestAttention {
                 NSApp.requestUserAttention(.informationalRequest)
             }
             return
+        case .passiveReveal:
+            logShell("shell wake window focus=\(focus) force=\(force) reason=\(reason ?? "unknown")")
+            ensureWebViewCreated()
+            guard webView != nil else { return }
+            // Passive wake for standalone-first clients: reveal Hi0 without stealing keyboard focus
+            cancelPendingHideUnload()
+            userHidWindow = false
+            if NSApp.activationPolicy() != .regular {
+                NSApp.setActivationPolicy(.regular)
+            }
+            loadHubIntoWindowIfNeeded()
+            if webView.isHidden {
+                armWebViewRevealFailsafeIfNeeded()
+            }
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
+            window.orderFrontRegardless()
+            refreshStatusMenuTitles()
+            syncPowerAssertion()
         }
-        // Passive wake for standalone-first clients: reveal Hi0 without stealing keyboard focus
-        cancelPendingHideUnload()
-        userHidWindow = false
-        if NSApp.activationPolicy() != .regular {
-            NSApp.setActivationPolicy(.regular)
-        }
-        loadHubIntoWindowIfNeeded()
-        if webView.isHidden {
-            armWebViewRevealFailsafeIfNeeded()
-        }
-        if window.isMiniaturized {
-            window.deminiaturize(nil)
-        }
-        window.orderFrontRegardless()
-        refreshStatusMenuTitles()
-        syncPowerAssertion()
     }
 
     private func cleanupHubStdoutBridge(expectedGeneration: UInt64? = nil) {
@@ -2195,14 +2207,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         cancelWebViewRevealFailsafe()
         window.orderOut(nil)
         // D13: Keep hidden WebView warm for a 60s grace window so quick menu-bar toggles never flash
-        // or drop UI state, then unload to about:blank to release idle RAM/GPU once hidden past 60s.
-        if webViewLoadedHub {
+        // or drop UI state, then deallocate any hidden WKWebView once hidden past 60s regardless of
+        // whether the Hub finished loading.
+        if HiddenWebViewTeardownPolicy.shouldScheduleTeardown(hasWebView: webView != nil) {
             let work = DispatchWorkItem { [weak self] in
                 guard let self,
-                      !self.isTerminating,
-                      self.userHidWindow,
-                      !self.window.isVisible,
-                      self.webViewLoadedHub else {
+                      HiddenWebViewTeardownPolicy.shouldTeardownHiddenWebView(
+                          isTerminating: self.isTerminating,
+                          userHidWindow: self.userHidWindow,
+                          isWindowVisible: self.window.isVisible,
+                          hasWebView: self.webView != nil
+                      ) else {
                     return
                 }
                 self.webViewLoadedHub = false
