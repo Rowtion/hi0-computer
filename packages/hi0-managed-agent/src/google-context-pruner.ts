@@ -13,6 +13,19 @@
  *   strictly intact so the wire schema never breaks.
  */
 
+import {
+  createGoogleContextPruningState,
+  fingerprintPruningItem,
+  MAX_INCREMENTAL_ITEMS,
+  resetGoogleContextPruningState,
+  resolveGoogleContextPruningPolicy,
+  savePrunedPrefixSnapshot,
+  validateIncrementalPruningState,
+  type GoogleContextPruningIncrementalState,
+} from './google-context-pruner-state.js';
+
+export { createGoogleContextPruningState, type GoogleContextPruningIncrementalState };
+
 export const HISTORICAL_IMAGE_OMITTED_PLACEHOLDER =
   '[Historical image omitted — already processed in an earlier turn]';
 
@@ -22,15 +35,8 @@ const FOLDED_RECENT_SCREENSHOT_PLACEHOLDER =
 export const HARD_CLEARED_TOOL_RESULT_PLACEHOLDER =
   '[Earlier tool result cleared — full history remains searchable via recall_history]';
 
-const DEFAULT_PRUNING_MODE = 'epoch' as const;
-const DEFAULT_KEEP_RECENT_TURNS = 3;
-const DEFAULT_MAX_RETAINED_SCREENSHOTS = 3;
-const DEFAULT_SOFT_TRIM_THRESHOLD_CHARS = 24_000;
-const DEFAULT_HARD_CLEAR_THRESHOLD_CHARS = 80_000;
-const DEFAULT_SOFT_TRIM_TOOL_RESULT_MAX_CHARS = 4_000;
 const DEFAULT_SOFT_TRIM_TOOL_RESULT_HEAD_CHARS = 1_200;
 const DEFAULT_SOFT_TRIM_TOOL_RESULT_TAIL_CHARS = 800;
-const DEFAULT_SOFT_TRIM_CALL_ARG_MAX_CHARS = 6_000;
 const DEFAULT_SOFT_TRIM_CALL_ARG_HEAD_CHARS = 1_000;
 const DEFAULT_SOFT_TRIM_CALL_ARG_TAIL_CHARS = 400;
 
@@ -387,8 +393,12 @@ function hardClearOlderFunctionResult(
 export function pruneGoogleInteractionsInput(
   rawItems: readonly unknown[],
   policy?: GoogleContextPruningPolicy,
+  incrementalState?: GoogleContextPruningIncrementalState,
 ): GoogleContextPruningResult {
   if (policy?.enabled === false || rawItems.length === 0) {
+    if (incrementalState && rawItems.length === 0) {
+      resetGoogleContextPruningState(incrementalState, '');
+    }
     return {
       items: rawItems as unknown[],
       modified: false,
@@ -404,44 +414,43 @@ export function pruneGoogleInteractionsInput(
     };
   }
 
-  const pruningMode: GoogleContextPruningMode =
-    policy?.pruningMode === 'sliding' ? 'sliding' : DEFAULT_PRUNING_MODE;
-  const keepRecentTurns =
-    typeof policy?.keepRecentTurns === 'number' && Number.isFinite(policy.keepRecentTurns)
-      ? Math.max(1, Math.floor(policy.keepRecentTurns))
-      : DEFAULT_KEEP_RECENT_TURNS;
-  const turnEpochSize =
-    typeof policy?.turnEpochSize === 'number' && Number.isFinite(policy.turnEpochSize)
-      ? Math.max(1, Math.floor(policy.turnEpochSize))
-      : keepRecentTurns;
-  const softTrimThresholdChars = Math.max(
-    1_000,
-    Math.floor(policy?.softTrimThresholdChars ?? DEFAULT_SOFT_TRIM_THRESHOLD_CHARS),
-  );
-  const hardClearThresholdChars = Math.max(
+  const {
+    pruningMode,
+    keepRecentTurns,
+    turnEpochSize,
     softTrimThresholdChars,
-    Math.floor(policy?.hardClearThresholdChars ?? DEFAULT_HARD_CLEAR_THRESHOLD_CHARS),
-  );
-  const softTrimToolResultMaxChars = Math.max(
-    256,
-    Math.floor(policy?.softTrimToolResultMaxChars ?? DEFAULT_SOFT_TRIM_TOOL_RESULT_MAX_CHARS),
-  );
-  const softTrimCallArgMaxChars = Math.max(
-    256,
-    Math.floor(policy?.softTrimCallArgMaxChars ?? DEFAULT_SOFT_TRIM_CALL_ARG_MAX_CHARS),
-  );
-  const maxRetainedScreenshots =
-    policy?.maxRetainedScreenshots !== undefined
-      ? Math.max(0, Math.floor(policy.maxRetainedScreenshots))
-      : DEFAULT_MAX_RETAINED_SCREENSHOTS;
+    hardClearThresholdChars,
+    softTrimToolResultMaxChars,
+    softTrimCallArgMaxChars,
+    maxRetainedScreenshots,
+    policyKey,
+  } = resolveGoogleContextPruningPolicy(policy);
 
-  // Single read-only scan: locate real user turn boundaries (excluding synthetic tool-image
-  // user_input wrappers) and, when screenshot folding is enabled, record candidate tool
-  // screenshot indices without allocating clones or running strip probes.
-  const turnStartIndices: number[] = [];
-  const toolScreenshotIndices: number[] = [];
-  for (let i = 0; i < rawItems.length; i += 1) {
+  const useState = Boolean(incrementalState && rawItems.length <= MAX_INCREMENTAL_ITEMS);
+  let matchedCount = 0;
+  let turnStartIndices: number[];
+  let toolScreenshotIndices: number[];
+
+  if (useState && incrementalState) {
+    matchedCount = validateIncrementalPruningState(incrementalState, rawItems, policyKey);
+    turnStartIndices = incrementalState.turnStartIndices;
+    toolScreenshotIndices = incrementalState.toolScreenshotIndices;
+  } else {
+    if (incrementalState) {
+      resetGoogleContextPruningState(incrementalState, '');
+      incrementalState.cacheMisses += 1;
+    }
+    turnStartIndices = [];
+    toolScreenshotIndices = [];
+  }
+
+  // Single read-only scan over unscanned tail items: locate real user turn boundaries
+  // (excluding synthetic tool-image user_input wrappers) and candidate tool screenshots.
+  for (let i = matchedCount; i < rawItems.length; i += 1) {
     const item = rawItems[i];
+    if (useState && incrementalState) {
+      incrementalState.itemFingerprints.push(fingerprintPruningItem(item));
+    }
     if (!item || typeof item !== 'object') continue;
     const itemType = (item as { type?: unknown }).type;
     if (itemType === 'user_input') {
@@ -457,6 +466,9 @@ export function pruneGoogleInteractionsInput(
         toolScreenshotIndices.push(i);
       }
     }
+  }
+  if (useState && incrementalState) {
+    incrementalState.itemCount = rawItems.length;
   }
 
   const totalTurns = turnStartIndices.length;
@@ -481,10 +493,26 @@ export function pruneGoogleInteractionsInput(
   let currentEstimatedChars = 0;
   const ensureEstimatedCharsBefore = (): number => {
     if (estimatedCharsBefore === null) {
-      estimatedCharsBefore = estimateValueChars(rawItems);
+      if (useState && incrementalState) {
+        for (let i = incrementalState.cachedItemCharsCount; i < rawItems.length; i += 1) {
+          const itemLen = estimateValueChars(rawItems[i], 1);
+          incrementalState.itemChars.push(itemLen);
+          incrementalState.cachedItemCharsSum += itemLen + 1;
+        }
+        incrementalState.cachedItemCharsCount = rawItems.length;
+        estimatedCharsBefore = 2 + incrementalState.cachedItemCharsSum;
+      } else {
+        estimatedCharsBefore = estimateValueChars(rawItems);
+      }
       currentEstimatedChars = estimatedCharsBefore;
     }
     return estimatedCharsBefore;
+  };
+  const getItemChars = (idx: number, item: unknown): number => {
+    if (useState && incrementalState && idx < incrementalState.cachedItemCharsCount) {
+      return incrementalState.itemChars[idx]!;
+    }
+    return estimateValueChars(item, 1);
   };
 
   let modified = false;
@@ -493,27 +521,55 @@ export function pruneGoogleInteractionsInput(
   let softTrimmedToolResults = 0;
   let softTrimmedCallArgs = 0;
   let hardClearedToolResults = 0;
+  let pass1CharsDelta = 0;
+  let pass1bCharsDelta = 0;
 
-  // Pass 1: Always strip raw historical images from turns outside the protected tail
-  // so old screenshots/uploads never accumulate indefinitely or inflate token cost.
-  for (let i = 0; i < protectedStartIndex; i += 1) {
-    const item = rawItems[i];
-    if (!itemHasImage(item)) continue;
-    const res = stripImagesFromOlderItem(item);
-    if (res.stripped > 0) {
-      ensureEstimatedCharsBefore();
-      const beforeLen = estimateValueChars(item, 1);
-      const afterLen = estimateValueChars(res.item, 1);
-      getWorking()[i] = res.item;
-      strippedImages += res.stripped;
-      modified = true;
-      currentEstimatedChars = Math.max(0, currentEstimatedChars + (afterLen - beforeLen));
+  const canReusePrefix = Boolean(
+    useState &&
+      incrementalState &&
+      matchedCount >= protectedStartIndex &&
+      protectedStartIndex > 0 &&
+      incrementalState.prefixEndIndex === protectedStartIndex &&
+      incrementalState.prefixItems !== null,
+  );
+
+  const runPass1 = (resetChars: boolean) => {
+    if (resetChars) {
+      strippedImages = 0;
+      pass1CharsDelta = 0;
+      currentEstimatedChars = Math.max(0, (estimatedCharsBefore ?? 0) + pass1bCharsDelta);
     }
+    for (let i = 0; i < protectedStartIndex; i += 1) {
+      const item = rawItems[i];
+      if (!itemHasImage(item)) continue;
+      const res = stripImagesFromOlderItem(item);
+      if (res.stripped > 0) {
+        ensureEstimatedCharsBefore();
+        const delta = estimateValueChars(res.item, 1) - getItemChars(i, item);
+        getWorking()[i] = res.item;
+        strippedImages += res.stripped;
+        pass1CharsDelta += delta;
+        modified = true;
+        currentEstimatedChars = Math.max(0, currentEstimatedChars + delta);
+      }
+    }
+  };
+
+  // Pass 1: Always strip raw historical images from turns outside the protected tail.
+  if (canReusePrefix && incrementalState) {
+    pass1CharsDelta = incrementalState.prefixPass1CharsDelta;
+    if (incrementalState.prefixStrippedImages > 0) {
+      ensureEstimatedCharsBefore();
+      strippedImages = incrementalState.prefixStrippedImages;
+      modified = true;
+      currentEstimatedChars = Math.max(0, currentEstimatedChars + pass1CharsDelta);
+    }
+  } else {
+    runPass1(false);
   }
 
-  // Pass 1b (Tier 3 Progressive Screenshot Folding): even inside recent turns, fold older
-  // tool-result screenshots beyond `maxRetainedScreenshots` (default 3) while NEVER touching
-  // direct user-uploaded images so Gemini prompt caching & user attachments stay intact.
+  // Pass 1b (Tier 3 Progressive Screenshot Folding): fold older tool-result screenshots
+  // beyond `maxRetainedScreenshots` while preserving direct user-uploaded images.
   if (maxRetainedScreenshots > 0 && toolScreenshotIndices.length > maxRetainedScreenshots) {
     let firstProtectedShot = 0;
     if (protectedStartIndex > 0) {
@@ -533,16 +589,36 @@ export function pruneGoogleInteractionsInput(
       const foldEnd = firstProtectedShot + foldedCount;
       for (let k = firstProtectedShot; k < foldEnd; k += 1) {
         const idx = toolScreenshotIndices[k]!;
+        const cachedFolded =
+          useState && incrementalState && idx < matchedCount
+            ? incrementalState.foldedByIndex.get(idx)
+            : undefined;
+        if (cachedFolded) {
+          ensureEstimatedCharsBefore();
+          getWorking()[idx] = cachedFolded.item;
+          foldedScreenshots += cachedFolded.stripped;
+          pass1bCharsDelta += cachedFolded.charsDelta;
+          modified = true;
+          currentEstimatedChars = Math.max(0, currentEstimatedChars + cachedFolded.charsDelta);
+          continue;
+        }
         const beforeItem = rawItems[idx];
         const res = stripImagesFromOlderItem(beforeItem, FOLDED_RECENT_SCREENSHOT_PLACEHOLDER);
         if (res.stripped > 0) {
           ensureEstimatedCharsBefore();
-          const beforeLen = estimateValueChars(beforeItem, 1);
-          const afterLen = estimateValueChars(res.item, 1);
+          const delta = estimateValueChars(res.item, 1) - getItemChars(idx, beforeItem);
           getWorking()[idx] = res.item;
           foldedScreenshots += res.stripped;
+          pass1bCharsDelta += delta;
           modified = true;
-          currentEstimatedChars = Math.max(0, currentEstimatedChars + (afterLen - beforeLen));
+          currentEstimatedChars = Math.max(0, currentEstimatedChars + delta);
+          if (useState && incrementalState) {
+            incrementalState.foldedByIndex.set(idx, {
+              item: res.item,
+              stripped: res.stripped,
+              charsDelta: delta,
+            });
+          }
         }
       }
     }
@@ -550,7 +626,6 @@ export function pruneGoogleInteractionsInput(
 
   if (prunedTurnCount === 0) {
     const beforeChars = estimatedCharsBefore ?? 0;
-    const estimatedCharsAfter = modified ? currentEstimatedChars : beforeChars;
     return {
       items: working ?? (rawItems as unknown[]),
       modified,
@@ -562,16 +637,70 @@ export function pruneGoogleInteractionsInput(
       softTrimmedCallArgs: 0,
       hardClearedToolResults: 0,
       estimatedCharsBefore: beforeChars,
-      estimatedCharsAfter,
+      estimatedCharsAfter: modified ? currentEstimatedChars : beforeChars,
     };
   }
 
   // Pass 2 & Pass 3 can run now; ensure we have the baseline char estimate once.
   const beforeChars = ensureEstimatedCharsBefore();
+  const willRunPass2 = currentEstimatedChars > softTrimThresholdChars;
+  const estAfterCachedPass2 =
+    canReusePrefix && incrementalState && willRunPass2
+      ? Math.max(0, currentEstimatedChars - incrementalState.prefixPass2SavedChars)
+      : currentEstimatedChars;
+  const willRunPass3IfReused = estAfterCachedPass2 > hardClearThresholdChars;
+
+  if (
+    canReusePrefix &&
+    incrementalState &&
+    incrementalState.prefixItems &&
+    willRunPass2 === incrementalState.prefixPass2Ran &&
+    willRunPass3IfReused === incrementalState.prefixPass3Ran &&
+    (pruningMode === 'epoch' || !willRunPass3IfReused)
+  ) {
+    softTrimmedToolResults = incrementalState.prefixSoftTrimmedToolResults;
+    softTrimmedCallArgs = incrementalState.prefixSoftTrimmedCallArgs;
+    hardClearedToolResults = incrementalState.prefixHardClearedToolResults;
+    if (
+      strippedImages > 0 ||
+      softTrimmedToolResults > 0 ||
+      softTrimmedCallArgs > 0 ||
+      hardClearedToolResults > 0
+    ) {
+      const out = getWorking();
+      for (let i = 0; i < protectedStartIndex; i += 1) {
+        out[i] = incrementalState.prefixItems[i];
+      }
+      modified = true;
+    }
+    currentEstimatedChars = Math.max(
+      0,
+      estAfterCachedPass2 - (willRunPass3IfReused ? incrementalState.prefixPass3SavedChars : 0),
+    );
+    return {
+      items: working ?? (rawItems as unknown[]),
+      modified,
+      totalTurns,
+      protectedTurnCount,
+      strippedImages,
+      foldedScreenshots,
+      softTrimmedToolResults,
+      softTrimmedCallArgs,
+      hardClearedToolResults,
+      estimatedCharsBefore: beforeChars,
+      estimatedCharsAfter: modified ? currentEstimatedChars : beforeChars,
+    };
+  }
+
+  if (canReusePrefix) {
+    runPass1(true);
+  }
 
   // Pass 2: Soft-trim oversized tool outputs and giant inline function_call payloads
   // (e.g. multi-KB HTML writes or browser DOM dumps) in older turns.
-  if (currentEstimatedChars > softTrimThresholdChars) {
+  const pass2Ran = currentEstimatedChars > softTrimThresholdChars;
+  let pass2SavedChars = 0;
+  if (pass2Ran) {
     for (let i = 0; i < protectedStartIndex; i += 1) {
       const item = (working ?? rawItems)[i];
       const toolRes = softTrimOlderFunctionResult(
@@ -583,6 +712,7 @@ export function pruneGoogleInteractionsInput(
       if (toolRes.trimmed) {
         getWorking()[i] = toolRes.item;
         softTrimmedToolResults += 1;
+        pass2SavedChars += toolRes.savedChars;
         modified = true;
         currentEstimatedChars = Math.max(0, currentEstimatedChars - toolRes.savedChars);
         continue;
@@ -597,6 +727,7 @@ export function pruneGoogleInteractionsInput(
       if (callRes.trimmedCount > 0) {
         getWorking()[i] = callRes.item;
         softTrimmedCallArgs += callRes.trimmedCount;
+        pass2SavedChars += callRes.savedChars;
         modified = true;
         currentEstimatedChars = Math.max(0, currentEstimatedChars - callRes.savedChars);
       }
@@ -606,7 +737,9 @@ export function pruneGoogleInteractionsInput(
   // Pass 3: Hard-clear oldest non-protected tool results if payload still exceeds hard threshold.
   // In `'epoch'` mode, clear all eligible `function_result` items in `0..protectedStartIndex-1`
   // in a single batch so subsequent tool steps in the active epoch do not mutate the prefix.
-  if (currentEstimatedChars > hardClearThresholdChars) {
+  const pass3Ran = currentEstimatedChars > hardClearThresholdChars;
+  let pass3SavedChars = 0;
+  if (pass3Ran) {
     for (let i = 0; i < protectedStartIndex; i += 1) {
       if (pruningMode === 'sliding' && currentEstimatedChars <= hardClearThresholdChars) break;
       const item = (working ?? rawItems)[i];
@@ -614,10 +747,25 @@ export function pruneGoogleInteractionsInput(
       if (cleared.cleared) {
         getWorking()[i] = cleared.item;
         hardClearedToolResults += 1;
+        pass3SavedChars += cleared.savedChars;
         modified = true;
         currentEstimatedChars = Math.max(0, currentEstimatedChars - cleared.savedChars);
       }
     }
+  }
+
+  if (useState && incrementalState && protectedStartIndex > 0) {
+    savePrunedPrefixSnapshot(incrementalState, protectedStartIndex, working ?? rawItems, {
+      pass2Ran,
+      pass3Ran,
+      strippedImages,
+      pass1CharsDelta,
+      softTrimmedToolResults,
+      softTrimmedCallArgs,
+      pass2SavedChars,
+      hardClearedToolResults,
+      pass3SavedChars,
+    });
   }
 
   const estimatedCharsAfter = modified ? currentEstimatedChars : beforeChars;

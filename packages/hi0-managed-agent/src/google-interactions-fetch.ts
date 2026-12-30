@@ -1,8 +1,18 @@
 import type { FxFetch, FxToolImage } from 'libfx';
 import {
+  createGoogleContextPruningState,
   pruneGoogleInteractionsInput,
   type GoogleContextPruningPolicy,
 } from './google-context-pruner.js';
+import {
+  canContextPruningTrigger,
+  captureRawInputSnapshot,
+  serializePatchedBodyIncremental,
+  spliceTopLevelModelField,
+  tryParseIncrementalBody,
+  type RawInputPrefixSnapshot,
+  type SerializedOutputPrefixCache,
+} from './google-interactions-fast-path.js';
 import {
   ensureResilientFetch,
   type ResilientFetchOptions,
@@ -230,6 +240,18 @@ function getRequestBodyByteLength(body: RequestInit['body']): number | null {
   return null;
 }
 
+function readRequestBodyRaw(body: RequestInit['body']): Buffer | string | null {
+  if (typeof body === 'string') return body;
+  if (!body) return null;
+  if (body instanceof Uint8Array || ArrayBuffer.isView(body)) {
+    return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  }
+  if (body instanceof ArrayBuffer) {
+    return Buffer.from(body);
+  }
+  return null;
+}
+
 function readRequestBodyText(body: RequestInit['body']): string | null {
   if (typeof body === 'string') return body;
   if (!body) return null;
@@ -314,6 +336,19 @@ export interface GoogleInteractionsFetchOptions {
  * as multimodal `user_input` blocks when omitted by `libfx@0.0.21` (whose WASM runtime
  * supplies `init.body` as a `Uint8Array`).
  */
+interface CachedFunctionResultEntry {
+  index: number;
+  callId: string;
+  hasOwnImage: boolean;
+}
+
+interface CachedInjectedBlock {
+  imgsRef: readonly StoredGoogleToolImage[];
+  block: Record<string, unknown>;
+}
+
+const MAX_INJECTED_BLOCK_CACHE = 64;
+
 export function createGoogleInteractionsFetch(options: GoogleInteractionsFetchOptions): FxFetch {
   const upstream: FxFetch = ensureResilientFetch(
     options.upstreamFetch,
@@ -326,6 +361,69 @@ export function createGoogleInteractionsFetch(options: GoogleInteractionsFetchOp
       options.screenshotRetention?.maxInlineToolScreenshotBase64Bytes,
     retentionMode: options.screenshotRetention?.retentionMode,
   });
+  const pruningEnabled = options.contextPruning?.enabled !== false;
+  const effectiveContextPruning: GoogleContextPruningPolicy =
+    options.contextPruning?.maxRetainedScreenshots !== undefined &&
+    options.contextPruning?.pruningMode !== undefined
+      ? options.contextPruning
+      : {
+          ...options.contextPruning,
+          // Align context pruning mode and Pass 1b's recent-turn screenshot cap with
+          // the configured screenshotRetention policy (default `'epoch'`, 5 screenshots)
+          // unless explicitly overridden, so Pass 1b and turn boundaries never prematurely
+          // mutate prefixes inside an active epoch and break Gemini implicit caching.
+          pruningMode: options.contextPruning?.pruningMode ?? retentionPolicy.retentionMode,
+          maxRetainedScreenshots:
+            options.contextPruning?.maxRetainedScreenshots ??
+            retentionPolicy.maxInlineToolScreenshots,
+        };
+
+  // Bounded per-wrapper incremental cache (one wrapper per native Gemini session).
+  const pruningState = createGoogleContextPruningState();
+  let rawInputSnapshot: RawInputPrefixSnapshot | null = null;
+  let functionResultEntries: CachedFunctionResultEntry[] = [];
+  let serializedOutputCache: SerializedOutputPrefixCache | null = null;
+  const injectedBlockCache = new Map<string, CachedInjectedBlock>();
+
+  const clearIncrementalBodyCache = () => {
+    rawInputSnapshot = null;
+    functionResultEntries = [];
+    serializedOutputCache = null;
+  };
+
+  const getOrCreateInjectedBlock = (
+    callId: string,
+    toolName: string,
+    imgs: readonly StoredGoogleToolImage[],
+  ): Record<string, unknown> => {
+    const key = `${callId}\0${toolName}`;
+    const existing = injectedBlockCache.get(key);
+    if (existing && existing.imgsRef === imgs) {
+      return existing.block;
+    }
+    const block: Record<string, unknown> = {
+      type: 'user_input',
+      content: [
+        {
+          type: 'text',
+          text: `[Attached image(s) from ${toolName} (${callId}) — inspect these actual pixels directly; never assume or extrapolate unseen UI state.]`,
+        },
+        ...imgs.map((im) => ({
+          type: 'image',
+          mime_type: im.mimeType,
+          data: im.data,
+        })),
+      ],
+    };
+    injectedBlockCache.delete(key);
+    injectedBlockCache.set(key, { imgsRef: imgs, block });
+    while (injectedBlockCache.size > MAX_INJECTED_BLOCK_CACHE) {
+      const oldest = injectedBlockCache.keys().next().value;
+      if (oldest === undefined) break;
+      injectedBlockCache.delete(oldest);
+    }
+    return block;
+  };
 
   return async (input: string, init: RequestInit): Promise<Response> => {
     if (init?.method && init.method.toUpperCase() !== 'POST') {
@@ -340,23 +438,72 @@ export function createGoogleInteractionsFetch(options: GoogleInteractionsFetchOp
     const mayRewriteModel = Boolean(
       requestedModel && requestedModel !== LIBFX_GOOGLE_VISION_PROXY_MODEL,
     );
-    const pruningEnabled = options.contextPruning?.enabled !== false;
     const bodyByteLen = getRequestBodyByteLength(init?.body);
-    const needsBodyInspection =
+    const rawBody =
       options.registry.size > 0 ||
       mayRewriteModel ||
-      (pruningEnabled && (bodyByteLen === null || bodyByteLen >= 512));
+      (pruningEnabled && (bodyByteLen === null || bodyByteLen >= 512))
+        ? readRequestBodyRaw(init?.body)
+        : null;
+
+    const pruningMayTrigger =
+      pruningEnabled &&
+      (bodyByteLen === null || bodyByteLen >= 512) &&
+      (rawBody === null || canContextPruningTrigger(rawBody, effectiveContextPruning));
 
     let effectiveInit: RequestInit = init;
     let wireModel: string | undefined = requestedModel || undefined;
+    let handledOnFastPath = false;
 
-    const bodyText = needsBodyInspection ? readRequestBodyText(init?.body) : null;
-    if (bodyText !== null) {
+    // Fast-path gate: when no tool images are registered and context pruning cannot trigger,
+    // skip full-body JSON.parse / JSON.stringify completely.
+    if (options.registry.size === 0 && !pruningMayTrigger) {
+      if (!mayRewriteModel) {
+        handledOnFastPath = true;
+      } else if (rawBody !== null && requestedModel) {
+        const splice = spliceTopLevelModelField(
+          rawBody,
+          LIBFX_GOOGLE_VISION_PROXY_MODEL,
+          requestedModel,
+        );
+        if (splice.status === 'spliced') {
+          wireModel = splice.model;
+          effectiveInit = {
+            ...init,
+            headers: stripContentLengthHeader(init?.headers),
+            body: splice.body,
+          };
+          clearIncrementalBodyCache();
+          handledOnFastPath = true;
+        } else if (splice.status === 'unchanged') {
+          if (splice.model) {
+            wireModel = splice.model;
+          }
+          handledOnFastPath = true;
+        }
+      }
+    }
+
+    if (!handledOnFastPath && rawBody !== null) {
       let parsed: Record<string, unknown> | null = null;
-      try {
-        parsed = JSON.parse(bodyText) as Record<string, unknown>;
-      } catch {
-        parsed = null;
+      let matchedRawPrefixCount = 0;
+
+      const incremental = tryParseIncrementalBody(rawBody, rawInputSnapshot);
+      if (incremental) {
+        parsed = incremental.parsed;
+        matchedRawPrefixCount = incremental.matchedPrefixCount;
+        rawInputSnapshot = incremental.nextSnapshot;
+      } else {
+        clearIncrementalBodyCache();
+        const bodyText = typeof rawBody === 'string' ? rawBody : rawBody.toString('utf8');
+        try {
+          parsed = JSON.parse(bodyText) as Record<string, unknown>;
+        } catch {
+          parsed = null;
+        }
+        if (parsed && typeof parsed === 'object' && Array.isArray(parsed.input)) {
+          rawInputSnapshot = captureRawInputSnapshot(rawBody, parsed.input);
+        }
       }
 
       if (parsed && typeof parsed === 'object') {
@@ -371,22 +518,37 @@ export function createGoogleInteractionsFetch(options: GoogleInteractionsFetchOp
 
         const rawItems = parsed.input;
         const eligibleGroups: ToolScreenshotGroup[] = [];
-        if (Array.isArray(rawItems) && options.registry.size > 0) {
-          for (let i = 0; i < rawItems.length; i += 1) {
+        if (Array.isArray(rawItems)) {
+          const scanStart = matchedRawPrefixCount > 0 ? matchedRawPrefixCount : 0;
+          if (scanStart === 0) {
+            functionResultEntries = [];
+          }
+          for (let i = scanStart; i < rawItems.length; i += 1) {
             const item = rawItems[i];
             if (!item || typeof item !== 'object') continue;
             const rec = item as Record<string, unknown>;
             if (rec.type !== 'function_result' || typeof rec.call_id !== 'string') continue;
-            const imgs = options.registry.get(rec.call_id);
-            if (!imgs || imgs.length === 0) continue;
-            if (itemAlreadyCarriesImage(item) || itemAlreadyCarriesImage(rawItems[i + 1])) {
-              continue;
+            functionResultEntries.push({
+              index: i,
+              callId: rec.call_id,
+              hasOwnImage: itemAlreadyCarriesImage(item),
+            });
+          }
+
+          if (options.registry.size > 0) {
+            for (let k = 0; k < functionResultEntries.length; k += 1) {
+              const entry = functionResultEntries[k]!;
+              const imgs = options.registry.get(entry.callId);
+              if (!imgs || imgs.length === 0) continue;
+              if (entry.hasOwnImage || itemAlreadyCarriesImage(rawItems[entry.index + 1])) {
+                continue;
+              }
+              let base64Bytes = 0;
+              for (const im of imgs) {
+                base64Bytes += im.data.length;
+              }
+              eligibleGroups.push({ id: entry.index, base64Bytes });
             }
-            let base64Bytes = 0;
-            for (const im of imgs) {
-              base64Bytes += im.data.length;
-            }
-            eligibleGroups.push({ id: i, base64Bytes });
           }
         }
 
@@ -410,42 +572,18 @@ export function createGoogleInteractionsFetch(options: GoogleInteractionsFetchOp
             const imgs = options.registry.get(callId);
             if (!imgs || imgs.length === 0) continue;
 
-            builtInput.push({
-              type: 'user_input',
-              content: [
-                {
-                  type: 'text',
-                  text: `[Attached image(s) from ${toolName} (${callId}) — inspect these actual pixels directly; never assume or extrapolate unseen UI state.]`,
-                },
-                ...imgs.map((im) => ({
-                  type: 'image',
-                  mime_type: im.mimeType,
-                  data: im.data,
-                })),
-              ],
-            });
+            builtInput.push(getOrCreateInjectedBlock(callId, toolName, imgs));
           }
           nextInput = builtInput;
           inputModified = true;
         }
 
         if (pruningEnabled && Array.isArray(nextInput)) {
-          const effectiveContextPruning: GoogleContextPruningPolicy =
-            options.contextPruning?.maxRetainedScreenshots !== undefined &&
-            options.contextPruning?.pruningMode !== undefined
-              ? options.contextPruning
-              : {
-                  ...options.contextPruning,
-                  // Align context pruning mode and Pass 1b's recent-turn screenshot cap with
-                  // the configured screenshotRetention policy (default `'epoch'`, 5 screenshots)
-                  // unless explicitly overridden, so Pass 1b and turn boundaries never prematurely
-                  // mutate prefixes inside an active epoch and break Gemini implicit caching.
-                  pruningMode: options.contextPruning?.pruningMode ?? retentionPolicy.retentionMode,
-                  maxRetainedScreenshots:
-                    options.contextPruning?.maxRetainedScreenshots ??
-                    retentionPolicy.maxInlineToolScreenshots,
-                };
-          const pruned = pruneGoogleInteractionsInput(nextInput, effectiveContextPruning);
+          const pruned = pruneGoogleInteractionsInput(
+            nextInput,
+            effectiveContextPruning,
+            pruningState,
+          );
           if (pruned.modified) {
             nextInput = pruned.items;
             inputModified = true;
@@ -453,16 +591,21 @@ export function createGoogleInteractionsFetch(options: GoogleInteractionsFetchOp
         }
 
         if (shouldRewriteModel || inputModified) {
-          const patchedBody = JSON.stringify({
-            ...parsed,
-            ...(shouldRewriteModel ? { model: requestedModel } : {}),
-            ...(Array.isArray(nextInput) ? { input: nextInput } : {}),
-          });
+          const serialized = serializePatchedBodyIncremental(
+            parsed,
+            shouldRewriteModel,
+            requestedModel,
+            nextInput,
+            serializedOutputCache,
+          );
+          serializedOutputCache = serialized.nextCache;
           effectiveInit = {
             ...init,
             headers: stripContentLengthHeader(init?.headers),
-            body: patchedBody,
+            body: serialized.body,
           };
+        } else {
+          serializedOutputCache = null;
         }
       }
     }

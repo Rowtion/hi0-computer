@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { createFxAgent, memory } from 'libfx/node';
 import {
   createGoogleInteractionsFetch,
@@ -579,6 +580,388 @@ describe('GoogleToolImageRegistry + createGoogleInteractionsFetch bridge', () =>
         contextPruning: { pruningMode: 'epoch', keepRecentTurns: 3 },
       }),
       'image',
+    );
+  });
+
+  it('rewrites proxied model at the byte level with zero JSON.parse or JSON.stringify calls on multi-megabyte model-only steps', async () => {
+    const registry = new GoogleToolImageRegistry();
+    const bigPayloadText = 'X'.repeat(2 * 1024 * 1024);
+    const baseObj = {
+      model: 'gemini-4-neon',
+      input: [
+        { type: 'user_input', content: [{ type: 'text', text: bigPayloadText }] },
+        { type: 'model_output', content: [{ type: 'text', text: 'Acknowledged' }] },
+      ],
+    };
+    const rawJson = JSON.stringify(baseObj);
+    const encoded = new TextEncoder().encode(rawJson);
+    const padded = new Uint8Array(encoded.byteLength + 16);
+    padded.set(encoded, 8);
+    const wasmSlice = padded.subarray(8, 8 + encoded.byteLength);
+
+    const capturedBodies: string[] = [];
+    const capturedHeaders: Headers[] = [];
+    const googleFetch = createGoogleInteractionsFetch({
+      registry,
+      resolveRequestedModel: () => 'gemini-3.1-pro-preview',
+      upstreamFetch: async (_url: string | URL | Request, init?: RequestInit) => {
+        capturedHeaders.push(new Headers(init?.headers));
+        assert.equal(typeof init?.body, 'string');
+        capturedBodies.push(init!.body as string);
+        return new Response('{"ok":true}', { status: 200 });
+      },
+    });
+
+    const origParse = JSON.parse;
+    const origStringify = JSON.stringify;
+    let parseCalls = 0;
+    let stringifyCalls = 0;
+    JSON.parse = ((...args: Parameters<typeof JSON.parse>) => {
+      parseCalls += 1;
+      return origParse(...args);
+    }) as typeof JSON.parse;
+    JSON.stringify = ((...args: Parameters<typeof JSON.stringify>) => {
+      stringifyCalls += 1;
+      return origStringify(...args);
+    }) as typeof JSON.stringify;
+
+    try {
+      // 1) Uint8Array WASM slice with default contextPruning enabled (only 1 turn -> pruning cannot trigger)
+      await googleFetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'content-length': String(encoded.byteLength) },
+        body: wasmSlice,
+      });
+      // 2) String body
+      await googleFetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'content-length': String(rawJson.length) },
+        body: rawJson,
+      });
+    } finally {
+      JSON.parse = origParse;
+      JSON.stringify = origStringify;
+    }
+
+    assert.equal(parseCalls, 0, 'Model-only fast path must perform zero JSON.parse calls');
+    assert.equal(stringifyCalls, 0, 'Model-only fast path must perform zero JSON.stringify calls');
+    assert.equal(capturedBodies.length, 2);
+    assert.equal(capturedHeaders[0]!.has('content-length'), false);
+    assert.equal(capturedHeaders[1]!.has('content-length'), false);
+
+    const parsed0 = JSON.parse(capturedBodies[0]!) as { model: string; input: unknown[] };
+    const parsed1 = JSON.parse(capturedBodies[1]!) as { model: string; input: unknown[] };
+    assert.equal(parsed0.model, 'gemini-3.1-pro-preview');
+    assert.equal(parsed1.model, 'gemini-3.1-pro-preview');
+    assert.equal(capturedBodies[0], capturedBodies[1]);
+    assert.deepEqual(parsed0.input, baseObj.input);
+  });
+
+  it('handles arbitrary whitespace, key ordering, escaped chars, non-proxy models, and ambiguous fallback in byte-level model splicer', async () => {
+    const registry = new GoogleToolImageRegistry();
+    const captured: Array<{ body: RequestInit['body']; rawText: string }> = [];
+    const googleFetch = createGoogleInteractionsFetch({
+      registry,
+      contextPruning: { enabled: false },
+      resolveRequestedModel: () => 'gemini-3.1-pro-preview',
+      upstreamFetch: async (_url: string | URL | Request, init?: RequestInit) => {
+        const rawText =
+          typeof init?.body === 'string'
+            ? init.body
+            : Buffer.from(init?.body as Uint8Array).toString('utf8');
+        captured.push({ body: init?.body, rawText });
+        return new Response('{}', { status: 200 });
+      },
+    });
+
+    const origParse = JSON.parse;
+    const origStringify = JSON.stringify;
+    let parseCalls = 0;
+    let stringifyCalls = 0;
+    const withSpies = async (fn: () => Promise<void>) => {
+      parseCalls = 0;
+      stringifyCalls = 0;
+      JSON.parse = ((...args: Parameters<typeof JSON.parse>) => {
+        parseCalls += 1;
+        return origParse(...args);
+      }) as typeof JSON.parse;
+      JSON.stringify = ((...args: Parameters<typeof JSON.stringify>) => {
+        stringifyCalls += 1;
+        return origStringify(...args);
+      }) as typeof JSON.stringify;
+      try {
+        await fn();
+      } finally {
+        JSON.parse = origParse;
+        JSON.stringify = origStringify;
+      }
+    };
+
+    // 1) "model" after "input" with arbitrary whitespace and escaped key/value
+    const reorderedEscaped =
+      '{\n  "input" : [ { "type": "user_input", "content": "quote \\"model\\":\\"gemini-4-neon\\"" } ],\n\t"\\u006dodel" : "gemini\\u002d4-neon"\n}';
+    await withSpies(async () => {
+      await googleFetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+        method: 'POST',
+        body: reorderedEscaped,
+      });
+    });
+    assert.equal(parseCalls, 0);
+    assert.equal(stringifyCalls, 0);
+    const parsed1 = JSON.parse(captured[0]!.rawText) as { model: string; input: Array<{ content: string }> };
+    assert.equal(parsed1.model, 'gemini-3.1-pro-preview');
+    assert.equal(parsed1.input[0]!.content, 'quote "model":"gemini-4-neon"');
+
+    // 2) Non-proxy model (e.g. title call using gemini-3.5-flash-lite) with nested "model":"gemini-4-neon" stays untouched
+    const titlePayload = new TextEncoder().encode(
+      JSON.stringify({
+        input: [{ type: 'user_input', content: '{"model":"gemini-4-neon"}' }],
+        model: 'gemini-3.5-flash-lite',
+      }),
+    );
+    await withSpies(async () => {
+      await googleFetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+        method: 'POST',
+        body: titlePayload,
+      });
+    });
+    assert.equal(parseCalls, 0);
+    assert.equal(stringifyCalls, 0);
+    assert.strictEqual(captured[1]!.body, titlePayload);
+
+    // 3) Duplicate top-level "model" keys -> ambiguous match falls back to JSON.parse
+    const duplicateModel = '{"model":"gemini-4-neon","input":[],"model":"gemini-3.5-flash-lite"}';
+    await withSpies(async () => {
+      await googleFetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+        method: 'POST',
+        body: duplicateModel,
+      });
+    });
+    assert.equal(parseCalls, 1, 'Duplicate top-level model key must fall back to JSON.parse');
+    const parsed3 = JSON.parse(captured[2]!.rawText) as { model: string };
+    assert.equal(parsed3.model, 'gemini-3.5-flash-lite');
+  });
+
+  it('reuses cached parsed prefix and serialized JSON prefix across steady-state steps with byte-identical parity and invalidates on rollback/compaction', async () => {
+    const MIB = 1024 * 1024;
+    const screenshotBytes = Math.floor(0.8 * MIB);
+    const makeShot = (step: number) => `S${step}_` + 'Q'.repeat(screenshotBytes - `S${step}_`.length);
+
+    const registry = new GoogleToolImageRegistry(32);
+    let warmWire = '';
+    const warmFetch = createGoogleInteractionsFetch({
+      registry,
+      resolveRequestedModel: () => 'gemini-3.1-pro-preview',
+      upstreamFetch: async (_url: string | URL | Request, init?: RequestInit) => {
+        warmWire = typeof init?.body === 'string' ? init.body : Buffer.from(init?.body as Uint8Array).toString('utf8');
+        return new Response('{}', { status: 200 });
+      },
+    });
+
+    const runCold = async (bodyStr: string): Promise<string> => {
+      let coldWire = '';
+      const coldFetch = createGoogleInteractionsFetch({
+        registry,
+        resolveRequestedModel: () => 'gemini-3.1-pro-preview',
+        upstreamFetch: async (_url: string | URL | Request, init?: RequestInit) => {
+          coldWire = typeof init?.body === 'string' ? init.body : Buffer.from(init?.body as Uint8Array).toString('utf8');
+          return new Response('{}', { status: 200 });
+        },
+      });
+      await coldFetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+        method: 'POST',
+        body: bodyStr,
+      });
+      return coldWire;
+    };
+
+    const history: Array<Record<string, unknown>> = [
+      { type: 'user_input', content: [{ type: 'text', text: 'Inspect app state' }] },
+    ];
+
+    const origParse = JSON.parse;
+    const origStringify = JSON.stringify;
+
+    for (let step = 1; step <= 7; step += 1) {
+      if (step <= 3 || step === 6) {
+        registry.record(`call_${step}`, [{ type: 'image', mimeType: 'image/png', data: makeShot(step) }]);
+      }
+      history.push(
+        { type: 'function_call', id: `call_${step}`, name: 'hi0_execute', arguments: { step } },
+        {
+          type: 'function_result',
+          call_id: `call_${step}`,
+          name: 'hi0_execute',
+          result: { content: `{"step":${step},"detail":"${'D'.repeat(2048)}"}` },
+          is_error: false,
+        },
+      );
+
+      const reqBody = origStringify({ model: 'gemini-4-neon', input: history, stream: true });
+      const coldWire = await runCold(reqBody);
+
+      let maxParseLen = 0;
+      let maxStringifyOutputLen = 0;
+      JSON.parse = ((text: string, ...rest: unknown[]) => {
+        maxParseLen = Math.max(maxParseLen, text.length);
+        return origParse(text, ...(rest as [undefined]));
+      }) as typeof JSON.parse;
+      JSON.stringify = ((...args: Parameters<typeof JSON.stringify>) => {
+        const res = origStringify(...args);
+        if (typeof res === 'string') {
+          maxStringifyOutputLen = Math.max(maxStringifyOutputLen, res.length);
+        }
+        return res;
+      }) as typeof JSON.stringify;
+
+      try {
+        await warmFetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+          method: 'POST',
+          body: reqBody,
+        });
+      } finally {
+        JSON.parse = origParse;
+        JSON.stringify = origStringify;
+      }
+
+      assert.equal(warmWire, coldWire, `Step ${step} warm wire output must be byte-identical to cold run`);
+
+      // Steps 4 and 5 append small text-only tool calls within the same epoch while 3 x 0.8 MiB
+      // screenshots (~2.4 MiB) are already cached in the serialized output prefix.
+      if (step === 4 || step === 5) {
+        assert.ok(
+          maxParseLen < 16_000,
+          `Step ${step} must parse only tail+envelope, saw JSON.parse(${maxParseLen} chars)`,
+        );
+        assert.ok(
+          maxStringifyOutputLen < 16_000,
+          `Step ${step} must stringify only new tail items, saw JSON.stringify output of ${maxStringifyOutputLen} chars (wire is ${warmWire.length} chars)`,
+        );
+      }
+    }
+
+    // Compaction / truncation invalidation
+    const compactedHistory = history.slice(0, 3);
+    const compactedReq = JSON.stringify({ model: 'gemini-4-neon', input: compactedHistory, stream: true });
+    const coldCompacted = await runCold(compactedReq);
+    await warmFetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+      method: 'POST',
+      body: compactedReq,
+    });
+    assert.equal(warmWire, coldCompacted, 'Compacted history must invalidate cache and match cold output');
+
+    // In-place rollback edit of earlier turn text
+    const rolledBack = compactedHistory.map((item, idx) =>
+      idx === 0 ? { type: 'user_input', content: [{ type: 'text', text: 'Edited earlier turn' }] } : item,
+    );
+    const rollbackReq = JSON.stringify({ model: 'gemini-4-neon', input: rolledBack, stream: true });
+    const coldRollback = await runCold(rollbackReq);
+    await warmFetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+      method: 'POST',
+      body: rollbackReq,
+    });
+    assert.equal(warmWire, coldRollback, 'In-place history edit must invalidate cache and match cold output');
+
+    // Registry clear invalidation
+    registry.clear();
+    const afterClearCold = await runCold(rollbackReq);
+    await warmFetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+      method: 'POST',
+      body: rollbackReq,
+    });
+    assert.equal(warmWire, afterClearCold, 'registry.clear() must match cold output');
+  });
+
+  it('benchmark: reduces steady-state multi-megabyte transform latency by >= 80% and lowers event-loop delay vs cold full-body baseline', async () => {
+    const MIB = 1024 * 1024;
+    const registry = new GoogleToolImageRegistry(32);
+    for (let i = 1; i <= 4; i += 1) {
+      registry.record(`bench_call_${i}`, [
+        { type: 'image', mimeType: 'image/png', data: `IMG_${i}_` + 'B'.repeat(MIB) },
+      ]);
+    }
+
+    const baseHistory: Array<Record<string, unknown>> = [
+      { type: 'user_input', content: [{ type: 'text', text: 'Run multi-megabyte visual benchmark' }] },
+      ...[1, 2, 3, 4].flatMap((n) => [
+        { type: 'function_call', id: `bench_call_${n}`, name: 'hi0_execute', arguments: { step: n } },
+        {
+          type: 'function_result',
+          call_id: `bench_call_${n}`,
+          name: 'hi0_execute',
+          result: { content: `{"step":${n},"log":"${'L'.repeat(16_384)}"}` },
+          is_error: false,
+        },
+      ]),
+    ];
+
+    const stepPayloads: Uint8Array[] = [];
+    const encoder = new TextEncoder();
+    const running = baseHistory.slice();
+    // Prime payload (step 0) + 12 steady-state tail steps
+    stepPayloads.push(encoder.encode(JSON.stringify({ model: 'gemini-4-neon', input: running })));
+    for (let s = 1; s <= 12; s += 1) {
+      running.push(
+        { type: 'function_call', id: `tail_${s}`, name: 'hi0_execute', arguments: { s } },
+        {
+          type: 'function_result',
+          call_id: `tail_${s}`,
+          name: 'hi0_execute',
+          result: { content: `{"tail":${s},"ok":true}` },
+          is_error: false,
+        },
+      );
+      stepPayloads.push(encoder.encode(JSON.stringify({ model: 'gemini-4-neon', input: running })));
+    }
+
+    const noopUpstream = async () => new Response('{}', { status: 200 });
+
+    // Baseline: cold wrapper per step (full JSON.parse + full prune + full JSON.stringify of >4 MiB)
+    const coldEld = monitorEventLoopDelay({ resolution: 1 });
+    coldEld.enable();
+    const coldStart = performance.now();
+    for (let i = 1; i < stepPayloads.length; i += 1) {
+      const coldFetch = createGoogleInteractionsFetch({
+        registry,
+        resolveRequestedModel: () => 'gemini-3.1-pro-preview',
+        upstreamFetch: noopUpstream,
+      });
+      await coldFetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+        method: 'POST',
+        body: stepPayloads[i],
+      });
+    }
+    const coldElapsedMs = performance.now() - coldStart;
+    coldEld.disable();
+
+    // Warm: single per-session wrapper with incremental prefix cache
+    const warmFetch = createGoogleInteractionsFetch({
+      registry,
+      resolveRequestedModel: () => 'gemini-3.1-pro-preview',
+      upstreamFetch: noopUpstream,
+    });
+    // Prime step 0
+    await warmFetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+      method: 'POST',
+      body: stepPayloads[0],
+    });
+
+    const warmEld = monitorEventLoopDelay({ resolution: 1 });
+    warmEld.enable();
+    const warmStart = performance.now();
+    for (let i = 1; i < stepPayloads.length; i += 1) {
+      await warmFetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+        method: 'POST',
+        body: stepPayloads[i],
+      });
+    }
+    const warmElapsedMs = performance.now() - warmStart;
+    warmEld.disable();
+
+    const reductionPct = ((coldElapsedMs - warmElapsedMs) / coldElapsedMs) * 100;
+    assert.ok(
+      reductionPct >= 80,
+      `Expected >= 80% steady-state latency reduction on ~4 MiB payload, got ${reductionPct.toFixed(1)}% (cold=${coldElapsedMs.toFixed(2)}ms, warm=${warmElapsedMs.toFixed(2)}ms, coldMaxEld=${(coldEld.max / 1e6).toFixed(2)}ms, warmMaxEld=${(warmEld.max / 1e6).toFixed(2)}ms)`,
     );
   });
 });

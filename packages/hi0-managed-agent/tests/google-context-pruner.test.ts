@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  createGoogleContextPruningState,
   HARD_CLEARED_TOOL_RESULT_PLACEHOLDER,
   HISTORICAL_IMAGE_OMITTED_PLACEHOLDER,
   pruneGoogleInteractionsInput,
@@ -731,6 +732,106 @@ describe('pruneGoogleInteractionsInput (OpenClaw/Hermes-aligned wire pruner)', (
       epochStats.hitRate >= 0.9,
       `Expected >= 90% prefix cache-hit rate in epoch mode, got ${(epochStats.hitRate * 100).toFixed(1)}%`,
     );
+  });
+
+  it('produces exact parity with cold runs across epoch and sliding modes when incrementalState is supplied, with zero Object.entries calls', () => {
+    for (const pruningMode of ['epoch', 'sliding'] as const) {
+      const state = createGoogleContextPruningState();
+      const history: unknown[] = [];
+      const policy = {
+        pruningMode,
+        keepRecentTurns: 3,
+        maxRetainedScreenshots: 3,
+        softTrimThresholdChars: 20_000,
+        hardClearThresholdChars: 65_000,
+      };
+
+      const origEntries = Object.entries;
+      let entriesCalls = 0;
+      Object.entries = ((...args: Parameters<typeof Object.entries>) => {
+        entriesCalls += 1;
+        return origEntries(...args);
+      }) as typeof Object.entries;
+
+      try {
+        for (let turn = 1; turn <= 10; turn += 1) {
+          history.push(
+            ...makeTurnItems(turn, {
+              toolOutputChars: 12_000,
+              withImage: true,
+              htmlArgChars: turn % 2 === 1 ? 8_000 : undefined,
+            }),
+          );
+          const warm = pruneGoogleInteractionsInput(history, policy, state);
+          const cold = pruneGoogleInteractionsInput(history, policy);
+
+          assert.equal(warm.modified, cold.modified, `${pruningMode} turn ${turn} modified`);
+          assert.equal(warm.totalTurns, cold.totalTurns, `${pruningMode} turn ${turn} totalTurns`);
+          assert.equal(warm.protectedTurnCount, cold.protectedTurnCount, `${pruningMode} turn ${turn} protectedTurnCount`);
+          assert.equal(warm.strippedImages, cold.strippedImages, `${pruningMode} turn ${turn} strippedImages`);
+          assert.equal(warm.foldedScreenshots, cold.foldedScreenshots, `${pruningMode} turn ${turn} foldedScreenshots`);
+          assert.equal(warm.softTrimmedToolResults, cold.softTrimmedToolResults, `${pruningMode} turn ${turn} softTrimmedToolResults`);
+          assert.equal(warm.softTrimmedCallArgs, cold.softTrimmedCallArgs, `${pruningMode} turn ${turn} softTrimmedCallArgs`);
+          assert.equal(warm.hardClearedToolResults, cold.hardClearedToolResults, `${pruningMode} turn ${turn} hardClearedToolResults`);
+          assert.equal(warm.estimatedCharsBefore, cold.estimatedCharsBefore, `${pruningMode} turn ${turn} estimatedCharsBefore`);
+          assert.equal(warm.estimatedCharsAfter, cold.estimatedCharsAfter, `${pruningMode} turn ${turn} estimatedCharsAfter`);
+          assert.equal(
+            JSON.stringify(warm.items),
+            JSON.stringify(cold.items),
+            `${pruningMode} turn ${turn} serialized items must match cold run byte-for-byte`,
+          );
+        }
+      } finally {
+        Object.entries = origEntries;
+      }
+
+      assert.equal(entriesCalls, 0);
+      assert.equal(state.cacheHits, 9, `${pruningMode} should hit incremental cache on turns 2..10`);
+      assert.equal(state.cacheMisses, 1, `${pruningMode} should miss only on cold turn 1`);
+    }
+  });
+
+  it('invalidates incrementalState on history truncation, in-place mutation, and policy change', () => {
+    const state = createGoogleContextPruningState();
+    const policy = {
+      keepRecentTurns: 3,
+      maxRetainedScreenshots: 3,
+      softTrimThresholdChars: 15_000,
+      hardClearThresholdChars: 50_000,
+    };
+
+    const history: unknown[] = [];
+    for (let t = 1; t <= 6; t += 1) {
+      history.push(...makeTurnItems(t, { toolOutputChars: 10_000, withImage: true }));
+      pruneGoogleInteractionsInput(history, policy, state);
+    }
+    assert.equal(state.cacheHits, 5);
+    assert.equal(state.cacheMisses, 1);
+
+    // 1) Truncation (compaction)
+    const truncated = history.slice(0, 12);
+    const warmTrunc = pruneGoogleInteractionsInput(truncated, policy, state);
+    const coldTrunc = pruneGoogleInteractionsInput(truncated, policy);
+    assert.equal(state.cacheMisses, 2);
+    assert.equal(JSON.stringify(warmTrunc.items), JSON.stringify(coldTrunc.items));
+
+    // 2) In-place mutation of an earlier turn
+    const mutated = truncated.map((item, idx) =>
+      idx === 0
+        ? { type: 'user_input', content: [{ type: 'text', text: 'Rewritten turn 1 prompt' }] }
+        : item,
+    );
+    const warmMut = pruneGoogleInteractionsInput(mutated, policy, state);
+    const coldMut = pruneGoogleInteractionsInput(mutated, policy);
+    assert.equal(state.cacheMisses, 3);
+    assert.equal(JSON.stringify(warmMut.items), JSON.stringify(coldMut.items));
+
+    // 3) Policy change
+    const altPolicy = { ...policy, keepRecentTurns: 2 };
+    const warmPolicy = pruneGoogleInteractionsInput(mutated, altPolicy, state);
+    const coldPolicy = pruneGoogleInteractionsInput(mutated, altPolicy);
+    assert.equal(state.cacheMisses, 4);
+    assert.equal(JSON.stringify(warmPolicy.items), JSON.stringify(coldPolicy.items));
   });
 });
 
