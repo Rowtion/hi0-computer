@@ -7944,6 +7944,26 @@ class GuestLauncherShutdownTests(unittest.TestCase):
         reaped_proc.terminate.assert_not_called()
         reaped_proc.kill.assert_not_called()
 
+    def test_subreaper_deferred_past_unix_socket_bind_and_idempotent(self) -> None:
+        events, done = list[str](), threading.Event()
+        srv = mock.MagicMock(serve_forever=lambda: done.wait(2.0))
+
+        def _sub() -> bool:
+            events.append("sub")
+            done.set()
+            return True
+
+        with mock.patch.multiple(
+            guest_launcher,
+            _SUBREAPER_RESULT=None,
+            _enable_child_subreaper=_sub,
+            ThreadingUnixStreamHTTPServer=lambda *a: events.__iadd__(["bind"]) and srv,
+            ensure_workspace_subdirs=lambda: None,
+        ):
+            guest_launcher.main(["--unix-socket", "/tmp/hi0-subreaper-order.sock"])
+            self.assertTrue(guest_launcher._ensure_child_subreaper_enabled())
+            self.assertEqual(events, ["bind", "sub"])
+
 
 if __name__ == "__main__":
     unittest.main()

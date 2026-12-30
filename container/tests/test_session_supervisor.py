@@ -589,21 +589,44 @@ class SessionSupervisorTests(unittest.TestCase):
 
     def test_no_heavy_eager_imports(self) -> None:
         code = (
-            "import json, sys\n"
+            "import sys\n"
             f"sys.path.insert(0, {CONTAINER_DIR!r})\n"
             "import hi0_guest.session_supervisor\n"
-            "heavy = ['argparse', 'dataclasses', 'shutil', 'inspect']\n"
+            "heavy = ['argparse', 'dataclasses', 'shutil', 'inspect', 'json', 'ctypes']\n"
             "loaded = [m for m in heavy if m in sys.modules]\n"
+            "import json\n"
             "print(json.dumps(loaded))\n"
         )
         res = subprocess.run(
-            [sys.executable, "-c", code],
+            [sys.executable, "-I", "-S", "-c", code],
             check=True,
             capture_output=True,
             text=True,
             timeout=10.0,
         )
         self.assertEqual(res.stdout.strip(), "[]")
+
+    def test_main_invokes_guest_launcher_with_isolated_flag_only(self) -> None:
+        captured: dict[str, object] = {}
+
+        class _FakeSupervisor:
+            _atspi = None
+
+            def __init__(self, **kwargs: object) -> None:
+                captured.update(kwargs)
+
+            def run(self) -> int:
+                return 0
+
+        with mock.patch.object(
+            session_supervisor, "SessionSupervisor", _FakeSupervisor
+        ):
+            rc = session_supervisor.main([])
+        self.assertEqual(rc, 0)
+        cmd = captured["guest_launcher_cmd"]
+        self.assertIsInstance(cmd, list)
+        self.assertIn("-I", cmd)  # type: ignore[arg-type]
+        self.assertNotIn("-S", cmd)  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

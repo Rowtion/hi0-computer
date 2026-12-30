@@ -13,7 +13,6 @@ via an inherited shutdown pipe.
 
 from __future__ import annotations
 
-import contextlib
 import os
 import select
 import signal
@@ -323,8 +322,10 @@ class SessionSupervisor:
             fd = self.auth_proxy_watch_fd
             self.auth_proxy_watch_fd = None
             self._watch_poller = None
-            with contextlib.suppress(OSError):
+            try:
                 os.close(fd)
+            except OSError:
+                pass
 
     def _wait_for_wayland_ready(self) -> bool:
         deadline = time.monotonic() + self.wayland_ready_timeout
@@ -359,8 +360,10 @@ class SessionSupervisor:
         ]
         for daemon in active:
             assert daemon.proc is not None
-            with contextlib.suppress(OSError):
+            try:
                 daemon.proc.terminate()
+            except OSError:
+                pass
 
         deadline = time.monotonic() + self.shutdown_timeout
         while active and time.monotonic() < deadline:
@@ -376,15 +379,21 @@ class SessionSupervisor:
         for daemon in active:
             assert daemon.proc is not None
             _log(f"{daemon.name} did not exit after SIGTERM; sending SIGKILL")
-            with contextlib.suppress(OSError):
+            try:
                 daemon.proc.kill()
-            with contextlib.suppress(OSError, subprocess.SubprocessError):
+            except OSError:
+                pass
+            try:
                 daemon.proc.wait(timeout=1.0)
+            except (OSError, subprocess.SubprocessError):
+                pass
 
         for daemon in self._daemons:
             if daemon.proc is not None and daemon.proc.poll() is None:
-                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                try:
                     daemon.proc.wait(timeout=0.5)
+                except (OSError, subprocess.SubprocessError):
+                    pass
             daemon.close_log()
 
         remove_stale_wayland_socket(self.wayland_socket)
@@ -705,6 +714,7 @@ def main(argv: list[str] | None = None) -> int:
 
     guest_launcher_cmd = [
         sys.executable,
+        "-I",
         args.guest_launcher,
         "--unix-socket",
         args.unix_socket,

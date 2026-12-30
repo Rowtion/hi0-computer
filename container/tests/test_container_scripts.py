@@ -359,10 +359,11 @@ class TestContainerScriptsHardening(unittest.TestCase):
                 dead, text, f"Dead reference still in entrypoint.sh: {dead}"
             )
 
-        # Thin entrypoint wrapper: two python3 -I calls (synchronous boot_setup.main() and
-        # detached WSL2 ensure_wsl_ldconfig() helper), --refresh-if-changed firewall call,
-        # zero su calls, zero per-path shell fork helpers, and no duplicate proxy env Python block
-        self.assertEqual(text.count("python3 -I"), 2)
+        # Thin entrypoint wrapper: two python3 -I -c boot_setup calls plus two python3 -I -S
+        # daemon launches (session_supervisor.py and auth_proxy.py), --refresh-if-changed
+        # firewall call, zero su calls, zero per-path shell fork helpers, and no duplicate proxy block
+        self.assertEqual(text.count("python3 -I -c"), 2)
+        self.assertEqual(text.count("python3 -I -S"), 2)
         self.assertIn("import boot_setup; boot_setup.main()", text)
         self.assertIn("import boot_setup; boot_setup.ensure_wsl_ldconfig()", text)
         self.assertIn("/usr/local/bin/hi0-firewall.sh --refresh-if-changed", text)
@@ -433,7 +434,9 @@ class TestContainerScriptsHardening(unittest.TestCase):
         )
         self.assertIn(f"{expected_setpriv_prefix}python3 -c '", text)
         self.assertIn("os.killpg(child.pid, sig)", text)
-        self.assertIn("/usr/local/lib/hi0/hi0_guest/session_supervisor.py", text)
+        self.assertIn(
+            "python3 -I -S /usr/local/lib/hi0/hi0_guest/session_supervisor.py", text
+        )
         self.assertIn("HI0_AUTH_PROXY_SHUTDOWN_FD=5", text)
         self.assertIn("export HI0_AUTH_PROXY_WATCH_FD=4", text)
         # UID 1000 PID 1 exec setpriv lines MUST NOT set --no-new-privs (so sudo works)
@@ -447,7 +450,7 @@ class TestContainerScriptsHardening(unittest.TestCase):
             "HI0_LAUNCHER_TOKEN_FILE=/run/hi0-launcher.token HI0_LAUNCHER_TOKEN_UNLINK=1",
             text,
         )
-        self.assertIn("python3 /usr/local/lib/hi0/hi0_guest/auth_proxy.py", text)
+        self.assertIn("python3 -I -S /usr/local/lib/hi0/hi0_guest/auth_proxy.py", text)
 
         # Root-on-reboot symlink hardening preserved in boot_setup.py
         self.assertIn("def path_has_no_symlinks(", boot_text)

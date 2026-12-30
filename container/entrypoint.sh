@@ -201,7 +201,7 @@ if [ "$_hi0_gpu_active" -ne 1 ]; then
 fi
 unset _hi0_gpu_active
 
-exec dbus-run-session -- env HI0_GUEST_LAUNCHER_PORT="${HI0_LAUNCHER_PORT:-48081}" HI0_LAUNCHER_URL="http://127.0.0.1:${HI0_LAUNCHER_PORT:-48081}" HI0_AUDIO_PORT="${HI0_AUDIO_PORT:-48082}" HI0_GPU="${HI0_GPU:-auto}" python3 /usr/local/lib/hi0/hi0_guest/session_supervisor.py --wayland-socket /run/hi0-gui/wayland-0 --display-port "${HI0_DISPLAY_PORT:-48080}" --audio-port "${HI0_AUDIO_PORT:-48082}" --unix-socket /run/hi0-launcher/backend.sock --allowed-peer-uid 1001
+exec dbus-run-session -- env HI0_GUEST_LAUNCHER_PORT="${HI0_LAUNCHER_PORT:-48081}" HI0_LAUNCHER_URL="http://127.0.0.1:${HI0_LAUNCHER_PORT:-48081}" HI0_AUDIO_PORT="${HI0_AUDIO_PORT:-48082}" HI0_GPU="${HI0_GPU:-auto}" python3 -I -S /usr/local/lib/hi0/hi0_guest/session_supervisor.py --wayland-socket /run/hi0-gui/wayland-0 --display-port "${HI0_DISPLAY_PORT:-48080}" --audio-port "${HI0_AUDIO_PORT:-48082}" --unix-socket /run/hi0-launcher/backend.sock --allowed-peer-uid 1001
 HI0_GUI_SESSION_EOF
 chmod 0755 /run/hi0-gui-session.sh
 
@@ -228,7 +228,7 @@ rm -f "$_AUTH_PROXY_PIPE"
 # PID 1 to UID 1000 (guiuser). The gatekeeper reads /run/hi0-launcher.token once, unlinks
 # it, validates X-Hi0-Launcher-Token, and forwards authenticated requests to the guiuser
 # Unix socket backend (which verifies SO_PEERCRED UID 1001).
-setpriv --reuid=1001 --regid=1001 --clear-groups --no-new-privs --inh-caps=-all --bounding-set=-all -- env HI0_LAUNCHER_TOKEN_FILE=/run/hi0-launcher.token HI0_LAUNCHER_TOKEN_UNLINK=1 HI0_GUEST_LAUNCHER_PORT="${HI0_LAUNCHER_PORT:-48081}" HI0_LAUNCHER_BACKEND_SOCKET=/run/hi0-launcher/backend.sock HI0_AUTH_PROXY_SHUTDOWN_FD=5 python3 /usr/local/lib/hi0/hi0_guest/auth_proxy.py 4>&- >/run/hi0-launcher-auth.log 2>&1 &
+setpriv --reuid=1001 --regid=1001 --clear-groups --no-new-privs --inh-caps=-all --bounding-set=-all -- env HI0_LAUNCHER_TOKEN_FILE=/run/hi0-launcher.token HI0_LAUNCHER_TOKEN_UNLINK=1 HI0_GUEST_LAUNCHER_PORT="${HI0_LAUNCHER_PORT:-48081}" HI0_LAUNCHER_BACKEND_SOCKET=/run/hi0-launcher/backend.sock HI0_AUTH_PROXY_SHUTDOWN_FD=5 python3 -I -S /usr/local/lib/hi0/hi0_guest/auth_proxy.py 4>&- >/run/hi0-launcher-auth.log 2>&1 &
 exec 5<&-
 export HI0_AUTH_PROXY_WATCH_FD=4
 

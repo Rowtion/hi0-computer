@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import os
 import signal
 import sys
@@ -62,12 +61,13 @@ def _ensure_no_new_privs() -> bool:
     """Ensure PR_SET_NO_NEW_PRIVS is enabled, avoiding ctypes when setpriv already set it."""
     if _has_no_new_privs():
         return True
-    with contextlib.suppress(OSError, AttributeError, ImportError):
+    try:
         import ctypes
 
         libc = ctypes.CDLL("libc.so.6")
         return libc.prctl(38, 1, 0, 0, 0) == 0  # PR_SET_NO_NEW_PRIVS
-    return False
+    except (OSError, AttributeError, ImportError):
+        return False
 
 
 def _resolve_dev_ports_symbol(name: str):
@@ -140,8 +140,10 @@ class _UnixConnectionPool:
                     reused_conn = conn
                     break
         for stale in expired:
-            with contextlib.suppress(OSError, HTTPException):
+            try:
                 stale.close()
+            except (OSError, HTTPException):
+                pass
         if reused_conn is not None:
             return reused_conn, True
         return _UnixHTTPConnection(self._socket_path, timeout=self._timeout), False
@@ -149,8 +151,10 @@ class _UnixConnectionPool:
     def release(self, conn: _UnixHTTPConnection) -> None:
         """Return a healthy persistent connection to the pool, or close it."""
         if conn.sock is None:
-            with contextlib.suppress(OSError, HTTPException):
+            try:
                 conn.close()
+            except (OSError, HTTPException):
+                pass
             return
         now = time.monotonic()
         to_close: list[_UnixHTTPConnection] = []
@@ -163,8 +167,10 @@ class _UnixConnectionPool:
             else:
                 self._idle.append((conn, now))
         for stale in to_close:
-            with contextlib.suppress(OSError, HTTPException):
+            try:
                 stale.close()
+            except (OSError, HTTPException):
+                pass
 
     def close_all(self) -> None:
         """Close all idle pooled sockets and prevent further pooling."""
@@ -173,8 +179,10 @@ class _UnixConnectionPool:
             drained = [conn for conn, _ in self._idle]
             self._idle.clear()
         for conn in drained:
-            with contextlib.suppress(OSError, HTTPException):
+            try:
                 conn.close()
+            except (OSError, HTTPException):
+                pass
 
 
 class AuthProxyHandler(LiteHTTPRequestHandler):
@@ -314,8 +322,10 @@ class AuthProxyHandler(LiteHTTPRequestHandler):
                     resp = conn.getresponse()
                     break
                 except _RETRYABLE_STALE_SOCKET_ERRORS:
-                    with contextlib.suppress(OSError, HTTPException):
+                    try:
                         conn.close()
+                    except (OSError, HTTPException):
+                        pass
                     conn = None
                     if reused and attempt == 0:
                         continue
@@ -337,8 +347,10 @@ class AuthProxyHandler(LiteHTTPRequestHandler):
             reusable = (not resp.will_close) and (conn.sock is not None)
         except (IncompleteRead, ResponseTooLarge, BadStatusLine) as err:
             if conn is not None:
-                with contextlib.suppress(OSError, HTTPException):
+                try:
                     conn.close()
+                except (OSError, HTTPException):
+                    pass
                 conn = None
             self._send_json(
                 502,
@@ -350,8 +362,10 @@ class AuthProxyHandler(LiteHTTPRequestHandler):
             return
         except (OSError, RemoteDisconnected) as err:
             if conn is not None:
-                with contextlib.suppress(OSError, HTTPException):
+                try:
                     conn.close()
+                except (OSError, HTTPException):
+                    pass
                 conn = None
             self._send_json(
                 503, {"ok": False, "error": f"Launcher backend unavailable: {err}"}
@@ -359,8 +373,10 @@ class AuthProxyHandler(LiteHTTPRequestHandler):
             return
         except HTTPException as err:
             if conn is not None:
-                with contextlib.suppress(OSError, HTTPException):
+                try:
                     conn.close()
+                except (OSError, HTTPException):
+                    pass
                 conn = None
             self._send_json(
                 502,
@@ -375,8 +391,10 @@ class AuthProxyHandler(LiteHTTPRequestHandler):
                 if reusable and pool is not None:
                     pool.release(conn)
                 else:
-                    with contextlib.suppress(OSError, HTTPException):
+                    try:
                         conn.close()
+                    except (OSError, HTTPException):
+                        pass
 
         no_body_status = 100 <= resp_status < 200 or resp_status in (204, 304)
         self.send_response(resp_status, resp_reason)

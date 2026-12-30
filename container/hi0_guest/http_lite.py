@@ -1,15 +1,14 @@
 """Lightweight raw-socket HTTP/1.1 framing, Unix client, and auth primitives.
 
 Avoids importing `http.client`, `http.server`, `email.parser`, `ssl`, `argparse`,
-`hashlib`, `hmac`, `shutil`, `urllib.parse`, `ctypes`, or `typing` on cold import
-so both the UID 1001 auth proxy and UID 1000 backend start well under 60 ms.
+`hashlib`, `hmac`, `shutil`, `urllib.parse`, `ctypes`, `typing`, `contextlib`,
+or `json` on cold import so both the UID 1001 auth proxy and UID 1000 backend
+start well under 60 ms.
 """
 
 from __future__ import annotations
 
-import contextlib
 import io
-import json
 import os
 import socket
 import socketserver
@@ -167,13 +166,17 @@ def read_token_file_no_symlink(path: str, *, unlink: bool = False) -> str:
             with os.fdopen(fd, "r", encoding="utf-8", errors="ignore") as f:
                 return f.read().strip()
         except OSError:
-            with contextlib.suppress(OSError):
+            try:
                 os.close(fd)
+            except OSError:
+                pass
             return ""
         finally:
             if unlink:
-                with contextlib.suppress(OSError):
+                try:
                     os.unlink(path)
+                except OSError:
+                    pass
     except OSError:
         return ""
 
@@ -311,8 +314,10 @@ def start_shutdown_fd_watcher(
                 if not chunk:
                     break
         finally:
-            with contextlib.suppress(OSError):
+            try:
                 os.close(fd_num)
+            except OSError:
+                pass
             server.shutdown()
 
     t = threading.Thread(target=_watch, name="hi0-shutdown-fd-watcher", daemon=True)
@@ -405,8 +410,10 @@ class LiteHTTPRequestHandler(socketserver.StreamRequestHandler):
         self._headers_sent = False
         self._body_tracker: _BodyTrackingReader | None = None
         if self.connection.family in (socket.AF_INET, socket.AF_INET6):
-            with contextlib.suppress(OSError):
+            try:
                 self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
 
     def log_message(self, format: str, *args) -> None:
         return
@@ -541,8 +548,10 @@ class LiteHTTPRequestHandler(socketserver.StreamRequestHandler):
                 self.close_connection = True
             self._body_tracker = None
             self.rfile = orig_rfile
-        with contextlib.suppress(OSError):
+        try:
             self.wfile.flush()
+        except OSError:
+            pass
 
     def send_response(self, code: int, message: str | None = None) -> None:
         reason = _clean_header_token(
@@ -614,6 +623,8 @@ class LiteHTTPRequestHandler(socketserver.StreamRequestHandler):
         *,
         extra_headers: dict[str, str] | None = None,
     ) -> None:
+        import json
+
         raw = json.dumps(body).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -741,11 +752,12 @@ class LiteHTTPRequestHandler(socketserver.StreamRequestHandler):
 
         client_sock = self.connection
         try:
-            with contextlib.suppress(OSError):
-                client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            with contextlib.suppress(OSError):
-                upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            with contextlib.suppress(OSError):
+            for s in (client_sock, upstream):
+                try:
+                    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+            try:
                 client_sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 client_sock.settimeout(None)
                 if relay_sockets is None:
@@ -753,9 +765,13 @@ class LiteHTTPRequestHandler(socketserver.StreamRequestHandler):
 
                     relay_sockets = _relay_bidirectional_sockets
                 relay_sockets(client_sock, upstream)
+            except OSError:
+                pass
         finally:
-            with contextlib.suppress(OSError):
+            try:
                 upstream.close()
+            except OSError:
+                pass
             self.close_connection = True
 
 
@@ -809,8 +825,10 @@ class _BoundedThreadingMixIn:
             super().server_close()  # type: ignore[misc]
         finally:
             if executor is not None:
-                with contextlib.suppress(RuntimeError, OSError):
+                try:
                     executor.shutdown(wait=False, cancel_futures=True)
+                except (RuntimeError, OSError):
+                    pass
 
 
 class ThreadingHTTPServer(_BoundedThreadingMixIn, socketserver.TCPServer):
@@ -1111,13 +1129,12 @@ class UnixHTTPConnection:
         )
 
     def close(self) -> None:
-        rfile = self._rfile
+        rfile, sock = self._rfile, self.sock
         self._rfile = None
-        if rfile is not None:
-            with contextlib.suppress(OSError):
-                rfile.close()
-        sock = self.sock
         self.sock = None
-        if sock is not None:
-            with contextlib.suppress(OSError):
-                sock.close()
+        for obj in (rfile, sock):
+            if obj is not None:
+                try:
+                    obj.close()
+                except OSError:
+                    pass

@@ -498,7 +498,7 @@ class GuestLauncherRouteGuardTests(unittest.TestCase):
 
     def test_cold_import_auth_proxy_and_guest_launcher_under_budget(self) -> None:
         probe = f"""
-import json, sys, time
+import sys, time
 sys.path.insert(0, {CONTAINER_DIR!r})
 t0 = time.perf_counter()
 import hi0_guest.http_lite
@@ -506,12 +506,24 @@ import hi0_guest.auth_proxy
 t1 = time.perf_counter()
 import guest_launcher
 t2 = time.perf_counter()
-forbidden = ["http.client", "http.server", "urllib.parse", "typing"]
+forbidden = [
+    "http.client",
+    "http.server",
+    "urllib.parse",
+    "typing",
+    "contextlib",
+    "json",
+    "re",
+    "ctypes",
+]
 loaded = [m for m in forbidden if m in sys.modules]
+import json
 print(json.dumps({{
     "auth_proxy_ms": (t1 - t0) * 1000.0,
     "guest_launcher_ms": (t2 - t1) * 1000.0,
     "loaded": loaded,
+    "pkg_re_ok": bool(guest_launcher.PKG_NAME_RE.match("foot")),
+    "x11_pats_count": len(guest_launcher.X11_FAILURE_PATTERNS),
 }}))
 """
         proc = subprocess.run(
@@ -523,6 +535,8 @@ print(json.dumps({{
         )
         data = json.loads(proc.stdout)
         self.assertEqual(data["loaded"], [])
+        self.assertTrue(data["pkg_re_ok"])
+        self.assertEqual(data["x11_pats_count"], 14)
         self.assertLess(data["auth_proxy_ms"], 60.0)
         self.assertLess(data["guest_launcher_ms"], 60.0)
 

@@ -4,16 +4,23 @@
 from __future__ import annotations
 
 import atexit
-import contextlib
-import json
 import os
-import re
 import signal
 import socket  # noqa: F401
 import stat
 import sys
 import threading
 import time
+
+
+def _try_call(
+    exc: type[BaseException] | tuple[type[BaseException], ...], fn, *args, **kwargs
+) -> None:
+    try:
+        fn(*args, **kwargs)
+    except exc:
+        pass
+
 
 try:
     import pwd
@@ -109,9 +116,24 @@ BUILTIN_APPS: tuple[dict, ...] = (
     },
 )
 
-PKG_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]{1,63}$")
-SAFE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
-APP_ICON_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
+_RE_CACHE: dict[str, object] = {}
+
+
+def _get_re(name: str):
+    val = _RE_CACHE.get(name)
+    if val is None:
+        import re
+
+        spec = _RE_SPECS[name]
+        val = (
+            tuple(re.compile(p, re.IGNORECASE) for p in spec)
+            if isinstance(spec, tuple)
+            else re.compile(spec)
+        )
+        _RE_CACHE[name] = val
+    return val
+
+
 APP_ICON_MAX_BYTES = 512 * 1024
 APP_ICON_EXT_ORDER: tuple[str, ...] = ("svg", "png", "webp", "jpg")
 APP_ICON_MIME_TYPES: dict[str, str] = {
@@ -165,7 +187,6 @@ APP_ICON_ALLOWED_ROOTS: tuple[str, ...] = (
     "/usr/local/share/icons",
     "/usr/local/share/pixmaps",
 )
-DESKTOP_FIELD_CODE_RE = re.compile(r"^%[fFuUdDnNickvm]$")
 GENERIC_DESKTOP_CATEGORIES = {
     "application",
     "gtk",
@@ -201,6 +222,8 @@ def read_gpu_status() -> dict:
     gpu_path = GPU_STATUS_PATH
     if os.path.isfile(gpu_path) and not os.path.islink(gpu_path):
         try:
+            import json
+
             with open(gpu_path, encoding="utf-8") as f:
                 loaded = json.load(f)
             if isinstance(loaded, dict):
@@ -445,6 +468,8 @@ def read_firewall_status() -> dict:
             "blockedCidrs": [],
         }
     try:
+        import json
+
         with open(FIREWALL_STATUS_PATH, encoding="utf-8") as f:
             raw = json.load(f)
         if not isinstance(raw, dict):
@@ -502,8 +527,9 @@ def _clean_exec_command(exec_raw: str) -> list[str]:
     except ValueError:
         tokens = text.split()
     cleaned: list[str] = []
+    desktop_field_re = _get_re("DESKTOP_FIELD_CODE_RE")
     for tok in tokens:
-        if DESKTOP_FIELD_CODE_RE.match(tok):
+        if desktop_field_re.match(tok):
             continue
         cleaned.append(tok.replace("\x00PCT\x00", "%"))
     return cleaned
@@ -701,6 +727,8 @@ def parse_desktop_file(path: str) -> dict | None:
     if not _is_binary_available(bin_name):
         return None
 
+    import re
+
     stem = os.path.splitext(os.path.basename(path))[0]
     slug = re.sub(r"[^a-z0-9-]+", "-", stem.lower()).strip("-")
     if not slug:
@@ -872,7 +900,7 @@ def _is_under_roots(path: str, roots: tuple[str, ...]) -> bool:
 
 
 def is_valid_app_icon_id(app_id: str) -> bool:
-    return bool(APP_ICON_ID_RE.match(app_id)) and ".." not in app_id
+    return bool(_get_re("APP_ICON_ID_RE").match(app_id)) and ".." not in app_id
 
 
 def _normalize_icon_ext(ext: str) -> str | None:
@@ -913,8 +941,7 @@ def _read_confined_icon_file(
         return None
     finally:
         if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
+            _try_call(OSError, os.close, fd)
     if not data or len(data) > APP_ICON_MAX_BYTES:
         return None
     return data, mime
@@ -1080,6 +1107,19 @@ def _enable_child_subreaper() -> bool:
         return False
 
 
+_SUBREAPER_LOCK = threading.Lock()
+_SUBREAPER_RESULT: bool | None = None
+
+
+def _ensure_child_subreaper_enabled() -> bool:
+    global _SUBREAPER_RESULT
+    if _SUBREAPER_RESULT is None:
+        with _SUBREAPER_LOCK:
+            if _SUBREAPER_RESULT is None:
+                _SUBREAPER_RESULT = _enable_child_subreaper()
+    return _SUBREAPER_RESULT
+
+
 def _reap_confirmed_orphan_zombies() -> int:
     """Reap orphaned grandchild zombies (State=Z, PPid=self) seen across two sweeps so subprocess.run() is never raced."""
     with _ORPHAN_ZOMBIE_LOCK:
@@ -1204,7 +1244,7 @@ def _get_dpkg_installed_set() -> frozenset[str]:
 
 
 def _is_dpkg_installed(pkg: str) -> bool:
-    if not pkg or not PKG_NAME_RE.match(pkg):
+    if not pkg or not _get_re("PKG_NAME_RE").match(pkg):
         return False
     if os.path.isfile(f"/opt/hi0-apps/.installed-{pkg}"):
         return True
@@ -1435,6 +1475,7 @@ def _launch_direct_target(target: str, clean_args: list[str]) -> dict | None:
         log_path = os.path.join(LOG_DIR, f"hi0-{proc_key}.log")
         log_offset = os.path.getsize(log_path) if os.path.exists(log_path) else 0
         _clear_launch_issue(proc_key)
+        _ensure_child_subreaper_enabled()
         import subprocess
 
         with open(log_path, "ab") as log_file:
@@ -1492,42 +1533,33 @@ KNOWN_X11_INCOMPATIBLE_APPS: dict[str, str] = {
     "xmind": "Xmind 原生桌面端依赖 X11；推荐使用 Miro、Excalidraw 或 Notion 网页版。",
 }
 
-QT_WAYLAND_MISSING_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(
-        r'Could not find the Qt platform plugin ["\']wayland["\']', re.IGNORECASE
-    ),
-    re.compile(
-        r'Could not load the Qt platform plugin ["\']wayland["\']', re.IGNORECASE
-    ),
-    re.compile(r'qt\.qpa\.plugin:.*["\']wayland["\']', re.IGNORECASE),
+_QT_WAYLAND_RAW: tuple[str, ...] = (
+    r'Could not find the Qt platform plugin ["\']wayland["\']',
+    r'Could not load the Qt platform plugin ["\']wayland["\']',
+    r'qt\.qpa\.plugin:.*["\']wayland["\']',
 )
-
-X11_FAILURE_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"GHOST:.*failed to initialize display.*X11", re.IGNORECASE),
-    re.compile(r"QXcbConnection:\s*Could not connect to display", re.IGNORECASE),
-    re.compile(r"qt\.qpa\.xcb:\s*could not connect to display", re.IGNORECASE),
-    re.compile(
-        r'Could not find the Qt platform plugin ["\']wayland["\']', re.IGNORECASE
-    ),
-    re.compile(
-        r'Could not load the Qt platform plugin ["\']wayland["\']', re.IGNORECASE
-    ),
-    re.compile(r"Available platform plugins are:\s*(?!.*wayland).*xcb", re.IGNORECASE),
-    re.compile(r"no suitable interface module", re.IGNORECASE),
-    re.compile(
+_RE_SPECS: dict[str, str | tuple[str, ...]] = {
+    "PKG_NAME_RE": r"^[a-z0-9][a-z0-9+.-]{1,63}$",
+    "SAFE_SLUG_RE": r"^[a-z0-9][a-z0-9._-]{0,63}$",
+    "APP_ICON_ID_RE": r"^[a-zA-Z0-9._-]{1,64}$",
+    "DESKTOP_FIELD_CODE_RE": r"^%[fFuUdDnNickvm]$",
+    "QT_WAYLAND_MISSING_PATTERNS": _QT_WAYLAND_RAW,
+    "X11_FAILURE_PATTERNS": (
+        r"GHOST:.*failed to initialize display.*X11",
+        r"QXcbConnection:\s*Could not connect to display",
+        r"qt\.qpa\.xcb:\s*could not connect to display",
+        *_QT_WAYLAND_RAW[:2],
+        r"Available platform plugins are:\s*(?!.*wayland).*xcb",
+        r"no suitable interface module",
         r"cannot open display|Unable to open X display|Failed to connect to X server|Missing X server or \$DISPLAY",
-        re.IGNORECASE,
-    ),
-    re.compile(r"Error:\s*no DISPLAY environment variable", re.IGNORECASE),
-    re.compile(r"java\.awt\.HeadlessException.*No X11 DISPLAY", re.IGNORECASE),
-    re.compile(r"Gtk-WARNING\s*\*\*:\s*.*cannot open display", re.IGNORECASE),
-    re.compile(r"Unable to initialize gtk:\s*Could not open display", re.IGNORECASE),
-    re.compile(
+        r"Error:\s*no DISPLAY environment variable",
+        r"java\.awt\.HeadlessException.*No X11 DISPLAY",
+        r"Gtk-WARNING\s*\*\*:\s*.*cannot open display",
+        r"Unable to initialize gtk:\s*Could not open display",
         r"XOpenDisplay\(\) failed|Can't open display|The X11 connection broke|Failed to open X11 display",
-        re.IGNORECASE,
+        r"ozone_platform_x11|Missing X server",
     ),
-    re.compile(r"ozone_platform_x11|Missing X server", re.IGNORECASE),
-)
+}
 
 LAUNCH_ISSUES_LOCK = threading.Lock()
 RECENT_LAUNCH_ISSUES: dict[str, dict] = {}
@@ -1549,6 +1581,8 @@ def _normalize_compat_key(raw: str) -> str:
         if text.endswith(suf):
             text = text[: -len(suf)]
             break
+    import re
+
     text = re.sub(
         r"[_-](?:linux|arm64|aarch64|amd64|x86_64|v?\d+(?:\.\d+)*).*$", "", text
     )
@@ -1593,10 +1627,12 @@ def diagnose_wayland_incompatibility(
     qt_missing_lines: list[str] = []
     matched_lines: list[str] = []
     if text:
+        qt_pats = _get_re("QT_WAYLAND_MISSING_PATTERNS")
+        x11_pats = _get_re("X11_FAILURE_PATTERNS")
         for line in text.splitlines():
-            if any(pat.search(line) for pat in QT_WAYLAND_MISSING_PATTERNS):
+            if any(pat.search(line) for pat in qt_pats):
                 qt_missing_lines.append(line.strip())
-            for pat in X11_FAILURE_PATTERNS:
+            for pat in x11_pats:
                 if pat.search(line):
                     matched_lines.append(line.strip())
                     break
@@ -1803,6 +1839,7 @@ def launch_app(app: str, args: list[str] | None = None) -> dict:
             }
 
         ensure_workspace_subdirs()
+        _ensure_child_subreaper_enabled()
         cmd = build_app_cmd(app, clean_args, entry=entry)
         env = _gui_env()
         import subprocess
@@ -1837,6 +1874,7 @@ def launch_app(app: str, args: list[str] | None = None) -> dict:
     log_path = os.path.join(LOG_DIR, f"hi0-{app}.log")
     log_offset = os.path.getsize(log_path) if os.path.exists(log_path) else 0
     _clear_launch_issue(app)
+    _ensure_child_subreaper_enabled()
     import subprocess
 
     with open(log_path, "ab") as log_file:
@@ -1893,10 +1931,12 @@ def _terminate_process_group(
     pgid: int | None = None
     pid = getattr(proc, "pid", None)
     if isinstance(pid, int) and pid > 0 and hasattr(os, "killpg"):
-        with contextlib.suppress(OSError):
+        try:
             resolved = os.getpgid(pid)
             if resolved > 0 and resolved != os.getpgrp():
                 pgid = resolved
+        except OSError:
+            pass
 
     if pgid is not None:
         try:
@@ -1904,16 +1944,13 @@ def _terminate_process_group(
         except ProcessLookupError:
             pass
         except OSError:
-            with contextlib.suppress(OSError):
-                proc.terminate()
+            _try_call(OSError, proc.terminate)
     else:
-        with contextlib.suppress(OSError):
-            proc.terminate()
+        _try_call(OSError, proc.terminate)
 
     grace = max(0.0, grace_sec)
     deadline = time.monotonic() + grace
-    with contextlib.suppress(OSError, subprocess.SubprocessError):
-        proc.wait(timeout=grace)
+    _try_call((OSError, subprocess.SubprocessError), proc.wait, timeout=grace)
 
     if pgid is not None and proc.poll() is not None:
         while _process_group_alive(pgid):
@@ -1932,21 +1969,18 @@ def _terminate_process_group(
                 pass
             except OSError:
                 if proc.poll() is None:
-                    with contextlib.suppress(OSError):
-                        proc.kill()
+                    _try_call(OSError, proc.kill)
         elif leader_alive:
-            with contextlib.suppress(OSError):
-                proc.kill()
+            _try_call(OSError, proc.kill)
 
         if proc.poll() is None:
-            with contextlib.suppress(OSError, subprocess.SubprocessError):
-                proc.wait(timeout=1.0)
+            _try_call((OSError, subprocess.SubprocessError), proc.wait, timeout=1.0)
 
 
 def uninstall_app(app_id: str) -> dict:
     """Safely remove a user-installed app under /opt/hi0-apps/user via hi0_app.remove_user_app."""
     clean_id = (app_id or "").strip()
-    if not clean_id or not SAFE_SLUG_RE.match(clean_id):
+    if not clean_id or not _get_re("SAFE_SLUG_RE").match(clean_id):
         return {"ok": False, "error": f"Invalid app id: {app_id}", "status": 400}
     if any(str(b.get("id")) == clean_id for b in BUILTIN_APPS):
         return {
@@ -2115,17 +2149,20 @@ def _read_system_processes(
                 for line in stf:
                     if line.startswith("Uid:"):
                         parts = line.split()
-                        if len(parts) >= 3:
-                            with contextlib.suppress(ValueError):
-                                proc_uid = int(parts[2])
-                        elif len(parts) >= 2:
-                            with contextlib.suppress(ValueError):
-                                proc_uid = int(parts[1])
+                        if len(parts) >= 2:
+                            try:
+                                proc_uid = int(
+                                    parts[2] if len(parts) >= 3 else parts[1]
+                                )
+                            except ValueError:
+                                pass
                     elif line.startswith("VmRSS:"):
                         parts = line.split()
                         if len(parts) >= 2:
-                            with contextlib.suppress(ValueError):
+                            try:
                                 rss_kb = float(parts[1])
+                            except ValueError:
+                                pass
                     if proc_uid is not None and rss_kb is not None:
                         break
         except OSError:
@@ -2521,7 +2558,7 @@ def _collect_python_packages(venvs: list[dict]) -> list[dict]:
             return [dict(item) for item in _ENV_PY_CACHE_VALUE]
 
     by_pkg: dict[str, dict] = {}
-    with contextlib.suppress(OSError, ValueError, KeyError, AttributeError):
+    try:
         import importlib.metadata
 
         for dist in importlib.metadata.distributions():
@@ -2535,6 +2572,8 @@ def _collect_python_packages(venvs: list[dict]) -> list[dict]:
                 "summary": (dist.metadata.get("Summary") or "").strip()[:120],
                 "source": "system",
             }
+    except (OSError, ValueError, KeyError, AttributeError):
+        pass
 
     for v in venvs:
         for item in _collect_venv_packages(v["path"], v["name"]):
@@ -2560,7 +2599,7 @@ def inspect_environment() -> dict:
     cli_tools = _collect_cli_tools()
 
     services: list[dict] = []
-    with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+    try:
         entries = _load_hi0_guest_symbol("_parse_proc_net_listen_inodes")(
             include_all=True
         )[:24]
@@ -2588,6 +2627,8 @@ def inspect_environment() -> dict:
                     "process": str((proc_info or {}).get("process") or "")[:40],
                 }
             )
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
 
     apt_count = len(_get_dpkg_installed_set())
     import shutil
@@ -2853,8 +2894,7 @@ def _run_bounded_stdout(
                     break
         completed = True
     finally:
-        with contextlib.suppress(OSError):
-            proc.stdout.close()
+        _try_call(OSError, proc.stdout.close)
         if exceeded or not completed:
             _cleanup_failed_clipboard_proc(proc)
         else:
@@ -2881,14 +2921,12 @@ def _cleanup_failed_clipboard_proc(proc) -> None:
             proc.terminate()
             terminated = True
         except OSError:
-            with contextlib.suppress(OSError):
-                proc.kill()
+            _try_call(OSError, proc.kill)
         if terminated:
             try:
                 proc.wait(timeout=0.2)
             except (OSError, subprocess.SubprocessError):
-                with contextlib.suppress(OSError):
-                    proc.kill()
+                _try_call(OSError, proc.kill)
     with PROC_LOCK:
         RETIRED_PROCS.append(proc)
 
@@ -2939,8 +2977,7 @@ def set_clipboard(
         try:
             _write_pipe_with_timeout(proc.stdin, raw_bytes, timeout)
         finally:
-            with contextlib.suppress(OSError):
-                proc.stdin.close()
+            _try_call(OSError, proc.stdin.close)
         with PROC_LOCK:
             RETIRED_PROCS.append(proc)
         _invalidate_clipboard_cache()
@@ -3045,6 +3082,8 @@ def __getattr__(name: str):
 
         globals()["subprocess"] = _subprocess
         return _subprocess
+    if name in _RE_SPECS:
+        return _get_re(name)
     if name in _LAZY_HI0_GUEST_EXPORTS:
         return _load_hi0_guest_symbol(name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -3288,6 +3327,8 @@ def _read_clipboard_snapshot_uncached(accept_image: bool) -> _ClipboardSnapshot:
     text_digest: str | None = (
         hashlib.sha256(text_bytes).hexdigest() if text_bytes else None
     )
+    import json
+
     etag = f'"text/plain:{text_digest}"' if text_digest else None
     json_bytes = json.dumps({"ok": True, "text": text}).encode("utf-8")
     return _ClipboardSnapshot(
@@ -3429,6 +3470,8 @@ class Handler(LiteHTTPRequestHandler):
             self.close_connection = True
             return None, "Incomplete request body", 400
         try:
+            import json
+
             body = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
             return None, "Invalid JSON", 400
@@ -3597,22 +3640,24 @@ class Handler(LiteHTTPRequestHandler):
         if path == "/system/status":
             try:
                 uptime_sec = 0.0
-                with (
-                    contextlib.suppress(OSError, ValueError, IndexError),
-                    open(os.path.join(PROC_ROOT, "uptime"), encoding="utf-8") as f,
-                ):
-                    uptime_sec = float(f.read().split()[0])
+                try:
+                    with open(os.path.join(PROC_ROOT, "uptime"), encoding="utf-8") as f:
+                        uptime_sec = float(f.read().split()[0])
+                except (OSError, ValueError, IndexError):
+                    pass
                 mem_total_kb = 0
                 mem_avail_kb = 0
-                with (
-                    contextlib.suppress(OSError, ValueError, IndexError),
-                    open(os.path.join(PROC_ROOT, "meminfo"), encoding="utf-8") as f,
-                ):
-                    for line in f:
-                        if line.startswith("MemTotal:"):
-                            mem_total_kb = int(line.split()[1])
-                        elif line.startswith("MemAvailable:"):
-                            mem_avail_kb = int(line.split()[1])
+                try:
+                    with open(
+                        os.path.join(PROC_ROOT, "meminfo"), encoding="utf-8"
+                    ) as f:
+                        for line in f:
+                            if line.startswith("MemTotal:"):
+                                mem_total_kb = int(line.split()[1])
+                            elif line.startswith("MemAvailable:"):
+                                mem_avail_kb = int(line.split()[1])
+                except (OSError, ValueError, IndexError):
+                    pass
                 mem_total_mb = mem_total_kb // 1024
                 mem_avail_mb = mem_avail_kb // 1024
                 load_avg = list(os.getloadavg()) if hasattr(os, "getloadavg") else []
@@ -3909,82 +3954,60 @@ def shutdown_launcher_children(grace_sec: float = 0.25) -> int:
 
     terminated = 0
     for proc in procs_to_stop:
-        with contextlib.suppress(OSError):
+        try:
             if _signal_child_group(proc, signal.SIGTERM):
                 terminated += 1
+        except OSError:
+            pass
 
     if terminated > 0 and grace_sec > 0:
         deadline = time.monotonic() + grace_sec
         for proc in procs_to_stop:
             remaining = max(0.0, deadline - time.monotonic())
-            with contextlib.suppress(OSError, subprocess.SubprocessError):
-                if proc.poll() is None:
-                    proc.wait(timeout=remaining)
+            if proc.poll() is None:
+                _try_call(
+                    (OSError, subprocess.SubprocessError), proc.wait, timeout=remaining
+                )
     for proc in procs_to_stop:
-        with contextlib.suppress(OSError):
+        try:
             if _signal_child_group(proc, signal.SIGKILL):
-                with contextlib.suppress(OSError, subprocess.SubprocessError):
-                    proc.wait(timeout=0.1)
+                _try_call((OSError, subprocess.SubprocessError), proc.wait, timeout=0.1)
+        except OSError:
+            pass
     return terminated
 
 
 def _start_orphan_reaper_thread() -> None:
     def _loop() -> None:
+        _ensure_child_subreaper_enabled()
         while not _LAUNCHER_SHUTDOWN_EVENT.wait(10.0):
-            with contextlib.suppress(OSError, RuntimeError):
-                reap_retired_procs()
+            _try_call((OSError, RuntimeError), reap_retired_procs)
 
     t = threading.Thread(target=_loop, name="hi0-orphan-reaper", daemon=True)
     t.start()
 
 
 def _parse_cli_args(argv: list[str]) -> dict[str, object]:
-    auth_proxy = False
-    backend_socket = os.environ.get(
-        "HI0_LAUNCHER_BACKEND_SOCKET", DEFAULT_LAUNCHER_BACKEND_SOCKET
-    )
-    unix_socket = ""
-    allowed_peer_uid: int | None = None
-    shutdown_fd: int | None = None
-
-    i = 0
-    n = len(argv)
+    out: dict[str, object] = {
+        "auth_proxy": False,
+        "backend_socket": os.environ.get(
+            "HI0_LAUNCHER_BACKEND_SOCKET", DEFAULT_LAUNCHER_BACKEND_SOCKET
+        ),
+        "unix_socket": "",
+        "allowed_peer_uid": None,
+        "shutdown_fd": None,
+    }
+    value_opts: dict[str, tuple[str, type[str | int]]] = {
+        "--backend-socket": ("backend_socket", str),
+        "--unix-socket": ("unix_socket", str),
+        "--allowed-peer-uid": ("allowed_peer_uid", int),
+        "--shutdown-fd": ("shutdown_fd", int),
+    }
+    i, n = 0, len(argv)
     while i < n:
         arg = argv[i]
         if arg == "--auth-proxy":
-            auth_proxy = True
-            i += 1
-            continue
-        if arg == "--backend-socket" and i + 1 < n:
-            backend_socket = argv[i + 1]
-            i += 2
-            continue
-        if arg.startswith("--backend-socket="):
-            backend_socket = arg.split("=", 1)[1]
-            i += 1
-            continue
-        if arg == "--unix-socket" and i + 1 < n:
-            unix_socket = argv[i + 1]
-            i += 2
-            continue
-        if arg.startswith("--unix-socket="):
-            unix_socket = arg.split("=", 1)[1]
-            i += 1
-            continue
-        if arg == "--allowed-peer-uid" and i + 1 < n:
-            allowed_peer_uid = int(argv[i + 1])
-            i += 2
-            continue
-        if arg.startswith("--allowed-peer-uid="):
-            allowed_peer_uid = int(arg.split("=", 1)[1])
-            i += 1
-            continue
-        if arg == "--shutdown-fd" and i + 1 < n:
-            shutdown_fd = int(argv[i + 1])
-            i += 2
-            continue
-        if arg.startswith("--shutdown-fd="):
-            shutdown_fd = int(arg.split("=", 1)[1])
+            out["auth_proxy"] = True
             i += 1
             continue
         if arg in ("-h", "--help"):
@@ -3993,15 +4016,14 @@ def _parse_cli_args(argv: list[str]) -> dict[str, object]:
                 "[--unix-socket PATH] [--allowed-peer-uid UID] [--shutdown-fd FD]"
             )
             raise SystemExit(0)
+        flag, sep, inline_val = arg.partition("=")
+        spec = value_opts.get(flag)
+        if spec is not None and (sep or i + 1 < n):
+            out[spec[0]] = spec[1](inline_val if sep else argv[i + 1])
+            i += 1 if sep else 2
+            continue
         raise SystemExit(f"guest_launcher.py: unrecognized argument: {arg}")
-
-    return {
-        "auth_proxy": auth_proxy,
-        "backend_socket": backend_socket,
-        "unix_socket": unix_socket,
-        "allowed_peer_uid": allowed_peer_uid,
-        "shutdown_fd": shutdown_fd,
-    }
+    return out
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -4020,10 +4042,8 @@ def main(argv: list[str] | None = None) -> None:
         )
         return
 
-    _enable_child_subreaper()
     _LAUNCHER_SHUTDOWN_EVENT.clear()
     atexit.register(shutdown_launcher_children)
-    _start_orphan_reaper_thread()
     ensure_workspace_subdirs()
 
     unix_socket = str(parsed["unix_socket"])
@@ -4044,36 +4064,28 @@ def main(argv: list[str] | None = None) -> None:
             os.chmod(sock_path, 0o660)
         except OSError:
             pass
-
-        def _handle_unix_signal(_signum: int, _frame: object) -> None:
-            _LAUNCHER_SHUTDOWN_EVENT.set()
-            threading.Thread(target=unix_server.shutdown, daemon=True).start()
-
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            with contextlib.suppress(OSError, ValueError):
-                signal.signal(sig, _handle_unix_signal)
-        try:
-            unix_server.serve_forever()
-        finally:
-            unix_server.server_close()
-            shutdown_launcher_children()
+        _start_orphan_reaper_thread()
+        _serve_with_signals(unix_server)
         return
 
     init_launcher_token()
     server = ThreadingHTTPServer(("0.0.0.0", LAUNCHER_PORT), Handler)
     server.daemon_threads = True
+    _start_orphan_reaper_thread()
+    _serve_with_signals(server)
 
-    def _handle_tcp_signal(_signum: int, _frame: object) -> None:
+
+def _serve_with_signals(srv) -> None:
+    def _handle(_signum: int, _frame: object) -> None:
         _LAUNCHER_SHUTDOWN_EVENT.set()
-        threading.Thread(target=server.shutdown, daemon=True).start()
+        threading.Thread(target=srv.shutdown, daemon=True).start()
 
     for sig in (signal.SIGTERM, signal.SIGINT):
-        with contextlib.suppress(OSError, ValueError):
-            signal.signal(sig, _handle_tcp_signal)
+        _try_call((OSError, ValueError), signal.signal, sig, _handle)
     try:
-        server.serve_forever()
+        srv.serve_forever()
     finally:
-        server.server_close()
+        srv.server_close()
         shutdown_launcher_children()
 
 
