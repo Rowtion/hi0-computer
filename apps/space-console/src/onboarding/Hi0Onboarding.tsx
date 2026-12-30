@@ -1240,6 +1240,8 @@ export function Hi0Onboarding({
 
   const directWakeAllowedRef = useRef(directWakeAllowed);
   directWakeAllowedRef.current = directWakeAllowed;
+  const isReadyRef = useRef(isReady);
+  isReadyRef.current = isReady;
   const openRef = useRef(open);
   openRef.current = open;
   const setupStepRef = useRef(setupStep);
@@ -1680,18 +1682,26 @@ export function Hi0Onboarding({
         void refreshGeminiVaultStatus();
         await awaitAgentChangedRefresh(onAgentChanged);
 
-        if (reconfigureMode) {
-          handleEnterDesktop();
+        if (!openRef.current) {
+          if (!reconfigureMode) {
+            onCancelVoiceBootstrapPrep?.();
+          }
           return;
         }
-        if (onStartVoiceBootstrap && directWakeAllowed) {
+        if (reconfigureMode) {
+          if (directWakeAllowedRef.current) {
+            handleEnterDesktop();
+          }
+          return;
+        }
+        if (onStartVoiceBootstrap && directWakeAllowedRef.current) {
           const spaceReady = await ensureSpaceInitialized();
-          if (!spaceReady) {
+          if (!spaceReady || !openRef.current || !directWakeAllowedRef.current) {
             onCancelVoiceBootstrapPrep?.();
             return;
           }
           setWakingToAbyss(true);
-          onStartVoiceBootstrap({ runtimeReady: isReady, silent });
+          onStartVoiceBootstrap({ runtimeReady: isReadyRef.current, silent });
         } else {
           onCancelVoiceBootstrapPrep?.();
         }
@@ -1710,7 +1720,6 @@ export function Hi0Onboarding({
       ensureSpaceInitialized,
       exiting,
       handleEnterDesktop,
-      isReady,
       onAgentChanged,
       onCancelVoiceBootstrapPrep,
       onPrepareVoiceBootstrap,
@@ -1728,7 +1737,15 @@ export function Hi0Onboarding({
       if (!directWakeAllowed) return;
       if (exiting || savingVoiceKey || wakingToAbyss) return;
 
+      const canStillWake = () => openRef.current && directWakeAllowedRef.current;
+
       const proceedToWake = () => {
+        if (!canStillWake()) {
+          if (!reconfigureMode) {
+            onCancelVoiceBootstrapPrep?.();
+          }
+          return;
+        }
         if (reconfigureMode) {
           handleEnterDesktop();
           return;
@@ -1736,7 +1753,7 @@ export function Hi0Onboarding({
         if (onStartVoiceBootstrap) {
           setWakingToAbyss(true);
           // Synchronously invoke inside the click stack so SpiritOrbDock resumes AudioContext & prewarms mic immediately
-          onStartVoiceBootstrap({ runtimeReady: isReady, silent });
+          onStartVoiceBootstrap({ runtimeReady: isReadyRef.current, silent });
           return;
         }
         if (!silent && onStartVoiceSession) {
@@ -1753,6 +1770,7 @@ export function Hi0Onboarding({
         activeProviderConfigured: Boolean(managedProbe?.activeProviderConfigured),
         spaceInitialized: spaceInitialized || spaceInitializedRef.current,
         ensureSpaceInitialized,
+        canProceed: canStillWake,
         onPrepareVoiceBootstrap,
         onCancelVoiceBootstrapPrep,
         onStartSaving: () => {
@@ -1793,7 +1811,6 @@ export function Hi0Onboarding({
       exiting,
       geminiVoiceAlreadyReady,
       handleEnterDesktop,
-      isReady,
       managedProbe?.activeProviderConfigured,
       onAgentChanged,
       onCancelVoiceBootstrapPrep,
