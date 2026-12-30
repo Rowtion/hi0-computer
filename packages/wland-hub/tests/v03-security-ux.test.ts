@@ -626,7 +626,7 @@ test('P1-2 + P1-3 + D6: HostMcpRegistry provisions per-client Bearer tokens, rej
       stdioScriptPath: '/opt/hi0/stdio.js',
     });
     const issuedToken = 'hi0_u_test_bearer_token_1234567890abcdef';
-    const installRes = registry.install('cursor', { token: issuedToken });
+    const installRes = registry.install('cursor', { token: issuedToken, confirmWrite: true });
     assert.equal(installRes.ok, true);
     const written = readFileSync(installRes.client.configPath, 'utf8');
     assert.ok(written.includes(`Bearer ${issuedToken}`));

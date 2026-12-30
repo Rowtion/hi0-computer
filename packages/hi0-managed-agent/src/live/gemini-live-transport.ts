@@ -34,6 +34,17 @@ import {
 } from './live-transcript-sanitizer.js';
 import { computeLiveCredentialFingerprint } from './live-preconnect-pool.js';
 import {
+  budgetWebRtcPayload,
+  isNonRetryableCloseCode,
+  isNonRetryableErrorMessage,
+  LiveTransportDiagnosticsTracker,
+  MIN_WEBRTC_SCTP_MAX_BYTES,
+  runBestEffortTeardown,
+  safeParseJsonObject,
+  type LiveTransportDiagnosticCategory,
+  type LiveTransportDiagnosticStats,
+} from './live-transport-diagnostics.js';
+import {
   GEMINI_LIVE_DEFAULT_MODEL,
   GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
   GEMINI_LIVE_MAX_PRECONNECT_AUDIO_BYTES,
@@ -84,231 +95,11 @@ const DEFAULT_RECONNECT_JITTER_RATIO = 0.25;
 const WS_OPEN_STATE = 1;
 /** Safe default WebRTC SCTP ceiling below 65,536 bytes until browser reports negotiated `pc.sctp.maxMessageSize`. */
 const DEFAULT_WEBRTC_SCTP_MAX_BYTES = 63_488;
-const MIN_WEBRTC_SCTP_MAX_BYTES = 1_024;
 const MAX_WEBRTC_RENEGOTIATION_QUEUE_ITEMS = 32;
 const MAX_WEBRTC_RENEGOTIATION_QUEUE_BYTES = 256 * 1024;
 const MAX_BOOTSTRAP_EXIT_RETRY_ATTEMPTS = 5;
 const BOOTSTRAP_EXIT_RETRY_BASE_DELAY_MS = 500;
 const BOOTSTRAP_EXIT_RETRY_MAX_DELAY_MS = 15_000;
-const TRUNCATED_TEXT_SUFFIX = '... [truncated]';
-
-function safeUtf16Prefix(text: string, maxUnits: number): string {
-  if (maxUnits <= 0) return '';
-  if (maxUnits >= text.length) return text;
-  let end = maxUnits;
-  const code = text.charCodeAt(end - 1);
-  if (code >= 0xd800 && code <= 0xdbff) {
-    end -= 1;
-  }
-  return text.slice(0, Math.max(0, end));
-}
-
-function measureJsonUtf8Bytes(payload: Record<string, unknown>): number {
-  return Buffer.byteLength(JSON.stringify(payload), 'utf8');
-}
-
-function compactOversizedFunctionResult(
-  payload: Record<string, unknown>,
-  maxBytes: number,
-): Record<string, unknown> | null {
-  const originalResult =
-    typeof payload.result === 'string'
-      ? payload.result
-      : JSON.stringify(payload.result ?? {});
-  const originalBytes = Buffer.byteLength(originalResult, 'utf8');
-
-  let parsedOk: boolean | undefined;
-  let parsedError: string | undefined;
-  try {
-    const parsed = JSON.parse(originalResult) as unknown;
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      const rec = parsed as Record<string, unknown>;
-      if (typeof rec.ok === 'boolean') {
-        parsedOk = rec.ok;
-      }
-      if (typeof rec.error === 'string' && rec.error.trim()) {
-        parsedError = safeUtf16Prefix(rec.error.trim(), 240);
-      }
-    }
-  } catch {
-    // Original result was not a JSON object; preserve raw prefix in `summary` below.
-  }
-
-  const buildCandidate = (summaryText: string, includeMeta: boolean): Record<string, unknown> => {
-    const compactBody: Record<string, unknown> = includeMeta
-      ? {
-          ...(parsedOk !== undefined ? { ok: parsedOk } : {}),
-          ...(parsedError !== undefined ? { error: parsedError } : {}),
-          truncated: true,
-          originalBytes,
-          summary: summaryText,
-        }
-      : {
-          truncated: true,
-          originalBytes,
-          ...(summaryText ? { summary: summaryText } : {}),
-        };
-    return {
-      ...payload,
-      result: JSON.stringify(compactBody),
-    };
-  };
-
-  let includeMeta = true;
-  if (measureJsonUtf8Bytes(buildCandidate('', true)) > maxBytes) {
-    includeMeta = false;
-    const minimalWithBytes = buildCandidate('', false);
-    if (measureJsonUtf8Bytes(minimalWithBytes) > maxBytes) {
-      const bareMinimal: Record<string, unknown> = {
-        ...payload,
-        result: JSON.stringify({ truncated: true }),
-      };
-      return measureJsonUtf8Bytes(bareMinimal) <= maxBytes ? bareMinimal : null;
-    }
-  }
-
-  let lo = 0;
-  let hi = originalResult.length;
-  let best = buildCandidate('', includeMeta);
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    const candidate = buildCandidate(safeUtf16Prefix(originalResult, mid), includeMeta);
-    if (measureJsonUtf8Bytes(candidate) <= maxBytes) {
-      best = candidate;
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  return best;
-}
-
-function truncateOversizedMidSessionInput(
-  payload: Record<string, unknown>,
-  maxBytes: number,
-): Record<string, unknown> | null {
-  const rawContent = Array.isArray(payload.content) ? payload.content : [];
-  const textParts: string[] = [];
-  for (const item of rawContent) {
-    if (
-      item &&
-      typeof item === 'object' &&
-      !Array.isArray(item) &&
-      (item as Record<string, unknown>).type === 'text' &&
-      typeof (item as Record<string, unknown>).text === 'string'
-    ) {
-      textParts.push((item as Record<string, unknown>).text as string);
-    }
-  }
-  const combined = textParts.join('\n');
-  const buildCandidate = (prefixUnits: number, suffix: string): Record<string, unknown> => ({
-    ...payload,
-    content: [{ type: 'text', text: `${safeUtf16Prefix(combined, prefixUnits)}${suffix}` }],
-  });
-
-  if (measureJsonUtf8Bytes(buildCandidate(0, TRUNCATED_TEXT_SUFFIX)) > maxBytes) {
-    const minimal = buildCandidate(0, '');
-    return measureJsonUtf8Bytes(minimal) <= maxBytes ? minimal : null;
-  }
-
-  let lo = 0;
-  let hi = combined.length;
-  let best = buildCandidate(0, TRUNCATED_TEXT_SUFFIX);
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    const candidate = buildCandidate(mid, TRUNCATED_TEXT_SUFFIX);
-    if (measureJsonUtf8Bytes(candidate) <= maxBytes) {
-      best = candidate;
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  return best;
-}
-
-function budgetWebRtcPayload(
-  payload: Record<string, unknown>,
-  maxBytes: number,
-): { payload: Record<string, unknown>; byteLength: number } | null {
-  const safeMax = Math.max(MIN_WEBRTC_SCTP_MAX_BYTES, Math.floor(maxBytes));
-  const initialBytes = measureJsonUtf8Bytes(payload);
-  if (initialBytes <= safeMax) {
-    return { payload, byteLength: initialBytes };
-  }
-  const eventType = typeof payload.event_type === 'string' ? payload.event_type : '';
-  if (eventType === 'input.video.append') {
-    return null;
-  }
-  if (eventType === 'function_result') {
-    const compacted = compactOversizedFunctionResult(payload, safeMax);
-    if (!compacted) return null;
-    return { payload: compacted, byteLength: measureJsonUtf8Bytes(compacted) };
-  }
-  if (eventType === 'input') {
-    const truncated = truncateOversizedMidSessionInput(payload, safeMax);
-    if (!truncated) return null;
-    return { payload: truncated, byteLength: measureJsonUtf8Bytes(truncated) };
-  }
-  return null;
-}
-
-const INVALID_API_KEY_ERROR_RE =
-  /(?<![a-z])(?:invalid[\s_-]*(?:(?:google|gemini)[\s_-]+)*(?:api[\s_-]*)?key|(?:expired|revoked|disabled|missing|unconfigured|unavailable)[\s_-]+(?:(?:google|gemini)[\s_-]+)*api[\s_-]*key|api[\s_-]*key(?:[\s_-]+(?:is|was|has(?:[\s_-]+been)?))?[\s_-]+(?:invalid|not[\s_-]+valid|not[\s_-]+found|expired|revoked|disabled|missing|required|not[\s_-]+configured|unavailable))(?![a-z])/i;
-const UNAUTHORIZED_ERROR_RE =
-  /\b(?:401|unauthenticated|unauthorized)\b|invalid[\s_-]*credentials?|auth(?:entication|orization)?\s+fail/i;
-const FORBIDDEN_ERROR_RE = /\b(?:403|forbidden|permission[_\s-]?denied)\b/i;
-const EMBEDDED_NON_RETRYABLE_CLOSE_CODE_RE =
-  /(?:WebSocket closed during setup\s*\(|upstream_closed:|\bcode\s+)(1008|4001|4003|4401|4403)\b/i;
-
-interface NonRetryableLiveErrorClassification {
-  code: 'invalid_api_key' | 'unauthorized' | 'forbidden';
-  wsCloseCode: 4401 | 4403;
-}
-
-export function classifyNonRetryableLiveError(params: {
-  code?: number;
-  message?: string;
-}): NonRetryableLiveErrorClassification | null {
-  const message = typeof params.message === 'string' ? params.message : '';
-  const numericCode =
-    typeof params.code === 'number' && Number.isFinite(params.code) ? params.code : undefined;
-  const embeddedMatch = EMBEDDED_NON_RETRYABLE_CLOSE_CODE_RE.exec(message);
-  const embeddedCode = embeddedMatch ? Number(embeddedMatch[1]) : undefined;
-
-  if (INVALID_API_KEY_ERROR_RE.test(message)) {
-    return { code: 'invalid_api_key', wsCloseCode: 4401 };
-  }
-  if (
-    UNAUTHORIZED_ERROR_RE.test(message) ||
-    numericCode === 4001 ||
-    numericCode === 4401 ||
-    embeddedCode === 4001 ||
-    embeddedCode === 4401
-  ) {
-    return { code: 'unauthorized', wsCloseCode: 4401 };
-  }
-  if (
-    FORBIDDEN_ERROR_RE.test(message) ||
-    numericCode === 1008 ||
-    numericCode === 4003 ||
-    numericCode === 4403 ||
-    embeddedCode === 1008 ||
-    embeddedCode === 4003 ||
-    embeddedCode === 4403
-  ) {
-    return { code: 'forbidden', wsCloseCode: 4403 };
-  }
-  return null;
-}
-
-export function isNonRetryableErrorMessage(message: string): boolean {
-  return classifyNonRetryableLiveError({ message }) !== null;
-}
-
-export function isNonRetryableCloseCode(code: number, reason: string): boolean {
-  return classifyNonRetryableLiveError({ code, message: reason }) !== null;
-}
 
 function encodePcmFrameToBase64(pcm16: Uint8Array | string): string {
   if (typeof pcm16 === 'string') {
@@ -531,18 +322,6 @@ interface LiveConnectMetadata {
   initialExtras: GeminiLiveStageExtras | null;
 }
 
-function safeParseJsonObject(raw: string): Record<string, unknown> {
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-  } catch {
-    // Ignore malformed tool JSON arguments
-  }
-  return {};
-}
-
 function readOptionalFiniteNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
@@ -568,6 +347,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
   private readonly pendingToolSystemUpdates: string[] = [];
   private readonly preConnectAudioQueue: Array<{ pcmBytes: Buffer; sampleRateHz: number }> = [];
   private readonly seenUsageDedupeKeys = new Set<string>();
+  private readonly diagnostics = new LiveTransportDiagnosticsTracker();
   private preConnectAudioBytes = 0;
 
   private ws: LiveWebSocketLike | null = null;
@@ -749,12 +529,54 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     };
   }
 
+  getDiagnosticStats(): LiveTransportDiagnosticStats {
+    return this.diagnostics.getStats();
+  }
+
+  private recordTransportError(
+    category: LiveTransportDiagnosticCategory,
+    context: string,
+    err: unknown,
+    opts?: { severity?: 'warn' | 'error'; emitAudioError?: boolean },
+  ): void {
+    const sessionId = this.attachedOptions?.sessionId;
+    this.diagnostics.record(category, err, {
+      context,
+      severity: opts?.severity ?? 'error',
+      apiKey: this.activeCreds?.apiKey,
+      sessionId,
+      onError: this.options.onError,
+      ...(opts?.emitAudioError && sessionId && !this.isTearingDown()
+        ? {
+            emitAudioError: (sanitizedMessage: string) => {
+              this.emit({
+                type: 'audio.error',
+                sessionId,
+                error: sanitizedMessage,
+                timestamp: Date.now(),
+              });
+            },
+          }
+        : {}),
+    });
+  }
+
+  private runTeardownStep(context: string, fn: () => void): void {
+    runBestEffortTeardown(this.diagnostics, context, fn, {
+      apiKey: this.activeCreds?.apiKey,
+      sessionId: this.attachedOptions?.sessionId,
+      onError: this.options.onError,
+    });
+  }
+
   private emit(event: ManagedDuplexAudioEvent): void {
     for (const listener of Array.from(this.listeners)) {
       try {
         listener(event);
-      } catch {
-        // Isolate subscriber exceptions so live audio stream never drops
+      } catch (err) {
+        this.recordTransportError('subscriber_error', `listener:${event.type}`, err, {
+          severity: 'warn',
+        });
       }
     }
   }
@@ -1096,7 +918,12 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     const [initialSnapshot, initialExtras] = await Promise.all([
       Promise.resolve()
         .then(() => getSnapshot())
-        .catch(() => null),
+        .catch((err) => {
+          this.recordTransportError('connect_metadata_error', 'webrtc_prepare_snapshot', err, {
+            severity: 'warn',
+          });
+          return null;
+        }),
       Promise.resolve()
         .then(
           () =>
@@ -1104,7 +931,12 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
             this.options.workerBridge?.getStageExtras?.(options.sessionId) ??
             null,
         )
-        .catch(() => null),
+        .catch((err) => {
+          this.recordTransportError('connect_metadata_error', 'webrtc_prepare_stage_extras', err, {
+            severity: 'warn',
+          });
+          return null;
+        }),
     ]);
     if (isStaleOrAborted()) {
       throw new Error('Live WebRTC interaction setup aborted.');
@@ -1204,8 +1036,13 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     let payload: Record<string, unknown> = {};
     try {
       payload = (await res.json()) as Record<string, unknown>;
-    } catch {
-      // Non-JSON error body handled below
+    } catch (err) {
+      this.recordTransportError(
+        'webrtc_response_parse_error',
+        `webrtc_interaction_create_http_${res.status}`,
+        err,
+        { severity: res.ok ? 'error' : 'warn' },
+      );
     }
 
     if (isStaleOrAborted()) {
@@ -1306,8 +1143,13 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     let payload: Record<string, unknown> = {};
     try {
       payload = (await res.json()) as Record<string, unknown>;
-    } catch {
-      // Non-JSON error body handled below
+    } catch (err) {
+      this.recordTransportError(
+        'webrtc_response_parse_error',
+        `webrtc_sdp_exchange_http_${res.status}`,
+        err,
+        { severity: res.ok ? 'error' : 'warn' },
+      );
     }
 
     if (isStaleOrAborted()) {
@@ -1499,7 +1341,14 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     if (this.isTearingDown() || this.activeTransportKind !== 'webrtc') {
       return false;
     }
-    const budgeted = budgetWebRtcPayload(payload, this.webrtcMaxMessageBytes);
+    const budgeted = budgetWebRtcPayload(payload, this.webrtcMaxMessageBytes, (err) => {
+      this.recordTransportError(
+        'function_result_compact_parse_error',
+        'webrtc_compact_function_result',
+        err,
+        { severity: 'warn' },
+      );
+    });
     if (!budgeted) {
       return false;
     }
@@ -1508,7 +1357,10 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       let sent = false;
       try {
         sent = sender(budgeted.payload);
-      } catch {
+      } catch (err) {
+        this.recordTransportError('webrtc_send_error', 'webrtc_datachannel_send', err, {
+          emitAudioError: true,
+        });
         sent = false;
       }
       if (sent) {
@@ -1535,7 +1387,14 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     payload: Record<string, unknown>,
     sender: (p: Record<string, unknown>) => boolean = this.externalEventSender!,
   ): boolean {
-    const budgeted = budgetWebRtcPayload(payload, this.webrtcMaxMessageBytes);
+    const budgeted = budgetWebRtcPayload(payload, this.webrtcMaxMessageBytes, (err) => {
+      this.recordTransportError(
+        'function_result_compact_parse_error',
+        'webrtc_compact_function_result',
+        err,
+        { severity: 'warn' },
+      );
+    });
     if (!budgeted) {
       return false;
     }
@@ -1558,7 +1417,14 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
         this.shiftPendingWebRtcEvent();
         continue;
       }
-      const budgeted = budgetWebRtcPayload(item.payload, this.webrtcMaxMessageBytes);
+      const budgeted = budgetWebRtcPayload(item.payload, this.webrtcMaxMessageBytes, (err) => {
+        this.recordTransportError(
+          'function_result_compact_parse_error',
+          'webrtc_compact_function_result',
+          err,
+          { severity: 'warn' },
+        );
+      });
       if (!budgeted) {
         this.shiftPendingWebRtcEvent();
         continue;
@@ -1566,7 +1432,10 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       let sent = false;
       try {
         sent = sender(budgeted.payload);
-      } catch {
+      } catch (err) {
+        this.recordTransportError('webrtc_send_error', 'webrtc_renegotiation_flush', err, {
+          emitAudioError: true,
+        });
         sent = false;
       }
       if (!sent) {
@@ -1635,7 +1504,12 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     let timer: ReturnType<typeof setTimeout> | null = null;
     const op = Promise.resolve()
       .then(factory)
-      .catch(() => null);
+      .catch((err) => {
+        this.recordTransportError('connect_metadata_error', 'connect_metadata_race', err, {
+          severity: 'warn',
+        });
+        return null;
+      });
     const timeout = new Promise<null>((resolve) => {
       timer = setTimeout(() => resolve(null), safeTimeoutMs);
     });
@@ -1684,24 +1558,20 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
           }
         });
       })
-      .catch(() => undefined);
+      .catch((err) => {
+        this.recordTransportError('connect_metadata_error', 'initial_stage_frame_delivery', err, {
+          severity: 'warn',
+        });
+      });
   }
 
   private abortActiveProbes(): void {
     const abortFn = this.activeProbeAbort;
     this.activeProbeAbort = null;
-    try {
-      abortFn?.();
-    } catch {
-      // Ignore probe abort errors
-    }
+    if (abortFn) this.runTeardownStep('probe_abort', abortFn);
     const abortRefresh = this.activeSilentRefreshAbort;
     this.activeSilentRefreshAbort = null;
-    try {
-      abortRefresh?.();
-    } catch {
-      // Ignore silent refresh abort errors
-    }
+    if (abortRefresh) this.runTeardownStep('silent_refresh_abort', abortRefresh);
   }
 
   async attach(
@@ -1855,16 +1725,8 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
         clearTimeout(timer);
         const fn = unbind;
         unbind = null;
-        try {
-          fn?.();
-        } catch {
-          // Ignore listener detach errors
-        }
-        try {
-          ws.close(1000, closeReason);
-        } catch {
-          // Ignore already-closed errors
-        }
+        if (fn) this.runTeardownStep('ws_connect_detach', fn);
+        this.runTeardownStep('ws_connect_close', () => ws.close(1000, closeReason));
       };
 
       const finishErr = (reason: string) => {
@@ -1974,7 +1836,10 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
               let parsed: Record<string, unknown>;
               try {
                 parsed = JSON.parse(txt) as Record<string, unknown>;
-              } catch {
+              } catch (err) {
+                this.recordTransportError('frame_parse_error', 'ws_upstream_json_parse', err, {
+                  emitAudioError: true,
+                });
                 return;
               }
 
@@ -2001,7 +1866,11 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
               if (this.ws !== ws) return;
               this.handleUpstreamEvent(parsed);
             })
-            .catch(() => undefined);
+            .catch((err) => {
+              this.recordTransportError('ws_message_decode_error', 'ws_message_decode', err, {
+                emitAudioError: true,
+              });
+            });
         },
         onClose: (code, reason) => {
           const cleanReason = scrubSecretText(reason || `code ${code}`, creds.apiKey);
@@ -2015,11 +1884,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
           this.ws = null;
           const prevUnbind = this.unbindWs;
           this.unbindWs = null;
-          try {
-            prevUnbind?.();
-          } catch {
-            // Ignore listener detach errors
-          }
+          if (prevUnbind) this.runTeardownStep('ws_onclose_detach', prevUnbind);
           if (this.isTearingDown() || this.lifecycleState === 'reconnecting') {
             return;
           }
@@ -2102,7 +1967,10 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
               data: GEMINI_LIVE_SILENCE_20MS_BASE64,
             }),
           );
-        } catch {
+        } catch (err) {
+          this.recordTransportError('ws_send_error', 'silence_keepalive_send', err, {
+            severity: 'warn',
+          });
           this.stopSilenceKeepaliveLoop();
         }
       }
@@ -2162,7 +2030,8 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
         }),
       );
       return true;
-    } catch {
+    } catch (err) {
+      this.recordTransportError('ws_send_error', 'pcm_audio_send', err, { severity: 'warn' });
       this.stopSilenceKeepaliveLoop();
       return false;
     }
@@ -2233,7 +2102,8 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
             data: GEMINI_LIVE_VAD_PRIME_40MS_BASE64,
           }),
         );
-      } catch {
+      } catch (err) {
+        this.recordTransportError('ws_send_error', 'vad_prime_send', err, { severity: 'warn' });
         break;
       }
     }
@@ -2344,7 +2214,8 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
         }),
       );
       return true;
-    } catch {
+    } catch (err) {
+      this.recordTransportError('ws_send_error', 'video_frame_send', err, { severity: 'warn' });
       return false;
     }
   }
@@ -2387,7 +2258,10 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       this.ws.send(JSON.stringify(payload));
       this.markPendingMidSessionReply();
       return true;
-    } catch {
+    } catch (err) {
+      this.recordTransportError('ws_send_error', 'mid_session_input_send', err, {
+        severity: 'warn',
+      });
       return false;
     }
   }
@@ -2811,7 +2685,11 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
         rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
           ? (rawArgs as Record<string, unknown>)
           : typeof rawArgs === 'string'
-            ? safeParseJsonObject(rawArgs)
+            ? safeParseJsonObject(rawArgs, (err) => {
+                this.recordTransportError('tool_args_parse_error', `tool_args:${name || callId}`, err, {
+                  emitAudioError: true,
+                });
+              })
             : {};
       if (name) {
         void this.executeToolCall(callId, name, args);
@@ -2985,8 +2863,10 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
             result: serialized,
           }),
         );
-      } catch {
-        // Ignore send races on socket close
+      } catch (err) {
+        this.recordTransportError('ws_send_error', `function_result_send:${name}`, err, {
+          severity: 'warn',
+        });
       }
     } finally {
       if (this.activeToolCalls.get(callId) === callState) {
@@ -3421,7 +3301,10 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       try {
         const extras = await this.options.workerBridge.getStageExtras?.(outcome.sessionId);
         openWindowsCount = extras?.openWindows?.length ?? 0;
-      } catch {
+      } catch (err) {
+        this.recordTransportError('stage_extras_error', 'dispatch_or_steer_stage_extras', err, {
+          severity: 'warn',
+        });
         openWindowsCount = 0;
       }
       return {
@@ -3854,6 +3737,12 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
           err instanceof Error ? err.message : 'Failed to switch Live WebRTC session',
           this.activeCreds?.apiKey,
         );
+        this.recordTransportError(
+          'webrtc_switch_error',
+          swap.includesVoiceSwitch ? 'webrtc_voice_switch' : 'webrtc_bootstrap_exit_switch',
+          err,
+          { emitAudioError: !swap.includesVoiceSwitch },
+        );
         if (
           swap.includesBootstrapExit &&
           !this.bootstrapMode &&
@@ -4233,7 +4122,10 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       let nextWs: LiveWebSocketLike;
       try {
         nextWs = this.createWs(wsUrl);
-      } catch {
+      } catch (err) {
+        this.recordTransportError('silent_refresh_error', 'silent_refresh_create_ws', err, {
+          severity: 'warn',
+        });
         resolveRefresh(false);
         return;
       }
@@ -4245,16 +4137,8 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
         clearTimeout(timer);
         const fn = nextUnbind;
         nextUnbind = null;
-        try {
-          fn?.();
-        } catch {
-          // Ignore detach errors
-        }
-        try {
-          nextWs.close(1000, closeReason);
-        } catch {
-          // Ignore already-closed errors
-        }
+        if (fn) this.runTeardownStep('silent_refresh_draft_detach', fn);
+        this.runTeardownStep('silent_refresh_draft_close', () => nextWs.close(1000, closeReason));
       };
 
       const finishFail = () => {
@@ -4297,23 +4181,15 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
 
         const oldUnbind = this.unbindWs;
         this.unbindWs = null;
-        try {
-          oldUnbind?.();
-        } catch {
-          // Ignore detach errors
-        }
+        if (oldUnbind) this.runTeardownStep('silent_refresh_old_detach', oldUnbind);
         if (expectedOldWs.readyState === WS_OPEN_STATE) {
-          try {
-            expectedOldWs.send(JSON.stringify({ event_type: 'interaction.complete' }));
-          } catch {
-            // Ignore close race
-          }
+          this.runTeardownStep('silent_refresh_old_complete', () =>
+            expectedOldWs.send(JSON.stringify({ event_type: 'interaction.complete' })),
+          );
         }
-        try {
-          expectedOldWs.close(1000, closeReason);
-        } catch {
-          // Ignore already-closed errors
-        }
+        this.runTeardownStep('silent_refresh_old_close', () =>
+          expectedOldWs.close(1000, closeReason),
+        );
 
         this.ws = nextWs;
         this.unbindWs = nextUnbind;
@@ -4380,7 +4256,10 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
                   })),
                 }),
               );
-            } catch {
+            } catch (err) {
+              this.recordTransportError('silent_refresh_error', 'silent_refresh_handshake_send', err, {
+                severity: 'warn',
+              });
               finishFail();
             }
           })();
@@ -4393,7 +4272,10 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
               let parsed: Record<string, unknown>;
               try {
                 parsed = JSON.parse(txt) as Record<string, unknown>;
-              } catch {
+              } catch (err) {
+                this.recordTransportError('frame_parse_error', 'silent_refresh_json_parse', err, {
+                  emitAudioError: true,
+                });
                 return;
               }
 
@@ -4415,7 +4297,11 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
               if (this.ws !== nextWs) return;
               this.handleUpstreamEvent(parsed);
             })
-            .catch(() => undefined);
+            .catch((err) => {
+              this.recordTransportError('ws_message_decode_error', 'silent_refresh_decode', err, {
+                emitAudioError: true,
+              });
+            });
         },
         onClose: (code, reason) => {
           if (!settled) {
@@ -4429,11 +4315,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
           this.ws = null;
           const prevUnbind = this.unbindWs;
           this.unbindWs = null;
-          try {
-            prevUnbind?.();
-          } catch {
-            // Ignore detach errors
-          }
+          if (prevUnbind) this.runTeardownStep('silent_refresh_onclose_detach', prevUnbind);
           if (this.isTearingDown() || this.lifecycleState === 'reconnecting') {
             return;
           }
@@ -4800,26 +4682,16 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     this.stopPreConnectFlushTimer();
     const unbind = this.unbindWs;
     this.unbindWs = null;
-    try {
-      unbind?.();
-    } catch {
-      // Ignore listener detach errors
-    }
+    if (unbind) this.runTeardownStep('cleanup_socket_detach', unbind);
     const prev = this.ws;
     this.ws = null;
     if (prev) {
       if (options?.sendComplete && prev.readyState === WS_OPEN_STATE) {
-        try {
-          prev.send(JSON.stringify({ event_type: 'interaction.complete' }));
-        } catch {
-          // Ignore teardown send errors
-        }
+        this.runTeardownStep('cleanup_socket_complete', () =>
+          prev.send(JSON.stringify({ event_type: 'interaction.complete' })),
+        );
       }
-      try {
-        prev.close(1000, 'Detached');
-      } catch {
-        // Ignore already-closed errors
-      }
+      this.runTeardownStep('cleanup_socket_close', () => prev.close(1000, 'Detached'));
     }
   }
 
@@ -4842,11 +4714,10 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     this.modelOutputAudioActive = false;
     this.clearPendingMidSessionReply();
     if (this.externalEventSender) {
-      try {
-        this.externalEventSender({ event_type: 'interaction.complete' });
-      } catch {
-        // Ignore DataChannel teardown race
-      }
+      const sender = this.externalEventSender;
+      this.runTeardownStep('detach_webrtc_complete', () =>
+        sender({ event_type: 'interaction.complete' }),
+      );
       this.externalEventSender = null;
     }
     this.activeTransportKind = 'websocket';

@@ -4,6 +4,7 @@ import type { Hi0SystemControlPatch } from '../system-voice.js';
 import type { LivePreconnectPool } from './live-preconnect-pool.js';
 import type { SharedCapabilityRegistry } from '../shared-capabilities.js';
 import type { ManagedLiveExecutionSnapshot } from '../duplex-sidecar.js';
+import type { LiveTransportDiagnosticEvent } from './live-transport-diagnostics.js';
 
 export type LiveVoiceEngineMode = 'gemini-live-1' | 'gemini-live-duplex-1';
 export type LiveMidSessionInputMode = 'queue' | 'immediate';
@@ -361,6 +362,8 @@ export interface GeminiLiveDuplexTransportOptions {
   maxVideoFrameBytes?: number;
   onToolCall?: (telemetry: GeminiLiveToolCallTelemetry) => void;
   onMilestone?: (milestone: GeminiLiveWorkerMilestone) => void;
+  /** Optional structured transport diagnostic / error sink invoked whenever parse, send, switch, or teardown errors occur. */
+  onError?: (event: LiveTransportDiagnosticEvent) => void;
   sharedCapabilities?: SharedCapabilityRegistry;
   createWebSocket?: (url: string) => LiveWebSocketLike;
   fetchImpl?: typeof fetch;

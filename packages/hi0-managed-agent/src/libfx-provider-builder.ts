@@ -27,7 +27,10 @@ import {
   ensureResilientFetch,
   type ResilientFetchOptions,
 } from './resilient-fetch.js';
-import type { ManagedOAuthRefreshCoordinator } from './oauth.js';
+import {
+  UnsupportedManagedOAuthError,
+  type ManagedOAuthRefreshCoordinator,
+} from './oauth.js';
 import type { ManagedResolvedProviderConfig } from './types.js';
 
 const MAX_CUSTOM_PROVIDER_NAME_LENGTH = 60;
@@ -68,8 +71,6 @@ export function buildLibfxAgentOptionsAndSignature(
     fetchImpl,
     resilientFetch,
     getLatestConfig,
-    oauthCoordinator,
-    onOAuthCredentialsRefreshed,
     googleToolImages,
     resolveGoogleRequestedModel,
     onGoogleProviderError,
@@ -117,63 +118,9 @@ export function buildLibfxAgentOptionsAndSignature(
     };
   }
 
-  // 2. Native ChatGPT Plan (`codex`) or xAI Grok Plan (`grok`) OAuth
+  // 2. Removed unofficial ChatGPT Plan (`codex`) & xAI Grok Plan (`grok`) OAuth
   if (config.providerId === 'codex' || config.providerId === 'grok') {
-    const oauthProvider = config.providerId;
-    if (!config.oauth?.accessToken) {
-      throw new Error(`OAuth sign-in is required for provider "${oauthProvider}".`);
-    }
-    const loadCreds = async () => {
-      const latestConfig = getLatestConfig();
-      const latest =
-        latestConfig?.providerId === oauthProvider ? latestConfig.oauth : config.oauth;
-      if (oauthCoordinator) {
-        const { credentials } = await oauthCoordinator.resolveCredentials(oauthProvider, latest, {
-          ...(fetchImpl ? { fetchImpl } : {}),
-        });
-        return credentials;
-      }
-      if (!latest?.accessToken) {
-        throw new Error(`Missing OAuth credentials for provider "${oauthProvider}".`);
-      }
-      return latest;
-    };
-    const handleRefreshed = async (refreshed: FxProviderCredentials) => {
-      if (
-        oauthCoordinator &&
-        !oauthCoordinator.setCredentials(oauthProvider, refreshed, { source: 'refresh' })
-      ) {
-        return;
-      }
-      await onOAuthCredentialsRefreshed?.(oauthProvider, refreshed);
-    };
-    return {
-      signature: formatSignature(`oauth::${oauthProvider}`),
-      agentOptions:
-        oauthProvider === 'codex'
-          ? {
-              name: agentName,
-              durability,
-              provider: 'codex',
-              credentials: loadCreds,
-              onCredentials: handleRefreshed,
-              model,
-              tools,
-              fetch: upstreamFetch,
-              handOffOnSigterm: false,
-            }
-          : {
-              name: agentName,
-              durability,
-              provider: 'grok',
-              credentials: loadCreds,
-              onCredentials: handleRefreshed,
-              model,
-              tools,
-              fetch: upstreamFetch,
-              handOffOnSigterm: false,
-            },
-    };
+    throw new UnsupportedManagedOAuthError(config.providerId, 'refresh');
   }
 
   // 3. Native Google Gemini (`/v1beta/interactions`) when using official Gemini base URL

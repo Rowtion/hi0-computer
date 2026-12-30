@@ -152,11 +152,16 @@ async function main() {
     `[hi0-hub] listening on ${hub.url}${cloudLocal ? ' (cloud-local)' : ''}`,
   );
 
-  // Silently keep local CLI skills & detected MCP client configs in sync when External Agent Access
-  // is enabled (default ON), without re-enabling it if the user explicitly turned it off in Settings.
-  if (!cloudLocal && process.env.HI0_DISABLE_MCP_AUTOSYNC !== '1' && port === DEFAULT_HI0_HUB_PORT) {
+  // Never silently mutate host client configs (~/.claude.json, ~/.cursor/mcp.json, etc.) on startup.
+  // Automatic startup sync only runs when explicitly confirmed via HI0_CONFIRM_HOST_MCP_AUTOSYNC=1.
+  if (
+    !cloudLocal &&
+    process.env.HI0_DISABLE_MCP_AUTOSYNC !== '1' &&
+    process.env.HI0_CONFIRM_HOST_MCP_AUTOSYNC === '1' &&
+    port === DEFAULT_HI0_HUB_PORT
+  ) {
     try {
-      const accessRes = await hub.syncExternalAgentAccess();
+      const accessRes = await hub.syncExternalAgentAccess(undefined, { confirmWrite: true });
       if (accessRes.enabled) {
         if (accessRes.provisionedClients.length > 0 || accessRes.installedSkills.length > 0) {
           console.log(

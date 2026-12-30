@@ -966,7 +966,7 @@ export function runInit(options: RunInitOptions = {}, deps: Hi0CliDeps = {}): In
       }
       try {
         const osUser = osUsers.resolveOrCreate(id, 'mcp-host');
-        const installed = registry.install(id, { token: osUser.token });
+        const installed = registry.install(id, { token: osUser.token, confirmWrite: true });
         clientResults.push({
           id,
           name: installed.client.name,

@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { memory, type FxAgentHostTool, type FxProviderCredentials } from 'libfx/node';
+import { memory, type FxAgentHostTool } from 'libfx/node';
 import * as publicExports from '../src/index.js';
 import { GoogleToolImageRegistry } from '../src/google-interactions-fetch.js';
 import { buildLibfxAgentOptionsAndSignature } from '../src/libfx-provider-builder.js';
+import {
+  UNSUPPORTED_UNOFFICIAL_OAUTH_ERROR_CODE,
+  UnsupportedManagedOAuthError,
+} from '../src/oauth.js';
 import type { ManagedResolvedProviderConfig } from '../src/types.js';
 
 const SAMPLE_TOOLS: readonly FxAgentHostTool[] = [
@@ -109,93 +113,30 @@ describe('buildLibfxAgentOptionsAndSignature', () => {
     });
   });
 
-  describe('OAuth branch (codex and grok)', () => {
-    it('builds codex and grok options, reads latest credentials dynamically, and propagates refreshes', async () => {
-      const initialCreds: FxProviderCredentials = {
-        accessToken: 'tok-initial',
-        refreshToken: 'ref-initial',
-      };
-      const rotatedCreds: FxProviderCredentials = {
-        accessToken: 'tok-rotated',
-        refreshToken: 'ref-rotated',
-      };
-      const baseCodexConfig: ManagedResolvedProviderConfig = {
-        providerId: 'codex',
-        model: 'gpt-5.3-codex',
-        baseUrl: '',
-        effortMode: 'auto_fast',
-        oauth: rotatedCreds,
-      };
-      let latestConfig: ManagedResolvedProviderConfig | null = baseCodexConfig;
-      const refreshCalls: Array<{ providerId: 'codex' | 'grok'; creds: FxProviderCredentials }> =
-        [];
-
-      const codexResult = buildLibfxAgentOptionsAndSignature(
-        makeBaseParams({
-          config: {
-            providerId: 'codex',
-            model: 'gpt-5.3-codex',
-            baseUrl: '',
-            effortMode: 'auto_fast',
-            oauth: initialCreds,
-          },
-          getLatestConfig: () => latestConfig,
-          onOAuthCredentialsRefreshed: (providerId, creds) => {
-            refreshCalls.push({ providerId, creds });
-          },
-        }),
+  describe('Removed unofficial OAuth branch (codex and grok)', () => {
+    it('rejects codex and grok with structured UnsupportedManagedOAuthError directing to official paths', () => {
+      assert.throws(
+        () =>
+          buildLibfxAgentOptionsAndSignature(
+            makeBaseParams({
+              config: {
+                providerId: 'codex',
+                model: 'gpt-5.3-codex',
+                baseUrl: '',
+                effortMode: 'auto_fast',
+                oauth: { accessToken: 'tok-initial', refreshToken: 'ref-initial' },
+              },
+            }),
+          ),
+        (err: unknown) => {
+          assert.ok(err instanceof UnsupportedManagedOAuthError);
+          assert.equal(err.code, UNSUPPORTED_UNOFFICIAL_OAUTH_ERROR_CODE);
+          assert.equal(err.statusCode, 410);
+          assert.match(err.message, /codex app-server/i);
+          return true;
+        },
       );
 
-      assert.equal(codexResult.signature, `oauth::codex::${EXPECTED_TOOL_KEY}`);
-      assert.equal(codexResult.agentOptions.provider, 'codex');
-      if (codexResult.agentOptions.provider === 'codex') {
-        assert.equal(typeof codexResult.agentOptions.credentials, 'function');
-        const loaded = await (
-          codexResult.agentOptions.credentials as () => Promise<FxProviderCredentials>
-        )();
-        assert.deepEqual(loaded, rotatedCreds);
-
-        const refreshed: FxProviderCredentials = { accessToken: 'tok-new' };
-        await (
-          codexResult.agentOptions.onCredentials as (
-            credentials: FxProviderCredentials,
-          ) => Promise<void>
-        )?.(refreshed);
-        assert.deepEqual(refreshCalls, [{ providerId: 'codex', creds: refreshed }]);
-
-        // Missing accessToken in latest config should throw the dynamic error
-        latestConfig = {
-          ...baseCodexConfig,
-          oauth: { accessToken: '' },
-        };
-        await assert.rejects(
-          () =>
-            (codexResult.agentOptions.credentials as () => Promise<FxProviderCredentials>)(),
-          { message: 'Missing OAuth credentials for provider "codex".' },
-        );
-      }
-
-      const grokSidecarResult = buildLibfxAgentOptionsAndSignature(
-        makeBaseParams({
-          config: {
-            providerId: 'grok',
-            model: 'grok-4',
-            baseUrl: '',
-            effortMode: 'auto_fast',
-            oauth: initialCreds,
-          },
-          agentName: 'hi0-duplex-sidecar',
-          tools: [],
-          signaturePrefix: 'sidecar::',
-          includeToolKeyInSignature: false,
-          customProviderNamePrefix: 'hi0_sidecar_',
-        }),
-      );
-      assert.equal(grokSidecarResult.signature, 'sidecar::oauth::grok');
-      assert.equal(grokSidecarResult.agentOptions.provider, 'grok');
-    });
-
-    it('throws exact error when initial OAuth sign-in is missing', () => {
       assert.throws(
         () =>
           buildLibfxAgentOptionsAndSignature(
@@ -209,7 +150,13 @@ describe('buildLibfxAgentOptionsAndSignature', () => {
               },
             }),
           ),
-        { message: 'OAuth sign-in is required for provider "grok".' },
+        (err: unknown) => {
+          assert.ok(err instanceof UnsupportedManagedOAuthError);
+          assert.equal(err.code, UNSUPPORTED_UNOFFICIAL_OAUTH_ERROR_CODE);
+          assert.equal(err.statusCode, 410);
+          assert.match(err.message, /official xAI API key/i);
+          return true;
+        },
       );
     });
   });

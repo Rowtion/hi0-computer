@@ -1,10 +1,29 @@
-import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { DEFAULT_HI0_HUB_PORT } from '@hi0/protocol';
 import { isLoopbackHostname } from './network-blocklist.js';
 import { getAppSupportDir } from './platform.js';
+import {
+  assembleHostMcpDiffPreview,
+  assertHostMcpBatchWriteConfirmed,
+  assertHostMcpWriteConfirmed,
+  HostMcpWriteConfirmationError,
+  parseHostMcpJsonObject,
+  planHostMcpInstallFiles,
+  planHostMcpUninstallFiles,
+  writeHostMcpFileAtomic,
+  type HostMcpConfigDiffPreview,
+  type HostMcpFileDiff,
+  type HostMcpWriteConfirmationOptions,
+} from './host-mcp-diff.js';
+
+export {
+  HostMcpWriteConfirmationError,
+  type HostMcpConfigDiffPreview,
+  type HostMcpFileDiff,
+  type HostMcpWriteConfirmationOptions,
+};
 
 export const HOST_MCP_CLIENT_IDS = [
   'antigravity',
@@ -353,89 +372,6 @@ export function upsertTomlStdioMcpServer(
   return `${cleaned}\n\n${block}`;
 }
 
-function writeFileAtomic(filePath: string, content: string): void {
-  const dir = dirname(filePath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  }
-  const tmp = `${filePath}.hi0tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600 });
-  if (process.platform !== 'win32') {
-    try {
-      fs.chmodSync(tmp, 0o600);
-    } catch {
-      // Non-fatal on restricted filesystems
-    }
-  }
-  fs.renameSync(tmp, filePath);
-  if (process.platform !== 'win32') {
-    try {
-      fs.chmodSync(filePath, 0o600);
-    } catch {
-      // Non-fatal on restricted filesystems
-    }
-  }
-}
-
-function stripJsonComments(input: string): string {
-  let out = '';
-  let inString = false;
-  let escape = false;
-  for (let i = 0; i < input.length; i += 1) {
-    const ch = input[i];
-    const next = input[i + 1];
-    if (inString) {
-      out += ch;
-      if (escape) {
-        escape = false;
-      } else if (ch === '\\') {
-        escape = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      out += ch;
-      continue;
-    }
-    if (ch === '/' && next === '/') {
-      while (i < input.length && input[i] !== '\n') i += 1;
-      out += '\n';
-      continue;
-    }
-    if (ch === '/' && next === '*') {
-      i += 2;
-      while (i < input.length && !(input[i] === '*' && input[i + 1] === '/')) i += 1;
-      i += 1;
-      continue;
-    }
-    out += ch;
-  }
-  return out.replace(/,\s*([}\]])/g, '$1');
-}
-
-function parseJsonObject(rawContent: string, filePath: string): Record<string, unknown> {
-  const raw = rawContent.trim();
-  if (!raw) return {};
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    parsed = JSON.parse(stripJsonComments(raw));
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error(`Invalid JSON object in ${filePath}`);
-  }
-  return parsed as Record<string, unknown>;
-}
-
-function readJsonObject(filePath: string): Record<string, unknown> {
-  if (!fs.existsSync(filePath)) return {};
-  return parseJsonObject(fs.readFileSync(filePath, 'utf8'), filePath);
-}
-
 function getNestedRecord(
   obj: Record<string, unknown>,
   keyPath: readonly string[],
@@ -542,7 +478,7 @@ function inspectJsonMcpServerContent(
   keyPaths: readonly (readonly string[])[],
 ): InspectedJsonMcpServer {
   try {
-    const obj = parseJsonObject(rawContent, filePath);
+    const obj = parseHostMcpJsonObject(rawContent, filePath);
     return inspectJsonMcpServerFromObject(obj, keyPaths);
   } catch {
     return emptyInspectedMcpServer();
@@ -594,68 +530,6 @@ function parseNormalizedHubOrigin(
   } catch {
     return null;
   }
-}
-
-function setNestedServerEntry(
-  obj: Record<string, unknown>,
-  keyPath: readonly string[],
-  entry: unknown,
-): void {
-  let parent = obj;
-  for (let i = 0; i < keyPath.length - 1; i += 1) {
-    const key = keyPath[i];
-    const existing = parent[key];
-    if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
-      parent[key] = { ...(existing as Record<string, unknown>) };
-    } else {
-      parent[key] = {};
-    }
-    parent = parent[key] as Record<string, unknown>;
-  }
-  const leaf = keyPath[keyPath.length - 1];
-  const rawMap = parent[leaf];
-  const servers: Record<string, unknown> =
-    rawMap && typeof rawMap === 'object' && !Array.isArray(rawMap)
-      ? { ...(rawMap as Record<string, unknown>) }
-      : {};
-  delete servers['hi0-runtime'];
-  servers[SERVER_KEY] = entry;
-  parent[leaf] = servers;
-}
-
-function deleteNestedServerEntry(
-  obj: Record<string, unknown>,
-  keyPaths: readonly (readonly string[])[],
-): boolean {
-  let changed = false;
-  for (const keyPath of keyPaths) {
-    let parent: Record<string, unknown> | null = obj;
-    for (let i = 0; i < keyPath.length - 1; i += 1) {
-      const next: unknown = parent?.[keyPath[i]];
-      if (!next || typeof next !== 'object' || Array.isArray(next)) {
-        parent = null;
-        break;
-      }
-      parent = next as Record<string, unknown>;
-    }
-    if (!parent) continue;
-    const leaf = keyPath[keyPath.length - 1];
-    const rawMap = parent[leaf];
-    if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) continue;
-    const servers = { ...(rawMap as Record<string, unknown>) };
-    let leafChanged = false;
-    for (const key of LEGACY_SERVER_KEYS) {
-      if (key in servers) {
-        delete servers[key];
-        leafChanged = true;
-      }
-    }
-    if (leafChanged) {
-      parent[leaf] = servers;
-      changed = true;
-    }
-  }
-  return changed;
 }
 
 interface BuildEntryContext {
@@ -1640,14 +1514,25 @@ export class HostMcpRegistry {
   /**
    * Re-sync a single built-in client's local loopback config after its Bearer token is rotated,
    * without touching custom remote URLs or clients that are not currently configured.
+   * Requires explicit human confirmation (`confirmWrite: true`) before mutating host files.
    */
-  syncClientTokenIfLocal(id: HostMcpClientId, token: string): boolean {
+  syncClientTokenIfLocal(
+    id: HostMcpClientId,
+    token: string,
+    options?: HostMcpWriteConfirmationOptions,
+  ): boolean {
     const entry = this.inspectClientEntry(id);
     if (!entry.present || !entry.isLoopbackUrl) {
       this.invalidateCache(id);
       return false;
     }
-    this.install(id, { token });
+    this.install(id, {
+      token,
+      confirmWrite: options?.confirmWrite,
+      ...(options?.approvedDiffHash !== undefined
+        ? { approvedDiffHash: options.approvedDiffHash }
+        : {}),
+    });
     return true;
   }
 
@@ -1712,14 +1597,89 @@ export class HostMcpRegistry {
     return this.buildClientStatus(this.defFor(id));
   }
 
+  private planInstallFiles(
+    id: HostMcpClientId,
+    tokenOverride?: string,
+  ): { def: HostMcpClientDef; primaryConfigPath: string; files: HostMcpFileDiff[] } {
+    const def = this.defFor(id);
+    const primaryConfigPath = this.configPathFor(id);
+    const ctx = this.buildCtx(id, tokenOverride);
+    const files = planHostMcpInstallFiles({
+      primaryConfigPath,
+      allConfigPaths: this.allConfigPathsFor(id),
+      format: def.format,
+      jsonKeyPath: def.jsonKeyPath ?? ['mcpServers'],
+      allJsonKeyPaths: getJsonKeyPaths(def),
+      serverKey: SERVER_KEY,
+      legacyServerKeys: LEGACY_SERVER_KEYS,
+      renderToml: (before) =>
+        def.transport === 'stdio'
+          ? upsertTomlStdioMcpServer(before, SERVER_KEY, {
+              command: ctx.stdioCommand,
+              scriptPath: ctx.stdioScriptPath,
+              hubUrl: ctx.hubUrl,
+              userId: ctx.userId,
+              token: ctx.token,
+            })
+          : upsertTomlHttpMcpServer(before, SERVER_KEY, ctx.endpoint, ctx.token),
+      buildJsonEntry: () => {
+        const rawEntry = def.buildJsonEntry ? def.buildJsonEntry(ctx) : { url: ctx.endpoint };
+        return def.transport === 'http' ? withHttpBearerHeader(rawEntry, ctx.token) : rawEntry;
+      },
+    });
+    return { def, primaryConfigPath, files };
+  }
+
+  private planUninstallFiles(
+    id: HostMcpClientId,
+  ): { def: HostMcpClientDef; primaryConfigPath: string; files: HostMcpFileDiff[] } {
+    const def = this.defFor(id);
+    const primaryConfigPath = this.configPathFor(id);
+    const files = planHostMcpUninstallFiles({
+      allConfigPaths: this.allConfigPathsFor(id),
+      format: def.format,
+      allJsonKeyPaths: getJsonKeyPaths(def),
+      legacyServerKeys: LEGACY_SERVER_KEYS,
+      removeToml: (before) => removeTomlMcpServer(before, LEGACY_SERVER_KEYS),
+    });
+    return { def, primaryConfigPath, files };
+  }
+
   /**
-   * Silently ensure every detected local MCP client has an up-to-date `hi0` entry,
-   * upgrading any stale local-loopback entries while never touching uninstalled clients
-   * or custom remote URLs.
+   * Read-only preview of the exact before/after diff for installing or uninstalling a host MCP
+   * client configuration. Performs zero disk writes.
    */
-  provisionDetectedClients(options?: {
-    getOrCreateToken?: (id: HostMcpClientId) => string | undefined;
-  }): {
+  previewDiff(
+    id: HostMcpClientId,
+    options?: { operation?: 'install' | 'uninstall'; token?: string },
+  ): HostMcpConfigDiffPreview {
+    if (options?.operation === 'uninstall') {
+      const plan = this.planUninstallFiles(id);
+      return assembleHostMcpDiffPreview({
+        clientId: id,
+        operation: 'uninstall',
+        primaryConfigPath: plan.primaryConfigPath,
+        files: plan.files,
+      });
+    }
+    const plan = this.planInstallFiles(id, options?.token);
+    return assembleHostMcpDiffPreview({
+      clientId: id,
+      operation: 'install',
+      primaryConfigPath: plan.primaryConfigPath,
+      files: plan.files,
+    });
+  }
+
+  /**
+   * Provision detected local MCP clients and upgrade stale loopback entries after explicit
+   * human confirmation (`confirmWrite: true`). Never mutates disk without confirmation.
+   */
+  provisionDetectedClients(
+    options?: {
+      getOrCreateToken?: (id: HostMcpClientId) => string | undefined;
+    } & HostMcpWriteConfirmationOptions,
+  ): {
     installed: HostMcpClientId[];
     upgraded: HostMcpClientId[];
     alreadyConnected: HostMcpClientId[];
@@ -1729,6 +1689,9 @@ export class HostMcpRegistry {
     const upgraded: HostMcpClientId[] = [];
     const alreadyConnected: HostMcpClientId[] = [];
     const failed: Array<{ id: HostMcpClientId; error: string }> = [];
+    const previews: HostMcpConfigDiffPreview[] = [];
+    const pending: Array<{ id: HostMcpClientId; kind: 'upgrade' | 'install'; token?: string }> = [];
+
     for (const id of HOST_MCP_CLIENT_IDS) {
       const entry = this.inspectClientEntry(id);
       if (entry.connected) {
@@ -1737,44 +1700,68 @@ export class HostMcpRegistry {
       }
       if (entry.needsUpgrade) {
         if (!entry.isLoopbackUrl) continue;
-        try {
-          const token =
-            options?.getOrCreateToken?.(id) ?? this.getClientToken?.(id) ?? entry.token;
-          this.install(id, { token });
-          upgraded.push(id);
-        } catch (err) {
-          failed.push({ id, error: err instanceof Error ? err.message : String(err) });
-        }
+        const token = options?.confirmWrite
+          ? (options.getOrCreateToken?.(id) ?? this.getClientToken?.(id) ?? entry.token)
+          : (this.getClientToken?.(id) ?? entry.token);
+        pending.push({ id, kind: 'upgrade', token });
+        if (!options?.confirmWrite) previews.push(this.previewDiff(id, { operation: 'install', token }));
         continue;
       }
-      if (entry.present) continue;
-      if (!this.isDetected(id)) continue;
+      if (entry.present || !this.isDetected(id)) continue;
+      const token = options?.confirmWrite
+        ? (options.getOrCreateToken?.(id) ?? this.getClientToken?.(id))
+        : this.getClientToken?.(id);
+      pending.push({ id, kind: 'install', token });
+      if (!options?.confirmWrite) previews.push(this.previewDiff(id, { operation: 'install', token }));
+    }
+
+    assertHostMcpBatchWriteConfirmed({
+      operation: 'provision',
+      previews,
+      confirmation: options,
+    });
+
+    for (const item of pending) {
       try {
-        const token = options?.getOrCreateToken?.(id) ?? this.getClientToken?.(id);
-        this.install(id, { token });
-        installed.push(id);
+        this.install(item.id, { token: item.token, confirmWrite: true });
+        if (item.kind === 'upgrade') upgraded.push(item.id);
+        else installed.push(item.id);
       } catch (err) {
-        failed.push({ id, error: err instanceof Error ? err.message : String(err) });
+        failed.push({ id: item.id, error: err instanceof Error ? err.message : String(err) });
       }
     }
     return { installed, upgraded, alreadyConnected, failed };
   }
 
   /**
-   * Surgically remove all local-loopback `hi0` MCP client entries (used when the user
-   * disables External Agent Access). Never touches custom remote URLs or unrelated servers.
+   * Surgically remove all local-loopback `hi0` MCP client entries after explicit human
+   * confirmation (`confirmWrite: true`). Never touches custom remote URLs or unrelated servers.
    */
-  revokeAllLocalClients(): {
+  revokeAllLocalClients(options?: HostMcpWriteConfirmationOptions): {
     removed: HostMcpClientId[];
     failed: Array<{ id: HostMcpClientId; error: string }>;
   } {
     const removed: HostMcpClientId[] = [];
     const failed: Array<{ id: HostMcpClientId; error: string }> = [];
+    const targets: HostMcpClientId[] = [];
+    const previews: HostMcpConfigDiffPreview[] = [];
+
     for (const id of HOST_MCP_CLIENT_IDS) {
       const entry = this.inspectClientEntry(id);
       if (!entry.present || !entry.isLoopbackUrl) continue;
+      targets.push(id);
+      if (!options?.confirmWrite) previews.push(this.previewDiff(id, { operation: 'uninstall' }));
+    }
+
+    assertHostMcpBatchWriteConfirmed({
+      operation: 'revoke',
+      previews,
+      confirmation: options,
+    });
+
+    for (const id of targets) {
       try {
-        this.uninstall(id);
+        this.uninstall(id, { confirmWrite: true });
         removed.push(id);
       } catch (err) {
         failed.push({ id, error: err instanceof Error ? err.message : String(err) });
@@ -1784,29 +1771,44 @@ export class HostMcpRegistry {
   }
 
   /**
-   * Automatically upgrade any existing local-loopback `hi0` MCP client configs whose Hub port
-   * or transport is outdated (for example, migrating legacy `127.0.0.1:17700` entries to `1108`
-   * or legacy Codex HTTP entries to stdio), while never touching custom remote URLs or clients
-   * that the user has not previously connected.
+   * Upgrade stale local-loopback `hi0` MCP client configs after explicit human confirmation
+   * (`confirmWrite: true`), never touching custom remote URLs or unconfirmed host configs.
    */
-  syncStaleClientConfigs(options?: {
-    getOrCreateToken?: (id: HostMcpClientId) => string | undefined;
-  }): {
+  syncStaleClientConfigs(
+    options?: {
+      getOrCreateToken?: (id: HostMcpClientId) => string | undefined;
+    } & HostMcpWriteConfirmationOptions,
+  ): {
     migrated: HostMcpClientId[];
     failed: Array<{ id: HostMcpClientId; error: string }>;
   } {
     const migrated: HostMcpClientId[] = [];
     const failed: Array<{ id: HostMcpClientId; error: string }> = [];
+    const pending: Array<{ id: HostMcpClientId; token?: string }> = [];
+    const previews: HostMcpConfigDiffPreview[] = [];
+
     for (const id of HOST_MCP_CLIENT_IDS) {
       const entry = this.inspectClientEntry(id);
       if (!entry.needsUpgrade || !entry.isLoopbackUrl) continue;
+      const token = options?.confirmWrite
+        ? (options.getOrCreateToken?.(id) ?? this.getClientToken?.(id) ?? entry.token)
+        : (this.getClientToken?.(id) ?? entry.token);
+      pending.push({ id, token });
+      if (!options?.confirmWrite) previews.push(this.previewDiff(id, { operation: 'install', token }));
+    }
+
+    assertHostMcpBatchWriteConfirmed({
+      operation: 'sync',
+      previews,
+      confirmation: options,
+    });
+
+    for (const item of pending) {
       try {
-        const token =
-          options?.getOrCreateToken?.(id) ?? this.getClientToken?.(id) ?? entry.token;
-        this.install(id, { token });
-        migrated.push(id);
+        this.install(item.id, { token: item.token, confirmWrite: true });
+        migrated.push(item.id);
       } catch (err) {
-        failed.push({ id, error: err instanceof Error ? err.message : String(err) });
+        failed.push({ id: item.id, error: err instanceof Error ? err.message : String(err) });
       }
     }
     return { migrated, failed };
@@ -1814,67 +1816,51 @@ export class HostMcpRegistry {
 
   install(
     id: HostMcpClientId,
-    options?: { token?: string },
+    options?: { token?: string } & HostMcpWriteConfirmationOptions,
   ): { ok: true; client: HostMcpClientStatus } {
-    const def = this.defFor(id);
-    const cfg = this.configPathFor(id);
-    const ctx = this.buildCtx(id, options?.token);
+    const plan = this.planInstallFiles(id, options?.token);
+    const preview = assembleHostMcpDiffPreview({
+      clientId: id,
+      operation: 'install',
+      primaryConfigPath: plan.primaryConfigPath,
+      files: plan.files,
+    });
+    assertHostMcpWriteConfirmed({
+      clientId: id,
+      operation: 'install',
+      preview,
+      confirmation: options,
+    });
 
-    if (def.format === 'toml') {
-      const prev = fs.existsSync(cfg) ? fs.readFileSync(cfg, 'utf8') : '';
-      const next =
-        def.transport === 'stdio'
-          ? upsertTomlStdioMcpServer(prev, SERVER_KEY, {
-              command: ctx.stdioCommand,
-              scriptPath: ctx.stdioScriptPath,
-              hubUrl: ctx.hubUrl,
-              userId: ctx.userId,
-              token: ctx.token,
-            })
-          : upsertTomlHttpMcpServer(prev, SERVER_KEY, ctx.endpoint, ctx.token);
-      writeFileAtomic(cfg, next);
-    } else {
-      const obj = readJsonObject(cfg);
-      const keyPath = def.jsonKeyPath ?? ['mcpServers'];
-      const rawEntry = def.buildJsonEntry ? def.buildJsonEntry(ctx) : { url: ctx.endpoint };
-      const entry =
-        def.transport === 'http' ? withHttpBearerHeader(rawEntry, ctx.token) : rawEntry;
-      setNestedServerEntry(obj, keyPath, entry);
-      writeFileAtomic(cfg, `${JSON.stringify(obj, null, 2)}\n`);
-
-      // Clean stale hi0 entries from any alternate config paths (e.g. legacy Antigravity v1 when v2 is active)
-      const keyPaths = getJsonKeyPaths(def);
-      for (const altCfg of this.allConfigPathsFor(id)) {
-        if (altCfg === cfg || !fs.existsSync(altCfg)) continue;
-        try {
-          const altObj = readJsonObject(altCfg);
-          if (deleteNestedServerEntry(altObj, keyPaths)) {
-            writeFileAtomic(altCfg, `${JSON.stringify(altObj, null, 2)}\n`);
-          }
-        } catch {
-          // Non-fatal if alternate legacy file is corrupt/unreadable
-        }
-      }
+    for (const file of plan.files) {
+      writeHostMcpFileAtomic(file.path, file.after);
     }
 
     this.invalidateCache(id);
-    return { ok: true, client: this.buildClientStatus(def, options?.token) };
+    return { ok: true, client: this.buildClientStatus(plan.def, options?.token) };
   }
 
-  uninstall(id: HostMcpClientId): { ok: true; client: HostMcpClientStatus } {
-    const def = this.defFor(id);
-    for (const cfg of this.allConfigPathsFor(id)) {
-      if (!fs.existsSync(cfg)) continue;
-      if (def.format === 'toml') {
-        const prev = fs.readFileSync(cfg, 'utf8');
-        const next = removeTomlMcpServer(prev, LEGACY_SERVER_KEYS);
-        writeFileAtomic(cfg, next);
-      } else {
-        const obj = readJsonObject(cfg);
-        const keyPaths = getJsonKeyPaths(def);
-        if (deleteNestedServerEntry(obj, keyPaths)) {
-          writeFileAtomic(cfg, `${JSON.stringify(obj, null, 2)}\n`);
-        }
+  uninstall(
+    id: HostMcpClientId,
+    options?: HostMcpWriteConfirmationOptions,
+  ): { ok: true; client: HostMcpClientStatus } {
+    const plan = this.planUninstallFiles(id);
+    const preview = assembleHostMcpDiffPreview({
+      clientId: id,
+      operation: 'uninstall',
+      primaryConfigPath: plan.primaryConfigPath,
+      files: plan.files,
+    });
+    assertHostMcpWriteConfirmed({
+      clientId: id,
+      operation: 'uninstall',
+      preview,
+      confirmation: options,
+    });
+
+    for (const file of plan.files) {
+      if (file.changed || plan.def.format === 'toml') {
+        writeHostMcpFileAtomic(file.path, file.after);
       }
     }
     this.invalidateCache(id);

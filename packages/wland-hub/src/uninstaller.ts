@@ -1188,7 +1188,7 @@ export async function executeUninstall(
       const mcpErrors: string[] = [];
       for (const c of plan.connectedMcpClients) {
         try {
-          registry.uninstall(c.id);
+          registry.uninstall(c.id, { confirmWrite: true });
         } catch (err) {
           mcpErrors.push(`${c.name}: ${err instanceof Error ? err.message : String(err)}`);
         }

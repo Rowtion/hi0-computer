@@ -1,6 +1,9 @@
 import { randomBytes } from 'node:crypto';
 import { listModels, type FxCustomProviderModel, type FxFetch } from 'libfx';
-import { ManagedOAuthRefreshCoordinator } from './oauth.js';
+import {
+  UnsupportedManagedOAuthError,
+  type ManagedOAuthRefreshCoordinator,
+} from './oauth.js';
 import {
   MANAGED_CUSTOM_PROFILE_ID_REGEX,
   MANAGED_PROVIDER_PRESETS,
@@ -889,10 +892,6 @@ export interface ProbeProviderConnectionOptions {
   timeoutMs?: number;
 }
 
-const standaloneProbeOAuthCoordinator = new ManagedOAuthRefreshCoordinator({
-  cacheCredentials: false,
-});
-
 export interface ProbeProviderConnectionResult {
   ok: boolean;
   providerId: ManagedProviderId;
@@ -943,74 +942,20 @@ export async function probeProviderConnection(
     : (input, init) => globalThis.fetch(input, init);
   const timeoutMs = Math.max(500, options.timeoutMs ?? 12_000);
 
-  // 1. OAuth subscription providers (`codex` & `grok`)
+  // 1. Removed unofficial OAuth subscription providers (`codex` & `grok`)
   if (options.providerId === 'codex' || options.providerId === 'grok') {
     const targetModel = requestedModel || preset.defaultModel;
-    const oauth = options.oauthCredentials;
-    if (!oauth?.accessToken) {
-      return {
-        ok: false,
-        providerId: options.providerId,
-        verifiedModel: targetModel,
-        models: fallbackIds,
-        modelInfos: fallbackInfos,
-        latencyMs: Math.max(1, Date.now() - startedAt),
-        stage: 'oauth',
-        error: 'Not signed in. Complete OAuth sign-in first.',
-      };
-    }
-    try {
-      let refreshed: ManagedOAuthCredentials | undefined;
-      if (options.oauthCoordinator) {
-        const resolved = await options.oauthCoordinator.resolveCredentials(
-          options.providerId,
-          oauth,
-          {
-            ...(options.fetchImpl ? { fetchImpl: fetchFn } : {}),
-            timeoutMs,
-          },
-        );
-        if (resolved.refreshed) {
-          refreshed = resolved.credentials;
-        }
-      } else {
-        const shouldRefresh = standaloneProbeOAuthCoordinator.needsRefresh(oauth);
-        if (shouldRefresh) {
-          refreshed = await standaloneProbeOAuthCoordinator.refresh(options.providerId, oauth, {
-            ...(options.fetchImpl ? { fetchImpl: fetchFn } : {}),
-            timeoutMs,
-          });
-        }
-      }
-      return {
-        ok: true,
-        providerId: options.providerId,
-        verifiedModel: targetModel,
-        models: fallbackIds,
-        modelInfos: fallbackInfos,
-        latencyMs: Math.max(1, Date.now() - startedAt),
-        stage: 'oauth',
-        ...(refreshed ? { refreshedCredentials: refreshed } : {}),
-      };
-    } catch (err) {
-      const rawErr =
-        err instanceof Error
-          ? err.message
-          : 'OAuth credential refresh failed. Please sign in again.';
-      let safeErr = redactSecretText(rawErr);
-      if (oauth.accessToken) safeErr = safeErr.split(oauth.accessToken).join('[REDACTED]');
-      if (oauth.refreshToken) safeErr = safeErr.split(oauth.refreshToken).join('[REDACTED]');
-      return {
-        ok: false,
-        providerId: options.providerId,
-        verifiedModel: targetModel,
-        models: fallbackIds,
-        modelInfos: fallbackInfos,
-        latencyMs: Math.max(1, Date.now() - startedAt),
-        stage: 'oauth',
-        error: safeErr,
-      };
-    }
+    const unsupportedErr = new UnsupportedManagedOAuthError(options.providerId, 'refresh');
+    return {
+      ok: false,
+      providerId: options.providerId,
+      verifiedModel: targetModel,
+      models: fallbackIds,
+      modelInfos: fallbackInfos,
+      latencyMs: Math.max(1, Date.now() - startedAt),
+      stage: 'oauth',
+      error: unsupportedErr.message,
+    };
   }
 
   // 2. Vercel AI Gateway (Stage 1: catalog + Stage 2: POST /v1/chat/completions 1-token test)

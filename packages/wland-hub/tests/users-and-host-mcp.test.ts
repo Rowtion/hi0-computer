@@ -256,7 +256,7 @@ test('HostMcpRegistry strictly converges to 9 Tier-1 clients, creates zero .hi0.
     // Install all 9 with tokens -> zero .hi0.bak litter created
     for (const id of HOST_MCP_CLIENT_IDS) {
       const token = `hi0_u_test_${id.replace(/-/g, '')}`;
-      const res = reg.install(id, { token });
+      const res = reg.install(id, { token, confirmWrite: true });
       assert.equal(res.ok, true);
       assert.equal(res.client.connected, true);
       assert.equal(existsSync(`${res.client.configPath}.hi0.bak`), false);
@@ -331,7 +331,7 @@ test('HostMcpRegistry strictly converges to 9 Tier-1 clients, creates zero .hi0.
 
     // Uninstall all 5 cleanly (still zero .hi0.bak files)
     for (const id of HOST_MCP_CLIENT_IDS) {
-      const res = reg.uninstall(id);
+      const res = reg.uninstall(id, { confirmWrite: true });
       assert.equal(res.client.connected, false);
       assert.equal(existsSync(`${res.client.configPath}.hi0.bak`), false);
     }
@@ -609,7 +609,7 @@ test('P1-4: TOML quoted segment removal, Codex HTTP->stdio install upgrade, dual
     assert.equal(codexBefore.connected, false);
     assert.equal(codexBefore.needsUpgrade, true);
 
-    reg.install('codex', { token: 'hi0_u_codex_upgrade' });
+    reg.install('codex', { token: 'hi0_u_codex_upgrade', confirmWrite: true });
     const codexAfter = reg.getClient('codex')!;
     assert.equal(codexAfter.connected, true);
     assert.equal(codexAfter.needsUpgrade, undefined);
@@ -620,7 +620,7 @@ test('P1-4: TOML quoted segment removal, Codex HTTP->stdio install upgrade, dual
     assert.equal(upgradedToml.includes('url ='), false);
 
     assert.equal(reg.getClient('antigravity')?.connected, true);
-    reg.install('antigravity');
+    reg.install('antigravity', { confirmWrite: true });
     const v2AfterInstall = JSON.parse(readFileSync(join(tmp, '.gemini', 'config', 'mcp_config.json'), 'utf8'));
     const v1AfterInstall = JSON.parse(readFileSync(join(tmp, '.gemini', 'antigravity', 'mcp_config.json'), 'utf8'));
     assert.ok(v2AfterInstall.mcpServers.hi0);
@@ -630,7 +630,7 @@ test('P1-4: TOML quoted segment removal, Codex HTTP->stdio install upgrade, dual
 
     v1AfterInstall.mcpServers.hi0 = { command: '/stale/node', args: ['/stale/stdio.js'] };
     writeFileSync(join(tmp, '.gemini', 'antigravity', 'mcp_config.json'), JSON.stringify(v1AfterInstall), 'utf8');
-    reg.uninstall('antigravity');
+    reg.uninstall('antigravity', { confirmWrite: true });
     assert.equal(reg.getClient('antigravity')?.connected, false);
     const v2AfterUninstall = JSON.parse(readFileSync(join(tmp, '.gemini', 'config', 'mcp_config.json'), 'utf8'));
     const v1AfterUninstall = JSON.parse(readFileSync(join(tmp, '.gemini', 'antigravity', 'mcp_config.json'), 'utf8'));
@@ -811,7 +811,7 @@ test('HostMcpRegistry detects stale legacy port 17700 as needsUpgrade (never con
     assert.equal(cursorBefore.connected, false);
     assert.equal(cursorBefore.needsUpgrade, true);
 
-    const syncRes = reg.syncStaleClientConfigs();
+    const syncRes = reg.syncStaleClientConfigs({ confirmWrite: true });
     assert.deepEqual(syncRes.failed, []);
     assert.deepEqual(syncRes.migrated, ['antigravity', 'codex', 'claude-code']);
 
@@ -904,7 +904,7 @@ test('HostMcpRegistry detects token drift & broken stdio paths as needsUpgrade, 
     assert.equal(reg.getClient('claude-code')?.connected, false);
     assert.equal(reg.getClient('claude-code')?.needsUpgrade, true);
 
-    const healed = reg.syncStaleClientConfigs();
+    const healed = reg.syncStaleClientConfigs({ confirmWrite: true });
     assert.deepEqual(healed.failed, []);
     assert.deepEqual(healed.migrated, ['antigravity', 'claude-code']);
     assert.equal(reg.getClient('antigravity')?.connected, true);
@@ -1062,7 +1062,7 @@ test('Gemini CLI detection is disjoint from Antigravity and preserves ~/.gemini/
     assert.equal(gemReg.getClient('gemini-cli')?.needsUpgrade, true);
 
     // Install writes stdio mcpServers.hi0, removes legacy hi0-runtime, preserves unrelated keys
-    const installed = gemReg.install('gemini-cli', { token: activeToken });
+    const installed = gemReg.install('gemini-cli', { token: activeToken, confirmWrite: true });
     assert.equal(installed.ok, true);
     assert.equal(installed.client.connected, true);
     assert.equal(installed.client.configPath, settingsPath);
@@ -1086,7 +1086,7 @@ test('Gemini CLI detection is disjoint from Antigravity and preserves ~/.gemini/
     activeToken = 'hi0_u_gemini_v2';
     assert.equal(gemReg.getClient('gemini-cli')?.connected, false);
     assert.equal(gemReg.getClient('gemini-cli')?.needsUpgrade, true);
-    const healed = gemReg.syncStaleClientConfigs();
+    const healed = gemReg.syncStaleClientConfigs({ confirmWrite: true });
     assert.deepEqual(healed.migrated, ['gemini-cli']);
     assert.equal(gemReg.getClient('gemini-cli')?.connected, true);
     const afterHeal = JSON.parse(readFileSync(settingsPath, 'utf8'));
@@ -1095,7 +1095,7 @@ test('Gemini CLI detection is disjoint from Antigravity and preserves ~/.gemini/
     // Uninstall removes hi0 and legacy hi0-runtime while preserving all unrelated keys & servers
     afterHeal.mcpServers['hi0-runtime'] = { command: 'legacy' };
     writeFileSync(settingsPath, JSON.stringify(afterHeal, null, 2), 'utf8');
-    const uninstalled = gemReg.uninstall('gemini-cli');
+    const uninstalled = gemReg.uninstall('gemini-cli', { confirmWrite: true });
     assert.equal(uninstalled.ok, true);
     assert.equal(uninstalled.client.connected, false);
     const afterUninstall = JSON.parse(readFileSync(settingsPath, 'utf8'));
@@ -1392,7 +1392,7 @@ test('HostMcpRegistry verifies windsurf, vscode, and opencode detection, install
           JSON.stringify({ [rootKey]: { otherServer: { url: 'http://localhost:9999' } } }, null, 2),
         );
 
-        const installed = reg.install(id, { token: tokens[id] });
+        const installed = reg.install(id, { token: tokens[id], confirmWrite: true });
         assert.equal(installed.ok, true);
         assert.equal(installed.client.configured, true, `${id} should be configured after install on ${platform}`);
         assert.equal(installed.client.connected, true);
@@ -1419,7 +1419,7 @@ test('HostMcpRegistry verifies windsurf, vscode, and opencode detection, install
           assert.equal(hi0Entry.url, `http://127.0.0.1:1108/mcp?user=${id}`);
         }
 
-        const removed = reg.uninstall(id);
+        const removed = reg.uninstall(id, { confirmWrite: true });
         assert.equal(removed.ok, true);
         assert.equal(removed.client.configured, false, `${id} should be unconfigured after uninstall on ${platform}`);
         const afterRemove = JSON.parse(readFileSync(expectedPaths[id], 'utf8')) as Record<

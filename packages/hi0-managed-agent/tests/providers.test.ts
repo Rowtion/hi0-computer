@@ -8,7 +8,11 @@ import {
   parseModelsDevCatalog,
   syncExternalModelCatalog,
 } from '../src/model-catalog.js';
-import { ManagedOAuthSessionManager } from '../src/oauth.js';
+import {
+  ManagedOAuthSessionManager,
+  UNSUPPORTED_UNOFFICIAL_OAUTH_ERROR_CODE,
+  UnsupportedManagedOAuthError,
+} from '../src/oauth.js';
 import {
   MANAGED_PROVIDER_PRESETS,
   fetchProviderModels,
@@ -21,13 +25,6 @@ import {
   probeProviderConnection,
   validateProviderBaseUrl,
 } from '../src/providers.js';
-import type { ManagedOAuthCredentials } from '../src/types.js';
-
-function makeUnsignedJwt(claims: Record<string, unknown>): string {
-  const header = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url');
-  const payload = Buffer.from(JSON.stringify(claims)).toString('base64url');
-  return `${header}.${payload}.sig`;
-}
 
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
@@ -512,122 +509,51 @@ describe('December 2026 Frontier Catalog, Multi-Relay Providers, Live Discovery,
     assert.equal(offlineSync, null);
   });
 
-  it('manages ChatGPT PKCE, Grok Device sign-in, OAuth token refresh probe, and disconnect', async () => {
-    const saved = new Map<string, ManagedOAuthCredentials>();
-    let grokPollAttempts = 0;
-
-    const freshChatgptJwt = makeUnsignedJwt({
-      'https://api.openai.com/auth': { chatgpt_account_id: 'acct_chatgpt_42' },
-      exp: Math.floor((Date.now() + 3600_000) / 1000),
-    });
-
-    const mockOAuthFetch = async (input: string, init?: RequestInit): Promise<Response> => {
-      if (input.endsWith('/oauth/token')) {
-        return new Response(
-          JSON.stringify({
-            access_token: freshChatgptJwt,
-            refresh_token: 'rt_chatgpt_rotated',
-            expires_in: 3600,
-          }),
-          { status: 200, headers: { 'content-type': 'application/json' } },
-        );
-      }
-      if (input.endsWith('/oauth2/device/code')) {
-        return new Response(
-          JSON.stringify({
-            device_code: 'dev_grok_123',
-            user_code: 'ABCD-1234',
-            verification_uri: 'https://accounts.x.ai/device',
-            expires_in: 600,
-            interval: 2,
-          }),
-          { status: 200, headers: { 'content-type': 'application/json' } },
-        );
-      }
-      if (input.endsWith('/oauth2/token')) {
-        const bodyStr = String(init?.body ?? '');
-        if (bodyStr.includes('device_code')) {
-          grokPollAttempts += 1;
-          if (grokPollAttempts === 1) {
-            return new Response(JSON.stringify({ error: 'authorization_pending' }), {
-              status: 400,
-              headers: { 'content-type': 'application/json' },
-            });
-          }
-        }
-        return new Response(
-          JSON.stringify({
-            access_token: 'grok_at_live',
-            refresh_token: 'grok_rt_live',
-            expires_in: 3600,
-          }),
-          { status: 200, headers: { 'content-type': 'application/json' } },
-        );
-      }
-      if (input.includes('x.ai')) {
-        return new Response(
-          JSON.stringify({
-            sub: 'acct_grok_99',
-            user_id: 'acct_grok_99',
-            account_id: 'acct_grok_99',
-          }),
-          { status: 200, headers: { 'content-type': 'application/json' } },
-        );
-      }
-      return new Response('not found', { status: 404 });
-    };
-
+  it('rejects removed unofficial ChatGPT/Grok OAuth flows while keeping disconnect cleanup intact', async () => {
+    const cleared: string[] = [];
     const manager = new ManagedOAuthSessionManager({
-      fetchImpl: mockOAuthFetch,
       sink: {
-        saveOAuthCredentials: (providerId, creds) => {
-          saved.set(providerId, creds);
-        },
         clearOAuthCredentials: (providerId) => {
-          saved.delete(providerId);
+          cleared.push(providerId);
         },
       },
     });
 
-    const codexStart = await manager.start('codex');
-    assert.equal(codexStart.mode, 'pkce');
-    const pendingCodex = manager.getPendingFlow(codexStart.flowId);
-    assert.ok(pendingCodex && pendingCodex.mode === 'pkce');
-    const callbackUrl = `http://localhost:1455/auth/callback?code=auth_code_123&state=${encodeURIComponent(pendingCodex.signIn.state)}`;
-    const codexDone = await manager.complete(codexStart.flowId, {
-      callbackAddress: callbackUrl,
-    });
-    assert.equal(codexDone.status, 'authorized');
-    assert.equal(codexDone.accountId, 'acct_chatgpt_42');
-    assert.equal(saved.get('codex')?.accountId, 'acct_chatgpt_42');
+    await assert.rejects(
+      () => manager.start('codex'),
+      (err: unknown) => {
+        assert.ok(err instanceof UnsupportedManagedOAuthError);
+        assert.equal(err.code, UNSUPPORTED_UNOFFICIAL_OAUTH_ERROR_CODE);
+        assert.match(err.message, /codex app-server/i);
+        return true;
+      },
+    );
 
-    const probeRefreshed = await probeProviderConnection({
+    await assert.rejects(
+      () => manager.start('grok'),
+      (err: unknown) => {
+        assert.ok(err instanceof UnsupportedManagedOAuthError);
+        assert.equal(err.code, UNSUPPORTED_UNOFFICIAL_OAUTH_ERROR_CODE);
+        assert.match(err.message, /official xAI API key/i);
+        return true;
+      },
+    );
+
+    const probeCodex = await probeProviderConnection({
       providerId: 'codex',
       oauthCredentials: {
-        accessToken: freshChatgptJwt,
+        accessToken: 'legacy_jwt',
         refreshToken: 'rt_chatgpt_old',
         accountId: 'acct_chatgpt_42',
         expiresAt: Date.now() + 10_000,
       },
-      fetchImpl: mockOAuthFetch,
     });
-    assert.equal(probeRefreshed.ok, true);
-    assert.equal(probeRefreshed.stage, 'oauth');
-    assert.equal(probeRefreshed.refreshedCredentials?.refreshToken, 'rt_chatgpt_rotated');
-
-    const grokStart = await manager.start('grok');
-    assert.equal(grokStart.mode, 'device');
-    if (grokStart.mode === 'device') {
-      assert.equal(grokStart.userCode, 'ABCD-1234');
-    }
-    const poll1 = await manager.complete(grokStart.flowId);
-    assert.equal(poll1.status, 'pending');
-    const poll2 = await manager.complete(grokStart.flowId);
-    assert.equal(poll2.status, 'authorized');
-    assert.equal(saved.has('grok'), true);
+    assert.equal(probeCodex.ok, false);
+    assert.equal(probeCodex.stage, 'oauth');
+    assert.match(probeCodex.error ?? '', /codex app-server/i);
 
     await manager.disconnect('grok');
-    assert.equal(saved.has('grok'), false);
+    assert.deepEqual(cleared, ['grok']);
   });
 
   it('maps both TimeoutError and AbortError to timeout messages in fetchProviderModels and probeProviderConnection', async () => {

@@ -1,90 +1,68 @@
-import { randomUUID } from 'node:crypto';
 import type { FxFetch } from 'libfx';
-import {
-  finishSignIn as finishChatgptSignIn,
-  pollDeviceSignIn as pollChatgptDeviceSignIn,
-  refreshCredentials as refreshChatgptCredentials,
-  startDeviceSignIn as startChatgptDeviceSignIn,
-  startSignIn as startChatgptSignIn,
-  type ChatgptDeviceSignIn,
-  type ChatgptSignIn,
-} from 'libfx/chatgpt';
-import {
-  finishSignIn as finishGrokSignIn,
-  pollDeviceSignIn as pollGrokDeviceSignIn,
-  refreshCredentials as refreshGrokCredentials,
-  startDeviceSignIn as startGrokDeviceSignIn,
-  startSignIn as startGrokSignIn,
-  type GrokDeviceSignIn,
-  type GrokSignIn,
-} from 'libfx/grok';
 import type { ManagedOAuthCredentials } from './types.js';
 import { createAbortError } from './runtime-utils.js';
-import { redactSecretText } from './secret-redaction.js';
 
 export type ManagedOAuthProviderId = 'codex' | 'grok';
 export type ManagedOAuthFlowMode = 'pkce' | 'device';
 type ManagedOAuthWriteSource = 'sign_in' | 'refresh';
+type ManagedOAuthOperation = 'start' | 'complete' | 'refresh';
 
-const DEFAULT_OAUTH_TIMEOUT_MS = 12_000;
-const DEFAULT_OAUTH_REFRESH_WINDOW_MS = 5 * 60_000;
+export const UNSUPPORTED_UNOFFICIAL_OAUTH_ERROR_CODE = 'UNOFFICIAL_OAUTH_UNSUPPORTED' as const;
 
-function awaitWithCallerSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) {
-    return promise;
-  }
-  if (signal.aborted) {
-    const reason = signal.reason;
-    return Promise.reject(
-      reason instanceof Error ? reason : createAbortError('OAuth request aborted by caller.'),
-    );
-  }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => {
-      const reason = signal.reason;
-      reject(
-        reason instanceof Error ? reason : createAbortError('OAuth request aborted by caller.'),
-      );
+const CODEX_RECOMMENDED_PATH =
+  'Use an official OpenAI API key, or run external Codex inside the isolated Hi0 container via official `codex app-server`.';
+const GROK_RECOMMENDED_PATH =
+  'Use an official xAI API key (or another official provider API key) instead of unofficial consumer OAuth.';
+const DEFAULT_RECOMMENDED_PATH =
+  'Use an official provider API key (Google Gemini, OpenAI, Anthropic, xAI, or Vercel AI Gateway), or run external Codex inside the isolated Hi0 container via official `codex app-server`.';
+
+function buildUnsupportedOAuthMessage(
+  providerId: ManagedOAuthProviderId | 'unknown',
+  operation: ManagedOAuthOperation,
+): { message: string; recommendedPath: string } {
+  if (providerId === 'codex') {
+    return {
+      message: `Unofficial third-party ChatGPT/Codex OAuth (${operation}) has been removed. ${CODEX_RECOMMENDED_PATH}`,
+      recommendedPath: CODEX_RECOMMENDED_PATH,
     };
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      (err) => {
-        signal.removeEventListener('abort', onAbort);
-        reject(err);
-      },
-    );
-  });
+  }
+  if (providerId === 'grok') {
+    return {
+      message: `Unofficial third-party Grok OAuth (${operation}) has been removed. ${GROK_RECOMMENDED_PATH}`,
+      recommendedPath: GROK_RECOMMENDED_PATH,
+    };
+  }
+  return {
+    message: `Unofficial third-party OAuth (${operation}) has been removed. ${DEFAULT_RECOMMENDED_PATH}`,
+    recommendedPath: DEFAULT_RECOMMENDED_PATH,
+  };
 }
 
-function sanitizeOAuthError(
-  err: unknown,
-  credentials?: ManagedOAuthCredentials | null,
-): Error {
-  const rawMessage = err instanceof Error ? err.message : String(err);
-  let safe = redactSecretText(rawMessage);
-  if (credentials?.accessToken) {
-    safe = safe.split(credentials.accessToken).join('[REDACTED]');
+/**
+ * Structured error thrown when a caller attempts to initiate, complete, or refresh
+ * removed unofficial third-party OAuth flows (`libfx/chatgpt` or `libfx/grok`).
+ */
+export class UnsupportedManagedOAuthError extends Error {
+  readonly code = UNSUPPORTED_UNOFFICIAL_OAUTH_ERROR_CODE;
+  readonly statusCode = 410 as const;
+  readonly providerId: ManagedOAuthProviderId | 'unknown';
+  readonly operation: ManagedOAuthOperation;
+  readonly recommendedPath: string;
+
+  constructor(
+    providerId: ManagedOAuthProviderId | 'unknown',
+    operation: ManagedOAuthOperation,
+  ) {
+    const { message, recommendedPath } = buildUnsupportedOAuthMessage(providerId, operation);
+    super(message);
+    this.name = 'UnsupportedManagedOAuthError';
+    this.providerId = providerId;
+    this.operation = operation;
+    this.recommendedPath = recommendedPath;
   }
-  if (credentials?.refreshToken) {
-    safe = safe.split(credentials.refreshToken).join('[REDACTED]');
-  }
-  if (err instanceof Error && safe === err.message) {
-    return err;
-  }
-  const wrapped = new Error(safe);
-  if (err instanceof Error) {
-    wrapped.name = err.name;
-    const errWithCode = err as Error & { code?: unknown; status?: unknown };
-    const wrappedWithCode = wrapped as Error & { code?: unknown; status?: unknown };
-    if (errWithCode.code !== undefined) wrappedWithCode.code = errWithCode.code;
-    if (errWithCode.status !== undefined) wrappedWithCode.status = errWithCode.status;
-  }
-  return wrapped;
 }
+
+const DEFAULT_OAUTH_REFRESH_WINDOW_MS = 5 * 60_000;
 
 function isNewerOrEqualCredentials(
   candidate: ManagedOAuthCredentials,
@@ -143,53 +121,23 @@ interface ManagedOAuthRefreshCoordinatorOptions {
   ) => void | Promise<void>;
 }
 
-interface InflightOAuthRefreshEntry {
-  promise: Promise<ManagedOAuthCredentials>;
-  generation: number;
-}
-
 /**
- * Shared per-provider single-flight OAuth refresh coordinator.
- *
- * Ensures concurrent callers (`ManagedOAuthSessionManager`, `probeProviderConnection`,
- * `ManagedFxDriver`, and `ManagedDuplexSidecar`) share at most one in-flight token
- * refresh per provider, enforce bounded `AbortController` timeouts, isolate individual
- * caller aborts, and propagate refreshed or newly signed-in credentials to subscribers.
+ * Credential state coordinator retained for legacy credential cleanup and
+ * explicit fail-closed rejection of removed unofficial third-party OAuth
+ * flows (`codex` / `grok`).
  */
 export class ManagedOAuthRefreshCoordinator {
-  private readonly fetchFn?: FxFetch;
-  private readonly timeoutMs: number;
   private readonly refreshWindowMs: number;
   private readonly cacheCredentials: boolean;
-  private readonly loadCredentials?: ManagedOAuthRefreshCoordinatorOptions['loadCredentials'];
-  private readonly onCredentialsRefreshed?: ManagedOAuthRefreshCoordinatorOptions['onCredentialsRefreshed'];
-  private readonly inflight = new Map<ManagedOAuthProviderId, InflightOAuthRefreshEntry>();
   private readonly cached = new Map<ManagedOAuthProviderId, ManagedOAuthCredentials>();
   private readonly clearedProviders = new Set<ManagedOAuthProviderId>();
-  private readonly generations = new Map<ManagedOAuthProviderId, number>();
   private readonly listeners = new Set<
     (providerId: ManagedOAuthProviderId, credentials: ManagedOAuthCredentials | null) => void
   >();
 
   constructor(options: ManagedOAuthRefreshCoordinatorOptions = {}) {
-    this.fetchFn = options.fetchImpl
-      ? (input, init) => (options.fetchImpl as FxFetch)(input, init)
-      : undefined;
-    this.timeoutMs = Math.max(1, options.timeoutMs ?? DEFAULT_OAUTH_TIMEOUT_MS);
     this.refreshWindowMs = Math.max(0, options.refreshWindowMs ?? DEFAULT_OAUTH_REFRESH_WINDOW_MS);
     this.cacheCredentials = options.cacheCredentials !== false;
-    this.loadCredentials = options.loadCredentials;
-    this.onCredentialsRefreshed = options.onCredentialsRefreshed;
-  }
-
-  private getGeneration(providerId: ManagedOAuthProviderId): number {
-    return this.generations.get(providerId) ?? 0;
-  }
-
-  private bumpGeneration(providerId: ManagedOAuthProviderId): number {
-    const next = this.getGeneration(providerId) + 1;
-    this.generations.set(providerId, next);
-    return next;
   }
 
   private notify(
@@ -199,8 +147,11 @@ export class ManagedOAuthRefreshCoordinator {
     for (const listener of this.listeners) {
       try {
         listener(providerId, credentials);
-      } catch {
-        // Isolate subscriber errors
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        console.warn(
+          `[hi0-oauth] subscriber listener failed for provider "${providerId}": ${reason}`,
+        );
       }
     }
   }
@@ -246,8 +197,6 @@ export class ManagedOAuthRefreshCoordinator {
     const source = options.source ?? 'sign_in';
     if (source === 'sign_in') {
       this.clearedProviders.delete(providerId);
-      this.bumpGeneration(providerId);
-      this.inflight.delete(providerId);
       if (this.cacheCredentials) {
         this.cached.set(providerId, credentials);
       }
@@ -271,15 +220,13 @@ export class ManagedOAuthRefreshCoordinator {
 
   clearCredentials(providerId: ManagedOAuthProviderId): void {
     this.clearedProviders.add(providerId);
-    this.bumpGeneration(providerId);
-    this.inflight.delete(providerId);
     this.cached.delete(providerId);
     this.notify(providerId, null);
   }
 
   async resolveCredentials(
     providerId: ManagedOAuthProviderId,
-    fallbackCredentials?: ManagedOAuthCredentials | null,
+    _fallbackCredentials?: ManagedOAuthCredentials | null,
     options: {
       forceRefresh?: boolean;
       fetchImpl?: typeof fetch | FxFetch;
@@ -291,33 +238,12 @@ export class ManagedOAuthRefreshCoordinator {
       const reason = options.signal.reason;
       throw reason instanceof Error ? reason : createAbortError('OAuth request aborted by caller.');
     }
-
-    const cached = this.getCredentials(providerId);
-    const loaded = this.loadCredentials ? ((await this.loadCredentials(providerId)) ?? null) : null;
-    const candidate = this.loadCredentials
-      ? pickPreferredCredentials(cached, loaded)
-      : pickPreferredCredentials(cached, fallbackCredentials ?? null);
-
-    if (!candidate?.accessToken) {
-      throw new Error(`Missing OAuth credentials for provider "${providerId}".`);
-    }
-
-    const shouldRefresh = options.forceRefresh === true || this.needsRefresh(candidate);
-    if (!shouldRefresh) {
-      return { credentials: candidate, refreshed: false };
-    }
-
-    const refreshed = await this.refresh(providerId, candidate, {
-      fetchImpl: options.fetchImpl,
-      signal: options.signal,
-      timeoutMs: options.timeoutMs,
-    });
-    return { credentials: refreshed, refreshed: true };
+    throw new UnsupportedManagedOAuthError(providerId, 'refresh');
   }
 
   async refresh(
     providerId: ManagedOAuthProviderId,
-    credentials: ManagedOAuthCredentials,
+    _credentials: ManagedOAuthCredentials,
     options: {
       fetchImpl?: typeof fetch | FxFetch;
       signal?: AbortSignal;
@@ -328,113 +254,27 @@ export class ManagedOAuthRefreshCoordinator {
       const reason = options.signal.reason;
       throw reason instanceof Error ? reason : createAbortError('OAuth refresh aborted by caller.');
     }
-
-    const existing = this.inflight.get(providerId);
-    if (existing) {
-      return awaitWithCallerSignal(existing.promise, options.signal);
-    }
-
-    const startGen = this.getGeneration(providerId);
-    const effectiveTimeoutMs = Math.max(1, options.timeoutMs ?? this.timeoutMs);
-    const fetchFn: FxFetch | undefined = options.fetchImpl
-      ? (input, init) => (options.fetchImpl as FxFetch)(input, init)
-      : this.fetchFn;
-
-    const controller = new AbortController();
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort(
-        new Error(`OAuth token refresh for "${providerId}" timed out after ${effectiveTimeoutMs}ms.`),
-      );
-    }, effectiveTimeoutMs);
-
-    let entry!: InflightOAuthRefreshEntry;
-    const promise = (async () => {
-      try {
-        const reqOpts: { fetch?: FxFetch; signal: AbortSignal } = {
-          ...(fetchFn ? { fetch: fetchFn } : {}),
-          signal: controller.signal,
-        };
-        const refreshed =
-          providerId === 'codex'
-            ? await refreshChatgptCredentials(credentials, reqOpts)
-            : await refreshGrokCredentials(credentials, reqOpts);
-
-        if (this.getGeneration(providerId) === startGen) {
-          const existingCached = this.cacheCredentials ? this.cached.get(providerId) : undefined;
-          const accepted = !existingCached || isNewerOrEqualCredentials(refreshed, existingCached);
-          if (accepted) {
-            if (this.cacheCredentials) {
-              this.cached.set(providerId, refreshed);
-            }
-            await this.onCredentialsRefreshed?.(providerId, refreshed);
-            this.notify(providerId, refreshed);
-          }
-        }
-        return refreshed;
-      } catch (err) {
-        if (timedOut) {
-          throw new Error(
-            `OAuth token refresh for "${providerId}" timed out after ${effectiveTimeoutMs}ms.`,
-          );
-        }
-        throw sanitizeOAuthError(err, credentials);
-      } finally {
-        clearTimeout(timer);
-        if (this.inflight.get(providerId) === entry) {
-          this.inflight.delete(providerId);
-        }
-      }
-    })();
-
-    // Prevent unhandled rejection if the initiating caller aborts before the shared refresh fails.
-    promise.catch(() => {});
-
-    entry = { promise, generation: startGen };
-    this.inflight.set(providerId, entry);
-    return awaitWithCallerSignal(promise, options.signal);
+    throw new UnsupportedManagedOAuthError(providerId, 'refresh');
   }
 }
 
 export type PendingManagedOAuthFlow =
   | {
       flowId: string;
-      providerId: 'codex';
+      providerId: ManagedOAuthProviderId;
       mode: 'pkce';
       url: string;
-      signIn: ChatgptSignIn;
+      redirectUri?: string;
       createdAt: number;
     }
   | {
       flowId: string;
-      providerId: 'codex';
+      providerId: ManagedOAuthProviderId;
       mode: 'device';
       verificationUrl: string;
       userCode: string;
       intervalMs: number;
       expiresAt: number;
-      device: ChatgptDeviceSignIn;
-      createdAt: number;
-    }
-  | {
-      flowId: string;
-      providerId: 'grok';
-      mode: 'pkce';
-      url: string;
-      redirectUri: string;
-      signIn: GrokSignIn;
-      createdAt: number;
-    }
-  | {
-      flowId: string;
-      providerId: 'grok';
-      mode: 'device';
-      verificationUrl: string;
-      userCode: string;
-      intervalMs: number;
-      expiresAt: number;
-      device: GrokDeviceSignIn;
       createdAt: number;
     };
 
@@ -490,259 +330,51 @@ export interface ManagedOAuthManagerOptions {
   coordinator?: ManagedOAuthRefreshCoordinator;
 }
 
-const DEFAULT_FLOW_TTL_MS = 15 * 60_000;
-
+/**
+ * Session manager facade for managed provider OAuth.
+ *
+ * Unofficial third-party ChatGPT (`libfx/chatgpt`) and Grok (`libfx/grok`) OAuth flows
+ * are permanently disabled and reject with `UnsupportedManagedOAuthError`; `disconnect()`
+ * remains available so legacy stored tokens can always be cleared cleanly.
+ */
 export class ManagedOAuthSessionManager {
   private readonly sink?: ManagedOAuthCredentialSink;
-  private readonly fetchFn?: FxFetch;
-  private readonly flowTtlMs: number;
-  private readonly timeoutMs: number;
   private readonly coordinator: ManagedOAuthRefreshCoordinator;
-  private readonly flows = new Map<string, PendingManagedOAuthFlow>();
 
   constructor(options: ManagedOAuthManagerOptions = {}) {
     this.sink = options.sink;
-    this.fetchFn = options.fetchImpl
-      ? (input, init) => (options.fetchImpl as FxFetch)(input, init)
-      : undefined;
-    this.flowTtlMs = Math.max(60_000, options.flowTtlMs ?? DEFAULT_FLOW_TTL_MS);
-    this.timeoutMs = Math.max(1, options.timeoutMs ?? DEFAULT_OAUTH_TIMEOUT_MS);
     this.coordinator =
       options.coordinator ??
       new ManagedOAuthRefreshCoordinator({
-        ...(this.fetchFn ? { fetchImpl: this.fetchFn } : {}),
-        timeoutMs: this.timeoutMs,
+        ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+        ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
       });
   }
 
-  private pruneExpired(now = Date.now()): void {
-    const cutoff = now - this.flowTtlMs;
-    for (const [id, flow] of this.flows.entries()) {
-      const expiredByDevice = flow.mode === 'device' && flow.expiresAt <= now;
-      if (flow.createdAt < cutoff || expiredByDevice) {
-        this.flows.delete(id);
-      }
-    }
-  }
-
-  private async withReqOpts<T>(
-    signal: AbortSignal | undefined,
-    fn: (opts: { fetch?: FxFetch; signal: AbortSignal }) => Promise<T>,
-    timeoutMs = this.timeoutMs,
-  ): Promise<T> {
-    const effectiveTimeoutMs = Math.max(1, timeoutMs);
-    const controller = new AbortController();
-    let timedOut = false;
-    const onParentAbort = () => {
-      controller.abort(signal?.reason);
-    };
-    if (signal) {
-      if (signal.aborted) {
-        controller.abort(signal.reason);
-      } else {
-        signal.addEventListener('abort', onParentAbort, { once: true });
-      }
-    }
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort(new Error(`OAuth request timed out after ${effectiveTimeoutMs}ms.`));
-    }, effectiveTimeoutMs);
-
-    try {
-      return await fn({
-        ...(this.fetchFn ? { fetch: this.fetchFn } : {}),
-        signal: controller.signal,
-      });
-    } catch (err) {
-      if (timedOut) {
-        throw new Error(`OAuth request timed out after ${effectiveTimeoutMs}ms.`);
-      }
-      throw sanitizeOAuthError(err);
-    } finally {
-      clearTimeout(timer);
-      if (signal) {
-        signal.removeEventListener('abort', onParentAbort);
-      }
-    }
-  }
-
-  getPendingFlow(flowId: string): PendingManagedOAuthFlow | null {
-    this.pruneExpired();
-    return this.flows.get(flowId) ?? null;
+  getPendingFlow(_flowId: string): PendingManagedOAuthFlow | null {
+    return null;
   }
 
   async start(
     providerId: ManagedOAuthProviderId,
     options: { mode?: ManagedOAuthFlowMode; signal?: AbortSignal } = {},
   ): Promise<StartManagedOAuthResult> {
-    this.pruneExpired();
-    const flowId = `oauth_${randomUUID()}`;
-    const createdAt = Date.now();
-
-    if (providerId === 'codex') {
-      if (options.mode === 'device') {
-        const device = await this.withReqOpts(options.signal, (opts) =>
-          startChatgptDeviceSignIn(opts),
-        );
-        this.flows.set(flowId, {
-          flowId,
-          providerId: 'codex',
-          mode: 'device',
-          verificationUrl: device.verificationUrl,
-          userCode: device.userCode,
-          intervalMs: device.intervalMs,
-          expiresAt: device.expiresAt,
-          device,
-          createdAt,
-        });
-        return {
-          ok: true,
-          flowId,
-          providerId: 'codex',
-          mode: 'device',
-          verificationUrl: device.verificationUrl,
-          userCode: device.userCode,
-          intervalMs: device.intervalMs,
-          expiresAt: device.expiresAt,
-        };
-      }
-
-      const signIn = await startChatgptSignIn();
-      this.flows.set(flowId, {
-        flowId,
-        providerId: 'codex',
-        mode: 'pkce',
-        url: signIn.url,
-        signIn,
-        createdAt,
-      });
-      return {
-        ok: true,
-        flowId,
-        providerId: 'codex',
-        mode: 'pkce',
-        url: signIn.url,
-      };
+    if (options.signal?.aborted) {
+      const reason = options.signal.reason;
+      throw reason instanceof Error ? reason : createAbortError('OAuth request aborted by caller.');
     }
-
-    // Grok: default to device sign-in with automatic PKCE fallback unless caller explicitly chose 'pkce'.
-    if (options.mode !== 'pkce') {
-      try {
-        const device = await this.withReqOpts(options.signal, (opts) =>
-          startGrokDeviceSignIn(opts),
-        );
-        this.flows.set(flowId, {
-          flowId,
-          providerId: 'grok',
-          mode: 'device',
-          verificationUrl: device.verificationUrl,
-          userCode: device.userCode,
-          intervalMs: device.intervalMs,
-          expiresAt: device.expiresAt,
-          device,
-          createdAt,
-        });
-        return {
-          ok: true,
-          flowId,
-          providerId: 'grok',
-          mode: 'device',
-          verificationUrl: device.verificationUrl,
-          userCode: device.userCode,
-          intervalMs: device.intervalMs,
-          expiresAt: device.expiresAt,
-        };
-      } catch (err) {
-        if (options.mode === 'device') {
-          throw err;
-        }
-        // Fallback to Grok PKCE sign-in if device code issuance is unavailable.
-      }
-    }
-
-    const signIn = await startGrokSignIn();
-    this.flows.set(flowId, {
-      flowId,
-      providerId: 'grok',
-      mode: 'pkce',
-      url: signIn.url,
-      redirectUri: signIn.redirectUri,
-      signIn,
-      createdAt,
-    });
-    return {
-      ok: true,
-      flowId,
-      providerId: 'grok',
-      mode: 'pkce',
-      url: signIn.url,
-      redirectUri: signIn.redirectUri,
-    };
+    throw new UnsupportedManagedOAuthError(providerId, 'start');
   }
 
-  /**
-   * Unified completion entry point for both PKCE callback completion and Device Code polling:
-   * - For `'pkce'` flows, requires `callbackAddress` (the localhost redirect URL pasted by the user).
-   * - For `'device'` flows, polls once and returns `{ status: 'pending' }` or `{ status: 'authorized', credentials }`.
-   */
   async complete(
-    flowId: string,
+    _flowId: string,
     options: { callbackAddress?: string; signal?: AbortSignal } = {},
   ): Promise<CompleteManagedOAuthResult> {
-    this.pruneExpired();
-    const flow = this.flows.get(flowId);
-    if (!flow) {
-      throw new Error('OAuth sign-in session expired or was not found. Start sign-in again.');
+    if (options.signal?.aborted) {
+      const reason = options.signal.reason;
+      throw reason instanceof Error ? reason : createAbortError('OAuth request aborted by caller.');
     }
-
-    if (flow.mode === 'pkce') {
-      const address = (options.callbackAddress ?? '').trim();
-      if (!address) {
-        throw new Error('Callback URL or query string is required to finish PKCE sign-in.');
-      }
-      const creds = await this.withReqOpts(options.signal, (opts) =>
-        flow.providerId === 'codex'
-          ? finishChatgptSignIn(flow.signIn, address, opts)
-          : finishGrokSignIn(flow.signIn, address, opts),
-      );
-
-      await this.sink?.saveOAuthCredentials?.(flow.providerId, creds, { source: 'sign_in' });
-      this.coordinator.setCredentials(flow.providerId, creds, { source: 'sign_in' });
-      this.flows.delete(flowId);
-      return {
-        ok: true,
-        status: 'authorized',
-        providerId: flow.providerId,
-        accountId: creds.accountId ?? null,
-        credentials: creds,
-      };
-    }
-
-    const creds = await this.withReqOpts(options.signal, (opts) =>
-      flow.providerId === 'codex'
-        ? pollChatgptDeviceSignIn(flow.device, opts)
-        : pollGrokDeviceSignIn(flow.device, opts),
-    );
-
-    if (!creds) {
-      return {
-        ok: true,
-        status: 'pending',
-        providerId: flow.providerId,
-        accountId: null,
-      };
-    }
-
-    await this.sink?.saveOAuthCredentials?.(flow.providerId, creds, { source: 'sign_in' });
-    this.coordinator.setCredentials(flow.providerId, creds, { source: 'sign_in' });
-    this.flows.delete(flowId);
-    return {
-      ok: true,
-      status: 'authorized',
-      providerId: flow.providerId,
-      accountId: creds.accountId ?? null,
-      credentials: creds,
-    };
+    throw new UnsupportedManagedOAuthError('unknown', 'complete');
   }
 
   async refresh(
@@ -750,21 +382,10 @@ export class ManagedOAuthSessionManager {
     credentials: ManagedOAuthCredentials,
     options: { signal?: AbortSignal; timeoutMs?: number } = {},
   ): Promise<ManagedOAuthCredentials> {
-    const refreshed = await this.coordinator.refresh(providerId, credentials, {
-      ...(this.fetchFn ? { fetchImpl: this.fetchFn } : {}),
-      signal: options.signal,
-      timeoutMs: options.timeoutMs ?? this.timeoutMs,
-    });
-    await this.sink?.saveOAuthCredentials?.(providerId, refreshed, { source: 'refresh' });
-    return refreshed;
+    return await this.coordinator.refresh(providerId, credentials, options);
   }
 
   async disconnect(providerId: ManagedOAuthProviderId): Promise<void> {
-    for (const [id, flow] of this.flows.entries()) {
-      if (flow.providerId === providerId) {
-        this.flows.delete(id);
-      }
-    }
     this.coordinator.clearCredentials(providerId);
     await this.sink?.clearOAuthCredentials?.(providerId);
   }

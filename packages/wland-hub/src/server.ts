@@ -122,6 +122,7 @@ import {
   getHostMcpWinExecutables,
   getHostMcpWinStorePackagePrefixes,
   HostMcpRegistry,
+  HostMcpWriteConfirmationError,
   isHostMcpClientId,
   type HostMcpClientId,
 } from './host-mcp.js';
@@ -1646,7 +1647,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
     };
   }
 
-  async function syncExternalAgentAccess(enabledOverride?: boolean): Promise<ExternalAgentAccessStatus> {
+  async function syncExternalAgentAccess(
+    enabledOverride?: boolean,
+    syncOptions?: { confirmWrite?: boolean },
+  ): Promise<ExternalAgentAccessStatus> {
     const nextEnabled =
       typeof enabledOverride === 'boolean'
         ? enabledOverride
@@ -1661,7 +1665,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       });
     }
     const skipReason = getHostExternalSyncSkipReason();
-    if (skipReason) {
+    if (skipReason || syncOptions?.confirmWrite !== true) {
       if (!nextEnabled) {
         recentMcpClients.clear();
       }
@@ -1673,6 +1677,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     if (nextEnabled) {
       registry.provisionDetectedClients({
         getOrCreateToken: (id) => osUsers.resolveOrCreate(id, 'mcp-host').token,
+        confirmWrite: true,
       });
       try {
         installHi0Skill({
@@ -1685,7 +1690,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return collectExternalAgentAccessSnapshot();
     }
 
-    const revoked = registry.revokeAllLocalClients();
+    const revoked = registry.revokeAllLocalClients({ confirmWrite: true });
     const skillRemoval = removeHi0Skills(homeDir);
     recentMcpClients.clear();
     return collectExternalAgentAccessSnapshot({
@@ -1694,13 +1699,15 @@ export async function createHubServer(options: HubServerOptions = {}) {
     });
   }
 
-  function syncStaleMcpClients(): {
+  function syncStaleMcpClients(syncOptions?: { confirmWrite?: boolean }): {
     migrated: HostMcpClientId[];
     failed: Array<{ id: HostMcpClientId; error: string }>;
   } {
+    if (syncOptions?.confirmWrite !== true) return { migrated: [], failed: [] };
     const registry = getHostMcpRegistry();
     const res = registry.syncStaleClientConfigs({
       getOrCreateToken: (id) => osUsers.resolveOrCreate(id, 'mcp-host').token,
+      confirmWrite: true,
     });
     for (const clientId of res.migrated) {
       try {
@@ -2639,7 +2646,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     getSystemPreferences: () => systemPreferences,
     saveSystemPreferences,
     getExternalAgentAccessStatus: () => collectExternalAgentAccessSnapshot(),
-    setExternalAgentAccess: (enabled) => syncExternalAgentAccess(enabled),
+    setExternalAgentAccess: (enabled) => syncExternalAgentAccess(enabled, { confirmWrite: true }),
     getThemeState: () => ({
       theme: currentTheme,
       preference: currentThemePreference,
@@ -4435,15 +4442,21 @@ export async function createHubServer(options: HubServerOptions = {}) {
         return;
       }
       try {
-        if (systemPreferences.externalAgentAccess === false) {
-          saveSystemPreferences({
-            ...systemPreferences,
-            externalAgentAccess: true,
-          });
-        }
+        const body = await readJsonBody(req);
         const user = osUsers.resolveOrCreate(clientId, 'mcp-host');
         const registry = getHostMcpRegistry();
-        const installed = registry.install(clientId as HostMcpClientId, { token: user.token });
+        if (body.previewOnly === true) {
+          sendJson(res, 200, { ok: true, preview: registry.previewDiff(clientId as HostMcpClientId, { operation: 'install', token: user.token }) });
+          return;
+        }
+        const installed = registry.install(clientId as HostMcpClientId, {
+          token: user.token,
+          confirmWrite: body.confirmWrite !== false,
+          ...(typeof body.approvedDiffHash === 'string' ? { approvedDiffHash: body.approvedDiffHash } : {}),
+        });
+        if (systemPreferences.externalAgentAccess === false) {
+          saveSystemPreferences({ ...systemPreferences, externalAgentAccess: true });
+        }
         registry.invalidateCache(clientId as HostMcpClientId);
         let skillsInstalled: string[] = [];
         try {
@@ -4468,6 +4481,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
           users: osUsers.list(),
         });
       } catch (err) {
+        if (err instanceof HostMcpWriteConfirmationError) {
+          sendJson(res, err.statusCode, { ok: false, code: err.code, error: err.message, diffPreview: err.diffPreview });
+          return;
+        }
         sendJson(res, 500, { ok: false, error: (err as Error).message });
       }
       return;
@@ -4728,7 +4745,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       }
       try {
         const registry = getHostMcpRegistry();
-        const removed = registry.uninstall(clientId as HostMcpClientId);
+        const removed = registry.uninstall(clientId as HostMcpClientId, { confirmWrite: true });
         registry.invalidateCache(clientId as HostMcpClientId);
         const existingUser = osUsers.get(clientId);
         if (existingUser && existingUser.role === 'agent') {
@@ -4844,7 +4861,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const registry = getHostMcpRegistry();
       if (isHostMcpClientId(targetId)) {
         try {
-          syncedClientConfig = registry.syncClientTokenIfLocal(targetId, rotated.token);
+          syncedClientConfig = registry.syncClientTokenIfLocal(targetId, rotated.token, { confirmWrite: true });
         } catch {
           // Non-fatal if client config file is read-only; listClientsAsync() will flag needsUpgrade
         }

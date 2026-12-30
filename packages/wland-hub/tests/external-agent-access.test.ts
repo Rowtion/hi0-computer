@@ -54,6 +54,7 @@ test('HostMcpRegistry.provisionDetectedClients provisions only detected clients,
     });
 
     const res = reg.provisionDetectedClients({
+      confirmWrite: true,
       getOrCreateToken: (id) => {
         const tok = `hi0_tok_${id}`;
         tokens.set(id, tok);
@@ -89,6 +90,7 @@ test('HostMcpRegistry.provisionDetectedClients provisions only detected clients,
 
     // Second pass is idempotent
     const second = reg.provisionDetectedClients({
+      confirmWrite: true,
       getOrCreateToken: (id) => tokens.get(id),
     });
     assert.deepEqual(second.installed, []);
@@ -96,7 +98,7 @@ test('HostMcpRegistry.provisionDetectedClients provisions only detected clients,
     assert.deepEqual(second.alreadyConnected.sort(), ['claude-code', 'codex']);
 
     // Revoking all local clients removes codex + claude-code but preserves remote cursor & other servers
-    const revoked = reg.revokeAllLocalClients();
+    const revoked = reg.revokeAllLocalClients({ confirmWrite: true });
     assert.deepEqual(revoked.failed, []);
     assert.deepEqual(revoked.removed.sort(), ['claude-code', 'codex']);
 
@@ -188,8 +190,14 @@ test('External Agent Access API defaults ON, provisions skills, gates /mcp with 
       assert.equal(statusJson.enabled, true);
       assert.equal(statusJson.endpoint, `${hub.url}/mcp`);
 
-      // Provision via syncExternalAgentAccess()
-      const provRes = await hub.syncExternalAgentAccess();
+      // Unconfirmed startup sync must NOT silently mutate ~/.claude.json
+      const unconfirmedSync = await hub.syncExternalAgentAccess();
+      assert.equal(unconfirmedSync.enabled, true);
+      assert.deepEqual(unconfirmedSync.provisionedClients, []);
+      assert.equal(existsSync(join(hostHomeDir, '.claude.json')), false);
+
+      // Provision via explicitly confirmed syncExternalAgentAccess()
+      const provRes = await hub.syncExternalAgentAccess(undefined, { confirmWrite: true });
       assert.equal(provRes.enabled, true);
       assert.ok(provRes.provisionedClients.includes('claude-code'));
       assert.equal(existsSync(join(hostHomeDir, '.agents', 'skills', 'hi0-computer', 'SKILL.md')), true);
@@ -279,7 +287,7 @@ test('External Agent Access API defaults ON, provisions skills, gates /mcp with 
       hostBrowser: null,
     });
     try {
-      const startupSync = await hub2.syncExternalAgentAccess();
+      const startupSync = await hub2.syncExternalAgentAccess(undefined, { confirmWrite: true });
       assert.equal(startupSync.enabled, false);
       assert.equal(existsSync(join(hostHomeDir, '.agents', 'skills', 'hi0-computer')), false);
 

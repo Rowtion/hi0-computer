@@ -145,7 +145,12 @@ function sendErrorFromException(
   res: ServerResponse,
   err: unknown,
 ): void {
-  const statusObj = err as { statusCode?: number; message?: string };
+  const statusObj = err as {
+    statusCode?: number;
+    code?: unknown;
+    recommendedPath?: unknown;
+    message?: string;
+  };
   const status =
     typeof statusObj?.statusCode === 'number' &&
     statusObj.statusCode >= 400 &&
@@ -153,7 +158,17 @@ function sendErrorFromException(
       ? statusObj.statusCode
       : 400;
   const message = err instanceof Error ? err.message : String(err);
-  sendJson(res, status, { ok: false, error: message });
+  const code = typeof statusObj?.code === 'string' && statusObj.code ? statusObj.code : undefined;
+  const recommendedPath =
+    typeof statusObj?.recommendedPath === 'string' && statusObj.recommendedPath
+      ? statusObj.recommendedPath
+      : undefined;
+  sendJson(res, status, {
+    ok: false,
+    error: message,
+    ...(code ? { code } : {}),
+    ...(recommendedPath ? { recommendedPath } : {}),
+  });
 }
 
 type SharedSseFrameGetter = (namedEvents: boolean) => string;

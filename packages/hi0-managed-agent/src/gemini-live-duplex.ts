@@ -4,6 +4,7 @@
  * focused single-responsibility modules.
  */
 export * from './live/live-voice-types.js';
+export * from './live/live-transport-diagnostics.js';
 export * from './live/live-transcript-sanitizer.js';
 export * from './live/live-voice-prompts.js';
 export * from './live/live-preconnect-pool.js';

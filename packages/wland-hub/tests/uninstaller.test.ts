@@ -141,7 +141,7 @@ test('inspectUninstallPlan and executeUninstall cleanly remove macOS runtime, MC
       stdioCommand: process.execPath,
       stdioScriptPath: '/tmp/stdio.js',
     });
-    registry.install('codex');
+    registry.install('codex', { confirmWrite: true });
 
     const calls: Array<{ file: string; args: string[] }> = [];
     const mockExec = async (file: string, args: string[]): Promise<UninstallExecResult> => {
