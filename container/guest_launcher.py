@@ -291,6 +291,8 @@ def _overlay_live_proxy_env(
 ) -> dict[str, str]:
     """Refresh proxy env vars from /run/hi0-proxy.env so GUI apps and terminals follow Hub restarts."""
     target_path = PROXY_ENV_PATH if proxy_env_path is None else proxy_env_path
+    for key in _LIVE_PROXY_ENV_KEYS:
+        env.pop(key, None)
     try:
         if not os.path.isfile(target_path) or os.path.islink(target_path):
             return env

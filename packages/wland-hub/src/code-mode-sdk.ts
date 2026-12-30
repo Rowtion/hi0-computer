@@ -2790,6 +2790,8 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, runs_dir, rpc_server, base_env, e
     took_node_standby = False
     try:
         env = base_env.copy()
+        for pk in _ALLOWED_PROXY_KEYS:
+            env.pop(pk, None)
         proxy_env = _load_proxy_env()
         if proxy_env:
             env.update(proxy_env)

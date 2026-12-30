@@ -458,6 +458,101 @@ test(
 });
 
 test(
+  'ShellDispatcher clears stale inherited proxy keys on proxy file unlink or symlink while preserving HI0_HOST_GATEWAY_IP',
+  { skip: SKIP_POSIX_SHELL },
+  async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-sh-proxy-clear-'));
+  const proxyFile = join(dir, 'hi0-proxy.env');
+  const bootProxyEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    HI0_EGRESS_PROXY_URL: 'http://127.0.0.1:18080',
+    HI0_EGRESS_PROXY_PORT: '18080',
+    HI0_HOST_GATEWAY_IP: '192.168.64.1',
+    HTTP_PROXY: 'http://127.0.0.1:18080',
+    HTTPS_PROXY: 'http://127.0.0.1:18080',
+    ALL_PROXY: 'http://127.0.0.1:18080',
+    NO_PROXY: 'localhost,127.0.0.1',
+    http_proxy: 'http://127.0.0.1:18080',
+    https_proxy: 'http://127.0.0.1:18080',
+    all_proxy: 'http://127.0.0.1:18080',
+    no_proxy: 'localhost,127.0.0.1',
+    HI0_NON_PROXY_KEEP: 'keep-me',
+  };
+  const spawnWithBootProxy = (runnerPyCode: string): GuestExecSpec => ({
+    command: PYTHON_BIN,
+    args: ['-u', '-c', runnerPyCode],
+    env: bootProxyEnv,
+  });
+  const dispatcher = new ShellDispatcher(spawnWithBootProxy, {
+    idleTimeoutMs: 60_000,
+    proxyEnvPath: proxyFile,
+  });
+
+  const inspectCmd = [
+    'echo "url=${HI0_EGRESS_PROXY_URL:-unset}',
+    'port=${HI0_EGRESS_PROXY_PORT:-unset}',
+    'gw=${HI0_HOST_GATEWAY_IP:-unset}',
+    'HTTP=${HTTP_PROXY:-unset}',
+    'HTTPS=${HTTPS_PROXY:-unset}',
+    'ALL=${ALL_PROXY:-unset}',
+    'NO=${NO_PROXY:-unset}',
+    'http=${http_proxy:-unset}',
+    'https=${https_proxy:-unset}',
+    'all=${all_proxy:-unset}',
+    'no=${no_proxy:-unset}',
+    'keep=${HI0_NON_PROXY_KEEP:-unset}"',
+  ].join(';');
+
+  try {
+    // Partial proxy file updates HTTP_PROXY and clears other inherited stale proxy keys
+    writeFileSync(proxyFile, 'export HTTP_PROXY="http://127.0.0.1:19090"\n', 'utf8');
+    const r1 = await dispatcher.execute(inspectCmd, {
+      cwd: dir,
+      timeoutMs: 10_000,
+      maxBytes: 1024 * 1024,
+    });
+    assert.equal(r1.exitCode, 0);
+    assert.equal(
+      r1.stdout.trim(),
+      'url=unset;port=unset;gw=192.168.64.1;HTTP=http://127.0.0.1:19090;HTTPS=unset;ALL=unset;NO=unset;http=unset;https=unset;all=unset;no=unset;keep=keep-me',
+    );
+
+    // Unlinking proxy file removes all clearable proxy keys without restarting supervisor
+    rmSync(proxyFile, { force: true });
+    const r2 = await dispatcher.execute(inspectCmd, {
+      cwd: dir,
+      timeoutMs: 10_000,
+      maxBytes: 1024 * 1024,
+    });
+    assert.equal(r2.exitCode, 0);
+    assert.equal(
+      r2.stdout.trim(),
+      'url=unset;port=unset;gw=192.168.64.1;HTTP=unset;HTTPS=unset;ALL=unset;NO=unset;http=unset;https=unset;all=unset;no=unset;keep=keep-me',
+    );
+    assert.equal(dispatcher.stats().spawns, 1);
+
+    // Symlinked proxy file ignores target and keeps stale proxy keys cleared while keeping gateway IP
+    const targetFile = join(dir, 'evil-target.env');
+    writeFileSync(targetFile, 'HTTP_PROXY=http://evil.invalid:80\n', 'utf8');
+    symlinkSync(targetFile, proxyFile);
+    const r3 = await dispatcher.execute(inspectCmd, {
+      cwd: dir,
+      timeoutMs: 10_000,
+      maxBytes: 1024 * 1024,
+    });
+    assert.equal(r3.exitCode, 0);
+    assert.equal(
+      r3.stdout.trim(),
+      'url=unset;port=unset;gw=192.168.64.1;HTTP=unset;HTTPS=unset;ALL=unset;NO=unset;http=unset;https=unset;all=unset;no=unset;keep=keep-me',
+    );
+    assert.equal(dispatcher.stats().spawns, 1);
+  } finally {
+    dispatcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test(
   'ShellDispatcher recovers automatically when supervisor dies and reaps idle supervisor after inactivity timeout',
   { skip: SKIP_POSIX_SHELL },
   async () => {

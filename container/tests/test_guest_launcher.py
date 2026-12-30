@@ -5495,6 +5495,59 @@ print(json.dumps({{"loaded": loaded, "has_handler": hasattr(auth_proxy, "AuthPro
             self.assertEqual(env5.get("GALLIUM_DRIVER"), "d3d12")
             self.assertNotIn("HI0_LAUNCHER_TOKEN", env5)
 
+    def test_gui_env_clears_stale_proxy_keys_on_unlink_and_symlink(self) -> None:
+        proxy_env = os.path.join(self.tmp.name, "hi0-proxy-remove.env")
+        evil_target = os.path.join(self.tmp.name, "evil-proxy.env")
+        gpu_json = os.path.join(self.tmp.name, "gpu-remove.json")
+
+        with open(proxy_env, "w", encoding="utf-8") as f:
+            f.write("export HTTP_PROXY=http://127.0.0.1:8080\n")
+        with open(evil_target, "w", encoding="utf-8") as f:
+            f.write("export HTTP_PROXY=http://evil.invalid:80\n")
+
+        boot_env = dict.fromkeys(
+            guest_launcher._LIVE_PROXY_ENV_KEYS, "http://127.0.0.1:18080"
+        )
+        boot_env["NO_PROXY"] = "localhost,127.0.0.1"
+        boot_env["no_proxy"] = "localhost,127.0.0.1"
+        boot_env["HI0_NON_PROXY_KEEP"] = "keep-value"
+
+        with (
+            mock.patch.object(guest_launcher, "PROXY_ENV_PATH", proxy_env),
+            mock.patch.object(guest_launcher, "GPU_STATUS_PATH", gpu_json),
+            mock.patch.object(guest_launcher, "_GUI_ENV_CACHE_KEY", None),
+            mock.patch.object(guest_launcher, "_GUI_ENV_CACHE_VALUE", None),
+            mock.patch.object(
+                guest_launcher,
+                "read_gpu_status",
+                wraps=guest_launcher.read_gpu_status,
+            ) as gpu_spy,
+            mock.patch.dict(os.environ, boot_env, clear=False),
+        ):
+            # Partial proxy file overrides HTTP_PROXY and strips all other stale boot proxy keys
+            env1 = guest_launcher._gui_env()
+            self.assertEqual(gpu_spy.call_count, 1)
+            self.assertEqual(env1.get("HTTP_PROXY"), "http://127.0.0.1:8080")
+            for key in guest_launcher._LIVE_PROXY_ENV_KEYS - {"HTTP_PROXY"}:
+                self.assertNotIn(key, env1)
+            self.assertEqual(env1.get("HI0_NON_PROXY_KEEP"), "keep-value")
+
+            # Unlinking proxy file invalidates cache and strips all inherited proxy keys
+            os.unlink(proxy_env)
+            env2 = guest_launcher._gui_env()
+            self.assertEqual(gpu_spy.call_count, 2)
+            for key in guest_launcher._LIVE_PROXY_ENV_KEYS:
+                self.assertNotIn(key, env2)
+            self.assertEqual(env2.get("HI0_NON_PROXY_KEEP"), "keep-value")
+
+            # Symlinked proxy file invalidates cache, ignores target, and strips inherited proxy keys
+            os.symlink(evil_target, proxy_env)
+            env3 = guest_launcher._gui_env()
+            self.assertEqual(gpu_spy.call_count, 3)
+            for key in guest_launcher._LIVE_PROXY_ENV_KEYS:
+                self.assertNotIn(key, env3)
+            self.assertEqual(env3.get("HI0_NON_PROXY_KEEP"), "keep-value")
+
     def test_system_status_reads_proc_in_process_without_ps_subprocess(self) -> None:
         import http.client
 
