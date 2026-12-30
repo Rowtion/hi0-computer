@@ -34,6 +34,7 @@ import {
   type ManagedSessionBudget,
   type ManagedSessionDetail,
   type ManagedSessionEvent,
+  type ManagedSessionHydrationEntry,
   type ManagedSessionSummary,
   type ManagedSidecarStreamEntry,
   type ManagedStreamingTurnState,
@@ -86,6 +87,7 @@ interface ManagedAgentShellSnapshot {
   stageDismissedUpdatedAt: number | null;
   activeSession: ManagedSessionSummary | null;
   sessionDetails: Readonly<Record<string, ManagedSessionDetail>>;
+  sessionHydrationById: Readonly<Record<string, ManagedSessionHydrationEntry>>;
   heartbeatsBySession: Readonly<Record<string, ManagedTurnHeartbeat>>;
   queuedTasks: readonly ManagedQueuedTask[];
   schedules: readonly ManagedTaskSchedule[];
@@ -276,6 +278,7 @@ const INITIAL_SNAPSHOT: ManagedAgentSnapshot = {
   stageDismissedUpdatedAt: null,
   activeSession: null,
   sessionDetails: {},
+  sessionHydrationById: {},
   streamingBySession: {},
   heartbeatsBySession: {},
   sidecarBySession: {},
@@ -333,6 +336,7 @@ function buildShellSnapshot(snap: ManagedAgentSnapshot): ManagedAgentShellSnapsh
     stageDismissedUpdatedAt: snap.stageDismissedUpdatedAt,
     activeSession: snap.activeSession,
     sessionDetails: snap.sessionDetails,
+    sessionHydrationById: snap.sessionHydrationById,
     heartbeatsBySession: snap.heartbeatsBySession,
     queuedTasks: snap.queuedTasks,
     schedules: snap.schedules,
@@ -486,6 +490,7 @@ function hasShellSnapshotChanged(
     prev.stageDismissedUpdatedAt !== next.stageDismissedUpdatedAt ||
     prev.activeSession !== next.activeSession ||
     prev.sessionDetails !== next.sessionDetails ||
+    prev.sessionHydrationById !== next.sessionHydrationById ||
     prev.heartbeatsBySession !== next.heartbeatsBySession ||
     prev.queuedTasks !== next.queuedTasks ||
     prev.schedules !== next.schedules ||
@@ -517,6 +522,7 @@ const seqGapSessionIds = new Set<string>();
 const inflightSeqResyncIds = new Set<string>();
 const hydratedSessionIds = new Set<string>();
 const inflightHydrationBySession = new Map<string, Promise<ManagedSessionDetail | null>>();
+const hydrationRequestSeqBySession = new Map<string, number>();
 let viewerTokenUnsub: (() => void) | null = null;
 let wakeListenersAttached = false;
 
@@ -685,12 +691,21 @@ function pruneSessionDetailsLru(snap: ManagedAgentSnapshot): ManagedAgentSnapsho
   if (toDropCount <= 0) return snap;
 
   const nextDetails = { ...snap.sessionDetails };
+  let nextHydration: Record<string, ManagedSessionHydrationEntry> | null = null;
   for (let i = 0; i < toDropCount; i += 1) {
     const id = evictable[i]!;
     delete nextDetails[id];
     hydratedSessionIds.delete(id);
+    if (id in snap.sessionHydrationById) {
+      nextHydration ??= { ...snap.sessionHydrationById };
+      delete nextHydration[id];
+    }
   }
-  return { ...snap, sessionDetails: nextDetails };
+  return {
+    ...snap,
+    sessionDetails: nextDetails,
+    ...(nextHydration ? { sessionHydrationById: nextHydration } : {}),
+  };
 }
 
 function setSnapshot(updater: (prev: ManagedAgentSnapshot) => ManagedAgentSnapshot): void {
@@ -773,6 +788,7 @@ export function resetManagedAgentStoreForTest(): void {
   inflightSeqResyncIds.clear();
   hydratedSessionIds.clear();
   inflightHydrationBySession.clear();
+  hydrationRequestSeqBySession.clear();
   sharedThreadStateLedger.broadcastReset(null);
   snapshot = INITIAL_SNAPSHOT;
   shellSnapshot = buildShellSnapshot(INITIAL_SNAPSHOT);
@@ -1060,12 +1076,37 @@ export async function removeManagedProvider(
   }
 }
 
+function setSessionHydrationState(
+  sessionId: string,
+  entry: ManagedSessionHydrationEntry,
+): void {
+  setSnapshot((prev) => {
+    const existing = prev.sessionHydrationById[sessionId];
+    if (existing && existing.status === entry.status && (existing.error ?? null) === (entry.error ?? null)) {
+      return prev;
+    }
+    return {
+      ...prev,
+      sessionHydrationById: {
+        ...prev.sessionHydrationById,
+        [sessionId]: entry,
+      },
+    };
+  });
+}
+
 export async function fetchManagedSessionDetail(
   sessionId: string,
   fetchImpl?: typeof fetch,
 ): Promise<ManagedSessionDetail | null> {
   if (!sessionId) return null;
   const requestedAt = Date.now();
+  const reqSeq = (hydrationRequestSeqBySession.get(sessionId) ?? 0) + 1;
+  hydrationRequestSeqBySession.set(sessionId, reqSeq);
+  const isLatestRequest = () => hydrationRequestSeqBySession.get(sessionId) === reqSeq;
+
+  setSessionHydrationState(sessionId, { status: 'loading', error: null });
+
   try {
     const res = await hubFetch(
       `/api/managed/sessions/${encodeURIComponent(sessionId)}`,
@@ -1074,9 +1115,28 @@ export async function fetchManagedSessionDetail(
     );
     if (res.status === 401) {
       requestMcpViewerTokenRefresh();
+      if (isLatestRequest()) {
+        setSessionHydrationState(sessionId, {
+          status: 'error',
+          error: t('activity.managed.hydrationAuthError'),
+        });
+      }
       return null;
     }
-    if (!res.ok) return null;
+    if (!res.ok) {
+      const errorPayload = (await res.json().catch(() => null)) as { error?: string } | null;
+      const reason =
+        typeof errorPayload?.error === 'string' && errorPayload.error.trim().length > 0
+          ? errorPayload.error.trim()
+          : `HTTP ${res.status}`;
+      if (isLatestRequest()) {
+        setSessionHydrationState(sessionId, {
+          status: 'error',
+          error: reason,
+        });
+      }
+      return null;
+    }
     const data = (await res.json()) as
       | { ok?: boolean; session?: ManagedSessionDetail }
       | ManagedSessionDetail;
@@ -1086,7 +1146,15 @@ export async function fetchManagedSessionDetail(
         : 'id' in data && Array.isArray((data as ManagedSessionDetail).messages)
           ? (data as ManagedSessionDetail)
           : null;
-    if (!detail) return null;
+    if (!detail) {
+      if (isLatestRequest()) {
+        setSessionHydrationState(sessionId, {
+          status: 'error',
+          error: t('activity.managed.hydrationEmptyError'),
+        });
+      }
+      return null;
+    }
     seqGapSessionIds.delete(detail.id);
     hydratedSessionIds.add(detail.id);
     let stopPollAfterMerge = false;
@@ -1115,6 +1183,13 @@ export async function fetchManagedSessionDetail(
           nextHeartbeats = copy;
         }
       }
+      const nextHydration: Record<string, ManagedSessionHydrationEntry> = {
+        ...prev.sessionHydrationById,
+        [detail.id]: { status: 'ready', error: null },
+      };
+      if (sessionId !== detail.id) {
+        nextHydration[sessionId] = { status: 'ready', error: null };
+      }
       return {
         ...prev,
         ...(mergedDetail.sessionKind === 'main' ? { mainSessionId: mergedDetail.id } : {}),
@@ -1123,6 +1198,7 @@ export async function fetchManagedSessionDetail(
           ...prev.sessionDetails,
           [detail.id]: mergedDetail,
         },
+        sessionHydrationById: nextHydration,
         streamingBySession: nextStreaming,
         heartbeatsBySession: nextHeartbeats,
         activeSession: prev.activeSession?.id === detail.id ? mergedDetail : prev.activeSession,
@@ -1132,7 +1208,17 @@ export async function fetchManagedSessionDetail(
       stopRunningTurnPoll(detail.id);
     }
     return detail;
-  } catch {
+  } catch (err) {
+    if (isLatestRequest()) {
+      const reason =
+        err instanceof Error && err.message.trim().length > 0
+          ? err.message.trim()
+          : t('activity.managed.hydrationNetworkError');
+      setSessionHydrationState(sessionId, {
+        status: 'error',
+        error: reason,
+      });
+    }
     return null;
   }
 }
@@ -1527,6 +1613,8 @@ export async function deleteManagedSession(
       const remaining = prev.sessions.filter((s) => s.id !== id);
       const nextDetails = { ...prev.sessionDetails };
       delete nextDetails[id];
+      const nextHydration = { ...prev.sessionHydrationById };
+      delete nextHydration[id];
       const nextStreaming = { ...prev.streamingBySession };
       delete nextStreaming[id];
       const nextHeartbeats = { ...prev.heartbeatsBySession };
@@ -1537,6 +1625,7 @@ export async function deleteManagedSession(
         ...prev,
         sessions: remaining,
         sessionDetails: nextDetails,
+        sessionHydrationById: nextHydration,
         streamingBySession: nextStreaming,
         heartbeatsBySession: nextHeartbeats,
         sidecarBySession: nextSidecar,
@@ -2182,6 +2271,7 @@ export async function sendManagedPrompt(
         }
         if ((hasInlineMessages || createPayload.userMessage || isCreateQueued) && resolvedDetail) {
           hydratedSessionIds.add(realId);
+          setSessionHydrationState(realId, { status: 'ready', error: null });
           if (!isCreateQueued && (resolvedDetail as ManagedSessionDetail).status === 'running') {
             ensureRunningTurnPoll(realId, fetchImpl);
           }
@@ -3218,7 +3308,13 @@ async function interactWithManagedHi0(
         ...(resolvedMainId ? { mainSessionId: resolvedMainId } : {}),
         ...(sess ? { sessions: upsertSessionSummary(prev.sessions, mergedSessDetail ?? sess) } : {}),
         ...(mergedSessDetail
-          ? { sessionDetails: { ...prev.sessionDetails, [mergedSessDetail.id]: mergedSessDetail } }
+          ? {
+              sessionDetails: { ...prev.sessionDetails, [mergedSessDetail.id]: mergedSessDetail },
+              sessionHydrationById: {
+                ...prev.sessionHydrationById,
+                [mergedSessDetail.id]: { status: 'ready', error: null },
+              },
+            }
           : {}),
         stageSessionId: desktopId,
         stageDismissedUpdatedAt: null,
@@ -3280,6 +3376,11 @@ function acquireLease(): () => void {
       stopManagedSseStream();
       sseReconnectAttempt = 0;
       hydratedSessionIds.clear();
+      setSnapshot((prev) =>
+        Object.keys(prev.sessionHydrationById).length > 0
+          ? { ...prev, sessionHydrationById: {} }
+          : prev,
+      );
       void refreshManagedStatus();
       void refreshManagedDesktops();
       void refreshManagedQueue();

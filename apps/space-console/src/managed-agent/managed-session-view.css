@@ -1162,3 +1162,202 @@
   background: color-mix(in srgb, var(--hi0-card) 86%, transparent);
   color: var(--hi0-ink-strong);
 }
+
+/* ── Transcript Hydration Skeleton & Inline Error ───────────────────────── */
+
+@keyframes hi0-msess-matte-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+@keyframes hi0-msess-highlight-replay {
+  0% {
+    border-color: var(--hi0-accent);
+    background: color-mix(in srgb, var(--hi0-accent) 16%, var(--hi0-card));
+  }
+  100% {
+    border-color: color-mix(in srgb, var(--hi0-accent) 42%, var(--hi0-border));
+    background: color-mix(in srgb, var(--hi0-accent) 7%, var(--hi0-card));
+  }
+}
+
+.hi0-msess__turn-group[data-highlight-replay='true'] > .hi0-msess__turn[data-highlighted='true'] {
+  animation: hi0-msess-highlight-replay 650ms ease-out 1;
+}
+
+.hi0-msess__loading-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid color-mix(in srgb, var(--hi0-border) 42%, transparent);
+  background: var(--hi0-sunken);
+  color: var(--hi0-ink-secondary);
+  font-size: 11.5px;
+  font-weight: 520;
+  line-height: 1.45;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.hi0-msess__loading-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--hi0-ink-tertiary);
+  animation: hi0-msess-matte-pulse 2.2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+.hi0-msess__skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+  padding: 8px 0;
+}
+
+.hi0-msess__skeleton-turn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  animation: hi0-msess-matte-pulse 2.2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+.hi0-msess__skeleton-turn--user {
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.hi0-msess__skeleton-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.hi0-msess__skeleton-avatar {
+  display: block;
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-xs);
+  background: var(--hi0-sunken);
+}
+
+.hi0-msess__skeleton-label {
+  display: block;
+  width: 68px;
+  height: 12px;
+  border-radius: var(--radius-xs);
+  background: var(--hi0-sunken);
+}
+
+.hi0-msess__skeleton-label--wide {
+  width: 96px;
+}
+
+.hi0-msess__skeleton-bubble {
+  width: min(62%, 440px);
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--hi0-sunken);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-sizing: border-box;
+}
+
+.hi0-msess__skeleton-tool {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--hi0-border) 38%, transparent);
+  background: var(--hi0-card);
+}
+
+.hi0-msess__skeleton-tool-dot {
+  display: block;
+  width: 12px;
+  height: 12px;
+  border-radius: var(--radius-pill);
+  background: var(--hi0-control);
+  flex-shrink: 0;
+}
+
+.hi0-msess__skeleton-lines {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding-top: 2px;
+}
+
+.hi0-msess__skeleton-bar {
+  display: block;
+  height: 13px;
+  border-radius: var(--radius-xs);
+  background: var(--hi0-sunken);
+}
+
+.hi0-msess__skeleton-bubble .hi0-msess__skeleton-bar {
+  background: var(--hi0-control);
+}
+
+.hi0-msess__skeleton-bar--full {
+  width: 100%;
+}
+
+.hi0-msess__skeleton-bar--long {
+  width: 91%;
+}
+
+.hi0-msess__skeleton-bar--mid {
+  width: 80%;
+}
+
+.hi0-msess__skeleton-bar--med {
+  width: 66%;
+}
+
+.hi0-msess__skeleton-bar--short {
+  width: 74%;
+}
+
+.hi0-msess__skeleton-bar--tool {
+  width: 184px;
+  height: 11px;
+}
+
+.hi0-msess__hydration-error {
+  display: flex;
+  flex-direction: column;
+  padding: 8px 0;
+}
+
+.hi0-msess__hydration-error-msg {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-msess__hydration-error-actions {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hi0-msess__loading-dot,
+  .hi0-msess__skeleton-turn,
+  .hi0-msess__turn-group[data-highlight-replay='true'] > .hi0-msess__turn[data-highlighted='true'] {
+    animation: none;
+  }
+}
