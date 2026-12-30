@@ -11,6 +11,7 @@ import {
   Plus,
   Settings,
   Square,
+  VolumeX,
   X,
 } from 'lucide-react';
 import React, {
@@ -3568,6 +3569,11 @@ export function SpiritOrbDock({
             className="hi0-spirit-dock__orb-question"
             data-placement={safePoint.verticalZone === 'top' ? 'bottom' : 'top'}
             data-halign={safePoint.horizontalAlign}
+            data-has-audio-unlock={
+              effectiveLiveVoiceActive && effectivePlaybackBlocked && !dragOffset
+                ? 'true'
+                : undefined
+            }
           >
             <ManagedQuestionCard
               request={pendingQuestion}
@@ -3577,14 +3583,19 @@ export function SpiritOrbDock({
           </div>
         ) : null}
 
-        {/* One-click audio unlock CTA when browser autoplay policy blocks remote WebRTC playback */}
-        {stage === 'orb' && effectiveLiveVoiceActive && effectivePlaybackBlocked && !dragOffset ? (
+        {/* One-click audio unlock CTA when browser autoplay policy blocks remote playback (visible across orb, capsule, and panel stages) */}
+        {effectiveLiveVoiceActive && effectivePlaybackBlocked && !dragOffset ? (
           <div
             className="hi0-spirit-dock__voice-alert hi0-spirit-dock__voice-alert--audio-unlock"
             data-placement={safePoint.verticalZone === 'top' ? 'bottom' : 'top'}
             data-halign={safePoint.horizontalAlign}
             role="alert"
           >
+            <VolumeX
+              size={14}
+              className="hi0-spirit-dock__voice-alert-icon"
+              aria-hidden="true"
+            />
             <span className="hi0-spirit-dock__voice-alert-text">
               {t('managed.voice.audioBlockedHint')}
             </span>

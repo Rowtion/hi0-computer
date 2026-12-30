@@ -125,4 +125,82 @@ test('VoiceAndOrbSettingsSection hides gemini-live-duplex-1 inside a collapsed D
   );
   assert.match(html, /data-setting-row="experimental-duplex-engine"/);
   assert.match(html, /gemini-live-duplex-1/);
+  assert.doesNotMatch(html, /data-notice="voice-engine-reconnect"/);
+});
+
+test('VoiceAndOrbSettingsSection renders inline reconnect notice when active call engine differs from preferredModel', async () => {
+  const { loadI18nNamespace, setLocale } = await import('../src/i18n');
+  const {
+    publishLiveVoiceSessionState,
+    requestLiveVoiceReconnect,
+    resetLiveVoiceSessionState,
+  } = await import('../src/managed-agent/live-voice-preferences');
+  const { VoiceAndOrbSettingsSection } = await import(
+    '../src/settings/VoiceAndOrbSettingsSection'
+  );
+
+  const store = new Map<string, string>();
+  const origLocalStorage = globalThis.localStorage;
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, String(v));
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+    },
+  });
+
+  try {
+    await setLocale('en');
+    await loadI18nNamespace('settings', 'en');
+    await loadI18nNamespace('settings', 'zh-Hans');
+
+    // User toggled Full-Duplex OFF (preferred = gemini-live-1) while active call is still on gemini-live-duplex-1
+    writePersistedExperimentalDuplexEnabled(false);
+    const reconnectCalls: Array<string | undefined> = [];
+    publishLiveVoiceSessionState({
+      active: true,
+      status: 'listening',
+      activeModel: 'gemini-live-duplex-1',
+      reconnect: async (model) => {
+        reconnectCalls.push(model);
+        publishLiveVoiceSessionState({
+          active: true,
+          status: 'listening',
+          activeModel: model ?? 'gemini-live-1',
+        });
+      },
+    });
+
+    const mismatchEnHtml = renderToStaticMarkup(React.createElement(VoiceAndOrbSettingsSection));
+    assert.match(mismatchEnHtml, /data-notice="voice-engine-reconnect"/);
+    assert.match(mismatchEnHtml, /Active call is still using gemini-live-duplex-1/);
+    assert.match(mismatchEnHtml, /Reconnect to apply/);
+    assert.match(mismatchEnHtml, /data-action="reconnect-live-voice"/);
+
+    await setLocale('zh-Hans');
+    const mismatchZhHtml = renderToStaticMarkup(React.createElement(VoiceAndOrbSettingsSection));
+    assert.match(mismatchZhHtml, /data-notice="voice-engine-reconnect"/);
+    assert.match(mismatchZhHtml, /重新连接以生效/);
+
+    // Triggering reconnect updates activeModel to preferredModel and clears the notice
+    const invoked = await requestLiveVoiceReconnect('gemini-live-1');
+    assert.equal(invoked, true);
+    assert.deepEqual(reconnectCalls, ['gemini-live-1']);
+
+    await setLocale('en');
+    const syncedHtml = renderToStaticMarkup(React.createElement(VoiceAndOrbSettingsSection));
+    assert.doesNotMatch(syncedHtml, /data-notice="voice-engine-reconnect"/);
+  } finally {
+    resetLiveVoiceSessionState();
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: origLocalStorage,
+    });
+    await setLocale('en');
+  }
 });

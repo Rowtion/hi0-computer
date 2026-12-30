@@ -53,7 +53,9 @@ import {
 } from './spatial-deliverable-store';
 
 import {
+  publishLiveVoiceSessionState,
   readPersistedLiveVoiceVolume,
+  resetLiveVoiceSessionState,
   resolvePreferredLiveVoiceModel,
   useExperimentalDuplexEnabled,
   writePersistedLiveVoiceVolume,
@@ -100,7 +102,6 @@ import {
   syncGracefulHangupOnPlaybackTransition,
   TARGET_INPUT_SAMPLE_RATE_HZ,
   toSpatialDeliverableUpsertInput,
-  VOICE_ERROR_CODE_TO_KEY,
   WEBRTC_REMOTE_SPEECH_HANGOVER_MS,
   WEBRTC_REMOTE_SPEECH_RMS_THRESHOLD,
   type AssistantCaptionSyncEntry,
@@ -1308,6 +1309,7 @@ export function useLiveDuplexVoice(
       setUserCaption(null);
       setAssistantCaption(null);
       setLiveSources([]);
+      setActiveModel(targetModel);
       setActiveTransport(null);
       assistantTurnFinalRef.current = false;
       assistantTranscriptStateRef.current = { queryId: '', rawText: '', turnFinal: false };
@@ -1321,6 +1323,7 @@ export function useLiveDuplexVoice(
           !navigator.mediaDevices?.getUserMedia)
       ) {
         setStatus('error');
+        setActiveModel(null);
         setErrorCode('mic_unavailable');
         setError(resolveLiveVoiceErrorMessage('mic_unavailable'));
         return;
@@ -1374,11 +1377,14 @@ export function useLiveDuplexVoice(
       controlReconcilerRef.current?.setDesiredVoice(initialVoice);
       const reportTerminalTransportError = (code: string, message: string) => {
         if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
+        console.warn(`[hi0:live-voice] Terminal transport error (${code}): ${message}`);
+        sendClientAudioDiag('terminal_error', `code=${code} detail=${message}`);
         releaseAllResources();
         abortUnfinishedSpatialDeliverable();
         setLiveCanvasActivity({ phase: 'idle' });
         setStatus('error');
         voiceLevelChannel.set(0);
+        setActiveModel(null);
         setActiveTransport(null);
         setErrorCode(code);
         setError(message);
@@ -1775,6 +1781,7 @@ export function useLiveDuplexVoice(
           releaseAllResources({ closeAudioContext: true });
           if (!mountedRef.current) return;
           setStatus('error');
+          setActiveModel(null);
           setErrorCode('audiocontext_failed');
           setError(resolveLiveVoiceErrorMessage('audiocontext_failed'));
           return;
@@ -2554,12 +2561,15 @@ export function useLiveDuplexVoice(
                 ? msg.error
                 : 'Live Duplex Voice encountered an error.';
             if (isFatalLiveErrorCode(code)) {
+              console.warn(`[hi0:live-voice] Fatal live.error (${code}): ${errText}`);
+              sendClientAudioDiag('live_error_fatal', `code=${code} detail=${errText}`);
               supervisor.markFatalError(code);
               releaseAllResources();
               abortUnfinishedSpatialDeliverable();
               setLiveCanvasActivity({ phase: 'idle' });
               setStatus('error');
               voiceLevelChannel.set(0);
+              setActiveModel(null);
               setActiveTransport(null);
               setErrorCode(code);
               setError(errText);
@@ -2661,6 +2671,7 @@ export function useLiveDuplexVoice(
           abortUnfinishedSpatialDeliverable();
           setLiveCanvasActivity({ phase: 'idle' });
           voiceLevelChannel.set(0);
+          setActiveModel(null);
           setActiveTransport(null);
           setStatus((prev) => (prev === 'error' ? 'error' : 'idle'));
         };
@@ -2749,6 +2760,7 @@ export function useLiveDuplexVoice(
         }
         releaseAllResources();
         setStatus('error');
+        setActiveModel(null);
         const nextCode = micUnavailable ? 'mic_unavailable' : 'mic_permission_denied';
         setErrorCode(nextCode);
         setError(resolveLiveVoiceErrorMessage(nextCode));
@@ -2813,17 +2825,19 @@ export function useLiveDuplexVoice(
         },
         onRecoveryFailed: (err, reason) => {
           if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
-          sendClientAudioDiag('mic_disconnected', `reason=${reason}`);
+          const errDetail =
+            err instanceof Error && err.message ? err.message : 'Microphone was disconnected.';
+          console.warn(`[hi0:live-voice] Microphone disconnected (${reason}): ${errDetail}`);
+          sendClientAudioDiag('mic_disconnected', `reason=${reason} detail=${errDetail}`);
           releaseAllResources();
           abortUnfinishedSpatialDeliverable();
           setLiveCanvasActivity({ phase: 'idle' });
           setStatus('error');
           voiceLevelChannel.set(0);
+          setActiveModel(null);
           setActiveTransport(null);
           setErrorCode('mic_disconnected');
-          setError(
-            err instanceof Error && err.message ? err.message : 'Microphone was disconnected.',
-          );
+          setError(errDetail);
         },
       });
 
@@ -2991,11 +3005,14 @@ export function useLiveDuplexVoice(
           },
           onRuntimeError: (reason) => {
             if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
+            console.warn(`[hi0:live-voice] WebRTC runtime error: ${reason}`);
+            sendClientAudioDiag('webrtc_disconnected', `reason=${reason}`);
             releaseAllResources();
             abortUnfinishedSpatialDeliverable();
             setLiveCanvasActivity({ phase: 'idle' });
             setStatus('error');
             voiceLevelChannel.set(0);
+            setActiveModel(null);
             setActiveTransport(null);
             setErrorCode('webrtc_disconnected');
             setError(`Live WebRTC connection lost (${reason}).`);
@@ -3222,10 +3239,39 @@ export function useLiveDuplexVoice(
   const active =
     status === 'connecting' || status === 'listening' || status === 'speaking';
 
-  const localizedError =
-    errorCode && VOICE_ERROR_CODE_TO_KEY[errorCode]
-      ? resolveLiveVoiceErrorMessage(errorCode, error ?? undefined, locale)
-      : error;
+  const sessionOwnerRef = useRef<symbol>(Symbol('live-voice-session'));
+  const reconnectWithModel = useCallback(
+    async (model?: PreferredLiveVoiceModel) => {
+      const targetModel = model ?? resolvePreferredLiveVoiceModel();
+      await start(targetModel);
+    },
+    [start],
+  );
+
+  useEffect(() => {
+    publishLiveVoiceSessionState(
+      {
+        active,
+        status,
+        activeModel,
+        reconnect: reconnectWithModel,
+      },
+      sessionOwnerRef.current,
+    );
+  }, [active, activeModel, reconnectWithModel, status]);
+
+  useEffect(() => {
+    const owner = sessionOwnerRef.current;
+    return () => {
+      resetLiveVoiceSessionState(owner);
+    };
+  }, []);
+
+  const localizedError = errorCode
+    ? resolveLiveVoiceErrorMessage(errorCode, undefined, locale)
+    : error
+      ? resolveLiveVoiceErrorMessage('live_error', undefined, locale)
+      : null;
 
   return useMemo(
     () => ({
