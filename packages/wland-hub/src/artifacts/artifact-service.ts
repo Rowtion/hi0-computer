@@ -42,6 +42,8 @@ import {
 
 export interface ArtifactServiceOptions {
   getSpaceDir: () => string | undefined;
+  getHostArtifactStateDir?: () => string | undefined;
+  hostStateDir?: string;
   resolveAllowedSourceFile?: (rawPath: string) => string | null;
   getPreviewOrigin: () => string | null;
   getTheme: () => 'dark' | 'light';
@@ -112,6 +114,8 @@ export class ArtifactService {
     this.options = options;
     this.store = new ArtifactStore({
       getSpaceDir: options.getSpaceDir,
+      getHostArtifactStateDir: options.getHostArtifactStateDir,
+      hostStateDir: options.hostStateDir,
       resolveAllowedSourceFile: options.resolveAllowedSourceFile,
     });
     this.db = new ArtifactDbManager((id) => this.store.getArtifactDir(id));

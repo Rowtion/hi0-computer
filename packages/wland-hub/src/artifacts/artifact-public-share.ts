@@ -562,18 +562,40 @@ export class ArtifactPublicShareManager {
   }
 
   private getOrCreateOwnerKey(): string {
-    const root = this.store.getArtifactsRootDir();
-    if (!root) {
-      throw new Error('Artifact storage directory is unavailable.');
+    const hostRoot = this.store.getHostArtifactStateDir();
+    if (!hostRoot) {
+      throw new Error('Artifact host state directory is unavailable.');
     }
-    mkdirSync(root, { recursive: true });
-    const keyPath = join(root, OWNER_KEY_FILE);
+    mkdirSync(hostRoot, { recursive: true, mode: 0o700 });
+    try {
+      if (process.platform !== 'win32') chmodSync(hostRoot, 0o700);
+    } catch {
+      // Non-fatal
+    }
+    // Never trust or retain a legacy owner key under <spaceDir>/.hi0/artifacts/
+    const legacyRoot = this.store.getArtifactsRootDir();
+    if (legacyRoot) {
+      const legacyKeyPath = join(legacyRoot, OWNER_KEY_FILE);
+      if (existsSync(legacyKeyPath)) {
+        try {
+          rmSync(legacyKeyPath, { force: true });
+        } catch {
+          // Non-fatal
+        }
+      }
+    }
+    const keyPath = join(hostRoot, OWNER_KEY_FILE);
     if (existsSync(keyPath)) {
       const existing = readFileSync(keyPath, 'utf8').trim();
       if (existing.length >= 32) return existing;
     }
     const fresh = randomBytes(32).toString('hex');
     writeFileSync(keyPath, `${fresh}\n`, { mode: 0o600 });
+    try {
+      if (process.platform !== 'win32') chmodSync(keyPath, 0o600);
+    } catch {
+      // Non-fatal
+    }
     return fresh;
   }
 

@@ -221,7 +221,7 @@ test('ArtifactStore rejects symlinks on .hi0, .hi0/artifacts, artifact directory
       html: '<html><body>a</body></html>',
     });
     const idA = pubA.artifact.id;
-    const artDirA = storeA.getArtifactDir(idA)!;
+    const hostMetaA = join(storeA.getHostArtifactStateDir()!, idA, 'meta.json');
     const v1DirA = storeA.getVersionDir(idA, 1)!;
 
     // Replace v1 with a symlink to outsideA
@@ -231,11 +231,12 @@ test('ArtifactStore rejects symlinks on .hi0, .hi0/artifacts, artifact directory
     assert.equal((await storeA.readVersionFileAsync(idA, 1, 'index.html')).ok, false);
     assert.equal((await storeA.resolveVersionFileAsync(idA, 1, 'index.html')).ok, false);
 
-    // Replace meta.json with a symlink to an external meta.json
+    // Replace authoritative host-state meta.json with a symlink to an external meta.json
     const metaCopy = join(outsideA, 'meta.json');
-    writeFileSync(metaCopy, readFileSync(join(artDirA, 'meta.json')));
-    rmSync(join(artDirA, 'meta.json'), { force: true });
-    symlinkSync(metaCopy, join(artDirA, 'meta.json'));
+    writeFileSync(metaCopy, readFileSync(hostMetaA));
+    rmSync(hostMetaA, { force: true });
+    symlinkSync(metaCopy, hostMetaA);
+    storeA.invalidateCache();
     assert.equal(storeA.get(idA), null);
     assert.equal(await storeA.getAsync(idA), null);
 
@@ -253,8 +254,9 @@ test('ArtifactStore rejects symlinks on .hi0, .hi0/artifacts, artifact directory
     assert.ok(storeB.readThumbnail(idB));
 
     const artDirB = storeB.getArtifactDir(idB)!;
+    const hostMetaB = join(storeB.getHostArtifactStateDir()!, idB, 'meta.json');
     mkdirSync(outsideArtDir, { recursive: true });
-    writeFileSync(join(outsideArtDir, 'meta.json'), readFileSync(join(artDirB, 'meta.json')));
+    writeFileSync(join(outsideArtDir, 'meta.json'), readFileSync(hostMetaB));
     writeFileSync(join(outsideArtDir, 'thumb.jpg'), Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
     rmSync(artDirB, { recursive: true, force: true });
     symlinkSync(outsideArtDir, artDirB);
@@ -321,9 +323,9 @@ test('ArtifactStore validates meta.json versions[].files during get/getAsync and
       assert.equal(v3Read.data.toString('utf8'), 'version-1-data');
     }
 
-    // Tamper meta.json with traversal and absolute paths in versions[0].files
+    // Tamper authoritative host-state meta.json with traversal and absolute paths in versions[0].files
     const artDir = store.getArtifactDir(id)!;
-    const metaPath = join(artDir, 'meta.json');
+    const metaPath = join(store.getHostArtifactStateDir()!, id, 'meta.json');
     const originalMeta = JSON.parse(readFileSync(metaPath, 'utf8'));
 
     for (const badEntry of ['../host-secret.txt', '../../host-secret.txt', outsideFile, 'a/../b.txt']) {
