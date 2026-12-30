@@ -24,6 +24,8 @@ export type LiveVisionState = 'active' | 'standby' | 'paused_privacy';
 export const DEFAULT_LIVE_VISION_INTERVAL_MS = 1_000;
 export const DEFAULT_LIVE_VISION_IDLE_STANDBY_MS = 30_000;
 const DEFAULT_MICRO_FLICKER_THRESHOLD_RATIO = 0.015;
+const MAX_SEND_REJECTION_RETRIES = 5;
+const MAX_SEND_REJECTION_DELAY_MS = 16_000;
 
 /**
  * Off-CDP JPEG downscaler for 1 FPS live vision (`<= 44 KiB`) using an in-memory ffmpeg mjpeg pipe.
@@ -187,6 +189,8 @@ export class LiveVisionStreamer {
   private lastActivityAt: number;
   private lastSentAt = 0;
   private lastAttemptAt = 0;
+  private consecutiveSendRejections = 0;
+  private resetGeneration = 0;
   private lastSentFrameHash = '';
   private lastSentLumaGrid: JpegLumaBlockGrid | null = null;
 
@@ -210,6 +214,7 @@ export class LiveVisionStreamer {
   private unsubscribeShadow: (() => void) | null = null;
   private unsubscribeBrowser: (() => void) | null = null;
   private throttleTimer: ReturnType<typeof setTimeout> | null = null;
+  private throttleTimerIsRetry = false;
   private standbyCheckTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: LiveVisionStreamerOptions) {
@@ -304,6 +309,7 @@ export class LiveVisionStreamer {
 
   stop(): void {
     this.started = false;
+    this.consecutiveSendRejections = 0;
     if (this.unsubscribeShadow) {
       this.unsubscribeShadow();
       this.unsubscribeShadow = null;
@@ -312,10 +318,7 @@ export class LiveVisionStreamer {
       this.unsubscribeBrowser();
       this.unsubscribeBrowser = null;
     }
-    if (this.throttleTimer) {
-      clearTimeout(this.throttleTimer);
-      this.throttleTimer = null;
-    }
+    this.clearThrottleTimer();
     if (this.standbyCheckTimer) {
       clearInterval(this.standbyCheckTimer);
       this.standbyCheckTimer = null;
@@ -324,6 +327,9 @@ export class LiveVisionStreamer {
   }
 
   reset(): void {
+    this.resetGeneration += 1;
+    this.consecutiveSendRejections = 0;
+    this.clearThrottleTimer();
     this.lastSentFrameHash = '';
     this.lastSentLumaGrid = null;
     this.lastSentWaylandCommitSeq = -1;
@@ -346,6 +352,7 @@ export class LiveVisionStreamer {
   /** Force an immediate fresh frame push (e.g. post-tool ground-truth or standby wake), bypassing 1s throttle. */
   async pushImmediateFrame(): Promise<boolean> {
     this.lastActivityAt = this.now();
+    this.consecutiveSendRejections = 0;
     if (this.syncState() !== 'active') {
       return false;
     }
@@ -371,21 +378,30 @@ export class LiveVisionStreamer {
     if (shadow && typeof shadow.onCommit === 'function') {
       this.hasEventDrivenSource = true;
       this.unsubscribeShadow = shadow.onCommit((seq) => {
-        this.latestWaylandCommitSeq = Math.max(this.latestWaylandCommitSeq, seq);
-        this.scheduleDirtyPush();
+        const isNewer = seq > this.latestWaylandCommitSeq;
+        if (isNewer) {
+          this.latestWaylandCommitSeq = seq;
+          this.consecutiveSendRejections = 0;
+        }
+        this.scheduleDirtyPush(isNewer);
       });
     }
     const browser = this.options.hostBrowser;
     if (browser && typeof browser.onScreencastFrame === 'function') {
       this.hasEventDrivenSource = true;
       this.unsubscribeBrowser = browser.onScreencastFrame(({ targetId, seq }) => {
+        const isNewer =
+          targetId !== this.latestBrowserTargetId || seq > this.latestBrowserFrameSeq;
         if (targetId !== this.latestBrowserTargetId) {
           this.latestBrowserTargetId = targetId;
           this.latestBrowserFrameSeq = seq;
-        } else {
-          this.latestBrowserFrameSeq = Math.max(this.latestBrowserFrameSeq, seq);
+        } else if (seq > this.latestBrowserFrameSeq) {
+          this.latestBrowserFrameSeq = seq;
         }
-        this.scheduleDirtyPush();
+        if (isNewer) {
+          this.consecutiveSendRejections = 0;
+        }
+        this.scheduleDirtyPush(isNewer);
       });
     }
   }
@@ -401,17 +417,49 @@ export class LiveVisionStreamer {
     return shadowDirty || browserDirty;
   }
 
-  private scheduleDirtyPush(): void {
+  private clearThrottleTimer(): void {
+    if (this.throttleTimer) {
+      clearTimeout(this.throttleTimer);
+      this.throttleTimer = null;
+    }
+    this.throttleTimerIsRetry = false;
+  }
+
+  private scheduleRejectionRetry(): void {
+    const maxDelayMs = Math.max(this.minIntervalMs, MAX_SEND_REJECTION_DELAY_MS);
+    const delayMs = Math.min(
+      maxDelayMs,
+      this.minIntervalMs * 2 ** (this.consecutiveSendRejections - 1),
+    );
+    this.clearThrottleTimer();
+    this.throttleTimerIsRetry = true;
+    this.throttleTimer = setTimeout(() => {
+      this.throttleTimer = null;
+      this.throttleTimerIsRetry = false;
+      if (!this.started || this.options.isCleanedUp()) return;
+      if (this.syncState() !== 'active') return;
+      if (this.isDirty()) {
+        void this.runner.run(false);
+      }
+    }, delayMs);
+    this.throttleTimer.unref?.();
+  }
+
+  private scheduleDirtyPush(supersedesRetry = false): void {
     if (!this.started || this.options.isCleanedUp()) return;
     if (this.syncState() !== 'active') return;
     if (!this.isDirty()) return;
 
+    if (this.throttleTimer && this.throttleTimerIsRetry) {
+      if (!supersedesRetry) {
+        return;
+      }
+      this.clearThrottleTimer();
+    }
+
     const elapsed = this.now() - Math.max(this.lastSentAt, this.lastAttemptAt);
     if (elapsed >= this.minIntervalMs) {
-      if (this.throttleTimer) {
-        clearTimeout(this.throttleTimer);
-        this.throttleTimer = null;
-      }
+      this.clearThrottleTimer();
       void this.runner.run(false);
       return;
     }
@@ -420,6 +468,7 @@ export class LiveVisionStreamer {
       const waitMs = Math.max(10, this.minIntervalMs - elapsed);
       this.throttleTimer = setTimeout(() => {
         this.throttleTimer = null;
+        this.throttleTimerIsRetry = false;
         if (!this.started || this.options.isCleanedUp()) return;
         if (this.syncState() !== 'active') return;
         if (this.isDirty()) {
@@ -616,20 +665,24 @@ export class LiveVisionStreamer {
     const capturedWaylandSeq = this.latestWaylandCommitSeq;
     const capturedBrowserTarget = this.latestBrowserTargetId;
     const capturedBrowserSeq = this.latestBrowserFrameSeq;
+    const capturedResetGen = this.resetGeneration;
 
     let sent = false;
+    let sendRejected = false;
     try {
       this.lastAttemptAt = this.now();
       const sessionId = this.options.getSessionId();
       const frame = await this.captureCompactStageJpeg(sessionId);
       if (
         !frame ||
+        this.resetGeneration !== capturedResetGen ||
         this.options.isCleanedUp() ||
         !this.options.isConnected() ||
         this.syncState() !== 'active'
       ) {
-        if (!frame) {
+        if (!frame && this.resetGeneration === capturedResetGen) {
           // Consume captured sequence numbers so an empty/minimized stage never spin-loops
+          this.consecutiveSendRejections = 0;
           this.markSequencesConsumed(capturedWaylandSeq, capturedBrowserTarget, capturedBrowserSeq);
         }
         return false;
@@ -637,6 +690,7 @@ export class LiveVisionStreamer {
 
       const frameHash = createHash('sha1').update(frame.data).digest('hex');
       if (!force && frameHash === this.lastSentFrameHash) {
+        this.consecutiveSendRejections = 0;
         this.markSequencesConsumed(capturedWaylandSeq, capturedBrowserTarget, capturedBrowserSeq);
         return false;
       }
@@ -655,6 +709,7 @@ export class LiveVisionStreamer {
           estimateDecodedFrameChangeRatio(this.lastSentLumaGrid, nextLumaGrid) <
             this.microFlickerThresholdRatio
         ) {
+          this.consecutiveSendRejections = 0;
           this.markSequencesConsumed(capturedWaylandSeq, capturedBrowserTarget, capturedBrowserSeq);
           return false;
         }
@@ -665,7 +720,11 @@ export class LiveVisionStreamer {
         this.lastSentAt = this.now();
         this.lastSentFrameHash = frameHash;
         this.lastSentLumaGrid = nextLumaGrid;
+        this.consecutiveSendRejections = 0;
         this.markSequencesConsumed(capturedWaylandSeq, capturedBrowserTarget, capturedBrowserSeq);
+      } else {
+        this.lastAttemptAt = this.now();
+        sendRejected = true;
       }
       return sent;
     } finally {
@@ -675,11 +734,25 @@ export class LiveVisionStreamer {
         this.latestWaylandCommitSeq > capturedWaylandSeq ||
         this.latestBrowserTargetId !== capturedBrowserTarget ||
         this.latestBrowserFrameSeq !== capturedBrowserSeq;
-      if (this.started && !this.options.isCleanedUp() && newerEventArrived && this.isDirty()) {
+      if (this.resetGeneration !== capturedResetGen) {
+        // Stale capture superseded by reset(); skip scheduling follow-up timers.
+      } else if (this.started && !this.options.isCleanedUp() && newerEventArrived && this.isDirty()) {
+        this.consecutiveSendRejections = 0;
         const trailing = setTimeout(() => {
-          this.scheduleDirtyPush();
+          this.scheduleDirtyPush(true);
         }, 0);
         trailing.unref?.();
+      } else if (
+        sendRejected &&
+        this.started &&
+        !this.options.isCleanedUp() &&
+        this.syncState() === 'active' &&
+        this.isDirty()
+      ) {
+        this.consecutiveSendRejections += 1;
+        if (this.consecutiveSendRejections <= MAX_SEND_REJECTION_RETRIES) {
+          this.scheduleRejectionRetry();
+        }
       }
     }
   }
