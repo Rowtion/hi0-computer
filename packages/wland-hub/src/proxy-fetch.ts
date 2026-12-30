@@ -977,6 +977,132 @@ function getAgentBusySocketCount(agent: http.Agent): number {
   return count;
 }
 
+type ProxyTunnelCreateConnection = (
+  reqOpts: ProxyClientRequestArgs,
+  callback?: (err: Error | null, socket?: net.Socket) => void,
+) => net.Socket | undefined;
+
+interface ProxyTunnelConnectionHandlerOptions {
+  targetUrl: URL;
+  proxyUrl: URL;
+  cleanTargetHost: string;
+  tlsOptions?: tls.ConnectionOptions;
+  connectTimeoutMs?: number;
+  activeAbortControllers: Set<AbortController>;
+  activeSockets: Set<Duplex>;
+  isDestroyed: () => boolean;
+  useTls: boolean;
+  onConnectStart?: () => void;
+  onConnectSettled?: () => void;
+  onSocketDone?: () => void;
+  configureTlsSocket?: (tlsSocket: tls.TLSSocket) => void;
+}
+
+function createProxyTunnelConnectionHandler(
+  options: ProxyTunnelConnectionHandlerOptions,
+): ProxyTunnelCreateConnection {
+  const {
+    targetUrl,
+    proxyUrl,
+    cleanTargetHost,
+    tlsOptions,
+    connectTimeoutMs,
+    activeAbortControllers,
+    activeSockets,
+    isDestroyed,
+    useTls,
+    onConnectStart,
+    onConnectSettled,
+    onSocketDone,
+    configureTlsSocket,
+  } = options;
+
+  return (reqOpts, callback) => {
+    const reqSignal = reqOpts?.[PROXY_REQUEST_SIGNAL];
+    if (isDestroyed() || reqSignal?.aborted) {
+      callback?.(createAbortError(reqSignal), undefined);
+      return undefined;
+    }
+
+    const connectAbort = new AbortController();
+    activeAbortControllers.add(connectAbort);
+    const onReqAbort = () => {
+      connectAbort.abort(reqSignal?.reason);
+    };
+    if (reqSignal) {
+      if (reqSignal.aborted) {
+        onReqAbort();
+      } else {
+        reqSignal.addEventListener('abort', onReqAbort, { once: true });
+      }
+    }
+    const detachReqSignal = () => {
+      reqSignal?.removeEventListener('abort', onReqAbort);
+    };
+
+    onConnectStart?.();
+    void openProxyConnectTunnel({
+      targetUrl,
+      proxyUrl,
+      signal: connectAbort.signal,
+      tlsOptions,
+      connectTimeoutMs,
+    }).then(
+      (tunneledSocket) => {
+        onConnectSettled?.();
+        activeAbortControllers.delete(connectAbort);
+        detachReqSignal();
+
+        if (isDestroyed() || connectAbort.signal.aborted || reqSignal?.aborted) {
+          tunneledSocket.on('error', () => {});
+          tunneledSocket.destroy();
+          callback?.(createAbortError(reqSignal ?? connectAbort.signal), undefined);
+          onSocketDone?.();
+          return;
+        }
+
+        activeSockets.add(tunneledSocket);
+        tunneledSocket.once('close', () => {
+          activeSockets.delete(tunneledSocket);
+          if (!useTls) {
+            onSocketDone?.();
+          }
+        });
+
+        if (useTls) {
+          const tlsSocket = tls.connect({
+            socket: tunneledSocket,
+            host: cleanTargetHost,
+            ...(net.isIP(cleanTargetHost) === 0 ? { servername: cleanTargetHost } : undefined),
+            ...tlsOptions,
+          });
+          activeSockets.add(tlsSocket);
+          configureTlsSocket?.(tlsSocket);
+          tlsSocket.once('close', () => {
+            activeSockets.delete(tlsSocket);
+            if (!tunneledSocket.destroyed) {
+              tunneledSocket.destroy();
+            }
+            onSocketDone?.();
+          });
+          callback?.(null, tlsSocket);
+          return;
+        }
+
+        callback?.(null, tunneledSocket);
+      },
+      (err) => {
+        onConnectSettled?.();
+        activeAbortControllers.delete(connectAbort);
+        detachReqSignal();
+        callback?.(err instanceof Error ? err : new Error(String(err)), undefined);
+        onSocketDone?.();
+      },
+    );
+    return undefined;
+  };
+}
+
 function getOrCreatePooledProxyAgent(
   pool: Map<string, http.Agent>,
   params: {
@@ -1129,90 +1255,33 @@ function getOrCreatePooledProxyAgent(
 
   // Override `createConnection` to establish a TLS-over-HTTP-CONNECT tunnel on demand.
   // Idle sockets are reused across subsequent requests to the same (proxy, target) origin.
-  customAgent.createConnection = (reqOpts, callback) => {
-    const reqSignal = reqOpts?.[PROXY_REQUEST_SIGNAL];
-    if (destroyed || reqSignal?.aborted) {
-      callback?.(createAbortError(reqSignal), undefined);
-      return undefined;
-    }
-
-    const connectAbort = new AbortController();
-    activeAbortControllers.add(connectAbort);
-    const onReqAbort = () => {
-      connectAbort.abort(reqSignal?.reason);
-    };
-    if (reqSignal) {
-      if (reqSignal.aborted) {
-        onReqAbort();
-      } else {
-        reqSignal.addEventListener('abort', onReqAbort, { once: true });
-      }
-    }
-    const detachReqSignal = () => {
-      reqSignal?.removeEventListener('abort', onReqAbort);
-    };
-
-    pendingConnects += 1;
-    void openProxyConnectTunnel({
-      targetUrl: params.targetUrl,
-      proxyUrl: params.proxyUrl,
-      signal: connectAbort.signal,
-      tlsOptions: params.tlsOptions,
-      connectTimeoutMs: params.connectTimeoutMs,
-    }).then(
-      (tunneledSocket) => {
-        pendingConnects = Math.max(0, pendingConnects - 1);
-        activeAbortControllers.delete(connectAbort);
-        detachReqSignal();
-
-        if (destroyed || connectAbort.signal.aborted || reqSignal?.aborted) {
-          tunneledSocket.on('error', () => {});
-          tunneledSocket.destroy();
-          callback?.(createAbortError(reqSignal ?? connectAbort.signal), undefined);
-          drainWaitingRequests();
-          return;
-        }
-
-        activeSockets.add(tunneledSocket);
-        tunneledSocket.once('close', () => {
-          activeSockets.delete(tunneledSocket);
-        });
-
-        const tlsSocket = tls.connect({
-          socket: tunneledSocket,
-          host: params.cleanTargetHost,
-          ...(net.isIP(params.cleanTargetHost) === 0
-            ? { servername: params.cleanTargetHost }
-            : undefined),
-          ...params.tlsOptions,
-        });
-        activeSockets.add(tlsSocket);
-        tlsSocket.on('error', () => {});
-        tlsSocket.once('close', () => {
-          activeSockets.delete(tlsSocket);
-          if (!tunneledSocket.destroyed) {
-            tunneledSocket.destroy();
-          }
-          drainWaitingRequests();
-        });
-        tlsSocket.on('free', () => {
-          tlsSocket.unref?.();
-        });
-        tlsSocket.on('timeout', () => {
-          tlsSocket.destroy();
-        });
-        callback?.(null, tlsSocket);
-      },
-      (err) => {
-        pendingConnects = Math.max(0, pendingConnects - 1);
-        activeAbortControllers.delete(connectAbort);
-        detachReqSignal();
-        callback?.(err instanceof Error ? err : new Error(String(err)), undefined);
-        drainWaitingRequests();
-      },
-    );
-    return undefined;
-  };
+  customAgent.createConnection = createProxyTunnelConnectionHandler({
+    targetUrl: params.targetUrl,
+    proxyUrl: params.proxyUrl,
+    cleanTargetHost: params.cleanTargetHost,
+    tlsOptions: params.tlsOptions,
+    connectTimeoutMs: params.connectTimeoutMs,
+    activeAbortControllers,
+    activeSockets,
+    isDestroyed: () => destroyed,
+    useTls: true,
+    onConnectStart: () => {
+      pendingConnects += 1;
+    },
+    onConnectSettled: () => {
+      pendingConnects = Math.max(0, pendingConnects - 1);
+    },
+    onSocketDone: drainWaitingRequests,
+    configureTlsSocket: (tlsSocket) => {
+      tlsSocket.on('error', () => {});
+      tlsSocket.on('free', () => {
+        tlsSocket.unref?.();
+      });
+      tlsSocket.on('timeout', () => {
+        tlsSocket.destroy();
+      });
+    },
+  });
 
   pool.set(key, agent);
   return agent;
@@ -1951,77 +2020,17 @@ export function createProxyWebSocketAgent(
     });
   };
 
-  wsCustomAgent.createConnection = (reqOpts, callback) => {
-    const reqSignal = reqOpts?.[PROXY_REQUEST_SIGNAL];
-    if (destroyed || reqSignal?.aborted) {
-      callback(createAbortError(reqSignal));
-      return;
-    }
-
-    const connectAbort = new AbortController();
-    activeAbortControllers.add(connectAbort);
-    const onReqAbort = () => {
-      connectAbort.abort(reqSignal?.reason);
-    };
-    if (reqSignal) {
-      if (reqSignal.aborted) {
-        onReqAbort();
-      } else {
-        reqSignal.addEventListener('abort', onReqAbort, { once: true });
-      }
-    }
-    const detachReqSignal = () => {
-      reqSignal?.removeEventListener('abort', onReqAbort);
-    };
-
-    void openProxyConnectTunnel({
-      targetUrl: parsedTarget,
-      proxyUrl: parsedProxy,
-      signal: connectAbort.signal,
-      tlsOptions: options.tlsOptions,
-      connectTimeoutMs,
-    }).then(
-      (tunneledSocket) => {
-        activeAbortControllers.delete(connectAbort);
-        detachReqSignal();
-        if (destroyed || connectAbort.signal.aborted || reqSignal?.aborted) {
-          tunneledSocket.destroy();
-          callback(createAbortError(reqSignal ?? connectAbort.signal));
-          return;
-        }
-
-        activeSockets.add(tunneledSocket);
-        tunneledSocket.once('close', () => {
-          activeSockets.delete(tunneledSocket);
-        });
-
-        if (isSecureTarget) {
-          const tlsSocket = tls.connect({
-            socket: tunneledSocket,
-            host: cleanTargetHost,
-            ...(net.isIP(cleanTargetHost) === 0 ? { servername: cleanTargetHost } : undefined),
-            ...options.tlsOptions,
-          });
-          activeSockets.add(tlsSocket);
-          tlsSocket.once('close', () => {
-            activeSockets.delete(tlsSocket);
-            if (!tunneledSocket.destroyed) {
-              tunneledSocket.destroy();
-            }
-          });
-          callback(null, tlsSocket);
-          return;
-        }
-
-        callback(null, tunneledSocket);
-      },
-      (err) => {
-        activeAbortControllers.delete(connectAbort);
-        detachReqSignal();
-        callback(err instanceof Error ? err : new Error(String(err)));
-      },
-    );
-  };
+  wsCustomAgent.createConnection = createProxyTunnelConnectionHandler({
+    targetUrl: parsedTarget,
+    proxyUrl: parsedProxy,
+    cleanTargetHost,
+    tlsOptions: options.tlsOptions,
+    connectTimeoutMs,
+    activeAbortControllers,
+    activeSockets,
+    isDestroyed: () => destroyed,
+    useTls: isSecureTarget,
+  });
 
   return agent;
 }

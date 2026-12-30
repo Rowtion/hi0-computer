@@ -1137,6 +1137,103 @@ test('createProxyAwareWebSocket tunnels wss:// via HTTPS_PROXY CONNECT with Prox
   }
 });
 
+test('createProxyWebSocketAgent attaches error listener before destroying tunnel socket on post-connect abort', async (t) => {
+  const uncaught: unknown[] = [];
+  const onUncaught = (err: unknown) => uncaught.push(err);
+  process.on('uncaughtException', onUncaught);
+
+  const openProxySockets = new Set<net.Socket>();
+  const proxyServer = http.createServer();
+  proxyServer.on('connect', (_req, clientSocket) => {
+    const sock = clientSocket as net.Socket;
+    openProxySockets.add(sock);
+    sock.once('close', () => openProxySockets.delete(sock));
+    sock.on('error', () => {});
+    sock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+  });
+  await new Promise<void>((resolve) => proxyServer.listen(0, '127.0.0.1', () => resolve()));
+  const proxyPort = (proxyServer.address() as net.AddressInfo).port;
+
+  const origHttpRequest = http.request.bind(http);
+  const tlsConnectSpy = t.mock.method(tls, 'connect');
+
+  let agent: http.Agent | undefined;
+  let observedSocket: net.Socket | null = null;
+  let teardownErrorEmitted = false;
+
+  t.mock.method(http, 'request', ((...args: Parameters<typeof http.request>) => {
+    const req = origHttpRequest(...args);
+    req.once('connect', (_res, socket) => {
+      observedSocket = socket;
+      // Schedule after openProxyConnectTunnel resolves its promise (two microtasks)
+      // but before the agent's .then handler runs.
+      queueMicrotask(() => {
+        queueMicrotask(() => {
+          // Clear any pre-existing error listeners so the post-connect abort path
+          // must attach its own guard before destroying the socket.
+          socket.removeAllListeners('error');
+          const origDestroy = socket.destroy.bind(socket);
+          socket.destroy = ((err?: Error) => {
+            teardownErrorEmitted = true;
+            socket.emit('error', new Error('post-connect teardown socket error'));
+            return origDestroy(err);
+          }) as typeof socket.destroy;
+          agent?.destroy();
+        });
+      });
+    });
+    return req;
+  }) as typeof http.request);
+
+  try {
+    agent = createProxyWebSocketAgent('wss://127.0.0.1:4443/ws', {
+      env: { HTTPS_PROXY: `http://127.0.0.1:${proxyPort}` },
+    });
+    assert.ok(agent, 'expected WebSocket proxy agent to be created');
+
+    const createConnection = (
+      agent as unknown as {
+        createConnection: (
+          opts: http.ClientRequestArgs,
+          callback: (err: Error | null, socket?: net.Socket) => void,
+        ) => void;
+      }
+    ).createConnection;
+
+    const callbackErr = await new Promise<Error | null>((resolve) => {
+      createConnection({}, (err) => resolve(err));
+    });
+
+    assert.ok(callbackErr instanceof Error, 'expected abort error from post-connect abort');
+    assert.equal(teardownErrorEmitted, true, 'expected socket teardown error to be emitted');
+    assert.ok(observedSocket, 'expected CONNECT socket to be observed');
+    assert.equal(
+      (observedSocket as net.Socket).destroyed,
+      true,
+      'expected tunneled socket to be destroyed on post-connect abort',
+    );
+    assert.equal(
+      tlsConnectSpy.mock.callCount(),
+      0,
+      'tls.connect must not be called when WebSocket proxy agent is aborted after CONNECT',
+    );
+    assert.deepEqual(
+      uncaught,
+      [],
+      'expected no uncaught exceptions when socket emits error during post-connect abort teardown',
+    );
+  } finally {
+    process.off('uncaughtException', onUncaught);
+    agent?.destroy();
+    for (const sock of openProxySockets) {
+      sock.destroy();
+    }
+    openProxySockets.clear();
+    proxyServer.closeAllConnections();
+    await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
+  }
+});
+
 async function waitForCondition(predicate: () => boolean, timeoutMs = 2000): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (!predicate() && Date.now() < deadline) {
