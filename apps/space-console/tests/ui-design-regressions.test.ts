@@ -2519,3 +2519,191 @@ test('ManagedSessionDetailView prevents header flex-crush, egg-shaped usage pill
     'ManagedSessionDetailView must keep composerRef attached to the docked footer',
   );
 });
+
+test('DesktopToastLayer, SpiritOrbDock, and managed-stage.css scope dark-obsidian polarity to active theme and Abyss/bootstrap states', async () => {
+  const toastSrc = readFileSync(
+    resolve(consoleRoot, 'src/agent-island/DesktopToastLayer.tsx'),
+    'utf8',
+  );
+  const dockSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/SpiritOrbDock.tsx'),
+    'utf8',
+  );
+  const stageCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
+    'utf8',
+  );
+
+  // 1. DesktopToastLayer subscribes to useDocumentTheme and conditionally scopes dark-obsidian/dark
+  assert.match(
+    toastSrc,
+    /import\s*\{\s*useDocumentTheme\s*\}\s*from\s*'\.\.\/lib\/use-document-theme';/,
+    'DesktopToastLayer must import useDocumentTheme',
+  );
+  assert.match(
+    toastSrc,
+    /const\s+docTheme\s*=\s*useDocumentTheme\(\);/,
+    'DesktopToastLayer must read the active document theme via useDocumentTheme()',
+  );
+  assert.match(
+    toastSrc,
+    /className="hi0-di-toast-tray arc-ui"[\s\S]*?data-hi0-scope=\{isDark \? 'dark-obsidian' : undefined\}[\s\S]*?data-hi0-theme=\{isDark \? 'dark' : undefined\}/,
+    'DesktopToastLayer must scope dark-obsidian and dark theme attributes on .hi0-di-toast-tray only when docTheme === "dark"',
+  );
+  assert.doesNotMatch(
+    toastSrc,
+    /data-hi0-scope="dark-obsidian"/,
+    'DesktopToastLayer must not hardcode data-hi0-scope="dark-obsidian"',
+  );
+
+  // 2. SpiritOrbDock derives isDarkChrome from isAbyssOrRevealing || docTheme === 'dark'
+  assert.match(
+    dockSrc,
+    /const\s+isDarkChrome\s*=\s*isAbyssOrRevealing\s*\|\|\s*docTheme\s*===\s*'dark';/,
+    'SpiritOrbDock must derive isDarkChrome from isAbyssOrRevealing || docTheme === "dark"',
+  );
+  assert.match(
+    dockSrc,
+    /className="hi0-spirit-capsule hi0-spirit-capsule--m3 arc-ui"[\s\S]*?data-hi0-scope=\{isDarkChrome \? 'dark-obsidian' : undefined\}[\s\S]*?data-hi0-theme=\{isDarkChrome \? 'dark' : undefined\}/,
+    'SpiritOrbDock capsule form must conditionally apply dark-obsidian and dark theme attributes via isDarkChrome',
+  );
+  assert.match(
+    dockSrc,
+    /className="hi0-spirit-dock__overhead arc-ui"[\s\S]*?data-hi0-scope=\{isDarkChrome \? 'dark-obsidian' : undefined\}[\s\S]*?data-hi0-theme=\{isDarkChrome \? 'dark' : undefined\}/,
+    'SpiritOrbDock overhead stack must conditionally apply dark-obsidian and dark theme attributes via isDarkChrome',
+  );
+  assert.match(
+    dockSrc,
+    /className="hi0-spirit-orb-kbd-trigger"[\s\S]*?data-hi0-scope=\{isDarkChrome \? 'dark-obsidian' : undefined\}[\s\S]*?data-hi0-theme=\{isDarkChrome \? 'dark' : undefined\}/,
+    'SpiritOrbDock orb keyboard trigger must conditionally apply dark-obsidian and dark theme attributes via isDarkChrome',
+  );
+  assert.doesNotMatch(
+    dockSrc,
+    /data-hi0-scope="dark-obsidian"/,
+    'SpiritOrbDock must not hardcode data-hi0-scope="dark-obsidian"',
+  );
+
+  // 3. managed-stage.css removes hardcoded color-scheme: dark from theme-adaptive controls while keeping it on .hi0-spirit-abyss-kbd-btn
+  const overheadBlock = stageCss.match(/\.hi0-spirit-dock__overhead\s*\{([^}]*)\}/);
+  assert.ok(overheadBlock, 'managed-stage.css must define .hi0-spirit-dock__overhead');
+  assert.doesNotMatch(
+    overheadBlock[1],
+    /color-scheme:\s*dark/,
+    '.hi0-spirit-dock__overhead must not hardcode color-scheme: dark',
+  );
+
+  const satelliteBlock = stageCss.match(
+    /\.hi0-spirit-orb-position-trigger,\s*\.hi0-spirit-orb-kbd-trigger,\s*\.hi0-spirit-orb-settings-trigger\s*\{([^}]*)\}/,
+  );
+  assert.ok(satelliteBlock, 'managed-stage.css must define orb satellite trigger rule');
+  assert.doesNotMatch(
+    satelliteBlock[1],
+    /color-scheme:\s*dark/,
+    'Orb satellite triggers must not hardcode color-scheme: dark',
+  );
+
+  const capsuleShellBlock = stageCss.match(/\.hi0-spirit-shell--capsule\s*\{([^}]*)\}/);
+  assert.ok(capsuleShellBlock, 'managed-stage.css must define .hi0-spirit-shell--capsule');
+  assert.doesNotMatch(
+    capsuleShellBlock[1],
+    /color-scheme:\s*dark/,
+    '.hi0-spirit-shell--capsule must not hardcode color-scheme: dark',
+  );
+
+  const abyssKbdBtnBlock = stageCss.match(/\.hi0-spirit-abyss-kbd-btn\s*\{([^}]*)\}/);
+  assert.ok(abyssKbdBtnBlock, 'managed-stage.css must define .hi0-spirit-abyss-kbd-btn');
+  assert.match(
+    abyssKbdBtnBlock[1],
+    /color-scheme:\s*dark;/,
+    '.hi0-spirit-abyss-kbd-btn must keep color-scheme: dark for the dark Abyss bootstrap stage',
+  );
+
+  // 4. SSR render checks (Cloud / light mode server snapshot)
+  const { DesktopToastLayer } = await import('../src/agent-island/DesktopToastLayer');
+  const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
+
+  const cloudToastHtml = renderToStaticMarkup(
+    React.createElement(DesktopToastLayer, {
+      topBarOffset: 'island',
+      toasts: [
+        {
+          id: 'cloud-toast',
+          title: 'Workspace ready',
+          body: 'Your cloud desktop is connected',
+          tone: 'info',
+        },
+      ],
+      onDismissToast: () => undefined,
+    }),
+  );
+  assert.match(cloudToastHtml, /class="hi0-di-toast-tray arc-ui"/);
+  assert.doesNotMatch(
+    cloudToastHtml,
+    /data-hi0-scope="dark-obsidian"/,
+    'DesktopToastLayer must omit dark-obsidian scope in Cloud (light) mode',
+  );
+  assert.doesNotMatch(
+    cloudToastHtml,
+    /data-hi0-theme="dark"/,
+    'DesktopToastLayer must omit dark theme attribute in Cloud (light) mode',
+  );
+
+  const noop = () => undefined;
+  const baseDockProps = {
+    visible: true,
+    configured: true,
+    session: null,
+    streaming: null,
+    lastError: null,
+    onSendPrompt: noop,
+    onCancel: noop,
+    onAnswerQuestion: noop,
+    onCreateNewSession: noop,
+    onOpenFullActivitySession: noop,
+    onOpenAgentSettings: noop,
+  };
+
+  // Cloud mode (light + inactive): orb keyboard trigger & capsule omit dark-obsidian
+  const cloudOrbHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      ...baseDockProps,
+      bootstrapPhase: 'inactive',
+    }),
+  );
+  assert.match(cloudOrbHtml, /class="hi0-spirit-orb-kbd-trigger"/);
+  assert.doesNotMatch(
+    cloudOrbHtml,
+    /hi0-spirit-orb-kbd-trigger"[^>]*data-hi0-scope="dark-obsidian"/,
+    'Orb keyboard trigger must omit dark-obsidian scope in Cloud (light) mode',
+  );
+
+  const cloudCapsuleHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      ...baseDockProps,
+      initialStage: 'capsule',
+      bootstrapPhase: 'inactive',
+    }),
+  );
+  assert.match(cloudCapsuleHtml, /class="hi0-spirit-capsule hi0-spirit-capsule--m3 arc-ui"/);
+  assert.doesNotMatch(
+    cloudCapsuleHtml,
+    /hi0-spirit-capsule hi0-spirit-capsule--m3 arc-ui"[^>]*data-hi0-scope="dark-obsidian"/,
+    'SpiritOrbDock capsule must omit dark-obsidian scope in Cloud (light) mode',
+  );
+
+  // Act 1 / Act 2 bootstrap states (`abyss` and `revealing`) preserve dark-obsidian even under light root theme
+  for (const phase of ['abyss', 'revealing'] as const) {
+    const bootstrapCapsuleHtml = renderToStaticMarkup(
+      React.createElement(SpiritOrbDock, {
+        ...baseDockProps,
+        initialStage: 'capsule',
+        bootstrapPhase: phase,
+      }),
+    );
+    assert.match(
+      bootstrapCapsuleHtml,
+      /class="hi0-spirit-capsule hi0-spirit-capsule--m3 arc-ui"[^>]*data-hi0-scope="dark-obsidian"[^>]*data-hi0-theme="dark"/,
+      `SpiritOrbDock capsule must preserve dark-obsidian and dark theme during bootstrapPhase="${phase}"`,
+    );
+  }
+});

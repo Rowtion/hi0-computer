@@ -3,6 +3,7 @@ import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import { X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
+import { useDocumentTheme } from '../lib/use-document-theme';
 import { Button } from '../ui';
 import './dynamic-island-morph.css';
 
@@ -89,6 +90,8 @@ export function DesktopToastLayer({
 }: DesktopToastLayerProps) {
   const { t } = useI18n();
   const { setTrayPaused } = useActionFeedback();
+  const docTheme = useDocumentTheme();
+  const isDark = docTheme === 'dark';
   const reducedMotion = Boolean(useReducedMotion());
   const trayRef = useRef<HTMLDivElement>(null);
   const hoveredRef = useRef(false);
@@ -117,8 +120,8 @@ export function DesktopToastLayer({
       ref={trayRef}
       className="hi0-di-toast-tray arc-ui"
       role="region"
-      data-hi0-scope="dark-obsidian"
-      data-hi0-theme="dark"
+      data-hi0-scope={isDark ? 'dark-obsidian' : undefined}
+      data-hi0-theme={isDark ? 'dark' : undefined}
       data-offset={topBarOffset}
       aria-live="polite"
       aria-label={t('desktop.notifications.aria')}

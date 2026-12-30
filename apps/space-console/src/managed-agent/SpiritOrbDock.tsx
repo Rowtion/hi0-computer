@@ -799,6 +799,7 @@ export function SpiritOrbDock({
   const storedSubtitleStyle = useLiveSubtitleStyle();
   const effectiveSubtitleStyle = controlledSubtitleStyle ?? storedSubtitleStyle;
   const isAbyssOrRevealing = bootstrapPhase === 'abyss' || bootstrapPhase === 'revealing';
+  const isDarkChrome = isAbyssOrRevealing || docTheme === 'dark';
   const bootstrapSubtitleStyle = useMemo<LiveSubtitleStyle>(
     () =>
       isAbyssOrRevealing
@@ -2877,8 +2878,8 @@ export function SpiritOrbDock({
     <m.form
       key="spirit-capsule"
       className="hi0-spirit-capsule hi0-spirit-capsule--m3 arc-ui"
-      data-hi0-scope="dark-obsidian"
-      data-hi0-theme="dark"
+      data-hi0-scope={isDarkChrome ? 'dark-obsidian' : undefined}
+      data-hi0-theme={isDarkChrome ? 'dark' : undefined}
       style={{ transformOrigin: shellTransformOrigin }}
       onSubmit={handleSubmit}
       initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.94, y: 6 }}
@@ -3344,8 +3345,8 @@ export function SpiritOrbDock({
         (sentBubble && stage !== 'panel') ? (
           <div
             className="hi0-spirit-dock__overhead arc-ui"
-            data-hi0-scope="dark-obsidian"
-            data-hi0-theme="dark"
+            data-hi0-scope={isDarkChrome ? 'dark-obsidian' : undefined}
+            data-hi0-theme={isDarkChrome ? 'dark' : undefined}
             data-placement={safePoint.verticalZone === 'top' ? 'bottom' : 'top'}
             data-halign={safePoint.horizontalAlign}
           >
@@ -3805,8 +3806,8 @@ export function SpiritOrbDock({
                       <ChromeButton
                         type="button"
                         className="hi0-spirit-orb-kbd-trigger"
-                        data-hi0-scope="dark-obsidian"
-                        data-hi0-theme="dark"
+                        data-hi0-scope={isDarkChrome ? 'dark-obsidian' : undefined}
+                        data-hi0-theme={isDarkChrome ? 'dark' : undefined}
                         data-satellite="keyboard"
                         data-side={microKeyboardSide}
                         data-slot="0"
