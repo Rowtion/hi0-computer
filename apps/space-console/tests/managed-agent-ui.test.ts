@@ -3529,11 +3529,12 @@ test('Act 0 onboarding exposes multi-provider selector, Gemini fast path, keyles
     appSrc,
     /onOpenAgentSettings=\{\(\) =>\s*managedAgent\.configured \? openSettingsAt\('agent'\) : openOnboardingSetup\('login'\)\s*\}/,
   );
-  const onCompleteIdx = appSrc.indexOf('onComplete={() => {');
-  assert.ok(onCompleteIdx >= 0);
-  const onCompleteSlice = appSrc.slice(onCompleteIdx, onCompleteIdx + 700);
-  assert.ok(onCompleteSlice.includes("localStorage.setItem('hi0.onboarding.v1.done', 'true')"));
-  assert.ok(onCompleteSlice.includes('stripOnboardingQueryParam'));
+  assert.ok(appSrc.includes('onComplete={completeOnboardingExit}'));
+  const completeExitIdx = appSrc.indexOf('const completeOnboardingExit = useCallback(() => {');
+  assert.ok(completeExitIdx >= 0);
+  const completeExitSlice = appSrc.slice(completeExitIdx, completeExitIdx + 1200);
+  assert.ok(completeExitSlice.includes("localStorage.setItem('hi0.onboarding.v1.done', 'true')"));
+  assert.ok(completeExitSlice.includes('stripOnboardingQueryParam'));
 
   // 5. Hi0Onboarding wires Act 0 non-Gemini saves through directWakeAllowed / abyss silent bootstrap or handleEnterDesktop
   const onboardingSrc = readFileSync(resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'), 'utf8');

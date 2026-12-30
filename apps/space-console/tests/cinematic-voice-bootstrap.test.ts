@@ -1135,11 +1135,35 @@ test('External MCP and BYOK onboarding exits block on unready checks/errors, rou
   assert.ok(footerSlice.includes('footerExitBlocked'));
   assert.ok(footerSlice.includes('wizardExitBlocked'));
 
-  const onCompleteIdx = appSrc.indexOf('onComplete={() => {');
-  assert.ok(onCompleteIdx >= 0);
-  const onCompleteSlice = appSrc.slice(onCompleteIdx, onCompleteIdx + 750);
-  const guardIdx = onCompleteSlice.indexOf('shouldPersistOnboardingCompletion(');
-  const doneIdx = onCompleteSlice.indexOf("localStorage.setItem('hi0.onboarding.v1.done', 'true')");
-  const postIdx = onCompleteSlice.indexOf("'/api/space/voice-bootstrap/complete'");
+  const completeExitIdx = appSrc.indexOf('const completeOnboardingExit = useCallback(() => {');
+  assert.ok(completeExitIdx >= 0);
+  const completeExitSlice = appSrc.slice(completeExitIdx, completeExitIdx + 1200);
+  const guardIdx = completeExitSlice.indexOf('shouldPersistOnboardingCompletion(');
+  const doneIdx = completeExitSlice.indexOf("localStorage.setItem('hi0.onboarding.v1.done', 'true')");
+  const postIdx = completeExitSlice.indexOf("'/api/space/voice-bootstrap/complete'");
   assert.ok(guardIdx >= 0 && doneIdx > guardIdx && postIdx > doneIdx);
+  assert.ok(appSrc.includes('onComplete={completeOnboardingExit}'));
+});
+
+test('onStartVoiceSession shares onboarding completion persistence and URL cleanup while still triggering live voice', () => {
+  const appSrc = readFileSync(resolve(SRC, 'App.tsx'), 'utf8');
+
+  const completeExitIdx = appSrc.indexOf('const completeOnboardingExit = useCallback(() => {');
+  assert.ok(completeExitIdx >= 0);
+  const completeExitSlice = appSrc.slice(completeExitIdx, completeExitIdx + 1200);
+  const guardIdx = completeExitSlice.indexOf('shouldPersistOnboardingCompletion(');
+  const doneIdx = completeExitSlice.indexOf("localStorage.setItem('hi0.onboarding.v1.done', 'true')");
+  const postIdx = completeExitSlice.indexOf("'/api/space/voice-bootstrap/complete'");
+  assert.ok(guardIdx >= 0 && doneIdx > guardIdx && postIdx > doneIdx);
+  assert.ok(completeExitSlice.includes('stripOnboardingQueryParam(window.location.href)'));
+  assert.ok(completeExitSlice.includes('window.history.replaceState'));
+  assert.equal(completeExitSlice.includes('setAutoStartVoiceSeq'), false);
+
+  assert.ok(appSrc.includes('onComplete={completeOnboardingExit}'));
+
+  const startVoiceIdx = appSrc.indexOf('onStartVoiceSession={() => {');
+  assert.ok(startVoiceIdx >= 0);
+  const startVoiceSlice = appSrc.slice(startVoiceIdx, startVoiceIdx + 200);
+  assert.ok(startVoiceSlice.includes('completeOnboardingExit();'));
+  assert.ok(startVoiceSlice.includes('setAutoStartVoiceSeq((prev) => prev + 1);'));
 });

@@ -3654,6 +3654,51 @@ export function App() {
     [managedActions, refreshStatus, setOsOnboardingOpen, waylandReady],
   );
 
+  const completeOnboardingExit = useCallback(() => {
+    if (
+      shouldPersistOnboardingCompletion({
+        reconfigureMode: onboardingStepReq.reconfigure,
+        waylandReady,
+        bootstrapRuntimeReady: voiceBootstrapRuntime.ready,
+      })
+    ) {
+      try {
+        localStorage.setItem('hi0.onboarding.v1.done', 'true');
+      } catch {
+        // Ignore storage errors
+      }
+      void hubFetch('/api/space/voice-bootstrap/complete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ completedAt: new Date().toISOString() }),
+      }).catch(() => null);
+    }
+    if (typeof window !== 'undefined') {
+      const cleaned = stripOnboardingQueryParam(window.location.href);
+      if (cleaned) {
+        try {
+          window.history.replaceState(window.history.state, '', cleaned);
+        } catch {
+          // Ignore history API restrictions
+        }
+      }
+    }
+    setDesktopRevealing(true);
+    window.setTimeout(() => setDesktopRevealing(false), 640);
+    setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
+    setOsOnboardingOpen(false);
+    void refreshMcpClients();
+    void refreshStatus();
+    void managedActions.refreshStatus();
+  }, [
+    managedActions,
+    onboardingStepReq.reconfigure,
+    refreshStatus,
+    setOsOnboardingOpen,
+    voiceBootstrapRuntime.ready,
+    waylandReady,
+  ]);
+
   const handleReplayVoiceBootstrap = useCallback(() => {
     const latestManaged = getManagedAgentShellSnapshot();
     const hasGeminiKey = isManagedProviderConfigured(
@@ -5974,29 +6019,7 @@ export function App() {
                 void refreshMcpClients();
                 return managedActions.refreshStatus();
               }}
-              onComplete={() => {
-                if (shouldPersistOnboardingCompletion({ reconfigureMode: onboardingStepReq.reconfigure, waylandReady, bootstrapRuntimeReady: voiceBootstrapRuntime.ready })) {
-                  try { localStorage.setItem('hi0.onboarding.v1.done', 'true'); } catch { /* Ignore */ }
-                  void hubFetch('/api/space/voice-bootstrap/complete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ completedAt: new Date().toISOString() }) }).catch(() => null);
-                }
-                if (typeof window !== 'undefined') {
-                  const cleaned = stripOnboardingQueryParam(window.location.href);
-                  if (cleaned) {
-                    try {
-                      window.history.replaceState(window.history.state, '', cleaned);
-                    } catch {
-                      // Ignore history API restrictions
-                    }
-                  }
-                }
-                setDesktopRevealing(true);
-                window.setTimeout(() => setDesktopRevealing(false), 640);
-                setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
-                setOsOnboardingOpen(false);
-                void refreshMcpClients();
-                void refreshStatus();
-                void managedActions.refreshStatus();
-              }}
+              onComplete={completeOnboardingExit}
               onPrepareVoiceBootstrap={(opts) => {
                 spiritOrbDockRef.current?.prepareBootstrapAudio(opts);
               }}
@@ -6006,26 +6029,7 @@ export function App() {
               onStartVoiceBootstrap={handleStartVoiceBootstrap}
               onHeroOrbSlotChange={setOnboardingHeroSlot}
               onStartVoiceSession={() => {
-                if (
-                  shouldPersistOnboardingCompletion({
-                    reconfigureMode: onboardingStepReq.reconfigure,
-                    waylandReady,
-                    bootstrapRuntimeReady: voiceBootstrapRuntime.ready,
-                  })
-                ) {
-                  try {
-                    localStorage.setItem('hi0.onboarding.v1.done', 'true');
-                  } catch {
-                    // Ignore
-                  }
-                }
-                setDesktopRevealing(true);
-                window.setTimeout(() => setDesktopRevealing(false), 640);
-                setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
-                setOsOnboardingOpen(false);
-                void refreshMcpClients();
-                void refreshStatus();
-                void managedActions.refreshStatus();
+                completeOnboardingExit();
                 setAutoStartVoiceSeq((prev) => prev + 1);
               }}
               onClose={() => {
