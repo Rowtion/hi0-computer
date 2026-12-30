@@ -421,7 +421,8 @@ test('release and CI workflows share reusable verify-gates workflow and package-
   assert.match(verifyLinuxMatch[1], /^\s+runs-on:\s*ubuntu-latest/m);
   assert.match(verifyLinuxMatch[1], /sudo sysctl -w kernel\.apparmor_restrict_unprivileged_userns=0 \|\| true/);
   assert.match(verifyLinuxMatch[1], /HI0_WLAND_TEST_CONCURRENCY:\s*['"]2['"]/);
-  assert.match(verifyLinuxMatch[1], /run:\s*pnpm -r test/);
+  assert.match(verifyLinuxMatch[1], /HI0_CONSOLE_TEST_CONCURRENCY:\s*['"]2['"]/);
+  assert.match(verifyLinuxMatch[1], /run:\s*pnpm -r --workspace-concurrency=2 test/);
 
   const releaseVerifyMatch = releaseWorkflow.match(/^  verify-gates:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
   assert.ok(releaseVerifyMatch, 'expected verify-gates job in release.yml');

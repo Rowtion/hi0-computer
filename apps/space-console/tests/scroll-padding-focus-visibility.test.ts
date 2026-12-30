@@ -1,30 +1,16 @@
 import assert from 'node:assert/strict';
-import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { createServer as createNetServer } from 'node:net';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createServer as createViteServer } from 'vite';
+import {
+  findChromiumBinary,
+  launchHeadlessChromium,
+  startIsolatedViteServer,
+} from './chromium-harness';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const consoleRoot = resolve(__dirname, '..');
-
-function findChromeBinary(): string | null {
-  const candidates = [
-    process.env.CHROME_BIN,
-    '/usr/bin/google-chrome',
-    '/usr/bin/google-chrome-stable',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  ].filter((p): p is string => Boolean(p));
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return null;
-}
 
 class SimpleCdpClient {
   private ws: WebSocket;
@@ -149,23 +135,6 @@ async function waitFor<T>(fn: () => Promise<T>, predicate: (v: T) => boolean, ti
   return fn();
 }
 
-async function allocateFreePort(): Promise<number> {
-  return await new Promise<number>((res, rej) => {
-    const srv = createNetServer();
-    srv.unref();
-    srv.on('error', rej);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      if (!addr || typeof addr !== 'object') {
-        srv.close(() => rej(new Error('Failed to allocate ephemeral port')));
-        return;
-      }
-      const { port } = addr;
-      srv.close((err) => (err ? rej(err) : res(port)));
-    });
-  });
-}
-
 test('MacScrollArea and sticky scroll containers declare WCAG C43 scroll-padding offsets', () => {
   const macScrollSrc = readFileSync(resolve(consoleRoot, 'src/components/MacScrollArea.tsx'), 'utf8');
   assert.match(macScrollSrc, /scrollPaddingBlockStart\?:\s*string/);
@@ -195,7 +164,7 @@ test('MacScrollArea and sticky scroll containers declare WCAG C43 scroll-padding
 });
 
 test('Keyboard Tab and Shift+Tab traversal keeps focused controls unobstructed by sticky overlays across all three scroll containers', async (t) => {
-  const chromeBin = findChromeBinary();
+  const chromeBin = findChromiumBinary();
   if (!chromeBin) {
     t.skip('No Chrome/Chromium binary available on this host');
     return;
@@ -396,17 +365,9 @@ document.documentElement.dataset.theme = 'dark';
 createRoot(document.getElementById('root')).render(<TestHarness />);
 `;
 
-  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-scroll-pad-test-'));
-  const vitePort = await allocateFreePort();
-  const vite = await createViteServer({
+  const vite = await startIsolatedViteServer({
     root: consoleRoot,
-    cacheDir: resolve(consoleRoot, 'node_modules/.vite-test-scroll-pad'),
-    logLevel: 'silent',
-    server: {
-      port: vitePort,
-      strictPort: false,
-      host: '127.0.0.1',
-    },
+    prefix: 'hi0-vite-scroll-pad-',
     plugins: [
       {
         name: 'scroll-padding-test-harness',
@@ -435,48 +396,20 @@ createRoot(document.getElementById('root')).render(<TestHarness />);
     ],
   });
 
-  let chrome: ChildProcess | null = null;
+  let chrome: Awaited<ReturnType<typeof launchHeadlessChromium>> | null = null;
   let cdp: SimpleCdpClient | null = null;
 
   try {
-    await vite.listen();
-    const addr = vite.httpServer?.address();
-    assert.ok(addr && typeof addr === 'object');
-    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    const baseUrl = vite.baseUrl;
 
-    const cdpPort = await allocateFreePort();
-    chrome = spawn(
-      chromeBin,
-      [
-        '--headless=new',
-        '--no-sandbox',
-        '--disable-gpu',
-        '--disable-dev-shm-usage',
-        '--window-size=1280,900',
-        `--remote-debugging-port=${cdpPort}`,
-        `--user-data-dir=${userDataDir}`,
-        `${baseUrl}/__scroll_pad_test__.html`,
-      ],
-      { stdio: 'ignore' },
-    );
+    chrome = await launchHeadlessChromium({
+      chromePath: chromeBin,
+      windowSize: '1280,900',
+      url: `${baseUrl}/__scroll_pad_test__.html`,
+      prefix: 'hi0-scroll-pad-test-',
+    });
 
-    const targets = await waitFor(
-      async () => {
-        try {
-          const r = await fetch(`http://127.0.0.1:${cdpPort}/json`);
-          if (!r.ok) return [];
-          return (await r.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
-        } catch {
-          return [];
-        }
-      },
-      (list) => list.some((item) => item.type === 'page' && Boolean(item.webSocketDebuggerUrl)),
-      10_000,
-    );
-    const pageTarget = targets.find((item) => item.type === 'page' && item.webSocketDebuggerUrl);
-    assert.ok(pageTarget?.webSocketDebuggerUrl, 'Chrome page CDP target should be available');
-
-    cdp = await SimpleCdpClient.connect(pageTarget.webSocketDebuggerUrl);
+    cdp = await SimpleCdpClient.connect(chrome.pageWebSocketUrl);
     await cdp.send('Runtime.enable');
     await cdp.send('Page.enable');
 
@@ -821,35 +754,7 @@ createRoot(document.getElementById('root')).render(<TestHarness />);
       // Ignore CDP close errors
     }
     cdp?.close();
-    if (chrome && chrome.exitCode === null) {
-      await new Promise<void>((resolveExit) => {
-        const timer = setTimeout(() => {
-          if (chrome && chrome.exitCode === null) {
-            try {
-              chrome.kill('SIGKILL');
-            } catch {
-              // Ignore kill errors
-            }
-          }
-          resolveExit();
-        }, 1500);
-        chrome!.once('exit', () => {
-          clearTimeout(timer);
-          resolveExit();
-        });
-        try {
-          chrome!.kill('SIGTERM');
-        } catch {
-          clearTimeout(timer);
-          resolveExit();
-        }
-      });
-    }
+    chrome?.cleanup();
     await vite.close();
-    try {
-      rmSync(userDataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-    } catch {
-      // Ignore transient Chrome profile directory cleanup race on exit
-    }
   }
 });
