@@ -56,7 +56,7 @@ function isSharedCoreModule(normalized: string, id: string, meta: { getModuleInf
     /\/src\/managed-agent\/(types|orb-style|live-subtitle-style|hi0-ui-compiler-registry|spatial-deliverable-store|workspace-attachments|live-voice-preferences|live-voice-bridge-registry|spirit-orb-geometry)\.ts$/.test(
       normalized,
     ) ||
-    /\/src\/lib\/(escape-stack|keyboard-shortcut-guard|agent-cursor-style|hub-auth|hub-mutation|host-platform|lazy-with-reload|action-feedback|clipboard|activity-summary|human-copy-utils|human-copy|space-upload|trusted-event|webgl-utils|error-format|hub-response|use-in-app-updater|use-document-theme)\.(ts|tsx)$/.test(
+    /\/src\/lib\/(escape-stack|keyboard-shortcut-guard|agent-cursor-style|hub-auth|hub-mutation|host-platform|lazy-with-reload|action-feedback|clipboard|activity-summary|human-copy-utils|human-copy|space-upload|trusted-event|webgl-utils|error-format|hub-response|use-in-app-updater|use-document-theme|pointer-session)\.(ts|tsx)$/.test(
       normalized,
     ) ||
     /\/src\/stores\/(approvals-store|hub-status-store|mcp-clients-store)\.ts$/.test(normalized) ||

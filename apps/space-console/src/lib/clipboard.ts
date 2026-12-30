@@ -27,29 +27,67 @@ function isWithinImageCanvasBounds(width: number, height: number): boolean {
   );
 }
 
+export type CopyImageToClipboardFailureReason =
+  | 'too_large'
+  | 'api_unsupported'
+  | 'permission_or_gesture_blocked'
+  | 'write_failed';
+
+export type CopyImageToClipboardResult =
+  | { ok: true }
+  | { ok: false; reason: CopyImageToClipboardFailureReason };
+
+export type ConvertImageBlobToPngFailureReason =
+  | 'too_large'
+  | 'dimensions_exceeded'
+  | 'unsupported_format'
+  | 'decode_failed';
+
+export type ConvertImageBlobToPngResult =
+  | { ok: true; blob: Blob }
+  | { ok: false; reason: ConvertImageBlobToPngFailureReason };
+
+function isClipboardPermissionOrGestureError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const name = 'name' in err && typeof err.name === 'string' ? err.name : '';
+  if (name === 'NotAllowedError' || name === 'SecurityError') {
+    return true;
+  }
+  const message = 'message' in err && typeof err.message === 'string' ? err.message : '';
+  return /notallowederror|securityerror|user gesture|user activation|not focused|permission/i.test(
+    message,
+  );
+}
+
 /**
  * Copy a PNG image blob to the system clipboard using the Async Clipboard API.
  * Never throws or rejects.
  */
-export async function copyImageToClipboard(blob: Blob): Promise<boolean> {
-  if (!blob || blob.size === 0 || blob.size > MAX_CLIPBOARD_IMAGE_BYTES) {
-    return false;
+export async function copyImageToClipboard(blob: Blob): Promise<CopyImageToClipboardResult> {
+  if (!blob || blob.size === 0) {
+    return { ok: false, reason: 'write_failed' };
+  }
+  if (blob.size > MAX_CLIPBOARD_IMAGE_BYTES) {
+    return { ok: false, reason: 'too_large' };
+  }
+  if (
+    typeof navigator === 'undefined' ||
+    typeof navigator.clipboard?.write !== 'function' ||
+    typeof ClipboardItem === 'undefined'
+  ) {
+    return { ok: false, reason: 'api_unsupported' };
   }
   try {
-    if (
-      typeof navigator !== 'undefined' &&
-      typeof navigator.clipboard?.write === 'function' &&
-      typeof ClipboardItem !== 'undefined'
-    ) {
-      const pngBlob =
-        blob.type === 'image/png' ? blob : new Blob([blob], { type: 'image/png' });
-      await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
-      return true;
+    const pngBlob =
+      blob.type === 'image/png' ? blob : new Blob([blob], { type: 'image/png' });
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
+    return { ok: true };
+  } catch (err) {
+    if (isClipboardPermissionOrGestureError(err)) {
+      return { ok: false, reason: 'permission_or_gesture_blocked' };
     }
-  } catch {
-    // Fail silently when browser denies image clipboard write
+    return { ok: false, reason: 'write_failed' };
   }
-  return false;
 }
 
 /**
@@ -91,41 +129,55 @@ export function extractPastedImageBlob(clipboardData: DataTransfer | null): Blob
 
 /**
  * Convert a browser image Blob to image/png when it is not already PNG.
- * Returns null if conversion fails in the current runtime.
+ * Returns a typed result object distinguishing size, dimension, format, and decode failures.
  */
-export async function convertImageBlobToPng(blob: Blob): Promise<Blob | null> {
-  if (!blob || blob.size === 0 || blob.size > MAX_CLIPBOARD_IMAGE_BYTES * 2) return null;
+export async function convertImageBlobToPng(blob: Blob): Promise<ConvertImageBlobToPngResult> {
+  if (!blob || blob.size === 0) {
+    return { ok: false, reason: 'decode_failed' };
+  }
+  if (blob.size > MAX_CLIPBOARD_IMAGE_BYTES * 2) {
+    return { ok: false, reason: 'too_large' };
+  }
   const normalizedType = blob.type.split(';', 1)[0].trim().toLowerCase();
   if (normalizedType === 'image/png') {
-    return blob;
+    if (blob.size > MAX_CLIPBOARD_IMAGE_BYTES) {
+      return { ok: false, reason: 'too_large' };
+    }
+    return { ok: true, blob };
   }
   if (normalizedType && !SAFE_RASTER_IMAGE_MIMES.has(normalizedType)) {
-    return null;
+    return { ok: false, reason: 'unsupported_format' };
   }
   try {
     if (typeof createImageBitmap === 'function') {
       const bitmap = await createImageBitmap(blob);
       try {
         if (!isWithinImageCanvasBounds(bitmap.width, bitmap.height)) {
-          return null;
+          return { ok: false, reason: 'dimensions_exceeded' };
         }
         if (typeof OffscreenCanvas !== 'undefined') {
           const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
           const ctx = canvas.getContext('2d');
-          if (!ctx) return null;
+          if (!ctx) return { ok: false, reason: 'decode_failed' };
           ctx.drawImage(bitmap, 0, 0);
-          return await canvas.convertToBlob({ type: 'image/png' });
+          const out = await canvas.convertToBlob({ type: 'image/png' });
+          if (!out || out.size === 0) return { ok: false, reason: 'decode_failed' };
+          if (out.size > MAX_CLIPBOARD_IMAGE_BYTES) return { ok: false, reason: 'too_large' };
+          return { ok: true, blob: out };
         }
         if (typeof document !== 'undefined') {
           const canvas = document.createElement('canvas');
           canvas.width = bitmap.width;
           canvas.height = bitmap.height;
           const ctx = canvas.getContext('2d');
-          if (!ctx) return null;
+          if (!ctx) return { ok: false, reason: 'decode_failed' };
           ctx.drawImage(bitmap, 0, 0);
-          return await new Promise<Blob | null>((resolve) => {
-            canvas.toBlob((out) => resolve(out), 'image/png');
+          const out = await new Promise<Blob | null>((resolve) => {
+            canvas.toBlob((result) => resolve(result), 'image/png');
           });
+          if (!out || out.size === 0) return { ok: false, reason: 'decode_failed' };
+          if (out.size > MAX_CLIPBOARD_IMAGE_BYTES) return { ok: false, reason: 'too_large' };
+          return { ok: true, blob: out };
         }
       } finally {
         bitmap.close();
@@ -140,7 +192,7 @@ export async function convertImageBlobToPng(blob: Blob): Promise<Blob | null> {
     typeof URL === 'undefined' ||
     typeof URL.createObjectURL !== 'function'
   ) {
-    return null;
+    return { ok: false, reason: 'decode_failed' };
   }
   const objectUrl = URL.createObjectURL(blob);
   try {
@@ -153,19 +205,22 @@ export async function convertImageBlobToPng(blob: Blob): Promise<Blob | null> {
     const width = img.naturalWidth || img.width;
     const height = img.naturalHeight || img.height;
     if (!isWithinImageCanvasBounds(width, height)) {
-      return null;
+      return { ok: false, reason: 'dimensions_exceeded' };
     }
     const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
     const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
+    if (!ctx) return { ok: false, reason: 'decode_failed' };
     ctx.drawImage(img, 0, 0);
-    return await new Promise<Blob | null>((resolve) => {
-      canvas.toBlob((out) => resolve(out), 'image/png');
+    const out = await new Promise<Blob | null>((resolve) => {
+      canvas.toBlob((result) => resolve(result), 'image/png');
     });
+    if (!out || out.size === 0) return { ok: false, reason: 'decode_failed' };
+    if (out.size > MAX_CLIPBOARD_IMAGE_BYTES) return { ok: false, reason: 'too_large' };
+    return { ok: true, blob: out };
   } catch {
-    return null;
+    return { ok: false, reason: 'decode_failed' };
   } finally {
     URL.revokeObjectURL(objectUrl);
   }

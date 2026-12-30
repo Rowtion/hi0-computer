@@ -88,7 +88,107 @@ export function useExperimentalDuplexEnabled(): boolean {
   return useSyncExternalStore(
     subscribeExperimentalDuplex,
     readPersistedExperimentalDuplexEnabled,
-    () => true,
+    readPersistedExperimentalDuplexEnabled,
+  );
+}
+
+interface LiveVoiceActiveSessionState {
+  active: boolean;
+  status: LiveVoiceStatus;
+  activeModel: string | null;
+  canReconnect: boolean;
+}
+
+type LiveVoiceReconnectHandler = (model?: PreferredLiveVoiceModel) => Promise<void> | void;
+
+const IDLE_LIVE_VOICE_SESSION_STATE: LiveVoiceActiveSessionState = Object.freeze({
+  active: false,
+  status: 'idle',
+  activeModel: null,
+  canReconnect: false,
+});
+
+let currentLiveVoiceSessionState: LiveVoiceActiveSessionState = IDLE_LIVE_VOICE_SESSION_STATE;
+let currentLiveVoiceSessionOwner: symbol | null = null;
+let currentLiveVoiceReconnectHandler: LiveVoiceReconnectHandler | null = null;
+const liveVoiceSessionListeners = new Set<() => void>();
+
+function notifyLiveVoiceSessionListeners(): void {
+  for (const listener of liveVoiceSessionListeners) {
+    listener();
+  }
+}
+
+export function publishLiveVoiceSessionState(
+  next: {
+    active: boolean;
+    status: LiveVoiceStatus;
+    activeModel: string | null;
+    reconnect?: LiveVoiceReconnectHandler | null;
+  },
+  owner?: symbol,
+): void {
+  if (owner) {
+    currentLiveVoiceSessionOwner = owner;
+  }
+  const nextReconnect = next.reconnect ?? null;
+  currentLiveVoiceReconnectHandler = nextReconnect;
+  const canReconnect = typeof nextReconnect === 'function';
+  if (
+    currentLiveVoiceSessionState.active === next.active &&
+    currentLiveVoiceSessionState.status === next.status &&
+    currentLiveVoiceSessionState.activeModel === next.activeModel &&
+    currentLiveVoiceSessionState.canReconnect === canReconnect
+  ) {
+    return;
+  }
+  currentLiveVoiceSessionState = Object.freeze({
+    active: next.active,
+    status: next.status,
+    activeModel: next.activeModel,
+    canReconnect,
+  });
+  notifyLiveVoiceSessionListeners();
+}
+
+export function resetLiveVoiceSessionState(owner?: symbol): void {
+  if (owner && currentLiveVoiceSessionOwner !== null && currentLiveVoiceSessionOwner !== owner) {
+    return;
+  }
+  currentLiveVoiceSessionOwner = null;
+  currentLiveVoiceReconnectHandler = null;
+  if (currentLiveVoiceSessionState === IDLE_LIVE_VOICE_SESSION_STATE) {
+    return;
+  }
+  currentLiveVoiceSessionState = IDLE_LIVE_VOICE_SESSION_STATE;
+  notifyLiveVoiceSessionListeners();
+}
+
+export async function requestLiveVoiceReconnect(
+  model?: PreferredLiveVoiceModel,
+): Promise<boolean> {
+  const handler = currentLiveVoiceReconnectHandler;
+  if (!handler) return false;
+  await handler(model);
+  return true;
+}
+
+function subscribeLiveVoiceSession(listener: () => void): () => void {
+  liveVoiceSessionListeners.add(listener);
+  return () => {
+    liveVoiceSessionListeners.delete(listener);
+  };
+}
+
+function getLiveVoiceSessionSnapshot(): LiveVoiceActiveSessionState {
+  return currentLiveVoiceSessionState;
+}
+
+export function useLiveVoiceSessionState(): LiveVoiceActiveSessionState {
+  return useSyncExternalStore(
+    subscribeLiveVoiceSession,
+    getLiveVoiceSessionSnapshot,
+    getLiveVoiceSessionSnapshot,
   );
 }
 

@@ -6,14 +6,9 @@ import fs, {
   statSync,
 } from 'node:fs';
 import fsPromises, { open as fsOpen, writeFile as fsWriteFile } from 'node:fs/promises';
-import { isIP } from 'node:net';
 import { dirname } from 'node:path';
 import { Readable } from 'node:stream';
-import {
-  hasBlockedLocalHostnameSuffix,
-  isDeniedIpAddress,
-  normalizeNetworkHostname,
-} from './network-blocklist.js';
+import { isNonPublicHostname } from './network-blocklist.js';
 import { proxyFetch } from './proxy-fetch.js';
 
 const RETRYABLE_FS_ERROR_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
@@ -51,24 +46,7 @@ function isSafeDefaultRedirectUrl(nextUrl: string): boolean {
   }
   if (parsed.protocol !== 'https:') return false;
   if (parsed.username || parsed.password) return false;
-
-  const host = normalizeNetworkHostname(parsed.hostname);
-  if (!host) return false;
-
-  if (isIP(host) !== 0) {
-    return !isDeniedIpAddress(host);
-  }
-
-  if (
-    host === 'localhost' ||
-    host === 'ip6-localhost' ||
-    host === 'ip6-loopback' ||
-    hasBlockedLocalHostnameSuffix(host) ||
-    !host.includes('.')
-  ) {
-    return false;
-  }
-  return true;
+  return !isNonPublicHostname(parsed.hostname);
 }
 
 function filterCrossOriginHeaders(headers: Record<string, string>): Record<string, string> {

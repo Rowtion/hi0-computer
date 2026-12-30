@@ -4,7 +4,7 @@ import { Check, Clock, Hand, LoaderCircle, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { Button, motionTokens } from '../ui';
 import { useI18n } from '../i18n';
-import { hubFetch } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 import type { BuiltinClientId } from '../onboarding/ai-agents';
 
 const WARN_THRESHOLD_SEC = 30;
@@ -91,20 +91,25 @@ export function HandoffBanner({
     setResuming(true);
     setError(null);
     try {
-      const res = await hubFetch('/api/agent/handoff/resume', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode: 'external_ready' }),
-      });
-      const data = (await res.json().catch(() => ({ ok: false }))) as {
+      const result = await hubMutate<{
         ok?: boolean;
         mode?: 'external_ready' | 'external_resumed';
-        error?: string;
-      };
-      if (!res.ok || !data.ok) {
-        setError(data.error ?? t('security.handoff.resumeFailed'));
+      }>('/api/agent/handoff/resume', {
+        method: 'POST',
+        json: { mode: 'external_ready' },
+        fallbackError: (status) =>
+          status === 0
+            ? t('security.approval.serviceUnavailable')
+            : t('security.handoff.resumeFailed'),
+        validate: (d) => Boolean(d && typeof d === 'object' && (d as { ok?: unknown }).ok),
+      });
+      if (!result.ok) {
+        setError(
+          result.status === 0 ? t('security.approval.serviceUnavailable') : result.error,
+        );
         return;
       }
+      const data = result.data;
       const isEmbedded = typeof window !== 'undefined' && window.parent && window.parent !== window;
       if (isEmbedded) {
         try {
@@ -113,13 +118,11 @@ export function HandoffBanner({
           // Ignore cross-origin postMessage restrictions
         }
       } else if (data.mode === 'external_ready' && externalClient) {
-        void hubFetch(`/api/mcp/clients/${encodeURIComponent(externalClient.id)}/open`, {
+        void hubMutate(`/api/mcp/clients/${encodeURIComponent(externalClient.id)}/open`, {
           method: 'POST',
-        }).catch(() => null);
+        });
       }
       onResumed(data.mode);
-    } catch {
-      setError(t('security.approval.serviceUnavailable'));
     } finally {
       setResuming(false);
     }
@@ -130,20 +133,21 @@ export function HandoffBanner({
     setCancelling(true);
     setError(null);
     try {
-      const res = await hubFetch('/api/agent/handoff/cancel', {
+      const result = await hubMutate<{ ok?: boolean }>('/api/agent/handoff/cancel', {
         method: 'POST',
+        fallbackError: (status) =>
+          status === 0
+            ? t('security.approval.serviceUnavailable')
+            : t('security.handoff.cancelFailed'),
+        validate: (d) => Boolean(d && typeof d === 'object' && (d as { ok?: unknown }).ok),
       });
-      const data = (await res.json().catch(() => ({ ok: false }))) as {
-        ok?: boolean;
-        error?: string;
-      };
-      if (!res.ok || !data.ok) {
-        setError(data.error ?? t('security.handoff.cancelFailed'));
+      if (!result.ok) {
+        setError(
+          result.status === 0 ? t('security.approval.serviceUnavailable') : result.error,
+        );
         return;
       }
       onCancelled?.();
-    } catch {
-      setError(t('security.approval.serviceUnavailable'));
     } finally {
       setCancelling(false);
     }

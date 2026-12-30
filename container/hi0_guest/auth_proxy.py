@@ -6,7 +6,6 @@ from __future__ import annotations
 import contextlib
 import os
 import signal
-import socket
 import sys
 import threading
 import time
@@ -188,55 +187,17 @@ class AuthProxyHandler(LiteHTTPRequestHandler):
 
     def do_CONNECT(self) -> None:
         """Loopback-only TCP tunnel (`CONNECT /dev/tunnel/<port>` or `CONNECT 127.0.0.1:<port>`)."""
-        if not self._authorize_request(is_connect=True):
-            return
-        raw_target = (self.path or "").strip()
-        port_num: int | None = None
-        if raw_target.startswith("/dev/tunnel/"):
-            raw_port = (
-                raw_target[len("/dev/tunnel/") :]
-                .split("/", 1)[0]
-                .split("?", 1)[0]
-                .strip()
-            )
-            if raw_port.isdigit():
-                port_num = int(raw_port)
-        elif ":" in raw_target:
-            host_part, _, port_part = raw_target.rpartition(":")
-            if host_part in ("127.0.0.1", "localhost", "[::1]") and port_part.isdigit():
-                port_num = int(port_part)
-
-        if port_num is None or not _resolve_dev_ports_symbol("_is_allowed_dev_port")(
-            port_num
-        ):
-            self.close_connection = True
-            self.send_error(403, "Forbidden tunnel target")
-            return
-
-        upstream: socket.socket | None = None
-        try:
-            upstream = _resolve_connect_guest_loopback()(port_num)
-        except OSError as err:
-            self.close_connection = True
-            self.send_error(502, f"Cannot reach guest port {port_num}: {err}")
-            return
-
-        client_sock = self.connection
-        try:
-            with contextlib.suppress(OSError):
-                client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            with contextlib.suppress(OSError):
-                upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            with contextlib.suppress(OSError):
-                client_sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                client_sock.settimeout(None)
-                _resolve_dev_ports_symbol("_relay_bidirectional_sockets")(
-                    client_sock, upstream
-                )
-        finally:
-            with contextlib.suppress(OSError):
-                upstream.close()
-            self.close_connection = True
+        self._handle_connect_tunnel(
+            is_allowed_port=lambda port_num: _resolve_dev_ports_symbol(
+                "_is_allowed_dev_port"
+            )(port_num),
+            connect_loopback=lambda port_num: _resolve_connect_guest_loopback()(
+                port_num
+            ),
+            relay_sockets=lambda client_sock, upstream: _resolve_dev_ports_symbol(
+                "_relay_bidirectional_sockets"
+            )(client_sock, upstream),
+        )
 
     def _proxy_to_backend(self, method: str) -> None:
         if not self._authorize_request():

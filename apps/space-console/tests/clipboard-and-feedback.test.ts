@@ -4,6 +4,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  convertImageBlobToPng,
   copyImageToClipboard,
   copyTextToClipboard,
   extractPastedImageBlob,
@@ -210,26 +211,231 @@ test('copyImageToClipboard writes image/png via navigator.clipboard.write and en
   });
 
   try {
-    const emptyOk = await copyImageToClipboard(new Blob([], { type: 'image/png' }));
-    assert.equal(emptyOk, false);
+    const emptyResult = await copyImageToClipboard(new Blob([], { type: 'image/png' }));
+    assert.deepEqual(emptyResult, { ok: false, reason: 'write_failed' });
     assert.equal(writtenItems.length, 0);
 
     const pngBlob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' });
-    const ok = await copyImageToClipboard(pngBlob);
-    assert.equal(ok, true);
+    const okResult = await copyImageToClipboard(pngBlob);
+    assert.deepEqual(okResult, { ok: true });
     assert.equal(writtenItems.length, 1);
     const writtenItem = writtenItems[0] as FakeClipboardItem;
     assert.ok(writtenItem.items['image/png']);
     assert.equal(writtenItem.items['image/png'].type, 'image/png');
 
     const oversized = { size: MAX_CLIPBOARD_IMAGE_BYTES + 1, type: 'image/png' } as Blob;
-    const tooLargeOk = await copyImageToClipboard(oversized);
-    assert.equal(tooLargeOk, false);
+    const tooLargeResult = await copyImageToClipboard(oversized);
+    assert.deepEqual(tooLargeResult, { ok: false, reason: 'too_large' });
   } finally {
     if (origNav) Object.defineProperty(globalThis, 'navigator', origNav);
     else delete (globalThis as Record<string, unknown>).navigator;
     if (origClipboardItem) Object.defineProperty(globalThis, 'ClipboardItem', origClipboardItem);
     else delete (globalThis as Record<string, unknown>).ClipboardItem;
+  }
+});
+
+test('copyImageToClipboard distinguishes api_unsupported, permission_or_gesture_blocked, and write_failed', async () => {
+  const origNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const origClipboardItem = Object.getOwnPropertyDescriptor(globalThis, 'ClipboardItem');
+  const pngBlob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' });
+
+  class FakeClipboardItem {
+    readonly items: Record<string, Blob>;
+    constructor(items: Record<string, Blob>) {
+      this.items = items;
+    }
+  }
+
+  try {
+    // Missing ClipboardItem / navigator.clipboard.write -> api_unsupported
+    delete (globalThis as Record<string, unknown>).ClipboardItem;
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {},
+    });
+    assert.deepEqual(await copyImageToClipboard(pngBlob), {
+      ok: false,
+      reason: 'api_unsupported',
+    });
+
+    // NotAllowedError -> permission_or_gesture_blocked
+    Object.defineProperty(globalThis, 'ClipboardItem', {
+      configurable: true,
+      value: FakeClipboardItem,
+    });
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        clipboard: {
+          write: async () => {
+            const err = new Error('Document is not focused.');
+            err.name = 'NotAllowedError';
+            throw err;
+          },
+        },
+      },
+    });
+    assert.deepEqual(await copyImageToClipboard(pngBlob), {
+      ok: false,
+      reason: 'permission_or_gesture_blocked',
+    });
+
+    // Generic error -> write_failed
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        clipboard: {
+          write: async () => {
+            throw new Error('Unexpected OS clipboard error');
+          },
+        },
+      },
+    });
+    assert.deepEqual(await copyImageToClipboard(pngBlob), {
+      ok: false,
+      reason: 'write_failed',
+    });
+  } finally {
+    if (origNav) Object.defineProperty(globalThis, 'navigator', origNav);
+    else delete (globalThis as Record<string, unknown>).navigator;
+    if (origClipboardItem) Object.defineProperty(globalThis, 'ClipboardItem', origClipboardItem);
+    else delete (globalThis as Record<string, unknown>).ClipboardItem;
+  }
+});
+
+test('convertImageBlobToPng distinguishes too_large, unsupported_format, dimensions_exceeded, and decode_failed', async () => {
+  const origCreateImageBitmap = Object.getOwnPropertyDescriptor(globalThis, 'createImageBitmap');
+  const origOffscreenCanvas = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas');
+
+  try {
+    // Empty blob -> decode_failed
+    assert.deepEqual(await convertImageBlobToPng(new Blob([], { type: 'image/jpeg' })), {
+      ok: false,
+      reason: 'decode_failed',
+    });
+
+    // Oversized input (> 32 MiB) -> too_large
+    const oversizedInput = { size: MAX_CLIPBOARD_IMAGE_BYTES * 2 + 1, type: 'image/jpeg' } as Blob;
+    assert.deepEqual(await convertImageBlobToPng(oversizedInput), {
+      ok: false,
+      reason: 'too_large',
+    });
+
+    // Oversized PNG (> 16 MiB) -> too_large
+    const oversizedPng = { size: MAX_CLIPBOARD_IMAGE_BYTES + 1, type: 'image/png' } as Blob;
+    assert.deepEqual(await convertImageBlobToPng(oversizedPng), {
+      ok: false,
+      reason: 'too_large',
+    });
+
+    // Valid PNG passes through directly
+    const validPng = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' });
+    const pngResult = await convertImageBlobToPng(validPng);
+    assert.equal(pngResult.ok, true);
+    if (pngResult.ok) {
+      assert.equal(pngResult.blob, validPng);
+    }
+
+    // Unsupported MIME type -> unsupported_format
+    const svgBlob = new Blob(['<svg></svg>'], { type: 'image/svg+xml' });
+    assert.deepEqual(await convertImageBlobToPng(svgBlob), {
+      ok: false,
+      reason: 'unsupported_format',
+    });
+
+    // Dimensions > 8192px -> dimensions_exceeded (and closes bitmap)
+    let closed = false;
+    Object.defineProperty(globalThis, 'createImageBitmap', {
+      configurable: true,
+      value: async () => ({
+        width: 9000,
+        height: 1000,
+        close: () => {
+          closed = true;
+        },
+      }),
+    });
+    const jpegBlob = new Blob([new Uint8Array([0xff, 0xd8, 0xff])], { type: 'image/jpeg' });
+    assert.deepEqual(await convertImageBlobToPng(jpegBlob), {
+      ok: false,
+      reason: 'dimensions_exceeded',
+    });
+    assert.equal(closed, true);
+
+    // Total pixels > 33,554,432 -> dimensions_exceeded
+    closed = false;
+    Object.defineProperty(globalThis, 'createImageBitmap', {
+      configurable: true,
+      value: async () => ({
+        width: 7000,
+        height: 5000,
+        close: () => {
+          closed = true;
+        },
+      }),
+    });
+    assert.deepEqual(await convertImageBlobToPng(jpegBlob), {
+      ok: false,
+      reason: 'dimensions_exceeded',
+    });
+    assert.equal(closed, true);
+
+    // Valid JPEG conversion via OffscreenCanvas -> ok: true
+    const encodedPng = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' });
+    Object.defineProperty(globalThis, 'createImageBitmap', {
+      configurable: true,
+      value: async () => ({
+        width: 640,
+        height: 480,
+        close: () => undefined,
+      }),
+    });
+    class FakeOffscreenCanvas {
+      width: number;
+      height: number;
+      constructor(width: number, height: number) {
+        this.width = width;
+        this.height = height;
+      }
+      getContext() {
+        return { drawImage: () => undefined };
+      }
+      async convertToBlob() {
+        return encodedPng;
+      }
+    }
+    Object.defineProperty(globalThis, 'OffscreenCanvas', {
+      configurable: true,
+      value: FakeOffscreenCanvas,
+    });
+    const converted = await convertImageBlobToPng(jpegBlob);
+    assert.equal(converted.ok, true);
+    if (converted.ok) {
+      assert.equal(converted.blob, encodedPng);
+    }
+
+    // Decode failure when createImageBitmap rejects and document is unavailable -> decode_failed
+    Object.defineProperty(globalThis, 'createImageBitmap', {
+      configurable: true,
+      value: async () => {
+        throw new Error('Corrupt image');
+      },
+    });
+    assert.deepEqual(await convertImageBlobToPng(jpegBlob), {
+      ok: false,
+      reason: 'decode_failed',
+    });
+  } finally {
+    if (origCreateImageBitmap) {
+      Object.defineProperty(globalThis, 'createImageBitmap', origCreateImageBitmap);
+    } else {
+      delete (globalThis as Record<string, unknown>).createImageBitmap;
+    }
+    if (origOffscreenCanvas) {
+      Object.defineProperty(globalThis, 'OffscreenCanvas', origOffscreenCanvas);
+    } else {
+      delete (globalThis as Record<string, unknown>).OffscreenCanvas;
+    }
   }
 });
 
@@ -392,7 +598,7 @@ test('WlandStage bridges guest clipboard reads through copyTextToClipboard and s
   );
   assert.match(
     stageSrc,
-    /hubFetch\('\/api\/clipboard',\s*\{\s*method:\s*'POST',\s*headers:\s*\{\s*'Content-Type':\s*'image\/png'\s*\},\s*body:\s*pngBlob,?\s*\}\)/,
+    /hubMutate<[^>]+>\('\/api\/clipboard',\s*\{\s*method:\s*'POST',\s*init:\s*\{\s*headers:\s*\{\s*'Content-Type':\s*'image\/png'\s*\},\s*body:\s*pngBlob,?\s*\},?\s*\}\)/,
     'WlandStage must upload pasted PNG images to POST /api/clipboard',
   );
   assert.match(
@@ -426,6 +632,57 @@ test('WlandStage bridges guest clipboard reads through copyTextToClipboard and s
   assert.match(stageSrc, /el\.removeEventListener\('cut',\s*onExplicitCopyOrCut,\s*true\)/);
   assert.match(stageSrc, /el\.removeEventListener\('keydown',\s*onCopyShortcutKeyDown,\s*true\)/);
   assert.match(stageSrc, /if \(clipboardSyncTimer !== undefined\) \{\s*window\.clearTimeout\(clipboardSyncTimer\);/);
+
+  // Surface clipboard paste/copy failures and one-click recovery via ActionFeedback
+  assert.match(stageSrc, /import\s*\{\s*useActionFeedback\s*\}\s*from\s*'\.\/lib\/action-feedback'/);
+  assert.match(stageSrc, /clipboard\.paste\.tooLargeTitle/);
+  assert.match(stageSrc, /clipboard\.paste\.dimensionsExceededTitle/);
+  assert.match(stageSrc, /clipboard\.paste\.unsupportedFormatTitle/);
+  assert.match(stageSrc, /clipboard\.paste\.decodeFailedTitle/);
+  assert.match(stageSrc, /clipboard\.paste\.uploadFailedHttpBody/);
+  assert.match(stageSrc, /clipboard\.paste\.networkFailedBody/);
+  assert.match(stageSrc, /clipboard\.copy\.tooLargeTitle/);
+  assert.match(stageSrc, /clipboard\.copy\.blockedBody/);
+  assert.match(stageSrc, /clipboard\.copy\.actionCopyImage/);
+  assert.match(stageSrc, /copyResult\.reason === 'permission_or_gesture_blocked'/);
+  assert.match(stageSrc, /clearPendingGuestImage\(true\)/);
+});
+
+test('clipboard sync warning toast strings are localized in both English and Simplified Chinese', () => {
+  const enDesktop = JSON.parse(
+    readFileSync(join(SRC_DIR, 'i18n/locales/en/desktop.json'), 'utf8'),
+  ) as Record<string, string>;
+  const zhDesktop = JSON.parse(
+    readFileSync(join(SRC_DIR, 'i18n/locales/zh-Hans/desktop.json'), 'utf8'),
+  ) as Record<string, string>;
+
+  const requiredKeys = [
+    'clipboard.paste.tooLargeTitle',
+    'clipboard.paste.tooLargeBody',
+    'clipboard.paste.dimensionsExceededTitle',
+    'clipboard.paste.dimensionsExceededBody',
+    'clipboard.paste.unsupportedFormatTitle',
+    'clipboard.paste.unsupportedFormatBody',
+    'clipboard.paste.decodeFailedTitle',
+    'clipboard.paste.decodeFailedBody',
+    'clipboard.paste.uploadFailedTitle',
+    'clipboard.paste.uploadFailedHttpBody',
+    'clipboard.paste.networkFailedBody',
+    'clipboard.copy.failedTitle',
+    'clipboard.copy.blockedBody',
+    'clipboard.copy.actionCopyImage',
+    'clipboard.copy.tooLargeTitle',
+    'clipboard.copy.tooLargeBody',
+    'clipboard.copy.apiUnsupportedBody',
+    'clipboard.copy.permissionDeniedBody',
+    'clipboard.copy.writeFailedBody',
+    'clipboard.copy.httpFailedBody',
+  ];
+
+  for (const key of requiredKeys) {
+    assert.ok(enDesktop[key] && enDesktop[key].trim().length > 0, `Missing en locale key: ${key}`);
+    assert.ok(zhDesktop[key] && zhDesktop[key].trim().length > 0, `Missing zh-Hans locale key: ${key}`);
+  }
 });
 
 test('ActionFeedbackProvider exposes clearToasts and clears timers and toast state for abyss transitions', () => {

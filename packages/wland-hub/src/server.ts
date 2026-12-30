@@ -8,6 +8,7 @@ import {
   promises as fsPromises,
   readFileSync,
   renameSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
@@ -55,6 +56,7 @@ import {
   createArtifactHubRouteHandler,
   shutdownArtifactJsxWorker,
 } from './artifacts/index.js';
+import { computeHostArtifactStateDir } from './artifacts/artifact-store.js';
 import type { CftInstallerLike } from './cft-installer.js';
 import {
   computeExternalAgentIdleYieldMs,
@@ -2961,7 +2963,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     sessionId?: string;
   }) => {
     const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
-    const saved = saveTextDeliverableToOutputs({
+    const saved = await saveTextDeliverableToOutputs({
       wsRoot,
       extraRoots: getEffectiveSpaceRoots(),
       declaredOutputs,
@@ -3138,8 +3140,21 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const geminiWarmupPromise = geminiKeyVault.warmupAsync();
   const providerWarmupPromise = providerSecretVault.warmupAsync();
 
+  const ownedEphemeralArtifactStateBaseDir = !options.baseDataDir
+    ? join(osTmpdir(), `hi0-artifact-state-${randomBytes(6).toString('hex')}`)
+    : null;
+  const getHostArtifactStateDir = (): string | undefined => {
+    const spaceDir = currentSpaceState.spaceDir || options.workspaceDir;
+    if (!spaceDir?.trim()) return undefined;
+    const base = options.baseDataDir
+      ? resolve(options.baseDataDir)
+      : (ownedEphemeralArtifactStateBaseDir ?? join(osTmpdir(), 'hi0-artifact-state-data'));
+    return computeHostArtifactStateDir(base, spaceDir);
+  };
+
   const artifactService = new ArtifactService({
     getSpaceDir: () => currentSpaceState.spaceDir || options.workspaceDir,
+    getHostArtifactStateDir,
     resolveAllowedSourceFile: (rawPath) => {
       const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
       if (!wsRoot) return null;
@@ -5448,7 +5463,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
             : typeof body.markdown === 'string'
               ? body.markdown
               : '';
-        const saved = saveTextDeliverableToOutputs({
+        const saved = await saveTextDeliverableToOutputs({
           wsRoot,
           extraRoots: getEffectiveSpaceRoots(),
           declaredOutputs,
@@ -6619,7 +6634,16 @@ export async function createHubServer(options: HubServerOptions = {}) {
               },
               {
                 name: 'artifactDb.closeAll',
-                run: () => artifactService.closePersistence(),
+                run: async () => {
+                  await artifactService.closePersistence();
+                  if (ownedEphemeralArtifactStateBaseDir) {
+                    try {
+                      rmSync(ownedEphemeralArtifactStateBaseDir, { recursive: true, force: true });
+                    } catch {
+                      // Best-effort cleanup
+                    }
+                  }
+                },
               },
               {
                 name: 'connectorBroker.close',

@@ -11,6 +11,7 @@ import {
   hubFetch,
   onMcpViewerTokenChange,
 } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 import {
   DEFAULT_ORB_STYLE,
   normalizeClientOrbStyle,
@@ -101,19 +102,12 @@ export async function patchDesktopCustomization(patch: {
   removeWidgetId?: string;
   clearWidgets?: boolean;
 }): Promise<void> {
-  try {
-    const res = await hubFetch('/api/managed/desktop', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-    });
-    if (!res.ok) return;
-    const data = (await res.json()) as { ok?: boolean; state?: unknown };
-    if (data.ok && data.state) {
-      applyServerState(data.state);
-    }
-  } catch {
-    // Ignore transient network errors
+  const result = await hubMutate<{ ok?: boolean; state?: unknown }>('/api/managed/desktop', {
+    method: 'PUT',
+    json: patch,
+  });
+  if (result.ok && result.data.ok && result.data.state) {
+    applyServerState(result.data.state);
   }
 }
 

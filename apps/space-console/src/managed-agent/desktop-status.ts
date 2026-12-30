@@ -86,6 +86,55 @@ export function resolveDesktopStatus(
   };
 }
 
+export function resolveExternalDesktopStatus(
+  status: ManagedDesktopDigestItem['status'] | string | undefined,
+  translate: TranslateFn,
+): DesktopStatusPresentation {
+  if (status === 'running') {
+    return {
+      key: 'running',
+      dotStatus: 'running',
+      isActive: true,
+      shortLabel: translate('workspaceStrip.runningLabel'),
+      terminalSummary: null,
+    };
+  }
+  if (status === 'waiting_human' || status === 'waiting_question') {
+    return {
+      key: 'waiting_human',
+      dotStatus: 'waiting_human',
+      isActive: true,
+      shortLabel: translate('workspaceStrip.waitingLabel'),
+      terminalSummary: null,
+    };
+  }
+  if (status === 'error') {
+    return {
+      key: 'error',
+      dotStatus: 'error',
+      isActive: false,
+      shortLabel: translate('workspaceStrip.failedLabel'),
+      terminalSummary: translate('workspaceStrip.terminalSummaryError'),
+    };
+  }
+  if (status === 'cancelled') {
+    return {
+      key: 'cancelled',
+      dotStatus: 'cancelled',
+      isActive: false,
+      shortLabel: translate('workspaceStrip.stoppedLabel'),
+      terminalSummary: translate('workspaceStrip.terminalSummaryCancelled'),
+    };
+  }
+  return {
+    key: 'idle',
+    dotStatus: 'idle',
+    isActive: false,
+    shortLabel: translate('drawer.state.hi0Ready'),
+    terminalSummary: null,
+  };
+}
+
 export function getExternalDesktopId(ext: ManagedDesktopDigestItem): string {
   return ext.sessionId.startsWith('ext:') ? ext.sessionId : `ext:${ext.client ?? ext.sessionId}`;
 }

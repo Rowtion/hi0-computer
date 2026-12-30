@@ -2473,8 +2473,13 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
       headers: authHeaders,
     });
     assert.equal(emptyRes.status, 200);
-    const emptyJson = (await emptyRes.json()) as { ok: boolean; query: string; items: unknown[] };
-    assert.deepEqual(emptyJson, { ok: true, query: '', items: [] });
+    const emptyJson = (await emptyRes.json()) as {
+      ok: boolean;
+      query: string;
+      items: unknown[];
+      hasMore: boolean;
+    };
+    assert.deepEqual(emptyJson, { ok: true, query: '', items: [], hasMore: false });
 
     // 2. BM25 full-text match returns both sessions and centers the late-match snippet
     const ftsRes = await fetch(`${hub.url}/api/managed/sessions/search?q=SQLite+lock`, {
@@ -2484,6 +2489,7 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     const ftsJson = (await ftsRes.json()) as {
       ok: boolean;
       query: string;
+      hasMore: boolean;
       items: Array<{
         sessionId: string;
         sessionTitle: string;
@@ -2494,6 +2500,7 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     };
     assert.equal(ftsJson.ok, true);
     assert.equal(ftsJson.query, 'SQLite lock');
+    assert.equal(ftsJson.hasMore, false);
     assert.equal(ftsJson.items.length, 2);
     const s1Hit = ftsJson.items.find((item) => item.sessionId === s1.id);
     assert.ok(s1Hit, 'Expected match from s1');
@@ -2502,23 +2509,65 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     assert.ok(s1Hit.snippet.startsWith('…'), 'Expected centered snippet with leading ellipsis');
     assert.ok(s1Hit.snippet.length <= 260);
 
-    // 3. limit clamping: limit=0 clamps to 1; limit=50 clamps to 20
+    // 3. limit clamping and hasMore: limit=0 clamps to 1 (hasMore=true since 2 hits exist); limit=99 clamps to 50
     const clampLowRes = await fetch(
       `${hub.url}/api/managed/sessions/search?q=SQLite+lock&limit=0`,
       { headers: authHeaders },
     );
     assert.equal(clampLowRes.status, 200);
-    const clampLowJson = (await clampLowRes.json()) as { items: unknown[] };
+    const clampLowJson = (await clampLowRes.json()) as { items: unknown[]; hasMore: boolean };
     assert.equal(clampLowJson.items.length, 1);
+    assert.equal(clampLowJson.hasMore, true);
 
     const clampHighRes = await fetch(
-      `${hub.url}/api/managed/sessions/search?q=SQLite+lock&limit=50&days=999`,
+      `${hub.url}/api/managed/sessions/search?q=SQLite+lock&limit=99&days=999`,
       { headers: authHeaders },
     );
     assert.equal(clampHighRes.status, 200);
-    const clampHighJson = (await clampHighRes.json()) as { ok: boolean; items: unknown[] };
+    const clampHighJson = (await clampHighRes.json()) as {
+      ok: boolean;
+      items: unknown[];
+      hasMore: boolean;
+    };
     assert.equal(clampHighJson.ok, true);
     assert.equal(clampHighJson.items.length, 2);
+    assert.equal(clampHighJson.hasMore, false);
+
+    // 3b. Overflow pagination across >12 hits and 50-item server cap
+    const s4 = hub.managedAgentHost.createSession({ title: 'Rollout log' });
+    for (let i = 1; i <= 52; i += 1) {
+      hub.managedAgentHost.appendLiveMessage(s4.id, {
+        role: 'assistant',
+        text: `Canary rollout checkpoint ${i} succeeded.`,
+      });
+    }
+    const page12Res = await fetch(
+      `${hub.url}/api/managed/sessions/search?q=checkpoint&limit=12`,
+      { headers: authHeaders },
+    );
+    assert.equal(page12Res.status, 200);
+    const page12Json = (await page12Res.json()) as {
+      ok: boolean;
+      items: unknown[];
+      hasMore: boolean;
+    };
+    assert.equal(page12Json.ok, true);
+    assert.equal(page12Json.items.length, 12);
+    assert.equal(page12Json.hasMore, true);
+
+    const page50Res = await fetch(
+      `${hub.url}/api/managed/sessions/search?q=checkpoint&limit=99`,
+      { headers: authHeaders },
+    );
+    assert.equal(page50Res.status, 200);
+    const page50Json = (await page50Res.json()) as {
+      ok: boolean;
+      items: unknown[];
+      hasMore: boolean;
+    };
+    assert.equal(page50Json.ok, true);
+    assert.equal(page50Json.items.length, 50);
+    assert.equal(page50Json.hasMore, true);
 
     // 4. CJK search works via CJK 2-gram FTS5 tokenization
     const cjkRes = await fetch(

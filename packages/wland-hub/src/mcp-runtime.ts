@@ -24,6 +24,7 @@ import { resolveCdpEditCommands } from './host-browser-manager.js';
 import type { HostBrowserRuntimeBridge } from './host-browser-routes.js';
 import type { CropRegion } from './image-codec.js';
 import type { McpAppHostProfile } from './mcp-app.js';
+import { isLoopbackHostname } from './network-blocklist.js';
 import {
   isSensitiveFieldMeta,
   REDACTED_VALUE,
@@ -451,7 +452,7 @@ function extractUrlHostPath(rawUrl?: string): { host?: string; path?: string; is
     const parsed = new URL(rawUrl);
     const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
     const path = (parsed.pathname || '/').replace(/\/+$/, '').toLowerCase() || '/';
-    const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+    const isLoopback = isLoopbackHostname(parsed.hostname);
     return { host, path, isLoopback };
   } catch {
     return { isLoopback: false };

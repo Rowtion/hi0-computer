@@ -19,7 +19,7 @@ test('ArtifactPublicShareManager publishes, updates, renames, tracks outdated ve
   const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-pubshare-'));
   try {
     const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
-    const pub = store.publish({
+    const pub = await store.publishAsync({
       title: 'Pomodoro Timer',
       html: '<!doctype html><html><body><h1>25:00</h1></body></html>',
       reference: '# Pomodoro Timer\n\nFocus timer brief.\n',
@@ -114,7 +114,7 @@ test('ArtifactPublicShareManager publishes, updates, renames, tracks outdated ve
     assert.equal(published.outdated, false);
 
     // Publishing local v2 marks public share as outdated until synced
-    store.publish({
+    await store.publishAsync({
       id: pub.artifact.id,
       html: '<!doctype html><html><body><h1>30:00</h1></body></html>',
     });
@@ -147,7 +147,7 @@ test('ArtifactPublicShareManager blocks non-HTTPS, loopback, private, metadata, 
   const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-pubshare-ssrf-'));
   try {
     const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
-    const pub = store.publish({
+    const pub = await store.publishAsync({
       title: 'SSRF Guard Test',
       html: '<!doctype html><html><body><h1>Hi</h1></body></html>',
     });
@@ -234,7 +234,7 @@ test('ArtifactPublicShareManager fails closed on DNS lookup errors and private/m
   const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-pubshare-dns-'));
   try {
     const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
-    const pub = store.publish({
+    const pub = await store.publishAsync({
       title: 'DNS Guard Test',
       html: '<!doctype html><html><body><h1>DNS</h1></body></html>',
     });
@@ -310,11 +310,11 @@ test('ArtifactPublicShareManager scopes x-hi0-owner-key per origin, sets redirec
   const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-pubshare-scope-'));
   try {
     const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
-    const pub1 = store.publish({
+    const pub1 = await store.publishAsync({
       title: 'Default Origin',
       html: '<!doctype html><html><body><h1>Default</h1></body></html>',
     });
-    const pub2 = store.publish({
+    const pub2 = await store.publishAsync({
       title: 'Custom Origin',
       html: '<!doctype html><html><body><h1>Custom</h1></body></html>',
     });
@@ -370,9 +370,12 @@ test('ArtifactPublicShareManager scopes x-hi0-owner-key per origin, sets redirec
       lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
     });
 
-    // 1. Default https://hi0.app origin receives the raw .share-owner-key
+    // 1. Default https://hi0.app origin receives the raw .share-owner-key stored in host-only state
     await mgr.publish(pub1.artifact.id, { slug: 'default-one' });
-    const rawOwnerKey = readFileSync(join(store.getArtifactsRootDir()!, '.share-owner-key'), 'utf8').trim();
+    const hostStateDir = store.getHostArtifactStateDir();
+    assert.ok(hostStateDir);
+    assert.equal(existsSync(join(store.getArtifactsRootDir()!, '.share-owner-key')), false);
+    const rawOwnerKey = readFileSync(join(hostStateDir, '.share-owner-key'), 'utf8').trim();
     assert.equal(seenRequests[0]?.ownerKey, rawOwnerKey);
     assert.equal(seenRequests[0]?.redirect, 'error');
 
@@ -435,7 +438,7 @@ test('POST /api/artifacts/<id>/public-share rejects loopback endpoint with HTTP 
   });
 
   const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
-  const pub = store.publish({
+  const pub = await store.publishAsync({
     title: 'Route SSRF Test',
     html: '<!doctype html><html><body><h1>Route</h1></body></html>',
   });
@@ -543,7 +546,7 @@ test('ArtifactPublicShareManager defaults to proxyFetch and honors HTTPS_PROXY w
 
   try {
     const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
-    const pub = store.publish({
+    const pub = await store.publishAsync({
       title: 'Proxied App',
       html: '<!doctype html><html><body><h1>Via Proxy</h1></body></html>',
     });
@@ -584,7 +587,7 @@ test('ArtifactPublicShareManager aborts stalled publish(), rename(), and unpubli
   const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-pubshare-timeout-'));
   try {
     const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
-    const pub = store.publish({
+    const pub = await store.publishAsync({
       title: 'Timeout App',
       html: '<!doctype html><html><body><h1>Slow</h1></body></html>',
     });
@@ -755,9 +758,12 @@ test('deleteArtifact() persists failed/timed-out takedowns to 0600 journal witho
 
       // Inspect journal file permissions and verify no owner key secret is stored
       const rootDir = service.store.getArtifactsRootDir();
+      const hostStateDir = service.store.getHostArtifactStateDir();
       assert.ok(rootDir);
+      assert.ok(hostStateDir);
       const journalPath = join(rootDir, '.pending-share-takedowns.json');
-      const ownerKey = readFileSync(join(rootDir, '.share-owner-key'), 'utf8').trim();
+      assert.equal(existsSync(join(rootDir, '.share-owner-key')), false);
+      const ownerKey = readFileSync(join(hostStateDir, '.share-owner-key'), 'utf8').trim();
       assert.equal(existsSync(journalPath), true);
       if (process.platform !== 'win32') {
         const mode = statSync(journalPath).mode & 0o777;

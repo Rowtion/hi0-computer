@@ -4,9 +4,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  buildBrowserActionParametersSchema,
+  buildDesktopInputParametersSchema,
   buildHi0SystemSettingsParametersSchema,
+  buildOpenUrlOrAppParametersSchema,
   buildSynthesizeIntelligentUiParametersSchema,
 } from '@hi0/managed-agent';
+import { queryHeliumToolSidecar } from '../src/live/live-helium-sidecar.js';
 import {
   createHubSharedCapabilities,
   createVerifiedLocationResolver,
@@ -1375,6 +1379,101 @@ describe('Hub shared runtime capabilities', () => {
       assert.equal(readRes.ok, true);
       assert.equal(readRes.scriptPath, '/workspace/scripts/demo.js');
       assert.deepEqual(executedCodes, ['return 42;', 'return 42;']);
+    } finally {
+      bundle.timerManager.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('registers worker reflex tools from shared schemas with reconciled desktop_input.repeat and projects Helium sidecar declarations + URL normalization', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hi0-schema-parity-'));
+    const bundle = createHubSharedCapabilities({
+      dataDir: dir,
+      getWorkspaceDir: () => dir,
+      resolveGeminiCredentials: () => null,
+      getPlaybackVolume: () => 1,
+      setPlaybackVolume: () => undefined,
+      recallHistory: () => [],
+      rememberPreference: () => ({ ok: true }),
+      enableOsNotification: false,
+      reflexActuators: {
+        openUrlOrApp: async () => ({ ok: true }),
+        browserAction: async () => ({ ok: true }),
+        desktopInput: async () => ({ ok: true }),
+        closeWindow: async () => ({ ok: true }),
+      } as never,
+    });
+
+    try {
+      assert.deepEqual(
+        bundle.registry.get('open_url_or_app')?.parameters,
+        buildOpenUrlOrAppParametersSchema(),
+      );
+      assert.deepEqual(
+        bundle.registry.get('browser_action')?.parameters,
+        buildBrowserActionParametersSchema(),
+      );
+      assert.deepEqual(
+        bundle.registry.get('desktop_input')?.parameters,
+        buildDesktopInputParametersSchema(),
+      );
+      const desktopProps = bundle.registry.get('desktop_input')?.parameters.properties as Record<
+        string,
+        Record<string, unknown>
+      >;
+      assert.match(String(desktopProps.repeat?.description ?? ''), /1–80/);
+
+      let capturedUrl = '';
+      let capturedBody: Record<string, unknown> | null = null;
+      const sidecarRes = await queryHeliumToolSidecar({
+        apiKey: 'AIzaSySidecarSchemaParityKey001',
+        baseUrl: 'https://proxy.example.com/gemini/v1/openai/',
+        discoveredModels: ['gemini-helium'],
+        fetchFn: (async (url: string | URL, init?: RequestInit) => {
+          capturedUrl = String(url);
+          capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          return new Response(
+            JSON.stringify({ candidates: [{ content: { parts: [{ text: 'NOOP' }] } }] }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }) as typeof fetch,
+        signal: new AbortController().signal,
+        timeoutMs: 1_000,
+        promptText: 'hello',
+        includeBrowserTools: true,
+      });
+
+      assert.equal(sidecarRes.functionCall, null);
+      assert.equal(
+        capturedUrl,
+        'https://proxy.example.com/gemini/v1beta/models/gemini-helium:generateContent',
+      );
+      const tools = (capturedBody as { tools?: Array<{ functionDeclarations?: Array<Record<string, unknown>> }> } | null)?.tools;
+      const decls = tools?.[0]?.functionDeclarations ?? [];
+      const declByName = new Map(decls.map((d) => [String(d.name), d]));
+
+      const openUrlParams = declByName.get('open_url_or_app')?.parameters as Record<string, unknown>;
+      assert.equal(openUrlParams.type, 'OBJECT');
+      assert.deepEqual(Object.keys(openUrlParams.properties as Record<string, unknown>), [
+        'url',
+        'query',
+        'app',
+        'replaceActive',
+      ]);
+
+      const desktopParams = declByName.get('desktop_input')?.parameters as Record<string, unknown>;
+      const desktopSidecarProps = desktopParams.properties as Record<string, Record<string, unknown>>;
+      assert.deepEqual(desktopSidecarProps.action?.enum, ['key', 'type', 'stop']);
+      assert.equal('x' in desktopSidecarProps, false);
+
+      const sysParams = declByName.get('configure_system')?.parameters as Record<string, unknown>;
+      assert.deepEqual(Object.keys(sysParams.properties as Record<string, unknown>), [
+        'theme',
+        'voice',
+        'language',
+        'wallpaper',
+        'openSettings',
+      ]);
     } finally {
       bundle.timerManager.dispose();
       rmSync(dir, { recursive: true, force: true });

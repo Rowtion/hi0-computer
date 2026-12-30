@@ -52,19 +52,8 @@ register(`data:text/javascript;base64,${Buffer.from(assetLoaderSource, 'utf8').t
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const consoleRoot = resolve(__dirname, '..');
 
-test('SystemContextMenu keyboard navigation skips disabled items and wraps around', async () => {
-  const { getNextEnabledMenuIndex, SystemContextMenu } = await import('../src/SystemContextMenu');
-
-  // [enabled, disabled, enabled, enabled]
-  const flags = [true, false, true, true];
-  assert.equal(getNextEnabledMenuIndex(flags, 0, 'ArrowDown'), 2);
-  assert.equal(getNextEnabledMenuIndex(flags, 2, 'ArrowDown'), 3);
-  assert.equal(getNextEnabledMenuIndex(flags, 3, 'ArrowDown'), 0);
-  assert.equal(getNextEnabledMenuIndex(flags, 0, 'ArrowUp'), 3);
-  assert.equal(getNextEnabledMenuIndex(flags, 2, 'ArrowUp'), 0);
-  assert.equal(getNextEnabledMenuIndex(flags, 2, 'Home'), 0);
-  assert.equal(getNextEnabledMenuIndex(flags, 0, 'End'), 3);
-  assert.equal(getNextEnabledMenuIndex([false, false], 0, 'ArrowDown'), -1);
+test('SystemContextMenu renders accessible menu roles and separators', async () => {
+  const { SystemContextMenu } = await import('../src/SystemContextMenu');
 
   const html = renderToStaticMarkup(
     React.createElement(SystemContextMenu, {

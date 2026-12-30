@@ -1,6 +1,6 @@
 import type { PendingHostFolderLinkRequest } from '@hi0/protocol';
 import { t } from '../i18n';
-import { hubFetch } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 
 export type { PendingHostFolderLinkRequest };
 
@@ -52,31 +52,24 @@ export interface SpaceSelectResponse {
 }
 
 export async function selectSpaceDir(spaceDir: string): Promise<SpaceSelectResponse> {
-  const res = await hubFetch('/api/space/select', {
+  const result = await hubMutate<SpaceSelectResponse>('/api/space/select', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ spaceDir }),
+    json: { spaceDir },
+    fallbackError: t('space.switchError'),
   });
-  const data = (await res.json().catch(() => ({ ok: false }))) as SpaceSelectResponse;
-  if (!res.ok && !data.error) {
-    return { ok: false, error: t('space.switchError') };
+  if (!result.ok) {
+    return { ok: false, error: result.error };
   }
-  return data;
+  return result.data;
 }
 
 export async function openInFinder(relPath?: string, mode: 'reveal' | 'open' = 'reveal'): Promise<boolean> {
-  try {
-    const res = await hubFetch('/api/space/open-finder', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(relPath ? { path: relPath, mode } : { mode }),
-    });
-    if (!res.ok) return false;
-    const data = (await res.json().catch(() => ({ ok: false }))) as { ok?: boolean };
-    return Boolean(data.ok);
-  } catch {
-    return false;
-  }
+  const result = await hubMutate<{ ok?: boolean }>('/api/space/open-finder', {
+    method: 'POST',
+    json: relPath ? { path: relPath, mode } : { mode },
+    validate: (d) => Boolean(d && typeof d === 'object' && (d as { ok?: unknown }).ok),
+  });
+  return result.ok;
 }
 
 export async function resolveFolderLinkRequest(
@@ -89,27 +82,21 @@ export async function resolveFolderLinkRequest(
   mode?: 'external_resumed' | 'external_ready';
   error?: string;
 }> {
-  try {
-    const res = await hubFetch(
-      `/api/space/linked-folders/requests/${encodeURIComponent(id)}/resolve`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ decision }),
-      },
-    );
-    const data = (await res.json().catch(() => ({ ok: false }))) as {
-      ok?: boolean;
-      containerPath?: string;
-      reloaded?: boolean;
-      mode?: 'external_resumed' | 'external_ready';
-      error?: string;
-    };
-    if (!res.ok || !data.ok) {
-      return { ok: false, error: data.error ?? t('space.resolveApprovalError') };
-    }
-    return { ok: true, ...data };
-  } catch {
-    return { ok: false, error: t('space.connectError') };
+  const result = await hubMutate<{
+    ok?: boolean;
+    containerPath?: string;
+    reloaded?: boolean;
+    mode?: 'external_resumed' | 'external_ready';
+    error?: string;
+  }>(`/api/space/linked-folders/requests/${encodeURIComponent(id)}/resolve`, {
+    method: 'POST',
+    json: { decision },
+    fallbackError: (status) =>
+      status === 0 ? t('space.connectError') : t('space.resolveApprovalError'),
+    validate: (d) => Boolean(d && typeof d === 'object' && (d as { ok?: unknown }).ok),
+  });
+  if (!result.ok) {
+    return { ok: false, error: result.status === 0 ? t('space.connectError') : result.error };
   }
+  return { ok: true, ...result.data };
 }

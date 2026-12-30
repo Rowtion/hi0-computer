@@ -1,5 +1,7 @@
 import {
+  createContext,
   useCallback,
+  useContext,
   useEffect,
   useRef,
   useState,
@@ -16,6 +18,7 @@ import {
   Maximize2,
   Minimize2,
   Minus,
+  MoreVertical,
   MoveHorizontal,
   MoveVertical,
   PanelLeft,
@@ -24,6 +27,8 @@ import {
   X,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
+import { startPointerSession } from '../lib/pointer-session';
 import {
   WINDOW_NUDGE_STEP,
   WINDOW_RESIZE_STEP,
@@ -32,7 +37,30 @@ import {
 } from '../lib/window-actions';
 import { ChromeButton, DropdownMenu, ToggleButton, useLiveAnnouncer } from '../ui';
 import { createRafCoalescer } from '../window-layout';
+import { computeMultiEdgeResizeRect, type ResizeEdge } from '../window-layout';
 import './system-window.css';
+
+const SystemWindowWidthContext = createContext<number | null>(null);
+
+/**
+ * Live floating width (in pixels) of the enclosing `SystemWindow`, or `null`
+ * when rendered outside a `SystemWindow`.
+ */
+export function useSystemWindowWidth(): number | null {
+  return useContext(SystemWindowWidthContext);
+}
+
+const COMPACT_HEADER_BREAKPOINT = 560;
+
+export interface SystemWindowHeaderAction {
+  id: string;
+  label: string;
+  icon?: ReactNode;
+  title?: string;
+  disabled?: boolean;
+  className?: string;
+  onSelect: () => void;
+}
 
 export interface SystemWindowRect {
   x: number;
@@ -60,6 +88,8 @@ export interface SystemWindowProps {
   headerLeading?: ReactNode;
   /** Optional app-specific toolbar actions placed to the left of window controls. */
   headerActions?: ReactNode;
+  /** Optional secondary toolbar actions that collapse into a compact overflow menu below 560px. */
+  headerSecondaryActions?: readonly SystemWindowHeaderAction[];
   /** Optional center content inside the titlebar. */
   headerCenter?: ReactNode;
   /** Optional extra CSS class on the outer window frame. */
@@ -94,8 +124,6 @@ export interface SystemWindowProps {
   dataAttributes?: Record<string, string | undefined>;
   children: ReactNode;
 }
-
-type ResizeEdge = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
 
 const RESIZE_EDGES: readonly ResizeEdge[] = ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'];
 
@@ -343,6 +371,7 @@ export function SystemWindow({
   icon,
   headerLeading,
   headerActions,
+  headerSecondaryActions,
   headerCenter,
   className,
   bodyClassName,
@@ -368,6 +397,8 @@ export function SystemWindow({
   const { announce } = useLiveAnnouncer();
   const [maximized, setMaximized] = useState(false);
   const [interacting, setInteracting] = useState(false);
+  const [overflowOpen, setOverflowOpen] = useState(false);
+  const overflowTriggerRef = useRef<HTMLButtonElement | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [rect, setRect] = useState<SystemWindowRect>(() => {
     const workArea = computeSystemWindowWorkArea({ companionOpen, companionSide });
@@ -704,28 +735,20 @@ export function SystemWindow({
       ev.preventDefault();
       activePointerCleanupRef.current?.();
 
-      const pointerId = ev.pointerId;
-      const startX = ev.clientX;
-      const startY = ev.clientY;
       const origin = rectRef.current;
-      const dragEl = ev.currentTarget;
       const winEl = winRef.current;
       const workArea = computeSystemWindowWorkArea({ companionOpen, companionSide });
       let latestRect = origin;
       let hasMoved = false;
-      let finished = false;
 
-      try {
-        dragEl.setPointerCapture(pointerId);
-      } catch {
-        // Ignore synthetic events without active pointer
-      }
       setInteracting(true);
 
-      const rafBatch = createRafCoalescer<{ clientX: number; clientY: number }>(
-        ({ clientX, clientY }) => {
-          const dx = clientX - startX;
-          const dy = clientY - startY;
+      const cleanup = startPointerSession({
+        captureTarget: ev.currentTarget,
+        pointerId: ev.pointerId,
+        startX: ev.clientX,
+        startY: ev.clientY,
+        onMove: ({ dx, dy }) => {
           const next = clampSystemWindowRect(
             {
               x: origin.x + dx,
@@ -746,59 +769,33 @@ export function SystemWindow({
             winEl.style.transform = `translate3d(${tx}px, ${ty}px, 0)`;
           }
         },
-      );
-
-      const onMove = (moveEv: PointerEvent) => {
-        rafBatch.schedule({ clientX: moveEv.clientX, clientY: moveEv.clientY });
-      };
-
-      const cleanup = () => {
-        if (finished) return;
-        finished = true;
-        rafBatch.cancel();
-        window.removeEventListener('pointermove', onMove);
-        window.removeEventListener('pointerup', onUp);
-        window.removeEventListener('pointercancel', onCancel);
-        if (activePointerCleanupRef.current === onCancel) {
-          activePointerCleanupRef.current = null;
-        }
-        if (winEl) {
-          winEl.style.transform = '';
-        }
-        setInteracting(false);
-        try {
-          if (dragEl.hasPointerCapture(pointerId)) {
-            dragEl.releasePointerCapture(pointerId);
+        onUp: () => {
+          if (hasMoved && winEl) {
+            winEl.style.left = `${latestRect.x}px`;
+            winEl.style.top = `${latestRect.y}px`;
           }
-        } catch {
-          // Ignore release failure
-        }
-      };
-
-      const onUp = () => {
-        if (finished) return;
-        rafBatch.flush();
-        if (hasMoved && winEl) {
-          winEl.style.left = `${latestRect.x}px`;
-          winEl.style.top = `${latestRect.y}px`;
-        }
-        cleanup();
-        if (hasMoved) {
-          setRect(latestRect);
-        }
-        persistedRects.set(windowId, latestRect);
-      };
-
-      const onCancel = () => {
-        if (finished) return;
-        rectRef.current = origin;
-        cleanup();
-      };
-
-      activePointerCleanupRef.current = onCancel;
-      window.addEventListener('pointermove', onMove);
-      window.addEventListener('pointerup', onUp);
-      window.addEventListener('pointercancel', onCancel);
+          if (winEl) {
+            winEl.style.transform = '';
+          }
+          if (hasMoved) {
+            setRect(latestRect);
+          }
+          persistedRects.set(windowId, latestRect);
+        },
+        onCancel: () => {
+          rectRef.current = origin;
+          if (winEl) {
+            winEl.style.transform = '';
+          }
+        },
+        onEnd: () => {
+          setInteracting(false);
+          if (activePointerCleanupRef.current === cleanup) {
+            activePointerCleanupRef.current = null;
+          }
+        },
+      });
+      activePointerCleanupRef.current = cleanup;
     },
     [maximized, companionOpen, companionSide, minWidth, minHeight, windowId],
   );
@@ -810,60 +807,31 @@ export function SystemWindow({
       ev.stopPropagation();
       activePointerCleanupRef.current?.();
 
-      const pointerId = ev.pointerId;
-      const startX = ev.clientX;
-      const startY = ev.clientY;
       const origin = rectRef.current;
-      const handleEl = ev.currentTarget;
       const workArea = computeSystemWindowWorkArea({ companionOpen, companionSide });
-      const waRight = workArea.x + workArea.width;
-      const waBottom = workArea.y + workArea.height;
+      const resizeBounds = {
+        minX: workArea.x,
+        minY: workArea.y,
+        maxRight: workArea.x + workArea.width,
+        maxBottom: workArea.y + workArea.height,
+      };
       const minW = Math.min(minWidth, workArea.width);
       const minH = Math.min(minHeight, workArea.height);
-      let finished = false;
 
-      try {
-        handleEl.setPointerCapture(pointerId);
-      } catch {
-        // Ignore synthetic events
-      }
       setInteracting(true);
 
-      const rafBatch = createRafCoalescer<{ clientX: number; clientY: number }>(
-        ({ clientX, clientY }) => {
-          const dx = clientX - startX;
-          const dy = clientY - startY;
-
-          let nextX = origin.x;
-          let nextY = origin.y;
-          let nextW = origin.width;
-          let nextH = origin.height;
-
-          if (edge.includes('e')) {
-            nextW = Math.max(minW, Math.min(waRight - origin.x, origin.width + dx));
-          }
-          if (edge.includes('s')) {
-            nextH = Math.max(minH, Math.min(waBottom - origin.y, origin.height + dy));
-          }
-          if (edge.includes('w')) {
-            const right = origin.x + origin.width;
-            const proposedW = Math.max(minW, Math.min(right - workArea.x, origin.width - dx));
-            nextX = right - proposedW;
-            nextW = proposedW;
-          }
-          if (edge.includes('n')) {
-            const bottom = origin.y + origin.height;
-            const proposedH = Math.max(minH, Math.min(bottom - workArea.y, origin.height - dy));
-            nextY = bottom - proposedH;
-            nextH = proposedH;
-          }
-
-          const next: SystemWindowRect = {
-            x: Math.round(nextX),
-            y: Math.round(nextY),
-            width: Math.round(nextW),
-            height: Math.round(nextH),
-          };
+      const cleanup = startPointerSession({
+        captureTarget: ev.currentTarget,
+        pointerId: ev.pointerId,
+        startX: ev.clientX,
+        startY: ev.clientY,
+        onMove: ({ dx, dy }) => {
+          const next = computeMultiEdgeResizeRect(origin, edge, dx, dy, {
+            minWidth: minW,
+            minHeight: minH,
+            bounds: resizeBounds,
+            round: true,
+          });
           const prev = rectRef.current;
           if (
             next.x === prev.x &&
@@ -876,52 +844,45 @@ export function SystemWindow({
           rectRef.current = next;
           setRect(next);
         },
-      );
-
-      const onMove = (moveEv: PointerEvent) => {
-        rafBatch.schedule({ clientX: moveEv.clientX, clientY: moveEv.clientY });
-      };
-
-      const cleanup = () => {
-        if (finished) return;
-        finished = true;
-        rafBatch.cancel();
-        window.removeEventListener('pointermove', onMove);
-        window.removeEventListener('pointerup', onUp);
-        window.removeEventListener('pointercancel', cleanup);
-        if (activePointerCleanupRef.current === cleanup) {
-          activePointerCleanupRef.current = null;
-        }
-        setInteracting(false);
-        try {
-          if (handleEl.hasPointerCapture(pointerId)) {
-            handleEl.releasePointerCapture(pointerId);
+        onUp: () => {
+          persistedRects.set(windowId, rectRef.current);
+        },
+        onEnd: () => {
+          setInteracting(false);
+          if (activePointerCleanupRef.current === cleanup) {
+            activePointerCleanupRef.current = null;
           }
-        } catch {
-          // Ignore release failure
-        }
-      };
-
-      const onUp = () => {
-        if (finished) return;
-        rafBatch.flush();
-        cleanup();
-        persistedRects.set(windowId, rectRef.current);
-      };
-
+        },
+      });
       activePointerCleanupRef.current = cleanup;
-      window.addEventListener('pointermove', onMove);
-      window.addEventListener('pointerup', onUp);
-      window.addEventListener('pointercancel', cleanup);
     },
     [maximized, minWidth, minHeight, windowId, companionOpen, companionSide],
   );
 
-  if (!open) return null;
-
   const displayRect = maximized
     ? computeSystemWindowWorkArea({ companionOpen, companionSide })
     : rect;
+  const isCompactHeader = displayRect.width < COMPACT_HEADER_BREAKPOINT;
+  const hasSecondaryActions = Boolean(headerSecondaryActions && headerSecondaryActions.length > 0);
+  const showOverflowMenu = hasSecondaryActions && isCompactHeader;
+
+  useEffect(() => {
+    if (!open || !showOverflowMenu) {
+      setOverflowOpen(false);
+    }
+  }, [open, showOverflowMenu]);
+
+  useEscapeLayer(
+    open && overflowOpen,
+    ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL + 5,
+    () => {
+      setOverflowOpen(false);
+      overflowTriggerRef.current?.focus({ preventScroll: true });
+      return true;
+    },
+  );
+
+  if (!open) return null;
 
   const frameStyle: CSSProperties = {
     left: `${displayRect.x}px`,
@@ -930,6 +891,38 @@ export function SystemWindow({
     height: `${displayRect.height}px`,
     zIndex,
   };
+
+  const overflowMenuContent =
+    showOverflowMenu && headerSecondaryActions ? (
+      <DropdownMenu.Content
+        className="hi0-syswin__overflow-menu arc-ui"
+        aria-label={t('stage.window.actionsMenuAria')}
+        side="bottom"
+        align="end"
+        sideOffset={6}
+        collisionPadding={10}
+        onPointerDown={(ev) => ev.stopPropagation()}
+      >
+        {headerSecondaryActions.map((action) => (
+          <DropdownMenu.Item
+            key={action.id}
+            className="hi0-syswin__overflow-item"
+            disabled={action.disabled}
+            onSelect={() => {
+              setOverflowOpen(false);
+              action.onSelect();
+            }}
+          >
+            {action.icon ? (
+              <span className="hi0-syswin__overflow-icon" aria-hidden="true">
+                {action.icon}
+              </span>
+            ) : null}
+            <span>{action.label}</span>
+          </DropdownMenu.Item>
+        ))}
+      </DropdownMenu.Content>
+    ) : null;
 
   const actionsMenuContent = (
     <DropdownMenu.Content
@@ -1156,6 +1149,8 @@ export function SystemWindow({
     </DropdownMenu.Content>
   );
 
+  const hasActionsSlot = Boolean(headerActions || hasSecondaryActions);
+
   return (
     <section
       ref={winRef}
@@ -1168,6 +1163,7 @@ export function SystemWindow({
       data-focused={focused ? 'true' : 'false'}
       data-maximized={maximized ? 'true' : 'false'}
       data-interacting={interacting ? 'true' : 'false'}
+      data-compact-header={isCompactHeader ? 'true' : undefined}
       style={frameStyle}
       onPointerDownCapture={() => {
         pointerFocusRef.current = true;
@@ -1219,94 +1215,144 @@ export function SystemWindow({
           handleToggleMaximize();
         }}
       >
-        <div className="hi0-syswin__brand">
-          {headerLeading}
-          {icon ? (
-            <span className="hi0-syswin__icon" aria-hidden="true">
-              {icon}
-            </span>
-          ) : null}
-          <span className="hi0-syswin__title">{title}</span>
-        </div>
+        <SystemWindowWidthContext.Provider value={displayRect.width}>
+          <div className="hi0-syswin__brand">
+            {headerLeading}
+            {icon ? (
+              <span className="hi0-syswin__icon" aria-hidden="true">
+                {icon}
+              </span>
+            ) : null}
+            <span className="hi0-syswin__title">{title}</span>
+          </div>
 
-        {headerCenter ? <div className="hi0-syswin__center">{headerCenter}</div> : null}
+          {headerCenter ? <div className="hi0-syswin__center">{headerCenter}</div> : null}
 
-        <div className="hi0-syswin__right">
-          {headerActions ? <div className="hi0-syswin__actions">{headerActions}</div> : null}
+          <div className="hi0-syswin__right">
+            {hasActionsSlot ? (
+              <div className="hi0-syswin__actions">
+                {headerActions}
+                {hasSecondaryActions && !showOverflowMenu && headerSecondaryActions
+                  ? headerSecondaryActions.map((action) => (
+                      <ChromeButton
+                        key={action.id}
+                        type="button"
+                        className={action.className}
+                        disabled={action.disabled}
+                        title={action.title ?? action.label}
+                        onClick={action.onSelect}
+                      >
+                        {action.icon}
+                        <span>{action.label}</span>
+                      </ChromeButton>
+                    ))
+                  : null}
+                {showOverflowMenu ? (
+                  <DropdownMenu.Root
+                    open={overflowOpen}
+                    onOpenChange={setOverflowOpen}
+                    modal={false}
+                  >
+                    <DropdownMenu.Trigger asChild>
+                      <ChromeButton
+                        ref={overflowTriggerRef}
+                        type="button"
+                        className="hi0-syswin__ctrl hi0-syswin__overflow-trigger"
+                        data-open={overflowOpen ? 'true' : 'false'}
+                        data-syswin-overflow="true"
+                        aria-label={t('stage.window.actionsMenuAria')}
+                        title={t('stage.window.actionsMenuAria')}
+                        onPointerDown={(ev) => ev.stopPropagation()}
+                      >
+                        <MoreVertical size={14} strokeWidth={2} aria-hidden="true" />
+                      </ChromeButton>
+                    </DropdownMenu.Trigger>
+                    {typeof document === 'undefined' || !document.body ? (
+                      overflowMenuContent
+                    ) : (
+                      <DropdownMenu.Portal>{overflowMenuContent}</DropdownMenu.Portal>
+                    )}
+                  </DropdownMenu.Root>
+                ) : null}
+              </div>
+            ) : null}
 
-          <div className="hi0-syswin__controls">
-            <DropdownMenu.Root
-              open={menuOpen}
-              onOpenChange={(nextOpen) => {
-                if (nextOpen) {
-                  onFocus?.();
-                }
-                setMenuOpen(nextOpen);
-              }}
-              modal={false}
-            >
-              <DropdownMenu.Trigger asChild>
+            <div className="hi0-syswin__controls">
+              <DropdownMenu.Root
+                open={menuOpen}
+                onOpenChange={(nextOpen) => {
+                  if (nextOpen) {
+                    onFocus?.();
+                  }
+                  setMenuOpen(nextOpen);
+                }}
+                modal={false}
+              >
+                <DropdownMenu.Trigger asChild>
+                  <ChromeButton
+                    ref={menuTriggerRef}
+                    type="button"
+                    className="hi0-syswin__menu-trigger"
+                    aria-label={t('stage.window.actionsMenuAria')}
+                    title={t('stage.window.actionsMenuAria')}
+                    onPointerDown={(ev) => ev.stopPropagation()}
+                  >
+                    {t('stage.window.actionsMenuAria')}
+                  </ChromeButton>
+                </DropdownMenu.Trigger>
+                {typeof document === 'undefined' ? (
+                  actionsMenuContent
+                ) : (
+                  <DropdownMenu.Portal>{actionsMenuContent}</DropdownMenu.Portal>
+                )}
+              </DropdownMenu.Root>
+
+              {onMinimize ? (
                 <ChromeButton
-                  ref={menuTriggerRef}
                   type="button"
-                  className="hi0-syswin__menu-trigger"
-                  aria-label={t('stage.window.actionsMenuAria')}
-                  title={t('stage.window.actionsMenuAria')}
-                  onPointerDown={(ev) => ev.stopPropagation()}
+                  className="hi0-syswin__ctrl"
+                  aria-label={t('stage.window.minimize')}
+                  title={t('stage.window.minimize')}
+                  onClick={onMinimize}
                 >
-                  {t('stage.window.actionsMenuAria')}
+                  <Minus size={13} strokeWidth={2} aria-hidden="true" />
                 </ChromeButton>
-              </DropdownMenu.Trigger>
-              {typeof document === 'undefined' ? (
-                actionsMenuContent
-              ) : (
-                <DropdownMenu.Portal>{actionsMenuContent}</DropdownMenu.Portal>
-              )}
-            </DropdownMenu.Root>
+              ) : null}
 
-            {onMinimize ? (
+              {maximizable ? (
+                <ToggleButton
+                  pressed={maximized}
+                  className="hi0-syswin__ctrl"
+                  aria-label={t('stage.window.maximize')}
+                  title={t('stage.window.maximize')}
+                  onClick={handleToggleMaximize}
+                >
+                  {maximized ? (
+                    <Minimize2 size={12.5} strokeWidth={1.9} aria-hidden="true" />
+                  ) : (
+                    <Maximize2 size={12.5} strokeWidth={1.9} aria-hidden="true" />
+                  )}
+                </ToggleButton>
+              ) : null}
+
               <ChromeButton
                 type="button"
-                className="hi0-syswin__ctrl"
-                aria-label={t('stage.window.minimize')}
-                title={t('stage.window.minimize')}
-                onClick={onMinimize}
+                className="hi0-syswin__ctrl hi0-syswin__ctrl--close"
+                aria-label={closeAriaLabel || t('common.close')}
+                title={closeAriaLabel || t('common.close')}
+                onClick={onClose}
               >
-                <Minus size={13} strokeWidth={2} aria-hidden="true" />
+                <X size={14} strokeWidth={2} aria-hidden="true" />
               </ChromeButton>
-            ) : null}
-
-            {maximizable ? (
-              <ToggleButton
-                pressed={maximized}
-                className="hi0-syswin__ctrl"
-                aria-label={t('stage.window.maximize')}
-                title={t('stage.window.maximize')}
-                onClick={handleToggleMaximize}
-              >
-                {maximized ? (
-                  <Minimize2 size={12.5} strokeWidth={1.9} aria-hidden="true" />
-                ) : (
-                  <Maximize2 size={12.5} strokeWidth={1.9} aria-hidden="true" />
-                )}
-              </ToggleButton>
-            ) : null}
-
-            <ChromeButton
-              type="button"
-              className="hi0-syswin__ctrl hi0-syswin__ctrl--close"
-              aria-label={closeAriaLabel || t('common.close')}
-              title={closeAriaLabel || t('common.close')}
-              onClick={onClose}
-            >
-              <X size={14} strokeWidth={2} aria-hidden="true" />
-            </ChromeButton>
+            </div>
           </div>
-        </div>
+        </SystemWindowWidthContext.Provider>
       </header>
 
       <div className={bodyClassName ? `hi0-syswin__body ${bodyClassName}` : 'hi0-syswin__body'}>
-        {children}
+        <SystemWindowWidthContext.Provider value={displayRect.width}>
+          {children}
+        </SystemWindowWidthContext.Provider>
       </div>
 
       {!maximized

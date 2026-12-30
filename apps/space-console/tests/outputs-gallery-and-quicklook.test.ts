@@ -188,6 +188,10 @@ test('isTextReadableQuickLookFile distinguishes text-readable formats from binar
     '../src/components/SpaceQuickLookOverlay'
   );
   const { AUDIO_EXTS, VIDEO_EXTS } = await import('../src/lib/file-types');
+  assert.equal(resolveQuickLookKind('notes.txt'), 'doc');
+  assert.equal(resolveQuickLookKind('server.TXT'), 'doc');
+  assert.equal(resolveQuickLookKind('brief.md'), 'markdown');
+  assert.equal(resolveQuickLookKind('guide.markdown'), 'markdown');
   for (const name of [
     'brief.md',
     'notes.txt',
@@ -865,6 +869,61 @@ test('selection-aware bulk removal dialog copy and inline archive undo banner lo
   } finally {
     await setLocale('en', { persist: false, syncStorage: false });
   }
+});
+
+test('resolveQuickLookMarkdownImageSrc normalizes relative paths within workspace root and rejects escapes', async () => {
+  const { resolveQuickLookMarkdownImageSrc } = await import(
+    '../src/components/quick-look-helpers'
+  );
+
+  // Valid parent-directory traversal within workspace
+  assert.equal(
+    resolveQuickLookMarkdownImageSrc('../images/chart.png', 'docs/reports/q4-summary.md'),
+    '/api/space/file?path=docs%2Fimages%2Fchart.png',
+  );
+  assert.equal(
+    resolveQuickLookMarkdownImageSrc('../../assets/logo.svg', 'docs/reports/q4-summary.md'),
+    '/api/space/file?path=assets%2Flogo.svg',
+  );
+  assert.equal(
+    resolveQuickLookMarkdownImageSrc('./sub/../chart.png?v=2#top', 'docs/note.md'),
+    '/api/space/file?path=docs%2Fchart.png',
+  );
+
+  // Percent-encoded paths decode before normalization and re-encode cleanly
+  assert.equal(
+    resolveQuickLookMarkdownImageSrc('../images/q4%20revenue%20chart.png', 'docs/note.md'),
+    '/api/space/file?path=images%2Fq4%20revenue%20chart.png',
+  );
+
+  // Workspace-rooted and absolute paths
+  assert.equal(
+    resolveQuickLookMarkdownImageSrc('/workspace/out/../images/pic.png', 'docs/note.md'),
+    '/api/space/file?path=images%2Fpic.png',
+  );
+  assert.equal(
+    resolveQuickLookMarkdownImageSrc('/images/banner.png', 'docs/note.md'),
+    '/api/space/file?path=images%2Fbanner.png',
+  );
+
+  // External HTTP(S) and data:image URLs pass through unchanged
+  assert.equal(
+    resolveQuickLookMarkdownImageSrc('https://example.com/chart.png', 'docs/note.md'),
+    'https://example.com/chart.png',
+  );
+  assert.equal(
+    resolveQuickLookMarkdownImageSrc('data:image/png;base64,iVBORw0KGgo=', 'docs/note.md'),
+    'data:image/png;base64,iVBORw0KGgo=',
+  );
+
+  // Workspace-root escapes and unsafe schemes return null
+  assert.equal(resolveQuickLookMarkdownImageSrc('../../outside.png', 'docs/note.md'), null);
+  assert.equal(resolveQuickLookMarkdownImageSrc('../outside.png', 'note.md'), null);
+  assert.equal(resolveQuickLookMarkdownImageSrc('..%2F..%2Foutside.png', 'docs/note.md'), null);
+  assert.equal(resolveQuickLookMarkdownImageSrc('/workspace/../outside.png', 'docs/note.md'), null);
+  assert.equal(resolveQuickLookMarkdownImageSrc('javascript:alert(1)', 'docs/note.md'), null);
+  assert.equal(resolveQuickLookMarkdownImageSrc('file:///etc/passwd', 'docs/note.md'), null);
+  assert.equal(resolveQuickLookMarkdownImageSrc('', 'docs/note.md'), null);
 });
 
 test('SpreadsheetTableView associates truncatedLabel with table via aria-describedby and omits it when not truncated', async () => {

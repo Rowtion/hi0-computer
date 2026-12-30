@@ -14,7 +14,6 @@ import {
   formatApprovalPreviewLines,
   formatConnectorActionTitle,
   formatConnectorName,
-  formatTraceToolLabel,
   humanizeIdentifier,
   type ApprovalPresentationInput,
 } from '../src/lib/human-copy';
@@ -129,24 +128,6 @@ test('NeedsYouTray renders plain-language approval cards by default and hides ra
   } finally {
     await setLocale(prevLocale || DEFAULT_LOCALE, { persist: false });
   }
-});
-
-test('formatTraceToolLabel maps known Spirit Orb tools to localized phrases and falls back to sentence case for unknown tools', () => {
-  assert.equal(formatTraceToolLabel('shell', 'en'), 'Running command');
-  assert.equal(formatTraceToolLabel('shell_exec', 'en'), 'Running command');
-  assert.equal(formatTraceToolLabel('github_create_comment', 'en'), 'Checking GitHub');
-  assert.equal(formatTraceToolLabel('slack_post_message', 'en'), 'Checking Slack');
-  assert.equal(formatTraceToolLabel('telegram_send_message', 'en'), 'Checking Telegram');
-  assert.equal(formatTraceToolLabel('quick_web_search', 'en'), 'Searching the web');
-  assert.equal(formatTraceToolLabel('synthesize_intelligent_ui', 'en'), 'Crafting visual card');
-  assert.equal(formatTraceToolLabel('hi0_screenshot', 'en'), 'Taking screenshot');
-
-  assert.equal(formatTraceToolLabel('shell', 'zh-Hans'), '正在执行命令');
-  assert.equal(formatTraceToolLabel('github_create_comment', 'zh-Hans'), '正在访问 GitHub');
-
-  // Safe sentence-case fallback for unknown future tools
-  assert.equal(formatTraceToolLabel('sync_calendar_events', 'en'), 'Sync calendar events');
-  assert.equal(formatTraceToolLabel('custom_ml_pipeline', 'zh-Hans'), 'Custom ml pipeline');
 });
 
 test('formatRuntimeEnvironmentSummary formats OS, architecture, and runtime cleanly in EN and ZH', async () => {

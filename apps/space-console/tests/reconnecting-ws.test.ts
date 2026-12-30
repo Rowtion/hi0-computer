@@ -37,6 +37,7 @@ class FakeDocument extends FakeEventTarget implements DocumentLike {
 
 class FakeWebSocket implements WebSocketLike {
   readyState = 0; // CONNECTING
+  binaryType?: BinaryType;
   onopen: ((ev: unknown) => void) | null = null;
   onmessage: ((ev: { data: unknown }) => void) | null = null;
   onerror: ((ev: unknown) => void) | null = null;
@@ -329,6 +330,148 @@ test('ReconnectingWebSocket sends ping heartbeats, consumes pong, and closes hal
   // Reconnect fires after base delay (1s)
   clock.advance(1_000);
   assert.equal(sockets.length, 2);
+
+  rws.dispose();
+});
+
+test('computeReconnectDelayMs supports configurable multiplier, minDelayMs, and jitter bounds', () => {
+  // Custom multiplier (1.6), minDelayMs (100), and asymmetric/symmetric jitter [0.85, 1.15]
+  assert.equal(
+    computeReconnectDelayMs(0, {
+      baseDelayMs: 300,
+      maxDelayMs: 8_000,
+      multiplier: 1.6,
+      minDelayMs: 100,
+      jitterMin: 0.85,
+      jitterMax: 1.15,
+      random: () => 0,
+    }),
+    255,
+  );
+  assert.equal(
+    computeReconnectDelayMs(0, {
+      baseDelayMs: 300,
+      maxDelayMs: 8_000,
+      multiplier: 1.6,
+      minDelayMs: 100,
+      jitterMin: 0.85,
+      jitterMax: 1.15,
+      random: () => 1,
+    }),
+    345,
+  );
+  // Symmetric jitter [0.75, 1.25] capped at maxDelayMs
+  assert.equal(
+    computeReconnectDelayMs(4, {
+      baseDelayMs: 500,
+      maxDelayMs: 2_000,
+      minDelayMs: 10,
+      jitterMin: 0.75,
+      jitterMax: 1.25,
+      random: () => 1,
+    }),
+    2_000,
+  );
+  // Minimum delay floor enforced
+  assert.equal(
+    computeReconnectDelayMs(0, {
+      baseDelayMs: 50,
+      maxDelayMs: 1_000,
+      minDelayMs: 100,
+      jitterMin: 0.5,
+      jitterMax: 1.0,
+      random: () => 0,
+    }),
+    100,
+  );
+  // Non-finite attempt falls back to attempt 0
+  assert.equal(
+    computeReconnectDelayMs(Number.NaN, {
+      baseDelayMs: 400,
+      maxDelayMs: 5_000,
+      random: () => 1,
+    }),
+    400,
+  );
+});
+
+test('ReconnectingWebSocket supports binaryType, pauseWhenHidden=false, heartbeatIntervalMs=null, and stop()', () => {
+  const clock = new FakeClock();
+  const win = new FakeEventTarget();
+  const doc = new FakeDocument();
+  doc.hidden = true;
+  const sockets: FakeWebSocket[] = [];
+  const created: FakeWebSocket[] = [];
+  const received: unknown[] = [];
+  const scheduled: Array<{ delayMs: number; attempt: number }> = [];
+
+  const rws = new ReconnectingWebSocket({
+    url: 'ws://127.0.0.1/ws/audio',
+    binaryType: 'arraybuffer',
+    pauseWhenHidden: false,
+    baseDelayMs: 600,
+    maxDelayMs: 4_000,
+    heartbeatIntervalMs: null,
+    random: () => 0.5,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+    setIntervalFn: clock.setIntervalFn,
+    clearIntervalFn: clock.clearIntervalFn,
+    windowTarget: win,
+    documentTarget: doc,
+    isOnline: () => true,
+    onSocketCreated: (sock) => {
+      created.push(sock as FakeWebSocket);
+    },
+    onMessage: (ev) => {
+      received.push(ev.data);
+    },
+    onScheduleReconnect: (delayMs, attempt) => {
+      scheduled.push({ delayMs, attempt });
+    },
+    createWebSocket: (url) => {
+      const sock = new FakeWebSocket(url);
+      sockets.push(sock);
+      return sock;
+    },
+  });
+
+  // Connects immediately even while document.hidden is true
+  rws.start();
+  assert.equal(sockets.length, 1);
+  assert.equal(created.length, 1);
+  assert.equal(sockets[0]!.binaryType, 'arraybuffer');
+
+  sockets[0]!.simulateOpen();
+  // No ping frames sent even after long interval when heartbeatIntervalMs is null
+  clock.advance(60_000);
+  assert.equal(sockets[0]!.sent.length, 0);
+
+  // Text pong frame is NOT swallowed when heartbeatIntervalMs is null
+  sockets[0]!.simulateMessage(JSON.stringify({ type: 'pong' }));
+  assert.equal(received.length, 1);
+
+  // Disconnect while hidden still schedules jittered retry (600 * 0.75 = 450ms)
+  sockets[0]!.simulateClose();
+  assert.deepEqual(scheduled, [{ delayMs: 450, attempt: 1 }]);
+
+  // Hiding visibilitychange while pauseWhenHidden=false does not cancel retry or force immediate reconnect
+  doc.dispatch('visibilitychange');
+  assert.equal(sockets.length, 1);
+  assert.equal(clock.activeTimeoutCount(), 1);
+
+  clock.advance(450);
+  assert.equal(sockets.length, 2);
+  assert.equal(sockets[1]!.binaryType, 'arraybuffer');
+
+  // stop() closes quietly without scheduling reconnect, and reconnectNow() resumes later
+  rws.stop();
+  assert.equal(sockets[1]!.closeCalls, 1);
+  assert.equal(clock.activeTimeoutCount(), 0);
+  assert.equal(scheduled.length, 1);
+
+  rws.reconnectNow();
+  assert.equal(sockets.length, 3);
 
   rws.dispose();
 });

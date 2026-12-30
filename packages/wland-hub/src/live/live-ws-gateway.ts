@@ -1,6 +1,7 @@
 import type { IncomingMessage } from 'node:http';
 import { parseStrictControlJson } from '@hi0/protocol';
 import WebSocket from 'ws';
+import { isLoopbackRemoteAddress } from '../network-blocklist.js';
 import { redactSecretText } from '../redaction.js';
 
 export const MANAGED_LIVE_WS_PATH = '/api/managed/live';
@@ -25,16 +26,7 @@ export interface LiveClientBridge {
   readonly teardown: (closeOptions?: { code: number; reason: string }) => Promise<void>;
 }
 
-export function isLoopbackRemoteAddress(remoteAddress: string | undefined): boolean {
-  if (!remoteAddress) return false;
-  const clean = remoteAddress.trim().toLowerCase();
-  return (
-    clean === '127.0.0.1' ||
-    clean === '::1' ||
-    clean === '::ffff:127.0.0.1' ||
-    clean === '0:0:0:0:0:0:0:1'
-  );
-}
+export { isLoopbackRemoteAddress };
 
 /**
  * Strict CSWSH-resistant Origin validation for `/api/managed/live`:

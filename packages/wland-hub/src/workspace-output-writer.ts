@@ -54,9 +54,9 @@ function sanitizeDeliverableFilename(
  * (rejecting symlinks and path traversal via `resolveSafeSpacePath`) and registers it
  * in `DeclaredOutputsStore` so it immediately appears in `SpaceOutputsBoard` and the sidebar Outputs gallery.
  */
-export function saveTextDeliverableToOutputs(
+export async function saveTextDeliverableToOutputs(
   input: SaveTextDeliverableInput,
-): SaveTextDeliverableResult | { ok: false; error: string } {
+): Promise<SaveTextDeliverableResult | { ok: false; error: string }> {
   const wsRoot = input.wsRoot?.trim();
   if (!wsRoot) {
     return { ok: false, error: 'Active workspace directory is not initialized.' };
@@ -123,7 +123,7 @@ export function saveTextDeliverableToOutputs(
 
   const canonicalPath = `/workspace/${relPath}`;
   const displayTitle = cleanTitle || fileName.replace(/\.[^.]+$/, '');
-  const declared = input.declaredOutputs.declareOutputs(
+  const declared = await input.declaredOutputs.declareOutputsAsync(
     [{ path: canonicalPath, title: displayTitle }],
     {
       wsRoot,

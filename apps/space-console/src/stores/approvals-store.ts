@@ -277,20 +277,6 @@ export async function decideApprovalWithResult(
   }
 }
 
-export async function decideApproval(
-  id: string,
-  decision: 'approve' | 'deny',
-  fetchImpl: typeof fetch = hubFetch,
-): Promise<boolean> {
-  const result = await decideApprovalWithResult(
-    id,
-    decision,
-    'Failed to process approval decision.',
-    fetchImpl,
-  );
-  return result.ok;
-}
-
 function handleVisibilityChange(): void {
   if (!isHidden()) {
     if (egressConsumers > 0) {
@@ -391,43 +377,6 @@ export function useApprovalsPollingLifecycle(options: ApprovalsPollingOptions = 
       reconcileTimers();
     };
   }, [pollApprovals]);
-}
-
-export function acquireApprovalsPollingLease(options: ApprovalsPollingOptions = {}): () => void {
-  const enabled = options.enabled ?? true;
-  const pollEgress = enabled && (options.pollEgress ?? true);
-  const pollApprovals = enabled && (options.pollApprovals ?? true);
-
-  if (pollEgress) {
-    egressConsumers += 1;
-    if (!isHidden()) {
-      void refreshEgressViolations();
-    }
-  }
-  if (pollApprovals) {
-    approvalsConsumers += 1;
-    if (!isHidden() && !approvalsEndpointUnsupported) {
-      void refreshPendingApprovals();
-    }
-  }
-  reconcileTimers();
-
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    if (pollEgress) {
-      egressConsumers = Math.max(0, egressConsumers - 1);
-      if (egressConsumers === 0) {
-        polledBlockedDomain = null;
-        updateSnapshot({ activeBlockedDomain: null });
-      }
-    }
-    if (pollApprovals) {
-      approvalsConsumers = Math.max(0, approvalsConsumers - 1);
-    }
-    reconcileTimers();
-  };
 }
 
 export function resetApprovalsStore(): void {
