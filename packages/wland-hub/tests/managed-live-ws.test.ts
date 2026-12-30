@@ -3316,10 +3316,12 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     const workspaceDir = makeTempDir('ws-html-app');
 
     let upstreamClient: WebSocket | null = null;
+    let upstreamConnectCount = 0;
     const upstreamWsMessages: Record<string, unknown>[] = [];
     const upstreamHttp = createServer();
     const upstreamWss = new WebSocketServer({ server: upstreamHttp });
     upstreamWss.on('connection', (ws) => {
+      upstreamConnectCount += 1;
       upstreamClient = ws;
       ws.on('message', (data) => {
         const msg = JSON.parse(data.toString('utf8')) as Record<string, unknown>;
@@ -3647,6 +3649,16 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       String(stageStatusResult.openWindows?.[0]?.title ?? ''),
       new RegExp(`\\[id=${String(finalFrame.outputId)}\\]`),
       'Stage openWindows must expose canvas card outputId so voice model can refine it in place',
+    );
+
+    // Regression guard: Live Voice's own canvas artifact log (`channel: 'voice'`) must NOT be
+    // mistaken by LiveImBridge for an external IM turn or trigger a spurious 90ms upstream reconnect
+    // on `gemini-live-duplex-1`. Wait past the 90ms legacy refresh window and verify 1 connection.
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(
+      upstreamConnectCount,
+      1,
+      'Live Voice canvas synthesis must not trigger a spurious IM-bridge upstream reconnect',
     );
 
     // 4. A2UI-style in-place card refinement via `targetOutputId`: reuses same outputId and passes previous HTML

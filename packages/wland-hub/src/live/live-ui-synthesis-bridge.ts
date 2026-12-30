@@ -1188,6 +1188,7 @@ export class LiveUiSynthesisBridge {
                     ? `Interactive app ready on canvas: ${historyLabel} (${savedPath})`
                     : `Interactive app ready on canvas: ${historyLabel}`,
                 titleHint: historyLabel,
+                channel: 'voice',
               });
             } catch {
               // Non-fatal
@@ -1320,6 +1321,7 @@ export class LiveUiSynthesisBridge {
           role: 'assistant',
           text: finalFencedText,
           titleHint: cleanTitle || cleanGoal.slice(0, 64),
+          channel: 'voice',
         });
       } catch {
         // Non-fatal
