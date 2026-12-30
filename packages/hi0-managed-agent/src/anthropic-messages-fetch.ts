@@ -16,6 +16,15 @@ import {
   type ScreenshotRetentionPolicy,
   type ToolScreenshotGroup,
 } from './screenshot-retention.js';
+import {
+  computeJsonSliceFingerprint,
+  estimateValueBytes,
+  normalizeAnthropicTools,
+  parseToolCallInputObject,
+  readBodyText,
+  scanOpenAiChatRequestJson,
+  type JsonSpan,
+} from './anthropic-json-span.js';
 
 export const ANTHROPIC_API_VERSION = '2023-06-01';
 export const DEFAULT_ANTHROPIC_MAX_TOKENS = 16384;
@@ -227,8 +236,12 @@ class ToolDefinitionCache {
     return hit.tools;
   }
 
-  set(key: string, tools: readonly AnthropicToolDefinition[]): void {
-    const bytes = key.length * 2;
+  set(
+    key: string,
+    tools: readonly AnthropicToolDefinition[],
+    estimatedBytes?: number,
+  ): void {
+    const bytes = estimatedBytes ?? estimateValueBytes(tools);
     if (bytes > MAX_TOOL_CACHE_BYTES) return;
     const prev = this.entries.get(key);
     if (prev) {
@@ -253,19 +266,19 @@ class ToolDefinitionCache {
 type CachedMessageEntry =
   | {
       kind: 'system';
-      rawMsg: unknown;
+      fingerprint: string;
       bytes: number;
       systemText: string | null;
     }
   | {
       kind: 'user';
-      rawMsg: unknown;
+      fingerprint: string;
       bytes: number;
       blocks: readonly AnthropicUserContentBlock[];
     }
   | {
       kind: 'tool';
-      rawMsg: unknown;
+      fingerprint: string;
       bytes: number;
       imageCount: number;
       base64Bytes: number;
@@ -274,7 +287,7 @@ type CachedMessageEntry =
     }
   | {
       kind: 'assistant';
-      rawMsg: unknown;
+      fingerprint: string;
       bytes: number;
       toolIds: readonly string[];
       toolUseBlocks: readonly AnthropicToolUseBlock[];
@@ -283,58 +296,9 @@ type CachedMessageEntry =
     }
   | {
       kind: 'ignored';
-      rawMsg: unknown;
+      fingerprint: string;
       bytes: number;
     };
-
-function deepEqualRawValue(a: unknown, b: unknown, depth = 0): boolean {
-  if (a === b) return true;
-  if (depth > 32) return false;
-  if (a == null || b == null || typeof a !== typeof b) return false;
-  if (typeof a !== 'object') return false;
-  const aIsArray = Array.isArray(a);
-  const bIsArray = Array.isArray(b);
-  if (aIsArray !== bIsArray) return false;
-  if (aIsArray) {
-    const arrA = a as readonly unknown[];
-    const arrB = b as readonly unknown[];
-    if (arrA.length !== arrB.length) return false;
-    for (let i = 0; i < arrA.length; i += 1) {
-      if (!deepEqualRawValue(arrA[i], arrB[i], depth + 1)) return false;
-    }
-    return true;
-  }
-  const objA = a as Record<string, unknown>;
-  const objB = b as Record<string, unknown>;
-  const keysA = Object.keys(objA);
-  const keysB = Object.keys(objB);
-  if (keysA.length !== keysB.length) return false;
-  for (let i = 0; i < keysA.length; i += 1) {
-    const key = keysA[i];
-    if (!Object.prototype.hasOwnProperty.call(objB, key)) return false;
-    if (!deepEqualRawValue(objA[key], objB[key], depth + 1)) return false;
-  }
-  return true;
-}
-
-function estimateRawValueBytes(value: unknown, depth = 0): number {
-  if (value == null || depth > 32) return 8;
-  const t = typeof value;
-  if (t === 'string') return (value as string).length * 2;
-  if (t !== 'object') return 8;
-  if (Array.isArray(value)) {
-    let total = 32;
-    for (let i = 0; i < value.length; i += 1) {
-      total += estimateRawValueBytes(value[i], depth + 1);
-    }
-    return total;
-  }
-  let total = 64;
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    total += k.length * 2 + estimateRawValueBytes(v, depth + 1);
-  }
-  return total;
-}
 
 class AnthropicTranslationCache {
   readonly imageCache = new ImageBlockCache();
@@ -355,10 +319,10 @@ class AnthropicTranslationCache {
     this.slots.length = length;
   }
 
-  getMatchingSlot(idx: number, rawMsg: unknown): CachedMessageEntry | undefined {
+  getMatchingSlot(idx: number, fingerprint: string): CachedMessageEntry | undefined {
     const entry = this.slots[idx];
     if (!entry) return undefined;
-    return deepEqualRawValue(entry.rawMsg, rawMsg) ? entry : undefined;
+    return entry.fingerprint === fingerprint ? entry : undefined;
   }
 
   setSlot(idx: number, entry: CachedMessageEntry): void {
@@ -617,38 +581,6 @@ function parseContentParts(
   return blocks;
 }
 
-function parseToolCallInputObject(rawArgs: unknown): Record<string, unknown> {
-  if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
-    return rawArgs as Record<string, unknown>;
-  }
-  if (typeof rawArgs !== 'string') return {};
-  const trimmed = rawArgs.trim();
-  if (!trimmed) return {};
-  try {
-    const parsed = JSON.parse(trimmed);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-    return { value: parsed };
-  } catch {
-    return { _raw: rawArgs };
-  }
-}
-
-function normalizeJsonSchema(rawSchema: unknown): Record<string, unknown> {
-  if (!rawSchema || typeof rawSchema !== 'object' || Array.isArray(rawSchema)) {
-    return { type: 'object', properties: {} };
-  }
-  const copy = { ...(rawSchema as Record<string, unknown>) };
-  if (copy.type !== 'object') {
-    copy.type = 'object';
-  }
-  if (!copy.properties || typeof copy.properties !== 'object') {
-    copy.properties = {};
-  }
-  return copy;
-}
-
 function addMessageHistoryCacheBreakpoint(messages: AnthropicMessage[]): void {
   for (let mIdx = messages.length - 1; mIdx >= 0; mIdx -= 1) {
     const msg = messages[mIdx];
@@ -670,20 +602,15 @@ function addMessageHistoryCacheBreakpoint(messages: AnthropicMessage[]): void {
   }
 }
 
-function readBodyText(body: RequestInit['body']): string {
-  if (typeof body === 'string') return body;
-  if (!body) return '{}';
-  if (body instanceof Uint8Array) return Buffer.from(body).toString('utf8');
-  if (body instanceof ArrayBuffer) return Buffer.from(body).toString('utf8');
-  if (ArrayBuffer.isView(body)) {
-    return Buffer.from(body.buffer, body.byteOffset, body.byteLength).toString('utf8');
-  }
-  return String(body);
-}
-
 export interface TranslatedAnthropicRequest {
   body: Record<string, unknown>;
   stream: boolean;
+}
+
+interface RawJsonTranslationSource {
+  bodyText: string;
+  messageSpans: readonly JsonSpan[];
+  toolsSpan: JsonSpan | null;
 }
 
 export function translateOpenAIChatToAnthropicMessages(
@@ -695,26 +622,68 @@ export function translateOpenAIChatToAnthropicMessages(
     translationCache?: AnthropicTranslationCache;
   } = {},
 ): TranslatedAnthropicRequest {
+  return translateOpenAIChatInternal(openAiPayload, options);
+}
+
+function translateOpenAIChatInternal(
+  openAiPayload: Record<string, unknown>,
+  options: {
+    signatureCache?: ThinkingSignatureCache;
+    isOfficialAnthropic?: boolean;
+    screenshotRetention?: ScreenshotRetentionPolicy;
+    translationCache?: AnthropicTranslationCache;
+  } = {},
+  rawSource?: RawJsonTranslationSource,
+): TranslatedAnthropicRequest {
   const model = typeof openAiPayload.model === 'string' ? openAiPayload.model.trim() : '';
   const stream = openAiPayload.stream !== false;
-  const rawMessages = Array.isArray(openAiPayload.messages) ? openAiPayload.messages : [];
+  const rawMessages = rawSource
+    ? []
+    : Array.isArray(openAiPayload.messages)
+      ? openAiPayload.messages
+      : [];
+  const messageCount = rawSource ? rawSource.messageSpans.length : rawMessages.length;
   const translationCache = options.translationCache;
   const imageCache = translationCache?.imageCache ?? defaultImageBlockCache;
 
   if (translationCache) {
-    translationCache.trimSlots(rawMessages.length);
+    translationCache.trimSlots(messageCount);
   }
 
+  const parsedMessages: unknown[] = rawSource ? new Array(messageCount) : [];
+  const parsedMessageFlags: boolean[] = rawSource ? new Array(messageCount) : [];
+  const getMessageAt = (idx: number): unknown => {
+    if (!rawSource) return rawMessages[idx];
+    if (!parsedMessageFlags[idx]) {
+      const span = rawSource.messageSpans[idx];
+      parsedMessages[idx] = JSON.parse(rawSource.bodyText.slice(span.start, span.end));
+      parsedMessageFlags[idx] = true;
+    }
+    return parsedMessages[idx];
+  };
+
   const matchedSlots: Array<CachedMessageEntry | undefined> = translationCache
-    ? new Array(rawMessages.length)
+    ? new Array(messageCount)
+    : [];
+  const slotFingerprints: Array<string | undefined> = translationCache
+    ? new Array(messageCount)
     : [];
   const measuredToolImages = new Map<number, { imageCount: number; base64Bytes: number }>();
 
   const toolImageGroups: ToolScreenshotGroup[] = [];
-  for (let idx = 0; idx < rawMessages.length; idx += 1) {
-    const rawMsg = rawMessages[idx];
-    const matched = translationCache?.getMatchingSlot(idx, rawMsg);
+  for (let idx = 0; idx < messageCount; idx += 1) {
+    let matched: CachedMessageEntry | undefined;
     if (translationCache) {
+      let fp: string | undefined;
+      if (rawSource) {
+        const span = rawSource.messageSpans[idx];
+        fp = computeJsonSliceFingerprint(rawSource.bodyText.slice(span.start, span.end));
+      } else {
+        const serialized = JSON.stringify(rawMessages[idx]);
+        fp = serialized !== undefined ? computeJsonSliceFingerprint(serialized) : undefined;
+      }
+      slotFingerprints[idx] = fp;
+      matched = fp !== undefined ? translationCache.getMatchingSlot(idx, fp) : undefined;
       matchedSlots[idx] = matched;
     }
     if (matched) {
@@ -723,6 +692,7 @@ export function translateOpenAIChatToAnthropicMessages(
       }
       continue;
     }
+    const rawMsg = getMessageAt(idx);
     if (!rawMsg || typeof rawMsg !== 'object') continue;
     const msg = rawMsg as Record<string, unknown>;
     if (msg.role !== 'tool' || !Array.isArray(msg.content)) continue;
@@ -787,16 +757,102 @@ export function translateOpenAIChatToAnthropicMessages(
     });
   };
 
-  for (let idx = 0; idx < rawMessages.length; idx += 1) {
-    const rawMsg = rawMessages[idx];
-    const matched = translationCache ? matchedSlots[idx] : undefined;
+  const appendAssistantMessage = (
+    toolIds: readonly string[],
+    toolUseBlocks: readonly AnthropicToolUseBlock[],
+    textParts: readonly AnthropicTextBlock[],
+    reasoningText: string,
+  ) => {
+    const assistantBlocks: AnthropicAssistantContentBlock[] = [];
+    const cachedThinking = options.signatureCache?.lookup(toolIds, reasoningText) ?? null;
 
+    if (cachedThinking && cachedThinking.length > 0) {
+      const hasMissingSigOnOfficial =
+        options.isOfficialAnthropic === true &&
+        cachedThinking.some((b) => b.type === 'thinking' && !b.signature);
+      if (!hasMissingSigOnOfficial) {
+        assistantBlocks.push(...cachedThinking);
+      } else {
+        missingSignedThinkingOnToolContinuation = toolUseBlocks.length > 0;
+      }
+    } else if (reasoningText) {
+      if (options.isOfficialAnthropic === true) {
+        if (toolUseBlocks.length > 0) {
+          missingSignedThinkingOnToolContinuation = true;
+        }
+      } else {
+        assistantBlocks.push({
+          type: 'thinking',
+          thinking: reasoningText,
+        });
+      }
+    } else if (toolUseBlocks.length > 0 && options.isOfficialAnthropic === true) {
+      missingSignedThinkingOnToolContinuation = true;
+    }
+
+    if (textParts.length > 0) {
+      assistantBlocks.push(...textParts);
+    }
+
+    if (toolUseBlocks.length > 0) {
+      assistantBlocks.push(...toolUseBlocks);
+    }
+
+    if (assistantBlocks.length === 0) {
+      assistantBlocks.push({ type: 'text', text: ' ' });
+    }
+
+    const prev = anthropicMessages[anthropicMessages.length - 1];
+    if (prev && prev.role === 'assistant') {
+      (prev.content as AnthropicAssistantContentBlock[]).push(...assistantBlocks);
+    } else {
+      anthropicMessages.push({
+        role: 'assistant',
+        content: assistantBlocks,
+      });
+    }
+  };
+
+  for (let idx = 0; idx < messageCount; idx += 1) {
+    const matched = translationCache ? matchedSlots[idx] : undefined;
+    const fingerprint = translationCache ? slotFingerprints[idx] : undefined;
+
+    if (matched) {
+      if (matched.kind === 'ignored') continue;
+      if (matched.kind === 'system') {
+        if (matched.systemText) systemTexts.push(matched.systemText);
+        continue;
+      }
+      if (matched.kind === 'user') {
+        appendUserBlocks(matched.blocks);
+        continue;
+      }
+      if (matched.kind === 'assistant') {
+        appendAssistantMessage(
+          matched.toolIds,
+          matched.toolUseBlocks,
+          matched.textParts,
+          matched.reasoningText,
+        );
+        continue;
+      }
+      if (matched.kind === 'tool') {
+        const omitImages =
+          toolImageGroupIndices.has(idx) && !retainedToolImageIndices.has(idx);
+        if (matched.omitImages === omitImages) {
+          appendUserBlocks([matched.block]);
+          continue;
+        }
+      }
+    }
+
+    const rawMsg = getMessageAt(idx);
     if (!rawMsg || typeof rawMsg !== 'object') {
-      if (translationCache && !matched) {
+      if (translationCache && fingerprint !== undefined && !matched) {
         translationCache.setSlot(idx, {
           kind: 'ignored',
-          rawMsg,
-          bytes: 8,
+          fingerprint,
+          bytes: fingerprint.length * 2 + 64,
         });
       }
       continue;
@@ -805,45 +861,36 @@ export function translateOpenAIChatToAnthropicMessages(
     const role = typeof msg.role === 'string' ? msg.role : '';
 
     if (role === 'system' || role === 'developer') {
-      let systemText: string | null;
-      if (matched?.kind === 'system') {
-        systemText = matched.systemText;
-      } else {
-        const parts = parseContentParts(msg.content, imageCache);
-        const joined = parts
-          .filter((p): p is AnthropicTextBlock => p.type === 'text')
-          .map((p) => p.text.trim())
-          .filter(Boolean)
-          .join('\n\n');
-        systemText = joined || null;
-        if (translationCache) {
-          translationCache.setSlot(idx, {
-            kind: 'system',
-            rawMsg,
-            bytes: estimateRawValueBytes(rawMsg),
-            systemText,
-          });
-        }
+      const parts = parseContentParts(msg.content, imageCache);
+      const joined = parts
+        .filter((p): p is AnthropicTextBlock => p.type === 'text')
+        .map((p) => p.text.trim())
+        .filter(Boolean)
+        .join('\n\n');
+      const systemText = joined || null;
+      if (translationCache && fingerprint !== undefined) {
+        translationCache.setSlot(idx, {
+          kind: 'system',
+          fingerprint,
+          bytes: (systemText?.length ?? 0) * 2 + fingerprint.length * 2 + 64,
+          systemText,
+        });
       }
       if (systemText) systemTexts.push(systemText);
       continue;
     }
 
     if (role === 'user') {
-      let userBlocks: readonly AnthropicUserContentBlock[];
-      if (matched?.kind === 'user') {
-        userBlocks = matched.blocks;
-      } else {
-        const parts = parseContentParts(msg.content, imageCache);
-        userBlocks = parts.length === 0 ? [{ type: 'text', text: ' ' }] : parts;
-        if (translationCache) {
-          translationCache.setSlot(idx, {
-            kind: 'user',
-            rawMsg,
-            bytes: estimateRawValueBytes(rawMsg),
-            blocks: userBlocks,
-          });
-        }
+      const parts = parseContentParts(msg.content, imageCache);
+      const userBlocks: readonly AnthropicUserContentBlock[] =
+        parts.length === 0 ? [{ type: 'text', text: ' ' }] : parts;
+      if (translationCache && fingerprint !== undefined) {
+        translationCache.setSlot(idx, {
+          kind: 'user',
+          fingerprint,
+          bytes: estimateValueBytes(userBlocks) + fingerprint.length * 2 + 64,
+          blocks: userBlocks,
+        });
       }
       appendUserBlocks(userBlocks);
       continue;
@@ -852,175 +899,112 @@ export function translateOpenAIChatToAnthropicMessages(
     if (role === 'tool') {
       const omitImages =
         toolImageGroupIndices.has(idx) && !retainedToolImageIndices.has(idx);
-      let toolResultBlock: AnthropicToolResultBlock;
-      if (matched?.kind === 'tool' && matched.omitImages === omitImages) {
-        toolResultBlock = matched.block;
+      const toolUseId =
+        typeof msg.tool_call_id === 'string' && msg.tool_call_id.trim()
+          ? msg.tool_call_id.trim()
+          : `toolu_unknown_${idx}`;
+      let toolContent: string | AnthropicToolResultContentPart[];
+      if (typeof msg.content === 'string') {
+        toolContent = msg.content;
+      } else if (Array.isArray(msg.content)) {
+        const parsedParts = omitImages
+          ? parseToolContentPartsOmittingImages(msg.content)
+          : parseContentParts(msg.content, imageCache);
+        toolContent = parsedParts.length > 0 ? parsedParts : '';
+      } else if (msg.content == null) {
+        toolContent = '';
       } else {
-        const toolUseId =
-          typeof msg.tool_call_id === 'string' && msg.tool_call_id.trim()
-            ? msg.tool_call_id.trim()
-            : `toolu_unknown_${idx}`;
-        let toolContent: string | AnthropicToolResultContentPart[];
-        if (typeof msg.content === 'string') {
-          toolContent = msg.content;
-        } else if (Array.isArray(msg.content)) {
-          const parsedParts = omitImages
-            ? parseToolContentPartsOmittingImages(msg.content)
-            : parseContentParts(msg.content, imageCache);
-          toolContent = parsedParts.length > 0 ? parsedParts : '';
-        } else if (msg.content == null) {
-          toolContent = '';
-        } else {
-          toolContent = JSON.stringify(msg.content);
-        }
-        toolResultBlock = {
-          type: 'tool_result',
-          tool_use_id: toolUseId,
-          content: toolContent,
-          ...(msg.is_error === true ? { is_error: true } : {}),
-        };
-        if (translationCache) {
-          const measured =
-            matched?.kind === 'tool'
-              ? { imageCount: matched.imageCount, base64Bytes: matched.base64Bytes }
-              : measuredToolImages.get(idx) ?? { imageCount: 0, base64Bytes: 0 };
-          translationCache.setSlot(idx, {
-            kind: 'tool',
-            rawMsg,
-            bytes: matched ? matched.bytes : estimateRawValueBytes(rawMsg),
-            imageCount: measured.imageCount,
-            base64Bytes: measured.base64Bytes,
-            omitImages,
-            block: toolResultBlock,
-          });
-        }
+        toolContent = JSON.stringify(msg.content);
+      }
+      const toolResultBlock: AnthropicToolResultBlock = {
+        type: 'tool_result',
+        tool_use_id: toolUseId,
+        content: toolContent,
+        ...(msg.is_error === true ? { is_error: true } : {}),
+      };
+      if (translationCache && fingerprint !== undefined) {
+        const measured =
+          matched?.kind === 'tool'
+            ? { imageCount: matched.imageCount, base64Bytes: matched.base64Bytes }
+            : measuredToolImages.get(idx) ?? { imageCount: 0, base64Bytes: 0 };
+        translationCache.setSlot(idx, {
+          kind: 'tool',
+          fingerprint,
+          bytes: estimateValueBytes(toolResultBlock) + fingerprint.length * 2 + 64,
+          imageCount: measured.imageCount,
+          base64Bytes: measured.base64Bytes,
+          omitImages,
+          block: toolResultBlock,
+        });
       }
       appendUserBlocks([toolResultBlock]);
       continue;
     }
 
     if (role === 'assistant') {
-      let toolIds: readonly string[];
-      let toolUseBlocks: readonly AnthropicToolUseBlock[];
-      let textParts: readonly AnthropicTextBlock[];
-      let reasoningText: string;
+      const rawToolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+      const toolIds: string[] = [];
+      const toolUseBlocks: AnthropicToolUseBlock[] = [];
 
-      if (matched?.kind === 'assistant') {
-        toolIds = matched.toolIds;
-        toolUseBlocks = matched.toolUseBlocks;
-        textParts = matched.textParts;
-        reasoningText = matched.reasoningText;
-      } else {
-        const rawToolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
-        const parsedToolIds: string[] = [];
-        const parsedToolUseBlocks: AnthropicToolUseBlock[] = [];
-
-        for (let tIdx = 0; tIdx < rawToolCalls.length; tIdx += 1) {
-          const rawTc = rawToolCalls[tIdx];
-          if (!rawTc || typeof rawTc !== 'object') continue;
-          const tc = rawTc as Record<string, unknown>;
-          const fn =
-            tc.function && typeof tc.function === 'object'
-              ? (tc.function as Record<string, unknown>)
-              : {};
-          const name = typeof fn.name === 'string' ? fn.name.trim() : '';
-          if (!name) continue;
-          const id =
-            typeof tc.id === 'string' && tc.id.trim()
-              ? tc.id.trim()
-              : `toolu_${idx}_${tIdx}`;
-          parsedToolIds.push(id);
-          parsedToolUseBlocks.push({
-            type: 'tool_use',
-            id,
-            name,
-            input: parseToolCallInputObject(fn.arguments),
-          });
-        }
-
-        reasoningText =
-          typeof msg.reasoning_content === 'string' ? msg.reasoning_content : '';
-        const contentParts = parseContentParts(msg.content, imageCache);
-        const parsedTextParts: AnthropicTextBlock[] = [];
-        for (const part of contentParts) {
-          if (part.type === 'text' && part.text.length > 0) {
-            parsedTextParts.push(part);
-          }
-        }
-
-        toolIds = parsedToolIds;
-        toolUseBlocks = parsedToolUseBlocks;
-        textParts = parsedTextParts;
-
-        if (translationCache) {
-          translationCache.setSlot(idx, {
-            kind: 'assistant',
-            rawMsg,
-            bytes: estimateRawValueBytes(rawMsg),
-            toolIds,
-            toolUseBlocks,
-            textParts,
-            reasoningText,
-          });
-        }
-      }
-
-      const assistantBlocks: AnthropicAssistantContentBlock[] = [];
-      const cachedThinking = options.signatureCache?.lookup(toolIds, reasoningText) ?? null;
-
-      if (cachedThinking && cachedThinking.length > 0) {
-        const hasMissingSigOnOfficial =
-          options.isOfficialAnthropic === true &&
-          cachedThinking.some((b) => b.type === 'thinking' && !b.signature);
-        if (!hasMissingSigOnOfficial) {
-          assistantBlocks.push(...cachedThinking);
-        } else {
-          missingSignedThinkingOnToolContinuation = toolUseBlocks.length > 0;
-        }
-      } else if (reasoningText) {
-        if (options.isOfficialAnthropic === true) {
-          if (toolUseBlocks.length > 0) {
-            missingSignedThinkingOnToolContinuation = true;
-          }
-        } else {
-          assistantBlocks.push({
-            type: 'thinking',
-            thinking: reasoningText,
-          });
-        }
-      } else if (toolUseBlocks.length > 0 && options.isOfficialAnthropic === true) {
-        missingSignedThinkingOnToolContinuation = true;
-      }
-
-      if (textParts.length > 0) {
-        assistantBlocks.push(...textParts);
-      }
-
-      if (toolUseBlocks.length > 0) {
-        assistantBlocks.push(...toolUseBlocks);
-      }
-
-      if (assistantBlocks.length === 0) {
-        assistantBlocks.push({ type: 'text', text: ' ' });
-      }
-
-      const prev = anthropicMessages[anthropicMessages.length - 1];
-      if (prev && prev.role === 'assistant') {
-        (prev.content as AnthropicAssistantContentBlock[]).push(...assistantBlocks);
-      } else {
-        anthropicMessages.push({
-          role: 'assistant',
-          content: assistantBlocks,
+      for (let tIdx = 0; tIdx < rawToolCalls.length; tIdx += 1) {
+        const rawTc = rawToolCalls[tIdx];
+        if (!rawTc || typeof rawTc !== 'object') continue;
+        const tc = rawTc as Record<string, unknown>;
+        const fn =
+          tc.function && typeof tc.function === 'object'
+            ? (tc.function as Record<string, unknown>)
+            : {};
+        const name = typeof fn.name === 'string' ? fn.name.trim() : '';
+        if (!name) continue;
+        const id =
+          typeof tc.id === 'string' && tc.id.trim()
+            ? tc.id.trim()
+            : `toolu_${idx}_${tIdx}`;
+        toolIds.push(id);
+        toolUseBlocks.push({
+          type: 'tool_use',
+          id,
+          name,
+          input: parseToolCallInputObject(fn.arguments),
         });
       }
+
+      const reasoningText =
+        typeof msg.reasoning_content === 'string' ? msg.reasoning_content : '';
+      const contentParts = parseContentParts(msg.content, imageCache);
+      const textParts: AnthropicTextBlock[] = [];
+      for (const part of contentParts) {
+        if (part.type === 'text' && part.text.length > 0) {
+          textParts.push(part);
+        }
+      }
+
+      if (translationCache && fingerprint !== undefined) {
+        translationCache.setSlot(idx, {
+          kind: 'assistant',
+          fingerprint,
+          bytes:
+            estimateValueBytes(toolUseBlocks) +
+            estimateValueBytes(textParts) +
+            reasoningText.length * 2 +
+            toolIds.length * 32 +
+            fingerprint.length * 2 +
+            64,
+          toolIds,
+          toolUseBlocks,
+          textParts,
+          reasoningText,
+        });
+      }
+      appendAssistantMessage(toolIds, toolUseBlocks, textParts, reasoningText);
       continue;
     }
 
-    if (translationCache && !matched) {
+    if (translationCache && fingerprint !== undefined && !matched) {
       translationCache.setSlot(idx, {
         kind: 'ignored',
-        rawMsg,
-        bytes: estimateRawValueBytes(rawMsg),
+        fingerprint,
+        bytes: fingerprint.length * 2 + 64,
       });
     }
   }
@@ -1047,51 +1031,42 @@ export function translateOpenAIChatToAnthropicMessages(
     ...(idx === systemTexts.length - 1 ? { cache_control: { type: 'ephemeral' } } : {}),
   }));
 
-  // Tools translation (cached when tool definitions are unchanged across steps)
-  const rawTools = Array.isArray(openAiPayload.tools) ? openAiPayload.tools : [];
+  // Tools translation (cached by raw JSON slice fingerprint when available)
   let anthropicTools: AnthropicToolDefinition[] = [];
-  if (openAiPayload.tool_choice !== 'none' && rawTools.length > 0) {
-    const toolsCacheKey = translationCache ? JSON.stringify(rawTools) : null;
-    const cachedTools =
-      translationCache && toolsCacheKey !== null
-        ? translationCache.toolCache.get(toolsCacheKey)
-        : undefined;
-    if (cachedTools) {
-      anthropicTools = [...cachedTools];
-    } else {
-      const normalizedTools: AnthropicToolDefinition[] = [];
-      for (const rawTool of rawTools) {
-        if (!rawTool || typeof rawTool !== 'object') continue;
-        const toolObj = rawTool as Record<string, unknown>;
-        const fn =
-          toolObj.type === 'function' && toolObj.function && typeof toolObj.function === 'object'
-            ? (toolObj.function as Record<string, unknown>)
-            : toolObj;
-        const name = typeof fn.name === 'string' ? fn.name.trim() : '';
-        if (!name) continue;
-        const description =
-          typeof fn.description === 'string' && fn.description.trim()
-            ? fn.description.trim()
-            : undefined;
-        const schemaSource = fn.parameters ?? fn.input_schema;
-        normalizedTools.push({
-          name,
-          ...(description ? { description } : {}),
-          input_schema: normalizeJsonSchema(schemaSource),
-        });
-      }
-      if (normalizedTools.length > 0) {
-        const lastIdx = normalizedTools.length - 1;
-        normalizedTools[lastIdx] = {
-          ...normalizedTools[lastIdx],
-          cache_control: { type: 'ephemeral' },
-        };
-      }
-      if (translationCache && toolsCacheKey !== null) {
-        translationCache.toolCache.set(toolsCacheKey, normalizedTools);
-        anthropicTools = [...normalizedTools];
+  if (openAiPayload.tool_choice !== 'none') {
+    const toolsRawSlice = rawSource?.toolsSpan
+      ? rawSource.bodyText.slice(rawSource.toolsSpan.start, rawSource.toolsSpan.end)
+      : null;
+    const directRawTools =
+      !rawSource && Array.isArray(openAiPayload.tools) ? openAiPayload.tools : null;
+    const hasToolsInput =
+      toolsRawSlice !== null || (directRawTools !== null && directRawTools.length > 0);
+    if (hasToolsInput) {
+      const toolsCacheKey = translationCache
+        ? computeJsonSliceFingerprint(toolsRawSlice ?? JSON.stringify(directRawTools))
+        : null;
+      const cachedTools =
+        translationCache && toolsCacheKey !== null
+          ? translationCache.toolCache.get(toolsCacheKey)
+          : undefined;
+      if (cachedTools) {
+        anthropicTools = [...cachedTools];
       } else {
-        anthropicTools = normalizedTools;
+        const parsedTools =
+          toolsRawSlice !== null ? JSON.parse(toolsRawSlice) : directRawTools;
+        const rawTools = Array.isArray(parsedTools) ? parsedTools : [];
+        const normalizedTools =
+          rawTools.length > 0 ? normalizeAnthropicTools(rawTools) : [];
+        if (translationCache && toolsCacheKey !== null) {
+          translationCache.toolCache.set(
+            toolsCacheKey,
+            normalizedTools,
+            toolsRawSlice !== null ? toolsRawSlice.length * 2 : undefined,
+          );
+          anthropicTools = [...normalizedTools];
+        } else {
+          anthropicTools = normalizedTools;
+        }
       }
     }
   }
@@ -1407,8 +1382,10 @@ function translateAnthropicSseStream(
   let buffer = '';
   let currentEventType = '';
   let currentDataLines: string[] = [];
+  let emittedChunks = 0;
 
   const formatChunk = (delta: Record<string, unknown>, finishReason: string | null = null, includeUsage = false): Uint8Array => {
+    emittedChunks += 1;
     const chunk: Record<string, unknown> = {
       id: messageId,
       object: 'chat.completion.chunk',
@@ -1729,11 +1706,14 @@ function translateAnthropicSseStream(
     flushRemainder: boolean,
     controller: ReadableStreamDefaultController<Uint8Array>,
   ) => {
+    let cursor = 0;
     for (;;) {
-      const nlIdx = buffer.indexOf('\n');
+      const nlIdx = buffer.indexOf('\n', cursor);
       if (nlIdx < 0) break;
-      const rawLine = buffer.slice(0, nlIdx).replace(/\r$/, '');
-      buffer = buffer.slice(nlIdx + 1);
+      const lineEnd =
+        nlIdx > cursor && buffer.charCodeAt(nlIdx - 1) === 13 ? nlIdx - 1 : nlIdx;
+      const rawLine = buffer.slice(cursor, lineEnd);
+      cursor = nlIdx + 1;
 
       if (rawLine === '') {
         if (currentDataLines.length > 0) {
@@ -1755,9 +1735,12 @@ function translateAnthropicSseStream(
         currentDataLines.push(value.startsWith(' ') ? value.slice(1) : value);
       }
     }
+    if (cursor > 0) {
+      buffer = cursor >= buffer.length ? '' : buffer.slice(cursor);
+    }
 
     if (flushRemainder) {
-      const tail = buffer.replace(/\r$/, '');
+      const tail = buffer.endsWith('\r') ? buffer.slice(0, -1) : buffer;
       buffer = '';
       if (tail.startsWith('data:')) {
         const value = tail.slice('data:'.length);
@@ -1776,48 +1759,51 @@ function translateAnthropicSseStream(
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
-        const { done, value } = useInnerWatchdog
-          ? await readWithIdleTimeout(reader, idleTimeoutMs, {
-              signal: streamOptions.signal,
-              label: safeUrl,
-              onTimeout: () => {
-                emitStreamDiagnostic({
-                  type: 'stream_idle_timeout',
-                  url: safeUrl,
-                  timeoutMs: idleTimeoutMs,
-                });
-              },
-            })
-          : await reader.read();
-        if (done) {
-          buffer += decoder.decode();
-          drainLines(true, controller);
-          if (!sawMessageStop || activeBlocks.size > 0) {
-            const openBlockCount = activeBlocks.size;
-            const reason = !sawMessageStop
-              ? openBlockCount > 0
-                ? 'eof_before_message_stop_with_open_blocks'
-                : 'eof_before_message_stop'
-              : 'eof_with_open_content_blocks';
-            emitStreamDiagnostic({
-              type: 'stream_truncated',
-              url: safeUrl,
-              reason,
-              openBlockCount,
-              sawMessageStop,
-            });
-            throw new Error(
-              !sawMessageStop
-                ? `Anthropic SSE stream ended prematurely before message_stop (${openBlockCount} open content block(s))`
-                : `Anthropic SSE stream ended with ${openBlockCount} unclosed content block(s)`,
-            );
+        const startEmitted = emittedChunks;
+        while (emittedChunks === startEmitted) {
+          const { done, value } = useInnerWatchdog
+            ? await readWithIdleTimeout(reader, idleTimeoutMs, {
+                signal: streamOptions.signal,
+                label: safeUrl,
+                onTimeout: () => {
+                  emitStreamDiagnostic({
+                    type: 'stream_idle_timeout',
+                    url: safeUrl,
+                    timeoutMs: idleTimeoutMs,
+                  });
+                },
+              })
+            : await reader.read();
+          if (done) {
+            buffer += decoder.decode();
+            drainLines(true, controller);
+            if (!sawMessageStop || activeBlocks.size > 0) {
+              const openBlockCount = activeBlocks.size;
+              const reason = !sawMessageStop
+                ? openBlockCount > 0
+                  ? 'eof_before_message_stop_with_open_blocks'
+                  : 'eof_before_message_stop'
+                : 'eof_with_open_content_blocks';
+              emitStreamDiagnostic({
+                type: 'stream_truncated',
+                url: safeUrl,
+                reason,
+                openBlockCount,
+                sawMessageStop,
+              });
+              throw new Error(
+                !sawMessageStop
+                  ? `Anthropic SSE stream ended prematurely before message_stop (${openBlockCount} open content block(s))`
+                  : `Anthropic SSE stream ended with ${openBlockCount} unclosed content block(s)`,
+              );
+            }
+            finalizeMessage(controller);
+            controller.close();
+            return;
           }
-          finalizeMessage(controller);
-          controller.close();
-          return;
+          buffer += decoder.decode(value, { stream: true });
+          drainLines(false, controller);
         }
-        buffer += decoder.decode(value, { stream: true });
-        drainLines(false, controller);
       } catch (err) {
         void reader.cancel(err).catch(() => {});
         controller.error(err);
@@ -1885,15 +1871,40 @@ export function createAnthropicMessagesFetch(options: AnthropicMessagesFetchOpti
       explicitKey?.trim() ||
       '';
 
-    const openAiPayload = JSON.parse(readBodyText(init.body)) as Record<string, unknown>;
-    const fallbackModel =
-      typeof openAiPayload.model === 'string' ? openAiPayload.model.trim() : '';
-    const translated = translateOpenAIChatToAnthropicMessages(openAiPayload, {
-      signatureCache,
-      isOfficialAnthropic,
-      screenshotRetention: options.screenshotRetention,
-      translationCache,
-    });
+    const bodyText = readBodyText(init.body);
+    const scannedBody = scanOpenAiChatRequestJson(bodyText);
+    let fallbackModel: string;
+    let translated: TranslatedAnthropicRequest;
+    if (scannedBody) {
+      fallbackModel =
+        typeof scannedBody.topLevelFields.model === 'string'
+          ? scannedBody.topLevelFields.model.trim()
+          : '';
+      translated = translateOpenAIChatInternal(
+        scannedBody.topLevelFields,
+        {
+          signatureCache,
+          isOfficialAnthropic,
+          screenshotRetention: options.screenshotRetention,
+          translationCache,
+        },
+        {
+          bodyText,
+          messageSpans: scannedBody.messageSpans,
+          toolsSpan: scannedBody.toolsSpan,
+        },
+      );
+    } else {
+      const openAiPayload = JSON.parse(bodyText) as Record<string, unknown>;
+      fallbackModel =
+        typeof openAiPayload.model === 'string' ? openAiPayload.model.trim() : '';
+      translated = translateOpenAIChatToAnthropicMessages(openAiPayload, {
+        signatureCache,
+        isOfficialAnthropic,
+        screenshotRetention: options.screenshotRetention,
+        translationCache,
+      });
+    }
 
     const outHeaders = new Headers();
     outHeaders.set('content-type', 'application/json');
