@@ -1360,6 +1360,80 @@ test('downloadVerifiedFile retries transient lock errors on rename and preserves
     assert.equal(existsSync(lockedPart), true, 'Verified .part file must be preserved on lock error');
     assert.deepEqual(readFileSync(lockedPart), payload);
 
+    // 2a. Repeated EPERM lock on retry still preserves .part without hitting the network
+    const lockedChunksMeta = `${lockedPart}.chunks.json`;
+    writeFileSync(lockedChunksMeta, JSON.stringify({ completed: true, totalBytes: payload.byteLength }));
+    const repeatedLockFetches: string[] = [];
+    const repeatedLockMock = t.mock.method(fsPromises, 'rename', async () => {
+      const err = new Error('repeated EPERM') as NodeJS.ErrnoException;
+      err.code = 'EPERM';
+      throw err;
+    });
+
+    await assert.rejects(
+      () =>
+        downloadVerifiedFile({
+          urls: ['https://mirror1.example/locked.msi', 'https://mirror2.example/locked.msi'],
+          destPath: lockedDest,
+          expectedSha256: expectedSha,
+          expectedSizeBytes: payload.byteLength,
+          fetchFn: async (input) => {
+            repeatedLockFetches.push(String(input));
+            return makeByteResponse(payload);
+          },
+        }),
+      (err: NodeJS.ErrnoException) => err.code === 'EPERM',
+    );
+    repeatedLockMock.mock.restore();
+
+    assert.deepEqual(repeatedLockFetches, [], 'Repeated lock on retry must not hit network mirrors');
+    assert.equal(existsSync(lockedDest), false);
+    assert.equal(existsSync(lockedPart), true, 'Verified .part must remain preserved on repeated EPERM');
+    assert.deepEqual(readFileSync(lockedPart), payload);
+
+    // 2b. Once lock clears, retry verifies and promotes preserved .part with zero network traffic and removes chunks metadata
+    const promotedFetches: string[] = [];
+    const verifyingEvents: Array<{
+      source: 'cache' | 'download';
+      filePath: string;
+      downloadedBytes: number;
+      totalBytes: number;
+    }> = [];
+    const promotedResult = await downloadVerifiedFile({
+      urls: ['https://mirror1.example/locked.msi', 'https://mirror2.example/locked.msi'],
+      destPath: lockedDest,
+      expectedSha256: expectedSha,
+      expectedSizeBytes: payload.byteLength,
+      fetchFn: async (input) => {
+        promotedFetches.push(String(input));
+        return makeByteResponse(payload);
+      },
+      onVerifying: (info) => {
+        verifyingEvents.push(info);
+      },
+    });
+
+    assert.deepEqual(promotedFetches, [], 'Valid preserved .part must be promoted with zero network fetches');
+    assert.deepEqual(promotedResult, {
+      filePath: lockedDest,
+      fromCache: true,
+      sourceUrl: null,
+      sizeBytes: payload.byteLength,
+      sha256: expectedSha,
+    });
+    assert.deepEqual(verifyingEvents, [
+      {
+        source: 'cache',
+        filePath: lockedPart,
+        downloadedBytes: payload.byteLength,
+        totalBytes: payload.byteLength,
+      },
+    ]);
+    assert.equal(existsSync(lockedDest), true);
+    assert.deepEqual(readFileSync(lockedDest), payload);
+    assert.equal(existsSync(lockedPart), false, 'Promoted .part file should be renamed away');
+    assert.equal(existsSync(lockedChunksMeta), false, 'Leftover .part.chunks.json must be removed on promotion');
+
     // 3. Checksum mismatch still deletes the unverified .part file
     const corruptDest = join(dir, 'corrupt.msi');
     const corruptPayload = Buffer.from('corrupt-bytes');
@@ -1376,6 +1450,105 @@ test('downloadVerifiedFile retries transient lock errors on rename and preserves
     );
     assert.equal(existsSync(corruptDest), false);
     assert.equal(existsSync(`${corruptDest}.part`), false, 'Unverified .part file must be deleted on checksum mismatch');
+
+    // 4. Pre-existing corrupt .part falls back to fresh download and cleans up stale metadata
+    const stalePartDest = join(dir, 'stale-part.msi');
+    const stalePartPath = `${stalePartDest}.part`;
+    const staleChunksMeta = `${stalePartPath}.chunks.json`;
+    writeFileSync(stalePartPath, Buffer.from('stale-corrupt-partial-bytes'));
+    writeFileSync(staleChunksMeta, JSON.stringify({ completed: false }));
+    const fallbackFetches: string[] = [];
+
+    const fallbackResult = await downloadVerifiedFile({
+      urls: ['https://mirror1.example/stale-part.msi'],
+      destPath: stalePartDest,
+      expectedSha256: expectedSha,
+      expectedSizeBytes: payload.byteLength,
+      fetchFn: async (input) => {
+        fallbackFetches.push(String(input));
+        return makeByteResponse(payload);
+      },
+    });
+
+    assert.deepEqual(fallbackFetches, ['https://mirror1.example/stale-part.msi']);
+    assert.equal(fallbackResult.fromCache, false);
+    assert.equal(fallbackResult.sourceUrl, 'https://mirror1.example/stale-part.msi');
+    assert.deepEqual(readFileSync(stalePartDest), payload);
+    assert.equal(existsSync(stalePartPath), false);
+    assert.equal(existsSync(staleChunksMeta), false);
+
+    // 5. Read lock (EPERM) while hashing preserved .part rethrows and preserves .part without hitting network
+    const readLockedDest = join(dir, 'read-locked.msi');
+    const readLockedPart = `${readLockedDest}.part`;
+    writeFileSync(readLockedPart, payload);
+    const readLockedFetches: string[] = [];
+    const realCreateReadStream = fs.createReadStream.bind(fs);
+    const readLockMock = t.mock.method(fs, 'createReadStream', ((...args: Parameters<typeof fs.createReadStream>) => {
+      const stream = realCreateReadStream(...args);
+      if (String(args[0]) === readLockedPart) {
+        queueMicrotask(() => {
+          const err = new Error('read EPERM') as NodeJS.ErrnoException;
+          err.code = 'EPERM';
+          stream.destroy(err);
+        });
+      }
+      return stream;
+    }) as typeof fs.createReadStream);
+
+    await assert.rejects(
+      () =>
+        downloadVerifiedFile({
+          urls: ['https://mirror1.example/read-locked.msi'],
+          destPath: readLockedDest,
+          expectedSha256: expectedSha,
+          expectedSizeBytes: payload.byteLength,
+          fetchFn: async (input) => {
+            readLockedFetches.push(String(input));
+            return makeByteResponse(payload);
+          },
+        }),
+      (err: NodeJS.ErrnoException) => err.code === 'EPERM',
+    );
+    readLockMock.mock.restore();
+
+    assert.deepEqual(readLockedFetches, []);
+    assert.equal(existsSync(readLockedPart), true, 'Preserved .part must not be deleted on read lock');
+
+    // 6. Disappearing .part (ENOENT between existsSync and hashing) falls through cleanly to download
+    const vanishedDest = join(dir, 'vanished.msi');
+    const vanishedPart = `${vanishedDest}.part`;
+    writeFileSync(vanishedPart, payload);
+    const vanishedFetches: string[] = [];
+    let triggeredEnoent = false;
+    const enoentMock = t.mock.method(fs, 'createReadStream', ((...args: Parameters<typeof fs.createReadStream>) => {
+      const stream = realCreateReadStream(...args);
+      if (!triggeredEnoent && String(args[0]) === vanishedPart) {
+        triggeredEnoent = true;
+        queueMicrotask(() => {
+          const err = new Error('vanished ENOENT') as NodeJS.ErrnoException;
+          err.code = 'ENOENT';
+          stream.destroy(err);
+        });
+      }
+      return stream;
+    }) as typeof fs.createReadStream);
+
+    const vanishedResult = await downloadVerifiedFile({
+      urls: ['https://mirror1.example/vanished.msi'],
+      destPath: vanishedDest,
+      expectedSha256: expectedSha,
+      expectedSizeBytes: payload.byteLength,
+      fetchFn: async (input) => {
+        vanishedFetches.push(String(input));
+        return makeByteResponse(payload);
+      },
+    });
+    enoentMock.mock.restore();
+
+    assert.deepEqual(vanishedFetches, ['https://mirror1.example/vanished.msi']);
+    assert.equal(vanishedResult.fromCache, false);
+    assert.deepEqual(readFileSync(vanishedDest), payload);
+    assert.equal(existsSync(vanishedPart), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
