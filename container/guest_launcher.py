@@ -3641,12 +3641,41 @@ class Handler(LiteHTTPRequestHandler):
 _LAUNCHER_SHUTDOWN_EVENT = threading.Event()
 
 
+def _signal_child_group(proc, sig: int) -> bool:
+    """Signal a child process group when isolated from the launcher, else the child.
+
+    Returns True if a signal was dispatched to a running process or process group,
+    or False if the process had already exited.
+    """
+    if proc.poll() is not None:
+        return False
+    pid = getattr(proc, "pid", None)
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+        try:
+            pgid = os.getpgid(pid)
+        except OSError:
+            pgid = None
+        if pgid is not None and pgid != os.getpgrp():
+            try:
+                os.killpg(pgid, sig)
+                return True
+            except PermissionError:
+                pass
+    if sig == signal.SIGKILL:
+        proc.kill()
+    else:
+        proc.terminate()
+    return True
+
+
 def shutdown_launcher_children(grace_sec: float = 0.25) -> int:
     """Stop background helper loops and terminate tracked child processes on exit.
 
     Prevents orphaned helper processes or background threads from continuing to write
     to workspace/host files after session termination.
     """
+    import subprocess
+
     _LAUNCHER_SHUTDOWN_EVENT.set()
     procs_to_stop: list = []
     with PROC_LOCK:
@@ -3658,22 +3687,20 @@ def shutdown_launcher_children(grace_sec: float = 0.25) -> int:
     terminated = 0
     for proc in procs_to_stop:
         with contextlib.suppress(OSError):
-            if proc.poll() is None:
-                proc.terminate()
+            if _signal_child_group(proc, signal.SIGTERM):
                 terminated += 1
 
     if terminated > 0 and grace_sec > 0:
         deadline = time.monotonic() + grace_sec
         for proc in procs_to_stop:
             remaining = max(0.0, deadline - time.monotonic())
-            with contextlib.suppress(OSError):
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
                 if proc.poll() is None:
                     proc.wait(timeout=remaining)
     for proc in procs_to_stop:
         with contextlib.suppress(OSError):
-            if proc.poll() is None:
-                proc.kill()
-                with contextlib.suppress(OSError):
+            if _signal_child_group(proc, signal.SIGKILL):
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
                     proc.wait(timeout=0.1)
     return terminated
 

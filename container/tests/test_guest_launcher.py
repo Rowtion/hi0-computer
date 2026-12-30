@@ -1,9 +1,12 @@
+import contextlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -7113,6 +7116,171 @@ class GuestLauncherAppIconTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+class GuestLauncherShutdownTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.patches: list[Any] = [
+            mock.patch.object(guest_launcher, "PROCESSES", {}),
+            mock.patch.object(guest_launcher, "RETIRED_PROCS", []),
+        ]
+        for p in self.patches:
+            p.start()
+        guest_launcher._LAUNCHER_SHUTDOWN_EVENT.clear()
+
+    def tearDown(self) -> None:
+        guest_launcher._LAUNCHER_SHUTDOWN_EVENT.clear()
+        for p in reversed(self.patches):
+            p.stop()
+        self.tmp.cleanup()
+
+    def test_shutdown_launcher_children_handles_wait_timeouts_and_escalates_to_sigkill(
+        self,
+    ) -> None:
+        calls: list[tuple[str, str]] = []
+
+        class _SlowProc:
+            def __init__(self, name: str, pid: int, timeout_on_kill_wait: bool) -> None:
+                self.name = name
+                self.pid = pid
+                self.timeout_on_kill_wait = timeout_on_kill_wait
+                self.killed = False
+                self.wait_calls = 0
+
+            def poll(self) -> int | None:
+                return None
+
+            def terminate(self) -> None:
+                calls.append((self.name, "terminate"))
+
+            def kill(self) -> None:
+                self.killed = True
+                calls.append((self.name, "kill"))
+
+            def wait(self, timeout: float | None = None) -> int:
+                self.wait_calls += 1
+                if not self.killed:
+                    calls.append((self.name, "wait-term-timeout"))
+                    raise subprocess.TimeoutExpired(self.name, timeout or 0.0)
+                if self.timeout_on_kill_wait:
+                    calls.append((self.name, "wait-kill-timeout"))
+                    raise subprocess.TimeoutExpired(self.name, timeout or 0.0)
+                calls.append((self.name, "wait-kill-ok"))
+                return -9
+
+        p1 = _SlowProc("app1", 40001, timeout_on_kill_wait=True)
+        p2 = _SlowProc("app2", 40002, timeout_on_kill_wait=False)
+        guest_launcher.PROCESSES["app1"] = p1
+        guest_launcher.RETIRED_PROCS.append(p2)
+
+        with mock.patch.object(os, "getpgid", return_value=os.getpgrp()):
+            terminated = guest_launcher.shutdown_launcher_children(grace_sec=0.05)
+
+        self.assertEqual(terminated, 2)
+        self.assertEqual(guest_launcher.PROCESSES, {})
+        self.assertEqual(guest_launcher.RETIRED_PROCS, [])
+        self.assertTrue(guest_launcher._LAUNCHER_SHUTDOWN_EVENT.is_set())
+        self.assertTrue(p1.killed)
+        self.assertTrue(p2.killed)
+        self.assertIn(("app1", "wait-term-timeout"), calls)
+        self.assertIn(("app1", "wait-kill-timeout"), calls)
+        self.assertIn(("app2", "kill"), calls)
+        self.assertIn(("app2", "wait-kill-ok"), calls)
+
+        # Repeated calls are idempotent and return 0 once tables are cleared
+        self.assertEqual(guest_launcher.shutdown_launcher_children(grace_sec=0.05), 0)
+
+    def test_shutdown_launcher_children_kills_isolated_process_group_descendants(
+        self,
+    ) -> None:
+        child_pid_file = os.path.join(self.tmp.name, "descendant.pid")
+        # Parent ignores SIGTERM, spawns a long-lived descendant in the same
+        # process group, writes descendant PID, then sleeps.
+        script = (
+            "import signal, subprocess, sys, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"with open({child_pid_file!r}, 'w', encoding='utf-8') as f:\n"
+            "    f.write(str(child.pid))\n"
+            "    f.flush()\n"
+            "time.sleep(60)\n"
+        )
+        parent = subprocess.Popen(
+            [sys.executable, "-c", script],
+            start_new_session=True,
+        )
+        descendant_pid: int | None = None
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if os.path.exists(child_pid_file):
+                    with open(child_pid_file, encoding="utf-8") as f:
+                        raw = f.read().strip()
+                    if raw.isdigit():
+                        descendant_pid = int(raw)
+                        break
+                time.sleep(0.02)
+            self.assertIsNotNone(descendant_pid, "descendant process did not start")
+            assert descendant_pid is not None
+
+            guest_launcher.PROCESSES["slow-tree"] = parent
+            terminated = guest_launcher.shutdown_launcher_children(grace_sec=0.05)
+            self.assertEqual(terminated, 1)
+            self.assertIsNotNone(parent.poll())
+
+            # Wait briefly for kernel teardown of the killed descendant
+            kill_deadline = time.monotonic() + 2.0
+            descendant_alive = True
+            while time.monotonic() < kill_deadline:
+                try:
+                    os.kill(descendant_pid, 0)
+                except ProcessLookupError:
+                    descendant_alive = False
+                    break
+                time.sleep(0.02)
+            self.assertFalse(
+                descendant_alive,
+                f"descendant pid {descendant_pid} survived process-group SIGKILL",
+            )
+        finally:
+            if parent.poll() is None:
+                with contextlib.suppress(OSError):
+                    os.killpg(os.getpgid(parent.pid), signal.SIGKILL)
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    parent.wait(timeout=1.0)
+            if descendant_pid is not None:
+                with contextlib.suppress(OSError):
+                    os.kill(descendant_pid, signal.SIGKILL)
+
+    def test_shutdown_launcher_children_same_pgrp_fallback_and_reaped_guard(
+        self,
+    ) -> None:
+        same_pgrp_proc = mock.MagicMock()
+        same_pgrp_proc.pid = os.getpid()
+        same_pgrp_proc.poll.side_effect = [None, 0, 0]
+
+        reaped_proc = mock.MagicMock()
+        reaped_proc.pid = 55555
+        reaped_proc.poll.return_value = 0
+
+        guest_launcher.PROCESSES["same-pgrp"] = same_pgrp_proc
+        guest_launcher.RETIRED_PROCS.append(reaped_proc)
+
+        with (
+            mock.patch.object(os, "getpgid", wraps=os.getpgid) as mock_getpgid,
+            mock.patch.object(os, "killpg") as mock_killpg,
+        ):
+            terminated = guest_launcher.shutdown_launcher_children(grace_sec=0.05)
+
+        self.assertEqual(terminated, 1)
+        mock_killpg.assert_not_called()
+        same_pgrp_proc.terminate.assert_called_once()
+        # Already-reaped PID must never be queried via os.getpgid
+        for call_args in mock_getpgid.call_args_list:
+            self.assertNotEqual(call_args.args[0], reaped_proc.pid)
+        reaped_proc.terminate.assert_not_called()
+        reaped_proc.kill.assert_not_called()
 
 
 if __name__ == "__main__":
