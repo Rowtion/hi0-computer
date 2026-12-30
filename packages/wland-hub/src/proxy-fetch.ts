@@ -5,6 +5,7 @@ import net from 'node:net';
 import { win32 } from 'node:path';
 import { Readable, type Duplex } from 'node:stream';
 import tls from 'node:tls';
+import { createAbortError } from '@hi0/managed-agent';
 import WebSocket, { type ClientOptions } from 'ws';
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
@@ -664,7 +665,7 @@ function incomingMessageToResponse(
       };
       const onStreamAbort = () => {
         detachAbort();
-        const err = createAbortError(signal);
+        const err = createAbortError(signal?.reason);
         res.destroy(err);
         onAbortCleanup?.(err);
       };
@@ -697,7 +698,7 @@ async function resolveBodyBuffer(
   signal?: AbortSignal | null,
 ): Promise<Buffer | null> {
   if (signal?.aborted) {
-    throw createAbortError(signal);
+    throw createAbortError(signal.reason);
   }
   const body = init?.body ?? (typeof Request !== 'undefined' && input instanceof Request ? input.body : null);
   if (body == null) return null;
@@ -713,7 +714,7 @@ async function resolveBodyBuffer(
     const chunks: Uint8Array[] = [];
     let abortReject: ((err: Error) => void) | null = null;
     const onAbort = () => {
-      const err = createAbortError(signal);
+      const err = createAbortError(signal?.reason);
       void reader.cancel(err).catch(() => undefined);
       abortReject?.(err);
     };
@@ -731,7 +732,7 @@ async function resolveBodyBuffer(
     try {
       while (true) {
         if (signal?.aborted) {
-          throw createAbortError(signal);
+          throw createAbortError(signal.reason);
         }
         const result = abortPromise
           ? await Promise.race([reader.read(), abortPromise])
@@ -765,7 +766,7 @@ async function resolveBodyBuffer(
   let onAbort: (() => void) | null = null;
   const abortPromise = new Promise<never>((_resolve, reject) => {
     onAbort = () => {
-      const err = createAbortError(signal);
+      const err = createAbortError(signal?.reason);
       void res.body?.cancel(err).catch(() => undefined);
       reject(err);
     };
@@ -786,15 +787,6 @@ async function resolveBodyBuffer(
   }
 }
 
-function createAbortError(signal?: AbortSignal | null): Error {
-  if (signal?.reason instanceof Error) return signal.reason;
-  const err = new Error(
-    typeof signal?.reason === 'string' && signal.reason ? signal.reason : 'The operation was aborted',
-  );
-  err.name = 'AbortError';
-  return err;
-}
-
 function stripHostBrackets(hostname: string): string {
   return hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
 }
@@ -812,7 +804,7 @@ async function openProxyConnectTunnel(params: {
     DEFAULT_PROXY_CONNECT_TIMEOUT_MS,
   );
   if (signal?.aborted) {
-    throw createAbortError(signal);
+    throw createAbortError(signal.reason);
   }
 
   const cleanProxyHost = stripHostBrackets(proxyUrl.hostname);
@@ -872,7 +864,7 @@ async function openProxyConnectTunnel(params: {
     const onAbort = () => {
       if (connectSettled) return;
       connectSettled = true;
-      const err = createAbortError(signal);
+      const err = createAbortError(signal?.reason);
       connectReq.socket?.destroy(err);
       connectReq.destroy(err);
       cleanup();
@@ -936,7 +928,7 @@ async function openProxyConnectTunnel(params: {
 
   if (signal?.aborted) {
     tunneledSocket.destroy();
-    throw createAbortError(signal);
+    throw createAbortError(signal?.reason);
   }
   if (tunnelState.error) {
     tunneledSocket.destroy();
@@ -1020,7 +1012,7 @@ function createProxyTunnelConnectionHandler(
   return (reqOpts, callback) => {
     const reqSignal = reqOpts?.[PROXY_REQUEST_SIGNAL];
     if (isDestroyed() || reqSignal?.aborted) {
-      callback?.(createAbortError(reqSignal), undefined);
+      callback?.(createAbortError(reqSignal?.reason), undefined);
       return undefined;
     }
 
@@ -1056,7 +1048,7 @@ function createProxyTunnelConnectionHandler(
         if (isDestroyed() || connectAbort.signal.aborted || reqSignal?.aborted) {
           tunneledSocket.on('error', () => {});
           tunneledSocket.destroy();
-          callback?.(createAbortError(reqSignal ?? connectAbort.signal), undefined);
+          callback?.(createAbortError((reqSignal ?? connectAbort.signal)?.reason), undefined);
           onSocketDone?.();
           return;
         }
@@ -1205,7 +1197,7 @@ function getOrCreatePooledProxyAgent(
     for (const entry of queued) {
       entry.detach();
       if (!entry.req.destroyed) {
-        entry.req.destroy(createAbortError(entry.reqSignal));
+        entry.req.destroy(createAbortError(entry.reqSignal?.reason));
       }
     }
     baseDestroy();
@@ -1214,7 +1206,7 @@ function getOrCreatePooledProxyAgent(
   customAgent.addRequest = (req, options) => {
     const reqSignal = options?.[PROXY_REQUEST_SIGNAL];
     if (destroyed || reqSignal?.aborted) {
-      req.destroy(createAbortError(reqSignal));
+      req.destroy(createAbortError(reqSignal?.reason));
       return;
     }
 
@@ -1235,7 +1227,7 @@ function getOrCreatePooledProxyAgent(
       const onReqAbort = () => {
         removeEntry();
         if (!req.destroyed) {
-          req.destroy(createAbortError(reqSignal));
+          req.destroy(createAbortError(reqSignal?.reason));
         }
       };
       entry.detach = () => {
@@ -1309,7 +1301,7 @@ async function sendSingleProxiedRequest(params: {
     DEFAULT_PROXY_HEADERS_TIMEOUT_MS,
   );
   if (signal?.aborted) {
-    throw createAbortError(signal);
+    throw createAbortError(signal.reason);
   }
 
   const cleanProxyHost = stripHostBrackets(proxyUrl.hostname);
@@ -1426,7 +1418,7 @@ async function sendSingleProxiedRequest(params: {
       const onAbort = () => {
         if (settled) return;
         settled = true;
-        const err = createAbortError(signal);
+        const err = createAbortError(signal?.reason);
         req.socket?.destroy(err);
         req.destroy(err);
         cleanup();
@@ -1543,7 +1535,7 @@ async function sendSingleProxiedRequest(params: {
       const onAbort = () => {
         if (settled) return;
         settled = true;
-        const err = createAbortError(signal);
+        const err = createAbortError(signal?.reason);
         requestAbort.abort(err);
         req.socket?.destroy(err);
         req.destroy(err);
@@ -1666,7 +1658,7 @@ async function sendSingleProxiedRequest(params: {
     const onAbort = () => {
       if (settled) return;
       settled = true;
-      const err = createAbortError(signal);
+      const err = createAbortError(signal?.reason);
       req.destroy(err);
       createdTlsSocket?.destroy(err);
       tunneledSocket.destroy(err);
@@ -1976,7 +1968,7 @@ export function createProxyWebSocketAgent(
 
   wsCustomAgent.addRequest = (req, opts) => {
     if (destroyed) {
-      req.destroy(createAbortError(null));
+      req.destroy(createAbortError());
       return;
     }
 

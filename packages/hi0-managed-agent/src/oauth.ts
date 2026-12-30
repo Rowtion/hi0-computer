@@ -19,6 +19,7 @@ import {
   type GrokSignIn,
 } from 'libfx/grok';
 import type { ManagedOAuthCredentials } from './types.js';
+import { createAbortError } from './runtime-utils.js';
 import { redactSecretText } from './secret-redaction.js';
 
 export type ManagedOAuthProviderId = 'codex' | 'grok';
@@ -27,12 +28,6 @@ type ManagedOAuthWriteSource = 'sign_in' | 'refresh';
 
 const DEFAULT_OAUTH_TIMEOUT_MS = 12_000;
 const DEFAULT_OAUTH_REFRESH_WINDOW_MS = 5 * 60_000;
-
-function createAbortError(message: string): Error {
-  const err = new Error(message);
-  err.name = 'AbortError';
-  return err;
-}
 
 function awaitWithCallerSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) {

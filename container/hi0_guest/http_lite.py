@@ -694,6 +694,70 @@ class LiteHTTPRequestHandler(socketserver.StreamRequestHandler):
             return False
         return True
 
+    def _handle_connect_tunnel(
+        self,
+        *,
+        is_allowed_port=None,
+        connect_loopback=None,
+        relay_sockets=None,
+    ) -> None:
+        """Loopback-only TCP tunnel (`CONNECT /dev/tunnel/<port>` or `CONNECT 127.0.0.1:<port>`)."""
+        if not self._authorize_request(is_connect=True):
+            return
+        raw_target = (self.path or "").strip()
+        port_num: int | None = None
+        if raw_target.startswith("/dev/tunnel/"):
+            raw_port = (
+                raw_target[len("/dev/tunnel/") :]
+                .split("/", 1)[0]
+                .split("?", 1)[0]
+                .strip()
+            )
+            if raw_port.isdigit():
+                port_num = int(raw_port)
+        elif ":" in raw_target:
+            host_part, _, port_part = raw_target.rpartition(":")
+            if host_part in ("127.0.0.1", "localhost", "[::1]") and port_part.isdigit():
+                port_num = int(port_part)
+
+        if port_num is not None and is_allowed_port is None:
+            from hi0_guest.dev_ports import _is_allowed_dev_port
+
+            is_allowed_port = _is_allowed_dev_port
+
+        if port_num is None or not is_allowed_port(port_num):
+            self.close_connection = True
+            self.send_error(403, "Forbidden tunnel target")
+            return
+
+        dial = connect_guest_loopback if connect_loopback is None else connect_loopback
+        upstream: socket.socket | None = None
+        try:
+            upstream = dial(port_num)
+        except OSError as err:
+            self.close_connection = True
+            self.send_error(502, f"Cannot reach guest port {port_num}: {err}")
+            return
+
+        client_sock = self.connection
+        try:
+            with contextlib.suppress(OSError):
+                client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            with contextlib.suppress(OSError):
+                upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            with contextlib.suppress(OSError):
+                client_sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                client_sock.settimeout(None)
+                if relay_sockets is None:
+                    from hi0_guest.dev_ports import _relay_bidirectional_sockets
+
+                    relay_sockets = _relay_bidirectional_sockets
+                relay_sockets(client_sock, upstream)
+        finally:
+            with contextlib.suppress(OSError):
+                upstream.close()
+            self.close_connection = True
+
 
 _DEFAULT_HTTP_MAX_WORKERS = 32
 

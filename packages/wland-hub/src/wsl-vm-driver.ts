@@ -13,14 +13,16 @@ import {
 } from 'node:fs';
 import { readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, win32 } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
+import { createAbortError, isAbortError } from '@hi0/managed-agent';
 import {
   decodeWslOutput,
   getDefaultGuestArch,
   killProcessTree,
   normalizeWindowsDrivePath,
+  resolveWindowsSystem32Path,
 } from './platform.js';
 import {
   defaultExecWsl,
@@ -31,7 +33,6 @@ import {
   type WslWorkspacePerformanceAdvisory,
 } from './wsl-runtime-probe.js';
 import {
-  createAbortError,
   createZstdDecompressorStream,
   detectArchiveCompression,
   streamCompressedArchiveToChildStdin,
@@ -114,27 +115,12 @@ export interface WslProjectMountSpec {
   readOnly: boolean;
 }
 
-function isAbortError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const e = err as { name?: unknown; code?: unknown };
-  return e.name === 'AbortError' || e.code === 'ABORT_ERR';
-}
-
 function isVhdxGzipArchivePath(filePath: string): boolean {
   return /\.vhdx\.(?:gz|zst)(?:\.part)?$/i.test(filePath);
 }
 
 function isVhdxRawArchivePath(filePath: string): boolean {
   return /\.vhdx(?:\.part)?$/i.test(filePath);
-}
-
-export function resolveWindowsSystem32Path(
-  subpaths: string | readonly string[],
-  env: NodeJS.ProcessEnv = process.env,
-): string {
-  const sysRoot = env.SystemRoot?.trim() || env.WINDIR?.trim() || 'C:\\Windows';
-  const parts = Array.isArray(subpaths) ? subpaths : [subpaths];
-  return win32.join(sysRoot, 'System32', ...parts);
 }
 
 export function buildWslElevationLauncherCommand(

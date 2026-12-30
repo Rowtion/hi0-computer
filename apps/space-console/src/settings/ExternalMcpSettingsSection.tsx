@@ -16,7 +16,7 @@ import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclo
 import { useI18n } from '../i18n';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
 import { formatUserError } from '../lib/error-format';
-import { hubFetch } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 import {
   BUILTIN_AGENT_META,
   isBuiltinClientConfigured,
@@ -138,28 +138,30 @@ export function ExternalMcpSettingsSection({
       setBusyId(client.id);
       setFeedback(null);
       try {
-        const res = shouldInstall
-          ? await hubFetch(`/api/mcp/clients/${encodeURIComponent(client.id)}/install`, {
-              method: 'POST',
-            })
-          : await hubFetch(`/api/mcp/clients/${encodeURIComponent(client.id)}`, {
-              method: 'DELETE',
-            });
-        const data = (await res.json().catch(() => ({ ok: false }))) as {
+        const fallback = shouldInstall
+          ? t('settings.mcp.connectError')
+          : t('settings.mcp.disconnectError');
+        const result = await hubMutate<{
           ok?: boolean;
           clients?: HostMcpClientStatus[];
           users?: McpOsUser[];
-          error?: string;
-        };
-        if (!res.ok || !data.ok) {
-          const fallback = shouldInstall
-            ? t('settings.mcp.connectError')
-            : t('settings.mcp.disconnectError');
-          const formatted = formatUserError(data.error, { fallbackMessage: fallback, locale });
+        }>(
+          shouldInstall
+            ? `/api/mcp/clients/${encodeURIComponent(client.id)}/install`
+            : `/api/mcp/clients/${encodeURIComponent(client.id)}`,
+          {
+            method: shouldInstall ? 'POST' : 'DELETE',
+            fallbackError: fallback,
+            validate: (d) => Boolean(d && typeof d === 'object' && (d as { ok?: unknown }).ok),
+          },
+        );
+        if (!result.ok) {
+          const formatted = formatUserError(result.error, { fallbackMessage: fallback, locale });
           setFeedback({ clientId: client.id, tone: 'error', text: formatted.summary });
           announce(formatted.summary, { politeness: 'assertive' });
           return;
         }
+        const data = result.data;
         if (Array.isArray(data.clients) || Array.isArray(data.users)) {
           applyMcpClientsPayload({
             ...(Array.isArray(data.clients) ? { clients: data.clients } : {}),
@@ -177,13 +179,6 @@ export function ExternalMcpSettingsSection({
           announce(nextStep, { politeness: 'polite' });
         }
         onChanged?.();
-      } catch (err) {
-        const fallback = shouldInstall
-          ? t('settings.mcp.connectError')
-          : t('settings.mcp.disconnectError');
-        const formatted = formatUserError(err, { fallbackMessage: fallback, locale });
-        setFeedback({ clientId: client.id, tone: 'error', text: formatted.summary });
-        announce(formatted.summary, { politeness: 'assertive' });
       } finally {
         setBusyId(null);
       }
@@ -197,37 +192,30 @@ export function ExternalMcpSettingsSection({
       setTestingId(client.id);
       setFeedback(null);
       try {
-        const res = await hubFetch(`/api/mcp/clients/${encodeURIComponent(client.id)}/test`, {
-          method: 'POST',
-        });
-        const data = (await res.json().catch(() => ({ ok: false }))) as {
+        const result = await hubMutate<{
           ok?: boolean;
           liveHandshake?: boolean;
           latencyMs?: number;
-          error?: string;
-        };
-        if (res.ok && data.ok) {
-          const ms = typeof data.latencyMs === 'number' ? data.latencyMs : 1;
-          const msg = data.liveHandshake
+        }>(`/api/mcp/clients/${encodeURIComponent(client.id)}/test`, {
+          method: 'POST',
+          fallbackError: t('settings.mcp.testFailed'),
+          validate: (d) => Boolean(d && typeof d === 'object' && (d as { ok?: unknown }).ok),
+        });
+        if (result.ok) {
+          const ms = typeof result.data.latencyMs === 'number' ? result.data.latencyMs : 1;
+          const msg = result.data.liveHandshake
             ? t('settings.mcp.testPassedHandshake', { ms })
             : t('settings.mcp.testPassed', { ms });
           setFeedback({ clientId: client.id, tone: 'ok', text: msg });
           announce(msg, { politeness: 'polite' });
         } else {
-          const formatted = formatUserError(data.error, {
+          const formatted = formatUserError(result.error, {
             fallbackMessage: t('settings.mcp.testFailed'),
             locale,
           });
           setFeedback({ clientId: client.id, tone: 'error', text: formatted.summary });
           announce(formatted.summary, { politeness: 'assertive' });
         }
-      } catch (err) {
-        const formatted = formatUserError(err, {
-          fallbackMessage: t('settings.mcp.testFailed'),
-          locale,
-        });
-        setFeedback({ clientId: client.id, tone: 'error', text: formatted.summary });
-        announce(formatted.summary, { politeness: 'assertive' });
       } finally {
         setTestingId(null);
       }
@@ -247,20 +235,20 @@ export function ExternalMcpSettingsSection({
       setCopyingId(client.id);
       setFeedback(null);
       try {
-        const res = await hubFetch(
-          `/api/mcp/clients/${encodeURIComponent(client.id)}/manual-config`,
-          { method: 'POST' },
-        );
-        const data = (await res.json().catch(() => null)) as {
+        const result = await hubMutate<{
           ok?: boolean;
           manualCommand?: string;
           clients?: HostMcpClientStatus[];
           users?: McpOsUser[];
           error?: string;
-        } | null;
-        if (!res.ok || !data?.ok) {
-          throw new Error(data?.error || `HTTP ${res.status}`);
+        }>(`/api/mcp/clients/${encodeURIComponent(client.id)}/manual-config`, {
+          method: 'POST',
+          validate: (d) => Boolean(d && typeof d === 'object' && (d as { ok?: unknown }).ok),
+        });
+        if (!result.ok) {
+          throw new Error(result.error);
         }
+        const data = result.data;
         if (Array.isArray(data.clients) || Array.isArray(data.users)) {
           applyMcpClientsPayload({
             ...(Array.isArray(data.clients) ? { clients: data.clients } : {}),
@@ -302,17 +290,15 @@ export function ExternalMcpSettingsSection({
       setOpeningId(clientId);
       setFeedback(null);
       try {
-        const res = await hubFetch(`/api/mcp/clients/${encodeURIComponent(clientId)}/open`, {
-          method: 'POST',
-        });
-        const data = (await res.json().catch(() => null)) as {
+        const result = await hubMutate<{
           ok?: boolean;
           opened?: string | null;
-          error?: string;
-          message?: string;
-        } | null;
-        if (!res.ok || !data?.ok) {
-          const formatted = formatUserError(data?.error || `HTTP ${res.status}`, {
+        }>(`/api/mcp/clients/${encodeURIComponent(clientId)}/open`, {
+          method: 'POST',
+          validate: (d) => Boolean(d && typeof d === 'object' && (d as { ok?: unknown }).ok),
+        });
+        if (!result.ok) {
+          const formatted = formatUserError(result.error, {
             fallbackMessage: t('settings.mcp.openClientError', { name: clientName }),
             locale,
             context: 'connection',
@@ -321,19 +307,11 @@ export function ExternalMcpSettingsSection({
           announce(formatted.summary, { politeness: 'assertive' });
           return;
         }
-        if (!data.opened) {
+        if (!result.data.opened) {
           const manualHint = t('settings.mcp.openClientManualHint', { name: clientName });
           setFeedback({ clientId, tone: 'ok', text: manualHint });
           announce(manualHint, { politeness: 'polite' });
         }
-      } catch (err) {
-        const formatted = formatUserError(err, {
-          fallbackMessage: t('settings.mcp.openClientError', { name: clientName }),
-          locale,
-          context: 'connection',
-        });
-        setFeedback({ clientId, tone: 'error', text: formatted.summary });
-        announce(formatted.summary, { politeness: 'assertive' });
       } finally {
         setOpeningId(null);
       }
@@ -347,16 +325,15 @@ export function ExternalMcpSettingsSection({
       setRemovingCustomId(user.id);
       setFeedback(null);
       try {
-        const res = await hubFetch(`/api/users/${encodeURIComponent(user.id)}`, {
-          method: 'DELETE',
-        });
-        const data = (await res.json().catch(() => ({ ok: false }))) as {
+        const result = await hubMutate<{
           ok?: boolean;
           users?: McpOsUser[];
-          error?: string;
-        };
-        if (!res.ok || data.ok === false) {
-          const formatted = formatUserError(data.error, {
+        }>(`/api/users/${encodeURIComponent(user.id)}`, {
+          method: 'DELETE',
+          fallbackError: t('settings.mcp.deleteUserError'),
+        });
+        if (!result.ok) {
+          const formatted = formatUserError(result.error, {
             fallbackMessage: t('settings.mcp.deleteUserError'),
             locale,
           });
@@ -364,18 +341,12 @@ export function ExternalMcpSettingsSection({
           return;
         }
         clearPendingCustomToken(user.id);
-        if (Array.isArray(data.users)) {
-          applyMcpClientsPayload({ users: data.users });
+        if (Array.isArray(result.data.users)) {
+          applyMcpClientsPayload({ users: result.data.users });
         } else {
           void refreshMcpClients();
         }
         onChanged?.();
-      } catch (err) {
-        const formatted = formatUserError(err, {
-          fallbackMessage: t('settings.mcp.deleteUserError'),
-          locale,
-        });
-        setFeedback({ clientId: user.id, tone: 'error', text: formatted.summary });
       } finally {
         setRemovingCustomId(null);
       }

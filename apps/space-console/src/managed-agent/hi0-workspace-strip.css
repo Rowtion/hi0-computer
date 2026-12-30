@@ -1126,6 +1126,10 @@
   color: var(--md-sys-color-on-surface-variant);
 }
 
+.hi0-mission-card__status[data-status='running'] {
+  color: var(--hi0-accent-text);
+}
+
 .hi0-mission-card__status[data-status='error'] {
   color: var(--md-sys-color-error);
 }

@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
-import { t, type LocaleId, type MessageKey } from './i18n';
-import { hubFetch } from './lib/hub-auth';
+import { t, type MessageKey } from './i18n';
+import { hubMutate } from './lib/hub-mutation';
 
 const PICSUM_ORIGIN = 'https://picsum.photos';
 const WALLPAPER_CACHE_NAME = 'hi0-wallpaper-v4';
@@ -15,7 +15,7 @@ const LEGACY_V2_KEY = 'hi0.wallpaper.v2';
 const HINT_KEY = 'hi0.wallpaper.hint.v2';
 const CACHE_PREFIX = '/__hi0/wallpaper/photo/';
 
-export type BuiltinWallpaperId = 'solid-light' | 'solid-dark';
+type BuiltinWallpaperId = 'solid-light' | 'solid-dark';
 
 export interface WallpaperPreset {
   id: BuiltinWallpaperId;
@@ -224,14 +224,6 @@ function isBuiltinPresetId(id: unknown): id is BuiltinWallpaperId {
 
 function findWallpaperPreset(id: string): WallpaperPreset {
   return WALLPAPER_PRESETS.find((p) => p.id === id) ?? WALLPAPER_PRESETS[0];
-}
-
-export function getLocalizedWallpaperName(
-  presetOrId: WallpaperPreset | BuiltinWallpaperId,
-  localeOverride?: LocaleId,
-): string {
-  const preset = typeof presetOrId === 'string' ? findWallpaperPreset(presetOrId) : presetOrId;
-  return t(preset.nameKey, undefined, localeOverride);
 }
 
 export function defaultOfflinePreset(theme: 'light' | 'dark'): WallpaperPreset {
@@ -633,12 +625,9 @@ function publishWallpaperStateToHub(
     fallbackPresetId,
   };
   lastSyncedRemoteFingerprint = wallpaperStateFingerprint(payload);
-  void hubFetch('/api/wallpaper/state', {
+  void hubMutate('/api/wallpaper/state', {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  }).catch(() => {
-    // Non-fatal in offline / test contexts
+    json: payload,
   });
 }
 

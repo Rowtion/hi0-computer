@@ -1,4 +1,4 @@
-import { hubFetch } from './hub-auth';
+import { hubMutate } from './hub-mutation';
 
 export interface SpaceUploadedFile {
   name: string;
@@ -48,75 +48,84 @@ export async function uploadSpaceFile(
   fetchImpl: typeof fetch = globalThis.fetch,
 ): Promise<{ ok: true; file: SpaceUploadedFile } | { ok: false; failure: SpaceUploadFailure }> {
   const filename = file.name?.trim() || 'upload';
-  try {
-    const res = await hubFetch(
-      `/api/space/upload?filename=${encodeURIComponent(filename)}`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'X-Hi0-Filename': encodeURIComponent(filename),
-        },
-        body: file,
-        timeoutMs: 60_000,
+  let errorRecord: Record<string, unknown> | null = null;
+  const result = await hubMutate<{
+    ok?: boolean;
+    name?: string;
+    relPath?: string;
+    path?: string;
+    size?: number;
+    byteLength?: number;
+  }>(`/api/space/upload?filename=${encodeURIComponent(filename)}`, {
+    method: 'POST',
+    init: {
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Hi0-Filename': encodeURIComponent(filename),
       },
-      fetchImpl,
-    );
+      body: file,
+      timeoutMs: 60_000,
+    },
+    fetchImpl,
+    fallbackError: (status) => (status === 0 ? 'Network error during upload.' : `Upload failed (HTTP ${status}).`),
+    validate: (d) =>
+      Boolean(
+        d &&
+          typeof d === 'object' &&
+          (d as { ok?: unknown }).ok &&
+          typeof (d as { path?: unknown }).path === 'string' &&
+          typeof (d as { name?: unknown }).name === 'string',
+      ),
+    onErrorPayload: (record) => {
+      errorRecord = record;
+    },
+  });
 
-    const data = (await res.json().catch(() => null)) as {
-      ok?: boolean;
-      name?: string;
-      relPath?: string;
-      path?: string;
-      size?: number;
-      byteLength?: number;
-      code?: string;
-      error?: string;
-      maxBytes?: number;
-    } | null;
-
-    if (res.ok && data?.ok && typeof data.path === 'string' && typeof data.name === 'string') {
-      return {
-        ok: true,
-        file: {
-          name: data.name,
-          relPath: typeof data.relPath === 'string' ? data.relPath : `input/${data.name}`,
-          path: data.path,
-          size: typeof data.size === 'number' ? data.size : (data.byteLength ?? file.size),
-        },
-      };
-    }
-
-    const maxBytes = typeof data?.maxBytes === 'number' ? data.maxBytes : undefined;
-    const fallbackError =
-      res.status === 413
-        ? maxBytes
-          ? `File exceeds the ${formatUploadLimit(maxBytes)} maximum upload size.`
-          : 'File exceeds the maximum allowed upload size.'
-        : res.status === 401 || res.status === 403
-          ? 'Upload permission denied.'
-          : `Upload failed (HTTP ${res.status}).`;
-
+  if (result.ok) {
+    const data = result.data;
     return {
-      ok: false,
-      failure: {
-        filename,
-        status: res.status,
-        code: typeof data?.code === 'string' ? data.code : undefined,
-        error: typeof data?.error === 'string' && data.error.trim() ? data.error : fallbackError,
-        maxBytes,
+      ok: true,
+      file: {
+        name: data.name!,
+        relPath: typeof data.relPath === 'string' ? data.relPath : `input/${data.name}`,
+        path: data.path!,
+        size: typeof data.size === 'number' ? data.size : (data.byteLength ?? file.size),
       },
     };
-  } catch (err) {
+  }
+
+  if (result.status === 0) {
     return {
       ok: false,
       failure: {
         filename,
         status: 0,
-        error: err instanceof Error && err.message ? err.message : 'Network error during upload.',
+        error: result.error,
       },
     };
   }
+
+  const errData = errorRecord as { maxBytes?: unknown; code?: unknown; error?: unknown } | null;
+  const maxBytes = typeof errData?.maxBytes === 'number' ? errData.maxBytes : undefined;
+  const fallbackError =
+    result.status === 413
+      ? maxBytes
+        ? `File exceeds the ${formatUploadLimit(maxBytes)} maximum upload size.`
+        : 'File exceeds the maximum allowed upload size.'
+      : result.status === 401 || result.status === 403
+        ? 'Upload permission denied.'
+        : `Upload failed (HTTP ${result.status}).`;
+
+  return {
+    ok: false,
+    failure: {
+      filename,
+      status: result.status,
+      code: typeof errData?.code === 'string' ? errData.code : undefined,
+      error: typeof errData?.error === 'string' && errData.error.trim() ? errData.error : fallbackError,
+      maxBytes,
+    },
+  };
 }
 
 export async function uploadSpaceFiles(

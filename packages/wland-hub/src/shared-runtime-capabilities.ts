@@ -5,10 +5,12 @@ import { existsSync, readFileSync } from 'node:fs';
 import * as fsPromises from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
+  buildBrowserActionParametersSchema,
+  buildDesktopInputParametersSchema,
   buildGroundedFallbackHi0UiDocument,
+  buildOpenUrlOrAppParametersSchema,
   buildSynthesizeIntelligentUiParametersSchema,
   createCoreSharedCapabilities,
-  extractInteractiveHtmlFromStream,
   extractRawHi0UiJsonFromStream,
   formatCurrentLocalTimeInfo,
   inferIntelligentUiSynthesisMode,
@@ -16,7 +18,6 @@ import {
   normalizeHi0UiDocument,
   parseTimerScheduleInput,
   resolveAuxiliaryGeminiModels,
-  sanitizeInteractiveHtmlApp,
   shouldAutoGroundDashboardGoal,
   StreamingHi0UiFenceExtractor,
   stripVoiceChatbotButtons,
@@ -40,6 +41,7 @@ import type {
   HostBrowserScriptOptions,
   HostBrowserScriptResult,
 } from './host-browser-manager.js';
+import { runHtmlUiSynthesisPipeline } from './live/html-ui-synthesis-pipeline.js';
 import type {
   LiveReflexActuators,
   LiveReflexHostBrowserLike,
@@ -1926,31 +1928,7 @@ export function createHubSharedCapabilities(
       writes: true,
       description:
         'Open 1–4 URLs or web search queries in visible browser tabs on the Hi0 desktop, or launch a desktop app, returning page titles and content summaries. ALWAYS prefer this whenever the user asks to check websites, news, trending discussions (e.g. Hacker News), articles, filings, or live research so real pages visibly appear on screen.',
-      parameters: {
-        type: 'object',
-        properties: {
-          url: { type: 'string', description: 'Website URL to open.' },
-          urls: {
-            type: 'array',
-            items: { type: 'string' },
-            description: '2–4 URLs to open in parallel tabs.',
-          },
-          query: { type: 'string', description: 'Web search query.' },
-          queries: {
-            type: 'array',
-            items: { type: 'string' },
-            description: '2–3 web search queries to run in parallel tabs.',
-          },
-          replaceActive: {
-            type: 'boolean',
-            description: 'Navigate the active tab in-place instead of opening a new tab.',
-          },
-          app: {
-            type: 'string',
-            description: 'Desktop app ID to launch (e.g. "terminal", "chromium", "files").',
-          },
-        },
-      },
+      parameters: buildOpenUrlOrAppParametersSchema(),
       execute: (rawArgs) =>
         reflex.openUrlOrApp(rawArgs as unknown as GeminiLiveOpenUrlOrAppInput),
     });
@@ -1962,35 +1940,7 @@ export function createHubSharedCapabilities(
       writes: true,
       description:
         'Read page state or visibly interact with / close the active browser tab (`read_page`, `scroll`, `click_text`, `back`, `forward`, `reload`, `close`). Emits a live Agent cursor over the page as it reads, scrolls, or clicks.',
-      parameters: {
-        type: 'object',
-        properties: {
-          action: {
-            type: 'string',
-            enum: ['read_page', 'scroll', 'click_text', 'back', 'forward', 'reload', 'close'],
-            description: 'Browser action.',
-          },
-          text: {
-            type: 'string',
-            description: 'Visible link or button text to click when action is "click_text".',
-          },
-          direction: {
-            type: 'string',
-            enum: ['down', 'up'],
-            description: 'Scroll direction when action is "scroll".',
-          },
-          amount: {
-            type: 'number',
-            description: 'Scroll distance in pixels (default 560).',
-          },
-          confirm: {
-            type: 'boolean',
-            description:
-              'Set true only after user explicitly confirms an irreversible delete, payment, or send action.',
-          },
-        },
-        required: ['action'],
-      },
+      parameters: buildBrowserActionParametersSchema(),
       execute: (rawArgs) =>
         reflex.browserAction(rawArgs as unknown as GeminiLiveBrowserActionInput),
     });
@@ -2002,42 +1952,7 @@ export function createHubSharedCapabilities(
       writes: true,
       description:
         'Send a keyboard key/sequence, pointer click, typed text, or stop an active repeating key loop on the active desktop window.',
-      parameters: {
-        type: 'object',
-        properties: {
-          action: {
-            type: 'string',
-            enum: ['key', 'click', 'type', 'stop'],
-            description: 'Desktop input action.',
-          },
-          key: {
-            type: 'string',
-            description: 'Key or shortcut chord (e.g. "ArrowDown", "Enter", "Ctrl+L").',
-          },
-          keys: {
-            type: 'array',
-            items: { type: 'string' },
-            description: 'Ordered sequence of keys to press in one call.',
-          },
-          intervalMs: {
-            type: 'number',
-            description: 'Milliseconds between sequential keys (15–800).',
-          },
-          repeat: {
-            type: 'number',
-            description: 'Optional loop count (1–40) to repeat keys in the background.',
-          },
-          x: { type: 'number', description: 'Desktop X coordinate.' },
-          y: { type: 'number', description: 'Desktop Y coordinate.' },
-          text: { type: 'string', description: 'Text to type.' },
-          confirm: {
-            type: 'boolean',
-            description:
-              'Set true only after user explicitly confirms an irreversible delete, payment, or send action.',
-          },
-        },
-        required: ['action'],
-      },
+      parameters: buildDesktopInputParametersSchema(),
       execute: (rawArgs) =>
         reflex.desktopInput(rawArgs as unknown as GeminiLiveDesktopInput),
     });
@@ -2413,150 +2328,89 @@ export function createHubSharedCapabilities(
           };
 
           if (synthMode === 'app') {
-            let safeHtml = '';
-            try {
-              const synthRes = await synthesize(ctx.sessionId, {
-                ...synthReq,
-                outputId,
-                signal: synthAbort.signal,
-                onProgress: (progress) => {
-                  if (synthAbort.signal.aborted) return;
+            const appResult = await runHtmlUiSynthesisPipeline({
+              sessionId: ctx.sessionId,
+              outputId,
+              ...(cleanTitle ? { cleanTitle } : {}),
+              request: synthReq,
+              signal: synthAbort.signal,
+              synthesize,
+              isAborted: () => synthAbort.signal.aborted,
+              hasActiveSynthesis: (id) => activeTextSyntheses.has(id),
+              saveGenerationByOutputId,
+              onStreamingProgress: (payload) => {
+                broadcast({ ...payload, source: 'text-agent' });
+              },
+              onSafeHtmlReady: (safeHtml) => {
+                canvasArtifacts.rememberArtifact({
+                  outputId,
+                  kind: 'html',
+                  title: displayLabel,
+                  content: safeHtml,
+                });
+              },
+              publishArtifact: deps.publishLiveHtmlArtifact,
+              publishTitle: displayLabel,
+              returnEarlyOnPublish: true,
+              onCompleted: ({ safeHtml }) => {
+                // Fallback when ArtifactService is unavailable in standalone unit tests
+                broadcast({
+                  sessionId: ctx.sessionId,
+                  outputId,
+                  kind: 'html',
+                  ...(cleanTitle ? { title: cleanTitle } : {}),
+                  status: 'completed',
+                  delta: '',
+                  text: '',
+                  html: safeHtml,
+                  final: true,
+                  timestamp: Date.now(),
+                  source: 'text-agent',
+                });
+              },
+              ...(saveToOutputs && deps.saveCanvasOutput
+                ? { saveOutput: deps.saveCanvasOutput }
+                : {}),
+              saveTitle: displayLabel,
+              filenameSource: displayLabel,
+              filenameOptions: { prefixOutputId: true, preserveCjk: true },
+              onSaveMetadataReady: ({ savedPath, previewUrl }) => {
+                if (savedPath || previewUrl) {
                   broadcast({
                     sessionId: ctx.sessionId,
                     outputId,
                     kind: 'html',
                     ...(cleanTitle ? { title: cleanTitle } : {}),
-                    status: 'streaming',
-                    phase: progress.phase,
-                    ...(progress.milestone ? { milestone: progress.milestone } : {}),
-                    ...(typeof progress.charsReceived === 'number'
-                      ? { charsReceived: progress.charsReceived }
-                      : {}),
-                    ...(typeof progress.attempt === 'number' ? { attempt: progress.attempt } : {}),
+                    status: 'completed',
                     delta: '',
-                    final: false,
+                    ...(previewUrl ? { previewUrl } : {}),
+                    ...(savedPath ? { savedOutputPath: savedPath } : {}),
+                    final: true,
                     timestamp: Date.now(),
                     source: 'text-agent',
                   });
-                },
-              });
-              if (synthAbort.signal.aborted) {
-                return { ok: false, aborted: true, outputId };
-              }
-              const preSanitized =
-                typeof synthRes.safeHtml === 'string' ? synthRes.safeHtml : undefined;
-              if (preSanitized !== undefined) {
-                if (/<(?:div|canvas|svg|main|section|body|script|table)\b/i.test(preSanitized)) {
-                  safeHtml = preSanitized;
                 }
-              } else {
-                const extractedHtml = extractInteractiveHtmlFromStream(synthRes.rawText).html;
-                if (extractedHtml) {
-                  const hardened = sanitizeInteractiveHtmlApp(extractedHtml, theme);
-                  if (/<(?:div|canvas|svg|main|section|body|script|table)\b/i.test(hardened)) {
-                    safeHtml = hardened;
-                  }
-                }
-              }
-            } catch {
-              safeHtml = '';
-            }
+              },
+            });
 
-            if (synthAbort.signal.aborted) {
+            if (appResult.status === 'aborted') {
               return { ok: false, aborted: true, outputId };
             }
-
-            if (safeHtml) {
-              canvasArtifacts.rememberArtifact({
-                outputId,
-                kind: 'html',
-                title: displayLabel,
-                content: safeHtml,
-              });
-              const publishedArt = deps.publishLiveHtmlArtifact
-                ? await deps
-                    .publishLiveHtmlArtifact({
-                      title: displayLabel,
-                      html: safeHtml,
-                      sessionId: ctx.sessionId,
-                    })
-                    .catch(() => null)
-                : null;
-              if (publishedArt) {
-                return {
-                  ok: true,
-                  ready: true,
-                  renderedOnCanvas: true,
-                  outputId: `art_${publishedArt.artifactId}`,
-                  artifactId: publishedArt.artifactId,
-                  version: publishedArt.version,
-                  mode: 'app',
-                  inPlaceUpdate: isInPlaceUpdate,
-                  title: publishedArt.title || displayLabel,
-                };
-              }
-              // Fallback when ArtifactService is unavailable in standalone unit tests
-              broadcast({
-                sessionId: ctx.sessionId,
-                outputId,
-                kind: 'html',
-                ...(cleanTitle ? { title: cleanTitle } : {}),
-                status: 'completed',
-                delta: '',
-                text: '',
-                html: safeHtml,
-                final: true,
-                timestamp: Date.now(),
-                source: 'text-agent',
-              });
-
-              if (saveToOutputs && deps.saveCanvasOutput) {
-                const saveGen = (saveGenerationByOutputId.get(outputId) ?? 0) + 1;
-                saveGenerationByOutputId.set(outputId, saveGen);
-                const safeSlug =
-                  displayLabel
-                    .toLowerCase()
-                    .replace(/[^a-z0-9\u4e00-\u9fff]+/g, '-')
-                    .replace(/^-+|-+$/g, '')
-                    .slice(0, 40) || outputId;
-                void deps
-                  .saveCanvasOutput({
-                    title: displayLabel,
-                    content: safeHtml,
-                    filename: `${outputId}_${safeSlug}.html`,
-                    sessionId: ctx.sessionId,
-                  })
-                  .then((saved) => {
-                    if (
-                      synthAbort.signal.aborted ||
-                      activeTextSyntheses.has(outputId) ||
-                      saveGenerationByOutputId.get(outputId) !== saveGen
-                    ) {
-                      return;
-                    }
-                    const savedPath = saved?.path || undefined;
-                    const previewUrl = saved?.previewUrl || undefined;
-                    if (savedPath || previewUrl) {
-                      broadcast({
-                        sessionId: ctx.sessionId,
-                        outputId,
-                        kind: 'html',
-                        ...(cleanTitle ? { title: cleanTitle } : {}),
-                        status: 'completed',
-                        delta: '',
-                        ...(previewUrl ? { previewUrl } : {}),
-                        ...(savedPath ? { savedOutputPath: savedPath } : {}),
-                        final: true,
-                        timestamp: Date.now(),
-                        source: 'text-agent',
-                      });
-                    }
-                  })
-                  .catch(() => {
-                    // Non-fatal persistence safeguard
-                  });
-              }
-
+            if (appResult.status === 'published_early') {
+              const publishedArt = appResult.published;
+              return {
+                ok: true,
+                ready: true,
+                renderedOnCanvas: true,
+                outputId: `art_${publishedArt.artifactId}`,
+                artifactId: publishedArt.artifactId,
+                version: publishedArt.version,
+                mode: 'app',
+                inPlaceUpdate: isInPlaceUpdate,
+                title: publishedArt.title || displayLabel,
+              };
+            }
+            if (appResult.status === 'completed') {
               return {
                 ok: true,
                 ready: true,

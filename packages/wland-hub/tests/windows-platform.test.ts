@@ -36,6 +36,7 @@ import {
   normalizeWindowsDrivePath,
   openExternalUrlOnHost,
   openPathInHostFileManager,
+  resolveWindowsSystem32Path,
 } from '../src/platform.js';
 import {
   compareRuntimeVersions,
@@ -66,7 +67,6 @@ import {
   evaluateWslInstallOutcome,
   evaluateWslWorkspacePerformanceAdvisory,
   parseWslInstallScriptResult,
-  resolveWindowsSystem32Path,
   toWslDistroName,
   WSL_ACTIVE_DISTRO_FILENAME,
   WSL_EXT4_CACHE_ENV,

@@ -1,8 +1,15 @@
 import {
+  buildBrowserActionParametersSchema,
+  buildCloseWindowParametersSchema,
+  buildDesktopInputParametersSchema,
+  buildDispatchOrSteerWorkerParametersSchema,
   buildHi0SystemSettingsParametersSchema,
+  buildOpenUrlOrAppParametersSchema,
   buildRecallHistoryParametersSchema,
   buildRememberPreferenceParametersSchema,
   buildSynthesizeIntelligentUiParametersSchema,
+  buildUiActParametersSchema,
+  buildUiPointerParametersSchema,
 } from '../tool-schemas.js';
 import {
   GEMINI_LIVE_DEFAULT_MODEL,
@@ -118,189 +125,37 @@ export const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
     name: 'ui_act',
     description:
       'PRIMARY full Computer Use actuator across BOTH browser webpages and Linux desktop apps (drives the real Agent Cursor smoothly to the target): click/dblclick/hover/fill/type/press/scroll any `@e` ref from `ui_observe`, semantic `query`, or exact `(x, y)` logical coordinate—including icon-only `×` close buttons, popups, inputs, menus, and native apps.',
-    parameters: {
-      type: 'object',
-      properties: {
-        action: {
-          type: 'string',
-          enum: ['click', 'dblclick', 'fill', 'type', 'press', 'hover', 'scroll'],
-          description: 'GUI action to execute.',
-        },
-        ref: {
-          type: 'string',
-          description: 'Element ref returned by `ui_observe` (e.g. "@e0:s1:n4"). Preferred whenever available.',
-        },
-        query: {
-          type: 'string',
-          description: 'Visible label or accessible name when ref is omitted.',
-        },
-        x: { type: 'number', description: 'Logical X coordinate (when clicking/hovering visually).' },
-        y: { type: 'number', description: 'Logical Y coordinate (when clicking/hovering visually).' },
-        text: { type: 'string', description: 'Text to fill or type.' },
-        key: { type: 'string', description: 'Key/shortcut for `press` (e.g. "Escape", "Enter", "ArrowLeft").' },
-        direction: { type: 'string', enum: ['up', 'down'], description: 'Scroll direction.' },
-        amount: { type: 'number', description: 'Scroll distance in pixels.' },
-        submit: { type: 'boolean', description: 'Press Enter after filling/typing.' },
-        app: { type: 'string', description: 'Optional target desktop app ID.' },
-        confirm: { type: 'boolean', description: 'True only after explicit user confirmation for irreversible actions.' },
-      },
-      required: ['action'],
-    },
+    parameters: buildUiActParametersSchema(),
   },
   {
     name: 'ui_pointer',
     description:
       'Direct Computer Use mouse pointer control (`click`, `dblclick`, `right_click`, `move`, `drag`, `wheel`) at exact logical `(x, y)` coordinates across webpages, canvases, and desktop windows with real Agent Cursor motion.',
-    parameters: {
-      type: 'object',
-      properties: {
-        action: {
-          type: 'string',
-          enum: ['click', 'dblclick', 'right_click', 'move', 'drag', 'wheel'],
-        },
-        x: { type: 'number', description: 'Logical X coordinate.' },
-        y: { type: 'number', description: 'Logical Y coordinate.' },
-        endX: { type: 'number', description: 'End X for drag.' },
-        endY: { type: 'number', description: 'End Y for drag.' },
-        deltaY: { type: 'number', description: 'Wheel delta Y (positive scrolls down).' },
-        app: { type: 'string', description: 'Optional target desktop app ID.' },
-        confirm: { type: 'boolean' },
-      },
-      required: ['action', 'x', 'y'],
-    },
+    parameters: buildUiPointerParametersSchema(),
   },
   {
     name: 'open_url_or_app',
     description:
       'Open 1–4 URLs or web search queries in visible browser tabs on the Hi0 desktop, or launch a desktop app, returning page titles and content summaries. Call immediately when asked to open, visit, launch, look up, or play a specific website, app, or game—including polite indirect requests ("can you play/open...?") when not yet open. Skip on bare greetings, general chat, or song/trivia questions.',
-    parameters: {
-      type: 'object',
-      properties: {
-        url: { type: 'string', description: 'Website URL to open.' },
-        urls: {
-          type: 'array',
-          items: { type: 'string' },
-          description: '2–4 URLs to open in parallel tabs.',
-        },
-        query: { type: 'string', description: 'Web search query.' },
-        queries: {
-          type: 'array',
-          items: { type: 'string' },
-          description: '2–3 web search queries to run in parallel tabs.',
-        },
-        replaceActive: {
-          type: 'boolean',
-          description: 'Navigate the active tab in-place instead of opening a new tab.',
-        },
-        app: {
-          type: 'string',
-          description: 'Desktop app ID to launch (e.g. "terminal", "chromium", "files").',
-        },
-      },
-    },
+    parameters: buildOpenUrlOrAppParametersSchema(),
   },
   {
     name: 'close_window',
     description:
       'Immediately close the active browser tab or desktop window (and stop any running key loop) whenever the user asks to close the window, tab, or app.',
-    parameters: {
-      type: 'object',
-      properties: {
-        scope: {
-          type: 'string',
-          enum: ['active', 'all'],
-          description: 'Which window or tab to close (default "active").',
-        },
-      },
-    },
+    parameters: buildCloseWindowParametersSchema(),
   },
   {
     name: 'browser_action',
     description:
       'Lightweight browser shortcut to navigate (`back`/`forward`/`reload`), read page state/buttons (`read_page`), scroll, close the active tab, or click an exact labeled webpage/dialog button (`action: "click_text"`, `text: "<exact visible label>"`). Prefer `ui_observe` + `ui_act` as the PRIMARY Computer Use tool for icon buttons, popups, inputs, and desktop apps; if `browser_action` returns `activeDialog`, immediately click its confirm button via `ui_act` or `browser_action` (`click_text`).',
-    parameters: {
-      type: 'object',
-      properties: {
-        action: {
-          type: 'string',
-          enum: ['read_page', 'scroll', 'click_text', 'back', 'forward', 'reload', 'close'],
-          description:
-            'Browser action (`click_text` for any labeled button/link/modal option; `read_page` to inspect visible buttons/dialogs).',
-        },
-        text: {
-          type: 'string',
-          description:
-            'Exact visible button, link, or dialog button label seen on screen or in `activeDialog.buttons` / `visibleButtons` (required when action is "click_text").',
-        },
-        direction: {
-          type: 'string',
-          enum: ['down', 'up'],
-          description: 'Scroll direction when action is "scroll".',
-        },
-        amount: {
-          type: 'number',
-          description: 'Scroll distance in pixels (default 560).',
-        },
-        confirm: {
-          type: 'boolean',
-          description:
-            'Set true only after user explicitly confirms an irreversible delete, payment, or send action.',
-        },
-      },
-      required: ['action'],
-    },
+    parameters: buildBrowserActionParametersSchema(),
   },
   {
     name: 'desktop_input',
     description:
       'Send keyboard keys/sequences, play a few moves (pass 4–8 vision-guided `keys` + `repeat: 1–2`, `intervalMs: 170`) or start/speed up a continuous casual autonomous key loop (`keys` + `repeat: 20–80` + `intervalMs: 180` calm / `60` fast / `15` max) immediately whenever asked to play on screen, type text, stop an active burst, or click unlabeled canvas/desktop coordinates. For ANY UI button, icon, popup, or dialog option, ALWAYS use `ui_act` (or `browser_action` `click_text`) instead of raw `desktop_input` (`click`). Stay silent on rapid key/speed/stop calls.',
-    parameters: {
-      type: 'object',
-      properties: {
-        action: {
-          type: 'string',
-          enum: ['key', 'click', 'type', 'stop'],
-          description: 'Desktop input action (`stop` halts any active repeating key burst).',
-        },
-        key: {
-          type: 'string',
-          description: 'Single key or shortcut chord (e.g. "ArrowDown", "Enter", "Ctrl+L").',
-        },
-        keys: {
-          type: 'array',
-          items: { type: 'string' },
-          description:
-            'Ordered sequence of keys to press in one fast call (e.g. ["ArrowLeft", "ArrowDown"]).',
-        },
-        intervalMs: {
-          type: 'number',
-          description:
-            'Milliseconds between sequential keys (15–800; default 50; lower values run faster, e.g. 240 calm -> 90 fast -> 20 max speed).',
-        },
-        repeat: {
-          type: 'number',
-          description:
-            'Optional loop count (1–80) to repeat `keys` autonomously in the background; any newer `desktop_input` or `action: "stop"` immediately replaces/halts it.',
-        },
-        x: {
-          type: 'number',
-          description:
-            'Desktop X coordinate (only for unlabeled canvas/desktop clicks; use `ui_act` or `browser_action` `click_text` for UI buttons).',
-        },
-        y: {
-          type: 'number',
-          description:
-            'Desktop Y coordinate (only for unlabeled canvas/desktop clicks; use `ui_act` or `browser_action` `click_text` for UI buttons).',
-        },
-        text: { type: 'string', description: 'Text to type.' },
-        confirm: {
-          type: 'boolean',
-          description:
-            'Set true only after user explicitly confirms an irreversible delete, payment, or send action.',
-        },
-      },
-      required: ['action'],
-    },
+    parameters: buildDesktopInputParametersSchema(),
   },
   {
     name: 'configure_system',
@@ -334,22 +189,7 @@ export const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
     name: 'dispatch_or_steer_worker',
     description:
       'Spawn a dedicated Task Desktop (or steer an active one) for multi-step coding, scripting, writing/running a solver or automation script against the live browser, file, or deep web tasks. Always use this (not desktop_input) when asked to write a script or go all-out maximizing/automating an open page.',
-    parameters: {
-      type: 'object',
-      properties: {
-        instruction: {
-          type: 'string',
-          description: 'Task instruction written VERBATIM in the user’s exact spoken language.',
-        },
-        mode: {
-          type: 'string',
-          enum: ['auto', 'prompt', 'steer'],
-          description:
-            'Use "prompt" to spawn a new parallel Task Desktop, "steer" to redirect the active worker, or "auto" (default).',
-        },
-      },
-      required: ['instruction'],
-    },
+    parameters: buildDispatchOrSteerWorkerParametersSchema(),
   },
   {
     name: 'stop_active_worker',

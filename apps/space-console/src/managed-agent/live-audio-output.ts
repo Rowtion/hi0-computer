@@ -30,9 +30,6 @@ export type LiveAudioOutputRoute =
 const LIVE_PCM_PLAYER_WORKLET_URL = '/worklets/live-pcm-player.js';
 /** Grace window for transient loopback ICE `disconnected` before falling back to `direct_destination`. */
 const LOOPBACK_ICE_DISCONNECTED_GRACE_MS = 2_500;
-export const PCM_PREBUFFER_TARGET_MS = 140;
-export const PCM_PREBUFFER_SAMPLES_24K = 3_360;
-export const PCM_PREBUFFER_TIMEOUT_MS = 180;
 
 /**
  * Returns `true` for Gemini Live's leading `<= 4`-byte (<= 2-sample) all-zero 24 kHz PCM chunks
@@ -70,86 +67,6 @@ export function isLeadingZeroPcmChunk(
   return true;
 }
 
-/**
- * Deterministic sample-count (`120ms` = 2,880 samples @ 24 kHz) + `180ms` timeout dual-threshold
- * `Prebuffer` state machine (mirroring `live-pcm-player.js` AudioWorkletProcessor) with automatic
- * re-prebuffering on hardware underrun.
- */
-export class PcmPrebufferGate {
-  readonly sampleRateHz: number;
-  readonly targetSamples: number;
-  readonly timeoutMs: number;
-
-  private bufferedSamples = 0;
-  private firstChunkAtMs: number | null = null;
-  private playing = false;
-  private underrunCount = 0;
-
-  constructor(options?: { sampleRateHz?: number; targetMs?: number; timeoutMs?: number }) {
-    this.sampleRateHz = options?.sampleRateHz ?? 24_000;
-    const targetMs = options?.targetMs ?? PCM_PREBUFFER_TARGET_MS;
-    this.targetSamples = Math.max(1, Math.round((this.sampleRateHz * targetMs) / 1000));
-    this.timeoutMs = options?.timeoutMs ?? PCM_PREBUFFER_TIMEOUT_MS;
-  }
-
-  get isPlaying(): boolean {
-    return this.playing;
-  }
-
-  get bufferedSampleCount(): number {
-    return this.bufferedSamples;
-  }
-
-  get underruns(): number {
-    return this.underrunCount;
-  }
-
-  pushSamples(count: number, nowMs: number): boolean {
-    if (count <= 0) return this.playing;
-    if (this.firstChunkAtMs === null) {
-      this.firstChunkAtMs = nowMs;
-    }
-    this.bufferedSamples += count;
-    if (!this.playing && this.bufferedSamples >= this.targetSamples) {
-      this.playing = true;
-    }
-    return this.playing;
-  }
-
-  pollTimeout(nowMs: number): boolean {
-    if (
-      !this.playing &&
-      this.bufferedSamples > 0 &&
-      this.firstChunkAtMs !== null &&
-      nowMs - this.firstChunkAtMs >= this.timeoutMs
-    ) {
-      this.playing = true;
-    }
-    return this.playing;
-  }
-
-  consumeSamples(count: number): { played: number; underrun: boolean } {
-    if (!this.playing || count <= 0) {
-      return { played: 0, underrun: false };
-    }
-    if (this.bufferedSamples >= count) {
-      this.bufferedSamples -= count;
-      return { played: count, underrun: false };
-    }
-    const played = this.bufferedSamples;
-    this.bufferedSamples = 0;
-    this.playing = false;
-    this.firstChunkAtMs = null;
-    this.underrunCount += 1;
-    return { played, underrun: true };
-  }
-
-  flush(): void {
-    this.bufferedSamples = 0;
-    this.firstChunkAtMs = null;
-    this.playing = false;
-  }
-}
 const PRE_ROLL_TARGET_RATE_HZ = 16_000;
 const PRE_ROLL_MAX_FRAMES = 500; // 10s @ 20ms (16kHz mono Int16LE = 320 KB cap)
 const PRE_ROLL_SPEECH_RMS_THRESHOLD = 0.012;

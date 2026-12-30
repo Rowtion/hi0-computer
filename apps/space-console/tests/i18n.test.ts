@@ -12,10 +12,8 @@ import {
   formatDuration,
   formatNumber,
   getLocale,
-  isI18nNamespaceLoaded,
   loadI18nNamespace,
   normalizeLocale,
-  preloadLocale,
   setLocale,
   shouldApplyHostSuggestedLocale,
   t,
@@ -189,7 +187,6 @@ test('runtime setLocale switches between zh-Hans and en cleanly', async () => {
   const original = getLocale();
   try {
     for (const { id } of SUPPORTED_LOCALES) {
-      await preloadLocale(id);
       const active = await setLocale(id, { persist: false });
       assert.equal(active, id);
       assert.equal(getLocale(), id);
@@ -563,14 +560,41 @@ test('voice error codes, deliverable fallback titles, onboarding/picker/orb labe
   const originalLocale = getLocale();
   try {
     const { resolveLiveVoiceErrorMessage } = await import('../src/managed-agent/live-voice-helpers');
-    for (const code of ['mic_unavailable', 'mic_permission_denied', 'audiocontext_failed']) {
-      const zhMsg = resolveLiveVoiceErrorMessage(code, undefined, 'zh-Hans');
-      const enMsg = resolveLiveVoiceErrorMessage(code, undefined, 'en');
+    for (const code of [
+      'mic_unavailable',
+      'mic_permission_denied',
+      'audiocontext_failed',
+      'webrtc_disconnected',
+      'mic_disconnected',
+      'webaudio_unavailable',
+      'gemini_api_key_required',
+      'live_error',
+    ]) {
+      const zhMsg = resolveLiveVoiceErrorMessage(code, 'Raw technical fallback', 'zh-Hans');
+      const enMsg = resolveLiveVoiceErrorMessage(code, 'Raw technical fallback', 'en');
       assert.ok(HAN_CHAR_RE.test(zhMsg), `expected Chinese voice error for ${code}, got: ${zhMsg}`);
       assert.ok(!HAN_CHAR_RE.test(enMsg), `expected English voice error for ${code}, got: ${enMsg}`);
       assert.notEqual(zhMsg, code);
       assert.notEqual(enMsg, code);
+      assert.notEqual(zhMsg, 'Raw technical fallback');
+      assert.notEqual(enMsg, 'Raw technical fallback');
     }
+
+    // Unknown error codes must fall back to localized generic copy instead of raw technical text
+    const unknownZh = resolveLiveVoiceErrorMessage(
+      'unknown_transport_fault',
+      'Live WebRTC connection lost (ice_failed).',
+      'zh-Hans',
+    );
+    const unknownEn = resolveLiveVoiceErrorMessage(
+      'unknown_transport_fault',
+      'Live WebRTC connection lost (ice_failed).',
+      'en',
+    );
+    assert.ok(HAN_CHAR_RE.test(unknownZh), `expected Chinese generic fallback, got: ${unknownZh}`);
+    assert.ok(!HAN_CHAR_RE.test(unknownEn), `expected English generic fallback, got: ${unknownEn}`);
+    assert.ok(!unknownZh.includes('ice_failed'));
+    assert.ok(!unknownEn.includes('ice_failed'));
 
     // Deliverable fallback titles localize on publishSpatialAppEvent
     const { publishSpatialAppEvent, subscribeSpatialAppEvents } = await import(
@@ -599,8 +623,6 @@ test('voice error codes, deliverable fallback titles, onboarding/picker/orb labe
       loadI18nNamespace('settings', 'en'),
       loadI18nNamespace('settings', 'zh-Hans'),
     ]);
-    assert.equal(isI18nNamespaceLoaded('settings', 'en'), true);
-    assert.equal(isI18nNamespaceLoaded('settings', 'zh-Hans'), true);
     assert.ok(HAN_CHAR_RE.test(t('settings.connectors.slack.xappLabel', undefined, 'zh-Hans')));
     assert.ok(HAN_CHAR_RE.test(t('settings.connectors.slack.xoxbLabel', undefined, 'zh-Hans')));
     assert.ok(HAN_CHAR_RE.test(t('settings.agent.modelSourceLive', undefined, 'zh-Hans')));
@@ -614,7 +636,7 @@ test('voice error codes, deliverable fallback titles, onboarding/picker/orb labe
   }
 });
 
-test('formatDuration, custom-agent-prompt, AppErrorBoundaryFallback, and catalog/wallpaper labels localize cleanly across en and zh-Hans', async () => {
+test('formatDuration, AppErrorBoundaryFallback, and catalog/wallpaper labels localize cleanly across en and zh-Hans', async () => {
   const originalLocale = getLocale();
   try {
     // 1. formatDuration uses Intl unit formatting in both locales
@@ -628,29 +650,7 @@ test('formatDuration, custom-agent-prompt, AppErrorBoundaryFallback, and catalog
     assert.equal(formatDuration(12_300, { running: false }, 'zh-Hans'), '12.3秒');
     assert.equal(formatDuration(125_000, { running: false }, 'zh-Hans'), '2分钟 5秒');
 
-    // 2. buildCustomAgentConnectPrompt loads from locale JSON and interpolates variables
-    const { buildCustomAgentConnectPrompt } = await import('../src/onboarding/custom-agent-prompt');
-    const enPrompt = buildCustomAgentConnectPrompt({
-      origin: 'http://127.0.0.1:1108',
-      token: 'tok_123',
-      includeToken: true,
-      locale: 'en',
-    });
-    assert.ok(enPrompt.includes('Connect to my local Hi0 Computer'));
-    assert.ok(enPrompt.includes('http://127.0.0.1:1108/mcp'));
-    assert.ok(enPrompt.includes('Bearer tok_123'));
-
-    const zhPrompt = buildCustomAgentConnectPrompt({
-      origin: 'http://127.0.0.1:1108',
-      token: 'tok_123',
-      includeToken: true,
-      locale: 'zh-Hans',
-    });
-    assert.ok(zhPrompt.includes('请接入我本地运行的 Hi0 Computer'));
-    assert.ok(zhPrompt.includes('http://127.0.0.1:1108/mcp'));
-    assert.ok(zhPrompt.includes('Bearer tok_123'));
-
-    // 3. AppErrorBoundaryFallback subscribes to useI18n and updates when locale switches
+    // 2. AppErrorBoundaryFallback subscribes to useI18n and updates when locale switches
     const { AppErrorBoundaryFallback } = await import('../src/components/AppErrorBoundary');
     await setLocale('en', { persist: false });
     const enCrashHtml = renderToStaticMarkup(
@@ -671,11 +671,11 @@ test('formatDuration, custom-agent-prompt, AppErrorBoundaryFallback, and catalog
     );
     assert.ok(zhRefreshingHtml.includes('正在更新界面…'));
 
-    // 4. Typed wallpaper MessageKey helpers have zero Han leakage in English
-    const { WALLPAPER_PRESETS, getLocalizedWallpaperName } = await import('../src/wallpapers');
+    // 3. Typed wallpaper MessageKey helpers have zero Han leakage in English
+    const { WALLPAPER_PRESETS } = await import('../src/wallpapers');
     for (const preset of WALLPAPER_PRESETS) {
-      assert.ok(!HAN_CHAR_RE.test(getLocalizedWallpaperName(preset, 'en')));
-      assert.ok(HAN_CHAR_RE.test(getLocalizedWallpaperName(preset, 'zh-Hans')));
+      assert.ok(!HAN_CHAR_RE.test(t(preset.nameKey, undefined, 'en')));
+      assert.ok(HAN_CHAR_RE.test(t(preset.nameKey, undefined, 'zh-Hans')));
     }
   } finally {
     await setLocale(originalLocale || DEFAULT_LOCALE, { persist: false });

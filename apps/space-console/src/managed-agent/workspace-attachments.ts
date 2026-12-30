@@ -1,7 +1,7 @@
 import { useCallback, useRef, useState } from 'react';
 import { useI18n, type MessageKey, type MessageVars } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
-import { hubFetch } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 import { formatUploadLimit } from '../lib/space-upload';
 import type { ManagedPromptImageAttachment } from './useManagedAgent';
 
@@ -165,65 +165,74 @@ export async function uploadSingleWorkspaceInputFile(
     };
   }
 
-  try {
-    const res = await hubFetch(
-      `/api/workspace/input?name=${encodeURIComponent(file.name || 'file')}`,
-      {
-        method: 'POST',
+  let maxBytes: number | undefined;
+  const result = await hubMutate<{ ok?: boolean; file?: { path?: string } }>(
+    `/api/workspace/input?name=${encodeURIComponent(file.name || 'file')}`,
+    {
+      method: 'POST',
+      init: {
         headers: { 'Content-Type': 'application/octet-stream' },
         body: buf,
       },
-      options?.fetchImpl,
-    );
-    const data = (await res.json().catch(() => null)) as {
-      ok?: boolean;
-      file?: { path?: string };
-      maxBytes?: number;
-    } | null;
+      fetchImpl: options?.fetchImpl,
+      validate: (d) =>
+        Boolean(
+          d &&
+            typeof d === 'object' &&
+            (d as { ok?: unknown }).ok &&
+            typeof (d as { file?: { path?: unknown } }).file?.path === 'string',
+        ),
+      onErrorPayload: (record) => {
+        if (typeof record?.maxBytes === 'number') {
+          maxBytes = record.maxBytes;
+        }
+      },
+    },
+  );
 
-    if (res.ok && data?.ok && typeof data.file?.path === 'string') {
-      return { ok: true, path: data.file.path };
-    }
+  if (result.ok) {
+    return { ok: true, path: result.data.file!.path! };
+  }
 
-    const maxBytes = typeof data?.maxBytes === 'number' ? data.maxBytes : undefined;
-    if (res.status === 413) {
-      return {
-        ok: false,
-        code: 'file_too_large',
-        status: res.status,
-        maxBytes: maxBytes ?? limitBytes,
-        message: `Exceeds the ${formatUploadLimit(maxBytes ?? limitBytes)} upload limit.`,
-      };
-    }
-    if (res.status === 401 || res.status === 403) {
-      return {
-        ok: false,
-        code: 'permission_denied',
-        status: res.status,
-        message: 'Upload permission denied.',
-      };
-    }
-    if (!res.ok) {
-      return {
-        ok: false,
-        code: 'http_error',
-        status: res.status,
-        message: `Upload failed (HTTP ${res.status}).`,
-      };
-    }
-    return {
-      ok: false,
-      code: 'invalid_response',
-      status: res.status,
-      message: 'Upload failed. Please retry.',
-    };
-  } catch {
+  if (result.status === 0) {
     return {
       ok: false,
       code: 'network_error',
       message: 'Network error during upload.',
     };
   }
+
+  if (result.status === 413) {
+    return {
+      ok: false,
+      code: 'file_too_large',
+      status: result.status,
+      maxBytes: maxBytes ?? limitBytes,
+      message: `Exceeds the ${formatUploadLimit(maxBytes ?? limitBytes)} upload limit.`,
+    };
+  }
+  if (result.status === 401 || result.status === 403) {
+    return {
+      ok: false,
+      code: 'permission_denied',
+      status: result.status,
+      message: 'Upload permission denied.',
+    };
+  }
+  if (result.status < 200 || result.status >= 300) {
+    return {
+      ok: false,
+      code: 'http_error',
+      status: result.status,
+      message: `Upload failed (HTTP ${result.status}).`,
+    };
+  }
+  return {
+    ok: false,
+    code: 'invalid_response',
+    status: result.status,
+    message: 'Upload failed. Please retry.',
+  };
 }
 
 export function buildPromptPayloadWithAttachments(input: {

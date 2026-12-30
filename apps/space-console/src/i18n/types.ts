@@ -46,4 +46,3 @@ export function detectBrowserLocale(): LocaleId {
 }
 
 export type MessageVars = Record<string, string | number | boolean | null | undefined>;
-export type MessageDict = Record<string, string>;

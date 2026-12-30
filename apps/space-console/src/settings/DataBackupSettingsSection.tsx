@@ -7,10 +7,57 @@ import {
   Loader2,
   Shield,
 } from 'lucide-react';
+import { m, useReducedMotion } from 'motion/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useI18n } from '../i18n';
+import { useI18n, type MessageKey } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
-import { Button, useLiveAnnouncer } from '../ui';
+import { hubMutate } from '../lib/hub-mutation';
+import { Button, motionTokens, OverlayDialog, useLiveAnnouncer } from '../ui';
+
+export const BACKUP_ERROR_CODE_KEYS: Readonly<Record<string, MessageKey>> = {
+  ACTIVE_AGENT_RUN: 'settings.backup.error.activeAgentRun',
+  ARCHIVE_TOO_LARGE: 'settings.backup.error.archiveTooLarge',
+  ARCHIVE_TOO_MANY_ENTRIES: 'settings.backup.error.archiveTooManyEntries',
+  CHECKSUM_MISMATCH: 'settings.backup.error.checksumMismatch',
+  CORRUPTED_ARCHIVE: 'settings.backup.error.corruptedArchive',
+  CORRUPTED_DATABASE: 'settings.backup.error.corruptedDatabase',
+  DUPLICATE_ENTRY: 'settings.backup.error.duplicateEntry',
+  EMPTY_ARCHIVE: 'settings.backup.error.emptyArchive',
+  FORBIDDEN_SECRET_FILE: 'settings.backup.error.forbiddenSecretFile',
+  FORBIDDEN_SYMLINK: 'settings.backup.error.forbiddenSymlink',
+  INVALID_ARCHIVE: 'settings.backup.error.invalidArchive',
+  INVALID_ARTIFACT_PATH: 'settings.backup.error.invalidArtifactPath',
+  INVALID_CONNECTORS: 'settings.backup.error.invalidConnectors',
+  INVALID_DATABASE_SCHEMA: 'settings.backup.error.invalidDatabaseSchema',
+  INVALID_ENTRY_PATH: 'settings.backup.error.invalidEntryPath',
+  INVALID_MANIFEST: 'settings.backup.error.invalidManifest',
+  INVALID_PREFERENCES: 'settings.backup.error.invalidPreferences',
+  MISSING_MANIFEST: 'settings.backup.error.missingManifest',
+  MISSING_PAYLOAD_FILE: 'settings.backup.error.missingPayloadFile',
+  RESTORE_FAILED: 'settings.backup.error.restoreFailed',
+  RESTORE_IN_PROGRESS: 'settings.backup.error.restoreInProgress',
+  RESTORE_ROLLBACK_PARTIAL: 'settings.backup.error.restoreRollbackPartial',
+  SUPPORT_BUNDLE_NOT_BACKUP: 'settings.backup.error.supportBundleNotBackup',
+  UNSUPPORTED_COMPRESSION: 'settings.backup.error.unsupportedCompression',
+  UNSUPPORTED_FORMAT: 'settings.backup.error.unsupportedFormat',
+  UNSUPPORTED_SCHEMA_VERSION: 'settings.backup.error.unsupportedSchemaVersion',
+  UNVERIFIED_FILE: 'settings.backup.error.unverifiedFile',
+  UPLOAD_TIMEOUT: 'settings.backup.error.uploadTimeout',
+  BACKUP_EXPORT_FAILED: 'settings.backup.exportError',
+  BACKUP_INSPECT_FAILED: 'settings.backup.invalidFallback',
+  BACKUP_RESTORE_FAILED: 'settings.backup.restoreError',
+  BACKUP_UPLOAD_FAILED: 'settings.backup.error.uploadFailed',
+};
+
+export function resolveBackupErrorMessage(
+  errorCode: string | undefined,
+  fallbackKey: MessageKey,
+  translate: (key: MessageKey) => string,
+): string {
+  const normalized = typeof errorCode === 'string' ? errorCode.trim() : '';
+  const mappedKey = normalized ? BACKUP_ERROR_CODE_KEYS[normalized] : undefined;
+  return translate(mappedKey ?? fallbackKey);
+}
 
 interface BackupCounts {
   preferences: number;
@@ -108,6 +155,8 @@ export function DataBackupSettingsSection({
 }: DataBackupSettingsSectionProps) {
   const { t, locale } = useI18n();
   const { announce } = useLiveAnnouncer();
+  const reducedMotion = useReducedMotion() ?? false;
+  const restoreTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   const [summary, setSummary] = useState<BackupCounts | null>(null);
   const [exportStatus, setExportStatus] = useState<'idle' | 'exporting' | 'exported'>('idle');
@@ -118,6 +167,7 @@ export function DataBackupSettingsSection({
   const [inspection, setInspection] = useState<BackupInspectResponse | null>(null);
   const [inspectError, setInspectError] = useState<string | null>(null);
 
+  const [restoreConfirmOpen, setRestoreConfirmOpen] = useState(false);
   const [restoring, setRestoring] = useState(false);
   const [restoreError, setRestoreError] = useState<string | null>(null);
   const [restoreResult, setRestoreResult] = useState<BackupRestoreResponse | null>(null);
@@ -150,13 +200,14 @@ export function DataBackupSettingsSection({
     try {
       const res = await hubFetch('/api/system/backup/export', { method: 'POST' });
       if (!res.ok) {
-        let message = t('settings.backup.exportError');
+        let errorCode: string | undefined;
         try {
-          const payload = (await res.json()) as { error?: string };
-          if (payload.error) message = payload.error;
+          const payload = (await res.json()) as { errorCode?: string };
+          errorCode = payload.errorCode;
         } catch {
           // Keep fallback message
         }
+        const message = resolveBackupErrorMessage(errorCode, 'settings.backup.exportError', t);
         setExportError(message);
         setExportStatus('idle');
         announce(message, { politeness: 'assertive' });
@@ -202,6 +253,7 @@ export function DataBackupSettingsSection({
       setSelectedFile(file);
       setInspection(null);
       setInspectError(null);
+      setRestoreConfirmOpen(false);
       setRestoreError(null);
       setRestoreResult(null);
       setInspecting(true);
@@ -210,26 +262,44 @@ export function DataBackupSettingsSection({
       try {
         const buffer = await file.arrayBuffer();
         if (inspectSeqRef.current !== seq) return;
-        const res = await hubFetch('/api/system/backup/inspect', {
+        let inspectErrorCode: string | undefined;
+        const result = await hubMutate<BackupInspectResponse>('/api/system/backup/inspect', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/octet-stream' },
-          body: buffer,
+          init: {
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: buffer,
+          },
+          fallbackError: t('settings.backup.invalidFallback'),
+          validate: (d) =>
+            Boolean(
+              d &&
+                typeof d === 'object' &&
+                (d as BackupInspectResponse).ok &&
+                (d as BackupInspectResponse).valid &&
+                (d as BackupInspectResponse).counts,
+            ),
+          onErrorPayload: (record) => {
+            if (typeof record?.errorCode === 'string') inspectErrorCode = record.errorCode;
+          },
         });
         if (inspectSeqRef.current !== seq) return;
-        const data = (await res.json().catch(() => ({ ok: false }))) as BackupInspectResponse;
-        if (inspectSeqRef.current !== seq) return;
-        if (!res.ok || !data.ok || !data.valid || !data.counts) {
-          const msg = data.error || t('settings.backup.invalidFallback');
+        if (!result.ok) {
+          const msg = resolveBackupErrorMessage(
+            inspectErrorCode,
+            'settings.backup.invalidFallback',
+            t,
+          );
           setInspectError(msg);
           announce(msg, { politeness: 'assertive' });
         } else {
+          const data = result.data;
           setInspection(data);
           announce(
             t('settings.backup.inspectReady', {
-              conversations: data.counts.conversations,
-              memories: data.counts.memories,
-              connectors: data.counts.connectorConfigs,
-              artifacts: data.counts.artifacts,
+              conversations: data.counts!.conversations,
+              memories: data.counts!.memories,
+              connectors: data.counts!.connectorConfigs,
+              artifacts: data.counts!.artifacts,
             }),
             { politeness: 'polite' },
           );
@@ -256,18 +326,35 @@ export function DataBackupSettingsSection({
 
     try {
       const buffer = await selectedFile.arrayBuffer();
-      const res = await hubFetch('/api/system/backup/restore', {
+      let restoreErrorCode: string | undefined;
+      const result = await hubMutate<BackupRestoreResponse>('/api/system/backup/restore', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream' },
-        body: buffer,
+        init: {
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: buffer,
+        },
+        fallbackError: t('settings.backup.restoreError'),
+        validate: (d) =>
+          Boolean(
+            d &&
+              typeof d === 'object' &&
+              (d as BackupRestoreResponse).ok &&
+              (d as BackupRestoreResponse).restored,
+          ),
+        onErrorPayload: (record) => {
+          if (typeof record?.errorCode === 'string') restoreErrorCode = record.errorCode;
+        },
       });
-      const data = (await res.json().catch(() => ({ ok: false }))) as BackupRestoreResponse;
-      if (!res.ok || !data.ok || !data.restored) {
-        const msg = data.error || t('settings.backup.restoreError');
+      if (!result.ok) {
+        const msg = resolveBackupErrorMessage(
+          restoreErrorCode,
+          'settings.backup.restoreError',
+          t,
+        );
         setRestoreError(msg);
         announce(msg, { politeness: 'assertive' });
       } else {
-        setRestoreResult(data);
+        setRestoreResult(result.data);
         announce(t('settings.backup.restoreSuccessTitle'), { politeness: 'polite' });
         void fetchSummary();
         onWorkspaceRestored?.();
@@ -278,6 +365,7 @@ export function DataBackupSettingsSection({
       announce(msg, { politeness: 'assertive' });
     } finally {
       setRestoring(false);
+      setRestoreConfirmOpen(false);
     }
   }, [
     announce,
@@ -504,32 +592,42 @@ export function DataBackupSettingsSection({
                             artifacts: restoreResult.counts.artifacts,
                           })}
                         </p>
-                        <div className="hi0-backup__reconnect-box">
-                          <div className="hi0-backup__reconnect-copy">
-                            <KeyRound size={14} aria-hidden="true" />
-                            <span>{t('settings.backup.reconnectPrompt')}</span>
-                          </div>
-                          <div className="hi0-backup__reconnect-actions">
-                            {onOpenProviderSettings ? (
-                              <Button
-                                size="sm"
-                                variant="secondary"
-                                onClick={onOpenProviderSettings}
-                              >
-                                {t('settings.backup.openModelsAction')}
-                              </Button>
+                        {restoreResult.requiresCredentialReconnect ? (
+                          <div className="hi0-backup__reconnect-box" data-testid="backup-reconnect-box">
+                            <div className="hi0-backup__reconnect-copy">
+                              <KeyRound size={14} aria-hidden="true" />
+                              <span>{t('settings.backup.reconnectPrompt')}</span>
+                            </div>
+                            {(onOpenProviderSettings && (restoreResult.providerIds?.length ?? 0) > 0) ||
+                            (onOpenConnectorSettings &&
+                              (restoreResult.configuredConnectors?.length ?? 0) > 0) ? (
+                              <div className="hi0-backup__reconnect-actions">
+                                {onOpenProviderSettings &&
+                                (restoreResult.providerIds?.length ?? 0) > 0 ? (
+                                  <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    data-action="backup-open-models"
+                                    onClick={onOpenProviderSettings}
+                                  >
+                                    {t('settings.backup.openModelsAction')}
+                                  </Button>
+                                ) : null}
+                                {onOpenConnectorSettings &&
+                                (restoreResult.configuredConnectors?.length ?? 0) > 0 ? (
+                                  <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    data-action="backup-open-connectors"
+                                    onClick={onOpenConnectorSettings}
+                                  >
+                                    {t('settings.backup.openConnectorsAction')}
+                                  </Button>
+                                ) : null}
+                              </div>
                             ) : null}
-                            {onOpenConnectorSettings ? (
-                              <Button
-                                size="sm"
-                                variant="secondary"
-                                onClick={onOpenConnectorSettings}
-                              >
-                                {t('settings.backup.openConnectorsAction')}
-                              </Button>
-                            ) : null}
                           </div>
-                        </div>
+                        ) : null}
                       </div>
                     </div>
                   ) : null}
@@ -537,18 +635,197 @@ export function DataBackupSettingsSection({
                   <div className="hi0-backup__footer-row">
                     <p className="hi0-backup__rollback-hint">{t('settings.backup.rollbackHint')}</p>
                     <Button
+                      ref={restoreTriggerRef}
                       size="sm"
-                      variant="primary"
+                      variant="danger"
                       loading={restoring}
                       aria-disabled={restoring || inspecting || undefined}
                       data-action="restore-workspace-backup"
-                      onClick={() => void handleRestore()}
+                      aria-haspopup="dialog"
+                      aria-expanded={restoreConfirmOpen}
+                      onClick={() => {
+                        if (restoring || inspecting) return;
+                        setRestoreConfirmOpen(true);
+                      }}
                     >
                       {restoring
                         ? t('settings.backup.restoring')
                         : t('settings.backup.restoreButton')}
                     </Button>
                   </div>
+
+                  <OverlayDialog
+                    open={restoreConfirmOpen}
+                    onOpenChange={(nextOpen) => {
+                      if (!restoring) setRestoreConfirmOpen(nextOpen);
+                    }}
+                    onEscapeKeyDown={(ev) => {
+                      if (restoring) ev.preventDefault();
+                    }}
+                    onPointerDownOutside={(ev) => {
+                      if (restoring) ev.preventDefault();
+                    }}
+                    role="alertdialog"
+                    aria-labelledby="hi0-backup-restore-confirm-title"
+                    aria-describedby="hi0-backup-restore-confirm-desc"
+                    returnFocusRef={restoreTriggerRef}
+                    asChild
+                  >
+                    <m.div
+                      key="overlay-backup-restore-confirm"
+                      className="hi0-macset__confirm-overlay arc-ui"
+                      data-testid="backup-restore-confirm-overlay"
+                      initial={{ opacity: 0 }}
+                      animate={{ opacity: 1 }}
+                      exit={{ opacity: 0 }}
+                      transition={{ duration: reducedMotion ? 0 : motionTokens.duration.fast }}
+                      onPointerDown={(ev) => {
+                        if (ev.target === ev.currentTarget && !restoring) {
+                          setRestoreConfirmOpen(false);
+                        }
+                      }}
+                    >
+                      <m.div
+                        className="hi0-macset__confirm-dialog hi0-macset__inline-confirm hi0-backup__confirm-dialog"
+                        data-testid="backup-restore-confirm-dialog"
+                        initial={
+                          reducedMotion ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.97 }
+                        }
+                        animate={{ opacity: 1, y: 0, scale: 1 }}
+                        exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 4, scale: 0.98 }}
+                        transition={
+                          reducedMotion
+                            ? { duration: 0 }
+                            : {
+                                default: motionTokens.spring.smooth,
+                                opacity: {
+                                  duration: motionTokens.duration.fast,
+                                  ease: [...motionTokens.ease.enter],
+                                },
+                              }
+                        }
+                      >
+                        <div className="hi0-macset__inline-confirm-head">
+                          <span className="hi0-macset__inline-confirm-ico" aria-hidden="true">
+                            <AlertTriangle size={15} />
+                          </span>
+                          <div className="hi0-macset__inline-confirm-copy">
+                            <strong
+                              id="hi0-backup-restore-confirm-title"
+                              className="hi0-macset__inline-confirm-title"
+                            >
+                              {t('settings.backup.confirmTitle')}
+                            </strong>
+                            <p
+                              id="hi0-backup-restore-confirm-desc"
+                              className="hi0-macset__inline-confirm-desc"
+                            >
+                              {t('settings.backup.confirmDesc', {
+                                filename: selectedFile.name,
+                              })}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div
+                          className="hi0-backup__confirm-compare"
+                          data-testid="backup-restore-confirm-compare"
+                        >
+                          <div className="hi0-backup__confirm-row">
+                            <span className="hi0-backup__confirm-label">
+                              {t('settings.backup.confirmCurrentLabel')}
+                            </span>
+                            <span className="hi0-backup__confirm-values hi0-macset__mono">
+                              {summary
+                                ? t('settings.backup.confirmCountsSummary', {
+                                    conversations: summary.conversations,
+                                    memories: summary.memories,
+                                    connectors: summary.connectorConfigs,
+                                    artifacts: summary.artifacts,
+                                  })
+                                : t('settings.backup.confirmCountsUnavailable')}
+                            </span>
+                          </div>
+                          <div className="hi0-backup__confirm-row">
+                            <span className="hi0-backup__confirm-label">
+                              {t('settings.backup.confirmArchiveLabel')}
+                            </span>
+                            <span className="hi0-backup__confirm-values hi0-macset__mono">
+                              {t('settings.backup.confirmCountsSummary', {
+                                conversations: inspection.counts.conversations,
+                                memories: inspection.counts.memories,
+                                connectors: inspection.counts.connectorConfigs,
+                                artifacts: inspection.counts.artifacts,
+                              })}
+                            </span>
+                          </div>
+                        </div>
+
+                        <p className="hi0-backup__confirm-footnote">
+                          {t('settings.backup.confirmFootnote')}
+                        </p>
+
+                        {exportError ? (
+                          <div className="hi0-backup__callout hi0-backup__callout--danger">
+                            <AlertTriangle
+                              size={15}
+                              className="hi0-backup__callout-icon"
+                              aria-hidden="true"
+                            />
+                            <span>{exportError}</span>
+                          </div>
+                        ) : null}
+
+                        <div className="hi0-backup__confirm-actions">
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            loading={exportStatus === 'exporting'}
+                            aria-disabled={exportStatus === 'exporting' || restoring || undefined}
+                            data-action="confirm-export-current-backup"
+                            onClick={() => void handleExport()}
+                          >
+                            {exportStatus === 'exporting'
+                              ? t('settings.backup.exporting')
+                              : exportStatus === 'exported'
+                                ? t('settings.backup.exported')
+                                : t('settings.backup.confirmExportAction')}
+                          </Button>
+                          <div className="hi0-backup__confirm-actions-right">
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              aria-disabled={restoring || undefined}
+                              data-action="cancel-restore-workspace-backup"
+                              onClick={() => {
+                                if (!restoring) setRestoreConfirmOpen(false);
+                              }}
+                            >
+                              {t('common.cancel')}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="danger"
+                              loading={restoring}
+                              aria-disabled={
+                                restoring || exportStatus === 'exporting' || undefined
+                              }
+                              data-action="confirm-restore-workspace-backup"
+                              onClick={() => {
+                                if (!restoring && exportStatus !== 'exporting') {
+                                  void handleRestore();
+                                }
+                              }}
+                            >
+                              {restoring
+                                ? t('settings.backup.restoring')
+                                : t('settings.backup.restoreButton')}
+                            </Button>
+                          </div>
+                        </div>
+                      </m.div>
+                    </m.div>
+                  </OverlayDialog>
                 </>
               ) : null}
             </>

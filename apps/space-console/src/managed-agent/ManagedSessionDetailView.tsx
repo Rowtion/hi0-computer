@@ -64,10 +64,12 @@ import {
   formatEstimatedUsd,
   formatTokenCount,
   sumTurnTokens,
+  type ManagedHistorySearchItem,
   type ManagedInputMode,
   type ManagedMessage,
   type ManagedSessionBudget,
   type ManagedSessionDetail,
+  type ManagedSessionHydrationStatus,
   type ManagedSessionStatus,
   type ManagedSessionSummary,
   type ManagedStreamingTurnState,
@@ -97,7 +99,15 @@ interface LinkedTaskDesktopCardInfo {
 
 export interface ManagedSessionDetailViewProps {
   configured: boolean;
+  /** Selected session ID when hydrating a session whose summary is outside the 50-item sidebar window. */
+  sessionId?: string | null;
   session: ManagedSessionDetail | ManagedSessionSummary | null;
+  /** Per-session hydration status from the managed-agent store. */
+  hydrationStatus?: ManagedSessionHydrationStatus;
+  /** User-readable reason when detail hydration failed. */
+  hydrationError?: string | null;
+  /** Optional FTS5 search-match metadata used to render header context before hydration finishes. */
+  searchMatchMeta?: Pick<ManagedHistorySearchItem, 'sessionId' | 'sessionTitle' | 'createdAt'> | null;
   streaming: ManagedStreamingTurnState | null;
   /** Currently focused desktop id (`'home'`, task session id, or `'ext:<client>'`). */
   activeDesktopId?: 'home' | string;
@@ -119,8 +129,10 @@ export interface ManagedSessionDetailViewProps {
   compactCompanion?: boolean;
   /** Optional message ID to highlight and scroll into view once the session messages hydrate. */
   highlightMessageId?: string | null;
-  /** Monotonic sequence counter so re-selecting the already highlighted match still scrolls and focuses it. */
+  /** Monotonic sequence counter so re-selecting the already highlighted match still scrolls, replays emphasis, and focuses it. */
   highlightJumpSeq?: number;
+  /** Force-retry callback for failed session detail hydrations. */
+  onRetryHydration?: () => void | Promise<unknown>;
   onOpenLinkedDesktop?: (sessionId: string) => void;
   onOpenLinkedArtifact?: (
     artifactId: string,
@@ -766,7 +778,11 @@ const LinkedTaskInlineCard = memo(function LinkedTaskInlineCard({
 
 export function ManagedSessionDetailView({
   configured,
+  sessionId = null,
   session,
+  hydrationStatus = 'idle',
+  hydrationError = null,
+  searchMatchMeta = null,
   streaming,
   activeDesktopId = 'home',
   linkedDesktopsById,
@@ -780,6 +796,7 @@ export function ManagedSessionDetailView({
   compactCompanion = false,
   highlightMessageId = null,
   highlightJumpSeq = 0,
+  onRetryHydration,
   onOpenLinkedDesktop,
   onOpenLinkedArtifact,
   onCancelLinkedSession,
@@ -855,6 +872,9 @@ export function ManagedSessionDetailView({
     return () => window.cancelAnimationFrame(raf);
   }, [focusInputSeq]);
 
+  const resolvedSessionId =
+    session?.id ?? (sessionId && sessionId !== '__empty__' ? sessionId : null);
+
   useEffect(() => {
     const composerEl = composerRef.current;
     if (!composerEl) return;
@@ -886,7 +906,7 @@ export function ManagedSessionDetailView({
       observer?.disconnect();
       scrollContainer.style.removeProperty('--hi0-sheet-scroll-pad-end');
     };
-  }, [session?.id]);
+  }, [resolvedSessionId]);
 
   const modeOptions = useMemo(
     () => [
@@ -907,20 +927,20 @@ export function ManagedSessionDetailView({
 
   const mutableTaskOutputs = useMemo(() => taskOutputs.slice(), [taskOutputs]);
 
-  const sessionId = session?.id ?? null;
-
-  const messages =
-    session && 'messages' in session && Array.isArray(session.messages)
-      ? session.messages
-      : EMPTY_DETAIL_MESSAGES;
+  const hasHydratedMessages = Boolean(
+    session && 'messages' in session && Array.isArray(session.messages),
+  );
+  const messages = hasHydratedMessages
+    ? (session as ManagedSessionDetail).messages
+    : EMPTY_DETAIL_MESSAGES;
 
   const historyReplayFrames = useMemo(() => {
-    if (!sessionId || messages.length === 0) return EMPTY_REPLAY_FRAMES;
+    if (!resolvedSessionId || messages.length === 0) return EMPTY_REPLAY_FRAMES;
     const frames: SessionReplayFrame[] = [];
     for (const msg of messages) {
       if (!msg.toolTraces || msg.toolTraces.length === 0) continue;
       const msgFrames = collectToolTraceReplayFrames(
-        sessionId,
+        resolvedSessionId,
         msg.toolTraces,
         resolvedOutputsMap,
         locale,
@@ -931,7 +951,7 @@ export function ManagedSessionDetailView({
       }
     }
     return frames.length > 0 ? frames : EMPTY_REPLAY_FRAMES;
-  }, [sessionId, messages, resolvedOutputsMap, locale]);
+  }, [resolvedSessionId, messages, resolvedOutputsMap, locale]);
 
   const historyFrameIndexByKey = useMemo(() => {
     const map = new Map<string, number>();
@@ -942,21 +962,23 @@ export function ManagedSessionDetailView({
   }, [historyReplayFrames]);
 
   const streamingTools =
-    streaming && sessionId && streaming.sessionId === sessionId ? streaming.tools : undefined;
+    streaming && resolvedSessionId && streaming.sessionId === resolvedSessionId
+      ? streaming.tools
+      : undefined;
 
   const streamingReplayFrames = useMemo(() => {
-    if (!sessionId || !streamingTools || streamingTools.length === 0) {
+    if (!resolvedSessionId || !streamingTools || streamingTools.length === 0) {
       return EMPTY_REPLAY_FRAMES;
     }
     const frames = collectToolTraceReplayFrames(
-      sessionId,
+      resolvedSessionId,
       streamingTools,
       resolvedOutputsMap,
       locale,
       historyReplayFrames.length,
     );
     return frames.length > 0 ? frames : EMPTY_REPLAY_FRAMES;
-  }, [sessionId, streamingTools, resolvedOutputsMap, locale, historyReplayFrames.length]);
+  }, [resolvedSessionId, streamingTools, resolvedOutputsMap, locale, historyReplayFrames.length]);
 
   const replayFrames = useMemo(() => {
     if (streamingReplayFrames.length === 0) return historyReplayFrames;
@@ -1004,7 +1026,7 @@ export function ManagedSessionDetailView({
       lastScrolledHighlightRef.current = null;
       return;
     }
-    const scrollKey = `${session?.id ?? ''}:${highlightMessageId}:${highlightJumpSeq}`;
+    const scrollKey = `${resolvedSessionId ?? ''}:${highlightMessageId}:${highlightJumpSeq}`;
     if (lastScrolledHighlightRef.current === scrollKey) return;
     if (!messages.some((m) => m.id === highlightMessageId)) return;
     const container = streamRef.current;
@@ -1017,15 +1039,20 @@ export function ManagedSessionDetailView({
       const target = container.querySelector<HTMLElement>(`[data-message-id="${escapedId}"]`);
       if (!target) return;
       lastScrolledHighlightRef.current = scrollKey;
+      const prefersReduced =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
       if (typeof target.scrollIntoView === 'function') {
-        const prefersReduced =
-          typeof window !== 'undefined' &&
-          typeof window.matchMedia === 'function' &&
-          window.matchMedia('(prefers-reduced-motion: reduce)').matches;
         target.scrollIntoView({
           behavior: prefersReduced ? 'auto' : 'smooth',
           block: 'center',
         });
+      }
+      if (!prefersReduced) {
+        target.removeAttribute('data-highlight-replay');
+        void target.offsetWidth;
+        target.setAttribute('data-highlight-replay', 'true');
       }
       focusProgrammatically(target);
     };
@@ -1035,14 +1062,14 @@ export function ManagedSessionDetailView({
     }
     scrollToTarget();
     return undefined;
-  }, [highlightMessageId, highlightJumpSeq, session?.id, messages]);
+  }, [highlightMessageId, highlightJumpSeq, resolvedSessionId, messages]);
 
   const firstUserPrompt = useMemo(() => {
     const firstUser = messages.find((m) => m.role === 'user' && m.text.trim().length > 0);
     return firstUser?.text.trim() ?? '';
   }, [messages]);
 
-  if (!session) {
+  if (!resolvedSessionId) {
     return (
       <div className="hi0-msess__empty-wrap">
         <EmptyState
@@ -1065,20 +1092,33 @@ export function ManagedSessionDetailView({
     );
   }
 
-  const isRunning =
-    session.status === 'running' ||
-    session.status === 'waiting_question' ||
-    session.status === 'waiting_human';
+  const isHydratingSkeleton =
+    !hasHydratedMessages &&
+    (hydrationStatus === 'loading' || (hydrationStatus === 'idle' && !session));
+  const isHydrationError = !hasHydratedMessages && hydrationStatus === 'error';
+  const isHydrationBlocked = isHydratingSkeleton || isHydrationError || !session;
 
-  const updatedClock = formatClockTime(session.updatedAt, false);
-  const displayTitle = resolveTaskDisplayTitle(
-    session,
-    taskOutputs,
-    t('activity.managed.untitled'),
+  const isRunning = Boolean(
+    session &&
+      (session.status === 'running' ||
+        session.status === 'waiting_question' ||
+        session.status === 'waiting_human'),
   );
 
-  const statusTone =
-    session.status === 'running'
+  const updatedClock = session
+    ? formatClockTime(session.updatedAt, false)
+    : searchMatchMeta?.createdAt
+      ? formatClockTime(searchMatchMeta.createdAt, false)
+      : '';
+  const displayTitle = session
+    ? resolveTaskDisplayTitle(session, taskOutputs, t('activity.managed.untitled'))
+    : searchMatchMeta?.sessionTitle?.trim() || t('activity.managed.untitled');
+
+  const statusTone = !session
+    ? isHydrationError
+      ? ('danger' as const)
+      : ('neutral' as const)
+    : session.status === 'running'
       ? ('info' as const)
       : session.status === 'waiting_question' || session.status === 'waiting_human'
         ? ('warning' as const)
@@ -1088,8 +1128,11 @@ export function ManagedSessionDetailView({
             ? ('neutral' as const)
             : ('success' as const);
 
-  const statusLabel =
-    session.status === 'running'
+  const statusLabel = !session
+    ? isHydrationError
+      ? t('managed.status.error')
+      : t('activity.managed.loadingTranscript')
+    : session.status === 'running'
       ? t('managed.status.running')
       : session.status === 'waiting_question'
         ? t('managed.status.waitingQuestion')
@@ -1103,6 +1146,7 @@ export function ManagedSessionDetailView({
 
   const hasPendingAttachments = pendingImages.length > 0 || pendingFiles.length > 0;
   const canSubmitIdle =
+    !isHydrationBlocked &&
     !sending &&
     !submitting &&
     !hasUploadingFiles &&
@@ -1121,6 +1165,7 @@ export function ManagedSessionDetailView({
   };
 
   const handleSubmit = async () => {
+    if (isHydrationBlocked || !session) return;
     if (!configured && onOpenAgentSettings) {
       onOpenAgentSettings();
       return;
@@ -1172,8 +1217,8 @@ export function ManagedSessionDetailView({
     }
   };
 
-  const sessionTotalTokens = sumTurnTokens(session.usage);
-  const sessionUsageTitle = session.usage
+  const sessionTotalTokens = sumTurnTokens(session?.usage);
+  const sessionUsageTitle = session?.usage
     ? [
         t('managed.usage.turnSummary', {
           in: formatTokenCount(session.usage.inputTokens ?? 0),
@@ -1199,9 +1244,10 @@ export function ManagedSessionDetailView({
         .join(' · ')
     : undefined;
 
-  const hasBudgetCap = Boolean(session.budget?.maxSteps || session.budget?.maxSpendUsd);
+  const hasBudgetCap = Boolean(session?.budget?.maxSteps || session?.budget?.maxSpendUsd);
 
   const handleToggleBudget = () => {
+    if (!session) return;
     if (!budgetOpen) {
       setMaxStepsDraft(session.budget?.maxSteps ? String(session.budget.maxSteps) : '');
       setMaxSpendDraft(session.budget?.maxSpendUsd ? String(session.budget.maxSpendUsd) : '');
@@ -1210,7 +1256,7 @@ export function ManagedSessionDetailView({
   };
 
   const handleSaveBudget = async () => {
-    if (!onUpdateBudget) return;
+    if (!session || !onUpdateBudget) return;
     const parsedSteps = maxStepsDraft.trim() ? Number.parseInt(maxStepsDraft.trim(), 10) : null;
     const parsedSpend = maxSpendDraft.trim() ? Number.parseFloat(maxSpendDraft.trim()) : null;
     const nextBudget: ManagedSessionBudget = {
@@ -1228,7 +1274,7 @@ export function ManagedSessionDetailView({
   };
 
   const handleClearBudget = async () => {
-    if (!onUpdateBudget) return;
+    if (!session || !onUpdateBudget) return;
     setSavingBudget(true);
     try {
       await onUpdateBudget(session.id, null);
@@ -1249,18 +1295,27 @@ export function ManagedSessionDetailView({
         <div className="hi0-msess__heading">
           <h1 className="hi0-msess__title">{displayTitle}</h1>
           <div className="hi0-msess__meta">
-            <Badge size="sm" tone={statusTone}>
-              {statusLabel}
-            </Badge>
-            <Badge size="sm" tone="neutral">
-              {session.model || session.provider}
-            </Badge>
+            {isHydratingSkeleton ? (
+              <span className="hi0-msess__loading-badge" data-hydration-badge="loading">
+                <span className="hi0-msess__loading-dot" aria-hidden="true" />
+                <span>{t('activity.managed.loadingTranscript')}</span>
+              </span>
+            ) : (
+              <Badge size="sm" tone={statusTone}>
+                {statusLabel}
+              </Badge>
+            )}
+            {session && (session.model || session.provider) ? (
+              <Badge size="sm" tone="neutral">
+                {session.model || session.provider}
+              </Badge>
+            ) : null}
             {sessionTotalTokens > 0 ? (
               <span className="hi0-msess__usage-pill" title={sessionUsageTitle}>
                 <span>{t('managed.usage.tokens', { tokens: formatTokenCount(sessionTotalTokens) })}</span>
                 <span>·</span>
                 <span>
-                  {typeof session.estimatedCostUsd === 'number'
+                  {typeof session?.estimatedCostUsd === 'number'
                     ? t('managed.usage.estCost', {
                         cost: formatEstimatedUsd(session.estimatedCostUsd),
                       })
@@ -1268,7 +1323,7 @@ export function ManagedSessionDetailView({
                 </span>
               </span>
             ) : null}
-            {session.budget?.maxSteps ? (
+            {session?.budget?.maxSteps ? (
               <Badge size="sm" tone="neutral">
                 {t('managed.budget.stepsProgress', {
                   used: session.stepCount ?? 0,
@@ -1276,7 +1331,7 @@ export function ManagedSessionDetailView({
                 })}
               </Badge>
             ) : null}
-            {session.budget?.maxSpendUsd ? (
+            {session?.budget?.maxSpendUsd ? (
               <Badge size="sm" tone="neutral">
                 {t('managed.budget.spendProgress', {
                   spent: formatEstimatedUsd(session.estimatedCostUsd ?? 0),
@@ -1313,7 +1368,7 @@ export function ManagedSessionDetailView({
 
           <DropdownMenu.Root>
             <DropdownMenu.Trigger asChild>
-              <Button size="sm" variant="secondary">
+              <Button size="sm" variant="secondary" disabled={!session || isHydratingSkeleton}>
                 <Download size={12.5} aria-hidden="true" />
                 <span>{t('activity.managed.exportAction')}</span>
               </Button>
@@ -1326,14 +1381,18 @@ export function ManagedSessionDetailView({
               >
                 <DropdownMenu.Item
                   className="hi0-msess__export-item"
-                  onSelect={() => downloadSessionExport(session, mutableTaskOutputs, 'markdown')}
+                  onSelect={() => {
+                    if (session) downloadSessionExport(session, mutableTaskOutputs, 'markdown');
+                  }}
                 >
                   <FileText size={13} aria-hidden="true" />
                   <span>{t('activity.managed.exportMarkdown')}</span>
                 </DropdownMenu.Item>
                 <DropdownMenu.Item
                   className="hi0-msess__export-item"
-                  onSelect={() => downloadSessionExport(session, mutableTaskOutputs, 'json')}
+                  onSelect={() => {
+                    if (session) downloadSessionExport(session, mutableTaskOutputs, 'json');
+                  }}
                 >
                   <FileCode2 size={13} aria-hidden="true" />
                   <span>{t('activity.managed.exportJson')}</span>
@@ -1354,7 +1413,7 @@ export function ManagedSessionDetailView({
             </Button>
           ) : null}
 
-          {onUpdateBudget ? (
+          {onUpdateBudget && session ? (
             <Button
               size="sm"
               variant={hasBudgetCap || budgetOpen ? 'primary' : 'secondary'}
@@ -1369,15 +1428,17 @@ export function ManagedSessionDetailView({
             <Plus size={13} aria-hidden="true" />
             <span>{t('activity.managed.newSession')}</span>
           </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            className="hi0-msess__action-delete"
-            onClick={() => setDeleteConfirmOpen(true)}
-          >
-            <Trash2 size={13} aria-hidden="true" />
-            <span>{t('activity.managed.deleteAction')}</span>
-          </Button>
+          {session ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              className="hi0-msess__action-delete"
+              onClick={() => setDeleteConfirmOpen(true)}
+            >
+              <Trash2 size={13} aria-hidden="true" />
+              <span>{t('activity.managed.deleteAction')}</span>
+            </Button>
+          ) : null}
         </div>
       </header>
       ) : null}
@@ -1460,10 +1521,80 @@ export function ManagedSessionDetailView({
       ) : null}
 
       <div ref={streamRef} className="hi0-msess__stream">
+        {isHydratingSkeleton ? (
+          <div
+            className="hi0-msess__skeleton"
+            role="status"
+            aria-busy="true"
+            aria-label={t('activity.managed.loadingTranscript')}
+            data-hydration-state="loading"
+          >
+            <div className="hi0-msess__skeleton-turn hi0-msess__skeleton-turn--user" aria-hidden="true">
+              <span className="hi0-msess__skeleton-label" />
+              <div className="hi0-msess__skeleton-bubble">
+                <span className="hi0-msess__skeleton-bar hi0-msess__skeleton-bar--full" />
+                <span className="hi0-msess__skeleton-bar hi0-msess__skeleton-bar--med" />
+              </div>
+            </div>
+            <div className="hi0-msess__skeleton-turn" aria-hidden="true">
+              <div className="hi0-msess__skeleton-head">
+                <span className="hi0-msess__skeleton-avatar" />
+                <span className="hi0-msess__skeleton-label hi0-msess__skeleton-label--wide" />
+              </div>
+              <div className="hi0-msess__skeleton-tool">
+                <span className="hi0-msess__skeleton-tool-dot" />
+                <span className="hi0-msess__skeleton-bar hi0-msess__skeleton-bar--tool" />
+              </div>
+              <div className="hi0-msess__skeleton-lines">
+                <span className="hi0-msess__skeleton-bar hi0-msess__skeleton-bar--full" />
+                <span className="hi0-msess__skeleton-bar hi0-msess__skeleton-bar--long" />
+                <span className="hi0-msess__skeleton-bar hi0-msess__skeleton-bar--mid" />
+                <span className="hi0-msess__skeleton-bar hi0-msess__skeleton-bar--short" />
+              </div>
+            </div>
+            <div className="hi0-msess__skeleton-turn" aria-hidden="true">
+              <div className="hi0-msess__skeleton-head">
+                <span className="hi0-msess__skeleton-avatar" />
+                <span className="hi0-msess__skeleton-label" />
+              </div>
+              <div className="hi0-msess__skeleton-lines">
+                <span className="hi0-msess__skeleton-bar hi0-msess__skeleton-bar--full" />
+                <span className="hi0-msess__skeleton-bar hi0-msess__skeleton-bar--long" />
+                <span className="hi0-msess__skeleton-bar hi0-msess__skeleton-bar--short" />
+              </div>
+            </div>
+          </div>
+        ) : null}
+
+        {isHydrationError ? (
+          <div className="hi0-msess__hydration-error" data-hydration-state="error">
+            <Alert tone="danger" title={t('activity.managed.hydrationErrorTitle')}>
+              <p className="hi0-msess__hydration-error-msg">
+                {hydrationError || t('activity.managed.hydrationErrorFallback')}
+              </p>
+              {onRetryHydration ? (
+                <div className="hi0-msess__hydration-error-actions">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    data-action="msess-retry-hydration"
+                    onClick={() => void onRetryHydration()}
+                  >
+                    <RotateCcw size={13} aria-hidden="true" />
+                    <span>{t('activity.managed.retryLoadAction')}</span>
+                  </Button>
+                </div>
+              ) : null}
+            </Alert>
+          </div>
+        ) : null}
+
         {compactCompanion &&
+        !isHydratingSkeleton &&
+        !isHydrationError &&
         messages.length === 0 &&
         !streaming &&
-        !session.pendingQuestion &&
+        !session?.pendingQuestion &&
         (!runningUnlinkedDesktops || runningUnlinkedDesktops.length === 0) ? (
           <div className="hi0-msess__companion-empty">
             <p className="hi0-msess__companion-empty-title">
@@ -1504,7 +1635,7 @@ export function ManagedSessionDetailView({
               data-highlighted={isHighlighted ? 'true' : undefined}
             >
               <ManagedHistoryTurnItem
-                sessionId={session.id}
+                sessionId={resolvedSessionId}
                 msg={msg}
                 thoughtOpen={Boolean(openThoughts[msg.id])}
                 onToggleThought={handleToggleThought}
@@ -1559,7 +1690,7 @@ export function ManagedSessionDetailView({
             ) : null}
             {streaming.tools.length > 0 ? (
               <ToolTracesList
-                sessionId={session.id}
+                sessionId={resolvedSessionId}
                 traces={streaming.tools}
                 outputsByRel={resolvedOutputsMap}
                 taskOutputs={mutableTaskOutputs}
@@ -1574,7 +1705,7 @@ export function ManagedSessionDetailView({
           </article>
         ) : null}
 
-        {session.pendingQuestion ? (
+        {session?.pendingQuestion ? (
           <ManagedQuestionCard
             key={session.pendingQuestion.requestId}
             inline
@@ -1682,7 +1813,7 @@ export function ManagedSessionDetailView({
                 <CornerDownLeft size={13} aria-hidden="true" />
               </IconButton>
             ) : null}
-            <Button size="sm" variant="danger" onClick={() => void onCancel(session.id)}>
+            <Button size="sm" variant="danger" onClick={() => void onCancel(resolvedSessionId)}>
               <Square size={11.5} aria-hidden="true" />
               <span>{t('managed.stopAction')}</span>
             </Button>
@@ -1800,7 +1931,7 @@ export function ManagedSessionDetailView({
               rows={2}
               maxHeightPx={150}
               value={draft}
-              disabled={sending}
+              disabled={sending || isHydrationBlocked}
               placeholder={
                 configured
                   ? compactCompanion
@@ -1827,7 +1958,7 @@ export function ManagedSessionDetailView({
               <IconButton
                 size="sm"
                 variant="ghost"
-                disabled={sending}
+                disabled={sending || isHydrationBlocked}
                 aria-label={t('activity.managed.attachFileAria')}
                 onClick={() => openWorkspaceFilePicker(ingestFiles)}
               >
@@ -1886,7 +2017,7 @@ export function ManagedSessionDetailView({
                 void (async () => {
                   setDeletingSession(true);
                   try {
-                    await onDeleteSession(session.id);
+                    await onDeleteSession(resolvedSessionId);
                     setDeleteConfirmOpen(false);
                   } finally {
                     setDeletingSession(false);

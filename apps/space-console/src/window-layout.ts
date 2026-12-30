@@ -87,76 +87,6 @@ export function computeSnapRect(side: SnapSide, viewport: ViewportSize): WindowR
   };
 }
 
-/**
- * Compute non-overlapping tiled rectangles for 1, 2, or 3+ windows
- * within the desktop work area (clear of titlebar margin and bottom Dock).
- */
-export function computeAutoTileRects(count: number, viewport: ViewportSize): WindowRect[] {
-  if (!Number.isFinite(count) || count <= 0) return [];
-  const n = Math.floor(count);
-  const work = computeWorkArea(viewport);
-  const gap = LAYOUT_INSETS.gap;
-
-  if (n === 1) {
-    return [{ x: work.x, y: work.y, width: work.width, height: work.height }];
-  }
-
-  if (n === 2) {
-    return [computeSnapRect('left', viewport), computeSnapRect('right', viewport)];
-  }
-
-  if (n === 3) {
-    const [leftCol, rightCol] = splitSpan(work.width, 2, Math.min(gap, Math.max(0, work.width - 2)));
-    const [topRow, bottomRow] = splitSpan(work.height, 2, Math.min(gap, Math.max(0, work.height - 2)));
-    return [
-      {
-        x: work.x + leftCol.offset,
-        y: work.y,
-        width: leftCol.size,
-        height: work.height,
-      },
-      {
-        x: work.x + rightCol.offset,
-        y: work.y + topRow.offset,
-        width: rightCol.size,
-        height: topRow.size,
-      },
-      {
-        x: work.x + rightCol.offset,
-        y: work.y + bottomRow.offset,
-        width: rightCol.size,
-        height: bottomRow.size,
-      },
-    ];
-  }
-
-  const cols = Math.ceil(Math.sqrt(n));
-  const rows = Math.ceil(n / cols);
-  const rowSlices = splitSpan(work.height, rows, Math.min(gap, Math.max(0, Math.floor((work.height - rows) / Math.max(1, rows - 1)))));
-
-  const rects: WindowRect[] = [];
-  for (let r = 0; r < rows; r++) {
-    const remaining = n - r * cols;
-    const colsInRow = Math.min(cols, remaining);
-    const colSlices = splitSpan(
-      work.width,
-      colsInRow,
-      Math.min(gap, Math.max(0, Math.floor((work.width - colsInRow) / Math.max(1, colsInRow - 1)))),
-    );
-    const rowSlice = rowSlices[r];
-    for (let c = 0; c < colsInRow; c++) {
-      const colSlice = colSlices[c];
-      rects.push({
-        x: work.x + colSlice.offset,
-        y: work.y + rowSlice.offset,
-        width: colSlice.size,
-        height: rowSlice.size,
-      });
-    }
-  }
-  return rects;
-}
-
 export const AGENT_STAGE_FIT_INSETS = {
   side: 12,
   top: 60,
@@ -324,6 +254,81 @@ export function computeAgentStageWindowFits(
   }
 
   return result;
+}
+
+export type ResizeEdge = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
+
+export interface MultiEdgeResizeBounds {
+  minX?: number;
+  minY?: number;
+  maxRight?: number;
+  maxBottom?: number;
+}
+
+export interface MultiEdgeResizeOptions {
+  minWidth: number;
+  minHeight: number;
+  bounds?: MultiEdgeResizeBounds;
+  round?: boolean;
+}
+
+/**
+ * Compute clamped window bounds for single-edge or corner resizes (`n`, `s`, `e`, `w`,
+ * `ne`, `nw`, `se`, `sw`) given explicit minimum dimensions and optional work-area limits.
+ */
+export function computeMultiEdgeResizeRect(
+  origin: WindowRect,
+  edge: ResizeEdge,
+  dx: number,
+  dy: number,
+  options: MultiEdgeResizeOptions,
+): WindowRect {
+  const { minWidth, minHeight, bounds, round = false } = options;
+  let nextX = origin.x;
+  let nextY = origin.y;
+  let nextW = origin.width;
+  let nextH = origin.height;
+
+  if (edge.includes('e')) {
+    const proposedW = origin.width + dx;
+    const clampedMax =
+      bounds?.maxRight !== undefined ? Math.min(bounds.maxRight - origin.x, proposedW) : proposedW;
+    nextW = Math.max(minWidth, clampedMax);
+  }
+  if (edge.includes('s')) {
+    const proposedH = origin.height + dy;
+    const clampedMax =
+      bounds?.maxBottom !== undefined ? Math.min(bounds.maxBottom - origin.y, proposedH) : proposedH;
+    nextH = Math.max(minHeight, clampedMax);
+  }
+  if (edge.includes('w')) {
+    const right = origin.x + origin.width;
+    const proposedW = origin.width - dx;
+    const clampedMax =
+      bounds?.minX !== undefined ? Math.min(right - bounds.minX, proposedW) : proposedW;
+    const finalW = Math.max(minWidth, clampedMax);
+    nextX = right - finalW;
+    nextW = finalW;
+  }
+  if (edge.includes('n')) {
+    const bottom = origin.y + origin.height;
+    const proposedH = origin.height - dy;
+    const clampedMax =
+      bounds?.minY !== undefined ? Math.min(bottom - bounds.minY, proposedH) : proposedH;
+    const finalH = Math.max(minHeight, clampedMax);
+    nextY = bottom - finalH;
+    nextH = finalH;
+  }
+
+  if (round) {
+    return {
+      x: Math.round(nextX),
+      y: Math.round(nextY),
+      width: Math.round(nextW),
+      height: Math.round(nextH),
+    };
+  }
+  return { x: nextX, y: nextY, width: nextW, height: nextH };
 }
 
 export type DragSnapZone = 'left' | 'right' | 'maximize' | null;

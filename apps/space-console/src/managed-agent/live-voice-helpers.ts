@@ -1283,22 +1283,30 @@ export function attachMicDisconnectRecovery(
   return cleanup;
 }
 
-export const VOICE_ERROR_CODE_TO_KEY: Record<string, MessageKey> = {
+const GENERIC_VOICE_ERROR_KEY: MessageKey = 'managed.voice.error.generic';
+
+const VOICE_ERROR_CODE_TO_KEY: Record<string, MessageKey> = {
   mic_unavailable: 'managed.voice.error.micUnavailable',
   audiocontext_failed: 'managed.voice.error.audioContextFailed',
   mic_permission_denied: 'managed.voice.error.micPermissionDenied',
+  webrtc_disconnected: 'managed.voice.error.webrtcDisconnected',
+  mic_disconnected: 'managed.voice.error.micDisconnected',
+  webaudio_unavailable: 'managed.voice.error.webaudioUnavailable',
+  gemini_api_key_required: 'managed.voice.error.geminiApiKeyRequired',
+  live_error: 'managed.voice.error.liveError',
 };
 
 /**
  * Resolve a structured Live Voice error code to a localized user-facing message.
+ * Always falls back to a localized generic message so raw technical strings never surface in the UI.
  */
 export function resolveLiveVoiceErrorMessage(
   code: string,
-  fallback?: string,
+  _fallback?: string,
   localeOverride?: LocaleId,
 ): string {
   const mappedKey = VOICE_ERROR_CODE_TO_KEY[code];
   if (mappedKey) return t(mappedKey, undefined, localeOverride);
-  return fallback ?? code;
+  return t(GENERIC_VOICE_ERROR_KEY, undefined, localeOverride);
 }
 

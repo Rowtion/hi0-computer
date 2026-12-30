@@ -31,6 +31,7 @@ import {
 } from '../lib/file-types';
 import { detectClientHostOs } from '../lib/host-platform';
 import { appendViewerTokenToUrl, hubFetch } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 import { normalizeWorkspaceRel, toWorkspaceDisplayPath } from '../lib/outputs-model';
 import {
   formatByteSize,
@@ -50,6 +51,7 @@ import {
   copyQuickLookTextContent,
   isIsolatedPreviewOriginUrl,
   openQuickLookExternalUrl,
+  resolveQuickLookMarkdownImageSrc,
   shouldIgnoreQuickLookArrowKey,
   type QuickLookOriginRect,
 } from './quick-look-helpers';
@@ -111,7 +113,7 @@ export function resolveQuickLookKind(name: string): QuickLookKind {
   if (ext === '.pdf') return 'pdf';
   if (ext === '.html' || ext === '.htm') return 'html';
   if (ext === '.xlsx' || ext === '.xlsm') return 'spreadsheet';
-  if (ext === '.md' || ext === '.markdown' || ext === '.txt') return 'markdown';
+  if (ext === '.md' || ext === '.markdown') return 'markdown';
   if (ext === '.csv' || ext === '.tsv') return 'data';
   if (classifyWorkspaceFile(name).isCode) return 'code';
   return 'doc';
@@ -419,30 +421,28 @@ function SpaceQuickLookOverlayBody({
     });
 
     const loadPreviewUrl = async () => {
-      try {
-        const res = await hubFetch('/api/space/preview-url', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ path: activeRel }),
+      const previewRes = await hubMutate<{ ok?: boolean; url?: string }>('/api/space/preview-url', {
+        method: 'POST',
+        json: { path: activeRel },
+        validate: (d) =>
+          Boolean(
+            d &&
+              typeof d === 'object' &&
+              (d as { ok?: unknown }).ok &&
+              typeof (d as { url?: unknown }).url === 'string' &&
+              isIsolatedPreviewOriginUrl((d as { url: string }).url),
+          ),
+      });
+      if (cancelled) return;
+      if (previewRes.ok) {
+        setHtmlPreview({
+          path: activeRel,
+          loading: false,
+          url: previewRes.data.url!,
+          fallbackText: null,
+          error: null,
         });
-        const body = (await res.json().catch(() => null)) as {
-          ok?: boolean;
-          url?: string;
-          error?: string;
-        } | null;
-        if (cancelled) return;
-        if (res.ok && body?.ok && typeof body.url === 'string' && isIsolatedPreviewOriginUrl(body.url)) {
-          setHtmlPreview({
-            path: activeRel,
-            loading: false,
-            url: body.url,
-            fallbackText: null,
-            error: null,
-          });
-          return;
-        }
-      } catch {
-        // Fall through to safe plain-text fallback
+        return;
       }
 
       // Safe fallback: fetch HTML source as plain text (never render on Hub same-origin)
@@ -1461,26 +1461,8 @@ function SpaceQuickLookOverlayBody({
                         ) : (
                           <div className="hi0-md-view">
                             {renderMarkdownDocument(docState.text, {
-                              resolveImageSrc: (rawSrc) => {
-                                if (/^(https?:|data:image\/)/i.test(rawSrc)) return rawSrc;
-                                const cleaned = rawSrc.split(/[?#]/)[0]?.trim() ?? '';
-                                if (!cleaned || cleaned.includes('..')) return null;
-                                let workspaceRel = cleaned;
-                                if (cleaned.startsWith('/workspace/')) {
-                                  workspaceRel = cleaned.slice('/workspace/'.length);
-                                } else if (cleaned.startsWith('/')) {
-                                  workspaceRel = cleaned.slice(1);
-                                } else {
-                                  const parentDir = activeMeta.rel.includes('/')
-                                    ? activeMeta.rel.slice(0, activeMeta.rel.lastIndexOf('/'))
-                                    : '';
-                                  const relNoDot = cleaned.replace(/^\.\//, '');
-                                  workspaceRel = parentDir ? `${parentDir}/${relNoDot}` : relNoDot;
-                                }
-                                return appendViewerTokenToUrl(
-                                  `/api/space/file?path=${encodeURIComponent(normalizeWorkspaceRel(workspaceRel))}`,
-                                );
-                              },
+                              resolveImageSrc: (rawSrc) =>
+                                resolveQuickLookMarkdownImageSrc(rawSrc, activeMeta.rel),
                             })}
                           </div>
                         )
@@ -1697,23 +1679,24 @@ function SpaceQuickLookOverlayBody({
                       setDeletingMode('gallery');
                       setDeleteError(null);
                       try {
-                        const res = await hubFetch(
+                        const result = await hubMutate<{ ok?: boolean }>(
                           `/api/outputs?path=${encodeURIComponent(activeMeta.rel)}`,
-                          { method: 'DELETE' },
+                          {
+                            method: 'DELETE',
+                            fallbackError: t('quickLook.deleteFailed'),
+                            validate: (body) =>
+                              Boolean(body && typeof body === 'object' && (body as { ok?: unknown }).ok),
+                          },
                         );
-                        const body = (await res.json().catch(() => null)) as {
-                          ok?: boolean;
-                          error?: string;
-                        } | null;
-                        if (!res.ok || !body?.ok) {
-                          setDeleteError(body?.error || t('quickLook.deleteFailed'));
+                        if (!result.ok) {
+                          setDeleteError(
+                            result.status === 0 ? t('quickLook.deleteFailed') : result.error,
+                          );
                           return;
                         }
                         setDeleteConfirmOpen(false);
                         onOutputDeleted?.(activeMeta.rel, 'gallery');
                         onClose();
-                      } catch {
-                        setDeleteError(t('quickLook.deleteFailed'));
                       } finally {
                         setDeletingMode(null);
                       }
@@ -1732,23 +1715,24 @@ function SpaceQuickLookOverlayBody({
                       setDeletingMode('disk');
                       setDeleteError(null);
                       try {
-                        const res = await hubFetch(
+                        const result = await hubMutate<{ ok?: boolean }>(
                           `/api/space/file?path=${encodeURIComponent(activeMeta.rel)}`,
-                          { method: 'DELETE' },
+                          {
+                            method: 'DELETE',
+                            fallbackError: t('quickLook.deleteFailed'),
+                            validate: (body) =>
+                              Boolean(body && typeof body === 'object' && (body as { ok?: unknown }).ok),
+                          },
                         );
-                        const body = (await res.json().catch(() => null)) as {
-                          ok?: boolean;
-                          error?: string;
-                        } | null;
-                        if (!res.ok || !body?.ok) {
-                          setDeleteError(body?.error || t('quickLook.deleteFailed'));
+                        if (!result.ok) {
+                          setDeleteError(
+                            result.status === 0 ? t('quickLook.deleteFailed') : result.error,
+                          );
                           return;
                         }
                         setDeleteConfirmOpen(false);
                         onOutputDeleted?.(activeMeta.rel, 'disk');
                         onClose();
-                      } catch {
-                        setDeleteError(t('quickLook.deleteFailed'));
                       } finally {
                         setDeletingMode(null);
                       }

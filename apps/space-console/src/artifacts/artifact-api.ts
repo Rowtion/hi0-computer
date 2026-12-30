@@ -1,4 +1,5 @@
-import { appendViewerTokenToUrl, hubFetch } from '../lib/hub-auth';
+import { appendViewerTokenToUrl } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 import { readDocumentTheme, type DocumentTheme } from '../lib/use-document-theme';
 export {
   ARTIFACT_IFRAME_ALLOW,
@@ -180,40 +181,39 @@ export interface ArtifactApiError {
 
 export type ArtifactApiResult<T> = { ok: true; data: T } | ArtifactApiError;
 
-function makeHttpError(status: number, bodyError?: unknown, fallback?: string): ArtifactApiError {
-  const msg =
-    typeof bodyError === 'string' && bodyError.trim().length > 0
-      ? bodyError.trim()
-      : (fallback ?? `HTTP ${status}`);
-  return {
-    ok: false,
-    kind: status === 404 ? 'not_found' : 'server',
-    status,
-    error: msg,
-  };
-}
-
-function makeNetworkError(err: unknown, fallback = 'Network error'): ArtifactApiError {
-  const msg =
-    err instanceof Error && err.message.trim().length > 0 ? err.message.trim() : fallback;
-  return {
-    ok: false,
-    kind: 'network',
-    status: null,
-    error: msg,
-  };
-}
-
-async function safeHubFetch(
+async function artifactRequest<T extends Record<string, unknown>>(
   path: string,
-  init?: RequestInit,
-): Promise<{ ok: true; res: Response } | ArtifactApiError> {
-  try {
-    const res = await hubFetch(path, init);
-    return { ok: true, res };
-  } catch (err) {
-    return makeNetworkError(err);
+  options?: {
+    method?: string;
+    json?: unknown;
+    requireOk?: boolean;
+    validate?: (data: T) => boolean;
+  },
+): Promise<ArtifactApiResult<T>> {
+  const requireOk = options?.requireOk ?? true;
+  const res = await hubMutate<T>(path, {
+    method: options?.method,
+    json: options?.json,
+    validate: (parsed) => {
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return !requireOk;
+      }
+      const body = parsed as T & { ok?: unknown };
+      if (requireOk && !body.ok) return false;
+      return options?.validate ? options.validate(body) : true;
+    },
+  });
+  if (!res.ok) {
+    return res.status === 0
+      ? { ok: false, kind: 'network', status: null, error: res.error }
+      : {
+          ok: false,
+          kind: res.status === 404 ? 'not_found' : 'server',
+          status: res.status,
+          error: res.error,
+        };
   }
+  return { ok: true, data: res.data };
 }
 
 export async function getArtifactDetail(
@@ -221,17 +221,9 @@ export async function getArtifactDetail(
   version?: number,
 ): Promise<ArtifactApiResult<ArtifactDetailResponse>> {
   const qs = version && version > 0 ? `?version=${version}` : '';
-  const fetched = await safeHubFetch(`/api/artifacts/${encodeURIComponent(id)}${qs}`);
-  if (!fetched.ok) return fetched;
-  const { res } = fetched;
-  const body = (await res.json().catch(() => null)) as
-    | (ArtifactDetailResponse & { error?: string })
-    | { ok?: false; error?: string }
-    | null;
-  if (!res.ok || !body?.ok) {
-    return makeHttpError(res.status, body?.error);
-  }
-  return { ok: true, data: body };
+  return artifactRequest<ArtifactDetailResponse & Record<string, unknown>>(
+    `/api/artifacts/${encodeURIComponent(id)}${qs}`,
+  );
 }
 
 export interface ArtifactMetaPatch {
@@ -281,16 +273,8 @@ export async function patchArtifactMeta(
     }
   | ArtifactApiError
 > {
-  const fetched = await safeHubFetch(`/api/artifacts/${encodeURIComponent(id)}`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(patch),
-  });
-  if (!fetched.ok) return fetched;
-  const { res } = fetched;
-  const body = (await res.json().catch(() => null)) as {
+  const res = await artifactRequest<{
     ok?: boolean;
-    error?: string;
     artifact?: {
       title?: string;
       description?: string;
@@ -300,15 +284,16 @@ export async function patchArtifactMeta(
       archived?: boolean;
       updatedAt?: number;
     };
-  } | null;
-  if (!res.ok || !body?.ok) {
-    return makeHttpError(res.status, body?.error);
-  }
+  }>(`/api/artifacts/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    json: patch,
+  });
+  if (!res.ok) return res;
   return {
     ok: true,
-    pinned: body.artifact?.pinned,
-    archived: body.artifact?.archived,
-    artifact: body.artifact,
+    pinned: res.data.artifact?.pinned,
+    archived: res.data.artifact?.archived,
+    artifact: res.data.artifact,
   };
 }
 
@@ -316,41 +301,30 @@ export async function duplicateArtifactById(
   id: string,
   title?: string,
 ): Promise<DuplicateArtifactResult> {
-  const fetched = await safeHubFetch(`/api/artifacts/${encodeURIComponent(id)}/duplicate`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(title ? { title } : {}),
-  });
-  if (!fetched.ok) {
-    return { ok: false, error: fetched.error };
-  }
-  const { res } = fetched;
-  const body = (await res.json().catch(() => null)) as {
+  const res = await artifactRequest<{
     ok?: boolean;
     artifact?: DuplicateArtifactResult['artifact'];
     previewUrl?: string | null;
-    error?: string;
-  } | null;
-  if (!res.ok || !body?.ok || !body.artifact) {
-    return { ok: false, error: body?.error || `HTTP ${res.status}` };
+  }>(`/api/artifacts/${encodeURIComponent(id)}/duplicate`, {
+    method: 'POST',
+    json: title ? { title } : {},
+    validate: (body) => Boolean(body.artifact),
+  });
+  if (!res.ok) {
+    return { ok: false, error: res.error };
   }
   return {
     ok: true,
-    artifact: body.artifact,
-    previewUrl: body.previewUrl ?? null,
+    artifact: res.data.artifact,
+    previewUrl: res.data.previewUrl ?? null,
   };
 }
 
 export async function deleteArtifactById(id: string): Promise<ArtifactApiResult<null>> {
-  const fetched = await safeHubFetch(`/api/artifacts/${encodeURIComponent(id)}`, {
+  const res = await artifactRequest(`/api/artifacts/${encodeURIComponent(id)}`, {
     method: 'DELETE',
   });
-  if (!fetched.ok) return fetched;
-  const { res } = fetched;
-  const body = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
-  if (!res.ok || !body?.ok) {
-    return makeHttpError(res.status, body?.error);
-  }
+  if (!res.ok) return res;
   return { ok: true, data: null };
 }
 
@@ -359,12 +333,8 @@ export async function fetchArtifactSources(
   version?: number,
 ): Promise<ArtifactApiResult<{ version: number; files: ArtifactSourceFile[] }>> {
   const qs = version && version > 0 ? `?version=${version}` : '';
-  const fetched = await safeHubFetch(`/api/artifacts/${encodeURIComponent(id)}/source${qs}`);
-  if (!fetched.ok) return fetched;
-  const { res } = fetched;
-  const body = (await res.json().catch(() => null)) as {
+  const res = await artifactRequest<{
     ok?: boolean;
-    error?: string;
     version?: number;
     files?: Array<{
       path: string;
@@ -374,17 +344,15 @@ export async function fetchArtifactSources(
       text?: string;
       content?: string;
     }>;
-  } | null;
-  if (!res.ok || !body?.ok) {
-    return makeHttpError(res.status, body?.error);
-  }
-  const normalized: ArtifactSourceFile[] = (body.files ?? []).map((f) => ({
+  }>(`/api/artifacts/${encodeURIComponent(id)}/source${qs}`);
+  if (!res.ok) return res;
+  const normalized: ArtifactSourceFile[] = (res.data.files ?? []).map((f) => ({
     path: f.path,
     size: f.size,
     binary: f.binary !== undefined ? f.binary : f.isText === false,
     ...(typeof (f.text ?? f.content) === 'string' ? { text: f.text ?? f.content } : {}),
   }));
-  return { ok: true, data: { version: body.version ?? version ?? 1, files: normalized } };
+  return { ok: true, data: { version: res.data.version ?? version ?? 1, files: normalized } };
 }
 
 export async function fetchArtifactDiff(
@@ -392,20 +360,12 @@ export async function fetchArtifactDiff(
   from: number,
   to: number,
 ): Promise<ArtifactApiResult<ArtifactDiffFile[]>> {
-  const fetched = await safeHubFetch(
-    `/api/artifacts/${encodeURIComponent(id)}/diff?from=${from}&to=${to}`,
-  );
-  if (!fetched.ok) return fetched;
-  const { res } = fetched;
-  const body = (await res.json().catch(() => null)) as {
+  const res = await artifactRequest<{
     ok?: boolean;
-    error?: string;
     diffs?: ArtifactDiffFile[];
-  } | null;
-  if (!res.ok || !body?.ok) {
-    return makeHttpError(res.status, body?.error);
-  }
-  return { ok: true, data: Array.isArray(body.diffs) ? body.diffs : [] };
+  }>(`/api/artifacts/${encodeURIComponent(id)}/diff?from=${from}&to=${to}`);
+  if (!res.ok) return res;
+  return { ok: true, data: Array.isArray(res.data.diffs) ? res.data.diffs : [] };
 }
 
 export async function restoreArtifactVersion(
@@ -420,46 +380,33 @@ export async function restoreArtifactVersion(
     }
   | ArtifactApiError
 > {
-  const fetched = await safeHubFetch(`/api/artifacts/${encodeURIComponent(id)}/restore`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ version }),
-  });
-  if (!fetched.ok) return fetched;
-  const { res } = fetched;
-  const body = (await res.json().catch(() => null)) as {
+  const res = await artifactRequest<{
     ok?: boolean;
     artifact?: ArtifactDetailResponse['artifact'];
     version?: ArtifactVersionSummary;
     previewUrl?: string | null;
-    error?: string;
-  } | null;
-  if (!res.ok || !body?.ok) {
-    return makeHttpError(res.status, body?.error);
-  }
+  }>(`/api/artifacts/${encodeURIComponent(id)}/restore`, {
+    method: 'POST',
+    json: { version },
+  });
+  if (!res.ok) return res;
   return {
     ok: true,
-    artifact: body.artifact,
-    version: body.version,
-    previewUrl: body.previewUrl,
+    artifact: res.data.artifact,
+    version: res.data.version,
+    previewUrl: res.data.previewUrl,
   };
 }
 
 export async function fetchArtifactComments(
   id: string,
 ): Promise<ArtifactApiResult<ArtifactCommentThread[]>> {
-  const fetched = await safeHubFetch(`/api/artifacts/${encodeURIComponent(id)}/comments`);
-  if (!fetched.ok) return fetched;
-  const { res } = fetched;
-  const body = (await res.json().catch(() => null)) as {
+  const res = await artifactRequest<{
     ok?: boolean;
-    error?: string;
     threads?: ArtifactCommentThread[];
-  } | null;
-  if (!res.ok || !body?.ok) {
-    return makeHttpError(res.status, body?.error);
-  }
-  return { ok: true, data: Array.isArray(body.threads) ? body.threads : [] };
+  }>(`/api/artifacts/${encodeURIComponent(id)}/comments`);
+  if (!res.ok) return res;
+  return { ok: true, data: Array.isArray(res.data.threads) ? res.data.threads : [] };
 }
 
 export async function createArtifactComment(
@@ -478,23 +425,16 @@ export async function createArtifactComment(
     }
   | ArtifactApiError
 > {
-  const fetched = await safeHubFetch(`/api/artifacts/${encodeURIComponent(id)}/comments`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ op: 'create', ...input }),
-  });
-  if (!fetched.ok) return fetched;
-  const { res } = fetched;
-  const body = (await res.json().catch(() => null)) as {
+  const res = await artifactRequest<{
     ok?: boolean;
     thread?: ArtifactCommentThread;
     refinement?: { ok: boolean; error?: string };
-    error?: string;
-  } | null;
-  if (!res.ok || !body?.ok) {
-    return makeHttpError(res.status, body?.error);
-  }
-  return { ok: true, thread: body.thread, agentDispatch: body.refinement };
+  }>(`/api/artifacts/${encodeURIComponent(id)}/comments`, {
+    method: 'POST',
+    json: { op: 'create', ...input },
+  });
+  if (!res.ok) return res;
+  return { ok: true, thread: res.data.thread, agentDispatch: res.data.refinement };
 }
 
 export async function updateArtifactComment(
@@ -506,17 +446,12 @@ export async function updateArtifactComment(
     patch.reply !== undefined
       ? { op: 'reply', threadId, text: patch.reply }
       : { op: 'resolve', threadId, resolved: Boolean(patch.resolved) };
-  const fetched = await safeHubFetch(`/api/artifacts/${encodeURIComponent(id)}/comments`, {
+  const res = await artifactRequest(`/api/artifacts/${encodeURIComponent(id)}/comments`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+    json: payload,
+    requireOk: false,
   });
-  if (!fetched.ok) return fetched;
-  const { res } = fetched;
-  const body = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
-  if (!res.ok || body?.ok === false) {
-    return makeHttpError(res.status, body?.error);
-  }
+  if (!res.ok) return res;
   return { ok: true, data: null };
 }
 
@@ -524,17 +459,12 @@ export async function deleteArtifactComment(
   id: string,
   threadId: string,
 ): Promise<ArtifactApiResult<null>> {
-  const fetched = await safeHubFetch(`/api/artifacts/${encodeURIComponent(id)}/comments`, {
+  const res = await artifactRequest(`/api/artifacts/${encodeURIComponent(id)}/comments`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ op: 'delete', threadId }),
+    json: { op: 'delete', threadId },
+    requireOk: false,
   });
-  if (!fetched.ok) return fetched;
-  const { res } = fetched;
-  const body = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
-  if (!res.ok || body?.ok === false) {
-    return makeHttpError(res.status, body?.error);
-  }
+  if (!res.ok) return res;
   return { ok: true, data: null };
 }
 
@@ -546,23 +476,17 @@ export async function fetchArtifactDbDocs(
     docs: ArtifactDbDoc[];
   }>
 > {
-  const fetched = await safeHubFetch(`/api/artifacts/${encodeURIComponent(id)}/db`);
-  if (!fetched.ok) return fetched;
-  const { res } = fetched;
-  const body = (await res.json().catch(() => null)) as {
+  const res = await artifactRequest<{
     ok?: boolean;
-    error?: string;
     stats?: { docs: number; bytes: number };
     docs?: ArtifactDbDoc[];
-  } | null;
-  if (!res.ok || !body?.ok) {
-    return makeHttpError(res.status, body?.error);
-  }
+  }>(`/api/artifacts/${encodeURIComponent(id)}/db`);
+  if (!res.ok) return res;
   return {
     ok: true,
     data: {
-      stats: body.stats ?? { docs: 0, bytes: 0 },
-      docs: Array.isArray(body.docs) ? body.docs : [],
+      stats: res.data.stats ?? { docs: 0, bytes: 0 },
+      docs: Array.isArray(res.data.docs) ? res.data.docs : [],
     },
   };
 }
@@ -572,17 +496,11 @@ export async function saveArtifactDbDoc(
   path: string,
   data: Record<string, unknown>,
 ): Promise<ArtifactApiResult<null>> {
-  const fetched = await safeHubFetch(`/api/artifacts/${encodeURIComponent(id)}/db`, {
+  const res = await artifactRequest(`/api/artifacts/${encodeURIComponent(id)}/db`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ op: 'set', path, data }),
+    json: { op: 'set', path, data },
   });
-  if (!fetched.ok) return fetched;
-  const { res } = fetched;
-  const body = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
-  if (!res.ok || !body?.ok) {
-    return makeHttpError(res.status, body?.error);
-  }
+  if (!res.ok) return res;
   return { ok: true, data: null };
 }
 
@@ -591,17 +509,12 @@ export async function deleteArtifactDbDoc(
   path?: string,
 ): Promise<ArtifactApiResult<null>> {
   const payload = path ? { op: 'delete', path } : { op: 'clear' };
-  const fetched = await safeHubFetch(`/api/artifacts/${encodeURIComponent(id)}/db`, {
+  const res = await artifactRequest(`/api/artifacts/${encodeURIComponent(id)}/db`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+    json: payload,
+    requireOk: false,
   });
-  if (!fetched.ok) return fetched;
-  const { res } = fetched;
-  const body = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
-  if (!res.ok || body?.ok === false) {
-    return makeHttpError(res.status, body?.error);
-  }
+  if (!res.ok) return res;
   return { ok: true, data: null };
 }
 
@@ -609,39 +522,29 @@ export async function toggleArtifactLanShare(
   id: string,
   enabled: boolean,
 ): Promise<ArtifactApiResult<ArtifactLanShareState>> {
-  const fetched = await safeHubFetch(`/api/artifacts/${encodeURIComponent(id)}/lan`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ on: enabled }),
-  });
-  if (!fetched.ok) return fetched;
-  const { res } = fetched;
-  const body = (await res.json().catch(() => null)) as {
+  const res = await artifactRequest<{
     ok?: boolean;
-    error?: string;
     lan?: ArtifactLanShareState;
-  } | null;
-  if (!res.ok || !body?.ok || !body.lan) {
-    return makeHttpError(res.status, body?.error);
-  }
-  return { ok: true, data: body.lan };
+  }>(`/api/artifacts/${encodeURIComponent(id)}/lan`, {
+    method: 'POST',
+    json: { on: enabled },
+    validate: (body) => Boolean(body.lan),
+  });
+  if (!res.ok) return res;
+  return { ok: true, data: res.data.lan! };
 }
 
 export async function getArtifactPublicShare(
   id: string,
 ): Promise<ArtifactApiResult<ArtifactPublicShareState>> {
-  const fetched = await safeHubFetch(`/api/artifacts/${encodeURIComponent(id)}/public-share`);
-  if (!fetched.ok) return fetched;
-  const { res } = fetched;
-  const body = (await res.json().catch(() => null)) as {
+  const res = await artifactRequest<{
     ok?: boolean;
-    error?: string;
     publicShare?: ArtifactPublicShareState;
-  } | null;
-  if (!res.ok || !body?.ok || !body.publicShare) {
-    return makeHttpError(res.status, body?.error);
-  }
-  return { ok: true, data: body.publicShare };
+  }>(`/api/artifacts/${encodeURIComponent(id)}/public-share`, {
+    validate: (body) => Boolean(body.publicShare),
+  });
+  if (!res.ok) return res;
+  return { ok: true, data: res.data.publicShare! };
 }
 
 export async function mutateArtifactPublicShare(
@@ -652,22 +555,16 @@ export async function mutateArtifactPublicShare(
     endpoint?: string;
   },
 ): Promise<{ ok: true; publicShare: ArtifactPublicShareState } | ArtifactApiError> {
-  const fetched = await safeHubFetch(`/api/artifacts/${encodeURIComponent(id)}/public-share`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  if (!fetched.ok) return fetched;
-  const { res } = fetched;
-  const body = (await res.json().catch(() => null)) as {
+  const res = await artifactRequest<{
     ok?: boolean;
-    error?: string;
     publicShare?: ArtifactPublicShareState;
-  } | null;
-  if (!res.ok || !body?.ok || !body.publicShare) {
-    return makeHttpError(res.status, body?.error);
-  }
-  return { ok: true, publicShare: body.publicShare };
+  }>(`/api/artifacts/${encodeURIComponent(id)}/public-share`, {
+    method: 'POST',
+    json: payload,
+    validate: (body) => Boolean(body.publicShare),
+  });
+  if (!res.ok) return res;
+  return { ok: true, publicShare: res.data.publicShare! };
 }
 
 export function getArtifactExportUrl(
@@ -707,25 +604,21 @@ export async function fetchArtifactReference(
   | ArtifactApiError
 > {
   const qs = version && version > 0 ? `?version=${version}` : '';
-  const fetched = await safeHubFetch(`/api/artifacts/${encodeURIComponent(id)}/reference${qs}`);
-  if (!fetched.ok) return fetched;
-  const { res } = fetched;
-  const body = (await res.json().catch(() => null)) as {
+  const res = await artifactRequest<{
     ok?: boolean;
-    error?: string;
     markdown?: string;
     explicit?: boolean;
     tokens?: number;
     filename?: string;
-  } | null;
-  if (!res.ok || !body?.ok || typeof body.markdown !== 'string') {
-    return makeHttpError(res.status, body?.error);
-  }
+  }>(`/api/artifacts/${encodeURIComponent(id)}/reference${qs}`, {
+    validate: (body) => typeof body.markdown === 'string',
+  });
+  if (!res.ok) return res;
   return {
     ok: true,
-    markdown: body.markdown,
-    explicit: body.explicit,
-    tokens: body.tokens,
-    filename: body.filename,
+    markdown: res.data.markdown!,
+    explicit: res.data.explicit,
+    tokens: res.data.tokens,
+    filename: res.data.filename,
   };
 }

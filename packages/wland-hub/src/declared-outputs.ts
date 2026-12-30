@@ -1,21 +1,9 @@
 import { randomBytes } from 'node:crypto';
-import {
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  promises as fsPromises,
-  readFileSync,
-  renameSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs';
+import { promises as fsPromises } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import type { OutputOwnerInfo, WorkspaceOutputItem } from './activity.js';
 import {
   resolveExistingSafeSpacePathAsync,
-  resolveExistingSafeSpacePathSync,
-  resolveSafeSpacePath,
   resolveSafeSpacePathAsync,
   type LinkedHostFolder,
 } from './space-config.js';
@@ -121,7 +109,6 @@ export class DeclaredOutputsStore {
   private readonly records = new Map<string, DeclaredOutputRecord>();
   private loadedSpaceDir: string | null | undefined = undefined;
   private spaceGeneration = 0;
-  private syncPersistVersion = 0;
   private persistQueue: Promise<void> = Promise.resolve();
   private readonly getSpaceDir: () => string | undefined;
 
@@ -132,20 +119,6 @@ export class DeclaredOutputsStore {
   private getNormalizedSpaceDir(): string | null {
     const dir = this.getSpaceDir();
     return dir && dir.trim() ? dir : null;
-  }
-
-  private getStoreFilePath(): string | null {
-    const dir = this.getNormalizedSpaceDir();
-    if (!dir) return null;
-    const hi0Dir = join(dir, '.hi0');
-    const storeFile = join(hi0Dir, 'outputs.json');
-    try {
-      if (existsSync(hi0Dir) && lstatSync(hi0Dir).isSymbolicLink()) return null;
-      if (existsSync(storeFile) && lstatSync(storeFile).isSymbolicLink()) return null;
-    } catch {
-      return null;
-    }
-    return storeFile;
   }
 
   private async getStoreFilePathAsync(dir: string): Promise<string | null> {
@@ -228,25 +201,6 @@ export class DeclaredOutputsStore {
     return parsed;
   }
 
-  private ensureLoaded(): void {
-    const normalizedDir = this.getNormalizedSpaceDir();
-    if (normalizedDir === this.loadedSpaceDir) return;
-    this.loadedSpaceDir = normalizedDir;
-    this.spaceGeneration += 1;
-    this.records.clear();
-    if (!normalizedDir) return;
-    const target = this.getStoreFilePath();
-    if (!target || !existsSync(target)) return;
-    try {
-      const parsed = this.parsePersistedRecords(readFileSync(target, 'utf8'));
-      for (const rec of parsed) {
-        this.records.set(rec.relPath, rec);
-      }
-    } catch {
-      // Ignore unreadable registry file; will rewrite cleanly on next declare
-    }
-  }
-
   private async ensureLoadedAsync(): Promise<void> {
     const normalizedDir = this.getNormalizedSpaceDir();
     if (normalizedDir === this.loadedSpaceDir) return;
@@ -293,41 +247,12 @@ export class DeclaredOutputsStore {
     };
   }
 
-  private persist(): void {
-    this.syncPersistVersion += 1;
-    const target = this.getStoreFilePath();
-    if (!target) return;
-    let tmpPath: string | null = null;
-    try {
-      const parentDir = dirname(target);
-      mkdirSync(parentDir, { recursive: true });
-      if (lstatSync(parentDir).isSymbolicLink()) return;
-      const payload = this.buildPersistedPayload();
-      // Atomic temp-file + rename never follows a symlink planted at outputs.json
-      tmpPath = `${target}.${randomBytes(6).toString('hex')}.tmp`;
-      writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' });
-      renameSync(tmpPath, target);
-      tmpPath = null;
-    } catch {
-      if (tmpPath) {
-        try {
-          rmSync(tmpPath, { force: true });
-        } catch {
-          // Ignore cleanup error
-        }
-      }
-      // Non-fatal persistence error
-    }
-  }
-
   private isPersistTargetStillCurrent(
     expectedSpaceDir: string,
     expectedGeneration: number,
-    expectedSyncPersistVersion: number,
   ): boolean {
     return (
       this.spaceGeneration === expectedGeneration &&
-      this.syncPersistVersion === expectedSyncPersistVersion &&
       this.loadedSpaceDir === expectedSpaceDir &&
       this.getNormalizedSpaceDir() === expectedSpaceDir
     );
@@ -336,15 +261,14 @@ export class DeclaredOutputsStore {
   private async persistAsync(
     expectedSpaceDir: string,
     expectedGeneration: number,
-    expectedSyncPersistVersion: number,
     payload: PersistedDeclaredOutputsFile,
   ): Promise<void> {
-    if (!this.isPersistTargetStillCurrent(expectedSpaceDir, expectedGeneration, expectedSyncPersistVersion)) {
+    if (!this.isPersistTargetStillCurrent(expectedSpaceDir, expectedGeneration)) {
       return;
     }
     const target = await this.getWritableStoreFilePathAsync(expectedSpaceDir);
     if (!target) return;
-    if (!this.isPersistTargetStillCurrent(expectedSpaceDir, expectedGeneration, expectedSyncPersistVersion)) {
+    if (!this.isPersistTargetStillCurrent(expectedSpaceDir, expectedGeneration)) {
       return;
     }
     let tmpPath: string | null = null;
@@ -352,7 +276,7 @@ export class DeclaredOutputsStore {
       const parentDir = dirname(target);
       await fsPromises.mkdir(parentDir, { recursive: true });
       if ((await fsPromises.lstat(parentDir)).isSymbolicLink()) return;
-      if (!this.isPersistTargetStillCurrent(expectedSpaceDir, expectedGeneration, expectedSyncPersistVersion)) {
+      if (!this.isPersistTargetStillCurrent(expectedSpaceDir, expectedGeneration)) {
         return;
       }
       // Atomic temp-file + rename never follows a symlink planted at outputs.json
@@ -361,7 +285,7 @@ export class DeclaredOutputsStore {
         encoding: 'utf8',
         flag: 'wx',
       });
-      if (!this.isPersistTargetStillCurrent(expectedSpaceDir, expectedGeneration, expectedSyncPersistVersion)) {
+      if (!this.isPersistTargetStillCurrent(expectedSpaceDir, expectedGeneration)) {
         await fsPromises.rm(tmpPath, { force: true }).catch(() => {});
         tmpPath = null;
         return;
@@ -380,111 +304,13 @@ export class DeclaredOutputsStore {
     const expectedSpaceDir = this.loadedSpaceDir;
     if (!expectedSpaceDir) return Promise.resolve();
     const expectedGeneration = this.spaceGeneration;
-    const expectedSyncPersistVersion = this.syncPersistVersion;
     const payload = this.buildPersistedPayload();
     const next = this.persistQueue.then(
-      () => this.persistAsync(expectedSpaceDir, expectedGeneration, expectedSyncPersistVersion, payload),
-      () => this.persistAsync(expectedSpaceDir, expectedGeneration, expectedSyncPersistVersion, payload),
+      () => this.persistAsync(expectedSpaceDir, expectedGeneration, payload),
+      () => this.persistAsync(expectedSpaceDir, expectedGeneration, payload),
     );
     this.persistQueue = next;
     return next;
-  }
-
-  /**
-   * Upsert one or more Agent-declared deliverables.
-   * Re-declaring the same path preserves `createdAtMs` and updates `title` & `updatedAtMs`.
-   */
-  declareOutputs(
-    inputs: readonly DeclaredOutputInput[],
-    meta: {
-      owner?: OutputOwnerInfo;
-      sessionId?: string;
-      turnId?: string;
-      now?: number;
-      wsRoot?: string;
-      extraRoots?: readonly LinkedHostFolder[];
-    } = {},
-  ): DeclaredOutputRecord[] {
-    this.ensureLoaded();
-    const now = meta.now ?? Date.now();
-    const recorded: DeclaredOutputRecord[] = [];
-
-    for (const item of inputs) {
-      if (!item || typeof item.path !== 'string') continue;
-      const norm = normalizeDeclaredOutputPath(item.path);
-      if (!norm) continue;
-
-      // Verify path resolves safely inside workspace or active host/linked roots (if wsRoot available)
-      let diskSize = 0;
-      let diskMtimeMs = 0;
-      if (meta.wsRoot) {
-        try {
-          const abs = resolveSafeSpacePath(meta.wsRoot, norm.relPath, meta.extraRoots ?? []);
-          if (existsSync(abs)) {
-            const st = statSync(abs);
-            if (st.isDirectory()) continue; // Outputs Library holds deliverable files, not folders
-            diskSize = st.size;
-            diskMtimeMs = st.mtimeMs;
-          }
-        } catch {
-          // Reject unsafe escaping paths
-          continue;
-        }
-      }
-
-      const name = basename(norm.relPath);
-      const cleanTitle =
-        typeof item.title === 'string' && item.title.trim()
-          ? item.title.replace(/\s+/g, ' ').trim().slice(0, 96)
-          : deriveFallbackTitle(name);
-
-      const existing = this.records.get(norm.relPath);
-      const createdAtMs = existing?.createdAtMs ?? now;
-      const updatedAtMs = Math.max(now, diskMtimeMs || 0);
-
-      const next: DeclaredOutputRecord = {
-        relPath: norm.relPath,
-        path: norm.canonicalPath,
-        name,
-        title: cleanTitle,
-        createdAtMs,
-        updatedAtMs,
-        ...(meta.owner?.userId
-          ? {
-              ownerUserId: meta.owner.userId,
-              ownerDisplayName: meta.owner.displayName,
-              ownerColor: meta.owner.color,
-            }
-          : existing?.ownerUserId
-            ? {
-                ownerUserId: existing.ownerUserId,
-                ownerDisplayName: existing.ownerDisplayName,
-                ownerColor: existing.ownerColor,
-              }
-            : {}),
-        ...(meta.sessionId ? { sessionId: meta.sessionId } : existing?.sessionId ? { sessionId: existing.sessionId } : {}),
-        ...(meta.turnId ? { turnId: meta.turnId } : existing?.turnId ? { turnId: existing.turnId } : {}),
-      };
-
-      // Suppress unused local lint warning for diskSize while keeping stat check intact
-      void diskSize;
-      this.records.set(norm.relPath, next);
-      recorded.push(next);
-    }
-
-    if (recorded.length > 0) {
-      // Cap total stored records
-      if (this.records.size > MAX_DECLARED_OUTPUTS) {
-        const sorted = Array.from(this.records.values()).sort((a, b) => b.updatedAtMs - a.updatedAtMs);
-        this.records.clear();
-        for (const rec of sorted.slice(0, MAX_DECLARED_OUTPUTS)) {
-          this.records.set(rec.relPath, rec);
-        }
-      }
-      this.persist();
-    }
-
-    return recorded;
   }
 
   /**
@@ -609,20 +435,6 @@ export class DeclaredOutputsStore {
   }
 
   /**
-   * Remove a deliverable from the Outputs Library display registry (never deletes the disk file).
-   */
-  remove(rawPath: string): boolean {
-    this.ensureLoaded();
-    const norm = normalizeDeclaredOutputPath(rawPath);
-    if (!norm) return false;
-    const deleted = this.records.delete(norm.relPath);
-    if (deleted) {
-      this.persist();
-    }
-    return deleted;
-  }
-
-  /**
    * Asynchronously remove a deliverable from the Outputs Library display registry (never deletes the disk file).
    */
   async removeAsync(rawPath: string): Promise<boolean> {
@@ -634,16 +446,6 @@ export class DeclaredOutputsStore {
       await this.enqueuePersistAsync();
     }
     return deleted;
-  }
-
-  /**
-   * Clear all declared deliverables from the registry.
-   */
-  clear(): void {
-    this.ensureLoaded();
-    if (this.records.size === 0) return;
-    this.records.clear();
-    this.persist();
   }
 
   /**
@@ -680,52 +482,6 @@ export class DeclaredOutputsStore {
       ownerColor: freshOwner?.color ?? rec.ownerColor,
       ...(rec.sessionId ? { sessionId: rec.sessionId } : {}),
     };
-  }
-
-  /**
-   * List declared deliverables enriched with live disk size and modification timestamp.
-   * Entries whose underlying file no longer exists on disk are omitted.
-   */
-  list(
-    wsRoot: string | undefined,
-    extraRoots: readonly LinkedHostFolder[] = [],
-    resolveUserById?: (userId: string) => OutputOwnerInfo | null,
-    limit = 120,
-  ): WorkspaceOutputItem[] {
-    this.ensureLoaded();
-    if (this.records.size === 0) return [];
-
-    const maxItems = Math.max(1, limit);
-    const ordered = Array.from(this.records.values()).sort((a, b) => b.createdAtMs - a.createdAtMs);
-    const items: WorkspaceOutputItem[] = [];
-    const canonicalRootCache = wsRoot ? new Map<string, string | null>() : undefined;
-
-    for (const rec of ordered) {
-      let size = 0;
-      let mtimeMs = rec.updatedAtMs;
-      if (wsRoot) {
-        const abs = resolveExistingSafeSpacePathSync(
-          wsRoot,
-          rec.relPath,
-          extraRoots,
-          canonicalRootCache,
-        );
-        if (!abs) continue;
-        try {
-          const st = statSync(abs);
-          if (st.isDirectory()) continue;
-          size = st.size;
-          mtimeMs = Math.max(rec.updatedAtMs, st.mtimeMs);
-        } catch {
-          continue;
-        }
-      }
-
-      items.push(this.buildOutputItem(rec, size, mtimeMs, resolveUserById));
-      if (items.length >= maxItems) break;
-    }
-
-    return items;
   }
 
   /**

@@ -217,14 +217,14 @@ export function parseDelimitedRowsBounded(
   };
 }
 
-export function parseDelimitedRows(text: string, delimiter: ',' | '\t', maxRows = 100): string[][] {
-  return parseDelimitedRowsBounded(text, delimiter, maxRows).rows;
-}
-
 export interface SnippetHighlightSegment {
   text: string;
   match: boolean;
 }
+
+const CJK_RUN_RE =
+  /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]+/g;
+const LATIN_TOKEN_RE = /[A-Za-z0-9][A-Za-z0-9_.-]{0,47}/g;
 
 export function splitSnippetHighlights(
   snippet: string,
@@ -234,7 +234,25 @@ export function splitSnippetHighlights(
   const cleanQuery = query.trim().slice(0, 200);
   if (!cleanQuery) return [{ text: snippet, match: false }];
 
-  const rawTerms = [cleanQuery, ...cleanQuery.split(/\s+/).filter(Boolean)];
+  const rawTerms: string[] = [cleanQuery, ...cleanQuery.split(/\s+/).filter(Boolean)];
+  for (const match of cleanQuery.matchAll(LATIN_TOKEN_RE)) {
+    const tok = (match[0] ?? '').replace(/^[._-]+|[._-]+$/g, '');
+    if (tok.length >= 1) rawTerms.push(tok);
+  }
+  for (const match of cleanQuery.matchAll(CJK_RUN_RE)) {
+    const run = match[0] ?? '';
+    if (!run) continue;
+    rawTerms.push(run);
+    const chars = Array.from(run);
+    if (chars.length === 1) {
+      rawTerms.push(chars[0]!);
+    } else {
+      for (let i = 0; i < chars.length - 1; i += 1) {
+        rawTerms.push(`${chars[i]!}${chars[i + 1]!}`);
+      }
+    }
+  }
+
   const uniqueTerms: string[] = [];
   const seen = new Set<string>();
   for (const term of rawTerms) {
@@ -242,7 +260,7 @@ export function splitSnippetHighlights(
     if (!key || seen.has(key)) continue;
     seen.add(key);
     uniqueTerms.push(term);
-    if (uniqueTerms.length >= 16) break;
+    if (uniqueTerms.length >= 32) break;
   }
   if (uniqueTerms.length === 0) return [{ text: snippet, match: false }];
 
