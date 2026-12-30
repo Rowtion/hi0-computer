@@ -60,7 +60,7 @@ function isSharedCoreModule(normalized: string, id: string, meta: { getModuleInf
       normalized,
     ) ||
     /\/src\/stores\/(approvals-store|hub-status-store|mcp-clients-store)\.ts$/.test(normalized) ||
-    /\/src\/(wallpapers|app-catalog|ui\/live-announcer|onboarding\/voice-bootstrap-state|onboarding\/ai-agents|artifacts\/artifact-url-helpers|agent-island\/needs-you-count|settings\/diagnostics-links)\.(ts|tsx)$/.test(
+    /\/src\/(wallpapers|app-catalog|window-layout|ui\/live-announcer|onboarding\/voice-bootstrap-state|onboarding\/ai-agents|artifacts\/artifact-url-helpers|agent-island\/needs-you-count|settings\/diagnostics-links)\.(ts|tsx)$/.test(
       normalized,
     )
   );
@@ -72,10 +72,7 @@ function resolveManualChunk(id: string, meta: { getModuleInfo: GetModuleInfo }):
     return 'shared-core';
   }
   if (!normalized.includes('/node_modules/')) {
-    if (
-      normalized.includes('/src/WlandStage.tsx') ||
-      normalized.includes('/src/window-layout.ts')
-    ) {
+    if (normalized.includes('/src/WlandStage.tsx')) {
       return 'space-stage';
     }
     if (

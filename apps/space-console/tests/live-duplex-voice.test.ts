@@ -2963,6 +2963,362 @@ test('LoopbackWebRtcPcmSink parallelizes WebRTC loopback and AudioWorklet setup,
   }
 });
 
+test('LoopbackWebRtcPcmSink falls back after sustained disconnected grace period, cancels on transient recovery, handles connectionState failures, and clears timer on dispose', async () => {
+  const { LoopbackWebRtcPcmSink } = await import('../src/managed-agent/live-audio-output');
+
+  const g = globalThis as unknown as {
+    AudioWorkletNode?: unknown;
+    RTCPeerConnection?: unknown;
+    document?: unknown;
+    MediaStream?: unknown;
+  };
+  const prevAudioWorkletNode = g.AudioWorkletNode;
+  const prevRtcPeerConnection = g.RTCPeerConnection;
+  const prevDocument = g.document;
+  const prevMediaStream = g.MediaStream;
+
+  const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+  interface MockAudioEl {
+    autoplay: boolean;
+    playsInline?: boolean;
+    muted: boolean;
+    volume: number;
+    srcObject: unknown;
+    style: Record<string, string>;
+    paused: boolean;
+    removed: boolean;
+    setAttribute: (k: string, v: string) => void;
+    play: () => Promise<void>;
+    pause: () => void;
+    remove: () => void;
+  }
+
+  interface MockPcInstance {
+    signalingState: string;
+    iceConnectionState: string;
+    connectionState: string;
+    closed: boolean;
+    onicecandidate: ((ev: { candidate: unknown }) => void) | null;
+    oniceconnectionstatechange: (() => void) | null;
+    onconnectionstatechange: (() => void) | null;
+    ontrack: ((ev: { track: unknown; streams?: unknown[] }) => void) | null;
+    addTrack: (track: unknown, stream: unknown) => void;
+    createOffer: () => Promise<{ type: string; sdp: string }>;
+    createAnswer: () => Promise<{ type: string; sdp: string }>;
+    setLocalDescription: (desc: unknown) => Promise<void>;
+    setRemoteDescription: (desc: { type?: string }) => Promise<void>;
+    addIceCandidate: (cand: unknown) => Promise<void>;
+    close: () => void;
+  }
+
+  const createConnectedLoopback = async (graceMs = 60) => {
+    const createdPcs: MockPcInstance[] = [];
+    const createdAudioEls: MockAudioEl[] = [];
+    const analyserConnections: unknown[] = [];
+    let stoppedTracks = 0;
+
+    const destination = { kind: 'ctx.destination' };
+    const mediaTrack = {
+      kind: 'audio',
+      stopped: false,
+      stop: () => {
+        if (!mediaTrack.stopped) {
+          mediaTrack.stopped = true;
+          stoppedTracks += 1;
+        }
+      },
+    };
+    const mediaDest = {
+      kind: 'mediaDest',
+      stream: {
+        getAudioTracks: () => [mediaTrack],
+        getTracks: () => [mediaTrack],
+      },
+    };
+
+    const rawCtx = {
+      state: 'running' as AudioContextState,
+      currentTime: 1.0,
+      destination,
+      audioWorklet: {
+        addModule: async () => undefined,
+      },
+      resume: async () => undefined,
+      createMediaStreamDestination: () => mediaDest,
+      createGain: () => ({
+        gain: { value: 1.0, setTargetAtTime: () => undefined },
+        connect: () => undefined,
+        disconnect: () => undefined,
+      }),
+      createAnalyser: () => ({
+        fftSize: 256,
+        smoothingTimeConstant: 0.5,
+        connect: (target: unknown) => {
+          analyserConnections.push(target);
+        },
+        disconnect: () => undefined,
+        getFloatTimeDomainData: (arr: Float32Array) => arr.fill(0),
+      }),
+      createBuffer: (_ch: number, len: number, rate: number) => {
+        const data = new Float32Array(len);
+        return { duration: len / rate, getChannelData: () => data };
+      },
+      createBufferSource: () => ({
+        buffer: null as { duration: number; getChannelData: () => Float32Array } | null,
+        onended: null as (() => void) | null,
+        connect: () => undefined,
+        disconnect: () => undefined,
+        start: () => undefined,
+        stop: () => undefined,
+      }),
+    };
+
+    g.document = {
+      body: {
+        appendChild: (el: MockAudioEl) => el,
+      },
+      createElement: () => {
+        const el: MockAudioEl = {
+          autoplay: false,
+          muted: false,
+          volume: 1,
+          srcObject: null,
+          style: {},
+          paused: false,
+          removed: false,
+          setAttribute: () => undefined,
+          play: async () => undefined,
+          pause: () => {
+            el.paused = true;
+          },
+          remove: () => {
+            el.removed = true;
+          },
+        };
+        createdAudioEls.push(el);
+        return el;
+      },
+    };
+
+    g.MediaStream = class MockMediaStream {
+      tracks: unknown[];
+      constructor(tracks: unknown[] = []) {
+        this.tracks = tracks;
+      }
+    };
+
+    let resolveSdpReady!: () => void;
+    const sdpReady = new Promise<void>((resolve) => {
+      resolveSdpReady = resolve;
+    });
+
+    g.RTCPeerConnection = class MockRTCPeerConnection implements MockPcInstance {
+      signalingState = 'stable';
+      iceConnectionState = 'new';
+      connectionState = 'new';
+      closed = false;
+      onicecandidate: ((ev: { candidate: unknown }) => void) | null = null;
+      oniceconnectionstatechange: (() => void) | null = null;
+      onconnectionstatechange: (() => void) | null = null;
+      ontrack: ((ev: { track: unknown; streams?: unknown[] }) => void) | null = null;
+
+      constructor() {
+        createdPcs.push(this);
+      }
+      addTrack() {}
+      async createOffer() {
+        return { type: 'offer', sdp: 'v=0' };
+      }
+      async createAnswer() {
+        return { type: 'answer', sdp: 'v=0' };
+      }
+      async setLocalDescription() {}
+      async setRemoteDescription(desc: { type?: string }) {
+        if (desc?.type === 'answer') {
+          resolveSdpReady();
+        }
+      }
+      async addIceCandidate() {}
+      close() {
+        this.closed = true;
+        this.signalingState = 'closed';
+        this.iceConnectionState = 'closed';
+        this.connectionState = 'closed';
+      }
+    };
+
+    g.AudioWorkletNode = class MockAudioWorkletNode {
+      port = {
+        onmessage: null as ((ev: MessageEvent) => void) | null,
+        postMessage: () => undefined,
+      };
+      connect() {}
+      disconnect() {}
+    };
+
+    const sink = new LoopbackWebRtcPcmSink({
+      audioCtx: rawCtx as unknown as AudioContext,
+      initialVolume: 0.8,
+      iceDisconnectedGraceMs: graceMs,
+    });
+    const initPromise = sink.init();
+    await sdpReady;
+
+    const [pc1, pc2] = createdPcs;
+    assert.ok(pc1 && pc2, 'both loopback RTCPeerConnections must exist');
+    pc2.ontrack?.({ track: mediaTrack, streams: [mediaDest.stream] });
+    pc1.iceConnectionState = 'connected';
+    pc2.iceConnectionState = 'connected';
+    pc1.connectionState = 'connected';
+    pc2.connectionState = 'connected';
+    pc1.oniceconnectionstatechange?.();
+
+    const route = await initPromise;
+    assert.equal(route, 'webrtc_loopback');
+    assert.equal(sink.route, 'webrtc_loopback');
+    assert.deepEqual(analyserConnections, [mediaDest]);
+
+    return {
+      sink,
+      pc1,
+      pc2,
+      createdAudioEls,
+      analyserConnections,
+      mediaDest,
+      destination,
+      getStoppedTracks: () => stoppedTracks,
+    };
+  };
+
+  try {
+    // 1. Sustained `disconnected` state promotes to `direct_destination` after the grace window
+    {
+      const h = await createConnectedLoopback(60);
+      h.pc1.iceConnectionState = 'disconnected';
+      h.pc1.oniceconnectionstatechange?.();
+
+      // Still on webrtc_loopback before grace window elapses
+      assert.equal(h.sink.route, 'webrtc_loopback');
+      assert.deepEqual(h.analyserConnections, [h.mediaDest]);
+
+      await sleep(110);
+
+      assert.equal(h.sink.route, 'direct_destination');
+      assert.deepEqual(h.analyserConnections, [h.mediaDest, h.destination]);
+      assert.equal(h.pc1.closed, true);
+      assert.equal(h.pc2.closed, true);
+      assert.equal(h.pc1.oniceconnectionstatechange, null);
+      assert.equal(h.pc1.onconnectionstatechange, null);
+      assert.equal(h.pc2.oniceconnectionstatechange, null);
+      assert.equal(h.pc2.onconnectionstatechange, null);
+      assert.equal(h.createdAudioEls[0]!.removed, true);
+      assert.equal(h.getStoppedTracks(), 1);
+      h.sink.dispose();
+    }
+
+    // 2. Transient `disconnected` recovery on both peers cancels the timer and preserves `webrtc_loopback`
+    {
+      const h = await createConnectedLoopback(80);
+      h.pc2.iceConnectionState = 'disconnected';
+      h.pc2.oniceconnectionstatechange?.();
+      assert.equal(h.sink.route, 'webrtc_loopback');
+
+      await sleep(25);
+      h.pc2.iceConnectionState = 'completed';
+      h.pc2.oniceconnectionstatechange?.();
+
+      await sleep(110);
+      assert.equal(h.sink.route, 'webrtc_loopback');
+      assert.deepEqual(h.analyserConnections, [h.mediaDest]);
+      assert.equal(h.pc1.closed, false);
+      assert.equal(h.pc2.closed, false);
+      h.sink.dispose();
+    }
+
+    // 3. Partial recovery (pc1 recovers while pc2 remains disconnected) does NOT cancel fallback
+    {
+      const h = await createConnectedLoopback(70);
+      h.pc1.iceConnectionState = 'disconnected';
+      h.pc2.connectionState = 'disconnected';
+      h.pc1.oniceconnectionstatechange?.();
+
+      await sleep(20);
+      h.pc1.iceConnectionState = 'connected';
+      h.pc1.oniceconnectionstatechange?.();
+
+      await sleep(100);
+      assert.equal(h.sink.route, 'direct_destination');
+      assert.deepEqual(h.analyserConnections, [h.mediaDest, h.destination]);
+      h.sink.dispose();
+    }
+
+    // 4. Immediate fallback when `connectionState` enters `failed` or `closed`
+    for (const terminalState of ['failed', 'closed'] as const) {
+      const h = await createConnectedLoopback(200);
+      // Start a disconnected timer first, then immediately fail/close via connectionState
+      h.pc1.connectionState = 'disconnected';
+      h.pc1.onconnectionstatechange?.();
+      assert.equal(h.sink.route, 'webrtc_loopback');
+
+      h.pc2.connectionState = terminalState;
+      h.pc2.onconnectionstatechange?.();
+
+      assert.equal(
+        h.sink.route,
+        'direct_destination',
+        `connectionState=${terminalState} must promote immediately without waiting for grace timer`,
+      );
+      assert.deepEqual(h.analyserConnections, [h.mediaDest, h.destination]);
+      assert.equal(h.pc1.closed, true);
+      assert.equal(h.pc2.closed, true);
+      h.sink.dispose();
+    }
+
+    // 5. `dispose()` cancels pending disconnect grace timer and never reconnects analyser to destination
+    {
+      const h = await createConnectedLoopback(60);
+      h.pc1.connectionState = 'disconnected';
+      h.pc1.onconnectionstatechange?.();
+      assert.equal(h.sink.route, 'webrtc_loopback');
+
+      h.sink.dispose();
+      assert.equal(h.pc1.oniceconnectionstatechange, null);
+      assert.equal(h.pc1.onconnectionstatechange, null);
+      assert.equal(h.pc2.oniceconnectionstatechange, null);
+      assert.equal(h.pc2.onconnectionstatechange, null);
+
+      await sleep(110);
+      assert.deepEqual(
+        h.analyserConnections,
+        [h.mediaDest],
+        'disposed sink must not promote to direct_destination after grace timer window',
+      );
+    }
+  } finally {
+    if (prevAudioWorkletNode === undefined) {
+      delete g.AudioWorkletNode;
+    } else {
+      g.AudioWorkletNode = prevAudioWorkletNode;
+    }
+    if (prevRtcPeerConnection === undefined) {
+      delete g.RTCPeerConnection;
+    } else {
+      g.RTCPeerConnection = prevRtcPeerConnection;
+    }
+    if (prevDocument === undefined) {
+      delete g.document;
+    } else {
+      g.document = prevDocument;
+    }
+    if (prevMediaStream === undefined) {
+      delete g.MediaStream;
+    } else {
+      g.MediaStream = prevMediaStream;
+    }
+  }
+});
+
 test('useLiveDuplexVoice assigns fallbackSinkRef after sink.init() and clears preSinkOutputQueueRef on audio.barge_in', async () => {
   const { readFileSync } = await import('node:fs');
   const { resolve } = await import('node:path');
@@ -9121,6 +9477,124 @@ test('useLiveDuplexVoice reconciles live.output attribution, reconnect voice/ses
       );
       hook.stop();
     }
+
+    // 3. Mid-connect completeBootstrap delivers bootstrap.complete with userTranscript before session.switch on open,
+    //    retries after transient send failure on live.ready, and omits ?bootstrap=1 after reconnect backoff exit
+    {
+      sockets = [];
+      let capturedHook: ReturnType<typeof useLiveDuplexVoice> | null = null;
+      function EarlyExitHarness() {
+        capturedHook = useLiveDuplexVoice({ sessionId: 'msess_desktop_main', configured: true });
+        return null;
+      }
+      renderToStaticMarkup(
+        React.createElement(I18nProvider, null, React.createElement(EarlyExitHarness)),
+      );
+      assert.ok(capturedHook);
+      const hook = capturedHook as ReturnType<typeof useLiveDuplexVoice>;
+      activeHooks.push(hook);
+
+      // (a) Mid-connect exit while WebSocket is CONNECTING
+      void hook.start(undefined, { bootstrap: true, silent: true });
+      assert.equal(sockets.length, 1);
+      const bootSocket = sockets[0]!;
+      assert.equal(new URL(bootSocket.url).searchParams.get('bootstrap'), '1');
+      assert.equal(bootSocket.readyState, FakeWebSocket.CONNECTING);
+
+      hook.completeBootstrap({ userTranscript: 'Show my desktop notes' });
+      // Follow-up completeBootstrap() without transcript must preserve the pending transcript
+      hook.completeBootstrap();
+      assert.equal(bootSocket.sent.length, 0, 'Nothing sent while socket is still CONNECTING');
+
+      bootSocket.simulateOpen();
+      const parsedFrames = bootSocket.sent.map((raw) => JSON.parse(raw) as Record<string, unknown>);
+      const completeIdx = parsedFrames.findIndex((f) => f.type === 'bootstrap.complete');
+      const switchIdx = parsedFrames.findIndex((f) => f.type === 'session.switch');
+      assert.ok(completeIdx >= 0, 'bootstrap.complete must be delivered on open');
+      assert.ok(switchIdx > completeIdx, 'bootstrap.complete must be delivered before session.switch');
+      assert.equal(
+        parsedFrames[completeIdx]?.userTranscript,
+        'Show my desktop notes',
+        'userTranscript must be preserved on mid-connect bootstrap.complete',
+      );
+      assert.equal(parsedFrames[switchIdx]?.sessionId, 'msess_desktop_main');
+
+      // live.ready must not duplicate bootstrap.complete
+      bootSocket.simulateJsonMessage({
+        type: 'live.ready',
+        transport: 'websocket',
+        sessionId: 'msess_desktop_main',
+        voice: 'Zephyr',
+      });
+      const completeCountAfterReady = bootSocket.sent.filter((raw) =>
+        raw.includes('"bootstrap.complete"'),
+      ).length;
+      assert.equal(completeCountAfterReady, 1, 'bootstrap.complete must be sent at most once per socket');
+      hook.stop();
+
+      // (b) Transient send failure on onopen retries on live.ready
+      sockets = [];
+      void hook.start(undefined, { bootstrap: true, silent: true });
+      assert.equal(sockets.length, 1);
+      const retrySocket = sockets[0]!;
+      let failOnce = true;
+      const origSend = retrySocket.send.bind(retrySocket);
+      retrySocket.send = (data: unknown) => {
+        if (failOnce && typeof data === 'string' && data.includes('"bootstrap.complete"')) {
+          failOnce = false;
+          throw new Error('transient send failure');
+        }
+        origSend(data);
+      };
+
+      hook.completeBootstrap({ userTranscript: 'Retry me' });
+      retrySocket.simulateOpen();
+      assert.equal(
+        retrySocket.sent.some((raw) => raw.includes('"bootstrap.complete"')),
+        false,
+        'Failed onopen send must not record bootstrap.complete as sent',
+      );
+      assert.equal(
+        retrySocket.sent.some((raw) => raw.includes('"session.switch"')),
+        false,
+        'session.switch must wait until bootstrap.complete succeeds',
+      );
+
+      retrySocket.simulateJsonMessage({
+        type: 'live.ready',
+        transport: 'websocket',
+        sessionId: null,
+        voice: 'Zephyr',
+      });
+      const retriedFrames = retrySocket.sent.map((raw) => JSON.parse(raw) as Record<string, unknown>);
+      const retriedCompleteIdx = retriedFrames.findIndex((f) => f.type === 'bootstrap.complete');
+      const retriedSwitchIdx = retriedFrames.findIndex((f) => f.type === 'session.switch');
+      assert.ok(retriedCompleteIdx >= 0, 'live.ready must retry bootstrap.complete');
+      assert.ok(retriedSwitchIdx > retriedCompleteIdx, 'retried bootstrap.complete must precede session.switch');
+      assert.equal(retriedFrames[retriedCompleteIdx]?.userTranscript, 'Retry me');
+      hook.stop();
+
+      // (c) Exiting onboarding during reconnect backoff omits ?bootstrap=1 on the next socket
+      sockets = [];
+      void hook.start(undefined, { bootstrap: true, silent: true });
+      assert.equal(sockets.length, 1);
+      assert.equal(new URL(sockets[0]!.url).searchParams.get('bootstrap'), '1');
+      sockets[0]!.simulateClose(1011, 'Transient drop during bootstrap');
+      hook.completeBootstrap({ userTranscript: 'Left during backoff' });
+      await waitFor(() => sockets.length === 2, 2_500);
+      const reconnectUrl = new URL(sockets[1]!.url);
+      assert.equal(
+        reconnectUrl.searchParams.get('bootstrap'),
+        null,
+        'Reconnect URL after onboarding exit during backoff must omit ?bootstrap=1',
+      );
+      assert.equal(
+        reconnectUrl.searchParams.get('sessionId'),
+        'msess_desktop_main',
+        'Reconnect URL after onboarding exit during backoff must bind desktop sessionId',
+      );
+      hook.stop();
+    }
   } finally {
     for (const h of activeHooks) {
       try {
@@ -9144,5 +9618,1132 @@ test('useLiveDuplexVoice reconciles live.output attribution, reconnect voice/ses
     (globalThis as { document?: unknown }).document = prevDocument;
     (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame =
       prevCancelAnimationFrame;
+  }
+});
+
+test('useLiveDuplexVoice attaches and replaces live mic capture on the latest active stream during WebSocket startup recovery', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const { useLiveDuplexVoice } = await import('../src/managed-agent/useLiveDuplexVoice');
+
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevNavigator = (globalThis as { navigator?: unknown }).navigator;
+  const prevWebSocket = (globalThis as { WebSocket?: unknown }).WebSocket;
+  const prevRtcPeerConnection = (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection;
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const prevAudioWorkletNode = (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode;
+  const prevCancelAnimationFrame = (globalThis as { cancelAnimationFrame?: unknown })
+    .cancelAnimationFrame;
+
+  const createDeferred = <T,>() => {
+    let resolve!: (value: T) => void;
+    let reject!: (err: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+
+  const waitFor = async (predicate: () => boolean, timeoutMs = 4_000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() > deadline) {
+        throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+      }
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
+
+  interface FakeTrack {
+    kind: 'audio';
+    readyState: 'live' | 'ended';
+    stopped: boolean;
+    onended: (() => void) | null;
+    getSettings: () => { deviceId: string };
+    stop: () => void;
+    emitEnded: () => void;
+  }
+
+  interface FakeStream {
+    id: string;
+    track: FakeTrack;
+    getTracks: () => FakeTrack[];
+    getAudioTracks: () => FakeTrack[];
+  }
+
+  const createFakeMicStream = (id: string): FakeStream => {
+    const track: FakeTrack = {
+      kind: 'audio',
+      readyState: 'live',
+      stopped: false,
+      onended: null,
+      getSettings: () => ({ deviceId: id }),
+      stop() {
+        this.stopped = true;
+        this.readyState = 'ended';
+      },
+      emitEnded() {
+        this.readyState = 'ended';
+        this.onended?.();
+      },
+    };
+    return {
+      id,
+      track,
+      getTracks: () => [track],
+      getAudioTracks: () => [track],
+    };
+  };
+
+  interface FakeSourceNode {
+    stream: FakeStream;
+    connectedTo: unknown[];
+    disconnected: boolean;
+    disconnectedTargets: unknown[];
+    connect: (dest: unknown) => void;
+    disconnect: (dest?: unknown) => void;
+  }
+
+  interface FakeScriptProcessor {
+    onaudioprocess: ((ev: AudioProcessingEvent) => void) | null;
+    disconnected: boolean;
+    connect: () => void;
+    disconnect: () => void;
+    emitPcmFrame: (amplitude?: number) => void;
+  }
+
+  interface FakeAudioContextRecord {
+    state: AudioContextState;
+    mediaStreamSources: FakeSourceNode[];
+    scriptProcessors: FakeScriptProcessor[];
+  }
+
+  const activeHooks: Array<ReturnType<typeof useLiveDuplexVoice>> = [];
+
+  const setupHarness = (opts: {
+    search?: string;
+    deferPlayerAddModule?: boolean;
+    withRtcPeerConnection?: boolean;
+  }) => {
+    const sockets: FakeWebSocket[] = [];
+    const audioContexts: FakeAudioContextRecord[] = [];
+    const mediaStreamSources: FakeSourceNode[] = [];
+    const scriptProcessors: FakeScriptProcessor[] = [];
+    const diagEvents: Array<{ stage: string; detail?: string }> = [];
+    const getUserMediaQueue: Array<Promise<MediaStream>> = [];
+    const playerAddModuleDeferred = createDeferred<void>();
+    let playerAddModuleCalls = 0;
+
+    class FakeAudioWorkletNode {
+      readonly port = {
+        onmessage: null as ((ev: MessageEvent) => void) | null,
+        postMessage: () => undefined,
+      };
+      connect() {
+        return undefined;
+      }
+      disconnect() {
+        return undefined;
+      }
+    }
+
+    class FakeWebSocket {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      static readonly CLOSED = 3;
+
+      url: string;
+      binaryType = 'blob';
+      readyState = FakeWebSocket.CONNECTING;
+      bufferedAmount = 0;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: ((ev: CloseEvent) => void) | null = null;
+      sentBinary: ArrayBuffer[] = [];
+
+      constructor(url: string) {
+        this.url = url;
+        sockets.push(this);
+      }
+
+      send(data: unknown) {
+        if (data instanceof ArrayBuffer) {
+          this.sentBinary.push(data);
+        } else if (typeof data === 'string') {
+          try {
+            const parsed = JSON.parse(data) as { type?: string; stage?: string; detail?: string };
+            if (parsed.type === 'client.audio_diag' && typeof parsed.stage === 'string') {
+              diagEvents.push({ stage: parsed.stage, detail: parsed.detail });
+            }
+          } catch {
+            // Ignore non-JSON
+          }
+        }
+      }
+
+      close() {
+        this.readyState = FakeWebSocket.CLOSED;
+      }
+
+      simulateOpen() {
+        this.readyState = FakeWebSocket.OPEN;
+        this.onopen?.();
+      }
+
+      simulateJsonMessage(payload: Record<string, unknown>) {
+        this.onmessage?.({ data: JSON.stringify(payload) } as MessageEvent);
+      }
+
+      simulateClose(code: number, reason = '') {
+        this.readyState = FakeWebSocket.CLOSED;
+        this.onclose?.({ code, reason } as CloseEvent);
+      }
+    }
+
+    class FakeAudioContext {
+      sampleRate = 48_000;
+      currentTime = 1.0;
+      destination = {};
+      onstatechange: (() => void) | null = null;
+      readonly record: FakeAudioContextRecord;
+      readonly audioWorklet = {
+        addModule: (url: string) => {
+          if (url.includes('live-pcm-player')) {
+            playerAddModuleCalls += 1;
+            if (opts.deferPlayerAddModule) {
+              return playerAddModuleDeferred.promise;
+            }
+            return Promise.resolve();
+          }
+          return Promise.reject(new Error('worklet_disabled_in_test'));
+        },
+      };
+
+      constructor() {
+        this.record = {
+          state: 'running',
+          mediaStreamSources: [],
+          scriptProcessors: [],
+        };
+        audioContexts.push(this.record);
+      }
+
+      get state(): AudioContextState {
+        return this.record.state;
+      }
+
+      resume() {
+        if (this.record.state !== 'closed') {
+          this.record.state = 'running';
+        }
+        return Promise.resolve();
+      }
+
+      close() {
+        this.record.state = 'closed';
+        return Promise.resolve();
+      }
+
+      createGain() {
+        return {
+          gain: {
+            value: 1,
+            setValueAtTime: () => undefined,
+            setTargetAtTime: () => undefined,
+            linearRampToValueAtTime: () => undefined,
+            exponentialRampToValueAtTime: () => undefined,
+          },
+          connect: () => undefined,
+          disconnect: () => undefined,
+        };
+      }
+
+      createAnalyser() {
+        return {
+          fftSize: 256,
+          smoothingTimeConstant: 0.5,
+          connect: () => undefined,
+          disconnect: () => undefined,
+          getFloatTimeDomainData: () => undefined,
+        };
+      }
+
+      createMediaStreamSource(stream: MediaStream) {
+        const node: FakeSourceNode = {
+          stream: stream as unknown as FakeStream,
+          connectedTo: [],
+          disconnected: false,
+          disconnectedTargets: [],
+          connect(dest: unknown) {
+            this.connectedTo.push(dest);
+          },
+          disconnect(dest?: unknown) {
+            if (dest !== undefined) {
+              this.disconnectedTargets.push(dest);
+            } else {
+              this.disconnected = true;
+            }
+          },
+        };
+        this.record.mediaStreamSources.push(node);
+        mediaStreamSources.push(node);
+        return node;
+      }
+
+      createScriptProcessor() {
+        const proc: FakeScriptProcessor = {
+          onaudioprocess: null,
+          disconnected: false,
+          connect: () => undefined,
+          disconnect() {
+            this.disconnected = true;
+          },
+          emitPcmFrame(amplitude = 0.25) {
+            const channel = new Float32Array(512).fill(amplitude);
+            this.onaudioprocess?.({
+              inputBuffer: {
+                sampleRate: 48_000,
+                getChannelData: () => channel,
+              },
+            } as unknown as AudioProcessingEvent);
+          },
+        };
+        this.record.scriptProcessors.push(proc);
+        scriptProcessors.push(proc);
+        return proc;
+      }
+
+      createMediaStreamDestination() {
+        const fakeTrack = { kind: 'audio', stop: () => undefined };
+        return {
+          stream: {
+            getTracks: () => [fakeTrack],
+            getAudioTracks: () => [fakeTrack],
+          },
+          connect: () => undefined,
+          disconnect: () => undefined,
+        };
+      }
+
+      createBuffer(channels: number, length: number, sampleRate: number) {
+        const data = new Float32Array(length);
+        return {
+          numberOfChannels: channels,
+          length,
+          sampleRate,
+          duration: length / sampleRate,
+          getChannelData: () => data,
+        };
+      }
+
+      createBufferSource() {
+        return {
+          buffer: null,
+          onended: null,
+          connect: () => undefined,
+          disconnect: () => undefined,
+          start: () => undefined,
+          stop: () => undefined,
+        };
+      }
+    }
+
+    (globalThis as { WebSocket?: unknown }).WebSocket = FakeWebSocket;
+    (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode = FakeAudioWorkletNode;
+    (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection = opts.withRtcPeerConnection
+      ? class FakeUnusedRtcPeerConnection {
+          close() {
+            return undefined;
+          }
+        }
+      : undefined;
+    (globalThis as { document?: unknown }).document = {
+      hidden: false,
+      body: { appendChild: () => undefined },
+      createElement: () => ({
+        autoplay: false,
+        playsInline: false,
+        muted: false,
+        volume: 1,
+        srcObject: null,
+        style: {},
+        setAttribute: () => undefined,
+        play: () => Promise.resolve(),
+        pause: () => undefined,
+        remove: () => undefined,
+      }),
+    };
+    const fakeCancelRaf = () => undefined;
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = fakeCancelRaf;
+    (globalThis as { window?: unknown }).window = {
+      AudioContext: FakeAudioContext,
+      location: {
+        origin: 'http://127.0.0.1:17788',
+        search: opts.search ?? '?liveTransport=websocket',
+      },
+      localStorage: {
+        getItem: () => null,
+        setItem: () => undefined,
+        removeItem: () => undefined,
+      },
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: fakeCancelRaf,
+    };
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: {
+        mediaDevices: {
+          getUserMedia: () => {
+            const next = getUserMediaQueue.shift();
+            if (!next) {
+              throw new Error('Unexpected getUserMedia call with empty queue');
+            }
+            return next;
+          },
+          addEventListener: () => undefined,
+          removeEventListener: () => undefined,
+        },
+      },
+    });
+
+    let capturedHook: ReturnType<typeof useLiveDuplexVoice> | null = null;
+    function Harness() {
+      capturedHook = useLiveDuplexVoice({ sessionId: 'msess_ws_mic_recovery', configured: true });
+      return null;
+    }
+    renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(Harness)));
+    assert.ok(capturedHook);
+    const hook = capturedHook as ReturnType<typeof useLiveDuplexVoice>;
+    activeHooks.push(hook);
+
+    return {
+      hook,
+      sockets,
+      audioContexts,
+      mediaStreamSources,
+      scriptProcessors,
+      diagEvents,
+      enqueueMicStream: (stream: FakeStream) => {
+        getUserMediaQueue.push(Promise.resolve(stream as unknown as MediaStream));
+      },
+      enqueueDeferredMic: () => {
+        const d = createDeferred<MediaStream>();
+        getUserMediaQueue.push(d.promise);
+        return d;
+      },
+      resolvePlayerAddModule: () => {
+        playerAddModuleDeferred.resolve();
+      },
+      getPlayerAddModuleCalls: () => playerAddModuleCalls,
+    };
+  };
+
+  try {
+    // 1. Mic replacement (including repeated device switches) while sink.init() is pending
+    {
+      const h = setupHarness({ search: '?liveTransport=websocket', deferPlayerAddModule: true });
+      const initialMicDeferred = h.enqueueDeferredMic();
+      const stream1 = createFakeMicStream('mic-initial-1');
+      const stream2 = createFakeMicStream('mic-recovered-2');
+      const stream3 = createFakeMicStream('mic-recovered-3');
+
+      void h.hook.start();
+      assert.equal(h.sockets.length, 1);
+      h.sockets[0]!.simulateOpen();
+      h.sockets[0]!.simulateJsonMessage({ type: 'live.ready', transport: 'websocket' });
+
+      await waitFor(() => h.getPlayerAddModuleCalls() === 1);
+      initialMicDeferred.resolve(stream1 as unknown as MediaStream);
+      await waitFor(() => stream1.track.onended !== null);
+
+      assert.equal(
+        h.mediaStreamSources.length,
+        0,
+        'No mic source should be attached while sink.init() is pending before recovery',
+      );
+      assert.equal(h.scriptProcessors.length, 0);
+
+      // First recovery during pending sink.init() must attach live capture on stream2
+      h.enqueueMicStream(stream2);
+      stream1.track.emitEnded();
+      await waitFor(() => h.diagEvents.filter((e) => e.stage === 'mic_recovered').length === 1);
+
+      assert.equal(stream1.track.stopped, true, 'Replaced initial stream tracks must be stopped');
+      assert.equal(h.mediaStreamSources.length, 1, 'First recovery must create one source node');
+      assert.equal(
+        h.mediaStreamSources[0]!.stream.id,
+        'mic-recovered-2',
+        'Capture must attach to the recovered stream, not the stopped initial stream',
+      );
+      assert.equal(
+        h.scriptProcessors.length,
+        1,
+        'First recovery during pending sink.init() must start live mic capture',
+      );
+      assert.ok(
+        h.mediaStreamSources[0]!.connectedTo.includes(h.scriptProcessors[0]),
+        'Recovered source node must be connected to live capture processor',
+      );
+
+      h.scriptProcessors[0]!.emitPcmFrame(0.3);
+      assert.equal(
+        h.sockets[0]!.sentBinary.length,
+        1,
+        'PCM frames from recovered mic must stream over WebSocket immediately',
+      );
+
+      // Second recovery while sink.init() is STILL pending must hot-swap source without duplicating capture
+      h.enqueueMicStream(stream3);
+      stream2.track.emitEnded();
+      await waitFor(() => h.diagEvents.filter((e) => e.stage === 'mic_recovered').length === 2);
+
+      assert.equal(stream2.track.stopped, true);
+      assert.equal(h.mediaStreamSources.length, 2);
+      assert.equal(h.mediaStreamSources[0]!.disconnected, true, 'Previous source must disconnect');
+      assert.equal(h.mediaStreamSources[1]!.stream.id, 'mic-recovered-3');
+      assert.equal(
+        h.scriptProcessors.length,
+        1,
+        'Subsequent recovery must reuse existing capture controller via replaceSource',
+      );
+      assert.ok(
+        h.mediaStreamSources[1]!.connectedTo.includes(h.scriptProcessors[0]),
+        'Second recovered source must connect to the existing capture processor',
+      );
+
+      // Resolving sink.init() lets finishWebSocketStartup resume; it must NOT duplicate capture or revert to stream1
+      h.resolvePlayerAddModule();
+      await new Promise((r) => setTimeout(r, 30));
+
+      assert.equal(h.mediaStreamSources.length, 2);
+      assert.equal(h.scriptProcessors.length, 1);
+      h.scriptProcessors[0]!.emitPcmFrame(0.3);
+      assert.equal(
+        h.sockets[0]!.sentBinary.length,
+        2,
+        'Capture must continue streaming PCM after sink.init() finishes',
+      );
+      h.hook.stop();
+    }
+
+    // 2. Mic replacement before fallbackCtxRef creation -> finishWebSocketStartup attaches latest active stream
+    {
+      const h = setupHarness({
+        search: '?liveTransport=webrtc',
+        deferPlayerAddModule: false,
+        withRtcPeerConnection: true,
+      });
+      const stream1 = createFakeMicStream('mic-pre-ctx-1');
+      const stream2 = createFakeMicStream('mic-pre-ctx-2');
+      h.enqueueMicStream(stream1);
+
+      void h.hook.start();
+      assert.equal(h.sockets.length, 1);
+      await waitFor(() => stream1.track.onended !== null);
+
+      // Mic recovers while WS is still connecting (WebRTC branch updates mediaStreamRef; fallbackCtx has no capture yet)
+      h.enqueueMicStream(stream2);
+      stream1.track.emitEnded();
+      await waitFor(() => stream1.track.stopped);
+      const fallbackCtx = h.audioContexts[0]!;
+      assert.equal(
+        fallbackCtx.mediaStreamSources.length,
+        0,
+        'Fallback AudioContext must not have attached mic capture before WebSocket fallback activates',
+      );
+
+      // Abnormal close on WS #1 triggers early retry which switches transport to WebSocket
+      h.sockets[0]!.simulateClose(1006, 'Early drop before open');
+      await waitFor(() => h.sockets.length === 2, 3_500);
+      h.sockets[1]!.simulateOpen();
+      h.sockets[1]!.simulateJsonMessage({ type: 'live.ready', transport: 'websocket' });
+
+      await waitFor(() => fallbackCtx.scriptProcessors.length === 1);
+      assert.equal(fallbackCtx.mediaStreamSources.length, 1);
+      assert.equal(
+        fallbackCtx.mediaStreamSources[0]!.stream.id,
+        'mic-pre-ctx-2',
+        'finishWebSocketStartup must attach mediaStreamRef.current rather than the stopped initial stream',
+      );
+      assert.equal(stream2.track.stopped, false);
+      fallbackCtx.scriptProcessors[0]!.emitPcmFrame(0.3);
+      assert.equal(
+        h.sockets[1]!.sentBinary.length,
+        1,
+        'Active recovered stream must transmit PCM over the fallback WebSocket',
+      );
+      h.hook.stop();
+    }
+
+    // 3. Post-startup source replacement swaps source on existing capture without creating a second capture
+    {
+      const h = setupHarness({ search: '?liveTransport=websocket', deferPlayerAddModule: false });
+      const stream1 = createFakeMicStream('mic-post-1');
+      const stream2 = createFakeMicStream('mic-post-2');
+      h.enqueueMicStream(stream1);
+
+      void h.hook.start();
+      h.sockets[0]!.simulateOpen();
+      h.sockets[0]!.simulateJsonMessage({ type: 'live.ready', transport: 'websocket' });
+
+      await waitFor(() => h.scriptProcessors.length === 1);
+      assert.equal(h.mediaStreamSources.length, 1);
+      assert.equal(h.mediaStreamSources[0]!.stream.id, 'mic-post-1');
+
+      h.enqueueMicStream(stream2);
+      stream1.track.emitEnded();
+      await waitFor(() => h.diagEvents.filter((e) => e.stage === 'mic_recovered').length === 1);
+
+      assert.equal(h.mediaStreamSources.length, 2);
+      assert.equal(h.mediaStreamSources[0]!.disconnected, true);
+      assert.equal(h.mediaStreamSources[1]!.stream.id, 'mic-post-2');
+      assert.equal(h.scriptProcessors.length, 1, 'Post-startup swap must not recreate capture');
+      assert.ok(h.mediaStreamSources[1]!.connectedTo.includes(h.scriptProcessors[0]));
+
+      h.scriptProcessors[0]!.emitPcmFrame(0.3);
+      assert.equal(h.sockets[0]!.sentBinary.length, 1);
+      h.hook.stop();
+    }
+
+    // 4. Stopping session while sink.init() is pending skips mic attachment cleanly
+    {
+      const h = setupHarness({ search: '?liveTransport=websocket', deferPlayerAddModule: true });
+      const stream1 = createFakeMicStream('mic-stop-pending');
+      h.enqueueMicStream(stream1);
+
+      void h.hook.start();
+      h.sockets[0]!.simulateOpen();
+      await waitFor(() => h.getPlayerAddModuleCalls() === 1 && stream1.track.onended !== null);
+
+      h.hook.stop();
+      h.resolvePlayerAddModule();
+      await new Promise((r) => setTimeout(r, 30));
+
+      assert.equal(
+        h.mediaStreamSources.length,
+        0,
+        'Stopping before finishWebSocketStartup resumes must skip mic attachment',
+      );
+      assert.equal(h.scriptProcessors.length, 0);
+    }
+  } finally {
+    for (const h of activeHooks) {
+      try {
+        h.stop();
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+    (globalThis as { window?: unknown }).window = prevWindow;
+    if (prevNavigator !== undefined) {
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        writable: true,
+        value: prevNavigator,
+      });
+    }
+    (globalThis as { WebSocket?: unknown }).WebSocket = prevWebSocket;
+    (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection = prevRtcPeerConnection;
+    (globalThis as { document?: unknown }).document = prevDocument;
+    (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode = prevAudioWorkletNode;
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame =
+      prevCancelAnimationFrame;
+  }
+});
+
+test('useLiveDuplexVoice keeps ?bootstrap=1 and re-sends bootstrap.audio_ready on pre-greeting abyss reconnects, and downgrades post-greeting or post-abyss reconnects to normal voice', async () => {
+  const { useLiveDuplexVoice } = await import('../src/managed-agent/useLiveDuplexVoice');
+  const { I18nProvider } = await import('../src/i18n');
+
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const prevWebSocket = (globalThis as { WebSocket?: unknown }).WebSocket;
+  const prevRtcPeerConnection = (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection;
+  const prevCancelAnimationFrame = (globalThis as { cancelAnimationFrame?: unknown })
+    .cancelAnimationFrame;
+  const prevNavigator = (globalThis as { navigator?: unknown }).navigator;
+
+  const activeHooks: Array<{ stop: () => void }> = [];
+
+  const waitFor = async (predicate: () => boolean, timeoutMs = 2_500): Promise<void> => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() > deadline) {
+        throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  };
+
+  class FakeWebSocket {
+    static readonly CONNECTING = 0;
+    static readonly OPEN = 1;
+    static readonly CLOSING = 2;
+    static readonly CLOSED = 3;
+    readonly CONNECTING = 0;
+    readonly OPEN = 1;
+    readonly CLOSING = 2;
+    readonly CLOSED = 3;
+
+    url: string;
+    readyState = FakeWebSocket.CONNECTING;
+    binaryType = 'blob';
+    bufferedAmount = 0;
+    onopen: (() => void) | null = null;
+    onmessage: ((ev: MessageEvent) => void) | null = null;
+    onerror: (() => void) | null = null;
+    onclose: ((ev: CloseEvent) => void) | null = null;
+    sent: Array<Record<string, unknown>> = [];
+
+    constructor(url: string) {
+      this.url = url;
+      sockets.push(this);
+    }
+
+    send(data: unknown): void {
+      if (typeof data === 'string') {
+        this.sent.push(JSON.parse(data) as Record<string, unknown>);
+      }
+    }
+
+    close(): void {
+      this.readyState = FakeWebSocket.CLOSED;
+    }
+
+    simulateOpen(): void {
+      this.readyState = FakeWebSocket.OPEN;
+      this.onopen?.();
+    }
+
+    simulateJsonMessage(payload: Record<string, unknown>): void {
+      this.onmessage?.({ data: JSON.stringify(payload) } as MessageEvent);
+    }
+
+    simulateClose(code: number, reason = ''): void {
+      this.readyState = FakeWebSocket.CLOSED;
+      this.onclose?.({ code, reason } as CloseEvent);
+    }
+  }
+
+  let sockets: FakeWebSocket[] = [];
+  const storage = new Map<string, string>();
+  const fakeLocalStorage = {
+    getItem: (k: string) => storage.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      storage.set(k, v);
+    },
+    removeItem: (k: string) => {
+      storage.delete(k);
+    },
+  };
+
+  try {
+    (globalThis as { WebSocket?: unknown }).WebSocket = FakeWebSocket;
+    (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection = undefined;
+    (globalThis as { document?: unknown }).document = {
+      hidden: false,
+      body: { appendChild: () => undefined },
+      createElement: () => ({
+        autoplay: false,
+        playsInline: false,
+        muted: false,
+        volume: 1,
+        srcObject: null,
+        style: {},
+        setAttribute: () => undefined,
+        play: () => Promise.resolve(),
+        pause: () => undefined,
+        remove: () => undefined,
+      }),
+    };
+    const fakeCancelRaf = () => undefined;
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = fakeCancelRaf;
+    (globalThis as { window?: unknown }).window = {
+      location: { origin: 'http://127.0.0.1:17788', search: '?liveTransport=websocket' },
+      localStorage: fakeLocalStorage,
+      requestAnimationFrame: (cb: () => void) => {
+        cb();
+        return 1;
+      },
+      cancelAnimationFrame: fakeCancelRaf,
+    };
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: {
+        mediaDevices: {
+          getUserMedia: () => new Promise(() => undefined),
+          addEventListener: () => undefined,
+          removeEventListener: () => undefined,
+        },
+      },
+    });
+
+    // 1. Pre-greeting abyss reconnect keeps ?bootstrap=1 and sends bootstrap.audio_ready on the new socket;
+    //    post-greeting reconnect drops ?bootstrap=1 and does not send bootstrap.audio_ready.
+    {
+      sockets = [];
+      let capturedHook: ReturnType<typeof useLiveDuplexVoice> | null = null;
+      function AbyssHarness() {
+        capturedHook = useLiveDuplexVoice({
+          sessionId: 'msess_abyss_reconnect',
+          configured: true,
+          bootstrapPhase: 'abyss',
+        });
+        return null;
+      }
+      renderToStaticMarkup(
+        React.createElement(I18nProvider, null, React.createElement(AbyssHarness)),
+      );
+      assert.ok(capturedHook);
+      const hook = capturedHook as ReturnType<typeof useLiveDuplexVoice>;
+      activeHooks.push(hook);
+
+      void hook.start(undefined, { bootstrap: true, locale: 'en', silent: true });
+      assert.equal(sockets.length, 1);
+      const sock1 = sockets[0]!;
+      const url1 = new URL(sock1.url);
+      assert.equal(url1.searchParams.get('bootstrap'), '1');
+      assert.equal(url1.searchParams.get('locale'), 'en');
+
+      sock1.simulateOpen();
+      assert.equal(
+        sock1.sent.filter((m) => m.type === 'bootstrap.audio_ready').length,
+        1,
+        'Initial abyss socket must send bootstrap.audio_ready once on open',
+      );
+      sock1.simulateJsonMessage({ type: 'live.ready', transport: 'websocket' });
+      assert.equal(
+        sock1.sent.filter((m) => m.type === 'bootstrap.audio_ready').length,
+        1,
+        'Same socket must not duplicate bootstrap.audio_ready on live.ready',
+      );
+
+      // Transient drop BEFORE any greeting speech starts -> reconnect keeps ?bootstrap=1 and sends bootstrap.audio_ready
+      sock1.simulateClose(1006, 'Transient drop before greeting');
+      await waitFor(() => sockets.length === 2, 2_500);
+      const sock2 = sockets[1]!;
+      const url2 = new URL(sock2.url);
+      assert.equal(
+        url2.searchParams.get('bootstrap'),
+        '1',
+        'Pre-greeting abyss reconnect must keep ?bootstrap=1',
+      );
+      sock2.simulateOpen();
+      assert.equal(
+        sock2.sent.filter((m) => m.type === 'bootstrap.audio_ready').length,
+        1,
+        'Pre-greeting abyss reconnect must send bootstrap.audio_ready on the new socket',
+      );
+      sock2.simulateJsonMessage({ type: 'live.ready', transport: 'websocket' });
+
+      // Opening greeting speech/transcript starts on sock2
+      sock2.simulateJsonMessage({
+        type: 'transcript.output',
+        text: 'Welcome to your new computer.',
+        final: false,
+      });
+
+      // Transient drop AFTER greeting starts -> reconnect must downgrade to normal Live Voice (no ?bootstrap=1)
+      sock2.simulateClose(1006, 'Transient drop after greeting');
+      await waitFor(() => sockets.length === 3, 2_500);
+      const sock3 = sockets[2]!;
+      const url3 = new URL(sock3.url);
+      assert.equal(
+        url3.searchParams.get('bootstrap'),
+        null,
+        'Post-greeting reconnect must omit ?bootstrap=1',
+      );
+      assert.equal(
+        url3.searchParams.get('locale'),
+        null,
+        'Post-greeting reconnect must omit bootstrap locale param',
+      );
+      sock3.simulateOpen();
+      assert.equal(
+        sock3.sent.filter((m) => m.type === 'bootstrap.audio_ready').length,
+        0,
+        'Post-greeting normal reconnect must not send bootstrap.audio_ready',
+      );
+      hook.stop();
+    }
+
+    // 2. Reconnect once phase has left abyss (docked_missions) downgrades to normal Live Voice even if no greeting was observed
+    {
+      sockets = [];
+      let capturedHook: ReturnType<typeof useLiveDuplexVoice> | null = null;
+      function DockedHarness() {
+        capturedHook = useLiveDuplexVoice({
+          sessionId: 'msess_docked_reconnect',
+          configured: true,
+          bootstrapPhase: 'docked_missions',
+        });
+        return null;
+      }
+      renderToStaticMarkup(
+        React.createElement(I18nProvider, null, React.createElement(DockedHarness)),
+      );
+      assert.ok(capturedHook);
+      const hook = capturedHook as ReturnType<typeof useLiveDuplexVoice>;
+      activeHooks.push(hook);
+
+      void hook.start(undefined, { bootstrap: true, locale: 'en', silent: true });
+      assert.equal(sockets.length, 1);
+      const sock1 = sockets[0]!;
+      sock1.simulateOpen();
+      sock1.simulateClose(1006, 'Transient drop in Act 3');
+      await waitFor(() => sockets.length === 2, 2_500);
+      const sock2 = sockets[1]!;
+      const url2 = new URL(sock2.url);
+      assert.equal(
+        url2.searchParams.get('bootstrap'),
+        null,
+        'Act 3 (docked_missions) reconnect must omit ?bootstrap=1',
+      );
+      sock2.simulateOpen();
+      assert.equal(
+        sock2.sent.filter((m) => m.type === 'bootstrap.audio_ready').length,
+        0,
+        'Act 3 reconnect must not send bootstrap.audio_ready',
+      );
+      hook.stop();
+    }
+  } finally {
+    for (const h of activeHooks) {
+      try {
+        h.stop();
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+    (globalThis as { window?: unknown }).window = prevWindow;
+    if (prevNavigator !== undefined) {
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        writable: true,
+        value: prevNavigator,
+      });
+    }
+    (globalThis as { WebSocket?: unknown }).WebSocket = prevWebSocket;
+    (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection = prevRtcPeerConnection;
+    (globalThis as { document?: unknown }).document = prevDocument;
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame =
+      prevCancelAnimationFrame;
+  }
+});
+
+test('prepareBootstrapAudio supports skipHubPrewarm, reuses audio/mic on post-save prewarm, and resets prewarm dedupe on unwarmed/failed responses or cancelBootstrapAudioPrep', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const { useLiveDuplexVoice } = await import('../src/managed-agent/useLiveDuplexVoice');
+
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevFetch = globalThis.fetch;
+  const prevNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+  const audioContexts: Array<{
+    state: AudioContextState;
+    resumeCalls: number;
+    closeCalls: number;
+  }> = [];
+  let getUserMediaCalls = 0;
+  let stoppedTracks = 0;
+  const prewarmRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
+  let nextPrewarmBehavior: () => Promise<Response> = async () =>
+    new Response(
+      JSON.stringify({ ok: true, warmed: true, interactionPrecreated: true }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+
+  class FakeAudioCtx {
+    state: AudioContextState = 'suspended';
+    resumeCalls = 0;
+    closeCalls = 0;
+    constructor() {
+      audioContexts.push(this);
+    }
+    resume = () => {
+      this.resumeCalls += 1;
+      this.state = 'running';
+      return Promise.resolve();
+    };
+    close = () => {
+      this.closeCalls += 1;
+      this.state = 'closed';
+      return Promise.resolve();
+    };
+  }
+
+  const flushMicrotasks = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  };
+
+  let capturedHook: ReturnType<typeof useLiveDuplexVoice> | null = null;
+  try {
+    const storage = new Map<string, string>();
+    (globalThis as { window?: unknown }).window = {
+      location: { origin: 'http://127.0.0.1:17788', search: '' },
+      localStorage: {
+        getItem: (k: string) => storage.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          storage.set(k, v);
+        },
+        removeItem: (k: string) => {
+          storage.delete(k);
+        },
+      },
+      AudioContext: FakeAudioCtx,
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: () => undefined,
+    };
+
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: {
+        mediaDevices: {
+          getUserMedia: () => {
+            getUserMediaCalls += 1;
+            return Promise.resolve({
+              getTracks: () => [
+                {
+                  kind: 'audio',
+                  stop: () => {
+                    stoppedTracks += 1;
+                  },
+                },
+              ],
+            });
+          },
+          addEventListener: () => undefined,
+          removeEventListener: () => undefined,
+        },
+      },
+    });
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const body =
+        typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+      prewarmRequests.push({ url, body });
+      return nextPrewarmBehavior();
+    }) as typeof fetch;
+
+    const sharedPreUnlockedRef: { current: AudioContext | null } = { current: null };
+    function Harness() {
+      capturedHook = useLiveDuplexVoice({
+        sessionId: null,
+        configured: false,
+        preUnlockedAudioCtxRef: sharedPreUnlockedRef,
+      });
+      return null;
+    }
+
+    renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(Harness)));
+    assert.ok(capturedHook, 'expected useLiveDuplexVoice hook to be captured');
+    const hook = capturedHook as ReturnType<typeof useLiveDuplexVoice>;
+
+    // 1. Synchronous click gesture unlock with skipHubPrewarm: unlocks AudioContext and mic without calling Hub prewarm
+    hook.prepareBootstrapAudio({ silent: false, skipHubPrewarm: true });
+    assert.equal(audioContexts.length, 1, 'skipHubPrewarm must still create and unlock AudioContext synchronously');
+    assert.equal(audioContexts[0]!.state, 'running');
+    assert.equal(getUserMediaCalls, 1, 'skipHubPrewarm must still prewarm microphone synchronously');
+    assert.equal(prewarmRequests.length, 0, 'skipHubPrewarm must NOT fire POST /api/managed/live/prewarm');
+
+    // 2. Post-save prewarm fires Hub prewarm and reuses existing AudioContext and mic without duplicating either
+    nextPrewarmBehavior = async () =>
+      new Response(
+        JSON.stringify({ ok: true, warmed: false, interactionPrecreated: false }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    hook.prepareBootstrapAudio({ silent: false });
+    assert.equal(audioContexts.length, 1, 'post-save prepareBootstrapAudio must reuse existing AudioContext');
+    assert.equal(getUserMediaCalls, 1, 'post-save prepareBootstrapAudio must reuse existing prewarmed mic');
+    assert.equal(prewarmRequests.length, 1, 'post-save prepareBootstrapAudio must fire POST /api/managed/live/prewarm');
+    assert.equal(prewarmRequests[0]!.url, '/api/managed/live/prewarm');
+    assert.equal(prewarmRequests[0]!.body.bootstrap, true);
+
+    // 3. Unwarmed response (warmed: false) clears dedupe stamp so immediate retry sends a new request
+    await flushMicrotasks();
+    nextPrewarmBehavior = async () =>
+      new Response(
+        JSON.stringify({ ok: true, warmed: true, interactionPrecreated: false }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    hook.prepareBootstrapAudio({ silent: false });
+    assert.equal(prewarmRequests.length, 2, 'unwarmed response must clear dedupe stamp for immediate retry');
+
+    // 4. Missing precreated ticket (interactionPrecreated: false) also clears dedupe stamp
+    await flushMicrotasks();
+    nextPrewarmBehavior = async () =>
+      new Response(JSON.stringify({ ok: false }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    hook.prepareBootstrapAudio({ silent: false });
+    assert.equal(
+      prewarmRequests.length,
+      3,
+      'interactionPrecreated: false must clear dedupe stamp for immediate retry',
+    );
+
+    // 5. Non-OK HTTP status clears dedupe stamp
+    await flushMicrotasks();
+    nextPrewarmBehavior = async () => {
+      throw new Error('ECONNREFUSED');
+    };
+    hook.prepareBootstrapAudio({ silent: false });
+    assert.equal(prewarmRequests.length, 4, 'non-OK HTTP status must clear dedupe stamp');
+
+    // 6. Network throw clears dedupe stamp
+    await flushMicrotasks();
+    nextPrewarmBehavior = async () =>
+      new Response(
+        JSON.stringify({ ok: true, warmed: true, interactionPrecreated: true }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    hook.prepareBootstrapAudio({ silent: false });
+    assert.equal(prewarmRequests.length, 5, 'rejected prewarm fetch must clear dedupe stamp');
+
+    // 7. Fully warmed response keeps dedupe stamp within 8,000 ms
+    await flushMicrotasks();
+    hook.prepareBootstrapAudio({ silent: false });
+    assert.equal(
+      prewarmRequests.length,
+      5,
+      'fully warmed response (warmed: true, interactionPrecreated: true) must deduplicate retries within 8s',
+    );
+
+    // 8. cancelBootstrapAudioPrep resets dedupe stamp, closes AudioContext, and cancels mic prewarm
+    hook.cancelBootstrapAudioPrep();
+    assert.equal(audioContexts[0]!.closeCalls, 1, 'cancelBootstrapAudioPrep must close pre-unlocked AudioContext');
+    assert.ok(stoppedTracks >= 1, 'cancelBootstrapAudioPrep must stop prewarmed mic tracks');
+
+    hook.prepareBootstrapAudio({ silent: true });
+    assert.equal(
+      prewarmRequests.length,
+      6,
+      'cancelBootstrapAudioPrep must clear dedupe stamp so retry prewarms immediately',
+    );
+    await flushMicrotasks();
+    hook.cancelBootstrapAudioPrep();
+  } finally {
+    if (capturedHook) {
+      try {
+        (capturedHook as ReturnType<typeof useLiveDuplexVoice>).cancelBootstrapAudioPrep();
+        (capturedHook as ReturnType<typeof useLiveDuplexVoice>).stop();
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+    (globalThis as { window?: unknown }).window = prevWindow;
+    globalThis.fetch = prevFetch;
+    if (prevNavigatorDesc) {
+      Object.defineProperty(globalThis, 'navigator', prevNavigatorDesc);
+    } else {
+      delete (globalThis as { navigator?: unknown }).navigator;
+    }
   }
 });

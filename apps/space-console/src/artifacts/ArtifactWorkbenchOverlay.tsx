@@ -13,7 +13,8 @@ import {
   ESCAPE_PASS_THROUGH,
   useEscapeLayer,
 } from '../lib/escape-stack';
-import { Alert, Button, ChromeButton, EmptyState, InertLayer, Input } from '../ui';
+import { Alert, Button, ChromeButton, EmptyState, InertLayer } from '../ui';
+import { createRafCoalescer } from '../window-layout';
 import {
   ARTIFACT_IFRAME_ALLOW,
   deleteArtifactById,
@@ -35,6 +36,7 @@ import {
   useDesktopCustomization,
 } from '../managed-agent/useDesktopCustomization';
 import { ArtifactHistoryBanner } from './ArtifactHistoryBanner';
+import { ArtifactInlineRename } from './ArtifactInlineRename';
 import { ArtifactInspectorDrawer } from './ArtifactInspectorDrawer';
 import { ArtifactLanShareDialog } from './ArtifactLanShareDialog';
 import { ArtifactToolbarExtras, type ArtifactToolbarExtrasProps } from './ArtifactToolbarExtras';
@@ -112,8 +114,7 @@ function ArtifactWorkbenchOverlayBody({
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const [stageSplitEl, setStageSplitEl] = useState<HTMLDivElement | null>(null);
   const inspectorTriggerRef = useRef<HTMLElement | null>(null);
-  const titleEditWrapRef = useRef<HTMLDivElement | null>(null);
-  const titleRenameDoneRef = useRef(false);
+  const titleTriggerRef = useRef<HTMLButtonElement | null>(null);
   const [bodyWidth, setBodyWidth] = useState<number>(1200);
   const [editingTitleOpen, setEditingTitleOpen] = useState(false);
   const [editingTitleValue, setEditingTitleValue] = useState('');
@@ -159,40 +160,29 @@ function ArtifactWorkbenchOverlayBody({
   useEffect(() => {
     const el = bodyRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
-    const sync = () => {
-      const w = el.getBoundingClientRect().width;
-      if (w > 0) setBodyWidth(w);
+    const applyWidth = (width: number) => {
+      if (width > 0) {
+        setBodyWidth((prev) => (prev === width ? prev : width));
+      }
     };
-    sync();
-    const ro = new ResizeObserver(sync);
+    applyWidth(el.getBoundingClientRect().width);
+    const widthCoalescer = createRafCoalescer<number>(applyWidth);
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      if (!entry) return;
+      widthCoalescer.schedule(entry.contentRect.width);
+    });
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      widthCoalescer.cancel();
+      ro.disconnect();
+    };
   }, []);
 
   const cancelTitleRename = useCallback(() => {
-    titleRenameDoneRef.current = true;
     setEditingTitleOpen(false);
     setEditingTitleValue('');
   }, []);
-
-  useEscapeLayer(
-    editingTitleOpen,
-    ESCAPE_LAYER_PRIORITY.ARTIFACT_WORKBENCH + 15,
-    () => {
-      cancelTitleRename();
-      return true;
-    },
-  );
-
-  useEffect(() => {
-    if (!editingTitleOpen) return;
-    const timer = window.setTimeout(() => {
-      const inputEl = titleEditWrapRef.current?.querySelector('input');
-      inputEl?.focus();
-      inputEl?.select();
-    }, 10);
-    return () => window.clearTimeout(timer);
-  }, [editingTitleOpen]);
 
   useEffect(() => {
     setOptimisticTitle(null);
@@ -206,14 +196,11 @@ function ArtifactWorkbenchOverlayBody({
   const hasDbCapability = Boolean(session.detail?.version?.capabilities?.db);
 
   const startTitleRename = useCallback(() => {
-    titleRenameDoneRef.current = false;
     setEditingTitleValue(title);
     setEditingTitleOpen(true);
   }, [title]);
 
   const commitTitleRename = useCallback(async () => {
-    if (titleRenameDoneRef.current) return;
-    titleRenameDoneRef.current = true;
     const trimmed = editingTitleValue.trim();
     setEditingTitleOpen(false);
     setEditingTitleValue('');
@@ -340,48 +327,38 @@ function ArtifactWorkbenchOverlayBody({
       <span className="hi0-art-workbench-bar__icon" aria-hidden="true">
         <Layers size={14} strokeWidth={1.9} />
       </span>
-      {editingTitleOpen ? (
-        <div
-          ref={titleEditWrapRef}
-          className="hi0-art-workbench-bar__title-edit"
-          data-no-drag="true"
-          onClick={(ev) => ev.stopPropagation()}
-        >
+      <ArtifactInlineRename
+        editing={editingTitleOpen}
+        value={editingTitleValue}
+        inputLabel={t('artifact.gallery.renameAria')}
+        escapePriority={ESCAPE_LAYER_PRIORITY.ARTIFACT_WORKBENCH + 15}
+        triggerRef={titleTriggerRef}
+        editWrapClassName="hi0-art-workbench-bar__title-edit"
+        noDrag
+        data-action="artifact-workbench-rename"
+        editPrefix={
           <h2 id={titleId} className="sr-only">
             {title}
           </h2>
-          <Input
-            label={t('artifact.gallery.renameAria')}
-            hideLabel
-            value={editingTitleValue}
-            onChange={(ev) => setEditingTitleValue(ev.target.value)}
-            onBlur={() => void commitTitleRename()}
-            onKeyDown={(ev) => {
-              if (ev.key === 'Enter') {
-                ev.preventDefault();
-                void commitTitleRename();
-              } else if (ev.key === 'Escape') {
-                ev.preventDefault();
-                ev.stopPropagation();
-                cancelTitleRename();
-              }
-            }}
-          />
-        </div>
-      ) : (
-        <ChromeButton
-          type="button"
-          className="hi0-art-workbench-bar__title-btn"
-          data-action="artifact-workbench-rename"
-          title={t('artifact.gallery.renameHint')}
-          aria-label={t('artifact.gallery.renameAria')}
-          onClick={startTitleRename}
-        >
-          <h2 id={titleId} className="hi0-art-workbench-bar__title" title={title}>
-            {title}
+        }
+        renderTriggerContainer={(triggerNode) => (
+          <h2 id={titleId} className="hi0-art-workbench-bar__title">
+            {triggerNode}
           </h2>
-        </ChromeButton>
-      )}
+        )}
+        triggerProps={{
+          type: 'button',
+          className: 'hi0-art-workbench-bar__title-btn',
+          title: t('artifact.gallery.renameHint'),
+          'aria-label': t('artifact.gallery.renameTitleAria', { title }),
+          onClick: startTitleRename,
+        }}
+        onChange={setEditingTitleValue}
+        onCommit={commitTitleRename}
+        onCancel={cancelTitleRename}
+      >
+        <span title={title}>{title}</span>
+      </ArtifactInlineRename>
       {stageToggle?.hasStage ? (
         <div className="hi0-art-workbench-mode-switch" data-no-drag="true">
           <ChromeButton

@@ -86,6 +86,7 @@
   "artifact.gallery.deleteConfirm": "确定删除该作品及其全部版本历史吗？",
   "artifact.gallery.rename": "重命名",
   "artifact.gallery.renameAria": "重命名作品标题",
+  "artifact.gallery.renameTitleAria": "{{title}}，重命名作品标题",
   "artifact.gallery.renameHint": "点击重命名",
   "artifact.gallery.moveToFolder": "移动到文件夹",
   "artifact.gallery.archive": "归档",

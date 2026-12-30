@@ -759,16 +759,26 @@ class ThreadingHTTPServer(_BoundedThreadingMixIn, socketserver.TCPServer):
         self.server_port = int(port)
 
 
-class ThreadingUnixStreamHTTPServer(
-    _BoundedThreadingMixIn, socketserver.UnixStreamServer
-):
-    allow_reuse_address = True
-    allowed_peer_uid: int | None = None
+if sys.platform != "win32":
 
-    def server_bind(self) -> None:
-        super().server_bind()
-        self.server_name = "localhost"
-        self.server_port = 0
+    class ThreadingUnixStreamHTTPServer(
+        _BoundedThreadingMixIn, socketserver.UnixStreamServer
+    ):
+        allow_reuse_address = True
+        allowed_peer_uid: int | None = None
+
+        def server_bind(self) -> None:
+            super().server_bind()
+            self.server_name = "localhost"
+            self.server_port = 0
+else:
+
+    class ThreadingUnixStreamHTTPServer(_BoundedThreadingMixIn, socketserver.TCPServer):
+        allow_reuse_address = True
+        allowed_peer_uid: int | None = None
+
+        def server_bind(self) -> None:
+            raise OSError("Unix domain sockets are unavailable on win32")
 
 
 class UnixHTTPResponse:

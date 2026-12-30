@@ -4,9 +4,7 @@
  */
 
 .hi0-artlib-window {
-  background: var(--hi0-os-surface-bg);
-  backdrop-filter: var(--hi0-os-surface-blur);
-  -webkit-backdrop-filter: var(--hi0-os-surface-blur);
+  background: var(--hi0-chrome);
   color: var(--hi0-ink);
 }
 

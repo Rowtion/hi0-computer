@@ -2103,7 +2103,7 @@ export class HostBrowserManager {
   private connectWebSocket(wsUrl: string): Promise<WebSocket> {
     return new Promise<WebSocket>((resolve, reject) => {
       const ws = this.webSocketFactory(wsUrl, {
-        handshakeTimeout: Math.min(10_000, this.startupTimeoutMs),
+        handshakeTimeout: Math.min(20_000, this.startupTimeoutMs),
         perMessageDeflate: false,
       });
       const cleanup = () => {

@@ -19,6 +19,122 @@ export * from '@hi0/protocol/intelligent-ui';
 
 // ── Preserved Interactive State Runtime (Zero State Wipe Across Streaming) ───
 
+interface CachedSubtreeDefaults {
+  pathKey: string;
+  usesPathKey: boolean;
+  entries: ReadonlyArray<readonly [string, Hi0UiStateValue]>;
+}
+
+const EMPTY_DEFAULTS_ENTRIES: ReadonlyArray<readonly [string, Hi0UiStateValue]> = [];
+const nodeDefaultsCache = new WeakMap<Hi0UiNode, CachedSubtreeDefaults>();
+
+function collectSubtreeDefaults(node: Hi0UiNode, pathKey: string): CachedSubtreeDefaults {
+  const cached = nodeDefaultsCache.get(node);
+  if (cached !== undefined && (!cached.usesPathKey || cached.pathKey === pathKey)) {
+    return cached;
+  }
+
+  let usesPathKey = false;
+  let entries: Array<readonly [string, Hi0UiStateValue]> | null = null;
+  let seenKeys: Set<string> | null = null;
+
+  const addEntry = (key: string, value: Hi0UiStateValue): void => {
+    if (seenKeys === null) {
+      seenKeys = new Set<string>();
+      entries = [];
+    }
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    entries!.push([key, value]);
+  };
+
+  const mergeChild = (child: Hi0UiNode, childPathKey: string): void => {
+    const sub = collectSubtreeDefaults(child, childPathKey);
+    if (sub.usesPathKey) usesPathKey = true;
+    for (let i = 0; i < sub.entries.length; i += 1) {
+      const pair = sub.entries[i]!;
+      addEntry(pair[0], pair[1]);
+    }
+  };
+
+  switch (node.type) {
+    case 'card':
+    case 'stack':
+    case 'row':
+    case 'grid':
+      for (let idx = 0; idx < node.children.length; idx += 1) {
+        mergeChild(node.children[idx]!, `${pathKey}.${idx}`);
+      }
+      break;
+    case 'tabs': {
+      if (!node.stateKey && !node.id) {
+        usesPathKey = true;
+      }
+      const key = node.stateKey ?? `__tabs_${node.id ?? pathKey}`;
+      addEntry(
+        key,
+        node.defaultTab && node.tabs.some((t) => t.id === node.defaultTab)
+          ? node.defaultTab
+          : (node.tabs[0]?.id ?? ''),
+      );
+      for (let idx = 0; idx < node.tabs.length; idx += 1) {
+        const tab = node.tabs[idx]!;
+        for (let cIdx = 0; cIdx < tab.children.length; cIdx += 1) {
+          mergeChild(tab.children[cIdx]!, `${pathKey}.t${idx}.${cIdx}`);
+        }
+      }
+      break;
+    }
+    case 'slider':
+      addEntry(node.stateKey, node.defaultValue ?? node.min);
+      break;
+    case 'toggle':
+      addEntry(node.stateKey, node.defaultValue ?? false);
+      break;
+    case 'segmented': {
+      const validDef =
+        node.defaultValue && node.options.some((o) => o.value === node.defaultValue)
+          ? node.defaultValue
+          : node.options[0]?.value;
+      if (validDef !== undefined) addEntry(node.stateKey, validDef);
+      break;
+    }
+    case 'select': {
+      const validDef =
+        node.defaultValue && node.options.some((o) => o.value === node.defaultValue)
+          ? node.defaultValue
+          : node.options[0]?.value;
+      if (validDef !== undefined) addEntry(node.stateKey, validDef);
+      break;
+    }
+    case 'checklist':
+      addEntry(
+        node.stateKey,
+        node.items.filter((it) => it.defaultChecked === true).map((it) => it.id),
+      );
+      break;
+    case 'table':
+      if (node.filterable) {
+        if (!node.stateKey && !node.id) {
+          usesPathKey = true;
+        }
+        const key = node.stateKey ?? `__table_${node.id ?? pathKey}`;
+        addEntry(key, '');
+      }
+      break;
+    default:
+      break;
+  }
+
+  const result: CachedSubtreeDefaults = {
+    pathKey,
+    usesPathKey,
+    entries: entries ?? EMPTY_DEFAULTS_ENTRIES,
+  };
+  nodeDefaultsCache.set(node, result);
+  return result;
+}
+
 export function collectDefaultHi0UiState(document: Hi0UiDocument): Hi0UiStateMap {
   const defaults: Hi0UiStateMap = {};
   if (document.initialState) {
@@ -27,76 +143,13 @@ export function collectDefaultHi0UiState(document: Hi0UiDocument): Hi0UiStateMap
     }
   }
 
-  const walk = (node: Hi0UiNode, pathKey: string): void => {
-    switch (node.type) {
-      case 'card':
-      case 'stack':
-      case 'row':
-      case 'grid':
-        node.children.forEach((c, idx) => walk(c, `${pathKey}.${idx}`));
-        break;
-      case 'tabs': {
-        const key = node.stateKey ?? `__tabs_${node.id ?? pathKey}`;
-        if (defaults[key] === undefined) {
-          defaults[key] =
-            node.defaultTab && node.tabs.some((t) => t.id === node.defaultTab)
-              ? node.defaultTab
-              : (node.tabs[0]?.id ?? '');
-        }
-        node.tabs.forEach((tab, idx) => {
-          tab.children.forEach((c, cIdx) => walk(c, `${pathKey}.t${idx}.${cIdx}`));
-        });
-        break;
-      }
-      case 'slider':
-        if (defaults[node.stateKey] === undefined) {
-          defaults[node.stateKey] = node.defaultValue ?? node.min;
-        }
-        break;
-      case 'toggle':
-        if (defaults[node.stateKey] === undefined) {
-          defaults[node.stateKey] = node.defaultValue ?? false;
-        }
-        break;
-      case 'segmented':
-        if (defaults[node.stateKey] === undefined) {
-          const validDef =
-            node.defaultValue && node.options.some((o) => o.value === node.defaultValue)
-              ? node.defaultValue
-              : node.options[0]?.value;
-          if (validDef !== undefined) defaults[node.stateKey] = validDef;
-        }
-        break;
-      case 'select':
-        if (defaults[node.stateKey] === undefined) {
-          const validDef =
-            node.defaultValue && node.options.some((o) => o.value === node.defaultValue)
-              ? node.defaultValue
-              : node.options[0]?.value;
-          if (validDef !== undefined) defaults[node.stateKey] = validDef;
-        }
-        break;
-      case 'checklist':
-        if (defaults[node.stateKey] === undefined) {
-          defaults[node.stateKey] = node.items
-            .filter((it) => it.defaultChecked === true)
-            .map((it) => it.id);
-        }
-        break;
-      case 'table':
-        if (node.filterable) {
-          const key = node.stateKey ?? `__table_${node.id ?? pathKey}`;
-          if (defaults[key] === undefined) {
-            defaults[key] = '';
-          }
-        }
-        break;
-      default:
-        break;
+  const subtree = collectSubtreeDefaults(document.root, 'root');
+  for (let i = 0; i < subtree.entries.length; i += 1) {
+    const [k, v] = subtree.entries[i]!;
+    if (defaults[k] === undefined) {
+      defaults[k] = Array.isArray(v) ? [...v] : v;
     }
-  };
-
-  walk(document.root, 'root');
+  }
   return defaults;
 }
 
@@ -104,6 +157,7 @@ interface ScopedUiStateRecord {
   values: Hi0UiStateMap;
   touchedKeys: Set<string>;
   listeners: Set<() => void>;
+  lastSyncedDocument: Hi0UiDocument | null;
 }
 
 const MAX_STATE_SCOPES = 256;
@@ -120,6 +174,7 @@ function getOrCreateScope(scopeKey: string): ScopedUiStateRecord {
       values: {},
       touchedKeys: new Set(),
       listeners: new Set(),
+      lastSyncedDocument: null,
     };
     stateScopes.set(scopeKey, rec);
   }
@@ -148,6 +203,9 @@ export function syncHi0UiScopeDefaults(
   document: Hi0UiDocument,
 ): Hi0UiStateMap {
   const rec = getOrCreateScope(scopeKey);
+  if (rec.lastSyncedDocument === document) {
+    return rec.values;
+  }
   const incoming = collectDefaultHi0UiState(document);
   let changed = false;
   const nextValues: Hi0UiStateMap = { ...rec.values };
@@ -170,6 +228,7 @@ export function syncHi0UiScopeDefaults(
   if (changed) {
     rec.values = nextValues;
   }
+  rec.lastSyncedDocument = document;
   return rec.values;
 }
 
