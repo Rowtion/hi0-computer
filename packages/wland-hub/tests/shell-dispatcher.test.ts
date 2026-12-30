@@ -1529,7 +1529,7 @@ async function getProcessThreadAndFdCounts(pid: number): Promise<{ threads: numb
   }
   const [psRes, lsofRes] = await Promise.all([
     execFileAsync('ps', ['-M', '-p', String(pid)]),
-    execFileAsync('lsof', ['-d', '0-1024', '-p', String(pid)]),
+    execFileAsync('lsof', ['-a', '-d', '0-1024', '-p', String(pid)]),
   ]);
   const threads = Math.max(0, psRes.stdout.trim().split('\n').length - 1);
   const fds = Math.max(0, lsofRes.stdout.trim().split('\n').length - 1);

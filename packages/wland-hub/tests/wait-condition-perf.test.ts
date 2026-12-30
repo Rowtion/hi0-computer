@@ -1126,8 +1126,8 @@ test(
       );
       assert.equal(attrChurnRes.result.matched, false);
       assert.ok(
-        attrChurnRes.innerTextReads <= 2,
-        `Expected <= 2 body.innerText reads during 1,500ms of unrelated data-* and class mutations, got ${attrChurnRes.innerTextReads}`,
+        attrChurnRes.innerTextReads <= 3,
+        `Expected <= 3 body.innerText reads (initial + fallback + deadline) during 1,500ms of unrelated data-* and class mutations, got ${attrChurnRes.innerTextReads}`,
       );
       assert.ok(
         attrChurnRes.wildcardScans <= 1,
