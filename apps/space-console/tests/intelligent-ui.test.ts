@@ -356,16 +356,24 @@ test('custom-html desktop widgets enforce strict CSP, referrerPolicy=no-referrer
   assert.match(layerMarkup, /sandbox=""/);
   assert.doesNotMatch(layerMarkup, /evil\.tld/);
 
-  // ManagedQuestionCard enforces isTrustedPhysicalEvent across option toggle, Enter submit, answer, and decline
+  // ManagedQuestionCard delegates to ClarifyingQuestionForm, which enforces isTrustedPhysicalEvent
+  // across option toggle, Enter submit, answer, and decline
   const qCardSrc = readFileSync(
     resolve(consoleRoot, 'src/managed-agent/ManagedQuestionCard.tsx'),
     'utf8',
   );
-  assert.match(qCardSrc, /import\s*\{\s*isTrustedPhysicalEvent\s*\}\s*from '\.\.\/agent-island\/NeedsYouTray'/);
-  const guardMatches = qCardSrc.match(/isTrustedPhysicalEvent\(/g) ?? [];
+  assert.match(qCardSrc, /import\s*\{\s*ClarifyingQuestionForm\s*\}\s*from '\.\.\/components\/ClarifyingQuestionForm'/);
+  assert.match(qCardSrc, /<ClarifyingQuestionForm\b/);
+
+  const qFormSrc = readFileSync(
+    resolve(consoleRoot, 'src/components/ClarifyingQuestionForm.tsx'),
+    'utf8',
+  );
+  assert.match(qFormSrc, /import\s*\{\s*isTrustedPhysicalEvent\s*\}\s*from '\.\.\/lib\/trusted-event'/);
+  const guardMatches = qFormSrc.match(/isTrustedPhysicalEvent\(/g) ?? [];
   assert.ok(
     guardMatches.length >= 4,
-    `Expected >= 4 isTrustedPhysicalEvent guards in ManagedQuestionCard.tsx, found ${guardMatches.length}`,
+    `Expected >= 4 isTrustedPhysicalEvent guards in ClarifyingQuestionForm.tsx, found ${guardMatches.length}`,
   );
 
   // PasswordField input prevents mid-glyph placeholder clipping against the eye button

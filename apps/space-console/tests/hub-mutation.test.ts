@@ -304,8 +304,7 @@ test('ConnectorsSettingsSection, NeedsYouTray, ManagedQuestionCard, App, and Spa
     'utf8',
   );
   assert.match(traySrc, /normalizeMutationOutcome/);
-  assert.match(traySrc, /if \(!outcome\.ok\) \{\s*setQuestionError\(outcome\.error\);\s*return;\s*\}/);
-  assert.match(traySrc, /<Alert[\s\S]*?title=\{questionError\}/);
+  assert.match(traySrc, /<ClarifyingQuestionForm\b/);
   assert.match(traySrc, /<Alert[\s\S]*?title=\{cardError\}/);
   assert.match(traySrc, /isTrustedPhysicalEvent\(ev\)/);
 
@@ -313,8 +312,17 @@ test('ConnectorsSettingsSection, NeedsYouTray, ManagedQuestionCard, App, and Spa
     resolve(consoleRoot, 'src/managed-agent/ManagedQuestionCard.tsx'),
     'utf8',
   );
-  assert.match(qCardSrc, /normalizeMutationOutcome/);
-  assert.match(qCardSrc, /<Alert[\s\S]*?title=\{errorMessage\}/);
+  assert.match(qCardSrc, /<ClarifyingQuestionForm\b/);
+
+  const qFormSrc = readFileSync(
+    resolve(consoleRoot, 'src/components/ClarifyingQuestionForm.tsx'),
+    'utf8',
+  );
+  assert.match(qFormSrc, /normalizeMutationOutcome/);
+  assert.match(qFormSrc, /if \(!outcome\.ok\) \{\s*setErrorMessage\(outcome\.error\);\s*return;\s*\}/);
+  assert.match(qFormSrc, /setSelectedByQ\(\{\}\);\s*setFreeformByQ\(\{\}\);/);
+  assert.match(qFormSrc, /<Alert[\s\S]*?title=\{errorMessage\}/);
+  assert.match(qFormSrc, /isTrustedPhysicalEvent\(ev\)/);
 
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
   assert.match(appSrc, /pendingApprovals:\s*approvalsState\.pendingApprovals/);

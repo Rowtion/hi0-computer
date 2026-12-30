@@ -306,3 +306,62 @@ test('Execution Flow Popover stylesheet constrains height and scrolls multi-ques
   assert.ok(footerBlock, 'Expected .hi0-execution-popover__footer rule');
   assert.match(footerBlock[0], /flex-shrink:\s*0;/);
 });
+
+test('NeedsYouTray and ManagedQuestionCard delegate to ClarifyingQuestionForm with distinct surface markup and badge tones', async () => {
+  const { NeedsYouTray } = await import('../src/agent-island/NeedsYouTray');
+  const { ManagedQuestionCard } = await import('../src/managed-agent/ManagedQuestionCard');
+  const { I18nProvider } = await import('../src/i18n/index');
+  const { LiveAnnouncerProvider } = await import('../src/ui/index');
+
+  const request = makeRichQuestion();
+
+  const trayHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(
+        LiveAnnouncerProvider,
+        null,
+        React.createElement(NeedsYouTray, {
+          pendingQuestion: request,
+          onAnswerQuestion: () => undefined,
+        }),
+      ),
+    ),
+  );
+
+  assert.match(trayHtml, /class="hi0-di-decision-card"[^>]*data-decision-kind="question"/);
+  assert.match(trayHtml, /hi0-di-decision-card__questions/);
+  assert.match(trayHtml, /hi0-di-decision-card__qtext/);
+  assert.match(trayHtml, /hi0-di-decision-card__actions/);
+  assert.match(trayHtml, /data-action="decline-question"/);
+  assert.match(trayHtml, /data-action="answer-question"/);
+  assert.ok(trayHtml.includes('Environment'));
+
+  const cardHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(ManagedQuestionCard, {
+        request,
+        onAnswer: () => undefined,
+        onDecline: () => undefined,
+      }),
+    ),
+  );
+
+  assert.match(cardHtml, /class="hi0-mqcard"/);
+  assert.match(cardHtml, /hi0-mqcard__list/);
+  assert.match(cardHtml, /hi0-mqcard__question/);
+  assert.match(cardHtml, /hi0-mqcard__footer/);
+  assert.ok(cardHtml.includes('Environment'));
+  assert.doesNotMatch(cardHtml, /data-decision-kind="question"/);
+
+  const traySrc = readFileSync(resolve(consoleRoot, 'src/agent-island/NeedsYouTray.tsx'), 'utf8');
+  assert.match(traySrc, /<ClarifyingQuestionForm[\s\S]*?variant="tray"[\s\S]*?badgeTone="warning"/);
+  const cardSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/ManagedQuestionCard.tsx'),
+    'utf8',
+  );
+  assert.match(cardSrc, /<ClarifyingQuestionForm[\s\S]*?badgeTone="info"/);
+});

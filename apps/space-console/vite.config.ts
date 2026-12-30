@@ -56,7 +56,7 @@ function isSharedCoreModule(normalized: string, id: string, meta: { getModuleInf
     /\/src\/managed-agent\/(types|orb-style|live-subtitle-style|hi0-ui-compiler-registry|spatial-deliverable-store|workspace-attachments|live-voice-preferences|live-voice-bridge-registry|spirit-orb-geometry)\.ts$/.test(
       normalized,
     ) ||
-    /\/src\/lib\/(escape-stack|keyboard-shortcut-guard|agent-cursor-style|hub-auth|hub-mutation|host-platform|lazy-with-reload|action-feedback|clipboard|activity-summary|human-copy-utils|human-copy|space-upload|webgl-utils|error-format|hub-response|use-in-app-updater|use-document-theme)\.(ts|tsx)$/.test(
+    /\/src\/lib\/(escape-stack|keyboard-shortcut-guard|agent-cursor-style|hub-auth|hub-mutation|host-platform|lazy-with-reload|action-feedback|clipboard|activity-summary|human-copy-utils|human-copy|space-upload|trusted-event|webgl-utils|error-format|hub-response|use-in-app-updater|use-document-theme)\.(ts|tsx)$/.test(
       normalized,
     ) ||
     /\/src\/stores\/(approvals-store|hub-status-store|mcp-clients-store)\.ts$/.test(normalized) ||
@@ -84,7 +84,7 @@ function resolveManualChunk(id: string, meta: { getModuleInfo: GetModuleInfo }):
     }
     if (
       /\/src\/(ui|components\/arc)\//.test(normalized) ||
-      /\/src\/components\/(SystemWindow\.tsx|system-window\.css|TechnicalDetailsDisclosure\.tsx|technical-details\.css)$/.test(
+      /\/src\/components\/(ClarifyingQuestionForm\.tsx|SystemWindow\.tsx|system-window\.css|TechnicalDetailsDisclosure\.tsx|technical-details\.css)$/.test(
         normalized,
       ) ||
       /\/src\/agent-island\/(MotionPrimitives\.tsx|motion-primitives\.css|NeedsYouTray\.tsx|DesktopToastLayer\.tsx|dynamic-island-morph\.css)$/.test(
