@@ -32,20 +32,25 @@ test('runWithConcurrency short-circuits remaining items and rethrows the first e
   const started: number[] = [];
   const firstBoom = new Error('first failure');
   const secondBoom = new Error('second failure');
+  let releaseSecond!: () => void;
+  const secondGate = new Promise<void>((resolve) => {
+    releaseSecond = resolve;
+  });
 
   await assert.rejects(
     () =>
       runWithConcurrency([0, 1, 2, 3, 4, 5], 2, async (item) => {
         started.push(item);
         if (item === 0) {
-          await new Promise((resolve) => setTimeout(resolve, 5));
+          await Promise.resolve();
+          // Let item 1 start and throw firstBoom before releasing item 1.
+          queueMicrotask(() => releaseSecond());
           throw firstBoom;
         }
         if (item === 1) {
-          await new Promise((resolve) => setTimeout(resolve, 20));
+          await secondGate;
           throw secondBoom;
         }
-        await new Promise((resolve) => setTimeout(resolve, 5));
       }),
     (err: unknown) => err === firstBoom,
   );

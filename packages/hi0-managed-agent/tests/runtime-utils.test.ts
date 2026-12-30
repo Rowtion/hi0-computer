@@ -74,12 +74,23 @@ describe('runtime-utils', () => {
         const missing = join(dir, 'missing.txt');
         assert.equal(await lstatOrNull(missing), null);
 
-        const regularFile = join(dir, 'file.txt');
-        writeFileSync(regularFile, 'x', 'utf8');
+        // Cross-platform non-ENOENT rejection (NUL byte in path fails with ERR_INVALID_ARG_VALUE
+        // on both POSIX and Windows).
         await assert.rejects(
-          () => lstatOrNull(join(regularFile, 'child')),
-          (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ENOTDIR',
+          () => lstatOrNull(join(dir, 'invalid\0path')),
+          (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ERR_INVALID_ARG_VALUE',
         );
+
+        // On Windows, lstat("<regularFile>\\child") reports ENOENT (ERROR_PATH_NOT_FOUND)
+        // rather than ENOTDIR, so only assert ENOTDIR on POSIX platforms.
+        if (process.platform !== 'win32') {
+          const regularFile = join(dir, 'file.txt');
+          writeFileSync(regularFile, 'x', 'utf8');
+          await assert.rejects(
+            () => lstatOrNull(join(regularFile, 'child')),
+            (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ENOTDIR',
+          );
+        }
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
