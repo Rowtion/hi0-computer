@@ -66,6 +66,7 @@ import {
   resolveThemeAwareOrbStyle,
   type AgentOrbStyle,
 } from './orb-style';
+import { extractHi0UiFromTrackedFence } from './hi0-ui-fence-tracker';
 import {
   extractHi0UiCodeFromDeliverableText,
   upsertSpatialDeliverableFromTurnText,
@@ -82,6 +83,7 @@ import type {
   ManagedTurnHeartbeat,
 } from './types';
 import {
+  useManagedSessionDeliverableStreaming,
   useManagedSessionSidecar,
   useManagedSessionStreaming,
   useManagedSessionTools,
@@ -384,7 +386,7 @@ const SpiritOrbDeliverableForwarder = memo(function SpiritOrbDeliverableForwarde
   streamingProp,
   deliveredHi0UiMsgIdsRef,
 }: SpiritOrbDeliverableForwarderProps) {
-  const storeStreaming = useManagedSessionStreaming(
+  const storeStreaming = useManagedSessionDeliverableStreaming(
     streamingProp === undefined && visible && canDisplayLiveTurnInWindow ? sessionId : null,
   );
   const streaming = streamingProp !== undefined ? streamingProp : storeStreaming;
@@ -392,16 +394,22 @@ const SpiritOrbDeliverableForwarder = memo(function SpiritOrbDeliverableForwarde
   // Forward structured ```hi0-ui deliverables produced by text turns (`⌘K`) directly onto the Spatial Canvas
   useEffect(() => {
     if (!visible || !canDisplayLiveTurnInWindow) return;
-    const streamText = streaming?.text?.trim() ?? '';
-    if (isRunning && streamText && extractHi0UiCodeFromDeliverableText(streamText).foundFence) {
-      const turnKey = `${sessionId ?? 'active'}:${messagesLength}`;
-      upsertSpatialDeliverableFromTurnText({
-        turnKey,
-        sessionId,
-        markdown: streamText,
-        final: false,
-      });
-      return;
+    const rawStreamText = streaming?.text ?? '';
+    if (isRunning && rawStreamText) {
+      const extracted = streaming?.hi0UiFence
+        ? extractHi0UiFromTrackedFence(rawStreamText, streaming.hi0UiFence)
+        : extractHi0UiCodeFromDeliverableText(rawStreamText);
+      if (extracted.foundFence) {
+        const turnKey = `${sessionId ?? 'active'}:${messagesLength}`;
+        upsertSpatialDeliverableFromTurnText({
+          turnKey,
+          sessionId,
+          markdown: rawStreamText.trim(),
+          final: false,
+          extractedHi0Ui: extracted,
+        });
+        return;
+      }
     }
 
     if (
@@ -411,7 +419,8 @@ const SpiritOrbDeliverableForwarder = memo(function SpiritOrbDeliverableForwarde
       latestAssistantMsg.text &&
       !deliveredHi0UiMsgIdsRef.current.has(latestAssistantMsg.id)
     ) {
-      if (extractHi0UiCodeFromDeliverableText(latestAssistantMsg.text).foundFence) {
+      const extracted = extractHi0UiCodeFromDeliverableText(latestAssistantMsg.text);
+      if (extracted.foundFence) {
         deliveredHi0UiMsgIdsRef.current.add(latestAssistantMsg.id);
         const turnKey = `${sessionId ?? 'active'}:${Math.max(0, messagesLength - 1)}`;
         upsertSpatialDeliverableFromTurnText({
@@ -419,6 +428,7 @@ const SpiritOrbDeliverableForwarder = memo(function SpiritOrbDeliverableForwarde
           sessionId,
           markdown: latestAssistantMsg.text,
           final: true,
+          extractedHi0Ui: extracted,
         });
       }
     }
@@ -430,7 +440,7 @@ const SpiritOrbDeliverableForwarder = memo(function SpiritOrbDeliverableForwarde
     latestAssistantMsg,
     messagesLength,
     sessionId,
-    streaming?.text,
+    streaming,
     visible,
   ]);
 
@@ -481,7 +491,6 @@ interface SpiritOrbOverheadReceiptProps {
   trackDormantReceiptSuppression: boolean;
   onDormantReceiptSuppressionChange: (suppressed: boolean) => void;
   onDismissSidecar?: (queryId?: string) => void;
-  onOpenTextVenue?: () => void;
   onOpenFullActivitySession: (sessionId: string) => void;
 }
 
@@ -525,7 +534,6 @@ const SpiritOrbOverheadReceipt = memo(function SpiritOrbOverheadReceipt({
   trackDormantReceiptSuppression,
   onDormantReceiptSuppressionChange,
   onDismissSidecar,
-  onOpenTextVenue,
   onOpenFullActivitySession,
 }: SpiritOrbOverheadReceiptProps) {
   const { t } = useI18n();
@@ -588,7 +596,10 @@ const SpiritOrbOverheadReceipt = memo(function SpiritOrbOverheadReceipt({
     }
     const streamText = streaming?.text?.trim() ?? '';
     if (isRunning && streamText && canDisplayLiveTurnInWindow) {
-      if (extractHi0UiCodeFromDeliverableText(streamText).foundFence) return null;
+      const hasFence = streaming?.hi0UiFence
+        ? streaming.hi0UiFence.foundFence
+        : extractHi0UiCodeFromDeliverableText(streamText).foundFence;
+      if (hasFence) return null;
       const key = `${activeSessionKey}:stream:${messagesLength}`;
       if (dismissedReplyKey === key) return null;
       return { key, text: streamText, streaming: true, error: false };
@@ -628,6 +639,7 @@ const SpiritOrbOverheadReceipt = memo(function SpiritOrbOverheadReceipt({
     latestAssistantMsg,
     messagesLength,
     stage,
+    streaming?.hi0UiFence,
     streaming?.text,
     visible,
   ]);
@@ -739,11 +751,6 @@ const SpiritOrbOverheadReceipt = memo(function SpiritOrbOverheadReceipt({
   ]);
 
   const activeTextReceipt = useMemo(() => {
-    // When converged text interaction lives in the Right IM Venue, NEVER pop a floating truncated
-    // top text banner over the desktop or drawer — text replies live cleanly in the IM stream.
-    if (onOpenTextVenue) {
-      return null;
-    }
     if (showOverheadSidecarCard && latestSidecar) {
       const isErr = latestSidecar.status === 'failed';
       const raw = isErr
@@ -780,7 +787,7 @@ const SpiritOrbOverheadReceipt = memo(function SpiritOrbOverheadReceipt({
       };
     }
     return null;
-  }, [ephemeralReply, latestSidecar, onDismissSidecar, onOpenTextVenue, showOverheadSidecarCard, t]);
+  }, [ephemeralReply, latestSidecar, onDismissSidecar, showOverheadSidecarCard, t]);
 
   if (!activeTextReceipt) return null;
 
@@ -1025,6 +1032,13 @@ export function SpiritOrbDock({
   const sentBubbleClearTimerRef = useRef<number | null>(null);
   const dismissEphemeralReplyRef = useRef<(() => void) | null>(null);
   const resetDismissedReceiptsRef = useRef<(() => void) | null>(null);
+  const hasTextVenue = Boolean(onOpenTextVenue);
+  useEffect(() => {
+    if (!hasTextVenue) return;
+    dismissEphemeralReplyRef.current = null;
+    resetDismissedReceiptsRef.current = null;
+    setDormantReceiptSuppressed(false);
+  }, [hasTextVenue]);
   const dragStateRef = useRef<{
     pointerId: number;
     startX: number;
@@ -3375,50 +3389,51 @@ export function SpiritOrbDock({
         deliveredHi0UiMsgIdsRef={deliveredHi0UiMsgIdsRef}
       />
 
-      {/* Unified Frameless Top Subtitle Receipt for Text Mode & Sidecar Cards (isolated leaf subscription) */}
-      <SpiritOrbOverheadReceipt
-        visible={visible}
-        isOnboardingHero={isOnboardingHero}
-        isBootstrapActive={isBootstrapActive}
-        effectiveLiveVoiceActive={effectiveLiveVoiceActive}
-        stage={stage}
-        orbHovered={orbHovered}
-        composerFocused={composerFocused}
-        docVisible={docVisible}
-        effectiveBackdropOccluded={effectiveBackdropOccluded}
-        subtitleSuppressed={subtitleSuppressed}
-        companionOpen={companionOpen}
-        companionSide={companionSide}
-        wallpaperTone={wallpaperTone}
-        docTheme={docTheme}
-        textReceiptDockBottom={textReceiptDockBottom}
-        textReceiptStyle={textReceiptStyle}
-        textReceiptPalette={textReceiptPalette}
-        textReceiptFontSizePx={textReceiptFontSizePx}
-        useSubtitlePortal={useSubtitlePortal}
-        sessionId={session?.id ?? null}
-        activeSessionKey={activeSessionKey}
-        isRunning={isRunning}
-        canDisplayLiveTurnInWindow={canDisplayLiveTurnInWindow}
-        lastError={lastError}
-        hasActiveTurnTrack={Boolean(activeTurnTrack)}
-        hasPendingLocalSubmit={Boolean(pendingLocalSubmit)}
-        isFreshCompletedMsg={isFreshCompletedMsg}
-        latestAssistantMsg={latestAssistantMsg}
-        messagesLength={messages.length}
-        streamingProp={streamingProp}
-        sidecarStreamProp={sidecarStreamProp}
-        deliveredHi0UiMsgIdsRef={deliveredHi0UiMsgIdsRef}
-        dismissEphemeralReplyRef={dismissEphemeralReplyRef}
-        resetDismissedReceiptsRef={resetDismissedReceiptsRef}
-        hasSentBubble={Boolean(sentBubble)}
-        onClearSentBubble={clearSentBubbleEarly}
-        trackDormantReceiptSuppression={!configured && orbHovered}
-        onDormantReceiptSuppressionChange={setDormantReceiptSuppressed}
-        onDismissSidecar={onDismissSidecar}
-        onOpenTextVenue={onOpenTextVenue}
-        onOpenFullActivitySession={onOpenFullActivitySession}
-      />
+      {/* Unified Frameless Top Subtitle Receipt for Text Mode & Sidecar Cards (mounted only without Right IM Venue) */}
+      {!onOpenTextVenue ? (
+        <SpiritOrbOverheadReceipt
+          visible={visible}
+          isOnboardingHero={isOnboardingHero}
+          isBootstrapActive={isBootstrapActive}
+          effectiveLiveVoiceActive={effectiveLiveVoiceActive}
+          stage={stage}
+          orbHovered={orbHovered}
+          composerFocused={composerFocused}
+          docVisible={docVisible}
+          effectiveBackdropOccluded={effectiveBackdropOccluded}
+          subtitleSuppressed={subtitleSuppressed}
+          companionOpen={companionOpen}
+          companionSide={companionSide}
+          wallpaperTone={wallpaperTone}
+          docTheme={docTheme}
+          textReceiptDockBottom={textReceiptDockBottom}
+          textReceiptStyle={textReceiptStyle}
+          textReceiptPalette={textReceiptPalette}
+          textReceiptFontSizePx={textReceiptFontSizePx}
+          useSubtitlePortal={useSubtitlePortal}
+          sessionId={session?.id ?? null}
+          activeSessionKey={activeSessionKey}
+          isRunning={isRunning}
+          canDisplayLiveTurnInWindow={canDisplayLiveTurnInWindow}
+          lastError={lastError}
+          hasActiveTurnTrack={Boolean(activeTurnTrack)}
+          hasPendingLocalSubmit={Boolean(pendingLocalSubmit)}
+          isFreshCompletedMsg={isFreshCompletedMsg}
+          latestAssistantMsg={latestAssistantMsg}
+          messagesLength={messages.length}
+          streamingProp={streamingProp}
+          sidecarStreamProp={sidecarStreamProp}
+          deliveredHi0UiMsgIdsRef={deliveredHi0UiMsgIdsRef}
+          dismissEphemeralReplyRef={dismissEphemeralReplyRef}
+          resetDismissedReceiptsRef={resetDismissedReceiptsRef}
+          hasSentBubble={Boolean(sentBubble)}
+          onClearSentBubble={clearSentBubbleEarly}
+          trackDormantReceiptSuppression={!configured && orbHovered}
+          onDormantReceiptSuppressionChange={setDormantReceiptSuppressed}
+          onDismissSidecar={onDismissSidecar}
+          onOpenFullActivitySession={onOpenFullActivitySession}
+        />
+      ) : null}
 
       {/* Act 2 (`abyss`) bottom controls: pure distraction-free voice stage by default (`[ ⌨ ]  进入桌面`), expanding on demand into the exact unified `.hi0-spirit-capsule` */}
       {(bootstrapPhase === 'abyss' || bootstrapPhase === 'revealing') && stage === 'orb' ? (

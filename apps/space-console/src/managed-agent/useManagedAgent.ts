@@ -55,6 +55,7 @@ import {
   upsertSessionSummary,
   type ManagedAgentSnapshot,
 } from './managed-agent-reducer';
+import { createDeliverableStreamChannel } from './hi0-ui-fence-tracker';
 
 import {
   createManagedSseEventBatcher,
@@ -509,6 +510,7 @@ const listeners = new Set<() => void>();
 const shellListeners = new Set<() => void>();
 const streamingListeners = new Set<() => void>();
 const progressListeners = new Set<() => void>();
+const deliverableChannel = createDeliverableStreamChannel();
 let activeLeases = 0;
 let sseAbortController: AbortController | null = null;
 let activeSseEventBatcher: ManagedSseEventBatcher | null = null;
@@ -728,6 +730,7 @@ function setSnapshot(updater: (prev: ManagedAgentSnapshot) => ManagedAgentSnapsh
     prev.streamingBySession !== next.streamingBySession ||
     prev.sidecarBySession !== next.sidecarBySession;
   let progressChanged = false;
+  let deliverableChanged = false;
 
   if (shellChanged) {
     shellSnapshot = buildShellSnapshot(next);
@@ -745,6 +748,7 @@ function setSnapshot(updater: (prev: ManagedAgentSnapshot) => ManagedAgentSnapsh
       progressSnapshot = reconciled.next;
       progressChanged = true;
     }
+    deliverableChanged = deliverableChannel.reconcile(prev.streamingBySession, next.streamingBySession);
   }
 
   emitListeners(listeners);
@@ -757,6 +761,7 @@ function setSnapshot(updater: (prev: ManagedAgentSnapshot) => ManagedAgentSnapsh
   if (progressChanged) {
     emitListeners(progressListeners);
   }
+  if (deliverableChanged) deliverableChannel.emit();
 }
 
 export function getManagedAgentSnapshot(): ManagedAgentSnapshot {
@@ -803,6 +808,7 @@ export function resetManagedAgentStoreForTest(): void {
   emitListeners(shellListeners);
   emitListeners(streamingListeners);
   emitListeners(progressListeners);
+  deliverableChannel.reset();
 }
 
 function subscribe(listener: () => void): () => void {
@@ -832,6 +838,7 @@ export function subscribeManagedAgentProgress(listener: () => void): () => void 
     progressListeners.delete(listener);
   };
 }
+export const subscribeManagedAgentDeliverable = deliverableChannel.subscribe;
 
 function noopSubscribe(): () => void {
   return () => {};
@@ -3397,6 +3404,13 @@ export function useManagedSessionStreaming(
     getSnapshot,
     getSnapshot,
   );
+}
+
+export function useManagedSessionDeliverableStreaming(
+  sessionId: string | null,
+): ManagedStreamingTurnState | null {
+  const getSnapshot = useCallback(() => deliverableChannel.getForSession(sessionId), [sessionId]);
+  return useSyncExternalStore(sessionId ? subscribeManagedAgentDeliverable : noopSubscribe, getSnapshot, getSnapshot);
 }
 
 /**

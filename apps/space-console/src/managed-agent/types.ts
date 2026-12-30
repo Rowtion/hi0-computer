@@ -1,3 +1,4 @@
+import type { ManagedStreamingHi0UiFenceState } from './hi0-ui-fence-tracker';
 import {
   MANAGED_PROVIDER_PRESETS,
   enrichModelInfo,
@@ -145,6 +146,8 @@ export interface ManagedStreamingTurnState {
   thought: string;
   /** Incrementally tracked latest bold `**Heading**` (or opening snippet) to avoid 60Hz O(N^2) regex scans. */
   latestThoughtHeading?: string;
+  /** Incrementally tracked ```hi0-ui fence / leading JSON state to avoid per-chunk full-buffer regex scans. */
+  hi0UiFence?: ManagedStreamingHi0UiFenceState;
   tools: ManagedToolTrace[];
   startedAt: number;
   lastError?: string | null;

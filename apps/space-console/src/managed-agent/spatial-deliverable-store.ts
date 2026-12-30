@@ -5,6 +5,7 @@ import {
   type RegisteredHi0UiCompiler,
 } from './hi0-ui-compiler-registry';
 import type { Hi0UiDocument, StreamingHi0UiCompiler } from './intelligent-ui-compiler';
+import type { ExtractedHi0UiCode } from './hi0-ui-fence-tracker';
 import { extractArtifactIdFromPreviewUrl } from '../artifacts/artifact-url-helpers';
 import type { LiveVoiceStageSource } from './live-voice-preferences';
 
@@ -468,6 +469,7 @@ export interface UpsertLiveDeliverableInput {
   title?: string;
   text?: string;
   delta?: string;
+  extractedHi0Ui?: ExtractedHi0UiCode;
   html?: string;
   previewUrl?: string;
   artifactId?: string;
@@ -620,7 +622,7 @@ function buildUpdatedDeliverable(
     input.status === 'synthesizing' ||
     (!input.final && !combinedText.trim() && Boolean(input.title || prevForId?.synthesizing));
 
-  const extracted = extractHi0UiCodeFromDeliverableText(combinedText);
+  const extracted = input.extractedHi0Ui ?? extractHi0UiCodeFromDeliverableText(combinedText);
 
   // Guardrail: reject plain-markdown chat snippets that contain neither `synthesizing` status nor `hi0-ui` spec
   if (!isSynthesizingStatus && !extracted.foundFence && !prevForId?.document) {
@@ -786,8 +788,9 @@ export function upsertSpatialDeliverableFromTurnText(input: {
   sessionId: string | null;
   markdown: string;
   final: boolean;
+  extractedHi0Ui?: ExtractedHi0UiCode;
 }): SpatialDeliverableItem | null {
-  const extracted = extractHi0UiCodeFromDeliverableText(input.markdown);
+  const extracted = input.extractedHi0Ui ?? extractHi0UiCodeFromDeliverableText(input.markdown);
   if (!extracted.foundFence) {
     return getSpatialDeliverable();
   }
@@ -800,6 +803,7 @@ export function upsertSpatialDeliverableFromTurnText(input: {
     text: input.markdown,
     final: input.final,
     sessionId: input.sessionId,
+    extractedHi0Ui: extracted,
   });
 }
 

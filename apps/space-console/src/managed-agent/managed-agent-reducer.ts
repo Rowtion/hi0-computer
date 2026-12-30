@@ -1,6 +1,7 @@
 import type { ManagedDesktopDigestItem } from '@hi0/protocol';
 import { t } from '../i18n';
 import { formatSessionTitlePreview } from './managed-agent-sse';
+import { advanceHi0UiFenceState } from './hi0-ui-fence-tracker';
 import {
   reconcileOptimisticMessage,
   sharedThreadStateLedger,
@@ -331,9 +332,10 @@ export function applyManagedEventToSnapshot(
       if (chunk) {
         const cur = ensureStreamingState(streamingBySession[sid], sid, ts);
         const nextText = cur.text + chunk;
+        const hi0UiFence = advanceHi0UiFenceState(cur.hi0UiFence, cur.text, chunk, nextText);
         streamingBySession = {
           ...streamingBySession,
-          [sid]: { ...cur, text: nextText },
+          [sid]: { ...cur, text: nextText, hi0UiFence },
         };
         if (
           !existingSummary ||
