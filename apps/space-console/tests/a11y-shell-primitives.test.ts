@@ -448,7 +448,7 @@ test('Audited components enforce accessible names, label-in-name, disclosures, t
   assert.match(orbSrc, /id=\{dormantTipId\}[\s\S]{0,120}role="tooltip"/);
   assert.match(
     orbSrc,
-    /id=\{dormantTipId\}[\s\S]{0,240}onPointerEnter=\{scheduleHoverOpen\}/,
+    /id=\{dormantTipId\}[^>]*onPointerEnter=\{scheduleHoverOpen\}/,
   );
   assert.match(orbSrc, /className="hi0-spirit-orb-btn"[\s\S]{0,260}aria-describedby=/);
 
