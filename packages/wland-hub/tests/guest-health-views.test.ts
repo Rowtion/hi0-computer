@@ -312,7 +312,7 @@ test('host callers use view=live, view=mounts, and view=ready according to their
 
     // 4. BaseOciContainerVmDriver.ensureGuestStartedUnlocked() -> view=mounts
     const execCalls: string[][] = [];
-    const oci = new AppleContainerVmDriver({
+    const oci: AppleContainerVmDriver = new AppleContainerVmDriver({
       baseDataDir: dir,
       displayPort: 48080,
       launcherPort: launcher.port,
@@ -328,6 +328,7 @@ test('host callers use view=live, view=mounts, and view=ready according to their
                 publishedPorts: [
                   { hostPort: 48080, containerPort: 48080 },
                   { hostPort: launcher.port, containerPort: 48081 },
+                  { hostPort: oci.audioPort, containerPort: 48082 },
                 ],
               },
             },
@@ -340,6 +341,16 @@ test('host callers use view=live, view=mounts, and view=ready according to their
     mkdirSync(join(oci.workspaceDir, '.hi0'), { recursive: true });
     writeFileSync(join(oci.appsDir, '.hi0-mount-id'), 'apps-mount-123\n', 'utf8');
     writeFileSync(join(oci.workspaceDir, '.hi0', '.hi0-mount-id'), 'ws-mount-456\n', 'utf8');
+    writeFileSync(
+      join(dir, '.container-config-fingerprint.json'),
+      JSON.stringify({
+        version: 1,
+        runtime: oci.runtime,
+        vmName: oci.vmName,
+        fingerprint: oci.computeContainerConfigFingerprint(),
+      }),
+      'utf8',
+    );
     currentMountIds = { apps: 'apps-mount-123', workspace: 'ws-mount-456' };
 
     launcher.requests.length = 0;
@@ -385,7 +396,7 @@ test('legacy guest ignoring ?view=... works seamlessly with all updated host met
 
   try {
     // 1. OCI driver: inspectContainerState (live), ensureGuestStartedUnlocked (mounts), waitForGuestReadyUnlocked (ready -> full), status (full)
-    const oci = new AppleContainerVmDriver({
+    const oci: AppleContainerVmDriver = new AppleContainerVmDriver({
       baseDataDir: dir,
       displayPort: 48080,
       launcherPort: launcher.port,
@@ -401,6 +412,7 @@ test('legacy guest ignoring ?view=... works seamlessly with all updated host met
                 publishedPorts: [
                   { hostPort: 48080, containerPort: 48080 },
                   { hostPort: launcher.port, containerPort: 48081 },
+                  { hostPort: oci.audioPort, containerPort: 48082 },
                 ],
               },
             },
@@ -420,6 +432,16 @@ test('legacy guest ignoring ?view=... works seamlessly with all updated host met
     oci.ensureHostDirs();
     writeFileSync(join(oci.appsDir, '.hi0-mount-id'), `${mountIds.apps}\n`, 'utf8');
     writeFileSync(join(oci.workspaceDir, '.hi0', '.hi0-mount-id'), `${mountIds.workspace}\n`, 'utf8');
+    writeFileSync(
+      join(dir, '.container-config-fingerprint.json'),
+      JSON.stringify({
+        version: 1,
+        runtime: oci.runtime,
+        vmName: oci.vmName,
+        fingerprint: oci.computeContainerConfigFingerprint(),
+      }),
+      'utf8',
+    );
 
     const status = await oci.ensureRunning();
     assert.equal(status.vmRunning, true);

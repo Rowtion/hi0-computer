@@ -326,6 +326,7 @@ test('DockerVmDriver: pause/resume, commit snapshot, staged rename-swap restore 
                 Ports: {
                   '48080/tcp': [{ HostPort: String(vm.displayPort) }],
                   '48081/tcp': [{ HostPort: String(vm.launcherPort) }],
+                  '48082/tcp': [{ HostPort: String(vm.audioPort) }],
                 },
               },
             },
@@ -557,6 +558,7 @@ test('WslVmDriver: pause/resume without unregistering, wsl --export snapshot, an
     // 6. Delete removes archive and metadata
     await driver.deleteSnapshot(snap.id);
     assert.equal((await driver.listSnapshots()).length, 0);
+    await driver.waitForPendingRetirement();
   } finally {
     await launcher.close();
     rmSync(dir, { recursive: true, force: true });
@@ -1991,6 +1993,7 @@ test('DockerVmDriver: native pause/unpause preserves launcherToken and enforces 
                 Ports: {
                   '48080/tcp': [{ HostPort: String(vm.displayPort) }],
                   '48081/tcp': [{ HostPort: String(vm.launcherPort) }],
+                  '48082/tcp': [{ HostPort: String(vm.audioPort) }],
                 },
               },
             },
@@ -2312,6 +2315,7 @@ test('DockerVmDriver: failed unpause on resume logs warning and falls back to co
                 Ports: {
                   '48080/tcp': [{ HostPort: String(vm.displayPort) }],
                   '48081/tcp': [{ HostPort: String(vm.launcherPort) }],
+                  '48082/tcp': [{ HostPort: String(vm.audioPort) }],
                 },
               },
             },
@@ -2419,6 +2423,7 @@ test('DockerVmDriver: failed unpause propagates error when cold restart fallback
                 Ports: {
                   '48080/tcp': [{ HostPort: String(vm.displayPort) }],
                   '48081/tcp': [{ HostPort: String(vm.launcherPort) }],
+                  '48082/tcp': [{ HostPort: String(vm.audioPort) }],
                 },
               },
             },
@@ -2506,6 +2511,7 @@ test('DockerVmDriver: restart, stopAndRemove, ensureRunning, and restoreSnapshot
                 Ports: {
                   '48080/tcp': [{ HostPort: String(vm.displayPort) }],
                   '48081/tcp': [{ HostPort: String(vm.launcherPort) }],
+                  '48082/tcp': [{ HostPort: String(vm.audioPort) }],
                 },
               },
             },
@@ -3791,5 +3797,104 @@ test('AppleContainerVmDriver: startup reconciliation and orphan sweep prune stop
   } finally {
     await launcher.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WslVmDriver.restoreSnapshot returns immediately after guest readiness while retiring previous distro asynchronously', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-snap-async-retire-'));
+  let guestHealthy = true;
+  let running = true;
+  let unregisterFinished = false;
+  let releaseUnregister!: () => void;
+  const unregisterGate = new Promise<void>((resolve) => {
+    releaseUnregister = resolve;
+  });
+  let unregisterEntered!: () => void;
+  const unregisterStarted = new Promise<void>((resolve) => {
+    unregisterEntered = resolve;
+  });
+  const launcher = await startFakeGuestLauncher(() => guestHealthy);
+
+  try {
+    const driver: WslVmDriver = new WslVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      execWsl: async (args) => {
+        if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+        if (args[0] === '--list' && args[1] === '--running') {
+          return { stdout: running ? `${driver.distroName}\n` : '', stderr: '' };
+        }
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: `${driver.distroName}\n`, stderr: '' };
+        }
+        if (args[0] === '--terminate') {
+          if (args[1] === driver.distroName) {
+            running = false;
+            guestHealthy = false;
+          }
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '--unregister') {
+          unregisterEntered();
+          await unregisterGate;
+          unregisterFinished = true;
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '--export') {
+          writeFileSync(args[2]!, 'fake-wsl-distro-tar', 'utf8');
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '--import') {
+          mkdirSync(args[2]!, { recursive: true });
+          writeFileSync(join(args[2]!, 'ext4.vhdx'), 'restored-vhdx', 'utf8');
+          return { stdout: '', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+      spawnWsl: () => {
+        running = true;
+        guestHealthy = true;
+        const fakeProc = Object.assign(new EventEmitter(), {
+          exitCode: null,
+          pid: 54323,
+          stderr: new EventEmitter(),
+          kill: () => true,
+        });
+        return fakeProc as unknown as ReturnType<
+          NonNullable<NonNullable<ConstructorParameters<typeof WslVmDriver>[0]>['spawnWsl']>
+        >;
+      },
+    });
+    driver.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    mkdirSync(driver.wslInstallDir, { recursive: true });
+    writeFileSync(join(driver.wslInstallDir, 'ext4.vhdx'), 'original-vhdx', 'utf8');
+    const originalDistro = driver.distroName;
+    const originalDir = driver.wslInstallDir;
+
+    const snap = await driver.createSnapshot({ name: 'Async Commit Baseline' });
+
+    // Restore must resolve immediately after guest readiness even while --unregister is blocked
+    const restored = await driver.restoreSnapshot(snap.id);
+    assert.equal(restored.vmRunning, true);
+    assert.notEqual(driver.distroName, originalDistro);
+    assert.equal(unregisterFinished, false, 'restoreSnapshot commit must not block on old distro unregistration');
+
+    await unregisterStarted;
+    releaseUnregister();
+    await driver.waitForPendingRetirement();
+
+    assert.equal(unregisterFinished, true);
+    assert.equal(existsSync(originalDir), false, 'previous distro directory must be removed asynchronously');
+    assert.equal(existsSync(driver.wslInstallDir), true, 'restored distro directory must remain intact');
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

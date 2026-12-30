@@ -873,3 +873,149 @@ test(
     }
   }),
 );
+
+test(
+  'POST /api/space/select and linked-folder routes keep persisted Space state aligned when VM mount updates fail',
+  withTempDir(async (dir) => {
+    const baseDataDir = join(dir, 'app-support');
+    const spaceA = join(dir, 'space-a');
+    const spaceB = join(dir, 'space-b');
+    const hostProject = join(dir, 'external-proj');
+    mkdirSync(hostProject, { recursive: true });
+
+    const spaceConfig = new SpaceConfigManager(baseDataDir);
+    spaceConfig.selectSpace(spaceA);
+
+    let failWorkspaceUpdate = false;
+    let failLinkedUpdate = false;
+    let activeWorkspaceDir = spaceA;
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir,
+      spaceConfig,
+      workspaceDir: spaceA,
+      vm: {
+        status: async () => ({
+          runtime: 'apple-container',
+          vmName: 'hi0-computer',
+          image: 'hi0-runtime:v1',
+          vmRunning: false,
+          waylandReady: false,
+          workspaceDir: activeWorkspaceDir,
+          apps: [],
+        }),
+        ensureRunning: async () => {
+          throw new Error('unused');
+        },
+        launchApp: async () => ({ ok: true }),
+        reset: async () => {
+          throw new Error('unused');
+        },
+        setWorkspaceDir: async (nextDir) => {
+          if (failWorkspaceUpdate) {
+            throw new Error('VM workspace remount failed');
+          }
+          activeWorkspaceDir = nextDir;
+          return { changed: true, recreated: false };
+        },
+        setLinkedFolders: async () => {
+          if (failLinkedUpdate) {
+            throw new Error('VM linked-folder remount failed');
+          }
+          return { changed: true, recreated: false };
+        },
+      },
+    });
+
+    try {
+      const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+
+      // 1. Failing setWorkspaceDir keeps persisted space.json and GET /api/space on spaceA
+      failWorkspaceUpdate = true;
+      const failedSelect = await fetch(`${hub.url}/api/space/select`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({ spaceDir: spaceB }),
+      });
+      assert.equal(failedSelect.status, 400);
+      assert.match(
+        ((await failedSelect.json()) as { error?: string }).error ?? '',
+        /VM workspace remount failed/,
+      );
+      assert.equal(spaceConfig.getState().spaceDir, spaceA);
+      const afterFailedSelect = (await (
+        await fetch(`${hub.url}/api/space`, { headers: authHeaders })
+      ).json()) as { spaceDir: string };
+      assert.equal(afterFailedSelect.spaceDir, spaceA);
+
+      // Retry succeeds once VM update recovers
+      failWorkspaceUpdate = false;
+      const okSelect = await fetch(`${hub.url}/api/space/select`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({ spaceDir: spaceB }),
+      });
+      assert.equal(okSelect.status, 200);
+      assert.equal(spaceConfig.getState().spaceDir, spaceB);
+
+      // 2. Failing setLinkedFolders on add rolls back spaceConfig and currentSpaceState
+      failLinkedUpdate = true;
+      const failedLink = await fetch(`${hub.url}/api/space/linked-folders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({ hostPath: hostProject }),
+      });
+      assert.equal(failedLink.status, 400);
+      assert.match(
+        ((await failedLink.json()) as { error?: string }).error ?? '',
+        /VM linked-folder remount failed/,
+      );
+      assert.deepEqual(spaceConfig.getState().linkedFolders, []);
+      const afterFailedLink = (await (
+        await fetch(`${hub.url}/api/space/linked-folders`, { headers: authHeaders })
+      ).json()) as { linkedFolders: unknown[] };
+      assert.deepEqual(afterFailedLink.linkedFolders, []);
+
+      // Retry succeeds once VM update recovers
+      failLinkedUpdate = false;
+      const okLink = await fetch(`${hub.url}/api/space/linked-folders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({ hostPath: hostProject }),
+      });
+      assert.equal(okLink.status, 200);
+      const linkedSnapshot = spaceConfig.getState().linkedFolders;
+      assert.equal(linkedSnapshot.length, 1);
+
+      // 3. Failing setLinkedFolders on unlink restores exact previous folder entry
+      failLinkedUpdate = true;
+      const failedUnlink = await fetch(
+        `${hub.url}/api/space/linked-folders/${encodeURIComponent(linkedSnapshot[0].id)}`,
+        { method: 'DELETE', headers: authHeaders },
+      );
+      assert.equal(failedUnlink.status, 400);
+      assert.match(
+        ((await failedUnlink.json()) as { error?: string }).error ?? '',
+        /VM linked-folder remount failed/,
+      );
+      assert.deepEqual(spaceConfig.getState().linkedFolders, linkedSnapshot);
+      const afterFailedUnlink = (await (
+        await fetch(`${hub.url}/api/space/linked-folders`, { headers: authHeaders })
+      ).json()) as { linkedFolders: unknown[] };
+      assert.deepEqual(afterFailedUnlink.linkedFolders, linkedSnapshot);
+
+      // Retry succeeds once VM update recovers
+      failLinkedUpdate = false;
+      const okUnlink = await fetch(
+        `${hub.url}/api/space/linked-folders/${encodeURIComponent(linkedSnapshot[0].id)}`,
+        { method: 'DELETE', headers: authHeaders },
+      );
+      assert.equal(okUnlink.status, 200);
+      assert.deepEqual(spaceConfig.getState().linkedFolders, []);
+    } finally {
+      await hub.close();
+    }
+  }),
+);
+

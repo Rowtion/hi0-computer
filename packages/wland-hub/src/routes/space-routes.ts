@@ -649,10 +649,22 @@ export function createSpaceRouteHandler(deps: {
         const body = await deps.readJsonBody(req);
         const requestedDir = typeof body.spaceDir === 'string' ? body.spaceDir : '';
         const prevSpaceDir = currentSpaceState.spaceDir;
-        let nextState: SpaceState;
+        const resolved = validateAndPrepareSpaceDir(requestedDir);
 
+        let vmUpdated = false;
+        if (deps.vm?.setWorkspaceDir && prevSpaceDir !== resolved) {
+          deps.bootstrap?.setVmReconfiguring?.(true);
+          try {
+            await deps.vm.setWorkspaceDir(resolved);
+          } finally {
+            deps.bootstrap?.setVmReconfiguring?.(false);
+          }
+          vmUpdated = true;
+        }
+
+        let nextState: SpaceState;
         if (deps.spaceConfig) {
-          const selected = deps.spaceConfig.selectSpace(requestedDir);
+          const selected = deps.spaceConfig.selectSpace(resolved);
           nextState = {
             initialized: selected.initialized,
             spaceDir: selected.spaceDir,
@@ -660,7 +672,6 @@ export function createSpaceRouteHandler(deps: {
             linkedFolders: selected.linkedFolders ?? [],
           };
         } else {
-          const resolved = validateAndPrepareSpaceDir(requestedDir);
           nextState = {
             initialized: true,
             spaceDir: resolved,
@@ -672,13 +683,7 @@ export function createSpaceRouteHandler(deps: {
         deps.setCurrentSpaceState(nextState);
         await Promise.resolve(deps.onSpaceSelected(nextState.spaceDir));
 
-        if (deps.vm?.setWorkspaceDir && prevSpaceDir !== nextState.spaceDir) {
-          deps.bootstrap?.setVmReconfiguring?.(true);
-          try {
-            await deps.vm.setWorkspaceDir(nextState.spaceDir);
-          } finally {
-            deps.bootstrap?.setVmReconfiguring?.(false);
-          }
+        if (vmUpdated && deps.vm) {
           const latestVm = await deps.vm.status().catch(() => null);
           if (latestVm) {
             deps.bootstrap?.reconcileVmStatus?.(latestVm);

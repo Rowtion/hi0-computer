@@ -185,9 +185,9 @@ export function verifyWindowsBundle({ rootDir, version, arch }) {
       workspace: join(rootDir, 'apps', 'space-console', 'dist', 'index.html'),
     },
     {
-      label: 'wland-hub/dist/firewall.sh',
-      staged: join(runtimeDir, 'packages', 'wland-hub', 'dist', 'firewall.sh'),
-      workspace: join(rootDir, 'packages', 'wland-hub', 'dist', 'firewall.sh'),
+      label: 'wland-hub/dist/firewall.py',
+      staged: join(runtimeDir, 'packages', 'wland-hub', 'dist', 'firewall.py'),
+      workspace: join(rootDir, 'packages', 'wland-hub', 'dist', 'firewall.py'),
     },
     {
       label: '@hi0/managed-agent/dist/index.js',

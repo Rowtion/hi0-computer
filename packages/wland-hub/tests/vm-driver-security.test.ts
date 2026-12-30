@@ -486,7 +486,7 @@ test('Plan A security: Apple, Docker, and WSL drivers wrap all guest user comman
   }
 });
 
-test('Plan A security: ensureRunning pushes host-authoritative single-source firewall.sh via root stdin on boot and reconnect', async () => {
+test('Plan A security: ensureRunning pushes host-authoritative single-source firewall.py via root stdin on boot and reconnect', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-fw-boot-'));
   const expectedToken = 'd'.repeat(64);
   const expectedScript = loadFirewallScript();
@@ -558,13 +558,13 @@ test('Plan A security: ensureRunning pushes host-authoritative single-source fir
       launcherToken: expectedToken,
     });
 
-    // 1. Default mode ('all'): boot/reconnect MUST push single-source firewall.sh via root stdin
+    // 1. Default mode ('all'): boot/reconnect MUST push single-source firewall.py via root stdin
     const st1 = await vm.ensureRunning();
     assert.equal(st1.waylandReady, true);
     assert.equal(st1.firewallActive, true);
     assert.deepEqual(st1.blockedCidrs, ['10.0.0.0/8', '169.254.0.0/16']);
     assert.equal(pushedPayloads.length, 1);
-    assert.deepEqual(pushedPayloads[0]?.argv.slice(0, 3), ['/bin/sh', '-s', '--']);
+    assert.deepEqual(pushedPayloads[0]?.argv.slice(0, 3), ['python3', '-I', '-']);
     assert.equal(pushedPayloads[0]?.stdin, expectedScript);
     assert.equal(JSON.parse(pushedPayloads[0]!.argv[3]!).mode, 'all');
 
@@ -686,7 +686,7 @@ test('Root exec isolation: buildGuestRootSpawnSpec executes argv directly as roo
   }
 });
 
-test('Root Python isolation: DockerVmDriver.applyNetworkEgressPolicy runs /bin/sh -s directly with -w /, keeps python3 -I for python3 commands, and never imports /workspace/hashlib.py', async (t) => {
+test('Root Python isolation: DockerVmDriver.applyNetworkEgressPolicy runs python3 -I - directly with -w /, keeps python3 -I for python3 commands, and never imports /workspace/hashlib.py', async (t) => {
   if (process.platform === 'win32') {
     t.skip('POSIX shell docker shim test runs on Linux/macOS');
     return;
@@ -735,7 +735,7 @@ test('Root Python isolation: DockerVmDriver.applyNetworkEgressPolicy runs /bin/s
   );
   chmodSync(dockerShimPath, 0o755);
 
-  // Minimal iptables/iptables-restore stubs so firewall.sh completes cleanly
+  // Minimal iptables/iptables-restore stubs so firewall.py completes cleanly
   for (const tool of ['iptables', 'iptables-restore']) {
     const toolPath = join(binDir, tool);
     writeFileSync(toolPath, '#!/bin/sh\nexit 0\n', 'utf8');
@@ -763,7 +763,7 @@ test('Root Python isolation: DockerVmDriver.applyNetworkEgressPolicy runs /bin/s
     });
     const result = await driver.applyNetworkEgressPolicy({ mode: 'none', allowedDomains: [] });
     assert.equal(result.ok, true, `applyNetworkEgressPolicy failed: ${result.error ?? ''}`);
-    assert.equal(result.firewallActive, true, 'applyNetworkEgressPolicy must have executed firewall.sh');
+    assert.equal(result.firewallActive, true, 'applyNetworkEgressPolicy must have executed firewall.py');
     assert.equal(existsSync(canaryFile), false, 'shadow /workspace/hashlib.py must NEVER be imported');
 
     const { readFileSync } = await import('node:fs');
@@ -771,10 +771,10 @@ test('Root Python isolation: DockerVmDriver.applyNetworkEgressPolicy runs /bin/s
     const wIdx = loggedArgs.indexOf('-w');
     assert.ok(wIdx >= 0, 'docker exec must include -w');
     assert.equal(loggedArgs[wIdx + 1], '/', 'docker exec root command must use -w /');
-    assert.equal(loggedArgs.includes('python3'), false, 'docker exec for /bin/sh must not wrap in python3 trampoline');
-    const shIdx = loggedArgs.indexOf('/bin/sh');
-    assert.ok(shIdx > wIdx, 'docker exec root command must invoke /bin/sh directly');
-    assert.deepEqual(loggedArgs.slice(shIdx, shIdx + 3), ['/bin/sh', '-s', '--']);
+    assert.equal(loggedArgs.includes('/bin/sh'), false, 'docker exec for firewall.py must not wrap in /bin/sh');
+    const fwPyIdx = loggedArgs.indexOf('python3');
+    assert.ok(fwPyIdx > wIdx, 'docker exec root command must invoke python3 directly');
+    assert.deepEqual(loggedArgs.slice(fwPyIdx, fwPyIdx + 3), ['python3', '-I', '-']);
 
     // When argv[0] is python3, execGuestRootCommand must still pass -w / and python3 -I
     const pyRes = await driver.execGuestRootCommand(['python3', '-c', 'import hashlib; print("isolated-ok")']);

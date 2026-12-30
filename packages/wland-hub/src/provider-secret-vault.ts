@@ -6,6 +6,7 @@ import {
   readFileSync,
   rmSync,
 } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { ProviderOAuthSecretPair, ProviderSecretStore } from '@hi0/managed-agent';
 import type { ManagedProviderId } from '@hi0/protocol';
@@ -18,8 +19,12 @@ import {
 import { redactSecretText } from './redaction.js';
 import {
   hardenVaultDirectory,
+  hardenVaultDirectoryAsync,
   hardenVaultFile,
+  hardenVaultFileAsync,
   loadOrCreateProtectedMasterKey,
+  loadOrCreateProtectedMasterKeyAsync,
+  resolveCurrentWindowsUserSidAsync,
   WindowsVaultProtectionError,
   type WindowsVaultProtectionRuntime,
   writeAtomicSecure,
@@ -267,6 +272,53 @@ export class ProviderSecretVault {
     return this.cachedMasterKey;
   }
 
+  private async getOrCreateMasterKeyAsync(): Promise<Buffer> {
+    if (this.masterKeyOverride) return this.masterKeyOverride;
+    if (this.cachedMasterKey) return this.cachedMasterKey;
+
+    const envMaster = process.env.HI0_VAULT_MASTER_KEY?.trim();
+    if (envMaster) {
+      this.cachedMasterKey = createHash('sha256').update(envMaster, 'utf8').digest();
+      return this.cachedMasterKey;
+    }
+
+    if (this.masterKeyPath && this.vaultDir) {
+      const key = await loadOrCreateProtectedMasterKeyAsync({
+        vaultDir: this.vaultDir,
+        masterKeyPath: this.masterKeyPath,
+        legacyEncoding: 'base64',
+        runtime: this.vaultProtection,
+      });
+      this.cachedMasterKey = key;
+      return key;
+    }
+
+    this.cachedMasterKey = randomBytes(32);
+    return this.cachedMasterKey;
+  }
+
+  private async prewarmWindowsVaultStateAsync(): Promise<void> {
+    const hasEnvelope = Boolean(this.envelopePath && existsSync(this.envelopePath));
+    const hasMasterKey = Boolean(this.masterKeyPath && existsSync(this.masterKeyPath));
+    if (!hasEnvelope && !hasMasterKey) {
+      return;
+    }
+    const platform = this.vaultProtection?.platform ?? process.platform;
+    if (platform === 'win32') {
+      await resolveCurrentWindowsUserSidAsync(this.vaultProtection).catch(() => {});
+    }
+    if (
+      !this.masterKeyOverride &&
+      !this.cachedMasterKey &&
+      !process.env.HI0_VAULT_MASTER_KEY?.trim() &&
+      this.masterKeyPath &&
+      this.vaultDir &&
+      hasMasterKey
+    ) {
+      await this.getOrCreateMasterKeyAsync();
+    }
+  }
+
   private buildHelperArgs(action: 'get' | 'set' | 'delete'): string[] {
     const args = ['--hi0-vault', action, VAULT_ACCOUNT_NAME];
     if (this.baseDataDir) {
@@ -482,6 +534,29 @@ export class ProviderSecretVault {
     return null;
   }
 
+  private async readFromEnvelopeAsync(): Promise<string | null> {
+    if (!this.envelopePath || !existsSync(this.envelopePath)) return null;
+    try {
+      if (this.vaultDir && existsSync(this.vaultDir)) {
+        await hardenVaultDirectoryAsync(this.vaultDir, this.vaultProtection);
+      }
+      await hardenVaultFileAsync(this.envelopePath, this.vaultProtection);
+      const parsed = JSON.parse(
+        await readFile(this.envelopePath, 'utf8'),
+      ) as EncryptedProviderSecretsEnvelope;
+      if (parsed?.version === 1 && parsed.sealed?.alg === 'aes-256-gcm') {
+        const masterKey = await this.getOrCreateMasterKeyAsync();
+        return unsealPayload(parsed.sealed, masterKey);
+      }
+    } catch (err) {
+      if (err instanceof WindowsVaultProtectionError) {
+        throw err;
+      }
+      // Corrupt or unreadable envelope
+    }
+    return null;
+  }
+
   private removeEnvelopeFile(): void {
     if (this.envelopePath && existsSync(this.envelopePath)) {
       try {
@@ -510,7 +585,7 @@ export class ProviderSecretVault {
 
   private applyNativeReadResult(
     nativeResult: NativeHelperReadResult,
-    options: { forMutation?: boolean } = {},
+    options: { forMutation?: boolean; preloadedLegacyJson?: string | null } = {},
   ): void {
     if (nativeResult.status === 'found') {
       try {
@@ -536,7 +611,11 @@ export class ProviderSecretVault {
 
     if (nativeResult.status === 'not-found') {
       const legacyJson =
-        this.nativeBackend === 'windows-dpapi' ? this.readFromEnvelope() : null;
+        this.nativeBackend === 'windows-dpapi'
+          ? (options.preloadedLegacyJson !== undefined
+              ? options.preloadedLegacyJson
+              : this.readFromEnvelope())
+          : null;
       try {
         this.applyLoadedJson(legacyJson);
       } catch {
@@ -564,26 +643,51 @@ export class ProviderSecretVault {
 
   /**
    * Non-blocking asynchronous vault refresh using `execFile`.
-   * Deduplicates concurrent callers via a single in-flight promise.
+   * Pre-warms Windows SID and DPAPI master key asynchronously on encrypted-vault backends
+   * and deduplicates concurrent callers via a single in-flight promise.
    */
   refreshAsync(): Promise<void> {
     if (this.loaded) {
-      return Promise.resolve();
-    }
-    if (!this.nativeHelperPath) {
-      this.ensureLoaded();
       return Promise.resolve();
     }
     if (this.inFlightRefresh) {
       return this.inFlightRefresh;
     }
     const generation = this.stateGeneration;
-    const promise = this.readFromNativeHelperAsync()
-      .then((nativeResult) => {
+    if (!this.nativeHelperPath) {
+      const promise = (async () => {
+        await this.prewarmWindowsVaultStateAsync();
+        const rawJson = await this.readFromEnvelopeAsync();
         if (this.loaded || generation !== this.stateGeneration) {
           return;
         }
-        this.applyNativeReadResult(nativeResult);
+        try {
+          this.applyLoadedJson(rawJson);
+        } catch {
+          this.applyLoadedJson(null);
+        }
+        this.loaded = true;
+      })().finally(() => {
+        if (this.inFlightRefresh === promise) {
+          this.inFlightRefresh = null;
+        }
+      });
+      this.inFlightRefresh = promise;
+      return promise;
+    }
+    const promise = this.readFromNativeHelperAsync()
+      .then(async (nativeResult) => {
+        if (this.loaded || generation !== this.stateGeneration) {
+          return;
+        }
+        const preloadedLegacyJson =
+          nativeResult.status === 'not-found' && this.nativeBackend === 'windows-dpapi'
+            ? await this.readFromEnvelopeAsync()
+            : undefined;
+        if (this.loaded || generation !== this.stateGeneration) {
+          return;
+        }
+        this.applyNativeReadResult(nativeResult, { preloadedLegacyJson });
       })
       .finally(() => {
         if (this.inFlightRefresh === promise) {
@@ -621,7 +725,7 @@ export class ProviderSecretVault {
     const tasks: Array<Promise<unknown>> = [];
     if (!this.loaded) {
       if (!this.nativeHelperPath) {
-        this.ensureLoaded();
+        tasks.push(this.refreshAsync());
       } else if (
         this.inFlightRefresh ||
         this.consecutiveReadFailures === 0 ||

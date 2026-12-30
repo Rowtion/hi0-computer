@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { redactSecretText } from '../redaction.js';
+import { WindowsVaultProtectionError } from '../windows-vault-protection.js';
 import { normalizeAllowlistChatIds } from './connector-vault.js';
 import type { ConnectorSubsystem } from './index.js';
 
@@ -14,6 +15,14 @@ function sendPhase2ConnectorError(
   res: ServerResponse,
   err: unknown,
 ): void {
+  if (err instanceof WindowsVaultProtectionError) {
+    sendJson(res, 503, {
+      ok: false,
+      code: 'CONNECTOR_VAULT_UNAVAILABLE',
+      error: redactSecretText(err.message),
+    });
+    return;
+  }
   const typed = err as { statusCode?: number; code?: string; message?: string };
   const status =
     typeof typed?.statusCode === 'number' && typed.statusCode >= 400 && typed.statusCode < 600

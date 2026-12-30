@@ -2245,13 +2245,149 @@ where
     0
 }
 
-/// Handles `--hi0-vault get|set|delete <account> [--data-dir <dir>]` invoked by `wland-hub`.
-/// Secrets are read strictly from stdin for `set` and protected via Windows DPAPI (`CryptProtectData`).
+const BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_encode(input: &[u8]) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(BASE64_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+        out.push(BASE64_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(BASE64_ALPHABET[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(BASE64_ALPHABET[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn decode_base64_char(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn base64_decode(raw: &str) -> Result<Vec<u8>, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return Err("invalid base64 length");
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let total_chunks = bytes.len() / 4;
+    for (chunk_idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = chunk_idx + 1 == total_chunks;
+        let v0 = decode_base64_char(chunk[0]).ok_or("invalid base64 character")?;
+        let v1 = decode_base64_char(chunk[1]).ok_or("invalid base64 character")?;
+        let pad2 = chunk[2] == b'=';
+        let pad3 = chunk[3] == b'=';
+        if (pad2 || pad3) && !is_last {
+            return Err("unexpected base64 padding");
+        }
+        if pad2 && !pad3 {
+            return Err("malformed base64 padding");
+        }
+        let v2 = if pad2 {
+            0
+        } else {
+            decode_base64_char(chunk[2]).ok_or("invalid base64 character")?
+        };
+        let v3 = if pad3 {
+            0
+        } else {
+            decode_base64_char(chunk[3]).ok_or("invalid base64 character")?
+        };
+
+        if pad2 && (v1 & 0x0f) != 0 {
+            return Err("non-canonical base64 trailing bits");
+        }
+        if !pad2 && pad3 && (v2 & 0x03) != 0 {
+            return Err("non-canonical base64 trailing bits");
+        }
+
+        out.push((v0 << 2) | (v1 >> 4));
+        if !pad2 {
+            out.push((v1 << 4) | (v2 >> 2));
+        }
+        if !pad3 {
+            out.push((v2 << 6) | v3);
+        }
+    }
+    Ok(out)
+}
+
+fn handle_vault_dpapi_transform<F>(raw_b64: &str, transform: F) -> (i32, Option<String>)
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, String>,
+{
+    let Ok(input) = base64_decode(raw_b64) else {
+        return (1, None);
+    };
+    if input.is_empty() {
+        return (1, None);
+    }
+    let Ok(output) = transform(&input) else {
+        return (1, None);
+    };
+    if output.is_empty() {
+        return (1, None);
+    }
+    (0, Some(base64_encode(&output)))
+}
+
+/// Handles `--hi0-vault get|set|delete <account> [--data-dir <dir>]` and stateless
+/// `--hi0-vault protect|unprotect [--stdin]` invoked by `wland-hub`.
+/// Secrets are read strictly from stdin and protected via Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`).
 fn try_handle_vault_cli(cli_args: &[String]) -> Option<i32> {
-    if cli_args.len() < 4 || cli_args[1] != "--hi0-vault" {
+    if cli_args.len() < 3 || cli_args[1] != "--hi0-vault" {
         return None;
     }
     let action = cli_args[2].as_str();
+
+    if action == "protect" || action == "unprotect" {
+        use std::io::{Read, Write};
+        let mut raw = String::new();
+        if std::io::stdin().read_to_string(&mut raw).is_err() {
+            return Some(1);
+        }
+        let (code, encoded) = if action == "protect" {
+            handle_vault_dpapi_transform(&raw, win32::dpapi_protect)
+        } else {
+            handle_vault_dpapi_transform(&raw, win32::dpapi_unprotect)
+        };
+        if let Some(out_b64) = encoded {
+            let mut stdout = std::io::stdout();
+            if stdout.write_all(out_b64.as_bytes()).is_err() || stdout.flush().is_err() {
+                return Some(1);
+            }
+        }
+        return Some(code);
+    }
+
+    if cli_args.len() < 4 {
+        return Some(1);
+    }
     let account = cli_args[3].as_str();
     let mut data_dir_override: Option<&str> = None;
     let mut idx = 4;
@@ -2272,7 +2408,8 @@ fn try_handle_vault_cli(cli_args: &[String]) -> Option<i32> {
             let (code, plaintext) = handle_vault_get(&blob_path, win32::dpapi_unprotect);
             if let Some(bytes) = plaintext {
                 use std::io::Write;
-                if std::io::stdout().write_all(&bytes).is_err() {
+                let mut stdout = std::io::stdout();
+                if stdout.write_all(&bytes).is_err() || stdout.flush().is_err() {
                     return Some(1);
                 }
             }
@@ -6447,5 +6584,114 @@ mod tests {
         assert_eq!(data_ok.as_deref(), Some(b"AIzaSyValid".as_slice()));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn base64_encode_decode_matches_rfc4648_and_rejects_invalid_inputs() {
+        use super::{base64_decode, base64_encode};
+
+        let vectors: &[(&[u8], &str)] = &[
+            (b"", ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"fooba", "Zm9vYmE="),
+            (b"foobar", "Zm9vYmFy"),
+        ];
+        for (plain, encoded) in vectors {
+            assert_eq!(base64_encode(plain), *encoded);
+            assert_eq!(base64_decode(encoded).unwrap(), *plain);
+        }
+
+        // Round-trip all 256 byte values with surrounding whitespace
+        let all_bytes: Vec<u8> = (0u8..=255u8).collect();
+        let encoded_all = base64_encode(&all_bytes);
+        assert_eq!(
+            base64_decode(&format!("  {encoded_all}\r\n")).unwrap(),
+            all_bytes
+        );
+
+        // Reject malformed length, bad chars, bad padding, and non-canonical trailing bits
+        assert!(base64_decode("abc").is_err());
+        assert!(base64_decode("ab*d").is_err());
+        assert!(base64_decode("ab=d").is_err());
+        assert!(base64_decode("Zg==Zg==").is_err());
+        assert!(base64_decode("Zh==").is_err());
+    }
+
+    #[test]
+    fn vault_dpapi_transform_handles_protect_unprotect_and_error_cases() {
+        use super::{base64_decode, base64_encode, handle_vault_dpapi_transform};
+
+        let master_key: Vec<u8> = (0u8..32u8).collect();
+        let key_b64 = base64_encode(&master_key);
+
+        // Protect succeeds and returns base64-encoded ciphertext
+        let (protect_code, sealed_b64) = handle_vault_dpapi_transform(&key_b64, |plain| {
+            assert_eq!(plain, master_key.as_slice());
+            let mut out = b"sealed:".to_vec();
+            out.extend(plain.iter().map(|b| b ^ 0x5a));
+            Ok(out)
+        });
+        assert_eq!(protect_code, 0);
+        let sealed_b64 = sealed_b64.expect("protect should emit base64 output");
+
+        // Unprotect round-trips back to exact original master key bytes
+        let (unprotect_code, unsealed_b64) =
+            handle_vault_dpapi_transform(&format!("{sealed_b64}\n"), |cipher| {
+                let body = cipher
+                    .strip_prefix(b"sealed:")
+                    .ok_or_else(|| "bad header".to_string())?;
+                Ok(body.iter().map(|b| b ^ 0x5a).collect())
+            });
+        assert_eq!(unprotect_code, 0);
+        let unsealed_b64 = unsealed_b64.expect("unprotect should emit base64 output");
+        assert_eq!(base64_decode(&unsealed_b64).unwrap(), master_key);
+
+        // Empty, invalid base64, DPAPI error, and empty output all fail closed with exit code 1
+        assert_eq!(
+            handle_vault_dpapi_transform("   ", |b| Ok(b.to_vec())),
+            (1, None)
+        );
+        assert_eq!(
+            handle_vault_dpapi_transform("not-valid-b64!", |b| Ok(b.to_vec())),
+            (1, None)
+        );
+        assert_eq!(
+            handle_vault_dpapi_transform(&key_b64, |_| Err("CryptProtectData failed".to_string())),
+            (1, None)
+        );
+        assert_eq!(
+            handle_vault_dpapi_transform(&key_b64, |_| Ok(Vec::new())),
+            (1, None)
+        );
+    }
+
+    #[test]
+    fn try_handle_vault_cli_ignores_non_vault_args_and_rejects_unknown_actions() {
+        use super::try_handle_vault_cli;
+
+        assert_eq!(try_handle_vault_cli(&["Hi0.exe".to_string()]), None);
+        assert_eq!(
+            try_handle_vault_cli(&["Hi0.exe".to_string(), "--other".to_string()]),
+            None
+        );
+        assert_eq!(
+            try_handle_vault_cli(&[
+                "Hi0.exe".to_string(),
+                "--hi0-vault".to_string(),
+                "unknown-action".to_string(),
+            ]),
+            Some(1)
+        );
+        assert_eq!(
+            try_handle_vault_cli(&[
+                "Hi0.exe".to_string(),
+                "--hi0-vault".to_string(),
+                "get".to_string(),
+            ]),
+            Some(1)
+        );
     }
 }

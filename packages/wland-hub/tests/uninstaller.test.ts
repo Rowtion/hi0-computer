@@ -1425,82 +1425,6 @@ test('inspectUninstallPlan and executeUninstall skip wsl.exe when precheck repor
   }
 });
 
-test('inspectUninstallPlan and executeUninstall discover and remove macOS Apple container slot containers by prefix', async () => {
-  const home = makeTempDir();
-  try {
-    const baseDataDir = join(home, 'Library', 'Application Support', 'Hi0');
-    mkdirSync(baseDataDir, { recursive: true });
-
-    const calls: Array<{ file: string; args: string[] }> = [];
-    const mockExec = async (file: string, args: string[]): Promise<UninstallExecResult> => {
-      calls.push({ file, args });
-      if (file === 'container' && args[0] === '--version') {
-        return { ok: true, stdout: 'container CLI version 1.7.1', stderr: '' };
-      }
-      if (file === 'container' && args[0] === 'list') {
-        return {
-          ok: true,
-          stdout: [
-            'ID IMAGE STATE',
-            'custom-vm-slot-1700000000-abcd1234 custom/image:latest running',
-            'hi0-computer-slot-1700000001-ef567890 other/image:v1 stopped',
-            'unrelated-app ubuntu:latest running',
-          ].join('\n'),
-          stderr: '',
-        };
-      }
-      if (file === 'container' && args[0] === 'image' && args[1] === 'ls') {
-        return { ok: true, stdout: 'NAME TAG DIGEST\n', stderr: '' };
-      }
-      return { ok: true, stdout: '', stderr: '' };
-    };
-
-    const plan = await inspectUninstallPlan({
-      platform: 'darwin',
-      homeDir: home,
-      env: {},
-      baseDataDir,
-      vmName: 'custom-vm',
-      execFn: mockExec,
-    });
-    assert.deepEqual(plan.containers.sort(), [
-      'custom-vm-slot-1700000000-abcd1234',
-      'hi0-computer-slot-1700000001-ef567890',
-    ]);
-
-    calls.length = 0;
-    const res = await executeUninstall(
-      { removeRuntime: true, removeMcpAndSkills: false, removeAppData: false, removeWorkspace: false },
-      {
-        platform: 'darwin',
-        homeDir: home,
-        env: {},
-        baseDataDir,
-        vmName: 'custom-vm',
-        execFn: mockExec,
-      },
-    );
-    assert.equal(res.ok, true);
-    assert.ok(
-      calls.some(
-        (c) => c.file === 'container' && c.args.join(' ') === 'delete --force custom-vm-slot-1700000000-abcd1234',
-      ),
-    );
-    assert.ok(
-      calls.some(
-        (c) => c.file === 'container' && c.args.join(' ') === 'delete --force hi0-computer-slot-1700000001-ef567890',
-      ),
-    );
-    assert.equal(
-      calls.some((c) => c.args.includes('unrelated-app')),
-      false,
-      'uninstaller must not touch unrelated containers',
-    );
-  } finally {
-    rmSync(home, { recursive: true, force: true });
-  }
-});
-
 test('resolveHostAppDataPaths on win32 includes both %LOCALAPPDATA%\\Hi0 and legacy %LOCALAPPDATA%\\Hi0Computer without duplicates', () => {
   const home = makeTempDir();
   try {
@@ -1641,5 +1565,81 @@ test('Windows uninstall removes legacy %LOCALAPPDATA%\\Hi0Computer and does not 
   } finally {
     rmSync(home, { recursive: true, force: true });
     rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test('inspectUninstallPlan and executeUninstall discover and remove macOS Apple container slot containers by prefix', async () => {
+  const home = makeTempDir();
+  try {
+    const baseDataDir = join(home, 'Library', 'Application Support', 'Hi0');
+    mkdirSync(baseDataDir, { recursive: true });
+
+    const calls: Array<{ file: string; args: string[] }> = [];
+    const mockExec = async (file: string, args: string[]): Promise<UninstallExecResult> => {
+      calls.push({ file, args });
+      if (file === 'container' && args[0] === '--version') {
+        return { ok: true, stdout: 'container CLI version 1.7.1', stderr: '' };
+      }
+      if (file === 'container' && args[0] === 'list') {
+        return {
+          ok: true,
+          stdout: [
+            'ID IMAGE STATE',
+            'custom-vm-slot-1700000000-abcd1234 custom/image:latest running',
+            'hi0-computer-slot-1700000001-ef567890 other/image:v1 stopped',
+            'unrelated-app ubuntu:latest running',
+          ].join('\n'),
+          stderr: '',
+        };
+      }
+      if (file === 'container' && args[0] === 'image' && args[1] === 'ls') {
+        return { ok: true, stdout: 'NAME TAG DIGEST\n', stderr: '' };
+      }
+      return { ok: true, stdout: '', stderr: '' };
+    };
+
+    const plan = await inspectUninstallPlan({
+      platform: 'darwin',
+      homeDir: home,
+      env: {},
+      baseDataDir,
+      vmName: 'custom-vm',
+      execFn: mockExec,
+    });
+    assert.deepEqual(plan.containers.sort(), [
+      'custom-vm-slot-1700000000-abcd1234',
+      'hi0-computer-slot-1700000001-ef567890',
+    ]);
+
+    calls.length = 0;
+    const res = await executeUninstall(
+      { removeRuntime: true, removeMcpAndSkills: false, removeAppData: false, removeWorkspace: false },
+      {
+        platform: 'darwin',
+        homeDir: home,
+        env: {},
+        baseDataDir,
+        vmName: 'custom-vm',
+        execFn: mockExec,
+      },
+    );
+    assert.equal(res.ok, true);
+    assert.ok(
+      calls.some(
+        (c) => c.file === 'container' && c.args.join(' ') === 'delete --force custom-vm-slot-1700000000-abcd1234',
+      ),
+    );
+    assert.ok(
+      calls.some(
+        (c) => c.file === 'container' && c.args.join(' ') === 'delete --force hi0-computer-slot-1700000001-ef567890',
+      ),
+    );
+    assert.equal(
+      calls.some((c) => c.args.includes('unrelated-app')),
+      false,
+      'uninstaller must not touch unrelated containers',
+    );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
   }
 });
