@@ -17,12 +17,19 @@ import contextlib
 import os
 import select
 import signal
-import socket
 import subprocess
 import sys
 import threading
 import time
 from collections.abc import Callable
+
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+_PARENT_DIR = os.path.dirname(_THIS_DIR)
+if _PARENT_DIR not in sys.path:
+    sys.path.insert(0, _PARENT_DIR)
+
+from hi0_guest.sys_utils import probe_unix_socket
+from hi0_guest.sys_utils import which_executable as _which
 
 DEFAULT_WAYLAND_SOCKET = "/run/hi0-gui/wayland-0"
 DEFAULT_DISPLAY_PORT = "48080"
@@ -53,19 +60,6 @@ def _log(msg: str) -> None:
     sys.stderr.flush()
 
 
-def probe_unix_socket(path: str, timeout: float = 0.25) -> bool:
-    """Return True if an AF_UNIX stream socket at `path` actively accepts connections."""
-    if not path:
-        return False
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(timeout)
-            sock.connect(path)
-            return True
-    except OSError:
-        return False
-
-
 def remove_stale_wayland_socket(path: str) -> bool:
     """Unlink any existing stale Wayland socket file at `path`."""
     if not path:
@@ -77,24 +71,6 @@ def remove_stale_wayland_socket(path: str) -> bool:
     except OSError:
         pass
     return False
-
-
-def _which(name: str) -> str | None:
-    """Lightweight POSIX PATH lookup avoiding eager shutil import."""
-    if not name:
-        return None
-    if os.sep in name:
-        return name if os.path.isfile(name) and os.access(name, os.X_OK) else None
-    path_env = os.environ.get("PATH")
-    if path_env is None:
-        path_env = os.defpath
-    if not path_env:
-        return None
-    for directory in path_env.split(os.pathsep):
-        candidate = os.path.join(directory or ".", name)
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return candidate
-    return None
 
 
 def enable_atspi_dbus_properties(timeout: float = 2.0) -> bool:
