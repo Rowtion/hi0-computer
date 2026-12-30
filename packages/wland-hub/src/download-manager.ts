@@ -5,7 +5,7 @@ import fs, {
   readFileSync,
   statSync,
 } from 'node:fs';
-import fsPromises, { open as fsOpen, writeFile as fsWriteFile } from 'node:fs/promises';
+import fsPromises, { writeFile as fsWriteFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { Readable } from 'node:stream';
 import { isNonPublicHostname } from './network-blocklist.js';
@@ -17,6 +17,7 @@ const RENAME_RETRY_DELAYS_MS = [50, 100, 200, 400, 800, 1200];
 const DEFAULT_MAX_REDIRECTS = 5;
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
 const CROSS_ORIGIN_SAFE_HEADERS = new Set(['range', 'accept']);
+const MAX_INLINE_HASH_BUFFER_BYTES = 64 * 1024 * 1024;
 
 class RedirectValidationError extends Error {
   constructor(message: string) {
@@ -388,7 +389,7 @@ export interface DownloadParallelRangesOptions {
   /** Optional redirect validator (defaults to HTTPS-only non-private/non-loopback policy; redirects are always followed manually up to `maxRedirects`). */
   validateRedirectUrl?: (nextUrl: string) => boolean;
   maxRedirects?: number;
-  /** Maximum in-memory bytes buffered for out-of-order inline SHA-256 hashing (defaults to min(32 MB, 4 chunks)). */
+  /** Maximum in-memory bytes buffered for out-of-order inline SHA-256 hashing (defaults to min(64 MiB, chunkSize * (concurrency + 2)), capped at 64 MiB). */
   maxInlineHashBufferBytes?: number;
   onProgress?: (info: DownloadProgressInfo) => void;
 }
@@ -716,7 +717,10 @@ export async function downloadParallelRanges(
   const matchUrlInMeta = options.matchUrlInMeta !== false;
   const maxHashBufferBytes = Math.max(
     0,
-    options.maxInlineHashBufferBytes ?? Math.min(32 * 1024 * 1024, chunkSize * 4),
+    Math.min(
+      MAX_INLINE_HASH_BUFFER_BYTES,
+      options.maxInlineHashBufferBytes ?? chunkSize * (concurrency + 2),
+    ),
   );
 
   if (outerSignal?.aborted) {
@@ -877,7 +881,7 @@ export async function downloadParallelRanges(
     completedSet.size > 0 &&
     existsSync(options.destPath) &&
     statSync(options.destPath).size === totalBytes;
-  const fh = await fsOpen(options.destPath, openExisting ? 'r+' : 'w+');
+  const fh = await fsPromises.open(options.destPath, openExisting ? 'r+' : 'w+');
 
   // Compute SHA-256 inline strictly in chunk-index order for fresh non-resumed downloads.
   // Resumed downloads omit sha256 so callers verify the full file from disk.

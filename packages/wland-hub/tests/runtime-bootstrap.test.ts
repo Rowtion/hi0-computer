@@ -4130,40 +4130,17 @@ test('runtime-bootstrap.ts and archive-stream.ts configure 1 MB highWaterMark on
   const archiveStreamSrc = readFileSync(resolve(import.meta.dirname, '../src/archive-stream.ts'), 'utf8');
   const wslDriverSrc = readFileSync(resolve(import.meta.dirname, '../src/wsl-vm-driver.ts'), 'utf8');
 
-  const bootstrapMatches = bootstrapSrc.match(/createReadStream\([^)]+highWaterMark:\s*1024\s*\*\s*1024/g) ?? [];
-  assert.equal(
-    bootstrapMatches.length,
-    3,
-    `Expected all 3 gzip decompression createReadStream calls in runtime-bootstrap.ts to set 1 MB highWaterMark, found ${bootstrapMatches.length}`,
-  );
-  assert.match(
-    archiveStreamSrc,
-    /createReadStream\(archivePath,\s*\{\s*highWaterMark:\s*1024\s*\*\s*1024\s*\}\)/,
-    'Expected archive-stream.ts streamCompressedArchiveToChildStdin to set 1 MB highWaterMark',
-  );
+  assert.match(archiveStreamSrc, /ARCHIVE_STREAM_BUFFER_BYTES\s*=\s*1024\s*\*\s*1024/);
+  assert.match(archiveStreamSrc, /createReadStream\(archivePath,\s*\{\s*highWaterMark:\s*ARCHIVE_STREAM_BUFFER_BYTES\s*\}\)/);
+  assert.match(archiveStreamSrc, /createReadStream\(archivePath,\s*\{\s*highWaterMark:\s*1024\s*\*\s*1024\s*\}\)/);
+  assert.match(bootstrapSrc, /verifyAndDecompressArchiveToFile\(/);
+  assert.match(wslDriverSrc, /verifyAndDecompressArchiveToFile\(/);
 
-  // Verify createZstdDecompressorStream and all createGunzip call sites pass 1 MiB chunkSize
+  // Verify createZstdDecompressorStream and createGunzip call sites pass 1 MiB chunkSize
   const zstdStream = createZstdDecompressorStream() as unknown as { _chunkSize?: number };
-  assert.equal(
-    zstdStream._chunkSize,
-    1024 * 1024,
-    'Expected createZstdDecompressorStream to configure 1 MiB chunkSize',
-  );
-  assert.match(
-    archiveStreamSrc,
-    /createGunzip\(\{\s*chunkSize:\s*1024\s*\*\s*1024\s*\}\)/,
-    'Expected archive-stream.ts createGunzip to pass 1 MiB chunkSize',
-  );
-  assert.match(
-    wslDriverSrc,
-    /createGunzip\(\{\s*chunkSize:\s*1024\s*\*\s*1024\s*\}\)/,
-    'Expected wsl-vm-driver.ts createGunzip to pass 1 MiB chunkSize',
-  );
-  assert.match(
-    bootstrapSrc,
-    /createGunzip\(\{\s*chunkSize:\s*1024\s*\*\s*1024\s*\}\)/,
-    'Expected runtime-bootstrap.ts createGunzip to pass 1 MiB chunkSize',
-  );
+  assert.equal(zstdStream._chunkSize, 1024 * 1024);
+  assert.match(archiveStreamSrc, /createGunzip\(\{\s*chunkSize:\s*1024\s*\*\s*1024\s*\}\)/);
+  assert.match(archiveStreamSrc, /createGunzip\(\{\s*chunkSize:\s*ARCHIVE_STREAM_BUFFER_BYTES\s*\}\)/);
 });
 
 test('discoverBundledRuntimeImage prefers .vhdx.zst over .vhdx.gz and verifies SHA-256 before import', async () => {
@@ -6113,4 +6090,41 @@ test('RuntimeBootstrapManager + WslVmDriver: resetToIdle() during Step 7 rolls b
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('RuntimeBootstrapManager performs single archive read on fused staged, bundled, and cached .part paths', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-single-read-'));
+  try {
+    const gzBytes = gzipSync(Buffer.from('single-pass-verify-decompress-'.repeat(256), 'utf8'));
+    const gzSha = createHash('sha256').update(gzBytes).digest('hex');
+    const readCounts = new Map<string, number>(); const realOpen = fs.open.bind(fs);
+    t.mock.method(fs, 'open', ((p: fs.PathLike, ...r: unknown[]) => {
+      readCounts.set(String(p), (readCounts.get(String(p)) ?? 0) + 1);
+      return (realOpen as (...a: unknown[]) => unknown)(p, ...r);
+    }) as typeof fs.open);
+    const makeDriver = (hasImg = false): RuntimeBootstrapDriver => ({
+      image: 'hi0-runtime:v1', runtime: 'apple-container', guestArch: 'arm64', imageFormat: 'oci',
+      supportsGzipArchive: false, supportsZstdArchive: false,
+      checkContainerCli: async () => true, ensureSystemStarted: async () => {},
+      hasImage: async () => hasImg, loadImageArchive: async () => {},
+      ensureRunning: async () => ({ vmRunning: true, waylandReady: true }),
+    });
+    const bundledDir = join(dir, 'b'); mkdirSync(bundledDir, { recursive: true });
+    const bundledArchive = join(bundledDir, 'hi0-runtime-v1-arm64.tar.gz'); writeFileSync(bundledArchive, gzBytes);
+    writeFileSync(join(bundledDir, 'manifest.json'), JSON.stringify({ image: 'hi0-runtime:v1', arch: 'arm64', format: 'oci', version: '2.0.0', url: 'hi0-runtime-v1-arm64.tar.gz', sha256: gzSha, sizeBytes: gzBytes.byteLength, compression: 'gzip' }));
+    assert.equal((await new RuntimeBootstrapManager({ driver: makeDriver(false), cacheDir: join(dir, 'c1'), bundledImageDir: bundledDir, checkRemoteFreshness: false }).start()).ready, true);
+    assert.equal(readCounts.get(bundledArchive), 1, 'bundled archive must be read once');
+    const c2 = join(dir, 'c2'); mkdirSync(c2, { recursive: true });
+    const partPath = join(c2, 'hi0-runtime_v1-arm64.tar.gz.part'); writeFileSync(partPath, gzBytes);
+    assert.equal((await new RuntimeBootstrapManager({
+      driver: makeDriver(false), cacheDir: c2, manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json', checkRemoteFreshness: false,
+      fetchFn: async () => new Response(JSON.stringify({ image: 'hi0-runtime:v1', arch: 'arm64', format: 'oci', version: '2.0.0', url: 'https://dl.hi0.dev/runtime/v1/hi0.tar.gz', sha256: gzSha, sizeBytes: gzBytes.byteLength, compression: 'gzip' }), { status: 200 }),
+    }).start()).ready, true);
+    assert.equal(readCounts.get(partPath), 1, 'cached .part archive must be read once');
+    const c3 = join(dir, 'c3'); mkdirSync(c3, { recursive: true });
+    const stagedArchive = join(c3, 'hi0-runtime_v1-arm64.staged.tar.gz'); writeFileSync(stagedArchive, gzBytes);
+    writeFileSync(join(c3, 'runtime-staged-update.json'), JSON.stringify({ image: 'hi0-runtime:v1', arch: 'arm64', format: 'oci', version: '2.1.0', sha256: gzSha, archiveFilename: 'hi0-runtime_v1-arm64.staged.tar.gz', sizeBytes: gzBytes.byteLength, compression: 'gzip', stagedAt: new Date().toISOString() }));
+    assert.equal((await new RuntimeBootstrapManager({ driver: makeDriver(true), cacheDir: c3, checkRemoteFreshness: false }).start()).ready, true);
+    assert.equal(readCounts.get(stagedArchive), 1, 'staged archive must be read once');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

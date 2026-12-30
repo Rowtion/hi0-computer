@@ -1,8 +1,6 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
-  createReadStream,
-  createWriteStream,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -14,8 +12,6 @@ import {
 import { readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { pipeline } from 'node:stream/promises';
-import { createGunzip } from 'node:zlib';
 import { createAbortError, isAbortError } from '@hi0/managed-agent';
 import {
   decodeWslOutput,
@@ -33,10 +29,12 @@ import {
   type WslWorkspacePerformanceAdvisory,
 } from './wsl-runtime-probe.js';
 import {
-  createZstdDecompressorStream,
+  ArchiveChecksumMismatchError,
   detectArchiveCompression,
   streamCompressedArchiveToChildStdin,
+  verifyAndDecompressArchiveToFile,
 } from './archive-stream.js';
+import { computeFileSha256 } from './download-manager.js';
 import {
   BaseHttpGuestVmDriver,
   VmLifecycleError,
@@ -1494,31 +1492,22 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     archivePath: string,
     targetVhdxPath: string,
     signal?: AbortSignal,
+    expectedSha256?: string,
   ): Promise<void> {
     const compression = detectArchiveCompression(archivePath);
-    if (compression === 'zstd') {
-      await pipeline(
-        createReadStream(archivePath, { highWaterMark: 1024 * 1024 }),
-        createZstdDecompressorStream(),
-        createWriteStream(targetVhdxPath, { highWaterMark: 1024 * 1024 }),
-        { signal },
-      );
-      return;
-    }
-    if (compression === 'gzip' || isVhdxGzipArchivePath(archivePath)) {
-      await pipeline(
-        createReadStream(archivePath, { highWaterMark: 1024 * 1024 }),
-        createGunzip({ chunkSize: 1024 * 1024 }),
-        createWriteStream(targetVhdxPath, { highWaterMark: 1024 * 1024 }),
-        { signal },
-      );
-      return;
-    }
-    await pipeline(
-      createReadStream(archivePath, { highWaterMark: 1024 * 1024 }),
-      createWriteStream(targetVhdxPath, { highWaterMark: 1024 * 1024 }),
-      { signal },
-    );
+    const effectiveCompression =
+      compression === 'zstd'
+        ? 'zstd'
+        : compression === 'gzip' || isVhdxGzipArchivePath(archivePath)
+          ? 'gzip'
+          : 'none';
+    await verifyAndDecompressArchiveToFile({
+      archivePath,
+      outputPath: targetVhdxPath,
+      compression: effectiveCompression,
+      expectedSha256,
+      signal,
+    });
   }
 
   private async importStagedArchive(
@@ -1558,6 +1547,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   private async stageImportImageArchive(
     archivePath: string,
     signal?: AbortSignal,
+    expectedSha256?: string,
   ): Promise<{
     previousDistro: string;
     previousInstallDir: string;
@@ -1568,6 +1558,17 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   }> {
     if (signal?.aborted) {
       throw createAbortError(signal.reason);
+    }
+    const normalizedExpectedSha = expectedSha256?.trim().toLowerCase() || '';
+    const isVhdxImport = isVhdxGzipArchivePath(archivePath) || isVhdxRawArchivePath(archivePath);
+    if (!isVhdxImport && normalizedExpectedSha) {
+      const actualSha = (await computeFileSha256(archivePath)).toLowerCase();
+      if (actualSha !== normalizedExpectedSha) {
+        throw new ArchiveChecksumMismatchError(normalizedExpectedSha, actualSha);
+      }
+      if (signal?.aborted) {
+        throw createAbortError(signal.reason);
+      }
     }
     this.lastImportedArchivePath = archivePath;
 
@@ -1594,7 +1595,6 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     const existingDistrosLower = new Set(existingDistros.map((d) => d.toLowerCase()));
     let staged = this.allocateStagedSlot(existingDistrosLower);
     this.activeStagingSlots.add(staged);
-    const isVhdxImport = isVhdxGzipArchivePath(archivePath) || isVhdxRawArchivePath(archivePath);
 
     const runImport = async (
       slot: { distroName: string; installDir: string },
@@ -1606,7 +1606,12 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       }
       const targetVhdxPath = join(slot.installDir, 'ext4.vhdx');
       if (!preStagedVhdxPath || !existsSync(targetVhdxPath)) {
-        await this.prepareStagedVhdx(archivePath, targetVhdxPath, signal);
+        await this.prepareStagedVhdx(
+          archivePath,
+          targetVhdxPath,
+          signal,
+          normalizedExpectedSha || undefined,
+        );
       }
       if (signal?.aborted) {
         throw createAbortError(signal.reason);
@@ -1754,6 +1759,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   async stageImageArchive(
     archivePath: string,
     signal?: AbortSignal,
+    options?: { expectedSha256?: string },
   ): Promise<RuntimeImageImportTransaction> {
     if (this.localMode) {
       return {
@@ -1778,7 +1784,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     }
 
     // Stage import into a fresh WSL2 distro slot without retiring the previous distro until commit().
-    const staged = await this.stageImportImageArchive(archivePath, signal);
+    const staged = await this.stageImportImageArchive(archivePath, signal, options?.expectedSha256);
     const rollbackSlot = {
       distroName: staged.previousDistro,
       installDir: staged.previousInstallDir,

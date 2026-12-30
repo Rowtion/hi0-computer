@@ -1652,12 +1652,31 @@ test('readChunkMetadata and inspectDownloadPartState classify completed, incompl
     });
     assert.equal(inspectDownloadPartState(partPath, 2048).status, 'invalid_metadata');
     writeFileSync(partPath, Buffer.alloc(0));
-    assert.deepEqual(inspectDownloadPartState(partPath, 4096), {
-      status: 'incomplete_single',
-      partSize: 0,
-      completedBytes: 0,
-    });
+    assert.deepEqual(inspectDownloadPartState(partPath, 4096), { status: 'incomplete_single', partSize: 0, completedBytes: 0 });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('downloadParallelRanges 6-worker 8 MiB download hashes inline with zero fh.read spills', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-dm-nospill-')), chunkSize = 8 * 1024 * 1024, totalBytes = chunkSize * 6;
+  try {
+    const chunks = Array.from({ length: 6 }, (_, i) => Buffer.alloc(chunkSize, 0x30 + i));
+    const hasher = createHash('sha256'); chunks.forEach((c) => hasher.update(c));
+    let fhReadCalls = 0; const realOpen = fsPromises.open.bind(fsPromises);
+    t.mock.method(fsPromises, 'open', async (...a: Parameters<typeof fsPromises.open>) => {
+      const fh = await realOpen(...a); const orig = fh.read.bind(fh);
+      fh.read = ((...r: Parameters<typeof fh.read>) => { fhReadCalls += 1; return orig(...r); }) as typeof fh.read; return fh;
+    });
+    const res = await downloadParallelRanges({
+      url: 'https://cdn.example/r.vhdx.zst', destPath: join(dir, 'r.part'), expectedSizeBytes: totalBytes, chunkSizeBytes: chunkSize, concurrency: 6,
+      fetchFn: async (_u, init) => {
+        if ((init?.method ?? 'GET').toUpperCase() === 'HEAD') return new Response(null, { status: 200, headers: { 'Accept-Ranges': 'bytes', 'Content-Length': String(totalBytes) } });
+        const [, s, e] = String((init?.headers as Record<string, string>)?.Range ?? '').match(/bytes=(\d+)-(\d+)/)!;
+        const idx = Math.floor(Number(s) / chunkSize); if (idx === 0) await new Promise((r) => setTimeout(r, 40));
+        return new Response(chunks[idx]!, { status: 206, headers: { 'Content-Range': `bytes ${s}-${e}/${totalBytes}`, 'Content-Length': String(chunkSize) } });
+      },
+    });
+    assert.equal(res.completed, true); assert.equal(res.sha256, hasher.digest('hex')); assert.equal(fhReadCalls, 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

@@ -1,9 +1,19 @@
 import type { ChildProcess } from 'node:child_process';
-import { closeSync, createReadStream, existsSync, openSync, readSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import {
+  closeSync,
+  createReadStream,
+  createWriteStream,
+  existsSync,
+  openSync,
+  readSync,
+} from 'node:fs';
+import { rm } from 'node:fs/promises';
+import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import * as zlib from 'node:zlib';
-import { createAbortError } from '@hi0/managed-agent';
+import { createAbortError, isAbortError } from '@hi0/managed-agent';
 import { killProcessTree } from './platform.js';
 
 const ARCHIVE_STREAM_BUFFER_BYTES = 1024 * 1024;
@@ -179,4 +189,100 @@ export async function streamCompressedArchiveToChildStdin(
   if (pipeError) {
     throw pipeError;
   }
+}
+
+export class ArchiveChecksumMismatchError extends Error {
+  readonly code = 'CHECKSUM_MISMATCH' as const;
+  readonly expectedSha256: string;
+  readonly actualSha256: string;
+
+  constructor(expectedSha256: string, actualSha256: string) {
+    super(`Archive SHA-256 mismatch: expected ${expectedSha256}, got ${actualSha256 || 'unknown'}`);
+    this.name = 'ArchiveChecksumMismatchError';
+    this.expectedSha256 = expectedSha256;
+    this.actualSha256 = actualSha256;
+  }
+}
+
+async function computeRawArchiveSha256(archivePath: string): Promise<string> {
+  const hash = createHash('sha256');
+  await new Promise<void>((resolvePromise, rejectPromise) => {
+    const stream = createReadStream(archivePath, { highWaterMark: ARCHIVE_STREAM_BUFFER_BYTES });
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('end', () => resolvePromise());
+    stream.on('error', rejectPromise);
+  });
+  return hash.digest('hex').toLowerCase();
+}
+
+/**
+ * Single-pass archive verify-and-decompress (or verify-and-copy for uncompressed archives).
+ * Hashes raw input archive bytes before decompression and removes `outputPath` immediately
+ * if decompression fails or the computed SHA-256 does not match `expectedSha256`.
+ */
+export async function verifyAndDecompressArchiveToFile(options: {
+  archivePath: string;
+  outputPath: string;
+  compression: 'gzip' | 'zstd' | 'none';
+  expectedSha256?: string;
+  signal?: AbortSignal;
+}): Promise<{ sha256?: string }> {
+  const { archivePath, outputPath, compression, signal } = options;
+  const expectedSha = options.expectedSha256?.trim().toLowerCase() || '';
+
+  if (signal?.aborted) {
+    throw createAbortError(signal.reason);
+  }
+
+  const hash = expectedSha ? createHash('sha256') : null;
+  const hashTap = hash
+    ? new Transform({
+        transform(chunk, _encoding, callback) {
+          hash.update(chunk);
+          callback(null, chunk);
+        },
+      })
+    : null;
+
+  const stages: Array<
+    NodeJS.ReadableStream | NodeJS.ReadWriteStream | NodeJS.WritableStream
+  > = [createReadStream(archivePath, { highWaterMark: ARCHIVE_STREAM_BUFFER_BYTES })];
+  if (hashTap) {
+    stages.push(hashTap);
+  }
+  if (compression === 'zstd') {
+    stages.push(createZstdDecompressorStream());
+  } else if (compression === 'gzip') {
+    stages.push(createGunzip({ chunkSize: ARCHIVE_STREAM_BUFFER_BYTES }));
+  }
+  stages.push(createWriteStream(outputPath, { highWaterMark: ARCHIVE_STREAM_BUFFER_BYTES }));
+
+  try {
+    await pipeline(stages, { signal });
+  } catch (err) {
+    await rm(outputPath, { force: true }).catch(() => undefined);
+    if (expectedSha && !signal?.aborted && !isAbortError(err)) {
+      try {
+        const actualSha = await computeRawArchiveSha256(archivePath);
+        if (actualSha !== expectedSha) {
+          throw new ArchiveChecksumMismatchError(expectedSha, actualSha);
+        }
+      } catch (verifyErr) {
+        if (verifyErr instanceof ArchiveChecksumMismatchError) {
+          throw verifyErr;
+        }
+      }
+    }
+    throw err;
+  }
+
+  if (hash) {
+    const actualSha = hash.digest('hex').toLowerCase();
+    if (actualSha !== expectedSha) {
+      await rm(outputPath, { force: true }).catch(() => undefined);
+      throw new ArchiveChecksumMismatchError(expectedSha, actualSha);
+    }
+    return { sha256: actualSha };
+  }
+  return {};
 }

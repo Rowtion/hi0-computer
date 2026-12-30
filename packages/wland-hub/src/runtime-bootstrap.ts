@@ -1,6 +1,4 @@
 import {
-  createReadStream,
-  createWriteStream,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -11,9 +9,11 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
-import { createGunzip } from 'node:zlib';
+import {
+  ArchiveChecksumMismatchError,
+  verifyAndDecompressArchiveToFile,
+} from './archive-stream.js';
 import {
   computeFileSha256,
   downloadParallelRanges,
@@ -33,7 +33,6 @@ import {
   type VmRuntimeKind,
 } from './platform.js';
 import {
-  createZstdDecompressorStream,
   type EngineDiagnostics,
   type RuntimeImageFormat,
   type RuntimeImageImportTransaction,
@@ -185,6 +184,7 @@ export interface RuntimeBootstrapDriver {
   stageImageArchive?(
     tarPath: string,
     signal?: AbortSignal,
+    options?: { expectedSha256?: string },
   ): Promise<RuntimeImageImportTransaction>;
   isPaused?: () => boolean;
   ensureRunning(): Promise<{ vmRunning: boolean; waylandReady: boolean }>;
@@ -336,12 +336,6 @@ function archiveExtensionForCompression(
   if (compression === 'zstd') return 'tar.zst';
   if (compression === 'gzip') return 'tar.gz';
   return 'tar';
-}
-
-function createArchiveDecompressor(compression: 'gzip' | 'zstd'): NodeJS.ReadWriteStream {
-  return compression === 'zstd'
-    ? createZstdDecompressorStream()
-    : createGunzip({ chunkSize: 1024 * 1024 });
 }
 
 function selectManifestPlatformEntry(
@@ -1508,12 +1502,7 @@ export class RuntimeBootstrapManager {
 
       if (!staged || !matchesTarget || !existsSync(stagedArchivePath)) {
         this.clearStagedUpdateFiles(staged);
-        this.patch({
-          backgroundUpdateStatus: 'idle',
-          stagedUpdateReady: false,
-          stagedUpdateVersion: null,
-          stagedUpdateSha256: null,
-        });
+        this.clearStagedUpdateSnapshot();
       } else if (
         installedState &&
         installedState.image === staged.image &&
@@ -1524,70 +1513,47 @@ export class RuntimeBootstrapManager {
       ) {
         // Already applied in an earlier run; clean up leftover staged files and boot local image
         this.clearStagedUpdateFiles(staged);
-        this.patch({
+        this.clearStagedUpdateSnapshot({
           installedImageVersion: installedState.version,
           installedImageSha256: installedState.sha256,
-          backgroundUpdateStatus: 'idle',
-          stagedUpdateReady: false,
-          stagedUpdateVersion: null,
-          stagedUpdateSha256: null,
         });
       } else if ((staged.failedImportAttempts ?? 0) >= MAX_STAGED_IMPORT_ATTEMPTS) {
         // Staged archive already exhausted its import retry budget; clear it and boot local image
         this.failedStagedImportSha256s.add(staged.sha256);
         this.clearStagedUpdateFiles(staged);
-        this.patch({
-          backgroundUpdateStatus: 'idle',
-          stagedUpdateReady: false,
-          stagedUpdateVersion: null,
-          stagedUpdateSha256: null,
-        });
+        this.clearStagedUpdateSnapshot();
       } else {
-        this.patch({ phase: 'verifying', speedBps: 0, etaSec: null });
-        let actualSha = '';
-        try {
-          actualSha = (await computeFileSha256(stagedArchivePath)).toLowerCase();
-        } catch {
-          actualSha = '';
+        const { needsPreDecompress, canFuseVerify } = this.getFusedVerifyMode(
+          staged.compression,
+          staged.sha256,
+        );
+        let standaloneVerified = false;
+        if (!canFuseVerify) {
+          this.patch({ phase: 'verifying', speedBps: 0, etaSec: null });
+          let actualSha = '';
+          try {
+            actualSha = (await computeFileSha256(stagedArchivePath)).toLowerCase();
+          } catch {
+            actualSha = '';
+          }
+          if (isStale()) return this.getSnapshot();
+          standaloneVerified = Boolean(actualSha && actualSha === staged.sha256);
         }
-        if (isStale()) return this.getSnapshot();
 
-        if (!actualSha || actualSha !== staged.sha256) {
+        if (!canFuseVerify && !standaloneVerified) {
           // Corrupted or tampered staged archive: delete immediately and fall back to local image
           this.clearStagedUpdateFiles(staged);
-          this.patch({
-            backgroundUpdateStatus: 'idle',
-            stagedUpdateReady: false,
-            stagedUpdateVersion: null,
-            stagedUpdateSha256: null,
-          });
+          this.clearStagedUpdateSnapshot();
         } else {
           this.patch({ phase: 'importing', speedBps: 0, etaSec: null, percent: 100 });
-          const supportsGzipArchive = Boolean(this.driver.supportsGzipArchive);
-          const supportsZstdArchive = Boolean(this.driver.supportsZstdArchive);
           const stem = sanitizeFileStem(`${staged.image}-${staged.arch}`);
           const decompressedPath = join(
             this.cacheDir,
             `${stem}.staged.${staged.format === 'wsl-vhdx' ? 'vhdx' : 'tar'}`,
           );
-          let importInputPath = stagedArchivePath;
-          let createdDecompressedFile = false;
           let importSucceeded = false;
           let shouldClearStaged = false;
           try {
-            if (
-              (staged.compression === 'gzip' && !supportsGzipArchive) ||
-              (staged.compression === 'zstd' && !supportsZstdArchive)
-            ) {
-              createdDecompressedFile = true;
-              await pipeline(
-                createReadStream(stagedArchivePath, { highWaterMark: 1024 * 1024 }),
-                createArchiveDecompressor(staged.compression),
-                createWriteStream(decompressedPath),
-                { signal },
-              );
-              importInputPath = decompressedPath;
-            }
             const stagedManifest: RuntimeImageManifest = {
               image: staged.image,
               arch: staged.arch,
@@ -1601,77 +1567,66 @@ export class RuntimeBootstrapManager {
                 ? { uncompressedSizeBytes: staged.uncompressedSizeBytes }
                 : {}),
             };
-            if (this.driver.stageImageArchive) {
-              const tx = await this.driver.stageImageArchive(importInputPath, signal);
-              pendingImport = {
-                tx,
-                manifest: stagedManifest,
-                source: 'staged',
-                stagedUpdate: staged,
-              };
+            const { tx } = await this.prepareAndImportArchive({
+              archivePath: stagedArchivePath,
+              decompressedPath,
+              compression: staged.compression,
+              needsPreDecompress,
+              expectedSha256: canFuseVerify ? staged.sha256 : undefined,
+              signal,
+            });
+            if (tx) {
+              pendingImport = { tx, manifest: stagedManifest, source: 'staged', stagedUpdate: staged };
               upgradingExistingImage = true;
               appliedStagedUpdate = true;
             } else {
-              await this.driver.loadImageArchive(importInputPath, signal);
               importSucceeded = true;
               const persisted = this.writeInstalledImageState(stagedManifest);
               upgradingExistingImage = true;
               appliedStagedUpdate = true;
-              this.patch({
+              this.clearStagedUpdateSnapshot({
                 imagePresent: true,
                 installedImageVersion: persisted.version,
                 installedImageSha256: persisted.sha256,
-                backgroundUpdateStatus: 'idle',
-                stagedUpdateReady: false,
-                stagedUpdateVersion: null,
-                stagedUpdateSha256: null,
               });
             }
           } catch (err) {
             if (isStale()) return this.getSnapshot();
-            const nextFailedAttempts = (staged.failedImportAttempts ?? 0) + 1;
-            let persistedRetryState = false;
-            if (nextFailedAttempts < MAX_STAGED_IMPORT_ATTEMPTS) {
-              try {
-                this.writeStagedUpdateState({
-                  ...staged,
-                  failedImportAttempts: nextFailedAttempts,
+            if (err instanceof ArchiveChecksumMismatchError) {
+              // Corrupted or tampered staged archive detected during fused verify-decompress:
+              // delete immediately and fall back to booting the local image.
+              shouldClearStaged = true;
+              this.clearStagedUpdateSnapshot();
+            } else {
+              const nextFailedAttempts = (staged.failedImportAttempts ?? 0) + 1;
+              let persistedRetryState = false;
+              if (nextFailedAttempts < MAX_STAGED_IMPORT_ATTEMPTS) {
+                try {
+                  this.writeStagedUpdateState({ ...staged, failedImportAttempts: nextFailedAttempts });
+                  persistedRetryState = true;
+                } catch {
+                  persistedRetryState = false;
+                }
+              }
+              if (persistedRetryState) {
+                this.patch({
+                  phase: 'error',
+                  ready: false,
+                  error: `导入隔离桌面镜像失败：${formatErrorMessage(err)}`,
+                  errorCode: 'IMPORT_FAILED',
+                  canRetry: true,
+                  speedBps: 0,
+                  etaSec: null,
                 });
-                persistedRetryState = true;
-              } catch {
-                persistedRetryState = false;
+                return this.getSnapshot();
               }
+              // Retry budget exhausted (or retry state could not be persisted):
+              // clear staged files, remember the failing digest, and fall back to booting the local image.
+              this.failedStagedImportSha256s.add(staged.sha256);
+              shouldClearStaged = true;
+              this.clearStagedUpdateSnapshot();
             }
-            if (persistedRetryState) {
-              this.patch({
-                phase: 'error',
-                ready: false,
-                error: `导入隔离桌面镜像失败：${formatErrorMessage(err)}`,
-                errorCode: 'IMPORT_FAILED',
-                canRetry: true,
-                speedBps: 0,
-                etaSec: null,
-              });
-              return this.getSnapshot();
-            }
-            // Retry budget exhausted (or retry state could not be persisted):
-            // clear staged files, remember the failing digest, and fall back to booting the local image.
-            this.failedStagedImportSha256s.add(staged.sha256);
-            shouldClearStaged = true;
-            this.patch({
-              backgroundUpdateStatus: 'idle',
-              stagedUpdateReady: false,
-              stagedUpdateVersion: null,
-              stagedUpdateSha256: null,
-            });
           } finally {
-            if (createdDecompressedFile) {
-              try {
-                rmSync(decompressedPath, { force: true });
-              } catch {
-                // Ignore
-              }
-            }
             if (importSucceeded || shouldClearStaged) {
               this.clearStagedUpdateFiles(staged);
             }
@@ -1694,21 +1649,20 @@ export class RuntimeBootstrapManager {
         etaSec: 0,
       });
 
-      if (manifest.sha256 && manifest.sha256.trim().length > 0) {
+      const expectedSha = manifest.sha256?.trim().toLowerCase() || '';
+      const { needsPreDecompress, canFuseVerify } = this.getFusedVerifyMode(
+        bundledImage.compression,
+        expectedSha,
+      );
+
+      if (expectedSha && !canFuseVerify) {
         this.patch({ phase: 'verifying', speedBps: 0, etaSec: null });
         const actualSha = (await computeFileSha256(bundledImage.archivePath)).toLowerCase();
-        const expectedSha = manifest.sha256.trim().toLowerCase();
         if (isStale()) return this.getSnapshot();
         if (actualSha !== expectedSha) {
-          this.patch({
-            phase: 'error',
-            downloadedBytes: 0,
-            percent: 0,
-            error: '内置运行环境镜像完整性校验失败（SHA-256 不匹配），请重新下载安装包。',
-            errorCode: 'CHECKSUM_MISMATCH',
-            canRetry: true,
-          });
-          return this.getSnapshot();
+          return this.failChecksumMismatch(
+            '内置运行环境镜像完整性校验失败（SHA-256 不匹配），请重新下载安装包。',
+          );
         }
       }
       if (isStale()) return this.getSnapshot();
@@ -1722,33 +1676,18 @@ export class RuntimeBootstrapManager {
         this.cacheDir,
         `${stem}.bundled.${manifest.format === 'wsl-vhdx' ? 'vhdx' : 'tar'}`,
       );
-      const supportsGzipArchive = Boolean(this.driver.supportsGzipArchive);
-      const supportsZstdArchive = Boolean(this.driver.supportsZstdArchive);
-      let importInputPath = bundledImage.archivePath;
-      let createdDecompressedFile = false;
       try {
-        if (
-          (bundledImage.compression === 'gzip' && !supportsGzipArchive) ||
-          (bundledImage.compression === 'zstd' && !supportsZstdArchive)
-        ) {
-          createdDecompressedFile = true;
-          await pipeline(
-            createReadStream(bundledImage.archivePath, { highWaterMark: 1024 * 1024 }),
-            createArchiveDecompressor(bundledImage.compression),
-            createWriteStream(decompressedPath),
-            { signal },
-          );
-          importInputPath = decompressedPath;
-        }
-        if (this.driver.stageImageArchive) {
-          const tx = await this.driver.stageImageArchive(importInputPath, signal);
-          pendingImport = {
-            tx,
-            manifest,
-            source: 'bundled',
-          };
+        const { tx } = await this.prepareAndImportArchive({
+          archivePath: bundledImage.archivePath,
+          decompressedPath,
+          compression: bundledImage.compression,
+          needsPreDecompress,
+          expectedSha256: canFuseVerify ? expectedSha : undefined,
+          signal,
+        });
+        if (tx) {
+          pendingImport = { tx, manifest, source: 'bundled' };
         } else {
-          await this.driver.loadImageArchive(importInputPath, signal);
           const persisted = this.writeInstalledImageState(manifest);
           this.patch({
             imagePresent: true,
@@ -1758,6 +1697,11 @@ export class RuntimeBootstrapManager {
         }
       } catch (err) {
         if (isStale()) return this.getSnapshot();
+        if (err instanceof ArchiveChecksumMismatchError) {
+          return this.failChecksumMismatch(
+            '内置运行环境镜像完整性校验失败（SHA-256 不匹配），请重新下载安装包。',
+          );
+        }
         this.patch({
           phase: 'error',
           ready: false,
@@ -1768,14 +1712,6 @@ export class RuntimeBootstrapManager {
           etaSec: null,
         });
         return this.getSnapshot();
-      } finally {
-        if (createdDecompressedFile) {
-          try {
-            rmSync(decompressedPath, { force: true });
-          } catch {
-            // Ignore cleanup failure
-          }
-        }
       }
     } else if (needsImageImport) {
       let attemptedVhdxRootfsFallback = false;
@@ -1886,8 +1822,13 @@ export class RuntimeBootstrapManager {
       }
 
       const expectedSha = manifest.sha256?.trim().toLowerCase() || '';
+      const { needsPreDecompress, canFuseVerify } = this.getFusedVerifyMode(
+        compression,
+        expectedSha,
+      );
       let downloaded = false;
       let verifiedCachedPart = false;
+      let deferredCachedPartVerify = false;
       let inlineSha256: string | undefined;
       let inlineDownloadedBytes = 0;
       let lastDownloadError: Error | null = null;
@@ -1907,33 +1848,46 @@ export class RuntimeBootstrapManager {
         expectedSha &&
         (partState.status === 'completed_parallel' || partState.status === 'completed_single')
       ) {
-        try {
+        if (canFuseVerify) {
           this.patch({
-            phase: 'verifying',
             downloadedBytes: partState.partSize,
             totalBytes: manifest.sizeBytes || partState.partSize,
             percent: 100,
             speedBps: 0,
             etaSec: null,
           });
-          const existingSha = (await computeFileSha256(partPath)).toLowerCase();
-          if (isStale()) return this.getSnapshot();
-          if (existingSha === expectedSha) {
-            downloaded = true;
-            verifiedCachedPart = true;
-          } else if (
-            partState.status === 'completed_parallel' ||
-            (manifest.sizeBytes && partState.partSize === manifest.sizeBytes)
-          ) {
-            try {
-              rmSync(partPath, { force: true });
-              rmSync(chunksMetaPath, { force: true });
-            } catch {
-              // Ignore cleanup failure
+          downloaded = true;
+          verifiedCachedPart = true;
+          deferredCachedPartVerify = true;
+        } else {
+          try {
+            this.patch({
+              phase: 'verifying',
+              downloadedBytes: partState.partSize,
+              totalBytes: manifest.sizeBytes || partState.partSize,
+              percent: 100,
+              speedBps: 0,
+              etaSec: null,
+            });
+            const existingSha = (await computeFileSha256(partPath)).toLowerCase();
+            if (isStale()) return this.getSnapshot();
+            if (existingSha === expectedSha) {
+              downloaded = true;
+              verifiedCachedPart = true;
+            } else if (
+              partState.status === 'completed_parallel' ||
+              (manifest.sizeBytes && partState.partSize === manifest.sizeBytes)
+            ) {
+              try {
+                rmSync(partPath, { force: true });
+                rmSync(chunksMetaPath, { force: true });
+              } catch {
+                // Ignore cleanup failure
+              }
             }
+          } catch {
+            // Fall back to download loop below
           }
-        } catch {
-          // Fall back to download loop below
         }
       }
 
@@ -2022,40 +1976,26 @@ export class RuntimeBootstrapManager {
           } catch {
             // Ignore cleanup failure
           }
-          this.patch({
-            phase: 'error',
-            downloadedBytes: 0,
-            percent: 0,
-            error: '镜像完整性校验失败（SHA-256 不匹配），已清除损坏缓存，请点击重试。',
-            errorCode: 'CHECKSUM_MISMATCH',
-            canRetry: true,
-          });
-          return this.getSnapshot();
+          return this.failChecksumMismatch(
+            '镜像完整性校验失败（SHA-256 不匹配），已清除损坏缓存，请点击重试。',
+          );
         }
       }
 
       // 6. Decompress (if compressed and driver does not accept that format directly) & import into container/VM store
       this.patch({ phase: 'importing', speedBps: 0, etaSec: null, percent: 100 });
-      let importInputPath = partPath;
-      let createdDecompressedFile = false;
       let importSucceeded = false;
       let shouldRetryWithRootfs = false;
       try {
-        if (
-          (compression === 'gzip' && !supportsGzipArchive) ||
-          (compression === 'zstd' && !supportsZstdArchive)
-        ) {
-          createdDecompressedFile = true;
-          await pipeline(
-            createReadStream(partPath, { highWaterMark: 1024 * 1024 }),
-            createArchiveDecompressor(compression),
-            createWriteStream(decompressedPath),
-            { signal },
-          );
-          importInputPath = decompressedPath;
-        }
-        if (this.driver.stageImageArchive) {
-          const tx = await this.driver.stageImageArchive(importInputPath, signal);
+        const { tx } = await this.prepareAndImportArchive({
+          archivePath: partPath,
+          decompressedPath,
+          compression,
+          needsPreDecompress,
+          expectedSha256: deferredCachedPartVerify ? expectedSha : undefined,
+          signal,
+        });
+        if (tx) {
           pendingImport = {
             tx,
             manifest,
@@ -2064,7 +2004,6 @@ export class RuntimeBootstrapManager {
             remoteChunksMetaPath: chunksMetaPath,
           };
         } else {
-          await this.driver.loadImageArchive(importInputPath, signal);
           importSucceeded = true;
           const persisted = this.writeInstalledImageState(manifest);
           this.patch({
@@ -2075,6 +2014,17 @@ export class RuntimeBootstrapManager {
         }
       } catch (err) {
         if (isStale()) return this.getSnapshot();
+        if (err instanceof ArchiveChecksumMismatchError) {
+          try {
+            rmSync(partPath, { force: true });
+            rmSync(chunksMetaPath, { force: true });
+          } catch {
+            // Ignore cleanup failure
+          }
+          return this.failChecksumMismatch(
+            '镜像完整性校验失败（SHA-256 不匹配），已清除损坏缓存，请点击重试。',
+          );
+        }
         if (
           !attemptedVhdxRootfsFallback &&
           !signal.aborted &&
@@ -2127,13 +2077,6 @@ export class RuntimeBootstrapManager {
           return this.getSnapshot();
         }
       } finally {
-        if (createdDecompressedFile) {
-          try {
-            rmSync(decompressedPath, { force: true });
-          } catch {
-            // Ignore
-          }
-        }
         if (importSucceeded) {
           try {
             rmSync(partPath, { force: true });
@@ -2249,12 +2192,7 @@ export class RuntimeBootstrapManager {
         // and attempt to boot the restored prior local distro to avoid an upgrade boot loop.
         this.failedStagedImportSha256s.add(failedPending.stagedUpdate.sha256);
         this.clearStagedUpdateFiles(failedPending.stagedUpdate);
-        this.patch({
-          backgroundUpdateStatus: 'idle',
-          stagedUpdateReady: false,
-          stagedUpdateVersion: null,
-          stagedUpdateSha256: null,
-        });
+        this.clearStagedUpdateSnapshot();
         try {
           const fallbackStatus = await this.driver.ensureRunning();
           if (isStale()) return this.getSnapshot();
@@ -2417,6 +2355,87 @@ export class RuntimeBootstrapManager {
       compression: resolveArchiveCompression(resolvedPrimaryUrl, chosen.compression),
       createdAt: chosen.createdAt,
     };
+  }
+
+  private failChecksumMismatch(error: string): RuntimeBootstrapSnapshot {
+    this.patch({
+      phase: 'error',
+      downloadedBytes: 0,
+      percent: 0,
+      error,
+      errorCode: 'CHECKSUM_MISMATCH',
+      canRetry: true,
+      speedBps: 0,
+      etaSec: null,
+    });
+    return this.getSnapshot();
+  }
+
+  private clearStagedUpdateSnapshot(extra?: Partial<RuntimeBootstrapSnapshot>): void {
+    this.patch({
+      backgroundUpdateStatus: 'idle',
+      stagedUpdateReady: false,
+      stagedUpdateVersion: null,
+      stagedUpdateSha256: null,
+      ...extra,
+    });
+  }
+
+  private getFusedVerifyMode(compression: RuntimeArchiveCompression, expectedSha: string): {
+    needsPreDecompress: boolean;
+    canFuseVerify: boolean;
+  } {
+    const needsPreDecompress =
+      (compression === 'gzip' && !this.driver.supportsGzipArchive) ||
+      (compression === 'zstd' && !this.driver.supportsZstdArchive);
+    const canFuseVerify =
+      Boolean(expectedSha) && (needsPreDecompress || Boolean(this.driver.stageImageArchive));
+    return { needsPreDecompress, canFuseVerify };
+  }
+
+  private async prepareAndImportArchive(opts: {
+    archivePath: string;
+    decompressedPath: string;
+    compression: RuntimeArchiveCompression;
+    needsPreDecompress: boolean;
+    expectedSha256?: string;
+    signal: AbortSignal;
+  }): Promise<{ tx?: RuntimeImageImportTransaction }> {
+    let importInputPath = opts.archivePath;
+    let createdDecompressedFile = false;
+    try {
+      if (opts.needsPreDecompress) {
+        createdDecompressedFile = true;
+        await verifyAndDecompressArchiveToFile({
+          archivePath: opts.archivePath,
+          outputPath: opts.decompressedPath,
+          compression: opts.compression as 'gzip' | 'zstd',
+          expectedSha256: opts.expectedSha256,
+          signal: opts.signal,
+        });
+        importInputPath = opts.decompressedPath;
+      }
+      if (this.driver.stageImageArchive) {
+        const tx = await this.driver.stageImageArchive(
+          importInputPath,
+          opts.signal,
+          opts.expectedSha256 && !opts.needsPreDecompress
+            ? { expectedSha256: opts.expectedSha256 }
+            : undefined,
+        );
+        return { tx };
+      }
+      await this.driver.loadImageArchive(importInputPath, opts.signal);
+      return {};
+    } finally {
+      if (createdDecompressedFile) {
+        try {
+          rmSync(opts.decompressedPath, { force: true });
+        } catch {
+          // Ignore cleanup failure
+        }
+      }
+    }
   }
 
   private async tryDownloadParallel(
