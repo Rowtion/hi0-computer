@@ -1264,6 +1264,33 @@ export async function downloadVerifiedFile(
     await removeFileWithRetry(options.destPath);
   }
 
+  if (existsSync(partPath)) {
+    try {
+      const size = statSync(partPath).size;
+      options.onVerifying?.({
+        source: 'cache',
+        filePath: partPath,
+        downloadedBytes: size,
+        totalBytes: size || expectedSizeBytes,
+      });
+      const actual = await computeFileSha256(partPath);
+      if (actual === expectedSha256) {
+        await removeFileWithRetry(options.destPath);
+        await renameFileWithRetry(partPath, options.destPath);
+        await removeFileWithRetry(chunksMetaPath);
+        return { filePath: options.destPath, fromCache: true, sourceUrl: null, sizeBytes: size, sha256: actual };
+      }
+    } catch (err) {
+      const errCode = (err as NodeJS.ErrnoException | null)?.code;
+      if (errCode && RETRYABLE_FS_ERROR_CODES.has(errCode)) {
+        throw err;
+      }
+      if (errCode !== 'ENOENT') {
+        throw err;
+      }
+    }
+  }
+
   const candidates = Array.from(new Set(options.urls.filter(Boolean)));
   let lastError: Error | null = null;
   const onProgress = (info: DownloadProgressInfo) => {
