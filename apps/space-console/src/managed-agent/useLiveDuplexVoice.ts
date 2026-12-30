@@ -655,6 +655,14 @@ export function useLiveDuplexVoice(
       ) {
         return;
       }
+      const clearStampIfCurrent = () => {
+        if (
+          lastLivePrewarmRef.current.key === prewarmKey &&
+          lastLivePrewarmRef.current.at === now
+        ) {
+          lastLivePrewarmRef.current = { key: '', at: 0 };
+        }
+      };
       lastLivePrewarmRef.current = { key: prewarmKey, at: now };
       void hubFetch('/api/managed/live/prewarm', {
         method: 'POST',
@@ -665,7 +673,24 @@ export function useLiveDuplexVoice(
           voice,
           ...(opts?.bootstrap ? { bootstrap: true, locale } : {}),
         }),
-      }).catch(() => undefined);
+      })
+        .then(async (res) => {
+          if (!res.ok) {
+            clearStampIfCurrent();
+            return;
+          }
+          const data = (await res.json().catch(() => null)) as {
+            ok?: boolean;
+            warmed?: boolean;
+            interactionPrecreated?: boolean;
+          } | null;
+          if (!data || data.ok === false || data.warmed !== true || data.interactionPrecreated !== true) {
+            clearStampIfCurrent();
+          }
+        })
+        .catch(() => {
+          clearStampIfCurrent();
+        });
     },
     [configured, locale, sessionId],
   );
@@ -726,9 +751,11 @@ export function useLiveDuplexVoice(
   }, [cancelPrewarmMic, configured, status, triggerLivePreconnectPrewarm]);
 
   const prepareBootstrapAudio = useCallback(
-    (opts?: { silent?: boolean }) => {
+    (opts?: { silent?: boolean; skipHubPrewarm?: boolean }) => {
       const silent = Boolean(opts?.silent);
-      triggerLivePreconnectPrewarm({ bootstrap: true, force: true });
+      if (!opts?.skipHubPrewarm) {
+        triggerLivePreconnectPrewarm({ bootstrap: true, force: true });
+      }
       if (silent || typeof window === 'undefined') return;
       const AudioCtxCtor = window.AudioContext;
       if (AudioCtxCtor) {
@@ -751,6 +778,7 @@ export function useLiveDuplexVoice(
   );
 
   const cancelBootstrapAudioPrep = useCallback(() => {
+    lastLivePrewarmRef.current = { key: '', at: 0 };
     cancelPrewarmMic();
     const ctx = preUnlockedAudioCtxRef.current;
     preUnlockedAudioCtxRef.current = null;

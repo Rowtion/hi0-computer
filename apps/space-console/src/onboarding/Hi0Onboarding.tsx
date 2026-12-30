@@ -123,7 +123,7 @@ export interface Hi0OnboardingProps {
   onSpaceInitialized: (spaceDir: string) => void;
   onAgentChanged?: () => Promise<unknown> | void;
   onComplete: () => void;
-  onPrepareVoiceBootstrap?: (opts?: { silent?: boolean }) => void;
+  onPrepareVoiceBootstrap?: (opts?: { silent?: boolean; skipHubPrewarm?: boolean }) => void;
   onCancelVoiceBootstrapPrep?: () => void;
   onStartVoiceBootstrap?: (opts: {
     runtimeReady: boolean;
@@ -1592,8 +1592,9 @@ export function Hi0Onboarding({
       }
 
       // Synchronously unlock WebAudio & kick off mic prewarm inside the live user click gesture BEFORE any await!
+      // Defer Hub prewarm until the Gemini key is persisted into the vault.
       if (!reconfigureMode) {
-        onPrepareVoiceBootstrap?.({ silent });
+        onPrepareVoiceBootstrap?.({ silent, skipHubPrewarm: true });
       }
 
       setSavingVoiceKey(true);
@@ -1636,6 +1637,10 @@ export function Hi0Onboarding({
           }
           geminiKeyInputRef.current?.focus();
           return;
+        }
+
+        if (!reconfigureMode) {
+          onPrepareVoiceBootstrap?.({ silent });
         }
 
         const resolvedModel = await resolveOnboardingGeminiModel(

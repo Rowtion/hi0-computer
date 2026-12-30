@@ -789,7 +789,7 @@ export interface UseLiveDuplexVoiceResult {
   toggle: () => void;
   prewarmMic: (opts?: { force?: boolean; ttlMs?: number }) => void;
   cancelPrewarmMic: () => void;
-  prepareBootstrapAudio: (opts?: { silent?: boolean }) => void;
+  prepareBootstrapAudio: (opts?: { silent?: boolean; skipHubPrewarm?: boolean }) => void;
   cancelBootstrapAudioPrep: () => void;
   sendTextTurn: (text: string, opts?: { muteReplyAudio?: boolean }) => boolean;
   setOutputMuted: (muted: boolean) => void;

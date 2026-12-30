@@ -886,3 +886,28 @@ test('Hi0Onboarding gates all four Act 0 exits on ensureSpaceInitialized, shows 
   const startVoiceBody = appSrc.slice(startVoiceIdx, replayVoiceIdx);
   assert.ok(startVoiceBody.includes('if (!spaceInitializedRef.current) return;'));
 });
+
+test('Hi0Onboarding Act 0 handleVerifyGeminiKeyAndWake unlocks audio with skipHubPrewarm before POST /api/gemini/key and triggers Hub prewarm after key save succeeds', () => {
+  const src = readFileSync(ONBOARDING_SRC_PATH, 'utf8');
+  const startIdx = src.indexOf('const handleVerifyGeminiKeyAndWake');
+  assert.ok(startIdx >= 0, 'handleVerifyGeminiKeyAndWake must exist');
+  const endIdx = src.indexOf('const handleDirectWakeClick', startIdx);
+  assert.ok(endIdx > startIdx, 'handleDirectWakeClick must follow handleVerifyGeminiKeyAndWake');
+  const fnBody = src.slice(startIdx, endIdx);
+
+  const preSavePrepIdx = fnBody.indexOf('onPrepareVoiceBootstrap?.({ silent, skipHubPrewarm: true })');
+  const keyPostIdx = fnBody.indexOf("hubFetch('/api/gemini/key'");
+  const keyFailGuardIdx = fnBody.indexOf('if (!keyRes.ok || keyData.ok === false)');
+  const postSavePrepIdx = fnBody.indexOf('onPrepareVoiceBootstrap?.({ silent })');
+  const resolveModelIdx = fnBody.indexOf('resolveOnboardingGeminiModel(');
+
+  assert.ok(preSavePrepIdx >= 0, 'must synchronously call onPrepareVoiceBootstrap with skipHubPrewarm: true');
+  assert.ok(keyPostIdx > preSavePrepIdx, 'skipHubPrewarm audio unlock must run before POST /api/gemini/key');
+  assert.ok(keyFailGuardIdx > keyPostIdx, 'key failure guard must follow POST /api/gemini/key');
+  assert.ok(postSavePrepIdx > keyFailGuardIdx, 'post-save Hub prewarm must run only after POST /api/gemini/key succeeds');
+  assert.ok(
+    resolveModelIdx > postSavePrepIdx,
+    'post-save Hub prewarm must start before awaiting resolveOnboardingGeminiModel so Hub prewarm runs in parallel',
+  );
+});
+

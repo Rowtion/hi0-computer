@@ -10534,3 +10534,216 @@ test('useLiveDuplexVoice keeps ?bootstrap=1 and re-sends bootstrap.audio_ready o
       prevCancelAnimationFrame;
   }
 });
+
+test('prepareBootstrapAudio supports skipHubPrewarm, reuses audio/mic on post-save prewarm, and resets prewarm dedupe on unwarmed/failed responses or cancelBootstrapAudioPrep', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const { useLiveDuplexVoice } = await import('../src/managed-agent/useLiveDuplexVoice');
+
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevFetch = globalThis.fetch;
+  const prevNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+  const audioContexts: Array<{
+    state: AudioContextState;
+    resumeCalls: number;
+    closeCalls: number;
+  }> = [];
+  let getUserMediaCalls = 0;
+  let stoppedTracks = 0;
+  const prewarmRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
+  let nextPrewarmBehavior: () => Promise<Response> = async () =>
+    new Response(
+      JSON.stringify({ ok: true, warmed: true, interactionPrecreated: true }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+
+  class FakeAudioCtx {
+    state: AudioContextState = 'suspended';
+    resumeCalls = 0;
+    closeCalls = 0;
+    constructor() {
+      audioContexts.push(this);
+    }
+    resume = () => {
+      this.resumeCalls += 1;
+      this.state = 'running';
+      return Promise.resolve();
+    };
+    close = () => {
+      this.closeCalls += 1;
+      this.state = 'closed';
+      return Promise.resolve();
+    };
+  }
+
+  const flushMicrotasks = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  };
+
+  let capturedHook: ReturnType<typeof useLiveDuplexVoice> | null = null;
+  try {
+    const storage = new Map<string, string>();
+    (globalThis as { window?: unknown }).window = {
+      location: { origin: 'http://127.0.0.1:17788', search: '' },
+      localStorage: {
+        getItem: (k: string) => storage.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          storage.set(k, v);
+        },
+        removeItem: (k: string) => {
+          storage.delete(k);
+        },
+      },
+      AudioContext: FakeAudioCtx,
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: () => undefined,
+    };
+
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: {
+        mediaDevices: {
+          getUserMedia: () => {
+            getUserMediaCalls += 1;
+            return Promise.resolve({
+              getTracks: () => [
+                {
+                  kind: 'audio',
+                  stop: () => {
+                    stoppedTracks += 1;
+                  },
+                },
+              ],
+            });
+          },
+          addEventListener: () => undefined,
+          removeEventListener: () => undefined,
+        },
+      },
+    });
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const body =
+        typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+      prewarmRequests.push({ url, body });
+      return nextPrewarmBehavior();
+    }) as typeof fetch;
+
+    const sharedPreUnlockedRef: { current: AudioContext | null } = { current: null };
+    function Harness() {
+      capturedHook = useLiveDuplexVoice({
+        sessionId: null,
+        configured: false,
+        preUnlockedAudioCtxRef: sharedPreUnlockedRef,
+      });
+      return null;
+    }
+
+    renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(Harness)));
+    assert.ok(capturedHook, 'expected useLiveDuplexVoice hook to be captured');
+    const hook = capturedHook as ReturnType<typeof useLiveDuplexVoice>;
+
+    // 1. Synchronous click gesture unlock with skipHubPrewarm: unlocks AudioContext and mic without calling Hub prewarm
+    hook.prepareBootstrapAudio({ silent: false, skipHubPrewarm: true });
+    assert.equal(audioContexts.length, 1, 'skipHubPrewarm must still create and unlock AudioContext synchronously');
+    assert.equal(audioContexts[0]!.state, 'running');
+    assert.equal(getUserMediaCalls, 1, 'skipHubPrewarm must still prewarm microphone synchronously');
+    assert.equal(prewarmRequests.length, 0, 'skipHubPrewarm must NOT fire POST /api/managed/live/prewarm');
+
+    // 2. Post-save prewarm fires Hub prewarm and reuses existing AudioContext and mic without duplicating either
+    nextPrewarmBehavior = async () =>
+      new Response(
+        JSON.stringify({ ok: true, warmed: false, interactionPrecreated: false }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    hook.prepareBootstrapAudio({ silent: false });
+    assert.equal(audioContexts.length, 1, 'post-save prepareBootstrapAudio must reuse existing AudioContext');
+    assert.equal(getUserMediaCalls, 1, 'post-save prepareBootstrapAudio must reuse existing prewarmed mic');
+    assert.equal(prewarmRequests.length, 1, 'post-save prepareBootstrapAudio must fire POST /api/managed/live/prewarm');
+    assert.equal(prewarmRequests[0]!.url, '/api/managed/live/prewarm');
+    assert.equal(prewarmRequests[0]!.body.bootstrap, true);
+
+    // 3. Unwarmed response (warmed: false) clears dedupe stamp so immediate retry sends a new request
+    await flushMicrotasks();
+    nextPrewarmBehavior = async () =>
+      new Response(
+        JSON.stringify({ ok: true, warmed: true, interactionPrecreated: false }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    hook.prepareBootstrapAudio({ silent: false });
+    assert.equal(prewarmRequests.length, 2, 'unwarmed response must clear dedupe stamp for immediate retry');
+
+    // 4. Missing precreated ticket (interactionPrecreated: false) also clears dedupe stamp
+    await flushMicrotasks();
+    nextPrewarmBehavior = async () =>
+      new Response(JSON.stringify({ ok: false }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    hook.prepareBootstrapAudio({ silent: false });
+    assert.equal(
+      prewarmRequests.length,
+      3,
+      'interactionPrecreated: false must clear dedupe stamp for immediate retry',
+    );
+
+    // 5. Non-OK HTTP status clears dedupe stamp
+    await flushMicrotasks();
+    nextPrewarmBehavior = async () => {
+      throw new Error('ECONNREFUSED');
+    };
+    hook.prepareBootstrapAudio({ silent: false });
+    assert.equal(prewarmRequests.length, 4, 'non-OK HTTP status must clear dedupe stamp');
+
+    // 6. Network throw clears dedupe stamp
+    await flushMicrotasks();
+    nextPrewarmBehavior = async () =>
+      new Response(
+        JSON.stringify({ ok: true, warmed: true, interactionPrecreated: true }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    hook.prepareBootstrapAudio({ silent: false });
+    assert.equal(prewarmRequests.length, 5, 'rejected prewarm fetch must clear dedupe stamp');
+
+    // 7. Fully warmed response keeps dedupe stamp within 8,000 ms
+    await flushMicrotasks();
+    hook.prepareBootstrapAudio({ silent: false });
+    assert.equal(
+      prewarmRequests.length,
+      5,
+      'fully warmed response (warmed: true, interactionPrecreated: true) must deduplicate retries within 8s',
+    );
+
+    // 8. cancelBootstrapAudioPrep resets dedupe stamp, closes AudioContext, and cancels mic prewarm
+    hook.cancelBootstrapAudioPrep();
+    assert.equal(audioContexts[0]!.closeCalls, 1, 'cancelBootstrapAudioPrep must close pre-unlocked AudioContext');
+    assert.ok(stoppedTracks >= 1, 'cancelBootstrapAudioPrep must stop prewarmed mic tracks');
+
+    hook.prepareBootstrapAudio({ silent: true });
+    assert.equal(
+      prewarmRequests.length,
+      6,
+      'cancelBootstrapAudioPrep must clear dedupe stamp so retry prewarms immediately',
+    );
+    await flushMicrotasks();
+    hook.cancelBootstrapAudioPrep();
+  } finally {
+    if (capturedHook) {
+      try {
+        (capturedHook as ReturnType<typeof useLiveDuplexVoice>).cancelBootstrapAudioPrep();
+        (capturedHook as ReturnType<typeof useLiveDuplexVoice>).stop();
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+    (globalThis as { window?: unknown }).window = prevWindow;
+    globalThis.fetch = prevFetch;
+    if (prevNavigatorDesc) {
+      Object.defineProperty(globalThis, 'navigator', prevNavigatorDesc);
+    } else {
+      delete (globalThis as { navigator?: unknown }).navigator;
+    }
+  }
+});

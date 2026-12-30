@@ -133,7 +133,7 @@ const INITIAL_LIVE_VOICE_STATE: LiveVoiceRuntimeState = {
 };
 
 type QueuedVoiceCommand =
-  | { type: 'prepareBootstrapAudio'; opts?: { silent?: boolean } }
+  | { type: 'prepareBootstrapAudio'; opts?: { silent?: boolean; skipHubPrewarm?: boolean } }
   | { type: 'prewarmMic'; opts?: { force?: boolean; ttlMs?: number } }
   | {
       type: 'start';
@@ -244,7 +244,7 @@ const EMPTY_SPIRIT_MESSAGES: readonly ManagedMessage[] = [];
 
 export interface SpiritOrbDockHandle {
   /** Pre-unlocks WebAudio & starts 12s mic prewarm synchronously inside a click gesture before async key verification. */
-  prepareBootstrapAudio: (opts?: { silent?: boolean }) => void;
+  prepareBootstrapAudio: (opts?: { silent?: boolean; skipHubPrewarm?: boolean }) => void;
   /** Cancels any pre-unlocked audio/mic prewarm if async key verification fails. */
   cancelBootstrapAudioPrep: () => void;
   /** Synchronously unlocks audio, prewarms mic (unless silent), and starts bootstrap live voice in the single SpiritOrbDock. */
@@ -1156,7 +1156,7 @@ export function SpiritOrbDock({
     }
   }, []);
 
-  const livePrepareBootstrapAudio = useCallback((opts?: { silent?: boolean }) => {
+  const livePrepareBootstrapAudio = useCallback((opts?: { silent?: boolean; skipHubPrewarm?: boolean }) => {
     const controller = voiceControllerRef.current;
     if (controller) {
       controller.prepareBootstrapAudio(opts);
@@ -1366,7 +1366,7 @@ export function SpiritOrbDock({
   useImperativeHandle(
     dockHandleRef,
     () => ({
-      prepareBootstrapAudio: (opts?: { silent?: boolean }) => {
+      prepareBootstrapAudio: (opts?: { silent?: boolean; skipHubPrewarm?: boolean }) => {
         livePrepareBootstrapAudio(opts);
       },
       cancelBootstrapAudioPrep: () => {
