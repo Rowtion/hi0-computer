@@ -11,6 +11,52 @@ import { ArtifactStore, ArtifactStoreError } from '../src/artifacts/artifact-sto
 import { ArtifactService, buildZipArchive, renderUrlQrSvg } from '../src/artifacts/index.js';
 import { createHubServer } from '../src/server.js';
 
+function fetchLoopbackOrigin(
+  urlStr: string,
+  init?: { method?: string; headers?: Record<string, string>; body?: string },
+): Promise<{ status: number; headers: Headers; text: () => Promise<string> }> {
+  const parsed = new URL(urlStr);
+  const bodyBuf = init?.body !== undefined ? Buffer.from(init.body, 'utf8') : undefined;
+  return new Promise((resolveRes, rejectRes) => {
+    const req = httpRequest(
+      {
+        hostname: '127.0.0.1',
+        port: parsed.port,
+        path: parsed.pathname + parsed.search,
+        method: init?.method ?? 'GET',
+        headers: {
+          Host: parsed.host,
+          ...(init?.headers ?? {}),
+          ...(bodyBuf ? { 'Content-Length': String(bodyBuf.length) } : {}),
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        res.on('end', () => {
+          const headers = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (Array.isArray(v)) {
+              for (const item of v) headers.append(k, item);
+            } else if (v !== undefined) {
+              headers.set(k, v);
+            }
+          }
+          const bodyStr = Buffer.concat(chunks).toString('utf8');
+          resolveRes({
+            status: res.statusCode ?? 0,
+            headers,
+            text: async () => bodyStr,
+          });
+        });
+      },
+    );
+    req.on('error', rejectRes);
+    if (bodyBuf) req.write(bodyBuf);
+    req.end();
+  });
+}
+
 test('Unified Artifact Platform e2e: isolated preview runtime, PageToken auth, DB/Assets/Export/LAN Share, and external+builtin MCP tools (VM offline)', async () => {
   const wsDir = mkdtempSync(join(tmpdir(), 'hi0-art-e2e-'));
   const hub = await createHubServer({
@@ -102,15 +148,17 @@ export default function App() {
     assert.equal(crossMismatchStatus, 403, 'Subdomain host mismatch must be rejected with 403');
 
     // 3. Offline libraries served directly from isolated preview origin
-    const reactLibRes = await fetch(`${previewOrigin}/__hi0_libs/react.js`);
+    const reactLibRes = await fetchLoopbackOrigin(`${previewOrigin}/__hi0_libs/react.js`);
     assert.equal(reactLibRes.status, 200);
     assert.match(reactLibRes.headers.get('content-type') ?? '', /javascript/);
     assert.equal(reactLibRes.headers.get('access-control-allow-origin'), '*');
-    const compatThreeRes = await fetch(`${previewOrigin}/a/_libs/esm-three.mjs`);
+    const compatThreeRes = await fetchLoopbackOrigin(`${previewOrigin}/a/_libs/esm-three.mjs`);
     assert.equal(compatThreeRes.status, 200);
 
     // 4. Cross-origin CORS fetch MUST NOT receive PageToken; real document navigation DOES inject frozen dual-alias runtime & WebGPU/WASM CSP
-    const corsPageRes = await fetch(pubData.url);
+    const corsPageRes = await fetchLoopbackOrigin(pubData.url, {
+      headers: { 'Sec-Fetch-Mode': 'cors' },
+    });
     assert.equal(corsPageRes.status, 200);
     const corsHtml = await corsPageRes.text();
     assert.equal(corsHtml.includes('data-hi0-runtime'), false);
@@ -157,14 +205,14 @@ export default function App() {
     const pageToken = tokenMatch[1];
 
     // 5. Runtime DB API enforces PageToken (403 without token, 200 with valid PageToken)
-    const noTokDb = await fetch(`${previewOrigin}/a/${pubData.id}/_api/db`, {
+    const noTokDb = await fetchLoopbackOrigin(`${previewOrigin}/a/${pubData.id}/_api/db`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ op: 'set', path: 'metrics/q1', data: { rev: 100 } }),
     });
     assert.equal(noTokDb.status, 403);
 
-    const withTokDb = await fetch(`${previewOrigin}/a/${pubData.id}/_api/db`, {
+    const withTokDb = await fetchLoopbackOrigin(`${previewOrigin}/a/${pubData.id}/_api/db`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ t: pageToken, op: 'set', path: 'metrics/q1', data: { rev: 420 } }),
@@ -1294,7 +1342,7 @@ test('Local preview, LAN share, and offline libs serve identical canonical MIME 
 
     // Verify local preview serves canonical Content-Type for every file
     for (const [relPath, , expectedMime] of testFiles) {
-      const res = await fetch(`${previewOrigin}/a/${id}/${relPath}`);
+      const res = await fetchLoopbackOrigin(`${previewOrigin}/a/${id}/${relPath}`);
       assert.equal(res.status, 200, `local preview status for ${relPath}`);
       assert.equal(
         res.headers.get('content-type'),
@@ -1304,7 +1352,7 @@ test('Local preview, LAN share, and offline libs serve identical canonical MIME 
     }
 
     // Verify offline library serving returns canonical Content-Type
-    const reactLibRes = await fetch(`${previewOrigin}/__hi0_libs/react.js`);
+    const reactLibRes = await fetchLoopbackOrigin(`${previewOrigin}/__hi0_libs/react.js`);
     assert.equal(reactLibRes.status, 200);
     assert.equal(reactLibRes.headers.get('content-type'), 'text/javascript; charset=utf-8');
 

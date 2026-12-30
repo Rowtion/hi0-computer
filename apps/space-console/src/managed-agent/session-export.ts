@@ -26,6 +26,33 @@ export function buildStepScreenshotUrl(sessionId: string, filename: string): str
   );
 }
 
+export function collectToolTraceReplayFrames(
+  sessionId: string,
+  traces: readonly ManagedToolTrace[] | undefined,
+  outputsByRel: ReadonlyMap<string, LiveWorkspaceOutput>,
+  locale: string,
+  startIndex = 0,
+): SessionReplayFrame[] {
+  if (!traces || traces.length === 0) return [];
+  const frames: SessionReplayFrame[] = [];
+  for (const tr of traces) {
+    if (!tr.screenshots || tr.screenshots.length === 0) continue;
+    const parsed = parseManagedToolTrace(tr, outputsByRel, locale);
+    for (const shot of tr.screenshots) {
+      frames.push({
+        key: `${tr.callId}:${shot.id}`,
+        frameIndex: startIndex + frames.length,
+        sessionId,
+        screenshot: shot,
+        imageUrl: buildStepScreenshotUrl(sessionId, shot.filename),
+        trace: tr,
+        parsed,
+      });
+    }
+  }
+  return frames;
+}
+
 export function collectSessionReplayFrames(
   session: ManagedSessionDetail | ManagedSessionSummary | null,
   streaming: ManagedStreamingTurnState | null,
@@ -37,30 +64,29 @@ export function collectSessionReplayFrames(
   const messages: readonly ManagedMessage[] =
     'messages' in session && Array.isArray(session.messages) ? session.messages : [];
 
-  const appendTraces = (traces: readonly ManagedToolTrace[] | undefined) => {
-    if (!traces || traces.length === 0) return;
-    for (const tr of traces) {
-      if (!tr.screenshots || tr.screenshots.length === 0) continue;
-      const parsed = parseManagedToolTrace(tr, outputsByRel, locale);
-      for (const shot of tr.screenshots) {
-        frames.push({
-          key: `${tr.callId}:${shot.id}`,
-          frameIndex: frames.length,
-          sessionId: session.id,
-          screenshot: shot,
-          imageUrl: buildStepScreenshotUrl(session.id, shot.filename),
-          trace: tr,
-          parsed,
-        });
-      }
-    }
-  };
-
   for (const msg of messages) {
-    appendTraces(msg.toolTraces);
+    const msgFrames = collectToolTraceReplayFrames(
+      session.id,
+      msg.toolTraces,
+      outputsByRel,
+      locale,
+      frames.length,
+    );
+    for (const frame of msgFrames) {
+      frames.push(frame);
+    }
   }
   if (streaming && streaming.sessionId === session.id) {
-    appendTraces(streaming.tools);
+    const streamingFrames = collectToolTraceReplayFrames(
+      session.id,
+      streaming.tools,
+      outputsByRel,
+      locale,
+      frames.length,
+    );
+    for (const frame of streamingFrames) {
+      frames.push(frame);
+    }
   }
   return frames;
 }

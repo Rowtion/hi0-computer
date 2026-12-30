@@ -47,7 +47,7 @@ import {
   listConnectedManagedProviders,
   refreshManagedProviders,
   refreshManagedStatus,
-  useManagedAgent,
+  useManagedAgentShell,
 } from '../managed-agent/useManagedAgent';
 
 const ONBOARDING_PROVIDER_LABEL_OVERRIDES: Partial<Record<ManagedProviderId, string>> = {
@@ -105,7 +105,7 @@ export function OnboardingByokBrainForm({
   engineCheckPending = false,
 }: OnboardingByokBrainFormProps) {
   const { t } = useI18n();
-  const managed = useManagedAgent(active);
+  const managed = useManagedAgentShell(active);
 
   const presets = useMemo(
     () => mergeProviderPresets(DEFAULT_MANAGED_PROVIDER_PRESETS, managed.presets),

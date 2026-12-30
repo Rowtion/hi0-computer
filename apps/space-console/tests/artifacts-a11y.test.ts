@@ -313,3 +313,168 @@ test('resolved comment cards replace opacity: 0.65 with semantic tokens meeting 
     );
   }
 });
+
+test('ArtifactWorkbenchOverlay wraps rename ChromeButton inside h2 and satisfies Label in Name in en and zh-Hans', async () => {
+  const { ArtifactWorkbenchOverlay } = await import('../src/artifacts/ArtifactWorkbenchOverlay');
+  const { I18nProvider, getLocale, loadI18nNamespace, preloadLocale, setLocale } = await import(
+    '../src/i18n'
+  );
+  const { LiveAnnouncerProvider } = await import('../src/ui');
+
+  const prevLocale = getLocale();
+  const visibleTitle = 'Quarterly Revenue Explorer';
+  try {
+    for (const [locale, expectedAria] of [
+      ['en', `${visibleTitle}, Rename artifact title`],
+      ['zh-Hans', `${visibleTitle}，重命名作品标题`],
+    ] as const) {
+      await preloadLocale(locale);
+      await loadI18nNamespace('artifacts', locale);
+      await setLocale(locale, { persist: false });
+
+      const html = renderToStaticMarkup(
+        React.createElement(
+          I18nProvider,
+          null,
+          React.createElement(
+            LiveAnnouncerProvider,
+            null,
+            React.createElement(ArtifactWorkbenchOverlay, {
+              artifactId: 'art-heading-01',
+              initialTitle: visibleTitle,
+              initialPreviewUrl: 'about:blank',
+              onClose: () => {},
+            }),
+          ),
+        ),
+      );
+
+      // SystemWindow aria-labelledby must match the <h2 id="..."> element
+      const labelledByMatch = html.match(/data-artifact-workbench="true"[^>]*aria-labelledby="([^"]+)"|aria-labelledby="([^"]+)"[^>]*data-artifact-workbench="true"/);
+      assert.ok(labelledByMatch, `Expected aria-labelledby on workbench window (${locale})`);
+      const titleId = labelledByMatch[1] ?? labelledByMatch[2];
+
+      // <h2> must be an ancestor of the rename <button>, never nested inside <button>
+      assert.doesNotMatch(
+        html,
+        /<button[^>]*data-action="artifact-workbench-rename"[^>]*>[\s\S]*?<h2\b/,
+        `Rename button must not wrap <h2> (${locale})`,
+      );
+
+      const h2Match = html.match(
+        new RegExp(`<h2 id="${titleId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}" class="hi0-art-workbench-bar__title">([\\s\\S]*?)<\\/h2>`),
+      );
+      assert.ok(h2Match, `Expected <h2 id="${titleId}"> wrapping rename button (${locale})`);
+      assert.match(
+        h2Match[1],
+        /<button[^>]*data-action="artifact-workbench-rename"[^>]*>/,
+        `<h2> must contain rename <button> (${locale})`,
+      );
+      assert.ok(
+        h2Match[1].includes(`aria-label="${expectedAria}"`),
+        `Rename button aria-label must start with visible title (${locale}), got: ${h2Match[1]}`,
+      );
+      assert.ok(
+        h2Match[1].includes(`>${visibleTitle}<`),
+        `Rename button must render visible title inside <h2> (${locale})`,
+      );
+    }
+  } finally {
+    await setLocale(prevLocale, { persist: false });
+  }
+});
+
+test('ArtifactMoveFolderDialog exposes labeled folder group and ToggleButton aria-pressed state', async () => {
+  const { ArtifactMoveFolderDialog } = await import('../src/artifacts/ArtifactMoveFolderDialog');
+  const { I18nProvider, loadI18nNamespace, setLocale } = await import('../src/i18n');
+  await loadI18nNamespace('artifacts', 'en');
+  await setLocale('en', { persist: false });
+
+  const html = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(ArtifactMoveFolderDialog, {
+        open: true,
+        artifactTitle: 'Quarterly Revenue Explorer',
+        currentFolder: 'Finance',
+        existingFolders: ['Client Demos', 'Finance'],
+        onClose: () => {},
+        onSave: () => {},
+      }),
+    ),
+  );
+
+  const labelMatch = html.match(/<div id="([^"]+)" class="hi0-art-folder-choices__label">Existing folders<\/div>/);
+  assert.ok(labelMatch, 'Expected existing folders label with id');
+  const labelId = labelMatch[1];
+
+  assert.match(
+    html,
+    new RegExp(`<div class="hi0-art-folder-choices__list" role="group" aria-labelledby="${labelId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}">`),
+    'Folder choices list must use role="group" with aria-labelledby pointing to the existing folders label',
+  );
+
+  assert.match(
+    html,
+    /<button[^>]*aria-pressed="true"[^>]*data-active="true"[^>]*>[\s\S]*?<span>Finance<\/span><\/button>/,
+    'Active folder button must expose aria-pressed="true" via ToggleButton',
+  );
+  assert.match(
+    html,
+    /<button[^>]*aria-pressed="false"[^>]*>[\s\S]*?<span>Client Demos<\/span><\/button>/,
+    'Inactive folder button must expose aria-pressed="false" via ToggleButton',
+  );
+});
+
+test('ArtifactHistoryBanner scopes polite live region to status text and keeps alert and action buttons outside it', async () => {
+  const { ArtifactHistoryBanner } = await import('../src/artifacts/ArtifactHistoryBanner');
+  const { I18nProvider, loadI18nNamespace, setLocale } = await import('../src/i18n');
+  await loadI18nNamespace('artifacts', 'en');
+  await setLocale('en', { persist: false });
+
+  const html = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(ArtifactHistoryBanner, {
+        viewingVersion: 2,
+        latestVersion: 5,
+        restoring: false,
+        error: 'Failed to restore version.',
+        onCompare: () => {},
+        onBackToLatest: () => {},
+        onRestore: () => {},
+      }),
+    ),
+  );
+
+  const outerTagMatch = html.match(/<div[^>]*data-artifact-history-banner="true"[^>]*>/);
+  assert.ok(outerTagMatch, 'Expected outer history banner container');
+  assert.doesNotMatch(outerTagMatch[0], /\brole="status"/, 'Outer banner must not have role="status"');
+  assert.doesNotMatch(outerTagMatch[0], /\baria-live=/, 'Outer banner must not have aria-live');
+  assert.match(outerTagMatch[0], /\brole="region"/, 'Outer banner should expose role="region"');
+  assert.match(outerTagMatch[0], /\baria-label="Versions"/, 'Outer banner region must be labeled');
+
+  assert.match(
+    html,
+    /<span class="hi0-art-history-banner__text tabular-nums" role="status" aria-live="polite" aria-atomic="true">Viewing v2 · Latest is v5<\/span>/,
+    'Status text span must expose role="status" aria-live="polite" aria-atomic="true"',
+  );
+
+  // Error alert must be a sibling outside the polite status span
+  assert.match(
+    html,
+    /<span class="hi0-art-history-banner__text tabular-nums"[^>]*>[^<]*<\/span><span class="hi0-art-history-banner__error" role="alert">Failed to restore version\.<\/span>/,
+    'Error span must be a sibling role="alert" outside the polite live region',
+  );
+
+  // Action buttons must sit outside any live region
+  const actionsIdx = html.indexOf('class="hi0-art-history-banner__actions"');
+  assert.ok(actionsIdx > 0, 'Expected actions container');
+  const actionsHtml = html.slice(actionsIdx);
+  assert.doesNotMatch(actionsHtml, /aria-live=/, 'Action buttons must not be inside a live region');
+  assert.match(actionsHtml, /data-action="artifact-history-compare"/);
+  assert.match(actionsHtml, /data-action="artifact-history-latest"/);
+  assert.match(actionsHtml, /data-action="artifact-history-restore"/);
+});

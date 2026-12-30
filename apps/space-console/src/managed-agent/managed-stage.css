@@ -250,7 +250,6 @@
 }
 
 .hi0-spirit-dock__overhead {
-  color-scheme: dark;
   position: absolute;
   z-index: 6;
   width: min(520px, calc(100vw - 32px));
@@ -1240,7 +1239,6 @@
 .hi0-spirit-orb-position-trigger,
 .hi0-spirit-orb-kbd-trigger,
 .hi0-spirit-orb-settings-trigger {
-  color-scheme: dark;
   position: absolute;
   top: 50%;
   z-index: 4;
@@ -1461,7 +1459,6 @@
 
 /* Unified Single-Layer Antigravity-Style Floating Composer Card (Zero Box-in-Box, Zero Zombie Panel) */
 .hi0-spirit-shell--capsule {
-  color-scheme: dark;
   min-width: min(520px, calc(100vw - 32px));
   min-height: 48px;
   background: transparent;

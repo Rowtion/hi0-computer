@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { getEventListeners } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
@@ -31,11 +31,27 @@ import {
 } from '../src/proxy-fetch.js';
 import { checkForHi0Update, clearUpdateCheckCache } from '../src/update-checker.js';
 
+function resolveOpensslBin(): string {
+  if (process.platform !== 'win32') return '/usr/bin/openssl';
+  const programFiles = process.env.ProgramFiles ?? 'C:\\Program Files';
+  const candidates = [
+    join(programFiles, 'Git', 'usr', 'bin', 'openssl.exe'),
+    join(programFiles, 'OpenSSL-Win64', 'bin', 'openssl.exe'),
+    'openssl',
+  ];
+  for (const candidate of candidates) {
+    if (candidate === 'openssl' || existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return 'openssl';
+}
+
 function createSelfSignedCert(dir: string): { key: string; cert: string } {
   const keyPath = join(dir, 'server.key');
   const certPath = join(dir, 'server.crt');
   execFileSync(
-    '/usr/bin/openssl',
+    resolveOpensslBin(),
     [
       'req',
       '-x509',

@@ -16,6 +16,25 @@ function makeFactoryCtx(baseDataDir: string): ManagedAgentBackendFactoryContext 
   };
 }
 
+function parseRequestBodyJson(body: RequestInit['body']): Record<string, unknown> {
+  if (!body) return {};
+  if (typeof body === 'string') return JSON.parse(body) as Record<string, unknown>;
+  if (body instanceof Uint8Array) {
+    return JSON.parse(
+      Buffer.from(body.buffer, body.byteOffset, body.byteLength).toString('utf8'),
+    ) as Record<string, unknown>;
+  }
+  if (body instanceof ArrayBuffer) {
+    return JSON.parse(Buffer.from(body).toString('utf8')) as Record<string, unknown>;
+  }
+  if (ArrayBuffer.isView(body)) {
+    return JSON.parse(
+      Buffer.from(body.buffer, body.byteOffset, body.byteLength).toString('utf8'),
+    ) as Record<string, unknown>;
+  }
+  return JSON.parse(String(body)) as Record<string, unknown>;
+}
+
 function makeModelsListResponse(models: readonly string[]): Response {
   return new Response(
     JSON.stringify({
@@ -129,7 +148,7 @@ describe('Durable backend auxiliary Gemini model resolution', () => {
           return makeModelsListResponse(discovered);
         }
         if (url.includes('/v1beta/interactions')) {
-          const body = JSON.parse(String(init?.body ?? '{}')) as { model?: string };
+          const body = parseRequestBodyJson(init?.body) as { model?: string };
           if (body.model) capturedModels.push(body.model);
           return makeGoogleInteractionsSseResponse(
             '```hi0-ui\n{"version":"1.0","title":"Test","summary":"Ok","blocks":[{"type":"metric_grid","items":[{"label":"A","value":"1"}]}]}\n```',
@@ -233,7 +252,7 @@ describe('Durable backend auxiliary Gemini model resolution', () => {
         if (url.includes('/v1beta/models') && !url.includes(':generateContent')) {
           return makeModelsListResponse(discovered);
         }
-        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        const body = parseRequestBodyJson(init?.body);
 
         if (url.includes('/v1beta/interactions') && body.store === false && !body.system_instruction) {
           compactionCalls.push({ url, body });
@@ -329,7 +348,7 @@ describe('Durable backend auxiliary Gemini model resolution', () => {
         if (url.includes('/v1beta/models') && !url.includes(':generateContent')) {
           return makeModelsListResponse(discovered);
         }
-        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        const body = parseRequestBodyJson(init?.body);
 
         if (url.includes('/v1beta/interactions') && body.store === false && !body.system_instruction) {
           compactionCalls.push({ url, body });
@@ -403,7 +422,7 @@ describe('Durable backend auxiliary Gemini model resolution', () => {
 
       const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        const body = parseRequestBodyJson(init?.body);
 
         if (url.includes('/v1beta/interactions') && body.store === false && !body.system_instruction) {
           compactionCalls.push({ url, body });

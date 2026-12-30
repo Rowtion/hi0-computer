@@ -1510,11 +1510,20 @@
   border: 0;
   background: transparent;
   color: var(--hi0-ink-tertiary);
-  padding: 2px;
+  padding: 0;
   border-radius: 5px;
-  display: inline-flex;
-  align-items: center;
+  flex-shrink: 0;
   cursor: pointer;
+}
+
+.hi0-act-rail__search-clear:hover {
+  color: var(--hi0-ink);
+  background: var(--hi0-control-hover);
+}
+
+.hi0-act-rail__search-clear:focus-visible {
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--hi0-accent));
+  outline-offset: 1px;
 }
 
 .hi0-act-rail__filter-bar {

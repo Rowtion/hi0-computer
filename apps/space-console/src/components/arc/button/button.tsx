@@ -173,9 +173,9 @@ export function Button({
       whileTap={reduceMotion || anchorsLayer || inert ? undefined : "pressed"}
       transition={motionTokens.spring.snappy}
       {...props}
-      // Loading keeps the button focusable (a disabled button would drop keyboard focus mid-action) and swallows presses instead.
+      // Loading and aria-disabled keep the button focusable (a disabled button would drop keyboard focus mid-action) and swallow presses instead.
       aria-disabled={loading || props["aria-disabled"] || undefined}
-      onClick={loading ? event => event.preventDefault() : onClick}
+      onClick={inert ? event => event.preventDefault() : onClick}
     >
       <AnimatePresence initial={false}>
         {loading ? <m.span key="loader" className={styles.loader} aria-hidden="true" initial={reduceMotion ? { opacity: 0 } : { opacity: 0, scale: .6 }} animate={{ opacity: 1, scale: 1 }} exit={reduceMotion ? fadeOut : { ...iconOut, scale: .8 }} transition={reduceMotion ? { duration: motionTokens.duration.instant } : iconEnter}><span className={styles.spinner} /></m.span> : null}
