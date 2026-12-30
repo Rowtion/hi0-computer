@@ -25,7 +25,6 @@ import {
 import type {
   ActivityHighlightKind,
   LiveVoiceModel,
-  ManagedSessionStatus,
   McpToolName,
 } from '@hi0/protocol';
 import WebSocket from 'ws';
@@ -83,10 +82,17 @@ import {
   decodeLiveClientControlJson,
   sendGuardedWsPayload,
   truncateWsCloseReason,
+  type LiveBridgeBindResult,
   type LiveClientBridge,
   type ManagedLiveRequestAuth,
   type OutboundFramePriority,
 } from './live-ws-gateway.js';
+import {
+  isLiveWorkerBusyStatus,
+  LiveWorkerDispatcher,
+  parseStructuredWorkerToolArgs,
+  type ParsedStructuredWorkerArgs,
+} from './live-worker-dispatch.js';
 
 const STAGE_VISION_CDP_TIMEOUT_MS = 1_500;
 const STAGE_VISION_SHADOW_TIMEOUT_MS = 1_500;
@@ -95,7 +101,6 @@ const STAGE_EXTRAS_CDP_TIMEOUT_MS = 600;
 const STAGE_PRUNE_TARGETS_TIMEOUT_MS = 800;
 const STAGE_HYDRATION_TARGETS_TIMEOUT_MS = 1_000;
 const STAGE_HYDRATION_EVAL_TIMEOUT_MS = 1_500;
-const EXPLICIT_WORKER_STOP_WINDOW_MS = 15_000;
 const LOCAL_KEY_REFLEX_DEDUPE_WINDOW_MS = 12_000;
 const PENDING_INTERIM_DIRECTION_TTL_MS = 6_000;
 const AUTONOMOUS_PLAY_KEYS: readonly string[] = [
@@ -108,10 +113,6 @@ const AUTONOMOUS_PLAY_KEYS: readonly string[] = [
   'ArrowLeft',
   'ArrowUp',
 ];
-
-function isSessionBusyStatus(status: ManagedSessionStatus | string | undefined): boolean {
-  return status === 'running' || status === 'waiting_question' || status === 'waiting_human';
-}
 
 interface LiveMcpRuntimeLike {
   executeTool: (
@@ -246,7 +247,10 @@ export interface LiveSessionRegistryHooks {
   readonly backpressureHardBytes: number;
   readonly preconnectPool?: LivePreconnectPool;
   readonly notifyPreconnectActive?: () => void;
-  readonly bindBridgeToSession: (bridge: LiveClientBridge, nextSessionId: string) => Promise<void>;
+  readonly bindBridgeToSession: (
+    bridge: LiveClientBridge,
+    nextSessionId: string,
+  ) => Promise<LiveBridgeBindResult>;
   readonly registerBridge: (bridge: LiveClientBridge) => void;
   readonly unregisterBridge: (bridge: LiveClientBridge) => void;
   readonly registerCleanup: (fn: () => Promise<void>) => void;
@@ -386,7 +390,7 @@ export async function runLiveClientSession(
     } else if (
       requestedSession &&
       (requestedSession.sessionKind === 'main' ||
-        isSessionBusyStatus(requestedSession.status) ||
+        isLiveWorkerBusyStatus(requestedSession.status) ||
         (requestedSession.status === 'idle' && requestedSessionHasNoMessages()))
     ) {
       activeSessionId = requestedSession.id;
@@ -428,9 +432,6 @@ export async function runLiveClientSession(
   let upstreamReadyLogged = false;
   let firstAudioOutLogged = false;
   let latestUserSpeechTranscript = '';
-  let activeBackgroundWorkerSessionId: string | null = initialDelegatedTaskSessionId;
-  let lastWorkerDispatchedAt = 0;
-  let lastExplicitUserStopIntentAt = 0;
   let lastAllowedModelReplyTriggerAt = Date.now();
   let modelRepliedSinceLastTrigger = false;
   let currentUserTurnSeq = 0;
@@ -1052,170 +1053,40 @@ export async function runLiveClientSession(
     return -1;
   };
 
-  // Unified main-timeline Task Desktop dispatcher (NEVER switches Live voice off `main`!)
-  const dispatchOrSteerWorker = async (input: {
-    instruction: string;
-    mode?: 'auto' | 'prompt' | 'steer';
-    deterministicBootstrap?: boolean;
-    preserveActiveSidecar?: boolean;
-  }): Promise<{
-    accepted: true;
-    sessionId: string;
-    action: 'dispatched' | 'steered';
-    status: string;
-  }> => {
-    bootstrapOrchestrator.markMissionStarted();
-    reflexActuators.stopActiveKeyBurst();
-    if (!input.preserveActiveSidecar) {
-      abortActiveSidecar();
-    }
-    clearPartialDirectionTimer();
-    clearCasualPlayFallbackTimer();
-    recentLocalKeyReflexes.length = 0;
-
-    const dispatchNow = Date.now();
-    lastWorkerDispatchedAt = dispatchNow;
-    markAllowedModelReplyTrigger(dispatchNow);
-    visionStreamer?.markActivity({ pushIfWoken: false });
-
-    if (!input.deterministicBootstrap && uiSynthesisBridge.isWithinDeterministicMissionWindow()) {
-      return {
-        accepted: true as const,
-        sessionId: activeBackgroundWorkerSessionId || activeSessionId,
-        action: 'dispatched' as const,
-        status: 'running',
-      };
-    }
-
-    const cleanInstruction = input.instruction.trim();
-    const mainSessionId = resolveMainVoiceSessionId();
-
-    // Check if an existing delegated Task Desktop (or explicitly switched task desktop) is busy for steering.
-    // Never hijack an already-running worker when the user explicitly asks to open a NEW / parallel Task Desktop!
-    const explicitParallelDesktopRequest =
-      input.mode !== 'steer' &&
-      /(?:(?:再|另|新|单独|独立)开(?:一个|个|第[二三四五2-9]个)?|第[二三四五2-9]个(?:独立的?)?(?:后台)?(?:任务)?桌面|同时(?:再)?开|并行(?:开|跑|执行)|\b(?:second|third|another|new|separate|parallel)\s+(?:background\s+)?(?:task\s+)?desktop\b|\bin\s+parallel\b)/i.test(
-        `${cleanInstruction} ${latestUserSpeechTranscript}`,
-      );
-    const effectiveMode = explicitParallelDesktopRequest ? 'prompt' : input.mode;
-    const steerCandidateId =
-      activeBackgroundWorkerSessionId && effectiveMode !== 'prompt'
-        ? activeBackgroundWorkerSessionId
-        : activeSessionId !== mainSessionId && effectiveMode !== 'prompt'
-          ? activeSessionId
-          : null;
-    const steerCandidate = steerCandidateId ? getSessionMeta(steerCandidateId) : null;
-    const shouldSteer = Boolean(
-      steerCandidate &&
-        steerCandidate.sessionKind !== 'main' &&
-        !steerCandidate.desktopClosedAt &&
-        isSessionBusyStatus(steerCandidate.status) &&
-        effectiveMode !== 'prompt',
-    );
-
-    if (shouldSteer && steerCandidate) {
-      const targetSessionId = steerCandidate.id;
-      activeBackgroundWorkerSessionId = targetSessionId;
-      imBridge.registerDelegatedTask(targetSessionId);
-      void deps.host.steerSession(targetSessionId, cleanInstruction).catch((err) => {
-        const safeErr = redactSecretText(err instanceof Error ? err.message : String(err));
-        transport.pushWorkerMilestone({
-          kind: 'turn.failed',
-          sessionId: targetSessionId,
-          summary: safeErr,
-          timestamp: Date.now(),
-        });
-      });
-      return {
-        accepted: true as const,
-        sessionId: targetSessionId,
-        action: 'steered' as const,
-        status: 'running',
-      };
-    }
-
-    // Spawn a dedicated Task Desktop as a background branch while keeping Live voice anchored on `main`!
-    const currentSession = getSessionMeta(activeSessionId);
-    const isMainOrMissing =
-      !currentSession ||
-      currentSession.sessionKind === 'main' ||
-      Boolean(currentSession.desktopClosedAt);
-    const shouldSpawnNewDesktop = isMainOrMissing || effectiveMode === 'prompt';
-
-    let targetTaskSession = currentSession;
-    if (shouldSpawnNewDesktop) {
-      const spawned = deps.host.createSession({
-        title: cleanInstruction.slice(0, 48) || 'New Task',
-        sessionKind: 'task',
-        parentSessionId: mainSessionId,
-      });
-      targetTaskSession = spawned;
-      imBridge.registerDelegatedTask(spawned.id);
+  // Unified multi-worker Task Desktop dispatcher (Map SSOT synced with TaskScheduler, NEVER switches Live voice off `main`!)
+  const workerDispatcher = new LiveWorkerDispatcher({
+    host: deps.host,
+    getActiveSessionId: () => activeSessionId,
+    resolveMainSessionId: () => resolveMainVoiceSessionId(),
+    isCleanedUp: () => cleanedUp,
+    isWithinDeterministicMissionWindow: () => uiSynthesisBridge.isWithinDeterministicMissionWindow(),
+    onBeforeDispatch: ({ preserveActiveSidecar, now }) => {
+      bootstrapOrchestrator.markMissionStarted();
+      reflexActuators.stopActiveKeyBurst();
+      if (!preserveActiveSidecar) {
+        abortActiveSidecar();
+      }
+      clearPartialDirectionTimer();
+      clearCasualPlayFallbackTimer();
+      recentLocalKeyReflexes.length = 0;
+      markAllowedModelReplyTrigger(now);
+      visionStreamer?.markActivity({ pushIfWoken: false });
+    },
+    registerDelegatedTask: (sessionId) => imBridge.registerDelegatedTask(sessionId),
+    emitDesktopSpawned: (payload) => {
       sendClientJson({
         type: 'desktop.spawned',
-        sessionId: spawned.id,
-        desktopSlot: spawned.desktopSlot ?? null,
-        title: spawned.title,
+        sessionId: payload.sessionId,
+        desktopSlot: payload.desktopSlot,
+        title: payload.title,
+        status: payload.status,
+        ...(payload.taskId ? { taskId: payload.taskId } : {}),
       });
-    } else if (targetTaskSession) {
-      imBridge.registerDelegatedTask(targetTaskSession.id);
-    }
-
-    const dispatchSessionId = targetTaskSession!.id;
-    activeBackgroundWorkerSessionId = dispatchSessionId;
-    const recoverOnCancelledOrError =
-      targetTaskSession!.status === 'cancelled' || targetTaskSession!.status === 'error';
-
-    void deps.host
-      .submitInput(dispatchSessionId, cleanInstruction, { mode: 'prompt' })
-      .catch(async (err) => {
-        if (recoverOnCancelledOrError && !cleanedUp) {
-          try {
-            const fresh = deps.host.createSession({
-              title: cleanInstruction.slice(0, 48) || 'New Task',
-              sessionKind: 'task',
-              parentSessionId: mainSessionId,
-            });
-            if (cleanedUp) return;
-            activeBackgroundWorkerSessionId = fresh.id;
-            imBridge.registerDelegatedTask(fresh.id);
-            sendClientJson({
-              type: 'desktop.spawned',
-              sessionId: fresh.id,
-              desktopSlot: fresh.desktopSlot ?? null,
-              title: fresh.title,
-            });
-            await deps.host.submitInput(fresh.id, cleanInstruction, { mode: 'prompt' });
-            return;
-          } catch (retryErr) {
-            const safeRetryErr = redactSecretText(
-              retryErr instanceof Error ? retryErr.message : String(retryErr),
-            );
-            transport.pushWorkerMilestone({
-              kind: 'turn.failed',
-              sessionId: dispatchSessionId,
-              summary: safeRetryErr,
-              timestamp: Date.now(),
-            });
-            return;
-          }
-        }
-        const safeErr = redactSecretText(err instanceof Error ? err.message : String(err));
-        transport.pushWorkerMilestone({
-          kind: 'turn.failed',
-          sessionId: dispatchSessionId,
-          summary: safeErr,
-          timestamp: Date.now(),
-        });
-      });
-
-    return {
-      accepted: true as const,
-      sessionId: dispatchSessionId,
-      action: 'dispatched' as const,
-      status: 'running',
-    };
-  };
+    },
+    pushWorkerMilestone: (milestone) => transport.pushWorkerMilestone(milestone),
+  });
+  const pendingDispatchArgsQueue: Array<{ callId: string; parsed: ParsedStructuredWorkerArgs }> = [];
+  const pendingStopArgsQueue: Array<{ callId: string; targetWorkerId?: string }> = [];
 
   // 3. Configure System helper (shared by voice tool, Tier-0 local fast path, and Helium sidecar)
   const executeConfigureSystem = async (
@@ -1440,6 +1311,17 @@ export async function runLiveClientSession(
             lastSidecarUiActTurnSeq === currentUserTurnSeq &&
             nowMs - lastSidecarUiActAt < 10_000));
       if (telemetry.status === 'started') {
+        if (telemetry.name === 'dispatch_or_steer_worker') {
+          pendingDispatchArgsQueue.push({
+            callId: telemetry.callId,
+            parsed: parseStructuredWorkerToolArgs(telemetry.args),
+          });
+        } else if (telemetry.name === 'stop_active_worker') {
+          pendingStopArgsQueue.push({
+            callId: telemetry.callId,
+            targetWorkerId: parseStructuredWorkerToolArgs(telemetry.args).targetWorkerId,
+          });
+        }
         if (!isLateDirectionalEcho && !isLateSidecarUiDuplicate) {
           inFlightVoiceToolCalls.add(telemetry.callId);
           lastVoiceToolCallAt = nowMs;
@@ -1447,6 +1329,14 @@ export async function runLiveClientSession(
         }
       } else {
         inFlightVoiceToolCalls.delete(telemetry.callId);
+        const dispatchIdx = pendingDispatchArgsQueue.findIndex(
+          (entry) => entry.callId === telemetry.callId,
+        );
+        if (dispatchIdx >= 0) pendingDispatchArgsQueue.splice(dispatchIdx, 1);
+        const stopIdx = pendingStopArgsQueue.findIndex(
+          (entry) => entry.callId === telemetry.callId,
+        );
+        if (stopIdx >= 0) pendingStopArgsQueue.splice(stopIdx, 1);
       }
       visionStreamer?.markActivity({ pushIfWoken: false });
       const cleanDetail = formatLiveToolCallDetail(telemetry.args);
@@ -1780,44 +1670,56 @@ export async function runLiveClientSession(
       configureSystem: async ({ patch }) => executeConfigureSystem(patch),
       synthesizeIntelligentUi: async (input) => uiSynthesisBridge.synthesizeIntelligentUi(input),
       renderLiveOutput: async ({ output }) => uiSynthesisBridge.renderLiveOutput(output),
-      dispatchOrSteer: async (input) =>
-        (await actionArbiter.execute(
+      dispatchOrSteer: async (input) => {
+        const queuedOverride = pendingDispatchArgsQueue.shift()?.parsed;
+        const mergedArgs = {
+          instruction: input.instruction,
+          ...(input.action ?? queuedOverride?.action
+            ? { action: input.action ?? queuedOverride?.action }
+            : {}),
+          ...(input.targetWorkerId ?? queuedOverride?.targetWorkerId
+            ? { targetWorkerId: input.targetWorkerId ?? queuedOverride?.targetWorkerId }
+            : {}),
+          ...(input.mode ?? queuedOverride?.mode ? { mode: input.mode ?? queuedOverride?.mode } : {}),
+        };
+        const res = await actionArbiter.execute(
           {
             tool: 'dispatch_or_steer_worker',
-            args: input as unknown as Record<string, unknown>,
+            args: mergedArgs as Record<string, unknown>,
             origin: 'voice_tool',
             allowDuringPrivacyTakeover: true,
             visualMutating: false,
           },
-          () => dispatchOrSteerWorker(input),
-        )) as unknown as {
-          accepted: true;
-          sessionId: string;
-          action: 'dispatched' | 'steered';
-          status: string;
-        },
-      stopWorker: async () => {
-        const now = Date.now();
-        const hasRecentExplicitStop =
-          lastExplicitUserStopIntentAt > 0 &&
-          now - lastExplicitUserStopIntentAt <= EXPLICIT_WORKER_STOP_WINDOW_MS &&
-          lastExplicitUserStopIntentAt >= lastWorkerDispatchedAt;
-        const targetId = activeBackgroundWorkerSessionId || activeSessionId;
-        if (!hasRecentExplicitStop) {
-          return {
-            stopped: false,
-            sessionId: targetId,
-            status: getSessionMeta(targetId)?.status ?? 'running',
-            reason: 'explicit_user_stop_required',
-          };
-        }
-        activeBackgroundWorkerSessionId = null;
-        const cancelled = await deps.host.cancelSession(targetId);
+          () => workerDispatcher.dispatchOrSteer(mergedArgs),
+        );
+        const workerStatus =
+          typeof res.workerStatus === 'string' && res.workerStatus
+            ? res.workerStatus
+            : res.ok === false
+              ? 'error'
+              : String(res.status ?? 'running');
+        const workerAction =
+          res.action === 'dispatched' ||
+          res.action === 'steered' ||
+          res.action === 'cancelled' ||
+          res.action === 'failed'
+            ? res.action
+            : res.ok === false
+              ? 'failed'
+              : 'dispatched';
         return {
-          stopped: Boolean(cancelled),
-          sessionId: targetId,
-          status: cancelled?.status ?? 'cancelled',
+          accepted: res.accepted === true && res.ok !== false,
+          sessionId: typeof res.sessionId === 'string' ? res.sessionId : '',
+          action: workerAction,
+          status: workerStatus,
+          ...(typeof res.error === 'string' && res.error ? { error: res.error } : {}),
         };
+      },
+      stopWorker: async () => {
+        const queuedTarget = pendingStopArgsQueue.shift()?.targetWorkerId;
+        return workerDispatcher.stopActiveWorker(
+          queuedTarget ? { targetWorkerId: queuedTarget } : undefined,
+        );
       },
       getStageExtras: () =>
         buildStageExtras(
@@ -1949,11 +1851,7 @@ export async function runLiveClientSession(
     isSuppressedForBootstrap: () =>
       bootstrapOrchestrator.isBootstrapMode && !bootstrapOrchestrator.isMissionStarted,
     hasActiveVisualTask: () =>
-      uiSynthesisBridge.activeSynthesisCount > 0 ||
-      Boolean(
-        activeBackgroundWorkerSessionId &&
-          isSessionBusyStatus(getSessionMeta(activeBackgroundWorkerSessionId)?.status),
-      ),
+      uiSynthesisBridge.activeSynthesisCount > 0 || workerDispatcher.hasActiveBusyWorker(),
     arbiter: deps.arbiter,
     getShadow: deps.getShadow,
     hostBrowser: deps.hostBrowser,
@@ -2066,14 +1964,13 @@ export async function runLiveClientSession(
     },
     scheduleLegacySilentContextRefresh,
     onDelegatedTaskTerminal: (taskSessionId) => {
-      if (activeBackgroundWorkerSessionId === taskSessionId) {
-        activeBackgroundWorkerSessionId = null;
-      }
+      workerDispatcher.markWorkerTerminal(taskSessionId);
     },
   });
   imBridge.start();
   if (initialDelegatedTaskSessionId) {
     imBridge.registerDelegatedTask(initialDelegatedTaskSessionId);
+    workerDispatcher.trackExistingWorker(initialDelegatedTaskSessionId);
   }
 
   let webrtcActiveMode = requestedTransport === 'webrtc';
@@ -2246,7 +2143,10 @@ export async function runLiveClientSession(
       activeSessionId = targetSessionId;
     }
     transport.setSessionId(activeSessionId);
-    void registry.bindBridgeToSession(clientBridge, activeSessionId);
+    void registry.bindBridgeToSession(clientBridge, activeSessionId).catch((err) => {
+      const safeErr = redactSecretText(err instanceof Error ? err.message : String(err));
+      console.warn(`[hi0-live] switch_session_bind_error session=${activeSessionId} err=${safeErr}`);
+    });
     sendClientJson({
       type: 'session.switched',
       sessionId: activeSessionId,
@@ -2384,6 +2284,7 @@ export async function runLiveClientSession(
         promptText: promptPayload,
         includeBrowserTools: hasInteractiveSurface,
         screenshotJpegBase64: liveFrame,
+        arbiter: deps.arbiter,
       });
       if (isSuperseded() || step1.error || !step1.functionCall) return;
 
@@ -2624,6 +2525,7 @@ export async function runLiveClientSession(
                   }),
                   includeBrowserTools: true,
                   screenshotJpegBase64: afterFrame,
+                  arbiter: deps.arbiter,
                 });
                 if (!isSuperseded() && !step2.error && step2.functionCall?.name === 'ui_act') {
                   const step2Res = await runSidecarUiAct(
@@ -2789,36 +2691,54 @@ export async function runLiveClientSession(
       if (fc.name === 'dispatch_or_steer_worker') {
         const instruction =
           typeof fc.args.instruction === 'string' ? fc.args.instruction.trim() : '';
-        if (!instruction) return;
+        const structured = parseStructuredWorkerToolArgs(fc.args);
+        if (!instruction && structured.action !== 'cancel') return;
         if (isSuperseded()) return;
-        const mode =
-          fc.args.mode === 'prompt' || fc.args.mode === 'steer' ? fc.args.mode : 'auto';
+        const dispatchArgs = {
+          instruction,
+          ...structured,
+        };
         emitSidecarTelemetry(callId, 'dispatch_or_steer_worker', 'started', {
-          detail: instruction.slice(0, 60),
+          detail: (instruction || structured.action || 'worker').slice(0, 60),
         });
         const res = await actionArbiter.execute(
           {
             tool: 'dispatch_or_steer_worker',
-            args: { instruction, mode },
+            args: dispatchArgs as Record<string, unknown>,
             origin: 'helium_sidecar',
             allowDuringPrivacyTakeover: true,
             visualMutating: false,
             dedupeWindowMs: 4_000,
           },
-          () => dispatchOrSteerWorker({ instruction, mode, preserveActiveSidecar: true }),
+          () => workerDispatcher.dispatchOrSteer({ ...dispatchArgs, preserveActiveSidecar: true }),
         );
         emitSidecarTelemetry(
           callId,
           'dispatch_or_steer_worker',
-          res.ok !== false ? 'completed' : 'error',
+          res.ok !== false && res.accepted !== false ? 'completed' : 'error',
           {
-            detail: instruction.slice(0, 60),
+            detail: (instruction || structured.action || 'worker').slice(0, 60),
             durationMs: Date.now() - execStarted,
           },
         );
       }
-    } catch {
-      // Non-fatal: sidecar failures never disrupt live voice streaming
+    } catch (err) {
+      if (!turnAbort.signal.aborted && !cleanedUp) {
+        const safeErr = redactSecretText(err instanceof Error ? err.message : String(err));
+        console.warn(
+          `[hi0-live] helium_sidecar_error session=${originSessionId} turn=${turnSeq} err=${safeErr}`,
+        );
+        if (!isSuperseded()) {
+          sendClientJson({
+            type: 'tool.call',
+            sessionId: originSessionId,
+            callId: `helium_err_${Date.now()}_${randomUUID().slice(0, 6)}`,
+            name: 'helium_sidecar',
+            status: 'error',
+            resultPreview: safeErr.slice(0, 200),
+          });
+        }
+      }
     } finally {
       if (activeSidecarAbort === turnAbort) {
         activeSidecarAbort = null;
@@ -2907,7 +2827,7 @@ export async function runLiveClientSession(
           markAllowedModelReplyTrigger(inputNow);
           visionStreamer.markActivity();
           if (isExplicitWorkerStopIntent(trimmedTranscript)) {
-            lastExplicitUserStopIntentAt = inputNow;
+            workerDispatcher.noteExplicitUserStopIntent(inputNow);
           }
           if (ev.final) {
             currentUserTurnSeq += 1;
@@ -3300,7 +3220,7 @@ export async function runLiveClientSession(
           if (
             lastLocalOrSidecarActionAt > 0 &&
             Date.now() - lastLocalOrSidecarActionAt < 7_000 &&
-            matchesContradictoryActionRefusal(finalText)
+            matchesContradictoryActionRefusal(finalText, { arbiter: deps.arbiter })
           ) {
             muteNextReplyAudio = true;
             transport.interruptOutput();
@@ -3344,7 +3264,7 @@ export async function runLiveClientSession(
         if (
           lastLocalOrSidecarActionAt > 0 &&
           Date.now() - lastLocalOrSidecarActionAt < 7_000 &&
-          matchesContradictoryActionRefusal(state.accumulatedText)
+          matchesContradictoryActionRefusal(state.accumulatedText, { arbiter: deps.arbiter })
         ) {
           rollingOutputByQuery.delete(qid);
           suppressedRefusalQueryIds.add(qid);
@@ -3810,7 +3730,7 @@ export async function runLiveClientSession(
       markAllowedModelReplyTrigger(textNow);
       visionStreamer.markActivity();
       if (isExplicitWorkerStopIntent(cleanText)) {
-        lastExplicitUserStopIntentAt = textNow;
+        workerDispatcher.noteExplicitUserStopIntent(textNow);
       }
       muteNextReplyAudio = parsed.muteReplyAudio === true || muteAudioOutput;
       latestUserSpeechTranscript = cleanText;
@@ -3932,7 +3852,7 @@ export async function runLiveClientSession(
       if (candidateSession) {
         if (candidateSession.sessionKind === 'task' && candidateSession.parentSessionId) {
           // Delegated Task Desktops remain background workers; keep Live Voice anchored on `main`!
-          activeBackgroundWorkerSessionId = candidateSession.id;
+          workerDispatcher.trackExistingWorker(candidateSession.id);
           imBridge.registerDelegatedTask(candidateSession.id);
           const mainId = resolveMainVoiceSessionId();
           switchActiveSession(mainId);
@@ -3973,8 +3893,8 @@ export async function runLiveClientSession(
     }
   }
 
-  await registry.bindBridgeToSession(clientBridge, activeSessionId);
-  if (cleanedUp) return;
+  const bindResult = await registry.bindBridgeToSession(clientBridge, activeSessionId);
+  if (!bindResult.bound || cleanedUp) return;
 
   registry.notifyPreconnectActive?.();
 

@@ -27,6 +27,186 @@ export interface LiveClientBridge {
   readonly teardown: (closeOptions?: { code: number; reason: string }) => Promise<void>;
 }
 
+export interface LiveBridgeBindResult {
+  readonly bound: boolean;
+  readonly generation: number;
+}
+
+/**
+ * Serializes live bridge bindings per `sessionId` using a monotonic `bindingGeneration` token.
+ *
+ * When rapid reconnects race (e.g., Bridge B and C both connect for session S while Bridge A
+ * is tearing down), bindings execute in strict per-session order and re-verify their
+ * generation token before and after awaiting `stale.teardown()`. Any superseded bridge aborts
+ * cleanly without mutating session state.
+ */
+export class LiveSessionBridgeBinder {
+  private readonly activeBridges = new Set<LiveClientBridge>();
+  private readonly activeBridgesBySessionId = new Map<string, LiveClientBridge>();
+  private readonly bridgeRegistrationSeq = new WeakMap<LiveClientBridge, number>();
+  private readonly bridgeLatestGeneration = new WeakMap<LiveClientBridge, number>();
+  private readonly latestGenerationBySessionId = new Map<string, number>();
+  private readonly bindingChainBySessionId = new Map<string, Promise<void>>();
+  private readonly logger: Pick<Console, 'warn'>;
+  private registrationSeq = 0;
+  private bindingGenerationSeq = 0;
+  private closed = false;
+
+  constructor(options?: { logger?: Pick<Console, 'warn'> }) {
+    this.logger = options?.logger ?? console;
+  }
+
+  get size(): number {
+    return this.activeBridges.size;
+  }
+
+  getBridges(): Iterable<LiveClientBridge> {
+    return this.activeBridges;
+  }
+
+  getBoundBridge(sessionId: string): LiveClientBridge | undefined {
+    return this.activeBridgesBySessionId.get(sessionId);
+  }
+
+  registerBridge(bridge: LiveClientBridge): void {
+    if (!this.bridgeRegistrationSeq.has(bridge)) {
+      this.bridgeRegistrationSeq.set(bridge, ++this.registrationSeq);
+    }
+    this.activeBridges.add(bridge);
+  }
+
+  unregisterBridge(bridge: LiveClientBridge): void {
+    this.activeBridges.delete(bridge);
+    if (this.activeBridgesBySessionId.get(bridge.sessionId) === bridge) {
+      this.activeBridgesBySessionId.delete(bridge.sessionId);
+    }
+  }
+
+  clearAll(): void {
+    this.closed = true;
+    this.activeBridges.clear();
+    this.activeBridgesBySessionId.clear();
+    this.latestGenerationBySessionId.clear();
+    this.bindingChainBySessionId.clear();
+  }
+
+  async bindBridgeToSession(
+    bridge: LiveClientBridge,
+    nextSessionId: string,
+  ): Promise<LiveBridgeBindResult> {
+    if (this.closed) {
+      return { bound: false, generation: 0 };
+    }
+    const generation = ++this.bindingGenerationSeq;
+    this.latestGenerationBySessionId.set(nextSessionId, generation);
+    this.bridgeLatestGeneration.set(bridge, generation);
+    const bridgeRegSeq = this.bridgeRegistrationSeq.get(bridge) ?? ++this.registrationSeq;
+    this.bridgeRegistrationSeq.set(bridge, bridgeRegSeq);
+
+    const isSupersededByAnotherBridge = (): boolean =>
+      this.latestGenerationBySessionId.get(nextSessionId) !== generation &&
+      this.bridgeLatestGeneration.get(bridge) === generation;
+
+    const isSupersededOrInactive = (): boolean =>
+      this.closed ||
+      !this.activeBridges.has(bridge) ||
+      this.latestGenerationBySessionId.get(nextSessionId) !== generation ||
+      this.bridgeLatestGeneration.get(bridge) !== generation;
+
+    const teardownSupersededSelf = async (): Promise<void> => {
+      if (!isSupersededByAnotherBridge()) return;
+      try {
+        await bridge.teardown({
+          code: 4409,
+          reason: 'Superseded by a newer live voice connection for this session',
+        });
+      } catch (err) {
+        const safeErr = redactSecretText(err instanceof Error ? err.message : String(err));
+        this.logger.warn(
+          `[hi0-live] superseded_bridge_teardown_error session=${nextSessionId} gen=${generation} err=${safeErr}`,
+        );
+      }
+    };
+
+    const prevChain = this.bindingChainBySessionId.get(nextSessionId) ?? Promise.resolve();
+    let result: LiveBridgeBindResult = { bound: false, generation };
+
+    const runBind = async (): Promise<void> => {
+      if (isSupersededOrInactive()) {
+        await teardownSupersededSelf();
+        result = { bound: false, generation };
+        return;
+      }
+
+      const toSupersede = new Set<LiveClientBridge>();
+      const existing = this.activeBridgesBySessionId.get(nextSessionId);
+      if (existing && existing !== bridge) {
+        toSupersede.add(existing);
+      }
+      if (bridge.autoAssignedLiveSession) {
+        for (const other of this.activeBridges) {
+          if (other === bridge || !other.autoAssignedLiveSession) continue;
+          const otherSeq = this.bridgeRegistrationSeq.get(other) ?? 0;
+          const otherIsBound = this.activeBridgesBySessionId.get(other.sessionId) === other;
+          if (otherIsBound || otherSeq < bridgeRegSeq) {
+            toSupersede.add(other);
+          }
+        }
+      }
+
+      for (const stale of toSupersede) {
+        try {
+          await stale.teardown({
+            code: 4409,
+            reason: 'Superseded by a newer live voice connection for this session',
+          });
+        } catch (err) {
+          const safeErr = redactSecretText(err instanceof Error ? err.message : String(err));
+          this.logger.warn(
+            `[hi0-live] stale_bridge_teardown_error session=${nextSessionId} gen=${generation} err=${safeErr}`,
+          );
+        } finally {
+          if (this.activeBridgesBySessionId.get(stale.sessionId) === stale) {
+            this.activeBridgesBySessionId.delete(stale.sessionId);
+          }
+        }
+        if (isSupersededOrInactive()) {
+          await teardownSupersededSelf();
+          result = { bound: false, generation };
+          return;
+        }
+      }
+
+      if (isSupersededOrInactive()) {
+        await teardownSupersededSelf();
+        result = { bound: false, generation };
+        return;
+      }
+
+      const prevSessionId = bridge.sessionId;
+      if (prevSessionId && prevSessionId !== nextSessionId) {
+        if (this.activeBridgesBySessionId.get(prevSessionId) === bridge) {
+          this.activeBridgesBySessionId.delete(prevSessionId);
+        }
+      }
+      bridge.sessionId = nextSessionId;
+      this.activeBridgesBySessionId.set(nextSessionId, bridge);
+      result = { bound: true, generation };
+    };
+
+    const nextChain = prevChain.then(runBind, runBind);
+    this.bindingChainBySessionId.set(nextSessionId, nextChain);
+    try {
+      await nextChain;
+    } finally {
+      if (this.bindingChainBySessionId.get(nextSessionId) === nextChain) {
+        this.bindingChainBySessionId.delete(nextSessionId);
+      }
+    }
+    return result;
+  }
+}
+
 export { isLoopbackRemoteAddress };
 
 /**

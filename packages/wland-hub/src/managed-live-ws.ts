@@ -25,9 +25,11 @@ import {
   DEFAULT_LIVE_WS_HEARTBEAT_MAX_MISSED_PONGS,
   isAllowedLiveWebSocketOrigin,
   isLoopbackRemoteAddress,
+  LiveSessionBridgeBinder,
   MANAGED_LIVE_WS_PATH,
   MAX_LIVE_WS_PAYLOAD_BYTES,
   startLiveWsHeartbeatTimer,
+  type LiveBridgeBindResult,
   type LiveClientBridge,
   type ManagedLiveRequestAuth,
 } from './live/live-ws-gateway.js';
@@ -122,8 +124,7 @@ export function createManagedLiveWebSocketController(
       : DEFAULT_LIVE_WS_BACKPRESSURE_HARD_BYTES;
   const backpressureHardBytes = Math.max(backpressureSoftBytes, rawBackpressureHardBytes);
 
-  const activeBridges = new Set<LiveClientBridge>();
-  const activeBridgesBySessionId = new Map<string, LiveClientBridge>();
+  const bridgeBinder = new LiveSessionBridgeBinder();
   const activeClientCleanups = new Set<() => Promise<void>>();
   const activeVoiceSwitchers = new Set<
     (nextVoice: string, options?: { announce?: boolean }) => Promise<boolean>
@@ -190,7 +191,7 @@ export function createManagedLiveWebSocketController(
       // Active session is already initiating an upstream handshake at t=0; schedule 10s keep-alive rotation afterward
       deferredRotationTimer = setTimeout(() => {
         deferredRotationTimer = null;
-        if (!closed && activeBridges.size > 0) {
+        if (!closed && bridgeBinder.size > 0) {
           preconnectPool.startRotation();
         }
       }, deps.preconnectMaxAgeMs ?? LIVE_PRECONNECT_MAX_AGE_MS);
@@ -199,7 +200,7 @@ export function createManagedLiveWebSocketController(
     if (typeof autoStopMs === 'number' && autoStopMs > 0) {
       prewarmAutoStopTimer = setTimeout(() => {
         prewarmAutoStopTimer = null;
-        if (activeBridges.size === 0) {
+        if (bridgeBinder.size === 0) {
           preconnectPool.stopRotation();
         }
       }, autoStopMs);
@@ -207,43 +208,16 @@ export function createManagedLiveWebSocketController(
     }
   };
 
-  const bindBridgeToSession = async (
+  const bindBridgeToSession = (
     bridge: LiveClientBridge,
     nextSessionId: string,
-  ): Promise<void> => {
-    const prevSessionId = bridge.sessionId;
-    if (prevSessionId && prevSessionId !== nextSessionId) {
-      if (activeBridgesBySessionId.get(prevSessionId) === bridge) {
-        activeBridgesBySessionId.delete(prevSessionId);
-      }
-    }
-    const existing = activeBridgesBySessionId.get(nextSessionId);
-    bridge.sessionId = nextSessionId;
-    activeBridgesBySessionId.set(nextSessionId, bridge);
-    const toSupersede = new Set<LiveClientBridge>();
-    if (existing && existing !== bridge) {
-      toSupersede.add(existing);
-    }
-    if (bridge.autoAssignedLiveSession) {
-      for (const other of activeBridges) {
-        if (other !== bridge && other.autoAssignedLiveSession) {
-          toSupersede.add(other);
-        }
-      }
-    }
-    for (const stale of toSupersede) {
-      await stale.teardown({
-        code: 4409,
-        reason: 'Superseded by a newer live voice connection for this session',
-      });
-    }
-  };
+  ): Promise<LiveBridgeBindResult> => bridgeBinder.bindBridgeToSession(bridge, nextSessionId);
 
   const heartbeatTimer = startLiveWsHeartbeatTimer({
     intervalMs: heartbeatIntervalMs,
     maxMissedPongs: heartbeatMaxMissedPongs,
     isClosed: () => closed,
-    getBridges: () => activeBridges,
+    getBridges: () => bridgeBinder.getBridges(),
   });
 
   const registryHooks = {
@@ -255,14 +229,11 @@ export function createManagedLiveWebSocketController(
     },
     bindBridgeToSession,
     registerBridge: (bridge: LiveClientBridge) => {
-      activeBridges.add(bridge);
+      bridgeBinder.registerBridge(bridge);
     },
     unregisterBridge: (bridge: LiveClientBridge) => {
-      activeBridges.delete(bridge);
-      if (activeBridgesBySessionId.get(bridge.sessionId) === bridge) {
-        activeBridgesBySessionId.delete(bridge.sessionId);
-      }
-      if (activeBridges.size === 0 && !prewarmAutoStopTimer) {
+      bridgeBinder.unregisterBridge(bridge);
+      if (bridgeBinder.size === 0 && !prewarmAutoStopTimer) {
         if (deferredRotationTimer) {
           clearTimeout(deferredRotationTimer);
           deferredRotationTimer = null;
@@ -560,8 +531,7 @@ export function createManagedLiveWebSocketController(
       const cleanups = Array.from(activeClientCleanups);
       activeClientCleanups.clear();
       await Promise.allSettled(cleanups.map((fn) => fn()));
-      activeBridges.clear();
-      activeBridgesBySessionId.clear();
+      bridgeBinder.clearAll();
       await new Promise<void>((resolveClose) => {
         wss.close(() => resolveClose());
       });

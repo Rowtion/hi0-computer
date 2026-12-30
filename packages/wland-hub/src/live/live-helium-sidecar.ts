@@ -8,6 +8,7 @@
  * unlabeled SVG `×` close buttons, popups, menus, inputs, and native Linux desktop apps).
  */
 
+import type { McpToolName } from '@hi0/protocol';
 import {
   buildCloseWindowParametersSchema,
   buildDesktopInputParametersSchema,
@@ -21,16 +22,42 @@ import {
   toGeminiToolParametersSchema,
   type GeminiAuxiliaryModelCandidate,
 } from '@hi0/managed-agent';
+import { isExplicitPrivacyTakeoverActive, type ArbiterSnapshot } from '../arbiter.js';
 
 export const CONTRADICTORY_ACTION_REFUSAL_RE =
   /(?:\b(?:can'?t|cannot|not able to|unable to)\s+(?:do (?:that|this|it)|change|switch|update|open|access|control|play|adjust|set|see|close|click)\b|\b(?:you'?ll (?:need|want|have) to|please)\s+(?:open|change|switch|do|go to|click|close)\b.{0,45}\byourself\b|\bopen (?:up )?(?:your )?(?:settings|it) yourself\b|无法直接|没办法直接|做不到|不能直接(?:更改|切换|更换|打开|关闭|点掉|操控|操作|控制|点击|玩)|(?:没办法|无法|不能)(?:直接)?(?:操控|操作|控制)(?:鼠标|键盘|游戏|网页|屏幕)|需要你自己(?:打开|更改|切换|设置|操作|玩)|你自己去(?:设置|打开))/i;
 
+export type ContradictoryRefusalArbiterLike =
+  | {
+      getSnapshot?: () => Pick<ArbiterSnapshot, 'state' | 'locked'>;
+      guardMcpTool?: (tool: McpToolName) => unknown;
+    }
+  | Pick<ArbiterSnapshot, 'state' | 'locked'>
+  | null
+  | undefined;
+
+export interface ContradictoryRefusalGuardOptions {
+  /** Active arbiter or snapshot; suppresses refusal interception while HUMAN_TAKEOVER / PAUSED / AWAITING_HUMAN lock is active. */
+  arbiter?: ContradictoryRefusalArbiterLike;
+  /** Explicit override indicating human takeover or pause lock is active. */
+  controlLocked?: boolean;
+}
+
 /**
  * Normalizes Gemini Live's inter-CJK token spacing (e.g. `"没 办法 直接 操控"` -> `"没办法直接操控"`)
  * before testing `CONTRADICTORY_ACTION_REFUSAL_RE`, so spaced Chinese refusals never slip through.
+ *
+ * Suppressed whenever `HUMAN_TAKEOVER` (locked), `PAUSED`, or `AWAITING_HUMAN` is active so the
+ * sidecar never misfires when the model legitimately explains that the user has locked control.
  */
-export function matchesContradictoryActionRefusal(text: string): boolean {
+export function matchesContradictoryActionRefusal(
+  text: string,
+  options?: ContradictoryRefusalGuardOptions,
+): boolean {
   if (!text) return false;
+  if (options?.controlLocked === true || isExplicitPrivacyTakeoverActive(options?.arbiter)) {
+    return false;
+  }
   const compactCjk = text.replace(/(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])/g, '');
   return CONTRADICTORY_ACTION_REFUSAL_RE.test(compactCjk);
 }
@@ -70,6 +97,7 @@ export async function queryHeliumToolSidecar(options: {
   promptText: string;
   includeBrowserTools: boolean;
   screenshotJpegBase64?: string | null;
+  arbiter?: ContradictoryRefusalArbiterLike;
 }): Promise<HeliumSidecarResult> {
   const startedAt = Date.now();
   const resolved = resolveAuxiliaryGeminiModels({
@@ -79,6 +107,9 @@ export async function queryHeliumToolSidecar(options: {
   const primaryCandidate = resolved.primary;
   if (options.signal.aborted) {
     return { functionCall: null, model: primaryCandidate.model, llmMs: 0, error: 'aborted' };
+  }
+  if (isExplicitPrivacyTakeoverActive(options.arbiter)) {
+    return { functionCall: null, model: primaryCandidate.model, llmMs: 0 };
   }
 
   const restBase = buildGeminiInteractionsRestBaseUrl(options.baseUrl);

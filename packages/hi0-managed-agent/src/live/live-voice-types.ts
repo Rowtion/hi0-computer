@@ -240,11 +240,14 @@ export interface GeminiLiveWorkerBridge {
     sessionId: string;
     instruction: string;
     mode?: 'auto' | 'prompt' | 'steer';
+    action?: 'spawn' | 'steer' | 'cancel';
+    targetWorkerId?: string;
   }) => Promise<{
-    accepted: true;
+    accepted: boolean;
     sessionId: string;
-    action: 'dispatched' | 'steered';
+    action: 'dispatched' | 'steered' | 'cancelled' | 'failed';
     status: string;
+    error?: string;
   }>;
   stopWorker: (sessionId: string) => Promise<{
     stopped: boolean;

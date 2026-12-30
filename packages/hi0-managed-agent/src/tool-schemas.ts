@@ -528,13 +528,25 @@ export function buildDispatchOrSteerWorkerParametersSchema(
       properties: {
         instruction: {
           type: 'string',
-          description: 'Task instruction written VERBATIM in the user’s exact spoken language.',
+          description:
+            'Task instruction written VERBATIM in the user’s exact spoken language (or brief reason when action="cancel").',
+        },
+        action: {
+          type: 'string',
+          enum: ['spawn', 'steer', 'cancel'],
+          description:
+            'Explicit worker operation: "spawn" to launch a new independent Task Desktop (up to 3 concurrent workers), "steer" to redirect a specific running/waiting worker, or "cancel" to stop a worker by targetWorkerId.',
+        },
+        targetWorkerId: {
+          type: 'string',
+          description:
+            'Explicit target background worker session ID for action="steer" or action="cancel" when multiple workers are active.',
         },
         mode: {
           type: 'string',
           enum: ['auto', 'prompt', 'steer'],
           description:
-            'Use "prompt" to spawn a new parallel Task Desktop, "steer" to redirect the active worker, or "auto" (default).',
+            'Backwards-compatible alias: "prompt" spawns a new Task Desktop, "steer" redirects an active worker, or "auto" (default: spawns a new concurrent desktop unless replying to a waiting worker or explicit targetWorkerId).',
         },
       },
       required: ['instruction'],

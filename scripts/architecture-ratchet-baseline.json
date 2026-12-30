@@ -106,7 +106,7 @@
     "packages/wland-hub/src/host-browser-routes.ts": 2472,
     "packages/wland-hub/src/host-mcp.ts": 1908,
     "packages/wland-hub/src/image-codec.ts": 1463,
-    "packages/wland-hub/src/live/live-session-controller.ts": 4009,
+    "packages/wland-hub/src/live/live-session-controller.ts": 3929,
     "packages/wland-hub/src/live/live-ui-synthesis-bridge.ts": 1501,
     "packages/wland-hub/src/live/live-vision-streamer.ts": 1075,
     "packages/wland-hub/src/managed-agent-durable-backend.ts": 2529,
