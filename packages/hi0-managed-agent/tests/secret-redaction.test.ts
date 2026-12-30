@@ -199,3 +199,42 @@ test('maskSecretToken and maskApiKey handle empty, short, boundary, and custom m
   assert.equal(maskSecretToken('hi0_u_12345', maskTokenOpts), 'hi0_u_••••');
   assert.equal(maskSecretToken('hi0_u_1234567890abcdef', maskTokenOpts), 'hi0_u_1234…cdef');
 });
+
+test('redactSecretText fast-path preserves <12-char inputs, redacts 12-char boundaries, and covers all rule families', () => {
+  // Inputs shorter than 12 characters return unchanged via fast path
+  for (const shortInput of ['', 'hello', 'token=12345', '--token=123', 'sk-12345678']) {
+    assert.equal(shortInput.length < 12, true);
+    assert.equal(redactSecretText(shortInput), shortInput);
+  }
+
+  // Plain text >= 12 characters without candidate markers returns unchanged
+  const plain = 'Building the quarterly roadmap summary for Q4 review';
+  assert.equal(redactSecretText(plain), plain);
+
+  // Exact 12-character boundary matches MUST still be redacted
+  assert.equal(redactSecretText('--token=1234'), '--token=[redacted]');
+  assert.equal(redactSecretText('token=123456'), 'token=[redacted]');
+
+  // Verify every specialized rule family passes the pre-filter regex
+  const specializedCases: Array<[string, string]> = [
+    ['Authorization: Basic dXNlcjpwYXNz', 'dXNlcjpwYXNz'],
+    ['Bearer abcdefghijkl1234', 'abcdefghijkl1234'],
+    ['eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123456789', 'eyJhbGciOiJIUzI1NiJ9'],
+    ['1234567:abcdefghijklmnopqrstuvwxyz123456', 'abcdefghijklmnopqrstuvwxyz123456'],
+    ['HI0_VAULT_MASTER_KEY=super_master_vault_secret_val', 'super_master_vault_secret_val'],
+    ['MYSQL_PWD=my_mysql_secret_pwd', 'my_mysql_secret_pwd'],
+    ['Cookie: hi0_session=sessCookieVal12345; Path=/', 'sessCookieVal12345'],
+    ['Google OAuth: ya29.a0AfH6SMBx1234567890abcdef', 'ya29.a0AfH6SMBx1234567890abcdef'],
+    ['Refresh: 1//0g1234567890abcdefghijklmnopqrstuvwxyz', '1//0g1234567890abcdefghijklmnopqrstuvwxyz'],
+  ];
+  for (const [input, secretFragment] of specializedCases) {
+    const out = redactSecretText(input);
+    assert.equal(
+      out.includes(secretFragment),
+      false,
+      `Expected fragment "${secretFragment}" to be redacted in: ${input}`,
+    );
+    assert.ok(out.includes(REDACTED_VALUE));
+  }
+});
+

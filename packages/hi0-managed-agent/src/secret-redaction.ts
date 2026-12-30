@@ -233,13 +233,24 @@ function getSecretPatterns(
   return patterns;
 }
 
+const MIN_SECRET_MATCH_LENGTH = 12;
+
+/**
+ * Fast-path pre-filter covering required markers of every rule in `buildSecretPatterns`.
+ * Plain text without any candidate marker skips iterating through all 20 global regexes.
+ */
+const SECRET_CANDIDATE_PREFILTER_RE =
+  /-----BEGIN |authorization|bearer|eyJ|sk-|vck_|gh[pousr]_|github_pat_|AIza|xox[baprs]-|xapp-|api\.telegram\.org\/|\d{5,}:|AKIA|ASIA|https?:\/\/|hi0_session=|ya29\.|1\/\/|(?:api[_-]?key|access[_-]?key|private[_-]?key|hi0_vault_master_key|secret|token|password|passwd|mysql_pwd)/i;
+
 /**
  * Redacts high-confidence secrets (PEM private keys, API keys, OAuth/JWT/Slack/Telegram/AWS
  * tokens, URL credentials, CLI flags, and env/config secret assignments) from free-form text.
  * Preserves idempotency across repeated calls.
  */
 export function redactSecretText(text: string, options?: RedactSecretTextOptions): string {
-  if (!text) return text;
+  if (!text || text.length < MIN_SECRET_MATCH_LENGTH || !SECRET_CANDIDATE_PREFILTER_RE.test(text)) {
+    return text;
+  }
   const placeholder = options?.placeholder ?? REDACTED_VALUE;
   const privateKeyPlaceholder = options?.privateKeyPlaceholder ?? DEFAULT_PRIVATE_KEY_PLACEHOLDER;
   const patterns = getSecretPatterns(placeholder, privateKeyPlaceholder);

@@ -44,6 +44,7 @@ import {
   type ExternalCatalogCachePayload,
 } from './model-catalog.js';
 import { normalizeTurnUsage } from './pricing.js';
+import { SessionSummaryCache } from './session-summary-cache.js';
 import {
   MANAGED_PROVIDER_PRESETS,
   getManagedProviderPreset,
@@ -371,6 +372,7 @@ interface SessionRow {
   max_spend_usd: number | null;
   created_at: number;
   updated_at: number;
+  redaction_version?: number | null;
 }
 
 interface MessageRow {
@@ -399,7 +401,7 @@ const SESSION_SELECT_COLUMNS = `id, agent_id, title, status, provider, model,
   last_message_preview, pending_question_json,
   input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
   estimated_cost_usd, step_count, max_steps, max_spend_usd,
-  created_at, updated_at`;
+  created_at, updated_at, redaction_version`;
 
 const MESSAGE_SELECT_COLUMNS = `seq, id, session_id, role, text, thought, mode, is_sidecar,
   query_id, linked_session_id, channel, image_count, tool_traces_json, usage_json, estimated_cost_usd, stop_reason, created_at, redaction_version`;
@@ -558,6 +560,7 @@ export class ManagedSessionStore {
   private readonly secretStore?: ProviderSecretStore;
   private readonly emitter = new EventEmitter();
   private readonly transientProbeCache = new Map<string, TransientProbeCacheEntry>();
+  private readonly sessionSummaryCache = new SessionSummaryCache(256);
   private readonly pendingDeltasBySession = new Map<string, PendingSessionDeltas>();
   private readonly lastDeltaFlushAtBySession = new Map<string, number>();
   private readonly deltaCoalesceWindowMs: number;
@@ -739,7 +742,8 @@ export class ManagedSessionStore {
         max_steps INTEGER,
         max_spend_usd REAL,
         created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        redaction_version INTEGER NOT NULL DEFAULT 0
       );
 
       CREATE INDEX IF NOT EXISTS idx_managed_sessions_updated
@@ -908,6 +912,7 @@ export class ManagedSessionStore {
       ['epoch_turn_count', 'INTEGER NOT NULL DEFAULT 0'],
       ['epoch_image_step_count', 'INTEGER NOT NULL DEFAULT 0'],
       ['epoch_last_msg_at', 'INTEGER NOT NULL DEFAULT 0'],
+      ['redaction_version', 'INTEGER NOT NULL DEFAULT 0'],
     ];
     for (const [colName, colType] of addSessCols) {
       if (!existingSessCols.has(colName)) {
@@ -1230,6 +1235,7 @@ export class ManagedSessionStore {
 
   private invalidateRawSecretsCache(): void {
     this.rawSecretsCache = null;
+    this.sessionSummaryCache.clear();
   }
 
   private handlesOAuthSecret(providerId: ManagedProviderId): boolean {
@@ -2363,12 +2369,24 @@ export class ManagedSessionStore {
     return this.getPublicConfig();
   }
 
+  private scrubLegacyPendingQuestionJson(rawJson: string): string | null {
+    try {
+      return JSON.stringify(this.scrubStructured(JSON.parse(rawJson) as ManagedQuestionRequest));
+    } catch {
+      return null;
+    }
+  }
+
   private hydrateSessionRow(row: SessionRow): ManagedSessionSummary {
+    const skipRegexScrub = (row.redaction_version ?? 0) >= SECRET_REDACTION_VERSION;
+    const rawSecrets = skipRegexScrub ? this.collectRawSecrets() : null;
     let pendingQuestion: ManagedQuestionRequest | null | undefined;
     if (row.pending_question_json !== null) {
       try {
         const parsed = JSON.parse(row.pending_question_json) as ManagedQuestionRequest;
-        pendingQuestion = this.scrubStructured(parsed);
+        pendingQuestion = skipRegexScrub
+          ? this.scrubStructuredRawSecretsOnly(parsed, rawSecrets!)
+          : this.scrubStructured(parsed);
       } catch {
         pendingQuestion = null;
       }
@@ -2432,10 +2450,12 @@ export class ManagedSessionStore {
         ? row.desktop_closed_at
         : null;
 
+    const scrubText = (v: string): string =>
+      skipRegexScrub ? this.scrubRawSecretsOnly(v, rawSecrets!) : this.scrubString(v);
     const summary: ManagedSessionSummary = {
       id: row.id,
       agentId: row.agent_id,
-      title: this.scrubString(row.title),
+      title: scrubText(row.title),
       status: (VALID_SESSION_STATUSES.has(row.status)
         ? row.status
         : 'idle') as ManagedSessionStatus,
@@ -2448,7 +2468,7 @@ export class ManagedSessionStore {
       ...(row.parent_session_id ? { parentSessionId: row.parent_session_id } : {}),
       ...(desktopClosedAt !== null ? { desktopClosedAt } : {}),
       ...(row.last_message_preview
-        ? { lastMessagePreview: this.scrubString(row.last_message_preview) }
+        ? { lastMessagePreview: scrubText(row.last_message_preview) }
         : {}),
       ...(pendingQuestion !== undefined ? { pendingQuestion } : {}),
       ...(usage ? { usage } : {}),
@@ -2686,8 +2706,8 @@ export class ManagedSessionStore {
             id, agent_id, title, status, provider, model,
             session_kind, desktop_slot, parent_session_id, desktop_closed_at,
             last_message_preview, pending_question_json,
-            max_steps, max_spend_usd, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?)`,
+            max_steps, max_spend_usd, created_at, updated_at, redaction_version
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -2703,11 +2723,13 @@ export class ManagedSessionStore {
           maxSpendUsd,
           now,
           now,
+          SECRET_REDACTION_VERSION,
         );
       if (sessionKind !== 'main' || !this.getSetting('active_session_id')) {
         this.setSetting('active_session_id', id);
       }
     });
+    this.sessionSummaryCache.delete(id);
 
     const created = this.getSession(id)!;
     if (input?.emitEvent !== false) {
@@ -2722,9 +2744,16 @@ export class ManagedSessionStore {
   }
 
   getSession(sessionId: string): ManagedSessionSummary | null {
+    const canCache = !this.secretStore || this.secretStore.isReady?.() !== false;
+    if (canCache) {
+      const cached = this.sessionSummaryCache.get(sessionId);
+      if (cached) return cached;
+    }
     const row = this.stmtGetSession.get(sessionId) as SessionRow | undefined;
-
-    return row ? this.hydrateSessionRow(row) : null;
+    if (!row) return null;
+    const summary = this.hydrateSessionRow(row);
+    if (canCache) this.sessionSummaryCache.set(sessionId, summary);
+    return summary;
   }
 
   getSessionDetail(sessionId: string): ManagedSessionDetail | null {
@@ -2806,34 +2835,33 @@ export class ManagedSessionStore {
       emitEvent?: boolean;
     },
   ): ManagedSessionSummary | null {
-    const existing = this.db
-      .prepare(
-        `SELECT ${SESSION_SELECT_COLUMNS}
-         FROM managed_sessions
-         WHERE id = ?`,
-      )
-      .get(sessionId) as SessionRow | undefined;
-
+    const existing = this.stmtGetSession.get(sessionId) as SessionRow | undefined;
     if (!existing) return null;
 
     const now = Date.now();
+    const isLegacyUnversioned = (existing.redaction_version ?? 0) < SECRET_REDACTION_VERSION;
+    const baseTitle = isLegacyUnversioned ? this.scrubString(existing.title) : existing.title;
     const nextTitle =
-      patch.title !== undefined ? this.scrubString(patch.title.trim()) || existing.title : existing.title;
+      patch.title !== undefined ? this.scrubString(patch.title.trim()) || baseTitle : baseTitle;
     const nextStatus = patch.status ?? existing.status;
     const nextProvider = patch.provider ?? existing.provider;
     const nextModel = patch.model !== undefined ? patch.model.trim() || existing.model : existing.model;
     const nextPreview =
       patch.lastMessagePreview === undefined
-        ? existing.last_message_preview
+        ? isLegacyUnversioned && existing.last_message_preview
+          ? this.scrubString(existing.last_message_preview)
+          : existing.last_message_preview
         : patch.lastMessagePreview === null
           ? null
           : this.scrubString(summarizePreview(patch.lastMessagePreview)) || null;
     const nextPendingQuestionJson =
-      patch.pendingQuestion === undefined
-        ? existing.pending_question_json
-        : patch.pendingQuestion === null
+      patch.pendingQuestion !== undefined
+        ? patch.pendingQuestion === null
           ? null
-          : JSON.stringify(this.scrubStructured(patch.pendingQuestion));
+          : JSON.stringify(this.scrubStructured(patch.pendingQuestion))
+        : isLegacyUnversioned && existing.pending_question_json !== null
+          ? this.scrubLegacyPendingQuestionJson(existing.pending_question_json)
+          : existing.pending_question_json;
 
     let nextMaxSteps = existing.max_steps;
     let nextMaxSpendUsd = existing.max_spend_usd;
@@ -2877,23 +2905,16 @@ export class ManagedSessionStore {
              pending_question_json = ?,
              max_steps = ?,
              max_spend_usd = ?,
-             updated_at = ?
+             updated_at = ?,
+             redaction_version = ?
          WHERE id = ?`,
       )
       .run(
-        nextTitle,
-        nextStatus,
-        nextProvider,
-        nextModel,
-        nextDesktopSlot,
-        nextDesktopClosedAt,
-        nextPreview,
-        nextPendingQuestionJson,
-        nextMaxSteps,
-        nextMaxSpendUsd,
-        now,
-        sessionId,
+        nextTitle, nextStatus, nextProvider, nextModel, nextDesktopSlot, nextDesktopClosedAt,
+        nextPreview, nextPendingQuestionJson, nextMaxSteps, nextMaxSpendUsd,
+        now, SECRET_REDACTION_VERSION, sessionId,
       );
+    this.sessionSummaryCache.delete(sessionId);
 
     const updated = this.getSession(sessionId)!;
     if (patch.emitEvent !== false) {
@@ -2916,13 +2937,7 @@ export class ManagedSessionStore {
       emitEvent?: boolean;
     },
   ): ManagedSessionSummary | null {
-    const existing = this.db
-      .prepare(
-        `SELECT ${SESSION_SELECT_COLUMNS}
-         FROM managed_sessions
-         WHERE id = ?`,
-      )
-      .get(sessionId) as SessionRow | undefined;
+    const existing = this.stmtGetSession.get(sessionId) as SessionRow | undefined;
     if (!existing) return null;
 
     const normalized = normalizeTurnUsage(delta.usage);
@@ -3015,6 +3030,7 @@ export class ManagedSessionStore {
         );
     }
 
+    this.sessionSummaryCache.delete(sessionId);
     const updated = this.getSession(sessionId)!;
     if (delta.emitEvent === true) {
       this.appendEvent({
@@ -3115,6 +3131,7 @@ export class ManagedSessionStore {
           .run(sessionId);
       }
       const res = this.db.prepare('DELETE FROM managed_sessions WHERE id = ?').run(sessionId);
+      this.sessionSummaryCache.delete(sessionId);
       if (this.getSetting('active_session_id') === sessionId) {
         this.setSetting('active_session_id', null);
       }
@@ -3153,6 +3170,7 @@ export class ManagedSessionStore {
          WHERE status IN ('running', 'waiting_question', 'waiting_human')`,
       )
       .run(now);
+    this.sessionSummaryCache.clear();
     // Mark interrupted active queue executions as failed while preserving all queued/paused tasks
     // and active/paused schedules across hub restarts.
     this.db
@@ -3296,6 +3314,7 @@ export class ManagedSessionStore {
              WHERE id = ?`,
           )
           .run(nextTitle, preview || null, now, turnDelta, imageStepDelta, epochMsgAt, input.sessionId);
+        this.sessionSummaryCache.delete(input.sessionId);
       } else if (inActiveEpoch) {
         this.db
           .prepare(
@@ -4914,6 +4933,7 @@ export class ManagedSessionStore {
     }
     this.pendingDeltasBySession.clear();
     this.lastDeltaFlushAtBySession.clear();
+    this.sessionSummaryCache.clear();
     this.closed = true;
     this.emitter.removeAllListeners();
     if (this.ownsDb) {
