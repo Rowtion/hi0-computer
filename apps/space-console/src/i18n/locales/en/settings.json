@@ -567,6 +567,7 @@
   "settings.backup.chooseButton": "Choose backup",
   "settings.backup.chooseOtherButton": "Choose other",
   "settings.backup.inspecting": "Verifying archive checksums…",
+  "settings.backup.inspectReady": "Backup verified: {{conversations}} conversations, {{memories}} memories, {{connectors}} connector configs, and {{artifacts}} artifacts ready to restore.",
   "settings.backup.metaLine": "Created {{date}} · {{size}} · Verified checksum",
   "settings.backup.countPreferences": "Preferences",
   "settings.backup.countConnectors": "Connector Configs",

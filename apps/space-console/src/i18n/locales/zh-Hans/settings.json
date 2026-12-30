@@ -567,6 +567,7 @@
   "settings.backup.chooseButton": "选择备份",
   "settings.backup.chooseOtherButton": "重新选择",
   "settings.backup.inspecting": "正在校验档案摘要…",
+  "settings.backup.inspectReady": "备份校验通过：包含 {{conversations}} 条对话、{{memories}} 条记忆、{{connectors}} 项连接器配置与 {{artifacts}} 个作品，可以恢复。",
   "settings.backup.metaLine": "创建于 {{date}} · {{size}} · 校验通过",
   "settings.backup.countPreferences": "偏好设置",
   "settings.backup.countConnectors": "连接器配置",
