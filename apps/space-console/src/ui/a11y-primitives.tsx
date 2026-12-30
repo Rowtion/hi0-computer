@@ -803,7 +803,7 @@ export function useDisclosureFocusHandoff({
     const tryFocusRef = (ref: RefObject<HTMLElement | null>): boolean => {
       const target = ref.current;
       if (!isDisclosureTargetFocusable(target)) return false;
-      focusFallbackTarget(target);
+      focusProgrammatically(target);
       return true;
     };
 
