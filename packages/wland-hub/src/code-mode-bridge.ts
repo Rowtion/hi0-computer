@@ -100,6 +100,21 @@ function killChildHard(child: ChildProcess, sendAbort = true): void {
   } catch {
     // Ignore
   }
+  try {
+    child.stdout?.destroy();
+  } catch {
+    // Ignore
+  }
+  try {
+    child.stderr?.destroy();
+  } catch {
+    // Ignore
+  }
+  try {
+    child.unref();
+  } catch {
+    // Ignore
+  }
   setTimeout(() => {
     try {
       if (child.exitCode === null && child.signalCode === null) {

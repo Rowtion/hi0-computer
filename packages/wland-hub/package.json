@@ -23,7 +23,7 @@
     "build": "tsc -p tsconfig.json && node scripts/build-mcp-app.mjs && node scripts/pin-update-keys.mjs",
     "build:mcp-app": "node scripts/build-mcp-app.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.typecheck.json --noEmit && tsc -p tsconfig.mcp-app.json --noEmit",
-    "test": "node ../../scripts/run-package-tests.mjs --label wland-hub:test --concurrency-env HI0_WLAND_TEST_CONCURRENCY --timeout-env HI0_WLAND_TEST_TIMEOUT_MS --wasm-jspi",
+    "test": "node ../../scripts/run-package-tests.mjs --label wland-hub:test --concurrency-env HI0_WLAND_TEST_CONCURRENCY --timeout-env HI0_WLAND_TEST_TIMEOUT_MS --force-exit-env HI0_WLAND_TEST_FORCE_EXIT --wasm-jspi",
     "start": "node dist/cli.js"
   },
   "dependencies": {

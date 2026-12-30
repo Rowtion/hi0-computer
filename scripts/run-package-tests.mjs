@@ -54,6 +54,7 @@ export function discoverTestFiles(pkgRoot) {
  *   extraArgs?: string[];
  *   concurrencyEnv?: string;
  *   timeoutEnv?: string;
+ *   forceExitEnv?: string;
  *   wasmJspi?: boolean;
  *   hasWasmSuspending?: boolean;
  * }} options
@@ -64,6 +65,7 @@ export function buildNodeTestArgs({
   extraArgs = [],
   concurrencyEnv,
   timeoutEnv,
+  forceExitEnv,
   wasmJspi = false,
   hasWasmSuspending = typeof WebAssembly.Suspending === 'function',
 }) {
@@ -89,6 +91,13 @@ export function buildNodeTestArgs({
   if (timeoutMs !== undefined && !hasExplicitTimeout) {
     args.push(`--test-timeout=${timeoutMs}`);
   }
+  if (
+    forceExitEnv &&
+    env[forceExitEnv] === '1' &&
+    !normalizedExtraArgs.includes('--test-force-exit')
+  ) {
+    args.push('--test-force-exit');
+  }
   const hasExplicitTargets = normalizedExtraArgs.some((arg) => !arg.startsWith('-'));
   if (hasExplicitTargets) {
     args.push(...normalizedExtraArgs);
@@ -102,6 +111,7 @@ function parseCliArgs(argv) {
   let label = 'package:test';
   let concurrencyEnv;
   let timeoutEnv;
+  let forceExitEnv;
   let wasmJspi = false;
   let index = 0;
 
@@ -128,6 +138,13 @@ function parseCliArgs(argv) {
       }
       timeoutEnv = value;
       index += 2;
+    } else if (arg === '--force-exit-env') {
+      const value = argv[index + 1];
+      if (!value) {
+        throw new Error('Missing value for --force-exit-env');
+      }
+      forceExitEnv = value;
+      index += 2;
     } else if (arg === '--wasm-jspi') {
       wasmJspi = true;
       index += 1;
@@ -140,6 +157,7 @@ function parseCliArgs(argv) {
     label,
     concurrencyEnv,
     timeoutEnv,
+    forceExitEnv,
     wasmJspi,
     extraArgs: argv.slice(index),
   };
@@ -158,6 +176,7 @@ function main() {
       extraArgs: options.extraArgs,
       concurrencyEnv: options.concurrencyEnv,
       timeoutEnv: options.timeoutEnv,
+      forceExitEnv: options.forceExitEnv,
       wasmJspi: options.wasmJspi,
     });
   } catch (error) {

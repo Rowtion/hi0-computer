@@ -132,6 +132,53 @@ test('buildNodeTestArgs includes --test-concurrency and --test-timeout only when
   }
 });
 
+test('buildNodeTestArgs includes --test-force-exit only when forceExitEnv is 1 and not already passed', () => {
+  const pkgRoot = createPackageFixture(['a.test.ts']);
+  try {
+    const enabled = buildNodeTestArgs({
+      pkgRoot,
+      env: { HI0_WLAND_TEST_FORCE_EXIT: '1' },
+      forceExitEnv: 'HI0_WLAND_TEST_FORCE_EXIT',
+      extraArgs: ['tests/a.test.ts'],
+    });
+    assert.deepEqual(enabled, [
+      '--import',
+      'tsx',
+      '--test',
+      '--test-force-exit',
+      'tests/a.test.ts',
+    ]);
+
+    const disabledValues = [undefined, '', '0', 'true'];
+    for (const rawValue of disabledValues) {
+      const env = rawValue === undefined ? {} : { HI0_WLAND_TEST_FORCE_EXIT: rawValue };
+      const args = buildNodeTestArgs({
+        pkgRoot,
+        env,
+        forceExitEnv: 'HI0_WLAND_TEST_FORCE_EXIT',
+        extraArgs: ['tests/a.test.ts'],
+      });
+      assert.deepEqual(args, ['--import', 'tsx', '--test', 'tests/a.test.ts']);
+    }
+
+    const explicitFlag = buildNodeTestArgs({
+      pkgRoot,
+      env: { HI0_WLAND_TEST_FORCE_EXIT: '1' },
+      forceExitEnv: 'HI0_WLAND_TEST_FORCE_EXIT',
+      extraArgs: ['--test-force-exit', 'tests/a.test.ts'],
+    });
+    assert.deepEqual(explicitFlag, [
+      '--import',
+      'tsx',
+      '--test',
+      '--test-force-exit',
+      'tests/a.test.ts',
+    ]);
+  } finally {
+    rmSync(pkgRoot, { recursive: true, force: true });
+  }
+});
+
 test('buildNodeTestArgs strips leading -- forwarded by pnpm', () => {
   const pkgRoot = createPackageFixture(['a.test.ts', 'b.test.ts']);
   try {

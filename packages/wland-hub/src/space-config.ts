@@ -359,6 +359,14 @@ function assertSafeSharedAncestors(
             }
           }
           lst = lstatSync(cur);
+          if (parts.length > 1 && !lst.isSymbolicLink() && lst.isDirectory()) {
+            const realCur = realpathCanonical(cur);
+            if (!isPathEqualOrInside(realCur, rootReal)) {
+              throw Object.assign(new Error('Shared file parent resolves outside root directory'), {
+                code: 'EACCES',
+              });
+            }
+          }
         } else {
           throw err;
         }
@@ -502,6 +510,14 @@ async function assertSafeSharedAncestorsAsync(
             }
           }
           lst = await fsPromises.lstat(cur);
+          if (parts.length > 1 && !lst.isSymbolicLink() && lst.isDirectory()) {
+            const realCur = await realpathCanonicalAsync(cur);
+            if (!isPathEqualOrInside(realCur, rootReal)) {
+              throw Object.assign(new Error('Shared file parent resolves outside root directory'), {
+                code: 'EACCES',
+              });
+            }
+          }
         } else {
           throw err;
         }
@@ -1278,8 +1294,63 @@ export function unlinkWorkspaceSubpathNoSymlink(
   }
 }
 
+function writeStagedFileSync(filePath: string, data: Buffer, mode: number): void {
+  const flags =
+    constants.O_WRONLY |
+    constants.O_CREAT |
+    constants.O_EXCL |
+    (constants.O_NOFOLLOW ?? 0);
+  const effectiveMode = process.platform === 'win32' ? 0o666 : (mode & 0o777) || 0o644;
+  const fd = openSync(filePath, flags, effectiveMode);
+  try {
+    const fst = fstatSync(fd);
+    if (!fst.isFile()) {
+      throw Object.assign(new Error('Staged copy target is not a regular file'), { code: 'EACCES' });
+    }
+    let offset = 0;
+    while (offset < data.length) {
+      offset += writeSync(fd, data, offset, data.length - offset);
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function mergeClaimedDirIntoStageSync(
+  claimDir: string,
+  stageDir: string,
+  depth: number,
+  maxDepth: number,
+): void {
+  if (depth > maxDepth) {
+    throw Object.assign(new Error('Directory copy exceeded maximum nesting depth'), { code: 'ELOOP' });
+  }
+  const entries = readdirSync(claimDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const fromPath = join(claimDir, entry.name);
+    const toPath = join(stageDir, entry.name);
+    const existingStage = lstatOrNull(toPath);
+    if (!existingStage) {
+      renameSync(fromPath, toPath);
+      continue;
+    }
+    const fromStat = lstatSync(fromPath);
+    if (
+      !fromStat.isSymbolicLink() &&
+      fromStat.isDirectory() &&
+      existingStage.isDirectory() &&
+      !existingStage.isSymbolicLink()
+    ) {
+      mergeClaimedDirIntoStageSync(fromPath, toPath, depth + 1, maxDepth);
+    }
+  }
+}
+
 /**
  * Safely copy a file or directory tree without following symlinks (`O_NOFOLLOW` + `fstatSync`).
+ * Directory copies stage into a private random sibling directory and publish via kernel-atomic
+ * `rename` so a concurrent symlink swap on `destPath` can never redirect child creations outside
+ * the confined root.
  */
 export function safeCopyNoFollow(
   srcPath: string,
@@ -1287,40 +1358,251 @@ export function safeCopyNoFollow(
   options?: { destBoundaryRoot?: string; maxDepth?: number },
 ): void {
   const maxDepth = options?.maxDepth ?? 32;
-  const copyRec = (src: string, dst: string, depth: number): void => {
-    if (depth > maxDepth) {
-      throw Object.assign(new Error('Directory copy exceeded maximum nesting depth'), { code: 'ELOOP' });
+  const rootLst = lstatSync(srcPath);
+  if (rootLst.isSymbolicLink()) {
+    throw Object.assign(new Error(`Refusing to copy symbolic link: ${srcPath}`), { code: 'ELOOP' });
+  }
+  if (rootLst.isFile()) {
+    safeMkdirNoFollow(dirname(destPath), options?.destBoundaryRoot);
+    const { data } = safeReadFileNoFollow(srcPath);
+    safeWriteFileNoFollow(destPath, data, {
+      mode: rootLst.mode & 0o777,
+      ...(options?.destBoundaryRoot !== undefined ? { boundaryRoot: options.destBoundaryRoot } : {}),
+    });
+    return;
+  }
+  if (!rootLst.isDirectory()) {
+    throw Object.assign(new Error(`Unsupported file type for copy: ${srcPath}`), { code: 'EACCES' });
+  }
+
+  let rootReal: string | undefined;
+  let destFull: string;
+  if (options?.destBoundaryRoot !== undefined) {
+    const resolved = resolveSharedTargetPath(options.destBoundaryRoot, destPath);
+    rootReal = resolved.rootReal;
+    destFull = resolved.full;
+    if (!isPathEqualOrInside(destFull, rootReal)) {
+      throw Object.assign(new Error('Target path escapes shared root directory'), { code: 'EACCES' });
     }
-    const lst = lstatSync(src);
-    if (lst.isSymbolicLink()) {
-      throw Object.assign(new Error(`Refusing to copy symbolic link: ${src}`), { code: 'ELOOP' });
-    }
-    if (lst.isFile()) {
-      safeMkdirNoFollow(dirname(dst), options?.destBoundaryRoot);
-      const { data } = safeReadFileNoFollow(src);
-      safeWriteFileNoFollow(dst, data, {
-        mode: lst.mode & 0o777,
-        ...(options?.destBoundaryRoot !== undefined ? { boundaryRoot: options.destBoundaryRoot } : {}),
-      });
-      return;
-    }
-    if (lst.isDirectory()) {
-      safeMkdirNoFollow(dst, options?.destBoundaryRoot);
-      const entries = readdirSync(src, { withFileTypes: true });
-      for (const entry of entries) {
-        if (entry.isSymbolicLink()) {
-          throw Object.assign(
-            new Error(`Refusing to copy symbolic link inside directory: ${entry.name}`),
-            { code: 'ELOOP' },
-          );
-        }
-        copyRec(join(src, entry.name), join(dst, entry.name), depth + 1);
+  } else {
+    destFull = resolve(destPath);
+  }
+
+  if (
+    rootReal !== undefined &&
+    normalizeComparablePath(destFull) === normalizeComparablePath(rootReal)
+  ) {
+    const entries = readdirSync(srcPath, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) {
+        throw Object.assign(
+          new Error(`Refusing to copy symbolic link inside directory: ${entry.name}`),
+          { code: 'ELOOP' },
+        );
       }
-      return;
+      if (maxDepth < 1) {
+        throw Object.assign(new Error('Directory copy exceeded maximum nesting depth'), {
+          code: 'ELOOP',
+        });
+      }
+      safeCopyNoFollow(join(srcPath, entry.name), join(destFull, entry.name), {
+        destBoundaryRoot: rootReal,
+        maxDepth: maxDepth - 1,
+      });
     }
-    throw Object.assign(new Error(`Unsupported file type for copy: ${src}`), { code: 'EACCES' });
+    return;
+  }
+
+  const destParent = dirname(destFull);
+  safeMkdirNoFollow(destParent, rootReal);
+  const destParentCanonical = realpathCanonical(destParent);
+  if (rootReal !== undefined && !isPathEqualOrInside(destParentCanonical, rootReal)) {
+    throw Object.assign(new Error('Target parent resolves outside shared root directory'), {
+      code: 'EACCES',
+    });
+  }
+  destFull = join(destParentCanonical, basename(destFull));
+
+  const srcReal = realpathCanonical(srcPath);
+  if (isPathEqualOrInside(destFull, srcReal)) {
+    throw Object.assign(new Error('Refusing to copy directory into itself'), { code: 'EINVAL' });
+  }
+
+  const checkDestNotSymlinkOrNonDir = (): Stats | null => {
+    const existing = lstatOrNull(destFull);
+    if (!existing) return null;
+    if (existing.isSymbolicLink()) {
+      throw Object.assign(new Error(`Symlink directory component rejected: ${destFull}`), {
+        code: 'ELOOP',
+      });
+    }
+    if (!existing.isDirectory()) {
+      throw Object.assign(new Error(`Path component is not a directory: ${destFull}`), {
+        code: 'ENOTDIR',
+      });
+    }
+    return existing;
   };
-  copyRec(srcPath, destPath, 0);
+
+  checkDestNotSymlinkOrNonDir();
+
+  const stageDir = join(
+    destParentCanonical,
+    `.hi0copy.${process.pid}.${randomBytes(8).toString('hex')}`,
+  );
+  mkdirSync(stageDir, { mode: 0o755 });
+  let stageMoved = false;
+  let claimDir: string | null = null;
+  let claimMovedBack = false;
+
+  const copyIntoStageRec = (src: string, stageDst: string, depth: number): void => {
+    const entries = readdirSync(src, { withFileTypes: true });
+    for (const entry of entries) {
+      if (depth + 1 > maxDepth) {
+        throw Object.assign(new Error('Directory copy exceeded maximum nesting depth'), {
+          code: 'ELOOP',
+        });
+      }
+      if (entry.isSymbolicLink()) {
+        throw Object.assign(
+          new Error(`Refusing to copy symbolic link inside directory: ${entry.name}`),
+          { code: 'ELOOP' },
+        );
+      }
+      const childSrc = join(src, entry.name);
+      const childDst = join(stageDst, entry.name);
+      const childLst = lstatSync(childSrc);
+      if (childLst.isSymbolicLink()) {
+        throw Object.assign(new Error(`Refusing to copy symbolic link: ${childSrc}`), {
+          code: 'ELOOP',
+        });
+      }
+      if (childLst.isFile()) {
+        const { data } = safeReadFileNoFollow(childSrc);
+        writeStagedFileSync(childDst, data, childLst.mode & 0o777);
+      } else if (childLst.isDirectory()) {
+        mkdirSync(childDst, { mode: 0o755 });
+        copyIntoStageRec(childSrc, childDst, depth + 1);
+      } else {
+        throw Object.assign(new Error(`Unsupported file type for copy: ${childSrc}`), {
+          code: 'EACCES',
+        });
+      }
+    }
+  };
+
+  try {
+    const stageStat = lstatSync(stageDir);
+    if (stageStat.isSymbolicLink() || !stageStat.isDirectory()) {
+      throw Object.assign(new Error(`Staging directory compromised: ${stageDir}`), {
+        code: 'ELOOP',
+      });
+    }
+    if (rootReal !== undefined && !isPathEqualOrInside(realpathCanonical(stageDir), rootReal)) {
+      throw Object.assign(new Error('Staging directory resolves outside shared root directory'), {
+        code: 'EACCES',
+      });
+    }
+
+    copyIntoStageRec(srcPath, stageDir, 0);
+
+    if (rootReal !== undefined) {
+      assertSafeSharedAncestors(rootReal, destParentCanonical, false);
+    } else {
+      assertNoSymlinkAncestors(destParentCanonical);
+    }
+    checkDestNotSymlinkOrNonDir();
+
+    try {
+      renameSync(stageDir, destFull);
+      stageMoved = true;
+    } catch (renameErr) {
+      const postDst = checkDestNotSymlinkOrNonDir();
+      const code = (renameErr as NodeJS.ErrnoException)?.code;
+      const canMergeExistingDir =
+        postDst !== null &&
+        postDst.isDirectory() &&
+        (code === 'ENOTEMPTY' ||
+          code === 'EEXIST' ||
+          code === 'ENOTDIR' ||
+          code === 'EPERM' ||
+          code === 'EACCES');
+      if (!canMergeExistingDir) {
+        throw renameErr;
+      }
+      claimDir = join(
+        destParentCanonical,
+        `.hi0copy-prev.${process.pid}.${randomBytes(8).toString('hex')}`,
+      );
+      renameSync(destFull, claimDir);
+      const claimStat = lstatSync(claimDir);
+      if (claimStat.isSymbolicLink()) {
+        try {
+          if (!lstatOrNull(destFull)) {
+            renameSync(claimDir, destFull);
+            claimMovedBack = true;
+          }
+        } catch {
+          // Ignore restore failure during symlink race
+        }
+        throw Object.assign(new Error(`Symlink directory component rejected: ${destFull}`), {
+          code: 'ELOOP',
+        });
+      }
+      if (!claimStat.isDirectory()) {
+        try {
+          if (!lstatOrNull(destFull)) {
+            renameSync(claimDir, destFull);
+            claimMovedBack = true;
+          }
+        } catch {
+          // Ignore restore failure
+        }
+        throw Object.assign(new Error(`Path component is not a directory: ${destFull}`), {
+          code: 'ENOTDIR',
+        });
+      }
+      mergeClaimedDirIntoStageSync(claimDir, stageDir, 1, maxDepth);
+      if (rootReal !== undefined) {
+        assertSafeSharedAncestors(rootReal, destParentCanonical, false);
+      } else {
+        assertNoSymlinkAncestors(destParentCanonical);
+      }
+      checkDestNotSymlinkOrNonDir();
+      try {
+        renameSync(stageDir, destFull);
+        stageMoved = true;
+      } catch (finalRenameErr) {
+        checkDestNotSymlinkOrNonDir();
+        throw finalRenameErr;
+      }
+    }
+  } finally {
+    if (!stageMoved) {
+      try {
+        const st = lstatOrNull(stageDir);
+        if (st && !st.isSymbolicLink()) {
+          rmSync(stageDir, { recursive: true, force: true });
+        }
+      } catch {
+        // Ignore temp cleanup failure
+      }
+    }
+    if (claimDir && !claimMovedBack) {
+      try {
+        const st = lstatOrNull(claimDir);
+        if (st) {
+          if (st.isSymbolicLink()) {
+            unlinkSync(claimDir);
+          } else {
+            rmSync(claimDir, { recursive: true, force: true });
+          }
+        }
+      } catch {
+        // Ignore temp cleanup failure
+      }
+    }
+  }
 }
 
 /**
@@ -1773,9 +2055,93 @@ export async function unlinkWorkspaceSubpathNoSymlinkAsync(
   }
 }
 
+async function writeStagedFileAsync(filePath: string, data: Buffer, mode: number): Promise<void> {
+  const flags =
+    constants.O_WRONLY |
+    constants.O_CREAT |
+    constants.O_EXCL |
+    (constants.O_NOFOLLOW ?? 0);
+  const effectiveMode = process.platform === 'win32' ? 0o666 : (mode & 0o777) || 0o644;
+  const handle = await fsPromises.open(filePath, flags, effectiveMode);
+  try {
+    const fst = await handle.stat();
+    if (!fst.isFile()) {
+      throw Object.assign(new Error('Staged copy target is not a regular file'), { code: 'EACCES' });
+    }
+    let offset = 0;
+    while (offset < data.length) {
+      const { bytesWritten } = await handle.write(data, offset, data.length - offset);
+      offset += bytesWritten;
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
+async function mergeClaimedDirIntoStageAsync(
+  claimDir: string,
+  stageDir: string,
+  depth: number,
+  maxDepth: number,
+): Promise<void> {
+  if (depth > maxDepth) {
+    throw Object.assign(new Error('Directory copy exceeded maximum nesting depth'), { code: 'ELOOP' });
+  }
+  const entries = await fsPromises.readdir(claimDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const fromPath = join(claimDir, entry.name);
+    const toPath = join(stageDir, entry.name);
+    const existingStage = await lstatOrNullAsync(toPath);
+    if (!existingStage) {
+      await fsPromises.rename(fromPath, toPath);
+      continue;
+    }
+    const fromStat = await fsPromises.lstat(fromPath);
+    if (
+      !fromStat.isSymbolicLink() &&
+      fromStat.isDirectory() &&
+      existingStage.isDirectory() &&
+      !existingStage.isSymbolicLink()
+    ) {
+      await mergeClaimedDirIntoStageAsync(fromPath, toPath, depth + 1, maxDepth);
+    }
+  }
+}
+
+async function renameStageDirAsync(
+  stageDir: string,
+  destFull: string,
+  checkDestNotSymlinkOrNonDir: () => Promise<Stats | null>,
+): Promise<void> {
+  const retryDelaysMs = process.platform === 'win32' ? [15, 35, 75] : [];
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await fsPromises.rename(stageDir, destFull);
+      return;
+    } catch (err) {
+      const postDst = await checkDestNotSymlinkOrNonDir();
+      const code = (err as NodeJS.ErrnoException)?.code;
+      // On Windows, AV/indexer may briefly lock a newly populated staging dir even when destFull
+      // does not exist yet; retry only when destFull is still absent.
+      if (
+        postDst === null &&
+        (code === 'EPERM' || code === 'EACCES') &&
+        attempt < retryDelaysMs.length
+      ) {
+        await new Promise((r) => setTimeout(r, retryDelaysMs[attempt]));
+        await checkDestNotSymlinkOrNonDir();
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
 /**
  * Async counterpart of `safeCopyNoFollow`: safely copy a file or directory tree without
- * following symlinks (`O_NOFOLLOW` + `fstat`).
+ * following symlinks (`O_NOFOLLOW` + `fstat`). Directory copies stage into a private random
+ * sibling directory and publish via kernel-atomic `rename` so a concurrent symlink swap on
+ * `destPath` can never redirect child creations outside the confined root.
  */
 export async function safeCopyNoFollowAsync(
   srcPath: string,
@@ -1783,44 +2149,254 @@ export async function safeCopyNoFollowAsync(
   options?: { destBoundaryRoot?: string; maxDepth?: number },
 ): Promise<void> {
   const maxDepth = options?.maxDepth ?? 32;
-  const copyRec = async (src: string, dst: string, depth: number): Promise<void> => {
-    if (depth > maxDepth) {
-      throw Object.assign(new Error('Directory copy exceeded maximum nesting depth'), {
+  const rootLst = await fsPromises.lstat(srcPath);
+  if (rootLst.isSymbolicLink()) {
+    throw Object.assign(new Error(`Refusing to copy symbolic link: ${srcPath}`), { code: 'ELOOP' });
+  }
+  if (rootLst.isFile()) {
+    await safeMkdirNoFollowAsync(dirname(destPath), options?.destBoundaryRoot);
+    const { data } = await safeReadFileNoFollowAsync(srcPath);
+    await safeWriteFileNoFollowAsync(destPath, data, {
+      mode: rootLst.mode & 0o777,
+      ...(options?.destBoundaryRoot !== undefined ? { boundaryRoot: options.destBoundaryRoot } : {}),
+    });
+    return;
+  }
+  if (!rootLst.isDirectory()) {
+    throw Object.assign(new Error(`Unsupported file type for copy: ${srcPath}`), { code: 'EACCES' });
+  }
+
+  let rootReal: string | undefined;
+  let destFull: string;
+  if (options?.destBoundaryRoot !== undefined) {
+    const resolved = await resolveSharedTargetPathAsync(options.destBoundaryRoot, destPath);
+    rootReal = resolved.rootReal;
+    destFull = resolved.full;
+    if (!isPathEqualOrInside(destFull, rootReal)) {
+      throw Object.assign(new Error('Target path escapes shared root directory'), { code: 'EACCES' });
+    }
+  } else {
+    destFull = resolve(destPath);
+  }
+
+  if (
+    rootReal !== undefined &&
+    normalizeComparablePath(destFull) === normalizeComparablePath(rootReal)
+  ) {
+    const entries = await fsPromises.readdir(srcPath, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) {
+        throw Object.assign(
+          new Error(`Refusing to copy symbolic link inside directory: ${entry.name}`),
+          { code: 'ELOOP' },
+        );
+      }
+      if (maxDepth < 1) {
+        throw Object.assign(new Error('Directory copy exceeded maximum nesting depth'), {
+          code: 'ELOOP',
+        });
+      }
+      await safeCopyNoFollowAsync(join(srcPath, entry.name), join(destFull, entry.name), {
+        destBoundaryRoot: rootReal,
+        maxDepth: maxDepth - 1,
+      });
+    }
+    return;
+  }
+
+  const destParent = dirname(destFull);
+  await safeMkdirNoFollowAsync(destParent, rootReal);
+  const destParentCanonical = await realpathCanonicalAsync(destParent);
+  if (rootReal !== undefined && !isPathEqualOrInside(destParentCanonical, rootReal)) {
+    throw Object.assign(new Error('Target parent resolves outside shared root directory'), {
+      code: 'EACCES',
+    });
+  }
+  destFull = join(destParentCanonical, basename(destFull));
+
+  const srcReal = await realpathCanonicalAsync(srcPath);
+  if (isPathEqualOrInside(destFull, srcReal)) {
+    throw Object.assign(new Error('Refusing to copy directory into itself'), { code: 'EINVAL' });
+  }
+
+  const checkDestNotSymlinkOrNonDir = async (): Promise<Stats | null> => {
+    const existing = await lstatOrNullAsync(destFull);
+    if (!existing) return null;
+    if (existing.isSymbolicLink()) {
+      throw Object.assign(new Error(`Symlink directory component rejected: ${destFull}`), {
         code: 'ELOOP',
       });
     }
-    const lst = await fsPromises.lstat(src);
-    if (lst.isSymbolicLink()) {
-      throw Object.assign(new Error(`Refusing to copy symbolic link: ${src}`), { code: 'ELOOP' });
-    }
-    if (lst.isFile()) {
-      await safeMkdirNoFollowAsync(dirname(dst), options?.destBoundaryRoot);
-      const { data } = await safeReadFileNoFollowAsync(src);
-      await safeWriteFileNoFollowAsync(dst, data, {
-        mode: lst.mode & 0o777,
-        ...(options?.destBoundaryRoot !== undefined
-          ? { boundaryRoot: options.destBoundaryRoot }
-          : {}),
+    if (!existing.isDirectory()) {
+      throw Object.assign(new Error(`Path component is not a directory: ${destFull}`), {
+        code: 'ENOTDIR',
       });
-      return;
     }
-    if (lst.isDirectory()) {
-      await safeMkdirNoFollowAsync(dst, options?.destBoundaryRoot);
-      const entries = await fsPromises.readdir(src, { withFileTypes: true });
-      for (const entry of entries) {
-        if (entry.isSymbolicLink()) {
-          throw Object.assign(
-            new Error(`Refusing to copy symbolic link inside directory: ${entry.name}`),
-            { code: 'ELOOP' },
-          );
-        }
-        await copyRec(join(src, entry.name), join(dst, entry.name), depth + 1);
-      }
-      return;
-    }
-    throw Object.assign(new Error(`Unsupported file type for copy: ${src}`), { code: 'EACCES' });
+    return existing;
   };
-  await copyRec(srcPath, destPath, 0);
+
+  await checkDestNotSymlinkOrNonDir();
+
+  const stageDir = join(
+    destParentCanonical,
+    `.hi0copy.${process.pid}.${randomBytes(8).toString('hex')}`,
+  );
+  await fsPromises.mkdir(stageDir, { mode: 0o755 });
+  let stageMoved = false;
+  let claimDir: string | null = null;
+  let claimMovedBack = false;
+
+  const copyIntoStageRec = async (src: string, stageDst: string, depth: number): Promise<void> => {
+    const entries = await fsPromises.readdir(src, { withFileTypes: true });
+    for (const entry of entries) {
+      if (depth + 1 > maxDepth) {
+        throw Object.assign(new Error('Directory copy exceeded maximum nesting depth'), {
+          code: 'ELOOP',
+        });
+      }
+      if (entry.isSymbolicLink()) {
+        throw Object.assign(
+          new Error(`Refusing to copy symbolic link inside directory: ${entry.name}`),
+          { code: 'ELOOP' },
+        );
+      }
+      const childSrc = join(src, entry.name);
+      const childDst = join(stageDst, entry.name);
+      const childLst = await fsPromises.lstat(childSrc);
+      if (childLst.isSymbolicLink()) {
+        throw Object.assign(new Error(`Refusing to copy symbolic link: ${childSrc}`), {
+          code: 'ELOOP',
+        });
+      }
+      if (childLst.isFile()) {
+        const { data } = await safeReadFileNoFollowAsync(childSrc);
+        await writeStagedFileAsync(childDst, data, childLst.mode & 0o777);
+      } else if (childLst.isDirectory()) {
+        await fsPromises.mkdir(childDst, { mode: 0o755 });
+        await copyIntoStageRec(childSrc, childDst, depth + 1);
+      } else {
+        throw Object.assign(new Error(`Unsupported file type for copy: ${childSrc}`), {
+          code: 'EACCES',
+        });
+      }
+    }
+  };
+
+  try {
+    const stageStat = await fsPromises.lstat(stageDir);
+    if (stageStat.isSymbolicLink() || !stageStat.isDirectory()) {
+      throw Object.assign(new Error(`Staging directory compromised: ${stageDir}`), {
+        code: 'ELOOP',
+      });
+    }
+    if (
+      rootReal !== undefined &&
+      !isPathEqualOrInside(await realpathCanonicalAsync(stageDir), rootReal)
+    ) {
+      throw Object.assign(new Error('Staging directory resolves outside shared root directory'), {
+        code: 'EACCES',
+      });
+    }
+
+    await copyIntoStageRec(srcPath, stageDir, 0);
+
+    if (rootReal !== undefined) {
+      await assertSafeSharedAncestorsAsync(rootReal, destParentCanonical, false);
+    } else {
+      await assertNoSymlinkAncestorsAsync(destParentCanonical);
+    }
+    await checkDestNotSymlinkOrNonDir();
+
+    try {
+      await renameStageDirAsync(stageDir, destFull, checkDestNotSymlinkOrNonDir);
+      stageMoved = true;
+    } catch (renameErr) {
+      const postDst = await checkDestNotSymlinkOrNonDir();
+      const code = (renameErr as NodeJS.ErrnoException)?.code;
+      const canMergeExistingDir =
+        postDst !== null &&
+        postDst.isDirectory() &&
+        (code === 'ENOTEMPTY' ||
+          code === 'EEXIST' ||
+          code === 'ENOTDIR' ||
+          code === 'EPERM' ||
+          code === 'EACCES');
+      if (!canMergeExistingDir) {
+        throw renameErr;
+      }
+      claimDir = join(
+        destParentCanonical,
+        `.hi0copy-prev.${process.pid}.${randomBytes(8).toString('hex')}`,
+      );
+      await fsPromises.rename(destFull, claimDir);
+      const claimStat = await fsPromises.lstat(claimDir);
+      if (claimStat.isSymbolicLink()) {
+        try {
+          if (!(await lstatOrNullAsync(destFull))) {
+            await fsPromises.rename(claimDir, destFull);
+            claimMovedBack = true;
+          }
+        } catch {
+          // Ignore restore failure during symlink race
+        }
+        throw Object.assign(new Error(`Symlink directory component rejected: ${destFull}`), {
+          code: 'ELOOP',
+        });
+      }
+      if (!claimStat.isDirectory()) {
+        try {
+          if (!(await lstatOrNullAsync(destFull))) {
+            await fsPromises.rename(claimDir, destFull);
+            claimMovedBack = true;
+          }
+        } catch {
+          // Ignore restore failure
+        }
+        throw Object.assign(new Error(`Path component is not a directory: ${destFull}`), {
+          code: 'ENOTDIR',
+        });
+      }
+      await mergeClaimedDirIntoStageAsync(claimDir, stageDir, 1, maxDepth);
+      if (rootReal !== undefined) {
+        await assertSafeSharedAncestorsAsync(rootReal, destParentCanonical, false);
+      } else {
+        await assertNoSymlinkAncestorsAsync(destParentCanonical);
+      }
+      await checkDestNotSymlinkOrNonDir();
+      try {
+        await renameStageDirAsync(stageDir, destFull, checkDestNotSymlinkOrNonDir);
+        stageMoved = true;
+      } catch (finalRenameErr) {
+        await checkDestNotSymlinkOrNonDir();
+        throw finalRenameErr;
+      }
+    }
+  } finally {
+    if (!stageMoved) {
+      try {
+        const st = await lstatOrNullAsync(stageDir);
+        if (st && !st.isSymbolicLink()) {
+          await fsPromises.rm(stageDir, { recursive: true, force: true });
+        }
+      } catch {
+        // Ignore temp cleanup failure
+      }
+    }
+    if (claimDir && !claimMovedBack) {
+      try {
+        const st = await lstatOrNullAsync(claimDir);
+        if (st) {
+          if (st.isSymbolicLink()) {
+            await fsPromises.unlink(claimDir);
+          } else {
+            await fsPromises.rm(claimDir, { recursive: true, force: true });
+          }
+        }
+      } catch {
+        // Ignore temp cleanup failure
+      }
+    }
+  }
 }
 
 export function validateLinkedHostFolder(
