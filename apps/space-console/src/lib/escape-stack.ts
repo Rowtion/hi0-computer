@@ -20,6 +20,7 @@ export const ESCAPE_LAYER_PRIORITY = {
   ARTIFACT_WORKBENCH: 4245,
   BROWSER_CONTEXT_MENU: 4240,
   ARTIFACTS_LIBRARY: 4235,
+  COMPANION_DRAWER: 4230,
   DELIVERABLE_MENU: 4220,
   DELIVERABLE_FOCUS: 4210,
   WIDGET_SLOT_PICKER: 4200,
@@ -34,6 +35,27 @@ export const ESCAPE_LAYER_PRIORITY = {
  */
 export const ESCAPE_PASS_THROUGH = 'pass' as const;
 type EscapeDismissResult = boolean | typeof ESCAPE_PASS_THROUGH | void;
+
+/**
+ * Whether the Companion Drawer should consume an Escape keypress.
+ * - Focus inside `[data-companion-drawer="true"]`: drawer handles Escape.
+ * - Neutral focus (`null`, `document.body`, `document.documentElement`): drawer handles Escape
+ *   (higher-priority foreground overlays have already been evaluated first by the Escape stack).
+ * - Focus inside another interactive surface (such as a `SystemWindow`, browser window, or guest
+ *   app): returns `false` so the drawer yields with `ESCAPE_PASS_THROUGH`.
+ */
+export function canCompanionDrawerHandleEscape(): boolean {
+  if (typeof document === 'undefined') return true;
+  const active = document.activeElement;
+  if (!active || active === document.body || active === document.documentElement) {
+    return true;
+  }
+  return Boolean(
+    (active as { closest?: (selector: string) => unknown }).closest?.(
+      '[data-companion-drawer="true"]',
+    ),
+  );
+}
 
 export interface EscapeStack {
   register: (priority: number, onDismiss: (ev: KeyboardEvent) => EscapeDismissResult) => () => void;

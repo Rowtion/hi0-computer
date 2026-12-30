@@ -1,7 +1,12 @@
 import { memo, useEffect, useLayoutEffect, useRef } from 'react';
 import { X } from 'lucide-react';
 import { useI18n } from '../i18n';
-import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
+import {
+  canCompanionDrawerHandleEscape,
+  ESCAPE_LAYER_PRIORITY,
+  ESCAPE_PASS_THROUGH,
+  useEscapeLayer,
+} from '../lib/escape-stack';
 import { ChromeButton, InertLayer } from '../ui';
 import { Hi0ImPanel, type Hi0ImLinkedArtifactInfo } from './Hi0ImPanel';
 import type {
@@ -104,7 +109,8 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
   );
   const effectiveStreaming = streaming !== undefined ? streaming : liveStreaming;
 
-  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.AGENT_ACTIVITY_DRAWER, () => {
+  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.COMPANION_DRAWER, () => {
+    if (!canCompanionDrawerHandleEscape()) return ESCAPE_PASS_THROUGH;
     onOpenChange(false);
     return true;
   });

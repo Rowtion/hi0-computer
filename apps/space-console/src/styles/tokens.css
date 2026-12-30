@@ -21,6 +21,7 @@
 
   /* Unified desktop & overlay z-index scale (onboarding: 6000, Windows caption controls: 6200) */
   --hi0-z-dock: 4000;
+  --z-companion-drawer: 4230;
   --z-voice-ambient: 4255;
   --z-activity-trigger: 4262;
   --z-activity-sheet: 4265;

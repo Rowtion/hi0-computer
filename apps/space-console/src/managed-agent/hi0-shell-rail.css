@@ -16,7 +16,7 @@
   position: fixed;
   top: 50%;
   left: 14px;
-  z-index: 4240;
+  z-index: 4225;
   width: var(--hi0-shell-rail-width);
   max-height: calc(100vh - 32px);
   display: flex;
@@ -359,7 +359,7 @@
   right: 6px;
   top: 50%;
   transform: translate3d(0, -50%, 0);
-  z-index: 4235;
+  z-index: 4222;
   width: 16px;
   height: 72px;
   padding: 0;

@@ -4,8 +4,10 @@ import { dirname, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  canCompanionDrawerHandleEscape,
   createEscapeStack,
   ESCAPE_LAYER_PRIORITY,
+  ESCAPE_PASS_THROUGH,
 } from '../src/lib/escape-stack';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -130,6 +132,17 @@ test('ESCAPE_LAYER_PRIORITY matches visual z-index stacking order and tokens.css
   assert.equal(ESCAPE_LAYER_PRIORITY.AGENT_ACTIVITY_DRAWER, readTokenNum('--z-island-open'));
   assert.equal(ESCAPE_LAYER_PRIORITY.QUICK_LOOK, readTokenNum('--z-overlay-quicklook'));
   assert.equal(ESCAPE_LAYER_PRIORITY.ACTIVITY, readTokenNum('--z-overlay-activity'));
+  assert.equal(ESCAPE_LAYER_PRIORITY.COMPANION_DRAWER, readTokenNum('--z-companion-drawer'));
+
+  const companionDrawerCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/right-companion-drawer.css'),
+    'utf8',
+  );
+  assert.match(
+    companionDrawerCss,
+    /\.hi0-companion-sheet\s*\{[\s\S]*?z-index:\s*var\(--z-companion-drawer\b/,
+    'right-companion-drawer.css must derive .hi0-companion-sheet z-index from --z-companion-drawer',
+  );
 
   assert.ok(ESCAPE_LAYER_PRIORITY.SYSTEM_CONTEXT_MENU > ESCAPE_LAYER_PRIORITY.ONBOARDING);
   assert.ok(ESCAPE_LAYER_PRIORITY.ONBOARDING > ESCAPE_LAYER_PRIORITY.DIALOG_MODAL);
@@ -141,8 +154,11 @@ test('ESCAPE_LAYER_PRIORITY matches visual z-index stacking order and tokens.css
   assert.ok(ESCAPE_LAYER_PRIORITY.QUICK_LOOK > ESCAPE_LAYER_PRIORITY.ACTIVITY);
   assert.ok(ESCAPE_LAYER_PRIORITY.ACTIVITY > ESCAPE_LAYER_PRIORITY.VOICE_BOOTSTRAP);
   assert.ok(ESCAPE_LAYER_PRIORITY.VOICE_BOOTSTRAP > ESCAPE_LAYER_PRIORITY.SPIRIT_ORB_DOCK);
-  assert.ok(ESCAPE_LAYER_PRIORITY.SPIRIT_ORB_DOCK > ESCAPE_LAYER_PRIORITY.BROWSER_CONTEXT_MENU);
-  assert.ok(ESCAPE_LAYER_PRIORITY.BROWSER_CONTEXT_MENU > ESCAPE_LAYER_PRIORITY.DELIVERABLE_MENU);
+  assert.ok(ESCAPE_LAYER_PRIORITY.SPIRIT_ORB_DOCK > ESCAPE_LAYER_PRIORITY.ARTIFACT_WORKBENCH);
+  assert.ok(ESCAPE_LAYER_PRIORITY.ARTIFACT_WORKBENCH > ESCAPE_LAYER_PRIORITY.BROWSER_CONTEXT_MENU);
+  assert.ok(ESCAPE_LAYER_PRIORITY.BROWSER_CONTEXT_MENU > ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY);
+  assert.ok(ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY > ESCAPE_LAYER_PRIORITY.COMPANION_DRAWER);
+  assert.ok(ESCAPE_LAYER_PRIORITY.COMPANION_DRAWER > ESCAPE_LAYER_PRIORITY.DELIVERABLE_MENU);
   assert.ok(ESCAPE_LAYER_PRIORITY.DELIVERABLE_MENU > ESCAPE_LAYER_PRIORITY.DELIVERABLE_FOCUS);
   assert.ok(ESCAPE_LAYER_PRIORITY.DELIVERABLE_FOCUS > ESCAPE_LAYER_PRIORITY.WIDGET_SLOT_PICKER);
   assert.ok(ESCAPE_LAYER_PRIORITY.WIDGET_SLOT_PICKER > ESCAPE_LAYER_PRIORITY.BROWSER_WINDOW);
@@ -419,7 +435,8 @@ test('Desktop overlay components route Escape exclusively through useEscapeLayer
   assert.match(settingsSrc, /useEscapeLayer\(\s*open && resetConfirmOpen,\s*ESCAPE_LAYER_PRIORITY\.SETTINGS_CONFIRM/);
   assert.match(settingsSrc, /useEscapeLayer\(open,\s*ESCAPE_LAYER_PRIORITY\.SETTINGS_MODAL/);
   assert.match(quickLookSrc, /useEscapeLayer\(Boolean\(activeMeta\) && !deleteConfirmOpen,\s*ESCAPE_LAYER_PRIORITY\.QUICK_LOOK/);
-  assert.match(companionSrc, /useEscapeLayer\(open,\s*ESCAPE_LAYER_PRIORITY\.AGENT_ACTIVITY_DRAWER/);
+  assert.match(companionSrc, /useEscapeLayer\(open,\s*ESCAPE_LAYER_PRIORITY\.COMPANION_DRAWER/);
+  assert.match(companionSrc, /if\s*\(!canCompanionDrawerHandleEscape\(\)\)\s*return\s+ESCAPE_PASS_THROUGH/);
   assert.match(ctxMenuSrc, /useEscapeLayer\(Boolean\(menu\),\s*ESCAPE_LAYER_PRIORITY\.SYSTEM_CONTEXT_MENU/);
 
   // No independent Escape keydown checks remain in the six migrated components
@@ -693,7 +710,7 @@ test('Programmatic stack.dispatch() enforces data-keyboard-captured and Radix po
   }
 });
 
-test('ArtifactsLibraryWindow registers ARTIFACTS_LIBRARY (4235) and unwinds after Settings, Companion, QuickLook, and SpiritOrbDock', () => {
+test('ArtifactsLibraryWindow registers ARTIFACTS_LIBRARY (4235) and unwinds after Settings, QuickLook, and SpiritOrbDock, and before CompanionDrawer', () => {
   const artLibSrc = readFileSync(
     resolve(consoleRoot, 'src/artifacts/ArtifactsLibraryWindow.tsx'),
     'utf8',
@@ -703,21 +720,25 @@ test('ArtifactsLibraryWindow registers ARTIFACTS_LIBRARY (4235) and unwinds afte
   assert.match(artLibSrc, /<SystemWindow\b/);
   assert.equal(ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY, 4235);
 
-  // Ranks strictly below SettingsModal, RightCompanionDrawer (AGENT_ACTIVITY_DRAWER), QuickLook, and SpiritOrbDock
+  // Ranks strictly below SettingsModal, QuickLook, and SpiritOrbDock, and strictly above RightCompanionDrawer (COMPANION_DRAWER)
   assert.ok(ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL > ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY);
-  assert.ok(ESCAPE_LAYER_PRIORITY.AGENT_ACTIVITY_DRAWER > ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY);
   assert.ok(ESCAPE_LAYER_PRIORITY.QUICK_LOOK > ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY);
   assert.ok(ESCAPE_LAYER_PRIORITY.SPIRIT_ORB_DOCK > ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY);
+  assert.ok(ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY > ESCAPE_LAYER_PRIORITY.COMPANION_DRAWER);
 
   // Component registers ARTIFACTS_LIBRARY (not LAUNCHER)
   assert.match(artLibSrc, /useEscapeLayer\(open,\s*ESCAPE_LAYER_PRIORITY\.ARTIFACTS_LIBRARY/);
   assert.doesNotMatch(artLibSrc, /ESCAPE_LAYER_PRIORITY\.LAUNCHER/);
 
-  // Escape stack dismisses all higher overlays before ArtifactsLibraryWindow
+  // Escape stack dismisses foreground overlays before RightCompanionDrawer
   const target = new FakeEventTarget();
   const stack = createEscapeStack(target);
   const dismissed: string[] = [];
 
+  const unsubCompanion = stack.register(ESCAPE_LAYER_PRIORITY.COMPANION_DRAWER, () => {
+    dismissed.push('right-companion');
+    unsubCompanion();
+  });
   const unsubArtLib = stack.register(ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY, () => {
     dismissed.push('artifacts-library');
     unsubArtLib();
@@ -729,10 +750,6 @@ test('ArtifactsLibraryWindow registers ARTIFACTS_LIBRARY (4235) and unwinds afte
   const unsubQuickLook = stack.register(ESCAPE_LAYER_PRIORITY.QUICK_LOOK, () => {
     dismissed.push('quick-look');
     unsubQuickLook();
-  });
-  const unsubCompanion = stack.register(ESCAPE_LAYER_PRIORITY.AGENT_ACTIVITY_DRAWER, () => {
-    dismissed.push('right-companion');
-    unsubCompanion();
   });
   const unsubSettings = stack.register(ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL, () => {
     dismissed.push('settings-modal');
@@ -746,9 +763,162 @@ test('ArtifactsLibraryWindow registers ARTIFACTS_LIBRARY (4235) and unwinds afte
 
   assert.deepEqual(dismissed, [
     'settings-modal',
-    'right-companion',
     'quick-look',
     'spirit-orb-dock',
     'artifacts-library',
+    'right-companion',
   ]);
+});
+
+test('RightCompanionDrawer unwinds after foreground overlays (QuickLook, Activity, SpiritOrbDock, ArtifactWorkbench, ArtifactsLibrary)', () => {
+  const target = new FakeEventTarget();
+  const stack = createEscapeStack(target);
+  const dismissed: string[] = [];
+
+  const unsubCompanion = stack.register(ESCAPE_LAYER_PRIORITY.COMPANION_DRAWER, () => {
+    dismissed.push('companion-drawer');
+    unsubCompanion();
+    return true;
+  });
+  const unsubArtLib = stack.register(ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY, () => {
+    dismissed.push('artifacts-library');
+    unsubArtLib();
+    return true;
+  });
+  const unsubWorkbench = stack.register(ESCAPE_LAYER_PRIORITY.ARTIFACT_WORKBENCH, () => {
+    dismissed.push('artifact-workbench');
+    unsubWorkbench();
+    return true;
+  });
+  const unsubSpirit = stack.register(ESCAPE_LAYER_PRIORITY.SPIRIT_ORB_DOCK, () => {
+    dismissed.push('spirit-orb-dock');
+    unsubSpirit();
+    return true;
+  });
+  const unsubActivity = stack.register(ESCAPE_LAYER_PRIORITY.ACTIVITY, () => {
+    dismissed.push('activity');
+    unsubActivity();
+    return true;
+  });
+  const unsubQuickLook = stack.register(ESCAPE_LAYER_PRIORITY.QUICK_LOOK, () => {
+    dismissed.push('quick-look');
+    unsubQuickLook();
+    return true;
+  });
+
+  for (let i = 0; i < 6; i += 1) {
+    const res = dispatchKey(target, 'Escape');
+    assert.equal(res.defaultPrevented, true);
+  }
+
+  assert.deepEqual(dismissed, [
+    'quick-look',
+    'activity',
+    'spirit-orb-dock',
+    'artifact-workbench',
+    'artifacts-library',
+    'companion-drawer',
+  ]);
+});
+
+test('RightCompanionDrawer focus-aware Escape closes on drawer/neutral focus and passes through for external surfaces', () => {
+  const target = new FakeEventTarget();
+  const stack = createEscapeStack(target);
+
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  try {
+    const fakeBody = {
+      closest: () => null,
+    };
+    const fakeDocEl = {
+      closest: () => null,
+    };
+    let activeElement: unknown = null;
+
+    (globalThis as { document?: unknown }).document = {
+      body: fakeBody,
+      documentElement: fakeDocEl,
+      get activeElement() {
+        return activeElement;
+      },
+      querySelector: () => null,
+    };
+
+    const makeFocusedEl = (matchedSelectors: readonly string[]) => ({
+      closest(sel: string) {
+        return matchedSelectors.includes(sel) ? {} : null;
+      },
+    });
+
+    // 1. Neutral focus (null, document.body, document.documentElement) allows drawer dismissal
+    activeElement = null;
+    assert.equal(canCompanionDrawerHandleEscape(), true);
+    activeElement = fakeBody;
+    assert.equal(canCompanionDrawerHandleEscape(), true);
+    activeElement = fakeDocEl;
+    assert.equal(canCompanionDrawerHandleEscape(), true);
+
+    // 2. Focus inside [data-companion-drawer="true"] closes only the drawer while side-by-side SystemWindow passes through
+    let systemWindowOpen = true;
+    let companionOpen = true;
+    const unsubSystemWindow = stack.register(ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY, () => {
+      const active = (globalThis as { document: { activeElement: { closest?: (s: string) => unknown } | null } }).document.activeElement;
+      if (!active?.closest?.('[data-system-window]')) return ESCAPE_PASS_THROUGH;
+      systemWindowOpen = false;
+      unsubSystemWindow();
+      return true;
+    });
+    const unsubCompanion = stack.register(ESCAPE_LAYER_PRIORITY.COMPANION_DRAWER, () => {
+      if (!canCompanionDrawerHandleEscape()) return ESCAPE_PASS_THROUGH;
+      companionOpen = false;
+      unsubCompanion();
+      return true;
+    });
+
+    activeElement = makeFocusedEl(['[data-companion-drawer="true"]']);
+    assert.equal(canCompanionDrawerHandleEscape(), true);
+    const drawerRes = dispatchKey(target, 'Escape');
+    assert.equal(drawerRes.defaultPrevented, true);
+    assert.equal(companionOpen, false, 'drawer should close when focus is inside it');
+    assert.equal(systemWindowOpen, true, 'side-by-side SystemWindow should stay open');
+
+    // 3. Focus inside a guest app or Hi0BrowserWindow passes through without closing RightCompanionDrawer
+    companionOpen = true;
+    let browserHandled = false;
+    const unsubCompanion2 = stack.register(ESCAPE_LAYER_PRIORITY.COMPANION_DRAWER, () => {
+      if (!canCompanionDrawerHandleEscape()) return ESCAPE_PASS_THROUGH;
+      companionOpen = false;
+      unsubCompanion2();
+      return true;
+    });
+    const unsubBrowser = stack.register(ESCAPE_LAYER_PRIORITY.BROWSER_WINDOW, () => {
+      browserHandled = true;
+      return true;
+    });
+
+    // Focus in guest app / browser window (neither drawer nor system window)
+    activeElement = makeFocusedEl(['.hi0-browser-win']);
+    assert.equal(canCompanionDrawerHandleEscape(), false);
+    const browserRes = dispatchKey(target, 'Escape');
+    assert.equal(browserRes.defaultPrevented, true);
+    assert.equal(companionOpen, true, 'drawer must remain open when browser/guest app has focus');
+    assert.equal(browserHandled, true, 'Escape must pass through to lower browser layer');
+
+    // Without a lower Escape layer, guest app focus yields unhandled so the guest app receives Escape
+    unsubBrowser();
+    activeElement = makeFocusedEl(['.hi0-guest-terminal']);
+    assert.equal(canCompanionDrawerHandleEscape(), false);
+    const guestRes = dispatchKey(target, 'Escape');
+    assert.equal(guestRes.defaultPrevented, false);
+    assert.equal(companionOpen, true, 'drawer must remain open when guest app has focus');
+
+    unsubCompanion2();
+    unsubSystemWindow();
+  } finally {
+    if (prevDocument === undefined) {
+      delete (globalThis as { document?: unknown }).document;
+    } else {
+      (globalThis as { document?: unknown }).document = prevDocument;
+    }
+  }
 });
