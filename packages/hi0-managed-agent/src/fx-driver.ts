@@ -360,45 +360,56 @@ function isConfirmedLibfxRefusalText(buffer: string): boolean {
 function formatProviderRefusalError(
   captured?: CapturedGoogleProviderError,
   fallbackText?: string,
+  options?: { hasToolActivity?: boolean },
 ): { code: string; message: string } {
-  if (captured?.kind === 'content_blocked') {
+  const withToolActivityNote = (formatted: { code: string; message: string }) => {
+    if (!options?.hasToolActivity) {
+      return formatted;
+    }
     return {
+      code: formatted.code,
+      message: `${formatted.message} Prior tool steps already executed during this turn and were not replayed; please continue in a follow-up turn.`,
+    };
+  };
+
+  if (captured?.kind === 'content_blocked') {
+    return withToolActivityNote({
       code: 'CONTENT_BLOCKED',
       message: 'Gemini safety filter blocked this request. Please try rephrasing your prompt.',
-    };
+    });
   }
   if (captured?.kind === 'context_overflow') {
-    return {
+    return withToolActivityNote({
       code: 'CONTEXT_OVERFLOW',
       message: 'The conversation context exceeded the model limit for this request.',
-    };
+    });
   }
   if (captured?.kind === 'rate_limit') {
-    return {
+    return withToolActivityNote({
       code: 'RATE_LIMITED',
       message: captured.message || 'Model provider rate limit reached. Please retry shortly.',
-    };
+    });
   }
   if (captured?.kind === 'auth_error') {
-    return {
+    return withToolActivityNote({
       code: 'AUTH_ERROR',
       message: captured.message || 'Model provider rejected the configured API credentials.',
-    };
+    });
   }
   if (captured?.message) {
-    return {
+    return withToolActivityNote({
       code: captured.code?.toUpperCase() || 'PROVIDER_REFUSED',
       message: captured.message,
-    };
+    });
   }
   const cleanedFallback =
     fallbackText && !LIBFX_REFUSAL_NOTICE_RE.test(fallbackText)
       ? fallbackText.trim().slice(0, 300)
       : '';
-  return {
+  return withToolActivityNote({
     code: 'PROVIDER_REFUSED',
     message: cleanedFallback || 'The model provider refused this request. Please try again.',
-  };
+  });
 }
 
 function truncatePreview(raw: unknown): string | undefined {
@@ -2603,8 +2614,18 @@ export class ManagedFxDriver {
             capturedGoogleError?.kind === 'context_overflow'
               ? 'context_overflow'
               : 'content_blocked';
+          const hasToolActivity =
+            runRecord.liveState.activeTools.size > 0 ||
+            runRecord.liveState.completedTools.length > 0;
+          const canRotateCleanEpoch =
+            !emittedVisibleText && !emittedStreamActivity && !hasToolActivity;
 
-          if (!didEpochRecovery && attempt < 2 && this.options.maybePrepareCleanEpoch) {
+          if (
+            canRotateCleanEpoch &&
+            !didEpochRecovery &&
+            attempt < 2 &&
+            this.options.maybePrepareCleanEpoch
+          ) {
             didEpochRecovery = true;
             try {
               const recoveryPrep = await this.options.maybePrepareCleanEpoch(
@@ -2637,6 +2658,7 @@ export class ManagedFxDriver {
           const formattedRefusal = formatProviderRefusalError(
             capturedGoogleError,
             result.error?.message || pendingRefusalProbe,
+            { hasToolActivity },
           );
           const normalizedRefusalUsage = normalizeFxUsageToManagedUsage(result.usage);
           await this.emit(sessionId, {
@@ -2668,6 +2690,8 @@ export class ManagedFxDriver {
         if (
           result.stopReason === 'error' &&
           !emittedStreamActivity &&
+          runRecord.liveState.activeTools.size === 0 &&
+          runRecord.liveState.completedTools.length === 0 &&
           isUnsupportedModelCapabilityCode(result.error?.code)
         ) {
           const downgraded = this.effortPolicy.recordUnsupportedCapability(
@@ -2801,7 +2825,12 @@ export class ManagedFxDriver {
           err && typeof err === 'object' && 'code' in err
             ? (err as { code?: unknown }).code
             : undefined;
-        if (!emittedStreamActivity && isUnsupportedModelCapabilityCode(errCode)) {
+        if (
+          !emittedStreamActivity &&
+          runRecord.liveState.activeTools.size === 0 &&
+          runRecord.liveState.completedTools.length === 0 &&
+          isUnsupportedModelCapabilityCode(errCode)
+        ) {
           const downgraded = this.effortPolicy.recordUnsupportedCapability(
             config.providerId,
             activeModel,
