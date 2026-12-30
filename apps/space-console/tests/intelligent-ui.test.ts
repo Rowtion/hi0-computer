@@ -1132,3 +1132,146 @@ window.__widgetThemeHarnessReady = true;
     await vite.close();
   }
 });
+
+test('syncHi0UiScopeDefaults preserves touchedKeys and skips walking unchanged subtrees across streaming chunks', async () => {
+  const { setLocale } = await import('../src/i18n');
+  const {
+    createStreamingHi0UiCompiler,
+    getHi0UiScopeState,
+    resetHi0UiStateStoreForTest,
+    setHi0UiScopeValue,
+    syncHi0UiScopeDefaults,
+  } = await import('../src/managed-agent/intelligent-ui-compiler');
+  const { IntelligentUiRenderer } = await import('../src/managed-agent/IntelligentUiRenderer');
+
+  await setLocale('en', { persist: false, syncStorage: false });
+  resetHi0UiStateStoreForTest();
+
+  const fullPayload = JSON.stringify({
+    version: 1,
+    id: 'scope-cache-test',
+    title: 'Scope Cache Regression',
+    root: {
+      type: 'stack',
+      gap: 'md',
+      children: [
+        {
+          type: 'card',
+          title: 'Static Completed Card',
+          children: [
+            { type: 'metric', label: 'Throughput', value: 120, unit: 'ops/s' },
+            { type: 'text', content: 'Completed static content' },
+          ],
+        },
+        {
+          type: 'slider',
+          stateKey: 'workers',
+          label: 'Workers',
+          min: 1,
+          max: 16,
+          defaultValue: 4,
+        },
+        {
+          type: 'toggle',
+          stateKey: 'autoscale',
+          label: 'Auto-scale',
+          defaultValue: true,
+        },
+      ],
+    },
+  });
+
+  const compiler = createStreamingHi0UiCompiler();
+  const scopeKey = 'inline:id:scope-cache-test';
+
+  // Chunk 1: card + slider completed, toggle not yet complete
+  const split1 = fullPayload.indexOf('"autoscale"') - 15;
+  const compiled1 = compiler.compile(fullPayload.slice(0, split1), { fenceClosed: false });
+  assert.equal(compiled1.ok, true);
+  const doc1 = compiled1.document!;
+  assert.equal(doc1.root.type, 'stack');
+
+  const state1 = syncHi0UiScopeDefaults(scopeKey, doc1);
+  assert.equal(state1.workers, 4);
+  assert.equal(state1.autoscale, undefined);
+
+  // Calling syncHi0UiScopeDefaults again with the exact same document reference returns the same state object
+  assert.equal(syncHi0UiScopeDefaults(scopeKey, doc1), state1);
+
+  // User interacts with the slider -> marks 'workers' as touched
+  setHi0UiScopeValue(scopeKey, 'workers', 12);
+  assert.equal(getHi0UiScopeState(scopeKey).workers, 12);
+
+  // Instrument the closed static card's `children` getter to verify it is NOT re-walked on chunk 2
+  const staticCard = doc1.root.children[0]!;
+  assert.equal(staticCard.type, 'card');
+  const origChildren = staticCard.children;
+  let cardChildrenReads = 0;
+  Object.defineProperty(staticCard, 'children', {
+    configurable: true,
+    enumerable: true,
+    get() {
+      cardChildrenReads += 1;
+      return origChildren;
+    },
+  });
+
+  try {
+    // Chunk 2: toggle arrives while closed card keeps exact object identity
+    const compiled2 = compiler.compile(fullPayload, { fenceClosed: true });
+    assert.equal(compiled2.ok, true);
+    const doc2 = compiled2.document!;
+    assert.equal(doc2.root.type, 'stack');
+    assert.equal(doc2.root.children[0], staticCard, 'Closed card should keep identical reference');
+
+    const state2 = syncHi0UiScopeDefaults(scopeKey, doc2);
+    assert.equal(cardChildrenReads, 0, 'Unchanged closed subtree must not be re-walked by syncHi0UiScopeDefaults');
+    assert.equal(state2.workers, 12, 'touchedKeys must preserve user slider edit across streaming chunks');
+    assert.equal(state2.autoscale, true, 'Newly streamed toggle default must be merged into scope');
+  } finally {
+    Object.defineProperty(staticCard, 'children', {
+      configurable: true,
+      enumerable: true,
+      writable: true,
+      value: origChildren,
+    });
+  }
+
+  // Verify memoized IntelligentUiRenderer renders the finalized document cleanly and omits empty suppressed stacks
+  const renderedHtml = renderToStaticMarkup(
+    React.createElement(IntelligentUiRenderer, {
+      document: compiler.compile(fullPayload, { fenceClosed: true }).document!,
+      scopeKey,
+      surface: 'inline',
+      streaming: false,
+    }),
+  );
+  assert.match(renderedHtml, /Static Completed Card/);
+  assert.match(renderedHtml, /Auto-scale/);
+  assert.match(renderedHtml, /value="12"/);
+
+  const suppressedOnlyDoc = compiler.compile(
+    JSON.stringify({
+      version: 1,
+      id: 'suppressed-only',
+      title: 'Canvas Card',
+      root: {
+        type: 'stack',
+        children: [
+          { type: 'action-button', label: 'Ask', intent: 'send_prompt', prompt: 'Hi' },
+        ],
+      },
+    }),
+    { fenceClosed: true },
+  ).document!;
+  const canvasHtml = renderToStaticMarkup(
+    React.createElement(IntelligentUiRenderer, {
+      document: suppressedOnlyDoc,
+      scopeKey: 'canvas:suppressed-only',
+      surface: 'canvas',
+      streaming: false,
+    }),
+  );
+  assert.doesNotMatch(canvasHtml, /hi0-iui__stack/, 'Empty stack containing only suppressed send_prompt buttons must not render');
+});
+

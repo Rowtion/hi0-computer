@@ -384,3 +384,217 @@ test('compileStreamingHi0Ui strips fences at most once per call and triggers zer
     JSON.parse = origParse;
   }
 });
+
+test('incremental AST compiler matches repairPartialHi0UiJson + JSON.parse + normalizeHi0UiDocument across representative cards and edge-case payloads', () => {
+  const representativeCard = JSON.stringify(
+    {
+      version: 1,
+      id: 'diff-card-full',
+      title: 'Telemetry & Controls \uD83D\uDE00',
+      subtitle: 'Tabs, tables, charts, checklists',
+      badge: 'DIFF',
+      initialState: { seats: 5, enabled: true, mode: 'pro', note: 'line1\nline2' },
+      root: {
+        type: 'stack',
+        gap: 'md',
+        children: [
+          {
+            type: 'grid',
+            columns: 2,
+            children: [
+              { type: 'metric', label: 'Cost', expression: 'seats * 10', format: 'currency' },
+              { type: 'metric', label: 'Delta', value: -0, format: 'number' },
+            ],
+          },
+          {
+            type: 'tabs',
+            stateKey: 'view',
+            defaultTab: 't1',
+            tabs: [
+              {
+                id: 't1',
+                label: 'Table',
+                children: [
+                  {
+                    type: 'table',
+                    filterable: true,
+                    columns: [
+                      { key: 'name', label: 'Name' },
+                      { key: 'val', label: 'Value', numeric: true },
+                    ],
+                    rows: [
+                      { name: 'alpha', val: 12.5 },
+                      { name: 'beta', val: -3e2 },
+                    ],
+                  },
+                ],
+              },
+              {
+                id: 't2',
+                label: 'Tasks',
+                children: [
+                  {
+                    type: 'checklist',
+                    stateKey: 'tasks',
+                    label: 'Checklist',
+                    items: [
+                      { id: 'a', label: 'First', defaultChecked: true },
+                      { id: 'b', label: 'Second', defaultChecked: false },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+          {
+            type: 'bar-chart',
+            title: 'Load',
+            items: [
+              { label: 'A', value: 42 },
+              { label: 'B', value: 78 },
+            ],
+          },
+        ],
+      },
+    },
+    null,
+    2,
+  );
+
+  // Test every 7-char boundary across the representative card
+  const session = createStreamingHi0UiCompiler();
+  for (let i = 1; i <= representativeCard.length; i += 7) {
+    const prefix = representativeCard.slice(0, i);
+    const inc = session.compile(prefix, { fenceClosed: false });
+    const repaired = repairPartialHi0UiJson(prefix);
+    let expectedDoc = null;
+    if (repaired) {
+      try {
+        expectedDoc = normalizeHi0UiDocument(JSON.parse(repaired), {
+          allowEmptyStreamingShell: true,
+        });
+      } catch {
+        expectedDoc = null;
+      }
+    }
+    assert.equal(inc.ok, Boolean(expectedDoc), `ok mismatch at offset ${i}`);
+    assert.deepEqual(inc.document, expectedDoc, `document mismatch at offset ${i}`);
+  }
+
+  // Edge-case payloads tested at EVERY single character boundary:
+  // raw control characters, trailing commas, duplicate keys, __proto__ key, escapes, negative/exponent numbers
+  const edgePayloads = [
+    '{"id":"ctrl","title":"Raw\nNewline\tTab\rCR","root":{"type":"text","content":"A\x07B"}}',
+    '{"id":"tc","title":"Trailing","root":{"type":"stack","children":[{"type":"text","content":"One",},{"type":"text","content":"Two"},],}}',
+    '{"id":"dup","title":"First","title":"Second","__proto__":{"polluted":true},"root":{"type":"text","content":"Safe"}}',
+    '{"id":"nums","initialState":{"a":-0,"b":12.34e-2,"c":true,"d":false,"e":null},"root":{"type":"text","content":"Esc \\" \\\\ \\/ \\b \\f \\n \\r \\t \\u0041"}}',
+  ];
+
+  for (const payload of edgePayloads) {
+    const edgeCompiler = createStreamingHi0UiCompiler();
+    for (let i = 1; i <= payload.length; i += 1) {
+      const prefix = payload.slice(0, i);
+      const inc = edgeCompiler.compile(prefix, { fenceClosed: false });
+      const repaired = repairPartialHi0UiJson(prefix);
+      let expectedDoc = null;
+      if (repaired) {
+        try {
+          expectedDoc = normalizeHi0UiDocument(JSON.parse(repaired), {
+            allowEmptyStreamingShell: true,
+          });
+        } catch {
+          expectedDoc = null;
+        }
+      }
+      assert.equal(inc.ok, Boolean(expectedDoc), `edge ok mismatch at offset ${i} for ${payload.slice(0, 20)}`);
+      assert.deepEqual(inc.document, expectedDoc, `edge doc mismatch at offset ${i} for ${payload.slice(0, 20)}`);
+    }
+    // Verify Object.prototype was not polluted by __proto__ key
+    assert.equal(({} as Record<string, unknown>).polluted, undefined);
+  }
+});
+
+test('incremental AST compiler preserves exact object identity for closed sibling nodes and closed table rows across streaming chunks', () => {
+  const fullPayload = JSON.stringify({
+    version: 1,
+    id: 'struct-share-1',
+    title: 'Structural Sharing Card',
+    root: {
+      type: 'stack',
+      gap: 'md',
+      children: [
+        { type: 'metric', label: 'CPU', value: 42, unit: '%' },
+        {
+          type: 'card',
+          title: 'Completed Section',
+          children: [
+            { type: 'text', content: 'Stable text node' },
+            { type: 'badge', label: 'OK', tone: 'success' },
+          ],
+        },
+        {
+          type: 'table',
+          columns: [
+            { key: 'host', label: 'Host' },
+            { key: 'ms', label: 'Latency', numeric: true },
+          ],
+          rows: [
+            { host: 'node-1', ms: 12 },
+            { host: 'node-2', ms: 18 },
+            { host: 'node-3', ms: 24 },
+          ],
+        },
+        { type: 'text', content: 'Final streaming tail content that arrives last' },
+      ],
+    },
+  });
+
+  const compiler = createStreamingHi0UiCompiler();
+
+  // Chunk 1: metric + card closed, table has 1 closed row + partial 2nd row
+  const idxAfterRow1 = fullPayload.indexOf('node-2') + 4;
+  const res1 = compiler.compile(fullPayload.slice(0, idxAfterRow1), { fenceClosed: false });
+  assert.equal(res1.ok, true);
+  assert.equal(res1.document?.root.type, 'stack');
+  const root1 = res1.document!.root;
+  assert.equal(root1.children.length, 3);
+  const metricRef1 = root1.children[0];
+  const cardRef1 = root1.children[1];
+  const table1 = root1.children[2];
+  assert.equal(table1?.type, 'table');
+  const row0Ref1 = table1.rows[0];
+
+  // Chunk 2: table has 2 closed rows + partial 3rd row
+  const idxAfterRow2 = fullPayload.indexOf('node-3') + 4;
+  const res2 = compiler.compile(fullPayload.slice(0, idxAfterRow2), { fenceClosed: false });
+  assert.equal(res2.ok, true);
+  assert.equal(res2.document?.root.type, 'stack');
+  const root2 = res2.document!.root;
+  assert.equal(root2.children[0], metricRef1, 'Closed metric sibling must keep exact object identity');
+  assert.equal(root2.children[1], cardRef1, 'Closed card sibling must keep exact object identity');
+  const table2 = root2.children[2];
+  assert.equal(table2?.type, 'table');
+  assert.equal(table2.rows[0], row0Ref1, 'Closed table row must keep exact object identity while table streams');
+  assert.equal(table2.columns, table1.columns, 'Closed table columns array must keep exact object identity');
+
+  // Chunk 3: table closed, final text node streaming
+  const idxMidTail = fullPayload.indexOf('arrives last');
+  const res3 = compiler.compile(fullPayload.slice(0, idxMidTail), { fenceClosed: false });
+  assert.equal(res3.ok, true);
+  assert.equal(res3.document?.root.type, 'stack');
+  const root3 = res3.document!.root;
+  assert.equal(root3.children[0], metricRef1);
+  assert.equal(root3.children[1], cardRef1);
+  const tableRef3 = root3.children[2];
+
+  // Chunk 4: final closed fence
+  const res4 = compiler.compile(fullPayload, { fenceClosed: true });
+  assert.equal(res4.ok, true);
+  assert.equal(res4.streaming, false);
+  assert.equal(res4.document?.root.type, 'stack');
+  const root4 = res4.document!.root;
+  assert.equal(root4.children[0], metricRef1, 'Closed metric must keep identity on final fence close');
+  assert.equal(root4.children[1], cardRef1, 'Closed card must keep identity on final fence close');
+  assert.equal(root4.children[2], tableRef3, 'Closed table must keep identity on final fence close');
+});
+
