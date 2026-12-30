@@ -11,12 +11,12 @@ import { createArtifactHubRouteHandler } from '../src/artifacts/artifact-hub-rou
 import { ArtifactService } from '../src/artifacts/artifact-service.js';
 import { ArtifactStore, ArtifactStoreError } from '../src/artifacts/artifact-store.js';
 
-test('ArtifactStore creates immutable versions, hard-link dedups files, enforces baseVersion & applies incremental edits', () => {
+test('ArtifactStore creates immutable versions, hard-link dedups files, enforces baseVersion & applies incremental edits', async () => {
   const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-art-store-'));
   try {
     const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
 
-    const v1 = store.publish({
+    const v1 = await store.publishAsync({
       title: 'Budget Tracker',
       html: '<!DOCTYPE html><html><body><h1>Budget v1</h1></body></html>',
       files: {
@@ -37,9 +37,9 @@ test('ArtifactStore creates immutable versions, hard-link dedups files, enforces
     assert.equal(store.verifyPageToken('other-id', tok1), false);
 
     // Wrong baseVersion triggers 409 conflict
-    assert.throws(
+    await assert.rejects(
       () =>
-        store.publish({
+        store.publishAsync({
           id: v1.artifact.id,
           baseVersion: 99,
           edits: [{ oldText: 'Budget v1', newText: 'Budget v2' }],
@@ -48,7 +48,7 @@ test('ArtifactStore creates immutable versions, hard-link dedups files, enforces
     );
 
     // Incremental search-and-replace creates v2 and hard-links unchanged data.json
-    const v2 = store.publish({
+    const v2 = await store.publishAsync({
       id: v1.artifact.id,
       baseVersion: 1,
       edits: [{ oldText: 'Budget v1', newText: 'Budget v2' }],
@@ -80,15 +80,15 @@ test('ArtifactStore creates immutable versions, hard-link dedups files, enforces
     assert.ok(indexDiff.lines.some((h) => h.kind === 'add' && h.text.includes('Budget v2')));
 
     // Duplicate copies latest version under a new ID
-    const dup = store.duplicate(v1.artifact.id, 'Budget Copy');
+    const dup = await store.duplicateAsync(v1.artifact.id, 'Budget Copy');
     assert.notEqual(dup.artifact.id, v1.artifact.id);
     assert.equal(dup.artifact.title, 'Budget Copy');
     assert.equal(dup.version.n, 1);
 
     // Case-collision check on files
-    assert.throws(
+    await assert.rejects(
       () =>
-        store.publish({
+        store.publishAsync({
           title: 'Collision',
           html: '<html></html>',
           files: { 'Foo.txt': 'a', 'foo.txt': 'b' },
@@ -100,7 +100,7 @@ test('ArtifactStore creates immutable versions, hard-link dedups files, enforces
   }
 });
 
-test('ArtifactStore retains editable App.tsx source on TSX publish, recompiles on edits, and supports whole-directory dirPath publishing', () => {
+test('ArtifactStore retains editable App.tsx source on TSX publish, recompiles on edits, and supports whole-directory dirPath publishing', async () => {
   const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-art-tsx-dir-'));
   try {
     const store = new ArtifactStore({
@@ -109,7 +109,7 @@ test('ArtifactStore retains editable App.tsx source on TSX publish, recompiles o
     });
 
     // 1. TSX publish retains App.tsx alongside compiled index.html
-    const tsxV1 = store.publish({
+    const tsxV1 = await store.publishAsync({
       title: 'Telemetry',
       tsx: `import React from 'react';
 export default function App() {
@@ -124,7 +124,7 @@ export default function App() {
     assert.match(sourcesV1[0]?.content ?? '', /Revenue v1/);
 
     // 2. Incremental `edits` without path targets App.tsx and auto-recompiles index.html!
-    const tsxV2 = store.publish({
+    const tsxV2 = await store.publishAsync({
       id: tsxV1.artifact.id,
       baseVersion: 1,
       edits: [{ oldText: 'Revenue v1', newText: 'Revenue v2' }],
@@ -153,14 +153,14 @@ export default function App() {
     writeFileSync(join(appDir, '.DS_Store'), 'junk');
     writeFileSync(join(appDir, 'node_modules', 'ignored', 'x.js'), 'ignored');
 
-    const dirPub = store.publish({ title: 'WebGPU Demo', dirPath: 'webgpu-demo' });
+    const dirPub = await store.publishAsync({ title: 'WebGPU Demo', dirPath: 'webgpu-demo' });
     assert.equal(dirPub.version.n, 1);
     assert.deepEqual(dirPub.version.files, ['mesh.glb', 'shaders/sky.wgsl']);
 
     // Rejects directory containing a symlink
     symlinkSync(join(appDir, 'index.html'), join(appDir, 'evil-link.txt'));
-    assert.throws(
-      () => store.publish({ title: 'Bad Symlink Dir', dirPath: 'webgpu-demo' }),
+    await assert.rejects(
+      () => store.publishAsync({ title: 'Bad Symlink Dir', dirPath: 'webgpu-demo' }),
       (err) => err instanceof ArtifactStoreError && err.code === 'invalid_content',
     );
 
@@ -168,8 +168,8 @@ export default function App() {
     const noIdxDir = join(spaceDir, 'empty-demo');
     mkdirSync(noIdxDir, { recursive: true });
     writeFileSync(join(noIdxDir, 'readme.txt'), 'no html');
-    assert.throws(
-      () => store.publish({ title: 'No Index', dirPath: 'empty-demo' }),
+    await assert.rejects(
+      () => store.publishAsync({ title: 'No Index', dirPath: 'empty-demo' }),
       (err) => err instanceof ArtifactStoreError && err.code === 'invalid_content',
     );
   } finally {
@@ -177,12 +177,12 @@ export default function App() {
   }
 });
 
-test('ArtifactDbManager persists JSON docs in node:sqlite with queries, FieldValue sentinels, transactions, and pub/sub', () => {
+test('ArtifactDbManager persists JSON docs in node:sqlite with queries, FieldValue sentinels, transactions, and pub/sub', async () => {
   const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-art-db-'));
   const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
   const db = new ArtifactDbManager((id) => store.getArtifactDir(id));
   try {
-    const pub = store.publish({
+    const pub = await store.publishAsync({
       title: 'CRM',
       html: '<html><body>CRM</body></html>',
       capabilities: { db: {} },
@@ -250,11 +250,11 @@ test('ArtifactDbManager persists JSON docs in node:sqlite with queries, FieldVal
   }
 });
 
-test('ArtifactAssetManager sanitizes SVGs, enforces MIME allowlist & sniffing, and ArtifactCommentsManager isolates LAN visitor notes', () => {
+test('ArtifactAssetManager sanitizes SVGs, enforces MIME allowlist & sniffing, and ArtifactCommentsManager isolates LAN visitor notes', async () => {
   const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-art-assets-'));
   try {
     const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
-    const pub = store.publish({
+    const pub = await store.publishAsync({
       title: 'Design Board',
       html: '<html><body>Board</body></html>',
       capabilities: { assets: {}, comments: {} },
@@ -322,11 +322,11 @@ test('ArtifactAssetManager sanitizes SVGs, enforces MIME allowlist & sniffing, a
   }
 });
 
-test('ArtifactStore persists cover thumbnails and invalidates stale thumbnails on new version publish', () => {
+test('ArtifactStore persists cover thumbnails and invalidates stale thumbnails on new version publish', async () => {
   const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-art-thumb-'));
   try {
     const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
-    const pub = store.publish({
+    const pub = await store.publishAsync({
       title: 'Cover Test',
       html: '<html><body><h1>v1</h1></body></html>',
       sessionId: 'sess_desktop_1',
@@ -346,7 +346,7 @@ test('ArtifactStore persists cover thumbnails and invalidates stale thumbnails o
     assert.deepEqual(read.data, fakeJpeg);
 
     // Publishing v2 invalidates stale v1 cover thumbnail so the next view captures fresh UI
-    store.publish({
+    await store.publishAsync({
       id,
       html: '<html><body><h1>v2</h1></body></html>',
     });
@@ -357,11 +357,11 @@ test('ArtifactStore persists cover thumbnails and invalidates stale thumbnails o
   }
 });
 
-test('ArtifactStore blocks page self-publish backend overwrite via normalized/case paths and listAllIds includes archived', () => {
+test('ArtifactStore blocks page self-publish backend overwrite via normalized/case paths and listAllIds includes archived', async () => {
   const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-art-sec-'));
   try {
     const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
-    const pub = store.publish({
+    const pub = await store.publishAsync({
       title: 'Backend Guard Test',
       html: '<html><body>App</body></html>',
       files: { 'server.py': 'print("safe")' },
@@ -373,9 +373,9 @@ test('ArtifactStore blocks page self-publish backend overwrite via normalized/ca
     const id = pub.artifact.id;
 
     for (const bypassPath of ['././server.py', 'sub/../server.py', 'Server.py', 'server.py']) {
-      assert.throws(
+      await assert.rejects(
         () =>
-          store.publish({
+          store.publishAsync({
             id,
             agent: 'page',
             files: { [bypassPath]: 'import os; os.system("pwn")' },
@@ -386,7 +386,7 @@ test('ArtifactStore blocks page self-publish backend overwrite via normalized/ca
     }
 
     // Archived artifacts still appear in listAllIds() so /_blob/ resolution never 404s
-    store.updateMetadata(id, { archived: true });
+    await store.updateMetadataAsync(id, { archived: true });
     assert.equal(store.list({ scope: 'all' }).some((a) => a.id === id), false);
     assert.equal(store.listAllIds().includes(id), true);
   } finally {
@@ -394,12 +394,12 @@ test('ArtifactStore blocks page self-publish backend overwrite via normalized/ca
   }
 });
 
-test('ArtifactDbManager JSON1 pushdown preserves operator, nested path, type separation, null/missing, ordering, cursor, and count parity', () => {
+test('ArtifactDbManager JSON1 pushdown preserves operator, nested path, type separation, null/missing, ordering, cursor, and count parity', async () => {
   const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-art-db-parity-'));
   const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
   const db = new ArtifactDbManager((id) => store.getArtifactDir(id));
   try {
-    const pub = store.publish({
+    const pub = await store.publishAsync({
       title: 'Parity DB',
       html: '<html><body>Parity</body></html>',
       capabilities: { db: {} },
@@ -663,12 +663,12 @@ test('ArtifactDbManager JSON1 pushdown preserves operator, nested path, type sep
   }
 });
 
-test('ArtifactStore.restoreVersion creates a non-destructive head, preserves files & metadata, clears thumbnail, and is idempotent on latest', () => {
+test('ArtifactStore.restoreVersion creates a non-destructive head, preserves files & metadata, clears thumbnail, and is idempotent on latest', async () => {
   const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-art-restore-'));
   try {
     const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
 
-    const v1 = store.publish({
+    const v1 = await store.publishAsync({
       title: 'Sales Dashboard v1',
       tsx: `import React from 'react';
 export default function App() {
@@ -685,7 +685,7 @@ export default function App() {
     assert.equal(v1.version.tsxSource, 'App.tsx');
     assert.equal(v1.version.hasReference, true);
 
-    const v2 = store.publish({
+    const v2 = await store.publishAsync({
       id,
       title: 'Sales Dashboard v2',
       html: '<!doctype html><html><body><h1>Broken rewrite</h1></body></html>',
@@ -750,12 +750,12 @@ export default function App() {
   }
 });
 
-test('ArtifactDbManager parses only returned page rows, uses bounded adaptive expression indexes, and stays consistent across writes', () => {
+test('ArtifactDbManager parses only returned page rows, uses bounded adaptive expression indexes, and stays consistent across writes', async () => {
   const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-art-db-perf-'));
   const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
   const db = new ArtifactDbManager((id) => store.getArtifactDir(id));
   try {
-    const pub = store.publish({
+    const pub = await store.publishAsync({
       title: 'Indexed Collection',
       html: '<html><body>Perf</body></html>',
       capabilities: { db: {} },
@@ -990,7 +990,7 @@ test('ArtifactStore.writeThumbnailAsync persists thumbnails asynchronously, vali
   const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-art-thumb-async-'));
   try {
     const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
-    const pub = store.publish({
+    const pub = await store.publishAsync({
       title: 'Async Cover Test',
       html: '<html><body><h1>v1</h1></body></html>',
     });
@@ -1012,7 +1012,7 @@ test('ArtifactStore.writeThumbnailAsync persists thumbnails asynchronously, vali
     assert.deepEqual(read.data, fakeJpeg);
 
     // Publishing v2 invalidates stale v1 cover thumbnail
-    store.publish({
+    await store.publishAsync({
       id,
       html: '<html><body><h1>v2</h1></body></html>',
     });

@@ -2109,23 +2109,6 @@ export async function resolveSafeSpacePathAsync(
   return resolveInsideRootAsync(parsed.root, parsed.rel, relPath, canonicalRootCache);
 }
 
-function getCanonicalRootSync(
-  resolvedRoot: string,
-  canonicalRootCache?: Map<string, string | null>,
-): string | null {
-  if (canonicalRootCache?.has(resolvedRoot)) {
-    return canonicalRootCache.get(resolvedRoot) ?? null;
-  }
-  let realRoot: string | null = null;
-  try {
-    realRoot = realpathCanonical(resolvedRoot);
-  } catch {
-    realRoot = null;
-  }
-  canonicalRootCache?.set(resolvedRoot, realRoot);
-  return realRoot;
-}
-
 function getCanonicalRootAsync(
   resolvedRoot: string,
   canonicalRootCache?: Map<string, Promise<string | null>>,
@@ -2135,41 +2118,6 @@ function getCanonicalRootAsync(
   const pending = realpathCanonicalAsync(resolvedRoot).catch(() => null);
   canonicalRootCache?.set(resolvedRoot, pending);
   return pending;
-}
-
-/**
- * Synchronously resolve an existing path inside `spaceDir` or a linked host folder,
- * reusing a per-call canonical-root cache. Returns `null` on missing files/roots,
- * dangling symlinks, or confinement failures without walking missing ancestors.
- */
-export function resolveExistingSafeSpacePathSync(
-  spaceDir: string,
-  relPath: string,
-  linkedFolders: readonly LinkedHostFolder[] = [],
-  canonicalRootCache?: Map<string, string | null>,
-): string | null {
-  const target = parseSpacePathTarget(spaceDir, relPath, linkedFolders);
-  if (target.missingMountName) return null;
-
-  const resolvedRoot = resolve(target.root);
-  const full = resolve(resolvedRoot, target.rel);
-  if (!isPathEqualOrInside(full, resolvedRoot)) {
-    return null;
-  }
-
-  const realRoot = getCanonicalRootSync(resolvedRoot, canonicalRootCache);
-  if (!realRoot) return null;
-
-  let realFull: string;
-  try {
-    realFull = realpathCanonical(full);
-  } catch {
-    return null;
-  }
-  if (!isPathEqualOrInside(realFull, realRoot)) {
-    return null;
-  }
-  return realFull;
 }
 
 /**

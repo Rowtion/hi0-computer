@@ -384,7 +384,7 @@ test('ArtifactHttpController tears down POST /_api/sample, GET /_api/events, and
     listArtifactIds: () => store.listAllIds(),
   });
 
-  const pub = store.publish({
+  const pub = await store.publishAsync({
     title: 'Lifecycle Test Artifact',
     html: '<!doctype html><html><body>ok</body></html>',
     capabilities: { db: {}, assets: {}, sample: {} },

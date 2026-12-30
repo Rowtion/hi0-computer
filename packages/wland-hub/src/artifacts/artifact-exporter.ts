@@ -1,4 +1,4 @@
-import { createReadStream, readFileSync } from 'node:fs';
+import { createReadStream } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { PassThrough, Readable, Transform } from 'node:stream';
 import { createDeflateRaw, deflateRawSync } from 'node:zlib';
@@ -7,7 +7,6 @@ import type { ArtifactDbManager } from './artifact-db.js';
 import {
   COMPAT_ARTIFACT_LIBS_PREFIX,
   HI0_ARTIFACT_LIBS_PREFIX,
-  readArtifactLib,
   readArtifactLibAsync,
 } from './artifact-libs.js';
 import {
@@ -75,6 +74,76 @@ async function writeChunkWithBackpressure(out: PassThrough, chunk: Buffer): Prom
   }
 }
 
+const ZIP_VERSION = 20;
+const ZIP_MOD_TIME = 0;
+const ZIP_MOD_DATE = 0x5421;
+const ZIP_FLAG_UTF8 = 0x0800;
+const ZIP_FLAG_DATA_DESCRIPTOR = 0x0008;
+
+interface ZipHeaderFields {
+  flags: number;
+  method: number;
+  crc32: number;
+  compressedSize: number;
+  uncompressedSize: number;
+  nameLength: number;
+}
+
+function buildZipLocalHeader(fields: ZipHeaderFields): Buffer {
+  const header = Buffer.alloc(30);
+  header.writeUInt32LE(0x04034b50, 0);
+  header.writeUInt16LE(ZIP_VERSION, 4); // version needed
+  header.writeUInt16LE(fields.flags, 6);
+  header.writeUInt16LE(fields.method, 8);
+  header.writeUInt16LE(ZIP_MOD_TIME, 10);
+  header.writeUInt16LE(ZIP_MOD_DATE, 12);
+  header.writeUInt32LE(fields.crc32, 14);
+  header.writeUInt32LE(fields.compressedSize, 18);
+  header.writeUInt32LE(fields.uncompressedSize, 22);
+  header.writeUInt16LE(fields.nameLength, 26);
+  header.writeUInt16LE(0, 28);
+  return header;
+}
+
+function buildZipCentralHeader(fields: ZipHeaderFields & { localOffset: number }): Buffer {
+  const header = Buffer.alloc(46);
+  header.writeUInt32LE(0x02014b50, 0);
+  header.writeUInt16LE(ZIP_VERSION, 4); // version made by
+  header.writeUInt16LE(ZIP_VERSION, 6); // version needed
+  header.writeUInt16LE(fields.flags, 8);
+  header.writeUInt16LE(fields.method, 10);
+  header.writeUInt16LE(ZIP_MOD_TIME, 12);
+  header.writeUInt16LE(ZIP_MOD_DATE, 14);
+  header.writeUInt32LE(fields.crc32, 16);
+  header.writeUInt32LE(fields.compressedSize, 20);
+  header.writeUInt32LE(fields.uncompressedSize, 24);
+  header.writeUInt16LE(fields.nameLength, 28);
+  header.writeUInt16LE(0, 30);
+  header.writeUInt16LE(0, 32);
+  header.writeUInt16LE(0, 34);
+  header.writeUInt16LE(0, 36);
+  header.writeUInt32LE(0, 38);
+  header.writeUInt32LE(fields.localOffset, 42);
+  return header;
+}
+
+function buildZipEndOfCentralDirectory(
+  entryCount: number,
+  centralDirSize: number,
+  centralDirOffset: number,
+): Buffer {
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entryCount, 8);
+  eocd.writeUInt16LE(entryCount, 10);
+  eocd.writeUInt32LE(centralDirSize, 12);
+  eocd.writeUInt32LE(centralDirOffset, 16);
+  eocd.writeUInt16LE(0, 20);
+  return eocd;
+}
+
 /**
  * Streams a standards-compliant ZIP archive using asynchronous `zlib.createDeflateRaw()`,
  * incremental CRC-32 per chunk, and ZIP data descriptors (flag `0x0008` | UTF-8 `0x0800`).
@@ -98,23 +167,20 @@ function createZipArchiveStream(entries: readonly ZipStreamEntry[]): Readable {
     };
     out.once('close', destroyActive);
 
+    const streamFlags = ZIP_FLAG_UTF8 | ZIP_FLAG_DATA_DESCRIPTOR;
     for (const entry of entries) {
       if (out.destroyed) return;
       const nameBuf = Buffer.from(entry.name.replace(/^\/+/, ''), 'utf8');
       const localOffset = offset;
 
-      const localHeader = Buffer.alloc(30);
-      localHeader.writeUInt32LE(0x04034b50, 0);
-      localHeader.writeUInt16LE(20, 4); // version needed
-      localHeader.writeUInt16LE(0x0808, 6); // UTF-8 (0x0800) + data descriptor (0x0008)
-      localHeader.writeUInt16LE(8, 8); // DEFLATE
-      localHeader.writeUInt16LE(0, 10); // mod time
-      localHeader.writeUInt16LE(0x5421, 12); // mod date
-      localHeader.writeUInt32LE(0, 14); // crc32 in data descriptor
-      localHeader.writeUInt32LE(0, 18); // compressed size in data descriptor
-      localHeader.writeUInt32LE(0, 22); // uncompressed size in data descriptor
-      localHeader.writeUInt16LE(nameBuf.length, 26);
-      localHeader.writeUInt16LE(0, 28);
+      const localHeader = buildZipLocalHeader({
+        flags: streamFlags,
+        method: 8, // DEFLATE
+        crc32: 0, // crc32 in data descriptor
+        compressedSize: 0, // compressed size in data descriptor
+        uncompressedSize: 0, // uncompressed size in data descriptor
+        nameLength: nameBuf.length,
+      });
 
       await writeChunkWithBackpressure(out, localHeader);
       await writeChunkWithBackpressure(out, nameBuf);
@@ -176,24 +242,15 @@ function createZipArchiveStream(entries: readonly ZipStreamEntry[]): Readable {
       descriptor.writeUInt32LE(uncompressedSize, 12);
       await writeChunkWithBackpressure(out, descriptor);
 
-      const centralHeader = Buffer.alloc(46);
-      centralHeader.writeUInt32LE(0x02014b50, 0);
-      centralHeader.writeUInt16LE(20, 4); // version made by
-      centralHeader.writeUInt16LE(20, 6); // version needed
-      centralHeader.writeUInt16LE(0x0808, 8); // UTF-8 + data descriptor
-      centralHeader.writeUInt16LE(8, 10); // DEFLATE
-      centralHeader.writeUInt16LE(0, 12); // mod time
-      centralHeader.writeUInt16LE(0x5421, 14); // mod date
-      centralHeader.writeUInt32LE(checksum, 16);
-      centralHeader.writeUInt32LE(compressedSize, 20);
-      centralHeader.writeUInt32LE(uncompressedSize, 24);
-      centralHeader.writeUInt16LE(nameBuf.length, 28);
-      centralHeader.writeUInt16LE(0, 30);
-      centralHeader.writeUInt16LE(0, 32);
-      centralHeader.writeUInt16LE(0, 34);
-      centralHeader.writeUInt16LE(0, 36);
-      centralHeader.writeUInt32LE(0, 38);
-      centralHeader.writeUInt32LE(localOffset, 42);
+      const centralHeader = buildZipCentralHeader({
+        flags: streamFlags,
+        method: 8, // DEFLATE
+        crc32: checksum,
+        compressedSize,
+        uncompressedSize,
+        nameLength: nameBuf.length,
+        localOffset,
+      });
 
       centralParts.push(centralHeader, nameBuf);
       offset += localHeader.length + nameBuf.length + compressedSize + descriptor.length;
@@ -201,15 +258,7 @@ function createZipArchiveStream(entries: readonly ZipStreamEntry[]): Readable {
 
     if (out.destroyed) return;
     const centralDir = Buffer.concat(centralParts);
-    const eocd = Buffer.alloc(22);
-    eocd.writeUInt32LE(0x06054b50, 0);
-    eocd.writeUInt16LE(0, 4);
-    eocd.writeUInt16LE(0, 6);
-    eocd.writeUInt16LE(entries.length, 8);
-    eocd.writeUInt16LE(entries.length, 10);
-    eocd.writeUInt32LE(centralDir.length, 12);
-    eocd.writeUInt32LE(offset, 16);
-    eocd.writeUInt16LE(0, 20);
+    const eocd = buildZipEndOfCentralDirectory(entries.length, centralDir.length, offset);
 
     await writeChunkWithBackpressure(out, centralDir);
     await writeChunkWithBackpressure(out, eocd);
@@ -247,54 +296,28 @@ export function buildZipArchive(entries: readonly ZipEntryInput[]): Buffer {
     const method = useDeflate ? 8 : 0;
     const checksum = crc32(uncompressed);
 
-    const localHeader = Buffer.alloc(30);
-    localHeader.writeUInt32LE(0x04034b50, 0);
-    localHeader.writeUInt16LE(20, 4); // version needed
-    localHeader.writeUInt16LE(0x0800, 6); // UTF-8 flag
-    localHeader.writeUInt16LE(method, 8);
-    localHeader.writeUInt16LE(0, 10); // mod time
-    localHeader.writeUInt16LE(0x5421, 12); // mod date
-    localHeader.writeUInt32LE(checksum, 14);
-    localHeader.writeUInt32LE(payload.length, 18);
-    localHeader.writeUInt32LE(uncompressed.length, 22);
-    localHeader.writeUInt16LE(nameBuf.length, 26);
-    localHeader.writeUInt16LE(0, 28);
+    const headerFields: ZipHeaderFields = {
+      flags: ZIP_FLAG_UTF8,
+      method,
+      crc32: checksum,
+      compressedSize: payload.length,
+      uncompressedSize: uncompressed.length,
+      nameLength: nameBuf.length,
+    };
 
+    const localHeader = buildZipLocalHeader(headerFields);
     localParts.push(localHeader, nameBuf, payload);
 
-    const centralHeader = Buffer.alloc(46);
-    centralHeader.writeUInt32LE(0x02014b50, 0);
-    centralHeader.writeUInt16LE(20, 4); // version made by
-    centralHeader.writeUInt16LE(20, 6); // version needed
-    centralHeader.writeUInt16LE(0x0800, 8); // UTF-8 flag
-    centralHeader.writeUInt16LE(method, 10);
-    centralHeader.writeUInt16LE(0, 12);
-    centralHeader.writeUInt16LE(0x5421, 14);
-    centralHeader.writeUInt32LE(checksum, 16);
-    centralHeader.writeUInt32LE(payload.length, 20);
-    centralHeader.writeUInt32LE(uncompressed.length, 24);
-    centralHeader.writeUInt16LE(nameBuf.length, 28);
-    centralHeader.writeUInt16LE(0, 30);
-    centralHeader.writeUInt16LE(0, 32);
-    centralHeader.writeUInt16LE(0, 34);
-    centralHeader.writeUInt16LE(0, 36);
-    centralHeader.writeUInt32LE(0, 38);
-    centralHeader.writeUInt32LE(offset, 42);
-
+    const centralHeader = buildZipCentralHeader({
+      ...headerFields,
+      localOffset: offset,
+    });
     centralParts.push(centralHeader, nameBuf);
     offset += localHeader.length + nameBuf.length + payload.length;
   }
 
   const centralDir = Buffer.concat(centralParts);
-  const eocd = Buffer.alloc(22);
-  eocd.writeUInt32LE(0x06054b50, 0);
-  eocd.writeUInt16LE(0, 4);
-  eocd.writeUInt16LE(0, 6);
-  eocd.writeUInt16LE(entries.length, 8);
-  eocd.writeUInt16LE(entries.length, 10);
-  eocd.writeUInt32LE(centralDir.length, 12);
-  eocd.writeUInt32LE(offset, 16);
-  eocd.writeUInt16LE(0, 20);
+  const eocd = buildZipEndOfCentralDirectory(entries.length, centralDir.length, offset);
 
   return Buffer.concat([...localParts, centralDir, eocd]);
 }
@@ -372,190 +395,6 @@ function buildOfflineReadOnlyDbShim(snapshot: Record<string, Record<string, unkn
   window.claude = window.claude || api;
 })();
 </script>`;
-}
-
-/**
- * Exports an Artifact version as an offline-runnable ZIP bundle (including all version files,
- * transitively referenced offline libraries rewritten to relative `./_libs/`, uploaded blobs
- * rewritten to `./_blobs/`, and a `db-snapshot.json` + offline DB shim).
- */
-export function exportArtifactAsZip(
-  store: ArtifactStore,
-  db: ArtifactDbManager,
-  assets: ArtifactAssetManager,
-  id: string,
-  versionNum?: number,
-): { filename: string; buffer: Buffer } {
-  const meta = store.get(id);
-  if (!meta) throw new Error(`Artifact "${id}" not found.`);
-  const ver = store.getVersion(meta, versionNum);
-  if (!ver) throw new Error('Artifact version not found.');
-
-  const allPaths = [ARTIFACT_PAGE_FILE, ...ver.files];
-  const fileBufs = new Map<string, Buffer>();
-  const textContents: string[] = [];
-
-  for (const rel of allPaths) {
-    const read = store.readVersionFile(id, ver.n, rel);
-    if (!read.ok) continue;
-    fileBufs.set(rel, read.data);
-    if (/\.(?:html?|css|m?js|tsx?|jsx?|json|svg)$/i.test(rel)) {
-      textContents.push(read.data.toString('utf8'));
-    }
-  }
-
-  const { libs, blobs } = collectReferencedLibsAndBlobs(textContents);
-  const dbSnapshot = db.dumpSnapshot(id);
-  const hasDbDocs = Object.keys(dbSnapshot).length > 0;
-  const pageRawHtml = fileBufs.get(ARTIFACT_PAGE_FILE)?.toString('utf8') ?? '';
-  const storedRefMd = fileBufs.get(ARTIFACT_REFERENCE_FILE)?.toString('utf8') ?? null;
-  const resolvedRef = formatAgentReferenceDocument({
-    artifact: meta,
-    version: ver,
-    rawReference: storedRefMd,
-    html: pageRawHtml,
-    dbSnapshot,
-  });
-  const entries: ZipEntryInput[] = [];
-
-  for (const [rel, raw] of fileBufs.entries()) {
-    if (rel === ARTIFACT_REFERENCE_FILE) {
-      // Written canonically below with YAML frontmatter + privacy redaction
-      continue;
-    }
-    if (/\.(?:html?|css|m?js|tsx?|jsx?)$/i.test(rel)) {
-      const pref = depthPrefix(rel);
-      let txt = raw
-        .toString('utf8')
-        .replaceAll(HI0_ARTIFACT_LIBS_PREFIX, `${pref}_libs/`)
-        .replaceAll(COMPAT_ARTIFACT_LIBS_PREFIX, `${pref}_libs/`)
-        .replaceAll('/_blob/', `${pref}_blobs/`);
-      if (rel === ARTIFACT_PAGE_FILE) {
-        if (hasDbDocs) {
-          const shim = buildOfflineReadOnlyDbShim(dbSnapshot);
-          txt = /<head\b[^>]*>/i.test(txt)
-            ? txt.replace(/<head\b[^>]*>/i, (m) => `${m}\n${shim}`)
-            : `${shim}\n${txt}`;
-        }
-        txt = injectAgentReferenceMetadataIntoHtml(txt, {
-          referenceMd: resolvedRef.markdown,
-          referenceHref: `./${ARTIFACT_REFERENCE_FILE}`,
-        });
-      }
-      entries.push({ name: rel, data: Buffer.from(txt, 'utf8') });
-    } else {
-      entries.push({ name: rel, data: raw });
-    }
-  }
-
-  entries.push({
-    name: ARTIFACT_REFERENCE_FILE,
-    data: Buffer.from(resolvedRef.markdown, 'utf8'),
-  });
-
-  for (const libName of libs) {
-    const lib = readArtifactLib(libName, './_libs/');
-    if (lib) {
-      entries.push({ name: `_libs/${libName}`, data: lib.data });
-    }
-  }
-
-  for (const assetId of blobs) {
-    const resolved = assets.resolveBlob(assetId, id);
-    if (resolved) {
-      entries.push({ name: `_blobs/${assetId}`, data: readFileSync(resolved.absPath) });
-    }
-  }
-
-  if (hasDbDocs) {
-    entries.push({
-      name: 'db-snapshot.json',
-      data: Buffer.from(`${JSON.stringify(dbSnapshot, null, 2)}\n`, 'utf8'),
-    });
-  }
-
-  const slug = buildArtifactSlug(meta.title, id);
-
-  return {
-    filename: `${slug}-v${ver.n}.zip`,
-    buffer: buildZipArchive(entries),
-  };
-}
-
-/**
- * Exports an Artifact as a self-contained single `.html` file by inlining referenced
- * `/__hi0_libs/*` JS/CSS tags, data-URI blobs, and an offline `db` snapshot shim.
- */
-export function exportArtifactAsStandaloneHtml(
-  store: ArtifactStore,
-  db: ArtifactDbManager,
-  assets: ArtifactAssetManager,
-  id: string,
-  versionNum?: number,
-): { filename: string; html: string } {
-  const meta = store.get(id);
-  if (!meta) throw new Error(`Artifact "${id}" not found.`);
-  const ver = store.getVersion(meta, versionNum);
-  if (!ver) throw new Error('Artifact version not found.');
-
-  const pageRead = store.readVersionFile(id, ver.n, ARTIFACT_PAGE_FILE);
-  if (!pageRead.ok) throw new Error(pageRead.error);
-  let html = pageRead.data.toString('utf8');
-
-  // Inline `<script src="/__hi0_libs/foo.js"></script>`
-  html = html.replace(
-    /<script\b[^>]*\bsrc\s*=\s*["'](?:\/__hi0_libs\/|\/a\/_libs\/)([^"']+)["'][^>]*><\/script>/gi,
-    (full, libName: string) => {
-      const lib = readArtifactLib(libName);
-      if (!lib) return full;
-      const safeCode = lib.data.toString('utf8').replace(/<\/script/gi, '<\\/script');
-      return `<script data-inlined-lib="${libName}">${safeCode}</script>`;
-    },
-  );
-
-  // Inline `<link rel="stylesheet" href="/__hi0_libs/foo.css">`
-  html = html.replace(
-    /<link\b[^>]*\bhref\s*=\s*["'](?:\/__hi0_libs\/|\/a\/_libs\/)([^"']+\.css)["'][^>]*\/?>/gi,
-    (full, libName: string) => {
-      const lib = readArtifactLib(libName);
-      if (!lib) return full;
-      return `<style data-inlined-css="${libName}">${lib.data.toString('utf8')}</style>`;
-    },
-  );
-
-  // Inline referenced `/_blob/<id>` as data URIs
-  html = html.replace(BLOB_REF_RE, (full, assetId: string) => {
-    const resolved = assets.resolveBlob(assetId, id);
-    if (!resolved) return full;
-    const raw = readFileSync(resolved.absPath);
-    if (raw.byteLength > 4 * 1024 * 1024) return full;
-    return `data:${resolved.meta.contentType};base64,${raw.toString('base64')}`;
-  });
-
-  const dbSnapshot = db.dumpSnapshot(id);
-  if (Object.keys(dbSnapshot).length > 0) {
-    const shim = buildOfflineReadOnlyDbShim(dbSnapshot);
-    html = /<head\b[^>]*>/i.test(html)
-      ? html.replace(/<head\b[^>]*>/i, (m) => `${m}\n${shim}`)
-      : `${shim}\n${html}`;
-  }
-
-  // Embed privacy-scrubbed Agent Reference Markdown directly inside standalone HTML export
-  const refRead = store.readVersionFile(id, ver.n, ARTIFACT_REFERENCE_FILE);
-  const resolvedRef = formatAgentReferenceDocument({
-    artifact: meta,
-    version: ver,
-    rawReference: refRead.ok ? refRead.data.toString('utf8') : null,
-    html: pageRead.data.toString('utf8'),
-    dbSnapshot,
-  });
-  html = injectAgentReferenceMetadataIntoHtml(html, {
-    referenceMd: resolvedRef.markdown,
-  });
-
-  const slug = buildArtifactSlug(meta.title, id);
-
-  return { filename: `${slug}-v${ver.n}.html`, html };
 }
 
 /**

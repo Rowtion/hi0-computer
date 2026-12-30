@@ -393,7 +393,7 @@ export function createSpaceRouteHandler(deps: {
   makeStateEvent: () => HubServerEvent;
   broadcastControlEvent: (ev: HubServerEvent) => void;
   broadcastActivityEvent: (ev: ActivityStreamEvent) => void;
-  declaredOutputs?: { remove: (rawPath: string) => boolean };
+  declaredOutputs?: { removeAsync: (rawPath: string) => Promise<boolean> };
   broadcastOutputsSnapshot?: () => Promise<unknown[]> | unknown[];
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   sendJson: (res: ServerResponse, status: number, payload: unknown) => void;
@@ -1292,7 +1292,7 @@ export function createSpaceRouteHandler(deps: {
         }
 
         unlinkSync(target);
-        const removedFromRegistry = deps.declaredOutputs?.remove(rel) ?? false;
+        const removedFromRegistry = (await deps.declaredOutputs?.removeAsync(rel)) ?? false;
         const recentOutputs = await deps.broadcastOutputsSnapshot?.();
         deps.sendJson(res, 200, {
           ok: true,
