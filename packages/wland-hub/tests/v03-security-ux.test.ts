@@ -33,14 +33,11 @@ import { executeWorkspaceFilesTool } from '../src/runtime/workspace-files-engine
 import { createHubServer } from '../src/server.js';
 import {
   resolveSafeSpacePath,
-  safeCopyNoFollow,
   safeCopyNoFollowAsync,
-  safeMkdirNoFollow,
   safeMkdirNoFollowAsync,
   safeOpenRegularFileNoFollowAsync,
   safeReadFileNoFollow,
   safeReadFileNoFollowAsync,
-  safeWriteFileNoFollow,
   safeWriteFileNoFollowAsync,
 } from '../src/space-config.js';
 import {
@@ -1113,26 +1110,22 @@ test('P1-7: Symlink O_NOFOLLOW + fstat confinement in space-config', () => {
   symlinkSync(outside, join(root, 'dirlink'));
 
   try {
-    // resolveSafeSpacePath & safeRead/Write reject symlinks & dangling symlinks
+    // resolveSafeSpacePath & safeReadFileNoFollow reject symlinks & dangling symlinks
     assert.throws(() => resolveSafeSpacePath(root, 'link.txt'), /symlink|escape|outside/i);
     assert.throws(() => resolveSafeSpacePath(root, 'dirlink/newfile.txt'), /symlink|escape|outside/i);
     assert.throws(() => safeReadFileNoFollow(join(root, 'link.txt')), /ELOOP|symlink|symbolic link/i);
-    assert.throws(() => safeWriteFileNoFollow(join(root, 'link.txt'), Buffer.from('pwn')), /ELOOP|symlink|symbolic link/i);
     assert.equal(safeReadFileNoFollow(join(root, 'good.txt')).data.toString('utf8'), 'INSIDE_DATA');
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test('P1-7b: safeMkdirNoFollow, safeWriteFileNoFollow, and executeWorkspaceFilesTool enforce boundary roots and reject symlinked ancestors (including concurrent symlink swaps)', async () => {
+test('P1-7b: executeWorkspaceFilesTool enforces boundary roots and rejects symlinked ancestors (including concurrent symlink swaps)', async () => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-v03-boundary-'));
   const wsDir = join(tmpDir, 'ws');
-  const outsideDir = join(tmpDir, 'outside');
   const linkedWritableDir = join(tmpDir, 'linked-rw');
   const linkedReadOnlyDir = join(tmpDir, 'linked-ro');
   mkdirSync(wsDir, { recursive: true });
-  mkdirSync(outsideDir, { recursive: true });
-  mkdirSync(join(outsideDir, 'existing_sub'), { recursive: true });
   mkdirSync(linkedWritableDir, { recursive: true });
   mkdirSync(linkedReadOnlyDir, { recursive: true });
 
@@ -1149,65 +1142,7 @@ test('P1-7b: safeMkdirNoFollow, safeWriteFileNoFollow, and executeWorkspaceFiles
   });
 
   try {
-    // 1. safeMkdirNoFollow without boundaryRoot must reject symlinked ancestor (ELOOP)
-    symlinkSync(outsideDir, join(wsDir, 'link_out'));
-    assert.throws(
-      () => safeMkdirNoFollow(join(wsDir, 'link_out', 'canary_subdir')),
-      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ELOOP',
-    );
-    assert.throws(
-      () => safeMkdirNoFollow(join(wsDir, 'link_out', 'existing_sub', 'canary_nested')),
-      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ELOOP',
-    );
-    // And with boundaryRoot, both symlinked ancestors and out-of-root paths are rejected
-    assert.throws(
-      () => safeMkdirNoFollow(join(wsDir, 'link_out', 'canary_with_root'), wsDir),
-      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ELOOP',
-    );
-    assert.throws(
-      () => safeMkdirNoFollow(join(outsideDir, 'escaped_dir'), wsDir),
-      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'EACCES',
-    );
-    assert.deepEqual(readdirSync(outsideDir), ['existing_sub']);
-    assert.deepEqual(readdirSync(join(outsideDir, 'existing_sub')), []);
-
-    // 2. safeWriteFileNoFollow with boundaryRoot rejects symlinked ancestors & escapes for overwrite and append
-    assert.throws(
-      () => safeWriteFileNoFollow(join(wsDir, 'link_out', 'pwn.txt'), Buffer.from('x'), { boundaryRoot: wsDir }),
-      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ELOOP',
-    );
-    assert.throws(
-      () =>
-        safeWriteFileNoFollow(join(wsDir, 'link_out', 'pwn-append.txt'), Buffer.from('x'), {
-          append: true,
-          boundaryRoot: wsDir,
-        }),
-      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ELOOP',
-    );
-    assert.throws(
-      () => safeWriteFileNoFollow(join(outsideDir, 'escaped.txt'), Buffer.from('x'), { boundaryRoot: wsDir }),
-      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'EACCES',
-    );
-    assert.throws(
-      () =>
-        safeWriteFileNoFollow(join(outsideDir, 'escaped-append.txt'), Buffer.from('x'), {
-          append: true,
-          boundaryRoot: wsDir,
-        }),
-      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'EACCES',
-    );
-    assert.deepEqual(readdirSync(outsideDir), ['existing_sub']);
-
-    // 3. safeCopyNoFollow with destBoundaryRoot rejects symlinked destination ancestor
-    const singleSrc = join(wsDir, 'single.txt');
-    writeFileSync(singleSrc, 'hello');
-    assert.throws(
-      () => safeCopyNoFollow(singleSrc, join(wsDir, 'link_out', 'copied.txt'), { destBoundaryRoot: wsDir }),
-      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ELOOP',
-    );
-    assert.deepEqual(readdirSync(outsideDir), ['existing_sub']);
-
-    // 4. executeWorkspaceFilesTool legitimate mutations in Space root & writable linked folder, while read-only linked folder stays blocked
+    // 1. executeWorkspaceFilesTool legitimate mutations in Space root & writable linked folder, while read-only linked folder stays blocked
     const linkedFolders = [
       {
         id: 'rw',
@@ -1278,7 +1213,7 @@ test('P1-7b: safeMkdirNoFollow, safeWriteFileNoFollow, and executeWorkspaceFiles
     assert.equal(roWrite.ok, false);
     assert.deepEqual(readdirSync(linkedReadOnlyDir), []);
 
-    // 5. executeWorkspaceFilesTool rejects concurrent mid-copy symlink swap of dst -> outsideDir
+    // 2. executeWorkspaceFilesTool rejects concurrent mid-copy symlink swap of dst -> outsideDir
     const raceOutsideDir = join(tmpDir, 'race-outside');
     mkdirSync(raceOutsideDir, { recursive: true });
     const srcDir = join(wsDir, 'src');
@@ -1435,6 +1370,7 @@ test('async safe*NoFollowAsync helpers and executeWorkspaceFilesTool enforce con
   const linkedReadOnlyDir = join(tmpDir, 'linked-ro');
   mkdirSync(wsDir, { recursive: true });
   mkdirSync(outsideDir, { recursive: true });
+  mkdirSync(join(outsideDir, 'existing_sub'), { recursive: true });
   mkdirSync(linkedReadOnlyDir, { recursive: true });
   writeFileSync(join(outsideDir, 'secret.txt'), 'OUTSIDE_SECRET', 'utf8');
   writeFileSync(join(linkedReadOnlyDir, 'existing.txt'), 'readonly-content', 'utf8');
@@ -1471,7 +1407,30 @@ test('async safe*NoFollowAsync helpers and executeWorkspaceFilesTool enforce con
 
     // 2. safeMkdirNoFollowAsync & safeWriteFileNoFollowAsync & safeCopyNoFollowAsync
     await assert.rejects(
+      () => safeMkdirNoFollowAsync(join(wsDir, 'sym-dir', 'canary_subdir')),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ELOOP',
+    );
+    await assert.rejects(
+      () => safeMkdirNoFollowAsync(join(wsDir, 'sym-dir', 'existing_sub', 'canary_nested')),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ELOOP',
+    );
+    await assert.rejects(
       () => safeMkdirNoFollowAsync(join(wsDir, 'sym-dir', 'nested'), wsDir),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ELOOP',
+    );
+    await assert.rejects(
+      () => safeMkdirNoFollowAsync(join(outsideDir, 'escaped_dir'), wsDir),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'EACCES',
+    );
+    await assert.rejects(
+      () => safeWriteFileNoFollowAsync(join(wsDir, 'sym-file.txt'), Buffer.from('pwn')),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ELOOP',
+    );
+    await assert.rejects(
+      () =>
+        safeWriteFileNoFollowAsync(join(wsDir, 'sym-file.txt'), Buffer.from('pwn'), {
+          boundaryRoot: wsDir,
+        }),
       (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ELOOP',
     );
     await assert.rejects(
@@ -1491,13 +1450,29 @@ test('async safe*NoFollowAsync helpers and executeWorkspaceFilesTool enforce con
     );
     await assert.rejects(
       () =>
+        safeWriteFileNoFollowAsync(join(outsideDir, 'escaped.txt'), Buffer.from('x'), {
+          boundaryRoot: wsDir,
+        }),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'EACCES',
+    );
+    await assert.rejects(
+      () =>
+        safeWriteFileNoFollowAsync(join(outsideDir, 'escaped-append.txt'), Buffer.from('x'), {
+          append: true,
+          boundaryRoot: wsDir,
+        }),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'EACCES',
+    );
+    await assert.rejects(
+      () =>
         safeCopyNoFollowAsync(join(wsDir, 'local.txt'), join(wsDir, 'sym-dir', 'copied.txt'), {
           destBoundaryRoot: wsDir,
         }),
       (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ELOOP',
     );
     assert.equal(readFileSync(join(outsideDir, 'secret.txt'), 'utf8'), 'OUTSIDE_SECRET');
-    assert.deepEqual(readdirSync(outsideDir), ['secret.txt']);
+    assert.deepEqual(readdirSync(outsideDir).sort(), ['existing_sub', 'secret.txt']);
+    assert.deepEqual(readdirSync(join(outsideDir, 'existing_sub')), []);
 
     // 3. Read-only linked folder blocks write, edit, mkdir, and copy with ACTION_BLOCKED
     const linkedFolders = [
