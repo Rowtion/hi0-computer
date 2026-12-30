@@ -56,6 +56,7 @@ import {
   getExternalDesktopId,
   isRunningOrWaitingStatus,
   resolveDesktopStatus,
+  resolveExternalDesktopStatus,
 } from './desktop-status';
 import type { ManagedStreamingTurnState, ManagedTurnHeartbeat } from './types';
 import './hi0-workspace-strip.css';
@@ -75,6 +76,29 @@ function mapExternalClientToProviderIcon(client: string): string | null {
   if (low.includes('qwen')) return 'qwen';
   return null;
 }
+
+function getExternalDesktopName(ext: ManagedDesktopDigestItem): string {
+  return ext.displayName || ext.title || ext.client || 'Agent';
+}
+
+function renderExternalProviderIcon(ext: ManagedDesktopDigestItem, size: number) {
+  const brandId = mapExternalClientToProviderIcon(ext.client ?? ext.title);
+  if (brandId) {
+    return (
+      <Suspense fallback={<Bot size={size} strokeWidth={1.9} aria-hidden="true" />}>
+        <ProviderBrandIcon providerId={brandId} size={size} />
+      </Suspense>
+    );
+  }
+  if ((ext.client ?? '').toLowerCase().includes('terminal')) {
+    return <Terminal size={size} strokeWidth={1.9} aria-hidden="true" />;
+  }
+  return <Bot size={size} strokeWidth={1.9} aria-hidden="true" />;
+}
+
+type UnifiedFlowSpace =
+  | { kind: 'managed'; id: string; session: ManagedSessionSummary }
+  | { kind: 'external'; id: string; desktop: ManagedDesktopDigestItem };
 
 function formatElapsedClock(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -251,35 +275,59 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
   const [confirmCloseSessionId, setConfirmCloseSessionId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  const flowPool = useMemo(() => {
-    const out: ManagedSessionSummary[] = [...taskDesktops];
-    if (mainRunningTask && !out.some((s) => s.id === mainRunningTask.id)) {
-      out.unshift(mainRunningTask);
+  const flowPool = useMemo<UnifiedFlowSpace[]>(() => {
+    const out: UnifiedFlowSpace[] = taskDesktops.map((session) => ({
+      kind: 'managed',
+      id: session.id,
+      session,
+    }));
+    if (mainRunningTask && !out.some((item) => item.id === mainRunningTask.id)) {
+      out.unshift({ kind: 'managed', id: mainRunningTask.id, session: mainRunningTask });
+    }
+    for (const desktop of externalDesktops) {
+      const id = getExternalDesktopId(desktop);
+      if (!out.some((item) => item.id === id)) {
+        out.push({ kind: 'external', id, desktop });
+      }
     }
     return out;
-  }, [mainRunningTask, taskDesktops]);
+  }, [externalDesktops, mainRunningTask, taskDesktops]);
 
-  const activeTasks = useMemo(
-    () => flowPool.filter((s) => isRunningOrWaitingStatus(s.status)),
+  const activeSpaces = useMemo(
+    () =>
+      flowPool.filter((item) =>
+        item.kind === 'managed'
+          ? isRunningOrWaitingStatus(item.session.status)
+          : isRunningOrWaitingStatus(item.desktop.status),
+      ),
     [flowPool],
   );
 
-  // Keep a valid focused task for the Execution Flow view even when all tasks have finished
-  // so the user can always inspect recent execution flow logs from the Dynamic Island.
-  const resolvedFlowTask = useMemo(() => {
-    const pool = activeTasks.length > 0 ? activeTasks : flowPool;
-    if (pool.length === 0) return null;
+  // Reset manual tab selection when the user switches desktops so the Dynamic Island
+  // immediately reflects the newly focused space.
+  useEffect(() => {
+    setSelectedFlowSessionId(null);
+  }, [activeDesktopId]);
+
+  // Keep a valid focused space (managed or external) for the Execution Flow view even when
+  // all spaces are idle so the user can always inspect any space from the Dynamic Island.
+  const resolvedFlowSpace = useMemo<UnifiedFlowSpace | null>(() => {
+    if (flowPool.length === 0) return null;
     if (selectedFlowSessionId) {
-      const exact = flowPool.find((s) => s.id === selectedFlowSessionId);
+      const exact = flowPool.find((item) => item.id === selectedFlowSessionId);
       if (exact) return exact;
     }
-    const viewing = pool.find((s) => s.id === activeDesktopId);
-    if (viewing) return viewing;
-    if (activeDesktopId === 'home' && mainRunningTask) {
-      return mainRunningTask;
+    if (activeDesktopId !== 'home') {
+      const viewing = flowPool.find((item) => item.id === activeDesktopId);
+      if (viewing) return viewing;
     }
+    if (activeDesktopId === 'home' && mainRunningTask) {
+      const mainItem = flowPool.find((item) => item.id === mainRunningTask.id);
+      if (mainItem) return mainItem;
+    }
+    const pool = activeSpaces.length > 0 ? activeSpaces : flowPool;
     return pool[0] ?? null;
-  }, [activeDesktopId, activeTasks, flowPool, mainRunningTask, selectedFlowSessionId]);
+  }, [activeDesktopId, activeSpaces, flowPool, mainRunningTask, selectedFlowSessionId]);
 
   const activeExternalDesktop = useMemo(
     () => externalDesktops.find((ext) => getExternalDesktopId(ext) === activeDesktopId) ?? null,
@@ -293,13 +341,13 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     }
   }, [flowPopoverOpen, visible]);
 
-  // Live 1s elapsed clock ONLY while expanded or overview is open and tasks are running
+  // Live 1s elapsed clock ONLY while expanded or overview is open and spaces are running
   useEffect(() => {
-    if ((!flowPopoverOpen && !overviewOpen) || activeTasks.length === 0) return;
+    if ((!flowPopoverOpen && !overviewOpen) || activeSpaces.length === 0) return;
     setNowMs(Date.now());
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
-  }, [activeTasks.length, flowPopoverOpen, overviewOpen]);
+  }, [activeSpaces.length, flowPopoverOpen, overviewOpen]);
 
   // Collapse expanded island / confirm prompt on outside click
   useEffect(() => {
@@ -419,29 +467,35 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
   if (!visible) return null;
 
   const homeActive = activeDesktopId === 'home';
+  const resolvedFlowTask =
+    resolvedFlowSpace?.kind === 'managed' ? resolvedFlowSpace.session : null;
+  const resolvedExternalDesktop =
+    resolvedFlowSpace?.kind === 'external' ? resolvedFlowSpace.desktop : null;
+  const activeExternalStatus = activeExternalDesktop
+    ? resolveExternalDesktopStatus(activeExternalDesktop.status, translate)
+    : null;
   const flowStatus = resolvedFlowTask
     ? resolveDesktopStatus(
         resolvedFlowTask.status,
         artifactSessionIds.has(resolvedFlowTask.id),
         translate,
       )
-    : null;
-  const isFlowActive = Boolean(resolvedFlowTask && flowStatus?.isActive);
+    : resolvedExternalDesktop
+      ? resolveExternalDesktopStatus(resolvedExternalDesktop.status, translate)
+      : null;
+  const isFlowActive = Boolean(resolvedFlowSpace && flowStatus?.isActive);
   const isWaitingHuman =
     resolvedFlowTask?.status === 'waiting_human' ||
-    resolvedFlowTask?.status === 'waiting_question';
-  const resolvedFlowDotStatus = flowStatus
-    ? flowStatus.dotStatus
-    : activeExternalDesktop?.status === 'running' ||
-        externalDesktops.some((e) => e.status === 'running')
-      ? 'running'
-      : 'idle';
-  const flowStreaming = resolvedFlowTask ? (streamingBySession?.[resolvedFlowTask.id] ?? null) : null;
-  const flowHeartbeat = resolvedFlowTask ? (heartbeatsBySession?.[resolvedFlowTask.id] ?? null) : null;
-  const flowPhaseLabel =
-    resolvedFlowTask && isFlowActive
-      ? resolveLiveTaskPhaseLabel(flowStreaming, flowHeartbeat, translate)
-      : '';
+    resolvedFlowTask?.status === 'waiting_question' ||
+    resolvedExternalDesktop?.status === 'waiting_human' ||
+    resolvedExternalDesktop?.status === 'waiting_question';
+  const resolvedFlowDotStatus = flowStatus ? flowStatus.dotStatus : 'idle';
+  const flowStreaming = resolvedFlowTask
+    ? (streamingBySession?.[resolvedFlowTask.id] ?? null)
+    : null;
+  const flowHeartbeat = resolvedFlowTask
+    ? (heartbeatsBySession?.[resolvedFlowTask.id] ?? null)
+    : null;
   const runningHierarchy = liveHierarchies?.find((h) => h.turnStatus === 'running') ?? null;
   const runningHierarchyPhase = runningHierarchy
     ? (runningHierarchy.phases.find((p) => p.id === runningHierarchy.activePhaseId) ??
@@ -453,50 +507,68 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     runningHierarchy?.turnTitle ||
     runningHierarchy?.traceTitle ||
     null;
+  const flowPhaseLabel =
+    resolvedFlowTask && isFlowActive
+      ? resolveLiveTaskPhaseLabel(flowStreaming, flowHeartbeat, translate)
+      : resolvedExternalDesktop && isFlowActive
+        ? resolvedExternalDesktop.phase?.trim() ||
+          runningHierarchyLabel ||
+          flowStatus?.shortLabel ||
+          ''
+        : '';
   const isAnyWorking = Boolean(
-    isFlowActive || activeExternalDesktop?.status === 'running' || runningHierarchy,
+    isFlowActive || activeExternalStatus?.isActive || runningHierarchy,
   );
   const isEmptyIdleHome =
     !isAnyWorking && taskDesktops.length === 0 && externalDesktops.length === 0;
-  const flowPillLabel = activeExternalDesktop
-    ? activeExternalDesktop.status === 'running'
-      ? runningHierarchyLabel || translate('workspaceStrip.runningLabel')
-      : translate('workspaceStrip.flowIdleLabel')
-    : isFlowActive
-      ? flowPhaseLabel
-      : runningHierarchyLabel
-        ? runningHierarchyLabel
-        : isEmptyIdleHome
-          ? t('drawer.state.hi0Ready')
-          : flowStatus
-            ? flowStatus.shortLabel
-            : t('drawer.state.hi0Ready');
-  const flowStartedAt = flowStreaming?.startedAt || resolvedFlowTask?.updatedAt || nowMs;
+  const flowPillLabel =
+    activeExternalDesktop && activeExternalStatus
+      ? activeExternalStatus.isActive
+        ? activeExternalDesktop.phase?.trim() ||
+          runningHierarchyLabel ||
+          activeExternalStatus.shortLabel
+        : activeExternalStatus.shortLabel
+      : isFlowActive
+        ? flowPhaseLabel
+        : runningHierarchyLabel
+          ? runningHierarchyLabel
+          : isEmptyIdleHome
+            ? t('drawer.state.hi0Ready')
+            : flowStatus
+              ? flowStatus.shortLabel
+              : t('drawer.state.hi0Ready');
+  const flowStartedAt =
+    flowStreaming?.startedAt ||
+    resolvedFlowTask?.updatedAt ||
+    resolvedExternalDesktop?.updatedAt ||
+    nowMs;
   const flowElapsedMs = Math.max(flowHeartbeat?.elapsedMs ?? 0, nowMs - flowStartedAt);
-  const flowSteps = isFlowActive
-    ? collapseExecutionFlowSteps(flowStreaming?.tools ?? [], translate, 6)
-    : [];
+  const flowSteps =
+    resolvedFlowTask && isFlowActive
+      ? collapseExecutionFlowSteps(flowStreaming?.tools ?? [], translate, 6)
+      : [];
   const flowTerminalPreview =
     resolvedFlowTask && (flowStatus?.key === 'error' || flowStatus?.key === 'cancelled')
       ? (resolvedFlowTask.lastMessagePreview?.trim() ?? '')
-      : '';
+      : resolvedExternalDesktop &&
+          (flowStatus?.key === 'error' || flowStatus?.key === 'cancelled')
+        ? (resolvedExternalDesktop.summary?.trim() || resolvedExternalDesktop.phase?.trim() || '')
+        : '';
+  const externalPhaseText = resolvedExternalDesktop?.phase?.trim() ?? '';
+  const externalSummaryText = resolvedExternalDesktop?.summary?.trim() ?? '';
   const hasRealTimeline = Boolean(liveHierarchies && liveHierarchies.length > 0);
   const isErrorOrCancelled = flowStatus?.key === 'error' || flowStatus?.key === 'cancelled';
   const totalSpacesCount = 1 + taskDesktops.length + externalDesktops.length;
 
   // Compact desktop tag inside the Dynamic Island (e.g. "2048" or "Claude Code")
-  const islandSpaceTag = activeExternalDesktop
-    ? activeExternalDesktop.displayName ||
-      activeExternalDesktop.title ||
-      activeExternalDesktop.client ||
-      'Agent'
+  const pillExternalDesktop =
+    activeExternalDesktop ??
+    (resolvedExternalDesktop && flowStatus?.isActive ? resolvedExternalDesktop : null);
+  const islandSpaceTag = pillExternalDesktop
+    ? getExternalDesktopName(pillExternalDesktop)
     : resolvedFlowTask && resolvedFlowTask.sessionKind !== 'main'
       ? summarizeCompactDesktopLabel(getTaskDisplayTitle(resolvedFlowTask))
       : null;
-
-  const activeExternalBrandId = activeExternalDesktop
-    ? mapExternalClientToProviderIcon(activeExternalDesktop.client ?? activeExternalDesktop.title)
-    : null;
 
   // Original Dynamic Island visual state (working / alert / error / serene ready)
   const islandVisualState: 'working' | 'alert' | 'error' | 'ready' = isWaitingHuman
@@ -515,11 +587,17 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     ? resolvePixelVariantForPhase(runningHierarchyPhase.kind)
     : resolveIslandPixelVariant(
         flowStreaming,
-        resolvedFlowTask?.status ?? (isAnyWorking ? 'running' : null),
+        resolvedFlowTask?.status ??
+          resolvedExternalDesktop?.status ??
+          (isAnyWorking ? 'running' : null),
       );
   const showPixelMatrix = isAnyWorking;
   const showInlineStop = Boolean(
-    isFlowActive && !isWaitingHuman && !activeExternalDesktop && resolvedFlowTask && onCancelTask,
+    isFlowActive &&
+      !isWaitingHuman &&
+      !activeExternalDesktop &&
+      resolvedFlowTask &&
+      onCancelTask,
   );
 
   // Subtle background-space indicator on the left [⊞ N] round button when another desktop is waiting/running
@@ -630,7 +708,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                       data-status={resolvedFlowDotStatus}
                       aria-expanded={false}
                       title={
-                        activeExternalDesktop
+                        pillExternalDesktop
                           ? `${islandSpaceTag ?? 'Agent'} · ${flowPillLabel}`
                           : resolvedFlowTask && flowStatus
                             ? isFlowActive
@@ -645,21 +723,17 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                       }}
                     >
                       <span className="hi0-di-island__left">
-                        {activeExternalDesktop ? (
+                        {pillExternalDesktop ? (
                           <span
                             className="hi0-di-island__avatar"
-                            data-working={activeExternalDesktop.status === 'running' ? 'true' : undefined}
+                            data-working={
+                              isRunningOrWaitingStatus(pillExternalDesktop.status)
+                                ? 'true'
+                                : undefined
+                            }
                             aria-hidden="true"
                           >
-                            {activeExternalBrandId ? (
-                              <Suspense fallback={<Bot size={13} strokeWidth={1.9} aria-hidden="true" />}>
-                                <ProviderBrandIcon providerId={activeExternalBrandId} size={13} />
-                              </Suspense>
-                            ) : (activeExternalDesktop.client ?? '').toLowerCase().includes('terminal') ? (
-                              <Terminal size={13} strokeWidth={1.9} aria-hidden="true" />
-                            ) : (
-                              <Bot size={13} strokeWidth={1.9} aria-hidden="true" />
-                            )}
+                            {renderExternalProviderIcon(pillExternalDesktop, 13)}
                           </span>
                         ) : isAnyWorking && !isWaitingHuman ? (
                           <span
@@ -704,9 +778,9 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                           />
                         ) : null}
 
-                        {activeTasks.length > 1 ? (
+                        {activeSpaces.length > 1 ? (
                           <span className="hi0-workspace-strip__count tabular-nums">
-                            <RollingNumber value={String(activeTasks.length)} />
+                            <RollingNumber value={String(activeSpaces.length)} />
                           </span>
                         ) : null}
 
@@ -768,27 +842,35 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                   >
                     {/* Original Dynamic Island Expanded Top Bar */}
                     <div className="hi0-di-island__expanded-bar">
-                      {flowPool.length > 1 && resolvedFlowTask ? (
+                      {flowPool.length > 1 && resolvedFlowSpace ? (
                         <LayoutGroup id="hi0-di-space-tabs">
                           <div
                             className="hi0-execution-popover__switcher"
                             role="group"
                             aria-label={t('workspaceStrip.taskSwitcherAria' as never)}
                           >
-                            {flowPool.map((task) => {
-                              const selected = task.id === resolvedFlowTask.id;
-                              const taskStatus = resolveDesktopStatus(
-                                task.status,
-                                artifactSessionIds.has(task.id),
-                                translate,
-                              );
+                            {flowPool.map((item) => {
+                              const selected = item.id === resolvedFlowSpace.id;
+                              const itemStatus =
+                                item.kind === 'managed'
+                                  ? resolveDesktopStatus(
+                                      item.session.status,
+                                      artifactSessionIds.has(item.session.id),
+                                      translate,
+                                    )
+                                  : resolveExternalDesktopStatus(item.desktop.status, translate);
+                              const itemLabel =
+                                item.kind === 'managed'
+                                  ? summarizeCompactDesktopLabel(getTaskDisplayTitle(item.session))
+                                  : getExternalDesktopName(item.desktop);
                               return (
                                 <ToggleButton
-                                  key={task.id}
+                                  key={item.id}
                                   pressed={selected}
                                   className="hi0-execution-popover__chip"
                                   data-active={selected ? 'true' : undefined}
-                                  onClick={() => setSelectedFlowSessionId(task.id)}
+                                  data-space-kind={item.kind}
+                                  onClick={() => setSelectedFlowSessionId(item.id)}
                                 >
                                   {selected ? (
                                     <m.span
@@ -803,12 +885,26 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                                     />
                                   ) : null}
                                   <span className="hi0-execution-popover__chip-inner">
-                                    <span
-                                      className="hi0-workspace-strip__dot"
-                                      data-status={taskStatus.dotStatus}
-                                      aria-hidden="true"
-                                    />
-                                    <span>{summarizeCompactDesktopLabel(getTaskDisplayTitle(task))}</span>
+                                    {item.kind === 'external' ? (
+                                      <>
+                                        {renderExternalProviderIcon(item.desktop, 12)}
+                                        <span>{itemLabel}</span>
+                                        <span
+                                          className="hi0-workspace-strip__dot"
+                                          data-status={itemStatus.dotStatus}
+                                          aria-hidden="true"
+                                        />
+                                      </>
+                                    ) : (
+                                      <>
+                                        <span
+                                          className="hi0-workspace-strip__dot"
+                                          data-status={itemStatus.dotStatus}
+                                          aria-hidden="true"
+                                        />
+                                        <span>{itemLabel}</span>
+                                      </>
+                                    )}
                                   </span>
                                 </ToggleButton>
                               );
@@ -817,6 +913,9 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                         </LayoutGroup>
                       ) : (
                         <div className="hi0-execution-popover__title-wrap">
+                          {resolvedExternalDesktop
+                            ? renderExternalProviderIcon(resolvedExternalDesktop, 14)
+                            : null}
                           <span
                             className="hi0-workspace-strip__dot"
                             data-status={resolvedFlowDotStatus}
@@ -825,7 +924,9 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                           <h3 className="hi0-execution-popover__title">
                             {resolvedFlowTask
                               ? getTaskDisplayTitle(resolvedFlowTask)
-                              : translate('workspaceStrip.flowIdleLabel')}
+                              : resolvedExternalDesktop
+                                ? getExternalDesktopName(resolvedExternalDesktop)
+                                : translate('workspaceStrip.flowIdleLabel')}
                           </h3>
                         </div>
                       )}
@@ -868,11 +969,20 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                       </div>
                     </div>
 
-                    {flowPool.length > 1 && resolvedFlowTask ? (
+                    {flowPool.length > 1 && resolvedFlowSpace ? (
                       <div className="hi0-execution-popover__head">
-                        <h3 className="hi0-execution-popover__title">
-                          {getTaskDisplayTitle(resolvedFlowTask)}
-                        </h3>
+                        <div className="hi0-execution-popover__title-wrap">
+                          {resolvedExternalDesktop
+                            ? renderExternalProviderIcon(resolvedExternalDesktop, 14)
+                            : null}
+                          <h3 className="hi0-execution-popover__title">
+                            {resolvedFlowTask
+                              ? getTaskDisplayTitle(resolvedFlowTask)
+                              : resolvedExternalDesktop
+                                ? getExternalDesktopName(resolvedExternalDesktop)
+                                : ''}
+                          </h3>
+                        </div>
                       </div>
                     ) : null}
 
@@ -887,6 +997,47 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                           </p>
                         ) : null}
                       </div>
+                    ) : resolvedExternalDesktop ? (
+                      <>
+                        {externalPhaseText ? (
+                          <p className="hi0-execution-popover__phase">{externalPhaseText}</p>
+                        ) : null}
+                        {externalSummaryText && externalSummaryText !== externalPhaseText ? (
+                          <div className="hi0-execution-popover__summary">
+                            <p className="hi0-execution-popover__summary-text">
+                              {externalSummaryText}
+                            </p>
+                          </div>
+                        ) : null}
+                        {hasRealTimeline && liveHierarchies ? (
+                          <MacScrollArea
+                            className="hi0-di-island__timeline-scroll"
+                            onWheel={(ev) => ev.stopPropagation()}
+                          >
+                            <ActivityTimeline
+                              variant="compact"
+                              hierarchies={liveHierarchies}
+                              entries={activityEntries}
+                              onOpenRun={() => {
+                                setFlowPopoverOpen(false);
+                                onExpandActivity?.();
+                              }}
+                              onOpenOutput={(path) => {
+                                setFlowPopoverOpen(false);
+                                onOpenOutput?.(path);
+                              }}
+                            />
+                          </MacScrollArea>
+                        ) : !externalPhaseText && !externalSummaryText ? (
+                          isFlowActive ? (
+                            <p className="hi0-execution-popover__phase">{flowPhaseLabel}</p>
+                          ) : (
+                            <p className="hi0-execution-popover__empty">
+                              {translate('workspaceStrip.flowEmptySteps')}
+                            </p>
+                          )
+                        ) : null}
+                      </>
                     ) : hasRealTimeline && liveHierarchies ? (
                       <MacScrollArea
                         className="hi0-di-island__timeline-scroll"
@@ -1027,6 +1178,22 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                           ) : null}
                         </div>
                       )
+                    ) : resolvedExternalDesktop &&
+                      resolvedFlowSpace &&
+                      activeDesktopId !== resolvedFlowSpace.id ? (
+                      <div className="hi0-execution-popover__footer hi0-execution-popover__footer--terminal">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => {
+                            setFlowPopoverOpen(false);
+                            onSelectDesktop(resolvedFlowSpace.id);
+                          }}
+                        >
+                          <ArrowUpRight size={13} aria-hidden="true" />
+                          <span>{t('workspaceStrip.openSpace' as never)}</span>
+                        </Button>
+                      </div>
                     ) : null}
                   </m.section>
                 )}
@@ -1215,8 +1382,10 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
               {externalDesktops.map((ext) => {
                 const extId = getExternalDesktopId(ext);
                 const isActive = activeDesktopId === extId;
-                const brandId = mapExternalClientToProviderIcon(ext.client ?? ext.title);
-                const name = ext.displayName || ext.title || ext.client || 'Agent';
+                const cardStatus = resolveExternalDesktopStatus(ext.status, translate);
+                const isRunning = cardStatus.isActive;
+                const name = getExternalDesktopName(ext);
+                const phase = isRunning ? ext.phase?.trim() || cardStatus.shortLabel : null;
 
                 return (
                   <div key={extId} className="hi0-mission-card-wrap">
@@ -1224,6 +1393,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                       className="hi0-mission-card"
                       data-active={isActive ? 'true' : undefined}
                       data-desktop-id={extId}
+                      data-status={cardStatus.dotStatus}
                       aria-label={t('shellRail.externalDesktopAria' as never, { name })}
                       onClick={() => {
                         setOverviewOpen(false);
@@ -1238,17 +1408,35 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                             : undefined
                         }
                       >
-                        <span className="hi0-mission-card__badge">
-                          {brandId ? (
-                            <Suspense fallback={<Bot size={14} aria-hidden="true" />}>
-                              <ProviderBrandIcon providerId={brandId} size={14} />
-                            </Suspense>
-                          ) : (
-                            <Bot size={14} aria-hidden="true" />
-                          )}
-                        </span>
+                        {isRunning ? (
+                          <div className="hi0-mission-card__running-overlay">
+                            <span
+                              className="hi0-workspace-strip__dot"
+                              data-status={cardStatus.dotStatus}
+                              aria-hidden="true"
+                            />
+                            <span className="hi0-mission-card__phase">{phase}</span>
+                          </div>
+                        ) : (
+                          <span className="hi0-mission-card__badge">
+                            {renderExternalProviderIcon(ext, 14)}
+                          </span>
+                        )}
                       </div>
-                      <span className="hi0-mission-card__label">{name}</span>
+                      <span className="hi0-mission-card__label">
+                        <span
+                          className="hi0-workspace-strip__dot"
+                          data-status={cardStatus.dotStatus}
+                          aria-hidden="true"
+                        />
+                        <span>{name}</span>
+                      </span>
+                      <span
+                        className="hi0-mission-card__status"
+                        data-status={cardStatus.dotStatus}
+                      >
+                        {cardStatus.shortLabel}
+                      </span>
                     </ChromeButton>
                   </div>
                 );
