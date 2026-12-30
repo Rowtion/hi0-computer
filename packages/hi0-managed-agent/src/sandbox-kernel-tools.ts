@@ -10,6 +10,7 @@ import { basename, dirname, extname, join, posix, relative, resolve, sep } from 
 import type { ControlState, ErrorCode } from '@hi0/protocol';
 import type { FxAgentHostTool, FxToolContext, FxToolImage, FxToolResult } from 'libfx';
 import { lstatOrNull } from './runtime-utils.js';
+import { streamTextSliceFromHandle } from './sandbox-read-file-stream.js';
 
 export const DEFAULT_READ_LINE_COUNT = 250;
 export const MAX_READ_LINE_COUNT = 1_000;
@@ -2044,8 +2045,8 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           `"${resolved.virtualPath}" is a directory. Use glob_files to list files inside a directory.`,
         );
 
-        let rawBuf: Buffer;
-        let totalFileBytes: number;
+        const totalFileBytes = fst.size;
+        let streamResult;
         try {
           const headerBuf = await readBytesFromHandle(handle, 0, Math.min(fst.size, 32));
           const imageMime = detectImageMimeType(resolved.hostPath, headerBuf);
@@ -2079,97 +2080,41 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
             };
           }
 
-          // Read text file (cap raw disk read so multi-GB files never exhaust memory)
-          const MAX_RAW_TEXT_SCAN_BYTES = 16 * 1024 * 1024;
-          const targetReadBytes = Math.min(fst.size, MAX_RAW_TEXT_SCAN_BYTES);
-          const remainingLen = Math.max(0, targetReadBytes - headerBuf.length);
-          const restBuf =
-            remainingLen > 0
-              ? await readBytesFromHandle(handle, headerBuf.length, remainingLen)
-              : Buffer.alloc(0);
-          rawBuf =
-            restBuf.length > 0
-              ? Buffer.concat([headerBuf, restBuf], headerBuf.length + restBuf.length)
-              : headerBuf;
-          totalFileBytes = fst.size;
+          const requestedStartLine = clampInt(input.start_line, 1, 1, Number.MAX_SAFE_INTEGER);
+          const lineCount = clampInt(
+            input.line_count,
+            DEFAULT_READ_LINE_COUNT,
+            1,
+            MAX_READ_LINE_COUNT,
+          );
+          streamResult = await streamTextSliceFromHandle({
+            handle,
+            headerBuf,
+            totalFileBytes,
+            virtualPath: resolved.virtualPath,
+            startLine: requestedStartLine,
+            lineCount,
+            maxReadFileBytes: MAX_READ_FILE_BYTES,
+            isProbablyBinary,
+            trimUtf8HeadBuffer,
+          });
         } finally {
           await handle.close();
         }
-        if (isProbablyBinary(rawBuf)) {
+
+        if (streamResult.kind === 'binary') {
           throw new SandboxJailError(
             'BINARY_FILE',
             `"${resolved.virtualPath}" (${totalFileBytes} bytes) is a binary file and cannot be read as UTF-8 text.`,
           );
         }
-
-        const text =
-          rawBuf.length < totalFileBytes
-            ? trimUtf8HeadBuffer(rawBuf, rawBuf.length)
-            : rawBuf.toString('utf8');
-
-        if (text.length === 0 && totalFileBytes === 0) {
+        if (streamResult.kind === 'empty') {
           return `${resolved.virtualPath} (empty file, 0 lines)`;
         }
-
-        const allLines = text.split(/\r?\n/);
-        const totalLines = allLines.length;
-        const startLine = clampInt(input.start_line, 1, 1, Math.max(1, totalLines + 1));
-        const lineCount = clampInt(
-          input.line_count,
-          DEFAULT_READ_LINE_COUNT,
-          1,
-          MAX_READ_LINE_COUNT,
-        );
-
-        if (startLine > totalLines) {
-          return `${resolved.virtualPath}: start_line ${startLine} is past end of file (${totalLines} total lines).`;
+        if (streamResult.kind === 'past_eof') {
+          return `${resolved.virtualPath}: start_line ${streamResult.startLine} is past end of file (${streamResult.totalLines} total lines).`;
         }
-
-        const maxEndLine = Math.min(totalLines, startLine + lineCount - 1);
-        const padWidth = String(maxEndLine).length;
-        const outputLines: string[] = [];
-        const footerReserveBytes = 192;
-        const contentBudget = MAX_READ_FILE_BYTES - footerReserveBytes;
-        let usedBytes = 0;
-        let lastIncludedLine = startLine - 1;
-        let hitByteCap = false;
-
-        for (let lineNo = startLine; lineNo <= maxEndLine; lineNo += 1) {
-          const rawLine = allLines[lineNo - 1] ?? '';
-          const prefix = `${String(lineNo).padStart(padWidth, ' ')}| `;
-          const formatted = `${prefix}${rawLine}`;
-          const lineBytes = Buffer.byteLength(formatted, 'utf8') + 1;
-
-          if (usedBytes + lineBytes > contentBudget) {
-            if (outputLines.length === 0) {
-              // Single ultra-long line (e.g. minified bundle): clip cleanly within byte budget
-              const remain = Math.max(64, contentBudget - Buffer.byteLength(prefix, 'utf8') - 32);
-              const clipped = trimUtf8HeadBuffer(Buffer.from(rawLine, 'utf8'), remain);
-              outputLines.push(`${prefix}${clipped} ... [line truncated at 128 KiB cap]`);
-              lastIncludedLine = lineNo;
-            }
-            hitByteCap = true;
-            break;
-          }
-
-          outputLines.push(formatted);
-          usedBytes += lineBytes;
-          lastIncludedLine = lineNo;
-        }
-
-        const moreLinesRemain = lastIncludedLine < totalLines || rawBuf.length < totalFileBytes;
-        const footerParts = [
-          `[${resolved.virtualPath}: lines ${startLine}-${lastIncludedLine} of ${totalLines}${rawBuf.length < totalFileBytes ? '+' : ''}]`,
-        ];
-        if (hitByteCap) {
-          footerParts.push(
-            `[Output capped at 128 KiB; pass start_line=${lastIncludedLine + 1} to continue]`,
-          );
-        } else if (moreLinesRemain) {
-          footerParts.push(`[Pass start_line=${lastIncludedLine + 1} to read further]`);
-        }
-
-        return `${outputLines.join('\n')}\n${footerParts.join(' ')}`;
+        return streamResult.text;
       },
     ),
   };
