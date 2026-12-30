@@ -498,6 +498,59 @@ begin
   Result := True;
 end;
 
+function EscapeJsonStringValue(const Value: String): String;
+begin
+  Result := Value;
+  StringChangeEx(Result, '\', '\\', True);
+  StringChangeEx(Result, '"', '\"', True);
+end;
+
+procedure RewritePluginManifestPath(const ManifestPath, EscapedAppDir: String);
+var
+  RawBytes: AnsiString;
+  HadBom: Boolean;
+  Content: String;
+  Updated: String;
+begin
+  if not FileExists(ManifestPath) then
+    Exit;
+
+  if not LoadStringFromFile(ManifestPath, RawBytes) then
+  begin
+    Log('Warning: Failed to read plugin manifest for path rewrite: ' + ManifestPath);
+    Exit;
+  end;
+
+  HadBom := (Length(RawBytes) >= 3) and (Copy(RawBytes, 1, 3) = #$EF#$BB#$BF);
+  if HadBom then
+    Delete(RawBytes, 1, 3);
+
+  Content := Utf8Decode(RawBytes);
+  Updated := Content;
+  StringChangeEx(Updated, 'C:\\Program Files\\Hi0', EscapedAppDir, True);
+  StringChangeEx(Updated, '${ProgramFiles}\\Hi0', EscapedAppDir, True);
+
+  if (Updated <> Content) or HadBom then
+  begin
+    if not SaveStringToFile(ManifestPath, Utf8Encode(Updated), False) then
+      Log('Warning: Failed to write rewritten plugin manifest: ' + ManifestPath)
+    else
+      Log('Rewrote plugin manifest install path: ' + ManifestPath);
+  end;
+end;
+
+procedure RewriteBundledPluginManifests;
+var
+  AppDir: String;
+  EscapedAppDir: String;
+begin
+  AppDir := RemoveBackslash(ExpandConstant('{app}'));
+  EscapedAppDir := EscapeJsonStringValue(AppDir);
+  RewritePluginManifestPath(AppDir + '\runtime\plugins\antigravity\mcp.json', EscapedAppDir);
+  RewritePluginManifestPath(AppDir + '\runtime\plugins\codex\.mcp.json', EscapedAppDir);
+  RewritePluginManifestPath(AppDir + '\runtime\plugins\claude-desktop\manifest.json', EscapedAppDir);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssInstall then
@@ -511,6 +564,10 @@ begin
         Log('Warning: Hi0 single-instance mutex is still held after forced teardown; continuing installation.');
     end;
     StopBundledRuntimeNodeProcesses;
+  end
+  else if CurStep = ssPostInstall then
+  begin
+    RewriteBundledPluginManifests;
   end;
 end;
 
