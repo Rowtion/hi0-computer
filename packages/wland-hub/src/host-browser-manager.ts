@@ -1101,6 +1101,7 @@ export class HostBrowserManager {
   private readonly navigationSubscribers = new Set<(event: HostBrowserNavigationEvent) => void>();
   private readonly neutralizingTargets = new Set<string>();
   private readonly closingTargets = new Set<string>();
+  private readonly pendingInitialNavTargets = new Set<string>();
   private readonly offscreenProbeTargets = new Set<string>();
   private readonly maxConcurrentOffscreenProbes = 3;
   private activeOffscreenProbes = 0;
@@ -3466,13 +3467,14 @@ export class HostBrowserManager {
           }
           const existing = this.tabs.get(info.targetId);
           if (!existing) {
+            const initialUrl = info.url ?? 'about:blank';
             this.tabs.set(info.targetId, {
               targetId: info.targetId,
               title: info.title ?? '',
-              url: info.url ?? 'about:blank',
+              url: initialUrl,
               canGoBack: false,
               canGoForward: false,
-              historyDirty: true,
+              historyDirty: initialUrl !== '' && initialUrl !== 'about:blank',
               historyRevision: 1,
             });
             if (!this.activeTabId) {
@@ -4240,20 +4242,23 @@ export class HostBrowserManager {
         liveIds.add(info.targetId);
         const tab = this.tabs.get(info.targetId);
         if (tab) {
-          const nextUrl = info.url ?? tab.url;
-          if (nextUrl !== tab.url) {
-            this.markTabHistoryDirty(tab);
-          }
+          const rawNextUrl = info.url ?? tab.url;
+          const nextUrl =
+            (!rawNextUrl || rawNextUrl === 'about:blank') && tab.url && tab.url !== 'about:blank'
+              ? tab.url
+              : rawNextUrl;
+          if (nextUrl !== tab.url) this.markTabHistoryDirty(tab);
           tab.title = info.title ?? tab.title;
           tab.url = nextUrl;
         } else if (!isForbiddenHostBrowserTargetUrl(info.url)) {
+          const initialUrl = info.url ?? 'about:blank';
           this.tabs.set(info.targetId, {
             targetId: info.targetId,
             title: info.title ?? '',
-            url: info.url ?? 'about:blank',
+            url: initialUrl,
             canGoBack: false,
             canGoForward: false,
-            historyDirty: true,
+            historyDirty: initialUrl !== '' && initialUrl !== 'about:blank',
             historyRevision: 1,
           });
         }
@@ -4494,11 +4499,13 @@ export class HostBrowserManager {
       for (const target of liveTargets) {
         const existing = this.tabs.get(target.targetId);
         if (existing) {
-          if (target.url !== existing.url) {
-            this.markTabHistoryDirty(existing);
-          }
+          const nextUrl =
+            (!target.url || target.url === 'about:blank') && existing.url && existing.url !== 'about:blank'
+              ? existing.url
+              : target.url;
+          if (nextUrl !== existing.url) this.markTabHistoryDirty(existing);
           existing.title = target.title;
-          existing.url = target.url;
+          existing.url = nextUrl;
         } else {
           this.tabs.set(target.targetId, {
             targetId: target.targetId,
@@ -4506,7 +4513,7 @@ export class HostBrowserManager {
             url: target.url,
             canGoBack: false,
             canGoForward: false,
-            historyDirty: true,
+            historyDirty: target.url !== '' && target.url !== 'about:blank',
             historyRevision: 1,
           });
         }
@@ -4515,7 +4522,11 @@ export class HostBrowserManager {
         this.activeTabId = (this.tabs.keys().next().value as string | undefined) ?? null;
       }
       const tabsToRefresh = [...this.tabs.entries()]
-        .filter(([tid, tab]) => tab.historyDirty || this.tabHistoryRefreshInFlight.has(tid))
+        .filter(
+          ([tid, tab]) =>
+            !this.pendingInitialNavTargets.has(tid) &&
+            (tab.historyDirty || this.tabHistoryRefreshInFlight.has(tid)),
+        )
         .map(([tid]) => tid);
       if (tabsToRefresh.length > 0) {
         await Promise.all(tabsToRefresh.map((tid) => this.refreshTabHistoryFlags(tid)));
@@ -4640,10 +4651,10 @@ export class HostBrowserManager {
         this.tabs.set(targetId, {
           targetId,
           title: '',
-          url: targetUrl,
+          url: 'about:blank',
           canGoBack: false,
           canGoForward: false,
-          historyDirty: true,
+          historyDirty: false,
           historyRevision: 1,
           ownerSessionId,
           ownerClient,
@@ -4654,14 +4665,21 @@ export class HostBrowserManager {
       if (callerOwnerKey) {
         this.lastTargetIdByOwner.set(callerOwnerKey, targetId);
       }
-      const sessionId = await this.waitForTargetSession(targetId);
       if (targetUrl !== 'about:blank') {
-        await this.sendRaw('Page.navigate', { url: targetUrl }, sessionId);
-        const tab = this.tabs.get(targetId);
-        if (tab) {
-          tab.url = targetUrl;
-          this.markTabHistoryDirty(tab);
+        this.pendingInitialNavTargets.add(targetId);
+      }
+      try {
+        const sessionId = await this.waitForTargetSession(targetId);
+        if (targetUrl !== 'about:blank') {
+          await this.sendRaw('Page.navigate', { url: targetUrl }, sessionId);
+          const tab = this.tabs.get(targetId);
+          if (tab) {
+            tab.url = targetUrl;
+            this.markTabHistoryDirty(tab);
+          }
         }
+      } finally {
+        this.pendingInitialNavTargets.delete(targetId);
       }
     }
 
