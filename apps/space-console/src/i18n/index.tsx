@@ -15,6 +15,7 @@ import {
 } from './types';
 import { detectClientHostOs, type ClientHostOs } from '../lib/host-platform';
 import { hubFetch } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 
 export {
   DEFAULT_LOCALE,
@@ -243,12 +244,9 @@ export async function setLocale(
   if (options?.persist) {
     hubPersistedLocale = normalized;
     if (typeof fetch === 'function') {
-      void hubFetch('/api/system/preferences', {
+      void hubMutate('/api/system/preferences', {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ language: normalized }),
-      }).catch(() => {
-        // Non-fatal while booting or offline
+        json: { language: normalized },
       });
     }
   }

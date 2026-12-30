@@ -8,7 +8,7 @@ import {
   type ArtifactSummaryItem,
 } from '../artifacts/artifacts-list-store';
 import { extractFileExtension } from '../lib/file-types';
-import { hubFetch } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 import { normalizeWorkspaceRel } from '../lib/outputs-model';
 import type { LiveWorkspaceOutput } from '../types/activity';
 
@@ -177,35 +177,31 @@ export async function executeBulkOutputsRemoval(params: {
           return;
         }
 
-        const res = await hubFetch(`/api/artifacts/${encodeURIComponent(artId)}`, {
+        const result = await hubMutate<{ ok?: boolean }>(`/api/artifacts/${encodeURIComponent(artId)}`, {
           method: 'DELETE',
+          fallbackError,
+          validate: (body) => Boolean(body && typeof body === 'object' && (body as { ok?: unknown }).ok),
         });
-        const body = (await res.json().catch(() => null)) as {
-          ok?: boolean;
-          error?: string;
-        } | null;
-        if (res.ok && body?.ok) {
+        if (result.ok) {
           succeeded.add(rel);
           deletedArtifactIds.push(artId);
           removeArtifactLocally(artId);
           artifactsMutated = true;
         } else if (!firstError) {
-          firstError = body?.error || fallbackError;
+          firstError = result.status === 0 ? fallbackError : result.error;
         }
         return;
       }
 
-      const res = await hubFetch(`${endpoint}?path=${encodeURIComponent(rel)}`, {
+      const result = await hubMutate<{ ok?: boolean }>(`${endpoint}?path=${encodeURIComponent(rel)}`, {
         method: 'DELETE',
+        fallbackError,
+        validate: (body) => Boolean(body && typeof body === 'object' && (body as { ok?: unknown }).ok),
       });
-      const body = (await res.json().catch(() => null)) as {
-        ok?: boolean;
-        error?: string;
-      } | null;
-      if (res.ok && body?.ok) {
+      if (result.ok) {
         succeeded.add(rel);
       } else if (!firstError) {
-        firstError = body?.error || fallbackError;
+        firstError = result.status === 0 ? fallbackError : result.error;
       }
     } catch {
       if (!firstError) firstError = fallbackError;

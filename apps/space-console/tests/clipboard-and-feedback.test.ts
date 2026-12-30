@@ -598,7 +598,7 @@ test('WlandStage bridges guest clipboard reads through copyTextToClipboard and s
   );
   assert.match(
     stageSrc,
-    /hubFetch\('\/api\/clipboard',\s*\{\s*method:\s*'POST',\s*headers:\s*\{\s*'Content-Type':\s*'image\/png'\s*\},\s*body:\s*pngBlob,?\s*\}\)/,
+    /hubMutate<[^>]+>\('\/api\/clipboard',\s*\{\s*method:\s*'POST',\s*init:\s*\{\s*headers:\s*\{\s*'Content-Type':\s*'image\/png'\s*\},\s*body:\s*pngBlob,?\s*\},?\s*\}\)/,
     'WlandStage must upload pasted PNG images to POST /api/clipboard',
   );
   assert.match(

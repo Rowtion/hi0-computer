@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
-import { hubFetch } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 import {
   shouldUseBootstrapOnReconnect,
   type VoiceBootstrapPhase,
@@ -665,33 +665,30 @@ export function useLiveDuplexVoice(
         }
       };
       lastLivePrewarmRef.current = { key: prewarmKey, at: now };
-      void hubFetch('/api/managed/live/prewarm', {
+      void hubMutate<{
+        ok?: boolean;
+        warmed?: boolean;
+        interactionPrecreated?: boolean;
+      }>('/api/managed/live/prewarm', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        json: {
           ...(sessionId ? { sessionId } : {}),
           model,
           voice,
           ...(opts?.bootstrap ? { bootstrap: true, locale } : {}),
-        }),
-      })
-        .then(async (res) => {
-          if (!res.ok) {
-            clearStampIfCurrent();
-            return;
-          }
-          const data = (await res.json().catch(() => null)) as {
-            ok?: boolean;
-            warmed?: boolean;
-            interactionPrecreated?: boolean;
-          } | null;
-          if (!data || data.ok === false || data.warmed !== true || data.interactionPrecreated !== true) {
-            clearStampIfCurrent();
-          }
-        })
-        .catch(() => {
+        },
+        validate: (data) =>
+          Boolean(
+            data &&
+              typeof data === 'object' &&
+              (data as { warmed?: unknown }).warmed === true &&
+              (data as { interactionPrecreated?: unknown }).interactionPrecreated === true,
+          ),
+      }).then((result) => {
+        if (!result.ok) {
           clearStampIfCurrent();
-        });
+        }
+      });
     },
     [configured, locale, sessionId],
   );

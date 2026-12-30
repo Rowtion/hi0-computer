@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Activity, AlertCircle, Check, FlaskConical, Info, MessageSquareText } from 'lucide-react';
 import { Button, RadioGroup, Switch, useLiveAnnouncer } from '../ui';
 import { useI18n, type MessageKey } from '../i18n';
-import { hubFetch } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 import {
   CLIENT_LIVE_VOICE_IDS,
   patchLiveSubtitleStyle,
@@ -36,16 +36,11 @@ import {
 async function persistLiveVoicePreferences(
   liveVoice: Record<string, unknown>,
 ): Promise<boolean> {
-  try {
-    const res = await hubFetch('/api/system/preferences', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ liveVoice }),
-    });
-    return res.ok;
-  } catch {
-    return false;
-  }
+  const result = await hubMutate('/api/system/preferences', {
+    method: 'PUT',
+    json: { liveVoice },
+  });
+  return result.ok;
 }
 
 const VOICE_LABEL_KEYS: Record<Hi0ClientVoiceId, MessageKey> = {

@@ -35,6 +35,7 @@ import { useKeyedCopyFeedback } from '../lib/clipboard';
 import { formatUserError } from '../lib/error-format';
 import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
 import { hubFetch } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
 import { formatWslRowSub, useWslInstaller } from '../lib/use-wsl-installer';
 import {
@@ -1021,11 +1022,10 @@ export function Hi0Onboarding({
     };
 
     const recheckBootstrap = () => {
-      void hubFetch('/api/system/bootstrap/start', {
+      void hubMutate('/api/system/bootstrap/start', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ forceRetry: true }),
-      }).catch(() => null);
+        json: { forceRetry: true },
+      });
     };
 
     void pollInstaller();
@@ -1171,19 +1171,21 @@ export function Hi0Onboarding({
         await wsl.startInstall();
         return;
       } else if (isAppleEngine) {
-        const res = await hubFetch('/api/system/bootstrap/install-apple-container', { method: 'POST' });
-        const data = (await res.json().catch(() => ({ ok: false }))) as {
+        const res = await hubMutate<{
           ok?: boolean;
           installer?: AppleContainerInstallSnapshot;
           error?: string;
-        };
-        if (data.ok && data.installer) {
-          setAppleInstaller(data.installer);
-          if (data.installer.phase === 'opened' || data.installer.phase === 'error') {
+        }>('/api/system/bootstrap/install-apple-container', {
+          method: 'POST',
+          fallbackError: t('onboarding.os.sError'),
+        });
+        if (res.ok && res.data.ok && res.data.installer) {
+          setAppleInstaller(res.data.installer);
+          if (res.data.installer.phase === 'opened' || res.data.installer.phase === 'error') {
             setEngineBusy(false);
           }
         } else {
-          setEngineError(data.error || t('onboarding.os.sError'));
+          setEngineError(res.ok ? (res.data.error || t('onboarding.os.sError')) : res.error);
           setEngineBusy(false);
         }
       } else {
@@ -1604,16 +1606,8 @@ export function Hi0Onboarding({
       setVoiceKeyError(null);
       setVoiceKeyErrorCode(null);
       try {
-        const keyRes = await hubFetch('/api/gemini/key', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            apiKey: trimmedKey,
-            validate: true,
-            setActive: false,
-          }),
-        });
-        const keyData = (await keyRes.json().catch(() => ({ ok: false }))) as {
+        let errorCode = '';
+        const keyRes = await hubMutate<{
           ok?: boolean;
           code?: string;
           error?: string;
@@ -1622,12 +1616,23 @@ export function Hi0Onboarding({
           storageBackend?: string;
           verifiedAt?: number;
           discoveredModels?: string[];
-        };
-        if (!keyRes.ok || keyData.ok === false) {
+        }>('/api/gemini/key', {
+          method: 'POST',
+          json: {
+            apiKey: trimmedKey,
+            validate: true,
+            setActive: false,
+          },
+          fallbackError: t('onboarding.os.voiceSaveError'),
+          onErrorPayload: (record) => {
+            if (typeof record?.code === 'string') errorCode = record.code;
+          },
+        });
+        if (!keyRes.ok) {
           if (!reconfigureMode) {
             onCancelVoiceBootstrapPrep?.();
           }
-          const code = keyData.code || '';
+          const code = keyRes.status === 0 ? 'NETWORK_ERROR' : errorCode;
           setVoiceKeyErrorCode(code || null);
           if (code === 'INVALID_KEY') {
             setVoiceKeyError(t('onboarding.os.voiceErrInvalidKey'));
@@ -1636,11 +1641,12 @@ export function Hi0Onboarding({
           } else if (code === 'NETWORK_ERROR') {
             setVoiceKeyError(t('onboarding.os.voiceErrNetwork'));
           } else {
-            setVoiceKeyError(keyData.error || t('onboarding.os.voiceSaveError'));
+            setVoiceKeyError(keyRes.error);
           }
           geminiKeyInputRef.current?.focus();
           return;
         }
+        const keyData = keyRes.data;
 
         if (!reconfigureMode) {
           onPrepareVoiceBootstrap?.({ silent });
@@ -1832,16 +1838,8 @@ export function Hi0Onboarding({
     setVoiceKeyError(null);
     setVoiceKeyErrorCode(null);
     try {
-      const res = await hubFetch('/api/gemini/key', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          apiKey: trimmedKey,
-          validate: true,
-          setActive: false,
-        }),
-      });
-      const data = (await res.json().catch(() => ({ ok: false }))) as {
+      let errorCode = '';
+      const res = await hubMutate<{
         ok?: boolean;
         code?: string;
         error?: string;
@@ -1849,9 +1847,20 @@ export function Hi0Onboarding({
         maskedKey?: string;
         storageBackend?: string;
         verifiedAt?: number;
-      };
-      if (!res.ok || data.ok === false) {
-        const code = data.code || '';
+      }>('/api/gemini/key', {
+        method: 'POST',
+        json: {
+          apiKey: trimmedKey,
+          validate: true,
+          setActive: false,
+        },
+        fallbackError: t('onboarding.os.voiceSaveError'),
+        onErrorPayload: (record) => {
+          if (typeof record?.code === 'string') errorCode = record.code;
+        },
+      });
+      if (!res.ok) {
+        const code = res.status === 0 ? 'NETWORK_ERROR' : errorCode;
         setVoiceKeyErrorCode(code || null);
         if (code === 'INVALID_KEY') {
           setVoiceKeyError(t('onboarding.os.voiceErrInvalidKey'));
@@ -1860,10 +1869,11 @@ export function Hi0Onboarding({
         } else if (code === 'NETWORK_ERROR') {
           setVoiceKeyError(t('onboarding.os.voiceErrNetwork'));
         } else {
-          setVoiceKeyError(data.error || t('onboarding.os.voiceSaveError'));
+          setVoiceKeyError(res.error);
         }
         return;
       }
+      const data = res.data;
       setGeminiVaultStatus({
         configured: Boolean(data.configured ?? true),
         maskedKey: data.maskedKey,
@@ -1881,9 +1891,6 @@ export function Hi0Onboarding({
       setEditingVoiceKey(false);
       void refreshManagedStatus();
       onAgentChanged?.();
-    } catch {
-      setVoiceKeyErrorCode('NETWORK_ERROR');
-      setVoiceKeyError(t('onboarding.os.voiceErrNetwork'));
     } finally {
       setSavingVoiceKey(false);
     }
@@ -1897,15 +1904,14 @@ export function Hi0Onboarding({
     stopMicCheck();
     setMicCheckState('idle');
     try {
-      const res = await hubFetch('/api/gemini/key', { method: 'DELETE' });
-      const data = (await res.json().catch(() => ({ ok: false }))) as {
+      const res = await hubMutate<{
         ok?: boolean;
         storageBackend?: string;
-      };
-      if (res.ok && data.ok !== false) {
+      }>('/api/gemini/key', { method: 'DELETE' });
+      if (res.ok) {
         setGeminiVaultStatus({
           configured: false,
-          storageBackend: data.storageBackend,
+          storageBackend: res.data.storageBackend,
         });
         setManagedProbe((prev) =>
           prev ? { ...prev, geminiConfigured: false } : prev,
@@ -1987,11 +1993,10 @@ export function Hi0Onboarding({
     if (!reconfigureMode && !directWakeAllowed) return;
     setConnectingClients(true);
     try {
-      await hubFetch('/api/system/external-agent-access', {
+      await hubMutate('/api/system/external-agent-access', {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: true }),
-      }).catch(() => null);
+        json: { enabled: true },
+      });
       onAgentChanged?.();
     } finally {
       setConnectingClients(false);
@@ -2011,9 +2016,9 @@ export function Hi0Onboarding({
     if (openingClientId) return;
     setOpeningClientId(clientId);
     try {
-      await hubFetch(`/api/mcp/clients/${encodeURIComponent(clientId)}/open`, {
+      await hubMutate(`/api/mcp/clients/${encodeURIComponent(clientId)}/open`, {
         method: 'POST',
-      }).catch(() => null);
+      });
     } finally {
       window.setTimeout(() => {
         setOpeningClientId((prev) => (prev === clientId ? null : prev));
@@ -2036,27 +2041,22 @@ export function Hi0Onboarding({
     try {
       for (const client of pendingSelectedClients) {
         const displayName = BUILTIN_AGENT_META[client.id]?.name ?? client.name;
-        try {
-          const res = await hubFetch(`/api/mcp/clients/${encodeURIComponent(client.id)}/install`, {
-            method: 'POST',
-          });
-          const data = (await res.json().catch(() => ({ ok: false }))) as {
-            ok?: boolean;
-            clients?: HostMcpClientStatus[];
-            users?: McpOsUser[];
-          };
-          if (res.ok && data.ok) {
-            succeededIds.push(client.id);
-            if (Array.isArray(data.clients)) {
-              latestClients = data.clients;
-            }
-            if (Array.isArray(data.users)) {
-              latestUsers = data.users;
-            }
-          } else {
-            failedNames.push(displayName);
+        const res = await hubMutate<{
+          ok?: boolean;
+          clients?: HostMcpClientStatus[];
+          users?: McpOsUser[];
+        }>(`/api/mcp/clients/${encodeURIComponent(client.id)}/install`, {
+          method: 'POST',
+        });
+        if (res.ok && res.data.ok) {
+          succeededIds.push(client.id);
+          if (Array.isArray(res.data.clients)) {
+            latestClients = res.data.clients;
           }
-        } catch {
+          if (Array.isArray(res.data.users)) {
+            latestUsers = res.data.users;
+          }
+        } else {
           failedNames.push(displayName);
         }
       }

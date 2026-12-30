@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { readdirSync, readFileSync } from 'node:fs';
+import { dirname, relative, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { setMcpViewerTokenForTest } from '../src/lib/hub-auth';
@@ -335,4 +335,166 @@ test('ConnectorsSettingsSection, NeedsYouTray, ManagedQuestionCard, App, and Spa
     assert.ok(t('managed.question.submitError', undefined, locale).trim().length > 0);
     assert.ok(t('drawer.needsYou.approvalError', undefined, locale).trim().length > 0);
   }
+});
+
+test('hubMutate supports method/json shorthand, header preservation, function/default fallbackError, onErrorPayload, and refreshTokenOn401', async () => {
+  setMcpViewerTokenForTest('viewer-tok-shorthand');
+  try {
+    // 1. method + json shorthand sets Content-Type: application/json and preserves custom init.headers + viewer token
+    let capturedMethod: string | undefined;
+    let capturedBody: unknown;
+    let capturedContentType: string | null = null;
+    let capturedCustomHeader: string | null = null;
+    let capturedToken: string | null = null;
+    const okRes = await hubMutate<{ ok: true; saved: boolean }>('/api/example', {
+      method: 'PATCH',
+      json: { enabled: true },
+      init: { headers: { 'X-Custom-Header': 'yes' } },
+      fetchImpl: async (_input, init) => {
+        capturedMethod = init?.method;
+        capturedBody = init?.body;
+        const headers = new Headers(init?.headers);
+        capturedContentType = headers.get('Content-Type');
+        capturedCustomHeader = headers.get('X-Custom-Header');
+        capturedToken = headers.get('X-Hi0-Viewer-Token');
+        return jsonResponse({ ok: true, saved: true }, 200);
+      },
+    });
+    assert.deepEqual(okRes, { ok: true, data: { ok: true, saved: true }, status: 200 });
+    assert.equal(capturedMethod, 'PATCH');
+    assert.equal(capturedBody, JSON.stringify({ enabled: true }));
+    assert.equal(capturedContentType, 'application/json');
+    assert.equal(capturedCustomHeader, 'yes');
+    assert.equal(capturedToken, 'viewer-tok-shorthand');
+
+    // 2. Default fallbackError uses `HTTP <status>` for HTTP errors and 'Network error' for empty throws
+    const defaultHttp = await hubMutate('/api/example', {
+      method: 'POST',
+      fetchImpl: async () => new Response('', { status: 503 }),
+    });
+    assert.deepEqual(defaultHttp, { ok: false, error: 'HTTP 503', status: 503 });
+
+    const defaultNet = await hubMutate('/api/example', {
+      method: 'POST',
+      fetchImpl: async () => {
+        throw new Error('');
+      },
+    });
+    assert.deepEqual(defaultNet, { ok: false, error: 'Network error', status: 0 });
+
+    // 3. Function fallbackError receives HTTP status
+    const fnFallback = await hubMutate('/api/example', {
+      method: 'DELETE',
+      fallbackError: (status) => `Failed with ${status}`,
+      fetchImpl: async () => new Response('', { status: 404 }),
+    });
+    assert.deepEqual(fnFallback, { ok: false, error: 'Failed with 404', status: 404 });
+
+    // 4. onErrorPayload receives parsed error payload record + status
+    let capturedRecord: Record<string, unknown> | null = null;
+    let capturedStatus = -1;
+    const payloadErr = await hubMutate('/api/example', {
+      method: 'POST',
+      json: { key: 'bad' },
+      fallbackError: 'Save failed',
+      onErrorPayload: (record, status) => {
+        capturedRecord = record;
+        capturedStatus = status;
+      },
+      fetchImpl: async () =>
+        jsonResponse({ ok: false, code: 'INVALID_KEY', error: 'Bad key' }, 422),
+    });
+    assert.deepEqual(payloadErr, { ok: false, error: 'Bad key', status: 422 });
+    assert.deepEqual(capturedRecord, { ok: false, code: 'INVALID_KEY', error: 'Bad key' });
+    assert.equal(capturedStatus, 422);
+
+    // 5. refreshTokenOn401 invokes host token refresh on HTTP 401
+    const origWindow = (globalThis as { window?: unknown }).window;
+    const postedMessages: unknown[] = [];
+    const fakeParent = {
+      postMessage: (msg: unknown) => {
+        postedMessages.push(msg);
+      },
+    };
+    const fakeWin = {
+      parent: fakeParent,
+      location: { search: '?mcp_embed=1' },
+    };
+    (globalThis as { window?: unknown }).window = fakeWin;
+    try {
+      const unauth = await hubMutate('/api/managed/sessions/s1', {
+        method: 'PATCH',
+        json: { title: 'New' },
+        refreshTokenOn401: true,
+        fetchImpl: async () => jsonResponse({ ok: false, error: 'Unauthorized' }, 401),
+      });
+      assert.deepEqual(unauth, { ok: false, error: 'Unauthorized', status: 401 });
+      assert.equal(postedMessages.length, 1);
+      assert.deepEqual(postedMessages[0], { type: 'hi0-mcp-token-expired' });
+    } finally {
+      (globalThis as { window?: unknown }).window = origWindow;
+    }
+  } finally {
+    setMcpViewerTokenForTest(null);
+  }
+});
+
+test('static regression: no raw hubFetch JSON mutations exist outside hub-mutation.ts and explicit binary allowlist, and artifact-api uses hubMutate', () => {
+  const srcRoot = resolve(consoleRoot, 'src');
+  const walk = (dir: string, out: string[] = []): string[] => {
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const fullPath = resolve(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(fullPath, out);
+      } else if (/\.(ts|tsx)$/.test(ent.name)) {
+        out.push(fullPath);
+      }
+    }
+    return out;
+  };
+
+  // Explicit binary/streaming mutation allowlist:
+  // DataBackupSettingsSection.tsx POST /api/system/backup/export reads res.blob() + Content-Disposition.
+  const ALLOWLIST: ReadonlyArray<{ relPath: string; pathSnippet: string }> = [
+    {
+      relPath: 'settings/DataBackupSettingsSection.tsx',
+      pathSnippet: '/api/system/backup/export',
+    },
+  ];
+
+  const violations: string[] = [];
+  for (const filePath of walk(srcRoot)) {
+    const relPath = relative(srcRoot, filePath).replace(/\\/g, '/');
+    if (relPath === 'lib/hub-mutation.ts') continue;
+    const src = readFileSync(filePath, 'utf8');
+    const re = /\bhubFetch\s*\(/g;
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(src)) !== null) {
+      const windowSlice = src.slice(match.index, match.index + 400);
+      if (!/method\s*:\s*['"`](POST|PUT|PATCH|DELETE)['"`]/i.test(windowSlice)) {
+        continue;
+      }
+      const isAllowlisted = ALLOWLIST.some(
+        (entry) => entry.relPath === relPath && windowSlice.includes(entry.pathSnippet),
+      );
+      if (!isAllowlisted) {
+        const line = src.slice(0, match.index).split('\n').length;
+        violations.push(`${relPath}:${line}`);
+      }
+    }
+  }
+
+  assert.deepEqual(
+    violations,
+    [],
+    `Found raw hubFetch mutations outside hub-mutation.ts and binary allowlist: ${violations.join(', ')}`,
+  );
+
+  // Verify artifact-api.ts delegates to hubMutate and deleted its duplicated helpers
+  const artifactApiSrc = readFileSync(resolve(srcRoot, 'artifacts/artifact-api.ts'), 'utf8');
+  assert.match(artifactApiSrc, /import\s*\{[^}]*\bhubMutate\b[^}]*\}\s*from\s*'\.\.\/lib\/hub-mutation'/);
+  assert.doesNotMatch(artifactApiSrc, /\bfunction\s+makeHttpError\b/);
+  assert.doesNotMatch(artifactApiSrc, /\bfunction\s+makeNetworkError\b/);
+  assert.doesNotMatch(artifactApiSrc, /\bfunction\s+safeHubFetch\b/);
+  assert.doesNotMatch(artifactApiSrc, /\bhubFetch\s*\(/);
 });

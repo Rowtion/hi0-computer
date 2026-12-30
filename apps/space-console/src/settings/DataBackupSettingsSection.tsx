@@ -11,6 +11,7 @@ import { m, useReducedMotion } from 'motion/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useI18n, type MessageKey } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 import { Button, motionTokens, OverlayDialog, useLiveAnnouncer } from '../ui';
 
 export const BACKUP_ERROR_CODE_KEYS: Readonly<Record<string, MessageKey>> = {
@@ -261,30 +262,44 @@ export function DataBackupSettingsSection({
       try {
         const buffer = await file.arrayBuffer();
         if (inspectSeqRef.current !== seq) return;
-        const res = await hubFetch('/api/system/backup/inspect', {
+        let inspectErrorCode: string | undefined;
+        const result = await hubMutate<BackupInspectResponse>('/api/system/backup/inspect', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/octet-stream' },
-          body: buffer,
+          init: {
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: buffer,
+          },
+          fallbackError: t('settings.backup.invalidFallback'),
+          validate: (d) =>
+            Boolean(
+              d &&
+                typeof d === 'object' &&
+                (d as BackupInspectResponse).ok &&
+                (d as BackupInspectResponse).valid &&
+                (d as BackupInspectResponse).counts,
+            ),
+          onErrorPayload: (record) => {
+            if (typeof record.errorCode === 'string') inspectErrorCode = record.errorCode;
+          },
         });
         if (inspectSeqRef.current !== seq) return;
-        const data = (await res.json().catch(() => ({ ok: false }))) as BackupInspectResponse;
-        if (inspectSeqRef.current !== seq) return;
-        if (!res.ok || !data.ok || !data.valid || !data.counts) {
+        if (!result.ok) {
           const msg = resolveBackupErrorMessage(
-            data.errorCode,
+            inspectErrorCode,
             'settings.backup.invalidFallback',
             t,
           );
           setInspectError(msg);
           announce(msg, { politeness: 'assertive' });
         } else {
+          const data = result.data;
           setInspection(data);
           announce(
             t('settings.backup.inspectReady', {
-              conversations: data.counts.conversations,
-              memories: data.counts.memories,
-              connectors: data.counts.connectorConfigs,
-              artifacts: data.counts.artifacts,
+              conversations: data.counts!.conversations,
+              memories: data.counts!.memories,
+              connectors: data.counts!.connectorConfigs,
+              artifacts: data.counts!.artifacts,
             }),
             { politeness: 'polite' },
           );
@@ -311,18 +326,35 @@ export function DataBackupSettingsSection({
 
     try {
       const buffer = await selectedFile.arrayBuffer();
-      const res = await hubFetch('/api/system/backup/restore', {
+      let restoreErrorCode: string | undefined;
+      const result = await hubMutate<BackupRestoreResponse>('/api/system/backup/restore', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream' },
-        body: buffer,
+        init: {
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: buffer,
+        },
+        fallbackError: t('settings.backup.restoreError'),
+        validate: (d) =>
+          Boolean(
+            d &&
+              typeof d === 'object' &&
+              (d as BackupRestoreResponse).ok &&
+              (d as BackupRestoreResponse).restored,
+          ),
+        onErrorPayload: (record) => {
+          if (typeof record.errorCode === 'string') restoreErrorCode = record.errorCode;
+        },
       });
-      const data = (await res.json().catch(() => ({ ok: false }))) as BackupRestoreResponse;
-      if (!res.ok || !data.ok || !data.restored) {
-        const msg = resolveBackupErrorMessage(data.errorCode, 'settings.backup.restoreError', t);
+      if (!result.ok) {
+        const msg = resolveBackupErrorMessage(
+          restoreErrorCode,
+          'settings.backup.restoreError',
+          t,
+        );
         setRestoreError(msg);
         announce(msg, { politeness: 'assertive' });
       } else {
-        setRestoreResult(data);
+        setRestoreResult(result.data);
         announce(t('settings.backup.restoreSuccessTitle'), { politeness: 'polite' });
         void fetchSummary();
         onWorkspaceRestored?.();

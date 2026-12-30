@@ -16,6 +16,7 @@ import { useI18n } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
 import { formatUserError, type FormattedUserError } from '../lib/error-format';
 import { hubFetch } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 import {
   applyMcpClientsPayload,
   cachePendingCustomToken,
@@ -112,16 +113,18 @@ export function ExternalAgentAccessRow({
     setSaving(true);
     setError(null);
     try {
-      const res = await hubFetch('/api/system/external-agent-access', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: next }),
-      });
-      const data = (await res.json().catch(() => null)) as ExternalAgentAccessResponse | null;
-      if (!res.ok || !data?.ok) {
+      const result = await hubMutate<ExternalAgentAccessResponse>(
+        '/api/system/external-agent-access',
+        {
+          method: 'PUT',
+          json: { enabled: next },
+          validate: (d) => Boolean(d && typeof d === 'object' && (d as { ok?: unknown }).ok),
+        },
+      );
+      if (!result.ok) {
         setEnabled(prev);
         setError(
-          formatUserError(data?.error || `HTTP ${res.status}`, {
+          formatUserError(result.error, {
             fallbackMessage: t('settings.externalAgent.toggleError'),
             locale,
             context: 'connection',
@@ -129,22 +132,13 @@ export function ExternalAgentAccessRow({
         );
         return;
       }
-      if (typeof data.enabled === 'boolean') {
-        setEnabled(data.enabled);
+      if (typeof result.data.enabled === 'boolean') {
+        setEnabled(result.data.enabled);
       }
-      if (typeof data.endpoint === 'string' && data.endpoint.trim()) {
-        setEndpoint(data.endpoint.trim());
+      if (typeof result.data.endpoint === 'string' && result.data.endpoint.trim()) {
+        setEndpoint(result.data.endpoint.trim());
       }
       onChanged?.();
-    } catch (err) {
-      setEnabled(prev);
-      setError(
-        formatUserError(err, {
-          fallbackMessage: t('settings.externalAgent.toggleError'),
-          locale,
-          context: 'connection',
-        }),
-      );
     } finally {
       setSaving(false);
     }
@@ -169,21 +163,30 @@ export function ExternalAgentAccessRow({
         pendingUserIdRef.current = existingSettingsUser.id;
         return existingCached;
       }
-      const rotateRes = await hubFetch(
+      const rotateResult = await hubMutate<UserTokenResponse>(
         `/api/users/${encodeURIComponent(existingSettingsUser.id)}/rotate-token`,
-        { method: 'POST' },
+        {
+          method: 'POST',
+          validate: (d) =>
+            Boolean(
+              d &&
+                typeof d === 'object' &&
+                (d as { ok?: unknown }).ok &&
+                (d as { token?: unknown }).token,
+            ),
+        },
       );
-      const rotateData = (await rotateRes.json().catch(() => null)) as UserTokenResponse | null;
-      if (!rotateRes.ok || !rotateData?.ok || !rotateData.token) {
-        throw new Error(rotateData?.error || `HTTP ${rotateRes.status}`);
+      if (!rotateResult.ok) {
+        throw new Error(rotateResult.error);
       }
-      cachePendingCustomToken(existingSettingsUser.id, rotateData.token);
+      const rotateData = rotateResult.data;
+      cachePendingCustomToken(existingSettingsUser.id, rotateData.token!);
       pendingUserIdRef.current = existingSettingsUser.id;
       if (Array.isArray(rotateData.users)) {
         applyMcpClientsPayload({ users: rotateData.users });
       }
       onChanged?.();
-      return rotateData.token;
+      return rotateData.token!;
     }
 
     // 3. Create the dedicated Settings user if it doesn't exist yet; otherwise provision a fresh
@@ -191,60 +194,82 @@ export function ExternalAgentAccessRow({
     const createBody = existingSettingsUser
       ? { autoName: true }
       : { id: SETTINGS_MCP_USER_ID, displayName: SETTINGS_MCP_DISPLAY_NAME };
-    const createRes = await hubFetch('/api/users', {
+    const createResult = await hubMutate<UserTokenResponse>('/api/users', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(createBody),
+      json: createBody,
+      validate: (d) =>
+        Boolean(
+          d &&
+            typeof d === 'object' &&
+            (d as { ok?: unknown }).ok &&
+            (d as { user?: unknown }).user,
+        ),
     });
-    const createData = (await createRes.json().catch(() => null)) as UserTokenResponse | null;
-    if (!createRes.ok || !createData?.ok || !createData.user) {
-      throw new Error(createData?.error || `HTTP ${createRes.status}`);
+    if (!createResult.ok) {
+      throw new Error(createResult.error);
     }
+    const createData = createResult.data;
     if (Array.isArray(createData.users)) {
       applyMcpClientsPayload({ users: createData.users });
     }
     if (createData.token) {
-      cachePendingCustomToken(createData.user.id, createData.token);
-      pendingUserIdRef.current = createData.user.id;
+      cachePendingCustomToken(createData.user!.id, createData.token);
+      pendingUserIdRef.current = createData.user!.id;
       onChanged?.();
       return createData.token;
     }
 
     // User already existed before the local store synced: rotate only if unconnected, else create fresh slot.
-    if (!createData.user.lastSeenAt) {
-      const rotateRes = await hubFetch(
-        `/api/users/${encodeURIComponent(createData.user.id)}/rotate-token`,
-        { method: 'POST' },
+    if (!createData.user!.lastSeenAt) {
+      const rotateResult = await hubMutate<UserTokenResponse>(
+        `/api/users/${encodeURIComponent(createData.user!.id)}/rotate-token`,
+        {
+          method: 'POST',
+          validate: (d) =>
+            Boolean(
+              d &&
+                typeof d === 'object' &&
+                (d as { ok?: unknown }).ok &&
+                (d as { token?: unknown }).token,
+            ),
+        },
       );
-      const rotateData = (await rotateRes.json().catch(() => null)) as UserTokenResponse | null;
-      if (!rotateRes.ok || !rotateData?.ok || !rotateData.token) {
-        throw new Error(rotateData?.error || `HTTP ${rotateRes.status}`);
+      if (!rotateResult.ok) {
+        throw new Error(rotateResult.error);
       }
-      cachePendingCustomToken(createData.user.id, rotateData.token);
-      pendingUserIdRef.current = createData.user.id;
+      const rotateData = rotateResult.data;
+      cachePendingCustomToken(createData.user!.id, rotateData.token!);
+      pendingUserIdRef.current = createData.user!.id;
       if (Array.isArray(rotateData.users)) {
         applyMcpClientsPayload({ users: rotateData.users });
       }
       onChanged?.();
-      return rotateData.token;
+      return rotateData.token!;
     }
 
-    const fallbackRes = await hubFetch('/api/users', {
+    const fallbackResult = await hubMutate<UserTokenResponse>('/api/users', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ autoName: true }),
+      json: { autoName: true },
+      validate: (d) =>
+        Boolean(
+          d &&
+            typeof d === 'object' &&
+            (d as { ok?: unknown }).ok &&
+            (d as { user?: unknown }).user &&
+            (d as { token?: unknown }).token,
+        ),
     });
-    const fallbackData = (await fallbackRes.json().catch(() => null)) as UserTokenResponse | null;
-    if (!fallbackRes.ok || !fallbackData?.ok || !fallbackData.user || !fallbackData.token) {
-      throw new Error(fallbackData?.error || `HTTP ${fallbackRes.status}`);
+    if (!fallbackResult.ok) {
+      throw new Error(fallbackResult.error);
     }
-    cachePendingCustomToken(fallbackData.user.id, fallbackData.token);
-    pendingUserIdRef.current = fallbackData.user.id;
+    const fallbackData = fallbackResult.data;
+    cachePendingCustomToken(fallbackData.user!.id, fallbackData.token!);
+    pendingUserIdRef.current = fallbackData.user!.id;
     if (Array.isArray(fallbackData.users)) {
       applyMcpClientsPayload({ users: fallbackData.users });
     }
     onChanged?.();
-    return fallbackData.token;
+    return fallbackData.token!;
   };
 
   const handleCopySnippet = async (format: SettingsMcpSnippetFormat) => {
