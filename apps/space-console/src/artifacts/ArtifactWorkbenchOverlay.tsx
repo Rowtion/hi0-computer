@@ -10,6 +10,7 @@ import {
   useEscapeLayer,
 } from '../lib/escape-stack';
 import { Alert, Button, ChromeButton, EmptyState, InertLayer, Input } from '../ui';
+import { createRafCoalescer } from '../window-layout';
 import {
   ARTIFACT_IFRAME_ALLOW,
   deleteArtifactById,
@@ -149,14 +150,23 @@ function ArtifactWorkbenchOverlayBody({
   useEffect(() => {
     const el = bodyRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
-    const sync = () => {
-      const w = el.getBoundingClientRect().width;
-      if (w > 0) setBodyWidth(w);
+    const applyWidth = (width: number) => {
+      if (width > 0) {
+        setBodyWidth((prev) => (prev === width ? prev : width));
+      }
     };
-    sync();
-    const ro = new ResizeObserver(sync);
+    applyWidth(el.getBoundingClientRect().width);
+    const widthCoalescer = createRafCoalescer<number>(applyWidth);
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      if (!entry) return;
+      widthCoalescer.schedule(entry.contentRect.width);
+    });
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      widthCoalescer.cancel();
+      ro.disconnect();
+    };
   }, []);
 
   const cancelTitleRename = useCallback(() => {

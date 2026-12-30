@@ -28,6 +28,7 @@
 .hi0-syswin[data-interacting='true'] {
   user-select: none;
   transition: none;
+  will-change: transform;
 }
 
 .hi0-syswin[data-interacting='true'] .hi0-syswin__body {

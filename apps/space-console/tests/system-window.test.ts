@@ -4,6 +4,7 @@ import { register } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import type { RafScheduler } from '../src/window-layout';
 
 const assetLoaderSource = `
 export async function load(url, context, nextLoad) {
@@ -358,4 +359,110 @@ test('SystemWindow invokes onFocus once per titlebar or resize pointer press and
     /onFocus=\{\(\)\s*=>\s*focusSystemWindow\(/,
     'App.tsx must pass memoized onFocus callbacks instead of inline arrows to system windows',
   );
+});
+
+test('SystemWindow coalesces drag with translate3d, coalesces resize & window resize, cleans up listeners on unmount/close, and scopes will-change to interacting state', async () => {
+  const { createRafCoalescer } = await import('../src/window-layout');
+  const { computeSystemWindowWorkArea, clampSystemWindowRect } = await import(
+    '../src/components/SystemWindow'
+  );
+
+  // 1. Verify rAF coalescing + translate3d clamping across a 4-moves-per-frame burst
+  let nextRafId = 1;
+  const queued = new Map<number, FrameRequestCallback>();
+  let canceledCount = 0;
+  const scheduler: RafScheduler = {
+    requestAnimationFrame(cb) {
+      const id = nextRafId++;
+      queued.set(id, cb);
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      if (queued.delete(id)) canceledCount += 1;
+    },
+  };
+  const stepFrame = () => {
+    const entries = Array.from(queued.entries());
+    queued.clear();
+    for (const [, cb] of entries) cb(16.67);
+  };
+
+  const workArea = computeSystemWindowWorkArea({ viewportWidth: 1440, viewportHeight: 900 });
+  const origin = { x: 200, y: 120, width: 800, height: 500 };
+  const transforms: string[] = [];
+  let latestRect = origin;
+
+  const dragCoalescer = createRafCoalescer<{ clientX: number; clientY: number }>(
+    ({ clientX, clientY }) => {
+      const next = clampSystemWindowRect(
+        {
+          x: origin.x + (clientX - 300),
+          y: origin.y + (clientY - 140),
+          width: origin.width,
+          height: origin.height,
+        },
+        workArea,
+        520,
+        380,
+      );
+      latestRect = next;
+      transforms.push(`translate3d(${next.x - origin.x}px, ${next.y - origin.y}px, 0)`);
+    },
+    scheduler,
+  );
+
+  // Burst of 4 pointermove events in a single frame -> 1 transform write
+  dragCoalescer.schedule({ clientX: 310, clientY: 145 });
+  dragCoalescer.schedule({ clientX: 325, clientY: 155 });
+  dragCoalescer.schedule({ clientX: 340, clientY: 165 });
+  dragCoalescer.schedule({ clientX: 360, clientY: 180 });
+  assert.equal(transforms.length, 0);
+  stepFrame();
+  assert.deepEqual(transforms, ['translate3d(60px, 40px, 0)']);
+  assert.deepEqual(latestRect, { x: 260, y: 160, width: 800, height: 500 });
+
+  // Pending move flushed on pointerup
+  dragCoalescer.schedule({ clientX: 2000, clientY: -500 });
+  assert.equal(dragCoalescer.flush(), true);
+  assert.equal(canceledCount, 1);
+  assert.equal(latestRect.x, workArea.x + workArea.width - origin.width);
+  assert.equal(latestRect.y, workArea.y);
+
+  // Pending move canceled cleanly on mid-drag unmount/Escape
+  dragCoalescer.schedule({ clientX: 400, clientY: 200 });
+  dragCoalescer.cancel();
+  assert.equal(queued.size, 0);
+  const countBeforeStep = transforms.length;
+  stepFrame();
+  assert.equal(transforms.length, countBeforeStep);
+
+  // 2. Verify SystemWindow.tsx source wiring for rAF coalescing, translate3d, activePointerCleanupRef, and window resize coalescing
+  const sysWinSrc = readFileSync(resolve(consoleRoot, 'src/components/SystemWindow.tsx'), 'utf8');
+  assert.match(sysWinSrc, /import\s*\{\s*createRafCoalescer\s*\}\s*from\s*'\.\.\/window-layout'/);
+  assert.match(sysWinSrc, /const activePointerCleanupRef = useRef<\(\(\) => void\) \| null>\(null\)/);
+  assert.match(sysWinSrc, /activePointerCleanupRef\.current\?\.\(\)/);
+  assert.match(sysWinSrc, /winEl\.style\.transform\s*=\s*`translate3d\(\$\{tx\}px,\s*\$\{ty\}px,\s*0\)`/);
+  assert.match(sysWinSrc, /winEl\.style\.transform\s*=\s*''/);
+  assert.match(sysWinSrc, /const resizeCoalescer = createRafCoalescer<void>/);
+  assert.match(sysWinSrc, /resizeCoalescer\.cancel\(\)/);
+
+  // 3. Verify system-window.css promotes with will-change: transform ONLY while data-interacting='true'
+  const sysWinCss = readFileSync(resolve(consoleRoot, 'src/components/system-window.css'), 'utf8');
+  const interactingRule = sysWinCss.match(/\.hi0-syswin\[data-interacting='true'\]\s*\{[^}]*\}/);
+  assert.ok(interactingRule, 'system-window.css must style .hi0-syswin[data-interacting="true"]');
+  assert.match(interactingRule[0], /will-change:\s*transform;/);
+  const baseRule = sysWinCss.match(/\.hi0-syswin\s*\{[^}]*\}/);
+  assert.ok(baseRule, 'system-window.css must define .hi0-syswin');
+  assert.doesNotMatch(baseRule[0], /will-change\s*:/, 'idle .hi0-syswin must not hold will-change GPU memory');
+
+  // 4. Verify ArtifactWorkbenchOverlay coalesces ResizeObserver with entry.contentRect.width and skips unchanged widths
+  const workbenchSrc = readFileSync(
+    resolve(consoleRoot, 'src/artifacts/ArtifactWorkbenchOverlay.tsx'),
+    'utf8',
+  );
+  assert.match(workbenchSrc, /import\s*\{\s*createRafCoalescer\s*\}\s*from\s*'\.\.\/window-layout'/);
+  assert.match(workbenchSrc, /const widthCoalescer = createRafCoalescer<number>/);
+  assert.match(workbenchSrc, /widthCoalescer\.schedule\(entry\.contentRect\.width\)/);
+  assert.match(workbenchSrc, /setBodyWidth\(\(prev\)\s*=>\s*\(prev === width \? prev : width\)\)/);
+  assert.match(workbenchSrc, /widthCoalescer\.cancel\(\)/);
 });
