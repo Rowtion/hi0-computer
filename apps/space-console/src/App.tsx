@@ -3616,8 +3616,8 @@ export function App() {
   }, [persistVoiceBootstrapCompletion, voiceBootstrapRuntime.ready, waylandReady]);
 
   const handleStartVoiceBootstrap = useCallback(
-    (opts: { runtimeReady: boolean; silent?: boolean; skipLiveVoice?: boolean }) => {
-      if (!spaceInitializedRef.current) return;
+    (opts: { runtimeReady: boolean; silent?: boolean; skipLiveVoice?: boolean }): boolean => {
+      if (!spaceInitializedRef.current) return false;
       const readyNow = Boolean(opts.runtimeReady || waylandReady);
       setVoiceBootstrapRuntime({ ready: readyNow, percent: readyNow ? 100 : 12 });
       setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
@@ -3650,6 +3650,7 @@ export function App() {
       void refreshMcpClients();
       void refreshStatus();
       void managedActions.refreshStatus();
+      return true;
     },
     [managedActions, refreshStatus, setOsOnboardingOpen, waylandReady],
   );
@@ -5975,6 +5976,7 @@ export function App() {
                 return managedActions.refreshStatus();
               }}
               onComplete={() => {
+                if (!onboardingStepReq.reconfigure && !spaceInitializedRef.current) return;
                 if (shouldPersistOnboardingCompletion({ reconfigureMode: onboardingStepReq.reconfigure, waylandReady, bootstrapRuntimeReady: voiceBootstrapRuntime.ready })) {
                   try { localStorage.setItem('hi0.onboarding.v1.done', 'true'); } catch { /* Ignore */ }
                   void hubFetch('/api/space/voice-bootstrap/complete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ completedAt: new Date().toISOString() }) }).catch(() => null);
@@ -5991,6 +5993,7 @@ export function App() {
                 }
                 setDesktopRevealing(true);
                 window.setTimeout(() => setDesktopRevealing(false), 640);
+                setOnboardingDefaultDir(null);
                 setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
                 setOsOnboardingOpen(false);
                 void refreshMcpClients();
@@ -6006,6 +6009,7 @@ export function App() {
               onStartVoiceBootstrap={handleStartVoiceBootstrap}
               onHeroOrbSlotChange={setOnboardingHeroSlot}
               onStartVoiceSession={() => {
+                if (!onboardingStepReq.reconfigure && !spaceInitializedRef.current) return;
                 if (
                   shouldPersistOnboardingCompletion({
                     reconfigureMode: onboardingStepReq.reconfigure,
@@ -6021,6 +6025,7 @@ export function App() {
                 }
                 setDesktopRevealing(true);
                 window.setTimeout(() => setDesktopRevealing(false), 640);
+                setOnboardingDefaultDir(null);
                 setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
                 setOsOnboardingOpen(false);
                 void refreshMcpClients();

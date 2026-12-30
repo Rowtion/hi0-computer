@@ -613,36 +613,49 @@ test('runDirectWakeWithGeminiActivation prepares audio synchronously before awai
   ]);
 });
 
-test('Hi0Onboarding gates all four Act 0 exits on ensureSpaceInitialized, shows wsError in Act 0 footer, and App.tsx guards dismissal', () => {
+test('Hi0Onboarding gates all four Act 0 exits on ensureSpaceInitialized via runCoordinatedExit, shows wsError in Act 0 footer, and App.tsx guards dismissal', () => {
   const onboardingSrc = readFileSync(ONBOARDING_SRC_PATH, 'utf8');
+  const coordinatorSrc = readFileSync(resolve(__dirname, '../src/onboarding/exit-coordinator.ts'), 'utf8');
   const appSrc = readFileSync(resolve(__dirname, '../src/App.tsx'), 'utf8');
+
+  // Shared coordinator awaits ensureSpaceInitialized and cancels prepared audio on failure
+  assert.ok(coordinatorSrc.includes('await ensureSpaceInitialized()'));
+  assert.ok(coordinatorSrc.includes('onCancelVoiceBootstrapPrep?.()'));
+  const coordIdx = onboardingSrc.indexOf('const runCoordinatedExit = useCallback(');
+  const enterIdx = onboardingSrc.indexOf('const handleEnterDesktop = useCallback(', coordIdx);
+  assert.ok(coordIdx >= 0 && enterIdx > coordIdx);
+  const coordBody = onboardingSrc.slice(coordIdx, enterIdx);
+  assert.ok(coordBody.includes('executeOnboardingExit('));
+  assert.ok(coordBody.includes('ensureSpaceInitialized'));
+  assert.ok(coordBody.includes('onCancelVoiceBootstrapPrep'));
 
   // 1. handleAct0BrainSaved
   const brainSavedIdx = onboardingSrc.indexOf('const handleAct0BrainSaved = useCallback(');
   const skipAct0Idx = onboardingSrc.indexOf('const handleSkipAct0 = useCallback(', brainSavedIdx);
   assert.ok(brainSavedIdx >= 0 && skipAct0Idx > brainSavedIdx);
   const brainSavedBody = onboardingSrc.slice(brainSavedIdx, skipAct0Idx);
-  assert.ok(brainSavedBody.includes('await ensureSpaceInitialized()'));
-  assert.ok(brainSavedBody.includes('onCancelVoiceBootstrapPrep?.()'));
+  assert.ok(brainSavedBody.includes('runCoordinatedExit('));
+  assert.ok(brainSavedBody.includes('cancelVoicePrepOnFailure: true'));
 
   // 2. handleSkipAct0
   const verifyIdx = onboardingSrc.indexOf('const handleVerifyGeminiKeyAndWake = useCallback(', skipAct0Idx);
   assert.ok(verifyIdx > skipAct0Idx);
   const skipAct0Body = onboardingSrc.slice(skipAct0Idx, verifyIdx);
-  assert.ok(skipAct0Body.includes('await ensureSpaceInitialized()'));
-  assert.ok(skipAct0Body.includes('onCancelVoiceBootstrapPrep?.()'));
+  assert.ok(skipAct0Body.includes('runCoordinatedExit('));
+  assert.ok(skipAct0Body.includes('cancelVoicePrepOnFailure: true'));
 
   // 3. handleVerifyGeminiKeyAndWake
   const directWakeIdx = onboardingSrc.indexOf('const handleDirectWakeClick = useCallback(', verifyIdx);
   assert.ok(directWakeIdx > verifyIdx);
   const verifyBody = onboardingSrc.slice(verifyIdx, directWakeIdx);
-  assert.ok(verifyBody.includes('await ensureSpaceInitialized()'));
-  assert.ok(verifyBody.includes('onCancelVoiceBootstrapPrep?.()'));
+  assert.ok(verifyBody.includes('runCoordinatedExit('));
+  assert.ok(verifyBody.includes('cancelVoicePrepOnFailure: true'));
 
   // 4. handleDirectWakeClick
   const saveVoiceIdx = onboardingSrc.indexOf('const handleSaveVoiceAndEnter = useCallback(', directWakeIdx);
   assert.ok(saveVoiceIdx > directWakeIdx);
   const directWakeBody = onboardingSrc.slice(directWakeIdx, saveVoiceIdx);
+  assert.ok(directWakeBody.includes('runCoordinatedExit('));
   assert.ok(directWakeBody.includes('ensureSpaceInitialized'));
   assert.ok(directWakeBody.includes('spaceInitialized:'));
 
@@ -663,5 +676,6 @@ test('Hi0Onboarding gates all four Act 0 exits on ensureSpaceInitialized, shows 
   const replayVoiceIdx = appSrc.indexOf('const handleReplayVoiceBootstrap = useCallback(', startVoiceIdx);
   assert.ok(startVoiceIdx >= 0 && replayVoiceIdx > startVoiceIdx);
   const startVoiceBody = appSrc.slice(startVoiceIdx, replayVoiceIdx);
+  assert.ok(startVoiceBody.includes('if (!spaceInitializedRef.current) return false;'));
   assert.ok(startVoiceBody.includes('if (!spaceInitializedRef.current) return;'));
 });

@@ -3531,18 +3531,18 @@ test('Act 0 onboarding exposes multi-provider selector, Gemini fast path, keyles
   );
   const onCompleteIdx = appSrc.indexOf('onComplete={() => {');
   assert.ok(onCompleteIdx >= 0);
-  const onCompleteSlice = appSrc.slice(onCompleteIdx, onCompleteIdx + 700);
+  const onCompleteSlice = appSrc.slice(onCompleteIdx, onCompleteIdx + 850);
   assert.ok(onCompleteSlice.includes("localStorage.setItem('hi0.onboarding.v1.done', 'true')"));
   assert.ok(onCompleteSlice.includes('stripOnboardingQueryParam'));
 
-  // 5. Hi0Onboarding wires Act 0 non-Gemini saves through directWakeAllowed / abyss silent bootstrap or handleEnterDesktop
+  // 5. Hi0Onboarding wires Act 0 non-Gemini saves through directWakeAllowed and the shared space-gated exit coordinator
   const onboardingSrc = readFileSync(resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'), 'utf8');
   const act0SavedIdx = onboardingSrc.indexOf('const handleAct0BrainSaved = useCallback(');
   assert.ok(act0SavedIdx >= 0);
   const act0SavedSlice = onboardingSrc.slice(act0SavedIdx, act0SavedIdx + 1400);
   assert.ok(act0SavedSlice.includes('await awaitAgentChangedRefresh(onAgentChanged)'));
   assert.ok(act0SavedSlice.includes('!directWakeAllowed'));
-  assert.ok(act0SavedSlice.includes('handleEnterDesktop()'));
+  assert.ok(act0SavedSlice.includes('runCoordinatedExit('));
 
   resetManagedAgentStoreForTest();
 });

@@ -1102,13 +1102,20 @@ test('External MCP and BYOK onboarding exits block on unready checks/errors, rou
   const modelSysSrc = readFileSync(resolve(SRC, 'onboarding/OnboardingModelSystemStep.tsx'), 'utf8');
   const appSrc = readFileSync(resolve(SRC, 'App.tsx'), 'utf8');
 
-  const enterIdx = onboardingSrc.indexOf('const handleEnterDesktop = useCallback(');
-  assert.ok(enterIdx >= 0);
-  const enterSlice = onboardingSrc.slice(enterIdx, enterIdx + 700);
-  assert.ok(enterSlice.includes('resolveOnboardingExitAction('));
-  assert.ok(enterSlice.includes("if (exitAction === 'block') return;"));
-  assert.ok(enterSlice.includes("if (exitAction === 'abyss' && onStartVoiceBootstrap)"));
-  assert.ok(enterSlice.includes('onStartVoiceBootstrap({ runtimeReady: false, silent: true, skipLiveVoice: true })'));
+  const coordIdx = onboardingSrc.indexOf('const runCoordinatedExit = useCallback(');
+  const enterIdx = onboardingSrc.indexOf('const handleEnterDesktop = useCallback(', coordIdx);
+  assert.ok(coordIdx >= 0 && enterIdx > coordIdx);
+  const coordSlice = onboardingSrc.slice(coordIdx, enterIdx);
+  assert.ok(coordSlice.includes('executeOnboardingExit('));
+  assert.ok(coordSlice.includes('ensureSpaceInitialized'));
+  const enterSlice = onboardingSrc.slice(enterIdx, enterIdx + 300);
+  assert.ok(enterSlice.includes('runCoordinatedExit('));
+  assert.ok(enterSlice.includes('silent: true'));
+  assert.ok(enterSlice.includes('skipLiveVoice: true'));
+  const exitCoordinatorSrc = readFileSync(resolve(SRC, 'onboarding/exit-coordinator.ts'), 'utf8');
+  assert.ok(exitCoordinatorSrc.includes('resolveOnboardingExitAction('));
+  assert.ok(exitCoordinatorSrc.includes("if (baseAction === 'block')"));
+  assert.ok(exitCoordinatorSrc.includes("if (exitAction === 'abyss' && onStartVoiceBootstrap)"));
 
   const extIdx = onboardingSrc.indexOf('const handleUseExternalAgentEnter = useCallback(');
   assert.ok(extIdx >= 0);
