@@ -5,6 +5,11 @@ import { dirname, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { RafScheduler } from '../src/window-layout';
+import {
+  findChromiumBinary,
+  launchHeadlessChromium,
+  startIsolatedViteServer,
+} from './chromium-harness';
 
 const assetLoaderSource = `
 export async function load(url, context, nextLoad) {
@@ -465,4 +470,556 @@ test('SystemWindow coalesces drag with translate3d, coalesces resize & window re
   assert.match(workbenchSrc, /widthCoalescer\.schedule\(entry\.contentRect\.width\)/);
   assert.match(workbenchSrc, /setBodyWidth\(\(prev\)\s*=>\s*\(prev === width \? prev : width\)\)/);
   assert.match(workbenchSrc, /widthCoalescer\.cancel\(\)/);
+});
+
+test('canSystemWindowHandleEscape respects activeElement owner and system-window.css defines :focus-visible outline', async () => {
+  const { canSystemWindowHandleEscape } = await import('../src/components/SystemWindow');
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  try {
+    const body = { nodeName: 'BODY' };
+    const docEl = { nodeName: 'HTML' };
+    const makeNode = (ownerId: string | null) => ({
+      closest(sel: string) {
+        if (sel === '[data-system-window]' && ownerId) {
+          return {
+            getAttribute(attr: string) {
+              return attr === 'data-system-window' ? ownerId : null;
+            },
+          };
+        }
+        return null;
+      },
+    });
+
+    let activeElement: unknown = body;
+    (globalThis as { document?: unknown }).document = {
+      body,
+      documentElement: docEl,
+      get activeElement() {
+        return activeElement;
+      },
+    };
+
+    // Body focus falls back to topmost open window (vacuously true when <= 1 tracked)
+    assert.equal(canSystemWindowHandleEscape('settings'), true);
+
+    // Focus inside settings lets only settings handle Escape
+    activeElement = makeNode('settings');
+    assert.equal(canSystemWindowHandleEscape('settings'), true);
+    assert.equal(canSystemWindowHandleEscape('artifacts-library'), false);
+
+    // Focus inside guest surface or shell rail blocks all SystemWindows from consuming Escape
+    activeElement = makeNode(null);
+    assert.equal(canSystemWindowHandleEscape('settings'), false);
+    assert.equal(canSystemWindowHandleEscape('artifacts-library'), false);
+  } finally {
+    if (prevDocument === undefined) {
+      delete (globalThis as { document?: unknown }).document;
+    } else {
+      (globalThis as { document?: unknown }).document = prevDocument;
+    }
+  }
+
+  const syswinCss = readFileSync(resolve(consoleRoot, 'src/components/system-window.css'), 'utf8');
+  assert.match(syswinCss, /\.hi0-syswin:focus-visible\s*\{[\s\S]*?outline:/);
+  assert.match(syswinCss, /\.hi0-syswin:focus:not\(:focus-visible\)\s*\{[\s\S]*?outline:\s*none;/);
+});
+
+class SimpleCdpClient {
+  private ws: WebSocket;
+  private nextId = 1;
+  private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+
+  private constructor(ws: WebSocket) {
+    this.ws = ws;
+    ws.addEventListener('message', (ev) => {
+      const msg = JSON.parse(String(ev.data)) as {
+        id?: number;
+        result?: unknown;
+        error?: { message?: string };
+      };
+      if (typeof msg.id === 'number') {
+        const entry = this.pending.get(msg.id);
+        if (entry) {
+          this.pending.delete(msg.id);
+          if (msg.error) {
+            entry.reject(new Error(msg.error.message || 'CDP error'));
+          } else {
+            entry.resolve(msg.result);
+          }
+        }
+      }
+    });
+  }
+
+  static async connect(wsUrl: string): Promise<SimpleCdpClient> {
+    const ws = new WebSocket(wsUrl);
+    await new Promise<void>((res, rej) => {
+      const timer = setTimeout(() => rej(new Error('CDP WebSocket connect timeout')), 10_000);
+      ws.addEventListener('open', () => {
+        clearTimeout(timer);
+        res();
+      });
+      ws.addEventListener('error', (err) => {
+        clearTimeout(timer);
+        rej(new Error(`CDP WebSocket error: ${String(err)}`));
+      });
+    });
+    return new SimpleCdpClient(ws);
+  }
+
+  send<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
+    const id = this.nextId++;
+    return new Promise<T>((res, rej) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        rej(new Error(`CDP command timed out: ${method}`));
+      }, 15_000);
+      this.pending.set(id, {
+        resolve: (v) => {
+          clearTimeout(timer);
+          res(v as T);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          rej(e);
+        },
+      });
+      this.ws.send(JSON.stringify({ id, method, params: params ?? {} }));
+    });
+  }
+
+  async eval<T = unknown>(expression: string): Promise<T> {
+    const res = await this.send<{
+      result?: { value?: T };
+      exceptionDetails?: { text?: string; exception?: { description?: string } };
+    }>('Runtime.evaluate', {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (res.exceptionDetails) {
+      throw new Error(
+        res.exceptionDetails.exception?.description ||
+          res.exceptionDetails.text ||
+          'Runtime.evaluate exception',
+      );
+    }
+    return res.result?.value as T;
+  }
+
+  async pressKey(key: 'Tab' | 'Escape' | 'Enter' | ' ', shiftKey = false): Promise<void> {
+    const keyMap: Record<'Tab' | 'Escape' | 'Enter' | ' ', { code: string; keyCode: number; text?: string }> = {
+      Tab: { code: 'Tab', keyCode: 9 },
+      Escape: { code: 'Escape', keyCode: 27 },
+      Enter: { code: 'Enter', keyCode: 13, text: '\r' },
+      ' ': { code: 'Space', keyCode: 32, text: ' ' },
+    };
+    const info = keyMap[key];
+    const modifiers = shiftKey ? 8 : 0;
+    await this.send('Input.dispatchKeyEvent', {
+      type: key === 'Enter' || key === ' ' ? 'keyDown' : 'rawKeyDown',
+      key,
+      code: info.code,
+      windowsVirtualKeyCode: info.keyCode,
+      nativeVirtualKeyCode: info.keyCode,
+      modifiers,
+      text: info.text,
+    });
+    await this.send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key,
+      code: info.code,
+      windowsVirtualKeyCode: info.keyCode,
+      nativeVirtualKeyCode: info.keyCode,
+      modifiers,
+    });
+  }
+
+  async clickCenter(selector: string): Promise<void> {
+    const rect = await this.eval<{ x: number; y: number } | null>(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return null;
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    assert.ok(rect, `Expected visible element matching ${selector}`);
+    await this.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: rect.x,
+      y: rect.y,
+      button: 'none',
+      buttons: 0,
+    });
+    await this.send('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x: rect.x,
+      y: rect.y,
+      button: 'left',
+      buttons: 1,
+      clickCount: 1,
+    });
+    await this.send('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x: rect.x,
+      y: rect.y,
+      button: 'left',
+      buttons: 0,
+      clickCount: 1,
+    });
+  }
+
+  close(): void {
+    try {
+      this.ws.close();
+    } catch {
+      // Ignore close error
+    }
+  }
+}
+
+async function waitFor<T>(fn: () => Promise<T>, predicate: (v: T) => boolean, timeoutMs = 4000): Promise<T> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const val = await fn();
+    if (predicate(val)) return val;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return fn();
+}
+
+test('SystemWindow syncs z-order on focus capture, transfers focus on shell-rail reactivation, preserves pointer clicks, and routes Escape cleanly in Chromium', async (t) => {
+  const chromeBin = findChromiumBinary();
+  if (!chromeBin) {
+    t.skip('No Chrome/Chromium binary available on this host');
+    return;
+  }
+
+  const harnessCode = `
+import React, { useCallback, useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import '/src/styles/tokens.css';
+import { I18nProvider } from '/src/i18n/index.tsx';
+import { SystemWindow, canSystemWindowHandleEscape } from '/src/components/SystemWindow.tsx';
+import { ESCAPE_LAYER_PRIORITY, ESCAPE_PASS_THROUGH, useEscapeLayer } from '/src/lib/escape-stack.ts';
+
+function Harness() {
+  const zCounter = useRef(104);
+  const focusCounts = useRef({ settings: 0, artifacts: 0 });
+  const [settingsOpen, setSettingsOpen] = useState(true);
+  const [artifactsOpen, setArtifactsOpen] = useState(true);
+  const [focusedWindow, setFocusedWindow] = useState('artifacts-library');
+  const [zMap, setZMap] = useState({ settings: 102, artifacts: 104 });
+
+  const focusWindow = useCallback((id) => {
+    zCounter.current += 2;
+    const nextZ = zCounter.current;
+    setFocusedWindow(id);
+    if (id === 'settings') {
+      focusCounts.current.settings += 1;
+      setZMap((prev) => ({ ...prev, settings: nextZ }));
+    } else {
+      focusCounts.current.artifacts += 1;
+      setZMap((prev) => ({ ...prev, artifacts: nextZ }));
+    }
+  }, []);
+
+  useEscapeLayer(settingsOpen, ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL, () => {
+    if (!canSystemWindowHandleEscape('settings')) return ESCAPE_PASS_THROUGH;
+    setSettingsOpen(false);
+    return true;
+  });
+
+  useEscapeLayer(artifactsOpen, ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY, () => {
+    if (!canSystemWindowHandleEscape('artifacts-library')) return ESCAPE_PASS_THROUGH;
+    setArtifactsOpen(false);
+    return true;
+  });
+
+  window.__syswinTest = {
+    getState: () => ({
+      settingsOpen,
+      artifactsOpen,
+      focusedWindow,
+      zMap,
+      focusCounts: { ...focusCounts.current },
+      canHandleSettings: canSystemWindowHandleEscape('settings'),
+      canHandleArtifacts: canSystemWindowHandleEscape('artifacts-library'),
+    }),
+    reopenSettings: () => {
+      setSettingsOpen(true);
+      focusWindow('settings');
+    },
+  };
+
+  return (
+    <div style={{ padding: 16 }}>
+      <div id="shell-rail" style={{ position: 'fixed', left: 8, top: 80, zIndex: 4000, display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <button
+          id="rail-settings"
+          type="button"
+          onClick={() => {
+            if (settingsOpen && focusedWindow !== 'settings') {
+              focusWindow('settings');
+              return;
+            }
+            const next = !settingsOpen;
+            setSettingsOpen(next);
+            if (next) focusWindow('settings');
+          }}
+        >
+          Rail Settings
+        </button>
+        <button
+          id="rail-artifacts"
+          type="button"
+          onClick={() => {
+            if (artifactsOpen && focusedWindow !== 'artifacts-library') {
+              focusWindow('artifacts-library');
+              return;
+            }
+            const next = !artifactsOpen;
+            setArtifactsOpen(next);
+            if (next) focusWindow('artifacts-library');
+          }}
+        >
+          Rail Artifacts
+        </button>
+      </div>
+
+      <div id="guest-surface" style={{ position: 'fixed', right: 24, bottom: 24, zIndex: 50 }}>
+        <input id="guest-input" type="text" placeholder="Guest surface input" />
+      </div>
+
+      <SystemWindow
+        windowId="settings"
+        open={settingsOpen}
+        title="Settings"
+        defaultWidth={520}
+        defaultHeight={380}
+        minWidth={320}
+        minHeight={240}
+        cascadeIndex={0}
+        zIndex={zMap.settings}
+        focused={focusedWindow === 'settings'}
+        onFocus={() => focusWindow('settings')}
+        onClose={() => setSettingsOpen(false)}
+      >
+        <div style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <input id="settings-input" type="text" placeholder="Settings field" />
+          <button id="settings-btn" type="button">Settings Action</button>
+        </div>
+      </SystemWindow>
+
+      <SystemWindow
+        windowId="artifacts-library"
+        open={artifactsOpen}
+        title="Artifacts Library"
+        defaultWidth={520}
+        defaultHeight={380}
+        minWidth={320}
+        minHeight={240}
+        cascadeIndex={1}
+        zIndex={zMap.artifacts}
+        focused={focusedWindow === 'artifacts-library'}
+        onFocus={() => focusWindow('artifacts-library')}
+        onClose={() => setArtifactsOpen(false)}
+      >
+        <div style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <input id="artifacts-input" type="text" placeholder="Artifacts field" />
+          <button id="artifacts-btn" type="button">Artifacts Action</button>
+        </div>
+      </SystemWindow>
+    </div>
+  );
+}
+
+createRoot(document.getElementById('root')).render(
+  <I18nProvider>
+    <Harness />
+  </I18nProvider>,
+);
+`;
+
+  const vite = await startIsolatedViteServer({
+    root: consoleRoot,
+    prefix: 'hi0-vite-syswin-',
+    optimizeDeps: {
+      entries: ['index.html', 'src/components/SystemWindow.tsx'],
+    },
+    plugins: [
+      {
+        name: 'syswin-focus-test-harness',
+        configureServer(server) {
+          server.middlewares.use(async (req, res, next) => {
+            if (req.url === '/__syswin_test__.html') {
+              const rawHtml =
+                '<!doctype html><html><body><div id="root"></div><script type="module" src="/__syswin_test__.tsx"></script></body></html>';
+              const html = await server.transformIndexHtml(req.url, rawHtml);
+              res.setHeader('Content-Type', 'text/html; charset=utf-8');
+              res.end(html);
+              return;
+            }
+            next();
+          });
+        },
+        resolveId(id) {
+          if (id === '/__syswin_test__.tsx') return '/__syswin_test__.tsx';
+          return null;
+        },
+        load(id) {
+          if (id === '/__syswin_test__.tsx') return harnessCode;
+          return null;
+        },
+      },
+    ],
+  });
+
+  let cleanupChrome: (() => void) | null = null;
+  let cdp: SimpleCdpClient | null = null;
+
+  try {
+    const launched = await launchHeadlessChromium({
+      chromePath: chromeBin,
+      url: `${vite.baseUrl}/__syswin_test__.html`,
+      windowSize: '1280,800',
+      prefix: 'hi0-syswin-test-',
+    });
+    cleanupChrome = launched.cleanup;
+    cdp = await SimpleCdpClient.connect(launched.pageWebSocketUrl);
+    await cdp.send('Runtime.enable');
+
+    await waitFor(
+      () => cdp!.eval<boolean>('Boolean(document.getElementById("settings-input") && document.getElementById("artifacts-input"))'),
+      (ready) => ready === true,
+      10_000,
+    );
+
+    // 1. Tabbing into background Settings window raises it above Artifacts Library without stealing focus
+    await cdp.eval('document.getElementById("guest-input").focus()');
+    let enteredSettings = false;
+    for (let i = 0; i < 12; i += 1) {
+      await cdp.pressKey('Tab');
+      const activeId = await cdp.eval<string>('document.activeElement?.id || ""');
+      const activeOwner = await cdp.eval<string>('document.activeElement?.closest("[data-system-window]")?.getAttribute("data-system-window") || ""');
+      if (activeOwner === 'settings') {
+        enteredSettings = true;
+        // Must stay on the tabbed descendant control, not get forced back to <section>
+        assert.notEqual(
+          await cdp.eval<string>('document.activeElement?.tagName'),
+          'SECTION',
+          `Tabbing into background window must keep focus on descendant (got id=${activeId})`,
+        );
+        break;
+      }
+    }
+    assert.equal(enteredSettings, true, 'Tab navigation must reach background Settings window');
+
+    const afterTabState = await waitFor(
+      () => cdp!.eval<{ focusedWindow: string; zMap: { settings: number; artifacts: number }; focusCounts: { settings: number; artifacts: number } }>('window.__syswinTest.getState()'),
+      (s) => s.focusedWindow === 'settings' && s.zMap.settings > s.zMap.artifacts,
+    );
+    assert.equal(afterTabState.focusedWindow, 'settings');
+    assert.ok(afterTabState.zMap.settings > afterTabState.zMap.artifacts, 'Settings zIndex must rise above Artifacts');
+
+    // 2. Internal focus changes inside already-focused Settings must not burn z-index values
+    const countBeforeInternalTab = afterTabState.focusCounts.settings;
+    await cdp.eval('document.getElementById("settings-input").focus()');
+    await cdp.pressKey('Tab');
+    assert.equal(await cdp.eval<string>('document.activeElement?.id'), 'settings-btn');
+    const afterInternalTabState = await cdp.eval<{ focusCounts: { settings: number } }>('window.__syswinTest.getState()');
+    assert.equal(
+      afterInternalTabState.focusCounts.settings,
+      countBeforeInternalTab,
+      'Internal focus changes in an already-focused window must not re-call onFocus',
+    );
+
+    // 3. Clicking an input inside unfocused Artifacts Library raises it and keeps focus on the clicked input
+    // Shift Settings slightly out of the way so Artifacts input is clickable directly
+    await cdp.eval(`(() => {
+      const s = document.querySelector('[data-system-window="settings"]');
+      if (s) s.style.left = '80px';
+      const a = document.querySelector('[data-system-window="artifacts-library"]');
+      if (a) a.style.left = '640px';
+    })()`);
+    await cdp.clickCenter('#artifacts-input');
+    const afterPointerState = await waitFor(
+      () => cdp!.eval<{ focusedWindow: string; zMap: { settings: number; artifacts: number }; activeId: string }>('({ ...window.__syswinTest.getState(), activeId: document.activeElement?.id || "" })'),
+      (s) => s.focusedWindow === 'artifacts-library' && s.zMap.artifacts > s.zMap.settings,
+    );
+    assert.equal(afterPointerState.focusedWindow, 'artifacts-library');
+    assert.ok(afterPointerState.zMap.artifacts > afterPointerState.zMap.settings);
+    // Wait two frames to ensure reactivation effect did not clobber focus back to <section>
+    await cdp.eval('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))');
+    assert.equal(
+      await cdp.eval<string>('document.activeElement?.id'),
+      'artifacts-input',
+      'Clicking an input in an unfocused window must keep focus on that input',
+    );
+
+    // 4. Reactivating already-open unfocused Settings from Shell Rail via Enter moves focus into Settings,
+    // raises its zIndex, shows :focus-visible, and allows immediate Escape dismissal with focus restoration
+    await cdp.eval('document.getElementById("rail-settings").focus()');
+    await cdp.pressKey('Enter');
+    const afterReactivate = await waitFor(
+      () => cdp!.eval<{
+        focusedWindow: string;
+        zMap: { settings: number; artifacts: number };
+        activeWindow: string;
+        matchesFocusVisible: boolean;
+        outlineStyle: string;
+      }>(`(() => {
+        const st = window.__syswinTest.getState();
+        const el = document.activeElement;
+        return {
+          focusedWindow: st.focusedWindow,
+          zMap: st.zMap,
+          activeWindow: el?.getAttribute?.('data-system-window') || '',
+          matchesFocusVisible: Boolean(el && el.matches && el.matches(':focus-visible')),
+          outlineStyle: el ? getComputedStyle(el).outlineStyle : '',
+        };
+      })()`),
+      (s) => s.focusedWindow === 'settings' && s.activeWindow === 'settings',
+    );
+    assert.equal(afterReactivate.focusedWindow, 'settings');
+    assert.ok(afterReactivate.zMap.settings > afterReactivate.zMap.artifacts);
+    assert.equal(afterReactivate.activeWindow, 'settings');
+    assert.equal(afterReactivate.matchesFocusVisible, true, 'Reactivated window frame must match :focus-visible');
+    assert.notEqual(afterReactivate.outlineStyle, 'none', 'Reactivated window frame must render a visible focus outline');
+
+    // Immediate Escape closes Settings and restores focus to the shell rail trigger button
+    await cdp.pressKey('Escape');
+    const afterEscape = await waitFor(
+      () => cdp!.eval<{ settingsOpen: boolean; artifactsOpen: boolean; activeId: string }>('({ ...window.__syswinTest.getState(), activeId: document.activeElement?.id || "" })'),
+      (s) => !s.settingsOpen && s.activeId === 'rail-settings',
+    );
+    assert.equal(afterEscape.settingsOpen, false, 'Escape must dismiss reactivated foreground Settings window');
+    assert.equal(afterEscape.artifactsOpen, true, 'Escape must not dismiss background Artifacts Library');
+    assert.equal(afterEscape.activeId, 'rail-settings', 'Closing reactivated window must restore focus to rail trigger');
+
+    // 5. Escape while focus is in a guest surface must NOT close any open SystemWindow
+    await cdp.eval('window.__syswinTest.reopenSettings()');
+    await waitFor(
+      () => cdp!.eval<boolean>('window.__syswinTest.getState().settingsOpen'),
+      (open) => open === true,
+    );
+    await cdp.eval('document.getElementById("guest-input").focus()');
+    await cdp.pressKey('Escape');
+    const afterGuestEscape = await cdp.eval<{ settingsOpen: boolean; artifactsOpen: boolean }>('window.__syswinTest.getState()');
+    assert.equal(afterGuestEscape.settingsOpen, true, 'Guest surface Escape must not close Settings');
+    assert.equal(afterGuestEscape.artifactsOpen, true, 'Guest surface Escape must not close Artifacts Library');
+
+    // 6. canSystemWindowHandleEscape returns false for non-topmost background window even if activeElement is checked
+    const escapeCheck = await cdp.eval<{ canHandleSettings: boolean; canHandleArtifacts: boolean }>(`(() => {
+      // Settings is currently topmost; focus is in guest-input (neither should handle)
+      return window.__syswinTest.getState();
+    })()`);
+    assert.equal(escapeCheck.canHandleSettings, false);
+    assert.equal(escapeCheck.canHandleArtifacts, false);
+  } finally {
+    cdp?.close();
+    cleanupChrome?.();
+    await vite.close();
+  }
 });
