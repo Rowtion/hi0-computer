@@ -597,10 +597,10 @@ test('UX P0-4, P0-5, and P1/P2 fixes: frameless shell chrome, settings <=720px m
   assert.match(errBoundarySrc, /<ShellWindowChrome\b/, 'AppErrorBoundary must include ShellWindowChrome');
   assert.match(errBoundarySrc, /useI18n\(\)/, 'AppErrorBoundary must subscribe to Hi0 locale via useI18n()');
 
-  // P0-5: Settings <= 720px media query adapts single-column M3 window scroll & grids without legacy dual-column sidebar remnants
+  // P0-5: Settings <= 720px container query adapts single-column M3 window scroll & grids without legacy dual-column sidebar remnants
   const settingsCss = readFileSync(resolve(consoleRoot, 'src/settings/settings-macos.css'), 'utf8');
-  const narrowMedia = settingsCss.match(/@media\s*\(max-width:\s*720px\)\s*\{[\s\S]*?\n\}/);
-  assert.ok(narrowMedia, 'settings-macos.css must define @media (max-width: 720px)');
+  const narrowMedia = settingsCss.match(/@container\s+hi0-syswin\s*\(max-width:\s*720px\)\s*\{[\s\S]*?\n\}/);
+  assert.ok(narrowMedia, 'settings-macos.css must define @container hi0-syswin (max-width: 720px)');
   assert.match(narrowMedia[0], /\.hi0-macset__scroll\s*\{/s);
   assert.match(narrowMedia[0], /\.hi0-macset__wp-grid\s*\{[^}]*repeat\(2,/s);
   assert.doesNotMatch(settingsCss, /\.hi0-macset__sidebar\b|\.hi0-macset__account-card\b/);

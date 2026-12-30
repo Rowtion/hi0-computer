@@ -28,9 +28,10 @@
 
 .hi0-artlib-search {
   position: relative;
-  width: 220px;
+  width: min(220px, 100%);
   max-width: 100%;
-  min-width: 130px;
+  min-width: 0;
+  flex: 0 1 220px;
   display: flex;
   align-items: center;
   border-radius: var(--md-sys-shape-corner-full);
@@ -102,6 +103,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 16px;
+  min-width: 0;
   padding: 6px 22px 0 22px;
   border-bottom: 1px solid color-mix(in srgb, var(--hi0-border) 22%, transparent);
   flex-shrink: 0;
@@ -120,10 +122,20 @@
   display: inline-flex;
   align-items: center;
   gap: 20px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.hi0-artlib-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .hi0-artlib-tab {
   position: relative;
+  flex-shrink: 0;
+  white-space: nowrap;
   padding: 10px 2px 11px;
   border: 0;
   border-radius: var(--md-sys-shape-corner-none);
@@ -162,6 +174,38 @@
   align-items: center;
   gap: 10px;
   padding-bottom: 6px;
+  flex-shrink: 0;
+}
+
+@container hi0-syswin (max-width: 560px) {
+  .hi0-artlib-search {
+    width: min(156px, 100%);
+    flex: 1 1 120px;
+  }
+
+  .hi0-artlib-search__kbd {
+    display: none;
+  }
+
+  .hi0-artlib-window .hi0-artlib-search input,
+  .hi0-artlib-window .hi0-artlib-search input:hover,
+  .hi0-artlib-window .hi0-artlib-search input:focus,
+  .hi0-artlib-window .hi0-artlib-search input:focus-visible {
+    padding-right: 28px;
+  }
+
+  .hi0-artlib-subbar {
+    gap: 10px;
+    padding: 6px 14px 0 14px;
+  }
+
+  .hi0-artlib-tabs {
+    gap: 14px;
+  }
+
+  .hi0-artlib-controls {
+    gap: 6px;
+  }
 }
 
 .hi0-artlib-view-toggle {

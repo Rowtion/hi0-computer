@@ -1083,6 +1083,22 @@
   flex: 1;
 }
 
+@container hi0-syswin (max-width: 560px) {
+  .hi0-art-workbench-bar__title-edit {
+    min-width: 72px;
+    max-width: 100%;
+  }
+
+  .hi0-art-workbench-mode-btn {
+    padding: 0 7px;
+    gap: 0;
+  }
+
+  .hi0-art-workbench-mode-btn span {
+    display: none;
+  }
+}
+
 .hi0-art-workbench-bar__title-edit .arc-ui {
   width: 100%;
 }
