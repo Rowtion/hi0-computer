@@ -1405,44 +1405,52 @@ export abstract class BaseHttpGuestVmDriver {
     await this.pruneOrphanRestoreDirsUnlocked();
     return [];
   }
-  protected async pruneOrphanRestoreDirsUnlocked(): Promise<string[]> {
+  protected listOrphanRestoreDirsUnlocked(): string[] {
     if (this.localMode) return [];
     const parents = new Set([
       dirname(resolve(this.userStateDir)),
       dirname(resolve(this.workspaceDir)),
     ]);
-    const removed: string[] = [];
+    const candidates: string[] = [];
     for (const parent of parents) {
       let entries: string[];
       try {
-        entries = await fsp.readdir(parent);
+        entries = readdirSync(parent);
       } catch {
         continue;
       }
       for (const name of entries) {
         if (
-          !name.startsWith('.hi0-restore-backup-') &&
-          !name.startsWith('.hi0-restore-stage-')
+          name.startsWith('.hi0-restore-backup-') ||
+          name.startsWith('.hi0-restore-stage-')
         ) {
-          continue;
+          candidates.push(join(parent, name));
         }
-        const fullPath = join(parent, name);
-        try {
-          await fsp.rm(fullPath, { recursive: true, force: true });
-          removed.push(fullPath);
-        } catch {
-          // Best-effort cleanup of stale restore backup/stage directories
-        }
+      }
+    }
+    return candidates;
+  }
+  protected async removeOrphanRestoreDirs(paths: readonly string[]): Promise<string[]> {
+    const removed: string[] = [];
+    for (const fullPath of paths) {
+      try {
+        await fsp.rm(fullPath, { recursive: true, force: true });
+        removed.push(fullPath);
+      } catch {
+        // Best-effort cleanup of stale restore backup/stage directories
       }
     }
     return removed;
   }
-  protected async pruneStartupOrphansUnlocked(): Promise<void> {
-    try {
-      await this.pruneOrphanRestoreDirsUnlocked();
-    } catch {
-      // Best-effort startup cleanup of stale restore directories
-    }
+  protected async pruneOrphanRestoreDirsUnlocked(): Promise<string[]> {
+    return this.removeOrphanRestoreDirs(this.listOrphanRestoreDirsUnlocked());
+  }
+  protected pruneStartupOrphansUnlocked(): void {
+    const restoreDirs = this.listOrphanRestoreDirsUnlocked();
+    if (restoreDirs.length === 0) return;
+    this.scheduleBackgroundCleanup(async () => {
+      await this.removeOrphanRestoreDirs(restoreDirs);
+    });
   }
   protected scheduleBackgroundCleanup(task: () => Promise<void>): void {
     const job = Promise.resolve()
@@ -2113,10 +2121,13 @@ export abstract class BaseHttpGuestVmDriver {
           this.appliedCpus = this.cpus;
           this.appliedMemory = this.memory;
         }
-        await this.pruneStartupOrphansUnlocked();
       }
 
-      return await this.waitForGuestReadyUnlocked();
+      const status = await this.waitForGuestReadyUnlocked();
+      if (!this.localMode) {
+        this.pruneStartupOrphansUnlocked();
+      }
+      return status;
     } catch (err) {
       this.invalidateProbeCache();
       throw err;
@@ -4025,6 +4036,7 @@ export abstract class BaseHttpGuestVmDriver {
     this.resetShellDispatcher();
     this.invalidateProbeCache({ keepEngine: true });
     await this.ensureSystemStarted();
+    await this.flushBackgroundCleanups();
 
     const prevPaused = this.paused;
     const rollbacks: StagedDirectoryRestore[] = [];
@@ -4307,16 +4319,30 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     return [];
   }
 
-  protected async pruneObservedOrphanContainerSlotsUnlocked(): Promise<string[]> {
+  protected takeObservedOrphanContainerSlotsUnlocked(): string[] {
     return [];
   }
 
-  protected override async pruneStartupOrphansUnlocked(): Promise<void> {
-    await super.pruneStartupOrphansUnlocked();
-    try {
-      await this.pruneObservedOrphanContainerSlotsUnlocked();
-    } catch {
-      // Best-effort startup cleanup of stopped orphan container slots
+  protected async removeOrphanContainerSlots(slotIds: readonly string[]): Promise<string[]> {
+    const removed: string[] = [];
+    for (const id of slotIds) {
+      try {
+        await this.execContainerCli([...this.removeCommandArgs, id], 15_000);
+        removed.push(id);
+      } catch {
+        // Best-effort cleanup of stopped orphan container slot
+      }
+    }
+    return removed;
+  }
+
+  protected override pruneStartupOrphansUnlocked(): void {
+    super.pruneStartupOrphansUnlocked();
+    const slotIds = this.takeObservedOrphanContainerSlotsUnlocked();
+    if (slotIds.length > 0) {
+      this.scheduleBackgroundCleanup(async () => {
+        await this.removeOrphanContainerSlots(slotIds);
+      });
     }
   }
 
@@ -5437,21 +5463,12 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     return orphans;
   }
 
-  protected override async pruneObservedOrphanContainerSlotsUnlocked(): Promise<string[]> {
+  protected override takeObservedOrphanContainerSlotsUnlocked(): string[] {
     if (this.localMode || this.lastObservedStoppedOrphanSlots.length === 0) return [];
     const activeName = this.getActiveContainerName();
     const candidates = this.lastObservedStoppedOrphanSlots.filter((id) => id !== activeName);
     this.lastObservedStoppedOrphanSlots = [];
-    const removed: string[] = [];
-    for (const id of candidates) {
-      try {
-        await this.execContainerCli([...this.removeCommandArgs, id], 15_000);
-        removed.push(id);
-      } catch {
-        // Best-effort cleanup of stopped orphan container slot
-      }
-    }
-    return removed;
+    return candidates;
   }
 
   protected override async pruneOrphanContainerSlotsUnlocked(): Promise<string[]> {
@@ -5473,16 +5490,7 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     const activeExists = parsed.some((item) => (item.id ?? item.configuration?.id) === activeName);
     const orphans = this.collectStoppedOrphanSlots(parsed, activeName, activeExists);
     this.lastObservedStoppedOrphanSlots = [];
-    const removed: string[] = [];
-    for (const id of orphans) {
-      try {
-        await this.execContainerCli([...this.removeCommandArgs, id], 15_000);
-        removed.push(id);
-      } catch {
-        // Best-effort cleanup of stopped orphan container slot
-      }
-    }
-    return removed;
+    return this.removeOrphanContainerSlots(orphans);
   }
 
   protected async listManagedSnapshotImagesUnlocked(): Promise<string[]> {

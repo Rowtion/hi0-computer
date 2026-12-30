@@ -3770,6 +3770,7 @@ test('AppleContainerVmDriver: startup reconciliation and orphan sweep prune stop
     });
 
     await vm.ensureRunning();
+    await vm.flushBackgroundCleanups();
     assert.equal(
       vm.getActiveContainerName(),
       'hi0-computer',
