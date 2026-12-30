@@ -433,22 +433,22 @@ export class LiveActionArbiter {
     executor: () => Promise<Record<string, unknown>>,
   ): Promise<LiveArbitratedActionResult> {
     const startedPerf = performance.now();
-    const nowMs = this.now();
     const origin: LiveActionOrigin = call.origin ?? 'voice_tool';
     const actionId = `act_${++this.nextActionSeq}`;
+    const createPrivacyBlockedResult = (): LiveArbitratedActionResult => ({
+      actionId,
+      ok: false,
+      blocked: true,
+      code: 'HUMAN_IN_CONTROL',
+      status: 'blocked',
+      error: 'human_in_control',
+      elapsedMs: Math.round(performance.now() - startedPerf),
+      origin,
+    });
 
     // 1. Privacy Takeover Fence (desktop/browser mutations blocked when human locked takeover)
     if (!call.allowDuringPrivacyTakeover && isExplicitPrivacyTakeoverActive(this.options.arbiter)) {
-      return {
-        actionId,
-        ok: false,
-        blocked: true,
-        code: 'HUMAN_IN_CONTROL',
-        status: 'blocked',
-        error: 'human_in_control',
-        elapsedMs: Math.round(performance.now() - startedPerf),
-        origin,
-      };
+      return createPrivacyBlockedResult();
     }
 
     // 2. Irreversible commitment code-level hard gate (payment/delete/send without explicit confirm)
@@ -476,31 +476,40 @@ export class LiveActionArbiter {
         : (this.options.idempotencyWindowMs ?? DEFAULT_IDEMPOTENCY_WINDOW_MS);
     const dedupeKey = call.dedupeKey ?? computeDefaultDedupeKey(call.tool, call.args);
     if (dedupeWindow > 0 && dedupeKey) {
-      this.pruneRecent(nowMs);
-      const prev = this.recentExecutions.get(dedupeKey);
-      if (prev && nowMs - prev.at <= dedupeWindow) {
-        return {
-          ...prev.result,
-          actionId,
-          dedupedOfActionId: prev.actionId,
-          alreadyAppliedImmediately: true,
-          status: 'deduped',
-          elapsedMs: Math.round(performance.now() - startedPerf),
-          origin,
-        };
-      }
-      const inFlight = this.inFlightExecutions.get(dedupeKey);
-      if (inFlight) {
+      while (true) {
+        const nowMs = this.now();
+        this.pruneRecent(nowMs);
+        const prev = this.recentExecutions.get(dedupeKey);
+        if (prev && nowMs - prev.at <= dedupeWindow) {
+          return {
+            ...prev.result,
+            actionId,
+            dedupedOfActionId: prev.actionId,
+            alreadyAppliedImmediately: true,
+            status: 'deduped',
+            elapsedMs: Math.round(performance.now() - startedPerf),
+            origin,
+          };
+        }
+        const inFlight = this.inFlightExecutions.get(dedupeKey);
+        if (!inFlight) {
+          break;
+        }
         const prevResult = await inFlight.promise;
-        return {
-          ...prevResult,
-          actionId,
-          dedupedOfActionId: inFlight.actionId,
-          alreadyAppliedImmediately: true,
-          status: 'deduped',
-          elapsedMs: Math.round(performance.now() - startedPerf),
-          origin,
-        };
+        if (prevResult.ok) {
+          return {
+            ...prevResult,
+            actionId,
+            dedupedOfActionId: inFlight.actionId,
+            alreadyAppliedImmediately: true,
+            status: 'deduped',
+            elapsedMs: Math.round(performance.now() - startedPerf),
+            origin,
+          };
+        }
+        if (!call.allowDuringPrivacyTakeover && isExplicitPrivacyTakeoverActive(this.options.arbiter)) {
+          return createPrivacyBlockedResult();
+        }
       }
     }
 
