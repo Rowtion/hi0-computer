@@ -1387,7 +1387,9 @@ hi0.result({"moves": 5})
     const before = await runScenario(false);
     const after = await runScenario(true);
 
-    assert.equal(before.screenshotCalls, 3);
+    // Pre-action-1 fallback screenshot is skipped when includeScreenshot is false;
+    // fallback still captures mid-loop (before action 5) and post-script (2 total).
+    assert.equal(before.screenshotCalls, 2);
     assert.equal(after.screenshotCalls, 0);
     assert.equal(before.data.uiChanged, true);
     assert.equal(after.data.uiChanged, true);
@@ -1395,6 +1397,379 @@ hi0.result({"moves": 5})
       after.elapsedMs < before.elapsedMs,
       `Expected signature path (${after.elapsedMs.toFixed(1)}ms) to be faster than fallback (${before.elapsedMs.toFixed(1)}ms)`,
     );
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('createMcpRuntime.getDesktopDomStateSignature enforces arbiter fence, hostBrowser preference, and deterministic hashing', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-domsig-'));
+  try {
+    const arbiter = new InputArbiter({ initialState: 'AGENT_CONTROL' });
+    let preferHostBrowser = true;
+    let hostBrowserRunning = true;
+    let activeTabId = 'tab-1';
+    let cdpCalls = 0;
+    let probeResult: Record<string, unknown> = {
+      unavailable: false,
+      url: 'https://example.com/app',
+      hash: '#home',
+      vp: [1280, 800],
+      scroll: [0, 0, 1280, 2000],
+      focus: { tag: 'body', rect: [0, 0, 1280, 800] },
+      modals: { count: 0, rects: [] },
+      elCount: 42,
+      text: { nodes: 10, len: 120, hash: 12345 },
+    };
+    let cdpOk = true;
+
+    const fakeShadow = {
+      isConnected: () => true,
+      windows: () => [{ key: 'w1', minimized: false, width: 1280, height: 800 }],
+      getDesktopFrameDigest: () => ({ commitSeq: 1, hash: 'wayland-hash' }),
+    };
+    const fakeHostBrowser = {
+      isRunning: () => hostBrowserRunning,
+      shouldPreferForDesktopScreenshot: () => preferHostBrowser,
+      getActiveTabId: () => activeTabId,
+      getLatestScreencastJpeg: () => null,
+      cdpCommand: async (method: string, params?: Record<string, unknown>) => {
+        cdpCalls += 1;
+        assert.equal(method, 'Runtime.evaluate');
+        assert.equal(params?.returnByValue, true);
+        if (!cdpOk) {
+          return { ok: false as const, error: 'Execution context was destroyed' };
+        }
+        return {
+          ok: true as const,
+          targetId: activeTabId,
+          result: { result: { value: probeResult } },
+        };
+      },
+    };
+
+    const runtime = createMcpRuntime({
+      arbiter,
+      workspaceDir: tmp,
+      shadow: fakeShadow as unknown as ShadowCompositor,
+      hostBrowser: fakeHostBrowser as unknown as Parameters<typeof createMcpRuntime>[0]['hostBrowser'],
+    });
+    try {
+      // Unwatched host browser returns unavailable for sync screencast signature
+      assert.deepEqual(runtime.getDesktopFrameSignature(), { status: 'unavailable' });
+
+      // Async DOM state fingerprint succeeds with deterministic SHA-256 hash
+      const sig1 = await runtime.getDesktopDomStateSignature();
+      const sig2 = await runtime.getDesktopDomStateSignature();
+      assert.equal(sig1.status, 'ok');
+      assert.equal(sig2.status, 'ok');
+      if (sig1.status === 'ok' && sig2.status === 'ok') {
+        assert.equal(sig1.targetId, 'tab-1');
+        assert.equal(sig1.hash.length, 64);
+        assert.equal(sig1.hash, sig2.hash);
+      }
+      assert.equal(cdpCalls, 2);
+
+      // Changing DOM probe state changes hash
+      probeResult = { ...probeResult, scroll: [0, 240, 1280, 2000] };
+      const sigScrolled = await runtime.getDesktopDomStateSignature();
+      assert.equal(sigScrolled.status, 'ok');
+      if (sig1.status === 'ok' && sigScrolled.status === 'ok') {
+        assert.notEqual(sigScrolled.hash, sig1.hash);
+      }
+
+      // Switching active targetId changes hash even with identical DOM state
+      activeTabId = 'tab-2';
+      const sigTab2 = await runtime.getDesktopDomStateSignature();
+      assert.equal(sigTab2.status, 'ok');
+      if (sigScrolled.status === 'ok' && sigTab2.status === 'ok') {
+        assert.equal(sigTab2.targetId, 'tab-2');
+        assert.notEqual(sigTab2.hash, sigScrolled.hash);
+      }
+
+      // Canvas-dominant / unavailable probe falls back to unavailable
+      probeResult = { unavailable: true, reason: 'canvas_or_video_dominant' };
+      assert.deepEqual(await runtime.getDesktopDomStateSignature(), { status: 'unavailable' });
+
+      // CDP failure falls back to unavailable
+      probeResult = { unavailable: false, url: 'https://example.com' };
+      cdpOk = false;
+      assert.deepEqual(await runtime.getDesktopDomStateSignature(), { status: 'unavailable' });
+      cdpOk = true;
+
+      // Not preferred over Wayland windows -> unavailable without invoking CDP
+      const callsBefore = cdpCalls;
+      preferHostBrowser = false;
+      assert.deepEqual(await runtime.getDesktopDomStateSignature(), { status: 'unavailable' });
+      assert.equal(cdpCalls, callsBefore);
+      preferHostBrowser = true;
+
+      // Not running -> unavailable without invoking CDP
+      hostBrowserRunning = false;
+      assert.deepEqual(await runtime.getDesktopDomStateSignature(), { status: 'unavailable' });
+      assert.equal(cdpCalls, callsBefore);
+      hostBrowserRunning = true;
+
+      // HUMAN_TAKEOVER privacy fence blocks without invoking CDP
+      arbiter.takeover('human');
+      assert.deepEqual(runtime.getDesktopFrameSignature(), { status: 'blocked' });
+      assert.deepEqual(await runtime.getDesktopDomStateSignature(), { status: 'blocked' });
+      assert.equal(cdpCalls, callsBefore);
+    } finally {
+      runtime.close();
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('hi0_execute uses lightweight DOM state fingerprints on unwatched host-browser runs with zero screenshots when changing, single screenshot when stuck, and safe canvas fallback', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-dom-checkpoint-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec);
+  try {
+    let domHash = 'dom-hash-0';
+    let domTargetId = 'tab-1';
+    let domAvailable = true;
+    let frameCounter = 0;
+    let screenshotCalls = 0;
+    let domSigCalls = 0;
+    let actionCount = 0;
+    let mode: 'changing' | 'stuck-all' | 'stuck-modal' | 'canvas-changing' = 'changing';
+    let triggerTakeoverOnAction: number | null = null;
+
+    const arbiter = new InputArbiter({ initialState: 'AGENT_CONTROL' });
+    const osUsers = new OsUserManager();
+
+    const fakeMcpRuntime = {
+      getDesktopFrameSignature: () => {
+        if (arbiter.guardMcpTool('ui_screenshot')) {
+          return { status: 'blocked' as const };
+        }
+        return { status: 'unavailable' as const };
+      },
+      getDesktopDomStateSignature: async () => {
+        domSigCalls += 1;
+        if (arbiter.guardMcpTool('ui_screenshot')) {
+          return { status: 'blocked' as const };
+        }
+        if (!domAvailable) {
+          return { status: 'unavailable' as const };
+        }
+        return { status: 'ok' as const, targetId: domTargetId, hash: domHash };
+      },
+      executeTool: async (tool: string) => {
+        if (tool === 'ui_screenshot') {
+          screenshotCalls += 1;
+          return {
+            ok: true as const,
+            epoch: 0,
+            controlState: 'AGENT_CONTROL' as const,
+            data: {
+              dataBase64: Buffer.from(`redacted-frame-${frameCounter}`).toString('base64'),
+              mimeType: 'image/png',
+              width: 1280,
+              height: 800,
+              redactedRegions: 1,
+            },
+          };
+        }
+        if (tool === 'ui_act' || tool === 'ui_pointer' || tool === 'ui_type') {
+          actionCount += 1;
+          if (mode === 'changing') {
+            frameCounter += 1;
+            domHash = `dom-hash-${frameCounter}`;
+          } else if (mode === 'stuck-modal' && actionCount === 1) {
+            frameCounter += 1;
+            domHash = 'dom-hash-modal-open';
+          } else if (mode === 'canvas-changing') {
+            frameCounter += 1;
+          }
+          if (triggerTakeoverOnAction === actionCount) {
+            arbiter.takeover('human');
+          }
+          return {
+            ok: true as const,
+            epoch: 0,
+            controlState: 'AGENT_CONTROL' as const,
+            data: { executed: true },
+          };
+        }
+        return {
+          ok: true as const,
+          epoch: 0,
+          controlState: 'AGENT_CONTROL' as const,
+          data: {},
+        };
+      },
+    };
+
+    const { runMcpTool } = createMcpActionRunner({
+      autoYieldOnAgentTask: false,
+      workspaceDir: tmp,
+      arbiter,
+      osUsers,
+      shellRuns: new ShellRunRegistry(),
+      declaredOutputs: new DeclaredOutputsStore({ getSpaceDir: () => tmp }),
+      outputOwners: new Map(),
+      activityLog: [],
+      activeCodeModeAborts: new Set(),
+      getMcpRuntime: () => fakeMcpRuntime as unknown as ReturnType<typeof createMcpRuntime>,
+      getShadow: () => undefined,
+      getSessionTracker: () => null,
+      getCurrentSpaceState: () => ({ initialized: true, spaceDir: tmp, defaultSpaceDir: tmp, linkedFolders: [] }),
+      getEffectiveSpaceRoots: () => [],
+      getNetworkEgressPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+      getOrCreateCodeModeDispatcher: () => dispatcher,
+      recordMcpClient: () => 'test-client',
+      listOutputsWithOwners: async () => [],
+      findLinkedFolderForHostPath: () => ({ approved: false }),
+      requestHostFolderLinkFromMcp: async () => ({ approved: false, reason: 'denied' }),
+      isFolderApprovalTakeoverActive: () => false,
+      setFolderApprovalTakeoverActive: () => {},
+      hasPendingFolderLinkRequests: () => false,
+      cancelAllPendingFolderLinkRequests: () => {},
+      getLastHumanClientId: () => 'human',
+      setLastHumanClientId: () => {},
+      clearExternalAgentIdleTimer: () => {},
+      incrementActiveExternalAgentTools: () => {},
+      decrementActiveExternalAgentTools: () => 0,
+      scheduleExternalAgentIdleYield: () => {},
+      nextSeq: () => 1,
+      makeStateEvent: () => ({
+        type: 'session.state',
+        seq: 1,
+        state: 'AGENT_CONTROL',
+        epoch: 0,
+        controllerClientId: null,
+        locked: false,
+      }),
+      broadcastControlEvent: () => {},
+      broadcastActivityEvent: () => {},
+    });
+
+    const threeActionsCode = `
+for _ in range(3):
+    hi0.ui.act("press", key="Tab", app="chromium")
+hi0.result({"moves": 3})
+`;
+    const sixActionsCode = `
+for _ in range(6):
+    hi0.ui.act("press", key="ArrowDown", app="chromium")
+hi0.result({"moves": 6})
+`;
+    const elevenActionsCode = `
+hi0.ui.pointer("click", x=120, y=80, app="chromium")
+for _ in range(10):
+    hi0.ui.act("press", key="ArrowLeft", app="chromium")
+hi0.result({"moves": 11})
+`;
+
+    // 1. Changing 6-action unwatched DOM run with includeScreenshot: false -> ZERO ui_screenshot calls
+    mode = 'changing';
+    domAvailable = true;
+    actionCount = 0;
+    screenshotCalls = 0;
+    domSigCalls = 0;
+    const changingRes = await runMcpTool(
+      'hi0_execute',
+      { language: 'python', includeScreenshot: false, code: sixActionsCode },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(changingRes.ok, true, JSON.stringify(changingRes));
+    const changingData = changingRes.data as Record<string, unknown>;
+    assert.equal(screenshotCalls, 0);
+    assert.equal(domSigCalls, 3);
+    assert.equal(changingData.uiChanged, true);
+    assert.equal(changingData.uiActionCount, 6);
+    assert.equal(changingData.warning, undefined);
+    assert.equal(changingData.screenshotBase64, undefined);
+
+    // 2. Stuck 6-action DOM run with includeScreenshot: false -> 1 redacted ui_screenshot + warning
+    mode = 'stuck-all';
+    actionCount = 0;
+    screenshotCalls = 0;
+    domSigCalls = 0;
+    const stuckAllRes = await runMcpTool(
+      'hi0_execute',
+      { language: 'python', includeScreenshot: false, code: sixActionsCode },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(stuckAllRes.ok, true, JSON.stringify(stuckAllRes));
+    const stuckAllData = stuckAllRes.data as Record<string, unknown>;
+    assert.equal(screenshotCalls, 1);
+    assert.equal(domSigCalls, 3);
+    assert.equal(stuckAllData.uiChanged, false);
+    assert.equal(stuckAllData.unchangedUiActions, 6);
+    assert.match(String(stuckAllData.warning ?? ''), /UI_UNCHANGED_AFTER_ACTIONS/);
+    assert.equal(typeof stuckAllData.screenshotBase64, 'string');
+
+    // 3. Mid-loop modal stuck (action 1 opens modal, next 10 actions stuck) -> unchangedUiActions = 7 + 1 screenshot
+    mode = 'stuck-modal';
+    actionCount = 0;
+    screenshotCalls = 0;
+    domSigCalls = 0;
+    const modalRes = await runMcpTool(
+      'hi0_execute',
+      { language: 'python', includeScreenshot: false, code: elevenActionsCode },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(modalRes.ok, true, JSON.stringify(modalRes));
+    const modalData = modalRes.data as Record<string, unknown>;
+    assert.equal(screenshotCalls, 1);
+    assert.equal(modalData.uiChanged, false);
+    assert.equal(modalData.unchangedUiActions, 7);
+    assert.match(String(modalData.warning ?? ''), /UI_UNCHANGED_AFTER_ACTIONS/);
+    assert.equal(typeof modalData.screenshotBase64, 'string');
+
+    // 4. Canvas-dominant surface (dom_signature unavailable) on 1-to-4 action script with includeScreenshot: false -> ZERO fallback screenshots
+    mode = 'canvas-changing';
+    domAvailable = false;
+    actionCount = 0;
+    screenshotCalls = 0;
+    domSigCalls = 0;
+    const shortCanvasRes = await runMcpTool(
+      'hi0_execute',
+      { language: 'python', includeScreenshot: false, code: threeActionsCode },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(shortCanvasRes.ok, true, JSON.stringify(shortCanvasRes));
+    const shortCanvasData = shortCanvasRes.data as Record<string, unknown>;
+    assert.equal(screenshotCalls, 0);
+    assert.equal(shortCanvasData.warning, undefined);
+
+    // 5. Canvas-dominant surface on 6-action changing run -> falls back to visual checkpointing without false warning
+    actionCount = 0;
+    screenshotCalls = 0;
+    domSigCalls = 0;
+    const longCanvasRes = await runMcpTool(
+      'hi0_execute',
+      { language: 'python', includeScreenshot: false, code: sixActionsCode },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(longCanvasRes.ok, true, JSON.stringify(longCanvasRes));
+    const longCanvasData = longCanvasRes.data as Record<string, unknown>;
+    assert.equal(screenshotCalls, 2);
+    assert.equal(longCanvasData.uiChanged, true);
+    assert.equal(longCanvasData.warning, undefined);
+
+    // 6. HUMAN_TAKEOVER mid-script blocks post-script DOM fingerprint & screenshot
+    mode = 'stuck-all';
+    domAvailable = true;
+    actionCount = 0;
+    screenshotCalls = 0;
+    domSigCalls = 0;
+    triggerTakeoverOnAction = 6;
+    const fencedRes = await runMcpTool(
+      'hi0_execute',
+      { language: 'python', includeScreenshot: true, code: sixActionsCode },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(fencedRes.ok, true, JSON.stringify(fencedRes));
+    const fencedData = fencedRes.data as Record<string, unknown>;
+    assert.equal(domSigCalls, 2);
+    assert.equal(screenshotCalls, 0);
+    assert.equal(fencedData.screenshotBase64, undefined);
   } finally {
     dispatcher.close();
     rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
