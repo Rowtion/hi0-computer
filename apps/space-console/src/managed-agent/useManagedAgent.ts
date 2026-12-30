@@ -48,13 +48,18 @@ import {
 
 import {
   applyManagedEventToSnapshot,
-  sortQueuedTasks,
-  sortSchedules,
   upsertQueuedTaskList,
   upsertScheduleList,
   upsertSessionSummary,
   type ManagedAgentSnapshot,
 } from './managed-agent-reducer';
+import {
+  createSingleFlightSlot,
+  reconcileManagedDesktopsSnapshot,
+  reconcileManagedQueueSnapshot,
+  reconcileManagedStatusSnapshot,
+  type ManagedDesktopsResponsePayload,
+} from './managed-agent-snapshot-equality';
 
 import {
   createManagedSseEventBatcher,
@@ -526,9 +531,15 @@ const inflightHydrationBySession = new Map<string, Promise<ManagedSessionDetail 
 const hydrationRequestSeqBySession = new Map<string, number>();
 let viewerTokenUnsub: (() => void) | null = null;
 let wakeListenersAttached = false;
+let lastClientWakeAt = 0;
+let sseWakeReconnectInProgress = false;
+const statusSingleFlight = createSingleFlightSlot();
+const queueSingleFlight = createSingleFlightSlot();
+const desktopsSingleFlight = createSingleFlightSlot();
 
 export const SSE_STALL_TIMEOUT_MS = 20_000;
-const SSE_WAKE_STALE_MS = 20_000;
+export const SSE_WAKE_STALE_MS = 20_000;
+export const CLIENT_WAKE_COOLDOWN_MS = 2_000;
 export const SSE_RECONNECT_INITIAL_MS = 300;
 const SSE_RECONNECT_MAX_MS = 8_000;
 export const RUNNING_TURN_POLL_INITIAL_INTERVAL_MS = 3_000;
@@ -788,6 +799,11 @@ export function resetManagedAgentStoreForTest(): void {
   sseConnected = false;
   sseReconnectAttempt = 0;
   lastSseByteAt = 0;
+  lastClientWakeAt = 0;
+  sseWakeReconnectInProgress = false;
+  statusSingleFlight.reset();
+  queueSingleFlight.reset();
+  desktopsSingleFlight.reset();
   lastSseEventAtBySession.clear();
   seqGapSessionIds.clear();
   inflightSeqResyncIds.clear();
@@ -1211,92 +1227,87 @@ export async function ensureManagedSessionHydrated(
   return promise;
 }
 
-export async function refreshManagedStatus(fetchImpl?: typeof fetch): Promise<void> {
-  try {
-    const res = await hubFetch('/api/managed/status', { cache: 'no-store' }, fetchImpl);
-    if (res.status === 401) {
-      requestMcpViewerTokenRefresh();
-      return;
-    }
-    if (!res.ok) {
-      setSnapshot((prev) => ({ ...prev, loaded: true }));
-      return;
-    }
-    const data = (await res.json()) as Partial<ManagedAgentStatusResponse>;
-    if (!data || typeof data !== 'object') return;
+export function refreshManagedStatus(fetchImpl?: typeof fetch): Promise<void> {
+  return statusSingleFlight.run(async () => {
+    try {
+      const res = await hubFetch('/api/managed/status', { cache: 'no-store' }, fetchImpl);
+      if (res.status === 401) {
+        requestMcpViewerTokenRefresh();
+        return;
+      }
+      if (!res.ok) {
+        setSnapshot((prev) => (prev.loaded ? prev : { ...prev, loaded: true }));
+        return;
+      }
+      const data = (await res.json()) as Partial<ManagedAgentStatusResponse>;
+      if (!data || typeof data !== 'object') return;
 
-    const nextConfig: ManagedProviderPublicConfig = {
-      ...DEFAULT_MANAGED_PUBLIC_CONFIG,
-      ...(data.config ?? {}),
-    };
-    const recent = Array.isArray(data.recentSessions) ? data.recentSessions : [];
-    const active = data.activeSession ?? null;
-    let mergedSessions = [...recent];
-    if (active) {
-      mergedSessions = upsertSessionSummary(mergedSessions, active);
-    }
-    const configured =
-      typeof data.configured === 'boolean'
-        ? data.configured
-        : isManagedProviderConfigured(nextConfig, snapshot.presets) ||
-          listConnectedManagedProviders(nextConfig, snapshot.presets).length > 0;
+      const nextConfig: ManagedProviderPublicConfig = {
+        ...DEFAULT_MANAGED_PUBLIC_CONFIG,
+        ...(data.config ?? {}),
+      };
+      const recent = Array.isArray(data.recentSessions) ? data.recentSessions : [];
+      const active = data.activeSession ?? null;
+      let mergedSessions = [...recent];
+      if (active) {
+        mergedSessions = upsertSessionSummary(mergedSessions, active);
+      }
+      const configured =
+        typeof data.configured === 'boolean'
+          ? data.configured
+          : isManagedProviderConfigured(nextConfig, snapshot.presets) ||
+            listConnectedManagedProviders(nextConfig, snapshot.presets).length > 0;
 
-    const runningOrWaiting =
-      (active &&
-      (active.status === 'running' ||
-        active.status === 'waiting_question' ||
-        active.status === 'waiting_human')
-        ? active
-        : mergedSessions.find(
-            (s) =>
-              s.status === 'running' ||
-              s.status === 'waiting_question' ||
-              s.status === 'waiting_human',
-          )) ?? null;
+      const runningOrWaiting =
+        (active &&
+        (active.status === 'running' ||
+          active.status === 'waiting_question' ||
+          active.status === 'waiting_human')
+          ? active
+          : mergedSessions.find(
+              (s) =>
+                s.status === 'running' ||
+                s.status === 'waiting_question' ||
+                s.status === 'waiting_human',
+            )) ?? null;
 
-    const persistedStageId = readPersistedStageSessionId();
-    const restoredStageId =
-      runningOrWaiting?.id ??
-      (prevStageCandidate(snapshot.stageSessionId, persistedStageId, mergedSessions));
-
-    setSnapshot((prev) => ({
-      ...prev,
-      loaded: true,
-      available: true,
-      configured,
-      config: nextConfig,
-      activeSession: active ?? runningOrWaiting,
-      sessions: mergedSessions.length > 0 ? mergedSessions : prev.sessions,
-      selectedSessionId:
-        prev.selectedSessionId && mergedSessions.some((s) => s.id === prev.selectedSessionId)
-          ? prev.selectedSessionId
-          : runningOrWaiting?.id ?? active?.id ?? mergedSessions[0]?.id ?? prev.selectedSessionId,
-      stageSessionId:
+      const persistedStageId = readPersistedStageSessionId();
+      const restoredStageId =
         runningOrWaiting?.id ??
-        (prev.stageSessionId && mergedSessions.some((s) => s.id === prev.stageSessionId)
-          ? prev.stageSessionId
-          : restoredStageId),
-    }));
+        prevStageCandidate(snapshot.stageSessionId, persistedStageId, mergedSessions);
 
-    const targetDetailId = runningOrWaiting?.id ?? restoredStageId ?? active?.id;
-    if (targetDetailId) {
-      const cachedDetail = snapshot.sessionDetails[targetDetailId];
-      const serverSummary = mergedSessions.find((s) => s.id === targetDetailId) ?? null;
-      const isStale =
-        !cachedDetail ||
-        (serverSummary !== null &&
-          (serverSummary.updatedAt > cachedDetail.updatedAt ||
-            serverSummary.status !== cachedDetail.status));
-      if (isStale) {
-        void fetchManagedSessionDetail(targetDetailId, fetchImpl);
+      setSnapshot((prev) =>
+        reconcileManagedStatusSnapshot(prev, {
+          configured,
+          config: nextConfig,
+          activeSession: active ?? runningOrWaiting,
+          mergedSessions,
+          runningOrWaitingId: runningOrWaiting?.id ?? null,
+          activeId: active?.id ?? null,
+          restoredStageId,
+        }),
+      );
+
+      const targetDetailId = runningOrWaiting?.id ?? restoredStageId ?? active?.id;
+      if (targetDetailId) {
+        const cachedDetail = snapshot.sessionDetails[targetDetailId];
+        const serverSummary = mergedSessions.find((s) => s.id === targetDetailId) ?? null;
+        const isStale =
+          !cachedDetail ||
+          (serverSummary !== null &&
+            (serverSummary.updatedAt > cachedDetail.updatedAt ||
+              serverSummary.status !== cachedDetail.status));
+        if (isStale) {
+          void fetchManagedSessionDetail(targetDetailId, fetchImpl);
+        }
+        if (serverSummary?.status === 'running') {
+          ensureRunningTurnPoll(targetDetailId, fetchImpl);
+        }
       }
-      if (serverSummary?.status === 'running') {
-        ensureRunningTurnPoll(targetDetailId, fetchImpl);
-      }
+    } catch {
+      setSnapshot((prev) => (prev.loaded ? prev : { ...prev, loaded: true }));
     }
-  } catch {
-    setSnapshot((prev) => ({ ...prev, loaded: true }));
-  }
+  });
 }
 
 function prevStageCandidate(
@@ -2678,6 +2689,7 @@ function startManagedSseStream(): void {
       }
 
       sseConnected = true;
+      sseWakeReconnectInProgress = false;
       sseReconnectAttempt = 0;
       lastSseByteAt = Date.now();
       const reader = res.body.getReader();
@@ -2765,6 +2777,7 @@ function startManagedSseStream(): void {
       }
       if (sseAbortController === controller) {
         sseConnected = false;
+        sseWakeReconnectInProgress = false;
         sseAbortController = null;
         if (sseWatchdogTimer !== null) {
           window.clearInterval(sseWatchdogTimer);
@@ -2782,6 +2795,7 @@ function startManagedSseStream(): void {
 
 function stopManagedSseStream(): void {
   sseConnected = false;
+  sseWakeReconnectInProgress = false;
   if (activeSseEventBatcher) {
     activeSseEventBatcher.flush();
     activeSseEventBatcher.dispose();
@@ -2801,21 +2815,18 @@ function stopManagedSseStream(): void {
   }
 }
 
-async function refreshManagedQueue(fetchImpl?: typeof fetch): Promise<void> {
-  try {
-    const res = await hubFetch('/api/managed/queue', { cache: 'no-store' }, fetchImpl);
-    if (!res.ok) return;
-    const data = (await res.json()) as Partial<ManagedQueueSnapshot>;
-    if (!data || typeof data !== 'object') return;
-    setSnapshot((prev) => ({
-      ...prev,
-      queuedTasks: Array.isArray(data.tasks) ? sortQueuedTasks(data.tasks) : prev.queuedTasks,
-      schedules: Array.isArray(data.schedules) ? sortSchedules(data.schedules) : prev.schedules,
-      queueBlockedByHumanLock: Boolean(data.blockedByHumanLock),
-    }));
-  } catch {
-    // Non-fatal: queue polling degrades silently if hub is restarting
-  }
+function refreshManagedQueue(fetchImpl?: typeof fetch): Promise<void> {
+  return queueSingleFlight.run(async () => {
+    try {
+      const res = await hubFetch('/api/managed/queue', { cache: 'no-store' }, fetchImpl);
+      if (!res.ok) return;
+      const data = (await res.json()) as Partial<ManagedQueueSnapshot>;
+      if (!data || typeof data !== 'object') return;
+      setSnapshot((prev) => reconcileManagedQueueSnapshot(prev, data));
+    } catch {
+      // Non-fatal: queue polling degrades silently if hub is restarting
+    }
+  });
 }
 
 async function mutateManagedListItem<TItem, TPayload extends { ok?: boolean; error?: string }>(
@@ -2987,34 +2998,18 @@ async function deleteManagedSchedule(
   );
 }
 
-async function refreshManagedDesktops(fetchImpl?: typeof fetch): Promise<void> {
-  try {
-    const res = await hubFetch('/api/managed/desktops', { cache: 'no-store' }, fetchImpl);
-    if (!res.ok) return;
-    const data = (await res.json()) as {
-      ok?: boolean;
-      mainSession?: ManagedSessionSummary;
-      taskDesktops?: ManagedSessionSummary[];
-      externalDesktops?: ManagedDesktopDigestItem[];
-    };
-    if (!data.ok) return;
-    setSnapshot((prev) => {
-      const mergedById = new Map<string, ManagedSessionSummary>();
-      for (const s of prev.sessions) mergedById.set(s.id, s);
-      if (data.mainSession) mergedById.set(data.mainSession.id, data.mainSession);
-      for (const t of data.taskDesktops ?? []) mergedById.set(t.id, t);
-      return {
-        ...prev,
-        mainSessionId: data.mainSession?.id ?? prev.mainSessionId,
-        externalDesktops: Array.isArray(data.externalDesktops)
-          ? data.externalDesktops
-          : prev.externalDesktops,
-        sessions: Array.from(mergedById.values()).sort((a, b) => b.updatedAt - a.updatedAt),
-      };
-    });
-  } catch {
-    // Ignore transient network errors
-  }
+function refreshManagedDesktops(fetchImpl?: typeof fetch): Promise<void> {
+  return desktopsSingleFlight.run(async () => {
+    try {
+      const res = await hubFetch('/api/managed/desktops', { cache: 'no-store' }, fetchImpl);
+      if (!res.ok) return;
+      const data = (await res.json()) as ManagedDesktopsResponsePayload;
+      if (!data.ok) return;
+      setSnapshot((prev) => reconcileManagedDesktopsSnapshot(prev, data));
+    } catch {
+      // Ignore transient network errors
+    }
+  });
 }
 
 async function mutateDesktopSessionLifecycle(
@@ -3256,20 +3251,36 @@ async function interactWithManagedHi0(
   }
 }
 
-function handleClientWake(): void {
+function handleClientWake(opts?: { bypassCooldown?: boolean }): void {
   if (activeLeases <= 0) return;
   if (typeof document !== 'undefined' && document.hidden) return;
+  const now = Date.now();
+  if (!opts?.bypassCooldown && lastClientWakeAt > 0 && now - lastClientWakeAt < CLIENT_WAKE_COOLDOWN_MS) {
+    return;
+  }
+  lastClientWakeAt = now;
   void refreshManagedStatus();
   void refreshManagedDesktops();
   void refreshManagedQueue();
-  if (!sseAbortController || (lastSseByteAt > 0 && Date.now() - lastSseByteAt > SSE_WAKE_STALE_MS)) {
+  const sseStale =
+    !sseAbortController || (lastSseByteAt > 0 && now - lastSseByteAt > SSE_WAKE_STALE_MS);
+  if (sseStale && !sseWakeReconnectInProgress) {
     stopManagedSseStream();
+    sseWakeReconnectInProgress = true;
     sseReconnectAttempt = 0;
     if (snapshot.mainSessionId) {
       void fetchManagedSessionDetail(snapshot.mainSessionId);
     }
     startManagedSseStream();
   }
+}
+
+function handleClientOnline(): void {
+  handleClientWake({ bypassCooldown: true });
+}
+
+function handleClientFocusOrVisibility(): void {
+  handleClientWake();
 }
 
 function acquireLease(): () => void {
@@ -3301,9 +3312,9 @@ function acquireLease(): () => void {
 
     if (!wakeListenersAttached) {
       wakeListenersAttached = true;
-      window.addEventListener('online', handleClientWake);
-      window.addEventListener('focus', handleClientWake);
-      document.addEventListener('visibilitychange', handleClientWake);
+      window.addEventListener('online', handleClientOnline);
+      window.addEventListener('focus', handleClientFocusOrVisibility);
+      document.addEventListener('visibilitychange', handleClientFocusOrVisibility);
     }
   }
 
@@ -3316,9 +3327,9 @@ function acquireLease(): () => void {
       viewerTokenUnsub = null;
       if (wakeListenersAttached && typeof window !== 'undefined') {
         wakeListenersAttached = false;
-        window.removeEventListener('online', handleClientWake);
-        window.removeEventListener('focus', handleClientWake);
-        document.removeEventListener('visibilitychange', handleClientWake);
+        window.removeEventListener('online', handleClientOnline);
+        window.removeEventListener('focus', handleClientFocusOrVisibility);
+        document.removeEventListener('visibilitychange', handleClientFocusOrVisibility);
       }
     }
   };

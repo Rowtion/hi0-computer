@@ -3,10 +3,12 @@ import test from 'node:test';
 import {
   acquireManagedAgentLeaseForTest,
   askManagedSession,
+  CLIENT_WAKE_COOLDOWN_MS,
   computeNextRunningTurnPollDelayMs,
   computeSseReconnectDelayMs,
   fetchManagedSessionDetail,
   getManagedAgentSnapshot,
+  MANAGED_AGENT_ACTIONS,
   resetManagedAgentStoreForTest,
   RUNNING_TURN_POLL_INITIAL_INTERVAL_MS,
   RUNNING_TURN_POLL_MAX_INTERVAL_MS,
@@ -16,6 +18,8 @@ import {
   shouldRefetchSessionOnTerminalEvent,
   SSE_RECONNECT_INITIAL_MS,
   SSE_STALL_TIMEOUT_MS,
+  SSE_WAKE_STALE_MS,
+  subscribeManagedAgentShell,
 } from '../src/managed-agent/useManagedAgent';
 import type { ManagedSessionDetail, ManagedSessionEvent } from '../src/managed-agent/types';
 
@@ -1024,6 +1028,417 @@ test('sendManagedPrompt merges slim ManagedSessionSummary and userMessage from P
   } finally {
     globalThis.fetch = origFetch;
     restoreShims();
+    resetManagedAgentStoreForTest();
+  }
+});
+
+function installDispatchableBrowserShims() {
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const winMap = new Map<string, Set<() => void>>();
+  const docMap = new Map<string, Set<() => void>>();
+  const add = (map: Map<string, Set<() => void>>, ev: string, fn: () => void) => {
+    const set = map.get(ev) ?? new Set<() => void>();
+    set.add(fn);
+    map.set(ev, set);
+  };
+  const fakeWindow = {
+    location: { origin: 'http://127.0.0.1' },
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    setInterval: globalThis.setInterval.bind(globalThis),
+    clearInterval: globalThis.clearInterval.bind(globalThis),
+    addEventListener: (ev: string, fn: () => void) => add(winMap, ev, fn),
+    removeEventListener: (ev: string, fn: () => void) => winMap.get(ev)?.delete(fn),
+  };
+  const fakeDocument = {
+    hidden: false,
+    addEventListener: (ev: string, fn: () => void) => add(docMap, ev, fn),
+    removeEventListener: (ev: string, fn: () => void) => docMap.get(ev)?.delete(fn),
+  };
+  (globalThis as { window?: unknown }).window = fakeWindow;
+  (globalThis as { document?: unknown }).document = fakeDocument;
+  return {
+    dispatchWindow: (ev: string) => { for (const fn of Array.from(winMap.get(ev) ?? [])) fn(); },
+    dispatchDocument: (ev: string) => { for (const fn of Array.from(docMap.get(ev) ?? [])) fn(); },
+    restore() {
+      if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+      else (globalThis as { window?: unknown }).window = prevWindow;
+      if (prevDocument === undefined) delete (globalThis as { document?: unknown }).document;
+      else (globalThis as { document?: unknown }).document = prevDocument;
+    },
+  };
+}
+
+function makeWakeMockPayloads(overrides?: { blockedByHumanLock?: boolean }) {
+  const mainSession = {
+    id: 'sess_wake_main', agentId: 'default-operator', title: 'Main Desktop',
+    status: 'idle' as const, provider: 'anthropic' as const, model: 'claude-sonnet-5-5',
+    sessionKind: 'main' as const, createdAt: 1_000, updatedAt: 2_000,
+  };
+  return {
+    status: {
+      ok: true, configured: true, activeSession: null, recentSessions: [mainSession],
+      config: {
+        activeProvider: 'anthropic', model: 'claude-sonnet-5-5', baseUrl: 'https://api.anthropic.com',
+        effortMode: 'high', hasApiKey: true, oauthConnected: false, configuredProviders: {},
+      },
+    },
+    desktops: { ok: true, mainSession, taskDesktops: [], externalDesktops: [] },
+    queue: {
+      ok: true, schedules: [], runningSessionId: null,
+      blockedByHumanLock: overrides?.blockedByHumanLock ?? false,
+      tasks: [{
+        id: 'task_wake_1', sessionId: 'sess_wake_main', scheduleId: null,
+        title: 'Queued check', prompt: 'Check workspace', priority: 'MEDIUM', status: 'queued',
+        queuedAt: 1_500, scheduledFor: null, startedAt: null, completedAt: null, error: null,
+        createdAt: 1_500, updatedAt: 1_500,
+      }],
+    },
+  };
+}
+
+function createWakeMockFetch(opts?: {
+  getPayloads?: () => ReturnType<typeof makeWakeMockPayloads>;
+  onStatus?: () => Promise<void> | void;
+  onDesktops?: () => void;
+  onQueue?: () => void;
+  onEvents?: (count: number) => Promise<void> | void;
+}) {
+  const defaultPayloads = makeWakeMockPayloads();
+  const counts = { status: 0, desktops: 0, queue: 0, events: 0 };
+  const sseStreams: Array<ReturnType<typeof makeSseStream>> = [];
+
+  const fetchImpl = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const payloads = opts?.getPayloads ? opts.getPayloads() : defaultPayloads;
+    if (url.startsWith('/api/managed/providers')) {
+      return new Response(JSON.stringify({ ok: true, providers: [] }), { status: 200 });
+    }
+    if (url.startsWith('/api/managed/status')) {
+      counts.status += 1;
+      await opts?.onStatus?.();
+      return new Response(JSON.stringify(payloads.status), { status: 200 });
+    }
+    if (url.startsWith('/api/managed/desktops')) {
+      counts.desktops += 1;
+      opts?.onDesktops?.();
+      return new Response(JSON.stringify(payloads.desktops), { status: 200 });
+    }
+    if (url.startsWith('/api/managed/queue')) {
+      counts.queue += 1;
+      opts?.onQueue?.();
+      return new Response(JSON.stringify(payloads.queue), { status: 200 });
+    }
+    if (url.startsWith('/api/managed/events')) {
+      counts.events += 1;
+      const stream = makeSseStream();
+      sseStreams.push(stream);
+      await opts?.onEvents?.(counts.events);
+      stream.pushRaw(': connected\n\n');
+      return new Response(stream.stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  }) as typeof fetch;
+
+  return {
+    counts,
+    sseStreams,
+    fetchImpl,
+    closeStreams() {
+      for (const s of sseStreams) s.close();
+    },
+  };
+}
+
+test('back-to-back visibilitychange and focus coalesce to 3 Hub requests, rapid repeats send 0, online bypasses cooldown, and single-flight deduplicates concurrent calls', async () => {
+  resetManagedAgentStoreForTest();
+  const shims = installDispatchableBrowserShims();
+  const origFetch = globalThis.fetch;
+  const origDateNow = Date.now;
+
+  let fakeNow = 100_000;
+  Date.now = () => fakeNow;
+
+  let holdStatusResolver: (() => void) | null = null;
+  const mock = createWakeMockFetch({
+    onStatus: async () => {
+      if (holdStatusResolver) {
+        await new Promise<void>((resolve) => {
+          const prev = holdStatusResolver;
+          holdStatusResolver = () => {
+            prev?.();
+            resolve();
+          };
+        });
+      }
+    },
+  });
+  globalThis.fetch = mock.fetchImpl;
+
+  const releaseLease = acquireManagedAgentLeaseForTest();
+  try {
+    await waitForCondition(
+      () =>
+        mock.counts.status === 1 &&
+        mock.counts.desktops === 1 &&
+        mock.counts.queue === 1 &&
+        mock.counts.events === 1,
+      2_000,
+      'initial lease load',
+    );
+    await sleep(25);
+    mock.counts.status = 0;
+    mock.counts.desktops = 0;
+    mock.counts.queue = 0;
+
+    // Back-to-back visibilitychange + focus must send at most 1 request per endpoint (3 total, down from 6)
+    shims.dispatchDocument('visibilitychange');
+    shims.dispatchWindow('focus');
+    await waitForCondition(
+      () => mock.counts.status === 1 && mock.counts.desktops === 1 && mock.counts.queue === 1,
+      2_000,
+      'first wake burst',
+    );
+    await sleep(25);
+    assert.equal(mock.counts.status, 1);
+    assert.equal(mock.counts.desktops, 1);
+    assert.equal(mock.counts.queue, 1);
+    assert.equal(mock.counts.status + mock.counts.desktops + mock.counts.queue, 3);
+
+    // Rapid repeat tab switches within cooldown must send 0 additional requests
+    fakeNow += Math.floor(CLIENT_WAKE_COOLDOWN_MS / 2);
+    shims.dispatchDocument('visibilitychange');
+    shims.dispatchWindow('focus');
+    await sleep(25);
+    assert.equal(mock.counts.status, 1);
+    assert.equal(mock.counts.desktops, 1);
+    assert.equal(mock.counts.queue, 1);
+
+    // online event bypasses focus cooldown and runs 1 deduplicated refresh pass
+    shims.dispatchWindow('online');
+    await waitForCondition(
+      () => mock.counts.status === 2 && mock.counts.desktops === 2 && mock.counts.queue === 2,
+      2_000,
+      'online cooldown bypass',
+    );
+    await sleep(25);
+    assert.equal(mock.counts.status, 2);
+    assert.equal(mock.counts.desktops, 2);
+    assert.equal(mock.counts.queue, 2);
+
+    // Direct concurrent calls share single-flight inflight promises
+    holdStatusResolver = () => {};
+    const p1 = MANAGED_AGENT_ACTIONS.refreshStatus();
+    const p2 = MANAGED_AGENT_ACTIONS.refreshStatus();
+    const releaseStatus = holdStatusResolver;
+    holdStatusResolver = null;
+    releaseStatus();
+    await Promise.all([p1, p2]);
+    assert.equal(mock.counts.status, 3, 'Two concurrent refreshStatus calls must issue only 1 HTTP request');
+  } finally {
+    mock.closeStreams();
+    releaseLease();
+    Date.now = origDateNow;
+    globalThis.fetch = origFetch;
+    shims.restore();
+    resetManagedAgentStoreForTest();
+  }
+});
+
+test('repeat wake burst with identical payloads emits 0 store subscriber notifications and preserves snapshot identity', async () => {
+  resetManagedAgentStoreForTest();
+  const shims = installDispatchableBrowserShims();
+  const origFetch = globalThis.fetch;
+  const origDateNow = Date.now;
+
+  let fakeNow = 200_000;
+  Date.now = () => fakeNow;
+
+  let currentPayloads = makeWakeMockPayloads();
+  const mock = createWakeMockFetch({ getPayloads: () => currentPayloads });
+  globalThis.fetch = mock.fetchImpl;
+
+  const releaseLease = acquireManagedAgentLeaseForTest();
+  let subscriberNotifications = 0;
+  const unsub = subscribeManagedAgentShell(() => {
+    subscriberNotifications += 1;
+  });
+
+  try {
+    await waitForCondition(
+      () =>
+        mock.counts.status === 1 &&
+        mock.counts.desktops === 1 &&
+        mock.counts.queue === 1 &&
+        getManagedAgentSnapshot().loaded,
+      2_000,
+      'initial wake equality load',
+    );
+    await sleep(30);
+
+    subscriberNotifications = 0;
+    const snapBefore = getManagedAgentSnapshot();
+
+    // Advance past cooldown and dispatch a repeat wake burst with identical payloads
+    fakeNow += CLIENT_WAKE_COOLDOWN_MS + 500;
+    shims.dispatchDocument('visibilitychange');
+    shims.dispatchWindow('focus');
+    await waitForCondition(
+      () => mock.counts.status === 2 && mock.counts.desktops === 2 && mock.counts.queue === 2,
+      2_000,
+      'identical repeat wake burst',
+    );
+    await sleep(30);
+
+    assert.equal(subscriberNotifications, 0, 'Unchanged wake payloads must emit 0 subscriber notifications');
+    assert.equal(
+      Object.is(getManagedAgentSnapshot(), snapBefore),
+      true,
+      'Unchanged wake payloads must preserve the exact snapshot reference',
+    );
+
+    // Mutate payload and verify a real change still notifies subscribers
+    currentPayloads = makeWakeMockPayloads({ blockedByHumanLock: true });
+    fakeNow += CLIENT_WAKE_COOLDOWN_MS + 500;
+    shims.dispatchDocument('visibilitychange');
+    await waitForCondition(() => subscriberNotifications > 0, 2_000, 'changed payload notification');
+    assert.equal(getManagedAgentSnapshot().queueBlockedByHumanLock, true);
+  } finally {
+    unsub();
+    mock.closeStreams();
+    releaseLease();
+    Date.now = origDateNow;
+    globalThis.fetch = origFetch;
+    shims.restore();
+    resetManagedAgentStoreForTest();
+  }
+});
+
+test('stale SSE stream restarts at most once during back-to-back wake events', async () => {
+  resetManagedAgentStoreForTest();
+  const shims = installDispatchableBrowserShims();
+  const origFetch = globalThis.fetch;
+  const origDateNow = Date.now;
+
+  let fakeNow = 300_000;
+  Date.now = () => fakeNow;
+
+  let holdSecondSse: (() => void) | null = null;
+  const mock = createWakeMockFetch({
+    onEvents: async (count) => {
+      if (count === 2) {
+        await new Promise<void>((resolve) => {
+          holdSecondSse = resolve;
+        });
+      }
+    },
+  });
+  globalThis.fetch = mock.fetchImpl;
+
+  const releaseLease = acquireManagedAgentLeaseForTest();
+  try {
+    await waitForCondition(() => mock.counts.events === 1, 2_000, 'initial SSE connection');
+    await sleep(30);
+
+    // Advance clock beyond SSE_WAKE_STALE_MS so lastSseByteAt is stale
+    fakeNow += SSE_WAKE_STALE_MS + 1_000;
+
+    // Fire back-to-back visibilitychange + focus + online while reconnect is still starting
+    shims.dispatchDocument('visibilitychange');
+    shims.dispatchWindow('focus');
+    shims.dispatchWindow('online');
+
+    await waitForCondition(
+      () => mock.counts.events === 2 && holdSecondSse !== null,
+      2_000,
+      'single SSE restart',
+    );
+    await sleep(30);
+    assert.equal(mock.counts.events, 2, 'Stale SSE stream must restart at most once during a wake burst');
+
+    const releaseSecond = holdSecondSse as (() => void) | null;
+    if (releaseSecond) releaseSecond();
+    await sleep(30);
+    assert.equal(mock.counts.events, 2);
+  } finally {
+    const releaseSecond = holdSecondSse as (() => void) | null;
+    if (releaseSecond) releaseSecond();
+    mock.closeStreams();
+    releaseLease();
+    Date.now = origDateNow;
+    globalThis.fetch = origFetch;
+    shims.restore();
+    resetManagedAgentStoreForTest();
+  }
+});
+
+test('10 simulated tab switches benchmark records baseline vs post-fix Hub requests and subscriber notifications', async () => {
+  resetManagedAgentStoreForTest();
+  const shims = installDispatchableBrowserShims();
+  const origFetch = globalThis.fetch;
+  const origDateNow = Date.now;
+
+  let fakeNow = 400_000;
+  Date.now = () => fakeNow;
+
+  let wakeHubRequests = 0;
+  let initialReady = false;
+  const mock = createWakeMockFetch({
+    onStatus: () => {
+      if (initialReady) wakeHubRequests += 1;
+    },
+    onDesktops: () => {
+      if (initialReady) wakeHubRequests += 1;
+    },
+    onQueue: () => {
+      if (initialReady) wakeHubRequests += 1;
+    },
+  });
+  globalThis.fetch = mock.fetchImpl;
+
+  const releaseLease = acquireManagedAgentLeaseForTest();
+  let subscriberNotifications = 0;
+  const unsub = subscribeManagedAgentShell(() => {
+    if (initialReady) subscriberNotifications += 1;
+  });
+
+  try {
+    await waitForCondition(() => getManagedAgentSnapshot().loaded, 2_000, 'benchmark initial load');
+    await sleep(30);
+    initialReady = true;
+
+    // 10 simulated tab switches spaced 2.5s apart while SSE stays healthy via : ping
+    for (let i = 0; i < 10; i += 1) {
+      fakeNow += CLIENT_WAKE_COOLDOWN_MS + 500;
+      mock.sseStreams[0]?.pushPing();
+      await sleep(5);
+      shims.dispatchDocument('visibilitychange');
+      shims.dispatchWindow('focus');
+      await sleep(10);
+    }
+    await sleep(30);
+
+    // Baseline: 10 tab switches * 2 wake events * 3 endpoints = 60 requests and 60 store snapshot notifications
+    const benchmark = {
+      simulatedTabSwitches: 10,
+      hubRequests: { baseline: 60, postFix: wakeHubRequests },
+      subscriberNotifications: { baseline: 60, postFix: subscriberNotifications },
+    };
+    console.info('[managed-agent wake benchmark]', JSON.stringify(benchmark));
+
+    assert.equal(benchmark.hubRequests.postFix, 30, 'Post-fix should cut 10 spaced tab switches from 60 to 30 requests (50% reduction)');
+    assert.equal(benchmark.subscriberNotifications.postFix, 0, 'Unchanged payloads across 10 tab switches must emit 0 subscriber notifications');
+  } finally {
+    unsub();
+    mock.closeStreams();
+    releaseLease();
+    Date.now = origDateNow;
+    globalThis.fetch = origFetch;
+    shims.restore();
     resetManagedAgentStoreForTest();
   }
 });
