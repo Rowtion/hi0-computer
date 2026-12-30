@@ -3478,16 +3478,25 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
               const k = keySeq[stepIdx % keySeq.length]!;
               stepIdx += 1;
               void dispatchCdpBatch(deps.hostBrowser, buildCdpCommandsForKey(k), burstTargetId)
-                .then(() => {
+                .then((res) => {
                   if (cancelled) return;
+                  if (!res.ok) {
+                    cancelThis();
+                    if (activeKeyBurstControl === ctrl) {
+                      activeKeyBurstControl = null;
+                    }
+                    return;
+                  }
                   const now = Date.now();
                   if (now - lastVisionAt >= 650) {
                     lastVisionAt = now;
                     void notifyVisualMutation();
                   }
                   timer = setTimeout(runNextStep, currentIntervalMs);
+                  timer.unref?.();
                 })
                 .catch(() => {
+                  cancelThis();
                   if (activeKeyBurstControl === ctrl) {
                     activeKeyBurstControl = null;
                   }
@@ -3508,6 +3517,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
                 if (!cancelled && timer && mode !== 'slower') {
                   clearTimeout(timer);
                   timer = setTimeout(runNextStep, currentIntervalMs);
+                  timer.unref?.();
                 }
                 return currentIntervalMs;
               },

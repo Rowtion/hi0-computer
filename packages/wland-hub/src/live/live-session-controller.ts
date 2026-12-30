@@ -2212,6 +2212,7 @@ export async function runLiveClientSession(
     uiSynthesisBridge.abortSynthesesMatching(filter);
 
   const resetSessionState = (preserveSynthesisSessionId?: string): void => {
+    reflexActuators.stopActiveKeyBurst();
     abortActiveSidecar();
     currentUserTurnSeq += 1;
     lastSidecarUiActTurnSeq = 0;
