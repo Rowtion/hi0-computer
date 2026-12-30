@@ -3308,10 +3308,10 @@ export abstract class BaseHttpGuestVmDriver {
       };
       const payloadArg = JSON.stringify(payloadObj);
       const firewallScript = loadFirewallScript();
-      // Pipe the single-source `container/firewall.sh` over stdin (`/bin/sh -s -- <payload>`)
-      // via root exec so container-disk firewall.sh cannot be tampered with and Windows WSL 2
+      // Pipe the single-source `container/firewall.py` over stdin (`python3 -I - <payload>`)
+      // via root exec so container-disk firewall files cannot be tampered with and Windows WSL 2
       // never hits Win32's 32,767-char CreateProcessW command-line limit.
-      const execResult = await this.execGuestRootCommand(['/bin/sh', '-s', '--', payloadArg], {
+      const execResult = await this.execGuestRootCommand(['python3', '-I', '-', payloadArg], {
         timeoutMs: 15_000,
         stdin: firewallScript,
         maxBufferBytes: 1024 * 1024,

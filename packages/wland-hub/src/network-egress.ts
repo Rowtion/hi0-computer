@@ -6,9 +6,9 @@ import { fileURLToPath } from 'node:url';
  * Container Network Egress Policy (`all` | `allowlist` | `none`).
  *
  * Security invariants:
- * - Private/RFC1918/link-local CIDRs are ALWAYS blocked in `container/firewall.sh`
+ * - Private/RFC1918/link-local CIDRs are ALWAYS blocked in `container/firewall.py`
  *   so containers cannot reach the host LAN or cloud metadata services.
- * - In `allowlist` mode, `container/firewall.sh` blocks direct outbound traffic
+ * - In `allowlist` mode, `container/firewall.py` blocks direct outbound traffic
  *   and allows ONLY the HostEgressProxy gateway TCP endpoint (`<hostGatewayIp>:<port>`),
  *   so HostEgressProxy enforces real wildcard domain allowlists (`*.github.com`),
  *   Fake-IP TUN awareness, and DNS-rebinding guards without any container DNS polling.
@@ -153,28 +153,28 @@ export function normalizeNetworkEgressPolicy(
 let cachedFirewallScript: string | null = null;
 
 /**
- * Resolve the single-source `container/firewall.sh` asset path.
+ * Resolve the single-source `container/firewall.py` asset path.
  * In packaged macOS (`Hi0.app`) and Windows builds, `wland-hub` copies
- * `container/firewall.sh` into `packages/wland-hub/dist/firewall.sh`.
- * During source/tsx execution, falls back directly to `<repo>/container/firewall.sh`.
+ * `container/firewall.py` into `packages/wland-hub/dist/firewall.py`.
+ * During source/tsx execution, falls back directly to `<repo>/container/firewall.py`.
  */
 export function resolveFirewallScriptPath(): string {
   const here = dirname(fileURLToPath(import.meta.url));
   const candidates = [
-    join(here, 'firewall.sh'),
-    resolve(here, '../dist/firewall.sh'),
-    resolve(here, '../../../container/firewall.sh'),
+    join(here, 'firewall.py'),
+    resolve(here, '../dist/firewall.py'),
+    resolve(here, '../../../container/firewall.py'),
   ];
   for (const candidate of candidates) {
     if (existsSync(candidate)) {
       return candidate;
     }
   }
-  throw new Error(`Unable to locate single-source firewall.sh (searched: ${candidates.join(', ')})`);
+  throw new Error(`Unable to locate single-source firewall.py (searched: ${candidates.join(', ')})`);
 }
 
 /**
- * Load the single-source `container/firewall.sh` script to push via root stdin
+ * Load the single-source `container/firewall.py` script to push via root stdin
  * on container boot, reconnect, and policy changes.
  */
 export function loadFirewallScript(options?: { bypassCache?: boolean }): string {

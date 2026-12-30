@@ -233,7 +233,7 @@ test('Hub exposes /api/system/egress/proxy and /api/system/egress/violations', a
   }
 });
 
-test('P0-6 & P0-7: single-source firewall.sh blocks private/metadata IPv4/IPv6 CIDRs and HostEgressProxy aborts upstream on client disconnect', async () => {
+test('P0-6 & P0-7: single-source firewall.py blocks private/metadata IPv4/IPv6 CIDRs and HostEgressProxy aborts upstream on client disconnect', async () => {
   const firewallScript = loadFirewallScript();
   for (const cidr of [
     '198.18.0.0/15',
@@ -245,7 +245,7 @@ test('P0-6 & P0-7: single-source firewall.sh blocks private/metadata IPv4/IPv6 C
   ]) {
     assert.ok(
       firewallScript.includes(cidr),
-      `Expected single-source firewall.sh to block CIDR ${cidr}`,
+      `Expected single-source firewall.py to block CIDR ${cidr}`,
     );
   }
 
