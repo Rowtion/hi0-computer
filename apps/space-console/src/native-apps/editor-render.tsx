@@ -549,7 +549,9 @@ export function renderMarkdownDocument(
               <thead>
                 <tr>
                   {token.headers.map((h, hIdx) => (
-                    <th key={hIdx}>{renderInlineMarkdown(h, options)}</th>
+                    <th key={hIdx} scope="col">
+                      {renderInlineMarkdown(h, options)}
+                    </th>
                   ))}
                 </tr>
               </thead>

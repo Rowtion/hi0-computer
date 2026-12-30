@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import React, {
+  memo,
   Suspense,
   useCallback,
   useEffect,
@@ -40,6 +41,7 @@ import {
   hasCompletedBootstrapFirstTurn,
   resolveBootstrapCapsuleSubmitAction,
   resolveBootstrapEscapeAction,
+  resolveBootstrapVoiceToggleAction,
   shouldDismissDockedMissions,
   shouldTriggerDawnReveal,
   type VoiceBootstrapPhase,
@@ -81,6 +83,7 @@ import type {
 import {
   useManagedSessionSidecar,
   useManagedSessionStreaming,
+  useManagedSessionTools,
   type ManagedPromptImageAttachment,
 } from './useManagedAgent';
 import {
@@ -130,7 +133,7 @@ const INITIAL_LIVE_VOICE_STATE: LiveVoiceRuntimeState = {
 };
 
 type QueuedVoiceCommand =
-  | { type: 'prepareBootstrapAudio'; opts?: { silent?: boolean } }
+  | { type: 'prepareBootstrapAudio'; opts?: { silent?: boolean; skipHubPrewarm?: boolean } }
   | { type: 'prewarmMic'; opts?: { force?: boolean; ttlMs?: number } }
   | {
       type: 'start';
@@ -146,6 +149,59 @@ type QueuedVoiceCommand =
       cue: 'ready' | 'quiet_pause' | 'mission_running';
       mission?: string;
     };
+
+/**
+ * Coalesces queued lazy-bridge commands when onboarding exits before `LiveVoiceRuntimeBridge`
+ * mounts. Rewrites a cancelled `start({ bootstrap: true })` to desktop mode (`bootstrap: false`)
+ * and drops the paired `completeBootstrap` and obsolete bootstrap-only cues so we never open
+ * a `?bootstrap=1` socket only to immediately discard the exit frame.
+ */
+function coalesceQueuedVoiceCommands(
+  queued: readonly QueuedVoiceCommand[],
+): QueuedVoiceCommand[] {
+  const result: QueuedVoiceCommand[] = [];
+  const skipIndices = new Set<number>();
+
+  for (let i = 0; i < queued.length; i += 1) {
+    if (skipIndices.has(i)) continue;
+    const cmd = queued[i]!;
+
+    if (cmd.type === 'start' && cmd.startOpts?.bootstrap) {
+      let lastCompleteIdx = -1;
+      for (let j = i + 1; j < queued.length; j += 1) {
+        const nextCmd = queued[j]!;
+        if (nextCmd.type === 'start') {
+          break;
+        }
+        if (nextCmd.type === 'completeBootstrap') {
+          lastCompleteIdx = j;
+        }
+      }
+
+      if (lastCompleteIdx !== -1) {
+        for (let j = i + 1; j <= lastCompleteIdx; j += 1) {
+          const midCmd = queued[j]!;
+          if (
+            midCmd.type === 'completeBootstrap' ||
+            midCmd.type === 'sendBootstrapProgress' ||
+            midCmd.type === 'sendBootstrapStageCue'
+          ) {
+            skipIndices.add(j);
+          }
+        }
+        result.push({
+          ...cmd,
+          startOpts: { ...cmd.startOpts, bootstrap: false },
+        });
+        continue;
+      }
+    }
+
+    result.push(cmd);
+  }
+
+  return result;
+}
 
 import {
   clampNum,
@@ -188,7 +244,7 @@ const EMPTY_SPIRIT_MESSAGES: readonly ManagedMessage[] = [];
 
 export interface SpiritOrbDockHandle {
   /** Pre-unlocks WebAudio & starts 12s mic prewarm synchronously inside a click gesture before async key verification. */
-  prepareBootstrapAudio: (opts?: { silent?: boolean }) => void;
+  prepareBootstrapAudio: (opts?: { silent?: boolean; skipHubPrewarm?: boolean }) => void;
   /** Cancels any pre-unlocked audio/mic prewarm if async key verification fails. */
   cancelBootstrapAudioPrep: () => void;
   /** Synchronously unlocks audio, prewarms mic (unless silent), and starts bootstrap live voice in the single SpiritOrbDock. */
@@ -302,6 +358,501 @@ export interface SpiritOrbDockProps {
   onOpenSystemSettings?: () => void;
 }
 
+const EMPTY_SPIRIT_TOOLS: readonly ManagedToolTrace[] = [];
+
+interface SpiritOrbDeliverableForwarderProps {
+  visible: boolean;
+  canDisplayLiveTurnInWindow: boolean;
+  isRunning: boolean;
+  isFreshCompletedMsg: boolean;
+  latestAssistantMsg: ManagedMessage | null;
+  messagesLength: number;
+  sessionId: string | null;
+  streamingProp: ManagedStreamingTurnState | null | undefined;
+  deliveredHi0UiMsgIdsRef: React.MutableRefObject<Set<string>>;
+}
+
+const SpiritOrbDeliverableForwarder = memo(function SpiritOrbDeliverableForwarder({
+  visible,
+  canDisplayLiveTurnInWindow,
+  isRunning,
+  isFreshCompletedMsg,
+  latestAssistantMsg,
+  messagesLength,
+  sessionId,
+  streamingProp,
+  deliveredHi0UiMsgIdsRef,
+}: SpiritOrbDeliverableForwarderProps) {
+  const storeStreaming = useManagedSessionStreaming(
+    streamingProp === undefined && visible && canDisplayLiveTurnInWindow ? sessionId : null,
+  );
+  const streaming = streamingProp !== undefined ? streamingProp : storeStreaming;
+
+  // Forward structured ```hi0-ui deliverables produced by text turns (`⌘K`) directly onto the Spatial Canvas
+  useEffect(() => {
+    if (!visible || !canDisplayLiveTurnInWindow) return;
+    const streamText = streaming?.text?.trim() ?? '';
+    if (isRunning && streamText && extractHi0UiCodeFromDeliverableText(streamText).foundFence) {
+      const turnKey = `${sessionId ?? 'active'}:${messagesLength}`;
+      upsertSpatialDeliverableFromTurnText({
+        turnKey,
+        sessionId,
+        markdown: streamText,
+        final: false,
+      });
+      return;
+    }
+
+    if (
+      !isRunning &&
+      isFreshCompletedMsg &&
+      latestAssistantMsg?.id &&
+      latestAssistantMsg.text &&
+      !deliveredHi0UiMsgIdsRef.current.has(latestAssistantMsg.id)
+    ) {
+      if (extractHi0UiCodeFromDeliverableText(latestAssistantMsg.text).foundFence) {
+        deliveredHi0UiMsgIdsRef.current.add(latestAssistantMsg.id);
+        const turnKey = `${sessionId ?? 'active'}:${Math.max(0, messagesLength - 1)}`;
+        upsertSpatialDeliverableFromTurnText({
+          turnKey,
+          sessionId,
+          markdown: latestAssistantMsg.text,
+          final: true,
+        });
+      }
+    }
+  }, [
+    canDisplayLiveTurnInWindow,
+    deliveredHi0UiMsgIdsRef,
+    isFreshCompletedMsg,
+    isRunning,
+    latestAssistantMsg,
+    messagesLength,
+    sessionId,
+    streaming?.text,
+    visible,
+  ]);
+
+  return null;
+});
+
+interface SpiritOrbOverheadReceiptProps {
+  visible: boolean;
+  isOnboardingHero: boolean;
+  isBootstrapActive: boolean;
+  effectiveLiveVoiceActive: boolean;
+  stage: SpiritOrbStage;
+  orbHovered: boolean;
+  composerFocused: boolean;
+  docVisible: boolean;
+  effectiveBackdropOccluded: boolean;
+  subtitleSuppressed: boolean;
+  companionOpen: boolean;
+  companionSide: 'left' | 'right';
+  wallpaperTone?: 'dark' | 'light';
+  docTheme: 'dark' | 'light';
+  textReceiptDockBottom: boolean;
+  textReceiptStyle: React.CSSProperties;
+  textReceiptPalette: ReturnType<typeof resolveSubtitleDisplayPalette>;
+  textReceiptFontSizePx: number;
+  useSubtitlePortal: boolean;
+  sessionId: string | null;
+  activeSessionKey: string;
+  isRunning: boolean;
+  canDisplayLiveTurnInWindow: boolean;
+  lastError: string | null;
+  hasActiveTurnTrack: boolean;
+  hasPendingLocalSubmit: boolean;
+  isFreshCompletedMsg: boolean;
+  latestAssistantMsg: ManagedMessage | null;
+  messagesLength: number;
+  streamingProp: ManagedStreamingTurnState | null | undefined;
+  sidecarStreamProp:
+    | ManagedSidecarStreamEntry
+    | readonly ManagedSidecarStreamEntry[]
+    | null
+    | undefined;
+  deliveredHi0UiMsgIdsRef: React.MutableRefObject<Set<string>>;
+  dismissEphemeralReplyRef: React.MutableRefObject<(() => void) | null>;
+  resetDismissedReceiptsRef: React.MutableRefObject<(() => void) | null>;
+  hasSentBubble: boolean;
+  onClearSentBubble: () => void;
+  trackDormantReceiptSuppression: boolean;
+  onDormantReceiptSuppressionChange: (suppressed: boolean) => void;
+  onDismissSidecar?: (queryId?: string) => void;
+  onOpenTextVenue?: () => void;
+  onOpenFullActivitySession: (sessionId: string) => void;
+}
+
+const SpiritOrbOverheadReceipt = memo(function SpiritOrbOverheadReceipt({
+  visible,
+  isOnboardingHero,
+  isBootstrapActive,
+  effectiveLiveVoiceActive,
+  stage,
+  orbHovered,
+  composerFocused,
+  docVisible,
+  effectiveBackdropOccluded,
+  subtitleSuppressed,
+  companionOpen,
+  companionSide,
+  wallpaperTone,
+  docTheme,
+  textReceiptDockBottom,
+  textReceiptStyle,
+  textReceiptPalette,
+  textReceiptFontSizePx,
+  useSubtitlePortal,
+  sessionId,
+  activeSessionKey,
+  isRunning,
+  canDisplayLiveTurnInWindow,
+  lastError,
+  hasActiveTurnTrack,
+  hasPendingLocalSubmit,
+  isFreshCompletedMsg,
+  latestAssistantMsg,
+  messagesLength,
+  streamingProp,
+  sidecarStreamProp,
+  deliveredHi0UiMsgIdsRef,
+  dismissEphemeralReplyRef,
+  resetDismissedReceiptsRef,
+  hasSentBubble,
+  onClearSentBubble,
+  trackDormantReceiptSuppression,
+  onDormantReceiptSuppressionChange,
+  onDismissSidecar,
+  onOpenTextVenue,
+  onOpenFullActivitySession,
+}: SpiritOrbOverheadReceiptProps) {
+  const { t } = useI18n();
+  const { announce } = useLiveAnnouncer();
+
+  const storeStreaming = useManagedSessionStreaming(
+    streamingProp === undefined ? sessionId : null,
+  );
+  const streaming = streamingProp !== undefined ? streamingProp : storeStreaming;
+  const storeSidecar = useManagedSessionSidecar(
+    sidecarStreamProp === undefined ? sessionId : null,
+  );
+  const sidecarStream = sidecarStreamProp !== undefined ? sidecarStreamProp : storeSidecar;
+
+  const [dismissedSidecarId, setDismissedSidecarId] = useState<string | null>(null);
+  const [dismissedReplyKey, setDismissedReplyKey] = useState<string | null>(null);
+  const [replyHovered, setReplyHovered] = useState(false);
+  const replyAutoFadeTimerRef = useRef<number | null>(null);
+  const lastAnnouncedSidecarKeyRef = useRef<string | null>(null);
+
+  useEffect(
+    () => () => {
+      if (typeof window !== 'undefined' && replyAutoFadeTimerRef.current !== null) {
+        window.clearTimeout(replyAutoFadeTimerRef.current);
+      }
+    },
+    [],
+  );
+
+  const sidecarEntries = useMemo<readonly ManagedSidecarStreamEntry[]>(() => {
+    if (!sidecarStream) return [];
+    const list = Array.isArray(sidecarStream) ? sidecarStream : [sidecarStream];
+    return list.filter(
+      (entry): entry is ManagedSidecarStreamEntry =>
+        Boolean(entry && (!entry.sessionId || !sessionId || entry.sessionId === sessionId)),
+    );
+  }, [sessionId, sidecarStream]);
+
+  const latestSidecar =
+    sidecarEntries.length > 0 ? sidecarEntries[sidecarEntries.length - 1] : null;
+
+  const showOverheadSidecarCard =
+    !isOnboardingHero &&
+    stage !== 'panel' &&
+    Boolean(latestSidecar && latestSidecar.queryId !== dismissedSidecarId) &&
+    !(effectiveBackdropOccluded && latestSidecar?.status === 'completed');
+
+  // De-emphasized chat history: never auto-pop a scrollable chatbox panel on text turns.
+  // Instead, present the current turn's concise answer as a frameless subtitle-grade receipt at the top of the stage
+  // (sharing Live Voice's exact subtitle visual language; rich details live in the browser tab or Artifact Workbench).
+  const ephemeralReply = useMemo(() => {
+    if (
+      !visible ||
+      isOnboardingHero ||
+      effectiveLiveVoiceActive ||
+      stage === 'panel' ||
+      isBootstrapActive
+    ) {
+      return null;
+    }
+    const streamText = streaming?.text?.trim() ?? '';
+    if (isRunning && streamText && canDisplayLiveTurnInWindow) {
+      if (extractHi0UiCodeFromDeliverableText(streamText).foundFence) return null;
+      const key = `${activeSessionKey}:stream:${messagesLength}`;
+      if (dismissedReplyKey === key) return null;
+      return { key, text: streamText, streaming: true, error: false };
+    }
+    if (!isRunning && lastError && (hasActiveTurnTrack || hasPendingLocalSubmit)) {
+      const key = `${activeSessionKey}:err:${lastError}`;
+      if (dismissedReplyKey === key) return null;
+      return { key, text: lastError, streaming: false, error: true };
+    }
+
+    if (!isRunning && isFreshCompletedMsg && latestAssistantMsg?.text?.trim()) {
+      if (extractHi0UiCodeFromDeliverableText(latestAssistantMsg.text).foundFence) return null;
+      if (deliveredHi0UiMsgIdsRef.current.has(latestAssistantMsg.id)) return null;
+      const key = `${activeSessionKey}:msg:${latestAssistantMsg.id}`;
+      if (dismissedReplyKey === key) return null;
+      return {
+        key,
+        text: latestAssistantMsg.text.trim(),
+        streaming: false,
+        error: false,
+      };
+    }
+    return null;
+  }, [
+    activeSessionKey,
+    canDisplayLiveTurnInWindow,
+    deliveredHi0UiMsgIdsRef,
+    dismissedReplyKey,
+    effectiveLiveVoiceActive,
+    hasActiveTurnTrack,
+    hasPendingLocalSubmit,
+    isBootstrapActive,
+    isFreshCompletedMsg,
+    isOnboardingHero,
+    isRunning,
+    lastError,
+    latestAssistantMsg,
+    messagesLength,
+    stage,
+    streaming?.text,
+    visible,
+  ]);
+
+  dismissEphemeralReplyRef.current = ephemeralReply
+    ? () => setDismissedReplyKey(ephemeralReply.key)
+    : null;
+  resetDismissedReceiptsRef.current = () => {
+    setDismissedSidecarId(null);
+    setDismissedReplyKey(null);
+  };
+
+  useEscapeLayer(
+    visible && !isOnboardingHero && stage !== 'capsule' && !orbHovered && Boolean(ephemeralReply),
+    ESCAPE_LAYER_PRIORITY.SPIRIT_ORB_DOCK,
+    () => {
+      if (ephemeralReply) {
+        setDismissedReplyKey(ephemeralReply.key);
+      }
+    },
+  );
+
+  // Gently auto-fade completed subtitle receipts while visible & unhovered (paused on hover/focus)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (replyAutoFadeTimerRef.current !== null) {
+      window.clearTimeout(replyAutoFadeTimerRef.current);
+      replyAutoFadeTimerRef.current = null;
+    }
+    if (
+      !docVisible ||
+      !ephemeralReply ||
+      ephemeralReply.streaming ||
+      ephemeralReply.error ||
+      replyHovered ||
+      composerFocused
+    ) {
+      return;
+    }
+    const targetKey = ephemeralReply.key;
+    const autoFadeMs = effectiveBackdropOccluded ? 8_000 : 12_000;
+    replyAutoFadeTimerRef.current = window.setTimeout(() => {
+      replyAutoFadeTimerRef.current = null;
+      setDismissedReplyKey(targetKey);
+    }, autoFadeMs);
+    return () => {
+      if (replyAutoFadeTimerRef.current !== null) {
+        window.clearTimeout(replyAutoFadeTimerRef.current);
+        replyAutoFadeTimerRef.current = null;
+      }
+    };
+  }, [composerFocused, docVisible, effectiveBackdropOccluded, ephemeralReply, replyHovered]);
+
+  // Clear `sentBubble` early as soon as reply tokens begin streaming so output feels instantaneous
+  useEffect(() => {
+    if (hasSentBubble && ephemeralReply) {
+      onClearSentBubble();
+    }
+  }, [ephemeralReply, hasSentBubble, onClearSentBubble]);
+
+  // Only propagate receipt visibility to the root dock when the unconfigured hover tip is active
+  useEffect(() => {
+    if (!trackDormantReceiptSuppression) return;
+    onDormantReceiptSuppressionChange(Boolean(ephemeralReply || showOverheadSidecarCard));
+  }, [
+    ephemeralReply,
+    onDormantReceiptSuppressionChange,
+    showOverheadSidecarCard,
+    trackDormantReceiptSuppression,
+  ]);
+
+  useEffect(() => {
+    if (!showOverheadSidecarCard || !latestSidecar) {
+      if (!latestSidecar) {
+        lastAnnouncedSidecarKeyRef.current = null;
+      }
+      return;
+    }
+
+    if (latestSidecar.status === 'failed') {
+      const key = `${latestSidecar.queryId}:failed`;
+      if (lastAnnouncedSidecarKeyRef.current === key) return;
+      lastAnnouncedSidecarKeyRef.current = key;
+      announce(latestSidecar.error || t('managed.status.error'), {
+        politeness: 'assertive',
+        dedupeKey: `sidecar:error:${latestSidecar.queryId}`,
+      });
+      return;
+    }
+
+    const trimmedAnswer = latestSidecar.answer?.trim() ?? '';
+    if (latestSidecar.status === 'completed' && trimmedAnswer) {
+      const key = `${latestSidecar.queryId}:completed`;
+      if (lastAnnouncedSidecarKeyRef.current === key) return;
+      lastAnnouncedSidecarKeyRef.current = key;
+      announce(trimmedAnswer, {
+        politeness: 'polite',
+        dedupeKey: `sidecar:answer:${latestSidecar.queryId}`,
+      });
+    }
+  }, [
+    announce,
+    latestSidecar?.answer,
+    latestSidecar?.error,
+    latestSidecar?.queryId,
+    latestSidecar?.status,
+    showOverheadSidecarCard,
+    t,
+  ]);
+
+  const activeTextReceipt = useMemo(() => {
+    // When converged text interaction lives in the Right IM Venue, NEVER pop a floating truncated
+    // top text banner over the desktop or drawer — text replies live cleanly in the IM stream.
+    if (onOpenTextVenue) {
+      return null;
+    }
+    if (showOverheadSidecarCard && latestSidecar) {
+      const isErr = latestSidecar.status === 'failed';
+      const raw = isErr
+        ? latestSidecar.error || t('managed.status.error')
+        : latestSidecar.answer?.trim() || t('managed.stage.thinking');
+      const formatted = isErr ? { text: raw, truncated: false } : formatSubtitleReceiptText(raw);
+      if (!formatted.text) return null;
+      return {
+        kind: 'sidecar' as const,
+        key: `sidecar:${latestSidecar.queryId}`,
+        text: formatted.text,
+        truncated: formatted.truncated,
+        streaming: latestSidecar.status !== 'completed' && latestSidecar.status !== 'failed',
+        error: isErr,
+        onDismiss: () => {
+          setDismissedSidecarId(latestSidecar.queryId);
+          onDismissSidecar?.(latestSidecar.queryId);
+        },
+      };
+    }
+    if (ephemeralReply) {
+      const formatted = ephemeralReply.error
+        ? { text: ephemeralReply.text, truncated: false }
+        : formatSubtitleReceiptText(ephemeralReply.text);
+      if (!formatted.text) return null;
+      return {
+        kind: 'reply' as const,
+        key: ephemeralReply.key,
+        text: formatted.text,
+        truncated: formatted.truncated,
+        streaming: ephemeralReply.streaming,
+        error: ephemeralReply.error,
+        onDismiss: () => setDismissedReplyKey(ephemeralReply.key),
+      };
+    }
+    return null;
+  }, [ephemeralReply, latestSidecar, onDismissSidecar, onOpenTextVenue, showOverheadSidecarCard, t]);
+
+  if (!activeTextReceipt) return null;
+
+  const textReceiptNode = (
+    <div
+      className="hi0-spirit-text-receipt"
+      data-occluded={effectiveBackdropOccluded ? 'true' : undefined}
+      data-placement={textReceiptDockBottom ? 'bottom' : 'top'}
+      data-hidden-by-popover={subtitleSuppressed ? 'true' : undefined}
+      data-companion-open={companionOpen ? 'true' : undefined}
+      data-companion-side={companionSide}
+      data-tone={
+        textReceiptPalette.scrimTone !== 'none'
+          ? textReceiptPalette.scrimTone
+          : (wallpaperTone ?? docTheme)
+      }
+      data-scrim={
+        textReceiptPalette.scrimTone !== 'none' ? textReceiptPalette.scrimTone : undefined
+      }
+      data-streaming={activeTextReceipt.streaming ? 'true' : undefined}
+      data-error={activeTextReceipt.error ? 'true' : undefined}
+      role={activeTextReceipt.error ? 'alert' : 'region'}
+      aria-label={t('managed.receipt.regionAria')}
+      style={textReceiptStyle}
+      onPointerEnter={() => setReplyHovered(true)}
+      onPointerLeave={() => setReplyHovered(false)}
+      onFocus={() => setReplyHovered(true)}
+      onBlur={() => setReplyHovered(false)}
+    >
+      <div className="hi0-spirit-text-receipt__pill">
+        <p
+          className="hi0-spirit-text-receipt__text"
+          style={{
+            fontSize: `${textReceiptFontSizePx}px`,
+            ...(activeTextReceipt.error
+              ? {}
+              : {
+                  color: textReceiptPalette.primaryColor,
+                  textShadow: textReceiptPalette.textShadow,
+                }),
+          }}
+        >
+          {activeTextReceipt.text}
+        </p>
+        {activeTextReceipt.truncated && !activeTextReceipt.streaming && sessionId ? (
+          <ChromeButton
+            type="button"
+            className="hi0-spirit-text-receipt__more"
+            onClick={() => {
+              activeTextReceipt.onDismiss();
+              onOpenFullActivitySession(sessionId);
+            }}
+          >
+            {t('managed.receipt.viewDetails')}
+          </ChromeButton>
+        ) : null}
+        <ChromeButton
+          type="button"
+          className="hi0-spirit-text-receipt__close"
+          aria-label={t('common.close')}
+          onClick={activeTextReceipt.onDismiss}
+        >
+          <X size={12} aria-hidden="true" />
+        </ChromeButton>
+      </div>
+    </div>
+  );
+
+  return useSubtitlePortal && typeof document !== 'undefined' && document.body
+    ? createPortal(textReceiptNode, document.body)
+    : textReceiptNode;
+});
+
 export function SpiritOrbDock({
   visible,
   aboveOverlay = false,
@@ -364,14 +915,9 @@ export function SpiritOrbDock({
   const { t, locale, formatNumber } = useI18n();
   const dormantTipId = useId();
   const reducedMotion = useReducedMotion();
-  const storeStreaming = useManagedSessionStreaming(
+  const storeTools = useManagedSessionTools(
     streamingProp === undefined ? (session?.id ?? null) : null,
   );
-  const streaming = streamingProp !== undefined ? streamingProp : storeStreaming;
-  const storeSidecar = useManagedSessionSidecar(
-    sidecarStreamProp === undefined ? (session?.id ?? null) : null,
-  );
-  const sidecarStream = sidecarStreamProp !== undefined ? sidecarStreamProp : storeSidecar;
   const spatialDeliverables = useSpatialDeliverables();
   const orbDefaultInteraction = useOrbDefaultInteraction();
   const isBootstrapActive = bootstrapPhase !== 'inactive';
@@ -402,7 +948,7 @@ export function SpiritOrbDock({
   const [orbHovered, setOrbHovered] = useState(false);
   const [composerFocused, setComposerFocused] = useState(false);
   const [draft, setDraft] = useState('');
-  const [dismissedSidecarId, setDismissedSidecarId] = useState<string | null>(null);
+  const [dormantReceiptSuppressed, setDormantReceiptSuppressed] = useState(false);
   const {
     pendingImages,
     pendingFiles,
@@ -428,8 +974,6 @@ export function SpiritOrbDock({
     attachmentCount: number;
     delivered: boolean;
   } | null>(null);
-  const [dismissedReplyKey, setDismissedReplyKey] = useState<string | null>(null);
-  const [replyHovered, setReplyHovered] = useState(false);
   const [docVisible, setDocVisible] = useState<boolean>(() =>
     typeof document === 'undefined' ? true : document.visibilityState === 'visible',
   );
@@ -478,7 +1022,8 @@ export function SpiritOrbDock({
   const [abyssComposerOpen, setAbyssComposerOpen] = useState(false);
   const submittingRef = useRef(false);
   const sentBubbleClearTimerRef = useRef<number | null>(null);
-  const replyAutoFadeTimerRef = useRef<number | null>(null);
+  const dismissEphemeralReplyRef = useRef<(() => void) | null>(null);
+  const resetDismissedReceiptsRef = useRef<(() => void) | null>(null);
   const dragStateRef = useRef<{
     pointerId: number;
     startX: number;
@@ -580,7 +1125,7 @@ export function SpiritOrbDock({
   }, [autoStartVoiceSeq, bootstrapPhase, controlledLiveVoiceActive]);
 
   const handleVoiceBridgeReady = useCallback((controller: LiveVoiceRuntimeController) => {
-    const queued = pendingVoiceCommandsRef.current.splice(0);
+    const queued = coalesceQueuedVoiceCommands(pendingVoiceCommandsRef.current.splice(0));
     for (const cmd of queued) {
       switch (cmd.type) {
         case 'prepareBootstrapAudio':
@@ -611,7 +1156,7 @@ export function SpiritOrbDock({
     }
   }, []);
 
-  const livePrepareBootstrapAudio = useCallback((opts?: { silent?: boolean }) => {
+  const livePrepareBootstrapAudio = useCallback((opts?: { silent?: boolean; skipHubPrewarm?: boolean }) => {
     const controller = voiceControllerRef.current;
     if (controller) {
       controller.prepareBootstrapAudio(opts);
@@ -729,7 +1274,7 @@ export function SpiritOrbDock({
         controller.completeBootstrap(opts);
         return;
       }
-      if (voiceRuntimeMounted) {
+      if (voiceRuntimeMounted || pendingVoiceCommandsRef.current.length > 0) {
         pendingVoiceCommandsRef.current.push({ type: 'completeBootstrap', opts });
       }
     },
@@ -799,6 +1344,7 @@ export function SpiritOrbDock({
   const storedSubtitleStyle = useLiveSubtitleStyle();
   const effectiveSubtitleStyle = controlledSubtitleStyle ?? storedSubtitleStyle;
   const isAbyssOrRevealing = bootstrapPhase === 'abyss' || bootstrapPhase === 'revealing';
+  const isDarkChrome = isAbyssOrRevealing || docTheme === 'dark';
   const bootstrapSubtitleStyle = useMemo<LiveSubtitleStyle>(
     () =>
       isAbyssOrRevealing
@@ -820,7 +1366,7 @@ export function SpiritOrbDock({
   useImperativeHandle(
     dockHandleRef,
     () => ({
-      prepareBootstrapAudio: (opts?: { silent?: boolean }) => {
+      prepareBootstrapAudio: (opts?: { silent?: boolean; skipHubPrewarm?: boolean }) => {
         livePrepareBootstrapAudio(opts);
       },
       cancelBootstrapAudioPrep: () => {
@@ -1245,23 +1791,50 @@ export function SpiritOrbDock({
       return;
     }
     setDismissedVoiceError(null);
-    if (isBootstrapActive) {
-      // During first-boot awakening, clicking the orb wakes/unmutes voice if silent or inactive,
-      // or toggles voice cleanly without collapsing into a desktop text capsule.
-      if (!effectiveLiveVoiceActive || liveVoice.silentMode) {
-        livePrewarmMic({ force: true, ttlMs: 6_000 });
-        void liveStartVoice(undefined, {
-          bootstrap: true,
-          locale: locale === 'zh-Hans' ? 'zh-Hans' : 'en',
-          silent: false,
-        });
-        return;
-      }
-      liveVoice.toggle();
+    const bootstrapGreetingStarted =
+      bootstrapHasSpokenRef.current ||
+      bootstrapSpeechStarted ||
+      bootstrapFirstTurnDone ||
+      liveVoice.status === 'speaking' ||
+      liveVoice.hasAssistantCaption ||
+      liveVoice.bootstrapSignal.assistantTurnCompletedCount >= 1;
+    const toggleAction = resolveBootstrapVoiceToggleAction({
+      configured,
+      bootstrapPhase,
+      liveVoiceActive: effectiveLiveVoiceActive,
+      silentMode: liveVoice.silentMode,
+      bootstrapGreetingStarted,
+    });
+    if (toggleAction === 'open_settings') {
+      onOpenAgentSettings();
       return;
     }
-    if (!configured) {
-      onOpenAgentSettings();
+    if (toggleAction === 'start_bootstrap_voice') {
+      // During pre-greeting Act 1 awakening, clicking the orb wakes/unmutes bootstrap voice
+      // without collapsing into a desktop text capsule.
+      livePrewarmMic({ force: true, ttlMs: 6_000 });
+      void liveStartVoice(undefined, {
+        bootstrap: true,
+        locale: locale === 'zh-Hans' ? 'zh-Hans' : 'en',
+        silent: false,
+      });
+      return;
+    }
+    if (toggleAction === 'start_normal_voice_and_complete_bootstrap') {
+      // Once the opening greeting has started or the desktop has revealed, manual starts/retries
+      // enter normal desktop Live Voice (`bootstrap: false`) so the Act 1 greeting never replays.
+      liveVoice.completeBootstrap();
+      onCompleteVoiceBootstrap?.();
+      livePrewarmMic({ force: true, ttlMs: 6_000 });
+      void liveStartVoice(undefined, {
+        bootstrap: false,
+        locale: locale === 'zh-Hans' ? 'zh-Hans' : 'en',
+        silent: false,
+      });
+      return;
+    }
+    if (toggleAction === 'toggle_active_voice') {
+      liveVoice.toggle();
       return;
     }
     if (onToggleLiveVoice) {
@@ -1270,13 +1843,16 @@ export function SpiritOrbDock({
     }
     liveVoice.toggle();
   }, [
+    bootstrapFirstTurnDone,
+    bootstrapPhase,
+    bootstrapSpeechStarted,
     configured,
     effectiveLiveVoiceActive,
-    isBootstrapActive,
     livePrewarmMic,
     liveStartVoice,
     liveVoice,
     locale,
+    onCompleteVoiceBootstrap,
     onOpenAgentSettings,
     onToggleLiveVoice,
   ]);
@@ -1314,7 +1890,8 @@ export function SpiritOrbDock({
     session?.status === 'waiting_human';
   const pendingQuestion = session?.pendingQuestion ?? null;
 
-  const activeTools: readonly ManagedToolTrace[] = streaming?.tools ?? [];
+  const activeTools: readonly ManagedToolTrace[] =
+    streamingProp !== undefined ? (streamingProp?.tools ?? EMPTY_SPIRIT_TOOLS) : storeTools;
   const runningTool = useMemo(
     () => [...activeTools].reverse().find((tr) => tr.status === 'running') ?? null,
     [activeTools],
@@ -1388,25 +1965,10 @@ export function SpiritOrbDock({
         if (sentBubbleClearTimerRef.current !== null) {
           window.clearTimeout(sentBubbleClearTimerRef.current);
         }
-        if (replyAutoFadeTimerRef.current !== null) {
-          window.clearTimeout(replyAutoFadeTimerRef.current);
-        }
       }
     },
     [],
   );
-
-  const sidecarEntries = useMemo<readonly ManagedSidecarStreamEntry[]>(() => {
-    if (!sidecarStream) return [];
-    const list = Array.isArray(sidecarStream) ? sidecarStream : [sidecarStream];
-    return list.filter(
-      (entry): entry is ManagedSidecarStreamEntry =>
-        Boolean(entry && (!entry.sessionId || !session?.id || entry.sessionId === session.id)),
-    );
-  }, [session?.id, sidecarStream]);
-
-  const latestSidecar =
-    sidecarEntries.length > 0 ? sidecarEntries[sidecarEntries.length - 1] : null;
 
   const isComposing =
     (stage === 'capsule' || stage === 'panel') &&
@@ -1645,50 +2207,6 @@ export function SpiritOrbDock({
     });
   }, [activeTurnTrack, pendingLocalSubmit]);
 
-  // Forward structured ```hi0-ui deliverables produced by text turns (`⌘K`) directly onto the Spatial Canvas
-  useEffect(() => {
-    if (!visible || !canDisplayLiveTurnInWindow) return;
-    const streamText = streaming?.text?.trim() ?? '';
-    if (isRunning && streamText && extractHi0UiCodeFromDeliverableText(streamText).foundFence) {
-      const turnKey = `${session?.id ?? 'active'}:${messages.length}`;
-      upsertSpatialDeliverableFromTurnText({
-        turnKey,
-        sessionId: session?.id ?? null,
-        markdown: streamText,
-        final: false,
-      });
-      return;
-    }
-
-    if (
-      !isRunning &&
-      isFreshCompletedMsg &&
-      latestAssistantMsg?.id &&
-      latestAssistantMsg.text &&
-      !deliveredHi0UiMsgIdsRef.current.has(latestAssistantMsg.id)
-    ) {
-      if (extractHi0UiCodeFromDeliverableText(latestAssistantMsg.text).foundFence) {
-        deliveredHi0UiMsgIdsRef.current.add(latestAssistantMsg.id);
-        const turnKey = `${session?.id ?? 'active'}:${Math.max(0, messages.length - 1)}`;
-        upsertSpatialDeliverableFromTurnText({
-          turnKey,
-          sessionId: session?.id ?? null,
-          markdown: latestAssistantMsg.text,
-          final: true,
-        });
-      }
-    }
-  }, [
-    canDisplayLiveTurnInWindow,
-    isFreshCompletedMsg,
-    isRunning,
-    latestAssistantMsg,
-    messages.length,
-    session?.id,
-    streaming?.text,
-    visible,
-  ]);
-
   const deliverableOpenedTurnKeyRef = useRef<string | null>(null);
   const currentTurnDeliverableKey = `${activeSessionKey}:${activeTurnTrack?.startedAt ?? pendingLocalSubmit?.submittedAt ?? messages.length}`;
   useEffect(() => {
@@ -1696,95 +2214,6 @@ export function SpiritOrbDock({
       deliverableOpenedTurnKeyRef.current = currentTurnDeliverableKey;
     }
   }, [currentTurnDeliverableKey, spatialDeliverables.length]);
-
-  // De-emphasized chat history: never auto-pop a scrollable chatbox panel on text turns.
-  // Instead, present the current turn's concise answer as a frameless subtitle-grade receipt at the top of the stage
-  // (sharing Live Voice's exact subtitle visual language; rich details live in the browser tab or Artifact Workbench).
-  const ephemeralReply = useMemo(() => {
-    if (
-      !visible ||
-      isOnboardingHero ||
-      effectiveLiveVoiceActive ||
-      stage === 'panel' ||
-      isBootstrapActive
-    ) {
-      return null;
-    }
-    const streamText = streaming?.text?.trim() ?? '';
-    if (isRunning && streamText && canDisplayLiveTurnInWindow) {
-      if (extractHi0UiCodeFromDeliverableText(streamText).foundFence) return null;
-      const key = `${activeSessionKey}:stream:${messages.length}`;
-      if (dismissedReplyKey === key) return null;
-      return { key, text: streamText, streaming: true, error: false };
-    }
-    if (!isRunning && lastError && (activeTurnTrack || pendingLocalSubmit)) {
-      const key = `${activeSessionKey}:err:${lastError}`;
-      if (dismissedReplyKey === key) return null;
-      return { key, text: lastError, streaming: false, error: true };
-    }
-
-    if (!isRunning && isFreshCompletedMsg && latestAssistantMsg?.text?.trim()) {
-      if (extractHi0UiCodeFromDeliverableText(latestAssistantMsg.text).foundFence) return null;
-      if (deliveredHi0UiMsgIdsRef.current.has(latestAssistantMsg.id)) return null;
-      const key = `${activeSessionKey}:msg:${latestAssistantMsg.id}`;
-      if (dismissedReplyKey === key) return null;
-      return {
-        key,
-        text: latestAssistantMsg.text.trim(),
-        streaming: false,
-        error: false,
-      };
-    }
-    return null;
-  }, [
-    activeSessionKey,
-    activeTurnTrack,
-    canDisplayLiveTurnInWindow,
-    dismissedReplyKey,
-    effectiveLiveVoiceActive,
-    isBootstrapActive,
-    isOnboardingHero,
-    isFreshCompletedMsg,
-    isRunning,
-    lastError,
-    latestAssistantMsg,
-    messages.length,
-    pendingLocalSubmit,
-    stage,
-    streaming?.text,
-    visible,
-  ]);
-
-  // Gently auto-fade completed subtitle receipts while visible & unhovered (paused on hover/focus)
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    if (replyAutoFadeTimerRef.current !== null) {
-      window.clearTimeout(replyAutoFadeTimerRef.current);
-      replyAutoFadeTimerRef.current = null;
-    }
-    if (
-      !docVisible ||
-      !ephemeralReply ||
-      ephemeralReply.streaming ||
-      ephemeralReply.error ||
-      replyHovered ||
-      composerFocused
-    ) {
-      return;
-    }
-    const targetKey = ephemeralReply.key;
-    const autoFadeMs = effectiveBackdropOccluded ? 8_000 : 12_000;
-    replyAutoFadeTimerRef.current = window.setTimeout(() => {
-      replyAutoFadeTimerRef.current = null;
-      setDismissedReplyKey(targetKey);
-    }, autoFadeMs);
-    return () => {
-      if (replyAutoFadeTimerRef.current !== null) {
-        window.clearTimeout(replyAutoFadeTimerRef.current);
-        replyAutoFadeTimerRef.current = null;
-      }
-    };
-  }, [composerFocused, docVisible, effectiveBackdropOccluded, ephemeralReply, replyHovered]);
 
   // Smoothly fold an empty open capsule back into the resting Spirit Orb when a Browser or Artifact
   // opens on stage (even if another window was already open behind it) so the composer never covers
@@ -1848,15 +2277,13 @@ export function SpiritOrbDock({
   );
 
   useEscapeLayer(
-    visible && !isOnboardingHero && (stage === 'capsule' || Boolean(ephemeralReply) || orbHovered),
+    visible && !isOnboardingHero && (stage === 'capsule' || orbHovered),
     ESCAPE_LAYER_PRIORITY.SPIRIT_ORB_DOCK,
     () => {
       if (orbHovered) {
         setOrbHovered(false);
       }
-      if (ephemeralReply) {
-        setDismissedReplyKey(ephemeralReply.key);
-      }
+      dismissEphemeralReplyRef.current?.();
       if (stage === 'capsule') {
         capsuleInputRef.current?.blur();
         setStage('orb');
@@ -2132,8 +2559,7 @@ export function SpiritOrbDock({
           },
         }));
       }
-      setDismissedSidecarId(null);
-      setDismissedReplyKey(null);
+      resetDismissedReceiptsRef.current?.();
       const joinedSnippets =
         snippets.length > 0
           ? snippets
@@ -2500,14 +2926,7 @@ export function SpiritOrbDock({
     handleOrbPrimaryAction();
   };
 
-  const showOverheadSidecarCard =
-    !isOnboardingHero &&
-    stage !== 'panel' &&
-    Boolean(latestSidecar && latestSidecar.queryId !== dismissedSidecarId) &&
-    !(effectiveBackdropOccluded && latestSidecar?.status === 'completed');
-
   const { announce } = useLiveAnnouncer();
-  const lastAnnouncedSidecarKeyRef = useRef<string | null>(null);
 
   const handleOrbKeyDown = (ev: React.KeyboardEvent<HTMLButtonElement>) => {
     if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
@@ -2535,45 +2954,6 @@ export function SpiritOrbDock({
     );
   };
 
-  useEffect(() => {
-    if (!showOverheadSidecarCard || !latestSidecar) {
-      if (!latestSidecar) {
-        lastAnnouncedSidecarKeyRef.current = null;
-      }
-      return;
-    }
-
-    if (latestSidecar.status === 'failed') {
-      const key = `${latestSidecar.queryId}:failed`;
-      if (lastAnnouncedSidecarKeyRef.current === key) return;
-      lastAnnouncedSidecarKeyRef.current = key;
-      announce(latestSidecar.error || t('managed.status.error'), {
-        politeness: 'assertive',
-        dedupeKey: `sidecar:error:${latestSidecar.queryId}`,
-      });
-      return;
-    }
-
-    const trimmedAnswer = latestSidecar.answer?.trim() ?? '';
-    if (latestSidecar.status === 'completed' && trimmedAnswer) {
-      const key = `${latestSidecar.queryId}:completed`;
-      if (lastAnnouncedSidecarKeyRef.current === key) return;
-      lastAnnouncedSidecarKeyRef.current = key;
-      announce(trimmedAnswer, {
-        politeness: 'polite',
-        dedupeKey: `sidecar:answer:${latestSidecar.queryId}`,
-      });
-    }
-  }, [
-    announce,
-    latestSidecar?.answer,
-    latestSidecar?.error,
-    latestSidecar?.queryId,
-    latestSidecar?.status,
-    showOverheadSidecarCard,
-    t,
-  ]);
-
   const showCapsuleAttachments =
     stage === 'capsule' &&
     (pendingImages.length > 0 || pendingFiles.length > 0 || pendingSnippets.length > 0);
@@ -2587,22 +2967,9 @@ export function SpiritOrbDock({
     setLiveWorkingStartedAt((prev) => prev ?? liveReflexTool?.startedAt ?? Date.now());
   }, [liveReflexTool?.startedAt, liveVoiceWorking]);
 
-  const showTextOverheadThinkingPill =
-    !effectiveLiveVoiceActive &&
-    !ephemeralReply &&
-    !sentBubble &&
-    !showOverheadSidecarCard &&
-    Boolean(activeTurnTrack || pendingLocalSubmit) &&
-    (isRunning || Boolean(pendingLocalSubmit));
-
-  const showLiveOverheadThinkingPill =
-    liveVoiceWorking && !ephemeralReply && !showOverheadSidecarCard;
-
   // Replaced by the unified stage/window AgentPointerOverlay cursor so the bottom Spirit Orb
   // stays clean without a redundant gray status capsule floating overhead.
   const showOverheadThinkingPill = false;
-  void showTextOverheadThinkingPill;
-  void showLiveOverheadThinkingPill;
   void suppressOverheadThinkingPill;
 
   const thinkingStartedAt =
@@ -2612,17 +2979,13 @@ export function SpiritOrbDock({
     liveWorkingStartedAt ??
     null;
 
-  // Clear `sentBubble` early as soon as reply tokens begin streaming so output feels instantaneous
-  useEffect(() => {
-    if (!sentBubble) return;
-    if (ephemeralReply) {
-      if (typeof window !== 'undefined' && sentBubbleClearTimerRef.current !== null) {
-        window.clearTimeout(sentBubbleClearTimerRef.current);
-        sentBubbleClearTimerRef.current = null;
-      }
-      setSentBubble(null);
+  const clearSentBubbleEarly = useCallback(() => {
+    if (typeof window !== 'undefined' && sentBubbleClearTimerRef.current !== null) {
+      window.clearTimeout(sentBubbleClearTimerRef.current);
+      sentBubbleClearTimerRef.current = null;
     }
-  }, [ephemeralReply, sentBubble]);
+    setSentBubble(null);
+  }, []);
 
   // Lightweight 1Hz elapsed clock ONLY while the overhead thinking pill is visible
   useEffect(() => {
@@ -2640,6 +3003,7 @@ export function SpiritOrbDock({
       <VoiceRuntimeBridge
         sessionId={resolvedVoiceSessionId}
         configured={configured}
+        bootstrapPhase={bootstrapPhase}
         onOpenAgentSettings={onOpenAgentSettings}
         onDesktopSpawned={onLiveDesktopSpawned}
         controllerRef={voiceControllerRef}
@@ -2704,50 +3068,6 @@ export function SpiritOrbDock({
       />
     </Suspense>
   ) : null;
-
-  const activeTextReceipt = useMemo(() => {
-    // When converged text interaction lives in the Right IM Venue, NEVER pop a floating truncated
-    // top text banner over the desktop or drawer — text replies live cleanly in the IM stream.
-    if (onOpenTextVenue) {
-      return null;
-    }
-    if (showOverheadSidecarCard && latestSidecar) {
-      const isErr = latestSidecar.status === 'failed';
-      const raw = isErr
-        ? latestSidecar.error || t('managed.status.error')
-        : latestSidecar.answer?.trim() || t('managed.stage.thinking');
-      const formatted = isErr ? { text: raw, truncated: false } : formatSubtitleReceiptText(raw);
-      if (!formatted.text) return null;
-      return {
-        kind: 'sidecar' as const,
-        key: `sidecar:${latestSidecar.queryId}`,
-        text: formatted.text,
-        truncated: formatted.truncated,
-        streaming: latestSidecar.status !== 'completed' && latestSidecar.status !== 'failed',
-        error: isErr,
-        onDismiss: () => {
-          setDismissedSidecarId(latestSidecar.queryId);
-          onDismissSidecar?.(latestSidecar.queryId);
-        },
-      };
-    }
-    if (ephemeralReply) {
-      const formatted = ephemeralReply.error
-        ? { text: ephemeralReply.text, truncated: false }
-        : formatSubtitleReceiptText(ephemeralReply.text);
-      if (!formatted.text) return null;
-      return {
-        kind: 'reply' as const,
-        key: ephemeralReply.key,
-        text: formatted.text,
-        truncated: formatted.truncated,
-        streaming: ephemeralReply.streaming,
-        error: ephemeralReply.error,
-        onDismiss: () => setDismissedReplyKey(ephemeralReply.key),
-      };
-    }
-    return null;
-  }, [ephemeralReply, latestSidecar, onDismissSidecar, onOpenTextVenue, showOverheadSidecarCard, t]);
 
   if (!visible) {
     return voiceRuntimeBridgeNode;
@@ -2877,8 +3197,8 @@ export function SpiritOrbDock({
     <m.form
       key="spirit-capsule"
       className="hi0-spirit-capsule hi0-spirit-capsule--m3 arc-ui"
-      data-hi0-scope="dark-obsidian"
-      data-hi0-theme="dark"
+      data-hi0-scope={isDarkChrome ? 'dark-obsidian' : undefined}
+      data-hi0-theme={isDarkChrome ? 'dark' : undefined}
       style={{ transformOrigin: shellTransformOrigin }}
       onSubmit={handleSubmit}
       initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.94, y: 6 }}
@@ -3036,82 +3356,68 @@ export function SpiritOrbDock({
     ? Math.min(effectiveSubtitleStyle.fontSizePx, 20)
     : effectiveSubtitleStyle.fontSizePx;
 
-  const textReceiptNode = activeTextReceipt ? (
-    <div
-      className="hi0-spirit-text-receipt"
-      data-occluded={effectiveBackdropOccluded ? 'true' : undefined}
-      data-placement={textReceiptDockBottom ? 'bottom' : 'top'}
-      data-hidden-by-popover={subtitleSuppressed ? 'true' : undefined}
-      data-companion-open={companionOpen ? 'true' : undefined}
-      data-companion-side={companionSide}
-      data-tone={
-        textReceiptPalette.scrimTone !== 'none'
-          ? textReceiptPalette.scrimTone
-          : (wallpaperTone ?? docTheme)
-      }
-      data-scrim={
-        textReceiptPalette.scrimTone !== 'none' ? textReceiptPalette.scrimTone : undefined
-      }
-      data-streaming={activeTextReceipt.streaming ? 'true' : undefined}
-      data-error={activeTextReceipt.error ? 'true' : undefined}
-      role={activeTextReceipt.error ? 'alert' : 'region'}
-      aria-label={t('managed.receipt.regionAria')}
-      style={textReceiptStyle}
-      onPointerEnter={() => setReplyHovered(true)}
-      onPointerLeave={() => setReplyHovered(false)}
-      onFocus={() => setReplyHovered(true)}
-      onBlur={() => setReplyHovered(false)}
-    >
-      <div className="hi0-spirit-text-receipt__pill">
-        <p
-          className="hi0-spirit-text-receipt__text"
-          style={{
-            fontSize: `${textReceiptFontSizePx}px`,
-            ...(activeTextReceipt.error
-              ? {}
-              : {
-                  color: textReceiptPalette.primaryColor,
-                  textShadow: textReceiptPalette.textShadow,
-                }),
-          }}
-        >
-          {activeTextReceipt.text}
-        </p>
-        {activeTextReceipt.truncated && !activeTextReceipt.streaming && session?.id ? (
-          <ChromeButton
-            type="button"
-            className="hi0-spirit-text-receipt__more"
-            onClick={() => {
-              activeTextReceipt.onDismiss();
-              onOpenFullActivitySession(session.id);
-            }}
-          >
-            {t('managed.receipt.viewDetails')}
-          </ChromeButton>
-        ) : null}
-        <ChromeButton
-          type="button"
-          className="hi0-spirit-text-receipt__close"
-          aria-label={t('common.close')}
-          onClick={activeTextReceipt.onDismiss}
-        >
-          <X size={12} aria-hidden="true" />
-        </ChromeButton>
-      </div>
-    </div>
-  ) : null;
-
   return (
     <>
       {/* Lazy Live Voice runtime + Full-Viewport Ambient Overlay & Independent Frameless Subtitles */}
       {voiceRuntimeBridgeNode}
 
-      {/* Unified Frameless Top Subtitle Receipt for Text Mode (mirrors Live Voice subtitles, zero chatbox) */}
-      {textReceiptNode
-        ? useSubtitlePortal && typeof document !== 'undefined' && document.body
-          ? createPortal(textReceiptNode, document.body)
-          : textReceiptNode
-        : null}
+      {/* Isolated zero-DOM leaf forwarding ```hi0-ui deliverables to Spatial Canvas */}
+      <SpiritOrbDeliverableForwarder
+        visible={visible}
+        canDisplayLiveTurnInWindow={canDisplayLiveTurnInWindow}
+        isRunning={isRunning}
+        isFreshCompletedMsg={isFreshCompletedMsg}
+        latestAssistantMsg={latestAssistantMsg}
+        messagesLength={messages.length}
+        sessionId={session?.id ?? null}
+        streamingProp={streamingProp}
+        deliveredHi0UiMsgIdsRef={deliveredHi0UiMsgIdsRef}
+      />
+
+      {/* Unified Frameless Top Subtitle Receipt for Text Mode & Sidecar Cards (isolated leaf subscription) */}
+      <SpiritOrbOverheadReceipt
+        visible={visible}
+        isOnboardingHero={isOnboardingHero}
+        isBootstrapActive={isBootstrapActive}
+        effectiveLiveVoiceActive={effectiveLiveVoiceActive}
+        stage={stage}
+        orbHovered={orbHovered}
+        composerFocused={composerFocused}
+        docVisible={docVisible}
+        effectiveBackdropOccluded={effectiveBackdropOccluded}
+        subtitleSuppressed={subtitleSuppressed}
+        companionOpen={companionOpen}
+        companionSide={companionSide}
+        wallpaperTone={wallpaperTone}
+        docTheme={docTheme}
+        textReceiptDockBottom={textReceiptDockBottom}
+        textReceiptStyle={textReceiptStyle}
+        textReceiptPalette={textReceiptPalette}
+        textReceiptFontSizePx={textReceiptFontSizePx}
+        useSubtitlePortal={useSubtitlePortal}
+        sessionId={session?.id ?? null}
+        activeSessionKey={activeSessionKey}
+        isRunning={isRunning}
+        canDisplayLiveTurnInWindow={canDisplayLiveTurnInWindow}
+        lastError={lastError}
+        hasActiveTurnTrack={Boolean(activeTurnTrack)}
+        hasPendingLocalSubmit={Boolean(pendingLocalSubmit)}
+        isFreshCompletedMsg={isFreshCompletedMsg}
+        latestAssistantMsg={latestAssistantMsg}
+        messagesLength={messages.length}
+        streamingProp={streamingProp}
+        sidecarStreamProp={sidecarStreamProp}
+        deliveredHi0UiMsgIdsRef={deliveredHi0UiMsgIdsRef}
+        dismissEphemeralReplyRef={dismissEphemeralReplyRef}
+        resetDismissedReceiptsRef={resetDismissedReceiptsRef}
+        hasSentBubble={Boolean(sentBubble)}
+        onClearSentBubble={clearSentBubbleEarly}
+        trackDormantReceiptSuppression={!configured && orbHovered}
+        onDormantReceiptSuppressionChange={setDormantReceiptSuppressed}
+        onDismissSidecar={onDismissSidecar}
+        onOpenTextVenue={onOpenTextVenue}
+        onOpenFullActivitySession={onOpenFullActivitySession}
+      />
 
       {/* Act 2 (`abyss`) bottom controls: pure distraction-free voice stage by default (`[ ⌨ ]  进入桌面`), expanding on demand into the exact unified `.hi0-spirit-capsule` */}
       {(bootstrapPhase === 'abyss' || bootstrapPhase === 'revealing') && stage === 'orb' ? (
@@ -3344,8 +3650,8 @@ export function SpiritOrbDock({
         (sentBubble && stage !== 'panel') ? (
           <div
             className="hi0-spirit-dock__overhead arc-ui"
-            data-hi0-scope="dark-obsidian"
-            data-hi0-theme="dark"
+            data-hi0-scope={isDarkChrome ? 'dark-obsidian' : undefined}
+            data-hi0-theme={isDarkChrome ? 'dark' : undefined}
             data-placement={safePoint.verticalZone === 'top' ? 'bottom' : 'top'}
             data-halign={safePoint.horizontalAlign}
           >
@@ -3696,8 +4002,7 @@ export function SpiritOrbDock({
                 !isAbyssOrRevealing &&
                 !isBootstrapActive &&
                 !pendingQuestion &&
-                !showOverheadSidecarCard &&
-                !ephemeralReply &&
+                !dormantReceiptSuppressed &&
                 !showOverheadThinkingPill &&
                 !showCapsuleAttachments &&
                 !sentBubble &&
@@ -3805,8 +4110,8 @@ export function SpiritOrbDock({
                       <ChromeButton
                         type="button"
                         className="hi0-spirit-orb-kbd-trigger"
-                        data-hi0-scope="dark-obsidian"
-                        data-hi0-theme="dark"
+                        data-hi0-scope={isDarkChrome ? 'dark-obsidian' : undefined}
+                        data-hi0-theme={isDarkChrome ? 'dark' : undefined}
                         data-satellite="keyboard"
                         data-side={microKeyboardSide}
                         data-slot="0"

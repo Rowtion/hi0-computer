@@ -39,7 +39,14 @@ import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { shouldYieldGlobalShortcut } from '../lib/keyboard-shortcut-guard';
 import { useDocumentTheme } from '../lib/use-document-theme';
 import type { LiveActivityEntry, LiveActivityHierarchy } from '../types/activity';
-import { Button, ChromeButton, InertLayer } from '../ui';
+import {
+  Button,
+  ChromeButton,
+  InertLayer,
+  ToggleButton,
+  VisuallyHidden,
+  useDisclosureFocusHandoff,
+} from '../ui';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
 import {
   collapseExecutionFlowSteps,
@@ -256,6 +263,8 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
   const { t } = useI18n();
   const translate = t as unknown as (key: string, params?: Record<string, string | number>) => string;
   const hostRef = useRef<HTMLElement | null>(null);
+  const flowPillRef = useRef<HTMLButtonElement | null>(null);
+  const flowPopoverRef = useRef<HTMLElement | null>(null);
   const reducedMotion = useReducedMotion() ?? false;
   const docTheme = useDocumentTheme();
   const obsidianScope = docTheme === 'dark' ? 'dark-obsidian' : undefined;
@@ -378,6 +387,26 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [receded, visible]);
 
+  const confirmTargetTask = confirmCloseSessionId
+    ? taskDesktops.find((s) => s.id === confirmCloseSessionId) ?? null
+    : null;
+
+  const effectiveConfirmTargetTask = !receded ? confirmTargetTask : null;
+  const effectiveFlowPopoverOpen = !receded && flowPopoverOpen && !effectiveConfirmTargetTask;
+  const effectiveOverviewOpen = !receded && overviewOpen;
+
+  const { requestRestoreFocus } = useDisclosureFocusHandoff({
+    open: visible && effectiveFlowPopoverOpen,
+    triggerRef: flowPillRef,
+    panelRef: flowPopoverRef,
+    canRestore: visible && !receded,
+  });
+
+  const closeFlowPopoverWithFocusRestore = useCallback(() => {
+    requestRestoreFocus();
+    setFlowPopoverOpen(false);
+  }, [requestRestoreFocus]);
+
   useEscapeLayer(
     !receded && (overviewOpen || flowPopoverOpen || Boolean(confirmCloseSessionId)),
     ESCAPE_LAYER_PRIORITY.LAUNCHER,
@@ -387,7 +416,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
         return true;
       }
       if (flowPopoverOpen) {
-        setFlowPopoverOpen(false);
+        closeFlowPopoverWithFocusRestore();
         return true;
       }
       if (overviewOpen) {
@@ -415,14 +444,6 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     [onCancelTask, onCloseTaskDesktop],
   );
 
-  const confirmTargetTask = confirmCloseSessionId
-    ? taskDesktops.find((s) => s.id === confirmCloseSessionId) ?? null
-    : null;
-
-  const effectiveConfirmTargetTask = !receded ? confirmTargetTask : null;
-  const effectiveFlowPopoverOpen = !receded && flowPopoverOpen && !effectiveConfirmTargetTask;
-  const effectiveOverviewOpen = !receded && overviewOpen;
-
   const anyTopPopoverOpen = Boolean(
     visible &&
       !receded &&
@@ -446,17 +467,17 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
   if (!visible) return null;
 
   const homeActive = activeDesktopId === 'home';
-  const resolvedManagedTask =
+  const resolvedFlowTask =
     resolvedFlowSpace?.kind === 'managed' ? resolvedFlowSpace.session : null;
   const resolvedExternalDesktop =
     resolvedFlowSpace?.kind === 'external' ? resolvedFlowSpace.desktop : null;
   const activeExternalStatus = activeExternalDesktop
     ? resolveExternalDesktopStatus(activeExternalDesktop.status, translate)
     : null;
-  const flowStatus = resolvedManagedTask
+  const flowStatus = resolvedFlowTask
     ? resolveDesktopStatus(
-        resolvedManagedTask.status,
-        artifactSessionIds.has(resolvedManagedTask.id),
+        resolvedFlowTask.status,
+        artifactSessionIds.has(resolvedFlowTask.id),
         translate,
       )
     : resolvedExternalDesktop
@@ -464,16 +485,16 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
       : null;
   const isFlowActive = Boolean(resolvedFlowSpace && flowStatus?.isActive);
   const isWaitingHuman =
-    resolvedManagedTask?.status === 'waiting_human' ||
-    resolvedManagedTask?.status === 'waiting_question' ||
+    resolvedFlowTask?.status === 'waiting_human' ||
+    resolvedFlowTask?.status === 'waiting_question' ||
     resolvedExternalDesktop?.status === 'waiting_human' ||
     resolvedExternalDesktop?.status === 'waiting_question';
   const resolvedFlowDotStatus = flowStatus ? flowStatus.dotStatus : 'idle';
-  const flowStreaming = resolvedManagedTask
-    ? (streamingBySession?.[resolvedManagedTask.id] ?? null)
+  const flowStreaming = resolvedFlowTask
+    ? (streamingBySession?.[resolvedFlowTask.id] ?? null)
     : null;
-  const flowHeartbeat = resolvedManagedTask
-    ? (heartbeatsBySession?.[resolvedManagedTask.id] ?? null)
+  const flowHeartbeat = resolvedFlowTask
+    ? (heartbeatsBySession?.[resolvedFlowTask.id] ?? null)
     : null;
   const runningHierarchy = liveHierarchies?.find((h) => h.turnStatus === 'running') ?? null;
   const runningHierarchyPhase = runningHierarchy
@@ -487,7 +508,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     runningHierarchy?.traceTitle ||
     null;
   const flowPhaseLabel =
-    resolvedManagedTask && isFlowActive
+    resolvedFlowTask && isFlowActive
       ? resolveLiveTaskPhaseLabel(flowStreaming, flowHeartbeat, translate)
       : resolvedExternalDesktop && isFlowActive
         ? resolvedExternalDesktop.phase?.trim() ||
@@ -518,17 +539,17 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
               : t('drawer.state.hi0Ready');
   const flowStartedAt =
     flowStreaming?.startedAt ||
-    resolvedManagedTask?.updatedAt ||
+    resolvedFlowTask?.updatedAt ||
     resolvedExternalDesktop?.updatedAt ||
     nowMs;
   const flowElapsedMs = Math.max(flowHeartbeat?.elapsedMs ?? 0, nowMs - flowStartedAt);
   const flowSteps =
-    resolvedManagedTask && isFlowActive
+    resolvedFlowTask && isFlowActive
       ? collapseExecutionFlowSteps(flowStreaming?.tools ?? [], translate, 6)
       : [];
   const flowTerminalPreview =
-    resolvedManagedTask && (flowStatus?.key === 'error' || flowStatus?.key === 'cancelled')
-      ? (resolvedManagedTask.lastMessagePreview?.trim() ?? '')
+    resolvedFlowTask && (flowStatus?.key === 'error' || flowStatus?.key === 'cancelled')
+      ? (resolvedFlowTask.lastMessagePreview?.trim() ?? '')
       : resolvedExternalDesktop &&
           (flowStatus?.key === 'error' || flowStatus?.key === 'cancelled')
         ? (resolvedExternalDesktop.summary?.trim() || resolvedExternalDesktop.phase?.trim() || '')
@@ -545,8 +566,8 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     (resolvedExternalDesktop && flowStatus?.isActive ? resolvedExternalDesktop : null);
   const islandSpaceTag = pillExternalDesktop
     ? getExternalDesktopName(pillExternalDesktop)
-    : resolvedManagedTask && resolvedManagedTask.sessionKind !== 'main'
-      ? summarizeCompactDesktopLabel(getTaskDisplayTitle(resolvedManagedTask))
+    : resolvedFlowTask && resolvedFlowTask.sessionKind !== 'main'
+      ? summarizeCompactDesktopLabel(getTaskDisplayTitle(resolvedFlowTask))
       : null;
 
   // Original Dynamic Island visual state (working / alert / error / serene ready)
@@ -566,7 +587,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     ? resolvePixelVariantForPhase(runningHierarchyPhase.kind)
     : resolveIslandPixelVariant(
         flowStreaming,
-        resolvedManagedTask?.status ??
+        resolvedFlowTask?.status ??
           resolvedExternalDesktop?.status ??
           (isAnyWorking ? 'running' : null),
       );
@@ -575,7 +596,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     isFlowActive &&
       !isWaitingHuman &&
       !activeExternalDesktop &&
-      resolvedManagedTask &&
+      resolvedFlowTask &&
       onCancelTask,
   );
 
@@ -680,19 +701,19 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                     }}
                   >
                     <ChromeButton
+                      ref={flowPillRef}
                       className="hi0-workspace-strip__flow-pill"
                       data-execution-flow-trigger="true"
                       data-running={isFlowActive ? 'true' : undefined}
                       data-status={resolvedFlowDotStatus}
-                      aria-label={t('workspaceStrip.executionFlowAria' as never)}
                       aria-expanded={false}
                       title={
                         pillExternalDesktop
                           ? `${islandSpaceTag ?? 'Agent'} · ${flowPillLabel}`
-                          : resolvedManagedTask && flowStatus
+                          : resolvedFlowTask && flowStatus
                             ? isFlowActive
-                              ? `${getTaskDisplayTitle(resolvedManagedTask)} · ${flowPhaseLabel}`
-                              : `${getTaskDisplayTitle(resolvedManagedTask)} · ${flowStatus.shortLabel}`
+                              ? `${getTaskDisplayTitle(resolvedFlowTask)} · ${flowPhaseLabel}`
+                              : `${getTaskDisplayTitle(resolvedFlowTask)} · ${flowStatus.shortLabel}`
                             : flowPillLabel
                       }
                       onClick={() => {
@@ -733,6 +754,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                         {islandSpaceTag ? (
                           <>
                             <span className="hi0-di-island__space-tag">{islandSpaceTag}</span>
+                            <VisuallyHidden> </VisuallyHidden>
                             <span className="hi0-di-island__sep" aria-hidden="true">
                               ·
                             </span>
@@ -771,16 +793,19 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                           />
                         ) : null}
                       </span>
+                      <VisuallyHidden>
+                        {` — ${t('workspaceStrip.executionFlowAria' as never)}`}
+                      </VisuallyHidden>
                     </ChromeButton>
 
-                    {showInlineStop && resolvedManagedTask && onCancelTask ? (
+                    {showInlineStop && resolvedFlowTask && onCancelTask ? (
                       <ChromeButton
                         className="hi0-di-island__stop-cta"
                         data-action="stop-agent"
                         aria-label={t('managed.stopAction')}
                         onClick={(ev) => {
                           ev.stopPropagation();
-                          onCancelTask(resolvedManagedTask.id);
+                          onCancelTask(resolvedFlowTask.id);
                           setFlowPopoverOpen(false);
                         }}
                       >
@@ -792,6 +817,8 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                 ) : (
                   <m.section
                     key="island-expanded"
+                    ref={flowPopoverRef}
+                    tabIndex={-1}
                     layout={reducedMotion ? false : 'position'}
                     className="hi0-execution-popover"
                     data-execution-flow-popover="true"
@@ -817,7 +844,11 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                     <div className="hi0-di-island__expanded-bar">
                       {flowPool.length > 1 && resolvedFlowSpace ? (
                         <LayoutGroup id="hi0-di-space-tabs">
-                          <div className="hi0-execution-popover__switcher">
+                          <div
+                            className="hi0-execution-popover__switcher"
+                            role="group"
+                            aria-label={t('workspaceStrip.taskSwitcherAria' as never)}
+                          >
                             {flowPool.map((item) => {
                               const selected = item.id === resolvedFlowSpace.id;
                               const itemStatus =
@@ -833,8 +864,9 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                                   ? summarizeCompactDesktopLabel(getTaskDisplayTitle(item.session))
                                   : getExternalDesktopName(item.desktop);
                               return (
-                                <ChromeButton
+                                <ToggleButton
                                   key={item.id}
+                                  pressed={selected}
                                   className="hi0-execution-popover__chip"
                                   data-active={selected ? 'true' : undefined}
                                   data-space-kind={item.kind}
@@ -874,7 +906,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                                       </>
                                     )}
                                   </span>
-                                </ChromeButton>
+                                </ToggleButton>
                               );
                             })}
                           </div>
@@ -890,8 +922,8 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                             aria-hidden="true"
                           />
                           <h3 className="hi0-execution-popover__title">
-                            {resolvedManagedTask
-                              ? getTaskDisplayTitle(resolvedManagedTask)
+                            {resolvedFlowTask
+                              ? getTaskDisplayTitle(resolvedFlowTask)
                               : resolvedExternalDesktop
                                 ? getExternalDesktopName(resolvedExternalDesktop)
                                 : translate('workspaceStrip.flowIdleLabel')}
@@ -930,7 +962,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                         <ChromeButton
                           className="hi0-di-island__close-btn"
                           aria-label={t('common.close')}
-                          onClick={() => setFlowPopoverOpen(false)}
+                          onClick={closeFlowPopoverWithFocusRestore}
                         >
                           <X size={13} strokeWidth={2.2} aria-hidden="true" />
                         </ChromeButton>
@@ -944,8 +976,8 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                             ? renderExternalProviderIcon(resolvedExternalDesktop, 14)
                             : null}
                           <h3 className="hi0-execution-popover__title">
-                            {resolvedManagedTask
-                              ? getTaskDisplayTitle(resolvedManagedTask)
+                            {resolvedFlowTask
+                              ? getTaskDisplayTitle(resolvedFlowTask)
                               : resolvedExternalDesktop
                                 ? getExternalDesktopName(resolvedExternalDesktop)
                                 : ''}
@@ -1063,33 +1095,33 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                       </p>
                     )}
 
-                    {resolvedManagedTask?.pendingQuestion ? (
+                    {resolvedFlowTask?.pendingQuestion ? (
                       <div className="hi0-execution-popover__question">
                         <ManagedQuestionCard
-                          key={resolvedManagedTask.pendingQuestion.requestId}
+                          key={resolvedFlowTask.pendingQuestion.requestId}
                           inline
-                          request={resolvedManagedTask.pendingQuestion}
+                          request={resolvedFlowTask.pendingQuestion}
                           onAnswer={(requestId, answers) =>
-                            onAnswerQuestion?.(requestId, answers, 'answered', resolvedManagedTask.id)
+                            onAnswerQuestion?.(requestId, answers, 'answered', resolvedFlowTask.id)
                           }
                           onDecline={(requestId) =>
-                            onAnswerQuestion?.(requestId, {}, 'declined', resolvedManagedTask.id)
+                            onAnswerQuestion?.(requestId, {}, 'declined', resolvedFlowTask.id)
                           }
                         />
                       </div>
                     ) : null}
 
-                    {resolvedManagedTask ? (
+                    {resolvedFlowTask ? (
                       isFlowActive ? (
                         <div className="hi0-execution-popover__footer">
-                          {resolvedManagedTask.sessionKind !== 'main' &&
-                          activeDesktopId !== resolvedManagedTask.id ? (
+                          {resolvedFlowTask.sessionKind !== 'main' &&
+                          activeDesktopId !== resolvedFlowTask.id ? (
                             <Button
                               size="sm"
                               variant="secondary"
                               onClick={() => {
                                 setFlowPopoverOpen(false);
-                                onSelectDesktop(resolvedManagedTask.id);
+                                onSelectDesktop(resolvedFlowTask.id);
                               }}
                             >
                               <ArrowUpRight size={13} aria-hidden="true" />
@@ -1105,7 +1137,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                               size="sm"
                               variant="danger"
                               onClick={() => {
-                                onCancelTask(resolvedManagedTask.id);
+                                onCancelTask(resolvedFlowTask.id);
                                 setFlowPopoverOpen(false);
                               }}
                             >
@@ -1116,13 +1148,13 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                         </div>
                       ) : (
                         <div className="hi0-execution-popover__footer hi0-execution-popover__footer--terminal">
-                          {resolvedManagedTask.sessionKind !== 'main' ? (
+                          {resolvedFlowTask.sessionKind !== 'main' ? (
                             <Button
                               size="sm"
                               variant="ghost"
                               onClick={() => {
                                 setFlowPopoverOpen(false);
-                                onCloseTaskDesktop(resolvedManagedTask.id);
+                                onCloseTaskDesktop(resolvedFlowTask.id);
                               }}
                             >
                               <span>{t('workspaceStrip.closeSpace' as never)}</span>
@@ -1130,14 +1162,14 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                           ) : (
                             <span />
                           )}
-                          {resolvedManagedTask.sessionKind !== 'main' &&
-                          activeDesktopId !== resolvedManagedTask.id ? (
+                          {resolvedFlowTask.sessionKind !== 'main' &&
+                          activeDesktopId !== resolvedFlowTask.id ? (
                             <Button
                               size="sm"
                               variant="secondary"
                               onClick={() => {
                                 setFlowPopoverOpen(false);
-                                onSelectDesktop(resolvedManagedTask.id);
+                                onSelectDesktop(resolvedFlowTask.id);
                               }}
                             >
                               <ArrowUpRight size={13} aria-hidden="true" />

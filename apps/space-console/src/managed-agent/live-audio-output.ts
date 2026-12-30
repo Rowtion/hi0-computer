@@ -28,6 +28,8 @@ export type LiveAudioOutputRoute =
   | 'direct_destination';
 
 const LIVE_PCM_PLAYER_WORKLET_URL = '/worklets/live-pcm-player.js';
+/** Grace window for transient loopback ICE `disconnected` before falling back to `direct_destination`. */
+const LOOPBACK_ICE_DISCONNECTED_GRACE_MS = 2_500;
 export const PCM_PREBUFFER_TARGET_MS = 140;
 export const PCM_PREBUFFER_SAMPLES_24K = 3_360;
 export const PCM_PREBUFFER_TIMEOUT_MS = 180;
@@ -607,6 +609,8 @@ export interface LoopbackWebRtcPcmSinkOptions {
   initialVolume: number;
   onPlaybackActiveChange?: (active: boolean) => void;
   onPlaybackBlockedChange?: (blocked: boolean, error?: unknown) => void;
+  /** Optional grace window (ms) before promoting a stalled `disconnected` loopback peer to `direct_destination`. */
+  iceDisconnectedGraceMs?: number;
 }
 
 /**
@@ -619,6 +623,7 @@ export class LoopbackWebRtcPcmSink {
   private readonly ctx: AudioContext;
   private readonly onPlaybackActiveChange?: (active: boolean) => void;
   private readonly onPlaybackBlockedChange?: (blocked: boolean, error?: unknown) => void;
+  private readonly iceDisconnectedGraceMs: number;
   private readonly masterVolumeGain: GainNode;
   private readonly analyser: AnalyserNode;
   private readonly analyserBuf: Float32Array;
@@ -633,6 +638,7 @@ export class LoopbackWebRtcPcmSink {
   private activeRoute: LiveAudioOutputRoute = 'direct_destination';
   private outputRouteReady = false;
   private cancelPendingLoopback: (() => void) | null = null;
+  private loopbackDisconnectedTimer: ReturnType<typeof setTimeout> | null = null;
   private playbackActive = false;
   private playbackBlocked = false;
   private workletBufferedMs = 0;
@@ -648,6 +654,12 @@ export class LoopbackWebRtcPcmSink {
     this.ctx = options.audioCtx;
     this.onPlaybackActiveChange = options.onPlaybackActiveChange;
     this.onPlaybackBlockedChange = options.onPlaybackBlockedChange;
+    const configuredGraceMs =
+      typeof options.iceDisconnectedGraceMs === 'number' &&
+      Number.isFinite(options.iceDisconnectedGraceMs)
+        ? options.iceDisconnectedGraceMs
+        : LOOPBACK_ICE_DISCONNECTED_GRACE_MS;
+    this.iceDisconnectedGraceMs = Math.max(50, configuredGraceMs);
     this.volume = clampVolume(options.initialVolume);
 
     this.masterVolumeGain = this.ctx.createGain();
@@ -928,7 +940,15 @@ export class LoopbackWebRtcPcmSink {
     }
   }
 
+  private clearLoopbackDisconnectedTimer(): void {
+    if (this.loopbackDisconnectedTimer !== null) {
+      clearTimeout(this.loopbackDisconnectedTimer);
+      this.loopbackDisconnectedTimer = null;
+    }
+  }
+
   private teardownLoopbackOnly(): void {
+    this.clearLoopbackDisconnectedTimer();
     if (this.mediaDest) {
       try {
         this.analyser.disconnect(this.mediaDest);
@@ -947,6 +967,7 @@ export class LoopbackWebRtcPcmSink {
     if (this.pc1) {
       try {
         this.pc1.oniceconnectionstatechange = null;
+        this.pc1.onconnectionstatechange = null;
         this.pc1.close();
       } catch {
         // Ignore
@@ -956,6 +977,7 @@ export class LoopbackWebRtcPcmSink {
     if (this.pc2) {
       try {
         this.pc2.oniceconnectionstatechange = null;
+        this.pc2.onconnectionstatechange = null;
         this.pc2.close();
       } catch {
         // Ignore
@@ -989,6 +1011,7 @@ export class LoopbackWebRtcPcmSink {
         try {
           pc1.onicecandidate = null;
           pc1.oniceconnectionstatechange = null;
+          pc1.onconnectionstatechange = null;
           pc1.close();
         } catch {
           // Ignore
@@ -998,6 +1021,7 @@ export class LoopbackWebRtcPcmSink {
         try {
           pc2.onicecandidate = null;
           pc2.oniceconnectionstatechange = null;
+          pc2.onconnectionstatechange = null;
           pc2.ontrack = null;
           pc2.close();
         } catch {
@@ -1164,16 +1188,81 @@ export class LoopbackWebRtcPcmSink {
         return false;
       }
 
+      const isPeerTerminal = (pc: RTCPeerConnection | null): boolean => {
+        if (!pc) return false;
+        const ice = pc.iceConnectionState;
+        const conn = pc.connectionState;
+        return ice === 'failed' || ice === 'closed' || conn === 'failed' || conn === 'closed';
+      };
+      const isPeerDisconnected = (pc: RTCPeerConnection | null): boolean => {
+        if (!pc) return false;
+        return pc.iceConnectionState === 'disconnected' || pc.connectionState === 'disconnected';
+      };
+      const isPeerHealthy = (pc: RTCPeerConnection | null): boolean => {
+        if (!pc) return false;
+        const ice = pc.iceConnectionState;
+        const conn = pc.connectionState;
+        if (
+          ice === 'disconnected' ||
+          ice === 'failed' ||
+          ice === 'closed' ||
+          conn === 'disconnected' ||
+          conn === 'failed' ||
+          conn === 'closed'
+        ) {
+          return false;
+        }
+        return ice === 'connected' || ice === 'completed' || conn === 'connected';
+      };
+
       const watchDrop = () => {
-        if (this.disposed || this.activeRoute !== 'webrtc_loopback') return;
-        const st1 = this.pc1?.iceConnectionState;
-        const st2 = this.pc2?.iceConnectionState;
-        if (st1 === 'failed' || st2 === 'failed' || st1 === 'closed' || st2 === 'closed') {
+        if (
+          this.disposed ||
+          this.isCtxClosed() ||
+          this.activeRoute !== 'webrtc_loopback' ||
+          this.pc1 !== pc1 ||
+          this.pc2 !== pc2
+        ) {
+          return;
+        }
+        if (isPeerTerminal(this.pc1) || isPeerTerminal(this.pc2)) {
+          this.clearLoopbackDisconnectedTimer();
           this.promoteToDirectDestination();
+          return;
+        }
+        if (isPeerDisconnected(this.pc1) || isPeerDisconnected(this.pc2)) {
+          if (this.loopbackDisconnectedTimer === null) {
+            this.loopbackDisconnectedTimer = setTimeout(() => {
+              this.loopbackDisconnectedTimer = null;
+              if (
+                this.disposed ||
+                this.isCtxClosed() ||
+                this.activeRoute !== 'webrtc_loopback' ||
+                this.pc1 !== pc1 ||
+                this.pc2 !== pc2
+              ) {
+                return;
+              }
+              if (
+                isPeerTerminal(this.pc1) ||
+                isPeerTerminal(this.pc2) ||
+                isPeerDisconnected(this.pc1) ||
+                isPeerDisconnected(this.pc2)
+              ) {
+                this.promoteToDirectDestination();
+              }
+            }, this.iceDisconnectedGraceMs);
+          }
+          return;
+        }
+        if (isPeerHealthy(this.pc1) && isPeerHealthy(this.pc2)) {
+          this.clearLoopbackDisconnectedTimer();
         }
       };
       pc1.oniceconnectionstatechange = watchDrop;
       pc2.oniceconnectionstatechange = watchDrop;
+      pc1.onconnectionstatechange = watchDrop;
+      pc2.onconnectionstatechange = watchDrop;
 
       this.mediaDest = mediaDest;
       this.pc1 = pc1;
@@ -1390,6 +1479,7 @@ export class LoopbackWebRtcPcmSink {
     if (this.disposed) return;
     this.disposed = true;
     this.outputRouteReady = false;
+    this.clearLoopbackDisconnectedTimer();
     this.cancelPendingLoopback?.();
     this.cancelPendingLoopback = null;
     this.detachCtxStateListener();
@@ -1427,6 +1517,8 @@ export class LoopbackWebRtcPcmSink {
     }
     if (this.pc1) {
       try {
+        this.pc1.oniceconnectionstatechange = null;
+        this.pc1.onconnectionstatechange = null;
         this.pc1.close();
       } catch {
         // Ignore
@@ -1435,6 +1527,8 @@ export class LoopbackWebRtcPcmSink {
     }
     if (this.pc2) {
       try {
+        this.pc2.oniceconnectionstatechange = null;
+        this.pc2.onconnectionstatechange = null;
         this.pc2.close();
       } catch {
         // Ignore

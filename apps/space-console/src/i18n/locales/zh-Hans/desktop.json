@@ -520,6 +520,7 @@
   "workspaceStrip.homeLabel": "主空间",
   "workspaceStrip.closeSpaceAria": "关闭「{{title}}」空间",
   "workspaceStrip.executionFlowAria": "查看当前任务执行进度",
+  "workspaceStrip.taskSwitcherAria": "任务空间切换",
   "workspaceStrip.overviewAria": "空间总览 (Ctrl+↑)",
   "workspaceStrip.confirmCloseRunningTitle": "停止并关闭任务空间",
   "workspaceStrip.confirmCloseRunningBody": "「{{title}}」正在执行中，关闭空间将同时停止当前任务。",

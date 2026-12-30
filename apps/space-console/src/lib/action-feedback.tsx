@@ -28,6 +28,7 @@ interface ActionFeedbackContextValue {
   toasts: readonly DesktopToastPayload[];
   pushToast: (toast: DesktopToastInput, durationMs?: number) => string;
   dismissToast: (id: string) => void;
+  clearToasts: () => void;
   notifyWarning: (title: string, body?: string, durationMs?: number) => string;
   setTrayPaused: (paused: boolean) => void;
 }
@@ -46,6 +47,7 @@ const DEFAULT_CONTEXT: ActionFeedbackContextValue = {
   toasts: [],
   pushToast: (toast) => toast.id ?? createToastId(),
   dismissToast: () => undefined,
+  clearToasts: () => undefined,
   notifyWarning: () => createToastId('warn'),
   setTrayPaused: () => undefined,
 };
@@ -131,6 +133,16 @@ export function ActionFeedbackProvider({ children }: { children: ReactNode }) {
     [clearTimer],
   );
 
+  const clearToasts = useCallback(() => {
+    for (const entry of schedulesRef.current.values()) {
+      if (entry.timer !== null) {
+        clearTimeout(entry.timer);
+      }
+    }
+    schedulesRef.current.clear();
+    setToasts([]);
+  }, []);
+
   const pushToast = useCallback(
     (toast: DesktopToastInput, durationMs = DEFAULT_TOAST_DURATION_MS): string => {
       const id = toast.id ?? createToastId();
@@ -175,10 +187,11 @@ export function ActionFeedbackProvider({ children }: { children: ReactNode }) {
       toasts,
       pushToast,
       dismissToast,
+      clearToasts,
       notifyWarning,
       setTrayPaused,
     }),
-    [toasts, pushToast, dismissToast, notifyWarning, setTrayPaused],
+    [toasts, pushToast, dismissToast, clearToasts, notifyWarning, setTrayPaused],
   );
 
   return (

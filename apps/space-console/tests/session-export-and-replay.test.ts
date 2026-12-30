@@ -6,6 +6,7 @@ import {
   buildSessionExportMarkdown,
   buildStepScreenshotUrl,
   collectSessionReplayFrames,
+  collectToolTraceReplayFrames,
   type SessionExportJson,
 } from '../src/managed-agent/session-export';
 import { buildPromptPayloadWithAttachments } from '../src/managed-agent/workspace-attachments';
@@ -161,6 +162,98 @@ test('collectSessionReplayFrames orders captured step screenshots chronologicall
   assert.equal(frames[1]!.frameIndex, 1);
   assert.equal(frames[1]!.screenshot.filename, 'step_2.jpg');
   assert.ok(buildStepScreenshotUrl('wrun_abc', 'step_1.png').includes('/api/managed/sessions/wrun_abc/screenshots/step_1.png'));
+});
+
+test('collectToolTraceReplayFrames offsets frameIndex by startIndex and matches collectSessionReplayFrames across history and streaming', () => {
+  assert.deepEqual(collectToolTraceReplayFrames(SAMPLE_SESSION.id, undefined, new Map(), 'en'), []);
+  assert.deepEqual(collectToolTraceReplayFrames(SAMPLE_SESSION.id, [], new Map(), 'en', 4), []);
+
+  const streamingTools = [
+    {
+      callId: 'stream_call_no_shots',
+      toolName: 'hi0_search',
+      status: 'completed' as const,
+      startedAt: 1_700_000_009_000,
+      endedAt: 1_700_000_009_100,
+    },
+    {
+      callId: 'stream_call_1',
+      toolName: 'hi0_screenshot',
+      status: 'completed' as const,
+      startedAt: 1_700_000_009_200,
+      endedAt: 1_700_000_009_500,
+      inputPreview: '{"scope":"window"}',
+      outputPreview: '{"ok":true}',
+      screenshots: [
+        {
+          id: 'stream_shot_1',
+          filename: 'stream_1.png',
+          mimeType: 'image/png',
+          bytes: 4096,
+          capturedAt: 1_700_000_009_400,
+        },
+        {
+          id: 'stream_shot_2',
+          filename: 'stream_2.png',
+          mimeType: 'image/png',
+          bytes: 5120,
+          capturedAt: 1_700_000_009_500,
+        },
+      ],
+    },
+  ];
+
+  const streamingState = {
+    sessionId: SAMPLE_SESSION.id,
+    turnId: 'turn_live',
+    text: 'Working...',
+    thought: 'Checking...',
+    tools: streamingTools,
+    startedAt: 1_700_000_009_000,
+  };
+
+  // Split historical + streaming frame collection
+  const historyFrames = [];
+  for (const msg of SAMPLE_SESSION.messages) {
+    historyFrames.push(
+      ...collectToolTraceReplayFrames(
+        SAMPLE_SESSION.id,
+        msg.toolTraces,
+        new Map(),
+        'en',
+        historyFrames.length,
+      ),
+    );
+  }
+  const streamingFrames = collectToolTraceReplayFrames(
+    SAMPLE_SESSION.id,
+    streamingTools,
+    new Map(),
+    'en',
+    historyFrames.length,
+  );
+  const combinedFrames = [...historyFrames, ...streamingFrames];
+  const unifiedFrames = collectSessionReplayFrames(SAMPLE_SESSION, streamingState, new Map(), 'en');
+
+  assert.equal(historyFrames.length, 2);
+  assert.equal(streamingFrames.length, 2);
+  assert.deepEqual(
+    streamingFrames.map((f) => ({ key: f.key, frameIndex: f.frameIndex })),
+    [
+      { key: 'stream_call_1:stream_shot_1', frameIndex: 2 },
+      { key: 'stream_call_1:stream_shot_2', frameIndex: 3 },
+    ],
+  );
+  assert.deepEqual(combinedFrames, unifiedFrames);
+
+  // Mismatched streaming.sessionId must not include streaming frames
+  const mismatchedFrames = collectSessionReplayFrames(
+    SAMPLE_SESSION,
+    { ...streamingState, sessionId: 'wrun_other_session' },
+    new Map(),
+    'en',
+  );
+  assert.deepEqual(mismatchedFrames, historyFrames);
 });
 
 test('buildPromptPayloadWithAttachments formats workspace input paths and image payloads', () => {
