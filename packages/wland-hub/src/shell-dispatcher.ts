@@ -107,6 +107,7 @@ ALLOWED_PROXY_KEYS = {
     "all_proxy",
     "no_proxy",
 }
+CLEARABLE_PROXY_KEYS = ALLOWED_PROXY_KEYS - {"HI0_HOST_GATEWAY_IP"}
 
 out_lock = threading.Lock()
 runs_lock = threading.Lock()
@@ -176,6 +177,8 @@ def _capture_login_env():
 def _load_proxy_env(env, proxy_env_path):
     if not proxy_env_path:
         return
+    for pk in CLEARABLE_PROXY_KEYS:
+        env.pop(pk, None)
     try:
         if os.path.isfile(proxy_env_path) and not os.path.islink(proxy_env_path):
             with open(proxy_env_path, "r", encoding="utf-8", errors="ignore") as pf:
