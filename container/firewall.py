@@ -365,6 +365,7 @@ def build_chain_rules(
     extra_ips,
     dp,
     lp,
+    ap,
     state_mode,
     deny,
     is_v6,
@@ -384,7 +385,7 @@ def build_chain_rules(
     rules.extend(
         [
             ["-p", "tcp", "--sport", str(p), "!", "--syn", "-j", "ACCEPT"]
-            for p in (dp, lp)
+            for p in dict.fromkeys((dp, lp, ap))
         ]
     )
     if mode != "none" and proxy_host and proxy_port:
@@ -431,6 +432,7 @@ def apply_chain(
     extra_ips,
     dp,
     lp,
+    ap,
     wsl_mode,
     cg_path,
     is_v6,
@@ -456,6 +458,7 @@ def apply_chain(
                     extra_ips,
                     dp,
                     lp,
+                    ap,
                     st,
                     deny,
                     is_v6,
@@ -526,6 +529,7 @@ def apply_chain(
             extra_ips,
             dp,
             lp,
+            ap,
             st,
             deny,
             is_v6,
@@ -840,8 +844,11 @@ def _run_locked():
             ),
         )
     )
-    dp = _port(req.get("displayPort") or os.environ.get("HI0_DISPLAY_PORT"), 48080)
-    lp = _port(req.get("launcherPort") or os.environ.get("HI0_LAUNCHER_PORT"), 48081)
+    dp = _port(req.get("displayPort"), _port(os.environ.get("HI0_DISPLAY_PORT"), 48080))
+    lp = _port(
+        req.get("launcherPort"), _port(os.environ.get("HI0_LAUNCHER_PORT"), 48081)
+    )
+    ap = _port(req.get("audioPort"), _port(os.environ.get("HI0_AUDIO_PORT"), 48082))
     wsl_mode = is_wsl()
     cg_path = _cg_path(
         req.get("wslCgroupPath") or os.environ.get("HI0_WSL_CGROUP_PATH")
@@ -885,6 +892,7 @@ def _run_locked():
                 "cg": cg_path,
                 "dp": dp,
                 "lp": lp,
+                "ap": ap,
                 "ph": proxy_host,
                 "pp": proxy_port,
                 "v4n": v4_ns,
@@ -944,6 +952,7 @@ def _run_locked():
                     extra_v4,
                     dp,
                     lp,
+                    ap,
                     wsl_mode,
                     cg_path,
                     False,
@@ -968,6 +977,7 @@ def _run_locked():
                     extra_v6,
                     dp,
                     lp,
+                    ap,
                     wsl_mode,
                     cg_path,
                     True,
@@ -1004,6 +1014,7 @@ def _run_locked():
             extra_v4,
             dp,
             lp,
+            ap,
             wsl_mode,
             cg_path,
             False,

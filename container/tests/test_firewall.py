@@ -327,13 +327,15 @@ class TestFirewallHardening(unittest.TestCase):
                 ipt_state = json.load(f)
             v4_rules = ipt_state["chains"]["iptables"]["HI0_EGRESS"]
 
-            # Control ports 48080/48081 (! --syn) AND HostEgressProxy MUST precede private CIDR reject
+            # Control ports 48080/48081/48082 (! --syn) AND HostEgressProxy MUST precede private CIDR reject
             ctrl_48080_idx = v4_rules.index("-p tcp --sport 48080 ! --syn -j ACCEPT")
             ctrl_48081_idx = v4_rules.index("-p tcp --sport 48081 ! --syn -j ACCEPT")
+            ctrl_48082_idx = v4_rules.index("-p tcp --sport 48082 ! --syn -j ACCEPT")
             proxy_idx = v4_rules.index("-p tcp -d 192.168.64.1 --dport 48085 -j ACCEPT")
             first_private_idx = v4_rules.index("-d 10.0.0.0/8 -j REJECT")
             self.assertLess(ctrl_48080_idx, first_private_idx)
             self.assertLess(ctrl_48081_idx, first_private_idx)
+            self.assertLess(ctrl_48082_idx, first_private_idx)
             self.assertLess(proxy_idx, first_private_idx)
 
             # Direct DNS port 53 MUST NOT be allowed in allowlist mode (forces L7 proxy)
@@ -450,7 +452,7 @@ class TestFirewallHardening(unittest.TestCase):
 
             with open(state_path, encoding="utf-8") as f:
                 v4_rules = json.load(f)["chains"]["iptables"]["HI0_EGRESS"]
-            # Even in stateless imperative fallback, control ports 48080/48081 MUST come BEFORE private CIDRs
+            # Even in stateless imperative fallback, control ports 48080/48081/48082 MUST come BEFORE private CIDRs
             self.assertLess(
                 v4_rules.index("-p tcp --sport 48080 ! --syn -j ACCEPT"),
                 v4_rules.index("-d 10.0.0.0/8 -j REJECT"),
@@ -459,7 +461,162 @@ class TestFirewallHardening(unittest.TestCase):
                 v4_rules.index("-p tcp --sport 48081 ! --syn -j ACCEPT"),
                 v4_rules.index("-d 10.0.0.0/8 -j REJECT"),
             )
+            self.assertLess(
+                v4_rules.index("-p tcp --sport 48082 ! --syn -j ACCEPT"),
+                v4_rules.index("-d 10.0.0.0/8 -j REJECT"),
+            )
             self.assertEqual(v4_rules[-1], "-j REJECT")
+
+    def test_custom_audio_port_deduplication_and_refresh_hash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = os.path.join(tmp, "bin")
+            os.makedirs(bin_dir)
+            log_path, state_path = (
+                os.path.join(tmp, "ipt.log"),
+                os.path.join(tmp, "state.json"),
+            )
+            status_file, run_policy = (
+                os.path.join(tmp, "status.json"),
+                os.path.join(tmp, "policy.json"),
+            )
+            lock_file = os.path.join(tmp, "fw.lock")
+            _write_fake_iptables_bin(bin_dir, log_path=log_path, state_path=state_path)
+
+            env = {
+                **os.environ,
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "HI0_FIREWALL_STATUS_FILE": status_file,
+                "HI0_EGRESS_RUN_POLICY_FILE": run_policy,
+                "HI0_EGRESS_LOCK_FILE": lock_file,
+                "HI0_WSL_MODE": "0",
+            }
+            env.pop("HI0_AUDIO_PORT", None)
+
+            # 1. Custom audioPort emits non-SYN allow rule before private CIDRs
+            p1 = subprocess.run(
+                [FIREWALL_SH, json.dumps({"mode": "none", "audioPort": 49123})],
+                check=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            st1 = json.loads(p1.stdout.strip().splitlines()[-1])
+            self.assertTrue(st1["ok"])
+            self.assertEqual(st1["applyMethod"], "restore")
+            with open(state_path, encoding="utf-8") as f:
+                v4_rules = json.load(f)["chains"]["iptables"]["HI0_EGRESS"]
+            self.assertLess(
+                v4_rules.index("-p tcp --sport 49123 ! --syn -j ACCEPT"),
+                v4_rules.index("-d 10.0.0.0/8 -j REJECT"),
+            )
+            self.assertNotIn("-p tcp --sport 48082 ! --syn -j ACCEPT", v4_rules)
+
+            # 2. Same audioPort with refreshIfChanged takes unchanged fast path
+            p2 = subprocess.run(
+                [
+                    FIREWALL_SH,
+                    json.dumps(
+                        {
+                            "mode": "none",
+                            "audioPort": 49123,
+                            "refreshIfChanged": True,
+                        }
+                    ),
+                ],
+                check=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            st2 = json.loads(p2.stdout.strip().splitlines()[-1])
+            self.assertEqual(st2["applyMethod"], "unchanged")
+            self.assertTrue(st2["unchanged"])
+            self.assertEqual(st2["rulesHash"], st1["rulesHash"])
+
+            # 3. Updating audioPort changes rhash and refreshes chains
+            p3 = subprocess.run(
+                [
+                    FIREWALL_SH,
+                    json.dumps(
+                        {
+                            "mode": "none",
+                            "audioPort": 49124,
+                            "refreshIfChanged": True,
+                        }
+                    ),
+                ],
+                check=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p3.returncode, 0, p3.stderr)
+            st3 = json.loads(p3.stdout.strip().splitlines()[-1])
+            self.assertEqual(st3["applyMethod"], "restore")
+            self.assertFalse(st3["unchanged"])
+            self.assertNotEqual(st3["rulesHash"], st1["rulesHash"])
+            with open(state_path, encoding="utf-8") as f:
+                v4_rules3 = json.load(f)["chains"]["iptables"]["HI0_EGRESS"]
+            self.assertIn("-p tcp --sport 49124 ! --syn -j ACCEPT", v4_rules3)
+            self.assertNotIn("-p tcp --sport 49123 ! --syn -j ACCEPT", v4_rules3)
+
+            # 4. Duplicate ports (audioPort == launcherPort) do not emit duplicate rules
+            p4 = subprocess.run(
+                [
+                    FIREWALL_SH,
+                    json.dumps(
+                        {
+                            "mode": "none",
+                            "displayPort": 48080,
+                            "launcherPort": 48081,
+                            "audioPort": 48081,
+                        }
+                    ),
+                ],
+                check=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p4.returncode, 0, p4.stderr)
+            with open(state_path, encoding="utf-8") as f:
+                v4_rules4 = json.load(f)["chains"]["iptables"]["HI0_EGRESS"]
+            self.assertEqual(
+                v4_rules4.count("-p tcp --sport 48081 ! --syn -j ACCEPT"), 1
+            )
+
+            # 5. Invalid audioPort falls back to HI0_AUDIO_PORT env, and invalid env falls back to 48082
+            p5 = subprocess.run(
+                [FIREWALL_SH, json.dumps({"mode": "none", "audioPort": "invalid"})],
+                check=False,
+                env={**env, "HI0_AUDIO_PORT": "49200"},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p5.returncode, 0, p5.stderr)
+            with open(state_path, encoding="utf-8") as f:
+                v4_rules5 = json.load(f)["chains"]["iptables"]["HI0_EGRESS"]
+            self.assertIn("-p tcp --sport 49200 ! --syn -j ACCEPT", v4_rules5)
+
+            p6 = subprocess.run(
+                [FIREWALL_SH, json.dumps({"mode": "none", "audioPort": 99999})],
+                check=False,
+                env={**env, "HI0_AUDIO_PORT": "0"},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p6.returncode, 0, p6.stderr)
+            with open(state_path, encoding="utf-8") as f:
+                v4_rules6 = json.load(f)["chains"]["iptables"]["HI0_EGRESS"]
+            self.assertIn("-p tcp --sport 48082 ! --syn -j ACCEPT", v4_rules6)
 
     def test_wsl2_cgroupv2_confinement_no_forward_pollution_and_uid_fallback(
         self,

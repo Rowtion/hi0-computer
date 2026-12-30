@@ -686,30 +686,42 @@ class AudioStreamerTests(unittest.TestCase):
                     self.assertEqual(len(created_selectors), 1)
                     self.assertEqual(len(stream._read_buf), 3840)
 
+                    def _write_async(
+                        chunks: list[tuple[float, bytes]],
+                    ) -> threading.Thread:
+                        def _worker() -> None:
+                            for delay_s, payload in chunks:
+                                if delay_s > 0:
+                                    time.sleep(delay_s)
+                                view = memoryview(payload)
+                                written = 0
+                                while written < len(view):
+                                    written += os.write(write_fd, view[written:])
+
+                        t = threading.Thread(target=_worker, daemon=True)
+                        t.start()
+                        return t
+
                     # Full single-chunk read
                     frame1 = b"\xaa" * 3840
-                    os.write(write_fd, frame1)
+                    w1 = _write_async([(0.0, frame1)])
                     self.assertEqual(stream.read(3840), frame1)
+                    w1.join(timeout=1.0)
 
                     # Partial multi-chunk read
                     part_a = b"\xbb" * 1000
                     part_b = b"\xcc" * 2840
-                    os.write(write_fd, part_a)
-
-                    def _delayed_write() -> None:
-                        time.sleep(0.02)
-                        os.write(write_fd, part_b)
-
-                    writer = threading.Thread(target=_delayed_write, daemon=True)
-                    writer.start()
+                    w2 = _write_async([(0.0, part_a), (0.02, part_b)])
                     self.assertEqual(stream.read(3840), part_a + part_b)
-                    writer.join(timeout=1.0)
+                    w2.join(timeout=1.0)
 
                     # Larger requested size triggers buffer growth and still reuses selector
                     big_frame = b"\xdd" * 5000
-                    os.write(write_fd, big_frame[:2000])
-                    os.write(write_fd, big_frame[2000:])
+                    w3 = _write_async(
+                        [(0.0, big_frame[:2000]), (0.0, big_frame[2000:])]
+                    )
                     self.assertEqual(stream.read(5000), big_frame)
+                    w3.join(timeout=1.0)
                     self.assertGreaterEqual(len(stream._read_buf), 5000)
 
                     # Selector was only constructed once across all reads

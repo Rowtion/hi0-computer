@@ -2275,7 +2275,9 @@ fi
                         }
                     ),
                 ),
-                mock.patch.object(os, "listxattr", side_effect=enotsup_err),
+                mock.patch.object(
+                    os, "listxattr", side_effect=enotsup_err, create=True
+                ),
                 mock.patch.object(os, "statvfs", return_value=rw_vfs),
                 mock.patch.object(boot_setup, "ensure_host_groups"),
                 mock.patch.object(boot_setup, "_run_as_guiuser") as mock_run_gui,
@@ -2305,6 +2307,7 @@ fi
                     os,
                     "listxattr",
                     return_value=["system.posix_acl_access"],
+                    create=True,
                 ),
                 mock.patch.object(os, "statvfs", return_value=rw_vfs),
                 mock.patch.object(boot_setup, "ensure_host_groups"),
@@ -2338,10 +2341,12 @@ fi
             ):
                 with self.subTest(case=desc):
                     listxattr_patch = (
-                        mock.patch.object(os, "listxattr", side_effect=xattr_effect)
+                        mock.patch.object(
+                            os, "listxattr", side_effect=xattr_effect, create=True
+                        )
                         if isinstance(xattr_effect, Exception)
                         else mock.patch.object(
-                            os, "listxattr", return_value=xattr_effect
+                            os, "listxattr", return_value=xattr_effect, create=True
                         )
                     )
                     with (
@@ -2379,14 +2384,23 @@ fi
             #    and falls back to _run_as_guiuser when denied
             dxg_stat_ok = _make_stat(stat.S_IFCHR | 0o660, 0, 44)
             dxg_stat_denied = _make_stat(stat.S_IFCHR | 0o600, 0, 0)
+            dxg_ancestors: dict[str, os.stat_result] = {}
+            cur_anc = os.path.dirname(dxg_file)
+            while cur_anc:
+                dxg_ancestors[cur_anc] = _make_stat(stat.S_IFDIR | 0o755, 0, 0)
+                if cur_anc == "/":
+                    break
+                cur_anc = os.path.dirname(cur_anc)
             with (
                 mock.patch.object(os, "getgrouplist", return_value=[1000, 44]),
                 mock.patch.object(
                     os,
                     "lstat",
-                    side_effect=_fake_lstat_factory({dxg_file: dxg_stat_ok}),
+                    side_effect=_fake_lstat_factory(
+                        {**dxg_ancestors, dxg_file: dxg_stat_ok}
+                    ),
                 ),
-                mock.patch.object(os, "listxattr", return_value=[]),
+                mock.patch.object(os, "listxattr", return_value=[], create=True),
                 mock.patch.object(os, "statvfs", return_value=rw_vfs),
                 mock.patch.object(boot_setup, "_run_as_guiuser") as mock_run_gui,
             ):
@@ -2404,9 +2418,11 @@ fi
                 mock.patch.object(
                     os,
                     "lstat",
-                    side_effect=_fake_lstat_factory({dxg_file: dxg_stat_denied}),
+                    side_effect=_fake_lstat_factory(
+                        {**dxg_ancestors, dxg_file: dxg_stat_denied}
+                    ),
                 ),
-                mock.patch.object(os, "listxattr", return_value=[]),
+                mock.patch.object(os, "listxattr", return_value=[], create=True),
                 mock.patch.object(os, "statvfs", return_value=rw_vfs),
                 mock.patch.object(
                     boot_setup, "_run_as_guiuser", return_value=1
