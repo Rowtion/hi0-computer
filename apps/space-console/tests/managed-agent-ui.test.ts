@@ -490,7 +490,7 @@ test('applyManagedEventToSnapshot handles full turn lifecycle, tool traces, ques
 test('Managed Agent REST store actions (including live model fetch, 1-click quick switch, and provider removal) attach X-Hi0-Viewer-Token via hubFetch and update store deterministically', async () => {
   const { setMcpViewerTokenForTest } = await import('../src/lib/hub-auth');
   const {
-    answerManagedQuestion,
+    answerManagedQuestionWithResult,
     cancelManagedSession,
     deleteManagedSession,
     dismissManagedStageCapsule,
@@ -764,13 +764,13 @@ test('Managed Agent REST store actions (including live model fetch, 1-click quic
     const steered = await steerManagedSession('Use matte Cloud palette', { fetchImpl: mockFetch });
     assert.equal(steered, true);
 
-    const answered = await answerManagedQuestion(
+    const answered = await answerManagedQuestionWithResult(
       'rq_9',
       { theme: 'Cloud' },
       'answered',
       { fetchImpl: mockFetch },
     );
-    assert.equal(answered, true);
+    assert.equal(answered.ok, true);
     assert.equal(
       getManagedAgentSnapshot().sessions.find((s) => s.id === 'sess_101')?.pendingQuestion,
       null,
@@ -1567,7 +1567,6 @@ test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D
     ORB_RADIUS_PX,
     ORB_TOP_ISLAND_EXCLUSION_HALF_PX,
     resolveSafeRailPoint,
-    snapPointToSafeEdgeRail,
   } = await import('../src/managed-agent/spirit-orb-geometry');
   const {
     countNeedsYouDecisions,
@@ -1651,10 +1650,9 @@ test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D
     );
   }
 
-  // 3. Edge-Rail magnetic snapping strictly respects Dynamic Island & top-right — □ × window control exclusion zones
+  // 3. Edge-Rail placement strictly respects Dynamic Island & top-right — □ × window control exclusion zones
   const vp = { width: 1440, height: 900 };
-  const dropOnTopIsland = snapPointToSafeEdgeRail(718, 22, vp);
-  const resolvedTopIsland = resolveSafeRailPoint(dropOnTopIsland, vp);
+  const resolvedTopIsland = resolveSafeRailPoint({ edge: 'top', ratio: 718 / vp.width }, vp);
   assert.ok(
     Math.abs(resolvedTopIsland.x - vp.width / 2) >= ORB_TOP_ISLAND_EXCLUSION_HALF_PX,
     `Top rail must shift clear of Dynamic Island: got x=${resolvedTopIsland.x}`,
@@ -1664,8 +1662,7 @@ test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D
     `Top rail must keep >= 56px vertical clearance: got top=${resolvedTopIsland.y - ORB_RADIUS_PX}`,
   );
 
-  const dropOnTopRightControls = snapPointToSafeEdgeRail(1428, 12, vp);
-  const resolvedTopRight = resolveSafeRailPoint(dropOnTopRightControls, vp);
+  const resolvedTopRight = resolveSafeRailPoint({ edge: 'top', ratio: 1428 / vp.width }, vp);
   assert.ok(
     resolvedTopRight.y - ORB_RADIUS_PX >= 56,
     `Top-right corner drop must stay >= 56px below window — □ × controls: got top=${resolvedTopRight.y - ORB_RADIUS_PX}`,

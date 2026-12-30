@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { t, type LocaleId, type MessageKey } from './i18n';
+import { t, type MessageKey } from './i18n';
 import { hubFetch } from './lib/hub-auth';
 
 const PICSUM_ORIGIN = 'https://picsum.photos';
@@ -15,7 +15,7 @@ const LEGACY_V2_KEY = 'hi0.wallpaper.v2';
 const HINT_KEY = 'hi0.wallpaper.hint.v2';
 const CACHE_PREFIX = '/__hi0/wallpaper/photo/';
 
-export type BuiltinWallpaperId = 'solid-light' | 'solid-dark';
+type BuiltinWallpaperId = 'solid-light' | 'solid-dark';
 
 export interface WallpaperPreset {
   id: BuiltinWallpaperId;
@@ -224,14 +224,6 @@ function isBuiltinPresetId(id: unknown): id is BuiltinWallpaperId {
 
 function findWallpaperPreset(id: string): WallpaperPreset {
   return WALLPAPER_PRESETS.find((p) => p.id === id) ?? WALLPAPER_PRESETS[0];
-}
-
-export function getLocalizedWallpaperName(
-  presetOrId: WallpaperPreset | BuiltinWallpaperId,
-  localeOverride?: LocaleId,
-): string {
-  const preset = typeof presetOrId === 'string' ? findWallpaperPreset(presetOrId) : presetOrId;
-  return t(preset.nameKey, undefined, localeOverride);
 }
 
 export function defaultOfflinePreset(theme: 'light' | 'dark'): WallpaperPreset {

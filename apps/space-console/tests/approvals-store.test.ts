@@ -7,9 +7,8 @@ import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
-  acquireApprovalsPollingLease,
   allowBlockedDomain,
-  decideApproval,
+  decideApprovalWithResult,
   dismissBlockedDomain,
   getApprovalsSnapshot,
   refreshEgressViolations,
@@ -43,186 +42,25 @@ register(`data:text/javascript,${encodeURIComponent(assetLoaderSource)}`);
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const consoleRoot = resolve(__dirname, '..');
 
-function withMockBrowserEnv<T>(
-  fn: (env: {
-    intervals: Map<number, { cb: () => void; ms: number }>;
-    setVisibility: (state: 'visible' | 'hidden') => void;
-    fetchCalls: string[];
-  }) => Promise<T>,
-  fetchHandler: (url: string, init?: RequestInit) => Promise<Response>,
-): Promise<T> {
-  const prevWindow = (globalThis as { window?: unknown }).window;
-  const prevDocument = (globalThis as { document?: unknown }).document;
-  const prevFetch = globalThis.fetch;
-
-  let nextTimerId = 1;
-  const intervals = new Map<number, { cb: () => void; ms: number }>();
-  const visibilityListeners = new Set<() => void>();
-  let visibilityState: 'visible' | 'hidden' = 'visible';
-  const fetchCalls: string[] = [];
-
-  (globalThis as { window?: unknown }).window = {
-    location: { origin: 'http://127.0.0.1' },
-    setInterval(cb: () => void, ms: number) {
-      const id = nextTimerId++;
-      intervals.set(id, { cb, ms });
-      return id;
-    },
-    clearInterval(id: number) {
-      intervals.delete(id);
-    },
-  };
-
-  (globalThis as { document?: unknown }).document = {
-    get visibilityState() {
-      return visibilityState;
-    },
-    addEventListener(event: string, listener: () => void) {
-      if (event === 'visibilitychange') visibilityListeners.add(listener);
-    },
-    removeEventListener(event: string, listener: () => void) {
-      if (event === 'visibilitychange') visibilityListeners.delete(listener);
-    },
-  };
-
-  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-    fetchCalls.push(url);
-    return fetchHandler(url, init);
-  }) as typeof fetch;
-
-  const setVisibility = (state: 'visible' | 'hidden') => {
-    visibilityState = state;
-    for (const listener of visibilityListeners) {
-      listener();
-    }
-  };
-
-  return fn({ intervals, setVisibility, fetchCalls }).finally(() => {
-    resetApprovalsStore();
-    if (prevWindow === undefined) {
-      delete (globalThis as { window?: unknown }).window;
-    } else {
-      (globalThis as { window?: unknown }).window = prevWindow;
-    }
-    if (prevDocument === undefined) {
-      delete (globalThis as { document?: unknown }).document;
-    } else {
-      (globalThis as { document?: unknown }).document = prevDocument;
-    }
-    globalThis.fetch = prevFetch;
-  });
-}
-
-test('approvals-store maintains a single poller per endpoint, pauses egress when pollEgress=false, and pauses when hidden', async () => {
-  await withMockBrowserEnv(
-    async ({ intervals, setVisibility, fetchCalls }) => {
-      resetApprovalsStore();
-
-      // Acquire two concurrent leases — must only schedule 1 timer per endpoint (2 total)
-      const release1 = acquireApprovalsPollingLease({
-        enabled: true,
-        pollEgress: true,
-        pollApprovals: true,
-      });
-      const release2 = acquireApprovalsPollingLease({
-        enabled: true,
-        pollEgress: true,
-        pollApprovals: true,
-      });
-      await new Promise((r) => setTimeout(r, 10));
-
-      assert.equal(intervals.size, 2, 'Exactly one egress timer and one approvals timer must be active');
-      assert.equal(getApprovalsSnapshot().activeBlockedDomain, 'api.stripe.com');
-      assert.equal(getApprovalsSnapshot().pendingApprovals.length, 1);
-      assert.equal(getApprovalsSnapshot().pendingApprovals[0].id, 'appr-1');
-
-      // Hiding the tab pauses both intervals
-      setVisibility('hidden');
-      assert.equal(intervals.size, 0, 'Hidden tab must clear both polling intervals');
-
-      // Returning to visible resumes both intervals and refreshes
-      const countBeforeVisible = fetchCalls.length;
-      setVisibility('visible');
-      await new Promise((r) => setTimeout(r, 10));
-      assert.equal(intervals.size, 2, 'Visible tab must restore both polling intervals');
-      assert.ok(fetchCalls.length > countBeforeVisible, 'Returning to visible must trigger a refresh');
-
-      // Releasing first lease keeps both timers alive because second lease is active
-      release1();
-      assert.equal(intervals.size, 2);
-
-      // Releasing second lease clears both timers and clears activeBlockedDomain
-      release2();
-      assert.equal(intervals.size, 0);
-      assert.equal(getApprovalsSnapshot().activeBlockedDomain, null);
-
-      // Acquiring with pollEgress: false (e.g. egressMode === 'all') only schedules approvals timer
-      const releaseAllMode = acquireApprovalsPollingLease({
-        enabled: true,
-        pollEgress: false,
-        pollApprovals: true,
-      });
-      await new Promise((r) => setTimeout(r, 10));
-      assert.equal(intervals.size, 1, 'egressMode === all must only schedule approvals poller');
-      assert.equal(getApprovalsSnapshot().activeBlockedDomain, null);
-      releaseAllMode();
-      assert.equal(intervals.size, 0);
-    },
-    async (url) => {
-      if (url.includes('/api/system/egress/violations')) {
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            violations: [{ host: 'api.stripe.com', reason: 'domain_not_allowlisted' }],
-          }),
-          { status: 200 },
-        );
-      }
-      if (url.includes('/api/connectors/approvals')) {
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            approvals: [
-              {
-                id: 'appr-1',
-                connector: 'github',
-                toolName: 'create_pull_request',
-                argHash: '9f4c2a1e88776655',
-                summary: 'Open PR "Fix billing webhook retries" on acme/payments',
-                status: 'pending',
-              },
-            ],
-          }),
-          { status: 200 },
-        );
-      }
-      return new Response('{}', { status: 404 });
-    },
-  );
-});
-
 test('approvals-store stops connector approval polling after 404 response', async () => {
-  await withMockBrowserEnv(
-    async ({ intervals, fetchCalls }) => {
-      resetApprovalsStore();
-      const release = acquireApprovalsPollingLease({
-        enabled: true,
-        pollEgress: false,
-        pollApprovals: true,
-      });
-      await new Promise((r) => setTimeout(r, 10));
-      assert.equal(intervals.size, 0, '404 must stop approvals polling timer');
-      const callsAfter404 = fetchCalls.length;
-      await refreshPendingApprovals();
-      assert.equal(fetchCalls.length, callsAfter404, 'Subsequent refreshes must no-op after 404');
-      release();
-    },
-    async () => new Response('Not found', { status: 404 }),
-  );
+  resetApprovalsStore();
+  try {
+    let fetchCalls = 0;
+    const mock404Fetch = (async () => {
+      fetchCalls += 1;
+      return new Response('Not found', { status: 404 });
+    }) as typeof fetch;
+
+    await refreshPendingApprovals(mock404Fetch);
+    assert.equal(fetchCalls, 1, 'Initial refresh should probe approvals endpoint');
+    await refreshPendingApprovals(mock404Fetch);
+    assert.equal(fetchCalls, 1, 'Subsequent refreshes must no-op after 404');
+  } finally {
+    resetApprovalsStore();
+  }
 });
 
-test('allowBlockedDomain, dismissBlockedDomain, and decideApproval update shared snapshot atomically', async () => {
+test('allowBlockedDomain, dismissBlockedDomain, and decideApprovalWithResult update shared snapshot atomically', async () => {
   resetApprovalsStore();
 
   // Seed blocked domain and pending approval via refresh helpers
@@ -304,15 +142,20 @@ test('allowBlockedDomain, dismissBlockedDomain, and decideApproval update shared
   // Decide approval sets decidingApprovalId during flight, POSTs decision, removes card
   let sawDecidingId: string | null = null;
   let postedDecision = '';
-  const decideOk = await decideApproval('appr-99', 'approve', (async (url, init) => {
-    sawDecidingId = getApprovalsSnapshot().decidingApprovalId;
-    assert.ok(String(url).includes('/api/connectors/approvals/appr-99/decide'));
-    const body = JSON.parse(String(init?.body)) as { decision?: string };
-    postedDecision = body.decision ?? '';
-    return new Response(JSON.stringify({ ok: true }), { status: 200 });
-  }) as typeof fetch);
+  const decideResult = await decideApprovalWithResult(
+    'appr-99',
+    'approve',
+    'Failed to process approval decision.',
+    (async (url, init) => {
+      sawDecidingId = getApprovalsSnapshot().decidingApprovalId;
+      assert.ok(String(url).includes('/api/connectors/approvals/appr-99/decide'));
+      const body = JSON.parse(String(init?.body)) as { decision?: string };
+      postedDecision = body.decision ?? '';
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as typeof fetch,
+  );
 
-  assert.equal(decideOk, true);
+  assert.equal(decideResult.ok, true);
   assert.equal(sawDecidingId, 'appr-99');
   assert.equal(postedDecision, 'approve');
   assert.equal(getApprovalsSnapshot().decidingApprovalId, null);
@@ -403,7 +246,7 @@ test('App.tsx wires shared approvals store into spatialTaskWindowData, floating 
   assert.doesNotMatch(appSrc, /<AgentActivityDrawer\b/);
 });
 
-test('decideApproval rejects HTTP 200 { ok: false } and prevents stale in-flight polls from resurrecting decided approvals', async () => {
+test('decideApprovalWithResult rejects HTTP 200 { ok: false } and prevents stale in-flight polls from resurrecting decided approvals', async () => {
   resetApprovalsStore();
 
   await refreshPendingApprovals((async () =>
@@ -416,13 +259,18 @@ test('decideApproval rejects HTTP 200 { ok: false } and prevents stale in-flight
     )) as typeof fetch);
   assert.equal(getApprovalsSnapshot().pendingApprovals.length, 1);
 
-  // 1. HTTP 200 { ok: false } must return false and preserve pending card
-  const rejectedOk = await decideApproval('appr-race', 'approve', (async () =>
-    new Response(JSON.stringify({ ok: false, error: 'Already expired' }), { status: 200 })) as typeof fetch);
-  assert.equal(rejectedOk, false);
+  // 1. HTTP 200 { ok: false } must return ok: false and preserve pending card
+  const rejectedResult = await decideApprovalWithResult(
+    'appr-race',
+    'approve',
+    'Failed to process approval decision.',
+    (async () =>
+      new Response(JSON.stringify({ ok: false, error: 'Already expired' }), { status: 200 })) as typeof fetch,
+  );
+  assert.equal(rejectedResult.ok, false);
   assert.equal(getApprovalsSnapshot().pendingApprovals.length, 1);
 
-  // 2. Start a slow in-flight poll before decideApproval commits
+  // 2. Start a slow in-flight poll before decideApprovalWithResult commits
   let releaseSlowPoll!: () => void;
   const slowPollGate = new Promise<void>((r) => {
     releaseSlowPoll = r;
@@ -438,12 +286,16 @@ test('decideApproval rejects HTTP 200 { ok: false } and prevents stale in-flight
     );
   }) as typeof fetch);
 
-  const committedOk = await decideApproval('appr-race', 'approve', (async () =>
-    new Response(JSON.stringify({ ok: true }), { status: 200 })) as typeof fetch);
-  assert.equal(committedOk, true);
+  const committedResult = await decideApprovalWithResult(
+    'appr-race',
+    'approve',
+    'Failed to process approval decision.',
+    (async () => new Response(JSON.stringify({ ok: true }), { status: 200 })) as typeof fetch,
+  );
+  assert.equal(committedResult.ok, true);
   assert.equal(getApprovalsSnapshot().pendingApprovals.length, 0);
 
-  // Release the stale poll started before decideApproval — must NOT resurrect appr-race
+  // Release the stale poll started before decideApprovalWithResult — must NOT resurrect appr-race
   releaseSlowPoll();
   await stalePollPromise;
   assert.equal(getApprovalsSnapshot().pendingApprovals.length, 0);

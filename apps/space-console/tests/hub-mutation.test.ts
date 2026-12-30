@@ -6,7 +6,6 @@ import { fileURLToPath } from 'node:url';
 import { setMcpViewerTokenForTest } from '../src/lib/hub-auth';
 import { hubMutate, normalizeMutationOutcome } from '../src/lib/hub-mutation';
 import {
-  answerManagedQuestion,
   answerManagedQuestionWithResult,
   getManagedAgentSnapshot,
   resetManagedAgentStoreForTest,
@@ -179,7 +178,7 @@ test('normalizeMutationOutcome handles HubMutationResult, boolean, and void outc
   assert.deepEqual(normalizeMutationOutcome(undefined, 'Fallback'), { ok: true });
 });
 
-test('answerManagedQuestion and answerManagedQuestionWithResult record lastError on HTTP/ok:false/network failures and clear on success', async () => {
+test('answerManagedQuestionWithResult records lastError on HTTP/ok:false/network failures and clears on success', async () => {
   resetManagedAgentStoreForTest();
   try {
     // Seed an active session with a pending question via sendManagedPrompt
@@ -246,8 +245,8 @@ test('answerManagedQuestion and answerManagedQuestionWithResult record lastError
     assert.deepEqual(resOkFalse, { ok: false, error: 'Question already expired', status: 200 });
     assert.equal(getManagedAgentSnapshot().lastError, 'Question already expired');
 
-    // 3. Network failure via answerManagedQuestion boolean wrapper
-    const resNet = await answerManagedQuestion(
+    // 3. Network failure via answerManagedQuestionWithResult
+    const resNet = await answerManagedQuestionWithResult(
       'rq_fail_1',
       { q1: 'Production' },
       'answered',
@@ -258,7 +257,7 @@ test('answerManagedQuestion and answerManagedQuestionWithResult record lastError
         },
       },
     );
-    assert.equal(resNet, false);
+    assert.deepEqual(resNet, { ok: false, error: 'Failed to connect to Hub', status: 0 });
     assert.equal(getManagedAgentSnapshot().lastError, 'Failed to connect to Hub');
 
     // 4. Retry succeeds -> clears lastError and pendingQuestion
