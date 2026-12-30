@@ -111,6 +111,7 @@ export interface HostBrowserLike {
   isAvailable(): boolean;
   isRunning(): boolean;
   getStatus(): HostBrowserStatus;
+  getActiveTabUrl?(): string | null;
   ensureStarted(): Promise<void>;
   stop(graceMs?: number): Promise<void>;
   setDownloadsDir(dir: string, spaceDir?: string): Promise<void>;
