@@ -9146,3 +9146,284 @@ test('useLiveDuplexVoice reconciles live.output attribution, reconnect voice/ses
       prevCancelAnimationFrame;
   }
 });
+
+test('useLiveDuplexVoice keeps ?bootstrap=1 and re-sends bootstrap.audio_ready on pre-greeting abyss reconnects, and downgrades post-greeting or post-abyss reconnects to normal voice', async () => {
+  const { useLiveDuplexVoice } = await import('../src/managed-agent/useLiveDuplexVoice');
+  const { I18nProvider } = await import('../src/i18n');
+
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const prevWebSocket = (globalThis as { WebSocket?: unknown }).WebSocket;
+  const prevRtcPeerConnection = (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection;
+  const prevCancelAnimationFrame = (globalThis as { cancelAnimationFrame?: unknown })
+    .cancelAnimationFrame;
+  const prevNavigator = (globalThis as { navigator?: unknown }).navigator;
+
+  const activeHooks: Array<{ stop: () => void }> = [];
+
+  const waitFor = async (predicate: () => boolean, timeoutMs = 2_500): Promise<void> => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() > deadline) {
+        throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  };
+
+  class FakeWebSocket {
+    static readonly CONNECTING = 0;
+    static readonly OPEN = 1;
+    static readonly CLOSING = 2;
+    static readonly CLOSED = 3;
+    readonly CONNECTING = 0;
+    readonly OPEN = 1;
+    readonly CLOSING = 2;
+    readonly CLOSED = 3;
+
+    url: string;
+    readyState = FakeWebSocket.CONNECTING;
+    binaryType = 'blob';
+    bufferedAmount = 0;
+    onopen: (() => void) | null = null;
+    onmessage: ((ev: MessageEvent) => void) | null = null;
+    onerror: (() => void) | null = null;
+    onclose: ((ev: CloseEvent) => void) | null = null;
+    sent: Array<Record<string, unknown>> = [];
+
+    constructor(url: string) {
+      this.url = url;
+      sockets.push(this);
+    }
+
+    send(data: unknown): void {
+      if (typeof data === 'string') {
+        this.sent.push(JSON.parse(data) as Record<string, unknown>);
+      }
+    }
+
+    close(): void {
+      this.readyState = FakeWebSocket.CLOSED;
+    }
+
+    simulateOpen(): void {
+      this.readyState = FakeWebSocket.OPEN;
+      this.onopen?.();
+    }
+
+    simulateJsonMessage(payload: Record<string, unknown>): void {
+      this.onmessage?.({ data: JSON.stringify(payload) } as MessageEvent);
+    }
+
+    simulateClose(code: number, reason = ''): void {
+      this.readyState = FakeWebSocket.CLOSED;
+      this.onclose?.({ code, reason } as CloseEvent);
+    }
+  }
+
+  let sockets: FakeWebSocket[] = [];
+  const storage = new Map<string, string>();
+  const fakeLocalStorage = {
+    getItem: (k: string) => storage.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      storage.set(k, v);
+    },
+    removeItem: (k: string) => {
+      storage.delete(k);
+    },
+  };
+
+  try {
+    (globalThis as { WebSocket?: unknown }).WebSocket = FakeWebSocket;
+    (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection = undefined;
+    (globalThis as { document?: unknown }).document = {
+      hidden: false,
+      body: { appendChild: () => undefined },
+      createElement: () => ({
+        autoplay: false,
+        playsInline: false,
+        muted: false,
+        volume: 1,
+        srcObject: null,
+        style: {},
+        setAttribute: () => undefined,
+        play: () => Promise.resolve(),
+        pause: () => undefined,
+        remove: () => undefined,
+      }),
+    };
+    const fakeCancelRaf = () => undefined;
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = fakeCancelRaf;
+    (globalThis as { window?: unknown }).window = {
+      location: { origin: 'http://127.0.0.1:17788', search: '?liveTransport=websocket' },
+      localStorage: fakeLocalStorage,
+      requestAnimationFrame: (cb: () => void) => {
+        cb();
+        return 1;
+      },
+      cancelAnimationFrame: fakeCancelRaf,
+    };
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: {
+        mediaDevices: {
+          getUserMedia: () => new Promise(() => undefined),
+          addEventListener: () => undefined,
+          removeEventListener: () => undefined,
+        },
+      },
+    });
+
+    // 1. Pre-greeting abyss reconnect keeps ?bootstrap=1 and sends bootstrap.audio_ready on the new socket;
+    //    post-greeting reconnect drops ?bootstrap=1 and does not send bootstrap.audio_ready.
+    {
+      sockets = [];
+      let capturedHook: ReturnType<typeof useLiveDuplexVoice> | null = null;
+      function AbyssHarness() {
+        capturedHook = useLiveDuplexVoice({
+          sessionId: 'msess_abyss_reconnect',
+          configured: true,
+          bootstrapPhase: 'abyss',
+        });
+        return null;
+      }
+      renderToStaticMarkup(
+        React.createElement(I18nProvider, null, React.createElement(AbyssHarness)),
+      );
+      assert.ok(capturedHook);
+      const hook = capturedHook as ReturnType<typeof useLiveDuplexVoice>;
+      activeHooks.push(hook);
+
+      void hook.start(undefined, { bootstrap: true, locale: 'en', silent: true });
+      assert.equal(sockets.length, 1);
+      const sock1 = sockets[0]!;
+      const url1 = new URL(sock1.url);
+      assert.equal(url1.searchParams.get('bootstrap'), '1');
+      assert.equal(url1.searchParams.get('locale'), 'en');
+
+      sock1.simulateOpen();
+      assert.equal(
+        sock1.sent.filter((m) => m.type === 'bootstrap.audio_ready').length,
+        1,
+        'Initial abyss socket must send bootstrap.audio_ready once on open',
+      );
+      sock1.simulateJsonMessage({ type: 'live.ready', transport: 'websocket' });
+      assert.equal(
+        sock1.sent.filter((m) => m.type === 'bootstrap.audio_ready').length,
+        1,
+        'Same socket must not duplicate bootstrap.audio_ready on live.ready',
+      );
+
+      // Transient drop BEFORE any greeting speech starts -> reconnect keeps ?bootstrap=1 and sends bootstrap.audio_ready
+      sock1.simulateClose(1006, 'Transient drop before greeting');
+      await waitFor(() => sockets.length === 2, 2_500);
+      const sock2 = sockets[1]!;
+      const url2 = new URL(sock2.url);
+      assert.equal(
+        url2.searchParams.get('bootstrap'),
+        '1',
+        'Pre-greeting abyss reconnect must keep ?bootstrap=1',
+      );
+      sock2.simulateOpen();
+      assert.equal(
+        sock2.sent.filter((m) => m.type === 'bootstrap.audio_ready').length,
+        1,
+        'Pre-greeting abyss reconnect must send bootstrap.audio_ready on the new socket',
+      );
+      sock2.simulateJsonMessage({ type: 'live.ready', transport: 'websocket' });
+
+      // Opening greeting speech/transcript starts on sock2
+      sock2.simulateJsonMessage({
+        type: 'transcript.output',
+        text: 'Welcome to your new computer.',
+        final: false,
+      });
+
+      // Transient drop AFTER greeting starts -> reconnect must downgrade to normal Live Voice (no ?bootstrap=1)
+      sock2.simulateClose(1006, 'Transient drop after greeting');
+      await waitFor(() => sockets.length === 3, 2_500);
+      const sock3 = sockets[2]!;
+      const url3 = new URL(sock3.url);
+      assert.equal(
+        url3.searchParams.get('bootstrap'),
+        null,
+        'Post-greeting reconnect must omit ?bootstrap=1',
+      );
+      assert.equal(
+        url3.searchParams.get('locale'),
+        null,
+        'Post-greeting reconnect must omit bootstrap locale param',
+      );
+      sock3.simulateOpen();
+      assert.equal(
+        sock3.sent.filter((m) => m.type === 'bootstrap.audio_ready').length,
+        0,
+        'Post-greeting normal reconnect must not send bootstrap.audio_ready',
+      );
+      hook.stop();
+    }
+
+    // 2. Reconnect once phase has left abyss (docked_missions) downgrades to normal Live Voice even if no greeting was observed
+    {
+      sockets = [];
+      let capturedHook: ReturnType<typeof useLiveDuplexVoice> | null = null;
+      function DockedHarness() {
+        capturedHook = useLiveDuplexVoice({
+          sessionId: 'msess_docked_reconnect',
+          configured: true,
+          bootstrapPhase: 'docked_missions',
+        });
+        return null;
+      }
+      renderToStaticMarkup(
+        React.createElement(I18nProvider, null, React.createElement(DockedHarness)),
+      );
+      assert.ok(capturedHook);
+      const hook = capturedHook as ReturnType<typeof useLiveDuplexVoice>;
+      activeHooks.push(hook);
+
+      void hook.start(undefined, { bootstrap: true, locale: 'en', silent: true });
+      assert.equal(sockets.length, 1);
+      const sock1 = sockets[0]!;
+      sock1.simulateOpen();
+      sock1.simulateClose(1006, 'Transient drop in Act 3');
+      await waitFor(() => sockets.length === 2, 2_500);
+      const sock2 = sockets[1]!;
+      const url2 = new URL(sock2.url);
+      assert.equal(
+        url2.searchParams.get('bootstrap'),
+        null,
+        'Act 3 (docked_missions) reconnect must omit ?bootstrap=1',
+      );
+      sock2.simulateOpen();
+      assert.equal(
+        sock2.sent.filter((m) => m.type === 'bootstrap.audio_ready').length,
+        0,
+        'Act 3 reconnect must not send bootstrap.audio_ready',
+      );
+      hook.stop();
+    }
+  } finally {
+    for (const h of activeHooks) {
+      try {
+        h.stop();
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+    (globalThis as { window?: unknown }).window = prevWindow;
+    if (prevNavigator !== undefined) {
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        writable: true,
+        value: prevNavigator,
+      });
+    }
+    (globalThis as { WebSocket?: unknown }).WebSocket = prevWebSocket;
+    (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection = prevRtcPeerConnection;
+    (globalThis as { document?: unknown }).document = prevDocument;
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame =
+      prevCancelAnimationFrame;
+  }
+});

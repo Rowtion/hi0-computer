@@ -40,6 +40,7 @@ import {
   hasCompletedBootstrapFirstTurn,
   resolveBootstrapCapsuleSubmitAction,
   resolveBootstrapEscapeAction,
+  resolveBootstrapVoiceToggleAction,
   shouldDismissDockedMissions,
   shouldTriggerDawnReveal,
   type VoiceBootstrapPhase,
@@ -1245,23 +1246,50 @@ export function SpiritOrbDock({
       return;
     }
     setDismissedVoiceError(null);
-    if (isBootstrapActive) {
-      // During first-boot awakening, clicking the orb wakes/unmutes voice if silent or inactive,
-      // or toggles voice cleanly without collapsing into a desktop text capsule.
-      if (!effectiveLiveVoiceActive || liveVoice.silentMode) {
-        livePrewarmMic({ force: true, ttlMs: 6_000 });
-        void liveStartVoice(undefined, {
-          bootstrap: true,
-          locale: locale === 'zh-Hans' ? 'zh-Hans' : 'en',
-          silent: false,
-        });
-        return;
-      }
-      liveVoice.toggle();
+    const bootstrapGreetingStarted =
+      bootstrapHasSpokenRef.current ||
+      bootstrapSpeechStarted ||
+      bootstrapFirstTurnDone ||
+      liveVoice.status === 'speaking' ||
+      liveVoice.hasAssistantCaption ||
+      liveVoice.bootstrapSignal.assistantTurnCompletedCount >= 1;
+    const toggleAction = resolveBootstrapVoiceToggleAction({
+      configured,
+      bootstrapPhase,
+      liveVoiceActive: effectiveLiveVoiceActive,
+      silentMode: liveVoice.silentMode,
+      bootstrapGreetingStarted,
+    });
+    if (toggleAction === 'open_settings') {
+      onOpenAgentSettings();
       return;
     }
-    if (!configured) {
-      onOpenAgentSettings();
+    if (toggleAction === 'start_bootstrap_voice') {
+      // During pre-greeting Act 1 awakening, clicking the orb wakes/unmutes bootstrap voice
+      // without collapsing into a desktop text capsule.
+      livePrewarmMic({ force: true, ttlMs: 6_000 });
+      void liveStartVoice(undefined, {
+        bootstrap: true,
+        locale: locale === 'zh-Hans' ? 'zh-Hans' : 'en',
+        silent: false,
+      });
+      return;
+    }
+    if (toggleAction === 'start_normal_voice_and_complete_bootstrap') {
+      // Once the opening greeting has started or the desktop has revealed, manual starts/retries
+      // enter normal desktop Live Voice (`bootstrap: false`) so the Act 1 greeting never replays.
+      liveVoice.completeBootstrap();
+      onCompleteVoiceBootstrap?.();
+      livePrewarmMic({ force: true, ttlMs: 6_000 });
+      void liveStartVoice(undefined, {
+        bootstrap: false,
+        locale: locale === 'zh-Hans' ? 'zh-Hans' : 'en',
+        silent: false,
+      });
+      return;
+    }
+    if (toggleAction === 'toggle_active_voice') {
+      liveVoice.toggle();
       return;
     }
     if (onToggleLiveVoice) {
@@ -1270,13 +1298,16 @@ export function SpiritOrbDock({
     }
     liveVoice.toggle();
   }, [
+    bootstrapFirstTurnDone,
+    bootstrapPhase,
+    bootstrapSpeechStarted,
     configured,
     effectiveLiveVoiceActive,
-    isBootstrapActive,
     livePrewarmMic,
     liveStartVoice,
     liveVoice,
     locale,
+    onCompleteVoiceBootstrap,
     onOpenAgentSettings,
     onToggleLiveVoice,
   ]);
@@ -2640,6 +2671,7 @@ export function SpiritOrbDock({
       <VoiceRuntimeBridge
         sessionId={resolvedVoiceSessionId}
         configured={configured}
+        bootstrapPhase={bootstrapPhase}
         onOpenAgentSettings={onOpenAgentSettings}
         onDesktopSpawned={onLiveDesktopSpawned}
         controllerRef={voiceControllerRef}
