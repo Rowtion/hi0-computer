@@ -16,7 +16,7 @@ export interface ActionBatchUiProbeState {
   visibleRefs?: ReadonlySet<string>;
 }
 
-interface ActionBatchPreStepAssertion {
+export interface ActionBatchPreStepAssertion {
   urlIncludes?: string;
   titleIncludes?: string;
   requireNoActiveDialog?: boolean;
@@ -123,7 +123,9 @@ export async function executeActionBatch(params: {
   sessionId: string;
   steps: readonly ActionBatchStep[];
   executeStep: (step: ActionBatchStep, index: number) => Promise<Record<string, unknown>>;
-  probeUiState?: () => Promise<ActionBatchUiProbeState> | ActionBatchUiProbeState;
+  probeUiState?: (
+    assertion: ActionBatchPreStepAssertion,
+  ) => Promise<ActionBatchUiProbeState> | ActionBatchUiProbeState;
   clock?: ElapsedActionClock;
   maxSteps?: number;
   stopOnError?: boolean;
@@ -145,7 +147,7 @@ export async function executeActionBatch(params: {
     const elapsedSincePrev = clock.mark(params.sessionId);
 
     if (step.assertBefore && params.probeUiState) {
-      const uiState = await params.probeUiState();
+      const uiState = await params.probeUiState(step.assertBefore);
       const failure = evaluatePreStepAssertion(step.assertBefore, uiState);
       if (failure) {
         outcomes.push({

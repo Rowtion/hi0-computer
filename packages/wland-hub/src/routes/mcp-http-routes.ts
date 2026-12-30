@@ -10,6 +10,10 @@ import type { ActivitySessionTracker } from '../activity.js';
 import type { InputArbiter } from '../arbiter.js';
 import { buildMcpServerInstructions } from '../code-mode-mcp.js';
 import {
+  createRequestAbortScope as createSharedRequestAbortScope,
+  type RequestAbortScope,
+} from '../http-stream-lifecycle.js';
+import {
   buildToolListForClient,
   detectMcpAppHostProfile,
   HI0_MCP_APP_RESOURCE_URI,
@@ -168,7 +172,7 @@ type CallerAuthResult =
 export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
   const maxHttpMcpSessions = deps.maxSessions ?? 500;
   const httpMcpSessions = new Map<string, HttpMcpSessionMeta>();
-  const inFlightHttpCalls = new Map<string, AbortController>();
+  const inFlightHttpCalls = new Map<string, RequestAbortScope>();
   const requireBearerToken = deps.requireBearerToken ?? true;
   const activeToolNames = new Set(deps.activeMcpToolDefinitions.map((d) => d.name));
 
@@ -177,29 +181,18 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
     res: ServerResponse,
     trackingKeys: string[] = [],
   ): { signal: AbortSignal; cleanup: () => void } {
-    const controller = new AbortController();
-    const triggerAbort = () => {
-      if (!controller.signal.aborted) {
-        controller.abort(new Error('MCP client disconnected or cancelled request'));
-      }
-    };
-    const onResClose = () => {
-      if (!res.writableEnded) {
-        triggerAbort();
-      }
-    };
-    req.once('aborted', triggerAbort);
-    res.once('close', onResClose);
+    const scope = createSharedRequestAbortScope(req, res, {
+      reason: new Error('MCP client disconnected or cancelled request'),
+    });
     for (const key of trackingKeys) {
-      inFlightHttpCalls.set(key, controller);
+      inFlightHttpCalls.set(key, scope);
     }
     return {
-      signal: controller.signal,
+      signal: scope.signal,
       cleanup: () => {
-        req.off('aborted', triggerAbort);
-        res.off('close', onResClose);
+        scope.cleanup();
         for (const key of trackingKeys) {
-          if (inFlightHttpCalls.get(key) === controller) {
+          if (inFlightHttpCalls.get(key) === scope) {
             inFlightHttpCalls.delete(key);
           }
         }

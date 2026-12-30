@@ -1,9 +1,12 @@
+import contextlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -238,6 +241,242 @@ Exec={py_bin}
             missing = guest_launcher.uninstall_app("demo-gui")
             self.assertFalse(missing["ok"])
             self.assertEqual(missing.get("status"), 404)
+
+    def _spawn_session_leader_with_child(
+        self,
+        *,
+        leader_ignore_term: bool = False,
+        child_ignore_term: bool = False,
+    ) -> tuple[subprocess.Popen[bytes], int]:
+        """Spawn a start_new_session leader process with a sleeping child in the same pgrp."""
+        import time
+
+        child_pid_file = os.path.join(
+            self.tmp.name,
+            f"child-{int(leader_ignore_term)}-{int(child_ignore_term)}-{time.monotonic_ns()}.pid",
+        )
+        child_code = (
+            "import signal, time\n"
+            + (
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                if child_ignore_term
+                else ""
+            )
+            + "time.sleep(60)\n"
+        )
+        leader_code = (
+            "import signal, subprocess, sys, time\n"
+            + (
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                if leader_ignore_term
+                else ""
+            )
+            + "child = subprocess.Popen([sys.executable, '-c', sys.argv[2]])\n"
+            + "with open(sys.argv[1], 'w', encoding='utf-8') as f:\n"
+            + "    f.write(str(child.pid))\n"
+            + "time.sleep(60)\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", leader_code, child_pid_file, child_code],
+            start_new_session=True,
+        )
+        deadline = time.monotonic() + 5.0
+        child_pid: int | None = None
+        while time.monotonic() < deadline:
+            if os.path.isfile(child_pid_file):
+                with open(child_pid_file, encoding="utf-8") as f:
+                    raw = f.read().strip()
+                if raw.isdigit():
+                    child_pid = int(raw)
+                    break
+            time.sleep(0.02)
+        if child_pid is None:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=2.0)
+            self.fail("Timed out waiting for spawned child PID")
+        return proc, child_pid
+
+    def _assert_pid_not_alive(self, pid: int, timeout: float = 2.0) -> None:
+        import time
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            except PermissionError:
+                pass
+            stat_path = f"/proc/{pid}/stat"
+            if os.path.isfile(stat_path):
+                try:
+                    with open(stat_path, encoding="utf-8") as f:
+                        stat_txt = f.read()
+                    rparen = stat_txt.rfind(")")
+                    if rparen != -1 and stat_txt[rparen + 2 : rparen + 3] == "Z":
+                        return
+                except OSError:
+                    return
+            time.sleep(0.02)
+        self.fail(f"Process {pid} is still alive after uninstall teardown")
+
+    def test_uninstall_terminates_running_app_process_group_with_sigterm(self) -> None:
+        import hi0_app
+
+        user_root = os.path.join(self.tmp.name, "hi0-user-apps-term")
+        script = os.path.join(self.tmp.name, "term_app.py")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write("#!/usr/bin/env python3\nprint('term')\n")
+        reg = hi0_app.register_native_app(
+            name="Term App", exec_spec=script, root=user_root
+        )
+        self.assertTrue(reg["ok"], reg)
+
+        proc, child_pid = self._spawn_session_leader_with_child()
+        try:
+            guest_launcher.PROCESSES["term-app"] = proc
+            with mock.patch.object(guest_launcher, "USER_APPS_DIR", user_root):
+                rm = guest_launcher.uninstall_app("term-app")
+            self.assertTrue(rm["ok"], rm)
+            self.assertIsNotNone(proc.poll())
+            self._assert_pid_not_alive(child_pid)
+            self.assertNotIn("term-app", guest_launcher.PROCESSES)
+            self.assertEqual(guest_launcher.RETIRED_PROCS, [])
+            self.assertFalse(os.path.exists(reg["desktopPath"]))
+        finally:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                proc.wait(timeout=2.0)
+
+    def test_uninstall_escalates_to_sigkill_when_process_group_ignores_sigterm(
+        self,
+    ) -> None:
+        import hi0_app
+
+        user_root = os.path.join(self.tmp.name, "hi0-user-apps-kill")
+        script = os.path.join(self.tmp.name, "kill_app.py")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write("#!/usr/bin/env python3\nprint('kill')\n")
+        reg = hi0_app.register_native_app(
+            name="Kill App", exec_spec=script, root=user_root
+        )
+        self.assertTrue(reg["ok"], reg)
+
+        proc, child_pid = self._spawn_session_leader_with_child(
+            leader_ignore_term=True,
+            child_ignore_term=True,
+        )
+        try:
+            guest_launcher.PROCESSES["kill-app"] = proc
+            with (
+                mock.patch.object(guest_launcher, "USER_APPS_DIR", user_root),
+                mock.patch.object(guest_launcher, "_UNINSTALL_STOP_GRACE_SEC", 0.2),
+            ):
+                rm = guest_launcher.uninstall_app("kill-app")
+            self.assertTrue(rm["ok"], rm)
+            self.assertEqual(proc.poll(), -signal.SIGKILL)
+            self._assert_pid_not_alive(child_pid)
+            self.assertEqual(guest_launcher.RETIRED_PROCS, [])
+            self.assertFalse(os.path.exists(reg["desktopPath"]))
+        finally:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                proc.wait(timeout=2.0)
+
+    def test_uninstall_sigkills_surviving_child_after_leader_exits_on_sigterm(
+        self,
+    ) -> None:
+        import hi0_app
+
+        user_root = os.path.join(self.tmp.name, "hi0-user-apps-child-kill")
+        script = os.path.join(self.tmp.name, "orphan_child_app.py")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write("#!/usr/bin/env python3\nprint('orphan')\n")
+        reg = hi0_app.register_native_app(
+            name="Orphan Child App", exec_spec=script, root=user_root
+        )
+        self.assertTrue(reg["ok"], reg)
+
+        proc, child_pid = self._spawn_session_leader_with_child(
+            leader_ignore_term=False,
+            child_ignore_term=True,
+        )
+        try:
+            guest_launcher.PROCESSES["orphan-child-app"] = proc
+            with (
+                mock.patch.object(guest_launcher, "USER_APPS_DIR", user_root),
+                mock.patch.object(guest_launcher, "_UNINSTALL_STOP_GRACE_SEC", 0.2),
+            ):
+                rm = guest_launcher.uninstall_app("orphan-child-app")
+            self.assertTrue(rm["ok"], rm)
+            self.assertEqual(proc.poll(), -signal.SIGTERM)
+            self._assert_pid_not_alive(child_pid)
+            self.assertEqual(guest_launcher.RETIRED_PROCS, [])
+        finally:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                proc.wait(timeout=2.0)
+
+    def test_uninstall_tracks_unexited_proc_in_retired_procs_and_guards_pgrp(
+        self,
+    ) -> None:
+        import hi0_app
+
+        user_root = os.path.join(self.tmp.name, "hi0-user-apps-retired")
+        script = os.path.join(self.tmp.name, "stubborn_app.py")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write("#!/usr/bin/env python3\nprint('stubborn')\n")
+        reg = hi0_app.register_native_app(
+            name="Stubborn App", exec_spec=script, root=user_root
+        )
+        self.assertTrue(reg["ok"], reg)
+
+        events: list[str] = []
+
+        class _StubbornProc:
+            pid = os.getpid()
+
+            def poll(self) -> None:
+                return None
+
+            def terminate(self) -> None:
+                events.append("terminate")
+
+            def kill(self) -> None:
+                events.append("kill")
+
+            def wait(self, timeout: float | None = None) -> int:
+                events.append(f"wait:{timeout}")
+                raise subprocess.TimeoutExpired(cmd="stubborn", timeout=timeout or 0.0)
+
+        stub_proc = _StubbornProc()
+        guest_launcher.PROCESSES["stubborn-app"] = stub_proc
+        orig_remove = hi0_app.remove_user_app
+
+        def _tracked_remove(app_id: str, *, root: str | None = None) -> dict:
+            events.append("remove_user_app")
+            return orig_remove(app_id, root=root)
+
+        with (
+            mock.patch.object(guest_launcher, "USER_APPS_DIR", user_root),
+            mock.patch.object(guest_launcher, "_UNINSTALL_STOP_GRACE_SEC", 0.2),
+            mock.patch.object(os, "killpg") as mock_killpg,
+            mock.patch.object(hi0_app, "remove_user_app", side_effect=_tracked_remove),
+        ):
+            rm = guest_launcher.uninstall_app("stubborn-app")
+
+        self.assertTrue(rm["ok"], rm)
+        mock_killpg.assert_not_called()
+        self.assertIn(stub_proc, guest_launcher.RETIRED_PROCS)
+        self.assertNotIn("stubborn-app", guest_launcher.PROCESSES)
+        self.assertEqual(
+            events,
+            ["terminate", "wait:0.2", "kill", "wait:1.0", "remove_user_app"],
+        )
 
     def test_builtin_launch_flags_and_removed_legacy_apps(self) -> None:
         # Only `foot` is built in
@@ -5495,6 +5734,59 @@ print(json.dumps({{"loaded": loaded, "has_handler": hasattr(auth_proxy, "AuthPro
             self.assertEqual(env5.get("GALLIUM_DRIVER"), "d3d12")
             self.assertNotIn("HI0_LAUNCHER_TOKEN", env5)
 
+    def test_gui_env_clears_stale_proxy_keys_on_unlink_and_symlink(self) -> None:
+        proxy_env = os.path.join(self.tmp.name, "hi0-proxy-remove.env")
+        evil_target = os.path.join(self.tmp.name, "evil-proxy.env")
+        gpu_json = os.path.join(self.tmp.name, "gpu-remove.json")
+
+        with open(proxy_env, "w", encoding="utf-8") as f:
+            f.write("export HTTP_PROXY=http://127.0.0.1:8080\n")
+        with open(evil_target, "w", encoding="utf-8") as f:
+            f.write("export HTTP_PROXY=http://evil.invalid:80\n")
+
+        boot_env = dict.fromkeys(
+            guest_launcher._LIVE_PROXY_ENV_KEYS, "http://127.0.0.1:18080"
+        )
+        boot_env["NO_PROXY"] = "localhost,127.0.0.1"
+        boot_env["no_proxy"] = "localhost,127.0.0.1"
+        boot_env["HI0_NON_PROXY_KEEP"] = "keep-value"
+
+        with (
+            mock.patch.object(guest_launcher, "PROXY_ENV_PATH", proxy_env),
+            mock.patch.object(guest_launcher, "GPU_STATUS_PATH", gpu_json),
+            mock.patch.object(guest_launcher, "_GUI_ENV_CACHE_KEY", None),
+            mock.patch.object(guest_launcher, "_GUI_ENV_CACHE_VALUE", None),
+            mock.patch.object(
+                guest_launcher,
+                "read_gpu_status",
+                wraps=guest_launcher.read_gpu_status,
+            ) as gpu_spy,
+            mock.patch.dict(os.environ, boot_env, clear=False),
+        ):
+            # Partial proxy file overrides HTTP_PROXY and strips all other stale boot proxy keys
+            env1 = guest_launcher._gui_env()
+            self.assertEqual(gpu_spy.call_count, 1)
+            self.assertEqual(env1.get("HTTP_PROXY"), "http://127.0.0.1:8080")
+            for key in guest_launcher._LIVE_PROXY_ENV_KEYS - {"HTTP_PROXY"}:
+                self.assertNotIn(key, env1)
+            self.assertEqual(env1.get("HI0_NON_PROXY_KEEP"), "keep-value")
+
+            # Unlinking proxy file invalidates cache and strips all inherited proxy keys
+            os.unlink(proxy_env)
+            env2 = guest_launcher._gui_env()
+            self.assertEqual(gpu_spy.call_count, 2)
+            for key in guest_launcher._LIVE_PROXY_ENV_KEYS:
+                self.assertNotIn(key, env2)
+            self.assertEqual(env2.get("HI0_NON_PROXY_KEEP"), "keep-value")
+
+            # Symlinked proxy file invalidates cache, ignores target, and strips inherited proxy keys
+            os.symlink(evil_target, proxy_env)
+            env3 = guest_launcher._gui_env()
+            self.assertEqual(gpu_spy.call_count, 3)
+            for key in guest_launcher._LIVE_PROXY_ENV_KEYS:
+                self.assertNotIn(key, env3)
+            self.assertEqual(env3.get("HI0_NON_PROXY_KEEP"), "keep-value")
+
     def test_system_status_reads_proc_in_process_without_ps_subprocess(self) -> None:
         import http.client
 
@@ -6890,6 +7182,7 @@ class GuestLauncherAppIconTests(unittest.TestCase):
 
                 # 3. GET /clipboard with Accept: image/png falls back to JSON text when image/png is absent
                 clipboard_types = "text/plain;charset=utf-8\n"
+                guest_launcher._invalidate_clipboard_cache()
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
                 conn.request(
                     "GET",
@@ -6908,6 +7201,7 @@ class GuestLauncherAppIconTests(unittest.TestCase):
                 # 4. GET /clipboard terminates oversized wl-paste early and returns 413
                 clipboard_types = "image/png\n"
                 clipboard_png = b"x" * 128
+                guest_launcher._invalidate_clipboard_cache()
                 terminated_paste_cmds.clear()
                 with mock.patch.object(guest_launcher, "MAX_CLIPBOARD_IMAGE_BYTES", 64):
                     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
@@ -7111,8 +7405,467 @@ class GuestLauncherAppIconTests(unittest.TestCase):
                         backend_srv.shutdown()
                         backend_srv.server_close()
         finally:
+            guest_launcher._invalidate_clipboard_cache()
             server.shutdown()
             server.server_close()
+
+    def test_clipboard_etag_head_cache_and_invalidation(self) -> None:
+        import hashlib
+        import http.client
+        import io
+        import tempfile
+        import time
+
+        from hi0_guest import auth_proxy, http_lite
+
+        png_a = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR-png-alpha"
+        png_a_sha = hashlib.sha256(png_a).hexdigest()
+        png_a_etag = f'"image/png:{png_a_sha}"'
+        png_b = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR-png-beta-updated"
+        png_b_sha = hashlib.sha256(png_b).hexdigest()
+        png_b_etag = f'"image/png:{png_b_sha}"'
+        text_a = "clipboard-etag-text"
+        text_a_sha = hashlib.sha256(text_a.encode("utf-8")).hexdigest()
+        text_a_etag = f'"text/plain:{text_a_sha}"'
+        test_token = "clip-etag-token-" + "e" * 32
+
+        clip_types = "image/png\ntext/plain\n"
+        clip_png = png_a
+        clip_text = text_a
+        wl_paste_calls: list[list[str]] = []
+        wl_paste_lock = threading.Lock()
+        first_paste_entered = threading.Event()
+        release_first_paste = threading.Event()
+        block_next_paste = {"active": False}
+
+        def _fake_popen(cmd: list[str], **kwargs: object) -> mock.MagicMock:
+            nonlocal clip_types, clip_png, clip_text
+            if cmd and cmd[0] == "wl-paste":
+                with wl_paste_lock:
+                    wl_paste_calls.append(list(cmd))
+                if block_next_paste["active"] and cmd == ["wl-paste", "--list-types"]:
+                    first_paste_entered.set()
+                    release_first_paste.wait(timeout=2.0)
+                if cmd == ["wl-paste", "--list-types"]:
+                    stream = io.BytesIO(clip_types.encode("utf-8"))
+                elif cmd == ["wl-paste", "--no-newline", "--type", "image/png"]:
+                    stream = io.BytesIO(clip_png)
+                elif cmd == ["wl-paste", "--no-newline"]:
+                    stream = io.BytesIO(clip_text.encode("utf-8"))
+                else:
+                    stream = io.BytesIO(b"")
+                proc = mock.MagicMock()
+                proc.stdout = stream
+                proc.returncode = 0
+                proc.poll.return_value = None
+                proc.wait.return_value = 0
+                return proc
+
+            buf = bytearray()
+            proc = mock.MagicMock()
+            proc.poll.return_value = None
+            proc.stdin = mock.MagicMock()
+            proc.stdin.write.side_effect = lambda b: buf.extend(b)
+
+            def _on_close() -> None:
+                nonlocal clip_types, clip_png, clip_text
+                if "--type" in cmd and "image/png" in cmd:
+                    clip_types = "image/png\n"
+                    clip_png = bytes(buf)
+                else:
+                    clip_types = "text/plain\n"
+                    clip_text = bytes(buf).decode("utf-8", errors="replace")
+
+            proc.stdin.close.side_effect = _on_close
+            return proc
+
+        guest_launcher._invalidate_clipboard_cache()
+        with tempfile.TemporaryDirectory(prefix="hi0-clip-etag-") as tmpdir:
+            sock_path = os.path.join(tmpdir, "launcher.sock")
+            backend_srv = guest_launcher.ThreadingUnixStreamHTTPServer(
+                sock_path, guest_launcher.Handler
+            )
+            backend_srv.allowed_peer_uid = os.getuid()
+            t_backend = threading.Thread(target=backend_srv.serve_forever, daemon=True)
+            t_backend.start()
+
+            proxy_srv = auth_proxy.AuthProxyHTTPServer(
+                ("127.0.0.1", 0), auth_proxy.AuthProxyHandler
+            )
+            proxy_srv.backend_socket = sock_path
+            proxy_port = proxy_srv.server_address[1]
+            t_proxy = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+            t_proxy.start()
+            try:
+                with (
+                    mock.patch.object(http_lite, "_LAUNCHER_TOKEN", test_token),
+                    mock.patch.object(guest_launcher, "_LAUNCHER_TOKEN", test_token),
+                    mock.patch.object(subprocess, "Popen", side_effect=_fake_popen),
+                ):
+                    # 1. HEAD /clipboard seeds ETag + SHA-256 with 0 body bytes through auth_proxy
+                    conn = http.client.HTTPConnection(
+                        "127.0.0.1", proxy_port, timeout=3.0
+                    )
+                    conn.request(
+                        "HEAD",
+                        "/clipboard",
+                        headers={
+                            "X-Hi0-Launcher-Token": test_token,
+                            "Accept": "image/png, application/json",
+                        },
+                    )
+                    resp = conn.getresponse()
+                    head_body = resp.read()
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(head_body, b"")
+                    self.assertEqual(resp.getheader("Content-Type"), "image/png")
+                    self.assertEqual(resp.getheader("ETag"), png_a_etag)
+                    self.assertEqual(
+                        resp.getheader("X-Hi0-Clipboard-Sha256"), png_a_sha
+                    )
+                    self.assertEqual(resp.getheader("Cache-Control"), "no-store")
+                    self.assertEqual(
+                        resp.getheader("X-Content-Type-Options"), "nosniff"
+                    )
+                    conn.close()
+                    self.assertEqual(len(wl_paste_calls), 2)
+
+                    # 2. Two unchanged GET /clipboard retries within 200ms TTL return 304
+                    #    with 0 body bytes and reuse the cached snapshot (still <= 2 wl-paste calls)
+                    for tag_header in (png_a_etag, f'"other:0", W/{png_a_etag}'):
+                        conn = http.client.HTTPConnection(
+                            "127.0.0.1", proxy_port, timeout=3.0
+                        )
+                        conn.request(
+                            "GET",
+                            "/clipboard",
+                            headers={
+                                "X-Hi0-Launcher-Token": test_token,
+                                "Accept": "image/png, application/json",
+                                "If-None-Match": tag_header,
+                            },
+                        )
+                        resp = conn.getresponse()
+                        body_304 = resp.read()
+                        self.assertEqual(resp.status, 304)
+                        self.assertEqual(body_304, b"")
+                        self.assertEqual(resp.getheader("ETag"), png_a_etag)
+                        self.assertEqual(
+                            resp.getheader("X-Hi0-Clipboard-Sha256"), png_a_sha
+                        )
+                        self.assertEqual(resp.getheader("Cache-Control"), "no-store")
+                        self.assertEqual(
+                            resp.getheader("X-Content-Type-Options"), "nosniff"
+                        )
+                        conn.close()
+                    self.assertEqual(len(wl_paste_calls), 2)
+
+                    # 3. POST /clipboard with new PNG invalidates cache immediately
+                    conn = http.client.HTTPConnection(
+                        "127.0.0.1", proxy_port, timeout=3.0
+                    )
+                    conn.request(
+                        "POST",
+                        "/clipboard",
+                        body=png_b,
+                        headers={
+                            "X-Hi0-Launcher-Token": test_token,
+                            "Content-Type": "image/png",
+                        },
+                    )
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+                    resp.read()
+                    conn.close()
+
+                    # Next GET with old If-None-Match observes new PNG immediately (200 OK)
+                    conn = http.client.HTTPConnection(
+                        "127.0.0.1", proxy_port, timeout=3.0
+                    )
+                    conn.request(
+                        "GET",
+                        "/clipboard",
+                        headers={
+                            "X-Hi0-Launcher-Token": test_token,
+                            "Accept": "image/png, application/json",
+                            "If-None-Match": png_a_etag,
+                        },
+                    )
+                    resp = conn.getresponse()
+                    body_new = resp.read()
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(body_new, png_b)
+                    self.assertEqual(resp.getheader("ETag"), png_b_etag)
+                    self.assertEqual(
+                        resp.getheader("X-Hi0-Clipboard-Sha256"), png_b_sha
+                    )
+                    conn.close()
+
+                    # 4. POST /clipboard with text invalidates cache immediately; HEAD + 304 work for text
+                    conn = http.client.HTTPConnection(
+                        "127.0.0.1", proxy_port, timeout=3.0
+                    )
+                    conn.request(
+                        "POST",
+                        "/clipboard",
+                        body=json.dumps({"text": text_a}).encode("utf-8"),
+                        headers={
+                            "X-Hi0-Launcher-Token": test_token,
+                            "Content-Type": "application/json",
+                        },
+                    )
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+                    resp.read()
+                    conn.close()
+
+                    conn = http.client.HTTPConnection(
+                        "127.0.0.1", proxy_port, timeout=3.0
+                    )
+                    conn.request(
+                        "HEAD",
+                        "/clipboard",
+                        headers={
+                            "X-Hi0-Launcher-Token": test_token,
+                            "Accept": "image/png, application/json",
+                        },
+                    )
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.read(), b"")
+                    self.assertEqual(resp.getheader("Content-Type"), "application/json")
+                    self.assertEqual(resp.getheader("ETag"), text_a_etag)
+                    self.assertEqual(
+                        resp.getheader("X-Hi0-Clipboard-Sha256"), text_a_sha
+                    )
+                    conn.close()
+
+                    conn = http.client.HTTPConnection(
+                        "127.0.0.1", proxy_port, timeout=3.0
+                    )
+                    conn.request(
+                        "GET",
+                        "/clipboard",
+                        headers={
+                            "X-Hi0-Launcher-Token": test_token,
+                            "Accept": "image/png, application/json",
+                            "If-None-Match": text_a_etag,
+                        },
+                    )
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 304)
+                    self.assertEqual(resp.read(), b"")
+                    self.assertEqual(resp.getheader("ETag"), text_a_etag)
+                    conn.close()
+
+                    # 5. Concurrent requests coalesce via single-flight (at most 2 wl-paste calls)
+                    guest_launcher._invalidate_clipboard_cache()
+                    clip_types = "image/png\n"
+                    clip_png = png_a
+                    wl_paste_calls.clear()
+                    block_next_paste["active"] = True
+                    results: list[tuple[int, str | None]] = []
+
+                    def _worker() -> None:
+                        c = http.client.HTTPConnection(
+                            "127.0.0.1", proxy_port, timeout=3.0
+                        )
+                        c.request(
+                            "HEAD",
+                            "/clipboard",
+                            headers={
+                                "X-Hi0-Launcher-Token": test_token,
+                                "Accept": "image/png, application/json",
+                            },
+                        )
+                        r = c.getresponse()
+                        r.read()
+                        results.append((r.status, r.getheader("ETag")))
+                        c.close()
+
+                    t1 = threading.Thread(target=_worker)
+                    t2 = threading.Thread(target=_worker)
+                    t1.start()
+                    self.assertTrue(first_paste_entered.wait(timeout=2.0))
+                    t2.start()
+                    time.sleep(0.03)
+                    block_next_paste["active"] = False
+                    release_first_paste.set()
+                    t1.join(timeout=3.0)
+                    t2.join(timeout=3.0)
+                    self.assertEqual(results, [(200, png_a_etag), (200, png_a_etag)])
+                    self.assertEqual(len(wl_paste_calls), 2)
+            finally:
+                guest_launcher._invalidate_clipboard_cache()
+                proxy_srv.shutdown()
+                proxy_srv.server_close()
+                backend_srv.shutdown()
+                backend_srv.server_close()
+
+
+class GuestLauncherShutdownTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.patches: list[Any] = [
+            mock.patch.object(guest_launcher, "PROCESSES", {}),
+            mock.patch.object(guest_launcher, "RETIRED_PROCS", []),
+        ]
+        for p in self.patches:
+            p.start()
+        guest_launcher._LAUNCHER_SHUTDOWN_EVENT.clear()
+
+    def tearDown(self) -> None:
+        guest_launcher._LAUNCHER_SHUTDOWN_EVENT.clear()
+        for p in reversed(self.patches):
+            p.stop()
+        self.tmp.cleanup()
+
+    def test_shutdown_launcher_children_handles_wait_timeouts_and_escalates_to_sigkill(
+        self,
+    ) -> None:
+        calls: list[tuple[str, str]] = []
+
+        class _SlowProc:
+            def __init__(self, name: str, pid: int, timeout_on_kill_wait: bool) -> None:
+                self.name = name
+                self.pid = pid
+                self.timeout_on_kill_wait = timeout_on_kill_wait
+                self.killed = False
+                self.wait_calls = 0
+
+            def poll(self) -> int | None:
+                return None
+
+            def terminate(self) -> None:
+                calls.append((self.name, "terminate"))
+
+            def kill(self) -> None:
+                self.killed = True
+                calls.append((self.name, "kill"))
+
+            def wait(self, timeout: float | None = None) -> int:
+                self.wait_calls += 1
+                if not self.killed:
+                    calls.append((self.name, "wait-term-timeout"))
+                    raise subprocess.TimeoutExpired(self.name, timeout or 0.0)
+                if self.timeout_on_kill_wait:
+                    calls.append((self.name, "wait-kill-timeout"))
+                    raise subprocess.TimeoutExpired(self.name, timeout or 0.0)
+                calls.append((self.name, "wait-kill-ok"))
+                return -9
+
+        p1 = _SlowProc("app1", 40001, timeout_on_kill_wait=True)
+        p2 = _SlowProc("app2", 40002, timeout_on_kill_wait=False)
+        guest_launcher.PROCESSES["app1"] = p1
+        guest_launcher.RETIRED_PROCS.append(p2)
+
+        with mock.patch.object(os, "getpgid", return_value=os.getpgrp()):
+            terminated = guest_launcher.shutdown_launcher_children(grace_sec=0.05)
+
+        self.assertEqual(terminated, 2)
+        self.assertEqual(guest_launcher.PROCESSES, {})
+        self.assertEqual(guest_launcher.RETIRED_PROCS, [])
+        self.assertTrue(guest_launcher._LAUNCHER_SHUTDOWN_EVENT.is_set())
+        self.assertTrue(p1.killed)
+        self.assertTrue(p2.killed)
+        self.assertIn(("app1", "wait-term-timeout"), calls)
+        self.assertIn(("app1", "wait-kill-timeout"), calls)
+        self.assertIn(("app2", "kill"), calls)
+        self.assertIn(("app2", "wait-kill-ok"), calls)
+
+        # Repeated calls are idempotent and return 0 once tables are cleared
+        self.assertEqual(guest_launcher.shutdown_launcher_children(grace_sec=0.05), 0)
+
+    def test_shutdown_launcher_children_kills_isolated_process_group_descendants(
+        self,
+    ) -> None:
+        child_pid_file = os.path.join(self.tmp.name, "descendant.pid")
+        # Parent ignores SIGTERM, spawns a long-lived descendant in the same
+        # process group, writes descendant PID, then sleeps.
+        script = (
+            "import signal, subprocess, sys, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"with open({child_pid_file!r}, 'w', encoding='utf-8') as f:\n"
+            "    f.write(str(child.pid))\n"
+            "    f.flush()\n"
+            "time.sleep(60)\n"
+        )
+        parent = subprocess.Popen(
+            [sys.executable, "-c", script],
+            start_new_session=True,
+        )
+        descendant_pid: int | None = None
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if os.path.exists(child_pid_file):
+                    with open(child_pid_file, encoding="utf-8") as f:
+                        raw = f.read().strip()
+                    if raw.isdigit():
+                        descendant_pid = int(raw)
+                        break
+                time.sleep(0.02)
+            self.assertIsNotNone(descendant_pid, "descendant process did not start")
+            assert descendant_pid is not None
+
+            guest_launcher.PROCESSES["slow-tree"] = parent
+            terminated = guest_launcher.shutdown_launcher_children(grace_sec=0.05)
+            self.assertEqual(terminated, 1)
+            self.assertIsNotNone(parent.poll())
+
+            # Wait briefly for kernel teardown of the killed descendant
+            kill_deadline = time.monotonic() + 2.0
+            descendant_alive = True
+            while time.monotonic() < kill_deadline:
+                try:
+                    os.kill(descendant_pid, 0)
+                except ProcessLookupError:
+                    descendant_alive = False
+                    break
+                time.sleep(0.02)
+            self.assertFalse(
+                descendant_alive,
+                f"descendant pid {descendant_pid} survived process-group SIGKILL",
+            )
+        finally:
+            if parent.poll() is None:
+                with contextlib.suppress(OSError):
+                    os.killpg(os.getpgid(parent.pid), signal.SIGKILL)
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    parent.wait(timeout=1.0)
+            if descendant_pid is not None:
+                with contextlib.suppress(OSError):
+                    os.kill(descendant_pid, signal.SIGKILL)
+
+    def test_shutdown_launcher_children_same_pgrp_fallback_and_reaped_guard(
+        self,
+    ) -> None:
+        same_pgrp_proc = mock.MagicMock()
+        same_pgrp_proc.pid = os.getpid()
+        same_pgrp_proc.poll.side_effect = [None, 0, 0]
+
+        reaped_proc = mock.MagicMock()
+        reaped_proc.pid = 55555
+        reaped_proc.poll.return_value = 0
+
+        guest_launcher.PROCESSES["same-pgrp"] = same_pgrp_proc
+        guest_launcher.RETIRED_PROCS.append(reaped_proc)
+
+        with (
+            mock.patch.object(os, "getpgid", wraps=os.getpgid) as mock_getpgid,
+            mock.patch.object(os, "killpg") as mock_killpg,
+        ):
+            terminated = guest_launcher.shutdown_launcher_children(grace_sec=0.05)
+
+        self.assertEqual(terminated, 1)
+        mock_killpg.assert_not_called()
+        same_pgrp_proc.terminate.assert_called_once()
+        # Already-reaped PID must never be queried via os.getpgid
+        for call_args in mock_getpgid.call_args_list:
+            self.assertNotEqual(call_args.args[0], reaped_proc.pid)
+        reaped_proc.terminate.assert_not_called()
+        reaped_proc.kill.assert_not_called()
 
 
 if __name__ == "__main__":

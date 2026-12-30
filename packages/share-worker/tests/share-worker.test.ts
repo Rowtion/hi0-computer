@@ -174,8 +174,14 @@ function createMemoryD1(): D1DatabaseLike {
         return { success: true, meta: { changes: 1 } };
       }
       if (norm.startsWith('DELETE FROM shared_artifacts WHERE slug = ?')) {
-        shares.delete(String(bound[0]));
-        return { success: true, meta: { changes: 1 } };
+        const key = String(bound[0]);
+        const row = shares.get(key);
+        const requiresActive = norm.includes("abuse_state = 'active'");
+        if (row && (!requiresActive || row.abuse_state === 'active')) {
+          shares.delete(key);
+          return { success: true, meta: { changes: 1 } };
+        }
+        return { success: true, meta: { changes: 0 } };
       }
       if (norm.startsWith("UPDATE shared_artifacts SET abuse_state = 'taken_down'")) {
         const row = shares.get(String(bound[1]));
@@ -188,19 +194,23 @@ function createMemoryD1(): D1DatabaseLike {
       if (norm.startsWith('UPDATE shared_artifacts SET slug = ?')) {
         const [newSlug, title, description, updated_at, oldSlug] = bound;
         const row = shares.get(String(oldSlug));
-        if (row) {
+        const requiresActive = norm.includes("abuse_state = 'active'");
+        if (row && (!requiresActive || row.abuse_state === 'active')) {
           shares.delete(String(oldSlug));
           shares.set(String(newSlug), { ...row, slug: newSlug, title, description, updated_at });
+          return { success: true, meta: { changes: 1 } };
         }
-        return { success: true, meta: { changes: row ? 1 : 0 } };
+        return { success: true, meta: { changes: 0 } };
       }
       if (norm.startsWith('UPDATE shared_artifacts SET title = ?')) {
         const [title, description, updated_at, slug] = bound;
         const row = shares.get(String(slug));
-        if (row) {
+        const requiresActive = norm.includes("abuse_state = 'active'");
+        if (row && (!requiresActive || row.abuse_state === 'active')) {
           shares.set(String(slug), { ...row, title, description, updated_at });
+          return { success: true, meta: { changes: 1 } };
         }
-        return { success: true, meta: { changes: row ? 1 : 0 } };
+        return { success: true, meta: { changes: 0 } };
       }
       return { success: true, meta: { changes: 0 } };
     },
@@ -866,5 +876,249 @@ test('share-worker serves root and slug-scoped libraries consistently with decod
     const notFoundRes = await worker.fetch(new Request(url), env, ctx);
     assert.equal(notFoundRes.status, 404, `Expected 404 for ${url}`);
     assert.equal(await notFoundRes.text(), 'Library not found');
+  }
+});
+
+test('share-worker blocks owner DELETE and PATCH on taken-down shares and preserves takedown tombstones', async () => {
+  const worker = createShareWorkerHandler();
+  const bucket = createMemoryR2();
+  const db = createMemoryD1();
+  const env: ShareWorkerEnv = {
+    ARTIFACTS_BUCKET: bucket,
+    SHARE_DB: db,
+    SHARE_ROOT_DOMAIN: 'hi0.app',
+    HI0_HOME_URL: 'https://hi0.dev',
+    ADMIN_SECRET: 'super-secret-admin-key-1234',
+  };
+  const { ctx, flush } = createTestCtx();
+  const ownerKey = 'owner-secret-key-takedown-000000000001';
+  const slug = 'takedown-guard-demo';
+
+  // 1. Publish share
+  const pubRes = await worker.fetch(
+    new Request('https://hi0.app/api/v1/shares', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-hi0-owner-key': ownerKey,
+      },
+      body: JSON.stringify({
+        artifactId: 'art_takedown_guard_001',
+        slug,
+        title: 'Takedown Guard Demo',
+        files: [{ path: 'index.html', data: '<!doctype html><html><body>hi</body></html>' }],
+      }),
+    }),
+    env,
+    ctx,
+  );
+  assert.equal(pubRes.status, 200);
+  await flush();
+
+  // 2. Admin takes down the share
+  const takedownRes = await worker.fetch(
+    new Request(`https://hi0.app/api/v1/admin/shares/${slug}`, {
+      method: 'DELETE',
+      headers: { 'x-hi0-admin-secret': 'super-secret-admin-key-1234' },
+    }),
+    env,
+    ctx,
+  );
+  assert.equal(takedownRes.status, 200);
+  await flush();
+
+  // 3. Owner DELETE must return 410 and keep the tombstone intact
+  const ownerDel = await worker.fetch(
+    new Request(`https://hi0.app/api/v1/shares/${slug}`, {
+      method: 'DELETE',
+      headers: { 'x-hi0-owner-key': ownerKey },
+    }),
+    env,
+    ctx,
+  );
+  assert.equal(ownerDel.status, 410);
+  assert.deepEqual(await ownerDel.json(), {
+    ok: false,
+    error: 'This subdomain has been disabled.',
+  });
+
+  // 4. Owner PATCH metadata update must return 410 and keep the tombstone intact
+  const ownerPatchMeta = await worker.fetch(
+    new Request(`https://hi0.app/api/v1/shares/${slug}`, {
+      method: 'PATCH',
+      headers: {
+        'content-type': 'application/json',
+        'x-hi0-owner-key': ownerKey,
+      },
+      body: JSON.stringify({ title: 'Renamed Title', description: 'Updated desc' }),
+    }),
+    env,
+    ctx,
+  );
+  assert.equal(ownerPatchMeta.status, 410);
+  assert.deepEqual(await ownerPatchMeta.json(), {
+    ok: false,
+    error: 'This subdomain has been disabled.',
+  });
+
+  // 5. Owner PATCH slug rename must return 410, leave tombstone intact, and not copy R2 objects
+  const ownerPatchRename = await worker.fetch(
+    new Request(`https://hi0.app/api/v1/shares/${slug}`, {
+      method: 'PATCH',
+      headers: {
+        'content-type': 'application/json',
+        'x-hi0-owner-key': ownerKey,
+      },
+      body: JSON.stringify({ slug: 'other-slug-name' }),
+    }),
+    env,
+    ctx,
+  );
+  assert.equal(ownerPatchRename.status, 410);
+  assert.deepEqual(await ownerPatchRename.json(), {
+    ok: false,
+    error: 'This subdomain has been disabled.',
+  });
+  assert.equal((await bucket.list({ prefix: 'a/other-slug-name/' })).objects.length, 0);
+
+  // 6. Re-publishing to the banned slug remains blocked with HTTP 410
+  const republishRes = await worker.fetch(
+    new Request('https://hi0.app/api/v1/shares', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-hi0-owner-key': ownerKey,
+      },
+      body: JSON.stringify({
+        artifactId: 'art_takedown_guard_002',
+        slug,
+        title: 'Republish Attempt',
+        files: [{ path: 'index.html', data: '<!doctype html><html><body>republished</body></html>' }],
+      }),
+    }),
+    env,
+    ctx,
+  );
+  assert.equal(republishRes.status, 410);
+  assert.deepEqual(await republishRes.json(), {
+    ok: false,
+    error: 'This subdomain has been disabled.',
+  });
+
+  // 7. Public GET on the taken-down subdomain still returns HTTP 410
+  const publicGetRes = await worker.fetch(new Request(`https://${slug}.hi0.app/`), env, ctx);
+  assert.equal(publicGetRes.status, 410);
+});
+
+test('share-worker guards concurrent admin takedown race between SELECT and owner DELETE/PATCH', async () => {
+  const worker = createShareWorkerHandler();
+  const ownerKey = 'owner-secret-key-race-000000000000001';
+
+  for (const mode of ['delete', 'patch-meta', 'patch-rename'] as const) {
+    const baseDb = createMemoryD1();
+    const bucket = createMemoryR2();
+    let triggerRaceOnSelect = false;
+    let raced = false;
+
+    const racingDb: D1DatabaseLike = {
+      prepare(query: string) {
+        const stmt = baseDb.prepare(query);
+        const wrap = (inner: D1PreparedStatementLike): D1PreparedStatementLike => ({
+          bind(...values: unknown[]) {
+            return wrap(inner.bind(...values));
+          },
+          async first<T = Record<string, unknown>>() {
+            const result = await inner.first<T>();
+            if (
+              triggerRaceOnSelect &&
+              !raced &&
+              query.includes('SELECT * FROM shared_artifacts WHERE slug = ?') &&
+              result
+            ) {
+              raced = true;
+              // Simulate admin takedown completing immediately after the owner's SELECT
+              await baseDb
+                .prepare(
+                  `UPDATE shared_artifacts SET abuse_state = 'taken_down', updated_at = ? WHERE slug = ?`,
+                )
+                .bind(Date.now(), 'race-takedown-slug')
+                .run();
+            }
+            return result;
+          },
+          all<T = Record<string, unknown>>() {
+            return inner.all<T>();
+          },
+          run() {
+            return inner.run();
+          },
+        });
+        return wrap(stmt);
+      },
+    };
+
+    const env: ShareWorkerEnv = {
+      ARTIFACTS_BUCKET: bucket,
+      SHARE_DB: racingDb,
+      SHARE_ROOT_DOMAIN: 'hi0.app',
+      HI0_HOME_URL: 'https://hi0.dev',
+      ADMIN_SECRET: 'super-secret-admin-key-1234',
+    };
+    const { ctx, flush } = createTestCtx();
+
+    const pubRes = await worker.fetch(
+      new Request('https://hi0.app/api/v1/shares', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-hi0-owner-key': ownerKey,
+        },
+        body: JSON.stringify({
+          artifactId: `art_race_${mode}`,
+          slug: 'race-takedown-slug',
+          title: 'Race Demo',
+          files: [{ path: 'index.html', data: '<!doctype html><html><body>race</body></html>' }],
+        }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(pubRes.status, 200);
+    await flush();
+
+    triggerRaceOnSelect = true;
+    const req =
+      mode === 'delete'
+        ? new Request('https://hi0.app/api/v1/shares/race-takedown-slug', {
+            method: 'DELETE',
+            headers: { 'x-hi0-owner-key': ownerKey },
+          })
+        : new Request('https://hi0.app/api/v1/shares/race-takedown-slug', {
+            method: 'PATCH',
+            headers: {
+              'content-type': 'application/json',
+              'x-hi0-owner-key': ownerKey,
+            },
+            body: JSON.stringify(
+              mode === 'patch-rename' ? { slug: 'race-renamed-slug' } : { title: 'New Title' },
+            ),
+          });
+
+    const res = await worker.fetch(req, env, ctx);
+    await flush();
+
+    assert.equal(raced, true, `race should have triggered for ${mode}`);
+    assert.equal(res.status, 410, `expected 410 during concurrent takedown race for ${mode}`);
+    assert.deepEqual(await res.json(), {
+      ok: false,
+      error: 'This subdomain has been disabled.',
+    });
+
+    // Tombstone must still exist in taken_down state
+    const row = await baseDb
+      .prepare(`SELECT * FROM shared_artifacts WHERE slug = ? LIMIT 1`)
+      .bind('race-takedown-slug')
+      .first<{ abuse_state: string }>();
+    assert.equal(row?.abuse_state, 'taken_down', `tombstone must remain intact for ${mode}`);
   }
 });

@@ -658,6 +658,11 @@ function buildArtifactRuntimeInjectionHtml(config: ArtifactRuntimeInjectConfig):
     if (msg.type === "hi0-theme" && (msg.theme === "light" || msg.theme === "dark")) {
       document.documentElement.dataset.theme = msg.theme;
       document.documentElement.style.colorScheme = msg.theme;
+      document.documentElement.style.scrollbarWidth = "thin";
+      document.documentElement.style.scrollbarColor =
+        msg.theme === "dark"
+          ? "rgba(255, 255, 255, 0.22) transparent"
+          : "rgba(17, 19, 24, 0.22) transparent";
     } else if (msg.type === "hi0-annotate-mode") {
       setAnnotateMode(Boolean(msg.active));
     }

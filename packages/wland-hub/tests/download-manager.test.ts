@@ -12,6 +12,8 @@ import {
   downloadParallelRanges,
   downloadSingleStream,
   downloadVerifiedFile,
+  inspectDownloadPartState,
+  readChunkMetadata,
   removeFileWithRetry,
   renameFileWithRetry,
   type DownloadProgressMetrics,
@@ -1360,6 +1362,80 @@ test('downloadVerifiedFile retries transient lock errors on rename and preserves
     assert.equal(existsSync(lockedPart), true, 'Verified .part file must be preserved on lock error');
     assert.deepEqual(readFileSync(lockedPart), payload);
 
+    // 2a. Repeated EPERM lock on retry still preserves .part without hitting the network
+    const lockedChunksMeta = `${lockedPart}.chunks.json`;
+    writeFileSync(lockedChunksMeta, JSON.stringify({ completed: true, totalBytes: payload.byteLength }));
+    const repeatedLockFetches: string[] = [];
+    const repeatedLockMock = t.mock.method(fsPromises, 'rename', async () => {
+      const err = new Error('repeated EPERM') as NodeJS.ErrnoException;
+      err.code = 'EPERM';
+      throw err;
+    });
+
+    await assert.rejects(
+      () =>
+        downloadVerifiedFile({
+          urls: ['https://mirror1.example/locked.msi', 'https://mirror2.example/locked.msi'],
+          destPath: lockedDest,
+          expectedSha256: expectedSha,
+          expectedSizeBytes: payload.byteLength,
+          fetchFn: async (input) => {
+            repeatedLockFetches.push(String(input));
+            return makeByteResponse(payload);
+          },
+        }),
+      (err: NodeJS.ErrnoException) => err.code === 'EPERM',
+    );
+    repeatedLockMock.mock.restore();
+
+    assert.deepEqual(repeatedLockFetches, [], 'Repeated lock on retry must not hit network mirrors');
+    assert.equal(existsSync(lockedDest), false);
+    assert.equal(existsSync(lockedPart), true, 'Verified .part must remain preserved on repeated EPERM');
+    assert.deepEqual(readFileSync(lockedPart), payload);
+
+    // 2b. Once lock clears, retry verifies and promotes preserved .part with zero network traffic and removes chunks metadata
+    const promotedFetches: string[] = [];
+    const verifyingEvents: Array<{
+      source: 'cache' | 'download';
+      filePath: string;
+      downloadedBytes: number;
+      totalBytes: number;
+    }> = [];
+    const promotedResult = await downloadVerifiedFile({
+      urls: ['https://mirror1.example/locked.msi', 'https://mirror2.example/locked.msi'],
+      destPath: lockedDest,
+      expectedSha256: expectedSha,
+      expectedSizeBytes: payload.byteLength,
+      fetchFn: async (input) => {
+        promotedFetches.push(String(input));
+        return makeByteResponse(payload);
+      },
+      onVerifying: (info) => {
+        verifyingEvents.push(info);
+      },
+    });
+
+    assert.deepEqual(promotedFetches, [], 'Valid preserved .part must be promoted with zero network fetches');
+    assert.deepEqual(promotedResult, {
+      filePath: lockedDest,
+      fromCache: true,
+      sourceUrl: null,
+      sizeBytes: payload.byteLength,
+      sha256: expectedSha,
+    });
+    assert.deepEqual(verifyingEvents, [
+      {
+        source: 'cache',
+        filePath: lockedPart,
+        downloadedBytes: payload.byteLength,
+        totalBytes: payload.byteLength,
+      },
+    ]);
+    assert.equal(existsSync(lockedDest), true);
+    assert.deepEqual(readFileSync(lockedDest), payload);
+    assert.equal(existsSync(lockedPart), false, 'Promoted .part file should be renamed away');
+    assert.equal(existsSync(lockedChunksMeta), false, 'Leftover .part.chunks.json must be removed on promotion');
+
     // 3. Checksum mismatch still deletes the unverified .part file
     const corruptDest = join(dir, 'corrupt.msi');
     const corruptPayload = Buffer.from('corrupt-bytes');
@@ -1376,6 +1452,211 @@ test('downloadVerifiedFile retries transient lock errors on rename and preserves
     );
     assert.equal(existsSync(corruptDest), false);
     assert.equal(existsSync(`${corruptDest}.part`), false, 'Unverified .part file must be deleted on checksum mismatch');
+
+    // 4. Pre-existing corrupt .part falls back to fresh download and cleans up stale metadata
+    const stalePartDest = join(dir, 'stale-part.msi');
+    const stalePartPath = `${stalePartDest}.part`;
+    const staleChunksMeta = `${stalePartPath}.chunks.json`;
+    writeFileSync(stalePartPath, Buffer.from('stale-corrupt-partial-bytes'));
+    writeFileSync(staleChunksMeta, JSON.stringify({ completed: false }));
+    const fallbackFetches: string[] = [];
+
+    const fallbackResult = await downloadVerifiedFile({
+      urls: ['https://mirror1.example/stale-part.msi'],
+      destPath: stalePartDest,
+      expectedSha256: expectedSha,
+      expectedSizeBytes: payload.byteLength,
+      fetchFn: async (input) => {
+        fallbackFetches.push(String(input));
+        return makeByteResponse(payload);
+      },
+    });
+
+    assert.deepEqual(fallbackFetches, ['https://mirror1.example/stale-part.msi']);
+    assert.equal(fallbackResult.fromCache, false);
+    assert.equal(fallbackResult.sourceUrl, 'https://mirror1.example/stale-part.msi');
+    assert.deepEqual(readFileSync(stalePartDest), payload);
+    assert.equal(existsSync(stalePartPath), false);
+    assert.equal(existsSync(staleChunksMeta), false);
+
+    // 5. Read lock (EPERM) while hashing preserved .part rethrows and preserves .part without hitting network
+    const readLockedDest = join(dir, 'read-locked.msi');
+    const readLockedPart = `${readLockedDest}.part`;
+    writeFileSync(readLockedPart, payload);
+    const readLockedFetches: string[] = [];
+    const realCreateReadStream = fs.createReadStream.bind(fs);
+    const readLockMock = t.mock.method(fs, 'createReadStream', ((...args: Parameters<typeof fs.createReadStream>) => {
+      const stream = realCreateReadStream(...args);
+      if (String(args[0]) === readLockedPart) {
+        queueMicrotask(() => {
+          const err = new Error('read EPERM') as NodeJS.ErrnoException;
+          err.code = 'EPERM';
+          stream.destroy(err);
+        });
+      }
+      return stream;
+    }) as typeof fs.createReadStream);
+
+    await assert.rejects(
+      () =>
+        downloadVerifiedFile({
+          urls: ['https://mirror1.example/read-locked.msi'],
+          destPath: readLockedDest,
+          expectedSha256: expectedSha,
+          expectedSizeBytes: payload.byteLength,
+          fetchFn: async (input) => {
+            readLockedFetches.push(String(input));
+            return makeByteResponse(payload);
+          },
+        }),
+      (err: NodeJS.ErrnoException) => err.code === 'EPERM',
+    );
+    readLockMock.mock.restore();
+
+    assert.deepEqual(readLockedFetches, []);
+    assert.equal(existsSync(readLockedPart), true, 'Preserved .part must not be deleted on read lock');
+
+    // 6. Disappearing .part (ENOENT between existsSync and hashing) falls through cleanly to download
+    const vanishedDest = join(dir, 'vanished.msi');
+    const vanishedPart = `${vanishedDest}.part`;
+    writeFileSync(vanishedPart, payload);
+    const vanishedFetches: string[] = [];
+    let triggeredEnoent = false;
+    const enoentMock = t.mock.method(fs, 'createReadStream', ((...args: Parameters<typeof fs.createReadStream>) => {
+      const stream = realCreateReadStream(...args);
+      if (!triggeredEnoent && String(args[0]) === vanishedPart) {
+        triggeredEnoent = true;
+        queueMicrotask(() => {
+          const err = new Error('vanished ENOENT') as NodeJS.ErrnoException;
+          err.code = 'ENOENT';
+          stream.destroy(err);
+        });
+      }
+      return stream;
+    }) as typeof fs.createReadStream);
+
+    const vanishedResult = await downloadVerifiedFile({
+      urls: ['https://mirror1.example/vanished.msi'],
+      destPath: vanishedDest,
+      expectedSha256: expectedSha,
+      expectedSizeBytes: payload.byteLength,
+      fetchFn: async (input) => {
+        vanishedFetches.push(String(input));
+        return makeByteResponse(payload);
+      },
+    });
+    enoentMock.mock.restore();
+
+    assert.deepEqual(vanishedFetches, ['https://mirror1.example/vanished.msi']);
+    assert.equal(vanishedResult.fromCache, false);
+    assert.deepEqual(readFileSync(vanishedDest), payload);
+    assert.equal(existsSync(vanishedPart), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('readChunkMetadata and inspectDownloadPartState classify completed, incomplete, and invalid states', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-dm-part-state-'));
+  try {
+    const partPath = join(dir, 'runtime.tar.gz.part');
+    const metaPath = `${partPath}.chunks.json`;
+
+    // 1. Missing both files
+    assert.equal(readChunkMetadata(metaPath), null);
+    assert.deepEqual(inspectDownloadPartState(partPath, 4096), {
+      status: 'missing',
+      partSize: 0,
+      completedBytes: 0,
+    });
+
+    // 2. Orphaned .chunks.json without .part -> invalid_metadata
+    writeFileSync(
+      metaPath,
+      JSON.stringify({ totalBytes: 4096, chunkSize: 1024, done: [0, 1], completed: false }),
+      'utf8',
+    );
+    const orphanState = inspectDownloadPartState(partPath, 4096);
+    assert.equal(orphanState.status, 'invalid_metadata');
+
+    // 3. Pre-allocated .part with incomplete .chunks.json -> incomplete_parallel
+    writeFileSync(partPath, Buffer.alloc(4096, 0));
+    const incompleteState = inspectDownloadPartState(partPath, 4096);
+    assert.equal(incompleteState.status, 'incomplete_parallel');
+    assert.equal(incompleteState.partSize, 4096);
+    assert.equal(incompleteState.completedBytes, 2048);
+
+    // 4. Corrupt completed: true with incomplete done list -> incomplete_parallel (not completed)
+    writeFileSync(
+      metaPath,
+      JSON.stringify({ totalBytes: 4096, chunkSize: 1024, done: [0, 0, 99, -1], completed: true }),
+      'utf8',
+    );
+    const partialCompletedFlagState = inspectDownloadPartState(partPath, 4096);
+    assert.equal(partialCompletedFlagState.status, 'incomplete_parallel');
+    assert.equal(partialCompletedFlagState.completedBytes, 1024);
+
+    // 5. Completed parallel transfer -> completed_parallel
+    writeFileSync(
+      metaPath,
+      JSON.stringify({
+        url: 'https://dl.hi0.dev/runtime.tar.gz',
+        totalBytes: 4096,
+        chunkSize: 1024,
+        done: [0, 1, 2, 3],
+        completed: true,
+      }),
+      'utf8',
+    );
+    const completedParallel = inspectDownloadPartState(partPath, 4096);
+    assert.equal(completedParallel.status, 'completed_parallel');
+    assert.equal(completedParallel.partSize, 4096);
+    assert.equal(completedParallel.completedBytes, 4096);
+
+    // 6. totalBytes mismatch against expectedSizeBytes -> invalid_metadata
+    const sizeMismatch = inspectDownloadPartState(partPath, 8192);
+    assert.equal(sizeMismatch.status, 'invalid_metadata');
+
+    // 7. .part size mismatch against meta.totalBytes -> invalid_metadata
+    writeFileSync(partPath, Buffer.alloc(2048, 0));
+    const partMismatch = inspectDownloadPartState(partPath, 4096);
+    assert.equal(partMismatch.status, 'invalid_metadata');
+
+    // 8. Malformed JSON in .chunks.json -> invalid_metadata
+    writeFileSync(partPath, Buffer.alloc(4096, 0));
+    writeFileSync(metaPath, '{"totalBytes": 4096, "chunkSize":', 'utf8');
+    assert.equal(readChunkMetadata(metaPath), null);
+    assert.equal(inspectDownloadPartState(partPath, 4096).status, 'invalid_metadata');
+
+    // 9. Missing/invalid fields in .chunks.json -> invalid_metadata
+    writeFileSync(metaPath, JSON.stringify({ totalBytes: -1, chunkSize: 1024, done: [] }), 'utf8');
+    assert.equal(readChunkMetadata(metaPath), null);
+    assert.equal(inspectDownloadPartState(partPath, 4096).status, 'invalid_metadata');
+
+    // 10. Single-stream .part without .chunks.json
+    rmSync(metaPath, { force: true });
+    assert.deepEqual(inspectDownloadPartState(partPath, 4096), {
+      status: 'completed_single',
+      partSize: 4096,
+      completedBytes: 4096,
+    });
+    assert.deepEqual(inspectDownloadPartState(partPath, 0), {
+      status: 'completed_single',
+      partSize: 4096,
+      completedBytes: 4096,
+    });
+    assert.deepEqual(inspectDownloadPartState(partPath, 8192), {
+      status: 'incomplete_single',
+      partSize: 4096,
+      completedBytes: 4096,
+    });
+    assert.equal(inspectDownloadPartState(partPath, 2048).status, 'invalid_metadata');
+    writeFileSync(partPath, Buffer.alloc(0));
+    assert.deepEqual(inspectDownloadPartState(partPath, 4096), {
+      status: 'incomplete_single',
+      partSize: 0,
+      completedBytes: 0,
+    });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

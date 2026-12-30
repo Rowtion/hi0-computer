@@ -526,6 +526,51 @@ print(json.dumps({{
         self.assertLess(data["auth_proxy_ms"], 60.0)
         self.assertLess(data["guest_launcher_ms"], 60.0)
 
+    def test_unix_http_connection_request_sends_head_and_body_separately(self) -> None:
+        sent_chunks: list[bytes] = []
+
+        class _FakeSock:
+            def sendall(self, data: bytes) -> None:
+                sent_chunks.append(data)
+
+        conn = http_lite.UnixHTTPConnection("/tmp/unused.sock", timeout=1.0)
+        conn.sock = _FakeSock()  # type: ignore[assignment]
+        payload = b"\x89PNG\r\n\x1a\n" + b"Z" * 1024
+        conn.request(
+            "POST",
+            "/clipboard",
+            body=payload,
+            headers={"Content-Type": "image/png"},
+        )
+        self.assertEqual(len(sent_chunks), 2)
+        self.assertTrue(sent_chunks[0].startswith(b"POST /clipboard HTTP/1.1\r\n"))
+        self.assertTrue(sent_chunks[0].endswith(b"\r\n\r\n"))
+        self.assertIs(sent_chunks[1], payload)
+
+    def test_head_send_json_omits_body(self) -> None:
+        import http.client
+
+        class _HeadJsonHandler(http_lite.LiteHTTPRequestHandler):
+            def do_HEAD(self) -> None:
+                self._send_json(200, {"ok": True, "text": "secret"})
+
+        srv = http_lite.ThreadingHTTPServer(("127.0.0.1", 0), _HeadJsonHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+            conn.request("HEAD", "/clipboard")
+            resp = conn.getresponse()
+            body = resp.read()
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(body, b"")
+            self.assertGreater(int(resp.getheader("Content-Length") or "0"), 0)
+            conn.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

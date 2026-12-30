@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { createServer, type Server } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -11,11 +11,14 @@ import { SpaceConfigManager } from '../src/space-config.js';
 import { AppleContainerVmDriver, type VmStatus } from '../src/vm-driver.js';
 import { WslVmDriver } from '../src/wsl-vm-driver.js';
 
-async function startFakeGuestLauncher(token: string): Promise<{ server: Server; port: number; close: () => Promise<void> }> {
+async function startFakeGuestLauncher(
+  token: string | (() => string),
+): Promise<{ server: Server; port: number; close: () => Promise<void> }> {
   const server = createServer((req, res) => {
     const auth = req.headers['x-hi0-launcher-token'];
     const actual = Array.isArray(auth) ? auth[0] : auth;
-    if (token && actual !== token) {
+    const expected = typeof token === 'function' ? token() : token;
+    if (expected && actual !== expected) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: false, error: 'Forbidden' }));
       return;
@@ -49,7 +52,9 @@ test('AppleContainerVmDriver: restart() preserves container when quota unchanged
   const secretFile = join(dir, '.launcher-secrets', 'token');
 
   try {
-    const vm = new AppleContainerVmDriver({
+    let containerExists = true;
+    let containerRunning = true;
+    const vm: AppleContainerVmDriver = new AppleContainerVmDriver({
       baseDataDir: dir,
       launcherPort: launcher.port,
       cpus: 4,
@@ -58,9 +63,37 @@ test('AppleContainerVmDriver: restart() preserves container when quota unchanged
         calls.push([...args]);
         if (args[0] === 'start') {
           secretPresentAtStart = existsSync(secretFile);
+          containerRunning = true;
+        }
+        if (args[0] === 'stop') {
+          containerRunning = false;
+        }
+        if (args[0] === 'delete') {
+          containerExists = false;
+          containerRunning = false;
+        }
+        if (args[0] === 'run') {
+          containerExists = true;
+          containerRunning = true;
         }
         if (args[0] === 'system' && args[1] === 'status') return 'running';
-        if (args[0] === 'list') return '[]';
+        if (args[0] === 'list') {
+          if (!containerExists) return '[]';
+          return JSON.stringify([
+            {
+              id: vm.vmName,
+              status: containerRunning ? 'running' : 'stopped',
+              configuration: {
+                id: vm.vmName,
+                publishedPorts: [
+                  { hostPort: vm.displayPort, containerPort: 48080 },
+                  { hostPort: vm.launcherPort, containerPort: 48081 },
+                  { hostPort: vm.audioPort, containerPort: 48082 },
+                ],
+              },
+            },
+          ]);
+        }
         return '';
       },
     });
@@ -78,8 +111,19 @@ test('AppleContainerVmDriver: restart() preserves container when quota unchanged
       initialRunArgs.includes(`type=virtiofs,source=${vm.userStateDir},target=/var/lib/hi0-state`),
       'AppleContainerVmDriver must mount userStateDir at /var/lib/hi0-state',
     );
+    writeFileSync(
+      join(dir, '.container-config-fingerprint.json'),
+      JSON.stringify({
+        version: 1,
+        runtime: vm.runtime,
+        vmName: vm.vmName,
+        fingerprint: vm.computeContainerConfigFingerprint(),
+      }),
+      'utf8',
+    );
 
-    // 1. Soft restart with unchanged quota -> stop + start in-place, NO delete, NO run
+    // 1. Soft restart with unchanged quota & matching fingerprint -> stop + rotate token + start in-place, NO delete, NO run
+    const tokenBeforeRestart = vm.getLauncherToken();
     const softStatus = await vm.restart();
     assert.equal(softStatus.vmRunning, true);
     assert.equal(softStatus.waylandReady, true);
@@ -88,6 +132,7 @@ test('AppleContainerVmDriver: restart() preserves container when quota unchanged
     assert.ok(calls.some((c) => c[0] === 'start' && c[1] === vm.vmName));
     assert.equal(calls.some((c) => c[0] === 'delete'), false, 'Soft restart without quota change must not delete container');
     assert.equal(calls.some((c) => c[0] === 'run'), false, 'Soft restart without quota change must not recreate container');
+    assert.notEqual(vm.getLauncherToken(), tokenBeforeRestart, 'In-place soft restart must rotate launcher token before start');
     assert.equal(secretPresentAtStart, true, 'In-place soft restart must stage launcher secret file before container start');
     assert.equal(existsSync(secretFile), false, 'Launcher secret file must be cleaned up once guest is ready');
 
@@ -131,7 +176,9 @@ test('DockerVmDriver: restart() preserves container when quota unchanged, recrea
   const secretFile = join(dir, '.launcher-secrets', 'token');
 
   try {
-    const vm = new DockerVmDriver({
+    let containerExists = true;
+    let containerRunning = true;
+    const vm: DockerVmDriver = new DockerVmDriver({
       baseDataDir: dir,
       launcherPort: launcher.port,
       cpus: 4,
@@ -140,9 +187,39 @@ test('DockerVmDriver: restart() preserves container when quota unchanged, recrea
         calls.push([...args]);
         if (args[0] === 'start') {
           secretPresentAtStart = existsSync(secretFile);
+          containerRunning = true;
+        }
+        if (args[0] === 'stop') {
+          containerRunning = false;
+        }
+        if (args[0] === 'rm') {
+          containerExists = false;
+          containerRunning = false;
+        }
+        if (args[0] === 'run') {
+          containerExists = true;
+          containerRunning = true;
         }
         if (args[0] === 'info') return '27.0.0';
-        if (args[0] === 'inspect') return 'false';
+        if (args[0] === 'inspect') {
+          if (!containerExists) return 'false';
+          return JSON.stringify([
+            {
+              State: {
+                Running: containerRunning,
+                Paused: false,
+                Status: containerRunning ? 'running' : 'exited',
+              },
+              NetworkSettings: {
+                Ports: {
+                  '48080/tcp': [{ HostPort: String(vm.displayPort) }],
+                  '48081/tcp': [{ HostPort: String(vm.launcherPort) }],
+                  '48082/tcp': [{ HostPort: String(vm.audioPort) }],
+                },
+              },
+            },
+          ]);
+        }
         return '';
       },
     });
@@ -159,14 +236,26 @@ test('DockerVmDriver: restart() preserves container when quota unchanged, recrea
       initialRunArgs.includes(`${vm.userStateDir}:/var/lib/hi0-state`),
       'DockerVmDriver must mount userStateDir at /var/lib/hi0-state',
     );
+    writeFileSync(
+      join(dir, '.container-config-fingerprint.json'),
+      JSON.stringify({
+        version: 1,
+        runtime: vm.runtime,
+        vmName: vm.vmName,
+        fingerprint: vm.computeContainerConfigFingerprint(),
+      }),
+      'utf8',
+    );
 
-    // 1. Soft restart with unchanged quota -> stop + start, NO rm, NO run
+    // 1. Soft restart with unchanged quota & matching fingerprint -> stop + rotate token + start, NO rm, NO run
+    const tokenBeforeRestart = vm.getLauncherToken();
     const softStatus = await vm.restart();
     assert.equal(softStatus.vmRunning, true);
     assert.ok(calls.some((c) => c[0] === 'stop' && c.includes(vm.vmName)));
     assert.ok(calls.some((c) => c[0] === 'start' && c[1] === vm.vmName));
     assert.equal(calls.some((c) => c[0] === 'rm'), false);
     assert.equal(calls.some((c) => c[0] === 'run'), false);
+    assert.notEqual(vm.getLauncherToken(), tokenBeforeRestart, 'Docker in-place soft restart must rotate launcher token before start');
     assert.equal(secretPresentAtStart, true, 'Docker in-place soft restart must stage launcher secret file before start');
     assert.equal(existsSync(secretFile), false, 'Docker launcher secret file must be cleaned up once guest is ready');
 
@@ -297,12 +386,27 @@ test('BaseHttpGuestVmDriver: localMode rejects restart() and reset(), and concur
     });
     let stopCount = 0;
 
-    const vm = new AppleContainerVmDriver({
+    const vm: AppleContainerVmDriver = new AppleContainerVmDriver({
       baseDataDir: dir,
       launcherPort: launcher.port,
       execContainer: async (args) => {
         if (args[0] === 'system' && args[1] === 'status') return 'running';
-        if (args[0] === 'list') return '[]';
+        if (args[0] === 'list') {
+          return JSON.stringify([
+            {
+              id: vm.vmName,
+              status: 'running',
+              configuration: {
+                id: vm.vmName,
+                publishedPorts: [
+                  { hostPort: vm.displayPort, containerPort: 48080 },
+                  { hostPort: vm.launcherPort, containerPort: 48081 },
+                  { hostPort: vm.audioPort, containerPort: 48082 },
+                ],
+              },
+            },
+          ]);
+        }
         if (args[0] === 'stop') {
           stopCount += 1;
           const idx = stopCount;
@@ -335,6 +439,16 @@ test('BaseHttpGuestVmDriver: localMode rejects restart() and reset(), and concur
       allowedDomains: policy.allowedDomains,
       appliedAt: Date.now(),
     });
+    writeFileSync(
+      join(dir, '.container-config-fingerprint.json'),
+      JSON.stringify({
+        version: 1,
+        runtime: vm.runtime,
+        vmName: vm.vmName,
+        fingerprint: vm.computeContainerConfigFingerprint(),
+      }),
+      'utf8',
+    );
 
     const pRestart = vm.restart();
     const pReset = vm.reset();
@@ -574,11 +688,12 @@ test('AppleContainerVmDriver: teardown uses stop -t 5 and delete --force during 
   }
 });
 
-test('AppleContainerVmDriver: ensureRunning() reconnect preserves hasPendingQuotaChange() and always probes fetchGuestHealth() even with persisted launcher token', async () => {
+test('AppleContainerVmDriver: ensureRunning() reconnects healthy running container, probes fetchGuestHealth(), and reconciles pending quota changes', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-apple-reconnect-'));
   const persistedToken = 'a'.repeat(64);
   writeFileSync(join(dir, '.launcher-token'), `${persistedToken}\n`, 'utf8');
-  const launcher = await startFakeGuestLauncher(persistedToken);
+  let activeToken = persistedToken;
+  const launcher = await startFakeGuestLauncher(() => activeToken);
   const calls: string[][] = [];
   let running = true;
   let healthProbeCount = 0;
@@ -605,6 +720,7 @@ test('AppleContainerVmDriver: ensureRunning() reconnect preserves hasPendingQuot
                 publishedPorts: [
                   { hostPort: 48080, containerPort: 48080 },
                   { hostPort: launcher.port, containerPort: 48081 },
+                  { hostPort: vm.audioPort, containerPort: 48082 },
                 ],
               },
             },
@@ -623,6 +739,7 @@ test('AppleContainerVmDriver: ensureRunning() reconnect preserves hasPendingQuot
           return '';
         }
         if (args[0] === 'run') {
+          activeToken = vm.getLauncherToken();
           running = true;
           return '';
         }
@@ -645,6 +762,17 @@ test('AppleContainerVmDriver: ensureRunning() reconnect preserves hasPendingQuot
     };
     assert.equal(vmInternal.hasPersistedLauncherToken, true, 'Persisted token file must set hasPersistedLauncherToken');
 
+    writeFileSync(
+      join(dir, '.container-config-fingerprint.json'),
+      JSON.stringify({
+        version: 1,
+        runtime: vm.runtime,
+        vmName: vm.vmName,
+        fingerprint: vm.computeContainerConfigFingerprint(),
+      }),
+      'utf8',
+    );
+
     const origFetchHealth = vmInternal.fetchGuestHealth.bind(vm);
     vmInternal.fetchGuestHealth = async () => {
       healthProbeCount += 1;
@@ -654,20 +782,13 @@ test('AppleContainerVmDriver: ensureRunning() reconnect preserves hasPendingQuot
       return origFetchHealth();
     };
 
-    // 1. Update quota before reconnect -> ensureRunning() reconnects without recreating, so hasPendingQuotaChange() stays true
-    vm.setResourceQuota({ cpus: 6, memoryGb: 8 });
-    assert.equal(vmInternal.hasPendingQuotaChange(), true);
+    // 1. Healthy running container with matching fingerprint & ports reconnects without recreating and probes fetchGuestHealth()
     const reconnected = await vm.ensureRunning();
     assert.equal(reconnected.vmRunning, true);
     assert.equal(calls.some((c) => c[0] === 'run'), false, 'Healthy running container must be reconnected without recreation');
     assert.ok(
       healthProbeCount >= 2,
       'ensureGuestStartedUnlocked() must call fetchGuestHealth() even when hasPersistedLauncherToken is true',
-    );
-    assert.equal(
-      vmInternal.hasPendingQuotaChange(),
-      true,
-      'hasPendingQuotaChange() must remain true after ensureRunning() reconnects without recreating',
     );
 
     // 2. When fetchGuestHealth() returns null despite hasPersistedLauncherToken === true, ensureGuestStartedUnlocked() must recreate
@@ -680,6 +801,25 @@ test('AppleContainerVmDriver: ensureRunning() reconnect preserves hasPendingQuot
     assert.ok(calls.some((c) => c.join(' ') === `stop -t 5 ${vm.vmName}`));
     assert.ok(calls.some((c) => c.join(' ') === `delete --force ${vm.vmName}`));
     assert.ok(calls.some((c) => c[0] === 'run'));
+
+    // 3. Pending quota change on a running container must trigger stop + delete + recreate on ensureRunning()
+    calls.length = 0;
+    failInitialHealthProbe = false;
+    vm.setResourceQuota({ cpus: 6, memoryGb: 8 });
+    assert.equal(vmInternal.hasPendingQuotaChange(), true);
+    const reconciled = await vm.ensureRunning();
+    assert.equal(reconciled.vmRunning, true);
+    assert.ok(calls.some((c) => c.join(' ') === `stop -t 5 ${vm.vmName}`));
+    assert.ok(calls.some((c) => c.join(' ') === `delete --force ${vm.vmName}`));
+    const quotaRun = calls.find((c) => c[0] === 'run');
+    assert.ok(quotaRun, 'Pending quota change must recreate running container on ensureRunning()');
+    assert.equal(quotaRun[quotaRun.indexOf('-c') + 1], '6');
+    assert.equal(quotaRun[quotaRun.indexOf('-m') + 1], '8G');
+    assert.equal(
+      vmInternal.hasPendingQuotaChange(),
+      false,
+      'hasPendingQuotaChange() must be cleared after ensureRunning() recreates the container',
+    );
   } finally {
     await launcher.close();
     rmSync(dir, { recursive: true, force: true });
@@ -782,10 +922,11 @@ test('BaseOciContainerVmDriver: restart() reconciles non-quota config drift (lin
             {
               status: containerRunning ? 'running' : 'stopped',
               configuration: {
-                id: vm.vmName,
+                id: vm.getActiveContainerName(),
                 publishedPorts: [
                   { hostPort: vm.displayPort, containerPort: 48080 },
                   { hostPort: vm.launcherPort, containerPort: 48081 },
+                  { hostPort: vm.audioPort, containerPort: 48082 },
                 ],
               },
             },
@@ -825,12 +966,15 @@ test('BaseOciContainerVmDriver: restart() reconciles non-quota config drift (lin
     const vm1 = createAppleDriver();
     const snap = await vm1.createSnapshot({ name: 'Drift Snap', includeWorkspace: false });
     await vm1.restoreSnapshot(snap.id);
+    await vm1.flushBackgroundCleanups();
+    const restoredSlotName = vm1.getActiveContainerName();
 
     // 2. Simulate Hub restart with unchanged config -> restart() stays in-place (stop + start, no delete/run)
     calls.length = 0;
     const vmSame = createAppleDriver();
+    assert.equal(vmSame.getActiveContainerName(), restoredSlotName);
     await vmSame.restart();
-    assert.ok(calls.some((c) => c[0] === 'start' && c[1] === vmSame.vmName));
+    assert.ok(calls.some((c) => c[0] === 'start' && c[1] === restoredSlotName));
     assert.equal(calls.some((c) => c[0] === 'delete'), false);
     assert.equal(calls.some((c) => c[0] === 'run'), false);
 
@@ -849,7 +993,7 @@ test('BaseOciContainerVmDriver: restart() reconciles non-quota config drift (lin
       ],
     });
     await vmLinkedDrift.restart();
-    assert.ok(calls.some((c) => c.join(' ') === `delete --force ${vmLinkedDrift.vmName}`));
+    assert.ok(calls.some((c) => c.join(' ') === `delete --force ${restoredSlotName}`));
     const linkedRun = calls.find((c) => c[0] === 'run');
     assert.ok(linkedRun, 'linked folder drift must recreate container on restart()');
     assert.ok(
@@ -885,6 +1029,421 @@ test('BaseOciContainerVmDriver: restart() reconciles non-quota config drift (lin
     assert.ok(calls.some((c) => c[0] === 'start' && c[1] === vmLinkedDrift.vmName));
     assert.equal(calls.some((c) => c[0] === 'delete'), false);
     assert.equal(calls.some((c) => c[0] === 'run'), false);
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AppleContainerVmDriver: ensureRunning() reconciles running container drift across egress proxy, linked folders, quota, audioPort, and missing fingerprint while preserving persistent mounts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-running-drift-reconcile-'));
+  const linkedA = join(dir, 'linked-a');
+  const linkedB = join(dir, 'linked-b');
+  mkdirSync(linkedA, { recursive: true });
+  mkdirSync(linkedB, { recursive: true });
+  let activeToken = '';
+  const launcher = await startFakeGuestLauncher(() => activeToken);
+  const calls: string[][] = [];
+  const fingerprintPath = join(dir, '.container-config-fingerprint.json');
+  let containerExists = true;
+  let containerRunning = true;
+  let proxyPort = 49100;
+  let publishedAudioPort = 18082;
+  let failDeleteOnce = false;
+
+  const createDriver = (opts?: {
+    linkedFolders?: Array<{
+      id: string;
+      name: string;
+      hostPath: string;
+      mountName: string;
+      readOnly: boolean;
+      addedAt: string;
+    }>;
+  }): AppleContainerVmDriver => {
+    const vm: AppleContainerVmDriver = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      displayPort: 48080,
+      launcherPort: launcher.port,
+      audioPort: 18082,
+      cpus: 4,
+      memory: '4G',
+      linkedFolders: opts?.linkedFolders ?? [
+        {
+          id: 'linked-a',
+          name: 'linked-a',
+          hostPath: linkedA,
+          mountName: 'linked-a',
+          readOnly: false,
+          addedAt: '2026-01-01T00:00:00Z',
+        },
+      ],
+      resolveEgressProxyEndpoint: async () => ({
+        url: `http://192.168.64.1:${proxyPort}`,
+        hostGatewayIp: '192.168.64.1',
+        port: proxyPort,
+      }),
+      execContainer: async (args): Promise<string> => {
+        calls.push([...args]);
+        if (args[0] === 'system' && args[1] === 'status') return 'running';
+        if (args[0] === 'list') {
+          if (!containerExists) return '[]';
+          return JSON.stringify([
+            {
+              id: vm.vmName,
+              status: containerRunning ? 'running' : 'stopped',
+              configuration: {
+                id: vm.vmName,
+                publishedPorts: [
+                  { hostPort: vm.displayPort, containerPort: 48080 },
+                  { hostPort: vm.launcherPort, containerPort: 48081 },
+                  { hostPort: publishedAudioPort, containerPort: 48082 },
+                ],
+              },
+            },
+          ]);
+        }
+        if (args[0] === 'exec' && args[2] === 'cat' && args[3] === '/opt/hi0-apps/.hi0-mount-id') {
+          return readFileSync(join(vm.appsDir, '.hi0-mount-id'), 'utf8');
+        }
+        if (args[0] === 'exec' && args[2] === 'cat' && args[3] === '/workspace/.hi0/.hi0-mount-id') {
+          return readFileSync(join(vm.workspaceDir, '.hi0', '.hi0-mount-id'), 'utf8');
+        }
+        if (args[0] === 'stop') {
+          containerRunning = false;
+          return '';
+        }
+        if (args[0] === 'delete') {
+          if (failDeleteOnce) {
+            failDeleteOnce = false;
+            throw new Error('delete failed: busy');
+          }
+          containerExists = false;
+          containerRunning = false;
+          return '';
+        }
+        if (args[0] === 'run') {
+          activeToken = vm.getLauncherToken();
+          containerExists = true;
+          containerRunning = true;
+          publishedAudioPort = vm.audioPort;
+          return '';
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+    return vm;
+  };
+
+  try {
+    // 1. Running container with missing fingerprint -> stopped, deleted, recreated, and fresh fingerprint persisted
+    const vm1 = createDriver();
+    vm1.ensureHostDirs();
+    writeFileSync(join(vm1.workspaceDir, 'keep.txt'), 'workspace-state', 'utf8');
+    writeFileSync(join(vm1.appsDir, 'keep-app.txt'), 'apps-state', 'utf8');
+    writeFileSync(join(vm1.userStateDir, 'keep-user.txt'), 'user-state', 'utf8');
+
+    const res1 = await vm1.ensureRunning();
+    assert.equal(res1.vmRunning, true);
+    assert.ok(calls.some((c) => c.join(' ') === `stop -t 5 ${vm1.vmName}`));
+    assert.ok(calls.some((c) => c.join(' ') === `delete --force ${vm1.vmName}`));
+    const run1 = calls.find((c) => c[0] === 'run');
+    assert.ok(run1, 'missing fingerprint on running container must trigger recreation');
+    assert.ok(run1.includes(`type=virtiofs,source=${vm1.workspaceDir},target=/workspace`));
+    assert.ok(run1.includes(`type=virtiofs,source=${vm1.appsDir},target=/opt/hi0-apps`));
+    assert.ok(run1.includes(`type=virtiofs,source=${vm1.userStateDir},target=/var/lib/hi0-state`));
+    assert.equal(existsSync(fingerprintPath), true);
+    assert.equal(readFileSync(join(vm1.workspaceDir, 'keep.txt'), 'utf8'), 'workspace-state');
+    assert.equal(readFileSync(join(vm1.appsDir, 'keep-app.txt'), 'utf8'), 'apps-state');
+    assert.equal(readFileSync(join(vm1.userStateDir, 'keep-user.txt'), 'utf8'), 'user-state');
+
+    // 2. Unchanged running container -> reused in place without stop/delete/run
+    calls.length = 0;
+    const resReuse = await vm1.ensureRunning();
+    assert.equal(resReuse.vmRunning, true);
+    assert.equal(calls.some((c) => c[0] === 'stop'), false);
+    assert.equal(calls.some((c) => c[0] === 'delete'), false);
+    assert.equal(calls.some((c) => c[0] === 'run'), false);
+
+    // 3. Changed egress proxy endpoint -> running container recreated with updated proxy URL
+    calls.length = 0;
+    proxyPort = 49333;
+    const resProxy = await vm1.ensureRunning();
+    assert.equal(resProxy.vmRunning, true);
+    assert.ok(calls.some((c) => c.join(' ') === `stop -t 5 ${vm1.vmName}`));
+    const runProxy = calls.find((c) => c[0] === 'run');
+    assert.ok(runProxy, 'changed egress proxy endpoint must recreate running container');
+    assert.ok(runProxy.includes('HI0_EGRESS_PROXY_URL=http://192.168.64.1:49333'));
+
+    // 4. Changed linked folders after Hub restart -> running container recreated with new linked folder
+    calls.length = 0;
+    const vmLinked = createDriver({
+      linkedFolders: [
+        {
+          id: 'linked-b',
+          name: 'linked-b',
+          hostPath: linkedB,
+          mountName: 'linked-b',
+          readOnly: true,
+          addedAt: '2026-01-01T00:00:00Z',
+        },
+      ],
+    });
+    const resLinked = await vmLinked.ensureRunning();
+    assert.equal(resLinked.vmRunning, true);
+    assert.ok(calls.some((c) => c.join(' ') === `stop -t 5 ${vmLinked.vmName}`));
+    const runLinked = calls.find((c) => c[0] === 'run');
+    assert.ok(runLinked, 'changed linked folders must recreate running container');
+    assert.ok(runLinked.includes(`type=virtiofs,source=${linkedB},target=/projects/linked-b,readonly`));
+
+    // 5. Mismatched published audioPort on running container -> stopped and recreated
+    calls.length = 0;
+    publishedAudioPort = 19999;
+    const resAudio = await vmLinked.ensureRunning();
+    assert.equal(resAudio.vmRunning, true);
+    assert.ok(calls.some((c) => c.join(' ') === `stop -t 5 ${vmLinked.vmName}`));
+    assert.ok(calls.some((c) => c[0] === 'run'), 'mismatched audioPort on running container must trigger recreation');
+
+    // 6. Failed container removal clears persisted config fingerprint
+    calls.length = 0;
+    publishedAudioPort = 19999;
+    failDeleteOnce = true;
+    await assert.rejects(() => vmLinked.ensureRunning(), /Failed to remove apple-container container/);
+    assert.equal(
+      existsSync(fingerprintPath),
+      false,
+      'failed container removal must clear persisted config fingerprint',
+    );
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('DockerVmDriver: paused container with mismatched audioPort is recreated instead of unpaused on ensureRunning() and resume()', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-docker-paused-audio-drift-'));
+  let activeToken = '';
+  const launcher = await startFakeGuestLauncher(() => activeToken);
+  const calls: string[][] = [];
+  let containerExists = true;
+  let containerPaused = true;
+  let containerRunning = false;
+  let publishedAudioPort = 19999;
+
+  try {
+    const vm: DockerVmDriver = new DockerVmDriver({
+      baseDataDir: dir,
+      displayPort: 48080,
+      launcherPort: launcher.port,
+      audioPort: 18082,
+      execCli: async (args): Promise<string> => {
+        calls.push([...args]);
+        if (args[0] === 'info') return '27.0.0';
+        if (args[0] === 'inspect') {
+          if (!containerExists) {
+            throw Object.assign(new Error('Command failed'), {
+              stderr: `Error: No such object: ${vm.vmName}`,
+            });
+          }
+          return JSON.stringify([
+            {
+              State: {
+                Running: containerRunning,
+                Paused: containerPaused,
+                Status: containerPaused ? 'paused' : containerRunning ? 'running' : 'exited',
+              },
+              NetworkSettings: {
+                Ports: {
+                  '48080/tcp': [{ HostPort: String(vm.displayPort) }],
+                  '48081/tcp': [{ HostPort: String(vm.launcherPort) }],
+                  '48082/tcp': [{ HostPort: String(publishedAudioPort) }],
+                },
+              },
+            },
+          ]);
+        }
+        if (args[0] === 'rm') {
+          containerExists = false;
+          containerPaused = false;
+          containerRunning = false;
+          return '';
+        }
+        if (args[0] === 'run') {
+          activeToken = vm.getLauncherToken();
+          containerExists = true;
+          containerPaused = false;
+          containerRunning = true;
+          publishedAudioPort = vm.audioPort;
+          return '';
+        }
+        if (args[0] === 'pause') {
+          containerPaused = true;
+          containerRunning = false;
+          return '';
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    // Write matching fingerprint so the ONLY drift is the mismatched audioPort on the paused container
+    writeFileSync(
+      join(dir, '.container-config-fingerprint.json'),
+      JSON.stringify({
+        version: 1,
+        runtime: vm.runtime,
+        vmName: vm.vmName,
+        fingerprint: vm.computeContainerConfigFingerprint(),
+      }),
+      'utf8',
+    );
+
+    // 1. ensureRunning() must recreate instead of unpausing when audioPort mismatches
+    const ensured = await vm.ensureRunning();
+    assert.equal(ensured.vmRunning, true);
+    assert.equal(calls.some((c) => c[0] === 'unpause'), false, 'paused container with mismatched audioPort must not unpause on ensureRunning()');
+    assert.ok(calls.some((c) => c.join(' ') === `rm -f ${vm.vmName}`));
+    assert.ok(calls.some((c) => c[0] === 'run'));
+
+    // 2. resume() must also recreate instead of unpausing when audioPort mismatches
+    await vm.pause();
+    publishedAudioPort = 19998;
+    calls.length = 0;
+    const resumed = await vm.resume();
+    assert.equal(resumed.vmRunning, true);
+    assert.equal(calls.some((c) => c[0] === 'unpause'), false, 'paused container with mismatched audioPort must not unpause on resume()');
+    assert.ok(calls.some((c) => c.join(' ') === `rm -f ${vm.vmName}`));
+    assert.ok(calls.some((c) => c[0] === 'run'));
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('BaseOciContainerVmDriver: restart() recreates when fingerprint is absent or stale, and rotates launcher token on in-place restart when fingerprint matches', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-restart-missing-fp-'));
+  const fingerprintPath = join(dir, '.container-config-fingerprint.json');
+  const secretFile = join(dir, '.launcher-secrets', 'token');
+  let activeToken = '';
+  const launcher = await startFakeGuestLauncher(() => activeToken);
+  const calls: string[][] = [];
+  let containerExists = true;
+  let containerRunning = true;
+  let stagedSecretAtStart = '';
+
+  try {
+    const vm: AppleContainerVmDriver = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      displayPort: 48080,
+      launcherPort: launcher.port,
+      audioPort: 18082,
+      execContainer: async (args): Promise<string> => {
+        calls.push([...args]);
+        if (args[0] === 'system' && args[1] === 'status') return 'running';
+        if (args[0] === 'list') {
+          if (!containerExists) return '[]';
+          return JSON.stringify([
+            {
+              id: vm.vmName,
+              status: containerRunning ? 'running' : 'stopped',
+              configuration: {
+                id: vm.vmName,
+                publishedPorts: [
+                  { hostPort: vm.displayPort, containerPort: 48080 },
+                  { hostPort: vm.launcherPort, containerPort: 48081 },
+                  { hostPort: vm.audioPort, containerPort: 48082 },
+                ],
+              },
+            },
+          ]);
+        }
+        if (args[0] === 'stop') {
+          containerRunning = false;
+          return '';
+        }
+        if (args[0] === 'delete') {
+          containerExists = false;
+          containerRunning = false;
+          return '';
+        }
+        if (args[0] === 'run') {
+          activeToken = vm.getLauncherToken();
+          containerExists = true;
+          containerRunning = true;
+          return '';
+        }
+        if (args[0] === 'start') {
+          stagedSecretAtStart = existsSync(secretFile) ? readFileSync(secretFile, 'utf8').trim() : '';
+          activeToken = vm.getLauncherToken();
+          containerRunning = true;
+          return '';
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    // 1. Absent fingerprint -> restart() must stop, remove, recreate, and write fresh fingerprint
+    assert.equal(existsSync(fingerprintPath), false);
+    await vm.restart();
+    assert.ok(calls.some((c) => c.join(' ') === `delete --force ${vm.vmName}`), 'missing fingerprint on restart() must remove container');
+    assert.ok(calls.some((c) => c[0] === 'run'), 'missing fingerprint on restart() must recreate container');
+    assert.equal(calls.some((c) => c[0] === 'start'), false);
+    assert.equal(existsSync(fingerprintPath), true, 'recreation during restart() must write fresh fingerprint');
+    const writtenFp = JSON.parse(readFileSync(fingerprintPath, 'utf8')) as { fingerprint: string };
+    assert.equal(writtenFp.fingerprint, vm.computeContainerConfigFingerprint());
+
+    // 2. Stale fingerprint -> restart() must remove, recreate, and update fingerprint
+    calls.length = 0;
+    writeFileSync(
+      fingerprintPath,
+      JSON.stringify({ version: 1, runtime: vm.runtime, vmName: vm.vmName, fingerprint: '0'.repeat(64) }),
+      'utf8',
+    );
+    await vm.restart();
+    assert.ok(calls.some((c) => c.join(' ') === `delete --force ${vm.vmName}`));
+    assert.ok(calls.some((c) => c[0] === 'run'));
+    const updatedFp = JSON.parse(readFileSync(fingerprintPath, 'utf8')) as { fingerprint: string };
+    assert.equal(updatedFp.fingerprint, vm.computeContainerConfigFingerprint());
+
+    // 3. Matching fingerprint -> restart() rotates launcher token, stages fresh secret file, and starts in-place
+    calls.length = 0;
+    const tokenBeforeInPlaceRestart = vm.getLauncherToken();
+    await vm.restart();
+    assert.equal(calls.some((c) => c[0] === 'delete'), false);
+    assert.equal(calls.some((c) => c[0] === 'run'), false);
+    assert.ok(calls.some((c) => c[0] === 'start' && c[1] === vm.vmName));
+    const tokenAfterInPlaceRestart = vm.getLauncherToken();
+    assert.notEqual(
+      tokenAfterInPlaceRestart,
+      tokenBeforeInPlaceRestart,
+      'in-place restart() must rotate launcher token before start',
+    );
+    assert.equal(
+      stagedSecretAtStart,
+      tokenAfterInPlaceRestart,
+      'in-place restart() must stage rotated launcher token in secret file before start',
+    );
+    assert.equal(existsSync(secretFile), false, 'launcher secret file must be cleaned up after readiness');
   } finally {
     await launcher.close();
     rmSync(dir, { recursive: true, force: true });

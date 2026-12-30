@@ -424,47 +424,6 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
     }
   }
 
-  protected override async resumeGuestUnlocked(): Promise<void> {
-    this.clearCachedStatus();
-    const state = await this.inspectContainerState({ bypassCache: true });
-    if (state.running) {
-      return;
-    }
-    if (state.paused) {
-      await this.refreshEgressProxyEndpoint();
-      const persistedFingerprint = this.readPersistedContainerConfigFingerprint();
-      const portsMatch =
-        state.mappedPorts !== null &&
-        state.mappedPorts.displayPort === this.displayPort &&
-        state.mappedPorts.launcherPort === this.launcherPort;
-      if (
-        !this.hasPendingQuotaChange() &&
-        portsMatch &&
-        persistedFingerprint !== null &&
-        persistedFingerprint === this.computeContainerConfigFingerprint()
-      ) {
-        try {
-          await this.execCliFn(['unpause', this.vmName], 15_000);
-          this.appliedCpus = this.cpus;
-          this.appliedMemory = this.memory;
-          this.invalidateContainerStateCache();
-          return;
-        } catch (err) {
-          console.warn(
-            `[hi0-vm] ${this.cliBin} unpause failed for ${this.vmName}, falling back to cold restart: ${extractContainerCliErrorText(err)}`,
-          );
-        }
-      }
-      this.clearPersistedContainerConfigFingerprint();
-      this.invalidateContainerStateCache();
-      await this.ensureGuestStartedUnlocked();
-      this.appliedCpus = this.cpus;
-      this.appliedMemory = this.memory;
-      return;
-    }
-    await super.resumeGuestUnlocked();
-  }
-
   protected override async unpauseIfPausedUnlocked(): Promise<void> {
     const state = await this.inspectContainerState({ bypassCache: true });
     if (!state.paused) return;

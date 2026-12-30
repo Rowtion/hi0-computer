@@ -1,0 +1,57 @@
+name: Prune Superseded R2 Runtime Builds
+
+on:
+  schedule:
+    # Weekly cleanup on Sunday at 08:23 UTC
+    - cron: '23 8 * * 0'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Preview builds that would be pruned without deleting objects'
+        type: boolean
+        default: false
+      retention_days:
+        description: 'Minimum age in days before a superseded build prefix is eligible for deletion'
+        type: string
+        default: '30'
+      keep_recent_builds:
+        description: 'Minimum number of most recent superseded builds to retain regardless of age'
+        type: string
+        default: '3'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prune-r2-runtime-builds
+  cancel-in-progress: false
+
+jobs:
+  prune-runtime-builds:
+    name: Prune Superseded Runtime Builds in R2
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    steps:
+      - name: Checkout pruning script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: scripts/prune-runtime-builds.mjs
+
+      - name: Prune superseded R2 runtime build prefixes
+        shell: bash
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: 'true'
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          RETENTION_DAYS: ${{ inputs.retention_days || '30' }}
+          KEEP_RECENT_BUILDS: ${{ inputs.keep_recent_builds || '3' }}
+        run: |
+          set -euo pipefail
+          node scripts/prune-runtime-builds.mjs

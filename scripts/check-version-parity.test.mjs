@@ -19,6 +19,12 @@ const WORKSPACE_PACKAGES = [
   'packages/wland-hub/package.json',
 ];
 
+const PLUGIN_MANIFESTS = [
+  'plugins/claude-desktop/manifest.json',
+  'plugins/antigravity/plugin.json',
+  'plugins/codex/.codex-plugin/plugin.json',
+];
+
 function writeFile(rootDir, relPath, content) {
   const absPath = join(rootDir, relPath);
   mkdirSync(dirname(absPath), { recursive: true });
@@ -41,6 +47,11 @@ function createFixture({
   for (const relPath of WORKSPACE_PACKAGES) {
     const pkgVersion = overrides[relPath] ?? version;
     writeFile(rootDir, relPath, JSON.stringify({ name: relPath, version: pkgVersion }, null, 2));
+  }
+
+  for (const relPath of PLUGIN_MANIFESTS) {
+    const pluginVersion = overrides[relPath] ?? version;
+    writeFile(rootDir, relPath, JSON.stringify({ name: 'hi0-computer', version: pluginVersion }, null, 2));
   }
 
   if (includeDesignSystem) {
@@ -150,6 +161,31 @@ for (const driftedPkg of [
         (err) => {
           assert.ok(err instanceof Error);
           assert.match(err.message, new RegExp(`${driftedPkg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}: found '0\\.3\\.9', expected '0\\.4\\.0'`));
+          return true;
+        },
+      );
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+}
+
+for (const driftedPlugin of PLUGIN_MANIFESTS) {
+  test(`fails on plugin manifest version drift in ${driftedPlugin}`, () => {
+    const rootDir = createFixture({
+      version: '0.4.0',
+      winVersion: '0.4.0.0',
+      overrides: { [driftedPlugin]: '0.3.9' },
+    });
+    try {
+      assert.throws(
+        () => assertVersionParity({ rootDir }),
+        (err) => {
+          assert.ok(err instanceof Error);
+          assert.match(
+            err.message,
+            new RegExp(`${driftedPlugin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}: found '0\\.3\\.9', expected '0\\.4\\.0'`),
+          );
           return true;
         },
       );

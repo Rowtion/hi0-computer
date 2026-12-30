@@ -1863,15 +1863,23 @@ exit 1
     );
     chmodSync(stubDocker, 0o755);
 
+    const zstdArgsLog = join(dir, 'zstd-args.log');
     const stubZstd = join(fakeBin, 'zstd');
     writeFileSync(
       stubZstd,
       `#!${process.execPath}
 const fs = require('node:fs');
 const zlib = require('node:zlib');
-const args = process.argv.slice(2).filter((a) => !a.startsWith('-'));
+const rawArgs = process.argv.slice(2);
+if (process.env.HI0_TEST_ZSTD_ARGS_LOG) {
+  fs.appendFileSync(process.env.HI0_TEST_ZSTD_ARGS_LOG, rawArgs.join(' ') + '\\n', 'utf8');
+}
+const levelArg = rawArgs.find((a) => /^-[0-9]+$/.test(a));
+const level = levelArg ? Number(levelArg.slice(1)) : undefined;
+const args = rawArgs.filter((a) => !a.startsWith('-'));
 const input = args.length > 0 ? fs.createReadStream(args[0]) : process.stdin;
-input.pipe(zlib.createZstdCompress()).pipe(process.stdout);
+const opts = level !== undefined ? { params: { [zlib.constants.ZSTD_c_compressionLevel]: level } } : undefined;
+input.pipe(zlib.createZstdCompress(opts)).pipe(process.stdout);
 `,
       'utf8',
     );
@@ -1879,13 +1887,15 @@ input.pipe(zlib.createZstdCompress()).pipe(process.stdout);
 
     const scriptPath = resolve(import.meta.dirname, '../../../scripts/export-runtime-image.sh');
 
-    // 1. Default HI0_OCI_COMPRESSION (zstd) produces .tar.zst for both OCI and WSL2 rootfs
+    // 1. Default HI0_OCI_COMPRESSION (zstd) produces .tar.zst at default level 6 for both OCI and WSL2 rootfs
     const cleanEnv = { ...process.env };
     delete cleanEnv.HI0_OCI_COMPRESSION;
+    delete cleanEnv.HI0_ZSTD_LEVEL;
     execFileSync('bash', [scriptPath], {
       env: {
         ...cleanEnv,
         PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+        HI0_TEST_ZSTD_ARGS_LOG: zstdArgsLog,
         HI0_EXPORT_ENGINE: 'docker',
         HI0_EXPORT_FORMAT: 'both',
         HI0_RUNTIME_ARCH: 'amd64',
@@ -1894,6 +1904,12 @@ input.pipe(zlib.createZstdCompress()).pipe(process.stdout);
       },
       stdio: 'pipe',
     });
+
+    const defaultZstdCalls = readFileSync(zstdArgsLog, 'utf8').trim().split('\n');
+    assert.equal(defaultZstdCalls.length, 2, 'expected two zstd invocations for HI0_EXPORT_FORMAT=both');
+    for (const call of defaultZstdCalls) {
+      assert.match(call, /(?:^|\s)-6(?:\s|$)/, `expected default zstd level -6, got: ${call}`);
+    }
 
     const zstOciPath = join(outDirZstd, 'hi0-runtime-v1-amd64.tar.zst');
     const zstWslPath = join(outDirZstd, 'hi0-runtime-v1-amd64-rootfs.tar.zst');
@@ -1967,6 +1983,77 @@ input.pipe(zlib.createZstdCompress()).pipe(process.stdout);
     assert.match(gzManifest.url ?? '', /hi0-runtime-v1-arm64\.tar\.gz$/);
     assert.equal(gzManifest.platforms?.['linux/arm64:oci']?.compression, 'gzip');
     assert.equal(gzManifest.platforms?.['linux/arm64:oci']?.sha256, expectedGzSha);
+
+    // 3. Explicit HI0_ZSTD_LEVEL=19 passes -19 and preserves SHA-256 sidecar & manifest parity
+    const outDirZstd19 = join(dir, 'out-zstd-19');
+    const zstd19ArgsLog = join(dir, 'zstd-19-args.log');
+    mkdirSync(outDirZstd19, { recursive: true });
+    execFileSync('bash', [scriptPath], {
+      env: {
+        ...cleanEnv,
+        PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+        HI0_TEST_ZSTD_ARGS_LOG: zstd19ArgsLog,
+        HI0_EXPORT_ENGINE: 'docker',
+        HI0_EXPORT_FORMAT: 'both',
+        HI0_ZSTD_LEVEL: '19',
+        HI0_RUNTIME_ARCH: 'amd64',
+        HI0_VM_IMAGE: 'hi0-runtime:v1',
+        HI0_RELEASE_OUT_DIR: outDirZstd19,
+      },
+      stdio: 'pipe',
+    });
+
+    const level19Calls = readFileSync(zstd19ArgsLog, 'utf8').trim().split('\n');
+    assert.equal(level19Calls.length, 2, 'expected two zstd invocations at level 19');
+    for (const call of level19Calls) {
+      assert.match(call, /(?:^|\s)-19(?:\s|$)/, `expected zstd level -19, got: ${call}`);
+    }
+
+    const zst19OciPath = join(outDirZstd19, 'hi0-runtime-v1-amd64.tar.zst');
+    const zst19WslPath = join(outDirZstd19, 'hi0-runtime-v1-amd64-rootfs.tar.zst');
+    const zst19OciBytes = readFileSync(zst19OciPath);
+    const zst19WslBytes = readFileSync(zst19WslPath);
+    assert.equal(zstdDecompressSync(zst19OciBytes).toString('utf8'), 'fake-oci-tar-stream-payload-1234567890');
+    assert.equal(zstdDecompressSync(zst19WslBytes).toString('utf8'), 'fake-wsl-rootfs-tar-payload-1234567890');
+    const expected19OciSha = createHash('sha256').update(zst19OciBytes).digest('hex');
+    const expected19WslSha = createHash('sha256').update(zst19WslBytes).digest('hex');
+    assert.equal(
+      readFileSync(`${zst19OciPath}.sha256`, 'utf8').trim(),
+      `${expected19OciSha}  hi0-runtime-v1-amd64.tar.zst`,
+    );
+    assert.equal(
+      readFileSync(`${zst19WslPath}.sha256`, 'utf8').trim(),
+      `${expected19WslSha}  hi0-runtime-v1-amd64-rootfs.tar.zst`,
+    );
+    const zst19Manifest = JSON.parse(readFileSync(join(outDirZstd19, 'manifest.json'), 'utf8')) as {
+      platforms?: Record<string, { compression?: string; sha256?: string; sizeBytes?: number }>;
+    };
+    assert.equal(zst19Manifest.platforms?.['linux/amd64:oci']?.sha256, expected19OciSha);
+    assert.equal(zst19Manifest.platforms?.['linux/amd64:oci']?.sizeBytes, zst19OciBytes.byteLength);
+    assert.equal(zst19Manifest.platforms?.['linux/amd64:wsl-rootfs']?.sha256, expected19WslSha);
+    assert.equal(zst19Manifest.platforms?.['linux/amd64:wsl-rootfs']?.sizeBytes, zst19WslBytes.byteLength);
+
+    // 4. Invalid HI0_ZSTD_LEVEL values are rejected before exporting
+    for (const invalidLevel of ['0', '20', '22', '-1', '08', 'abc']) {
+      const badLevelDir = join(dir, `out-bad-${invalidLevel.replace(/[^a-z0-9]/gi, '_')}`);
+      mkdirSync(badLevelDir, { recursive: true });
+      assert.throws(() => {
+        execFileSync('bash', [scriptPath], {
+          env: {
+            ...cleanEnv,
+            PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+            HI0_EXPORT_ENGINE: 'docker',
+            HI0_EXPORT_FORMAT: 'oci',
+            HI0_ZSTD_LEVEL: invalidLevel,
+            HI0_RUNTIME_ARCH: 'amd64',
+            HI0_VM_IMAGE: 'hi0-runtime:v1',
+            HI0_RELEASE_OUT_DIR: badLevelDir,
+          },
+          stdio: 'pipe',
+        });
+      }, /HI0_ZSTD_LEVEL/);
+      assert.equal(existsSync(join(badLevelDir, 'hi0-runtime-v1-amd64.tar.zst')), false);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -2033,13 +2120,18 @@ cp "$src" "$dst"
     );
     chmodSync(stubQemuImg, 0o755);
 
+    const vhdxZstdArgsLog = join(dir, 'vhdx-zstd-args.log');
     const stubZstd = join(fakeBin, 'zstd');
     writeFileSync(
       stubZstd,
       `#!${process.execPath}
 const fs = require('node:fs');
 const zlib = require('node:zlib');
-const args = process.argv.slice(2).filter((a) => !a.startsWith('-'));
+const rawArgs = process.argv.slice(2);
+if (process.env.HI0_TEST_ZSTD_ARGS_LOG) {
+  fs.appendFileSync(process.env.HI0_TEST_ZSTD_ARGS_LOG, rawArgs.join(' ') + '\\n', 'utf8');
+}
+const args = rawArgs.filter((a) => !a.startsWith('-'));
 const input = args.length > 0 ? fs.createReadStream(args[0]) : process.stdin;
 input.pipe(zlib.createZstdCompress()).pipe(process.stdout);
 `,
@@ -2050,12 +2142,14 @@ input.pipe(zlib.createZstdCompress()).pipe(process.stdout);
     const scriptPath = resolve(import.meta.dirname, '../../../scripts/export-runtime-image.sh');
     const cleanVhdxEnv = { ...process.env };
     delete cleanVhdxEnv.HI0_OCI_COMPRESSION;
+    delete cleanVhdxEnv.HI0_ZSTD_LEVEL;
 
-    // 1. Default HI0_OCI_COMPRESSION (zstd) produces .vhdx.zst with matching sidecar & manifest
+    // 1. Default HI0_OCI_COMPRESSION (zstd) produces .vhdx.zst at default level 6 with matching sidecar & manifest
     execFileSync('bash', [scriptPath], {
       env: {
         ...cleanVhdxEnv,
         PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin:/sbin:/usr/sbin'}`,
+        HI0_TEST_ZSTD_ARGS_LOG: vhdxZstdArgsLog,
         HI0_TEST_ROOTFS_DIR: rootfsFixture,
         HI0_ALLOW_UNPRIVILEGED_VHDX_TEST: '1',
         HI0_EXPORT_ENGINE: 'docker',
@@ -2067,6 +2161,8 @@ input.pipe(zlib.createZstdCompress()).pipe(process.stdout);
       },
       stdio: 'pipe',
     });
+
+    assert.match(readFileSync(vhdxZstdArgsLog, 'utf8').trim(), /(?:^|\s)-6(?:\s|$)/);
 
     const vhdxZstPath = join(outDir, 'hi0-runtime-v1-amd64.vhdx.zst');
     const shaPath = `${vhdxZstPath}.sha256`;
@@ -2127,6 +2223,70 @@ input.pipe(zlib.createZstdCompress()).pipe(process.stdout);
     assert.equal(gzManifest.platforms?.['linux/amd64:wsl-vhdx']?.compression, 'gzip');
     assert.match(gzManifest.platforms?.['linux/amd64:wsl-vhdx']?.url ?? '', /hi0-runtime-v1-amd64\.vhdx\.gz$/);
 
+    // 2b. Explicit HI0_ZSTD_LEVEL=19 passes -19 for wsl-vhdx and maintains SHA-256 sidecar & manifest parity
+    const zst19OutDir = join(dir, 'zst19-out');
+    const vhdxZstd19ArgsLog = join(dir, 'vhdx-zstd-19-args.log');
+    mkdirSync(zst19OutDir, { recursive: true });
+    execFileSync('bash', [scriptPath], {
+      env: {
+        ...cleanVhdxEnv,
+        PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin:/sbin:/usr/sbin'}`,
+        HI0_TEST_ZSTD_ARGS_LOG: vhdxZstd19ArgsLog,
+        HI0_TEST_ROOTFS_DIR: rootfsFixture,
+        HI0_ALLOW_UNPRIVILEGED_VHDX_TEST: '1',
+        HI0_EXPORT_ENGINE: 'docker',
+        HI0_EXPORT_FORMAT: 'wsl-vhdx',
+        HI0_ZSTD_LEVEL: '19',
+        HI0_RUNTIME_ARCH: 'amd64',
+        HI0_VM_IMAGE: 'hi0-runtime:v1',
+        HI0_VHDX_SIZE_MB: '8',
+        HI0_RELEASE_OUT_DIR: zst19OutDir,
+      },
+      stdio: 'pipe',
+    });
+    assert.match(readFileSync(vhdxZstd19ArgsLog, 'utf8').trim(), /(?:^|\s)-19(?:\s|$)/);
+    const vhdxZst19Path = join(zst19OutDir, 'hi0-runtime-v1-amd64.vhdx.zst');
+    const vhdxZst19Bytes = readFileSync(vhdxZst19Path);
+    const expectedVhdx19Sha = createHash('sha256').update(vhdxZst19Bytes).digest('hex');
+    assert.equal(
+      readFileSync(`${vhdxZst19Path}.sha256`, 'utf8').trim(),
+      `${expectedVhdx19Sha}  hi0-runtime-v1-amd64.vhdx.zst`,
+    );
+    const zst19VhdxManifest = JSON.parse(readFileSync(join(zst19OutDir, 'manifest.json'), 'utf8')) as {
+      platforms?: Record<
+        string,
+        { compression?: string; sha256?: string; sizeBytes?: number; uncompressedSizeBytes?: number }
+      >;
+    };
+    const entry19 = zst19VhdxManifest.platforms?.['linux/amd64:wsl-vhdx'];
+    assert.equal(entry19?.compression, 'zstd');
+    assert.equal(entry19?.sha256, expectedVhdx19Sha);
+    assert.equal(entry19?.sizeBytes, vhdxZst19Bytes.byteLength);
+    assert.equal(zstdDecompressSync(vhdxZst19Bytes).byteLength, entry19?.uncompressedSizeBytes);
+
+    // 2c. Invalid HI0_ZSTD_LEVEL is rejected for wsl-vhdx
+    const badVhdxLevelDir = join(dir, 'bad-vhdx-level-out');
+    mkdirSync(badVhdxLevelDir, { recursive: true });
+    assert.throws(() => {
+      execFileSync('bash', [scriptPath], {
+        env: {
+          ...cleanVhdxEnv,
+          PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin:/sbin:/usr/sbin'}`,
+          HI0_TEST_ROOTFS_DIR: rootfsFixture,
+          HI0_ALLOW_UNPRIVILEGED_VHDX_TEST: '1',
+          HI0_EXPORT_ENGINE: 'docker',
+          HI0_EXPORT_FORMAT: 'wsl-vhdx',
+          HI0_ZSTD_LEVEL: '20',
+          HI0_RUNTIME_ARCH: 'amd64',
+          HI0_VM_IMAGE: 'hi0-runtime:v1',
+          HI0_VHDX_SIZE_MB: '8',
+          HI0_RELEASE_OUT_DIR: badVhdxLevelDir,
+        },
+        stdio: 'pipe',
+      });
+    }, /HI0_ZSTD_LEVEL/);
+    assert.equal(existsSync(join(badVhdxLevelDir, 'hi0-runtime-v1-amd64.vhdx.zst')), false);
+
     // 3. Tamper /etc/wsl.conf so automount is enabled and verify export fails before publishing
     writeFileSync(
       join(rootfsFixture, 'etc', 'wsl.conf'),
@@ -2173,10 +2333,11 @@ test('.github/workflows/build-windows.yml aligns runtime-amd64 jobs with zstd OC
   const buildJob = extractJobSection('build-runtime-amd64');
   const publishJob = extractJobSection('publish-runtime-amd64');
 
-  // Install zstd and pin zstd compression + all formats explicitly in the export step
+  // Install zstd and pin zstd compression + level 19 + all formats explicitly in the export step
   assert.match(buildJob, /apt-get install -y --no-install-recommends e2fsprogs qemu-utils zstd\b/);
   assert.match(buildJob, /^\s+HI0_EXPORT_FORMAT:\s*all$/m);
   assert.match(buildJob, /^\s+HI0_OCI_COMPRESSION:\s*zstd$/m);
+  assert.match(buildJob, /^\s+HI0_ZSTD_LEVEL:\s*['"]?19['"]?$/m);
 
   // build-runtime-amd64 verifies and uploads .tar.zst, -rootfs.tar.zst, and .vhdx.zst
   assert.match(
@@ -5014,3 +5175,942 @@ test('RuntimeBootstrapManager does not count an aborted staged import as a faile
   }
 });
 
+test('RuntimeBootstrapManager foreground retry resumes pre-allocated parallel .part with incomplete .chunks.json without hashing or re-fetching completed chunks', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-parallel-resume-'));
+  try {
+    // 16 MiB + 1 byte triggers tryDownloadParallel() (>= 16 MiB) with 3 chunks: [8 MiB, 8 MiB, 1 byte]
+    const chunkSize = 8 * 1024 * 1024;
+    const payload = Buffer.alloc(16 * 1024 * 1024 + 1);
+    payload.fill(0x21, 0, chunkSize);
+    payload.fill(0x42, chunkSize, chunkSize * 2);
+    payload[chunkSize * 2] = 0x7f;
+    const sha256 = createHash('sha256').update(payload).digest('hex');
+
+    const manifestUrl = 'https://dl.hi0.dev/runtime/v1/manifest.json';
+    const archiveUrl = 'https://dl.hi0.dev/runtime/v1/hi0-runtime-amd64.tar.gz';
+    const partPath = join(dir, 'hi0-runtime_v1-amd64.tar.gz.part');
+    const chunksMetaPath = `${partPath}.chunks.json`;
+
+    // Seed a pre-allocated sparse .part file where only chunk 0 was written before interruption
+    const sparsePart = Buffer.alloc(payload.byteLength, 0);
+    payload.subarray(0, chunkSize).copy(sparsePart, 0);
+    writeFileSync(partPath, sparsePart);
+    writeFileSync(
+      chunksMetaPath,
+      JSON.stringify({
+        url: archiveUrl,
+        totalBytes: payload.byteLength,
+        chunkSize,
+        done: [0],
+      }),
+      'utf8',
+    );
+
+    const fetchedRanges: string[] = [];
+    let partExistedAtHead = false;
+    let metaExistedAtHead = false;
+    const observedPhases: string[] = [];
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url === manifestUrl) {
+        return new Response(
+          JSON.stringify({
+            image: 'hi0-runtime:v1',
+            arch: 'amd64',
+            format: 'wsl-rootfs',
+            version: '1.2.0',
+            url: archiveUrl,
+            sizeBytes: payload.byteLength,
+            sha256,
+            compression: 'gzip',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === archiveUrl && method === 'HEAD') {
+        partExistedAtHead = existsSync(partPath);
+        metaExistedAtHead = existsSync(chunksMetaPath);
+        return new Response(null, {
+          status: 200,
+          headers: {
+            'Accept-Ranges': 'bytes',
+            'Content-Length': String(payload.byteLength),
+          },
+        });
+      }
+      if (url === archiveUrl && method === 'GET') {
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        const range = headers.Range ?? headers.range ?? '';
+        fetchedRanges.push(range);
+        const match = range.match(/^bytes=(\d+)-(\d+)$/);
+        assert.ok(match, `Expected Range header, got: ${range}`);
+        const start = Number(match[1]);
+        const end = Number(match[2]);
+        const slice = payload.subarray(start, end + 1);
+        return new Response(slice, {
+          status: 206,
+          headers: {
+            'Content-Length': String(slice.byteLength),
+            'Content-Range': `bytes ${start}-${end}/${payload.byteLength}`,
+            'Accept-Ranges': 'bytes',
+          },
+        });
+      }
+      return new Response(null, { status: 404 });
+    };
+
+    let importedSize = 0;
+    const driver: RuntimeBootstrapDriver = {
+      image: 'hi0-runtime:v1',
+      runtime: 'wsl2',
+      guestArch: 'amd64',
+      imageFormat: 'wsl-rootfs',
+      supportsGzipArchive: true,
+      async checkContainerCli() {
+        return true;
+      },
+      async ensureSystemStarted() {},
+      async hasImage() {
+        return false;
+      },
+      async loadImageArchive(archivePath) {
+        importedSize = readFileSync(archivePath).byteLength;
+      },
+      async ensureRunning() {
+        return { vmRunning: true, waylandReady: true };
+      },
+      async reset() {
+        return { vmRunning: true, waylandReady: true };
+      },
+    };
+
+    const mgr = new RuntimeBootstrapManager({
+      driver,
+      cacheDir: dir,
+      manifestUrl,
+      fetchFn: fakeFetch,
+      onChange: (snap) => {
+        if (observedPhases[observedPhases.length - 1] !== snap.phase) {
+          observedPhases.push(snap.phase);
+        }
+      },
+    });
+
+    const snap = await mgr.start({ forceRetry: true });
+    assert.equal(snap.phase, 'ready');
+    assert.equal(snap.ready, true);
+    assert.equal(partExistedAtHead, true, 'pre-allocated .part must be preserved before parallel resume');
+    assert.equal(metaExistedAtHead, true, 'incomplete .chunks.json must be preserved before parallel resume');
+    assert.deepEqual(
+      [...fetchedRanges].sort(),
+      [
+        `bytes=${chunkSize}-${chunkSize * 2 - 1}`,
+        `bytes=${chunkSize * 2}-${payload.byteLength - 1}`,
+      ].sort(),
+      'foreground retry must fetch only missing byte ranges and skip completed chunk 0',
+    );
+    const firstDownloadingIdx = observedPhases.indexOf('downloading');
+    const firstVerifyingIdx = observedPhases.indexOf('verifying');
+    assert.ok(firstDownloadingIdx >= 0, 'must enter downloading phase to resume missing chunks');
+    assert.ok(
+      firstVerifyingIdx > firstDownloadingIdx,
+      `must not enter verifying phase before downloading resumes (phases: ${observedPhases.join(' -> ')})`,
+    );
+    assert.equal(importedSize, payload.byteLength);
+    assert.equal(existsSync(partPath), false);
+    assert.equal(existsSync(chunksMetaPath), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager foreground retry after IMPORT_FAILED reuses completed single-stream .part without .chunks.json', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-single-import-retry-'));
+  try {
+    const payload = Buffer.from('single-stream-completed-archive-'.repeat(256), 'utf8');
+    const sha256 = createHash('sha256').update(payload).digest('hex');
+    const manifestUrl = 'https://dl.hi0.dev/runtime/v1/manifest.json';
+    const archiveUrl = 'https://dl.hi0.dev/runtime/v1/hi0-runtime-amd64.tar.gz';
+
+    let archiveFetchCount = 0;
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url === manifestUrl) {
+        return new Response(
+          JSON.stringify({
+            image: 'hi0-runtime:v1',
+            arch: 'amd64',
+            format: 'wsl-rootfs',
+            version: '1.2.0',
+            url: archiveUrl,
+            sizeBytes: payload.byteLength,
+            sha256,
+            compression: 'gzip',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === archiveUrl) {
+        archiveFetchCount += 1;
+        return new Response(payload, {
+          status: 200,
+          headers: { 'Content-Length': String(payload.byteLength) },
+        });
+      }
+      return new Response(null, { status: 404 });
+    };
+
+    let importAttempts = 0;
+    const driver: RuntimeBootstrapDriver = {
+      image: 'hi0-runtime:v1',
+      runtime: 'wsl2',
+      guestArch: 'amd64',
+      imageFormat: 'wsl-rootfs',
+      supportsGzipArchive: true,
+      async checkContainerCli() {
+        return true;
+      },
+      async ensureSystemStarted() {},
+      async hasImage() {
+        return false;
+      },
+      async loadImageArchive() {
+        importAttempts += 1;
+        if (importAttempts === 1) {
+          throw new Error('transient WSL2 import failure');
+        }
+      },
+      async ensureRunning() {
+        return { vmRunning: true, waylandReady: true };
+      },
+      async reset() {
+        return { vmRunning: true, waylandReady: true };
+      },
+    };
+
+    const mgr = new RuntimeBootstrapManager({
+      driver,
+      cacheDir: dir,
+      manifestUrl,
+      fetchFn: fakeFetch,
+    });
+
+    const partPath = join(dir, 'hi0-runtime_v1-amd64.tar.gz.part');
+    const chunksMetaPath = `${partPath}.chunks.json`;
+
+    const snap1 = await mgr.start();
+    assert.equal(snap1.phase, 'error');
+    assert.equal(snap1.errorCode, 'IMPORT_FAILED');
+    assert.equal(archiveFetchCount, 1);
+    assert.equal(existsSync(partPath), true);
+    assert.equal(existsSync(chunksMetaPath), false);
+
+    const snap2 = await mgr.start({ forceRetry: true });
+    assert.equal(snap2.phase, 'ready');
+    assert.equal(snap2.ready, true);
+    assert.equal(archiveFetchCount, 1, 'retry after IMPORT_FAILED with single-stream .part must make zero archive fetches');
+    assert.equal(importAttempts, 2);
+    assert.equal(existsSync(partPath), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager foreground retry clears corrupt completed .part, malformed .chunks.json, and mismatched totalBytes before re-downloading', async () => {
+  const scenarios = [
+    'corrupt-completed-parallel',
+    'corrupt-completed-single',
+    'malformed-chunks-meta',
+    'mismatched-total-bytes',
+  ] as const;
+
+  for (const scenario of scenarios) {
+    const dir = mkdtempSync(join(tmpdir(), `hi0-bs-invalid-part-${scenario}-`));
+    try {
+      const goodPayload = Buffer.from(`good-archive-${scenario}-`.repeat(256), 'utf8');
+      const goodSha = createHash('sha256').update(goodPayload).digest('hex');
+      const manifestUrl = 'https://dl.hi0.dev/runtime/v1/manifest.json';
+      const archiveUrl = 'https://dl.hi0.dev/runtime/v1/hi0-runtime-amd64.tar.gz';
+      const partPath = join(dir, 'hi0-runtime_v1-amd64.tar.gz.part');
+      const chunksMetaPath = `${partPath}.chunks.json`;
+
+      if (scenario === 'corrupt-completed-parallel') {
+        const corruptPayload = Buffer.alloc(goodPayload.byteLength, 0xee);
+        writeFileSync(partPath, corruptPayload);
+        writeFileSync(
+          chunksMetaPath,
+          JSON.stringify({
+            url: archiveUrl,
+            totalBytes: goodPayload.byteLength,
+            chunkSize: goodPayload.byteLength,
+            done: [0],
+            completed: true,
+          }),
+          'utf8',
+        );
+      } else if (scenario === 'corrupt-completed-single') {
+        const corruptPayload = Buffer.alloc(goodPayload.byteLength, 0xdd);
+        writeFileSync(partPath, corruptPayload);
+      } else if (scenario === 'malformed-chunks-meta') {
+        writeFileSync(partPath, Buffer.alloc(goodPayload.byteLength, 0x11));
+        writeFileSync(chunksMetaPath, '{"totalBytes": truncated', 'utf8');
+      } else {
+        writeFileSync(partPath, Buffer.alloc(goodPayload.byteLength - 64, 0x22));
+        writeFileSync(
+          chunksMetaPath,
+          JSON.stringify({
+            url: archiveUrl,
+            totalBytes: goodPayload.byteLength - 64,
+            chunkSize: 1024,
+            done: [0],
+          }),
+          'utf8',
+        );
+      }
+
+      let partExistedAtFirstArchiveFetch = true;
+      let metaExistedAtFirstArchiveFetch = true;
+      let archiveFetchCount = 0;
+
+      const fakeFetch: typeof fetch = async (input, init) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url === manifestUrl) {
+          return new Response(
+            JSON.stringify({
+              image: 'hi0-runtime:v1',
+              arch: 'amd64',
+              format: 'wsl-rootfs',
+              version: '1.2.0',
+              url: archiveUrl,
+              sizeBytes: goodPayload.byteLength,
+              sha256: goodSha,
+              compression: 'gzip',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url === archiveUrl) {
+          if (archiveFetchCount === 0) {
+            partExistedAtFirstArchiveFetch = existsSync(partPath);
+            metaExistedAtFirstArchiveFetch = existsSync(chunksMetaPath);
+          }
+          archiveFetchCount += 1;
+          if (method === 'HEAD') {
+            return new Response(null, {
+              status: 200,
+              headers: { 'Content-Length': String(goodPayload.byteLength) },
+            });
+          }
+          return new Response(goodPayload, {
+            status: 200,
+            headers: { 'Content-Length': String(goodPayload.byteLength) },
+          });
+        }
+        return new Response(null, { status: 404 });
+      };
+
+      let importedContent: Buffer | null = null;
+      const driver: RuntimeBootstrapDriver = {
+        image: 'hi0-runtime:v1',
+        runtime: 'wsl2',
+        guestArch: 'amd64',
+        imageFormat: 'wsl-rootfs',
+        supportsGzipArchive: true,
+        async checkContainerCli() {
+          return true;
+        },
+        async ensureSystemStarted() {},
+        async hasImage() {
+          return false;
+        },
+        async loadImageArchive(archivePath) {
+          importedContent = readFileSync(archivePath);
+        },
+        async ensureRunning() {
+          return { vmRunning: true, waylandReady: true };
+        },
+        async reset() {
+          return { vmRunning: true, waylandReady: true };
+        },
+      };
+
+      const mgr = new RuntimeBootstrapManager({
+        driver,
+        cacheDir: dir,
+        manifestUrl,
+        fetchFn: fakeFetch,
+      });
+
+      const snap = await mgr.start({ forceRetry: true });
+      assert.equal(snap.phase, 'ready', `scenario ${scenario} must recover cleanly`);
+      assert.equal(snap.ready, true);
+      assert.equal(
+        partExistedAtFirstArchiveFetch,
+        false,
+        `scenario ${scenario}: stale .part must be deleted before re-downloading`,
+      );
+      assert.equal(
+        metaExistedAtFirstArchiveFetch,
+        false,
+        `scenario ${scenario}: stale .chunks.json must be deleted before re-downloading`,
+      );
+      assert.ok(archiveFetchCount >= 1);
+      assert.ok(importedContent && Buffer.compare(importedContent, goodPayload) === 0);
+      assert.equal(existsSync(partPath), false);
+      assert.equal(existsSync(chunksMetaPath), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('RuntimeBootstrapManager + WslVmDriver: remote upgrade rollback on vmRunning=false, waylandReady=false, or ensureRunning throw preserves prior distro and installed-image-state', async () => {
+  const failureModes: Array<{
+    name: string;
+    ensureRunning: () => Promise<{ vmRunning: boolean; waylandReady: boolean }>;
+  }> = [
+    {
+      name: 'vmRunning=false',
+      ensureRunning: async () => ({ vmRunning: false, waylandReady: false }),
+    },
+    {
+      name: 'waylandReady=false',
+      ensureRunning: async () => ({ vmRunning: true, waylandReady: false }),
+    },
+    {
+      name: 'ensureRunning throws',
+      ensureRunning: async () => {
+        throw new Error('WSL2 distro failed to boot');
+      },
+    },
+  ];
+
+  for (const mode of failureModes) {
+    const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-wsl-remote-rb-'));
+    const cacheDir = join(dir, 'cache');
+    const dataDir = join(dir, 'data');
+    mkdirSync(cacheDir, { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
+
+    const payload = gzipSync(Buffer.from(`remote-broken-${mode.name}-`.repeat(128)));
+    const payloadSha = createHash('sha256').update(payload).digest('hex');
+    const priorSha = 'b'.repeat(64);
+    writeFileSync(
+      join(cacheDir, RUNTIME_IMAGE_STATE_FILENAME),
+      JSON.stringify({
+        image: 'hi0-runtime:v1',
+        arch: 'amd64',
+        format: 'wsl-rootfs',
+        version: '1.0.0',
+        sha256: priorSha,
+        importedAt: new Date(0).toISOString(),
+      }),
+    );
+
+    const prevInstallDir = join(dataDir, 'wsl', 'Hi0Computer');
+    mkdirSync(prevInstallDir, { recursive: true });
+    const prevVhdx = join(prevInstallDir, 'ext4.vhdx');
+    writeFileSync(prevVhdx, 'working-prior-vhdx');
+
+    const registeredDistros = new Set<string>(['Hi0Computer']);
+    let lastStagedDir = '';
+    const wslDriver = new WslVmDriver({
+      baseDataDir: dataDir,
+      guestArch: 'amd64',
+      execWsl: async (args) => {
+        if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: `${Array.from(registeredDistros).join('\n')}\n`, stderr: '' };
+        }
+        if (args[0] === '--list' && args[1] === '--running') {
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '--import') {
+          registeredDistros.add(args[1]!);
+          lastStagedDir = args[2]!;
+          mkdirSync(lastStagedDir, { recursive: true });
+          writeFileSync(join(lastStagedDir, 'ext4.vhdx'), 'broken-new-vhdx');
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '--unregister') {
+          registeredDistros.delete(args[1]!);
+          return { stdout: '', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    // Force remote download path even though prior distro exists on disk
+    wslDriver.hasImage = async () => false;
+    wslDriver.ensureRunning = async () => {
+      const res = await mode.ensureRunning();
+      return {
+        runtime: 'wsl2',
+        vmName: wslDriver.vmName,
+        image: wslDriver.image,
+        vmRunning: res.vmRunning,
+        waylandReady: res.waylandReady,
+        workspaceDir: wslDriver.workspaceDir,
+        apps: [],
+      };
+    };
+
+    try {
+      const mgr = new RuntimeBootstrapManager({
+        driver: wslDriver,
+        cacheDir,
+        manifestUrl: 'https://releases.hi0.computer/manifest.json',
+        fetchFn: (async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.endsWith('/manifest.json')) {
+            return new Response(
+              JSON.stringify({
+                platforms: {
+                  'linux/amd64:wsl-rootfs': {
+                    image: 'hi0-runtime:v1',
+                    arch: 'amd64',
+                    format: 'wsl-rootfs',
+                    version: '2.0.0',
+                    url: 'https://releases.hi0.computer/hi0-runtime-amd64-rootfs.tar.gz',
+                    sizeBytes: payload.byteLength,
+                    sha256: payloadSha,
+                    compression: 'gzip',
+                  },
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          return new Response(payload, {
+            status: 200,
+            headers: { 'Content-Length': String(payload.byteLength) },
+          });
+        }) as typeof fetch,
+      });
+
+      const snap = await mgr.start();
+      assert.equal(snap.phase, 'error', `${mode.name}: expected error phase`);
+      assert.equal(snap.errorCode, 'VM_START_FAILED', `${mode.name}: expected VM_START_FAILED`);
+      assert.equal(wslDriver.distroName, 'Hi0Computer', `${mode.name}: active distro must roll back`);
+      const pointer = JSON.parse(readFileSync(join(dataDir, 'wsl-active-distro.json'), 'utf8')) as {
+        distroName: string;
+        installDir: string;
+      };
+      assert.equal(pointer.distroName, 'Hi0Computer', `${mode.name}: active-distro.json must roll back`);
+      assert.equal(existsSync(prevVhdx), true, `${mode.name}: prior ext4.vhdx must remain intact`);
+      assert.ok(lastStagedDir, `${mode.name}: staged dir should have been created`);
+      assert.equal(existsSync(lastStagedDir), false, `${mode.name}: failed staged dir must be deleted`);
+      assert.equal(registeredDistros.has('Hi0Computer'), true);
+      assert.equal(registeredDistros.size, 1, `${mode.name}: failed staged distro must be unregistered`);
+      const installedState = mgr.readInstalledImageState();
+      assert.equal(installedState?.version, '1.0.0', `${mode.name}: installed-image-state must remain unchanged`);
+      assert.equal(installedState?.sha256, priorSha);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('RuntimeBootstrapManager + WslVmDriver: bundled upgrade rolls back on Step 7 failure and commits on subsequent success', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-wsl-bundled-tx-'));
+  const bundledDir = join(dir, 'bundled');
+  const cacheDir = join(dir, 'cache');
+  const dataDir = join(dir, 'data');
+  mkdirSync(bundledDir, { recursive: true });
+  mkdirSync(cacheDir, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+
+  const gzPayload = gzipSync(Buffer.from('bundled-v2-rootfs-'.repeat(128)));
+  const gzSha = createHash('sha256').update(gzPayload).digest('hex');
+  const gzName = 'hi0-runtime-v1-amd64-rootfs.tar.gz';
+  writeFileSync(join(bundledDir, gzName), gzPayload);
+  writeFileSync(`${join(bundledDir, gzName)}.sha256`, `${gzSha}  ${gzName}\n`);
+  writeFileSync(
+    join(bundledDir, 'manifest.json'),
+    JSON.stringify({
+      platforms: {
+        'linux/amd64:wsl-rootfs': {
+          image: 'hi0-runtime:v1',
+          arch: 'amd64',
+          format: 'wsl-rootfs',
+          version: '2.0.0',
+          file: gzName,
+          sha256: gzSha,
+          compression: 'gzip',
+        },
+      },
+    }),
+  );
+
+  const priorSha = 'c'.repeat(64);
+  writeFileSync(
+    join(cacheDir, RUNTIME_IMAGE_STATE_FILENAME),
+    JSON.stringify({
+      image: 'hi0-runtime:v1',
+      arch: 'amd64',
+      format: 'wsl-rootfs',
+      version: '1.1.0',
+      sha256: priorSha,
+      importedAt: new Date(0).toISOString(),
+    }),
+  );
+
+  const prevInstallDir = join(dataDir, 'wsl', 'Hi0Computer');
+  mkdirSync(prevInstallDir, { recursive: true });
+  const prevVhdx = join(prevInstallDir, 'ext4.vhdx');
+  writeFileSync(prevVhdx, 'prior-bundled-vhdx');
+
+  const registeredDistros = new Set<string>(['Hi0Computer']);
+  const stagedDirs: string[] = [];
+  let shouldBootSucceed = false;
+
+  const wslDriver = new WslVmDriver({
+    baseDataDir: dataDir,
+    guestArch: 'amd64',
+    execWsl: async (args) => {
+      if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+      if (args[0] === '--list' && args[1] === '--quiet') {
+        return { stdout: `${Array.from(registeredDistros).join('\n')}\n`, stderr: '' };
+      }
+      if (args[0] === '--list' && args[1] === '--running') {
+        return { stdout: '', stderr: '' };
+      }
+      if (args[0] === '--import') {
+        registeredDistros.add(args[1]!);
+        stagedDirs.push(args[2]!);
+        mkdirSync(args[2]!, { recursive: true });
+        writeFileSync(join(args[2]!, 'ext4.vhdx'), 'staged-bundled-vhdx');
+        return { stdout: '', stderr: '' };
+      }
+      if (args[0] === '--unregister') {
+        registeredDistros.delete(args[1]!);
+        return { stdout: '', stderr: '' };
+      }
+      return { stdout: '', stderr: '' };
+    },
+  });
+  wslDriver.ensureRunning = async () => ({
+    runtime: 'wsl2',
+    vmName: wslDriver.vmName,
+    image: wslDriver.image,
+    vmRunning: shouldBootSucceed,
+    waylandReady: shouldBootSucceed,
+    workspaceDir: wslDriver.workspaceDir,
+    apps: [],
+  });
+
+  try {
+    const mgr = new RuntimeBootstrapManager({
+      driver: wslDriver,
+      cacheDir,
+      bundledImageDir: bundledDir,
+      checkRemoteFreshness: false,
+    });
+
+    // Attempt 1: boot fails -> rolls back staged distro and preserves 1.1.0 metadata
+    const failedSnap = await mgr.start();
+    assert.equal(failedSnap.phase, 'error');
+    assert.equal(failedSnap.errorCode, 'VM_START_FAILED');
+    assert.equal(wslDriver.distroName, 'Hi0Computer');
+    assert.equal(existsSync(prevVhdx), true);
+    assert.equal(existsSync(stagedDirs[0]!), false, 'failed bundled staged dir must be deleted');
+    assert.equal(mgr.readInstalledImageState()?.version, '1.1.0');
+    assert.equal(mgr.readInstalledImageState()?.sha256, priorSha);
+
+    // Attempt 2: boot succeeds -> writes 2.0.0 metadata and commits retirement of old distro
+    shouldBootSucceed = true;
+    const okSnap = await mgr.start({ forceRetry: true });
+    assert.equal(okSnap.phase, 'ready');
+    assert.equal(okSnap.ready, true);
+    assert.equal(okSnap.installedImageVersion, '2.0.0');
+    assert.equal(okSnap.installedImageSha256, gzSha);
+    assert.equal(mgr.readInstalledImageState()?.version, '2.0.0');
+    assert.notEqual(wslDriver.distroName, 'Hi0Computer');
+    assert.equal(registeredDistros.has('Hi0Computer'), false, 'commit() must unregister prior distro after Step 7 succeeds');
+    assert.equal(registeredDistros.has(wslDriver.distroName), true);
+    assert.equal(existsSync(stagedDirs[1]!), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager + WslVmDriver: failed background-staged update rolls back, boots prior distro, clears staged files, and avoids boot loop', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-wsl-staged-rb-'));
+  const cacheDir = join(dir, 'cache');
+  const dataDir = join(dir, 'data');
+  mkdirSync(cacheDir, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+
+  const brokenPayload = gzipSync(Buffer.from('broken-staged-v120-'.repeat(128)));
+  const brokenSha = createHash('sha256').update(brokenPayload).digest('hex');
+  const priorSha = 'd'.repeat(64);
+  const stagedArchiveFilename = 'hi0-runtime_v1-amd64.staged.tar.gz';
+  const stagedArchivePath = join(cacheDir, stagedArchiveFilename);
+  const stagedMetaPath = join(cacheDir, STAGED_RUNTIME_UPDATE_FILENAME);
+
+  writeFileSync(
+    join(cacheDir, RUNTIME_IMAGE_STATE_FILENAME),
+    JSON.stringify({
+      image: 'hi0-runtime:v1',
+      arch: 'amd64',
+      format: 'wsl-rootfs',
+      version: '1.1.0',
+      sha256: priorSha,
+      importedAt: new Date(0).toISOString(),
+    }),
+  );
+  writeFileSync(stagedArchivePath, brokenPayload);
+  writeFileSync(
+    stagedMetaPath,
+    JSON.stringify({
+      image: 'hi0-runtime:v1',
+      arch: 'amd64',
+      format: 'wsl-rootfs',
+      version: '1.2.0',
+      sha256: brokenSha,
+      archiveFilename: stagedArchiveFilename,
+      sizeBytes: brokenPayload.byteLength,
+      compression: 'gzip',
+      stagedAt: new Date().toISOString(),
+    }),
+  );
+
+  const prevInstallDir = join(dataDir, 'wsl', 'Hi0Computer');
+  mkdirSync(prevInstallDir, { recursive: true });
+  const prevVhdx = join(prevInstallDir, 'ext4.vhdx');
+  writeFileSync(prevVhdx, 'working-v110-vhdx');
+
+  const registeredDistros = new Set<string>(['Hi0Computer']);
+  let stagedDistroName = '';
+  let stagedDirPath = '';
+  const bootedDistros: string[] = [];
+
+  const wslDriver = new WslVmDriver({
+    baseDataDir: dataDir,
+    guestArch: 'amd64',
+    execWsl: async (args) => {
+      if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+      if (args[0] === '--list' && args[1] === '--quiet') {
+        return { stdout: `${Array.from(registeredDistros).join('\n')}\n`, stderr: '' };
+      }
+      if (args[0] === '--list' && args[1] === '--running') {
+        return { stdout: '', stderr: '' };
+      }
+      if (args[0] === '--import') {
+        stagedDistroName = args[1]!;
+        stagedDirPath = args[2]!;
+        registeredDistros.add(stagedDistroName);
+        mkdirSync(stagedDirPath, { recursive: true });
+        writeFileSync(join(stagedDirPath, 'ext4.vhdx'), 'broken-v120-vhdx');
+        return { stdout: '', stderr: '' };
+      }
+      if (args[0] === '--unregister') {
+        registeredDistros.delete(args[1]!);
+        return { stdout: '', stderr: '' };
+      }
+      return { stdout: '', stderr: '' };
+    },
+  });
+  wslDriver.ensureRunning = async () => {
+    bootedDistros.push(wslDriver.distroName);
+    const isPrior = wslDriver.distroName === 'Hi0Computer';
+    return {
+      runtime: 'wsl2',
+      vmName: wslDriver.vmName,
+      image: wslDriver.image,
+      vmRunning: isPrior,
+      waylandReady: isPrior,
+      workspaceDir: wslDriver.workspaceDir,
+      apps: [],
+    };
+  };
+
+  let archiveDownloadAttempts = 0;
+  try {
+    const mgr = new RuntimeBootstrapManager({
+      driver: wslDriver,
+      cacheDir,
+      manifestUrl: 'https://releases.hi0.computer/manifest.json',
+      checkRemoteFreshness: true,
+      fetchFn: (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/manifest.json')) {
+          return new Response(
+            JSON.stringify({
+              platforms: {
+                'linux/amd64:wsl-rootfs': {
+                  image: 'hi0-runtime:v1',
+                  arch: 'amd64',
+                  format: 'wsl-rootfs',
+                  version: '1.2.0',
+                  url: 'https://releases.hi0.computer/hi0-runtime-amd64-rootfs.tar.gz',
+                  sizeBytes: brokenPayload.byteLength,
+                  sha256: brokenSha,
+                  compression: 'gzip',
+                },
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        archiveDownloadAttempts += 1;
+        return new Response(brokenPayload, { status: 200 });
+      }) as typeof fetch,
+    });
+
+    const snap = await mgr.start();
+    assert.equal(snap.phase, 'ready', 'should recover by booting restored prior distro');
+    assert.equal(snap.ready, true);
+    assert.equal(wslDriver.distroName, 'Hi0Computer');
+    assert.deepEqual(bootedDistros, [stagedDistroName, 'Hi0Computer']);
+    assert.equal(registeredDistros.has(stagedDistroName), false, 'broken staged distro must be unregistered');
+    assert.equal(registeredDistros.has('Hi0Computer'), true, 'prior distro must remain registered');
+    assert.equal(existsSync(stagedDirPath), false, 'broken staged install dir must be deleted');
+    assert.equal(existsSync(prevVhdx), true, 'prior ext4.vhdx must remain intact');
+    assert.equal(existsSync(stagedArchivePath), false, 'broken staged archive must be cleared');
+    assert.equal(existsSync(stagedMetaPath), false, 'broken staged metadata must be cleared');
+    assert.equal(mgr.readInstalledImageState()?.version, '1.1.0');
+    assert.equal(mgr.readInstalledImageState()?.sha256, priorSha);
+
+    // Subsequent start with freshness check must NOT re-stage the blacklisted broken digest
+    await mgr.start({ forceRetry: true });
+    await mgr.waitForBackgroundUpdate();
+    assert.equal(archiveDownloadAttempts, 0, 'blacklisted broken digest must not be re-downloaded');
+    assert.equal(existsSync(stagedMetaPath), false, 'blacklisted broken digest must not be re-staged');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager + WslVmDriver: resetToIdle() during Step 7 rolls back staged distro and preserves installed-image-state', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-wsl-reset-rb-'));
+  const bundledDir = join(dir, 'bundled');
+  const cacheDir = join(dir, 'cache');
+  const dataDir = join(dir, 'data');
+  mkdirSync(bundledDir, { recursive: true });
+  mkdirSync(cacheDir, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+
+  const gzPayload = gzipSync(Buffer.from('bundled-reset-v2-'.repeat(128)));
+  const gzSha = createHash('sha256').update(gzPayload).digest('hex');
+  const gzName = 'hi0-runtime-v1-amd64-rootfs.tar.gz';
+  writeFileSync(join(bundledDir, gzName), gzPayload);
+  writeFileSync(`${join(bundledDir, gzName)}.sha256`, `${gzSha}  ${gzName}\n`);
+  writeFileSync(
+    join(bundledDir, 'manifest.json'),
+    JSON.stringify({
+      platforms: {
+        'linux/amd64:wsl-rootfs': {
+          image: 'hi0-runtime:v1',
+          arch: 'amd64',
+          format: 'wsl-rootfs',
+          version: '2.0.0',
+          file: gzName,
+          sha256: gzSha,
+          compression: 'gzip',
+        },
+      },
+    }),
+  );
+
+  const priorSha = 'e'.repeat(64);
+  writeFileSync(
+    join(cacheDir, RUNTIME_IMAGE_STATE_FILENAME),
+    JSON.stringify({
+      image: 'hi0-runtime:v1',
+      arch: 'amd64',
+      format: 'wsl-rootfs',
+      version: '1.1.0',
+      sha256: priorSha,
+      importedAt: new Date(0).toISOString(),
+    }),
+  );
+
+  const prevInstallDir = join(dataDir, 'wsl', 'Hi0Computer');
+  mkdirSync(prevInstallDir, { recursive: true });
+  writeFileSync(join(prevInstallDir, 'ext4.vhdx'), 'prior-vhdx');
+
+  const registeredDistros = new Set<string>(['Hi0Computer']);
+  let stagedDirPath = '';
+  let releaseEnsureRunning!: () => void;
+  let notifyEnsureStarted!: () => void;
+  const ensureStarted = new Promise<void>((resolve) => {
+    notifyEnsureStarted = resolve;
+  });
+  const ensureGate = new Promise<void>((resolve) => {
+    releaseEnsureRunning = resolve;
+  });
+
+  const wslDriver = new WslVmDriver({
+    baseDataDir: dataDir,
+    guestArch: 'amd64',
+    execWsl: async (args) => {
+      if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+      if (args[0] === '--list' && args[1] === '--quiet') {
+        return { stdout: `${Array.from(registeredDistros).join('\n')}\n`, stderr: '' };
+      }
+      if (args[0] === '--list' && args[1] === '--running') {
+        return { stdout: '', stderr: '' };
+      }
+      if (args[0] === '--import') {
+        registeredDistros.add(args[1]!);
+        stagedDirPath = args[2]!;
+        mkdirSync(stagedDirPath, { recursive: true });
+        writeFileSync(join(stagedDirPath, 'ext4.vhdx'), 'staged-vhdx');
+        return { stdout: '', stderr: '' };
+      }
+      if (args[0] === '--unregister') {
+        registeredDistros.delete(args[1]!);
+        return { stdout: '', stderr: '' };
+      }
+      return { stdout: '', stderr: '' };
+    },
+  });
+  wslDriver.ensureRunning = async () => {
+    notifyEnsureStarted();
+    await ensureGate;
+    return {
+      runtime: 'wsl2',
+      vmName: wslDriver.vmName,
+      image: wslDriver.image,
+      vmRunning: true,
+      waylandReady: true,
+      workspaceDir: wslDriver.workspaceDir,
+      apps: [],
+    };
+  };
+
+  try {
+    const mgr = new RuntimeBootstrapManager({
+      driver: wslDriver,
+      cacheDir,
+      bundledImageDir: bundledDir,
+      checkRemoteFreshness: false,
+    });
+
+    const startPromise = mgr.start();
+    await ensureStarted;
+    assert.ok(stagedDirPath, 'staged dir should exist while Step 7 is in flight');
+    assert.equal(existsSync(stagedDirPath), true);
+
+    // Supersede in-flight Step 7 with resetToIdle()
+    const resetSnap = mgr.resetToIdle();
+    assert.equal(resetSnap.phase, 'idle');
+
+    // Allow ensureRunning() to resolve; stale run must roll back instead of committing
+    releaseEnsureRunning();
+    await startPromise;
+
+    assert.equal(mgr.getSnapshot().phase, 'idle');
+    assert.equal(wslDriver.distroName, 'Hi0Computer', 'stale Step 7 must roll back active distro');
+    assert.equal(registeredDistros.has('Hi0Computer'), true);
+    assert.equal(registeredDistros.size, 1, 'stale staged distro must be unregistered');
+    assert.equal(existsSync(stagedDirPath), false, 'stale staged dir must be deleted');
+    assert.equal(mgr.readInstalledImageState()?.version, '1.1.0', 'installed-image-state must not be overwritten');
+    assert.equal(mgr.readInstalledImageState()?.sha256, priorSha);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
