@@ -91,6 +91,8 @@ english.LaunchHi0=Launch Hi0 Computer
 chinesesimplified.LaunchHi0=运行 Hi0 Computer
 english.UninstallHi0=Uninstall Hi0 Computer
 chinesesimplified.UninstallHi0=卸载 Hi0 Computer
+english.UninstallDelegationFailed=Hi0 Computer was uninstalled, but user-scoped data (WSL 2 distro and app data) could not be cleaned automatically under the interactive user account.%n%nTo remove leftover user data, sign in to that user account and run:%nhi0 uninstall --yes
+chinesesimplified.UninstallDelegationFailed=Hi0 Computer 已卸载，但无法在交互用户账户下自动清理用户级数据（WSL 2 发行版和应用数据）。%n%n如需清理残留的用户数据，请登录该用户账户并运行：%nhi0 uninstall --yes
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:DesktopShortcut}"; GroupDescription: "{cm:AdditionalShortcuts}"; Flags: unchecked
@@ -99,9 +101,9 @@ Name: "desktopicon"; Description: "{cm:DesktopShortcut}"; GroupDescription: "{cm
 Source: "{#MySourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [InstallDelete]
-; Remove pre-Inno legacy custom uninstaller, legacy per-user install directory, and previous bundled runtime on upgrade
+; Remove pre-Inno legacy custom uninstaller and previous bundled runtime on upgrade
+; (legacy per-user %LOCALAPPDATA%\Programs\Hi0 is removed for the interactive user in [Code])
 Type: files; Name: "{app}\Uninstall.exe"
-Type: filesandordirs; Name: "{localappdata}\Programs\Hi0"
 Type: filesandordirs; Name: "{app}\runtime"
 
 [Icons]
@@ -124,7 +126,6 @@ Filename: "{app}\Hi0.exe"; Parameters: "--show-window"; Flags: nowait runasorigi
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{commonappdata}\Hi0"
-Type: filesandordirs; Name: "{localappdata}\Programs\Hi0"
 Type: filesandordirs; Name: "{app}\runtime"
 Type: dirifempty; Name: "{app}"
 
@@ -146,9 +147,17 @@ const
   STARTF_USESHOWWINDOW = $00000001;
   WAIT_OBJECT_0 = $00000000;
   WAIT_TIMEOUT = $00000102;
+  FILE_ATTRIBUTE_REPARSE_POINT = $0400;
+  INVALID_FILE_ATTRIBUTES = $FFFFFFFF;
   UNINSTALL_CLI_TIMEOUT_MS = 120000;
 
 type
+  TInteractiveRunResult = (
+    SameUser,
+    Delegated,
+    DelegationFailed
+  );
+
   TTokenUserBuf = record
     SidPtr: DWORD;
     Attributes: DWORD;
@@ -199,6 +208,10 @@ function TerminateProcess(hProcess: THandle; uExitCode: UINT): BOOL;
   external 'TerminateProcess@kernel32.dll stdcall';
 function GetExitCodeProcess(hProcess: THandle; var lpExitCode: DWORD): BOOL;
   external 'GetExitCodeProcess@kernel32.dll stdcall';
+function CreateProcessW(lpApplicationName: String; lpCommandLine: String; lpProcessAttributes: DWORD; lpThreadAttributes: DWORD; bInheritHandles: BOOL; dwCreationFlags: DWORD; lpEnvironment: DWORD; lpCurrentDirectory: String; var lpStartupInfo: TStartupInfo; var lpProcessInformation: TProcessInformation): BOOL;
+  external 'CreateProcessW@kernel32.dll stdcall';
+function GetFileAttributesW(lpFileName: String): DWORD;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
 function OpenProcessToken(ProcessHandle: THandle; DesiredAccess: DWORD; var TokenHandle: THandle): BOOL;
   external 'OpenProcessToken@advapi32.dll stdcall';
 function GetTokenInformation(TokenHandle: THandle; TokenInformationClass: DWORD; var TokenInformation: TTokenUserBuf; TokenInformationLength: DWORD; var ReturnLength: DWORD): BOOL;
@@ -211,6 +224,8 @@ function CreateEnvironmentBlock(var lpEnvironment: DWORD; hToken: THandle; bInhe
   external 'CreateEnvironmentBlock@userenv.dll stdcall';
 function DestroyEnvironmentBlock(lpEnvironment: DWORD): BOOL;
   external 'DestroyEnvironmentBlock@userenv.dll stdcall';
+function GetUserProfileDirectoryW(hToken: THandle; lpProfileDir: String; var lpcchSize: DWORD): BOOL;
+  external 'GetUserProfileDirectoryW@userenv.dll stdcall';
 function CreateProcessWithTokenW(hToken: THandle; dwLogonFlags: DWORD; lpApplicationName: String; lpCommandLine: String; dwCreationFlags: DWORD; lpEnvironment: DWORD; lpCurrentDirectory: String; var lpStartupInfo: TStartupInfo; var lpProcessInformation: TProcessInformation): BOOL;
   external 'CreateProcessWithTokenW@advapi32.dll stdcall';
 
@@ -268,7 +283,88 @@ begin
   Exec(PsExe, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
-function TryRunAsInteractiveUser(const ExePath, Params, WorkDir: String): Boolean;
+procedure InitHiddenStartupInfo(var StartupInfo: TStartupInfo);
+begin
+  StartupInfo.cb := SizeOf(StartupInfo);
+  StartupInfo.lpReserved := 0;
+  StartupInfo.lpDesktop := 0;
+  StartupInfo.lpTitle := 0;
+  StartupInfo.dwX := 0;
+  StartupInfo.dwY := 0;
+  StartupInfo.dwXSize := 0;
+  StartupInfo.dwYSize := 0;
+  StartupInfo.dwXCountChars := 0;
+  StartupInfo.dwYCountChars := 0;
+  StartupInfo.dwFillAttribute := 0;
+  StartupInfo.dwFlags := STARTF_USESHOWWINDOW;
+  StartupInfo.wShowWindow := SW_HIDE;
+  StartupInfo.cbReserved2 := 0;
+  StartupInfo.lpReserved2 := 0;
+  StartupInfo.hStdInput := 0;
+  StartupInfo.hStdOutput := 0;
+  StartupInfo.hStdError := 0;
+end;
+
+function RunBoundedProcess(const ExePath, Params, WorkDir: String; TimeoutMs: DWORD; var ExitCode: DWORD): Boolean;
+var
+  StartupInfo: TStartupInfo;
+  ProcInfo: TProcessInformation;
+  CmdLine: String;
+  WaitRes: DWORD;
+begin
+  Result := False;
+  ExitCode := 0;
+  ProcInfo.hProcess := 0;
+  ProcInfo.hThread := 0;
+  ProcInfo.dwProcessId := 0;
+  ProcInfo.dwThreadId := 0;
+
+  InitHiddenStartupInfo(StartupInfo);
+  CmdLine := '"' + ExePath + '" ' + Params;
+  try
+    if not CreateProcessW(
+      ExePath,
+      CmdLine,
+      0,
+      0,
+      False,
+      CREATE_NO_WINDOW,
+      0,
+      WorkDir,
+      StartupInfo,
+      ProcInfo
+    ) then
+    begin
+      Log('CreateProcessW failed under current process token (error ' + IntToStr(DLLGetLastError) + ').');
+      Exit;
+    end;
+
+    Result := True;
+    WaitRes := WaitForSingleObject(ProcInfo.hProcess, TimeoutMs);
+    if WaitRes = WAIT_TIMEOUT then
+    begin
+      Log('Hi0 unified uninstall timed out under current process token after ' + IntToStr(TimeoutMs) + ' ms; terminating child process.');
+      TerminateProcess(ProcInfo.hProcess, 1);
+      WaitForSingleObject(ProcInfo.hProcess, 5000);
+      ExitCode := 1;
+    end
+    else if WaitRes = WAIT_OBJECT_0 then
+    begin
+      if not GetExitCodeProcess(ProcInfo.hProcess, ExitCode) then
+        ExitCode := 0;
+    end
+    else
+    begin
+      Log('WaitForSingleObject returned unexpected status under current process token: ' + IntToStr(WaitRes));
+      ExitCode := 1;
+    end;
+  finally
+    if ProcInfo.hThread <> 0 then CloseHandle(ProcInfo.hThread);
+    if ProcInfo.hProcess <> 0 then CloseHandle(ProcInfo.hProcess);
+  end;
+end;
+
+function TryRunAsInteractiveUser(const ExePath, Params, WorkDir: String): TInteractiveRunResult;
 var
   ShellWnd: HWND;
   ShellPid: DWORD;
@@ -286,7 +382,7 @@ var
   WaitRes: DWORD;
   ExitCode: DWORD;
 begin
-  Result := False;
+  Result := DelegationFailed;
   ShellProc := 0;
   ShellToken := 0;
   SelfToken := 0;
@@ -301,7 +397,7 @@ begin
     ShellWnd := GetShellWindow;
     if ShellWnd = 0 then
     begin
-      Log('No interactive desktop shell window found; using current process token for uninstall cleanup.');
+      Log('No interactive desktop shell window found; skipping elevated uninstall cleanup to avoid targeting the administrator profile.');
       Exit;
     end;
 
@@ -309,26 +405,26 @@ begin
     GetWindowThreadProcessId(ShellWnd, ShellPid);
     if ShellPid = 0 then
     begin
-      Log('Could not resolve interactive shell PID; using current process token for uninstall cleanup.');
+      Log('Could not resolve interactive shell PID; skipping elevated uninstall cleanup.');
       Exit;
     end;
 
     ShellProc := OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, ShellPid);
     if ShellProc = 0 then
     begin
-      Log('OpenProcess failed for interactive shell (error ' + IntToStr(DLLGetLastError) + '); falling back to current process token.');
+      Log('OpenProcess failed for interactive shell (error ' + IntToStr(DLLGetLastError) + '); skipping elevated uninstall cleanup.');
       Exit;
     end;
 
     if not OpenProcessToken(ShellProc, TOKEN_DUPLICATE or TOKEN_QUERY, ShellToken) then
     begin
-      Log('OpenProcessToken failed for interactive shell (error ' + IntToStr(DLLGetLastError) + '); falling back to current process token.');
+      Log('OpenProcessToken failed for interactive shell (error ' + IntToStr(DLLGetLastError) + '); skipping elevated uninstall cleanup.');
       Exit;
     end;
 
     if not OpenProcessToken(GetCurrentProcess, TOKEN_QUERY, SelfToken) then
     begin
-      Log('OpenProcessToken failed for current process (error ' + IntToStr(DLLGetLastError) + '); falling back to current process token.');
+      Log('OpenProcessToken failed for current process (error ' + IntToStr(DLLGetLastError) + '); skipping elevated uninstall cleanup.');
       Exit;
     end;
 
@@ -336,13 +432,14 @@ begin
     if (not GetTokenInformation(ShellToken, TOKEN_USER_INFO_CLASS, ShellUser, SizeOf(ShellUser), RetLen)) or
        (not GetTokenInformation(SelfToken, TOKEN_USER_INFO_CLASS, SelfUser, SizeOf(SelfUser), RetLen)) then
     begin
-      Log('GetTokenInformation(TokenUser) failed (error ' + IntToStr(DLLGetLastError) + '); falling back to current process token.');
+      Log('GetTokenInformation(TokenUser) failed (error ' + IntToStr(DLLGetLastError) + '); skipping elevated uninstall cleanup.');
       Exit;
     end;
 
     if EqualSid(SelfUser.SidPtr, ShellUser.SidPtr) then
     begin
-      Log('Elevated account matches interactive desktop user; running uninstall cleanup under current process token.');
+      Log('Elevated account matches interactive desktop user; running bounded uninstall cleanup under current process token.');
+      Result := SameUser;
       Exit;
     end;
 
@@ -355,34 +452,17 @@ begin
       PrimaryToken
     ) then
     begin
-      Log('DuplicateTokenEx failed (error ' + IntToStr(DLLGetLastError) + '); falling back to current process token.');
+      Log('DuplicateTokenEx failed (error ' + IntToStr(DLLGetLastError) + '); skipping elevated uninstall cleanup.');
       Exit;
     end;
 
     if not CreateEnvironmentBlock(EnvBlock, PrimaryToken, False) then
     begin
-      Log('CreateEnvironmentBlock failed (error ' + IntToStr(DLLGetLastError) + '); falling back to current process token.');
+      Log('CreateEnvironmentBlock failed (error ' + IntToStr(DLLGetLastError) + '); skipping elevated uninstall cleanup.');
       Exit;
     end;
 
-    StartupInfo.cb := SizeOf(StartupInfo);
-    StartupInfo.lpReserved := 0;
-    StartupInfo.lpDesktop := 0;
-    StartupInfo.lpTitle := 0;
-    StartupInfo.dwX := 0;
-    StartupInfo.dwY := 0;
-    StartupInfo.dwXSize := 0;
-    StartupInfo.dwYSize := 0;
-    StartupInfo.dwXCountChars := 0;
-    StartupInfo.dwYCountChars := 0;
-    StartupInfo.dwFillAttribute := 0;
-    StartupInfo.dwFlags := STARTF_USESHOWWINDOW;
-    StartupInfo.wShowWindow := SW_HIDE;
-    StartupInfo.cbReserved2 := 0;
-    StartupInfo.lpReserved2 := 0;
-    StartupInfo.hStdInput := 0;
-    StartupInfo.hStdOutput := 0;
-    StartupInfo.hStdError := 0;
+    InitHiddenStartupInfo(StartupInfo);
 
     CmdLine := '"' + ExePath + '" ' + Params;
     Log('Delegating Hi0 unified uninstall cleanup to interactive desktop user.');
@@ -398,16 +478,17 @@ begin
       ProcInfo
     ) then
     begin
-      Log('CreateProcessWithTokenW failed (error ' + IntToStr(DLLGetLastError) + '); falling back to current process token.');
+      Log('CreateProcessWithTokenW failed (error ' + IntToStr(DLLGetLastError) + '); skipping elevated uninstall cleanup.');
       Exit;
     end;
 
-    Result := True;
+    Result := Delegated;
     WaitRes := WaitForSingleObject(ProcInfo.hProcess, UNINSTALL_CLI_TIMEOUT_MS);
     if WaitRes = WAIT_TIMEOUT then
     begin
       Log('Hi0 unified uninstall timed out under interactive user context; terminating child process.');
       TerminateProcess(ProcInfo.hProcess, 1);
+      WaitForSingleObject(ProcInfo.hProcess, 5000);
     end
     else if WaitRes = WAIT_OBJECT_0 then
     begin
@@ -433,13 +514,122 @@ begin
   end;
 end;
 
+procedure RemoveInteractiveUserLegacyProgramsDir;
+var
+  ShellWnd: HWND;
+  ShellPid: DWORD;
+  ShellProc: THandle;
+  ShellToken: THandle;
+  SelfToken: THandle;
+  ShellUser: TTokenUserBuf;
+  SelfUser: TTokenUserBuf;
+  RetLen: DWORD;
+  BufLen: DWORD;
+  ProfileDir: String;
+  NullPos: Integer;
+  LegacyProgramsDir: String;
+  Attrs: DWORD;
+begin
+  ShellProc := 0;
+  ShellToken := 0;
+  SelfToken := 0;
+  LegacyProgramsDir := '';
+
+  try
+    ShellWnd := GetShellWindow;
+    if ShellWnd = 0 then
+    begin
+      Log('No interactive desktop shell window found; skipping legacy per-user Programs\Hi0 cleanup.');
+      Exit;
+    end;
+
+    ShellPid := 0;
+    GetWindowThreadProcessId(ShellWnd, ShellPid);
+    if ShellPid = 0 then
+    begin
+      Log('Could not resolve interactive shell PID; skipping legacy per-user Programs\Hi0 cleanup.');
+      Exit;
+    end;
+
+    ShellProc := OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, ShellPid);
+    if ShellProc = 0 then
+    begin
+      Log('OpenProcess failed while resolving interactive user profile (error ' + IntToStr(DLLGetLastError) + '); skipping legacy Programs\Hi0 cleanup.');
+      Exit;
+    end;
+
+    if not OpenProcessToken(ShellProc, TOKEN_QUERY, ShellToken) then
+    begin
+      Log('OpenProcessToken failed for interactive shell while resolving profile (error ' + IntToStr(DLLGetLastError) + '); skipping legacy Programs\Hi0 cleanup.');
+      Exit;
+    end;
+
+    if not OpenProcessToken(GetCurrentProcess, TOKEN_QUERY, SelfToken) then
+    begin
+      Log('OpenProcessToken failed for current process while resolving profile (error ' + IntToStr(DLLGetLastError) + '); skipping legacy Programs\Hi0 cleanup.');
+      Exit;
+    end;
+
+    RetLen := 0;
+    if (not GetTokenInformation(ShellToken, TOKEN_USER_INFO_CLASS, ShellUser, SizeOf(ShellUser), RetLen)) or
+       (not GetTokenInformation(SelfToken, TOKEN_USER_INFO_CLASS, SelfUser, SizeOf(SelfUser), RetLen)) then
+    begin
+      Log('GetTokenInformation(TokenUser) failed while resolving profile (error ' + IntToStr(DLLGetLastError) + '); skipping legacy Programs\Hi0 cleanup.');
+      Exit;
+    end;
+
+    if EqualSid(SelfUser.SidPtr, ShellUser.SidPtr) then
+    begin
+      LegacyProgramsDir := ExpandConstant('{localappdata}\Programs\Hi0');
+    end
+    else
+    begin
+      BufLen := 1024;
+      SetLength(ProfileDir, BufLen);
+      if not GetUserProfileDirectoryW(ShellToken, ProfileDir, BufLen) then
+      begin
+        Log('GetUserProfileDirectoryW failed for interactive user (error ' + IntToStr(DLLGetLastError) + '); skipping legacy Programs\Hi0 cleanup.');
+        Exit;
+      end;
+      NullPos := Pos(#0, ProfileDir);
+      if NullPos > 0 then
+        ProfileDir := Copy(ProfileDir, 1, NullPos - 1)
+      else if BufLen > 0 then
+        SetLength(ProfileDir, BufLen - 1);
+      ProfileDir := Trim(ProfileDir);
+      if ProfileDir = '' then
+        Exit;
+      LegacyProgramsDir := AddBackslash(ProfileDir) + 'AppData\Local\Programs\Hi0';
+    end;
+
+    if (LegacyProgramsDir = '') or (not DirExists(LegacyProgramsDir)) then
+      Exit;
+
+    Attrs := GetFileAttributesW(LegacyProgramsDir);
+    if (Attrs <> INVALID_FILE_ATTRIBUTES) and ((Attrs and FILE_ATTRIBUTE_REPARSE_POINT) <> 0) then
+    begin
+      Log('Skipping legacy per-user install directory because it is a reparse point: ' + LegacyProgramsDir);
+      Exit;
+    end;
+
+    Log('Removing legacy per-user install directory: ' + LegacyProgramsDir);
+    if not DelTree(LegacyProgramsDir, True, True, True) then
+      Log('Warning: Could not completely remove legacy per-user install directory: ' + LegacyProgramsDir);
+  finally
+    if SelfToken <> 0 then CloseHandle(SelfToken);
+    if ShellToken <> 0 then CloseHandle(ShellToken);
+    if ShellProc <> 0 then CloseHandle(ShellProc);
+  end;
+end;
+
 procedure RunUnifiedUninstallCleanup;
 var
   NodeExe: String;
   CliScript: String;
   WorkDir: String;
   Params: String;
-  ResultCode: Integer;
+  RunResult: TInteractiveRunResult;
+  ExitCode: DWORD;
 begin
   NodeExe := ExpandConstant('{app}\runtime\node.exe');
   CliScript := ExpandConstant('{app}\runtime\packages\wland-hub\dist\hi0-cli.js');
@@ -453,16 +643,27 @@ begin
 
   Params := '"' + CliScript + '" uninstall --yes --external-uninstall';
 
-  if TryRunAsInteractiveUser(NodeExe, Params, WorkDir) then
+  RunResult := TryRunAsInteractiveUser(NodeExe, Params, WorkDir);
+  if RunResult = Delegated then
     Exit;
 
-  if not Exec(NodeExe, Params, WorkDir, SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  if RunResult = DelegationFailed then
   begin
-    Log('Failed to launch Hi0 unified uninstall under current process token: ' + SysErrorMessage(ResultCode));
+    Log('Delegation to interactive user failed; skipping elevated administrator cleanup. Run "hi0 uninstall --yes" inside the interactive user session to remove leftover WSL 2 distros and user data.');
+    if not UninstallSilent then
+      SuppressibleMsgBox(CustomMessage('UninstallDelegationFailed'), mbInformation, MB_OK, IDOK);
+    Exit;
+  end;
+
+  { RunResult = SameUser }
+  ExitCode := 0;
+  if not RunBoundedProcess(NodeExe, Params, WorkDir, UNINSTALL_CLI_TIMEOUT_MS, ExitCode) then
+  begin
+    Log('Failed to launch Hi0 unified uninstall under current process token.');
   end
-  else if ResultCode <> 0 then
+  else if ExitCode <> 0 then
   begin
-    Log('Hi0 unified uninstall exited with non-zero code under current process token: ' + IntToStr(ResultCode));
+    Log('Hi0 unified uninstall exited with non-zero code under current process token: ' + IntToStr(ExitCode));
   end;
 end;
 
@@ -511,6 +712,7 @@ begin
         Log('Warning: Hi0 single-instance mutex is still held after forced teardown; continuing installation.');
     end;
     StopBundledRuntimeNodeProcesses;
+    RemoveInteractiveUserLegacyProgramsDir;
   end;
 end;
 
@@ -538,5 +740,6 @@ begin
     end;
     StopBundledRuntimeNodeProcesses;
     RunUnifiedUninstallCleanup;
+    RemoveInteractiveUserLegacyProgramsDir;
   end;
 end;
