@@ -6,6 +6,7 @@ import { useI18n, type LocaleId } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { formatUserError, type FormattedUserError } from '../lib/error-format';
 import { hubFetch } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 import { setHubEgressMode, type NetworkEgressMode } from '../stores/hub-status-store';
 import './settings-macos.css';
 
@@ -311,14 +312,10 @@ export function NetworkSettingsSection({
   );
 
   const handleClearLedger = useCallback(async () => {
-    try {
-      const res = await hubFetch('/api/system/egress/ledger', { method: 'DELETE' });
-      if (res.ok) {
-        setLedgerEntries([]);
-        setLedgerCounts({ total: 0, allowed: 0, blocked: 0 });
-      }
-    } catch {
-      // Ignore
+    const result = await hubMutate('/api/system/egress/ledger', { method: 'DELETE' });
+    if (result.ok) {
+      setLedgerEntries([]);
+      setLedgerCounts({ total: 0, allowed: 0, blocked: 0 });
     }
   }, []);
 
@@ -424,29 +421,35 @@ export function NetworkSettingsSection({
     setEgressError(null);
     setSavingNetwork(true);
     try {
-      const res = await hubFetch('/api/system/preferences', {
+      let errorRecord: Record<string, unknown> | null = null;
+      const result = await hubMutate<PreferencesResponse>('/api/system/preferences', {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        json: {
           language: locale,
           network: {
             mode: targetMode,
             allowedDomains: targetDomains,
           },
-        }),
+        },
+        validate: (d) =>
+          Boolean(
+            d &&
+              typeof d === 'object' &&
+              (d as PreferencesResponse).ok &&
+              (d as PreferencesResponse).preferences?.network,
+          ),
+        onErrorPayload: (record) => {
+          errorRecord = record;
+        },
       });
-      if (!res.ok) {
-        rollback(`HTTP ${res.status}`);
-        return false;
-      }
-      const data = (await res.json().catch(() => ({}))) as PreferencesResponse;
-      if (data.ok && data.preferences?.network) {
-        const applied = normalizeClientEgressMode(data.preferences.network.mode);
+      if (result.ok) {
+        const data = result.data;
+        const applied = normalizeClientEgressMode(data.preferences!.network!.mode);
         setEgressMode(applied);
         setHubEgressMode(applied);
         setAllowedDomains(
-          Array.isArray(data.preferences.network.allowedDomains)
-            ? data.preferences.network.allowedDomains
+          Array.isArray(data.preferences!.network!.allowedDomains)
+            ? data.preferences!.network!.allowedDomains
             : [],
         );
         const statusErr = data.egressStatus?.error
@@ -463,10 +466,8 @@ export function NetworkSettingsSection({
         }
         return true;
       }
-      rollback(data.egressStatus?.error ?? data.error ?? `HTTP ${res.status}`);
-      return false;
-    } catch (err) {
-      rollback(err);
+      const errData = errorRecord as PreferencesResponse | null;
+      rollback(errData?.egressStatus?.error ?? result.error);
       return false;
     } finally {
       setSavingNetwork(false);
@@ -497,28 +498,52 @@ export function NetworkSettingsSection({
     setProxyUrlError(undefined);
     setSavingProxy(true);
     try {
-      const res = await hubFetch('/api/system/preferences', {
+      let errorRecord: Record<string, unknown> | null = null;
+      const result = await hubMutate<PreferencesResponse>('/api/system/preferences', {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        json: {
           language: locale,
           network: {
             proxyMode: targetMode,
             proxyUrl: targetUrl,
             proxyBypass: targetBypass,
           },
-        }),
+        },
+        validate: (d) =>
+          Boolean(
+            d &&
+              typeof d === 'object' &&
+              (d as PreferencesResponse).ok &&
+              (d as PreferencesResponse).preferences?.network,
+          ),
+        onErrorPayload: (record) => {
+          errorRecord = record;
+        },
       });
-      const data = (await res.json().catch(() => ({}))) as PreferencesResponse;
-      if (!res.ok || !data.ok || !data.preferences?.network) {
-        if (targetMode === 'custom' && (data.category === 'invalid_url' || data.category === 'unsupported_scheme')) {
-          const msg = getProxyValidationMessage(data.category);
+      if (!result.ok) {
+        if (result.status === 0) {
+          setProxyMode(prevMode);
+          const safeDetail = redactProxyUrlCredentials(result.error);
+          setProxyFeedback({
+            tone: 'error',
+            message: t('settings.network.proxySaveError'),
+            technicalDetail: safeDetail,
+          });
+          notifyWarning(t('settings.network.proxySaveError'));
+          return false;
+        }
+        const errData = errorRecord as PreferencesResponse | null;
+        if (
+          targetMode === 'custom' &&
+          (errData?.category === 'invalid_url' || errData?.category === 'unsupported_scheme')
+        ) {
+          const msg = getProxyValidationMessage(errData.category);
           setProxyUrlError(msg);
           proxyUrlInputRef.current?.focus();
         } else {
           setProxyMode(prevMode);
-          const safeMsg = data.error
-            ? redactProxyUrlCredentials(data.error)
+          const safeMsg = errData?.error
+            ? redactProxyUrlCredentials(errData.error)
             : t('settings.network.proxySaveError');
           setProxyFeedback({ tone: 'error', message: safeMsg });
           notifyWarning(t('settings.network.proxySaveError'), safeMsg);
@@ -526,9 +551,10 @@ export function NetworkSettingsSection({
         return false;
       }
 
-      setProxyMode(normalizeClientProxyMode(data.preferences.network.proxyMode));
-      setProxyUrl(data.preferences.network.proxyUrl ?? '');
-      setProxyBypass(data.preferences.network.proxyBypass ?? DEFAULT_PROXY_BYPASS);
+      const data = result.data;
+      setProxyMode(normalizeClientProxyMode(data.preferences!.network!.proxyMode));
+      setProxyUrl(data.preferences!.network!.proxyUrl ?? '');
+      setProxyBypass(data.preferences!.network!.proxyBypass ?? DEFAULT_PROXY_BYPASS);
       if (!opts?.silentSavedStatus) {
         setProxyFeedback({
           tone: 'ok',
@@ -537,18 +563,6 @@ export function NetworkSettingsSection({
         announce(t('settings.network.proxySaved'), { politeness: 'polite' });
       }
       return true;
-    } catch (err) {
-      setProxyMode(prevMode);
-      const safeDetail = redactProxyUrlCredentials(
-        err instanceof Error ? err.message : String(err),
-      );
-      setProxyFeedback({
-        tone: 'error',
-        message: t('settings.network.proxySaveError'),
-        technicalDetail: safeDetail,
-      });
-      notifyWarning(t('settings.network.proxySaveError'));
-      return false;
     } finally {
       setSavingProxy(false);
     }
@@ -605,11 +619,11 @@ export function NetworkSettingsSection({
     }, PROXY_TEST_CLIENT_TIMEOUT_MS);
 
     try {
-      const res = await hubFetch('/api/system/network/proxy-test', {
+      let errorRecord: Record<string, unknown> | null = null;
+      const result = await hubMutate<ProxyTestResponse>('/api/system/network/proxy-test', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
+        init: { signal: controller.signal },
+        json: {
           proxyMode,
           ...(proxyMode === 'custom'
             ? {
@@ -617,10 +631,14 @@ export function NetworkSettingsSection({
                 proxyBypass: proxyBypass.trim(),
               }
             : {}),
-        }),
+        },
+        validate: (d) => Boolean(d && typeof d === 'object' && (d as ProxyTestResponse).ok),
+        onErrorPayload: (record) => {
+          errorRecord = record;
+        },
       });
-      const data = (await res.json().catch(() => ({}))) as ProxyTestResponse;
-      if (res.ok && data.ok) {
+      if (result.ok) {
+        const data = result.data;
         const ms = typeof data.latencyMs === 'number' ? Math.max(1, Math.round(data.latencyMs)) : 1;
         const message = data.usedProxy
           ? t('settings.network.proxyConnected', { ms })
@@ -630,6 +648,25 @@ export function NetworkSettingsSection({
         return;
       }
 
+      if (result.status === 0) {
+        if (controller.signal.aborted) {
+          const msg = t('settings.network.proxyErrorTimeout');
+          setProxyFeedback({ tone: 'error', message: msg });
+          announce(msg, { politeness: 'assertive' });
+        } else {
+          const safeDetail = redactProxyUrlCredentials(result.error);
+          const msg = t('settings.network.proxyErrorGeneric');
+          setProxyFeedback({
+            tone: 'error',
+            message: msg,
+            technicalDetail: safeDetail,
+          });
+          announce(msg, { politeness: 'assertive' });
+        }
+        return;
+      }
+
+      const data = (errorRecord ?? {}) as ProxyTestResponse;
       if (
         proxyMode === 'custom' &&
         (data.category === 'invalid_url' || data.category === 'unsupported_scheme')
@@ -647,23 +684,6 @@ export function NetworkSettingsSection({
         technicalDetail: safeDetail,
       });
       announce(errorMessage, { politeness: 'assertive' });
-    } catch (err) {
-      if (controller.signal.aborted) {
-        const msg = t('settings.network.proxyErrorTimeout');
-        setProxyFeedback({ tone: 'error', message: msg });
-        announce(msg, { politeness: 'assertive' });
-      } else {
-        const safeDetail = redactProxyUrlCredentials(
-          err instanceof Error ? err.message : String(err),
-        );
-        const msg = t('settings.network.proxyErrorGeneric');
-        setProxyFeedback({
-          tone: 'error',
-          message: msg,
-          technicalDetail: safeDetail,
-        });
-        announce(msg, { politeness: 'assertive' });
-      }
     } finally {
       window.clearTimeout(timeoutId);
       if (proxyTestAbortRef.current === controller) {

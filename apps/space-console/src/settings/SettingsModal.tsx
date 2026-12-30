@@ -50,6 +50,7 @@ import { useActionFeedback } from '../lib/action-feedback';
 import { formatUserError } from '../lib/error-format';
 import { ESCAPE_LAYER_PRIORITY, ESCAPE_PASS_THROUGH, useEscapeLayer } from '../lib/escape-stack';
 import { hubFetch } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 import {
   formatUpdateSpeed,
   openUpdateExternalUrl,
@@ -508,17 +509,16 @@ export function SettingsModal({
     setSavingLang(true);
     try {
       await setLocale(nextLocale, { persist: false });
-      const res = await hubFetch('/api/system/preferences', {
+      const result = await hubMutate<{ ok?: boolean }>('/api/system/preferences', {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ language: nextLocale }),
+        json: { language: nextLocale },
+        fallbackError: t('desktop.error.serviceUnavailable'),
       });
-      const data = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
-      if (!res.ok || data?.ok === false) {
+      if (!result.ok) {
         await setLocale(prevLocale, { persist: false });
         notifyWarning(
           t('feedback.languageSaveFailed'),
-          formatUserError(data?.error, {
+          formatUserError(result.error, {
             fallbackMessage: t('desktop.error.serviceUnavailable'),
             locale: prevLocale,
           }).summary,
@@ -543,9 +543,12 @@ export function SettingsModal({
     setBrowserClearStatus('idle');
     announce(t('settings.general.clearingBrowserData'), { politeness: 'polite' });
     try {
-      const res = await hubFetch('/api/browser/clear-data', { method: 'POST' });
-      const data = (await res.json().catch(() => ({ ok: false }))) as { ok?: boolean };
-      if (!res.ok || !data.ok) {
+      const result = await hubMutate<{ ok?: boolean }>('/api/browser/clear-data', {
+        method: 'POST',
+        fallbackError: t('settings.general.browserDataClearError'),
+        validate: (d) => Boolean(d && typeof d === 'object' && (d as { ok?: unknown }).ok),
+      });
+      if (!result.ok) {
         setBrowserClearStatus('error');
         announce(t('settings.general.browserDataClearError'), { politeness: 'assertive' });
         return;
@@ -554,9 +557,6 @@ export function SettingsModal({
       setBrowserClearStatus('done');
       announce(t('settings.general.browserDataCleared'), { politeness: 'polite' });
       window.setTimeout(() => setBrowserClearStatus('idle'), 2600);
-    } catch {
-      setBrowserClearStatus('error');
-      announce(t('settings.general.browserDataClearError'), { politeness: 'assertive' });
     } finally {
       setClearingBrowserData(false);
     }

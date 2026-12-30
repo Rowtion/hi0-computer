@@ -1,7 +1,7 @@
 import { Activity, Check, FlaskConical, MessageSquareText } from 'lucide-react';
 import { RadioGroup, Switch, useLiveAnnouncer } from '../ui';
 import { useI18n, type MessageKey } from '../i18n';
-import { hubFetch } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 import {
   CLIENT_LIVE_VOICE_IDS,
   patchLiveSubtitleStyle,
@@ -30,11 +30,10 @@ import {
 } from '../managed-agent/spirit-orb-geometry';
 
 function persistLiveVoicePreferences(liveVoice: Record<string, unknown>): void {
-  void hubFetch('/api/system/preferences', {
+  void hubMutate('/api/system/preferences', {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ liveVoice }),
-  }).catch(() => null);
+    json: { liveVoice },
+  });
 }
 
 const VOICE_LABEL_KEYS: Record<Hi0ClientVoiceId, MessageKey> = {

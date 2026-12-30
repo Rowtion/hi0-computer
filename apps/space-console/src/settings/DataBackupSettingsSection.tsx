@@ -10,6 +10,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 import { Button, useLiveAnnouncer } from '../ui';
 
 interface BackupCounts {
@@ -210,26 +211,37 @@ export function DataBackupSettingsSection({
       try {
         const buffer = await file.arrayBuffer();
         if (inspectSeqRef.current !== seq) return;
-        const res = await hubFetch('/api/system/backup/inspect', {
+        const result = await hubMutate<BackupInspectResponse>('/api/system/backup/inspect', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/octet-stream' },
-          body: buffer,
+          init: {
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: buffer,
+          },
+          fallbackError: t('settings.backup.invalidFallback'),
+          validate: (d) =>
+            Boolean(
+              d &&
+                typeof d === 'object' &&
+                (d as BackupInspectResponse).ok &&
+                (d as BackupInspectResponse).valid &&
+                (d as BackupInspectResponse).counts,
+            ),
         });
         if (inspectSeqRef.current !== seq) return;
-        const data = (await res.json().catch(() => ({ ok: false }))) as BackupInspectResponse;
-        if (inspectSeqRef.current !== seq) return;
-        if (!res.ok || !data.ok || !data.valid || !data.counts) {
-          const msg = data.error || t('settings.backup.invalidFallback');
+        if (!result.ok) {
+          const msg =
+            result.status === 0 ? t('settings.backup.invalidFallback') : result.error;
           setInspectError(msg);
           announce(msg, { politeness: 'assertive' });
         } else {
+          const data = result.data;
           setInspection(data);
           announce(
             t('settings.backup.inspectReady', {
-              conversations: data.counts.conversations,
-              memories: data.counts.memories,
-              connectors: data.counts.connectorConfigs,
-              artifacts: data.counts.artifacts,
+              conversations: data.counts!.conversations,
+              memories: data.counts!.memories,
+              connectors: data.counts!.connectorConfigs,
+              artifacts: data.counts!.artifacts,
             }),
             { politeness: 'polite' },
           );
@@ -256,18 +268,27 @@ export function DataBackupSettingsSection({
 
     try {
       const buffer = await selectedFile.arrayBuffer();
-      const res = await hubFetch('/api/system/backup/restore', {
+      const result = await hubMutate<BackupRestoreResponse>('/api/system/backup/restore', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream' },
-        body: buffer,
+        init: {
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: buffer,
+        },
+        fallbackError: t('settings.backup.restoreError'),
+        validate: (d) =>
+          Boolean(
+            d &&
+              typeof d === 'object' &&
+              (d as BackupRestoreResponse).ok &&
+              (d as BackupRestoreResponse).restored,
+          ),
       });
-      const data = (await res.json().catch(() => ({ ok: false }))) as BackupRestoreResponse;
-      if (!res.ok || !data.ok || !data.restored) {
-        const msg = data.error || t('settings.backup.restoreError');
+      if (!result.ok) {
+        const msg = result.status === 0 ? t('settings.backup.restoreError') : result.error;
         setRestoreError(msg);
         announce(msg, { politeness: 'assertive' });
       } else {
-        setRestoreResult(data);
+        setRestoreResult(result.data);
         announce(t('settings.backup.restoreSuccessTitle'), { politeness: 'polite' });
         void fetchSummary();
         onWorkspaceRestored?.();

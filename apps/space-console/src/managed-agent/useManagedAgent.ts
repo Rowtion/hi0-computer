@@ -872,47 +872,35 @@ export async function fetchManagedProviderModels(
   },
   fetchImpl?: typeof fetch,
 ): Promise<{ ok: boolean; models: ManagedModelInfo[]; error?: string }> {
-  try {
-    const isRelay = isCustomRelayProviderId(params.providerId);
-    const res = await hubFetch(
-      '/api/managed/providers/models',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          provider: params.providerId,
-          providerId: params.providerId,
-          ...(isRelay ? { profileId: params.providerId } : {}),
-          ...(params.protocol ? { protocol: params.protocol } : {}),
-          ...(params.baseUrl?.trim() ? { baseUrl: params.baseUrl.trim() } : {}),
-          ...(params.apiKey?.trim() ? { apiKey: params.apiKey.trim() } : {}),
-        }),
+  const isRelay = isCustomRelayProviderId(params.providerId);
+  const result = await hubMutate<Partial<ManagedProviderModelsResponse>>(
+    '/api/managed/providers/models',
+    {
+      method: 'POST',
+      json: {
+        provider: params.providerId,
+        providerId: params.providerId,
+        ...(isRelay ? { profileId: params.providerId } : {}),
+        ...(params.protocol ? { protocol: params.protocol } : {}),
+        ...(params.baseUrl?.trim() ? { baseUrl: params.baseUrl.trim() } : {}),
+        ...(params.apiKey?.trim() ? { apiKey: params.apiKey.trim() } : {}),
       },
       fetchImpl,
-    );
-    const data = (await res
-      .json()
-      .catch(() => ({ ok: false }))) as Partial<ManagedProviderModelsResponse>;
-    if (!res.ok || data.ok === false) {
-      return {
-        ok: false,
-        models: [...(snapshot.discoveredModelsByProvider[params.providerId] ?? [])],
-        error: data.error || `HTTP ${res.status}`,
-      };
-    }
-    const recorded = recordDiscoveredManagedModels(
-      params.providerId,
-      data.models,
-      data.modelInfos,
-    );
-    return { ok: true, models: [...recorded] };
-  } catch (err) {
+    },
+  );
+  if (!result.ok) {
     return {
       ok: false,
       models: [...(snapshot.discoveredModelsByProvider[params.providerId] ?? [])],
-      error: err instanceof Error ? err.message : String(err),
+      error: result.error,
     };
   }
+  const recorded = recordDiscoveredManagedModels(
+    params.providerId,
+    result.data.models,
+    result.data.modelInfos,
+  );
+  return { ok: true, models: [...recorded] };
 }
 
 export async function quickSwitchManagedModel(
@@ -951,30 +939,19 @@ export async function quickSwitchManagedModel(
     },
   }));
 
-  try {
-    const res = await hubFetch(
-      '/api/managed/providers/config',
-      {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      },
+  const result = await hubMutate<{ ok?: boolean; error?: string }>(
+    '/api/managed/providers/config',
+    {
+      method: 'PUT',
+      json: payload,
       fetchImpl,
-    );
-    const data = (await res.json().catch(() => ({ ok: false }))) as {
-      ok?: boolean;
-      error?: string;
-    };
-    if (!res.ok || data.ok === false) {
-      await refreshManagedStatus(fetchImpl);
-      return { ok: false, error: data.error || `HTTP ${res.status}` };
-    }
-    await refreshManagedStatus(fetchImpl);
-    return { ok: true };
-  } catch (err) {
-    await refreshManagedStatus(fetchImpl);
-    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    },
+  );
+  await refreshManagedStatus(fetchImpl);
+  if (!result.ok) {
+    return { ok: false, error: result.error };
   }
+  return { ok: true };
 }
 
 export async function removeManagedProvider(
@@ -982,66 +959,51 @@ export async function removeManagedProvider(
   opts?: { authKind?: ManagedAuthKind },
   fetchImpl?: typeof fetch,
 ): Promise<{ ok: boolean; error?: string }> {
-  try {
-    const isOAuth =
-      opts?.authKind === 'oauth' || providerId === 'codex' || providerId === 'grok';
-    if (isOAuth) {
-      const res = await hubFetch(
-        '/api/managed/oauth/logout',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ providerId, provider: providerId }),
-        },
-        fetchImpl,
-      );
-      if (!res.ok) {
-        return { ok: false, error: `HTTP ${res.status}` };
-      }
-      await refreshManagedStatus(fetchImpl);
-      return { ok: true };
-    }
-
-    let res = await hubFetch(
-      `/api/managed/providers/${encodeURIComponent(providerId)}`,
-      { method: 'DELETE' },
+  const isOAuth =
+    opts?.authKind === 'oauth' || providerId === 'codex' || providerId === 'grok';
+  if (isOAuth) {
+    const result = await hubMutate('/api/managed/oauth/logout', {
+      method: 'POST',
+      json: { providerId, provider: providerId },
       fetchImpl,
-    );
-    if (res.status === 404 && isCustomRelayProviderId(providerId)) {
-      res = await hubFetch(
-        `/api/managed/providers/profiles/${encodeURIComponent(providerId)}`,
-        { method: 'DELETE' },
-        fetchImpl,
-      );
+    });
+    if (!result.ok) {
+      return { ok: false, error: result.error };
     }
-    if (res.status === 404) {
-      res = await hubFetch(
-        '/api/managed/providers/config',
-        {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            provider: providerId,
-            providerId,
-            clearApiKey: true,
-          }),
-        },
-        fetchImpl,
-      );
-    }
-    const data = (await res.json().catch(() => ({ ok: res.ok }))) as {
-      ok?: boolean;
-      error?: string;
-    };
-    if (!res.ok || data.ok === false) {
-      return { ok: false, error: data.error || `HTTP ${res.status}` };
-    }
-    await refreshManagedProviders(fetchImpl);
     await refreshManagedStatus(fetchImpl);
     return { ok: true };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
+
+  let result = await hubMutate<{ ok?: boolean; error?: string }>(
+    `/api/managed/providers/${encodeURIComponent(providerId)}`,
+    { method: 'DELETE', fetchImpl },
+  );
+  if (!result.ok && result.status === 404 && isCustomRelayProviderId(providerId)) {
+    result = await hubMutate<{ ok?: boolean; error?: string }>(
+      `/api/managed/providers/profiles/${encodeURIComponent(providerId)}`,
+      { method: 'DELETE', fetchImpl },
+    );
+  }
+  if (!result.ok && result.status === 404) {
+    result = await hubMutate<{ ok?: boolean; error?: string }>(
+      '/api/managed/providers/config',
+      {
+        method: 'PUT',
+        json: {
+          provider: providerId,
+          providerId,
+          clearApiKey: true,
+        },
+        fetchImpl,
+      },
+    );
+  }
+  if (!result.ok) {
+    return { ok: false, error: result.error };
+  }
+  await refreshManagedProviders(fetchImpl);
+  await refreshManagedStatus(fetchImpl);
+  return { ok: true };
 }
 
 export async function fetchManagedSessionDetail(
@@ -1301,43 +1263,34 @@ export async function createManagedSession(
   title?: string,
   fetchImpl?: typeof fetch,
 ): Promise<ManagedSessionSummary | null> {
-  try {
-    const res = await hubFetch(
-      '/api/managed/sessions',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(title?.trim() ? { title: title.trim() } : {}),
-      },
-      fetchImpl,
-    );
-    if (!res.ok) return null;
-    const data = (await res.json()) as {
-      ok?: boolean;
-      session?: ManagedSessionDetail | ManagedSessionSummary;
-    };
-    const created = data.session ?? null;
-    if (!created) return null;
-    const detail: ManagedSessionDetail = {
-      ...created,
-      messages: 'messages' in created && Array.isArray(created.messages) ? created.messages : [],
-    };
-    setSnapshot((prev) => ({
-      ...prev,
-      sessions: upsertSessionSummary(prev.sessions, created),
-      selectedSessionId: created.id,
-      stageSessionId: created.id,
-      stageDismissedUpdatedAt: null,
-      activeSession: created,
-      sessionDetails: {
-        ...prev.sessionDetails,
-        [created.id]: detail,
-      },
-    }));
-    return created;
-  } catch {
-    return null;
-  }
+  const result = await hubMutate<{
+    ok?: boolean;
+    session?: ManagedSessionDetail | ManagedSessionSummary;
+  }>('/api/managed/sessions', {
+    method: 'POST',
+    json: title?.trim() ? { title: title.trim() } : {},
+    fetchImpl,
+  });
+  if (!result.ok) return null;
+  const created = result.data.session ?? null;
+  if (!created) return null;
+  const detail: ManagedSessionDetail = {
+    ...created,
+    messages: 'messages' in created && Array.isArray(created.messages) ? created.messages : [],
+  };
+  setSnapshot((prev) => ({
+    ...prev,
+    sessions: upsertSessionSummary(prev.sessions, created),
+    selectedSessionId: created.id,
+    stageSessionId: created.id,
+    stageDismissedUpdatedAt: null,
+    activeSession: created,
+    sessionDetails: {
+      ...prev.sessionDetails,
+      [created.id]: detail,
+    },
+  }));
+  return created;
 }
 
 async function patchManagedSession(
@@ -1354,65 +1307,53 @@ async function patchManagedSession(
   ) => ManagedSessionDetail,
 ): Promise<ManagedSessionSummary | null> {
   if (!id) return null;
-  try {
-    const res = await hubFetch(
-      `/api/managed/sessions/${encodeURIComponent(id)}`,
-      {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      },
-      fetchImpl,
-    );
-    if (res.status === 401) {
-      requestMcpViewerTokenRefresh();
-      return null;
-    }
-    if (!res.ok) return null;
-    const data = (await res.json().catch(() => ({ ok: true }))) as
-      | { ok?: boolean; session?: ManagedSessionSummary | ManagedSessionDetail }
-      | ManagedSessionSummary;
-    if ('ok' in data && data.ok === false) return null;
+  const result = await hubMutate<
+    { ok?: boolean; session?: ManagedSessionSummary | ManagedSessionDetail } | ManagedSessionSummary
+  >(`/api/managed/sessions/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    json: body,
+    fetchImpl,
+    refreshTokenOn401: true,
+  });
+  if (!result.ok) return null;
+  const data = result.data;
 
-    const serverSession =
-      'session' in data && data.session
-        ? data.session
-        : 'id' in data && typeof data.id === 'string'
-          ? (data as ManagedSessionSummary)
-          : null;
+  const serverSession =
+    'session' in data && data.session
+      ? data.session
+      : 'id' in data && typeof data.id === 'string'
+        ? (data as ManagedSessionSummary)
+        : null;
 
-    let resolved: ManagedSessionSummary | null = null;
-    setSnapshot((prev) => {
-      const existing =
-        prev.sessions.find((s) => s.id === id) ??
-        (prev.activeSession?.id === id ? prev.activeSession : null);
-      const updated = mergeSession(existing, serverSession);
-      if (!updated) return prev;
-      resolved = updated;
-      const existingDetail = prev.sessionDetails[id];
-      return {
-        ...prev,
-        sessions: upsertSessionSummary(prev.sessions, updated),
-        activeSession: prev.activeSession?.id === id ? updated : prev.activeSession,
-        sessionDetails: existingDetail
-          ? {
-              ...prev.sessionDetails,
-              [id]: mergeDetail
-                ? mergeDetail(existingDetail, updated)
-                : {
-                    ...existingDetail,
-                    ...updated,
-                    messages: existingDetail.messages,
-                  },
-            }
-          : prev.sessionDetails,
-      };
-    });
+  let resolved: ManagedSessionSummary | null = null;
+  setSnapshot((prev) => {
+    const existing =
+      prev.sessions.find((s) => s.id === id) ??
+      (prev.activeSession?.id === id ? prev.activeSession : null);
+    const updated = mergeSession(existing, serverSession);
+    if (!updated) return prev;
+    resolved = updated;
+    const existingDetail = prev.sessionDetails[id];
+    return {
+      ...prev,
+      sessions: upsertSessionSummary(prev.sessions, updated),
+      activeSession: prev.activeSession?.id === id ? updated : prev.activeSession,
+      sessionDetails: existingDetail
+        ? {
+            ...prev.sessionDetails,
+            [id]: mergeDetail
+              ? mergeDetail(existingDetail, updated)
+              : {
+                  ...existingDetail,
+                  ...updated,
+                  messages: existingDetail.messages,
+                },
+          }
+        : prev.sessionDetails,
+    };
+  });
 
-    return resolved;
-  } catch {
-    return null;
-  }
+  return resolved;
 }
 
 export async function renameManagedSession(
@@ -1472,46 +1413,41 @@ export async function deleteManagedSession(
   fetchImpl?: typeof fetch,
 ): Promise<boolean> {
   if (!id) return false;
-  try {
-    const res = await hubFetch(
-      `/api/managed/sessions/${encodeURIComponent(id)}`,
-      { method: 'DELETE' },
-      fetchImpl,
-    );
-    if (!res.ok) return false;
-    hydratedSessionIds.delete(id);
-    sharedThreadStateLedger.broadcastReset(id);
-    setSnapshot((prev) => {
-      const remaining = prev.sessions.filter((s) => s.id !== id);
-      const nextDetails = { ...prev.sessionDetails };
-      delete nextDetails[id];
-      const nextStreaming = { ...prev.streamingBySession };
-      delete nextStreaming[id];
-      const nextHeartbeats = { ...prev.heartbeatsBySession };
-      delete nextHeartbeats[id];
-      const nextSidecar = { ...prev.sidecarBySession };
-      delete nextSidecar[id];
-      return {
-        ...prev,
-        sessions: remaining,
-        sessionDetails: nextDetails,
-        streamingBySession: nextStreaming,
-        heartbeatsBySession: nextHeartbeats,
-        sidecarBySession: nextSidecar,
-        selectedSessionId:
-          prev.selectedSessionId === id ? (remaining[0]?.id ?? null) : prev.selectedSessionId,
-        mainSessionId:
-          prev.mainSessionId === id
-            ? (remaining.find((s) => s.sessionKind === 'main')?.id ?? null)
-            : prev.mainSessionId,
-        stageSessionId: prev.stageSessionId === id ? null : prev.stageSessionId,
-        activeSession: prev.activeSession?.id === id ? (remaining[0] ?? null) : prev.activeSession,
-      };
-    });
-    return true;
-  } catch {
-    return false;
-  }
+  const result = await hubMutate(`/api/managed/sessions/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    fetchImpl,
+  });
+  if (!result.ok) return false;
+  hydratedSessionIds.delete(id);
+  sharedThreadStateLedger.broadcastReset(id);
+  setSnapshot((prev) => {
+    const remaining = prev.sessions.filter((s) => s.id !== id);
+    const nextDetails = { ...prev.sessionDetails };
+    delete nextDetails[id];
+    const nextStreaming = { ...prev.streamingBySession };
+    delete nextStreaming[id];
+    const nextHeartbeats = { ...prev.heartbeatsBySession };
+    delete nextHeartbeats[id];
+    const nextSidecar = { ...prev.sidecarBySession };
+    delete nextSidecar[id];
+    return {
+      ...prev,
+      sessions: remaining,
+      sessionDetails: nextDetails,
+      streamingBySession: nextStreaming,
+      heartbeatsBySession: nextHeartbeats,
+      sidecarBySession: nextSidecar,
+      selectedSessionId:
+        prev.selectedSessionId === id ? (remaining[0]?.id ?? null) : prev.selectedSessionId,
+      mainSessionId:
+        prev.mainSessionId === id
+          ? (remaining.find((s) => s.sessionKind === 'main')?.id ?? null)
+          : prev.mainSessionId,
+      stageSessionId: prev.stageSessionId === id ? null : prev.stageSessionId,
+      activeSession: prev.activeSession?.id === id ? (remaining[0] ?? null) : prev.activeSession,
+    };
+  });
+  return true;
 }
 
 export interface ManagedPromptImageAttachment {
@@ -1663,25 +1599,8 @@ export async function askManagedSession(
 
   try {
     if (isNewSession) {
-      const createRes = await hubFetch(
-        '/api/managed/sessions',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            ask: {
-              text,
-              ...(images ? { images } : {}),
-              ...(opts?.includeStageFrame !== undefined
-                ? { includeStageFrame: opts.includeStageFrame }
-                : {}),
-            },
-          }),
-        },
-        fetchImpl,
-      );
-
-      const createPayload = (await createRes.json().catch(() => ({}))) as {
+      let createErrorPayload: Record<string, unknown> | null = null;
+      const createResult = await hubMutate<{
         ok?: boolean;
         accepted?: boolean;
         error?: string;
@@ -1690,11 +1609,42 @@ export async function askManagedSession(
         answer?: string;
         durationMs?: number;
         session?: ManagedSessionDetail | ManagedSessionSummary;
-      };
+      }>('/api/managed/sessions', {
+        method: 'POST',
+        json: {
+          ask: {
+            text,
+            ...(images ? { images } : {}),
+            ...(opts?.includeStageFrame !== undefined
+              ? { includeStageFrame: opts.includeStageFrame }
+              : {}),
+          },
+        },
+        fetchImpl,
+        onErrorPayload: (record) => {
+          createErrorPayload = record;
+        },
+      });
 
-      const created = createPayload.session ?? null;
-      if (!createRes.ok || createPayload.ok === false || !created) {
-        applyAskPayload(optimisticSessionId, createPayload, false, createRes.status);
+      const createPayload = createResult.ok
+        ? createResult.data
+        : ({
+            ...(createErrorPayload ?? {}),
+            error: createResult.error,
+          } as {
+            ok?: boolean;
+            accepted?: boolean;
+            error?: string;
+            queryId?: string;
+            question?: string;
+            answer?: string;
+            durationMs?: number;
+            session?: ManagedSessionDetail | ManagedSessionSummary;
+          });
+
+      const created = createResult.ok ? (createPayload.session ?? null) : null;
+      if (!createResult.ok || !created) {
+        applyAskPayload(optimisticSessionId, createPayload, false, createResult.status);
         return null;
       }
 
@@ -1737,36 +1687,48 @@ export async function askManagedSession(
         typeof createPayload.answer === 'string' ||
         typeof createPayload.queryId === 'string';
       if (handledInline) {
-        return applyAskPayload(realId, createPayload, createRes.ok, createRes.status);
+        return applyAskPayload(realId, createPayload, true, createResult.status);
       }
     }
 
-    const res = await hubFetch(
-      `/api/managed/sessions/${encodeURIComponent(targetId!)}/ask`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          text,
-          ...(images ? { images } : {}),
-          ...(opts?.includeStageFrame !== undefined
-            ? { includeStageFrame: opts.includeStageFrame }
-            : {}),
-        }),
-      },
-      fetchImpl,
-    );
-
-    const payload = (await res.json().catch(() => ({}))) as {
+    let askErrorPayload: Record<string, unknown> | null = null;
+    const askResult = await hubMutate<{
       ok?: boolean;
       error?: string;
       queryId?: string;
       question?: string;
       answer?: string;
       durationMs?: number;
-    };
+    }>(`/api/managed/sessions/${encodeURIComponent(targetId!)}/ask`, {
+      method: 'POST',
+      json: {
+        text,
+        ...(images ? { images } : {}),
+        ...(opts?.includeStageFrame !== undefined
+          ? { includeStageFrame: opts.includeStageFrame }
+          : {}),
+      },
+      fetchImpl,
+      onErrorPayload: (record) => {
+        askErrorPayload = record;
+      },
+    });
 
-    return applyAskPayload(targetId!, payload, res.ok, res.status);
+    const payload = askResult.ok
+      ? askResult.data
+      : ({
+          ...(askErrorPayload ?? {}),
+          error: askResult.error,
+        } as {
+          ok?: boolean;
+          error?: string;
+          queryId?: string;
+          question?: string;
+          answer?: string;
+          durationMs?: number;
+        });
+
+    return applyAskPayload(targetId!, payload, askResult.ok, askResult.status);
   } catch (err) {
     const errText = err instanceof Error ? err.message : String(err);
     const errTargetId = targetId ?? optimisticSessionId;
@@ -2033,23 +1995,7 @@ export async function sendManagedPrompt(
     }
 
     if (isCreatingNewSession) {
-      const createRes = await hubFetch(
-        '/api/managed/sessions',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            prompt: {
-              text,
-              mode,
-              ...(images ? { images } : {}),
-            },
-          }),
-        },
-        fetchImpl,
-      );
-
-      const createPayload = (await createRes.json().catch(() => ({}))) as {
+      const createResult = await hubMutate<{
         ok?: boolean;
         accepted?: boolean;
         mode?: string;
@@ -2058,15 +2004,28 @@ export async function sendManagedPrompt(
         error?: string;
         session?: ManagedSessionDetail | ManagedSessionSummary;
         userMessage?: ManagedMessage;
-      };
+      }>('/api/managed/sessions', {
+        method: 'POST',
+        json: {
+          prompt: {
+            text,
+            mode,
+            ...(images ? { images } : {}),
+          },
+        },
+        fetchImpl,
+      });
 
-      if (!createRes.ok || createPayload.ok === false || !createPayload.session) {
-        const errText = createPayload.error || (createRes.ok ? 'Unable to create session' : `HTTP ${createRes.status}`);
+      if (!createResult.ok || !createResult.data.session) {
+        const errText = !createResult.ok
+          ? createResult.error
+          : createResult.data.error || 'Unable to create session';
         rollbackOptimisticRun(errText);
         return null;
       }
+      const createPayload = createResult.data;
 
-      const created = createPayload.session;
+      const created = createPayload.session!;
       const realId = created.id;
       targetId = realId;
       const isCreateQueued = createPayload.mode === 'queued' || createPayload.queued === true;
@@ -2153,21 +2112,7 @@ export async function sendManagedPrompt(
       }
     }
 
-    const res = await hubFetch(
-      `/api/managed/sessions/${encodeURIComponent(targetId!)}/prompt`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          text,
-          mode,
-          ...(images ? { images } : {}),
-        }),
-      },
-      fetchImpl,
-    );
-
-    const payload = (await res.json().catch(() => ({}))) as {
+    const promptResult = await hubMutate<{
       ok?: boolean;
       mode?: string;
       queued?: boolean;
@@ -2175,13 +2120,21 @@ export async function sendManagedPrompt(
       error?: string;
       session?: ManagedSessionDetail | ManagedSessionSummary;
       userMessage?: ManagedMessage;
-    };
+    }>(`/api/managed/sessions/${encodeURIComponent(targetId!)}/prompt`, {
+      method: 'POST',
+      json: {
+        text,
+        mode,
+        ...(images ? { images } : {}),
+      },
+      fetchImpl,
+    });
 
-    if (!res.ok || payload.ok === false) {
-      const errText = payload.error || `HTTP ${res.status}`;
-      rollbackOptimisticRun(errText);
+    if (!promptResult.ok) {
+      rollbackOptimisticRun(promptResult.error);
       return null;
     }
+    const payload = promptResult.data;
 
     const isPromptQueued = payload.mode === 'queued' || payload.queued === true;
     if (isPromptQueued && !payload.task) {
@@ -2322,59 +2275,49 @@ export async function steerManagedSession(
 
   setSnapshot((prev) => (prev.lastError ? { ...prev, lastError: null } : prev));
 
-  try {
-    const res = await hubFetch(
-      `/api/managed/sessions/${encodeURIComponent(targetId)}/steer`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text }),
-      },
-      opts?.fetchImpl,
-    );
-    if (!res.ok) {
-      const data = (await res.json().catch(() => null)) as { error?: string } | null;
-      setSnapshot((prev) => ({
-        ...prev,
-        lastError: data?.error || `HTTP ${res.status}`,
-      }));
-      return false;
-    }
-    const now = Date.now();
-    setSnapshot((prev) => {
-      const existingDetail = prev.sessionDetails[targetId];
-      if (!existingDetail) return prev.lastError ? { ...prev, lastError: null } : prev;
-      return {
-        ...prev,
-        lastError: null,
-        sessionDetails: {
-          ...prev.sessionDetails,
-          [targetId]: {
-            ...existingDetail,
-            updatedAt: now,
-            messages: [
-              ...existingDetail.messages,
-              {
-                id: `local_steer_${now}`,
-                sessionId: targetId,
-                role: 'user',
-                text,
-                mode: 'steer',
-                createdAt: now,
-              },
-            ],
-          },
-        },
-      };
-    });
-    return true;
-  } catch (err) {
+  const result = await hubMutate(
+    `/api/managed/sessions/${encodeURIComponent(targetId)}/steer`,
+    {
+      method: 'POST',
+      json: { text },
+      fetchImpl: opts?.fetchImpl,
+    },
+  );
+  if (!result.ok) {
     setSnapshot((prev) => ({
       ...prev,
-      lastError: err instanceof Error ? err.message : String(err),
+      lastError: result.error,
     }));
     return false;
   }
+  const now = Date.now();
+  setSnapshot((prev) => {
+    const existingDetail = prev.sessionDetails[targetId];
+    if (!existingDetail) return prev.lastError ? { ...prev, lastError: null } : prev;
+    return {
+      ...prev,
+      lastError: null,
+      sessionDetails: {
+        ...prev.sessionDetails,
+        [targetId]: {
+          ...existingDetail,
+          updatedAt: now,
+          messages: [
+            ...existingDetail.messages,
+            {
+              id: `local_steer_${now}`,
+              sessionId: targetId,
+              role: 'user',
+              text,
+              mode: 'steer',
+              createdAt: now,
+            },
+          ],
+        },
+      },
+    };
+  });
+  return true;
 }
 
 export async function cancelManagedSession(
@@ -2387,50 +2330,45 @@ export async function cancelManagedSession(
     snapshot.selectedSessionId;
   if (!targetId) return false;
 
-  try {
-    const res = await hubFetch(
-      `/api/managed/sessions/${encodeURIComponent(targetId)}/cancel`,
-      { method: 'POST' },
-      opts?.fetchImpl,
-    );
-    if (!res.ok) return false;
-    setSnapshot((prev) => {
-      const nextStreaming = { ...prev.streamingBySession };
-      delete nextStreaming[targetId];
-      const existing = prev.sessions.find((s) => s.id === targetId);
-      const updated = existing
-        ? {
-            ...existing,
+  const result = await hubMutate(
+    `/api/managed/sessions/${encodeURIComponent(targetId)}/cancel`,
+    { method: 'POST', fetchImpl: opts?.fetchImpl },
+  );
+  if (!result.ok) return false;
+  setSnapshot((prev) => {
+    const nextStreaming = { ...prev.streamingBySession };
+    delete nextStreaming[targetId];
+    const existing = prev.sessions.find((s) => s.id === targetId);
+    const updated = existing
+      ? {
+          ...existing,
+          status: 'cancelled' as const,
+          pendingQuestion: null,
+          updatedAt: Date.now(),
+        }
+      : null;
+    const existingDetail = prev.sessionDetails[targetId];
+    const nextSessionDetails = existingDetail
+      ? {
+          ...prev.sessionDetails,
+          [targetId]: {
+            ...existingDetail,
             status: 'cancelled' as const,
             pendingQuestion: null,
-            updatedAt: Date.now(),
-          }
-        : null;
-      const existingDetail = prev.sessionDetails[targetId];
-      const nextSessionDetails = existingDetail
-        ? {
-            ...prev.sessionDetails,
-            [targetId]: {
-              ...existingDetail,
-              status: 'cancelled' as const,
-              pendingQuestion: null,
-              updatedAt: updated?.updatedAt ?? Date.now(),
-            },
-          }
-        : prev.sessionDetails;
-      return {
-        ...prev,
-        streamingBySession: nextStreaming,
-        sessions: updated ? upsertSessionSummary(prev.sessions, updated) : prev.sessions,
-        activeSession:
-          prev.activeSession?.id === targetId && updated ? updated : prev.activeSession,
-        sessionDetails: nextSessionDetails,
-      };
-    });
-    return true;
-  } catch {
-    return false;
-  }
+            updatedAt: updated?.updatedAt ?? Date.now(),
+          },
+        }
+      : prev.sessionDetails;
+    return {
+      ...prev,
+      streamingBySession: nextStreaming,
+      sessions: updated ? upsertSessionSummary(prev.sessions, updated) : prev.sessions,
+      activeSession:
+        prev.activeSession?.id === targetId && updated ? updated : prev.activeSession,
+      sessionDetails: nextSessionDetails,
+    };
+  });
+  return true;
 }
 
 export async function answerManagedQuestionWithResult(
@@ -2761,35 +2699,26 @@ async function mutateManagedListItem<TItem, TPayload extends { ok?: boolean; err
   applyItem: (prev: ManagedAgentSnapshot, item: TItem) => Partial<ManagedAgentSnapshot>,
   fetchImpl?: typeof fetch,
 ): Promise<TItem | null> {
-  try {
-    const res = await hubFetch(
-      url,
-      {
-        method,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      },
-      fetchImpl,
-    );
-    const data = (await res.json().catch(() => ({}))) as TPayload;
-    const item = extractItem(data);
-    if (!res.ok || data.ok === false || !item) {
-      setSnapshot((prev) => ({ ...prev, lastError: data.error || `HTTP ${res.status}` }));
-      return null;
-    }
-    setSnapshot((prev) => ({
-      ...prev,
-      lastError: null,
-      ...applyItem(prev, item),
-    }));
-    return item;
-  } catch (err) {
-    setSnapshot((prev) => ({
-      ...prev,
-      lastError: err instanceof Error ? err.message : String(err),
-    }));
+  const result = await hubMutate<TPayload>(url, {
+    method,
+    json: body,
+    fetchImpl,
+  });
+  if (!result.ok) {
+    setSnapshot((prev) => ({ ...prev, lastError: result.error }));
     return null;
   }
+  const item = extractItem(result.data);
+  if (!item) {
+    setSnapshot((prev) => ({ ...prev, lastError: result.data.error || `HTTP ${result.status}` }));
+    return null;
+  }
+  setSnapshot((prev) => ({
+    ...prev,
+    lastError: null,
+    ...applyItem(prev, item),
+  }));
+  return item;
 }
 
 async function deleteManagedListItem(
@@ -2797,17 +2726,13 @@ async function deleteManagedListItem(
   applyDelete: (prev: ManagedAgentSnapshot) => Partial<ManagedAgentSnapshot>,
   fetchImpl?: typeof fetch,
 ): Promise<boolean> {
-  try {
-    const res = await hubFetch(url, { method: 'DELETE' }, fetchImpl);
-    if (!res.ok) return false;
-    setSnapshot((prev) => ({
-      ...prev,
-      ...applyDelete(prev),
-    }));
-    return true;
-  } catch {
-    return false;
-  }
+  const result = await hubMutate(url, { method: 'DELETE', fetchImpl });
+  if (!result.ok) return false;
+  setSnapshot((prev) => ({
+    ...prev,
+    ...applyDelete(prev),
+  }));
+  return true;
 }
 
 async function enqueueManagedTask(
@@ -2970,30 +2895,23 @@ async function mutateDesktopSessionLifecycle(
   action: 'close' | 'reopen',
   fetchImpl?: typeof fetch,
 ): Promise<ManagedSessionSummary | null> {
-  try {
-    const res = await hubFetch(
-      `/api/managed/sessions/${encodeURIComponent(sessionId)}/desktop`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action }),
-      },
+  const result = await hubMutate<{ ok?: boolean; session?: ManagedSessionSummary }>(
+    `/api/managed/sessions/${encodeURIComponent(sessionId)}/desktop`,
+    {
+      method: 'POST',
+      json: { action },
       fetchImpl,
-    );
-    if (!res.ok) return null;
-    const data = (await res.json()) as { ok?: boolean; session?: ManagedSessionSummary };
-    if (data.ok && data.session) {
-      const updated = data.session;
-      setSnapshot((prev) => ({
-        ...prev,
-        sessions: upsertSessionSummary(prev.sessions, updated),
-      }));
-      return updated;
-    }
-    return null;
-  } catch {
-    return null;
+    },
+  );
+  if (result.ok && result.data.ok && result.data.session) {
+    const updated = result.data.session;
+    setSnapshot((prev) => ({
+      ...prev,
+      sessions: upsertSessionSummary(prev.sessions, updated),
+    }));
+    return updated;
   }
+  return null;
 }
 
 async function interactWithManagedHi0(
@@ -3094,23 +3012,7 @@ async function interactWithManagedHi0(
     };
   });
   try {
-    const res = await hubFetch(
-      '/api/managed/interact',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          text,
-          activeSessionId: opts?.activeSessionId ?? null,
-          channel: opts?.channel ?? 'orb',
-          ...(opts?.mode ? { mode: opts.mode } : {}),
-          ...(opts?.images && opts.images.length > 0 ? { images: opts.images } : {}),
-          ...(opts?.forceNewDesktop === true ? { forceNewDesktop: true } : {}),
-        }),
-      },
-      fetchImpl,
-    );
-    const data = (await res.json().catch(() => null)) as {
+    const result = await hubMutate<{
       ok?: boolean;
       error?: string;
       routedTo?: 'main' | 'new_task_desktop' | 'active_task_desktop';
@@ -3119,17 +3021,29 @@ async function interactWithManagedHi0(
       createdDesktop?: boolean;
       session?: ManagedSessionDetail | ManagedSessionSummary;
       userMessage?: ManagedMessage;
-    } | null;
-    if (!res.ok || !data?.ok || !data.desktopSessionId) {
+    }>('/api/managed/interact', {
+      method: 'POST',
+      json: {
+        text,
+        activeSessionId: opts?.activeSessionId ?? null,
+        channel: opts?.channel ?? 'orb',
+        ...(opts?.mode ? { mode: opts.mode } : {}),
+        ...(opts?.images && opts.images.length > 0 ? { images: opts.images } : {}),
+        ...(opts?.forceNewDesktop === true ? { forceNewDesktop: true } : {}),
+      },
+      fetchImpl,
+    });
+    if (!result.ok || !result.data.ok || !result.data.desktopSessionId) {
       rollbackOptimisticDrawerMessage();
       setSnapshot((prev) => ({
         ...prev,
         sending: false,
-        lastError: data?.error || `HTTP ${res.status}`,
+        lastError: !result.ok ? result.error : result.data.error || `HTTP ${result.status}`,
       }));
       return null;
     }
-    const desktopId = data.desktopSessionId;
+    const data = result.data;
+    const desktopId = result.data.desktopSessionId;
     const resolvedMainId =
       data.mainSessionId || (data.routedTo === 'main' ? desktopId : null);
     const sess = data.session ?? null;

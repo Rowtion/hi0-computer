@@ -263,6 +263,7 @@ import {
   requestMcpViewerTokenRefresh,
   updateMcpViewerToken,
 } from './lib/hub-auth';
+import { hubMutate } from './lib/hub-mutation';
 import {
   appendActivityChunk,
   applyActivityDone,
@@ -643,11 +644,10 @@ export function App() {
       remoteThemeSyncRef.current = false;
       return;
     }
-    void hubFetch('/api/system/theme', {
+    void hubMutate('/api/system/theme', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ theme, preference: themePreference }),
-    }).catch(() => null);
+      json: { theme, preference: themePreference },
+    });
   }, [theme, themePreference, vmRunning, waylandReady, mcpEmbedMode]);
 
   // Unified desktop window z-index allocator shared by Wayland windows, Chromium, and First-Party Native Apps.
@@ -2079,23 +2079,17 @@ export function App() {
       const sent = sendControl({ type: 'control.takeover', clientId: consoleClientId, locked });
       if (!sent) {
         void (async () => {
-          try {
-            const res = await hubFetch('/api/control/takeover', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ clientId: consoleClientId, locked }),
-            });
-            const data = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
-            if (!res.ok || data?.ok === false) {
-              setHubControlPatch(prevControl);
-              notifyWarning(
-                t('feedback.agentControlFailed'),
-                data?.error ?? t('desktop.error.serviceUnavailable'),
-              );
-            }
-          } catch {
+          const res = await hubMutate('/api/control/takeover', {
+            method: 'POST',
+            json: { clientId: consoleClientId, locked },
+            fallbackError: t('desktop.error.serviceUnavailable'),
+          });
+          if (!res.ok) {
             setHubControlPatch(prevControl);
-            notifyWarning(t('feedback.agentControlFailed'), t('desktop.error.serviceUnavailable'));
+            notifyWarning(
+              t('feedback.agentControlFailed'),
+              res.status === 0 ? t('desktop.error.serviceUnavailable') : res.error,
+            );
           }
         })();
       }
@@ -2115,21 +2109,16 @@ export function App() {
     });
     if (!sent) {
       void (async () => {
-        try {
-          const res = await hubFetch('/api/control/handback', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ clientId: consoleClientId }),
-          });
-          const data = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
-          if (!res.ok || data?.ok === false) {
-            notifyWarning(
-              t('feedback.agentControlFailed'),
-              data?.error ?? t('desktop.error.serviceUnavailable'),
-            );
-          }
-        } catch {
-          notifyWarning(t('feedback.agentControlFailed'), t('desktop.error.serviceUnavailable'));
+        const res = await hubMutate('/api/control/handback', {
+          method: 'POST',
+          json: { clientId: consoleClientId },
+          fallbackError: t('desktop.error.serviceUnavailable'),
+        });
+        if (!res.ok) {
+          notifyWarning(
+            t('feedback.agentControlFailed'),
+            res.status === 0 ? t('desktop.error.serviceUnavailable') : res.error,
+          );
         }
       })();
     }
@@ -2305,37 +2294,41 @@ export function App() {
       }
       return;
     }
-    try {
-      const res = await hubFetch('/api/workspace/open', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path: workspacePath }),
-      });
-      const body = (await res.json().catch(() => ({ ok: false }))) as {
-        ok?: boolean;
-        error?: string;
-      };
-      if (!res.ok || !body.ok) {
+    const res = await hubMutate<{ ok?: boolean; error?: string }>('/api/workspace/open', {
+      method: 'POST',
+      json: { path: workspacePath },
+      fallbackError: workspacePath,
+    });
+    if (!res.ok) {
+      if (res.status === 0) {
         pushDesktopToast({
           id: `open-out-err-${Date.now()}`,
-          title: t('desktop.output.openFailed'),
-          body: body.error ?? workspacePath,
+          title: t('desktop.error.serviceUnavailable'),
+          body: workspacePath,
           tone: 'warning',
           createdAt: new Date().toISOString(),
         });
-      } else {
-        setFocusedNativeApp(null);
+        return;
       }
-      await refreshStatus();
-    } catch {
       pushDesktopToast({
         id: `open-out-err-${Date.now()}`,
-        title: t('desktop.error.serviceUnavailable'),
-        body: workspacePath,
+        title: t('desktop.output.openFailed'),
+        body: res.error,
         tone: 'warning',
         createdAt: new Date().toISOString(),
       });
+    } else if (!res.data.ok) {
+      pushDesktopToast({
+        id: `open-out-err-${Date.now()}`,
+        title: t('desktop.output.openFailed'),
+        body: res.data.error ?? workspacePath,
+        tone: 'warning',
+        createdAt: new Date().toISOString(),
+      });
+    } else {
+      setFocusedNativeApp(null);
     }
+    await refreshStatus();
   }
 
   async function launchApp(id: RuntimeAppId) {
@@ -2389,62 +2382,24 @@ export function App() {
       }
     } else {
       markLaunching(id);
-      try {
-        const res = await hubFetch('/api/apps/launch', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ app: id }),
-        });
-        const body = (await res.json().catch(() => ({ ok: false }))) as {
-          ok?: boolean;
-          error?: string;
-          code?: string;
-          title?: string;
-          reason?: string;
-          suggestion?: string;
-          detectedAt?: number;
-        };
-        if (!res.ok || !body.ok) {
-          clearLaunching(id);
-          if (body.code === 'WAYLAND_INCOMPATIBLE') {
-            if (body.detectedAt) {
-              seenLaunchIssuesRef.current.add(`${id}:${body.detectedAt}`);
-            }
-            const label = body.title || (entry ? formatAppTitle(entry, locale) : id);
-            pushDesktopToast(
-              {
-                id: `launch-incompat-${Date.now()}`,
-                title: t('desktop.launch.waylandIncompatibleTitle', { label }),
-                body: t('desktop.launch.waylandIncompatibleReason'),
-                tone: 'warning',
-                createdAt: new Date().toISOString(),
-              },
-              11000,
-            );
-          } else {
-            const localizedLaunchError = body.error
-              ? formatUserError(body.error, {
-                  fallbackMessage: t('desktop.launch.launchFailed'),
-                  locale,
-                }).summary
-              : t('desktop.launch.launchFailed');
-            pushDesktopToast({
-              id: `launch-err-${Date.now()}`,
-              title: t('desktop.launch.openFailed', {
-                name: entry ? formatAppTitle(entry, locale) : id,
-              }),
-              body: localizedLaunchError,
-              tone: 'warning',
-              createdAt: new Date().toISOString(),
-            });
-          }
-        } else if (!entry?.preinstalled) {
-          window.setTimeout(() => {
-            void refreshStatus();
-          }, 2400);
-        }
-        await refreshStatus();
-      } catch {
+      let errRecord: Record<string, unknown> | null = null;
+      const res = await hubMutate<{
+        ok?: boolean;
+        error?: string;
+        code?: string;
+        title?: string;
+        reason?: string;
+        suggestion?: string;
+        detectedAt?: number;
+      }>('/api/apps/launch', {
+        method: 'POST',
+        json: { app: id },
+        fallbackError: t('desktop.launch.launchFailed'),
+        onErrorPayload: (record) => {
+          errRecord = record;
+        },
+      });
+      if (!res.ok && res.status === 0) {
         clearLaunching(id);
         pushDesktopToast({
           id: `launch-net-err-${Date.now()}`,
@@ -2455,7 +2410,54 @@ export function App() {
           tone: 'warning',
           createdAt: new Date().toISOString(),
         });
+        return;
       }
+      if (!res.ok || !res.data.ok) {
+        clearLaunching(id);
+        const body = (!res.ok ? errRecord : res.data) as {
+          error?: string;
+          code?: string;
+          title?: string;
+          detectedAt?: number;
+        } | null;
+        if (body?.code === 'WAYLAND_INCOMPATIBLE') {
+          if (body.detectedAt) {
+            seenLaunchIssuesRef.current.add(`${id}:${body.detectedAt}`);
+          }
+          const label = body.title || (entry ? formatAppTitle(entry, locale) : id);
+          pushDesktopToast(
+            {
+              id: `launch-incompat-${Date.now()}`,
+              title: t('desktop.launch.waylandIncompatibleTitle', { label }),
+              body: t('desktop.launch.waylandIncompatibleReason'),
+              tone: 'warning',
+              createdAt: new Date().toISOString(),
+            },
+            11000,
+          );
+        } else {
+          const localizedLaunchError = body?.error
+            ? formatUserError(body.error, {
+                fallbackMessage: t('desktop.launch.launchFailed'),
+                locale,
+              }).summary
+            : t('desktop.launch.launchFailed');
+          pushDesktopToast({
+            id: `launch-err-${Date.now()}`,
+            title: t('desktop.launch.openFailed', {
+              name: entry ? formatAppTitle(entry, locale) : id,
+            }),
+            body: localizedLaunchError,
+            tone: 'warning',
+            createdAt: new Date().toISOString(),
+          });
+        }
+      } else if (!entry?.preinstalled) {
+        window.setTimeout(() => {
+          void refreshStatus();
+        }, 2400);
+      }
+      await refreshStatus();
     }
   }
 
@@ -2497,17 +2499,29 @@ export function App() {
     if (uninstallingAppId === id) return;
     setUninstallingAppId(id);
     try {
-      const res = await hubFetch('/api/apps/uninstall', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ app: id }),
-      });
-      const data = (await res.json().catch(() => ({ ok: false }))) as {
+      let errText: string | undefined;
+      const res = await hubMutate<{
         ok?: boolean;
         apps?: GuestAppInfo[];
         error?: string;
-      };
-      if (res.ok && data.ok) {
+      }>('/api/apps/uninstall', {
+        method: 'POST',
+        json: { app: id },
+        onErrorPayload: (record) => {
+          if (typeof record?.error === 'string' && record.error) errText = record.error;
+        },
+      });
+      if (!res.ok && res.status === 0) {
+        pushDesktopToast({
+          id: `uninstall-net-err-${Date.now()}`,
+          title: t('menu.app.uninstall'),
+          body: t('desktop.error.serviceUnavailable'),
+          tone: 'warning',
+          createdAt: new Date().toISOString(),
+        });
+        return;
+      }
+      if (res.ok && res.data.ok) {
         setPinnedDockIds((prev) => {
           const next = prev.filter((itemId) => itemId !== id);
           try {
@@ -2517,31 +2531,24 @@ export function App() {
           }
           return next;
         });
-        if (Array.isArray(data.apps)) {
-          setHubApps(data.apps);
+        if (Array.isArray(res.data.apps)) {
+          setHubApps(res.data.apps);
         } else {
           await refreshStatus();
         }
       } else {
-        if (data.error) {
+        const message = res.ok ? res.data.error : errText;
+        if (message) {
           pushDesktopToast({
             id: `uninstall-err-${Date.now()}`,
             title: t('menu.app.uninstall'),
-            body: data.error,
+            body: message,
             tone: 'warning',
             createdAt: new Date().toISOString(),
           });
         }
         await refreshStatus();
       }
-    } catch {
-      pushDesktopToast({
-        id: `uninstall-net-err-${Date.now()}`,
-        title: t('menu.app.uninstall'),
-        body: t('desktop.error.serviceUnavailable'),
-        tone: 'warning',
-        createdAt: new Date().toISOString(),
-      });
     } finally {
       setUninstallingAppId(null);
     }
@@ -2551,29 +2558,31 @@ export function App() {
     if (!file) return;
     setUploadingWallpaper(true);
     try {
-      const res = await hubFetch('/api/wallpaper', {
+      const res = await hubMutate<WallpaperResponse & { error?: string }>('/api/wallpaper', {
         method: 'POST',
-        headers: {
-          'Content-Type': detectImageMime(file),
+        init: {
+          headers: {
+            'Content-Type': detectImageMime(file),
+          },
+          body: file,
         },
-        body: file,
+        fallbackError: t('desktop.error.serviceUnavailable'),
       });
-      const body = (await res.json().catch(() => ({ ok: false }))) as WallpaperResponse & {
-        error?: string;
-      };
-      if (!res.ok || !body.ok || !body.url) {
+      if (!res.ok || !res.data.ok || !res.data.url) {
         notifyWarning(
           t('feedback.wallpaperUploadFailed'),
-          body.error ?? t('desktop.error.serviceUnavailable'),
+          !res.ok
+            ? res.status === 0
+              ? t('desktop.error.serviceUnavailable')
+              : res.error
+            : (res.data.error ?? t('desktop.error.serviceUnavailable')),
         );
         return;
       }
-      const resolvedUrl = appendViewerTokenToUrl(body.url);
+      const resolvedUrl = appendViewerTokenToUrl(res.data.url);
       setCustomWallpaperUrl(resolvedUrl);
       syncCustomWallpaper(resolvedUrl);
       void selectWallpaper({ kind: 'custom' });
-    } catch {
-      notifyWarning(t('feedback.wallpaperUploadFailed'), t('desktop.error.serviceUnavailable'));
     } finally {
       setUploadingWallpaper(false);
     }
@@ -2583,37 +2592,36 @@ export function App() {
     const prevWallpaperUrl = customWallpaperUrl;
     setCustomWallpaperUrl(null);
     syncCustomWallpaper(null);
-    try {
-      const res = await hubFetch('/api/wallpaper', { method: 'DELETE' });
-      const data = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
-      if (!res.ok || data?.ok === false) {
-        setCustomWallpaperUrl(prevWallpaperUrl);
-        syncCustomWallpaper(prevWallpaperUrl);
-        notifyWarning(
-          t('feedback.wallpaperRemoveFailed'),
-          data?.error ?? t('desktop.error.serviceUnavailable'),
-        );
-      }
-    } catch {
+    const res = await hubMutate('/api/wallpaper', {
+      method: 'DELETE',
+      fallbackError: t('desktop.error.serviceUnavailable'),
+    });
+    if (!res.ok) {
       setCustomWallpaperUrl(prevWallpaperUrl);
       syncCustomWallpaper(prevWallpaperUrl);
-      notifyWarning(t('feedback.wallpaperRemoveFailed'), t('desktop.error.serviceUnavailable'));
+      notifyWarning(
+        t('feedback.wallpaperRemoveFailed'),
+        res.status === 0 ? t('desktop.error.serviceUnavailable') : res.error,
+      );
     }
   }
 
   async function handlePauseVm() {
     setPausing(true);
     try {
-      const res = await hubFetch('/api/session/pause', { method: 'POST' });
-      const data = (await res.json().catch(() => ({ ok: false }))) as {
-        ok?: boolean;
-        error?: string;
-      };
-      if (!res.ok || !data.ok) {
+      const res = await hubMutate<{ ok?: boolean; error?: string }>('/api/session/pause', {
+        method: 'POST',
+        fallbackError: t('desktop.error.serviceUnavailable'),
+      });
+      if (!res.ok || !res.data.ok) {
         pushDesktopToast({
           id: `pause-err-${Date.now()}`,
           title: t('settings.general.pauseFailed'),
-          body: data.error ?? t('desktop.error.serviceUnavailable'),
+          body: !res.ok
+            ? res.status === 0
+              ? t('desktop.error.serviceUnavailable')
+              : res.error
+            : (res.data.error ?? t('desktop.error.serviceUnavailable')),
           tone: 'warning',
           createdAt: new Date().toISOString(),
         });
@@ -2627,14 +2635,6 @@ export function App() {
         tone: 'info',
         createdAt: new Date().toISOString(),
       });
-    } catch {
-      pushDesktopToast({
-        id: `pause-net-err-${Date.now()}`,
-        title: t('settings.general.pauseFailed'),
-        body: t('desktop.error.serviceUnavailable'),
-        tone: 'warning',
-        createdAt: new Date().toISOString(),
-      });
     } finally {
       setPausing(false);
     }
@@ -2643,16 +2643,19 @@ export function App() {
   async function handleResumeVm() {
     setResuming(true);
     try {
-      const res = await hubFetch('/api/session/resume', { method: 'POST' });
-      const data = (await res.json().catch(() => ({ ok: false }))) as {
-        ok?: boolean;
-        error?: string;
-      };
-      if (!res.ok || !data.ok) {
+      const res = await hubMutate<{ ok?: boolean; error?: string }>('/api/session/resume', {
+        method: 'POST',
+        fallbackError: t('desktop.error.serviceUnavailable'),
+      });
+      if (!res.ok || !res.data.ok) {
         pushDesktopToast({
           id: `resume-err-${Date.now()}`,
           title: t('settings.general.resumeFailed'),
-          body: data.error ?? t('desktop.error.serviceUnavailable'),
+          body: !res.ok
+            ? res.status === 0
+              ? t('desktop.error.serviceUnavailable')
+              : res.error
+            : (res.data.error ?? t('desktop.error.serviceUnavailable')),
           tone: 'warning',
           createdAt: new Date().toISOString(),
         });
@@ -2666,14 +2669,6 @@ export function App() {
         tone: 'info',
         createdAt: new Date().toISOString(),
       });
-    } catch {
-      pushDesktopToast({
-        id: `resume-net-err-${Date.now()}`,
-        title: t('settings.general.resumeFailed'),
-        body: t('desktop.error.serviceUnavailable'),
-        tone: 'warning',
-        createdAt: new Date().toISOString(),
-      });
     } finally {
       setResuming(false);
     }
@@ -2682,16 +2677,19 @@ export function App() {
   async function handleRestartVm() {
     setRestarting(true);
     try {
-      const res = await hubFetch('/api/session/restart', { method: 'POST' });
-      const data = (await res.json().catch(() => ({ ok: false }))) as {
-        ok?: boolean;
-        error?: string;
-      };
-      if (!res.ok || !data.ok) {
+      const res = await hubMutate<{ ok?: boolean; error?: string }>('/api/session/restart', {
+        method: 'POST',
+        fallbackError: t('desktop.error.serviceUnavailable'),
+      });
+      if (!res.ok || !res.data.ok) {
         pushDesktopToast({
           id: `restart-err-${Date.now()}`,
           title: t('settings.general.restartFailed'),
-          body: data.error ?? t('desktop.error.serviceUnavailable'),
+          body: !res.ok
+            ? res.status === 0
+              ? t('desktop.error.serviceUnavailable')
+              : res.error
+            : (res.data.error ?? t('desktop.error.serviceUnavailable')),
           tone: 'warning',
           createdAt: new Date().toISOString(),
         });
@@ -2705,14 +2703,6 @@ export function App() {
         tone: 'info',
         createdAt: new Date().toISOString(),
       });
-    } catch {
-      pushDesktopToast({
-        id: `restart-net-err-${Date.now()}`,
-        title: t('settings.general.restartFailed'),
-        body: t('desktop.error.serviceUnavailable'),
-        tone: 'warning',
-        createdAt: new Date().toISOString(),
-      });
     } finally {
       setRestarting(false);
     }
@@ -2721,16 +2711,19 @@ export function App() {
   async function handleResetVm() {
     setResetting(true);
     try {
-      const res = await hubFetch('/api/session/reset', { method: 'POST' });
-      const data = (await res.json().catch(() => ({ ok: false }))) as {
-        ok?: boolean;
-        error?: string;
-      };
-      if (!res.ok || !data.ok) {
+      const res = await hubMutate<{ ok?: boolean; error?: string }>('/api/session/reset', {
+        method: 'POST',
+        fallbackError: t('desktop.error.serviceUnavailable'),
+      });
+      if (!res.ok || !res.data.ok) {
         pushDesktopToast({
           id: `reset-err-${Date.now()}`,
           title: t('settings.general.resetFailed'),
-          body: data.error ?? t('desktop.error.serviceUnavailable'),
+          body: !res.ok
+            ? res.status === 0
+              ? t('desktop.error.serviceUnavailable')
+              : res.error
+            : (res.data.error ?? t('desktop.error.serviceUnavailable')),
           tone: 'warning',
           createdAt: new Date().toISOString(),
         });
@@ -2742,14 +2735,6 @@ export function App() {
         id: `reset-ok-${Date.now()}`,
         title: t('settings.general.resetSuccess'),
         tone: 'info',
-        createdAt: new Date().toISOString(),
-      });
-    } catch {
-      pushDesktopToast({
-        id: `reset-net-err-${Date.now()}`,
-        title: t('settings.general.resetFailed'),
-        body: t('desktop.error.serviceUnavailable'),
-        tone: 'warning',
         createdAt: new Date().toISOString(),
       });
     } finally {
@@ -2774,11 +2759,10 @@ export function App() {
       setHubBootstrapIssue(null);
       void refreshMcpClients();
       if (!waylandReady) {
-        void hubFetch('/api/system/bootstrap/start', {
+        void hubMutate('/api/system/bootstrap/start', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ forceRetry: true }),
-        }).catch(() => null);
+          json: { forceRetry: true },
+        });
       }
       await refreshStatus();
     } catch {
@@ -2804,30 +2788,22 @@ export function App() {
     setRetryingBootstrap(true);
     setHubBootstrapIssue(null);
     try {
-      await hubFetch('/api/system/bootstrap/start', {
+      await hubMutate('/api/system/bootstrap/start', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ forceRetry: true }),
+        json: { forceRetry: true },
       });
       await refreshStatus();
-    } catch {
-      // Next status poll will surface any persistent issue
     } finally {
       setRetryingBootstrap(false);
     }
   }
 
   async function handleOpenExternalUrl(url: string) {
-    try {
-      const res = await hubFetch('/api/system/open-external', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url }),
-      });
-      if (res.ok) return;
-    } catch {
-      // Fallback below
-    }
+    const res = await hubMutate('/api/system/open-external', {
+      method: 'POST',
+      json: { url },
+    });
+    if (res.ok) return;
     let safeExternalUrl: string | null = null;
     try {
       const parsed = new URL(url);
@@ -3501,11 +3477,10 @@ export function App() {
       if (cancelled) return;
       if (data.bootstrap.phase === 'error' && !data.bootstrap.needsReboot && !retriedErrorOnce) {
         retriedErrorOnce = true;
-        void hubFetch('/api/system/bootstrap/start', {
+        void hubMutate('/api/system/bootstrap/start', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ forceRetry: true }),
-        }).catch(() => null);
+          json: { forceRetry: true },
+        });
         return;
       }
       const outcome = evaluateAbyssBootstrapPoll(data.bootstrap);
@@ -3589,11 +3564,10 @@ export function App() {
         }
       }
     }
-    void hubFetch('/api/space/voice-bootstrap/complete', {
+    void hubMutate('/api/space/voice-bootstrap/complete', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ completedAt: new Date().toISOString() }),
-    }).catch(() => null);
+      json: { completedAt: new Date().toISOString() },
+    });
   }, [voiceBootstrapRuntime.ready, waylandReady]);
 
   const handleBootstrapPhaseChange = useCallback(
@@ -3686,11 +3660,10 @@ export function App() {
       } catch {
         // Ignore storage errors
       }
-      void hubFetch('/api/space/voice-bootstrap/complete', {
+      void hubMutate('/api/space/voice-bootstrap/complete', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ completedAt: new Date().toISOString() }),
-      }).catch(() => null);
+        json: { completedAt: new Date().toISOString() },
+      });
     }
     if (typeof window !== 'undefined') {
       const cleaned = stripOnboardingQueryParam(window.location.href);

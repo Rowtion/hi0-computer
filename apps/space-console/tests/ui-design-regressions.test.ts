@@ -1644,7 +1644,10 @@ test('Hi0Onboarding selects Linux Docker/Podman copy and recheck action without 
   // Ensure Apple Container polling and install POST are explicitly guarded by isAppleEngine
   const src = readFileSync(resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'), 'utf8');
   assert.match(src, /if \(!open \|\| !isNeedEngine \|\| !isAppleEngine\) return;/);
-  assert.match(src, /else if \(isAppleEngine\)\s*\{\s*const res = await hubFetch\('\/api\/system\/bootstrap\/install-apple-container'/);
+  assert.match(
+    src,
+    /else if \(isAppleEngine\)\s*\{\s*const res = await hubMutate<[\s\S]*?>\('\/api\/system\/bootstrap\/install-apple-container'/,
+  );
   assert.match(src, /const activeEngineSnap = isWslEngine \? wslInstaller : isAppleEngine \? appleInstaller : null;/);
 });
 

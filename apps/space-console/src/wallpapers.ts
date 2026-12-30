@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import { t, type LocaleId, type MessageKey } from './i18n';
-import { hubFetch } from './lib/hub-auth';
+import { hubMutate } from './lib/hub-mutation';
 
 const PICSUM_ORIGIN = 'https://picsum.photos';
 const WALLPAPER_CACHE_NAME = 'hi0-wallpaper-v4';
@@ -633,12 +633,9 @@ function publishWallpaperStateToHub(
     fallbackPresetId,
   };
   lastSyncedRemoteFingerprint = wallpaperStateFingerprint(payload);
-  void hubFetch('/api/wallpaper/state', {
+  void hubMutate('/api/wallpaper/state', {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  }).catch(() => {
-    // Non-fatal in offline / test contexts
+    json: payload,
   });
 }
 

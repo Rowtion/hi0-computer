@@ -104,6 +104,7 @@ import {
   hubFetch,
   requestMcpViewerTokenRefresh,
 } from './lib/hub-auth';
+import { hubMutate } from './lib/hub-mutation';
 import {
   convertImageBlobToPng,
   copyImageToClipboard,
@@ -283,11 +284,10 @@ function scheduleShadowViewportSync(width: number, decoratedWorkH: number): void
     shadowViewportSyncTimer = undefined;
     if (document.visibilityState !== 'visible') return;
     lastReportedShadowViewport = sig;
-    void hubFetch('/api/stage/viewport', {
+    void hubMutate('/api/stage/viewport', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ width: shadowW, height: shadowH }),
-    }).catch(() => undefined);
+      json: { width: shadowW, height: shadowH },
+    });
   }, 180);
 }
 
@@ -2196,19 +2196,16 @@ export const WlandStage = memo(function WlandStage({
     windowZMapRef.current.delete(HOST_BROWSER_WINDOW_KEY);
     requestAnimationFrame(() => publishCurrent());
 
-    void hubFetch('/api/browser/close-all', {
+    void hubMutate('/api/browser/close-all', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: '{}',
-    })
-      .catch(() => null)
-      .finally(() => {
-        window.setTimeout(() => {
-          clearBrowserClosingState();
-          browserClosingIdsRef.current.clear();
-          publishCurrent();
-        }, 220);
-      });
+      json: {},
+    }).finally(() => {
+      window.setTimeout(() => {
+        clearBrowserClosingState();
+        browserClosingIdsRef.current.clear();
+        publishCurrent();
+      }, 220);
+    });
   };
 
   const handleWaylandStageSync: WaylandStageSyncCallback = (info) => {
@@ -2253,12 +2250,16 @@ export const WlandStage = memo(function WlandStage({
         return;
       }
       lastReportedWindowsJsonRef.current = serialized;
-      void hubFetch('/api/windows/state', {
+      void hubMutate('/api/windows/state', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: serialized,
-      }).catch(() => {
-        lastReportedWindowsJsonRef.current = '';
+        init: {
+          headers: { 'Content-Type': 'application/json' },
+          body: serialized,
+        },
+      }).then((res) => {
+        if (!res.ok && res.status === 0) {
+          lastReportedWindowsJsonRef.current = '';
+        }
       });
     }, 120);
   };
@@ -3296,16 +3297,17 @@ export const WlandStage = memo(function WlandStage({
             ) {
               return;
             }
-            const res = await hubFetch('/api/clipboard', {
+            const res = await hubMutate<{ ok?: boolean; sha256?: unknown }>('/api/clipboard', {
               method: 'POST',
-              headers: { 'Content-Type': 'image/png' },
-              body: pngBlob,
+              init: {
+                headers: { 'Content-Type': 'image/png' },
+                body: pngBlob,
+              },
             });
             if (!res.ok || cancelled) return;
-            const body = (await res.json()) as { ok?: boolean; sha256?: unknown };
-            if (!cancelled && typeof body?.sha256 === 'string' && body.sha256) {
-              lastSyncedGuestDigest = `image/png:${body.sha256}`;
-              lastSyncedGuestEtag = `"image/png:${body.sha256}"`;
+            if (!cancelled && typeof res.data.sha256 === 'string' && res.data.sha256) {
+              lastSyncedGuestDigest = `image/png:${res.data.sha256}`;
+              lastSyncedGuestEtag = `"image/png:${res.data.sha256}"`;
             }
           } catch {
             // Fail silently if image conversion or guest clipboard upload fails.
@@ -3931,13 +3933,14 @@ export const WlandStage = memo(function WlandStage({
     setBrowserNavError(null);
     focusActiveBrowserSurface();
     requestAnimationFrame(() => publishCurrent());
-    void hubFetch('/api/browser/tabs/activate', {
+    void hubMutate('/api/browser/tabs/activate', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: tabId }),
-    })
-      .then(() => refreshBrowserTabsRef.current())
-      .catch(() => null);
+      json: { id: tabId },
+    }).then((res) => {
+      if (res.status !== 0) {
+        void refreshBrowserTabsRef.current();
+      }
+    });
   };
 
   const formatBrowserNavError = (code?: string, fallback?: string): string => {
@@ -3955,76 +3958,76 @@ export const WlandStage = memo(function WlandStage({
     }
   };
 
-  const handleBrowserNewTab = (url?: string): Promise<boolean> => {
+  const handleBrowserNewTab = async (url?: string): Promise<boolean> => {
     clearBrowserClosingState();
     browserClosingIdsRef.current.clear();
     setBrowserNavError(null);
-    return hubFetch('/api/browser/tabs/new', {
+    let errorCode: string | undefined;
+    let errorText: string | undefined;
+    const res = await hubMutate<{
+      ok?: boolean;
+      code?: string;
+      error?: string;
+      tab?: BrowserTabItem;
+      tabs?: BrowserTabItem[];
+      activeTabId?: string | null;
+    }>('/api/browser/tabs/new', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(url ? { url } : {}),
-    })
-      .then(async (r) => {
-        const parsed = (await r.json().catch(() => ({ ok: false }))) as {
-          ok?: boolean;
-          code?: string;
-          error?: string;
-          tab?: BrowserTabItem;
-          tabs?: BrowserTabItem[];
-          activeTabId?: string | null;
-        };
-        return { ok: r.ok && parsed.ok !== false, data: parsed };
-      })
-      .then(({ ok, data }) => {
-        if (!ok) {
-          if (data.code === 'HOST_BROWSER_UNAVAILABLE') {
-            showBrowserInstallGuideRef.current = true;
-            setShowBrowserInstallGuide(true);
-            setBrowserMinimized(false);
-            browserMinimizedRef.current = false;
-            focusActiveBrowserSurface();
-            requestAnimationFrame(() => publishCurrent());
-            return true;
-          }
-          setBrowserNavError(formatBrowserNavError(data.code, data.error));
-          return false;
-        }
-        hostBrowser.markHostBrowserMode();
-        if (browserMinimizedRef.current) {
-          setBrowserMinimized(false);
-          browserMinimizedRef.current = false;
-          try {
-            sessionStorage.removeItem('hi0.browser.minimized');
-          } catch {
-            // Ignore
-          }
-        }
-        if (data.tab?.id) browserClosingIdsRef.current.delete(data.tab.id);
-        const nextTabs = Array.isArray(data.tabs)
-          ? data.tabs.filter((item) => !browserClosingIdsRef.current.has(item.id))
-          : data.tab
-            ? [...apiBrowserTabsRef.current.filter((item) => item.id !== data.tab!.id), data.tab]
-            : apiBrowserTabsRef.current;
-        const nextActiveId = data.tab?.id ?? data.activeTabId ?? nextTabs[0]?.id ?? null;
-        if (nextActiveId) {
-          userPickedBrowserTabRef.current = true;
-          lastServerActiveTabIdRef.current = nextActiveId;
-        }
-        if (unifiedSpatialStageRef.current && !isAgentControlRef.current) {
-          focusedWaylandKeyRef.current = null;
-          setFocusedWaylandKey(null);
-          browserPreferredLayoutRef.current = 'single';
-          setBrowserPreferredLayout('single');
-        }
-        applyHostBrowserTabs(nextTabs, nextActiveId, true);
-        focusActiveBrowserSurface();
-        if (!Array.isArray(data.tabs)) void refreshBrowserTabsRef.current();
-        return true;
-      })
-      .catch(() => {
+      json: url ? { url } : {},
+      onErrorPayload: (record) => {
+        if (typeof record?.code === 'string') errorCode = record.code;
+        if (typeof record?.error === 'string') errorText = record.error;
+      },
+    });
+    if (!res.ok) {
+      if (res.status === 0) {
         setBrowserNavError(t('browser.error.navigateFailed'));
         return false;
-      });
+      }
+      if (errorCode === 'HOST_BROWSER_UNAVAILABLE') {
+        showBrowserInstallGuideRef.current = true;
+        setShowBrowserInstallGuide(true);
+        setBrowserMinimized(false);
+        browserMinimizedRef.current = false;
+        focusActiveBrowserSurface();
+        requestAnimationFrame(() => publishCurrent());
+        return true;
+      }
+      setBrowserNavError(formatBrowserNavError(errorCode, errorText));
+      return false;
+    }
+    const data = res.data;
+    hostBrowser.markHostBrowserMode();
+    if (browserMinimizedRef.current) {
+      setBrowserMinimized(false);
+      browserMinimizedRef.current = false;
+      try {
+        sessionStorage.removeItem('hi0.browser.minimized');
+      } catch {
+        // Ignore
+      }
+    }
+    if (data.tab?.id) browserClosingIdsRef.current.delete(data.tab.id);
+    const nextTabs = Array.isArray(data.tabs)
+      ? data.tabs.filter((item) => !browserClosingIdsRef.current.has(item.id))
+      : data.tab
+        ? [...apiBrowserTabsRef.current.filter((item) => item.id !== data.tab!.id), data.tab]
+        : apiBrowserTabsRef.current;
+    const nextActiveId = data.tab?.id ?? data.activeTabId ?? nextTabs[0]?.id ?? null;
+    if (nextActiveId) {
+      userPickedBrowserTabRef.current = true;
+      lastServerActiveTabIdRef.current = nextActiveId;
+    }
+    if (unifiedSpatialStageRef.current && !isAgentControlRef.current) {
+      focusedWaylandKeyRef.current = null;
+      setFocusedWaylandKey(null);
+      browserPreferredLayoutRef.current = 'single';
+      setBrowserPreferredLayout('single');
+    }
+    applyHostBrowserTabs(nextTabs, nextActiveId, true);
+    focusActiveBrowserSurface();
+    if (!Array.isArray(data.tabs)) void refreshBrowserTabsRef.current();
+    return true;
   };
 
   const openHostBrowserRef = useRef<(url?: string) => Promise<boolean>>(async () => false);
@@ -4110,50 +4113,51 @@ export const WlandStage = memo(function WlandStage({
     }
     requestAnimationFrame(() => publishCurrent());
 
-    void hubFetch('/api/browser/tabs/close', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: tabId }),
-    })
-      .then((r) => r.json())
-      .then((data: { ok?: boolean; activeTabId?: string | null; tabs?: BrowserTabItem[] }) => {
-        if (data.ok !== false && !browserClosingAllRef.current) {
-          if (Array.isArray(data.tabs)) {
-            if (!data.tabs.some((item) => item.id === tabId)) browserClosingIdsRef.current.delete(tabId);
-            const nextTabs = data.tabs.filter((item) => !browserClosingIdsRef.current.has(item.id));
-            setApiBrowserTabs(nextTabs);
-            apiBrowserTabsRef.current = nextTabs;
+    void hubMutate<{ ok?: boolean; activeTabId?: string | null; tabs?: BrowserTabItem[] }>(
+      '/api/browser/tabs/close',
+      {
+        method: 'POST',
+        json: { id: tabId },
+      },
+    ).then((res) => {
+      if (res.ok && !browserClosingAllRef.current) {
+        if (Array.isArray(res.data.tabs)) {
+          if (!res.data.tabs.some((item) => item.id === tabId)) {
+            browserClosingIdsRef.current.delete(tabId);
           }
-          requestAnimationFrame(() => publishCurrent());
+          const nextTabs = res.data.tabs.filter((item) => !browserClosingIdsRef.current.has(item.id));
+          setApiBrowserTabs(nextTabs);
+          apiBrowserTabsRef.current = nextTabs;
         }
-      })
-      .catch(() => null);
+        requestAnimationFrame(() => publishCurrent());
+      }
+    });
   };
 
   const handleBrowserNavigate = (tabId: string, url: string) => {
     setBrowserNavError(null);
-    void hubFetch('/api/browser/tabs/navigate', {
+    let errorCode: string | undefined;
+    let errorText: string | undefined;
+    void hubMutate<{ ok?: boolean; code?: string; error?: string }>('/api/browser/tabs/navigate', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: tabId, url }),
-    })
-      .then(async (res) => {
-        const data = (await res.json().catch(() => ({}))) as {
-          ok?: boolean;
-          code?: string;
-          error?: string;
-        };
-        if (!res.ok || data.ok === false) {
-          setBrowserNavError(formatBrowserNavError(data.code, data.error));
-          return;
+      json: { id: tabId, url },
+      onErrorPayload: (record) => {
+        if (typeof record?.code === 'string') errorCode = record.code;
+        if (typeof record?.error === 'string') errorText = record.error;
+      },
+    }).then((res) => {
+      if (!res.ok) {
+        if (res.status === 0) {
+          setBrowserNavError(t('browser.error.navigateFailed'));
+        } else {
+          setBrowserNavError(formatBrowserNavError(errorCode, errorText));
         }
-        setBrowserNavError(null);
-        window.setTimeout(() => void refreshBrowserTabsRef.current(), 350);
-        window.setTimeout(() => void refreshBrowserTabsRef.current(), 1200);
-      })
-      .catch(() => {
-        setBrowserNavError(t('browser.error.navigateFailed'));
-      });
+        return;
+      }
+      setBrowserNavError(null);
+      window.setTimeout(() => void refreshBrowserTabsRef.current(), 350);
+      window.setTimeout(() => void refreshBrowserTabsRef.current(), 1200);
+    });
   };
 
   const handleBrowserReopenClosedTab = () => {
@@ -4163,15 +4167,14 @@ export const WlandStage = memo(function WlandStage({
   };
 
   const handleBrowserHistory = (tabId: string, action: BrowserHistoryAction) => {
-    void hubFetch('/api/browser/tabs/history', {
+    void hubMutate('/api/browser/tabs/history', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: tabId, action }),
-    })
-      .then(() => {
+      json: { id: tabId, action },
+    }).then((res) => {
+      if (res.status !== 0) {
         window.setTimeout(() => void refreshBrowserTabsRef.current(), 350);
-      })
-      .catch(() => null);
+      }
+    });
   };
 
   const handleBrowserContextMenuRequest = (req: HostBrowserContextRequest) => {
@@ -4181,35 +4184,28 @@ export const WlandStage = memo(function WlandStage({
       clientY: req.clientY,
     });
     const tabId = browserActiveTabIdRef.current ?? apiBrowserTabsRef.current[0]?.id ?? '';
-    void hubFetch('/api/browser/tabs/context', {
+    void hubMutate<{
+      ok?: boolean;
+      linkUrl?: string;
+      selectionText?: string;
+      isEditable?: boolean;
+    }>('/api/browser/tabs/context', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: tabId, x: req.viewportX, y: req.viewportY }),
-    })
-      .then((r) => (r.ok ? r.json() : null))
-      .then(
-        (
-          data: {
-            ok?: boolean;
-            linkUrl?: string;
-            selectionText?: string;
-            isEditable?: boolean;
-          } | null,
-        ) => {
-          if (!data?.ok || browserContextReqSeqRef.current !== seq) return;
-          setBrowserContextMenu((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  ...(data.linkUrl ? { linkUrl: data.linkUrl } : {}),
-                  ...(data.selectionText ? { selectionText: data.selectionText } : {}),
-                  isEditable: Boolean(data.isEditable),
-                }
-              : prev,
-          );
-        },
-      )
-      .catch(() => null);
+      json: { id: tabId, x: req.viewportX, y: req.viewportY },
+    }).then((res) => {
+      if (!res.ok || !res.data.ok || browserContextReqSeqRef.current !== seq) return;
+      const data = res.data;
+      setBrowserContextMenu((prev) =>
+        prev
+          ? {
+              ...prev,
+              ...(data.linkUrl ? { linkUrl: data.linkUrl } : {}),
+              ...(data.selectionText ? { selectionText: data.selectionText } : {}),
+              isEditable: Boolean(data.isEditable),
+            }
+          : prev,
+      );
+    });
   };
 
   const activeAgentLabel = agentIdentity?.label?.trim() || '';
@@ -4701,24 +4697,23 @@ export const WlandStage = memo(function WlandStage({
                     className="hi0-pill-retry hi0-pill-retry--primary"
                     disabled={busy}
                     onClick={() => {
-                      void hubFetch('/api/system/bootstrap/install-apple-container', { method: 'POST' })
-                        .then((r) =>
-                          r.json() as Promise<{
-                            ok?: boolean;
-                            installer?: {
-                              phase: 'idle' | 'downloading' | 'verifying' | 'opened' | 'error';
-                              percent: number;
-                            };
-                          }>,
-                        )
-                        .then((data) => {
-                          if (data.ok && data.installer) setStageAppleInst(data.installer);
-                        })
-                        .catch(() => {
+                      void hubMutate<{
+                        ok?: boolean;
+                        installer?: {
+                          phase: 'idle' | 'downloading' | 'verifying' | 'opened' | 'error';
+                          percent: number;
+                        };
+                      }>('/api/system/bootstrap/install-apple-container', {
+                        method: 'POST',
+                      }).then((res) => {
+                        if (res.ok && res.data.ok && res.data.installer) {
+                          setStageAppleInst(res.data.installer);
+                        } else if (!res.ok && res.status === 0) {
                           if (bootstrapIssue.containerDownloadUrl && onOpenExternalUrl) {
                             onOpenExternalUrl(bootstrapIssue.containerDownloadUrl);
                           }
-                        });
+                        }
+                      });
                     }}
                   >
                     {label}

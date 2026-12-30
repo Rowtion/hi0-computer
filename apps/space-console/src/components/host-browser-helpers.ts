@@ -9,6 +9,7 @@ import {
   onMcpViewerTokenChange,
   requestMcpViewerTokenRefresh,
 } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 
 type BrowserBackendKind = 'host-cdp';
 export type HostBrowserActiveSurface = 'host-browser' | 'wayland' | null;
@@ -79,15 +80,10 @@ export interface HostBrowserCursorMessage {
  * to Hub's HostBrowserManager so background desktops never hijack the active screencast tab.
  */
 export async function syncHostBrowserViewerFocus(ownerKey: string | null): Promise<void> {
-  try {
-    await hubFetch('/api/browser/viewer-focus', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ownerKey }),
-    });
-  } catch {
-    // Non-fatal if browser is not running or Hub temporarily unreachable
-  }
+  await hubMutate('/api/browser/viewer-focus', {
+    method: 'POST',
+    json: { ownerKey },
+  });
 }
 
 export interface ContainedRect {
