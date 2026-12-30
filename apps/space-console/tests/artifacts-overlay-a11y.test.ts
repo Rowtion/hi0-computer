@@ -540,6 +540,124 @@ createRoot(document.getElementById('root')).render(<Harness />);
     assert.equal(forcedRing.style, 'solid');
     await cdp.send('Emulation.setEmulatedMedia', { features: [] });
 
+    // ── 1b. Library Grid & List inline rename focus restoration (Enter/Escape) & pointer blur preservation ──
+    const openFirstLibraryRename = async () => {
+      await cdp!.eval(`(() => {
+        const trigger = document.querySelector('[data-action="artifact-card-menu-trigger"]');
+        trigger?.focus();
+      })()`);
+      await cdp!.pressKey('Enter');
+      await waitFor(
+        () => cdp!.eval<boolean>(`Boolean(document.querySelector('[data-action="artifact-menu-rename"]'))`),
+        Boolean,
+      );
+      await cdp!.eval(`document.querySelector('[data-action="artifact-menu-rename"]')?.click()`);
+      const inputFocused = await waitFor(
+        () =>
+          cdp!.eval<boolean>(
+            `Boolean(document.activeElement?.closest?.('.hi0-artlib-rename-wrap') && document.activeElement?.tagName === 'INPUT')`,
+          ),
+        Boolean,
+      );
+      assert.equal(inputFocused, true, 'Library inline rename input must receive focus');
+    };
+
+    // Grid view: Escape restores focus to card title button
+    await openFirstLibraryRename();
+    await cdp.pressKey('Escape');
+    const gridEscapeFocus = await waitFor(
+      () =>
+        cdp!.eval<{ closed: boolean; onTitleBtn: boolean }>(`({
+          closed: !document.querySelector('.hi0-artlib-rename-wrap'),
+          onTitleBtn: Boolean(document.activeElement?.classList?.contains('hi0-artlib-card__title-btn')),
+        })`),
+      (s) => s.closed && s.onTitleBtn,
+    );
+    assert.equal(gridEscapeFocus.closed, true);
+    assert.equal(gridEscapeFocus.onTitleBtn, true, 'Escape in grid inline rename must restore focus to card title button');
+
+    // Grid view: Enter restores focus to card title button
+    await openFirstLibraryRename();
+    await cdp.pressKey('Enter');
+    const gridEnterFocus = await waitFor(
+      () =>
+        cdp!.eval<{ closed: boolean; onTitleBtn: boolean }>(`({
+          closed: !document.querySelector('.hi0-artlib-rename-wrap'),
+          onTitleBtn: Boolean(document.activeElement?.classList?.contains('hi0-artlib-card__title-btn')),
+        })`),
+      (s) => s.closed && s.onTitleBtn,
+    );
+    assert.equal(gridEnterFocus.closed, true);
+    assert.equal(gridEnterFocus.onTitleBtn, true, 'Enter in grid inline rename must restore focus to card title button');
+
+    // Grid view: pointer blur to another control (search input) does not steal focus
+    await openFirstLibraryRename();
+    await cdp.eval(`document.querySelector('.hi0-artlib-search input')?.focus()`);
+    await cdp.eval(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+    const gridBlurFocus = await waitFor(
+      () =>
+        cdp!.eval<{ closed: boolean; onSearch: boolean }>(`({
+          closed: !document.querySelector('.hi0-artlib-rename-wrap'),
+          onSearch: Boolean(document.activeElement?.closest?.('.hi0-artlib-search')),
+        })`),
+      (s) => s.closed && s.onSearch,
+    );
+    assert.equal(gridBlurFocus.closed, true);
+    assert.equal(gridBlurFocus.onSearch, true, 'Blurring grid inline rename to search input must keep focus on search input');
+
+    // Switch to List view
+    await cdp.eval(`(() => {
+      const btns = Array.from(document.querySelectorAll('.hi0-artlib-view-btn'));
+      btns[1]?.click();
+    })()`);
+    await waitFor(
+      () => cdp!.eval<boolean>(`Boolean(document.querySelector('.hi0-artlib-list-row__main'))`),
+      Boolean,
+    );
+
+    // List view: Escape restores focus to row title button
+    await openFirstLibraryRename();
+    await cdp.pressKey('Escape');
+    const listEscapeFocus = await waitFor(
+      () =>
+        cdp!.eval<{ closed: boolean; onRowBtn: boolean }>(`({
+          closed: !document.querySelector('.hi0-artlib-rename-wrap'),
+          onRowBtn: Boolean(document.activeElement?.classList?.contains('hi0-artlib-list-row__main')),
+        })`),
+      (s) => s.closed && s.onRowBtn,
+    );
+    assert.equal(listEscapeFocus.closed, true);
+    assert.equal(listEscapeFocus.onRowBtn, true, 'Escape in list inline rename must restore focus to row title button');
+
+    // List view: Enter restores focus to row title button
+    await openFirstLibraryRename();
+    await cdp.pressKey('Enter');
+    const listEnterFocus = await waitFor(
+      () =>
+        cdp!.eval<{ closed: boolean; onRowBtn: boolean }>(`({
+          closed: !document.querySelector('.hi0-artlib-rename-wrap'),
+          onRowBtn: Boolean(document.activeElement?.classList?.contains('hi0-artlib-list-row__main')),
+        })`),
+      (s) => s.closed && s.onRowBtn,
+    );
+    assert.equal(listEnterFocus.closed, true);
+    assert.equal(listEnterFocus.onRowBtn, true, 'Enter in list inline rename must restore focus to row title button');
+
+    // List view: pointer blur to search input does not steal focus
+    await openFirstLibraryRename();
+    await cdp.eval(`document.querySelector('.hi0-artlib-search input')?.focus()`);
+    await cdp.eval(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+    const listBlurFocus = await waitFor(
+      () =>
+        cdp!.eval<{ closed: boolean; onSearch: boolean }>(`({
+          closed: !document.querySelector('.hi0-artlib-rename-wrap'),
+          onSearch: Boolean(document.activeElement?.closest?.('.hi0-artlib-search')),
+        })`),
+      (s) => s.closed && s.onSearch,
+    );
+    assert.equal(listBlurFocus.closed, true);
+    assert.equal(listBlurFocus.onSearch, true, 'Blurring list inline rename to search input must keep focus on search input');
+
     // Escape closes ArtifactsLibraryWindow and restores focus to #open-library-btn
     await cdp.pressKey('Escape');
     const restoredAfterLib = await waitFor(
@@ -753,6 +871,83 @@ createRoot(document.getElementById('root')).render(<Harness />);
       true,
       `Closing ArtifactLanShareDialog must not drop focus to document.body (got ${afterShareEscape.activeDesc})`,
     );
+
+    // ── 5b. Workbench header heading hierarchy, Label in Name, and inline rename focus restoration ──
+    const wbTitleSemantics = await cdp.eval<{
+      h2WrapsBtn: boolean;
+      ariaLabel: string | null;
+      visibleText: string;
+    }>(`(() => {
+      const btn = document.querySelector('[data-action="artifact-workbench-rename"]');
+      const h2 = btn?.closest('h2');
+      return {
+        h2WrapsBtn: Boolean(btn && h2 && !btn.querySelector('h2')),
+        ariaLabel: btn?.getAttribute('aria-label') ?? null,
+        visibleText: btn?.textContent?.trim() ?? '',
+      };
+    })()`);
+    assert.equal(wbTitleSemantics.h2WrapsBtn, true, 'Workbench <h2> must wrap rename button, not vice versa');
+    assert.ok(
+      wbTitleSemantics.ariaLabel?.startsWith(wbTitleSemantics.visibleText),
+      `Workbench rename button aria-label (${wbTitleSemantics.ariaLabel}) must start with visible title (${wbTitleSemantics.visibleText})`,
+    );
+
+    const openWorkbenchRename = async () => {
+      await cdp!.eval(`document.querySelector('[data-action="artifact-workbench-rename"]')?.click()`);
+      const focused = await waitFor(
+        () =>
+          cdp!.eval<boolean>(
+            `Boolean(document.activeElement?.closest?.('.hi0-art-workbench-bar__title-edit') && document.activeElement?.tagName === 'INPUT')`,
+          ),
+        Boolean,
+      );
+      assert.equal(focused, true, 'Workbench inline rename input must receive focus');
+    };
+
+    // Workbench Escape restores focus to title rename button without closing workbench
+    await openWorkbenchRename();
+    await cdp.pressKey('Escape');
+    const wbEscapeFocus = await waitFor(
+      () =>
+        cdp!.eval<{ closed: boolean; wbOpen: boolean; onTitleBtn: boolean }>(`({
+          closed: !document.querySelector('.hi0-art-workbench-bar__title-edit'),
+          wbOpen: Boolean(document.querySelector('[data-artifact-workbench="true"]')),
+          onTitleBtn: document.activeElement?.getAttribute?.('data-action') === 'artifact-workbench-rename',
+        })`),
+      (s) => s.closed && s.wbOpen && s.onTitleBtn,
+    );
+    assert.equal(wbEscapeFocus.closed, true);
+    assert.equal(wbEscapeFocus.wbOpen, true);
+    assert.equal(wbEscapeFocus.onTitleBtn, true, 'Escape in workbench rename must restore focus to title trigger button');
+
+    // Workbench Enter restores focus to title rename button
+    await openWorkbenchRename();
+    await cdp.pressKey('Enter');
+    const wbEnterFocus = await waitFor(
+      () =>
+        cdp!.eval<{ closed: boolean; onTitleBtn: boolean }>(`({
+          closed: !document.querySelector('.hi0-art-workbench-bar__title-edit'),
+          onTitleBtn: document.activeElement?.getAttribute?.('data-action') === 'artifact-workbench-rename',
+        })`),
+      (s) => s.closed && s.onTitleBtn,
+    );
+    assert.equal(wbEnterFocus.closed, true);
+    assert.equal(wbEnterFocus.onTitleBtn, true, 'Enter in workbench rename must restore focus to title trigger button');
+
+    // Workbench pointer blur to another control keeps focus on the clicked control
+    await openWorkbenchRename();
+    await cdp.eval(`document.querySelector('.hi0-art-menu-trigger')?.focus()`);
+    await cdp.eval(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+    const wbBlurFocus = await waitFor(
+      () =>
+        cdp!.eval<{ closed: boolean; onMenuTrigger: boolean }>(`({
+          closed: !document.querySelector('.hi0-art-workbench-bar__title-edit'),
+          onMenuTrigger: Boolean(document.activeElement?.classList?.contains('hi0-art-menu-trigger')),
+        })`),
+      (s) => s.closed && s.onMenuTrigger,
+    );
+    assert.equal(wbBlurFocus.closed, true);
+    assert.equal(wbBlurFocus.onMenuTrigger, true, 'Blurring workbench rename to menu trigger must keep focus on menu trigger');
 
     // ── 6. Final Escape closes ArtifactWorkbenchOverlay and restores focus to #desktop-card-btn ──
     await cdp.pressKey('Escape');

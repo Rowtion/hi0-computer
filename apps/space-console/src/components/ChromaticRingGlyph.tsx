@@ -820,6 +820,28 @@ function ribbonToPath(v: number[], offset: number): string {
 
 const ARROW_FLAT_REF = flattenPose(POSES.pointer);
 
+const AMBIENT_MOTION_STATES: ReadonlySet<ChromaticRingState> = new Set([
+  'scroll',
+  'click',
+  'inspect',
+  'type',
+  'takeover',
+]);
+
+export function shouldContinueGlyphAnimation(params: {
+  morphSettled: boolean;
+  spinSettled: boolean;
+  spinSpeed: number;
+  state: ChromaticRingState;
+}): boolean {
+  return (
+    !params.morphSettled ||
+    !params.spinSettled ||
+    params.spinSpeed > 0.1 ||
+    AMBIENT_MOTION_STATES.has(params.state)
+  );
+}
+
 /**
  * Real 60-120fps Spring-Physics Morphing 8-State AI Agent Cursor Primitive.
  * Dual halo/trapped-fill topology delivers 0-overhang, 0-gap, subpixel-sharp vector craft.
@@ -855,6 +877,7 @@ export function ChromaticRingGlyph({
   const spinAngleRef = useRef<number>(0);
   const spinVelRef = useRef<number>(initialPose.spinSpeed);
   const phaseRef = useRef<number>(0);
+  const wakeLoopRef = useRef<((markGeometryDirty?: boolean) => void) | null>(null);
 
   const spinGroupRef = useRef<SVGGElement | null>(null);
   const ringDiscRef = useRef<SVGCircleElement | null>(null);
@@ -874,6 +897,7 @@ export function ChromaticRingGlyph({
     if (state === 'click') {
       phaseRef.current = 0;
     }
+    wakeLoopRef.current?.(true);
   }, [state, variant, burstSeq]);
 
   useEffect(() => {
@@ -888,8 +912,27 @@ export function ChromaticRingGlyph({
 
     let rafId = 0;
     let lastTs = performance.now();
+    let geometryDirty = false;
+    let burstVisible = false;
+
+    const isDocumentHidden = () => typeof document !== 'undefined' && Boolean(document.hidden);
 
     const applyClickBurst = (isClick: boolean, u: number) => {
+      if (!isClick) {
+        if (!burstVisible) {
+          return;
+        }
+        const ringEl = clickRingRef.current;
+        if (ringEl) ringEl.setAttribute('opacity', '0');
+        for (let i = 0; i < 4; i += 1) {
+          sparkHaloRefs.current[i]?.setAttribute('opacity', '0');
+          sparkCoreRefs.current[i]?.setAttribute('opacity', '0');
+        }
+        burstVisible = false;
+        return;
+      }
+
+      burstVisible = true;
       const ringEl = clickRingRef.current;
       const activeVariant = variantRef.current;
       const isDot = activeVariant === 'minimal-dot';
@@ -897,15 +940,6 @@ export function ChromaticRingGlyph({
       const originX = isDot ? 50 : isSharp ? SHARP_CLICK_ORIGIN_X : ARROW_TIP_X;
       const originY = isDot ? 50 : isSharp ? SHARP_CLICK_ORIGIN_Y : ARROW_TIP_Y;
       const sparkAngles = isDot ? DOT_SPARK_ANGLES_RAD : CLICK_SPARK_ANGLES_RAD;
-
-      if (!isClick) {
-        if (ringEl) ringEl.setAttribute('opacity', '0');
-        for (let i = 0; i < 4; i += 1) {
-          sparkHaloRefs.current[i]?.setAttribute('opacity', '0');
-          sparkCoreRefs.current[i]?.setAttribute('opacity', '0');
-        }
-        return;
-      }
 
       if (ringEl) {
         ringEl.setAttribute('cx', originX.toFixed(1));
@@ -978,18 +1012,14 @@ export function ChromaticRingGlyph({
       scale: number,
       pivotX: number,
       pivotY: number,
+      updateGeometry: boolean,
     ) => {
-      const haloW = Math.max(4, v[192]);
-      const ringDiscR = Math.max(0, v[193]);
-      const activeVariant = variantRef.current;
-      const activeSt = stateRef.current;
-      const isSharpArrowVariant =
-        activeVariant !== 'full-chroma-blunt' && activeVariant !== 'minimal-dot';
-
       const grp = spinGroupRef.current;
       if (grp) {
         if (Math.abs(angle) < 0.01 && Math.abs(offsetY) < 0.01 && Math.abs(scale - 1) < 0.0002) {
-          grp.removeAttribute('transform');
+          if (grp.hasAttribute('transform')) {
+            grp.removeAttribute('transform');
+          }
         } else {
           grp.setAttribute(
             'transform',
@@ -997,6 +1027,17 @@ export function ChromaticRingGlyph({
           );
         }
       }
+
+      if (!updateGeometry) {
+        return;
+      }
+
+      const haloW = Math.max(4, v[192]);
+      const ringDiscR = Math.max(0, v[193]);
+      const activeVariant = variantRef.current;
+      const activeSt = stateRef.current;
+      const isSharpArrowVariant =
+        activeVariant !== 'full-chroma-blunt' && activeVariant !== 'minimal-dot';
 
       const disc = ringDiscRef.current;
       if (disc) {
@@ -1039,12 +1080,60 @@ export function ChromaticRingGlyph({
     };
 
     if (reducedMotion) {
-      applyToDom(targetRef.current, 0, 0, 1, 50, 50);
-      applyClickBurst(stateRef.current === 'click', 0.24);
-      return undefined;
+      const applyReducedPose = () => {
+        curRef.current = [...targetRef.current];
+        velRef.current.fill(0);
+        spinAngleRef.current = 0;
+        spinVelRef.current = 0;
+        geometryDirty = false;
+        applyToDom(targetRef.current, 0, 0, 1, 50, 50, true);
+        applyClickBurst(stateRef.current === 'click', 0.24);
+      };
+      wakeLoopRef.current = applyReducedPose;
+      applyReducedPose();
+      return () => {
+        wakeLoopRef.current = null;
+      };
     }
 
+    const needsAnimation = () => {
+      if (geometryDirty) {
+        return true;
+      }
+      const cur = curRef.current;
+      const vel = velRef.current;
+      const tgt = targetRef.current;
+      let morphSettled = true;
+      for (let i = 0; i < cur.length; i += 1) {
+        if (Math.abs(tgt[i] - cur[i]) >= 0.004 || Math.abs(vel[i]) >= 0.02) {
+          morphSettled = false;
+          break;
+        }
+      }
+      let spinSettled = true;
+      if (spinSpeedRef.current > 0.1) {
+        spinSettled = false;
+      } else {
+        let wrapped = ((spinAngleRef.current % 360) + 360) % 360;
+        if (wrapped > 180) wrapped -= 360;
+        if (Math.abs(wrapped) >= 0.02 || Math.abs(spinVelRef.current) >= 0.05) {
+          spinSettled = false;
+        }
+      }
+      return shouldContinueGlyphAnimation({
+        morphSettled,
+        spinSettled,
+        spinSpeed: spinSpeedRef.current,
+        state: stateRef.current,
+      });
+    };
+
     const tick = (now: number) => {
+      if (isDocumentHidden()) {
+        rafId = 0;
+        return;
+      }
+
       const rawDt = Math.min(0.032, Math.max(0.001, (now - lastTs) / 1000));
       lastTs = now;
       const dt = slowMoRef.current ? rawDt * 0.36 : rawDt;
@@ -1057,12 +1146,19 @@ export function ChromaticRingGlyph({
       const stiffness = 220;
       const damping = 21.5;
 
+      let morphSettled = true;
+      let morphChanged = false;
       for (let i = 0; i < cur.length; i += 1) {
         const diff = tgt[i] - cur[i];
         if (Math.abs(diff) < 0.004 && Math.abs(vel[i]) < 0.02) {
-          cur[i] = tgt[i];
-          vel[i] = 0;
+          if (cur[i] !== tgt[i] || vel[i] !== 0) {
+            cur[i] = tgt[i];
+            vel[i] = 0;
+            morphChanged = true;
+          }
         } else {
+          morphSettled = false;
+          morphChanged = true;
           const force = diff * stiffness;
           vel[i] = (vel[i] + force * dt) * Math.exp(-damping * dt);
           cur[i] += vel[i] * dt;
@@ -1070,7 +1166,9 @@ export function ChromaticRingGlyph({
       }
 
       const targetSpin = spinSpeedRef.current;
+      let spinSettled = true;
       if (targetSpin > 0.1) {
+        spinSettled = false;
         spinVelRef.current += (targetSpin - spinVelRef.current) * Math.min(1, dt * 8);
         spinAngleRef.current = (spinAngleRef.current + spinVelRef.current * dt) % 360;
       } else {
@@ -1080,6 +1178,7 @@ export function ChromaticRingGlyph({
           spinAngleRef.current = 0;
           spinVelRef.current = 0;
         } else {
+          spinSettled = false;
           const returnForce = -wrapped * 165;
           spinVelRef.current = (spinVelRef.current + returnForce * dt) * Math.exp(-19 * dt);
           spinAngleRef.current = wrapped + spinVelRef.current * dt;
@@ -1117,13 +1216,69 @@ export function ChromaticRingGlyph({
         scale = 1 + Math.sin(phaseRef.current * 2.4) * 0.025;
       }
 
-      applyToDom(cur, spinAngleRef.current, offsetY, scale, pivotX, pivotY);
+      const updateGeometry = geometryDirty || morphChanged;
+      applyToDom(cur, spinAngleRef.current, offsetY, scale, pivotX, pivotY, updateGeometry);
+      geometryDirty = false;
       applyClickBurst(st === 'click', clickU);
-      rafId = window.requestAnimationFrame(tick);
+
+      if (
+        !isDocumentHidden() &&
+        shouldContinueGlyphAnimation({
+          morphSettled,
+          spinSettled,
+          spinSpeed: spinSpeedRef.current,
+          state: st,
+        })
+      ) {
+        rafId = window.requestAnimationFrame(tick);
+      } else {
+        rafId = 0;
+      }
     };
 
-    rafId = window.requestAnimationFrame(tick);
-    return () => window.cancelAnimationFrame(rafId);
+    const wakeLoop = (markGeometryDirty = false) => {
+      if (markGeometryDirty) {
+        geometryDirty = true;
+      }
+      if (isDocumentHidden()) {
+        return;
+      }
+      if (rafId === 0 && needsAnimation()) {
+        lastTs = performance.now();
+        rafId = window.requestAnimationFrame(tick);
+      }
+    };
+
+    wakeLoopRef.current = wakeLoop;
+
+    const handleVisibilityChange = () => {
+      if (isDocumentHidden()) {
+        if (rafId !== 0) {
+          window.cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else {
+        lastTs = performance.now();
+        wakeLoop(false);
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+
+    wakeLoop(false);
+
+    return () => {
+      wakeLoopRef.current = null;
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+      if (rafId !== 0) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
   }, []);
 
   const initial = flattenPose(initialPose);

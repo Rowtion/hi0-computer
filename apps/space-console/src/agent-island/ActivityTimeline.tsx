@@ -26,7 +26,7 @@ import {
   useActivityOutputTail,
   useLiveHierarchies,
 } from '../stores/activity-store';
-import { Tabs } from '../ui';
+import { Tabs, ToggleButton } from '../ui';
 import { MorphingLabel, RollingNumber } from './MotionPrimitives';
 import { PhaseKindIcon, PhaseStatusCircle, RunCompletionRing } from './PhaseGlyphs';
 import './activity-hierarchy.css';
@@ -282,6 +282,59 @@ function AgentAvatarSmall({
   );
 }
 
+interface PhaseSegmentStripProps {
+  variant: 'compact' | 'full';
+  phases: readonly LiveTracePhase[];
+  locale: LocaleId;
+  groupLabel: string;
+  isExpanded: (phase: LiveTracePhase) => boolean;
+  onToggle: (phase: LiveTracePhase, expanded: boolean) => void;
+}
+
+function PhaseSegmentStrip({
+  variant,
+  phases,
+  locale,
+  groupLabel,
+  isExpanded,
+  onToggle,
+}: PhaseSegmentStripProps) {
+  const isCompact = variant === 'compact';
+  return (
+    <div
+      role="group"
+      className={isCompact ? 'hi0-hier__segments' : 'hi0-act-segments'}
+      style={{
+        gridTemplateColumns: `repeat(${phases.length}, minmax(var(--hi0-target-min, 24px), 1fr))`,
+      }}
+      aria-label={groupLabel}
+    >
+      {phases.map((phase) => {
+        const expanded = isExpanded(phase);
+        const localizedTitle = localizePhaseTitle(phase.title, locale);
+        return (
+          <ToggleButton
+            key={phase.id}
+            pressed={expanded}
+            className={isCompact ? 'hi0-hier__segment' : 'hi0-act-segment'}
+            data-status={phaseSegmentStatus(phase.status)}
+            data-active={isCompact ? expanded : undefined}
+            title={`${localizedTitle} (${formatDurationMs(phase.elapsedMs, phase.status === 'running')})`}
+            aria-label={localizedTitle}
+            onClick={() => onToggle(phase, expanded)}
+          >
+            {isCompact ? (
+              <span className="hi0-hier__segment-track" aria-hidden="true" />
+            ) : (
+              <span className="hi0-act-segment__track" aria-hidden="true" />
+            )}
+          </ToggleButton>
+        );
+      })}
+    </div>
+  );
+}
+
 interface CompactActivityTimelineProps {
   variant: 'compact';
   /** Chromeless inline presentation for in-place expanded task cards (omits duplicate hero title, avatar dot, username, and footer box). */
@@ -444,28 +497,14 @@ function CompactActivityTimeline({
           </div>
 
           {segmentPhases.length > 0 ? (
-            <div
-              className="hi0-hier__segments"
-              style={{
-                gridTemplateColumns: `repeat(${segmentPhases.length}, minmax(var(--hi0-target-min, 24px), 1fr))`,
-              }}
-              aria-label={t('activity.run.phaseProgressAria')}
-            >
-              {segmentPhases.map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  className="hi0-hier__segment"
-                  data-status={phaseSegmentStatus(p.status)}
-                  data-active={expandedPhaseId === p.id}
-                  title={`${p.title} (${formatDurationMs(p.elapsedMs, p.status === 'running')})`}
-                  aria-label={p.title}
-                  onClick={() => setExpandedPhaseId((cur) => (cur === p.id ? null : p.id))}
-                >
-                  <span className="hi0-hier__segment-track" aria-hidden="true" />
-                </button>
-              ))}
-            </div>
+            <PhaseSegmentStrip
+              variant="compact"
+              phases={segmentPhases}
+              locale={locale}
+              groupLabel={t('activity.run.phaseProgressAria')}
+              isExpanded={(phase) => expandedPhaseId === phase.id}
+              onToggle={(phase) => setExpandedPhaseId((cur) => (cur === phase.id ? null : phase.id))}
+            />
           ) : (
             <div className="hi0-hier__flow-bar" aria-hidden="true">
               <div className="hi0-hier__flow-fill" data-running={isRunning} />
@@ -1048,30 +1087,14 @@ function FullActivityTimeline({
   return (
     <>
       {showSegments && phases.length > 0 ? (
-        <div
-          className="hi0-act-segments"
-          style={{
-            gridTemplateColumns: `repeat(${Math.min(12, phases.length)}, minmax(var(--hi0-target-min, 24px), 1fr))`,
-          }}
-          aria-label={t('activity.run.phaseProgressAria')}
-        >
-          {phases.slice(-12).map((p) => {
-            const open = isPhaseOpen(p);
-            return (
-              <button
-                key={p.id}
-                type="button"
-                className="hi0-act-segment"
-                data-status={phaseSegmentStatus(p.status)}
-                title={`${p.title} (${formatDurationMs(p.elapsedMs, p.status === 'running')})`}
-                aria-label={p.title}
-                onClick={() => togglePhase(p, open)}
-              >
-                <span className="hi0-act-segment__track" aria-hidden="true" />
-              </button>
-            );
-          })}
-        </div>
+        <PhaseSegmentStrip
+          variant="full"
+          phases={phases.slice(-12)}
+          locale={locale}
+          groupLabel={t('activity.run.phaseProgressAria')}
+          isExpanded={isPhaseOpen}
+          onToggle={togglePhase}
+        />
       ) : null}
 
       {phases.length > 0 ? (

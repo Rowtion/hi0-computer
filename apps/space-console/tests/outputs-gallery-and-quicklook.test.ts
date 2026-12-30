@@ -926,3 +926,142 @@ test('resolveQuickLookMarkdownImageSrc normalizes relative paths within workspac
   assert.equal(resolveQuickLookMarkdownImageSrc('', 'docs/note.md'), null);
 });
 
+test('SpreadsheetTableView associates truncatedLabel with table via aria-describedby and omits it when not truncated', async () => {
+  const { SpreadsheetTableView } = await import('../src/components/SpaceQuickLookOverlay');
+
+  const sheet = {
+    name: 'Revenue',
+    rows: [
+      ['Quarter', 'ARR'],
+      ['Q3', '$1,200,000'],
+      ['Q4', '$1,500,000'],
+    ],
+    totalRows: 250,
+    totalCols: 2,
+    truncatedRows: true,
+    truncatedCols: false,
+  };
+
+  const truncatedHtml = renderToStaticMarkup(
+    React.createElement(SpreadsheetTableView, {
+      sheet,
+      truncatedLabel: 'Showing first 3 of 250 rows',
+    }),
+  );
+
+  const describedByMatch = truncatedHtml.match(
+    /<table[^>]*class="hi0-ql-table"[^>]*aria-describedby="([^"]+)"/,
+  );
+  assert.ok(
+    describedByMatch && describedByMatch[1],
+    'Truncated SpreadsheetTableView table must set aria-describedby',
+  );
+  const truncationId = describedByMatch[1];
+  const escapedId = truncationId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  assert.match(
+    truncatedHtml,
+    new RegExp(`<div id="${escapedId}" class="hi0-ql-sheet-foot">Showing first 3 of 250 rows<\\/div>`),
+    'aria-describedby must match the id of .hi0-ql-sheet-foot',
+  );
+  assert.match(truncatedHtml, /<th scope="col">Quarter<\/th>/);
+  assert.match(truncatedHtml, /<th scope="row" class="hi0-ql-table__rowhead">2<\/th>/);
+
+  const fullHtml = renderToStaticMarkup(
+    React.createElement(SpreadsheetTableView, {
+      sheet: { ...sheet, totalRows: 3, truncatedRows: false },
+    }),
+  );
+  assert.doesNotMatch(
+    fullHtml,
+    /aria-describedby=/,
+    'Non-truncated SpreadsheetTableView table must omit aria-describedby',
+  );
+  assert.doesNotMatch(
+    fullHtml,
+    /hi0-ql-sheet-foot/,
+    'Non-truncated SpreadsheetTableView must not render .hi0-ql-sheet-foot',
+  );
+});
+
+test('SpaceQuickLookOverlay copy content wires polite live announcements on success only without double-announcing copy path', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { dirname, resolve } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const { copyQuickLookTextContent } = await import('../src/components/quick-look-helpers');
+
+  const __dirname = dirname(fileURLToPath(import.meta.url));
+  const overlaySrc = readFileSync(
+    resolve(__dirname, '../src/components/SpaceQuickLookOverlay.tsx'),
+    'utf8',
+  );
+  const clipboardSrc = readFileSync(
+    resolve(__dirname, '../src/lib/clipboard.ts'),
+    'utf8',
+  );
+
+  // copyContent passes announceMessage into useCopyFeedback(1400, ...)
+  assert.match(
+    overlaySrc,
+    /copied:\s*copiedContent,[\s\S]*?copy:\s*copyContent,[\s\S]*?useCopyFeedback\(1400,\s*\{\s*announceMessage:\s*\(\)\s*=>\s*t\('common\.copied'\),?\s*\}\)/,
+    'copyContent must pass { announceMessage: () => t("common.copied") } to useCopyFeedback(1400, ...)',
+  );
+
+  // copyPath does NOT also pass announceMessage since its click handler manually calls announce()
+  assert.match(
+    overlaySrc,
+    /copied:\s*copiedPath,[\s\S]*?copy:\s*copyPath,[\s\S]*?useCopyFeedback\(1200\);/,
+    'copyPath must keep useCopyFeedback(1200) without announceMessage to avoid double announcements',
+  );
+
+  // useCopyFeedback announces politely only after copyTextToClipboard returns true
+  const okCheckIdx = clipboardSrc.indexOf('if (!ok) {');
+  const announceIdx = clipboardSrc.indexOf("announce(rawMessage, { politeness: 'polite' })");
+  assert.ok(okCheckIdx > 0 && announceIdx > okCheckIdx, 'useCopyFeedback must only announce after copy succeeds');
+
+  // Verify copyQuickLookTextContent only triggers announcement on copy success, not fetch or clipboard failure
+  const announcements: Array<{ message: string; politeness: 'polite' }> = [];
+  const warnings: Array<string | undefined> = [];
+
+  const simulateUseCopyFeedback = async (clipboardOk: boolean, text: string): Promise<boolean> => {
+    if (!text) return false;
+    if (!clipboardOk) return false;
+    announcements.push({ message: 'Copied', politeness: 'polite' });
+    return true;
+  };
+
+  // 1. Fetch failure -> warning, no announcement
+  const fetchFailed = await copyQuickLookTextContent({
+    relPath: 'out/report.md',
+    cachedText: null,
+    fetchText: async () => ({ ok: false, json: async () => ({ ok: false, error: 'Read failed' }) }),
+    copyText: (text) => simulateUseCopyFeedback(true, text),
+    onFetchFailed: (detail) => warnings.push(detail),
+  });
+  assert.equal(fetchFailed, false);
+  assert.equal(warnings.length, 1);
+  assert.equal(warnings[0], 'Read failed');
+  assert.deepEqual(announcements, []);
+
+  // 2. Clipboard failure -> no announcement
+  const clipFailed = await copyQuickLookTextContent({
+    relPath: 'out/report.md',
+    cachedText: 'hello',
+    fetchText: async () => ({ ok: true, json: async () => ({ ok: true, content: 'hello' }) }),
+    copyText: (text) => simulateUseCopyFeedback(false, text),
+    onFetchFailed: (detail) => warnings.push(detail),
+  });
+  assert.equal(clipFailed, false);
+  assert.deepEqual(announcements, []);
+
+  // 3. Copy success -> single polite announcement
+  const succeeded = await copyQuickLookTextContent({
+    relPath: 'out/report.md',
+    cachedText: 'hello',
+    fetchText: async () => ({ ok: true, json: async () => ({ ok: true, content: 'hello' }) }),
+    copyText: (text) => simulateUseCopyFeedback(true, text),
+    onFetchFailed: (detail) => warnings.push(detail),
+  });
+  assert.equal(succeeded, true);
+  assert.deepEqual(announcements, [{ message: 'Copied', politeness: 'polite' }]);
+});
+

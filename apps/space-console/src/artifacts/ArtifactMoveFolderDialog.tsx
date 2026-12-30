@@ -3,7 +3,7 @@ import { m, useReducedMotion } from 'motion/react';
 import { useEffect, useId, useRef, useState } from 'react';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
-import { Button, ChromeButton, Input, motionTokens, OverlayDialog } from '../ui';
+import { Button, ChromeButton, Input, motionTokens, OverlayDialog, ToggleButton } from '../ui';
 import './artifacts-library-window.css';
 
 export interface ArtifactMoveFolderDialogProps {
@@ -30,6 +30,7 @@ export function ArtifactMoveFolderDialog({
   const reducedMotion = useReducedMotion() ?? false;
   const titleId = useId();
   const descId = useId();
+  const existingFoldersLabelId = useId();
   const [folderInput, setFolderInput] = useState(currentFolder ?? '');
   const inputWrapRef = useRef<HTMLDivElement | null>(null);
 
@@ -135,15 +136,20 @@ export function ArtifactMoveFolderDialog({
 
           {existingFolders.length > 0 || currentFolder ? (
             <div className="hi0-art-folder-choices">
-              <div className="hi0-art-folder-choices__label">
+              <div id={existingFoldersLabelId} className="hi0-art-folder-choices__label">
                 {t('artifact.gallery.folderExistingLabel')}
               </div>
-              <div className="hi0-art-folder-choices__list">
+              <div
+                className="hi0-art-folder-choices__list"
+                role="group"
+                aria-labelledby={existingFoldersLabelId}
+              >
                 {existingFolders.map((folder) => {
                   const isCurrent = (currentFolder ?? '') === folder;
                   return (
-                    <ChromeButton
+                    <ToggleButton
                       key={folder}
+                      pressed={isCurrent}
                       className="hi0-art-folder-choice"
                       data-active={isCurrent ? 'true' : undefined}
                       disabled={saving}
@@ -155,7 +161,7 @@ export function ArtifactMoveFolderDialog({
                         <Folder size={12} strokeWidth={1.9} aria-hidden="true" />
                       )}
                       <span>{folder}</span>
-                    </ChromeButton>
+                    </ToggleButton>
                   );
                 })}
                 {currentFolder ? (

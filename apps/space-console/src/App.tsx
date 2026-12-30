@@ -46,6 +46,11 @@ import { SurfaceErrorBoundary } from './components/SurfaceErrorBoundary';
 import { extractLiveTailLines, StageLiveStreamStrip } from './components/StageLiveStreamStrip';
 import { syncHostBrowserViewerFocus } from './components/host-browser-helpers';
 import { shouldYieldGlobalShortcut } from './lib/keyboard-shortcut-guard';
+import {
+  focusSystemWindowZ,
+  INITIAL_SYSTEM_WINDOW_Z,
+  type SystemWindowId,
+} from './lib/system-window-z';
 import type { Hi0ImLinkedArtifactInfo } from './managed-agent/Hi0ImPanel';
 import {
   IntelligentUiActionProvider,
@@ -661,30 +666,38 @@ export function App() {
   const [focusedSystemWindow, setFocusedSystemWindow] = useState<
     'activity' | 'settings' | 'artifacts-library' | 'artifact-workbench' | 'quick-look' | null
   >(null);
-  const [systemWindowZ, setSystemWindowZ] = useState({
-    settings: 100,
-    artifactsLibrary: 100,
-    artifactWorkbench: 100,
-    quickLook: 100,
-  });
+  const [systemWindowZ, setSystemWindowZ] = useState(INITIAL_SYSTEM_WINDOW_Z);
   const [nativeApps, setNativeApps] = useState<Record<NativeAppId, NativeAppWindowState>>({
     activity: { id: 'activity', open: false, minimized: false, zIndex: 100 },
   });
 
   const focusSystemWindow = useCallback(
-    (id: 'settings' | 'artifacts-library' | 'artifact-workbench' | 'quick-look') => {
+    (id: SystemWindowId) => {
       wlandRef.current?.input.blur();
       setFocusedNativeApp(null);
       setFocusedSystemWindow(id);
-      const z = allocateWindowZ();
-      setSystemWindowZ((prev) => {
-        if (id === 'settings') return { ...prev, settings: z };
-        if (id === 'artifacts-library') return { ...prev, artifactsLibrary: z };
-        if (id === 'artifact-workbench') return { ...prev, artifactWorkbench: z };
-        return { ...prev, quickLook: z };
-      });
+      setSystemWindowZ((prev) =>
+        focusSystemWindowZ(prev, id, windowZRef.current, allocateWindowZ),
+      );
     },
     [allocateWindowZ],
+  );
+
+  const handleFocusArtifactsLibrary = useCallback(
+    () => focusSystemWindow('artifacts-library'),
+    [focusSystemWindow],
+  );
+  const handleFocusArtifactWorkbench = useCallback(
+    () => focusSystemWindow('artifact-workbench'),
+    [focusSystemWindow],
+  );
+  const handleFocusQuickLook = useCallback(
+    () => focusSystemWindow('quick-look'),
+    [focusSystemWindow],
+  );
+  const handleFocusSettings = useCallback(
+    () => focusSystemWindow('settings'),
+    [focusSystemWindow],
   );
 
   const [orbObstacleRect, setOrbObstacleRect] = useState<ViewportObstacleBox | null>(null);
@@ -1013,6 +1026,7 @@ export function App() {
     toasts,
     pushToast: pushFeedbackToast,
     dismissToast,
+    clearToasts,
     notifyWarning,
   } = useActionFeedback();
   const setupModalOpenRef = useRef(false);
@@ -1023,7 +1037,7 @@ export function App() {
 
   const pushDesktopToast = useCallback(
     (toast: DesktopToastInput, durationMs = 5500) => {
-      if (setupModalOpenRef.current) {
+      if (setupModalOpenRef.current || voiceBootstrapPhaseRef.current !== 'inactive') {
         pendingSetupToastsRef.current = [
           ...pendingSetupToastsRef.current.slice(-2),
           { toast, durationMs },
@@ -3616,8 +3630,8 @@ export function App() {
   }, [persistVoiceBootstrapCompletion, voiceBootstrapRuntime.ready, waylandReady]);
 
   const handleStartVoiceBootstrap = useCallback(
-    (opts: { runtimeReady: boolean; silent?: boolean; skipLiveVoice?: boolean }) => {
-      if (!spaceInitializedRef.current) return;
+    (opts: { runtimeReady: boolean; silent?: boolean; skipLiveVoice?: boolean }): boolean => {
+      if (!spaceInitializedRef.current) return false;
       const readyNow = Boolean(opts.runtimeReady || waylandReady);
       setVoiceBootstrapRuntime({ ready: readyNow, percent: readyNow ? 100 : 12 });
       setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
@@ -3629,6 +3643,7 @@ export function App() {
         silent: Boolean(opts.silent),
         skipLiveVoice: Boolean(opts.skipLiveVoice),
       });
+      clearToasts();
       // Allow Hi0Onboarding's `data-waking="true"` theater-dim dissolve (560ms) to crossfade
       // smoothly into `#05070B` before unmounting, avoiding an abrupt 0ms white-to-black flash.
       if (onboardingWakeExitTimerRef.current !== null) {
@@ -3650,9 +3665,60 @@ export function App() {
       void refreshMcpClients();
       void refreshStatus();
       void managedActions.refreshStatus();
+      return true;
     },
-    [managedActions, refreshStatus, setOsOnboardingOpen, waylandReady],
+    [clearToasts, managedActions, refreshStatus, setOsOnboardingOpen, waylandReady],
   );
+
+  const completeOnboardingExit = useCallback(() => {
+    if (!onboardingStepReq.reconfigure && !spaceInitializedRef.current) {
+      return false;
+    }
+    if (
+      shouldPersistOnboardingCompletion({
+        reconfigureMode: onboardingStepReq.reconfigure,
+        waylandReady,
+        bootstrapRuntimeReady: voiceBootstrapRuntime.ready,
+      })
+    ) {
+      try {
+        localStorage.setItem('hi0.onboarding.v1.done', 'true');
+      } catch {
+        // Ignore storage errors
+      }
+      void hubFetch('/api/space/voice-bootstrap/complete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ completedAt: new Date().toISOString() }),
+      }).catch(() => null);
+    }
+    if (typeof window !== 'undefined') {
+      const cleaned = stripOnboardingQueryParam(window.location.href);
+      if (cleaned) {
+        try {
+          window.history.replaceState(window.history.state, '', cleaned);
+        } catch {
+          // Ignore history API restrictions
+        }
+      }
+    }
+    setDesktopRevealing(true);
+    window.setTimeout(() => setDesktopRevealing(false), 640);
+    setOnboardingDefaultDir(null);
+    setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
+    setOsOnboardingOpen(false);
+    void refreshMcpClients();
+    void refreshStatus();
+    void managedActions.refreshStatus();
+    return true;
+  }, [
+    managedActions,
+    onboardingStepReq.reconfigure,
+    refreshStatus,
+    setOsOnboardingOpen,
+    voiceBootstrapRuntime.ready,
+    waylandReady,
+  ]);
 
   const handleReplayVoiceBootstrap = useCallback(() => {
     const latestManaged = getManagedAgentShellSnapshot();
@@ -3666,10 +3732,11 @@ export function App() {
     setLauncherOpen(false);
     setVoiceBootstrapRuntime({ ready: Boolean(waylandReady), percent: waylandReady ? 100 : 12 });
     onboardingCompletionPersistedRef.current = false;
+    clearToasts();
     voiceBootstrapPhaseRef.current = 'abyss';
     setVoiceBootstrapPhase('abyss');
     spiritOrbDockRef.current?.startBootstrapVoice({ silent: false, skipLiveVoice });
-  }, [waylandReady]);
+  }, [clearToasts, waylandReady]);
 
   const handleLaunchBootstrapMission = useCallback(
     (prompt: string, label: string) => {
@@ -3693,13 +3760,19 @@ export function App() {
   setupModalOpenRef.current = setupModalOpen;
 
   useEffect(() => {
-    if (setupModalOpen || pendingSetupToastsRef.current.length === 0) return;
+    if (
+      setupModalOpen ||
+      voiceBootstrapPhase !== 'inactive' ||
+      pendingSetupToastsRef.current.length === 0
+    ) {
+      return;
+    }
     const queued = pendingSetupToastsRef.current;
     pendingSetupToastsRef.current = [];
     for (const entry of queued) {
       pushDesktopToast(entry.toast, entry.durationMs);
     }
-  }, [setupModalOpen, pushDesktopToast]);
+  }, [setupModalOpen, voiceBootstrapPhase, pushDesktopToast]);
   // Keep the focused dock-free Agent Stage active during AWAITING_HUMAN so human takeover
   // unlocks pointer/keyboard interaction in-place without switching back to classic desktop.
   const agentStageMode =
@@ -4814,7 +4887,7 @@ export function App() {
                   companionSide={companionSide}
                   zIndex={systemWindowZ.artifactsLibrary}
                   focused={focusedSystemWindow === 'artifacts-library'}
-                  onFocus={() => focusSystemWindow('artifacts-library')}
+                  onFocus={handleFocusArtifactsLibrary}
                   onClose={() => {
                     setArtifactsLibraryOpen(false);
                     setFocusedSystemWindow((curr) => (curr === 'artifacts-library' ? null : curr));
@@ -5169,13 +5242,6 @@ export function App() {
             </Suspense>
           </div>
         </div>
-      ) : null}
-      {!setupModalOpen ? (
-        <DesktopToastLayer
-          toasts={toasts}
-          topBarOffset={toastTopOffset}
-          onDismissToast={dismissToast}
-        />
       ) : null}
       {/* Fallback quiet activity pill only when activity drawer has no entries yet */}
       {fallbackActivityPillVisible && fallbackActivitySummary ? (
@@ -5760,7 +5826,7 @@ export function App() {
               topStripVisible={workspaceStripVisible}
               zIndex={systemWindowZ.artifactWorkbench}
               focused={focusedSystemWindow === 'artifact-workbench'}
-              onFocus={() => focusSystemWindow('artifact-workbench')}
+              onFocus={handleFocusArtifactWorkbench}
               returnFocusRef={artifactWorkbenchReturnFocusRef}
               stageToggle={
                 activeDesktopId !== 'home' && desktopViewMode === 'artifact'
@@ -5800,7 +5866,7 @@ export function App() {
               focused={focusedSystemWindow === 'quick-look'}
               companionOpen={companionDrawerOpen}
               companionSide={companionSide}
-              onFocus={() => focusSystemWindow('quick-look')}
+              onFocus={handleFocusQuickLook}
               onClose={() => {
                 handleQuickLookClose();
                 setFocusedSystemWindow((curr) => (curr === 'quick-look' ? null : curr));
@@ -5845,7 +5911,7 @@ export function App() {
               focused={focusedSystemWindow === 'settings'}
               companionOpen={companionDrawerOpen}
               companionSide={companionSide}
-              onFocus={() => focusSystemWindow('settings')}
+              onFocus={handleFocusSettings}
             requestedRoute={settingsRequestedRoute}
             theme={theme}
             themePreference={themePreference}
@@ -5974,29 +6040,7 @@ export function App() {
                 void refreshMcpClients();
                 return managedActions.refreshStatus();
               }}
-              onComplete={() => {
-                if (shouldPersistOnboardingCompletion({ reconfigureMode: onboardingStepReq.reconfigure, waylandReady, bootstrapRuntimeReady: voiceBootstrapRuntime.ready })) {
-                  try { localStorage.setItem('hi0.onboarding.v1.done', 'true'); } catch { /* Ignore */ }
-                  void hubFetch('/api/space/voice-bootstrap/complete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ completedAt: new Date().toISOString() }) }).catch(() => null);
-                }
-                if (typeof window !== 'undefined') {
-                  const cleaned = stripOnboardingQueryParam(window.location.href);
-                  if (cleaned) {
-                    try {
-                      window.history.replaceState(window.history.state, '', cleaned);
-                    } catch {
-                      // Ignore history API restrictions
-                    }
-                  }
-                }
-                setDesktopRevealing(true);
-                window.setTimeout(() => setDesktopRevealing(false), 640);
-                setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
-                setOsOnboardingOpen(false);
-                void refreshMcpClients();
-                void refreshStatus();
-                void managedActions.refreshStatus();
-              }}
+              onComplete={completeOnboardingExit}
               onPrepareVoiceBootstrap={(opts) => {
                 spiritOrbDockRef.current?.prepareBootstrapAudio(opts);
               }}
@@ -6006,26 +6050,7 @@ export function App() {
               onStartVoiceBootstrap={handleStartVoiceBootstrap}
               onHeroOrbSlotChange={setOnboardingHeroSlot}
               onStartVoiceSession={() => {
-                if (
-                  shouldPersistOnboardingCompletion({
-                    reconfigureMode: onboardingStepReq.reconfigure,
-                    waylandReady,
-                    bootstrapRuntimeReady: voiceBootstrapRuntime.ready,
-                  })
-                ) {
-                  try {
-                    localStorage.setItem('hi0.onboarding.v1.done', 'true');
-                  } catch {
-                    // Ignore
-                  }
-                }
-                setDesktopRevealing(true);
-                window.setTimeout(() => setDesktopRevealing(false), 640);
-                setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
-                setOsOnboardingOpen(false);
-                void refreshMcpClients();
-                void refreshStatus();
-                void managedActions.refreshStatus();
+                if (!completeOnboardingExit()) return;
                 setAutoStartVoiceSeq((prev) => prev + 1);
               }}
               onClose={() => {
@@ -6087,6 +6112,15 @@ export function App() {
         </DialogContent>
       </Dialog>
     </div>
+
+    {/* Dedicated Top-Level Desktop Toast Layer (root stacking context outside inert .hi0-desktop-main so onboarding warnings layer above .hi0-os-ob) */}
+    {voiceBootstrapPhase !== 'abyss' ? (
+      <DesktopToastLayer
+        toasts={toasts}
+        topBarOffset={toastTopOffset}
+        onDismissToast={dismissToast}
+      />
+    ) : null}
 
     {/* Pure black abyss veil (#05070B, zero blur, opacity-only 900ms fade) sitting ABOVE desktop & BELOW the single SpiritOrbDock */}
     {voiceBootstrapPhase === 'abyss' || voiceBootstrapPhase === 'revealing' ? (

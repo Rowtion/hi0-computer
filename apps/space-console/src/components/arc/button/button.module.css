@@ -1,6 +1,6 @@
 /* Hi0 Material Design 3 Button — Full Pill / Circular Geometry, Flat Tonal Elevation, State Layers */
 .button { position: relative; display: inline-flex; min-height: 32px; align-items: center; justify-content: center; gap: 6px; border: 1px solid transparent; border-radius: var(--md-sys-shape-corner-full, var(--radius-pill, 9999px)); padding: 0 16px; font: inherit; font-size: var(--text-control, 13px); font-weight: 500; letter-spacing: 0.1px; line-height: 1.2; text-decoration: none; white-space: nowrap; cursor: pointer; -webkit-tap-highlight-color: transparent; transition: color var(--duration-fast) var(--ease-standard), background-color var(--duration-fast) var(--ease-standard), border-color var(--duration-fast) var(--ease-standard), opacity var(--duration-fast) var(--ease-standard), box-shadow var(--duration-fast) var(--ease-standard), transform var(--duration-fast) var(--ease-standard); }
-.button:disabled { cursor: not-allowed; opacity: .52; }
+.button:disabled, .button[aria-disabled="true"]:not([aria-busy="true"]) { cursor: not-allowed; opacity: .52; }
 .button[aria-busy="true"] { cursor: progress; }
 /* Anchors of floating layers never scale: Radix opens on pointerdown and would measure a shrunken trigger. */
 .button:is([aria-haspopup]:not([aria-haspopup="false"]), [data-state], [role="combobox"]) { transform: none !important; }
@@ -16,20 +16,20 @@
 .chip { min-height: 26px; padding-inline: 12px; border-radius: var(--md-sys-shape-corner-full, var(--radius-pill, 9999px)); font-size: var(--text-caption, 12px); font-weight: 500; color: var(--md-sys-color-on-surface-variant, var(--hi0-ink-secondary)); background: var(--md-sys-color-surface-container-low, var(--hi0-control)); border-color: var(--md-sys-color-outline-variant, var(--hi0-border-subtle)); }
 .chip:is([data-active="true"], [data-on="true"], [aria-pressed="true"]) { color: var(--md-sys-color-on-secondary-container, var(--hi0-accent-text)); background: var(--md-sys-color-secondary-container, var(--hi0-accent-soft)); border-color: transparent; }
 /* Disabled M3 buttons use 12% on-surface container & 38% on-surface ink. */
-.primary:disabled, .secondary:disabled, .danger:disabled, .chip:disabled { opacity: 1; color: color-mix(in oklab, var(--md-sys-color-on-surface, var(--hi0-ink)) 38%, transparent); background: color-mix(in oklab, var(--md-sys-color-on-surface, var(--hi0-ink)) 12%, transparent); border-color: transparent; box-shadow: none; }
-.ghost:disabled { opacity: 1; color: color-mix(in oklab, var(--md-sys-color-on-surface, var(--hi0-ink)) 38%, transparent); }
+:is(.primary, .secondary, .danger, .chip):is(:disabled, [aria-disabled="true"]:not([aria-busy="true"])) { opacity: 1; color: color-mix(in oklab, var(--md-sys-color-on-surface, var(--hi0-ink)) 38%, transparent); background: color-mix(in oklab, var(--md-sys-color-on-surface, var(--hi0-ink)) 12%, transparent); border-color: transparent; box-shadow: none; }
+.ghost:is(:disabled, [aria-disabled="true"]:not([aria-busy="true"])) { opacity: 1; color: color-mix(in oklab, var(--md-sys-color-on-surface, var(--hi0-ink)) 38%, transparent); }
 @media (hover: hover) and (pointer: fine) {
-  .primary:hover:not(:disabled) { background: color-mix(in oklab, var(--md-sys-color-primary, var(--hi0-accent)) 92%, var(--md-sys-color-on-primary, #FFFFFF) 8%); box-shadow: var(--md-sys-elevation-1); }
-  .secondary:hover:not(:disabled) { background: var(--md-sys-color-surface-container-highest, var(--hi0-control-hover)); }
-  .ghost:hover:not(:disabled) { color: var(--md-sys-color-on-surface, var(--hi0-ink-strong)); background: color-mix(in oklab, var(--md-sys-color-on-surface, var(--hi0-ink)) 8%, transparent); }
-  .danger:hover:not(:disabled) { color: var(--md-sys-color-on-error-container, var(--hi0-danger)); background: var(--md-sys-color-error-container, var(--hi0-danger-soft)); }
-  .chip:hover:not(:disabled) { color: var(--md-sys-color-on-surface, var(--hi0-ink-strong)); background: var(--md-sys-color-surface-container, var(--hi0-control-hover)); }
-  .chip:is([data-active="true"], [data-on="true"], [aria-pressed="true"]):hover:not(:disabled) { color: var(--md-sys-color-on-secondary-container, var(--hi0-accent-text)); background: color-mix(in oklab, var(--md-sys-color-secondary-container, var(--hi0-accent-soft)) 90%, var(--md-sys-color-on-secondary-container, var(--hi0-ink)) 10%); }
+  .primary:hover:not(:disabled):not([aria-disabled="true"]) { background: color-mix(in oklab, var(--md-sys-color-primary, var(--hi0-accent)) 92%, var(--md-sys-color-on-primary, #FFFFFF) 8%); box-shadow: var(--md-sys-elevation-1); }
+  .secondary:hover:not(:disabled):not([aria-disabled="true"]) { background: var(--md-sys-color-surface-container-highest, var(--hi0-control-hover)); }
+  .ghost:hover:not(:disabled):not([aria-disabled="true"]) { color: var(--md-sys-color-on-surface, var(--hi0-ink-strong)); background: color-mix(in oklab, var(--md-sys-color-on-surface, var(--hi0-ink)) 8%, transparent); }
+  .danger:hover:not(:disabled):not([aria-disabled="true"]) { color: var(--md-sys-color-on-error-container, var(--hi0-danger)); background: var(--md-sys-color-error-container, var(--hi0-danger-soft)); }
+  .chip:hover:not(:disabled):not([aria-disabled="true"]) { color: var(--md-sys-color-on-surface, var(--hi0-ink-strong)); background: var(--md-sys-color-surface-container, var(--hi0-control-hover)); }
+  .chip:is([data-active="true"], [data-on="true"], [aria-pressed="true"]):hover:not(:disabled):not([aria-disabled="true"]) { color: var(--md-sys-color-on-secondary-container, var(--hi0-accent-text)); background: color-mix(in oklab, var(--md-sys-color-secondary-container, var(--hi0-accent-soft)) 90%, var(--md-sys-color-on-secondary-container, var(--hi0-ink)) 10%); }
 }
-.button:active:not(:disabled) { transform: scale(0.985); }
-.primary:active:not(:disabled) { filter: brightness(0.96); }
-.secondary:active:not(:disabled), .ghost:active:not(:disabled), .chip:active:not(:disabled) { color: var(--md-sys-color-on-surface, var(--hi0-ink-strong)); background: color-mix(in oklab, var(--md-sys-color-on-surface, var(--hi0-ink)) 12%, transparent); }
-.danger:active:not(:disabled) { background: var(--md-sys-color-error-container, var(--hi0-danger-soft)); }
+.button:active:not(:disabled):not([aria-disabled="true"]) { transform: scale(0.985); }
+.primary:active:not(:disabled):not([aria-disabled="true"]) { filter: brightness(0.96); }
+.secondary:active:not(:disabled):not([aria-disabled="true"]), .ghost:active:not(:disabled):not([aria-disabled="true"]), .chip:active:not(:disabled):not([aria-disabled="true"]) { color: var(--md-sys-color-on-surface, var(--hi0-ink-strong)); background: color-mix(in oklab, var(--md-sys-color-on-surface, var(--hi0-ink)) 12%, transparent); }
+.danger:active:not(:disabled):not([aria-disabled="true"]) { background: var(--md-sys-color-error-container, var(--hi0-danger-soft)); }
 .sm { min-height: 28px; padding-inline: 12px; font-size: var(--text-control, 13px); border-radius: var(--md-sys-shape-corner-full, var(--radius-pill, 9999px)); }
 .md { min-height: 32px; padding-inline: 16px; font-size: var(--text-control, 13px); border-radius: var(--md-sys-shape-corner-full, var(--radius-pill, 9999px)); }
 .lg { min-height: 36px; padding-inline: 20px; font-size: var(--text-small, 14px); border-radius: var(--md-sys-shape-corner-full, var(--radius-pill, 9999px)); }
@@ -45,4 +45,4 @@
 .spinner { border: 1.5px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .7s linear infinite; }
 .loadingLabel { opacity: 0; }
 @keyframes spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .button { transition: none; } .button:active:not(:disabled) { transform: none; } .labelSlot { transition: opacity var(--duration-instant) linear; } .spinner { animation-duration: .01ms; animation-iteration-count: 1; } }
+@media (prefers-reduced-motion: reduce) { .button { transition: none; } .button:active:not(:disabled):not([aria-disabled="true"]) { transform: none; } .labelSlot { transition: opacity var(--duration-instant) linear; } .spinner { animation-duration: .01ms; animation-iteration-count: 1; } }

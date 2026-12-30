@@ -353,3 +353,99 @@ test('onboarding.css handoff open button uses themed --ob-inline-bg and --ob-gho
     '--ob-ghost-hover must be defined for light and dark themes',
   );
 });
+
+test('onboarding.css microphone cards use canonical onboarding theme tokens', () => {
+  const css = readFileSync(resolve(consoleRoot, 'src/onboarding/onboarding.css'), 'utf8');
+
+  assert.doesNotMatch(
+    css,
+    /--ob-border-subtle/,
+    'onboarding.css must not reference undefined --ob-border-subtle token',
+  );
+  assert.doesNotMatch(
+    css,
+    /--hi0-danger-border/,
+    'onboarding.css must not reference undefined --hi0-danger-border token',
+  );
+  assert.doesNotMatch(
+    css,
+    /--hi0-danger-bg/,
+    'onboarding.css must not reference undefined --hi0-danger-bg token',
+  );
+
+  const micCardMatch = css.match(/\.hi0-os-ob__mic-card\s*\{([^}]*)\}/);
+  assert.ok(micCardMatch, '.hi0-os-ob__mic-card rule must exist');
+  assert.match(micCardMatch[1]!, /border:\s*1px solid var\(--ob-hairline\);/);
+
+  const micTrackMatch = css.match(/\.hi0-os-ob__mic-meter-track\s*\{([^}]*)\}/);
+  assert.ok(micTrackMatch, '.hi0-os-ob__mic-meter-track rule must exist');
+  assert.match(micTrackMatch[1]!, /background:\s*var\(--ob-hairline\);/);
+
+  const micDeniedMatch = css.match(/\.hi0-os-ob__mic-denied\s*\{([^}]*)\}/);
+  assert.ok(micDeniedMatch, '.hi0-os-ob__mic-denied rule must exist');
+  assert.match(
+    micDeniedMatch[1]!,
+    /border:\s*1px solid color-mix\(in oklab,\s*var\(--ob-danger\)\s*35%,\s*transparent\);/,
+  );
+  assert.match(micDeniedMatch[1]!, /background:\s*var\(--ob-danger-bg\);/);
+});
+
+test('onboarding.css and console.css focus rings use --hi0-focus-ring and cover hidden/stripped controls', () => {
+  const onboardingCss = readFileSync(resolve(consoleRoot, 'src/onboarding/onboarding.css'), 'utf8');
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+
+  // None of the :focus-visible rules in onboarding.css should hardcode --hi0-accent as the primary outline color
+  assert.doesNotMatch(
+    onboardingCss,
+    /:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--hi0-accent\b/,
+    'onboarding.css :focus-visible rules must use --hi0-focus-ring instead of --hi0-accent',
+  );
+
+  // Shell window controls focus ring in console.css must use --hi0-focus-ring
+  const winCtrlFocusMatch = consoleCss.match(
+    /\.hi0-shell-win-controls__btn:focus-visible\s*\{([^}]*)\}/,
+  );
+  assert.ok(winCtrlFocusMatch, '.hi0-shell-win-controls__btn:focus-visible rule must exist');
+  assert.match(
+    winCtrlFocusMatch[1]!,
+    /outline:\s*2px solid var\(--hi0-focus-ring,\s*var\(--hi0-accent\)\);/,
+  );
+
+  // + More provider select wrapper must render a keyboard focus ring
+  const moreWrapFocusMatch = onboardingCss.match(
+    /\.hi0-os-ob__more-wrap:focus-within:has\(:focus-visible\)\s*\{([^}]*)\}/,
+  );
+  assert.ok(
+    moreWrapFocusMatch,
+    '.hi0-os-ob__more-wrap:focus-within:has(:focus-visible) rule must exist',
+  );
+  assert.match(moreWrapFocusMatch[1]!, /outline:\s*2px solid var\(--hi0-focus-ring\);/);
+  assert.match(moreWrapFocusMatch[1]!, /outline-offset:\s*2px;/);
+
+  // Act 0 Gemini key capsule must render a keyboard focus ring when the inner input has :focus-visible
+  const capsuleFocusMatch = onboardingCss.match(
+    /\.hi0-os-ob__awakening-capsule:has\(\.hi0-os-ob__awakening-input:focus-visible\)\s*\{([^}]*)\}/,
+  );
+  assert.ok(
+    capsuleFocusMatch,
+    '.hi0-os-ob__awakening-capsule:has(.hi0-os-ob__awakening-input:focus-visible) rule must exist',
+  );
+  assert.match(capsuleFocusMatch[1]!, /outline:\s*2px solid var\(--hi0-focus-ring\);/);
+  assert.match(capsuleFocusMatch[1]!, /outline-offset:\s*2px;/);
+
+  // Native email input must not strip outline and must define a :focus-visible ring
+  const emailInputMatch = onboardingCss.match(/\.hi0-os-ob__email-input\s*\{([^}]*)\}/);
+  assert.ok(emailInputMatch, '.hi0-os-ob__email-input rule must exist');
+  assert.doesNotMatch(
+    emailInputMatch[1]!,
+    /\boutline:\s*none\b/,
+    '.hi0-os-ob__email-input must not strip keyboard focus outline',
+  );
+
+  const emailFocusMatch = onboardingCss.match(
+    /\.hi0-os-ob__email-input:focus-visible\s*\{([^}]*)\}/,
+  );
+  assert.ok(emailFocusMatch, '.hi0-os-ob__email-input:focus-visible rule must exist');
+  assert.match(emailFocusMatch[1]!, /outline:\s*2px solid var\(--hi0-focus-ring\);/);
+  assert.match(emailFocusMatch[1]!, /outline-offset:\s*2px;/);
+});

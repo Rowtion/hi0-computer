@@ -29,6 +29,29 @@ test('renderMarkdownDocument never infinite-loops on empty heading templates or 
   assert.ok(mixed.length >= 4);
 });
 
+test('renderMarkdownDocument renders Markdown table column headers with scope="col"', () => {
+  const md = [
+    '| Metric | Q3 | Q4 |',
+    '| --- | --- | --- |',
+    '| Revenue | $1.2M | $1.5M |',
+    '| Growth | 12% | 25% |',
+  ].join('\n');
+
+  const html = renderToStaticMarkup(
+    React.createElement('div', null, renderMarkdownDocument(md)),
+  );
+
+  assert.match(html, /<table[^>]*>/);
+  assert.match(html, /<th scope="col">Metric<\/th>/);
+  assert.match(html, /<th scope="col">Q3<\/th>/);
+  assert.match(html, /<th scope="col">Q4<\/th>/);
+  assert.doesNotMatch(
+    html,
+    /<th\b(?![^>]*\bscope="col")[^>]*>/,
+    'Every Markdown table header <th> must include scope="col"',
+  );
+});
+
 test('tokenizeCodeLine classifies tokens accurately across every EditorLanguage and resets lastIndex between lines', () => {
   const cases: Array<{
     lang: EditorLanguage;

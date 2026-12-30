@@ -7,7 +7,7 @@ import {
   Loader2,
   Shield,
 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
 import { Button, useLiveAnnouncer } from '../ui';
@@ -122,6 +122,9 @@ export function DataBackupSettingsSection({
   const [restoreError, setRestoreError] = useState<string | null>(null);
   const [restoreResult, setRestoreResult] = useState<BackupRestoreResponse | null>(null);
 
+  const filePickerButtonRef = useRef<HTMLButtonElement | null>(null);
+  const inspectSeqRef = useRef(0);
+
   const fetchSummary = useCallback(async () => {
     try {
       const res = await hubFetch('/api/system/backup/summary', { method: 'GET' });
@@ -141,7 +144,7 @@ export function DataBackupSettingsSection({
   }, [active, fetchSummary]);
 
   const handleExport = useCallback(async () => {
-    if (exportStatus === 'exporting') return;
+    if (exportStatus === 'exporting' || restoring) return;
     setExportStatus('exporting');
     setExportError(null);
     try {
@@ -182,46 +185,71 @@ export function DataBackupSettingsSection({
       setExportStatus('idle');
       announce(message, { politeness: 'assertive' });
     }
-  }, [announce, exportStatus, t]);
+  }, [announce, exportStatus, restoring, t]);
 
   const handleSelectFile = useCallback(
     async (file: File | undefined) => {
       if (!file) return;
+      const seq = ++inspectSeqRef.current;
+      if (
+        typeof document !== 'undefined' &&
+        (!document.activeElement ||
+          document.activeElement === document.body ||
+          document.activeElement === document.documentElement)
+      ) {
+        filePickerButtonRef.current?.focus();
+      }
       setSelectedFile(file);
       setInspection(null);
       setInspectError(null);
       setRestoreError(null);
       setRestoreResult(null);
       setInspecting(true);
+      announce(t('settings.backup.inspecting'), { politeness: 'polite' });
 
       try {
         const buffer = await file.arrayBuffer();
+        if (inspectSeqRef.current !== seq) return;
         const res = await hubFetch('/api/system/backup/inspect', {
           method: 'POST',
           headers: { 'Content-Type': 'application/octet-stream' },
           body: buffer,
         });
+        if (inspectSeqRef.current !== seq) return;
         const data = (await res.json().catch(() => ({ ok: false }))) as BackupInspectResponse;
-        if (!res.ok || !data.ok || !data.counts) {
+        if (inspectSeqRef.current !== seq) return;
+        if (!res.ok || !data.ok || !data.valid || !data.counts) {
           const msg = data.error || t('settings.backup.invalidFallback');
           setInspectError(msg);
           announce(msg, { politeness: 'assertive' });
         } else {
           setInspection(data);
+          announce(
+            t('settings.backup.inspectReady', {
+              conversations: data.counts.conversations,
+              memories: data.counts.memories,
+              connectors: data.counts.connectorConfigs,
+              artifacts: data.counts.artifacts,
+            }),
+            { politeness: 'polite' },
+          );
         }
       } catch {
+        if (inspectSeqRef.current !== seq) return;
         const msg = t('settings.backup.invalidFallback');
         setInspectError(msg);
         announce(msg, { politeness: 'assertive' });
       } finally {
-        setInspecting(false);
+        if (inspectSeqRef.current === seq) {
+          setInspecting(false);
+        }
       }
     },
     [announce, t],
   );
 
   const handleRestore = useCallback(async () => {
-    if (!selectedFile || !inspection?.valid || restoring) return;
+    if (!selectedFile || !inspection?.valid || restoring || inspecting) return;
     setRestoring(true);
     setRestoreError(null);
     setRestoreResult(null);
@@ -251,9 +279,19 @@ export function DataBackupSettingsSection({
     } finally {
       setRestoring(false);
     }
-  }, [announce, fetchSummary, inspection, onWorkspaceRestored, restoring, selectedFile, t]);
+  }, [
+    announce,
+    fetchSummary,
+    inspecting,
+    inspection,
+    onWorkspaceRestored,
+    restoring,
+    selectedFile,
+    t,
+  ]);
 
   const triggerFilePicker = () => {
+    if (inspecting || restoring) return;
     const picker = document.createElement('input');
     picker.type = 'file';
     picker.accept = '.hi0backup,application/octet-stream,application/zip';
@@ -294,7 +332,7 @@ export function DataBackupSettingsSection({
               size="sm"
               variant="primary"
               loading={exportStatus === 'exporting'}
-              disabled={exportStatus === 'exporting' || restoring}
+              aria-disabled={exportStatus === 'exporting' || restoring || undefined}
               data-action="export-workspace-backup"
               onClick={() => void handleExport()}
             >
@@ -307,7 +345,7 @@ export function DataBackupSettingsSection({
           </div>
 
           {exportError ? (
-            <div className="hi0-backup__callout hi0-backup__callout--danger" role="alert">
+            <div className="hi0-backup__callout hi0-backup__callout--danger">
               <AlertTriangle size={15} className="hi0-backup__callout-icon" aria-hidden="true" />
               <span>{exportError}</span>
             </div>
@@ -327,35 +365,19 @@ export function DataBackupSettingsSection({
         </h3>
 
         <div className="hi0-backup__card">
-          {!selectedFile ? (
-            <div className="hi0-backup__top-row hi0-backup__top-row--center">
-              <div className="hi0-backup__lead">
-                <span className="hi0-macset__row-icon hi0-backup__icon" aria-hidden="true">
-                  <FolderArchive size={18} strokeWidth={1.9} />
-                </span>
-                <div className="hi0-backup__copy">
-                  <h4 className="hi0-backup__card-title">{t('settings.backup.selectTitle')}</h4>
-                  <p className="hi0-backup__card-desc">{t('settings.backup.selectDesc')}</p>
-                </div>
-              </div>
-              <Button
-                size="sm"
-                variant="secondary"
-                disabled={restoring}
-                data-action="choose-backup-archive"
-                onClick={triggerFilePicker}
-              >
-                {t('settings.backup.chooseButton')}
-              </Button>
-            </div>
-          ) : (
-            <>
-              <div className="hi0-backup__top-row hi0-backup__top-row--center">
-                <div className="hi0-backup__lead">
-                  <span className="hi0-macset__row-icon hi0-backup__icon" aria-hidden="true">
-                    <FolderArchive size={18} strokeWidth={1.9} />
-                  </span>
-                  <div className="hi0-backup__copy">
+          <div className="hi0-backup__top-row hi0-backup__top-row--center">
+            <div className="hi0-backup__lead">
+              <span className="hi0-macset__row-icon hi0-backup__icon" aria-hidden="true">
+                <FolderArchive size={18} strokeWidth={1.9} />
+              </span>
+              <div className="hi0-backup__copy">
+                {!selectedFile ? (
+                  <>
+                    <h4 className="hi0-backup__card-title">{t('settings.backup.selectTitle')}</h4>
+                    <p className="hi0-backup__card-desc">{t('settings.backup.selectDesc')}</p>
+                  </>
+                ) : (
+                  <>
                     <div className="hi0-backup__filename hi0-macset__mono" title={selectedFile.name}>
                       {selectedFile.name}
                     </div>
@@ -374,23 +396,30 @@ export function DataBackupSettingsSection({
                         formatBytes(selectedFile.size)
                       )}
                     </div>
-                  </div>
-                </div>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={inspecting || restoring}
-                  data-action="choose-other-backup"
-                  onClick={triggerFilePicker}
-                >
-                  {t('settings.backup.chooseOtherButton')}
-                </Button>
+                  </>
+                )}
               </div>
+            </div>
+            <Button
+              ref={filePickerButtonRef}
+              size="sm"
+              variant="secondary"
+              loading={inspecting}
+              aria-disabled={inspecting || restoring || undefined}
+              data-action={selectedFile ? 'choose-other-backup' : 'choose-backup-archive'}
+              onClick={triggerFilePicker}
+            >
+              {selectedFile
+                ? t('settings.backup.chooseOtherButton')
+                : t('settings.backup.chooseButton')}
+            </Button>
+          </div>
 
+          {selectedFile ? (
+            <>
               {inspectError ? (
                 <div
                   className="hi0-backup__callout hi0-backup__callout--danger"
-                  role="alert"
                   data-testid="backup-inspect-error"
                 >
                   <AlertTriangle size={15} className="hi0-backup__callout-icon" aria-hidden="true" />
@@ -444,7 +473,6 @@ export function DataBackupSettingsSection({
                   {restoreError ? (
                     <div
                       className="hi0-backup__callout hi0-backup__callout--danger"
-                      role="alert"
                       data-testid="backup-restore-error"
                     >
                       <AlertTriangle
@@ -459,7 +487,6 @@ export function DataBackupSettingsSection({
                   {restoreResult?.restored && restoreResult.counts ? (
                     <div
                       className="hi0-backup__callout hi0-backup__callout--success"
-                      role="status"
                       data-testid="backup-restore-success"
                     >
                       <CheckCircle2
@@ -513,7 +540,7 @@ export function DataBackupSettingsSection({
                       size="sm"
                       variant="primary"
                       loading={restoring}
-                      disabled={restoring || inspecting}
+                      aria-disabled={restoring || inspecting || undefined}
                       data-action="restore-workspace-backup"
                       onClick={() => void handleRestore()}
                     >
@@ -525,7 +552,7 @@ export function DataBackupSettingsSection({
                 </>
               ) : null}
             </>
-          )}
+          ) : null}
         </div>
       </section>
     </div>

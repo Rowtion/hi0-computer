@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { m, useReducedMotion } from 'motion/react';
 import {
   Check,
@@ -174,13 +174,14 @@ interface SpreadsheetState {
   error: string | null;
 }
 
-function SpreadsheetTableView({
+export function SpreadsheetTableView({
   sheet,
   truncatedLabel,
 }: {
   sheet: SpreadsheetSheetData;
   truncatedLabel?: string;
 }) {
+  const truncationId = useId();
   const head = sheet.rows[0] ?? [];
   const body = sheet.rows.slice(1);
   const colCount = Math.max(
@@ -200,7 +201,10 @@ function SpreadsheetTableView({
         role="region"
         aria-label={sheet.name}
       >
-        <table className="hi0-ql-table">
+        <table
+          className="hi0-ql-table"
+          aria-describedby={truncatedLabel ? truncationId : undefined}
+        >
           <thead>
             <tr>
               <th scope="col" className="hi0-ql-table__rowhead" aria-label="#" />
@@ -235,7 +239,9 @@ function SpreadsheetTableView({
         </table>
       </div>
       {truncatedLabel ? (
-        <div className="hi0-ql-sheet-foot">{truncatedLabel}</div>
+        <div id={truncationId} className="hi0-ql-sheet-foot">
+          {truncatedLabel}
+        </div>
       ) : null}
     </div>
   );
@@ -302,7 +308,9 @@ function SpaceQuickLookOverlayBody({
     copied: copiedContent,
     copy: copyContent,
     reset: resetCopiedContent,
-  } = useCopyFeedback(1400);
+  } = useCopyFeedback(1400, {
+    announceMessage: () => t('common.copied'),
+  });
   const [copyingContent, setCopyingContent] = useState(false);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [deletingMode, setDeletingMode] = useState<'gallery' | 'disk' | null>(null);
