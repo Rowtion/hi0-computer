@@ -3712,6 +3712,11 @@ test('AppleContainerVmDriver: startup reconciliation and orphan sweep prune stop
     mkdirSync(staleStageDir, { recursive: true });
     writeFileSync(join(staleBackupDir, 'old.txt'), 'old', 'utf8');
 
+    let releaseDeleteGate: (() => void) | null = null;
+    const deleteGate = new Promise<void>((resolve) => {
+      releaseDeleteGate = resolve;
+    });
+
     const vm: AppleContainerVmDriver = new AppleContainerVmDriver({
       baseDataDir: dir,
       launcherPort: launcher.port,
@@ -3739,6 +3744,7 @@ test('AppleContainerVmDriver: startup reconciliation and orphan sweep prune stop
           return '';
         }
         if (args[0] === 'delete') {
+          if (releaseDeleteGate) await deleteGate;
           const name = args[args.length - 1]!;
           deletedContainers.push(name);
           containers.delete(name);
@@ -3776,6 +3782,14 @@ test('AppleContainerVmDriver: startup reconciliation and orphan sweep prune stop
       'startup reconciliation must fall back to base vmName when pointer slot is missing',
     );
     assert.equal(existsSync(slotPointerFile), false);
+    assert.deepEqual(
+      deletedContainers,
+      [],
+      'ensureRunning() must resolve before background orphan container deletion finishes',
+    );
+    (releaseDeleteGate as (() => void) | null)?.();
+    releaseDeleteGate = null;
+    await vm.flushBackgroundCleanups();
     assert.deepEqual(
       deletedContainers.sort(),
       ['hi0-computer-slot-stale-1', 'hi0-computer-slot-stale-2'],
