@@ -704,6 +704,7 @@ test(
       downloadsDir: join(dir, 'downloads'),
       spaceDir: dir,
       egressProxy: egress,
+      startupTimeoutMs: process.platform === 'win32' ? 60_000 : 30_000,
       isAllowedLoopbackUrl: (u) => u.hostname === '127.0.0.1' && Number(u.port) === port,
     });
 

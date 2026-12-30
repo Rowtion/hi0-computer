@@ -2181,9 +2181,10 @@ hi0.result({"results": results, "elapsedMs": elapsed_ms})
       ['w0', 'w1', 'w2', 'w3'],
       `Expected out-of-order replies, got ${JSON.stringify(replyOrder)}`,
     );
+    const maxOverlapMs = process.platform === 'win32' ? 650 : 450;
     assert.ok(
-      out.elapsedMs < 450,
-      `Expected 4 concurrent >=150ms RPCs to overlap (~210ms), took ${out.elapsedMs.toFixed(1)}ms`,
+      out.elapsedMs < maxOverlapMs,
+      `Expected 4 concurrent >=150ms RPCs to overlap (~210ms, serial 710ms), took ${out.elapsedMs.toFixed(1)}ms`,
     );
   } finally {
     dispatcher.close();
@@ -2494,7 +2495,12 @@ test('CodeModeDispatcher warmup() swallows startup errors and os.killpg aborts e
       signal: pyAc.signal,
       code: `
 import subprocess, sys, time
-p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+p = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(30)"],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
 with open(${JSON.stringify(pidFile)}, "w", encoding="utf-8") as f:
     f.write(str(p.pid))
 time.sleep(30)
@@ -2699,7 +2705,12 @@ ${exitCode !== 0 ? `sys.exit(${exitCode})` : ''}
       signal: ac.signal,
       code: `
 import subprocess, sys, time
-p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+p = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(30)"],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
 with open(${JSON.stringify(grandPidFile)}, "w", encoding="utf-8") as f:
     f.write(str(p.pid))
 time.sleep(30)
