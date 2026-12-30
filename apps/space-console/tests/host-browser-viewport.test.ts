@@ -225,11 +225,17 @@ test('computeCdpModifiers, mouse buttons, key payload builder, backoff, and WS U
     },
   );
 
-  // Exponential backoff capped at 5000ms
+  // Jittered exponential backoff (400ms base, capped at 5000ms, [0.5, 1.0] jitter)
   assert.deepEqual(
-    [0, 1, 2, 3, 4, 5].map((a) => computeReconnectDelayMs(a)),
+    [0, 1, 2, 3, 4, 5].map((a) => computeReconnectDelayMs(a, { random: () => 1 })),
     [400, 800, 1600, 3200, 5000, 5000],
   );
+  assert.deepEqual(
+    [0, 1, 2, 3, 4, 5].map((a) => computeReconnectDelayMs(a, { random: () => 0 })),
+    [200, 400, 800, 1600, 2500, 2500],
+  );
+  const sampleDelay = computeReconnectDelayMs(0);
+  assert.ok(sampleDelay >= 200 && sampleDelay <= 400, `Expected jittered delay in [200, 400], got ${sampleDelay}`);
 
   assert.equal(
     buildHostBrowserWsUrl('http:', '127.0.0.1:19876', 'local-console'),
@@ -1496,6 +1502,8 @@ test('MCP sidebar viewerToken hot-update, focus wakeup, and reconnectWakeKey syn
   assert.match(helperSrc, /window\.addEventListener\('focus',\s*onVisibilityOrOnline\)/);
   assert.match(helperSrc, /onMcpViewerTokenChange\(/);
   assert.match(helperSrc, /requestMcpViewerTokenRefresh\(/);
+  assert.match(helperSrc, /new ReconnectingWebSocket\(/);
+  assert.doesNotMatch(helperSrc, /new WebSocket\(/);
   assert.match(vpSrc, /createManagedHostBrowserSocket\(/);
   assert.match(vpSrc, /reconnectWakeKey\?:/);
   assert.match(stageSrc, /reconnectWakeKey=\{controlState\}/);

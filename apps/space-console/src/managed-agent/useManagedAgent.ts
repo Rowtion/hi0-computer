@@ -7,6 +7,7 @@ import {
   requestMcpViewerTokenRefresh,
 } from '../lib/hub-auth';
 import { hubMutate, type HubMutationResult } from '../lib/hub-mutation';
+import { computeReconnectDelayMs } from '../lib/reconnecting-ws';
 import { sharedThreadStateLedger } from './thread-state-ledger';
 import { sharedHumanInputCoordinator } from './human-input-coordinator';
 import type { ManagedDesktopDigestItem } from '@hi0/protocol';
@@ -540,11 +541,15 @@ export function computeSseReconnectDelayMs(
   attempt: number,
   randomValue = Math.random(),
 ): number {
-  const safeAttempt = Math.max(0, attempt);
-  const base = Math.min(SSE_RECONNECT_MAX_MS, SSE_RECONNECT_INITIAL_MS * Math.pow(1.6, safeAttempt));
-  const clampedRand = Math.max(0, Math.min(1, randomValue));
-  const jitterFactor = 0.85 + clampedRand * 0.3;
-  return Math.max(100, Math.round(base * jitterFactor));
+  return computeReconnectDelayMs(attempt, {
+    baseDelayMs: SSE_RECONNECT_INITIAL_MS,
+    maxDelayMs: SSE_RECONNECT_MAX_MS,
+    multiplier: 1.6,
+    minDelayMs: 100,
+    jitterMin: 0.85,
+    jitterMax: 1.15,
+    random: () => randomValue,
+  });
 }
 
 export function shouldPollRunningTurn(ctx: {
