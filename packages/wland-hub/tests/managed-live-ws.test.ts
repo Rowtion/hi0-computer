@@ -11965,4 +11965,162 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
 
     clientWs.close();
   });
+
+  it('coalesces concurrent bootstrap.complete and voice.switch on WebRTC into one webrtc.renegotiate with synchronized handshakeEpoch', async () => {
+    const baseDir = makeTempDir('hub-webrtc-boot-voice-coal');
+    const workspaceDir = makeTempDir('ws-webrtc-boot-voice-coal');
+
+    const createdBodies: Array<Record<string, unknown>> = [];
+    let createSeq = 0;
+    let upstreamServer: ReturnType<typeof createServer> | null = null;
+    const upstreamPort = await new Promise<number>((resolve, reject) => {
+      upstreamServer = createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        req.on('end', () => {
+          const rawBody = Buffer.concat(chunks).toString('utf8');
+          const reqUrl = req.url ?? '';
+          if (reqUrl.endsWith('/interactions') && req.method === 'POST') {
+            createSeq += 1;
+            const seq = createSeq;
+            try {
+              createdBodies.push(JSON.parse(rawBody) as Record<string, unknown>);
+            } catch {
+              createdBodies.push({});
+            }
+            const respond = () => {
+              if (res.writableEnded || req.destroyed) return;
+              res.writeHead(200, { 'content-type': 'application/json' });
+              res.end(JSON.stringify({ id: `int_rtc_coal_hub_${seq}`, status: 'idle' }));
+            };
+            // Delay the 2nd interaction creation briefly so bootstrap.complete and voice.switch overlap in flight
+            if (seq === 2) {
+              const t = setTimeout(respond, 120);
+              req.once('close', () => clearTimeout(t));
+            } else {
+              respond();
+            }
+            return;
+          }
+          if (reqUrl.includes(':webrtc') && req.method === 'POST') {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                answer_sdp: 'v=0\r\ns=google-webrtc-coal-answer\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n',
+              }),
+            );
+            return;
+          }
+          res.writeHead(404, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'not found' } }));
+        });
+      });
+      upstreamServer.on('error', reject);
+      upstreamServer.listen(0, '127.0.0.1', () => {
+        const addr = upstreamServer!.address();
+        resolve(typeof addr === 'object' && addr ? addr.port : 0);
+      });
+    });
+    closers.push(
+      () =>
+        new Promise<void>((resolve) => {
+          upstreamServer?.close(() => resolve());
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyBootstrapVoiceCoal_123',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      model: 'gemini-4-neon',
+      setActive: true,
+    });
+
+    const clientMsgs: Array<Record<string, unknown>> = [];
+    const clientWs = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?bootstrap=1&locale=en&transport=webrtc`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
+      },
+    );
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (data, isBinary) => {
+      if (isBinary) return;
+      clientMsgs.push(JSON.parse(data.toString('utf8')) as Record<string, unknown>);
+    });
+    await new Promise<void>((resolve) => clientWs.once('open', resolve));
+
+    clientWs.send(
+      JSON.stringify({
+        type: 'webrtc.offer',
+        offerSdp: 'v=0\r\ns=client-offer\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n',
+      }),
+    );
+    await waitForCondition(
+      () => clientMsgs.some((m) => m.type === 'webrtc.answer'),
+      3_000,
+      'initial webrtc.answer received',
+    );
+    const initialAnswer = clientMsgs.find((m) => m.type === 'webrtc.answer')!;
+    const initialEpoch = Number(initialAnswer.handshakeEpoch);
+    clientWs.send(
+      JSON.stringify({
+        type: 'webrtc.connected',
+        handshakeEpoch: initialEpoch,
+        interactionId: 'int_rtc_coal_hub_1',
+      }),
+    );
+    await waitForCondition(
+      () => clientMsgs.some((m) => m.type === 'live.ready'),
+      3_000,
+      'initial live.ready received',
+    );
+
+    // Send bootstrap.complete and immediately follow with voice.switch('Puck') while swap #2 is in flight
+    clientWs.send(JSON.stringify({ type: 'bootstrap.complete' }));
+    await waitForCondition(() => createSeq >= 2, 1_500, 'bootstrap exit interaction prep started');
+    clientWs.send(JSON.stringify({ type: 'voice.switch', voice: 'Puck' }));
+
+    await waitForCondition(
+      () => clientMsgs.some((m) => m.type === 'webrtc.renegotiate'),
+      3_000,
+      'coalesced webrtc.renegotiate emitted',
+    );
+    await new Promise((r) => setTimeout(r, 200));
+
+    const renegotiateMsgs = clientMsgs.filter((m) => m.type === 'webrtc.renegotiate');
+    assert.equal(renegotiateMsgs.length, 1, 'must emit at most one webrtc.renegotiate');
+    assert.equal(renegotiateMsgs[0]!.voice, 'Puck');
+    assert.ok(
+      Number(renegotiateMsgs[0]!.handshakeEpoch) > initialEpoch,
+      'renegotiate handshakeEpoch must strictly advance',
+    );
+    const finalBody = createdBodies[createdBodies.length - 1]!;
+    assert.equal(
+      ((finalBody.tools as Array<{ name?: string }>) ?? []).some(
+        (t) => t.name === 'complete_bootstrap_identity',
+      ),
+      false,
+      'coalesced renegotiated interaction must omit BOOTSTRAP_IDENTITY_TOOL',
+    );
+    assert.equal(
+      (finalBody.generation_config as { speech_config?: Array<{ voice?: string }> })
+        ?.speech_config?.[0]?.voice,
+      'Puck',
+    );
+
+    clientWs.close();
+  });
 });

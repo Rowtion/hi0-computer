@@ -1392,8 +1392,9 @@ export async function runLiveClientSession(
     fetchImpl: deps.fetchImpl ?? proxyFetch,
     onWebRtcRenegotiate: (payload) => {
       if (cleanedUp || !webrtcActiveMode || clientWs.readyState !== WebSocket.OPEN) return;
+      if (payload.handshakeEpoch < webrtcHandshakeEpoch) return;
       visionStreamer?.stop();
-      webrtcHandshakeEpoch += 1;
+      webrtcHandshakeEpoch = Math.max(webrtcHandshakeEpoch, payload.handshakeEpoch);
       const renegotiateEpoch = webrtcHandshakeEpoch;
       activeWebRtcInteractionId = payload.interactionId;
       abortAllWebRtcSignaling('webrtc_renegotiate');
@@ -2101,7 +2102,10 @@ export async function runLiveClientSession(
     }
   };
 
-  const abortAllWebRtcSignaling = (reason = 'webrtc_signaling_aborted'): void => {
+  const abortAllWebRtcSignaling = (
+    reason = 'webrtc_signaling_aborted',
+    options?: { abortTransport?: boolean },
+  ): void => {
     abortPendingWebRtcPrep(reason);
     for (const ctrl of Array.from(activeWebRtcOfferControllers)) {
       if (!ctrl.signal.aborted) {
@@ -2109,12 +2113,16 @@ export async function runLiveClientSession(
       }
     }
     activeWebRtcOfferControllers.clear();
+    if (options?.abortTransport) {
+      transport.abortWebRtcSignaling(reason);
+    }
   };
 
   const startPendingWebRtcPrep = (
     epoch: number,
   ): Promise<{ interactionId: string; model: string; voice: string }> => {
     abortPendingWebRtcPrep('superseded_by_new_prep');
+    transport.syncWebRtcHandshakeEpoch(epoch);
     const controller = new AbortController();
     pendingWebRtcPrepController = controller;
     pendingWebRtcPrepEpoch = epoch;
@@ -3459,9 +3467,9 @@ export async function runLiveClientSession(
     if (cleanedUp) return;
     cleanedUp = true;
     flushPendingAssistantTranscripts();
-    webrtcHandshakeEpoch += 1;
+    webrtcHandshakeEpoch = transport.advanceWebRtcHandshakeEpoch('client_teardown');
     activeWebRtcInteractionId = null;
-    abortAllWebRtcSignaling('client_teardown');
+    abortAllWebRtcSignaling('client_teardown', { abortTransport: true });
     reflexActuators.stopActiveKeyBurst();
     abortActiveSidecar();
     clearPartialDirectionTimer();
@@ -3588,9 +3596,11 @@ export async function runLiveClientSession(
       const msgEpoch = parseHandshakeEpoch(parsed.handshakeEpoch);
       if (msgEpoch !== null) {
         if (msgEpoch < webrtcHandshakeEpoch) return;
-        if (msgEpoch > webrtcHandshakeEpoch) webrtcHandshakeEpoch = msgEpoch;
+        if (msgEpoch > webrtcHandshakeEpoch) {
+          webrtcHandshakeEpoch = transport.syncWebRtcHandshakeEpoch(msgEpoch);
+        }
       } else if (webrtcHandshakeEpoch === 0) {
-        webrtcHandshakeEpoch = 1;
+        webrtcHandshakeEpoch = transport.advanceWebRtcHandshakeEpoch('webrtc_offer_init');
       }
       const activeEpoch = webrtcHandshakeEpoch;
       const offerSdp = parsed.offerSdp;
@@ -3755,12 +3765,15 @@ export async function runLiveClientSession(
       if (!webrtcActiveMode || webrtcFallbackTriggered || cleanedUp) return;
       webrtcFallbackTriggered = true;
       webrtcActiveMode = false;
-      webrtcHandshakeEpoch = Math.max(webrtcHandshakeEpoch, msgEpoch ?? 0) + 1;
+      webrtcHandshakeEpoch = transport.syncWebRtcHandshakeEpoch(
+        Math.max(webrtcHandshakeEpoch, msgEpoch ?? 0) + 1,
+      );
       activeWebRtcInteractionId = null;
-      abortAllWebRtcSignaling('webrtc_fallback');
+      abortAllWebRtcSignaling('webrtc_fallback', { abortTransport: true });
       registry.preconnectPool?.invalidateAll();
       bootstrapOrchestrator.onWebRtcFallback(firstAudioOutLogged || rollingOutputByQuery.size > 0);
       transport.resetWebRtcBridgeOnly();
+      webrtcHandshakeEpoch = Math.max(webrtcHandshakeEpoch, transport.currentWebRtcHandshakeEpoch);
       void attachWebSocketUpstream();
     } else if (msgType === 'audio.input' && typeof parsed.data === 'string' && parsed.data) {
       if (webrtcActiveMode) return;
@@ -3961,7 +3974,7 @@ export async function runLiveClientSession(
   registry.notifyPreconnectActive?.();
 
   if (webrtcActiveMode) {
-    webrtcHandshakeEpoch += 1;
+    webrtcHandshakeEpoch = transport.advanceWebRtcHandshakeEpoch('initial_webrtc_prep');
     startPendingWebRtcPrep(webrtcHandshakeEpoch);
     return;
   }
