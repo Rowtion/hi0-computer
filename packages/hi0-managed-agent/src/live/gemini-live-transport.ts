@@ -4080,41 +4080,45 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
           break;
         }
 
+        const maxAttempts = Math.max(0, Math.floor(this.options.maxReconnectAttempts ?? DEFAULT_MAX_RECONNECT_ATTEMPTS));
+        const maxElapsedMs = Math.max(100, this.options.maxReconnectElapsedMs ?? DEFAULT_MAX_RECONNECT_ELAPSED_MS);
+        const startedAt = Date.now();
         let connectedOk = false;
-        let lastConnectErr: unknown = null;
-        for (let attempt = 0; attempt < 2 && !this.isTearingDown(); attempt += 1) {
+        let lastConnectErr: string | null = null;
+        for (let attempt = 1; attempt <= maxAttempts && !this.isTearingDown(); attempt += 1) {
+          if (attempt > 1) {
+            const elapsedMs = Date.now() - startedAt;
+            const remainingMs = maxElapsedMs - elapsedMs;
+            if (remainingMs <= 0) {
+              lastConnectErr = `Reconnect time budget exhausted after ${elapsedMs}ms${lastConnectErr ? ` (${lastConnectErr})` : ''}`;
+              break;
+            }
+            const ok = await this.waitForReconnectDelay(this.computeReconnectDelayMs(attempt, remainingMs));
+            if (!ok || this.isTearingDown() || !this.attachedOptions || !this.activeCreds) break;
+          }
+          const attemptElapsedMs = Date.now() - startedAt;
+          const handshakeTimeoutMs = maxElapsedMs - attemptElapsedMs;
+          if (handshakeTimeoutMs <= 0) {
+            lastConnectErr = `Reconnect time budget exhausted after ${attemptElapsedMs}ms${lastConnectErr ? ` (${lastConnectErr})` : ''}`;
+            break;
+          }
           try {
-            await this.connectInteractionsWebSocket(this.activeCreds, metadataPromise);
+            await this.connectInteractionsWebSocket(this.activeCreds, metadataPromise, { handshakeTimeoutMs });
+            if (this.isTearingDown()) { this.cleanupSocketOnly(); break; }
             connectedOk = true;
             break;
           } catch (err) {
-            lastConnectErr = err;
-            const safeMsg = scrubSecretText(
-              err instanceof Error ? err.message : String(err),
-              this.activeCreds.apiKey,
-            );
-            if (isNonRetryableErrorMessage(safeMsg)) {
-              break;
-            }
+            lastConnectErr = scrubSecretText(err instanceof Error ? err.message : String(err), this.activeCreds.apiKey);
+            if (isNonRetryableErrorMessage(lastConnectErr)) break;
           }
         }
 
         if (!connectedOk) {
           lastOk = false;
           if (!this.isTearingDown()) {
-            const safeErr = scrubSecretText(
-              lastConnectErr instanceof Error
-                ? lastConnectErr.message
-                : 'Failed to switch Live voice upstream',
-              this.activeCreds?.apiKey,
-            );
+            const safeErr = lastConnectErr || 'Failed to switch Live voice upstream';
             if (activeSessionId) {
-              this.emit({
-                type: 'audio.error',
-                sessionId: activeSessionId,
-                error: safeErr,
-                timestamp: Date.now(),
-              });
+              this.emit({ type: 'audio.error', sessionId: activeSessionId, error: safeErr, timestamp: Date.now() });
             }
             this.transitionToClosed(safeErr, 'abnormal', 1011);
           }
@@ -4123,11 +4127,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
 
         lastOk = true;
 
-        const queued = this.pendingVoiceSwitch as {
-          voiceName: string;
-          announce: boolean;
-          userTranscript?: string;
-        } | null;
+        const queued = this.pendingVoiceSwitch as { voiceName: string; announce: boolean; userTranscript?: string } | null;
         if (queued && queued.voiceName !== target.voiceName) {
           target = queued;
           this.lifecycleState = 'reconnecting';
@@ -4135,6 +4135,19 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
         }
 
         target = null;
+      }
+      if (lastOk && !this.isTearingDown() && this.isConnectedState()) {
+        const readySessionId = this.attachedOptions?.sessionId;
+        if (readySessionId) {
+          this.emit({
+            type: 'audio.ready',
+            sessionId: readySessionId,
+            transportId: this.id,
+            sampleRateHz: this.currentOutputSampleRateHz,
+            timestamp: Date.now(),
+          });
+        }
+        this.maybeRunPendingBootstrapExitSwap();
       }
       return lastOk;
     } finally {
