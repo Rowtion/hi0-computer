@@ -279,7 +279,7 @@ export function DataBackupSettingsSection({
                 (d as BackupInspectResponse).counts,
             ),
           onErrorPayload: (record) => {
-            if (typeof record.errorCode === 'string') inspectErrorCode = record.errorCode;
+            if (typeof record?.errorCode === 'string') inspectErrorCode = record.errorCode;
           },
         });
         if (inspectSeqRef.current !== seq) return;
@@ -342,7 +342,7 @@ export function DataBackupSettingsSection({
               (d as BackupRestoreResponse).restored,
           ),
         onErrorPayload: (record) => {
-          if (typeof record.errorCode === 'string') restoreErrorCode = record.errorCode;
+          if (typeof record?.errorCode === 'string') restoreErrorCode = record.errorCode;
         },
       });
       if (!result.ok) {
