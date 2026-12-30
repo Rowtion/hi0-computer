@@ -11,6 +11,7 @@ import {
   computeTransientBackoffMs,
   isTransientSqliteError,
 } from './sqlite-retry.js';
+import * as worldPruning from './sqlite-world-pruning.js';
 
 const encoder = new TextEncoder();
 const MAX_CLOSED_STREAMS_CACHE_SIZE = 1024;
@@ -45,6 +46,7 @@ export function openManagedSqliteDb(dbPath: string): DatabaseSync {
   }
 
   db.exec(`
+    PRAGMA auto_vacuum = INCREMENTAL;
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;
     PRAGMA busy_timeout = 5000;
@@ -2047,6 +2049,23 @@ export class SqliteDurableWorld implements World {
         : 'Human verified external side effect did not occur; retry authorized';
     return this.recordSideEffectOutcome(intentId, nextOutcome, {
       resultSummary: summary,
+    });
+  }
+
+  deleteRun(runId: string): worldPruning.DeleteRunResult {
+    worldPruning.discardPendingStreamStateForRun(this.pendingStreamBatches, this.closedStreams, runId);
+    if (this.closed) return { deletedRun: false, deletedEvents: 0, deletedStreams: 0, deletedStreamChunks: 0 };
+    return worldPruning.deleteWorldRunRows(this.db, (fn) => this.runInSavepoint(fn), runId);
+  }
+  deleteSideEffectsForSession(sessionId: string): number {
+    return this.closed ? 0 : worldPruning.deleteSideEffectsForSessionRows(this.db, (fn) => this.runInSavepoint(fn), sessionId);
+  }
+  pruneOrphanedWorldData(options?: worldPruning.PruneOrphanedWorldDataOptions): worldPruning.PruneOrphanedWorldDataResult {
+    if (this.closed) return { batchesRun: 0, deletedRuns: 0, deletedEvents: 0, deletedStreams: 0, deletedStreamChunks: 0, deletedQueueRows: 0, deletedSideEffectRows: 0, hasMore: false, vacuumedPages: false };
+    const bufferedRuns = Array.from(this.pendingStreamBatches.values(), (b) => b.runId);
+    return worldPruning.runPruneOrphanedWorldData(this.db, (fn) => this.runInSavepoint(fn), options, {
+      inMemoryActiveRunIds: bufferedRuns,
+      onRunDeleted: (runId) => worldPruning.discardPendingStreamStateForRun(this.pendingStreamBatches, this.closedStreams, runId),
     });
   }
 

@@ -1,4 +1,11 @@
 export * from './sqlite-world.js';
+export {
+  MIN_ORPHAN_RUN_GRACE_MS,
+  startWorldOrphanSweepScheduler,
+  type DeleteRunResult,
+  type PruneOrphanedWorldDataOptions,
+  type PruneOrphanedWorldDataResult,
+} from './sqlite-world-pruning.js';
 export * from './cron.js';
 export * from './session-store.js';
 export * from './step-screenshots.js';

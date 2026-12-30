@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { dirname, join, resolve } from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import { deleteSessionWorldRowsIfPresent } from './sqlite-world-pruning.js';
 import {
   MANAGED_EFFORT_MODES,
   MANAGED_SESSION_STATUSES,
@@ -3114,7 +3115,13 @@ export class ManagedSessionStore {
           )
           .run(sessionId);
       }
+      const fxRow = this.db
+        .prepare('SELECT fx_session_id FROM managed_sessions WHERE id = ?')
+        .get(sessionId) as { fx_session_id: string | null } | undefined;
       const res = this.db.prepare('DELETE FROM managed_sessions WHERE id = ?').run(sessionId);
+      if (res.changes > 0) {
+        deleteSessionWorldRowsIfPresent(this.db, sessionId, fxRow?.fx_session_id);
+      }
       if (this.getSetting('active_session_id') === sessionId) {
         this.setSetting('active_session_id', null);
       }

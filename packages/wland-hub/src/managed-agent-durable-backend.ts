@@ -36,6 +36,7 @@ import {
   shouldProactivelyRotateEpoch,
   shouldScheduleBackgroundPreCompaction,
   SqliteDurableWorld,
+  startWorldOrphanSweepScheduler,
   syncExternalModelCatalog,
   tokenizeForCjkFts,
   type FxAgentHostTool,
@@ -1087,12 +1088,18 @@ export function createDurableManagedAgentBackend(
         });
       }
 
+      const previousFxSessionId = fxCtx.fxSessionId;
       const nextFxSessionId = await ctx.mintNewFxSessionId();
       const rotatedCtx = store.rotateFxSessionContext(sessionId, {
         fxSessionId: nextFxSessionId,
         compactionSummary: summaryResult.summary,
         compactedThroughSeq: summaryResult.compactedThroughSeq,
       });
+      if (rotatedCtx && previousFxSessionId && previousFxSessionId !== nextFxSessionId) {
+        try { worldInstance.deleteRun(previousFxSessionId); } catch (err) {
+          console.warn(`[wland-hub] failed to prune superseded fx run "${previousFxSessionId}":`, err);
+        }
+      }
       preCompactor.invalidate(sessionId);
       const effectiveSummary = rotatedCtx?.compactionSummary ?? summaryResult.summary;
       const refreshedInstructions = composeSessionInstructions(sessionId, {
@@ -1222,6 +1229,10 @@ export function createDurableManagedAgentBackend(
 
   let closed = false;
   let restoreQuiesceDepth = 0;
+  const stopOrphanSweep = startWorldOrphanSweepScheduler({
+    runSweep: () => { worldInstance.pruneOrphanedWorldData({ maxBatches: 4 }); },
+    shouldSkip: () => closed || storeClosed || restoreQuiesceDepth > 0,
+  });
   let runtimeClosePromise: Promise<void> | null = null;
   let persistenceClosed = false;
 
@@ -1620,7 +1631,13 @@ export function createDurableManagedAgentBackend(
       preCompactor.invalidate(sessionId);
       await fxDriver.cancelSession(sessionId);
       const released = turnState.releaseSession(sessionId);
+      const fxMeta = store.getFxSessionMetadata(sessionId);
       const deleted = store.deleteSession(sessionId);
+      if (deleted) {
+        if (fxMeta?.fxSessionId) worldInstance.deleteRun(fxMeta.fxSessionId);
+        if (fxMeta?.fxSessionId !== sessionId) worldInstance.deleteRun(sessionId);
+        worldInstance.deleteSideEffectsForSession(sessionId);
+      }
       await screenshotStore?.deleteSessionScreenshots(sessionId);
       existingSessionIds.delete(sessionId);
       preCompactor.invalidate(sessionId);
@@ -2239,6 +2256,7 @@ export function createDurableManagedAgentBackend(
       if (closed || storeClosed) {
         throw new Error('Managed agent durable database is closed');
       }
+      try { worldInstance.pruneOrphanedWorldData({ maxBatches: 20 }); } catch {}
       const escaped = resolve(destPath).replace(/'/g, "''");
       db.exec(`VACUUM INTO '${escaped}'`);
     },
@@ -2418,6 +2436,7 @@ export function createDurableManagedAgentBackend(
     closeRuntime(closeOptions) {
       if (!runtimeClosePromise) {
         closed = true;
+        stopOrphanSweep();
         turnState.clearAll();
         existingSessionIds.clear();
         pinnedUserContextBySession.clear();
@@ -2479,6 +2498,7 @@ export function createDurableManagedAgentBackend(
       persistenceClosed = true;
       closed = true;
       storeClosed = true;
+      stopOrphanSweep();
       try {
         store.close();
       } catch {
