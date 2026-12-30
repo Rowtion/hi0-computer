@@ -36,6 +36,10 @@
 .hi0-desktop-root {
   --hi0-wallpaper-accent: var(--hi0-accent);
   --hi0-agent-accent: var(--hi0-wallpaper-accent);
+  --hi0-desktop-safe-left: 84px;
+  --hi0-desktop-safe-right: 24px;
+  --hi0-desktop-safe-top: calc(var(--space-4, 16px) + var(--hi0-win-caption-height, 0px));
+  --hi0-desktop-safe-bottom: 24px;
   position: fixed;
   inset: 0;
   width: 100%;
@@ -44,6 +48,21 @@
   overscroll-behavior: none;
   user-select: none;
   background: var(--hi0-canvas);
+}
+
+.hi0-desktop-root[data-shell-layout='docked'] {
+  --hi0-desktop-safe-left: 70px;
+  --hi0-desktop-safe-right: 24px;
+}
+
+.hi0-desktop-root[data-shell-edge='right'] {
+  --hi0-desktop-safe-left: 24px;
+  --hi0-desktop-safe-right: 84px;
+}
+
+.hi0-desktop-root[data-shell-edge='right'][data-shell-layout='docked'] {
+  --hi0-desktop-safe-left: 24px;
+  --hi0-desktop-safe-right: 70px;
 }
 
 .hi0-desktop-main {

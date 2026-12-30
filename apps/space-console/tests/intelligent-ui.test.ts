@@ -792,12 +792,29 @@ function readCssPxProp(css: string, selector: string, prop: string): number {
   const escapedSelector = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const blockMatch = css.match(new RegExp(`^${escapedSelector}\\s*\\{([^}]*)\\}`, 'm'));
   assert.ok(blockMatch, `Expected CSS rule for ${selector}`);
-  const propMatch = blockMatch[1].match(new RegExp(`\\b${prop}:\\s*(\\d+(?:\\.\\d+)?)px\\s*;`));
-  assert.ok(propMatch, `Expected ${prop}: <N>px inside ${selector}`);
-  return Number(propMatch[1]);
+  const directMatch = blockMatch[1].match(new RegExp(`\\b${prop}:\\s*(\\d+(?:\\.\\d+)?)px\\s*;`));
+  if (directMatch) {
+    return Number(directMatch[1]);
+  }
+  const varFallbackMatch = blockMatch[1].match(
+    new RegExp(`\\b${prop}:\\s*var\\(--hi0-desktop-safe-[a-z]+,\\s*(\\d+(?:\\.\\d+)?)px\\)\\s*;`),
+  );
+  if (varFallbackMatch) {
+    return Number(varFallbackMatch[1]);
+  }
+  const calcVarMatch = blockMatch[1].match(
+    new RegExp(
+      `\\b${prop}:\\s*calc\\(var\\(--hi0-desktop-safe-[a-z]+,\\s*(\\d+(?:\\.\\d+)?)px\\)\\s*\\+\\s*(\\d+(?:\\.\\d+)?)px\\)\\s*;`,
+    ),
+  );
+  if (calcVarMatch) {
+    return Number(calcVarMatch[1]) + Number(calcVarMatch[2]);
+  }
+  assert.fail(`Expected ${prop}: <N>px (or safe-zone token expression) inside ${selector}`);
 }
 
 test('managed-stage.css widget slot coordinates clear .hi0-dwidget-reset-pill, Hi0WorkspaceStrip, and Hi0ShellRail', () => {
+  const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
   const stageCss = readFileSync(
     resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
     'utf8',
@@ -811,6 +828,15 @@ test('managed-stage.css widget slot coordinates clear .hi0-dwidget-reset-pill, H
     'utf8',
   );
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+
+  // Shared safe-zone tokens on .hi0-desktop-root mirror left/right and floating/docked rail clearances
+  assert.match(consoleCss, /\.hi0-desktop-root\s*\{[^}]*--hi0-desktop-safe-left:\s*84px;/);
+  assert.match(consoleCss, /\.hi0-desktop-root\s*\{[^}]*--hi0-desktop-safe-right:\s*24px;/);
+  assert.match(consoleCss, /\.hi0-desktop-root\[data-shell-edge='right'\]\s*\{[^}]*--hi0-desktop-safe-right:\s*84px;/);
+  assert.match(
+    consoleCss,
+    /\.hi0-desktop-root\[data-shell-edge='right'\]\[data-shell-layout='docked'\]\s*\{[^}]*--hi0-desktop-safe-right:\s*70px;/,
+  );
 
   const resetPillTop = readCssPxProp(stageCss, '.hi0-dwidget-reset-pill', 'top');
   const resetPillHeight = readCssPxProp(stageCss, '.hi0-dwidget-reset-pill', 'height');
@@ -844,11 +870,16 @@ test('managed-stage.css widget slot coordinates clear .hi0-dwidget-reset-pill, H
   assert.ok(readCssPxProp(stageCss, '.hi0-dwidget__stat-head', 'padding-right') >= 48);
   assert.ok(readCssPxProp(stageCss, '.hi0-dwidget__title', 'padding-right') >= 48);
 
-  // App.tsx includes companionDrawerOpen in DesktopWidgetLayer receded prop
+  // App.tsx includes companionDrawerOpen in both DesktopWidgetLayer and DesktopWindowsCard receded props
   assert.match(
     appSrc,
     /<DesktopWidgetLayer[\s\S]*?receded=\{\s*[\s\S]*?\bcompanionDrawerOpen\b[\s\S]*?\}/,
     'Expected DesktopWidgetLayer receded prop to include companionDrawerOpen',
+  );
+  assert.match(
+    appSrc,
+    /<DesktopWindowsCard[\s\S]*?receded=\{\s*[\s\S]*?\bcompanionDrawerOpen\b[\s\S]*?\}/,
+    'Expected DesktopWindowsCard receded prop to include companionDrawerOpen',
   );
 });
 
@@ -1273,5 +1304,384 @@ test('syncHi0UiScopeDefaults preserves touchedKeys and skips walking unchanged s
     }),
   );
   assert.doesNotMatch(canvasHtml, /hi0-iui__stack/, 'Empty stack containing only suppressed send_prompt buttons must not render');
+});
+
+test('Desktop safe-zone tokens clear right rail, top-right controls, and bound 4-item fanned parked stacks in 1280x720', async (t) => {
+  const chromeBin = findChromiumBinary();
+  if (!chromeBin) {
+    t.skip('No Chrome/Chromium binary available for desktop safe-zone geometry verification');
+    return;
+  }
+
+  const harnessCode = `
+import React, { useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import '/src/styles/generated-tokens.css';
+import '/src/console.css';
+import '/src/managed-agent/hi0-shell-rail.css';
+import '/src/managed-agent/managed-stage.css';
+import '/src/components/desktop-windows-card.css';
+import { I18nProvider } from '/src/i18n';
+import { Hi0ShellRail } from '/src/managed-agent/Hi0ShellRail.tsx';
+import { DesktopWidgetLayer } from '/src/managed-agent/DesktopWidgetLayer.tsx';
+import { DesktopWindowsCard } from '/src/components/DesktopWindowsCard.tsx';
+
+const noop = () => undefined;
+const widgets = [
+  { id: 'w-tl', kind: 'custom-html', slot: 'top-left', tone: 'light', title: 'Top Left', html: '<p>TL</p>', updatedAt: 1 },
+  { id: 'w-ml', kind: 'custom-html', slot: 'middle-left', tone: 'light', title: 'Mid Left', html: '<p>ML</p>', updatedAt: 1 },
+  { id: 'w-bl', kind: 'custom-html', slot: 'bottom-left', tone: 'light', title: 'Bot Left', html: '<p>BL</p>', updatedAt: 1 },
+  { id: 'w-tr', kind: 'custom-html', slot: 'top-right', tone: 'light', title: 'Top Right', html: '<p>TR</p>', updatedAt: 1 },
+  { id: 'w-mr', kind: 'custom-html', slot: 'middle-right', tone: 'light', title: 'Mid Right', html: '<p>MR</p>', updatedAt: 1 },
+  { id: 'w-br', kind: 'custom-html', slot: 'bottom-right', tone: 'light', title: 'Bot Right', html: '<p>BR</p>', updatedAt: 1 },
+];
+const parkedItems = [
+  { id: 'win-1', kind: 'browser-tab', title: 'Docs', url: 'https://example.com/1', appId: 'browser' },
+  { id: 'win-2', kind: 'browser-tab', title: 'Dashboard', url: 'https://example.com/2', appId: 'browser' },
+  { id: 'win-3', kind: 'wayland', title: 'Terminal', appId: 'foot' },
+  { id: 'win-4', kind: 'deliverable', title: 'Report', appId: 'deliverable' },
+];
+
+function Harness() {
+  const [edge, setEdge] = useState('right');
+  const [layout, setLayout] = useState('floating');
+  const [parked, setParked] = useState(true);
+  const [companionOpen, setCompanionOpen] = useState(false);
+
+  window.__setSafeZoneState = (next) => {
+    if (next.edge !== undefined) setEdge(next.edge);
+    if (next.layout !== undefined) setLayout(next.layout);
+    if (next.parked !== undefined) setParked(next.parked);
+    if (next.companionOpen !== undefined) setCompanionOpen(next.companionOpen);
+    if (next.shell !== undefined) {
+      if (next.shell) document.documentElement.setAttribute('data-hi0-shell', next.shell);
+      else document.documentElement.removeAttribute('data-hi0-shell');
+    }
+  };
+
+  return (
+    <I18nProvider>
+      <div
+        className="hi0-desktop-root"
+        data-shell-edge={edge}
+        data-shell-form="material"
+        data-shell-layout={layout}
+        data-parked-windows={parked ? 'true' : undefined}
+      >
+        <Hi0ShellRail
+          visible
+          shellStyle={{ form: 'material', edge, layout, markers: 'numeral', railWidthPx: 56 }}
+          artifactsLibraryOpen={false}
+          onToggleArtifactsLibrary={noop}
+          onToggleLaunchpad={noop}
+          onOpenControlCenter={noop}
+        />
+        {parked ? (
+          <DesktopWindowsCard
+            visible
+            receded={companionOpen}
+            items={parkedItems}
+            onRestoreItem={noop}
+            onCloseItem={noop}
+          />
+        ) : null}
+        <DesktopWidgetLayer
+          widgets={widgets}
+          receded={companionOpen}
+          waylandReady
+          openWindowCount={1}
+          outputsCount={1}
+          onRemoveWidget={noop}
+          onMoveWidgetSlot={noop}
+          onClearWidgets={noop}
+          onLaunchBrowser={noop}
+          onLaunchTerminal={noop}
+          onOpenOutputs={noop}
+          onOpenWallpapers={noop}
+          onOpenSettings={noop}
+          onOpenAllApps={noop}
+          onLaunchAppById={noop}
+          onOpenUrl={noop}
+        />
+      </div>
+    </I18nProvider>
+  );
+}
+
+createRoot(document.getElementById('root')).render(<Harness />);
+window.__safeZoneHarnessReady = true;
+`;
+
+  const vite = await startIsolatedViteServer({
+    root: consoleRoot,
+    prefix: 'hi0-vite-safe-zone-',
+    optimizeDeps: {
+      entries: [
+        'src/managed-agent/DesktopWidgetLayer.tsx',
+        'src/managed-agent/Hi0ShellRail.tsx',
+        'src/components/DesktopWindowsCard.tsx',
+      ],
+    },
+    plugins: [
+      {
+        name: 'safe-zone-test-harness',
+        enforce: 'pre',
+        configureServer(server) {
+          server.middlewares.use(async (req, res, next) => {
+            if (req.url === '/__safe_zone_test__.html') {
+              const rawHtml =
+                '<!doctype html><html><body style="margin:0"><div id="root"></div><script type="module" src="/__safe_zone_test__.tsx"></script></body></html>';
+              const html = await server.transformIndexHtml(req.url, rawHtml);
+              res.setHeader('Content-Type', 'text/html; charset=utf-8');
+              res.end(html);
+              return;
+            }
+            next();
+          });
+        },
+        resolveId(id) {
+          if (id === '/__safe_zone_test__.tsx') return '/__safe_zone_test__.tsx';
+          return null;
+        },
+        load(id) {
+          if (id === '/__safe_zone_test__.tsx') return harnessCode;
+          return null;
+        },
+      },
+    ],
+  });
+
+  let chrome: Awaited<ReturnType<typeof launchHeadlessChromium>> | null = null;
+  let ws: WebSocket | null = null;
+
+  try {
+    chrome = await launchHeadlessChromium({
+      chromePath: chromeBin,
+      windowSize: '1280,720',
+      url: `${vite.baseUrl}/__safe_zone_test__.html`,
+      prefix: 'hi0-safe-zone-test-',
+    });
+
+    ws = new WebSocket(chrome.pageWebSocketUrl);
+    let nextId = 1;
+    const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+    ws.addEventListener('message', (ev) => {
+      const msg = JSON.parse(String(ev.data)) as {
+        id?: number;
+        result?: unknown;
+        error?: { message?: string };
+      };
+      if (typeof msg.id === 'number') {
+        const entry = pending.get(msg.id);
+        if (entry) {
+          pending.delete(msg.id);
+          if (msg.error) entry.reject(new Error(msg.error.message || 'CDP error'));
+          else entry.resolve(msg.result);
+        }
+      }
+    });
+    await new Promise<void>((res, rej) => {
+      const timer = setTimeout(() => rej(new Error('CDP connect timeout')), 10_000);
+      ws!.addEventListener('open', () => {
+        clearTimeout(timer);
+        res();
+      });
+      ws!.addEventListener('error', (err) => {
+        clearTimeout(timer);
+        rej(new Error(`CDP error: ${String(err)}`));
+      });
+    });
+
+    const evalInPage = async <T = unknown>(expression: string): Promise<T> => {
+      const id = nextId++;
+      const res = await new Promise<{
+        result?: { value?: T };
+        exceptionDetails?: { text?: string; exception?: { description?: string } };
+      }>((resP, rejP) => {
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          rejP(new Error('CDP Runtime.evaluate timeout'));
+        }, 10_000);
+        pending.set(id, {
+          resolve: (v) => {
+            clearTimeout(timer);
+            resP(v as { result?: { value?: T }; exceptionDetails?: { text?: string; exception?: { description?: string } } });
+          },
+          reject: (e) => {
+            clearTimeout(timer);
+            rejP(e);
+          },
+        });
+        ws!.send(
+          JSON.stringify({
+            id,
+            method: 'Runtime.evaluate',
+            params: { expression, awaitPromise: true, returnByValue: true },
+          }),
+        );
+      });
+      if (res.exceptionDetails) {
+        throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text || 'Eval error');
+      }
+      return res.result?.value as T;
+    };
+
+    const waitForReady = async (check: () => Promise<boolean>) => {
+      const deadline = Date.now() + 8_000;
+      while (Date.now() < deadline) {
+        if (await check()) return;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      throw new Error('Timed out waiting for safe-zone harness');
+    };
+
+    // Set exact 1280x720 CSS viewport regardless of headless browser chrome height
+    await new Promise<void>((resP, rejP) => {
+      const id = nextId++;
+      pending.set(id, { resolve: () => resP(), reject: rejP });
+      ws!.send(
+        JSON.stringify({
+          id,
+          method: 'Emulation.setDeviceMetricsOverride',
+          params: { width: 1280, height: 720, deviceScaleFactor: 1, mobile: false },
+        }),
+      );
+    });
+
+    await waitForReady(() =>
+      evalInPage<boolean>(
+        'Boolean(window.__safeZoneHarnessReady && document.querySelector(".hi0-desktop-windows-card__close") && document.querySelector(".hi0-m3-rail"))',
+      ),
+    );
+
+    const measureLayout = () =>
+      evalInPage<{
+        rail: { left: number; right: number; top: number; bottom: number };
+        card: { left: number; right: number; top: number; bottom: number };
+        closeBtn: { left: number; right: number; top: number; bottom: number };
+        resetPill: { left: number; right: number; top: number; bottom: number };
+        topRight: { left: number; right: number; top: number; bottom: number };
+        middleRight: { left: number; right: number; top: number; bottom: number };
+        bottomRight: { left: number; right: number; top: number; bottom: number };
+        topLeft: { left: number; right: number; top: number; bottom: number };
+      }>(`(() => {
+        const box = (sel) => {
+          const r = document.querySelector(sel).getBoundingClientRect();
+          return { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+        };
+        return {
+          rail: box('.hi0-m3-rail'),
+          card: box('.hi0-desktop-windows-card'),
+          closeBtn: box('.hi0-desktop-windows-card__close'),
+          resetPill: box('.hi0-dwidget-reset-pill'),
+          topRight: box('.hi0-dwidget-slot--top-right'),
+          middleRight: box('.hi0-dwidget-slot--middle-right'),
+          bottomRight: box('.hi0-dwidget-slot--bottom-right'),
+          topLeft: box('.hi0-dwidget-slot--top-left'),
+        };
+      })()`);
+
+    // 1. Right-edge floating rail clears parked windows, close button, reset pill, and right-side widgets
+    await new Promise((r) => setTimeout(r, 260));
+    const rightFloating = await measureLayout();
+    assert.ok(rightFloating.card.right < rightFloating.rail.left, `Expected card.right (${rightFloating.card.right}) < rail.left (${rightFloating.rail.left})`);
+    assert.ok(rightFloating.closeBtn.right < rightFloating.rail.left, `Expected closeBtn.right (${rightFloating.closeBtn.right}) < rail.left (${rightFloating.rail.left})`);
+    assert.ok(rightFloating.topRight.right < rightFloating.rail.left, `Expected topRight.right (${rightFloating.topRight.right}) < rail.left (${rightFloating.rail.left})`);
+    assert.ok(rightFloating.middleRight.right < rightFloating.rail.left, `Expected middleRight.right (${rightFloating.middleRight.right}) < rail.left (${rightFloating.rail.left})`);
+    assert.ok(rightFloating.bottomRight.right < rightFloating.rail.left, `Expected bottomRight.right (${rightFloating.bottomRight.right}) < rail.left (${rightFloating.rail.left})`);
+    assert.ok(rightFloating.resetPill.right < rightFloating.card.left, `Expected resetPill.right (${rightFloating.resetPill.right}) < card.left (${rightFloating.card.left})`);
+    assert.ok(rightFloating.topRight.top >= rightFloating.card.bottom, `Expected topRight.top (${rightFloating.topRight.top}) >= card.bottom (${rightFloating.card.bottom})`);
+
+    // 2. Right-edge docked rail also clears parked windows, close button, reset pill, and right-side widgets
+    await evalInPage<void>(`window.__setSafeZoneState({ edge: 'right', layout: 'docked', parked: true })`);
+    await new Promise((r) => setTimeout(r, 260));
+    const rightDocked = await measureLayout();
+    assert.ok(rightDocked.card.right < rightDocked.rail.left, `Expected docked card.right (${rightDocked.card.right}) < rail.left (${rightDocked.rail.left})`);
+    assert.ok(rightDocked.closeBtn.right < rightDocked.rail.left, `Expected docked closeBtn.right (${rightDocked.closeBtn.right}) < rail.left (${rightDocked.rail.left})`);
+    assert.ok(rightDocked.topRight.right < rightDocked.rail.left, `Expected docked topRight.right (${rightDocked.topRight.right}) < rail.left (${rightDocked.rail.left})`);
+    assert.ok(rightDocked.resetPill.right < rightDocked.card.left, `Expected docked resetPill.right (${rightDocked.resetPill.right}) < card.left (${rightDocked.card.left})`);
+    assert.ok(rightDocked.topRight.top >= rightDocked.card.bottom, `Expected docked topRight.top (${rightDocked.topRight.top}) >= card.bottom (${rightDocked.card.bottom})`);
+
+    // 3. Fanned 4-item stack at 1280x720 stays inside viewport and scrolls to all 4 cards (macOS/Web 0px and Windows 36px)
+    const verifyFannedScroll = async (shell: '' | 'windows') => {
+      await evalInPage<void>(`window.__setSafeZoneState({ edge: 'left', layout: 'floating', parked: true, shell: ${JSON.stringify(shell)} })`);
+      await new Promise((r) => setTimeout(r, 260));
+      const metrics = await evalInPage<{
+        viewportHeight: number;
+        fanned: string | null;
+        maxHeight: string;
+        styleHeight: string;
+        listBottom: number;
+        clientHeight: number;
+        scrollHeight: number;
+        firstCardWidth: number;
+        firstCardHeight: number;
+        lastCardBottomAfterScroll: number;
+        scrollTopAfterCollapse: number;
+      }>(`(async () => {
+        const card = document.querySelector('.hi0-desktop-windows-card');
+        const list = document.querySelector('.hi0-desktop-windows-card__list');
+        const firstBtn = card.querySelector('.hi0-desktop-windows-card__restore');
+        firstBtn.focus();
+        const deadline = Date.now() + 2000;
+        while (Date.now() < deadline && (card.getAttribute('data-fanned') !== 'true' || list.scrollHeight < 686)) {
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        const listRect = list.getBoundingClientRect();
+        const clientHeight = list.clientHeight;
+        const scrollHeight = list.scrollHeight;
+        const wins = Array.from(card.querySelectorAll('.hi0-desktop-windows-card__win'));
+        const firstRect = wins[0].getBoundingClientRect();
+        list.scrollTop = list.scrollHeight;
+        await new Promise((r) => setTimeout(r, 60));
+        const lastRect = wins[wins.length - 1].getBoundingClientRect();
+        const fannedNow = card.getAttribute('data-fanned');
+        const maxHeight = getComputedStyle(list).maxHeight;
+        const styleHeight = list.style.height;
+        firstBtn.blur();
+        await new Promise((r) => setTimeout(r, 80));
+        return {
+          viewportHeight: window.innerHeight,
+          fanned: fannedNow,
+          maxHeight,
+          styleHeight,
+          listBottom: Math.round(listRect.bottom),
+          clientHeight,
+          scrollHeight,
+          firstCardWidth: Math.round(firstRect.width),
+          firstCardHeight: Math.round(firstRect.height),
+          lastCardBottomAfterScroll: Math.round(lastRect.bottom),
+          scrollTopAfterCollapse: list.scrollTop,
+        };
+      })()`);
+      assert.ok(metrics.listBottom <= metrics.viewportHeight, `Expected fanned listBottom (${metrics.listBottom}) <= viewport (${metrics.viewportHeight}) for shell=${shell || 'macos'} (${JSON.stringify(metrics)})`);
+      assert.ok(metrics.scrollHeight > metrics.clientHeight, `Expected fanned list scrollHeight (${metrics.scrollHeight}) > clientHeight (${metrics.clientHeight}) for shell=${shell || 'macos'} (${JSON.stringify(metrics)})`);
+      assert.equal(metrics.firstCardWidth, 244, 'Expected miniature width to stay exact 244px');
+      assert.equal(metrics.firstCardHeight, 164, 'Expected miniature height to stay exact 164px');
+      assert.ok(metrics.lastCardBottomAfterScroll <= metrics.listBottom + 2, `Expected 4th card bottom (${metrics.lastCardBottomAfterScroll}) <= listBottom (${metrics.listBottom}) after scrolling`);
+      assert.equal(metrics.scrollTopAfterCollapse, 0, 'Expected scrollTop to reset to 0 on collapse');
+    };
+
+    await verifyFannedScroll('');
+    await verifyFannedScroll('windows');
+
+    // 4. Opening companion drawer recedes and sets inert on DesktopWindowsCard
+    await evalInPage<void>(`window.__setSafeZoneState({ companionOpen: true })`);
+    await new Promise((r) => setTimeout(r, 80));
+    const recededState = await evalInPage<{ receded: string | null; inert: boolean }>(`(() => {
+      const card = document.querySelector('.hi0-desktop-windows-card');
+      return { receded: card.getAttribute('data-receded'), inert: card.hasAttribute('inert') };
+    })()`);
+    assert.equal(recededState.receded, 'true');
+    assert.equal(recededState.inert, true);
+  } finally {
+    try {
+      ws?.close();
+    } catch {
+      // ignore
+    }
+    chrome?.cleanup();
+    await vite.close();
+  }
 });
 

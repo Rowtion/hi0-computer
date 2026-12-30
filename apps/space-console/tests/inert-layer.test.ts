@@ -706,6 +706,17 @@ test('DesktopWindowsCard applies InertLayer attributes when receded and ejects t
   assert.equal(asideEl.inert, false);
   assert.equal(asideEl.hasAttribute('inert'), false);
   assert.equal(asideEl.getAttribute('aria-hidden'), null);
+
+  // Verify App.tsx wires companionDrawerOpen into DesktopWindowsCard receded and exposes safe-zone attributes
+  const appSource = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  assert.match(
+    appSource,
+    /className="hi0-desktop-root"[\s\S]{0,400}data-shell-layout=\{desktopCustom\.shellStyle\.layout\}[\s\S]{0,200}data-parked-windows=/,
+  );
+  assert.match(
+    appSource,
+    /<DesktopWindowsCard[\s\S]{0,260}receded=\{[\s\S]{0,120}companionDrawerOpen\s*\|\|/,
+  );
 });
 
 test('RightCompanionDrawer applies InertLayer attributes when closed and ejects trapped focus to handle or workspace landmark', async () => {

@@ -4730,12 +4730,19 @@ export function App() {
     );
   }
 
+  const hasParkedDesktopWindows =
+    !browserCanvasSummary.stageVisible &&
+    browserCanvasSummary.stageItems.length > 0 &&
+    voiceBootstrapPhase !== 'abyss';
+
   return (
     <IntelligentUiActionProvider handlers={intelligentUiActions}>
     <div
       className="hi0-desktop-root"
       data-shell-edge={desktopCustom.shellStyle.edge}
       data-shell-form={desktopCustom.shellStyle.form}
+      data-shell-layout={desktopCustom.shellStyle.layout}
+      data-parked-windows={hasParkedDesktopWindows ? 'true' : undefined}
       data-agent-active={agentActive}
       data-agent-stage={agentStageMode}
       data-agent-working={agentWorking}
@@ -4970,13 +4977,12 @@ export function App() {
               </Suspense>
             ) : null}
 
-            {!browserCanvasSummary.stageVisible &&
-            browserCanvasSummary.stageItems.length > 0 &&
-            voiceBootstrapPhase !== 'abyss' ? (
+            {hasParkedDesktopWindows ? (
               <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
                 <DesktopWindowsCard
                   visible
                   receded={
+                    companionDrawerOpen ||
                     activityFullscreenOpen ||
                     launcherOpen ||
                     Boolean(fullscreenWindow) ||

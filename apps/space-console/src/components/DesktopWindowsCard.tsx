@@ -11,7 +11,7 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import { useEffect, useId, useState, type CSSProperties } from 'react';
+import { useEffect, useId, useRef, useState, type CSSProperties } from 'react';
 import { AppIcon } from '../AppIcon';
 import type { GuestAppInfo } from '../app-catalog';
 import { useI18n } from '../i18n';
@@ -275,8 +275,12 @@ export function DesktopWindowsCard({
 }: DesktopWindowsCardProps) {
   const { t } = useI18n();
   const headingId = useId();
+  const listRef = useRef<HTMLUListElement | null>(null);
   const [hovered, setHovered] = useState(false);
   const [focusWithin, setFocusWithin] = useState(false);
+
+  const visibleItems = items.slice(0, MAX_VISIBLE_STACK_WINS);
+  const isFanned = visible && !receded && visibleItems.length >= 2 && (hovered || focusWithin);
 
   useEffect(() => {
     if (!visible || receded || items.length <= 1) {
@@ -285,13 +289,17 @@ export function DesktopWindowsCard({
     }
   }, [items.length, receded, visible]);
 
+  useEffect(() => {
+    if (!isFanned && listRef.current) {
+      listRef.current.scrollTop = 0;
+    }
+  }, [isFanned]);
+
   if (!visible || items.length === 0) {
     return null;
   }
 
-  const visibleItems = items.slice(0, MAX_VISIBLE_STACK_WINS);
   const maxDepth = Math.max(0, visibleItems.length - 1);
-  const isFanned = visibleItems.length >= 2 && (hovered || focusWithin);
 
   const collapsedDeckHeight = MINI_WIN_HEIGHT_PX + maxDepth * STACK_PEEK_STEP_Y_PX;
   const fannedDeckHeight =
@@ -326,6 +334,7 @@ export function DesktopWindowsCard({
       </h2>
 
       <ul
+        ref={listRef}
         className="hi0-desktop-windows-card__list"
         role="list"
         style={{ height: `${deckHeight}px` }}
