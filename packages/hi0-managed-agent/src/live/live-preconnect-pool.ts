@@ -57,7 +57,11 @@ export class LivePreconnectPool {
   private networkGeneration = 0;
   private lastWarmAt = 0;
   private rotationTimer: ReturnType<typeof setInterval> | null = null;
-  private activeWarmAbort: AbortController | null = null;
+  private activeWarm: {
+    generation: number;
+    abort: AbortController;
+    promise: Promise<boolean>;
+  } | null = null;
   private ticket: PrecreatedLiveInteractionTicket | null = null;
   private disposed = false;
 
@@ -85,29 +89,45 @@ export class LivePreconnectPool {
     if (this.lastWarmAt > 0 && elapsed < this.maxPreconnectAgeMs) {
       return false;
     }
-    this.activeWarmAbort?.abort();
-    const ctrl = new AbortController();
-    this.activeWarmAbort = ctrl;
-    try {
-      await this.warmEndpoint(ctrl.signal);
-      if (!ctrl.signal.aborted && !this.disposed) {
-        this.lastWarmAt = this.now();
-        return true;
-      }
-      return false;
-    } catch {
-      return false;
-    } finally {
-      if (this.activeWarmAbort === ctrl) {
-        this.activeWarmAbort = null;
-      }
+    const generation = this.networkGeneration;
+    if (this.activeWarm && this.activeWarm.generation === generation) {
+      return this.activeWarm.promise;
     }
+    this.activeWarm?.abort.abort();
+    const ctrl = new AbortController();
+    const warmEndpoint = this.warmEndpoint;
+    let resolvePromise!: (value: boolean) => void;
+    const promise = new Promise<boolean>((resolve) => {
+      resolvePromise = resolve;
+    });
+    const entry = { generation, abort: ctrl, promise };
+    this.activeWarm = entry;
+    void (async () => {
+      let ok = false;
+      try {
+        await warmEndpoint(ctrl.signal);
+        if (!ctrl.signal.aborted && !this.disposed && this.networkGeneration === generation) {
+          this.lastWarmAt = this.now();
+          ok = true;
+        }
+      } catch {
+        ok = false;
+      } finally {
+        if (this.activeWarm === entry) {
+          this.activeWarm = null;
+        }
+        resolvePromise(ok);
+      }
+    })();
+    return promise;
   }
 
   /** Start background 10s proactive rotation while awaiting voice start. */
-  startRotation(): void {
+  startRotation(options?: { immediate?: boolean }): void {
     if (this.disposed || this.rotationTimer || !this.warmEndpoint) return;
-    void this.ensureWarm();
+    if (options?.immediate !== false) {
+      void this.ensureWarm();
+    }
     this.rotationTimer = setInterval(() => {
       if (this.disposed) {
         this.stopRotation();
@@ -123,8 +143,8 @@ export class LivePreconnectPool {
       clearInterval(this.rotationTimer);
       this.rotationTimer = null;
     }
-    this.activeWarmAbort?.abort();
-    this.activeWarmAbort = null;
+    this.activeWarm?.abort.abort();
+    this.activeWarm = null;
   }
 
   /** Store a single-use pre-created WebRTC interaction ticket bound to the current network generation. */
@@ -205,8 +225,8 @@ export class LivePreconnectPool {
     this.networkGeneration += 1;
     this.lastWarmAt = 0;
     this.ticket = null;
-    this.activeWarmAbort?.abort();
-    this.activeWarmAbort = null;
+    this.activeWarm?.abort.abort();
+    this.activeWarm = null;
   }
 
   dispose(): void {

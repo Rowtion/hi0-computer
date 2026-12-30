@@ -181,11 +181,15 @@ export function createManagedLiveWebSocketController(
     }
   };
 
-  const startPreconnectRotationWindow = (autoStopMs?: number, immediate = true): void => {
+  const startPreconnectRotationWindow = (
+    autoStopMs?: number,
+    immediate = true,
+    startImmediateWarm = immediate,
+  ): void => {
     if (closed) return;
     clearPrewarmAutoStopTimer();
     if (immediate) {
-      preconnectPool.startRotation();
+      preconnectPool.startRotation({ immediate: startImmediateWarm });
     } else {
       // Active session is already initiating an upstream handshake at t=0; schedule 10s keep-alive rotation afterward
       deferredRotationTimer = setTimeout(() => {
@@ -428,7 +432,8 @@ export function createManagedLiveWebSocketController(
         }
 
         // 1. Start 10s TLS keep-alive rotation (with bounded 30s auto-stop if no WS connects)
-        startPreconnectRotationWindow(30_000);
+        //    without firing a duplicate immediate probe before awaiting ensureWarm().
+        startPreconnectRotationWindow(30_000, true, false);
         const warmed = await preconnectPool.ensureWarm().catch(() => false);
         if (closed || options?.createTicket === false) {
           return { ok: true, warmed, interactionPrecreated: false };

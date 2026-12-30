@@ -1093,26 +1093,8 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     }
     this.activeCreds = { ...creds, apiKey };
 
-    const [initialSnapshot, initialExtras] = await Promise.all([
-      Promise.resolve()
-        .then(() => getSnapshot())
-        .catch(() => null),
-      Promise.resolve()
-        .then(
-          () =>
-            overrideGetStageExtras?.() ??
-            this.options.workerBridge?.getStageExtras?.(options.sessionId) ??
-            null,
-        )
-        .catch(() => null),
-    ]);
-    if (isStaleOrAborted()) {
-      throw new Error('Live WebRTC interaction setup aborted.');
-    }
-
     const model = this.resolveLiveModel();
     const voiceName = options.voiceName?.trim() || '';
-
     const createdWithBootstrapMode = this.bootstrapMode;
     // Zero-wait Act 0/1 pre-created interaction ticket fast path (single-use atomic match)
     const precreatedTicket = this.options.preconnectPool?.takeTicket({
@@ -1126,6 +1108,9 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
         : {}),
       credentialFingerprint: computeLiveCredentialFingerprint(apiKey, creds.baseUrl),
     });
+    if (isStaleOrAborted()) {
+      throw new Error('Live WebRTC interaction setup aborted.');
+    }
     if (precreatedTicket && precreatedTicket.interactionId.trim()) {
       return {
         interactionId: precreatedTicket.interactionId.trim(),
@@ -1135,6 +1120,15 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
         attachOptions: baseAttachOptions,
         outputSampleRateHz,
       };
+    }
+
+    const { initialSnapshot, initialExtras } = await this.loadConnectMetadata(
+      options.sessionId,
+      getSnapshot,
+      overrideGetStageExtras,
+    );
+    if (isStaleOrAborted()) {
+      throw new Error('Live WebRTC interaction setup aborted.');
     }
 
     const liveThinkingLevel = this.resolveThinkingLevel(model);
@@ -1652,6 +1646,10 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     getSnapshot: (
       options?: { includeStageFrame?: boolean },
     ) => ManagedLiveExecutionSnapshot | Promise<ManagedLiveExecutionSnapshot>,
+    overrideGetStageExtras?: () =>
+      | Promise<GeminiLiveStageExtras | null>
+      | GeminiLiveStageExtras
+      | null,
   ): Promise<LiveConnectMetadata> {
     const rawBudget = this.options.connectMetadataTimeoutMs;
     const metadataTimeoutMs =
@@ -1664,7 +1662,10 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
         metadataTimeoutMs,
       ),
       this.raceConnectMetadataWithTimeout(
-        () => this.options.workerBridge?.getStageExtras?.(sessionId) ?? null,
+        () =>
+          overrideGetStageExtras?.() ??
+          this.options.workerBridge?.getStageExtras?.(sessionId) ??
+          null,
         metadataTimeoutMs,
       ),
     ]).then(([initialSnapshot, initialExtras]) => ({
