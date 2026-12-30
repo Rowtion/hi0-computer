@@ -19,7 +19,8 @@ import {
 import { proxyFetch } from '../proxy-fetch.js';
 import { redactSecretText } from '../redaction.js';
 import type { ResolvedAgentReference } from './artifact-reference.js';
-import { ARTIFACT_PAGE_FILE, type ArtifactStore } from './artifact-store.js';
+import { ARTIFACT_PAGE_FILE, type ArtifactMeta, type ArtifactStore } from './artifact-store.js';
+import { readConfiguredShareEndpointAsync, readPublicShareRecordAsync } from './artifact-public-share-async.js';
 
 export interface ArtifactPublicShareRecord {
   slug: string;
@@ -744,6 +745,22 @@ export class ArtifactPublicShareManager {
       updatedAt: rec?.updatedAt ?? null,
       endpoint: rec?.endpoint ?? configuredEndpoint,
       configuredEndpoint,
+      suggestedSlug: buildSuggestedSlug(meta?.title ?? id, id),
+    };
+  }
+
+  async getStateAsync(id: string, knownMeta?: ArtifactMeta): Promise<ArtifactPublicShareState> {
+    const [meta, rec, configuredEndpoint] = await Promise.all([
+      knownMeta !== undefined ? Promise.resolve(knownMeta) : this.store.getAsync(id),
+      readPublicShareRecordAsync(this.store.getArtifactDir(id), PUBLIC_SHARE_RECORD_FILE),
+      readConfiguredShareEndpointAsync(this.store.getArtifactsRootDir(), SHARE_CONFIG_FILE, this.defaultEndpoint, (raw) => normalizeShareEndpoint(raw, { allowLoopbackForTest: this.allowLoopbackForTest })),
+    ]);
+    const latestVersion = (meta ? this.store.getLatestVersion(meta) : null)?.n ?? 0;
+    return {
+      shared: Boolean(rec), slug: rec?.slug ?? null, url: rec?.url ?? null, referenceUrl: rec?.referenceUrl ?? null,
+      sharedVersion: rec?.version ?? null, latestVersion,
+      outdated: Boolean(rec && latestVersion > 0 && rec.version < latestVersion),
+      updatedAt: rec?.updatedAt ?? null, endpoint: rec?.endpoint ?? configuredEndpoint, configuredEndpoint,
       suggestedSlug: buildSuggestedSlug(meta?.title ?? id, id),
     };
   }

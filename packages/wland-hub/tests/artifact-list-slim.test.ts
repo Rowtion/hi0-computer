@@ -91,16 +91,24 @@ test('GET /api/artifacts returns slim summary by default without opening SQLite 
     assert.equal(dbHandles.size, 0);
 
     let dbStatsCalls = 0;
+    let dbStatsAsyncCalls = 0;
     let assetsListCalls = 0;
+    let assetsListAsyncCalls = 0;
     let commentsListCalls = 0;
+    let commentsListAsyncCalls = 0;
     let publicShareStateCalls = 0;
+    let publicShareStateAsyncCalls = 0;
     let lanGetStateCalls = 0;
     let lanIsSharedCalls = 0;
 
     const origDbStats = service.db.stats.bind(service.db);
+    const origDbStatsAsync = service.db.statsAsync.bind(service.db);
     const origAssetsList = service.assets.list.bind(service.assets);
+    const origAssetsListAsync = service.assets.listAsync.bind(service.assets);
     const origCommentsList = service.comments.list.bind(service.comments);
+    const origCommentsListAsync = service.comments.listAsync.bind(service.comments);
     const origPublicShareState = service.publicShare.getState.bind(service.publicShare);
+    const origPublicShareStateAsync = service.publicShare.getStateAsync.bind(service.publicShare);
     const origLanGetState = service.lanShare.getState.bind(service.lanShare);
     const origLanIsShared = service.lanShare.isShared.bind(service.lanShare);
 
@@ -108,17 +116,33 @@ test('GET /api/artifacts returns slim summary by default without opening SQLite 
       dbStatsCalls += 1;
       return origDbStats(id);
     };
+    service.db.statsAsync = (id) => {
+      dbStatsAsyncCalls += 1;
+      return origDbStatsAsync(id);
+    };
     service.assets.list = (id) => {
       assetsListCalls += 1;
       return origAssetsList(id);
+    };
+    service.assets.listAsync = (id) => {
+      assetsListAsyncCalls += 1;
+      return origAssetsListAsync(id);
     };
     service.comments.list = (id, opts) => {
       commentsListCalls += 1;
       return origCommentsList(id, opts);
     };
+    service.comments.listAsync = (id, opts) => {
+      commentsListAsyncCalls += 1;
+      return origCommentsListAsync(id, opts);
+    };
     service.publicShare.getState = (id) => {
       publicShareStateCalls += 1;
       return origPublicShareState(id);
+    };
+    service.publicShare.getStateAsync = (id, knownMeta) => {
+      publicShareStateAsyncCalls += 1;
+      return origPublicShareStateAsync(id, knownMeta);
     };
     service.lanShare.getState = (id) => {
       lanGetStateCalls += 1;
@@ -143,9 +167,13 @@ test('GET /api/artifacts returns slim summary by default without opening SQLite 
 
     // Zero expensive enrichment calls and zero SQLite handles opened
     assert.equal(dbStatsCalls, 0, 'Default GET /api/artifacts must not call service.db.stats');
+    assert.equal(dbStatsAsyncCalls, 0, 'Default GET /api/artifacts must not call service.db.statsAsync');
     assert.equal(assetsListCalls, 0, 'Default GET /api/artifacts must not call service.assets.list');
+    assert.equal(assetsListAsyncCalls, 0, 'Default GET /api/artifacts must not call service.assets.listAsync');
     assert.equal(commentsListCalls, 0, 'Default GET /api/artifacts must not call service.comments.list');
+    assert.equal(commentsListAsyncCalls, 0, 'Default GET /api/artifacts must not call service.comments.listAsync');
     assert.equal(publicShareStateCalls, 0, 'Default GET /api/artifacts must not call service.publicShare.getState');
+    assert.equal(publicShareStateAsyncCalls, 0, 'Default GET /api/artifacts must not call service.publicShare.getStateAsync');
     assert.equal(lanGetStateCalls, 0, 'Default GET /api/artifacts must not call service.lanShare.getState');
     assert.equal(lanIsSharedCalls, 1, 'Default GET /api/artifacts should check service.lanShare.isShared');
     assert.equal(dbHandles.size, 0, 'Default GET /api/artifacts must not open any SQLite handles');
@@ -202,7 +230,8 @@ test('GET /api/artifacts returns slim summary by default without opening SQLite 
     assert.equal(sharesRes.status, 200);
     assert.equal(dbHandles.size, 0);
     assert.equal(lanGetStateCalls, 1);
-    assert.equal(publicShareStateCalls, 1);
+    assert.equal(publicShareStateCalls, 0);
+    assert.equal(publicShareStateAsyncCalls, 1);
     const sharesItem = (sharesRes.payload as { artifacts: Array<Record<string, unknown>> }).artifacts[0]!;
     assert.equal(sharesItem.lanShared, false);
     assert.equal(sharesItem.publicShared, false);

@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { pipeline } from 'node:stream/promises';
+import { runWithConcurrency } from '../concurrency.js';
 import type { ArtifactService } from './artifact-service.js';
 import type { ArtifactCommentAnchor } from './artifact-comments.js';
 import { ArtifactPublicShareError } from './artifact-public-share.js';
@@ -35,6 +36,8 @@ export interface ArtifactHubRouteDeps {
     anchor?: ArtifactCommentAnchor;
   }) => Promise<{ ok: boolean; sessionId?: string; message?: string; error?: string }>;
 }
+
+const ARTIFACT_LIST_CONCURRENCY = 8;
 
 interface ArtifactListIncludeOptions {
   stats: boolean;
@@ -91,56 +94,71 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
       const scope =
         scopeRaw === 'pinned' || scopeRaw === 'archived' ? scopeRaw : 'all';
       const include = parseArtifactListIncludes(url);
-      const list = service.list({
+      const list = await service.listAsync({
         scope,
         query: url.searchParams.get('query') ?? undefined,
         folder: url.searchParams.get('folder') ?? undefined,
       });
-      const enriched = list.map((art) => {
-        const { versions, ...summaryMeta } = art;
-        const latest = service.store.getLatestVersion(art);
-        const hasThumbnail = service.store.hasThumbnail(art.id);
-        const latestVersion = latest?.n ?? 0;
-        const thumbUrl =
-          hasThumbnail || service.canCaptureThumbnail()
-            ? `/api/artifacts/${encodeURIComponent(art.id)}/thumb?v=${latestVersion || 1}&t=${art.updatedAt}`
-            : null;
-        const item: Record<string, unknown> = {
-          ...summaryMeta,
-          latestVersion,
-          capabilities: Object.keys(latest?.capabilities ?? {}),
-          hasReference: Boolean(latest?.hasReference),
-          previewUrl: service.getPreviewUrl(art.id),
-          referenceUrl: service.getReferenceUrl(art.id),
-          hasThumbnail,
-          thumbUrl,
-          lanShared: false,
-        };
-        if (include.versions) {
-          item.versions = versions;
-        }
-        if (include.stats) {
-          const dbStats = service.db.stats(art.id);
-          const assetStats = service.assets.list(art.id).usage;
-          const comments = service.comments.list(art.id, { includeVisitors: true });
-          item.dbDocs = dbStats.docs;
-          item.dbBytes = dbStats.bytes;
-          item.assetFiles = assetStats.files;
-          item.assetBytes = assetStats.bytes;
-          item.openComments = comments.filter((c) => !c.resolved).length;
-        }
-        if (include.shares) {
-          const lan = service.lanShare.getState(art.id);
-          const pubShare = service.publicShare.getState(art.id);
-          item.lanShared = lan.shared;
-          item.lanUrl = lan.primaryUrl;
-          item.publicShared = pubShare.shared;
-          item.publicUrl = pubShare.url;
-        } else {
-          item.lanShared = service.lanShare.isShared(art.id);
-        }
-        return item;
-      });
+      const enriched = new Array<Record<string, unknown>>(list.length);
+      await runWithConcurrency(
+        list.map((art, index) => ({ art, index })),
+        ARTIFACT_LIST_CONCURRENCY,
+        async ({ art, index }) => {
+          const { versions, ...summaryMeta } = art;
+          const latest = service.store.getLatestVersion(art);
+          const [hasThumbnail, statsResult, pubShare] = await Promise.all([
+            service.store.hasThumbnailAsync(art.id),
+            include.stats
+              ? Promise.all([
+                  service.db.statsAsync(art.id),
+                  service.assets.listAsync(art.id),
+                  service.comments.listAsync(art.id, { includeVisitors: true }),
+                ])
+              : Promise.resolve(null),
+            include.shares
+              ? service.publicShare.getStateAsync(art.id, art)
+              : Promise.resolve(null),
+          ]);
+          const latestVersion = latest?.n ?? 0;
+          const thumbUrl =
+            hasThumbnail || service.canCaptureThumbnail()
+              ? `/api/artifacts/${encodeURIComponent(art.id)}/thumb?v=${latestVersion || 1}&t=${art.updatedAt}`
+              : null;
+          const item: Record<string, unknown> = {
+            ...summaryMeta,
+            latestVersion,
+            capabilities: Object.keys(latest?.capabilities ?? {}),
+            hasReference: Boolean(latest?.hasReference),
+            previewUrl: service.getPreviewUrl(art.id),
+            referenceUrl: service.getReferenceUrl(art.id),
+            hasThumbnail,
+            thumbUrl,
+            lanShared: false,
+          };
+          if (include.versions) {
+            item.versions = versions;
+          }
+          if (statsResult) {
+            const [dbStats, assetsRes, comments] = statsResult;
+            const assetStats = assetsRes.usage;
+            item.dbDocs = dbStats.docs;
+            item.dbBytes = dbStats.bytes;
+            item.assetFiles = assetStats.files;
+            item.assetBytes = assetStats.bytes;
+            item.openComments = comments.filter((c) => !c.resolved).length;
+          }
+          if (include.shares && pubShare) {
+            const lan = service.lanShare.getState(art.id);
+            item.lanShared = lan.shared;
+            item.lanUrl = lan.primaryUrl;
+            item.publicShared = pubShare.shared;
+            item.publicUrl = pubShare.url;
+          } else {
+            item.lanShared = service.lanShare.isShared(art.id);
+          }
+          enriched[index] = item;
+        },
+      );
       sendJson(res, 200, { ok: true, artifacts: enriched });
       return true;
     }
@@ -184,13 +202,19 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
 
     // GET /api/artifacts/<id> — full artifact detail
     if (!action && method === 'GET') {
-      const meta = service.store.get(id);
+      const meta = await service.store.getAsync(id);
       if (!meta) {
         sendJson(res, 404, { ok: false, error: 'Artifact not found.' });
         return true;
       }
       const vParam = Number(url.searchParams.get('version') ?? 0);
       const ver = service.store.getVersion(meta, vParam > 0 ? vParam : undefined);
+      const [dbStats, assets, comments, publicShare] = await Promise.all([
+        service.db.statsAsync(id),
+        service.assets.listAsync(id),
+        service.comments.listAsync(id, { includeVisitors: true }),
+        service.publicShare.getStateAsync(id, meta),
+      ]);
       sendJson(res, 200, {
         ok: true,
         artifact: meta,
@@ -198,11 +222,11 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
         previewUrl: service.getPreviewUrl(id, vParam > 0 ? vParam : undefined),
         referenceUrl: service.getReferenceUrl(id, vParam > 0 ? vParam : undefined),
         hasReference: Boolean(ver?.hasReference),
-        dbStats: service.db.stats(id),
-        assets: service.assets.list(id),
-        comments: service.comments.list(id, { includeVisitors: true }),
+        dbStats,
+        assets,
+        comments,
         lan: service.lanShare.getState(id),
-        publicShare: service.publicShare.getState(id),
+        publicShare,
         backend: service.backend.getStatus(id),
       });
       return true;
@@ -278,7 +302,7 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
     // GET /api/artifacts/<id>/reference?version=N (JSON) or /reference.md (raw text/markdown)
     if ((action === 'reference' || action === 'reference.md' || action === 'agent.md') && (method === 'GET' || method === 'HEAD')) {
       const vParam = Number(url.searchParams.get('version') ?? 0);
-      const resolvedRef = service.getAgentReference(id, vParam > 0 ? vParam : undefined);
+      const resolvedRef = await service.getAgentReferenceAsync(id, vParam > 0 ? vParam : undefined);
       if (!resolvedRef) {
         sendJson(res, 404, { ok: false, error: 'Artifact reference not found.' });
         return true;
@@ -312,8 +336,14 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
       try {
         const vParam = Number(url.searchParams.get('version') ?? 0);
         const vNum = vParam > 0 ? vParam : undefined;
-        const rawFiles = service.store.listVersionSources(id, vNum);
-        const resolvedRef = service.getAgentReference(id, vNum);
+        const meta = await service.store.getAsync(id);
+        if (!meta) {
+          throw new ArtifactStoreError('not_found', `Artifact "${id}" not found.`);
+        }
+        const [rawFiles, resolvedRef] = await Promise.all([
+          service.store.listVersionSourcesAsync(id, vNum, meta),
+          service.getAgentReferenceAsync(id, vNum, meta),
+        ]);
         let files = rawFiles;
         if (resolvedRef) {
           const refEntry = {
@@ -343,7 +373,7 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
       try {
         const from = Number(url.searchParams.get('from') ?? 1);
         const to = Number(url.searchParams.get('to') ?? 2);
-        const diffs = service.store.diffVersions(id, from, to);
+        const diffs = await service.store.diffVersionsAsync(id, from, to);
         sendJson(res, 200, { ok: true, from, to, diffs });
       } catch (err) {
         sendJson(res, 400, { ok: false, error: (err as Error).message });
@@ -380,7 +410,7 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
     if (action === 'comments') {
       if (method === 'GET') {
         const vParam = Number(url.searchParams.get('version') ?? 0);
-        const threads = service.comments.list(id, {
+        const threads = await service.comments.listAsync(id, {
           includeVisitors: true,
           ...(vParam > 0 ? { version: vParam } : {}),
         });
@@ -511,7 +541,7 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
 
     // GET /api/artifacts/<id>/public-share — inspect Cloudflare public web share state
     if (action === 'public-share' && method === 'GET') {
-      sendJson(res, 200, { ok: true, publicShare: service.publicShare.getState(id) });
+      sendJson(res, 200, { ok: true, publicShare: await service.publicShare.getStateAsync(id) });
       return true;
     }
 

@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, rmSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import { ArtifactDbStatsCache, queryDbTotals } from './artifact-db-stats-cache.js';
 
 const MAX_DOC_BYTES = 256 * 1024;
 const MAX_DOC_DEPTH = 32;
@@ -549,8 +550,9 @@ export class ArtifactDbManager {
   private readonly getArtifactDir: (id: string) => string | null;
   private readonly handles = new Map<
     string,
-    { dbPath: string; db: DatabaseSync; adaptiveIndexes: Map<string, string> }
+    { dbPath: string; db: DatabaseSync; adaptiveIndexes: Map<string, string>; dirty: boolean }
   >();
+  private readonly statsCache = new ArtifactDbStatsCache();
   private readonly listeners = new Map<string, Set<() => void>>();
   private readonly revisions = new Map<string, number>();
 
@@ -653,7 +655,7 @@ export class ArtifactDbManager {
     } catch {
       // Ignore metadata probe errors
     }
-    this.handles.set(artifactId, { dbPath, db, adaptiveIndexes });
+    this.handles.set(artifactId, { dbPath, db, adaptiveIndexes, dirty: false });
     return db;
   }
 
@@ -707,6 +709,7 @@ export class ArtifactDbManager {
       db.exec(
         `CREATE INDEX IF NOT EXISTS "${indexName}" ON docs(collection, ${exprCols}, doc_id)`,
       );
+      handle.dirty = true;
       handle.adaptiveIndexes.set(indexName, key);
     } catch {
       // Safely fall back to unindexed JSON1 execution
@@ -716,17 +719,12 @@ export class ArtifactDbManager {
   closeArtifact(artifactId: string): void {
     const existing = this.handles.get(artifactId);
     if (existing) {
-      try {
-        existing.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-      } catch {
-        // Ignore checkpoint error before close
+      if (existing.dirty) {
+        try { existing.db.exec('PRAGMA wal_checkpoint(TRUNCATE);'); } catch { /* Ignore */ }
       }
-      try {
-        existing.db.close();
-      } catch {
-        // Ignore
-      }
+      try { existing.db.close(); } catch { /* Ignore */ }
       this.handles.delete(artifactId);
+      if (existing.dirty) this.statsCache.refreshStampAfterClose(artifactId, existing.dbPath);
     }
   }
 
@@ -743,6 +741,7 @@ export class ArtifactDbManager {
     for (const suffix of ['', '-wal', '-shm']) {
       rmSync(join(dir, `data.db${suffix}`), { force: true });
     }
+    this.statsCache.recordCleared(artifactId, join(dir, 'data.db'));
     this.notifyChange(artifactId);
   }
 
@@ -751,15 +750,17 @@ export class ArtifactDbManager {
     if (!db) {
       return { docs: 0, bytes: 0, maxDocs: MAX_DOCS_PER_ARTIFACT, maxBytes: MAX_DB_BYTES };
     }
-    const row = db
-      .prepare('SELECT COUNT(*) AS cnt, COALESCE(SUM(bytes), 0) AS total FROM docs')
-      .get() as { cnt?: number; total?: number } | undefined;
-    return {
-      docs: Number(row?.cnt ?? 0),
-      bytes: Number(row?.total ?? 0),
-      maxDocs: MAX_DOCS_PER_ARTIFACT,
-      maxBytes: MAX_DB_BYTES,
-    };
+    const row = queryDbTotals(db);
+    return { docs: row.cnt, bytes: row.total, maxDocs: MAX_DOCS_PER_ARTIFACT, maxBytes: MAX_DB_BYTES };
+  }
+
+  async statsAsync(artifactId: string): Promise<ArtifactDbStats> {
+    const dbPath = this.getDbPath(artifactId);
+    const res = await this.statsCache.resolveStatsAsync(artifactId, dbPath, () => {
+      const h = this.handles.get(artifactId);
+      return h && h.dbPath === dbPath ? h.db : null;
+    });
+    return { docs: res.docs, bytes: res.bytes, maxDocs: MAX_DOCS_PER_ARTIFACT, maxBytes: MAX_DB_BYTES };
   }
 
   get(artifactId: string, rawPath: string): ArtifactDbDoc | null {
@@ -1065,6 +1066,13 @@ export class ArtifactDbManager {
     };
   }
 
+  private markWriteCommitted(artifactId: string, totals: { cnt: number; total: number }): void {
+    const handle = this.handles.get(artifactId);
+    if (!handle) return;
+    handle.dirty = true;
+    this.statsCache.recordWrite(artifactId, handle.dbPath, totals.cnt, totals.total);
+  }
+
   set(
     artifactId: string,
     rawPath: string,
@@ -1075,8 +1083,10 @@ export class ArtifactDbManager {
     const now = Date.now();
     db.exec('BEGIN IMMEDIATE');
     try {
-      const doc = this.writeSingleInTx(db, { op: 'set', path: rawPath, data, ifVersion }, now)!;
+      const runningTotals = queryDbTotals(db);
+      const doc = this.writeSingleInTx(db, { op: 'set', path: rawPath, data, ifVersion }, now, runningTotals)!;
       db.exec('COMMIT');
+      this.markWriteCommitted(artifactId, runningTotals);
       this.notifyChange(artifactId);
       return doc;
     } catch (err) {
@@ -1105,8 +1115,10 @@ export class ArtifactDbManager {
     const now = Date.now();
     db.exec('BEGIN IMMEDIATE');
     try {
-      const doc = this.writeSingleInTx(db, { op: 'update', path: rawPath, data, ifVersion }, now)!;
+      const runningTotals = queryDbTotals(db);
+      const doc = this.writeSingleInTx(db, { op: 'update', path: rawPath, data, ifVersion }, now, runningTotals)!;
       db.exec('COMMIT');
+      this.markWriteCommitted(artifactId, runningTotals);
       this.notifyChange(artifactId);
       return doc;
     } catch (err) {
@@ -1128,8 +1140,10 @@ export class ArtifactDbManager {
     if (!existing && ifVersion === undefined) return { deleted: false };
     db.exec('BEGIN IMMEDIATE');
     try {
-      this.writeSingleInTx(db, { op: 'delete', path: normPath, ifVersion }, Date.now());
+      const runningTotals = queryDbTotals(db);
+      this.writeSingleInTx(db, { op: 'delete', path: normPath, ifVersion }, Date.now(), runningTotals);
       db.exec('COMMIT');
+      this.markWriteCommitted(artifactId, runningTotals);
       this.notifyChange(artifactId);
       return { deleted: Boolean(existing) };
     } catch (err) {
@@ -1170,17 +1184,12 @@ export class ArtifactDbManager {
           }
         }
       }
-      const initialTotals = db
-        .prepare('SELECT COUNT(*) AS cnt, COALESCE(SUM(bytes), 0) AS total FROM docs')
-        .get() as { cnt?: number; total?: number } | undefined;
-      const runningTotals = {
-        cnt: Number(initialTotals?.cnt ?? 0),
-        total: Number(initialTotals?.total ?? 0),
-      };
+      const runningTotals = queryDbTotals(db);
       for (const op of ops) {
         this.writeSingleInTx(db, op, now, runningTotals);
       }
       db.exec('COMMIT');
+      if (ops.length > 0) this.markWriteCommitted(artifactId, runningTotals);
       this.notifyChange(artifactId);
       return { written: ops.length };
     } catch (err) {

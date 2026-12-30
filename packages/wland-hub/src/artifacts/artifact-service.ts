@@ -370,7 +370,7 @@ export class ArtifactService {
           dbSnapshot[doc.path] = doc.data;
         }
         dbTotalCount =
-          previewDocs.length < 20 ? previewDocs.length : this.db.stats(id).docs;
+          previewDocs.length < 20 ? previewDocs.length : (await this.db.statsAsync(id)).docs;
       }
     }
     const formatted = formatAgentReferenceDocument({

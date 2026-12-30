@@ -37,6 +37,7 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, join, posix, resolve } from 'node:path';
 import { runWithConcurrency } from '../concurrency.js';
+import { diffVersionsAsyncHelper, listVersionSourcesAsyncHelper } from './artifact-store-async-readers.js';
 import {
   getDefaultBaseDataDir,
   isPathEqualOrInside,
@@ -1186,6 +1187,17 @@ export class ArtifactStore {
     if (!safe) return false;
     try {
       const lst = lstatSync(join(safe.artDirReal, THUMB_FILENAME));
+      return !lst.isSymbolicLink() && lst.isFile();
+    } catch {
+      return false;
+    }
+  }
+
+  async hasThumbnailAsync(id: string): Promise<boolean> {
+    const safe = await this.resolveSafeArtifactDirAsync(id);
+    if (!safe) return false;
+    try {
+      const lst = await lstat(join(safe.artDirReal, THUMB_FILENAME));
       return !lst.isSymbolicLink() && lst.isFile();
     } catch {
       return false;
@@ -2730,5 +2742,13 @@ export class ArtifactStore {
       diffs.push({ path: rel, status, lines, ...(truncated ? { truncated: true } : {}) });
     }
     return diffs;
+  }
+
+  listVersionSourcesAsync(id: string, versionNum?: number, knownMeta?: ArtifactMeta) {
+    return listVersionSourcesAsyncHelper(this, id, versionNum, knownMeta, ARTIFACT_PAGE_FILE, ARTIFACT_REFERENCE_FILE, isLikelyTextBuffer, (m) => new ArtifactStoreError('not_found', m));
+  }
+
+  diffVersionsAsync(id: string, fromVersion: number, toVersion: number): Promise<ArtifactFileDiff[]> {
+    return diffVersionsAsyncHelper(this, id, fromVersion, toVersion, ARTIFACT_PAGE_FILE, isLikelyTextBuffer, diffLines, (m) => new ArtifactStoreError('not_found', m));
   }
 }
