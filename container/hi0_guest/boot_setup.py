@@ -20,10 +20,10 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
-from typing import Any
+from typing import Any, NamedTuple
 
 GUI_UID = 1000
 GUI_GID = 1000
@@ -748,29 +748,123 @@ def _migrate_legacy_gui_dotfiles() -> None:
             pass
 
 
+class _MountInfoEntry(NamedTuple):
+    fs_type: str
+    mount_source: str
+    vfs_options: frozenset[str]
+    super_options: frozenset[str]
+
+
 def _unescape_mountinfo_path(raw: str) -> str:
     """Decode procfs octal escapes (e.g. \\040, \\011, \\134) in mountinfo paths."""
     return _MOUNTINFO_OCTAL_RE.sub(lambda m: chr(int(m.group(1), 8)), raw)
 
 
+def _parse_mount_options(raw: str) -> frozenset[str]:
+    """Split a comma-separated mountinfo options field into a frozenset."""
+    return frozenset(opt for opt in raw.split(",") if opt)
+
+
+def _normalize_windows_mount_source(path: str, *, unescape_procfs: bool = False) -> str:
+    """Normalize a Windows drvfs mount source path for comparison.
+
+    Optionally decodes procfs octal escapes, normalizes slash separators, and
+    strips non-root trailing slashes while preserving drive roots (``C:/``),
+    POSIX root (``/``), and UNC prefixes (``//server/share``).
+    """
+    decoded = _unescape_mountinfo_path(path) if unescape_procfs else path
+    if not decoded:
+        return ""
+    normalized = decoded.replace("\\", "/")
+    if normalized.startswith("//") and not normalized.startswith("///"):
+        rest = re.sub(r"/+", "/", normalized[2:]).rstrip("/")
+        return f"//{rest}" if rest else "//"
+    normalized = re.sub(r"/+", "/", normalized)
+    if normalized == "/":
+        return "/"
+    if len(normalized) == 3 and normalized[0].isalpha() and normalized[1:] == ":/":
+        return normalized
+    return normalized.rstrip("/")
+
+
 def _read_mounted_targets(
     mountinfo_path: str = "/proc/self/mountinfo",
-) -> set[str] | None:
-    """Return normalized mount-point paths from mountinfo, or None if unreadable."""
+) -> dict[str, _MountInfoEntry | None] | None:
+    """Return mount metadata keyed by normalized mount point, or None if unreadable.
+
+    Malformed or stacked entries for a mount point map to ``None`` so callers
+    still treat the target as mounted and force a clean remount.
+    """
     try:
         with open(mountinfo_path, encoding="utf-8", errors="surrogateescape") as f:
             lines = f.read().splitlines()
     except OSError:
         return None
-    targets: set[str] = set()
+    targets: dict[str, _MountInfoEntry | None] = {}
     for line in lines:
         parts = line.split(" ")
         if len(parts) < 5:
             continue
         mount_point = _strip_trailing_slashes(_unescape_mountinfo_path(parts[4]))
-        if mount_point:
-            targets.add(mount_point)
+        if not mount_point:
+            continue
+        if mount_point in targets:
+            # Stacked/duplicate mounts on the same target: force clean remount.
+            targets[mount_point] = None
+            continue
+        if len(parts) < 6:
+            targets[mount_point] = None
+            continue
+        try:
+            sep_idx = parts.index("-", 6)
+        except ValueError:
+            targets[mount_point] = None
+            continue
+        if len(parts) != sep_idx + 4:
+            targets[mount_point] = None
+            continue
+        fs_type = parts[sep_idx + 1]
+        mount_source = _unescape_mountinfo_path(parts[sep_idx + 2])
+        if not fs_type or not mount_source:
+            targets[mount_point] = None
+            continue
+        targets[mount_point] = _MountInfoEntry(
+            fs_type=fs_type,
+            mount_source=mount_source,
+            vfs_options=_parse_mount_options(parts[5]),
+            super_options=_parse_mount_options(parts[sep_idx + 3]),
+        )
     return targets
+
+
+def _drvfs_mount_matches(
+    entry: _MountInfoEntry | None,
+    win_path: str,
+    *,
+    read_only: bool,
+    require_metadata: bool = True,
+) -> bool:
+    """Return True only if an active mountinfo entry satisfies all drvfs requirements."""
+    if entry is None or entry.fs_type != "drvfs":
+        return False
+    expected_source = _normalize_windows_mount_source(win_path)
+    actual_source = _normalize_windows_mount_source(entry.mount_source)
+    if not expected_source or actual_source != expected_source:
+        return False
+    expected_mode = "ro" if read_only else "rw"
+    disallowed_mode = "rw" if read_only else "ro"
+    if (
+        expected_mode not in entry.vfs_options
+        or disallowed_mode in entry.vfs_options
+        or expected_mode not in entry.super_options
+        or disallowed_mode in entry.super_options
+    ):
+        return False
+    if f"uid={GUI_UID}" not in entry.super_options:
+        return False
+    if f"gid={GUI_GID}" not in entry.super_options:
+        return False
+    return not (require_metadata and "metadata" not in entry.super_options)
 
 
 def _mount_drvfs_target(
@@ -778,7 +872,7 @@ def _mount_drvfs_target(
     target: str,
     *,
     read_only: bool,
-    mounted_targets: set[str] | None,
+    mounted_targets: Mapping[str, _MountInfoEntry | None] | None,
     mount_timeout: float = _MOUNT_DRVFS_TIMEOUT_SEC,
     umount_timeout: float = _UMOUNT_TIMEOUT_SEC,
 ) -> int:
@@ -786,6 +880,17 @@ def _mount_drvfs_target(
     if not path_has_no_symlinks(target):
         return 1
     norm_target = _strip_trailing_slashes(target)
+    if (
+        mounted_targets is not None
+        and norm_target in mounted_targets
+        and _drvfs_mount_matches(
+            mounted_targets[norm_target],
+            win_path,
+            read_only=read_only,
+            require_metadata=True,
+        )
+    ):
+        return 0
     if mounted_targets is None or norm_target in mounted_targets:
         _, umount_timed_out = _run_bounded(
             ["umount", target],
