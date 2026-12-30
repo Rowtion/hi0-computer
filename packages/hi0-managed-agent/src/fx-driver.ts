@@ -48,6 +48,7 @@ import {
 } from './providers.js';
 import { redactSecretText } from './secret-redaction.js';
 import type { SqliteDurableWorld } from './sqlite-world.js';
+import { enforceToolResultSpillCap } from './tool-result-spill.js';
 import type {
   ManagedDriverEvent,
   ManagedInputImage,
@@ -229,6 +230,8 @@ export interface ManagedFxDriverOptions {
   tools?:
     | readonly FxAgentHostTool[]
     | (() => readonly FxAgentHostTool[] | Promise<readonly FxAgentHostTool[]>);
+  /** Optional workspace directory resolver for spilling oversized host tool results (> 48 KiB) to `.hi0/tool-results/`. */
+  getWorkspaceDir?: () => string | null | undefined;
   /** System prompt instructions or dynamic composer. */
   instructions?:
     | string
@@ -1485,6 +1488,11 @@ export class ManagedFxDriver {
             resultSummary: preview ? redactSecretText(preview).slice(0, 240) : null,
           });
         }
+        res = await enforceToolResultSpillCap(res, {
+          toolName: tool.name,
+          executionId: ctx?.executionId,
+          workspaceDir: this.options.getWorkspaceDir?.() ?? undefined,
+        });
         if (
           ctx?.executionId &&
           res &&

@@ -994,6 +994,7 @@ export function createDurableManagedAgentBackend(
     sqliteWorld: worldInstance,
     agentName: 'hi0-managed',
     tools: wrappedDriverTools,
+    getWorkspaceDir: () => factoryCtx.getSpaceDir(),
     effortPolicy,
     fetchImpl: options.fetchImpl,
     ...(options.heartbeatIntervalMs !== undefined
