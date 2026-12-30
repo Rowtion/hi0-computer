@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -8,7 +8,12 @@ import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { CodeModeDispatcher } from '../src/code-mode-bridge.js';
 import { DockerVmDriver } from '../src/docker-vm-driver.js';
+import {
+  killSupervisorChildHard,
+  PersistentGuestSupervisor,
+} from '../src/persistent-guest-supervisor.js';
 import { createHubServer } from '../src/server.js';
 import {
   AppleContainerVmDriver,
@@ -1679,3 +1684,82 @@ test(
     }
   },
 );
+
+test('ShellDispatcher and CodeModeDispatcher extend PersistentGuestSupervisor with stdout/stderr error guards and hardened teardown', async () => {
+  const shellDispatcher = new ShellDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+  const codeDispatcher = new CodeModeDispatcher(
+    (runnerPyCode) => localPythonSpawnSpec(runnerPyCode),
+    { idleTimeoutMs: 60_000 },
+  );
+
+  try {
+    assert.ok(shellDispatcher instanceof PersistentGuestSupervisor);
+    assert.ok(codeDispatcher instanceof PersistentGuestSupervisor);
+
+    await shellDispatcher.warmup();
+    const internal = shellDispatcher as unknown as {
+      child: {
+        stdout: { emit: (event: string, err: Error) => boolean; listenerCount: (event: string) => number } | null;
+        stderr: { emit: (event: string, err: Error) => boolean; listenerCount: (event: string) => number } | null;
+      } | null;
+    };
+    assert.ok(internal.child?.stdout);
+    assert.ok(internal.child?.stderr);
+    assert.ok(internal.child.stdout.listenerCount('error') >= 1, 'ShellDispatcher must guard child.stdout error');
+    assert.ok(internal.child.stderr.listenerCount('error') >= 1, 'ShellDispatcher must guard child.stderr error');
+
+    const econnreset = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+    assert.doesNotThrow(() => internal.child?.stdout?.emit('error', econnreset));
+    assert.doesNotThrow(() => internal.child?.stderr?.emit('error', econnreset));
+
+    // Verify killSupervisorChildHard writes shutdown, ends stdin, destroys stdout/stderr, and unrefs child
+    const written: string[] = [];
+    let stdinEnded = false;
+    let stdoutDestroyed = false;
+    let stderrDestroyed = false;
+    let childUnrefed = false;
+    const fakeChild = {
+      exitCode: 0,
+      signalCode: null,
+      pid: 99999,
+      stdin: {
+        destroyed: false,
+        writable: true,
+        writableEnded: false,
+        write: (data: string, cb?: () => void) => {
+          written.push(data);
+          cb?.();
+          return true;
+        },
+        end: () => {
+          stdinEnded = true;
+        },
+      },
+      stdout: {
+        destroy: () => {
+          stdoutDestroyed = true;
+        },
+      },
+      stderr: {
+        destroy: () => {
+          stderrDestroyed = true;
+        },
+      },
+      unref: () => {
+        childUnrefed = true;
+      },
+      kill: () => true,
+    } as unknown as ChildProcess;
+
+    killSupervisorChildHard(fakeChild, { subsystem: 'shell-dispatcher' });
+    assert.equal(written.length, 1);
+    assert.deepEqual(JSON.parse(written[0]!), { type: 'shutdown' });
+    assert.equal(stdinEnded, true);
+    assert.equal(stdoutDestroyed, true);
+    assert.equal(stderrDestroyed, true);
+    assert.equal(childUnrefed, true);
+  } finally {
+    shellDispatcher.close();
+    codeDispatcher.close();
+  }
+});

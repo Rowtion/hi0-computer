@@ -1,14 +1,15 @@
-import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
-import { StringDecoder } from 'node:string_decoder';
 import { parseStrictControlJson, type McpToolName } from '@hi0/protocol';
 import type { GuestExecSpec } from './vm-driver.js';
 import {
   CODE_MODE_DEFAULT_TIMEOUT_MS,
   CODE_MODE_MAX_TIMEOUT_MS,
 } from './code-mode-mcp.js';
-import { spawnDetachedSafely } from './emitter-lifecycle.js';
+import {
+  PersistentGuestSupervisor,
+  type PersistentSupervisorRun,
+} from './persistent-guest-supervisor.js';
 import {
   CODE_MODE_BOOTSTRAP_PY,
   CODE_MODE_DISPATCHER_PY,
@@ -77,78 +78,11 @@ export interface CodeModeExecutionResult {
 
 const MAX_TAIL_CHARS = 6_000;
 const DEFAULT_MAX_RPC_CALLS = 2500;
-const MAX_LINE_BUF_CHARS = 4 * 1024 * 1024;
 
 function appendTail(current: string, chunk: string): string {
   const combined = current + chunk;
   if (combined.length <= MAX_TAIL_CHARS) return combined;
   return `...[truncated]...\n${combined.slice(combined.length - MAX_TAIL_CHARS)}`;
-}
-
-function killChildHard(child: ChildProcess, sendAbort = true): void {
-  if (sendAbort && child.stdin && !child.stdin.destroyed && child.stdin.writable && !child.stdin.writableEnded) {
-    try {
-      child.stdin.write(`${JSON.stringify({ type: 'abort' })}\n`, () => {
-        // Ignore async broken pipe during teardown
-      });
-    } catch {
-      // Ignore broken pipe
-    }
-  }
-  try {
-    child.stdin?.end();
-  } catch {
-    // Ignore
-  }
-  try {
-    child.stdout?.destroy();
-  } catch {
-    // Ignore
-  }
-  try {
-    child.stderr?.destroy();
-  } catch {
-    // Ignore
-  }
-  try {
-    child.unref();
-  } catch {
-    // Ignore
-  }
-  setTimeout(() => {
-    try {
-      if (child.exitCode === null && child.signalCode === null) {
-        if (process.platform === 'win32' && child.pid) {
-          spawnDetachedSafely(
-            'taskkill',
-            ['/PID', String(child.pid), '/T', '/F'],
-            {
-              stdio: 'ignore',
-              windowsHide: true,
-            },
-            {
-              subsystem: 'code-mode-bridge',
-              operation: 'terminate-child-taskkill',
-              detail: `pid=${child.pid}`,
-            },
-          );
-        } else {
-          child.kill('SIGTERM');
-        }
-      }
-    } catch {
-      // Ignore
-    }
-  }, 150).unref();
-  setTimeout(() => {
-    try {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill('SIGKILL');
-      }
-    } catch {
-      // Ignore
-    }
-  }, 650).unref();
 }
 
 /**
@@ -201,16 +135,11 @@ export function isAllowedCodeModeRpcMethod(
   return CODE_MODE_ALLOWED_RPC_TOOLS.has(method);
 }
 
-interface DispatcherRunState {
-  runId: string;
+interface DispatcherRunState extends PersistentSupervisorRun {
   options: CodeModeExecutionOptions;
   startedAt: number;
   timeoutMs: number;
   maxRpcCalls: number;
-  settled: boolean;
-  hasOutput: boolean;
-  retried: boolean;
-  child: ChildProcess | null;
   stdoutTail: string;
   stderrTail: string;
   rpcCount: number;
@@ -218,14 +147,11 @@ interface DispatcherRunState {
   scriptResult: unknown;
   hasResult: boolean;
   pendingResultSpill?: Promise<void> | null;
-  timedOut: boolean;
   aborted: boolean;
   abortedReason?: string;
   deliveredOutputs: Array<{ path: string; title: string }>;
   timer: ReturnType<typeof setTimeout>;
-  abortFallbackTimer?: ReturnType<typeof setTimeout>;
   onAbort: () => void;
-  retryAfterStdinError: () => void;
   finish: (exitCode: number | null, errObj?: { code: string; message: string }) => void;
 }
 
@@ -235,161 +161,62 @@ interface DispatcherRunState {
  * 200-600ms `container exec` / `wsl.exe` + Python supervisor cold start on every invocation,
  * while ALWAYS spawning a fresh isolated OS child process per run (zero state pollution).
  */
-export class CodeModeDispatcher {
+export class CodeModeDispatcher extends PersistentGuestSupervisor<DispatcherRunState> {
   private readonly buildSpawnSpec: (runnerPyCode: string, cwd: string) => GuestExecSpec;
-  private readonly idleTimeoutMs: number;
-  private readonly bootTimeoutMs: number;
-  private child: ChildProcess | null = null;
-  private readyPromise: Promise<void> | null = null;
-  private resolveReady: (() => void) | null = null;
-  private rejectReady: ((err: Error) => void) | null = null;
-  private lineBuf = '';
-  private discardingOversizedLine = false;
-  private stdoutDecoder = new StringDecoder('utf8');
-  private stderrDecoder = new StringDecoder('utf8');
-  private idleTimer: ReturnType<typeof setTimeout> | null = null;
-  private bootTimer: ReturnType<typeof setTimeout> | null = null;
-  private runs = new Map<string, DispatcherRunState>();
-  private nextRunSeq = 0;
-  private spawnCount = 0;
-  private execCount = 0;
-  private closed = false;
 
   constructor(
     buildSpawnSpec: (runnerPyCode: string, cwd: string) => GuestExecSpec,
     opts?: { idleTimeoutMs?: number; bootTimeoutMs?: number },
   ) {
+    super({
+      displayName: 'Code Mode dispatcher',
+      subsystem: 'code-mode-bridge',
+      idleTimeoutMs: opts?.idleTimeoutMs ?? 30 * 60_000,
+      bootTimeoutMs: opts?.bootTimeoutMs ?? 12_000,
+      abortFallbackMs: 900,
+    });
     this.buildSpawnSpec = buildSpawnSpec;
-    this.idleTimeoutMs = opts?.idleTimeoutMs ?? 30 * 60_000;
-    this.bootTimeoutMs = opts?.bootTimeoutMs ?? 12_000;
   }
 
-  stats(): { spawns: number; executions: number; alive: boolean } {
+  protected buildSupervisorSpawnSpec(): GuestExecSpec {
+    return this.buildSpawnSpec(CODE_MODE_BOOTSTRAP_PY, '/workspace');
+  }
+
+  protected buildInitPayload(): Record<string, unknown> {
     return {
-      spawns: this.spawnCount,
-      executions: this.execCount,
-      alive: this.child !== null && this.child.exitCode === null && this.child.signalCode === null,
+      type: 'init',
+      dispatcherPy: CODE_MODE_DISPATCHER_PY,
+      pySdk: HI0_PYTHON_SDK_SOURCE,
+      jsSdk: HI0_JS_SDK_SOURCE,
     };
   }
 
-  private clearIdleTimer(): void {
-    if (this.idleTimer) {
-      clearTimeout(this.idleTimer);
-      this.idleTimer = null;
-    }
+  protected isRunAborted(run: DispatcherRunState): boolean {
+    return run.aborted;
   }
 
-  private clearBootTimer(): void {
-    if (this.bootTimer) {
-      clearTimeout(this.bootTimer);
-      this.bootTimer = null;
-    }
+  protected finishRunOnAbort(run: DispatcherRunState): void {
+    run.finish(null);
   }
 
-  private scheduleIdleReap(): void {
-    this.clearIdleTimer();
-    if (this.closed || this.runs.size > 0 || !this.child || this.idleTimeoutMs <= 0) return;
-    this.idleTimer = setTimeout(() => {
-      if (this.runs.size === 0) {
-        this.teardownChild('Idle timeout reached');
-      }
-    }, this.idleTimeoutMs);
-    this.idleTimer.unref();
+  protected finishRunOnFailure(run: DispatcherRunState, reason: string): void {
+    run.finish(null, { code: 'EXEC_FAILED', message: reason });
   }
 
-  private writeStdin(
-    payload: Record<string, unknown>,
-    onAsyncError?: (err: Error) => void,
-  ): boolean {
-    const child = this.child;
-    const stdin = child?.stdin;
-    if (
-      !child ||
-      child.exitCode !== null ||
-      child.signalCode !== null ||
-      !stdin ||
-      stdin.destroyed ||
-      !stdin.writable ||
-      stdin.writableEnded
-    ) {
-      return false;
-    }
-    try {
-      stdin.write(`${JSON.stringify(payload)}\n`, (err) => {
-        if (!err) return;
-        if (onAsyncError) {
-          onAsyncError(err);
-        } else if (this.child === child) {
-          this.handleStdinError(child, err);
-        }
-      });
-      return true;
-    } catch {
-      return false;
-    }
+  protected override formatStartupExitReason(code: number | null): string {
+    return `Code Mode dispatcher exited during startup (code ${code})`;
   }
 
-  private handleStdinError(child: ChildProcess, err: Error): void {
-    if (this.child !== child) return;
-    const retryableRuns: DispatcherRunState[] = [];
-    for (const run of Array.from(this.runs.values())) {
-      if (run.settled || run.child !== child) continue;
-      if (run.timedOut || run.aborted) {
-        run.finish(null);
-        continue;
-      }
-      if (!run.hasOutput && !run.retried) {
-        run.retried = true;
-        run.child = null;
-        this.runs.delete(run.runId);
-        retryableRuns.push(run);
-      }
-    }
-    this.teardownChild(`Code Mode dispatcher stdin error: ${err.message}`);
-    for (const run of retryableRuns) {
-      run.retryAfterStdinError();
-    }
-  }
-
-  private teardownChild(reason: string): void {
-    this.clearIdleTimer();
-    this.clearBootTimer();
-    const child = this.child;
-    this.child = null;
-    this.lineBuf = '';
-    this.discardingOversizedLine = false;
-    const rej = this.rejectReady;
-    this.readyPromise = null;
-    this.resolveReady = null;
-    this.rejectReady = null;
-    if (rej) {
-      rej(new Error(reason));
-    }
-    for (const run of Array.from(this.runs.values())) {
-      run.finish(null, { code: 'EXEC_FAILED', message: reason });
-    }
-    this.runs.clear();
-    if (child) {
-      if (child.stdin && !child.stdin.destroyed && child.stdin.writable && !child.stdin.writableEnded) {
-        try {
-          child.stdin.write(`${JSON.stringify({ type: 'shutdown' })}\n`, () => {
-            // Ignore async broken pipe during teardown
-          });
-        } catch {
-          // Ignore
+  protected handleStderrText(text: string): void {
+    if (this.runs.size >= 1) {
+      for (const activeRun of this.runs.values()) {
+        if (!activeRun.settled) {
+          activeRun.hasOutput = true;
+          activeRun.stderrTail = appendTail(activeRun.stderrTail, text);
+          activeRun.options.onOutputChunk?.('stderr', text);
         }
       }
-      killChildHard(child, false);
     }
-  }
-
-  reset(): void {
-    this.teardownChild('Code Mode dispatcher reset');
-  }
-
-  close(): void {
-    this.closed = true;
-    this.teardownChild('Code Mode dispatcher closed');
   }
 
   /**
@@ -397,7 +224,7 @@ export class CodeModeDispatcher {
    * from the preserved prefix and immediately send a `PAYLOAD_TOO_LARGE` `rpc_reply`
    * before discarding the remainder of the line up to `\n`, preventing guest RPC deadlocks.
    */
-  private handleOversizedLinePrefix(headSample: string): void {
+  protected override handleOversizedLinePrefix(headSample: string): void {
     const isRpcFrame = headSample.startsWith(CODE_MODE_RPC_PREFIX);
     if (isRpcFrame) {
       const idMatch = headSample.match(/"id"\s*:\s*"([^"\\]+)"/);
@@ -463,50 +290,6 @@ export class CodeModeDispatcher {
         } else {
           run.stdoutTail = appendTail(run.stdoutTail, note);
         }
-      }
-    }
-  }
-
-  private consumeStdoutText(text: string): void {
-    let incoming = text;
-    while (incoming.length > 0) {
-      if (this.discardingOversizedLine) {
-        const nl = incoming.indexOf('\n');
-        if (nl === -1) {
-          // Discard interior bytes of the oversized line in O(1) memory
-          return;
-        }
-        this.discardingOversizedLine = false;
-        incoming = incoming.slice(nl + 1);
-        continue;
-      }
-
-      const nl = incoming.indexOf('\n');
-      if (nl !== -1) {
-        if (this.lineBuf.length + nl > MAX_LINE_BUF_CHARS) {
-          const headSample =
-            this.lineBuf.length >= 2048
-              ? this.lineBuf.slice(0, 2048)
-              : (this.lineBuf + incoming.slice(0, Math.min(nl, 2048))).slice(0, 2048);
-          this.lineBuf = '';
-          this.handleOversizedLinePrefix(headSample);
-          incoming = incoming.slice(nl + 1);
-          continue;
-        }
-        const line = (this.lineBuf + incoming.slice(0, nl)).replace(/\r$/, '');
-        this.lineBuf = '';
-        this.handleFramedLine(line);
-        incoming = incoming.slice(nl + 1);
-        continue;
-      }
-
-      this.lineBuf += incoming;
-      incoming = '';
-      if (this.lineBuf.length > MAX_LINE_BUF_CHARS) {
-        const headSample = this.lineBuf.slice(0, 2048);
-        this.lineBuf = '';
-        this.discardingOversizedLine = true;
-        this.handleOversizedLinePrefix(headSample);
       }
     }
   }
@@ -584,12 +367,9 @@ export class CodeModeDispatcher {
     }
   }
 
-  private handleFramedLine(line: string): void {
+  protected handleFramedLine(line: string): void {
     if (line.startsWith(CODE_MODE_READY_PREFIX)) {
-      const res = this.resolveReady;
-      this.resolveReady = null;
-      this.rejectReady = null;
-      res?.();
+      this.markReady();
       return;
     }
 
@@ -766,195 +546,13 @@ export class CodeModeDispatcher {
     }
   }
 
-  private abortRun(run: DispatcherRunState): void {
-    if (run.settled) return;
-    const child = run.child;
-    if (!child) {
-      run.finish(null);
-      return;
-    }
-    const handleAbortWriteFailure = () => {
-      if (!run.settled) {
-        run.finish(null);
-      }
-      if (this.child === child) {
-        this.teardownChild('Failed to write abort frame to Code Mode dispatcher stdin');
-      }
-    };
-    const sent = this.writeStdin({ type: 'abort', runId: run.runId }, () => {
-      handleAbortWriteFailure();
-    });
-    if (!sent) {
-      handleAbortWriteFailure();
-      return;
-    }
-    if (!run.abortFallbackTimer) {
-      run.abortFallbackTimer = setTimeout(() => {
-        if (!run.settled) {
-          run.finish(null);
-          if (this.child === child) {
-            this.teardownChild('Code Mode dispatcher did not respond to abort');
-          }
-        }
-      }, 900);
-      run.abortFallbackTimer.unref();
-    }
-  }
-
-  /**
-   * Eagerly boots the persistent Code Mode dispatcher in the background so the first
-   * `hi0_execute` call avoids cold-start latency. Swallows startup errors so background
-   * warmup never crashes the hub.
-   */
-  async warmup(): Promise<void> {
-    if (this.closed) return;
-    try {
-      await this.ensureReady();
-      if (!this.closed && this.runs.size === 0) {
-        this.scheduleIdleReap();
-      }
-    } catch {
-      // Non-fatal: next execute() will retry ensureReady() on demand
-    }
-  }
-
-  private async ensureReady(): Promise<void> {
-    if (this.closed) {
-      throw new Error('Code Mode dispatcher is closed');
-    }
-    if (this.child && this.child.exitCode === null && this.child.signalCode === null && this.readyPromise) {
-      return this.readyPromise;
-    }
-
-    const spec = this.buildSpawnSpec(CODE_MODE_BOOTSTRAP_PY, '/workspace');
-    this.lineBuf = '';
-    this.discardingOversizedLine = false;
-    this.stdoutDecoder = new StringDecoder('utf8');
-    this.stderrDecoder = new StringDecoder('utf8');
-
-    const child = spawn(spec.command, spec.args, {
-      env: spec.env ?? process.env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-    child.stdin?.on('error', (err) => {
-      if (this.child !== child) return;
-      this.handleStdinError(child, err);
-    });
-    child.stdout?.on('error', () => {
-      // Ignore Windows pipe ECONNRESET during teardown/taskkill
-    });
-    child.stderr?.on('error', () => {
-      // Ignore Windows pipe ECONNRESET during teardown/taskkill
-    });
-    this.child = child;
-    this.spawnCount += 1;
-
-    const readyPromise = new Promise<void>((resolve, reject) => {
-      this.clearBootTimer();
-      const bootTimer = setTimeout(() => {
-        if (this.child === child && this.bootTimer === bootTimer && Boolean(this.rejectReady)) {
-          this.teardownChild('Code Mode dispatcher timed out during startup');
-        }
-      }, this.bootTimeoutMs);
-      this.bootTimer = bootTimer;
-      bootTimer.unref();
-      const origResolve = resolve;
-      this.resolveReady = () => {
-        clearTimeout(bootTimer);
-        if (this.bootTimer === bootTimer) {
-          this.bootTimer = null;
-        }
-        origResolve();
-      };
-      const origReject = reject;
-      this.rejectReady = (err: Error) => {
-        clearTimeout(bootTimer);
-        if (this.bootTimer === bootTimer) {
-          this.bootTimer = null;
-        }
-        origReject(err);
-      };
-    });
-    this.readyPromise = readyPromise;
-
-    child.stdout?.on('data', (chunk: Buffer) => {
-      if (this.child !== child) return;
-      const decoded = this.stdoutDecoder.write(chunk);
-      if (decoded) {
-        this.consumeStdoutText(decoded);
-      }
-    });
-
-    child.stderr?.on('data', (chunk: Buffer) => {
-      if (this.child !== child) return;
-      const text = this.stderrDecoder.write(chunk);
-      if (!text) return;
-      if (this.runs.size >= 1) {
-        for (const activeRun of this.runs.values()) {
-          if (!activeRun.settled) {
-            activeRun.hasOutput = true;
-            activeRun.stderrTail = appendTail(activeRun.stderrTail, text);
-            activeRun.options.onOutputChunk?.('stderr', text);
-          }
-        }
-      }
-    });
-
-    child.on('error', (err) => {
-      if (this.child !== child) return;
-      this.teardownChild(`Code Mode dispatcher error: ${err.message}`);
-    });
-
-    child.on('close', (code) => {
-      if (this.child !== child) return;
-      const rem = this.stdoutDecoder.end();
-      if (rem) {
-        this.consumeStdoutText(rem);
-      }
-      if (!this.discardingOversizedLine && this.lineBuf.trim()) {
-        this.handleFramedLine(this.lineBuf.trim());
-      }
-      this.lineBuf = '';
-      this.discardingOversizedLine = false;
-      this.child = null;
-      this.clearBootTimer();
-      const rej = this.rejectReady;
-      this.readyPromise = null;
-      this.resolveReady = null;
-      this.rejectReady = null;
-      if (rej) {
-        rej(new Error(`Code Mode dispatcher exited during startup (code ${code})`));
-      }
-      for (const run of Array.from(this.runs.values())) {
-        run.finish(null, {
-          code: 'EXEC_FAILED',
-          message: `Code Mode dispatcher exited unexpectedly (code ${code})`,
-        });
-      }
-      this.runs.clear();
-    });
-
-    const sent = this.writeStdin({
-      type: 'init',
-      dispatcherPy: CODE_MODE_DISPATCHER_PY,
-      pySdk: HI0_PYTHON_SDK_SOURCE,
-      jsSdk: HI0_JS_SDK_SOURCE,
-    });
-    if (!sent) {
-      this.teardownChild('Failed to initialize Code Mode dispatcher stdin');
-    }
-
-    return readyPromise;
-  }
-
   async execute(options: CodeModeExecutionOptions): Promise<CodeModeExecutionResult> {
     const startedAt = Date.now();
     this.execCount += 1;
     this.clearIdleTimer();
 
     try {
-      await this.ensureReady();
+      await this.ensureReady(true);
     } catch (err) {
       return {
         ok: false,
@@ -1010,7 +608,7 @@ export class CodeModeDispatcher {
           this.abortRun(run);
         },
         retryAfterStdinError: () => {
-          void this.ensureReady()
+          void this.ensureReady(true)
             .then(() => {
               dispatchToCurrentChild();
             })
@@ -1091,6 +689,7 @@ export class CodeModeDispatcher {
         const child = this.child;
         this.runs.set(runId, run);
         run.child = child;
+        this.syncChildRef();
         const sent = this.writeStdin(dispatchPayload);
         if (!sent) {
           if (!run.retried && !run.hasOutput && !run.settled) {
