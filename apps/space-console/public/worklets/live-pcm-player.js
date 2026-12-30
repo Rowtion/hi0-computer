@@ -7,11 +7,15 @@ class Hi0LivePcmPlayerProcessor extends AudioWorkletProcessor {
     this._writeIdx = 0;
     this._buffered = 0;
     this._playing = false;
-    this._startThreshold = Math.max(256, Math.round(sampleRate * 0.025));
+    this._minStartThreshold = Math.max(256, Math.round(sampleRate * 0.14));
+    this._maxStartThreshold = Math.max(this._minStartThreshold, Math.round(sampleRate * 0.24));
+    this._startThreshold = this._minStartThreshold;
+    this._adaptiveStep = Math.max(128, Math.round(sampleRate * 0.02));
+    this._cleanQuantaStreak = 0;
     this._emptyQuanta = 0;
     this._underrunGraceQuanta = Math.max(4, Math.round((sampleRate * 0.04) / 128));
     this._pendingStartQuanta = 0;
-    this._startWaitQuanta = Math.max(4, Math.round((sampleRate * 0.03) / 128));
+    this._startWaitQuanta = Math.max(4, Math.round((sampleRate * 0.16) / 128));
     this._fadeInSamples = Math.max(64, Math.round(sampleRate * 0.006));
     this._fadeInPos = 0;
     this._fadeOutRemaining = 0;
@@ -27,6 +31,7 @@ class Hi0LivePcmPlayerProcessor extends AudioWorkletProcessor {
         this._buffered = 0;
         this._emptyQuanta = 0;
         this._pendingStartQuanta = 0;
+        this._cleanQuantaStreak = 0;
         if (this._playing) {
           this._fadeOutRemaining = this._fadeOutTotal;
           this._playing = false;
@@ -100,6 +105,7 @@ class Hi0LivePcmPlayerProcessor extends AudioWorkletProcessor {
         this._playing = true;
         this._emptyQuanta = 0;
         this._pendingStartQuanta = 0;
+        this._cleanQuantaStreak = 0;
         this._fadeInPos = 0;
         this._fadeOutRemaining = 0;
         this.port.postMessage({ type: 'state', playing: true });
@@ -153,13 +159,24 @@ class Hi0LivePcmPlayerProcessor extends AudioWorkletProcessor {
 
     if (i > 0) {
       this._emptyQuanta = 0;
-      if (i < frames) {
+      if (i === frames) {
+        this._cleanQuantaStreak += 1;
+        if (this._cleanQuantaStreak >= 150 && this._startThreshold > this._minStartThreshold) {
+          this._startThreshold = Math.max(
+            this._minStartThreshold,
+            this._startThreshold - this._adaptiveStep,
+          );
+          this._cleanQuantaStreak = 0;
+        }
+      } else {
+        this._cleanQuantaStreak = 0;
         for (let j = i; j < frames; j += 1) {
           this._lastSample *= 0.85;
           out[j] = Math.abs(this._lastSample) < 1e-5 ? 0 : this._lastSample;
         }
       }
     } else {
+      this._cleanQuantaStreak = 0;
       for (let j = 0; j < frames; j += 1) {
         this._lastSample *= 0.85;
         out[j] = Math.abs(this._lastSample) < 1e-5 ? 0 : this._lastSample;
@@ -168,6 +185,10 @@ class Hi0LivePcmPlayerProcessor extends AudioWorkletProcessor {
       if (this._emptyQuanta >= this._underrunGraceQuanta) {
         this._playing = false;
         this._emptyQuanta = 0;
+        this._startThreshold = Math.min(
+          this._maxStartThreshold,
+          this._startThreshold + this._adaptiveStep,
+        );
         this.port.postMessage({ type: 'state', playing: false });
       }
     }

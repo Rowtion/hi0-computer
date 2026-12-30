@@ -77,6 +77,31 @@ export function shouldCdpMethodClaimActiveSurface(method: string): boolean {
   return SURFACE_CLAIMING_CDP_METHODS.has(clean);
 }
 
+/**
+ * Monotonic viewport scoring for Host GPU Browser resize leadership.
+ * Larger area, full-height/desktop-width aspect ratios, and foreground-focused desktop viewers
+ * strictly outrank small/narrow/squashed background previews (e.g. `340x212` mini capsule
+ * viewport or `1267x454` flattened strip) so passive/small views cannot shrink Host Browser.
+ */
+export function scoreViewportForResizeLeader(candidate: {
+  width: number;
+  height: number;
+  focused?: boolean;
+  isDesktop?: boolean;
+  interactive?: boolean;
+}): number {
+  if (candidate.interactive === false) return 0;
+  const w = Number.isFinite(candidate.width) ? Math.max(0, candidate.width) : 0;
+  const h = Number.isFinite(candidate.height) ? Math.max(0, candidate.height) : 0;
+  if (w < 100 || h < 100) return 0;
+  const area = w * h;
+  const heightWeight = h >= 640 ? 1 : h >= 520 ? 0.6 : 0.2;
+  const widthWeight = w >= 1024 ? 1 : w >= 640 ? 0.7 : 0.2;
+  const focusBonus = candidate.focused ? 2_000_000 : 0;
+  const desktopBonus = candidate.isDesktop ? 500_000 : 0;
+  return Math.round(area * heightWeight * widthWeight + focusBonus + desktopBonus);
+}
+
 export const MIN_UNATTENDED_HOST_BROWSER_RESIZE_WIDTH = 1024;
 export const MIN_UNATTENDED_HOST_BROWSER_RESIZE_HEIGHT = 640;
 export const MAX_UNATTENDED_HOST_BROWSER_RESIZE_HEIGHT = 1800;
@@ -514,8 +539,16 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
 
   const wsClients = new Map<
     WebSocket,
-    { clientId: string; stateOnly: boolean; framesInFlight: number }
+    {
+      clientId: string;
+      stateOnly: boolean;
+      interactive: boolean;
+      framesInFlight: number;
+      focused: boolean;
+      lastViewportScore: number;
+    }
   >();
+  let resizeLeaderWs: WebSocket | null = null;
   let unsubFrames: (() => void) | null = null;
   let unsubState: (() => void) | null = null;
   let lastFramePacket: Buffer | null = null;
@@ -996,6 +1029,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
   };
 
   const handleClientWsMessage = async (
+    senderWs: WebSocket,
     clientId: string,
     raw: string,
     enqueueInput: (event: HostBrowserInputEvent) => void,
@@ -1012,6 +1046,10 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     const type = typeof msg.type === 'string' ? msg.type : '';
 
     if (type === 'resize') {
+      const senderMeta = wsClients.get(senderWs);
+      if (!senderMeta || !senderMeta.interactive) {
+        return;
+      }
       const rawWidth = Number(msg.width);
       const rawHeight = Number(msg.height);
       if (!Number.isFinite(rawWidth) || !Number.isFinite(rawHeight)) {
@@ -1059,6 +1097,50 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       if (maxHeight !== undefined) {
         targetHeight = Math.min(maxHeight, targetHeight);
       }
+
+      const isDesktop = isDesktopFrameClient(senderMeta);
+      const canActivelyDrive =
+        canForwardInput(clientId) &&
+        !isMcpSidebarClientId(clientId) &&
+        width >= 640 &&
+        targetHeight >= 480;
+      const candidateFocused =
+        typeof msg.focused === 'boolean' ? msg.focused : canActivelyDrive;
+      const candidateScore = scoreViewportForResizeLeader({
+        width,
+        height: targetHeight,
+        focused: candidateFocused,
+        isDesktop,
+        interactive: senderMeta.interactive,
+      });
+
+      const currentLeader = resizeLeaderWs;
+      const leaderMeta =
+        currentLeader && currentLeader.readyState === WebSocket.OPEN
+          ? wsClients.get(currentLeader)
+          : undefined;
+
+      if (currentLeader && currentLeader !== senderWs && leaderMeta && leaderMeta.lastViewportScore > 0) {
+        if (candidateScore < leaderMeta.lastViewportScore) {
+          const isSubDesktopViewport =
+            width < MIN_UNATTENDED_HOST_BROWSER_RESIZE_WIDTH ||
+            targetHeight < MIN_UNATTENDED_HOST_BROWSER_RESIZE_HEIGHT;
+          const leaderIsFocused = leaderMeta.focused && !candidateFocused;
+          const bothDesktop = isDesktop && isDesktopFrameClient(leaderMeta);
+          if (
+            isSubDesktopViewport ||
+            leaderIsFocused ||
+            msg.focused === false ||
+            bothDesktop
+          ) {
+            return;
+          }
+        }
+      }
+
+      senderMeta.focused = candidateFocused;
+      senderMeta.lastViewportScore = candidateScore;
+      resizeLeaderWs = senderWs;
 
       const dpr =
         typeof msg.dpr === 'number' && Number.isFinite(msg.dpr) ? msg.dpr : undefined;
@@ -1188,14 +1270,30 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
 
     const rawStateOnly = reqUrl.searchParams.get('stateOnly')?.trim().toLowerCase();
     const rawFrames = reqUrl.searchParams.get('frames')?.trim().toLowerCase();
+    const rawInteractive = reqUrl.searchParams.get('interactive')?.trim().toLowerCase();
+    const rawPassive = reqUrl.searchParams.get('passive')?.trim().toLowerCase();
     const stateOnly =
       rawStateOnly === '1' ||
       rawStateOnly === 'true' ||
       rawFrames === '0' ||
       rawFrames === 'false';
+    const interactive =
+      !readOnly &&
+      !stateOnly &&
+      rawInteractive !== '0' &&
+      rawInteractive !== 'false' &&
+      rawPassive !== '1' &&
+      rawPassive !== 'true';
 
     const hadDesktopBefore = hasDesktopFrameClients();
-    wsClients.set(ws, { clientId, stateOnly, framesInFlight: 0 });
+    wsClients.set(ws, {
+      clientId,
+      stateOnly,
+      interactive,
+      framesInFlight: 0,
+      focused: false,
+      lastViewportScore: 0,
+    });
     const inputQueue = createClientInputQueue(clientId);
     ensureSubscriptions();
     if (!stateOnly) {
@@ -1214,13 +1312,28 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           ? Buffer.concat(data)
           : Buffer.from(data as ArrayBuffer);
       if (buf.length > MAX_WS_INCOMING_BYTES) return;
-      void handleClientWsMessage(clientId, buf.toString('utf8'), inputQueue.enqueue);
+      void handleClientWsMessage(ws, clientId, buf.toString('utf8'), inputQueue.enqueue);
     });
 
     const detach = () => {
       inputQueue.clear();
       const removed = wsClients.get(ws);
       if (!removed || !wsClients.delete(ws)) return;
+      if (resizeLeaderWs === ws) {
+        let bestWs: WebSocket | null = null;
+        let bestScore = 0;
+        for (const [candidateWs, meta] of wsClients.entries()) {
+          if (
+            candidateWs.readyState === WebSocket.OPEN &&
+            meta.interactive &&
+            meta.lastViewportScore > bestScore
+          ) {
+            bestScore = meta.lastViewportScore;
+            bestWs = candidateWs;
+          }
+        }
+        resizeLeaderWs = bestWs;
+      }
       teardownSubscriptionsIfIdle();
       if (!removed.stateOnly) {
         hostBrowser.notifyFrameSubscriberReady?.();

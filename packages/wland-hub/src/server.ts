@@ -785,6 +785,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     activeCodeModeAborts.clear();
   };
   let shadowRef: ShadowCompositor | undefined;
+  let managedAgentHostRef: ReturnType<typeof createManagedAgentHost> | null = null;
   const autoYieldOnAgentTask = options.autoYieldOnAgentTask ?? false;
   let seq = 0;
   const controlClients = new Set<WebSocket>();
@@ -797,6 +798,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
       if (client.readyState === WebSocket.OPEN) {
         client.send(payload);
       }
+    }
+    if (event.type === 'session.state' || event.type === 'takeover.requested') {
+      managedAgentHostRef?.syncArbiterAttention(arbiter.getSnapshot());
     }
   }
 
@@ -2561,7 +2565,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const hi0SystemSettingsTool = createHi0SystemSettingsTool(systemControlDeps);
 
   let livePlaybackVolume = 1.0;
-  let managedAgentHostRef: ReturnType<typeof createManagedAgentHost> | null = null;
   const saveCanvasOutput = async ({
     title,
     content,
@@ -2593,10 +2596,18 @@ export async function createHubServer(options: HubServerOptions = {}) {
       liveHierarchies: sessionTracker.getLiveHierarchies(),
       shellRuns: shellRuns.listRuns(),
     });
+    const lowerRel = saved.relPath.toLowerCase();
     const previewUrl =
-      wsRoot && saved.relPath.toLowerCase().endsWith('.html')
+      wsRoot && (lowerRel.endsWith('.html') || lowerRel.endsWith('.htm'))
         ? (workspacePreview.issueFilePreviewUrl(wsRoot, saved.relPath) ?? undefined)
         : undefined;
+    managedAgentHostRef?.notifyDeliverableUpdated({
+      path: saved.path,
+      relPath: saved.relPath,
+      previewUrl: previewUrl ?? null,
+      title: saved.title,
+      updatedAt: Date.now(),
+    });
     return {
       path: saved.path,
       relPath: saved.relPath,
@@ -4108,6 +4119,18 @@ export async function createHubServer(options: HubServerOptions = {}) {
           liveHierarchies: sessionTracker.getLiveHierarchies(),
           shellRuns: shellRuns.listRuns(),
         });
+        const lowerRel = saved.relPath.toLowerCase();
+        const previewUrl =
+          wsRoot && (lowerRel.endsWith('.html') || lowerRel.endsWith('.htm'))
+            ? (workspacePreview.issueFilePreviewUrl(wsRoot, saved.relPath) ?? null)
+            : null;
+        managedAgentHostRef?.notifyDeliverableUpdated({
+          path: saved.path,
+          relPath: saved.relPath,
+          previewUrl,
+          title: saved.title,
+          updatedAt: Date.now(),
+        });
         sendJson(res, 200, {
           ok: true,
           output: saved,
@@ -4595,7 +4618,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
     const effectiveClientId = displaySocketReadOnly.get(clientWs)
       ? `readonly-viewer:${rawClientId}`
       : rawClientId;
-    displayMux.attachViewer(clientWs, effectiveClientId);
+    const surfaceFilter =
+      reqUrl.searchParams.get('surfaceFilter') ?? reqUrl.searchParams.get('surfaceKey');
+    displayMux.attachViewer(clientWs, effectiveClientId, {
+      ...(surfaceFilter ? { surfaceFilter } : {}),
+    });
   });
 
   const managedLiveWs = createManagedLiveWebSocketController({

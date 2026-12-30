@@ -226,7 +226,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     );
 
     const readyFrame = receivedBrowserMessages.find((m) => m.type === 'live.ready')!;
-    assert.equal(readyFrame.model, 'gemini-live-1');
+    assert.equal(readyFrame.model, 'gemini-live-duplex-1');
     assert.equal(readyFrame.mode, 'interactions_live');
     assert.equal(readyFrame.inputSampleRateHz, 16_000);
     assert.equal(readyFrame.outputSampleRateHz, 24_000);
@@ -3039,14 +3039,14 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       'live voice hot-switched to Puck + subtitle style emitted',
     );
 
-    // Default initial voice is Aoede on gemini-live-1; after `configure_system`, upstream hot-swapped to Puck!
-    assert.equal(upstreamCreates[0]?.model, 'gemini-live-1');
+    // Default initial voice is Aoede on gemini-live-duplex-1; after `configure_system`, upstream hot-swapped to Puck!
+    assert.equal(upstreamCreates[0]?.model, 'gemini-live-duplex-1');
     assert.deepEqual(upstreamCreates[0]?.generation_config, {
-      thinking_level: 'minimal',
+      thinking_level: 'low',
       speech_config: [{ voice: 'Aoede' }],
     });
     assert.deepEqual(upstreamCreates[1]?.generation_config, {
-      thinking_level: 'minimal',
+      thinking_level: 'low',
       speech_config: [{ voice: 'Puck' }],
     });
 
@@ -3229,11 +3229,11 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       'blind same-voice tool call auto-rotated Aoede -> Charon and prompted new voice',
     );
     assert.deepEqual(upstreamCreates[0]?.generation_config, {
-      thinking_level: 'minimal',
+      thinking_level: 'low',
       speech_config: [{ voice: 'Aoede' }],
     });
     assert.deepEqual(upstreamCreates[1]?.generation_config, {
-      thinking_level: 'minimal',
+      thinking_level: 'low',
       speech_config: [{ voice: 'Charon' }],
     });
     assert.match(String(upstreamCreates[1]?.system_instruction), /current_voice: Charon/);
@@ -3264,7 +3264,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       'PUT /api/system/preferences hot-swapped active Live Voice to Fenrir',
     );
     assert.deepEqual(upstreamCreates[2]?.generation_config, {
-      thinking_level: 'minimal',
+      thinking_level: 'low',
       speech_config: [{ voice: 'Fenrir' }],
     });
 
@@ -3278,7 +3278,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       'WS voice.switch hot-swapped active Live Voice to Kore',
     );
     assert.deepEqual(upstreamCreates[3]?.generation_config, {
-      thinking_level: 'minimal',
+      thinking_level: 'low',
       speech_config: [{ voice: 'Kore' }],
     });
   });
@@ -6640,6 +6640,158 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     // Explicit `bootstrap.complete` exits bootstrap mode cleanly
     clientWs.send(JSON.stringify({ type: 'bootstrap.complete' }));
     await new Promise((r) => setTimeout(r, 40));
+
+    clientWs.close();
+  });
+
+  it('bridges voice.listening_mode commands, forwards live.listening_mode events, and syncs host.setDesktopVoiceState', async () => {
+    const baseDir = makeTempDir('hub-voice-mode');
+    const workspaceDir = makeTempDir('ws-voice-mode');
+    const secretGeminiKey = 'AIzaSyVoiceModeSyncTestKey01';
+
+    let upstreamSocket: WebSocket | null = null;
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (ws) => {
+      upstreamSocket = ws;
+      ws.on('message', (data) => {
+        const msg = JSON.parse(data.toString('utf8')) as Record<string, unknown>;
+        if (msg.event_type === 'interaction.create') {
+          ws.send(
+            JSON.stringify({
+              interaction_id: 'int_voice_mode_1',
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+
+    await new Promise<void>((r) => upstreamHttp.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          upstreamWss.close(() => upstreamHttp.close(() => r()));
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: secretGeminiKey,
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      model: 'gemini-live-duplex-1',
+      setActive: true,
+    });
+
+    const recordedVoicePatches: Array<Record<string, unknown>> = [];
+    const origSetDesktopVoiceState = hub.managedAgentHost.setDesktopVoiceState.bind(
+      hub.managedAgentHost,
+    );
+    hub.managedAgentHost.setDesktopVoiceState = (patch) => {
+      recordedVoicePatches.push({ ...patch });
+      origSetDesktopVoiceState(patch);
+    };
+
+    const clientMsgs: Array<Record<string, unknown>> = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${hub.port}/api/managed/live?binary=1`, {
+      headers: {
+        Origin: `http://127.0.0.1:${hub.port}`,
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (data, isBinary) => {
+      if (!isBinary) {
+        clientMsgs.push(JSON.parse(data.toString('utf8')) as Record<string, unknown>);
+      }
+    });
+
+    await waitForCondition(
+      () => clientMsgs.some((m) => m.type === 'live.ready'),
+      2_500,
+      'live.ready received',
+    );
+    assert.deepEqual(hub.managedAgentHost.getDesktopEventsSnapshot().voice, {
+      mode: 'normal',
+      phase: 'listening',
+    });
+
+    // 1. Client sends `voice.listening_mode` -> relays `live.listening_mode` and syncs host.setDesktopVoiceState
+    clientWs.send(
+      JSON.stringify({
+        type: 'voice.listening_mode',
+        mode: 'narration_guard',
+        reason: 'recording_demo',
+      }),
+    );
+    await waitForCondition(
+      () =>
+        clientMsgs.some(
+          (m) =>
+            m.type === 'live.listening_mode' &&
+            m.mode === 'narration_guard' &&
+            m.reason === 'recording_demo',
+        ),
+      2_000,
+      'live.listening_mode narration_guard relayed to WS client',
+    );
+    assert.deepEqual(hub.managedAgentHost.getDesktopEventsSnapshot().voice, {
+      mode: 'narration_guard',
+      phase: 'narration_guard',
+    });
+    assert.ok(
+      recordedVoicePatches.some(
+        (p) => p.mode === 'narration_guard' && p.phase === 'narration_guard',
+      ),
+    );
+
+    // 2. Upstream tool `set_voice_listening_mode` transitions to standby -> relays & syncs host voice state
+    assert.ok(upstreamSocket);
+    (upstreamSocket as WebSocket).send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_mode_standby',
+        name: 'set_voice_listening_mode',
+        arguments: { mode: 'standby', reason: 'user_idle' },
+      }),
+    );
+    await waitForCondition(
+      () =>
+        clientMsgs.some(
+          (m) => m.type === 'live.listening_mode' && m.mode === 'standby',
+        ),
+      2_000,
+      'live.listening_mode standby relayed from tool call',
+    );
+    assert.deepEqual(hub.managedAgentHost.getDesktopEventsSnapshot().voice, {
+      mode: 'standby',
+      phase: 'idle',
+    });
+
+    // 3. Client restores normal mode -> host voice returns to normal/listening
+    clientWs.send(JSON.stringify({ type: 'voice.listening_mode', mode: 'normal' }));
+    await waitForCondition(
+      () =>
+        clientMsgs.some(
+          (m) => m.type === 'live.listening_mode' && m.mode === 'normal',
+        ),
+      2_000,
+      'live.listening_mode normal relayed',
+    );
+    assert.deepEqual(hub.managedAgentHost.getDesktopEventsSnapshot().voice, {
+      mode: 'normal',
+      phase: 'listening',
+    });
 
     clientWs.close();
   });

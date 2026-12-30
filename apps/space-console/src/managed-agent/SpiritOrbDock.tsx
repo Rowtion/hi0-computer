@@ -26,6 +26,11 @@ import React, {
   useRef,
   useState,
 } from 'react';
+import type {
+  VoiceListeningMode,
+  ZeroOrbL2State,
+  ZeroOrbL3Override,
+} from '@hi0/protocol';
 import type { ViewportObstacleBox } from '../components/spatial-browser-canvas';
 import { useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
@@ -80,7 +85,13 @@ import {
   type LiveVoiceVisualOutput,
   type PreferredLiveVoiceModel,
 } from './useLiveDuplexVoice';
-import { resolveZeroOrbState, ZeroSpiritOrb, type ZeroOrbState } from './ZeroSpiritOrb';
+import {
+  resolveZeroOrbLayers,
+  resolveZeroOrbState,
+  ZeroSpiritOrb,
+  type ZeroOrbL1Task,
+  type ZeroOrbState,
+} from './ZeroSpiritOrb';
 
 export type SpiritOrbStage = 'orb' | 'capsule' | 'panel';
 
@@ -577,6 +588,18 @@ export interface SpiritOrbDockHandle {
   launchBootstrapMission: (instruction: string, label?: string) => boolean;
   /** Marks first-boot awakening complete on the active Live Voice hook & WS so reconnects never re-enter bootstrap. */
   completeBootstrap: () => void;
+  /** Toggle real Live Duplex Voice on/off (for native global hotkey / menu integration). */
+  toggleVoice?: () => void;
+  /** Start real Live Duplex Voice if not already active. */
+  startVoice?: () => void;
+  /** Stop real Live Duplex Voice if active. */
+  stopVoice?: () => void;
+  /** Switch listening mode (`normal` | `narration_guard` | `standby`). */
+  setListeningMode?: (mode: VoiceListeningMode, reason?: string) => void;
+  /** Switch dock stage (`orb` | `capsule` | `panel`). */
+  setStage?: (stage: SpiritOrbStage) => void;
+  /** Snap the orb cleanly to a magnetic anchor (`bottom-right`, `bottom-center`, etc.). */
+  setAnchor?: (anchor: SpiritOrbAnchor) => void;
 }
 
 export interface SpiritOrbDockProps {
@@ -607,6 +630,14 @@ export interface SpiritOrbDockProps {
   /** When true, suppresses the overhead thinking pill because the full Task Window is open on canvas. */
   suppressOverheadThinkingPill?: boolean;
   orbStyle?: AgentOrbStyle | null;
+  /** Optional L1 concurrent background task slots (0..3) rendered on the outer ring. */
+  l1Tasks?: readonly ZeroOrbL1Task[] | null;
+  /** Optional explicit L2 interaction state ('listening' | 'narration_guard' | 'speaking' | 'idle' | 'sleep'). */
+  l2State?: ZeroOrbL2State | null;
+  /** Optional explicit L3 override ('none' | 'needs_you' | 'error'; needs_you #FBBF24 > error #F06A6A). */
+  l3Override?: ZeroOrbL3Override | null;
+  /** Optional VoiceListeningMode ('normal' | 'narration_guard' | 'standby'). */
+  voiceListeningMode?: VoiceListeningMode | null;
   session: ManagedSessionDetail | ManagedSessionSummary | null;
   streaming: ManagedStreamingTurnState | null;
   lastError: string | null;
@@ -675,6 +706,10 @@ export function SpiritOrbDock({
   backdropOccluded = false,
   suppressOverheadThinkingPill = false,
   orbStyle,
+  l1Tasks: propL1Tasks,
+  l2State: propL2State,
+  l3Override: propL3Override,
+  voiceListeningMode,
   session,
   streaming,
   lastError,
@@ -920,6 +955,34 @@ export function SpiritOrbDock({
       launchBootstrapMission: (instruction: string, label?: string) =>
         liveLaunchBootstrapMission(instruction, label),
       completeBootstrap: () => liveCompleteBootstrap(),
+      toggleVoice: () => {
+        if (liveVoice.active || liveVoice.status === 'connecting') {
+          liveStopVoice();
+        } else {
+          livePrewarmMic({ force: true, ttlMs: 6_000 });
+          void liveStartVoice();
+        }
+      },
+      startVoice: () => {
+        if (!liveVoice.active && liveVoice.status !== 'connecting') {
+          livePrewarmMic({ force: true, ttlMs: 6_000 });
+          void liveStartVoice();
+        }
+      },
+      stopVoice: () => {
+        liveStopVoice();
+      },
+      setListeningMode: (mode: VoiceListeningMode, reason?: string) => {
+        liveVoice.setListeningMode(mode, reason);
+      },
+      setStage: (nextStage: SpiritOrbStage) => {
+        setStage(nextStage);
+      },
+      setAnchor: (anchor: SpiritOrbAnchor) => {
+        const nextRail = anchorToRailPosition(anchor);
+        setRail(nextRail);
+        writePersistedRail(nextRail, anchor);
+      },
     }),
     [
       liveCancelBootstrapAudioPrep,
@@ -928,6 +991,8 @@ export function SpiritOrbDock({
       livePrepareBootstrapAudio,
       livePrewarmMic,
       liveStartVoice,
+      liveStopVoice,
+      liveVoice,
       locale,
       setStage,
     ],
@@ -1394,6 +1459,42 @@ export function SpiritOrbDock({
       runningTool?.inputPreview,
       runningTool?.toolName,
       session?.status,
+    ],
+  );
+
+  const orbLayers = useMemo(
+    () =>
+      resolveZeroOrbLayers({
+        l1Tasks: propL1Tasks,
+        l2State: propL2State,
+        l3Override: propL3Override,
+        voiceListeningMode,
+        state: orbVisualState,
+        isRunning: session?.status === 'running' || liveReflexRunning || liveCanvasWorking,
+        hasError: Boolean(lastError && !isRunning),
+        transientError: effectiveTransientError,
+        needsYou: needsYouActive,
+        isComposing,
+        isSpeaking: isLiveVoiceSpeaking,
+        liveVoiceActive: effectiveLiveVoiceActive,
+        sessionStatus: session?.status ?? null,
+      }),
+    [
+      effectiveLiveVoiceActive,
+      effectiveTransientError,
+      isComposing,
+      isLiveVoiceSpeaking,
+      isRunning,
+      lastError,
+      liveCanvasWorking,
+      liveReflexRunning,
+      needsYouActive,
+      orbVisualState,
+      propL1Tasks,
+      propL2State,
+      propL3Override,
+      session?.status,
+      voiceListeningMode,
     ],
   );
 
@@ -3170,6 +3271,10 @@ export function SpiritOrbDock({
                 >
                   <ZeroSpiritOrb
                     state={orbVisualState}
+                    l1Tasks={orbLayers.l1Tasks}
+                    l2State={propL2State}
+                    l3Override={orbLayers.l3Override}
+                    voiceListeningMode={voiceListeningMode}
                     orbStyle={resolvedOrbStyle}
                     hovered={orbHovered}
                     voiceLevel={effectiveVoiceLevel}

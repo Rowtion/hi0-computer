@@ -11,6 +11,8 @@ import {
   GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
   GeminiLiveDuplexTransport,
   inferIntelligentUiSynthesisMode,
+  isExplicitlyAddressedToZero,
+  matchInstantListeningModeReflex,
   matchInstantLiveSystemReflex,
   normalizeExactHi0VoiceId,
   normalizeHi0UiDocument,
@@ -31,7 +33,13 @@ import {
   type SharedCapabilityRegistry,
   type SynthesizableStageSource,
 } from '@hi0/managed-agent';
-import type { ManagedSessionEvent, ManagedSessionStatus, McpToolName } from '@hi0/protocol';
+import type {
+  DesktopVoiceState,
+  ManagedSessionEvent,
+  ManagedSessionStatus,
+  McpToolName,
+  VoiceListeningMode,
+} from '@hi0/protocol';
 import WebSocket, { WebSocketServer } from 'ws';
 import type { WorkspaceOutputItem } from './activity.js';
 import { isExplicitPrivacyTakeoverActive, type ArbiterSnapshot } from './arbiter.js';
@@ -923,6 +931,24 @@ export function createManagedLiveWebSocketController(
     let bootstrapSpeechWatchdog: ReturnType<typeof setTimeout> | null = null;
     let muteAudioOutput = false;
     let muteNextReplyAudio = false;
+    let currentListeningMode: VoiceListeningMode = 'normal';
+    let currentVoicePhase: DesktopVoiceState['phase'] = 'idle';
+    const syncHostDesktopVoiceState = (patch: Partial<DesktopVoiceState>): void => {
+      const hostWithVoice = deps.host as
+        | (ManagedAgentHost & {
+            setDesktopVoiceState?: (next: Partial<DesktopVoiceState>) => void;
+          })
+        | undefined;
+      hostWithVoice?.setDesktopVoiceState?.(patch);
+    };
+    const resolveIdleOrListeningPhase = (
+      mode: VoiceListeningMode,
+      connected: boolean,
+    ): DesktopVoiceState['phase'] => {
+      if (mode === 'narration_guard') return 'narration_guard';
+      if (mode === 'standby') return 'idle';
+      return connected ? 'listening' : 'idle';
+    };
     const canPersistLiveTranscript = (): boolean => !bootstrapMode || bootstrapMissionStarted;
     let stageVisionTimer: ReturnType<typeof setInterval> | null = null;
     let outputStreamTimer: ReturnType<typeof setInterval> | null = null;
@@ -969,6 +995,12 @@ export function createManagedLiveWebSocketController(
       if (!entry) return false;
       activeUiSyntheses.delete(targetId);
       entry.abort.abort();
+      deps.host.reportBackgroundTaskProgress?.({
+        taskId: targetId,
+        title: entry.title || 'Interactive UI',
+        status: options?.status ?? 'cancelled',
+        ...(options?.error ? { caption: options.error.slice(0, 120) } : {}),
+      });
       if (options?.emitTerminal !== false) {
         emitTerminalUiSynthesisFrame({
           sessionId: entry.sessionId,
@@ -990,6 +1022,12 @@ export function createManagedLiveWebSocketController(
       activeUiSyntheses.clear();
       for (const [targetId, entry] of entries) {
         entry.abort.abort();
+        deps.host.reportBackgroundTaskProgress?.({
+          taskId: targetId,
+          title: entry.title || 'Interactive UI',
+          status: options?.status ?? 'cancelled',
+          ...(options?.error ? { caption: options.error.slice(0, 120) } : {}),
+        });
         if (options?.emitTerminal !== false) {
           emitTerminalUiSynthesisFrame({
             sessionId: entry.sessionId,
@@ -1836,6 +1874,13 @@ export function createManagedLiveWebSocketController(
             kind: deliverableKind,
             ...(cleanTitle ? { title: cleanTitle } : {}),
           });
+          deps.host.reportBackgroundTaskProgress?.({
+            taskId: outputId,
+            title: cleanTitle || cleanGoal.slice(0, 48) || 'Interactive UI',
+            status: 'running',
+            progress: 0.15,
+            caption: synthMode === 'app' ? '正在构建交互应用…' : '正在生成交互视图…',
+          });
 
           emitLiveActivity('synthesizing', {
             activeUrls: synthMode === 'app' ? [] : listEffectiveVisibleSources().map((s) => s.url),
@@ -1987,11 +2032,27 @@ export function createManagedLiveWebSocketController(
 
             if (synthMode === 'app') {
               let safeHtml = '';
+              let lastAppProgressReportAt = 0;
               try {
                 const synthRes = await deps.host.synthesizeIntelligentUi(synthesisSessionId, {
                   ...synthReq,
                   outputId,
                   signal: synthAbort.signal,
+                  onDelta: (_delta, accumulatedRaw) => {
+                    if (cleanedUp || synthAbort.signal.aborted) return;
+                    const now = Date.now();
+                    if (now - lastAppProgressReportAt < 1_500) return;
+                    lastAppProgressReportAt = now;
+                    const kb = (accumulatedRaw.length / 1024).toFixed(1);
+                    const estProgress = Math.min(0.92, 0.15 + (accumulatedRaw.length / 36_000) * 0.77);
+                    deps.host.reportBackgroundTaskProgress?.({
+                      taskId: outputId,
+                      title: displayLabel,
+                      status: 'running',
+                      progress: Number(estProgress.toFixed(2)),
+                      caption: `正在构建交互应用 (${kb} KB)…`,
+                    });
+                  },
                 });
                 if (cleanedUp || synthAbort.signal.aborted) return;
                 const extractedHtml = extractInteractiveHtmlFromStream(synthRes.rawText).html;
@@ -2061,6 +2122,14 @@ export function createManagedLiveWebSocketController(
                   updatedAt: Date.now(),
                 };
                 activeUiSyntheses.delete(outputId);
+                deps.host.reportBackgroundTaskProgress?.({
+                  taskId: outputId,
+                  title: displayLabel,
+                  status: 'done',
+                  progress: 1,
+                  caption: savedPath ? '已完成并可打开' : '已完成',
+                  deliverableUrl: previewUrl ?? null,
+                });
                 if (activeUiSyntheses.size === 0) {
                   emitLiveActivity('idle');
                 }
@@ -2206,6 +2275,14 @@ export function createManagedLiveWebSocketController(
               content: finalFencedText,
             });
             activeUiSyntheses.delete(outputId);
+            deps.host.reportBackgroundTaskProgress?.({
+              taskId: outputId,
+              title: displayLabel,
+              status: 'done',
+              progress: 1,
+              caption: savedPath ? '已完成并可打开' : '已完成',
+              deliverableUrl: null,
+            });
             if (activeUiSyntheses.size === 0) {
               emitLiveActivity('idle');
             }
@@ -2237,6 +2314,12 @@ export function createManagedLiveWebSocketController(
               const safeErr = redactSecretText(err instanceof Error ? err.message : String(err));
               console.warn('[hi0-live] background synthesize_intelligent_ui failed:', safeErr);
               if (!synthAbort.signal.aborted) {
+                deps.host.reportBackgroundTaskProgress?.({
+                  taskId: outputId,
+                  title: cleanTitle || cleanGoal.slice(0, 48) || 'Interactive UI',
+                  status: 'error',
+                  caption: safeErr.slice(0, 120),
+                });
                 emitTerminalUiSynthesisFrame({
                   sessionId: synthesisSessionId,
                   outputId,
@@ -2249,6 +2332,11 @@ export function createManagedLiveWebSocketController(
             } finally {
               if (activeUiSyntheses.get(outputId)?.abort === synthAbort) {
                 activeUiSyntheses.delete(outputId);
+                deps.host.reportBackgroundTaskProgress?.({
+                  taskId: outputId,
+                  title: cleanTitle || cleanGoal.slice(0, 48) || 'Interactive UI',
+                  status: synthAbort.signal.aborted ? 'cancelled' : 'done',
+                });
               }
               if (activeUiSyntheses.size === 0) {
                 emitLiveActivity('idle');
@@ -2735,6 +2823,9 @@ export function createManagedLiveWebSocketController(
       cleanedUp = true;
       teardownWebRtcSignaling?.();
       flushPendingAssistantTranscripts();
+      currentListeningMode = 'normal';
+      currentVoicePhase = 'idle';
+      syncHostDesktopVoiceState({ mode: 'normal', phase: 'idle', caption: '' });
       activeBridges.delete(clientBridge);
       if (
         clientBridge.sessionId &&
@@ -2839,6 +2930,8 @@ export function createManagedLiveWebSocketController(
               `[hi0-live] ready session=${activeSessionId} transport=${transport.transportKind} model=${transport.modelId} mode=${transport.protocolMode} voice=${transport.currentVoiceName ?? voiceName} readyMs=${Date.now() - connectedAtMs} preReadyMicBytes=${preReadyMicBytes} firstMicMs=${firstMicFrameMs} firstVoiceMs=${firstNonZeroMicMs}`,
             );
           }
+          currentVoicePhase = resolveIdleOrListeningPhase(currentListeningMode, true);
+          syncHostDesktopVoiceState({ mode: currentListeningMode, phase: currentVoicePhase });
           sendClientJson({
             type: 'live.ready',
             sessionId: activeSessionId,
@@ -2847,6 +2940,7 @@ export function createManagedLiveWebSocketController(
             model: transport.modelId,
             mode: transport.protocolMode,
             voice: transport.currentVoiceName ?? voiceName,
+            listeningMode: currentListeningMode,
             inputSampleRateHz: GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
             outputSampleRateHz: ev.sampleRateHz || GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
             timestamp: ev.timestamp,
@@ -2867,31 +2961,41 @@ export function createManagedLiveWebSocketController(
           if (muteAudioOutput || muteNextReplyAudio) {
             return;
           }
+          const outBytes =
+            typeof ev.frame.pcm16 === 'string'
+              ? Buffer.from(ev.frame.pcm16, 'base64')
+              : Buffer.from(
+                  ev.frame.pcm16.buffer,
+                  ev.frame.pcm16.byteOffset,
+                  ev.frame.pcm16.byteLength,
+                );
+          if (currentVoicePhase !== 'speaking') {
+            let pcmPeak = 0;
+            for (let i = 0; i + 1 < outBytes.byteLength; i += 2) {
+              const abs = Math.abs(outBytes.readInt16LE(i));
+              if (abs > pcmPeak) {
+                pcmPeak = abs;
+                if (pcmPeak >= 160) break;
+              }
+            }
+            if (pcmPeak >= 160) {
+              currentVoicePhase = 'speaking';
+              syncHostDesktopVoiceState({ mode: currentListeningMode, phase: 'speaking' });
+            }
+          }
           if (binaryAudioOut) {
-            const bytes =
-              typeof ev.frame.pcm16 === 'string'
-                ? Buffer.from(ev.frame.pcm16, 'base64')
-                : Buffer.from(
-                    ev.frame.pcm16.buffer,
-                    ev.frame.pcm16.byteOffset,
-                    ev.frame.pcm16.byteLength,
-                  );
             if (!firstAudioOutLogged) {
               firstAudioOutLogged = true;
               console.log(
-                `[hi0-live] first_audio_out session=${activeSessionId} bytes=${bytes.byteLength} rate=${ev.frame.sampleRateHz} binary=true`,
+                `[hi0-live] first_audio_out session=${activeSessionId} bytes=${outBytes.byteLength} rate=${ev.frame.sampleRateHz} binary=true`,
               );
             }
-            sendClientBinary(bytes, 'droppable');
+            sendClientBinary(outBytes, 'droppable');
           } else {
             const b64 =
               typeof ev.frame.pcm16 === 'string'
                 ? ev.frame.pcm16
-                : Buffer.from(
-                    ev.frame.pcm16.buffer,
-                    ev.frame.pcm16.byteOffset,
-                    ev.frame.pcm16.byteLength,
-                  ).toString('base64');
+                : outBytes.toString('base64');
             if (!firstAudioOutLogged) {
               firstAudioOutLogged = true;
               console.log(
@@ -2918,6 +3022,29 @@ export function createManagedLiveWebSocketController(
           const trimmedTranscript = cleanTranscript;
           if (trimmedTranscript) {
             latestUserSpeechTranscript = trimmedTranscript;
+
+            // Deterministic < 1ms fast-reflex for narration_guard / normal / standby so
+            // demo narration protection arms immediately even if cloud Duplex drops or delays
+            // the `set_voice_listening_mode` tool call.
+            const listeningModeMatch = matchInstantListeningModeReflex(trimmedTranscript, {
+              currentMode: transport.listeningMode,
+              final: ev.final,
+            });
+            if (listeningModeMatch) {
+              const allowStandbyInNarration =
+                listeningModeMatch.mode !== 'standby' ||
+                transport.listeningMode !== 'narration_guard' ||
+                isExplicitlyAddressedToZero(trimmedTranscript);
+              if (allowStandbyInNarration) {
+                transport.setVoiceListeningMode(
+                  listeningModeMatch.mode,
+                  listeningModeMatch.reason,
+                  {
+                    allowCurrentTurnResponse: listeningModeMatch.mode === 'narration_guard',
+                  },
+                );
+              }
+            }
 
             // Skydive-speed (< 5ms) local system reflex on direct subtitle/theme/wallpaper/voice commands
             // so visual UI changes react immediately before cloud VAD silence timeout finishes!
@@ -3068,6 +3195,15 @@ export function createManagedLiveWebSocketController(
                 // Non-fatal
               }
             }
+            currentVoicePhase = resolveIdleOrListeningPhase(
+              currentListeningMode,
+              transport.connected,
+            );
+            syncHostDesktopVoiceState({
+              mode: currentListeningMode,
+              phase: currentVoicePhase,
+              caption: cleanFull,
+            });
             sendClientJson({
               type: 'transcript.output',
               sessionId: activeSessionId,
@@ -3083,6 +3219,16 @@ export function createManagedLiveWebSocketController(
           if (!cleanDelta) {
             return;
           }
+
+          const nextCaption = clientSupportsDeltaTranscript
+            ? state.emittedChunks.join('').trim()
+            : state.accumulatedText.trim();
+          currentVoicePhase = 'speaking';
+          syncHostDesktopVoiceState({
+            mode: currentListeningMode,
+            phase: 'speaking',
+            caption: nextCaption,
+          });
 
           if (clientSupportsDeltaTranscript) {
             sendClientJson(
@@ -3109,8 +3255,30 @@ export function createManagedLiveWebSocketController(
           }
           return;
         }
+        case 'live.listening_mode': {
+          currentListeningMode = ev.mode;
+          currentVoicePhase = resolveIdleOrListeningPhase(ev.mode, transport.connected);
+          syncHostDesktopVoiceState({ mode: ev.mode, phase: currentVoicePhase });
+          sendClientJson({
+            type: 'live.listening_mode',
+            sessionId: activeSessionId,
+            mode: ev.mode,
+            ...(ev.reason ? { reason: redactSecretText(ev.reason) } : {}),
+            timestamp: ev.timestamp,
+          });
+          return;
+        }
         case 'audio.barge_in': {
           flushPendingAssistantTranscripts();
+          currentVoicePhase = resolveIdleOrListeningPhase(
+            currentListeningMode,
+            transport.connected,
+          );
+          syncHostDesktopVoiceState({
+            mode: currentListeningMode,
+            phase: currentVoicePhase,
+            caption: '',
+          });
           console.log(
             `[hi0-live] barge_in session=${activeSessionId} transport=${transport.transportKind} model=${transport.modelId}`,
           );
@@ -3143,6 +3311,9 @@ export function createManagedLiveWebSocketController(
         }
         case 'audio.closed': {
           if (!cleanedUp) {
+            currentListeningMode = 'normal';
+            currentVoicePhase = 'idle';
+            syncHostDesktopVoiceState({ mode: 'normal', phase: 'idle', caption: '' });
             const closeKind = ev.closeKind ?? 'clean';
             const safeReason = redactSecretText(ev.reason ?? 'closed');
             sendClientJson({
@@ -3883,6 +4054,15 @@ export function createManagedLiveWebSocketController(
         }
       } else if (msgType === 'audio.interrupt') {
         transport.interruptOutput();
+      } else if (msgType === 'voice.listening_mode') {
+        const rawMode = typeof parsed.mode === 'string' ? parsed.mode.trim().toLowerCase() : '';
+        if (rawMode === 'normal' || rawMode === 'narration_guard' || rawMode === 'standby') {
+          const reason =
+            typeof parsed.reason === 'string' && parsed.reason.trim()
+              ? redactSecretText(parsed.reason.trim()).slice(0, 160)
+              : undefined;
+          transport.setVoiceListeningMode(rawMode, reason);
+        }
       } else if (msgType === 'voice.switch' && typeof parsed.voice === 'string') {
         const prevVoice = transport.currentVoiceName ?? voiceName;
         const resolved =

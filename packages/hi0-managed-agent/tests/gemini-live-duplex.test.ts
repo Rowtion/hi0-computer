@@ -399,7 +399,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
 
     assert.equal(transport.connected, true);
     assert.equal(transport.protocolMode, 'interactions_live');
-    assert.equal(transport.modelId, GEMINI_LIVE_MULTILINGUAL_MODEL);
+    assert.equal(transport.modelId, GEMINI_LIVE_DUPLEX_DEFAULT_MODEL);
     assert.equal(transport.currentInteractionId, 'v1_live_test_001');
     assert.equal(events[0]?.type, 'audio.ready');
 
@@ -407,7 +407,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     const createWire = receivedWireMessages[0]!;
     assert.match(createWire.url, /^\/v1beta\/interactions\/live\?key=/);
     assert.equal(createWire.msg.event_type, 'interaction.create');
-    assert.equal(createWire.msg.model, 'gemini-live-1');
+    assert.equal(createWire.msg.model, 'gemini-live-duplex-1');
     assert.equal(createWire.msg.store, false);
     const sysInst = String(createWire.msg.system_instruction ?? '');
     assert.equal(
@@ -1954,7 +1954,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     }));
     assert.equal(transport.currentVoiceName, 'Aoede');
     assert.deepEqual(createPayloads[0]?.generation_config, {
-      thinking_level: 'minimal',
+      thinking_level: 'low',
       speech_config: [{ voice: 'Aoede' }],
     });
     assert.match(String(createPayloads[0]?.system_instruction), /current_voice: Aoede/);
@@ -1976,7 +1976,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.equal(transport.currentVoiceName, 'Puck');
     assert.equal(createPayloads.length, 2);
     assert.deepEqual(createPayloads[1]?.generation_config, {
-      thinking_level: 'minimal',
+      thinking_level: 'low',
       speech_config: [{ voice: 'Puck' }],
     });
     assert.match(String(createPayloads[1]?.system_instruction), /current_voice: Puck/);
@@ -3259,7 +3259,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     await transport.detach();
   });
 
-  it('defaults to gemini-live-1 with 0ms pre-roll burst flush while preserving 16ms paced flushing for explicit gemini-live-duplex-1', async () => {
+  it('defaults to gemini-live-duplex-1 with 16ms paced pre-roll flushing while preserving 0ms burst flush for explicit gemini-live-1', async () => {
     const createModels: string[] = [];
     const flushTimestampsByConn: number[][] = [];
     const audioChunksByConn: string[][] = [];
@@ -3292,11 +3292,11 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       return frames;
     };
 
-    // 1. Default transport (no explicit model) -> selects gemini-live-1 & bursts in 0ms
+    // 1. Default transport (no explicit model) -> selects gemini-live-duplex-1 & uses 16ms paced flush
     const defaultTransport = new GeminiLiveDuplexTransport({
       preferredMode: 'interactions_live',
       resolveCredentials: () => ({
-        apiKey: 'AIzaSyDefaultModelBurst_01',
+        apiKey: 'AIzaSyDefaultModelDuplex_01',
         baseUrl: mockServer.baseUrl,
       }),
     });
@@ -3312,14 +3312,54 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       });
     }
 
-    await defaultTransport.attach({ sessionId: 'msess_default_burst' }, () => ({
-      sessionId: 'msess_default_burst',
+    await defaultTransport.attach({ sessionId: 'msess_default_duplex' }, () => ({
+      sessionId: 'msess_default_duplex',
+      isRunning: false,
+      recentMessages: [],
+    }));
+    await waitForCondition(
+      () => audioChunksByConn[0]!.length >= 18,
+      1_500,
+      '8 VAD prime + 10 paced pre-roll frames on default gemini-live-duplex-1',
+    );
+    assert.equal(defaultTransport.modelId, GEMINI_LIVE_DUPLEX_DEFAULT_MODEL);
+    assert.equal(createModels[0], 'gemini-live-duplex-1');
+    const defaultSpanMs = flushTimestampsByConn[0]![17]! - flushTimestampsByConn[0]![8]!;
+    assert.ok(
+      defaultSpanMs >= 100,
+      `Default gemini-live-duplex-1 must retain 16ms paced flushing (span=${defaultSpanMs}ms)`,
+    );
+    await defaultTransport.detach();
+
+    // 2. Explicit gemini-live-1 transport -> bursts in 0ms
+    const burstTransport = new GeminiLiveDuplexTransport({
+      model: GEMINI_LIVE_MULTILINGUAL_MODEL,
+      preferredMode: 'interactions_live',
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyExplicitMultilingualBurst_01',
+        baseUrl: mockServer.baseUrl,
+      }),
+    });
+    cleanups.push(() => burstTransport.detach());
+
+    const burstFrames = makePreRollFrames();
+    for (let i = 0; i < burstFrames.length; i += 1) {
+      burstTransport.sendAudioFrame({
+        pcm16: new Uint8Array(burstFrames[i]!),
+        sampleRateHz: 16_000,
+        channels: 1,
+        timestamp: Date.now() + i * 20,
+      });
+    }
+
+    await burstTransport.attach({ sessionId: 'msess_explicit_burst' }, () => ({
+      sessionId: 'msess_explicit_burst',
       isRunning: false,
       recentMessages: [],
     }));
     // Live frame right after attach must stay strictly after buffered pre-roll
     const liveFrame = Buffer.alloc(640, 0x7e);
-    defaultTransport.sendAudioFrame({
+    burstTransport.sendAudioFrame({
       pcm16: new Uint8Array(liveFrame),
       sampleRateHz: 16_000,
       channels: 1,
@@ -3327,69 +3367,29 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     });
 
     await waitForCondition(
-      () => audioChunksByConn[0]!.length >= 19,
+      () => audioChunksByConn[1]!.length >= 19,
       500,
-      '8 VAD prime + 10 burst pre-roll + 1 live frame on default gemini-live-1',
+      '8 VAD prime + 10 burst pre-roll + 1 live frame on explicit gemini-live-1',
     );
-    assert.equal(defaultTransport.modelId, GEMINI_LIVE_MULTILINGUAL_MODEL);
-    assert.equal(createModels[0], 'gemini-live-1');
+    assert.equal(burstTransport.modelId, GEMINI_LIVE_MULTILINGUAL_MODEL);
+    assert.equal(createModels[1], 'gemini-live-1');
     for (let i = 0; i < 8; i += 1) {
-      assert.equal(audioChunksByConn[0]![i], GEMINI_LIVE_VAD_PRIME_40MS_BASE64);
+      assert.equal(audioChunksByConn[1]![i], GEMINI_LIVE_VAD_PRIME_40MS_BASE64);
     }
-    const defaultSpeechOut = Buffer.concat(
-      audioChunksByConn[0]!.slice(8, 19).map((b64) => Buffer.from(b64, 'base64')),
+    const burstSpeechOut = Buffer.concat(
+      audioChunksByConn[1]!.slice(8, 19).map((b64) => Buffer.from(b64, 'base64')),
     );
     assert.equal(
-      Buffer.compare(defaultSpeechOut, Buffer.concat([...defaultFrames, liveFrame])),
+      Buffer.compare(burstSpeechOut, Buffer.concat([...burstFrames, liveFrame])),
       0,
-      'Default gemini-live-1 must flush VAD prime -> pre-roll FIFO -> live frame bit-for-bit',
+      'Explicit gemini-live-1 must flush VAD prime -> pre-roll FIFO -> live frame bit-for-bit',
     );
-    const defaultSpanMs = flushTimestampsByConn[0]![17]! - flushTimestampsByConn[0]![8]!;
+    const burstSpanMs = flushTimestampsByConn[1]![17]! - flushTimestampsByConn[1]![8]!;
     assert.ok(
-      defaultSpanMs < 100,
-      `Default gemini-live-1 pre-roll flush must burst immediately (span=${defaultSpanMs}ms)`,
+      burstSpanMs < 100,
+      `Explicit gemini-live-1 pre-roll flush must burst immediately (span=${burstSpanMs}ms)`,
     );
-    await defaultTransport.detach();
-
-    // 2. Explicit gemini-live-duplex-1 transport -> retains 16 ms paced flushing
-    const duplexTransport = new GeminiLiveDuplexTransport({
-      model: GEMINI_LIVE_DUPLEX_DEFAULT_MODEL,
-      preferredMode: 'interactions_live',
-      resolveCredentials: () => ({
-        apiKey: 'AIzaSyExplicitDuplexPaced_01',
-        baseUrl: mockServer.baseUrl,
-      }),
-    });
-    cleanups.push(() => duplexTransport.detach());
-
-    const duplexFrames = makePreRollFrames();
-    for (let i = 0; i < duplexFrames.length; i += 1) {
-      duplexTransport.sendAudioFrame({
-        pcm16: new Uint8Array(duplexFrames[i]!),
-        sampleRateHz: 16_000,
-        channels: 1,
-        timestamp: Date.now() + i * 20,
-      });
-    }
-
-    await duplexTransport.attach({ sessionId: 'msess_duplex_paced' }, () => ({
-      sessionId: 'msess_duplex_paced',
-      isRunning: false,
-      recentMessages: [],
-    }));
-    await waitForCondition(
-      () => audioChunksByConn[1]!.length >= 18,
-      1_500,
-      '8 VAD prime + 10 paced pre-roll frames on explicit gemini-live-duplex-1',
-    );
-    assert.equal(duplexTransport.modelId, GEMINI_LIVE_DUPLEX_DEFAULT_MODEL);
-    assert.equal(createModels[1], 'gemini-live-duplex-1');
-    const duplexSpanMs = flushTimestampsByConn[1]![17]! - flushTimestampsByConn[1]![8]!;
-    assert.ok(
-      duplexSpanMs >= 100,
-      `Explicit gemini-live-duplex-1 must retain 16ms paced flushing (span=${duplexSpanMs}ms)`,
-    );
-    await duplexTransport.detach();
+    await burstTransport.detach();
   });
 
   it('benchmark: confirms staggered cold-start stall reduction and 3-second pre-roll flush speedup', async () => {
@@ -3495,8 +3495,9 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     const beforeFlushMs = Date.now() - beforeStart;
     await beforeTransport.detach();
 
-    // After: default gemini-live-1 with 0ms burst flush
+    // After: explicit gemini-live-1 with 0ms burst flush
     const afterTransport = new GeminiLiveDuplexTransport({
+      model: GEMINI_LIVE_MULTILINGUAL_MODEL,
       preferredMode: 'interactions_live',
       resolveCredentials: () => ({
         apiKey: 'AIzaSyBenchPreRollAfter_01',

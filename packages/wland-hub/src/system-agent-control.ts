@@ -2,6 +2,7 @@ import {
   applySubtitleStylePatch,
   DEFAULT_HI0_LIVE_VOICE,
   DEFAULT_LIVE_SUBTITLE_STYLE,
+  GEMINI_LIVE_DUPLEX_DEFAULT_MODEL,
   HI0_LIVE_VOICE_CATALOG,
   normalizeExactHi0VoiceId,
   normalizeHi0SystemControlPatch,
@@ -66,7 +67,7 @@ export function normalizePersistedLiveVoicePreferences(
 ): PersistedLiveVoicePreferences {
   const baseVoice = normalizeExactHi0VoiceId(fallback?.voice) ?? DEFAULT_HI0_LIVE_VOICE;
   const baseModel: 'gemini-live-duplex-1' | 'gemini-live-1' =
-    fallback?.model === 'gemini-live-duplex-1' ? 'gemini-live-duplex-1' : 'gemini-live-1';
+    fallback?.model === 'gemini-live-1' ? 'gemini-live-1' : GEMINI_LIVE_DUPLEX_DEFAULT_MODEL;
   const baseInteraction: 'voice' | 'text' =
     fallback?.orbDefaultInteraction === 'text' ? 'text' : 'voice';
   const baseSubtitles: LiveSubtitleStyle = fallback?.subtitles

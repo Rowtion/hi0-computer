@@ -1,5 +1,13 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import {
+  DESKTOP_TASK_SLOT_COLORS,
+  MAX_CONCURRENT_BACKGROUND_TASKS,
+  type DesktopTaskColorSlot,
+  type VoiceListeningMode,
+  type ZeroOrbL2State,
+  type ZeroOrbL3Override,
+} from '@hi0/protocol';
+import {
   DEFAULT_ORB_STYLE,
   hexToRgb01,
   perceivedLuma,
@@ -102,8 +110,126 @@ export function resolveZeroOrbState(input: ResolveZeroOrbStateInput): ZeroOrbSta
   return 'idle';
 }
 
+export interface ZeroOrbL1Task {
+  id: string;
+  slot: DesktopTaskColorSlot;
+  colorHex?: string;
+}
+
+export interface ResolveZeroOrbLayersInput {
+  l1Tasks?: readonly ZeroOrbL1Task[] | null;
+  l2State?: ZeroOrbL2State | null;
+  l3Override?: ZeroOrbL3Override | null;
+  voiceListeningMode?: VoiceListeningMode | null;
+  state?: ZeroOrbState;
+  isRunning?: boolean;
+  hasError?: boolean;
+  transientError?: boolean;
+  needsYou?: boolean;
+  isComposing?: boolean;
+  isSpeaking?: boolean;
+  liveVoiceActive?: boolean;
+  sessionStatus?: string | null;
+  sleeping?: boolean;
+  idleElapsedMs?: number;
+  sleepAfterMs?: number;
+}
+
+export interface ZeroOrbResolvedLayers {
+  l1Tasks: Array<{ id: string; slot: DesktopTaskColorSlot; colorHex: string }>;
+  l2State: ZeroOrbL2State;
+  l3Override: ZeroOrbL3Override;
+  l3ColorHex: '#FBBF24' | '#F06A6A' | null;
+}
+
+const VALID_HEX6_RE = /^#[0-9a-fA-F]{6}$/;
+
+export function resolveZeroOrbLayers(input: ResolveZeroOrbLayersInput): ZeroOrbResolvedLayers {
+  const rawTasks = Array.isArray(input.l1Tasks) ? input.l1Tasks : [];
+  const l1Tasks = rawTasks.slice(0, MAX_CONCURRENT_BACKGROUND_TASKS).map((task) => {
+    const rawSlot = Number.isFinite(task.slot) ? Math.floor(task.slot) : 0;
+    const slot = Math.max(0, Math.min(2, rawSlot)) as DesktopTaskColorSlot;
+    const colorHex =
+      typeof task.colorHex === 'string' && VALID_HEX6_RE.test(task.colorHex.trim())
+        ? task.colorHex.trim().toUpperCase()
+        : DESKTOP_TASK_SLOT_COLORS[slot];
+    return {
+      id: task.id,
+      slot,
+      colorHex,
+    };
+  });
+
+  // L3 highest-priority override: needs_you (#FBBF24) strictly overrides error (#F06A6A)
+  const running = Boolean(input.isRunning) || input.sessionStatus === 'running';
+  const hasNeedsYou =
+    input.l3Override === 'needs_you' ||
+    Boolean(input.needsYou) ||
+    input.sessionStatus === 'waiting_question' ||
+    input.sessionStatus === 'waiting_human' ||
+    (input.l3Override == null && input.state === 'needs_you');
+  const hasError =
+    input.l3Override === 'error' ||
+    input.sessionStatus === 'error' ||
+    Boolean(input.transientError) ||
+    Boolean(input.hasError && !running) ||
+    (input.l3Override == null && input.state === 'error');
+
+  const l3Override: ZeroOrbL3Override = hasNeedsYou
+    ? 'needs_you'
+    : hasError
+      ? 'error'
+      : 'none';
+  const l3ColorHex: '#FBBF24' | '#F06A6A' | null =
+    l3Override === 'needs_you'
+      ? '#FBBF24'
+      : l3Override === 'error'
+        ? '#F06A6A'
+        : null;
+
+  // L2 live interaction state (orthogonal to L1 background tasks)
+  const sleepThresholdMs =
+    typeof input.sleepAfterMs === 'number' && Number.isFinite(input.sleepAfterMs)
+      ? Math.max(0, input.sleepAfterMs)
+      : DEFAULT_SLEEP_MS;
+  const idleSleeping =
+    typeof input.idleElapsedMs === 'number' &&
+    Number.isFinite(input.idleElapsedMs) &&
+    input.idleElapsedMs >= sleepThresholdMs;
+
+  let l2State: ZeroOrbL2State;
+  if (input.l2State) {
+    l2State = input.l2State;
+  } else if (input.isSpeaking || input.state === 'speaking') {
+    l2State = 'speaking';
+  } else if (input.voiceListeningMode === 'narration_guard') {
+    l2State = 'narration_guard';
+  } else if (input.liveVoiceActive || input.isComposing || input.state === 'composing') {
+    l2State = 'listening';
+  } else if (input.sleeping || input.state === 'sleep' || idleSleeping) {
+    l2State = 'sleep';
+  } else {
+    l2State = 'idle';
+  }
+
+  return {
+    l1Tasks,
+    l2State,
+    l3Override,
+    l3ColorHex,
+  };
+}
+
 export interface ZeroSpiritOrbProps {
-  state: ZeroOrbState;
+  state?: ZeroOrbState;
+  /** L1 background tasks (0..3 concurrent slots, orthogonal to L2 interaction & L3 override). */
+  l1Tasks?: readonly ZeroOrbL1Task[] | null;
+  /** L2 live interaction state ('listening' | 'narration_guard' | 'speaking' | 'idle' | 'sleep'). */
+  l2State?: ZeroOrbL2State | null;
+  /** L3 highest-priority override ('none' | 'needs_you' | 'error'; needs_you #FBBF24 > error #F06A6A). */
+  l3Override?: ZeroOrbL3Override | null;
+  /** Current VoiceListeningMode ('normal' | 'narration_guard' | 'standby'). */
+  voiceListeningMode?: VoiceListeningMode | null;
   orbStyle?: AgentOrbStyle | null;
   hovered?: boolean;
   /** Smoothed real-time vocal RMS energy in [0..1] (max of mic & model speech) during Live Duplex Voice. */
@@ -220,6 +346,7 @@ export interface ResolveOrbScheduleInput {
   pointerGazeActive: boolean;
   backdropOccluded: boolean;
   dormantSettled: boolean;
+  hasL1Tasks?: boolean;
 }
 
 export function resolveOrbScheduleDecision(input: ResolveOrbScheduleInput): OrbScheduleDecision {
@@ -232,6 +359,9 @@ export function resolveOrbScheduleDecision(input: ResolveOrbScheduleInput): OrbS
     if (input.dormantSettled && !hasActiveVoice) {
       return { mode: 'paused', intervalMs: 0 };
     }
+    return { mode: 'raf', intervalMs: 0 };
+  }
+  if (input.hasL1Tasks) {
     return { mode: 'raf', intervalMs: 0 };
   }
   if (input.visualState !== 'idle' && input.visualState !== 'sleep') {
@@ -308,6 +438,9 @@ const FRAG_SCENE = [
   'uniform float uDormant;',
   'uniform float uVoice;',
   'uniform vec3 uBands;',
+  'uniform float uTaskCount;',
+  'uniform vec3 uTaskColors[3];',
+  'uniform float uNarrationGuard;',
   '',
   'float hash(vec2 p) {',
   '  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);',
@@ -448,10 +581,34 @@ const FRAG_SCENE = [
   '  float dN2 = max(0.0, sdfPure) / (spread360 * 1.72);',
   '  float haloField360 = exp(-dN1 * dN1) + exp(-dN2 * dN2) * 0.42 + backRingBand * 0.65;',
   '',
-  '  // 1) Listening: Restrained 360 aura + smooth voice-reactive bottom aurora swell',
+  '  // L1 Outer Colored Task Ring (0..3 concurrent slots) + L3 Full Ring Tint (#FBBF24 > #F06A6A)',
+  '  float twoBlend = clamp(uTaskCount - 1.0, 0.0, 1.0);',
+  '  float threeBlend = clamp(uTaskCount - 2.0, 0.0, 1.0);',
+  '  float uAng = fract((angle - t * 0.68) / 6.2831853);',
+  '  float f2 = 0.5 - 0.5 * cos(uAng * 6.2831853);',
+  '  float seg2 = smoothstep(0.18, 0.82, f2);',
+  '  vec3 col2 = mix(uTaskColors[0], uTaskColors[1], seg2);',
+  '  float w0 = pow(max(0.0, 0.5 + 0.5 * cos(uAng * 6.2831853)), 1.6);',
+  '  float w1 = pow(max(0.0, 0.5 + 0.5 * cos((uAng - 0.3333333) * 6.2831853)), 1.6);',
+  '  float w2 = pow(max(0.0, 0.5 + 0.5 * cos((uAng - 0.6666667) * 6.2831853)), 1.6);',
+  '  float wSum = max(0.0001, w0 + w1 + w2);',
+  '  vec3 col3 = (uTaskColors[0] * w0 + uTaskColors[1] * w1 + uTaskColors[2] * w2) / wSum;',
+  '  vec3 l1RingCol = mix(mix(uTaskColors[0], col2, twoBlend), col3, threeBlend);',
+  '  vec3 l3Amber = vec3(0.984, 0.749, 0.141);',
+  '  vec3 l3Red = vec3(0.941, 0.416, 0.416);',
+  '  float l3Active = clamp(max(uNeedsYou, uError), 0.0, 1.0);',
+  '  float l3Priority = clamp(uNeedsYou / max(0.001, uNeedsYou + uError), 0.0, 1.0);',
+  '  vec3 l3RingCol = mix(l3Red, l3Amber, l3Priority);',
+  '  l1RingCol = mix(l1RingCol, l3RingCol, l3Active);',
+  '  float taskRingVis = smoothstep(0.0, 0.22, uTaskCount) * (1.0 - uDormant);',
+  '  float dTask = max(0.0, abs(sdfPure - 0.056) - 0.008) / 0.036;',
+  '  float taskRingA = exp(-dTask * dTask) * 0.78 * taskRingVis;',
+  '',
+  '  // 1) Listening / Narration Guard: Restrained 360 aura + smooth voice-reactive bottom aurora swell (suppressed in narration_guard)',
+  '  float guardQuiet = 1.0 - uNarrationGuard;',
   '  float listenFlow = 0.5 + 0.5 * sin(angle - t * 1.2);',
   '  vec3 baseListenCol = mix(cBlue, cCyan, listenFlow);',
-  '  float baseListenA = haloField360 * (0.38 + 0.28 * uVoice) * uCompose;',
+  '  float baseListenA = haloField360 * (0.38 + 0.28 * uVoice * guardQuiet) * uCompose;',
   '',
   '  vec2 dirLow  = vec2(cos(-2.15 + sin(t * 1.2) * 0.16), sin(-2.15 + sin(t * 1.2) * 0.16));',
   '  vec2 dirMid  = vec2(cos(-1.57 + sin(t * 1.5) * 0.12), sin(-1.57 + sin(t * 1.5) * 0.12));',
@@ -467,7 +624,7 @@ const FRAG_SCENE = [
   '  float rLow = rGlow / spLow;',
   '  float rMid = rGlow / spMid;',
   '  float rHigh = rGlow / spHigh;',
-  '  float voiceEnv = max(uCompose, uSpeak);',
+  '  float voiceEnv = max(uCompose * guardQuiet, uSpeak) * guardQuiet;',
   '  float aLow  = exp(-rLow  * rLow)  * angLow  * (0.20 + 0.82 * uBands.x * uVoice) * voiceEnv;',
   '  float aMid  = exp(-rMid  * rMid)  * angMid  * (0.24 + 0.90 * uBands.y * uVoice) * voiceEnv;',
   '  float aHigh = exp(-rHigh * rHigh) * angHigh * (0.20 + 0.82 * uBands.z * uVoice) * voiceEnv;',
@@ -500,14 +657,14 @@ const FRAG_SCENE = [
   '  vec3 actCol = mix(actWarm, actFresh, actStream);',
   '  float actA = haloField360 * (0.44 + 0.28 * actStream) * uAct;',
   '',
-  '  // 5) Needs You: Warm 360 golden-amber double-beat aura',
+  '  // 5) Needs You: Warm 360 golden-amber (#FBBF24) double-beat aura',
   '  float ambWave = 0.5 + 0.5 * sin(angle - t * 0.9 + warp2);',
-  '  vec3 amberCol = mix(vec3(0.96, 0.56, 0.08), vec3(1.0, 0.80, 0.30), ambWave);',
+  '  vec3 amberCol = mix(l3Amber, vec3(1.0, 0.84, 0.36), ambWave);',
   '  float amberA = haloField360 * (0.68 + 0.34 * nyBeat) * uNeedsYou;',
   '',
-  '  // 6) Error: Crisp 360 crimson-coral alert aura',
+  '  // 6) Error: Crisp 360 coral-red (#F06A6A) alert aura',
   '  float errPulse = 0.74 + 0.26 * sin(t * 5.2);',
-  '  vec3 errCol = mix(vec3(0.88, 0.14, 0.25), vec3(0.99, 0.38, 0.45), 0.5 + 0.5 * cos(angle + warp1));',
+  '  vec3 errCol = mix(l3Red, vec3(0.98, 0.48, 0.48), 0.5 + 0.5 * cos(angle + warp1));',
   '  float errA = haloField360 * (0.78 * errPulse) * uError;',
   '',
   '  // 7) Speaking: Opalescent pearl-mint & sky-cyan vocal ripple aura',
@@ -517,6 +674,7 @@ const FRAG_SCENE = [
   '',
   '  float rim360 = smoothstep(-0.055, 0.008, sdfBody) * (0.35 + 0.65 * fresnel);',
   '  float rimScale = mix(0.46, 0.22, isLight) * rim360;',
+  '  bodyCol = mix(bodyCol, l1RingCol, clamp(taskRingA * rimScale * 0.95, 0.0, 0.30));',
   '  bodyCol = mix(bodyCol, baseListenCol, clamp(baseListenA * rimScale, 0.0, 0.22));',
   '  bodyCol = mix(bodyCol, speakCol, clamp(speakA * rimScale * 1.15, 0.0, 0.34));',
   '  bodyCol = mix(bodyCol, thinkCol, clamp(thinkA * rimScale, 0.0, 0.36));',
@@ -532,8 +690,9 @@ const FRAG_SCENE = [
   '  if (frontRingBand > 0.004) {',
   '    vec3 ringPalette = mix(mix(cBlue, cCyan, ringStream), mix(cViolet, cMagenta, 1.0 - ringStream), 0.46);',
   '    ringPalette = mix(ringPalette, vec3(0.86, 0.96, 1.0), pow(max(0.0, ringStream), 3.0) * 0.40);',
-  '    ringPalette = mix(ringPalette, amberCol, uNeedsYou * 0.88);',
+  '    ringPalette = mix(ringPalette, l1RingCol, taskRingVis * 0.65);',
   '    ringPalette = mix(ringPalette, errCol, uError * 0.88);',
+  '    ringPalette = mix(ringPalette, amberCol, uNeedsYou * 0.92);',
   '    float frontIntensity = clamp(frontRingBand * (0.58 + 0.32 * energy) * (1.0 - 0.35 * uSleep), 0.0, 0.86);',
   '    bodyCol = mix(bodyCol, ringPalette, frontIntensity);',
   '  }',
@@ -542,6 +701,7 @@ const FRAG_SCENE = [
   '  float livingAlpha = aLow * 0.74 + aMid * 0.76 + aHigh * 0.74;',
   '',
   '  vec3 haloPremul =',
+  '    l1RingCol * (taskRingA * 0.88) +',
   '    mix(cBlue, cCyan, 0.55) * (idleCoolA * 0.62) +',
   '    mix(cViolet, cMagenta, 0.45) * (idleWarmA * 0.62) +',
   '    baseListenCol * (baseListenA * 0.72) +',
@@ -559,6 +719,7 @@ const FRAG_SCENE = [
   '',
   '  float haloAlpha = clamp(',
   '    dormShadowA +',
+  '    taskRingA * 0.82 +',
   '    idleCoolA * 0.55 + idleWarmA * 0.55 +',
   '    baseListenA * 0.66 + speakA * 0.72 + livingAlpha +',
   '    thinkA * 0.70 + scanA * 0.70 + actA * 0.68 +',
@@ -769,7 +930,11 @@ function readDocumentTheme(): 'light' | 'dark' {
 }
 
 export function ZeroSpiritOrb({
-  state,
+  state = 'idle',
+  l1Tasks,
+  l2State,
+  l3Override,
+  voiceListeningMode,
   orbStyle,
   hovered = false,
   voiceLevel = 0,
@@ -821,19 +986,47 @@ export function ZeroSpiritOrb({
   const [idleSleeping, setIdleSleeping] = useState(false);
   const [webglReady, setWebglReady] = useState(true);
 
-  const visualState: ZeroOrbVisualState =
-    state === 'sleep'
+  const baseLayers = resolveZeroOrbLayers({
+    l1Tasks,
+    l2State,
+    l3Override,
+    voiceListeningMode,
+    state,
+    liveVoiceActive,
+  });
+
+  const effectiveL2: ZeroOrbL2State =
+    baseLayers.l2State === 'sleep'
       ? (hovered || liveVoiceActive) && interactive
         ? 'idle'
         : 'sleep'
-      : state !== 'idle'
-        ? state
-        : idleSleeping && !hovered && !liveVoiceActive
-          ? 'sleep'
-          : 'idle';
+      : baseLayers.l2State === 'idle' && idleSleeping && !hovered && !liveVoiceActive
+        ? 'sleep'
+        : baseLayers.l2State;
+
+  const visualState: ZeroOrbVisualState =
+    baseLayers.l3Override === 'needs_you'
+      ? 'needs_you'
+      : baseLayers.l3Override === 'error'
+        ? 'error'
+        : state === 'dormant'
+          ? 'dormant'
+          : !l2State && (state === 'thinking' || state === 'scanning' || state === 'acting')
+            ? state
+            : effectiveL2 === 'speaking'
+              ? 'speaking'
+              : effectiveL2 === 'listening' || effectiveL2 === 'narration_guard'
+                ? 'composing'
+                : effectiveL2 === 'sleep'
+                  ? 'sleep'
+                  : 'idle';
 
   const visualStateRef = useRef<ZeroOrbVisualState>(visualState);
   visualStateRef.current = visualState;
+  const resolvedLayersRef = useRef<ZeroOrbResolvedLayers>(baseLayers);
+  resolvedLayersRef.current = baseLayers;
+  const effectiveL2Ref = useRef<ZeroOrbL2State>(effectiveL2);
+  effectiveL2Ref.current = effectiveL2;
   const styleRef = useRef(style);
   styleRef.current = style;
   const hoveredRef = useRef(hovered);
@@ -876,17 +1069,32 @@ export function ZeroSpiritOrb({
   const wakeLoopRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
-    if (!interactive) {
-      setIdleSleeping(false);
-      return;
-    }
-    if (state !== 'idle' || hovered || liveVoiceActive) {
+    const legacyBusy =
+      !l2State && (state === 'thinking' || state === 'scanning' || state === 'acting');
+    if (
+      !interactive ||
+      state === 'dormant' ||
+      legacyBusy ||
+      baseLayers.l2State !== 'idle' ||
+      hovered ||
+      liveVoiceActive ||
+      baseLayers.l3Override !== 'none'
+    ) {
       setIdleSleeping(false);
       return;
     }
     const timer = window.setTimeout(() => setIdleSleeping(true), sleepAfterMs);
     return () => window.clearTimeout(timer);
-  }, [state, hovered, liveVoiceActive, sleepAfterMs, interactive]);
+  }, [
+    state,
+    l2State,
+    baseLayers.l2State,
+    baseLayers.l3Override,
+    hovered,
+    liveVoiceActive,
+    sleepAfterMs,
+    interactive,
+  ]);
 
   useEffect(() => {
     if (!interactive) return;
@@ -1009,6 +1217,11 @@ export function ZeroSpiritOrb({
           dormant: gl.getUniformLocation(sceneProg, 'uDormant'),
           voice: gl.getUniformLocation(sceneProg, 'uVoice'),
           bands: gl.getUniformLocation(sceneProg, 'uBands'),
+          taskCount: gl.getUniformLocation(sceneProg, 'uTaskCount'),
+          taskColors:
+            gl.getUniformLocation(sceneProg, 'uTaskColors[0]') ??
+            gl.getUniformLocation(sceneProg, 'uTaskColors'),
+          narrationGuard: gl.getUniformLocation(sceneProg, 'uNarrationGuard'),
         }
       : null;
     const bU = gl && blurProg
@@ -1062,6 +1275,16 @@ export function ZeroSpiritOrb({
     let bandMid = 0.18;
     let bandHigh = 0.16;
     let nebulaMix = !initialDormant && styleRef.current.silhouette === 'nebula' ? 1 : 0;
+    let taskCountMix = initialDormant ? 0 : resolvedLayersRef.current.l1Tasks.length;
+    const curTaskColors = new Float32Array(9);
+    for (let i = 0; i < 3; i += 1) {
+      const hex = resolvedLayersRef.current.l1Tasks[i]?.colorHex ?? DESKTOP_TASK_SLOT_COLORS[i]!;
+      const rgb = hexToRgb01(hex);
+      curTaskColors[i * 3] = rgb[0];
+      curTaskColors[i * 3 + 1] = rgb[1];
+      curTaskColors[i * 3 + 2] = rgb[2];
+    }
+    let narrationGuardMix = effectiveL2Ref.current === 'narration_guard' ? 1 : 0;
 
     const initBody = hexToRgb01(styleRef.current.bodyColor);
     const initAccent = hexToRgb01(styleRef.current.accentColor);
@@ -1139,11 +1362,17 @@ export function ZeroSpiritOrb({
       const tSec = now / 1000;
 
       const curStyle = styleRef.current;
+      const curLayers = resolvedLayersRef.current;
+      const curL2 = effectiveL2Ref.current;
       const isHovered = hoveredRef.current;
       const isDormant = curState === 'dormant';
       const isSleep = curState === 'sleep';
       const isError = curState === 'error';
-      const isCompose = curState === 'composing';
+      const isNeedsYou = curState === 'needs_you';
+      const isChevronState = isError || isNeedsYou;
+      const isNarrationGuard =
+        curL2 === 'narration_guard' && !isDormant && !isChevronState;
+      const isCompose = curState === 'composing' && !isNarrationGuard;
       const isSpeak = curState === 'speaking';
 
       if (interactive && curState === 'idle' && !reducedMotion && now >= nextPoseAt) {
@@ -1178,17 +1407,21 @@ export function ZeroSpiritOrb({
         !reducedMotion &&
         !isDormant &&
         !isSleep &&
-        !isError &&
+        !isChevronState &&
         curState !== 'thinking' &&
         now >= nextBlinkAt
       ) {
         blinkStartAt = now;
-        nextBlinkAt = Math.random() < 0.22 ? now + 240 : now + 3500 + Math.random() * 3200;
+        if (isNarrationGuard) {
+          nextBlinkAt = now + 6200 + Math.random() * 600;
+        } else {
+          nextBlinkAt = Math.random() < 0.22 ? now + 240 : now + 3500 + Math.random() * 3200;
+        }
       }
 
       let blinkClose = 0;
       const blinkElapsed = now - blinkStartAt;
-      if (!reducedMotion && blinkElapsed >= 0 && blinkElapsed <= 150 && !isDormant && !isSleep && !isError) {
+      if (!reducedMotion && blinkElapsed >= 0 && blinkElapsed <= 150 && !isDormant && !isSleep && !isChevronState) {
         blinkClose = Math.pow(Math.sin((blinkElapsed / 150) * Math.PI), 2);
       }
 
@@ -1232,11 +1465,15 @@ export function ZeroSpiritOrb({
         wantYaw = (pointerRef.current.active ? pointerRef.current.x * 0.30 : 0) + sway;
         wantPitch = -0.04 + cadence;
         wantRoll = sway * 0.45;
+      } else if (isNarrationGuard) {
+        wantYaw = pointerRef.current.active ? pointerRef.current.x * 0.28 : 0;
+        wantPitch = pointerRef.current.active ? pointerRef.current.y * 0.14 : -0.02;
+        wantRoll = 0;
       } else if (isCompose) {
         wantYaw = pointerRef.current.active ? pointerRef.current.x * 0.32 : 0;
         wantPitch = pointerRef.current.active ? pointerRef.current.y * 0.16 : -0.06;
         wantRoll = LISTEN_TILT_RAD;
-      } else if (curState === 'needs_you') {
+      } else if (isNeedsYou) {
         const nyCycle = (tSec * 0.72) % 1;
         const hop = reducedMotion ? 0 : Math.exp(-Math.pow((nyCycle - 0.15) / 0.08, 2)) * 0.05;
         wantYaw = pointerRef.current.active ? pointerRef.current.x * 0.24 : 0;
@@ -1282,15 +1519,16 @@ export function ZeroSpiritOrb({
         roll += rollV * dt;
       }
 
-      const voiceActive = liveVoiceActiveRef.current;
-      const rawVoiceLevel = voiceLevelRef.current;
+      const voiceActive = liveVoiceActiveRef.current && !isNarrationGuard;
+      const rawVoiceLevel = isNarrationGuard ? 0 : voiceLevelRef.current;
       const wakeElapsedSec = Math.max(0, (now - voiceWakeAtRef.current) / 1000);
       const wakeSurge =
         voiceActive && !reducedMotion && wakeElapsedSec < 0.9
           ? Math.exp(-wakeElapsedSec * 3.8) * 0.72
           : 0;
-      const targetVoice =
-        voiceActive || isCompose || isSpeak
+      const targetVoice = isNarrationGuard
+        ? 0
+        : voiceActive || isCompose || isSpeak
           ? Math.min(1, Math.max(isSpeak ? 0.36 : voiceActive ? 0.24 : 0.06, rawVoiceLevel) + wakeSurge)
           : rawVoiceLevel;
       const voiceRate = snapImmediate
@@ -1377,12 +1615,24 @@ export function ZeroSpiritOrb({
       prismMix += ((curState === 'thinking' ? 1 : 0) - prismMix) * lr;
       scanMix += ((curState === 'scanning' ? 1 : 0) - scanMix) * lr;
       actMix += ((curState === 'acting' ? 1 : 0) - actMix) * lr;
-      needsYouMix += ((curState === 'needs_you' ? 1 : 0) - needsYouMix) * lr;
-      composeMix += ((isCompose ? 1 : 0) - composeMix) * lr;
+      needsYouMix += ((isNeedsYou ? 1 : 0) - needsYouMix) * lr;
+      composeMix += (((isCompose || isNarrationGuard) ? 1 : 0) - composeMix) * lr;
       speakMix += ((isSpeak ? 1 : 0) - speakMix) * lr;
       sleepMix += ((isSleep ? 1 : 0) - sleepMix) * lr;
       dormantMix += ((isDormant ? 1 : 0) - dormantMix) * lr;
       nebulaMix += (targetNebula - nebulaMix) * lr;
+
+      const targetTaskCount = isDormant ? 0 : Math.min(3, curLayers.l1Tasks.length);
+      taskCountMix += (targetTaskCount - taskCountMix) * lr;
+      for (let i = 0; i < 3; i += 1) {
+        const slotHex = curLayers.l1Tasks[i]?.colorHex ?? DESKTOP_TASK_SLOT_COLORS[i]!;
+        const rgb = hexToRgb01(slotHex);
+        const base = i * 3;
+        curTaskColors[base] += (rgb[0] - curTaskColors[base]!) * lr;
+        curTaskColors[base + 1] += (rgb[1] - curTaskColors[base + 1]!) * lr;
+        curTaskColors[base + 2] += (rgb[2] - curTaskColors[base + 2]!) * lr;
+      }
+      narrationGuardMix += ((isNarrationGuard ? 1 : 0) - narrationGuardMix) * lr;
 
       if (!reducedMotion) {
         simTime += dt * (0.72 + energy * 0.66);
@@ -1420,6 +1670,9 @@ export function ZeroSpiritOrb({
         gl.uniform1f(sU.dormant, dormantMix);
         gl.uniform1f(sU.voice, voiceMix);
         gl.uniform3f(sU.bands, bandLow, bandMid, bandHigh);
+        gl.uniform1f(sU.taskCount, taskCountMix);
+        if (sU.taskColors) gl.uniform3fv(sU.taskColors, curTaskColors);
+        gl.uniform1f(sU.narrationGuard, narrationGuardMix);
         gl.drawArrays(gl.TRIANGLES, 0, 6);
 
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -1472,7 +1725,7 @@ export function ZeroSpiritOrb({
         const dormRy = isHovered ? 1.04 : 0.88;
         setRectCapsule(eyeLRef.current, lx, ly, dormRx * lScaleX, dormRy, 0);
         setRectCapsule(eyeRRef.current, rx, ry, dormRx * rScaleX, dormRy, 0);
-      } else if (isSleep || isError) {
+      } else if (isSleep || isChevronState) {
         setDisplayIfChanged(eyesOpenGRef.current, 'none');
         setOpacityIfChanged(eyesOpenGRef.current, '1');
         setDisplayIfChanged(shRectLRef.current, 'none');
@@ -1507,18 +1760,15 @@ export function ZeroSpiritOrb({
         setDisplayIfChanged(eyesOpenGRef.current, 'inline');
         setOpacityIfChanged(eyesOpenGRef.current, '1');
 
-        const boost =
-          curState === 'needs_you'
-            ? 1.10
-            : isSpeak
-              ? 1.06 + voiceMix * 0.11
-              : isCompose
-                ? 1.07 + voiceMix * 0.03
-                : curState === 'acting'
-                  ? 1.04
-                  : isHovered
-                    ? 1.05
-                    : 1.0;
+        const boost = isSpeak
+          ? 1.06 + voiceMix * 0.11
+          : isCompose
+            ? 1.07 + voiceMix * 0.03
+            : curState === 'acting'
+              ? 1.04
+              : isHovered
+                ? 1.05
+                : 1.0;
         const baseR = 3.60 * boost;
         const rxMul = curState === 'scanning' ? 0.78 : 0.85;
         const ryMul = curState === 'scanning' ? 1.24 : 1.22;
@@ -1576,6 +1826,7 @@ export function ZeroSpiritOrb({
         pointerGazeActive: pointerRef.current.active,
         backdropOccluded: backdropOccludedRef.current,
         dormantSettled,
+        hasL1Tasks: curLayers.l1Tasks.length > 0 || taskCountMix > 0.01,
       });
     };
 
@@ -1697,6 +1948,9 @@ export function ZeroSpiritOrb({
     }
   }, [
     visualState,
+    effectiveL2,
+    baseLayers.l3Override,
+    baseLayers.l1Tasks.length,
     hovered,
     voiceLevel,
     liveVoiceActive,
@@ -1716,21 +1970,29 @@ export function ZeroSpiritOrb({
     ? 'rgba(13, 18, 30, 0.22)'
     : 'rgba(140, 210, 255, 0.30)';
   const isDormantInitial = visualState === 'dormant';
-  const isPathInitial = visualState === 'sleep' || visualState === 'error';
-  const initPathL =
-    visualState === 'error'
-      ? chevronPath(43.05, 49.81, 4.2, 3.1, 1)
-      : sleepCrescentPath(43.05, 49.81, 3.27);
-  const initPathR =
-    visualState === 'error'
-      ? chevronPath(56.95, 49.81, 4.2, 3.1, -1)
-      : sleepCrescentPath(56.95, 49.81, 3.27);
+  const isChevronInitial = visualState === 'error' || visualState === 'needs_you';
+  const isPathInitial = visualState === 'sleep' || isChevronInitial;
+  const initPathL = isChevronInitial
+    ? chevronPath(43.05, 49.81, 4.2, 3.1, 1)
+    : sleepCrescentPath(43.05, 49.81, 3.27);
+  const initPathR = isChevronInitial
+    ? chevronPath(56.95, 49.81, 4.2, 3.1, -1)
+    : sleepCrescentPath(56.95, 49.81, 3.27);
+  const l1ColorsAttr =
+    baseLayers.l1Tasks.length > 0
+      ? baseLayers.l1Tasks.map((t) => t.colorHex).join(',')
+      : undefined;
 
   return (
     <span
       ref={rootRef}
       className="zero-orb"
       data-visual={visualState}
+      data-l1-count={String(baseLayers.l1Tasks.length)}
+      data-l1-colors={l1ColorsAttr}
+      data-l2={effectiveL2}
+      data-l3={baseLayers.l3Override}
+      data-l3-color={baseLayers.l3ColorHex ?? undefined}
       data-silhouette={style.silhouette}
       data-tone={isLightOrb ? 'light' : 'dark'}
       data-hovered={hovered}

@@ -128,6 +128,7 @@ import {
 } from './onboarding/ai-agents';
 import { lazyWithReload, requestAppReload, shouldReloadForBuildId } from './lib/lazy-with-reload';
 import { ReconnectingWebSocket } from './lib/reconnecting-ws';
+import type { FusionSurfaceId } from './FusionSurfaceView';
 
 const SettingsModal = lazyWithReload(() =>
   import('./settings/SettingsModal').then((m) => ({ default: m.SettingsModal })),
@@ -137,6 +138,9 @@ const Hi0Onboarding = lazyWithReload(() =>
 );
 const SpaceQuickLookOverlay = lazyWithReload(() =>
   import('./components/SpaceQuickLookOverlay').then((m) => ({ default: m.SpaceQuickLookOverlay })),
+);
+const FusionSurfaceView = lazyWithReload(() =>
+  import('./FusionSurfaceView').then((m) => ({ default: m.FusionSurfaceView })),
 );
 import type { Hi0UpdateInfo } from './lib/use-in-app-updater';
 import {
@@ -240,7 +244,50 @@ function detectImageMime(file: File): string {
   return 'image/jpeg';
 }
 
+const FUSION_SURFACES: ReadonlySet<FusionSurfaceId> = new Set<FusionSurfaceId>([
+  'browser',
+  'wayland',
+  'deliverable',
+  'voice',
+  'orb',
+  'settings',
+  'outputs',
+]);
+
+function parseFusionSurfaceRoute(search: string): FusionSurfaceId | null {
+  if (!search) return null;
+  try {
+    const raw = new URLSearchParams(search).get('surface')?.trim() as FusionSurfaceId | undefined;
+    return raw && FUSION_SURFACES.has(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
 export function App() {
+  const fusionSurface = useMemo(
+    () => (typeof window !== 'undefined' ? parseFusionSurfaceRoute(window.location.search) : null),
+    [],
+  );
+
+  if (fusionSurface) {
+    return (
+      <SurfaceErrorBoundary
+        surfaceName={`fusion:${fusionSurface}`}
+        presentation="overlay"
+        onClose={() => window.hi0Native?.closeWindow?.()}
+      >
+        <Suspense fallback={null}>
+          <FusionSurfaceView surface={fusionSurface} />
+        </Suspense>
+      </SurfaceErrorBoundary>
+    );
+  }
+
+  return <DesktopConsoleApp />;
+}
+
+function DesktopConsoleApp() {
   const { t, locale } = useI18n();
 
   const mcpEmbedMode = useMemo(() => {

@@ -6,7 +6,7 @@ import { connect as netConnect, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { WebSocketServer } from 'ws';
+import { WebSocket, WebSocketServer } from 'ws';
 import {
   HostEgressProxy,
   isChromeHousekeepingHost,
@@ -41,6 +41,11 @@ import {
   validateHostBrowserNavigationUrl,
   type HostBrowserFrameEvent,
 } from '../src/host-browser-manager.js';
+import {
+  createHostBrowserRouteController,
+  scoreViewportForResizeLeader,
+  type HostBrowserLike,
+} from '../src/host-browser-routes.js';
 import type { NetworkEgressPolicy } from '../src/network-egress.js';
 
 function httpViaProxy(
@@ -1498,7 +1503,7 @@ test('Wave 1 launcher & URL hardening: excludes /snap/bin/chromium, adds --disab
   );
 });
 
-test('Wave 1 HostBrowserManager: switchProfileDir, idle shutdown timer, screencast q=82 + DPR height cap + backpressure, and all-tab viewport sync', async () => {
+test('Wave 1 HostBrowserManager: switchProfileDir, idle shutdown timer, screencast q=95 + DPR height cap + backpressure, and all-tab viewport sync', async () => {
   const root = mkdtempSync(join(tmpdir(), 'hi0-w1-mgr-'));
   const profileA = join(root, 'profile-a');
   const profileB = join(root, 'profile-b');
@@ -1596,7 +1601,7 @@ test('Wave 1 HostBrowserManager: switchProfileDir, idle shutdown timer, screenca
   };
 
   assert.equal(DEFAULT_HOST_BROWSER_IDLE_MS, 0);
-  assert.equal(DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY, 82);
+  assert.equal(DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY, 95);
 
   const mgr = new HostBrowserManager({
     profileDir: profileA,
@@ -1610,7 +1615,7 @@ test('Wave 1 HostBrowserManager: switchProfileDir, idle shutdown timer, screenca
   });
 
   try {
-    // 1. Start with 2 tabs, verify all-tab resize sync + screencast q=82 + unclipped DPR height cap (3200 > 2560!)
+    // 1. Start with 2 tabs, verify all-tab resize sync + screencast q=95 + unclipped DPR height cap (3200 > 2560!)
     await mgr.newTab('https://example.com');
     await mgr.newTab('https://example.org');
     assert.equal(mgr.isRunning(), true);
@@ -1642,7 +1647,7 @@ test('Wave 1 HostBrowserManager: switchProfileDir, idle shutdown timer, screenca
 
     const startSc = cdpSent.find((c) => c.method === 'Page.startScreencast');
     assert.ok(startSc, 'Expected Page.startScreencast to be sent');
-    assert.equal(startSc.params?.quality, 82);
+    assert.equal(startSc.params?.quality, 95);
     assert.equal(startSc.params?.maxWidth, 1200);
     assert.equal(startSc.params?.maxHeight, 3200, 'Tall narrow sidebar @2x must NOT be truncated to 2560');
 
@@ -3007,5 +3012,178 @@ test('HostBrowserManager: notifyFrameSubscriberReady wakes deferred CDP ACKs imm
     await mgr.stop();
     await new Promise<void>((r) => wss.close(() => r()));
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('scoreViewportForResizeLeader and HostBrowserRouteController protect active desktop resolution from 340x212 mini-viewport & 1267x454 strip hijacks', async () => {
+  // 1. Pure monotonic scoring invariants
+  assert.equal(
+    scoreViewportForResizeLeader({ width: 1280, height: 800, isDesktop: true, interactive: false }),
+    0,
+  );
+  assert.equal(
+    scoreViewportForResizeLeader({ width: 80, height: 80, isDesktop: true }),
+    0,
+  );
+  const miniScore = scoreViewportForResizeLeader({
+    width: 340,
+    height: 212,
+    isDesktop: true,
+    focused: false,
+  });
+  const stripScore = scoreViewportForResizeLeader({
+    width: 1267,
+    height: 454,
+    isDesktop: true,
+    focused: false,
+  });
+  const desktopScore = scoreViewportForResizeLeader({
+    width: 1280,
+    height: 800,
+    isDesktop: true,
+    focused: false,
+  });
+  const wideDesktopScore = scoreViewportForResizeLeader({
+    width: 1440,
+    height: 900,
+    isDesktop: true,
+    focused: false,
+  });
+  const focusedDesktopScore = scoreViewportForResizeLeader({
+    width: 1280,
+    height: 800,
+    isDesktop: true,
+    focused: true,
+  });
+  assert.ok(miniScore < stripScore, `340x212 (${miniScore}) must score below 1267x454 (${stripScore})`);
+  assert.ok(stripScore < desktopScore, `1267x454 (${stripScore}) must score below 1280x800 (${desktopScore})`);
+  assert.ok(desktopScore < wideDesktopScore, `1280x800 (${desktopScore}) must score below 1440x900 (${wideDesktopScore})`);
+  assert.ok(wideDesktopScore < focusedDesktopScore, `focused desktop (${focusedDesktopScore}) must outrank unfocused (${wideDesktopScore})`);
+
+  // 2. Live WebSocket controller enforcement: 340x212, 1267x454, and ?interactive=0 cannot hijack 1440x900 leader
+  const resizes: Array<{ width: number; height: number; dpr?: number }> = [];
+  let currentVp = { width: 1440, height: 900, dpr: 2 };
+  const stubBrowser: HostBrowserLike = {
+    isAvailable: () => true,
+    isRunning: () => true,
+    getStatus: () => ({
+      ok: true,
+      backend: 'host-cdp',
+      available: true,
+      running: true,
+      activeTabId: 'tab-1',
+      tabCount: 1,
+      viewport: { ...currentVp },
+      binary: { name: 'Mock Chrome', kind: 'chrome', path: '/mock/chrome' },
+      pid: 4242,
+      debugPort: 9222,
+    }),
+    ensureStarted: async () => undefined,
+    stop: async () => undefined,
+    setDownloadsDir: async () => undefined,
+    listTabs: async () => ({
+      ok: true,
+      backend: 'host-cdp',
+      activeTabId: 'tab-1',
+      tabs: [
+        {
+          id: 'tab-1',
+          appId: 'host-browser:tab-1',
+          targetId: 'tab-1',
+          title: 'Demo',
+          url: 'https://example.com/',
+          canGoBack: false,
+          canGoForward: false,
+        },
+      ],
+    }),
+    newTab: async () => ({ ok: true, backend: 'host-cdp', activeTabId: 'tab-1', tabs: [] }),
+    activateTab: async () => ({ ok: true, backend: 'host-cdp', activeTabId: 'tab-1', tabs: [] }),
+    closeTab: async () => ({ ok: true, backend: 'host-cdp', activeTabId: null, tabs: [] }),
+    navigate: async () => ({ ok: true, backend: 'host-cdp', tabId: 'tab-1', url: 'https://example.com/' }),
+    history: async (_t, action) => ({ ok: true, backend: 'host-cdp', action }),
+    resizeViewport: async (width, height, dpr = 2) => {
+      currentVp = { width, height, dpr };
+      resizes.push({ width, height, dpr });
+      return { ...currentVp };
+    },
+    closeAll: async () => ({ ok: true, backend: 'host-cdp', activeTabId: null, tabs: [] }),
+    captureScreenshot: async () => ({
+      ok: true,
+      targetId: 'tab-1',
+      format: 'png',
+      data: '',
+      width: currentVp.width,
+      height: currentVp.height,
+    }),
+    subscribeFrames: () => () => undefined,
+    subscribeState: () => () => undefined,
+    dispatchInput: async () => ({ ok: true }),
+    cdpTargets: async () => [],
+    cdpCommand: async <T = unknown>() => ({ ok: true, targetId: 'tab-1', result: {} as T }),
+    cdpBatch: async () => ({ ok: true, targetId: 'tab-1', results: [] }),
+  };
+
+  const controller = createHostBrowserRouteController({
+    hostBrowser: stubBrowser,
+    canForwardInput: () => true,
+    shadowClientId: '__shadow__',
+    isValidShadowAuthToken: () => false,
+    readJsonBody: async () => ({}),
+    sendJson: () => undefined,
+  });
+
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => wss.once('listening', r));
+  const wsPort = (wss.address() as AddressInfo).port;
+  wss.on('connection', (ws, req) => {
+    controller.attachWebSocket(ws, new URL(req.url ?? '/', `http://127.0.0.1:${wsPort}`));
+  });
+
+  const openClient = (query: string) =>
+    new Promise<WebSocket>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${wsPort}/ws/host-browser?${query}`);
+      ws.once('open', () => resolve(ws));
+      ws.once('error', reject);
+    });
+
+  let desktopWs: WebSocket | null = null;
+  let miniWs: WebSocket | null = null;
+  let stripWs: WebSocket | null = null;
+  let passiveWs: WebSocket | null = null;
+  try {
+    desktopWs = await openClient('clientId=local-console');
+    miniWs = await openClient('clientId=fusion-mini');
+    stripWs = await openClient('clientId=side-strip');
+    passiveWs = await openClient('clientId=local-console&interactive=0');
+
+    // Desktop viewer establishes 1440x900 leadership
+    desktopWs.send(JSON.stringify({ type: 'resize', width: 1440, height: 900, dpr: 2, focused: true }));
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(resizes, [{ width: 1440, height: 900, dpr: 2 }]);
+
+    // Mini capsule viewport (340x212), flattened strip (1267x454), and passive ?interactive=0 viewer MUST NOT shrink Host Browser
+    miniWs.send(JSON.stringify({ type: 'resize', width: 340, height: 212, dpr: 2 }));
+    stripWs.send(JSON.stringify({ type: 'resize', width: 1267, height: 454, dpr: 2 }));
+    passiveWs.send(JSON.stringify({ type: 'resize', width: 340, height: 212, dpr: 2 }));
+    passiveWs.send(JSON.stringify({ type: 'resize', width: 1600, height: 1000, dpr: 2 }));
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(resizes.length, 1, 'Small/flattened/passive viewers must never hijack active 1440x900 leader');
+    assert.deepEqual(currentVp, { width: 1440, height: 900, dpr: 2 });
+
+    // Once the desktop leader closes, a remaining interactive desktop-sized viewer can resize cleanly
+    desktopWs.close();
+    desktopWs = null;
+    await new Promise((r) => setTimeout(r, 40));
+    stripWs.send(JSON.stringify({ type: 'resize', width: 1280, height: 800, dpr: 2 }));
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(resizes.at(-1), { width: 1280, height: 800, dpr: 2 });
+  } finally {
+    desktopWs?.close();
+    miniWs?.close();
+    stripWs?.close();
+    passiveWs?.close();
+    await controller.close();
+    await new Promise<void>((r) => wss.close(() => r()));
   }
 });

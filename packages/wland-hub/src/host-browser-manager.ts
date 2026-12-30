@@ -64,7 +64,7 @@ export const HOST_BROWSER_FRAME_HEADER_BYTES = 10;
  * `options.idleShutdownMs` to opt into automatic idle process reaping.
  */
 export const DEFAULT_HOST_BROWSER_IDLE_MS = 0;
-export const DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY = 82;
+export const DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY = 95;
 
 export interface NormalizedUserAgentOverride {
   userAgent: string;
@@ -909,7 +909,7 @@ export interface HostBrowserManagerOptions {
   initialColorScheme?: 'light' | 'dark';
   /** Auto-shutdown headless browser after this many ms with no screencast subscribers and no CDP/tab/input activity (default 10 min; 0 disables). */
   idleShutdownMs?: number;
-  /** Default JPEG quality for CDP Page.startScreencast (default 82). */
+  /** Default JPEG quality for CDP Page.startScreencast (default 95). */
   screencastQuality?: number;
   /** Optional pinned Chrome for Testing installer used before falling back to system Chrome/Edge. */
   cftInstaller?: CftInstallerLike | null;
@@ -3574,7 +3574,7 @@ export class HostBrowserManager {
   // ---------------------------------------------------------------------------
 
   /**
-   * Subscribe to real-time JPEG screencast frames (default quality 82, everyNthFrame 1).
+   * Subscribe to real-time JPEG screencast frames (default quality 95, everyNthFrame 1).
    * - Starts `Page.startScreencast` ONLY when >= 1 subscriber exists and browser is running
    * - Automatically switches screencast target when `activeTabId` changes
    * - Respects optional `isBackpressured` predicate to pause CDP frame ACKs when WS consumers stall

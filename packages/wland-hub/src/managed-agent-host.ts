@@ -40,33 +40,42 @@ import {
   type SandboxToolActivityEvent,
   type SharedCapabilityRegistry,
 } from '@hi0/managed-agent';
-import type {
-  HubServerEvent,
-  ManagedAgentStatusResponse,
-  ManagedAskResponse,
-  ManagedCatalogResponse,
-  ManagedCustomProfileId,
-  ManagedCustomProfileUpsert,
-  ManagedCustomRelayProfile,
-  ManagedEffortMode,
-  ManagedInputMode,
-  ManagedMessage,
-  ManagedModelInfo,
-  ManagedProviderId,
-  ManagedProviderModelsResponse,
-  ManagedProviderPreset,
-  ManagedProviderPublicConfig,
-  ManagedProviderTestStage,
-  ManagedQuestionItem,
-  ManagedQuestionRequest,
-  ManagedRelayProtocol,
-  ManagedSessionDetail,
-  ManagedSessionEvent,
-  ManagedSessionStatus,
-  ManagedSessionSummary,
-  ManagedToolTrace,
-  McpToolName,
-  ToolResponse,
+import {
+  DESKTOP_TASK_SLOT_COLORS,
+  MAX_CONCURRENT_BACKGROUND_TASKS,
+  type DesktopAttentionPendingItem,
+  type DesktopAttentionState,
+  type DesktopDeliverableUpdate,
+  type DesktopEventsPayload,
+  type DesktopLiveTaskSummary,
+  type DesktopTaskColorSlot,
+  type DesktopVoiceState,
+  type HubServerEvent,
+  type ManagedAgentStatusResponse,
+  type ManagedAskResponse,
+  type ManagedCatalogResponse,
+  type ManagedCustomProfileId,
+  type ManagedCustomProfileUpsert,
+  type ManagedCustomRelayProfile,
+  type ManagedEffortMode,
+  type ManagedInputMode,
+  type ManagedMessage,
+  type ManagedModelInfo,
+  type ManagedProviderId,
+  type ManagedProviderModelsResponse,
+  type ManagedProviderPreset,
+  type ManagedProviderPublicConfig,
+  type ManagedProviderTestStage,
+  type ManagedQuestionItem,
+  type ManagedQuestionRequest,
+  type ManagedRelayProtocol,
+  type ManagedSessionDetail,
+  type ManagedSessionEvent,
+  type ManagedSessionStatus,
+  type ManagedSessionSummary,
+  type ManagedToolTrace,
+  type McpToolName,
+  type ToolResponse,
 } from '@hi0/protocol';
 import {
   createSharedManagedProviderOps,
@@ -87,7 +96,7 @@ import {
   type ActivityStreamEvent,
   type WorkspaceOutputItem,
 } from './activity.js';
-import { isExplicitPrivacyTakeoverActive, type InputArbiter } from './arbiter.js';
+import { isExplicitPrivacyTakeoverActive, type ArbiterSnapshot, type InputArbiter } from './arbiter.js';
 import { CODE_MODE_MCP_TOOL_DEFINITIONS } from './code-mode-mcp.js';
 import type { DeclaredOutputsStore } from './declared-outputs.js';
 import type { McpToolCallMeta } from './mcp-action-runner.js';
@@ -609,6 +618,19 @@ export interface ManagedAgentHost {
   getDesktopCustomization(): DesktopCustomizationState;
   updateDesktopCustomization(patch: DesktopCustomizationPatch): DesktopCustomizationState;
   subscribeDesktopCustomization(listener: (state: DesktopCustomizationState) => void): () => void;
+  setDesktopVoiceState(patch: Partial<DesktopVoiceState>): void;
+  reportBackgroundTaskProgress?(input: {
+    taskId: string;
+    title: string;
+    status: 'running' | 'done' | 'error' | 'cancelled';
+    progress?: number;
+    caption?: string;
+    deliverableUrl?: string | null;
+  }): DesktopTaskColorSlot | null;
+  syncArbiterAttention(snapshot: ArbiterSnapshot): void;
+  notifyDeliverableUpdated(update: DesktopDeliverableUpdate): void;
+  getDesktopEventsSnapshot(): Omit<DesktopEventsPayload, 'type'>;
+  subscribeDesktopEvents(listener: (payload: DesktopEventsPayload) => void): () => void;
   resolveLiveVoiceCredentials(sessionId?: string): {
     apiKey: string;
     baseUrl?: string;
@@ -2140,6 +2162,9 @@ function createDefaultInMemoryBackend(
  *   so Dynamic Island, `StageLiveStreamStrip`, and Outputs Board light up seamlessly.
  */
 export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgentHost {
+  let notifyDeliverableUpdatedInternal:
+    | ((update: DesktopDeliverableUpdate, sessionId?: string) => void)
+    | null = null;
   let kernelActionSeq = 0;
   const inflightKernelEntries = new Map<
     string,
@@ -2744,6 +2769,16 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
               final: true,
               timestamp: Date.now(),
             });
+            notifyDeliverableUpdatedInternal?.(
+              {
+                path: primaryDeclared.path,
+                relPath: primaryRel,
+                previewUrl,
+                title: primaryDeclared.title || primaryRel.split('/').pop() || 'Report',
+                updatedAt: Date.now(),
+              },
+              hi0SessionId,
+            );
             openedOnStage = true;
           }
         }
@@ -3098,6 +3133,388 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
             });
   backendRef = backend;
 
+  const MAX_SETTLED_DESKTOP_TASKS = 12;
+  const sessionColorSlots = new Map<string, DesktopTaskColorSlot>();
+  const taskSummaries = new Map<string, DesktopLiveTaskSummary>();
+  const pendingTurnCounts = new Map<string, number>();
+  const desktopEventListeners = new Set<(payload: DesktopEventsPayload) => void>();
+  let desktopVoiceState: DesktopVoiceState = {
+    mode: 'normal',
+    phase: 'idle',
+  };
+  let desktopDeliverableUpdated: DesktopDeliverableUpdate | null = null;
+  let humanYieldAttention: {
+    taskId: string;
+    windowId: string | null;
+    reason: string;
+    createdAt: number;
+  } | null = null;
+
+  function isActiveTaskStatus(
+    status: DesktopLiveTaskSummary['status'] | ManagedSessionStatus | string,
+  ): status is 'running' | 'waiting_human' | 'waiting_question' {
+    return status === 'running' || status === 'waiting_human' || status === 'waiting_question';
+  }
+
+  function allocateLowestAvailableSlot(): DesktopTaskColorSlot | null {
+    const used = new Set<DesktopTaskColorSlot>(sessionColorSlots.values());
+    for (const candidate of [0, 1, 2] as const) {
+      if (!used.has(candidate)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  function pruneSettledTaskSummaries(): void {
+    const settled: DesktopLiveTaskSummary[] = [];
+    for (const task of taskSummaries.values()) {
+      if (!isActiveTaskStatus(task.status)) {
+        settled.push(task);
+      }
+    }
+    if (settled.length <= MAX_SETTLED_DESKTOP_TASKS) return;
+    settled.sort((a, b) => a.updatedAt - b.updatedAt);
+    const excess = settled.length - MAX_SETTLED_DESKTOP_TASKS;
+    for (let i = 0; i < excess; i += 1) {
+      taskSummaries.delete(settled[i]!.id);
+    }
+  }
+
+  function getSortedDesktopTasks(): DesktopLiveTaskSummary[] {
+    const active: DesktopLiveTaskSummary[] = [];
+    const settled: DesktopLiveTaskSummary[] = [];
+    for (const task of taskSummaries.values()) {
+      if (isActiveTaskStatus(task.status)) {
+        active.push({ ...task });
+      } else {
+        settled.push({ ...task });
+      }
+    }
+    active.sort((a, b) => a.slot - b.slot || a.updatedAt - b.updatedAt);
+    settled.sort((a, b) => b.updatedAt - a.updatedAt);
+    return [...active, ...settled];
+  }
+
+  function buildAttentionState(): DesktopAttentionState | null {
+    const pendingItems: DesktopAttentionPendingItem[] = [];
+    const seenNeedsYouTasks = new Set<string>();
+
+    if (humanYieldAttention) {
+      seenNeedsYouTasks.add(humanYieldAttention.taskId);
+      pendingItems.push({
+        kind: 'needs_you',
+        taskId: humanYieldAttention.taskId,
+        windowId: humanYieldAttention.windowId,
+        reason: humanYieldAttention.reason,
+        createdAt: humanYieldAttention.createdAt,
+      });
+    }
+
+    for (const task of taskSummaries.values()) {
+      if (task.status === 'waiting_human' || task.status === 'waiting_question') {
+        if (!seenNeedsYouTasks.has(task.id)) {
+          seenNeedsYouTasks.add(task.id);
+          pendingItems.push({
+            kind: 'needs_you',
+            taskId: task.id,
+            windowId: task.activeWindowId,
+            reason:
+              task.caption ||
+              (task.status === 'waiting_question'
+                ? 'Waiting for answer'
+                : 'Needs your attention'),
+            createdAt: task.updatedAt,
+          });
+        }
+      }
+    }
+
+    for (const task of taskSummaries.values()) {
+      if (task.status === 'error') {
+        pendingItems.push({
+          kind: 'error',
+          taskId: task.id,
+          windowId: task.activeWindowId,
+          reason: task.caption || 'Task failed',
+          createdAt: task.updatedAt,
+        });
+      }
+    }
+
+    if (pendingItems.length === 0) {
+      return null;
+    }
+
+    const primary =
+      pendingItems.find((item) => item.kind === 'needs_you') ??
+      pendingItems.find((item) => item.kind === 'error')!;
+
+    return {
+      kind: primary.kind,
+      taskId: primary.taskId,
+      windowId: primary.windowId,
+      reason: primary.reason,
+      pendingItems,
+    };
+  }
+
+  function getDesktopEventsSnapshot(): Omit<DesktopEventsPayload, 'type'> {
+    return {
+      state: desktopStore.getState(),
+      tasks: getSortedDesktopTasks(),
+      attention: buildAttentionState(),
+      voice: { ...desktopVoiceState },
+      deliverableUpdated: desktopDeliverableUpdated ? { ...desktopDeliverableUpdated } : null,
+    };
+  }
+
+  function emitDesktopEvents(): void {
+    if (desktopEventListeners.size === 0) return;
+    const payload: DesktopEventsPayload = {
+      type: 'desktop.updated',
+      ...getDesktopEventsSnapshot(),
+    };
+    for (const listener of [...desktopEventListeners]) {
+      try {
+        listener(payload);
+      } catch {
+        // Isolate listener failures
+      }
+    }
+  }
+
+  function ensureActiveTask(
+    sessionId: string,
+    status: 'running' | 'waiting_human' | 'waiting_question',
+    patch?: {
+      title?: string;
+      progress?: number;
+      caption?: string;
+      activeWindowId?: string | null;
+      updatedAt?: number;
+    },
+  ): DesktopTaskColorSlot | null {
+    let slot = sessionColorSlots.get(sessionId);
+    if (slot === undefined) {
+      const allocated = allocateLowestAvailableSlot();
+      if (allocated === null) {
+        return null;
+      }
+      slot = allocated;
+      sessionColorSlots.set(sessionId, slot);
+    }
+    const existing = taskSummaries.get(sessionId);
+    const sessionTitle =
+      patch?.title ??
+      existing?.title ??
+      backend.getSession(sessionId)?.title ??
+      'New Session';
+    const updatedAt = patch?.updatedAt ?? Date.now();
+    taskSummaries.set(sessionId, {
+      id: sessionId,
+      title: sessionTitle,
+      slot,
+      colorHex: DESKTOP_TASK_SLOT_COLORS[slot],
+      status,
+      progress:
+        patch?.progress ??
+        (existing && isActiveTaskStatus(existing.status) ? existing.progress : 0.05),
+      caption: patch?.caption ?? existing?.caption ?? '',
+      activeWindowId:
+        patch?.activeWindowId !== undefined
+          ? patch.activeWindowId
+          : (existing?.activeWindowId ?? null),
+      deliverableUrl: existing?.deliverableUrl ?? null,
+      updatedAt,
+    });
+    return slot;
+  }
+
+  function settleTask(
+    sessionId: string,
+    nextStatus: 'done' | 'error' | 'cancelled',
+    patch?: {
+      caption?: string;
+      updatedAt?: number;
+    },
+  ): boolean {
+    const hadSlot = sessionColorSlots.delete(sessionId);
+    pendingTurnCounts.delete(sessionId);
+    const existing = taskSummaries.get(sessionId);
+    if (!hadSlot && !existing) {
+      return false;
+    }
+    const slot: DesktopTaskColorSlot = existing?.slot ?? 0;
+    const updatedAt = patch?.updatedAt ?? Date.now();
+    taskSummaries.set(sessionId, {
+      id: sessionId,
+      title: existing?.title ?? backend.getSession(sessionId)?.title ?? 'Task',
+      slot,
+      colorHex: existing?.colorHex ?? DESKTOP_TASK_SLOT_COLORS[slot],
+      status: nextStatus,
+      progress: nextStatus === 'done' ? 1 : (existing?.progress ?? 0),
+      caption: patch?.caption ?? existing?.caption ?? '',
+      activeWindowId: existing?.activeWindowId ?? null,
+      deliverableUrl: existing?.deliverableUrl ?? null,
+      updatedAt,
+    });
+    pruneSettledTaskSummaries();
+    if (sessionColorSlots.size === 0) {
+      humanYieldAttention = null;
+    } else if (humanYieldAttention?.taskId === sessionId) {
+      const nextActive = getSortedDesktopTasks().find((t) => isActiveTaskStatus(t.status));
+      humanYieldAttention = nextActive
+        ? { ...humanYieldAttention, taskId: nextActive.id }
+        : null;
+    }
+    return true;
+  }
+
+  function applyDeliverableUpdate(
+    update: DesktopDeliverableUpdate,
+    explicitSessionId?: string,
+  ): void {
+    desktopDeliverableUpdated = { ...update };
+    const candidateSessionId =
+      explicitSessionId ??
+      (update as { sessionId?: string }).sessionId ??
+      undefined;
+    let targetTask: DesktopLiveTaskSummary | undefined;
+    if (candidateSessionId && taskSummaries.has(candidateSessionId)) {
+      targetTask = taskSummaries.get(candidateSessionId);
+    } else {
+      const all = Array.from(taskSummaries.values());
+      const activeByRecent = all
+        .filter((t) => isActiveTaskStatus(t.status))
+        .sort((a, b) => b.updatedAt - a.updatedAt);
+      const anyByRecent = all.sort((a, b) => b.updatedAt - a.updatedAt);
+      targetTask = activeByRecent[0] ?? anyByRecent[0];
+    }
+    if (targetTask) {
+      targetTask.deliverableUrl = update.previewUrl;
+      targetTask.updatedAt = Math.max(targetTask.updatedAt, update.updatedAt);
+    }
+    emitDesktopEvents();
+  }
+
+  notifyDeliverableUpdatedInternal = applyDeliverableUpdate;
+
+  const unsubBackendEvents = backend.subscribeEvents((ev) => {
+    switch (ev.type) {
+      case 'session.updated': {
+        if (isActiveTaskStatus(ev.session.status)) {
+          ensureActiveTask(ev.session.id, ev.session.status, {
+            title: ev.session.title,
+            ...(ev.session.status === 'waiting_question'
+              ? {
+                  caption:
+                    ev.session.pendingQuestion?.questions[0]?.question || 'Waiting for answer',
+                }
+              : {}),
+            updatedAt: ev.session.updatedAt || ev.timestamp,
+          });
+          emitDesktopEvents();
+        } else if (
+          ev.session.status === 'idle' &&
+          (pendingTurnCounts.get(ev.session.id) ?? 0) > 0
+        ) {
+          // A queued follow-up turn is starting immediately; retain the active slot.
+        } else {
+          const settledStatus: 'done' | 'error' | 'cancelled' =
+            ev.session.status === 'cancelled'
+              ? 'cancelled'
+              : ev.session.status === 'error'
+                ? 'error'
+                : 'done';
+          if (
+            settleTask(ev.session.id, settledStatus, {
+              updatedAt: ev.session.updatedAt || ev.timestamp,
+            })
+          ) {
+            emitDesktopEvents();
+          }
+        }
+        break;
+      }
+      case 'turn.started': {
+        ensureActiveTask(ev.sessionId, 'running', { updatedAt: ev.timestamp });
+        emitDesktopEvents();
+        break;
+      }
+      case 'tool.started': {
+        const cur = taskSummaries.get(ev.sessionId);
+        if (cur && isActiveTaskStatus(cur.status)) {
+          cur.caption = ev.tool.toolName;
+          cur.progress = Math.min(0.9, Math.max(cur.progress, 0.25));
+          cur.updatedAt = ev.timestamp;
+          emitDesktopEvents();
+        }
+        break;
+      }
+      case 'tool.completed': {
+        const cur = taskSummaries.get(ev.sessionId);
+        if (cur && isActiveTaskStatus(cur.status)) {
+          cur.progress = Math.min(0.95, cur.progress + 0.1);
+          cur.updatedAt = ev.timestamp;
+          emitDesktopEvents();
+        }
+        break;
+      }
+      case 'question.asked': {
+        ensureActiveTask(ev.sessionId, 'waiting_question', {
+          caption: ev.question.questions[0]?.question || 'Waiting for answer',
+          updatedAt: ev.timestamp,
+        });
+        emitDesktopEvents();
+        break;
+      }
+      case 'question.answered': {
+        if (sessionColorSlots.has(ev.sessionId)) {
+          ensureActiveTask(ev.sessionId, 'running', { updatedAt: ev.timestamp });
+          emitDesktopEvents();
+        }
+        break;
+      }
+      case 'turn.completed': {
+        const prevRemaining = pendingTurnCounts.get(ev.sessionId) ?? 0;
+        const nextRemaining = Math.max(0, prevRemaining - 1);
+        if (nextRemaining > 0) {
+          pendingTurnCounts.set(ev.sessionId, nextRemaining);
+        } else {
+          pendingTurnCounts.delete(ev.sessionId);
+          if (ev.status === 'idle') {
+            if (
+              settleTask(ev.sessionId, 'done', {
+                caption: ev.message?.text?.slice(0, 120) || undefined,
+                updatedAt: ev.timestamp,
+              })
+            ) {
+              emitDesktopEvents();
+            }
+          }
+        }
+        break;
+      }
+      case 'turn.failed': {
+        const nextStatus: 'cancelled' | 'error' = ev.cancelled ? 'cancelled' : 'error';
+        if (
+          settleTask(ev.sessionId, nextStatus, {
+            caption: ev.error?.slice(0, 160),
+            updatedAt: ev.timestamp,
+          })
+        ) {
+          emitDesktopEvents();
+        }
+        break;
+      }
+    }
+  });
+
+  const unsubDesktopStore = desktopStore.subscribe(() => {
+    emitDesktopEvents();
+  });
+
   return {
     tools: hybridTools,
     getStatus(): ManagedAgentStatusResponse {
@@ -3190,22 +3607,149 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       return backend.getSession(sessionId);
     },
     renameSession(sessionId, title) {
-      return backend.renameSession(sessionId, title);
+      const renamed = backend.renameSession(sessionId, title);
+      if (renamed) {
+        const cur = taskSummaries.get(sessionId);
+        if (cur) {
+          cur.title = renamed.title;
+          cur.updatedAt = renamed.updatedAt;
+          emitDesktopEvents();
+        }
+      }
+      return renamed;
     },
     async deleteSession(sessionId) {
-      return await backend.deleteSession(sessionId);
+      const deleted = await backend.deleteSession(sessionId);
+      if (deleted) {
+        const hadTask = sessionColorSlots.delete(sessionId) || taskSummaries.delete(sessionId);
+        pendingTurnCounts.delete(sessionId);
+        if (humanYieldAttention?.taskId === sessionId) {
+          if (sessionColorSlots.size === 0) {
+            humanYieldAttention = null;
+          } else {
+            const nextActive = getSortedDesktopTasks().find((t) => isActiveTaskStatus(t.status));
+            humanYieldAttention = nextActive
+              ? { ...humanYieldAttention, taskId: nextActive.id }
+              : null;
+          }
+        }
+        if (hadTask) {
+          emitDesktopEvents();
+        }
+      }
+      return deleted;
     },
     async askSession(sessionId, question, options) {
       return await backend.askSession(sessionId, question, options);
     },
     async submitInput(sessionId, text, options) {
-      return await backend.submitInput(sessionId, text, options);
+      const existing = backend.getSession(sessionId);
+      if (!existing) {
+        return await backend.submitInput(sessionId, text, options);
+      }
+
+      const requestedMode: ManagedInputMode = options?.mode ?? 'auto';
+      const hasActiveSlot =
+        sessionColorSlots.has(sessionId) || isActiveTaskStatus(existing.status);
+      const isSidecarAsk =
+        requestedMode === 'ask' ||
+        (requestedMode === 'auto' &&
+          options?.autoRouteAsk === true &&
+          hasActiveSlot &&
+          classifyRunningInputIntent(text) === 'ask');
+
+      if (isSidecarAsk) {
+        return await backend.submitInput(sessionId, text, options);
+      }
+
+      if (hasActiveSlot) {
+        if (!sessionColorSlots.has(sessionId) && isActiveTaskStatus(existing.status)) {
+          ensureActiveTask(sessionId, existing.status, { title: existing.title });
+        }
+        const res = await backend.submitInput(sessionId, text, options);
+        if (res.mode === 'followup') {
+          pendingTurnCounts.set(
+            sessionId,
+            Math.max(1, pendingTurnCounts.get(sessionId) ?? 1) + 1,
+          );
+        }
+        return res;
+      }
+
+      const allocated = allocateLowestAvailableSlot();
+      if (allocated === null) {
+        const err = new Error(
+          `Maximum concurrent background tasks (${MAX_CONCURRENT_BACKGROUND_TASKS}) reached.`,
+        ) as Error & { statusCode?: number; code?: string };
+        err.statusCode = 429;
+        err.code = 'MAX_CONCURRENT_TASKS_REACHED';
+        throw err;
+      }
+
+      const prevSummary = taskSummaries.get(sessionId);
+      const initialTitle =
+        existing.title && existing.title !== 'New Session'
+          ? existing.title
+          : formatManagedTurnTitle(text, 'New Session');
+      sessionColorSlots.set(sessionId, allocated);
+      pendingTurnCounts.set(sessionId, 1);
+      taskSummaries.set(sessionId, {
+        id: sessionId,
+        title: initialTitle,
+        slot: allocated,
+        colorHex: DESKTOP_TASK_SLOT_COLORS[allocated],
+        status: 'running',
+        progress: 0.05,
+        caption: text.trim().slice(0, 120),
+        activeWindowId: prevSummary?.activeWindowId ?? null,
+        deliverableUrl: prevSummary?.deliverableUrl ?? null,
+        updatedAt: Date.now(),
+      });
+      emitDesktopEvents();
+
+      try {
+        return await backend.submitInput(sessionId, text, options);
+      } catch (err) {
+        sessionColorSlots.delete(sessionId);
+        pendingTurnCounts.delete(sessionId);
+        if (prevSummary) {
+          taskSummaries.set(sessionId, prevSummary);
+        } else {
+          taskSummaries.delete(sessionId);
+        }
+        emitDesktopEvents();
+        throw err;
+      }
     },
     async steerSession(sessionId, text) {
-      return await backend.steerSession(sessionId, text);
+      const existing = backend.getSession(sessionId);
+      if (!existing) {
+        return await backend.steerSession(sessionId, text);
+      }
+      const hasActiveSlot =
+        sessionColorSlots.has(sessionId) || isActiveTaskStatus(existing.status);
+      if (hasActiveSlot) {
+        if (!sessionColorSlots.has(sessionId) && isActiveTaskStatus(existing.status)) {
+          ensureActiveTask(sessionId, existing.status, { title: existing.title });
+        }
+        return await backend.steerSession(sessionId, text);
+      }
+      return await this.submitInput(sessionId, text, { mode: 'steer' });
     },
     async cancelSession(sessionId) {
-      return await backend.cancelSession(sessionId);
+      const cancelled = await backend.cancelSession(sessionId);
+      if (cancelled && !isActiveTaskStatus(cancelled.status)) {
+        const nextStatus: 'done' | 'error' | 'cancelled' =
+          cancelled.status === 'error'
+            ? 'error'
+            : cancelled.status === 'idle'
+              ? 'done'
+              : 'cancelled';
+        if (settleTask(sessionId, nextStatus, { updatedAt: cancelled.updatedAt })) {
+          emitDesktopEvents();
+        }
+      }
+      return cancelled;
     },
     async answerQuestion(sessionId, input) {
       return await backend.answerQuestion(sessionId, input);
@@ -3224,6 +3768,116 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     },
     subscribeDesktopCustomization(listener) {
       return desktopStore.subscribe(listener);
+    },
+    setDesktopVoiceState(patch) {
+      const prevMode = desktopVoiceState.mode;
+      const nextMode =
+        patch.mode === 'normal' ||
+        patch.mode === 'narration_guard' ||
+        patch.mode === 'standby'
+          ? patch.mode
+          : prevMode;
+      let nextPhase =
+        patch.phase === 'listening' ||
+        patch.phase === 'narration_guard' ||
+        patch.phase === 'speaking' ||
+        patch.phase === 'idle' ||
+        patch.phase === 'sleep'
+          ? patch.phase
+          : desktopVoiceState.phase;
+      if (patch.phase === undefined && patch.mode !== undefined) {
+        if (nextMode === 'narration_guard') {
+          nextPhase = 'narration_guard';
+        } else if (nextMode === 'standby') {
+          nextPhase = 'sleep';
+        } else if (
+          nextMode === 'normal' &&
+          (desktopVoiceState.phase === 'narration_guard' || desktopVoiceState.phase === 'sleep')
+        ) {
+          nextPhase = 'listening';
+        }
+      }
+      const nextCaption =
+        'caption' in patch
+          ? typeof patch.caption === 'string' && patch.caption.trim()
+            ? redactSecretText(patch.caption.trim())
+            : undefined
+          : desktopVoiceState.caption;
+      desktopVoiceState = {
+        mode: nextMode,
+        phase: nextPhase,
+        ...(nextCaption !== undefined ? { caption: nextCaption } : {}),
+      };
+      emitDesktopEvents();
+    },
+    syncArbiterAttention(snapshot) {
+      const isTakeoverState =
+        snapshot.state === 'AWAITING_HUMAN' ||
+        (snapshot.state === 'HUMAN_TAKEOVER' && !snapshot.idleYielded);
+      const activeTask = getSortedDesktopTasks().find((t) => isActiveTaskStatus(t.status)) ?? null;
+      if (isTakeoverState && activeTask) {
+        const nextWindowId = snapshot.takeover?.windowId ?? activeTask.activeWindowId ?? null;
+        const nextReason =
+          snapshot.takeover?.reason?.trim() ||
+          (snapshot.state === 'AWAITING_HUMAN'
+            ? 'Awaiting human action'
+            : 'Human took control of active window');
+        const changed =
+          !humanYieldAttention ||
+          humanYieldAttention.taskId !== activeTask.id ||
+          humanYieldAttention.windowId !== nextWindowId ||
+          humanYieldAttention.reason !== nextReason;
+        if (changed) {
+          humanYieldAttention = {
+            taskId: activeTask.id,
+            windowId: nextWindowId,
+            reason: nextReason,
+            createdAt: Date.now(),
+          };
+          emitDesktopEvents();
+        }
+      } else if (humanYieldAttention !== null) {
+        humanYieldAttention = null;
+        emitDesktopEvents();
+      }
+    },
+    notifyDeliverableUpdated(update) {
+      applyDeliverableUpdate(update);
+    },
+    reportBackgroundTaskProgress(input) {
+      const cleanId = input.taskId.trim();
+      if (!cleanId) return null;
+      if (input.status === 'running') {
+        const slot = ensureActiveTask(cleanId, 'running', {
+          title: input.title,
+          ...(typeof input.progress === 'number' ? { progress: input.progress } : {}),
+          ...(input.caption !== undefined ? { caption: input.caption } : {}),
+          updatedAt: Date.now(),
+        });
+        emitDesktopEvents();
+        return slot;
+      }
+      const settled = settleTask(cleanId, input.status, {
+        ...(input.caption !== undefined ? { caption: input.caption } : {}),
+        updatedAt: Date.now(),
+      });
+      if (settled) {
+        const summary = taskSummaries.get(cleanId);
+        if (summary && input.deliverableUrl !== undefined) {
+          summary.deliverableUrl = input.deliverableUrl;
+        }
+        emitDesktopEvents();
+      }
+      return null;
+    },
+    getDesktopEventsSnapshot() {
+      return getDesktopEventsSnapshot();
+    },
+    subscribeDesktopEvents(listener) {
+      desktopEventListeners.add(listener);
+      return () => {
+        desktopEventListeners.delete(listener);
+      };
     },
     resolveLiveVoiceCredentials(sessionId) {
       if (backend.resolveLiveVoiceCredentials) {
@@ -3294,6 +3948,12 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         : rememberUserProfileFact(privateDir, input.fact);
     },
     async close() {
+      unsubBackendEvents();
+      unsubDesktopStore();
+      desktopEventListeners.clear();
+      sessionColorSlots.clear();
+      taskSummaries.clear();
+      pendingTurnCounts.clear();
       await backend.close();
     },
   };

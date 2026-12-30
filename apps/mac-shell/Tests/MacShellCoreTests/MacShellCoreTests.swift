@@ -270,4 +270,52 @@ final class MacShellCoreTests: XCTestCase {
         XCTAssertNotNil(protectedPortRes.invalidReason)
         XCTAssertTrue(protectedPortRes.invalidReason?.contains("17700") == true)
     }
+
+    // MARK: - FusionShellMode resolution
+
+    func testResolveFusionShellModeDefaultsToFusion() {
+        XCTAssertEqual(
+            resolveFusionShellMode(arguments: ["Hi0"], environment: [:]),
+            .fusion
+        )
+        XCTAssertEqual(
+            resolveFusionShellMode(arguments: ["Hi0"], environment: ["HI0_LEGACY_SHELL": "   "]),
+            .fusion
+        )
+        for falseVal in ["0", "false", "FALSE", "no", "off"] {
+            XCTAssertEqual(
+                resolveFusionShellMode(arguments: ["Hi0"], environment: ["HI0_LEGACY_SHELL": falseVal]),
+                .fusion,
+                "Expected .fusion for HI0_LEGACY_SHELL=\(falseVal)"
+            )
+        }
+    }
+
+    func testResolveFusionShellModeLegacyViaArgOrEnv() {
+        XCTAssertEqual(
+            resolveFusionShellMode(arguments: ["Hi0", "--legacy-shell"], environment: [:]),
+            .legacy
+        )
+        XCTAssertEqual(
+            resolveFusionShellMode(
+                arguments: ["Hi0", "--legacy-shell"],
+                environment: ["HI0_LEGACY_SHELL": "0"]
+            ),
+            .legacy
+        )
+        for truthy in ["1", "true", "TRUE", " yes ", "on"] {
+            XCTAssertEqual(
+                resolveFusionShellMode(arguments: ["Hi0"], environment: ["HI0_LEGACY_SHELL": truthy]),
+                .legacy,
+                "Expected .legacy for HI0_LEGACY_SHELL=\(truthy)"
+            )
+        }
+        XCTAssertEqual(
+            resolveFusionShellMode(
+                arguments: ["Hi0", "--fusion-shell"],
+                environment: ["HI0_LEGACY_SHELL": "1"]
+            ),
+            .fusion
+        )
+    }
 }

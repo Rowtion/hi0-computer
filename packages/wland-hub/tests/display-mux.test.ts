@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
+import type { DesktopEventsPayload } from '@hi0/protocol';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
   DisplayMux,
@@ -16,6 +21,7 @@ import {
   FRAME_SURFACE,
   splitStreamV2Frames,
 } from '../src/display-mux.ts';
+import { createHubServer } from '../src/server.ts';
 
 function encodeFeature(id = 4): Buffer {
   const b = Buffer.alloc(9);
@@ -1318,5 +1324,524 @@ test('DisplayMux disables perMessageDeflate on default upstream WebSocket connec
     mux.close();
     await new Promise<void>((r) => frontWss.close(() => r()));
     await new Promise<void>((r) => mockUpstream.close(() => r()));
+  }
+});
+
+function encodeSurfaceTextEvent(op: number, conn: number, surface: number, text: string): Buffer {
+  const textBuf = Buffer.from(text, 'utf8');
+  const payload = Buffer.alloc(12 + textBuf.length);
+  payload.writeUInt32LE(conn, 0);
+  payload.writeUInt32LE(surface, 4);
+  payload.writeUInt32LE(textBuf.length, 8);
+  textBuf.copy(payload, 12);
+  return encodeEvent(op, payload);
+}
+
+function encodeSurfaceConfigureEvent(conn: number, surface: number, serial: number, w: number, h: number): Buffer {
+  const payload = Buffer.alloc(28);
+  payload.writeUInt32LE(conn, 0);
+  payload.writeUInt32LE(surface, 4);
+  payload.writeUInt32LE(serial, 8);
+  payload.writeInt32LE(w, 12);
+  payload.writeInt32LE(h, 16);
+  payload.writeUInt32LE(0, 20);
+  payload.writeUInt32LE(0, 24);
+  return encodeEvent(17, payload);
+}
+
+test('DisplayProtocolLedger.buildSnapshotFrames filters strictly by surfaceFilter and rejects malformed keys', () => {
+  const ledger = new DisplayProtocolLedger();
+  ledger.ingest(
+    Buffer.concat([
+      encodeFeature(4),
+      encodeConnOpen(1),
+      encodeConnOpen(2),
+      encodeSurface(1, 3),
+      encodeSurface(1, 4),
+      encodeSurface(2, 9),
+      encodeSurfaceTextEvent(14, 1, 3, 'app-a'),
+      encodeSurfaceTextEvent(2, 1, 3, 'Title A'),
+      encodeSurfaceTextEvent(2, 1, 4, 'Title B'),
+      encodeSurfaceTextEvent(2, 2, 9, 'Title C'),
+      encodeRectBuffer(1, 3, 4, 4, 0, 0, 4, 4, 0x11),
+      encodeRectBuffer(1, 4, 4, 4, 0, 0, 4, 4, 0x22),
+      encodeRectBuffer(2, 9, 4, 4, 0, 0, 4, 4, 0x33),
+      encodeEvent(13),
+    ]),
+  );
+
+  // Unfiltered preserves full snapshot
+  assert.equal(ledger.buildSnapshotFrames().length, 14);
+
+  // Filtered to 1:3 excludes conn 2 and surface 1:4
+  const snap13 = ledger.buildSnapshotFrames('1:3');
+  assert.deepEqual(
+    snap13.map((f) => f[0]),
+    [FRAME_FEATURE, FRAME_CONN_OPEN, FRAME_SURFACE, FRAME_EVENT, FRAME_EVENT, FRAME_BUFFER, FRAME_EVENT],
+  );
+  assert.equal(snap13[1].readUInt32LE(1), 1);
+  assert.equal(snap13[2].readUInt32LE(1), 1);
+  assert.equal(snap13[2].readUInt32LE(5), 3);
+  assert.equal(snap13[3].readUInt16LE(1), 14);
+  assert.equal(snap13[4].readUInt16LE(1), 2);
+  assert.equal(snap13[5].readUInt32LE(5), 3);
+  assert.equal(snap13[5][37], 0x11);
+  assert.equal(snap13[6].readUInt16LE(1), 13);
+
+  // Filtered to 2:9 excludes conn 1 and its surfaces
+  const snap29 = ledger.buildSnapshotFrames('2:9');
+  assert.deepEqual(
+    snap29.map((f) => f[0]),
+    [FRAME_FEATURE, FRAME_CONN_OPEN, FRAME_SURFACE, FRAME_EVENT, FRAME_BUFFER, FRAME_EVENT],
+  );
+  assert.equal(snap29[1].readUInt32LE(1), 2);
+  assert.equal(snap29[2].readUInt32LE(1), 2);
+  assert.equal(snap29[2].readUInt32LE(5), 9);
+  assert.equal(snap29[4][37], 0x33);
+
+  // Malformed filter strings return [] without leaking unfiltered state
+  assert.deepEqual(ledger.buildSnapshotFrames(''), []);
+  assert.deepEqual(ledger.buildSnapshotFrames('invalid'), []);
+  assert.deepEqual(ledger.buildSnapshotFrames('-1:3'), []);
+  assert.deepEqual(ledger.buildSnapshotFrames('1:2:3'), []);
+});
+
+test('DisplayMux rejects malformed surfaceFilter values cleanly without opening upstream', async () => {
+  const mux = new DisplayMux({
+    upstreamWsUrl: 'ws://127.0.0.1:1/ws',
+    canForwardInput: () => true,
+  });
+
+  const frontWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((r) => frontWss.once('listening', r));
+  const frontPort = (frontWss.address() as { port: number }).port;
+
+  const badFilters: Array<{ surfaceFilter: { conn: number; surface: number } | string }> = [
+    { surfaceFilter: 'not-a-key' },
+    { surfaceFilter: '' },
+    { surfaceFilter: '-1:2' },
+    { surfaceFilter: '1:2:3' },
+    { surfaceFilter: { conn: -1, surface: 2 } },
+    { surfaceFilter: { conn: 1.5, surface: 2 } },
+  ];
+  let idx = 0;
+  frontWss.on('connection', (ws) => {
+    const opt = badFilters[idx++];
+    mux.attachViewer(ws, 'local-console', opt);
+  });
+
+  try {
+    for (let i = 0; i < badFilters.length; i += 1) {
+      const ws = new WebSocket(`ws://127.0.0.1:${frontPort}`);
+      const code = await new Promise<number>((resolve) => ws.once('close', (c) => resolve(c)));
+      assert.equal(code, 1008, `Malformed surfaceFilter #${i} must close with 1008`);
+    }
+    assert.equal(mux.viewerCount(), 0);
+    assert.equal(mux.hasUpstream(), false);
+  } finally {
+    mux.close();
+    await new Promise<void>((r) => frontWss.close(() => r()));
+  }
+});
+
+test('DisplayMux isolates single-window surfaceFilter across initial stream, incremental broadcast, reconnect replay, and disconnect cleanup', async () => {
+  let upstreamSocket: WebSocket | null = null;
+  const mockUpstream = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((r) => mockUpstream.once('listening', r));
+  const upPort = (mockUpstream.address() as { port: number }).port;
+
+  mockUpstream.on('connection', (ws) => {
+    upstreamSocket = ws;
+    ws.on('message', (data) => {
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+      for (const f of splitStreamV2Frames(buf)) {
+        if (f[0] === FRAME_CALL && f.readUInt16LE(1) === 1) {
+          ws.send(
+            Buffer.concat([
+              encodeFeature(4),
+              encodeConnOpen(7),
+              encodeConnOpen(8),
+              encodeSurface(7, 2),
+              encodeSurface(7, 9),
+              encodeSurface(8, 5),
+              encodeSurfaceTextEvent(2, 7, 2, 'Window 7:2'),
+              encodeSurfaceTextEvent(2, 7, 9, 'Window 7:9'),
+              encodeSurfaceTextEvent(2, 8, 5, 'Window 8:5'),
+              encodeRectBuffer(7, 2, 4, 4, 0, 0, 4, 4, 0x11),
+              encodeRectBuffer(7, 9, 4, 4, 0, 0, 4, 4, 0x22),
+              encodeRectBuffer(8, 5, 4, 4, 0, 0, 4, 4, 0x33),
+              encodeEvent(13),
+            ]),
+            { binary: true },
+          );
+        }
+      }
+    });
+  });
+
+  const mux = new DisplayMux({
+    upstreamWsUrl: `ws://127.0.0.1:${upPort}/ws`,
+    canForwardInput: () => true,
+  });
+
+  const frontWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((r) => frontWss.once('listening', r));
+  const frontPort = (frontWss.address() as { port: number }).port;
+
+  frontWss.on('connection', (ws, req) => {
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const mode = u.searchParams.get('mode');
+    if (mode === 'obj-7-2') {
+      mux.attachViewer(ws, 'viewer-a', { surfaceFilter: { conn: 7, surface: 2 } });
+    } else if (mode === 'str-8-5') {
+      mux.attachViewer(ws, 'viewer-b', { surfaceFilter: '8:5' });
+    } else if (mode === 'str-7-2') {
+      mux.attachViewer(ws, 'viewer-a-reconnect', { surfaceFilter: '7:2' });
+    } else {
+      mux.attachViewer(ws, 'viewer-all');
+    }
+  });
+
+  const collectFrames = (ws: WebSocket): Buffer[] => {
+    const frames: Buffer[] = [];
+    ws.on('message', (d) => {
+      const b = Buffer.isBuffer(d) ? d : Buffer.from(d as ArrayBuffer);
+      frames.push(...splitStreamV2Frames(b));
+    });
+    return frames;
+  };
+
+  let vA: WebSocket | null = null;
+  let vB: WebSocket | null = null;
+  let vAReconnect: WebSocket | null = null;
+  try {
+    vA = new WebSocket(`ws://127.0.0.1:${frontPort}/?mode=obj-7-2`);
+    const framesA = collectFrames(vA);
+    await new Promise<void>((r) => vA!.once('open', r));
+
+    vB = new WebSocket(`ws://127.0.0.1:${frontPort}/?mode=str-8-5`);
+    const framesB = collectFrames(vB);
+    await new Promise<void>((r) => vB!.once('open', r));
+
+    // Trigger upstream init from Viewer A
+    vA.send(encodeCall(1, Buffer.alloc(12)), { binary: true });
+
+    await waitForCondition(
+      () =>
+        framesA.some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 13) &&
+        framesB.some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 13),
+    );
+
+    // 1. Initial stream filtering
+    assert.deepEqual(
+      framesA.map((f) => f[0]),
+      [FRAME_FEATURE, FRAME_CONN_OPEN, FRAME_SURFACE, FRAME_EVENT, FRAME_BUFFER, FRAME_EVENT],
+    );
+    assert.equal(framesA[1].readUInt32LE(1), 7);
+    assert.equal(framesA[2].readUInt32LE(5), 2);
+    assert.equal(framesA[4][37], 0x11);
+
+    assert.deepEqual(
+      framesB.map((f) => f[0]),
+      [FRAME_FEATURE, FRAME_CONN_OPEN, FRAME_SURFACE, FRAME_EVENT, FRAME_BUFFER, FRAME_EVENT],
+    );
+    assert.equal(framesB[1].readUInt32LE(1), 8);
+    assert.equal(framesB[2].readUInt32LE(5), 5);
+    assert.equal(framesB[4][37], 0x33);
+
+    // 2. Incremental broadcast isolation across 2 concurrent filtered viewers + skip empty send
+    framesA.length = 0;
+    framesB.length = 0;
+
+    // First send a foreign-only batch for 7:9 + non-surface event op=5 -> neither A nor B should receive anything
+    let sentWhileZeroA = false;
+    let sentWhileZeroB = false;
+    const onMsgA = () => {
+      sentWhileZeroA = true;
+    };
+    const onMsgB = () => {
+      sentWhileZeroB = true;
+    };
+    vA.once('message', onMsgA);
+    vB.once('message', onMsgB);
+
+    upstreamSocket!.send(
+      Buffer.concat([
+        encodeSurface(7, 9),
+        encodeRectBuffer(7, 9, 4, 4, 0, 0, 4, 4, 0x44),
+        encodeCommit(7, 9),
+        encodeEvent(5, Buffer.alloc(8)),
+      ]),
+      { binary: true },
+    );
+    await new Promise<void>((r) => setTimeout(r, 25));
+    assert.equal(sentWhileZeroA, false, 'Viewer A must not receive a message when 0 frames match');
+    assert.equal(sentWhileZeroB, false, 'Viewer B must not receive a message when 0 frames match');
+    vA.off('message', onMsgA);
+    vB.off('message', onMsgB);
+
+    // Now send a mixed batch targeting 7:2, 8:5, and 7:9 simultaneously
+    upstreamSocket!.send(
+      Buffer.concat([
+        encodeRectBuffer(7, 2, 4, 4, 0, 0, 4, 4, 0x55),
+        encodeCommit(7, 2),
+        encodeSurfaceConfigureEvent(7, 2, 10, 800, 600),
+        encodeRectBufferLz(8, 5, 4, 4, 0, 0, 4, 4, 16, 0x66),
+        encodeCommit(8, 5),
+        encodeSurfaceConfigureEvent(7, 9, 11, 400, 300),
+        encodeConnClose(8),
+      ]),
+      { binary: true },
+    );
+
+    await waitForCondition(() => framesA.length >= 3 && framesB.length >= 3);
+    assert.deepEqual(
+      framesA.map((f) => f[0]),
+      [FRAME_BUFFER, FRAME_COMMIT, FRAME_EVENT],
+    );
+    assert.equal(framesA[0][37], 0x55);
+    assert.equal(framesA[1].readUInt32LE(5), 2);
+    assert.equal(framesA[2].readUInt16LE(1), 17);
+    assert.equal(framesA[2].readUInt32LE(11), 2);
+
+    assert.deepEqual(
+      framesB.map((f) => f[0]),
+      [FRAME_BUFFER_LZ, FRAME_COMMIT, FRAME_CONN_CLOSE],
+    );
+    assert.equal(framesB[0].readUInt32LE(5), 5);
+    assert.equal(framesB[1].readUInt32LE(5), 5);
+    assert.equal(framesB[2].readUInt32LE(1), 8);
+
+    // 3. Reconnect replay excludes foreign surfaces and closed connections
+    vAReconnect = new WebSocket(`ws://127.0.0.1:${frontPort}/?mode=str-7-2`);
+    const framesAReconnect = collectFrames(vAReconnect);
+    await waitForCondition(() =>
+      framesAReconnect.some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 13),
+    );
+    assert.deepEqual(
+      framesAReconnect.map((f) => f[0]),
+      [FRAME_FEATURE, FRAME_CONN_OPEN, FRAME_SURFACE, FRAME_EVENT, FRAME_EVENT, FRAME_BUFFER, FRAME_EVENT],
+    );
+    assert.equal(framesAReconnect[1].readUInt32LE(1), 7);
+    assert.equal(framesAReconnect[2].readUInt32LE(5), 2);
+    assert.equal(framesAReconnect[3].readUInt16LE(1), 2);
+    assert.equal(framesAReconnect[4].readUInt16LE(1), 17);
+    assert.equal(framesAReconnect[5][37], 0x55);
+    assert.equal(framesAReconnect[6].readUInt16LE(1), 13);
+
+    // 4. Viewer disconnect cleanup
+    assert.equal(mux.viewerCount(), 3);
+    vA.close();
+    await waitForCondition(() => mux.viewerCount() === 2);
+    assert.equal(mux.hasUpstream(), true);
+
+    vB.close();
+    vAReconnect.close();
+    await waitForCondition(() => mux.viewerCount() === 0);
+    assert.equal(mux.hasUpstream(), false);
+  } finally {
+    vA?.close();
+    vB?.close();
+    vAReconnect?.close();
+    mux.close();
+    await new Promise<void>((r) => frontWss.close(() => r()));
+    await new Promise<void>((r) => mockUpstream.close(() => r()));
+  }
+});
+
+test('server.ts wires /ws/display surfaceFilter & surfaceKey, arbiter attention sync, and outputs deliverable SSE notifications', async () => {
+  const baseDataDir = mkdtempSync(join(tmpdir(), 'hi0-m3a-server-data-'));
+  const workspaceDir = mkdtempSync(join(tmpdir(), 'hi0-m3a-server-ws-'));
+  const mockUpstream = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((r) => mockUpstream.once('listening', r));
+  const upPort = (mockUpstream.address() as { port: number }).port;
+
+  mockUpstream.on('connection', (ws) => {
+    ws.on('message', (data) => {
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+      for (const f of splitStreamV2Frames(buf)) {
+        if (f[0] === FRAME_CALL && f.readUInt16LE(1) === 1) {
+          ws.send(
+            Buffer.concat([
+              encodeFeature(4),
+              encodeConnOpen(3),
+              encodeConnOpen(4),
+              encodeSurface(3, 1),
+              encodeSurface(4, 2),
+              encodeRectBuffer(3, 1, 2, 2, 0, 0, 2, 2, 0x71),
+              encodeRectBuffer(4, 2, 2, 2, 0, 0, 2, 2, 0x82),
+              encodeEvent(13),
+            ]),
+            { binary: true },
+          );
+        }
+      }
+    });
+  });
+
+  const refs: {
+    releaseTurn: (() => void) | null;
+    sseReq: ReturnType<typeof httpRequest> | null;
+  } = {
+    releaseTurn: null,
+    sseReq: null,
+  };
+  const hub = await createHubServer({
+    port: 0,
+    baseDataDir,
+    workspaceDir,
+    hostBrowser: null,
+    upstreamDisplayWsUrl: `ws://127.0.0.1:${upPort}/ws`,
+    managedAgentHooks: {
+      turnExecutor: (ctx) =>
+        new Promise((resolve, reject) => {
+          ctx.signal.addEventListener('abort', () => reject(new Error('Cancelled')), { once: true });
+          refs.releaseTurn = () => resolve({ text: 'Done', stopReason: 'end_turn' });
+        }),
+    },
+  });
+
+  const ssePayloads: DesktopEventsPayload[] = [];
+  let sseBuffer = '';
+  let ws31: WebSocket | null = null;
+  let ws42: WebSocket | null = null;
+
+  try {
+    // 1. /ws/display?surfaceFilter=3:1 and /ws/display?surfaceKey=4:2
+    ws31 = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/ws/display?sessionToken=${encodeURIComponent(hub.sessionToken)}&surfaceFilter=3:1`,
+    );
+    const frames31: Buffer[] = [];
+    ws31.on('message', (d) => {
+      const b = Buffer.isBuffer(d) ? d : Buffer.from(d as ArrayBuffer);
+      frames31.push(...splitStreamV2Frames(b));
+    });
+    await new Promise<void>((r) => ws31!.once('open', r));
+    ws31.send(encodeCall(1, Buffer.alloc(12)), { binary: true });
+    await waitForCondition(() =>
+      frames31.some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 13),
+    );
+
+    assert.deepEqual(
+      frames31.map((f) => f[0]),
+      [FRAME_FEATURE, FRAME_CONN_OPEN, FRAME_SURFACE, FRAME_BUFFER, FRAME_EVENT],
+    );
+    assert.equal(frames31[1].readUInt32LE(1), 3);
+    assert.equal(frames31[2].readUInt32LE(5), 1);
+    assert.equal(frames31[3][37], 0x71);
+
+    ws42 = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/ws/display?sessionToken=${encodeURIComponent(hub.sessionToken)}&surfaceKey=4:2`,
+    );
+    const frames42: Buffer[] = [];
+    ws42.on('message', (d) => {
+      const b = Buffer.isBuffer(d) ? d : Buffer.from(d as ArrayBuffer);
+      frames42.push(...splitStreamV2Frames(b));
+    });
+    await waitForCondition(() =>
+      frames42.some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 13),
+    );
+    assert.deepEqual(
+      frames42.map((f) => f[0]),
+      [FRAME_FEATURE, FRAME_CONN_OPEN, FRAME_SURFACE, FRAME_BUFFER, FRAME_EVENT],
+    );
+    assert.equal(frames42[1].readUInt32LE(1), 4);
+    assert.equal(frames42[2].readUInt32LE(5), 2);
+    assert.equal(frames42[3][37], 0x82);
+
+    // 2. Desktop SSE receives L3 needs_you on /api/control/takeover & clears on /api/control/handback,
+    //    and receives deliverableUpdated on POST /api/outputs
+    await new Promise<void>((resolveSse, rejectSse) => {
+      const req = httpRequest(
+        `${hub.url}/api/managed/desktop/events`,
+        {
+          method: 'GET',
+          headers: { 'X-Hi0-Session-Token': hub.sessionToken },
+        },
+        (res) => {
+          res.setEncoding('utf8');
+          res.on('data', (chunk: string) => {
+            sseBuffer += chunk;
+            let idx: number;
+            while ((idx = sseBuffer.indexOf('\n\n')) !== -1) {
+              const frame = sseBuffer.slice(0, idx);
+              sseBuffer = sseBuffer.slice(idx + 2);
+              for (const line of frame.split('\n')) {
+                if (line.startsWith('data:')) {
+                  const raw = line.slice(5).trim();
+                  if (raw) ssePayloads.push(JSON.parse(raw) as DesktopEventsPayload);
+                }
+              }
+            }
+          });
+          resolveSse();
+        },
+      );
+      req.on('error', (err) => {
+        if ((err as NodeJS.ErrnoException).code !== 'ECONNRESET') rejectSse(err);
+      });
+      req.end();
+      refs.sseReq = req;
+    });
+
+    await waitForCondition(() => ssePayloads.length >= 1);
+
+    const authHeaders = {
+      'X-Hi0-Session-Token': hub.sessionToken,
+      'Content-Type': 'application/json',
+    };
+    const createRes = await fetch(`${hub.url}/api/managed/sessions`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ prompt: { text: 'Active background task' } }),
+    });
+    assert.equal(createRes.status, 201);
+    await waitForCondition(() => ssePayloads.some((p) => p.tasks.some((t) => t.status === 'running')));
+
+    const takeoverRes = await fetch(`${hub.url}/api/control/takeover`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ clientId: 'hi0-fusion-shell', locked: true }),
+    });
+    assert.equal(takeoverRes.status, 200);
+    await waitForCondition(() => ssePayloads.some((p) => p.attention?.kind === 'needs_you'));
+
+    const handbackRes = await fetch(`${hub.url}/api/control/handback`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({}),
+    });
+    assert.equal(handbackRes.status, 200);
+    await waitForCondition(
+      () => ssePayloads[ssePayloads.length - 1]?.attention === null,
+    );
+
+    const outRes = await fetch(`${hub.url}/api/outputs`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        title: 'Live Report',
+        filename: 'live-report.html',
+        content: '<!doctype html><html><body><h1>Hi0</h1></body></html>',
+      }),
+    });
+    assert.equal(outRes.status, 200);
+    await waitForCondition(() =>
+      ssePayloads.some(
+        (p) =>
+          p.deliverableUpdated?.title === 'Live Report' &&
+          typeof p.deliverableUpdated.previewUrl === 'string' &&
+          p.deliverableUpdated.previewUrl.includes('/preview/'),
+      ),
+    );
+  } finally {
+    refs.releaseTurn?.();
+    refs.sseReq?.destroy();
+    ws31?.close();
+    ws42?.close();
+    await hub.close();
+    await new Promise<void>((r) => mockUpstream.close(() => r()));
+    rmSync(baseDataDir, { recursive: true, force: true });
+    rmSync(workspaceDir, { recursive: true, force: true });
   }
 });

@@ -20,8 +20,101 @@ const SURFACE_DESTROYED = 0xffffffff;
 
 // EVENT opcodes that represent persistent surface state to replay to late-joining viewers
 const PERSISTENT_SURFACE_EVENT_OPS = new Set([2, 3, 8, 14, 15, 16, 17]);
+const SURFACE_SCOPED_EVENT_OPS = new Set([2, 3, 4, 6, 8, 9, 14, 15, 16, 17, 18]);
 const REPLAY_EVENT_OP_ORDER = [14, 2, 16, 15, 8, 17, 3];
 const EVENT_OP_SYNCED = 13;
+
+interface ParsedSurfaceFilter {
+  conn: number;
+  surface: number;
+  key: string;
+}
+
+const SURFACE_FILTER_STRING_RE = /^(\d+):(\d+)$/;
+
+function parseSurfaceFilter(
+  raw: { conn: number; surface: number } | string,
+): ParsedSurfaceFilter | null {
+  let conn: number;
+  let surface: number;
+  if (typeof raw === 'string') {
+    const match = SURFACE_FILTER_STRING_RE.exec(raw.trim());
+    if (!match) return null;
+    conn = Number(match[1]);
+    surface = Number(match[2]);
+  } else if (raw && typeof raw === 'object') {
+    conn = raw.conn;
+    surface = raw.surface;
+  } else {
+    return null;
+  }
+  if (
+    !Number.isInteger(conn) ||
+    conn < 0 ||
+    conn > 0xffffffff ||
+    !Number.isInteger(surface) ||
+    surface < 0 ||
+    surface > 0xffffffff
+  ) {
+    return null;
+  }
+  return { conn, surface, key: `${conn}:${surface}` };
+}
+
+function filterFramesForSurface(
+  frames: readonly Buffer[],
+  filter: ParsedSurfaceFilter,
+): Buffer[] {
+  const out: Buffer[] = [];
+  for (const frame of frames) {
+    if (frame.length === 0) continue;
+    const t = frame[0];
+    if (t === FRAME_FEATURE) {
+      out.push(frame);
+    } else if (t === FRAME_CONN_OPEN || t === FRAME_CONN_CLOSE) {
+      if (frame.length >= 5 && frame.readUInt32LE(1) === filter.conn) {
+        out.push(frame);
+      }
+    } else if (t === FRAME_SURFACE) {
+      if (
+        frame.length >= SURFACE_LEN &&
+        frame.readUInt32LE(1) === filter.conn &&
+        frame.readUInt32LE(5) === filter.surface
+      ) {
+        out.push(frame);
+      }
+    } else if (t === FRAME_BUFFER || t === FRAME_BUFFER_LZ) {
+      if (
+        frame.length >= BUFFER_HEADER &&
+        frame.readUInt32LE(1) === filter.conn &&
+        frame.readUInt32LE(5) === filter.surface
+      ) {
+        out.push(frame);
+      }
+    } else if (t === FRAME_COMMIT) {
+      if (
+        frame.length >= 25 &&
+        frame.readUInt32LE(1) === filter.conn &&
+        frame.readUInt32LE(5) === filter.surface
+      ) {
+        out.push(frame);
+      }
+    } else if (t === FRAME_EVENT && frame.length >= 7) {
+      const op = frame.readUInt16LE(1);
+      if (op === EVENT_OP_SYNCED) {
+        out.push(frame);
+      } else if (SURFACE_SCOPED_EVENT_OPS.has(op) && frame.length >= 15) {
+        if (
+          frame.readUInt32LE(7) === filter.conn &&
+          frame.readUInt32LE(11) === filter.surface
+        ) {
+          out.push(frame);
+        }
+      }
+    }
+  }
+  return out;
+}
 
 // CALL opcodes allowed even in read-only mode (includes CALL 41 set_keymap from wland v0.1.0-261208)
 const SETUP_CALL_OPS = new Set([1, 2, 3, 4, 5, 16, 30, 33, 41]);
@@ -302,7 +395,40 @@ export class DisplayProtocolLedger {
     }
   }
 
-  buildSnapshotFrames(): Buffer[] {
+  buildSnapshotFrames(surfaceFilter?: string): Buffer[] {
+    if (surfaceFilter !== undefined) {
+      const parsed = parseSurfaceFilter(surfaceFilter);
+      if (!parsed) return [];
+      const out: Buffer[] = [];
+      for (const f of this.features) out.push(f);
+      const connFrame = this.openConns.get(parsed.conn);
+      if (connFrame) out.push(connFrame);
+      const surfaceFrame = this.surfaces.get(parsed.key);
+      if (surfaceFrame) out.push(surfaceFrame);
+
+      const evMap = this.surfaceEvents.get(parsed.key);
+      if (evMap) {
+        for (const op of REPLAY_EVENT_OP_ORDER) {
+          const f = evMap.get(op);
+          if (f) out.push(f);
+        }
+      }
+
+      const log = this.surfaceBuffers.get(parsed.key);
+      if (log) {
+        if (log.base) out.push(log.base);
+        for (let i = 0; i < log.count; i++) {
+          const patch = log.patches[(log.head + i) % MAX_SURFACE_BUFFER_PATCHES];
+          if (patch) out.push(patch);
+        }
+      }
+
+      if (this.syncedFrame) {
+        out.push(this.syncedFrame);
+      }
+      return out;
+    }
+
     const out: Buffer[] = [];
     for (const f of this.features) out.push(f);
     for (const f of this.openConns.values()) out.push(f);
@@ -339,6 +465,7 @@ interface ViewerRecord {
   suspended: boolean;
   /** True only if this viewer was attached before any upstream frames were ingested. */
   receivesInitialStream: boolean;
+  surfaceFilter?: ParsedSurfaceFilter;
   lastDprFrame?: Buffer;
   lastDesktopFrame?: Buffer;
   lastBoundsFrame?: Buffer;
@@ -399,10 +526,25 @@ export class DisplayMux {
     return this.upstream !== null;
   }
 
-  attachViewer(ws: WebSocket, clientId: string): void {
+  attachViewer(
+    ws: WebSocket,
+    clientId: string,
+    options?: { surfaceFilter?: { conn: number; surface: number } | string },
+  ): void {
     if (this.closing) {
       ws.close(1001, 'Server shutting down');
       return;
+    }
+
+    let surfaceFilter: ParsedSurfaceFilter | undefined;
+    if (options && options.surfaceFilter !== undefined) {
+      const parsed = parseSurfaceFilter(options.surfaceFilter);
+      if (!parsed) {
+        this.log(`[hi0-mux] viewer rejected clientId=${clientId} reason=invalid_surface_filter`);
+        ws.close(1008, 'Invalid surfaceFilter');
+        return;
+      }
+      surfaceFilter = parsed;
     }
 
     const viewer: ViewerRecord = {
@@ -412,9 +554,12 @@ export class DisplayMux {
       syncedSent: false,
       suspended: false,
       receivesInitialStream: !this.upstreamFramesReceived && !this.ledger.isSynced(),
+      ...(surfaceFilter ? { surfaceFilter } : {}),
     };
     this.viewers.set(viewer.id, viewer);
-    this.log(`[hi0-mux] viewer[${viewer.id}] attached clientId=${clientId} total=${this.viewers.size}`);
+    this.log(
+      `[hi0-mux] viewer[${viewer.id}] attached clientId=${clientId}${surfaceFilter ? ` surfaceFilter=${surfaceFilter.key}` : ''} total=${this.viewers.size}`,
+    );
 
     // If upstream is currently suspended (e.g. a hidden tab sent set_suspended(1) before closing),
     // immediately resume upstream wlandr now that an active non-suspended viewer attached!
@@ -614,7 +759,7 @@ export class DisplayMux {
   private replayLedgerTo(viewer: ViewerRecord): void {
     if (viewer.ws.readyState !== WebSocket.OPEN) return;
     if (!this.checkViewerBufferLimit(viewer)) return;
-    const frames = this.ledger.buildSnapshotFrames();
+    const frames = this.ledger.buildSnapshotFrames(viewer.surfaceFilter?.key);
     for (const frame of frames) {
       if (viewer.ws.readyState !== WebSocket.OPEN) return;
       if (!this.checkViewerBufferLimit(viewer)) return;
@@ -669,14 +814,26 @@ export class DisplayMux {
       this.ledger.ingest(buf, { immutable: true });
       const nowSynced = this.ledger.isSynced();
 
+      let splitFrames: Buffer[] | null = null;
       for (const viewer of this.viewers.values()) {
         if (viewer.ws.readyState !== WebSocket.OPEN) continue;
         if (!this.checkViewerBufferLimit(viewer)) continue;
-        if (viewer.syncedSent) {
-          viewer.ws.send(buf, { binary: true });
-        } else if (viewer.receivesInitialStream) {
-          viewer.ws.send(buf, { binary: true });
-          if (nowSynced) {
+        if (viewer.syncedSent || viewer.receivesInitialStream) {
+          if (viewer.surfaceFilter) {
+            if (splitFrames === null) {
+              splitFrames = splitStreamV2Frames(buf);
+            }
+            const filtered = filterFramesForSurface(splitFrames, viewer.surfaceFilter);
+            if (filtered.length > 0) {
+              viewer.ws.send(
+                filtered.length === 1 ? filtered[0] : Buffer.concat(filtered),
+                { binary: true },
+              );
+            }
+          } else {
+            viewer.ws.send(buf, { binary: true });
+          }
+          if (!viewer.syncedSent && viewer.receivesInitialStream && nowSynced) {
             viewer.syncedSent = true;
           }
         } else if (nowSynced) {

@@ -1,3 +1,4 @@
+import type { VoiceListeningMode } from '@hi0/protocol';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { appendViewerTokenToUrl } from '../lib/hub-auth';
 import { GeminiLiveWebRtcClient } from './gemini-live-webrtc-client';
@@ -51,9 +52,134 @@ export type PreferredLiveVoiceModel = 'gemini-live-duplex-1' | 'gemini-live-1';
 
 export type LiveVoiceTransportMode = 'webrtc' | 'websocket';
 
-export const DEFAULT_LIVE_VOICE_MODEL: PreferredLiveVoiceModel = 'gemini-live-1';
+export const DEFAULT_LIVE_VOICE_MODEL: PreferredLiveVoiceModel = 'gemini-live-duplex-1';
 export const LIVE_VOICE_MODEL_STORAGE_KEY = 'hi0.liveVoice.model.v2';
 const LIVE_VOICE_VOLUME_STORAGE_KEY = 'hi0.liveVoice.volume.v1';
+
+const EXPLICIT_ZERO_ADDRESS_RE =
+  /(?<!-)\b(?:(?:hi|hey|ok|okay)[\s,]+)?zero\b(?!-)|零号|(?:录完了|退出旁白|恢复正常对话|停止免打扰)/i;
+
+function isAddressedToZeroTranscript(raw: string): boolean {
+  const clean = normalizeLiveSpeechTranscript(raw);
+  if (!clean) return false;
+  return EXPLICIT_ZERO_ADDRESS_RE.test(clean);
+}
+
+export interface WebRtcNarrationGuardState {
+  listeningMode: VoiceListeningMode;
+  turnAuthorized: boolean;
+  userTurnCompleted: boolean;
+  pendingDrain: boolean;
+}
+
+export function createWebRtcNarrationGuardState(): WebRtcNarrationGuardState {
+  return {
+    listeningMode: 'normal',
+    turnAuthorized: false,
+    userTurnCompleted: false,
+    pendingDrain: false,
+  };
+}
+
+export function isWebRtcNarrationSinkMuted(state: WebRtcNarrationGuardState): boolean {
+  return (
+    state.listeningMode === 'standby' ||
+    (state.listeningMode === 'narration_guard' && !state.turnAuthorized)
+  );
+}
+
+export function stepWebRtcNarrationGuard(
+  state: WebRtcNarrationGuardState,
+  event:
+    | { type: 'listening_mode'; mode: VoiceListeningMode; fromClient?: boolean }
+    | { type: 'transcript_input'; text: string; final: boolean }
+    | { type: 'tool_call' }
+    | { type: 'text_input' }
+    | { type: 'transcript_output_final'; playbackActive: boolean }
+    | { type: 'playback_drained' }
+    | { type: 'barge_in' }
+    | { type: 'reset' },
+): void {
+  switch (event.type) {
+    case 'reset': {
+      state.listeningMode = 'normal';
+      state.turnAuthorized = false;
+      state.userTurnCompleted = false;
+      state.pendingDrain = false;
+      return;
+    }
+    case 'listening_mode': {
+      state.listeningMode = event.mode;
+      if (event.mode === 'normal') {
+        state.turnAuthorized = true;
+        state.pendingDrain = false;
+      } else if (event.fromClient) {
+        state.turnAuthorized = false;
+        state.pendingDrain = false;
+      }
+      return;
+    }
+    case 'transcript_input': {
+      if (state.userTurnCompleted) {
+        state.userTurnCompleted = false;
+        state.turnAuthorized = false;
+        state.pendingDrain = false;
+      }
+      if (isAddressedToZeroTranscript(event.text)) {
+        state.turnAuthorized = true;
+      }
+      if (event.final) {
+        state.userTurnCompleted = true;
+      }
+      return;
+    }
+    case 'tool_call':
+    case 'text_input': {
+      state.turnAuthorized = true;
+      state.pendingDrain = false;
+      return;
+    }
+    case 'transcript_output_final': {
+      if (event.playbackActive) {
+        state.pendingDrain = true;
+      } else {
+        state.pendingDrain = false;
+        state.turnAuthorized = false;
+      }
+      return;
+    }
+    case 'playback_drained': {
+      if (state.pendingDrain) {
+        state.pendingDrain = false;
+        state.turnAuthorized = false;
+      }
+      return;
+    }
+    case 'barge_in': {
+      state.pendingDrain = false;
+      state.turnAuthorized = false;
+      return;
+    }
+  }
+}
+
+export function applyWebRtcSinkNarrationMute(
+  sink: WebRtcAudioPlaybackSink | null,
+  muted: boolean,
+  volume: number,
+): void {
+  if (!sink) return;
+  const sinkWithOptionalMute = sink as WebRtcAudioPlaybackSink & {
+    setMuted?: (nextMuted: boolean) => void;
+  };
+  if (typeof sinkWithOptionalMute.setMuted === 'function') {
+    sinkWithOptionalMute.setMuted(muted);
+  }
+  if (sink.audioElement) {
+    sink.audioElement.muted = muted;
+  }
+  sink.setVolume(muted ? 0 : volume);
+}
 
 const LIVE_VOICE_TRANSPORT_STORAGE_KEY = 'hi0.liveVoice.transport';
 
@@ -247,6 +373,8 @@ export interface UseLiveDuplexVoiceResult {
   errorCode: string | null;
   activeModel: string | null;
   activeTransport: LiveVoiceTransportMode | null;
+  listeningMode: VoiceListeningMode;
+  setListeningMode: (mode: VoiceListeningMode, reason?: string) => void;
   preferredVoice: Hi0ClientVoiceId;
   setPreferredVoice: (voice: Hi0ClientVoiceId) => void;
   preferredModel: PreferredLiveVoiceModel;
@@ -821,6 +949,7 @@ export function useLiveDuplexVoice(
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [activeModel, setActiveModel] = useState<string | null>(null);
   const [activeTransport, setActiveTransport] = useState<LiveVoiceTransportMode | null>(null);
+  const [listeningMode, setListeningModeState] = useState<VoiceListeningMode>('normal');
   const [preferredModel, setPreferredModelState] = useState<PreferredLiveVoiceModel>(() =>
     readPersistedLiveVoiceModel(),
   );
@@ -831,6 +960,7 @@ export function useLiveDuplexVoice(
   const transportSupervisorRef = useRef<LiveTransportSupervisor | null>(null);
   const upstreamReadyRef = useRef<boolean>(false);
   const transportModeRef = useRef<LiveVoiceTransportMode>('webrtc');
+  const narrationGuardRef = useRef<WebRtcNarrationGuardState>(createWebRtcNarrationGuardState());
 
   // Primary native Google WebRTC refs
   const webrtcClientRef = useRef<GeminiLiveWebRtcClient | null>(null);
@@ -928,6 +1058,16 @@ export function useLiveDuplexVoice(
       return webrtcSinkRef.current?.sampleSpeakerRms() ?? 0;
     }
     return fallbackSinkRef.current?.sampleSpeakerRms() ?? 0;
+  }, []);
+
+  const syncWebRtcNarrationGuardMute = useCallback(() => {
+    const sink = webrtcSinkRef.current;
+    if (!sink) return;
+    applyWebRtcSinkNarrationMute(
+      sink,
+      isWebRtcNarrationSinkMuted(narrationGuardRef.current),
+      readPersistedLiveVoiceVolume(),
+    );
   }, []);
 
   const clearCaptionFadeTimers = useCallback(() => {
@@ -1038,29 +1178,35 @@ export function useLiveDuplexVoice(
         syncGracefulHangupOnPlaybackTransition(hangupState, true, () => undefined);
         gracefulHangupTimerRef.current = hangupState.timer;
         setStatus((prev) => (prev === 'listening' || prev === 'connecting' ? 'speaking' : prev));
-      } else if (wsRef.current) {
-        setStatus((prev) => (prev === 'speaking' ? 'listening' : prev));
-        setAssistantCaption((prev) => {
-          if (prev && prev.final) {
-            scheduleAssistantFadeTimer(prev.updatedAt, true);
-          }
-          return prev;
-        });
-        const hangupState: GracefulHangupState = {
-          pending: pendingGracefulHangupRef.current,
-          timer: gracefulHangupTimerRef.current,
-        };
-        syncGracefulHangupOnPlaybackTransition(hangupState, false, () => {
-          gracefulHangupTimerRef.current = null;
-          if (pendingGracefulHangupRef.current) {
-            pendingGracefulHangupRef.current = false;
-            stopVoiceRef.current?.();
-          }
-        });
-        gracefulHangupTimerRef.current = hangupState.timer;
+      } else {
+        if (narrationGuardRef.current.pendingDrain) {
+          stepWebRtcNarrationGuard(narrationGuardRef.current, { type: 'playback_drained' });
+          syncWebRtcNarrationGuardMute();
+        }
+        if (wsRef.current) {
+          setStatus((prev) => (prev === 'speaking' ? 'listening' : prev));
+          setAssistantCaption((prev) => {
+            if (prev && prev.final) {
+              scheduleAssistantFadeTimer(prev.updatedAt, true);
+            }
+            return prev;
+          });
+          const hangupState: GracefulHangupState = {
+            pending: pendingGracefulHangupRef.current,
+            timer: gracefulHangupTimerRef.current,
+          };
+          syncGracefulHangupOnPlaybackTransition(hangupState, false, () => {
+            gracefulHangupTimerRef.current = null;
+            if (pendingGracefulHangupRef.current) {
+              pendingGracefulHangupRef.current = false;
+              stopVoiceRef.current?.();
+            }
+          });
+          gracefulHangupTimerRef.current = hangupState.timer;
+        }
       }
     },
-    [scheduleAssistantFadeTimer],
+    [scheduleAssistantFadeTimer, syncWebRtcNarrationGuardMute],
   );
 
   const sendClientAudioDiag = useCallback(
@@ -1310,7 +1456,9 @@ export function useLiveDuplexVoice(
       audioDiagRef.current.enqueuedChunks = 0;
       audioDiagRef.current.bargeInCount = 0;
       clearCaptionFadeTimers();
+      stepWebRtcNarrationGuard(narrationGuardRef.current, { type: 'reset' });
       if (mountedRef.current) {
+        setListeningModeState('normal');
         setRecentToolCall(null);
         setLiveActivityPhase('idle');
       }
@@ -2365,12 +2513,20 @@ export function useLiveDuplexVoice(
               setStatus('listening');
               sendClientAudioDiag('barge_in', 'reason=server_event');
             }
+            stepWebRtcNarrationGuard(narrationGuardRef.current, { type: 'barge_in' });
+            syncWebRtcNarrationGuardMute();
             return;
           }
           case 'transcript.input': {
             const rawInput = typeof msg.text === 'string' ? msg.text : '';
             const isFinal = Boolean(msg.final);
             const cleanFull = normalizeLiveSpeechTranscript(rawInput);
+            stepWebRtcNarrationGuard(narrationGuardRef.current, {
+              type: 'transcript_input',
+              text: rawInput,
+              final: isFinal,
+            });
+            syncWebRtcNarrationGuardMute();
             if (cleanFull) {
               const clearCompletedPrevAssistant = assistantTurnFinalRef.current;
               if (clearCompletedPrevAssistant) {
@@ -2439,6 +2595,16 @@ export function useLiveDuplexVoice(
                 assistantTurnCompletedCount: prev.assistantTurnCompletedCount + 1,
               }));
             }
+            if (isFinal) {
+              const playbackActive =
+                remoteSpeakingRef.current ||
+                Boolean(webrtcSinkRef.current?.isAudiblyPlaying?.());
+              stepWebRtcNarrationGuard(narrationGuardRef.current, {
+                type: 'transcript_output_final',
+                playbackActive,
+              });
+              syncWebRtcNarrationGuardMute();
+            }
             return;
           }
           case 'bootstrap.identity_saved': {
@@ -2461,6 +2627,23 @@ export function useLiveDuplexVoice(
             } else if (msg.patch && typeof msg.patch === 'object' && !Array.isArray(msg.patch)) {
               patchLiveSubtitleStyle(msg.patch as Record<string, unknown>);
             }
+            return;
+          }
+          case 'live.listening_mode': {
+            const rawMode = typeof msg.mode === 'string' ? msg.mode.trim().toLowerCase() : '';
+            const nextMode: VoiceListeningMode =
+              rawMode === 'narration_guard'
+                ? 'narration_guard'
+                : rawMode === 'standby'
+                  ? 'standby'
+                  : 'normal';
+            stepWebRtcNarrationGuard(narrationGuardRef.current, {
+              type: 'listening_mode',
+              mode: nextMode,
+              fromClient: false,
+            });
+            setListeningModeState(nextMode);
+            syncWebRtcNarrationGuardMute();
             return;
           }
           case 'live.voice.changed': {
@@ -2667,6 +2850,8 @@ export function useLiveDuplexVoice(
           }
           case 'tool.call': {
             const now = Date.now();
+            stepWebRtcNarrationGuard(narrationGuardRef.current, { type: 'tool_call' });
+            syncWebRtcNarrationGuardMute();
             const nextStatus: 'started' | 'completed' | 'error' =
               msg.status === 'started'
                 ? 'started'
@@ -2952,6 +3137,7 @@ export function useLiveDuplexVoice(
 
         const webrtcSink = new WebRtcAudioPlaybackSink(readPersistedLiveVoiceVolume());
         webrtcSinkRef.current = webrtcSink;
+        syncWebRtcNarrationGuardMute();
 
         const webrtcClient = new GeminiLiveWebRtcClient({
           mediaStream: stream,
@@ -3066,6 +3252,7 @@ export function useLiveDuplexVoice(
       sessionId,
       status,
       teardownWebRtcPrimaryOnly,
+      syncWebRtcNarrationGuardMute,
       updateAssistantCaption,
       updateUserCaption,
     ],
@@ -3150,9 +3337,36 @@ export function useLiveDuplexVoice(
 
   const togglePreferredModel = useCallback(() => {
     const nextModel: PreferredLiveVoiceModel =
-      preferredModel === 'gemini-live-1' ? 'gemini-live-duplex-1' : 'gemini-live-1';
+      preferredModel === 'gemini-live-duplex-1' ? 'gemini-live-1' : 'gemini-live-duplex-1';
     setPreferredModel(nextModel);
   }, [preferredModel, setPreferredModel]);
+
+  const setListeningMode = useCallback(
+    (mode: VoiceListeningMode, reason?: string) => {
+      stepWebRtcNarrationGuard(narrationGuardRef.current, {
+        type: 'listening_mode',
+        mode,
+        fromClient: true,
+      });
+      setListeningModeState(mode);
+      syncWebRtcNarrationGuardMute();
+      const sock = wsRef.current;
+      if (sock && sock.readyState === WebSocket.OPEN) {
+        try {
+          sock.send(
+            JSON.stringify({
+              type: 'voice.listening_mode',
+              mode,
+              ...(reason ? { reason } : {}),
+            }),
+          );
+        } catch {
+          // Ignore send race
+        }
+      }
+    },
+    [syncWebRtcNarrationGuardMute],
+  );
 
   const toggle = useCallback(() => {
     if (status === 'connecting' || status === 'listening' || status === 'speaking') {
@@ -3205,6 +3419,8 @@ export function useLiveDuplexVoice(
       const clean = text.trim();
       const sock = wsRef.current;
       if (!clean || !sock || sock.readyState !== WebSocket.OPEN) return false;
+      stepWebRtcNarrationGuard(narrationGuardRef.current, { type: 'text_input' });
+      syncWebRtcNarrationGuardMute();
       try {
         sock.send(
           JSON.stringify({
@@ -3224,7 +3440,7 @@ export function useLiveDuplexVoice(
         return false;
       }
     },
-    [],
+    [syncWebRtcNarrationGuardMute],
   );
 
   const setOutputMuted = useCallback((muted: boolean) => {
@@ -3326,6 +3542,8 @@ export function useLiveDuplexVoice(
       errorCode,
       activeModel,
       activeTransport,
+      listeningMode,
+      setListeningMode,
       preferredVoice,
       setPreferredVoice: setPreferredLiveVoice,
       preferredModel,
@@ -3364,6 +3582,7 @@ export function useLiveDuplexVoice(
       liveActivityPhase,
       liveOutput,
       liveSources,
+      listeningMode,
       preferredModel,
       preferredVoice,
       prepareBootstrapAudio,
@@ -3372,6 +3591,7 @@ export function useLiveDuplexVoice(
       sendBootstrapProgress,
       sendBootstrapStageCue,
       sendTextTurn,
+      setListeningMode,
       setOutputMuted,
       setPreferredModel,
       silentMode,

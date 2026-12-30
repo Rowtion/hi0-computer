@@ -1014,12 +1014,16 @@ export function createWorkspacePreviewController(
       const isHtmlResponse = resolved.mimeType.startsWith('text/html');
       const previewSelfOrigin = boundPort !== null ? `http://127.0.0.1:${boundPort}` : "'self'";
       // Security Gate (P1-S5): Confine HTML previews strictly to the isolated preview origin
-      // (blocking host internet egress exfiltration while allowing inline scripts + local assets in opaque sandboxed iframes).
+      // (blocking host internet egress exfiltration while supporting WebGL2/WASM, inline ES modules,
+      // blob workers, AudioContext, Fullscreen, and Pointer Lock in top-level WKWebView or iframes).
       const cspHeader = isHtmlResponse
-        ? `default-src ${previewSelfOrigin} data: blob:; script-src 'unsafe-inline' ${previewSelfOrigin} blob:; style-src 'unsafe-inline' ${previewSelfOrigin}; img-src ${previewSelfOrigin} data: blob:; font-src ${previewSelfOrigin} data:; media-src ${previewSelfOrigin} data: blob:; connect-src ${previewSelfOrigin}; form-action 'none'; object-src 'none'; base-uri 'self'; frame-ancestors ${frameAncestorsList}`
+        ? `default-src ${previewSelfOrigin} data: blob:; script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' ${previewSelfOrigin} blob:; worker-src ${previewSelfOrigin} blob:; style-src 'unsafe-inline' ${previewSelfOrigin}; img-src ${previewSelfOrigin} data: blob:; font-src ${previewSelfOrigin} data:; media-src ${previewSelfOrigin} data: blob:; connect-src ${previewSelfOrigin}; form-action 'none'; object-src 'none'; base-uri 'self'; frame-ancestors ${frameAncestorsList}`
         : extraAncestors.length > 0
           ? `frame-ancestors ${frameAncestorsList}`
           : null;
+      const permissionsPolicyHeader = isHtmlResponse
+        ? 'fullscreen=*, pointer-lock=*, autoplay=*, microphone=(), camera=(), geolocation=()'
+        : null;
 
       const injectQuickLookEscapeBridge =
         method === 'GET' && url.searchParams.get('hi0_ql') === '1' && isHtmlResponse;
@@ -1036,6 +1040,7 @@ export function createWorkspacePreviewController(
         // so sibling assets (images/CSS/JS) require `cross-origin` CORP on this isolated preview port.
         'Cross-Origin-Resource-Policy': 'cross-origin',
         ...(cspHeader ? { 'Content-Security-Policy': cspHeader } : {}),
+        ...(permissionsPolicyHeader ? { 'Permissions-Policy': permissionsPolicyHeader } : {}),
         'X-Robots-Tag': 'noindex',
       });
       if (method === 'HEAD' || !handleToClose) {

@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
+import type { VoiceListeningMode } from '@hi0/protocol';
 import {
   createFxAgent,
   memory,
@@ -138,6 +139,13 @@ export type ManagedDuplexAudioEvent =
       type: 'audio.error';
       sessionId: string;
       error: string;
+      timestamp: number;
+    }
+  | {
+      type: 'live.listening_mode';
+      sessionId: string;
+      mode: VoiceListeningMode;
+      reason?: string;
       timestamp: number;
     };
 

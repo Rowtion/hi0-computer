@@ -427,3 +427,35 @@ public func resolveExternalHubSetting(
         nil
     )
 }
+
+public enum FusionShellMode: String, Equatable, Sendable {
+    case fusion
+    case legacy
+}
+
+/// Resolves whether the desktop shell boots the Native Fusion capsule+window
+/// shell (`.fusion`, default) or falls back to the legacy single-window shell
+/// (`.legacy` when `--legacy-shell` or `HI0_LEGACY_SHELL=1|true|yes` is set).
+public func resolveFusionShellMode(
+    arguments: [String] = CommandLine.arguments,
+    environment: [String: String] = ProcessInfo.processInfo.environment
+) -> FusionShellMode {
+    if arguments.contains("--legacy-shell") {
+        return .legacy
+    }
+    if arguments.contains("--fusion-shell") {
+        return .fusion
+    }
+    if let raw = environment["HI0_LEGACY_SHELL"]?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        .lowercased(),
+       !raw.isEmpty {
+        if raw == "1" || raw == "true" || raw == "yes" || raw == "on" {
+            return .legacy
+        }
+        if raw == "0" || raw == "false" || raw == "no" || raw == "off" {
+            return .fusion
+        }
+    }
+    return .fusion
+}

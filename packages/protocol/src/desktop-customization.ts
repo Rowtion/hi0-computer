@@ -243,3 +243,85 @@ export function sanitizeCustomWidgetHtml(raw: string): string {
     )
     .replace(/url\(\s*(['"]?)\s*(?:https?:|\/\/)[^)]*\)/gi, 'url($1about:blank$1)');
 }
+
+export type DesktopTaskColorSlot = 0 | 1 | 2;
+
+/** Slot 0 = Salt-Lake Cyan (#4FD1D9), Slot 1 = Nebula Blue (#58A0F8), Slot 2 = Lavender Purple (#B084F8). */
+export const DESKTOP_TASK_SLOT_COLORS: readonly [string, string, string] = [
+  '#4FD1D9',
+  '#58A0F8',
+  '#B084F8',
+] as const;
+
+export const MAX_CONCURRENT_BACKGROUND_TASKS = 3;
+
+export type ZeroOrbL2State =
+  | 'listening'
+  | 'narration_guard'
+  | 'speaking'
+  | 'idle'
+  | 'sleep';
+
+export type ZeroOrbL3Override = 'none' | 'needs_you' | 'error';
+
+export type VoiceListeningMode = 'normal' | 'narration_guard' | 'standby';
+
+export interface DesktopLiveTaskSummary {
+  id: string;
+  title: string;
+  slot: DesktopTaskColorSlot;
+  colorHex: string;
+  status: 'running' | 'waiting_human' | 'waiting_question' | 'done' | 'error' | 'cancelled';
+  progress: number;
+  caption: string;
+  activeWindowId: string | null;
+  deliverableUrl: string | null;
+  updatedAt: number;
+}
+
+export interface DesktopAttentionPendingItem {
+  kind: 'needs_you' | 'error';
+  taskId: string;
+  windowId: string | null;
+  reason: string;
+  createdAt: number;
+}
+
+export interface DesktopAttentionState {
+  /** Strictly prioritizes 'needs_you' (#FBBF24) over 'error' (#F06A6A) when both exist. */
+  kind: 'needs_you' | 'error';
+  taskId: string;
+  windowId: string | null;
+  reason: string;
+  pendingItems: DesktopAttentionPendingItem[];
+}
+
+export interface DesktopVoiceState {
+  mode: VoiceListeningMode;
+  phase: ZeroOrbL2State;
+  caption?: string;
+}
+
+export interface DesktopDeliverableUpdate {
+  path: string;
+  relPath: string;
+  previewUrl: string | null;
+  title: string;
+  updatedAt: number;
+}
+
+export interface DesktopCustomizationSnapshot<TUi = unknown> {
+  version: 1;
+  updatedAt: number;
+  orbStyle: AgentOrbStyle;
+  widgets: Array<DesktopWidgetItem<TUi>>;
+}
+
+export interface DesktopEventsPayload<TUi = unknown> {
+  type: 'desktop.updated';
+  state: DesktopCustomizationSnapshot<TUi>;
+  tasks: DesktopLiveTaskSummary[];
+  attention: DesktopAttentionState | null;
+  voice: DesktopVoiceState;
+  deliverableUpdated: DesktopDeliverableUpdate | null;
+}

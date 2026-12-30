@@ -4,12 +4,14 @@ import {
   normalizeRelayProtocol,
   type DesktopCustomizationPatch,
 } from '@hi0/managed-agent';
-import type {
-  ManagedEffortMode,
-  ManagedInputMode,
-  ManagedProviderId,
-  ManagedRelayProtocol,
-  ManagedSessionEvent,
+import {
+  MAX_CONCURRENT_BACKGROUND_TASKS,
+  type DesktopEventsPayload,
+  type ManagedEffortMode,
+  type ManagedInputMode,
+  type ManagedProviderId,
+  type ManagedRelayProtocol,
+  type ManagedSessionEvent,
 } from '@hi0/protocol';
 import {
   isValidManagedEffortMode,
@@ -106,7 +108,7 @@ function sendErrorFromException(
   res: ServerResponse,
   err: unknown,
 ): void {
-  const statusObj = err as { statusCode?: number; message?: string };
+  const statusObj = err as { statusCode?: number; code?: string; message?: string };
   const status =
     typeof statusObj?.statusCode === 'number' &&
     statusObj.statusCode >= 400 &&
@@ -114,6 +116,15 @@ function sendErrorFromException(
       ? statusObj.statusCode
       : 400;
   const message = err instanceof Error ? err.message : String(err);
+  if (statusObj?.code === 'MAX_CONCURRENT_TASKS_REACHED') {
+    sendJson(res, 429, {
+      ok: false,
+      error: message,
+      code: 'MAX_CONCURRENT_TASKS_REACHED',
+      maxConcurrentTasks: MAX_CONCURRENT_BACKGROUND_TASKS,
+    });
+    return;
+  }
   sendJson(res, status, { ok: false, error: message });
 }
 
@@ -223,13 +234,18 @@ export function createManagedAgentRouteController(
       });
       res.flushHeaders?.();
       let closed = false;
-      const pushState = (state: unknown) => {
+      const pushSnapshot = (snapshot: Omit<DesktopEventsPayload, 'type'>) => {
         if (closed || res.writableEnded || res.destroyed) return;
-        res.write(`data: ${JSON.stringify({ type: 'desktop.updated', state })}\n\n`);
+        const payload: DesktopEventsPayload = {
+          type: 'desktop.updated',
+          ...snapshot,
+        };
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
       };
-      pushState(host.getDesktopCustomization());
-      const unsub = host.subscribeDesktopCustomization((nextState) => {
-        pushState(nextState);
+      pushSnapshot(host.getDesktopEventsSnapshot());
+      const unsub = host.subscribeDesktopEvents((payload) => {
+        if (closed || res.writableEnded || res.destroyed) return;
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
       });
       const heartbeat = setInterval(() => {
         if (closed || res.writableEnded || res.destroyed) {
@@ -805,6 +821,26 @@ export function createManagedAgentRouteController(
           };
         }
 
+        if (initialPrompt && initialPrompt.mode !== 'ask') {
+          const activeTasksCount = host
+            .getDesktopEventsSnapshot()
+            .tasks.filter(
+              (t) =>
+                t.status === 'running' ||
+                t.status === 'waiting_human' ||
+                t.status === 'waiting_question',
+            ).length;
+          if (activeTasksCount >= MAX_CONCURRENT_BACKGROUND_TASKS) {
+            sendJson(res, 429, {
+              ok: false,
+              error: `Maximum concurrent background tasks (${MAX_CONCURRENT_BACKGROUND_TASKS}) reached.`,
+              code: 'MAX_CONCURRENT_TASKS_REACHED',
+              maxConcurrentTasks: MAX_CONCURRENT_BACKGROUND_TASKS,
+            });
+            return true;
+          }
+        }
+
         const session = host.createSession({
           ...(typeof body.title === 'string' ? { title: body.title } : {}),
           ...(typeof body.agentId === 'string' ? { agentId: body.agentId } : {}),
@@ -813,27 +849,37 @@ export function createManagedAgentRouteController(
         });
 
         if (initialPrompt) {
-          const submitted = await host.submitInput(session.id, initialPrompt.text, {
-            mode: initialPrompt.mode,
-            ...(initialPrompt.images ? { images: initialPrompt.images } : {}),
-            ...(initialPrompt.autoRouteAsk ? { autoRouteAsk: true } : {}),
-            ...(initialPrompt.includeStageFrame !== undefined
-              ? { includeStageFrame: initialPrompt.includeStageFrame }
-              : {}),
-          });
-          sendJson(res, 201, { ok: true, ...submitted });
-          return true;
+          try {
+            const submitted = await host.submitInput(session.id, initialPrompt.text, {
+              mode: initialPrompt.mode,
+              ...(initialPrompt.images ? { images: initialPrompt.images } : {}),
+              ...(initialPrompt.autoRouteAsk ? { autoRouteAsk: true } : {}),
+              ...(initialPrompt.includeStageFrame !== undefined
+                ? { includeStageFrame: initialPrompt.includeStageFrame }
+                : {}),
+            });
+            sendJson(res, 201, { ok: true, ...submitted });
+            return true;
+          } catch (err) {
+            await host.deleteSession(session.id).catch(() => undefined);
+            throw err;
+          }
         }
 
         if (initialAsk) {
-          const asked = await host.askSession(session.id, initialAsk.question, {
-            ...(initialAsk.images ? { images: initialAsk.images } : {}),
-            ...(initialAsk.includeStageFrame !== undefined
-              ? { includeStageFrame: initialAsk.includeStageFrame }
-              : {}),
-          });
-          sendJson(res, 201, { ...asked, ok: true });
-          return true;
+          try {
+            const asked = await host.askSession(session.id, initialAsk.question, {
+              ...(initialAsk.images ? { images: initialAsk.images } : {}),
+              ...(initialAsk.includeStageFrame !== undefined
+                ? { includeStageFrame: initialAsk.includeStageFrame }
+                : {}),
+            });
+            sendJson(res, 201, { ...asked, ok: true });
+            return true;
+          } catch (err) {
+            await host.deleteSession(session.id).catch(() => undefined);
+            throw err;
+          }
         }
 
         sendJson(res, 201, { ok: true, session });

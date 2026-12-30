@@ -68,15 +68,34 @@ RESOURCES_DIR="$APP_DIR/Contents/Resources"
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
+BUILD_TMP="$(mktemp -d "${TMPDIR:-/tmp}/hi0-swift-build.XXXXXX")"
+trap 'rm -rf "$BUILD_TMP"' EXIT
+
+swiftc -O -wmo -target arm64-apple-macosx15.0 \
+  -module-name FusionCore \
+  -emit-module -emit-module-path "$BUILD_TMP/FusionCore.swiftmodule" \
+  -emit-object -parse-as-library \
+  "$ROOT_DIR/apps/mac-shell/Sources/FusionCore/"*.swift \
+  -o "$BUILD_TMP/FusionCore.o"
+
 swiftc -O -target arm64-apple-macosx15.0 \
+  -I "$BUILD_TMP" \
   -framework Cocoa \
   -framework WebKit \
   -framework AVFoundation \
   -framework Security \
+  -framework Speech \
+  -framework Carbon \
+  -framework IOKit \
+  "$BUILD_TMP/FusionCore.o" \
+  "$ROOT_DIR/apps/mac-shell/Sources/Hi0Fusion/"*.swift \
   "$ROOT_DIR/apps/mac-shell/Sources/MacShellCore/"*.swift \
   "$ROOT_DIR/apps/mac-shell/Sources/LifecycleGuards.swift" \
   "$ROOT_DIR/apps/mac-shell/Sources/main.swift" \
   -o "$MACOS_DIR/Hi0"
+
+rm -rf "$BUILD_TMP"
+trap - EXIT
 
 if [[ -f "$ROOT_DIR/apps/mac-shell/Resources/AppIcon.icns" ]]; then
   cp "$ROOT_DIR/apps/mac-shell/Resources/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
@@ -365,7 +384,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Hi0 uses your microphone only when you turn on Live Duplex Voice.</string>
+  <string>Hi0 uses your microphone for on-device wake-word listening and Live Duplex Voice.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>Hi0 uses on-device speech recognition to detect your wake word locally without sending audio to the cloud.</string>
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsLocalNetworking</key>
@@ -381,14 +402,17 @@ STRINGS_DISPLAY_NAME="$(strings_escape "$APP_DISPLAY_NAME")"
 for loc in en zh-Hans; do
   mkdir -p "$RESOURCES_DIR/${loc}.lproj"
   if [[ "$loc" == "zh-Hans" ]]; then
-    MIC_USAGE_DESC="仅在你主动开启实时全双工语音时使用麦克风。"
+    MIC_USAGE_DESC="仅在你启用本地唤醒词或实时全双工语音时使用麦克风。"
+    SPEECH_USAGE_DESC="Hi0 仅在本地离线识别唤醒词，不会将任何音频发送到云端。"
   else
-    MIC_USAGE_DESC="Hi0 uses your microphone only when you turn on Live Duplex Voice."
+    MIC_USAGE_DESC="Hi0 uses your microphone for on-device wake-word listening and Live Duplex Voice."
+    SPEECH_USAGE_DESC="Hi0 uses on-device speech recognition to detect your wake word locally without sending audio to the cloud."
   fi
   cat > "$RESOURCES_DIR/${loc}.lproj/InfoPlist.strings" <<STRINGS
 "CFBundleDisplayName" = "${STRINGS_DISPLAY_NAME}";
 "CFBundleName" = "${STRINGS_DISPLAY_NAME}";
 "NSMicrophoneUsageDescription" = "${MIC_USAGE_DESC}";
+"NSSpeechRecognitionUsageDescription" = "${SPEECH_USAGE_DESC}";
 STRINGS
 done
 

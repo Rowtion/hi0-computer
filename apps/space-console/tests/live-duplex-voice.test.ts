@@ -2027,7 +2027,7 @@ test('live-mic-capture worklet: 8kHz upsampling, 48kHz downsampling, and full-fr
   }
 });
 
-test('live-pcm-player worklet: underrun grace window, <25ms tail draining, and instant barge-in flush', async () => {
+test('live-pcm-player worklet: 140ms-240ms adaptive pre-buffer, underrun grace window, 160ms short-tail draining, and instant barge-in flush', async () => {
   const { registered, posted } = await loadWorkletProcessor(
     '../public/worklets/live-pcm-player.js',
     48_000,
@@ -2043,12 +2043,18 @@ test('live-pcm-player worklet: underrun grace window, <25ms tail draining, and i
       .filter((m) => m.type === 'state')
       .map((m) => ({ type: m.type, playing: m.playing }));
 
-  // 1. Enqueue 30ms @ 48 kHz (1440 samples > 1200 start threshold) -> starts playing
+  // 1. Sub-threshold (50ms = 2400 samples < 6720 / 140ms) stays buffered on quantum 1, then 150ms total (>= 6720) starts playing
   proc.port.onmessage?.({
-    data: { type: 'pcm', samples: new Float32Array(1440).fill(0.4), sampleRateHz: 48_000 },
+    data: { type: 'pcm', samples: new Float32Array(2400).fill(0.4), sampleRateHz: 48_000 },
   });
   const out = new Float32Array(128);
-  for (let q = 0; q < 12; q += 1) {
+  proc.process([], [[out]]);
+  assert.deepEqual(stateEvents(), [], 'Audio below 140ms pre-buffer must stay buffered on quantum 1');
+
+  proc.port.onmessage?.({
+    data: { type: 'pcm', samples: new Float32Array(4800).fill(0.4), sampleRateHz: 48_000 },
+  });
+  for (let q = 0; q < 57; q += 1) {
     proc.process([], [[out]]);
   }
   assert.deepEqual(stateEvents(), [{ type: 'state', playing: true }]);
@@ -2063,7 +2069,7 @@ test('live-pcm-player worklet: underrun grace window, <25ms tail draining, and i
     'Brief underrun inside grace window must keep playing=true',
   );
 
-  // 3. Tiny 5ms tail (240 samples < 1200 startThreshold) arrives during grace window -> drains immediately!
+  // 3. Tiny 5ms tail (240 samples < 6720 startThreshold) arrives during grace window -> drains immediately!
   proc.port.onmessage?.({
     data: { type: 'pcm', samples: new Float32Array(240).fill(0.3), sampleRateHz: 48_000 },
   });
@@ -2083,20 +2089,20 @@ test('live-pcm-player worklet: underrun grace window, <25ms tail draining, and i
     { type: 'state', playing: false },
   ]);
 
-  // 5. Short <25ms ending arriving while stopped drains after short wait instead of staying trapped
+  // 5. Short <140ms ending arriving while stopped drains after 160ms wait instead of staying trapped
   proc.port.onmessage?.({
     data: { type: 'pcm', samples: new Float32Array(300).fill(0.25), sampleRateHz: 48_000 },
   });
   let shortTailEnergy = 0;
-  for (let q = 0; q < 20; q += 1) {
+  for (let q = 0; q < 80; q += 1) {
     proc.process([], [[out]]);
     for (let i = 0; i < out.length; i += 1) shortTailEnergy += Math.abs(out[i] ?? 0);
   }
-  assert.ok(shortTailEnergy > 10, 'Short <25ms tail must drain instead of remaining stranded');
+  assert.ok(shortTailEnergy > 10, 'Short tail must drain after 160ms wait instead of remaining stranded');
 
-  // 6. Instant 0ms barge-in flush still stops playback immediately
+  // 6. Instant 0ms barge-in flush still stops playback immediately once >= 240ms adaptive ceiling is buffered
   proc.port.onmessage?.({
-    data: { type: 'pcm', samples: new Float32Array(2400).fill(0.5), sampleRateHz: 48_000 },
+    data: { type: 'pcm', samples: new Float32Array(12_000).fill(0.5), sampleRateHz: 48_000 },
   });
   proc.process([], [[out]]);
   const beforeFlushCount = stateEvents().length;
@@ -2623,4 +2629,111 @@ test('WebRtcPreRollAudioBridge.commitToSender restores raw mic track via safety 
   bridge2.dispose();
   await new Promise((r) => setTimeout(r, 100));
   assert.equal(disposedReplaced.length, 0, 'dispose() must clear replay safety timer');
+});
+
+test('useLiveDuplexVoice WebRTC narration_guard mutes unaddressed turns, unmutes on addressed turns, and holds unmuted across transcript.output final until playback drains', async () => {
+  const {
+    applyWebRtcSinkNarrationMute,
+    createWebRtcNarrationGuardState,
+    isWebRtcNarrationSinkMuted,
+    stepWebRtcNarrationGuard,
+  } = await import('../src/managed-agent/useLiveDuplexVoice');
+  const { WebRtcAudioPlaybackSink } = await import('../src/managed-agent/live-audio-output');
+
+  const fakeAudioEl = {
+    volume: 0.9,
+    muted: false,
+    srcObject: null as unknown,
+    play: () => Promise.resolve(),
+    pause: () => undefined,
+    remove: () => undefined,
+  };
+  const sink = new WebRtcAudioPlaybackSink(0.9);
+  (sink as unknown as { audioEl: typeof fakeAudioEl }).audioEl = fakeAudioEl;
+
+  const state = createWebRtcNarrationGuardState();
+  const syncSink = () =>
+    applyWebRtcSinkNarrationMute(sink, isWebRtcNarrationSinkMuted(state), 0.9);
+
+  // 1. Entering narration_guard via client call immediately mutes WebRTC <audio> sink
+  stepWebRtcNarrationGuard(state, {
+    type: 'listening_mode',
+    mode: 'narration_guard',
+    fromClient: true,
+  });
+  syncSink();
+  assert.equal(isWebRtcNarrationSinkMuted(state), true);
+  assert.equal(fakeAudioEl.muted, true);
+  assert.equal(fakeAudioEl.volume, 0);
+
+  // 2. Unaddressed narration keeps WebRTC sink muted
+  stepWebRtcNarrationGuard(state, {
+    type: 'transcript_input',
+    text: '大家好，欢迎来到今天的演示',
+    final: true,
+  });
+  syncSink();
+  assert.equal(isWebRtcNarrationSinkMuted(state), true);
+  assert.equal(fakeAudioEl.muted, true);
+
+  // 3. Addressed turn ("Hi Zero") immediately unmutes sink
+  stepWebRtcNarrationGuard(state, {
+    type: 'transcript_input',
+    text: 'Hi Zero, summarize the screen',
+    final: true,
+  });
+  syncSink();
+  assert.equal(isWebRtcNarrationSinkMuted(state), false);
+  assert.equal(fakeAudioEl.muted, false);
+  assert.equal(fakeAudioEl.volume, 0.9);
+
+  // 4. transcript.output (final: true) arriving WHILE remote WebRTC playback is still active must NOT cut off reply
+  stepWebRtcNarrationGuard(state, {
+    type: 'transcript_output_final',
+    playbackActive: true,
+  });
+  syncSink();
+  assert.equal(
+    isWebRtcNarrationSinkMuted(state),
+    false,
+    'WebRTC sink must stay unmuted while NetEQ playback is still draining after transcript.output final',
+  );
+  assert.equal(fakeAudioEl.muted, false);
+  assert.equal(fakeAudioEl.volume, 0.9);
+
+  // 5. Once NetEQ playback drains (handlePlaybackActiveTransition(false)), sink re-mutes cleanly
+  stepWebRtcNarrationGuard(state, { type: 'playback_drained' });
+  syncSink();
+  assert.equal(isWebRtcNarrationSinkMuted(state), true);
+  assert.equal(fakeAudioEl.muted, true);
+  assert.equal(fakeAudioEl.volume, 0);
+
+  // 6. If transcript_output_final arrives when NO playback is active, sink re-mutes immediately
+  stepWebRtcNarrationGuard(state, {
+    type: 'transcript_input',
+    text: '零号',
+    final: true,
+  });
+  syncSink();
+  assert.equal(isWebRtcNarrationSinkMuted(state), false);
+  stepWebRtcNarrationGuard(state, {
+    type: 'transcript_output_final',
+    playbackActive: false,
+  });
+  syncSink();
+  assert.equal(isWebRtcNarrationSinkMuted(state), true);
+  assert.equal(fakeAudioEl.muted, true);
+
+  // 7. Switching back to normal restores unmuted playback
+  stepWebRtcNarrationGuard(state, {
+    type: 'listening_mode',
+    mode: 'normal',
+    fromClient: true,
+  });
+  syncSink();
+  assert.equal(isWebRtcNarrationSinkMuted(state), false);
+  assert.equal(fakeAudioEl.muted, false);
+  assert.equal(fakeAudioEl.volume, 0.9);
+
+  sink.dispose();
 });

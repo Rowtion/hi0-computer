@@ -732,3 +732,68 @@ export function matchInstantLiveSystemReflex(
 
   return null;
 }
+
+const INSTANT_NARRATION_GUARD_ENTER_RE =
+  /(?:旁白免打扰|旁白模式|开启旁白|进入旁白|仅点名响应|录(?:制)?[^\n]{0,20}(?:演示|视频)[^\n]{0,24}(?:不要|别|勿)[^\n]{0,22}(?:打断|插嘴|插话|出声)|(?:不要|别|勿)[^\n]{0,18}(?:说|讲)?旁白[^\n]{0,16}(?:打断|插嘴|插话|出声)|(?:说|讲)旁白[^\n]{0,22}(?:不要|别|勿)[^\n]{0,12}(?:打断|插嘴|插话|出声)|给观众(?:说|讲|听)[^\n]{0,22}(?:不要|别|勿)[^\n]{0,12}(?:打断|插嘴|插话|出声)|(?:narration\s*guard|addressed[\s-]*only(?:\s+mode)?|recording\s+a\s+(?:demo|video)[^\n]{0,40}(?:don'?t|do\s+not)\s+interrupt|(?:don'?t|do\s+not)\s+interrupt[^\n]{0,36}(?:narrat|audience)))/i;
+
+const INSTANT_NARRATION_GUARD_EXIT_RE =
+  /(?:录(?:制)?(?:完了|结束了|完成)|演示结束|退出旁白|关闭旁白|取消旁白|恢复正常(?:对话|聊天|模式)?|可以正常(?:聊天|对话|说话)了|\b(?:exit\s+narration|done\s+recording|recording\s+(?:is\s+)?(?:over|done|finished)|back\s+to\s+normal)\b)/i;
+
+const INSTANT_STANDBY_ENTER_RE =
+  /(?:先藏起来|藏起来吧|先隐藏(?:起来)?|隐身待命|进入待机|去休息吧|先休息吧|退下吧|\b(?:hide\s+yourself|go\s+to\s+standby|enter\s+standby|go\s+hide)\b)/i;
+
+/**
+ * Deterministic sub-millisecond fast-reflex for Zero's voice listening modes
+ * (`narration_guard`, `normal`, `standby`).
+ *
+ * `gemini-live-duplex-1` occasionally agrees verbally ("你说旁白的时候我肯定不插话")
+ * while dropping or delaying the `set_voice_listening_mode` tool call. Arming the
+ * server-side gate immediately on unambiguous spoken commands guarantees 0-interruption
+ * narration protection and instant orb UI synchronization, while cloud tool calls
+ * remain idempotently deduplicated.
+ */
+export function matchInstantListeningModeReflex(
+  rawTranscript: string,
+  options?: { currentMode?: 'normal' | 'narration_guard' | 'standby'; final?: boolean },
+): { mode: 'normal' | 'narration_guard' | 'standby'; reason: string } | null {
+  const clean = rawTranscript.replace(/\s+/g, ' ').trim();
+  if (clean.length < 3) return null;
+  const compactZh = clean.replace(/\s+/g, '');
+  const currentMode = options?.currentMode ?? 'normal';
+
+  if (
+    currentMode !== 'narration_guard' &&
+    (INSTANT_NARRATION_GUARD_ENTER_RE.test(clean) ||
+      INSTANT_NARRATION_GUARD_ENTER_RE.test(compactZh))
+  ) {
+    return {
+      mode: 'narration_guard',
+      reason: 'Local fast-reflex: user requested narration guard',
+    };
+  }
+
+  if (
+    options?.final &&
+    currentMode === 'narration_guard' &&
+    (INSTANT_NARRATION_GUARD_EXIT_RE.test(clean) ||
+      INSTANT_NARRATION_GUARD_EXIT_RE.test(compactZh))
+  ) {
+    return {
+      mode: 'normal',
+      reason: 'Local fast-reflex: user exited narration guard',
+    };
+  }
+
+  if (
+    options?.final &&
+    currentMode !== 'standby' &&
+    (INSTANT_STANDBY_ENTER_RE.test(clean) || INSTANT_STANDBY_ENTER_RE.test(compactZh))
+  ) {
+    return {
+      mode: 'standby',
+      reason: 'Local fast-reflex: user requested standby hide',
+    };
+  }
+
+  return null;
+}

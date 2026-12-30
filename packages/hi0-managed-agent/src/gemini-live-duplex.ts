@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import type { VoiceListeningMode } from '@hi0/protocol';
 import {
   formatLiveExecutionSnapshot,
   type ManagedDuplexAudioAttachOptions,
@@ -370,7 +371,7 @@ export interface GeminiLiveDuplexTransportOptions {
   ) => GeminiLiveDuplexCredentials | Promise<GeminiLiveDuplexCredentials>;
   /** Asynchronous bridge to `ManagedAgentHost` for worker dispatch, steering, and cancellation. */
   workerBridge?: GeminiLiveWorkerBridge;
-  /** Preferred primary model (defaults to `'gemini-live-1'`). */
+  /** Preferred primary model (defaults to `'gemini-live-duplex-1'`). */
   model?: string;
   /** Force `'interactions_live'` or `'bidi'`, or `'auto'` (default: `'auto'`). */
   preferredMode?: 'auto' | GeminiLiveWireProtocolMode;
@@ -527,9 +528,21 @@ export class StreamingLiveTranscriptSanitizer {
   }
 }
 
+export const CONTRADICTORY_ACTION_REFUSAL_RE =
+  /(?:我(?:暂时|目前)?(?:无法|不能|没法|做不到|没办法)(?:直接)?(?:执行|操作|控制|打开|查看|访问|看到|更改|修改|点击|玩|重开)|(?:看不到|看不了)(?:你?的)?(?:屏幕|画面|网页|桌面|内容)?|(?:需要|请)你(?:自己|手动)(?:打开|操作|更改|修改|点击|按)|I\s+(?:can'?t|cannot|am\s+unable\s+to|don'?t\s+have\s+(?:access|the\s+ability)\s+to)\s+(?:directly\s+)?(?:execute|perform|control|open|see|view|access|change|modify|click|play|restart|do\s+that)|you(?:'ll|\s+will)?\s+(?:want|need|have)\s+to\s+(?:open|change|modify|do|press|click))/i;
+
+const EXPLICIT_ZERO_ADDRESS_RE =
+  /(?<!-)\b(?:(?:hi|hey|ok|okay)[\s,]+)?zero\b(?!-)|零号|(?:录完了|退出旁白|恢复正常对话|停止免打扰)/i;
+
+export function isExplicitlyAddressedToZero(transcript: string): boolean {
+  const clean = sanitizeLiveTranscriptText(transcript, { trim: true });
+  if (!clean) return false;
+  return EXPLICIT_ZERO_ADDRESS_RE.test(clean);
+}
+
 export const LIVE_VOICE_SYSTEM_INSTRUCTION = [
-  'You are Hi0 in Hi0 Computer. Reply concisely in the user’s spoken language.',
-  'Solve requests resourcefully and ground claims in tool results; cue before slow tools, open pages with open_url_or_app, and save nicknames or preferences via remember_preference.',
+  'You are Zero in Hi0 Computer. Match the user’s spoken language concisely—never use customer-support phrases ("很高兴为你服务"/"请问有什么可以帮您"/"有什么我可以帮你的").',
+  'Solve requests resourcefully with tools and ground claims in tool results; use set_voice_listening_mode for narration_guard/standby/normal.',
 ].join('\n');
 
 export const DEFAULT_BOOTSTRAP_AGENT_NAME = 'Zero';
@@ -963,6 +976,26 @@ const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
       required: ['action', 'fact'],
     },
   },
+  {
+    name: 'set_voice_listening_mode',
+    description:
+      'Switch Zero’s listening mode: "narration_guard" when the user is recording a demo or narrating aloud and only wants replies when explicitly addressed ("Zero" / "Hi Zero" / "零号"), "standby" when asked to rest/hide, or "normal" to resume regular full-duplex conversation.',
+    parameters: {
+      type: 'object',
+      properties: {
+        mode: {
+          type: 'string',
+          enum: ['normal', 'narration_guard', 'standby'],
+          description: 'Target voice listening mode.',
+        },
+        reason: {
+          type: 'string',
+          description: 'Optional brief reason for the mode transition.',
+        },
+      },
+      required: ['mode'],
+    },
+  },
 ];
 
 function toWsOriginAndBasePath(rawBaseUrl?: string): { wsOrigin: string; basePath: string } {
@@ -1029,7 +1062,7 @@ export function normalizeBidiModelName(model: string): string {
 
 export function stripInteractionsModelPrefix(model: string): string {
   const clean = model.trim();
-  if (!clean) return GEMINI_LIVE_MULTILINGUAL_MODEL;
+  if (!clean) return GEMINI_LIVE_DUPLEX_DEFAULT_MODEL;
   return clean.startsWith('models/') ? clean.slice('models/'.length) : clean;
 }
 
@@ -1275,7 +1308,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   private activeMode: GeminiLiveWireProtocolMode = 'interactions_live';
   private activeTransportKind: 'websocket' | 'webrtc' = 'websocket';
   private externalEventSender: ((payload: Record<string, unknown>) => boolean) | null = null;
-  private activeModel: string = GEMINI_LIVE_MULTILINGUAL_MODEL;
+  private activeModel: string = GEMINI_LIVE_DUPLEX_DEFAULT_MODEL;
   private interactionId: string | null = null;
   private lifecycleState: GeminiLiveTransportLifecycleState = 'idle';
   private closedEventEmitted = false;
@@ -1302,6 +1335,27 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   private bidiModelQueryId = '';
   private activeVisualOutput: LiveVisualOutputPayload | null = null;
   private abortCleanup: (() => void) | null = null;
+  private voiceListeningMode: VoiceListeningMode = 'normal';
+  private currentTurnAddressedToZero = false;
+  private currentTurnHasToolCall = false;
+  private currentTurnFromDirectText = false;
+  private currentTurnRefusalInterrupted = false;
+  private currentTurnModelText = '';
+  private modelAudioActive = false;
+  private modelTranscriptActive = false;
+  private modelTurnStartedThisTurn = false;
+  private turnGatingResetBySpeechStart = false;
+  private readonly pendingGuardAudioFrames: Array<{
+    sessionId: string;
+    frame: ManagedPcmAudioFrame;
+  }> = [];
+  private readonly pendingGuardTranscriptDeltas: Array<{
+    sessionId: string;
+    queryId?: string;
+    delta: string;
+    final: boolean;
+    timestamp: number;
+  }> = [];
 
   constructor(options: GeminiLiveDuplexTransportOptions, id?: string) {
     this.options = options;
@@ -1456,7 +1510,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     if (clean && /gemini-live/i.test(clean)) {
       return stripInteractionsModelPrefix(clean);
     }
-    return GEMINI_LIVE_MULTILINGUAL_MODEL;
+    return GEMINI_LIVE_DUPLEX_DEFAULT_MODEL;
   }
 
   private buildVoiceSwitchConfirmPrompt(voiceName: string, userTranscript?: string): string {
@@ -1875,7 +1929,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       const primaryModel =
         requestedModel && /gemini-live/i.test(requestedModel)
           ? stripInteractionsModelPrefix(requestedModel)
-          : GEMINI_LIVE_MULTILINGUAL_MODEL;
+          : GEMINI_LIVE_DUPLEX_DEFAULT_MODEL;
       candidates.push({ mode: 'interactions_live', model: primaryModel });
     }
 
@@ -2923,6 +2977,188 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
   }
 
+  get listeningMode(): VoiceListeningMode {
+    return this.voiceListeningMode;
+  }
+
+  setVoiceListeningMode(
+    mode: VoiceListeningMode,
+    reason?: string,
+    options?: { allowCurrentTurnResponse?: boolean },
+  ): void {
+    const cleanReason = reason ? redactSecrets(reason).trim().slice(0, 160) : undefined;
+    const prevMode = this.voiceListeningMode;
+    if (prevMode === mode) {
+      if (options?.allowCurrentTurnResponse) {
+        this.currentTurnAddressedToZero = true;
+        this.authorizeCurrentTurnAndFlush();
+      }
+      return;
+    }
+    this.voiceListeningMode = mode;
+    const sessionId = this.attachedOptions?.sessionId ?? '';
+    if (mode === 'narration_guard' && options?.allowCurrentTurnResponse) {
+      this.currentTurnAddressedToZero = true;
+      this.authorizeCurrentTurnAndFlush();
+    } else if (prevMode === 'narration_guard' && mode !== 'narration_guard') {
+      if (mode === 'normal') {
+        this.authorizeCurrentTurnAndFlush();
+      } else {
+        this.pendingGuardAudioFrames.length = 0;
+        this.pendingGuardTranscriptDeltas.length = 0;
+      }
+    }
+    this.emit({
+      type: 'live.listening_mode',
+      sessionId,
+      mode,
+      ...(cleanReason ? { reason: cleanReason } : {}),
+      timestamp: Date.now(),
+    });
+  }
+
+  private isTurnAuthorizedInNarrationGuard(): boolean {
+    return (
+      this.voiceListeningMode !== 'narration_guard' ||
+      this.currentTurnAddressedToZero ||
+      this.currentTurnHasToolCall ||
+      this.currentTurnFromDirectText
+    );
+  }
+
+  private flushPendingGuardBuffers(): void {
+    if (this.currentTurnRefusalInterrupted) {
+      this.pendingGuardAudioFrames.length = 0;
+      this.pendingGuardTranscriptDeltas.length = 0;
+      return;
+    }
+    if (this.pendingGuardAudioFrames.length > 0) {
+      const frames = this.pendingGuardAudioFrames.splice(0, this.pendingGuardAudioFrames.length);
+      for (const item of frames) {
+        this.emit({
+          type: 'audio.output',
+          sessionId: item.sessionId,
+          frame: item.frame,
+        });
+      }
+    }
+    if (this.pendingGuardTranscriptDeltas.length > 0) {
+      const deltas = this.pendingGuardTranscriptDeltas.splice(
+        0,
+        this.pendingGuardTranscriptDeltas.length,
+      );
+      for (const item of deltas) {
+        this.emit({
+          type: 'audio.transcript.output',
+          sessionId: item.sessionId,
+          ...(item.queryId ? { queryId: item.queryId } : {}),
+          delta: item.delta,
+          final: item.final,
+          timestamp: item.timestamp,
+        });
+      }
+    }
+  }
+
+  private authorizeCurrentTurnAndFlush(): void {
+    if (this.isTurnAuthorizedInNarrationGuard()) {
+      this.flushPendingGuardBuffers();
+    }
+  }
+
+  private resetTurnGatingState(): void {
+    this.pendingGuardAudioFrames.length = 0;
+    this.pendingGuardTranscriptDeltas.length = 0;
+    this.currentTurnAddressedToZero = false;
+    this.currentTurnHasToolCall = false;
+    this.currentTurnFromDirectText = false;
+    this.currentTurnRefusalInterrupted = false;
+    this.currentTurnModelText = '';
+    this.modelAudioActive = false;
+    this.modelTranscriptActive = false;
+    this.modelTurnStartedThisTurn = false;
+  }
+
+  private finishModelTurnGating(): void {
+    if (this.isTurnAuthorizedInNarrationGuard() && !this.currentTurnRefusalInterrupted) {
+      this.flushPendingGuardBuffers();
+    }
+    this.resetTurnGatingState();
+  }
+
+  private checkContradictoryRefusalGuard(sessionId: string, deltaText: string): boolean {
+    if (!deltaText || this.currentTurnRefusalInterrupted) return false;
+    this.currentTurnModelText += deltaText;
+    if (
+      this.getEffectiveLiveStageTools().length > 0 &&
+      CONTRADICTORY_ACTION_REFUSAL_RE.test(this.currentTurnModelText)
+    ) {
+      const hadEmittedOutput =
+        this.voiceListeningMode !== 'narration_guard' ||
+        this.isTurnAuthorizedInNarrationGuard();
+      this.currentTurnRefusalInterrupted = true;
+      this.pendingGuardAudioFrames.length = 0;
+      this.pendingGuardTranscriptDeltas.length = 0;
+      this.transcripts.clear();
+      this.bidiModelTranscriptBuf = '';
+      this.bidiModelQueryId = '';
+      if (hadEmittedOutput) {
+        this.emitDedupedBargeIn(sessionId);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  private emitOrBufferModelAudio(sessionId: string, frame: ManagedPcmAudioFrame): void {
+    if (this.currentTurnRefusalInterrupted) return;
+    this.modelTurnStartedThisTurn = true;
+    if (!this.isTurnAuthorizedInNarrationGuard()) {
+      if (this.pendingGuardAudioFrames.length < 750) {
+        this.pendingGuardAudioFrames.push({ sessionId, frame });
+      }
+      return;
+    }
+    this.emit({
+      type: 'audio.output',
+      sessionId,
+      frame,
+    });
+  }
+
+  private emitOrBufferModelTranscript(
+    sessionId: string,
+    item: {
+      queryId?: string;
+      delta: string;
+      final: boolean;
+      timestamp: number;
+    },
+  ): void {
+    if (this.currentTurnRefusalInterrupted) return;
+    this.modelTurnStartedThisTurn = true;
+    if (!this.isTurnAuthorizedInNarrationGuard()) {
+      if (this.pendingGuardTranscriptDeltas.length < 1_000) {
+        this.pendingGuardTranscriptDeltas.push({
+          sessionId,
+          ...(item.queryId ? { queryId: item.queryId } : {}),
+          delta: item.delta,
+          final: item.final,
+          timestamp: item.timestamp,
+        });
+      }
+      return;
+    }
+    this.emit({
+      type: 'audio.transcript.output',
+      sessionId,
+      ...(item.queryId ? { queryId: item.queryId } : {}),
+      delta: item.delta,
+      final: item.final,
+      timestamp: item.timestamp,
+    });
+  }
+
   /**
    * Sends a user-typed text turn into the active Gemini Live session (used for silent/typing
    * replies during first-boot voice awakening or hybrid voice+text turns).
@@ -2930,11 +3166,15 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   sendUserTextTurn(text: string): boolean {
     const clean = redactSecrets(text).replace(/\s+/g, ' ').trim();
     if (!clean) return false;
+    this.currentTurnFromDirectText = true;
+    this.authorizeCurrentTurnAndFlush();
     return this.notifySystemEvent(clean);
   }
 
   interruptOutput(): void {
     const sessionId = this.attachedOptions?.sessionId;
+    this.resetTurnGatingState();
+    this.turnGatingResetBySpeechStart = false;
     if (!sessionId) return;
     this.emit({
       type: 'audio.barge_in',
@@ -2957,7 +3197,31 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       return;
     }
 
+    if (
+      eventType === 'speech_start' ||
+      eventType === 'input.speech.start' ||
+      eventType === 'vad.speech_start'
+    ) {
+      this.resetTurnGatingState();
+      this.turnGatingResetBySpeechStart = true;
+      return;
+    }
+
+    if (
+      eventType === 'turn_complete' ||
+      eventType === 'interaction.turn_complete' ||
+      eventType === 'output.turn.complete'
+    ) {
+      this.modelAudioActive = false;
+      this.modelTranscriptActive = false;
+      this.turnGatingResetBySpeechStart = false;
+      this.finishModelTurnGating();
+      return;
+    }
+
     if (eventType === 'output.audio.start') {
+      this.modelAudioActive = true;
+      this.modelTurnStartedThisTurn = true;
       this.currentOutputSampleRateHz = parseSampleRateFromMimeType(
         msg.mime_type,
         GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
@@ -2966,6 +3230,10 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
 
     if (eventType === 'output.audio.stop') {
+      this.modelAudioActive = false;
+      if (!this.modelTranscriptActive) {
+        this.finishModelTurnGating();
+      }
       return;
     }
 
@@ -2976,15 +3244,11 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
           typeof msg.mime_type === 'string'
             ? parseSampleRateFromMimeType(msg.mime_type, this.currentOutputSampleRateHz)
             : this.currentOutputSampleRateHz;
-        this.emit({
-          type: 'audio.output',
-          sessionId,
-          frame: {
-            pcm16: data,
-            sampleRateHz: rate,
-            channels: 1,
-            timestamp: Date.now(),
-          },
+        this.emitOrBufferModelAudio(sessionId, {
+          pcm16: data,
+          sampleRateHz: rate,
+          channels: 1,
+          timestamp: Date.now(),
         });
       }
       return;
@@ -3000,6 +3264,20 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
             ? msg.role
             : 'model';
       const source: 'user' | 'model' = rawSource === 'user' ? 'user' : 'model';
+      if (source === 'user') {
+        if (this.turnGatingResetBySpeechStart) {
+          this.turnGatingResetBySpeechStart = false;
+        } else if (
+          this.modelTurnStartedThisTurn &&
+          this.pendingGuardAudioFrames.length === 0 &&
+          this.pendingGuardTranscriptDeltas.length === 0
+        ) {
+          this.resetTurnGatingState();
+        }
+      } else {
+        this.modelTranscriptActive = true;
+        this.modelTurnStartedThisTurn = true;
+      }
       this.transcripts.set(transcriptId, { source, text: '' });
       return;
     }
@@ -3028,6 +3306,10 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       if (track.source === 'user') {
         const cleanUser = sanitizeLiveTranscriptText(track.text).trimStart();
         if (!cleanUser) return;
+        if (isExplicitlyAddressedToZero(cleanUser)) {
+          this.currentTurnAddressedToZero = true;
+          this.authorizeCurrentTurnAndFlush();
+        }
         this.emit({
           type: 'audio.transcript.input',
           sessionId,
@@ -3036,9 +3318,10 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
           timestamp: Date.now(),
         });
       } else {
-        this.emit({
-          type: 'audio.transcript.output',
-          sessionId,
+        if (this.checkContradictoryRefusalGuard(sessionId, delta)) {
+          return;
+        }
+        this.emitOrBufferModelTranscript(sessionId, {
           queryId: transcriptId,
           delta,
           final: false,
@@ -3056,6 +3339,10 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         if (track.source === 'user') {
           const cleanFinal = sanitizeLiveTranscriptText(track.text, { trim: true });
           if (!cleanFinal) return;
+          if (isExplicitlyAddressedToZero(cleanFinal)) {
+            this.currentTurnAddressedToZero = true;
+            this.authorizeCurrentTurnAndFlush();
+          }
           this.emit({
             type: 'audio.transcript.input',
             sessionId,
@@ -3064,14 +3351,18 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
             timestamp: Date.now(),
           });
         } else {
-          this.emit({
-            type: 'audio.transcript.output',
-            sessionId,
-            queryId: transcriptId,
-            delta: '',
-            final: true,
-            timestamp: Date.now(),
-          });
+          this.modelTranscriptActive = false;
+          if (!this.currentTurnRefusalInterrupted) {
+            this.emitOrBufferModelTranscript(sessionId, {
+              queryId: transcriptId,
+              delta: '',
+              final: true,
+              timestamp: Date.now(),
+            });
+          }
+          if (!this.modelAudioActive) {
+            this.finishModelTurnGating();
+          }
         }
       }
       return;
@@ -3079,6 +3370,8 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
 
     if (eventType === 'output.interrupted') {
       this.transcripts.clear();
+      this.resetTurnGatingState();
+      this.turnGatingResetBySpeechStart = false;
       this.emitDedupedBargeIn(sessionId);
       return;
     }
@@ -3210,6 +3503,8 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     if (serverContent.interrupted === true) {
       this.bidiModelTranscriptBuf = '';
       this.bidiModelQueryId = '';
+      this.resetTurnGatingState();
+      this.turnGatingResetBySpeechStart = false;
       this.emit({
         type: 'audio.barge_in',
         sessionId,
@@ -3228,6 +3523,13 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       if (this.bidiUserTurnDone) {
         this.bidiUserTranscriptBuf = '';
         this.bidiUserTurnDone = false;
+        if (
+          this.modelTurnStartedThisTurn &&
+          this.pendingGuardAudioFrames.length === 0 &&
+          this.pendingGuardTranscriptDeltas.length === 0
+        ) {
+          this.resetTurnGatingState();
+        }
       }
       this.bidiUserTranscriptBuf = reconcileBidiInputTranscript(
         this.bidiUserTranscriptBuf,
@@ -3237,10 +3539,17 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       if (isUserFinal) {
         this.bidiUserTurnDone = true;
       }
+      const emittedUserText = isUserFinal
+        ? this.bidiUserTranscriptBuf.trim()
+        : this.bidiUserTranscriptBuf.trimStart();
+      if (isExplicitlyAddressedToZero(emittedUserText)) {
+        this.currentTurnAddressedToZero = true;
+        this.authorizeCurrentTurnAndFlush();
+      }
       this.emit({
         type: 'audio.transcript.input',
         sessionId,
-        text: isUserFinal ? this.bidiUserTranscriptBuf.trim() : this.bidiUserTranscriptBuf.trimStart(),
+        text: emittedUserText,
         final: isUserFinal,
         timestamp: Date.now(),
       });
@@ -3261,14 +3570,14 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         this.bidiModelQueryId = `bidi_tr_${randomUUID().slice(0, 8)}`;
       }
       this.bidiModelTranscriptBuf += cleanOutputTransText;
-      this.emit({
-        type: 'audio.transcript.output',
-        sessionId,
-        queryId: this.bidiModelQueryId,
-        delta: cleanOutputTransText,
-        final: Boolean(outputTrans?.finished),
-        timestamp: Date.now(),
-      });
+      if (!this.checkContradictoryRefusalGuard(sessionId, cleanOutputTransText)) {
+        this.emitOrBufferModelTranscript(sessionId, {
+          queryId: this.bidiModelQueryId,
+          delta: cleanOutputTransText,
+          final: Boolean(outputTrans?.finished),
+          timestamp: Date.now(),
+        });
+      }
     }
 
     const modelTurn =
@@ -3285,15 +3594,11 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
           const mime = inlineData.mimeType ?? inlineData.mime_type;
           if (typeof mime !== 'string' || mime.startsWith('audio/pcm')) {
             const rate = parseSampleRateFromMimeType(mime, GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ);
-            this.emit({
-              type: 'audio.output',
-              sessionId,
-              frame: {
-                pcm16: inlineData.data,
-                sampleRateHz: rate,
-                channels: 1,
-                timestamp: Date.now(),
-              },
+            this.emitOrBufferModelAudio(sessionId, {
+              pcm16: inlineData.data,
+              sampleRateHz: rate,
+              channels: 1,
+              timestamp: Date.now(),
             });
           }
         } else if (
@@ -3306,14 +3611,14 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
             this.bidiModelQueryId = `bidi_tr_${randomUUID().slice(0, 8)}`;
           }
           this.bidiModelTranscriptBuf += p.text;
-          this.emit({
-            type: 'audio.transcript.output',
-            sessionId,
-            queryId: this.bidiModelQueryId,
-            delta: p.text,
-            final: false,
-            timestamp: Date.now(),
-          });
+          if (!this.checkContradictoryRefusalGuard(sessionId, p.text)) {
+            this.emitOrBufferModelTranscript(sessionId, {
+              queryId: this.bidiModelQueryId,
+              delta: p.text,
+              final: false,
+              timestamp: Date.now(),
+            });
+          }
         }
       }
     }
@@ -3322,18 +3627,17 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       if (this.bidiUserTranscriptBuf) {
         this.bidiUserTurnDone = true;
       }
-      if (this.bidiModelQueryId) {
-        this.emit({
-          type: 'audio.transcript.output',
-          sessionId,
+      if (this.bidiModelQueryId && !this.currentTurnRefusalInterrupted) {
+        this.emitOrBufferModelTranscript(sessionId, {
           queryId: this.bidiModelQueryId,
           delta: '',
           final: true,
           timestamp: Date.now(),
         });
-        this.bidiModelTranscriptBuf = '';
-        this.bidiModelQueryId = '';
       }
+      this.bidiModelTranscriptBuf = '';
+      this.bidiModelQueryId = '';
+      this.finishModelTurnGating();
     }
   }
 
@@ -3344,6 +3648,8 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     args: Record<string, unknown>,
   ): Promise<void> {
     const sessionId = this.attachedOptions?.sessionId ?? '';
+    this.currentTurnHasToolCall = true;
+    this.authorizeCurrentTurnAndFlush();
     const callTransportKind = this.activeTransportKind;
     const callSocket = this.ws;
     const callExternalSender = this.externalEventSender;
@@ -3915,6 +4221,24 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       });
     }
 
+    if (name === 'set_voice_listening_mode') {
+      const rawMode = typeof args.mode === 'string' ? args.mode.trim().toLowerCase() : '';
+      if (rawMode !== 'normal' && rawMode !== 'narration_guard' && rawMode !== 'standby') {
+        return {
+          ok: false,
+          error: 'invalid_voice_listening_mode',
+        };
+      }
+      const reason =
+        typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : undefined;
+      this.setVoiceListeningMode(rawMode, reason);
+      return {
+        ok: true,
+        mode: rawMode,
+        ...(reason ? { reason } : {}),
+      };
+    }
+
     return {
       ok: false,
       error: `unknown_tool:${name}`,
@@ -4466,6 +4790,9 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     this.bidiModelTranscriptBuf = '';
     this.bidiModelQueryId = '';
     this.activeVisualOutput = null;
+    this.voiceListeningMode = 'normal';
+    this.resetTurnGatingState();
+    this.turnGatingResetBySpeechStart = false;
     this.attachedOptions = null;
     this.snapshotGetter = null;
     this.lifecycleState = 'closed';

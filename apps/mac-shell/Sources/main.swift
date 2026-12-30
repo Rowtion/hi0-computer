@@ -206,36 +206,37 @@ private enum ExternalHubAuthKind {
     case mintedViewerToken(token: String, mcpSessionId: String?, bearerToken: String, userId: String)
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
-    private static let cloudCanvasColor = NSColor(
-        srgbRed: 249.0 / 255.0,
-        green: 249.0 / 255.0,
-        blue: 250.0 / 255.0,
-        alpha: 1.0
-    )
-    private static let abyssCanvasColor = NSColor(
-        srgbRed: 5.0 / 255.0,
-        green: 7.0 / 255.0,
-        blue: 10.0 / 255.0,
-        alpha: 1.0
-    )
-    private static let dynamicShellBgColor = NSColor(name: nil) { appearance in
-        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? AppDelegate.abyssCanvasColor
-            : AppDelegate.cloudCanvasColor
+/// Shared `wland-hub` process manager used by both Native Fusion (`.fusion`, default)
+/// and Legacy fallback (`.legacy`) shell modes. Handles Hub spawn/attach, port
+/// reclamation, session token generation, external Hub auth, stdout wake commands,
+/// and `HubLivenessTracker` watchdog restarts.
+private final class HubProcessManager {
+    private struct ResolvedRuntime {
+        let root: String
+        let cliPath: String
+        let nodePath: String
+        let staticDir: String?
+        let mcpStdioPath: String?
     }
 
-    private let singleInstanceLock: SingleInstanceLock
-    private let logger = RotatingFileLogger()
-    private let appDisplayName: String = resolveAppDisplayName()
-    private let isAccessoryUIElement: Bool = isLSUIElementBundle()
-    private let dataDirInfo: ResolvedHi0DataDir = resolveHi0DataDirInfo()
-    private var activateObserver: NSObjectProtocol?
-    private var isShowingQuitAlert = false
-    private var window: FullBleedWindow!
-    private var containerView: FullBleedContainerView!
-    private var unifiedToolbar: NSToolbar?
-    private var webView: FullBleedWebView!
+    private enum HubStatusProbeResult {
+        case ready(needsOnboarding: Bool, authRequired: Bool)
+        case staleVersion(foundVersion: String)
+        case unavailable
+    }
+
+    let logger: RotatingFileLogger
+    let appDisplayName: String
+    let dataDirInfo: ResolvedHi0DataDir
+    let externalHubConfig: ExternalHubConfig?
+    let invalidExternalHubReason: String?
+    let isExternalHubMode: Bool
+    let hubSessionToken: String
+    let hasExternalSessionToken: Bool
+    let hubHost: String
+    private(set) var hubPort: Int
+    private(set) var externalHubAuth: ExternalHubAuthKind?
+    private var isResolvingExternalHubAuth = false
     private var hubProcess: Process?
     private var hubStdinPipe: Pipe?
     private var hubStdoutSource: DispatchSourceRead?
@@ -246,24 +247,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var hubStdoutLineBuffer = Data()
     private var hubStdoutDiscardingOversizedLine = false
     private var hubStdoutReachedEOF = false
-    private var lastWakeSessionKey: String?
-    private var dismissedWakeSessionKey: String?
-    private var statusItem: NSStatusItem?
-    private var statusToggleWindowItem: NSMenuItem?
-    private var statusRuntimeItem: NSMenuItem?
-    private var statusBrowserItem: NSMenuItem?
-    private var statusLogsItem: NSMenuItem?
-    private var statusReloadItem: NSMenuItem?
-    private var statusQuitItem: NSMenuItem?
-    private let externalHubConfig: ExternalHubConfig?
-    private let invalidExternalHubReason: String?
-    private let isExternalHubMode: Bool
-    private var externalHubAuth: ExternalHubAuthKind?
-    private var isResolvingExternalHubAuth = false
-    private var hubHost: String
-    private var hubPort: Int
-    private var hubURL: URL { URL(string: "http://\(hubHost):\(hubPort)")! }
-    private var hubAuthURL: URL {
+    private(set) var shellOwnsHub = false
+    private(set) var hubReady = false
+    private var loadingStarted = false
+    private var readinessPollGeneration: UInt64 = 0
+    private var hubRestartAttempts = 0
+    private var hubWaitWorkItem: DispatchWorkItem?
+    private var hubLivenessTimer: DispatchSourceTimer?
+    private var hubLivenessTracker = HubLivenessTracker()
+    private var hubLivenessProbeInFlight = false
+    private var isTerminating = false
+    var currentLocale: String = ShellStrings.normalizeLocale(Locale.preferredLanguages.first)
+
+    var onReady: ((_ hubURL: URL, _ sessionToken: String?, _ viewerToken: String?, _ needsOnboarding: Bool) -> Void)?
+    var onStartupError: ((_ title: String, _ detail: String) -> Void)?
+    var onWakeCommand: ((_ focus: Bool, _ force: Bool, _ sessionKey: String?, _ reason: String?) -> Void)?
+
+    var hubURL: URL { URL(string: "http://\(hubHost):\(hubPort)")! }
+
+    var hubAuthURL: URL {
         if isExternalHubMode {
             return buildExternalHubEntryURL(for: externalHubAuth ?? .noAuth)
         }
@@ -272,44 +274,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         comps?.queryItems = [URLQueryItem(name: "sessionToken", value: hubSessionToken)]
         return comps?.url ?? hubURL
     }
-    private var hubBrowserAuthURL: URL {
-        hubAuthURL
-    }
-    private let hubSessionToken: String
-    private let hasExternalSessionToken: Bool
-    private var shellOwnsHub = false
-    private var hubReady = false
-    private var webViewLoadedHub = false
-    private var webViewLoadInFlight = false
-    private var webViewLoadRetryAttempts = 0
-    private var webViewRetryWorkItem: DispatchWorkItem?
-    private var hubWaitWorkItem: DispatchWorkItem?
-    private let maxWebViewLoadRetryAttempts = 3
-    private var loadingStarted = false
-    private var pendingStartupError: (title: String, detail: String)?
-    private var pendingShowMainWindow = false
-    private var readinessPollGeneration: UInt64 = 0
-    private var hubRestartAttempts = 0
-    private var webViewCrashTracker = WebViewCrashTracker()
-    private var hubLivenessTimer: DispatchSourceTimer?
-    private var hubLivenessTracker = HubLivenessTracker()
-    private var hubLivenessProbeInFlight = false
-    private var isTerminating = false
-    private var userHidWindow = false
-    private var hideUnloadWorkItem: DispatchWorkItem?
-    private let hideUnloadGraceSeconds: TimeInterval = 60.0
-    private var currentLocale: String = ShellStrings.normalizeLocale(Locale.preferredLanguages.first)
 
-    private var shellStrings: ShellStrings {
-        ShellStrings.forLocale(currentLocale, appName: appDisplayName, isExternalHub: isExternalHubMode)
+    var effectiveSessionTokenForClient: String? {
+        if !isExternalHubMode {
+            return hubSessionToken
+        }
+        if case .sessionToken(let tok) = externalHubAuth {
+            return tok
+        }
+        return nil
+    }
+
+    var effectiveViewerTokenForClient: String? {
+        guard isExternalHubMode else { return nil }
+        switch externalHubAuth {
+        case .inlineViewerToken(let tok):
+            return tok
+        case .mintedViewerToken(let tok, _, _, _):
+            return tok
+        case .noAuth, .sessionToken, .none:
+            return nil
+        }
     }
 
     private var isIsolatedPreviewInstance: Bool {
         dataDirInfo.isCustomOverride || resolveAppBundleId() != "app.hi0.space"
     }
 
-    init(singleInstanceLock: SingleInstanceLock) {
-        self.singleInstanceLock = singleInstanceLock
+    private var expectedAppVersion: String? {
+        guard let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else {
+            return nil
+        }
+        let trimmed = ver.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    init(
+        logger: RotatingFileLogger,
+        appDisplayName: String = resolveAppDisplayName(),
+        dataDirInfo: ResolvedHi0DataDir = resolveHi0DataDirInfo()
+    ) {
+        self.logger = logger
+        self.appDisplayName = appDisplayName
+        self.dataDirInfo = dataDirInfo
+
         let env = ProcessInfo.processInfo.environment
         if let envToken = env["HI0_HUB_SESSION_TOKEN"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -317,7 +325,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             self.hubSessionToken = envToken
             self.hasExternalSessionToken = true
         } else {
-            self.hubSessionToken = AppDelegate.generateHubSessionToken()
+            self.hubSessionToken = Self.generateHubSessionToken()
             self.hasExternalSessionToken = false
         }
 
@@ -331,17 +339,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             self.hubPort = ext.port
         } else {
             self.hubHost = "127.0.0.1"
-            let dataInfo = resolveHi0DataDirInfo()
-            let isolatedPreview = dataInfo.isCustomOverride || resolveAppBundleId() != "app.hi0.space"
-            self.hubPort = AppDelegate.resolveStandaloneHubPort(
+            let isolatedPreview = dataDirInfo.isCustomOverride || resolveAppBundleId() != "app.hi0.space"
+            self.hubPort = Self.resolveStandaloneHubPort(
                 environment: env,
                 isolatedPreview: isolatedPreview
             )
         }
-        super.init()
     }
 
-    private static func resolveStandaloneHubPort(
+    static func generateHubSessionToken() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        arc4random_buf(&bytes, bytes.count)
+        let hexChars: [Character] = Array("0123456789abcdef")
+        var out = String()
+        out.reserveCapacity(64)
+        for byte in bytes {
+            out.append(hexChars[Int(byte >> 4)])
+            out.append(hexChars[Int(byte & 0x0f)])
+        }
+        return out
+    }
+
+    static func resolveStandaloneHubPort(
         environment: [String: String],
         isolatedPreview: Bool
     ) -> Int {
@@ -429,17 +448,1514 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return comps?.url ?? hubURL
     }
 
-    static func generateHubSessionToken() -> String {
-        var bytes = [UInt8](repeating: 0, count: 32)
-        arc4random_buf(&bytes, bytes.count)
-        let hexChars: [Character] = Array("0123456789abcdef")
-        var out = String()
-        out.reserveCapacity(64)
-        for byte in bytes {
-            out.append(hexChars[Int(byte >> 4)])
-            out.append(hexChars[Int(byte & 0x0f)])
+    private func log(_ msg: String) {
+        logger.log(msg)
+    }
+
+    func resetStateForReload() {
+        loadingStarted = false
+    }
+
+    func prepareForUserRetry() {
+        readinessPollGeneration &+= 1
+        stopHubLivenessMonitor()
+        hubRestartAttempts = 0
+        hubReady = false
+        loadingStarted = false
+    }
+
+    func prepareForTermination() {
+        isTerminating = true
+        stopHubLivenessMonitor()
+        readinessPollGeneration &+= 1
+        cancelPendingHubWait()
+        revokeMintedExternalMcpSessionSync()
+    }
+
+    func isPortAvailable(_ port: Int) -> Bool {
+        isLocalPortAvailable(port)
+    }
+
+    func findNonReservedFreeLocalPort() -> Int? {
+        pickNonReservedFreeLocalPort()
+    }
+
+    func setHubPort(_ port: Int) {
+        hubPort = port
+    }
+
+    func stopHubProcess(
+        reason: String,
+        synchronous: Bool = false,
+        gracefulTimeout: TimeInterval = 5.5,
+        completion: (() -> Void)? = nil
+    ) {
+        stopManagedHubProcess(
+            reason: reason,
+            synchronous: synchronous,
+            gracefulTimeout: gracefulTimeout,
+            completion: completion
+        )
+    }
+
+    func refreshExternalAuthIfNeeded(_ completion: @escaping () -> Void) {
+        if isExternalHubMode, case .mintedViewerToken = externalHubAuth {
+            resolveExternalHubAuthAsync { [weak self] resolved in
+                guard let self, !self.isTerminating else { return }
+                if let resolved {
+                    self.externalHubAuth = resolved
+                }
+                completion()
+            }
+            return
         }
-        return out
+        completion()
+    }
+
+    func shutdownSynchronously(reason: String = "application terminating") {
+        isTerminating = true
+        stopHubLivenessMonitor()
+        readinessPollGeneration &+= 1
+        cancelPendingHubWait()
+        revokeMintedExternalMcpSessionSync()
+        stopManagedHubProcess(reason: reason, synchronous: true)
+    }
+
+    func cancelPendingHubWait() {
+        hubWaitWorkItem?.cancel()
+        hubWaitWorkItem = nil
+    }
+
+    func ensureStarted() {
+        guard !isTerminating else { return }
+        cancelPendingHubWait()
+        if let invalidReason = invalidExternalHubReason {
+            log("invalid external Hub configuration: \(invalidReason)")
+            onStartupError?(
+                currentLocale.hasPrefix("en") ? "Invalid Preview Hub Configuration" : "外部预览服务配置无效",
+                invalidReason
+            )
+            return
+        }
+        if isExternalHubMode {
+            waitForHubAndLoad(attemptsRemaining: 80)
+            return
+        }
+        readinessPollGeneration &+= 1
+        let generation = readinessPollGeneration
+        if isLocalPortAvailable(hubPort) {
+            if !startHubProcess() {
+                return
+            }
+            waitForHubAndLoad(attemptsRemaining: 80)
+            return
+        }
+        checkStatus { [weak self] probe in
+            guard let self, !self.isTerminating, self.readinessPollGeneration == generation else { return }
+            switch probe {
+            case .ready(_, let authRequired):
+                if authRequired && !self.hasExternalSessionToken && !self.shellOwnsHub {
+                    self.reclaimPortAndStartHub(
+                        reason: "pre-existing Hi0 Hub requires session auth not owned by this shell",
+                        generation: generation
+                    )
+                    return
+                }
+                self.waitForHubAndLoad(attemptsRemaining: 80)
+            case .staleVersion(let foundVersion):
+                let expected = self.expectedAppVersion ?? "unknown"
+                self.reclaimPortAndStartHub(
+                    reason: "stale Hi0 Hub (version=\(foundVersion), expected=\(expected)) holds port",
+                    generation: generation
+                )
+            case .unavailable:
+                if !self.isLocalPortAvailable(self.hubPort), let freePort = self.pickNonReservedFreeLocalPort() {
+                    self.log("port \(self.hubPort) occupied by non-Hi0 service; switching to \(freePort)")
+                    self.hubPort = freePort
+                }
+                if !self.startHubProcess() {
+                    return
+                }
+                self.waitForHubAndLoad(attemptsRemaining: 80)
+            }
+        }
+    }
+
+    private func stopManagedHubProcess(
+        reason: String,
+        synchronous: Bool = false,
+        gracefulTimeout: TimeInterval = 5.5,
+        completion: (() -> Void)? = nil
+    ) {
+        guard !isExternalHubMode else {
+            completion?()
+            return
+        }
+        if let pipe = hubStdinPipe {
+            try? pipe.fileHandleForWriting.close()
+            hubStdinPipe = nil
+        }
+
+        let proc = hubProcess
+        let owned = shellOwnsHub
+        hubProcess = nil
+        shellOwnsHub = false
+        proc?.terminationHandler = nil
+
+        guard owned, let proc, proc.isRunning else {
+            cleanupHubStdoutBridge()
+            completion?()
+            return
+        }
+
+        let pid = proc.processIdentifier
+        log("stopping managed hi0-hub pid=\(pid) (\(reason))")
+        proc.terminate()
+
+        if synchronous {
+            let deadline = ProcessInfo.processInfo.systemUptime + gracefulTimeout
+            while proc.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if proc.isRunning {
+                log("force-killing hi0-hub pid=\(pid) (\(reason))")
+                kill(pid, SIGKILL)
+                let killDeadline = ProcessInfo.processInfo.systemUptime + 0.5
+                while proc.isRunning && ProcessInfo.processInfo.systemUptime < killDeadline {
+                    Thread.sleep(forTimeInterval: 0.02)
+                }
+            }
+            cleanupHubStdoutBridge()
+            completion?()
+            return
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let deadline = ProcessInfo.processInfo.systemUptime + gracefulTimeout
+            while proc.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if proc.isRunning {
+                self?.log("force-killing hi0-hub pid=\(pid) (\(reason))")
+                kill(pid, SIGKILL)
+                let killDeadline = ProcessInfo.processInfo.systemUptime + 0.5
+                while proc.isRunning && ProcessInfo.processInfo.systemUptime < killDeadline {
+                    Thread.sleep(forTimeInterval: 0.02)
+                }
+            }
+            DispatchQueue.main.async {
+                self?.cleanupHubStdoutBridge()
+                completion?()
+            }
+        }
+    }
+
+    private func cleanupHubStdoutBridge() {
+        let sourceToCancel = hubStdoutSource
+        let groupToWait = hubStdoutCancelGroup
+        hubStdoutSource = nil
+        hubStdoutCancelGroup = nil
+        if let sourceToCancel {
+            sourceToCancel.cancel()
+        }
+        if let groupToWait {
+            _ = groupToWait.wait(timeout: .now() + 2.0)
+        }
+        hubStdoutQueue.sync {
+            if !hubStdoutLineBuffer.isEmpty, let handle = hubLogHandle {
+                try? handle.write(contentsOf: hubStdoutLineBuffer)
+            }
+            hubStdoutLineBuffer.removeAll(keepingCapacity: false)
+            hubStdoutDiscardingOversizedLine = false
+            hubStdoutReachedEOF = false
+            if let handle = hubLogHandle {
+                try? handle.close()
+                hubLogHandle = nil
+            }
+        }
+    }
+
+    private func ingestHubStdoutChunkOnQueue(_ chunk: Data) {
+        var chunkStart = chunk.startIndex
+        if hubStdoutDiscardingOversizedLine {
+            if let nlIdx = chunk[chunkStart...].firstIndex(of: 0x0A) {
+                if let handle = hubLogHandle {
+                    try? handle.write(contentsOf: chunk[chunkStart...nlIdx])
+                }
+                hubStdoutDiscardingOversizedLine = false
+                chunkStart = nlIdx + 1
+            } else {
+                if let handle = hubLogHandle {
+                    try? handle.write(contentsOf: chunk[chunkStart...])
+                }
+                return
+            }
+        }
+
+        while chunkStart < chunk.endIndex {
+            if let nlIdx = chunk[chunkStart...].firstIndex(of: 0x0A) {
+                let segmentLen = nlIdx - chunkStart
+                if hubStdoutLineBuffer.count + segmentLen > hubStdoutMaxLineBufferBytes {
+                    if !hubStdoutLineBuffer.isEmpty {
+                        if let handle = hubLogHandle {
+                            try? handle.write(contentsOf: hubStdoutLineBuffer)
+                        }
+                        hubStdoutLineBuffer.removeAll(keepingCapacity: true)
+                    }
+                    if let handle = hubLogHandle {
+                        try? handle.write(contentsOf: chunk[chunkStart...nlIdx])
+                    }
+                } else if hubStdoutLineBuffer.isEmpty {
+                    processHubStdoutLine(Data(chunk[chunkStart..<nlIdx]), logHandle: hubLogHandle)
+                } else {
+                    hubStdoutLineBuffer.append(chunk[chunkStart..<nlIdx])
+                    let lineData = hubStdoutLineBuffer
+                    hubStdoutLineBuffer.removeAll(keepingCapacity: true)
+                    processHubStdoutLine(lineData, logHandle: hubLogHandle)
+                }
+                chunkStart = nlIdx + 1
+            } else {
+                let remainingCount = chunk.endIndex - chunkStart
+                if hubStdoutLineBuffer.count + remainingCount > hubStdoutMaxLineBufferBytes {
+                    if !hubStdoutLineBuffer.isEmpty {
+                        if let handle = hubLogHandle {
+                            try? handle.write(contentsOf: hubStdoutLineBuffer)
+                        }
+                        hubStdoutLineBuffer.removeAll(keepingCapacity: true)
+                    }
+                    if let handle = hubLogHandle {
+                        try? handle.write(contentsOf: chunk[chunkStart...])
+                    }
+                    hubStdoutDiscardingOversizedLine = true
+                } else {
+                    hubStdoutLineBuffer.append(chunk[chunkStart...])
+                }
+                break
+            }
+        }
+    }
+
+    private func flushHubStdoutTailOnQueue() {
+        if !hubStdoutLineBuffer.isEmpty {
+            let tail = hubStdoutLineBuffer
+            hubStdoutLineBuffer.removeAll(keepingCapacity: false)
+            processHubStdoutLine(tail, logHandle: hubLogHandle)
+        }
+        hubStdoutDiscardingOversizedLine = false
+    }
+
+    private func drainHubStdoutFDOnQueue(_ readFD: Int32, maxBytes: Int = 1024 * 1024) {
+        var buffer = [UInt8](repeating: 0, count: 8192)
+        var totalRead = 0
+        while totalRead < maxBytes {
+            let bytesRead = Darwin.read(readFD, &buffer, buffer.count)
+            if bytesRead > 0 {
+                totalRead += bytesRead
+                ingestHubStdoutChunkOnQueue(Data(bytes: buffer, count: bytesRead))
+            } else if bytesRead == 0 {
+                hubStdoutReachedEOF = true
+                flushHubStdoutTailOnQueue()
+                break
+            } else {
+                let err = errno
+                if err == EINTR {
+                    continue
+                }
+                if err == EAGAIN || err == EWOULDBLOCK {
+                    break
+                }
+                hubStdoutReachedEOF = true
+                flushHubStdoutTailOnQueue()
+                break
+            }
+        }
+    }
+
+    private func processHubStdoutLine(_ lineData: Data, logHandle: FileHandle?) {
+        if let line = String(data: lineData, encoding: .utf8) {
+            let trimmed = line.hasSuffix("\r") ? String(line.dropLast()) : line
+            if trimmed.hasPrefix(hi0ShellCommandPrefix) {
+                let jsonText = String(trimmed.dropFirst(hi0ShellCommandPrefix.count))
+                if let jsonData = jsonText.data(using: .utf8),
+                   let cmd = try? JSONDecoder().decode(ShellWakeCommand.self, from: jsonData),
+                   cmd.action == "show_window" {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onWakeCommand?(
+                            cmd.focus ?? false,
+                            cmd.force ?? false,
+                            cmd.sessionKey,
+                            cmd.reason
+                        )
+                    }
+                    return
+                }
+            }
+            if trimmed.hasPrefix(hi0HubListeningPrefix) {
+                DispatchQueue.main.async { [weak self] in
+                    self?.handleHubListeningSignal()
+                }
+            }
+        }
+        if let logHandle {
+            var out = lineData
+            out.append(0x0A)
+            try? logHandle.write(contentsOf: out)
+        }
+    }
+
+    private func isLocalPortAvailable(_ port: Int) -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(port).bigEndian
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let res = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        return res == 0
+    }
+
+    private func pickFreeLocalPort() -> Int? {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bindRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRes == 0 else { return nil }
+        var boundAddr = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRes = withUnsafeMutablePointer(to: &boundAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &len)
+            }
+        }
+        guard nameRes == 0 else { return nil }
+        return Int(UInt16(bigEndian: boundAddr.sin_port))
+    }
+
+    private func resolveNodeExecutable(bundledRuntimeDir: String?) -> String? {
+        var candidates: [String] = []
+        if let dir = bundledRuntimeDir {
+            candidates.append(dir + "/node")
+            candidates.append(dir + "/bin/node")
+        }
+        if let envNode = ProcessInfo.processInfo.environment["HI0_NODE_BIN"], !envNode.isEmpty {
+            candidates.append(envNode)
+        }
+        candidates.append(contentsOf: [
+            "/opt/homebrew/bin/node",
+            "/usr/local/bin/node",
+            "/usr/bin/node",
+        ])
+        for candidate in candidates {
+            if FileManager.default.isExecutableFile(atPath: candidate) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    private func resolveRuntimePaths() -> ResolvedRuntime? {
+        let fm = FileManager.default
+        if let resURL = Bundle.main.resourceURL {
+            let bundledRoot = resURL.appendingPathComponent("runtime").path
+            let bundledCli = bundledRoot + "/packages/wland-hub/dist/cli.js"
+            if fm.fileExists(atPath: bundledCli) {
+                guard let nodeBin = resolveNodeExecutable(bundledRuntimeDir: bundledRoot) else {
+                    log("bundled runtime found but node binary missing")
+                    return nil
+                }
+                let bundledStatic = bundledRoot + "/apps/space-console/dist"
+                let bundledMcp = bundledRoot + "/packages/mcp-server/dist/stdio.js"
+                return ResolvedRuntime(
+                    root: bundledRoot,
+                    cliPath: bundledCli,
+                    nodePath: nodeBin,
+                    staticDir: fm.fileExists(atPath: bundledStatic) ? bundledStatic : nil,
+                    mcpStdioPath: fm.fileExists(atPath: bundledMcp) ? bundledMcp : nil
+                )
+            }
+        }
+
+        var workspaceRoot: String?
+        if let envRoot = ProcessInfo.processInfo.environment["HI0_ROOT"],
+           fm.fileExists(atPath: envRoot + "/packages/wland-hub/dist/cli.js") {
+            workspaceRoot = envRoot
+        } else {
+            var current = URL(fileURLWithPath: Bundle.main.bundlePath)
+            for _ in 0..<6 {
+                current.deleteLastPathComponent()
+                let candidate = current.path
+                if fm.fileExists(atPath: candidate + "/packages/wland-hub/dist/cli.js") {
+                    workspaceRoot = candidate
+                    break
+                }
+            }
+        }
+
+        guard let root = workspaceRoot,
+              let nodeBin = resolveNodeExecutable(bundledRuntimeDir: nil) else {
+            return nil
+        }
+        let devStatic = root + "/apps/space-console/dist"
+        let devMcp = root + "/packages/mcp-server/dist/stdio.js"
+        return ResolvedRuntime(
+            root: root,
+            cliPath: root + "/packages/wland-hub/dist/cli.js",
+            nodePath: nodeBin,
+            staticDir: fm.fileExists(atPath: devStatic) ? devStatic : nil,
+            mcpStdioPath: fm.fileExists(atPath: devMcp) ? devMcp : nil
+        )
+    }
+
+    private func isFirstRunUninitialized() -> Bool {
+        let spaceConfigURL = resolveHi0DataDir().appendingPathComponent("space.json")
+        return !FileManager.default.fileExists(atPath: spaceConfigURL.path)
+    }
+
+    private func runQuickCommand(
+        _ executablePath: String,
+        arguments: [String],
+        timeout: TimeInterval = 3.0
+    ) -> String? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executablePath)
+        proc.arguments = arguments
+        let pipe = Pipe()
+        let readHandle = pipe.fileHandleForReading
+        let writeHandle = pipe.fileHandleForWriting
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+
+        var writeClosed = false
+        func closeWriteHandle() {
+            guard !writeClosed else { return }
+            writeClosed = true
+            try? writeHandle.close()
+        }
+        var readClosed = false
+        func closeReadHandle() {
+            guard !readClosed else { return }
+            readClosed = true
+            try? readHandle.close()
+        }
+        defer {
+            closeWriteHandle()
+            closeReadHandle()
+        }
+
+        let exitSem = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in exitSem.signal() }
+
+        do {
+            try proc.run()
+        } catch {
+            proc.terminationHandler = nil
+            return nil
+        }
+        closeWriteHandle()
+
+        let readGroup = DispatchGroup()
+        let dataLock = NSLock()
+        var outputData = Data()
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            if let data = try? readHandle.readToEnd() {
+                dataLock.lock()
+                outputData = data
+                dataLock.unlock()
+            }
+            readGroup.leave()
+        }
+
+        if exitSem.wait(timeout: .now() + timeout) == .timedOut {
+            let pid = proc.processIdentifier
+            log("quick command timed out after \(timeout)s: \(executablePath) pid=\(pid)")
+            if proc.isRunning {
+                proc.terminate()
+                if exitSem.wait(timeout: .now() + 0.5) == .timedOut, proc.isRunning {
+                    kill(pid, SIGKILL)
+                    _ = exitSem.wait(timeout: .now() + 0.5)
+                }
+            }
+            closeReadHandle()
+            _ = readGroup.wait(timeout: .now() + 0.5)
+            return nil
+        }
+
+        let readCompleted = readGroup.wait(timeout: .now() + 1.0) == .success
+        guard readCompleted, proc.terminationStatus == 0 else { return nil }
+        dataLock.lock()
+        let finalData = outputData
+        dataLock.unlock()
+        return String(data: finalData, encoding: .utf8)
+    }
+
+    private func isHi0HubProcess(pid: pid_t) -> Bool {
+        guard let cmdLine = runQuickCommand("/bin/ps", arguments: ["-p", String(pid), "-o", "command="]) else {
+            return false
+        }
+        let lower = cmdLine.lowercased()
+        return lower.contains("wland-hub") || lower.contains("hi0-hub") || lower.contains("hi0.app")
+    }
+
+    private func terminateStaleHubOnPort(_ port: Int) {
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        guard let lsofOut = runQuickCommand("/usr/sbin/lsof", arguments: ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN", "-t"]) else {
+            log("could not inspect stale Hi0 Hub PID on port \(port) via lsof")
+            return
+        }
+        let pids = Set(
+            lsofOut
+                .split(whereSeparator: \.isNewline)
+                .compactMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                .filter { $0 > 1 && $0 != selfPid }
+        )
+        var signaledPids: [pid_t] = []
+        for pid in pids {
+            guard isHi0HubProcess(pid: pid) else {
+                log("skipping non-Hi0 listener pid=\(pid) on port \(port)")
+                continue
+            }
+            log("terminating stale Hi0 Hub pid=\(pid) on port \(port) with SIGTERM")
+            kill(pid, SIGTERM)
+            signaledPids.append(pid)
+        }
+        guard !signaledPids.isEmpty else { return }
+
+        let gracefulDeadline = Date().addingTimeInterval(2.5)
+        while Date() < gracefulDeadline {
+            if isLocalPortAvailable(port) {
+                log("stale Hi0 Hub released port \(port)")
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+
+        for pid in signaledPids where kill(pid, 0) == 0 {
+            log("force-killing stale Hi0 Hub pid=\(pid) on port \(port) with SIGKILL")
+            kill(pid, SIGKILL)
+        }
+        let forceDeadline = Date().addingTimeInterval(0.6)
+        while Date() < forceDeadline {
+            if isLocalPortAvailable(port) {
+                log("stale Hi0 Hub forcefully released port \(port)")
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+    }
+
+    private func pickNonReservedFreeLocalPort() -> Int? {
+        if isIsolatedPreviewInstance {
+            return Self.pickIsolatedFreeLocalPort()
+        }
+        for _ in 0..<8 {
+            if let port = pickFreeLocalPort(), port != 17700 {
+                return port
+            }
+        }
+        return nil
+    }
+
+    private func reclaimPortAndStartHub(reason: String, generation: UInt64) {
+        guard !isExternalHubMode, !isTerminating, readinessPollGeneration == generation else { return }
+        let targetPort = self.hubPort
+        if isIsolatedPreviewInstance || targetPort == 17700 {
+            if let freePort = pickNonReservedFreeLocalPort() {
+                log("\(reason) on port \(targetPort); isolated preview switching to free port \(freePort)")
+                self.hubPort = freePort
+            }
+            if !startHubProcess() {
+                return
+            }
+            waitForHubAndLoad(attemptsRemaining: 80)
+            return
+        }
+        log("\(reason) on port \(targetPort); reclaiming port to launch shell-owned Hub")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            self.terminateStaleHubOnPort(targetPort)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isTerminating, self.readinessPollGeneration == generation else { return }
+                if !self.isLocalPortAvailable(self.hubPort), let freePort = self.pickNonReservedFreeLocalPort() {
+                    self.log("port \(self.hubPort) still occupied after Hub cleanup; switching to \(freePort)")
+                    self.hubPort = freePort
+                }
+                if !self.startHubProcess() {
+                    return
+                }
+                self.waitForHubAndLoad(attemptsRemaining: 80)
+            }
+        }
+    }
+
+    private func readTrimmedTokenFile(_ url: URL) -> String? {
+        guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        let firstLine = raw.split(whereSeparator: \.isNewline).first.map(String.init) ?? raw
+        let trimmed = firstLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func sendSyncJSONPost(
+        session: URLSession,
+        url: URL,
+        headers: [String: String],
+        body: [String: Any]
+    ) -> (statusCode: Int, responseHeaders: [AnyHashable: Any], data: Data)? {
+        guard let payload = try? JSONSerialization.data(withJSONObject: body) else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 2.5
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(hubURL.absoluteString, forHTTPHeaderField: "Origin")
+        for (k, v) in headers {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        req.httpBody = payload
+
+        let sem = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var captured: (statusCode: Int, responseHeaders: [AnyHashable: Any], data: Data)?
+        let task = session.dataTask(with: req) { data, response, _ in
+            if let http = response as? HTTPURLResponse {
+                let result = (
+                    statusCode: http.statusCode,
+                    responseHeaders: http.allHeaderFields,
+                    data: data ?? Data()
+                )
+                lock.lock()
+                captured = result
+                lock.unlock()
+            }
+            sem.signal()
+        }
+        task.resume()
+        if sem.wait(timeout: .now() + 3.0) == .timedOut {
+            task.cancel()
+            return nil
+        }
+        lock.lock()
+        let result = captured
+        lock.unlock()
+        return result
+    }
+
+    private func decodeJSONOrSSEObject(_ data: Data) -> [String: Any]? {
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return obj
+        }
+        guard let text = String(data: data, encoding: .utf8) else { return nil }
+        for line in text.split(whereSeparator: \.isNewline).reversed() {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("data:") {
+                let slice = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                if let lineData = slice.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] {
+                    return obj
+                }
+            }
+        }
+        return nil
+    }
+
+    private func revokeMintedExternalMcpSessionSync() {
+        guard case .mintedViewerToken(_, let sid?, let bearer, let userId) = externalHubAuth,
+              !sid.isEmpty else {
+            return
+        }
+        var comps = URLComponents(url: hubURL.appendingPathComponent("mcp"), resolvingAgainstBaseURL: false)
+        comps?.queryItems = [URLQueryItem(name: "user", value: userId)]
+        guard let mcpURL = comps?.url else { return }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 1.0
+        cfg.timeoutIntervalForResource = 1.0
+        let session = URLSession(configuration: cfg)
+        defer { session.finishTasksAndInvalidate() }
+
+        var req = URLRequest(url: mcpURL)
+        req.httpMethod = "DELETE"
+        req.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+        req.setValue(sid, forHTTPHeaderField: "Mcp-Session-Id")
+        req.setValue(hubURL.absoluteString, forHTTPHeaderField: "Origin")
+        let sem = DispatchSemaphore(value: 0)
+        session.dataTask(with: req) { _, _, _ in sem.signal() }.resume()
+        _ = sem.wait(timeout: .now() + 1.0)
+    }
+
+    private func resolveExternalHubAuthSynchronously() -> ExternalHubAuthKind? {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 2.5
+        cfg.timeoutIntervalForResource = 3.0
+        let session = URLSession(configuration: cfg)
+        defer { session.finishTasksAndInvalidate() }
+
+        let env = ProcessInfo.processInfo.environment
+        let dataDir = dataDirInfo.url
+        var candidateSessionTokens: [String] = []
+        let rawSessionCandidates: [String?] = [
+            env["HI0_HUB_SESSION_TOKEN"],
+            env["HI0_SESSION_TOKEN"],
+            env["HI0_PREVIEW_TOKEN"],
+            externalHubConfig?.inlineSessionToken,
+            Bundle.main.object(forInfoDictionaryKey: "HI0HubSessionToken") as? String,
+            readTrimmedTokenFile(dataDir.appendingPathComponent(".hub-session-token")),
+            readTrimmedTokenFile(dataDir.appendingPathComponent(".session-token")),
+            readTrimmedTokenFile(dataDir.appendingPathComponent(".launcher-token"))
+        ]
+        for raw in rawSessionCandidates {
+            if let tok = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !tok.isEmpty,
+               !candidateSessionTokens.contains(tok) {
+                candidateSessionTokens.append(tok)
+            }
+        }
+
+        let authSessionURL = hubURL.appendingPathComponent("api/auth/session")
+        for candidate in candidateSessionTokens {
+            if let res = sendSyncJSONPost(
+                session: session,
+                url: authSessionURL,
+                headers: [:],
+                body: ["token": candidate]
+            ), res.statusCode == 200 {
+                log("attached to external Hub via verified session token")
+                return .sessionToken(candidate)
+            }
+        }
+
+        if let inlineViewer = externalHubConfig?.inlineViewerToken, !inlineViewer.isEmpty {
+            log("attached to external Hub via inline viewer token")
+            return .inlineViewerToken(inlineViewer)
+        }
+
+        let usersURL = dataDir.appendingPathComponent("users.json")
+        if let usersData = try? Data(contentsOf: usersURL),
+           let root = try? JSONSerialization.jsonObject(with: usersData) as? [String: Any],
+           let rawUsers = root["users"] as? [[String: Any]] {
+            struct CandidateMcpUser {
+                let id: String
+                let token: String
+                let priority: Int
+            }
+            let preferredIds = ["fx-qa", "antigravity", "codex", "custom-agent", "admin"]
+            var candidates: [CandidateMcpUser] = []
+            for u in rawUsers {
+                let enabled = (u["enabled"] as? Bool) ?? true
+                let readonly = (u["readonly"] as? Bool) ?? false
+                guard enabled && !readonly,
+                      let id = (u["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !id.isEmpty,
+                      let tok = (u["token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !tok.isEmpty else {
+                    continue
+                }
+                let role = (u["role"] as? String)?.lowercased() ?? ""
+                let rank: Int
+                if role == "admin" {
+                    rank = 0
+                } else if let idx = preferredIds.firstIndex(of: id) {
+                    rank = 1 + idx
+                } else {
+                    rank = 100
+                }
+                candidates.append(CandidateMcpUser(id: id, token: tok, priority: rank))
+            }
+            candidates.sort { $0.priority < $1.priority }
+
+            for user in candidates.prefix(3) {
+                var mcpComps = URLComponents(url: hubURL.appendingPathComponent("mcp"), resolvingAgainstBaseURL: false)
+                mcpComps?.queryItems = [URLQueryItem(name: "user", value: user.id)]
+                guard let mcpURL = mcpComps?.url else { continue }
+
+                let initHeaders = [
+                    "Authorization": "Bearer \(user.token)",
+                    "Accept": "application/json, text/event-stream"
+                ]
+                let initBody: [String: Any] = [
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": [
+                        "protocolVersion": "2025-03-26",
+                        "clientInfo": ["name": "antigravity", "version": "0.4.0"],
+                        "capabilities": [
+                            "extensions": [
+                                "io.modelcontextprotocol/ui": [
+                                    "mimeTypes": ["text/html;profile=mcp-app"]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+                guard let initRes = sendSyncJSONPost(
+                    session: session,
+                    url: mcpURL,
+                    headers: initHeaders,
+                    body: initBody
+                ), initRes.statusCode == 200 else {
+                    continue
+                }
+
+                var mcpSessionId: String?
+                for (k, v) in initRes.responseHeaders where String(describing: k).lowercased() == "mcp-session-id" {
+                    let s = String(describing: v).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !s.isEmpty {
+                        mcpSessionId = s
+                        break
+                    }
+                }
+                guard let sid = mcpSessionId else { continue }
+
+                var callHeaders = initHeaders
+                callHeaders["Mcp-Session-Id"] = sid
+                let callBody: [String: Any] = [
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": [
+                        "name": "hi0_execute",
+                        "arguments": [String: Any]()
+                    ]
+                ]
+                guard let callRes = sendSyncJSONPost(
+                    session: session,
+                    url: mcpURL,
+                    headers: callHeaders,
+                    body: callBody
+                ), callRes.statusCode == 200,
+                      let rpcObj = decodeJSONOrSSEObject(callRes.data),
+                      let resultObj = rpcObj["result"] as? [String: Any],
+                      let metaObj = resultObj["_meta"] as? [String: Any],
+                      let viewerObj = metaObj["hi0/viewer"] as? [String: Any],
+                      let viewerToken = (viewerObj["token"] as? String)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines),
+                      !viewerToken.isEmpty else {
+                    continue
+                }
+
+                log("minted scoped viewer session for external Hub via MCP user=\(user.id)")
+                return .mintedViewerToken(
+                    token: viewerToken,
+                    mcpSessionId: sid,
+                    bearerToken: user.token,
+                    userId: user.id
+                )
+            }
+        }
+        return nil
+    }
+
+    private func resolveExternalHubAuthAsync(_ completion: @escaping (ExternalHubAuthKind?) -> Void) {
+        let priorAuth = externalHubAuth
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let next = self.resolveExternalHubAuthSynchronously()
+            if next != nil,
+               case .mintedViewerToken(_, let oldSid?, let oldBearer, let oldUser) = priorAuth,
+               !oldSid.isEmpty {
+                var comps = URLComponents(url: self.hubURL.appendingPathComponent("mcp"), resolvingAgainstBaseURL: false)
+                comps?.queryItems = [URLQueryItem(name: "user", value: oldUser)]
+                if let mcpURL = comps?.url {
+                    var req = URLRequest(url: mcpURL)
+                    req.httpMethod = "DELETE"
+                    req.timeoutInterval = 1.5
+                    req.setValue("Bearer \(oldBearer)", forHTTPHeaderField: "Authorization")
+                    req.setValue(oldSid, forHTTPHeaderField: "Mcp-Session-Id")
+                    req.setValue(self.hubURL.absoluteString, forHTTPHeaderField: "Origin")
+                    URLSession.shared.dataTask(with: req).resume()
+                }
+            }
+            DispatchQueue.main.async {
+                completion(next)
+            }
+        }
+    }
+
+    @discardableResult
+    private func startHubProcess() -> Bool {
+        guard !isExternalHubMode else { return false }
+        if let proc = hubProcess, proc.isRunning { return true }
+        guard let runtime = resolveRuntimePaths() else {
+            log("runtime or node executable missing")
+            onStartupError?(
+                currentLocale.hasPrefix("en") ? "\(appDisplayName) Runtime Missing" : "未找到 \(appDisplayName) 运行组件",
+                currentLocale.hasPrefix("en")
+                    ? "The bundled \(appDisplayName) runtime or Node.js (>=22.12) executable could not be found. Reinstall the app or install Node.js and retry."
+                    : "未检测到内置运行组件或 Node.js（>=22.12）。请重新安装完整版应用，或安装 Node.js 后点击重试。"
+            )
+            return false
+        }
+
+        let proc = Process()
+        proc.currentDirectoryURL = URL(fileURLWithPath: runtime.root)
+        proc.executableURL = URL(fileURLWithPath: runtime.nodePath)
+        proc.arguments = [runtime.cliPath]
+
+        var env = ProcessInfo.processInfo.environment
+        let basePath = env["PATH"] ?? "/usr/bin:/bin"
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + basePath
+        env["HI0_HUB_PORT"] = String(hubPort)
+        env["HI0_HUB_PORT_STRICT"] = "1"
+        env["HI0_HUB_SESSION_TOKEN"] = hubSessionToken
+        env["HI0_PARENT_STDIN_WATCH"] = "1"
+        env["HI0_APP_BUNDLE_PATH"] = Bundle.main.bundlePath
+        env["HI0_SHELL_PID"] = String(ProcessInfo.processInfo.processIdentifier)
+        let vaultHelperPath = Bundle.main.executablePath ?? CommandLine.arguments.first ?? ""
+        if !vaultHelperPath.isEmpty {
+            env["HI0_SECRET_VAULT_HELPER"] = vaultHelperPath
+            env["HI0_SECRET_VAULT_BACKEND"] = "macos-keychain"
+        }
+        if dataDirInfo.isCustomOverride {
+            env["HI0_DATA_DIR"] = dataDirInfo.url.path
+            env["HI0_DISABLE_MCP_AUTOSYNC"] = "1"
+            if (env["HI0_VM_NAME"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                env["HI0_VM_NAME"] = "hi0-v04-preview"
+            }
+        }
+        if let appVer = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+           !appVer.isEmpty {
+            env["HI0_APP_VERSION"] = appVer
+        }
+        if let staticDir = runtime.staticDir {
+            env["HI0_CONSOLE_DIST"] = staticDir
+        }
+        if let mcpStdio = runtime.mcpStdioPath {
+            env["HI0_MCP_STDIO_PATH"] = mcpStdio
+        }
+        proc.environment = env
+
+        let stdinPipe = Pipe()
+        proc.standardInput = stdinPipe
+        hubStdinPipe = stdinPipe
+
+        cleanupHubStdoutBridge()
+        let logDir = resolveHi0LogDir()
+        try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+        let logFile = logDir.appendingPathComponent("hi0-hub.log")
+        FileManager.default.createFile(atPath: logFile.path, contents: nil)
+        let logHandle = try? FileHandle(forWritingTo: logFile)
+        hubStdoutQueue.sync {
+            self.hubLogHandle = logHandle
+            self.hubStdoutLineBuffer.removeAll(keepingCapacity: false)
+            self.hubStdoutDiscardingOversizedLine = false
+            self.hubStdoutReachedEOF = false
+        }
+        if let logHandle {
+            proc.standardError = logHandle
+        }
+        let stdoutPipe = Pipe()
+        proc.standardOutput = stdoutPipe
+
+        let displayHubLogPath = formatPathForUserDisplay(logFile)
+        proc.terminationHandler = { [weak self] terminated in
+            DispatchQueue.main.async {
+                guard let self, !self.isTerminating else { return }
+                guard self.hubProcess === terminated else {
+                    self.log("ignoring stale hi0-hub exit pid=\(terminated.processIdentifier) status=\(terminated.terminationStatus)")
+                    return
+                }
+                self.log("hi0-hub exited unexpectedly status=\(terminated.terminationStatus)")
+                self.stopHubLivenessMonitor()
+                self.hubProcess = nil
+                self.shellOwnsHub = false
+                self.readinessPollGeneration &+= 1
+                let restartGeneration = self.readinessPollGeneration
+                if self.hubRestartAttempts < 3 {
+                    self.hubRestartAttempts += 1
+                    let delay = Double(self.hubRestartAttempts) * 0.8
+                    self.log("restarting hi0-hub attempt=\(self.hubRestartAttempts) in \(delay)s")
+                    self.hubReady = false
+                    self.loadingStarted = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                        guard let self, !self.isTerminating, self.readinessPollGeneration == restartGeneration else { return }
+                        self.ensureStarted()
+                    }
+                } else {
+                    self.hubReady = false
+                    self.loadingStarted = false
+                    self.onStartupError?(
+                        self.currentLocale.hasPrefix("en") ? "\(self.appDisplayName) Service Stopped" : "\(self.appDisplayName) 本地服务意外停止",
+                        self.currentLocale.hasPrefix("en")
+                            ? "Local runtime exited (code \(terminated.terminationStatus)). Check \(displayHubLogPath) and click Retry."
+                            : "本地服务异常退出（退出码 \(terminated.terminationStatus)）。可查看 \(displayHubLogPath) 并点击重试。"
+                    )
+                }
+            }
+        }
+
+        do {
+            stopHubLivenessMonitor()
+            try proc.run()
+            let readHandle = stdoutPipe.fileHandleForReading
+            let readFD = readHandle.fileDescriptor
+            let currentFlags = Darwin.fcntl(readFD, F_GETFL)
+            if currentFlags != -1 {
+                _ = Darwin.fcntl(readFD, F_SETFL, currentFlags | O_NONBLOCK)
+            }
+            let source = DispatchSource.makeReadSource(fileDescriptor: readFD, queue: hubStdoutQueue)
+            let cancelGroup = DispatchGroup()
+            cancelGroup.enter()
+            source.setEventHandler { [weak self] in
+                guard let self else {
+                    source.cancel()
+                    return
+                }
+                var buffer = [UInt8](repeating: 0, count: 8192)
+                while true {
+                    let bytesRead = Darwin.read(readFD, &buffer, buffer.count)
+                    if bytesRead > 0 {
+                        self.ingestHubStdoutChunkOnQueue(Data(bytes: buffer, count: bytesRead))
+                    } else if bytesRead == 0 {
+                        self.hubStdoutReachedEOF = true
+                        self.flushHubStdoutTailOnQueue()
+                        source.cancel()
+                        break
+                    } else {
+                        let err = errno
+                        if err == EINTR {
+                            continue
+                        }
+                        if err == EAGAIN || err == EWOULDBLOCK {
+                            break
+                        }
+                        self.hubStdoutReachedEOF = true
+                        self.flushHubStdoutTailOnQueue()
+                        source.cancel()
+                        break
+                    }
+                }
+            }
+            source.setCancelHandler { [weak self] in
+                if let self, !self.hubStdoutReachedEOF {
+                    self.drainHubStdoutFDOnQueue(readFD)
+                }
+                try? readHandle.close()
+                cancelGroup.leave()
+            }
+            hubStdoutSource = source
+            hubStdoutCancelGroup = cancelGroup
+            source.resume()
+
+            hubProcess = proc
+            shellOwnsHub = true
+            log("started hi0-hub pid=\(proc.processIdentifier) port=\(hubPort)")
+            return true
+        } catch {
+            try? stdoutPipe.fileHandleForReading.close()
+            cleanupHubStdoutBridge()
+            log("failed to start hi0-hub: \(error.localizedDescription)")
+            onStartupError?(
+                currentLocale.hasPrefix("en") ? "Failed to Launch \(appDisplayName)" : "无法启动 \(appDisplayName) 服务",
+                error.localizedDescription
+            )
+            return false
+        }
+    }
+
+    private func stopHubLivenessMonitor() {
+        hubLivenessTimer?.cancel()
+        hubLivenessTimer = nil
+        hubLivenessProbeInFlight = false
+        hubLivenessTracker = HubLivenessTracker()
+    }
+
+    private func startHubLivenessMonitor(for process: Process) {
+        guard !isExternalHubMode,
+              !isTerminating,
+              shellOwnsHub,
+              let activeProcess = hubProcess,
+              activeProcess === process,
+              process.isRunning else {
+            return
+        }
+        stopHubLivenessMonitor()
+        hubLivenessTracker.markReady()
+
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(
+            deadline: .now() + HubLivenessTracker.probeIntervalSeconds,
+            repeating: HubLivenessTracker.probeIntervalSeconds
+        )
+        timer.setEventHandler { [weak self, weak process] in
+            guard let self, let process else { return }
+            self.runHubLivenessProbe(for: process)
+        }
+        hubLivenessTimer = timer
+        timer.resume()
+    }
+
+    private func runHubLivenessProbe(for process: Process) {
+        guard !isExternalHubMode,
+              !isTerminating,
+              shellOwnsHub,
+              hubReady,
+              let activeProcess = hubProcess,
+              activeProcess === process,
+              process.isRunning else {
+            stopHubLivenessMonitor()
+            return
+        }
+        if hubLivenessProbeInFlight {
+            return
+        }
+        hubLivenessProbeInFlight = true
+        checkStatus(timeout: HubLivenessTracker.probeTimeoutSeconds) { [weak self, weak process] probe in
+            guard let self else { return }
+            self.hubLivenessProbeInFlight = false
+            guard !self.isExternalHubMode,
+                  !self.isTerminating,
+                  self.shellOwnsHub,
+                  self.hubReady,
+                  let process,
+                  let activeProcess = self.hubProcess,
+                  activeProcess === process,
+                  process.isRunning else {
+                return
+            }
+
+            let healthy: Bool
+            if case .ready = probe {
+                healthy = true
+            } else {
+                healthy = false
+            }
+
+            switch self.hubLivenessTracker.recordProbe(healthy: healthy) {
+            case .healthy(let shouldReset):
+                if shouldReset && self.hubRestartAttempts > 0 {
+                    self.hubRestartAttempts = 0
+                    self.log("hi0-hub healthy for 60s; reset hubRestartAttempts to 0")
+                }
+            case .probeFailed(let consecutiveFailures):
+                self.log("hi0-hub liveness probe failed (\(consecutiveFailures)/\(HubLivenessTracker.failureThreshold)) on port \(self.hubPort)")
+            case .hung:
+                self.log("hi0-hub unresponsive after \(HubLivenessTracker.failureThreshold) consecutive liveness probe failures; terminating hung process pid=\(process.processIdentifier)")
+                self.stopHubLivenessMonitor()
+                self.terminateHungHubProcess(process)
+            }
+        }
+    }
+
+    private func terminateHungHubProcess(_ process: Process) {
+        guard !isExternalHubMode,
+              !isTerminating,
+              shellOwnsHub,
+              let activeProcess = hubProcess,
+              activeProcess === process,
+              process.isRunning else {
+            return
+        }
+        if let pipe = hubStdinPipe {
+            try? pipe.fileHandleForWriting.close()
+            hubStdinPipe = nil
+        }
+        let pid = process.processIdentifier
+        process.terminate()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self, weak process] in
+            guard let self,
+                  !self.isTerminating,
+                  let process,
+                  self.hubProcess === process,
+                  process.isRunning else {
+                return
+            }
+            self.log("force-killing hung hi0-hub pid=\(pid)")
+            kill(pid, SIGKILL)
+        }
+    }
+
+    private func checkStatus(timeout: TimeInterval = 1.0, _ completion: @escaping (HubStatusProbeResult) -> Void) {
+        let statusURL = hubURL.appendingPathComponent("api/status")
+        let expectedVersion = isExternalHubMode ? nil : expectedAppVersion
+        var req = URLRequest(url: statusURL)
+        req.timeoutInterval = timeout
+        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        URLSession.shared.dataTask(with: req) { [weak self] data, response, _ in
+            var result: HubStatusProbeResult = .unavailable
+            if (response as? HTTPURLResponse)?.statusCode == 200,
+               let data,
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               (json["ok"] as? Bool) == true,
+               json["control"] != nil {
+                let foundVersion = (json["appVersion"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if let expectedVersion, foundVersion != expectedVersion {
+                    result = .staleVersion(foundVersion: foundVersion.isEmpty ? "unknown" : foundVersion)
+                } else {
+                    let authRequired = (json["authRequired"] as? Bool) ?? false
+                    var needsOnboarding = false
+                    let spaceUninitialized: Bool
+                    if let initialized = json["spaceInitialized"] as? Bool {
+                        spaceUninitialized = !initialized
+                    } else {
+                        spaceUninitialized = self?.isFirstRunUninitialized() ?? false
+                    }
+                    let vmObj = json["vm"] as? [String: Any]
+                    let vmWaylandReady = (vmObj?["waylandReady"] as? Bool) ?? false
+                    if spaceUninitialized {
+                        needsOnboarding = true
+                    } else if !vmWaylandReady,
+                              let bootstrap = json["bootstrap"] as? [String: Any],
+                              let ready = bootstrap["ready"] as? Bool,
+                              !ready {
+                        let phase = (bootstrap["phase"] as? String ?? "").lowercased()
+                        if phase == "idle" || phase == "need_container_cli" || phase == "downloading" || phase == "verifying" || phase == "importing" || phase == "error" {
+                            needsOnboarding = true
+                        }
+                    }
+                    result = .ready(needsOnboarding: needsOnboarding, authRequired: authRequired)
+                }
+            }
+            DispatchQueue.main.async {
+                completion(result)
+            }
+        }.resume()
+    }
+
+    private func handleHubListeningSignal() {
+        guard !isTerminating, !hubReady, !loadingStarted, !isResolvingExternalHubAuth else { return }
+        let generation = readinessPollGeneration
+        checkStatus { [weak self] probe in
+            guard let self, !self.isTerminating, self.readinessPollGeneration == generation else { return }
+            if case .ready(let needsOnboarding, let authRequired) = probe {
+                self.handleHubReadyProbe(
+                    needsOnboarding: needsOnboarding,
+                    authRequired: authRequired,
+                    generation: generation
+                )
+            }
+        }
+    }
+
+    private func handleHubReadyProbe(needsOnboarding: Bool, authRequired: Bool, generation: UInt64) {
+        if isExternalHubMode {
+            guard !hubReady && !loadingStarted && !isResolvingExternalHubAuth else { return }
+            if !authRequired {
+                cancelPendingHubWait()
+                externalHubAuth = .noAuth
+                loadingStarted = true
+                hubReady = true
+                log("external hub ready url=\(hubURL.absoluteString) authRequired=false")
+                onReady?(hubURL, effectiveSessionTokenForClient, effectiveViewerTokenForClient, needsOnboarding)
+                return
+            }
+            isResolvingExternalHubAuth = true
+            resolveExternalHubAuthAsync { [weak self] resolvedAuth in
+                guard let self else { return }
+                self.isResolvingExternalHubAuth = false
+                guard !self.isTerminating, self.readinessPollGeneration == generation else { return }
+                guard let resolvedAuth else {
+                    self.log("external hub auth resolution failed for \(self.hubURL.absoluteString)")
+                    let dataPath = formatPathForUserDisplay(self.dataDirInfo.url)
+                    self.onStartupError?(
+                        self.currentLocale.hasPrefix("en")
+                            ? "Preview Hub Authentication Required"
+                            : "外部预览服务需要身份认证",
+                        self.currentLocale.hasPrefix("en")
+                            ? "Connected to \(self.hubURL.absoluteString), but no valid session or MCP token was found in \(dataPath). Pass HI0_HUB_SESSION_TOKEN or ensure \(dataPath)/users.json is initialized, then click Retry."
+                            : "已检测到 \(self.hubURL.absoluteString)，但在 \(dataPath) 中未找到有效的会话令牌或 MCP 用户令牌。请传入 HI0_HUB_SESSION_TOKEN 或确认 \(dataPath)/users.json 已初始化后点击重试。"
+                    )
+                    return
+                }
+                self.cancelPendingHubWait()
+                self.externalHubAuth = resolvedAuth
+                self.loadingStarted = true
+                self.hubReady = true
+                self.log("external hub attached url=\(self.hubURL.absoluteString) needsOnboarding=\(needsOnboarding)")
+                self.onReady?(self.hubURL, self.effectiveSessionTokenForClient, self.effectiveViewerTokenForClient, needsOnboarding)
+            }
+            return
+        }
+        if !hubReady && !loadingStarted {
+            cancelPendingHubWait()
+            loadingStarted = true
+            hubReady = true
+            log("hub ready port=\(hubPort) needsOnboarding=\(needsOnboarding)")
+            if shellOwnsHub, !isExternalHubMode, let proc = hubProcess, proc.isRunning {
+                startHubLivenessMonitor(for: proc)
+            }
+            onReady?(hubURL, effectiveSessionTokenForClient, effectiveViewerTokenForClient, needsOnboarding)
+        }
+    }
+
+    private func waitForHubAndLoad(attemptsRemaining: Int) {
+        guard !isTerminating else { return }
+        if hubReady || loadingStarted || isResolvingExternalHubAuth { return }
+        cancelPendingHubWait()
+        readinessPollGeneration &+= 1
+        let generation = readinessPollGeneration
+        pollHubReadiness(attemptsRemaining: attemptsRemaining, generation: generation)
+    }
+
+    private func pollHubReadiness(attemptsRemaining: Int, generation: UInt64) {
+        guard !isTerminating, readinessPollGeneration == generation else { return }
+        if hubReady || loadingStarted || isResolvingExternalHubAuth { return }
+        checkStatus { [weak self] probe in
+            guard let self, !self.isTerminating, self.readinessPollGeneration == generation else { return }
+            if case .ready(let needsOnboarding, let authRequired) = probe {
+                self.handleHubReadyProbe(
+                    needsOnboarding: needsOnboarding,
+                    authRequired: authRequired,
+                    generation: generation
+                )
+                return
+            }
+            if self.hubReady || self.loadingStarted || self.isResolvingExternalHubAuth {
+                return
+            }
+            if attemptsRemaining <= 0 {
+                self.log("hub readiness timed out")
+                if self.isExternalHubMode {
+                    self.onStartupError?(
+                        self.currentLocale.hasPrefix("en")
+                            ? "\(self.appDisplayName) Preview Service Offline"
+                            : "\(self.appDisplayName) 外部预览服务未启动",
+                        self.currentLocale.hasPrefix("en")
+                            ? "Could not connect to external preview Hub at \(self.hubURL.absoluteString). Start the isolated preview Hub first and click Retry."
+                            : "无法连接到外部预览服务 \(self.hubURL.absoluteString)。请先启动隔离预览服务后点击重试。"
+                    )
+                } else {
+                    self.stopManagedHubProcess(reason: "startup readiness timed out")
+                    let displayHubLogPath = formatPathForUserDisplay(
+                        resolveHi0LogDir().appendingPathComponent("hi0-hub.log")
+                    )
+                    self.onStartupError?(
+                        self.currentLocale.hasPrefix("en")
+                            ? "\(self.appDisplayName) Startup Timed Out"
+                            : "\(self.appDisplayName) 服务启动超时",
+                        self.currentLocale.hasPrefix("en")
+                            ? "Could not connect to local service at \(self.hubHost):\(self.hubPort). Check \(displayHubLogPath) and click Retry."
+                            : "无法连接到本地服务 \(self.hubHost):\(self.hubPort)。请检查 \(displayHubLogPath) 后点击重试。"
+                    )
+                }
+                return
+            }
+            self.cancelPendingHubWait()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.hubWaitWorkItem = nil
+                guard !self.isTerminating, self.readinessPollGeneration == generation else { return }
+                self.pollHubReadiness(attemptsRemaining: attemptsRemaining - 1, generation: generation)
+            }
+            self.hubWaitWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+        }
+    }
+}
+
+final class LegacyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+    private static let cloudCanvasColor = NSColor(
+        srgbRed: 249.0 / 255.0,
+        green: 249.0 / 255.0,
+        blue: 250.0 / 255.0,
+        alpha: 1.0
+    )
+    private static let abyssCanvasColor = NSColor(
+        srgbRed: 5.0 / 255.0,
+        green: 7.0 / 255.0,
+        blue: 10.0 / 255.0,
+        alpha: 1.0
+    )
+    private static let dynamicShellBgColor = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? LegacyAppDelegate.abyssCanvasColor
+            : LegacyAppDelegate.cloudCanvasColor
+    }
+
+    private let singleInstanceLock: SingleInstanceLock
+    private let logger = RotatingFileLogger()
+    private let hubManager: HubProcessManager
+    private let appDisplayName: String = resolveAppDisplayName()
+    private let isAccessoryUIElement: Bool = isLSUIElementBundle()
+    private let dataDirInfo: ResolvedHi0DataDir = resolveHi0DataDirInfo()
+    private var activateObserver: NSObjectProtocol?
+    private var isShowingQuitAlert = false
+    private var window: FullBleedWindow!
+    private var containerView: FullBleedContainerView!
+    private var unifiedToolbar: NSToolbar?
+    private var webView: FullBleedWebView!
+    private var lastWakeSessionKey: String?
+    private var dismissedWakeSessionKey: String?
+    private var statusItem: NSStatusItem?
+    private var statusToggleWindowItem: NSMenuItem?
+    private var statusRuntimeItem: NSMenuItem?
+    private var statusBrowserItem: NSMenuItem?
+    private var statusLogsItem: NSMenuItem?
+    private var statusReloadItem: NSMenuItem?
+    private var statusQuitItem: NSMenuItem?
+    private var isExternalHubMode: Bool { hubManager.isExternalHubMode }
+    private var hubPort: Int { hubManager.hubPort }
+    private var hubURL: URL { hubManager.hubURL }
+    private var hubAuthURL: URL { hubManager.hubAuthURL }
+    private var hubBrowserAuthURL: URL { hubManager.hubAuthURL }
+    private var hubReady: Bool { hubManager.hubReady }
+    private var webViewLoadedHub = false
+    private var webViewLoadInFlight = false
+    private var webViewLoadRetryAttempts = 0
+    private var webViewRetryWorkItem: DispatchWorkItem?
+    private let maxWebViewLoadRetryAttempts = 3
+    private var pendingStartupError: (title: String, detail: String)?
+    private var pendingShowMainWindow = false
+    private var webViewCrashTracker = WebViewCrashTracker()
+    private var isTerminating = false
+    private var userHidWindow = false
+    private var hideUnloadWorkItem: DispatchWorkItem?
+    private let hideUnloadGraceSeconds: TimeInterval = 60.0
+    private var currentLocale: String = ShellStrings.normalizeLocale(Locale.preferredLanguages.first) {
+        didSet {
+            hubManager.currentLocale = currentLocale
+        }
+    }
+
+    private var shellStrings: ShellStrings {
+        ShellStrings.forLocale(currentLocale, appName: appDisplayName, isExternalHub: isExternalHubMode)
+    }
+
+    init(singleInstanceLock: SingleInstanceLock) {
+        self.singleInstanceLock = singleInstanceLock
+        self.hubManager = HubProcessManager(
+            logger: logger,
+            appDisplayName: appDisplayName,
+            dataDirInfo: dataDirInfo
+        )
+        self.hubManager.currentLocale = currentLocale
+        super.init()
+        self.hubManager.onReady = { [weak self] _, _, _, needsOnboarding in
+            guard let self, !self.isTerminating else { return }
+            self.refreshStatusMenuTitles()
+            if self.window?.isVisible == true || (!self.userHidWindow && (needsOnboarding || self.showWindowOnLaunch)) {
+                self.showMainWindow()
+            }
+        }
+        self.hubManager.onStartupError = { [weak self] title, detail in
+            guard let self, !self.isTerminating else { return }
+            self.showStartupErrorPage(title: title, detail: detail)
+        }
+        self.hubManager.onWakeCommand = { [weak self] focus, force, sessionKey, reason in
+            self?.handleShellWakeWindow(focus: focus, force: force, sessionKey: sessionKey, reason: reason)
+        }
+    }
+
+    private func ensureHubAndLoad() {
+        guard !isTerminating else { return }
+        pendingStartupError = nil
+        hubManager.ensureStarted()
     }
 
     static func resolveShowWindowOnLaunch(
@@ -468,7 +1984,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return true
     }
 
-    let showWindowOnLaunch: Bool = AppDelegate.resolveShowWindowOnLaunch()
+    let showWindowOnLaunch: Bool = LegacyAppDelegate.resolveShowWindowOnLaunch()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         logShell("applicationDidFinishLaunching")
@@ -625,7 +2141,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         webView.autoresizingMask = [.width, .height]
         webView.wantsLayer = true
         webView.setValue(false, forKey: "drawsBackground")
-        webView.underPageBackgroundColor = AppDelegate.dynamicShellBgColor
+        webView.underPageBackgroundColor = LegacyAppDelegate.dynamicShellBgColor
 
         containerView = FullBleedContainerView(frame: initialRect)
         containerView.wantsLayer = true
@@ -645,7 +2161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         window.delegate = self
         window.isReleasedWhenClosed = false
         window.collectionBehavior = [.managed, .fullScreenPrimary, .participatesInCycle]
-        window.backgroundColor = AppDelegate.dynamicShellBgColor
+        window.backgroundColor = LegacyAppDelegate.dynamicShellBgColor
         window.title = appDisplayName
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
@@ -671,13 +2187,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private func resolvedCanvasColor() -> NSColor {
         let appearance = window?.effectiveAppearance ?? NSApp.effectiveAppearance
         return appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? AppDelegate.abyssCanvasColor
-            : AppDelegate.cloudCanvasColor
+            ? LegacyAppDelegate.abyssCanvasColor
+            : LegacyAppDelegate.cloudCanvasColor
     }
 
     private func syncShellBackgroundLayers() {
         let solid = resolvedCanvasColor()
-        window?.backgroundColor = AppDelegate.dynamicShellBgColor
+        window?.backgroundColor = LegacyAppDelegate.dynamicShellBgColor
         webView?.underPageBackgroundColor = solid
         var resolvedCG: CGColor = solid.cgColor
         let appearance = window?.effectiveAppearance ?? NSApp.effectiveAppearance
@@ -814,16 +2330,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func applicationWillTerminate(_ notification: Notification) {
         logShell("applicationWillTerminate")
         isTerminating = true
-        stopHubLivenessMonitor()
-        readinessPollGeneration &+= 1
         cancelPendingHideUnload()
-        cancelPendingHubWait()
         cancelPendingWebViewRetry(resetAttempts: true)
         if let observer = activateObserver {
             DistributedNotificationCenter.default().removeObserver(observer)
             activateObserver = nil
         }
-        revokeMintedExternalMcpSessionSync()
+        hubManager.prepareForTermination()
         stopManagedHubProcess(reason: "application terminating", synchronous: true)
         singleInstanceLock.release()
         logger.flush()
@@ -835,67 +2348,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         gracefulTimeout: TimeInterval = 5.5,
         completion: (() -> Void)? = nil
     ) {
-        guard !isExternalHubMode else {
-            completion?()
-            return
-        }
-        if let pipe = hubStdinPipe {
-            try? pipe.fileHandleForWriting.close()
-            hubStdinPipe = nil
-        }
+        hubManager.stopHubProcess(
+            reason: reason,
+            synchronous: synchronous,
+            gracefulTimeout: gracefulTimeout,
+            completion: completion
+        )
+    }
 
-        let proc = hubProcess
-        let owned = shellOwnsHub
-        hubProcess = nil
-        shellOwnsHub = false
-        proc?.terminationHandler = nil
+    private func isLocalPortAvailable(_ port: Int) -> Bool {
+        hubManager.isPortAvailable(port)
+    }
 
-        guard owned, let proc, proc.isRunning else {
-            cleanupHubStdoutBridge()
-            completion?()
-            return
-        }
-
-        let pid = proc.processIdentifier
-        logShell("stopping managed hi0-hub pid=\(pid) (\(reason))")
-        proc.terminate()
-
-        if synchronous {
-            let deadline = ProcessInfo.processInfo.systemUptime + gracefulTimeout
-            while proc.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
-                Thread.sleep(forTimeInterval: 0.05)
-            }
-            if proc.isRunning {
-                logShell("force-killing hi0-hub pid=\(pid) (\(reason))")
-                kill(pid, SIGKILL)
-                let killDeadline = ProcessInfo.processInfo.systemUptime + 0.5
-                while proc.isRunning && ProcessInfo.processInfo.systemUptime < killDeadline {
-                    Thread.sleep(forTimeInterval: 0.02)
-                }
-            }
-            cleanupHubStdoutBridge()
-            completion?()
-            return
-        }
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let deadline = ProcessInfo.processInfo.systemUptime + gracefulTimeout
-            while proc.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
-                Thread.sleep(forTimeInterval: 0.05)
-            }
-            if proc.isRunning {
-                self?.logShell("force-killing hi0-hub pid=\(pid) (\(reason))")
-                kill(pid, SIGKILL)
-                let killDeadline = ProcessInfo.processInfo.systemUptime + 0.5
-                while proc.isRunning && ProcessInfo.processInfo.systemUptime < killDeadline {
-                    Thread.sleep(forTimeInterval: 0.02)
-                }
-            }
-            DispatchQueue.main.async {
-                self?.cleanupHubStdoutBridge()
-                completion?()
-            }
-        }
+    private func pickNonReservedFreeLocalPort() -> Int? {
+        hubManager.findNonReservedFreeLocalPort()
     }
 
     private func isLocalHubHost(_ host: String) -> Bool {
@@ -1006,16 +2472,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             guard isTrustedBootOrHubFrame(message.frameInfo) else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self, !self.isTerminating else { return }
-                self.readinessPollGeneration &+= 1
                 self.cancelPendingHideUnload()
                 self.cancelPendingWebViewRetry(resetAttempts: true)
-                self.stopHubLivenessMonitor()
+                self.hubManager.prepareForUserRetry()
                 self.webViewCrashTracker.reset()
-                self.hubRestartAttempts = 0
-                self.hubReady = false
                 self.webViewLoadedHub = false
                 self.webViewLoadInFlight = false
-                self.loadingStarted = false
                 self.showBootPage()
                 if self.isExternalHubMode {
                     self.ensureHubAndLoad()
@@ -1026,7 +2488,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     if !self.isLocalPortAvailable(self.hubPort),
                        let freePort = self.pickNonReservedFreeLocalPort() {
                         self.logShell("port \(self.hubPort) occupied during retry; switching to \(freePort)")
-                        self.hubPort = freePort
+                        self.hubManager.setHubPort(freePort)
                     }
                     self.ensureHubAndLoad()
                 }
@@ -1045,7 +2507,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 guard let self else { return }
                 self.logShell("quitForUpdate requested — terminating cleanly for atomic app swap")
                 self.isTerminating = true
-                self.readinessPollGeneration &+= 1
                 NSApp.terminate(nil)
             }
             return
@@ -1261,7 +2722,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func handleWebViewNavigationFailure(stage: String, error: Error) {
         let nsError = error as NSError
-        if AppDelegate.isBenignNavigationCancellation(error) {
+        if LegacyAppDelegate.isBenignNavigationCancellation(error) {
             logShell("\(stage) ignored benign cancellation domain=\(nsError.domain) code=\(nsError.code)")
             return
         }
@@ -1362,7 +2823,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             if self.hubReady {
                 self.reloadActiveHubEntry()
             } else {
-                self.loadingStarted = false
+                self.hubManager.resetStateForReload()
                 self.ensureHubAndLoad()
             }
         }
@@ -1635,11 +3096,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         hideUnloadWorkItem = nil
     }
 
-    private func cancelPendingHubWait() {
-        hubWaitWorkItem?.cancel()
-        hubWaitWorkItem = nil
-    }
-
     private func loadHubIntoWindowIfNeeded() {
         guard webView != nil else { return }
         if hubReady {
@@ -1725,162 +3181,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         window.orderFrontRegardless()
         refreshStatusMenuTitles()
-    }
-
-    private func cleanupHubStdoutBridge() {
-        let sourceToCancel = hubStdoutSource
-        let groupToWait = hubStdoutCancelGroup
-        hubStdoutSource = nil
-        hubStdoutCancelGroup = nil
-        if let sourceToCancel {
-            sourceToCancel.cancel()
-        }
-        if let groupToWait {
-            _ = groupToWait.wait(timeout: .now() + 2.0)
-        }
-        hubStdoutQueue.sync {
-            if !hubStdoutLineBuffer.isEmpty, let handle = hubLogHandle {
-                try? handle.write(contentsOf: hubStdoutLineBuffer)
-            }
-            hubStdoutLineBuffer.removeAll(keepingCapacity: false)
-            hubStdoutDiscardingOversizedLine = false
-            hubStdoutReachedEOF = false
-            if let handle = hubLogHandle {
-                try? handle.close()
-                hubLogHandle = nil
-            }
-        }
-    }
-
-    /// Scans only newly read bytes in a single O(N) forward pass (bytes already in
-    /// `hubStdoutLineBuffer` are guaranteed newline-free) and flushes oversized lines
-    /// directly to `hubLogHandle` so `hubStdoutLineBuffer` stays capped at `hubStdoutMaxLineBufferBytes`.
-    private func ingestHubStdoutChunkOnQueue(_ chunk: Data) {
-        var chunkStart = chunk.startIndex
-        if hubStdoutDiscardingOversizedLine {
-            if let nlIdx = chunk[chunkStart...].firstIndex(of: 0x0A) {
-                if let handle = hubLogHandle {
-                    try? handle.write(contentsOf: chunk[chunkStart...nlIdx])
-                }
-                hubStdoutDiscardingOversizedLine = false
-                chunkStart = nlIdx + 1
-            } else {
-                if let handle = hubLogHandle {
-                    try? handle.write(contentsOf: chunk[chunkStart...])
-                }
-                return
-            }
-        }
-
-        while chunkStart < chunk.endIndex {
-            if let nlIdx = chunk[chunkStart...].firstIndex(of: 0x0A) {
-                let segmentLen = nlIdx - chunkStart
-                if hubStdoutLineBuffer.count + segmentLen > hubStdoutMaxLineBufferBytes {
-                    if !hubStdoutLineBuffer.isEmpty {
-                        if let handle = hubLogHandle {
-                            try? handle.write(contentsOf: hubStdoutLineBuffer)
-                        }
-                        hubStdoutLineBuffer.removeAll(keepingCapacity: true)
-                    }
-                    if let handle = hubLogHandle {
-                        try? handle.write(contentsOf: chunk[chunkStart...nlIdx])
-                    }
-                } else if hubStdoutLineBuffer.isEmpty {
-                    processHubStdoutLine(Data(chunk[chunkStart..<nlIdx]), logHandle: hubLogHandle)
-                } else {
-                    hubStdoutLineBuffer.append(chunk[chunkStart..<nlIdx])
-                    let lineData = hubStdoutLineBuffer
-                    hubStdoutLineBuffer.removeAll(keepingCapacity: true)
-                    processHubStdoutLine(lineData, logHandle: hubLogHandle)
-                }
-                chunkStart = nlIdx + 1
-            } else {
-                let remainingCount = chunk.endIndex - chunkStart
-                if hubStdoutLineBuffer.count + remainingCount > hubStdoutMaxLineBufferBytes {
-                    if !hubStdoutLineBuffer.isEmpty {
-                        if let handle = hubLogHandle {
-                            try? handle.write(contentsOf: hubStdoutLineBuffer)
-                        }
-                        hubStdoutLineBuffer.removeAll(keepingCapacity: true)
-                    }
-                    if let handle = hubLogHandle {
-                        try? handle.write(contentsOf: chunk[chunkStart...])
-                    }
-                    hubStdoutDiscardingOversizedLine = true
-                } else {
-                    hubStdoutLineBuffer.append(chunk[chunkStart...])
-                }
-                break
-            }
-        }
-    }
-
-    private func flushHubStdoutTailOnQueue() {
-        if !hubStdoutLineBuffer.isEmpty {
-            let tail = hubStdoutLineBuffer
-            hubStdoutLineBuffer.removeAll(keepingCapacity: false)
-            processHubStdoutLine(tail, logHandle: hubLogHandle)
-        }
-        hubStdoutDiscardingOversizedLine = false
-    }
-
-    private func drainHubStdoutFDOnQueue(_ readFD: Int32, maxBytes: Int = 1024 * 1024) {
-        var buffer = [UInt8](repeating: 0, count: 8192)
-        var totalRead = 0
-        while totalRead < maxBytes {
-            let bytesRead = Darwin.read(readFD, &buffer, buffer.count)
-            if bytesRead > 0 {
-                totalRead += bytesRead
-                ingestHubStdoutChunkOnQueue(Data(bytes: buffer, count: bytesRead))
-            } else if bytesRead == 0 {
-                hubStdoutReachedEOF = true
-                flushHubStdoutTailOnQueue()
-                break
-            } else {
-                let err = errno
-                if err == EINTR {
-                    continue
-                }
-                if err == EAGAIN || err == EWOULDBLOCK {
-                    break
-                }
-                hubStdoutReachedEOF = true
-                flushHubStdoutTailOnQueue()
-                break
-            }
-        }
-    }
-
-    private func processHubStdoutLine(_ lineData: Data, logHandle: FileHandle?) {
-        if let line = String(data: lineData, encoding: .utf8) {
-            let trimmed = line.hasSuffix("\r") ? String(line.dropLast()) : line
-            if trimmed.hasPrefix(hi0ShellCommandPrefix) {
-                let jsonText = String(trimmed.dropFirst(hi0ShellCommandPrefix.count))
-                if let jsonData = jsonText.data(using: .utf8),
-                   let cmd = try? JSONDecoder().decode(ShellWakeCommand.self, from: jsonData),
-                   cmd.action == "show_window" {
-                    DispatchQueue.main.async { [weak self] in
-                        self?.handleShellWakeWindow(
-                            focus: cmd.focus ?? false,
-                            force: cmd.force ?? false,
-                            sessionKey: cmd.sessionKey,
-                            reason: cmd.reason
-                        )
-                    }
-                    return
-                }
-            }
-            if trimmed.hasPrefix(hi0HubListeningPrefix) {
-                DispatchQueue.main.async { [weak self] in
-                    self?.handleHubListeningSignal()
-                }
-            }
-        }
-        if let logHandle {
-            var out = lineData
-            out.append(0x0A)
-            try? logHandle.write(contentsOf: out)
-        }
     }
 
     @objc private func toggleMainWindow() {
@@ -2027,7 +3327,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc private func quitApplication() {
         isTerminating = true
-        readinessPollGeneration &+= 1
         cancelPendingHideUnload()
         cancelPendingWebViewRetry(resetAttempts: true)
         NSApp.terminate(nil)
@@ -2037,38 +3336,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         cancelPendingWebViewRetry(resetAttempts: false)
         webViewLoadedHub = false
         webViewLoadInFlight = true
-        if isExternalHubMode, case .mintedViewerToken = externalHubAuth {
-            // Re-mint a fresh viewer token in case the prior 10-minute viewer grant expired
-            resolveExternalHubAuthAsync { [weak self] resolved in
-                guard let self, !self.isTerminating else { return }
-                if let resolved {
-                    self.externalHubAuth = resolved
-                }
-                guard self.window.isVisible, !self.window.isMiniaturized else {
-                    self.webViewLoadInFlight = false
-                    self.webViewLoadedHub = false
-                    return
-                }
-                self.webViewLoadInFlight = true
-                self.webView.load(URLRequest(url: self.hubAuthURL))
+        hubManager.refreshExternalAuthIfNeeded { [weak self] in
+            guard let self, !self.isTerminating else { return }
+            guard self.window.isVisible, !self.window.isMiniaturized else {
+                self.webViewLoadInFlight = false
+                self.webViewLoadedHub = false
+                return
             }
-            return
+            self.webViewLoadInFlight = true
+            self.webView.load(URLRequest(url: self.hubAuthURL))
         }
-        webView.load(URLRequest(url: hubAuthURL))
     }
 
     @objc private func openInBrowser() {
-        if isExternalHubMode, case .mintedViewerToken = externalHubAuth {
-            resolveExternalHubAuthAsync { [weak self] resolved in
-                guard let self, !self.isTerminating else { return }
-                if let resolved {
-                    self.externalHubAuth = resolved
-                }
-                NSWorkspace.shared.open(self.hubBrowserAuthURL)
-            }
-            return
+        hubManager.refreshExternalAuthIfNeeded { [weak self] in
+            guard let self, !self.isTerminating else { return }
+            NSWorkspace.shared.open(self.hubBrowserAuthURL)
         }
-        NSWorkspace.shared.open(hubBrowserAuthURL)
     }
 
     @objc private func openLogsFolder() {
@@ -2092,7 +3376,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         } else {
             webViewLoadedHub = false
             webViewLoadInFlight = false
-            loadingStarted = false
+            hubManager.resetStateForReload()
             ensureHubAndLoad()
         }
     }
@@ -2216,17 +3500,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         webView.loadHTMLString(html, baseURL: nil)
     }
 
-    private struct ResolvedRuntime {
-        let root: String
-        let cliPath: String
-        let nodePath: String
-        let staticDir: String?
-        let mcpStdioPath: String?
-    }
-
     private func showStartupErrorPage(title: String, detail: String) {
         cancelPendingHideUnload()
-        cancelPendingHubWait()
+        hubManager.cancelPendingHubWait()
         cancelPendingWebViewRetry(resetAttempts: true)
         webViewLoadInFlight = false
         webViewLoadedHub = false
@@ -2316,1153 +3592,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
-    private func isLocalPortAvailable(_ port: Int) -> Bool {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
-        defer { close(fd) }
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = in_port_t(port).bigEndian
-        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-        let res = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        return res == 0
-    }
-
-    private func pickFreeLocalPort() -> Int? {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return nil }
-        defer { close(fd) }
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = 0
-        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-        let bindRes = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        guard bindRes == 0 else { return nil }
-        var boundAddr = sockaddr_in()
-        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let nameRes = withUnsafeMutablePointer(to: &boundAddr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                getsockname(fd, $0, &len)
-            }
-        }
-        guard nameRes == 0 else { return nil }
-        return Int(UInt16(bigEndian: boundAddr.sin_port))
-    }
-
-    private func resolveNodeExecutable(bundledRuntimeDir: String?) -> String? {
-        var candidates: [String] = []
-        if let dir = bundledRuntimeDir {
-            candidates.append(dir + "/node")
-            candidates.append(dir + "/bin/node")
-        }
-        if let envNode = ProcessInfo.processInfo.environment["HI0_NODE_BIN"], !envNode.isEmpty {
-            candidates.append(envNode)
-        }
-        candidates.append(contentsOf: [
-            "/opt/homebrew/bin/node",
-            "/usr/local/bin/node",
-            "/usr/bin/node",
-        ])
-        for candidate in candidates {
-            if FileManager.default.isExecutableFile(atPath: candidate) {
-                return candidate
-            }
-        }
-        return nil
-    }
-
-    private func resolveRuntimePaths() -> ResolvedRuntime? {
-        let fm = FileManager.default
-
-        // 1. Self-contained runtime inside Hi0.app/Contents/Resources/runtime
-        if let resURL = Bundle.main.resourceURL {
-            let bundledRoot = resURL.appendingPathComponent("runtime").path
-            let bundledCli = bundledRoot + "/packages/wland-hub/dist/cli.js"
-            if fm.fileExists(atPath: bundledCli) {
-                guard let nodeBin = resolveNodeExecutable(bundledRuntimeDir: bundledRoot) else {
-                    logShell("bundled runtime found but node binary missing")
-                    return nil
-                }
-                let bundledStatic = bundledRoot + "/apps/space-console/dist"
-                let bundledMcp = bundledRoot + "/packages/mcp-server/dist/stdio.js"
-                return ResolvedRuntime(
-                    root: bundledRoot,
-                    cliPath: bundledCli,
-                    nodePath: nodeBin,
-                    staticDir: fm.fileExists(atPath: bundledStatic) ? bundledStatic : nil,
-                    mcpStdioPath: fm.fileExists(atPath: bundledMcp) ? bundledMcp : nil
-                )
-            }
-        }
-
-        // 2. Explicit HI0_ROOT or workspace walk-up (local developer builds)
-        var workspaceRoot: String?
-        if let envRoot = ProcessInfo.processInfo.environment["HI0_ROOT"],
-           fm.fileExists(atPath: envRoot + "/packages/wland-hub/dist/cli.js") {
-            workspaceRoot = envRoot
-        } else {
-            var current = URL(fileURLWithPath: Bundle.main.bundlePath)
-            for _ in 0..<6 {
-                current.deleteLastPathComponent()
-                let candidate = current.path
-                if fm.fileExists(atPath: candidate + "/packages/wland-hub/dist/cli.js") {
-                    workspaceRoot = candidate
-                    break
-                }
-            }
-        }
-
-        guard let root = workspaceRoot,
-              let nodeBin = resolveNodeExecutable(bundledRuntimeDir: nil) else {
-            return nil
-        }
-        let devStatic = root + "/apps/space-console/dist"
-        let devMcp = root + "/packages/mcp-server/dist/stdio.js"
-        return ResolvedRuntime(
-            root: root,
-            cliPath: root + "/packages/wland-hub/dist/cli.js",
-            nodePath: nodeBin,
-            staticDir: fm.fileExists(atPath: devStatic) ? devStatic : nil,
-            mcpStdioPath: fm.fileExists(atPath: devMcp) ? devMcp : nil
-        )
-    }
-
-    private enum HubStatusProbeResult {
-        case ready(needsOnboarding: Bool, authRequired: Bool)
-        case staleVersion(foundVersion: String)
-        case unavailable
-    }
-
-    private var expectedAppVersion: String? {
-        guard let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else {
-            return nil
-        }
-        let trimmed = ver.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
-
-    private func isFirstRunUninitialized() -> Bool {
-        let spaceConfigURL = resolveHi0DataDir().appendingPathComponent("space.json")
-        return !FileManager.default.fileExists(atPath: spaceConfigURL.path)
-    }
-
-    private func runQuickCommand(
-        _ executablePath: String,
-        arguments: [String],
-        timeout: TimeInterval = 3.0
-    ) -> String? {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: executablePath)
-        proc.arguments = arguments
-        let pipe = Pipe()
-        let readHandle = pipe.fileHandleForReading
-        let writeHandle = pipe.fileHandleForWriting
-        proc.standardInput = FileHandle.nullDevice
-        proc.standardOutput = pipe
-        proc.standardError = FileHandle.nullDevice
-
-        var writeClosed = false
-        func closeWriteHandle() {
-            guard !writeClosed else { return }
-            writeClosed = true
-            try? writeHandle.close()
-        }
-        var readClosed = false
-        func closeReadHandle() {
-            guard !readClosed else { return }
-            readClosed = true
-            try? readHandle.close()
-        }
-        defer {
-            closeWriteHandle()
-            closeReadHandle()
-        }
-
-        let exitSem = DispatchSemaphore(value: 0)
-        proc.terminationHandler = { _ in
-            exitSem.signal()
-        }
-
-        do {
-            try proc.run()
-        } catch {
-            proc.terminationHandler = nil
-            return nil
-        }
-        closeWriteHandle()
-
-        let readGroup = DispatchGroup()
-        let dataLock = NSLock()
-        var outputData = Data()
-        readGroup.enter()
-        DispatchQueue.global(qos: .utility).async {
-            if let data = try? readHandle.readToEnd() {
-                dataLock.lock()
-                outputData = data
-                dataLock.unlock()
-            }
-            readGroup.leave()
-        }
-
-        if exitSem.wait(timeout: .now() + timeout) == .timedOut {
-            let pid = proc.processIdentifier
-            logShell("quick command timed out after \(timeout)s: \(executablePath) pid=\(pid)")
-            if proc.isRunning {
-                proc.terminate()
-                if exitSem.wait(timeout: .now() + 0.5) == .timedOut, proc.isRunning {
-                    kill(pid, SIGKILL)
-                    _ = exitSem.wait(timeout: .now() + 0.5)
-                }
-            }
-            closeReadHandle()
-            _ = readGroup.wait(timeout: .now() + 0.5)
-            return nil
-        }
-
-        let readCompleted = readGroup.wait(timeout: .now() + 1.0) == .success
-        guard readCompleted, proc.terminationStatus == 0 else { return nil }
-        dataLock.lock()
-        let finalData = outputData
-        dataLock.unlock()
-        return String(data: finalData, encoding: .utf8)
-    }
-
-    private func isHi0HubProcess(pid: pid_t) -> Bool {
-        guard let cmdLine = runQuickCommand("/bin/ps", arguments: ["-p", String(pid), "-o", "command="]) else {
-            return false
-        }
-        let lower = cmdLine.lowercased()
-        return lower.contains("wland-hub") || lower.contains("hi0-hub") || lower.contains("hi0.app")
-    }
-
-    private func terminateStaleHubOnPort(_ port: Int) {
-        let selfPid = ProcessInfo.processInfo.processIdentifier
-        guard let lsofOut = runQuickCommand("/usr/sbin/lsof", arguments: ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN", "-t"]) else {
-            logShell("could not inspect stale Hi0 Hub PID on port \(port) via lsof")
-            return
-        }
-        let pids = Set(
-            lsofOut
-                .split(whereSeparator: \.isNewline)
-                .compactMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-                .filter { $0 > 1 && $0 != selfPid }
-        )
-        var signaledPids: [pid_t] = []
-        for pid in pids {
-            guard isHi0HubProcess(pid: pid) else {
-                logShell("skipping non-Hi0 listener pid=\(pid) on port \(port)")
-                continue
-            }
-            logShell("terminating stale Hi0 Hub pid=\(pid) on port \(port) with SIGTERM")
-            kill(pid, SIGTERM)
-            signaledPids.append(pid)
-        }
-        guard !signaledPids.isEmpty else { return }
-
-        let gracefulDeadline = Date().addingTimeInterval(2.5)
-        while Date() < gracefulDeadline {
-            if isLocalPortAvailable(port) {
-                logShell("stale Hi0 Hub released port \(port)")
-                return
-            }
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-
-        for pid in signaledPids where kill(pid, 0) == 0 {
-            logShell("force-killing stale Hi0 Hub pid=\(pid) on port \(port) with SIGKILL")
-            kill(pid, SIGKILL)
-        }
-        let forceDeadline = Date().addingTimeInterval(0.6)
-        while Date() < forceDeadline {
-            if isLocalPortAvailable(port) {
-                logShell("stale Hi0 Hub forcefully released port \(port)")
-                return
-            }
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-    }
-
-    private func pickNonReservedFreeLocalPort() -> Int? {
-        if isIsolatedPreviewInstance {
-            return AppDelegate.pickIsolatedFreeLocalPort()
-        }
-        for _ in 0..<8 {
-            if let port = pickFreeLocalPort(), port != 17700 {
-                return port
-            }
-        }
-        return nil
-    }
-
-    private func reclaimPortAndStartHub(reason: String, generation: UInt64) {
-        guard !isExternalHubMode, !isTerminating, readinessPollGeneration == generation else { return }
-        let targetPort = self.hubPort
-        if isIsolatedPreviewInstance || targetPort == 17700 {
-            if let freePort = pickNonReservedFreeLocalPort() {
-                logShell("\(reason) on port \(targetPort); isolated preview switching to free port \(freePort)")
-                self.hubPort = freePort
-            }
-            if !startHubProcess() {
-                return
-            }
-            waitForHubAndLoad(attemptsRemaining: 80)
-            return
-        }
-        logShell("\(reason) on port \(targetPort); reclaiming port to launch shell-owned Hub")
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-            self.terminateStaleHubOnPort(targetPort)
-            DispatchQueue.main.async { [weak self] in
-                guard let self, !self.isTerminating, self.readinessPollGeneration == generation else { return }
-                if !self.isLocalPortAvailable(self.hubPort), let freePort = self.pickNonReservedFreeLocalPort() {
-                    self.logShell("port \(self.hubPort) still occupied after Hub cleanup; switching to \(freePort)")
-                    self.hubPort = freePort
-                }
-                if !self.startHubProcess() {
-                    return
-                }
-                self.waitForHubAndLoad(attemptsRemaining: 80)
-            }
-        }
-    }
-
-    private func ensureHubAndLoad() {
-        guard !isTerminating else { return }
-        pendingStartupError = nil
-        cancelPendingHubWait()
-        if let invalidReason = invalidExternalHubReason {
-            logShell("invalid external Hub configuration: \(invalidReason)")
-            showStartupErrorPage(
-                title: currentLocale.hasPrefix("en") ? "Invalid Preview Hub Configuration" : "外部预览服务配置无效",
-                detail: invalidReason
-            )
-            return
-        }
-        if isExternalHubMode {
-            waitForHubAndLoad(attemptsRemaining: 80)
-            return
-        }
-        readinessPollGeneration &+= 1
-        let generation = readinessPollGeneration
-        if isLocalPortAvailable(hubPort) {
-            if !startHubProcess() {
-                return
-            }
-            waitForHubAndLoad(attemptsRemaining: 80)
-            return
-        }
-        checkStatus { [weak self] probe in
-            guard let self, !self.isTerminating, self.readinessPollGeneration == generation else { return }
-            switch probe {
-            case .ready(_, let authRequired):
-                if authRequired && !self.hasExternalSessionToken && !self.shellOwnsHub {
-                    self.reclaimPortAndStartHub(
-                        reason: "pre-existing Hi0 Hub requires session auth not owned by this shell",
-                        generation: generation
-                    )
-                    return
-                }
-                self.waitForHubAndLoad(attemptsRemaining: 80)
-            case .staleVersion(let foundVersion):
-                let expected = self.expectedAppVersion ?? "unknown"
-                self.reclaimPortAndStartHub(
-                    reason: "stale Hi0 Hub (version=\(foundVersion), expected=\(expected)) holds port",
-                    generation: generation
-                )
-            case .unavailable:
-                // If default port is occupied by an unrelated non-Hi0 process, pick a free port automatically
-                if !self.isLocalPortAvailable(self.hubPort), let freePort = self.pickNonReservedFreeLocalPort() {
-                    self.logShell("port \(self.hubPort) occupied by non-Hi0 service; switching to \(freePort)")
-                    self.hubPort = freePort
-                }
-                if !self.startHubProcess() {
-                    return
-                }
-                self.waitForHubAndLoad(attemptsRemaining: 80)
-            }
-        }
-    }
-
-    private func readTrimmedTokenFile(_ url: URL) -> String? {
-        guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-        let firstLine = raw.split(whereSeparator: \.isNewline).first.map(String.init) ?? raw
-        let trimmed = firstLine.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
-
-    private func sendSyncJSONPost(
-        session: URLSession,
-        url: URL,
-        headers: [String: String],
-        body: [String: Any]
-    ) -> (statusCode: Int, responseHeaders: [AnyHashable: Any], data: Data)? {
-        guard let payload = try? JSONSerialization.data(withJSONObject: body) else { return nil }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 2.5
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue(hubURL.absoluteString, forHTTPHeaderField: "Origin")
-        for (k, v) in headers {
-            req.setValue(v, forHTTPHeaderField: k)
-        }
-        req.httpBody = payload
-
-        let sem = DispatchSemaphore(value: 0)
-        let lock = NSLock()
-        var captured: (statusCode: Int, responseHeaders: [AnyHashable: Any], data: Data)?
-        let task = session.dataTask(with: req) { data, response, _ in
-            if let http = response as? HTTPURLResponse {
-                let result = (
-                    statusCode: http.statusCode,
-                    responseHeaders: http.allHeaderFields,
-                    data: data ?? Data()
-                )
-                lock.lock()
-                captured = result
-                lock.unlock()
-            }
-            sem.signal()
-        }
-        task.resume()
-        if sem.wait(timeout: .now() + 3.0) == .timedOut {
-            task.cancel()
-            return nil
-        }
-        lock.lock()
-        let result = captured
-        lock.unlock()
-        return result
-    }
-
-    private func decodeJSONOrSSEObject(_ data: Data) -> [String: Any]? {
-        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            return obj
-        }
-        guard let text = String(data: data, encoding: .utf8) else { return nil }
-        for line in text.split(whereSeparator: \.isNewline).reversed() {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.hasPrefix("data:") {
-                let slice = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                if let lineData = slice.data(using: .utf8),
-                   let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] {
-                    return obj
-                }
-            }
-        }
-        return nil
-    }
-
-    private func revokeMintedExternalMcpSessionSync() {
-        guard case .mintedViewerToken(_, let sid?, let bearer, let userId) = externalHubAuth,
-              !sid.isEmpty else {
-            return
-        }
-        var comps = URLComponents(url: hubURL.appendingPathComponent("mcp"), resolvingAgainstBaseURL: false)
-        comps?.queryItems = [URLQueryItem(name: "user", value: userId)]
-        guard let mcpURL = comps?.url else { return }
-
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 1.0
-        cfg.timeoutIntervalForResource = 1.0
-        let session = URLSession(configuration: cfg)
-        defer { session.finishTasksAndInvalidate() }
-
-        var req = URLRequest(url: mcpURL)
-        req.httpMethod = "DELETE"
-        req.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
-        req.setValue(sid, forHTTPHeaderField: "Mcp-Session-Id")
-        req.setValue(hubURL.absoluteString, forHTTPHeaderField: "Origin")
-        let sem = DispatchSemaphore(value: 0)
-        session.dataTask(with: req) { _, _, _ in sem.signal() }.resume()
-        _ = sem.wait(timeout: .now() + 1.0)
-    }
-
-    private func resolveExternalHubAuthSynchronously() -> ExternalHubAuthKind? {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 2.5
-        cfg.timeoutIntervalForResource = 3.0
-        let session = URLSession(configuration: cfg)
-        defer { session.finishTasksAndInvalidate() }
-
-        let env = ProcessInfo.processInfo.environment
-        let dataDir = dataDirInfo.url
-        var candidateSessionTokens: [String] = []
-        let rawSessionCandidates: [String?] = [
-            env["HI0_HUB_SESSION_TOKEN"],
-            env["HI0_SESSION_TOKEN"],
-            env["HI0_PREVIEW_TOKEN"],
-            externalHubConfig?.inlineSessionToken,
-            Bundle.main.object(forInfoDictionaryKey: "HI0HubSessionToken") as? String,
-            readTrimmedTokenFile(dataDir.appendingPathComponent(".hub-session-token")),
-            readTrimmedTokenFile(dataDir.appendingPathComponent(".session-token")),
-            readTrimmedTokenFile(dataDir.appendingPathComponent(".launcher-token"))
-        ]
-        for raw in rawSessionCandidates {
-            if let tok = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !tok.isEmpty,
-               !candidateSessionTokens.contains(tok) {
-                candidateSessionTokens.append(tok)
-            }
-        }
-
-        let authSessionURL = hubURL.appendingPathComponent("api/auth/session")
-        for candidate in candidateSessionTokens {
-            if let res = sendSyncJSONPost(
-                session: session,
-                url: authSessionURL,
-                headers: [:],
-                body: ["token": candidate]
-            ), res.statusCode == 200 {
-                logShell("attached to external Hub via verified session token")
-                return .sessionToken(candidate)
-            }
-        }
-
-        if let inlineViewer = externalHubConfig?.inlineViewerToken, !inlineViewer.isEmpty {
-            logShell("attached to external Hub via inline viewer token")
-            return .inlineViewerToken(inlineViewer)
-        }
-
-        let usersURL = dataDir.appendingPathComponent("users.json")
-        if let usersData = try? Data(contentsOf: usersURL),
-           let root = try? JSONSerialization.jsonObject(with: usersData) as? [String: Any],
-           let rawUsers = root["users"] as? [[String: Any]] {
-            struct CandidateMcpUser {
-                let id: String
-                let token: String
-                let priority: Int
-            }
-            let preferredIds = ["fx-qa", "antigravity", "codex", "custom-agent", "admin"]
-            var candidates: [CandidateMcpUser] = []
-            for u in rawUsers {
-                let enabled = (u["enabled"] as? Bool) ?? true
-                let readonly = (u["readonly"] as? Bool) ?? false
-                guard enabled && !readonly,
-                      let id = (u["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !id.isEmpty,
-                      let tok = (u["token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !tok.isEmpty else {
-                    continue
-                }
-                let role = (u["role"] as? String)?.lowercased() ?? ""
-                let rank: Int
-                if role == "admin" {
-                    rank = 0
-                } else if let idx = preferredIds.firstIndex(of: id) {
-                    rank = 1 + idx
-                } else {
-                    rank = 100
-                }
-                candidates.append(CandidateMcpUser(id: id, token: tok, priority: rank))
-            }
-            candidates.sort { $0.priority < $1.priority }
-
-            for user in candidates.prefix(3) {
-                var mcpComps = URLComponents(url: hubURL.appendingPathComponent("mcp"), resolvingAgainstBaseURL: false)
-                mcpComps?.queryItems = [URLQueryItem(name: "user", value: user.id)]
-                guard let mcpURL = mcpComps?.url else { continue }
-
-                let initHeaders = [
-                    "Authorization": "Bearer \(user.token)",
-                    "Accept": "application/json, text/event-stream"
-                ]
-                let initBody: [String: Any] = [
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": [
-                        "protocolVersion": "2025-03-26",
-                        "clientInfo": ["name": "antigravity", "version": "0.4.0"],
-                        "capabilities": [
-                            "extensions": [
-                                "io.modelcontextprotocol/ui": [
-                                    "mimeTypes": ["text/html;profile=mcp-app"]
-                                ]
-                            ]
-                        ]
-                    ]
-                ]
-                guard let initRes = sendSyncJSONPost(
-                    session: session,
-                    url: mcpURL,
-                    headers: initHeaders,
-                    body: initBody
-                ), initRes.statusCode == 200 else {
-                    continue
-                }
-
-                var mcpSessionId: String?
-                for (k, v) in initRes.responseHeaders where String(describing: k).lowercased() == "mcp-session-id" {
-                    let s = String(describing: v).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !s.isEmpty {
-                        mcpSessionId = s
-                        break
-                    }
-                }
-                guard let sid = mcpSessionId else { continue }
-
-                var callHeaders = initHeaders
-                callHeaders["Mcp-Session-Id"] = sid
-                let callBody: [String: Any] = [
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "tools/call",
-                    "params": [
-                        "name": "hi0_execute",
-                        "arguments": [String: Any]()
-                    ]
-                ]
-                guard let callRes = sendSyncJSONPost(
-                    session: session,
-                    url: mcpURL,
-                    headers: callHeaders,
-                    body: callBody
-                ), callRes.statusCode == 200,
-                      let rpcObj = decodeJSONOrSSEObject(callRes.data),
-                      let resultObj = rpcObj["result"] as? [String: Any],
-                      let metaObj = resultObj["_meta"] as? [String: Any],
-                      let viewerObj = metaObj["hi0/viewer"] as? [String: Any],
-                      let viewerToken = (viewerObj["token"] as? String)?
-                        .trimmingCharacters(in: .whitespacesAndNewlines),
-                      !viewerToken.isEmpty else {
-                    continue
-                }
-
-                logShell("minted scoped viewer session for external Hub via MCP user=\(user.id)")
-                return .mintedViewerToken(
-                    token: viewerToken,
-                    mcpSessionId: sid,
-                    bearerToken: user.token,
-                    userId: user.id
-                )
-            }
-        }
-        return nil
-    }
-
-    private func resolveExternalHubAuthAsync(_ completion: @escaping (ExternalHubAuthKind?) -> Void) {
-        let priorAuth = externalHubAuth
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-            let next = self.resolveExternalHubAuthSynchronously()
-            if next != nil,
-               case .mintedViewerToken(_, let oldSid?, let oldBearer, let oldUser) = priorAuth,
-               !oldSid.isEmpty {
-                var comps = URLComponents(url: self.hubURL.appendingPathComponent("mcp"), resolvingAgainstBaseURL: false)
-                comps?.queryItems = [URLQueryItem(name: "user", value: oldUser)]
-                if let mcpURL = comps?.url {
-                    var req = URLRequest(url: mcpURL)
-                    req.httpMethod = "DELETE"
-                    req.timeoutInterval = 1.5
-                    req.setValue("Bearer \(oldBearer)", forHTTPHeaderField: "Authorization")
-                    req.setValue(oldSid, forHTTPHeaderField: "Mcp-Session-Id")
-                    req.setValue(self.hubURL.absoluteString, forHTTPHeaderField: "Origin")
-                    URLSession.shared.dataTask(with: req).resume()
-                }
-            }
-            DispatchQueue.main.async {
-                completion(next)
-            }
-        }
-    }
-
-    @discardableResult
-    private func startHubProcess() -> Bool {
-        guard !isExternalHubMode else { return false }
-        if let proc = hubProcess, proc.isRunning { return true }
-        guard let runtime = resolveRuntimePaths() else {
-            logShell("runtime or node executable missing")
-            showStartupErrorPage(
-                title: currentLocale.hasPrefix("en") ? "\(appDisplayName) Runtime Missing" : "未找到 \(appDisplayName) 运行组件",
-                detail: currentLocale.hasPrefix("en")
-                    ? "The bundled \(appDisplayName) runtime or Node.js (>=22.12) executable could not be found. Reinstall the app or install Node.js and retry."
-                    : "未检测到内置运行组件或 Node.js（>=22.12）。请重新安装完整版应用，或安装 Node.js 后点击重试。"
-            )
-            return false
-        }
-
-        let proc = Process()
-        proc.currentDirectoryURL = URL(fileURLWithPath: runtime.root)
-        proc.executableURL = URL(fileURLWithPath: runtime.nodePath)
-        proc.arguments = [runtime.cliPath]
-
-        var env = ProcessInfo.processInfo.environment
-        let basePath = env["PATH"] ?? "/usr/bin:/bin"
-        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + basePath
-        env["HI0_HUB_PORT"] = String(hubPort)
-        env["HI0_HUB_PORT_STRICT"] = "1"
-        env["HI0_HUB_SESSION_TOKEN"] = hubSessionToken
-        env["HI0_PARENT_STDIN_WATCH"] = "1"
-        env["HI0_APP_BUNDLE_PATH"] = Bundle.main.bundlePath
-        env["HI0_SHELL_PID"] = String(ProcessInfo.processInfo.processIdentifier)
-        let vaultHelperPath = Bundle.main.executablePath ?? CommandLine.arguments.first ?? ""
-        if !vaultHelperPath.isEmpty {
-            env["HI0_SECRET_VAULT_HELPER"] = vaultHelperPath
-            env["HI0_SECRET_VAULT_BACKEND"] = "macos-keychain"
-        }
-        if dataDirInfo.isCustomOverride {
-            env["HI0_DATA_DIR"] = dataDirInfo.url.path
-            env["HI0_DISABLE_MCP_AUTOSYNC"] = "1"
-            if (env["HI0_VM_NAME"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                env["HI0_VM_NAME"] = "hi0-v04-preview"
-            }
-        }
-        if let appVer = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
-           !appVer.isEmpty {
-            env["HI0_APP_VERSION"] = appVer
-        }
-        if let staticDir = runtime.staticDir {
-            env["HI0_CONSOLE_DIST"] = staticDir
-        }
-        if let mcpStdio = runtime.mcpStdioPath {
-            env["HI0_MCP_STDIO_PATH"] = mcpStdio
-        }
-        proc.environment = env
-
-        let stdinPipe = Pipe()
-        proc.standardInput = stdinPipe
-        hubStdinPipe = stdinPipe
-
-        cleanupHubStdoutBridge()
-        let logDir = resolveHi0LogDir()
-        try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
-        let logFile = logDir.appendingPathComponent("hi0-hub.log")
-        FileManager.default.createFile(atPath: logFile.path, contents: nil)
-        let logHandle = try? FileHandle(forWritingTo: logFile)
-        hubStdoutQueue.sync {
-            self.hubLogHandle = logHandle
-            self.hubStdoutLineBuffer.removeAll(keepingCapacity: false)
-            self.hubStdoutDiscardingOversizedLine = false
-            self.hubStdoutReachedEOF = false
-        }
-        if let logHandle {
-            proc.standardError = logHandle
-        }
-        let stdoutPipe = Pipe()
-        proc.standardOutput = stdoutPipe
-
-        let displayHubLogPath = formatPathForUserDisplay(logFile)
-        proc.terminationHandler = { [weak self] terminated in
-            DispatchQueue.main.async {
-                guard let self, !self.isTerminating else { return }
-                guard self.hubProcess === terminated else {
-                    self.logShell("ignoring stale hi0-hub exit pid=\(terminated.processIdentifier) status=\(terminated.terminationStatus)")
-                    return
-                }
-                self.logShell("hi0-hub exited unexpectedly status=\(terminated.terminationStatus)")
-                self.stopHubLivenessMonitor()
-                self.hubProcess = nil
-                self.shellOwnsHub = false
-                self.readinessPollGeneration &+= 1
-                let restartGeneration = self.readinessPollGeneration
-                if self.hubRestartAttempts < 3 {
-                    self.hubRestartAttempts += 1
-                    let delay = Double(self.hubRestartAttempts) * 0.8
-                    self.logShell("restarting hi0-hub attempt=\(self.hubRestartAttempts) in \(delay)s")
-                    self.cancelPendingWebViewRetry(resetAttempts: true)
-                    self.hubReady = false
-                    self.webViewLoadedHub = false
-                    self.webViewLoadInFlight = false
-                    self.loadingStarted = false
-                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                        guard let self, !self.isTerminating, self.readinessPollGeneration == restartGeneration else { return }
-                        self.ensureHubAndLoad()
-                    }
-                } else {
-                    self.cancelPendingWebViewRetry(resetAttempts: true)
-                    self.hubReady = false
-                    self.webViewLoadedHub = false
-                    self.webViewLoadInFlight = false
-                    self.loadingStarted = false
-                    self.showStartupErrorPage(
-                        title: self.currentLocale.hasPrefix("en") ? "\(self.appDisplayName) Service Stopped" : "\(self.appDisplayName) 本地服务意外停止",
-                        detail: self.currentLocale.hasPrefix("en")
-                            ? "Local runtime exited (code \(terminated.terminationStatus)). Check \(displayHubLogPath) and click Retry."
-                            : "本地服务异常退出（退出码 \(terminated.terminationStatus)）。可查看 \(displayHubLogPath) 并点击重试。"
-                    )
-                }
-            }
-        }
-
-        do {
-            stopHubLivenessMonitor()
-            try proc.run()
-            let readHandle = stdoutPipe.fileHandleForReading
-            let readFD = readHandle.fileDescriptor
-            let currentFlags = Darwin.fcntl(readFD, F_GETFL)
-            if currentFlags != -1 {
-                _ = Darwin.fcntl(readFD, F_SETFL, currentFlags | O_NONBLOCK)
-            }
-            let source = DispatchSource.makeReadSource(fileDescriptor: readFD, queue: hubStdoutQueue)
-            let cancelGroup = DispatchGroup()
-            cancelGroup.enter()
-            source.setEventHandler { [weak self] in
-                guard let self else {
-                    source.cancel()
-                    return
-                }
-                var buffer = [UInt8](repeating: 0, count: 8192)
-                while true {
-                    let bytesRead = Darwin.read(readFD, &buffer, buffer.count)
-                    if bytesRead > 0 {
-                        self.ingestHubStdoutChunkOnQueue(Data(bytes: buffer, count: bytesRead))
-                    } else if bytesRead == 0 {
-                        self.hubStdoutReachedEOF = true
-                        self.flushHubStdoutTailOnQueue()
-                        source.cancel()
-                        break
-                    } else {
-                        let err = errno
-                        if err == EINTR {
-                            continue
-                        }
-                        if err == EAGAIN || err == EWOULDBLOCK {
-                            break
-                        }
-                        self.hubStdoutReachedEOF = true
-                        self.flushHubStdoutTailOnQueue()
-                        source.cancel()
-                        break
-                    }
-                }
-            }
-            source.setCancelHandler { [weak self] in
-                if let self, !self.hubStdoutReachedEOF {
-                    self.drainHubStdoutFDOnQueue(readFD)
-                }
-                try? readHandle.close()
-                cancelGroup.leave()
-            }
-            hubStdoutSource = source
-            hubStdoutCancelGroup = cancelGroup
-            source.resume()
-
-            hubProcess = proc
-            shellOwnsHub = true
-            logShell("started hi0-hub pid=\(proc.processIdentifier) port=\(hubPort)")
-            return true
-        } catch {
-            try? stdoutPipe.fileHandleForReading.close()
-            cleanupHubStdoutBridge()
-            logShell("failed to start hi0-hub: \(error.localizedDescription)")
-            showStartupErrorPage(
-                title: currentLocale.hasPrefix("en") ? "Failed to Launch \(appDisplayName)" : "无法启动 \(appDisplayName) 服务",
-                detail: error.localizedDescription
-            )
-            return false
-        }
-    }
-
-    private func stopHubLivenessMonitor() {
-        hubLivenessTimer?.cancel()
-        hubLivenessTimer = nil
-        hubLivenessProbeInFlight = false
-        hubLivenessTracker = HubLivenessTracker()
-    }
-
-    private func startHubLivenessMonitor(for process: Process) {
-        guard !isExternalHubMode,
-              !isTerminating,
-              shellOwnsHub,
-              let activeProcess = hubProcess,
-              activeProcess === process,
-              process.isRunning else {
-            return
-        }
-        stopHubLivenessMonitor()
-        hubLivenessTracker.markReady()
-
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(
-            deadline: .now() + HubLivenessTracker.probeIntervalSeconds,
-            repeating: HubLivenessTracker.probeIntervalSeconds
-        )
-        timer.setEventHandler { [weak self, weak process] in
-            guard let self, let process else { return }
-            self.runHubLivenessProbe(for: process)
-        }
-        hubLivenessTimer = timer
-        timer.resume()
-    }
-
-    private func runHubLivenessProbe(for process: Process) {
-        guard !isExternalHubMode,
-              !isTerminating,
-              shellOwnsHub,
-              hubReady,
-              let activeProcess = hubProcess,
-              activeProcess === process,
-              process.isRunning else {
-            stopHubLivenessMonitor()
-            return
-        }
-        if hubLivenessProbeInFlight {
-            return
-        }
-        hubLivenessProbeInFlight = true
-        checkStatus(timeout: HubLivenessTracker.probeTimeoutSeconds) { [weak self, weak process] probe in
-            guard let self else { return }
-            self.hubLivenessProbeInFlight = false
-            guard !self.isExternalHubMode,
-                  !self.isTerminating,
-                  self.shellOwnsHub,
-                  self.hubReady,
-                  let process,
-                  let activeProcess = self.hubProcess,
-                  activeProcess === process,
-                  process.isRunning else {
-                return
-            }
-
-            let healthy: Bool
-            if case .ready = probe {
-                healthy = true
-            } else {
-                healthy = false
-            }
-
-            switch self.hubLivenessTracker.recordProbe(healthy: healthy) {
-            case .healthy(let shouldReset):
-                if shouldReset && self.hubRestartAttempts > 0 {
-                    self.hubRestartAttempts = 0
-                    self.logShell("hi0-hub healthy for 60s; reset hubRestartAttempts to 0")
-                }
-            case .probeFailed(let consecutiveFailures):
-                self.logShell("hi0-hub liveness probe failed (\(consecutiveFailures)/\(HubLivenessTracker.failureThreshold)) on port \(self.hubPort)")
-            case .hung:
-                self.logShell("hi0-hub unresponsive after \(HubLivenessTracker.failureThreshold) consecutive liveness probe failures; terminating hung process pid=\(process.processIdentifier)")
-                self.stopHubLivenessMonitor()
-                self.terminateHungHubProcess(process)
-            }
-        }
-    }
-
-    private func terminateHungHubProcess(_ process: Process) {
-        guard !isExternalHubMode,
-              !isTerminating,
-              shellOwnsHub,
-              let activeProcess = hubProcess,
-              activeProcess === process,
-              process.isRunning else {
-            return
-        }
-        if let pipe = hubStdinPipe {
-            try? pipe.fileHandleForWriting.close()
-            hubStdinPipe = nil
-        }
-        let pid = process.processIdentifier
-        process.terminate()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self, weak process] in
-            guard let self,
-                  !self.isTerminating,
-                  let process,
-                  self.hubProcess === process,
-                  process.isRunning else {
-                return
-            }
-            self.logShell("force-killing hung hi0-hub pid=\(pid)")
-            kill(pid, SIGKILL)
-        }
-    }
-
-    private func checkStatus(timeout: TimeInterval = 1.0, _ completion: @escaping (HubStatusProbeResult) -> Void) {
-        let statusURL = hubURL.appendingPathComponent("api/status")
-        let expectedVersion = isExternalHubMode ? nil : expectedAppVersion
-        var req = URLRequest(url: statusURL)
-        req.timeoutInterval = timeout
-        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        URLSession.shared.dataTask(with: req) { [weak self] data, response, _ in
-            var result: HubStatusProbeResult = .unavailable
-            if (response as? HTTPURLResponse)?.statusCode == 200,
-               let data,
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               (json["ok"] as? Bool) == true,
-               json["control"] != nil {
-                let foundVersion = (json["appVersion"] as? String)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                if let expectedVersion, foundVersion != expectedVersion {
-                    result = .staleVersion(foundVersion: foundVersion.isEmpty ? "unknown" : foundVersion)
-                } else {
-                    let authRequired = (json["authRequired"] as? Bool) ?? false
-                    var needsOnboarding = false
-                    let spaceUninitialized: Bool
-                    if let initialized = json["spaceInitialized"] as? Bool {
-                        spaceUninitialized = !initialized
-                    } else {
-                        spaceUninitialized = self?.isFirstRunUninitialized() ?? false
-                    }
-                    let vmObj = json["vm"] as? [String: Any]
-                    let vmWaylandReady = (vmObj?["waylandReady"] as? Bool) ?? false
-                    if spaceUninitialized {
-                        needsOnboarding = true
-                    } else if !vmWaylandReady,
-                              let bootstrap = json["bootstrap"] as? [String: Any],
-                              let ready = bootstrap["ready"] as? Bool,
-                              !ready {
-                        let phase = (bootstrap["phase"] as? String ?? "").lowercased()
-                        // Auto-open the standalone window for fresh-install idle (!ready) and real setup/error phases,
-                        // never for normal returning-user transient boot phases (checking/starting_engine/starting_vm).
-                        if phase == "idle" || phase == "need_container_cli" || phase == "downloading" || phase == "verifying" || phase == "importing" || phase == "error" {
-                            needsOnboarding = true
-                        }
-                    }
-                    result = .ready(needsOnboarding: needsOnboarding, authRequired: authRequired)
-                }
-            }
-            DispatchQueue.main.async {
-                completion(result)
-            }
-        }.resume()
-    }
-
-    private func handleHubListeningSignal() {
-        guard !isTerminating, !hubReady, !loadingStarted, !isResolvingExternalHubAuth else { return }
-        let generation = readinessPollGeneration
-        checkStatus { [weak self] probe in
-            guard let self, !self.isTerminating, self.readinessPollGeneration == generation else { return }
-            if case .ready(let needsOnboarding, let authRequired) = probe {
-                self.handleHubReadyProbe(
-                    needsOnboarding: needsOnboarding,
-                    authRequired: authRequired,
-                    generation: generation
-                )
-            }
-        }
-    }
-
-    private func handleHubReadyProbe(needsOnboarding: Bool, authRequired: Bool, generation: UInt64) {
-        if isExternalHubMode {
-            guard !hubReady && !loadingStarted && !isResolvingExternalHubAuth else { return }
-            if !authRequired {
-                cancelPendingHubWait()
-                externalHubAuth = .noAuth
-                loadingStarted = true
-                hubReady = true
-                logShell("external hub ready url=\(hubURL.absoluteString) authRequired=false")
-                refreshStatusMenuTitles()
-                if window?.isVisible == true || (!userHidWindow && (needsOnboarding || showWindowOnLaunch)) {
-                    showMainWindow()
-                }
-                return
-            }
-            isResolvingExternalHubAuth = true
-            resolveExternalHubAuthAsync { [weak self] resolvedAuth in
-                guard let self else { return }
-                self.isResolvingExternalHubAuth = false
-                guard !self.isTerminating, self.readinessPollGeneration == generation else { return }
-                guard let resolvedAuth else {
-                    self.logShell("external hub auth resolution failed for \(self.hubURL.absoluteString)")
-                    let dataPath = formatPathForUserDisplay(self.dataDirInfo.url)
-                    self.showStartupErrorPage(
-                        title: self.currentLocale.hasPrefix("en")
-                            ? "Preview Hub Authentication Required"
-                            : "外部预览服务需要身份认证",
-                        detail: self.currentLocale.hasPrefix("en")
-                            ? "Connected to \(self.hubURL.absoluteString), but no valid session or MCP token was found in \(dataPath). Pass HI0_HUB_SESSION_TOKEN or ensure \(dataPath)/users.json is initialized, then click Retry."
-                            : "已检测到 \(self.hubURL.absoluteString)，但在 \(dataPath) 中未找到有效的会话令牌或 MCP 用户令牌。请传入 HI0_HUB_SESSION_TOKEN 或确认 \(dataPath)/users.json 已初始化后点击重试。"
-                    )
-                    return
-                }
-                self.cancelPendingHubWait()
-                self.externalHubAuth = resolvedAuth
-                self.loadingStarted = true
-                self.hubReady = true
-                self.logShell("external hub attached url=\(self.hubURL.absoluteString) needsOnboarding=\(needsOnboarding)")
-                self.refreshStatusMenuTitles()
-                if self.window?.isVisible == true || (!self.userHidWindow && (needsOnboarding || self.showWindowOnLaunch)) {
-                    self.showMainWindow()
-                }
-            }
-            return
-        }
-        if !hubReady && !loadingStarted {
-            cancelPendingHubWait()
-            loadingStarted = true
-            hubReady = true
-            logShell("hub ready port=\(hubPort) needsOnboarding=\(needsOnboarding)")
-            if shellOwnsHub, !isExternalHubMode, let proc = hubProcess, proc.isRunning {
-                startHubLivenessMonitor(for: proc)
-            }
-            refreshStatusMenuTitles()
-            if window?.isVisible == true || (!userHidWindow && (needsOnboarding || showWindowOnLaunch)) {
-                showMainWindow()
-            }
-        }
-    }
-
-    private func waitForHubAndLoad(attemptsRemaining: Int) {
-        guard !isTerminating else { return }
-        if hubReady || loadingStarted || isResolvingExternalHubAuth { return }
-        cancelPendingHubWait()
-        readinessPollGeneration &+= 1
-        let generation = readinessPollGeneration
-        pollHubReadiness(attemptsRemaining: attemptsRemaining, generation: generation)
-    }
-
-    private func pollHubReadiness(attemptsRemaining: Int, generation: UInt64) {
-        guard !isTerminating, readinessPollGeneration == generation else { return }
-        if hubReady || loadingStarted || isResolvingExternalHubAuth { return }
-        checkStatus { [weak self] probe in
-            guard let self, !self.isTerminating, self.readinessPollGeneration == generation else { return }
-            if case .ready(let needsOnboarding, let authRequired) = probe {
-                self.handleHubReadyProbe(
-                    needsOnboarding: needsOnboarding,
-                    authRequired: authRequired,
-                    generation: generation
-                )
-                return
-            }
-            if self.hubReady || self.loadingStarted || self.isResolvingExternalHubAuth {
-                return
-            }
-            if attemptsRemaining <= 0 {
-                self.logShell("hub readiness timed out")
-                if self.isExternalHubMode {
-                    self.showStartupErrorPage(
-                        title: self.currentLocale.hasPrefix("en")
-                            ? "\(self.appDisplayName) Preview Service Offline"
-                            : "\(self.appDisplayName) 外部预览服务未启动",
-                        detail: self.currentLocale.hasPrefix("en")
-                            ? "Could not connect to external preview Hub at \(self.hubURL.absoluteString). Start the isolated preview Hub first and click Retry."
-                            : "无法连接到外部预览服务 \(self.hubURL.absoluteString)。请先启动隔离预览服务后点击重试。"
-                    )
-                } else {
-                    self.stopManagedHubProcess(reason: "startup readiness timed out")
-                    let displayHubLogPath = formatPathForUserDisplay(
-                        resolveHi0LogDir().appendingPathComponent("hi0-hub.log")
-                    )
-                    self.showStartupErrorPage(
-                        title: self.currentLocale.hasPrefix("en")
-                            ? "\(self.appDisplayName) Startup Timed Out"
-                            : "\(self.appDisplayName) 服务启动超时",
-                        detail: self.currentLocale.hasPrefix("en")
-                            ? "Could not connect to local service at \(self.hubHost):\(self.hubPort). Check \(displayHubLogPath) and click Retry."
-                            : "无法连接到本地服务 \(self.hubHost):\(self.hubPort)。请检查 \(displayHubLogPath) 后点击重试。"
-                    )
-                }
-                return
-            }
-            self.cancelPendingHubWait()
-            let work = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                self.hubWaitWorkItem = nil
-                guard !self.isTerminating, self.readinessPollGeneration == generation else { return }
-                self.pollHubReadiness(attemptsRemaining: attemptsRemaining - 1, generation: generation)
-            }
-            self.hubWaitWorkItem = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
-        }
-    }
 }
 
 private enum MacKeychainVault {
@@ -3568,8 +3697,97 @@ guard let singleInstanceLock = SingleInstanceLock.acquireOrFocusExisting() else 
     exit(0)
 }
 
-let app = NSApplication.shared
-let delegate = AppDelegate(singleInstanceLock: singleInstanceLock)
-app.setActivationPolicy((!isLSUIElementBundle() || delegate.showWindowOnLaunch) ? .regular : .accessory)
-app.delegate = delegate
-app.run()
+let shellMode = resolveFusionShellMode(
+    arguments: CommandLine.arguments,
+    environment: ProcessInfo.processInfo.environment
+)
+
+switch shellMode {
+case .legacy:
+    let app = NSApplication.shared
+    let delegate = LegacyAppDelegate(singleInstanceLock: singleInstanceLock)
+    app.setActivationPolicy((!isLSUIElementBundle() || delegate.showWindowOnLaunch) ? .regular : .accessory)
+    app.delegate = delegate
+    withExtendedLifetime(delegate) {
+        app.run()
+    }
+case .fusion:
+    let logger = RotatingFileLogger()
+    let isDemoMode = CommandLine.arguments.contains("--demo")
+    if isDemoMode {
+        logger.log("launching Hi0 in Native Fusion --demo mode")
+        MainActor.assumeIsolated {
+            Hi0FusionMain.run(
+                hubBaseURL: nil,
+                sessionToken: nil,
+                demoMode: true,
+                externalHubMode: false,
+                logger: { logger.log($0) },
+                onWillTerminate: {
+                    singleInstanceLock.release()
+                    logger.flush()
+                }
+            )
+        }
+    } else {
+        let hubManager = HubProcessManager(logger: logger)
+        var activateObserver: NSObjectProtocol?
+        logger.log("launching Hi0 in Native Fusion real-Hub mode port=\(hubManager.hubPort) external=\(hubManager.isExternalHubMode)")
+        MainActor.assumeIsolated {
+            Hi0FusionMain.run(
+                hubBaseURL: nil,
+                sessionToken: nil,
+                demoMode: false,
+                externalHubMode: hubManager.isExternalHubMode,
+                logger: { logger.log($0) },
+                onDidFinishLaunching: { bridge in
+                    activateObserver = DistributedNotificationCenter.default().addObserver(
+                        forName: SingleInstanceLock.activateNotificationName,
+                        object: singleInstanceLock.lockPath,
+                        queue: .main
+                    ) { _ in
+                        MainActor.assumeIsolated {
+                            logger.log("received activation request from secondary launch")
+                            bridge.handleSecondaryLaunchActivation()
+                        }
+                    }
+                    hubManager.onReady = { url, sessionToken, viewerToken, _ in
+                        MainActor.assumeIsolated {
+                            bridge.attachHub(
+                                baseURL: url,
+                                sessionToken: sessionToken,
+                                viewerToken: viewerToken,
+                                externalHubMode: hubManager.isExternalHubMode
+                            )
+                        }
+                    }
+                    hubManager.onStartupError = { title, detail in
+                        MainActor.assumeIsolated {
+                            bridge.reportHubStartupError(title: title, detail: detail)
+                        }
+                    }
+                    hubManager.onWakeCommand = { focus, force, sessionKey, reason in
+                        MainActor.assumeIsolated {
+                            bridge.handleHubWakeCommand(
+                                focus: focus,
+                                force: force,
+                                sessionKey: sessionKey,
+                                reason: reason
+                            )
+                        }
+                    }
+                    hubManager.ensureStarted()
+                },
+                onWillTerminate: {
+                    if let observer = activateObserver {
+                        DistributedNotificationCenter.default().removeObserver(observer)
+                        activateObserver = nil
+                    }
+                    hubManager.shutdownSynchronously(reason: "application terminating")
+                    singleInstanceLock.release()
+                    logger.flush()
+                }
+            )
+        }
+    }
+}

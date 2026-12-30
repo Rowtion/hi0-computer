@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import test from 'node:test';
 import { WebSocket } from 'ws';
+import { verifyDeliverableFileBeforePresent } from '../src/deliverable-quality-gate.js';
 import { HostEgressProxy } from '../src/egress-proxy.js';
 import { detectHostBrowser } from '../src/host-browser-launcher.js';
 import {
@@ -1893,12 +1894,21 @@ test('Async preview streaming: HTML CSP confinement and streamed hi0_ql=1 QuickL
     const txtUrl = preview.issueFilePreviewUrl('out/note.txt');
     assert.ok(htmlUrl && emptyHtmlUrl && txtUrl);
 
-    // 1. Standard HTML GET gets P1-S5 CSP and exact body without bridge
+    // 1. Standard HTML GET gets P1-S5 CSP (including WebGL2/WASM & worker-src), Permissions-Policy, and exact body without bridge
     const plainHtmlRes = await fetch(htmlUrl);
     assert.equal(plainHtmlRes.status, 200);
     const csp = plainHtmlRes.headers.get('content-security-policy') ?? '';
     assert.match(csp, new RegExp(`default-src http://127\\.0\\.0\\.1:${bound.port} data: blob:`));
+    assert.match(
+      csp,
+      new RegExp(`script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' http://127\\.0\\.0\\.1:${bound.port} blob:;`),
+    );
+    assert.match(csp, new RegExp(`worker-src http://127\\.0\\.0\\.1:${bound.port} blob:;`));
     assert.match(csp, new RegExp(`connect-src http://127\\.0\\.0\\.1:${bound.port};`));
+    assert.equal(
+      plainHtmlRes.headers.get('permissions-policy'),
+      'fullscreen=*, pointer-lock=*, autoplay=*, microphone=(), camera=(), geolocation=()',
+    );
     assert.equal(await plainHtmlRes.text(), htmlBody);
 
     // 2. HTML GET with ?hi0_ql=1 streams original HTML + escape bridge with matching Content-Length
@@ -1928,12 +1938,66 @@ test('Async preview streaming: HTML CSP confinement and streamed hi0_ql=1 QuickL
     assert.equal(headQlRes.headers.get('content-length'), String(Buffer.byteLength(htmlBody, 'utf8')));
     assert.equal(await headQlRes.text(), '');
 
-    // 5. Non-HTML GET with ?hi0_ql=1 does NOT inject the escape bridge
+    // 5. Non-HTML GET with ?hi0_ql=1 does NOT inject the escape bridge or HTML Permissions-Policy
     const txtQlRes = await fetch(`${txtUrl}?hi0_ql=1`);
     assert.equal(txtQlRes.status, 200);
+    assert.equal(txtQlRes.headers.get('permissions-policy'), null);
     assert.equal(await txtQlRes.text(), 'plain text');
   } finally {
     await preview.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('deliverable-quality-gate permits heavy WebGL2 / AudioContext / PointerLock / ES-module HTML artifacts up to 4 MiB without false positives', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-heavy-deliverable-gate-'));
+  try {
+    const webglHtml = join(root, 'fps-arena.html');
+    const shaderPadding = ' '.repeat(1024);
+    const largeTextureBlob = 'A'.repeat(3_500_000);
+    const htmlContent = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Heavy WebGL2 FPS</title>
+  <style>html,body,canvas{margin:0;width:100%;height:100%;display:block;}</style>
+</head>
+<body>
+  <canvas id="gl"></canvas>
+  <script type="x-shader/x-vertex" id="vs">
+    #version 300 es
+    in vec3 aPos;
+    void main() { gl_Position = vec4(aPos, 1.0); }
+  </script>
+  <script type="module">
+    const canvas = document.getElementById('gl');
+    const gl = canvas.getContext('webgl2');
+    const audio = new (window.AudioContext || window.webkitAudioContext)();
+    canvas.addEventListener('click', () => canvas.requestPointerLock?.());
+    const embeddedAsset = "${largeTextureBlob}";
+    ${shaderPadding}
+    console.log(Boolean(gl), Boolean(audio), embeddedAsset.length);
+  </script>
+</body>
+</html>`;
+    assert.ok(Buffer.byteLength(htmlContent, 'utf8') < 4 * 1024 * 1024);
+    writeFileSync(webglHtml, htmlContent, 'utf8');
+
+    const res = await verifyDeliverableFileBeforePresent(webglHtml, {
+      relOrDisplayPath: 'out/fps-arena.html',
+    });
+    assert.deepEqual(res, { ok: true });
+
+    // Minimal canvas-only HTML with inline ES module and no visible DOM text also passes
+    const minimalModuleHtml = join(root, 'minimal-webgl.html');
+    writeFileSync(
+      minimalModuleHtml,
+      '<!doctype html><html><body><script type="module">document.body.appendChild(document.createElement("canvas")).getContext("webgl2");</script></body></html>',
+      'utf8',
+    );
+    const minRes = await verifyDeliverableFileBeforePresent(minimalModuleHtml);
+    assert.deepEqual(minRes, { ok: true });
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
