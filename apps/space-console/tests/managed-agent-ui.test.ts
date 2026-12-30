@@ -4154,7 +4154,7 @@ test('FTS5 history search client, snippet highlighting, and jump-to-message rend
     'utf8',
   );
   assert.match(activitySrc, /new AbortController\(\)/);
-  assert.match(activitySrc, /managed\s*\.\s*searchHistory\(trimmedSearchQuery/);
+  assert.match(activitySrc, /managed(?:Actions)?\s*\.\s*searchHistory\(trimmedSearchQuery/);
   assert.match(activitySrc, /activity\.historyPanel\.messageMatches/);
   assert.match(activitySrc, /setHighlightMessageId\(item\.messageId\)/);
   assert.match(activitySrc, /highlightMessageId=\{highlightMessageId\}/);
