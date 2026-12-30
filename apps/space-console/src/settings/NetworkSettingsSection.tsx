@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { AlertCircle, CheckCircle2, Globe, RefreshCw, Shield, Trash2, X } from 'lucide-react';
 import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
-import { Alert, Button, ChromeButton, Input, SegmentedControl, useLiveAnnouncer } from '../ui';
+import { Alert, Badge, Button, ChromeButton, Input, SegmentedControl, useLiveAnnouncer } from '../ui';
 import { useI18n, type LocaleId } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { formatUserError, type FormattedUserError } from '../lib/error-format';
@@ -10,6 +10,26 @@ import { setHubEgressMode, type NetworkEgressMode } from '../stores/hub-status-s
 import './settings-macos.css';
 
 type ProxyMode = 'system' | 'custom' | 'off';
+type ProxyAuthAction = 'keep' | 'replace' | 'clear';
+
+interface ProxyAuthPayload {
+  action: ProxyAuthAction;
+  username?: string;
+  password?: string;
+}
+
+interface SavedProxySnapshot {
+  proxyMode: ProxyMode;
+  proxyUrl: string;
+  proxyBypass: string;
+  proxyHasAuth: boolean;
+  proxyUsername: string;
+}
+
+export interface NetworkProxyDraftActions {
+  save: () => Promise<boolean>;
+  discard: () => void;
+}
 
 type ProxyTestErrorCategory =
   | 'invalid_url'
@@ -76,6 +96,8 @@ interface PreferencesResponse {
       proxyMode?: ProxyMode;
       proxyUrl?: string;
       proxyBypass?: string;
+      proxyHasAuth?: boolean;
+      proxyUsername?: string;
     };
   };
   egressStatus?: NetworkEgressStatus;
@@ -101,6 +123,7 @@ interface ProxyFeedbackState {
   tone: 'ok' | 'error';
   message: string;
   technicalDetail?: string | null;
+  fromTest?: boolean;
 }
 
 function normalizeClientEgressMode(raw: string | undefined): NetworkEgressMode {
@@ -125,10 +148,15 @@ function redactProxyUrlCredentials(text: string): string {
 
 function validateClientProxyUrl(
   raw: string,
-): { ok: true } | { ok: false; category: 'required' | 'invalid_url' | 'unsupported_scheme' } {
+):
+  | { ok: true }
+  | { ok: false; category: 'required' | 'invalid_url' | 'unsupported_scheme' | 'embedded_credentials' } {
   const trimmed = raw.trim();
   if (!trimmed) {
     return { ok: false, category: 'required' };
+  }
+  if (/^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)@/i.test(trimmed)) {
+    return { ok: false, category: 'embedded_credentials' };
   }
   let parsed: URL;
   try {
@@ -140,6 +168,9 @@ function validateClientProxyUrl(
   if (proto !== 'http:' && proto !== 'https:') {
     return { ok: false, category: 'unsupported_scheme' };
   }
+  if (parsed.username || parsed.password) {
+    return { ok: false, category: 'embedded_credentials' };
+  }
   if (!parsed.hostname) {
     return { ok: false, category: 'invalid_url' };
   }
@@ -150,12 +181,16 @@ export interface NetworkSettingsSectionProps {
   active: boolean;
   restarting?: boolean;
   onRestartVm?: () => void;
+  onProxyDirtyChange?: (dirty: boolean) => void;
+  proxyDraftActionsRef?: RefObject<NetworkProxyDraftActions | null>;
 }
 
 export function NetworkSettingsSection({
   active,
   restarting = false,
   onRestartVm,
+  onProxyDirtyChange,
+  proxyDraftActionsRef,
 }: NetworkSettingsSectionProps) {
   const { t, locale } = useI18n();
   const { announce } = useLiveAnnouncer();
@@ -166,9 +201,19 @@ export function NetworkSettingsSection({
   const [egressError, setEgressError] = useState<FormattedUserError | null>(null);
   const [savingNetwork, setSavingNetwork] = useState(false);
   const [restartRequired, setRestartRequired] = useState(false);
+  const [savedProxy, setSavedProxy] = useState<SavedProxySnapshot>({
+    proxyMode: 'system',
+    proxyUrl: '',
+    proxyBypass: DEFAULT_PROXY_BYPASS,
+    proxyHasAuth: false,
+    proxyUsername: '',
+  });
   const [proxyMode, setProxyMode] = useState<ProxyMode>('system');
   const [proxyUrl, setProxyUrl] = useState('');
   const [proxyBypass, setProxyBypass] = useState(DEFAULT_PROXY_BYPASS);
+  const [proxyUsername, setProxyUsername] = useState('');
+  const [proxyPassword, setProxyPassword] = useState('');
+  const [proxyAuthAction, setProxyAuthAction] = useState<ProxyAuthAction>('keep');
   const [proxyUrlError, setProxyUrlError] = useState<string | undefined>(undefined);
   const [proxyFeedback, setProxyFeedback] = useState<ProxyFeedbackState | null>(null);
   const [savingProxy, setSavingProxy] = useState(false);
@@ -184,6 +229,7 @@ export function NetworkSettingsSection({
   const [quickAllowFocusTick, setQuickAllowFocusTick] = useState(0);
   const domainInputRef = useRef<HTMLInputElement>(null);
   const proxyUrlInputRef = useRef<HTMLInputElement>(null);
+  const proxyPasswordInputRef = useRef<HTMLInputElement>(null);
   const proxyTestAbortRef = useRef<AbortController | null>(null);
   const proxyTestInFlightRef = useRef(false);
   const ledgerRegionRef = useRef<HTMLDivElement>(null);
@@ -195,6 +241,22 @@ export function NetworkSettingsSection({
     outcome: 'pending' | 'succeeded' | 'failed';
   } | null>(null);
 
+  const normalizedDraftUrl = proxyUrl.trim();
+  const normalizedDraftBypass = proxyBypass.trim();
+  const normalizedDraftUsername = proxyUsername.trim();
+  const authDirty = savedProxy.proxyHasAuth
+    ? proxyAuthAction === 'clear' ||
+      (proxyAuthAction === 'replace' &&
+        (proxyPassword.length > 0 || normalizedDraftUsername !== savedProxy.proxyUsername)) ||
+      (proxyAuthAction === 'keep' && normalizedDraftUsername !== savedProxy.proxyUsername)
+    : normalizedDraftUsername.length > 0 || proxyPassword.length > 0;
+  const isProxyDirty =
+    proxyMode === 'custom' &&
+    (savedProxy.proxyMode !== 'custom' ||
+      normalizedDraftUrl !== savedProxy.proxyUrl ||
+      normalizedDraftBypass !== savedProxy.proxyBypass ||
+      authDirty);
+
   const errorBoundToDomainField = egressMode === 'allowlist';
   const domainFieldError =
     errorBoundToDomainField && egressError
@@ -204,15 +266,73 @@ export function NetworkSettingsSection({
       : undefined;
 
   const getProxyValidationMessage = useCallback(
-    (category: 'required' | 'invalid_url' | 'unsupported_scheme'): string => {
+    (category: 'required' | 'invalid_url' | 'unsupported_scheme' | 'embedded_credentials'): string => {
       if (category === 'required') return t('settings.network.proxyValidationRequired');
       if (category === 'unsupported_scheme') {
         return t('settings.network.proxyValidationUnsupportedScheme');
+      }
+      if (category === 'embedded_credentials') {
+        return t('settings.network.proxyValidationEmbeddedCredentials');
       }
       return t('settings.network.proxyValidationInvalid');
     },
     [t],
   );
+
+  const applySavedProxySnapshot = useCallback(
+    (network?: {
+      proxyMode?: ProxyMode;
+      proxyUrl?: string;
+      proxyBypass?: string;
+      proxyHasAuth?: boolean;
+      proxyUsername?: string;
+    }) => {
+      const nextSaved: SavedProxySnapshot = {
+        proxyMode: normalizeClientProxyMode(network?.proxyMode),
+        proxyUrl: typeof network?.proxyUrl === 'string' ? network.proxyUrl.trim() : '',
+        proxyBypass:
+          typeof network?.proxyBypass === 'string' && network.proxyBypass.trim().length > 0
+            ? network.proxyBypass.trim()
+            : DEFAULT_PROXY_BYPASS,
+        proxyHasAuth: Boolean(network?.proxyHasAuth),
+        proxyUsername:
+          network?.proxyHasAuth && typeof network?.proxyUsername === 'string'
+            ? network.proxyUsername
+            : '',
+      };
+      setSavedProxy(nextSaved);
+      setProxyMode(nextSaved.proxyMode);
+      setProxyUrl(nextSaved.proxyUrl);
+      setProxyBypass(nextSaved.proxyBypass);
+      setProxyUsername(nextSaved.proxyUsername);
+      setProxyPassword('');
+      setProxyAuthAction('keep');
+    },
+    [],
+  );
+
+  const buildProxyAuthPayload = useCallback((): ProxyAuthPayload => {
+    const trimmedUser = proxyUsername.trim();
+    if (proxyAuthAction === 'clear') {
+      return { action: 'clear' };
+    }
+    if (proxyAuthAction === 'replace') {
+      if (savedProxy.proxyHasAuth && proxyPassword.length === 0) {
+        return trimmedUser !== savedProxy.proxyUsername
+          ? { action: 'keep', username: trimmedUser }
+          : { action: 'keep' };
+      }
+      return {
+        action: 'replace',
+        username: trimmedUser,
+        password: proxyPassword,
+      };
+    }
+    if (savedProxy.proxyHasAuth && trimmedUser !== savedProxy.proxyUsername) {
+      return { action: 'keep', username: trimmedUser };
+    }
+    return { action: 'keep' };
+  }, [proxyAuthAction, proxyPassword, proxyUsername, savedProxy.proxyHasAuth, savedProxy.proxyUsername]);
 
   const getProxyTestErrorMessage = useCallback(
     (category?: ProxyTestErrorCategory, fallback?: string): string => {
@@ -250,19 +370,9 @@ export function NetworkSettingsSection({
             ? data.preferences.network.allowedDomains
             : [],
         );
-        setProxyMode(normalizeClientProxyMode(data.preferences.network?.proxyMode));
-        setProxyUrl(
-          typeof data.preferences.network?.proxyUrl === 'string'
-            ? data.preferences.network.proxyUrl
-            : '',
-        );
-        setProxyBypass(
-          typeof data.preferences.network?.proxyBypass === 'string' &&
-            data.preferences.network.proxyBypass.trim().length > 0
-            ? data.preferences.network.proxyBypass
-            : DEFAULT_PROXY_BYPASS,
-        );
+        applySavedProxySnapshot(data.preferences.network);
         setProxyUrlError(undefined);
+        setProxyFeedback(null);
         setEgressError(
           data.egressStatus?.error
             ? formatUserError(data.egressStatus.error, {
@@ -277,7 +387,7 @@ export function NetworkSettingsSection({
     } catch {
       // Ignore while booting
     }
-  }, [locale, t]);
+  }, [applySavedProxySnapshot, locale, t]);
 
   const loadLedger = useCallback(
     async (filterOverride?: LedgerFilter) => {
@@ -473,86 +583,147 @@ export function NetworkSettingsSection({
     }
   };
 
-  const saveProxySettings = async (
-    overrides?: Partial<{ proxyMode: ProxyMode; proxyUrl: string; proxyBypass: string }>,
-    opts?: { silentSavedStatus?: boolean },
-  ): Promise<boolean> => {
-    if (savingProxy) return false;
-    const targetMode = overrides?.proxyMode ?? proxyMode;
-    const targetUrl = (overrides?.proxyUrl ?? proxyUrl).trim();
-    const targetBypass = (overrides?.proxyBypass ?? proxyBypass).trim();
+  const saveProxySettings = useCallback(
+    async (
+      overrides?: Partial<{ proxyMode: ProxyMode; proxyUrl: string; proxyBypass: string }>,
+      opts?: { silentSavedStatus?: boolean },
+    ): Promise<boolean> => {
+      if (savingProxy) return false;
+      const targetMode = overrides?.proxyMode ?? proxyMode;
+      const targetUrl = (overrides?.proxyUrl ?? proxyUrl).trim();
+      const targetBypass = (overrides?.proxyBypass ?? proxyBypass).trim();
 
-    if (targetMode === 'custom') {
-      const check = validateClientProxyUrl(targetUrl);
-      if (!check.ok) {
-        const msg = getProxyValidationMessage(check.category);
-        setProxyUrlError(msg);
-        setProxyFeedback(null);
-        proxyUrlInputRef.current?.focus();
-        return false;
-      }
-    }
-
-    const prevMode = proxyMode;
-    setProxyUrlError(undefined);
-    setSavingProxy(true);
-    try {
-      const res = await hubFetch('/api/system/preferences', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          language: locale,
-          network: {
-            proxyMode: targetMode,
-            proxyUrl: targetUrl,
-            proxyBypass: targetBypass,
-          },
-        }),
-      });
-      const data = (await res.json().catch(() => ({}))) as PreferencesResponse;
-      if (!res.ok || !data.ok || !data.preferences?.network) {
-        if (targetMode === 'custom' && (data.category === 'invalid_url' || data.category === 'unsupported_scheme')) {
-          const msg = getProxyValidationMessage(data.category);
+      if (targetMode === 'custom') {
+        const check = validateClientProxyUrl(targetUrl);
+        if (!check.ok) {
+          const msg = getProxyValidationMessage(check.category);
           setProxyUrlError(msg);
+          setProxyFeedback(null);
           proxyUrlInputRef.current?.focus();
-        } else {
-          setProxyMode(prevMode);
-          const safeMsg = data.error
-            ? redactProxyUrlCredentials(data.error)
-            : t('settings.network.proxySaveError');
-          setProxyFeedback({ tone: 'error', message: safeMsg });
-          notifyWarning(t('settings.network.proxySaveError'), safeMsg);
+          return false;
         }
-        return false;
       }
 
-      setProxyMode(normalizeClientProxyMode(data.preferences.network.proxyMode));
-      setProxyUrl(data.preferences.network.proxyUrl ?? '');
-      setProxyBypass(data.preferences.network.proxyBypass ?? DEFAULT_PROXY_BYPASS);
-      if (!opts?.silentSavedStatus) {
-        setProxyFeedback({
-          tone: 'ok',
-          message: t('settings.network.proxySaved'),
+      const prevMode = proxyMode;
+      setProxyUrlError(undefined);
+      setSavingProxy(true);
+      try {
+        const networkPayload: Record<string, unknown> =
+          targetMode === 'custom'
+            ? {
+                proxyMode: 'custom',
+                proxyUrl: targetUrl,
+                proxyBypass: targetBypass,
+                proxyAuth: buildProxyAuthPayload(),
+              }
+            : {
+                proxyMode: targetMode,
+              };
+        const res = await hubFetch('/api/system/preferences', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            language: locale,
+            network: networkPayload,
+          }),
         });
-        announce(t('settings.network.proxySaved'), { politeness: 'polite' });
+        const data = (await res.json().catch(() => ({}))) as PreferencesResponse;
+        if (!res.ok || !data.ok || !data.preferences?.network) {
+          if (
+            targetMode === 'custom' &&
+            (data.category === 'invalid_url' || data.category === 'unsupported_scheme')
+          ) {
+            const msg = getProxyValidationMessage(data.category);
+            setProxyUrlError(msg);
+            proxyUrlInputRef.current?.focus();
+          } else {
+            setProxyMode(prevMode);
+            const safeMsg = data.error
+              ? redactProxyUrlCredentials(data.error)
+              : t('settings.network.proxySaveError');
+            setProxyFeedback({ tone: 'error', message: safeMsg });
+            notifyWarning(t('settings.network.proxySaveError'), safeMsg);
+          }
+          return false;
+        }
+
+        applySavedProxySnapshot(data.preferences.network);
+        if (!opts?.silentSavedStatus) {
+          setProxyFeedback({
+            tone: 'ok',
+            message: t('settings.network.proxySaved'),
+          });
+          announce(t('settings.network.proxySaved'), { politeness: 'polite' });
+        }
+        return true;
+      } catch (err) {
+        setProxyMode(prevMode);
+        const safeDetail = redactProxyUrlCredentials(
+          err instanceof Error ? err.message : String(err),
+        );
+        setProxyFeedback({
+          tone: 'error',
+          message: t('settings.network.proxySaveError'),
+          technicalDetail: safeDetail,
+        });
+        notifyWarning(t('settings.network.proxySaveError'));
+        return false;
+      } finally {
+        setSavingProxy(false);
       }
-      return true;
-    } catch (err) {
-      setProxyMode(prevMode);
-      const safeDetail = redactProxyUrlCredentials(
-        err instanceof Error ? err.message : String(err),
-      );
-      setProxyFeedback({
-        tone: 'error',
-        message: t('settings.network.proxySaveError'),
-        technicalDetail: safeDetail,
-      });
-      notifyWarning(t('settings.network.proxySaveError'));
-      return false;
-    } finally {
-      setSavingProxy(false);
+    },
+    [
+      announce,
+      applySavedProxySnapshot,
+      buildProxyAuthPayload,
+      getProxyValidationMessage,
+      locale,
+      notifyWarning,
+      proxyBypass,
+      proxyMode,
+      proxyUrl,
+      savingProxy,
+      t,
+    ],
+  );
+
+  const handleDiscardProxyDraft = useCallback(() => {
+    if (proxyTestAbortRef.current) {
+      proxyTestAbortRef.current.abort();
+      proxyTestAbortRef.current = null;
+      proxyTestInFlightRef.current = false;
+      setTestingProxy(false);
     }
-  };
+    setProxyMode(savedProxy.proxyMode);
+    setProxyUrl(savedProxy.proxyUrl);
+    setProxyBypass(savedProxy.proxyBypass);
+    setProxyUsername(savedProxy.proxyUsername);
+    setProxyPassword('');
+    setProxyAuthAction('keep');
+    setProxyUrlError(undefined);
+    setProxyFeedback(null);
+  }, [savedProxy]);
+
+  useEffect(() => {
+    onProxyDirtyChange?.(isProxyDirty);
+  }, [isProxyDirty, onProxyDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onProxyDirtyChange?.(false);
+    };
+  }, [onProxyDirtyChange]);
+
+  useEffect(() => {
+    if (!proxyDraftActionsRef) return;
+    proxyDraftActionsRef.current = {
+      save: () => saveProxySettings(),
+      discard: handleDiscardProxyDraft,
+    };
+    return () => {
+      proxyDraftActionsRef.current = null;
+    };
+  }, [handleDiscardProxyDraft, proxyDraftActionsRef, saveProxySettings]);
 
   const handleProxyModeChange = (nextRaw: string) => {
     const nextMode = normalizeClientProxyMode(nextRaw);
@@ -615,6 +786,7 @@ export function NetworkSettingsSection({
             ? {
                 proxyUrl: proxyUrl.trim(),
                 proxyBypass: proxyBypass.trim(),
+                proxyAuth: buildProxyAuthPayload(),
               }
             : {}),
         }),
@@ -625,8 +797,11 @@ export function NetworkSettingsSection({
         const message = data.usedProxy
           ? t('settings.network.proxyConnected', { ms })
           : t('settings.network.proxyConnectedDirect', { ms });
-        setProxyFeedback({ tone: 'ok', message });
-        announce(message, { politeness: 'polite' });
+        setProxyFeedback({ tone: 'ok', message, fromTest: true });
+        const announcement = isProxyDirty
+          ? `${message} ${t('settings.network.proxyConnectedUnsavedNotice')}`
+          : message;
+        announce(announcement, { politeness: 'polite' });
         return;
       }
 
@@ -1039,23 +1214,28 @@ export function NetworkSettingsSection({
         <h3 className="hi0-macset__section-label">{t('settings.network.proxySection')}</h3>
 
         <div className="hi0-macset__group">
-          <div className="hi0-macset__row">
-            <div className="hi0-macset__row-left">
-              <span className="hi0-macset__row-icon" aria-hidden="true">
-                <Globe size={17} strokeWidth={1.9} />
-              </span>
-              <span className="hi0-macset__row-title">{t('settings.network.proxyModeLabel')}</span>
+          <div className="hi0-macset__row hi0-macset__row--col hi0-macset__proxy-mode-row">
+            <div className="hi0-macset__proxy-mode-head">
+              <div className="hi0-macset__row-left">
+                <span className="hi0-macset__row-icon" aria-hidden="true">
+                  <Globe size={17} strokeWidth={1.9} />
+                </span>
+                <span className="hi0-macset__row-title">{t('settings.network.proxyModeLabel')}</span>
+              </div>
+              <SegmentedControl
+                label={t('settings.network.proxyModeLabel')}
+                value={proxyMode}
+                options={[
+                  { value: 'system', label: t('settings.network.proxyModeSystem') },
+                  { value: 'custom', label: t('settings.network.proxyModeCustom') },
+                  { value: 'off', label: t('settings.network.proxyModeOff') },
+                ]}
+                onValueChange={handleProxyModeChange}
+              />
             </div>
-            <SegmentedControl
-              label={t('settings.network.proxyModeLabel')}
-              value={proxyMode}
-              options={[
-                { value: 'system', label: t('settings.network.proxyModeSystem') },
-                { value: 'custom', label: t('settings.network.proxyModeCustom') },
-                { value: 'off', label: t('settings.network.proxyModeOff') },
-              ]}
-              onValueChange={handleProxyModeChange}
-            />
+            <p className="hi0-macset__proxy-scope-note" data-testid="proxy-scope-note">
+              {t('settings.network.proxyScopeNote')}
+            </p>
           </div>
 
           {proxyMode === 'custom' ? (
@@ -1085,6 +1265,134 @@ export function NetworkSettingsSection({
                 />
               </div>
 
+              <div className="hi0-macset__row hi0-macset__row--col" data-testid="proxy-auth-row">
+                <span className="hi0-macset__proxy-auth-title">
+                  {t('settings.network.proxyAuthTitle')}
+                </span>
+                <div className="hi0-macset__proxy-auth-grid">
+                  <div className="hi0-macset__proxy-auth-field">
+                    <Input
+                      label={t('settings.network.proxyUsernameLabel')}
+                      className="hi0-macset__mono"
+                      type="text"
+                      autoComplete="username"
+                      spellCheck={false}
+                      value={proxyUsername}
+                      disabled={savingProxy}
+                      placeholder={t('settings.network.proxyUsernamePlaceholder')}
+                      onChange={(ev) => {
+                        setProxyUsername(ev.currentTarget.value);
+                        if (proxyAuthAction === 'clear' || !savedProxy.proxyHasAuth) {
+                          setProxyAuthAction('replace');
+                        }
+                        if (proxyFeedback) {
+                          setProxyFeedback(null);
+                        }
+                      }}
+                    />
+                  </div>
+                  <div className="hi0-macset__proxy-auth-field">
+                    <Input
+                      ref={proxyPasswordInputRef}
+                      label={t('settings.network.proxyPasswordLabel')}
+                      className="hi0-macset__mono"
+                      type="password"
+                      autoComplete="new-password"
+                      spellCheck={false}
+                      value={proxyAuthAction === 'replace' ? proxyPassword : ''}
+                      disabled={savingProxy}
+                      placeholder={
+                        savedProxy.proxyHasAuth && proxyAuthAction === 'keep'
+                          ? '••••••••••••'
+                          : savedProxy.proxyHasAuth && proxyAuthAction === 'replace'
+                            ? t('settings.network.proxyPasswordReplacePlaceholder')
+                            : t('settings.network.proxyPasswordPlaceholder')
+                      }
+                      onChange={(ev) => {
+                        setProxyPassword(ev.currentTarget.value);
+                        setProxyAuthAction('replace');
+                        if (proxyFeedback) {
+                          setProxyFeedback(null);
+                        }
+                      }}
+                    />
+                    {savedProxy.proxyHasAuth ||
+                    proxyUsername.trim().length > 0 ||
+                    proxyPassword.length > 0 ? (
+                      <div className="hi0-macset__proxy-auth-meta">
+                        {savedProxy.proxyHasAuth ? (
+                          <span
+                            className="hi0-macset__proxy-auth-hint"
+                            data-testid="proxy-auth-status"
+                          >
+                            {proxyAuthAction === 'keep'
+                              ? t('settings.network.proxyPasswordSavedHint')
+                              : proxyAuthAction === 'replace'
+                                ? t('settings.network.proxyPasswordReplaceHint')
+                                : t('settings.network.proxyPasswordClearedHint')}
+                          </span>
+                        ) : null}
+                        <div className="hi0-macset__proxy-auth-actions">
+                          {savedProxy.proxyHasAuth && proxyAuthAction === 'keep' ? (
+                            <ChromeButton
+                              className="hi0-macset__proxy-auth-link"
+                              disabled={savingProxy}
+                              onClick={() => {
+                                setProxyAuthAction('replace');
+                                setProxyPassword('');
+                                if (proxyFeedback) {
+                                  setProxyFeedback(null);
+                                }
+                                window.requestAnimationFrame(() => {
+                                  proxyPasswordInputRef.current?.focus();
+                                });
+                              }}
+                            >
+                              {t('settings.network.proxyAuthReplaceAction')}
+                            </ChromeButton>
+                          ) : null}
+                          {savedProxy.proxyHasAuth && proxyAuthAction !== 'keep' ? (
+                            <ChromeButton
+                              className="hi0-macset__proxy-auth-link"
+                              disabled={savingProxy}
+                              onClick={() => {
+                                setProxyAuthAction('keep');
+                                setProxyUsername(savedProxy.proxyUsername);
+                                setProxyPassword('');
+                                if (proxyFeedback) {
+                                  setProxyFeedback(null);
+                                }
+                              }}
+                            >
+                              {t('settings.network.proxyAuthKeepAction')}
+                            </ChromeButton>
+                          ) : null}
+                          {(savedProxy.proxyHasAuth && proxyAuthAction !== 'clear') ||
+                          (!savedProxy.proxyHasAuth &&
+                            (proxyUsername.trim().length > 0 || proxyPassword.length > 0)) ? (
+                            <ChromeButton
+                              className="hi0-macset__proxy-auth-link"
+                              data-action="clear-proxy-credentials"
+                              disabled={savingProxy}
+                              onClick={() => {
+                                setProxyUsername('');
+                                setProxyPassword('');
+                                setProxyAuthAction(savedProxy.proxyHasAuth ? 'clear' : 'keep');
+                                if (proxyFeedback) {
+                                  setProxyFeedback(null);
+                                }
+                              }}
+                            >
+                              {t('settings.network.proxyAuthClearAction')}
+                            </ChromeButton>
+                          ) : null}
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+
               <div className="hi0-macset__row hi0-macset__row--col">
                 <Input
                   label={t('settings.network.proxyBypassLabel')}
@@ -1110,33 +1418,56 @@ export function NetworkSettingsSection({
           {proxyMode === 'system' || proxyMode === 'custom' ? (
             <div className="hi0-macset__row hi0-macset__row--col">
               <div className="hi0-macset__proxy-footer">
-                {proxyFeedback ? (
-                  <div
-                    className={`hi0-macset__proxy-status ${
-                      proxyFeedback.tone === 'ok'
-                        ? 'hi0-macset__proxy-status--ok'
-                        : 'hi0-macset__proxy-status--error'
-                    }`}
-                    role={proxyFeedback.tone === 'error' ? 'alert' : 'status'}
-                  >
-                    {proxyFeedback.tone === 'ok' ? (
-                      <CheckCircle2
-                        size={15}
-                        className="hi0-macset__proxy-status-icon"
-                        aria-hidden="true"
-                      />
-                    ) : (
-                      <AlertCircle
-                        size={15}
-                        className="hi0-macset__proxy-status-icon"
-                        aria-hidden="true"
-                      />
-                    )}
-                    <span>{proxyFeedback.message}</span>
+                {proxyFeedback || isProxyDirty ? (
+                  <div className="hi0-macset__proxy-footer-status">
+                    {proxyFeedback ? (
+                      <div
+                        className={`hi0-macset__proxy-status ${
+                          proxyFeedback.tone === 'ok'
+                            ? 'hi0-macset__proxy-status--ok'
+                            : 'hi0-macset__proxy-status--error'
+                        }`}
+                        role={proxyFeedback.tone === 'error' ? 'alert' : 'status'}
+                      >
+                        {proxyFeedback.tone === 'ok' ? (
+                          <CheckCircle2
+                            size={15}
+                            className="hi0-macset__proxy-status-icon"
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <AlertCircle
+                            size={15}
+                            className="hi0-macset__proxy-status-icon"
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span>{proxyFeedback.message}</span>
+                      </div>
+                    ) : null}
+                    {isProxyDirty ? (
+                      <Badge size="sm" tone="warning" data-testid="proxy-unsaved-badge">
+                        {proxyFeedback?.tone === 'ok' && proxyFeedback.fromTest
+                          ? t('settings.network.proxyConnectedUnsavedNotice')
+                          : t('settings.network.proxyUnsavedBadge')}
+                      </Badge>
+                    ) : null}
                   </div>
                 ) : null}
 
                 <div className="hi0-macset__proxy-actions">
+                  {proxyMode === 'custom' && isProxyDirty ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      disabled={savingProxy || testingProxy}
+                      data-action="discard-proxy-draft"
+                      onClick={handleDiscardProxyDraft}
+                    >
+                      {t('settings.network.proxyDiscardAction')}
+                    </Button>
+                  ) : null}
                   <Button
                     type="button"
                     size="sm"
@@ -1157,7 +1488,7 @@ export function NetworkSettingsSection({
                       size="sm"
                       variant="primary"
                       loading={savingProxy}
-                      disabled={savingProxy || testingProxy}
+                      disabled={savingProxy || testingProxy || !isProxyDirty}
                       onClick={() => {
                         void saveProxySettings();
                       }}
