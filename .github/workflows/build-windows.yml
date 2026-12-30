@@ -84,7 +84,7 @@ jobs:
             while IFS= read -r file; do
               [[ -z "${file}" ]] && continue
               case "${file}" in
-                packages/*|apps/space-console/*|scripts/*.ps1|package.json|pnpm-lock.yaml|pnpm-workspace.yaml|tsconfig.base.json|.node-version|.github/workflows/build-windows.yml)
+                packages/*|apps/space-console/*|scripts/*.ps1|package.json|pnpm-lock.yaml|pnpm-workspace.yaml|tsconfig.base.json|.node-version|.gitattributes|.github/workflows/build-windows.yml)
                   run_windows_tests="true"
                   echo "Matched Windows test path: ${file}"
                   ;;
