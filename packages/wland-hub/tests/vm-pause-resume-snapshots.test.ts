@@ -326,6 +326,7 @@ test('DockerVmDriver: pause/resume, commit snapshot, staged rename-swap restore 
                 Ports: {
                   '48080/tcp': [{ HostPort: String(vm.displayPort) }],
                   '48081/tcp': [{ HostPort: String(vm.launcherPort) }],
+                  '48082/tcp': [{ HostPort: String(vm.audioPort) }],
                 },
               },
             },
@@ -2050,6 +2051,7 @@ test('DockerVmDriver: native pause/unpause preserves launcherToken and enforces 
                 Ports: {
                   '48080/tcp': [{ HostPort: String(vm.displayPort) }],
                   '48081/tcp': [{ HostPort: String(vm.launcherPort) }],
+                  '48082/tcp': [{ HostPort: String(vm.audioPort) }],
                 },
               },
             },
@@ -2371,6 +2373,7 @@ test('DockerVmDriver: failed unpause on resume logs warning and falls back to co
                 Ports: {
                   '48080/tcp': [{ HostPort: String(vm.displayPort) }],
                   '48081/tcp': [{ HostPort: String(vm.launcherPort) }],
+                  '48082/tcp': [{ HostPort: String(vm.audioPort) }],
                 },
               },
             },
@@ -2478,6 +2481,7 @@ test('DockerVmDriver: failed unpause propagates error when cold restart fallback
                 Ports: {
                   '48080/tcp': [{ HostPort: String(vm.displayPort) }],
                   '48081/tcp': [{ HostPort: String(vm.launcherPort) }],
+                  '48082/tcp': [{ HostPort: String(vm.audioPort) }],
                 },
               },
             },
@@ -2565,6 +2569,7 @@ test('DockerVmDriver: restart, stopAndRemove, ensureRunning, and restoreSnapshot
                 Ports: {
                   '48080/tcp': [{ HostPort: String(vm.displayPort) }],
                   '48081/tcp': [{ HostPort: String(vm.launcherPort) }],
+                  '48082/tcp': [{ HostPort: String(vm.audioPort) }],
                 },
               },
             },
