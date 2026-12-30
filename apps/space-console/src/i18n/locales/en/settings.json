@@ -446,6 +446,8 @@
   "settings.voice.devTelemetryTitle": "Developer Telemetry Overlay (Audio / FPS / Memory)",
   "settings.voice.devTelemetryDesc": "Show low-level audio buffer, frame-rate, and memory diagnostics for debugging.",
   "settings.connectors.rowTitle": "Connectors",
+  "settings.connectors.rowDesc": "GitHub, Slack, Telegram, and safety confirmations",
+  "settings.connectors.connectedCount": "{{count}} Connected",
   "settings.agent.oauthDisconnectAria": "Disconnect subscription account",
   "settings.agent.removeProviderAria": "Remove {{name}}",
   "settings.diagnostics.envSummaryValue": "Hi0 Computer {{version}} · {{platform}} · {{runtime}}",

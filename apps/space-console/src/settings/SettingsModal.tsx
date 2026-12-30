@@ -66,6 +66,7 @@ import {
 import type { OnboardingSetupStep, ThemePreference } from '../onboarding/Hi0Onboarding';
 import { lazyWithReload } from '../lib/lazy-with-reload';
 import { AgentModelsSettingsSection } from './AgentModelsSettingsSection';
+import { ConnectorsSummaryRow } from './ConnectorsSummaryRow';
 import { DataBackupSettingsSection } from './DataBackupSettingsSection';
 import { buildPrefilledIssueUrl, HI0_DOCS_URL } from './diagnostics-helpers';
 import { ExternalAgentAccessRow } from './ExternalAgentAccessRow';
@@ -701,6 +702,11 @@ export function SettingsModal({
                               active={open && !isDetailRoute}
                               onChanged={onAgentChanged}
                               onOpenConnectApps={() => navigate('mcp')}
+                            />
+
+                            <ConnectorsSummaryRow
+                              active={open && !isDetailRoute}
+                              onOpen={() => navigate('connectors')}
                             />
                           </div>
                         </SurfaceErrorBoundary>
@@ -1811,7 +1817,7 @@ export function SettingsModal({
                     />
                   ) : null}
 
-                  {/* ==================== Connectors (deferred from root nav for Composio migration) ==================== */}
+                  {/* ==================== Connectors ==================== */}
                   {currentRoute === 'connectors' ? (
                     <Suspense fallback={null}>
                       <ConnectorsSettingsSection

@@ -446,6 +446,8 @@
   "settings.voice.devTelemetryTitle": "开发者诊断遥测（音频 / 帧率 / 内存）",
   "settings.voice.devTelemetryDesc": "在界面中展示底层音频缓冲、画面帧率与内存诊断信息，仅用于调试。",
   "settings.connectors.rowTitle": "连接器",
+  "settings.connectors.rowDesc": "GitHub、Slack、Telegram 与安全确认",
+  "settings.connectors.connectedCount": "已连接 {{count}} 项",
   "settings.agent.oauthDisconnectAria": "断开订阅账号连接",
   "settings.agent.removeProviderAria": "移除 {{name}}",
   "settings.diagnostics.envSummaryValue": "Hi0 Computer {{version}} · {{platform}} · {{runtime}}",

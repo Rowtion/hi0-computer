@@ -2093,13 +2093,13 @@ test('SettingsModal exposes Personalization & Integrations drill-in rows (Appear
     egressMode: 'all' as const,
   };
 
-  // 1. Unified M3 sheet shows Preferences & Connections drill-in rows and consolidated About Hi0 row (connectors entry deferred until Composio migration)
+  // 1. Unified M3 sheet shows Preferences & Connections drill-in rows (including Connectors) and consolidated About Hi0 row
   const unifiedHtml = renderToStaticMarkup(
     React.createElement(SettingsModal, { ...baseProps, requestedRoute: null }),
   );
   assert.match(unifiedHtml, /data-route-link="appearance"/);
   assert.match(unifiedHtml, /data-route-link="voice"/);
-  assert.doesNotMatch(unifiedHtml, /data-route-link="connectors"/);
+  assert.match(unifiedHtml, /data-route-link="connectors"/);
   assert.match(unifiedHtml, /data-route-link="general\/about"/);
   assert.doesNotMatch(unifiedHtml, /3 Available/);
 
