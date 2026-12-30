@@ -3,10 +3,8 @@ import {
   chmodSync,
   closeSync,
   constants as fsConstants,
-  copyFileSync,
   createReadStream,
   existsSync,
-  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -370,15 +368,6 @@ function atomicWriteFile(filePath: string, data: string | Buffer, mode?: number)
       // Ignore cleanup error
     }
     throw err;
-  }
-}
-
-function linkOrCopyFile(src: string, dest: string): void {
-  mkdirSync(dirname(dest), { recursive: true });
-  try {
-    linkSync(src, dest);
-  } catch {
-    copyFileSync(src, dest);
   }
 }
 
@@ -773,15 +762,6 @@ export class ArtifactStore {
     const hostRoot = this.getHostArtifactStateDir();
     if (!hostRoot) return null;
     return join(hostRoot, id);
-  }
-
-  private ensureRootDir(): string {
-    const root = this.getArtifactsRootDir();
-    if (!root) {
-      throw new ArtifactStoreError('unavailable', 'Active Space directory is not initialized.');
-    }
-    mkdirSync(root, { recursive: true });
-    return root;
   }
 
   private async ensureRootDirAsync(): Promise<string> {
