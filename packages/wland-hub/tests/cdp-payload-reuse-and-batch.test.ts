@@ -7,6 +7,7 @@ import {
   OBSERVE_HELPER_KEY,
   PAGE_SUMMARY_EXPRESSION,
   SCROLL_REF_INTO_VIEW_HELPER_KEY,
+  VISUAL_POINT_GROUND_HELPER_KEY,
 } from '../src/runtime/cdp-dom-engine.js';
 import {
   CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_HELPER_KEY,
@@ -16,6 +17,7 @@ import type { CdpBatchCommand } from '../src/vm-driver.js';
 
 interface HarnessOptions {
   scrollMeta?: Record<string, unknown>;
+  visualGroundResult?: Record<string, unknown> | null | 'throw';
   pageSummary?: Record<string, unknown>;
   viewportEval?: { width: number; height: number };
   secretProtected?: boolean;
@@ -120,6 +122,22 @@ function createCdpHarness(opts: HarnessOptions = {}) {
                     },
                   ],
                 },
+              },
+            } as T,
+          };
+        }
+
+        // VISUAL_POINT_GROUND_HELPER_KEY
+        if (expr.includes(VISUAL_POINT_GROUND_HELPER_KEY)) {
+          if (opts.visualGroundResult === 'throw') {
+            throw new Error('simulated grounding failure');
+          }
+          return {
+            ok: true,
+            targetId: 'tab-1',
+            result: {
+              result: {
+                value: opts.visualGroundResult ?? null,
               },
             } as T,
           };
@@ -286,7 +304,12 @@ test('coordinate click and dblclick reuse width/height from PAGE_SUMMARY_EXPRESS
       `Expected one PAGE_SUMMARY_EXPRESSION eval for ${action}`,
     );
     assert.equal(
-      h.evalLog.filter((e) => !e.includes(PAGE_SUMMARY_EXPRESSION) && e.includes('window.innerWidth')).length,
+      h.evalLog.filter(
+        (e) =>
+          !e.includes(PAGE_SUMMARY_EXPRESSION) &&
+          !e.includes(VISUAL_POINT_GROUND_HELPER_KEY) &&
+          e.includes('window.innerWidth'),
+      ).length,
       0,
       `Expected zero fallback viewport evals for ${action} when PAGE_SUMMARY_EXPRESSION returned positive bounds`,
     );
@@ -302,7 +325,9 @@ test('coordinate click and dblclick reuse width/height from PAGE_SUMMARY_EXPRESS
   });
   assert.equal(okClick.ok, true);
   assert.equal(
-    h.evalLog.filter((e) => e.includes('window.innerWidth || 0')).length,
+    h.evalLog.filter(
+      (e) => !e.includes(VISUAL_POINT_GROUND_HELPER_KEY) && e.includes('window.innerWidth || 0'),
+    ).length,
     0,
   );
 });
@@ -323,7 +348,12 @@ test('coordinate click and dblclick fall back to viewport eval when returnDelta=
     assert.equal(res.error?.code, 'ACTION_BLOCKED');
     assert.match(res.error?.message ?? '', /outside CDP viewport \(800x600\)/);
     assert.equal(h1.evalLog.filter((e) => e.includes(PAGE_SUMMARY_EXPRESSION)).length, 0);
-    assert.equal(h1.evalLog.filter((e) => e.includes('window.innerWidth')).length, 1);
+    assert.equal(
+      h1.evalLog.filter(
+        (e) => !e.includes(VISUAL_POINT_GROUND_HELPER_KEY) && e.includes('window.innerWidth'),
+      ).length,
+      1,
+    );
   }
 
   // Case 2: PAGE_SUMMARY returns zero/missing dimensions
@@ -342,7 +372,12 @@ test('coordinate click and dblclick fall back to viewport eval when returnDelta=
   assert.match(res2.error?.message ?? '', /outside CDP viewport \(900x500\)/);
   assert.equal(h2.evalLog.filter((e) => e.includes(PAGE_SUMMARY_EXPRESSION)).length, 1);
   assert.equal(
-    h2.evalLog.filter((e) => !e.includes(PAGE_SUMMARY_EXPRESSION) && e.includes('window.innerWidth')).length,
+    h2.evalLog.filter(
+      (e) =>
+        !e.includes(PAGE_SUMMARY_EXPRESSION) &&
+        !e.includes(VISUAL_POINT_GROUND_HELPER_KEY) &&
+        e.includes('window.innerWidth'),
+    ).length,
     1,
   );
 });
@@ -488,5 +523,260 @@ test('ui_act fill and type with submit:true batch Input.insertText and Enter in 
   assert.equal(
     h.cdpCalls.some((c) => c.method === 'Input.insertText'),
     false,
+  );
+});
+
+test('coordinate click, dblclick, and hover reuse VISUAL_POINT_GROUND_EXPRESSION metadata and skip PAGE_SUMMARY and viewport evals', async () => {
+  const groundCases: Array<{ label: string; result: Record<string, unknown> }> = [
+    {
+      label: 'control',
+      result: {
+        kind: 'control',
+        tag: 'button',
+        role: 'button',
+        name: 'Continue',
+        cx: 300,
+        cy: 200,
+        left: 240,
+        top: 182,
+        width: 120,
+        height: 36,
+        inside: true,
+        hitProtected: false,
+        url: 'https://example.com/start',
+        title: 'Test Page',
+        viewport: { width: 1280, height: 800 },
+      },
+    },
+    {
+      label: 'canvas',
+      result: {
+        kind: 'canvas',
+        tag: 'canvas',
+        inside: true,
+        hitProtected: false,
+        url: 'https://example.com/start',
+        title: 'Test Page',
+        viewport: { width: 1280, height: 800 },
+      },
+    },
+    {
+      label: 'miss',
+      result: {
+        kind: 'miss',
+        hitProtected: false,
+        url: 'https://example.com/start',
+        title: 'Test Page',
+        viewport: { width: 1280, height: 800 },
+      },
+    },
+  ];
+
+  for (const gc of groundCases) {
+    const h = createCdpHarness({ visualGroundResult: gc.result });
+    for (const returnDelta of [true, false] as const) {
+      for (const action of ['click', 'dblclick', 'hover'] as const) {
+        h.clearLogs();
+        const res = await h.runtime.executeTool('ui_act', {
+          targetId: 'tab-1',
+          action,
+          x: 300,
+          y: 200,
+          returnDelta,
+        });
+        assert.equal(res.ok, true, `Expected ${action} (${gc.label}, returnDelta=${returnDelta}) to succeed`);
+        assert.equal(
+          h.evalLog.filter((e) => e.includes(VISUAL_POINT_GROUND_HELPER_KEY)).length,
+          1,
+          `Expected 1 VISUAL_POINT_GROUND_HELPER_KEY eval for ${action} (${gc.label})`,
+        );
+        assert.equal(
+          h.evalLog.filter((e) => e.includes(PAGE_SUMMARY_EXPRESSION)).length,
+          0,
+          `Expected 0 PAGE_SUMMARY_EXPRESSION evals for ${action} (${gc.label}, returnDelta=${returnDelta})`,
+        );
+        assert.equal(
+          h.evalLog.filter(
+            (e) => !e.includes(VISUAL_POINT_GROUND_HELPER_KEY) && e.includes('window.innerWidth || 0'),
+          ).length,
+          0,
+          `Expected 0 standalone viewport evals for ${action} (${gc.label}, returnDelta=${returnDelta})`,
+        );
+        if (returnDelta) {
+          assert.equal(res.delta?.urlChanged, 'https://example.com/after');
+          assert.equal(res.delta?.titleChanged, 'After Page');
+        }
+      }
+    }
+  }
+});
+
+test('out-of-bounds coordinate click and dblclick fail with ACTION_BLOCKED using VISUAL_POINT_GROUND_EXPRESSION viewport', async () => {
+  const h = createCdpHarness({
+    visualGroundResult: {
+      kind: 'miss',
+      hitProtected: false,
+      url: 'https://example.com/start',
+      title: 'Test Page',
+      viewport: { width: 1024, height: 640 },
+    },
+  });
+
+  for (const returnDelta of [true, false] as const) {
+    for (const action of ['click', 'dblclick'] as const) {
+      h.clearLogs();
+      const res = await h.runtime.executeTool('ui_act', {
+        targetId: 'tab-1',
+        action,
+        x: 1200,
+        y: 300,
+        returnDelta,
+      });
+      assert.equal(res.ok, false);
+      assert.equal(res.error?.code, 'ACTION_BLOCKED');
+      assert.match(res.error?.message ?? '', /outside CDP viewport \(1024x640\)/);
+      assert.equal(h.evalLog.filter((e) => e.includes(VISUAL_POINT_GROUND_HELPER_KEY)).length, 1);
+      assert.equal(h.evalLog.filter((e) => e.includes(PAGE_SUMMARY_EXPRESSION)).length, 0);
+      assert.equal(
+        h.evalLog.filter(
+          (e) => !e.includes(VISUAL_POINT_GROUND_HELPER_KEY) && e.includes('window.innerWidth || 0'),
+        ).length,
+        0,
+      );
+      assert.equal(h.batchCalls.length, 0);
+    }
+  }
+});
+
+test('coordinate fill reuses VISUAL_POINT_GROUND_EXPRESSION metadata and hitProtected, skipping PAGE_SUMMARY and DETECT_DOM_SECRET_FIELD', async () => {
+  // Unprotected control fill
+  const hControl = createCdpHarness({
+    visualGroundResult: {
+      kind: 'control',
+      tag: 'input',
+      role: 'textbox',
+      name: 'Search',
+      inputType: 'text',
+      cx: 240,
+      cy: 160,
+      left: 130,
+      top: 142,
+      width: 220,
+      height: 36,
+      inside: true,
+      hitProtected: false,
+      url: 'https://example.com/start',
+      title: 'Test Page',
+      viewport: { width: 1280, height: 800 },
+    },
+  });
+  const fillOk = await hControl.runtime.executeTool('ui_act', {
+    targetId: 'tab-1',
+    action: 'fill',
+    x: 240,
+    y: 160,
+    text: 'hello',
+  });
+  assert.equal(fillOk.ok, true);
+  assert.equal(hControl.evalLog.filter((e) => e.includes(VISUAL_POINT_GROUND_HELPER_KEY)).length, 1);
+  assert.equal(hControl.evalLog.filter((e) => e.includes(PAGE_SUMMARY_EXPRESSION)).length, 0);
+  assert.equal(hControl.evalLog.filter((e) => e.includes(DETECT_DOM_SECRET_FIELD_HELPER_KEY)).length, 0);
+  assert.equal(hControl.evalLog.filter((e) => e.includes(CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_HELPER_KEY)).length, 1);
+  assert.equal(fillOk.delta?.urlChanged, 'https://example.com/after');
+  assert.equal(fillOk.delta?.titleChanged, 'After Page');
+
+  // Oversized password/payment-card input where grounding returns kind: 'miss' with hitProtected: true
+  const hOversizedSecret = createCdpHarness({
+    visualGroundResult: {
+      kind: 'miss',
+      hitProtected: true,
+      url: 'https://example.com/login',
+      title: 'Login',
+      viewport: { width: 1280, height: 800 },
+    },
+  });
+  const blocked = await hOversizedSecret.runtime.executeTool('ui_act', {
+    targetId: 'tab-1',
+    action: 'fill',
+    x: 320,
+    y: 220,
+    text: 's3cr3t',
+  });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error?.code, 'ACTION_BLOCKED');
+  assert.equal(hOversizedSecret.evalLog.filter((e) => e.includes(VISUAL_POINT_GROUND_HELPER_KEY)).length, 1);
+  assert.equal(hOversizedSecret.evalLog.filter((e) => e.includes(PAGE_SUMMARY_EXPRESSION)).length, 0);
+  assert.equal(hOversizedSecret.evalLog.filter((e) => e.includes(DETECT_DOM_SECRET_FIELD_HELPER_KEY)).length, 0);
+  assert.equal(hOversizedSecret.evalLog.filter((e) => e.includes(CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_HELPER_KEY)).length, 0);
+  assert.equal(hOversizedSecret.batchCalls.length, 0);
+  assert.equal(hOversizedSecret.cdpCalls.some((c) => c.method === 'Input.dispatchMouseEvent'), false);
+  assert.equal(hOversizedSecret.cdpCalls.some((c) => c.method === 'Input.insertText'), false);
+});
+
+test('coordinate ui_act falls back cleanly when grounding fails, snapToSemantic is false, or viewport dimensions are zero', async () => {
+  // 1. Grounding throws on fill -> falls back to PAGE_SUMMARY and DETECT_DOM_SECRET_FIELD
+  const hThrow = createCdpHarness({ visualGroundResult: 'throw', secretProtected: true });
+  const resThrow = await hThrow.runtime.executeTool('ui_act', {
+    targetId: 'tab-1',
+    action: 'fill',
+    x: 200,
+    y: 150,
+    text: 'secret',
+  });
+  assert.equal(resThrow.ok, false);
+  assert.equal(resThrow.error?.code, 'ACTION_BLOCKED');
+  assert.equal(hThrow.evalLog.filter((e) => e.includes(PAGE_SUMMARY_EXPRESSION)).length, 1);
+  assert.equal(hThrow.evalLog.filter((e) => e.includes(DETECT_DOM_SECRET_FIELD_HELPER_KEY)).length, 1);
+
+  // 2. snapToSemantic: false -> skips VISUAL_POINT_GROUND and falls back to PAGE_SUMMARY + DETECT_DOM_SECRET_FIELD
+  const hNoSnap = createCdpHarness({
+    visualGroundResult: {
+      kind: 'control',
+      hitProtected: false,
+      url: 'https://example.com/start',
+      title: 'Test Page',
+      viewport: { width: 1280, height: 800 },
+    },
+    secretProtected: false,
+  });
+  const resNoSnap = await hNoSnap.runtime.executeTool('ui_act', {
+    targetId: 'tab-1',
+    action: 'fill',
+    x: 200,
+    y: 150,
+    text: 'plain',
+    snapToSemantic: false,
+  });
+  assert.equal(resNoSnap.ok, true);
+  assert.equal(hNoSnap.evalLog.filter((e) => e.includes(VISUAL_POINT_GROUND_HELPER_KEY)).length, 0);
+  assert.equal(hNoSnap.evalLog.filter((e) => e.includes(PAGE_SUMMARY_EXPRESSION)).length, 1);
+  assert.equal(hNoSnap.evalLog.filter((e) => e.includes(DETECT_DOM_SECRET_FIELD_HELPER_KEY)).length, 1);
+
+  // 3. Grounding returns zero viewport dimensions -> falls back to standalone viewport eval
+  const hZeroVp = createCdpHarness({
+    visualGroundResult: {
+      kind: 'miss',
+      hitProtected: false,
+      url: 'https://example.com/start',
+      title: 'Test Page',
+      viewport: { width: 0, height: 0 },
+    },
+    viewportEval: { width: 800, height: 600 },
+  });
+  const resZeroVp = await hZeroVp.runtime.executeTool('ui_act', {
+    targetId: 'tab-1',
+    action: 'click',
+    x: 900,
+    y: 200,
+  });
+  assert.equal(resZeroVp.ok, false);
+  assert.equal(resZeroVp.error?.code, 'ACTION_BLOCKED');
+  assert.match(resZeroVp.error?.message ?? '', /outside CDP viewport \(800x600\)/);
+  assert.equal(hZeroVp.evalLog.filter((e) => e.includes(PAGE_SUMMARY_EXPRESSION)).length, 0);
+  assert.equal(
+    hZeroVp.evalLog.filter(
+      (e) => !e.includes(VISUAL_POINT_GROUND_HELPER_KEY) && e.includes('window.innerWidth || 0'),
+    ).length,
+    1,
   );
 });

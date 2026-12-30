@@ -3738,6 +3738,7 @@ export function createMcpRuntime(options: {
           | {
               url?: string;
               title?: string;
+              viewport?: { width: number; height: number };
               isCombobox?: boolean;
               hitProtected?: boolean;
             }
@@ -4311,6 +4312,10 @@ export function createMcpRuntime(options: {
               height?: number;
               inputType?: string;
               protectedSecret?: boolean;
+              hitProtected?: boolean;
+              url?: string;
+              title?: string;
+              viewport?: { width: number; height: number };
               inside?: boolean;
             } | null>(
               VISUAL_POINT_GROUND_HELPER_KEY,
@@ -4320,10 +4325,25 @@ export function createMcpRuntime(options: {
               cdpPort,
             ).catch(() => null);
             const gVal = liveGrounded?.value;
+            if (gVal && (gVal.kind === 'control' || gVal.kind === 'canvas' || gVal.kind === 'miss')) {
+              const gViewport =
+                gVal.viewport &&
+                typeof gVal.viewport.width === 'number' &&
+                typeof gVal.viewport.height === 'number'
+                  ? { width: gVal.viewport.width, height: gVal.viewport.height }
+                  : undefined;
+              scrolledRefMeta = {
+                ...(typeof gVal.url === 'string' ? { url: gVal.url } : {}),
+                ...(typeof gVal.title === 'string' ? { title: gVal.title } : {}),
+                ...(gViewport ? { viewport: gViewport } : {}),
+                ...(typeof gVal.hitProtected === 'boolean' ? { hitProtected: gVal.hitProtected } : {}),
+              };
+            }
             if (gVal && gVal.kind === 'control') {
               if (
                 action === 'fill' &&
                 (gVal.protectedSecret ||
+                  gVal.hitProtected ||
                   isProtectedSecretControlNode({
                     role: gVal.role,
                     tag: gVal.tag,
@@ -4406,7 +4426,18 @@ export function createMcpRuntime(options: {
         } | null =
           input.returnDelta !== false
             ? typeof scrolledRefMeta?.url === 'string'
-              ? { value: { url: scrolledRefMeta.url, title: scrolledRefMeta.title ?? '' } }
+              ? {
+                  value: {
+                    url: scrolledRefMeta.url,
+                    title: scrolledRefMeta.title ?? '',
+                    ...(scrolledRefMeta.viewport
+                      ? {
+                          width: scrolledRefMeta.viewport.width,
+                          height: scrolledRefMeta.viewport.height,
+                        }
+                      : {}),
+                  },
+                }
               : await evalPage<{ url: string; title: string; width?: number; height?: number }>(
                   `(${PAGE_SUMMARY_EXPRESSION})()`,
                   targetId,
@@ -4419,19 +4450,26 @@ export function createMcpRuntime(options: {
             return makeFail('ACTION_BLOCKED', `${action} requires either a valid @e ref or numeric x/y coordinates`);
           }
           if (effectiveRef === undefined) {
+            const metaVpWidth = scrolledRefMeta?.viewport?.width;
+            const metaVpHeight = scrolledRefMeta?.viewport?.height;
             const beforeWidth = before?.value?.width;
             const beforeHeight = before?.value?.height;
             const vp =
-              typeof beforeWidth === 'number' &&
-              beforeWidth > 0 &&
-              typeof beforeHeight === 'number' &&
-              beforeHeight > 0
-                ? { value: { width: beforeWidth, height: beforeHeight } }
-                : await evalPage<{ width: number; height: number }>(
-                    `(() => ({ width: window.innerWidth || 0, height: window.innerHeight || 0 }))()`,
-                    targetId,
-                    cdpPort,
-                  ).catch(() => null);
+              typeof metaVpWidth === 'number' &&
+              metaVpWidth > 0 &&
+              typeof metaVpHeight === 'number' &&
+              metaVpHeight > 0
+                ? { value: { width: metaVpWidth, height: metaVpHeight } }
+                : typeof beforeWidth === 'number' &&
+                    beforeWidth > 0 &&
+                    typeof beforeHeight === 'number' &&
+                    beforeHeight > 0
+                  ? { value: { width: beforeWidth, height: beforeHeight } }
+                  : await evalPage<{ width: number; height: number }>(
+                      `(() => ({ width: window.innerWidth || 0, height: window.innerHeight || 0 }))()`,
+                      targetId,
+                      cdpPort,
+                    ).catch(() => null);
             if (
               vp?.value &&
               vp.value.width > 0 &&

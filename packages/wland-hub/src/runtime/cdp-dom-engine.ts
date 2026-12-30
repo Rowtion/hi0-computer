@@ -1681,6 +1681,14 @@ export const SENSITIVE_RECTS_PROBE_HELPER_KEY = buildCdpHelperKey(
 export const VISUAL_POINT_GROUND_EXPRESSION = `(rawX, rawY, snapRadius = 12) => {
   ${DOM_DEEP_TRAVERSAL_SNIPPET}
   ${DOM_SECRET_FIELD_CHECK_HELPER}
+  const pageMeta = {
+    url: (window.location && window.location.href) || '',
+    title: (document && document.title) || '',
+    viewport: {
+      width: window.innerWidth || 0,
+      height: window.innerHeight || 0,
+    },
+  };
   const INTERACTIVE_SEL =
     'button, a[href], input, textarea, select, summary, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="checkbox"], [role="radio"], [role="switch"], [role="option"], [role="combobox"], [role="textbox"], [role="searchbox"], [tabindex]:not([tabindex="-1"])';
   const hitDeepPoint = (px, py) => {
@@ -1732,27 +1740,28 @@ export const VISUAL_POINT_GROUND_EXPRESSION = `(rawX, rawY, snapRadius = 12) => 
   };
   const inspectHit = (px, py) => {
     const { el, ox, oy } = hitDeepPoint(px, py);
-    if (!el || typeof el.tagName !== 'string') return { kind: 'miss' };
+    if (!el || typeof el.tagName !== 'string') return { kind: 'miss', hitProtected: false };
+    const elProtected = Boolean(classifyDomSecretElement(el).protected);
     const tag = el.tagName.toUpperCase();
     const ctrl = typeof el.closest === 'function' ? el.closest(INTERACTIVE_SEL) : null;
     if (!ctrl) {
       if (tag === 'CANVAS' || tag === 'VIDEO') {
-        return { kind: 'canvas', tag: tag.toLowerCase() };
+        return { kind: 'canvas', tag: tag.toLowerCase(), hitProtected: elProtected };
       }
-      return { kind: 'miss' };
+      return { kind: 'miss', hitProtected: elProtected };
     }
     const ctrlTag = ctrl.tagName.toLowerCase();
     if (ctrlTag === 'canvas' || ctrlTag === 'video') {
-      return { kind: 'canvas', tag: ctrlTag };
+      return { kind: 'canvas', tag: ctrlTag, hitProtected: elProtected };
     }
     const win = (ctrl.ownerDocument && ctrl.ownerDocument.defaultView) || window;
     const cs = win.getComputedStyle(ctrl);
     if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity || '1') <= 0.04) {
-      return { kind: 'miss' };
+      return { kind: 'miss', hitProtected: Boolean(elProtected || classifyDomSecretElement(ctrl).protected) };
     }
     const r = ctrl.getBoundingClientRect();
     if (r.width < 4 || r.height < 4 || r.width > 480 || r.height > 180) {
-      return { kind: 'miss' };
+      return { kind: 'miss', hitProtected: Boolean(elProtected || classifyDomSecretElement(ctrl).protected) };
     }
     const left = Math.round(r.left + ox);
     const top = Math.round(r.top + oy);
@@ -1763,7 +1772,7 @@ export const VISUAL_POINT_GROUND_EXPRESSION = `(rawX, rawY, snapRadius = 12) => 
       ctrlTag === 'input'
         ? String(ctrl.getAttribute?.('type') || ctrl.type || 'text').toLowerCase()
         : undefined;
-    const secretCheck = classifyDomSecretElement(ctrl);
+    const hitProtected = Boolean(elProtected || classifyDomSecretElement(ctrl).protected);
     return {
       kind: 'control',
       tag: ctrlTag,
@@ -1776,15 +1785,16 @@ export const VISUAL_POINT_GROUND_EXPRESSION = `(rawX, rawY, snapRadius = 12) => 
       width,
       height,
       ...(inputType ? { inputType } : {}),
-      ...(secretCheck.protected ? { protectedSecret: true } : {}),
+      ...(hitProtected ? { protectedSecret: true } : {}),
+      hitProtected,
     };
   };
   const direct = inspectHit(rawX, rawY);
   if (direct.kind === 'control' || direct.kind === 'canvas') {
-    return { ...direct, inside: true };
+    return { ...direct, inside: true, ...pageMeta };
   }
   const r = Math.max(0, Math.min(20, Math.round(Number(snapRadius) || 0)));
-  if (r <= 0) return direct;
+  if (r <= 0) return { ...direct, ...pageMeta };
   const offsets = [
     [r, 0], [-r, 0], [0, r], [0, -r],
     [Math.round(r * 0.7), Math.round(r * 0.7)],
@@ -1804,7 +1814,7 @@ export const VISUAL_POINT_GROUND_EXPRESSION = `(rawX, rawY, snapRadius = 12) => 
       }
     }
   }
-  return best ? { ...best, inside: false } : direct;
+  return best ? { ...best, inside: false, ...pageMeta } : { ...direct, ...pageMeta };
 }`;
 
 export const VISUAL_POINT_GROUND_HELPER_KEY = buildCdpHelperKey(
