@@ -846,20 +846,10 @@ export function shouldSendBootstrapAudioReady(input: {
   return true;
 }
 
-/**
- * Standard browser WebRTC AEC3 microphone constraints matching Google Gemini Live API,
- * ChatGPT Voice, ElevenLabs, and LiveKit production clients:
- * - Both primary (Google native `RTCPeerConnection` -> `<audio>`) and automatic fallback
- *   (`AudioWorklet` -> local `pc1 <-> pc2` loopback -> `<audio>`) play AI audio exclusively
- *   through a WebRTC `<audio>` sink, feeding the exact digital reference waveform into
- *   Chromium/WebKit's C++ AEC3 engine for ~40 dB echo cancellation without brittle JS RMS gates.
- */
-export const LIVE_MIC_AUDIO_CONSTRAINTS = {
-  channelCount: 1,
-  echoCancellation: true,
-  noiseSuppression: true,
-  autoGainControl: true,
-} as const;
+export {
+  attachMicDisconnectRecovery,
+  LIVE_MIC_AUDIO_CONSTRAINTS,
+} from './live-mic-recovery';
 
 /** 12s @ 16 kHz mono Int16LE (384,000 bytes) pre-open ring buffer for fallback WebSocket mode. */
 export const MAX_PREOPEN_MIC_BUFFER_BYTES = 12 * TARGET_INPUT_SAMPLE_RATE_HZ * 2;
@@ -1060,8 +1050,6 @@ export function normalizeLiveSpeechTranscript(raw: string): string {
   return collapseIntraCjkWhitespace(sanitizeLiveTranscriptText(raw, { trim: true }));
 }
 
-const MIC_DEVICE_CHANGE_DEBOUNCE_MS = 250;
-
 export function isResumableAudioContextState(state: string | undefined): boolean {
   return state === 'suspended' || state === 'interrupted';
 }
@@ -1124,163 +1112,6 @@ export function syncGracefulHangupOnPlaybackTransition(
       onHangup();
     }
   }, delayMs);
-}
-
-type MicDisconnectReason = 'track_ended' | 'devicechange';
-
-export interface MicDisconnectRecoveryOptions {
-  initialStream: MediaStream;
-  mediaDevices?: Pick<
-    MediaDevices,
-    'getUserMedia' | 'addEventListener' | 'removeEventListener'
-  > | null;
-  isActive: () => boolean;
-  onStreamReplaced: (
-    nextStream: MediaStream,
-    prevStream: MediaStream,
-    reason: MicDisconnectReason,
-  ) => Promise<void> | void;
-  onRecoveryFailed: (error: unknown, reason: MicDisconnectReason) => void;
-  deviceChangeDebounceMs?: number;
-}
-
-export function attachMicDisconnectRecovery(
-  options: MicDisconnectRecoveryOptions,
-): () => void {
-  const mediaDevices = options.mediaDevices ?? null;
-  const debounceMs = Math.max(0, options.deviceChangeDebounceMs ?? MIC_DEVICE_CHANGE_DEBOUNCE_MS);
-  let currentStream = options.initialStream;
-  let disposed = false;
-  let recovering = false;
-  let deviceChangeTimer: ReturnType<typeof setTimeout> | null = null;
-
-  const clearDeviceChangeTimer = () => {
-    if (deviceChangeTimer) {
-      clearTimeout(deviceChangeTimer);
-      deviceChangeTimer = null;
-    }
-  };
-
-  const detachTrackEnded = (stream: MediaStream) => {
-    for (const track of stream.getAudioTracks()) {
-      try {
-        track.onended = null;
-      } catch {
-        // Ignore
-      }
-    }
-  };
-
-  const stopStreamTracks = (stream: MediaStream) => {
-    detachTrackEnded(stream);
-    for (const track of stream.getTracks()) {
-      try {
-        track.stop();
-      } catch {
-        // Ignore
-      }
-    }
-  };
-
-  const getPrimaryAudioDeviceId = (stream: MediaStream): string | null => {
-    const track = stream.getAudioTracks()[0];
-    if (!track || typeof track.getSettings !== 'function') return null;
-    try {
-      const id = track.getSettings()?.deviceId;
-      return typeof id === 'string' && id.length > 0 ? id : null;
-    } catch {
-      return null;
-    }
-  };
-
-  const isStreamLive = (stream: MediaStream): boolean => {
-    const tracks = stream.getAudioTracks();
-    return tracks.length > 0 && tracks.some((t) => t.readyState === 'live');
-  };
-
-  const attachTrackEnded = (stream: MediaStream) => {
-    for (const track of stream.getAudioTracks()) {
-      track.onended = () => {
-        if (disposed || !options.isActive()) return;
-        void recover('track_ended');
-      };
-    }
-  };
-
-  const cleanup = () => {
-    if (disposed) return;
-    disposed = true;
-    clearDeviceChangeTimer();
-    detachTrackEnded(currentStream);
-    if (mediaDevices && typeof mediaDevices.removeEventListener === 'function') {
-      try {
-        mediaDevices.removeEventListener('devicechange', onDeviceChange);
-      } catch {
-        // Ignore
-      }
-    }
-  };
-
-  const recover = async (reason: MicDisconnectReason) => {
-    clearDeviceChangeTimer();
-    if (disposed || !options.isActive() || recovering) return;
-    if (!mediaDevices || typeof mediaDevices.getUserMedia !== 'function') {
-      cleanup();
-      options.onRecoveryFailed(new Error('Microphone capture is unavailable.'), reason);
-      return;
-    }
-    recovering = true;
-    try {
-      const nextStream = await mediaDevices.getUserMedia({
-        audio: { ...LIVE_MIC_AUDIO_CONSTRAINTS },
-      });
-      if (disposed || !options.isActive()) {
-        stopStreamTracks(nextStream);
-        return;
-      }
-      if (reason === 'devicechange' && isStreamLive(currentStream)) {
-        const prevDeviceId = getPrimaryAudioDeviceId(currentStream);
-        const nextDeviceId = getPrimaryAudioDeviceId(nextStream);
-        if (prevDeviceId && nextDeviceId && prevDeviceId === nextDeviceId) {
-          stopStreamTracks(nextStream);
-          return;
-        }
-      }
-      const prevStream = currentStream;
-      detachTrackEnded(prevStream);
-      currentStream = nextStream;
-      attachTrackEnded(nextStream);
-      await options.onStreamReplaced(nextStream, prevStream, reason);
-      stopStreamTracks(prevStream);
-    } catch (err) {
-      if (disposed || !options.isActive()) return;
-      cleanup();
-      options.onRecoveryFailed(err, reason);
-    } finally {
-      recovering = false;
-    }
-  };
-
-  const onDeviceChange = () => {
-    if (disposed || !options.isActive()) return;
-    clearDeviceChangeTimer();
-    deviceChangeTimer = setTimeout(() => {
-      deviceChangeTimer = null;
-      if (disposed || !options.isActive()) return;
-      void recover('devicechange');
-    }, debounceMs);
-  };
-
-  attachTrackEnded(currentStream);
-  if (mediaDevices && typeof mediaDevices.addEventListener === 'function') {
-    try {
-      mediaDevices.addEventListener('devicechange', onDeviceChange);
-    } catch {
-      // Ignore
-    }
-  }
-
-  return cleanup;
 }
 
 const GENERIC_VOICE_ERROR_KEY: MessageKey = 'managed.voice.error.generic';

@@ -23,6 +23,13 @@ import {
   type LiveMicCaptureController,
 } from './live-mic-capture';
 import {
+  acquireLiveMicStream,
+  attachPrewarmTrackEndedListener,
+  isAudioStreamLive,
+  stopMediaStreamTracks,
+  type PrewarmedMicEntry,
+} from './live-mic-recovery';
+import {
   dispatchWebRtcDataChannelSend,
   getFatalLiveErrorCodeForCloseCode,
   isFatalLiveErrorCode,
@@ -223,12 +230,7 @@ export function useLiveDuplexVoice(
     Array<{ rawPcm: string | ArrayBuffer; sampleRateHz: number }>
   >([]);
 
-  const prewarmedMicRef = useRef<{
-    promise: Promise<MediaStream>;
-    stream: MediaStream | null;
-    cancelled: boolean;
-    expiryTimer: ReturnType<typeof setTimeout> | null;
-  } | null>(null);
+  const prewarmedMicRef = useRef<PrewarmedMicEntry | null>(null);
   const internalPreUnlockedAudioCtxRef = useRef<AudioContext | null>(null);
   const preUnlockedAudioCtxRef =
     options.preUnlockedAudioCtxRef ?? internalPreUnlockedAudioCtxRef;
@@ -616,14 +618,10 @@ export function useLiveDuplexVoice(
       clearTimeout(entry.expiryTimer);
       entry.expiryTimer = null;
     }
+    entry.detachEndedListeners?.();
+    entry.detachEndedListeners = null;
     if (entry.stream) {
-      for (const track of entry.stream.getTracks()) {
-        try {
-          track.stop();
-        } catch {
-          // Ignore
-        }
-      }
+      stopMediaStreamTracks(entry.stream);
       entry.stream = null;
     }
   }, []);
@@ -712,33 +710,41 @@ export function useLiveDuplexVoice(
     if (!opts?.skipPreconnectPrewarm) {
       triggerLivePreconnectPrewarm({ force });
     }
-    const entry: {
-      promise: Promise<MediaStream>;
-      stream: MediaStream | null;
-      cancelled: boolean;
-      expiryTimer: ReturnType<typeof setTimeout> | null;
-    } = {
+    const entry: PrewarmedMicEntry = {
       promise: Promise.resolve(null as unknown as MediaStream),
       stream: null,
       cancelled: false,
       expiryTimer: null,
+      detachEndedListeners: null,
     };
     entry.promise = navigator.mediaDevices
       .getUserMedia({ audio: { ...LIVE_MIC_AUDIO_CONSTRAINTS } })
-      .then((stream) => {
-        if (entry.cancelled || !mountedRef.current) {
-          for (const track of stream.getTracks()) {
-            try {
-              track.stop();
-            } catch {
-              // Ignore
+      .then(
+        (stream) => {
+          if (entry.cancelled || !mountedRef.current || !isAudioStreamLive(stream)) {
+            stopMediaStreamTracks(stream);
+            if (prewarmedMicRef.current === entry) {
+              cancelPrewarmMic();
             }
+            throw new Error('Prewarmed microphone cancelled');
           }
-          throw new Error('Prewarmed microphone cancelled');
-        }
-        entry.stream = stream;
-        return stream;
-      });
+          entry.stream = stream;
+          if (prewarmedMicRef.current === entry) {
+            entry.detachEndedListeners = attachPrewarmTrackEndedListener(stream, () => {
+              if (prewarmedMicRef.current === entry) {
+                cancelPrewarmMic();
+              }
+            });
+          }
+          return stream;
+        },
+        (err) => {
+          if (prewarmedMicRef.current === entry) {
+            cancelPrewarmMic();
+          }
+          throw err;
+        },
+      );
     void entry.promise.catch(() => undefined);
     entry.expiryTimer = setTimeout(() => {
       if (prewarmedMicRef.current === entry) {
@@ -1271,6 +1277,8 @@ export function useLiveDuplexVoice(
           clearTimeout(claimedPrewarm.expiryTimer);
           claimedPrewarm.expiryTimer = null;
         }
+        claimedPrewarm.detachEndedListeners?.();
+        claimedPrewarm.detachEndedListeners = null;
       }
       const existingPreUnlockedCtx = preUnlockedAudioCtxRef.current;
       preUnlockedAudioCtxRef.current = null;
@@ -2720,13 +2728,16 @@ export function useLiveDuplexVoice(
           micUnavailable = true;
           throw new Error('mic_unavailable');
         }
-        if (claimedPrewarm && !claimedPrewarm.cancelled) {
-          stream = claimedPrewarm.stream ?? (await claimedPrewarm.promise);
-        } else {
-          stream = await navigator.mediaDevices.getUserMedia({
-            audio: { ...LIVE_MIC_AUDIO_CONSTRAINTS },
-          });
-        }
+        stream = await acquireLiveMicStream({
+          claimedPrewarm,
+          mediaDevices: navigator.mediaDevices,
+          constraints: { audio: { ...LIVE_MIC_AUDIO_CONSTRAINTS } },
+          isActive: () =>
+            startEpochRef.current === myEpoch &&
+            mountedRef.current &&
+            !supervisor.isDisposed &&
+            wsReadiness.currentState !== 'failed',
+        });
       } catch (_err) {
         if (
           startEpochRef.current !== myEpoch ||
