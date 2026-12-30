@@ -1647,14 +1647,14 @@ function createDefaultInMemoryBackend(
                 ? (out as FxToolResult).images!
                 : null;
             if (rawImages) {
-              const savedShots = await ensureScreenshotStore().saveStepScreenshots(
+              const scheduledShots = ensureScreenshotStore().scheduleStepScreenshots(
                 rec.id,
                 callId,
                 rawImages,
                 endedAt,
               );
-              if (savedShots.length > 0) {
-                trace.screenshots = savedShots;
+              if (scheduledShots.length > 0) {
+                trace.screenshots = scheduledShots;
               }
             }
             trace.status = isErr ? 'failed' : 'completed';
@@ -3305,6 +3305,7 @@ function createDefaultInMemoryBackend(
         handle.abortController.abort(new Error('ManagedAgentHost closing'));
       }
       activeTurns.clear();
+      await lazyScreenshotStore?.flush();
       emitter.removeAllListeners();
     },
   };
