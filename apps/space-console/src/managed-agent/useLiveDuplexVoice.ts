@@ -153,6 +153,15 @@ export function useLiveDuplexVoice(
   const { locale } = useI18n();
 
   const [status, setStatus] = useState<LiveVoiceStatus>('idle');
+  const statusRef = useRef<LiveVoiceStatus>('idle');
+  const commitStatus = useCallback(
+    (next: LiveVoiceStatus | ((prev: LiveVoiceStatus) => LiveVoiceStatus)) => {
+      const resolved = typeof next === 'function' ? next(statusRef.current) : next;
+      statusRef.current = resolved;
+      setStatus(resolved);
+    },
+    [],
+  );
   const voiceLevelChannelRef = useRef<MutableLiveVoiceLevelChannel | null>(null);
   if (!voiceLevelChannelRef.current) {
     voiceLevelChannelRef.current = createVoiceLevelChannel(0);
@@ -541,9 +550,9 @@ export function useLiveDuplexVoice(
         };
         syncGracefulHangupOnPlaybackTransition(hangupState, true, () => undefined);
         gracefulHangupTimerRef.current = hangupState.timer;
-        setStatus((prev) => (prev === 'listening' || prev === 'connecting' ? 'speaking' : prev));
+        commitStatus((prev) => (prev === 'listening' || prev === 'connecting' ? 'speaking' : prev));
       } else if (wsRef.current) {
-        setStatus((prev) => (prev === 'speaking' ? 'listening' : prev));
+        commitStatus((prev) => (prev === 'speaking' ? 'listening' : prev));
         setAssistantCaption((prev) => {
           if (prev && prev.final) {
             scheduleAssistantFadeTimer(prev.updatedAt, true);
@@ -564,7 +573,7 @@ export function useLiveDuplexVoice(
         gracefulHangupTimerRef.current = hangupState.timer;
       }
     },
-    [scheduleAssistantFadeTimer],
+    [commitStatus, scheduleAssistantFadeTimer],
   );
 
   const sendClientAudioDiag = useCallback(
@@ -696,11 +705,12 @@ export function useLiveDuplexVoice(
   const prewarmMic = useCallback((opts?: { force?: boolean; ttlMs?: number; skipPreconnectPrewarm?: boolean }) => {
     const force = Boolean(opts?.force);
     const ttlMs = typeof opts?.ttlMs === 'number' && opts.ttlMs > 0 ? opts.ttlMs : 1_800;
+    const currentStatus = statusRef.current;
     if (
       (!configured && !force) ||
-      status === 'connecting' ||
-      status === 'listening' ||
-      status === 'speaking' ||
+      currentStatus === 'connecting' ||
+      currentStatus === 'listening' ||
+      currentStatus === 'speaking' ||
       prewarmedMicRef.current ||
       closingAudioCtxRef.current ||
       closingAudioCtxPromiseRef.current ||
@@ -746,7 +756,7 @@ export function useLiveDuplexVoice(
       }
     }, ttlMs);
     prewarmedMicRef.current = entry;
-  }, [cancelPrewarmMic, configured, status, triggerLivePreconnectPrewarm]);
+  }, [cancelPrewarmMic, configured, triggerLivePreconnectPrewarm]);
 
   const prepareBootstrapAudio = useCallback(
     (opts?: { silent?: boolean; skipHubPrewarm?: boolean }) => {
@@ -1001,7 +1011,7 @@ export function useLiveDuplexVoice(
     abortUnfinishedSpatialDeliverable();
     setLiveCanvasActivity({ phase: 'idle' });
     if (!mountedRef.current) return;
-    setStatus('idle');
+    commitStatus('idle');
     voiceLevelChannel.set(0);
     transcriptBatcherRef.current?.cancel();
     setCaption(null);
@@ -1012,7 +1022,7 @@ export function useLiveDuplexVoice(
     setActiveTransport(null);
     playbackBlockedRef.current = false;
     setPlaybackBlocked(false);
-  }, [releaseAllResources, voiceLevelChannel]);
+  }, [commitStatus, releaseAllResources, voiceLevelChannel]);
 
   const stopSilentlyForTakeover = useCallback(() => {
     if (
@@ -1039,7 +1049,7 @@ export function useLiveDuplexVoice(
     abortUnfinishedSpatialDeliverable();
     setLiveCanvasActivity({ phase: 'idle' });
     if (!mountedRef.current) return;
-    setStatus('idle');
+    commitStatus('idle');
     voiceLevelChannel.set(0);
     transcriptBatcherRef.current?.cancel();
     setCaption(null);
@@ -1050,7 +1060,7 @@ export function useLiveDuplexVoice(
     setActiveTransport(null);
     playbackBlockedRef.current = false;
     setPlaybackBlocked(false);
-  }, [closeAudioContextTracked, preUnlockedAudioCtxRef, releaseAllResources, voiceLevelChannel]);
+  }, [closeAudioContextTracked, commitStatus, preUnlockedAudioCtxRef, releaseAllResources, voiceLevelChannel]);
 
   const liveVoiceTabIdRef = useRef<string>(
     `lv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
@@ -1251,10 +1261,13 @@ export function useLiveDuplexVoice(
       const isSilentStart = Boolean(startOpts?.silent);
       const bootstrapLocale = startOpts?.locale ?? 'en';
 
+      const currentStatus = statusRef.current;
       if (
         !overrideModel &&
         !isBootstrapStart &&
-        (status === 'connecting' || status === 'listening' || status === 'speaking')
+        (currentStatus === 'connecting' ||
+          currentStatus === 'listening' ||
+          currentStatus === 'speaking')
       ) {
         return;
       }
@@ -1310,7 +1323,7 @@ export function useLiveDuplexVoice(
       setActiveTransport(null);
       assistantTurnFinalRef.current = false;
       assistantTranscriptStateRef.current = { queryId: '', rawText: '', turnFinal: false };
-      setStatus('connecting');
+      commitStatus('connecting');
 
       if (
         !isSilentStart &&
@@ -1319,7 +1332,7 @@ export function useLiveDuplexVoice(
           typeof navigator === 'undefined' ||
           !navigator.mediaDevices?.getUserMedia)
       ) {
-        setStatus('error');
+        commitStatus('error');
         setActiveModel(null);
         setErrorCode('mic_unavailable');
         setError(resolveLiveVoiceErrorMessage('mic_unavailable'));
@@ -1379,7 +1392,7 @@ export function useLiveDuplexVoice(
         releaseAllResources();
         abortUnfinishedSpatialDeliverable();
         setLiveCanvasActivity({ phase: 'idle' });
-        setStatus('error');
+        commitStatus('error');
         voiceLevelChannel.set(0);
         setActiveModel(null);
         setActiveTransport(null);
@@ -1651,7 +1664,7 @@ export function useLiveDuplexVoice(
           upstreamReadyRef.current = false;
           fallbackSinkRef.current?.flush();
           webrtcSinkRef.current?.suppressForBargeIn();
-          setStatus('connecting');
+          commitStatus('connecting');
         },
         onRetryDue: ({ attempt, maxRetries, reason }) => {
           if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
@@ -1676,7 +1689,7 @@ export function useLiveDuplexVoice(
             setLiveCanvasActivity({ phase: 'idle' });
             voiceLevelChannel.set(0);
             setActiveTransport(null);
-            setStatus('idle');
+            commitStatus('idle');
             return;
           }
           if (transportModeRef.current === 'webrtc') {
@@ -1777,7 +1790,7 @@ export function useLiveDuplexVoice(
         } catch (err) {
           releaseAllResources({ closeAudioContext: true });
           if (!mountedRef.current) return;
-          setStatus('error');
+          commitStatus('error');
           setActiveModel(null);
           setErrorCode('audiocontext_failed');
           setError(resolveLiveVoiceErrorMessage('audiocontext_failed'));
@@ -2117,7 +2130,7 @@ export function useLiveDuplexVoice(
             // On WebRTC, wait until Google's `interaction.connected` (`onReadyToListen`) actually fires
             // before switching the Spirit Orb from `connecting` -> `listening`, eliminating the ~1.9s fake-ready gap.
             if (confirmedTransport !== 'webrtc' || webrtcReadyToListenRef.current) {
-              setStatus((prev) =>
+              commitStatus((prev) =>
                 isOutputCurrentlyActive() ? 'speaking' : prev === 'error' ? prev : 'listening',
               );
             }
@@ -2215,7 +2228,7 @@ export function useLiveDuplexVoice(
                 turnFinal: true,
               };
               finalizeAssistantCaption();
-              setStatus('listening');
+              commitStatus('listening');
               sendClientAudioDiag('barge_in', 'reason=server_event');
             }
             return;
@@ -2564,7 +2577,7 @@ export function useLiveDuplexVoice(
               releaseAllResources();
               abortUnfinishedSpatialDeliverable();
               setLiveCanvasActivity({ phase: 'idle' });
-              setStatus('error');
+              commitStatus('error');
               voiceLevelChannel.set(0);
               setActiveModel(null);
               setActiveTransport(null);
@@ -2614,7 +2627,7 @@ export function useLiveDuplexVoice(
             releaseAllResources();
             abortUnfinishedSpatialDeliverable();
             setLiveCanvasActivity({ phase: 'idle' });
-            setStatus('idle');
+            commitStatus('idle');
             voiceLevelChannel.set(0);
             setActiveTransport(null);
             return;
@@ -2670,7 +2683,7 @@ export function useLiveDuplexVoice(
           voiceLevelChannel.set(0);
           setActiveModel(null);
           setActiveTransport(null);
-          setStatus((prev) => (prev === 'error' ? 'error' : 'idle'));
+          commitStatus((prev) => (prev === 'error' ? 'error' : 'idle'));
         };
 
         return nextWs;
@@ -2756,7 +2769,7 @@ export function useLiveDuplexVoice(
           return;
         }
         releaseAllResources();
-        setStatus('error');
+        commitStatus('error');
         setActiveModel(null);
         const nextCode = micUnavailable ? 'mic_unavailable' : 'mic_permission_denied';
         setErrorCode(nextCode);
@@ -2829,7 +2842,7 @@ export function useLiveDuplexVoice(
           releaseAllResources();
           abortUnfinishedSpatialDeliverable();
           setLiveCanvasActivity({ phase: 'idle' });
-          setStatus('error');
+          commitStatus('error');
           voiceLevelChannel.set(0);
           setActiveModel(null);
           setActiveTransport(null);
@@ -2948,7 +2961,7 @@ export function useLiveDuplexVoice(
                 turnFinal: true,
               };
               finalizeAssistantCaption();
-              setStatus('listening');
+              commitStatus('listening');
               sendClientAudioDiag('barge_in', `reason=dc_${reason}`);
             }
           },
@@ -2963,7 +2976,7 @@ export function useLiveDuplexVoice(
           onReadyToListen: ({ renegotiated, reason }) => {
             if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
             webrtcReadyToListenRef.current = true;
-            setStatus((prev) =>
+            commitStatus((prev) =>
               isOutputCurrentlyActive() ? 'speaking' : prev === 'error' ? prev : 'listening',
             );
             if (renegotiated) return;
@@ -3007,7 +3020,7 @@ export function useLiveDuplexVoice(
             releaseAllResources();
             abortUnfinishedSpatialDeliverable();
             setLiveCanvasActivity({ phase: 'idle' });
-            setStatus('error');
+            commitStatus('error');
             voiceLevelChannel.set(0);
             setActiveModel(null);
             setActiveTransport(null);
@@ -3033,6 +3046,7 @@ export function useLiveDuplexVoice(
     },
     [
       clearAssistantCaptionSync,
+      commitStatus,
       configured,
       enqueueFallbackOutputAudioChunk,
       finalizeAssistantCaption,
@@ -3047,7 +3061,6 @@ export function useLiveDuplexVoice(
       sendActiveDeliverableContext,
       reconcileControlState,
       sendClientAudioDiag,
-      status,
       teardownWebRtcPrimaryOnly,
       updateAssistantCaption,
       updateUserCaption,
@@ -3095,12 +3108,17 @@ export function useLiveDuplexVoice(
   }, [sendActiveDeliverableContext]);
 
   const toggle = useCallback(() => {
-    if (status === 'connecting' || status === 'listening' || status === 'speaking') {
+    const currentStatus = statusRef.current;
+    if (
+      currentStatus === 'connecting' ||
+      currentStatus === 'listening' ||
+      currentStatus === 'speaking'
+    ) {
       stop();
       return;
     }
     void start();
-  }, [start, status, stop]);
+  }, [start, stop]);
 
   // Keep active Live Voice persona hot-synced whenever changed from Settings UI mid-call.
   // Non-OPEN changes remain in the reconciler and replay automatically on socket open / live.ready.

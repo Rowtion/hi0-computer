@@ -133,7 +133,7 @@ const INITIAL_LIVE_VOICE_STATE: LiveVoiceRuntimeState = {
   },
 };
 
-type QueuedVoiceCommand =
+export type QueuedVoiceCommand =
   | { type: 'prepareBootstrapAudio'; opts?: { silent?: boolean; skipHubPrewarm?: boolean } }
   | { type: 'prewarmMic'; opts?: { force?: boolean; ttlMs?: number } }
   | {
@@ -157,50 +157,52 @@ type QueuedVoiceCommand =
  * and drops the paired `completeBootstrap` and obsolete bootstrap-only cues so we never open
  * a `?bootstrap=1` socket only to immediately discard the exit frame.
  */
-function coalesceQueuedVoiceCommands(
-  queued: readonly QueuedVoiceCommand[],
-): QueuedVoiceCommand[] {
-  const result: QueuedVoiceCommand[] = [];
+export function coalesceQueuedVoiceCommands(queued: readonly QueuedVoiceCommand[]): QueuedVoiceCommand[] {
+  const afterBootstrap: QueuedVoiceCommand[] = [];
   const skipIndices = new Set<number>();
-
   for (let i = 0; i < queued.length; i += 1) {
     if (skipIndices.has(i)) continue;
     const cmd = queued[i]!;
-
     if (cmd.type === 'start' && cmd.startOpts?.bootstrap) {
       let lastCompleteIdx = -1;
       for (let j = i + 1; j < queued.length; j += 1) {
-        const nextCmd = queued[j]!;
-        if (nextCmd.type === 'start') {
-          break;
-        }
-        if (nextCmd.type === 'completeBootstrap') {
-          lastCompleteIdx = j;
-        }
+        if (queued[j]!.type === 'start') break;
+        if (queued[j]!.type === 'completeBootstrap') lastCompleteIdx = j;
       }
-
       if (lastCompleteIdx !== -1) {
         for (let j = i + 1; j <= lastCompleteIdx; j += 1) {
-          const midCmd = queued[j]!;
-          if (
-            midCmd.type === 'completeBootstrap' ||
-            midCmd.type === 'sendBootstrapProgress' ||
-            midCmd.type === 'sendBootstrapStageCue'
-          ) {
+          const midType = queued[j]!.type;
+          if (midType === 'completeBootstrap' || midType === 'sendBootstrapProgress' || midType === 'sendBootstrapStageCue') {
             skipIndices.add(j);
           }
         }
-        result.push({
-          ...cmd,
-          startOpts: { ...cmd.startOpts, bootstrap: false },
-        });
+        afterBootstrap.push({ ...cmd, startOpts: { ...cmd.startOpts, bootstrap: false } });
         continue;
       }
     }
-
+    afterBootstrap.push(cmd);
+  }
+  const result: QueuedVoiceCommand[] = [];
+  const activeIndices: number[] = [];
+  for (const cmd of afterBootstrap) {
+    if (cmd.type === 'toggle') {
+      if (activeIndices.length > 0) {
+        while (activeIndices.length > 0) result.splice(activeIndices.pop()!, 1);
+      } else {
+        activeIndices.push(result.length);
+        result.push(cmd);
+      }
+      continue;
+    }
+    if (cmd.type === 'start') {
+      const prev = activeIndices.length > 0 ? result[activeIndices[activeIndices.length - 1]!] : undefined;
+      if (prev?.type === 'start' && !prev.startOpts?.bootstrap && !cmd.overrideModel && !cmd.startOpts?.bootstrap) {
+        continue;
+      }
+      activeIndices.push(result.length);
+    }
     result.push(cmd);
   }
-
   return result;
 }
 
@@ -1127,6 +1129,9 @@ export function SpiritOrbDock({
 
   const handleVoiceBridgeReady = useCallback((controller: LiveVoiceRuntimeController) => {
     const queued = coalesceQueuedVoiceCommands(pendingVoiceCommandsRef.current.splice(0));
+    if (!queued.some((c) => c.type === 'start' || c.type === 'toggle' || c.type === 'prepareBootstrapAudio')) {
+      disposePreUnlockedAudioContext(preUnlockedAudioCtxRef);
+    }
     for (const cmd of queued) {
       switch (cmd.type) {
         case 'prepareBootstrapAudio':
