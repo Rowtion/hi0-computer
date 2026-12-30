@@ -6715,10 +6715,14 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     const secretGeminiKey = 'AIzaSyBootstrapNoGhost_999';
 
     const upstreamInputs: Record<string, unknown>[] = [];
+    const upstreamFunctionResults: Record<string, unknown>[] = [];
+    const upstreamSocks: WebSocket[] = [];
+    let sentBootstrapGreeting = false;
     const upstreamHttp = createServer();
     const upstreamWss = new WebSocketServer({ server: upstreamHttp });
 
     upstreamWss.on('connection', (sock) => {
+      upstreamSocks.push(sock);
       sock.on('message', (raw) => {
         const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
         if (parsed.event_type === 'interaction.create') {
@@ -6728,6 +6732,8 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
               event_type: 'interaction.created',
             }),
           );
+          if (sentBootstrapGreeting) return;
+          sentBootstrapGreeting = true;
           setTimeout(() => {
             // Simulate opening greeting, user voice reply, and complete_bootstrap_identity call
             sock.send(
@@ -6781,6 +6787,8 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
           }, 30);
         } else if (parsed.event_type === 'input') {
           upstreamInputs.push(parsed);
+        } else if (parsed.event_type === 'function_result') {
+          upstreamFunctionResults.push(parsed);
         }
       });
     });
@@ -6877,9 +6885,105 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       'Pure gemini-live-duplex-1 must never send illegal mid-session event_type="input" during bootstrap',
     );
 
-    // Explicit `bootstrap.complete` exits bootstrap mode cleanly
+    const initialSynthFrame = clientMsgs.find(
+      (m) => m.type === 'live.output' && m.status === 'synthesizing' && m.kind === 'hi0-ui',
+    );
+    assert.ok(initialSynthFrame, 'expected initial synthesizing live.output frame');
+    const launchedOutputId = String(initialSynthFrame.outputId);
+    const mainSessionId = String(initialSynthFrame.sessionId);
+    const synthActivityIdx = clientMsgs.findIndex(
+      (m) => m.type === 'live.activity' && m.phase === 'synthesizing',
+    );
+    assert.ok(synthActivityIdx >= 0, 'expected live.activity synthesizing frame');
+
+    // Explicit `bootstrap.complete` promotes bootstrap_<uuid> -> main without cancelling active main synthesis
     clientWs.send(JSON.stringify({ type: 'bootstrap.complete' }));
+    await waitForCondition(
+      () =>
+        clientMsgs.some(
+          (m) => m.type === 'session.switched' && m.sessionId === mainSessionId,
+        ),
+      3_000,
+      'bootstrap.complete promotes active session to main',
+    );
     await new Promise((r) => setTimeout(r, 40));
+
+    assert.equal(
+      clientMsgs.some((m) => m.type === 'live.output' && m.status === 'cancelled'),
+      false,
+      'bootstrap.complete promotion must NOT emit a cancelled frame for the active main synthesis',
+    );
+    assert.equal(
+      clientMsgs
+        .slice(synthActivityIdx + 1)
+        .some((m) => m.type === 'live.activity' && m.phase === 'idle'),
+      false,
+      'bootstrap.complete promotion must preserve synthesizing activity instead of emitting idle',
+    );
+
+    // Duplicate-launch suppression must remain active across bootstrap.complete promotion
+    const activeUpstreamSock = upstreamSocks[upstreamSocks.length - 1];
+    assert.ok(
+      activeUpstreamSock && activeUpstreamSock.readyState === WebSocket.OPEN,
+      'expected active upstream socket after bootstrap.complete',
+    );
+    activeUpstreamSock.send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_dup_synth_after_bootstrap',
+        name: 'synthesize_intelligent_ui',
+        arguments: {
+          goal: '总结今日 Hacker News 热门项目',
+          kind: 'dashboard',
+        },
+      }),
+    );
+    await waitForCondition(
+      () =>
+        upstreamFunctionResults.some(
+          (m) => m.call_id === 'fc_dup_synth_after_bootstrap',
+        ),
+      3_000,
+      'duplicate synthesize_intelligent_ui call returns suppressed function_result',
+    );
+    const dupSynthRes = JSON.parse(
+      String(
+        upstreamFunctionResults.find(
+          (m) => m.call_id === 'fc_dup_synth_after_bootstrap',
+        )!.result,
+      ),
+    ) as Record<string, unknown>;
+    assert.equal(dupSynthRes.ok, true);
+    assert.equal(dupSynthRes.accepted, true);
+    assert.equal(dupSynthRes.outputId, launchedOutputId);
+    assert.equal(dupSynthRes.status, 'generating_in_background');
+    assert.equal(
+      clientMsgs.filter((m) => m.type === 'live.output' && m.status === 'synthesizing').length,
+      1,
+      'suppressed duplicate synthesize_intelligent_ui must not emit a second synthesizing card',
+    );
+
+    // Normal session.switch between persisted sessions must still cancel active syntheses and emit idle
+    const secondSession = hub.managedAgentHost.createSession({ title: 'Secondary Session' });
+    clientWs.send(JSON.stringify({ type: 'session.switch', sessionId: secondSession.id }));
+    await waitForCondition(
+      () =>
+        clientMsgs.some(
+          (m) => m.type === 'session.switched' && m.sessionId === secondSession.id,
+        ) &&
+        clientMsgs.some(
+          (m) =>
+            m.type === 'live.output' &&
+            m.outputId === launchedOutputId &&
+            m.status === 'cancelled' &&
+            m.final === true,
+        ) &&
+        clientMsgs
+          .slice(synthActivityIdx + 1)
+          .some((m) => m.type === 'live.activity' && m.phase === 'idle'),
+      3_000,
+      'normal session.switch cancels active synthesis and emits idle activity',
+    );
 
     clientWs.close();
   });

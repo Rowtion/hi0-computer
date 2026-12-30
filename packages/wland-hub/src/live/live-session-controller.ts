@@ -2195,7 +2195,7 @@ export async function runLiveClientSession(
   const abortMatchingSyntheses = (filter?: { outputId?: string; title?: string }): number =>
     uiSynthesisBridge.abortSynthesesMatching(filter);
 
-  const resetSessionState = (): void => {
+  const resetSessionState = (preserveSynthesisSessionId?: string): void => {
     abortActiveSidecar();
     currentUserTurnSeq += 1;
     lastSidecarUiActTurnSeq = 0;
@@ -2217,12 +2217,15 @@ export async function runLiveClientSession(
     suppressDirectionalAckUntil = 0;
     actionArbiter.reset();
     visionStreamer.reset();
-    uiSynthesisBridge.reset();
+    uiSynthesisBridge.reset(preserveSynthesisSessionId);
   };
 
   const switchActiveSession = (targetSessionId: string): string => {
     if (targetSessionId !== activeSessionId) {
-      resetSessionState();
+      const preserveSynthesisSessionId = activeSessionId.startsWith('bootstrap_')
+        ? targetSessionId
+        : undefined;
+      resetSessionState(preserveSynthesisSessionId);
       sessionEpoch += 1;
       activeSessionId = targetSessionId;
     }
