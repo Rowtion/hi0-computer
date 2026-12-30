@@ -1433,6 +1433,7 @@ export abstract class BaseHttpGuestVmDriver {
         ? {
             displayPort: this.displayPort,
             launcherPort: this.launcherPort,
+            audioPort: this.audioPort,
           }
         : {}),
     });
@@ -3299,10 +3300,12 @@ export abstract class BaseHttpGuestVmDriver {
               wslCgroupPath: DEFAULT_WSL_CGROUP_PATH,
               displayPort: this.displayPort,
               launcherPort: this.launcherPort,
+              audioPort: this.audioPort,
             }
           : {
               displayPort: 48080,
               launcherPort: 48081,
+              audioPort: 48082,
             }),
         ...(applyOptions?.refreshIfChanged ? { refreshIfChanged: true } : {}),
       };

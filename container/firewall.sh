@@ -193,11 +193,11 @@ def remove_hooks(tool, cname, wsl_mode, cg_path):
             if _run(tool, ["-D", *spec, "-j", cname]).returncode != 0:
                 break
 
-def build_chain_rules(cidrs, nameservers, mode, proxy_host, proxy_port, extra_ips, dp, lp, state_mode, deny, is_v6):
+def build_chain_rules(cidrs, nameservers, mode, proxy_host, proxy_port, extra_ips, dp, lp, ap, state_mode, deny, is_v6):
     rules = [["-o", "lo", "-j", "ACCEPT"]]
     if state_mode in ("conntrack", "state"):
         rules.append(["-m", state_mode, "--ctstate" if state_mode == "conntrack" else "--state", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
-    rules.extend([["-p", "tcp", "--sport", str(p), "!", "--syn", "-j", "ACCEPT"] for p in (dp, lp)])
+    rules.extend([["-p", "tcp", "--sport", str(p), "!", "--syn", "-j", "ACCEPT"] for p in dict.fromkeys((dp, lp, ap))])
     if mode != "none" and proxy_host and proxy_port:
         try:
             pip = ipaddress.ip_address(proxy_host)
@@ -215,11 +215,11 @@ def build_chain_rules(cidrs, nameservers, mode, proxy_host, proxy_port, extra_ip
         rules.append(["-j", deny])
     return rules
 
-def apply_chain(tool, cidrs, nameservers, mode, proxy_host, proxy_port, extra_ips, dp, lp, wsl_mode, cg_path, is_v6):
+def apply_chain(tool, cidrs, nameservers, mode, proxy_host, proxy_port, extra_ips, dp, lp, ap, wsl_mode, cg_path, is_v6):
     restore = f"{tool}-restore"
     if shutil.which(restore):
         for st, deny in (("conntrack", "REJECT"), ("conntrack", "DROP"), ("state", "REJECT"), ("state", "DROP"), ("none", "REJECT"), ("none", "DROP")):
-            lines = [f"-A {CHAIN_NAME} {' '.join(r)}" for r in build_chain_rules(cidrs, nameservers, mode, proxy_host, proxy_port, extra_ips, dp, lp, st, deny, is_v6)]
+            lines = [f"-A {CHAIN_NAME} {' '.join(r)}" for r in build_chain_rules(cidrs, nameservers, mode, proxy_host, proxy_port, extra_ips, dp, lp, ap, st, deny, is_v6)]
             if _run(restore, ["--noflush"], "\n".join(["*filter", f":{CHAIN_NAME} - [0:0]", f"-F {CHAIN_NAME}", *lines, "COMMIT", ""])).returncode == 0:
                 ok_h, err_h, conf = ensure_hooks(tool, CHAIN_NAME, wsl_mode, cg_path)
                 return ok_h, err_h, "restore", conf
@@ -231,7 +231,7 @@ def apply_chain(tool, cidrs, nameservers, mode, proxy_host, proxy_port, extra_ip
         st = "conntrack" if _run(tool, ["-A", cname, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"]).returncode == 0 else ("state" if _run(tool, ["-A", cname, "-m", "state", "--state", "ESTABLISHED,RELATED", "-j", "ACCEPT"]).returncode == 0 else "none")
         _run(tool, ["-F", cname])
         deny = "REJECT"
-        for r in build_chain_rules(cidrs, nameservers, mode, proxy_host, proxy_port, extra_ips, dp, lp, st, deny, is_v6):
+        for r in build_chain_rules(cidrs, nameservers, mode, proxy_host, proxy_port, extra_ips, dp, lp, ap, st, deny, is_v6):
             rule = [*r[:-1], deny] if r[-1] == "REJECT" else r
             if _run(tool, ["-A", cname, *rule]).returncode != 0 and rule[-1] == "REJECT":
                 deny = "DROP"
@@ -441,7 +441,9 @@ def _run_locked():
         mode, allowed = (norm_mode(saved.get("mode")), norm_doms(saved.get("allowedDomains") or [])) if saved else ("all", [])
     proxy_host, proxy_port = _resolve_proxy(req, saved)
     extra_v4, extra_v6 = _norm_extra_ips(req.get("extraAllowedIps", req.get("extra_allowed_ips", os.environ.get("HI0_EGRESS_EXTRA_ALLOWED_IPS") or saved.get("extraAllowedIps") or [])))
-    dp, lp = _port(req.get("displayPort") or os.environ.get("HI0_DISPLAY_PORT"), 48080), _port(req.get("launcherPort") or os.environ.get("HI0_LAUNCHER_PORT"), 48081)
+    dp = _port(req.get("displayPort"), _port(os.environ.get("HI0_DISPLAY_PORT"), 48080))
+    lp = _port(req.get("launcherPort"), _port(os.environ.get("HI0_LAUNCHER_PORT"), 48081))
+    ap = _port(req.get("audioPort"), _port(os.environ.get("HI0_AUDIO_PORT"), 48082))
     wsl_mode, cg_path = is_wsl(), _cg_path(req.get("wslCgroupPath") or os.environ.get("HI0_WSL_CGROUP_PATH"))
     if req:
         try:
@@ -452,7 +454,7 @@ def _run_locked():
         sync_proxy_env_files(proxy_host, proxy_port)
         return _emit({"ok": False, "firewallActive": False, "mode": mode, "egressMode": mode, "allowedDomains": allowed, "blockedCidrs": [], "error": "iptables binary not installed"})
     v4_ns, v6_ns = (read_nameservers(False), read_nameservers(True)) if mode == "all" else ([], [])
-    rhash = hashlib.sha256(json.dumps({"v": 4, "mode": mode, "wsl": wsl_mode, "cg": cg_path, "dp": dp, "lp": lp, "ph": proxy_host, "pp": proxy_port, "v4n": v4_ns, "v6n": v6_ns, "e4": extra_v4, "e6": extra_v6, "b4": IPV4_BLOCKED, "b6": IPV6_BLOCKED}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    rhash = hashlib.sha256(json.dumps({"v": 4, "mode": mode, "wsl": wsl_mode, "cg": cg_path, "dp": dp, "lp": lp, "ap": ap, "ph": proxy_host, "pp": proxy_port, "v4n": v4_ns, "v6n": v6_ns, "e4": extra_v4, "e6": extra_v6, "b4": IPV4_BLOCKED, "b6": IPV6_BLOCKED}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     has_v6 = bool(shutil.which("ip6tables"))
     if refresh and (prev := read_json_dict(STATUS_FILE)).get("firewallActive") is True and prev.get("rulesHash") == rhash and proxy_files_match(proxy_host, proxy_port) and hooks_intact("iptables", CHAIN_NAME, wsl_mode, cg_path, prev.get("wslConfinement")) and (not has_v6 or prev.get("ipv6Active") is not True or hooks_intact("ip6tables", CHAIN_NAME, wsl_mode, cg_path, prev.get("wslConfinement"))):
         return _emit({**prev, "ok": True, "firewallActive": True, "mode": mode, "egressMode": mode, "allowedDomains": allowed, "applyMethod": "unchanged", "unchanged": True})
@@ -461,12 +463,12 @@ def _run_locked():
         v4_res, v6_res = {}, {}
         def _run_v4():
             try:
-                v4_res["val"] = apply_chain("iptables", IPV4_BLOCKED, v4_ns, mode, proxy_host, proxy_port, extra_v4, dp, lp, wsl_mode, cg_path, False)
+                v4_res["val"] = apply_chain("iptables", IPV4_BLOCKED, v4_ns, mode, proxy_host, proxy_port, extra_v4, dp, lp, ap, wsl_mode, cg_path, False)
             except Exception as exc:
                 v4_res["err"] = exc
         def _run_v6():
             try:
-                v6_res["val"] = apply_chain("ip6tables", IPV6_BLOCKED, v6_ns, mode, proxy_host, proxy_port, extra_v6, dp, lp, wsl_mode, cg_path, True)
+                v6_res["val"] = apply_chain("ip6tables", IPV6_BLOCKED, v6_ns, mode, proxy_host, proxy_port, extra_v6, dp, lp, ap, wsl_mode, cg_path, True)
             except Exception as exc:
                 v6_res["err"] = exc
         t4 = threading.Thread(target=_run_v4)
@@ -481,7 +483,7 @@ def _run_locked():
         else:
             ok6, err6, _, _ = v6_res["val"]
     else:
-        ok4, err4, method4, wsl_conf = apply_chain("iptables", IPV4_BLOCKED, v4_ns, mode, proxy_host, proxy_port, extra_v4, dp, lp, wsl_mode, cg_path, False)
+        ok4, err4, method4, wsl_conf = apply_chain("iptables", IPV4_BLOCKED, v4_ns, mode, proxy_host, proxy_port, extra_v4, dp, lp, ap, wsl_mode, cg_path, False)
         ok6, err6 = False, ""
     if not ok4:
         return _emit({"ok": False, "firewallActive": False, "mode": mode, "egressMode": mode, "allowedDomains": allowed, "ipv6Active": False, "blockedCidrs": [], "error": f"iptables failed: {err4}", **({"wslConfinement": wsl_conf} if wsl_mode and wsl_conf else {})})
