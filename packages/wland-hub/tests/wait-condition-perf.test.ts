@@ -1270,7 +1270,12 @@ test(
       await mgr.stop();
       await egress.stop();
       await new Promise<void>((resolve) => server.close(() => resolve()));
-      rmSync(dir, { recursive: true, force: true });
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 12, retryDelay: 150 });
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (process.platform !== 'win32' || (code !== 'EPERM' && code !== 'EBUSY')) throw err;
+      }
     }
   },
 );

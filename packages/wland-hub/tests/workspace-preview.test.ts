@@ -1245,7 +1245,12 @@ test('Seam 3 (real Chrome E2E): app_launch opens Space HTML preview in Host GPU 
     } finally {
       secretServer.closeAllConnections?.();
       await new Promise<void>((r) => secretServer.close(() => r()));
-      rmSync(root, { recursive: true, force: true });
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 12, retryDelay: 150 });
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (process.platform !== 'win32' || (code !== 'EPERM' && code !== 'EBUSY')) throw err;
+      }
     }
   }
 });

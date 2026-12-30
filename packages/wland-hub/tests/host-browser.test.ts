@@ -1114,7 +1114,12 @@ test(
         secretServerV6.closeAllConnections?.();
         await new Promise<void>((r) => secretServerV6!.close(() => r()));
       }
-      rmSync(tempRoot, { recursive: true, force: true });
+      try {
+        rmSync(tempRoot, { recursive: true, force: true, maxRetries: 12, retryDelay: 150 });
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (process.platform !== 'win32' || (code !== 'EPERM' && code !== 'EBUSY')) throw err;
+      }
     }
   },
 );

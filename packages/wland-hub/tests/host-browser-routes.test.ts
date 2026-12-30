@@ -1382,7 +1382,12 @@ test('Live Hub + real HostBrowserManager integration (isolated port:0, lazy star
   } finally {
     await hub.close();
     if (existsSync(tmpRoot)) {
-      rmSync(tmpRoot, { recursive: true, force: true });
+      try {
+        rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 12, retryDelay: 150 });
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (process.platform !== 'win32' || (code !== 'EPERM' && code !== 'EBUSY')) throw err;
+      }
     }
   }
 });
@@ -1547,7 +1552,12 @@ test('POST /api/space/select updates HostBrowser downloadsDir while idle, runnin
       dlServer.closeAllConnections?.();
       await new Promise<void>((resolve) => dlServer.close(() => resolve()));
       if (existsSync(tmpRoot)) {
-        rmSync(tmpRoot, { recursive: true, force: true });
+        try {
+          rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 12, retryDelay: 150 });
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (process.platform !== 'win32' || (code !== 'EPERM' && code !== 'EBUSY')) throw err;
+        }
       }
     }
   }
