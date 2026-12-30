@@ -100,6 +100,8 @@
   "settings.network.ledgerStatusAllowed": "Allowed",
   "settings.network.ledgerStatusBlocked": "Blocked",
   "settings.network.ledgerAllowDomain": "Allow",
+  "settings.network.ledgerAllowDomainAria": "Allow {{domain}}",
+  "settings.network.ledgerAllowDomainSuccess": "Allowed {{domain}}",
   "settings.network.ledgerEmpty": "No outbound connections recorded yet.",
   "settings.network.ledgerEmptyFiltered": "No matching connections.",
   "settings.network.ledgerRegionAria": "Outbound network request ledger",
