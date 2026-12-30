@@ -1,6 +1,8 @@
+import { execFileSync } from 'node:child_process';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
+import { win32 } from 'node:path';
 import { Readable, type Duplex } from 'node:stream';
 import tls from 'node:tls';
 import WebSocket, { type ClientOptions } from 'ws';
@@ -19,6 +21,194 @@ export interface RuntimeProxyConfig {
 export const DEFAULT_PROXY_BYPASS = 'localhost, 127.0.0.1, ::1';
 const PROXY_TEST_TIMEOUT_MS = 8_000;
 const DEFAULT_PROXY_TEST_TARGET_URL = 'https://www.gstatic.com/generate_204';
+const WININET_INTERNET_SETTINGS_KEY =
+  'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
+const WININET_PROXY_CACHE_TTL_MS = 5_000;
+const WININET_REG_QUERY_TIMEOUT_MS = 1_500;
+
+export interface WindowsWinInetProxySettings {
+  proxyEnable: boolean;
+  proxyServer: string;
+  proxyOverride: string;
+}
+
+export interface WindowsWinInetReaderOverrides {
+  platform?: NodeJS.Platform;
+  readSettings?: (env: NodeJS.ProcessEnv) => WindowsWinInetProxySettings | null;
+  now?: () => number;
+  ttlMs?: number;
+}
+
+interface WinInetProxyCacheEntry {
+  settings: WindowsWinInetProxySettings | null;
+  expiresAt: number;
+}
+
+let winInetProxyCache: WinInetProxyCacheEntry | null = null;
+let winInetReaderOverrides: WindowsWinInetReaderOverrides | null = null;
+
+/**
+ * Overrides the Windows WinINET registry reader, platform check, clock, or cache TTL for unit tests.
+ * Pass `null` to restore production defaults. Always clears the cached WinINET entry.
+ */
+export function setWindowsWinInetProxyReaderForTests(
+  overrides: WindowsWinInetReaderOverrides | null,
+): void {
+  winInetReaderOverrides = overrides;
+  winInetProxyCache = null;
+}
+
+/**
+ * Parses `reg.exe query "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"`
+ * output into structured WinINET proxy settings.
+ */
+export function parseWindowsRegQueryOutput(stdout: string): WindowsWinInetProxySettings {
+  let proxyEnable = false;
+  let proxyServer = '';
+  let proxyOverride = '';
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const match = /^\s+(ProxyEnable|ProxyServer|ProxyOverride)\s+REG_(?:DWORD|SZ|EXPAND_SZ)\s*(.*)$/i.exec(
+      rawLine,
+    );
+    if (!match) continue;
+    const key = match[1]!.toLowerCase();
+    const value = (match[2] ?? '').trim();
+    if (key === 'proxyenable') {
+      const parsed = Number.parseInt(value, 0);
+      proxyEnable = Number.isFinite(parsed) && parsed !== 0;
+    } else if (key === 'proxyserver') {
+      proxyServer = value;
+    } else if (key === 'proxyoverride') {
+      proxyOverride = value;
+    }
+  }
+
+  return { proxyEnable, proxyServer, proxyOverride };
+}
+
+function readWindowsWinInetProxyFromRegistry(
+  env: NodeJS.ProcessEnv = process.env,
+): WindowsWinInetProxySettings | null {
+  const sysRoot = env.SystemRoot?.trim() || env.WINDIR?.trim() || 'C:\\Windows';
+  const regExe = win32.join(sysRoot, 'System32', 'reg.exe');
+  try {
+    const stdout = execFileSync(regExe, ['query', WININET_INTERNET_SETTINGS_KEY], {
+      encoding: 'utf8',
+      timeout: WININET_REG_QUERY_TIMEOUT_MS,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return parseWindowsRegQueryOutput(stdout);
+  } catch {
+    return null;
+  }
+}
+
+function getCachedWindowsWinInetProxySettings(
+  env: NodeJS.ProcessEnv = process.env,
+): WindowsWinInetProxySettings | null {
+  const effectivePlatform = winInetReaderOverrides?.platform ?? process.platform;
+  if (effectivePlatform !== 'win32') {
+    return null;
+  }
+  const now = winInetReaderOverrides?.now ?? Date.now;
+  const ttlMs = winInetReaderOverrides?.ttlMs ?? WININET_PROXY_CACHE_TTL_MS;
+  const currentTime = now();
+  if (winInetProxyCache && currentTime < winInetProxyCache.expiresAt) {
+    return winInetProxyCache.settings;
+  }
+  const reader = winInetReaderOverrides?.readSettings ?? readWindowsWinInetProxyFromRegistry;
+  let settings: WindowsWinInetProxySettings | null = null;
+  try {
+    settings = reader(env);
+  } catch {
+    settings = null;
+  }
+  winInetProxyCache = {
+    settings,
+    expiresAt: currentTime + Math.max(0, ttlMs),
+  };
+  return settings;
+}
+
+function hasActiveWindowsWinInetProxy(env: NodeJS.ProcessEnv = process.env): boolean {
+  const settings = getCachedWindowsWinInetProxySettings(env);
+  return Boolean(settings && settings.proxyEnable && settings.proxyServer.trim());
+}
+
+/**
+ * Translates Windows WinINET `ProxyOverride` rules (semicolon-separated, with optional scheme
+ * prefixes and `<local>`) into a comma-separated bypass list compatible with `isNoProxyMatch`.
+ */
+export function translateWindowsProxyOverride(proxyOverrideRaw?: string | null): string {
+  if (!proxyOverrideRaw || !proxyOverrideRaw.trim()) return '';
+  const entries: string[] = [];
+  for (const rawPart of proxyOverrideRaw.split(/[;,]/)) {
+    let part = rawPart.trim();
+    if (!part) continue;
+    if (part.toLowerCase() === '<local>') {
+      entries.push('<local>');
+      continue;
+    }
+    part = part.replace(/^(?:https?|wss?|ftp):\/\//i, '');
+    part = part.replace(/\/\*?$/, '').trim();
+    if (part) {
+      entries.push(part);
+    }
+  }
+  return entries.join(',');
+}
+
+function parseHttpOrHttpsProxyUrl(rawProxy: string): string | null {
+  const trimmed = rawProxy.trim();
+  if (!trimmed) return null;
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+  let proxyParsed: URL;
+  try {
+    proxyParsed = new URL(withScheme);
+  } catch {
+    return null;
+  }
+  if (
+    (proxyParsed.protocol !== 'http:' && proxyParsed.protocol !== 'https:') ||
+    !proxyParsed.hostname
+  ) {
+    return null;
+  }
+  return proxyParsed.toString();
+}
+
+function parseWindowsProxyServerForScheme(
+  proxyServerRaw: string,
+  isSecure: boolean,
+): string | null {
+  const trimmed = proxyServerRaw.trim();
+  if (!trimmed) return null;
+
+  const parts = trimmed
+    .split(';')
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  if (parts.length === 0) return null;
+
+  const isPerScheme = parts.some((part) => /^[a-z][a-z0-9+.-]*=/i.test(part));
+  if (isPerScheme) {
+    const targetScheme = isSecure ? 'https' : 'http';
+    for (const part of parts) {
+      const eqIdx = part.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const scheme = part.slice(0, eqIdx).trim().toLowerCase();
+      const endpoint = part.slice(eqIdx + 1).trim();
+      if (scheme === targetScheme && endpoint) {
+        return parseHttpOrHttpsProxyUrl(endpoint);
+      }
+    }
+    return null;
+  }
+
+  return parseHttpOrHttpsProxyUrl(parts[0]!);
+}
 
 type ProxyTestErrorCategory =
   | 'invalid_url'
@@ -106,6 +296,7 @@ export function setRuntimeProxyConfig(config: RuntimeProxyConfig): void {
     next.bypass !== activeRuntimeProxyConfig.bypass;
   activeRuntimeProxyConfig = next;
   if (changed) {
+    winInetProxyCache = null;
     clearPooledProxyAgents();
   }
 }
@@ -200,10 +391,17 @@ function normalizeHostname(raw: string): string {
   return trimmed;
 }
 
+function matchWildcardHost(targetHost: string, pattern: string): boolean {
+  const collapsed = pattern.replace(/\*+/g, '*');
+  const escaped = collapsed.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+  return new RegExp(`^${escaped}$`, 'i').test(targetHost);
+}
+
 /**
  * Returns true if `hostname` (and optional `port`) matches a `NO_PROXY` / `no_proxy` rule list.
- * Supports `*`, exact hostnames, leading-dot suffixes (`.example.com`), domain suffixes
- * (`example.com` matching `sub.example.com`), and optional `:port` qualifiers.
+ * Supports `*`, `<local>`, exact hostnames, leading-dot suffixes (`.example.com`), domain suffixes
+ * (`example.com` matching `sub.example.com`), wildcard patterns (`127.*`, `*.corp.local`),
+ * and optional `:port` qualifiers.
  */
 export function isNoProxyMatch(
   hostname: string,
@@ -218,6 +416,17 @@ export function isNoProxyMatch(
     const entry = rawEntry.trim();
     if (!entry) continue;
     if (entry === '*') return true;
+    if (entry.toLowerCase() === '<local>') {
+      if (
+        targetHost === 'localhost' ||
+        targetHost === '127.0.0.1' ||
+        targetHost === '::1' ||
+        (!targetHost.includes('.') && !targetHost.includes(':'))
+      ) {
+        return true;
+      }
+      continue;
+    }
 
     let ruleHost = entry;
     let rulePort: string | null = null;
@@ -248,11 +457,16 @@ export function isNoProxyMatch(
 
     const rawNormalizedRule = normalizeHostname(ruleHost);
     if (!rawNormalizedRule) continue;
-    const normalizedRule = rawNormalizedRule.startsWith('*.')
-      ? rawNormalizedRule.slice(1)
-      : rawNormalizedRule;
+    const normalizedRule =
+      rawNormalizedRule.startsWith('*.') && !rawNormalizedRule.slice(2).includes('*')
+        ? rawNormalizedRule.slice(1)
+        : rawNormalizedRule;
 
-    if (normalizedRule.startsWith('.')) {
+    if (normalizedRule.includes('*')) {
+      if (matchWildcardHost(targetHost, normalizedRule)) {
+        return true;
+      }
+    } else if (normalizedRule.startsWith('.')) {
       const suffix = normalizedRule.slice(1);
       if (targetHost === suffix || targetHost.endsWith(normalizedRule)) {
         return true;
@@ -326,18 +540,42 @@ export function resolveProxyUrlForTarget(
   const trimmedProxy = isSecure
     ? firstNonEmptyEnv(env.HTTPS_PROXY, env.https_proxy, env.ALL_PROXY, env.all_proxy)
     : firstNonEmptyEnv(env.HTTP_PROXY, env.http_proxy, env.ALL_PROXY, env.all_proxy);
-  if (!trimmedProxy) return null;
+  if (trimmedProxy) {
+    let proxyParsed: URL;
+    try {
+      proxyParsed = new URL(trimmedProxy);
+    } catch {
+      return null;
+    }
+    if (proxyParsed.protocol !== 'http:' && proxyParsed.protocol !== 'https:') {
+      return null;
+    }
+    return proxyParsed.toString();
+  }
 
-  let proxyParsed: URL;
-  try {
-    proxyParsed = new URL(trimmedProxy);
-  } catch {
+  const hasAnyEnvProxy = Boolean(
+    firstNonEmptyEnv(
+      env.HTTPS_PROXY,
+      env.https_proxy,
+      env.HTTP_PROXY,
+      env.http_proxy,
+      env.ALL_PROXY,
+      env.all_proxy,
+    ),
+  );
+  if (hasAnyEnvProxy) {
     return null;
   }
-  if (proxyParsed.protocol !== 'http:' && proxyParsed.protocol !== 'https:') {
+
+  const winInet = getCachedWindowsWinInetProxySettings(env);
+  if (!winInet || !winInet.proxyEnable || !winInet.proxyServer) {
     return null;
   }
-  return proxyParsed.toString();
+  const translatedOverride = translateWindowsProxyOverride(winInet.proxyOverride);
+  if (translatedOverride && isNoProxyMatch(parsed.hostname, effectivePort, translatedOverride)) {
+    return null;
+  }
+  return parseWindowsProxyServerForScheme(winInet.proxyServer, isSecure);
 }
 
 function buildProxyAuthHeader(proxyUrl: URL): string | null {
@@ -1015,7 +1253,7 @@ export function createProxyAwareFetch(
               env.ALL_PROXY,
               env.all_proxy,
             ),
-          );
+          ) || hasActiveWindowsWinInetProxy(env);
     if (!hasPotentialProxy) {
       return baseFetch(input, init);
     }

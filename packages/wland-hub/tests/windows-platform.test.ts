@@ -75,6 +75,7 @@ import {
   WSL2_MODERN_MSI_MIRROR_URL,
   WSL2_MODERN_MSI_SHA256,
   WslVmDriver,
+  type WslInstallProxyConfig,
 } from '../src/wsl-vm-driver.js';
 
 test('platform helpers handle Windows base paths, drive roots, and case-insensitive containment', () => {
@@ -3850,3 +3851,113 @@ test('WslVmDriver injects native ext4 cache env vars and flags drvfs workspace p
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('buildWslInstallPowerShellScript emits proxy flags for custom/system proxies, no-proxy flags for off mode, and redacts proxy credentials from logs', () => {
+  const customProxyConfig: WslInstallProxyConfig = {
+    mode: 'custom',
+    proxyByUrl: {
+      [WSL2_MODERN_MSI_MIRROR_URL]: 'http://alice:superSecretPass!@proxy.corp.local:8080/',
+      [WSL2_MODERN_MSI_GITHUB_URL]: 'http://127.0.0.1:7890/',
+      [WSL2_KERNEL_UPDATE_MSI_URL]: null,
+    },
+  };
+  const customScript = buildWslInstallPowerShellScript({
+    resultPath: 'C:\\Temp\\hi0-wsl-result.json',
+    msiTempPath: 'C:\\Windows\\Temp\\hi0-wsl-update.msi',
+    needsKernelUpdate: false,
+    proxyConfig: customProxyConfig,
+  });
+
+  assert.ok(customScript.includes("$proxyMode = 'custom'"));
+  assert.ok(
+    customScript.includes(
+      `'${WSL2_MODERN_MSI_MIRROR_URL}' = 'http://alice:superSecretPass!@proxy.corp.local:8080/'`,
+    ),
+  );
+  assert.ok(customScript.includes(`'${WSL2_MODERN_MSI_GITHUB_URL}' = 'http://127.0.0.1:7890/'`));
+  assert.ok(customScript.includes('$curlArgs.Add("--proxy")'));
+  assert.ok(customScript.includes('$curlArgs.Add($resolvedProxy)'));
+  assert.ok(
+    customScript.includes(
+      'Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing -Proxy $proxyBase -ProxyCredential $proxyCred',
+    ),
+  );
+  assert.ok(
+    customScript.includes(
+      'Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing -Proxy $proxyBase',
+    ),
+  );
+  // Step labels never include proxy URL or credentials; Add-Log scrubs embedded credentials
+  assert.ok(customScript.includes('Invoke-Step ("curl.exe " + $url) $curlBin ($curlArgs.ToArray())'));
+  assert.ok(customScript.includes("[regex]::Replace($clean, '([a-z][a-z0-9+.-]*://)([^\\s/@?#]+)@', '$1***@'"));
+
+  // System mode with WinINET/env resolved proxy
+  const systemScript = buildWslInstallPowerShellScript({
+    resultPath: 'C:\\Temp\\hi0-wsl-result.json',
+    msiTempPath: 'C:\\Windows\\Temp\\hi0-wsl-update.msi',
+    needsKernelUpdate: false,
+    proxyConfig: {
+      mode: 'system',
+      proxyByUrl: {
+        [WSL2_MODERN_MSI_MIRROR_URL]: 'http://127.0.0.1:7890/',
+      },
+    },
+  });
+  assert.ok(systemScript.includes("$proxyMode = 'system'"));
+  assert.ok(systemScript.includes(`'${WSL2_MODERN_MSI_MIRROR_URL}' = 'http://127.0.0.1:7890/'`));
+
+  // Off mode emits --noproxy * and clears DefaultWebProxy, omitting any proxy map entries
+  const offScript = buildWslInstallPowerShellScript({
+    resultPath: 'C:\\Temp\\hi0-wsl-result.json',
+    msiTempPath: 'C:\\Windows\\Temp\\hi0-wsl-update.msi',
+    needsKernelUpdate: false,
+    proxyConfig: {
+      mode: 'off',
+      proxyByUrl: {
+        [WSL2_MODERN_MSI_MIRROR_URL]: 'http://should-not-appear:8080/',
+      },
+    },
+  });
+  assert.ok(offScript.includes("$proxyMode = 'off'"));
+  assert.ok(offScript.includes('$proxyByUrl = @{}'));
+  assert.ok(!offScript.includes('should-not-appear'));
+  assert.ok(offScript.includes('$curlArgs.Add("--noproxy")'));
+  assert.ok(offScript.includes('$curlArgs.Add("*")'));
+  assert.ok(offScript.includes('[System.Net.WebRequest]::DefaultWebProxy = $null'));
+
+  // parseWslInstallScriptResult redacts any proxy credentials from output
+  const parsed = parseWslInstallScriptResult(
+    JSON.stringify({
+      ok: false,
+      needsReboot: false,
+      method: 'microsoft-modern-wsl-msi',
+      exitCode: 1,
+      output: 'curl failed via http://alice:superSecretPass@proxy.corp.local:8080/ timeout',
+    }),
+  );
+  assert.ok(parsed?.output);
+  assert.ok(!parsed.output.includes('superSecretPass'));
+  assert.ok(parsed.output.includes('http://***@proxy.corp.local:8080/'));
+
+  if (process.platform === 'win32') {
+    const dir = mkdtempSync(join(tmpdir(), 'hi0-ps-proxy-ast-'));
+    const psFile = join(dir, 'check-proxy.ps1');
+    try {
+      writeFileSync(psFile, `\uFEFF${customScript}`, 'utf8');
+      const errors = execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          `$t = $null; $e = $null; [System.Management.Automation.Language.Parser]::ParseFile('${psFile.replace(/'/g, "''")}', [ref]$t, [ref]$e) | Out-Null; if ($e.Count -gt 0) { $e | ForEach-Object { $_.Message }; exit 1 }`,
+        ],
+        { encoding: 'utf8' },
+      );
+      assert.equal(errors.trim(), '');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
