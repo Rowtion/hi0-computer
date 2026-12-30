@@ -1,4 +1,9 @@
 # shellcheck shell=sh
+if [ "${_HI0_PROFILE_LOADED-}" = "1" ]; then
+  return 0
+fi
+_HI0_PROFILE_LOADED=1
+
 # Persistent Second-OS CLI tools, dev toolchains & package ecosystems (/opt/hi0-apps/user)
 export HI0_USER_APPS_DIR="/opt/hi0-apps/user"
 export NPM_CONFIG_PREFIX="$HI0_USER_APPS_DIR/npm-global"
@@ -60,18 +65,62 @@ export PIPEWIRE_RUNTIME_DIR="${PIPEWIRE_RUNTIME_DIR:-/run/hi0-gui}"
 export PULSE_RUNTIME_PATH="${PULSE_RUNTIME_PATH:-/run/hi0-gui/pulse}"
 export PULSE_SERVER="${PULSE_SERVER:-unix:/run/hi0-gui/pulse/native}"
 _hi0_gpu_active=0
-case "${HI0_GPU:-auto}" in
-  [Ss][Oo][Ff][Tt][Ww][Aa][Rr][Ee]|[Oo][Ff][Ff]|0|[Ff][Aa][Ll][Ss][Ee]) ;;
-  *)
-    if [ -f /run/hi0-gui/gpu.json ] && [ ! -L /run/hi0-gui/gpu.json ] && [ -r /run/hi0-gui/gpu.json ] \
-      && grep -Eq '"active"[[:space:]]*:[[:space:]]*true([[:space:]]*[,}]|$)' /run/hi0-gui/gpu.json 2>/dev/null; then
-      _hi0_gpu_active=1
-    fi
-    ;;
-esac
+if [ -n "${GSK_RENDERER-}" ]; then
+  _hi0_gpu_active=1
+else
+  case "${HI0_GPU:-auto}" in
+    [Ss][Oo][Ff][Tt][Ww][Aa][Rr][Ee]|[Oo][Ff][Ff]|0|[Ff][Aa][Ll][Ss][Ee]) ;;
+    *)
+      if [ -f /run/hi0-gui/gpu.json ] && [ ! -L /run/hi0-gui/gpu.json ] && [ -r /run/hi0-gui/gpu.json ]; then
+        while IFS= read -r _hi0_line || [ -n "$_hi0_line" ]; do
+          case "$_hi0_line" in
+            *'"active"'*)
+              _hi0_val="${_hi0_line#*\"active\"}"
+              while :; do
+                case "$_hi0_val" in
+                  [[:space:]]*) _hi0_val="${_hi0_val#?}" ;;
+                  *) break ;;
+                esac
+              done
+              case "$_hi0_val" in
+                :*)
+                  _hi0_val="${_hi0_val#:}"
+                  while :; do
+                    case "$_hi0_val" in
+                      [[:space:]]*) _hi0_val="${_hi0_val#?}" ;;
+                      *) break ;;
+                    esac
+                  done
+                  case "$_hi0_val" in
+                    true*)
+                      _hi0_val="${_hi0_val#true}"
+                      while :; do
+                        case "$_hi0_val" in
+                          [[:space:]]*) _hi0_val="${_hi0_val#?}" ;;
+                          *) break ;;
+                        esac
+                      done
+                      case "$_hi0_val" in
+                        ""|,*|\}*)
+                          _hi0_gpu_active=1
+                          break
+                          ;;
+                      esac
+                      ;;
+                  esac
+                  ;;
+              esac
+              ;;
+          esac
+        done < /run/hi0-gui/gpu.json
+      fi
+      ;;
+  esac
+fi
 if [ "$_hi0_gpu_active" -ne 1 ]; then
   export GSK_RENDERER="${GSK_RENDERER:-cairo}"
 fi
+unset _hi0_line _hi0_val
 unset _hi0_gpu_active
 
 case ":$PATH:" in
@@ -109,13 +158,53 @@ if [ -n "${PS1-}" ] && [ -n "${BASH_VERSION-}" ]; then
       __hi0_dir='\W'
     fi
     __hi0_git=""
-    if command -v git >/dev/null 2>&1; then
-      __hi0_br=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || true)
+    __hi0_gdir=""
+    __hi0_walk="$PWD"
+    __hi0_br=""
+    while :; do
+      if [ -e "${__hi0_walk%/}/.git" ]; then
+        __hi0_gdir="${__hi0_walk%/}/.git"
+        break
+      fi
+      case "$__hi0_walk" in
+        ""|"/") break ;;
+      esac
+      __hi0_walk="${__hi0_walk%/*}"
+      [ -n "$__hi0_walk" ] || __hi0_walk="/"
+    done
+    if [ -n "$__hi0_gdir" ]; then
+      if [ -f "$__hi0_gdir" ] && [ -r "$__hi0_gdir" ]; then
+        __hi0_gd=""
+        IFS= read -r __hi0_gd < "$__hi0_gdir" || true
+        case "$__hi0_gd" in
+          "gitdir: "*)
+            __hi0_gd="${__hi0_gd#gitdir: }"
+            case "$__hi0_gd" in
+              /*) __hi0_gdir="$__hi0_gd" ;;
+              *) __hi0_gdir="${__hi0_walk%/}/${__hi0_gd}" ;;
+            esac
+            ;;
+          *) __hi0_gdir="" ;;
+        esac
+      fi
+      if [ -n "$__hi0_gdir" ] && [ -r "${__hi0_gdir}/HEAD" ]; then
+        __hi0_head=""
+        IFS= read -r __hi0_head < "${__hi0_gdir}/HEAD" || true
+        case "$__hi0_head" in
+          "ref: refs/heads/"*) __hi0_br="${__hi0_head#ref: refs/heads/}" ;;
+          [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]*)
+            __hi0_tail="${__hi0_head#???????}"
+            __hi0_br="${__hi0_head%"$__hi0_tail"}"
+            ;;
+        esac
+      fi
+      if [ -z "$__hi0_br" ] && command -v git >/dev/null 2>&1; then
+        __hi0_br=$(git rev-parse --short HEAD 2>/dev/null || true)
+      fi
       case "$__hi0_br" in
         ""|*[!A-Za-z0-9._/-]*) ;;
         *) __hi0_git=" \[\033[90m\]${__hi0_br}\[\033[0m\]" ;;
       esac
-      unset __hi0_br
     fi
     if [ "$__hi0_ec" -ne 0 ]; then
       __hi0_arr='\[\033[31m\]'
@@ -123,7 +212,7 @@ if [ -n "${PS1-}" ] && [ -n "${BASH_VERSION-}" ]; then
       __hi0_arr='\[\033[35m\]'
     fi
     PS1="\[\033[36m\]${__hi0_dir}\[\033[0m\]${__hi0_git} ${__hi0_arr}❯\[\033[0m\] "
-    unset __hi0_ec __hi0_dir __hi0_git __hi0_arr
+    unset __hi0_ec __hi0_dir __hi0_git __hi0_arr __hi0_gdir __hi0_walk __hi0_gd __hi0_head __hi0_tail __hi0_br
   }
 
   case ";${PROMPT_COMMAND-};" in

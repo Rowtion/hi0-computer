@@ -190,15 +190,55 @@ _hi0_gpu_active=0
 case "${HI0_GPU:-auto}" in
   [Ss][Oo][Ff][Tt][Ww][Aa][Rr][Ee]|[Oo][Ff][Ff]|0|[Ff][Aa][Ll][Ss][Ee]) ;;
   *)
-    if [ -f /run/hi0-gui/gpu.json ] && [ ! -L /run/hi0-gui/gpu.json ] && [ -r /run/hi0-gui/gpu.json ] \
-      && grep -Eq '"active"[[:space:]]*:[[:space:]]*true([[:space:]]*[,}]|$)' /run/hi0-gui/gpu.json 2>/dev/null; then
-      _hi0_gpu_active=1
+    if [ -f /run/hi0-gui/gpu.json ] && [ ! -L /run/hi0-gui/gpu.json ] && [ -r /run/hi0-gui/gpu.json ]; then
+      while IFS= read -r _hi0_line || [ -n "$_hi0_line" ]; do
+        case "$_hi0_line" in
+          *'"active"'*)
+            _hi0_val="${_hi0_line#*\"active\"}"
+            while :; do
+              case "$_hi0_val" in
+                [[:space:]]*) _hi0_val="${_hi0_val#?}" ;;
+                *) break ;;
+              esac
+            done
+            case "$_hi0_val" in
+              :*)
+                _hi0_val="${_hi0_val#:}"
+                while :; do
+                  case "$_hi0_val" in
+                    [[:space:]]*) _hi0_val="${_hi0_val#?}" ;;
+                    *) break ;;
+                  esac
+                done
+                case "$_hi0_val" in
+                  true*)
+                    _hi0_val="${_hi0_val#true}"
+                    while :; do
+                      case "$_hi0_val" in
+                        [[:space:]]*) _hi0_val="${_hi0_val#?}" ;;
+                        *) break ;;
+                      esac
+                    done
+                    case "$_hi0_val" in
+                      ""|,*|\}*)
+                        _hi0_gpu_active=1
+                        break
+                        ;;
+                    esac
+                    ;;
+                esac
+                ;;
+            esac
+            ;;
+        esac
+      done < /run/hi0-gui/gpu.json
     fi
     ;;
 esac
 if [ "$_hi0_gpu_active" -ne 1 ]; then
   export GSK_RENDERER=cairo
 fi
+unset _hi0_line _hi0_val
 unset _hi0_gpu_active
 
 exec dbus-run-session -- env HI0_GUEST_LAUNCHER_PORT="${HI0_LAUNCHER_PORT:-48081}" HI0_LAUNCHER_URL="http://127.0.0.1:${HI0_LAUNCHER_PORT:-48081}" HI0_AUDIO_PORT="${HI0_AUDIO_PORT:-48082}" HI0_GPU="${HI0_GPU:-auto}" python3 /usr/local/lib/hi0/hi0_guest/session_supervisor.py --wayland-socket /run/hi0-gui/wayland-0 --display-port "${HI0_DISPLAY_PORT:-48080}" --audio-port "${HI0_AUDIO_PORT:-48082}" --unix-socket /run/hi0-launcher/backend.sock --allowed-peer-uid 1001
