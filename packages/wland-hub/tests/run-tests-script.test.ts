@@ -58,6 +58,20 @@ test('buildNodeTestArgs includes --test-concurrency only when HI0_WLAND_TEST_CON
     '--test-concurrency=2',
   ]);
   assert.deepEqual(capped.slice(4), discovered);
+
+  const timed = buildNodeTestArgs({
+    pkgRoot,
+    env: { HI0_WLAND_TEST_CONCURRENCY: '2', HI0_WLAND_TEST_TIMEOUT_MS: '120000' },
+    extraArgs: ['tests/run-tests-script.test.ts'],
+  });
+  assert.deepEqual(timed, [
+    '--import',
+    'tsx',
+    '--test',
+    '--test-concurrency=2',
+    '--test-timeout=120000',
+    'tests/run-tests-script.test.ts',
+  ]);
 });
 
 test('run-tests.mjs exits non-zero with a clear error on invalid HI0_WLAND_TEST_CONCURRENCY', () => {

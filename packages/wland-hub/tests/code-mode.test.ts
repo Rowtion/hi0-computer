@@ -3185,7 +3185,7 @@ test('CodeModeDispatcher 15-call 0ms-spaced JS burst after warmup reuses standby
   const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-js-burst15-'));
   const dispatcher = new CodeModeDispatcher(
     (runnerPyCode) => ({
-      command: 'python3',
+      command: PYTHON_BIN,
       args: ['-u', '-c', runnerPyCode],
       env: {
         ...process.env,
@@ -3977,7 +3977,11 @@ test('CodeModeDispatcher recovers once from sync and async stdin EPIPE failures,
         return { id: req.id, ok: true, data: {} };
       },
     });
-    await rpcSeen;
+    const sawRpc = await Promise.race([
+      rpcSeen.then(() => true),
+      noRetryPromise.then(() => false),
+    ]);
+    assert.equal(sawRpc, true, 'Expected script to emit initial RPC before EPIPE injection');
     assert.ok(internal.child?.stdin);
     internal.child.stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
     const noRetryRes = await noRetryPromise;

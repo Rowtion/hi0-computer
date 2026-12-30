@@ -23,21 +23,7 @@ export const CODE_MODE_READY_PREFIX = '__HI0_READY__';
  * parsed `init` object and any read-ahead bytes directly into `CODE_MODE_DISPATCHER_PY`.
  */
 export const CODE_MODE_BOOTSTRAP_PY =
-  'import json,os\n' +
-  'b=bytearray()\n' +
-  'while True:\n' +
-  " i=b.find(b'\\n')\n" +
-  ' if i>=0:break\n' +
-  ' c=os.read(0,65536)\n' +
-  ' if not c:break\n' +
-  ' b.extend(c)\n' +
-  'if b:\n' +
-  " i=b.find(b'\\n')\n" +
-  " l,r=(bytes(b[:i]),bytes(b[i+1:])) if i>=0 else (bytes(b),b'')\n" +
-  " m=json.loads(l.decode('utf-8','replace'))\n" +
-  " s=m.get('dispatcherPy')\n" +
-  ' if isinstance(s,str) and s:\n' +
-  "  exec(compile(s,'<hi0-cm>','exec'),{'__name__':'__main__','_HI0_INIT_MSG':m,'_HI0_STDIN_PREBUF':r})\n";
+  "import json,os;b=bytearray();[b.extend(c) for c in iter(lambda:b'' if b'\\n' in b else os.read(0,65536),b'')];i=b.find(b'\\n');m=json.loads(bytes(b[:i] if i>=0 else b).decode('utf-8','replace')) if b else {};s=m.get('dispatcherPy');exec(compile(s,'<hi0-cm>','exec'),{'__name__':'__main__','_HI0_INIT_MSG':m,'_HI0_STDIN_PREBUF':bytes(b[i+1:]) if i>=0 else b''}) if isinstance(s,str) and s else None";
 
 export const HI0_PYTHON_SDK_SOURCE = String.raw`
 import json

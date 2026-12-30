@@ -5,23 +5,28 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const CONCURRENCY_ENV = 'HI0_WLAND_TEST_CONCURRENCY';
+const TIMEOUT_ENV = 'HI0_WLAND_TEST_TIMEOUT_MS';
 
-export function parseTestConcurrency(rawValue) {
+function parsePositiveIntEnv(envName, rawValue) {
   if (rawValue === undefined || rawValue === '') {
     return undefined;
   }
   if (!/^[1-9]\d*$/.test(rawValue)) {
     throw new Error(
-      `Invalid ${CONCURRENCY_ENV} value ${JSON.stringify(rawValue)}: expected a positive integer.`,
+      `Invalid ${envName} value ${JSON.stringify(rawValue)}: expected a positive integer.`,
     );
   }
   const parsed = Number(rawValue);
   if (!Number.isSafeInteger(parsed) || parsed < 1) {
     throw new Error(
-      `Invalid ${CONCURRENCY_ENV} value ${JSON.stringify(rawValue)}: expected a safe positive integer.`,
+      `Invalid ${envName} value ${JSON.stringify(rawValue)}: expected a safe positive integer.`,
     );
   }
   return parsed;
+}
+
+export function parseTestConcurrency(rawValue) {
+  return parsePositiveIntEnv(CONCURRENCY_ENV, rawValue);
 }
 
 export function discoverTestFiles(pkgRoot) {
@@ -43,10 +48,17 @@ export function discoverTestFiles(pkgRoot) {
  */
 export function buildNodeTestArgs({ pkgRoot, env = process.env, extraArgs = [] }) {
   const concurrency = parseTestConcurrency(env[CONCURRENCY_ENV]);
+  const timeoutMs = parsePositiveIntEnv(TIMEOUT_ENV, env[TIMEOUT_ENV]);
   const normalizedExtraArgs = extraArgs[0] === '--' ? extraArgs.slice(1) : extraArgs;
   const args = ['--import', 'tsx', '--test'];
   if (concurrency !== undefined) {
     args.push(`--test-concurrency=${concurrency}`);
+  }
+  const hasExplicitTimeout = normalizedExtraArgs.some(
+    (arg) => arg === '--test-timeout' || arg.startsWith('--test-timeout='),
+  );
+  if (timeoutMs !== undefined && !hasExplicitTimeout) {
+    args.push(`--test-timeout=${timeoutMs}`);
   }
   const hasExplicitTargets = normalizedExtraArgs.some((arg) => !arg.startsWith('-'));
   if (hasExplicitTargets) {
