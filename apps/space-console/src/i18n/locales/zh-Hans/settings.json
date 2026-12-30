@@ -100,6 +100,8 @@
   "settings.network.ledgerStatusAllowed": "放行",
   "settings.network.ledgerStatusBlocked": "拦截",
   "settings.network.ledgerAllowDomain": "放行域名",
+  "settings.network.ledgerAllowDomainAria": "放行域名 {{domain}}",
+  "settings.network.ledgerAllowDomainSuccess": "已放行域名 {{domain}}",
   "settings.network.ledgerEmpty": "暂未记录到外网连接。",
   "settings.network.ledgerEmptyFiltered": "当前筛选下暂无记录。",
   "settings.network.ledgerRegionAria": "出站网络请求账本",
