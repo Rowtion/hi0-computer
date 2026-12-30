@@ -18,6 +18,8 @@ import {
   computeFileSha256,
   downloadParallelRanges,
   downloadSingleStream,
+  inspectDownloadPartState,
+  readChunkMetadata,
   removeFileWithRetry,
   renameFileWithRetry,
   type DownloadParallelRangesResult,
@@ -695,33 +697,9 @@ export function isRuntimeImageOutdated(
 }
 
 function readPartProgressBytes(partPath: string, chunksMetaPath: string): number {
-  if (existsSync(chunksMetaPath)) {
-    try {
-      const saved = JSON.parse(readFileSync(chunksMetaPath, 'utf8')) as {
-        totalBytes?: number;
-        chunkSize?: number;
-        done?: number[];
-      };
-      if (
-        typeof saved.totalBytes === 'number' &&
-        saved.totalBytes > 0 &&
-        typeof saved.chunkSize === 'number' &&
-        saved.chunkSize > 0 &&
-        Array.isArray(saved.done)
-      ) {
-        let bytes = 0;
-        for (const idx of saved.done) {
-          if (Number.isInteger(idx) && idx >= 0) {
-            const start = idx * saved.chunkSize;
-            const end = Math.min(saved.totalBytes - 1, start + saved.chunkSize - 1);
-            if (end >= start) bytes += end - start + 1;
-          }
-        }
-        return bytes;
-      }
-    } catch {
-      // Fall back to raw file size below
-    }
+  const meta = readChunkMetadata(chunksMetaPath);
+  if (meta) {
+    return meta.completedBytes;
   }
   return existsSync(partPath) ? statSync(partPath).size : 0;
 }
@@ -1867,31 +1845,44 @@ export class RuntimeBootstrapManager {
       let inlineDownloadedBytes = 0;
       let lastDownloadError: Error | null = null;
 
-      // Reuse an already-downloaded and SHA-256-verified cached archive on retry without network fetches
-      if (expectedSha && existsSync(partPath)) {
+      // Reuse an already-downloaded and SHA-256-verified cached archive on retry without network fetches.
+      // Consult shared chunk completion metadata first so incomplete pre-allocated parallel `.part`
+      // files skip hashing and resume directly, while corrupt/stale metadata is cleared cleanly.
+      const partState = inspectDownloadPartState(partPath, manifest.sizeBytes ?? 0);
+      if (partState.status === 'invalid_metadata') {
         try {
-          const partSize = statSync(partPath).size;
-          if (partSize > 0 && (!manifest.sizeBytes || partSize === manifest.sizeBytes)) {
-            this.patch({
-              phase: 'verifying',
-              downloadedBytes: partSize,
-              totalBytes: manifest.sizeBytes || partSize,
-              percent: 100,
-              speedBps: 0,
-              etaSec: null,
-            });
-            const existingSha = (await computeFileSha256(partPath)).toLowerCase();
-            if (isStale()) return this.getSnapshot();
-            if (existingSha === expectedSha) {
-              downloaded = true;
-              verifiedCachedPart = true;
-            } else if (manifest.sizeBytes && partSize === manifest.sizeBytes) {
-              try {
-                rmSync(partPath, { force: true });
-                rmSync(chunksMetaPath, { force: true });
-              } catch {
-                // Ignore cleanup failure
-              }
+          rmSync(partPath, { force: true });
+          rmSync(chunksMetaPath, { force: true });
+        } catch {
+          // Ignore cleanup failure
+        }
+      } else if (
+        expectedSha &&
+        (partState.status === 'completed_parallel' || partState.status === 'completed_single')
+      ) {
+        try {
+          this.patch({
+            phase: 'verifying',
+            downloadedBytes: partState.partSize,
+            totalBytes: manifest.sizeBytes || partState.partSize,
+            percent: 100,
+            speedBps: 0,
+            etaSec: null,
+          });
+          const existingSha = (await computeFileSha256(partPath)).toLowerCase();
+          if (isStale()) return this.getSnapshot();
+          if (existingSha === expectedSha) {
+            downloaded = true;
+            verifiedCachedPart = true;
+          } else if (
+            partState.status === 'completed_parallel' ||
+            (manifest.sizeBytes && partState.partSize === manifest.sizeBytes)
+          ) {
+            try {
+              rmSync(partPath, { force: true });
+              rmSync(chunksMetaPath, { force: true });
+            } catch {
+              // Ignore cleanup failure
             }
           }
         } catch {
