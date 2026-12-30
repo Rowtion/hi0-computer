@@ -6,6 +6,7 @@
 //! - Taskbar attention flash (`FlashWindowEx`)
 //! - CSPRNG random bytes (`BCryptGenRandom`)
 //! - System UI locale detection
+//! - PE `VS_FIXEDFILEINFO` file version metadata lookup
 
 use std::process::Child;
 
@@ -106,6 +107,7 @@ mod imp {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
     use std::process::Child;
     use std::sync::{
         atomic::{AtomicBool, Ordering},
@@ -141,8 +143,10 @@ mod imp {
         TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL,
-        FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
+        CreateFileW, FlushFileBuffers, GetFileVersionInfoSizeW, GetFileVersionInfoW, ReadFile,
+        VerQueryValueW, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE,
+        FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_INBOUND, VS_FFI_SIGNATURE,
+        VS_FIXEDFILEINFO,
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -1059,6 +1063,57 @@ mod imp {
             Ok(plaintext)
         }
     }
+
+    /// Read the PE `VS_FIXEDFILEINFO` major file version (`dwFileVersionMS >> 16`) from `path`
+    /// in-process without spawning a child process. Returns `None` if the file lacks valid
+    /// non-zero PE version metadata.
+    pub fn read_pe_file_major_version(path: &Path) -> Option<u32> {
+        let wide_path: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        unsafe {
+            let mut handle: u32 = 0;
+            let size = GetFileVersionInfoSizeW(wide_path.as_ptr(), &mut handle);
+            if size == 0 {
+                return None;
+            }
+
+            let mut buf = vec![0u8; size as usize];
+            if GetFileVersionInfoW(wide_path.as_ptr(), handle, size, buf.as_mut_ptr().cast()) == 0 {
+                return None;
+            }
+
+            let sub_block = [b'\\' as u16, 0];
+            let mut value_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            let mut value_len: u32 = 0;
+            if VerQueryValueW(
+                buf.as_ptr().cast(),
+                sub_block.as_ptr(),
+                &mut value_ptr,
+                &mut value_len,
+            ) == 0
+                || value_ptr.is_null()
+                || (value_len as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>()
+            {
+                return None;
+            }
+
+            let info = std::ptr::read_unaligned(value_ptr as *const VS_FIXEDFILEINFO);
+            if info.dwSignature != VS_FFI_SIGNATURE as u32 {
+                return None;
+            }
+
+            let major = info.dwFileVersionMS >> 16;
+            if major == 0 {
+                None
+            } else {
+                Some(major)
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -1066,6 +1121,7 @@ mod imp {
     use super::MonitorWorkArea;
     use std::fs::File;
     use std::io::Read;
+    use std::path::Path;
     use std::process::Child;
     use std::sync::{atomic::AtomicBool, Arc};
 
@@ -1145,14 +1201,19 @@ mod imp {
     pub fn dpapi_unprotect(_ciphertext: &[u8]) -> Result<Vec<u8>, String> {
         Err("DPAPI is only available on Windows".to_string())
     }
+
+    #[allow(dead_code)]
+    pub fn read_pe_file_major_version(_path: &Path) -> Option<u32> {
+        None
+    }
 }
 
 #[allow(unused_imports)]
 pub use imp::{
     apply_window_chrome, detect_system_dark_mode, detect_system_locale, dpapi_protect,
     dpapi_unprotect, fill_random_bytes, get_monitor_work_area, install_end_session_handler,
-    request_window_attention, set_window_dark_mode, show_error_yes_no_dialog,
-    show_window_no_activate, JobObjectGuard, SingleInstanceGuard,
+    read_pe_file_major_version, request_window_attention, set_window_dark_mode,
+    show_error_yes_no_dialog, show_window_no_activate, JobObjectGuard, SingleInstanceGuard,
 };
 
 pub fn assign_child_to_job(job: &Option<JobObjectGuard>, child: &Child) {
