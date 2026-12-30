@@ -663,19 +663,8 @@
 }
 
 /* ── Shared Artifact Dialogs (Delete Confirm & Move to Folder) ── */
-.hi0-art-dialog-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 4650;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-  background: var(--hi0-backdrop-scrim);
-}
-
 .hi0-art-dialog-card {
-  width: min(420px, 100%);
+  width: min(calc(100vw - var(--space-8)), 420px);
   padding: 20px;
   border-radius: var(--md-sys-shape-corner-lg);
   background: var(--md-sys-color-surface-container-high);
