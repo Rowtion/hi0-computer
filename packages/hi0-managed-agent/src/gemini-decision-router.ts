@@ -96,7 +96,7 @@ export interface RecordRoutedTurnOutcomeInput {
 
 export interface GeminiDecisionRouterOptions {
   fetchImpl?: typeof fetch | FxFetch;
-  /** Total per-turn router timeout budget in ms across attempts (defaults to `300` ms). */
+  /** Total per-turn router timeout budget in ms across attempts (defaults to `450` ms). */
   timeoutMs?: number;
   /** Rolling fair-use window duration for `gemini-4-carbon` turns (defaults to `24h`). */
   carbonWindowMs?: number;
@@ -200,6 +200,23 @@ const FAST_PATH_SHORT_CONTINUATION_RE =
 
 const FAST_PATH_TRIVIAL_PROMPT_RE =
   /^(?:你好|您好|嗨|哈喽|早安|早上好|下午好|晚上好|晚安|谢谢(?:你|啦|了)?|感谢|多谢|好的|好哒|好滴|收到|明白|知道了|没问题|再见|拜拜|在吗|在么|ping|hi|hello|hey|hi\s+there|hello\s+there|good\s+(?:morning|afternoon|evening|night)|how\s+are\s+you|thanks?(?:\s+you)?|thx|ty|ok|okay|got\s+it|sounds\s+good|sure|bye|goodbye|see\s+you)[\s!！?？.。,，~～]*$/i;
+
+const STRUCTURAL_CODE_FENCE_RE = /```[\s\S]{80,}```/;
+const STRUCTURAL_STACK_TRACE_RE = /(?:Error:|Exception:|Traceback|at\s+\S+\s+\([^)]+:\d+:\d+\))/;
+const STRUCTURAL_LONG_PROMPT_MIN_CHARS = 480;
+const STRUCTURAL_MULTI_IMAGE_MIN_COUNT = 2;
+
+function hasCodeFenceOrStackTrace(cleanPrompt: string): boolean {
+  return STRUCTURAL_CODE_FENCE_RE.test(cleanPrompt) || STRUCTURAL_STACK_TRACE_RE.test(cleanPrompt);
+}
+
+function hasStructuralFrontierSignal(cleanPrompt: string, imageCount: number): boolean {
+  return (
+    hasCodeFenceOrStackTrace(cleanPrompt) ||
+    cleanPrompt.length >= STRUCTURAL_LONG_PROMPT_MIN_CHARS ||
+    imageCount >= STRUCTURAL_MULTI_IMAGE_MIN_COUNT
+  );
+}
 
 export const GEMINI_PUBLIC_FALLBACK_MODEL = 'gemini-2.5-pro';
 const GEMINI_PUBLIC_FAST_FALLBACK_MODEL = 'gemini-2.5-flash';
@@ -594,9 +611,7 @@ export function evaluateHeuristicGoogleRouting(
   const imageCount = options?.imageCount ?? 0;
   const previousModel = options?.previousModel;
 
-  const hasCodeFenceOrTrace =
-    /```[\s\S]{80,}```/.test(trimmed) ||
-    /(?:Error:|Exception:|Traceback|at\s+\S+\s+\([^)]+:\d+:\d+\))/.test(trimmed);
+  const hasCodeFenceOrTrace = hasCodeFenceOrStackTrace(trimmed);
   const explicitDeep = HEURISTIC_EXPLICIT_DEEP_RE.test(trimmed);
   const userCorrection = Boolean(previousModel) && HEURISTIC_USER_CORRECTION_RE.test(trimmed);
   const shortContinuationOnFrontier =
@@ -614,9 +629,7 @@ export function evaluateHeuristicGoogleRouting(
     explicitDeep ||
     userCorrection ||
     shortContinuationOnFrontier ||
-    hasCodeFenceOrTrace ||
-    trimmed.length >= 480 ||
-    imageCount >= 2;
+    hasStructuralFrontierSignal(trimmed, imageCount);
 
   const deepEffort = explicitDeep || hasCodeFenceOrTrace;
 
@@ -951,7 +964,7 @@ export class GeminiDecisionRouter {
       return true;
     }
 
-    if (!cleanPrompt) {
+    if (!cleanPrompt && imageCount < STRUCTURAL_MULTI_IMAGE_MIN_COUNT) {
       return false;
     }
 
@@ -965,7 +978,23 @@ export class GeminiDecisionRouter {
       return true;
     }
 
-    // 3. Clear short continuation on an active frontier/deep session (no new images).
+    // 3. High-confidence structural frontier prompts already classified by `evaluateHeuristicGoogleRouting`
+    //    (fenced code blocks >= 80 chars, stack traces, prompts >= 480 chars, or >= 2 attached images).
+    //    Interactive frontier turns resolve to `gemini-4-neon` (`medium` effort; `high` for background),
+    //    while `routeTurn` still applies `explicitDeep`, heuristic `userCorrection`, and tool-error
+    //    escalations with full fair-use enforcement.
+    if (
+      hasStructuralFrontierSignal(cleanPrompt, imageCount) &&
+      heuristicSignals.needsFrontierModel.noul >= 0.68
+    ) {
+      return true;
+    }
+
+    if (!cleanPrompt) {
+      return false;
+    }
+
+    // 4. Clear short continuation on an active frontier/deep session (no new images).
     if (
       imageCount === 0 &&
       ledger &&
@@ -979,7 +1008,7 @@ export class GeminiDecisionRouter {
       return true;
     }
 
-    // 4. Clear trivial conversational prompt with no images.
+    // 5. Clear trivial conversational prompt with no images.
     if (
       imageCount === 0 &&
       cleanPrompt.length <= 48 &&

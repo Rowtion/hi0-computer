@@ -1001,6 +1001,215 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
     }
   });
 
+  it('bypasses /v1beta/decisions via local_fast_path for structural frontier prompts while preserving carbon triggers, ambiguous remote routing, telemetry, and <5ms latency', async () => {
+    let fetchCalls = 0;
+    const router = new GeminiDecisionRouter({
+      maxCarbonTurnsPerWindow: 2,
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 380));
+        return makeDecisionsResponse({
+          needs_frontier_model: [0.92, 0.94],
+          needs_deep_thinking_effort: [0.55, 0.85],
+        });
+      },
+    });
+
+    const longCodeBlockPrompt = [
+      'Please fix the race condition in this worker:',
+      '```ts',
+      'export async function drainQueue(jobs: Array<() => Promise<void>>): Promise<number> {',
+      '  let completed = 0;',
+      '  await Promise.all(jobs.map(async (job) => { await job(); completed += 1; }));',
+      '  return completed;',
+      '}',
+      '```',
+    ].join('\n');
+
+    const stackTracePrompts = [
+      'TypeError: Cannot read properties of undefined (reading "sessionId")',
+      'NullPointerException: missing transaction context in WorkerPool',
+      'Traceback (most recent call last):\n  File "worker.py", line 42, in run',
+      'Failed while flushing batch at flushQueue (/app/src/queue.ts:148:17)',
+    ];
+
+    const longPrompt480 = 'a'.repeat(480);
+
+    // 1. Structural frontier prompts -> local_fast_path, gemini-4-neon (medium), 0 HTTP calls, < 5ms
+    for (const promptText of [longCodeBlockPrompt, ...stackTracePrompts, longPrompt480]) {
+      const t0 = performance.now();
+      const decision = await router.routeTurn({
+        apiKey: 'test-google-key',
+        promptText,
+      });
+      const elapsedMs = performance.now() - t0;
+      assert.equal(decision.source, 'local_fast_path');
+      assert.equal(decision.targetModel, GOOGLE_ROUTED_FRONTIER_MODEL);
+      assert.equal(decision.effort, 'medium');
+      assert.equal(decision.reason, 'frontier_complexity');
+      assert.ok(elapsedMs < 5, `Expected < 5ms local_fast_path latency, got ${elapsedMs.toFixed(2)}ms`);
+    }
+
+    // Multi-image prompts (imageCount >= 2), both with text and with empty text
+    for (const promptText of ['Compare these two architecture diagrams', '']) {
+      const t0 = performance.now();
+      const decision = await router.routeTurn({
+        apiKey: 'test-google-key',
+        promptText,
+        imageCount: 2,
+      });
+      const elapsedMs = performance.now() - t0;
+      assert.equal(decision.source, 'local_fast_path');
+      assert.equal(decision.targetModel, GOOGLE_ROUTED_FRONTIER_MODEL);
+      assert.equal(decision.effort, 'medium');
+      assert.equal(decision.reason, 'frontier_complexity');
+      assert.ok(elapsedMs < 5, `Expected < 5ms local_fast_path latency, got ${elapsedMs.toFixed(2)}ms`);
+    }
+
+    // Background structural frontier prompt keeps effort='high'
+    const bgDecision = await router.routeTurn({
+      apiKey: 'test-google-key',
+      promptText: longCodeBlockPrompt,
+      background: true,
+    });
+    assert.equal(bgDecision.source, 'local_fast_path');
+    assert.equal(bgDecision.targetModel, GOOGLE_ROUTED_FRONTIER_MODEL);
+    assert.equal(bgDecision.effort, 'high');
+    assert.equal(bgDecision.reason, 'frontier_complexity');
+    assert.equal(fetchCalls, 0);
+
+    // 2. Deterministic gemini-4-carbon triggers still win ahead of structural frontier Neon routing
+    //    (a) Explicit deep-audit combined with code block -> Carbon (consumes slot 1/2)
+    const deepWithCode = await router.routeTurn({
+      apiKey: 'test-google-key',
+      promptText: `Please think deeply and perform an exhaustive security audit:\n${longCodeBlockPrompt}`,
+    });
+    assert.equal(deepWithCode.source, 'local_fast_path');
+    assert.equal(deepWithCode.targetModel, GOOGLE_ROUTED_DEEP_MODEL);
+    assert.equal(deepWithCode.effort, 'high');
+    assert.equal(deepWithCode.reason, 'explicit_deep_audit');
+    assert.equal(deepWithCode.carbonCappedByFairUse, false);
+
+    //    (b) Heuristic userCorrection combined with stack trace on active frontier session -> Carbon (consumes slot 2/2)
+    router.recordTurnOutcome('sess_struct_carbon', {
+      userPrompt: longCodeBlockPrompt,
+      assistantReply: 'Updated the worker lock order.',
+      model: GOOGLE_ROUTED_FRONTIER_MODEL,
+      effort: 'medium',
+    });
+    const correctionWithTrace = await router.routeTurn({
+      sessionId: 'sess_struct_carbon',
+      apiKey: 'test-google-key',
+      promptText: '不对，还是报错: TypeError: Cannot read properties of undefined at run (/app/src/worker.ts:12:5)',
+    });
+    assert.equal(correctionWithTrace.source, 'local_fast_path');
+    assert.equal(correctionWithTrace.targetModel, GOOGLE_ROUTED_DEEP_MODEL);
+    assert.equal(correctionWithTrace.effort, 'high');
+    assert.equal(correctionWithTrace.reason, 'user_correction_escalation');
+    assert.equal(correctionWithTrace.escalatedFromErrorsOrCorrection, true);
+    assert.equal(correctionWithTrace.carbonCappedByFairUse, false);
+    assert.equal(router.getRemainingCarbonBudget(), 0);
+
+    //    (c) Budget exhausted: explicit deep audit and consecutiveToolErrors >= 2 cap to fair-use Neon
+    const deepCapped = await router.routeTurn({
+      apiKey: 'test-google-key',
+      promptText: `Please think deeply and perform an exhaustive security audit:\n${longCodeBlockPrompt}`,
+    });
+    assert.equal(deepCapped.source, 'local_fast_path');
+    assert.equal(deepCapped.targetModel, GOOGLE_ROUTED_FRONTIER_MODEL);
+    assert.equal(deepCapped.carbonCappedByFairUse, true);
+
+    const toolErrCapped = await router.routeTurn({
+      sessionId: 'sess_struct_carbon',
+      apiKey: 'test-google-key',
+      promptText: stackTracePrompts[0],
+      consecutiveToolErrors: 2,
+    });
+    assert.equal(toolErrCapped.source, 'local_fast_path');
+    assert.equal(toolErrCapped.targetModel, GOOGLE_ROUTED_FRONTIER_MODEL);
+    assert.equal(toolErrCapped.reason, 'tool_error_escalation');
+    assert.equal(toolErrCapped.carbonCappedByFairUse, true);
+    assert.equal(fetchCalls, 0);
+
+    // 3. Ambiguous / non-structural prompts still call POST /v1beta/decisions (~380ms baseline)
+    const shortCodeFence = '```ts\nconst x = 1;\n```';
+    const mediumPrompt479 = 'a'.repeat(479);
+
+    const tRemoteStart = performance.now();
+    const mediumRemote = await router.routeTurn({
+      apiKey: 'test-google-key',
+      promptText: mediumPrompt479,
+    });
+    const remoteElapsedMs = performance.now() - tRemoteStart;
+    assert.equal(mediumRemote.source, 'decisions_api');
+    assert.ok(remoteElapsedMs >= 300, `Expected ~380ms simulated remote latency, got ${remoteElapsedMs.toFixed(2)}ms`);
+
+    const shortFenceRemote = await router.routeTurn({
+      apiKey: 'test-google-key',
+      promptText: shortCodeFence,
+    });
+    assert.equal(shortFenceRemote.source, 'decisions_api');
+
+    const singleImageRemote = await router.routeTurn({
+      apiKey: 'test-google-key',
+      promptText: 'What is shown in this screenshot?',
+      imageCount: 1,
+    });
+    assert.equal(singleImageRemote.source, 'decisions_api');
+    assert.equal(fetchCalls, 3);
+
+    // 4. End-to-end ManagedFxDriver emits turn.started with local_fast_path + frontier_complexity and 0 /v1beta/decisions calls
+    let driverDecisionCalls = 0;
+    const driverEvents: ManagedDriverEvent[] = [];
+    const driver = new ManagedFxDriver({
+      resolveProviderConfig: () => ({
+        providerId: 'gemini',
+        model: 'auto',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        effortMode: 'auto_fast',
+        routingMode: 'official_google',
+        apiKey: 'test-official-key',
+      }),
+      onEvent: (ev) => driverEvents.push(ev),
+      fetchImpl: async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const rawText =
+          typeof init?.body === 'string'
+            ? init.body
+            : init?.body instanceof Uint8Array
+              ? Buffer.from(init.body.buffer, init.body.byteOffset, init.body.byteLength).toString(
+                  'utf8',
+                )
+              : '{}';
+        const body = JSON.parse(rawText) as Record<string, unknown>;
+        if (url.endsWith('/v1beta/decisions')) {
+          driverDecisionCalls += 1;
+          return makeDecisionsResponse({ needs_frontier_model: [0.9, 0.92] });
+        }
+        if (url.includes('/v1beta/interactions')) {
+          return makeGoogleInteractionsSseResponse(`Ack from ${String(body.model ?? '')}`);
+        }
+        return new Response('{}', { status: 200 });
+      },
+    });
+
+    try {
+      await (await driver.submitInput('sess_struct_telemetry', longCodeBlockPrompt)).completion;
+      assert.equal(driverDecisionCalls, 0);
+      const started = driverEvents.filter(
+        (e): e is Extract<ManagedDriverEvent, { type: 'turn.started' }> =>
+          e.type === 'turn.started',
+      );
+      assert.equal(started.length, 1);
+      assert.equal(started[0].model, GOOGLE_ROUTED_FRONTIER_MODEL);
+      assert.equal(started[0].effort, 'medium');
+      assert.equal(started[0].routingSource, 'local_fast_path');
+      assert.equal(started[0].routingReason, 'frontier_complexity');
+    } finally {
+      await driver.close();
+    }
+  });
+
   it('gates isGoogleIntelligentRoutingEnabled and resolveEffectiveGoogleFallbackModel by discoveredModels', () => {
     const publicModels = ['gemini-2.5-flash', 'gemini-2.5-pro', 'text-embedding-004'];
     const modernModels = ['gemini-helium', 'gemini-4-neon', 'gemini-2.5-pro'];
