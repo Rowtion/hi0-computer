@@ -1388,6 +1388,7 @@ type FakeDomEl = {
   firstElementChild?: FakeDomEl | null;
   closest?: (sel: string) => FakeDomEl | null;
   querySelector?: (sel: string) => FakeDomEl | null;
+  querySelectorAll?: (sel: string) => FakeDomEl[];
   previousElementSibling?: FakeDomEl | null;
   getAttribute: (attr: string) => string | null;
   hasAttribute: (attr: string) => boolean;
@@ -1408,6 +1409,7 @@ type FakeDomRoot = {
     getComputedStyle: (el: FakeDomEl) => Record<string, string | undefined>;
   };
   ownerDocument?: FakeDomRoot;
+  host?: FakeDomEl;
   title?: string;
   body?: FakeWalkRoot | null;
   documentElement?: FakeWalkRoot | null;
@@ -1435,6 +1437,7 @@ function makeFakeEl(opts: {
   firstElementChild?: FakeDomEl | null;
   closest?: (sel: string) => FakeDomEl | null;
   querySelector?: (sel: string) => FakeDomEl | null;
+  querySelectorAll?: (sel: string) => FakeDomEl[];
   previousElementSibling?: FakeDomEl | null;
   onInnerTextRead?: () => void;
   onRectRead?: () => void;
@@ -1464,6 +1467,7 @@ function makeFakeEl(opts: {
     ...(opts.firstElementChild !== undefined ? { firstElementChild: opts.firstElementChild } : {}),
     ...(opts.closest !== undefined ? { closest: opts.closest } : {}),
     ...(opts.querySelector !== undefined ? { querySelector: opts.querySelector } : {}),
+    ...(opts.querySelectorAll !== undefined ? { querySelectorAll: opts.querySelectorAll } : {}),
     ...(opts.previousElementSibling !== undefined ? { previousElementSibling: opts.previousElementSibling } : {}),
     getAttribute: (attr: string) => (Object.prototype.hasOwnProperty.call(attrs, attr) ? attrs[attr] : null),
     hasAttribute: (attr: string) => Object.prototype.hasOwnProperty.call(attrs, attr),
@@ -1501,6 +1505,9 @@ function makeFakeRoot(opts: {
   interactive?: FakeDomEl[];
   extraCandidates?: FakeDomEl[];
   allElements?: FakeDomEl[];
+  labels?: FakeDomEl[];
+  slots?: FakeDomEl[];
+  host?: FakeDomEl;
   ownerDocument?: FakeDomRoot;
   body?: FakeWalkRoot | null;
   documentElement?: FakeWalkRoot | null;
@@ -1512,6 +1519,7 @@ function makeFakeRoot(opts: {
   const root: FakeDomRoot = {
     title: 'Test Page',
     ...(opts.ownerDocument ? { ownerDocument: opts.ownerDocument } : {}),
+    ...(opts.host ? { host: opts.host } : {}),
     body: opts.body ?? null,
     documentElement: opts.documentElement ?? null,
     ...(opts.textContent !== undefined ? { textContent: opts.textContent } : {}),
@@ -1533,6 +1541,12 @@ function makeFakeRoot(opts: {
       if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
         root.containerQueryCount += 1;
         return opts.extraCandidates ?? [];
+      }
+      if (sel === 'label') {
+        return opts.labels ?? [];
+      }
+      if (sel === 'slot') {
+        return opts.slots ?? [];
       }
       return opts.interactive ?? [];
     },
@@ -2896,16 +2910,17 @@ test('OBSERVE_EXPRESSION query pre-filter preserves parity for implicit roles, m
     ownerDocument: topDoc,
   });
 
-  const wrapLabelEl = makeFakeEl({
-    tagName: 'label',
-    textContent: 'Remember Device',
-    ownerDocument: topDoc,
-  });
   const wrapLabelCheckbox = makeFakeEl({
     tagName: 'input',
     attrs: { type: 'checkbox' },
     closest: (sel: string) => (sel === 'label' ? wrapLabelEl : null),
     textContent: '',
+    ownerDocument: topDoc,
+  });
+  const wrapLabelEl = makeFakeEl({
+    tagName: 'label',
+    textContent: 'Remember Device',
+    querySelectorAll: (sel: string) => (sel === '*' ? [wrapLabelCheckbox] : []),
     ownerDocument: topDoc,
   });
 
@@ -2975,6 +2990,12 @@ test('OBSERVE_EXPRESSION query pre-filter preserves parity for implicit roles, m
       return interactive;
     }
     if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
+      return [];
+    }
+    if (sel === 'label') {
+      return [wrapLabelEl];
+    }
+    if (sel === 'slot') {
       return [];
     }
     return interactive;
@@ -3115,11 +3136,6 @@ test('OBSERVE_EXPRESSION pre-filter short-circuits label and slot DOM queries on
   });
 
   let wsWrapClosestCalls = 0;
-  const wsWrapLabelEl = makeFakeEl({
-    tagName: 'label',
-    textContent: 'Enable Notifications',
-    ownerDocument: topDoc,
-  });
   const wsWrapCheckbox = makeFakeEl({
     tagName: 'input',
     attrs: { type: 'checkbox', 'aria-label': '   ' },
@@ -3134,19 +3150,19 @@ test('OBSERVE_EXPRESSION pre-filter short-circuits label and slot DOM queries on
     },
     ownerDocument: topDoc,
   });
-
-  // Non-leaf element with a light-DOM <slot> must still querySelector('slot') and bypass pre-filter
-  let lightSlotQueries = 0;
-  const slotChild = makeFakeEl({
-    tagName: 'slot',
-    textContent: '',
+  const wsWrapLabelEl = makeFakeEl({
+    tagName: 'label',
+    textContent: 'Enable Notifications',
+    querySelectorAll: (sel: string) => (sel === '*' ? [wsWrapCheckbox] : []),
     ownerDocument: topDoc,
   });
+
+  // Shadow-DOM slotted descendant must bypass pre-filter via slotAncestors without per-candidate querySelector('slot')
+  let lightSlotQueries = 0;
   const slottedBtn = makeFakeEl({
     tagName: 'button',
     textContent: '',
     innerText: 'Slotted Confirm',
-    firstElementChild: slotChild,
     querySelector: (sel: string) => {
       if (sel === 'slot') {
         lightSlotQueries += 1;
@@ -3156,15 +3172,38 @@ test('OBSERVE_EXPRESSION pre-filter short-circuits label and slot DOM queries on
     },
     ownerDocument: topDoc,
   });
+  const slotChild = makeFakeEl({
+    tagName: 'slot',
+    textContent: '',
+    parentElement: slottedBtn,
+    ownerDocument: topDoc,
+  });
+  slottedBtn.firstElementChild = slotChild;
+  const slottedShadowRoot = makeFakeRoot({
+    ownerDocument: topDoc,
+    interactive: [slottedBtn],
+    allElements: [slottedBtn, slotChild],
+    slots: [slotChild],
+  });
+  const slottedShadowHost = makeFakeEl({
+    tagName: 'div',
+    textContent: '',
+    shadowRoot: slottedShadowRoot,
+    ownerDocument: topDoc,
+  });
+  slottedShadowRoot.host = slottedShadowHost;
 
-  // Shadow-DOM slot must bypass pre-filter even when firstElementChild is null and aria-label is non-empty
+  // Shadow-DOM host with slotted shadowRoot must bypass pre-filter via shadowRootsWithSlots
   let shadowSlotQueries = 0;
   const shadowSlotEl = makeFakeEl({
     tagName: 'slot',
     textContent: '',
     ownerDocument: topDoc,
   });
-  const shadowRoot = makeFakeRoot({ ownerDocument: topDoc });
+  const shadowRoot = makeFakeRoot({
+    ownerDocument: topDoc,
+    slots: [shadowSlotEl],
+  });
   shadowRoot.querySelector = (sel: string) => {
     if (sel === 'slot') {
       shadowSlotQueries += 1;
@@ -3181,21 +3220,27 @@ test('OBSERVE_EXPRESSION pre-filter short-circuits label and slot DOM queries on
     shadowRoot,
     ownerDocument: topDoc,
   });
+  shadowRoot.host = shadowHostBtn;
 
   const interactive = [
     ariaLabelledBtn,
     leafLink,
     wsForLabelInput,
     wsWrapCheckbox,
-    slottedBtn,
     shadowHostBtn,
   ];
   topDoc.querySelectorAll = (sel: string) => {
     if (sel === '*') {
       topDoc.starQueryCount += 1;
-      return interactive;
+      return [...interactive, slottedShadowHost];
     }
     if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
+      return [];
+    }
+    if (sel === 'label') {
+      return [wsWrapLabelEl];
+    }
+    if (sel === 'slot') {
       return [];
     }
     return interactive;
@@ -3218,8 +3263,8 @@ test('OBSERVE_EXPRESSION pre-filter short-circuits label and slot DOM queries on
   assert.equal(leafRectReads, 0);
   assert.ok(wsForLabelsReads > 0);
   assert.ok(wsWrapClosestCalls > 0);
-  assert.ok(lightSlotQueries > 0);
-  assert.ok(shadowSlotQueries > 0);
+  assert.equal(lightSlotQueries, 0);
+  assert.equal(shadowSlotQueries, 0);
 
   // Matching aria-label succeeds without consulting overridden label text
   ariaLabelledLabelsReads = 0;
@@ -3903,4 +3948,329 @@ test('cdp-dom-engine resolveAccessibleName names icon-only SVG close buttons ins
     /close icon button in "Welcome to 2048"/i,
     'Unlabeled SVG close button inside modal dialog must receive an actionable accessible name',
   );
+});
+
+test('OBSERVE_EXPRESSION scope-indexed slot/label sets and explicit-size SVG fast-path preserve parity across Shadow DOM slots, label-wrapped controls, and SVG charts', () => {
+  let lightSlotQueryAllCalls = 0;
+  let lightLabelQueryAllCalls = 0;
+  const topDoc = makeFakeRoot({});
+
+  // 1. Shadow DOM <slot> button (nested span -> slot inside shadow root) + shadow host
+  const shadowInnerBtn = makeFakeEl({
+    tagName: 'button',
+    textContent: '',
+    innerText: 'Deploy Release',
+    rect: { left: 20, top: 20, width: 120, height: 32 },
+    ownerDocument: topDoc,
+  });
+  const shadowSpan = makeFakeEl({
+    tagName: 'span',
+    textContent: '',
+    parentElement: shadowInnerBtn,
+    ownerDocument: topDoc,
+  });
+  const shadowSlotA = makeFakeEl({
+    tagName: 'slot',
+    textContent: '',
+    parentElement: shadowSpan,
+    ownerDocument: topDoc,
+  });
+  const shadowSlotB = makeFakeEl({
+    tagName: 'slot',
+    textContent: '',
+    parentElement: shadowSpan,
+    ownerDocument: topDoc,
+  });
+  const shadowRoot = makeFakeRoot({
+    ownerDocument: topDoc,
+    interactive: [shadowInnerBtn],
+    allElements: [shadowInnerBtn, shadowSpan, shadowSlotA, shadowSlotB],
+    slots: [shadowSlotA, shadowSlotB],
+  });
+  const shadowHostEl = makeFakeEl({
+    tagName: 'div',
+    attrs: { role: 'button' },
+    textContent: '',
+    innerText: 'Host Projected Action',
+    rect: { left: 20, top: 60, width: 140, height: 32 },
+    shadowRoot,
+    ownerDocument: topDoc,
+  });
+  shadowRoot.host = shadowHostEl;
+
+  // 2. Wrapping <label> around native checkbox AND custom ARIA widget (no .labels property)
+  const nativeCheckbox = makeFakeEl({
+    tagName: 'input',
+    attrs: { type: 'checkbox' },
+    textContent: '',
+    rect: { left: 20, top: 100, width: 18, height: 18 },
+    closest: (sel: string) => (sel === 'label' ? nativeWrapLabel : null),
+    ownerDocument: topDoc,
+  });
+  const nativeWrapLabel = makeFakeEl({
+    tagName: 'label',
+    textContent: 'Enable Auto Backup',
+    querySelectorAll: (sel: string) => (sel === '*' ? [nativeCheckbox] : []),
+    ownerDocument: topDoc,
+  });
+
+  const customAriaSwitch = makeFakeEl({
+    tagName: 'div',
+    attrs: { role: 'switch', 'aria-checked': 'true' },
+    textContent: '',
+    rect: { left: 20, top: 130, width: 40, height: 22 },
+    closest: (sel: string) => (sel === 'label' ? customAriaWrapLabel : null),
+    ownerDocument: topDoc,
+  });
+  const customAriaWrapLabel = makeFakeEl({
+    tagName: 'label',
+    textContent: 'Dark Mode Toggle',
+    querySelectorAll: (sel: string) => (sel === '*' ? [customAriaSwitch] : []),
+    ownerDocument: topDoc,
+  });
+
+  // 3. Small explicit-size <svg> icons: must skip before getBoundingClientRect()
+  let smallSvgRectReads = 0;
+  const smallSvgNumeric = makeFakeEl({
+    tagName: 'svg',
+    attrs: { width: '16', height: '16' },
+    textContent: '',
+    rect: { left: 10, top: 10, width: 16, height: 16 },
+    onRectRead: () => {
+      smallSvgRectReads += 1;
+    },
+    ownerDocument: topDoc,
+  });
+  const smallSvgPx = makeFakeEl({
+    tagName: 'svg',
+    attrs: { width: '24px', height: '24px' },
+    textContent: '',
+    rect: { left: 30, top: 10, width: 24, height: 24 },
+    onRectRead: () => {
+      smallSvgRectReads += 1;
+    },
+    ownerDocument: topDoc,
+  });
+  const smallSvgShortHeight = makeFakeEl({
+    tagName: 'svg',
+    attrs: { width: '120', height: '40' },
+    textContent: '',
+    rect: { left: 60, top: 10, width: 120, height: 40 },
+    onRectRead: () => {
+      smallSvgRectReads += 1;
+    },
+    ownerDocument: topDoc,
+  });
+
+  // 4. CSS-sized, percentage, viewport, inline-style, and large explicit-size <svg> charts: must bypass & match
+  const makeChartContainer = (title: string) => {
+    const heading = makeFakeEl({ tagName: 'h3', textContent: title, ownerDocument: topDoc });
+    return makeFakeEl({
+      tagName: 'div',
+      textContent: '',
+      querySelector: () => heading,
+      ownerDocument: topDoc,
+    });
+  };
+  const cssContainer = makeChartContainer('CSS Revenue Chart');
+  const cssSizedSvg = makeFakeEl({
+    tagName: 'svg',
+    attrs: { class: 'chart-svg' },
+    textContent: '',
+    rect: { left: 20, top: 200, width: 240, height: 120 },
+    closest: (sel: string) => (sel.includes('chart') ? cssContainer : null),
+    ownerDocument: topDoc,
+  });
+  const pctContainer = makeChartContainer('Percent Throughput Chart');
+  const pctSvg = makeFakeEl({
+    tagName: 'svg',
+    attrs: { width: '100%', height: '200' },
+    textContent: '',
+    rect: { left: 280, top: 200, width: 240, height: 120 },
+    closest: (sel: string) => (sel.includes('chart') ? pctContainer : null),
+    ownerDocument: topDoc,
+  });
+  const vwContainer = makeChartContainer('Viewport Latency Chart');
+  const vwSvg = makeFakeEl({
+    tagName: 'svg',
+    attrs: { width: '25vw', height: '15vh' },
+    textContent: '',
+    rect: { left: 540, top: 200, width: 240, height: 120 },
+    closest: (sel: string) => (sel.includes('chart') ? vwContainer : null),
+    ownerDocument: topDoc,
+  });
+  const inlineStyleContainer = makeChartContainer('Inline Styled Chart');
+  const inlineStyleSvg = makeFakeEl({
+    tagName: 'svg',
+    attrs: { width: '16', height: '16', style: 'width: 240px; height: 120px;' },
+    textContent: '',
+    rect: { left: 20, top: 340, width: 240, height: 120 },
+    closest: (sel: string) => (sel.includes('chart') ? inlineStyleContainer : null),
+    ownerDocument: topDoc,
+  });
+  const largeContainer = makeChartContainer('Large Explicit Chart');
+  const largeExplicitSvg = makeFakeEl({
+    tagName: 'svg',
+    attrs: { width: '240', height: '120' },
+    textContent: '',
+    rect: { left: 280, top: 340, width: 240, height: 120 },
+    closest: (sel: string) => (sel.includes('chart') ? largeContainer : null),
+    ownerDocument: topDoc,
+  });
+
+  const interactive = [
+    shadowHostEl,
+    nativeCheckbox,
+    customAriaSwitch,
+    smallSvgNumeric,
+    smallSvgPx,
+    smallSvgShortHeight,
+    cssSizedSvg,
+    pctSvg,
+    vwSvg,
+    inlineStyleSvg,
+    largeExplicitSvg,
+  ];
+  topDoc.querySelectorAll = (sel: string) => {
+    if (sel === '*') {
+      topDoc.starQueryCount += 1;
+      return interactive;
+    }
+    if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') return [];
+    if (sel === 'label') {
+      lightLabelQueryAllCalls += 1;
+      return [nativeWrapLabel, customAriaWrapLabel];
+    }
+    if (sel === 'slot') {
+      lightSlotQueryAllCalls += 1;
+      return [];
+    }
+    return interactive;
+  };
+
+  const fakeWindow: Record<string, unknown> = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    getComputedStyle: topDoc.defaultView!.getComputedStyle,
+  };
+
+  // Unqueried observe pays zero extra cost: no label or slot scope queries
+  const unqueried = runObserveInProcess(topDoc, fakeWindow, 's-unq', 60, '');
+  assert.ok(unqueried.nodes.length > 0);
+  assert.equal(lightLabelQueryAllCalls, 0);
+  assert.equal(lightSlotQueryAllCalls, 0);
+
+  // Queried observe: small explicit-size SVGs never trigger getBoundingClientRect(), and light DOM never queries 'slot'
+  smallSvgRectReads = 0;
+  const shadowBtnRes = runObserveInProcess(topDoc, fakeWindow, 's-sh-btn', 60, 'deploy release');
+  assert.deepEqual(shadowBtnRes.nodes.map((n) => n.text), ['Deploy Release']);
+  assert.equal(smallSvgRectReads, 0);
+  assert.equal(lightSlotQueryAllCalls, 0);
+  assert.equal(lightLabelQueryAllCalls, 1);
+
+  const shadowHostRes = runObserveInProcess(topDoc, fakeWindow, 's-sh-host', 60, 'host projected action');
+  assert.deepEqual(shadowHostRes.nodes.map((n) => n.text), ['Host Projected Action']);
+
+  const nativeChkRes = runObserveInProcess(topDoc, fakeWindow, 's-nat-chk', 60, 'enable auto backup');
+  assert.deepEqual(nativeChkRes.nodes.map((n) => n.name), ['Enable Auto Backup']);
+
+  const customAriaRes = runObserveInProcess(topDoc, fakeWindow, 's-aria-sw', 60, 'dark mode toggle');
+  assert.deepEqual(customAriaRes.nodes.map((n) => ({ role: n.role, name: n.name })), [
+    { role: 'switch', name: 'Dark Mode Toggle' },
+  ]);
+
+  const cssSvgRes = runObserveInProcess(topDoc, fakeWindow, 's-css-svg', 60, 'css revenue chart');
+  assert.deepEqual(cssSvgRes.nodes.map((n) => n.name), ['CSS Revenue Chart svg']);
+
+  const pctSvgRes = runObserveInProcess(topDoc, fakeWindow, 's-pct-svg', 60, 'percent throughput chart');
+  assert.deepEqual(pctSvgRes.nodes.map((n) => n.name), ['Percent Throughput Chart svg']);
+
+  const vwSvgRes = runObserveInProcess(topDoc, fakeWindow, 's-vw-svg', 60, 'viewport latency chart');
+  assert.deepEqual(vwSvgRes.nodes.map((n) => n.name), ['Viewport Latency Chart svg']);
+
+  const inlineSvgRes = runObserveInProcess(topDoc, fakeWindow, 's-inl-svg', 60, 'inline styled chart');
+  assert.deepEqual(inlineSvgRes.nodes.map((n) => n.name), ['Inline Styled Chart svg']);
+
+  const largeSvgRes = runObserveInProcess(topDoc, fakeWindow, 's-lrg-svg', 60, 'large explicit chart');
+  assert.deepEqual(largeSvgRes.nodes.map((n) => n.name), ['Large Explicit Chart svg']);
+  assert.equal(smallSvgRectReads, 0);
+});
+
+test('regression: queried OBSERVE_EXPRESSION performs zero per-candidate closest(label), querySelector(slot), or small-SVG rect reads', () => {
+  const topDoc = makeFakeRoot({});
+  let candidateClosestCalls = 0;
+  let candidateSlotQueries = 0;
+  let shadowRootSlotQueryCalls = 0;
+  let smallSvgRectReads = 0;
+
+  const emptyShadow = makeFakeRoot({ ownerDocument: topDoc, slots: [] });
+  emptyShadow.querySelector = (sel: string) => {
+    if (sel === 'slot') shadowRootSlotQueryCalls += 1;
+    return null;
+  };
+
+  const childSpan = makeFakeEl({ tagName: 'span', textContent: 'Row', ownerDocument: topDoc });
+  const candidates: FakeDomEl[] = [];
+  for (let i = 0; i < 40; i += 1) {
+    const btn = makeFakeEl({
+      tagName: 'button',
+      textContent: `Row Action ${i}`,
+      firstElementChild: childSpan,
+      closest: (sel: string) => {
+        if (sel === 'label') candidateClosestCalls += 1;
+        return null;
+      },
+      querySelector: (sel: string) => {
+        if (sel === 'slot') candidateSlotQueries += 1;
+        return null;
+      },
+      ...(i === 0 ? { shadowRoot: emptyShadow } : {}),
+      ownerDocument: topDoc,
+    });
+    if (i === 0) emptyShadow.host = btn;
+    candidates.push(btn);
+
+    const icon = makeFakeEl({
+      tagName: 'svg',
+      attrs: { width: '18', height: '18' },
+      textContent: '',
+      rect: { left: 0, top: 0, width: 18, height: 18 },
+      onRectRead: () => {
+        smallSvgRectReads += 1;
+      },
+      ownerDocument: topDoc,
+    });
+    candidates.push(icon);
+  }
+
+  topDoc.querySelectorAll = (sel: string) => {
+    if (sel === '*') return candidates;
+    if (sel === 'p,span,div,li,td,th,label,h4,h5,h6' || sel === 'label' || sel === 'slot') return [];
+    return candidates;
+  };
+
+  const fakeWindow: Record<string, unknown> = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    getComputedStyle: topDoc.defaultView!.getComputedStyle,
+  };
+
+  const res = runObserveInProcess(topDoc, fakeWindow, 's-reg-zero', 60, 'NonMatchingTarget');
+  assert.equal(res.nodes.length, 0);
+  assert.equal(candidateClosestCalls, 0, 'Pre-filter must not call per-candidate el.closest("label")');
+  assert.equal(candidateSlotQueries, 0, 'Pre-filter must not call per-candidate el.querySelector("slot")');
+  assert.equal(shadowRootSlotQueryCalls, 0, 'Pre-filter must not call per-candidate el.shadowRoot.querySelector("slot")');
+  assert.equal(smallSvgRectReads, 0, 'Pre-filter must not call getBoundingClientRect() on small explicit-size <svg> icons');
+
+  // Source-level guardrail on the pre-filter block in OBSERVE_EXPRESSION
+  const pfStart = OBSERVE_EXPRESSION.indexOf('const bypassPreFilter =');
+  const pfEnd = OBSERVE_EXPRESSION.indexOf('const rawRect = el.getBoundingClientRect();');
+  assert.ok(pfStart >= 0 && pfEnd > pfStart, 'expected pre-filter block in OBSERVE_EXPRESSION');
+  const preFilterBlock = OBSERVE_EXPRESSION.slice(pfStart, pfEnd);
+  assert.equal(preFilterBlock.includes("el.closest('label')"), false);
+  assert.equal(preFilterBlock.includes("el.querySelector('slot')"), false);
+  assert.equal(preFilterBlock.includes("el.shadowRoot.querySelector('slot')"), false);
+  assert.ok(preFilterBlock.includes('labelDescendants.has(el)'));
+  assert.ok(preFilterBlock.includes('slotAncestors.has(el)'));
+  assert.ok(preFilterBlock.includes('shadowRootsWithSlots.has(el.shadowRoot)'));
 });

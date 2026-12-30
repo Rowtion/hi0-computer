@@ -376,6 +376,54 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
     : false;
   const sensitiveNameRe =
     /(^|[\\s_\\-./:])(pass(word|wd|code|phrase)?|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|cvv|cvc|otp|totp|pin)($|[\\s_\\-./:])/i;
+  let slotAncestors = null;
+  let shadowRootsWithSlots = null;
+  let labelDescendants = null;
+  let svgPxRe = null;
+  if (queryNeedle) {
+    slotAncestors = new Set();
+    shadowRootsWithSlots = new Set();
+    labelDescendants = new Set();
+    svgPxRe = /^\\s*(\\d+(?:\\.\\d+)?)\\s*(?:px)?\\s*$/i;
+    const hasShadowRootCtor = typeof ShadowRoot === 'function';
+    for (const scope of scopes) {
+      const root = scope.root;
+      if (!root || typeof root.querySelectorAll !== 'function') continue;
+      const isShadowScope = hasShadowRootCtor ? root instanceof ShadowRoot : Boolean(root.host);
+      if (isShadowScope) {
+        let slots = [];
+        try {
+          slots = root.querySelectorAll('slot');
+        } catch {}
+        if (slots.length > 0) {
+          shadowRootsWithSlots.add(root);
+          for (const slot of slots) {
+            let p = slot.parentElement;
+            while (p && !slotAncestors.has(p)) {
+              slotAncestors.add(p);
+              p = p.parentElement;
+            }
+          }
+        }
+      }
+      let labels = [];
+      try {
+        labels = root.querySelectorAll('label');
+      } catch {}
+      if (labels.length > 0) {
+        for (const lbl of labels) {
+          if (typeof lbl.querySelectorAll !== 'function') continue;
+          let descendants = [];
+          try {
+            descendants = lbl.querySelectorAll('*');
+          } catch {}
+          for (const d of descendants) {
+            labelDescendants.add(d);
+          }
+        }
+      }
+    }
+  }
   for (const entry of entries) {
     if (nodes.length >= limit) break;
     const el = entry.el;
@@ -386,6 +434,23 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
     let inputType;
     let role;
     if (queryNeedle) {
+      // Explicit-size SVG icon fast-path: skip SVGs whose numeric pixel HTML width/height
+      // attributes are strictly below the 80x50 chart threshold when no inline style exists.
+      // Narrow boundary: an external CSS stylesheet overriding small explicit HTML width/height
+      // attributes on a chart <svg> to >=80x50 without an inline style will be skipped here.
+      if (tag === 'svg' && !el.hasAttribute('style')) {
+        const wAttr = el.getAttribute('width');
+        const hAttr = el.getAttribute('height');
+        if (wAttr && hAttr) {
+          const wm = svgPxRe.exec(wAttr);
+          const hm = svgPxRe.exec(hAttr);
+          if (wm && hm) {
+            const sw = parseFloat(wm[1]);
+            const sh = parseFloat(hm[1]);
+            if (sw > 0 && sh > 0 && (sw < 80 || sh < 50)) continue;
+          }
+        }
+      }
       inputType = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : undefined;
       role = resolveDomRole(el, tag, inputType);
       const rawAriaLabel = el.getAttribute('aria-label');
@@ -396,13 +461,9 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
         queryMatchesRedacted ||
         Boolean(el.getAttribute('aria-labelledby')) ||
         (!hasAriaLabel && 'labels' in el && Boolean(el.labels && el.labels.length > 0)) ||
-        (!hasAriaLabel && typeof el.closest === 'function' && Boolean(el.closest('label'))) ||
-        (el.firstElementChild !== null &&
-          typeof el.querySelector === 'function' &&
-          Boolean(el.querySelector('slot'))) ||
-        (Boolean(el.shadowRoot) &&
-          typeof el.shadowRoot.querySelector === 'function' &&
-          Boolean(el.shadowRoot.querySelector('slot')));
+        (!hasAriaLabel && labelDescendants.has(el)) ||
+        slotAncestors.has(el) ||
+        (Boolean(el.shadowRoot) && shadowRootsWithSlots.has(el.shadowRoot));
       if (!bypassPreFilter) {
         let quickHayRaw = role || '';
         if (rawAriaLabel) quickHayRaw += ' ' + rawAriaLabel;
