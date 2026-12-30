@@ -1652,6 +1652,7 @@ export function createMcpRuntime(options: {
     explicitTargetId: string | undefined,
     cdpRoute: CdpRouteResolution,
     ctx: { app?: string; win?: { appId: string; title: string } },
+    prefetchedTargets?: readonly CdpTarget[],
   ): Promise<string | undefined> {
     if (explicitTargetId) return explicitTargetId;
     if (!hostBrowser?.shouldRouteDefaultCdp() && !canProbeVmCdpTargets()) return undefined;
@@ -1661,7 +1662,7 @@ export function createMcpRuntime(options: {
       Boolean(ctx.win?.appId?.toLowerCase().startsWith('chrome-')) ||
       Boolean(ctx.win?.title?.trim());
     if (!shouldResolve) return undefined;
-    const targets = await listCdpTargets(cdpRoute.cdpPort).catch(() => []);
+    const targets = prefetchedTargets ?? (await listCdpTargets(cdpRoute.cdpPort).catch(() => []));
     const picked = selectCdpTargetForApp(targets, {
       app: ctx.app,
       win: ctx.win,
@@ -1824,6 +1825,7 @@ export function createMcpRuntime(options: {
         w.height > 0 &&
         (scope === 'desktop' || !winKey || w.key === winKey),
     );
+    const pending: Array<{ w: (typeof wins)[number]; route: CdpRouteResolution }> = [];
     for (const w of wins) {
       if (hasInspectedSensitiveWindow(w.key, currentEpoch)) continue;
       const route = resolveCdpRoute(undefined, w);
@@ -1831,41 +1833,58 @@ export function createMcpRuntime(options: {
         recordWindowSensitiveRects(w.key, currentEpoch, []);
         continue;
       }
-      try {
-        const tid = await resolveCdpTargetId(undefined, route, { win: w });
-        const vpEval = await evalPageHelper<{
-          width?: number;
-          height?: number;
-          dpr?: number;
-          sensitiveRects?: RedactRect[];
-        }>(
-          SENSITIVE_RECTS_PROBE_HELPER_KEY,
-          SENSITIVE_RECTS_PROBE_EXPRESSION,
-          [false],
-          tid,
-          route.cdpPort,
-        );
-        const rawRects = Array.isArray(vpEval?.value?.sensitiveRects)
-          ? vpEval.value.sensitiveRects
-          : [];
-        const dpr =
-          typeof vpEval?.value?.dpr === 'number' && vpEval.value.dpr > 0 ? vpEval.value.dpr : 1;
-        const vpH = typeof vpEval?.value?.height === 'number' ? vpEval.value.height : 0;
-        const topChromeOffset =
-          vpH > 0 && w.height > vpH && w.height - vpH <= 140 ? w.height - vpH : 0;
-        const desktopRects: RedactRect[] = rawRects
-          .filter((r) => r && r.width > 0 && r.height > 0)
-          .map((r) => ({
-            x: Math.round(w.x + r.x / dpr),
-            y: Math.round(w.y + topChromeOffset + r.y / dpr),
-            width: Math.round(r.width / dpr),
-            height: Math.round(r.height / dpr),
-          }));
-        recordWindowSensitiveRects(w.key, currentEpoch, desktopRects);
-      } catch {
-        // Non-fatal if CDP target is not ready yet
-      }
+      pending.push({ w, route });
     }
+    if (pending.length === 0) return;
+
+    const targetsByPort = new Map<number | undefined, Promise<CdpTarget[]>>();
+    const getTargetsForPort = (cdpPort: number | undefined): Promise<CdpTarget[]> => {
+      let p = targetsByPort.get(cdpPort);
+      if (!p) {
+        p = listCdpTargets(cdpPort).catch(() => []);
+        targetsByPort.set(cdpPort, p);
+      }
+      return p;
+    };
+
+    let nextIdx = 0;
+    const runWorker = async (): Promise<void> => {
+      while (nextIdx < pending.length) {
+        const { w, route } = pending[nextIdx++]!;
+        try {
+          const prefetched = await getTargetsForPort(route.cdpPort);
+          const tid = await resolveCdpTargetId(undefined, route, { win: w }, prefetched);
+          const vpEval = await evalPageHelper<{
+            width?: number;
+            height?: number;
+            dpr?: number;
+            sensitiveRects?: RedactRect[];
+          }>(
+            SENSITIVE_RECTS_PROBE_HELPER_KEY,
+            SENSITIVE_RECTS_PROBE_EXPRESSION,
+            [false],
+            tid,
+            route.cdpPort,
+          );
+          const rawRects = Array.isArray(vpEval?.value?.sensitiveRects) ? vpEval.value.sensitiveRects : [];
+          const dpr = typeof vpEval?.value?.dpr === 'number' && vpEval.value.dpr > 0 ? vpEval.value.dpr : 1;
+          const vpH = typeof vpEval?.value?.height === 'number' ? vpEval.value.height : 0;
+          const topChromeOffset = vpH > 0 && w.height > vpH && w.height - vpH <= 140 ? w.height - vpH : 0;
+          const desktopRects: RedactRect[] = rawRects
+            .filter((r) => r && r.width > 0 && r.height > 0)
+            .map((r) => ({
+              x: Math.round(w.x + r.x / dpr),
+              y: Math.round(w.y + topChromeOffset + r.y / dpr),
+              width: Math.round(r.width / dpr),
+              height: Math.round(r.height / dpr),
+            }));
+          recordWindowSensitiveRects(w.key, currentEpoch, desktopRects);
+        } catch {
+          // Non-fatal if CDP target is not ready yet
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, pending.length) }, () => runWorker()));
   }
 
   async function saveOutPng(png: Buffer, saveAs: string): Promise<string> {
