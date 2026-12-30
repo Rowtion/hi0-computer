@@ -103,7 +103,10 @@ test('execShell: handles already-aborted AbortSignal immediately with exitCode 1
   }
 });
 
-test('execShell: escalates to SIGKILL when child ignores SIGTERM', async () => {
+test(
+  'execShell: escalates to SIGKILL when child ignores SIGTERM',
+  { skip: process.platform === 'win32' },
+  async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-exec-sigkill-'));
   try {
     const vm = new TestExecAppleDriver({ baseDataDir: dir });
@@ -365,6 +368,7 @@ test('AppleContainerVmDriver.ensureSystemStarted: handles localMode, already-run
   const fakeHome = join(dir, 'home');
   mkdirSync(fakeHome, { recursive: true });
   const prevHome = process.env.HOME;
+  const prevUserProfile = process.env.USERPROFILE;
   const prevFetch = globalThis.fetch;
 
   try {
@@ -395,6 +399,7 @@ test('AppleContainerVmDriver.ensureSystemStarted: handles localMode, already-run
 
     // 3. system status fails + preinstalled kernel exists -> uses --disable-kernel-install
     process.env.HOME = fakeHome;
+    process.env.USERPROFILE = fakeHome;
     const kernelDir = join(fakeHome, 'Library', 'Application Support', 'com.apple.container', 'kernels');
     mkdirSync(kernelDir, { recursive: true });
     writeFileSync(join(kernelDir, 'default.kernel-arm64'), 'stub-kernel');
@@ -444,6 +449,11 @@ test('AppleContainerVmDriver.ensureSystemStarted: handles localMode, already-run
       delete process.env.HOME;
     } else {
       process.env.HOME = prevHome;
+    }
+    if (prevUserProfile === undefined) {
+      delete process.env.USERPROFILE;
+    } else {
+      process.env.USERPROFILE = prevUserProfile;
     }
     globalThis.fetch = prevFetch;
     rmSync(dir, { recursive: true, force: true });

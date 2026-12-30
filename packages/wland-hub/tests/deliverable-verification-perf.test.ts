@@ -212,39 +212,43 @@ test('hi0_present verifies 4 HTML deliverables concurrently under bounded concur
         };
       },
     });
-    const present = getHi0PresentTool(host);
+    try {
+      const present = getHi0PresentTool(host);
 
-    // 4 HTML deliverables run concurrently (not serially)
-    const startedAt = Date.now();
-    const res4 = await present.execute(
-      {
-        outputs: files.slice(0, 4).map((f) => ({ path: `/workspace/out/${f}`, title: f })),
-        openOnStage: false,
-      },
-      TOOL_CTX,
-    );
-    const elapsed4 = Date.now() - startedAt;
-    assert.equal(typeof res4, 'string');
-    assert.equal(maxInFlight, 4, `Expected 4 concurrent verifications, saw ${maxInFlight}`);
-    assert.ok(
-      elapsed4 < perFileDelayMs * 3,
-      `Expected 4 concurrent verifications to complete much faster than serial (${elapsed4}ms vs ${perFileDelayMs * 4}ms)`,
-    );
+      // 4 HTML deliverables run concurrently (not serially)
+      const startedAt = Date.now();
+      const res4 = await present.execute(
+        {
+          outputs: files.slice(0, 4).map((f) => ({ path: `/workspace/out/${f}`, title: f })),
+          openOnStage: false,
+        },
+        TOOL_CTX,
+      );
+      const elapsed4 = Date.now() - startedAt;
+      assert.equal(typeof res4, 'string');
+      assert.equal(maxInFlight, 4, `Expected 4 concurrent verifications, saw ${maxInFlight}`);
+      assert.ok(
+        elapsed4 < perFileDelayMs * 3,
+        `Expected 4 concurrent verifications to complete much faster than serial (${elapsed4}ms vs ${perFileDelayMs * 4}ms)`,
+      );
 
-    // 6 HTML deliverables stay capped at concurrency 4
-    inFlight = 0;
-    maxInFlight = 0;
-    const res6 = await present.execute(
-      {
-        outputs: files.map((f) => ({ path: `/workspace/out/${f}`, title: f })),
-        openOnStage: false,
-      },
-      TOOL_CTX,
-    );
-    assert.equal(typeof res6, 'string');
-    assert.equal(maxInFlight, 4, `Expected concurrency cap of 4 for 6 items, saw ${maxInFlight}`);
+      // 6 HTML deliverables stay capped at concurrency 4
+      inFlight = 0;
+      maxInFlight = 0;
+      const res6 = await present.execute(
+        {
+          outputs: files.map((f) => ({ path: `/workspace/out/${f}`, title: f })),
+          openOnStage: false,
+        },
+        TOOL_CTX,
+      );
+      assert.equal(typeof res6, 'string');
+      assert.equal(maxInFlight, 4, `Expected concurrency cap of 4 for 6 items, saw ${maxInFlight}`);
+    } finally {
+      await host.close();
+    }
   } finally {
-    rmSync(baseDataDir, { recursive: true, force: true });
+    rmSync(baseDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -307,57 +311,61 @@ test('hi0_present preserves deterministic first-index error ordering and upfront
         };
       },
     });
-    const present = getHi0PresentTool(host);
+    try {
+      const present = getHi0PresentTool(host);
 
-    // 1. Index 0 fails slowly (70ms), index 1 fails quickly (5ms) -> must report index 0
-    const resOrder = (await present.execute(
-      {
-        outputs: [
-          { path: '/workspace/out/slow-fail.html', title: 'Slow' },
-          { path: '/workspace/out/fast-fail.html', title: 'Fast' },
-        ],
-        openOnStage: false,
-      },
-      TOOL_CTX,
-    )) as { isError?: boolean; text?: string };
-    assert.equal(resOrder.isError, true);
-    assert.match(resOrder.text ?? '', /^\[DELIVERABLE_RENDER_ERROR\].*slow-fail\.html/);
+      // 1. Index 0 fails slowly (70ms), index 1 fails quickly (5ms) -> must report index 0
+      const resOrder = (await present.execute(
+        {
+          outputs: [
+            { path: '/workspace/out/slow-fail.html', title: 'Slow' },
+            { path: '/workspace/out/fast-fail.html', title: 'Fast' },
+          ],
+          openOnStage: false,
+        },
+        TOOL_CTX,
+      )) as { isError?: boolean; text?: string };
+      assert.equal(resOrder.isError, true);
+      assert.match(resOrder.text ?? '', /^\[DELIVERABLE_RENDER_ERROR\].*slow-fail\.html/);
 
-    // 2. Index 0 is NOT_FOUND, index 1 is ACTION_BLOCKED -> must report index 0 [NOT_FOUND]
-    const resNotFoundFirst = (await present.execute(
-      {
-        outputs: [
-          { path: '/workspace/out/missing.html', title: 'Missing' },
-          { path: '/workspace/../../etc/passwd', title: 'Escape' },
-        ],
-        openOnStage: false,
-      },
-      TOOL_CTX,
-    )) as { isError?: boolean; text?: string };
-    assert.equal(resNotFoundFirst.isError, true);
-    assert.match(resNotFoundFirst.text ?? '', /^\[NOT_FOUND\].*missing\.html/);
+      // 2. Index 0 is NOT_FOUND, index 1 is ACTION_BLOCKED -> must report index 0 [NOT_FOUND]
+      const resNotFoundFirst = (await present.execute(
+        {
+          outputs: [
+            { path: '/workspace/out/missing.html', title: 'Missing' },
+            { path: '/workspace/../../etc/passwd', title: 'Escape' },
+          ],
+          openOnStage: false,
+        },
+        TOOL_CTX,
+      )) as { isError?: boolean; text?: string };
+      assert.equal(resNotFoundFirst.isError, true);
+      assert.match(resNotFoundFirst.text ?? '', /^\[NOT_FOUND\].*missing\.html/);
 
-    // 3. Index 0 is ACTION_BLOCKED, index 1 is valid HTML -> zero offscreen verification calls
-    offscreenCalls.length = 0;
-    const resBlockedFirst = (await present.execute(
-      {
-        outputs: [
-          { path: '/workspace/../../etc/passwd', title: 'Escape' },
-          { path: '/workspace/out/good.html', title: 'Good' },
-        ],
-        openOnStage: false,
-      },
-      TOOL_CTX,
-    )) as { isError?: boolean; text?: string };
-    assert.equal(resBlockedFirst.isError, true);
-    assert.match(resBlockedFirst.text ?? '', /^\[ACTION_BLOCKED\]/);
-    assert.deepEqual(
-      offscreenCalls,
-      [],
-      'No offscreen preview verification should run when an earlier item fails path confinement',
-    );
+      // 3. Index 0 is ACTION_BLOCKED, index 1 is valid HTML -> zero offscreen verification calls
+      offscreenCalls.length = 0;
+      const resBlockedFirst = (await present.execute(
+        {
+          outputs: [
+            { path: '/workspace/../../etc/passwd', title: 'Escape' },
+            { path: '/workspace/out/good.html', title: 'Good' },
+          ],
+          openOnStage: false,
+        },
+        TOOL_CTX,
+      )) as { isError?: boolean; text?: string };
+      assert.equal(resBlockedFirst.isError, true);
+      assert.match(resBlockedFirst.text ?? '', /^\[ACTION_BLOCKED\]/);
+      assert.deepEqual(
+        offscreenCalls,
+        [],
+        'No offscreen preview verification should run when an earlier item fails path confinement',
+      );
+    } finally {
+      await host.close();
+    }
   } finally {
-    rmSync(baseDataDir, { recursive: true, force: true });
+    rmSync(baseDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
