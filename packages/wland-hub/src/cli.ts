@@ -176,9 +176,6 @@ async function main() {
   // explicitly confirms inside the full-screen Hi0 Computer onboarding screen.
   if (bootstrap) {
     if (initialSpace.initialized || process.env.HI0_AUTO_BOOTSTRAP === '1') {
-      void cftInstaller?.ensureInstalled().catch((err) => {
-        console.warn('[hi0-hub] Chrome for Testing warmup warning:', (err as Error).message);
-      });
       bootstrap
         .start()
         .then((snap) => {

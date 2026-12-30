@@ -57,7 +57,7 @@ import {
   shutdownArtifactJsxWorker,
 } from './artifacts/index.js';
 import { computeHostArtifactStateDir } from './artifacts/artifact-store.js';
-import type { CftInstallerLike } from './cft-installer.js';
+import { isCftAutoInstallDisabled, type CftInstallerLike } from './cft-installer.js';
 import {
   computeExternalAgentIdleYieldMs,
   createControlCoordinator,
@@ -3933,8 +3933,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
         .catch((err) => {
           console.error('[hi0-hub] Unexpected runtime bootstrap rejection:', err);
         });
-      // Warm up pinned Chrome for Testing in parallel with container image bootstrap
-      void options.cftInstaller?.ensureInstalled().catch(() => null);
       sendJson(res, 200, { ok: true, bootstrap: options.bootstrap.getSnapshot() });
       return;
     }
@@ -6452,35 +6450,49 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const initialBootstrapSnapshot = options.bootstrap?.getSnapshot?.() ?? null;
   const isVmPausedForWarmup = (snapshot?: RuntimeBootstrapSnapshot | null): boolean =>
     Boolean(snapshot?.vmPaused) || Boolean(options.vm?.isPaused?.());
+  const isBootstrapReadyAndUnpaused = (snapshot?: RuntimeBootstrapSnapshot | null): boolean =>
+    Boolean(snapshot?.phase === 'ready' && snapshot.ready === true && !isVmPausedForWarmup(snapshot));
+  const initialBootstrapReadyAndUnpaused = isBootstrapReadyAndUnpaused(initialBootstrapSnapshot);
+  let cftWarmupTriggered = false;
+  const triggerCftWarmup = (): void => {
+    if (
+      cftWarmupTriggered ||
+      !options.cftInstaller ||
+      isCftAutoInstallDisabled() ||
+      Boolean(process.env.HI0_HOST_BROWSER_BIN?.trim()) ||
+      process.env.HI0_HOST_BROWSER_PREFER_SYSTEM === '1'
+    ) return;
+    cftWarmupTriggered = true;
+    const warn = (err: unknown): void => {
+      console.warn('[hi0-hub] Chrome for Testing warmup warning:', err instanceof Error ? err.message : String(err));
+    };
+    try { void options.cftInstaller.ensureInstalled().catch(warn); } catch (err) { warn(err); }
+  };
 
   const shouldWarmupCodeModeImmediately =
     !options.vm ||
     options.vm.localMode === true ||
-    (!isVmPausedForWarmup(initialBootstrapSnapshot) &&
-      (startupVmKnownRunning ||
-        (initialBootstrapSnapshot?.phase === 'ready' && initialBootstrapSnapshot.ready === true)));
+    initialBootstrapReadyAndUnpaused ||
+    (!isVmPausedForWarmup(initialBootstrapSnapshot) && startupVmKnownRunning);
 
   if (shouldWarmupCodeModeImmediately) {
     void getOrCreateCodeModeDispatcher()?.warmup();
   }
+  if (!options.bootstrap || initialBootstrapReadyAndUnpaused) {
+    triggerCftWarmup();
+  }
 
   let unsubscribeBootstrapWarmup: (() => void) | null = null;
   if (options.bootstrap && typeof options.bootstrap.subscribe === 'function') {
-    let lastReadyAndUnpaused = Boolean(
-      initialBootstrapSnapshot?.phase === 'ready' &&
-        initialBootstrapSnapshot.ready === true &&
-        !isVmPausedForWarmup(initialBootstrapSnapshot),
-    );
+    let lastReadyAndUnpaused = initialBootstrapReadyAndUnpaused;
     unsubscribeBootstrapWarmup = options.bootstrap.subscribe((snapshot) => {
       const wasReadyAndUnpaused = lastReadyAndUnpaused;
-      const nowReadyAndUnpaused =
-        snapshot.phase === 'ready' &&
-        snapshot.ready === true &&
-        !isVmPausedForWarmup(snapshot);
+      const nowReadyAndUnpaused = isBootstrapReadyAndUnpaused(snapshot);
       lastReadyAndUnpaused = nowReadyAndUnpaused;
       if (!wasReadyAndUnpaused && nowReadyAndUnpaused) {
         void getOrCreateCodeModeDispatcher()?.warmup();
         void options.vm?.warmupShellDispatcher?.();
+        triggerCftWarmup();
       }
     });
   }
