@@ -1,4 +1,4 @@
-import { collapseIntraCjkWhitespace, sanitizeLiveTranscriptText } from "@hi0/protocol";
+import { collapseIntraCjkWhitespace, sanitizeLiveTranscriptText, type VoiceBootstrapPhase } from "@hi0/protocol";
 import type { MutableRefObject } from "react";
 import { t, type LocaleId, type MessageKey } from "../i18n";
 import { appendViewerTokenToUrl } from "../lib/hub-auth";
@@ -90,6 +90,7 @@ export interface LiveVoiceDesktopSpawnedInfo {
 export interface UseLiveDuplexVoiceOptions {
   sessionId: string | null;
   configured: boolean;
+  bootstrapPhase?: VoiceBootstrapPhase;
   onOpenAgentSettings?: () => void;
   onDesktopSpawned?: (info: LiveVoiceDesktopSpawnedInfo) => void;
   preUnlockedAudioCtxRef?: MutableRefObject<AudioContext | null>;

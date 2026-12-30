@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
+import {
+  shouldUseBootstrapOnReconnect,
+  type VoiceBootstrapPhase,
+} from '../onboarding/voice-bootstrap-state';
 import { GeminiLiveWebRtcClient } from './gemini-live-webrtc-client';
 import {
   isLeadingZeroPcmChunk,
@@ -140,9 +144,11 @@ export function hasActiveLiveVoiceTakeoverResources(refs: {
 export function useLiveDuplexVoice(
   options: UseLiveDuplexVoiceOptions,
 ): UseLiveDuplexVoiceResult {
-  const { sessionId, configured, onOpenAgentSettings, onDesktopSpawned } = options;
+  const { sessionId, configured, bootstrapPhase, onOpenAgentSettings, onDesktopSpawned } = options;
   const onDesktopSpawnedRef = useRef(onDesktopSpawned);
   onDesktopSpawnedRef.current = onDesktopSpawned;
+  const bootstrapPhaseRef = useRef<VoiceBootstrapPhase | undefined>(bootstrapPhase);
+  bootstrapPhaseRef.current = bootstrapPhase;
   const { locale } = useI18n();
 
   const [status, setStatus] = useState<LiveVoiceStatus>('idle');
@@ -225,7 +231,8 @@ export function useLiveDuplexVoice(
   const internalPreUnlockedAudioCtxRef = useRef<AudioContext | null>(null);
   const preUnlockedAudioCtxRef =
     options.preUnlockedAudioCtxRef ?? internalPreUnlockedAudioCtxRef;
-  const bootstrapAudioReadySentEpochRef = useRef<number>(-1);
+  const bootstrapAudioReadySentWsRef = useRef<WebSocket | null>(null);
+  const bootstrapGreetingStartedRef = useRef<boolean>(false);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const micDisconnectCleanupRef = useRef<(() => void) | null>(null);
 
@@ -524,6 +531,9 @@ export function useLiveDuplexVoice(
     (isActive: boolean) => {
       if (!mountedRef.current) return;
       if (isActive) {
+        if (bootstrapActiveRef.current) {
+          bootstrapGreetingStartedRef.current = true;
+        }
         const hangupState: GracefulHangupState = {
           pending: pendingGracefulHangupRef.current,
           timer: gracefulHangupTimerRef.current,
@@ -796,6 +806,8 @@ export function useLiveDuplexVoice(
   const releaseAllResources = useCallback(
     (opts?: { closeAudioContext?: boolean; playStopChime?: boolean }) => {
       startEpochRef.current += 1;
+      bootstrapAudioReadySentWsRef.current = null;
+      bootstrapGreetingStartedRef.current = false;
       clearAssistantCaptionSync();
       if (transportSupervisorRef.current) {
         transportSupervisorRef.current.dispose();
@@ -1081,15 +1093,14 @@ export function useLiveDuplexVoice(
   }, [stopSilentlyForTakeover]);
 
   const maybeSendDeferredBootstrapAudioReady = useCallback((epoch: number): boolean => {
+    const sock = wsRef.current;
     if (
       epoch !== startEpochRef.current ||
       !mountedRef.current ||
-      bootstrapAudioReadySentEpochRef.current === epoch
+      !sock ||
+      sock.readyState !== WebSocket.OPEN ||
+      bootstrapAudioReadySentWsRef.current === sock
     ) {
-      return false;
-    }
-    const sock = wsRef.current;
-    if (!sock || sock.readyState !== WebSocket.OPEN) {
       return false;
     }
     const transport = transportModeRef.current;
@@ -1108,7 +1119,7 @@ export function useLiveDuplexVoice(
     }
     try {
       sock.send(JSON.stringify({ type: 'bootstrap.audio_ready' }));
-      bootstrapAudioReadySentEpochRef.current = epoch;
+      bootstrapAudioReadySentWsRef.current = sock;
       return true;
     } catch {
       return false;
@@ -1155,6 +1166,9 @@ export function useLiveDuplexVoice(
         return;
       }
       audioDiagRef.current.enqueuedChunks += 1;
+      if (bootstrapActiveRef.current) {
+        bootstrapGreetingStartedRef.current = true;
+      }
       // Detect real voiced speech onset (peak >= 0.004) to unlock audio-synced subtitle reveal
       let peak = 0;
       for (let i = 0; i < samples.length; i += 1) {
@@ -1246,6 +1260,7 @@ export function useLiveDuplexVoice(
       upstreamReadyRef.current = false;
       bootstrapActiveRef.current = isBootstrapStart;
       controlReconcilerRef.current?.setDesiredBootstrapActive(isBootstrapStart);
+      bootstrapGreetingStartedRef.current = false;
       silentModeRef.current = isSilentStart;
       setSilentMode(isSilentStart);
       if (isBootstrapStart) {
@@ -1609,6 +1624,17 @@ export function useLiveDuplexVoice(
         },
         onRetryDue: ({ attempt, maxRetries, reason }) => {
           if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
+          if (
+            bootstrapActiveRef.current &&
+            !shouldUseBootstrapOnReconnect({
+              bootstrapActive: bootstrapActiveRef.current,
+              bootstrapPhase: bootstrapPhaseRef.current,
+              greetingStarted: bootstrapGreetingStartedRef.current,
+            })
+          ) {
+            bootstrapActiveRef.current = false;
+            controlReconcilerRef.current?.completeBootstrap();
+          }
           // Never resurrect Live Voice silently in a hidden background tab after a disconnect/restart.
           if (
             typeof document !== 'undefined' &&
@@ -1680,6 +1706,17 @@ export function useLiveDuplexVoice(
           if (sentFallback) {
             supervisor.beginLiveReadyDeadline();
           } else {
+            if (
+              bootstrapActiveRef.current &&
+              !shouldUseBootstrapOnReconnect({
+                bootstrapActive: bootstrapActiveRef.current,
+                bootstrapPhase: bootstrapPhaseRef.current,
+                greetingStarted: bootstrapGreetingStartedRef.current,
+              })
+            ) {
+              bootstrapActiveRef.current = false;
+              controlReconcilerRef.current?.completeBootstrap();
+            }
             openLiveWebSocket('websocket');
           }
         }
@@ -1826,6 +1863,7 @@ export function useLiveDuplexVoice(
         }
 
         upstreamReadyRef.current = false;
+        bootstrapAudioReadySentWsRef.current = null;
         const stillInBootstrap = bootstrapActiveRef.current;
         const connectParams = controlReconcilerRef.current!.beginConnection({
           bootstrapActive: stillInBootstrap,
@@ -1860,7 +1898,7 @@ export function useLiveDuplexVoice(
           }
           if (bootstrapActiveRef.current && transportModeRef.current !== 'webrtc') {
             if (
-              bootstrapAudioReadySentEpochRef.current !== myEpoch &&
+              bootstrapAudioReadySentWsRef.current !== nextWs &&
               shouldSendBootstrapAudioReady({
                 bootstrapActive: bootstrapActiveRef.current,
                 transport: transportModeRef.current,
@@ -1872,7 +1910,7 @@ export function useLiveDuplexVoice(
               })
             ) {
               if (sendJsonSafe({ type: 'bootstrap.audio_ready' })) {
-                bootstrapAudioReadySentEpochRef.current = myEpoch;
+                bootstrapAudioReadySentWsRef.current = nextWs;
               }
             }
           }
@@ -2060,7 +2098,7 @@ export function useLiveDuplexVoice(
             reconcileControlState();
             sendClientAudioDiag('live_ready', `transport=${confirmedTransport}`);
             if (
-              bootstrapAudioReadySentEpochRef.current !== myEpoch &&
+              bootstrapAudioReadySentWsRef.current !== nextWs &&
               shouldSendBootstrapAudioReady({
                 bootstrapActive: bootstrapActiveRef.current,
                 transport: confirmedTransport,
@@ -2072,7 +2110,7 @@ export function useLiveDuplexVoice(
               })
             ) {
               if (sendJsonSafe({ type: 'bootstrap.audio_ready' })) {
-                bootstrapAudioReadySentEpochRef.current = myEpoch;
+                bootstrapAudioReadySentWsRef.current = nextWs;
               }
             }
             return;
@@ -2208,6 +2246,9 @@ export function useLiveDuplexVoice(
             // Keep full multi-sentence turn intact (900 display units ≈ ~500 CJK chars) so
             // LiveSubtitleOverlay rolls smoothly line-by-line instead of abruptly erasing earlier words.
             if (turnAssistantText || captionText || isFinal) {
+              if (bootstrapActiveRef.current) {
+                bootstrapGreetingStartedRef.current = true;
+              }
               scheduleSyncedAssistantCaption(nextState.queryId, {
                 assistantText: turnAssistantText || undefined,
                 captionText: captionText || undefined,
@@ -2224,6 +2265,9 @@ export function useLiveDuplexVoice(
             return;
           }
           case 'bootstrap.identity_saved': {
+            if (bootstrapActiveRef.current) {
+              bootstrapGreetingStartedRef.current = true;
+            }
             setBootstrapSignal((prev) => ({
               ...prev,
               identitySavedAt: Date.now(),
@@ -2231,6 +2275,9 @@ export function useLiveDuplexVoice(
             return;
           }
           case 'bootstrap.dawn_applied': {
+            if (bootstrapActiveRef.current) {
+              bootstrapGreetingStartedRef.current = true;
+            }
             setBootstrapSignal((prev) => ({
               ...prev,
               dawnAppliedAt: Date.now(),
@@ -2881,8 +2928,10 @@ export function useLiveDuplexVoice(
               isOutputCurrentlyActive() ? 'speaking' : prev === 'error' ? prev : 'listening',
             );
             if (renegotiated) return;
+            const currentSock = wsRef.current;
             if (
-              bootstrapAudioReadySentEpochRef.current !== myEpoch &&
+              currentSock !== null &&
+              bootstrapAudioReadySentWsRef.current !== currentSock &&
               shouldSendBootstrapAudioReady({
                 bootstrapActive: bootstrapActiveRef.current,
                 transport: transportModeRef.current,
@@ -2895,7 +2944,7 @@ export function useLiveDuplexVoice(
               })
             ) {
               if (sendJsonSafe({ type: 'bootstrap.audio_ready' })) {
-                bootstrapAudioReadySentEpochRef.current = myEpoch;
+                bootstrapAudioReadySentWsRef.current = currentSock;
               }
             }
             const bridge = webrtcPreRollBridgeRef.current;

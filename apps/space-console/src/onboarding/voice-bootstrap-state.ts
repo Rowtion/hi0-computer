@@ -331,6 +331,64 @@ export function shouldDismissDockedMissions(input: {
   return null;
 }
 
+type BootstrapVoiceToggleAction =
+  | 'open_settings'
+  | 'start_bootstrap_voice'
+  | 'start_normal_voice_and_complete_bootstrap'
+  | 'toggle_active_voice'
+  | 'delegate_normal_toggle';
+
+/**
+ * Phase- and configuration-aware decision helper for Spirit Orb voice toggles and
+ * voice-error Retry clicks:
+ * - Always routes to Agent Settings when `!configured` (even while onboarding bootstrap is active).
+ * - Outside bootstrap (`inactive`), delegates to normal Live Voice toggling.
+ * - While voice is inactive or in `silentMode` during bootstrap:
+ *   - Keeps `bootstrap: true` only during pre-greeting Act 1 (`abyss` with `!bootstrapGreetingStarted`).
+ *   - Starts normal Live Voice (`bootstrap: false`) and completes bootstrap during `revealing`,
+ *     `docked_missions`, or post-greeting `abyss`.
+ * - When voice is already active and audible during bootstrap, toggles active voice cleanly.
+ */
+export function resolveBootstrapVoiceToggleAction(input: {
+  configured: boolean;
+  bootstrapPhase: VoiceBootstrapPhase;
+  liveVoiceActive: boolean;
+  silentMode: boolean;
+  bootstrapGreetingStarted: boolean;
+}): BootstrapVoiceToggleAction {
+  if (!input.configured) {
+    return 'open_settings';
+  }
+  if (input.bootstrapPhase === 'inactive') {
+    return 'delegate_normal_toggle';
+  }
+  if (!input.liveVoiceActive || input.silentMode) {
+    if (input.bootstrapPhase === 'abyss' && !input.bootstrapGreetingStarted) {
+      return 'start_bootstrap_voice';
+    }
+    return 'start_normal_voice_and_complete_bootstrap';
+  }
+  return 'toggle_active_voice';
+}
+
+/**
+ * Determines whether an automatic WebSocket reconnect (`onRetryDue`) during onboarding
+ * bootstrap should keep `?bootstrap=1` or downgrade to normal Live Voice (`bootstrap: false`)
+ * so the Hub never replays the Act 1 awakening greeting.
+ */
+export function shouldUseBootstrapOnReconnect(input: {
+  bootstrapActive: boolean;
+  bootstrapPhase?: VoiceBootstrapPhase;
+  greetingStarted: boolean;
+}): boolean {
+  if (!input.bootstrapActive) return false;
+  if (input.greetingStarted) return false;
+  if (input.bootstrapPhase !== undefined && input.bootstrapPhase !== 'abyss') {
+    return false;
+  }
+  return true;
+}
+
 interface BootstrapMissionSpec {
   readonly id: 'earnings' | 'hn' | 'briefing';
   readonly labelKey: MessageKey;

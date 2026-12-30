@@ -1,4 +1,5 @@
 import './live-voice-overlays.css';
+import type { VoiceBootstrapPhase } from '@hi0/protocol';
 import { useEffect, useRef, type MutableRefObject } from 'react';
 import { LiveSubtitleOverlay, type LiveSubtitleOverlayProps } from './LiveSubtitleOverlay';
 import {
@@ -62,6 +63,7 @@ export interface LiveVoiceRuntimeController {
 export interface LiveVoiceRuntimeBridgeProps {
   sessionId: string | null;
   configured: boolean;
+  bootstrapPhase?: VoiceBootstrapPhase;
   onOpenAgentSettings?: () => void;
   onDesktopSpawned?: (info: LiveVoiceDesktopSpawnedInfo) => void;
   controllerRef: MutableRefObject<LiveVoiceRuntimeController | null>;
@@ -85,6 +87,7 @@ export interface LiveVoiceRuntimeBridgeProps {
 export function LiveVoiceRuntimeBridge({
   sessionId,
   configured,
+  bootstrapPhase,
   onOpenAgentSettings,
   onDesktopSpawned,
   controllerRef,
@@ -100,6 +103,7 @@ export function LiveVoiceRuntimeBridge({
   const liveVoice = useLiveDuplexVoice({
     sessionId,
     configured,
+    bootstrapPhase,
     onOpenAgentSettings,
     onDesktopSpawned,
     preUnlockedAudioCtxRef,
