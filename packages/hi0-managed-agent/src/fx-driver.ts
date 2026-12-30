@@ -1919,14 +1919,37 @@ export class ManagedFxDriver {
       resolve: (v: { messageId: string }) => void;
       reject: (e: unknown) => void;
     }> = [];
+    let lateSteerClosed = false;
+    let lateSteerClosedError: unknown = undefined;
+    const rejectBufferedSteers = (err: unknown): void => {
+      if (!lateSteerClosed) {
+        lateSteerClosed = true;
+        lateSteerClosedError = err;
+      }
+      if (lateSteerBuffer.length === 0) {
+        return;
+      }
+      const pending = lateSteerBuffer;
+      lateSteerBuffer = [];
+      for (const pendingSteer of pending) {
+        pendingSteer.reject(lateSteerClosedError);
+      }
+    };
     const placeholderSession = {
       steer: (input: FxSessionPromptInput, opts?: { messageId?: string }) =>
         new Promise<{ messageId: string }>((resolve, reject) => {
+          if (lateSteerClosed) {
+            reject(lateSteerClosedError);
+            return;
+          }
           const textVal = typeof input === 'string' ? input : '';
           lateSteerBuffer.push({ text: textVal, messageId: opts?.messageId, resolve, reject });
         }),
       cancel: async () => {
         abortController.abort();
+        rejectBufferedSteers(
+          new Error('Active turn was cancelled before steering could be delivered.'),
+        );
       },
     } as unknown as FxSession;
 
@@ -1962,16 +1985,24 @@ export class ManagedFxDriver {
         lateSteerBuffer = [];
         return buffered;
       });
+      if (lateSteerBuffer.length > 0) {
+        const reason =
+          outcome.error ||
+          (outcome.stopReason === 'cancelled'
+            ? 'Active turn was cancelled before steering could be delivered.'
+            : `Active turn ended (${outcome.stopReason}) before steering could be delivered.`);
+        rejectBufferedSteers(new Error(reason));
+      }
       resolveRun(outcome);
       return outcome;
     } catch (err) {
-      for (const pendingSteer of lateSteerBuffer) {
-        pendingSteer.reject(err);
-      }
-      lateSteerBuffer = [];
+      rejectBufferedSteers(err);
       rejectRun(err);
       throw err;
     } finally {
+      rejectBufferedSteers(
+        new Error('Active turn exited before steering could be delivered.'),
+      );
       this.activeTurnIds.delete(params.sessionId);
       if (this.activeRuns.get(params.sessionId) === runRecord) {
         this.activeRuns.delete(params.sessionId);
