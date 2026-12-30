@@ -24,9 +24,16 @@ import type { AddressInfo } from 'node:net';
 import { extname, join, resolve } from 'node:path';
 import { pipeline, Transform } from 'node:stream';
 import {
+  buildWorkspacePreviewHeaders,
+  isTextHtmlMimeType,
+} from '@hi0/protocol/artifact-http-policy';
+import {
+  matchOfflineArtifactLibPathname,
+  serveOfflineArtifactLib,
+} from './artifacts/artifact-http-responder.js';
+import {
   COMPAT_ARTIFACT_LIBS_PREFIX,
   HI0_ARTIFACT_LIBS_PREFIX,
-  readArtifactLib,
 } from './artifacts/artifact-libs.js';
 import { listenServerSafely } from './emitter-lifecycle.js';
 import { isLoopbackRemoteAddress } from './network-blocklist.js';
@@ -108,24 +115,6 @@ const SPACE_PREVIEW_MIME_TYPES: Readonly<Record<string, string>> = {
   '.ogg': 'audio/ogg',
   '.wav': 'audio/wav',
 };
-
-function normalizeBaseMimeType(mimeType: string): string {
-  return (mimeType.split(';', 1)[0] ?? '').trim().toLowerCase();
-}
-
-function isTextHtmlMimeType(mimeType: string): boolean {
-  return normalizeBaseMimeType(mimeType) === 'text/html';
-}
-
-function isHtmlOrXhtmlMimeType(mimeType: string): boolean {
-  const base = normalizeBaseMimeType(mimeType);
-  return base === 'text/html' || base === 'application/xhtml+xml';
-}
-
-function isActiveXmlOrSvgMimeType(mimeType: string): boolean {
-  const base = normalizeBaseMimeType(mimeType);
-  return base === 'image/svg+xml' || base === 'application/xml';
-}
 
 const BLOCKED_SENSITIVE_BASENAMES = new Set([
   'credentials.json',
@@ -827,18 +816,6 @@ export function createWorkspacePreviewController(
   const isNewTabPathname = (rawPathname: string): boolean =>
     rawPathname === SPACE_PREVIEW_NEW_TAB_PATH;
 
-  const isOfflineLibPathname = (rawPathname: string): { prefix: string; name: string } | null => {
-    for (const prefix of [HI0_ARTIFACT_LIBS_PREFIX, COMPAT_ARTIFACT_LIBS_PREFIX]) {
-      if (rawPathname.startsWith(prefix)) {
-        const name = rawPathname.slice(prefix.length);
-        if (name && !name.includes('/') && !name.includes('\\')) {
-          return { prefix, name };
-        }
-      }
-    }
-    return null;
-  };
-
   const parseAndVerifyRawPreviewPathname = (
     rawPathname: string,
   ):
@@ -850,7 +827,7 @@ export function createWorkspacePreviewController(
     if (isNewTabPathname(rawPathname)) {
       return { ok: true, kind: 'new-tab' };
     }
-    if (isOfflineLibPathname(rawPathname)) {
+    if (matchOfflineArtifactLibPathname(rawPathname)) {
       return { ok: true, kind: 'lib' };
     }
     if (options.isAllowedArtifactPathname?.(rawPathname)) {
@@ -1074,34 +1051,8 @@ export function createWorkspacePreviewController(
         return;
       }
 
-      const extraAncestors = (options.getAllowedFrameAncestors?.() ?? [])
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0 && !/[\r\n;'"<>]/.test(s));
-      const frameAncestorsList = [
-        "'self'",
-        'http://127.0.0.1:*',
-        'http://localhost:*',
-        ...extraAncestors,
-      ].join(' ');
       const isTextHtmlResponse = isTextHtmlMimeType(resolved.mimeType);
-      const isHtmlOrXhtmlResponse = isHtmlOrXhtmlMimeType(resolved.mimeType);
-      const isActiveXmlOrSvgResponse = isActiveXmlOrSvgMimeType(resolved.mimeType);
       const previewSelfOrigin = boundPort !== null ? `http://127.0.0.1:${boundPort}` : "'self'";
-      // Security Gate (P1-S5): Confine HTML/XHTML previews strictly to the isolated preview origin
-      // (blocking host internet egress exfiltration while allowing inline scripts + local assets in opaque sandboxed iframes),
-      // and block embedded script execution + network egress on active SVG/XML documents.
-      let cspHeader: string | null = null;
-      if (isHtmlOrXhtmlResponse) {
-        cspHeader = `default-src ${previewSelfOrigin} data: blob:; script-src 'unsafe-inline' ${previewSelfOrigin} blob:; style-src 'unsafe-inline' ${previewSelfOrigin}; img-src ${previewSelfOrigin} data: blob:; font-src ${previewSelfOrigin} data:; media-src ${previewSelfOrigin} data: blob:; connect-src ${previewSelfOrigin}; form-action 'none'; object-src 'none'; base-uri 'self'; frame-ancestors ${frameAncestorsList}`;
-      } else if (isActiveXmlOrSvgResponse) {
-        const activeXmlSvgBaseCsp = `default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src ${previewSelfOrigin} data: blob:; font-src ${previewSelfOrigin} data:; connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'`;
-        cspHeader =
-          extraAncestors.length > 0
-            ? `${activeXmlSvgBaseCsp}; frame-ancestors ${frameAncestorsList}`
-            : activeXmlSvgBaseCsp;
-      } else if (extraAncestors.length > 0) {
-        cspHeader = `frame-ancestors ${frameAncestorsList}`;
-      }
 
       // Restrict QuickLook escape bridge injection to text/html only; appending a trailing <script>
       // after </html> would break strict XML parsing for application/xhtml+xml documents.
@@ -1110,19 +1061,20 @@ export function createWorkspacePreviewController(
       const responseLength =
         file.size + (injectQuickLookEscapeBridge ? QUICKLOOK_ESCAPE_BRIDGE_BUF.byteLength : 0);
 
-      res.writeHead(200, {
-        'Content-Type': resolved.mimeType,
-        'Content-Length': String(responseLength),
-        'X-Content-Type-Options': 'nosniff',
-        'Cache-Control': 'no-store',
-        'Referrer-Policy': 'no-referrer',
-        // Sandboxed Quick Look iframes omit `allow-same-origin` (opaque `null` origin),
-        // so sibling assets (images/CSS/JS/modules) require `cross-origin` CORP and ACAO `*` on this isolated preview port.
-        'Cross-Origin-Resource-Policy': 'cross-origin',
-        'Access-Control-Allow-Origin': '*',
-        ...(cspHeader ? { 'Content-Security-Policy': cspHeader } : {}),
-        'X-Robots-Tag': 'noindex',
-      });
+      // Security Gate (P1-S5): Confine HTML/XHTML previews strictly to the isolated preview origin
+      // (blocking host internet egress exfiltration while allowing inline scripts + local assets in opaque sandboxed iframes),
+      // and block embedded script execution + network egress on active SVG/XML documents.
+      // Sandboxed Quick Look iframes omit `allow-same-origin` (opaque `null` origin),
+      // so sibling assets (images/CSS/JS/modules) require `cross-origin` CORP and ACAO `*` on this isolated preview port.
+      res.writeHead(
+        200,
+        buildWorkspacePreviewHeaders({
+          mimeType: resolved.mimeType,
+          contentLength: responseLength,
+          previewSelfOrigin,
+          extraFrameAncestors: options.getAllowedFrameAncestors?.(),
+        }),
+      );
       if (method === 'HEAD' || !handleToClose) {
         if (injectQuickLookEscapeBridge) {
           res.end(QUICKLOOK_ESCAPE_BRIDGE_BUF);
@@ -1175,29 +1127,14 @@ export function createWorkspacePreviewController(
     const rawOrigin = req.headers.origin;
 
     // 1. Offline bundled Artifact frontend libraries (`/__hi0_libs/*` and `/a/_libs/*`)
-    const libHit = rawPathname ? isOfflineLibPathname(rawPathname) : null;
-    if (libHit) {
-      if (method !== 'GET' && method !== 'HEAD') {
-        sendPreviewError(req, res, 405, 'Method not allowed', { Allow: 'GET, HEAD' });
-        return true;
-      }
-      const libRes = readArtifactLib(libHit.name, libHit.prefix);
-      if (!libRes) {
-        sendPreviewError(req, res, 404, 'Library not found');
-        return true;
-      }
-      res.writeHead(200, {
-        'Content-Type': libRes.contentType,
-        'Content-Length': String(libRes.data.byteLength),
-        'X-Content-Type-Options': 'nosniff',
-        'Cache-Control': libRes.cacheable ? 'public, max-age=31536000, immutable' : 'no-store',
-        'Referrer-Policy': 'no-referrer',
-        'Cross-Origin-Resource-Policy': 'cross-origin',
-        'Access-Control-Allow-Origin': '*',
-        'Content-Security-Policy': "sandbox; default-src 'none'",
-      });
-      if (method === 'HEAD') res.end();
-      else res.end(libRes.data);
+    if (
+      rawPathname &&
+      serveOfflineArtifactLib(req, res, rawPathname, {
+        onMethodNotAllowed: (r) =>
+          sendPreviewError(req, r, 405, 'Method not allowed', { Allow: 'GET, HEAD' }),
+        onNotFound: (r) => sendPreviewError(req, r, 404, 'Library not found'),
+      })
+    ) {
       return true;
     }
 

@@ -1,24 +1,27 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { posix } from 'node:path';
-import { pipeline } from 'node:stream';
+import { buildLocalArtifactHeaders } from '@hi0/protocol/artifact-http-policy';
 import { lookupArtifactMime } from '@hi0/protocol/artifact-mime';
 import {
   createRequestAbortScope,
   ManagedSseRegistry,
-  pipeFileToResponse,
   type ManagedSseStream,
   type RequestAbortScope,
 } from '../http-stream-lifecycle.js';
 import { ArtifactAssetError, isValidAssetId, type ArtifactAssetManager } from './artifact-assets.js';
 import type { ArtifactBackendSupervisor } from './artifact-backend-supervisor.js';
 import { ArtifactDbError, type ArtifactDbBatchOp, type ArtifactDbManager, type ArtifactDbQuery, type ArtifactDbTxReadCheck } from './artifact-db.js';
-import { isTranspilableArtifactScript, transformArtifactScriptAsync } from './artifact-jsx.js';
 import {
-  ARTIFACT_REFERENCE_ALIAS,
+  serveArtifactBlobResponse,
+  serveStaticArtifactFile,
+  serveTranspiledArtifactScript,
+  TranspiledArtifactScriptCache,
+  tryServeArtifactMarkdownNegotiation,
+} from './artifact-http-responder.js';
+import { isTranspilableArtifactScript } from './artifact-jsx.js';
+import {
   ARTIFACT_REFERENCE_FILE,
-  acceptsMarkdown,
   injectAgentReferenceMetadataIntoHtml,
-  sendArtifactMarkdownResponse,
   type ResolvedAgentReference,
 } from './artifact-reference.js';
 import { injectArtifactRuntime } from './artifact-runtime-client.js';
@@ -149,20 +152,6 @@ function sanitizeSelfPublishFileSpec(
   };
 }
 
-function normalizeBaseMimeType(mimeType: string): string {
-  return (mimeType.split(';', 1)[0] ?? '').trim().toLowerCase();
-}
-
-function isActiveXmlOrSvgMimeType(mimeType: string): boolean {
-  const base = normalizeBaseMimeType(mimeType);
-  return (
-    base === 'image/svg+xml' ||
-    base === 'application/xml' ||
-    base === 'application/xhtml+xml' ||
-    base === 'text/xml'
-  );
-}
-
 function sendJsonResponse(
   res: ServerResponse,
   status: number,
@@ -229,7 +218,7 @@ export class ArtifactHttpController {
   private readonly sseRegistry = new ManagedSseRegistry();
   private readonly sseStreams = new Map<string, Set<ManagedSseStream>>();
   private readonly activeAbortScopes = new Set<RequestAbortScope>();
-  private readonly transpiledScriptCache = new Map<string, Buffer>();
+  private readonly transpiledScriptCache = new TranspiledArtifactScriptCache();
 
   constructor(deps: ArtifactHttpHandlerDeps) {
     this.deps = deps;
@@ -359,64 +348,20 @@ export class ArtifactHttpController {
     res: ServerResponse,
     assetId: string,
   ): Promise<void> {
-    const method = (req.method ?? 'GET').toUpperCase();
-    if (method !== 'GET' && method !== 'HEAD') {
-      sendJsonResponse(res, 405, { ok: false, error: 'Method not allowed' });
-      return;
-    }
     const hostSubMatch = /^([a-z2-7]{26})\.a\.localhost(?::\d+)?$/i.exec(
       String(req.headers.host ?? '').trim(),
     );
     const restrictToArtifactId = hostSubMatch ? hostSubMatch[1]!.toLowerCase() : undefined;
     const resolved = this.deps.assets.resolveBlob(assetId, restrictToArtifactId);
-    if (!resolved) {
-      sendJsonResponse(res, 404, { ok: false, error: 'Asset not found' });
-      return;
-    }
-    const baseHeaders: Record<string, string> = {
-      'Content-Type': resolved.meta.contentType,
-      'Accept-Ranges': 'bytes',
-      'Access-Control-Allow-Origin': '*',
-      'Cross-Origin-Resource-Policy': 'cross-origin',
-      'X-Content-Type-Options': 'nosniff',
-      'Referrer-Policy': 'no-referrer',
-      'Cache-Control': 'public, max-age=31536000, immutable',
-    };
-    if (resolved.meta.contentType !== 'application/pdf') {
-      baseHeaders['Content-Security-Policy'] = "sandbox; default-src 'none'";
-    }
-
-    const streamed = await pipeFileToResponse(resolved.absPath, res, {
-      method,
-      headers: baseHeaders,
-      rangeHeader: typeof req.headers.range === 'string' ? req.headers.range : undefined,
-    });
-    if (!streamed.ok) {
-      if (streamed.code === 'not_found') {
-        sendJsonResponse(res, 404, { ok: false, error: 'Asset not found' });
-      } else {
-        throw streamed.error;
-      }
-    }
-  }
-
-  private sendAgentReferenceResponse(
-    method: string,
-    res: ServerResponse,
-    ref: { id: string; version?: number },
-    resolved: ResolvedAgentReference,
-  ): void {
-    sendArtifactMarkdownResponse(res, method, resolved, {
-      cacheControl: ref.version ? 'public, max-age=31536000, immutable' : 'no-cache',
-      vary: 'Accept, Sec-Fetch-Mode',
-      corsOrigin: '*',
-      etag: `"${ref.id}-v${resolved.version}-md"`,
-      securityHeaders: {
-        'X-Content-Type-Options': 'nosniff',
-        'Referrer-Policy': 'no-referrer',
-        'Cross-Origin-Resource-Policy': 'cross-origin',
+    await serveArtifactBlobResponse(
+      req,
+      res,
+      resolved ? { absPath: resolved.absPath, contentType: resolved.meta.contentType } : null,
+      {
+        onMethodNotAllowed: (r) => sendJsonResponse(r, 405, { ok: false, error: 'Method not allowed' }),
+        onNotFound: (r) => sendJsonResponse(r, 404, { ok: false, error: 'Asset not found' }),
       },
-    });
+    );
   }
 
   private async handleArtifactFile(
@@ -432,20 +377,27 @@ export class ArtifactHttpController {
       return;
     }
 
-    const lowerRel = relPath.toLowerCase();
     // Dual-Surface B-side endpoints: explicit `/agent.md` or `/reference.md`, OR `Accept: text/markdown` on entry HTML
     if (
-      this.deps.getAgentReference &&
-      (lowerRel === ARTIFACT_REFERENCE_FILE ||
-        lowerRel === ARTIFACT_REFERENCE_ALIAS ||
-        (relPath === ARTIFACT_PAGE_FILE && acceptsMarkdown(req.headers.accept)))
+      tryServeArtifactMarkdownNegotiation(req, res, {
+        relPath,
+        getAgentReference: this.deps.getAgentReference
+          ? () => this.deps.getAgentReference!(ref.id, ref.version)
+          : undefined,
+        buildHeaderOptions: (resolvedRef) => ({
+          cacheControl: ref.version ? 'public, max-age=31536000, immutable' : 'no-cache',
+          vary: 'Accept, Sec-Fetch-Mode',
+          corsOrigin: '*',
+          etag: `"${ref.id}-v${resolvedRef.version}-md"`,
+          securityHeaders: {
+            'X-Content-Type-Options': 'nosniff',
+            'Referrer-Policy': 'no-referrer',
+            'Cross-Origin-Resource-Policy': 'cross-origin',
+          },
+        }),
+        onNotFound: (r) => sendJsonResponse(r, 404, { ok: false, error: 'Artifact not found' }),
+      })
     ) {
-      const resolvedRef = this.deps.getAgentReference(ref.id, ref.version);
-      if (!resolvedRef) {
-        sendJsonResponse(res, 404, { ok: false, error: 'Artifact not found' });
-        return;
-      }
-      this.sendAgentReferenceResponse(method, res, ref, resolvedRef);
       return;
     }
 
@@ -455,42 +407,35 @@ export class ArtifactHttpController {
       return;
     }
 
-    let streamOwnsHandle = false;
+    let handleTransferred = false;
     try {
       const previewOrigin = this.deps.getPreviewOrigin() ?? "'self'";
-      const extraAncestors = (this.deps.getAllowedFrameAncestors?.() ?? [])
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0 && !/[\r\n;'"<>]/.test(s));
-      const frameAncestors = ["'self'", 'http://127.0.0.1:*', 'http://localhost:*', ...extraAncestors].join(' ');
-
+      const extraAncestors = this.deps.getAllowedFrameAncestors?.();
       const docOrigin = url.origin && url.origin !== 'null' ? url.origin : previewOrigin;
       const originSrc = docOrigin === "'self'" ? "'self'" : `'self' ${docOrigin}`;
+      const cacheControl = ref.version ? 'public, max-age=31536000, immutable' : 'no-cache';
+      const etag = `"${ref.id}-v${resolved.version.n}"`;
 
+      const lowerRel = relPath.toLowerCase();
       const isHtml =
         relPath === ARTIFACT_PAGE_FILE ||
         lowerRel.endsWith('.html') ||
         lowerRel.endsWith('.htm');
 
-      const buildHeaders = (contentType: string, contentLength: number): Record<string, string> => {
-        const headers: Record<string, string> = {
-          'Content-Type': contentType,
-          'Content-Length': String(contentLength),
-          'X-Content-Type-Options': 'nosniff',
-          'Referrer-Policy': 'no-referrer',
-          'Cross-Origin-Resource-Policy': 'cross-origin',
-          'Access-Control-Allow-Origin': '*',
-          'Vary': 'Accept, Sec-Fetch-Mode',
-          'Cache-Control': ref.version ? 'public, max-age=31536000, immutable' : 'no-cache',
-          'ETag': `"${ref.id}-v${resolved.version.n}"`,
-        };
-        if (isActiveXmlOrSvgMimeType(contentType)) {
-          headers['Content-Security-Policy'] =
-            `default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src ${originSrc} data: blob:; font-src ${originSrc} data:; connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'; frame-ancestors ${frameAncestors}`;
-        } else if (extraAncestors.length > 0) {
-          headers['Content-Security-Policy'] = `frame-ancestors ${frameAncestors}`;
-        }
-        return headers;
-      };
+      const buildHeaders = (
+        contentType: string,
+        contentLength: number,
+        htmlOverride?: boolean,
+      ): Record<string, string> =>
+        buildLocalArtifactHeaders({
+          contentType,
+          contentLength,
+          isHtml: htmlOverride,
+          originSrc,
+          extraFrameAncestors: extraAncestors,
+          cacheControl,
+          etag,
+        });
 
       if (isHtml) {
         let htmlOut = await resolved.handle.readFile({ encoding: 'utf8' });
@@ -522,10 +467,7 @@ export class ArtifactHttpController {
           });
         }
         const payloadBuf = Buffer.from(htmlOut, 'utf8');
-        const headers = buildHeaders('text/html; charset=utf-8', payloadBuf.byteLength);
-        headers['Content-Security-Policy'] =
-          `default-src ${originSrc} data: blob:; script-src 'unsafe-inline' 'wasm-unsafe-eval' ${originSrc} blob:; worker-src ${originSrc} blob:; style-src 'unsafe-inline' ${originSrc}; img-src ${originSrc} data: blob:; font-src ${originSrc} data:; media-src ${originSrc} data: blob:; connect-src ${originSrc} data: blob:; object-src 'none'; base-uri 'self'; frame-ancestors ${frameAncestors}`;
-        headers['Permissions-Policy'] = 'fullscreen=*, autoplay=*, clipboard-write=*';
+        const headers = buildHeaders('text/html; charset=utf-8', payloadBuf.byteLength, true);
 
         res.writeHead(200, headers);
         if (method === 'HEAD') res.end();
@@ -534,47 +476,26 @@ export class ArtifactHttpController {
       }
 
       if (isTranspilableArtifactScript(relPath) && url.searchParams.get('raw') !== '1') {
-        const cacheKey = `${ref.id}@${resolved.version.n}:${relPath}`;
-        let payloadBuf = this.transpiledScriptCache.get(cacheKey);
-        if (payloadBuf) {
-          this.transpiledScriptCache.delete(cacheKey);
-          this.transpiledScriptCache.set(cacheKey, payloadBuf);
-        } else {
-          const sourceText = await resolved.handle.readFile({ encoding: 'utf8' });
-          const compiled = await transformArtifactScriptAsync(relPath, sourceText);
-          if (!compiled.ok) {
-            sendJsonResponse(res, 422, { ok: false, error: compiled.error });
-            return;
-          }
-          payloadBuf = Buffer.from(compiled.code, 'utf8');
-          if (this.transpiledScriptCache.size >= 128) {
-            const oldestKey = this.transpiledScriptCache.keys().next().value;
-            if (oldestKey !== undefined) this.transpiledScriptCache.delete(oldestKey);
-          }
-          this.transpiledScriptCache.set(cacheKey, payloadBuf);
-        }
-        const headers = buildHeaders('text/javascript; charset=utf-8', payloadBuf.byteLength);
-        res.writeHead(200, headers);
-        if (method === 'HEAD') res.end();
-        else res.end(payloadBuf);
+        await serveTranspiledArtifactScript(req, res, {
+          handle: resolved.handle,
+          relPath,
+          cacheKey: `${ref.id}@${resolved.version.n}:${relPath}`,
+          cache: this.transpiledScriptCache,
+          buildHeaders: (ct, len) => buildHeaders(ct, len, false),
+          onCompileError: (r, error) => sendJsonResponse(r, 422, { ok: false, error }),
+        });
         return;
       }
 
-      const headers = buildHeaders(lookupArtifactMime(relPath), resolved.size);
-      res.writeHead(200, headers);
-      if (method === 'HEAD') {
-        res.end();
-        return;
-      }
-      const stream = resolved.handle.createReadStream({ autoClose: true });
-      streamOwnsHandle = true;
-      pipeline(stream, res, (err) => {
-        if (err && !res.destroyed) {
-          res.destroy();
-        }
+      const headers = buildHeaders(lookupArtifactMime(relPath), resolved.size, false);
+      handleTransferred = true;
+      await serveStaticArtifactFile(req, res, {
+        handle: resolved.handle,
+        headers,
+        onNotFound: (r) => sendJsonResponse(r, 404, { ok: false, error: 'Artifact file not found' }),
       });
     } finally {
-      if (!streamOwnsHandle) {
+      if (!handleTransferred) {
         await resolved.handle.close().catch(() => {});
       }
     }

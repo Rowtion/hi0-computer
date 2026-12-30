@@ -1,5 +1,4 @@
 import { randomBytes } from 'node:crypto';
-import { createReadStream, statSync } from 'node:fs';
 import {
   createServer,
   type IncomingMessage,
@@ -8,7 +7,7 @@ import {
 } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { networkInterfaces } from 'node:os';
-import { pipeline } from 'node:stream';
+import { buildLanArtifactPageHeaders } from '@hi0/protocol/artifact-http-policy';
 import { lookupArtifactMime } from '@hi0/protocol/artifact-mime';
 import { listenServerSafely } from '../emitter-lifecycle.js';
 import {
@@ -18,12 +17,15 @@ import {
 } from '../network-blocklist.js';
 import type { ArtifactAssetManager } from './artifact-assets.js';
 import type { ArtifactCommentsManager } from './artifact-comments.js';
-import { isTranspilableArtifactScript, transformArtifactScriptAsync } from './artifact-jsx.js';
 import {
-  COMPAT_ARTIFACT_LIBS_PREFIX,
-  HI0_ARTIFACT_LIBS_PREFIX,
-  readArtifactLib,
-} from './artifact-libs.js';
+  serveArtifactBlobResponse,
+  serveOfflineArtifactLib,
+  serveStaticArtifactFile,
+  serveTranspiledArtifactScript,
+  TranspiledArtifactScriptCache,
+  tryServeArtifactMarkdownNegotiation,
+} from './artifact-http-responder.js';
+import { isTranspilableArtifactScript } from './artifact-jsx.js';
 import {
   ARTIFACT_REFERENCE_ALIAS,
   ARTIFACT_REFERENCE_FILE,
@@ -385,6 +387,7 @@ export class ArtifactLanShareManager {
   private readonly activeByArtifact = new Map<string, ActiveLanShare>();
   private readonly activeByToken = new Map<string, ActiveLanShare>();
   private readonly activeByPageKey = new Map<string, ActiveLanShare>();
+  private readonly transpiledScriptCache = new TranspiledArtifactScriptCache();
   private server: Server | null = null;
   private boundPort: number | null = null;
   private startServerPromise: Promise<number> | null = null;
@@ -470,61 +473,29 @@ export class ArtifactLanShareManager {
     const pathname = url.pathname;
 
     // 1. Offline libraries (`/__hi0_libs/*` & `/a/_libs/*`)
-    for (const prefix of [HI0_ARTIFACT_LIBS_PREFIX, COMPAT_ARTIFACT_LIBS_PREFIX]) {
-      if (pathname.startsWith(prefix)) {
-        if (method !== 'GET' && method !== 'HEAD') {
-          res.writeHead(405);
-          res.end();
-          return;
-        }
-        const libName = pathname.slice(prefix.length);
-        const lib = readArtifactLib(libName, prefix);
-        if (!lib) {
-          res.writeHead(404);
-          res.end();
-          return;
-        }
-        res.writeHead(200, {
-          'Content-Type': lib.contentType,
-          'Content-Length': String(lib.data.byteLength),
-          'Access-Control-Allow-Origin': '*',
-          'X-Content-Type-Options': 'nosniff',
-          'Referrer-Policy': 'no-referrer',
-          'Cache-Control': 'public, max-age=3600',
-        });
-        if (method === 'HEAD') res.end();
-        else res.end(lib.data);
-        return;
-      }
+    if (serveOfflineArtifactLib(req, res, pathname)) {
+      return;
     }
 
     // 2. Shared artifact blobs (`/_blob/<assetId>`) — only for actively LAN-shared artifacts
     if (pathname.startsWith('/_blob/')) {
       const assetId = pathname.slice('/_blob/'.length);
       const resolved = this.assets.resolveBlob(assetId);
-      if (!resolved || !this.activeByArtifact.has(resolved.artifactId)) {
-        res.writeHead(404);
-        res.end();
-        return;
-      }
-      const st = statSync(resolved.absPath);
-      res.writeHead(200, {
-        'Content-Type': resolved.meta.contentType,
-        'Content-Length': String(st.size),
-        'Access-Control-Allow-Origin': '*',
-        'X-Content-Type-Options': 'nosniff',
-        'Referrer-Policy': 'no-referrer',
-        ...(resolved.meta.contentType !== 'application/pdf'
-          ? { 'Content-Security-Policy': "sandbox; default-src 'none'" }
-          : {}),
-      });
-      if (method === 'HEAD') res.end();
-      else pipeline(createReadStream(resolved.absPath), res, () => {});
+      const allowedBlob =
+        resolved && this.activeByArtifact.has(resolved.artifactId)
+          ? { absPath: resolved.absPath, contentType: resolved.meta.contentType }
+          : null;
+      await serveArtifactBlobResponse(req, res, allowedBlob);
       return;
     }
 
     // 3. Sandboxed page content (`/p/<pageKey>/<file...>`)
     if (pathname.startsWith('/p/')) {
+      if (method !== 'GET' && method !== 'HEAD') {
+        res.writeHead(405, { Allow: 'GET, HEAD' });
+        res.end();
+        return;
+      }
       const rest = pathname.slice('/p/'.length);
       const slash = rest.indexOf('/');
       const pageKey = slash >= 0 ? rest.slice(0, slash) : rest;
@@ -542,18 +513,24 @@ export class ArtifactLanShareManager {
         return;
       }
       const rel = slash >= 0 ? rest.slice(slash + 1) || ARTIFACT_PAGE_FILE : ARTIFACT_PAGE_FILE;
-      const lowerRel = rel.toLowerCase();
       if (
-        this.getAgentReference &&
-        (lowerRel === ARTIFACT_REFERENCE_FILE ||
-          lowerRel === ARTIFACT_REFERENCE_ALIAS ||
-          (rel === ARTIFACT_PAGE_FILE && acceptsMarkdown(req.headers.accept)))
+        tryServeArtifactMarkdownNegotiation(req, res, {
+          relPath: rel,
+          getAgentReference: this.getAgentReference
+            ? () => this.getAgentReference!(share.artifactId, latest.n)
+            : undefined,
+          buildHeaderOptions: () => ({
+            cacheControl: 'no-store',
+            vary: 'Accept',
+            corsOrigin: '*',
+            securityHeaders: {
+              'X-Content-Type-Options': 'nosniff',
+              'Referrer-Policy': 'no-referrer',
+            },
+          }),
+        })
       ) {
-        const resolvedRef = this.getAgentReference(share.artifactId, latest.n);
-        if (resolvedRef) {
-          this.sendLanMarkdownResponse(res, method, resolvedRef);
-          return;
-        }
+        return;
       }
       const resolved = await this.store.openVersionFileAsync(share.artifactId, latest.n, rel);
       if (!resolved.ok) {
@@ -561,21 +538,18 @@ export class ArtifactLanShareManager {
         res.end();
         return;
       }
-      let streamOwnsHandle = false;
+      let handleTransferred = false;
       try {
         const buildLanPageHeaders = (
           contentType: string,
           contentLength: number,
-        ): Record<string, string> => ({
-          'Content-Type': contentType,
-          'Content-Length': String(contentLength),
-          'Access-Control-Allow-Origin': '*',
-          'X-Content-Type-Options': 'nosniff',
-          'Referrer-Policy': 'no-referrer',
-          'Cache-Control': 'no-store',
-          'Content-Security-Policy':
-            "sandbox allow-scripts allow-forms allow-modals allow-popups allow-downloads allow-pointer-lock; default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' data: blob:;",
-        });
+          isHtml?: boolean,
+        ): Record<string, string> =>
+          buildLanArtifactPageHeaders({
+            contentType,
+            contentLength,
+            isHtml,
+          });
         if (rel === ARTIFACT_PAGE_FILE) {
           const rawHtml = await resolved.handle.readFile({ encoding: 'utf8' });
           const injected = injectArtifactRuntime(rawHtml, {
@@ -588,38 +562,31 @@ export class ArtifactLanShareManager {
             readOnlyShare: true,
           });
           const outBuf = Buffer.from(injected, 'utf8');
-          res.writeHead(200, buildLanPageHeaders('text/html; charset=utf-8', outBuf.byteLength));
+          res.writeHead(200, buildLanPageHeaders('text/html; charset=utf-8', outBuf.byteLength, true));
           if (method === 'HEAD') res.end();
           else res.end(outBuf);
           return;
         }
 
-        if (isTranspilableArtifactScript(rel)) {
-          const rawBuf = await resolved.handle.readFile();
-          const compiled = await transformArtifactScriptAsync(rel, rawBuf.toString('utf8'));
-          const outBuf = compiled.ok ? Buffer.from(compiled.code, 'utf8') : rawBuf;
-          const ct = compiled.ok ? 'text/javascript; charset=utf-8' : lookupArtifactMime(rel);
-          res.writeHead(200, buildLanPageHeaders(ct, outBuf.byteLength));
-          if (method === 'HEAD') res.end();
-          else res.end(outBuf);
+        if (isTranspilableArtifactScript(rel) && url.searchParams.get('raw') !== '1') {
+          await serveTranspiledArtifactScript(req, res, {
+            handle: resolved.handle,
+            relPath: rel,
+            cacheKey: `${share.artifactId}@${latest.n}:${rel}`,
+            cache: this.transpiledScriptCache,
+            buildHeaders: (ct, len) => buildLanPageHeaders(ct, len, false),
+          });
           return;
         }
 
-        res.writeHead(200, buildLanPageHeaders(lookupArtifactMime(rel), resolved.size));
-        if (method === 'HEAD') {
-          res.end();
-          return;
-        }
-        const stream = resolved.handle.createReadStream({ autoClose: true });
-        streamOwnsHandle = true;
-        pipeline(stream, res, (err) => {
-          if (err && !res.destroyed) {
-            res.destroy();
-          }
+        handleTransferred = true;
+        await serveStaticArtifactFile(req, res, {
+          handle: resolved.handle,
+          headers: buildLanPageHeaders(lookupArtifactMime(rel), resolved.size),
         });
         return;
       } finally {
-        if (!streamOwnsHandle) {
+        if (!handleTransferred) {
           await resolved.handle.close().catch(() => {});
         }
       }
