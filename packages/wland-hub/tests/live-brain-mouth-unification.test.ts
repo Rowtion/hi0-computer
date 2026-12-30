@@ -163,6 +163,262 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
     bridge.stop();
   });
 
+  it('LiveImBridge skips session metadata lookups on non-milestone events while preserving session.updated IM mirroring', () => {
+    const sentInputs: Array<{ text: string; mode: 'queue' | 'immediate' }> = [];
+    const pushedMilestones: Array<{ kind: string; sessionId: string; summary: string; timestamp: number }> = [];
+    let getSessionCalls = 0;
+    let getSessionSummaryCalls = 0;
+    let hostListener: ((ev: Record<string, unknown>) => void) | null = null;
+    const mainSessionId = 'main_guard_1';
+    const delegatedSessionId = 'task_guard_1';
+
+    const fakeHost = {
+      getOrCreateMainSession: () => ({ id: mainSessionId, sessionKind: 'main' }),
+      getSession: (sid: string) => {
+        getSessionCalls += 1;
+        return { id: sid, sessionKind: sid === mainSessionId ? 'main' : 'task', title: 'Should not be read' };
+      },
+      getSessionSummary: (sid: string) => {
+        getSessionSummaryCalls += 1;
+        return { id: sid, sessionKind: sid === mainSessionId ? 'main' : 'task', title: 'Should not be read' };
+      },
+      subscribeEvents: (fn: (ev: Record<string, unknown>) => void) => {
+        hostListener = fn;
+        return () => {
+          hostListener = null;
+        };
+      },
+    };
+
+    const fakeTransport = {
+      connected: true,
+      capabilities: { supportsMidSessionInput: true },
+      sendMidSessionInput: (text: string, mode: 'queue' | 'immediate' = 'queue') => {
+        sentInputs.push({ text, mode });
+        return true;
+      },
+      notifySystemEvent: () => true,
+      pushWorkerMilestone: (m: { kind: string; sessionId: string; summary: string; timestamp: number }) => {
+        pushedMilestones.push(m);
+      },
+    };
+
+    const bridge = new LiveImBridge({
+      host: fakeHost as never,
+      transport: fakeTransport,
+      getActiveSessionId: () => mainSessionId,
+      isCleanedUp: () => false,
+      isBootstrapMode: () => false,
+    });
+    bridge.start();
+    bridge.registerDelegatedTask(delegatedSessionId);
+
+    for (const sessionId of [mainSessionId, delegatedSessionId]) {
+      hostListener!({ type: 'text.delta', sessionId, delta: 'hello ', timestamp: 1001 });
+      hostListener!({ type: 'tool.started', sessionId, toolName: 'shell', timestamp: 1002 });
+      hostListener!({ type: 'heartbeat', sessionId, timestamp: 1003 });
+      hostListener!({
+        type: 'session.updated',
+        sessionId,
+        session: { id: sessionId, sessionKind: sessionId === mainSessionId ? 'main' : 'task' },
+        timestamp: 1004,
+      });
+    }
+
+    assert.equal(getSessionSummaryCalls, 0, 'Non-milestone events must never call getSessionSummary');
+    assert.equal(getSessionCalls, 0, 'Non-milestone events must never call getSession');
+    assert.equal(sentInputs.length, 0);
+    assert.equal(pushedMilestones.length, 0);
+
+    // session.updated with a non-voice IM message on main must still mirror into Live voice with 0 metadata lookups
+    hostListener!({
+      type: 'session.updated',
+      sessionId: mainSessionId,
+      session: { id: mainSessionId, sessionKind: 'main' },
+      appendedMessage: {
+        id: 'im_msg_1',
+        role: 'user',
+        channel: 'text',
+        text: 'Please summarize the latest report',
+      },
+      timestamp: 1005,
+    });
+
+    assert.equal(getSessionSummaryCalls, 0, 'session.updated IM mirroring must not call getSessionSummary');
+    assert.equal(getSessionCalls, 0, 'session.updated IM mirroring must not call getSession');
+    assert.equal(sentInputs.length, 1);
+    assert.deepEqual(sentInputs[0], {
+      text: '[IM user] Please summarize the latest report',
+      mode: 'queue',
+    });
+    assert.equal(pushedMilestones.length, 1);
+    assert.deepEqual(pushedMilestones[0], {
+      kind: 'tool.completed',
+      sessionId: mainSessionId,
+      summary: '[IM user] Please summarize the latest report',
+      timestamp: 1005,
+    });
+
+    bridge.stop();
+  });
+
+  it('LiveImBridge reuses session summary on turn.completed, redacts secrets in taskLabel, and falls back to Background task', () => {
+    const sentInputs: Array<{ text: string; mode: 'queue' | 'immediate' }> = [];
+    const pushedMilestones: Array<{ kind: string; sessionId: string; summary: string; timestamp: number }> = [];
+    const clientEvents: Array<{ sessionId: string; kind: string; summary: string; timestamp: number }> = [];
+    const mirroredToMain: Array<{ role: string; text: string; linkedSessionId?: string }> = [];
+    let getSessionCalls = 0;
+    let getSessionSummaryCalls = 0;
+    let hostListener: ((ev: Record<string, unknown>) => void) | null = null;
+    const mainSessionId = 'main_reuse_1';
+    const secretToken = 'ghp_1234567890abcdefghijklmnopqrstuvwxyz';
+
+    const sessionMetaById = new Map<string, { id: string; sessionKind?: string; title?: string } | null>([
+      [mainSessionId, { id: mainSessionId, sessionKind: 'main', title: 'Main' }],
+      ['task_secret_1', { id: 'task_secret_1', sessionKind: 'task', title: `Deploy ${secretToken}` }],
+      ['task_secret_fail', { id: 'task_secret_fail', sessionKind: 'task', title: `Sync ${secretToken}` }],
+      ['task_null_meta', null],
+      ['task_empty_title', { id: 'task_empty_title', sessionKind: 'task', title: '' }],
+    ]);
+
+    const fakeHost = {
+      getOrCreateMainSession: () => ({ id: mainSessionId, sessionKind: 'main' }),
+      getSession: (sid: string) => {
+        getSessionCalls += 1;
+        return sessionMetaById.get(sid) ?? null;
+      },
+      getSessionSummary: (sid: string) => {
+        getSessionSummaryCalls += 1;
+        return sessionMetaById.get(sid) ?? null;
+      },
+      subscribeEvents: (fn: (ev: Record<string, unknown>) => void) => {
+        hostListener = fn;
+        return () => {
+          hostListener = null;
+        };
+      },
+      appendLiveMessage: (sid: string, msg: { role: string; text: string; linkedSessionId?: string }) => {
+        if (sid === mainSessionId) mirroredToMain.push(msg);
+      },
+    };
+
+    const fakeTransport = {
+      connected: true,
+      capabilities: { supportsMidSessionInput: true },
+      sendMidSessionInput: (text: string, mode: 'queue' | 'immediate' = 'queue') => {
+        sentInputs.push({ text, mode });
+        return true;
+      },
+      notifySystemEvent: () => true,
+      pushWorkerMilestone: (m: { kind: string; sessionId: string; summary: string; timestamp: number }) => {
+        pushedMilestones.push(m);
+      },
+    };
+
+    const bridge = new LiveImBridge({
+      host: fakeHost as never,
+      transport: fakeTransport,
+      getActiveSessionId: () => mainSessionId,
+      isCleanedUp: () => false,
+      isBootstrapMode: () => false,
+      onMilestoneClientEvent: (payload) => {
+        clientEvents.push(payload);
+      },
+    });
+    bridge.start();
+    bridge.registerDelegatedTask('task_secret_1');
+    bridge.registerDelegatedTask('task_secret_fail');
+    bridge.registerDelegatedTask('task_null_meta');
+    bridge.registerDelegatedTask('task_empty_title');
+
+    // 1. question.asked: redacts secret in taskLabel, 1 lookup
+    hostListener!({
+      type: 'question.asked',
+      sessionId: 'task_secret_1',
+      question: { id: 'q1', questions: [{ question: 'Proceed with deploy?' }] },
+      timestamp: 2001,
+    });
+    assert.equal(getSessionSummaryCalls, 1);
+    assert.equal(getSessionCalls, 0);
+    assert.equal(sentInputs[0]?.mode, 'immediate');
+    assert.equal(sentInputs[0]?.text.includes(secretToken), false, 'Secret token must be redacted in question.asked taskLabel');
+    assert.match(sentInputs[0]?.text ?? '', /^\[Background task needs your decision: "Deploy .*"\] Proceed with deploy\?$/);
+    assert.equal(mirroredToMain[0]?.text.includes(secretToken), false);
+    assert.deepEqual(clientEvents[0], {
+      sessionId: 'task_secret_1',
+      kind: 'question.asked',
+      summary: 'Proceed with deploy?',
+      timestamp: 2001,
+    });
+
+    // 2. turn.completed: reuses session summary -> only 1 lookup (total 2), redacts secret in taskLabel
+    hostListener!({
+      type: 'turn.completed',
+      sessionId: 'task_secret_1',
+      message: { id: 'm1', role: 'assistant', text: 'Deployment finished.' },
+      timestamp: 2002,
+    });
+    assert.equal(getSessionSummaryCalls, 2, 'turn.completed must perform only 1 session metadata lookup');
+    assert.equal(getSessionCalls, 0);
+    assert.equal(sentInputs[1]?.mode, 'queue');
+    assert.equal(sentInputs[1]?.text.includes(secretToken), false, 'Secret token must be redacted in turn.completed taskLabel');
+    assert.match(sentInputs[1]?.text ?? '', /^\[Background task completed: "Deploy .*"\] Deployment finished\.$/);
+    assert.deepEqual(clientEvents[1], {
+      sessionId: 'task_secret_1',
+      kind: 'turn.completed',
+      summary: 'Deployment finished.',
+      timestamp: 2002,
+    });
+
+    // 3. turn.failed: redacts secret in taskLabel, 1 lookup (total 3)
+    hostListener!({
+      type: 'turn.failed',
+      sessionId: 'task_secret_fail',
+      error: 'Build exited with code 1',
+      timestamp: 2003,
+    });
+    assert.equal(getSessionSummaryCalls, 3);
+    assert.equal(sentInputs[2]?.mode, 'queue');
+    assert.equal(sentInputs[2]?.text.includes(secretToken), false, 'Secret token must be redacted in turn.failed taskLabel');
+    assert.match(sentInputs[2]?.text ?? '', /^\[Background task failed: "Sync .*"\] Build exited with code 1$/);
+    assert.equal(mirroredToMain[1]?.text.includes(secretToken), false);
+    assert.deepEqual(clientEvents[2], {
+      sessionId: 'task_secret_fail',
+      kind: 'turn.failed',
+      summary: 'Build exited with code 1',
+      timestamp: 2003,
+    });
+
+    // 4. turn.completed with null taskSession: still only 1 lookup (total 4), falls back to 'Background task'
+    hostListener!({
+      type: 'turn.completed',
+      sessionId: 'task_null_meta',
+      message: { id: 'm2', role: 'assistant', text: 'Null meta done.' },
+      timestamp: 2004,
+    });
+    assert.equal(getSessionSummaryCalls, 4, 'turn.completed with null metadata must not perform a second lookup');
+    assert.deepEqual(sentInputs[3], {
+      text: '[Background task completed: Background task] Null meta done.',
+      mode: 'queue',
+    });
+
+    // 5. turn.completed with empty title: still only 1 lookup (total 5), falls back to 'Background task'
+    hostListener!({
+      type: 'turn.completed',
+      sessionId: 'task_empty_title',
+      message: { id: 'm3', role: 'assistant', text: 'Empty title done.' },
+      timestamp: 2005,
+    });
+    assert.equal(getSessionSummaryCalls, 5);
+    assert.deepEqual(sentInputs[4], {
+      text: '[Background task completed: Background task] Empty title done.',
+      mode: 'queue',
+    });
+
+    assert.equal(pushedMilestones.length, 5);
+    bridge.stop();
+  });
+
   it('Scenario 3: right IM text turn syncs into live gemini-live-1 WebSocket via input (mode: "queue") in <100ms with 0 reconnects', async () => {
     const baseDir = makeTempDir('im-ws');
     const workspaceDir = makeTempDir('im-ws-work');
