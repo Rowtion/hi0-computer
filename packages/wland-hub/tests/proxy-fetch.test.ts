@@ -20,8 +20,14 @@ import {
   createProxyWebSocketAgent,
   DEFAULT_PROXY_BYPASS,
   isNoProxyMatch,
+  parseWindowsRegQueryOutput,
   resolveProxyUrlForTarget,
   setRuntimeProxyConfig,
+  setWindowsWinInetProxyReaderForTests,
+  testProxyConnection,
+  translateWindowsProxyOverride,
+  type WindowsWinInetProxySettings,
+  type WindowsWinInetReaderOverrides,
 } from '../src/proxy-fetch.js';
 import { checkForHi0Update, clearUpdateCheckCache } from '../src/update-checker.js';
 
@@ -1641,5 +1647,218 @@ test('NO_PROXY-bypassed requests stream ReadableStream directly to baseFetch wit
       new Promise<void>((resolve) => finalServer.close(() => resolve())),
       new Promise<void>((resolve) => localRedirectServer.close(() => resolve())),
     ]);
+test('parseWindowsRegQueryOutput and translateWindowsProxyOverride parse WinINET registry output and bypass rules', () => {
+  const sampleOutput = [
+    '',
+    'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings',
+    '    ProxyEnable    REG_DWORD    0x1',
+    '    ProxyServer    REG_SZ    127.0.0.1:7890',
+    '    ProxyOverride    REG_SZ    localhost;127.*;*.corp.local;https://intranet.example.com/*;<local>',
+    '',
+  ].join('\r\n');
+
+  const parsed = parseWindowsRegQueryOutput(sampleOutput);
+  assert.deepEqual(parsed, {
+    proxyEnable: true,
+    proxyServer: '127.0.0.1:7890',
+    proxyOverride: 'localhost;127.*;*.corp.local;https://intranet.example.com/*;<local>',
+  });
+
+  const disabledOutput = [
+    'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings',
+    '    ProxyEnable    REG_DWORD    0x0',
+    '    ProxyServer    REG_SZ    127.0.0.1:7890',
+  ].join('\r\n');
+  assert.equal(parseWindowsRegQueryOutput(disabledOutput).proxyEnable, false);
+
+  const translated = translateWindowsProxyOverride(parsed.proxyOverride);
+  assert.equal(translated, 'localhost,127.*,*.corp.local,intranet.example.com,<local>');
+
+  assert.equal(isNoProxyMatch('localhost', '80', translated), true);
+  assert.equal(isNoProxyMatch('127.0.0.1', '8080', translated), true);
+  assert.equal(isNoProxyMatch('127.5.6.7', '443', translated), true);
+  assert.equal(isNoProxyMatch('api.corp.local', '443', translated), true);
+  assert.equal(isNoProxyMatch('intranet.example.com', '443', translated), true);
+  assert.equal(isNoProxyMatch('myserver', '80', translated), true);
+  assert.equal(isNoProxyMatch('::1', '443', translated), true);
+  assert.equal(isNoProxyMatch('dl.hi0.dev', '443', translated), false);
+  assert.equal(isNoProxyMatch('1270.0.0.1', '443', translated), false);
+  assert.equal(isNoProxyMatch('2001:db8::1', '443', '<local>'), false);
+});
+
+test('resolveProxyUrlForTarget falls back to Windows WinINET single-host and per-scheme proxies, honors ProxyOverride, cache TTL, and env precedence', () => {
+  let currentNow = 10_000;
+  let readCount = 0;
+  let currentSettings: WindowsWinInetProxySettings | null = {
+    proxyEnable: true,
+    proxyServer: '127.0.0.1:7890',
+    proxyOverride: 'localhost;127.*;*.corp.local;<local>',
+  };
+
+  const overrides: WindowsWinInetReaderOverrides = {
+    platform: 'win32',
+    now: () => currentNow,
+    ttlMs: 5_000,
+    readSettings: () => {
+      readCount += 1;
+      return currentSettings;
+    },
+  };
+
+  try {
+    setWindowsWinInetProxyReaderForTests(overrides);
+
+    // 1. Single-endpoint WinINET proxy applies to http, https, ws, wss
+    assert.equal(
+      resolveProxyUrlForTarget('https://dl.hi0.dev/runtime.tar.zst', {}),
+      'http://127.0.0.1:7890/',
+    );
+    assert.equal(
+      resolveProxyUrlForTarget('http://example.com/file', {}),
+      'http://127.0.0.1:7890/',
+    );
+    assert.equal(
+      resolveProxyUrlForTarget('wss://example.com/ws', {}),
+      'http://127.0.0.1:7890/',
+    );
+    // Repeated calls within TTL hit cache (single registry read)
+    assert.equal(readCount, 1);
+
+    // 2. ProxyOverride bypasses <local>, 127.*, and *.corp.local
+    assert.equal(resolveProxyUrlForTarget('http://intranet/status', {}), null);
+    assert.equal(resolveProxyUrlForTarget('http://127.0.0.5:8080/health', {}), null);
+    assert.equal(resolveProxyUrlForTarget('https://mirror.corp.local/pkg', {}), null);
+    assert.equal(readCount, 1);
+
+    // 3. Explicit env vars override WinINET (both proxy vars and NO_PROXY)
+    assert.equal(
+      resolveProxyUrlForTarget('https://dl.hi0.dev/file', {
+        HTTPS_PROXY: 'http://env-proxy.internal:8443',
+      }),
+      'http://env-proxy.internal:8443/',
+    );
+    assert.equal(
+      resolveProxyUrlForTarget('https://dl.hi0.dev/file', {
+        HTTP_PROXY: 'http://env-http-only.internal:8080',
+      }),
+      null,
+    );
+    assert.equal(
+      resolveProxyUrlForTarget('https://dl.hi0.dev/file', {
+        NO_PROXY: 'dl.hi0.dev',
+      }),
+      null,
+    );
+
+    // 4. Per-scheme WinINET ProxyServer after cache TTL expiration
+    currentSettings = {
+      proxyEnable: true,
+      proxyServer: 'http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:1080',
+      proxyOverride: '',
+    };
+    // Still cached before TTL expires
+    currentNow += 4_999;
+    assert.equal(
+      resolveProxyUrlForTarget('https://dl.hi0.dev/file', {}),
+      'http://127.0.0.1:7890/',
+    );
+    assert.equal(readCount, 1);
+
+    // Expires at TTL boundary and picks up new per-scheme values
+    currentNow += 1;
+    assert.equal(
+      resolveProxyUrlForTarget('http://example.com/file', {}),
+      'http://127.0.0.1:7890/',
+    );
+    assert.equal(
+      resolveProxyUrlForTarget('https://dl.hi0.dev/file', {}),
+      'http://127.0.0.1:7891/',
+    );
+    assert.equal(readCount, 2);
+
+    // 5. ProxyEnable = 0 disables WinINET proxy after TTL expires
+    currentSettings = {
+      proxyEnable: false,
+      proxyServer: '127.0.0.1:7890',
+      proxyOverride: '',
+    };
+    currentNow += 5_000;
+    assert.equal(resolveProxyUrlForTarget('https://dl.hi0.dev/file', {}), null);
+    assert.equal(readCount, 3);
+
+    // 6. Registry read failure falls back gracefully to direct connection
+    currentSettings = null;
+    currentNow += 5_000;
+    assert.equal(resolveProxyUrlForTarget('https://dl.hi0.dev/file', {}), null);
+    assert.equal(readCount, 4);
+
+    // 7. Non-Windows platforms never invoke WinINET registry reader
+    let nonWinReads = 0;
+    setWindowsWinInetProxyReaderForTests({
+      platform: 'linux',
+      readSettings: () => {
+        nonWinReads += 1;
+        return {
+          proxyEnable: true,
+          proxyServer: '127.0.0.1:7890',
+          proxyOverride: '',
+        };
+      },
+    });
+    assert.equal(resolveProxyUrlForTarget('https://dl.hi0.dev/file', {}), null);
+    assert.equal(nonWinReads, 0);
+  } finally {
+    setWindowsWinInetProxyReaderForTests(null);
+  }
+});
+
+test('createProxyAwareFetch and testProxyConnection route through active Windows WinINET proxy in system mode', async () => {
+  const payload = Buffer.from('wininet-ok', 'utf8');
+  const targetServer = http.createServer(createTargetHandler(payload, '{}'));
+  await new Promise<void>((resolve) => targetServer.listen(0, '127.0.0.1', () => resolve()));
+  const targetPort = (targetServer.address() as net.AddressInfo).port;
+  const proxy = await startTestProxy();
+  const proxyHostPort = new URL(proxy.proxyUrl).host;
+
+  try {
+    setWindowsWinInetProxyReaderForTests({
+      platform: 'win32',
+      readSettings: () => ({
+        proxyEnable: true,
+        proxyServer: proxyHostPort,
+        proxyOverride: '',
+      }),
+    });
+
+    // 1. createProxyAwareFetch in system mode with empty env routes via WinINET proxy
+    const fetchWithWinInet = createProxyAwareFetch({ env: {} });
+    const res = await fetchWithWinInet(`http://127.0.0.1:${targetPort}/wininet-check`);
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), 'wininet-ok');
+    assert.ok(
+      proxy.httpRequests.some((r) => r.includes('/wininet-check')),
+      `expected request to route through WinINET proxy, got ${JSON.stringify(proxy.httpRequests)}`,
+    );
+
+    // 2. testProxyConnection in system mode reports usedProxy: true and WinINET proxyHost
+    proxy.httpRequests.length = 0;
+    const testResult = await testProxyConnection({
+      mode: 'system',
+      targetUrl: `http://127.0.0.1:${targetPort}/probe`,
+      env: {},
+    });
+    assert.equal(testResult.ok, true);
+    assert.equal(testResult.mode, 'system');
+    assert.equal(testResult.usedProxy, true);
+    assert.equal(testResult.proxyHost, proxyHostPort);
+    assert.ok(
+      proxy.httpRequests.some((r) => r.startsWith('HEAD ') && r.includes('/probe')),
+      'expected testProxyConnection to probe through WinINET proxy',
+    );
+  } finally {
+    setWindowsWinInetProxyReaderForTests(null);
+    await proxy.close();
+    targetServer.closeAllConnections();
+    await new Promise<void>((resolve) => targetServer.close(() => resolve()));
   }
 });
