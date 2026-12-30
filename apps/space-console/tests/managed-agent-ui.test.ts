@@ -4043,13 +4043,13 @@ test('FTS5 history search client, snippet highlighting, and jump-to-message rend
   const emptyResult = await searchManagedHistory('   ', {
     fetchImpl: (async () => {
       fetchCalls += 1;
-      return new Response(JSON.stringify({ ok: true, query: '', items: [] }));
+      return new Response(JSON.stringify({ ok: true, query: '', items: [], hasMore: false }));
     }) as typeof fetch,
   });
-  assert.deepEqual(emptyResult, []);
+  assert.deepEqual(emptyResult, { ok: true, query: '', items: [], hasMore: false });
   assert.equal(fetchCalls, 0);
 
-  // 2. Non-empty query encodes params, clamps limit/days, and forwards AbortSignal
+  // 2. Non-empty query encodes params, clamps limit to 50 / days to 365, forwards AbortSignal, and returns hasMore
   const controller = new AbortController();
   let capturedUrl = '';
   let capturedSignal: AbortSignal | null | undefined;
@@ -4065,31 +4065,71 @@ test('FTS5 history search client, snippet highlighting, and jump-to-message rend
       createdAtIso: '2024-12-24T00:00:00.000Z',
     },
   ];
-  const items = await searchManagedHistory('SQLite lock', {
+  const searchRes = await searchManagedHistory('SQLite lock', {
     limit: 99,
     days: 500,
     signal: controller.signal,
     fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
       capturedUrl = String(input);
       capturedSignal = init?.signal;
-      return new Response(JSON.stringify({ ok: true, query: 'SQLite lock', items: mockItems }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
+      return new Response(
+        JSON.stringify({ ok: true, query: 'SQLite lock', items: mockItems, hasMore: true }),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        },
+      );
     }) as typeof fetch,
   });
-  assert.equal(items.length, 1);
-  assert.equal(items[0]!.messageId, 'msg-hit-2');
+  assert.equal(searchRes.ok, true);
+  if (searchRes.ok) {
+    assert.equal(searchRes.query, 'SQLite lock');
+    assert.equal(searchRes.hasMore, true);
+    assert.equal(searchRes.items.length, 1);
+    assert.equal(searchRes.items[0]!.messageId, 'msg-hit-2');
+  }
   assert.match(capturedUrl, /\/api\/managed\/sessions\/search\?/);
   assert.match(capturedUrl, /q=SQLite\+lock/);
-  assert.match(capturedUrl, /limit=20/);
+  assert.match(capturedUrl, /limit=50/);
   assert.match(capturedUrl, /days=365/);
   assert.ok(capturedSignal, 'Expected AbortSignal to be forwarded to hubFetch');
   assert.equal(capturedSignal.aborted, false);
   controller.abort();
   assert.equal(capturedSignal.aborted, true, 'Aborting caller controller must abort request signal');
 
-  // 3. Snippet highlight splitter highlights phrase and individual tokens case-insensitively
+  // 2b. Typed error states: HTTP 401 -> unauthorized, HTTP 500 -> request_failed, fetch throw -> network
+  const authErrRes = await searchManagedHistory('SQLite lock', {
+    fetchImpl: (async () => new Response('Unauthorized', { status: 401 })) as typeof fetch,
+  });
+  assert.deepEqual(authErrRes, {
+    ok: false,
+    query: 'SQLite lock',
+    error: 'unauthorized',
+    status: 401,
+  });
+
+  const serverErrRes = await searchManagedHistory('SQLite lock', {
+    fetchImpl: (async () => new Response('Server Error', { status: 500 })) as typeof fetch,
+  });
+  assert.deepEqual(serverErrRes, {
+    ok: false,
+    query: 'SQLite lock',
+    error: 'request_failed',
+    status: 500,
+  });
+
+  const netErrRes = await searchManagedHistory('SQLite lock', {
+    fetchImpl: (async () => {
+      throw new TypeError('Failed to fetch');
+    }) as typeof fetch,
+  });
+  assert.deepEqual(netErrRes, {
+    ok: false,
+    query: 'SQLite lock',
+    error: 'network',
+  });
+
+  // 3. Snippet highlight splitter highlights phrase, Latin tokens, and partial CJK bigrams
   const segs = splitSnippetHighlights(
     '…resolved the SQLite lock timeout on sqlite…',
     'sqlite lock',
@@ -4097,6 +4137,21 @@ test('FTS5 history search client, snippet highlighting, and jump-to-message rend
   assert.deepEqual(
     segs.filter((s) => s.match).map((s) => s.text),
     ['SQLite lock', 'sqlite'],
+  );
+
+  const cjkPartialSegs = splitSnippetHighlights(
+    '我们明天飞往东京，晚上入住市中心酒店。',
+    '东京酒店',
+  );
+  assert.deepEqual(
+    cjkPartialSegs.filter((s) => s.match).map((s) => s.text),
+    ['东京', '酒店'],
+  );
+
+  const cjkExactSegs = splitSnippetHighlights('已确认东京酒店预订信息。', '东京酒店');
+  assert.deepEqual(
+    cjkExactSegs.filter((s) => s.match).map((s) => s.text),
+    ['东京酒店'],
   );
 
   // 4. ManagedSessionDetailView renders data-message-id and highlights target message with Matched badge
@@ -4149,7 +4204,8 @@ test('FTS5 history search client, snippet highlighting, and jump-to-message rend
   assert.match(detailHtml, /data-message-id="msg-hit-2"[^>]*data-highlighted="true"/);
   assert.match(detailHtml, /Matched/);
 
-  // 5. Hi0ActivityApp debounces searchQuery, cancels stale requests with AbortController, and wires jump-to-message
+  // 5. Hi0ActivityApp debounces searchQuery, cancels stale requests, binds highlights to settledSearchQuery,
+  //    renders inline error + retry, overflow badge + show more, Updating/aria-busy, and prunes deleted sessions
   const activitySrc = readFileSync(
     resolve(consoleRoot, 'src/native-apps/Hi0ActivityApp.tsx'),
     'utf8',
@@ -4157,6 +4213,13 @@ test('FTS5 history search client, snippet highlighting, and jump-to-message rend
   assert.match(activitySrc, /new AbortController\(\)/);
   assert.match(activitySrc, /managed(?:Actions)?\s*\.\s*searchHistory\(trimmedSearchQuery/);
   assert.match(activitySrc, /activity\.historyPanel\.messageMatches/);
+  assert.match(activitySrc, /activity\.historyPanel\.updatingMatches/);
+  assert.match(activitySrc, /activity\.historyPanel\.showMoreMatches/);
+  assert.match(activitySrc, /activity\.historyPanel\.searchRetry/);
+  assert.match(activitySrc, /splitSnippetHighlights\(item\.snippet,\s*settledSearchQuery\)/);
+  assert.match(activitySrc, /aria-busy=\{searchingMessages \? 'true' : undefined\}/);
+  assert.match(activitySrc, /searchHasMore \? `\$\{messageMatches\.length\}\+` : messageMatches\.length/);
+  assert.match(activitySrc, /setMessageMatches\(\(prev\) => prev\.filter\(\(item\) => item\.sessionId !== id\)\)/);
   assert.match(activitySrc, /setHighlightMessageId\(item\.messageId\)/);
   assert.match(activitySrc, /highlightMessageId=\{highlightMessageId\}/);
 });
