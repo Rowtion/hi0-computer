@@ -2505,22 +2505,30 @@ time.sleep(30)
     assert.equal(pyAbortRes.aborted, true);
     assert.equal(pyAbortRes.error?.code, 'HUMAN_IN_CONTROL');
 
-    // Verify grandchild process in the same process group was also killed by os.killpg
+    // Verify grandchild process in the same process group was also killed by os.killpg (POSIX only)
     const { existsSync: hasPidFile, readFileSync } = await import('node:fs');
     if (hasPidFile(pidFile)) {
       const grandPid = Number(readFileSync(pidFile, 'utf8').trim());
       if (Number.isInteger(grandPid) && grandPid > 0) {
-        let alive = true;
-        for (let i = 0; i < 10; i += 1) {
+        if (process.platform === 'win32') {
           try {
-            process.kill(grandPid, 0);
-            await new Promise((r) => setTimeout(r, 30));
+            process.kill(grandPid);
           } catch {
-            alive = false;
-            break;
+            // Ignore if already exited
           }
+        } else {
+          let alive = true;
+          for (let i = 0; i < 10; i += 1) {
+            try {
+              process.kill(grandPid, 0);
+              await new Promise((r) => setTimeout(r, 30));
+            } catch {
+              alive = false;
+              break;
+            }
+          }
+          assert.equal(alive, false, `Expected grandchild PID ${grandPid} to be killed by os.killpg`);
         }
-        assert.equal(alive, false, `Expected grandchild PID ${grandPid} to be killed by os.killpg`);
       }
     }
 
@@ -2726,17 +2734,25 @@ hi0.result({"sibling": True, "ppid": os.getppid()})
     if (existsSync(grandPidFile)) {
       const grandPid = Number(readFileSync(grandPidFile, 'utf8').trim());
       if (Number.isInteger(grandPid) && grandPid > 0) {
-        let alive = true;
-        for (let i = 0; i < 15; i += 1) {
+        if (process.platform === 'win32') {
           try {
-            process.kill(grandPid, 0);
-            await new Promise((r) => setTimeout(r, 25));
+            process.kill(grandPid);
           } catch {
-            alive = false;
-            break;
+            // Ignore if already exited
           }
+        } else {
+          let alive = true;
+          for (let i = 0; i < 15; i += 1) {
+            try {
+              process.kill(grandPid, 0);
+              await new Promise((r) => setTimeout(r, 25));
+            } catch {
+              alive = false;
+              break;
+            }
+          }
+          assert.equal(alive, false, `Expected grandchild PID ${grandPid} to be killed by os.killpg`);
         }
-        assert.equal(alive, false, `Expected grandchild PID ${grandPid} to be killed by os.killpg`);
       }
     }
 

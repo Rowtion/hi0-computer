@@ -465,6 +465,18 @@ export class GeminiKeyVault {
     return args;
   }
 
+  private resolveHelperInvocation(action: 'get' | 'set' | 'delete'): {
+    file: string;
+    args: string[];
+  } {
+    const helperPath = this.nativeHelperPath!;
+    const helperArgs = this.buildHelperArgs(action);
+    if (process.platform === 'win32' && /\.(?:mjs|cjs|js)$/i.test(helperPath)) {
+      return { file: process.execPath, args: [helperPath, ...helperArgs] };
+    }
+    return { file: helperPath, args: helperArgs };
+  }
+
   private logVaultDiagnostic(
     operation: 'read' | 'write',
     err: unknown,
@@ -504,10 +516,12 @@ export class GeminiKeyVault {
   private readFromNativeHelper(): NativeHelperReadResult {
     if (!this.nativeHelperPath) return { status: 'not-found' };
     try {
-      const out = execFileSync(this.nativeHelperPath, this.buildHelperArgs('get'), {
+      const { file, args } = this.resolveHelperInvocation('get');
+      const out = execFileSync(file, args, {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
         timeout: this.nativeHelperTimeoutMs,
+        windowsHide: true,
       });
       const trimmed = out.trim();
       return trimmed.length > 0 ? { status: 'found', secret: trimmed } : { status: 'not-found' };
@@ -523,11 +537,10 @@ export class GeminiKeyVault {
 
   private readFromNativeHelperAsync(): Promise<NativeHelperReadResult> {
     if (!this.nativeHelperPath) return Promise.resolve({ status: 'not-found' });
-    const helperPath = this.nativeHelperPath;
-    const args = this.buildHelperArgs('get');
+    const { file, args } = this.resolveHelperInvocation('get');
     return new Promise<NativeHelperReadResult>((resolveResult) => {
       const child = execFile(
-        helperPath,
+        file,
         args,
         {
           encoding: 'utf8',
@@ -583,11 +596,13 @@ export class GeminiKeyVault {
   private writeToNativeHelper(secret: string): void {
     if (!this.nativeHelperPath) return;
     try {
-      execFileSync(this.nativeHelperPath, this.buildHelperArgs('set'), {
+      const { file, args } = this.resolveHelperInvocation('set');
+      execFileSync(file, args, {
         input: secret,
         encoding: 'utf8',
         stdio: ['pipe', 'pipe', 'pipe'],
         timeout: this.nativeHelperTimeoutMs,
+        windowsHide: true,
       });
     } catch (err) {
       this.logVaultDiagnostic('write', err, secret);
@@ -610,10 +625,12 @@ export class GeminiKeyVault {
   private deleteFromNativeHelper(): void {
     if (!this.nativeHelperPath) return;
     try {
-      execFileSync(this.nativeHelperPath, this.buildHelperArgs('delete'), {
+      const { file, args } = this.resolveHelperInvocation('delete');
+      execFileSync(file, args, {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
         timeout: this.nativeHelperTimeoutMs,
+        windowsHide: true,
       });
     } catch {
       // Treat already-deleted or unavailable helper as best-effort cleanup

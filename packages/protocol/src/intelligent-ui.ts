@@ -1072,22 +1072,73 @@ export function formatHi0UiNumber(
 
 // ── Node & Document Normalization ────────────────────────────────────────────
 
-export function normalizeHi0UiNode(raw: unknown, depth = 0): Hi0UiNode | null {
+interface NormalizedNodeCacheEntry {
+  depth: number;
+  node: Hi0UiNode | null;
+}
+
+interface NormalizedTableRowCacheEntry {
+  columns: Hi0UiTableColumn[];
+  row: Record<string, string | number | boolean>;
+}
+
+interface NormalizedTabItemCacheEntry {
+  idx: number;
+  tab: Hi0UiTabItem | null;
+}
+
+interface Hi0UiNormalizationCache {
+  closed: WeakSet<object>;
+  nodeCache: WeakMap<object, NormalizedNodeCacheEntry>;
+  tableColumnsCache: WeakMap<object, Hi0UiTableColumn[]>;
+  tableRowCache: WeakMap<object, NormalizedTableRowCacheEntry>;
+  tabItemCache: WeakMap<object, NormalizedTabItemCacheEntry>;
+}
+
+function createHi0UiNormalizationCache(): Hi0UiNormalizationCache {
+  return {
+    closed: new WeakSet<object>(),
+    nodeCache: new WeakMap<object, NormalizedNodeCacheEntry>(),
+    tableColumnsCache: new WeakMap<object, Hi0UiTableColumn[]>(),
+    tableRowCache: new WeakMap<object, NormalizedTableRowCacheEntry>(),
+    tabItemCache: new WeakMap<object, NormalizedTabItemCacheEntry>(),
+  };
+}
+
+export function normalizeHi0UiNode(
+  raw: unknown,
+  depth = 0,
+  cache?: Hi0UiNormalizationCache,
+): Hi0UiNode | null {
   if (depth > MAX_UI_DEPTH || !raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return null;
   }
   const obj = raw as Record<string, unknown>;
+  const canCache = cache !== undefined && cache.closed.has(obj);
+  if (canCache) {
+    const cached = cache.nodeCache.get(obj);
+    if (cached !== undefined && cached.depth === depth) {
+      return cached.node;
+    }
+  }
   const rawWeight = cleanFiniteNum(obj.weight);
   const weight =
     rawWeight !== undefined && rawWeight > 0
       ? Math.max(0.25, Math.min(12, Number(rawWeight.toFixed(2))))
       : undefined;
-  const parsed = normalizeHi0UiNodeCore(obj, depth);
-  if (!parsed) return null;
-  return weight !== undefined ? { ...parsed, weight } : parsed;
+  const parsed = normalizeHi0UiNodeCore(obj, depth, cache);
+  const result = parsed ? (weight !== undefined ? { ...parsed, weight } : parsed) : null;
+  if (canCache) {
+    cache.nodeCache.set(obj, { depth, node: result });
+  }
+  return result;
 }
 
-function normalizeHi0UiNodeCore(obj: Record<string, unknown>, depth: number): Hi0UiNode | null {
+function normalizeHi0UiNodeCore(
+  obj: Record<string, unknown>,
+  depth: number,
+  cache?: Hi0UiNormalizationCache,
+): Hi0UiNode | null {
   const rawType =
     typeof obj.type === 'string'
       ? obj.type.trim().toLowerCase()
@@ -1100,7 +1151,7 @@ function normalizeHi0UiNodeCore(obj: Record<string, unknown>, depth: number): Hi
     if (!Array.isArray(input)) return [];
     const out: Hi0UiNode[] = [];
     for (const item of input.slice(0, MAX_UI_CHILDREN)) {
-      const child = normalizeHi0UiNode(item, depth + 1);
+      const child = normalizeHi0UiNode(item, depth + 1, cache);
       if (child) out.push(child);
     }
     return out;
@@ -1177,17 +1228,32 @@ function normalizeHi0UiNodeCore(obj: Record<string, unknown>, depth: number): Hi
       for (let idx = 0; idx < Math.min(8, obj.tabs.length); idx += 1) {
         const rawTab = obj.tabs[idx];
         if (!rawTab || typeof rawTab !== 'object' || Array.isArray(rawTab)) continue;
+        const canCacheTab = cache !== undefined && cache.closed.has(rawTab);
+        if (canCacheTab) {
+          const cachedTab = cache.tabItemCache.get(rawTab);
+          if (cachedTab !== undefined && cachedTab.idx === idx) {
+            if (cachedTab.tab) tabs.push(cachedTab.tab);
+            continue;
+          }
+        }
         const tRec = rawTab as Record<string, unknown>;
         const label = cleanStr(tRec.label ?? tRec.title, 48);
-        if (!label) continue;
+        if (!label) {
+          if (canCacheTab) cache.tabItemCache.set(rawTab, { idx, tab: null });
+          continue;
+        }
         const tabId = cleanStr(tRec.id ?? tRec.value, 48) ?? `tab-${idx + 1}`;
         const badge = cleanStr(tRec.badge, 24);
-        tabs.push({
+        const normalizedTab: Hi0UiTabItem = {
           id: tabId,
           label,
           ...(badge ? { badge } : {}),
           children: parseChildren(tRec.children),
-        });
+        };
+        if (canCacheTab) {
+          cache.tabItemCache.set(rawTab, { idx, tab: normalizedTab });
+        }
+        tabs.push(normalizedTab);
       }
       if (tabs.length === 0) return null;
       const stateKey = cleanStateKey(obj.stateKey);
@@ -1633,57 +1699,79 @@ function normalizeHi0UiNodeCore(obj: Record<string, unknown>, depth: number): Hi
 
     case 'table': {
       if (!Array.isArray(obj.columns)) return null;
-      const columns: Hi0UiTableColumn[] = [];
-      for (const rawCol of obj.columns.slice(0, 12)) {
-        if (typeof rawCol === 'string') {
-          const clean = cleanStr(rawCol, 64);
-          if (clean) columns.push({ key: clean, label: clean });
-          continue;
+      const canCacheCols = cache !== undefined && cache.closed.has(obj.columns);
+      let columns: Hi0UiTableColumn[] | undefined = canCacheCols
+        ? cache.tableColumnsCache.get(obj.columns)
+        : undefined;
+      if (!columns) {
+        columns = [];
+        for (const rawCol of obj.columns.slice(0, 12)) {
+          if (typeof rawCol === 'string') {
+            const clean = cleanStr(rawCol, 64);
+            if (clean) columns.push({ key: clean, label: clean });
+            continue;
+          }
+          if (!rawCol || typeof rawCol !== 'object' || Array.isArray(rawCol)) continue;
+          const cRec = rawCol as Record<string, unknown>;
+          const key = cleanStr(cRec.key ?? cRec.id, 64);
+          const label = cleanStr(cRec.label ?? cRec.title ?? key, 64);
+          if (!key || !label) continue;
+          const align =
+            cRec.align === 'left' || cRec.align === 'right' || cRec.align === 'center'
+              ? cRec.align
+              : undefined;
+          columns.push({
+            key,
+            label,
+            ...(align ? { align } : {}),
+            ...(cRec.numeric === true ? { numeric: true } : {}),
+          });
         }
-        if (!rawCol || typeof rawCol !== 'object' || Array.isArray(rawCol)) continue;
-        const cRec = rawCol as Record<string, unknown>;
-        const key = cleanStr(cRec.key ?? cRec.id, 64);
-        const label = cleanStr(cRec.label ?? cRec.title ?? key, 64);
-        if (!key || !label) continue;
-        const align =
-          cRec.align === 'left' || cRec.align === 'right' || cRec.align === 'center'
-            ? cRec.align
-            : undefined;
-        columns.push({
-          key,
-          label,
-          ...(align ? { align } : {}),
-          ...(cRec.numeric === true ? { numeric: true } : {}),
-        });
+        if (canCacheCols) {
+          cache.tableColumnsCache.set(obj.columns, columns);
+        }
       }
       if (columns.length === 0) return null;
       const rows: Array<Record<string, string | number | boolean>> = [];
       if (Array.isArray(obj.rows)) {
-        for (const rawRow of obj.rows.slice(0, MAX_DATA_ITEMS)) {
+        const rowCount = Math.min(MAX_DATA_ITEMS, obj.rows.length);
+        for (let rIdx = 0; rIdx < rowCount; rIdx += 1) {
+          const rawRow = obj.rows[rIdx];
           if (!rawRow || typeof rawRow !== 'object') continue;
+          const canCacheRow = cache !== undefined && cache.closed.has(rawRow);
+          if (canCacheRow) {
+            const cachedRow = cache.tableRowCache.get(rawRow);
+            if (cachedRow !== undefined && cachedRow.columns === columns) {
+              rows.push(cachedRow.row);
+              continue;
+            }
+          }
+          let mapped: Record<string, string | number | boolean>;
           if (Array.isArray(rawRow)) {
-            const mapped: Record<string, string | number | boolean> = {};
+            mapped = {};
             for (let ci = 0; ci < columns.length; ci += 1) {
               const cell = rawRow[ci];
               if (typeof cell === 'number' && Number.isFinite(cell)) mapped[columns[ci].key] = cell;
               else if (typeof cell === 'boolean') mapped[columns[ci].key] = cell;
               else if (typeof cell === 'string') mapped[columns[ci].key] = cell.slice(0, 240);
             }
-            rows.push(mapped);
-            continue;
+          } else {
+            const rRec = rawRow as Record<string, unknown>;
+            mapped = {};
+            for (const col of columns) {
+              if (!Object.prototype.hasOwnProperty.call(rRec, col.key)) continue;
+              const cell = rRec[col.key];
+              if (typeof cell === 'number' && Number.isFinite(cell)) mapped[col.key] = cell;
+              else if (typeof cell === 'boolean') mapped[col.key] = cell;
+              else if (typeof cell === 'string') mapped[col.key] = cell.slice(0, 240);
+            }
+            const rawRowUrl = rRec.sourceUrl ?? rRec.__sourceUrl ?? rRec.url;
+            if (isValidHi0UiActionUrl(rawRowUrl)) {
+              mapped.__sourceUrl = rawRowUrl.trim();
+            }
           }
-          const rRec = rawRow as Record<string, unknown>;
-          const mapped: Record<string, string | number | boolean> = {};
-          for (const col of columns) {
-            if (!Object.prototype.hasOwnProperty.call(rRec, col.key)) continue;
-            const cell = rRec[col.key];
-            if (typeof cell === 'number' && Number.isFinite(cell)) mapped[col.key] = cell;
-            else if (typeof cell === 'boolean') mapped[col.key] = cell;
-            else if (typeof cell === 'string') mapped[col.key] = cell.slice(0, 240);
-          }
-          const rawRowUrl = rRec.sourceUrl ?? rRec.__sourceUrl ?? rRec.url;
-          if (isValidHi0UiActionUrl(rawRowUrl)) {
-            mapped.__sourceUrl = rawRowUrl.trim();
+          if (canCacheRow) {
+            cache.tableRowCache.set(rawRow, { columns, row: mapped });
           }
           rows.push(mapped);
         }
@@ -1988,6 +2076,7 @@ function normalizeHi0UiNodeCore(obj: Record<string, unknown>, depth: number): Hi
 export function normalizeHi0UiDocument(
   raw: unknown,
   options: { allowEmptyStreamingShell?: boolean } = {},
+  cache?: Hi0UiNormalizationCache,
 ): Hi0UiDocument | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return null;
@@ -2034,11 +2123,11 @@ export function normalizeHi0UiDocument(
 
   let root: Hi0UiNode | null = null;
   if (obj.root && typeof obj.root === 'object') {
-    root = normalizeHi0UiNode(obj.root, 0);
+    root = normalizeHi0UiNode(obj.root, 0, cache);
   } else if (Array.isArray(obj.children)) {
-    root = normalizeHi0UiNode({ type: 'stack', gap: obj.gap, children: obj.children }, 0);
+    root = normalizeHi0UiNode({ type: 'stack', gap: obj.gap, children: obj.children }, 0, cache);
   } else if (typeof obj.type === 'string') {
-    root = normalizeHi0UiNode(obj, 0);
+    root = normalizeHi0UiNode(obj, 0, cache);
   }
 
   if (!root) {
@@ -2077,6 +2166,32 @@ interface JsonContainerFrame {
     | 'after_comma';
   /** Output buffer length right before the current in-progress entry (or comma before it). */
   beforeEntryLen: number;
+  /** Live object container (when building AST and kind === 'object'). */
+  obj?: Record<string, unknown>;
+  /** Live array container (when building AST and kind === 'array'). */
+  arr?: unknown[];
+  /** Current object property key once the key string completes (when building AST). */
+  currentKey?: string | null;
+}
+
+function setOwnProp(target: Record<string, unknown>, key: string, value: unknown): void {
+  if (key === '__proto__') {
+    Object.defineProperty(target, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  } else {
+    target[key] = value;
+  }
+}
+
+function parseHexDigit(code: number): number {
+  if (code >= 0x30 && code <= 0x39) return code - 0x30;
+  if (code >= 0x61 && code <= 0x66) return code - 0x61 + 10;
+  if (code >= 0x41 && code <= 0x46) return code - 0x41 + 10;
+  return -1;
 }
 
 function stripFenceWrapper(raw: string): string {
@@ -2100,28 +2215,51 @@ const TRAILING_UNICODE_ESCAPE_RE = /\\u[0-9a-fA-F]{0,3}$/;
 
 type FenceCacheTag = '1' | '0' | 'u';
 
+interface AstSnapshotResult {
+  ok: boolean;
+  value: unknown;
+  error: string | null;
+}
+
 /**
- * Stateful incremental O(N) stack-driven partial JSON scanner.
- * Preserves container stack, string/escape state, primitive offsets, and emitted output chunks
- * across growing streaming prefixes while keeping `snapshot()` non-destructive.
+ * Stateful incremental O(N) stack-driven partial JSON scanner & AST builder.
+ * - In string-repair mode (`buildAst = false`), preserves emitted repaired JSON for `repairPartialHi0UiJson`.
+ * - In AST mode (`buildAst = true`), builds parsed JS objects/arrays directly on the stack, marks closed
+ *   containers immutable for structural sharing, and snapshots only the open active spine without
+ *   allocating a repaired JSON string or running `JSON.parse`.
  */
 class IncrementalHi0UiJsonScanner {
+  readonly buildAst: boolean;
   firstBrace = -1;
   stack: JsonContainerFrame[] = [];
   outStr = '';
   outLen = 0;
   inString = false;
   escaped = false;
+  strBuf = '';
+  unicodePending = 0;
+  unicodeAcc = 0;
   primitiveStartOutLen = -1;
   primitiveStartSrcIdx = -1;
   i = 0;
   stopped = false;
   rootClosed = false;
   hadSanitization = false;
+  parseError: string | null = null;
+  rootValue: Record<string, unknown> | null = null;
+  astRevision = 0;
+  normCache: Hi0UiNormalizationCache;
   lastClean = '';
   lastFenceTag: FenceCacheTag | '' = '';
-  lastRepaired: string | null = null;
+  lastAstRevision = -1;
+  lastTailKind = -1;
+  lastTailValue: unknown = undefined;
   lastResult: Hi0UiCompileResult | null = null;
+
+  constructor(buildAst = false) {
+    this.buildAst = buildAst;
+    this.normCache = createHi0UiNormalizationCache();
+  }
 
   reset(): void {
     this.firstBrace = -1;
@@ -2130,15 +2268,24 @@ class IncrementalHi0UiJsonScanner {
     this.outLen = 0;
     this.inString = false;
     this.escaped = false;
+    this.strBuf = '';
+    this.unicodePending = 0;
+    this.unicodeAcc = 0;
     this.primitiveStartOutLen = -1;
     this.primitiveStartSrcIdx = -1;
     this.i = 0;
     this.stopped = false;
     this.rootClosed = false;
     this.hadSanitization = false;
+    this.parseError = null;
+    this.rootValue = null;
+    this.astRevision = 0;
+    this.normCache = createHi0UiNormalizationCache();
     this.lastClean = '';
     this.lastFenceTag = '';
-    this.lastRepaired = null;
+    this.lastAstRevision = -1;
+    this.lastTailKind = -1;
+    this.lastTailValue = undefined;
     this.lastResult = null;
   }
 
@@ -2172,6 +2319,11 @@ class IncrementalHi0UiJsonScanner {
       this.i = found;
     } else {
       this.lastClean = clean;
+    }
+
+    if (this.buildAst) {
+      this.advanceAst(clean);
+      return;
     }
 
     const src = clean;
@@ -2493,6 +2645,469 @@ class IncrementalHi0UiJsonScanner {
     this.hadSanitization = hadSanitization;
   }
 
+  private advanceAst(src: string): void {
+    const stack = this.stack;
+    const closed = this.normCache.closed;
+    let inString = this.inString;
+    let escaped = this.escaped;
+    let strBuf = this.strBuf;
+    let strSliceStart = -1;
+    let unicodePending = this.unicodePending;
+    let unicodeAcc = this.unicodeAcc;
+    let primitiveStartSrcIdx = this.primitiveStartSrcIdx;
+    let i = this.i;
+    let stopped = false;
+    let rootClosed = false;
+    let hadSanitization = this.hadSanitization;
+    let parseError = this.parseError;
+    let astRevision = this.astRevision;
+
+    const flushStrSlice = (endIdx: number): void => {
+      if (strSliceStart !== -1) {
+        if (endIdx > strSliceStart) {
+          strBuf += src.slice(strSliceStart, endIdx);
+        }
+        strSliceStart = -1;
+      }
+    };
+
+    const commitValueToTop = (val: unknown): void => {
+      const top = stack[stack.length - 1];
+      if (!top) return;
+      if (top.kind === 'object') {
+        setOwnProp(top.obj!, top.currentKey!, val);
+        top.currentKey = null;
+      } else {
+        top.arr!.push(val);
+      }
+      top.phase = 'after_value';
+      astRevision += 1;
+    };
+
+    const finishPrimitiveIfOpen = (endIdx: number): boolean => {
+      if (primitiveStartSrcIdx === -1) return true;
+      const tok = src.slice(primitiveStartSrcIdx, endIdx);
+      primitiveStartSrcIdx = -1;
+      if (tok === 'true') {
+        commitValueToTop(true);
+        return true;
+      }
+      if (tok === 'false') {
+        commitValueToTop(false);
+        return true;
+      }
+      if (tok === 'null') {
+        commitValueToTop(null);
+        return true;
+      }
+      if (VALID_JSON_NUMBER_RE.test(tok)) {
+        commitValueToTop(Number(tok));
+        return true;
+      }
+      return false;
+    };
+
+    while (i < src.length) {
+      const code = src.charCodeAt(i);
+
+      if (inString) {
+        if (unicodePending > 0) {
+          const digit = parseHexDigit(code);
+          if (digit === -1) {
+            parseError = 'Invalid Unicode escape sequence';
+            astRevision += 1;
+            stopped = true;
+            break;
+          }
+          unicodeAcc = (unicodeAcc << 4) | digit;
+          unicodePending -= 1;
+          if (unicodePending === 0) {
+            strBuf += String.fromCharCode(unicodeAcc);
+            unicodeAcc = 0;
+          }
+          i += 1;
+          continue;
+        }
+        if (escaped) {
+          escaped = false;
+          if (code === 0x22 /* " */) strBuf += '"';
+          else if (code === 0x5c /* \\ */) strBuf += '\\';
+          else if (code === 0x2f /* / */) strBuf += '/';
+          else if (code === 0x62 /* b */) strBuf += '\b';
+          else if (code === 0x66 /* f */) strBuf += '\f';
+          else if (code === 0x6e /* n */) strBuf += '\n';
+          else if (code === 0x72 /* r */) strBuf += '\r';
+          else if (code === 0x74 /* t */) strBuf += '\t';
+          else if (code === 0x75 /* u */) {
+            unicodePending = 4;
+            unicodeAcc = 0;
+          } else {
+            parseError = 'Invalid escape character in string';
+            astRevision += 1;
+            stopped = true;
+            break;
+          }
+          i += 1;
+          continue;
+        }
+        if (code === 0x5c /* \\ */) {
+          flushStrSlice(i);
+          escaped = true;
+          i += 1;
+          continue;
+        }
+        if (code === 0x22 /* " */) {
+          flushStrSlice(i);
+          inString = false;
+          const completed = strBuf;
+          strBuf = '';
+          const top = stack[stack.length - 1];
+          if (top) {
+            if (top.kind === 'object' && top.phase === 'in_key') {
+              top.currentKey = completed;
+              top.phase = 'expect_colon';
+            } else {
+              commitValueToTop(completed);
+            }
+          }
+          i += 1;
+          continue;
+        }
+        if (code < 0x20) {
+          // Raw control characters inside open LLM strings are preserved as their decoded char
+          hadSanitization = true;
+        }
+        if (strSliceStart === -1) {
+          strSliceStart = i;
+        }
+        i += 1;
+        continue;
+      }
+
+      // Outside string
+      if (
+        code === 0x20 /* ' ' */ ||
+        code === 0x09 /* \t */ ||
+        code === 0x0a /* \n */ ||
+        code === 0x0d /* \r */
+      ) {
+        if (primitiveStartSrcIdx !== -1) {
+          if (!finishPrimitiveIfOpen(i)) {
+            stopped = true;
+            break;
+          }
+        }
+        i += 1;
+        continue;
+      }
+
+      if (
+        primitiveStartSrcIdx !== -1 &&
+        (code === 0x2c /* , */ || code === 0x7d /* } */ || code === 0x5d /* ] */)
+      ) {
+        if (!finishPrimitiveIfOpen(i)) {
+          stopped = true;
+          break;
+        }
+      }
+
+      if (code === 0x7b /* { */) {
+        const parent = stack[stack.length - 1];
+        if (parent) {
+          if (parent.kind === 'object') {
+            if (parent.phase !== 'expect_value') {
+              parseError = 'Unexpected object start in object';
+              astRevision += 1;
+              stopped = true;
+              break;
+            }
+          } else if (
+            parent.phase !== 'expect_value_or_end' &&
+            parent.phase !== 'expect_value' &&
+            parent.phase !== 'after_comma'
+          ) {
+            parseError = 'Unexpected object start in array';
+            astRevision += 1;
+            stopped = true;
+            break;
+          }
+        }
+        stack.push({
+          kind: 'object',
+          phase: 'expect_key_or_end',
+          beforeEntryLen: 0,
+          obj: {},
+          currentKey: null,
+        });
+        astRevision += 1;
+        i += 1;
+        continue;
+      }
+
+      if (code === 0x5b /* [ */) {
+        const parent = stack[stack.length - 1];
+        if (!parent) {
+          parseError = 'Unexpected array start at root';
+          astRevision += 1;
+          stopped = true;
+          break;
+        }
+        if (parent.kind === 'object') {
+          if (parent.phase !== 'expect_value') {
+            parseError = 'Unexpected array start in object';
+            astRevision += 1;
+            stopped = true;
+            break;
+          }
+        } else if (
+          parent.phase !== 'expect_value_or_end' &&
+          parent.phase !== 'expect_value' &&
+          parent.phase !== 'after_comma'
+        ) {
+          parseError = 'Unexpected array start in array';
+          astRevision += 1;
+          stopped = true;
+          break;
+        }
+        stack.push({
+          kind: 'array',
+          phase: 'expect_value_or_end',
+          beforeEntryLen: 0,
+          arr: [],
+        });
+        astRevision += 1;
+        i += 1;
+        continue;
+      }
+
+      if (code === 0x7d /* } */) {
+        const top = stack[stack.length - 1];
+        if (!top || top.kind !== 'object') {
+          stopped = true;
+          break;
+        }
+        if (top.phase === 'after_comma') {
+          hadSanitization = true;
+        }
+        stack.pop();
+        const completedObj = top.obj!;
+        closed.add(completedObj);
+        if (stack.length === 0) {
+          this.rootValue = completedObj;
+          astRevision += 1;
+          i += 1;
+          stopped = true;
+          rootClosed = true;
+          break;
+        }
+        commitValueToTop(completedObj);
+        i += 1;
+        continue;
+      }
+
+      if (code === 0x5d /* ] */) {
+        const top = stack[stack.length - 1];
+        if (!top || top.kind !== 'array') {
+          stopped = true;
+          break;
+        }
+        if (top.phase === 'after_comma') {
+          hadSanitization = true;
+        }
+        stack.pop();
+        const completedArr = top.arr!;
+        closed.add(completedArr);
+        if (stack.length === 0) {
+          astRevision += 1;
+          i += 1;
+          stopped = true;
+          rootClosed = true;
+          break;
+        }
+        commitValueToTop(completedArr);
+        i += 1;
+        continue;
+      }
+
+      if (code === 0x22 /* " */) {
+        const top = stack[stack.length - 1];
+        if (!top) {
+          stopped = true;
+          break;
+        }
+        if (
+          top.kind === 'object' &&
+          (top.phase === 'expect_key_or_end' || top.phase === 'after_comma')
+        ) {
+          top.phase = 'in_key';
+        } else if (
+          (top.kind === 'object' && top.phase === 'expect_value') ||
+          (top.kind === 'array' &&
+            (top.phase === 'expect_value_or_end' ||
+              top.phase === 'expect_value' ||
+              top.phase === 'after_comma'))
+        ) {
+          top.phase = 'expect_value';
+        } else {
+          stopped = true;
+          break;
+        }
+        inString = true;
+        strBuf = '';
+        strSliceStart = -1;
+        escaped = false;
+        unicodePending = 0;
+        unicodeAcc = 0;
+        i += 1;
+        continue;
+      }
+
+      if (code === 0x3a /* : */) {
+        const top = stack[stack.length - 1];
+        if (!top || top.kind !== 'object' || top.phase !== 'expect_colon') {
+          stopped = true;
+          break;
+        }
+        top.phase = 'expect_value';
+        i += 1;
+        continue;
+      }
+
+      if (code === 0x2c /* , */) {
+        const top = stack[stack.length - 1];
+        if (!top || top.phase !== 'after_value') {
+          stopped = true;
+          break;
+        }
+        top.phase = 'after_comma';
+        i += 1;
+        continue;
+      }
+
+      // Primitive character (number, true, false, null)
+      const top = stack[stack.length - 1];
+      if (!top) {
+        stopped = true;
+        break;
+      }
+      if (primitiveStartSrcIdx === -1) {
+        if (top.kind === 'object' && top.phase !== 'expect_value') {
+          stopped = true;
+          break;
+        }
+        if (
+          top.kind === 'array' &&
+          top.phase !== 'expect_value_or_end' &&
+          top.phase !== 'expect_value' &&
+          top.phase !== 'after_comma'
+        ) {
+          stopped = true;
+          break;
+        }
+        top.phase = 'expect_value';
+        primitiveStartSrcIdx = i;
+      }
+      i += 1;
+    }
+
+    if (inString) {
+      flushStrSlice(i);
+    }
+
+    this.inString = inString;
+    this.escaped = escaped;
+    this.strBuf = strBuf;
+    this.unicodePending = unicodePending;
+    this.unicodeAcc = unicodeAcc;
+    this.primitiveStartSrcIdx = primitiveStartSrcIdx;
+    this.i = i;
+    this.stopped = stopped;
+    this.rootClosed = rootClosed;
+    this.hadSanitization = hadSanitization;
+    this.parseError = parseError;
+    this.astRevision = astRevision;
+  }
+
+  private resolvePartialLeaf(): { kind: 0 | 1 | 2; value: unknown } {
+    if (this.stack.length === 0) {
+      return { kind: 0, value: undefined };
+    }
+    const top = this.stack[this.stack.length - 1]!;
+    if (this.inString) {
+      if (top.kind === 'object' && top.phase === 'in_key') {
+        return { kind: 0, value: undefined };
+      }
+      return { kind: 1, value: this.strBuf };
+    }
+    if (this.primitiveStartSrcIdx !== -1) {
+      const tok = this.lastClean.slice(this.primitiveStartSrcIdx, this.i);
+      if ('true'.startsWith(tok)) {
+        return { kind: 2, value: true };
+      }
+      if ('false'.startsWith(tok)) {
+        return { kind: 2, value: false };
+      }
+      if ('null'.startsWith(tok)) {
+        return { kind: 2, value: null };
+      }
+      const numTok = tok.replace(/[eE][+-]?$/, '').replace(/\.$/, '');
+      if (VALID_JSON_NUMBER_RE.test(numTok)) {
+        return { kind: 2, value: Number(numTok) };
+      }
+      return { kind: 0, value: undefined };
+    }
+    return { kind: 0, value: undefined };
+  }
+
+  snapshotValue(precomputedLeaf?: { kind: 0 | 1 | 2; value: unknown }): AstSnapshotResult {
+    if (this.firstBrace === -1) {
+      return { ok: false, value: null, error: null };
+    }
+    if (this.parseError !== null) {
+      return { ok: false, value: null, error: this.parseError };
+    }
+    const stack = this.stack;
+    if (stack.length === 0) {
+      return { ok: this.rootValue !== null, value: this.rootValue, error: null };
+    }
+
+    let rootClone: Record<string, unknown> | unknown[] | null = null;
+    let prevClone: Record<string, unknown> | unknown[] | null = null;
+
+    for (let k = 0; k < stack.length; k += 1) {
+      const frame = stack[k]!;
+      const clone: Record<string, unknown> | unknown[] =
+        frame.kind === 'object' ? { ...frame.obj! } : [...frame.arr!];
+      if (k === 0) {
+        rootClone = clone;
+      } else {
+        const parent = stack[k - 1]!;
+        if (parent.kind === 'object') {
+          setOwnProp(prevClone as Record<string, unknown>, parent.currentKey!, clone);
+        } else {
+          (prevClone as unknown[]).push(clone);
+        }
+      }
+      prevClone = clone;
+    }
+
+    const leaf = precomputedLeaf ?? this.resolvePartialLeaf();
+    if (leaf.kind !== 0 && prevClone !== null) {
+      const top = stack[stack.length - 1]!;
+      if (top.kind === 'object') {
+        setOwnProp(prevClone as Record<string, unknown>, top.currentKey!, leaf.value);
+      } else {
+        (prevClone as unknown[]).push(leaf.value);
+      }
+    }
+
+    return { ok: true, value: rootClone, error: null };
+  }
+
+  getTailSignature(): { kind: 0 | 1 | 2; value: unknown } {
+    return this.resolvePartialLeaf();
+  }
+
   private buildClosers(): string {
     const stack = this.stack;
     if (stack.length === 0) return '';
@@ -2578,7 +3193,7 @@ class IncrementalHi0UiJsonScanner {
 
 function repairPreStrippedHi0UiJson(cleanInput: string): string | null {
   if (!cleanInput) return null;
-  const scanner = new IncrementalHi0UiJsonScanner();
+  const scanner = new IncrementalHi0UiJsonScanner(false);
   scanner.advance(cleanInput);
   return scanner.snapshot();
 }
@@ -2660,7 +3275,7 @@ function acquireScannerSessionForClean(clean: string): {
     return { scanner: recycled, knownPrefixMatch: true };
   }
 
-  const created = new IncrementalHi0UiJsonScanner();
+  const created = new IncrementalHi0UiJsonScanner(true);
   streamingScannerSessions.unshift(created);
   return { scanner: created, knownPrefixMatch: true };
 }
@@ -2751,47 +3366,49 @@ function compileOpenCleanWithScanner(
     return scanner.lastResult;
   }
 
-  const prevRepaired = scanner.lastRepaired;
+  const prevAstRevision = scanner.lastAstRevision;
+  const prevTailKind = scanner.lastTailKind;
+  const prevTailValue = scanner.lastTailValue;
   const prevFenceTag = scanner.lastFenceTag;
   const prevResult = scanner.lastResult;
 
   scanner.advance(clean, knownPrefixMatch);
 
-  // Fast path: root container is balanced with no trailing garbage or sanitization fixups
+  // Fast path: root container is balanced with no trailing garbage, sanitization fixups, or parse errors
   if (
     scanner.rootClosed &&
     scanner.firstBrace === 0 &&
     scanner.i === clean.length &&
-    !scanner.hadSanitization
+    !scanner.hadSanitization &&
+    scanner.parseError === null &&
+    scanner.rootValue !== null
   ) {
-    try {
-      const parsed = JSON.parse(clean) as unknown;
-      const doc = normalizeHi0UiDocument(parsed, {
-        allowEmptyStreamingShell: options.fenceClosed === false,
-      });
-      const result: Hi0UiCompileResult = doc
-        ? {
-            ok: true,
-            document: doc,
-            streaming: options.fenceClosed === false,
-          }
-        : {
-            ok: false,
-            document: null,
-            streaming: options.fenceClosed === false,
-            error: 'Valid JSON did not match Hi0UiDocument schema',
-          };
-      scanner.lastFenceTag = fenceTag;
-      scanner.lastRepaired = clean;
-      scanner.lastResult = result;
-      return result;
-    } catch {
-      // Fall through to repaired snapshot
-    }
+    const doc = normalizeHi0UiDocument(
+      scanner.rootValue,
+      { allowEmptyStreamingShell: options.fenceClosed === false },
+      scanner.normCache,
+    );
+    const result: Hi0UiCompileResult = doc
+      ? {
+          ok: true,
+          document: doc,
+          streaming: options.fenceClosed === false,
+        }
+      : {
+          ok: false,
+          document: null,
+          streaming: options.fenceClosed === false,
+          error: 'Valid JSON did not match Hi0UiDocument schema',
+        };
+    scanner.lastFenceTag = fenceTag;
+    scanner.lastAstRevision = scanner.astRevision;
+    scanner.lastTailKind = 0;
+    scanner.lastTailValue = undefined;
+    scanner.lastResult = result;
+    return result;
   }
 
-  const repaired = scanner.snapshot();
-  if (!repaired) {
+  if (scanner.firstBrace === -1) {
     const result: Hi0UiCompileResult = {
       ok: false,
       document: null,
@@ -2799,51 +3416,66 @@ function compileOpenCleanWithScanner(
       error: 'Unable to locate JSON object start',
     };
     scanner.lastFenceTag = fenceTag;
-    scanner.lastRepaired = null;
+    scanner.lastAstRevision = scanner.astRevision;
+    scanner.lastTailKind = -1;
+    scanner.lastTailValue = undefined;
     scanner.lastResult = result;
     return result;
   }
 
-  if (repaired === prevRepaired && prevFenceTag === fenceTag && prevResult !== null) {
+  const tail = scanner.getTailSignature();
+  if (
+    scanner.parseError === null &&
+    scanner.astRevision === prevAstRevision &&
+    tail.kind === prevTailKind &&
+    Object.is(tail.value, prevTailValue) &&
+    prevFenceTag === fenceTag &&
+    prevResult !== null &&
+    prevResult.streaming === true
+  ) {
     scanner.lastFenceTag = fenceTag;
-    scanner.lastRepaired = repaired;
-    scanner.lastResult = prevResult;
     return prevResult;
   }
 
-  try {
-    const parsed = JSON.parse(repaired) as unknown;
-    const doc = normalizeHi0UiDocument(parsed, {
-      allowEmptyStreamingShell: true,
-    });
-    const result: Hi0UiCompileResult = doc
-      ? {
-          ok: true,
-          document: doc,
-          streaming: true,
-        }
-      : {
-          ok: false,
-          document: null,
-          streaming: true,
-          error: 'Partial JSON shell awaiting initial UI fields',
-        };
-    scanner.lastFenceTag = fenceTag;
-    scanner.lastRepaired = repaired;
-    scanner.lastResult = result;
-    return result;
-  } catch (err) {
+  const snap = scanner.snapshotValue(tail);
+  if (!snap.ok) {
     const result: Hi0UiCompileResult = {
       ok: false,
       document: null,
       streaming: true,
-      error: err instanceof Error ? err.message : 'Partial JSON repair failed',
+      error: snap.error ?? 'Partial JSON repair failed',
     };
     scanner.lastFenceTag = fenceTag;
-    scanner.lastRepaired = repaired;
+    scanner.lastAstRevision = scanner.astRevision;
+    scanner.lastTailKind = tail.kind;
+    scanner.lastTailValue = tail.value;
     scanner.lastResult = result;
     return result;
   }
+
+  const doc = normalizeHi0UiDocument(
+    snap.value,
+    { allowEmptyStreamingShell: true },
+    scanner.normCache,
+  );
+  const result: Hi0UiCompileResult = doc
+    ? {
+        ok: true,
+        document: doc,
+        streaming: true,
+      }
+    : {
+        ok: false,
+        document: null,
+        streaming: true,
+        error: 'Partial JSON shell awaiting initial UI fields',
+      };
+  scanner.lastFenceTag = fenceTag;
+  scanner.lastAstRevision = scanner.astRevision;
+  scanner.lastTailKind = tail.kind;
+  scanner.lastTailValue = tail.value;
+  scanner.lastResult = result;
+  return result;
 }
 
 export interface StreamingHi0UiCompiler {
@@ -2856,7 +3488,7 @@ export interface StreamingHi0UiCompiler {
  * card so callers avoid global prefix-pool lookup overhead across chunks.
  */
 export function createStreamingHi0UiCompiler(): StreamingHi0UiCompiler {
-  const scanner = new IncrementalHi0UiJsonScanner();
+  const scanner = new IncrementalHi0UiJsonScanner(true);
   return {
     compile(
       rawPartialText: string,
@@ -2871,6 +3503,41 @@ export function createStreamingHi0UiCompiler(): StreamingHi0UiCompiler {
         };
       }
       if (options.fenceClosed === true) {
+        if (scanner.canExtend(clean)) {
+          scanner.advance(clean, true);
+          if (
+            scanner.rootClosed &&
+            scanner.firstBrace === 0 &&
+            scanner.i === clean.length &&
+            !scanner.hadSanitization &&
+            scanner.parseError === null &&
+            scanner.rootValue !== null
+          ) {
+            const doc = normalizeHi0UiDocument(
+              scanner.rootValue,
+              { allowEmptyStreamingShell: false },
+              scanner.normCache,
+            );
+            const result: Hi0UiCompileResult = doc
+              ? {
+                  ok: true,
+                  document: doc,
+                  streaming: false,
+                }
+              : {
+                  ok: false,
+                  document: null,
+                  streaming: false,
+                  error: 'Valid JSON did not match Hi0UiDocument schema',
+                };
+            scanner.lastFenceTag = '1';
+            scanner.lastAstRevision = scanner.astRevision;
+            scanner.lastTailKind = 0;
+            scanner.lastTailValue = undefined;
+            scanner.lastResult = result;
+            return result;
+          }
+        }
         return compileClosedCleanHi0Ui(clean);
       }
       return compileOpenCleanWithScanner(scanner, clean, options);

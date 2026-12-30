@@ -3529,20 +3529,21 @@ test('Act 0 onboarding exposes multi-provider selector, Gemini fast path, keyles
     appSrc,
     /onOpenAgentSettings=\{\(\) =>\s*managedAgent\.configured \? openSettingsAt\('agent'\) : openOnboardingSetup\('login'\)\s*\}/,
   );
-  const onCompleteIdx = appSrc.indexOf('onComplete={() => {');
-  assert.ok(onCompleteIdx >= 0);
-  const onCompleteSlice = appSrc.slice(onCompleteIdx, onCompleteIdx + 700);
-  assert.ok(onCompleteSlice.includes("localStorage.setItem('hi0.onboarding.v1.done', 'true')"));
-  assert.ok(onCompleteSlice.includes('stripOnboardingQueryParam'));
+  assert.ok(appSrc.includes('onComplete={completeOnboardingExit}'));
+  const completeExitIdx = appSrc.indexOf('const completeOnboardingExit = useCallback(() => {');
+  assert.ok(completeExitIdx >= 0);
+  const completeExitSlice = appSrc.slice(completeExitIdx, completeExitIdx + 1350);
+  assert.ok(completeExitSlice.includes("localStorage.setItem('hi0.onboarding.v1.done', 'true')"));
+  assert.ok(completeExitSlice.includes('stripOnboardingQueryParam'));
 
-  // 5. Hi0Onboarding wires Act 0 non-Gemini saves through directWakeAllowed / abyss silent bootstrap or handleEnterDesktop
+  // 5. Hi0Onboarding wires Act 0 non-Gemini saves through directWakeAllowed and the shared space-gated exit coordinator
   const onboardingSrc = readFileSync(resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'), 'utf8');
   const act0SavedIdx = onboardingSrc.indexOf('const handleAct0BrainSaved = useCallback(');
   assert.ok(act0SavedIdx >= 0);
   const act0SavedSlice = onboardingSrc.slice(act0SavedIdx, act0SavedIdx + 1400);
   assert.ok(act0SavedSlice.includes('await awaitAgentChangedRefresh(onAgentChanged)'));
   assert.ok(act0SavedSlice.includes('!directWakeAllowed'));
-  assert.ok(act0SavedSlice.includes('handleEnterDesktop()'));
+  assert.ok(act0SavedSlice.includes('runCoordinatedExit('));
 
   resetManagedAgentStoreForTest();
 });
@@ -4210,7 +4211,7 @@ test('FTS5 history search client, snippet highlighting, and jump-to-message rend
     'utf8',
   );
   assert.match(activitySrc, /new AbortController\(\)/);
-  assert.match(activitySrc, /managed\s*\.\s*searchHistory\(trimmedSearchQuery/);
+  assert.match(activitySrc, /managed(?:Actions)?\s*\.\s*searchHistory\(trimmedSearchQuery/);
   assert.match(activitySrc, /activity\.historyPanel\.messageMatches/);
   assert.match(activitySrc, /activity\.historyPanel\.updatingMatches/);
   assert.match(activitySrc, /activity\.historyPanel\.showMoreMatches/);

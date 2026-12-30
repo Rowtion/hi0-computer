@@ -39,6 +39,10 @@ import {
   type WindowRect,
 } from './window-layout';
 import {
+  createWaylandSnapshotCapturer,
+  type WaylandSnapshotCapturer,
+} from './wayland-snapshot';
+import {
   buildBrowserTabSnapshotUrl,
   isNewTabBrowserUrl,
   makeSpatialWaylandCardId,
@@ -1674,6 +1678,13 @@ export const WlandStage = memo(function WlandStage({
     () => new Map(),
   );
   const waylandSnapshotsRef = useRef<Map<string, string>>(new Map());
+  const waylandSnapshotCapturerRef = useRef<WaylandSnapshotCapturer | null>(null);
+  useEffect(() => {
+    return () => {
+      waylandSnapshotCapturerRef.current?.dispose();
+      waylandSnapshotCapturerRef.current = null;
+    };
+  }, []);
   const [focusedWaylandKey, setFocusedWaylandKey] = useState<string | null>(null);
   const focusedWaylandKeyRef = useRef<string | null>(null);
   focusedWaylandKeyRef.current = focusedWaylandKey;
@@ -2048,83 +2059,18 @@ export const WlandStage = memo(function WlandStage({
   const captureWaylandSnapshots = () => {
     const wl = wlandRef.current;
     if (!wl || typeof document === 'undefined') return;
-    let changed = false;
-    const next = new Map(waylandSnapshotsRef.current);
-    const liveKeys = new Set<string>();
-    for (const vw of wl.view.windows()) {
-      liveKeys.add(vw.key);
-      try {
-        const pixels = wl.view.readPixels(vw.conn, vw.surface);
-        const srcCanvas = vw.element.querySelector('canvas');
-        if (!srcCanvas || srcCanvas.width <= 0 || srcCanvas.height <= 0) continue;
-        const targetW = Math.min(560, srcCanvas.width);
-        const targetH = Math.max(1, Math.round((targetW * srcCanvas.height) / srcCanvas.width));
-        const off = document.createElement('canvas');
-        off.width = targetW;
-        off.height = targetH;
-        const ctx2d = off.getContext('2d');
-        if (!ctx2d) continue;
-        ctx2d.drawImage(srcCanvas, 0, 0, targetW, targetH);
-
-        if (pixels && pixels.width > 0 && pixels.height > 0) {
-          const probe = ctx2d.getImageData(
-            0,
-            0,
-            Math.min(8, targetW),
-            Math.min(8, targetH),
-          ).data;
-          let anyOpaque = false;
-          for (let i = 3; i < probe.length; i += 4) {
-            if (probe[i]! > 0) {
-              anyOpaque = true;
-              break;
-            }
-          }
-          if (!anyOpaque) {
-            const full = document.createElement('canvas');
-            full.width = pixels.width;
-            full.height = pixels.height;
-            const fctx = full.getContext('2d');
-            if (fctx) {
-              const flipped = new Uint8ClampedArray(pixels.width * pixels.height * 4);
-              const rowBytes = pixels.width * 4;
-              for (let y = 0; y < pixels.height; y++) {
-                const srcOff = (pixels.height - 1 - y) * rowBytes;
-                flipped.set(pixels.data.subarray(srcOff, srcOff + rowBytes), y * rowBytes);
-              }
-              for (let i = 3; i < flipped.length; i += 4) {
-                if (flipped[i] === 0) flipped[i] = 255;
-              }
-              fctx.putImageData(new ImageData(flipped, pixels.width, pixels.height), 0, 0);
-              ctx2d.clearRect(0, 0, targetW, targetH);
-              ctx2d.drawImage(full, 0, 0, targetW, targetH);
-            }
-          }
-        }
-
-        const dataUrl = off.toDataURL('image/webp', 0.86);
-        if (dataUrl && next.get(vw.key) !== dataUrl) {
-          next.set(vw.key, dataUrl);
-          changed = true;
-        }
-      } catch {
-        // Ignore readback failures
-      }
+    if (!waylandSnapshotCapturerRef.current) {
+      waylandSnapshotCapturerRef.current = createWaylandSnapshotCapturer({
+        onSnapshotsChange: (next) => {
+          waylandSnapshotsRef.current = next;
+          setWaylandSnapshots(next);
+        },
+      });
     }
-    for (const key of Array.from(next.keys())) {
-      if (!liveKeys.has(key)) {
-        next.delete(key);
-        changed = true;
-      }
-    }
-    if (changed) {
-      waylandSnapshotsRef.current = next;
-      setWaylandSnapshots(new Map(next));
-    }
+    waylandSnapshotCapturerRef.current.capture(wl.view);
   };
 
   const parkStageToDesktop = () => {
-    captureWaylandSnapshots();
     setBrowserMinimized(true);
     browserMinimizedRef.current = true;
     try {
@@ -2139,6 +2085,7 @@ export const WlandStage = memo(function WlandStage({
       applyWaylandCanvasProjection(waylandProjectionRef.current);
     }
     requestAnimationFrame(() => publishCurrent());
+    captureWaylandSnapshots();
   };
 
   const minimizeHostBrowser = () => {
@@ -3655,6 +3602,7 @@ export const WlandStage = memo(function WlandStage({
       }
       lastReportedWindowsJsonRef.current = '';
       boundsResizeCoalescer.cancel();
+      waylandSnapshotCapturerRef.current?.cancel();
       resizeObserver?.disconnect();
       initializedKnownKeysRef.current = false;
       knownKeysRef.current.clear();
@@ -4546,12 +4494,12 @@ export const WlandStage = memo(function WlandStage({
           spatialDeliverables.length +
           (hasTaskWindow ? 1 : 0);
         if (effectiveBrowserLayout === 'single' && totalCards >= 2) {
-          captureWaylandSnapshots();
           focusedWaylandKeyRef.current = null;
           setFocusedWaylandKey(null);
           browserPreferredLayoutRef.current = 'overview';
           setBrowserPreferredLayout('overview');
           wlandRef.current?.input.blur();
+          captureWaylandSnapshots();
           return;
         }
         parkStageToDesktop();
@@ -4675,10 +4623,10 @@ export const WlandStage = memo(function WlandStage({
                     wlNow?.windows().find((w) => w.key === key)?.close();
                   }}
                   onExitWaylandFocusToOverview={() => {
-                    captureWaylandSnapshots();
                     focusedWaylandKeyRef.current = null;
                     setFocusedWaylandKey(null);
                     wlandRef.current?.input.blur();
+                    captureWaylandSnapshots();
                   }}
                   onParkToDesktop={unifiedSpatialStage ? () => parkStageToDesktop() : undefined}
                   onWaylandProjectionChange={applyWaylandCanvasProjection}

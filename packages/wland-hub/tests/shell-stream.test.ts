@@ -442,13 +442,20 @@ test('guest-shell-jobs preserves timeout stderr suffixes and clamps non-finite t
     assert.equal((minLogRes as { ok: true; data: { stdout: string } }).data.stdout.length, 256);
 
     const logFileName = basename((startRes as { ok: true; data: { logPath: string } }).data.logPath);
-    const logFile = readFileSync(join(workDir, 'out', 'logs', logFileName), 'utf8');
+    const logPath = join(workDir, 'out', 'logs', logFileName);
+    let logFile = '';
+    const flushDeadline = Date.now() + 2_000;
+    while (Date.now() < flushDeadline) {
+      logFile = readFileSync(logPath, 'utf8');
+      if (logFile.includes('Command timed out after 5000ms')) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
     assert.match(logFile, /partial-err/);
     assert.match(logFile, /Command timed out after 5000ms/);
 
     manager.close();
   } finally {
-    rmSync(workDir, { recursive: true, force: true });
+    rmSync(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 

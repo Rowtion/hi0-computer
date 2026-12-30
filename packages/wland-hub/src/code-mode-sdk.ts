@@ -15,6 +15,30 @@ export const CODE_MODE_RESULT_PREFIX = '__HI0_RESULT__';
 export const CODE_MODE_EXIT_PREFIX = '__HI0_EXIT__';
 export const CODE_MODE_READY_PREFIX = '__HI0_READY__';
 
+/**
+ * Tiny (~320-byte) stdin bootstrapper passed via `python3 -u -c` so spawning the
+ * persistent Code Mode supervisor never exceeds Windows' 32 KiB `CreateProcess`
+ * command-line limit (neither in local tests nor through `wsl.exe` in production).
+ * Reads the single initial JSON `init` line from raw fd 0 and passes both the
+ * parsed `init` object and any read-ahead bytes directly into `CODE_MODE_DISPATCHER_PY`.
+ */
+export const CODE_MODE_BOOTSTRAP_PY =
+  'import json,os\n' +
+  'b=bytearray()\n' +
+  'while True:\n' +
+  " i=b.find(b'\\n')\n" +
+  ' if i>=0:break\n' +
+  ' c=os.read(0,65536)\n' +
+  ' if not c:break\n' +
+  ' b.extend(c)\n' +
+  'if b:\n' +
+  " i=b.find(b'\\n')\n" +
+  " l,r=(bytes(b[:i]),bytes(b[i+1:])) if i>=0 else (bytes(b),b'')\n" +
+  " m=json.loads(l.decode('utf-8','replace'))\n" +
+  " s=m.get('dispatcherPy')\n" +
+  ' if isinstance(s,str) and s:\n' +
+  "  exec(compile(s,'<hi0-cm>','exec'),{'__name__':'__main__','_HI0_INIT_MSG':m,'_HI0_STDIN_PREBUF':r})\n";
+
 export const HI0_PYTHON_SDK_SOURCE = String.raw`
 import json
 import os
@@ -2313,7 +2337,7 @@ def emit(prefix, obj):
         sys.stdout.buffer.flush()
 
 
-_stdin_buf = bytearray()
+_stdin_buf = bytearray(globals().get("_HI0_STDIN_PREBUF", b""))
 
 
 def _read_stdin_line():
@@ -3101,10 +3125,12 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, runs_dir, rpc_server, base_env, e
 
 
 def main():
-    raw_init = _read_stdin_line()
-    if not raw_init:
-        return
-    init = json.loads(raw_init.decode("utf-8", errors="replace"))
+    init = globals().pop("_HI0_INIT_MSG", None)
+    if not isinstance(init, dict):
+        raw_init = _read_stdin_line()
+        if not raw_init:
+            return
+        init = json.loads(raw_init.decode("utf-8", errors="replace"))
     if init.get("type") == "shutdown":
         return
 

@@ -1,5 +1,5 @@
-import { useEffect, useRef } from 'react';
-import { AnimatePresence, m, useReducedMotion } from 'motion/react';
+import { forwardRef, useEffect, useRef } from 'react';
+import { AnimatePresence, m, useIsPresent, useReducedMotion } from 'motion/react';
 import { subscribeDocumentTheme } from '../lib/use-document-theme';
 import './motion-primitives.css';
 
@@ -281,6 +281,26 @@ export interface MorphingLabelProps {
   multiline?: boolean;
 }
 
+const MorphingLabelText = forwardRef<HTMLSpanElement, { text: string }>(function MorphingLabelText(
+  { text },
+  ref,
+) {
+  const isPresent = useIsPresent();
+  return (
+    <m.span
+      ref={ref}
+      className="hi0-morph-label__inner"
+      aria-hidden={isPresent ? undefined : true}
+      initial={{ opacity: 0, y: 6, filter: 'blur(3px)' }}
+      animate={{ opacity: 1, y: 0, filter: 'blur(0px)' }}
+      exit={{ opacity: 0, y: -6, filter: 'blur(3px)' }}
+      transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+    >
+      {text}
+    </m.span>
+  );
+});
+
 /**
  * Vertical-roll text swap with subtle 3px blur cross-fade for live Dynamic Island & button status changes.
  */
@@ -306,16 +326,7 @@ export function MorphingLabel({ text, className, title, multiline = false }: Mor
       title={title ?? text}
     >
       <AnimatePresence mode="popLayout" initial={false}>
-        <m.span
-          key={text}
-          className="hi0-morph-label__inner"
-          initial={{ opacity: 0, y: 6, filter: 'blur(3px)' }}
-          animate={{ opacity: 1, y: 0, filter: 'blur(0px)' }}
-          exit={{ opacity: 0, y: -6, filter: 'blur(3px)' }}
-          transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-        >
-          {text}
-        </m.span>
+        <MorphingLabelText key={text} text={text} />
       </AnimatePresence>
     </span>
   );

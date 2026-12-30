@@ -16,10 +16,15 @@ import {
 } from 'lucide-react';
 import { Button, ChromeButton, Tooltip } from '../ui';
 import type { QuickLookOriginRect } from '../components/quick-look-helpers';
-import { ManagedSessionDetailView } from '../managed-agent/ManagedSessionDetailView';
+import {
+  ManagedSessionDetailView,
+  type ManagedSessionDetailViewProps,
+} from '../managed-agent/ManagedSessionDetailView';
 import type { ManagedHistorySearchItem } from '../managed-agent/types';
 import {
-  useManagedAgent,
+  useManagedAgentActions,
+  useManagedAgentShell,
+  useManagedSessionStreaming,
   type ManagedHistorySearchErrorKind,
 } from '../managed-agent/useManagedAgent';
 import { ManagedQueueScheduleView } from './ManagedQueueScheduleView';
@@ -44,7 +49,7 @@ import {
 import { OutputFileIcon } from '../components/OutputFileIcon';
 import { OutputThumbnail } from '../components/OutputThumbnail';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
-import { StatusBadge, VisuallyHidden } from '../ui';
+import { StatusBadge, useLiveAnnouncer, VisuallyHidden } from '../ui';
 import { useI18n } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
@@ -206,6 +211,16 @@ function buildStepCopyText(entry: LiveActivityEntry, localizedSummary: string): 
  * - Right sheet: chronological execution stream showing every turn's Input, structured per-step
  *   Input/Output, and task-scoped deliverables wired directly to native Quick Look preview.
  */
+function ManagedSessionDetailViewWithStreaming({
+  sessionId,
+  ...rest
+}: Omit<ManagedSessionDetailViewProps, 'streaming'> & { sessionId: string | null }) {
+  const streaming = useManagedSessionStreaming(
+    sessionId && sessionId !== '__empty__' ? sessionId : null,
+  );
+  return <ManagedSessionDetailView {...rest} streaming={streaming} />;
+}
+
 export function Hi0ActivityApp({
   entries: entriesProp,
   liveHierarchies: liveHierarchiesProp,
@@ -226,6 +241,7 @@ export function Hi0ActivityApp({
   const entries = entriesProp ?? storeEntries;
   const liveHierarchies = liveHierarchiesProp ?? storeHierarchies;
   const { t, tp, locale } = useI18n();
+  const { announce } = useLiveAnnouncer();
   const reducedMotion = useReducedMotion() ?? false;
 
   const shellRef = useRef<HTMLDivElement | null>(null);
@@ -234,7 +250,8 @@ export function Hi0ActivityApp({
   const prevInitialGalleryViewRef = useRef(Boolean(initialGalleryView));
 
   const mcpStore = useMcpClientsLease(true);
-  const managed = useManagedAgent(true);
+  const managed = useManagedAgentShell(true);
+  const managedActions = useManagedAgentActions();
   const artifacts = useArtifactsList();
   const unifiedOutputsCount = useMemo(() => {
     const unified = projectUnifiedOutputs(recentOutputs, artifacts);
@@ -256,6 +273,8 @@ export function Hi0ActivityApp({
   const settledSearchQueryRef = useRef('');
   const lastRetryNonceRef = useRef(0);
   const [highlightMessageId, setHighlightMessageId] = useState<string | null>(null);
+  const [highlightJumpSeq, setHighlightJumpSeq] = useState(0);
+  const prevSearchAnnouncementRef = useRef('');
   const [taskFilter, setTaskFilter] = useState<'tasks' | 'all'>('tasks');
   const [manualCollapsed, setManualCollapsed] = useState<boolean | null>(null);
   const [autoNarrow, setAutoNarrow] = useState(false);
@@ -274,9 +293,9 @@ export function Hi0ActivityApp({
     setQueueViewActive(false);
     setManagedViewId(initialManagedSessionId);
     if (initialManagedSessionId !== '__empty__') {
-      void managed.selectSession(initialManagedSessionId);
+      void managedActions.selectSession(initialManagedSessionId);
     }
-  }, [initialManagedSessionId, managed.selectSession]);
+  }, [initialManagedSessionId, managedActions.selectSession]);
 
   useEffect(() => {
     const next = Boolean(initialGalleryView);
@@ -422,7 +441,7 @@ export function Hi0ActivityApp({
     setSearchingMessages(true);
     setSearchError(null);
     const timer = window.setTimeout(() => {
-      void managed
+      void managedActions
         .searchHistory(trimmedSearchQuery, { limit: searchLimit, signal: controller.signal })
         .then((result) => {
           if (controller.signal.aborted) return;
@@ -460,14 +479,15 @@ export function Hi0ActivityApp({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [trimmedSearchQuery, searchLimit, searchRetryNonce, managed.searchHistory]);
+  }, [trimmedSearchQuery, searchLimit, searchRetryNonce, managedActions.searchHistory]);
 
   const handleSelectMessageMatch = (item: ManagedHistorySearchItem) => {
     setGalleryViewActive(false);
     setQueueViewActive(false);
     setManagedViewId(item.sessionId);
     setHighlightMessageId(item.messageId);
-    void managed.selectSession(item.sessionId);
+    setHighlightJumpSeq((seq) => seq + 1);
+    void managedActions.selectSession(item.sessionId);
   };
 
   const filteredSessions = useMemo(() => {
@@ -488,6 +508,62 @@ export function Hi0ActivityApp({
       );
     });
   }, [enrichedSessions, searchQuery, taskFilter, substantiveCount]);
+
+  useEffect(() => {
+    if (!trimmedSearchQuery || railCollapsed) {
+      prevSearchAnnouncementRef.current = '';
+      return;
+    }
+    if (searchError !== null) {
+      return;
+    }
+    if (searchingMessages || settledSearchQuery !== trimmedSearchQuery) {
+      if (searchingMessages && prevSearchAnnouncementRef.current !== 'searching') {
+        prevSearchAnnouncementRef.current = 'searching';
+        announce(t('activity.historyPanel.searchingMessages'), {
+          politeness: 'polite',
+          dedupeKey: 'activity-search:status',
+          throttleMs: 800,
+        });
+      }
+      return;
+    }
+    const msgCount = messageMatches.length;
+    const taskCount = filteredSessions.length;
+    const settledKey = `settled:${trimmedSearchQuery}:${msgCount}:${taskCount}`;
+    if (prevSearchAnnouncementRef.current === settledKey) return;
+    prevSearchAnnouncementRef.current = settledKey;
+
+    let announcement: string;
+    if (msgCount === 0 && taskCount === 0) {
+      announcement = t('activity.historyPanel.noMatch');
+    } else if (msgCount > 0 && taskCount > 0) {
+      announcement = t('activity.historyPanel.searchResultsCombined', {
+        messages: tp('activity.historyPanel.searchResultsMessages', msgCount),
+        tasks: tp('activity.historyPanel.searchResultsTasks', taskCount),
+      });
+    } else if (msgCount > 0) {
+      announcement = tp('activity.historyPanel.searchResultsMessages', msgCount);
+    } else {
+      announcement = tp('activity.historyPanel.searchResultsTasks', taskCount);
+    }
+
+    announce(announcement, {
+      politeness: 'polite',
+      dedupeKey: 'activity-search:status',
+    });
+  }, [
+    announce,
+    filteredSessions.length,
+    messageMatches.length,
+    railCollapsed,
+    searchError,
+    searchingMessages,
+    settledSearchQuery,
+    t,
+    tp,
+    trimmedSearchQuery,
+  ]);
 
   const groupedSessions = useMemo(() => {
     const buckets: Record<DayBucketId, typeof filteredSessions> = {
@@ -522,7 +598,7 @@ export function Hi0ActivityApp({
     if (preferred) {
       autoSelectedOnceRef.current = true;
       setManagedViewId(preferred.sess.id);
-      void managed.selectSession(preferred.sess.id);
+      void managedActions.selectSession(preferred.sess.id);
     }
   }, [
     enrichedSessions,
@@ -530,7 +606,7 @@ export function Hi0ActivityApp({
     initialGalleryView,
     managedViewId,
     anyRunning,
-    managed.selectSession,
+    managedActions.selectSession,
   ]);
 
   const runStories = useMemo<RunStory[]>(() => {
@@ -974,12 +1050,12 @@ export function Hi0ActivityApp({
     if (!preferred) return;
     autoSelectedOnceRef.current = true;
     setManagedViewId(preferred.sess.id);
-    void managed.selectSession(preferred.sess.id);
+    void managedActions.selectSession(preferred.sess.id);
   }, [
     enrichedSessions,
     galleryViewActive,
     hasExternalSection,
-    managed.selectSession,
+    managedActions.selectSession,
     managedViewId,
     queueViewActive,
     selectedUserId,
@@ -999,15 +1075,10 @@ export function Hi0ActivityApp({
     return outputsBySession.get(managedViewId) ?? [];
   }, [managedViewId, outputsBySession]);
 
-  const activeManagedStreaming =
-    managedViewId && managedViewId !== '__empty__'
-      ? (managed.streamingBySession[managedViewId] ?? null)
-      : null;
-
   const handleCreateManagedSession = async () => {
     setGalleryViewActive(false);
     setQueueViewActive(false);
-    const created = await managed.createNewSession();
+    const created = await managedActions.createNewSession();
     if (created) {
       setManagedViewId(created.id);
     } else {
@@ -1113,11 +1184,12 @@ export function Hi0ActivityApp({
               {searchQuery ? (
                 <button
                   type="button"
-                  className="hi0-act-rail__search-clear"
+                  className="hi0-act-rail__search-clear hi0-icon-hit-24"
                   aria-label={t('desktop.launcher.clearSearchAria')}
                   onClick={() => {
                     setSearchQuery('');
                     setSearchLimit(INITIAL_SEARCH_LIMIT);
+                    searchInputRef.current?.focus();
                   }}
                 >
                   <X size={12} aria-hidden="true" />
@@ -1205,7 +1277,7 @@ export function Hi0ActivityApp({
               onClick: () => {
                 setGalleryViewActive(false);
                 setQueueViewActive(true);
-                void managed.refreshQueue();
+                void managedActions.refreshQueue();
               },
             })}
 
@@ -1266,6 +1338,7 @@ export function Hi0ActivityApp({
                           data-active={isMatchActive ? 'true' : 'false'}
                           data-session-id={item.sessionId}
                           data-message-id={item.messageId}
+                          aria-current={isMatchActive ? 'true' : undefined}
                           disabled={searchingMessages}
                           onClick={() => handleSelectMessageMatch(item)}
                         >
@@ -1373,7 +1446,7 @@ export function Hi0ActivityApp({
                             setQueueViewActive(false);
                             setHighlightMessageId(null);
                             setManagedViewId(sess.id);
-                            void managed.selectSession(sess.id);
+                            void managedActions.selectSession(sess.id);
                           }}
                         >
                           {isActive ? (
@@ -1499,18 +1572,18 @@ export function Hi0ActivityApp({
                 schedules={managed.schedules}
                 blockedByHumanLock={managed.queueBlockedByHumanLock}
                 lastError={managed.lastError}
-                onRefresh={managed.refreshQueue}
-                onEnqueueTask={managed.enqueueTask}
-                onUpdateQueuedTask={managed.updateQueuedTask}
-                onDeleteQueuedTask={managed.deleteQueuedTask}
-                onCreateSchedule={managed.createSchedule}
-                onUpdateSchedule={managed.updateSchedule}
-                onDeleteSchedule={managed.deleteSchedule}
+                onRefresh={managedActions.refreshQueue}
+                onEnqueueTask={managedActions.enqueueTask}
+                onUpdateQueuedTask={managedActions.updateQueuedTask}
+                onDeleteQueuedTask={managedActions.deleteQueuedTask}
+                onCreateSchedule={managedActions.createSchedule}
+                onUpdateSchedule={managedActions.updateSchedule}
+                onDeleteSchedule={managedActions.deleteSchedule}
                 onOpenSession={(sessionId) => {
                   setQueueViewActive(false);
                   setGalleryViewActive(false);
                   setManagedViewId(sessionId);
-                  void managed.selectSession(sessionId);
+                  void managedActions.selectSession(sessionId);
                 }}
               />
             </SurfaceErrorBoundary>
@@ -1536,25 +1609,26 @@ export function Hi0ActivityApp({
                   presentation="inline"
                   resetKey={managedViewId ?? ''}
                 >
-                  <ManagedSessionDetailView
+                  <ManagedSessionDetailViewWithStreaming
+                    sessionId={managedViewId}
                     configured={managed.configured}
                     session={activeManagedSession}
-                    streaming={activeManagedStreaming}
                     taskOutputs={activeManagedOutputs}
                     outputsByRel={outputByRel}
                     sending={managed.sending}
                     lastError={managed.lastError}
                     highlightMessageId={highlightMessageId}
+                    highlightJumpSeq={highlightJumpSeq}
                     onOpenOutput={onOpenOutput}
                     onCreateSession={handleCreateManagedSession}
                     onRerunSession={async (promptText) => {
-                      const created = await managed.createNewSession();
+                      const created = await managedActions.createNewSession();
                       if (!created) return;
                       setManagedViewId(created.id);
-                      void managed.sendPrompt(promptText, 'prompt', { sessionId: created.id });
+                      void managedActions.sendPrompt(promptText, 'prompt', { sessionId: created.id });
                     }}
                     onDeleteSession={async (id) => {
-                      const ok = await managed.deleteSession(id);
+                      const ok = await managedActions.deleteSession(id);
                       if (ok) {
                         setMessageMatches((prev) => prev.filter((item) => item.sessionId !== id));
                         if (managedViewId === id) {
@@ -1563,22 +1637,22 @@ export function Hi0ActivityApp({
                         const nextFirst = managed.sessions.find((s) => s.id !== id);
                         setManagedViewId(nextFirst ? nextFirst.id : '__empty__');
                         if (nextFirst) {
-                          void managed.selectSession(nextFirst.id);
+                          void managedActions.selectSession(nextFirst.id);
                         }
                       }
                     }}
                     onSendPrompt={(text, mode, sid, images) =>
-                      managed.sendPrompt(text, mode, {
+                      managedActions.sendPrompt(text, mode, {
                         sessionId: sid,
                         ...(images && images.length > 0 ? { images } : {}),
                       })
                     }
-                    onSteer={(text, sid) => managed.steer(text, sid)}
-                    onCancel={(sid) => managed.cancel(sid)}
+                    onSteer={(text, sid) => managedActions.steer(text, sid)}
+                    onCancel={(sid) => managedActions.cancel(sid)}
                     onAnswerQuestion={(reqId, answers, action, sid) =>
-                      managed.answerQuestion(reqId, answers, action, sid)
+                      managedActions.answerQuestion(reqId, answers, action, sid)
                     }
-                    onUpdateBudget={(sid, budget) => managed.updateSessionBudget(sid, budget)}
+                    onUpdateBudget={(sid, budget) => managedActions.updateSessionBudget(sid, budget)}
                     onOpenAgentSettings={onOpenAgentSettings}
                   />
                 </SurfaceErrorBoundary>

@@ -657,7 +657,7 @@ for d in ("/proc/self/fd", "/dev/fd"):
         break
 hi0.result({
     "pid": os.getpid(),
-    "pgrp": os.getpgrp(),
+    "pgrp": os.getpgrp() if hasattr(os, "getpgrp") else None,
     "tag": os.environ.get("HI0_RUN_TAG"),
     "extraFds": [fd for fd in open_fds if fd > 2],
 })
@@ -665,9 +665,11 @@ hi0.result({
       onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
     });
     assert.equal(py1.ok, true, `py1 failed: ${py1.stderrTail} ${py1.error?.message}`);
-    const py1Data = py1.result as { pid: number; pgrp: number; tag: string; extraFds: number[] };
+    const py1Data = py1.result as { pid: number; pgrp: number | null; tag: string; extraFds: number[] };
     assert.equal(py1Data.tag, 'py-run-1');
-    assert.equal(py1Data.pgrp, py1Data.pid, 'Forked Python child must run in its own session/process group');
+    if (process.platform !== 'win32') {
+      assert.equal(py1Data.pgrp, py1Data.pid, 'Forked Python child must run in its own session/process group');
+    }
     // Only std FDs (0,1,2) should be open before RPC connects (listdir closes its own dir fd; allow at most 1 transient fd on macOS/Linux)
     assert.ok(py1Data.extraFds.length <= 1, `Unexpected inherited FDs in zygote child: ${JSON.stringify(py1Data.extraFds)}`);
 
@@ -679,7 +681,7 @@ hi0.result({
 import os
 hi0.result({
     "pid": os.getpid(),
-    "pgrp": os.getpgrp(),
+    "pgrp": os.getpgrp() if hasattr(os, "getpgrp") else None,
     "leakEnv": os.environ.get("HI0_PY_LEAK"),
     "tag": os.environ.get("HI0_RUN_TAG"),
     "leakAttr": getattr(hi0, "_test_leaked_attr", None),
@@ -688,9 +690,11 @@ hi0.result({
       onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
     });
     assert.equal(py2.ok, true, `py2 failed: ${py2.stderrTail} ${py2.error?.message}`);
-    const py2Data = py2.result as { pid: number; pgrp: number; leakEnv: string | null; tag: string | null; leakAttr: string | null };
+    const py2Data = py2.result as { pid: number; pgrp: number | null; leakEnv: string | null; tag: string | null; leakAttr: string | null };
     assert.notEqual(py2Data.pid, py1Data.pid);
-    assert.equal(py2Data.pgrp, py2Data.pid);
+    if (process.platform !== 'win32') {
+      assert.equal(py2Data.pgrp, py2Data.pid);
+    }
     assert.equal(py2Data.leakEnv, null);
     assert.equal(py2Data.tag, null);
     assert.equal(py2Data.leakAttr, null);

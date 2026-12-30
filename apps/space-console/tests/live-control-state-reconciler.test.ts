@@ -253,3 +253,118 @@ test('LiveControlStateReconciler syncs server-initiated voice changes without cl
     { type: 'voice.switch', voice: 'Aoede', announce: true },
   ]);
 });
+
+test('LiveControlStateReconciler replays bootstrap.complete before session.switch on mid-connect exit and preserves userTranscript', () => {
+  const reconciler = new LiveControlStateReconciler({
+    sessionId: 'sess-desktop',
+    voice: 'Zephyr',
+  });
+
+  // Fresh bootstrap start opens a ?bootstrap=1 socket (sessionId=null)
+  assert.equal(reconciler.setDesiredBootstrapActive(true), true);
+  assert.deepEqual(reconciler.beginConnection(), {
+    sessionId: null,
+    voice: 'Zephyr',
+  });
+  assert.equal(reconciler.getSnapshot().connectBootstrapActive, true);
+  assert.equal(reconciler.getSnapshot().desiredBootstrapActive, true);
+
+  // User exits onboarding with a transcript while socket is still CONNECTING
+  reconciler.completeBootstrap({ userTranscript: '  Open my browser  ' });
+  // Follow-up completeBootstrap() without transcript (e.g. bootstrapPhase === 'inactive' effect)
+  // must preserve the already-captured pending transcript
+  reconciler.completeBootstrap();
+  assert.equal(reconciler.getSnapshot().desiredBootstrapActive, false);
+  assert.equal(reconciler.getSnapshot().pendingBootstrapUserTranscript, 'Open my browser');
+  assert.deepEqual(reconciler.reconcile({ socketOpen: false }), []);
+
+  // Socket opens -> reconciler emits bootstrap.complete BEFORE session.switch
+  assert.deepEqual(reconciler.reconcile({ socketOpen: true }), [
+    { type: 'bootstrap.complete', userTranscript: 'Open my browser' },
+    { type: 'session.switch', sessionId: 'sess-desktop' },
+  ]);
+  assert.equal(reconciler.getSnapshot().bootstrapCompleteSent, true);
+  assert.equal(reconciler.getSnapshot().pendingBootstrapUserTranscript, null);
+
+  // Subsequent live.ready and repeated completeBootstrap() calls must NOT duplicate bootstrap.complete
+  reconciler.confirmLiveReady({ sessionId: 'sess-desktop', voice: 'Zephyr' });
+  reconciler.completeBootstrap({ userTranscript: 'ignored late transcript' });
+  assert.deepEqual(reconciler.reconcile({ socketOpen: true }), []);
+});
+
+test('LiveControlStateReconciler retries bootstrap.complete on live.ready when onopen send fails transiently', () => {
+  const reconciler = new LiveControlStateReconciler({
+    sessionId: 'sess-desktop',
+    voice: 'Zephyr',
+  });
+
+  reconciler.setDesiredBootstrapActive(true);
+  reconciler.beginConnection();
+  reconciler.completeBootstrap({ userTranscript: 'Check my calendar' });
+
+  // Transient send failure on onopen must not mark bootstrapCompleteSent or send session.switch ahead of it
+  const failed = reconciler.reconcile({ socketOpen: true }, () => false);
+  assert.deepEqual(failed, []);
+  assert.equal(reconciler.getSnapshot().bootstrapCompleteSent, false);
+  assert.equal(reconciler.getSnapshot().pendingBootstrapUserTranscript, 'Check my calendar');
+  assert.equal(reconciler.getSnapshot().lastSentSessionId, null);
+
+  // On live.ready, reconciler retries bootstrap.complete first and then session.switch
+  reconciler.confirmLiveReady({ sessionId: null, voice: 'Zephyr' });
+  const sent: LiveControlCommand[] = [];
+  const retried = reconciler.reconcile({ socketOpen: true }, (cmd) => {
+    sent.push(cmd);
+    return true;
+  });
+  assert.deepEqual(retried, [
+    { type: 'bootstrap.complete', userTranscript: 'Check my calendar' },
+    { type: 'session.switch', sessionId: 'sess-desktop' },
+  ]);
+  assert.deepEqual(sent, retried);
+  assert.equal(reconciler.getSnapshot().bootstrapCompleteSent, true);
+  assert.equal(reconciler.getSnapshot().pendingBootstrapUserTranscript, null);
+});
+
+test('LiveControlStateReconciler omits bootstrap mode on reconnect backoff after exit and clears stale state on stop/new epoch', () => {
+  const reconciler = new LiveControlStateReconciler({
+    sessionId: 'sess-desktop',
+    voice: 'Zephyr',
+  });
+
+  // Initial ?bootstrap=1 socket drops into reconnect backoff
+  reconciler.setDesiredBootstrapActive(true);
+  assert.deepEqual(reconciler.beginConnection(), { sessionId: null, voice: 'Zephyr' });
+
+  // User exits onboarding while socket is null during reconnect backoff
+  reconciler.completeBootstrap({ userTranscript: 'Start desktop mode' });
+  assert.deepEqual(reconciler.reconcile({ socketOpen: false }), []);
+
+  // Reconnect attempt begins with desiredBootstrapActive=false -> desktop sessionId and no bootstrap.complete
+  assert.deepEqual(reconciler.beginConnection(), {
+    sessionId: 'sess-desktop',
+    voice: 'Zephyr',
+  });
+  assert.equal(reconciler.getSnapshot().connectBootstrapActive, false);
+  assert.equal(reconciler.getSnapshot().pendingBootstrapUserTranscript, null);
+  assert.deepEqual(reconciler.reconcile({ socketOpen: true }), []);
+
+  // Stopping clears pending bootstrap completion state so a later bootstrap call never leaks stale transcripts
+  reconciler.setDesiredBootstrapActive(true);
+  reconciler.beginConnection();
+  reconciler.completeBootstrap({ userTranscript: 'stale transcript from call 1' });
+  reconciler.resetConnection();
+  assert.equal(reconciler.getSnapshot().desiredBootstrapActive, false);
+  assert.equal(reconciler.getSnapshot().connectBootstrapActive, false);
+  assert.equal(reconciler.getSnapshot().bootstrapCompleteSent, false);
+  assert.equal(reconciler.getSnapshot().pendingBootstrapUserTranscript, null);
+
+  // Fresh bootstrap call starts cleanly without leaking the prior transcript
+  reconciler.setDesiredBootstrapActive(true);
+  reconciler.beginConnection();
+  reconciler.completeBootstrap();
+  assert.deepEqual(reconciler.reconcile({ socketOpen: true }), [
+    { type: 'bootstrap.complete' },
+    { type: 'session.switch', sessionId: 'sess-desktop' },
+  ]);
+});
+

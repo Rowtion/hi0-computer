@@ -33,6 +33,7 @@ import {
   DisclosureButton,
   DropdownMenu,
   EmptyState,
+  focusProgrammatically,
   IconButton,
   Input,
   SegmentedControl,
@@ -54,8 +55,9 @@ import { ManagedMarkdown } from './ManagedMarkdown';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
 import {
   buildStepScreenshotUrl,
-  collectSessionReplayFrames,
+  collectToolTraceReplayFrames,
   downloadSessionExport,
+  type SessionReplayFrame,
 } from './session-export';
 import { StepReplayModal } from './StepReplayModal';
 import {
@@ -117,6 +119,8 @@ export interface ManagedSessionDetailViewProps {
   compactCompanion?: boolean;
   /** Optional message ID to highlight and scroll into view once the session messages hydrate. */
   highlightMessageId?: string | null;
+  /** Monotonic sequence counter so re-selecting the already highlighted match still scrolls and focuses it. */
+  highlightJumpSeq?: number;
   onOpenLinkedDesktop?: (sessionId: string) => void;
   onOpenLinkedArtifact?: (
     artifactId: string,
@@ -484,6 +488,7 @@ const ToolTracesList = memo(function ToolTracesList({
 });
 
 const EMPTY_DETAIL_MESSAGES: readonly ManagedMessage[] = [];
+const EMPTY_REPLAY_FRAMES: SessionReplayFrame[] = [];
 
 const ManagedHistoryTurnItem = memo(function ManagedHistoryTurnItem({
   sessionId,
@@ -774,6 +779,7 @@ export function ManagedSessionDetailView({
   lastError = null,
   compactCompanion = false,
   highlightMessageId = null,
+  highlightJumpSeq = 0,
   onOpenLinkedDesktop,
   onOpenLinkedArtifact,
   onCancelLinkedSession,
@@ -901,18 +907,71 @@ export function ManagedSessionDetailView({
 
   const mutableTaskOutputs = useMemo(() => taskOutputs.slice(), [taskOutputs]);
 
-  const replayFrames = useMemo(
-    () => collectSessionReplayFrames(session, streaming, resolvedOutputsMap, locale),
-    [session, streaming, resolvedOutputsMap, locale],
-  );
+  const sessionId = session?.id ?? null;
 
-  const frameIndexByKey = useMemo(() => {
+  const messages =
+    session && 'messages' in session && Array.isArray(session.messages)
+      ? session.messages
+      : EMPTY_DETAIL_MESSAGES;
+
+  const historyReplayFrames = useMemo(() => {
+    if (!sessionId || messages.length === 0) return EMPTY_REPLAY_FRAMES;
+    const frames: SessionReplayFrame[] = [];
+    for (const msg of messages) {
+      if (!msg.toolTraces || msg.toolTraces.length === 0) continue;
+      const msgFrames = collectToolTraceReplayFrames(
+        sessionId,
+        msg.toolTraces,
+        resolvedOutputsMap,
+        locale,
+        frames.length,
+      );
+      for (const frame of msgFrames) {
+        frames.push(frame);
+      }
+    }
+    return frames.length > 0 ? frames : EMPTY_REPLAY_FRAMES;
+  }, [sessionId, messages, resolvedOutputsMap, locale]);
+
+  const historyFrameIndexByKey = useMemo(() => {
     const map = new Map<string, number>();
-    for (const frame of replayFrames) {
+    for (const frame of historyReplayFrames) {
       map.set(frame.key, frame.frameIndex);
     }
     return map;
-  }, [replayFrames]);
+  }, [historyReplayFrames]);
+
+  const streamingTools =
+    streaming && sessionId && streaming.sessionId === sessionId ? streaming.tools : undefined;
+
+  const streamingReplayFrames = useMemo(() => {
+    if (!sessionId || !streamingTools || streamingTools.length === 0) {
+      return EMPTY_REPLAY_FRAMES;
+    }
+    const frames = collectToolTraceReplayFrames(
+      sessionId,
+      streamingTools,
+      resolvedOutputsMap,
+      locale,
+      historyReplayFrames.length,
+    );
+    return frames.length > 0 ? frames : EMPTY_REPLAY_FRAMES;
+  }, [sessionId, streamingTools, resolvedOutputsMap, locale, historyReplayFrames.length]);
+
+  const replayFrames = useMemo(() => {
+    if (streamingReplayFrames.length === 0) return historyReplayFrames;
+    if (historyReplayFrames.length === 0) return streamingReplayFrames;
+    return [...historyReplayFrames, ...streamingReplayFrames];
+  }, [historyReplayFrames, streamingReplayFrames]);
+
+  const frameIndexByKey = useMemo(() => {
+    if (streamingReplayFrames.length === 0) return historyFrameIndexByKey;
+    const map = new Map<string, number>(historyFrameIndexByKey);
+    for (const frame of streamingReplayFrames) {
+      map.set(frame.key, frame.frameIndex);
+    }
+    return map;
+  }, [historyFrameIndexByKey, streamingReplayFrames]);
 
   const handleOpenReplayAt = useCallback((frameIndex: number) => {
     setReplayStartIndex(frameIndex);
@@ -922,11 +981,6 @@ export function ManagedSessionDetailView({
   const handleToggleThought = useCallback((msgId: string) => {
     setOpenThoughts((prev) => ({ ...prev, [msgId]: !prev[msgId] }));
   }, []);
-
-  const messages =
-    session && 'messages' in session && Array.isArray(session.messages)
-      ? session.messages
-      : EMPTY_DETAIL_MESSAGES;
 
   // Map each linked task desktop ID to its LATEST message index in the persistent IM thread
   // so every delegated task displays one crisp, reactive status/deliverable card without duplicates.
@@ -950,7 +1004,7 @@ export function ManagedSessionDetailView({
       lastScrolledHighlightRef.current = null;
       return;
     }
-    const scrollKey = `${session?.id ?? ''}:${highlightMessageId}`;
+    const scrollKey = `${session?.id ?? ''}:${highlightMessageId}:${highlightJumpSeq}`;
     if (lastScrolledHighlightRef.current === scrollKey) return;
     if (!messages.some((m) => m.id === highlightMessageId)) return;
     const container = streamRef.current;
@@ -961,16 +1015,19 @@ export function ManagedSessionDetailView({
           ? CSS.escape(highlightMessageId)
           : highlightMessageId.replace(/["\\]/g, '\\$&');
       const target = container.querySelector<HTMLElement>(`[data-message-id="${escapedId}"]`);
-      if (!target || typeof target.scrollIntoView !== 'function') return;
+      if (!target) return;
       lastScrolledHighlightRef.current = scrollKey;
-      const prefersReduced =
-        typeof window !== 'undefined' &&
-        typeof window.matchMedia === 'function' &&
-        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      target.scrollIntoView({
-        behavior: prefersReduced ? 'auto' : 'smooth',
-        block: 'center',
-      });
+      if (typeof target.scrollIntoView === 'function') {
+        const prefersReduced =
+          typeof window !== 'undefined' &&
+          typeof window.matchMedia === 'function' &&
+          window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        target.scrollIntoView({
+          behavior: prefersReduced ? 'auto' : 'smooth',
+          block: 'center',
+        });
+      }
+      focusProgrammatically(target);
     };
     if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
       const raf = window.requestAnimationFrame(scrollToTarget);
@@ -978,7 +1035,7 @@ export function ManagedSessionDetailView({
     }
     scrollToTarget();
     return undefined;
-  }, [highlightMessageId, session?.id, messages]);
+  }, [highlightMessageId, highlightJumpSeq, session?.id, messages]);
 
   const firstUserPrompt = useMemo(() => {
     const firstUser = messages.find((m) => m.role === 'user' && m.text.trim().length > 0);
@@ -1425,10 +1482,24 @@ export function ManagedSessionDetailView({
               ? linkedDesktopsById?.get(msg.linkedSessionId) ?? null
               : null;
           const isHighlighted = Boolean(highlightMessageId && msg.id === highlightMessageId);
+          const turnRoleLabel =
+            msg.role === 'user'
+              ? t('activity.managed.roleUser')
+              : msg.role === 'system'
+                ? t('activity.managed.roleSystem')
+                : compactCompanion
+                  ? 'Hi0'
+                  : t('activity.managed.roleAssistant');
+          const turnGroupLabel = isHighlighted
+            ? t('activity.managed.matchedTurnGroupAria', { role: turnRoleLabel })
+            : t('activity.managed.turnGroupAria', { role: turnRoleLabel });
           return (
             <div
               key={msg.id}
               className="hi0-msess__turn-group"
+              role="group"
+              tabIndex={-1}
+              aria-label={turnGroupLabel}
               data-message-id={msg.id}
               data-highlighted={isHighlighted ? 'true' : undefined}
             >
@@ -1439,7 +1510,7 @@ export function ManagedSessionDetailView({
                 onToggleThought={handleToggleThought}
                 outputsByRel={resolvedOutputsMap}
                 taskOutputs={mutableTaskOutputs}
-                frameIndexByKey={frameIndexByKey}
+                frameIndexByKey={historyFrameIndexByKey}
                 compactCompanion={compactCompanion}
                 highlighted={isHighlighted}
                 onOpenOutput={onOpenOutput}

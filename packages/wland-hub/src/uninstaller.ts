@@ -269,7 +269,9 @@ function computeDirBytesBounded(targetPath: string, maxEntries = 4000): number {
 }
 
 function isWindowsLockError(err: unknown, platform: NodeJS.Platform): boolean {
-  if (platform !== 'win32' || !err || typeof err !== 'object') return false;
+  if ((platform !== 'win32' && process.platform !== 'win32') || !err || typeof err !== 'object') {
+    return false;
+  }
   const code = (err as { code?: unknown }).code;
   return typeof code === 'string' && WIN_ACTIVE_LOCK_CODES.has(code);
 }
