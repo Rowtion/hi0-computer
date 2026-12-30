@@ -1795,19 +1795,26 @@ export abstract class BaseHttpGuestVmDriver {
     return this.runSerializedLifecycle(async () => {
       const normalizeSig = (list: readonly LinkedHostFolder[]) =>
         list.map((f) => `${f.mountName}:${f.hostPath}:${f.readOnly ? 'ro' : 'rw'}`).join('|');
-      const changed = normalizeSig(this.linkedFolders) !== normalizeSig(folders);
+      const prevLinkedFolders = this.linkedFolders.map((f) => ({ ...f }));
+      const changed = normalizeSig(prevLinkedFolders) !== normalizeSig(folders);
       this.linkedFolders = folders.map((f) => ({ ...f }));
       if (!changed) {
         return { changed: false, recreated: false };
       }
-      this.invalidateProbeCache();
-      const running = await this.isVmRunning();
-      if (running) {
-        await this.recreateGuestUnlocked();
-        return { changed: true, recreated: true };
+      try {
+        this.invalidateProbeCache();
+        const running = await this.isVmRunning();
+        if (running) {
+          await this.recreateGuestUnlocked();
+          return { changed: true, recreated: true };
+        }
+        await this.removeStoppedGuestUnlocked();
+        return { changed: true, recreated: false };
+      } catch (err) {
+        this.linkedFolders = prevLinkedFolders;
+        this.invalidateProbeCache();
+        throw err;
       }
-      await this.removeStoppedGuestUnlocked();
-      return { changed: true, recreated: false };
     });
   }
 
@@ -1819,21 +1826,22 @@ export abstract class BaseHttpGuestVmDriver {
       this.workspaceDir = nextDir;
       try {
         this.ensureHostDirs();
+        if (!changed) {
+          return { changed: false, recreated: false };
+        }
+        this.invalidateProbeCache();
+        const running = await this.isVmRunning();
+        if (running) {
+          await this.recreateGuestUnlocked();
+          return { changed: true, recreated: true };
+        }
+        await this.removeStoppedGuestUnlocked();
+        return { changed: true, recreated: false };
       } catch (err) {
         this.workspaceDir = prevDir;
+        this.invalidateProbeCache();
         throw err;
       }
-      if (!changed) {
-        return { changed: false, recreated: false };
-      }
-      this.invalidateProbeCache();
-      const running = await this.isVmRunning();
-      if (running) {
-        await this.recreateGuestUnlocked();
-        return { changed: true, recreated: true };
-      }
-      await this.removeStoppedGuestUnlocked();
-      return { changed: true, recreated: false };
     });
   }
 
@@ -4676,6 +4684,13 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     this.resetShellDispatcher();
     this.clearPersistedContainerConfigFingerprint();
     this.invalidateContainerStateCache();
+    if (this.localMode) {
+      return;
+    }
+    const probe = await this.inspectContainerStateUncached();
+    if (!probe.engineActive) {
+      return;
+    }
     await this.removeContainerUnlocked();
   }
 

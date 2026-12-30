@@ -578,3 +578,257 @@ test('AppleContainerVmDriver.inspectRunningMappedPorts: parses JSON shapes and r
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('BaseHttpGuestVmDriver: setLinkedFolders and setWorkspaceDir roll back on CLI failure and succeed on retry', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-mount-rollback-'));
+  const launcher = await startFakeGuestLauncher();
+  try {
+    const spaceA = join(dir, 'space-a');
+    const spaceB = join(dir, 'space-b');
+    const extraFolder = join(dir, 'extra-proj');
+    mkdirSync(spaceA, { recursive: true });
+    mkdirSync(spaceB, { recursive: true });
+    mkdirSync(extraFolder, { recursive: true });
+
+    const vmName = 'hi0-rollback-vm';
+    const displayPort = 48280;
+    const launcherPort = launcher.port;
+    let isRunning = false;
+    let failDelete = true;
+    let failRun = false;
+    const calls: string[][] = [];
+
+    const vm = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      workspaceDir: spaceA,
+      vmName,
+      displayPort,
+      launcherPort,
+      execContainer: async (args) => {
+        calls.push([...args]);
+        if (args[0] === 'system' && args[1] === 'status') return 'running';
+        if (args[0] === 'list') {
+          if (!isRunning) {
+            return JSON.stringify([{ id: vmName, status: 'stopped' }]);
+          }
+          return JSON.stringify([
+            {
+              id: vmName,
+              status: 'running',
+              configuration: {
+                id: vmName,
+                publishedPorts: [
+                  { hostPort: displayPort, containerPort: 48080 },
+                  { hostPort: launcherPort, containerPort: 48081 },
+                ],
+              },
+            },
+          ]);
+        }
+        if (args[0] === 'stop') {
+          isRunning = false;
+          return '';
+        }
+        if (args[0] === 'delete') {
+          if (failDelete) {
+            throw new Error('container busy: permission denied');
+          }
+          return '';
+        }
+        if (args[0] === 'run') {
+          if (failRun) {
+            throw new Error('virtiofs mount failed');
+          }
+          isRunning = true;
+          return '';
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    const folderSpec = [
+      {
+        id: 'extra-proj',
+        name: 'extra-proj',
+        hostPath: extraFolder,
+        mountName: 'extra-proj',
+        addedAt: '2026-01-01T00:00:00.000Z',
+      },
+    ];
+
+    // 1. Running daemon + failing container delete -> rolls back linkedFolders so retry still sees changed === true
+    await assert.rejects(() => vm.setLinkedFolders(folderSpec), /permission denied/);
+    assert.equal(
+      vm.buildContainerRunArgs().some((arg) => arg.includes('/projects/extra-proj')),
+      false,
+      'failed setLinkedFolders must roll back in-memory linkedFolders',
+    );
+
+    failDelete = false;
+    const retryLinked = await vm.setLinkedFolders(folderSpec);
+    assert.deepEqual(retryLinked, { changed: true, recreated: false });
+    assert.equal(
+      vm.buildContainerRunArgs().some((arg) => arg.includes('/projects/extra-proj')),
+      true,
+      'retried setLinkedFolders must apply updated mount',
+    );
+
+    // 2. Running container + failing recreateGuestUnlocked (run fails after stop) -> rolls back workspaceDir
+    isRunning = true;
+    failRun = true;
+    await assert.rejects(() => vm.setWorkspaceDir(spaceB), /virtiofs mount failed/);
+    assert.equal(
+      vm.workspaceDir,
+      spaceA,
+      'failed setWorkspaceDir must roll back in-memory workspaceDir',
+    );
+    assert.equal(
+      vm.buildContainerRunArgs().includes(`type=virtiofs,source=${spaceA},target=/workspace`),
+      true,
+    );
+
+    failRun = false;
+    const retryWorkspace = await vm.setWorkspaceDir(spaceB);
+    assert.equal(retryWorkspace.changed, true);
+    assert.equal(vm.workspaceDir, spaceB);
+    assert.equal(
+      vm.buildContainerRunArgs().includes(`type=virtiofs,source=${spaceB},target=/workspace`),
+      true,
+    );
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AppleContainerVmDriver: stopped daemon skips container delete, clears fingerprint, and recreates on next start', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-stopped-daemon-mounts-'));
+  const launcher = await startFakeGuestLauncher();
+  try {
+    const spaceA = join(dir, 'space-a');
+    const spaceB = join(dir, 'space-b');
+    const linkedDir = join(dir, 'linked-docs');
+    mkdirSync(spaceA, { recursive: true });
+    mkdirSync(spaceB, { recursive: true });
+    mkdirSync(linkedDir, { recursive: true });
+
+    const vmName = 'hi0-offline-vm';
+    const displayPort = 48290;
+    const launcherPort = launcher.port;
+    let daemonOnline = false;
+    let containerExists = true;
+    let containerRunning = false;
+    const calls: string[][] = [];
+
+    const vm = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      workspaceDir: spaceA,
+      vmName,
+      displayPort,
+      launcherPort,
+      execContainer: async (args) => {
+        calls.push([...args]);
+        if (!daemonOnline) {
+          throw new Error('XPC connection interrupted: com.apple.container is not running');
+        }
+        if (args[0] === 'system' && args[1] === 'status') return 'running';
+        if (args[0] === 'list') {
+          if (!containerExists) return '[]';
+          return JSON.stringify([
+            {
+              id: vmName,
+              status: containerRunning ? 'running' : 'stopped',
+              configuration: {
+                id: vmName,
+                publishedPorts: [
+                  { hostPort: displayPort, containerPort: 48080 },
+                  { hostPort: launcherPort, containerPort: 48081 },
+                ],
+              },
+            },
+          ]);
+        }
+        if (args[0] === 'delete') {
+          containerExists = false;
+          containerRunning = false;
+          return '';
+        }
+        if (args[0] === 'run') {
+          containerExists = true;
+          containerRunning = true;
+          return '';
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    // Seed a persisted config fingerprint as if a stopped container existed from an earlier run
+    const fingerprintPath = join(dir, '.container-config-fingerprint.json');
+    writeFileSync(
+      fingerprintPath,
+      JSON.stringify({
+        version: 1,
+        runtime: 'apple-container',
+        vmName,
+        fingerprint: vm.computeContainerConfigFingerprint(),
+        updatedAt: new Date().toISOString(),
+      }),
+      'utf8',
+    );
+    assert.equal(existsSync(fingerprintPath), true);
+
+    // 1. Daemon stopped -> setWorkspaceDir and setLinkedFolders succeed without invoking `container delete`
+    const wsRes = await vm.setWorkspaceDir(spaceB);
+    assert.deepEqual(wsRes, { changed: true, recreated: false });
+    assert.equal(existsSync(fingerprintPath), false, 'config fingerprint must be cleared');
+
+    const lfRes = await vm.setLinkedFolders([
+      {
+        id: 'linked-docs',
+        name: 'linked-docs',
+        hostPath: linkedDir,
+        mountName: 'linked-docs',
+        addedAt: '2026-01-01T00:00:00.000Z',
+      },
+    ]);
+    assert.deepEqual(lfRes, { changed: true, recreated: false });
+    assert.equal(
+      calls.some((c) => c[0] === 'delete'),
+      false,
+      'container delete must not be invoked while daemon is stopped',
+    );
+
+    // 2. Daemon starts later -> ensureRunning recreates stopped container with updated mounts instead of `start`
+    calls.length = 0;
+    daemonOnline = true;
+    await vm.ensureRunning();
+    assert.equal(
+      calls.some((c) => c[0] === 'start'),
+      false,
+      'stopped container with cleared fingerprint must not be resumed in-place',
+    );
+    assert.ok(calls.some((c) => c[0] === 'delete' && c.includes(vmName)));
+    const runCall = calls.find((c) => c[0] === 'run');
+    assert.ok(runCall, 'ensureRunning must recreate container with run');
+    assert.ok(runCall.includes(`type=virtiofs,source=${spaceB},target=/workspace`));
+    assert.ok(runCall.includes(`type=virtiofs,source=${linkedDir},target=/projects/linked-docs`));
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
