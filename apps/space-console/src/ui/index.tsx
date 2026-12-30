@@ -52,6 +52,7 @@ export {
   Combobox,
   DisclosureButton,
   InertLayer,
+  useDisclosureFocusHandoff,
   useInertSubtree,
   VisuallyHidden,
   StatusBadge,
