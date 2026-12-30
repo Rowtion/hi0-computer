@@ -89,6 +89,12 @@ jobs:
       - name: Check dead code, cycles & duplicates
         run: pnpm deadcode:check
 
+      - name: Check architecture & file-size ratchet
+        run: pnpm arch:check
+
+      - name: Test architecture ratchet script
+        run: node --test scripts/check-architecture-ratchet.test.mjs
+
       - name: Setup uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:

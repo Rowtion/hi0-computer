@@ -2,6 +2,14 @@
 
 Guidelines for developers and coding agents working in `hi0-computer`.
 
+## Architecture, File-Size Ratchet & Integration Rules
+
+1. **File-Size Ratchet (`pnpm arch:check`)**: New production source files must stay `<= 800` lines (`<= 1,500` lines for test files). Legacy oversized files tracked in `scripts/architecture-ratchet-baseline.json` (including `packages/wland-hub/src/host-browser-manager.ts`, `apps/win-shell/src/main.rs`, `packages/wland-hub/src/server.ts`, `packages/wland-hub/src/mcp-runtime.ts`, `apps/space-console/src/App.tsx`, `packages/wland-hub/src/managed-agent-host.ts`, `packages/wland-hub/src/vm-driver.ts`, `packages/hi0-managed-agent/src/session-store.ts`, `packages/hi0-managed-agent/src/live/gemini-live-transport.ts`, `apps/space-console/src/WlandStage.tsx`, `packages/wland-hub/src/live/live-session-controller.ts`, `apps/space-console/src/managed-agent/SpiritOrbDock.tsx`, `packages/hi0-managed-agent/src/fx-driver.ts`, and `packages/hi0-managed-agent/src/sandbox-kernel-tools.ts`) are frozen against net growth beyond their baseline cap. When adding non-trivial logic to a ratcheted file, first extract a cohesive submodule (`<= 500` lines) in a dedicated structural PR and run `pnpm arch:ratchet` to lock in the lower cap, then land the behavioral change cleanly.
+2. **Single-Direction Cross-Layer Event Contracts (`@hi0/protocol`)**: Do not introduce new ad-hoc callbacks, shared mutable refs, or cross-layer timers to couple `packages/hi0-managed-agent/src/live/*`, `packages/hi0-managed-agent/src/fx-driver.ts` / `sqlite-world.ts`, `packages/wland-hub/src/live/*`, and `apps/space-console/src/*`. New or modified cross-layer state transitions (Act 0–3 voice bootstrap handoff, pre-connect audio flush -> VM ready, mid-flight voice supersede canceling active turn obligations, approval/takeover pause & resume, spatial deliverable promotion) must be modeled as explicit, narrow discriminated-union contracts (recommended `<= 300` lines per new contract file) in `packages/protocol/src/` and projected unidirectionally.
+3. **3-Minute Golden-Path Invariant**: Changes touching `packages/hi0-managed-agent/src/live/*`, `packages/wland-hub/src/live/*`, `packages/hi0-managed-agent/src/fx-driver.ts`, `packages/wland-hub/src/managed-agent-host.ts`, `apps/space-console/src/onboarding/Hi0Onboarding.tsx`, `apps/space-console/src/App.tsx`, or `apps/space-console/src/WlandStage.tsx` must protect the primary end-to-end user path (native launch -> Four-Act Spirit Orb voice bootstrap -> real browser/container task dispatch -> live window + `SpatialDeliverableCard` on stage -> mid-flight voice redirect) with zero silent error swallowing and zero unrequested UI surface sprawl.
+4. **Headless Deterministic Replay First**: For fixes or features spanning two or more runtime layers (voice <-> Hub controller <-> `libfx` turn <-> spatial stage), prefer adding a fast (`< 2s`), deterministic in-memory scenario replay test using fake transports/clocks (or minimal local fakes) before wiring shell or UI changes. Do not append to `10,000+` line monolith test files (`packages/wland-hub/tests/managed-live-ws.test.ts`, `apps/space-console/tests/live-duplex-voice.test.ts`); place new focused scenario tests in dedicated `*.test.ts` files (recommended `<= 800` lines; hard ratchet ceiling `<= 1,500` lines).
+5. **One Structural Extraction Slice per PR**: Never refactor more than one ratcheted mega-file family in a single PR, and keep structural module extraction separate from behavioral changes.
+
 ## Rust (`apps/win-shell`)
 
 Run the exact CI checks inside `apps/win-shell` before committing Rust changes:
@@ -118,6 +126,7 @@ pnpm verify:release --offline
 pnpm test
 pnpm design:check
 pnpm deadcode:check
+pnpm arch:check
 ```
 
 Notes:
