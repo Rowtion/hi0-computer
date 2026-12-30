@@ -5014,3 +5014,552 @@ test('RuntimeBootstrapManager does not count an aborted staged import as a faile
   }
 });
 
+test('RuntimeBootstrapManager + WslVmDriver: remote upgrade rollback on vmRunning=false, waylandReady=false, or ensureRunning throw preserves prior distro and installed-image-state', async () => {
+  const failureModes: Array<{
+    name: string;
+    ensureRunning: () => Promise<{ vmRunning: boolean; waylandReady: boolean }>;
+  }> = [
+    {
+      name: 'vmRunning=false',
+      ensureRunning: async () => ({ vmRunning: false, waylandReady: false }),
+    },
+    {
+      name: 'waylandReady=false',
+      ensureRunning: async () => ({ vmRunning: true, waylandReady: false }),
+    },
+    {
+      name: 'ensureRunning throws',
+      ensureRunning: async () => {
+        throw new Error('WSL2 distro failed to boot');
+      },
+    },
+  ];
+
+  for (const mode of failureModes) {
+    const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-wsl-remote-rb-'));
+    const cacheDir = join(dir, 'cache');
+    const dataDir = join(dir, 'data');
+    mkdirSync(cacheDir, { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
+
+    const payload = gzipSync(Buffer.from(`remote-broken-${mode.name}-`.repeat(128)));
+    const payloadSha = createHash('sha256').update(payload).digest('hex');
+    const priorSha = 'b'.repeat(64);
+    writeFileSync(
+      join(cacheDir, RUNTIME_IMAGE_STATE_FILENAME),
+      JSON.stringify({
+        image: 'hi0-runtime:v1',
+        arch: 'amd64',
+        format: 'wsl-rootfs',
+        version: '1.0.0',
+        sha256: priorSha,
+        importedAt: new Date(0).toISOString(),
+      }),
+    );
+
+    const prevInstallDir = join(dataDir, 'wsl', 'Hi0Computer');
+    mkdirSync(prevInstallDir, { recursive: true });
+    const prevVhdx = join(prevInstallDir, 'ext4.vhdx');
+    writeFileSync(prevVhdx, 'working-prior-vhdx');
+
+    const registeredDistros = new Set<string>(['Hi0Computer']);
+    let lastStagedDir = '';
+    const wslDriver = new WslVmDriver({
+      baseDataDir: dataDir,
+      guestArch: 'amd64',
+      execWsl: async (args) => {
+        if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: `${Array.from(registeredDistros).join('\n')}\n`, stderr: '' };
+        }
+        if (args[0] === '--list' && args[1] === '--running') {
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '--import') {
+          registeredDistros.add(args[1]!);
+          lastStagedDir = args[2]!;
+          mkdirSync(lastStagedDir, { recursive: true });
+          writeFileSync(join(lastStagedDir, 'ext4.vhdx'), 'broken-new-vhdx');
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '--unregister') {
+          registeredDistros.delete(args[1]!);
+          return { stdout: '', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    // Force remote download path even though prior distro exists on disk
+    wslDriver.hasImage = async () => false;
+    wslDriver.ensureRunning = async () => {
+      const res = await mode.ensureRunning();
+      return {
+        runtime: 'wsl2',
+        vmName: wslDriver.vmName,
+        image: wslDriver.image,
+        vmRunning: res.vmRunning,
+        waylandReady: res.waylandReady,
+        workspaceDir: wslDriver.workspaceDir,
+        apps: [],
+      };
+    };
+
+    try {
+      const mgr = new RuntimeBootstrapManager({
+        driver: wslDriver,
+        cacheDir,
+        manifestUrl: 'https://releases.hi0.computer/manifest.json',
+        fetchFn: (async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.endsWith('/manifest.json')) {
+            return new Response(
+              JSON.stringify({
+                platforms: {
+                  'linux/amd64:wsl-rootfs': {
+                    image: 'hi0-runtime:v1',
+                    arch: 'amd64',
+                    format: 'wsl-rootfs',
+                    version: '2.0.0',
+                    url: 'https://releases.hi0.computer/hi0-runtime-amd64-rootfs.tar.gz',
+                    sizeBytes: payload.byteLength,
+                    sha256: payloadSha,
+                    compression: 'gzip',
+                  },
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          return new Response(payload, {
+            status: 200,
+            headers: { 'Content-Length': String(payload.byteLength) },
+          });
+        }) as typeof fetch,
+      });
+
+      const snap = await mgr.start();
+      assert.equal(snap.phase, 'error', `${mode.name}: expected error phase`);
+      assert.equal(snap.errorCode, 'VM_START_FAILED', `${mode.name}: expected VM_START_FAILED`);
+      assert.equal(wslDriver.distroName, 'Hi0Computer', `${mode.name}: active distro must roll back`);
+      const pointer = JSON.parse(readFileSync(join(dataDir, 'wsl-active-distro.json'), 'utf8')) as {
+        distroName: string;
+        installDir: string;
+      };
+      assert.equal(pointer.distroName, 'Hi0Computer', `${mode.name}: active-distro.json must roll back`);
+      assert.equal(existsSync(prevVhdx), true, `${mode.name}: prior ext4.vhdx must remain intact`);
+      assert.ok(lastStagedDir, `${mode.name}: staged dir should have been created`);
+      assert.equal(existsSync(lastStagedDir), false, `${mode.name}: failed staged dir must be deleted`);
+      assert.equal(registeredDistros.has('Hi0Computer'), true);
+      assert.equal(registeredDistros.size, 1, `${mode.name}: failed staged distro must be unregistered`);
+      const installedState = mgr.readInstalledImageState();
+      assert.equal(installedState?.version, '1.0.0', `${mode.name}: installed-image-state must remain unchanged`);
+      assert.equal(installedState?.sha256, priorSha);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('RuntimeBootstrapManager + WslVmDriver: bundled upgrade rolls back on Step 7 failure and commits on subsequent success', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-wsl-bundled-tx-'));
+  const bundledDir = join(dir, 'bundled');
+  const cacheDir = join(dir, 'cache');
+  const dataDir = join(dir, 'data');
+  mkdirSync(bundledDir, { recursive: true });
+  mkdirSync(cacheDir, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+
+  const gzPayload = gzipSync(Buffer.from('bundled-v2-rootfs-'.repeat(128)));
+  const gzSha = createHash('sha256').update(gzPayload).digest('hex');
+  const gzName = 'hi0-runtime-v1-amd64-rootfs.tar.gz';
+  writeFileSync(join(bundledDir, gzName), gzPayload);
+  writeFileSync(`${join(bundledDir, gzName)}.sha256`, `${gzSha}  ${gzName}\n`);
+  writeFileSync(
+    join(bundledDir, 'manifest.json'),
+    JSON.stringify({
+      platforms: {
+        'linux/amd64:wsl-rootfs': {
+          image: 'hi0-runtime:v1',
+          arch: 'amd64',
+          format: 'wsl-rootfs',
+          version: '2.0.0',
+          file: gzName,
+          sha256: gzSha,
+          compression: 'gzip',
+        },
+      },
+    }),
+  );
+
+  const priorSha = 'c'.repeat(64);
+  writeFileSync(
+    join(cacheDir, RUNTIME_IMAGE_STATE_FILENAME),
+    JSON.stringify({
+      image: 'hi0-runtime:v1',
+      arch: 'amd64',
+      format: 'wsl-rootfs',
+      version: '1.1.0',
+      sha256: priorSha,
+      importedAt: new Date(0).toISOString(),
+    }),
+  );
+
+  const prevInstallDir = join(dataDir, 'wsl', 'Hi0Computer');
+  mkdirSync(prevInstallDir, { recursive: true });
+  const prevVhdx = join(prevInstallDir, 'ext4.vhdx');
+  writeFileSync(prevVhdx, 'prior-bundled-vhdx');
+
+  const registeredDistros = new Set<string>(['Hi0Computer']);
+  const stagedDirs: string[] = [];
+  let shouldBootSucceed = false;
+
+  const wslDriver = new WslVmDriver({
+    baseDataDir: dataDir,
+    guestArch: 'amd64',
+    execWsl: async (args) => {
+      if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+      if (args[0] === '--list' && args[1] === '--quiet') {
+        return { stdout: `${Array.from(registeredDistros).join('\n')}\n`, stderr: '' };
+      }
+      if (args[0] === '--list' && args[1] === '--running') {
+        return { stdout: '', stderr: '' };
+      }
+      if (args[0] === '--import') {
+        registeredDistros.add(args[1]!);
+        stagedDirs.push(args[2]!);
+        mkdirSync(args[2]!, { recursive: true });
+        writeFileSync(join(args[2]!, 'ext4.vhdx'), 'staged-bundled-vhdx');
+        return { stdout: '', stderr: '' };
+      }
+      if (args[0] === '--unregister') {
+        registeredDistros.delete(args[1]!);
+        return { stdout: '', stderr: '' };
+      }
+      return { stdout: '', stderr: '' };
+    },
+  });
+  wslDriver.ensureRunning = async () => ({
+    runtime: 'wsl2',
+    vmName: wslDriver.vmName,
+    image: wslDriver.image,
+    vmRunning: shouldBootSucceed,
+    waylandReady: shouldBootSucceed,
+    workspaceDir: wslDriver.workspaceDir,
+    apps: [],
+  });
+
+  try {
+    const mgr = new RuntimeBootstrapManager({
+      driver: wslDriver,
+      cacheDir,
+      bundledImageDir: bundledDir,
+      checkRemoteFreshness: false,
+    });
+
+    // Attempt 1: boot fails -> rolls back staged distro and preserves 1.1.0 metadata
+    const failedSnap = await mgr.start();
+    assert.equal(failedSnap.phase, 'error');
+    assert.equal(failedSnap.errorCode, 'VM_START_FAILED');
+    assert.equal(wslDriver.distroName, 'Hi0Computer');
+    assert.equal(existsSync(prevVhdx), true);
+    assert.equal(existsSync(stagedDirs[0]!), false, 'failed bundled staged dir must be deleted');
+    assert.equal(mgr.readInstalledImageState()?.version, '1.1.0');
+    assert.equal(mgr.readInstalledImageState()?.sha256, priorSha);
+
+    // Attempt 2: boot succeeds -> writes 2.0.0 metadata and commits retirement of old distro
+    shouldBootSucceed = true;
+    const okSnap = await mgr.start({ forceRetry: true });
+    assert.equal(okSnap.phase, 'ready');
+    assert.equal(okSnap.ready, true);
+    assert.equal(okSnap.installedImageVersion, '2.0.0');
+    assert.equal(okSnap.installedImageSha256, gzSha);
+    assert.equal(mgr.readInstalledImageState()?.version, '2.0.0');
+    assert.notEqual(wslDriver.distroName, 'Hi0Computer');
+    assert.equal(registeredDistros.has('Hi0Computer'), false, 'commit() must unregister prior distro after Step 7 succeeds');
+    assert.equal(registeredDistros.has(wslDriver.distroName), true);
+    assert.equal(existsSync(stagedDirs[1]!), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager + WslVmDriver: failed background-staged update rolls back, boots prior distro, clears staged files, and avoids boot loop', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-wsl-staged-rb-'));
+  const cacheDir = join(dir, 'cache');
+  const dataDir = join(dir, 'data');
+  mkdirSync(cacheDir, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+
+  const brokenPayload = gzipSync(Buffer.from('broken-staged-v120-'.repeat(128)));
+  const brokenSha = createHash('sha256').update(brokenPayload).digest('hex');
+  const priorSha = 'd'.repeat(64);
+  const stagedArchiveFilename = 'hi0-runtime_v1-amd64.staged.tar.gz';
+  const stagedArchivePath = join(cacheDir, stagedArchiveFilename);
+  const stagedMetaPath = join(cacheDir, STAGED_RUNTIME_UPDATE_FILENAME);
+
+  writeFileSync(
+    join(cacheDir, RUNTIME_IMAGE_STATE_FILENAME),
+    JSON.stringify({
+      image: 'hi0-runtime:v1',
+      arch: 'amd64',
+      format: 'wsl-rootfs',
+      version: '1.1.0',
+      sha256: priorSha,
+      importedAt: new Date(0).toISOString(),
+    }),
+  );
+  writeFileSync(stagedArchivePath, brokenPayload);
+  writeFileSync(
+    stagedMetaPath,
+    JSON.stringify({
+      image: 'hi0-runtime:v1',
+      arch: 'amd64',
+      format: 'wsl-rootfs',
+      version: '1.2.0',
+      sha256: brokenSha,
+      archiveFilename: stagedArchiveFilename,
+      sizeBytes: brokenPayload.byteLength,
+      compression: 'gzip',
+      stagedAt: new Date().toISOString(),
+    }),
+  );
+
+  const prevInstallDir = join(dataDir, 'wsl', 'Hi0Computer');
+  mkdirSync(prevInstallDir, { recursive: true });
+  const prevVhdx = join(prevInstallDir, 'ext4.vhdx');
+  writeFileSync(prevVhdx, 'working-v110-vhdx');
+
+  const registeredDistros = new Set<string>(['Hi0Computer']);
+  let stagedDistroName = '';
+  let stagedDirPath = '';
+  const bootedDistros: string[] = [];
+
+  const wslDriver = new WslVmDriver({
+    baseDataDir: dataDir,
+    guestArch: 'amd64',
+    execWsl: async (args) => {
+      if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+      if (args[0] === '--list' && args[1] === '--quiet') {
+        return { stdout: `${Array.from(registeredDistros).join('\n')}\n`, stderr: '' };
+      }
+      if (args[0] === '--list' && args[1] === '--running') {
+        return { stdout: '', stderr: '' };
+      }
+      if (args[0] === '--import') {
+        stagedDistroName = args[1]!;
+        stagedDirPath = args[2]!;
+        registeredDistros.add(stagedDistroName);
+        mkdirSync(stagedDirPath, { recursive: true });
+        writeFileSync(join(stagedDirPath, 'ext4.vhdx'), 'broken-v120-vhdx');
+        return { stdout: '', stderr: '' };
+      }
+      if (args[0] === '--unregister') {
+        registeredDistros.delete(args[1]!);
+        return { stdout: '', stderr: '' };
+      }
+      return { stdout: '', stderr: '' };
+    },
+  });
+  wslDriver.ensureRunning = async () => {
+    bootedDistros.push(wslDriver.distroName);
+    const isPrior = wslDriver.distroName === 'Hi0Computer';
+    return {
+      runtime: 'wsl2',
+      vmName: wslDriver.vmName,
+      image: wslDriver.image,
+      vmRunning: isPrior,
+      waylandReady: isPrior,
+      workspaceDir: wslDriver.workspaceDir,
+      apps: [],
+    };
+  };
+
+  let archiveDownloadAttempts = 0;
+  try {
+    const mgr = new RuntimeBootstrapManager({
+      driver: wslDriver,
+      cacheDir,
+      manifestUrl: 'https://releases.hi0.computer/manifest.json',
+      checkRemoteFreshness: true,
+      fetchFn: (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/manifest.json')) {
+          return new Response(
+            JSON.stringify({
+              platforms: {
+                'linux/amd64:wsl-rootfs': {
+                  image: 'hi0-runtime:v1',
+                  arch: 'amd64',
+                  format: 'wsl-rootfs',
+                  version: '1.2.0',
+                  url: 'https://releases.hi0.computer/hi0-runtime-amd64-rootfs.tar.gz',
+                  sizeBytes: brokenPayload.byteLength,
+                  sha256: brokenSha,
+                  compression: 'gzip',
+                },
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        archiveDownloadAttempts += 1;
+        return new Response(brokenPayload, { status: 200 });
+      }) as typeof fetch,
+    });
+
+    const snap = await mgr.start();
+    assert.equal(snap.phase, 'ready', 'should recover by booting restored prior distro');
+    assert.equal(snap.ready, true);
+    assert.equal(wslDriver.distroName, 'Hi0Computer');
+    assert.deepEqual(bootedDistros, [stagedDistroName, 'Hi0Computer']);
+    assert.equal(registeredDistros.has(stagedDistroName), false, 'broken staged distro must be unregistered');
+    assert.equal(registeredDistros.has('Hi0Computer'), true, 'prior distro must remain registered');
+    assert.equal(existsSync(stagedDirPath), false, 'broken staged install dir must be deleted');
+    assert.equal(existsSync(prevVhdx), true, 'prior ext4.vhdx must remain intact');
+    assert.equal(existsSync(stagedArchivePath), false, 'broken staged archive must be cleared');
+    assert.equal(existsSync(stagedMetaPath), false, 'broken staged metadata must be cleared');
+    assert.equal(mgr.readInstalledImageState()?.version, '1.1.0');
+    assert.equal(mgr.readInstalledImageState()?.sha256, priorSha);
+
+    // Subsequent start with freshness check must NOT re-stage the blacklisted broken digest
+    await mgr.start({ forceRetry: true });
+    await mgr.waitForBackgroundUpdate();
+    assert.equal(archiveDownloadAttempts, 0, 'blacklisted broken digest must not be re-downloaded');
+    assert.equal(existsSync(stagedMetaPath), false, 'blacklisted broken digest must not be re-staged');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager + WslVmDriver: resetToIdle() during Step 7 rolls back staged distro and preserves installed-image-state', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-wsl-reset-rb-'));
+  const bundledDir = join(dir, 'bundled');
+  const cacheDir = join(dir, 'cache');
+  const dataDir = join(dir, 'data');
+  mkdirSync(bundledDir, { recursive: true });
+  mkdirSync(cacheDir, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+
+  const gzPayload = gzipSync(Buffer.from('bundled-reset-v2-'.repeat(128)));
+  const gzSha = createHash('sha256').update(gzPayload).digest('hex');
+  const gzName = 'hi0-runtime-v1-amd64-rootfs.tar.gz';
+  writeFileSync(join(bundledDir, gzName), gzPayload);
+  writeFileSync(`${join(bundledDir, gzName)}.sha256`, `${gzSha}  ${gzName}\n`);
+  writeFileSync(
+    join(bundledDir, 'manifest.json'),
+    JSON.stringify({
+      platforms: {
+        'linux/amd64:wsl-rootfs': {
+          image: 'hi0-runtime:v1',
+          arch: 'amd64',
+          format: 'wsl-rootfs',
+          version: '2.0.0',
+          file: gzName,
+          sha256: gzSha,
+          compression: 'gzip',
+        },
+      },
+    }),
+  );
+
+  const priorSha = 'e'.repeat(64);
+  writeFileSync(
+    join(cacheDir, RUNTIME_IMAGE_STATE_FILENAME),
+    JSON.stringify({
+      image: 'hi0-runtime:v1',
+      arch: 'amd64',
+      format: 'wsl-rootfs',
+      version: '1.1.0',
+      sha256: priorSha,
+      importedAt: new Date(0).toISOString(),
+    }),
+  );
+
+  const prevInstallDir = join(dataDir, 'wsl', 'Hi0Computer');
+  mkdirSync(prevInstallDir, { recursive: true });
+  writeFileSync(join(prevInstallDir, 'ext4.vhdx'), 'prior-vhdx');
+
+  const registeredDistros = new Set<string>(['Hi0Computer']);
+  let stagedDirPath = '';
+  let releaseEnsureRunning!: () => void;
+  let notifyEnsureStarted!: () => void;
+  const ensureStarted = new Promise<void>((resolve) => {
+    notifyEnsureStarted = resolve;
+  });
+  const ensureGate = new Promise<void>((resolve) => {
+    releaseEnsureRunning = resolve;
+  });
+
+  const wslDriver = new WslVmDriver({
+    baseDataDir: dataDir,
+    guestArch: 'amd64',
+    execWsl: async (args) => {
+      if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+      if (args[0] === '--list' && args[1] === '--quiet') {
+        return { stdout: `${Array.from(registeredDistros).join('\n')}\n`, stderr: '' };
+      }
+      if (args[0] === '--list' && args[1] === '--running') {
+        return { stdout: '', stderr: '' };
+      }
+      if (args[0] === '--import') {
+        registeredDistros.add(args[1]!);
+        stagedDirPath = args[2]!;
+        mkdirSync(stagedDirPath, { recursive: true });
+        writeFileSync(join(stagedDirPath, 'ext4.vhdx'), 'staged-vhdx');
+        return { stdout: '', stderr: '' };
+      }
+      if (args[0] === '--unregister') {
+        registeredDistros.delete(args[1]!);
+        return { stdout: '', stderr: '' };
+      }
+      return { stdout: '', stderr: '' };
+    },
+  });
+  wslDriver.ensureRunning = async () => {
+    notifyEnsureStarted();
+    await ensureGate;
+    return {
+      runtime: 'wsl2',
+      vmName: wslDriver.vmName,
+      image: wslDriver.image,
+      vmRunning: true,
+      waylandReady: true,
+      workspaceDir: wslDriver.workspaceDir,
+      apps: [],
+    };
+  };
+
+  try {
+    const mgr = new RuntimeBootstrapManager({
+      driver: wslDriver,
+      cacheDir,
+      bundledImageDir: bundledDir,
+      checkRemoteFreshness: false,
+    });
+
+    const startPromise = mgr.start();
+    await ensureStarted;
+    assert.ok(stagedDirPath, 'staged dir should exist while Step 7 is in flight');
+    assert.equal(existsSync(stagedDirPath), true);
+
+    // Supersede in-flight Step 7 with resetToIdle()
+    const resetSnap = mgr.resetToIdle();
+    assert.equal(resetSnap.phase, 'idle');
+
+    // Allow ensureRunning() to resolve; stale run must roll back instead of committing
+    releaseEnsureRunning();
+    await startPromise;
+
+    assert.equal(mgr.getSnapshot().phase, 'idle');
+    assert.equal(wslDriver.distroName, 'Hi0Computer', 'stale Step 7 must roll back active distro');
+    assert.equal(registeredDistros.has('Hi0Computer'), true);
+    assert.equal(registeredDistros.size, 1, 'stale staged distro must be unregistered');
+    assert.equal(existsSync(stagedDirPath), false, 'stale staged dir must be deleted');
+    assert.equal(mgr.readInstalledImageState()?.version, '1.1.0', 'installed-image-state must not be overwritten');
+    assert.equal(mgr.readInstalledImageState()?.sha256, priorSha);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+

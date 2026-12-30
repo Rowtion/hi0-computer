@@ -3850,3 +3850,181 @@ test('WslVmDriver injects native ext4 cache env vars and flags drvfs workspace p
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('WslVmDriver.stageImageArchive defers retirement until commit(), never unregisters unrelated distros, and makes commit()/rollback() idempotent', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-stage-commit-'));
+  try {
+    const wslRoot = join(dir, 'wsl');
+    const prevInstallDir = join(wslRoot, 'Hi0Computer');
+    const staleOrphanDir = join(wslRoot, 'Hi0Computer-1111111111111');
+    mkdirSync(prevInstallDir, { recursive: true });
+    mkdirSync(staleOrphanDir, { recursive: true });
+    const prevVhdxPath = join(prevInstallDir, 'ext4.vhdx');
+    writeFileSync(prevVhdxPath, 'prior-vhdx-bytes');
+    const archivePath = join(dir, 'upgrade.tar.gz');
+    writeFileSync(archivePath, gzipSync(Buffer.from('wsl-upgrade-v2')));
+
+    const registeredDistros = new Set<string>(['Hi0Computer', 'Ubuntu']);
+    const calls: string[][] = [];
+    const driver = new WslVmDriver({
+      baseDataDir: dir,
+      execWsl: async (args) => {
+        calls.push([...args]);
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: `${Array.from(registeredDistros).join('\n')}\n`, stderr: '' };
+        }
+        if (args[0] === '--list' && args[1] === '--running') {
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '--import') {
+          registeredDistros.add(args[1]!);
+          mkdirSync(args[2]!, { recursive: true });
+          writeFileSync(join(args[2]!, 'ext4.vhdx'), 'staged-vhdx-bytes');
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '--unregister') {
+          registeredDistros.delete(args[1]!);
+          return { stdout: '', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+
+    const tx = await driver.stageImageArchive(archivePath);
+    const stagedDistro = driver.distroName;
+    const stagedDir = driver.wslInstallDir;
+    assert.notEqual(stagedDistro, 'Hi0Computer');
+    assert.equal(registeredDistros.has(stagedDistro), true);
+    assert.equal(registeredDistros.has('Hi0Computer'), true, 'prior distro must not be unregistered before commit');
+    assert.equal(registeredDistros.has('Ubuntu'), true, 'unrelated distro must remain registered');
+    assert.equal(existsSync(prevVhdxPath), true, 'prior ext4.vhdx must remain intact before commit');
+    assert.ok(
+      calls.some((c) => c[0] === '--terminate' && c[1] === 'Hi0Computer'),
+      'previous managed distro should be terminated before booting staged distro',
+    );
+    assert.equal(
+      calls.some((c) => c[0] === '--unregister'),
+      false,
+      'no distro may be unregistered prior to commit()',
+    );
+    assert.equal(
+      calls.some((c) => (c[0] === '--terminate' || c[0] === '--unregister') && c[1] === 'Ubuntu'),
+      false,
+      'unrelated user distro Ubuntu must never be terminated or unregistered',
+    );
+
+    // Commit retires prior managed distro and orphaned dirs
+    await tx.commit();
+    assert.equal(registeredDistros.has('Hi0Computer'), false, 'commit() must unregister prior managed distro');
+    assert.equal(registeredDistros.has(stagedDistro), true, 'commit() must keep active staged distro');
+    assert.equal(registeredDistros.has('Ubuntu'), true, 'commit() must never unregister Ubuntu');
+    assert.equal(existsSync(staleOrphanDir), false, 'commit() must remove orphaned managed install dirs');
+    assert.equal(existsSync(stagedDir), true, 'commit() must keep active staged install dir');
+
+    // Duplicate commit() and post-commit rollback() must be idempotent no-ops
+    const callCountAfterCommit = calls.length;
+    await tx.commit();
+    await tx.rollback();
+    assert.equal(calls.length, callCountAfterCommit, 'duplicate commit() and post-commit rollback() must be no-ops');
+    assert.equal(driver.distroName, stagedDistro);
+    assert.equal(registeredDistros.has(stagedDistro), true);
+    assert.equal(existsSync(stagedDir), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WslVmDriver.stageImageArchive rollback() unregisters failed staged distro, deletes staged dir, restores active-distro.json, and restarts previous distro when it was running', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-stage-rollback-'));
+  try {
+    const wslRoot = join(dir, 'wsl');
+    const prevInstallDir = join(wslRoot, 'Hi0Computer');
+    mkdirSync(prevInstallDir, { recursive: true });
+    const prevVhdxPath = join(prevInstallDir, 'ext4.vhdx');
+    writeFileSync(prevVhdxPath, 'prior-working-vhdx');
+    const archivePath = join(dir, 'broken-upgrade.tar.gz');
+    writeFileSync(archivePath, gzipSync(Buffer.from('broken-wsl-upgrade')));
+
+    const registeredDistros = new Set<string>(['Hi0Computer', 'Ubuntu']);
+    const calls: string[][] = [];
+    const spawnedDistros: string[] = [];
+
+    const driver = new WslVmDriver({
+      baseDataDir: dir,
+      execWsl: async (args) => {
+        calls.push([...args]);
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: `${Array.from(registeredDistros).join('\n')}\n`, stderr: '' };
+        }
+        if (args[0] === '--list' && args[1] === '--running') {
+          // Simulate previous distro actively running before upgrade
+          return { stdout: 'Hi0Computer\n', stderr: '' };
+        }
+        if (args[0] === '--import') {
+          registeredDistros.add(args[1]!);
+          mkdirSync(args[2]!, { recursive: true });
+          writeFileSync(join(args[2]!, 'ext4.vhdx'), 'broken-staged-vhdx');
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '--unregister') {
+          registeredDistros.delete(args[1]!);
+          return { stdout: '', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+      spawnWsl: (_cmd, args) => {
+        const dIdx = args.indexOf('-d');
+        if (dIdx >= 0 && args[dIdx + 1]) {
+          spawnedDistros.push(args[dIdx + 1]!);
+        }
+        const fakeChild = new EventEmitter() as ChildProcess;
+        Object.assign(fakeChild, {
+          pid: 12345,
+          exitCode: null,
+          stdin: null,
+          stdout: null,
+          stderr: null,
+          kill: () => true,
+        });
+        return fakeChild;
+      },
+    });
+
+    const tx = await driver.stageImageArchive(archivePath);
+    const stagedDistro = driver.distroName;
+    const stagedDir = driver.wslInstallDir;
+    assert.notEqual(stagedDistro, 'Hi0Computer');
+    assert.equal(existsSync(stagedDir), true);
+
+    await tx.rollback();
+
+    assert.equal(driver.distroName, 'Hi0Computer', 'rollback() must restore in-memory distroName');
+    assert.equal(driver.wslInstallDir, prevInstallDir, 'rollback() must restore in-memory installDir');
+    const pointer = JSON.parse(readFileSync(join(dir, WSL_ACTIVE_DISTRO_FILENAME), 'utf8')) as {
+      distroName: string;
+      installDir: string;
+    };
+    assert.equal(pointer.distroName, 'Hi0Computer', 'rollback() must restore active-distro.json distroName');
+    assert.equal(pointer.installDir, prevInstallDir, 'rollback() must restore active-distro.json installDir');
+    assert.equal(registeredDistros.has(stagedDistro), false, 'rollback() must unregister failed staged distro');
+    assert.equal(registeredDistros.has('Hi0Computer'), true, 'rollback() must keep previous distro registered');
+    assert.equal(registeredDistros.has('Ubuntu'), true, 'rollback() must never touch unrelated Ubuntu distro');
+    assert.equal(existsSync(stagedDir), false, 'rollback() must delete failed staged install directory');
+    assert.equal(existsSync(prevVhdxPath), true, 'rollback() must keep prior ext4.vhdx intact');
+    assert.ok(
+      spawnedDistros.includes('Hi0Computer'),
+      'rollback() must restart previous distro when it was running before staging',
+    );
+
+    // Duplicate rollback() and post-rollback commit() must be idempotent no-ops
+    const callCountAfterRollback = calls.length;
+    await tx.rollback();
+    await tx.commit();
+    assert.equal(calls.length, callCountAfterRollback, 'duplicate rollback() and post-rollback commit() must be no-ops');
+    assert.equal(registeredDistros.has('Hi0Computer'), true);
+    assert.equal(existsSync(prevVhdxPath), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
