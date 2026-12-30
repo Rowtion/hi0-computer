@@ -40,7 +40,7 @@ import {
 import { OutputFileIcon } from '../components/OutputFileIcon';
 import { OutputThumbnail } from '../components/OutputThumbnail';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
-import { StatusBadge, VisuallyHidden } from '../ui';
+import { StatusBadge, useLiveAnnouncer, VisuallyHidden } from '../ui';
 import { useI18n } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
@@ -222,6 +222,7 @@ export function Hi0ActivityApp({
   const entries = entriesProp ?? storeEntries;
   const liveHierarchies = liveHierarchiesProp ?? storeHierarchies;
   const { t, tp, locale } = useI18n();
+  const { announce } = useLiveAnnouncer();
   const reducedMotion = useReducedMotion() ?? false;
 
   const shellRef = useRef<HTMLDivElement | null>(null);
@@ -244,7 +245,10 @@ export function Hi0ActivityApp({
   const [searchQuery, setSearchQuery] = useState('');
   const [messageMatches, setMessageMatches] = useState<ManagedHistorySearchItem[]>([]);
   const [searchingMessages, setSearchingMessages] = useState(false);
+  const [settledSearchQuery, setSettledSearchQuery] = useState('');
   const [highlightMessageId, setHighlightMessageId] = useState<string | null>(null);
+  const [highlightJumpSeq, setHighlightJumpSeq] = useState(0);
+  const prevSearchAnnouncementRef = useRef('');
   const [taskFilter, setTaskFilter] = useState<'tasks' | 'all'>('tasks');
   const [manualCollapsed, setManualCollapsed] = useState<boolean | null>(null);
   const [autoNarrow, setAutoNarrow] = useState(false);
@@ -394,6 +398,7 @@ export function Hi0ActivityApp({
     if (!trimmedSearchQuery) {
       setMessageMatches([]);
       setSearchingMessages(false);
+      setSettledSearchQuery('');
       return;
     }
     const controller = new AbortController();
@@ -405,11 +410,13 @@ export function Hi0ActivityApp({
           if (controller.signal.aborted) return;
           setMessageMatches(items);
           setSearchingMessages(false);
+          setSettledSearchQuery(trimmedSearchQuery);
         })
         .catch(() => {
           if (controller.signal.aborted) return;
           setMessageMatches([]);
           setSearchingMessages(false);
+          setSettledSearchQuery(trimmedSearchQuery);
         });
     }, 200);
     return () => {
@@ -423,6 +430,7 @@ export function Hi0ActivityApp({
     setQueueViewActive(false);
     setManagedViewId(item.sessionId);
     setHighlightMessageId(item.messageId);
+    setHighlightJumpSeq((seq) => seq + 1);
     void managed.selectSession(item.sessionId);
   };
 
@@ -444,6 +452,58 @@ export function Hi0ActivityApp({
       );
     });
   }, [enrichedSessions, searchQuery, taskFilter, substantiveCount]);
+
+  useEffect(() => {
+    if (!trimmedSearchQuery || railCollapsed) {
+      prevSearchAnnouncementRef.current = '';
+      return;
+    }
+    if (searchingMessages || settledSearchQuery !== trimmedSearchQuery) {
+      if (searchingMessages && prevSearchAnnouncementRef.current !== 'searching') {
+        prevSearchAnnouncementRef.current = 'searching';
+        announce(t('activity.historyPanel.searchingMessages'), {
+          politeness: 'polite',
+          dedupeKey: 'activity-search:status',
+          throttleMs: 800,
+        });
+      }
+      return;
+    }
+    const msgCount = messageMatches.length;
+    const taskCount = filteredSessions.length;
+    const settledKey = `settled:${trimmedSearchQuery}:${msgCount}:${taskCount}`;
+    if (prevSearchAnnouncementRef.current === settledKey) return;
+    prevSearchAnnouncementRef.current = settledKey;
+
+    let announcement: string;
+    if (msgCount === 0 && taskCount === 0) {
+      announcement = t('activity.historyPanel.noMatch');
+    } else if (msgCount > 0 && taskCount > 0) {
+      announcement = t('activity.historyPanel.searchResultsCombined', {
+        messages: tp('activity.historyPanel.searchResultsMessages', msgCount),
+        tasks: tp('activity.historyPanel.searchResultsTasks', taskCount),
+      });
+    } else if (msgCount > 0) {
+      announcement = tp('activity.historyPanel.searchResultsMessages', msgCount);
+    } else {
+      announcement = tp('activity.historyPanel.searchResultsTasks', taskCount);
+    }
+
+    announce(announcement, {
+      politeness: 'polite',
+      dedupeKey: 'activity-search:status',
+    });
+  }, [
+    announce,
+    filteredSessions.length,
+    messageMatches.length,
+    railCollapsed,
+    searchingMessages,
+    settledSearchQuery,
+    t,
+    tp,
+    trimmedSearchQuery,
+  ]);
 
   const groupedSessions = useMemo(() => {
     const buckets: Record<DayBucketId, typeof filteredSessions> = {
@@ -1066,9 +1126,12 @@ export function Hi0ActivityApp({
               {searchQuery ? (
                 <button
                   type="button"
-                  className="hi0-act-rail__search-clear"
+                  className="hi0-act-rail__search-clear hi0-icon-hit-24"
                   aria-label={t('desktop.launcher.clearSearchAria')}
-                  onClick={() => setSearchQuery('')}
+                  onClick={() => {
+                    setSearchQuery('');
+                    searchInputRef.current?.focus();
+                  }}
                 >
                   <X size={12} aria-hidden="true" />
                 </button>
@@ -1201,6 +1264,7 @@ export function Hi0ActivityApp({
                         data-active={isMatchActive ? 'true' : 'false'}
                         data-session-id={item.sessionId}
                         data-message-id={item.messageId}
+                        aria-current={isMatchActive ? 'true' : undefined}
                         onClick={() => handleSelectMessageMatch(item)}
                       >
                         <span className="hi0-act-match-row__title">{item.sessionTitle}</span>
@@ -1446,6 +1510,7 @@ export function Hi0ActivityApp({
                     sending={managed.sending}
                     lastError={managed.lastError}
                     highlightMessageId={highlightMessageId}
+                    highlightJumpSeq={highlightJumpSeq}
                     onOpenOutput={onOpenOutput}
                     onCreateSession={handleCreateManagedSession}
                     onRerunSession={async (promptText) => {

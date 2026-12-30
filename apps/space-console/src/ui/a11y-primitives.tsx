@@ -592,17 +592,30 @@ function findNearestVisibleWorkspaceLandmark(container: HTMLElement): HTMLElemen
   return null;
 }
 
-function focusFallbackTarget(target: HTMLElement): void {
+/**
+ * Programmatically moves focus to an element, ensuring `tabindex="-1"` when the
+ * target is not natively focusable and calling `focus({ preventScroll: true })`
+ * with a safe fallback for engines that do not support focus options.
+ */
+export function focusProgrammatically(target: HTMLElement | null | undefined): boolean {
+  if (!target) return false;
   const isNativelyFocusable =
     typeof target.matches === 'function' &&
     target.matches('button, [href], input, select, textarea, iframe, summary, [tabindex]');
   if (!isNativelyFocusable && typeof target.hasAttribute === 'function' && !target.hasAttribute('tabindex')) {
     target.setAttribute('tabindex', '-1');
   }
+  if (typeof target.focus !== 'function') return false;
   try {
     target.focus({ preventScroll: true });
+    return true;
   } catch {
-    target.focus?.();
+    try {
+      target.focus();
+      return true;
+    } catch {
+      return false;
+    }
   }
 }
 
@@ -641,7 +654,7 @@ export function syncInertSubtree(
         : findNearestVisibleWorkspaceLandmark(container);
 
       if (target) {
-        focusFallbackTarget(target);
+        focusProgrammatically(target);
       } else {
         activeEl?.blur?.();
       }
