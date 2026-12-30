@@ -90,13 +90,13 @@ jobs:
                   ;;
               esac
               case "${file}" in
-                apps/win-shell/*|apps/win-installer/*|plugins/*|scripts/build-win.ps1|scripts/check-version-parity.mjs|scripts/e2e-win-smoke.ps1|scripts/verify-release.mjs|scripts/verify-win-bundle.mjs|package.json|pnpm-lock.yaml|pnpm-workspace.yaml|.node-version|.github/workflows/build-windows.yml)
+                apps/win-shell/*|apps/win-installer/*|plugins/*|scripts/build-win.ps1|scripts/check-version-parity.mjs|scripts/e2e-win-smoke.ps1|scripts/verify-release.mjs|scripts/verify-win-bundle.mjs|package.json|pnpm-lock.yaml|pnpm-workspace.yaml|.node-version|.github/workflows/build-windows.yml|.github/actions/setup-inno-setup/*|.github/actions/check-win-shell-rust/*)
                   run_windows_installer="true"
                   echo "Matched Windows installer path: ${file}"
                   ;;
               esac
               case "${file}" in
-                container/*|scripts/export-runtime-image.sh|.github/workflows/build-windows.yml)
+                container/*|scripts/export-runtime-image.sh|.github/workflows/build-windows.yml|.github/actions/check-container-python/*)
                   run_runtime_image="true"
                   echo "Matched runtime image path: ${file}"
                   ;;
@@ -193,90 +193,14 @@ jobs:
           node-version-file: .node-version
           cache: pnpm
 
-      - name: Read pinned Rust toolchain version
-        id: rust-toolchain
-        shell: pwsh
-        run: |
-          $content = Get-Content -Raw apps/win-shell/rust-toolchain.toml
-          if ($content -match '(?m)^\s*channel\s*=\s*"([^"]+)"') {
-            "channel=$($Matches[1])" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          } else {
-            throw "Failed to parse channel from apps/win-shell/rust-toolchain.toml"
-          }
-
-      - name: Install Rust MSVC toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
-          targets: x86_64-pc-windows-msvc
-          components: clippy, rustfmt
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: apps/win-shell
-          key: x86_64-pc-windows-msvc
-
       - name: Install JS dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Check Rust win-shell formatting
-        shell: pwsh
-        working-directory: apps/win-shell
-        run: cargo fmt --all -- --check
-
-      - name: Lint Rust win-shell with clippy
-        shell: pwsh
-        working-directory: apps/win-shell
-        run: cargo clippy --all-targets --target x86_64-pc-windows-msvc --locked -- -D warnings
-
-      - name: Test Rust win-shell unit tests
-        shell: pwsh
-        working-directory: apps/win-shell
-        run: cargo test --locked --target x86_64-pc-windows-msvc
+      - name: Check Rust win-shell
+        uses: ./.github/actions/check-win-shell-rust
 
       - name: Ensure Inno Setup 6 compiler (ISCC) is available
-        shell: pwsh
-        env:
-          INNO_SETUP_VERSION: '6.7.4'
-          INNO_SETUP_URL: 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe'
-          INNO_SETUP_SHA256: 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c'
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $ProgressPreference = 'SilentlyContinue'
-          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
-          if (-not $iscc) {
-            $defaultIscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
-            if (Test-Path $defaultIscc) {
-              Write-Host "Using preinstalled Inno Setup 6: $defaultIscc"
-            } else {
-              Write-Host "Installing Inno Setup $($env:INNO_SETUP_VERSION) from official release with SHA-256 verification..."
-              $installerPath = Join-Path $env:RUNNER_TEMP "innosetup-$($env:INNO_SETUP_VERSION).exe"
-              try {
-                Invoke-WebRequest -Uri $env:INNO_SETUP_URL -OutFile $installerPath -MaximumRetryCount 3 -RetryIntervalSec 5
-                $actualSha256 = (Get-FileHash -Path $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
-                $expectedSha256 = $env:INNO_SETUP_SHA256.ToLowerInvariant()
-                if ($actualSha256 -ne $expectedSha256) {
-                  throw "Inno Setup installer SHA-256 mismatch: expected $expectedSha256, got $actualSha256"
-                }
-                Write-Host "Verified Inno Setup $($env:INNO_SETUP_VERSION) SHA-256: $actualSha256"
-                $proc = Start-Process -FilePath $installerPath -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/ALLUSERS') -Wait -PassThru
-                if ($proc.ExitCode -ne 0) {
-                  throw "Inno Setup installer exited with code $($proc.ExitCode)"
-                }
-                if (-not (Test-Path $defaultIscc)) {
-                  throw "Expected Inno Setup 6 compiler not found after installation: $defaultIscc"
-                }
-                Write-Host "Installed Inno Setup $($env:INNO_SETUP_VERSION): $defaultIscc"
-              } finally {
-                if (Test-Path $installerPath) {
-                  Remove-Item -Force -Path $installerPath -ErrorAction SilentlyContinue
-                }
-              }
-            }
-          } else {
-            Write-Host "Using Inno Setup compiler on PATH: $($iscc.Source)"
-          }
+        uses: ./.github/actions/setup-inno-setup
 
       - name: Build self-contained Hi0 Windows x64 Inno Setup installer & portable ZIP
         shell: pwsh
@@ -366,26 +290,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: "0.13.15"
-          enable-cache: true
-          cache-dependency-glob: "pyproject.toml"
-
-      - name: Lint container Python (Ruff)
-        run: uvx ruff==0.17.6 check container
-
-      - name: Check container Python formatting (Ruff)
-        run: uvx ruff==0.17.6 format --check container
-
-      - name: Typecheck container Python (mypy)
-        run: uvx mypy==2.4.1 container
-
-      - name: Run container Python unit tests
-        env:
-          PYTHONDONTWRITEBYTECODE: '1'
-        run: PYTHONDONTWRITEBYTECODE=1 uv run --no-project --python 3.13 python -B -m unittest discover -s container/tests -v
+      - name: Check container Python
+        uses: ./.github/actions/check-container-python
 
   build-runtime-amd64:
     name: Build Linux amd64 Runtime Image (WSL2 rootfs + OCI)

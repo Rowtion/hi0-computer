@@ -1,0 +1,66 @@
+name: Check Rust win-shell
+description: Setup pinned Rust MSVC toolchain, cache Cargo dependencies, and run win-shell checks
+
+inputs:
+  rust-target:
+    description: Rust target triple for apps/win-shell
+    required: false
+    default: 'x86_64-pc-windows-msvc'
+  run-release-check:
+    description: Whether to also run cargo check --release
+    required: false
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Read pinned Rust toolchain version
+      id: rust-toolchain
+      shell: pwsh
+      run: |
+        $content = Get-Content -Raw apps/win-shell/rust-toolchain.toml
+        if ($content -match '(?m)^\s*channel\s*=\s*"([^"]+)"') {
+          "channel=$($Matches[1])" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        } else {
+          throw "Failed to parse channel from apps/win-shell/rust-toolchain.toml"
+        }
+
+    - name: Install Rust MSVC toolchain
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      with:
+        toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+        targets: ${{ inputs.rust-target }}
+        components: clippy, rustfmt
+
+    - name: Cache Cargo dependencies
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        workspaces: apps/win-shell
+        key: ${{ inputs.rust-target }}
+
+    - name: Check Rust win-shell formatting
+      shell: pwsh
+      working-directory: apps/win-shell
+      run: cargo fmt --all -- --check
+
+    - name: Lint Rust win-shell with clippy
+      shell: pwsh
+      working-directory: apps/win-shell
+      env:
+        RUST_TARGET: ${{ inputs.rust-target }}
+      run: cargo clippy --all-targets --target $env:RUST_TARGET --locked -- -D warnings
+
+    - name: Test Rust win-shell unit tests
+      shell: pwsh
+      working-directory: apps/win-shell
+      env:
+        RUST_TARGET: ${{ inputs.rust-target }}
+      run: cargo test --locked --target $env:RUST_TARGET
+
+    - name: Run Rust win-shell release compile check
+      if: inputs.run-release-check == 'true'
+      shell: pwsh
+      working-directory: apps/win-shell
+      env:
+        RUST_TARGET: ${{ inputs.rust-target }}
+      run: cargo check --release --locked --target $env:RUST_TARGET

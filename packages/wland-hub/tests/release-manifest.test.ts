@@ -425,10 +425,15 @@ test('release and CI workflows share reusable verify-gates workflow and package-
   assert.match(verifyLinuxJob, /run:\s*pnpm verify:release --offline/);
   assert.match(verifyLinuxJob, /run:\s*pnpm design:check/);
   assert.match(verifyLinuxJob, /run:\s*pnpm deadcode:check/);
-  assert.match(verifyLinuxJob, /uvx ruff==0\.17\.6 check container/);
-  assert.match(verifyLinuxJob, /uvx ruff==0\.17\.6 format --check container/);
-  assert.match(verifyLinuxJob, /uvx mypy==2\.4\.1 container/);
-  assert.match(verifyLinuxJob, /unittest discover -s container\/tests -v/);
+  assert.match(verifyLinuxJob, /uses:\s*\.\/\.github\/actions\/check-container-python/);
+  const checkContainerPythonAction = readFileSync(
+    join(ROOT, '.github/actions/check-container-python/action.yml'),
+    'utf8',
+  );
+  assert.match(checkContainerPythonAction, /uvx ruff==0\.17\.6 check container/);
+  assert.match(checkContainerPythonAction, /uvx ruff==0\.17\.6 format --check container/);
+  assert.match(checkContainerPythonAction, /uvx mypy==2\.4\.1 container/);
+  assert.match(checkContainerPythonAction, /unittest discover -s container\/tests -v/);
   assert.match(verifyLinuxJob, /sudo sysctl -w kernel\.apparmor_restrict_unprivileged_userns=0 \|\| true/);
   assert.match(verifyLinuxJob, /HI0_WLAND_TEST_CONCURRENCY:\s*['"]2['"]/);
   assert.match(verifyLinuxJob, /HI0_CONSOLE_TEST_CONCURRENCY:\s*['"]2['"]/);

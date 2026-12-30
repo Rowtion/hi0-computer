@@ -1,0 +1,30 @@
+name: Check Container Python
+description: Setup pinned uv and run Ruff lint, Ruff format check, mypy, and Python 3.13 unit tests on container/
+
+runs:
+  using: composite
+  steps:
+    - name: Setup uv
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      with:
+        version: "0.13.15"
+        enable-cache: true
+        cache-dependency-glob: "pyproject.toml"
+
+    - name: Lint container Python (Ruff)
+      shell: bash
+      run: uvx ruff==0.17.6 check container
+
+    - name: Check container Python formatting (Ruff)
+      shell: bash
+      run: uvx ruff==0.17.6 format --check container
+
+    - name: Typecheck container Python (mypy)
+      shell: bash
+      run: uvx mypy==2.4.1 container
+
+    - name: Run container Python unit tests
+      shell: bash
+      env:
+        PYTHONDONTWRITEBYTECODE: '1'
+      run: PYTHONDONTWRITEBYTECODE=1 uv run --no-project --python 3.13 python -B -m unittest discover -s container/tests -v
