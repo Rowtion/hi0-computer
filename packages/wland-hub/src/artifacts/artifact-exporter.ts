@@ -1,7 +1,7 @@
 import { createReadStream, readFileSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { PassThrough, Readable, Transform } from 'node:stream';
-import { createDeflateRaw, deflateRawSync } from 'node:zlib';
+import { crc32, createDeflateRaw, deflateRawSync } from 'node:zlib';
 import type { ArtifactAssetManager } from './artifact-assets.js';
 import type { ArtifactDbManager } from './artifact-db.js';
 import {
@@ -17,31 +17,6 @@ import {
   injectAgentReferenceMetadataIntoHtml,
 } from './artifact-reference.js';
 import { ARTIFACT_PAGE_FILE, type ArtifactStore } from './artifact-store.js';
-
-// Pure-Node CRC-32 table for RFC 1952 / ZIP central directory headers (zero external deps)
-const CRC32_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let i = 0; i < 256; i += 1) {
-    let c = i;
-    for (let k = 0; k < 8; k += 1) {
-      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    }
-    table[i] = c >>> 0;
-  }
-  return table;
-})();
-
-function crc32Update(crc: number, buf: Buffer): number {
-  let c = crc;
-  for (let i = 0; i < buf.length; i += 1) {
-    c = CRC32_TABLE[(c ^ buf[i]!) & 0xff]! ^ (c >>> 8);
-  }
-  return c;
-}
-
-function crc32(buf: Buffer): number {
-  return (crc32Update(0xffffffff, buf) ^ 0xffffffff) >>> 0;
-}
 
 type ZipStreamEntry =
   | { name: string; kind: 'buf'; data: Buffer }
@@ -119,7 +94,7 @@ function createZipArchiveStream(entries: readonly ZipStreamEntry[]): Readable {
       await writeChunkWithBackpressure(out, localHeader);
       await writeChunkWithBackpressure(out, nameBuf);
 
-      let crcState = 0xffffffff;
+      let checksum = 0;
       let uncompressedSize = 0;
       let compressedSize = 0;
 
@@ -131,7 +106,7 @@ function createZipArchiveStream(entries: readonly ZipStreamEntry[]): Readable {
       const crcPass = new Transform({
         transform(chunk, _encoding, callback) {
           const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
-          crcState = crc32Update(crcState, buf);
+          checksum = crc32(buf, checksum);
           uncompressedSize += buf.length;
           callback(null, buf);
         },
@@ -168,7 +143,6 @@ function createZipArchiveStream(entries: readonly ZipStreamEntry[]): Readable {
         activeDeflater = null;
       }
 
-      const checksum = (crcState ^ 0xffffffff) >>> 0;
       const descriptor = Buffer.alloc(16);
       descriptor.writeUInt32LE(0x08074b50, 0); // optional data descriptor signature
       descriptor.writeUInt32LE(checksum, 4);
