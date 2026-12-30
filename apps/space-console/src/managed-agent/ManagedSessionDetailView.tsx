@@ -33,6 +33,7 @@ import {
   DisclosureButton,
   DropdownMenu,
   EmptyState,
+  focusProgrammatically,
   IconButton,
   Input,
   SegmentedControl,
@@ -117,6 +118,8 @@ export interface ManagedSessionDetailViewProps {
   compactCompanion?: boolean;
   /** Optional message ID to highlight and scroll into view once the session messages hydrate. */
   highlightMessageId?: string | null;
+  /** Monotonic sequence counter so re-selecting the already highlighted match still scrolls and focuses it. */
+  highlightJumpSeq?: number;
   onOpenLinkedDesktop?: (sessionId: string) => void;
   onOpenLinkedArtifact?: (
     artifactId: string,
@@ -774,6 +777,7 @@ export function ManagedSessionDetailView({
   lastError = null,
   compactCompanion = false,
   highlightMessageId = null,
+  highlightJumpSeq = 0,
   onOpenLinkedDesktop,
   onOpenLinkedArtifact,
   onCancelLinkedSession,
@@ -950,7 +954,7 @@ export function ManagedSessionDetailView({
       lastScrolledHighlightRef.current = null;
       return;
     }
-    const scrollKey = `${session?.id ?? ''}:${highlightMessageId}`;
+    const scrollKey = `${session?.id ?? ''}:${highlightMessageId}:${highlightJumpSeq}`;
     if (lastScrolledHighlightRef.current === scrollKey) return;
     if (!messages.some((m) => m.id === highlightMessageId)) return;
     const container = streamRef.current;
@@ -961,16 +965,19 @@ export function ManagedSessionDetailView({
           ? CSS.escape(highlightMessageId)
           : highlightMessageId.replace(/["\\]/g, '\\$&');
       const target = container.querySelector<HTMLElement>(`[data-message-id="${escapedId}"]`);
-      if (!target || typeof target.scrollIntoView !== 'function') return;
+      if (!target) return;
       lastScrolledHighlightRef.current = scrollKey;
-      const prefersReduced =
-        typeof window !== 'undefined' &&
-        typeof window.matchMedia === 'function' &&
-        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      target.scrollIntoView({
-        behavior: prefersReduced ? 'auto' : 'smooth',
-        block: 'center',
-      });
+      if (typeof target.scrollIntoView === 'function') {
+        const prefersReduced =
+          typeof window !== 'undefined' &&
+          typeof window.matchMedia === 'function' &&
+          window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        target.scrollIntoView({
+          behavior: prefersReduced ? 'auto' : 'smooth',
+          block: 'center',
+        });
+      }
+      focusProgrammatically(target);
     };
     if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
       const raf = window.requestAnimationFrame(scrollToTarget);
@@ -978,7 +985,7 @@ export function ManagedSessionDetailView({
     }
     scrollToTarget();
     return undefined;
-  }, [highlightMessageId, session?.id, messages]);
+  }, [highlightMessageId, highlightJumpSeq, session?.id, messages]);
 
   const firstUserPrompt = useMemo(() => {
     const firstUser = messages.find((m) => m.role === 'user' && m.text.trim().length > 0);
@@ -1425,10 +1432,24 @@ export function ManagedSessionDetailView({
               ? linkedDesktopsById?.get(msg.linkedSessionId) ?? null
               : null;
           const isHighlighted = Boolean(highlightMessageId && msg.id === highlightMessageId);
+          const turnRoleLabel =
+            msg.role === 'user'
+              ? t('activity.managed.roleUser')
+              : msg.role === 'system'
+                ? t('activity.managed.roleSystem')
+                : compactCompanion
+                  ? 'Hi0'
+                  : t('activity.managed.roleAssistant');
+          const turnGroupLabel = isHighlighted
+            ? t('activity.managed.matchedTurnGroupAria', { role: turnRoleLabel })
+            : t('activity.managed.turnGroupAria', { role: turnRoleLabel });
           return (
             <div
               key={msg.id}
               className="hi0-msess__turn-group"
+              role="group"
+              tabIndex={-1}
+              aria-label={turnGroupLabel}
               data-message-id={msg.id}
               data-highlighted={isHighlighted ? 'true' : undefined}
             >

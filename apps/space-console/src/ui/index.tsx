@@ -51,6 +51,7 @@ export {
   ChromeButton,
   Combobox,
   DisclosureButton,
+  focusProgrammatically,
   InertLayer,
   useInertSubtree,
   VisuallyHidden,
