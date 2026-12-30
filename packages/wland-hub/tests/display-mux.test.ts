@@ -977,7 +977,9 @@ test('DisplayProtocolLedger ring buffer evicts incremental patches in exact O(1)
 
   const snap = ledger.buildSnapshotFrames();
   assert.equal(snap.length, 32, 'Must cap retained frames at MAX_SURFACE_BUFFER_FRAMES (32)');
-  assert.equal(snap[0][37], 0, 'Must preserve base full frame at index 0');
+  assert.equal(snap[0][37], 9, 'Evicted raw RGBA patches 1..9 must composite losslessly into base without mutating original');
+  assert.equal(base[37], 0, 'Original immutable base buffer must remain unmutated');
+  assert.equal(snap[0][37 + (50 * 100 + 50) * 4], 0, 'Untouched base pixels must stay intact');
   const patchTags = snap.slice(1).map((f) => f[37]);
   const expectedTags = Array.from({ length: 31 }, (_, idx) => idx + 10);
   assert.deepEqual(patchTags, expectedTags, 'Must retain the 31 newest patches in exact chronological order');
@@ -1023,22 +1025,24 @@ test('DisplayProtocolLedger ring buffer evicts incremental patches in exact O(1)
     'Byte-limit eviction must drop oldest patches while preserving base when <= 6 MiB',
   );
 
-  // 3. MAX_SURFACE_BUFFER_BYTES when only 2 frames remain: drops base and promotes patch to base
+  // 3. MAX_SURFACE_BUFFER_BYTES when base + single partial LZ4 patch exceed 6 MiB:
+  //    NEVER overwrite full log.base with partial patch; preserve base and flag needsKeyframe.
   const promoteLedger = new DisplayProtocolLedger();
   const base4M = encodeRectBufferLz(3, 1, 1000, 1000, 0, 0, 1000, 1000, 4 * mib - 45, 0x10);
   const patch3M = encodeRectBufferLz(3, 1, 1000, 1000, 0, 0, 500, 500, 3 * mib - 45, 0x20);
   promoteLedger.ingest(base4M, { immutable: true });
   promoteLedger.ingest(patch3M, { immutable: true });
-  const afterPromote = promoteLedger.buildSnapshotFrames();
-  assert.equal(afterPromote.length, 1, 'Must drop base and promote single remaining patch when 2 frames exceed 6 MiB');
-  assert.equal(afterPromote[0], patch3M);
+  const afterOverflow = promoteLedger.buildSnapshotFrames();
+  assert.equal(afterOverflow.length, 1, 'Must keep intact full base instead of promoting partial patch');
+  assert.equal(afterOverflow[0], base4M);
+  assert.equal(promoteLedger.surfaceNeedsKeyframe('3:1'), true, 'Must flag needsKeyframe when LZ4 patch is evicted');
 
-  // Appending another small patch after promotion keeps [promotedBase, nextPatch]
+  // Appending another small patch keeps [base4M, afterPatch] until full keyframe arrives
   const afterPatch = encodeRectBufferLz(3, 1, 1000, 1000, 0, 0, 100, 100, 1024, 0x30);
   promoteLedger.ingest(afterPatch, { immutable: true });
   assert.deepEqual(
     promoteLedger.buildSnapshotFrames().map((f) => f[45]),
-    [0x20, 0x30],
+    [0x10, 0x30],
   );
 });
 

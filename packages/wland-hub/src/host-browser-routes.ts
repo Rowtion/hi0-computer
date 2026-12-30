@@ -2,6 +2,10 @@ import { rmSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { WebSocket } from 'ws';
 import {
+  ViewportSizeLease,
+  type ViewportDimensions,
+} from './display/viewport-size-lease.js';
+import {
   encodeHostBrowserFrame,
   validateHostBrowserCdpCommand,
   validateHostBrowserNavigationUrl,
@@ -631,20 +635,13 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     clientId: string;
     stateOnly: boolean;
     readOnly: boolean;
+    passivePreview: boolean;
     framesInFlight: number;
-    connectedAt: number;
-    lastInteractionAt: number;
-    lastResizeAt: number;
-    visible: boolean;
-    /** Explicit viewer focus state when reported (`true`/`false`), or `null` for legacy clients. */
-    focused: boolean | null;
-    /** Most recent validated viewport dimensions requested by this viewer (re-applied on leader handoff). */
-    lastRequestedViewport?: { width: number; height: number; dpr?: number };
     cleanup: () => void;
   }
 
   const wsClients = new Map<WebSocket, WsClientMeta>();
-  let resizeLeaderWs: WebSocket | null = null;
+  const viewportLease = new ViewportSizeLease<WebSocket, ViewportDimensions>();
   let unsubFrames: (() => void) | null = null;
   let unsubState: (() => void) | null = null;
   let lastFramePacket: Buffer | null = null;
@@ -660,82 +657,23 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
   const isMcpSidebarClientId = (id: string): boolean =>
     id === 'mcp-console' || id.startsWith('mcp-app:');
 
-  const isDesktopFrameClient = (meta: { clientId: string; stateOnly: boolean }): boolean =>
+  const isDesktopFrameClient = (meta: {
+    clientId: string;
+    stateOnly: boolean;
+    passivePreview?: boolean;
+  }): boolean =>
     !meta.stateOnly &&
+    meta.passivePreview !== true &&
     meta.clientId !== deps.shadowClientId &&
     !isMcpSidebarClientId(meta.clientId);
 
-  const isEligibleResizeLeader = (ws: WebSocket, meta: WsClientMeta): boolean =>
-    !meta.stateOnly &&
-    !meta.readOnly &&
-    meta.visible &&
-    ws.readyState !== WebSocket.CLOSING &&
-    ws.readyState !== WebSocket.CLOSED;
-
-  const scoreViewportForResizeLeader = (
-    vp?: { width: number; height: number },
-  ): number => {
-    if (!vp || vp.width <= 0 || vp.height <= 0) return 0;
-    const area = vp.width * vp.height;
-    const aspect = vp.width / vp.height;
-    // Heavily penalize abnormally squashed/ultra-flat viewports (e.g. half-height split tabs
-    // like 1267x454) so a full desktop Hi0 window always wins resize leadership over them.
-    if (vp.height < 520 || aspect > 2.35) {
-      return area * 0.4;
-    }
-    return area;
-  };
-
-  const electFallbackResizeLeader = (): void => {
-    let bestWs: WebSocket | null = null;
-    let bestMeta: WsClientMeta | null = null;
-    for (const [candidate, meta] of wsClients.entries()) {
-      if (!isEligibleResizeLeader(candidate, meta)) continue;
-      if (!bestMeta) {
-        bestWs = candidate;
-        bestMeta = meta;
-        continue;
-      }
-      const candDesktop = isDesktopFrameClient(meta);
-      const bestDesktop = isDesktopFrameClient(bestMeta);
-      if (candDesktop !== bestDesktop) {
-        if (candDesktop) {
-          bestWs = candidate;
-          bestMeta = meta;
-        }
-        continue;
-      }
-      const candFocused = meta.focused === true ? 2 : meta.focused === null ? 1 : 0;
-      const bestFocused = bestMeta.focused === true ? 2 : bestMeta.focused === null ? 1 : 0;
-      if (candFocused !== bestFocused) {
-        if (candFocused > bestFocused) {
-          bestWs = candidate;
-          bestMeta = meta;
-        }
-        continue;
-      }
-      if (meta.lastInteractionAt !== bestMeta.lastInteractionAt) {
-        if (meta.lastInteractionAt > bestMeta.lastInteractionAt) {
-          bestWs = candidate;
-          bestMeta = meta;
-        }
-        continue;
-      }
-      const candScore = scoreViewportForResizeLeader(meta.lastRequestedViewport);
-      const bestScore = scoreViewportForResizeLeader(bestMeta.lastRequestedViewport);
-      if (candScore !== bestScore) {
-        if (candScore > bestScore) {
-          bestWs = candidate;
-          bestMeta = meta;
-        }
-        continue;
-      }
-      if (meta.connectedAt > bestMeta.connectedAt) {
-        bestWs = candidate;
-        bestMeta = meta;
-      }
-    }
-    resizeLeaderWs = bestWs;
+  const syncLeaseEligibility = (ws: WebSocket, meta: WsClientMeta): void => {
+    const open = ws.readyState !== WebSocket.CLOSING && ws.readyState !== WebSocket.CLOSED;
+    viewportLease.update(ws, {
+      passivePreview: meta.passivePreview,
+      eligible: !meta.stateOnly && !meta.readOnly && !meta.passivePreview && open,
+      isDesktopViewer: isDesktopFrameClient(meta),
+    });
   };
 
   const promoteResizeLeader = (
@@ -743,91 +681,13 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     meta: WsClientMeta,
     scheduleResize: (dims: { width: number; height: number; dpr?: number }) => void,
   ): void => {
-    const prevLeader = resizeLeaderWs;
-    if (prevLeader && prevLeader !== ws) {
-      const prevMeta = wsClients.get(prevLeader);
-      if (prevMeta && prevMeta.focused === true) {
-        prevMeta.focused = false;
-      }
+    if (meta.passivePreview) return;
+    syncLeaseEligibility(ws, meta);
+    const result = viewportLease.promoteOnInteraction(ws, { requireDesktopViewer: true });
+    if (result.promoted && result.changed && result.state?.payload) {
+      viewportLease.markResizeApplied(ws);
+      scheduleResize(result.state.payload);
     }
-    resizeLeaderWs = ws;
-    if (prevLeader !== ws && meta.lastRequestedViewport) {
-      meta.lastResizeAt = Date.now();
-      scheduleResize(meta.lastRequestedViewport);
-    }
-  };
-
-  const hasOtherVisibleClient = (excludeWs: WebSocket): boolean => {
-    for (const [other, meta] of wsClients.entries()) {
-      if (other === excludeWs) continue;
-      if (isEligibleResizeLeader(other, meta) && meta.focused !== false) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  const canClientLeadResize = (
-    ws: WebSocket,
-    meta: WsClientMeta,
-    explicitFocused: boolean | undefined,
-  ): boolean => {
-    if (!meta.visible) return false;
-    // Unfocused secondary window never hijacks viewport while another visible viewer is open
-    if (explicitFocused === false && hasOtherVisibleClient(ws)) {
-      return false;
-    }
-    const leaderMeta = resizeLeaderWs ? wsClients.get(resizeLeaderWs) : undefined;
-    if (!resizeLeaderWs || !leaderMeta || !isEligibleResizeLeader(resizeLeaderWs, leaderMeta)) {
-      resizeLeaderWs = ws;
-      return true;
-    }
-    if (resizeLeaderWs === ws) {
-      return true;
-    }
-    const thisDesktop = isDesktopFrameClient(meta);
-    const leaderDesktop = isDesktopFrameClient(leaderMeta);
-
-    // Explicitly focused viewer claims leadership cleanly
-    if (explicitFocused === true && (thisDesktop || !leaderDesktop || leaderMeta.focused !== true)) {
-      if (leaderMeta.focused === true) {
-        leaderMeta.focused = false;
-      }
-      resizeLeaderWs = ws;
-      return true;
-    }
-    // Desktop viewer beats side-pane viewer unless side-pane is explicitly focused and desktop isn't
-    if (thisDesktop && !leaderDesktop && leaderMeta.focused !== true) {
-      resizeLeaderWs = ws;
-      return true;
-    }
-    // If leader has explicit focus or recent user interaction, non-focused secondary viewers stay out
-    if (leaderMeta.focused === true && meta.focused !== true) {
-      return false;
-    }
-    if (leaderMeta.lastInteractionAt > 0 && meta.lastInteractionAt < leaderMeta.lastInteractionAt) {
-      return false;
-    }
-    // Two concurrent desktop viewers without explicit focus (e.g. Preview app + background tab):
-    // strictly monotonic viewport-score upgrade lets a full desktop window (e.g. 1280x700)
-    // replace an abnormally squashed background tab (e.g. 1267x454) with zero ping-pong,
-    // while otherwise honoring the active leader until it closes, hides, or loses focus.
-    if (
-      thisDesktop &&
-      leaderDesktop &&
-      meta.focused !== true &&
-      meta.lastInteractionAt === 0 &&
-      leaderMeta.lastResizeAt > 0
-    ) {
-      const candScore = scoreViewportForResizeLeader(meta.lastRequestedViewport);
-      const leaderScore = scoreViewportForResizeLeader(leaderMeta.lastRequestedViewport);
-      if (candScore > 0 && leaderScore > 0 && candScore > leaderScore * 1.15) {
-        resizeLeaderWs = ws;
-        return true;
-      }
-      return false;
-    }
-    return true;
   };
 
   const hasDesktopFrameClients = (): boolean => {
@@ -1405,30 +1265,36 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
 
     if (type === 'viewer.visibility') {
       if (clientMeta) {
+        if (msg.passivePreview === true) {
+          clientMeta.passivePreview = true;
+          syncLeaseEligibility(ws, clientMeta);
+          viewportLease.releaseIfLeader(ws);
+          return;
+        }
+        const leaseState = viewportLease.get(ws);
+        let nextVisible = leaseState?.visible ?? true;
+        let nextFocused = leaseState?.focused ?? null;
         if (typeof msg.visible === 'boolean') {
-          clientMeta.visible = msg.visible;
+          nextVisible = msg.visible;
           if (!msg.visible) {
-            clientMeta.focused = false;
+            nextFocused = false;
           }
         }
         if (typeof msg.focused === 'boolean') {
-          clientMeta.focused = clientMeta.visible ? msg.focused : false;
+          nextFocused = nextVisible ? msg.focused : false;
         }
-        if (clientMeta.visible && clientMeta.focused === true && isDesktopFrameClient(clientMeta)) {
+        viewportLease.update(ws, { visible: nextVisible, focused: nextFocused });
+        if (nextVisible && nextFocused === true && isDesktopFrameClient(clientMeta)) {
           promoteResizeLeader(ws, clientMeta, scheduleResize);
-        } else if ((!clientMeta.visible || clientMeta.focused === false) && resizeLeaderWs === ws) {
-          resizeLeaderWs = null;
-          electFallbackResizeLeader();
+        } else if (!nextVisible || nextFocused === false) {
+          viewportLease.releaseIfLeader(ws);
         }
       }
       return;
     }
 
     if (type === 'viewer.focus') {
-      if (clientMeta && isDesktopFrameClient(clientMeta)) {
-        clientMeta.visible = true;
-        clientMeta.focused = true;
-        clientMeta.lastInteractionAt = Date.now();
+      if (clientMeta && !clientMeta.passivePreview && isDesktopFrameClient(clientMeta)) {
         promoteResizeLeader(ws, clientMeta, scheduleResize);
       }
       const ownerKey =
@@ -1438,6 +1304,14 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     }
 
     if (type === 'resize') {
+      if (clientMeta?.passivePreview || msg.passivePreview === true) {
+        if (clientMeta && msg.passivePreview === true) {
+          clientMeta.passivePreview = true;
+          syncLeaseEligibility(ws, clientMeta);
+          viewportLease.releaseIfLeader(ws);
+        }
+        return;
+      }
       const explicitVisible =
         typeof msg.visible === 'boolean'
           ? msg.visible
@@ -1446,18 +1320,19 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
             : undefined;
       const explicitFocused = typeof msg.focused === 'boolean' ? msg.focused : undefined;
       if (clientMeta) {
+        const leaseState = viewportLease.get(ws);
+        let nextVisible = leaseState?.visible ?? true;
+        let nextFocused = leaseState?.focused ?? null;
         if (explicitVisible !== undefined) {
-          clientMeta.visible = explicitVisible;
-          if (!explicitVisible) clientMeta.focused = false;
+          nextVisible = explicitVisible;
+          if (!explicitVisible) nextFocused = false;
         }
         if (explicitFocused !== undefined) {
-          clientMeta.focused = clientMeta.visible ? explicitFocused : false;
+          nextFocused = nextVisible ? explicitFocused : false;
         }
-        if (!clientMeta.visible) {
-          if (resizeLeaderWs === ws) {
-            resizeLeaderWs = null;
-            electFallbackResizeLeader();
-          }
+        viewportLease.update(ws, { visible: nextVisible, focused: nextFocused });
+        if (!nextVisible) {
+          viewportLease.releaseIfLeader(ws);
           return;
         }
       }
@@ -1517,15 +1392,14 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
         ...(dpr !== undefined ? { dpr } : {}),
       };
       if (clientMeta) {
-        clientMeta.lastRequestedViewport = requestedDims;
-      }
-
-      if (clientMeta && !canClientLeadResize(ws, clientMeta, explicitFocused)) {
-        return;
-      }
-
-      if (clientMeta) {
-        clientMeta.lastResizeAt = Date.now();
+        for (const [candidate, candidateMeta] of wsClients.entries()) {
+          syncLeaseEligibility(candidate, candidateMeta);
+        }
+        viewportLease.recordViewport(ws, requestedDims, requestedDims);
+        if (!viewportLease.canLeadResize(ws, { explicitFocused })) {
+          return;
+        }
+        viewportLease.markResizeApplied(ws);
       }
       scheduleResize(requestedDims);
       return;
@@ -1540,11 +1414,10 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       if (!Number.isFinite(x) || !Number.isFinite(y)) return;
       if (
         clientMeta &&
+        !clientMeta.passivePreview &&
         (eventType === 'mousePressed' || eventType === 'mouseReleased')
       ) {
-        clientMeta.visible = true;
-        clientMeta.focused = true;
-        clientMeta.lastInteractionAt = Date.now();
+        viewportLease.update(ws, { visible: true, focused: true, lastInteractionAt: Date.now() });
         if (isDesktopFrameClient(clientMeta)) {
           promoteResizeLeader(ws, clientMeta, scheduleResize);
         }
@@ -1582,10 +1455,8 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(deltaX) || !Number.isFinite(deltaY)) {
         return;
       }
-      if (clientMeta) {
-        clientMeta.visible = true;
-        clientMeta.focused = true;
-        clientMeta.lastInteractionAt = Date.now();
+      if (clientMeta && !clientMeta.passivePreview) {
+        viewportLease.update(ws, { visible: true, focused: true, lastInteractionAt: Date.now() });
         if (isDesktopFrameClient(clientMeta)) {
           promoteResizeLeader(ws, clientMeta, scheduleResize);
         }
@@ -1607,10 +1478,8 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       if (!canForwardInput(clientId)) return;
       const eventType = typeof msg.eventType === 'string' ? msg.eventType : '';
       if (!VALID_KEY_EVENT_TYPES.has(eventType)) return;
-      if (clientMeta) {
-        clientMeta.visible = true;
-        clientMeta.focused = true;
-        clientMeta.lastInteractionAt = Date.now();
+      if (clientMeta && !clientMeta.passivePreview) {
+        viewportLease.update(ws, { visible: true, focused: true, lastInteractionAt: Date.now() });
         if (isDesktopFrameClient(clientMeta)) {
           promoteResizeLeader(ws, clientMeta, scheduleResize);
         }
@@ -1685,6 +1554,8 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       rawStateOnly === 'true' ||
       rawFrames === '0' ||
       rawFrames === 'false';
+    const rawPassivePreview = reqUrl.searchParams.get('passivePreview')?.trim().toLowerCase();
+    const passivePreview = rawPassivePreview === '1' || rawPassivePreview === 'true';
 
     const hadDesktopBefore = hasDesktopFrameClients();
     const inputQueue = createClientInputQueue(clientId);
@@ -1693,17 +1564,22 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       inputQueue.clear();
       resizeCoalescer.clear();
     };
-    wsClients.set(ws, {
+    const meta: WsClientMeta = {
       clientId,
       stateOnly,
       readOnly,
+      passivePreview,
       framesInFlight: 0,
-      connectedAt: Date.now(),
-      lastInteractionAt: 0,
-      lastResizeAt: 0,
+      cleanup: cleanupClient,
+    };
+    wsClients.set(ws, meta);
+    viewportLease.register(ws, {
+      passivePreview,
+      eligible: !stateOnly && !readOnly && !passivePreview,
       visible: true,
       focused: null,
-      cleanup: cleanupClient,
+      isDesktopViewer: isDesktopFrameClient(meta),
+      connectedAt: Date.now(),
     });
     ensureSubscriptions();
     if (!stateOnly) {
@@ -1735,10 +1611,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       cleanupClient();
       const removed = wsClients.get(ws);
       if (!removed || !wsClients.delete(ws)) return;
-      if (resizeLeaderWs === ws) {
-        resizeLeaderWs = null;
-        electFallbackResizeLeader();
-      }
+      viewportLease.unregister(ws);
       teardownSubscriptionsIfIdle();
       if (!removed.stateOnly) {
         hostBrowser.notifyFrameSubscriberReady?.();
@@ -2614,6 +2487,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       }
     }
     wsClients.clear();
+    viewportLease.clear();
 
     if (hostBrowser) {
       await hostBrowser.stop(HOST_BROWSER_SHUTDOWN_GRACE_MS).catch(() => undefined);

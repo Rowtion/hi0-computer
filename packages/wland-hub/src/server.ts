@@ -70,6 +70,7 @@ import {
   resolveDevPortsConfigPath,
 } from './dev-port-proxy.js';
 import { DisplayMux } from './display-mux.js';
+import { parseDisplayViewerQueryOptions } from './display/display-surface-filter.js';
 import {
   detectContainerHostGatewayIp,
   HostEgressProxy,
@@ -6035,7 +6036,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     const effectiveClientId = displaySocketReadOnly.get(clientWs)
       ? `readonly-viewer:${rawClientId}`
       : rawClientId;
-    displayMux.attachViewer(clientWs, effectiveClientId);
+    const viewerOpts = parseDisplayViewerQueryOptions(reqUrl.searchParams);
+    displayMux.attachViewer(clientWs, effectiveClientId, viewerOpts);
   });
 
   const managedLiveWs = createManagedLiveWebSocketController({
