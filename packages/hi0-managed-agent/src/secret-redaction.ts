@@ -1,5 +1,13 @@
 export const REDACTED_VALUE = '[redacted]';
 
+/**
+ * Monotonic version of the regex ruleset in `buildSecretPatterns`.
+ * Bump this integer whenever secret-detection patterns are added or tightened so
+ * previously persisted SQLite rows with a lower `redaction_version` automatically
+ * fall back to full regex scrubbing on read.
+ */
+export const SECRET_REDACTION_VERSION = 1;
+
 const DEFAULT_PRIVATE_KEY_PLACEHOLDER = '[redacted-private-key]';
 
 export interface RedactSecretTextOptions {

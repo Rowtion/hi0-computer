@@ -1906,6 +1906,7 @@ export async function sendManagedPrompt(
         task?: ManagedQueuedTask;
         error?: string;
         session?: ManagedSessionDetail | ManagedSessionSummary;
+        userMessage?: ManagedMessage;
       };
 
       if (!createRes.ok || createPayload.ok === false || !createPayload.session) {
@@ -1939,10 +1940,12 @@ export async function sendManagedPrompt(
           const carriedMessages = isCreateQueued
             ? (existingRealDetail?.messages ?? [])
             : existingRealDetail?.messages ??
-              (prevOptimisticDetail?.messages ?? [optimisticUserMsg]).map((m) => ({
-                ...m,
-                sessionId: realId,
-              }));
+              (createPayload.userMessage
+                ? [createPayload.userMessage]
+                : (prevOptimisticDetail?.messages ?? [optimisticUserMsg]).map((m) => ({
+                    ...m,
+                    sessionId: realId,
+                  })));
           resolvedDetail = {
             ...created,
             messages: carriedMessages,
@@ -1984,8 +1987,9 @@ export async function sendManagedPrompt(
         if (isCreateQueued && !createPayload.task) {
           void refreshManagedQueue(fetchImpl);
         }
-        if (hasInlineMessages && resolvedDetail) {
-          if ((resolvedDetail as ManagedSessionDetail).status === 'running') {
+        if ((hasInlineMessages || createPayload.userMessage || isCreateQueued) && resolvedDetail) {
+          hydratedSessionIds.add(realId);
+          if (!isCreateQueued && (resolvedDetail as ManagedSessionDetail).status === 'running') {
             ensureRunningTurnPoll(realId, fetchImpl);
           }
           return resolvedDetail;
@@ -2018,7 +2022,8 @@ export async function sendManagedPrompt(
       queued?: boolean;
       task?: ManagedQueuedTask;
       error?: string;
-      session?: ManagedSessionDetail;
+      session?: ManagedSessionDetail | ManagedSessionSummary;
+      userMessage?: ManagedMessage;
     };
 
     if (!res.ok || payload.ok === false) {
@@ -2032,23 +2037,62 @@ export async function sendManagedPrompt(
       void refreshManagedQueue(fetchImpl);
     }
 
-    if (payload.session && Array.isArray(payload.session.messages)) {
-      let mergedDetail: ManagedSessionDetail = payload.session;
+    if (payload.session) {
+      const serverSession = payload.session;
+      const hasInlineMessages =
+        'messages' in serverSession && Array.isArray(serverSession.messages);
+      let mergedDetail: ManagedSessionDetail = hasInlineMessages
+        ? (serverSession as ManagedSessionDetail)
+        : {
+            ...serverSession,
+            messages: isPromptQueued
+              ? []
+              : payload.userMessage
+                ? [payload.userMessage]
+                : [optimisticUserMsg],
+          };
       setSnapshot((prev) => {
-        if (isPromptQueued) {
-          const prevDetail = prev.sessionDetails[payload.session!.id];
-          const strippedPrev = prevDetail
-            ? {
-                ...prevDetail,
-                messages: prevDetail.messages.filter((m) => m.id !== optimisticUserMsg.id),
-              }
-            : undefined;
-          mergedDetail = mergeServerSessionDetail(strippedPrev, payload.session!);
+        const prevDetail = prev.sessionDetails[serverSession.id];
+        if (hasInlineMessages) {
+          if (isPromptQueued) {
+            const strippedPrev = prevDetail
+              ? {
+                  ...prevDetail,
+                  messages: prevDetail.messages.filter((m) => m.id !== optimisticUserMsg.id),
+                }
+              : undefined;
+            mergedDetail = mergeServerSessionDetail(
+              strippedPrev,
+              serverSession as ManagedSessionDetail,
+            );
+          } else {
+            mergedDetail = mergeServerSessionDetail(
+              prevDetail,
+              serverSession as ManagedSessionDetail,
+            );
+          }
         } else {
-          mergedDetail = mergeServerSessionDetail(
-            prev.sessionDetails[payload.session!.id],
-            payload.session!,
-          );
+          let nextMessages = prevDetail?.messages ?? [optimisticUserMsg];
+          if (isPromptQueued) {
+            nextMessages = nextMessages.filter((m) => m.id !== optimisticUserMsg.id);
+          } else if (payload.userMessage) {
+            const serverMsg = payload.userMessage;
+            const hasServerMsg = nextMessages.some((m) => m.id === serverMsg.id);
+            if (hasServerMsg) {
+              nextMessages = nextMessages.filter((m) => m.id !== optimisticUserMsg.id);
+            } else if (nextMessages.some((m) => m.id === optimisticUserMsg.id)) {
+              nextMessages = nextMessages.map((m) =>
+                m.id === optimisticUserMsg.id ? serverMsg : m,
+              );
+            } else {
+              nextMessages = [...nextMessages, serverMsg];
+            }
+          }
+          mergedDetail = {
+            ...(prevDetail ?? {}),
+            ...serverSession,
+            messages: nextMessages,
+          };
         }
         const nextStreaming = { ...prev.streamingBySession };
         if (isPromptQueued && mergedDetail.status !== 'running') {
@@ -2923,6 +2967,7 @@ async function interactWithManagedHi0(
       mainSessionId?: string;
       createdDesktop?: boolean;
       session?: ManagedSessionDetail | ManagedSessionSummary;
+      userMessage?: ManagedMessage;
     } | null;
     if (!res.ok || !data?.ok || !data.desktopSessionId) {
       rollbackOptimisticDrawerMessage();
@@ -2943,11 +2988,36 @@ async function interactWithManagedHi0(
         : null;
     if (sessDetail) {
       hydratedSessionIds.add(sessDetail.id);
+    } else if (sess && data.createdDesktop && data.userMessage) {
+      hydratedSessionIds.add(sess.id);
     }
+    const sessHydratedAfterMerge = Boolean(sess && hydratedSessionIds.has(sess.id));
     setSnapshot((prev) => {
-      const mergedSessDetail = sessDetail
-        ? mergeServerSessionDetail(prev.sessionDetails[sessDetail.id], sessDetail)
-        : null;
+      let mergedSessDetail: ManagedSessionDetail | null = null;
+      if (sessDetail) {
+        mergedSessDetail = mergeServerSessionDetail(prev.sessionDetails[sessDetail.id], sessDetail);
+      } else if (sess && (prev.sessionDetails[sess.id] || sessHydratedAfterMerge)) {
+        const prevDetail = prev.sessionDetails[sess.id];
+        let nextMessages = prevDetail?.messages ?? [];
+        if (data.userMessage) {
+          const serverMsg = data.userMessage;
+          const hasServerMsg = nextMessages.some((m) => m.id === serverMsg.id);
+          if (hasServerMsg) {
+            nextMessages = optimisticMsgId
+              ? nextMessages.filter((m) => m.id !== optimisticMsgId)
+              : nextMessages;
+          } else if (optimisticMsgId && nextMessages.some((m) => m.id === optimisticMsgId)) {
+            nextMessages = nextMessages.map((m) => (m.id === optimisticMsgId ? serverMsg : m));
+          } else {
+            nextMessages = [...nextMessages, serverMsg];
+          }
+        }
+        mergedSessDetail = {
+          ...(prevDetail ?? {}),
+          ...sess,
+          messages: nextMessages,
+        };
+      }
       return {
         ...prev,
         sending: false,
@@ -2962,10 +3032,10 @@ async function interactWithManagedHi0(
       };
     });
     writePersistedStageSessionId(desktopId);
-    if (sess && !sessDetail) {
+    if (sess && !sessHydratedAfterMerge) {
       void fetchManagedSessionDetail(sess.id, fetchImpl);
     }
-    if (resolvedMainId && resolvedMainId !== sessDetail?.id) {
+    if (resolvedMainId && resolvedMainId !== sess?.id) {
       void fetchManagedSessionDetail(resolvedMainId, fetchImpl);
     }
     if (data.createdDesktop) {
