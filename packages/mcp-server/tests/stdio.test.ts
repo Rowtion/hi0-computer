@@ -1893,10 +1893,10 @@ test('stdio server cancels queued mutating tools/call on writeChain before it re
       body += chunk;
     });
     req.on('end', () => {
-      const parsed = JSON.parse(body || '{}') as { tool?: string; input?: { code?: string } };
-      const code = parsed.input?.code ?? '';
-      receivedCodes.push(code);
-      if (code === 'FIRST_HOLD') {
+      const parsed = JSON.parse(body || '{}') as { tool?: string; input?: { content?: string } };
+      const content = parsed.input?.content ?? '';
+      receivedCodes.push(content);
+      if (content === 'FIRST_HOLD') {
         releaseFirst = () => {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true, data: { result: 'first-done' } }));
@@ -1905,7 +1905,7 @@ test('stdio server cancels queued mutating tools/call on writeChain before it re
         return;
       }
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, data: { result: code } }));
+      res.end(JSON.stringify({ ok: true, data: { result: content } }));
     });
   });
 
@@ -1949,24 +1949,30 @@ test('stdio server cancels queued mutating tools/call on writeChain before it re
   try {
     await rpc(1, 'initialize', { protocolVersion: '2025-03-26' });
 
-    // Start first mutating hi0_execute and wait until Hub receives it
+    // Start first serialized mutating tools/call (workspace_files write goes onto writeChain,
+    // unlike out-of-band human_takeover or concurrent hi0_execute) and wait until Hub receives it.
     const firstPromise = rpc(10, 'tools/call', {
-      name: 'hi0_execute',
-      arguments: { code: 'FIRST_HOLD' },
+      name: 'workspace_files',
+      arguments: { action: 'write', path: 'out/first.txt', content: 'FIRST_HOLD' },
     });
     await firstArrived;
 
-    // Queue a second mutating hi0_execute behind id=10 on writeChain
+    // Queue a second serialized tools/call behind id=10 on writeChain and synchronize with ping
+    // to prove id=11 stays queued (does not dispatch concurrently) while id=10 holds writeChain.
     child.stdin.write(
       JSON.stringify({
         jsonrpc: '2.0',
         id: 11,
         method: 'tools/call',
-        params: { name: 'hi0_execute', arguments: { code: 'QUEUED_CANCELLED' } },
+        params: {
+          name: 'workspace_files',
+          arguments: { action: 'write', path: 'out/second.txt', content: 'QUEUED_CANCELLED' },
+        },
       }) + '\n',
     );
+    await rpc(14, 'ping');
 
-    // Immediately cancel queued id=11 while id=10 is still in flight
+    // Cancel queued id=11 while id=10 is still holding writeChain
     child.stdin.write(
       JSON.stringify({
         jsonrpc: '2.0',
@@ -1975,10 +1981,10 @@ test('stdio server cancels queued mutating tools/call on writeChain before it re
       }) + '\n',
     );
 
-    // Queue a third mutating hi0_execute to verify writeChain continues cleanly
+    // Queue a third serialized tools/call to verify writeChain continues cleanly
     const thirdPromise = rpc(12, 'tools/call', {
-      name: 'hi0_execute',
-      arguments: { code: 'THIRD_OK' },
+      name: 'workspace_files',
+      arguments: { action: 'write', path: 'out/third.txt', content: 'THIRD_OK' },
     });
 
     // Synchronize via out-of-band ping so the child has deterministically read and processed
