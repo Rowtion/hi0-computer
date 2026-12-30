@@ -925,7 +925,7 @@ function checkoutChild(gen) {
     removeStandby(entry, false); setChildRef(entry.child, true); child = entry.child;
   } else { consumedUnready = true; child = spawnChild(gen); }
   const now = Date.now();
-  const isBurst = consumedUnready || (lastCheckoutAtMs > 0 && now - lastCheckoutAtMs <= cfg.burstWindowMs);
+  const isBurst = lastCheckoutAtMs > 0 && (consumedUnready || now - lastCheckoutAtMs <= cfg.burstWindowMs);
   lastCheckoutAtMs = now;
   scheduleRefill(isBurst ? cfg.maxSize : cfg.targetSize, isBurst, gen);
   return child;
@@ -939,6 +939,7 @@ function runPayload(id, payload, gen) {
   const finish = (fn) => {
     if (settled) return;
     settled = true; clearTimeout(timeoutTimer); activeRuns.delete(id);
+    if (!isStale(gen)) lastCheckoutAtMs = Math.max(lastCheckoutAtMs, Date.now());
     child.stdout?.off('data', onStdoutData); child.off('error', onChildError); child.off('close', onChildClose);
     fn();
   };
