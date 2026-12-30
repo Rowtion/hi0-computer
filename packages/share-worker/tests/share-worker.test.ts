@@ -805,6 +805,9 @@ test('share-worker serves root and slug-scoped libraries consistently with decod
     assert.equal(res.headers.get('cache-control'), 'public, max-age=31536000, immutable');
     assert.equal(res.headers.get('access-control-allow-origin'), '*');
     assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(res.headers.get('referrer-policy'), 'no-referrer');
+    assert.equal(res.headers.get('cross-origin-resource-policy'), 'cross-origin');
+    assert.equal(res.headers.get('content-security-policy'), "sandbox; default-src 'none'");
     assert.equal(res.headers.get('content-encoding'), 'gzip');
     assert.match(await res.text(), /version: "v1"/);
   }
@@ -824,6 +827,9 @@ test('share-worker serves root and slug-scoped libraries consistently with decod
     assert.equal(res.headers.get('cache-control'), 'public, max-age=31536000, immutable');
     assert.equal(res.headers.get('access-control-allow-origin'), '*');
     assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(res.headers.get('referrer-policy'), 'no-referrer');
+    assert.equal(res.headers.get('cross-origin-resource-policy'), 'cross-origin');
+    assert.equal(res.headers.get('content-security-policy'), "sandbox; default-src 'none'");
     assert.equal(res.headers.get('content-encoding'), null);
     assert.match(await res.text(), /version: "v2"/);
   }
@@ -840,6 +846,9 @@ test('share-worker serves root and slug-scoped libraries consistently with decod
     assert.equal(headRes.headers.get('cache-control'), 'public, max-age=31536000, immutable');
     assert.equal(headRes.headers.get('access-control-allow-origin'), '*');
     assert.equal(headRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(headRes.headers.get('referrer-policy'), 'no-referrer');
+    assert.equal(headRes.headers.get('cross-origin-resource-policy'), 'cross-origin');
+    assert.equal(headRes.headers.get('content-security-policy'), "sandbox; default-src 'none'");
     assert.equal(await headRes.text(), '');
   }
 

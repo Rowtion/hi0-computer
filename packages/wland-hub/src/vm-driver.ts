@@ -16,8 +16,8 @@ import {
 import * as fsp from 'node:fs/promises';
 import { cpus as osCpus, totalmem as osTotalmem } from 'node:os';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
+import { createAbortError } from '@hi0/managed-agent';
 import {
-  createAbortError,
   createZstdDecompressorStream,
   detectArchiveCompression,
   streamCompressedArchiveToChildStdin,
@@ -1742,15 +1742,6 @@ export abstract class BaseHttpGuestVmDriver {
     return job;
   }
 
-  private static createAbortError(signal: AbortSignal): Error {
-    return signal.reason instanceof Error
-      ? signal.reason
-      : Object.assign(new Error('The operation was aborted'), {
-          name: 'AbortError',
-          code: 'ABORT_ERR',
-        });
-  }
-
   private waitForPendingSystemStarted(
     pending: {
       promise: Promise<void>;
@@ -1779,7 +1770,7 @@ export abstract class BaseHttpGuestVmDriver {
     return new Promise<void>((resolvePromise, rejectPromise) => {
       const onAbort = () => {
         if (settled) return;
-        const err = BaseHttpGuestVmDriver.createAbortError(signal!);
+        const err = createAbortError(signal!.reason);
         releaseWaiter(true, signal!.reason);
         rejectPromise(err);
       };
@@ -1816,7 +1807,7 @@ export abstract class BaseHttpGuestVmDriver {
   async ensureSystemStarted(signal?: AbortSignal): Promise<void> {
     if (this.localMode) return;
     if (signal?.aborted) {
-      throw BaseHttpGuestVmDriver.createAbortError(signal);
+      throw createAbortError(signal.reason);
     }
     if (this.systemStartedCache && this.isProbeCacheFresh(this.systemStartedCache.expiresAt)) {
       return;

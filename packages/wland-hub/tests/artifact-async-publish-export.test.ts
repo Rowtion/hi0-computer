@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs, {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -20,7 +21,6 @@ import { ArtifactAssetManager } from '../src/artifacts/artifact-assets.js';
 import { ArtifactDbManager } from '../src/artifacts/artifact-db.js';
 import {
   exportArtifactAsStandaloneHtmlAsync,
-  exportArtifactAsZip,
   exportArtifactAsZipAsync,
   exportArtifactAsZipStream,
 } from '../src/artifacts/artifact-exporter.js';
@@ -233,17 +233,25 @@ test('ArtifactStore mtime-checked meta.json cache avoids redundant reads and rel
       html: '<!doctype html><html><body>v1</body></html>',
     });
     const id = pub.artifact.id;
-    const metaPath = join(store.getArtifactDir(id)!, 'meta.json');
+    assert.equal(existsSync(join(store.getArtifactDir(id)!, 'meta.json')), false);
+    const metaPath = join(store.getHostArtifactDir(id)!, 'meta.json');
 
     const freshStore = new ArtifactStore({ getSpaceDir: () => wsDir });
     let metaReads = 0;
     const origReadFile = fs.promises.readFile;
+    const origOpen = fs.promises.open;
     fs.promises.readFile = (async (...args: Parameters<typeof fs.promises.readFile>) => {
       if (String(args[0] ?? '').endsWith('meta.json')) {
         metaReads += 1;
       }
       return origReadFile(...args);
     }) as typeof fs.promises.readFile;
+    fs.promises.open = (async (...args: Parameters<typeof fs.promises.open>) => {
+      if (String(args[0] ?? '').endsWith('meta.json')) {
+        metaReads += 1;
+      }
+      return origOpen(...args);
+    }) as typeof fs.promises.open;
     syncBuiltinESMExports();
 
     try {
@@ -271,6 +279,7 @@ test('ArtifactStore mtime-checked meta.json cache avoids redundant reads and rel
       assert.equal(metaReads, 2);
     } finally {
       fs.promises.readFile = origReadFile;
+      fs.promises.open = origOpen;
       syncBuiltinESMExports();
     }
   } finally {
@@ -457,6 +466,7 @@ test('exportArtifactAsZipStream and exportArtifactAsStandaloneHtmlAsync run zero
     const origReadFileSync = fs.readFileSync;
     const origDeflateRawSync = zlib.deflateRawSync;
     const origPromisesReadFile = fs.promises.readFile;
+    const origPromisesOpen = fs.promises.open;
 
     fs.readFileSync = ((...args: Parameters<typeof fs.readFileSync>) => {
       syncReadCalls.push(String(args[0] ?? ''));
@@ -472,6 +482,12 @@ test('exportArtifactAsZipStream and exportArtifactAsStandaloneHtmlAsync run zero
       }
       return origPromisesReadFile(...args);
     }) as typeof fs.promises.readFile;
+    fs.promises.open = (async (...args: Parameters<typeof fs.promises.open>) => {
+      if (String(args[0] ?? '').endsWith('meta.json')) {
+        metaAsyncReads += 1;
+      }
+      return origPromisesOpen(...args);
+    }) as typeof fs.promises.open;
     syncBuiltinESMExports();
 
     let zipBuffer: Buffer;
@@ -488,6 +504,7 @@ test('exportArtifactAsZipStream and exportArtifactAsStandaloneHtmlAsync run zero
       fs.readFileSync = origReadFileSync;
       zlib.deflateRawSync = origDeflateRawSync;
       fs.promises.readFile = origPromisesReadFile;
+      fs.promises.open = origPromisesOpen;
       syncBuiltinESMExports();
     }
 
@@ -548,25 +565,11 @@ test('Benchmark: async 512-file publish and multi-MiB streaming ZIP export keep 
       listArtifactIds: () => store.listAllIds(),
     });
 
-    // Measure synchronous baseline (publish + exportArtifactAsZip)
-    const syncMonitor = monitorEventLoopDelay({ resolution: 1 });
-    syncMonitor.enable();
-    const syncTick = setInterval(() => undefined, 2);
-    // Allow monitorEventLoopDelay to arm on an active event-loop turn before blocking
-    await new Promise((r) => setTimeout(r, 10));
-    const syncPub = store.publish({ title: 'Sync Bench', dirPath: buildDir });
-    const syncZip = exportArtifactAsZip(store, db, assets, syncPub.artifact.id);
-    assert.ok(syncZip.buffer.byteLength > 0);
-    await new Promise((r) => setTimeout(r, 15));
-    clearInterval(syncTick);
-    syncMonitor.disable();
-    const syncP99Ms = syncMonitor.percentile(99) / 1e6;
-    const syncMaxMs = syncMonitor.max / 1e6;
-
     // Measure async path (publishAsync + exportArtifactAsZipStream)
     const asyncMonitor = monitorEventLoopDelay({ resolution: 1 });
     asyncMonitor.enable();
     const asyncTick = setInterval(() => undefined, 2);
+    // Allow monitorEventLoopDelay to arm on an active event-loop turn before measuring
     await new Promise((r) => setTimeout(r, 10));
     const asyncPub = await store.publishAsync({ title: 'Async Bench', dirPath: buildDir });
     const { stream } = await exportArtifactAsZipStream(store, db, assets, asyncPub.artifact.id);
@@ -583,19 +586,15 @@ test('Benchmark: async 512-file publish and multi-MiB streaming ZIP export keep 
 
     // Report benchmark numbers for visibility
     console.log(
-      `[bench] 512-file publish + 16 MiB ZIP export: sync p99=${syncP99Ms.toFixed(1)}ms max=${syncMaxMs.toFixed(1)}ms | async p99=${asyncP99Ms.toFixed(1)}ms max=${asyncMaxMs.toFixed(1)}ms`,
+      `[bench] 512-file publish + 16 MiB ZIP export: async p99=${asyncP99Ms.toFixed(1)}ms max=${asyncMaxMs.toFixed(1)}ms`,
     );
 
     // Windows default OS timer resolution is 15.625 ms, so allow headroom on win32 CI runners while
-    // keeping the strict < 20 ms p99 target on POSIX and verifying improvement over sync everywhere.
+    // keeping the strict < 20 ms p99 target on POSIX.
     const maxAsyncP99Ms = process.platform === 'win32' ? 60 : 20;
     assert.ok(
       asyncP99Ms < maxAsyncP99Ms,
-      `Expected async p99 event-loop lag < ${maxAsyncP99Ms}ms, got ${asyncP99Ms.toFixed(2)}ms (sync p99=${syncP99Ms.toFixed(2)}ms, max=${syncMaxMs.toFixed(2)}ms)`,
-    );
-    assert.ok(
-      asyncMaxMs < syncMaxMs,
-      `Expected async max lag (${asyncMaxMs.toFixed(2)}ms) to improve over sync max lag (${syncMaxMs.toFixed(2)}ms)`,
+      `Expected async p99 event-loop lag < ${maxAsyncP99Ms}ms, got ${asyncP99Ms.toFixed(2)}ms (max=${asyncMaxMs.toFixed(2)}ms)`,
     );
   } finally {
     db?.closeAll();

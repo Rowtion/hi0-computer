@@ -9,6 +9,7 @@ import { useI18n } from '../i18n';
 import { formatUserError } from '../lib/error-format';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { hubFetch } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 import {
   normalizeHubNetworkError,
   parseHubJsonResponse,
@@ -174,10 +175,10 @@ export function UninstallSection({
     setSubmitting(true);
     setExecError(null);
     try {
-      const res = await hubFetch('/api/system/uninstall', {
+      let errorRecord: Record<string, unknown> | null = null;
+      const result = await hubMutate<UninstallExecuteResponse>('/api/system/uninstall', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        json: {
           confirm: true,
           removeRuntime,
           removeMcpAndSkills,
@@ -186,11 +187,48 @@ export function UninstallSection({
             !plan?.workspaceProtectedReason && Boolean(plan?.workspaceExists) && removeWorkspace,
           stopContainerEngine: Boolean(plan?.appleContainerInstalled) && stopContainerEngine,
           removeAppBundle: false,
-        }),
+        },
+        onErrorPayload: (record) => {
+          errorRecord = record;
+        },
       });
-      const parsed = await parseHubJsonResponse<UninstallExecuteResponse>(res);
-      if (!parsed.ok) {
-        setExecError(parsed.error);
+      if (!result.ok) {
+        if (result.status === 0) {
+          setExecError({
+            status: 0,
+            errorCode: 'NETWORK_ERROR',
+            retryable: true,
+            detail: result.error,
+          });
+        } else {
+          const rec = errorRecord as {
+            errorCode?: unknown;
+            retryable?: unknown;
+            error?: unknown;
+          } | null;
+          const errorCode =
+            typeof rec?.errorCode === 'string' && rec.errorCode.trim().length > 0
+              ? rec.errorCode.trim()
+              : result.status >= 500
+                ? 'HUB_UNAVAILABLE'
+                : 'INVALID_RESPONSE';
+          const retryable =
+            typeof rec?.retryable === 'boolean'
+              ? rec.retryable
+              : result.status === 409 || result.status === 429 || result.status >= 500;
+          const serverMsg =
+            typeof rec?.error === 'string' && rec.error.trim().length > 0
+              ? rec.error.trim()
+              : undefined;
+          setExecError({
+            status: result.status,
+            errorCode,
+            retryable,
+            detail: serverMsg
+              ? `HTTP ${result.status} [${errorCode}]: ${serverMsg}`
+              : `HTTP ${result.status} [${errorCode}]`,
+          });
+        }
       } else {
         setDoneMessage(t('settings.general.uninstallDone'));
         if (onUninstalled) {
@@ -199,8 +237,6 @@ export function UninstallSection({
           void fetchPlan();
         }
       }
-    } catch (err) {
-      setExecError(normalizeHubNetworkError(err));
     } finally {
       setSubmitting(false);
     }

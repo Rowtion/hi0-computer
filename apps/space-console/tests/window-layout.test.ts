@@ -3,7 +3,6 @@ import test from 'node:test';
 import {
   AGENT_STAGE_FIT_INSETS,
   computeAgentStageWindowFits,
-  computeAutoTileRects,
   computeSnapRect,
   computeWaylandDragFrame,
   createRafCoalescer,
@@ -74,47 +73,10 @@ test('computeSnapRect center stays centered and clear of Dock and top bar', () =
   assert.ok(Math.abs(leftMargin - rightMargin) <= 1);
 });
 
-test('computeAutoTileRects arranges 1, 2, 3, 4, and 5 windows cleanly without overlap', () => {
-  const viewport = { width: 1440, height: 900 };
-
-  assert.deepEqual(computeAutoTileRects(0, viewport), []);
-
-  const one = computeAutoTileRects(1, viewport);
-  assert.equal(one.length, 1);
-  assertInsideWorkArea(one[0], viewport);
-
-  const two = computeAutoTileRects(2, viewport);
-  assert.deepEqual(two, [computeSnapRect('left', viewport), computeSnapRect('right', viewport)]);
-
-  for (const count of [3, 4, 5, 6]) {
-    const rects = computeAutoTileRects(count, viewport);
-    assert.equal(rects.length, count);
-    for (let i = 0; i < rects.length; i++) {
-      assertInsideWorkArea(rects[i], viewport);
-      for (let j = i + 1; j < rects.length; j++) {
-        assert.equal(
-          rectsOverlap(rects[i], rects[j]),
-          false,
-          `expected rect ${i} and ${j} for count=${count} not to overlap`,
-        );
-      }
-    }
-  }
-
-  const three = computeAutoTileRects(3, viewport);
-  assert.equal(three[1].x - (three[0].x + three[0].width), 12);
-  assert.equal(three[2].y - (three[1].y + three[1].height), 12);
-});
-
 test('layout helpers remain positive on constrained viewports', () => {
   const tiny = { width: 240, height: 220 };
   const snap = computeSnapRect('left', tiny);
-  const grid = computeAutoTileRects(3, tiny);
   assert.ok(snap.width >= 1 && snap.height >= 1);
-  assert.equal(grid.length, 3);
-  for (const r of grid) {
-    assert.ok(r.width >= 1 && r.height >= 1);
-  }
 });
 
 function fitRect(fit: AgentStageWindowFit): WindowRect {

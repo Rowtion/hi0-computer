@@ -33,37 +33,6 @@ export interface SystemContextMenuProps {
   onClose: () => void;
 }
 
-export function getNextEnabledMenuIndex(
-  enabledFlags: readonly boolean[],
-  currentIndex: number,
-  key: 'ArrowDown' | 'ArrowUp' | 'Home' | 'End',
-): number {
-  const count = enabledFlags.length;
-  if (count === 0) return -1;
-
-  if (key === 'Home') {
-    for (let i = 0; i < count; i++) {
-      if (enabledFlags[i]) return i;
-    }
-    return -1;
-  }
-
-  if (key === 'End') {
-    for (let i = count - 1; i >= 0; i--) {
-      if (enabledFlags[i]) return i;
-    }
-    return -1;
-  }
-
-  const step = key === 'ArrowDown' ? 1 : -1;
-  const start = currentIndex < 0 || currentIndex >= count ? (step === 1 ? -1 : count) : currentIndex;
-  for (let offset = 1; offset <= count; offset++) {
-    const idx = (start + step * offset + count * 2) % count;
-    if (enabledFlags[idx]) return idx;
-  }
-  return -1;
-}
-
 export function SystemContextMenu({ menu, onClose }: SystemContextMenuProps) {
   const { t } = useI18n();
   const contentRef = useRef<HTMLDivElement | null>(null);

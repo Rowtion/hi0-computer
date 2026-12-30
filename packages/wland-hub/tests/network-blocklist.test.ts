@@ -5,7 +5,14 @@ import {
   DEFAULT_DENIED_V4,
   DEFAULT_DENIED_V6,
   hasBlockedLocalHostnameSuffix,
+  isCgnatIpv4,
   isDeniedIpAddress,
+  isLoopbackHostname,
+  isLoopbackRemoteAddress,
+  isNonPublicHostname,
+  isPrivateIpv4,
+  isPrivateOrLoopbackIpv4,
+  isRfc1918Ipv4,
   normalizeNetworkHostname,
 } from '../src/network-blocklist.js';
 
@@ -124,5 +131,164 @@ test('BLOCKED_LOCAL_HOSTNAME_SUFFIXES and hasBlockedLocalHostnameSuffix match al
   ];
   for (const host of allowedHosts) {
     assert.equal(hasBlockedLocalHostnameSuffix(host), false, `Expected ${host} not to match blocked suffix`);
+  }
+});
+
+test('isLoopbackRemoteAddress handles IPv4, IPv6, bracketed IPv6, expanded IPv6, and IPv4-mapped loopback while rejecting hostnames', () => {
+  const loopbackAddresses = [
+    '127.0.0.1',
+    '  127.0.0.1  ',
+    '127.0.0.2',
+    '::1',
+    '[::1]',
+    '[::1%lo0]',
+    '::ffff:127.0.0.1',
+    '::FFFF:127.0.0.1',
+    '::ffff:7f00:1',
+    '0:0:0:0:0:0:0:1',
+    '[0:0:0:0:0:0:0:1]',
+  ];
+  for (const addr of loopbackAddresses) {
+    assert.equal(isLoopbackRemoteAddress(addr), true, `Expected ${addr} to be loopback remote address`);
+  }
+
+  const nonLoopbackAddresses = [
+    undefined,
+    '',
+    '   ',
+    'localhost',
+    '10.0.0.1',
+    '192.168.1.1',
+    '8.8.8.8',
+    '::',
+    '::ffff:10.0.0.1',
+    'fe80::1',
+    '2606:4700:4700::1111',
+  ];
+  for (const addr of nonLoopbackAddresses) {
+    assert.equal(isLoopbackRemoteAddress(addr), false, `Expected ${String(addr)} not to be loopback remote address`);
+  }
+});
+
+test('isLoopbackHostname handles localhost, URL-bracketed [::1], and IP loopback literals', () => {
+  const loopbackHosts = [
+    'localhost',
+    'LOCALHOST.',
+    '127.0.0.1',
+    new URL('http://[::1]:17700/api').hostname,
+    '::1',
+    '::ffff:127.0.0.1',
+    '0:0:0:0:0:0:0:1',
+  ];
+  for (const host of loopbackHosts) {
+    assert.equal(isLoopbackHostname(host), true, `Expected ${host} to be loopback hostname`);
+  }
+
+  const nonLoopbackHosts = [
+    undefined,
+    '',
+    'sub.localhost',
+    'example.com',
+    '192.168.1.1',
+    '10.0.0.1',
+    '[2606:4700:4700::1111]',
+  ];
+  for (const host of nonLoopbackHosts) {
+    assert.equal(isLoopbackHostname(host), false, `Expected ${String(host)} not to be loopback hostname`);
+  }
+});
+
+test('private IPv4 helpers separate RFC 1918 LAN addresses from CGNAT, loopback, link-local, and malformed octets', () => {
+  const rfc1918 = ['10.0.0.1', '172.16.0.1', '172.31.255.254', '192.168.1.42'];
+  for (const ip of rfc1918) {
+    assert.equal(isRfc1918Ipv4(ip), true);
+    assert.equal(isCgnatIpv4(ip), false);
+    assert.equal(isPrivateIpv4(ip), true);
+    assert.equal(isPrivateIpv4(ip, { includeCgnat: true }), true);
+    assert.equal(isPrivateOrLoopbackIpv4(ip), true);
+  }
+
+  const cgnat = ['100.64.0.1', '100.100.100.200', '100.127.255.254'];
+  for (const ip of cgnat) {
+    assert.equal(isRfc1918Ipv4(ip), false);
+    assert.equal(isCgnatIpv4(ip), true);
+    assert.equal(isPrivateIpv4(ip), false);
+    assert.equal(isPrivateIpv4(ip, { includeCgnat: true }), true);
+    assert.equal(isPrivateOrLoopbackIpv4(ip), false);
+    assert.equal(isPrivateOrLoopbackIpv4(ip, { includeCgnat: true }), true);
+  }
+
+  // Loopback is excluded from non-loopback private helpers but included in isPrivateOrLoopbackIpv4
+  assert.equal(isRfc1918Ipv4('127.0.0.1'), false);
+  assert.equal(isPrivateIpv4('127.0.0.1', { includeCgnat: true }), false);
+  assert.equal(isPrivateOrLoopbackIpv4('127.0.0.1'), true);
+
+  // Link-local, public, IPv6, and out-of-range octets are excluded from all LAN/private IPv4 helpers
+  const rejected = [
+    '169.254.169.254',
+    '168.63.129.16',
+    '0.0.0.0',
+    '8.8.8.8',
+    '172.15.255.255',
+    '172.32.0.1',
+    '100.63.255.255',
+    '100.128.0.1',
+    '10.999.0.1',
+    '192.168.1',
+    '::ffff:192.168.1.1',
+    '::1',
+    'localhost',
+  ];
+  for (const ip of rejected) {
+    assert.equal(isRfc1918Ipv4(ip), false, `Expected isRfc1918Ipv4(${ip}) to be false`);
+    assert.equal(isCgnatIpv4(ip), false, `Expected isCgnatIpv4(${ip}) to be false`);
+    assert.equal(isPrivateIpv4(ip, { includeCgnat: true }), false, `Expected isPrivateIpv4(${ip}) to be false`);
+    assert.equal(
+      isPrivateOrLoopbackIpv4(ip, { includeCgnat: true }),
+      false,
+      `Expected isPrivateOrLoopbackIpv4(${ip}) to be false`,
+    );
+  }
+});
+
+test('isNonPublicHostname blocks empty hosts, single-label names, reserved suffixes, and denied IPs while allowing public hosts', () => {
+  const nonPublic = [
+    '',
+    '   ',
+    'localhost',
+    'ip6-localhost',
+    'ip6-loopback',
+    'intranet',
+    'app.localhost',
+    'printer.local',
+    'router.lan',
+    'metadata.google.internal',
+    'nas.home',
+    'portal.corp',
+    'wiki.intranet',
+    '127.0.0.1',
+    '10.0.0.1',
+    '168.63.129.16',
+    '169.254.169.254',
+    '192.0.0.192',
+    '[::1]',
+    '[fe80::1%eth0]',
+    '[fd20:ce::254]',
+    '[::ffff:8.8.8.8]',
+  ];
+  for (const host of nonPublic) {
+    assert.equal(isNonPublicHostname(host), true, `Expected ${host} to be non-public`);
+  }
+
+  const publicHosts = [
+    'example.com',
+    'github.com',
+    'Example.ORG.',
+    '1.1.1.1',
+    '93.184.216.34',
+    '[2606:4700:4700::1111]',
+  ];
+  for (const host of publicHosts) {
+    assert.equal(isNonPublicHostname(host), false, `Expected ${host} to be public`);
   }
 });

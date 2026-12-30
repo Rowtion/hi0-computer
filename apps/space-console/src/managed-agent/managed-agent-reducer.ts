@@ -14,6 +14,7 @@ import type {
   ManagedQueuedTaskStatus,
   ManagedSessionDetail,
   ManagedSessionEvent,
+  ManagedSessionHydrationEntry,
   ManagedSessionStatus,
   ManagedSessionSummary,
   ManagedSidecarStreamEntry,
@@ -42,6 +43,7 @@ export interface ManagedAgentSnapshot {
   stageDismissedUpdatedAt: number | null;
   activeSession: ManagedSessionSummary | null;
   sessionDetails: Readonly<Record<string, ManagedSessionDetail>>;
+  sessionHydrationById: Readonly<Record<string, ManagedSessionHydrationEntry>>;
   streamingBySession: Readonly<Record<string, ManagedStreamingTurnState>>;
   heartbeatsBySession: Readonly<Record<string, ManagedTurnHeartbeat>>;
   sidecarBySession: Readonly<Record<string, readonly ManagedSidecarStreamEntry[]>>;

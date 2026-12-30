@@ -1,9 +1,9 @@
 import { randomBytes } from 'node:crypto';
-import type { Stats } from 'node:fs';
 import * as fsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, posix, resolve } from 'node:path';
-import { MAX_TOOL_RESULT_BYTES } from '@hi0/managed-agent';
+import { lstatOrNull, MAX_TOOL_RESULT_BYTES } from '@hi0/managed-agent';
+import { runWithConcurrency } from './concurrency.js';
 
 export const TOOL_RESULT_INLINE_MAX_BYTES = MAX_TOOL_RESULT_BYTES;
 export const TOOL_RESULTS_REL_DIR = '.hi0/tool-results';
@@ -71,17 +71,6 @@ export function isToolResultSpillDescriptor(value: unknown): value is ToolResult
   );
 }
 
-async function lstatOrNull(targetPath: string): Promise<Stats | null> {
-  try {
-    return await fsPromises.lstat(targetPath);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
-      return null;
-    }
-    throw err;
-  }
-}
-
 /**
  * Ensure `.hi0/tool-results` exists under `workspaceDir` without following symlinks.
  */
@@ -107,25 +96,6 @@ async function ensureSafeSpillDir(workspaceDir: string): Promise<string | null> 
   } catch {
     return null;
   }
-}
-
-async function runWithConcurrency<T>(
-  items: readonly T[],
-  concurrency: number,
-  worker: (item: T) => Promise<void>,
-): Promise<void> {
-  if (items.length === 0) return;
-  const workerCount = Math.min(Math.max(1, concurrency), items.length);
-  let nextIndex = 0;
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (nextIndex < items.length) {
-        const idx = nextIndex;
-        nextIndex += 1;
-        await worker(items[idx]!);
-      }
-    }),
-  );
 }
 
 /**

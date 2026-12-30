@@ -150,6 +150,13 @@ export interface ManagedStreamingTurnState {
   lastError?: string | null;
 }
 
+export type ManagedSessionHydrationStatus = 'idle' | 'loading' | 'ready' | 'error';
+
+export interface ManagedSessionHydrationEntry {
+  status: ManagedSessionHydrationStatus;
+  error?: string | null;
+}
+
 export interface ManagedHistorySearchItem {
   seq: number;
   messageId: string;

@@ -6279,6 +6279,83 @@ print(json.dumps({{"loaded": loaded, "has_handler": hasattr(auth_proxy, "AuthPro
             server.server_close()
             echo_srv.close()
 
+    def test_handler_do_connect_sets_tcp_nodelay_on_client_and_upstream(self) -> None:
+        import socket
+        import threading
+
+        from hi0_guest import http_lite
+
+        test_token = "handler-nodelay-token-123456"
+        observed_nodelay: list[tuple[int, int]] = []
+        real_relay = dev_ports._relay_bidirectional_sockets
+
+        def _capture_nodelay(sock_a: socket.socket, sock_b: socket.socket) -> None:
+            observed_nodelay.append(
+                (
+                    sock_a.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY),
+                    sock_b.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY),
+                )
+            )
+            real_relay(sock_a, sock_b, idle_timeout=1.0)
+
+        echo_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        echo_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        echo_srv.bind(("127.0.0.1", 0))
+        echo_srv.listen(4)
+        echo_port = echo_srv.getsockname()[1]
+
+        def _echo_once() -> None:
+            conn, _ = echo_srv.accept()
+            with conn:
+                data = conn.recv(64)
+                if data:
+                    conn.sendall(b"OK:" + data)
+
+        t_echo = threading.Thread(target=_echo_once, daemon=True)
+        t_echo.start()
+
+        server = guest_launcher.ThreadingHTTPServer(
+            ("127.0.0.1", 0), guest_launcher.Handler
+        )
+        server_port = server.server_address[1]
+        t_srv = threading.Thread(target=server.serve_forever, daemon=True)
+        t_srv.start()
+
+        try:
+            with (
+                mock.patch.object(http_lite, "_LAUNCHER_TOKEN", test_token),
+                mock.patch.object(guest_launcher, "_LAUNCHER_TOKEN", test_token),
+                mock.patch.object(
+                    guest_launcher, "_relay_bidirectional_sockets", _capture_nodelay
+                ),
+            ):
+                s = socket.create_connection(("127.0.0.1", server_port), timeout=2.0)
+                with s:
+                    hdr = (
+                        f"CONNECT /dev/tunnel/{echo_port} HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{server_port}\r\n"
+                        f"X-Hi0-Launcher-Token: {test_token}\r\n\r\n"
+                    )
+                    s.sendall(hdr.encode("ascii"))
+                    s.settimeout(2.0)
+                    resp = b""
+                    while b"\r\n\r\n" not in resp:
+                        chunk = s.recv(4096)
+                        if not chunk:
+                            break
+                        resp += chunk
+                    self.assertIn(b" 200 ", resp.splitlines()[0])
+                    s.sendall(b"ping")
+                    self.assertEqual(s.recv(64), b"OK:ping")
+                t_echo.join(timeout=2.0)
+                self.assertEqual(len(observed_nodelay), 1)
+                self.assertNotEqual(observed_nodelay[0][0], 0)
+                self.assertNotEqual(observed_nodelay[0][1], 0)
+        finally:
+            server.shutdown()
+            server.server_close()
+            echo_srv.close()
+
     def test_set_clipboard_normal_real_pipe_and_empty_string(self) -> None:
         real_popen = subprocess.Popen
         spawned: list[subprocess.Popen[bytes]] = []

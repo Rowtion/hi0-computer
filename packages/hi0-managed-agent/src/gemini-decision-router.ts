@@ -1,4 +1,5 @@
 import type { FxFetch } from 'libfx';
+import { buildGeminiInteractionsRestBaseUrl } from './live/live-voice-prompts.js';
 import type { ManagedModelRoutingMode, ManagedProviderId } from './types.js';
 
 export type { ManagedModelRoutingMode };
@@ -685,16 +686,7 @@ function parseNoulAnswer(raw: unknown, fallback: GeminiNoulSignal): GeminiNoulSi
 }
 
 function normalizeDecisionsEndpoint(rawBaseUrl?: string): string {
-  const clean = (rawBaseUrl || 'https://generativelanguage.googleapis.com/v1beta')
-    .trim()
-    .replace(/\/+$/, '');
-  if (clean.endsWith('/v1beta')) {
-    return `${clean}/decisions`;
-  }
-  if (clean.endsWith('/v1')) {
-    return `${clean.slice(0, -3)}/v1beta/decisions`;
-  }
-  return `${clean}/v1beta/decisions`;
+  return `${buildGeminiInteractionsRestBaseUrl(rawBaseUrl)}/decisions`;
 }
 
 /**

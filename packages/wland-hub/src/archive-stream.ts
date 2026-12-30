@@ -3,20 +3,12 @@ import { closeSync, createReadStream, existsSync, openSync, readSync } from 'nod
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import * as zlib from 'node:zlib';
+import { createAbortError } from '@hi0/managed-agent';
 import { killProcessTree } from './platform.js';
 
 const ARCHIVE_STREAM_BUFFER_BYTES = 1024 * 1024;
 const DEFAULT_MAX_STDERR_BYTES = 16_384;
 const CHILD_KILL_GRACE_MS = 200;
-
-export function createAbortError(reason?: unknown): Error {
-  return reason instanceof Error
-    ? reason
-    : Object.assign(new Error('The operation was aborted'), {
-        name: 'AbortError',
-        code: 'ABORT_ERR',
-      });
-}
 
 export function createZstdDecompressorStream(): NodeJS.ReadWriteStream {
   return zlib.createZstdDecompress({ chunkSize: ARCHIVE_STREAM_BUFFER_BYTES });

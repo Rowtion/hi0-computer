@@ -19,6 +19,7 @@ import {
   downloadSingleStream,
   type DownloadProgressInfo,
 } from './download-manager.js';
+import { isLoopbackHostname } from './network-blocklist.js';
 import { proxyFetch } from './proxy-fetch.js';
 
 const execFileAsync = promisify(execFile);
@@ -250,8 +251,7 @@ function isAllowedCftUrl(rawUrl: string, allowedHosts: ReadonlySet<string>): boo
     const u = new URL(rawUrl);
     if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
     // Allow loopback HTTP strictly for local integration tests; require HTTPS for remote hosts.
-    const isLoopback = u.hostname === '127.0.0.1' || u.hostname === 'localhost';
-    if (u.protocol === 'http:' && !isLoopback) return false;
+    if (u.protocol === 'http:' && !isLoopbackHostname(u.hostname)) return false;
     return allowedHosts.has(u.hostname.toLowerCase());
   } catch {
     return false;

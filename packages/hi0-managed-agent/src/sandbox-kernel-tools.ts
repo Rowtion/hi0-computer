@@ -9,6 +9,7 @@ import type { FileHandle } from 'node:fs/promises';
 import { basename, dirname, extname, join, posix, relative, resolve, sep } from 'node:path';
 import type { ControlState, ErrorCode } from '@hi0/protocol';
 import type { FxAgentHostTool, FxToolContext, FxToolImage, FxToolResult } from 'libfx';
+import { lstatOrNull } from './runtime-utils.js';
 
 export const DEFAULT_READ_LINE_COUNT = 250;
 export const MAX_READ_LINE_COUNT = 1_000;
@@ -193,17 +194,6 @@ function isHostPathEqualOrInside(candidatePath: string, rootRealPath: string): b
   if (normCandidate === normRoot) return true;
   const rel = relative(normRoot, normCandidate);
   return Boolean(rel) && !rel.startsWith('..') && !rel.startsWith(sep) && !/^[A-Za-z]:/.test(rel);
-}
-
-async function lstatOrNull(targetPath: string): Promise<Stats | null> {
-  try {
-    return await fsPromises.lstat(targetPath);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
-      return null;
-    }
-    throw err;
-  }
 }
 
 function isMissingOrNotDirError(err: unknown): boolean {

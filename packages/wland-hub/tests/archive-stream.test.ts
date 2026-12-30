@@ -7,8 +7,8 @@ import { join } from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
 import { gzipSync, zstdCompressSync } from 'node:zlib';
+import { createAbortError } from '@hi0/managed-agent';
 import {
-  createAbortError,
   createZstdDecompressorStream,
   detectArchiveCompression,
   streamCompressedArchiveToChildStdin,
@@ -120,7 +120,12 @@ test('createAbortError preserves Error reasons and wraps non-Error reasons as Ab
   const custom = new Error('custom abort');
   assert.equal(createAbortError(custom), custom);
 
-  const fallback = createAbortError('cancelled') as Error & { code?: string };
+  const fromString = createAbortError('cancelled') as Error & { code?: string };
+  assert.equal(fromString.name, 'AbortError');
+  assert.equal(fromString.code, 'ABORT_ERR');
+  assert.equal(fromString.message, 'cancelled');
+
+  const fallback = createAbortError(undefined) as Error & { code?: string };
   assert.equal(fallback.name, 'AbortError');
   assert.equal(fallback.code, 'ABORT_ERR');
   assert.equal(fallback.message, 'The operation was aborted');

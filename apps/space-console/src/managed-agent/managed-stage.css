@@ -1406,8 +1406,13 @@
 }
 
 .hi0-spirit-dock__voice-alert--audio-unlock {
-  border-color: var(--hi0-border-strong);
+  border-color: color-mix(in srgb, var(--hi0-warning) 36%, var(--hi0-border-strong));
   color: var(--hi0-ink-strong);
+}
+
+.hi0-spirit-dock__voice-alert-icon {
+  color: var(--hi0-warning);
+  flex-shrink: 0;
 }
 
 .hi0-spirit-dock__orb-question[data-placement='top'],
@@ -1417,11 +1422,19 @@
   transform: translateX(-50%);
 }
 
+.hi0-spirit-dock__orb-question[data-has-audio-unlock='true'][data-placement='top'] {
+  bottom: calc(100% + 56px);
+}
+
 .hi0-spirit-dock__orb-question[data-placement='bottom'],
 .hi0-spirit-dock__voice-alert[data-placement='bottom'] {
   left: 50%;
   top: calc(100% + 12px);
   transform: translateX(-50%);
+}
+
+.hi0-spirit-dock__orb-question[data-has-audio-unlock='true'][data-placement='bottom'] {
+  top: calc(100% + 56px);
 }
 
 .hi0-spirit-dock__orb-question[data-halign='left'],

@@ -27,6 +27,11 @@
       "hi0-source": "./src/artifact-markdown.ts",
       "types": "./dist/artifact-markdown.d.ts",
       "import": "./dist/artifact-markdown.js"
+    },
+    "./artifact-http-policy": {
+      "hi0-source": "./src/artifact-http-policy.ts",
+      "types": "./dist/artifact-http-policy.d.ts",
+      "import": "./dist/artifact-http-policy.js"
     }
   },
   "scripts": {
