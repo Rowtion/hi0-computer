@@ -13,15 +13,17 @@ import {
 import {
   AlertTriangle,
   ArrowUp,
-  ArrowUpRight,
-  Image as ImageIcon,
-  Layers,
   Loader2,
   Square,
   X,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { Button, ChromeButton, Textarea } from '../ui';
+import {
+  Hi0ImMessageRow,
+  formatImDisplayMessageText,
+  type Hi0ImLinkedArtifactInfo,
+} from './Hi0ImMessageRow';
 import { ManagedMarkdown } from './ManagedMarkdown';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
 import { resolveLiveTaskPhaseLabel } from './task-stage-phase';
@@ -32,45 +34,21 @@ import type {
   ManagedStreamingTurnState,
 } from './types';
 import { getStableMessageRowKey, type LedgerManagedMessage } from './thread-state-ledger';
-import type { ManagedPromptImageAttachment } from './useManagedAgent';
+import {
+  useManagedSessionStreaming,
+  type ManagedPromptImageAttachment,
+} from './useManagedAgent';
 import './hi0-im-panel.css';
 
-const INTRA_CJK_WS_RE =
-  /([\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])\s+(?=[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])/g;
-const CJK_BEFORE_PUNCT_WS_RE =
-  /([\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])\s+([，。！？、：；,.!?;:])/g;
-const CJK_AFTER_PUNCT_WS_RE =
-  /([，。！？、：；])\s+(?=[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])/g;
-
-/**
- * Strips spurious intra-CJK WordPiece spaces emitted by live voice ASR/TTS transcripts
- * (`"全力以 最快速度 冲刺"` -> `"全力以最快速度冲刺"`) while preserving English/numeric spacing
- * and leaving user-typed `text` messages untouched.
- */
-export function formatImDisplayMessageText(
-  raw: string,
-  channel?: 'voice' | 'text',
-): string {
-  const trimmed = raw.trim();
-  if (!trimmed || channel !== 'voice') return trimmed;
-  return trimmed
-    .replace(INTRA_CJK_WS_RE, '$1')
-    .replace(CJK_BEFORE_PUNCT_WS_RE, '$1$2')
-    .replace(CJK_AFTER_PUNCT_WS_RE, '$1');
-}
-
-export interface Hi0ImLinkedArtifactInfo {
-  sessionId: string;
-  artifactId: string;
-  title: string;
-  previewUrl?: string | null;
-  thumbUrl?: string | null;
-}
+export { formatImDisplayMessageText, type Hi0ImLinkedArtifactInfo };
 
 export interface Hi0ImPanelProps {
   configured: boolean;
   session: ManagedSessionDetail | ManagedSessionSummary | null;
-  streaming: ManagedStreamingTurnState | null;
+  /** Optional streaming override (used by unit tests); when omitted, `Hi0ImStreamingTail` subscribes locally. */
+  streaming?: ManagedStreamingTurnState | null;
+  /** Keeps live streaming subscription inactive while the enclosing drawer is closed. Defaults to `true`. */
+  streamingActive?: boolean;
   artifactsBySessionId?: ReadonlyMap<string, Hi0ImLinkedArtifactInfo>;
   focusInputSeq?: number;
   prefillDraft?: { text: string; seq: number } | null;
@@ -98,34 +76,7 @@ export interface Hi0ImPanelProps {
 }
 
 const TIME_DIVIDER_GAP_MS = 10 * 60_000;
-
-function formatImTimeDivider(ts: number, locale: string): string {
-  if (!Number.isFinite(ts) || ts <= 0) return '';
-  const d = new Date(ts);
-  const now = new Date();
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mm = String(d.getMinutes()).padStart(2, '0');
-  const timeStr = `${hh}:${mm}`;
-
-  const sameDay =
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate();
-  if (sameDay) {
-    return locale === 'en' ? `Today ${timeStr}` : `今天 ${timeStr}`;
-  }
-  const yest = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
-  const isYesterday =
-    d.getFullYear() === yest.getFullYear() &&
-    d.getMonth() === yest.getMonth() &&
-    d.getDate() === yest.getDate();
-  if (isYesterday) {
-    return locale === 'en' ? `Yesterday ${timeStr}` : `昨天 ${timeStr}`;
-  }
-  return locale === 'en'
-    ? `${d.getMonth() + 1}/${d.getDate()} ${timeStr}`
-    : `${d.getMonth() + 1}月${d.getDate()}日 ${timeStr}`;
-}
+const NEAR_BOTTOM_THRESHOLD_PX = 140;
 
 function readBlobAsDataUrl(file: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -454,6 +405,82 @@ const Hi0ImComposer = memo(
   }),
 );
 
+interface Hi0ImStreamingTailProps {
+  sessionId: string | null;
+  sessionStatus: ManagedSessionSummary['status'] | undefined;
+  streamingActive: boolean;
+  streamingOverride: ManagedStreamingTurnState | null | undefined;
+  onContentChange: () => void;
+}
+
+const Hi0ImStreamingTail = memo(function Hi0ImStreamingTail({
+  sessionId,
+  sessionStatus,
+  streamingActive,
+  streamingOverride,
+  onContentChange,
+}: Hi0ImStreamingTailProps) {
+  const { t } = useI18n();
+  const translate = useCallback(
+    (key: string, params?: Record<string, string | number>) => t(key as never, params),
+    [t],
+  );
+  const liveStreaming = useManagedSessionStreaming(
+    streamingActive && streamingOverride === undefined ? sessionId : null,
+  );
+  const streaming = streamingActive
+    ? streamingOverride !== undefined
+      ? streamingOverride
+      : liveStreaming
+    : null;
+
+  const isRunning = sessionStatus === 'running' || Boolean(streaming);
+  const streamingText = streaming?.text?.trim() ?? '';
+  const tools = streaming?.tools ?? [];
+  const hasActiveTool = tools.some((tr) => tr.status === 'running');
+
+  const tailKey =
+    streamingActive && isRunning
+      ? `${streamingText.length}:${tools.length}:${hasActiveTool ? 1 : 0}`
+      : '';
+  const prevTailKeyRef = useRef(tailKey);
+
+  useEffect(() => {
+    if (tailKey === prevTailKeyRef.current) return;
+    prevTailKeyRef.current = tailKey;
+    if (tailKey) {
+      onContentChange();
+    }
+  }, [onContentChange, tailKey]);
+
+  if (!streamingActive || !isRunning) return null;
+
+  const localizedPhase = hasActiveTool
+    ? resolveLiveTaskPhaseLabel(streaming, null, translate)
+    : streaming?.latestThoughtHeading?.trim() ||
+      (streaming?.thought?.trim()
+        ? t('managed.stage.thinking')
+        : resolveLiveTaskPhaseLabel(streaming, null, translate));
+
+  return (
+    <div className="hi0-im__row hi0-im__row--assistant">
+      {streamingText ? (
+        <div className="hi0-im__prose">
+          <ManagedMarkdown text={streamingText} />
+        </div>
+      ) : null}
+      {!streamingText || hasActiveTool ? (
+        <Hi0ImRunningStatus
+          startedAt={streaming?.startedAt}
+          phaseLabel={localizedPhase}
+          stepCount={tools.length}
+          followup={Boolean(streamingText)}
+        />
+      ) : null}
+    </div>
+  );
+});
+
 /**
  * Pure Standalone Right IM Conversation Panel (`Hi0ImPanel`).
  * Completely decoupled from `ManagedSessionDetailView`.
@@ -463,11 +490,13 @@ const Hi0ImComposer = memo(
  * - Top-aligned natural conversation flow (eliminates empty top chasm).
  * - Right-aligned user bubbles, clean left-aligned Hi0 prose, compact 16:10 clickable Artifact cards.
  * - Fixed pinned bottom single-line pill composer isolated in `Hi0ImComposer` so typing never re-renders chat history.
+ * - Live streaming tail isolated in `Hi0ImStreamingTail` so `text.delta` chunks never re-render historical rows.
  */
 export const Hi0ImPanel = memo(function Hi0ImPanel({
   configured,
   session,
   streaming,
+  streamingActive = true,
   artifactsBySessionId,
   focusInputSeq = 0,
   prefillDraft = null,
@@ -480,12 +509,11 @@ export const Hi0ImPanel = memo(function Hi0ImPanel({
   onAnswerQuestion,
   onOpenAgentSettings,
 }: Hi0ImPanelProps) {
-  const { t, locale } = useI18n();
-  const translate = useCallback(
-    (key: string, params?: Record<string, string | number>) => t(key as never, params),
-    [t],
-  );
+  const { t } = useI18n();
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const nearBottomRef = useRef(true);
+  const scrollRafRef = useRef<number | null>(null);
+  const forceScrollRef = useRef(false);
   const prevQuestionIdRef = useRef<string>('');
   const composerRef = useRef<Hi0ImComposerHandle | null>(null);
   const [dismissedError, setDismissedError] = useState<string | null>(null);
@@ -522,30 +550,65 @@ export const Hi0ImPanel = memo(function Hi0ImPanel({
   }, [session]);
 
   const isMainRunning = session?.status === 'running' || Boolean(streaming);
-  const streamingText = streaming?.text?.trim() ?? '';
   const pendingQuestion = session?.pendingQuestion ?? null;
 
-  // Smoothly keep latest reply or pending question in view when messages, streaming text, or prompts change
-  const pendingQuestionId = pendingQuestion?.requestId ?? '';
-  const messageTailKey = `${messages.length}:${messages[messages.length - 1]?.id ?? ''}:${streamingText.length}:${pendingQuestionId}`;
   useEffect(() => {
-    const isNewQuestion = Boolean(pendingQuestionId) && pendingQuestionId !== prevQuestionIdRef.current;
-    prevQuestionIdRef.current = pendingQuestionId;
     const el = scrollRef.current;
     if (!el) return;
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 140;
-    if (nearBottom || messages.length <= 4 || isNewQuestion) {
-      el.scrollTop = el.scrollHeight;
-    }
-  }, [messageTailKey, messages.length, pendingQuestionId]);
+    const handleScroll = () => {
+      nearBottomRef.current =
+        el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_BOTTOM_THRESHOLD_PX;
+    };
+    el.addEventListener('scroll', handleScroll, { passive: true });
+    return () => {
+      el.removeEventListener('scroll', handleScroll);
+    };
+  }, []);
 
-  const scrollToBottom = useCallback(() => {
-    window.requestAnimationFrame(() => {
-      if (scrollRef.current) {
-        scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+  const scheduleScrollToBottom = useCallback((force = false) => {
+    if (force) {
+      forceScrollRef.current = true;
+      nearBottomRef.current = true;
+    }
+    if (!force && !nearBottomRef.current) return;
+    if (scrollRafRef.current !== null || typeof window === 'undefined') return;
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const shouldForce = forceScrollRef.current;
+      forceScrollRef.current = false;
+      const el = scrollRef.current;
+      if (!el) return;
+      if (shouldForce || nearBottomRef.current) {
+        el.scrollTop = el.scrollHeight;
       }
     });
   }, []);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null && typeof window !== 'undefined') {
+        window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    };
+  }, []);
+
+  // Smoothly keep latest reply or pending question in view when messages or questions change
+  const pendingQuestionId = pendingQuestion?.requestId ?? '';
+  const messageTailKey = `${messages.length}:${messages[messages.length - 1]?.id ?? ''}:${pendingQuestionId}`;
+  useEffect(() => {
+    const isNewQuestion = Boolean(pendingQuestionId) && pendingQuestionId !== prevQuestionIdRef.current;
+    prevQuestionIdRef.current = pendingQuestionId;
+    scheduleScrollToBottom(messages.length <= 4 || isNewQuestion);
+  }, [messageTailKey, messages.length, pendingQuestionId, scheduleScrollToBottom]);
+
+  const scrollToBottom = useCallback(() => {
+    scheduleScrollToBottom(true);
+  }, [scheduleScrollToBottom]);
+
+  const handleStreamingContentChange = useCallback(() => {
+    scheduleScrollToBottom(false);
+  }, [scheduleScrollToBottom]);
 
   // Deduplicate Artifact card rendering so each delivered Artifact shows once cleanly below its completion message
   const latestAssistantMsgIdByArtifactId = useMemo(() => {
@@ -591,115 +654,29 @@ export const Hi0ImPanel = memo(function Hi0ImPanel({
                 msg.role === 'assistant' && msg.linkedSessionId
                   ? artifactsBySessionId?.get(msg.linkedSessionId) ?? null
                   : null;
-              const showArtifactCard =
-                Boolean(linkedArt) &&
-                latestAssistantMsgIdByArtifactId.get(linkedArt!.artifactId) === msg.id;
+              const resolvedArtifact =
+                linkedArt && latestAssistantMsgIdByArtifactId.get(linkedArt.artifactId) === msg.id
+                  ? linkedArt
+                  : null;
 
               return (
-                <div key={getStableMessageRowKey(msg as LedgerManagedMessage)} className="hi0-im__turn">
-                  {showTimeDivider ? (
-                    <div className="hi0-im__time-divider" aria-hidden="true">
-                      <span>{formatImTimeDivider(msg.createdAt, locale)}</span>
-                    </div>
-                  ) : null}
-
-                  {msg.role === 'user' ? (() => {
-                    const displayText = formatImDisplayMessageText(msg.text, msg.channel);
-                    const imageCount =
-                      typeof msg.imageCount === 'number' && msg.imageCount > 0 ? msg.imageCount : 0;
-                    return (
-                      <div className="hi0-im__row hi0-im__row--user">
-                        <div className="hi0-im__bubble-user">
-                          {imageCount > 0 ? (
-                            <div className="hi0-im__attachments-grid">
-                              <span className="hi0-im__img-badge">
-                                <ImageIcon size={13} strokeWidth={2} aria-hidden="true" />
-                                <span>
-                                  {imageCount === 1
-                                    ? t('companionDrawer.imageBadgeOne' as never)
-                                    : t('companionDrawer.imageBadgeMany' as never, {
-                                        count: imageCount,
-                                      })}
-                                </span>
-                              </span>
-                            </div>
-                          ) : null}
-                          {displayText ? <p className="hi0-im__user-text">{displayText}</p> : null}
-                        </div>
-                      </div>
-                    );
-                  })() : (
-                    <div className="hi0-im__row hi0-im__row--assistant">
-                      <div className="hi0-im__prose">
-                        <ManagedMarkdown
-                          text={formatImDisplayMessageText(msg.text, msg.channel)}
-                        />
-                      </div>
-                      {showArtifactCard && linkedArt ? (
-                        <ChromeButton
-                          className="hi0-im__artifact-card"
-                          aria-label={t('artifactsLibrary.openDesktopAria' as never, {
-                            title: linkedArt.title,
-                          })}
-                          onClick={() =>
-                            onOpenArtifact?.(linkedArt.artifactId, {
-                              title: linkedArt.title,
-                              previewUrl: linkedArt.previewUrl ?? null,
-                            })
-                          }
-                        >
-                          <div className="hi0-im__artifact-thumb">
-                            {linkedArt.thumbUrl ? (
-                              <img
-                                src={linkedArt.thumbUrl}
-                                alt={linkedArt.title}
-                                loading="lazy"
-                              />
-                            ) : (
-                              <span className="hi0-im__artifact-fallback" aria-hidden="true">
-                                <Layers size={18} strokeWidth={1.6} />
-                              </span>
-                            )}
-                          </div>
-                          <div className="hi0-im__artifact-foot">
-                            <span className="hi0-im__artifact-title">{linkedArt.title}</span>
-                            <ArrowUpRight size={14} strokeWidth={2} aria-hidden="true" />
-                          </div>
-                        </ChromeButton>
-                      ) : null}
-                    </div>
-                  )}
-                </div>
+                <Hi0ImMessageRow
+                  key={getStableMessageRowKey(msg as LedgerManagedMessage)}
+                  msg={msg}
+                  showTimeDivider={showTimeDivider}
+                  linkedArtifact={resolvedArtifact}
+                  onOpenArtifact={onOpenArtifact}
+                />
               );
             })}
 
-            {isMainRunning ? (() => {
-              const tools = streaming?.tools ?? [];
-              const hasActiveTool = tools.some((tr) => tr.status === 'running');
-              const localizedPhase = hasActiveTool
-                ? resolveLiveTaskPhaseLabel(streaming, null, translate)
-                : streaming?.latestThoughtHeading?.trim() ||
-                  (streaming?.thought?.trim()
-                    ? t('managed.stage.thinking')
-                    : resolveLiveTaskPhaseLabel(streaming, null, translate));
-              return (
-                <div className="hi0-im__row hi0-im__row--assistant">
-                  {streamingText ? (
-                    <div className="hi0-im__prose">
-                      <ManagedMarkdown text={streamingText} />
-                    </div>
-                  ) : null}
-                  {!streamingText || hasActiveTool ? (
-                    <Hi0ImRunningStatus
-                      startedAt={streaming?.startedAt}
-                      phaseLabel={localizedPhase}
-                      stepCount={tools.length}
-                      followup={Boolean(streamingText)}
-                    />
-                  ) : null}
-                </div>
-              );
-            })() : null}
+            <Hi0ImStreamingTail
+              sessionId={session?.id ?? null}
+              sessionStatus={session?.status}
+              streamingActive={streamingActive}
+              streamingOverride={streaming}
+              onContentChange={handleStreamingContentChange}
+            />
 
             {pendingQuestion ? (
               <ManagedQuestionCard

@@ -154,10 +154,24 @@ test('RightCompanionDrawer keeps Hi0ImPanel mounted when closed using InertLayer
     resolve(consoleRoot, 'src/managed-agent/RightCompanionDrawer.tsx'),
     'utf8',
   );
+  assert.doesNotMatch(
+    drawerSrc,
+    /\buseManagedSessionStreaming\(/,
+    'RightCompanionDrawer must not subscribe directly to per-token streaming updates',
+  );
   assert.match(
     drawerSrc,
-    /useManagedSessionStreaming\(\s*open && streaming === undefined/,
-    'useManagedSessionStreaming must stay inactive while drawer is closed',
+    /streamingActive=\{open\}/,
+    'RightCompanionDrawer must forward streamingActive={open} to Hi0ImPanel',
+  );
+  const imPanelSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/Hi0ImPanel.tsx'),
+    'utf8',
+  );
+  assert.match(
+    imPanelSrc,
+    /useManagedSessionStreaming\(\s*streamingActive && streamingOverride === undefined \? sessionId : null,\s*\)/,
+    'Hi0ImStreamingTail must keep useManagedSessionStreaming inactive while drawer is closed',
   );
 
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
