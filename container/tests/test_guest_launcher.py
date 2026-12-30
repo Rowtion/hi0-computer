@@ -7129,6 +7129,7 @@ class GuestLauncherAppIconTests(unittest.TestCase):
 
                 # 3. GET /clipboard with Accept: image/png falls back to JSON text when image/png is absent
                 clipboard_types = "text/plain;charset=utf-8\n"
+                guest_launcher._invalidate_clipboard_cache()
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
                 conn.request(
                     "GET",
@@ -7147,6 +7148,7 @@ class GuestLauncherAppIconTests(unittest.TestCase):
                 # 4. GET /clipboard terminates oversized wl-paste early and returns 413
                 clipboard_types = "image/png\n"
                 clipboard_png = b"x" * 128
+                guest_launcher._invalidate_clipboard_cache()
                 terminated_paste_cmds.clear()
                 with mock.patch.object(guest_launcher, "MAX_CLIPBOARD_IMAGE_BYTES", 64):
                     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
@@ -7350,8 +7352,302 @@ class GuestLauncherAppIconTests(unittest.TestCase):
                         backend_srv.shutdown()
                         backend_srv.server_close()
         finally:
+            guest_launcher._invalidate_clipboard_cache()
             server.shutdown()
             server.server_close()
+
+    def test_clipboard_etag_head_cache_and_invalidation(self) -> None:
+        import hashlib
+        import http.client
+        import io
+        import tempfile
+        import time
+
+        from hi0_guest import auth_proxy, http_lite
+
+        png_a = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR-png-alpha"
+        png_a_sha = hashlib.sha256(png_a).hexdigest()
+        png_a_etag = f'"image/png:{png_a_sha}"'
+        png_b = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR-png-beta-updated"
+        png_b_sha = hashlib.sha256(png_b).hexdigest()
+        png_b_etag = f'"image/png:{png_b_sha}"'
+        text_a = "clipboard-etag-text"
+        text_a_sha = hashlib.sha256(text_a.encode("utf-8")).hexdigest()
+        text_a_etag = f'"text/plain:{text_a_sha}"'
+        test_token = "clip-etag-token-" + "e" * 32
+
+        clip_types = "image/png\ntext/plain\n"
+        clip_png = png_a
+        clip_text = text_a
+        wl_paste_calls: list[list[str]] = []
+        wl_paste_lock = threading.Lock()
+        first_paste_entered = threading.Event()
+        release_first_paste = threading.Event()
+        block_next_paste = {"active": False}
+
+        def _fake_popen(cmd: list[str], **kwargs: object) -> mock.MagicMock:
+            nonlocal clip_types, clip_png, clip_text
+            if cmd and cmd[0] == "wl-paste":
+                with wl_paste_lock:
+                    wl_paste_calls.append(list(cmd))
+                if block_next_paste["active"] and cmd == ["wl-paste", "--list-types"]:
+                    first_paste_entered.set()
+                    release_first_paste.wait(timeout=2.0)
+                if cmd == ["wl-paste", "--list-types"]:
+                    stream = io.BytesIO(clip_types.encode("utf-8"))
+                elif cmd == ["wl-paste", "--no-newline", "--type", "image/png"]:
+                    stream = io.BytesIO(clip_png)
+                elif cmd == ["wl-paste", "--no-newline"]:
+                    stream = io.BytesIO(clip_text.encode("utf-8"))
+                else:
+                    stream = io.BytesIO(b"")
+                proc = mock.MagicMock()
+                proc.stdout = stream
+                proc.returncode = 0
+                proc.poll.return_value = None
+                proc.wait.return_value = 0
+                return proc
+
+            buf = bytearray()
+            proc = mock.MagicMock()
+            proc.poll.return_value = None
+            proc.stdin = mock.MagicMock()
+            proc.stdin.write.side_effect = lambda b: buf.extend(b)
+
+            def _on_close() -> None:
+                nonlocal clip_types, clip_png, clip_text
+                if "--type" in cmd and "image/png" in cmd:
+                    clip_types = "image/png\n"
+                    clip_png = bytes(buf)
+                else:
+                    clip_types = "text/plain\n"
+                    clip_text = bytes(buf).decode("utf-8", errors="replace")
+
+            proc.stdin.close.side_effect = _on_close
+            return proc
+
+        guest_launcher._invalidate_clipboard_cache()
+        with tempfile.TemporaryDirectory(prefix="hi0-clip-etag-") as tmpdir:
+            sock_path = os.path.join(tmpdir, "launcher.sock")
+            backend_srv = guest_launcher.ThreadingUnixStreamHTTPServer(
+                sock_path, guest_launcher.Handler
+            )
+            backend_srv.allowed_peer_uid = os.getuid()
+            t_backend = threading.Thread(target=backend_srv.serve_forever, daemon=True)
+            t_backend.start()
+
+            proxy_srv = auth_proxy.AuthProxyHTTPServer(
+                ("127.0.0.1", 0), auth_proxy.AuthProxyHandler
+            )
+            proxy_srv.backend_socket = sock_path
+            proxy_port = proxy_srv.server_address[1]
+            t_proxy = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+            t_proxy.start()
+            try:
+                with (
+                    mock.patch.object(http_lite, "_LAUNCHER_TOKEN", test_token),
+                    mock.patch.object(guest_launcher, "_LAUNCHER_TOKEN", test_token),
+                    mock.patch.object(subprocess, "Popen", side_effect=_fake_popen),
+                ):
+                    # 1. HEAD /clipboard seeds ETag + SHA-256 with 0 body bytes through auth_proxy
+                    conn = http.client.HTTPConnection(
+                        "127.0.0.1", proxy_port, timeout=3.0
+                    )
+                    conn.request(
+                        "HEAD",
+                        "/clipboard",
+                        headers={
+                            "X-Hi0-Launcher-Token": test_token,
+                            "Accept": "image/png, application/json",
+                        },
+                    )
+                    resp = conn.getresponse()
+                    head_body = resp.read()
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(head_body, b"")
+                    self.assertEqual(resp.getheader("Content-Type"), "image/png")
+                    self.assertEqual(resp.getheader("ETag"), png_a_etag)
+                    self.assertEqual(
+                        resp.getheader("X-Hi0-Clipboard-Sha256"), png_a_sha
+                    )
+                    self.assertEqual(resp.getheader("Cache-Control"), "no-store")
+                    self.assertEqual(
+                        resp.getheader("X-Content-Type-Options"), "nosniff"
+                    )
+                    conn.close()
+                    self.assertEqual(len(wl_paste_calls), 2)
+
+                    # 2. Two unchanged GET /clipboard retries within 200ms TTL return 304
+                    #    with 0 body bytes and reuse the cached snapshot (still <= 2 wl-paste calls)
+                    for tag_header in (png_a_etag, f'"other:0", W/{png_a_etag}'):
+                        conn = http.client.HTTPConnection(
+                            "127.0.0.1", proxy_port, timeout=3.0
+                        )
+                        conn.request(
+                            "GET",
+                            "/clipboard",
+                            headers={
+                                "X-Hi0-Launcher-Token": test_token,
+                                "Accept": "image/png, application/json",
+                                "If-None-Match": tag_header,
+                            },
+                        )
+                        resp = conn.getresponse()
+                        body_304 = resp.read()
+                        self.assertEqual(resp.status, 304)
+                        self.assertEqual(body_304, b"")
+                        self.assertEqual(resp.getheader("ETag"), png_a_etag)
+                        self.assertEqual(
+                            resp.getheader("X-Hi0-Clipboard-Sha256"), png_a_sha
+                        )
+                        self.assertEqual(resp.getheader("Cache-Control"), "no-store")
+                        self.assertEqual(
+                            resp.getheader("X-Content-Type-Options"), "nosniff"
+                        )
+                        conn.close()
+                    self.assertEqual(len(wl_paste_calls), 2)
+
+                    # 3. POST /clipboard with new PNG invalidates cache immediately
+                    conn = http.client.HTTPConnection(
+                        "127.0.0.1", proxy_port, timeout=3.0
+                    )
+                    conn.request(
+                        "POST",
+                        "/clipboard",
+                        body=png_b,
+                        headers={
+                            "X-Hi0-Launcher-Token": test_token,
+                            "Content-Type": "image/png",
+                        },
+                    )
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+                    resp.read()
+                    conn.close()
+
+                    # Next GET with old If-None-Match observes new PNG immediately (200 OK)
+                    conn = http.client.HTTPConnection(
+                        "127.0.0.1", proxy_port, timeout=3.0
+                    )
+                    conn.request(
+                        "GET",
+                        "/clipboard",
+                        headers={
+                            "X-Hi0-Launcher-Token": test_token,
+                            "Accept": "image/png, application/json",
+                            "If-None-Match": png_a_etag,
+                        },
+                    )
+                    resp = conn.getresponse()
+                    body_new = resp.read()
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(body_new, png_b)
+                    self.assertEqual(resp.getheader("ETag"), png_b_etag)
+                    self.assertEqual(
+                        resp.getheader("X-Hi0-Clipboard-Sha256"), png_b_sha
+                    )
+                    conn.close()
+
+                    # 4. POST /clipboard with text invalidates cache immediately; HEAD + 304 work for text
+                    conn = http.client.HTTPConnection(
+                        "127.0.0.1", proxy_port, timeout=3.0
+                    )
+                    conn.request(
+                        "POST",
+                        "/clipboard",
+                        body=json.dumps({"text": text_a}).encode("utf-8"),
+                        headers={
+                            "X-Hi0-Launcher-Token": test_token,
+                            "Content-Type": "application/json",
+                        },
+                    )
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+                    resp.read()
+                    conn.close()
+
+                    conn = http.client.HTTPConnection(
+                        "127.0.0.1", proxy_port, timeout=3.0
+                    )
+                    conn.request(
+                        "HEAD",
+                        "/clipboard",
+                        headers={
+                            "X-Hi0-Launcher-Token": test_token,
+                            "Accept": "image/png, application/json",
+                        },
+                    )
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.read(), b"")
+                    self.assertEqual(resp.getheader("Content-Type"), "application/json")
+                    self.assertEqual(resp.getheader("ETag"), text_a_etag)
+                    self.assertEqual(
+                        resp.getheader("X-Hi0-Clipboard-Sha256"), text_a_sha
+                    )
+                    conn.close()
+
+                    conn = http.client.HTTPConnection(
+                        "127.0.0.1", proxy_port, timeout=3.0
+                    )
+                    conn.request(
+                        "GET",
+                        "/clipboard",
+                        headers={
+                            "X-Hi0-Launcher-Token": test_token,
+                            "Accept": "image/png, application/json",
+                            "If-None-Match": text_a_etag,
+                        },
+                    )
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 304)
+                    self.assertEqual(resp.read(), b"")
+                    self.assertEqual(resp.getheader("ETag"), text_a_etag)
+                    conn.close()
+
+                    # 5. Concurrent requests coalesce via single-flight (at most 2 wl-paste calls)
+                    guest_launcher._invalidate_clipboard_cache()
+                    clip_types = "image/png\n"
+                    clip_png = png_a
+                    wl_paste_calls.clear()
+                    block_next_paste["active"] = True
+                    results: list[tuple[int, str | None]] = []
+
+                    def _worker() -> None:
+                        c = http.client.HTTPConnection(
+                            "127.0.0.1", proxy_port, timeout=3.0
+                        )
+                        c.request(
+                            "HEAD",
+                            "/clipboard",
+                            headers={
+                                "X-Hi0-Launcher-Token": test_token,
+                                "Accept": "image/png, application/json",
+                            },
+                        )
+                        r = c.getresponse()
+                        r.read()
+                        results.append((r.status, r.getheader("ETag")))
+                        c.close()
+
+                    t1 = threading.Thread(target=_worker)
+                    t2 = threading.Thread(target=_worker)
+                    t1.start()
+                    self.assertTrue(first_paste_entered.wait(timeout=2.0))
+                    t2.start()
+                    time.sleep(0.03)
+                    block_next_paste["active"] = False
+                    release_first_paste.set()
+                    t1.join(timeout=3.0)
+                    t2.join(timeout=3.0)
+                    self.assertEqual(results, [(200, png_a_etag), (200, png_a_etag)])
+                    self.assertEqual(len(wl_paste_calls), 2)
+            finally:
+                guest_launcher._invalidate_clipboard_cache()
+                proxy_srv.shutdown()
+                proxy_srv.server_close()
+                backend_srv.shutdown()
+                backend_srv.server_close()
 
 
 class GuestLauncherShutdownTests(unittest.TestCase):

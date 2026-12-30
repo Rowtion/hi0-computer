@@ -3358,6 +3358,7 @@ export const WlandStage = memo(function WlandStage({
             const body = (await res.json()) as { ok?: boolean; sha256?: unknown };
             if (!cancelled && typeof body?.sha256 === 'string' && body.sha256) {
               lastSyncedGuestDigest = `image/png:${body.sha256}`;
+              lastSyncedGuestEtag = `"image/png:${body.sha256}"`;
             }
           } catch {
             // Fail silently if image conversion or guest clipboard upload fails.
@@ -3368,6 +3369,7 @@ export const WlandStage = memo(function WlandStage({
       const text = ev.clipboardData?.getData('text/plain');
       if (text) {
         lastSyncedGuestClipboard = text;
+        lastSyncedGuestEtag = '';
         setSelectionText(instance.engine, text);
       }
     };
@@ -3382,30 +3384,40 @@ export const WlandStage = memo(function WlandStage({
     let clipboardSyncSeq = 0;
     let lastSyncedGuestClipboard = '';
     let lastSyncedGuestDigest = '';
+    let lastSyncedGuestEtag = '';
     let isSyncingHostClipboard = false;
 
-    // Seed baseline guest clipboard state on mount without modifying the host clipboard so an early
-    // terminal Ctrl+C (SIGINT) never overwrites host clipboard contents with pre-existing guest data.
+    // Seed baseline guest clipboard state on mount via HEAD without downloading any payload body
+    // or modifying the host clipboard so an early terminal Ctrl+C (SIGINT) never overwrites host
+    // clipboard contents with pre-existing guest data.
     void hubFetch('/api/clipboard', {
+      method: 'HEAD',
       cache: 'no-store',
       headers: { Accept: CLIPBOARD_ACCEPT_HEADER },
     })
-      .then(async (res) => {
+      .then((res) => {
         if (cancelled || clipboardSyncSeq !== 0 || !res.ok) return;
         const contentType = (res.headers.get('content-type') || '').toLowerCase();
         const digestHeader = (res.headers.get('x-hi0-clipboard-sha256') || '').trim();
+        const etagHeader = (res.headers.get('etag') || '').trim();
         if (contentType.startsWith('image/png')) {
-          if (!cancelled && clipboardSyncSeq === 0 && digestHeader) {
+          if (digestHeader) {
             lastSyncedGuestDigest = `image/png:${digestHeader}`;
+          }
+          if (etagHeader) {
+            lastSyncedGuestEtag = etagHeader;
+          } else if (digestHeader) {
+            lastSyncedGuestEtag = `"image/png:${digestHeader}"`;
           }
           return;
         }
-        const body = (await res.json()) as { ok?: boolean; text?: unknown };
-        if (!cancelled && clipboardSyncSeq === 0 && typeof body?.text === 'string') {
-          lastSyncedGuestClipboard = body.text;
-          if (digestHeader) {
-            lastSyncedGuestDigest = `text/plain:${digestHeader}`;
-          }
+        if (digestHeader) {
+          lastSyncedGuestDigest = `text/plain:${digestHeader}`;
+        }
+        if (etagHeader) {
+          lastSyncedGuestEtag = etagHeader;
+        } else if (digestHeader) {
+          lastSyncedGuestEtag = `"text/plain:${digestHeader}"`;
         }
       })
       .catch(() => {});
@@ -3415,16 +3427,34 @@ export const WlandStage = memo(function WlandStage({
         return;
       }
       try {
+        const reqHeaders: Record<string, string> = { Accept: CLIPBOARD_ACCEPT_HEADER };
+        if (lastSyncedGuestEtag) {
+          reqHeaders['If-None-Match'] = lastSyncedGuestEtag;
+        }
         const res = await hubFetch('/api/clipboard', {
           cache: 'no-store',
-          headers: { Accept: CLIPBOARD_ACCEPT_HEADER },
+          headers: reqHeaders,
         });
         if (cancelled || !instance || isAgentControlRef.current || seq !== clipboardSyncSeq) {
+          return;
+        }
+        if (res.status === 304) {
+          const etagHeader = (res.headers.get('etag') || '').trim();
+          if (etagHeader) {
+            lastSyncedGuestEtag = etagHeader;
+          }
+          if (attempt === 0) {
+            clipboardSyncTimer = window.setTimeout(() => {
+              clipboardSyncTimer = undefined;
+              void runGuestClipboardSync(seq, 1);
+            }, GUEST_CLIPBOARD_RETRY_DELAY_MS);
+          }
           return;
         }
         if (!res.ok) return;
         const contentType = (res.headers.get('content-type') || '').toLowerCase();
         const digestHeader = (res.headers.get('x-hi0-clipboard-sha256') || '').trim();
+        const etagHeader = (res.headers.get('etag') || '').trim();
         if (contentType.startsWith('image/png')) {
           const imageDigest = digestHeader ? `image/png:${digestHeader}` : '';
           if (attempt === 0 && imageDigest && imageDigest === lastSyncedGuestDigest) {
@@ -3452,8 +3482,15 @@ export const WlandStage = memo(function WlandStage({
           isSyncingHostClipboard = true;
           try {
             const ok = await copyImageToClipboard(blob);
-            if (ok && imageDigest) {
-              lastSyncedGuestDigest = imageDigest;
+            if (ok) {
+              if (imageDigest) {
+                lastSyncedGuestDigest = imageDigest;
+              }
+              if (etagHeader) {
+                lastSyncedGuestEtag = etagHeader;
+              } else if (imageDigest) {
+                lastSyncedGuestEtag = `"${imageDigest}"`;
+              }
             }
           } finally {
             isSyncingHostClipboard = false;
@@ -3485,6 +3522,11 @@ export const WlandStage = memo(function WlandStage({
             lastSyncedGuestClipboard = text;
             if (textDigest) {
               lastSyncedGuestDigest = textDigest;
+            }
+            if (etagHeader) {
+              lastSyncedGuestEtag = etagHeader;
+            } else if (textDigest) {
+              lastSyncedGuestEtag = `"${textDigest}"`;
             }
           }
         } finally {

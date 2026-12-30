@@ -96,8 +96,19 @@ async function readResponseBytesBounded(
 }
 
 export type GuestClipboardPayload =
-  | { kind: 'text'; text: string; sha256?: string }
-  | { kind: 'image'; mimeType: 'image/png'; data: Buffer; sha256?: string };
+  | { kind: 'text'; text: string; sha256?: string; etag?: string }
+  | { kind: 'image'; mimeType: 'image/png'; data: Buffer; sha256?: string; etag?: string };
+
+export type GuestClipboardReadResult =
+  | GuestClipboardPayload
+  | { kind: 'not-modified'; etag?: string; sha256?: string }
+  | {
+      kind: 'head';
+      mimeType: 'image/png' | 'application/json';
+      etag?: string;
+      sha256?: string;
+      contentLength?: number;
+    };
 
 export class GuestClipboardPayloadTooLargeError extends Error {
   readonly statusCode = 413;
@@ -3097,15 +3108,32 @@ export abstract class BaseHttpGuestVmDriver {
 
   async getGuestClipboardPayload(options?: {
     acceptImage?: boolean;
-  }): Promise<GuestClipboardPayload> {
+    ifNoneMatch?: string;
+    method?: 'GET' | 'HEAD';
+  }): Promise<GuestClipboardReadResult> {
     const acceptImage = options?.acceptImage !== false;
+    const method = options?.method === 'HEAD' ? 'HEAD' : 'GET';
+    const extraHeaders: Record<string, string> = {
+      Accept: acceptImage ? 'image/png, application/json' : 'application/json',
+    };
+    const ifNoneMatch = options?.ifNoneMatch?.trim();
+    if (ifNoneMatch) {
+      extraHeaders['If-None-Match'] = ifNoneMatch;
+    }
     const res = await fetch(`http://127.0.0.1:${this.launcherPort}/clipboard`, {
-      method: 'GET',
-      headers: this.launcherHeaders({
-        Accept: acceptImage ? 'image/png, application/json' : 'application/json',
-      }),
+      method,
+      headers: this.launcherHeaders(extraHeaders),
       signal: AbortSignal.timeout(8_000),
     });
+    const sha256 = (res.headers.get('x-hi0-clipboard-sha256') || '').trim() || undefined;
+    const etag = (res.headers.get('etag') || '').trim() || undefined;
+    if (res.status === 304) {
+      return {
+        kind: 'not-modified',
+        ...(etag ? { etag } : {}),
+        ...(sha256 ? { sha256 } : {}),
+      };
+    }
     if (res.status === 413) {
       throw new GuestClipboardPayloadTooLargeError(
         acceptImage
@@ -3120,7 +3148,18 @@ export abstract class BaseHttpGuestVmDriver {
       .split(';', 1)[0]
       .trim()
       .toLowerCase();
-    const sha256 = (res.headers.get('x-hi0-clipboard-sha256') || '').trim() || undefined;
+    if (method === 'HEAD') {
+      const rawContentLength = res.headers.get('content-length');
+      const parsedLen = rawContentLength !== null ? Number(rawContentLength) : Number.NaN;
+      const contentLength = Number.isFinite(parsedLen) && parsedLen >= 0 ? parsedLen : undefined;
+      return {
+        kind: 'head',
+        mimeType: contentType === 'image/png' ? 'image/png' : 'application/json',
+        ...(etag ? { etag } : {}),
+        ...(sha256 ? { sha256 } : {}),
+        ...(contentLength !== undefined ? { contentLength } : {}),
+      };
+    }
     if (contentType === 'image/png') {
       const data = await readResponseBytesBounded(
         res,
@@ -3130,7 +3169,7 @@ export abstract class BaseHttpGuestVmDriver {
       if (!isValidPngBuffer(data)) {
         throw new Error('Guest clipboard returned invalid PNG data');
       }
-      return { kind: 'image', mimeType: 'image/png', data, sha256 };
+      return { kind: 'image', mimeType: 'image/png', data, sha256, ...(etag ? { etag } : {}) };
     }
     const rawJson = await readResponseBytesBounded(
       res,
@@ -3142,7 +3181,7 @@ export abstract class BaseHttpGuestVmDriver {
     if (Buffer.byteLength(text, 'utf8') > MAX_GUEST_CLIPBOARD_TEXT_BYTES) {
       throw new GuestClipboardPayloadTooLargeError('Guest clipboard payload exceeds 1 MiB limit');
     }
-    return { kind: 'text', text, sha256 };
+    return { kind: 'text', text, sha256, ...(etag ? { etag } : {}) };
   }
 
   async getGuestSystemStatus(): Promise<Record<string, unknown>> {
