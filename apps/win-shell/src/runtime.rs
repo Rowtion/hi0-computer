@@ -1253,6 +1253,8 @@ fn pump_hub_stdout_reader<R, W, F>(
             Err(_) => break,
         }
     }
+    // Wake any readiness waiter if Hub stdout closes (EOF or read error) before emitting listening.
+    listening_signal.notify();
 }
 
 fn open_hub_log_append(path: &Path) -> std::io::Result<fs::File> {
@@ -1604,6 +1606,22 @@ mod tests {
         assert!(log_text.contains("[hi0-hub] listening on http://127.0.0.1:1108"));
         assert!(log_text.contains("[hi0-hub] ready"));
         assert!(!log_text.contains(HI0_SHELL_CMD_PREFIX));
+    }
+
+    #[test]
+    fn stdout_reader_notifies_signal_on_eof_and_read_error() {
+        struct ErrReader;
+        impl std::io::Read for ErrReader {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "eof"))
+            }
+        }
+        let eof_sig = HubListeningSignal::new();
+        pump_hub_stdout_reader(Cursor::new(b"crash\n"), None::<Vec<u8>>, &eof_sig, &|_| {});
+        assert!(eof_sig.wait_timeout(Duration::from_millis(10)));
+        let err_sig = HubListeningSignal::new();
+        pump_hub_stdout_reader(ErrReader, None::<Vec<u8>>, &err_sig, &|_| {});
+        assert!(err_sig.wait_timeout(Duration::from_millis(10)));
     }
 
     #[test]

@@ -1395,6 +1395,7 @@ fn spawn_hub_crash_monitor(
                         guard.child = None;
                         guard.shell_owns_hub = false;
                         guard.loaded = false;
+                        guard.listening_signal.notify();
                         if ctx.terminating.load(Ordering::SeqCst) {
                             return;
                         }
@@ -1409,6 +1410,7 @@ fn spawn_hub_crash_monitor(
                         guard.child = None;
                         guard.shell_owns_hub = false;
                         guard.loaded = false;
+                        guard.listening_signal.notify();
                         if ctx.terminating.load(Ordering::SeqCst) {
                             return;
                         }
@@ -1740,6 +1742,8 @@ enum HubReadinessOutcome {
     TimedOut,
 }
 
+const HUB_LISTENING_SIGNAL_FALLBACK_TIMEOUT: Duration = Duration::from_secs(3);
+
 #[allow(clippy::too_many_arguments)]
 fn wait_for_hub_readiness<P>(
     port: u16,
@@ -1755,34 +1759,46 @@ fn wait_for_hub_readiness<P>(
 where
     P: FnMut(u16) -> Option<HubStatusProbe>,
 {
-    for attempt in 0..max_attempts {
+    let is_cancelled = || -> bool {
         if terminating.load(Ordering::SeqCst) {
-            return HubReadinessOutcome::Cancelled;
+            return true;
         }
         if let Some(gen) = tracked_gen {
-            let still_running = {
-                let g = hub_state.lock().unwrap();
-                g.hub_generation == gen && g.child.is_some()
+            let mut g = hub_state.lock().unwrap();
+            if g.hub_generation != gen {
+                return true;
+            }
+            let Some(ref mut child) = g.child else {
+                return true;
             };
-            if !still_running {
-                // Crash monitor, manual retry, or shutdown took over this Hub lifecycle
-                return HubReadinessOutcome::Cancelled;
+            if !matches!(child.try_wait(), Ok(None)) {
+                return true;
             }
         }
+        false
+    };
+
+    let fallback_timeout = HUB_LISTENING_SIGNAL_FALLBACK_TIMEOUT
+        .min(poll_interval.saturating_mul((max_attempts / 3) as u32));
+    let signal_fallback_at = Instant::now() + fallback_timeout;
+    let mut probing_enabled = !wait_for_signal_first;
+
+    for attempt in 0..max_attempts {
+        if is_cancelled() {
+            // Crash monitor, manual retry, early child exit, or shutdown took over this Hub lifecycle
+            return HubReadinessOutcome::Cancelled;
+        }
         if wait_for_signal_first || attempt > 0 {
-            listening_signal.wait_timeout(poll_interval);
-            if terminating.load(Ordering::SeqCst) {
+            let signaled = listening_signal.wait_timeout(poll_interval);
+            if is_cancelled() {
                 return HubReadinessOutcome::Cancelled;
             }
-            if let Some(gen) = tracked_gen {
-                let still_running = {
-                    let g = hub_state.lock().unwrap();
-                    g.hub_generation == gen && g.child.is_some()
-                };
-                if !still_running {
-                    return HubReadinessOutcome::Cancelled;
-                }
+            if !probing_enabled && (signaled || Instant::now() >= signal_fallback_at) {
+                probing_enabled = true;
             }
+        }
+        if !probing_enabled {
+            continue;
         }
         if let Some(probe) = probe_status(port) {
             return HubReadinessOutcome::Ready(probe);
@@ -6694,4 +6710,6 @@ mod tests {
             Some(1)
         );
     }
+
+    mod readiness_tests;
 }
