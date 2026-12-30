@@ -1,5 +1,6 @@
 import base64
 import contextlib
+import errno
 import io
 import json
 import os
@@ -2019,6 +2020,404 @@ fi
         )
         self.assertEqual(proc_fail.returncode, 32)
         self.assertEqual(proc_fail.stderr, "")
+
+    def test_boot_setup_stat_cache_reduces_warm_boot_lstat_and_preserves_symlink_rejection(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.realpath(tmp)
+            lstat_calls: list[str] = []
+            real_lstat = os.lstat
+            real_makedirs = os.makedirs
+            real_open = os.open
+            real_listdir = os.listdir
+            real_symlink = os.symlink
+            real_readlink = os.readlink
+            real_unlink = os.unlink
+            real_replace = os.replace
+            real_chmod = os.chmod
+            real_rmdir = os.rmdir
+            real_isfile = os.path.isfile
+            real_isdir = os.path.isdir
+
+            def _map(path: str) -> str:
+                if path == "/":
+                    return root
+                if path.startswith("/") and not path.startswith(root):
+                    return os.path.join(root, path.lstrip("/"))
+                return path
+
+            def _counting_lstat(
+                path: str, *args: object, **kwargs: object
+            ) -> os.stat_result:
+                lstat_calls.append(path)
+                return real_lstat(_map(path), *args, **kwargs)  # type: ignore[arg-type]
+
+            def _mapped_makedirs(name: str, *args: object, **kwargs: object) -> None:
+                real_makedirs(_map(name), *args, **kwargs)  # type: ignore[arg-type]
+
+            def _mapped_open(path: str, *args: object, **kwargs: object) -> int:
+                return real_open(_map(path), *args, **kwargs)  # type: ignore[arg-type]
+
+            def _mapped_listdir(path: str = ".") -> list[str]:
+                return real_listdir(_map(path))
+
+            def _mapped_symlink(
+                src: str, dst: str, *args: object, **kwargs: object
+            ) -> None:
+                real_symlink(src, _map(dst), *args, **kwargs)  # type: ignore[arg-type]
+
+            def _mapped_readlink(path: str, *args: object, **kwargs: object) -> str:
+                return real_readlink(_map(path), *args, **kwargs)  # type: ignore[arg-type]
+
+            def _mapped_unlink(path: str, *args: object, **kwargs: object) -> None:
+                real_unlink(_map(path), *args, **kwargs)  # type: ignore[arg-type]
+
+            def _mapped_replace(
+                src: str, dst: str, *args: object, **kwargs: object
+            ) -> None:
+                real_replace(_map(src), _map(dst), *args, **kwargs)  # type: ignore[arg-type]
+
+            def _mapped_chmod(
+                path: str, mode: int, *args: object, **kwargs: object
+            ) -> None:
+                real_chmod(_map(path), mode, *args, **kwargs)  # type: ignore[arg-type]
+
+            def _mapped_rmdir(path: str, *args: object, **kwargs: object) -> None:
+                real_rmdir(_map(path), *args, **kwargs)  # type: ignore[arg-type]
+
+            def _mapped_isfile(path: str) -> bool:
+                return real_isfile(_map(path))
+
+            def _mapped_isdir(path: str) -> bool:
+                return real_isdir(_map(path))
+
+            # Pre-create /home/guiuser so setup_filesystem populates the warm-boot tree
+            real_makedirs(os.path.join(root, "home/guiuser"), exist_ok=True)
+            real_makedirs(os.path.join(root, "dev/shm"), exist_ok=True)
+
+            with (
+                mock.patch.object(os, "lstat", side_effect=_counting_lstat),
+                mock.patch.object(os, "makedirs", side_effect=_mapped_makedirs),
+                mock.patch.object(os, "open", side_effect=_mapped_open),
+                mock.patch.object(os, "listdir", side_effect=_mapped_listdir),
+                mock.patch.object(os, "symlink", side_effect=_mapped_symlink),
+                mock.patch.object(os, "readlink", side_effect=_mapped_readlink),
+                mock.patch.object(os, "unlink", side_effect=_mapped_unlink),
+                mock.patch.object(os, "replace", side_effect=_mapped_replace),
+                mock.patch.object(os, "chmod", side_effect=_mapped_chmod),
+                mock.patch.object(os, "rmdir", side_effect=_mapped_rmdir),
+                mock.patch.object(os.path, "isfile", side_effect=_mapped_isfile),
+                mock.patch.object(os.path, "isdir", side_effect=_mapped_isdir),
+                mock.patch.object(os, "geteuid", return_value=1000),
+            ):
+                # Cold boot creates dirs, stamp, dotfiles, bookmarks, and symlinks
+                boot_setup.setup_filesystem()
+                # Warm boot should reuse stat_cache and stay well below the uncached 1,122 lstat calls
+                lstat_calls.clear()
+                boot_setup.setup_filesystem()
+
+            self.assertLess(
+                len(lstat_calls),
+                200,
+                f"Expected warm-boot setup_filesystem() to run < 200 lstat() calls, got {len(lstat_calls)}",
+            )
+
+            # Verify symlink-escape rejection is preserved with stat_cache, including after mutation
+            outside = os.path.join(root, "outside_escape")
+            os.makedirs(outside, exist_ok=True)
+            victim = os.path.join(outside, "secret")
+            with open(victim, "w", encoding="utf-8") as vf:
+                vf.write("KEEP")
+            os.chmod(victim, 0o700)
+
+            parent_dir = os.path.join(root, "cached_parent")
+            os.makedirs(parent_dir, exist_ok=True)
+            cache: dict[str, os.stat_result] = {}
+            self.assertTrue(
+                boot_setup.path_has_no_symlinks(parent_dir, stat_cache=cache)
+            )
+            self.assertIn(parent_dir, cache)
+
+            # Replacing a cached path via _replace_symlink invalidates the cache so escape is rejected
+            os.rmdir(parent_dir)
+            boot_setup._replace_symlink(outside, parent_dir, stat_cache=cache)
+            self.assertNotIn(parent_dir, cache)
+            self.assertFalse(
+                boot_setup.path_has_no_symlinks(
+                    os.path.join(parent_dir, "secret"), stat_cache=cache
+                )
+            )
+            boot_setup.safe_chmod(
+                0o755, os.path.join(parent_dir, "secret"), stat_cache=cache
+            )
+            self.assertEqual(stat.S_IMODE(os.lstat(victim).st_mode), 0o700)
+
+            # _unlink_if_symlink invalidates cached entries and unlinks symlinks
+            boot_setup._unlink_if_symlink(parent_dir, stat_cache=cache)
+            self.assertFalse(os.path.lexists(parent_dir))
+
+    def test_persist_linkers_skip_lchown_on_unchanged_symlinks_and_update_on_mismatch(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = os.path.realpath(tmp)
+            src_dir = os.path.join(base, "src-dir")
+            os.makedirs(src_dir, exist_ok=True)
+            src_file = os.path.join(base, "src-file")
+            with open(src_file, "w", encoding="utf-8") as sf:
+                sf.write("data")
+            seed_src = os.path.join(base, "seed-src")
+            os.makedirs(seed_src, exist_ok=True)
+
+            dst_dir = os.path.join(base, "links", "dst-dir")
+            dst_file = os.path.join(base, "links", "dst-file")
+            dst_seed = os.path.join(base, "links", "dst-seed")
+            os.makedirs(os.path.dirname(dst_dir), exist_ok=True)
+            os.symlink(src_dir, dst_dir)
+            os.symlink(src_file, dst_file)
+            os.symlink(seed_src, dst_seed)
+
+            st_dir = os.lstat(dst_dir)
+            uid, gid = st_dir.st_uid, st_dir.st_gid
+            cache: dict[str, os.stat_result] = {}
+
+            # Matching target and owner -> os.lchown must be skipped for all three linkers
+            with (
+                mock.patch.object(os, "geteuid", return_value=0),
+                mock.patch.object(os, "lchown") as mock_lchown,
+            ):
+                boot_setup.link_persist_dir(
+                    src_dir, dst_dir, uid=uid, gid=gid, stat_cache=cache
+                )
+                boot_setup.link_persist_file(
+                    src_file, dst_file, uid=uid, gid=gid, stat_cache=cache
+                )
+                boot_setup.seed_and_link_persist_dir(
+                    seed_src, dst_seed, uid=uid, gid=gid, stat_cache=cache
+                )
+                mock_lchown.assert_not_called()
+
+            # Owner mismatch -> os.lchown must run
+            with (
+                mock.patch.object(os, "geteuid", return_value=0),
+                mock.patch.object(os, "lchown") as mock_lchown,
+            ):
+                boot_setup.link_persist_dir(
+                    src_dir, dst_dir, uid=uid + 1, gid=gid, stat_cache=cache
+                )
+                mock_lchown.assert_called_once_with(dst_dir, uid + 1, gid)
+
+            # Target mismatch -> symlink is replaced and os.lchown must run
+            other_src = os.path.join(base, "other-src")
+            os.makedirs(other_src, exist_ok=True)
+            with (
+                mock.patch.object(os, "geteuid", return_value=0),
+                mock.patch.object(os, "lchown") as mock_lchown,
+            ):
+                boot_setup.link_persist_dir(
+                    other_src, dst_dir, uid=uid, gid=gid, stat_cache=cache
+                )
+                self.assertEqual(os.readlink(dst_dir), other_src)
+                mock_lchown.assert_called_once_with(dst_dir, uid, gid)
+
+    def test_posix_permission_fast_path_bypasses_setpriv_and_falls_back_on_acl_ro_or_denial(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = os.path.realpath(tmp)
+            os.chmod(base, 0o755)
+            target_dir = os.path.join(base, "ws")
+            os.makedirs(target_dir, mode=0o755, exist_ok=True)
+            os.chmod(target_dir, 0o755)
+            dxg_file = os.path.join(base, "dxg")
+            with open(dxg_file, "w", encoding="utf-8") as df:
+                df.write("")
+            os.chmod(dxg_file, 0o660)
+
+            real_lstat = os.lstat
+
+            def _make_stat(mode: int, uid: int, gid: int) -> os.stat_result:
+                return os.stat_result((mode, 1, 1, 1, uid, gid, 0, 0, 0, 0))
+
+            def _fake_lstat_factory(
+                overrides: dict[str, os.stat_result],
+            ) -> object:
+                def _inner(path: str) -> os.stat_result:
+                    if path in overrides:
+                        return overrides[path]
+                    return real_lstat(path)
+
+                return _inner
+
+            # 1. Owner/group POSIX bits clearly grant access (including ENOTSUP from listxattr)
+            rw_vfs = mock.Mock(f_flag=0)
+            ro_vfs = mock.Mock(f_flag=getattr(os, "ST_RDONLY", 1))
+            enotsup_err = OSError(errno.ENOTSUP, "Operation not supported")
+            eio_err = OSError(errno.EIO, "I/O error")
+
+            with (
+                mock.patch.object(os, "getgrouplist", return_value=[1000, 44]),
+                mock.patch.object(
+                    os,
+                    "lstat",
+                    side_effect=_fake_lstat_factory(
+                        {
+                            "/": _make_stat(stat.S_IFDIR | 0o755, 0, 0),
+                            "/workspace": _make_stat(stat.S_IFDIR | 0o755, 0, 0),
+                            "/workspace/downloads": _make_stat(
+                                stat.S_IFDIR | 0o755, 1000, 1000
+                            ),
+                            "/workspace/out": _make_stat(stat.S_IFDIR | 0o775, 0, 44),
+                            "/workspace/input": _make_stat(stat.S_IFDIR | 0o555, 0, 0),
+                        }
+                    ),
+                ),
+                mock.patch.object(os, "listxattr", side_effect=enotsup_err),
+                mock.patch.object(os, "statvfs", return_value=rw_vfs),
+                mock.patch.object(boot_setup, "ensure_host_groups"),
+                mock.patch.object(boot_setup, "_run_as_guiuser") as mock_run_gui,
+            ):
+                boot_setup.align_workspace_groups_and_permissions()
+                mock_run_gui.assert_not_called()
+
+            # 2. POSIX ACL xattr present -> must fall back to _run_as_guiuser()
+            with (
+                mock.patch.object(os, "getgrouplist", return_value=[1000, 44]),
+                mock.patch.object(
+                    os,
+                    "lstat",
+                    side_effect=_fake_lstat_factory(
+                        {
+                            "/": _make_stat(stat.S_IFDIR | 0o755, 0, 0),
+                            "/workspace": _make_stat(stat.S_IFDIR | 0o755, 0, 0),
+                            "/workspace/downloads": _make_stat(
+                                stat.S_IFDIR | 0o755, 1000, 1000
+                            ),
+                            "/workspace/out": _make_stat(stat.S_IFDIR | 0o775, 0, 44),
+                            "/workspace/input": _make_stat(stat.S_IFDIR | 0o555, 0, 0),
+                        }
+                    ),
+                ),
+                mock.patch.object(
+                    os,
+                    "listxattr",
+                    return_value=["system.posix_acl_access"],
+                ),
+                mock.patch.object(os, "statvfs", return_value=rw_vfs),
+                mock.patch.object(boot_setup, "ensure_host_groups"),
+                mock.patch.object(
+                    boot_setup, "_run_as_guiuser", return_value=0
+                ) as mock_run_gui,
+            ):
+                boot_setup.align_workspace_groups_and_permissions()
+                mock_run_gui.assert_called_once()
+
+            # 3. Denied POSIX mode or ST_RDONLY or unexpected listxattr error -> must fall back
+            for desc, target_stat, xattr_effect, vfs_ret in (
+                (
+                    "denied mode",
+                    _make_stat(stat.S_IFDIR | 0o700, 0, 0),
+                    [],
+                    rw_vfs,
+                ),
+                (
+                    "read-only mount",
+                    _make_stat(stat.S_IFDIR | 0o755, 1000, 1000),
+                    [],
+                    ro_vfs,
+                ),
+                (
+                    "unexpected listxattr error",
+                    _make_stat(stat.S_IFDIR | 0o755, 1000, 1000),
+                    eio_err,
+                    rw_vfs,
+                ),
+            ):
+                with self.subTest(case=desc):
+                    listxattr_patch = (
+                        mock.patch.object(os, "listxattr", side_effect=xattr_effect)
+                        if isinstance(xattr_effect, Exception)
+                        else mock.patch.object(
+                            os, "listxattr", return_value=xattr_effect
+                        )
+                    )
+                    with (
+                        mock.patch.object(os, "getgrouplist", return_value=[1000]),
+                        mock.patch.object(
+                            os,
+                            "lstat",
+                            side_effect=_fake_lstat_factory(
+                                {
+                                    "/": _make_stat(stat.S_IFDIR | 0o755, 0, 0),
+                                    "/workspace": _make_stat(
+                                        stat.S_IFDIR | 0o755, 0, 0
+                                    ),
+                                    "/workspace/downloads": target_stat,
+                                    "/workspace/out": _make_stat(
+                                        stat.S_IFDIR | 0o755, 1000, 1000
+                                    ),
+                                    "/workspace/input": _make_stat(
+                                        stat.S_IFDIR | 0o555, 0, 0
+                                    ),
+                                }
+                            ),
+                        ),
+                        listxattr_patch,
+                        mock.patch.object(os, "statvfs", return_value=vfs_ret),
+                        mock.patch.object(boot_setup, "ensure_host_groups"),
+                        mock.patch.object(
+                            boot_setup, "_run_as_guiuser", return_value=0
+                        ) as mock_run_gui,
+                    ):
+                        boot_setup.align_workspace_groups_and_permissions()
+                        mock_run_gui.assert_called_once()
+
+            # 4. detect_gpu_and_write_json skips _run_as_guiuser when /dev/dxg POSIX bits grant rw,
+            #    and falls back to _run_as_guiuser when denied
+            dxg_stat_ok = _make_stat(stat.S_IFCHR | 0o660, 0, 44)
+            dxg_stat_denied = _make_stat(stat.S_IFCHR | 0o600, 0, 0)
+            with (
+                mock.patch.object(os, "getgrouplist", return_value=[1000, 44]),
+                mock.patch.object(
+                    os,
+                    "lstat",
+                    side_effect=_fake_lstat_factory({dxg_file: dxg_stat_ok}),
+                ),
+                mock.patch.object(os, "listxattr", return_value=[]),
+                mock.patch.object(os, "statvfs", return_value=rw_vfs),
+                mock.patch.object(boot_setup, "_run_as_guiuser") as mock_run_gui,
+            ):
+                payload = boot_setup.detect_gpu_and_write_json(
+                    "auto",
+                    gpu_dir=base,
+                    dxg_path=dxg_file,
+                    wsl_lib_dir=os.path.join(base, "no-wsl-lib"),
+                )
+                mock_run_gui.assert_not_called()
+                self.assertEqual(payload["device"], dxg_file)
+
+            with (
+                mock.patch.object(os, "getgrouplist", return_value=[1000, 44]),
+                mock.patch.object(
+                    os,
+                    "lstat",
+                    side_effect=_fake_lstat_factory({dxg_file: dxg_stat_denied}),
+                ),
+                mock.patch.object(os, "listxattr", return_value=[]),
+                mock.patch.object(os, "statvfs", return_value=rw_vfs),
+                mock.patch.object(
+                    boot_setup, "_run_as_guiuser", return_value=1
+                ) as mock_run_gui,
+            ):
+                payload = boot_setup.detect_gpu_and_write_json(
+                    "auto",
+                    gpu_dir=base,
+                    dxg_path=dxg_file,
+                    wsl_lib_dir=os.path.join(base, "no-wsl-lib"),
+                )
+                mock_run_gui.assert_called_once()
+                self.assertFalse(payload["available"])
 
 
 if __name__ == "__main__":
