@@ -1882,4 +1882,145 @@ test('ManagedFxDriver enforces CallerIntent + Unknown replay guard on non-idempo
   }
 });
 
+test('SqliteDurableWorld.quiesceForRestore flushes stream batches, stops timers, awaits in-flight deliveries, and prevents writes to replaced tables', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-sqlite-world-quiesce-'));
+  const dbPath = join(dir, 'quiesce.sqlite');
+  const world = new SqliteDurableWorld({
+    dbPath,
+    streamFlushWindowMs: 50,
+    streamFlushMaxBytes: 64 * 1024,
+  });
+
+  try {
+    const runId = world.newSessionId();
+    await world.events.create(runId, { eventType: 'run_created' });
+
+    // Buffer stream chunks with an active flush timer and close another stream to populate closedStreams
+    await world.streams.write(runId, 'pending_stream', 'chunk-before-quiesce');
+    await world.streams.closeStream(runId, 'closed_stream');
+
+    // Register a queue handler that takes 40ms to respond and returns a requeue delay
+    let handlerStarted!: () => void;
+    const handlerStartedPromise = new Promise<void>((r) => {
+      handlerStarted = r;
+    });
+    let releaseHandler!: () => void;
+    const releaseHandlerPromise = new Promise<void>((r) => {
+      releaseHandler = r;
+    });
+    let deliveryCalls = 0;
+
+    world.registerHandler('q_test_', async () => {
+      deliveryCalls += 1;
+      handlerStarted();
+      await releaseHandlerPromise;
+      return Response.json({ timeoutSeconds: 0.05 });
+    });
+
+    await world.queue('q_test_1', { hello: 'world' });
+    await handlerStartedPromise;
+
+    // Begin quiescing while a delivery is in-flight
+    const quiescePromise = world.quiesceForRestore();
+    // Release the in-flight handler; because world is paused, it must NOT write back to fx_world_queue
+    releaseHandler();
+    await quiescePromise;
+
+    // Pending stream chunk was flushed before table replacement
+    const preReplaceChunks = (
+      world.db
+        .prepare('SELECT COUNT(*) AS cnt FROM fx_world_stream_chunks WHERE run_id = ?')
+        .get(runId) as { cnt: number }
+    ).cnt;
+    assert.equal(preReplaceChunks, 1);
+
+    // Replace tables (simulating restore)
+    world.db.exec('DELETE FROM fx_world_queue');
+    world.db.exec('DELETE FROM fx_world_streams');
+    world.db.exec('DELETE FROM fx_world_stream_chunks');
+
+    // Wait longer than the stream flush window & requeue delay to confirm no pre-restore timers write to replaced tables
+    await new Promise((r) => setTimeout(r, 120));
+
+    const queueCountAfter = (
+      world.db.prepare('SELECT COUNT(*) AS cnt FROM fx_world_queue').get() as { cnt: number }
+    ).cnt;
+    const chunkCountAfter = (
+      world.db.prepare('SELECT COUNT(*) AS cnt FROM fx_world_stream_chunks').get() as { cnt: number }
+    ).cnt;
+    assert.equal(queueCountAfter, 0);
+    assert.equal(chunkCountAfter, 0);
+    assert.equal(deliveryCalls, 1);
+
+    // After resumeAfterRestore, closedStreams cache was cleared so the previously closed stream name is writable again
+    world.resumeAfterRestore();
+    await world.streams.write(runId, 'closed_stream', 'fresh-post-restore-chunk');
+    await world.flush();
+    const restoredChunks = (
+      world.db
+        .prepare('SELECT COUNT(*) AS cnt FROM fx_world_stream_chunks WHERE run_id = ? AND stream_name = ?')
+        .get(runId, 'closed_stream') as { cnt: number }
+    ).cnt;
+    assert.equal(restoredChunks, 1);
+  } finally {
+    await world.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test('ManagedFxDriver.resetForRestore clears cached fxSessionIds so subsequent turns re-resolve from SQLite', async () => {
+  let resolvedValue = 'wrun_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  let resolveCalls = 0;
+
+  const driver = new ManagedFxDriver({
+    resolveProviderConfig: () => ({
+      providerId: 'openai',
+      model: 'gpt-4o-mini',
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-test',
+      effortMode: 'medium',
+      oauth: null,
+    }),
+    resolveFxSessionId: () => {
+      resolveCalls += 1;
+      return resolvedValue;
+    },
+    tools: [],
+  });
+
+  try {
+    const fakeAgent = {
+      newSessionId: async () => 'wrun_99999999999999999999999999999999',
+    };
+    const ensureFxSessionId = (
+      driver as unknown as {
+        ensureFxSessionId: (sid: string, agent: unknown) => Promise<string>;
+      }
+    ).ensureFxSessionId.bind(driver);
+
+    assert.equal(driver.hasActiveRuns(), false);
+
+    // First call resolves from persistence and caches in fxSessionIds
+    const first = await ensureFxSessionId('sess_restore_1', fakeAgent);
+    assert.equal(first, 'wrun_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+    assert.equal(resolveCalls, 1);
+
+    // Second call hits cache without re-querying
+    const second = await ensureFxSessionId('sess_restore_1', fakeAgent);
+    assert.equal(second, 'wrun_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+    assert.equal(resolveCalls, 1);
+
+    // Simulate SQLite restore changing the persisted fxSessionId and calling resetForRestore()
+    resolvedValue = 'wrun_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    driver.resetForRestore();
+
+    const third = await ensureFxSessionId('sess_restore_1', fakeAgent);
+    assert.equal(third, 'wrun_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
+    assert.equal(resolveCalls, 2);
+  } finally {
+    await driver.close();
+  }
+});
+
+
 

@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 export interface ArtifactCommentAnchor {
@@ -91,6 +92,21 @@ export class ArtifactCommentsManager {
     }
   }
 
+  private async readThreadsAsync(
+    artifactId: string,
+    visitor: boolean,
+  ): Promise<ArtifactCommentThread[]> {
+    const fp = this.filePath(artifactId, visitor);
+    if (!fp) return [];
+    try {
+      const raw = await readFile(fp, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<PersistedCommentsFile>;
+      return Array.isArray(parsed.threads) ? parsed.threads : [];
+    } catch {
+      return [];
+    }
+  }
+
   private writeThreads(
     artifactId: string,
     visitor: boolean,
@@ -115,6 +131,30 @@ export class ArtifactCommentsManager {
     const own = this.readThreads(artifactId, false);
     const combined = options?.includeVisitors
       ? [...own, ...this.readThreads(artifactId, true).map((t) => ({ ...t, visitor: true }))]
+      : own;
+    const filtered =
+      typeof options?.version === 'number' && options.version > 0
+        ? combined.filter((t) => t.version === options.version)
+        : combined;
+    return filtered.sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  /**
+   * Non-blocking counterpart to `list()` for async read handlers.
+   */
+  async listAsync(
+    artifactId: string,
+    options?: { includeVisitors?: boolean; version?: number },
+  ): Promise<ArtifactCommentThread[]> {
+    const own = await this.readThreadsAsync(artifactId, false);
+    const combined = options?.includeVisitors
+      ? [
+          ...own,
+          ...(await this.readThreadsAsync(artifactId, true)).map((t) => ({
+            ...t,
+            visitor: true,
+          })),
+        ]
       : own;
     const filtered =
       typeof options?.version === 'number' && options.version > 0

@@ -233,7 +233,7 @@ test('Hub exposes /api/system/egress/proxy and /api/system/egress/violations', a
   }
 });
 
-test('P0-6 & P0-7: single-source firewall.sh blocks private/metadata IPv4/IPv6 CIDRs and HostEgressProxy aborts upstream on client disconnect', async () => {
+test('P0-6 & P0-7: single-source firewall.py blocks private/metadata IPv4/IPv6 CIDRs and HostEgressProxy aborts upstream on client disconnect', async () => {
   const firewallScript = loadFirewallScript();
   for (const cidr of [
     '198.18.0.0/15',
@@ -245,7 +245,7 @@ test('P0-6 & P0-7: single-source firewall.sh blocks private/metadata IPv4/IPv6 C
   ]) {
     assert.ok(
       firewallScript.includes(cidr),
-      `Expected single-source firewall.sh to block CIDR ${cidr}`,
+      `Expected single-source firewall.py to block CIDR ${cidr}`,
     );
   }
 
@@ -530,18 +530,184 @@ test('Wave 1 *.hi0.localhost WS/HMR Upgrade + CONNECT + named aliases on browser
   }
 });
 
-test('HostEgressProxy.ensureContainerGatewayListener uses preferredPort when free and falls back when busy', async () => {
-  // Use 127.0.0.2 or fallback: test via loopback sibling or occupy port on 127.0.0.1 is bypassed via start(),
-  // so create proxy with bindHost 127.0.0.1 and test fallback via another listener on a local private IP if available,
-  // or directly test preferredPort option type/behavior with 127.0.0.1.
+async function allocateFreeLoopbackPort(): Promise<number> {
+  const probe = createNetServer();
+  await new Promise<void>((resolve, reject) => {
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => resolve());
+  });
+  const addr = probe.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+  assert.ok(port > 0, 'Expected a free loopback port');
+  return port;
+}
+
+test('HostEgressProxy.ensureContainerGatewayListener uses preferredPort on loopback when free and falls back when busy', async () => {
+  const freePort = await allocateFreeLoopbackPort();
   const proxy = new HostEgressProxy({
     getPolicy: () => ({ mode: 'all', allowedDomains: [] }),
     host: '127.0.0.1',
   });
   try {
-    const ep = await proxy.ensureContainerGatewayListener('127.0.0.1', { preferredPort: 0 });
+    const ep = await proxy.ensureContainerGatewayListener('127.0.0.1', { preferredPort: freePort });
+    assert.equal(ep.hostGatewayIp, '127.0.0.1');
+    assert.equal(ep.port, freePort);
+    assert.equal(ep.url, `http://127.0.0.1:${freePort}`);
+
+    // Subsequent start() and ensureContainerGatewayListener() reuse the same bound listener.
+    const started = await proxy.start();
+    assert.equal(started.port, freePort);
+    const epAgain = await proxy.ensureContainerGatewayListener('127.0.0.1', {
+      preferredPort: freePort,
+    });
+    assert.equal(epAgain.port, freePort);
+  } finally {
+    await proxy.stop();
+  }
+
+  // Occupy a loopback port so ensureContainerGatewayListener must fall back to an ephemeral port.
+  const blocker = createNetServer();
+  await new Promise<void>((resolve, reject) => {
+    blocker.once('error', reject);
+    blocker.listen(0, '127.0.0.1', () => resolve());
+  });
+  const blockerAddr = blocker.address();
+  const busyPort = typeof blockerAddr === 'object' && blockerAddr ? blockerAddr.port : 0;
+  assert.ok(busyPort > 0);
+
+  const fallbackProxy = new HostEgressProxy({
+    getPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+    host: '127.0.0.1',
+  });
+  try {
+    const ep = await fallbackProxy.ensureContainerGatewayListener('127.0.0.1', {
+      preferredPort: busyPort,
+    });
     assert.equal(ep.hostGatewayIp, '127.0.0.1');
     assert.ok(ep.port > 0);
+    assert.notEqual(ep.port, busyPort);
+  } finally {
+    await fallbackProxy.stop();
+    await new Promise<void>((resolve) => blocker.close(() => resolve()));
+  }
+});
+
+test('HostEgressProxy.start honors preferredPort with busy fallback while keeping explicit port strict', async () => {
+  const freePort = await allocateFreeLoopbackPort();
+  const proxy = new HostEgressProxy({
+    getPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+    host: '127.0.0.1',
+    preferredPort: freePort,
+  });
+  try {
+    const started = await proxy.start();
+    assert.equal(started.port, freePort);
+    assert.equal(started.url, `http://127.0.0.1:${freePort}`);
+
+    // getContainerGatewayEndpoint and ensureContainerGatewayListener reuse the started listener.
+    const fallbackEp = proxy.getContainerGatewayEndpoint();
+    assert.equal(fallbackEp?.hostGatewayIp, '127.0.0.1');
+    assert.equal(fallbackEp?.port, freePort);
+
+    const gwEp = await proxy.ensureContainerGatewayListener('127.0.0.1', {
+      preferredPort: freePort,
+    });
+    assert.equal(gwEp.port, freePort);
+  } finally {
+    await proxy.stop();
+  }
+
+  const blocker = createNetServer();
+  await new Promise<void>((resolve, reject) => {
+    blocker.once('error', reject);
+    blocker.listen(0, '127.0.0.1', () => resolve());
+  });
+  const blockerAddr = blocker.address();
+  const busyPort = typeof blockerAddr === 'object' && blockerAddr ? blockerAddr.port : 0;
+  assert.ok(busyPort > 0);
+
+  const preferredBusyProxy = new HostEgressProxy({
+    getPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+    host: '127.0.0.1',
+    preferredPort: busyPort,
+  });
+  const strictBusyProxy = new HostEgressProxy({
+    getPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+    host: '127.0.0.1',
+    port: busyPort,
+  });
+  try {
+    const started = await preferredBusyProxy.start();
+    assert.ok(started.port > 0);
+    assert.notEqual(started.port, busyPort);
+
+    await assert.rejects(
+      () => strictBusyProxy.start(),
+      (err: NodeJS.ErrnoException) => err.code === 'EADDRINUSE',
+    );
+  } finally {
+    await preferredBusyProxy.stop();
+    await strictBusyProxy.stop();
+    await new Promise<void>((resolve) => blocker.close(() => resolve()));
+  }
+});
+
+test('HostEgressProxy.ensureContainerGatewayListener on loopback after start() binds preferredPort or falls back to running server', async () => {
+  const freePort = await allocateFreeLoopbackPort();
+  const proxy = new HostEgressProxy({
+    getPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+    host: '127.0.0.1',
+  });
+  try {
+    const started = await proxy.start();
+    assert.ok(started.port > 0);
+
+    // Calling with preferredPort: 0 reuses the running primary server.
+    const reuseEp = await proxy.ensureContainerGatewayListener('127.0.0.1', { preferredPort: 0 });
+    assert.equal(reuseEp.port, started.port);
+
+    // Calling with a different free preferredPort binds the preferred port and reuses it on repeat calls.
+    if (freePort !== started.port) {
+      const preferredEp = await proxy.ensureContainerGatewayListener('127.0.0.1', {
+        preferredPort: freePort,
+      });
+      assert.equal(preferredEp.hostGatewayIp, '127.0.0.1');
+      assert.equal(preferredEp.port, freePort);
+
+      const preferredEpAgain = await proxy.ensureContainerGatewayListener('127.0.0.1', {
+        preferredPort: freePort,
+      });
+      assert.equal(preferredEpAgain.port, freePort);
+    }
+
+    // Calling with a busy preferredPort falls back to the running primary server.
+    const blocker = createNetServer();
+    await new Promise<void>((resolve, reject) => {
+      blocker.once('error', reject);
+      blocker.listen(0, '127.0.0.1', () => resolve());
+    });
+    const blockerAddr = blocker.address();
+    const busyPort = typeof blockerAddr === 'object' && blockerAddr ? blockerAddr.port : 0;
+    try {
+      const fallbackEp = await proxy.ensureContainerGatewayListener('127.0.0.1', {
+        preferredPort: busyPort,
+      });
+      assert.equal(fallbackEp.hostGatewayIp, '127.0.0.1');
+      assert.equal(fallbackEp.port, started.port);
+    } finally {
+      await new Promise<void>((resolve) => blocker.close(() => resolve()));
+    }
+
+    // Non-private addresses remain rejected.
+    await assert.rejects(
+      () => proxy.ensureContainerGatewayListener('0.0.0.0', { preferredPort: freePort }),
+      /Refusing to bind container egress proxy on non-private address/,
+    );
+    await assert.rejects(
+      () => proxy.ensureContainerGatewayListener('8.8.8.8', { preferredPort: freePort }),
+      /Refusing to bind container egress proxy on non-private address/,
+    );
   } finally {
     await proxy.stop();
   }

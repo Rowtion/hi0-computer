@@ -877,6 +877,7 @@ export interface HostEgressProxyOptions {
   getPolicy: () => NetworkEgressPolicy;
   host?: string;
   port?: number;
+  preferredPort?: number;
   browserPort?: number;
   allowLoopbackForTest?: boolean;
   lookupImpl?: DnsLookupFn;
@@ -938,6 +939,12 @@ function isPrivateOrLoopbackIpv4(ip: string): boolean {
 
 function isNonLoopbackPrivateIpv4(ip: string): boolean {
   return isPrivateOrLoopbackIpv4(ip) && !ip.startsWith('127.');
+}
+
+function normalizePreferredPort(port?: number): number {
+  return typeof port === 'number' && Number.isInteger(port) && port >= 1 && port <= 65535
+    ? port
+    : 0;
 }
 
 /**
@@ -1003,6 +1010,7 @@ export class HostEgressProxy {
   private readonly getPolicy: () => NetworkEgressPolicy;
   private readonly bindHost: string;
   private readonly requestedPort: number;
+  private readonly preferredPort: number;
   private readonly requestedBrowserPort: number;
   private readonly allowLoopbackForTest: boolean;
   private readonly lookupImpl?: DnsLookupFn;
@@ -1033,6 +1041,7 @@ export class HostEgressProxy {
     this.getPolicy = options.getPolicy;
     this.bindHost = options.host ?? '127.0.0.1';
     this.requestedPort = options.port ?? 0;
+    this.preferredPort = normalizePreferredPort(options.preferredPort);
     this.requestedBrowserPort = options.browserPort ?? 0;
     this.allowLoopbackForTest = Boolean(options.allowLoopbackForTest);
     this.lookupImpl = options.lookupImpl;
@@ -1142,17 +1151,54 @@ export class HostEgressProxy {
     return server;
   }
 
+  private async listenWithPreferredFallback(
+    source: EgressViolationSource,
+    host: string,
+    preferredPort: number,
+    operation: string,
+  ): Promise<Server> {
+    const tryListen = async (bindPort: number): Promise<Server> => {
+      const srv = this.createListenerServer(source);
+      await listenServerSafely(srv, bindPort, host, {
+        subsystem: 'egress-proxy',
+        operation,
+      });
+      return srv;
+    };
+    if (preferredPort > 0) {
+      try {
+        return await tryListen(preferredPort);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'EADDRINUSE' || code === 'EACCES') {
+          return await tryListen(0);
+        }
+        throw err;
+      }
+    }
+    return await tryListen(0);
+  }
+
   async start(): Promise<{ port: number; url: string }> {
     if (this.server && this.boundPort !== null) {
       return { port: this.boundPort, url: `http://${this.bindHost}:${this.boundPort}` };
     }
 
-    const server = this.createListenerServer('container');
-
-    await listenServerSafely(server, this.requestedPort, this.bindHost, {
-      subsystem: 'egress-proxy',
-      operation: 'container-listener',
-    });
+    let server: Server;
+    if (this.requestedPort === 0 && this.preferredPort > 0) {
+      server = await this.listenWithPreferredFallback(
+        'container',
+        this.bindHost,
+        this.preferredPort,
+        'container-listener',
+      );
+    } else {
+      server = this.createListenerServer('container');
+      await listenServerSafely(server, this.requestedPort, this.bindHost, {
+        subsystem: 'egress-proxy',
+        operation: 'container-listener',
+      });
+    }
 
     const addr = server.address();
     this.server = server;
@@ -1199,12 +1245,94 @@ export class HostEgressProxy {
     if (!isPrivateOrLoopbackIpv4(cleanHost)) {
       throw new Error(`Refusing to bind container egress proxy on non-private address: ${cleanHost}`);
     }
+    const preferred = normalizePreferredPort(options?.preferredPort);
     if (cleanHost === this.bindHost) {
-      const started = await this.start();
+      if (this.server && this.boundPort !== null) {
+        if (preferred === 0 || this.boundPort === preferred) {
+          return {
+            hostGatewayIp: this.bindHost,
+            port: this.boundPort,
+            url: `http://${this.bindHost}:${this.boundPort}`,
+          };
+        }
+        if (
+          this.gatewayServer &&
+          this.gatewayBindHost === cleanHost &&
+          this.gatewayBoundPort === preferred
+        ) {
+          return {
+            hostGatewayIp: cleanHost,
+            port: this.gatewayBoundPort,
+            url: `http://${cleanHost}:${this.gatewayBoundPort}`,
+          };
+        }
+        if (this.gatewayServer) {
+          const prev = this.gatewayServer;
+          this.gatewayServer = null;
+          this.gatewayBindHost = null;
+          this.gatewayBoundPort = null;
+          await new Promise<void>((resolve) => prev.close(() => resolve()));
+        }
+        const srv = this.createListenerServer('container');
+        try {
+          await listenServerSafely(srv, preferred, cleanHost, {
+            subsystem: 'egress-proxy',
+            operation: 'gateway-listener',
+          });
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code === 'EADDRINUSE' || code === 'EACCES') {
+            return {
+              hostGatewayIp: this.bindHost,
+              port: this.boundPort,
+              url: `http://${this.bindHost}:${this.boundPort}`,
+            };
+          }
+          throw err;
+        }
+        const addr = srv.address();
+        const port = typeof addr === 'object' && addr ? addr.port : 0;
+        if (!port) {
+          await new Promise<void>((resolve) => srv.close(() => resolve()));
+          throw new Error(`Failed to bind container egress proxy on ${cleanHost}`);
+        }
+        this.gatewayServer = srv;
+        this.gatewayBindHost = cleanHost;
+        this.gatewayBoundPort = port;
+        return {
+          hostGatewayIp: cleanHost,
+          port,
+          url: `http://${cleanHost}:${port}`,
+        };
+      }
+
+      if (preferred === 0) {
+        const started = await this.start();
+        return {
+          hostGatewayIp: this.bindHost,
+          port: started.port,
+          url: `http://${this.bindHost}:${started.port}`,
+        };
+      }
+
+      const server = await this.listenWithPreferredFallback(
+        'container',
+        this.bindHost,
+        preferred,
+        'container-listener',
+      );
+      const addr = server.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      if (!port) {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        throw new Error(`Failed to bind container egress proxy on ${this.bindHost}`);
+      }
+      this.server = server;
+      this.boundPort = port;
       return {
         hostGatewayIp: this.bindHost,
-        port: started.port,
-        url: `http://${this.bindHost}:${started.port}`,
+        port,
+        url: `http://${this.bindHost}:${port}`,
       };
     }
     if (this.gatewayServer && this.gatewayBindHost === cleanHost && this.gatewayBoundPort !== null) {
@@ -1221,36 +1349,12 @@ export class HostEgressProxy {
       this.gatewayBoundPort = null;
       await new Promise<void>((resolve) => prev.close(() => resolve()));
     }
-    const preferred =
-      typeof options?.preferredPort === 'number' &&
-      Number.isInteger(options.preferredPort) &&
-      options.preferredPort >= 1 &&
-      options.preferredPort <= 65535
-        ? options.preferredPort
-        : 0;
-    const tryListen = async (bindPort: number): Promise<Server> => {
-      const srv = this.createListenerServer('container');
-      await listenServerSafely(srv, bindPort, cleanHost, {
-        subsystem: 'egress-proxy',
-        operation: 'gateway-listener',
-      });
-      return srv;
-    };
-    let server: Server;
-    if (preferred > 0) {
-      try {
-        server = await tryListen(preferred);
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException)?.code;
-        if (code === 'EADDRINUSE' || code === 'EACCES') {
-          server = await tryListen(0);
-        } else {
-          throw err;
-        }
-      }
-    } else {
-      server = await tryListen(0);
-    }
+    const server = await this.listenWithPreferredFallback(
+      'container',
+      cleanHost,
+      preferred,
+      'gateway-listener',
+    );
     const addr = server.address();
     const port = typeof addr === 'object' && addr ? addr.port : 0;
     if (!port) {

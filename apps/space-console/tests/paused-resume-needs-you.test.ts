@@ -1,15 +1,11 @@
 import assert from 'node:assert/strict';
-import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { register } from 'node:module';
-import { createServer as createNetServer } from 'node:net';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { createServer as createViteServer } from 'vite';
 import { countNeedsYouDecisions } from '../src/agent-island/needs-you-count';
 import { setMcpViewerTokenForTest } from '../src/lib/hub-auth';
 import {
@@ -17,6 +13,11 @@ import {
   resumeAgentControl,
   setHubControlPatch,
 } from '../src/stores/hub-status-store';
+import {
+  findChromiumBinary,
+  launchHeadlessChromium,
+  startIsolatedViteServer,
+} from './chromium-harness';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const consoleRoot = resolve(__dirname, '..');
@@ -43,38 +44,6 @@ export async function load(url, context, nextLoad) {
 }
 `;
 register(`data:text/javascript,${encodeURIComponent(assetLoaderSource)}`);
-
-function findChromeBinary(): string | null {
-  const candidates = [
-    process.env.CHROME_BIN,
-    '/usr/bin/google-chrome',
-    '/usr/bin/google-chrome-stable',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  ].filter((p): p is string => Boolean(p));
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return null;
-}
-
-function allocateFreePort(): Promise<number> {
-  return new Promise((res, rej) => {
-    const srv = createNetServer();
-    srv.unref();
-    srv.on('error', rej);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      if (!addr || typeof addr !== 'object') {
-        srv.close(() => rej(new Error('Failed to allocate port')));
-        return;
-      }
-      const { port } = addr;
-      srv.close((err) => (err ? rej(err) : res(port)));
-    });
-  });
-}
 
 class SimpleCdpClient {
   private ws: WebSocket;
@@ -505,7 +474,7 @@ test('App.tsx and NeedsYouTray.tsx keep PAUSED resume, abyss suppression, parked
 });
 
 test('NeedsYouTray PAUSED resume button rejects untrusted synthetic clicks and completes /api/control/resume on trusted physical clicks in Chromium', async (t) => {
-  const chromeBin = findChromeBinary();
+  const chromeBin = findChromiumBinary();
   if (!chromeBin) {
     t.skip('No Chrome/Chromium binary available on this host');
     return;
@@ -591,20 +560,11 @@ function PausedHarness() {
 createRoot(document.getElementById('root')).render(<PausedHarness />);
 `;
 
-  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-paused-resume-test-'));
-  const vitePort = await allocateFreePort();
-  const cdpPort = await allocateFreePort();
-
-  const vite = await createViteServer({
+  const vite = await startIsolatedViteServer({
     root: consoleRoot,
-    logLevel: 'silent',
+    prefix: 'hi0-vite-paused-resume-',
     optimizeDeps: {
       entries: ['index.html', 'src/agent-island/NeedsYouTray.tsx'],
-    },
-    server: {
-      port: vitePort,
-      strictPort: true,
-      host: '127.0.0.1',
     },
     plugins: [
       {
@@ -634,45 +594,20 @@ createRoot(document.getElementById('root')).render(<PausedHarness />);
     ],
   });
 
-  let chrome: ChildProcess | null = null;
+  let chrome: Awaited<ReturnType<typeof launchHeadlessChromium>> | null = null;
   let cdp: SimpleCdpClient | null = null;
 
   try {
-    await vite.listen();
-    const baseUrl = `http://127.0.0.1:${vitePort}`;
+    const baseUrl = vite.baseUrl;
 
-    chrome = spawn(
-      chromeBin,
-      [
-        '--headless=new',
-        '--no-sandbox',
-        '--disable-gpu',
-        '--disable-dev-shm-usage',
-        '--window-size=1280,800',
-        `--remote-debugging-port=${cdpPort}`,
-        `--user-data-dir=${userDataDir}`,
-        `${baseUrl}/__paused_test__.html`,
-      ],
-      { stdio: 'ignore' },
-    );
+    chrome = await launchHeadlessChromium({
+      chromePath: chromeBin,
+      windowSize: '1280,800',
+      url: `${baseUrl}/__paused_test__.html`,
+      prefix: 'hi0-paused-resume-test-',
+    });
 
-    const targets = await waitFor(
-      async () => {
-        try {
-          const r = await fetch(`http://127.0.0.1:${cdpPort}/json`);
-          if (!r.ok) return [];
-          return (await r.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
-        } catch {
-          return [];
-        }
-      },
-      (list) => list.some((item) => item.type === 'page' && Boolean(item.webSocketDebuggerUrl)),
-      10_000,
-    );
-    const pageTarget = targets.find((item) => item.type === 'page' && item.webSocketDebuggerUrl);
-    assert.ok(pageTarget?.webSocketDebuggerUrl, 'Chrome page CDP target should be available');
-
-    cdp = await SimpleCdpClient.connect(pageTarget.webSocketDebuggerUrl);
+    cdp = await SimpleCdpClient.connect(chrome.pageWebSocketUrl);
     await cdp.send('Runtime.enable');
     await cdp.send('Page.enable');
 
@@ -771,22 +706,7 @@ createRoot(document.getElementById('root')).render(<PausedHarness />);
     ]);
   } finally {
     cdp?.close();
-    if (chrome && chrome.exitCode === null) {
-      const exited = new Promise<void>((res) => {
-        chrome!.once('exit', () => res());
-        setTimeout(res, 1500);
-      });
-      chrome.kill('SIGTERM');
-      await exited;
-      if (chrome.exitCode === null) {
-        chrome.kill('SIGKILL');
-      }
-    }
+    chrome?.cleanup();
     await vite.close();
-    try {
-      rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    } catch {
-      // Ignore best-effort temp dir cleanup race
-    }
   }
 });

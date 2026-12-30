@@ -3,6 +3,7 @@ import ctypes
 import io
 import json
 import os
+import selectors
 import socket
 import struct
 import subprocess
@@ -132,6 +133,55 @@ class AudioStreamerTests(unittest.TestCase):
     def test_silence_detection(self) -> None:
         self.assertTrue(audio_streamer.is_pcm_silence(b"\x00" * 3840))
         self.assertFalse(audio_streamer.is_pcm_silence(b"\x00\x20" * 1920))
+
+    def test_silence_detection_fast_path_thresholds_odd_lengths_and_fallback(
+        self,
+    ) -> None:
+        # Empty and single-byte buffers
+        self.assertTrue(audio_streamer.is_pcm_silence(b""))
+        self.assertTrue(audio_streamer.is_pcm_silence(b"\x7f"))
+
+        # Exact-zero default 3,840-byte frame fast path
+        zero_frame = b"\x00" * 3840
+        self.assertTrue(audio_streamer.is_pcm_silence(zero_frame))
+
+        # Non-zero quiet frame within default threshold (4)
+        quiet_samples = [4 if i % 2 == 0 else -4 for i in range(1920)]
+        quiet_frame = struct.pack("<1920h", *quiet_samples)
+        self.assertTrue(audio_streamer.is_pcm_silence(quiet_frame))
+        self.assertFalse(audio_streamer.is_pcm_silence(quiet_frame, threshold=3))
+
+        # Active frame with early exit on first sample (positive and negative)
+        first_pos = struct.pack("<h", 5) + b"\x00" * 3838
+        first_neg = struct.pack("<h", -5) + b"\x00" * 3838
+        self.assertFalse(audio_streamer.is_pcm_silence(first_pos))
+        self.assertFalse(audio_streamer.is_pcm_silence(first_neg))
+
+        # Active sample at a later strided position (sample index 16 -> byte offset 32)
+        later_active = b"\x00" * 32 + struct.pack("<h", -12) + b"\x00" * (3840 - 34)
+        self.assertFalse(audio_streamer.is_pcm_silence(later_active))
+
+        # Odd-length buffers (trailing odd byte must not fail memoryview.cast("h"))
+        self.assertTrue(audio_streamer.is_pcm_silence(struct.pack("<h", 4) + b"\xff"))
+        self.assertFalse(audio_streamer.is_pcm_silence(struct.pack("<h", 5) + b"\xff"))
+        self.assertFalse(
+            audio_streamer.is_pcm_silence(
+                b"\x00" * 32 + struct.pack("<h", -6) + b"\xab"
+            )
+        )
+
+        # Big-endian fallback path produces identical results
+        with mock.patch.object(audio_streamer.sys, "byteorder", "big"):
+            self.assertTrue(audio_streamer.is_pcm_silence(zero_frame))
+            self.assertTrue(audio_streamer.is_pcm_silence(quiet_frame))
+            self.assertFalse(audio_streamer.is_pcm_silence(first_pos))
+            self.assertFalse(audio_streamer.is_pcm_silence(later_active))
+            self.assertTrue(
+                audio_streamer.is_pcm_silence(struct.pack("<h", 4) + b"\xff")
+            )
+            self.assertFalse(
+                audio_streamer.is_pcm_silence(struct.pack("<h", -5) + b"\xff")
+            )
 
     def test_viewer_gated_capture_starts_on_connect_and_stops_on_disconnect(
         self,
@@ -507,6 +557,11 @@ class AudioStreamerTests(unittest.TestCase):
                 "create_string_buffer",
                 wraps=ctypes.create_string_buffer,
             ) as create_buf_spy,
+            mock.patch.object(
+                ctypes,
+                "string_at",
+                wraps=ctypes.string_at,
+            ) as string_at_spy,
         ):
             enc = audio_streamer.LibOpusEncoder(sample_rate=48000, channels=2)
             try:
@@ -520,6 +575,9 @@ class AudioStreamerTests(unittest.TestCase):
                 # No new ctypes input buffer allocations during encode()
                 self.assertEqual(create_buf_spy.call_count, 1)
                 self.assertEqual(len(set(fake_lib.seen_in_ptrs)), 1)
+                # encode() copies output via ctypes.string_at directly
+                # (2 calls from _FakeLib._encode + 2 calls from enc.encode)
+                self.assertEqual(string_at_spy.call_count, 4)
                 # Short PCM was zero-padded in-place
                 self.assertEqual(
                     fake_lib.seen_bytes[1],
@@ -527,6 +585,186 @@ class AudioStreamerTests(unittest.TestCase):
                 )
             finally:
                 enc.close()
+
+    def test_libopus_encoder_string_at_exact_bytes_and_empty_output(self) -> None:
+        payloads = [b"\x01\x02\x03\xfe\xff", b""]
+        call_idx = 0
+
+        class _FakeLib:
+            def __init__(self) -> None:
+                self.opus_encoder_create = mock.Mock(return_value=0x5678)
+                self.opus_encoder_destroy = mock.Mock()
+                self.opus_encoder_ctl = mock.Mock(return_value=0)
+                self.opus_encode = mock.Mock(side_effect=self._encode)
+
+            def _encode(
+                self,
+                _state: int,
+                _in_buf: ctypes.Array[ctypes.c_char],
+                _frame_size: int,
+                out_buf: ctypes.Array[ctypes.c_ubyte],
+                _max_out: int,
+            ) -> int:
+                nonlocal call_idx
+                data = payloads[call_idx]
+                call_idx += 1
+                for i, b in enumerate(data):
+                    out_buf[i] = b
+                return len(data)
+
+        fake_lib = _FakeLib()
+        with (
+            mock.patch.object(ctypes, "CDLL", return_value=fake_lib),
+            mock.patch.object(
+                ctypes,
+                "string_at",
+                wraps=ctypes.string_at,
+            ) as string_at_spy,
+        ):
+            enc = audio_streamer.LibOpusEncoder(sample_rate=48000, channels=2)
+            try:
+                pcm = b"\x00" * 3840
+                self.assertEqual(enc.encode(pcm, 960), b"\x01\x02\x03\xfe\xff")
+                self.assertEqual(enc.encode(pcm, 960), b"")
+                self.assertEqual(string_at_spy.call_count, 2)
+                self.assertEqual(string_at_spy.call_args_list[0].args[1], 5)
+                self.assertEqual(string_at_spy.call_args_list[1].args[1], 0)
+            finally:
+                enc.close()
+
+    def test_pipewire_capture_stream_reuses_selector_and_closes_before_stdout(
+        self,
+    ) -> None:
+        read_fd, write_fd = os.pipe()
+        stdout_file = os.fdopen(read_fd, "rb", buffering=0)
+        close_order: list[str] = []
+        orig_stdout_close = stdout_file.close
+
+        def _tracked_stdout_close() -> None:
+            close_order.append("stdout")
+            orig_stdout_close()
+
+        stdout_file.close = _tracked_stdout_close  # type: ignore[method-assign]
+
+        fake_proc = mock.Mock()
+        fake_proc.poll.return_value = 0
+        fake_proc.stdout = stdout_file
+
+        created_selectors: list[selectors.BaseSelector] = []
+        real_selector_cls = selectors.DefaultSelector
+
+        def _tracked_selector() -> selectors.BaseSelector:
+            sel = real_selector_cls()
+            orig_sel_close = sel.close
+
+            def _tracked_sel_close() -> None:
+                close_order.append("selector")
+                orig_sel_close()
+
+            sel.close = _tracked_sel_close  # type: ignore[method-assign]
+            created_selectors.append(sel)
+            return sel
+
+        try:
+            with (
+                mock.patch.object(
+                    audio_streamer.subprocess, "Popen", return_value=fake_proc
+                ),
+                mock.patch.object(
+                    audio_streamer.selectors,
+                    "DefaultSelector",
+                    side_effect=_tracked_selector,
+                ),
+            ):
+                stream = audio_streamer.PipeWireCaptureStream(
+                    sample_rate=48000,
+                    channels=2,
+                    latency_ms=20,
+                    read_timeout=1.0,
+                )
+                try:
+                    self.assertEqual(len(created_selectors), 1)
+                    self.assertEqual(len(stream._read_buf), 3840)
+
+                    def _write_async(
+                        chunks: list[tuple[float, bytes]],
+                    ) -> threading.Thread:
+                        def _worker() -> None:
+                            for delay_s, payload in chunks:
+                                if delay_s > 0:
+                                    time.sleep(delay_s)
+                                view = memoryview(payload)
+                                written = 0
+                                while written < len(view):
+                                    written += os.write(write_fd, view[written:])
+
+                        t = threading.Thread(target=_worker, daemon=True)
+                        t.start()
+                        return t
+
+                    # Full single-chunk read
+                    frame1 = b"\xaa" * 3840
+                    w1 = _write_async([(0.0, frame1)])
+                    self.assertEqual(stream.read(3840), frame1)
+                    w1.join(timeout=1.0)
+
+                    # Partial multi-chunk read
+                    part_a = b"\xbb" * 1000
+                    part_b = b"\xcc" * 2840
+                    w2 = _write_async([(0.0, part_a), (0.02, part_b)])
+                    self.assertEqual(stream.read(3840), part_a + part_b)
+                    w2.join(timeout=1.0)
+
+                    # Larger requested size triggers buffer growth and still reuses selector
+                    big_frame = b"\xdd" * 5000
+                    w3 = _write_async(
+                        [(0.0, big_frame[:2000]), (0.0, big_frame[2000:])]
+                    )
+                    self.assertEqual(stream.read(5000), big_frame)
+                    w3.join(timeout=1.0)
+                    self.assertGreaterEqual(len(stream._read_buf), 5000)
+
+                    # Selector was only constructed once across all reads
+                    self.assertEqual(len(created_selectors), 1)
+
+                    # Partial read followed by EOF returns remaining bytes, then empty
+                    os.write(write_fd, b"\xee" * 128)
+                    os.close(write_fd)
+                    write_fd = -1
+                    self.assertEqual(stream.read(3840), b"\xee" * 128)
+                    self.assertEqual(stream.read(3840), b"")
+                finally:
+                    stream.close()
+
+            self.assertEqual(close_order, ["selector", "stdout"])
+            # Second close() is idempotent and does not close selector again
+            stream.close()
+            self.assertEqual(close_order.count("selector"), 1)
+        finally:
+            if write_fd >= 0:
+                os.close(write_fd)
+            if not stdout_file.closed:
+                orig_stdout_close()
+
+    def test_pipewire_capture_stream_handles_closed_stdout_gracefully(self) -> None:
+        read_fd, write_fd = os.pipe()
+        os.close(write_fd)
+        stdout_file = os.fdopen(read_fd, "rb", buffering=0)
+        stdout_file.close()
+
+        fake_proc = mock.Mock()
+        fake_proc.poll.return_value = 0
+        fake_proc.stdout = stdout_file
+
+        with mock.patch.object(
+            audio_streamer.subprocess, "Popen", return_value=fake_proc
+        ):
+            stream = audio_streamer.PipeWireCaptureStream(read_timeout=0.5)
+            try:
+                self.assertIsNone(stream._selector)
+                self.assertEqual(stream.read(3840), b"")
+            finally:
+                stream.close()
 
     def test_pipewire_capture_stream_passes_latency_flag(self) -> None:
         fake_proc = mock.Mock()

@@ -34,7 +34,10 @@ import { buildLibfxAgentOptionsAndSignature } from './libfx-provider-builder.js'
 import type { ManagedOAuthRefreshCoordinator } from './oauth.js';
 import { estimateUsageCostUsd } from './pricing.js';
 import type { ResilientFetchOptions } from './resilient-fetch.js';
-import { composeManagedAgentInstructions, getActiveManagedPromptOverlay } from './prompts.js';
+import {
+  composeManagedAgentInstructions,
+  resolveActiveManagedPromptOverlay,
+} from './prompts.js';
 import {
   normalizePromptImageBlocks,
   type NormalizedPromptImageBlock,
@@ -2018,6 +2021,8 @@ export class ManagedFxDriver {
     let useGoogleRouter: boolean;
     let activeModel: string;
     let routingDecision: GeminiRoutingDecision | null = null;
+    let scopedOverlay: string | undefined;
+    let dynamicTurnOverlay: string | undefined;
 
     let acquiredAgent: FxAgent | null = null;
     let turnExited = false;
@@ -2035,6 +2040,18 @@ export class ManagedFxDriver {
       const toolsPromise = this.resolveTools();
       // Prevent unhandled rejection if `resolveProviderConfig` rejects before `toolsPromise` is awaited.
       void toolsPromise.catch(() => {});
+
+      // Overlap host-scoped overlay (cross-channel continuity / active browser inspect) and
+      // driver turn-context overlay with provider config, agent/session, instructions, and routing setup.
+      const scopedOverlayPromise: Promise<string | undefined> =
+        resolveActiveManagedPromptOverlay().catch(() => undefined);
+      const turnContextOverlayPromise: Promise<string | undefined> = this.options
+        .getTurnContextOverlay
+        ? Promise.resolve()
+            .then(() => this.options.getTurnContextOverlay!(sessionId))
+            .then((val) => val?.trim() || undefined)
+            .catch(() => undefined)
+        : Promise.resolve(undefined);
 
       config = await this.options.resolveProviderConfig(sessionId);
 
@@ -2082,14 +2099,27 @@ export class ManagedFxDriver {
           })
         : Promise.resolve(null);
 
-      const [{ resolvedAgent, resolvedSessionId }, resolvedInstructions, resolvedRouting] =
-        await Promise.all([agentAndSessionPromise, instructionsPromise, routingPromise]);
+      const [
+        { resolvedAgent, resolvedSessionId },
+        resolvedInstructions,
+        resolvedRouting,
+        resolvedScopedOverlay,
+        resolvedTurnContextOverlay,
+      ] = await Promise.all([
+        agentAndSessionPromise,
+        instructionsPromise,
+        routingPromise,
+        scopedOverlayPromise,
+        turnContextOverlayPromise,
+      ]);
 
       fxAgent = resolvedAgent;
       fxSessionId = resolvedSessionId;
       runRecord.fxSessionId = fxSessionId;
       instructions = resolvedInstructions;
       routingDecision = resolvedRouting;
+      scopedOverlay = resolvedScopedOverlay;
+      dynamicTurnOverlay = resolvedTurnContextOverlay;
       if (routingDecision) {
         activeModel = routingDecision.targetModel;
       }
@@ -2182,19 +2212,11 @@ export class ManagedFxDriver {
     });
 
     const overlayParts: string[] = [];
-    const scopedOverlay = getActiveManagedPromptOverlay();
     if (scopedOverlay) {
       overlayParts.push(scopedOverlay);
     }
-    if (this.options.getTurnContextOverlay) {
-      try {
-        const dynamicOverlay = await this.options.getTurnContextOverlay(sessionId);
-        if (dynamicOverlay?.trim()) {
-          overlayParts.push(dynamicOverlay.trim());
-        }
-      } catch {
-        // Best-effort turn context overlay; never block turn execution
-      }
+    if (dynamicTurnOverlay) {
+      overlayParts.push(dynamicTurnOverlay);
     }
     const effectivePromptText =
       overlayParts.length > 0
@@ -2911,6 +2933,22 @@ export class ManagedFxDriver {
     active.abortController.abort();
     await active.fxSession.cancel().catch(() => {});
     return true;
+  }
+
+  hasActiveRuns(): boolean {
+    return this.activeRuns.size > 0;
+  }
+
+  resetForRestore(): void {
+    this.fxSessionIds.clear();
+    this.followupQueues.clear();
+    this.activeTurnIds.clear();
+    this.latestGoogleErrorByTurn.clear();
+    this.activeGoogleWireModels.clear();
+    for (const [questionId, pending] of this.pendingQuestions.entries()) {
+      this.pendingQuestions.delete(questionId);
+      pending.resolve({ action: 'declined', answers: {} });
+    }
   }
 
   async close(): Promise<void> {

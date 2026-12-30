@@ -13,6 +13,7 @@ import {
   normalizeNetworkHostname,
 } from './network-blocklist.js';
 import { redactSecretText } from './redaction.js';
+import { shouldDropIgnoredRawCdpEventFrame } from './host-browser-cdp-filter.js';
 import {
   HostBrowserDiagnosticsStore,
   type HostBrowserConsoleQuery,
@@ -89,6 +90,7 @@ export const DEFAULT_HOST_BROWSER_IDLE_MS = 0;
 export const DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY = 95;
 const SCREENCAST_RESTART_DEBOUNCE_MS = 100;
 const MAX_IN_FLIGHT_SCREENCAST_DECODES = 2;
+const STOP_CDP_TEARDOWN_BUDGET_MS = 150;
 
 interface ScreencastWorkerReply extends WorkerReplyBase {
   empty?: boolean;
@@ -946,6 +948,11 @@ export interface HostBrowserManagerOptions {
   /** Optional pinned Chrome for Testing installer used before falling back to system Chrome/Edge. */
   cftInstaller?: CftInstallerLike | null;
   launchImpl?: typeof launchHostBrowser;
+  /** Optional WebSocket factory override for deterministic CDP connection lifecycle tests. */
+  webSocketFactory?: (
+    wsUrl: string,
+    options: { handshakeTimeout: number; perMessageDeflate: boolean },
+  ) => WebSocket;
   /** Optional worker factory override for deterministic screencast worker lifecycle tests. */
   screencastWorkerFactory?: (workerUrl: URL) => Worker;
 }
@@ -1060,6 +1067,10 @@ export class HostBrowserManager {
   private lastLaunchFailed = false;
   private readonly cftInstaller: CftInstallerLike | null;
   private readonly launchImpl: typeof launchHostBrowser;
+  private readonly webSocketFactory: (
+    wsUrl: string,
+    options: { handshakeTimeout: number; perMessageDeflate: boolean },
+  ) => WebSocket;
 
   private viewport: HostBrowserViewport;
   private readonly pendingDownloads = new Map<string, string>();
@@ -1069,6 +1080,9 @@ export class HostBrowserManager {
   private ws: WebSocket | null = null;
   private startPromise: Promise<void> | null = null;
   private stopPromise: Promise<void> | null = null;
+  private disconnectCleanupPromise: Promise<void> | null = null;
+  private lifecycleGeneration = 0;
+  private pendingStopGraceMs: number | undefined = undefined;
   private profileSwitchQueue: Promise<void> = Promise.resolve();
   private nextCmdId = 1;
   private readonly pending = new Map<number, PendingCdpRequest>();
@@ -1078,6 +1092,9 @@ export class HostBrowserManager {
   private readonly sessionToTarget = new Map<string, string>();
   private readonly sessionReady = new Map<string, Promise<void>>();
   private readonly tabViewportSig = new Map<string, string>();
+  private readonly targetColorScheme = new Map<string, 'light' | 'dark'>();
+  private graphicsCapabilitiesCache: { webglAvailable: boolean; webgpuAvailable: boolean } | null =
+    null;
   private readonly tabSnapshots = new Map<
     string,
     { buffer: Buffer; updatedAt: number; url: string; seq: number; hash: string }
@@ -1187,6 +1204,8 @@ export class HostBrowserManager {
     this.colorScheme = options.initialColorScheme ?? null;
     this.cftInstaller = options.cftInstaller ?? null;
     this.launchImpl = options.launchImpl ?? launchHostBrowser;
+    this.webSocketFactory =
+      options.webSocketFactory ?? ((wsUrl, wsOptions) => new WebSocket(wsUrl, wsOptions));
     this.viewport = {
       width: clampViewportDimension(options.viewport?.width ?? 1280, 100, 4096, 1280),
       height: clampViewportDimension(options.viewport?.height ?? 800, 100, 4096, 800),
@@ -1366,7 +1385,7 @@ export class HostBrowserManager {
       if (this.startPromise) {
         await this.startPromise.catch(() => undefined);
       }
-      if (this.browser || this.ws || this.stopPromise) {
+      if (this.browser || this.ws || this.stopPromise || this.disconnectCleanupPromise) {
         await this.stop();
       }
 
@@ -1398,7 +1417,7 @@ export class HostBrowserManager {
         if (this.startPromise) {
           await this.startPromise.catch(() => undefined);
         }
-        if (this.browser || this.ws || this.stopPromise) {
+        if (this.browser || this.ws || this.stopPromise || this.disconnectCleanupPromise) {
           await this.stop();
         }
         await reapOrphanedHostBrowser(this.profileDir, { platform: this.platform }).catch(
@@ -1502,6 +1521,13 @@ export class HostBrowserManager {
       pid: running && this.browser ? this.browser.pid : null,
       debugPort: running && this.browser ? this.browser.debugPort : null,
     };
+  }
+
+  getActiveTabUrl(): string | null {
+    if (!this.isRunning() || !this.activeTabId) return null;
+    const tab = this.tabs.get(this.activeTabId);
+    const url = typeof tab?.url === 'string' ? tab.url.trim() : '';
+    return url || null;
   }
 
   private snapshotTabs(): HostBrowserTabItem[] {
@@ -1882,9 +1908,15 @@ export class HostBrowserManager {
    */
   async ensureStarted(): Promise<void> {
     if (this.isRunning()) return;
-    if (this.stopPromise) {
-      await this.stopPromise;
+    while (this.stopPromise || this.disconnectCleanupPromise) {
+      if (this.stopPromise) {
+        await this.stopPromise;
+      }
+      if (this.disconnectCleanupPromise) {
+        await this.disconnectCleanupPromise;
+      }
     }
+    if (this.isRunning()) return;
     if (this.startPromise) {
       return this.startPromise;
     }
@@ -1894,7 +1926,31 @@ export class HostBrowserManager {
     return this.startPromise;
   }
 
+  private assertStartGeneration(generation: number): void {
+    if (this.lifecycleGeneration !== generation) {
+      throw new Error('Host browser stopped during startup');
+    }
+  }
+
+  private trackDisconnectCleanup(staleBrowser: LaunchedHostBrowser): void {
+    const prev = this.disconnectCleanupPromise;
+    const cleanup = (async () => {
+      if (prev) {
+        await prev.catch(() => undefined);
+      }
+      await staleBrowser.stop().catch(() => undefined);
+    })();
+    const tracked = cleanup.finally(() => {
+      if (this.disconnectCleanupPromise === tracked) {
+        this.disconnectCleanupPromise = null;
+      }
+    });
+    this.disconnectCleanupPromise = tracked;
+  }
+
   private async doStart(): Promise<void> {
+    const generation = this.lifecycleGeneration;
+    this.graphicsCapabilitiesCache = null;
     let binary: HostBrowserBinary | null = null;
     if (
       !this.explicitBinary &&
@@ -1903,6 +1959,7 @@ export class HostBrowserManager {
       this.env.HI0_HOST_BROWSER_PREFER_SYSTEM !== '1'
     ) {
       const cftSnap = await this.cftInstaller.ensureInstalled().catch(() => null);
+      this.assertStartGeneration(generation);
       if (cftSnap?.phase === 'ready' && cftSnap.binaryPath) {
         binary = {
           path: cftSnap.binaryPath,
@@ -1919,6 +1976,7 @@ export class HostBrowserManager {
       throw new Error('Host browser binary is unavailable or disabled');
     }
     const egressBrowserPort = await this.resolveEgressBrowserPort();
+    this.assertStartGeneration(generation);
 
     const launched = await this.launchImpl({
       profileDir: this.profileDir,
@@ -1933,33 +1991,51 @@ export class HostBrowserManager {
       extraArgs: this.extraLaunchArgs,
     });
 
+    if (this.lifecycleGeneration !== generation) {
+      await launched.stop(this.pendingStopGraceMs).catch(() => undefined);
+      throw new Error('Host browser stopped during startup');
+    }
+
     this.browser = launched;
     launched.onExit(() => {
       if (this.browser === launched) {
+        this.browser = null;
         this.cleanupDisconnectedState();
       }
     });
 
+    let ws: WebSocket | null = null;
+    let launchedStoppedByDisconnect = false;
     try {
-      const ws = await this.connectWebSocket(launched.wsUrl);
+      ws = await this.connectWebSocket(launched.wsUrl);
+      this.assertStartGeneration(generation);
       this.ws = ws;
-      ws.on('message', (data) => this.handleWsMessage(data));
-      ws.on('close', () => {
-        if (this.ws === ws) {
+      const connectedWs = ws;
+      connectedWs.on('message', (data) => this.handleWsMessage(data));
+      connectedWs.on('close', () => {
+        if (this.ws === connectedWs) {
+          const staleBrowser = this.browser === launched ? launched : null;
+          this.browser = null;
           this.cleanupDisconnectedState();
+          if (staleBrowser) {
+            launchedStoppedByDisconnect = true;
+            this.trackDisconnectCleanup(staleBrowser);
+          }
         }
       });
-      ws.on('error', () => {
+      connectedWs.on('error', () => {
         // Error is followed by close; prevent unhandled EventEmitter error
       });
 
       // 1. Restrict browser downloads strictly to symlink-verified workspace downloadsDir (fail-closed -> deny)
       await this.applyDownloadBehavior();
+      this.assertStartGeneration(generation);
 
       // 1b. Query browser version to normalize `HeadlessChrome/` -> `Chrome/` UA while preserving UA-CH metadata
       const verInfo = (await this.sendRaw('Browser.getVersion', {}, undefined, 5_000).catch(
         () => undefined,
       )) as { userAgent?: unknown; product?: unknown } | undefined;
+      this.assertStartGeneration(generation);
       this.normalizedUaOverride =
         typeof verInfo?.userAgent === 'string'
           ? buildNormalizedUserAgentOverride({
@@ -1973,6 +2049,7 @@ export class HostBrowserManager {
 
       // 2. Discover targets so tab lifecycle stays synchronized
       await this.sendRaw('Target.setDiscoverTargets', { discover: true });
+      this.assertStartGeneration(generation);
 
       // 3. Auto-attach ALL current & future targets paused on start so security fences
       //    are installed BEFORE any page/iframe/worker executes or loads resources
@@ -1981,9 +2058,11 @@ export class HostBrowserManager {
         waitForDebuggerOnStart: true,
         flatten: true,
       });
+      this.assertStartGeneration(generation);
 
       // Ensure at least the initial page target is attached & fenced
       await this.ensureInitialTargetsAttached();
+      this.assertStartGeneration(generation);
 
       if (!this.activeTabId || !this.tabs.has(this.activeTabId)) {
         const firstTab = this.tabs.keys().next().value as string | undefined;
@@ -1993,31 +2072,65 @@ export class HostBrowserManager {
       // If any frame subscribers connected before lazy start, kick off screencast now
       if (this.frameSubscribers.size > 0 && this.activeTabId) {
         await this.syncScreencast();
+        this.assertStartGeneration(generation);
       }
       this.touchActivity();
       this.emitState();
     } catch (err) {
-      await this.stop().catch(() => undefined);
+      if (ws) {
+        if (this.ws === ws) {
+          this.browser = null;
+          this.cleanupDisconnectedState();
+        }
+        try {
+          ws.close();
+        } catch {
+          // Ignore
+        }
+      } else if (this.browser === launched) {
+        this.browser = null;
+        this.cleanupDisconnectedState();
+      }
+      if (!launchedStoppedByDisconnect) {
+        await launched.stop(this.pendingStopGraceMs).catch(() => undefined);
+      } else if (this.disconnectCleanupPromise) {
+        await this.disconnectCleanupPromise.catch(() => undefined);
+      }
       throw err;
     }
   }
 
   private connectWebSocket(wsUrl: string): Promise<WebSocket> {
     return new Promise<WebSocket>((resolve, reject) => {
-      const ws = new WebSocket(wsUrl, {
+      const ws = this.webSocketFactory(wsUrl, {
         handshakeTimeout: Math.min(10_000, this.startupTimeoutMs),
         perMessageDeflate: false,
       });
-      const onOpen = () => {
+      const cleanup = () => {
+        ws.off('open', onOpen);
         ws.off('error', onError);
+        ws.off('close', onClose);
+      };
+      const onOpen = () => {
+        cleanup();
         resolve(ws);
       };
       const onError = (err: Error) => {
-        ws.off('open', onOpen);
+        cleanup();
+        ws.on('error', () => undefined);
         reject(new Error(`CDP WebSocket connection failed (${wsUrl}): ${err.message}`));
+      };
+      const onClose = (code: number, reason: Buffer) => {
+        cleanup();
+        ws.on('error', () => undefined);
+        const reasonText = reason?.length ? ` (${reason.toString('utf8')})` : '';
+        reject(
+          new Error(`CDP WebSocket closed before open (${wsUrl}): code=${code}${reasonText}`),
+        );
       };
       ws.once('open', onOpen);
       ws.once('error', onError);
+      ws.once('close', onClose);
     });
   }
 
@@ -2097,6 +2210,8 @@ export class HostBrowserManager {
     this.sessionToTarget.clear();
     this.sessionReady.clear();
     this.tabViewportSig.clear();
+    this.targetColorScheme.clear();
+    this.graphicsCapabilitiesCache = null;
     this.lastViewportResizeAt = 0;
     this.lastWindowBoundsSig = '';
     this.screencastSelfHealState = { key: '', count: 0 };
@@ -2267,6 +2382,8 @@ export class HostBrowserManager {
     this.diagnostics.deleteTarget(targetId);
     this.offscreenProbeTargets.delete(targetId);
     this.closingTargets.delete(targetId);
+    this.tabViewportSig.delete(targetId);
+    this.targetColorScheme.delete(targetId);
 
     const sid = this.targetToSession.get(targetId);
     if (sid) {
@@ -2470,6 +2587,8 @@ export class HostBrowserManager {
       captureScreenshot?: boolean;
       captureFrames?: number;
       frameDelayMs?: number;
+      measureFps?: boolean;
+      screenshotFormat?: 'jpeg' | 'png';
       actions?: ReadonlyArray<{
         type: 'eval' | 'click' | 'type' | 'wait';
         selector?: string;
@@ -2497,8 +2616,9 @@ export class HostBrowserManager {
     const width = Math.max(320, Math.min(2560, Math.round(options?.width ?? 1280)));
     const height = Math.max(320, Math.min(1800, Math.round(options?.height ?? 800)));
     const theme = options?.theme;
+    const measureFps = options?.measureFps !== false;
 
-    interface InspectMetrics {
+    interface InspectEvalResult {
       readyState: string;
       visibleTextLength: number;
       visualElementCount: number;
@@ -2506,7 +2626,265 @@ export class HostBrowserManager {
       brokenImages: string[];
       horizontalOverflow: boolean;
       zeroSizeVisuals: number;
+      canvasCount?: number;
+      nonBlankCanvasCount?: number;
+      webgpuAvailable?: boolean;
+      webglAvailable?: boolean;
+      measuredFps?: number;
     }
+
+    const evaluateCombinedInspect = async (
+      sessionId: string,
+      evalOpts: {
+        remainingMs: number;
+        applyTheme: 'light' | 'dark' | undefined;
+        allowBlankWait: boolean;
+      },
+    ): Promise<InspectEvalResult | null> => {
+      const cachedCaps = this.graphicsCapabilitiesCache;
+      const needCapabilityProbe = cachedCaps === null;
+      const blankWaitMs = evalOpts.allowBlankWait
+        ? Math.max(0, Math.min(300, Math.round(evalOpts.remainingMs - 150)))
+        : 0;
+      const loadWaitMs = Math.max(0, Math.min(1_200, Math.round(evalOpts.remainingMs)));
+      const rpcTimeoutMs = Math.max(1_500, Math.min(4_000, loadWaitMs + blankWaitMs + 800));
+      const themeLiteral =
+        evalOpts.applyTheme === 'light' || evalOpts.applyTheme === 'dark'
+          ? JSON.stringify(evalOpts.applyTheme)
+          : 'null';
+
+      const evalRes = (await this.sendRaw(
+        'Runtime.evaluate',
+        {
+          expression: `(() => new Promise((resolve) => {
+            const themeVal = ${themeLiteral};
+            if (themeVal && document.documentElement) {
+              document.documentElement.dataset.theme = themeVal;
+            }
+            const sampleDom = () => {
+              const body = document.body;
+              const txt = String(body ? (body.innerText || body.textContent || '') : '').replace(/\\s+/g, ' ').trim();
+              const visEls = Array.from(document.querySelectorAll('canvas, svg, img, video, iframe, table, button, input, select'));
+              const imgs = Array.from(document.querySelectorAll('img'));
+              const brokenImages = imgs
+                .filter((im) => im.complete && im.naturalWidth === 0 && im.getAttribute('src'))
+                .map((im) => String(im.getAttribute('src') || '').slice(0, 140))
+                .slice(0, 10);
+              const zeroSizeVisuals = Array.from(document.querySelectorAll('canvas, svg')).filter((el) => {
+                const r = el.getBoundingClientRect();
+                return r.width <= 0 || r.height <= 0;
+              }).length;
+              const docEl = document.documentElement;
+              const overflow = Boolean(docEl && docEl.scrollWidth > (window.innerWidth || ${width}) + 4);
+              const rect = body && typeof body.getBoundingClientRect === 'function' ? body.getBoundingClientRect() : { height: 0 };
+              return {
+                readyState: document.readyState || 'loading',
+                visibleTextLength: txt.length,
+                visualElementCount: visEls.length,
+                bodyHeight: Math.round(Math.max(rect.height || 0, docEl?.scrollHeight || 0)),
+                brokenImages,
+                horizontalOverflow: overflow,
+                zeroSizeVisuals,
+              };
+            };
+            const finishWithGraphics = (domMetrics) => {
+              const canvases = Array.from(document.querySelectorAll('canvas'));
+              let webgpuAvailable;
+              let webglAvailable;
+              if (${needCapabilityProbe ? 'true' : 'false'}) {
+                webgpuAvailable = Boolean(typeof navigator !== 'undefined' && 'gpu' in navigator && navigator.gpu);
+                webglAvailable = false;
+                try {
+                  const probe = document.createElement('canvas');
+                  webglAvailable = Boolean(probe.getContext('webgl2') || probe.getContext('webgl'));
+                } catch (_) {}
+              }
+              const capFields = ${needCapabilityProbe ? 'true' : 'false'}
+                ? { webgpuAvailable, webglAvailable }
+                : {};
+              if (canvases.length === 0) {
+                resolve({ ...domMetrics, canvasCount: 0, nonBlankCanvasCount: 0, ...capFields });
+                return;
+              }
+              const sampleCanvases = () => {
+                let nonBlank = 0;
+                const tmp = document.createElement('canvas');
+                tmp.width = 24;
+                tmp.height = 24;
+                const tctx = tmp.getContext('2d', { willReadFrequently: true });
+                for (const c of canvases) {
+                  const r = c.getBoundingClientRect();
+                  if (r.width <= 0 || r.height <= 0 || c.width <= 0 || c.height <= 0) continue;
+                  let painted = false;
+                  if (tctx) {
+                    try {
+                      tctx.clearRect(0, 0, 24, 24);
+                      tctx.drawImage(c, 0, 0, 24, 24);
+                      const data = tctx.getImageData(0, 0, 24, 24).data;
+                      const firstR = data[0], firstG = data[1], firstB = data[2];
+                      let hasAlpha = false, hasVariance = false;
+                      for (let i = 0; i < data.length; i += 4) {
+                        if (data[i + 3] > 0) hasAlpha = true;
+                        if (Math.abs(data[i] - firstR) > 3 || Math.abs(data[i + 1] - firstG) > 3 || Math.abs(data[i + 2] - firstB) > 3) {
+                          hasVariance = true;
+                          break;
+                        }
+                      }
+                      if (hasAlpha && hasVariance) painted = true;
+                    } catch (_) {}
+                  }
+                  if (painted) nonBlank += 1;
+                }
+                return nonBlank;
+              };
+              if (!${measureFps ? 'true' : 'false'}) {
+                if (typeof requestAnimationFrame === 'function') {
+                  requestAnimationFrame(() => {
+                    resolve({
+                      ...domMetrics,
+                      canvasCount: canvases.length,
+                      nonBlankCanvasCount: sampleCanvases(),
+                      ...capFields,
+                    });
+                  });
+                } else {
+                  resolve({
+                    ...domMetrics,
+                    canvasCount: canvases.length,
+                    nonBlankCanvasCount: sampleCanvases(),
+                    ...capFields,
+                  });
+                }
+                return;
+              }
+              const t0 = performance.now();
+              let frames = 0;
+              let done = false;
+              const completeCanvas = () => {
+                if (done) return;
+                done = true;
+                clearTimeout(fpsGuard);
+                const elapsed = performance.now() - t0;
+                const fps = frames > 0 && elapsed > 10 ? Math.round((frames * 1000) / elapsed) : undefined;
+                resolve({
+                  ...domMetrics,
+                  canvasCount: canvases.length,
+                  nonBlankCanvasCount: sampleCanvases(),
+                  ...capFields,
+                  ...(fps !== undefined ? { measuredFps: fps } : {}),
+                });
+              };
+              const fpsGuard = setTimeout(completeCanvas, document.hidden ? 30 : 260);
+              const tick = () => {
+                if (done) return;
+                frames += 1;
+                const elapsed = performance.now() - t0;
+                if (frames >= 6 || elapsed >= 220) {
+                  completeCanvas();
+                  return;
+                }
+                requestAnimationFrame(tick);
+              };
+              if (typeof requestAnimationFrame === 'function') {
+                requestAnimationFrame(tick);
+              } else {
+                completeCanvas();
+              }
+            };
+            const afterFrame = (cb) => {
+              if (!document.hidden && typeof requestAnimationFrame === 'function') {
+                let ran = false;
+                const run = () => {
+                  if (ran) return;
+                  ran = true;
+                  clearTimeout(guard);
+                  cb();
+                };
+                const guard = setTimeout(run, 32);
+                requestAnimationFrame(run);
+              } else {
+                cb();
+              }
+            };
+            const runSample = () => {
+              afterFrame(() => {
+                const initial = sampleDom();
+                const maxWait = ${blankWaitMs};
+                if (
+                  initial.readyState === 'complete' &&
+                  initial.visibleTextLength === 0 &&
+                  initial.visualElementCount === 0 &&
+                  maxWait > 0 &&
+                  typeof MutationObserver === 'function'
+                ) {
+                  const targetNode = document.body || document.documentElement;
+                  if (targetNode) {
+                    let settled = false;
+                    let obs = null;
+                    const finalize = (m) => {
+                      if (settled) return;
+                      settled = true;
+                      clearTimeout(obsTimer);
+                      if (obs) {
+                        try { obs.disconnect(); } catch (_) {}
+                      }
+                      finishWithGraphics(m);
+                    };
+                    const obsTimer = setTimeout(() => {
+                      finalize(sampleDom());
+                    }, maxWait);
+                    obs = new MutationObserver(() => {
+                      const next = sampleDom();
+                      if (next.visibleTextLength > 0 || next.visualElementCount > 0) {
+                        finalize(next);
+                      }
+                    });
+                    try {
+                      obs.observe(targetNode, { childList: true, subtree: true, characterData: true });
+                      return;
+                    } catch (_) {
+                      clearTimeout(obsTimer);
+                    }
+                  }
+                }
+                finishWithGraphics(initial);
+              });
+            };
+            if (document.readyState === 'complete' || ${loadWaitMs} <= 0) {
+              runSample();
+            } else {
+              let readyDone = false;
+              const onReady = () => {
+                if (readyDone) return;
+                readyDone = true;
+                clearTimeout(readyTimer);
+                window.removeEventListener('load', onReady);
+                runSample();
+              };
+              const readyTimer = setTimeout(onReady, ${loadWaitMs});
+              window.addEventListener('load', onReady, { once: true });
+            }
+          }))()`,
+          returnByValue: true,
+          awaitPromise: true,
+        },
+        sessionId,
+        rpcTimeoutMs,
+      ).catch(() => null)) as { result?: { value?: InspectEvalResult } } | null;
+
+      const val = evalRes?.result?.value ?? null;
+      if (
+        val &&
+        typeof val.webglAvailable === 'boolean' &&
+        typeof val.webgpuAvailable === 'boolean'
+      ) {
+        this.graphicsCapabilitiesCache = {
+          webglAvailable: val.webglAvailable,
+          webgpuAvailable: val.webgpuAvailable,
+        };
+      }
+      return val;
+    };
 
     return this.withOffscreenProbeTarget<OffscreenPageVerificationResult>(
       {
@@ -2522,338 +2900,325 @@ export class HostBrowserManager {
         }),
       },
       async ({ targetId, sessionId }) => {
-        await this.sendRaw(
-          'Emulation.setDeviceMetricsOverride',
-          { width, height, deviceScaleFactor: 1, mobile: width <= 480 },
-          sessionId,
-          1_500,
-        ).catch(() => undefined);
+        const timeoutMs = Math.max(400, Math.min(8_000, Math.round(options?.timeoutMs ?? 2_200)));
+        const deadline = Date.now() + timeoutMs;
+        const mobile = width <= 480;
+        const desiredViewportSig = `${width}x${height}@1`;
 
-      if (theme === 'light' || theme === 'dark') {
-        await this.sendRaw(
-          'Emulation.setEmulatedMedia',
-          { features: [{ name: 'prefers-color-scheme', value: theme }] },
-          sessionId,
-          1_500,
-        ).catch(() => undefined);
-      }
+        // Clear any stale about:blank load marker before arming the event-driven load waiter.
+        this.offscreenLoadedTargets.delete(targetId);
+        const loadWaitPromise = this.waitForOffscreenTargetLoad(targetId, timeoutMs);
 
-      await this.sendRaw('Page.navigate', { url: urlCheck.url }, sessionId, 3_000);
+        let waitOutcome: 'load' | 'stopped' | 'destroyed' | 'disconnected' | 'timeout' = 'load';
+        try {
+          // Pipeline only non-redundant emulation overrides together with Page.navigate.
+          const setupAndNavCalls: Promise<unknown>[] = [];
+          if (mobile || this.tabViewportSig.get(targetId) !== desiredViewportSig) {
+            setupAndNavCalls.push(
+              this.sendRaw(
+                'Emulation.setDeviceMetricsOverride',
+                { width, height, deviceScaleFactor: 1, mobile },
+                sessionId,
+                1_500,
+              )
+                .then(() => {
+                  if (!mobile) {
+                    this.tabViewportSig.set(targetId, desiredViewportSig);
+                  } else {
+                    this.tabViewportSig.delete(targetId);
+                  }
+                })
+                .catch(() => undefined),
+            );
+          }
 
-      const timeoutMs = Math.max(400, Math.min(8_000, Math.round(options?.timeoutMs ?? 2_200)));
-      const deadline = Date.now() + timeoutMs;
-      let metrics: InspectMetrics | null = null;
-
-      while (Date.now() < deadline) {
-        const evalRes = (await this.sendRaw(
-          'Runtime.evaluate',
-          {
-            expression: `(() => new Promise((resolve) => {
-              const sample = () => {
-                const body = document.body;
-                const txt = String(body ? (body.innerText || body.textContent || '') : '').replace(/\\s+/g, ' ').trim();
-                const visEls = Array.from(document.querySelectorAll('canvas, svg, img, video, iframe, table, button, input, select'));
-                const imgs = Array.from(document.querySelectorAll('img'));
-                const brokenImages = imgs
-                  .filter((im) => im.complete && im.naturalWidth === 0 && im.getAttribute('src'))
-                  .map((im) => String(im.getAttribute('src') || '').slice(0, 140))
-                  .slice(0, 10);
-                const zeroSizeVisuals = Array.from(document.querySelectorAll('canvas, svg')).filter((el) => {
-                  const r = el.getBoundingClientRect();
-                  return r.width <= 0 || r.height <= 0;
-                }).length;
-                const docEl = document.documentElement;
-                const overflow = Boolean(docEl && docEl.scrollWidth > (window.innerWidth || ${width}) + 4);
-                const rect = body && typeof body.getBoundingClientRect === 'function' ? body.getBoundingClientRect() : { height: 0 };
-                resolve({
-                  readyState: document.readyState || 'loading',
-                  visibleTextLength: txt.length,
-                  visualElementCount: visEls.length,
-                  bodyHeight: Math.round(Math.max(rect.height || 0, docEl?.scrollHeight || 0)),
-                  brokenImages,
-                  horizontalOverflow: overflow,
-                  zeroSizeVisuals,
-                });
-              };
-              if (document.readyState === 'complete') requestAnimationFrame(() => sample());
-              else sample();
-            }))()`,
-            returnByValue: true,
-            awaitPromise: true,
-          },
-          sessionId,
-          2_000,
-        ).catch(() => null)) as { result?: { value?: InspectMetrics } } | null;
-
-        const nextVal = evalRes?.result?.value;
-        if (nextVal) {
-          metrics = nextVal;
           if (
-            nextVal.readyState === 'complete' &&
-            (nextVal.visibleTextLength > 0 || nextVal.visualElementCount > 0 || Date.now() + 180 >= deadline)
+            (theme === 'light' || theme === 'dark') &&
+            this.targetColorScheme.get(targetId) !== theme
           ) {
-            break;
+            setupAndNavCalls.push(
+              this.sendRaw(
+                'Emulation.setEmulatedMedia',
+                { features: [{ name: 'prefers-color-scheme', value: theme }] },
+                sessionId,
+                1_500,
+              )
+                .then(() => {
+                  this.targetColorScheme.set(targetId, theme);
+                })
+                .catch(() => undefined),
+            );
           }
+
+          const navPromise = this.sendRaw('Page.navigate', { url: urlCheck.url }, sessionId, 3_000);
+          setupAndNavCalls.push(navPromise);
+          await Promise.all(setupAndNavCalls);
+
+          const navRes = (await navPromise) as { frameId?: string } | undefined;
+          if (typeof navRes?.frameId === 'string' && !this.offscreenProbeMainFrames.has(targetId)) {
+            this.offscreenProbeMainFrames.set(targetId, navRes.frameId);
+          }
+
+          waitOutcome = await loadWaitPromise;
+        } finally {
+          this.clearOffscreenLoadWaiter(targetId);
         }
-        await new Promise((r) => setTimeout(r, 90));
-      }
 
-      if (theme === 'light' || theme === 'dark') {
-        await this.sendRaw(
-          'Runtime.evaluate',
-          { expression: `document.documentElement.dataset.theme = ${JSON.stringify(theme)};` },
-          sessionId,
-          1_000,
-        ).catch(() => undefined);
-      }
+        const hasActions = Array.isArray(options?.actions) && options.actions.length > 0;
+        const actionResults: NonNullable<OffscreenPageVerificationResult['actionResults']> = [];
+        let evalMetrics: InspectEvalResult | null = null;
 
-      // Run optional interactive REPL actions (`eval`, `click`, `type`, `wait`)
-      const actionResults: NonNullable<OffscreenPageVerificationResult['actionResults']> = [];
-      if (Array.isArray(options?.actions) && options.actions.length > 0) {
-        for (const step of options.actions.slice(0, 12)) {
-          if (step.type === 'wait') {
-            const ms = Math.max(10, Math.min(2_000, Math.round(step.ms ?? 150)));
-            await new Promise((r) => setTimeout(r, ms));
-            actionResults.push({ action: `wait(${ms}ms)`, ok: true });
-            continue;
-          }
-          if (step.type === 'eval' && typeof step.expression === 'string') {
-            const res = (await this.sendRaw(
-              'Runtime.evaluate',
-              { expression: step.expression, returnByValue: true, awaitPromise: true },
-              sessionId,
-              2_500,
-            ).catch((err) => ({ exceptionDetails: { text: String(err) } }))) as {
-              result?: { value?: unknown };
-              exceptionDetails?: { text?: string; exception?: { description?: string } };
-            };
-            if (res.exceptionDetails) {
-              actionResults.push({
-                action: 'eval',
-                ok: false,
-                error: redactSecretText(
-                  res.exceptionDetails.exception?.description || res.exceptionDetails.text || 'Eval failed',
-                ).slice(0, 240),
-              });
-            } else {
-              actionResults.push({ action: 'eval', ok: true, value: res.result?.value });
+        if (waitOutcome !== 'destroyed' && waitOutcome !== 'disconnected') {
+          if (hasActions) {
+            const steps = options!.actions!.slice(0, 12);
+            let themeAppliedBeforeActions = !(theme === 'light' || theme === 'dark');
+            const firstStep = steps[0];
+            if (
+              !themeAppliedBeforeActions &&
+              firstStep &&
+              firstStep.type !== 'click' &&
+              firstStep.type !== 'type'
+            ) {
+              await this.sendRaw(
+                'Runtime.evaluate',
+                {
+                  expression: `if (document.documentElement) document.documentElement.dataset.theme = ${JSON.stringify(theme)};`,
+                },
+                sessionId,
+                1_000,
+              ).catch(() => undefined);
+              themeAppliedBeforeActions = true;
             }
-            continue;
-          }
-          if (step.type === 'click' && typeof step.selector === 'string') {
-            const expr = `(() => { const el = document.querySelector(${JSON.stringify(step.selector)}); if (!el) return { ok: false, error: 'Element not found' }; el.click(); return { ok: true }; })()`;
-            const res = (await this.sendRaw(
-              'Runtime.evaluate',
-              { expression: expr, returnByValue: true },
-              sessionId,
-              1_500,
-            ).catch(() => null)) as { result?: { value?: { ok?: boolean; error?: string } } } | null;
-            actionResults.push({
-              action: `click(${step.selector})`,
-              ok: Boolean(res?.result?.value?.ok),
-              ...(res?.result?.value?.error ? { error: res.result.value.error } : {}),
-            });
-            continue;
-          }
-          if (step.type === 'type' && typeof step.selector === 'string') {
-            const expr = `(() => { const el = document.querySelector(${JSON.stringify(step.selector)}); if (!el) return { ok: false, error: 'Element not found' }; el.focus(); if ('value' in el) { el.value = ${JSON.stringify(step.text ?? '')}; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); } return { ok: true }; })()`;
-            const res = (await this.sendRaw(
-              'Runtime.evaluate',
-              { expression: expr, returnByValue: true },
-              sessionId,
-              1_500,
-            ).catch(() => null)) as { result?: { value?: { ok?: boolean; error?: string } } } | null;
-            actionResults.push({
-              action: `type(${step.selector})`,
-              ok: Boolean(res?.result?.value?.ok),
-              ...(res?.result?.value?.error ? { error: res.result.value.error } : {}),
-            });
-          }
-        }
-      }
 
-      await new Promise((r) => setTimeout(r, 80));
-
-      interface GraphicsProbeMetrics {
-        canvasCount: number;
-        nonBlankCanvasCount: number;
-        webgpuAvailable: boolean;
-        webglAvailable: boolean;
-        measuredFps?: number;
-      }
-
-      const gfxEval = (await this.sendRaw(
-        'Runtime.evaluate',
-        {
-          expression: `(() => new Promise((resolve) => {
-            const canvases = Array.from(document.querySelectorAll('canvas'));
-            const webgpuAvailable = Boolean(typeof navigator !== 'undefined' && 'gpu' in navigator && navigator.gpu);
-            let webglAvailable = false;
-            try {
-              const probe = document.createElement('canvas');
-              webglAvailable = Boolean(probe.getContext('webgl2') || probe.getContext('webgl'));
-            } catch (_) {}
-            const sampleCanvases = () => {
-              let nonBlank = 0;
-              const tmp = document.createElement('canvas');
-              tmp.width = 24;
-              tmp.height = 24;
-              const tctx = tmp.getContext('2d', { willReadFrequently: true });
-              for (const c of canvases) {
-                const r = c.getBoundingClientRect();
-                if (r.width <= 0 || r.height <= 0 || c.width <= 0 || c.height <= 0) continue;
-                let painted = false;
-                if (tctx) {
-                  try {
-                    tctx.clearRect(0, 0, 24, 24);
-                    tctx.drawImage(c, 0, 0, 24, 24);
-                    const data = tctx.getImageData(0, 0, 24, 24).data;
-                    let firstR = data[0], firstG = data[1], firstB = data[2], firstA = data[3];
-                    let hasAlpha = false, hasVariance = false;
-                    for (let i = 0; i < data.length; i += 4) {
-                      if (data[i + 3] > 0) hasAlpha = true;
-                      if (Math.abs(data[i] - firstR) > 3 || Math.abs(data[i + 1] - firstG) > 3 || Math.abs(data[i + 2] - firstB) > 3) {
-                        hasVariance = true;
-                        break;
-                      }
-                    }
-                    if (hasAlpha && hasVariance) painted = true;
-                  } catch (_) {}
+            // Run optional interactive REPL actions (`eval`, `click`, `type`, `wait`)
+            for (const step of steps) {
+              if (step.type === 'wait') {
+                const ms = Math.max(10, Math.min(2_000, Math.round(step.ms ?? 150)));
+                await new Promise((r) => setTimeout(r, ms));
+                actionResults.push({ action: `wait(${ms}ms)`, ok: true });
+                continue;
+              }
+              if (step.type === 'eval' && typeof step.expression === 'string') {
+                const res = (await this.sendRaw(
+                  'Runtime.evaluate',
+                  { expression: step.expression, returnByValue: true, awaitPromise: true },
+                  sessionId,
+                  2_500,
+                ).catch((err) => ({ exceptionDetails: { text: String(err) } }))) as {
+                  result?: { value?: unknown };
+                  exceptionDetails?: { text?: string; exception?: { description?: string } };
+                };
+                if (res.exceptionDetails) {
+                  actionResults.push({
+                    action: 'eval',
+                    ok: false,
+                    error: redactSecretText(
+                      res.exceptionDetails.exception?.description ||
+                        res.exceptionDetails.text ||
+                        'Eval failed',
+                    ).slice(0, 240),
+                  });
+                } else {
+                  actionResults.push({ action: 'eval', ok: true, value: res.result?.value });
                 }
-                if (painted) nonBlank += 1;
+                continue;
               }
-              return nonBlank;
-            };
-            if (canvases.length === 0) {
-              resolve({ canvasCount: 0, nonBlankCanvasCount: 0, webgpuAvailable, webglAvailable });
-              return;
-            }
-            const t0 = performance.now();
-            let frames = 0;
-            const tick = () => {
-              frames += 1;
-              const elapsed = performance.now() - t0;
-              if (frames >= 6 || elapsed >= 220) {
-                const fps = elapsed > 10 ? Math.round((frames * 1000) / elapsed) : undefined;
-                resolve({
-                  canvasCount: canvases.length,
-                  nonBlankCanvasCount: sampleCanvases(),
-                  webgpuAvailable,
-                  webglAvailable,
-                  ...(fps ? { measuredFps: fps } : {}),
+              if (step.type === 'click' && typeof step.selector === 'string') {
+                const themePrefix = !themeAppliedBeforeActions
+                  ? `if (document.documentElement) document.documentElement.dataset.theme = ${JSON.stringify(theme)}; `
+                  : '';
+                themeAppliedBeforeActions = true;
+                const expr = `(() => { ${themePrefix}const el = document.querySelector(${JSON.stringify(step.selector)}); if (!el) return { ok: false, error: 'Element not found' }; el.click(); return { ok: true }; })()`;
+                const res = (await this.sendRaw(
+                  'Runtime.evaluate',
+                  { expression: expr, returnByValue: true },
+                  sessionId,
+                  1_500,
+                ).catch(() => null)) as { result?: { value?: { ok?: boolean; error?: string } } } | null;
+                actionResults.push({
+                  action: `click(${step.selector})`,
+                  ok: Boolean(res?.result?.value?.ok),
+                  ...(res?.result?.value?.error ? { error: res.result.value.error } : {}),
                 });
-                return;
+                continue;
               }
-              requestAnimationFrame(tick);
-            };
-            requestAnimationFrame(tick);
-          }))()`,
-          returnByValue: true,
-          awaitPromise: true,
-        },
-        sessionId,
-        2_000,
-      ).catch(() => null)) as { result?: { value?: GraphicsProbeMetrics } } | null;
-      const gfxMetrics = gfxEval?.result?.value;
-
-      const requestedFrames =
-        typeof options?.captureFrames === 'number' && Number.isFinite(options.captureFrames)
-          ? Math.max(0, Math.min(4, Math.round(options.captureFrames)))
-          : 0;
-      const totalShots = Math.max(options?.captureScreenshot ? 1 : 0, requestedFrames);
-      const frameDelayMs =
-        typeof options?.frameDelayMs === 'number' && Number.isFinite(options.frameDelayMs)
-          ? Math.max(60, Math.min(2_000, Math.round(options.frameDelayMs)))
-          : 250;
-
-      let screenshotBase64: string | undefined;
-      const extraScreenshotsBase64: string[] = [];
-      for (let shotIdx = 0; shotIdx < totalShots; shotIdx += 1) {
-        if (shotIdx > 0) {
-          await new Promise((r) => setTimeout(r, frameDelayMs));
-        }
-        const cap = (await this.sendRaw(
-          'Page.captureScreenshot',
-          {
-            format: 'png',
-            fromSurface: true,
-          },
-          sessionId,
-          2_500,
-        ).catch(() => null)) as { data?: string } | null;
-        if (typeof cap?.data === 'string' && cap.data.length > 0) {
-          if (shotIdx === 0) screenshotBase64 = cap.data;
-          else extraScreenshotsBase64.push(cap.data);
-        }
-      }
-
-      const consoleDiag = this.diagnostics.getConsoleLogs(targetId, { level: 'error', limit: 30 });
-      const exceptions = consoleDiag.entries
-        .filter((e) => e.level === 'exception')
-        .map((e) => redactSecretText(e.text).slice(0, 240))
-        .filter(Boolean);
-      const consoleErrors = consoleDiag.entries
-        .filter((e) => e.level === 'error')
-        .map((e) => redactSecretText(e.text).slice(0, 240))
-        .filter(Boolean);
-      const netDiag = this.diagnostics.getNetworkLogs(targetId, { failedOnly: true, limit: 20 });
-      const failedRequests = netDiag.entries.map((e) => ({
-        url: redactSecretText(e.url).slice(0, 200),
-        ...(e.status !== undefined ? { status: e.status } : {}),
-        ...(e.errorText ? { errorText: redactSecretText(e.errorText).slice(0, 120) } : {}),
-      }));
-
-      const visibleTextLength = metrics?.visibleTextLength ?? 0;
-      const visualElementCount = metrics?.visualElementCount ?? 0;
-      const bodyHeight = metrics?.bodyHeight ?? 0;
-      const brokenImages = metrics?.brokenImages ?? [];
-      const horizontalOverflow = Boolean(metrics?.horizontalOverflow);
-      const zeroSizeVisuals = metrics?.zeroSizeVisuals ?? 0;
-
-      const reasons: string[] = [];
-      if (exceptions.length > 0) {
-        reasons.push(`Uncaught JS exception: ${exceptions.slice(0, 2).join(' | ')}`);
-      }
-      if (metrics?.readyState === 'complete' && visibleTextLength === 0 && visualElementCount === 0) {
-        reasons.push('Page rendered completely blank (0 visible text and 0 visual elements).');
-      }
-      if (brokenImages.length > 0) {
-        reasons.push(`Broken images (${brokenImages.length}): ${brokenImages.slice(0, 2).join(', ')}`);
-      }
-
-      return {
-        ok: reasons.length === 0,
-        exceptions,
-        consoleErrors,
-        failedRequests,
-        brokenImages,
-        horizontalOverflow,
-        zeroSizeVisuals,
-        visibleTextLength,
-        visualElementCount,
-        bodyHeight,
-        width,
-        ...(theme ? { theme } : {}),
-        ...(gfxMetrics
-          ? {
-              canvasCount: gfxMetrics.canvasCount,
-              nonBlankCanvasCount: gfxMetrics.nonBlankCanvasCount,
-              webgpuAvailable: gfxMetrics.webgpuAvailable,
-              webglAvailable: gfxMetrics.webglAvailable,
-              ...(gfxMetrics.measuredFps !== undefined
-                ? { measuredFps: gfxMetrics.measuredFps }
-                : {}),
+              if (step.type === 'type' && typeof step.selector === 'string') {
+                const themePrefix = !themeAppliedBeforeActions
+                  ? `if (document.documentElement) document.documentElement.dataset.theme = ${JSON.stringify(theme)}; `
+                  : '';
+                themeAppliedBeforeActions = true;
+                const expr = `(() => { ${themePrefix}const el = document.querySelector(${JSON.stringify(step.selector)}); if (!el) return { ok: false, error: 'Element not found' }; el.focus(); if ('value' in el) { el.value = ${JSON.stringify(step.text ?? '')}; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); } return { ok: true }; })()`;
+                const res = (await this.sendRaw(
+                  'Runtime.evaluate',
+                  { expression: expr, returnByValue: true },
+                  sessionId,
+                  1_500,
+                ).catch(() => null)) as { result?: { value?: { ok?: boolean; error?: string } } } | null;
+                actionResults.push({
+                  action: `type(${step.selector})`,
+                  ok: Boolean(res?.result?.value?.ok),
+                  ...(res?.result?.value?.error ? { error: res.result.value.error } : {}),
+                });
+              }
             }
-          : {}),
-        ...(screenshotBase64 ? { screenshotBase64 } : {}),
-        ...(extraScreenshotsBase64.length > 0 ? { extraScreenshotsBase64 } : {}),
-        ...(actionResults.length > 0 ? { actionResults } : {}),
-        ...(reasons.length > 0 ? { reason: reasons.join('; ') } : {}),
-      };
-    });
+
+            // Short settle delay only after interactive actions so DOM updates & paints finish.
+            await new Promise((r) => setTimeout(r, 80));
+
+            evalMetrics = await evaluateCombinedInspect(sessionId, {
+              remainingMs: Math.max(250, deadline - Date.now()),
+              applyTheme: theme,
+              allowBlankWait: false,
+            });
+          } else {
+            evalMetrics = await evaluateCombinedInspect(sessionId, {
+              remainingMs: Math.max(250, deadline - Date.now()),
+              applyTheme: theme,
+              allowBlankWait: true,
+            });
+          }
+        }
+
+        const metrics = evalMetrics;
+        const cachedCaps = this.graphicsCapabilitiesCache;
+        const hasGfx =
+          metrics !== null &&
+          (typeof metrics.canvasCount === 'number' ||
+            (typeof metrics.webglAvailable === 'boolean' &&
+              typeof metrics.webgpuAvailable === 'boolean'));
+        const gfxMetrics = hasGfx
+          ? {
+              canvasCount: metrics!.canvasCount ?? 0,
+              nonBlankCanvasCount: metrics!.nonBlankCanvasCount ?? 0,
+              webgpuAvailable: metrics!.webgpuAvailable ?? cachedCaps?.webgpuAvailable ?? false,
+              webglAvailable: metrics!.webglAvailable ?? cachedCaps?.webglAvailable ?? false,
+              ...(metrics!.measuredFps !== undefined ? { measuredFps: metrics!.measuredFps } : {}),
+            }
+          : undefined;
+
+        const requestedFrames =
+          typeof options?.captureFrames === 'number' && Number.isFinite(options.captureFrames)
+            ? Math.max(0, Math.min(4, Math.round(options.captureFrames)))
+            : 0;
+        const totalShots =
+          waitOutcome === 'destroyed' || waitOutcome === 'disconnected'
+            ? 0
+            : Math.max(options?.captureScreenshot ? 1 : 0, requestedFrames);
+        const frameDelayMs =
+          typeof options?.frameDelayMs === 'number' && Number.isFinite(options.frameDelayMs)
+            ? Math.max(60, Math.min(2_000, Math.round(options.frameDelayMs)))
+            : 250;
+
+        const screenshotFormat: 'jpeg' | 'png' =
+          options?.screenshotFormat === 'png' ? 'png' : 'jpeg';
+        const screenshotMimeType: 'image/jpeg' | 'image/png' =
+          screenshotFormat === 'png' ? 'image/png' : 'image/jpeg';
+
+        let screenshotBase64: string | undefined;
+        const extraScreenshotsBase64: string[] = [];
+        for (let shotIdx = 0; shotIdx < totalShots; shotIdx += 1) {
+          if (shotIdx > 0) {
+            await new Promise((r) => setTimeout(r, frameDelayMs));
+          }
+          const cap = (await this.sendRaw(
+            'Page.captureScreenshot',
+            screenshotFormat === 'jpeg'
+              ? {
+                  format: 'jpeg',
+                  quality: 82,
+                  fromSurface: true,
+                }
+              : {
+                  format: 'png',
+                  fromSurface: true,
+                },
+            sessionId,
+            2_500,
+          ).catch(() => null)) as { data?: string } | null;
+          if (typeof cap?.data === 'string' && cap.data.length > 0) {
+            if (shotIdx === 0) screenshotBase64 = cap.data;
+            else extraScreenshotsBase64.push(cap.data);
+          }
+        }
+
+        const consoleDiag = this.diagnostics.getConsoleLogs(targetId, { level: 'error', limit: 30 });
+        const exceptions = consoleDiag.entries
+          .filter((e) => e.level === 'exception')
+          .map((e) => redactSecretText(e.text).slice(0, 240))
+          .filter(Boolean);
+        const consoleErrors = consoleDiag.entries
+          .filter((e) => e.level === 'error')
+          .map((e) => redactSecretText(e.text).slice(0, 240))
+          .filter(Boolean);
+        const netDiag = this.diagnostics.getNetworkLogs(targetId, { failedOnly: true, limit: 20 });
+        const failedRequests = netDiag.entries.map((e) => ({
+          url: redactSecretText(e.url).slice(0, 200),
+          ...(e.status !== undefined ? { status: e.status } : {}),
+          ...(e.errorText ? { errorText: redactSecretText(e.errorText).slice(0, 120) } : {}),
+        }));
+
+        const visibleTextLength = metrics?.visibleTextLength ?? 0;
+        const visualElementCount = metrics?.visualElementCount ?? 0;
+        const bodyHeight = metrics?.bodyHeight ?? 0;
+        const brokenImages = metrics?.brokenImages ?? [];
+        const horizontalOverflow = Boolean(metrics?.horizontalOverflow);
+        const zeroSizeVisuals = metrics?.zeroSizeVisuals ?? 0;
+
+        const reasons: string[] = [];
+        if (exceptions.length > 0) {
+          reasons.push(`Uncaught JS exception: ${exceptions.slice(0, 2).join(' | ')}`);
+        }
+        if (metrics?.readyState === 'complete' && visibleTextLength === 0 && visualElementCount === 0) {
+          reasons.push('Page rendered completely blank (0 visible text and 0 visual elements).');
+        }
+        if (brokenImages.length > 0) {
+          reasons.push(`Broken images (${brokenImages.length}): ${brokenImages.slice(0, 2).join(', ')}`);
+        }
+
+        return {
+          ok: reasons.length === 0,
+          exceptions,
+          consoleErrors,
+          failedRequests,
+          brokenImages,
+          horizontalOverflow,
+          zeroSizeVisuals,
+          visibleTextLength,
+          visualElementCount,
+          bodyHeight,
+          width,
+          ...(theme ? { theme } : {}),
+          ...(gfxMetrics
+            ? {
+                canvasCount: gfxMetrics.canvasCount,
+                nonBlankCanvasCount: gfxMetrics.nonBlankCanvasCount,
+                webgpuAvailable: gfxMetrics.webgpuAvailable,
+                webglAvailable: gfxMetrics.webglAvailable,
+                ...(gfxMetrics.measuredFps !== undefined
+                  ? { measuredFps: gfxMetrics.measuredFps }
+                  : {}),
+              }
+            : {}),
+          ...(screenshotBase64 ? { screenshotBase64 } : {}),
+          ...(screenshotBase64 || extraScreenshotsBase64.length > 0
+            ? { screenshotMimeType }
+            : {}),
+          ...(extraScreenshotsBase64.length > 0 ? { extraScreenshotsBase64 } : {}),
+          ...(actionResults.length > 0 ? { actionResults } : {}),
+          ...(reasons.length > 0 ? { reason: reasons.join('; ') } : {}),
+        };
+      },
+    );
   }
 
   async stop(graceMs?: number): Promise<void> {
+    this.lifecycleGeneration += 1;
+    if (typeof graceMs === 'number' && Number.isFinite(graceMs)) {
+      this.pendingStopGraceMs =
+        this.pendingStopGraceMs === undefined
+          ? graceMs
+          : Math.min(this.pendingStopGraceMs, graceMs);
+    }
     this.clearIdleTimer();
     this.clearDeferredScreencastAck();
     this.clearScreencastRestartTimer();
@@ -2861,17 +3226,37 @@ export class HostBrowserManager {
     this.screencastWorkerPool.shutdown();
     if (this.stopPromise) return this.stopPromise;
     this.stopPromise = (async () => {
+      if (this.startPromise) {
+        await this.startPromise.catch(() => undefined);
+      }
+
       const ws = this.ws;
       const browser = this.browser;
+      // Clear this.browser before best-effort CDP teardown so an immediate server-side
+      // WebSocket close during Browser.close does not trigger a duplicate stop().
+      this.browser = null;
 
-      // Best-effort graceful stop of screencast & browser before terminating process group
+      // Best-effort graceful stop of screencast & browser within a short shared budget
+      // so browser.stop() always runs well before Hub shutdown's 500ms step timeout.
       if (ws && ws.readyState === WebSocket.OPEN) {
+        const cdpTeardownDeadline = Date.now() + STOP_CDP_TEARDOWN_BUDGET_MS;
         if (this.screencastSessionId) {
-          await this.sendRaw('Page.stopScreencast', {}, this.screencastSessionId, 1_000).catch(
-            () => undefined,
-          );
+          const remainingMs = cdpTeardownDeadline - Date.now();
+          if (remainingMs > 0) {
+            await this.sendRaw('Page.stopScreencast', {}, this.screencastSessionId, remainingMs).catch(
+              () => undefined,
+            );
+          }
         }
-        await this.sendRaw('Browser.close', {}, undefined, 1_500).catch(() => undefined);
+        const remainingMs = cdpTeardownDeadline - Date.now();
+        if (remainingMs > 0) {
+          await this.sendRaw('Browser.close', {}, undefined, remainingMs).catch(() => undefined);
+        }
+      }
+
+      this.cleanupDisconnectedState();
+
+      if (ws) {
         try {
           ws.close();
         } catch {
@@ -2879,14 +3264,15 @@ export class HostBrowserManager {
         }
       }
 
-      this.browser = null;
-      this.cleanupDisconnectedState();
-
       if (browser) {
-        await browser.stop(graceMs).catch(() => undefined);
+        await browser.stop(this.pendingStopGraceMs ?? graceMs).catch(() => undefined);
+      }
+      if (this.disconnectCleanupPromise) {
+        await this.disconnectCleanupPromise.catch(() => undefined);
       }
     })().finally(() => {
       this.stopPromise = null;
+      this.pendingStopGraceMs = undefined;
     });
     return this.stopPromise;
   }
@@ -2940,6 +3326,13 @@ export class HostBrowserManager {
     const precheck = inspectRawScreencastFrame(raw);
     if (precheck) {
       this.handleFastPathScreencastFrame(precheck);
+      return;
+    }
+
+    // Fast-path pre-filter: drop ignored CDP events (e.g. Network.dataReceived,
+    // Network.*ExtraInfo, Network.loadingFinished) from the first 96 bytes before
+    // full UTF-8 decoding or JSON.parse on the Node main thread.
+    if (shouldDropIgnoredRawCdpEventFrame(raw)) {
       return;
     }
 
@@ -3159,6 +3552,8 @@ export class HostBrowserManager {
           this.offscreenProbeMainFrames.delete(tid);
           this.closingTargets.delete(tid);
           this.offscreenProbeTargets.delete(tid);
+          this.tabViewportSig.delete(tid);
+          this.targetColorScheme.delete(tid);
         }
         if (tid && this.tabs.has(tid)) {
           const doomed = this.tabs.get(tid);
@@ -3582,7 +3977,11 @@ export class HostBrowserManager {
         setupCalls.push(this.sendRaw('Page.enable', {}, sessionId).catch(() => undefined));
         setupCalls.push(this.sendRaw('Runtime.enable', {}, sessionId).catch(() => undefined));
         setupCalls.push(
-          this.sendRaw('Network.enable', { maxPostDataSize: 0 }, sessionId).catch(() => undefined),
+          this.sendRaw(
+            'Network.enable',
+            { maxPostDataSize: 0, maxTotalBufferSize: 0, maxResourceBufferSize: 0 },
+            sessionId,
+          ).catch(() => undefined),
         );
         setupCalls.push(
           this.sendRaw('Page.setInterceptFileChooserDialog', { enabled: true }, sessionId).catch(
@@ -3609,13 +4008,18 @@ export class HostBrowserManager {
             .catch(() => undefined),
         );
         if (this.colorScheme) {
+          const appliedColorScheme = this.colorScheme;
           setupCalls.push(
             this.sendRaw(
               'Emulation.setEmulatedMedia',
-              { features: [{ name: 'prefers-color-scheme', value: this.colorScheme }] },
+              { features: [{ name: 'prefers-color-scheme', value: appliedColorScheme }] },
               sessionId,
               5_000,
-            ).catch(() => undefined),
+            )
+              .then(() => {
+                this.targetColorScheme.set(info.targetId, appliedColorScheme);
+              })
+              .catch(() => undefined),
           );
         }
       }

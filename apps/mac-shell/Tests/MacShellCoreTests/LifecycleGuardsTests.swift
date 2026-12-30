@@ -143,4 +143,215 @@ final class LifecycleGuardsTests: XCTestCase {
         XCTAssertEqual(events, ["queued-retry-1", "queued-retry-2"])
         XCTAssertNil(coordinator.finishStop(id: stopID))
     }
+
+    func testHiddenLaunchDefersWebViewCreation() {
+        XCTAssertEqual(
+            HiddenWebViewTeardownPolicy.launchAction(
+                showWindowOnLaunch: false,
+                pendingShowMainWindow: false,
+                hasPendingStartupError: false
+            ),
+            .stayHidden
+        )
+        XCTAssertEqual(
+            HiddenWebViewTeardownPolicy.launchAction(
+                showWindowOnLaunch: true,
+                pendingShowMainWindow: false,
+                hasPendingStartupError: false
+            ),
+            .showMainWindow
+        )
+        XCTAssertEqual(
+            HiddenWebViewTeardownPolicy.launchAction(
+                showWindowOnLaunch: false,
+                pendingShowMainWindow: true,
+                hasPendingStartupError: false
+            ),
+            .showMainWindow
+        )
+        XCTAssertEqual(
+            HiddenWebViewTeardownPolicy.launchAction(
+                showWindowOnLaunch: false,
+                pendingShowMainWindow: false,
+                hasPendingStartupError: true
+            ),
+            .showStartupError
+        )
+        XCTAssertEqual(
+            HiddenWebViewTeardownPolicy.launchAction(
+                showWindowOnLaunch: true,
+                pendingShowMainWindow: true,
+                hasPendingStartupError: true
+            ),
+            .showStartupError
+        )
+    }
+
+    func testShellWakePolicySuppressionAndRouting() {
+        // Suppressed when window is already visible and not miniaturized (!force)
+        XCTAssertEqual(
+            ShellWakePolicy.evaluate(
+                focus: false,
+                force: false,
+                isWindowVisible: true,
+                isWindowMiniaturized: false,
+                userHidWindow: false,
+                sessionKey: "session-1",
+                dismissedWakeSessionKey: nil
+            ),
+            .suppress
+        )
+
+        // Suppressed when user hid the window for the same non-empty sessionKey (!force)
+        XCTAssertEqual(
+            ShellWakePolicy.evaluate(
+                focus: false,
+                force: false,
+                isWindowVisible: false,
+                isWindowMiniaturized: false,
+                userHidWindow: true,
+                sessionKey: "session-1",
+                dismissedWakeSessionKey: "session-1"
+            ),
+            .suppress
+        )
+        XCTAssertEqual(
+            ShellWakePolicy.evaluate(
+                focus: true,
+                force: false,
+                isWindowVisible: false,
+                isWindowMiniaturized: false,
+                userHidWindow: true,
+                sessionKey: "session-1",
+                dismissedWakeSessionKey: "session-1"
+            ),
+            .suppress
+        )
+
+        // Passive wake reveals when hidden and sessionKey changed or is nil/empty
+        XCTAssertEqual(
+            ShellWakePolicy.evaluate(
+                focus: false,
+                force: false,
+                isWindowVisible: false,
+                isWindowMiniaturized: false,
+                userHidWindow: true,
+                sessionKey: "session-2",
+                dismissedWakeSessionKey: "session-1"
+            ),
+            .passiveReveal
+        )
+        XCTAssertEqual(
+            ShellWakePolicy.evaluate(
+                focus: false,
+                force: false,
+                isWindowVisible: false,
+                isWindowMiniaturized: false,
+                userHidWindow: true,
+                sessionKey: "",
+                dismissedWakeSessionKey: ""
+            ),
+            .passiveReveal
+        )
+        XCTAssertEqual(
+            ShellWakePolicy.evaluate(
+                focus: false,
+                force: false,
+                isWindowVisible: true,
+                isWindowMiniaturized: true,
+                userHidWindow: false,
+                sessionKey: "session-1",
+                dismissedWakeSessionKey: nil
+            ),
+            .passiveReveal
+        )
+
+        // Active wake when focus=true (not suppressed) or force=true (bypasses suppression)
+        XCTAssertEqual(
+            ShellWakePolicy.evaluate(
+                focus: true,
+                force: false,
+                isWindowVisible: false,
+                isWindowMiniaturized: false,
+                userHidWindow: true,
+                sessionKey: "session-2",
+                dismissedWakeSessionKey: "session-1"
+            ),
+            .showMainWindow(requestAttention: true)
+        )
+        XCTAssertEqual(
+            ShellWakePolicy.evaluate(
+                focus: false,
+                force: true,
+                isWindowVisible: false,
+                isWindowMiniaturized: false,
+                userHidWindow: true,
+                sessionKey: "session-1",
+                dismissedWakeSessionKey: "session-1"
+            ),
+            .showMainWindow(requestAttention: false)
+        )
+        XCTAssertEqual(
+            ShellWakePolicy.evaluate(
+                focus: true,
+                force: true,
+                isWindowVisible: true,
+                isWindowMiniaturized: false,
+                userHidWindow: false,
+                sessionKey: "session-1",
+                dismissedWakeSessionKey: "session-1"
+            ),
+            .showMainWindow(requestAttention: true)
+        )
+    }
+
+    func testHiddenWebViewTeardownPolicyGatesOnAllocationNotHubLoad() {
+        // Any allocated WebView schedules teardown regardless of Hub load state
+        XCTAssertTrue(HiddenWebViewTeardownPolicy.shouldScheduleTeardown(hasWebView: true))
+        XCTAssertFalse(HiddenWebViewTeardownPolicy.shouldScheduleTeardown(hasWebView: false))
+
+        // Fires teardown when hidden, user-dismissed, not terminating, and WebView exists
+        XCTAssertTrue(
+            HiddenWebViewTeardownPolicy.shouldTeardownHiddenWebView(
+                isTerminating: false,
+                userHidWindow: true,
+                isWindowVisible: false,
+                hasWebView: true
+            )
+        )
+
+        // Guards prevent teardown if terminating, reopened, visible, or already nil
+        XCTAssertFalse(
+            HiddenWebViewTeardownPolicy.shouldTeardownHiddenWebView(
+                isTerminating: true,
+                userHidWindow: true,
+                isWindowVisible: false,
+                hasWebView: true
+            )
+        )
+        XCTAssertFalse(
+            HiddenWebViewTeardownPolicy.shouldTeardownHiddenWebView(
+                isTerminating: false,
+                userHidWindow: false,
+                isWindowVisible: false,
+                hasWebView: true
+            )
+        )
+        XCTAssertFalse(
+            HiddenWebViewTeardownPolicy.shouldTeardownHiddenWebView(
+                isTerminating: false,
+                userHidWindow: true,
+                isWindowVisible: true,
+                hasWebView: true
+            )
+        )
+        XCTAssertFalse(
+            HiddenWebViewTeardownPolicy.shouldTeardownHiddenWebView(
+                isTerminating: false,
+                userHidWindow: true,
+                isWindowVisible: false,
+                hasWebView: false
+            )
+        )
+    }
 }

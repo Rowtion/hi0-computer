@@ -24,6 +24,7 @@ import {
   inspectUninstallPlan,
   makeDefaultExecFn,
   removeAppDataTree,
+  resolveHostAppDataPaths,
   resolveRemovableMacAppBundle,
   type UninstallExecResult,
 } from '../src/uninstaller.js';
@@ -1419,6 +1420,225 @@ test('inspectUninstallPlan and executeUninstall skip wsl.exe when precheck repor
     });
     assert.deepEqual(legacyPlan.containers, ['Hi0Computer']);
     assert.deepEqual(legacyCalls, [{ file: 'wsl.exe', args: ['-l', '-q'] }]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('resolveHostAppDataPaths on win32 includes both %LOCALAPPDATA%\\Hi0 and legacy %LOCALAPPDATA%\\Hi0Computer without duplicates', () => {
+  const home = makeTempDir();
+  try {
+    const defaultLocalAppData = join(home, 'AppData', 'Local');
+    const defaultBase = join(defaultLocalAppData, 'Hi0');
+    const defaultLegacy = join(defaultLocalAppData, 'Hi0Computer');
+
+    // Fallback to homeDir\AppData\Local when LOCALAPPDATA is unset
+    assert.deepEqual(
+      resolveHostAppDataPaths({
+        platform: 'win32',
+        homeDir: home,
+        baseDataDir: defaultBase,
+        env: {},
+      }),
+      [defaultBase, defaultLegacy],
+    );
+
+    // Respects explicit env.LOCALAPPDATA
+    const customLocalAppData = join(home, 'CustomLocal');
+    const customBase = join(customLocalAppData, 'Hi0');
+    const customLegacy = join(customLocalAppData, 'Hi0Computer');
+    assert.deepEqual(
+      resolveHostAppDataPaths({
+        platform: 'win32',
+        homeDir: home,
+        baseDataDir: customBase,
+        env: { LOCALAPPDATA: customLocalAppData },
+      }),
+      [customBase, customLegacy],
+    );
+
+    // Deduplicates case-insensitively when baseDataDir already points to legacy Hi0Computer
+    const lowerLegacy = join(customLocalAppData, 'hi0computer');
+    assert.deepEqual(
+      resolveHostAppDataPaths({
+        platform: 'win32',
+        homeDir: home,
+        baseDataDir: lowerLegacy,
+        env: { LOCALAPPDATA: customLocalAppData },
+      }),
+      [lowerLegacy],
+    );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('Windows uninstall removes legacy %LOCALAPPDATA%\\Hi0Computer and does not follow symlinks', async () => {
+  const home = makeTempDir();
+  const outsideDir = makeTempDir('hi0-outside-target-');
+  try {
+    const localAppData = join(home, 'AppData', 'Local');
+    const baseDataDir = join(localAppData, 'Hi0');
+    const legacyDir = join(localAppData, 'Hi0Computer');
+    const legacyLog = join(legacyDir, 'logs', 'hi0-hub.log');
+
+    mkdirSync(baseDataDir, { recursive: true });
+    mkdirSync(join(legacyDir, 'logs'), { recursive: true });
+    writeFileSync(join(baseDataDir, 'space.json'), '{"initialized":true}\n', 'utf8');
+    writeFileSync(legacyLog, 'legacy windows log\n', 'utf8');
+
+    const plan = await inspectUninstallPlan(
+      {
+        platform: 'win32',
+        homeDir: home,
+        env: { LOCALAPPDATA: localAppData },
+        baseDataDir,
+        execFn: async () => ({ ok: true, stdout: '', stderr: '' }),
+      },
+      { externalUninstall: true },
+    );
+    assert.deepEqual(
+      plan.appDataPaths.map((p) => p.path),
+      [baseDataDir, legacyDir],
+    );
+    assert.equal(plan.appDataPaths[1]?.exists, true);
+    assert.equal(plan.appDataPaths[1]?.bytes, Buffer.byteLength('legacy windows log\n'));
+
+    const res = await executeUninstall(
+      {
+        removeRuntime: false,
+        removeMcpAndSkills: false,
+        removeAppData: true,
+        removeWorkspace: false,
+        removeAppBundle: false,
+        externalUninstall: true,
+      },
+      {
+        platform: 'win32',
+        homeDir: home,
+        env: { LOCALAPPDATA: localAppData },
+        baseDataDir,
+        execFn: async () => ({ ok: true, stdout: '', stderr: '' }),
+      },
+    );
+    assert.equal(res.ok, true);
+    assert.equal(existsSync(baseDataDir), false);
+    assert.equal(existsSync(legacyDir), false);
+
+    // Symlinked legacy Hi0Computer must never be followed or delete its target
+    const outsideSentinel = join(outsideDir, 'keep.txt');
+    writeFileSync(outsideSentinel, 'do-not-delete', 'utf8');
+    symlinkSync(outsideDir, legacyDir);
+
+    const symlinkPlan = await inspectUninstallPlan(
+      {
+        platform: 'win32',
+        homeDir: home,
+        env: { LOCALAPPDATA: localAppData },
+        baseDataDir,
+        execFn: async () => ({ ok: true, stdout: '', stderr: '' }),
+      },
+      { externalUninstall: true },
+    );
+    const legacyEntry = symlinkPlan.appDataPaths.find((p) => p.path === legacyDir);
+    assert.equal(legacyEntry?.exists, false);
+
+    const symlinkRes = await executeUninstall(
+      {
+        removeRuntime: false,
+        removeMcpAndSkills: false,
+        removeAppData: true,
+        removeWorkspace: false,
+        removeAppBundle: false,
+        externalUninstall: true,
+      },
+      {
+        platform: 'win32',
+        homeDir: home,
+        env: { LOCALAPPDATA: localAppData },
+        baseDataDir,
+        execFn: async () => ({ ok: true, stdout: '', stderr: '' }),
+      },
+    );
+    assert.equal(symlinkRes.ok, true);
+    assert.equal(existsSync(outsideSentinel), true, 'symlink target outside Hi0 data dir must remain untouched');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test('inspectUninstallPlan and executeUninstall discover and remove macOS Apple container slot containers by prefix', async () => {
+  const home = makeTempDir();
+  try {
+    const baseDataDir = join(home, 'Library', 'Application Support', 'Hi0');
+    mkdirSync(baseDataDir, { recursive: true });
+
+    const calls: Array<{ file: string; args: string[] }> = [];
+    const mockExec = async (file: string, args: string[]): Promise<UninstallExecResult> => {
+      calls.push({ file, args });
+      if (file === 'container' && args[0] === '--version') {
+        return { ok: true, stdout: 'container CLI version 1.7.1', stderr: '' };
+      }
+      if (file === 'container' && args[0] === 'list') {
+        return {
+          ok: true,
+          stdout: [
+            'ID IMAGE STATE',
+            'custom-vm-slot-1700000000-abcd1234 custom/image:latest running',
+            'hi0-computer-slot-1700000001-ef567890 other/image:v1 stopped',
+            'unrelated-app ubuntu:latest running',
+          ].join('\n'),
+          stderr: '',
+        };
+      }
+      if (file === 'container' && args[0] === 'image' && args[1] === 'ls') {
+        return { ok: true, stdout: 'NAME TAG DIGEST\n', stderr: '' };
+      }
+      return { ok: true, stdout: '', stderr: '' };
+    };
+
+    const plan = await inspectUninstallPlan({
+      platform: 'darwin',
+      homeDir: home,
+      env: {},
+      baseDataDir,
+      vmName: 'custom-vm',
+      execFn: mockExec,
+    });
+    assert.deepEqual(plan.containers.sort(), [
+      'custom-vm-slot-1700000000-abcd1234',
+      'hi0-computer-slot-1700000001-ef567890',
+    ]);
+
+    calls.length = 0;
+    const res = await executeUninstall(
+      { removeRuntime: true, removeMcpAndSkills: false, removeAppData: false, removeWorkspace: false },
+      {
+        platform: 'darwin',
+        homeDir: home,
+        env: {},
+        baseDataDir,
+        vmName: 'custom-vm',
+        execFn: mockExec,
+      },
+    );
+    assert.equal(res.ok, true);
+    assert.ok(
+      calls.some(
+        (c) => c.file === 'container' && c.args.join(' ') === 'delete --force custom-vm-slot-1700000000-abcd1234',
+      ),
+    );
+    assert.ok(
+      calls.some(
+        (c) => c.file === 'container' && c.args.join(' ') === 'delete --force hi0-computer-slot-1700000001-ef567890',
+      ),
+    );
+    assert.equal(
+      calls.some((c) => c.args.includes('unrelated-app')),
+      false,
+      'uninstaller must not touch unrelated containers',
+    );
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

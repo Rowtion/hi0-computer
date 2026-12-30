@@ -5,6 +5,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { InputArbiter } from '../src/arbiter.js';
+import { ArtifactAssetManager } from '../src/artifacts/artifact-assets.js';
+import { checkArtifactWithBrowser } from '../src/artifacts/artifact-check.js';
+import { executeArtifactMcpTool } from '../src/artifacts/artifact-mcp.js';
+import { ArtifactService } from '../src/artifacts/artifact-service.js';
+import { ArtifactStore } from '../src/artifacts/artifact-store.js';
 import { DeclaredOutputsStore } from '../src/declared-outputs.js';
 import {
   type OffscreenPageVerificationResult,
@@ -1083,5 +1088,425 @@ test('HostBrowserManager defensive probe teardown cleans up leaked tabs, session
     assert.equal(internal.sessionToTarget.size, 0);
     assert.equal(internal.sessionReady.size, 0);
     assertZeroOffscreenLeaks(internal);
+  }
+});
+
+test('checkArtifactWithBrowser executes multi-viewport probes concurrently, preserves order, restricts actions/frames/FPS to index 0, and writes thumbnail asynchronously', async () => {
+  const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-art-check-par-'));
+  try {
+    const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
+    const assets = new ArtifactAssetManager({
+      getArtifactDir: (artId) => store.getArtifactDir(artId),
+      listArtifactIds: () => store.listAllIds(),
+    });
+    const pub = store.publish({
+      title: 'Parallel Check Test',
+      html: '<!doctype html><html><body><h1>Hello</h1><canvas width="300" height="200"></canvas></body></html>',
+    });
+    const id = pub.artifact.id;
+
+    let activeProbes = 0;
+    let maxConcurrentProbes = 0;
+    const seenCalls: Array<{
+      width?: number;
+      height?: number;
+      actions?: readonly unknown[];
+      captureFrames?: number;
+      measureFps?: boolean;
+    }> = [];
+    const delayByWidth = new Map<number, number>([
+      [1280, 65],
+      [768, 35],
+      [390, 15],
+    ]);
+    const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+
+    const t0 = performance.now();
+    const report = await checkArtifactWithBrowser(
+      {
+        store,
+        assets,
+        getArtifactPreviewUrl: (artId, ver) => `http://127.0.0.1:19999/artifacts/${artId}/v${ver ?? 1}/`,
+        inspectOffscreenPageUrl: async (_url, opts) => {
+          activeProbes += 1;
+          maxConcurrentProbes = Math.max(maxConcurrentProbes, activeProbes);
+          seenCalls.push({
+            width: opts?.width,
+            height: opts?.height,
+            actions: opts?.actions,
+            captureFrames: opts?.captureFrames,
+            measureFps: opts?.measureFps,
+          });
+          await new Promise((r) => setTimeout(r, delayByWidth.get(opts?.width ?? 1280) ?? 20));
+          activeProbes -= 1;
+          return {
+            ok: true,
+            exceptions: [],
+            visibleTextLength: 5,
+            visualElementCount: 1,
+            bodyHeight: 200,
+            width: opts?.width,
+            screenshotBase64: opts?.width === 1280 ? fakeJpeg.toString('base64') : undefined,
+            screenshotMimeType: opts?.width === 1280 ? 'image/jpeg' : undefined,
+          };
+        },
+      },
+      {
+        id,
+        widths: [1280, 768, 390],
+        captureScreenshot: true,
+        captureFrames: 2,
+        actions: [{ type: 'click', selector: '#go' }],
+      },
+    );
+    const elapsedMs = performance.now() - t0;
+
+    assert.equal(report.ok, true);
+    assert.equal(maxConcurrentProbes, 3, 'All 3 viewport probes must run concurrently');
+    assert.ok(
+      elapsedMs < 110,
+      `Expected parallel 3-viewport run (<110ms vs sequential 115ms+), took ${Math.round(elapsedMs)}ms`,
+    );
+    assert.deepEqual(
+      report.previews?.map((p) => p.width),
+      [1280, 768, 390],
+      'Previews must preserve input viewport order despite staggered completion',
+    );
+
+    const call1280 = seenCalls.find((c) => c.width === 1280);
+    const call768 = seenCalls.find((c) => c.width === 768);
+    const call390 = seenCalls.find((c) => c.width === 390);
+    assert.ok(call1280 && call768 && call390);
+    assert.equal(call1280.measureFps, true);
+    assert.equal(call1280.captureFrames, 2);
+    assert.equal(call1280.actions?.length, 1);
+    assert.equal(call768.measureFps, false);
+    assert.equal(call768.captureFrames, undefined);
+    assert.equal(call768.actions, undefined);
+    assert.equal(call390.measureFps, false);
+    assert.equal(call390.captureFrames, undefined);
+    assert.equal(call390.actions, undefined);
+
+    const thumb = store.readThumbnail(id);
+    assert.ok(thumb, 'Thumbnail should be written asynchronously via writeThumbnailAsync');
+    assert.deepEqual(thumb.data, fakeJpeg);
+  } finally {
+    rmSync(spaceDir, { recursive: true, force: true });
+  }
+});
+
+test('HostBrowserManager.inspectOffscreenPageUrl wakes on event-driven load, clears stale about:blank load state, and runs single combined SPA/graphics inspect', async () => {
+  const { manager, internal } = createMockedHostBrowser();
+  const probeTargetId = 'tid-inspect-event-load';
+  const probeSessionId = `sid-${probeTargetId}`;
+  let combinedEvalCount = 0;
+  let lastExpr = '';
+  let clearedBeforeNavigate = false;
+
+  internal.waitForTargetSession = async (targetId: string) => {
+    internal.sessionToTarget.set(probeSessionId, targetId);
+    internal.targetToSession.set(targetId, probeSessionId);
+    // Simulate initial about:blank#__hi0_offscreen_probe=1 having already fired load
+    internal.offscreenLoadedTargets.add(targetId);
+    return probeSessionId;
+  };
+
+  internal.sendRaw = async (method: string, params?: Record<string, unknown>) => {
+    if (method === 'Target.createTarget') {
+      return { targetId: probeTargetId };
+    }
+    if (method === 'Page.navigate') {
+      clearedBeforeNavigate = !internal.offscreenLoadedTargets.has(probeTargetId);
+      setTimeout(() => {
+        internal.handleCdpEvent(
+          'Page.loadEventFired',
+          { timestamp: Date.now() / 1000 },
+          probeSessionId,
+        );
+      }, 25);
+      return { frameId: 'main-frame-event' };
+    }
+    if (method === 'Runtime.evaluate') {
+      const expr = String(params?.expression ?? '');
+      if (expr.includes('brokenImages') && expr.includes('webgpuAvailable')) {
+        combinedEvalCount += 1;
+        lastExpr = expr;
+        return {
+          result: {
+            value: {
+              readyState: 'complete',
+              visibleTextLength: 42,
+              visualElementCount: 3,
+              bodyHeight: 480,
+              brokenImages: [],
+              horizontalOverflow: false,
+              zeroSizeVisuals: 0,
+              canvasCount: 0,
+              nonBlankCanvasCount: 0,
+              webgpuAvailable: false,
+              webglAvailable: true,
+            },
+          },
+        };
+      }
+      return { result: { value: undefined } };
+    }
+    return { success: true };
+  };
+
+  const t0 = performance.now();
+  const res = await manager.inspectOffscreenPageUrl('http://127.0.0.1:19999/artifacts/spa/index.html', {
+    timeoutMs: 1_200,
+  });
+  const elapsedMs = performance.now() - t0;
+
+  assert.equal(clearedBeforeNavigate, true, 'offscreenLoadedTargets must be cleared before Page.navigate');
+  assert.equal(res.ok, true);
+  assert.equal(res.visibleTextLength, 42);
+  assert.equal(res.visualElementCount, 3);
+  assert.equal(combinedEvalCount, 1, 'Expected single combined DOM + SPA MutationObserver + graphics evaluate');
+  assert.ok(lastExpr.includes('MutationObserver'), 'Combined inspect must include bounded SPA hydration MutationObserver');
+  assert.ok(elapsedMs < 600, `Expected fast event-driven load + single inspect, took ${Math.round(elapsedMs)}ms`);
+  assertZeroOffscreenLeaks(internal);
+});
+
+test('HostBrowserManager.inspectOffscreenPageUrl skips 80ms idle sleep when idle, settles on actions, and respects measureFps: false', async () => {
+  const runCase = async (opts: {
+    theme?: 'light' | 'dark';
+    actions?: Array<{ type: 'eval'; expression: string }>;
+    measureFps?: boolean;
+  }) => {
+    const { manager, internal } = createMockedHostBrowser();
+    const probeTargetId = `tid-settle-${Math.random().toString(36).slice(2, 8)}`;
+    const probeSessionId = `sid-${probeTargetId}`;
+    let lastGfxExpr = '';
+
+    internal.waitForTargetSession = async (targetId: string) => {
+      internal.sessionToTarget.set(probeSessionId, targetId);
+      internal.targetToSession.set(targetId, probeSessionId);
+      return probeSessionId;
+    };
+
+    internal.sendRaw = async (method: string, params?: Record<string, unknown>) => {
+      if (method === 'Target.createTarget') return { targetId: probeTargetId };
+      if (method === 'Page.navigate') {
+        queueMicrotask(() => {
+          internal.handleCdpEvent(
+            'Page.loadEventFired',
+            { timestamp: Date.now() / 1000 },
+            probeSessionId,
+          );
+        });
+        return { frameId: 'main-frame-settle' };
+      }
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params?.expression ?? '');
+        if (expr.includes('brokenImages') && expr.includes('webgpuAvailable')) {
+          lastGfxExpr = expr;
+          return {
+            result: {
+              value: {
+                readyState: 'complete',
+                visibleTextLength: 32,
+                visualElementCount: 2,
+                bodyHeight: 300,
+                brokenImages: [],
+                horizontalOverflow: false,
+                zeroSizeVisuals: 0,
+                canvasCount: 1,
+                nonBlankCanvasCount: 1,
+                webgpuAvailable: false,
+                webglAvailable: true,
+                ...(opts.measureFps === false ? {} : { measuredFps: 60 }),
+              },
+            },
+          };
+        }
+        return { result: { value: 2 } };
+      }
+      return { success: true };
+    };
+
+    const t0 = performance.now();
+    const res = await manager.inspectOffscreenPageUrl('http://127.0.0.1:19999/artifacts/idle/index.html', {
+      timeoutMs: 800,
+      theme: opts.theme,
+      actions: opts.actions,
+      measureFps: opts.measureFps,
+    });
+    const elapsedMs = performance.now() - t0;
+    assertZeroOffscreenLeaks(internal);
+    return { res, elapsedMs, lastGfxExpr };
+  };
+
+  // Idle (no actions, no theme) -> skips 80ms sleep and takes single-rAF branch when measureFps: false
+  const idle = await runCase({ measureFps: false });
+  assert.equal(idle.res.ok, true);
+  assert.equal(idle.res.nonBlankCanvasCount, 1);
+  assert.equal(idle.res.measuredFps, undefined);
+  assert.ok(idle.lastGfxExpr.includes('if (!false)'), 'measureFps: false must take single-rAF branch');
+  assert.ok(idle.elapsedMs < 60, `Expected idle probe to skip 80ms sleep, took ${Math.round(idle.elapsedMs)}ms`);
+
+  // Theme applied inside combined inspect (with in-page rAF) -> skips Node-side 80ms sleep
+  const withTheme = await runCase({ theme: 'dark', measureFps: true });
+  assert.equal(withTheme.res.ok, true);
+  assert.equal(withTheme.res.measuredFps, 60);
+  assert.ok(withTheme.lastGfxExpr.includes('const themeVal = "dark"'));
+  assert.ok(withTheme.lastGfxExpr.includes('if (!true)'), 'measureFps: true must enable FPS measurement branch');
+  assert.ok(
+    withTheme.elapsedMs < 60,
+    `Expected theme-only probe to avoid Node-side 80ms sleep, took ${Math.round(withTheme.elapsedMs)}ms`,
+  );
+
+  // Actions executed -> runs 80ms settle delay
+  const withAction = await runCase({ actions: [{ type: 'eval', expression: '1 + 1' }] });
+  assert.equal(withAction.res.ok, true);
+  assert.equal(withAction.res.actionResults?.length, 1);
+  assert.ok(
+    withAction.elapsedMs >= 70,
+    `Expected post-action probe to wait ~80ms settle delay, took ${Math.round(withAction.elapsedMs)}ms`,
+  );
+});
+
+test('HostBrowserManager.inspectOffscreenPageUrl defaults to JPEG quality 82, supports PNG override, and hi0_artifact_check propagates screenshotMimeType with smaller payloads', async () => {
+  const { manager, internal } = createMockedHostBrowser();
+  const capturedParams: Array<Record<string, unknown> | undefined> = [];
+  const fakeJpegB64 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]).toString('base64');
+  // Simulate a larger lossless PNG payload vs compressed JPEG payload
+  const fakePngB64 = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.alloc(2048, 0x5a),
+  ]).toString('base64');
+
+  internal.waitForTargetSession = async (targetId: string) => {
+    const sid = `sid-${targetId}`;
+    internal.sessionToTarget.set(sid, targetId);
+    internal.targetToSession.set(targetId, sid);
+    return sid;
+  };
+
+  let seq = 0;
+  internal.sendRaw = async (method: string, params?: Record<string, unknown>) => {
+    if (method === 'Target.createTarget') {
+      seq += 1;
+      return { targetId: `tid-shot-${seq}` };
+    }
+    if (method === 'Runtime.evaluate') {
+      const expr = String(params?.expression ?? '');
+      if (expr.includes('brokenImages')) {
+        return {
+          result: {
+            value: {
+              readyState: 'complete',
+              visibleTextLength: 20,
+              visualElementCount: 1,
+              bodyHeight: 240,
+              brokenImages: [],
+              horizontalOverflow: false,
+              zeroSizeVisuals: 0,
+            },
+          },
+        };
+      }
+      return {
+        result: {
+          value: {
+            canvasCount: 0,
+            nonBlankCanvasCount: 0,
+            webgpuAvailable: false,
+            webglAvailable: true,
+          },
+        },
+      };
+    }
+    if (method === 'Page.captureScreenshot') {
+      capturedParams.push(params);
+      return { data: params?.format === 'png' ? fakePngB64 : fakeJpegB64 };
+    }
+    return { success: true };
+  };
+
+  const jpegRes = await manager.inspectOffscreenPageUrl('http://127.0.0.1:19999/artifacts/shot/index.html', {
+    captureScreenshot: true,
+  });
+  assert.equal(jpegRes.ok, true);
+  assert.equal(jpegRes.screenshotMimeType, 'image/jpeg');
+  assert.equal(jpegRes.screenshotBase64, fakeJpegB64);
+  assert.deepEqual(capturedParams[0], { format: 'jpeg', quality: 82, fromSurface: true });
+
+  const pngRes = await manager.inspectOffscreenPageUrl('http://127.0.0.1:19999/artifacts/shot/index.html', {
+    captureScreenshot: true,
+    screenshotFormat: 'png',
+  });
+  assert.equal(pngRes.ok, true);
+  assert.equal(pngRes.screenshotMimeType, 'image/png');
+  assert.equal(pngRes.screenshotBase64, fakePngB64);
+  assert.deepEqual(capturedParams[1], { format: 'png', fromSurface: true });
+  assert.ok(
+    (jpegRes.screenshotBase64?.length ?? 0) < (pngRes.screenshotBase64?.length ?? 0),
+    'JPEG screenshot payload should be smaller than lossless PNG payload',
+  );
+  assertZeroOffscreenLeaks(internal);
+
+  // Verify hi0_artifact_check propagates screenshotMimeType (image/jpeg) and falls back to image/png
+  const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-art-mcp-mime-'));
+  let service: ArtifactService | null = null;
+  try {
+    let callIdx = 0;
+    service = new ArtifactService({
+      getSpaceDir: () => spaceDir,
+      getPreviewOrigin: () => 'http://127.0.0.1:19999',
+      getTheme: () => 'dark',
+      inspectOffscreenPageUrl: async (_url, opts) => {
+        callIdx += 1;
+        if (callIdx === 1) {
+          return {
+            ok: true,
+            exceptions: [],
+            visibleTextLength: 10,
+            visualElementCount: 1,
+            bodyHeight: 200,
+            width: opts?.width,
+            screenshotBase64: fakeJpegB64,
+            screenshotMimeType: 'image/jpeg',
+            extraScreenshotsBase64: [fakeJpegB64],
+          };
+        }
+        return {
+          ok: true,
+          exceptions: [],
+          visibleTextLength: 10,
+          visualElementCount: 1,
+          bodyHeight: 200,
+          width: opts?.width,
+          screenshotBase64: fakePngB64,
+          // Deliberately omit screenshotMimeType to verify backward-compatible image/png fallback
+        };
+      },
+    });
+    const pub = service.store.publish({
+      title: 'MIME Propagation Test',
+      html: '<!doctype html><html><body><h1>MIME</h1></body></html>',
+    });
+
+    const mcpRes = await executeArtifactMcpTool(
+      service,
+      'hi0_artifact_check',
+      {
+        id: pub.artifact.id,
+        widths: [1280, 390],
+        captureScreenshot: true,
+        captureFrames: 2,
+      },
+      { agentName: 'test-agent' },
+    );
+    assert.equal(mcpRes.ok, true);
+    assert.deepEqual(
+      mcpRes.images?.map((img) => img.mimeType),
+      ['image/jpeg', 'image/jpeg', 'image/png'],
+    );
+  } finally {
+    service?.db.closeAll();
+    rmSync(spaceDir, { recursive: true, force: true });
   }
 });

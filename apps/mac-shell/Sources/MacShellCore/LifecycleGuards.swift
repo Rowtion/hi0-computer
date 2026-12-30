@@ -233,3 +233,85 @@ public struct HubStopCoordinator {
         return (bridgeGeneration: generation, completions: completions)
     }
 }
+
+/// Policy decision for handling a Hub-initiated window wake request.
+public enum ShellWakeAction: Equatable {
+    /// Keep the window hidden or unchanged without allocating a `WKWebView`.
+    case suppress
+    /// Show and focus the main window (allocating a `WKWebView` inside `showMainWindow`).
+    case showMainWindow(requestAttention: Bool)
+    /// Reveal the window passively without stealing focus (allocating a `WKWebView` on demand).
+    case passiveReveal
+}
+
+/// Pure-Swift policy evaluating whether a shell wake request should be suppressed,
+/// shown actively, or revealed passively before any `WKWebView` is allocated.
+public enum ShellWakePolicy {
+    public static func evaluate(
+        focus: Bool,
+        force: Bool,
+        isWindowVisible: Bool,
+        isWindowMiniaturized: Bool,
+        userHidWindow: Bool,
+        sessionKey: String?,
+        dismissedWakeSessionKey: String?
+    ) -> ShellWakeAction {
+        if !force {
+            if isWindowVisible && !isWindowMiniaturized {
+                return .suppress
+            }
+            if userHidWindow,
+               let key = sessionKey,
+               !key.isEmpty,
+               dismissedWakeSessionKey == key {
+                return .suppress
+            }
+        }
+        if focus || force {
+            return .showMainWindow(requestAttention: focus)
+        }
+        return .passiveReveal
+    }
+}
+
+/// Startup window presentation decision after `NSWindow` construction finishes.
+public enum LaunchWindowAction: Equatable {
+    case stayHidden
+    case showMainWindow
+    case showStartupError
+}
+
+/// Pure-Swift policy for hidden launch window presentation and hidden `WKWebView` teardown.
+public enum HiddenWebViewTeardownPolicy {
+    /// Determines whether startup should remain hidden (leaving `WKWebView` unallocated),
+    /// show the main window, or display a deferred startup error page.
+    public static func launchAction(
+        showWindowOnLaunch: Bool,
+        pendingShowMainWindow: Bool,
+        hasPendingStartupError: Bool
+    ) -> LaunchWindowAction {
+        if hasPendingStartupError {
+            return .showStartupError
+        }
+        if showWindowOnLaunch || pendingShowMainWindow {
+            return .showMainWindow
+        }
+        return .stayHidden
+    }
+
+    /// Returns `true` when hiding the main window should schedule the 60-second grace teardown.
+    /// Gates on whether a `WKWebView` is allocated rather than whether the Hub finished loading.
+    public static func shouldScheduleTeardown(hasWebView: Bool) -> Bool {
+        hasWebView
+    }
+
+    /// Returns `true` when the grace-period timer fires and the hidden `WKWebView` should be torn down.
+    public static func shouldTeardownHiddenWebView(
+        isTerminating: Bool,
+        userHidWindow: Bool,
+        isWindowVisible: Bool,
+        hasWebView: Bool
+    ) -> Bool {
+        !isTerminating && userHidWindow && !isWindowVisible && hasWebView
+    }
+}

@@ -72,6 +72,7 @@ import {
 const execFileAsync = promisify(execFile);
 
 const MAX_WALLPAPER_BYTES = 35 * 1024 * 1024;
+const DEFAULT_BINARY_BODY_TIMEOUT_MS = 60_000;
 const DOCTOR_TIMEOUT_MS = 12_000;
 const SUPPORT_BUNDLE_LOG_FILES = ['hi0-shell.log', 'hi0-hub.log'] as const;
 const MAX_SUPPORT_LOG_TAIL_BYTES = 64 * 1024;
@@ -287,18 +288,95 @@ class PayloadTooLargeError extends Error {
   }
 }
 
-async function readBinaryBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += buf.length;
-    if (total > maxBytes) {
-      throw new PayloadTooLargeError();
-    }
-    chunks.push(buf);
+class RequestTimeoutError extends Error {
+  constructor() {
+    super('Upload timed out before completing');
   }
-  return Buffer.concat(chunks);
+}
+
+function readBinaryBody(
+  req: IncomingMessage,
+  maxBytes: number,
+  timeoutMs = DEFAULT_BINARY_BODY_TIMEOUT_MS,
+): Promise<Buffer> {
+  return new Promise<Buffer>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+      req.off('aborted', onAborted);
+      req.off('close', onClose);
+    };
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      req.pause();
+      reject(err);
+    };
+
+    const resetTimer = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          fail(new RequestTimeoutError());
+        }, timeoutMs);
+        timer.unref?.();
+      }
+    };
+
+    const onData = (chunk: Buffer | string) => {
+      if (settled) return;
+      resetTimer();
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBytes) {
+        fail(new PayloadTooLargeError());
+        return;
+      }
+      chunks.push(buf);
+    };
+
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(Buffer.concat(chunks));
+    };
+
+    const onError = (err: Error) => {
+      fail(err);
+    };
+
+    const onAborted = () => {
+      fail(new Error('Upload stream aborted'));
+    };
+
+    const onClose = () => {
+      if (!settled) {
+        fail(new Error('Upload stream closed prematurely'));
+      }
+    };
+
+    resetTimer();
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('aborted', onAborted);
+    req.on('close', onClose);
+  });
 }
 
 export type OnboardingSceneId = 'office' | 'dev' | 'research' | 'creative3d';
@@ -591,6 +669,7 @@ export function createSystemRouteHandler(deps: {
   runDoctor?: typeof runDoctor;
   getDoctorDeps?: () => Hi0CliDeps;
   doctorTimeoutMs?: number;
+  binaryBodyTimeoutMs?: number;
   logsDir?: string | null;
   egressProxy: HostEgressProxy | null;
   spaceConfig: SpaceConfigManager | null;
@@ -659,6 +738,12 @@ export function createSystemRouteHandler(deps: {
   let uninstallInFlight = false;
   let backupRestoreInFlight = false;
   let doctorInFlight: Promise<DoctorReport> | null = null;
+  const binaryBodyTimeoutMs =
+    typeof deps.binaryBodyTimeoutMs === 'number' &&
+    Number.isFinite(deps.binaryBodyTimeoutMs) &&
+    deps.binaryBodyTimeoutMs > 0
+      ? deps.binaryBodyTimeoutMs
+      : DEFAULT_BINARY_BODY_TIMEOUT_MS;
 
   const buildBackupDeps = (): WorkspaceBackupDeps => ({
     baseDataDir: deps.baseDataDir ?? null,
@@ -807,7 +892,7 @@ export function createSystemRouteHandler(deps: {
         return true;
       }
       try {
-        const body = await readBinaryBody(req, MAX_WALLPAPER_BYTES);
+        const body = await readBinaryBody(req, MAX_WALLPAPER_BYTES, binaryBodyTimeoutMs);
         if (body.length === 0) {
           deps.sendJson(res, 400, { ok: false, error: 'Empty image payload' });
           return true;
@@ -878,6 +963,11 @@ export function createSystemRouteHandler(deps: {
       } catch (err) {
         if (err instanceof PayloadTooLargeError) {
           deps.sendJson(res, 413, { ok: false, error: 'Wallpaper exceeds 35 MB limit' });
+          return true;
+        }
+        if (err instanceof RequestTimeoutError) {
+          res.setHeader('Connection', 'close');
+          deps.sendJson(res, 408, { ok: false, error: 'Upload timed out before completing.' });
           return true;
         }
         deps.sendJson(res, 500, { ok: false, error: (err as Error).message });
@@ -1030,7 +1120,7 @@ export function createSystemRouteHandler(deps: {
 
     if (req.method === 'POST' && url.pathname === '/api/system/backup/inspect') {
       try {
-        const archiveBuf = await readBinaryBody(req, MAX_BACKUP_ARCHIVE_BYTES);
+        const archiveBuf = await readBinaryBody(req, MAX_BACKUP_ARCHIVE_BYTES, binaryBodyTimeoutMs);
         const inspection = inspectWorkspaceBackupArchive(archiveBuf);
         deps.sendJson(res, 200, { ok: true, ...inspection });
       } catch (err) {
@@ -1039,6 +1129,15 @@ export function createSystemRouteHandler(deps: {
             errorCode: 'ARCHIVE_TOO_LARGE',
             error: 'Backup archive exceeds the maximum allowed size.',
             retryable: false,
+          });
+          return true;
+        }
+        if (err instanceof RequestTimeoutError) {
+          res.setHeader('Connection', 'close');
+          sendApiError(deps.sendJson, res, 408, {
+            errorCode: 'UPLOAD_TIMEOUT',
+            error: 'Backup archive upload timed out before completing.',
+            retryable: true,
           });
           return true;
         }
@@ -1061,6 +1160,36 @@ export function createSystemRouteHandler(deps: {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/system/backup/restore') {
+      let archiveBuf: Buffer;
+      try {
+        archiveBuf = await readBinaryBody(req, MAX_BACKUP_ARCHIVE_BYTES, binaryBodyTimeoutMs);
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          sendApiError(deps.sendJson, res, 413, {
+            errorCode: 'ARCHIVE_TOO_LARGE',
+            error: 'Backup archive exceeds the maximum allowed size.',
+            retryable: false,
+          });
+          return true;
+        }
+        if (err instanceof RequestTimeoutError) {
+          res.setHeader('Connection', 'close');
+          sendApiError(deps.sendJson, res, 408, {
+            errorCode: 'UPLOAD_TIMEOUT',
+            error: 'Backup archive upload timed out before completing.',
+            retryable: true,
+          });
+          return true;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        sendApiError(deps.sendJson, res, 400, {
+          errorCode: 'BACKUP_UPLOAD_FAILED',
+          error: redactSecretText(msg),
+          retryable: true,
+        });
+        return true;
+      }
+
       if (backupRestoreInFlight) {
         sendApiError(deps.sendJson, res, 409, {
           errorCode: 'RESTORE_IN_PROGRESS',
@@ -1071,18 +1200,9 @@ export function createSystemRouteHandler(deps: {
       }
       backupRestoreInFlight = true;
       try {
-        const archiveBuf = await readBinaryBody(req, MAX_BACKUP_ARCHIVE_BYTES);
         const result = await restoreWorkspaceBackupArchive(archiveBuf, buildBackupDeps());
         deps.sendJson(res, 200, { ok: true, ...result });
       } catch (err) {
-        if (err instanceof PayloadTooLargeError) {
-          sendApiError(deps.sendJson, res, 413, {
-            errorCode: 'ARCHIVE_TOO_LARGE',
-            error: 'Backup archive exceeds the maximum allowed size.',
-            retryable: false,
-          });
-          return true;
-        }
         if (err instanceof WorkspaceBackupError) {
           sendApiError(deps.sendJson, res, err.status, {
             errorCode: err.code,

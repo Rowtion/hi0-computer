@@ -2843,3 +2843,29 @@ test('Host Browser WebSocket pipelines rapid keyDown, keyUp, and mousePressed ev
     await hub.close();
   }
 });
+
+test('hostBrowserRoutes.close() passes explicit fast graceMs budget (200ms) to hostBrowser.stop()', async () => {
+  const mock = createMockHostBrowser();
+  const stopGraceArgs: Array<number | undefined> = [];
+  const origStop = mock.browser.stop.bind(mock.browser);
+  mock.browser.stop = async (graceMs?: number) => {
+    stopGraceArgs.push(graceMs);
+    await origStop(graceMs);
+  };
+
+  const controller = createHostBrowserRouteController({
+    hostBrowser: mock.browser,
+    canForwardInput: () => false,
+    shadowClientId: '__hi0_shadow__',
+    isValidShadowAuthToken: () => false,
+    readJsonBody: async () => ({}),
+    sendJson: () => undefined,
+  });
+
+  await controller.close();
+  assert.deepEqual(
+    stopGraceArgs,
+    [200],
+    'hostBrowserRoutes.close() must pass explicit 200ms graceMs budget to hostBrowser.stop()',
+  );
+});
