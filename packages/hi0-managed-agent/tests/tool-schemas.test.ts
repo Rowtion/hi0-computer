@@ -2,16 +2,25 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { SETTINGS_OPEN_TARGETS } from '@hi0/protocol';
 import {
+  buildBrowserActionParametersSchema,
+  buildCloseWindowParametersSchema,
+  buildDesktopInputParametersSchema,
+  buildDispatchOrSteerWorkerParametersSchema,
   buildHi0SystemSettingsParametersSchema,
+  buildOpenUrlOrAppParametersSchema,
   buildRecallHistoryParametersSchema,
   buildRememberPreferenceParametersSchema,
   buildSynthesizeIntelligentUiParametersSchema,
+  buildUiActParametersSchema,
+  buildUiPointerParametersSchema,
   createCoreSharedCapabilities,
   HI0_LIVE_VOICE_CATALOG,
+  LIVE_STAGE_TOOLS,
   normalizeHi0SystemControlPatch,
   ORB_EYE_STYLES,
   ORB_PRESET_DEFINITIONS,
   ORB_SILHOUETTES,
+  toGeminiToolParametersSchema,
 } from '../src/index.js';
 
 describe('centralized tool schemas', () => {
@@ -112,5 +121,93 @@ describe('centralized tool schemas', () => {
     assert.deepEqual(standaloneRecall.properties, recallSpec.parameters.properties);
     assert.deepEqual(standaloneRemember.properties, rememberSpec.parameters.properties);
     assert.deepEqual(standaloneRemember.required, rememberSpec.parameters.required);
+  });
+
+  it('LIVE_STAGE_TOOLS derives parameter schemas from shared builders with desktop_input.repeat reconciled to 1-80', () => {
+    const byName = new Map(LIVE_STAGE_TOOLS.map((tool) => [tool.name, tool]));
+    assert.deepEqual(byName.get('open_url_or_app')?.parameters, buildOpenUrlOrAppParametersSchema());
+    assert.deepEqual(byName.get('browser_action')?.parameters, buildBrowserActionParametersSchema());
+    assert.deepEqual(byName.get('desktop_input')?.parameters, buildDesktopInputParametersSchema());
+    assert.deepEqual(byName.get('ui_act')?.parameters, buildUiActParametersSchema());
+    assert.deepEqual(byName.get('ui_pointer')?.parameters, buildUiPointerParametersSchema());
+    assert.deepEqual(byName.get('close_window')?.parameters, buildCloseWindowParametersSchema());
+    assert.deepEqual(
+      byName.get('dispatch_or_steer_worker')?.parameters,
+      buildDispatchOrSteerWorkerParametersSchema(),
+    );
+
+    const desktopProps = buildDesktopInputParametersSchema().properties as Record<
+      string,
+      Record<string, unknown>
+    >;
+    assert.match(String(desktopProps.repeat?.description ?? ''), /1–80/);
+  });
+
+  it('toGeminiToolParametersSchema projects lowercase schemas to Gemini uppercase casing with explicit restrictions', () => {
+    const openUrlSidecar = toGeminiToolParametersSchema(
+      buildOpenUrlOrAppParametersSchema({ additionalProperties: false }),
+      {
+        allowedProperties: ['url', 'query', 'app', 'replaceActive'],
+        descriptionOverrides: {
+          url: 'Direct canonical HTTPS URL.',
+        },
+      },
+    );
+    assert.equal(openUrlSidecar.type, 'OBJECT');
+    assert.equal('additionalProperties' in openUrlSidecar, false);
+    const openUrlProps = openUrlSidecar.properties as Record<string, Record<string, unknown>>;
+    assert.deepEqual(Object.keys(openUrlProps), ['url', 'query', 'app', 'replaceActive']);
+    assert.equal(openUrlProps.url?.type, 'STRING');
+    assert.equal(openUrlProps.url?.description, 'Direct canonical HTTPS URL.');
+    assert.equal(openUrlProps.replaceActive?.type, 'BOOLEAN');
+    assert.equal('urls' in openUrlProps, false);
+    assert.equal('queries' in openUrlProps, false);
+
+    const desktopSidecar = toGeminiToolParametersSchema(buildDesktopInputParametersSchema(), {
+      allowedProperties: ['action', 'key', 'keys', 'intervalMs', 'repeat', 'text'],
+      enumOverrides: { action: ['key', 'type', 'stop'] },
+    });
+    assert.equal(desktopSidecar.type, 'OBJECT');
+    assert.deepEqual(desktopSidecar.required, ['action']);
+    const desktopProps = desktopSidecar.properties as Record<string, Record<string, unknown>>;
+    assert.deepEqual(desktopProps.action?.enum, ['key', 'type', 'stop']);
+    assert.equal(desktopProps.keys?.type, 'ARRAY');
+    assert.deepEqual(desktopProps.keys?.items, { type: 'STRING' });
+    assert.equal(desktopProps.repeat?.type, 'NUMBER');
+    assert.equal('x' in desktopProps, false);
+    assert.equal('confirm' in desktopProps, false);
+
+    const dispatchSidecar = toGeminiToolParametersSchema(
+      buildDispatchOrSteerWorkerParametersSchema(),
+      { enumOverrides: { mode: ['prompt', 'steer'] } },
+    );
+    assert.deepEqual(dispatchSidecar.required, ['instruction']);
+    const dispatchProps = dispatchSidecar.properties as Record<string, Record<string, unknown>>;
+    assert.deepEqual(dispatchProps.mode?.enum, ['prompt', 'steer']);
+
+    const systemSidecar = toGeminiToolParametersSchema(buildHi0SystemSettingsParametersSchema(), {
+      allowedProperties: ['theme', 'voice', 'language', 'wallpaper', 'openSettings'],
+      enumOverrides: {
+        openSettings: ['open', 'close', 'general', 'appearance', 'voice', 'network', 'about'],
+      },
+    });
+    const systemProps = systemSidecar.properties as Record<string, Record<string, unknown>>;
+    assert.deepEqual(Object.keys(systemProps), [
+      'theme',
+      'voice',
+      'language',
+      'wallpaper',
+      'openSettings',
+    ]);
+    assert.equal(systemProps.theme?.type, 'STRING');
+    assert.deepEqual(systemProps.openSettings?.enum, [
+      'open',
+      'close',
+      'general',
+      'appearance',
+      'voice',
+      'network',
+      'about',
+    ]);
   });
 });

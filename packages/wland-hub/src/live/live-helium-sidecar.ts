@@ -9,7 +9,16 @@
  */
 
 import {
+  buildCloseWindowParametersSchema,
+  buildDesktopInputParametersSchema,
+  buildDispatchOrSteerWorkerParametersSchema,
+  buildGeminiInteractionsRestBaseUrl,
+  buildHi0SystemSettingsParametersSchema,
+  buildOpenUrlOrAppParametersSchema,
+  buildUiActParametersSchema,
+  buildUiPointerParametersSchema,
   resolveAuxiliaryGeminiModels,
+  toGeminiToolParametersSchema,
   type GeminiAuxiliaryModelCandidate,
 } from '@hi0/managed-agent';
 
@@ -51,24 +60,6 @@ interface HeliumSidecarResult {
   error?: string;
 }
 
-function buildGeminiRestBaseUrl(rawBaseUrl?: string): string {
-  const input = (rawBaseUrl || 'https://generativelanguage.googleapis.com/v1beta').trim();
-  const parsed = new URL(input);
-  let pathname = parsed.pathname.replace(/\/+$/, '');
-  pathname = pathname.replace(/\/v1beta\/openai$/i, '/v1beta');
-  pathname = pathname.replace(/\/v1\/openai$/i, '/v1beta');
-  pathname = pathname.replace(/\/openai$/i, '');
-  if (!/\/v1(?:beta|alpha)?$/i.test(pathname)) {
-    pathname = `${pathname}/v1beta`;
-  } else {
-    pathname = pathname.replace(/\/v1$/i, '/v1beta');
-  }
-  parsed.pathname = pathname;
-  parsed.search = '';
-  parsed.hash = '';
-  return parsed.toString().replace(/\/+$/, '');
-}
-
 export async function queryHeliumToolSidecar(options: {
   apiKey: string;
   baseUrl?: string;
@@ -90,52 +81,27 @@ export async function queryHeliumToolSidecar(options: {
     return { functionCall: null, model: primaryCandidate.model, llmMs: 0, error: 'aborted' };
   }
 
-  const restBase = buildGeminiRestBaseUrl(options.baseUrl);
+  const restBase = buildGeminiInteractionsRestBaseUrl(options.baseUrl);
   const functionDeclarations: Array<Record<string, unknown>> = [
     {
       name: 'open_url_or_app',
       description:
         'Open a single clean website URL, web search query, or desktop app right now on the Hi0 desktop. Always prefer a direct canonical official URL over a search query whenever known.',
-      parameters: {
-        type: 'OBJECT',
-        properties: {
-          url: {
-            type: 'STRING',
-            description: 'Direct canonical HTTPS URL for a well-known site, web app, or web game.',
-          },
-          query: {
-            type: 'STRING',
-            description: 'Web search query ONLY when no direct canonical website URL is known.',
-          },
-          app: {
-            type: 'STRING',
-            description: 'Desktop app ID to launch (e.g. "terminal", "chromium", "files").',
-          },
-          replaceActive: {
-            type: 'BOOLEAN',
-            description: 'Navigate active tab in-place instead of opening a new tab.',
-          },
+      parameters: toGeminiToolParametersSchema(buildOpenUrlOrAppParametersSchema(), {
+        allowedProperties: ['url', 'query', 'app', 'replaceActive'],
+        descriptionOverrides: {
+          url: 'Direct canonical HTTPS URL for a well-known site, web app, or web game.',
+          query: 'Web search query ONLY when no direct canonical website URL is known.',
         },
-      },
+      }),
     },
     {
       name: 'dispatch_or_steer_worker',
       description:
         'Spawn a dedicated Task Desktop (mode="prompt") or steer an active worker (mode="steer") ONLY when explicitly commanded to write/run a script, solver, automation code, or multi-step deep task.',
-      parameters: {
-        type: 'OBJECT',
-        properties: {
-          instruction: {
-            type: 'STRING',
-            description: 'Task instruction in the user’s exact spoken language.',
-          },
-          mode: {
-            type: 'STRING',
-            enum: ['prompt', 'steer'],
-          },
-        },
-        required: ['instruction'],
-      },
+      parameters: toGeminiToolParametersSchema(buildDispatchOrSteerWorkerParametersSchema(), {
+        enumOverrides: { mode: ['prompt', 'steer'] },
+      }),
     },
   ];
 
@@ -145,91 +111,43 @@ export async function queryHeliumToolSidecar(options: {
         name: 'ui_act',
         description:
           'PRIMARY Computer Use action on the active browser webpage OR desktop app: click/dblclick/fill/type/press/hover/scroll any control (including unlabeled SVG `×` close buttons, tutorial modals, menus, buttons, inputs). Pass `ref` from `observedUi.nodes` when matched, OR logical `(x, y)` coordinates read from the screenshot/viewport.',
-        parameters: {
-          type: 'OBJECT',
-          properties: {
-            action: {
-              type: 'STRING',
-              enum: ['click', 'dblclick', 'fill', 'type', 'press', 'hover', 'scroll'],
-            },
-            ref: {
-              type: 'STRING',
-              description: 'Exact node ref from `observedUi.nodes` (e.g. "@e0:s1:n5").',
-            },
-            query: {
-              type: 'STRING',
-              description: 'Semantic button/control label if ref is omitted.',
-            },
-            x: {
-              type: 'NUMBER',
-              description: 'Logical X coordinate inside `observedUi.viewport` when clicking visually.',
-            },
-            y: {
-              type: 'NUMBER',
-              description: 'Logical Y coordinate inside `observedUi.viewport` when clicking visually.',
-            },
-            text: { type: 'STRING', description: 'Text to fill or type.' },
-            key: { type: 'STRING', description: 'Key name for `press` (e.g. "Escape", "Enter").' },
-            direction: { type: 'STRING', enum: ['up', 'down'] },
-            amount: { type: 'NUMBER' },
-            submit: { type: 'BOOLEAN' },
-          },
-          required: ['action'],
-        },
+        parameters: toGeminiToolParametersSchema(buildUiActParametersSchema(), {
+          allowedProperties: [
+            'action',
+            'ref',
+            'query',
+            'x',
+            'y',
+            'text',
+            'key',
+            'direction',
+            'amount',
+            'submit',
+          ],
+        }),
       },
       {
         name: 'ui_pointer',
         description:
           'Direct pointer control (`click`, `dblclick`, `right_click`, `move`, `drag`, `wheel`) at exact logical `(x, y)` coordinates.',
-        parameters: {
-          type: 'OBJECT',
-          properties: {
-            action: {
-              type: 'STRING',
-              enum: ['click', 'dblclick', 'right_click', 'move', 'drag', 'wheel'],
-            },
-            x: { type: 'NUMBER' },
-            y: { type: 'NUMBER' },
-            endX: { type: 'NUMBER' },
-            endY: { type: 'NUMBER' },
-            deltaY: { type: 'NUMBER' },
-          },
-          required: ['action', 'x', 'y'],
-        },
+        parameters: toGeminiToolParametersSchema(buildUiPointerParametersSchema(), {
+          allowedProperties: ['action', 'x', 'y', 'endX', 'endY', 'deltaY'],
+        }),
       },
       {
         name: 'desktop_input',
         description:
           'Send keyboard keys/sequences, start a continuous casual autonomous key loop (keys + repeat 20-80 + intervalMs 140), type text, or stop an active burst on the open page when explicitly commanded.',
-        parameters: {
-          type: 'OBJECT',
-          properties: {
-            action: {
-              type: 'STRING',
-              enum: ['key', 'type', 'stop'],
-            },
-            key: { type: 'STRING' },
-            keys: { type: 'ARRAY', items: { type: 'STRING' } },
-            intervalMs: { type: 'NUMBER' },
-            repeat: { type: 'NUMBER' },
-            text: { type: 'STRING' },
-          },
-          required: ['action'],
-        },
+        parameters: toGeminiToolParametersSchema(buildDesktopInputParametersSchema(), {
+          allowedProperties: ['action', 'key', 'keys', 'intervalMs', 'repeat', 'text'],
+          enumOverrides: { action: ['key', 'type', 'stop'] },
+        }),
       },
       {
         name: 'close_window',
         description:
           'Close the active browser tab or desktop window when explicitly commanded to close the whole window/tab (never use for in-page modal popups—use `ui_act` instead).',
-        parameters: {
-          type: 'OBJECT',
-          properties: {
-            scope: {
-              type: 'STRING',
-              enum: ['active', 'all'],
-            },
-          },
-        },
+        parameters: toGeminiToolParametersSchema(buildCloseWindowParametersSchema()),
       },
     );
   }
@@ -238,19 +156,12 @@ export async function queryHeliumToolSidecar(options: {
     name: 'configure_system',
     description:
       'Immediately update a Hi0 OS system preference (theme, voice, language, wallpaper, or settings panel) ONLY when explicitly commanded.',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        theme: { type: 'STRING', enum: ['light', 'dark', 'system'] },
-        voice: { type: 'STRING' },
-        language: { type: 'STRING', enum: ['zh-Hans', 'en'] },
-        wallpaper: { type: 'STRING' },
-        openSettings: {
-          type: 'STRING',
-          enum: ['open', 'close', 'general', 'appearance', 'voice', 'network', 'about'],
-        },
+    parameters: toGeminiToolParametersSchema(buildHi0SystemSettingsParametersSchema(), {
+      allowedProperties: ['theme', 'voice', 'language', 'wallpaper', 'openSettings'],
+      enumOverrides: {
+        openSettings: ['open', 'close', 'general', 'appearance', 'voice', 'network', 'about'],
       },
-    },
+    }),
   });
 
   const userParts: Array<Record<string, unknown>> = [];
