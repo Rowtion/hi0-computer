@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync,
@@ -9,7 +9,8 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { win32 } from 'node:path';
+import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { resolve, win32 } from 'node:path';
 import { redactSecretText } from './redaction.js';
 
 export const DPAPI_SEALED_KEY_PREFIX = 'hi0-dpapi-v1:';
@@ -23,6 +24,8 @@ export interface WindowsVaultProtectionRuntime {
   env?: NodeJS.ProcessEnv;
   /** Override `execFileSync` for deterministic unit testing of `whoami.exe`, `icacls.exe`, and `powershell.exe`. */
   execFileSync?: typeof execFileSync;
+  /** Override `execFile` for deterministic async unit testing of `whoami.exe`, `icacls.exe`, and `powershell.exe`. */
+  execFile?: typeof execFile;
   /** Optional direct DPAPI protect override for fast unit tests. */
   dpapiProtect?: (plaintext: Buffer) => Buffer;
   /** Optional direct DPAPI unprotect override for fast unit tests. */
@@ -31,11 +34,17 @@ export interface WindowsVaultProtectionRuntime {
   timeoutMs?: number;
 }
 
+type WindowsVaultProtectionOperation =
+  | 'dpapi-protect'
+  | 'dpapi-unprotect'
+  | 'unsupported-platform'
+  | 'invalid-master-key';
+
 export class WindowsVaultProtectionError extends Error {
-  readonly operation: 'dpapi-protect' | 'dpapi-unprotect' | 'unsupported-platform';
+  readonly operation: WindowsVaultProtectionOperation;
 
   constructor(
-    operation: 'dpapi-protect' | 'dpapi-unprotect' | 'unsupported-platform',
+    operation: WindowsVaultProtectionOperation,
     message: string,
     options?: { cause?: unknown },
   ) {
@@ -53,6 +62,25 @@ interface ExecSyncErrorLike extends Error {
 }
 
 let cachedDefaultUserSid: string | null = null;
+let cachedDefaultUserSidPromise: Promise<string> | null = null;
+const hardenedDefaultVaultDirs = new Set<string>();
+const hardenedRuntimeVaultDirs = new WeakMap<WindowsVaultProtectionRuntime, Set<string>>();
+
+function isDefaultCacheableRuntime(runtime?: WindowsVaultProtectionRuntime): boolean {
+  return !runtime?.execFileSync && !runtime?.execFile && !runtime?.env;
+}
+
+function getHardenedVaultDirCache(runtime?: WindowsVaultProtectionRuntime): Set<string> {
+  if (!runtime || isDefaultCacheableRuntime(runtime)) {
+    return hardenedDefaultVaultDirs;
+  }
+  let cache = hardenedRuntimeVaultDirs.get(runtime);
+  if (!cache) {
+    cache = new Set<string>();
+    hardenedRuntimeVaultDirs.set(runtime, cache);
+  }
+  return cache;
+}
 
 function resolvePlatform(runtime?: WindowsVaultProtectionRuntime): NodeJS.Platform {
   return runtime?.platform ?? process.platform;
@@ -86,6 +114,8 @@ function formatSafeSubprocessError(err: unknown, sensitiveValues: readonly strin
   }
   if (typeof e?.status === 'number') {
     parts.push(`status=${e.status}`);
+  } else if (typeof e?.code === 'number') {
+    parts.push(`status=${e.code}`);
   }
   if (typeof e?.signal === 'string' && e.signal) {
     parts.push(`signal=${e.signal}`);
@@ -116,12 +146,76 @@ export function isDpapiSealedMasterKey(raw: string): boolean {
   return raw.trim().startsWith(DPAPI_SEALED_KEY_PREFIX);
 }
 
+function runExecFileAsync(
+  file: string,
+  args: readonly string[],
+  runtime?: WindowsVaultProtectionRuntime,
+  stdinInput?: string,
+): Promise<string> {
+  if (!runtime?.execFile && runtime?.execFileSync) {
+    return Promise.resolve().then(() => {
+      const out: string | Buffer = runtime.execFileSync!(file, args, {
+        ...(stdinInput !== undefined ? { input: stdinInput } : {}),
+        encoding: 'utf8',
+        stdio: [stdinInput !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+        timeout: resolveTimeoutMs(runtime),
+        windowsHide: true,
+      });
+      return Buffer.isBuffer(out) ? out.toString('utf8') : out;
+    });
+  }
+
+  const execFn = runtime?.execFile ?? execFile;
+  return new Promise<string>((resolvePromise, rejectPromise) => {
+    const child = execFn(
+      file,
+      [...args],
+      {
+        encoding: 'utf8',
+        timeout: resolveTimeoutMs(runtime),
+        windowsHide: true,
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          const errLike = err as ExecSyncErrorLike;
+          if (!errLike.stderr && stderr) {
+            errLike.stderr = stderr;
+          }
+          rejectPromise(err);
+          return;
+        }
+        resolvePromise(Buffer.isBuffer(stdout) ? stdout.toString('utf8') : stdout);
+      },
+    );
+
+    if (child?.stdin) {
+      child.stdin.on('error', () => {
+        // Ignore EPIPE when child exits before consuming stdin
+      });
+      if (stdinInput !== undefined) {
+        child.stdin.end(stdinInput, 'utf8');
+      } else {
+        child.stdin.end();
+      }
+    }
+  });
+}
+
+function parseWindowsUserSid(out: string | Buffer): string {
+  const text = Buffer.isBuffer(out) ? out.toString('utf8') : out;
+  const match = text.match(/\b(S-1-\d+(?:-\d+)+)\b/);
+  if (!match?.[1]) {
+    throw new Error('Unable to parse current Windows user SID from whoami.exe output.');
+  }
+  return match[1];
+}
+
 /**
  * Resolves the current Windows user's SID (e.g. `S-1-5-21-...`) via `whoami.exe /user /fo csv /nh`.
  * Using the SID instead of localized account names ensures non-English Windows installations work reliably.
  */
 export function resolveCurrentWindowsUserSid(runtime?: WindowsVaultProtectionRuntime): string {
-  const useCache = !runtime?.execFileSync && !runtime?.env;
+  const useCache = isDefaultCacheableRuntime(runtime);
   if (useCache && cachedDefaultUserSid) {
     return cachedDefaultUserSid;
   }
@@ -136,16 +230,59 @@ export function resolveCurrentWindowsUserSid(runtime?: WindowsVaultProtectionRun
     windowsHide: true,
   });
 
-  const text = Buffer.isBuffer(out) ? out.toString('utf8') : out;
-  const match = text.match(/\b(S-1-\d+(?:-\d+)+)\b/);
-  if (!match?.[1]) {
-    throw new Error('Unable to parse current Windows user SID from whoami.exe output.');
+  const sid = parseWindowsUserSid(out);
+  if (useCache) {
+    cachedDefaultUserSid = sid;
+  }
+  return sid;
+}
+
+/**
+ * Non-blocking counterpart to `resolveCurrentWindowsUserSid()` using `execFile`.
+ * Coalesces concurrent lookups against the process-wide SID cache when using default runtime.
+ */
+export async function resolveCurrentWindowsUserSidAsync(
+  runtime?: WindowsVaultProtectionRuntime,
+): Promise<string> {
+  const useCache = isDefaultCacheableRuntime(runtime);
+  if (useCache && cachedDefaultUserSid) {
+    return cachedDefaultUserSid;
+  }
+  if (useCache && cachedDefaultUserSidPromise) {
+    return cachedDefaultUserSidPromise;
   }
 
+  const env = resolveEnv(runtime);
+  const whoamiBin = resolveSystem32Binary('whoami.exe', env);
+  const lookup = runExecFileAsync(whoamiBin, ['/user', '/fo', 'csv', '/nh'], runtime).then(
+    (out) => {
+      const sid = parseWindowsUserSid(out);
+      if (useCache) {
+        cachedDefaultUserSid = sid;
+      }
+      return sid;
+    },
+  );
+
   if (useCache) {
-    cachedDefaultUserSid = match[1];
+    cachedDefaultUserSidPromise = lookup.finally(() => {
+      if (cachedDefaultUserSidPromise === lookup) {
+        cachedDefaultUserSidPromise = null;
+      }
+    });
+    return cachedDefaultUserSidPromise;
   }
-  return match[1];
+
+  return lookup;
+}
+
+function buildIcaclsArgs(targetPath: string, isDirectory: boolean, userSid: string): string[] {
+  const permSuffix = isDirectory ? ':(OI)(CI)F' : ':F';
+  const args = [targetPath, '/inheritance:r', '/grant:r', `*${WINDOWS_SYSTEM_SID}${permSuffix}`];
+  if (userSid !== WINDOWS_SYSTEM_SID) {
+    args.push('/grant:r', `*${userSid}${permSuffix}`);
+  }
+  return args;
 }
 
 function applyWindowsOwnerOnlyAcl(
@@ -157,12 +294,7 @@ function applyWindowsOwnerOnlyAcl(
   const env = resolveEnv(runtime);
   const userSid = resolveCurrentWindowsUserSid(runtime);
   const icaclsBin = resolveSystem32Binary('icacls.exe', env);
-  const permSuffix = isDirectory ? ':(OI)(CI)F' : ':F';
-
-  const args = [targetPath, '/inheritance:r', '/grant:r', `*${WINDOWS_SYSTEM_SID}${permSuffix}`];
-  if (userSid !== WINDOWS_SYSTEM_SID) {
-    args.push('/grant:r', `*${userSid}${permSuffix}`);
-  }
+  const args = buildIcaclsArgs(targetPath, isDirectory, userSid);
 
   execFn(icaclsBin, args, {
     encoding: 'utf8',
@@ -172,6 +304,18 @@ function applyWindowsOwnerOnlyAcl(
   });
 }
 
+async function applyWindowsOwnerOnlyAclAsync(
+  targetPath: string,
+  isDirectory: boolean,
+  runtime?: WindowsVaultProtectionRuntime,
+): Promise<void> {
+  const env = resolveEnv(runtime);
+  const userSid = await resolveCurrentWindowsUserSidAsync(runtime);
+  const icaclsBin = resolveSystem32Binary('icacls.exe', env);
+  const args = buildIcaclsArgs(targetPath, isDirectory, userSid);
+  await runExecFileAsync(icaclsBin, args, runtime);
+}
+
 function hardenVaultPath(
   targetPath: string,
   isDirectory: boolean,
@@ -179,8 +323,16 @@ function hardenVaultPath(
 ): void {
   const platform = resolvePlatform(runtime);
   if (platform === 'win32') {
+    const dirCache = isDirectory ? getHardenedVaultDirCache(runtime) : null;
+    const normalizedDir = dirCache ? resolve(targetPath) : null;
+    if (dirCache && normalizedDir && dirCache.has(normalizedDir)) {
+      return;
+    }
     try {
       applyWindowsOwnerOnlyAcl(targetPath, isDirectory, runtime);
+      if (dirCache && normalizedDir) {
+        dirCache.add(normalizedDir);
+      }
     } catch (err) {
       console.warn(
         `[windows-vault-protection] Failed to apply owner-only NTFS ACL (${formatSafeSubprocessError(err)})`,
@@ -196,6 +348,38 @@ function hardenVaultPath(
   }
 }
 
+async function hardenVaultPathAsync(
+  targetPath: string,
+  isDirectory: boolean,
+  runtime?: WindowsVaultProtectionRuntime,
+): Promise<void> {
+  const platform = resolvePlatform(runtime);
+  if (platform === 'win32') {
+    const dirCache = isDirectory ? getHardenedVaultDirCache(runtime) : null;
+    const normalizedDir = dirCache ? resolve(targetPath) : null;
+    if (dirCache && normalizedDir && dirCache.has(normalizedDir)) {
+      return;
+    }
+    try {
+      await applyWindowsOwnerOnlyAclAsync(targetPath, isDirectory, runtime);
+      if (dirCache && normalizedDir) {
+        dirCache.add(normalizedDir);
+      }
+    } catch (err) {
+      console.warn(
+        `[windows-vault-protection] Failed to apply owner-only NTFS ACL (${formatSafeSubprocessError(err)})`,
+      );
+    }
+    return;
+  }
+
+  try {
+    await chmod(targetPath, isDirectory ? 0o700 : 0o600);
+  } catch {
+    // Best-effort POSIX permission hardening
+  }
+}
+
 export function hardenVaultDirectory(
   dirPath: string,
   runtime?: WindowsVaultProtectionRuntime,
@@ -203,11 +387,25 @@ export function hardenVaultDirectory(
   hardenVaultPath(dirPath, true, runtime);
 }
 
+export async function hardenVaultDirectoryAsync(
+  dirPath: string,
+  runtime?: WindowsVaultProtectionRuntime,
+): Promise<void> {
+  await hardenVaultPathAsync(dirPath, true, runtime);
+}
+
 export function hardenVaultFile(
   filePath: string,
   runtime?: WindowsVaultProtectionRuntime,
 ): void {
   hardenVaultPath(filePath, false, runtime);
+}
+
+export async function hardenVaultFileAsync(
+  filePath: string,
+  runtime?: WindowsVaultProtectionRuntime,
+): Promise<void> {
+  await hardenVaultPathAsync(filePath, false, runtime);
 }
 
 export function writeAtomicSecure(
@@ -219,8 +417,8 @@ export function writeAtomicSecure(
   try {
     writeFileSync(tmpPath, data, { mode: 0o600 });
     hardenVaultFile(tmpPath, runtime);
+    // Same-volume NTFS renames preserve the explicit ACL applied to tmpPath.
     renameSync(tmpPath, filePath);
-    hardenVaultFile(filePath, runtime);
   } catch (err) {
     try {
       rmSync(tmpPath, { force: true });
@@ -231,88 +429,71 @@ export function writeAtomicSecure(
   }
 }
 
+export async function writeAtomicSecureAsync(
+  filePath: string,
+  data: string | Buffer,
+  runtime?: WindowsVaultProtectionRuntime,
+): Promise<void> {
+  const tmpPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    await writeFile(tmpPath, data, { mode: 0o600 });
+    await hardenVaultFileAsync(tmpPath, runtime);
+    // Same-volume NTFS renames preserve the explicit ACL applied to tmpPath.
+    await rename(tmpPath, filePath);
+  } catch (err) {
+    try {
+      await rm(tmpPath, { force: true });
+    } catch {
+      // Ignore cleanup errors
+    }
+    throw err;
+  }
+}
+
 function buildDpapiPowerShellScript(action: 'protect' | 'unprotect'): string {
   const methodCall = action === 'protect' ? 'Protect' : 'Unprotect';
-  // Uses CryptProtectData / CryptUnprotectData directly with CRYPTPROTECT_UI_FORBIDDEN (0x1)
-  // in CurrentUser scope (matching apps/win-shell/src/win32.rs).
+  // Uses built-in .NET System.Security.Cryptography.ProtectedData in CurrentUser scope
+  // (internally calls CryptProtectData / CryptUnprotectData with CRYPTPROTECT_UI_FORBIDDEN
+  // and null entropy, matching apps/win-shell/src/win32.rs) without per-call C# compilation.
   // Input is read exclusively from stdin (base64) and output written exclusively to stdout (base64).
   return [
     "$ErrorActionPreference = 'Stop'",
-    '$cs = @"',
-    'using System;',
-    'using System.Runtime.InteropServices;',
-    'public static class Hi0WinDpapi {',
-    '  private const int CRYPTPROTECT_UI_FORBIDDEN = 0x1;',
-    '  [StructLayout(LayoutKind.Sequential)]',
-    '  private struct DATA_BLOB {',
-    '    public int cbData;',
-    '    public IntPtr pbData;',
-    '  }',
-    '  [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]',
-    '  private static extern bool CryptProtectData(',
-    '    ref DATA_BLOB pDataIn,',
-    '    string szDataDescr,',
-    '    IntPtr pOptionalEntropy,',
-    '    IntPtr pvReserved,',
-    '    IntPtr pPromptStruct,',
-    '    int dwFlags,',
-    '    out DATA_BLOB pDataOut);',
-    '  [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]',
-    '  private static extern bool CryptUnprotectData(',
-    '    ref DATA_BLOB pDataIn,',
-    '    IntPtr ppszDataDescr,',
-    '    IntPtr pOptionalEntropy,',
-    '    IntPtr pvReserved,',
-    '    IntPtr pPromptStruct,',
-    '    int dwFlags,',
-    '    out DATA_BLOB pDataOut);',
-    '  [DllImport("kernel32.dll", SetLastError = true)]',
-    '  private static extern IntPtr LocalFree(IntPtr hMem);',
-    '  public static byte[] Protect(byte[] plaintext) {',
-    '    DATA_BLOB inBlob = new DATA_BLOB();',
-    '    DATA_BLOB outBlob = new DATA_BLOB();',
-    '    try {',
-    '      inBlob.cbData = plaintext.Length;',
-    '      inBlob.pbData = Marshal.AllocHGlobal(plaintext.Length);',
-    '      Marshal.Copy(plaintext, 0, inBlob.pbData, plaintext.Length);',
-    '      if (!CryptProtectData(ref inBlob, null, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, CRYPTPROTECT_UI_FORBIDDEN, out outBlob) || outBlob.pbData == IntPtr.Zero) {',
-    '        throw new InvalidOperationException("CryptProtectData failed (error " + Marshal.GetLastWin32Error() + ")");',
-    '      }',
-    '      byte[] result = new byte[outBlob.cbData];',
-    '      Marshal.Copy(outBlob.pbData, result, 0, outBlob.cbData);',
-    '      return result;',
-    '    } finally {',
-    '      if (inBlob.pbData != IntPtr.Zero) { Marshal.FreeHGlobal(inBlob.pbData); }',
-    '      if (outBlob.pbData != IntPtr.Zero) { LocalFree(outBlob.pbData); }',
-    '    }',
-    '  }',
-    '  public static byte[] Unprotect(byte[] ciphertext) {',
-    '    DATA_BLOB inBlob = new DATA_BLOB();',
-    '    DATA_BLOB outBlob = new DATA_BLOB();',
-    '    try {',
-    '      inBlob.cbData = ciphertext.Length;',
-    '      inBlob.pbData = Marshal.AllocHGlobal(ciphertext.Length);',
-    '      Marshal.Copy(ciphertext, 0, inBlob.pbData, ciphertext.Length);',
-    '      if (!CryptUnprotectData(ref inBlob, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, CRYPTPROTECT_UI_FORBIDDEN, out outBlob) || outBlob.pbData == IntPtr.Zero) {',
-    '        throw new InvalidOperationException("CryptUnprotectData failed (error " + Marshal.GetLastWin32Error() + ")");',
-    '      }',
-    '      byte[] result = new byte[outBlob.cbData];',
-    '      Marshal.Copy(outBlob.pbData, result, 0, outBlob.cbData);',
-    '      return result;',
-    '    } finally {',
-    '      if (inBlob.pbData != IntPtr.Zero) { Marshal.FreeHGlobal(inBlob.pbData); }',
-    '      if (outBlob.pbData != IntPtr.Zero) { LocalFree(outBlob.pbData); }',
-    '    }',
-    '  }',
-    '}',
-    '"@',
-    'Add-Type -TypeDefinition $cs -Language CSharp',
+    'Add-Type -AssemblyName System.Security',
     '$inputB64 = [Console]::In.ReadToEnd().Trim()',
     'if ([string]::IsNullOrEmpty($inputB64)) { throw "Empty DPAPI input" }',
     '$inputBytes = [Convert]::FromBase64String($inputB64)',
-    `$outputBytes = [Hi0WinDpapi]::${methodCall}($inputBytes)`,
+    `$outputBytes = [System.Security.Cryptography.ProtectedData]::${methodCall}($inputBytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)`,
     '[Console]::Out.Write([Convert]::ToBase64String($outputBytes))',
   ].join('\n');
+}
+
+function decodeDpapiStdout(action: 'protect' | 'unprotect', stdout: string | Buffer): Buffer {
+  const outB64 = (Buffer.isBuffer(stdout) ? stdout.toString('utf8') : stdout).trim();
+  if (!outB64) {
+    throw new Error(`Windows DPAPI ${action} produced empty output.`);
+  }
+  const decoded = Buffer.from(outB64, 'base64');
+  if (decoded.length === 0) {
+    throw new Error(`Windows DPAPI ${action} produced invalid base64 output.`);
+  }
+  return decoded;
+}
+
+function wrapDpapiError(
+  action: 'protect' | 'unprotect',
+  err: unknown,
+  sensitiveValues: readonly string[],
+): WindowsVaultProtectionError {
+  if (err instanceof WindowsVaultProtectionError) {
+    return err;
+  }
+  const op = action === 'protect' ? 'dpapi-protect' : 'dpapi-unprotect';
+  const detail = formatSafeSubprocessError(err, sensitiveValues);
+  return new WindowsVaultProtectionError(
+    op,
+    `Windows DPAPI ${action} failed for vault master key (${detail}). Refusing to fall back to plaintext key storage.`,
+    { cause: err },
+  );
 }
 
 function invokeWindowsDpapi(
@@ -358,26 +539,52 @@ function invokeWindowsDpapi(
       },
     );
 
-    const outB64 = (Buffer.isBuffer(stdout) ? stdout.toString('utf8') : stdout).trim();
-    if (!outB64) {
-      throw new Error(`Windows DPAPI ${action} produced empty output.`);
-    }
-    const decoded = Buffer.from(outB64, 'base64');
-    if (decoded.length === 0) {
-      throw new Error(`Windows DPAPI ${action} produced invalid base64 output.`);
-    }
-    return decoded;
+    return decodeDpapiStdout(action, stdout);
   } catch (err) {
-    if (err instanceof WindowsVaultProtectionError) {
-      throw err;
+    throw wrapDpapiError(action, err, sensitiveValues);
+  }
+}
+
+async function invokeWindowsDpapiAsync(
+  action: 'protect' | 'unprotect',
+  inputBytes: Buffer,
+  runtime?: WindowsVaultProtectionRuntime,
+): Promise<Buffer> {
+  const inputB64 = inputBytes.toString('base64');
+  const sensitiveValues = [inputB64, inputBytes.toString('hex')];
+
+  try {
+    if (action === 'protect' && runtime?.dpapiProtect) {
+      const out = runtime.dpapiProtect(Buffer.from(inputBytes));
+      if (!Buffer.isBuffer(out) || out.length === 0) {
+        throw new Error('DPAPI protect returned empty ciphertext.');
+      }
+      return out;
     }
-    const op = action === 'protect' ? 'dpapi-protect' : 'dpapi-unprotect';
-    const detail = formatSafeSubprocessError(err, sensitiveValues);
-    throw new WindowsVaultProtectionError(
-      op,
-      `Windows DPAPI ${action} failed for vault master key (${detail}). Refusing to fall back to plaintext key storage.`,
-      { cause: err },
+    if (action === 'unprotect' && runtime?.dpapiUnprotect) {
+      const out = runtime.dpapiUnprotect(Buffer.from(inputBytes));
+      if (!Buffer.isBuffer(out) || out.length === 0) {
+        throw new Error('DPAPI unprotect returned empty plaintext.');
+      }
+      return out;
+    }
+
+    const env = resolveEnv(runtime);
+    const powershellBin = resolveSystem32Binary(
+      ['WindowsPowerShell', 'v1.0', 'powershell.exe'],
+      env,
     );
+    const script = buildDpapiPowerShellScript(action);
+    const stdout = await runExecFileAsync(
+      powershellBin,
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
+      runtime,
+      inputB64,
+    );
+
+    return decodeDpapiStdout(action, stdout);
+  } catch (err) {
+    throw wrapDpapiError(action, err, sensitiveValues);
   }
 }
 
@@ -388,11 +595,25 @@ export function protectWithWindowsDpapi(
   return invokeWindowsDpapi('protect', plaintext, runtime);
 }
 
+export async function protectWithWindowsDpapiAsync(
+  plaintext: Buffer,
+  runtime?: WindowsVaultProtectionRuntime,
+): Promise<Buffer> {
+  return invokeWindowsDpapiAsync('protect', plaintext, runtime);
+}
+
 export function unprotectWithWindowsDpapi(
   ciphertext: Buffer,
   runtime?: WindowsVaultProtectionRuntime,
 ): Buffer {
   return invokeWindowsDpapi('unprotect', ciphertext, runtime);
+}
+
+export async function unprotectWithWindowsDpapiAsync(
+  ciphertext: Buffer,
+  runtime?: WindowsVaultProtectionRuntime,
+): Promise<Buffer> {
+  return invokeWindowsDpapiAsync('unprotect', ciphertext, runtime);
 }
 
 function decodeLegacyMasterKey(raw: string, legacyEncoding: 'base64' | 'hex'): Buffer | null {
@@ -420,6 +641,58 @@ function formatDpapiSealedMasterKey(key: Buffer, runtime?: WindowsVaultProtectio
   return `${DPAPI_SEALED_KEY_PREFIX}${sealed.toString('base64')}\n`;
 }
 
+async function formatDpapiSealedMasterKeyAsync(
+  key: Buffer,
+  runtime?: WindowsVaultProtectionRuntime,
+): Promise<string> {
+  const sealed = await protectWithWindowsDpapiAsync(key, runtime);
+  return `${DPAPI_SEALED_KEY_PREFIX}${sealed.toString('base64')}\n`;
+}
+
+function parseDpapiCiphertextOrThrow(raw: string, platform: NodeJS.Platform): Buffer {
+  if (platform !== 'win32') {
+    throw new WindowsVaultProtectionError(
+      'unsupported-platform',
+      'Vault master key is sealed with Windows DPAPI and cannot be decrypted on this platform. Set HI0_VAULT_MASTER_KEY if roaming across platforms.',
+    );
+  }
+  const b64Ciphertext = raw.slice(DPAPI_SEALED_KEY_PREFIX.length).trim();
+  if (!b64Ciphertext) {
+    throw new WindowsVaultProtectionError(
+      'dpapi-unprotect',
+      'Vault master key file contains an empty DPAPI payload.',
+    );
+  }
+  const ciphertext = Buffer.from(b64Ciphertext, 'base64');
+  if (ciphertext.length === 0) {
+    throw new WindowsVaultProtectionError(
+      'dpapi-unprotect',
+      'Vault master key file contains an invalid base64 DPAPI payload.',
+    );
+  }
+  return ciphertext;
+}
+
+function assertUnsealedMasterKeyLength(unsealed: Buffer): Buffer {
+  if (unsealed.length !== 32) {
+    throw new WindowsVaultProtectionError(
+      'dpapi-unprotect',
+      `Windows DPAPI unprotect returned an unexpected master key length (${unsealed.length} bytes).`,
+    );
+  }
+  return unsealed;
+}
+
+function createInvalidMasterKeyError(
+  masterKeyPath: string,
+  legacyEncoding: 'base64' | 'hex',
+): WindowsVaultProtectionError {
+  return new WindowsVaultProtectionError(
+    'invalid-master-key',
+    `Vault master key file at ${masterKeyPath} is unreadable or corrupted (expected valid ${legacyEncoding} key or DPAPI-sealed payload). Refusing to overwrite existing key file.`,
+  );
+}
+
 export interface LoadOrCreateProtectedMasterKeyOptions {
   vaultDir: string;
   masterKeyPath: string;
@@ -432,12 +705,12 @@ export interface LoadOrCreateProtectedMasterKeyOptions {
  *
  * - On Windows (`win32`):
  *   - Applies owner-only NTFS ACLs (`SYSTEM` + current user SID) to the vault directory and key file.
- *   - Seals new master keys with DPAPI (`CryptProtectData` + `CRYPTPROTECT_UI_FORBIDDEN`, CurrentUser scope)
+ *   - Seals new master keys with DPAPI (`ProtectedData.Protect`, `CurrentUser` scope)
  *     in `hi0-dpapi-v1:<base64>` format.
  *   - Automatically migrates legacy plaintext base64/hex master keys in place to DPAPI-sealed format atomically.
- *   - Fails closed with `WindowsVaultProtectionError` if DPAPI sealing or unsealing fails.
+ *   - Fails closed with `WindowsVaultProtectionError` if DPAPI sealing/unsealing fails or an existing keyfile is unreadable.
  * - On non-Windows (POSIX):
- *   - Preserves existing `0o700` / `0o600` plaintext keyfile behavior unchanged.
+ *   - Preserves existing `0o700` / `0o600` plaintext keyfile behavior unchanged, failing closed if an existing keyfile is unreadable.
  */
 export function loadOrCreateProtectedMasterKey(
   options: LoadOrCreateProtectedMasterKeyOptions,
@@ -453,45 +726,21 @@ export function loadOrCreateProtectedMasterKey(
     const raw = readFileSync(masterKeyPath, 'utf8').trim();
 
     if (isDpapiSealedMasterKey(raw)) {
-      if (platform !== 'win32') {
-        throw new WindowsVaultProtectionError(
-          'unsupported-platform',
-          'Vault master key is sealed with Windows DPAPI and cannot be decrypted on this platform. Set HI0_VAULT_MASTER_KEY if roaming across platforms.',
-        );
-      }
-      const b64Ciphertext = raw.slice(DPAPI_SEALED_KEY_PREFIX.length).trim();
-      if (!b64Ciphertext) {
-        throw new WindowsVaultProtectionError(
-          'dpapi-unprotect',
-          'Vault master key file contains an empty DPAPI payload.',
-        );
-      }
-      const ciphertext = Buffer.from(b64Ciphertext, 'base64');
-      if (ciphertext.length === 0) {
-        throw new WindowsVaultProtectionError(
-          'dpapi-unprotect',
-          'Vault master key file contains an invalid base64 DPAPI payload.',
-        );
-      }
+      const ciphertext = parseDpapiCiphertextOrThrow(raw, platform);
       const unsealed = unprotectWithWindowsDpapi(ciphertext, runtime);
-      if (unsealed.length !== 32) {
-        throw new WindowsVaultProtectionError(
-          'dpapi-unprotect',
-          `Windows DPAPI unprotect returned an unexpected master key length (${unsealed.length} bytes).`,
-        );
-      }
-      return unsealed;
+      return assertUnsealedMasterKeyLength(unsealed);
     }
 
     const legacyKey = decodeLegacyMasterKey(raw, legacyEncoding);
-    if (legacyKey) {
-      if (platform === 'win32') {
-        // Migrate legacy plaintext master key in place to DPAPI-sealed format atomically.
-        const sealedContent = formatDpapiSealedMasterKey(legacyKey, runtime);
-        writeAtomicSecure(masterKeyPath, sealedContent, runtime);
-      }
-      return legacyKey;
+    if (!legacyKey) {
+      throw createInvalidMasterKeyError(masterKeyPath, legacyEncoding);
     }
+    if (platform === 'win32') {
+      // Migrate legacy plaintext master key in place to DPAPI-sealed format atomically.
+      const sealedContent = formatDpapiSealedMasterKey(legacyKey, runtime);
+      writeAtomicSecure(masterKeyPath, sealedContent, runtime);
+    }
+    return legacyKey;
   }
 
   const fresh = randomBytes(32);
@@ -502,5 +751,54 @@ export function loadOrCreateProtectedMasterKey(
   }
 
   writeAtomicSecure(masterKeyPath, formatLegacyMasterKey(fresh, legacyEncoding), runtime);
+  return fresh;
+}
+
+/**
+ * Non-blocking async counterpart to `loadOrCreateProtectedMasterKey()`.
+ */
+export async function loadOrCreateProtectedMasterKeyAsync(
+  options: LoadOrCreateProtectedMasterKeyOptions,
+): Promise<Buffer> {
+  const { vaultDir, masterKeyPath, legacyEncoding, runtime } = options;
+  const platform = resolvePlatform(runtime);
+
+  await mkdir(vaultDir, { recursive: true, mode: 0o700 });
+  await hardenVaultDirectoryAsync(vaultDir, runtime);
+
+  if (existsSync(masterKeyPath)) {
+    await hardenVaultFileAsync(masterKeyPath, runtime);
+    const raw = (await readFile(masterKeyPath, 'utf8')).trim();
+
+    if (isDpapiSealedMasterKey(raw)) {
+      const ciphertext = parseDpapiCiphertextOrThrow(raw, platform);
+      const unsealed = await unprotectWithWindowsDpapiAsync(ciphertext, runtime);
+      return assertUnsealedMasterKeyLength(unsealed);
+    }
+
+    const legacyKey = decodeLegacyMasterKey(raw, legacyEncoding);
+    if (!legacyKey) {
+      throw createInvalidMasterKeyError(masterKeyPath, legacyEncoding);
+    }
+    if (platform === 'win32') {
+      // Migrate legacy plaintext master key in place to DPAPI-sealed format atomically.
+      const sealedContent = await formatDpapiSealedMasterKeyAsync(legacyKey, runtime);
+      await writeAtomicSecureAsync(masterKeyPath, sealedContent, runtime);
+    }
+    return legacyKey;
+  }
+
+  const fresh = randomBytes(32);
+  if (platform === 'win32') {
+    const sealedContent = await formatDpapiSealedMasterKeyAsync(fresh, runtime);
+    await writeAtomicSecureAsync(masterKeyPath, sealedContent, runtime);
+    return fresh;
+  }
+
+  await writeAtomicSecureAsync(
+    masterKeyPath,
+    formatLegacyMasterKey(fresh, legacyEncoding),
+    runtime,
+  );
   return fresh;
 }

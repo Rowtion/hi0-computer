@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { HostConnectorVault } from '../src/connectors/connector-vault.js';
 import { GeminiKeyVault, GeminiVaultError } from '../src/gemini-key-vault.js';
@@ -11,15 +12,22 @@ import { ProviderSecretVault } from '../src/provider-secret-vault.js';
 import {
   DPAPI_SEALED_KEY_PREFIX,
   hardenVaultDirectory,
+  hardenVaultDirectoryAsync,
   hardenVaultFile,
+  hardenVaultFileAsync,
   isDpapiSealedMasterKey,
   loadOrCreateProtectedMasterKey,
+  loadOrCreateProtectedMasterKeyAsync,
   protectWithWindowsDpapi,
+  protectWithWindowsDpapiAsync,
   resolveCurrentWindowsUserSid,
+  resolveCurrentWindowsUserSidAsync,
   unprotectWithWindowsDpapi,
+  unprotectWithWindowsDpapiAsync,
   WindowsVaultProtectionError,
   type WindowsVaultProtectionRuntime,
   writeAtomicSecure,
+  writeAtomicSecureAsync,
 } from '../src/windows-vault-protection.js';
 
 const TEST_USER_SID = 'S-1-5-21-3623811015-3361044348-30300820-1013';
@@ -28,6 +36,8 @@ interface RecordedSubprocessCall {
   file: string;
   args: string[];
   options: Record<string, unknown> | undefined;
+  stdin?: string;
+  mode: 'sync' | 'async';
 }
 
 function makeFakeDpapiTransform(userTag = 'user-a') {
@@ -63,32 +73,36 @@ function createSimulatedWin32Runtime(options: {
   failProtect?: boolean;
   failUnprotect?: boolean;
   useSubprocessDpapi?: boolean;
+  forbidSyncExec?: boolean;
 } = {}): {
   runtime: WindowsVaultProtectionRuntime;
   calls: RecordedSubprocessCall[];
+  syncCalls: RecordedSubprocessCall[];
+  asyncCalls: RecordedSubprocessCall[];
   icaclsCalls: RecordedSubprocessCall[];
   powershellCalls: RecordedSubprocessCall[];
+  whoamiCalls: RecordedSubprocessCall[];
 } {
   const userSid = options.userSid ?? TEST_USER_SID;
   const dpapi = makeFakeDpapiTransform(options.userTag ?? 'user-a');
   const calls: RecordedSubprocessCall[] = [];
+  const syncCalls: RecordedSubprocessCall[] = [];
+  const asyncCalls: RecordedSubprocessCall[] = [];
   const icaclsCalls: RecordedSubprocessCall[] = [];
   const powershellCalls: RecordedSubprocessCall[] = [];
+  const whoamiCalls: RecordedSubprocessCall[] = [];
 
-  const mockExecFileSync = ((
-    file: string,
-    args?: readonly string[],
-    execOptions?: Record<string, unknown>,
-  ) => {
-    const record: RecordedSubprocessCall = {
-      file,
-      args: args ? [...args] : [],
-      options: execOptions,
-    };
+  const handleInvocation = (record: RecordedSubprocessCall, stdinText: string): string => {
     calls.push(record);
+    if (record.mode === 'sync') {
+      syncCalls.push(record);
+    } else {
+      asyncCalls.push(record);
+    }
 
-    const lowerFile = file.toLowerCase();
+    const lowerFile = record.file.toLowerCase();
     if (lowerFile.endsWith('whoami.exe')) {
+      whoamiCalls.push(record);
       // Simulate non-English localized domain/username with SID
       return `"WORKSTATION\\ユーザー名","${userSid}"\r\n`;
     }
@@ -127,7 +141,7 @@ function createSimulatedWin32Runtime(options: {
     if (lowerFile.endsWith('powershell.exe')) {
       powershellCalls.push(record);
       const script = record.args[record.args.length - 1] ?? '';
-      const inputB64 = typeof execOptions?.input === 'string' ? execOptions.input.trim() : '';
+      const inputB64 = stdinText.trim();
       const inputBytes = Buffer.from(inputB64, 'base64');
       if (script.includes('::Protect(')) {
         if (options.failProtect) {
@@ -149,13 +163,66 @@ function createSimulatedWin32Runtime(options: {
       }
       throw new Error(`Unexpected powershell script: ${script.slice(0, 80)}`);
     }
-    throw new Error(`Unexpected subprocess invocation: ${file}`);
+    throw new Error(`Unexpected subprocess invocation: ${record.file}`);
+  };
+
+  const mockExecFileSync = ((
+    file: string,
+    args?: readonly string[],
+    execOptions?: Record<string, unknown>,
+  ) => {
+    if (options.forbidSyncExec) {
+      throw new Error(`Unexpected synchronous execFileSync invocation: ${file}`);
+    }
+    const stdinText = typeof execOptions?.input === 'string' ? execOptions.input : '';
+    const record: RecordedSubprocessCall = {
+      file,
+      args: args ? [...args] : [],
+      options: execOptions,
+      stdin: stdinText,
+      mode: 'sync',
+    };
+    return handleInvocation(record, stdinText);
   }) as unknown as typeof execFileSync;
+
+  const mockExecFile = ((
+    file: string,
+    args?: readonly string[],
+    execOptions?: Record<string, unknown>,
+    callback?: (err: Error | null, stdout: string, stderr: string) => void,
+  ) => {
+    const stdin = new PassThrough();
+    const chunks: Buffer[] = [];
+    stdin.on('data', (chunk: Buffer | string) => {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8'));
+    });
+    stdin.on('end', () => {
+      const stdinText = Buffer.concat(chunks).toString('utf8');
+      const record: RecordedSubprocessCall = {
+        file,
+        args: args ? [...args] : [],
+        options: execOptions,
+        stdin: stdinText,
+        mode: 'async',
+      };
+      setImmediate(() => {
+        try {
+          const stdout = handleInvocation(record, stdinText);
+          callback?.(null, stdout, '');
+        } catch (err) {
+          const e = err as Error & { stderr?: string };
+          callback?.(e, '', e.stderr ?? e.message);
+        }
+      });
+    });
+    return { stdin };
+  }) as unknown as typeof execFile;
 
   const runtime: WindowsVaultProtectionRuntime = {
     platform: 'win32',
     env: { SystemRoot: 'C:\\Windows' },
     execFileSync: mockExecFileSync,
+    execFile: mockExecFile,
     ...(options.useSubprocessDpapi
       ? {}
       : {
@@ -174,10 +241,17 @@ function createSimulatedWin32Runtime(options: {
         }),
   };
 
-  return { runtime, calls, icaclsCalls, powershellCalls };
+  return { runtime, calls, syncCalls, asyncCalls, icaclsCalls, powershellCalls, whoamiCalls };
 }
 
-test('Windows DPAPI subprocess helper uses CRYPTPROTECT_UI_FORBIDDEN, stdin-only secret transfer, and windowsHide', () => {
+function hasAclForAtomicTarget(icaclsCalls: readonly RecordedSubprocessCall[], targetPath: string): boolean {
+  return icaclsCalls.some((c) => {
+    const arg = c.args[0];
+    return typeof arg === 'string' && (arg === targetPath || (arg.startsWith(`${targetPath}.`) && arg.endsWith('.tmp')));
+  });
+}
+
+test('Windows DPAPI subprocess helper uses built-in .NET ProtectedData without C# compilation, stdin-only secret transfer, and windowsHide', () => {
   const { runtime, powershellCalls } = createSimulatedWin32Runtime({ useSubprocessDpapi: true });
   const masterKey = randomBytes(32);
   const rawB64 = masterKey.toString('base64');
@@ -198,9 +272,12 @@ test('Windows DPAPI subprocess helper uses CRYPTPROTECT_UI_FORBIDDEN, stdin-only
     assert.ok(call.args.includes('-NoProfile'));
     assert.ok(call.args.includes('-NonInteractive'));
     const joinedArgs = call.args.join(' ');
-    assert.ok(joinedArgs.includes('CRYPTPROTECT_UI_FORBIDDEN = 0x1'));
-    assert.ok(joinedArgs.includes('CryptProtectData'));
-    assert.ok(joinedArgs.includes('CryptUnprotectData'));
+    assert.ok(joinedArgs.includes('Add-Type -AssemblyName System.Security'));
+    assert.ok(joinedArgs.includes('[System.Security.Cryptography.ProtectedData]::'));
+    assert.ok(joinedArgs.includes('[System.Security.Cryptography.DataProtectionScope]::CurrentUser'));
+    // Must never compile inline C# via Add-Type -TypeDefinition / -Language CSharp
+    assert.equal(joinedArgs.includes('-Language CSharp'), false);
+    assert.equal(joinedArgs.includes('-TypeDefinition'), false);
     // Raw master key must NEVER appear in command arguments
     assert.equal(joinedArgs.includes(rawB64), false);
     assert.equal(joinedArgs.includes(rawHex), false);
@@ -209,7 +286,7 @@ test('Windows DPAPI subprocess helper uses CRYPTPROTECT_UI_FORBIDDEN, stdin-only
   assert.equal(powershellCalls[1]!.options?.input, sealed.toString('base64'));
 });
 
-test('NTFS ACL helper resolves non-English user SID via whoami.exe and applies owner-only icacls grants', (t) => {
+test('NTFS ACL helper resolves non-English user SID, runs icacls.exe once per writeAtomicSecure, and caches hardened directories', (t) => {
   const warnMock = t.mock.method(console, 'warn', () => {});
   const { runtime, icaclsCalls } = createSimulatedWin32Runtime();
   const root = mkdtempSync(join(tmpdir(), 'hi0-win-acl-'));
@@ -218,10 +295,19 @@ test('NTFS ACL helper resolves non-English user SID via whoami.exe and applies o
   try {
     assert.equal(resolveCurrentWindowsUserSid(runtime), TEST_USER_SID);
     hardenVaultDirectory(root, runtime);
-    writeAtomicSecure(filePath, 'test-data', runtime);
-    hardenVaultFile(filePath, runtime);
+    // Second call on same directory is served from cache and does not re-run icacls.exe
+    hardenVaultDirectory(root, runtime);
+    assert.equal(icaclsCalls.length, 1);
 
-    assert.ok(icaclsCalls.length >= 4);
+    writeAtomicSecure(filePath, 'test-data', runtime);
+    // writeAtomicSecure hardens tmpPath once before rename (preserving ACL across rename)
+    assert.equal(icaclsCalls.length, 2);
+    assert.ok(icaclsCalls[1]!.args[0]!.startsWith(`${filePath}.`));
+    assert.ok(icaclsCalls[1]!.args[0]!.endsWith('.tmp'));
+
+    hardenVaultFile(filePath, runtime);
+    assert.equal(icaclsCalls.length, 3);
+
     assert.deepEqual(icaclsCalls[0]!.file, 'C:\\Windows\\System32\\icacls.exe');
     assert.deepEqual(icaclsCalls[0]!.args, [
       root,
@@ -298,8 +384,8 @@ test('ProviderSecretVault seals master key with DPAPI, applies NTFS ACLs on crea
 
     const aclTargetsOnCreate = new Set(win1.icaclsCalls.map((c) => c.args[0]));
     assert.equal(aclTargetsOnCreate.has(freshVaultDir), true);
-    assert.equal(aclTargetsOnCreate.has(freshKeyPath), true);
-    assert.equal(aclTargetsOnCreate.has(freshEncPath), true);
+    assert.equal(hasAclForAtomicTarget(win1.icaclsCalls, freshKeyPath), true);
+    assert.equal(hasAclForAtomicTarget(win1.icaclsCalls, freshEncPath), true);
 
     // Reload with same Windows user succeeds and hardens directory, key, and envelope on load
     const win2 = createSimulatedWin32Runtime();
@@ -379,8 +465,8 @@ test('GeminiKeyVault seals master key with DPAPI, applies NTFS ACLs on create/lo
 
     const aclTargetsOnCreate = new Set(win1.icaclsCalls.map((c) => c.args[0]));
     assert.equal(aclTargetsOnCreate.has(freshVaultDir), true);
-    assert.equal(aclTargetsOnCreate.has(freshKeyPath), true);
-    assert.equal(aclTargetsOnCreate.has(freshEncPath), true);
+    assert.equal(hasAclForAtomicTarget(win1.icaclsCalls, freshKeyPath), true);
+    assert.equal(hasAclForAtomicTarget(win1.icaclsCalls, freshEncPath), true);
 
     const win2 = createSimulatedWin32Runtime();
     const vault2 = new GeminiKeyVault({
@@ -444,8 +530,8 @@ test('HostConnectorVault seals vault.key with DPAPI, applies NTFS ACLs on create
 
     const aclTargetsOnCreate = new Set(win1.icaclsCalls.map((c) => c.args[0]));
     assert.equal(aclTargetsOnCreate.has(freshDir), true);
-    assert.equal(aclTargetsOnCreate.has(freshKeyPath), true);
-    assert.equal(aclTargetsOnCreate.has(freshEncPath), true);
+    assert.equal(hasAclForAtomicTarget(win1.icaclsCalls, freshKeyPath), true);
+    assert.equal(hasAclForAtomicTarget(win1.icaclsCalls, freshEncPath), true);
 
     const win2 = createSimulatedWin32Runtime();
     const vault2 = new HostConnectorVault({
@@ -585,7 +671,10 @@ test('Explicit masterKey and HI0_VAULT_MASTER_KEY bypass DPAPI keyfile creation 
       secrets: { botToken: '777777:EXPLICIT-MASTER-KEY-TOKEN' },
     });
     assert.equal(existsSync(join(explicitDir, 'connectors', 'vault.key')), false);
-    assert.ok(winExplicit.icaclsCalls.some((c) => c.args[0] === join(explicitDir, 'connectors', 'vault.enc.json')));
+    assert.equal(
+      hasAclForAtomicTarget(winExplicit.icaclsCalls, join(explicitDir, 'connectors', 'vault.enc.json')),
+      true,
+    );
 
     // HI0_VAULT_MASTER_KEY env override bypasses DPAPI and key file creation
     process.env.HI0_VAULT_MASTER_KEY = 'shared-roaming-master-passphrase';
@@ -597,7 +686,10 @@ test('Explicit masterKey and HI0_VAULT_MASTER_KEY bypass DPAPI keyfile creation 
     });
     envVault.setKey('AIzaSyEnvOverrideGeminiKey1234567890');
     assert.equal(existsSync(join(envDir, 'vault', 'gemini-key.master.key')), false);
-    assert.ok(winEnv.icaclsCalls.some((c) => c.args[0] === join(envDir, 'vault', 'gemini-key.enc.json')));
+    assert.equal(
+      hasAclForAtomicTarget(winEnv.icaclsCalls, join(envDir, 'vault', 'gemini-key.enc.json')),
+      true,
+    );
 
     // POSIX mode preserves 0o700/0o600 and never invokes Windows commands
     if (process.platform !== 'win32') {
@@ -624,6 +716,217 @@ test('Explicit masterKey and HI0_VAULT_MASTER_KEY bypass DPAPI keyfile creation 
     } else {
       process.env.HI0_VAULT_MASTER_KEY = prevEnv;
     }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Async Windows protection helpers use execFile without execFileSync, cache directory ACLs, and run single icacls per write', async () => {
+  const sim = createSimulatedWin32Runtime({
+    useSubprocessDpapi: true,
+    forbidSyncExec: true,
+  });
+  const root = mkdtempSync(join(tmpdir(), 'hi0-win-async-helpers-'));
+  const vaultDir = join(root, 'vault');
+  const keyPath = join(vaultDir, 'master.key');
+  const dataPath = join(vaultDir, 'secret.json');
+
+  try {
+    assert.equal(await resolveCurrentWindowsUserSidAsync(sim.runtime), TEST_USER_SID);
+
+    const plaintext = randomBytes(32);
+    const sealed = await protectWithWindowsDpapiAsync(plaintext, sim.runtime);
+    assert.equal(sealed.equals(plaintext), false);
+    const unsealed = await unprotectWithWindowsDpapiAsync(sealed, sim.runtime);
+    assert.deepEqual(unsealed, plaintext);
+
+    assert.equal(sim.powershellCalls.length, 2);
+    assert.equal(sim.powershellCalls[0]!.stdin, plaintext.toString('base64'));
+    assert.equal(sim.powershellCalls[1]!.stdin, sealed.toString('base64'));
+    for (const call of sim.powershellCalls) {
+      assert.equal(call.mode, 'async');
+      assert.equal(call.options?.windowsHide, true);
+      const joinedArgs = call.args.join(' ');
+      assert.ok(joinedArgs.includes('Add-Type -AssemblyName System.Security'));
+      assert.ok(joinedArgs.includes('[System.Security.Cryptography.ProtectedData]::'));
+      assert.equal(joinedArgs.includes('-Language CSharp'), false);
+    }
+
+    const createdKey = await loadOrCreateProtectedMasterKeyAsync({
+      vaultDir,
+      masterKeyPath: keyPath,
+      legacyEncoding: 'base64',
+      runtime: sim.runtime,
+    });
+    assert.equal(createdKey.length, 32);
+    assert.equal(isDpapiSealedMasterKey(readFileSync(keyPath, 'utf8')), true);
+
+    const icaclsBeforeDirRepeat = sim.icaclsCalls.length;
+    await hardenVaultDirectoryAsync(vaultDir, sim.runtime);
+    assert.equal(sim.icaclsCalls.length, icaclsBeforeDirRepeat, 'cached directory should skip icacls.exe');
+
+    const icaclsBeforeWrite = sim.icaclsCalls.length;
+    await writeAtomicSecureAsync(dataPath, '{"ok":true}\n', sim.runtime);
+    assert.equal(sim.icaclsCalls.length, icaclsBeforeWrite + 1, 'writeAtomicSecureAsync should invoke icacls.exe once');
+    assert.equal(readFileSync(dataPath, 'utf8'), '{"ok":true}\n');
+
+    await hardenVaultFileAsync(dataPath, sim.runtime);
+    assert.equal(sim.icaclsCalls.length, icaclsBeforeWrite + 2);
+
+    // Reloading master key asynchronously returns the exact same 32-byte key
+    const reloadedKey = await loadOrCreateProtectedMasterKeyAsync({
+      vaultDir,
+      masterKeyPath: keyPath,
+      legacyEncoding: 'base64',
+      runtime: sim.runtime,
+    });
+    assert.deepEqual(reloadedKey, createdKey);
+    assert.equal(sim.syncCalls.length, 0);
+    assert.ok(sim.asyncCalls.length > 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('GeminiKeyVault and ProviderSecretVault warmupAsync/refreshAsync pre-warm Windows SID and master key asynchronously', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-win-async-warmup-'));
+  const geminiDataDir = join(root, 'gemini');
+  const providerDataDir = join(root, 'provider');
+
+  try {
+    // Seed both vaults on simulated Windows
+    const seedGeminiSim = createSimulatedWin32Runtime({ useSubprocessDpapi: true });
+    const seedGemini = new GeminiKeyVault({
+      baseDataDir: geminiDataDir,
+      vaultProtection: seedGeminiSim.runtime,
+    });
+    seedGemini.setKey('AIzaSyAsyncWarmupGeminiKey1234567890');
+
+    const seedProviderSim = createSimulatedWin32Runtime({ useSubprocessDpapi: true });
+    const seedProvider = new ProviderSecretVault({
+      baseDataDir: providerDataDir,
+      vaultProtection: seedProviderSim.runtime,
+    });
+    seedProvider.setApiKey('openai', 'sk-async-warmup-provider-key-12345');
+
+    // Reload via warmupAsync / refreshAsync with execFileSync strictly forbidden
+    const geminiAsyncSim = createSimulatedWin32Runtime({
+      useSubprocessDpapi: true,
+      forbidSyncExec: true,
+    });
+    const geminiVault = new GeminiKeyVault({
+      baseDataDir: geminiDataDir,
+      vaultProtection: geminiAsyncSim.runtime,
+    });
+    await geminiVault.warmupAsync();
+    assert.equal(geminiVault.isLoaded(), true);
+    assert.equal(geminiVault.getKey(), 'AIzaSyAsyncWarmupGeminiKey1234567890');
+    assert.equal(geminiAsyncSim.syncCalls.length, 0);
+    assert.ok(geminiAsyncSim.whoamiCalls.length >= 1);
+    assert.equal(geminiAsyncSim.powershellCalls.length, 1);
+
+    const providerAsyncSim = createSimulatedWin32Runtime({
+      useSubprocessDpapi: true,
+      forbidSyncExec: true,
+    });
+    const providerVault = new ProviderSecretVault({
+      baseDataDir: providerDataDir,
+      vaultProtection: providerAsyncSim.runtime,
+    });
+    await providerVault.refreshAsync();
+    assert.equal(providerVault.isLoaded(), true);
+    assert.equal(providerVault.getApiKey('openai'), 'sk-async-warmup-provider-key-12345');
+    assert.equal(providerAsyncSim.syncCalls.length, 0);
+    assert.ok(providerAsyncSim.whoamiCalls.length >= 1);
+    assert.equal(providerAsyncSim.powershellCalls.length, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('loadOrCreateProtectedMasterKey fails closed without overwriting empty or corrupt legacy keyfiles', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-win-corrupt-legacy-'));
+
+  try {
+    const cases: Array<{ name: string; legacyEncoding: 'base64' | 'hex'; content: string }> = [
+      { name: 'empty-base64', legacyEncoding: 'base64', content: '' },
+      { name: 'whitespace-base64', legacyEncoding: 'base64', content: '   \n\t  ' },
+      { name: 'truncated-base64', legacyEncoding: 'base64', content: Buffer.from('short-key').toString('base64') },
+      { name: 'empty-hex', legacyEncoding: 'hex', content: '' },
+      { name: 'truncated-hex', legacyEncoding: 'hex', content: 'deadbeef1234' },
+    ];
+
+    for (const tc of cases) {
+      const dir = join(root, tc.name);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const keyPath = join(dir, 'master.key');
+      writeFileSync(keyPath, tc.content, 'utf8');
+
+      // Sync check (win32)
+      const winSim = createSimulatedWin32Runtime();
+      assert.throws(
+        () =>
+          loadOrCreateProtectedMasterKey({
+            vaultDir: dir,
+            masterKeyPath: keyPath,
+            legacyEncoding: tc.legacyEncoding,
+            runtime: winSim.runtime,
+          }),
+        (err: unknown) =>
+          err instanceof WindowsVaultProtectionError && err.operation === 'invalid-master-key',
+        `Expected sync win32 fail-closed for ${tc.name}`,
+      );
+      assert.equal(readFileSync(keyPath, 'utf8'), tc.content, `File must remain unmodified for ${tc.name}`);
+
+      // Async check (win32)
+      const winAsyncSim = createSimulatedWin32Runtime({ forbidSyncExec: true });
+      await assert.rejects(
+        () =>
+          loadOrCreateProtectedMasterKeyAsync({
+            vaultDir: dir,
+            masterKeyPath: keyPath,
+            legacyEncoding: tc.legacyEncoding,
+            runtime: winAsyncSim.runtime,
+          }),
+        (err: unknown) =>
+          err instanceof WindowsVaultProtectionError && err.operation === 'invalid-master-key',
+        `Expected async win32 fail-closed for ${tc.name}`,
+      );
+      assert.equal(readFileSync(keyPath, 'utf8'), tc.content, `File must remain unmodified after async load for ${tc.name}`);
+
+      // Sync check (POSIX)
+      assert.throws(
+        () =>
+          loadOrCreateProtectedMasterKey({
+            vaultDir: dir,
+            masterKeyPath: keyPath,
+            legacyEncoding: tc.legacyEncoding,
+            runtime: { platform: 'linux' },
+          }),
+        (err: unknown) =>
+          err instanceof WindowsVaultProtectionError && err.operation === 'invalid-master-key',
+        `Expected sync POSIX fail-closed for ${tc.name}`,
+      );
+      assert.equal(readFileSync(keyPath, 'utf8'), tc.content, `File must remain unmodified on POSIX for ${tc.name}`);
+    }
+
+    // HostConnectorVault also fails closed without overwriting a truncated legacy vault.key
+    const connectorDir = join(root, 'corrupt-connector');
+    const connectorsSubdir = join(connectorDir, 'connectors');
+    mkdirSync(connectorsSubdir, { recursive: true, mode: 0o700 });
+    const connectorKeyPath = join(connectorsSubdir, 'vault.key');
+    writeFileSync(connectorKeyPath, 'truncated-key', 'utf8');
+    const connectorSim = createSimulatedWin32Runtime();
+    assert.throws(
+      () =>
+        new HostConnectorVault({
+          dataDir: connectorDir,
+          vaultProtection: connectorSim.runtime,
+        }),
+      (err: unknown) =>
+        err instanceof WindowsVaultProtectionError && err.operation === 'invalid-master-key',
+    );
+    assert.equal(readFileSync(connectorKeyPath, 'utf8'), 'truncated-key');
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
