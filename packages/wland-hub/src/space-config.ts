@@ -15,7 +15,6 @@ import {
   renameSync,
   rmSync,
   statSync,
-  unlinkSync,
   writeFileSync,
   writeSync,
   type Stats,
@@ -398,89 +397,6 @@ function resolveSharedTargetPath(rootDir: string, targetPath: string): { rootRea
   return { rootReal, full };
 }
 
-/**
- * Safely and atomically write a regular file inside a guest-shared host directory:
- * verifies every ancestor via `lstatSync` + `realpathSync`, rejects target symlinks
- * (including dangling symlinks!), writes to an exclusive random temp sibling (`O_EXCL | O_NOFOLLOW`),
- * and atomically renames over the target.
- */
-function safeWriteSharedFile(
-  rootDir: string,
-  targetPath: string,
-  data: string | Uint8Array,
-  options?: { mode?: number; createParents?: boolean },
-): void {
-  const { rootReal, full } = resolveSharedTargetPath(rootDir, targetPath);
-  if (
-    !isPathEqualOrInside(full, rootReal) ||
-    normalizeComparablePath(full) === normalizeComparablePath(rootReal)
-  ) {
-    throw Object.assign(new Error('Target path escapes shared root directory'), { code: 'EACCES' });
-  }
-  const parentDir = dirname(full);
-  assertSafeSharedAncestors(rootReal, parentDir, Boolean(options?.createParents));
-
-  const checkTargetNotSymlinkOrDir = (): void => {
-    try {
-      const lst = lstatSync(full);
-      if (lst.isSymbolicLink()) {
-        throw Object.assign(new Error('Refusing to write through symbolic link in shared directory'), {
-          code: 'ELOOP',
-        });
-      }
-      if (lst.isDirectory()) {
-        throw Object.assign(new Error('Refusing to overwrite directory in shared directory'), {
-          code: 'EISDIR',
-        });
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-        throw err;
-      }
-    }
-  };
-
-  checkTargetNotSymlinkOrDir();
-
-  const buf = typeof data === 'string' ? Buffer.from(data, 'utf8') : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-  const tmpPath = join(
-    parentDir,
-    `.${basename(full)}.hi0tmp.${process.pid}.${randomBytes(6).toString('hex')}`,
-  );
-  const createFlags =
-    constants.O_WRONLY |
-    constants.O_CREAT |
-    constants.O_EXCL |
-    (constants.O_NOFOLLOW ?? 0);
-  const fd = openSync(tmpPath, createFlags, options?.mode ?? 0o600);
-  let closed = false;
-  try {
-    let offset = 0;
-    while (offset < buf.length) {
-      offset += writeSync(fd, buf, offset, buf.length - offset);
-    }
-    closeSync(fd);
-    closed = true;
-    assertSafeSharedAncestors(rootReal, parentDir, false);
-    checkTargetNotSymlinkOrDir();
-    renameSync(tmpPath, full);
-  } catch (err) {
-    if (!closed) {
-      try {
-        closeSync(fd);
-      } catch {
-        // Ignore close failure
-      }
-    }
-    try {
-      rmSync(tmpPath, { force: true });
-    } catch {
-      // Ignore temp cleanup failure
-    }
-    throw err;
-  }
-}
-
 export async function assertSafeSharedAncestorsAsync(
   rootReal: string,
   parentDir: string,
@@ -551,9 +467,10 @@ async function resolveSharedTargetPathAsync(
 }
 
 /**
- * Async counterpart of `safeWriteSharedFile`: verifies every ancestor via `lstat` + `realpath`,
- * rejects target symlinks (including dangling symlinks), writes to an exclusive random temp
- * sibling (`O_EXCL | O_NOFOLLOW`), and atomically renames over the target.
+ * Safely and atomically write a regular file inside a guest-shared host directory:
+ * verifies every ancestor via `lstat` + `realpath`, rejects target symlinks (including
+ * dangling symlinks), writes to an exclusive random temp sibling (`O_EXCL | O_NOFOLLOW`),
+ * and atomically renames over the target.
  */
 async function safeWriteSharedFileAsync(
   rootDir: string,
@@ -952,181 +869,6 @@ function isPlatformSystemRootSymlink(absPath: string): boolean {
   return false;
 }
 
-function assertNoSymlinkAncestors(absDir: string): void {
-  let cur = resolve(absDir);
-  for (let i = 0; i < 64; i += 1) {
-    const lst = lstatSync(cur);
-    if (lst.isSymbolicLink() && !isPlatformSystemRootSymlink(cur)) {
-      throw Object.assign(new Error(`Symlink directory component rejected: ${cur}`), { code: 'ELOOP' });
-    }
-    const parent = dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
-  }
-}
-
-/**
- * Safely write or append to a regular file using `O_NOFOLLOW` + `lstatSync`/`fstatSync`,
- * rejecting existing or dangling symlinks and directories. When `boundaryRoot` is provided,
- * enforces full ancestor confinement under `boundaryRoot` (using `safeWriteSharedFile` for
- * non-append writes and `assertSafeSharedAncestors` + inode identity verification for appends).
- */
-export function safeWriteFileNoFollow(
-  filePath: string,
-  data: Buffer | string,
-  options?: { append?: boolean; mode?: number; boundaryRoot?: string },
-): void {
-  const buf = typeof data === 'string' ? Buffer.from(data, 'utf8') : data;
-  if (options?.boundaryRoot !== undefined) {
-    if (!options.append) {
-      safeWriteSharedFile(options.boundaryRoot, filePath, buf, {
-        mode: options.mode ?? 0o644,
-        createParents: false,
-      });
-      return;
-    }
-    const { rootReal, full } = resolveSharedTargetPath(options.boundaryRoot, filePath);
-    if (
-      !isPathEqualOrInside(full, rootReal) ||
-      normalizeComparablePath(full) === normalizeComparablePath(rootReal)
-    ) {
-      throw Object.assign(new Error('Target path escapes shared root directory'), { code: 'EACCES' });
-    }
-    const parentDir = dirname(full);
-    assertSafeSharedAncestors(rootReal, parentDir, false);
-    try {
-      const lst = lstatSync(full);
-      if (lst.isSymbolicLink()) {
-        throw Object.assign(new Error('Refusing to write through symbolic link'), { code: 'ELOOP' });
-      }
-      if (lst.isDirectory()) {
-        throw Object.assign(new Error('Refusing to overwrite directory'), { code: 'EISDIR' });
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-        throw err;
-      }
-    }
-    const flags =
-      constants.O_WRONLY |
-      constants.O_CREAT |
-      constants.O_APPEND |
-      (constants.O_NOFOLLOW ?? 0);
-    const fd = openSync(full, flags, options.mode ?? 0o644);
-    try {
-      const fst = fstatSync(fd, { bigint: true });
-      if (!fst.isFile()) {
-        throw Object.assign(new Error('Write target is not a regular file'), { code: 'EACCES' });
-      }
-      assertSafeSharedAncestors(rootReal, parentDir, false);
-      const postLst = lstatSync(full, { bigint: true });
-      const sameIdentity =
-        process.platform === 'win32'
-          ? (postLst.ino === 0n || fst.ino === 0n || fst.ino === postLst.ino) && !postLst.isSymbolicLink()
-          : fst.ino === postLst.ino && fst.dev === postLst.dev && !postLst.isSymbolicLink();
-      if (!sameIdentity) {
-        throw Object.assign(new Error('Write target changed identity during open'), { code: 'EACCES' });
-      }
-      let offset = 0;
-      while (offset < buf.length) {
-        offset += writeSync(fd, buf, offset, buf.length - offset);
-      }
-    } finally {
-      closeSync(fd);
-    }
-    return;
-  }
-
-  assertNoSymlinkAncestors(dirname(resolve(filePath)));
-  try {
-    const lst = lstatSync(filePath);
-    if (lst.isSymbolicLink()) {
-      throw Object.assign(new Error('Refusing to write through symbolic link'), { code: 'ELOOP' });
-    }
-    if (lst.isDirectory()) {
-      throw Object.assign(new Error('Refusing to overwrite directory'), { code: 'EISDIR' });
-    }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-      throw err;
-    }
-  }
-  const flags =
-    constants.O_WRONLY |
-    constants.O_CREAT |
-    (options?.append ? constants.O_APPEND : constants.O_TRUNC) |
-    (constants.O_NOFOLLOW ?? 0);
-  const fd = openSync(filePath, flags, options?.mode ?? 0o644);
-  try {
-    const fst = fstatSync(fd);
-    if (!fst.isFile()) {
-      throw Object.assign(new Error('Write target is not a regular file'), { code: 'EACCES' });
-    }
-    let offset = 0;
-    while (offset < buf.length) {
-      offset += writeSync(fd, buf, offset, buf.length - offset);
-    }
-  } finally {
-    closeSync(fd);
-  }
-}
-
-/**
- * Safely create directory components starting from an existing confined ancestor without
- * traversing any symlinked directory component.
- */
-export function safeMkdirNoFollow(dirPath: string, boundaryRoot?: string): void {
-  const absDir = resolve(dirPath);
-  if (boundaryRoot !== undefined) {
-    const { rootReal, full } = resolveSharedTargetPath(boundaryRoot, absDir);
-    assertSafeSharedAncestors(rootReal, full, true);
-    return;
-  }
-  // Walk up to nearest existing directory, unconditionally rejecting any symlink ancestor
-  const missing: string[] = [];
-  let cur = absDir;
-  for (let i = 0; i < 64; i += 1) {
-    try {
-      const lst = lstatSync(cur);
-      if (lst.isSymbolicLink()) {
-        if (!isPlatformSystemRootSymlink(cur)) {
-          throw Object.assign(new Error(`Symlink directory component rejected: ${cur}`), { code: 'ELOOP' });
-        }
-        cur = realpathCanonical(cur);
-        break;
-      }
-      if (!lst.isDirectory()) {
-        throw Object.assign(new Error(`Ancestor is not a directory: ${cur}`), { code: 'ENOTDIR' });
-      }
-      assertNoSymlinkAncestors(cur);
-      break;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-        throw err;
-      }
-      const parent = dirname(cur);
-      if (parent === cur) break;
-      missing.unshift(basename(cur));
-      cur = parent;
-    }
-  }
-  for (const part of missing) {
-    cur = join(cur, part);
-    try {
-      mkdirSync(cur, { mode: 0o755 });
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
-    }
-    const lst = lstatSync(cur);
-    if (lst.isSymbolicLink()) {
-      throw Object.assign(new Error(`Symlink directory component rejected: ${cur}`), { code: 'ELOOP' });
-    }
-    if (!lst.isDirectory()) {
-      throw Object.assign(new Error(`Path component is not a directory: ${cur}`), { code: 'ENOTDIR' });
-    }
-  }
-}
-
 function lstatOrNull(targetPath: string): Stats | null {
   try {
     return lstatSync(targetPath);
@@ -1237,376 +979,6 @@ export function writeWorkspaceSubpathNoSymlink(
 }
 
 /**
- * Safely unlink a regular file at `rootDir/<relSegments>` without following any symlink
- * ancestor or leaf, and without creating missing directories. Returns `true` if a file was
- * removed, or `false` if any path component did not exist.
- */
-export function unlinkWorkspaceSubpathNoSymlink(
-  rootDir: string,
-  relSegments: readonly string[],
-): boolean {
-  if (relSegments.length === 0) {
-    throw new Error('relSegments must not be empty');
-  }
-  const root = resolve(rootDir);
-  const rootStat = lstatOrNull(root);
-  if (!rootStat) {
-    return false;
-  }
-  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-    throw new Error(`ELOOP: Workspace root is a symlink or non-directory: ${root}`);
-  }
-
-  let cur = root;
-  for (const seg of relSegments.slice(0, -1)) {
-    if (!seg || seg === '.' || seg === '..' || seg.includes('/') || seg.includes('\\')) {
-      throw new Error(`Invalid workspace subpath segment: ${seg}`);
-    }
-    cur = join(cur, seg);
-    const st = lstatOrNull(cur);
-    if (!st) {
-      return false;
-    }
-    if (st.isSymbolicLink() || !st.isDirectory()) {
-      throw new Error(`ELOOP: Refusing symlink or non-directory in workspace subpath: ${cur}`);
-    }
-  }
-
-  const leaf = relSegments[relSegments.length - 1];
-  if (!leaf || leaf === '.' || leaf === '..' || leaf.includes('/') || leaf.includes('\\')) {
-    throw new Error(`Invalid workspace filename: ${leaf}`);
-  }
-  const filePath = join(cur, leaf);
-  const leafStat = lstatOrNull(filePath);
-  if (!leafStat) {
-    return false;
-  }
-  if (leafStat.isSymbolicLink() || leafStat.isDirectory()) {
-    throw new Error(`ELOOP: Refusing to unlink symlink or directory: ${filePath}`);
-  }
-  try {
-    unlinkSync(filePath);
-    return true;
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
-      return false;
-    }
-    throw err;
-  }
-}
-
-function writeStagedFileSync(filePath: string, data: Buffer, mode: number): void {
-  const flags =
-    constants.O_WRONLY |
-    constants.O_CREAT |
-    constants.O_EXCL |
-    (constants.O_NOFOLLOW ?? 0);
-  const effectiveMode = process.platform === 'win32' ? 0o666 : (mode & 0o777) || 0o644;
-  const fd = openSync(filePath, flags, effectiveMode);
-  try {
-    const fst = fstatSync(fd);
-    if (!fst.isFile()) {
-      throw Object.assign(new Error('Staged copy target is not a regular file'), { code: 'EACCES' });
-    }
-    let offset = 0;
-    while (offset < data.length) {
-      offset += writeSync(fd, data, offset, data.length - offset);
-    }
-  } finally {
-    closeSync(fd);
-  }
-}
-
-function mergeClaimedDirIntoStageSync(
-  claimDir: string,
-  stageDir: string,
-  depth: number,
-  maxDepth: number,
-): void {
-  if (depth > maxDepth) {
-    throw Object.assign(new Error('Directory copy exceeded maximum nesting depth'), { code: 'ELOOP' });
-  }
-  const entries = readdirSync(claimDir, { withFileTypes: true });
-  for (const entry of entries) {
-    const fromPath = join(claimDir, entry.name);
-    const toPath = join(stageDir, entry.name);
-    const existingStage = lstatOrNull(toPath);
-    if (!existingStage) {
-      renameSync(fromPath, toPath);
-      continue;
-    }
-    const fromStat = lstatSync(fromPath);
-    if (
-      !fromStat.isSymbolicLink() &&
-      fromStat.isDirectory() &&
-      existingStage.isDirectory() &&
-      !existingStage.isSymbolicLink()
-    ) {
-      mergeClaimedDirIntoStageSync(fromPath, toPath, depth + 1, maxDepth);
-    }
-  }
-}
-
-/**
- * Safely copy a file or directory tree without following symlinks (`O_NOFOLLOW` + `fstatSync`).
- * Directory copies stage into a private random sibling directory and publish via kernel-atomic
- * `rename` so a concurrent symlink swap on `destPath` can never redirect child creations outside
- * the confined root.
- */
-export function safeCopyNoFollow(
-  srcPath: string,
-  destPath: string,
-  options?: { destBoundaryRoot?: string; maxDepth?: number },
-): void {
-  const maxDepth = options?.maxDepth ?? 32;
-  const rootLst = lstatSync(srcPath);
-  if (rootLst.isSymbolicLink()) {
-    throw Object.assign(new Error(`Refusing to copy symbolic link: ${srcPath}`), { code: 'ELOOP' });
-  }
-  if (rootLst.isFile()) {
-    safeMkdirNoFollow(dirname(destPath), options?.destBoundaryRoot);
-    const { data } = safeReadFileNoFollow(srcPath);
-    safeWriteFileNoFollow(destPath, data, {
-      mode: rootLst.mode & 0o777,
-      ...(options?.destBoundaryRoot !== undefined ? { boundaryRoot: options.destBoundaryRoot } : {}),
-    });
-    return;
-  }
-  if (!rootLst.isDirectory()) {
-    throw Object.assign(new Error(`Unsupported file type for copy: ${srcPath}`), { code: 'EACCES' });
-  }
-
-  let rootReal: string | undefined;
-  let destFull: string;
-  if (options?.destBoundaryRoot !== undefined) {
-    const resolved = resolveSharedTargetPath(options.destBoundaryRoot, destPath);
-    rootReal = resolved.rootReal;
-    destFull = resolved.full;
-    if (!isPathEqualOrInside(destFull, rootReal)) {
-      throw Object.assign(new Error('Target path escapes shared root directory'), { code: 'EACCES' });
-    }
-  } else {
-    destFull = resolve(destPath);
-  }
-
-  if (
-    rootReal !== undefined &&
-    normalizeComparablePath(destFull) === normalizeComparablePath(rootReal)
-  ) {
-    const entries = readdirSync(srcPath, { withFileTypes: true });
-    for (const entry of entries) {
-      if (entry.isSymbolicLink()) {
-        throw Object.assign(
-          new Error(`Refusing to copy symbolic link inside directory: ${entry.name}`),
-          { code: 'ELOOP' },
-        );
-      }
-      if (maxDepth < 1) {
-        throw Object.assign(new Error('Directory copy exceeded maximum nesting depth'), {
-          code: 'ELOOP',
-        });
-      }
-      safeCopyNoFollow(join(srcPath, entry.name), join(destFull, entry.name), {
-        destBoundaryRoot: rootReal,
-        maxDepth: maxDepth - 1,
-      });
-    }
-    return;
-  }
-
-  const destParent = dirname(destFull);
-  safeMkdirNoFollow(destParent, rootReal);
-  const destParentCanonical = realpathCanonical(destParent);
-  if (rootReal !== undefined && !isPathEqualOrInside(destParentCanonical, rootReal)) {
-    throw Object.assign(new Error('Target parent resolves outside shared root directory'), {
-      code: 'EACCES',
-    });
-  }
-  destFull = join(destParentCanonical, basename(destFull));
-
-  const srcReal = realpathCanonical(srcPath);
-  if (isPathEqualOrInside(destFull, srcReal)) {
-    throw Object.assign(new Error('Refusing to copy directory into itself'), { code: 'EINVAL' });
-  }
-
-  const checkDestNotSymlinkOrNonDir = (): Stats | null => {
-    const existing = lstatOrNull(destFull);
-    if (!existing) return null;
-    if (existing.isSymbolicLink()) {
-      throw Object.assign(new Error(`Symlink directory component rejected: ${destFull}`), {
-        code: 'ELOOP',
-      });
-    }
-    if (!existing.isDirectory()) {
-      throw Object.assign(new Error(`Path component is not a directory: ${destFull}`), {
-        code: 'ENOTDIR',
-      });
-    }
-    return existing;
-  };
-
-  checkDestNotSymlinkOrNonDir();
-
-  const stageDir = join(
-    destParentCanonical,
-    `.hi0copy.${process.pid}.${randomBytes(8).toString('hex')}`,
-  );
-  mkdirSync(stageDir, { mode: 0o755 });
-  let stageMoved = false;
-  let claimDir: string | null = null;
-  let claimMovedBack = false;
-
-  const copyIntoStageRec = (src: string, stageDst: string, depth: number): void => {
-    const entries = readdirSync(src, { withFileTypes: true });
-    for (const entry of entries) {
-      if (depth + 1 > maxDepth) {
-        throw Object.assign(new Error('Directory copy exceeded maximum nesting depth'), {
-          code: 'ELOOP',
-        });
-      }
-      if (entry.isSymbolicLink()) {
-        throw Object.assign(
-          new Error(`Refusing to copy symbolic link inside directory: ${entry.name}`),
-          { code: 'ELOOP' },
-        );
-      }
-      const childSrc = join(src, entry.name);
-      const childDst = join(stageDst, entry.name);
-      const childLst = lstatSync(childSrc);
-      if (childLst.isSymbolicLink()) {
-        throw Object.assign(new Error(`Refusing to copy symbolic link: ${childSrc}`), {
-          code: 'ELOOP',
-        });
-      }
-      if (childLst.isFile()) {
-        const { data } = safeReadFileNoFollow(childSrc);
-        writeStagedFileSync(childDst, data, childLst.mode & 0o777);
-      } else if (childLst.isDirectory()) {
-        mkdirSync(childDst, { mode: 0o755 });
-        copyIntoStageRec(childSrc, childDst, depth + 1);
-      } else {
-        throw Object.assign(new Error(`Unsupported file type for copy: ${childSrc}`), {
-          code: 'EACCES',
-        });
-      }
-    }
-  };
-
-  try {
-    const stageStat = lstatSync(stageDir);
-    if (stageStat.isSymbolicLink() || !stageStat.isDirectory()) {
-      throw Object.assign(new Error(`Staging directory compromised: ${stageDir}`), {
-        code: 'ELOOP',
-      });
-    }
-    if (rootReal !== undefined && !isPathEqualOrInside(realpathCanonical(stageDir), rootReal)) {
-      throw Object.assign(new Error('Staging directory resolves outside shared root directory'), {
-        code: 'EACCES',
-      });
-    }
-
-    copyIntoStageRec(srcPath, stageDir, 0);
-
-    if (rootReal !== undefined) {
-      assertSafeSharedAncestors(rootReal, destParentCanonical, false);
-    } else {
-      assertNoSymlinkAncestors(destParentCanonical);
-    }
-    checkDestNotSymlinkOrNonDir();
-
-    try {
-      renameSync(stageDir, destFull);
-      stageMoved = true;
-    } catch (renameErr) {
-      const postDst = checkDestNotSymlinkOrNonDir();
-      const code = (renameErr as NodeJS.ErrnoException)?.code;
-      const canMergeExistingDir =
-        postDst !== null &&
-        postDst.isDirectory() &&
-        (code === 'ENOTEMPTY' ||
-          code === 'EEXIST' ||
-          code === 'ENOTDIR' ||
-          code === 'EPERM' ||
-          code === 'EACCES');
-      if (!canMergeExistingDir) {
-        throw renameErr;
-      }
-      claimDir = join(
-        destParentCanonical,
-        `.hi0copy-prev.${process.pid}.${randomBytes(8).toString('hex')}`,
-      );
-      renameSync(destFull, claimDir);
-      const claimStat = lstatSync(claimDir);
-      if (claimStat.isSymbolicLink()) {
-        try {
-          if (!lstatOrNull(destFull)) {
-            renameSync(claimDir, destFull);
-            claimMovedBack = true;
-          }
-        } catch {
-          // Ignore restore failure during symlink race
-        }
-        throw Object.assign(new Error(`Symlink directory component rejected: ${destFull}`), {
-          code: 'ELOOP',
-        });
-      }
-      if (!claimStat.isDirectory()) {
-        try {
-          if (!lstatOrNull(destFull)) {
-            renameSync(claimDir, destFull);
-            claimMovedBack = true;
-          }
-        } catch {
-          // Ignore restore failure
-        }
-        throw Object.assign(new Error(`Path component is not a directory: ${destFull}`), {
-          code: 'ENOTDIR',
-        });
-      }
-      mergeClaimedDirIntoStageSync(claimDir, stageDir, 1, maxDepth);
-      if (rootReal !== undefined) {
-        assertSafeSharedAncestors(rootReal, destParentCanonical, false);
-      } else {
-        assertNoSymlinkAncestors(destParentCanonical);
-      }
-      checkDestNotSymlinkOrNonDir();
-      try {
-        renameSync(stageDir, destFull);
-        stageMoved = true;
-      } catch (finalRenameErr) {
-        checkDestNotSymlinkOrNonDir();
-        throw finalRenameErr;
-      }
-    }
-  } finally {
-    if (!stageMoved) {
-      try {
-        const st = lstatOrNull(stageDir);
-        if (st && !st.isSymbolicLink()) {
-          rmSync(stageDir, { recursive: true, force: true });
-        }
-      } catch {
-        // Ignore temp cleanup failure
-      }
-    }
-    if (claimDir && !claimMovedBack) {
-      try {
-        const st = lstatOrNull(claimDir);
-        if (st) {
-          if (st.isSymbolicLink()) {
-            unlinkSync(claimDir);
-          } else {
-            rmSync(claimDir, { recursive: true, force: true });
-          }
-        }
-      } catch {
-        // Ignore temp cleanup failure
-      }
-    }
-  }
-}
-
-/**
  * Async counterpart of `safeOpenRegularFileNoFollow`: opens a regular file using
  * `O_NOFOLLOW` + `lstat`/`fstat` inode identity verification to prevent symlink TOCTOU races.
  * Caller is responsible for closing the returned `handle`.
@@ -1694,8 +1066,9 @@ async function assertNoSymlinkAncestorsAsync(absDir: string): Promise<void> {
 }
 
 /**
- * Async counterpart of `safeWriteFileNoFollow`: safely write or append to a regular file
- * using `O_NOFOLLOW` + `lstat`/`fstat`, preserving full ancestor confinement under `boundaryRoot`.
+ * Safely write or append to a regular file asynchronously using `O_NOFOLLOW` + `lstat`/`fstat`,
+ * rejecting existing or dangling symlinks and directories and preserving full ancestor confinement
+ * under `boundaryRoot` when provided.
  */
 export async function safeWriteFileNoFollowAsync(
   filePath: string,
@@ -1801,8 +1174,8 @@ export async function safeWriteFileNoFollowAsync(
 }
 
 /**
- * Async counterpart of `safeMkdirNoFollow`: safely create directory components starting from
- * an existing confined ancestor without traversing any symlinked directory component.
+ * Safely create directory components asynchronously starting from an existing confined ancestor
+ * without traversing any symlinked directory component.
  */
 export async function safeMkdirNoFollowAsync(dirPath: string, boundaryRoot?: string): Promise<void> {
   const absDir = resolve(dirPath);
@@ -1990,8 +1363,9 @@ export async function writeWorkspaceSubpathNoSymlinkAsync(
 }
 
 /**
- * Async counterpart of `unlinkWorkspaceSubpathNoSymlink`: safely unlink a regular file at
- * `rootDir/<relSegments>` without following any symlink ancestor or leaf.
+ * Safely unlink a regular file asynchronously at `rootDir/<relSegments>` without following any
+ * symlink ancestor or leaf, and without creating missing directories. Returns `true` if a file was
+ * removed, or `false` if any path component did not exist.
  */
 export async function unlinkWorkspaceSubpathNoSymlinkAsync(
   rootDir: string,
@@ -2130,10 +1504,10 @@ async function renameStageDirAsync(
 }
 
 /**
- * Async counterpart of `safeCopyNoFollow`: safely copy a file or directory tree without
- * following symlinks (`O_NOFOLLOW` + `fstat`). Directory copies stage into a private random
- * sibling directory and publish via kernel-atomic `rename` so a concurrent symlink swap on
- * `destPath` can never redirect child creations outside the confined root.
+ * Safely copy a file or directory tree asynchronously without following symlinks
+ * (`O_NOFOLLOW` + `fstat`). Directory copies stage into a private random sibling directory
+ * and publish via kernel-atomic `rename` so a concurrent symlink swap on `destPath` can
+ * never redirect child creations outside the confined root.
  */
 export async function safeCopyNoFollowAsync(
   srcPath: string,
