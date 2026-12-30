@@ -3930,18 +3930,29 @@ test('SpiritOrbDock renders one-click audio unlock CTA when live playback is blo
     onOpenAgentSettings: noop,
   };
 
-  const blockedHtml = renderToStaticMarkup(
-    React.createElement(
-      I18nProvider,
-      null,
-      React.createElement(SpiritOrbDock, {
-        ...baseProps,
-        liveAudioPlaybackBlocked: true,
-      }),
-    ),
-  );
-  assert.match(blockedHtml, /hi0-spirit-dock__voice-alert--audio-unlock/);
-  assert.match(blockedHtml, /Enable Audio/);
+  for (const stage of ['orb', 'capsule', 'panel'] as const) {
+    const blockedHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        null,
+        React.createElement(SpiritOrbDock, {
+          ...baseProps,
+          initialStage: stage,
+          liveAudioPlaybackBlocked: true,
+        }),
+      ),
+    );
+    assert.match(
+      blockedHtml,
+      /hi0-spirit-dock__voice-alert--audio-unlock/,
+      `expected audio-unlock alert in stage=${stage}`,
+    );
+    assert.match(
+      blockedHtml,
+      /Enable Audio/,
+      `expected Enable Audio CTA in stage=${stage}`,
+    );
+  }
 
   const unblockedHtml = renderToStaticMarkup(
     React.createElement(

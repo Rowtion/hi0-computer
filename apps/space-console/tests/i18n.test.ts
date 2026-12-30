@@ -563,14 +563,41 @@ test('voice error codes, deliverable fallback titles, onboarding/picker/orb labe
   const originalLocale = getLocale();
   try {
     const { resolveLiveVoiceErrorMessage } = await import('../src/managed-agent/live-voice-helpers');
-    for (const code of ['mic_unavailable', 'mic_permission_denied', 'audiocontext_failed']) {
-      const zhMsg = resolveLiveVoiceErrorMessage(code, undefined, 'zh-Hans');
-      const enMsg = resolveLiveVoiceErrorMessage(code, undefined, 'en');
+    for (const code of [
+      'mic_unavailable',
+      'mic_permission_denied',
+      'audiocontext_failed',
+      'webrtc_disconnected',
+      'mic_disconnected',
+      'webaudio_unavailable',
+      'gemini_api_key_required',
+      'live_error',
+    ]) {
+      const zhMsg = resolveLiveVoiceErrorMessage(code, 'Raw technical fallback', 'zh-Hans');
+      const enMsg = resolveLiveVoiceErrorMessage(code, 'Raw technical fallback', 'en');
       assert.ok(HAN_CHAR_RE.test(zhMsg), `expected Chinese voice error for ${code}, got: ${zhMsg}`);
       assert.ok(!HAN_CHAR_RE.test(enMsg), `expected English voice error for ${code}, got: ${enMsg}`);
       assert.notEqual(zhMsg, code);
       assert.notEqual(enMsg, code);
+      assert.notEqual(zhMsg, 'Raw technical fallback');
+      assert.notEqual(enMsg, 'Raw technical fallback');
     }
+
+    // Unknown error codes must fall back to localized generic copy instead of raw technical text
+    const unknownZh = resolveLiveVoiceErrorMessage(
+      'unknown_transport_fault',
+      'Live WebRTC connection lost (ice_failed).',
+      'zh-Hans',
+    );
+    const unknownEn = resolveLiveVoiceErrorMessage(
+      'unknown_transport_fault',
+      'Live WebRTC connection lost (ice_failed).',
+      'en',
+    );
+    assert.ok(HAN_CHAR_RE.test(unknownZh), `expected Chinese generic fallback, got: ${unknownZh}`);
+    assert.ok(!HAN_CHAR_RE.test(unknownEn), `expected English generic fallback, got: ${unknownEn}`);
+    assert.ok(!unknownZh.includes('ice_failed'));
+    assert.ok(!unknownEn.includes('ice_failed'));
 
     // Deliverable fallback titles localize on publishSpatialAppEvent
     const { publishSpatialAppEvent, subscribeSpatialAppEvents } = await import(
