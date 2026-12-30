@@ -560,7 +560,7 @@ export class ManagedSessionStore {
   private readonly secretStore?: ProviderSecretStore;
   private readonly emitter = new EventEmitter();
   private readonly transientProbeCache = new Map<string, TransientProbeCacheEntry>();
-  private readonly sessionSummaryCache = new SessionSummaryCache(256);
+  private readonly sessionSummaryCache: SessionSummaryCache;
   private readonly pendingDeltasBySession = new Map<string, PendingSessionDeltas>();
   private readonly lastDeltaFlushAtBySession = new Map<string, number>();
   private readonly deltaCoalesceWindowMs: number;
@@ -617,10 +617,9 @@ export class ManagedSessionStore {
 
     this.emitter.setMaxListeners(0);
     this.initSchema();
+    this.sessionSummaryCache = new SessionSummaryCache(256, this.db);
     this.stmtGetSession = this.db.prepare(
-      `SELECT ${SESSION_SELECT_COLUMNS}
-       FROM managed_sessions
-       WHERE id = ?`,
+      `SELECT ${SESSION_SELECT_COLUMNS} FROM managed_sessions WHERE id = ?`,
     );
     this.stmtGetFxSessionMetadata = this.db.prepare(
       `SELECT id, fx_session_id, compaction_summary, compaction_count,

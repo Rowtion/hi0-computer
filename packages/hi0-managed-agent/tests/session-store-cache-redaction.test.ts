@@ -314,3 +314,28 @@ test('ManagedSessionStore clears cached summaries on credential rotation and ski
     store.close();
   }
 });
+
+test('ManagedSessionStore invalidates session summary cache when another SQLite connection modifies the database', () => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'hi0-session-store-ext-write-'));
+  const dbPath = join(rootDir, 'shared.sqlite');
+  const store = new ManagedSessionStore({ dbPath });
+  const sideDb = new DatabaseSync(dbPath);
+  try {
+    const sess = store.createSession({ title: 'Initial title' });
+    assert.equal(store.getSession(sess.id)?.status, 'idle');
+
+    // Modify managed_sessions from a separate SQLite connection
+    sideDb
+      .prepare('UPDATE managed_sessions SET status = ?, title = ? WHERE id = ?')
+      .run('running', 'Updated externally', sess.id);
+
+    // PRAGMA data_version increments on external writes, invalidating the cache automatically
+    const refreshed = store.getSession(sess.id)!;
+    assert.equal(refreshed.status, 'running');
+    assert.equal(refreshed.title, 'Updated externally');
+  } finally {
+    sideDb.close();
+    store.close();
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});
