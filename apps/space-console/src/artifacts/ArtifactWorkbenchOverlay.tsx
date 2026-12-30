@@ -276,13 +276,7 @@ function ArtifactWorkbenchOverlayBody({
   // so small cards never drown inside a 1240px black void, while full dashboards/3D games stay wide.
   const shellMaxWidth = isCompactLayout
     ? Math.min(540, Math.max(410, (session.detectedLayout?.contentWidth ?? 380) + 56))
-    : session.viewport === 400
-      ? 432
-      : session.viewport === 768
-        ? 800
-        : session.viewport === 1280
-          ? 1280
-          : 1240;
+    : 1240;
   const shellMaxHeight = isCompactLayout
     ? Math.min(720, Math.max(460, (session.detectedLayout?.contentHeight ?? 520) + 92))
     : undefined;
@@ -515,7 +509,15 @@ function ArtifactWorkbenchOverlayBody({
                   />
                 </div>
               ) : previewUrl ? (
-                <div className="hi0-art-viewport-frame-wrap">
+                <div
+                  className="hi0-art-viewport-frame-wrap"
+                  data-constrained={session.viewport !== 'full' ? 'true' : 'false'}
+                  style={
+                    session.viewport !== 'full'
+                      ? { width: `${session.viewport}px` }
+                      : undefined
+                  }
+                >
                   <iframe
                     ref={iframeRef}
                     src={previewUrl}

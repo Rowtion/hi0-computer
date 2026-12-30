@@ -119,7 +119,7 @@
   min-width: 0;
   min-height: 0;
   display: flex;
-  justify-content: center;
+  justify-content: flex-start;
   align-items: stretch;
   overflow: auto;
   background: var(--hi0-sunken);
@@ -138,6 +138,8 @@
 }
 
 .hi0-art-viewport-frame-wrap[data-constrained="true"] {
+  flex-shrink: 0;
+  max-width: none;
   margin: var(--space-3) auto;
   height: calc(100% - var(--space-6));
   border-radius: var(--radius-md);
@@ -1187,6 +1189,10 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .hi0-art-viewport-frame-wrap {
+    transition: none;
+  }
+
   .hi0-art-spin {
     animation: none;
   }
