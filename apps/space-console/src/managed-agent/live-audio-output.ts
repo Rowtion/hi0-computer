@@ -1576,6 +1576,7 @@ export class WebRtcPreRollAudioBridge {
   private lastVoicedSeq = -1;
   private trailingSilenceFrames = 0;
   private committed = false;
+  private txAborted = false;
   private disposed = false;
 
   constructor(options: WebRtcPreRollAudioBridgeOptions) {
@@ -1812,6 +1813,20 @@ export class WebRtcPreRollAudioBridge {
   }
 
   /**
+   * Idempotently aborts pre-roll capture and outbound TX (e.g. on early WebRTC renegotiation
+   * that binds the new peer connection directly to the raw hardware microphone) while keeping
+   * `micSource` and `analyser` connected for passive `sampleMicRms()` metering.
+   */
+  abortPreRollOutbound(): void {
+    if (this.disposed) return;
+    this.committed = true;
+    this.txAborted = true;
+    this.frames.length = 0;
+    this.stopPreRollCapture();
+    this.teardownTxPipeline();
+  }
+
+  /**
    * Zero-wait fast commit for `gemini-live-1` WebRTC:
    * Immediately hot-swaps the WebRTC audio sender to the native hardware microphone (`0 ms` mic lock)
    * and returns either `mode: 'use_early'` (transcript already computed in parallel by `gemini-transcribe-1`
@@ -1871,7 +1886,7 @@ export class WebRtcPreRollAudioBridge {
     const captured = this.frames.splice(0, this.frames.length);
     let swapped = false;
     const swapToRawMic = () => {
-      if (swapped || this.disposed) return;
+      if (swapped || this.disposed || this.txAborted) return;
       swapped = true;
       this.clearReplaySafetyTimer();
       const rawMicTrack = this.getLiveRawMicTrack();

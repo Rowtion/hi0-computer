@@ -4378,8 +4378,20 @@ test('shouldSendBootstrapAudioReady defers bootstrap.audio_ready on WebRTC until
       webrtcReadyToListen: true,
       renegotiated: true,
     }),
+    true,
+    'Early WebRTC renegotiation before initial readiness must allow first-boot bootstrap.audio_ready',
+  );
+  assert.equal(
+    shouldSendBootstrapAudioReady({
+      bootstrapActive: true,
+      transport: 'webrtc',
+      liveReady: true,
+      webrtcReadyToListen: true,
+      renegotiated: true,
+      alreadySent: true,
+    }),
     false,
-    'WebRTC renegotiation must NOT re-emit bootstrap.audio_ready',
+    'Subsequent WebRTC renegotiation must NOT re-emit bootstrap.audio_ready once already sent',
   );
   assert.equal(
     shouldSendBootstrapAudioReady({
@@ -5468,12 +5480,18 @@ test('GeminiLiveWebRtcClient.replaceLocalMediaStream defers sender.replaceTrack 
   await client.renegotiate({ interactionId: 'int_1' });
   assert.deepEqual(addedTracks, [preRollTxTrack, replacementTrack]);
 
-  // Post-commit recovery (sender now holds live mic track) immediately swaps sender.replaceTrack
-  const postCommitSwap = await client.replaceLocalMediaStream(makeStream(postCommitTrack), {
-    deferTrackSwap: false,
-  });
+  // Post-renegotiation recovery (sender now holds live mic track) swaps immediately without deferTrackSwap: false
+  const postCommitSwap = await client.replaceLocalMediaStream(makeStream(postCommitTrack));
   assert.equal(postCommitSwap, true);
   assert.deepEqual(replacedTracks, [postCommitTrack]);
+
+  // Even a stale deferTrackSwap: true cannot suppress replaceTrack once sender carries raw mic
+  const postCommitTrack2 = makeTrack('raw_post_commit_2');
+  const postCommitSwap2 = await client.replaceLocalMediaStream(makeStream(postCommitTrack2), {
+    deferTrackSwap: true,
+  });
+  assert.equal(postCommitSwap2, true);
+  assert.deepEqual(replacedTracks, [postCommitTrack, postCommitTrack2]);
 
   // Dead passiveMic refs must be removed from useLiveDuplexVoice.ts and bridge hot-swap wired
   const { readFileSync } = await import('node:fs');
@@ -5488,7 +5506,8 @@ test('GeminiLiveWebRtcClient.replaceLocalMediaStream defers sender.replaceTrack 
   assert.equal(voiceSrc.includes('passiveMicAnalyserRef'), false);
   assert.equal(voiceSrc.includes('passiveMicBufRef'), false);
   assert.ok(voiceSrc.includes('replaceRawMicStream(nextStream)'));
-  assert.ok(voiceSrc.includes('deferTrackSwap: bridge?.isPreRollOutboundActive ?? false'));
+  assert.ok(voiceSrc.includes('webrtcPreRollBridgeRef.current?.abortPreRollOutbound()'));
+  assert.equal(voiceSrc.includes('deferTrackSwap: bridge?.isPreRollOutboundActive ?? false'), false);
 
   client.close();
 });

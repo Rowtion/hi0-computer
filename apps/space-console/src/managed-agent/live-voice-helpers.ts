@@ -813,8 +813,10 @@ export const WEBRTC_REMOTE_SPEECH_HANGOVER_MS = 360;
 /**
  * Pure gate controlling when the browser sends `bootstrap.audio_ready` to the hub.
  * On WebRTC, defers emission until BOTH `live.ready` and `onReadyToListen` (`interaction.connected`)
- * have fired (and skips renegotiation). On non-silent WebSocket, requires playback not to be blocked
- * and the playback `AudioContext` to be `running` when an audio context state is provided.
+ * have fired, allowing first-boot emission on an early renegotiated ready event when readiness has
+ * not yet been sent (`alreadySent` is false) while blocking re-emission once sent. On non-silent
+ * WebSocket, requires playback not to be blocked and the playback `AudioContext` to be `running`
+ * when an audio context state is provided.
  */
 export function shouldSendBootstrapAudioReady(input: {
   bootstrapActive: boolean;
@@ -822,6 +824,7 @@ export function shouldSendBootstrapAudioReady(input: {
   liveReady: boolean;
   webrtcReadyToListen: boolean;
   renegotiated?: boolean;
+  alreadySent?: boolean;
   playbackBlocked?: boolean;
   silentMode?: boolean;
   audioContextState?: AudioContextState | null;
@@ -829,7 +832,7 @@ export function shouldSendBootstrapAudioReady(input: {
   if (
     !input.bootstrapActive ||
     !input.liveReady ||
-    input.renegotiated ||
+    input.alreadySent ||
     input.playbackBlocked
   ) {
     return false;

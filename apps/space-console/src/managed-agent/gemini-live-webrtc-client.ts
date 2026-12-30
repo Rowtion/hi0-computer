@@ -182,7 +182,7 @@ export class GeminiLiveWebRtcClient {
   ): Promise<boolean> {
     this.localMediaStream = stream;
     if (this.closed) return false;
-    const shouldDefer = options?.deferTrackSwap ?? this.isInitialOutboundTrackActive();
+    const shouldDefer = this.isInitialOutboundTrackActive() && options?.deferTrackSwap !== false;
     if (shouldDefer) {
       return false;
     }

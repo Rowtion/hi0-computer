@@ -2080,6 +2080,7 @@ export function useLiveDuplexVoice(
             const announcePrompt =
               typeof msg.announcePrompt === 'string' ? msg.announcePrompt : undefined;
             if (interactionId) {
+              webrtcPreRollBridgeRef.current?.abortPreRollOutbound();
               void webrtcClientRef.current.renegotiate({
                 interactionId,
                 ...(handshakeEpoch !== undefined ? { handshakeEpoch } : {}),
@@ -2795,9 +2796,7 @@ export function useLiveDuplexVoice(
             const bridge = webrtcPreRollBridgeRef.current;
             bridge?.replaceRawMicStream(nextStream);
             if (webrtcClientRef.current) {
-              await webrtcClientRef.current.replaceLocalMediaStream(nextStream, {
-                deferTrackSwap: bridge?.isPreRollOutboundActive ?? false,
-              });
+              await webrtcClientRef.current.replaceLocalMediaStream(nextStream);
             }
           } else {
             const fCtx = fallbackCtxRef.current;
@@ -2966,17 +2965,19 @@ export function useLiveDuplexVoice(
             setStatus((prev) =>
               isOutputCurrentlyActive() ? 'speaking' : prev === 'error' ? prev : 'listening',
             );
-            if (renegotiated) return;
             const currentSock = wsRef.current;
+            const alreadySent =
+              currentSock !== null && bootstrapAudioReadySentWsRef.current === currentSock;
             if (
               currentSock !== null &&
-              bootstrapAudioReadySentWsRef.current !== currentSock &&
+              !alreadySent &&
               shouldSendBootstrapAudioReady({
                 bootstrapActive: bootstrapActiveRef.current,
                 transport: transportModeRef.current,
                 liveReady: upstreamReadyRef.current,
                 webrtcReadyToListen: webrtcReadyToListenRef.current,
                 renegotiated,
+                alreadySent,
                 playbackBlocked: playbackBlockedRef.current,
                 silentMode: silentModeRef.current,
                 audioContextState: fallbackCtxRef.current?.state ?? null,
@@ -2986,6 +2987,7 @@ export function useLiveDuplexVoice(
                 bootstrapAudioReadySentWsRef.current = currentSock;
               }
             }
+            if (renegotiated) return;
             const bridge = webrtcPreRollBridgeRef.current;
             if (!bridge) return;
             const sender = webrtcClientRef.current?.getAudioSender() ?? null;
