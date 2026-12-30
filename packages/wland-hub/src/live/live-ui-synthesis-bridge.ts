@@ -1,11 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import {
   buildGroundedFallbackHi0UiDocument,
-  extractInteractiveHtmlFromStream,
   extractRawHi0UiJsonFromStream,
   inferIntelligentUiSynthesisMode,
   normalizeHi0UiDocument,
-  sanitizeInteractiveHtmlApp,
   shouldAutoGroundDashboardGoal,
   splitProgressiveOutputDeltas,
   StreamingHi0UiFenceExtractor,
@@ -35,6 +33,7 @@ import {
   type SharedCanvasArtifactStore,
 } from '../shared-runtime-capabilities.js';
 import type { CdpTarget } from '../vm-driver.js';
+import { runHtmlUiSynthesisPipeline } from './html-ui-synthesis-pipeline.js';
 import type { OutboundFramePriority } from './live-ws-gateway.js';
 
 export interface ActiveCanvasAppState {
@@ -62,16 +61,6 @@ interface ActiveUiSynthesisEntry {
 }
 
 const MAX_CONCURRENT_UI_SYNTHESES = 4;
-
-function buildHtmlAppFilename(titleOrGoal: string, outputId: string): string {
-  const slug = titleOrGoal
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 40);
-  const fallback = outputId.toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'interactive-app';
-  return `${slug || fallback}.html`;
-}
 
 export interface LiveUiSynthesisBridgeDeps {
   host: ManagedAgentHost;
@@ -1028,157 +1017,95 @@ export class LiveUiSynthesisBridge {
       );
 
       if (synthMode === 'app') {
-        let safeHtml = '';
-        try {
-          const synthRes = await this.deps.host.synthesizeIntelligentUi(synthesisSessionId, {
-            ...synthReq,
-            outputId,
-            signal: synthAbort.signal,
-            onProgress: (progress) => {
-              if (
-                this.deps.isCleanedUp() ||
-                synthAbort.signal.aborted ||
-                !this.deps.isClientOpen()
-              ) {
-                return;
-              }
-              this.deps.sendClientJson(
-                {
-                  type: 'live.output',
-                  sessionId: synthesisSessionId,
-                  outputId,
-                  kind: 'html',
-                  ...(cleanTitle ? { title: cleanTitle } : {}),
-                  status: 'streaming',
-                  phase: progress.phase,
-                  ...(progress.milestone ? { milestone: progress.milestone } : {}),
-                  ...(typeof progress.charsReceived === 'number'
-                    ? { charsReceived: progress.charsReceived }
-                    : {}),
-                  ...(typeof progress.attempt === 'number' ? { attempt: progress.attempt } : {}),
-                  delta: '',
-                  final: false,
-                  timestamp: Date.now(),
-                },
-                'droppable',
-              );
-            },
-          });
-          if (this.deps.isCleanedUp() || synthAbort.signal.aborted) return;
-          const preSanitized =
-            typeof synthRes.safeHtml === 'string' ? synthRes.safeHtml : undefined;
-          if (preSanitized !== undefined) {
-            if (/<(?:div|canvas|svg|main|section|body|script|table)\b/i.test(preSanitized)) {
-              safeHtml = preSanitized;
+        const historyLabel = cleanTitle || cleanGoal.slice(0, 64);
+        const existingArtId = isInPlaceUpdate
+          ? this.artifactIdByOutputId.get(outputId)
+          : undefined;
+        const appResult = await runHtmlUiSynthesisPipeline({
+          sessionId: synthesisSessionId,
+          outputId,
+          ...(cleanTitle ? { cleanTitle } : {}),
+          request: synthReq,
+          signal: synthAbort.signal,
+          synthesize: (sid, req) => this.deps.host.synthesizeIntelligentUi(sid, req),
+          isAborted: () => this.deps.isCleanedUp() || synthAbort.signal.aborted,
+          isClientOpen: () => this.deps.isClientOpen(),
+          hasActiveSynthesis: (id) => this.activeSyntheses.has(id),
+          saveGenerationByOutputId: this.saveGenerationByOutputId,
+          onStreamingProgress: (payload) => {
+            this.deps.sendClientJson({ type: 'live.output', ...payload }, 'droppable');
+          },
+          onSafeHtmlReady: (safeHtml) => {
+            this.streamedOutputState = { id: outputId, emittedText: safeHtml };
+            this.rememberCompletedCanvasArtifact({
+              outputId,
+              kind: 'html',
+              title: displayLabel,
+              content: safeHtml,
+            });
+            this.activeCanvasApp = {
+              outputId,
+              title: displayLabel,
+              kind: 'html',
+              recentEvents: [],
+              updatedAt: Date.now(),
+            };
+            this.activeSyntheses.delete(outputId);
+            if (this.activeSyntheses.size === 0) {
+              this.deps.emitLiveActivity('idle');
             }
-          } else {
-            const extractedHtml = extractInteractiveHtmlFromStream(synthRes.rawText).html;
-            if (extractedHtml) {
-              const hardened = sanitizeInteractiveHtmlApp(extractedHtml, theme);
-              if (/<(?:div|canvas|svg|main|section|body|script|table)\b/i.test(hardened)) {
-                safeHtml = hardened;
-              }
+            this.deps.emitLiveAgentCursor({
+              summary: preferZhNotice ? `已就绪 · ${displayLabel}` : `Ready · ${displayLabel}`,
+              tool: 'hi0_artifact_publish',
+              windowKey: 'stage',
+              x: 760,
+              y: 130,
+              durationMs: 2_200,
+            });
+          },
+          publishArtifact: this.deps.publishLiveHtmlArtifact,
+          ...(existingArtId ? { existingArtifactId: existingArtId } : {}),
+          publishTitle: cleanTitle || cleanGoal.slice(0, 72),
+          publishTimeoutMs: 1_500,
+          reserveSaveGenerationBeforePublish: true,
+          onCompleted: ({ safeHtml, published }) => {
+            const publishedArtifactId = published?.artifactId || undefined;
+            const publishedArtifactVersion = published?.version;
+            if (publishedArtifactId) {
+              this.artifactIdByOutputId.set(outputId, publishedArtifactId);
             }
-          }
-        } catch {
-          safeHtml = '';
-        }
 
-        if (this.deps.isCleanedUp() || synthAbort.signal.aborted || !this.deps.isClientOpen()) {
-          return;
-        }
+            this.deps.sendClientJson({
+              type: 'live.output',
+              sessionId: synthesisSessionId,
+              outputId,
+              kind: 'html',
+              ...(cleanTitle ? { title: cleanTitle } : {}),
+              status: 'completed',
+              delta: '',
+              text: '',
+              html: safeHtml,
+              ...(published?.previewUrl ? { previewUrl: published.previewUrl } : {}),
+              ...(publishedArtifactId ? { artifactId: publishedArtifactId } : {}),
+              ...(publishedArtifactVersion ? { artifactVersion: publishedArtifactVersion } : {}),
+              final: true,
+              timestamp: Date.now(),
+            });
 
-        if (safeHtml) {
-          this.streamedOutputState = { id: outputId, emittedText: safeHtml };
-          this.rememberCompletedCanvasArtifact({
-            outputId,
-            kind: 'html',
-            title: displayLabel,
-            content: safeHtml,
-          });
-          this.activeCanvasApp = {
-            outputId,
-            title: displayLabel,
-            kind: 'html',
-            recentEvents: [],
-            updatedAt: Date.now(),
-          };
-          this.activeSyntheses.delete(outputId);
-          if (this.activeSyntheses.size === 0) {
-            this.deps.emitLiveActivity('idle');
-          }
-          this.deps.emitLiveAgentCursor({
-            summary: preferZhNotice ? `已就绪 · ${displayLabel}` : `Ready · ${displayLabel}`,
-            tool: 'hi0_artifact_publish',
-            windowKey: 'stage',
-            x: 760,
-            y: 130,
-            durationMs: 2_200,
-          });
-
-          const saveGen = (this.saveGenerationByOutputId.get(outputId) ?? 0) + 1;
-          this.saveGenerationByOutputId.set(outputId, saveGen);
-          const historyLabel = cleanTitle || cleanGoal.slice(0, 64);
-          const existingArtId = isInPlaceUpdate
-            ? this.artifactIdByOutputId.get(outputId)
-            : undefined;
-          const published = this.deps.publishLiveHtmlArtifact
-            ? await withTimeoutOrNull(
-                this.deps
-                  .publishLiveHtmlArtifact({
-                    ...(existingArtId ? { artifactId: existingArtId } : {}),
-                    title: cleanTitle || cleanGoal.slice(0, 72),
-                    html: safeHtml,
-                    sessionId: synthesisSessionId,
-                  })
-                  .catch(() => null),
-                1_500,
-              )
-            : null;
-          if (this.deps.isCleanedUp() || synthAbort.signal.aborted) return;
-          const publishedArtifactId = published?.artifactId || undefined;
-          const publishedArtifactVersion = published?.version;
-          if (publishedArtifactId) {
-            this.artifactIdByOutputId.set(outputId, publishedArtifactId);
-          }
-
-          this.deps.sendClientJson({
-            type: 'live.output',
-            sessionId: synthesisSessionId,
-            outputId,
-            kind: 'html',
-            ...(cleanTitle ? { title: cleanTitle } : {}),
-            status: 'completed',
-            delta: '',
-            text: '',
-            html: safeHtml,
-            ...(published?.previewUrl ? { previewUrl: published.previewUrl } : {}),
-            ...(publishedArtifactId ? { artifactId: publishedArtifactId } : {}),
-            ...(publishedArtifactVersion ? { artifactVersion: publishedArtifactVersion } : {}),
-            final: true,
-            timestamp: Date.now(),
-          });
-
-          this.deps.notifyVoiceSystemEvent(
-            preferZhNotice
-              ? `[系统事件] 交互应用「${displayLabel}」(outputId=${outputId}) 已在 Artifact 工作台${isInPlaceUpdate ? '原地更新' : '打开'}并可直接操作（内置的即时引擎会代表你和用户实时配合，应用状态也会持续同步给你）。请用一句简短自然的中文告诉用户已经准备好了。`
-              : `[System event] Interactive app "${displayLabel}" (outputId=${outputId}) is now ${isInPlaceUpdate ? 'updated in place' : 'open in the Artifact Workbench'} and ready to interact with on screen (its built-in engine acts on your behalf in real time and syncs updates back to you). Briefly tell the user in one short sentence that it is ready.`,
-          );
-
-          const savePromise = this.deps.saveLiveOutput
-            ? this.deps
-                .saveLiveOutput({
-                  title: cleanTitle || cleanGoal.slice(0, 72),
-                  content: safeHtml,
-                  filename: buildHtmlAppFilename(cleanTitle || cleanGoal, outputId),
-                  sessionId: synthesisSessionId,
-                })
-                .catch(() => null)
-            : Promise.resolve(null);
-
-          void savePromise.then((saved) => {
+            this.deps.notifyVoiceSystemEvent(
+              preferZhNotice
+                ? `[系统事件] 交互应用「${displayLabel}」(outputId=${outputId}) 已在 Artifact 工作台${isInPlaceUpdate ? '原地更新' : '打开'}并可直接操作（内置的即时引擎会代表你和用户实时配合，应用状态也会持续同步给你）。请用一句简短自然的中文告诉用户已经准备好了。`
+                : `[System event] Interactive app "${displayLabel}" (outputId=${outputId}) is now ${isInPlaceUpdate ? 'updated in place' : 'open in the Artifact Workbench'} and ready to interact with on screen (its built-in engine acts on your behalf in real time and syncs updates back to you). Briefly tell the user in one short sentence that it is ready.`,
+            );
+          },
+          saveOutput: this.deps.saveLiveOutput,
+          saveTitle: cleanTitle || cleanGoal.slice(0, 72),
+          filenameSource: cleanTitle || cleanGoal,
+          alwaysRunSaveLifecycle: true,
+          onSaveSettled: ({ saved, published }) => {
             const savedPath = saved?.path || undefined;
-            const previewUrl = published?.previewUrl || saved?.previewUrl || undefined;
+            const publishedArtifactId = published?.artifactId || undefined;
+            const publishedArtifactVersion = published?.version;
             try {
               this.deps.host.appendLiveMessage?.(synthesisSessionId, {
                 role: 'assistant',
@@ -1193,14 +1120,11 @@ export class LiveUiSynthesisBridge {
             } catch {
               // Non-fatal
             }
-            if (
-              (savedPath || previewUrl || publishedArtifactId) &&
-              !this.deps.isCleanedUp() &&
-              !synthAbort.signal.aborted &&
-              !this.activeSyntheses.has(outputId) &&
-              this.saveGenerationByOutputId.get(outputId) === saveGen &&
-              this.deps.isClientOpen()
-            ) {
+          },
+          onSaveMetadataReady: ({ savedPath, previewUrl, published }) => {
+            const publishedArtifactId = published?.artifactId || undefined;
+            const publishedArtifactVersion = published?.version;
+            if (savedPath || previewUrl || publishedArtifactId) {
               this.deps.sendClientJson({
                 type: 'live.output',
                 sessionId: synthesisSessionId,
@@ -1217,7 +1141,9 @@ export class LiveUiSynthesisBridge {
                 timestamp: Date.now(),
               });
             }
-          });
+          },
+        });
+        if (appResult.status === 'aborted' || appResult.status === 'completed') {
           return;
         }
       }

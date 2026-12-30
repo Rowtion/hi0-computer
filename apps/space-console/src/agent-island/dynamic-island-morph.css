@@ -292,7 +292,7 @@
   display: inline-flex;
   align-items: center;
   gap: 10px;
-  max-width: min(400px, calc(100vw - 32px));
+  max-width: min(480px, calc(100vw - 32px));
   padding: 10px 10px 10px 16px;
   border-radius: var(--md-sys-shape-corner-lg-increased);
   background: var(--md-sys-color-surface-container-high);
@@ -341,6 +341,11 @@
   color: var(--md-sys-color-on-surface-variant);
   line-height: 1.4;
   overflow-wrap: anywhere;
+}
+
+.hi0-di-toast__action {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .hi0-di-toast .hi0-di-micro-btn {

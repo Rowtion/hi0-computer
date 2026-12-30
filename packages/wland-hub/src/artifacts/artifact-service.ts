@@ -14,9 +14,7 @@ import {
 import { ArtifactCommentsManager } from './artifact-comments.js';
 import { ArtifactDbManager } from './artifact-db.js';
 import {
-  exportArtifactAsStandaloneHtml,
   exportArtifactAsStandaloneHtmlAsync,
-  exportArtifactAsZip,
   exportArtifactAsZipAsync,
   exportArtifactAsZipStream,
 } from './artifact-exporter.js';
@@ -42,6 +40,8 @@ import {
 
 export interface ArtifactServiceOptions {
   getSpaceDir: () => string | undefined;
+  getHostArtifactStateDir?: () => string | undefined;
+  hostStateDir?: string;
   resolveAllowedSourceFile?: (rawPath: string) => string | null;
   getPreviewOrigin: () => string | null;
   getTheme: () => 'dark' | 'light';
@@ -112,6 +112,8 @@ export class ArtifactService {
     this.options = options;
     this.store = new ArtifactStore({
       getSpaceDir: options.getSpaceDir,
+      getHostArtifactStateDir: options.getHostArtifactStateDir,
+      hostStateDir: options.hostStateDir,
       resolveAllowedSourceFile: options.resolveAllowedSourceFile,
     });
     this.db = new ArtifactDbManager((id) => this.store.getArtifactDir(id));
@@ -391,10 +393,6 @@ export class ArtifactService {
     return preview ? `${preview}${ARTIFACT_REFERENCE_FILE}` : null;
   }
 
-  exportZip(id: string, versionNum?: number): { filename: string; buffer: Buffer } {
-    return exportArtifactAsZip(this.store, this.db, this.assets, id, versionNum);
-  }
-
   exportZipStream(
     id: string,
     versionNum?: number,
@@ -407,10 +405,6 @@ export class ArtifactService {
     versionNum?: number,
   ): Promise<{ filename: string; buffer: Buffer }> {
     return exportArtifactAsZipAsync(this.store, this.db, this.assets, id, versionNum);
-  }
-
-  exportHtml(id: string, versionNum?: number): { filename: string; html: string } {
-    return exportArtifactAsStandaloneHtml(this.store, this.db, this.assets, id, versionNum);
   }
 
   exportHtmlAsync(

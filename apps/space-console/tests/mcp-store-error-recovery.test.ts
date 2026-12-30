@@ -193,8 +193,8 @@ test('ExternalMcpSettingsSection blocks placeholder clipboard copies and surface
     'utf8',
   );
 
-  // Manual config copy must throw on !res.ok || !data?.ok and reject <YOUR_HI0_TOKEN> placeholders
-  assert.match(sectionSrc, /if \(!res\.ok \|\| !data\?\.ok\) \{\s*throw new Error\(/);
+  // Manual config copy must throw on !result.ok and reject <YOUR_HI0_TOKEN> placeholders
+  assert.match(sectionSrc, /if \(!result\.ok\) \{\s*throw new Error\(/);
   assert.match(sectionSrc, /snippet\.includes\('<YOUR_HI0_TOKEN>'\)/);
   assert.doesNotMatch(sectionSrc, /\?\s*data\.manualCommand\s*:\s*client\.manualCommand/);
 
@@ -208,7 +208,7 @@ test('ExternalMcpSettingsSection blocks placeholder clipboard copies and surface
   assert.match(sectionSrc, /\/api\/mcp\/clients\/\$\{encodeURIComponent\(clientId\)\}\/open/);
   assert.match(sectionSrc, /settings\.mcp\.openClientError/);
   assert.match(sectionSrc, /settings\.mcp\.openClientManualHint/);
-  assert.match(sectionSrc, /if \(!data\.opened\)/);
+  assert.match(sectionSrc, /if \(!result\.data\.opened\)/);
 
   // Retry button invokes refreshMcpClients({ showLoading: true })
   assert.match(sectionSrc, /refreshMcpClients\(\{\s*showLoading:\s*true\s*\}\)/);

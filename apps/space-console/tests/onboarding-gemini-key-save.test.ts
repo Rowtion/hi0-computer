@@ -909,8 +909,8 @@ test('Hi0Onboarding Act 0 handleVerifyGeminiKeyAndWake unlocks audio with skipHu
   const fnBody = src.slice(startIdx, endIdx);
 
   const preSavePrepIdx = fnBody.indexOf('onPrepareVoiceBootstrap?.({ silent, skipHubPrewarm: true })');
-  const keyPostIdx = fnBody.indexOf("hubFetch('/api/gemini/key'");
-  const keyFailGuardIdx = fnBody.indexOf('if (!keyRes.ok || keyData.ok === false)');
+  const keyPostIdx = fnBody.indexOf("'/api/gemini/key'");
+  const keyFailGuardIdx = fnBody.indexOf('if (!keyRes.ok)');
   const postSavePrepIdx = fnBody.indexOf('onPrepareVoiceBootstrap?.({ silent })');
   const resolveModelIdx = fnBody.indexOf('resolveOnboardingGeminiModel(');
 

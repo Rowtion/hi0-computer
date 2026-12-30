@@ -626,3 +626,61 @@ test('DesktopAudioPlayer retries worklet load on subsequent unlock after transie
     env.restore();
   }
 });
+
+test('DesktopAudioPlayer reconnects with binaryType=arraybuffer, no ping heartbeats, and jittered backoff while document is hidden', async () => {
+  const env = installMockBrowserAudioEnv();
+  const g = globalThis as Record<string, unknown>;
+  const origDocument = g.document;
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const origRandom = Math.random;
+
+  const scheduledDelays: number[] = [];
+  const scheduledCallbacks: Array<() => void> = [];
+
+  g.document = {
+    hidden: true,
+    visibilityState: 'hidden',
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+  };
+  Math.random = () => 0.5;
+  (globalThis as unknown as { setTimeout: unknown }).setTimeout = (cb: () => void, ms?: number) => {
+    scheduledDelays.push(ms ?? 0);
+    scheduledCallbacks.push(cb);
+    return scheduledCallbacks.length;
+  };
+  (globalThis as unknown as { clearTimeout: unknown }).clearTimeout = () => undefined;
+
+  const player = new DesktopAudioPlayer();
+  try {
+    player.start();
+    assert.equal(env.wsInstances.length, 1);
+    const firstWs = env.wsInstances[0] as unknown as { binaryType: string; onopen?: () => void; onclose?: () => void };
+    assert.equal(firstWs.binaryType, 'arraybuffer');
+
+    firstWs.onopen?.();
+    assert.equal(player.getState().connected, true);
+
+    // Closing while hidden still schedules a jittered reconnect (600 * 0.75 = 450ms)
+    firstWs.onclose?.();
+    assert.equal(player.getState().connected, false);
+    assert.deepEqual(scheduledDelays, [450]);
+
+    // Triggering the retry opens a fresh WebSocket
+    const retryCb = scheduledCallbacks.shift();
+    retryCb?.();
+    assert.equal(env.wsInstances.length, 2);
+  } finally {
+    player.dispose();
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+    Math.random = origRandom;
+    if (origDocument === undefined) {
+      delete g.document;
+    } else {
+      g.document = origDocument;
+    }
+    env.restore();
+  }
+});

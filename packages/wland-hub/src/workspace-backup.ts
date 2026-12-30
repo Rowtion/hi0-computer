@@ -14,7 +14,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, posix, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { inflateRawSync } from 'node:zlib';
+import { crc32, inflateRawSync } from 'node:zlib';
 import { readUserProfileEntries, USER_PROFILE_REL_PATH } from '@hi0/managed-agent';
 import { buildZipArchive, type ZipEntryInput } from './artifacts/artifact-exporter.js';
 import type { ArtifactService } from './artifacts/artifact-service.js';
@@ -37,7 +37,13 @@ const PREFERENCES_ENTRY_NAME = 'preferences.json';
 const SQLITE_ENTRY_NAME = 'managed-agent.sqlite';
 const USER_PROFILE_ENTRY_NAME = 'user-profile.md';
 const CONNECTORS_ENTRY_NAME = 'connectors.json';
-const ARTIFACTS_IGNORED_FILES = new Set(['.secret', '.DS_Store', 'Thumbs.db']);
+const ARTIFACTS_IGNORED_FILES = new Set([
+  '.secret',
+  '.share-owner-key',
+  '.migrated-v1',
+  '.DS_Store',
+  'Thumbs.db',
+]);
 
 export class WorkspaceBackupError extends Error {
   readonly status: number;
@@ -106,26 +112,6 @@ export interface WorkspaceBackupDeps {
 interface ParsedZipEntry {
   name: string;
   data: Buffer;
-}
-
-const CRC32_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let i = 0; i < 256; i += 1) {
-    let c = i;
-    for (let k = 0; k < 8; k += 1) {
-      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    }
-    table[i] = c >>> 0;
-  }
-  return table;
-})();
-
-function crc32(buf: Buffer): number {
-  let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i += 1) {
-    c = CRC32_TABLE[(c ^ buf[i]!) & 0xff]! ^ (c >>> 8);
-  }
-  return (c ^ 0xffffffff) >>> 0;
 }
 
 function sha256Hex(buf: Buffer): string {
@@ -474,7 +460,8 @@ function collectArtifactFiles(
 ): { entries: ZipEntryInput[]; artifactCount: number } {
   if (!artifactService) return { entries: [], artifactCount: 0 };
   const rootDir = artifactService.store.getArtifactsRootDir();
-  if (!rootDir || !existsSync(rootDir)) {
+  const hostStateDir = artifactService.store.getHostArtifactStateDir();
+  if (!hostStateDir || !existsSync(hostStateDir)) {
     return { entries: [], artifactCount: 0 };
   }
 
@@ -485,7 +472,7 @@ function collectArtifactFiles(
   const entries: ZipEntryInput[] = [];
   let artifactCount = 0;
 
-  const walk = (absDir: string, archivePrefix: string): void => {
+  const walk = (absDir: string, archivePrefix: string, isArtifactRoot: boolean): void => {
     const dirents = readdirSync(absDir, { withFileTypes: true }).sort((a, b) =>
       a.name.localeCompare(b.name),
     );
@@ -498,12 +485,16 @@ function collectArtifactFiles(
       ) {
         continue;
       }
+      // Never trust or export a guest-planted meta.json from <spaceDir>; authoritative meta.json comes from hostStateDir
+      if (isArtifactRoot && ent.name === 'meta.json') {
+        continue;
+      }
       const absPath = join(absDir, ent.name);
       const st = lstatSync(absPath);
       if (st.isSymbolicLink()) continue;
       const relArchivePath = `${archivePrefix}/${ent.name}`;
       if (st.isDirectory()) {
-        walk(absPath, relArchivePath);
+        walk(absPath, relArchivePath, false);
       } else if (st.isFile()) {
         entries.push({
           name: relArchivePath,
@@ -515,10 +506,23 @@ function collectArtifactFiles(
 
   for (const id of ids) {
     if (!isValidArtifactId(id)) continue;
-    const artDir = join(rootDir, id);
-    if (!existsSync(artDir)) continue;
     const beforeLen = entries.length;
-    walk(artDir, `artifacts/${id}`);
+    const hostMetaPath = join(hostStateDir, id, 'meta.json');
+    if (existsSync(hostMetaPath)) {
+      const st = lstatSync(hostMetaPath);
+      if (!st.isSymbolicLink() && st.isFile()) {
+        entries.push({
+          name: `artifacts/${id}/meta.json`,
+          data: readFileSync(hostMetaPath),
+        });
+      }
+    }
+    if (rootDir) {
+      const artDir = join(rootDir, id);
+      if (existsSync(artDir)) {
+        walk(artDir, `artifacts/${id}`, true);
+      }
+    }
     if (entries.length > beforeLen) {
       artifactCount += 1;
     }
@@ -1004,7 +1008,8 @@ function validateAndParseBackupArchive(archiveBuffer: Buffer): VerifiedBackupArc
         `Backup archive contains an invalid artifact path: ${entryName}`,
       );
     }
-    if (parts[parts.length - 1] === '.secret') {
+    const leafName = parts[parts.length - 1];
+    if (leafName === '.secret' || leafName === '.share-owner-key') {
       throw new WorkspaceBackupError(
         400,
         'FORBIDDEN_SECRET_FILE',
@@ -1161,6 +1166,7 @@ export async function restoreWorkspaceBackupArchive(
   const connectorVault = deps.getConnectorVault?.() ?? null;
   const artifactService = deps.getArtifactService?.() ?? null;
   const artifactsRootDir = artifactService?.store.getArtifactsRootDir() ?? null;
+  const hostArtifactStateDir = artifactService?.store.getHostArtifactStateDir() ?? null;
   const profilePath = deps.baseDataDir
     ? join(resolve(deps.baseDataDir), USER_PROFILE_REL_PATH)
     : null;
@@ -1173,6 +1179,8 @@ export async function restoreWorkspaceBackupArchive(
   let prevProfileContent: Buffer | null = null;
   const rollbackArtifactsDir = join(rollbackDir, 'artifacts');
   const prevArtifactIds: string[] = [];
+  const rollbackHostArtifactsDir = join(rollbackDir, 'host-artifacts');
+  const prevHostArtifactIds: string[] = [];
 
   // Track which steps were applied so we can roll back cleanly on any mid-operation failure
   let appliedSqlite = false;
@@ -1198,6 +1206,15 @@ export async function restoreWorkspaceBackupArchive(
         if (!ent.isDirectory() || !isValidArtifactId(ent.name)) continue;
         prevArtifactIds.push(ent.name);
         copyDirRecursive(join(artifactsRootDir, ent.name), join(rollbackArtifactsDir, ent.name));
+      }
+    }
+
+    if (hostArtifactStateDir && existsSync(hostArtifactStateDir)) {
+      mkdirSync(rollbackHostArtifactsDir, { recursive: true });
+      for (const ent of readdirSync(hostArtifactStateDir, { withFileTypes: true })) {
+        if (!ent.isDirectory() || !isValidArtifactId(ent.name)) continue;
+        prevHostArtifactIds.push(ent.name);
+        copyDirRecursive(join(hostArtifactStateDir, ent.name), join(rollbackHostArtifactsDir, ent.name));
       }
     }
 
@@ -1307,38 +1324,64 @@ export async function restoreWorkspaceBackupArchive(
       appliedConnectors = true;
     }
 
-    // 3e. Restore published artifacts atomically (preserving local .secret)
-    if (artifactsRootDir) {
+    // 3e. Restore published artifacts atomically: version content in spaceDir, authoritative meta.json in host-only state, and rotate .secret
+    if (artifactsRootDir && hostArtifactStateDir) {
       mkdirSync(artifactsRootDir, { recursive: true });
+      mkdirSync(hostArtifactStateDir, { recursive: true, mode: 0o700 });
       const stagedArtifactsDir = join(workDir, 'staged-artifacts');
+      const stagedHostArtifactsDir = join(workDir, 'staged-host-artifacts');
       mkdirSync(stagedArtifactsDir, { recursive: true });
+      mkdirSync(stagedHostArtifactsDir, { recursive: true });
       const restoredArtifactIds = new Set<string>();
+      const restoredHostArtifactIds = new Set<string>();
 
       for (const [entryName, entry] of verified.entries.entries()) {
         if (!entryName.startsWith('artifacts/')) continue;
         const rel = entryName.slice('artifacts/'.length);
-        const artId = rel.split('/')[0];
-        if (!artId || !isValidArtifactId(artId)) continue;
-        restoredArtifactIds.add(artId);
-        const dest = join(stagedArtifactsDir, rel);
-        mkdirSync(dirname(dest), { recursive: true });
-        writeFileSync(dest, entry.data);
+        const parts = rel.split('/');
+        const artId = parts[0];
+        if (!artId || !isValidArtifactId(artId) || parts.length < 2) continue;
+        if (parts.length === 2 && parts[1] === 'meta.json') {
+          restoredHostArtifactIds.add(artId);
+          const hostDest = join(stagedHostArtifactsDir, rel);
+          mkdirSync(dirname(hostDest), { recursive: true });
+          writeFileSync(hostDest, entry.data, { mode: 0o600 });
+        } else {
+          restoredArtifactIds.add(artId);
+          const dest = join(stagedArtifactsDir, rel);
+          mkdirSync(dirname(dest), { recursive: true });
+          writeFileSync(dest, entry.data);
+        }
       }
 
       // Close open artifact SQLite handles before mutating directories on disk
       artifactService?.db.closeAll();
       // Mark artifacts as mutated before the first deletion so any mid-loop error triggers rollback
       appliedArtifacts = true;
-      // Remove existing artifact ID directories (keep .secret intact)
+      // Remove existing artifact ID directories and any legacy secret files from spaceDir
       for (const ent of readdirSync(artifactsRootDir, { withFileTypes: true })) {
         if (!ent.isDirectory() || !isValidArtifactId(ent.name)) continue;
         rmSync(join(artifactsRootDir, ent.name), { recursive: true, force: true });
       }
-      // Copy staged artifact ID directories into artifactsRootDir
+      rmSync(join(artifactsRootDir, '.secret'), { force: true });
+      rmSync(join(artifactsRootDir, '.share-owner-key'), { force: true });
+      // Copy staged artifact content directories into artifactsRootDir
       for (const artId of restoredArtifactIds) {
         copyDirRecursive(join(stagedArtifactsDir, artId), join(artifactsRootDir, artId));
       }
+
+      // Replace host-only metadata directories
+      for (const ent of readdirSync(hostArtifactStateDir, { withFileTypes: true })) {
+        if (!ent.isDirectory() || !isValidArtifactId(ent.name)) continue;
+        rmSync(join(hostArtifactStateDir, ent.name), { recursive: true, force: true });
+      }
+      for (const artId of restoredHostArtifactIds) {
+        copyDirRecursive(join(stagedHostArtifactsDir, artId), join(hostArtifactStateDir, artId));
+      }
+      writeFileSync(join(hostArtifactStateDir, '.migrated-v1'), '1\n', { mode: 0o600 });
+
       artifactService?.store.invalidateCache?.();
+      artifactService?.store.rotateSecret?.();
     }
 
     // Best-effort live UI/egress notifications after commit
@@ -1391,6 +1434,18 @@ export async function restoreWorkspaceBackupArchive(
         }
         for (const artId of prevArtifactIds) {
           copyDirRecursive(join(rollbackArtifactsDir, artId), join(artifactsRootDir, artId));
+        }
+        if (hostArtifactStateDir && existsSync(hostArtifactStateDir)) {
+          for (const ent of readdirSync(hostArtifactStateDir, { withFileTypes: true })) {
+            if (!ent.isDirectory() || !isValidArtifactId(ent.name)) continue;
+            rmSync(join(hostArtifactStateDir, ent.name), { recursive: true, force: true });
+          }
+          for (const artId of prevHostArtifactIds) {
+            copyDirRecursive(
+              join(rollbackHostArtifactsDir, artId),
+              join(hostArtifactStateDir, artId),
+            );
+          }
         }
         artifactService?.store.invalidateCache?.();
       } catch (rbErr) {

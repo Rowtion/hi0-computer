@@ -72,9 +72,12 @@ __pycache__/
 /apps/win-shell/target/
 /apps/win-installer/target/
 /scripts/*
+!/scripts/architecture-ratchet-baseline.json
 !/scripts/build-dmg.sh
 !/scripts/build-preview-mac-app.sh
 !/scripts/build-win.ps1
+!/scripts/check-architecture-ratchet.mjs
+!/scripts/check-architecture-ratchet.test.mjs
 !/scripts/check-version-parity.mjs
 !/scripts/check-version-parity.test.mjs
 !/scripts/e2e-mac-smoke.sh
@@ -82,6 +85,8 @@ __pycache__/
 !/scripts/export-runtime-image.sh
 !/scripts/generate-release-manifest.mjs
 !/scripts/prune-runtime-builds.mjs
+!/scripts/run-package-tests.mjs
+!/scripts/run-package-tests.test.mjs
 !/scripts/security-release-checks.mjs
 !/scripts/verify-release.mjs
 !/scripts/verify-win-bundle.mjs

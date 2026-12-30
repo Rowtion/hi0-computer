@@ -3,7 +3,7 @@ import { Check, FolderGit2, LoaderCircle, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { Button, motionTokens, useLiveAnnouncer } from '../ui';
 import { useI18n } from '../i18n';
-import { hubFetch } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 import type { BuiltinClientId } from '../onboarding/ai-agents';
 import {
   resolveFolderLinkRequest,
@@ -66,9 +66,9 @@ export function HostFolderApprovalBanner({
     if (decision === 'allow' && res.mode === 'external_ready' && externalClient) {
       const isEmbedded = typeof window !== 'undefined' && window.parent && window.parent !== window;
       if (!isEmbedded) {
-        void hubFetch(`/api/mcp/clients/${encodeURIComponent(externalClient.id)}/open`, {
+        void hubMutate(`/api/mcp/clients/${encodeURIComponent(externalClient.id)}/open`, {
           method: 'POST',
-        }).catch(() => null);
+        });
       }
     }
     onResolved(current.id, decision, res.mode);

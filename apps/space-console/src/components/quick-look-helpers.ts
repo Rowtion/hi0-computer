@@ -1,3 +1,6 @@
+import { appendViewerTokenToUrl } from '../lib/hub-auth';
+import { normalizeWorkspaceRel } from '../lib/outputs-model';
+
 export interface QuickLookOriginRect {
   left: number;
   top: number;
@@ -185,6 +188,68 @@ export async function copyQuickLookTextContent({
     onFetchFailed();
     return false;
   }
+}
+
+/**
+ * Resolves a Markdown image source path inside Quick Look relative to the active
+ * workspace file, normalizing POSIX `.` and `..` segments while rejecting any
+ * traversal that escapes above the workspace root.
+ */
+export function resolveQuickLookMarkdownImageSrc(
+  rawSrc: string,
+  activeRelPath: string,
+): string | null {
+  const trimmed = rawSrc.trim();
+  if (!trimmed) return null;
+  if (/^(https?:|data:image\/)/i.test(trimmed)) return trimmed;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return null;
+
+  const withoutQuery = trimmed.split(/[?#]/)[0]?.trim() ?? '';
+  if (!withoutQuery) return null;
+
+  let decoded = withoutQuery;
+  try {
+    decoded = decodeURIComponent(withoutQuery);
+  } catch {
+    decoded = withoutQuery;
+  }
+  if (!decoded || decoded.includes('\0')) return null;
+
+  const normalizedSlashes = decoded.replace(/\\/g, '/');
+  let baseSegments: string[] = [];
+  let relSegments: string[];
+
+  if (normalizedSlashes.startsWith('/workspace/')) {
+    relSegments = normalizedSlashes.slice('/workspace/'.length).split('/');
+  } else if (normalizedSlashes === '/workspace') {
+    return null;
+  } else if (normalizedSlashes.startsWith('/')) {
+    relSegments = normalizedSlashes.slice(1).split('/');
+  } else {
+    const normalizedActive = normalizeWorkspaceRel(activeRelPath).replace(/\\/g, '/');
+    const parentDir = normalizedActive.includes('/')
+      ? normalizedActive.slice(0, normalizedActive.lastIndexOf('/'))
+      : '';
+    baseSegments = parentDir ? parentDir.split('/').filter(Boolean) : [];
+    relSegments = normalizedSlashes.split('/');
+  }
+
+  const stack = [...baseSegments];
+  for (const segment of relSegments) {
+    if (!segment || segment === '.') continue;
+    if (segment === '..') {
+      if (stack.length === 0) return null;
+      stack.pop();
+    } else {
+      stack.push(segment);
+    }
+  }
+
+  if (stack.length === 0) return null;
+  const workspaceRel = normalizeWorkspaceRel(stack.join('/'));
+  if (!workspaceRel) return null;
+
+  return appendViewerTokenToUrl(`/api/space/file?path=${encodeURIComponent(workspaceRel)}`);
 }
 
 /**

@@ -9,7 +9,7 @@ import json
 import os
 import re
 import signal
-import socket
+import socket  # noqa: F401
 import stat
 import sys
 import threading
@@ -41,6 +41,7 @@ from hi0_guest.http_lite import (
 from hi0_guest.http_lite import (
     read_token_file_no_symlink as _read_token_file_no_symlink,  # noqa: F401
 )
+from hi0_guest.sys_utils import probe_unix_socket
 
 WAYLAND_PROBE_TIMEOUT_SEC = 0.25
 MAX_CLIPBOARD_TEXT_BYTES = 1024 * 1024  # 1 MiB UTF-8 text clipboard cap
@@ -2708,15 +2709,7 @@ def is_wayland_socket_ready(
 ) -> bool:
     """Return True iff the Wayland AF_UNIX socket actively accepts a connection."""
     path = WAYLAND_SOCKET if socket_path is None else socket_path
-    if not path:
-        return False
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(timeout)
-            sock.connect(path)
-            return True
-    except OSError:
-        return False
+    return probe_unix_socket(path, timeout=timeout)
 
 
 def _parse_content_type(raw: str | None) -> str:
@@ -3829,51 +3822,15 @@ class Handler(LiteHTTPRequestHandler):
         """Loopback-only TCP tunnel (`CONNECT /dev/tunnel/<port>` or `CONNECT 127.0.0.1:<port>`)
         allowing host wland-hub to proxy any guest dev server (HTTP, WebSocket HMR, DB)
         over the existing launcherPort without container restarts."""
-        if not self._authorize_request(is_connect=True):
-            return
-        raw_target = (self.path or "").strip()
-        port_num: int | None = None
-        if raw_target.startswith("/dev/tunnel/"):
-            raw_port = (
-                raw_target[len("/dev/tunnel/") :]
-                .split("/", 1)[0]
-                .split("?", 1)[0]
-                .strip()
-            )
-            if raw_port.isdigit():
-                port_num = int(raw_port)
-        elif ":" in raw_target:
-            host_part, _, port_part = raw_target.rpartition(":")
-            if host_part in ("127.0.0.1", "localhost", "[::1]") and port_part.isdigit():
-                port_num = int(port_part)
-
-        if port_num is None or not _load_hi0_guest_symbol("_is_allowed_dev_port")(
-            port_num
-        ):
-            self.close_connection = True
-            self.send_error(403, "Forbidden tunnel target")
-            return
-
-        upstream: socket.socket | None = None
-        try:
-            upstream = _connect_guest_loopback(port_num)
-        except OSError as err:
-            self.close_connection = True
-            self.send_error(502, f"Cannot reach guest port {port_num}: {err}")
-            return
-
-        client_sock = self.connection
-        try:
-            with contextlib.suppress(OSError):
-                client_sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                client_sock.settimeout(None)
-                _load_hi0_guest_symbol("_relay_bidirectional_sockets")(
-                    client_sock, upstream
-                )
-        finally:
-            with contextlib.suppress(OSError):
-                upstream.close()
-            self.close_connection = True
+        self._handle_connect_tunnel(
+            is_allowed_port=lambda port_num: _load_hi0_guest_symbol(
+                "_is_allowed_dev_port"
+            )(port_num),
+            connect_loopback=lambda port_num: _connect_guest_loopback(port_num),
+            relay_sockets=lambda client_sock, upstream: _load_hi0_guest_symbol(
+                "_relay_bidirectional_sockets"
+            )(client_sock, upstream),
+        )
 
     def do_DELETE(self) -> None:
         if not self._authorize_request():

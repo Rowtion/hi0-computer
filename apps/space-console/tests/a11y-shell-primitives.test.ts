@@ -520,7 +520,7 @@ test('Button accessibleContext renders VisuallyHidden outside labelSlot without 
 });
 
 test('ExternalMcpSettingsSection and AgentModelsSettingsSection render semantic lists and localized accessibleContext in en and zh-Hans', async () => {
-  const { setLocale, preloadLocale, loadI18nNamespace, getLocale } = await import('../src/i18n');
+  const { setLocale, loadI18nNamespace, getLocale } = await import('../src/i18n');
   const { LiveAnnouncerProvider } = await import('../src/ui');
   const { applyMcpClientsPayload } = await import('../src/stores/mcp-clients-store');
   const {
@@ -637,7 +637,6 @@ test('ExternalMcpSettingsSection and AgentModelsSettingsSection render semantic 
       ['en', ', '],
       ['zh-Hans', '，'],
     ] as const) {
-      await preloadLocale(locale);
       await loadI18nNamespace('settings', locale);
       await setLocale(locale, { persist: false });
 

@@ -493,6 +493,7 @@ export interface ManagedAgentBackend {
     days?: number;
     limit?: number;
     excludeSessionId?: string;
+    probeOverflow?: boolean;
   }): ManagedHistoryRecallItem[];
   updateUserProfile?(input: {
     action: 'remember' | 'forget';
@@ -953,6 +954,7 @@ export interface ManagedAgentHost {
     days?: number;
     limit?: number;
     excludeSessionId?: string;
+    probeOverflow?: boolean;
   }): ManagedHistoryRecallItem[];
   updateUserProfile?(input: {
     action: 'remember' | 'forget';

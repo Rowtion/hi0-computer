@@ -24,7 +24,7 @@ import {
 import { useI18n } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
 import { formatUserError } from '../lib/error-format';
-import { hubFetch } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
 import type { OnboardingSetupStep } from '../onboarding/Hi0Onboarding';
 import { ProviderBrandIcon } from '../managed-agent/ProviderBrandIcon';
@@ -251,10 +251,10 @@ export function AgentModelsSettingsSection({
       return next;
     });
     try {
-      const res = await hubFetch('/api/managed/providers/test', {
+      let errorRecord: Record<string, unknown> | null = null;
+      const result = await hubMutate<ManagedProviderTestResponse>('/api/managed/providers/test', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        json: {
           provider: card.id,
           providerId: card.id,
           activeProvider: card.id,
@@ -267,32 +267,34 @@ export function AgentModelsSettingsSection({
           model: card.model,
           baseUrl: card.baseUrl,
           verifyInference: true,
-        }),
+        },
+        fallbackError: t('settings.agent.testFailed'),
+        validate: (d) => Boolean(d && typeof d === 'object' && (d as { ok?: unknown }).ok),
+        onErrorPayload: (record) => {
+          errorRecord = record;
+        },
       });
-      const data = (await res.json().catch(() => ({ ok: false }))) as ManagedProviderTestResponse;
-      recordDiscoveredManagedModels(card.id, data.models, data.modelInfos);
-      if (res.ok && data.ok) {
+      if (result.ok) {
+        recordDiscoveredManagedModels(card.id, result.data.models, result.data.modelInfos);
         const ms =
-          typeof data.latencyMs === 'number' ? Math.max(1, Math.round(data.latencyMs)) : 1;
+          typeof result.data.latencyMs === 'number'
+            ? Math.max(1, Math.round(result.data.latencyMs))
+            : 1;
         recordManagedProviderLatency(card.id, ms);
         await refreshManagedStatus();
       } else {
+        const errData = errorRecord as Partial<ManagedProviderTestResponse> | null;
+        if (errData) {
+          recordDiscoveredManagedModels(card.id, errData.models, errData.modelInfos);
+        }
         setCardFeedbackById((prev) => ({
           ...prev,
           [card.id]: {
             ok: false,
-            error: localizeError(data.error, t('settings.agent.testFailed')),
+            error: localizeError(result.error, t('settings.agent.testFailed')),
           },
         }));
       }
-    } catch (err) {
-      setCardFeedbackById((prev) => ({
-        ...prev,
-        [card.id]: {
-          ok: false,
-          error: localizeError(err, t('settings.agent.testFailed')),
-        },
-      }));
     } finally {
       setTestingId(null);
     }
@@ -329,7 +331,7 @@ export function AgentModelsSettingsSection({
     setRemovingId(card.id);
     try {
       if (card.id === 'gemini') {
-        await hubFetch('/api/gemini/key', { method: 'DELETE' }).catch(() => null);
+        await hubMutate('/api/gemini/key', { method: 'DELETE' });
       }
       const res = await removeManagedProvider(card.id, { authKind: card.authKind });
       if (res.ok) {

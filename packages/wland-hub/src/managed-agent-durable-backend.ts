@@ -2071,6 +2071,7 @@ export function createDurableManagedAgentBackend(
       days?: number;
       limit?: number;
       excludeSessionId?: string;
+      probeOverflow?: boolean;
     }): ManagedHistoryRecallItem[] {
       return store.searchMessageHistory(searchOpts);
     },

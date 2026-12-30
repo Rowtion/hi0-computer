@@ -4028,8 +4028,10 @@ export class ManagedSessionStore {
     days?: number;
     limit?: number;
     excludeSessionId?: string;
+    probeOverflow?: boolean;
   }): ManagedHistoryRecallItem[] {
-    const safeLimit = Math.max(1, Math.min(20, Math.floor(options?.limit ?? 8)));
+    const safeLimit = Math.max(1, Math.min(50, Math.floor(options?.limit ?? 8)));
+    const sqlLimit = options?.probeOverflow ? safeLimit + 1 : safeLimit;
     const safeDays =
       typeof options?.days === 'number' && Number.isFinite(options.days) && options.days > 0
         ? Math.min(365, options.days)
@@ -4074,7 +4076,7 @@ export class ManagedSessionStore {
         clauses.push('m.session_id != ?');
         params.push(excludeSid);
       }
-      params.push(safeLimit);
+      params.push(sqlLimit);
       const rows = this.db
         .prepare(
           `SELECT m.seq, m.id, m.session_id, s.title AS session_title, m.role, m.text, m.created_at
@@ -4102,7 +4104,7 @@ export class ManagedSessionStore {
         clauses.push('m.session_id != ?');
         params.push(excludeSid);
       }
-      params.push(safeLimit);
+      params.push(sqlLimit);
       try {
         return this.db
           .prepare(
@@ -4137,7 +4139,7 @@ export class ManagedSessionStore {
           clauses.push('m.session_id != ?');
           params.push(excludeSid);
         }
-        params.push(safeLimit);
+        params.push(sqlLimit);
         return this.db
           .prepare(
             `SELECT m.seq, m.id, m.session_id, s.title AS session_title, m.role, m.text, m.created_at

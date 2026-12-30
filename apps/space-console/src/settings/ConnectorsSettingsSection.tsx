@@ -311,24 +311,29 @@ export function ConnectorsSettingsSection({
     setGhBusy(true);
     setErrorBanner(null);
     try {
-      const res = await hubFetch('/api/connectors/github/manifest-session', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          appName: ghAppNameDraft.trim() || 'hi0-agent',
-          allowedRepos: github.allowedRepos,
-        }),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        launchUrl?: string;
-        error?: string;
-      };
-      if (!res.ok || !data.ok || !data.launchUrl) {
-        setErrorBanner(localizeConnectorErr(data.error, t('settings.connectors.saveError')));
+      const result = await hubMutate<{ ok?: boolean; launchUrl?: string; error?: string }>(
+        '/api/connectors/github/manifest-session',
+        {
+          method: 'POST',
+          json: {
+            appName: ghAppNameDraft.trim() || 'hi0-agent',
+            allowedRepos: github.allowedRepos,
+          },
+          fallbackError: t('settings.connectors.saveError'),
+        },
+      );
+      if (!result.ok || !result.data.ok || !result.data.launchUrl) {
+        setErrorBanner(
+          !result.ok && result.status === 0
+            ? t('settings.connectors.saveError')
+            : localizeConnectorErr(
+                result.ok ? result.data.error : result.error,
+                t('settings.connectors.saveError'),
+              ),
+        );
         return;
       }
-      await openUpdateExternalUrl(data.launchUrl);
+      await openUpdateExternalUrl(result.data.launchUrl);
     } catch {
       setErrorBanner(t('settings.connectors.saveError'));
     } finally {
@@ -366,24 +371,27 @@ export function ConnectorsSettingsSection({
     setGhManualErrors({});
     setErrorBanner(null);
     try {
-      const res = await hubFetch('/api/connectors/github/config', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          appId: parsedId,
-          appSlug: trimmedSlug,
-          pem: trimmedPem,
-          allowedRepos: github.allowedRepos,
-        }),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        github?: GitHubConnectorStatus;
-        error?: string;
-      };
-      if (!res.ok || !data.ok || !data.github) {
-        const rawMsg = data.error || '';
-        const message = localizeConnectorErr(data.error, t('settings.connectors.saveError'));
+      const result = await hubMutate<{ ok?: boolean; github?: GitHubConnectorStatus; error?: string }>(
+        '/api/connectors/github/config',
+        {
+          method: 'PUT',
+          json: {
+            appId: parsedId,
+            appSlug: trimmedSlug,
+            pem: trimmedPem,
+            allowedRepos: github.allowedRepos,
+          },
+          fallbackError: t('settings.connectors.saveError'),
+        },
+      );
+      if (!result.ok || !result.data.ok || !result.data.github) {
+        if (!result.ok && result.status === 0) {
+          setGhManualErrors({ pem: t('settings.connectors.saveError') });
+          ghPemRef.current?.focus();
+          return;
+        }
+        const rawMsg = (result.ok ? result.data.error : result.error) || '';
+        const message = localizeConnectorErr(rawMsg, t('settings.connectors.saveError'));
         if (/app[\s_-]?id/i.test(rawMsg)) {
           setGhManualErrors({ appId: message });
           ghAppIdRef.current?.focus();
@@ -396,13 +404,10 @@ export function ConnectorsSettingsSection({
         }
         return;
       }
-      setGithub({ ...DEFAULT_GITHUB, ...data.github });
+      setGithub({ ...DEFAULT_GITHUB, ...result.data.github! });
       setGhManualPem('');
       setGhManualErrors({});
       onChanged?.();
-    } catch {
-      setGhManualErrors({ pem: t('settings.connectors.saveError') });
-      ghPemRef.current?.focus();
     } finally {
       setGhBusy(false);
     }
@@ -415,24 +420,23 @@ export function ConnectorsSettingsSection({
     setGhBusy(true);
     setErrorBanner(null);
     try {
-      const res = await hubFetch('/api/connectors/github/config', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(patch),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        github?: GitHubConnectorStatus;
-        error?: string;
-      };
-      if (!res.ok || !data.ok || !data.github) {
-        setErrorBanner(localizeConnectorErr(data.error, t('settings.connectors.saveError')));
+      const result = await hubMutate<{ ok?: boolean; github?: GitHubConnectorStatus; error?: string }>(
+        '/api/connectors/github/config',
+        { method: 'PUT', json: patch, fallbackError: t('settings.connectors.saveError') },
+      );
+      if (!result.ok || !result.data.ok || !result.data.github) {
+        setErrorBanner(
+          !result.ok && result.status === 0
+            ? t('settings.connectors.saveError')
+            : localizeConnectorErr(
+                result.ok ? result.data.error : result.error,
+                t('settings.connectors.saveError'),
+              ),
+        );
         return;
       }
-      setGithub({ ...DEFAULT_GITHUB, ...data.github });
+      setGithub({ ...DEFAULT_GITHUB, ...result.data.github });
       onChanged?.();
-    } catch {
-      setErrorBanner(t('settings.connectors.saveError'));
     } finally {
       setGhBusy(false);
     }
@@ -442,24 +446,27 @@ export function ConnectorsSettingsSection({
     setGhBusy(true);
     setErrorBanner(null);
     try {
-      const res = await hubFetch('/api/connectors/github/autonomy', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ autoTriageMentions: checked }),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        github?: GitHubConnectorStatus;
-        error?: string;
-      };
-      if (!res.ok || !data.ok || !data.github) {
-        setErrorBanner(localizeConnectorErr(data.error, t('settings.connectors.saveError')));
+      const result = await hubMutate<{ ok?: boolean; github?: GitHubConnectorStatus; error?: string }>(
+        '/api/connectors/github/autonomy',
+        {
+          method: 'PUT',
+          json: { autoTriageMentions: checked },
+          fallbackError: t('settings.connectors.saveError'),
+        },
+      );
+      if (!result.ok || !result.data.ok || !result.data.github) {
+        setErrorBanner(
+          !result.ok && result.status === 0
+            ? t('settings.connectors.saveError')
+            : localizeConnectorErr(
+                result.ok ? result.data.error : result.error,
+                t('settings.connectors.saveError'),
+              ),
+        );
         return;
       }
-      setGithub({ ...DEFAULT_GITHUB, ...data.github });
+      setGithub({ ...DEFAULT_GITHUB, ...result.data.github });
       onChanged?.();
-    } catch {
-      setErrorBanner(t('settings.connectors.saveError'));
     } finally {
       setGhBusy(false);
     }
@@ -485,23 +492,38 @@ export function ConnectorsSettingsSection({
     setGhTesting(true);
     setGhTestFeedback(null);
     try {
-      const res = await hubFetch('/api/connectors/github/test', { method: 'POST' });
-      const data = (await res.json().catch(() => ({}))) as {
+      let errorRecord: Record<string, unknown> | null = null;
+      const result = await hubMutate<{
         ok?: boolean;
         latencyMs?: number;
-        error?: string;
         github?: GitHubConnectorStatus;
-      };
-      if (data.github) setGithub({ ...DEFAULT_GITHUB, ...data.github });
-      setGhTestFeedback({
-        ok: Boolean(res.ok && data.ok),
-        ms: data.latencyMs ?? 0,
-        error: data.error
-          ? localizeConnectorErr(data.error, t('settings.connectors.testFailed'))
-          : undefined,
+      }>('/api/connectors/github/test', {
+        method: 'POST',
+        fallbackError: t('settings.connectors.testFailed'),
+        validate: (d) => Boolean(d && typeof d === 'object' && (d as { ok?: unknown }).ok),
+        onErrorPayload: (record) => {
+          errorRecord = record;
+        },
       });
-    } catch {
-      setGhTestFeedback({ ok: false, ms: 0 });
+      if (result.ok) {
+        if (result.data.github) setGithub({ ...DEFAULT_GITHUB, ...result.data.github });
+        setGhTestFeedback({ ok: true, ms: result.data.latencyMs ?? 0 });
+      } else {
+        const errRec = errorRecord as {
+          github?: GitHubConnectorStatus;
+          latencyMs?: number;
+          error?: string;
+        } | null;
+        if (errRec?.github) setGithub({ ...DEFAULT_GITHUB, ...errRec.github });
+        setGhTestFeedback({
+          ok: false,
+          ms: errRec?.latencyMs ?? 0,
+          error:
+            result.status > 0 && errRec?.error
+              ? localizeConnectorErr(errRec.error, t('settings.connectors.testFailed'))
+              : undefined,
+        });
+      }
     } finally {
       setGhTesting(false);
     }
@@ -583,23 +605,26 @@ export function ConnectorsSettingsSection({
         .split(/[\n,]+/)
         .map((c) => c.trim())
         .filter(Boolean);
-      const res = await hubFetch('/api/connectors/slack/config', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...(xapp ? { xappToken: xapp } : {}),
-          ...(xoxb ? { xoxbToken: xoxb } : {}),
-          allowedChannels: channels,
-        }),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        slack?: SlackConnectorStatus;
-        error?: string;
-      };
-      if (!res.ok || !data.ok || !data.slack) {
-        const rawMsg = data.error || '';
-        const message = localizeConnectorErr(data.error, t('settings.connectors.saveError'));
+      const result = await hubMutate<{ ok?: boolean; slack?: SlackConnectorStatus; error?: string }>(
+        '/api/connectors/slack/config',
+        {
+          method: 'PUT',
+          json: {
+            ...(xapp ? { xappToken: xapp } : {}),
+            ...(xoxb ? { xoxbToken: xoxb } : {}),
+            allowedChannels: channels,
+          },
+          fallbackError: t('settings.connectors.saveError'),
+        },
+      );
+      if (!result.ok || !result.data.ok || !result.data.slack) {
+        if (!result.ok && result.status === 0) {
+          setSlackErrors({ xapp: t('settings.connectors.saveError') });
+          slackXappRef.current?.focus();
+          return;
+        }
+        const rawMsg = (result.ok ? result.data.error : result.error) || '';
+        const message = localizeConnectorErr(rawMsg, t('settings.connectors.saveError'));
         if (/xoxb|bot[\s_-]?token/i.test(rawMsg)) {
           setSlackErrors({ xoxb: message });
           slackXoxbRef.current?.focus();
@@ -609,14 +634,11 @@ export function ConnectorsSettingsSection({
         }
         return;
       }
-      setSlack({ ...DEFAULT_SLACK, ...data.slack });
+      setSlack({ ...DEFAULT_SLACK, ...result.data.slack });
       setSlackXappDraft('');
       setSlackXoxbDraft('');
       setSlackErrors({});
       onChanged?.();
-    } catch {
-      setSlackErrors({ xapp: t('settings.connectors.saveError') });
-      slackXappRef.current?.focus();
     } finally {
       setSlackBusy(false);
     }
@@ -626,23 +648,38 @@ export function ConnectorsSettingsSection({
     setSlackTesting(true);
     setSlackTestFeedback(null);
     try {
-      const res = await hubFetch('/api/connectors/slack/test', { method: 'POST' });
-      const data = (await res.json().catch(() => ({}))) as {
+      let errorRecord: Record<string, unknown> | null = null;
+      const result = await hubMutate<{
         ok?: boolean;
         latencyMs?: number;
-        error?: string;
         slack?: SlackConnectorStatus;
-      };
-      if (data.slack) setSlack({ ...DEFAULT_SLACK, ...data.slack });
-      setSlackTestFeedback({
-        ok: Boolean(res.ok && data.ok),
-        ms: data.latencyMs ?? 0,
-        error: data.error
-          ? localizeConnectorErr(data.error, t('settings.connectors.testFailed'))
-          : undefined,
+      }>('/api/connectors/slack/test', {
+        method: 'POST',
+        fallbackError: t('settings.connectors.testFailed'),
+        validate: (d) => Boolean(d && typeof d === 'object' && (d as { ok?: unknown }).ok),
+        onErrorPayload: (record) => {
+          errorRecord = record;
+        },
       });
-    } catch {
-      setSlackTestFeedback({ ok: false, ms: 0 });
+      if (result.ok) {
+        if (result.data.slack) setSlack({ ...DEFAULT_SLACK, ...result.data.slack });
+        setSlackTestFeedback({ ok: true, ms: result.data.latencyMs ?? 0 });
+      } else {
+        const errRec = errorRecord as {
+          slack?: SlackConnectorStatus;
+          latencyMs?: number;
+          error?: string;
+        } | null;
+        if (errRec?.slack) setSlack({ ...DEFAULT_SLACK, ...errRec.slack });
+        setSlackTestFeedback({
+          ok: false,
+          ms: errRec?.latencyMs ?? 0,
+          error:
+            result.status > 0 && errRec?.error
+              ? localizeConnectorErr(errRec.error, t('settings.connectors.testFailed'))
+              : undefined,
+        });
+      }
     } finally {
       setSlackTesting(false);
     }
@@ -682,31 +719,33 @@ export function ConnectorsSettingsSection({
     setTgTokenError(null);
     setErrorBanner(null);
     try {
-      const res = await hubFetch('/api/connectors/telegram/connect', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...(trimmed ? { botToken: trimmed } : {}),
-          allowedChatIds: telegram.allowedChatIds,
-        }),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        telegram?: TelegramConnectorStatus;
-        error?: string;
-      };
-      if (!res.ok || !data.ok || !data.telegram) {
-        setTgTokenError(localizeConnectorErr(data.error, t('settings.connectors.saveError')));
+      const result = await hubMutate<{ ok?: boolean; telegram?: TelegramConnectorStatus; error?: string }>(
+        '/api/connectors/telegram/connect',
+        {
+          method: 'POST',
+          json: {
+            ...(trimmed ? { botToken: trimmed } : {}),
+            allowedChatIds: telegram.allowedChatIds,
+          },
+          fallbackError: t('settings.connectors.saveError'),
+        },
+      );
+      if (!result.ok || !result.data.ok || !result.data.telegram) {
+        setTgTokenError(
+          !result.ok && result.status === 0
+            ? t('settings.connectors.saveError')
+            : localizeConnectorErr(
+                result.ok ? result.data.error : result.error,
+                t('settings.connectors.saveError'),
+              ),
+        );
         tgTokenRef.current?.focus();
         return;
       }
-      setTelegram({ ...DEFAULT_TELEGRAM, ...data.telegram });
+      setTelegram({ ...DEFAULT_TELEGRAM, ...result.data.telegram });
       setTgTokenDraft('');
       setTgTokenError(null);
       onChanged?.();
-    } catch {
-      setTgTokenError(t('settings.connectors.saveError'));
-      tgTokenRef.current?.focus();
     } finally {
       setTgBusy(false);
     }
@@ -716,28 +755,32 @@ export function ConnectorsSettingsSection({
     setTgBusy(true);
     setErrorBanner(null);
     try {
-      const res = await hubFetch('/api/connectors/telegram/pair', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
+      const result = await hubMutate<{
         ok?: boolean;
         code?: string;
         expiresAt?: number;
         telegram?: TelegramConnectorStatus;
         error?: string;
-      };
-      if (!res.ok || !data.ok || !data.code || !data.expiresAt) {
-        setErrorBanner(localizeConnectorErr(data.error, t('settings.connectors.saveError')));
+      }>('/api/connectors/telegram/pair', {
+        method: 'POST',
+        json: {},
+        fallbackError: t('settings.connectors.saveError'),
+      });
+      if (!result.ok || !result.data.ok || !result.data.code || !result.data.expiresAt) {
+        setErrorBanner(
+          !result.ok && result.status === 0
+            ? t('settings.connectors.saveError')
+            : localizeConnectorErr(
+                result.ok ? result.data.error : result.error,
+                t('settings.connectors.saveError'),
+              ),
+        );
         return;
       }
-      if (data.telegram) {
-        setTelegram({ ...DEFAULT_TELEGRAM, ...data.telegram });
+      if (result.data.telegram) {
+        setTelegram({ ...DEFAULT_TELEGRAM, ...result.data.telegram });
       }
-      setTgPairingCode({ code: data.code, expiresAt: data.expiresAt });
-    } catch {
-      setErrorBanner(t('settings.connectors.saveError'));
+      setTgPairingCode({ code: result.data.code, expiresAt: result.data.expiresAt });
     } finally {
       setTgBusy(false);
     }
@@ -751,24 +794,27 @@ export function ConnectorsSettingsSection({
     setTgBusy(true);
     setErrorBanner(null);
     try {
-      const res = await hubFetch('/api/connectors/telegram/allowlist', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ allowedChatIds: nextChatIds }),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        telegram?: TelegramConnectorStatus;
-        error?: string;
-      };
-      if (!res.ok || !data.ok || !data.telegram) {
-        setErrorBanner(localizeConnectorErr(data.error, t('settings.connectors.saveError')));
+      const result = await hubMutate<{ ok?: boolean; telegram?: TelegramConnectorStatus; error?: string }>(
+        '/api/connectors/telegram/allowlist',
+        {
+          method: 'PUT',
+          json: { allowedChatIds: nextChatIds },
+          fallbackError: t('settings.connectors.saveError'),
+        },
+      );
+      if (!result.ok || !result.data.ok || !result.data.telegram) {
+        setErrorBanner(
+          !result.ok && result.status === 0
+            ? t('settings.connectors.saveError')
+            : localizeConnectorErr(
+                result.ok ? result.data.error : result.error,
+                t('settings.connectors.saveError'),
+              ),
+        );
         return;
       }
-      setTelegram({ ...DEFAULT_TELEGRAM, ...data.telegram });
+      setTelegram({ ...DEFAULT_TELEGRAM, ...result.data.telegram });
       onChanged?.();
-    } catch {
-      setErrorBanner(t('settings.connectors.saveError'));
     } finally {
       setTgBusy(false);
     }
@@ -794,23 +840,38 @@ export function ConnectorsSettingsSection({
     setTgTesting(true);
     setTgTestFeedback(null);
     try {
-      const res = await hubFetch('/api/connectors/telegram/test', { method: 'POST' });
-      const data = (await res.json().catch(() => ({}))) as {
+      let errorRecord: Record<string, unknown> | null = null;
+      const result = await hubMutate<{
         ok?: boolean;
         latencyMs?: number;
-        error?: string;
         telegram?: TelegramConnectorStatus;
-      };
-      if (data.telegram) setTelegram({ ...DEFAULT_TELEGRAM, ...data.telegram });
-      setTgTestFeedback({
-        ok: Boolean(res.ok && data.ok),
-        ms: data.latencyMs ?? 0,
-        error: data.error
-          ? localizeConnectorErr(data.error, t('settings.connectors.testFailed'))
-          : undefined,
+      }>('/api/connectors/telegram/test', {
+        method: 'POST',
+        fallbackError: t('settings.connectors.testFailed'),
+        validate: (d) => Boolean(d && typeof d === 'object' && (d as { ok?: unknown }).ok),
+        onErrorPayload: (record) => {
+          errorRecord = record;
+        },
       });
-    } catch {
-      setTgTestFeedback({ ok: false, ms: 0 });
+      if (result.ok) {
+        if (result.data.telegram) setTelegram({ ...DEFAULT_TELEGRAM, ...result.data.telegram });
+        setTgTestFeedback({ ok: true, ms: result.data.latencyMs ?? 0 });
+      } else {
+        const errRec = errorRecord as {
+          telegram?: TelegramConnectorStatus;
+          latencyMs?: number;
+          error?: string;
+        } | null;
+        if (errRec?.telegram) setTelegram({ ...DEFAULT_TELEGRAM, ...errRec.telegram });
+        setTgTestFeedback({
+          ok: false,
+          ms: errRec?.latencyMs ?? 0,
+          error:
+            result.status > 0 && errRec?.error
+              ? localizeConnectorErr(errRec.error, t('settings.connectors.testFailed'))
+              : undefined,
+        });
+      }
     } finally {
       setTgTesting(false);
     }

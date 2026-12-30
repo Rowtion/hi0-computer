@@ -34,6 +34,13 @@ from collections import deque
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Protocol
 
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+_PARENT_DIR = os.path.dirname(_THIS_DIR)
+if _PARENT_DIR not in sys.path:
+    sys.path.insert(0, _PARENT_DIR)
+
+from hi0_guest.sys_utils import which_executable as _which
+
 if TYPE_CHECKING:
     import ctypes
 
@@ -75,24 +82,6 @@ OPUS_SIGNAL_MUSIC = 3002
 def _log(msg: str) -> None:
     sys.stderr.write(f"[hi0-audio] {msg}\n")
     sys.stderr.flush()
-
-
-def _which(name: str) -> str | None:
-    """Lightweight POSIX PATH lookup avoiding eager shutil import."""
-    if not name:
-        return None
-    if os.sep in name:
-        return name if os.path.isfile(name) and os.access(name, os.X_OK) else None
-    path_env = os.environ.get("PATH")
-    if path_env is None:
-        path_env = os.defpath
-    if not path_env:
-        return None
-    for directory in path_env.split(os.pathsep):
-        candidate = os.path.join(directory or ".", name)
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return candidate
-    return None
 
 
 def pack_audio_frame(

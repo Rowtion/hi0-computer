@@ -1005,7 +1005,7 @@ test('Page self-publish rejects external fromPath/artifact specs and invalid fil
   }
 });
 
-test('ArtifactStore.publish enforces allowExternalRefs defense-in-depth for page and untrusted publishes', () => {
+test('ArtifactStore.publishAsync enforces allowExternalRefs defense-in-depth for page and untrusted publishes', async () => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-art-store-extref-'));
   const dataDir = join(tmpDir, 'data');
   const wsDir = join(tmpDir, 'workspace');
@@ -1023,13 +1023,13 @@ test('ArtifactStore.publish enforces allowExternalRefs defense-in-depth for page
     });
 
     // Trusted publishes can still use fromPath and artifact specs
-    const target = store.publish({
+    const target = await store.publishAsync({
       title: 'Target Artifact',
       html: '<html><body>Target</body></html>',
       files: { 'secret.txt': 'SECRET-DATA' },
       agent: 'claude',
     });
-    const trusted = store.publish({
+    const trusted = await store.publishAsync({
       title: 'Trusted Artifact',
       html: '<html><body>Trusted</body></html>',
       files: {
@@ -1040,37 +1040,37 @@ test('ArtifactStore.publish enforces allowExternalRefs defense-in-depth for page
     });
     assert.equal(trusted.version.n, 1);
 
-    const assertRejected = (fn: () => unknown) => {
-      assert.throws(
+    const assertRejected = async (fn: () => Promise<unknown>) => {
+      await assert.rejects(
         fn,
         (err: unknown) => err instanceof ArtifactStoreError && err.code === 'invalid_content',
       );
     };
 
     // Blocked when agent === 'page' (even if allowExternalRefs is omitted)
-    assertRejected(() =>
-      store.publish({
+    await assertRejected(() =>
+      store.publishAsync({
         id: trusted.artifact.id,
         files: { 'leak1.txt': { fromPath: '/workspace/canary.txt' } },
         agent: 'page',
       }),
     );
-    assertRejected(() =>
-      store.publish({
+    await assertRejected(() =>
+      store.publishAsync({
         id: trusted.artifact.id,
         files: { 'leak2.txt': { artifact: target.artifact.id, path: 'secret.txt' } },
         agent: 'page',
       }),
     );
-    assertRejected(() =>
-      store.publish({
+    await assertRejected(() =>
+      store.publishAsync({
         id: trusted.artifact.id,
         pageFromPath: '/workspace/page.html',
         agent: 'page',
       }),
     );
-    assertRejected(() =>
-      store.publish({
+    await assertRejected(() =>
+      store.publishAsync({
         id: trusted.artifact.id,
         dirPath: '/workspace/site',
         agent: 'page',
@@ -1078,32 +1078,32 @@ test('ArtifactStore.publish enforces allowExternalRefs defense-in-depth for page
     );
 
     // Blocked when allowExternalRefs: false regardless of agent
-    assertRejected(() =>
-      store.publish({
+    await assertRejected(() =>
+      store.publishAsync({
         id: trusted.artifact.id,
         files: { 'leak3.txt': { fromPath: '/workspace/canary.txt' } },
         agent: 'claude',
         allowExternalRefs: false,
       }),
     );
-    assertRejected(() =>
-      store.publish({
+    await assertRejected(() =>
+      store.publishAsync({
         id: trusted.artifact.id,
         files: { 'leak4.txt': { artifact: target.artifact.id, path: 'secret.txt' } },
         agent: 'claude',
         allowExternalRefs: false,
       }),
     );
-    assertRejected(() =>
-      store.publish({
+    await assertRejected(() =>
+      store.publishAsync({
         id: trusted.artifact.id,
         pageFromPath: '/workspace/page.html',
         agent: 'claude',
         allowExternalRefs: false,
       }),
     );
-    assertRejected(() =>
-      store.publish({
+    await assertRejected(() =>
+      store.publishAsync({
         id: trusted.artifact.id,
         dirPath: '/workspace/site',
         agent: 'claude',
@@ -1395,6 +1395,111 @@ test('Local preview, LAN share, and offline libs serve identical canonical MIME 
     }
   } finally {
     await hub.close();
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('LAN share enforces active XML/SVG CSP, Range blob streaming, canonical offline lib headers, TSX cache, and HTTP 422 compile errors', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-art-lan-parity-'));
+  const service = new ArtifactService({
+    getSpaceDir: () => wsDir,
+    getTheme: () => 'dark',
+    getPreviewOrigin: () => 'http://127.0.0.1:43210',
+  });
+
+  try {
+    const pub = await service.store.publishAsync({
+      title: 'LAN Parity Demo',
+      html: '<!doctype html><html><body><h1>LAN Parity</h1></body></html>',
+      capabilities: { assets: {} },
+      files: {
+        'icon.svg': '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+        'feed.xml': '<?xml version="1.0"?><root><item>ok</item></root>',
+        'widget.tsx': 'export const answer: number = 42; export const el = <span>{answer}</span>;',
+        'broken.tsx': 'export const broken = (;',
+      },
+    });
+    const uploadedBin = service.assets.upload(
+      pub.artifact.id,
+      Buffer.from('0123456789abcdef', 'utf8'),
+      'application/octet-stream',
+    );
+    const uploadedPdf = service.assets.upload(
+      pub.artifact.id,
+      Buffer.from('%PDF-1.4\n%test\n', 'utf8'),
+      'application/pdf',
+    );
+
+    const lanState = await service.lanShare.share(pub.artifact.id);
+    if (!lanState.shared || !lanState.port || !lanState.token) {
+      // Skip only if test host has zero private LAN IPv4 interfaces
+      return;
+    }
+
+    const lanBase = `http://127.0.0.1:${lanState.port}`;
+    const shellRes = await fetch(`${lanBase}/${lanState.token}/`);
+    assert.equal(shellRes.status, 200);
+    const shellHtml = await shellRes.text();
+    const pageSrcMatch = /src="(\/p\/[a-f0-9]+\/)"/.exec(shellHtml);
+    assert.ok(pageSrcMatch && pageSrcMatch[1], 'Expected /p/<pageKey>/ iframe in LAN shell');
+    const pageBase = `${lanBase}${pageSrcMatch[1]}`;
+
+    // 1. HTML entry keeps read-only sandbox CSP, while SVG and XML enforce strict script-blocking CSP
+    const htmlRes = await fetch(pageBase);
+    assert.equal(htmlRes.status, 200);
+    assert.match(htmlRes.headers.get('content-security-policy') ?? '', /^sandbox allow-scripts /);
+    assert.equal(htmlRes.headers.get('cross-origin-resource-policy'), 'cross-origin');
+
+    for (const activeFile of ['icon.svg', 'feed.xml']) {
+      const res = await fetch(`${pageBase}${activeFile}`);
+      assert.equal(res.status, 200, `Expected 200 for ${activeFile}`);
+      const csp = res.headers.get('content-security-policy') ?? '';
+      assert.match(csp, /^default-src 'none'; script-src 'none';/, `Expected script-blocking CSP on ${activeFile}`);
+      assert.doesNotMatch(csp, /allow-scripts/, `Active XML/SVG ${activeFile} must not allow scripts`);
+    }
+
+    // 2. Offline library delivery matches canonical immutable + CORP + Referrer-Policy + sandbox CSP
+    const libRes = await fetch(`${lanBase}/__hi0_libs/react.js`);
+    assert.equal(libRes.status, 200);
+    assert.equal(libRes.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+    assert.equal(libRes.headers.get('cross-origin-resource-policy'), 'cross-origin');
+    assert.equal(libRes.headers.get('referrer-policy'), 'no-referrer');
+    assert.equal(libRes.headers.get('content-security-policy'), "sandbox; default-src 'none'");
+
+    // 3. Blob serving supports HTTP 206 byte ranges, CORP, and conditional PDF sandbox CSP
+    const rangeRes = await fetch(`${lanBase}/_blob/${uploadedBin.id}`, {
+      headers: { Range: 'bytes=2-7' },
+    });
+    assert.equal(rangeRes.status, 206);
+    assert.equal(rangeRes.headers.get('accept-ranges'), 'bytes');
+    assert.equal(rangeRes.headers.get('content-range'), 'bytes 2-7/16');
+    assert.equal(rangeRes.headers.get('cross-origin-resource-policy'), 'cross-origin');
+    assert.equal(rangeRes.headers.get('content-security-policy'), "sandbox; default-src 'none'");
+    assert.equal(await rangeRes.text(), '234567');
+
+    const pdfRes = await fetch(`${lanBase}/_blob/${uploadedPdf.id}`);
+    assert.equal(pdfRes.status, 200);
+    assert.equal(pdfRes.headers.get('content-security-policy'), null);
+    assert.equal(pdfRes.headers.get('cross-origin-resource-policy'), 'cross-origin');
+
+    // 4. Valid TSX compiles and serves JS (including cache hit), while invalid TSX returns HTTP 422 JSON
+    const tsxRes1 = await fetch(`${pageBase}widget.tsx`);
+    assert.equal(tsxRes1.status, 200);
+    assert.equal(tsxRes1.headers.get('content-type'), 'text/javascript; charset=utf-8');
+    const jsBody1 = await tsxRes1.text();
+    assert.match(jsBody1, /createElement/);
+
+    const tsxRes2 = await fetch(`${pageBase}widget.tsx`);
+    assert.equal(tsxRes2.status, 200);
+    assert.equal(await tsxRes2.text(), jsBody1);
+
+    const brokenRes = await fetch(`${pageBase}broken.tsx`);
+    assert.equal(brokenRes.status, 422);
+    const brokenJson = (await brokenRes.json()) as { ok: boolean; error: string };
+    assert.equal(brokenJson.ok, false);
+    assert.ok(brokenJson.error.length > 0);
+  } finally {
+    await service.close();
     rmSync(wsDir, { recursive: true, force: true });
   }
 });

@@ -20,7 +20,7 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from typing import Any, NamedTuple
@@ -653,6 +653,58 @@ def _chown_recursive_nofollow(
                 pass
 
 
+def _link_persist_path(
+    target: str,
+    dst: str,
+    uid: int,
+    gid: int,
+    *,
+    on_existing: Callable[[str, os.stat_result], None],
+    ensure_src_dir: bool = False,
+    stat_cache: dict[str, os.stat_result] | None = None,
+) -> None:
+    """Bind ``dst`` -> ``target`` as a symlink, refusing symlinked parent dirs."""
+    dst_clean = _strip_trailing_slashes(dst)
+    parent = resolve_parent_dir(dst_clean)
+    if ensure_src_dir and not path_has_no_symlinks(target, stat_cache=stat_cache):
+        return
+    if not path_has_no_symlinks(parent, stat_cache=stat_cache):
+        return
+    if ensure_src_dir:
+        safe_mkdir(target, parent, stat_cache=stat_cache)
+    else:
+        safe_mkdir(parent, stat_cache=stat_cache)
+    needs_lchown = True
+    try:
+        st = os.lstat(dst_clean)
+    except FileNotFoundError:
+        try:
+            os.symlink(target, dst_clean)
+        except OSError:
+            pass
+    except OSError:
+        return
+    else:
+        if stat.S_ISLNK(st.st_mode):
+            try:
+                target_matches = os.readlink(dst_clean) == target
+            except OSError:
+                target_matches = False
+            if target_matches:
+                needs_lchown = st.st_uid != uid or st.st_gid != gid
+            else:
+                _replace_symlink(target, dst_clean, stat_cache=stat_cache)
+        else:
+            on_existing(dst_clean, st)
+    if needs_lchown and os.geteuid() == 0:
+        try:
+            os.lchown(dst_clean, uid, gid)
+        except OSError:
+            pass
+        else:
+            _invalidate_stat_cache(stat_cache, dst_clean, recursive=True)
+
+
 def link_persist_dir(
     src: str,
     dst: str,
@@ -662,32 +714,9 @@ def link_persist_dir(
     stat_cache: dict[str, os.stat_result] | None = None,
 ) -> None:
     """Bind ``dst`` -> ``src`` as a symlink, refusing symlinked parent dirs."""
-    dst_clean = _strip_trailing_slashes(dst)
-    parent = resolve_parent_dir(dst_clean)
-    if not path_has_no_symlinks(parent, stat_cache=stat_cache):
-        return
-    safe_mkdir(parent, stat_cache=stat_cache)
-    needs_lchown = True
-    try:
-        st = os.lstat(dst_clean)
-    except FileNotFoundError:
-        try:
-            os.symlink(src, dst_clean)
-        except OSError:
-            pass
-    except OSError:
-        return
-    else:
-        if stat.S_ISLNK(st.st_mode):
-            try:
-                target_matches = os.readlink(dst_clean) == src
-            except OSError:
-                target_matches = False
-            if target_matches:
-                needs_lchown = st.st_uid != uid or st.st_gid != gid
-            else:
-                _replace_symlink(src, dst_clean, stat_cache=stat_cache)
-        elif stat.S_ISDIR(st.st_mode):
+
+    def _replace_empty_dir(dst_clean: str, st: os.stat_result) -> None:
+        if stat.S_ISDIR(st.st_mode):
             try:
                 if not os.listdir(dst_clean):
                     os.rmdir(dst_clean)
@@ -695,13 +724,15 @@ def link_persist_dir(
                     os.symlink(src, dst_clean)
             except OSError:
                 pass
-    if needs_lchown and os.geteuid() == 0:
-        try:
-            os.lchown(dst_clean, uid, gid)
-        except OSError:
-            pass
-        else:
-            _invalidate_stat_cache(stat_cache, dst_clean, recursive=True)
+
+    _link_persist_path(
+        src,
+        dst,
+        uid,
+        gid,
+        on_existing=_replace_empty_dir,
+        stat_cache=stat_cache,
+    )
 
 
 def link_persist_file(
@@ -713,45 +744,24 @@ def link_persist_file(
     stat_cache: dict[str, os.stat_result] | None = None,
 ) -> None:
     """Bind file ``dst`` -> ``src`` as a symlink, refusing symlinked parent dirs."""
-    dst_clean = _strip_trailing_slashes(dst)
-    parent = resolve_parent_dir(dst_clean)
-    if not path_has_no_symlinks(parent, stat_cache=stat_cache):
-        return
-    safe_mkdir(parent, stat_cache=stat_cache)
-    needs_lchown = True
-    try:
-        st = os.lstat(dst_clean)
-    except FileNotFoundError:
-        try:
-            os.symlink(src, dst_clean)
-        except OSError:
-            pass
-    except OSError:
-        return
-    else:
-        if stat.S_ISLNK(st.st_mode):
-            try:
-                target_matches = os.readlink(dst_clean) == src
-            except OSError:
-                target_matches = False
-            if target_matches:
-                needs_lchown = st.st_uid != uid or st.st_gid != gid
-            else:
-                _replace_symlink(src, dst_clean, stat_cache=stat_cache)
-        elif stat.S_ISREG(st.st_mode) and st.st_size == 0:
+
+    def _replace_empty_file(dst_clean: str, st: os.stat_result) -> None:
+        if stat.S_ISREG(st.st_mode) and st.st_size == 0:
             try:
                 os.unlink(dst_clean)
                 _invalidate_stat_cache(stat_cache, dst_clean, recursive=True)
                 os.symlink(src, dst_clean)
             except OSError:
                 pass
-    if needs_lchown and os.geteuid() == 0:
-        try:
-            os.lchown(dst_clean, uid, gid)
-        except OSError:
-            pass
-        else:
-            _invalidate_stat_cache(stat_cache, dst_clean, recursive=True)
+
+    _link_persist_path(
+        src,
+        dst,
+        uid,
+        gid,
+        on_existing=_replace_empty_file,
+        stat_cache=stat_cache,
+    )
 
 
 def seed_and_link_persist_dir(
@@ -764,34 +774,9 @@ def seed_and_link_persist_dir(
 ) -> None:
     """Seed empty persistent ``src`` from existing ``dst`` and bind ``dst`` -> ``src``."""
     src_clean = _strip_trailing_slashes(src)
-    dst_clean = _strip_trailing_slashes(dst)
-    parent = resolve_parent_dir(dst_clean)
-    if not path_has_no_symlinks(
-        src_clean, stat_cache=stat_cache
-    ) or not path_has_no_symlinks(parent, stat_cache=stat_cache):
-        return
-    safe_mkdir(src_clean, parent, stat_cache=stat_cache)
-    needs_lchown = True
-    try:
-        st = os.lstat(dst_clean)
-    except FileNotFoundError:
-        try:
-            os.symlink(src_clean, dst_clean)
-        except OSError:
-            pass
-    except OSError:
-        return
-    else:
-        if stat.S_ISLNK(st.st_mode):
-            try:
-                target_matches = os.readlink(dst_clean) == src_clean
-            except OSError:
-                target_matches = False
-            if target_matches:
-                needs_lchown = st.st_uid != uid or st.st_gid != gid
-            else:
-                _replace_symlink(src_clean, dst_clean, stat_cache=stat_cache)
-        elif stat.S_ISDIR(st.st_mode) and path_has_no_symlinks(
+
+    def _seed_existing_dir(dst_clean: str, st: os.stat_result) -> None:
+        if stat.S_ISDIR(st.st_mode) and path_has_no_symlinks(
             dst_clean, stat_cache=stat_cache
         ):
             try:
@@ -807,13 +792,16 @@ def seed_and_link_persist_dir(
                 _replace_symlink(src_clean, dst_clean, stat_cache=stat_cache)
             except OSError:
                 pass
-    if needs_lchown and os.geteuid() == 0:
-        try:
-            os.lchown(dst_clean, uid, gid)
-        except OSError:
-            pass
-        else:
-            _invalidate_stat_cache(stat_cache, dst_clean, recursive=True)
+
+    _link_persist_path(
+        src_clean,
+        dst,
+        uid,
+        gid,
+        on_existing=_seed_existing_dir,
+        ensure_src_dir=True,
+        stat_cache=stat_cache,
+    )
 
 
 def ensure_gtk_bookmark(

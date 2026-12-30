@@ -1,6 +1,10 @@
 import { AlertCircle, FileX2, Layers, Loader2, MonitorPlay, RefreshCw } from 'lucide-react';
 import { useCallback, useEffect, useId, useRef, useState, type RefObject } from 'react';
-import { canSystemWindowHandleEscape, SystemWindow } from '../components/SystemWindow';
+import {
+  canSystemWindowHandleEscape,
+  SystemWindow,
+  useSystemWindowWidth,
+} from '../components/SystemWindow';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import {
@@ -35,7 +39,7 @@ import { ArtifactHistoryBanner } from './ArtifactHistoryBanner';
 import { ArtifactInlineRename } from './ArtifactInlineRename';
 import { ArtifactInspectorDrawer } from './ArtifactInspectorDrawer';
 import { ArtifactLanShareDialog } from './ArtifactLanShareDialog';
-import { ArtifactToolbarExtras } from './ArtifactToolbarExtras';
+import { ArtifactToolbarExtras, type ArtifactToolbarExtrasProps } from './ArtifactToolbarExtras';
 import { useArtifactHostSession } from './useArtifactHostSession';
 import './artifact-shell.css';
 
@@ -62,6 +66,12 @@ export interface ArtifactWorkbenchOverlayProps {
  * First-party Interactive Artifact Workbench running as a native desktop SystemWindow
  * (draggable, 8-edge resizable, maximizable, zero full-screen scrim).
  */
+function WorkbenchToolbarActions(props: Omit<ArtifactToolbarExtrasProps, 'compact'>) {
+  const windowWidth = useSystemWindowWidth();
+  const compact = windowWidth !== null && windowWidth < 560;
+  return <ArtifactToolbarExtras {...props} compact={compact} />;
+}
+
 export function ArtifactWorkbenchOverlay(props: ArtifactWorkbenchOverlayProps) {
   const titleId = useId();
   const isOpen = Boolean((props.open ?? true) && props.artifactId);
@@ -354,6 +364,7 @@ function ArtifactWorkbenchOverlayBody({
           <ChromeButton
             type="button"
             className="hi0-art-workbench-mode-btn"
+            aria-label={t('desktopView.viewStage' as never)}
             title={t('desktopView.stage' as never)}
             onClick={stageToggle.onShowStage}
           >
@@ -366,7 +377,7 @@ function ArtifactWorkbenchOverlayBody({
   );
 
   const workbenchActions = (
-    <ArtifactToolbarExtras
+    <WorkbenchToolbarActions
       artifactId={artifactId}
       versions={session.versions}
       selectedVersion={session.selectedVersion}
@@ -388,7 +399,6 @@ function ArtifactWorkbenchOverlayBody({
       onOpenLanShare={() => session.setLanDialogOpen(true)}
       previewUrl={previewUrl}
       hasDbCapability={hasDbCapability}
-      compact={isCompactLayout}
       desktopPinned={desktopPinned}
       onToggleDesktopPin={handleToggleDesktopPin}
       pinned={pinned}

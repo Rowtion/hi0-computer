@@ -54,6 +54,7 @@ function createWorkspaceHarness(label: string, initialPrefs?: Partial<SystemPref
   const vault = new HostConnectorVault({ dataDir: baseDataDir });
   const artifactService = new ArtifactService({
     getSpaceDir: () => spaceDir,
+    hostStateDir: join(baseDataDir, 'artifact-state'),
     getPreviewOrigin: () => 'http://127.0.0.1:17788',
     getTheme: () => 'light',
   });
@@ -226,8 +227,15 @@ test('export -> inspect -> restore round-trip recovers all workspace state with 
       },
     });
     assert.ok(src.artifactService.store.getArtifactsRootDir());
-    const artifactSecretPath = join(src.artifactService.store.getArtifactsRootDir()!, '.secret');
-    writeFileSync(artifactSecretPath, 'ARTIFACT-HMAC-SECRET-DO-NOT-EXPORT-1234567890');
+    assert.ok(src.artifactService.store.getHostArtifactStateDir());
+    src.artifactService.store.mintPageToken(published.artifact.id);
+    const artifactSecretPath = join(src.artifactService.store.getHostArtifactStateDir()!, '.secret');
+    assert.equal(existsSync(artifactSecretPath), true);
+    assert.equal(existsSync(join(src.artifactService.store.getArtifactsRootDir()!, '.secret')), false);
+    const destTokenBeforeRestore = dest.artifactService.store.mintPageToken(published.artifact.id);
+    const destSecretBeforeRestore = readFileSync(
+      join(dest.artifactService.store.getHostArtifactStateDir()!, '.secret'),
+    );
 
     // Summary check
     const summary = getWorkspaceBackupSummary(src.deps);
@@ -314,10 +322,26 @@ test('export -> inspect -> restore round-trip recovers all workspace state with 
     assert.equal(destConnectors.policy.requireApprovalForPushBranch, false);
     assert.equal(destConnectors.policy.requireApprovalForAllWrites, true);
 
-    // Verify artifact recovered without .secret
+    // Verify artifact recovered in host-only metadata storage and .secret rotated without leaking into spaceDir
     const destArtifact = dest.artifactService.store.get(published.artifact.id);
     assert.ok(destArtifact);
     assert.equal(destArtifact.title, 'Sales Dashboard');
+    const destArtifactsRoot = dest.artifactService.store.getArtifactsRootDir()!;
+    const destHostStateDir = dest.artifactService.store.getHostArtifactStateDir()!;
+    assert.equal(existsSync(join(destArtifactsRoot, '.secret')), false);
+    assert.equal(existsSync(join(destArtifactsRoot, published.artifact.id, 'meta.json')), false);
+    assert.equal(existsSync(join(destHostStateDir, published.artifact.id, 'meta.json')), true);
+    const destSecretAfterRestore = readFileSync(join(destHostStateDir, '.secret'));
+    assert.notEqual(
+      destSecretAfterRestore.toString('hex'),
+      destSecretBeforeRestore.toString('hex'),
+      'Restore must rotate host-only .secret',
+    );
+    assert.equal(
+      dest.artifactService.store.verifyPageToken(published.artifact.id, destTokenBeforeRestore),
+      false,
+      'Pre-restore page token must be invalidated after restore secret rotation',
+    );
     const restoredDataFile = dest.artifactService.store.readVersionFile(
       published.artifact.id,
       published.version.n,
@@ -608,9 +632,9 @@ test('mid-restore artifact failure rolls back deleted artifacts, preserves .secr
     });
     dest.artifactService.db.set(existingArt.artifact.id, 'records/r1', { owner: 'local' });
 
-    const destArtifactsRoot = dest.artifactService.store.getArtifactsRootDir()!;
-    const destSecretPath = join(destArtifactsRoot, '.secret');
-    writeFileSync(destSecretPath, 'LOCAL-HMAC-SECRET-PRESERVED');
+    const destHostArtifactStateDir = dest.artifactService.store.getHostArtifactStateDir()!;
+    const destSecretPath = join(destHostArtifactStateDir, '.secret');
+    writeFileSync(destSecretPath, 'LOCAL-HMAC-SECRET-PRESERVED', { mode: 0o600 });
 
     const localApiKey = 'sk-local-secret-key-must-survive-rollback';
     dest.backend.updateProviderConfig({

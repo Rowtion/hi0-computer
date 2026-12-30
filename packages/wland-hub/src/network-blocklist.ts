@@ -44,8 +44,28 @@ function buildDeniedV6BlockList(): BlockList {
   return bl;
 }
 
+function buildIpv4BlockList(subnets: ReadonlyArray<readonly [string, number]>): BlockList {
+  const bl = new BlockList();
+  for (const [net, prefix] of subnets) bl.addSubnet(net, prefix, 'ipv4');
+  return bl;
+}
+
 export const DEFAULT_DENIED_V4: BlockList = buildDeniedV4BlockList();
 export const DEFAULT_DENIED_V6: BlockList = buildDeniedV6BlockList();
+
+const RFC1918_V4 = buildIpv4BlockList([
+  ['10.0.0.0', 8],
+  ['172.16.0.0', 12],
+  ['192.168.0.0', 16],
+]);
+const CGNAT_V4 = buildIpv4BlockList([['100.64.0.0', 10]]);
+const LOOPBACK_V4 = buildIpv4BlockList([['127.0.0.0', 8]]);
+const LOOPBACK_V6 = (() => {
+  const bl = new BlockList();
+  bl.addAddress('::1', 'ipv6');
+  bl.addSubnet('::ffff:127.0.0.0', 104, 'ipv6');
+  return bl;
+})();
 
 export const BLOCKED_LOCAL_HOSTNAME_SUFFIXES = [
   '.localhost',
@@ -89,4 +109,52 @@ export function hasBlockedLocalHostnameSuffix(hostname: string): boolean {
   const normalized = normalizeNetworkHostname(hostname);
   if (!normalized) return false;
   return BLOCKED_LOCAL_HOSTNAME_SUFFIXES.some((suffix) => normalized.endsWith(suffix));
+}
+
+/** Check whether a socket remote IP literal is loopback (`127.0.0.0/8`, `::1`, `::ffff:127.0.0.0/104`). */
+export function isLoopbackRemoteAddress(remoteAddress: string | undefined): boolean {
+  if (!remoteAddress) return false;
+  const ip = normalizeNetworkHostname(remoteAddress);
+  const ipVersion = isIP(ip);
+  if (ipVersion === 4) return LOOPBACK_V4.check(ip, 'ipv4');
+  if (ipVersion === 6) return LOOPBACK_V6.check(ip, 'ipv6');
+  return false;
+}
+
+/** Check whether a hostname or IP literal refers to loopback (`localhost`, `127.0.0.0/8`, `[::1]`, `::ffff:127.0.0.1`, `0:0:0:0:0:0:0:1`). */
+export function isLoopbackHostname(rawHost: string | undefined): boolean {
+  if (!rawHost) return false;
+  const host = normalizeNetworkHostname(rawHost);
+  return Boolean(host) && (host === 'localhost' || isLoopbackRemoteAddress(host));
+}
+
+/** Check whether an IPv4 literal belongs to RFC 1918 LAN space (`10/8`, `172.16/12`, `192.168/16`). */
+export function isRfc1918Ipv4(rawIp: string): boolean {
+  const ip = rawIp.trim();
+  return isIP(ip) === 4 && RFC1918_V4.check(ip, 'ipv4');
+}
+
+/** Check whether an IPv4 literal belongs to RFC 6598 CGNAT space (`100.64.0.0/10`). */
+export function isCgnatIpv4(rawIp: string): boolean {
+  const ip = rawIp.trim();
+  return isIP(ip) === 4 && CGNAT_V4.check(ip, 'ipv4');
+}
+
+/** Check whether an IPv4 literal is non-loopback private (RFC 1918, plus CGNAT when `includeCgnat` is true). */
+export function isPrivateIpv4(rawIp: string, options?: { includeCgnat?: boolean }): boolean {
+  return isRfc1918Ipv4(rawIp) || (options?.includeCgnat === true && isCgnatIpv4(rawIp));
+}
+
+/** Check whether an IPv4 literal is loopback (`127/8`) or private (RFC 1918, plus CGNAT when `includeCgnat` is true). */
+export function isPrivateOrLoopbackIpv4(rawIp: string, options?: { includeCgnat?: boolean }): boolean {
+  const ip = rawIp.trim();
+  return isIP(ip) === 4 && (LOOPBACK_V4.check(ip, 'ipv4') || isPrivateIpv4(ip, options));
+}
+
+/** Fail-closed SSRF guard rejecting empty hosts, denied IPs, reserved local suffixes, and single-label hostnames. */
+export function isNonPublicHostname(rawHost: string): boolean {
+  const host = normalizeNetworkHostname(rawHost);
+  if (!host) return true;
+  if (isIP(host) !== 0) return isDeniedIpAddress(host);
+  return hasBlockedLocalHostnameSuffix(host) || !host.includes('.');
 }

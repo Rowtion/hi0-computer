@@ -89,6 +89,12 @@ jobs:
       - name: Check dead code, cycles & duplicates
         run: pnpm deadcode:check
 
+      - name: Check architecture & file-size ratchet
+        run: pnpm arch:check
+
+      - name: Test architecture ratchet script
+        run: node --test scripts/check-architecture-ratchet.test.mjs
+
       - name: Check container Python
         uses: ./.github/actions/check-container-python
 

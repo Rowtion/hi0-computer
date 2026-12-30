@@ -11,6 +11,12 @@
  * Strictly zero module-level request state, Web Crypto timing-safe comparisons, and structured JSON logs.
  */
 
+import {
+  buildOfflineLibraryHeaders,
+  buildPublicArtifactSecurityHeaders,
+  isTextHtmlMimeType,
+  type PublicArtifactSecurityHeaderOptions,
+} from '@hi0/protocol/artifact-http-policy';
 import { lookupArtifactMime } from '@hi0/protocol/artifact-mime';
 import {
   ARTIFACT_REFERENCE_ALIAS,
@@ -497,40 +503,10 @@ async function purgeR2Prefix(bucket: R2BucketLike, prefix: string): Promise<void
   } while (cursor);
 }
 
-interface PublicSecurityHeaderOptions {
-  isSubdomain?: boolean;
-  isHtml?: boolean;
-}
-
 function publicArtifactSecurityHeaders(
-  opts: PublicSecurityHeaderOptions = {},
+  opts: PublicArtifactSecurityHeaderOptions = {},
 ): Record<string, string> {
-  const { isSubdomain = false, isHtml = false } = opts;
-  const csp = isHtml
-    ? [
-        "default-src 'self' blob: data:",
-        "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob: data:",
-        "style-src 'self' 'unsafe-inline' blob: data:",
-        "img-src 'self' blob: data: https:",
-        "font-src 'self' blob: data:",
-        "media-src 'self' blob: data:",
-        "connect-src 'self' blob: data:",
-        "worker-src 'self' blob:",
-        "object-src 'none'",
-        "base-uri 'none'",
-        "frame-ancestors 'none'",
-        ...(isSubdomain ? [] : ['sandbox allow-scripts']),
-      ].join('; ')
-    : "default-src 'none'; sandbox";
-
-  return {
-    'content-security-policy': csp,
-    'x-robots-tag': 'noindex, nofollow',
-    'x-content-type-options': 'nosniff',
-    'referrer-policy': 'no-referrer',
-    'cross-origin-opener-policy': 'same-origin',
-    'permissions-policy': 'camera=(), microphone=(), geolocation=(), payment=()',
-  };
+  return buildPublicArtifactSecurityHeaders(opts);
 }
 
 async function serveSharedLibrary(
@@ -552,15 +528,11 @@ async function serveSharedLibrary(
   if (!obj) {
     return new Response('Library not found', { status: 404 });
   }
-  const headers: Record<string, string> = {
-    'content-type': obj.httpMetadata?.contentType || guessContentType(libName),
-    'cache-control': 'public, max-age=31536000, immutable',
-    'access-control-allow-origin': '*',
-    'x-content-type-options': 'nosniff',
-  };
-  if (obj.httpMetadata?.contentEncoding) {
-    headers['content-encoding'] = obj.httpMetadata.contentEncoding;
-  }
+  const headers = buildOfflineLibraryHeaders({
+    contentType: obj.httpMetadata?.contentType || guessContentType(libName),
+    cacheable: true,
+    contentEncoding: obj.httpMetadata?.contentEncoding,
+  });
   return new Response(method === 'HEAD' ? null : obj.body, { status: 200, headers });
 }
 
@@ -1286,7 +1258,7 @@ export function createShareWorkerHandler() {
       }
 
       const contentType = guessContentType(targetRel);
-      const isHtmlAsset = contentType.startsWith('text/html');
+      const isHtmlAsset = isTextHtmlMimeType(contentType);
       return cacheAndReturn(
         new Response(method === 'HEAD' ? null : obj.body, {
           status: 200,
