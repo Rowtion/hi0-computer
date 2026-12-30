@@ -11,7 +11,9 @@ import {
   composeIntelligentUiSynthesisInstructions,
   composeManagedAgentInstructions,
   createDesktopCustomizationTools,
+  createInteractiveHtmlMilestoneTracker,
   DesktopCustomizationStore,
+  detectInteractiveHtmlMilestone,
   evaluateHi0UiExpression,
   inferIntelligentUiSynthesisMode,
   isValidHi0UiActionUrl,
@@ -431,4 +433,60 @@ test('freeform HTML track unlocks creative visual intents, injects Hi0 editorial
   assert.match(sanitizedLibs, /\/__hi0_libs\/chart\.js/);
   assert.equal(sanitizedLibs.includes('cdn.example.com'), false);
   assert.equal(sanitizedLibs.includes('fonts.googleapis.com'), false);
+});
+
+test('createInteractiveHtmlMilestoneTracker handles chunk-boundary splits, mixed case, and direct markup-to-logic transitions', () => {
+  // Split <style> and <script> across chunk boundaries (including >16-char prefix before split)
+  const splitTracker = createInteractiveHtmlMilestoneTracker();
+  assert.equal(splitTracker.push(''), 'markup');
+  assert.equal(splitTracker.push('<!DOCTYPE html><html><head><sty'), 'markup');
+  assert.equal(splitTracker.push('le>body{margin:0}</style></head>'), 'styles');
+  assert.equal(splitTracker.push('<body><div class="board"></div><scr'), 'styles');
+  assert.equal(splitTracker.push('ipt>console.log(1)</script></body></html>'), 'logic');
+  // Once in logic, subsequent deltas stay in logic
+  assert.equal(splitTracker.push('<style>ignored</style>'), 'logic');
+
+  // Mixed-case tags split across chunks
+  const mixedCaseTracker = createInteractiveHtmlMilestoneTracker();
+  assert.equal(mixedCaseTracker.push('<html><StY'), 'markup');
+  assert.equal(mixedCaseTracker.push('lE type="text/css">a{}</StYlE>'), 'styles');
+  assert.equal(mixedCaseTracker.push('<ScR'), 'styles');
+  assert.equal(mixedCaseTracker.push('iPt type="module">1</ScRiPt>'), 'logic');
+
+  // Direct markup -> logic transition without <style>
+  const directTracker = createInteractiveHtmlMilestoneTracker();
+  assert.equal(directTracker.push('<!DOCTYPE html><body><canvas></canvas>'), 'markup');
+  assert.equal(directTracker.push('<SCRIPT>init()</SCRIPT></body>'), 'logic');
+
+  // Single chunk containing both <style> and <script> transitions directly to logic
+  const combinedTracker = createInteractiveHtmlMilestoneTracker();
+  assert.equal(
+    combinedTracker.push('<style>body{}</style><script>run()</script>'),
+    'logic',
+  );
+});
+
+test('createInteractiveHtmlMilestoneTracker matches detectInteractiveHtmlMilestone across arbitrary chunk sizes', () => {
+  const sampleHtml = [
+    '<!DOCTYPE html><html><head><meta charset="utf-8">',
+    '<title>Interactive Board</title>',
+    '<style>:root{color-scheme:dark}body{margin:0;background:#111}</style>',
+    '</head><body><main id="root"><canvas id="c"></canvas></main>',
+    '<script type="module">const root = document.getElementById("root"); root.dataset.ok = "1";</script>',
+    '</body></html>',
+  ].join('\n');
+
+  for (const chunkSize of [1, 2, 3, 5, 7, 15, 32, sampleHtml.length]) {
+    const tracker = createInteractiveHtmlMilestoneTracker();
+    let accumulated = '';
+    for (let i = 0; i < sampleHtml.length; i += chunkSize) {
+      const chunk = sampleHtml.slice(i, i + chunkSize);
+      accumulated += chunk;
+      assert.equal(
+        tracker.push(chunk),
+        detectInteractiveHtmlMilestone(accumulated),
+        `Mismatch at chunkSize=${chunkSize}, offset=${i}`,
+      );
+    }
+  }
 });

@@ -47,7 +47,7 @@ import {
   buildInteractiveHtmlAppRepairPrompt,
   composeIntelligentUiSynthesisInstructions,
   composeInteractiveHtmlAppInstructions,
-  detectInteractiveHtmlMilestone,
+  createInteractiveHtmlMilestoneTracker,
   disposeSmokeTestWorkerPool,
   inferIntelligentUiSynthesisMode,
   sanitizeInteractiveHtmlApp,
@@ -1402,6 +1402,7 @@ export class ManagedDuplexSidecar {
         }
       };
 
+      const generationMilestoneTracker = createInteractiveHtmlMilestoneTracker();
       let { text: rawText } = await this.runEphemeralTurn({
         sidecarAgent,
         providerId: config.providerId,
@@ -1422,9 +1423,9 @@ export class ManagedDuplexSidecar {
           stoppedPrefix: 'Intelligent UI synthesis stopped with reason',
         },
         onDelta: async (delta, accumulated) => {
-          if (synthesisMode === 'app') {
+          if (synthesisMode === 'app' && input.onProgress) {
             await emitProgress('generating', {
-              milestone: detectInteractiveHtmlMilestone(accumulated),
+              milestone: generationMilestoneTracker.push(delta),
               charsReceived: accumulated.length,
               attempt: 1,
             });
@@ -1462,6 +1463,7 @@ export class ManagedDuplexSidecar {
               candidateHtml || rawText,
               smoke.error,
             );
+            const repairMilestoneTracker = createInteractiveHtmlMilestoneTracker();
             const { text: repairedRawText } = await this.runEphemeralTurn({
               sidecarAgent,
               providerId: config.providerId,
@@ -1484,12 +1486,14 @@ export class ManagedDuplexSidecar {
                 failed: 'Intelligent UI synthesis failed.',
                 stoppedPrefix: 'Intelligent UI synthesis stopped with reason',
               },
-              onDelta: async (_delta, accumulated) => {
-                await emitProgress('repairing', {
-                  milestone: detectInteractiveHtmlMilestone(accumulated),
-                  charsReceived: accumulated.length,
-                  attempt: 2,
-                });
+              onDelta: async (delta, accumulated) => {
+                if (input.onProgress) {
+                  await emitProgress('repairing', {
+                    milestone: repairMilestoneTracker.push(delta),
+                    charsReceived: accumulated.length,
+                    attempt: 2,
+                  });
+                }
               },
             });
             if (!abortController.signal.aborted && repairedRawText.trim()) {

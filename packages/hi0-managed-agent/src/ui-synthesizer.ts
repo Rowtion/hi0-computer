@@ -30,10 +30,29 @@ export interface UiSynthesisProgressEvent {
   elapsedMs: number;
 }
 
+const SCRIPT_TAG_RE = /<script\b/i;
+const STYLE_TAG_RE = /<style\b/i;
+const MILESTONE_TAIL_LEN = 16;
+
 export function detectInteractiveHtmlMilestone(rawText: string): UiSynthesisMilestone {
-  if (/<script\b/i.test(rawText)) return 'logic';
-  if (/<style\b/i.test(rawText)) return 'styles';
+  if (SCRIPT_TAG_RE.test(rawText)) return 'logic';
+  if (STYLE_TAG_RE.test(rawText)) return 'styles';
   return 'markup';
+}
+
+export function createInteractiveHtmlMilestoneTracker(): { push(delta: string): UiSynthesisMilestone } {
+  let milestone: UiSynthesisMilestone = 'markup';
+  let tail = '';
+  return {
+    push(delta: string): UiSynthesisMilestone {
+      if (milestone === 'logic' || !delta) return milestone;
+      const window = tail + delta;
+      if (SCRIPT_TAG_RE.test(window)) { milestone = 'logic'; tail = ''; return milestone; }
+      if (milestone === 'markup' && STYLE_TAG_RE.test(window)) milestone = 'styles';
+      tail = window.slice(-MILESTONE_TAIL_LEN);
+      return milestone;
+    },
+  };
 }
 
 export interface IntelligentUiSynthesisRequest {
