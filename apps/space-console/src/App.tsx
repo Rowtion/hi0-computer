@@ -1013,6 +1013,7 @@ export function App() {
     toasts,
     pushToast: pushFeedbackToast,
     dismissToast,
+    clearToasts,
     notifyWarning,
   } = useActionFeedback();
   const setupModalOpenRef = useRef(false);
@@ -1023,7 +1024,7 @@ export function App() {
 
   const pushDesktopToast = useCallback(
     (toast: DesktopToastInput, durationMs = 5500) => {
-      if (setupModalOpenRef.current) {
+      if (setupModalOpenRef.current || voiceBootstrapPhaseRef.current !== 'inactive') {
         pendingSetupToastsRef.current = [
           ...pendingSetupToastsRef.current.slice(-2),
           { toast, durationMs },
@@ -3629,6 +3630,7 @@ export function App() {
         silent: Boolean(opts.silent),
         skipLiveVoice: Boolean(opts.skipLiveVoice),
       });
+      clearToasts();
       // Allow Hi0Onboarding's `data-waking="true"` theater-dim dissolve (560ms) to crossfade
       // smoothly into `#05070B` before unmounting, avoiding an abrupt 0ms white-to-black flash.
       if (onboardingWakeExitTimerRef.current !== null) {
@@ -3651,7 +3653,7 @@ export function App() {
       void refreshStatus();
       void managedActions.refreshStatus();
     },
-    [managedActions, refreshStatus, setOsOnboardingOpen, waylandReady],
+    [clearToasts, managedActions, refreshStatus, setOsOnboardingOpen, waylandReady],
   );
 
   const handleReplayVoiceBootstrap = useCallback(() => {
@@ -3666,10 +3668,11 @@ export function App() {
     setLauncherOpen(false);
     setVoiceBootstrapRuntime({ ready: Boolean(waylandReady), percent: waylandReady ? 100 : 12 });
     onboardingCompletionPersistedRef.current = false;
+    clearToasts();
     voiceBootstrapPhaseRef.current = 'abyss';
     setVoiceBootstrapPhase('abyss');
     spiritOrbDockRef.current?.startBootstrapVoice({ silent: false, skipLiveVoice });
-  }, [waylandReady]);
+  }, [clearToasts, waylandReady]);
 
   const handleLaunchBootstrapMission = useCallback(
     (prompt: string, label: string) => {
@@ -3693,13 +3696,19 @@ export function App() {
   setupModalOpenRef.current = setupModalOpen;
 
   useEffect(() => {
-    if (setupModalOpen || pendingSetupToastsRef.current.length === 0) return;
+    if (
+      setupModalOpen ||
+      voiceBootstrapPhase !== 'inactive' ||
+      pendingSetupToastsRef.current.length === 0
+    ) {
+      return;
+    }
     const queued = pendingSetupToastsRef.current;
     pendingSetupToastsRef.current = [];
     for (const entry of queued) {
       pushDesktopToast(entry.toast, entry.durationMs);
     }
-  }, [setupModalOpen, pushDesktopToast]);
+  }, [setupModalOpen, voiceBootstrapPhase, pushDesktopToast]);
   // Keep the focused dock-free Agent Stage active during AWAITING_HUMAN so human takeover
   // unlocks pointer/keyboard interaction in-place without switching back to classic desktop.
   const agentStageMode =
@@ -5170,13 +5179,6 @@ export function App() {
           </div>
         </div>
       ) : null}
-      {!setupModalOpen ? (
-        <DesktopToastLayer
-          toasts={toasts}
-          topBarOffset={toastTopOffset}
-          onDismissToast={dismissToast}
-        />
-      ) : null}
       {/* Fallback quiet activity pill only when activity drawer has no entries yet */}
       {fallbackActivityPillVisible && fallbackActivitySummary ? (
         <div className="hi0-stage-pill">
@@ -6087,6 +6089,15 @@ export function App() {
         </DialogContent>
       </Dialog>
     </div>
+
+    {/* Dedicated Top-Level Desktop Toast Layer (root stacking context outside inert .hi0-desktop-main so onboarding warnings layer above .hi0-os-ob) */}
+    {voiceBootstrapPhase !== 'abyss' ? (
+      <DesktopToastLayer
+        toasts={toasts}
+        topBarOffset={toastTopOffset}
+        onDismissToast={dismissToast}
+      />
+    ) : null}
 
     {/* Pure black abyss veil (#05070B, zero blur, opacity-only 900ms fade) sitting ABOVE desktop & BELOW the single SpiritOrbDock */}
     {voiceBootstrapPhase === 'abyss' || voiceBootstrapPhase === 'revealing' ? (

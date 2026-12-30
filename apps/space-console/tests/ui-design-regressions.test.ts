@@ -1157,8 +1157,8 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
   assert.equal(zSubtitles, 4550);
   assert.equal(zVoicePill, 4560);
   assert.equal(zDialog, 5000);
-  assert.equal(zToast, 5500);
   assert.equal(zOnboarding, 6000);
+  assert.equal(zToast, 6025);
   assert.equal(zErrorRecovery, 6050);
   assert.equal(zPopoverPortal, 6100);
   assert.equal(zHandoff, 6150);
@@ -1176,13 +1176,13 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
       zSubtitlesScrim < zSubtitles &&
       zSubtitles < zVoicePill &&
       zVoicePill < zDialog &&
-      zDialog < zToast &&
-      zToast < zOnboarding &&
-      zOnboarding < zErrorRecovery &&
+      zDialog < zOnboarding &&
+      zOnboarding < zToast &&
+      zToast < zErrorRecovery &&
       zErrorRecovery < zPopoverPortal &&
       zPopoverPortal < zHandoff &&
       zHandoff < zWinCaptionControls,
-    'z-index token scale must strictly order voice-ambient < fullscreen-exit < fullscreen overlays < island < open island < settings < launcher < subtitles scrim < subtitles < voice pill < dialog < toast < onboarding < error recovery < portal popovers < security handoff < Windows caption controls',
+    'z-index token scale must strictly order voice-ambient < fullscreen-exit < fullscreen overlays < island < open island < settings < launcher < subtitles scrim < subtitles < voice pill < dialog < onboarding < toast < error recovery < portal popovers < security handoff < Windows caption controls',
   );
 
   // 2. DesktopToastLayer renders independently
@@ -1335,7 +1335,7 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
   assert.match(errorBoundaryTsx, /zIndex:\s*'var\(--z-overlay-error-recovery,\s*6050\)'/);
   assert.match(
     diCss,
-    /\.hi0-di-toast-tray\s*\{[^}]*position:\s*fixed;[^}]*z-index:\s*var\(--z-toast,\s*5500\);[^}]*pointer-events:\s*none;/s,
+    /\.hi0-di-toast-tray\s*\{[^}]*position:\s*fixed;[^}]*z-index:\s*var\(--z-toast,\s*6025\);[^}]*pointer-events:\s*none;/s,
   );
   assert.match(diCss, /\.hi0-di-toast-tray\[data-offset='island'\]\s*\{[^}]*top:\s*\d+px;/s);
   assert.match(diCss, /\.hi0-di-toast-tray\[data-offset='handoff'\]\s*\{[^}]*top:\s*\d+px;/s);
@@ -1354,12 +1354,54 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
   const onboardingCss = readFileSync(resolve(consoleRoot, 'src/onboarding/onboarding.css'), 'utf8');
   assert.match(onboardingCss, /z-index:\s*6000;/);
 
-  // 4. App.tsx mounts DesktopToastLayer cleanly outside setupModalOpen, retires AgentActivityDrawer,
-  //    defers startup toasts while setupModalOpen is true, and gates .hi0-fs-exit-zone + resets fsBarPeek via fsExitZoneVisible
+  // 4. App.tsx mounts DesktopToastLayer during onboarding (hiding only during Act 1 abyss),
+  //    clears stale toasts on abyss entry, retires AgentActivityDrawer, defers background desktop
+  //    toasts until onboarding and voice bootstrap finish, and gates .hi0-fs-exit-zone + resets fsBarPeek via fsExitZoneVisible
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
   assert.doesNotMatch(appSrc, /<AgentActivityDrawer\b/);
-  assert.match(appSrc, /<DesktopToastLayer\b/);
-  assert.match(appSrc, /pendingSetupToastsRef/);
+  assert.match(
+    appSrc,
+    /\{voiceBootstrapPhase !== 'abyss' \?\s*\(\s*<DesktopToastLayer\b/,
+    'App.tsx must gate DesktopToastLayer on voiceBootstrapPhase !== "abyss" so onboarding toasts remain visible while abyss hides them',
+  );
+  const desktopRootCloseIdx = appSrc.indexOf('</Dialog>\n    </div>');
+  const toastLayerIdx = appSrc.indexOf('<DesktopToastLayer');
+  const abyssVeilIdx = appSrc.indexOf('className="hi0-abyss-veil"');
+  assert.ok(
+    desktopRootCloseIdx >= 0 && toastLayerIdx > desktopRootCloseIdx && abyssVeilIdx > toastLayerIdx,
+    'DesktopToastLayer must mount in the root stacking context outside .hi0-desktop-root and inert .hi0-desktop-main so onboarding toasts paint above .hi0-os-ob',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /\{!setupModalOpen \?\s*\(\s*<DesktopToastLayer\b/,
+    'App.tsx must not unmount DesktopToastLayer solely because setupModalOpen is true',
+  );
+  assert.match(
+    appSrc,
+    /if \(setupModalOpenRef\.current \|\| voiceBootstrapPhaseRef\.current !== 'inactive'\) \{\s*pendingSetupToastsRef\.current = \[/,
+    'pushDesktopToast must queue background toasts while onboarding or voice bootstrap is active',
+  );
+  assert.match(
+    appSrc,
+    /useEffect\(\(\) => \{\s*if \(\s*setupModalOpen \|\|\s*voiceBootstrapPhase !== 'inactive' \|\|\s*pendingSetupToastsRef\.current\.length === 0\s*\) \{\s*return;\s*\}\s*const queued = pendingSetupToastsRef\.current;\s*pendingSetupToastsRef\.current = \[\];\s*for \(const entry of queued\) \{\s*pushDesktopToast\(entry\.toast, entry\.durationMs\);\s*\}\s*\},\s*\[setupModalOpen,\s*voiceBootstrapPhase,\s*pushDesktopToast\]\);/,
+    'pendingSetupToastsRef flush effect must wait for both setupModalOpen === false and voiceBootstrapPhase === "inactive"',
+  );
+  const startVoiceIdx = appSrc.indexOf('const handleStartVoiceBootstrap = useCallback(');
+  const replayVoiceIdx = appSrc.indexOf('const handleReplayVoiceBootstrap = useCallback(', startVoiceIdx);
+  const launchMissionIdx = appSrc.indexOf('const handleLaunchBootstrapMission = useCallback(', replayVoiceIdx);
+  assert.ok(startVoiceIdx >= 0 && replayVoiceIdx > startVoiceIdx && launchMissionIdx > replayVoiceIdx);
+  const startVoiceBody = appSrc.slice(startVoiceIdx, replayVoiceIdx);
+  const replayVoiceBody = appSrc.slice(replayVoiceIdx, launchMissionIdx);
+  assert.match(
+    startVoiceBody,
+    /\bclearToasts\(\);/,
+    'handleStartVoiceBootstrap must clear stale onboarding toasts when entering abyss',
+  );
+  assert.match(
+    replayVoiceBody,
+    /\bclearToasts\(\);/,
+    'handleReplayVoiceBootstrap must clear active toasts when replaying voice bootstrap into abyss',
+  );
   assert.match(appSrc, /if \(!fsExitZoneVisible\) \{\s*setFsBarPeek\(false\);\s*\}/);
   assert.match(appSrc, /\{fsExitZoneVisible \? \(\s*<div\s+className="hi0-fs-exit-zone"/);
 

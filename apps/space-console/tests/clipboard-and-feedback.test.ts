@@ -411,3 +411,23 @@ test('WlandStage bridges guest clipboard reads through copyTextToClipboard and s
   assert.match(stageSrc, /el\.removeEventListener\('keydown',\s*onCopyShortcutKeyDown,\s*true\)/);
   assert.match(stageSrc, /if \(clipboardSyncTimer !== undefined\) \{\s*window\.clearTimeout\(clipboardSyncTimer\);/);
 });
+
+test('ActionFeedbackProvider exposes clearToasts and clears timers and toast state for abyss transitions', () => {
+  const feedbackSrc = readFileSync(join(SRC_DIR, 'lib/action-feedback.tsx'), 'utf8');
+  assert.match(
+    feedbackSrc,
+    /clearToasts:\s*\(\)\s*=>\s*void;/,
+    'ActionFeedbackContextValue must declare clearToasts()',
+  );
+  assert.match(
+    feedbackSrc,
+    /const clearToasts = useCallback\(\(\) => \{\s*for \(const entry of schedulesRef\.current\.values\(\)\) \{\s*if \(entry\.timer !== null\) \{\s*clearTimeout\(entry\.timer\);\s*\}\s*\}\s*schedulesRef\.current\.clear\(\);\s*setToasts\(\[\]\);\s*\},\s*\[\]\);/,
+    'clearToasts must cancel every scheduled toast timer, clear schedulesRef, and reset toasts to []',
+  );
+  assert.match(
+    feedbackSrc,
+    /useMemo<ActionFeedbackContextValue>\([\s\S]*\bclearToasts\b[\s\S]*\[toasts,\s*pushToast,\s*dismissToast,\s*clearToasts,\s*notifyWarning,\s*setTrayPaused\]/,
+    'ActionFeedbackProvider must expose clearToasts in its memoized context value',
+  );
+});
+
