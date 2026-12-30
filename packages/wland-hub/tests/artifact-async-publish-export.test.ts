@@ -192,6 +192,7 @@ test('ArtifactStore.publishAsync and duplicateAsync execute zero synchronous fs.
       // 4. Metadata-only update via publishAsync
       const pubMeta = await store.publishAsync({
         id: pub1.artifact.id,
+        baseVersion: 3,
         title: 'Async Dir Build Renamed',
       });
       assert.equal(pubMeta.version.n, 3);
@@ -368,6 +369,7 @@ test('ArtifactStore.publishAsync enforces symlink rejection, 512-file cap, 128 M
         () =>
           store.publishAsync({
             id: pubBase.artifact.id,
+            baseVersion: 1,
             html: '<html><body>v2</body></html>',
           }),
         /Simulated disk write failure/,
@@ -394,13 +396,22 @@ test('ArtifactStore.publishAsync serializes concurrent updates per artifact ID a
     });
     const id = base.artifact.id;
 
-    // 1. Two concurrent publishes without baseVersion both succeed with monotonic versions 2 and 3
-    const [r1, r2] = await Promise.all([
+    // 1. Concurrent publishes without baseVersion MUST be rejected with conflict (MED-02)
+    const missingBaseSettled = await Promise.allSettled([
       store.publishAsync({ id, html: '<html><body>update A</body></html>', label: 'A' }),
       store.publishAsync({ id, html: '<html><body>update B</body></html>', label: 'B' }),
     ]);
-    const versions = [r1.version.n, r2.version.n].sort((a, b) => a - b);
-    assert.deepEqual(versions, [2, 3]);
+    assert.equal(missingBaseSettled.every((s) => s.status === 'rejected'), true);
+    for (const s of missingBaseSettled) {
+      assert.equal(s.status, 'rejected');
+      assert.ok(s.reason instanceof ArtifactStoreError);
+      assert.equal((s.reason as ArtifactStoreError).code, 'conflict');
+    }
+
+    // Sequential updates with explicit baseVersion succeed monotonically (v2, v3)
+    const r1 = await store.publishAsync({ id, baseVersion: 1, html: '<html><body>update A</body></html>', label: 'A' });
+    const r2 = await store.publishAsync({ id, baseVersion: 2, html: '<html><body>update B</body></html>', label: 'B' });
+    assert.deepEqual([r1.version.n, r2.version.n], [2, 3]);
     const meta = await store.getAsync(id);
     assert.ok(meta);
     assert.deepEqual(
@@ -453,6 +464,7 @@ test('exportArtifactAsZipStream and exportArtifactAsStandaloneHtmlAsync run zero
     const uploaded = assets.upload(id, pngBytes, 'image/png');
     await store.publishAsync({
       id,
+      baseVersion: 1,
       edits: [{ path: 'index.html', oldText: 'PLACEHOLDER', newText: uploaded.url }],
     });
     db.set(id, 'items/one', { value: 42 });
@@ -684,6 +696,7 @@ test('hi0_artifact_read and TSX publishAsync execute zero sync fs calls on works
 
       const pubEdit = await service.store.publishAsync({
         id: pubExt.artifact.id,
+        baseVersion: 1,
         edits: [{ path: 'ExternalWidget.tsx', oldText: 'external-v1', newText: 'external-v2' }],
       });
       assert.equal(pubEdit.version.n, 2);

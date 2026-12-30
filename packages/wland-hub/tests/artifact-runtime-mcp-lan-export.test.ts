@@ -748,6 +748,7 @@ test('Self-publish canonicalizes paths, blocks backend script/module edits and u
     // Normal frontend file updates (string, { text }, { content }) must succeed
     const okUpdate = await postPreviewJson(art.url, `/a/${art.id}/_api/publish`, {
       t: pageToken,
+      baseVersion: 1,
       files: {
         'styles.css': 'body { color: navy; }\n',
         'data.json': { text: '{"updated":true}\n' },
@@ -761,6 +762,7 @@ test('Self-publish canonicalizes paths, blocks backend script/module edits and u
     // Deleting a non-backend frontend file must succeed
     const okDelete = await postPreviewJson(art.url, `/a/${art.id}/_api/publish`, {
       t: pageToken,
+      baseVersion: 2,
       files: { 'notes.txt': null },
     });
     assert.equal(okDelete.status, 200);
@@ -820,6 +822,7 @@ test('Self-publish canonicalizes paths, blocks backend script/module edits and u
 
     const subFrontendOk = await postPreviewJson(subArt.url, `/a/${subArt.id}/_api/publish`, {
       t: subToken,
+      baseVersion: 1,
       files: { 'styles.css': 'body { margin: 0; }\n' },
     });
     assert.equal(subFrontendOk.status, 200);
@@ -980,6 +983,7 @@ test('Page self-publish rejects external fromPath/artifact specs and invalid fil
     const okRes = await postSelfPublish(
       JSON.stringify({
         t: pageToken,
+        baseVersion: 1,
         files: { 'notes.txt': 'hello from page' },
       }),
     );
@@ -994,6 +998,7 @@ test('Page self-publish rejects external fromPath/artifact specs and invalid fil
     const delRes = await postSelfPublish(
       JSON.stringify({
         t: pageToken,
+        baseVersion: 2,
         files: { 'notes.txt': null },
       }),
     );

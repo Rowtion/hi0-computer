@@ -20,12 +20,12 @@ export const ARTIFACT_MCP_TOOL_DEFINITIONS: readonly McpToolSchemaDescriptor[] =
   {
     name: 'hi0_artifact_publish',
     description:
-      'Publish or update a versioned interactive Hi0 Artifact (HTML5/React TSX/3D/charts/diagrams/micro-app) directly onto Hi0’s Spatial Canvas & Outputs Gallery — works even without starting the Linux VM. Supports offline zero-CDN libraries under `/__hi0_libs/` (react.js, react-dom.js, jsx.js, tailwind.js, lucide.js, recharts.js, chart.js, d3.js, three.js, mermaid.js, pele.js, katex.js, marked.js, papaparse.js, lodash.js, grid.js, fonts.css, importmap.json), standalone `tsx` React components, incremental `edits` patches, and runtime `capabilities` (`db`, `assets`, `sample`, `downloads`, `artifact`, `comments`, `backend`). Pass `id` to add a new immutable version (with optional `baseVersion` lock).',
+      'Publish or update a versioned interactive Hi0 Artifact (HTML5/React TSX/3D/charts/diagrams/micro-app) directly onto Hi0’s Spatial Canvas & Outputs Gallery — works even without starting the Linux VM. Supports offline zero-CDN libraries under `/__hi0_libs/` (react.js, react-dom.js, jsx.js, tailwind.js, lucide.js, recharts.js, chart.js, d3.js, three.js, mermaid.js, pele.js, katex.js, marked.js, papaparse.js, lodash.js, grid.js, fonts.css, importmap.json), standalone `tsx` React components, incremental `edits` patches, and runtime `capabilities` (`db`, `assets`, `sample`, `downloads`, `artifact`, `comments`, `backend`). Pass `id` + `baseVersion` (required optimistic concurrency lock) to add a new immutable version.',
     inputSchema: {
       type: 'object',
       properties: {
         id: { type: 'string', description: 'Existing artifact ID to update with a new version; omit to create a new artifact.' },
-        baseVersion: { type: 'number', description: 'Optional optimistic concurrency version check.' },
+        baseVersion: { type: 'number', description: 'Required optimistic concurrency version check when updating an existing artifact (pass the latest version number read via hi0_artifact_read or returned by the previous publish).' },
         title: { type: 'string', description: 'Human-readable title in the user language.' },
         description: { type: 'string', description: 'Short description.' },
         label: { type: 'string', description: 'Version change note (e.g. "Added dark mode").' },

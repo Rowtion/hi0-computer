@@ -61,11 +61,13 @@ interface HtmlUiSynthesisPipelineOptions {
   onSafeHtmlReady: (safeHtml: string) => void;
   publishArtifact?: (input: {
     artifactId?: string;
+    baseVersion?: number;
     title: string;
     html: string;
     sessionId: string;
   }) => Promise<PublishedHtmlArtifact | null>;
   existingArtifactId?: string;
+  existingArtifactVersion?: number;
   publishTitle: string;
   publishTimeoutMs?: number;
   returnEarlyOnPublish?: boolean;
@@ -197,6 +199,9 @@ export async function runHtmlUiSynthesisPipeline(
     const publishPromise = options
       .publishArtifact({
         ...(options.existingArtifactId ? { artifactId: options.existingArtifactId } : {}),
+        ...(typeof options.existingArtifactVersion === 'number'
+          ? { baseVersion: options.existingArtifactVersion }
+          : {}),
         title: options.publishTitle,
         html: safeHtml,
         sessionId: options.sessionId,

@@ -798,25 +798,16 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const devPortAuthToken = randomBytes(32).toString('hex');
   const buildSessionSetCookieHeader = (): string =>
     `${HUB_SESSION_COOKIE_NAME}=${sessionToken}; Path=/; HttpOnly; SameSite=Strict`;
+  const isQuerySessionTokenAllowed = (req: IncomingMessage, url: URL): boolean =>
+    (typeof req.headers.upgrade === 'string' && req.headers.upgrade.trim().toLowerCase() === 'websocket' && url.pathname.startsWith('/ws/')) ||
+    ((req.method ?? 'GET').toUpperCase() === 'GET' && (url.pathname === '/api/managed/events' || url.pathname === '/api/managed/desktop/events'));
   const hasValidHubSession = (req: IncomingMessage, url?: URL): boolean => {
-    if (hasMatchingCookieValue(req.headers.cookie, HUB_SESSION_COOKIE_NAME, sessionToken)) {
-      return true;
-    }
-    const hdrTok =
-      typeof req.headers['x-hi0-session-token'] === 'string'
-        ? req.headers['x-hi0-session-token'].trim()
-        : '';
+    if (hasMatchingCookieValue(req.headers.cookie, HUB_SESSION_COOKIE_NAME, sessionToken)) return true;
+    const hdrTok = typeof req.headers['x-hi0-session-token'] === 'string' ? req.headers['x-hi0-session-token'].trim() : '';
     if (timingSafeTokenMatch(sessionToken, hdrTok)) return true;
     const auth = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
-    if (/^Bearer\s+/i.test(auth)) {
-      const bearer = auth.replace(/^Bearer\s+/i, '').trim();
-      if (timingSafeTokenMatch(sessionToken, bearer)) return true;
-    }
-    if (url) {
-      const qTok = url.searchParams.get('sessionToken')?.trim() ?? '';
-      if (timingSafeTokenMatch(sessionToken, qTok)) return true;
-    }
-    return false;
+    if (/^Bearer\s+/i.test(auth) && timingSafeTokenMatch(sessionToken, auth.replace(/^Bearer\s+/i, '').trim())) return true;
+    return Boolean(url && isQuerySessionTokenAllowed(req, url) && timingSafeTokenMatch(sessionToken, url.searchParams.get('sessionToken')?.trim() ?? ''));
   };
   let currentTheme: 'light' | 'dark' | null = null;
   let currentThemePreference: 'light' | 'dark' | 'system' | null = null;
@@ -6073,9 +6064,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
       ? { outputStreamIntervalMs: options.outputStreamIntervalMs }
       : {}),
     saveLiveOutput: saveCanvasOutput,
-    publishLiveHtmlArtifact: async ({ artifactId, title, html, sessionId }) => {
+    publishLiveHtmlArtifact: async (input) => {
+      const { artifactId, title, html, sessionId } = input;
+      const baseVersion = (input as { baseVersion?: number }).baseVersion;
       const pub = await artifactService.publish({
         ...(artifactId ? { id: artifactId } : {}),
+        ...(typeof baseVersion === 'number' ? { baseVersion } : {}),
         title: title || 'Interactive App',
         html,
         agent: 'hi0-voice',

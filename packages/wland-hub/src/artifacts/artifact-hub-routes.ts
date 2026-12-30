@@ -155,6 +155,7 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
         const body = await readJsonBody(req);
         const pub = await service.publish({
           id: typeof body.id === 'string' ? body.id : undefined,
+          baseVersion: typeof body.baseVersion === 'number' ? body.baseVersion : undefined,
           title: typeof body.title === 'string' ? body.title : undefined,
           description: typeof body.description === 'string' ? body.description : undefined,
           html: typeof body.html === 'string' ? body.html : undefined,
@@ -166,7 +167,14 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
         });
         sendJson(res, 200, { ok: true, ...pub });
       } catch (err) {
-        sendJson(res, 400, { ok: false, error: (err as Error).message });
+        const code = err instanceof ArtifactStoreError ? err.code : undefined;
+        const status =
+          code === 'conflict' ? 409 : code === 'not_found' ? 404 : code === 'too_large' ? 413 : 400;
+        sendJson(res, status, {
+          ok: false,
+          ...(code ? { code } : {}),
+          error: (err as Error).message,
+        });
       }
       return true;
     }

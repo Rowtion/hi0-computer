@@ -11,11 +11,9 @@ import {
   readdirSync,
   readFileSync,
   readSync,
-  renameSync,
   rmSync,
   statSync,
   type Stats,
-  writeFileSync,
   writeSync,
 } from 'node:fs';
 import {
@@ -28,7 +26,6 @@ import {
   open,
   readdir,
   readFile,
-  rename,
   rm,
   stat,
   writeFile,
@@ -59,6 +56,13 @@ import {
   ARTIFACT_REFERENCE_FILE,
   sanitizeAgentReferenceMarkdown,
 } from './artifact-reference.js';
+import {
+  assertUpdateBaseVersion,
+  atomicSwapDirectoryAsync,
+  atomicSwapDirectorySync,
+  atomicWriteFile,
+  atomicWriteFileAsync,
+} from './artifact-store-fs.js';
 
 export const ARTIFACT_PAGE_FILE = 'index.html';
 const THUMB_FILENAME = 'thumb.jpg';
@@ -354,23 +358,6 @@ function normalizeCapabilities(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function atomicWriteFile(filePath: string, data: string | Buffer, mode?: number): void {
-  const dir = dirname(filePath);
-  mkdirSync(dir, { recursive: true });
-  const tmp = `${filePath}.${randomBytes(6).toString('hex')}.tmp`;
-  try {
-    writeFileSync(tmp, data, { flag: 'wx', ...(mode ? { mode } : {}) });
-    renameSync(tmp, filePath);
-  } catch (err) {
-    try {
-      rmSync(tmp, { force: true });
-    } catch {
-      // Ignore cleanup error
-    }
-    throw err;
-  }
-}
-
 function sha256Hex(buf: Buffer): string {
   return createHash('sha256').update(buf).digest('hex');
 }
@@ -387,27 +374,6 @@ function sha256FileAsync(filePath: string): Promise<string> {
     });
     stream.on('error', rejectHash);
   });
-}
-
-async function atomicWriteFileAsync(
-  filePath: string,
-  data: string | Buffer,
-  mode?: number,
-): Promise<void> {
-  const dir = dirname(filePath);
-  await mkdir(dir, { recursive: true });
-  const tmp = `${filePath}.${randomBytes(6).toString('hex')}.tmp`;
-  try {
-    await writeFile(tmp, data, { flag: 'wx', ...(mode ? { mode } : {}) });
-    await rename(tmp, filePath);
-  } catch (err) {
-    try {
-      await rm(tmp, { force: true });
-    } catch {
-      // Ignore cleanup error
-    }
-    throw err;
-  }
 }
 
 async function linkOrCopyFileAsync(src: string, dest: string): Promise<void> {
@@ -1846,6 +1812,24 @@ export class ArtifactStore {
           'External file references (pageFromPath) are not permitted for this publish request.',
         );
       }
+      if (input.files) {
+        for (const [rawRel, spec] of Object.entries(input.files)) {
+          if (spec && typeof spec === 'object' && !Array.isArray(spec)) {
+            if ('fromPath' in spec) {
+              throw new ArtifactStoreError(
+                'invalid_content',
+                `External file reference "fromPath" is not permitted for "${rawRel}".`,
+              );
+            }
+            if ('artifact' in spec) {
+              throw new ArtifactStoreError(
+                'invalid_content',
+                `Cross-artifact reference "artifact" is not permitted for "${rawRel}".`,
+              );
+            }
+          }
+        }
+      }
     }
 
     const root = await this.ensureRootDirAsync();
@@ -1877,14 +1861,12 @@ export class ArtifactStore {
         throw new ArtifactStoreError('not_found', `Artifact "${id}" not found.`);
       }
       const latest = this.getLatestVersion(existing);
-      if (
-        typeof input.baseVersion === 'number' &&
-        latest &&
-        input.baseVersion !== latest.n
-      ) {
-        throw new ArtifactStoreError(
-          'conflict',
-          `Artifact "${id}" is at v${latest.n}, not baseVersion v${input.baseVersion}. Read latest version before publishing.`,
+      if (latest) {
+        assertUpdateBaseVersion(
+          id,
+          latest.n,
+          input.baseVersion,
+          (msg) => new ArtifactStoreError('conflict', msg),
         );
       }
     }
@@ -2305,8 +2287,7 @@ export class ArtifactStore {
           );
         }
       });
-      await rm(finalDir, { recursive: true, force: true });
-      await rename(stageDir, finalDir);
+      await atomicSwapDirectoryAsync(stageDir, finalDir, artDir, nextVersionNum);
     } catch (err) {
       await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
       throw err;
@@ -2539,10 +2520,7 @@ export class ArtifactStore {
         }
       }
       assertSafeSharedAncestors(safe.rootReal, safe.artDirReal, false);
-      if (existsSync(finalDir)) {
-        rmSync(finalDir, { recursive: true, force: true });
-      }
-      renameSync(stageDirReal, finalDir);
+      atomicSwapDirectorySync(stageDirReal, finalDir, safe.artDirReal, nextVersionNum);
     } catch (err) {
       rmSync(stageDir, { recursive: true, force: true });
       throw err;

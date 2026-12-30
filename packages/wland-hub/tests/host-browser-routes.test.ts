@@ -1563,7 +1563,7 @@ test('POST /api/space/select updates HostBrowser downloadsDir while idle, runnin
   }
 });
 
-test('Wave 1 routes hardening: read-only CDP does not steal activeSurface, ?stateOnly=1 / ?frames=0 streams state without screencast, and bare *.hi0.localhost aliases normalize to http://', async () => {
+test('Wave 1 routes hardening: read-only CDP does not steal activeSurface, ?stateOnly=1 / ?frames=0 streams state without screencast, and bare *.devport.localhost aliases normalize to http://', async () => {
   // 1. Unit check for shouldCdpMethodClaimActiveSurface
   assert.equal(shouldCdpMethodClaimActiveSurface('Runtime.evaluate'), false);
   assert.equal(shouldCdpMethodClaimActiveSurface('Page.captureScreenshot'), false);
@@ -1582,11 +1582,11 @@ test('Wave 1 routes hardening: read-only CDP does not steal activeSurface, ?stat
   // 2. Bare named dev-port alias normalizes to http:// (not https://)
   const devAllowOpts = {
     isAllowedLoopbackUrl: (u: URL) =>
-      u.protocol === 'http:' && u.hostname.endsWith('.hi0.localhost') && u.port === '1108',
+      u.protocol === 'http:' && u.hostname.endsWith('.devport.localhost') && u.port === '1108',
   };
-  assert.deepEqual(normalizeHostBrowserUserUrl('myapp.hi0.localhost:1108/app', devAllowOpts), {
+  assert.deepEqual(normalizeHostBrowserUserUrl('myapp.devport.localhost:1108/app', devAllowOpts), {
     ok: true,
-    url: 'http://myapp.hi0.localhost:1108/app',
+    url: 'http://myapp.devport.localhost:1108/app',
   });
 
   // 3. Integration: read-only CDP probes preserve wayland activeSurface while navigation/input claim host-browser;

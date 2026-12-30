@@ -11,6 +11,12 @@ import {
   type EpochFenceContext,
   type EpochFenceProvider,
 } from '../host-browser-epoch-fence.js';
+import {
+  ArtifactBackendPortPool,
+  sendBackendJsonError,
+  shellQuote,
+  sleepWithSignal,
+} from './artifact-backend-port-pool.js';
 import type { ArtifactBackendCapabilityConfig } from './artifact-store.js';
 
 interface RunningArtifactBackend {
@@ -66,47 +72,21 @@ export interface ArtifactBackendSupervisorOptions {
   sweepIntervalMs?: number;
   /** Minimum idle sleep threshold in ms (default 30_000ms). */
   minIdleSleepMs?: number;
+  /** Max time to wait for container pidFile kill confirmation before quarantining port (default 4_000ms). */
+  killTimeoutMs?: number;
+  /** Max time to wait for container-side port-free probe before keeping port quarantined (default 3_000ms). */
+  probeTimeoutMs?: number;
+  /** Optional container port range override (default 19100..19499). */
+  portRange?: { min: number; max: number };
   /** Optional InputArbiter epoch fence provider for agent-triggered backend requests. */
   epochFence?: EpochFenceProvider;
 }
 
-const PORT_MIN = 19100;
-const PORT_MAX = 19499;
 const STARTUP_WAIT_MS = 5_000;
 const SWEEP_INTERVAL_MS = 20_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
 const DEFAULT_RESPONSE_TIMEOUT_MS = 60_000;
 const DEFAULT_MIN_IDLE_SLEEP_MS = 30_000;
-
-function shellQuote(arg: string): string {
-  return `'${arg.replace(/'/g, `'\\''`)}'`;
-}
-
-function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
-  if (ms <= 0 || signal.aborted) return Promise.resolve();
-  return new Promise<void>((resolve) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
-function sendJsonError(res: ServerResponse, statusCode: number, code: string, error: string): void {
-  if (res.headersSent || res.writableEnded || res.destroyed) return;
-  const payload = JSON.stringify({ ok: false, code, error });
-  res.writeHead(statusCode, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
-    'Content-Length': String(Buffer.byteLength(payload)),
-  });
-  res.end(payload);
-}
 
 /**
  * Headless, zero-UI-bloat Scale-to-Zero supervisor for Artifact VM backends (`capabilities.backend`).
@@ -119,7 +99,9 @@ function sendJsonError(res: ServerResponse, statusCode: number, code: string, er
 export class ArtifactBackendSupervisor {
   private readonly options: ArtifactBackendSupervisorOptions;
   private readonly entries = new Map<string, ArtifactLifecycleEntry>();
-  private readonly allocatedPorts = new Set<number>();
+  private readonly portPool: ArtifactBackendPortPool;
+  readonly allocatedPorts: Set<number>;
+  readonly quarantinedPorts: Set<number>;
   private readonly requestTimeoutMs: number;
   private readonly responseTimeoutMs: number;
   private readonly startupWaitMs: number;
@@ -128,6 +110,15 @@ export class ArtifactBackendSupervisor {
 
   constructor(options: ArtifactBackendSupervisorOptions) {
     this.options = options;
+    this.portPool = new ArtifactBackendPortPool({
+      execInContainer: options.execInContainer,
+      isContainerOnline: options.isContainerOnline,
+      killTimeoutMs: options.killTimeoutMs,
+      probeTimeoutMs: options.probeTimeoutMs,
+      portRange: options.portRange,
+    });
+    this.allocatedPorts = this.portPool.allocatedPorts;
+    this.quarantinedPorts = this.portPool.quarantinedPorts;
     this.requestTimeoutMs = Math.max(1, Math.floor(options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS));
     this.responseTimeoutMs = Math.max(1, Math.floor(options.responseTimeoutMs ?? DEFAULT_RESPONSE_TIMEOUT_MS));
     this.startupWaitMs = Math.max(1, Math.floor(options.startupWaitMs ?? STARTUP_WAIT_MS));
@@ -141,8 +132,13 @@ export class ArtifactBackendSupervisor {
     }
   }
 
-  private releasePortAndSettle(artifactId: string, entry: ArtifactLifecycleEntry, port: number): void {
-    this.allocatedPorts.delete(port);
+  private releasePortAndSettle(
+    artifactId: string,
+    entry: ArtifactLifecycleEntry,
+    port: number,
+    confirmedExited: boolean,
+  ): void {
+    this.portPool.releaseOrQuarantine(port, confirmedExited);
     if (entry.phase === 'stopping') entry.phase = 'idle';
     this.cleanupEntryIfIdle(artifactId, entry);
   }
@@ -170,37 +166,16 @@ export class ArtifactBackendSupervisor {
     }
   }
 
-  private pickPort(): number {
-    for (let p = PORT_MIN; p <= PORT_MAX; p += 1) {
-      if (!this.allocatedPorts.has(p)) {
-        this.allocatedPorts.add(p);
-        return p;
-      }
-    }
-    throw new Error('No free container backend ports available.');
+  getQuarantinedPorts(): number[] {
+    return this.portPool.getQuarantinedPorts();
   }
 
-  private async killPidFile(pidFile: string): Promise<void> {
-    if (!this.options.execInContainer) return;
-    if (this.options.isContainerOnline && !this.options.isContainerOnline()) {
-      return;
-    }
-    const cmd = `if [ -f ${shellQuote(pidFile)} ]; then PID=$(cat ${shellQuote(pidFile)} 2>/dev/null || true); if [ -n "$PID" ]; then kill -TERM -- -"$PID" "$PID" 2>/dev/null || true; sleep 0.15; kill -KILL -- -"$PID" "$PID" 2>/dev/null || true; fi; rm -f ${shellQuote(pidFile)}; fi`;
-    try {
-      const res = await this.options.execInContainer(cmd, { timeoutMs: 4_000 });
-      if (res.exitCode !== 0) {
-        const detail = (res.stderr || res.stdout || `exit code ${res.exitCode}`).slice(0, 240);
-        const err = new Error(`Failed to kill artifact backend pidFile ${pidFile}: ${detail}`);
-        console.warn(`[artifact-backend] ${err.message}`);
-        throw err;
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (!msg.includes(`Failed to kill artifact backend pidFile ${pidFile}`)) {
-        console.warn(`[artifact-backend] Error killing pidFile ${pidFile}: ${msg}`);
-      }
-      throw err;
-    }
+  reclaimQuarantinedPorts(): Promise<number[]> {
+    return this.portPool.reclaimQuarantinedPorts();
+  }
+
+  private killPidFile(pidFile: string): Promise<boolean> {
+    return this.portPool.killPidFile(pidFile);
   }
 
   private evictRunningBackend(artifactId: string, target: RunningArtifactBackend): Promise<void> {
@@ -209,12 +184,15 @@ export class ArtifactBackendSupervisor {
     entry.running = null;
     entry.phase = 'stopping';
     const runTeardown = async () => {
+      let confirmedExited = false;
       try {
-        await this.killPidFile(target.pidFile);
-      } catch {
-        // Logged by killPidFile; do not leave port leaked or throw into background eviction.
+        confirmedExited = await this.killPidFile(target.pidFile);
+      } catch (err) {
+        console.warn(
+          `[artifact-backend] Eviction kill failed for ${artifactId} (port ${target.port}): ${err instanceof Error ? err.message : String(err)}`,
+        );
       } finally {
-        this.releasePortAndSettle(artifactId, entry, target.port);
+        this.releasePortAndSettle(artifactId, entry, target.port, confirmedExited);
       }
     };
     const next = entry.transitionChain.then(runTeardown, runTeardown);
@@ -242,10 +220,11 @@ export class ArtifactBackendSupervisor {
       }
       entry.running = null;
       entry.phase = 'stopping';
+      let confirmedExited = false;
       try {
-        await this.killPidFile(existing.pidFile);
+        confirmedExited = await this.killPidFile(existing.pidFile);
       } finally {
-        this.releasePortAndSettle(artifactId, entry, existing.port);
+        this.releasePortAndSettle(artifactId, entry, existing.port, confirmedExited);
       }
     };
     const next = entry.transitionChain.then(runStop, runStop);
@@ -276,12 +255,15 @@ export class ArtifactBackendSupervisor {
       }
       entry.running = null;
       entry.phase = 'stopping';
+      let confirmedExited = false;
       try {
-        await this.killPidFile(existing.pidFile);
-      } catch {
-        // Logged by killPidFile; continue releasing port and sweeping other artifacts.
+        confirmedExited = await this.killPidFile(existing.pidFile);
+      } catch (err) {
+        console.warn(
+          `[artifact-backend] Idle stop kill failed for ${artifactId} (port ${existing.port}): ${err instanceof Error ? err.message : String(err)}`,
+        );
       } finally {
-        this.releasePortAndSettle(artifactId, entry, existing.port);
+        this.releasePortAndSettle(artifactId, entry, existing.port, confirmedExited);
       }
     };
 
@@ -299,6 +281,9 @@ export class ArtifactBackendSupervisor {
       if (now - running.lastActivityAt > running.idleSleepMs) {
         await this.stopIfIdle(id, running);
       }
+    }
+    if (this.quarantinedPorts.size > 0) {
+      await this.reclaimQuarantinedPorts();
     }
   }
 
@@ -448,7 +433,14 @@ export class ArtifactBackendSupervisor {
       }
 
       // entry.phase === 'idle' — synchronously transition to 'starting' before any await.
-      const port = this.pickPort();
+      const port = this.portPool.tryPickPort();
+      if (port === null) {
+        const reclaimed = await (fence
+          ? raceWithEpochFence(this.reclaimQuarantinedPorts(), this.options.epochFence, fence, op)
+          : this.reclaimQuarantinedPorts());
+        if (reclaimed.length > 0) continue;
+        throw new Error('No free container backend ports available.');
+      }
       const pidFile = `/tmp/hi0-art-backend-${artifactId}.pid`;
       const logFile = `/tmp/hi0-art-backend-${artifactId}.log`;
       const cwd = `/workspace/.hi0/artifacts/${artifactId}/v${version}`;
@@ -533,12 +525,18 @@ export class ArtifactBackendSupervisor {
           entry.phase = 'running';
           return record;
         } catch (err) {
+          let confirmedExited = !launchAttempted;
           try {
             if (launchAttempted || attempt.cancelled) {
-              await this.killPidFile(pidFile).catch(() => undefined);
+              confirmedExited = await this.killPidFile(pidFile);
             }
+          } catch (killErr) {
+            confirmedExited = false;
+            console.warn(
+              `[artifact-backend] Startup rollback kill failed for ${artifactId} (port ${port}): ${killErr instanceof Error ? killErr.message : String(killErr)}`,
+            );
           } finally {
-            this.allocatedPorts.delete(port);
+            this.portPool.releaseOrQuarantine(port, confirmedExited);
             if (entry.starting === attempt) {
               entry.starting = null;
               if (entry.phase === 'starting') entry.phase = 'idle';
@@ -577,7 +575,7 @@ export class ArtifactBackendSupervisor {
       try {
         assertEpochFence(this.options.epochFence, fence, op);
       } catch (err) {
-        sendJsonError(res, 409, 'STALE_EPOCH', err instanceof Error ? err.message : String(err));
+        sendBackendJsonError(res, 409, 'STALE_EPOCH', err instanceof Error ? err.message : String(err));
         return;
       }
     }
@@ -599,11 +597,11 @@ export class ArtifactBackendSupervisor {
         req.removeListener('error', onEarlyReqError);
         const msg = err instanceof Error ? err.message : String(err);
         if (isStaleEpochError(err)) {
-          sendJsonError(res, 409, 'STALE_EPOCH', msg);
+          sendBackendJsonError(res, 409, 'STALE_EPOCH', msg);
           return;
         }
         const isOffline = msg.includes('backend_unavailable');
-        sendJsonError(res, isOffline ? 503 : 502, isOffline ? 'backend_unavailable' : 'upstream_error', msg);
+        sendBackendJsonError(res, isOffline ? 503 : 502, isOffline ? 'backend_unavailable' : 'upstream_error', msg);
         return;
       }
 
@@ -641,11 +639,11 @@ export class ArtifactBackendSupervisor {
         req.removeListener('error', onEarlyReqError);
         releaseRequest();
         if (isStaleEpochError(err)) {
-          sendJsonError(res, 409, 'STALE_EPOCH', err.message);
+          sendBackendJsonError(res, 409, 'STALE_EPOCH', err.message);
           return;
         }
         await this.evictRunningBackend(artifactId, backend);
-        sendJsonError(res, 502, 'upstream_error', `Backend tunnel failed: ${(err as Error).message}`);
+        sendBackendJsonError(res, 502, 'upstream_error', `Backend tunnel failed: ${(err as Error).message}`);
         return;
       }
 
@@ -714,7 +712,7 @@ export class ArtifactBackendSupervisor {
           const staleErr = createStaleAbortError(op, composed!.signal!, this.options.epochFence, fence?.expectedEpoch);
           proxyReq.destroy();
           upstream.destroy();
-          if (!res.headersSent) sendJsonError(res, 409, 'STALE_EPOCH', staleErr.message);
+          if (!res.headersSent) sendBackendJsonError(res, 409, 'STALE_EPOCH', staleErr.message);
           else if (!res.writableEnded && !res.destroyed) res.destroy();
           done();
         };
@@ -747,7 +745,7 @@ export class ArtifactBackendSupervisor {
               : `Artifact backend response timed out after ${timeoutMs}ms`;
           proxyReq.destroy(new Error(msg));
           upstream.destroy();
-          if (!res.headersSent) sendJsonError(res, 504, 'gateway_timeout', msg);
+          if (!res.headersSent) sendBackendJsonError(res, 504, 'gateway_timeout', msg);
           else if (!res.writableEnded && !res.destroyed) res.destroy();
           done();
         };
@@ -822,13 +820,13 @@ export class ArtifactBackendSupervisor {
             return;
           }
           if (timedOut) {
-            if (!res.headersSent) sendJsonError(res, 504, 'gateway_timeout', err.message);
+            if (!res.headersSent) sendBackendJsonError(res, 504, 'gateway_timeout', err.message);
             else if (!res.writableEnded && !res.destroyed) res.destroy();
           } else if (clientAborted) {
             if (!res.writableEnded && !res.destroyed) res.destroy();
           } else {
             triggerEviction();
-            if (!res.headersSent) sendJsonError(res, 502, 'upstream_error', err.message);
+            if (!res.headersSent) sendBackendJsonError(res, 502, 'upstream_error', err.message);
             else if (!res.writableEnded && !res.destroyed) res.destroy();
           }
           upstream.destroy();

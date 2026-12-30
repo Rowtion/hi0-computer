@@ -82,7 +82,7 @@ test('ArtifactStore.getAsync caches meta.json, updates/invalidates on mutations,
     assert.equal(afterUpdate.pinned, true);
 
     // publishAsync updates cache with v2
-    await freshStore.publishAsync({ id, html: '<html><body>v2</body></html>' });
+    await freshStore.publishAsync({ id, baseVersion: 1, html: '<html><body>v2</body></html>' });
     const afterPublish = await freshStore.getAsync(id);
     assert.ok(afterPublish);
     assert.equal(afterPublish.versions.length, 2);

@@ -116,6 +116,7 @@ test('ArtifactPublicShareManager publishes, updates, renames, tracks outdated ve
     // Publishing local v2 marks public share as outdated until synced
     await store.publishAsync({
       id: pub.artifact.id,
+      baseVersion: 1,
       html: '<!doctype html><html><body><h1>30:00</h1></body></html>',
     });
     assert.equal(mgr.getState(pub.artifact.id).outdated, true);

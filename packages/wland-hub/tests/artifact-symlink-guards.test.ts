@@ -97,6 +97,7 @@ test('Canary verification: HTTP serving, readVersionFile, readThumbnail, and res
   const restoreId = restorePub1.artifact.id;
   await store.publishAsync({
     id: restoreId,
+    baseVersion: 1,
     html: '<!doctype html><html><body>v2</body></html>',
   });
   const restoreV1 = store.getVersionDir(restoreId, 1)!;
@@ -308,6 +309,7 @@ test('ArtifactStore validates meta.json versions[].files during get/getAsync and
     const id = pub1.artifact.id;
     await store.publishAsync({
       id,
+      baseVersion: 1,
       html: '<!doctype html><html><body>v2</body></html>',
       files: {
         'nested/data.txt': 'version-2-data',

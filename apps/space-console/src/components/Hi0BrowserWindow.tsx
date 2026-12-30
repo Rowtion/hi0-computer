@@ -185,8 +185,8 @@ export interface Hi0BrowserWindowProps {
 
 const DEDICATED_PREVIEW_PATH_RE = /^\/preview\/[^/]+\/(.+)$/;
 const LEGACY_SPACE_PREVIEW_PATH_RE = /^\/api\/space-preview\/[^/]+\/(.+)$/;
-const DEV_PORT_PROXY_HOST_RE = /^(\d+)\.hi0\.localhost$/i;
-const NAMED_DEV_PORT_PROXY_HOST_RE = /^([a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?)\.hi0\.localhost$/i;
+const DEV_PORT_PROXY_HOST_RE = /^(\d+)\.devport\.localhost$/i;
+const NAMED_DEV_PORT_PROXY_HOST_RE = /^([a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?)\.devport\.localhost$/i;
 const AUTOMATED_SERP_HOST_RE = /(?:^|\.)duckduckgo\.com$/i;
 
 export function extractAutomatedSerpQuery(rawUrl: string | null | undefined): string | null {
@@ -278,7 +278,7 @@ export function splitDisplayUrl(rawUrl: string): {
 
       const namedDevPortMatch = u.hostname.match(NAMED_DEV_PORT_PROXY_HOST_RE);
       if (namedDevPortMatch) {
-        const aliasHost = `${namedDevPortMatch[1].toLowerCase()}.hi0.localhost`;
+        const aliasHost = `${namedDevPortMatch[1].toLowerCase()}.devport.localhost`;
         const cleanPath = `${u.pathname === '/' ? '' : u.pathname}${u.search}`.replace(/^\/+/, '');
         let decodedPath = cleanPath;
         try {
@@ -325,8 +325,8 @@ function faviconUrlFor(rawUrl: string): string | null {
     if (
       u.hostname === '127.0.0.1' ||
       u.hostname === 'localhost' ||
-      u.hostname.endsWith('.hi0.localhost') ||
-      u.hostname === 'hi0.localhost'
+      u.hostname.endsWith('.devport.localhost') ||
+      u.hostname === 'devport.localhost'
     ) {
       return null;
     }

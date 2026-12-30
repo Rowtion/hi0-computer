@@ -277,13 +277,13 @@ export interface HostBrowserRouteControllerDeps {
   ) => HostBrowserResizeDecision;
   /** Optional resolver mapping `/workspace/.../*.html` or `file:///workspace/.../*.html` to a tokenized read-only preview URL on the dedicated preview origin. */
   resolveSpacePreviewUrl?: (rawTarget: string) => string | null;
-  /** Optional resolver mapping `localhost:<port>` / `127.0.0.1:<port>` container dev servers to `http://<port>.hi0.localhost:<hubPort>/...`. */
+  /** Optional resolver mapping `localhost:<port>` / `127.0.0.1:<port>` container dev servers to `http://<port>.devport.localhost:<hubPort>/...`. */
   resolveDevPortUrl?: (port: number, suffix?: string) => string | null;
   /** Optional provider returning the dedicated preview origin (`http://127.0.0.1:<previewPort>`). */
   getPreviewOrigin?: () => string | null;
   /** Optional provider returning the theme-aware New Tab URL on the dedicated preview origin. */
   getNewTabUrl?: () => string | null;
-  /** Optional narrow allowlist predicate permitting only dedicated preview origin and `<port>.hi0.localhost` dev-port URLs. */
+  /** Optional narrow allowlist predicate permitting only dedicated preview origin and `<port>.devport.localhost` dev-port URLs. */
   isAllowedLoopbackUrl?: (url: URL) => boolean;
   shadowClientId: string;
   isValidShadowAuthToken: (raw: string | null) => boolean;
@@ -348,7 +348,7 @@ export interface NormalizeHostBrowserUserUrlOptions extends HostBrowserNavigatio
   resolveSpacePreviewUrl?: (rawTarget: string) => string | null;
   /**
    * Optional resolver mapping container `localhost:<port>` / `127.0.0.1:<port>` targets
-   * to `http://<port>.hi0.localhost:<hubPort>/...` via `DevPortProxy`.
+   * to `http://<port>.devport.localhost:<hubPort>/...` via `DevPortProxy`.
    */
   resolveDevPortUrl?: (port: number, suffix?: string) => string | null;
 }
@@ -359,7 +359,7 @@ export interface NormalizeHostBrowserUserUrlOptions extends HostBrowserNavigatio
  * - Resolves verified `/workspace/.../*.html` and `file:///workspace/.../*.html` inputs
  *   into the dedicated preview origin's tokenized URL when `options.resolveSpacePreviewUrl` is provided.
  * - Routes `localhost:<port>` / `127.0.0.1:<port>` container dev servers through `DevPortProxy`
- *   (`http://<port>.hi0.localhost:<hubPort>/...`) when `options.resolveDevPortUrl` is provided.
+ *   (`http://<port>.devport.localhost:<hubPort>/...`) when `options.resolveDevPortUrl` is provided.
  * - Prepends `https://` for bare domain inputs (e.g. `example.com/docs`) that have no scheme.
  * - Converts natural-language search queries (e.g. `weather tokyo`) into a search engine URL.
  * - Strictly rejects arbitrary `file:`, `chrome:`, `chrome-extension:`, `devtools:`, `view-source:`,
@@ -431,9 +431,9 @@ export function normalizeHostBrowserUserUrl(
       error: `Loopback host ${trimmed} is not permitted in Host GPU Browser`,
     };
   }
-  // Bare container dev-port host input (`myapp.hi0.localhost:1108` or `5173.hi0.localhost:1108`)
+  // Bare container dev-port host input (`myapp.devport.localhost:1108` or `5173.devport.localhost:1108`)
   // Checked BEFORE explicit-scheme detection because dots in hostname otherwise match RFC3986 scheme regex.
-  if (/^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\.hi0\.localhost:\d+(?:[/?#].*)?$/i.test(trimmed)) {
+  if (/^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\.devport\.localhost:\d+(?:[/?#].*)?$/i.test(trimmed)) {
     const checked = validateHostBrowserNavigationUrl(`http://${trimmed}`, options);
     return checked.ok
       ? checked
@@ -463,9 +463,9 @@ export function normalizeHostBrowserUserUrl(
 export interface ShouldRouteAppLaunchOptions {
   /** Optional resolver mapping verified `/workspace/.../*.html` targets to a tokenized preview URL. */
   resolveSpacePreviewUrl?: (rawTarget: string) => string | null;
-  /** Optional resolver mapping container `localhost:<port>` targets to `http://<port>.hi0.localhost:<hubPort>/...`. */
+  /** Optional resolver mapping container `localhost:<port>` targets to `http://<port>.devport.localhost:<hubPort>/...`. */
   resolveDevPortUrl?: (port: number, suffix?: string) => string | null;
-  /** Optional narrow allowlist predicate permitting controlled loopback URLs (e.g. `<alias>.hi0.localhost:<hubPort>`). */
+  /** Optional narrow allowlist predicate permitting controlled loopback URLs (e.g. `<alias>.devport.localhost:<hubPort>`). */
   isAllowedLoopbackUrl?: (url: URL) => boolean;
 }
 

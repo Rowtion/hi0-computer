@@ -71,6 +71,7 @@ test('GET /api/artifacts returns slim summary by default without opening SQLite 
     // Publish a second version so versions[] has multiple entries
     await service.publish({
       id: artifactId,
+      baseVersion: 1,
       title: 'Sales Dashboard',
       html: '<!doctype html><html><body><h1>KPIs v2</h1></body></html>',
       reference: '# Sales Dashboard v2\n',

@@ -89,6 +89,7 @@ export interface LiveUiSynthesisBridgeDeps {
   }) => Promise<{ path: string; relPath: string; title: string; previewUrl?: string } | null>;
   publishLiveHtmlArtifact?: (input: {
     artifactId?: string;
+    baseVersion?: number;
     title?: string;
     html: string;
     sessionId: string;
@@ -133,6 +134,7 @@ export class LiveUiSynthesisBridge {
   private readonly deps: LiveUiSynthesisBridgeDeps;
   private readonly activeSyntheses = new Map<string, ActiveUiSynthesisEntry>();
   private readonly artifactIdByOutputId = new Map<string, string>();
+  private readonly artifactVersionByOutputId = new Map<string, number>();
   private readonly saveGenerationByOutputId = new Map<string, number>();
   private readonly completedCanvasArtifacts = new Map<
     string,
@@ -1021,6 +1023,9 @@ export class LiveUiSynthesisBridge {
         const existingArtId = isInPlaceUpdate
           ? this.artifactIdByOutputId.get(outputId)
           : undefined;
+        const existingArtVer = existingArtId
+          ? this.artifactVersionByOutputId.get(outputId)
+          : undefined;
         const appResult = await runHtmlUiSynthesisPipeline({
           sessionId: synthesisSessionId,
           outputId,
@@ -1065,6 +1070,7 @@ export class LiveUiSynthesisBridge {
           },
           publishArtifact: this.deps.publishLiveHtmlArtifact,
           ...(existingArtId ? { existingArtifactId: existingArtId } : {}),
+          ...(typeof existingArtVer === 'number' ? { existingArtifactVersion: existingArtVer } : {}),
           publishTitle: cleanTitle || cleanGoal.slice(0, 72),
           publishTimeoutMs: 1_500,
           reserveSaveGenerationBeforePublish: true,
@@ -1073,6 +1079,9 @@ export class LiveUiSynthesisBridge {
             const publishedArtifactVersion = published?.version;
             if (publishedArtifactId) {
               this.artifactIdByOutputId.set(outputId, publishedArtifactId);
+              if (typeof publishedArtifactVersion === 'number') {
+                this.artifactVersionByOutputId.set(outputId, publishedArtifactVersion);
+              }
             }
 
             this.deps.sendClientJson({

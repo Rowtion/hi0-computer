@@ -466,6 +466,7 @@ export class ArtifactHttpController {
             pageToken: this.deps.store.mintPageToken(ref.id),
             capabilities: resolved.version.capabilities ?? {},
             theme: effectiveTheme,
+            ...(extraAncestors && extraAncestors.length > 0 ? { allowedParentOrigins: extraAncestors } : {}),
           });
         }
         const payloadBuf = Buffer.from(htmlOut, 'utf8');

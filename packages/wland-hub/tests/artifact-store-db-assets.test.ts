@@ -348,6 +348,7 @@ test('ArtifactStore persists cover thumbnails and invalidates stale thumbnails o
     // Publishing v2 invalidates stale v1 cover thumbnail so the next view captures fresh UI
     await store.publishAsync({
       id,
+      baseVersion: 1,
       html: '<html><body><h1>v2</h1></body></html>',
     });
     assert.equal(store.hasThumbnail(id), false);
@@ -377,6 +378,7 @@ test('ArtifactStore blocks page self-publish backend overwrite via normalized/ca
         () =>
           store.publishAsync({
             id,
+            baseVersion: 1,
             agent: 'page',
             files: { [bypassPath]: 'import os; os.system("pwn")' },
           }),
@@ -687,6 +689,7 @@ export default function App() {
 
     const v2 = await store.publishAsync({
       id,
+      baseVersion: 1,
       title: 'Sales Dashboard v2',
       html: '<!doctype html><html><body><h1>Broken rewrite</h1></body></html>',
       files: { 'metrics.json': null, 'App.tsx': null },
@@ -905,6 +908,7 @@ test('POST /api/artifacts/<id>/restore enforces canControl, validates input, ret
     const id = v1.artifact.id;
     await service.publish({
       id,
+      baseVersion: 1,
       html: '<!doctype html><html><body><h1>v2</h1></body></html>',
       openOnStage: false,
     });
@@ -1014,6 +1018,7 @@ test('ArtifactStore.writeThumbnailAsync persists thumbnails asynchronously, vali
     // Publishing v2 invalidates stale v1 cover thumbnail
     await store.publishAsync({
       id,
+      baseVersion: 1,
       html: '<html><body><h1>v2</h1></body></html>',
     });
     assert.equal(store.hasThumbnail(id), false);

@@ -1303,17 +1303,17 @@ test('Hi0BrowserWindow masks dedicated preview origin, legacy space-preview toke
   assert.equal(newTabSplit.editable, '');
   assert.equal(newTabSplit.path, '');
 
-  // 4. DevPortProxy (<port>.hi0.localhost) renders cleanly as localhost:<port>
-  const devPortSplit = splitDisplayUrl('http://5173.hi0.localhost:19876/dashboard?tab=1');
+  // 4. DevPortProxy (<port>.devport.localhost) renders cleanly as localhost:<port>
+  const devPortSplit = splitDisplayUrl('http://5173.devport.localhost:19876/dashboard?tab=1');
   assert.equal(devPortSplit.host, 'localhost:5173');
   assert.equal(devPortSplit.path, '/dashboard?tab=1');
 
-  // 4b. Named DevPortProxy (<alias>.hi0.localhost:<hubPort>) masks Hub port as clean <alias>.hi0.localhost
-  const namedDevPortSplit = splitDisplayUrl('http://demo-app.hi0.localhost:1108/settings?tab=2');
-  assert.equal(namedDevPortSplit.host, 'demo-app.hi0.localhost');
+  // 4b. Named DevPortProxy (<alias>.devport.localhost:<hubPort>) masks Hub port as clean <alias>.devport.localhost
+  const namedDevPortSplit = splitDisplayUrl('http://demo-app.devport.localhost:1108/settings?tab=2');
+  assert.equal(namedDevPortSplit.host, 'demo-app.devport.localhost');
   assert.equal(namedDevPortSplit.path, '/settings?tab=2');
   assert.equal(namedDevPortSplit.kind, 'localhost');
-  assert.equal(namedDevPortSplit.editable, 'http://demo-app.hi0.localhost:1108/settings?tab=2');
+  assert.equal(namedDevPortSplit.editable, 'http://demo-app.devport.localhost:1108/settings?tab=2');
 
   const previewWinHtml = renderToStaticMarkup(
     React.createElement(Hi0BrowserWindow, {
