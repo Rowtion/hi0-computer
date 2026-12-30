@@ -142,13 +142,6 @@ export function patchLiveSubtitleStyle(
   return currentStyle;
 }
 
-export function resetLiveSubtitleStyle(): LiveSubtitleStyle {
-  currentStyle = { ...DEFAULT_LIVE_SUBTITLE_STYLE };
-  writeStoredSubtitleStyle(currentStyle);
-  emitChange();
-  return currentStyle;
-}
-
 function subscribeLiveSubtitleStyle(listener: () => void): () => void {
   listeners.add(listener);
   return () => {

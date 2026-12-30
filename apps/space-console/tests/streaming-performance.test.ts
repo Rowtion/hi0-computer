@@ -803,7 +803,7 @@ test('ManagedSessionDetailView splits history and streaming replay memos with st
     startIsolatedViteServer,
   } = await import('./chromium-harness');
   const { applyManagedEventToSnapshot } = await import('../src/managed-agent/managed-agent-reducer');
-  const { collectSessionReplayFrames, collectToolTraceReplayFrames } = await import(
+  const { collectToolTraceReplayFrames } = await import(
     '../src/managed-agent/session-export'
   );
   const { getManagedAgentSnapshot, resetManagedAgentStoreForTest } = await import(
@@ -953,13 +953,6 @@ test('ManagedSessionDetailView splits history and streaming replay memos with st
   });
   assert.equal(snap.sessionDetails[sid]?.messages, baseMessages);
 
-  const expectedUnified = collectSessionReplayFrames(
-    snap.sessionDetails[sid]!,
-    snap.streamingBySession[sid]!,
-    new Map(),
-    'en',
-  );
-  assert.equal(expectedUnified.length, 52);
   const splitHistory = baseMessages.flatMap((m, idx) =>
     collectToolTraceReplayFrames(sid, m.toolTraces, new Map(), 'en', idx),
   );
@@ -970,7 +963,17 @@ test('ManagedSessionDetailView splits history and streaming replay memos with st
     'en',
     splitHistory.length,
   );
-  assert.deepEqual([...splitHistory, ...splitStreaming], expectedUnified);
+  const combinedFrames = [...splitHistory, ...splitStreaming];
+  assert.equal(splitHistory.length, 50);
+  assert.equal(splitStreaming.length, 2);
+  assert.equal(combinedFrames.length, 52);
+  assert.deepEqual(
+    combinedFrames.map((f) => f.frameIndex),
+    Array.from({ length: 52 }, (_, idx) => idx),
+  );
+  assert.equal(combinedFrames[25]!.key, 'hist_call_25:hist_shot_25');
+  assert.equal(combinedFrames[50]!.key, 'stream_call_0:stream_shot_0');
+  assert.equal(combinedFrames[51]!.key, 'stream_call_0:stream_shot_1');
 
   // 2. Real browser React reconciliation test (verifies 0 historical re-renders, live ToolTracesList memoization, and StepReplayModal indexing)
   const chromeBin = findChromiumBinary();
@@ -1005,7 +1008,7 @@ import { ActionFeedbackProvider } from '/src/lib/action-feedback.tsx';
 import { LiveAnnouncerProvider } from '/src/ui/index.tsx';
 import { ManagedSessionDetailView } from '/src/managed-agent/ManagedSessionDetailView.tsx';
 import { applyManagedEventToSnapshot } from '/src/managed-agent/managed-agent-reducer.ts';
-import { collectSessionReplayFrames } from '/src/managed-agent/session-export.ts';
+import { collectToolTraceReplayFrames } from '/src/managed-agent/session-export.ts';
 
 window.__HARNESS_ERRORS__ = [];
 window.addEventListener('error', (e) => window.__HARNESS_ERRORS__.push(String(e.message || e.error)));
@@ -1103,13 +1106,23 @@ function Harness() {
         return next;
       });
     };
-    window.__GET_EXPECTED_FRAMES__ = () =>
-      collectSessionReplayFrames(
-        snap.sessionDetails[sid] ?? null,
-        snap.streamingBySession[sid] ?? null,
-        EMPTY_OUTPUTS_MAP,
-        'en',
-      ).map((f) => ({ key: f.key, frameIndex: f.frameIndex, imageUrl: f.imageUrl }));
+    window.__GET_EXPECTED_FRAMES__ = () => {
+      const detail = snap.sessionDetails[sid] ?? null;
+      const streaming = snap.streamingBySession[sid] ?? null;
+      if (!detail) return [];
+      const frames = [];
+      for (const msg of detail.messages ?? []) {
+        frames.push(
+          ...collectToolTraceReplayFrames(detail.id, msg.toolTraces, EMPTY_OUTPUTS_MAP, 'en', frames.length),
+        );
+      }
+      if (streaming && streaming.sessionId === detail.id) {
+        frames.push(
+          ...collectToolTraceReplayFrames(detail.id, streaming.tools, EMPTY_OUTPUTS_MAP, 'en', frames.length),
+        );
+      }
+      return frames.map((f) => ({ key: f.key, frameIndex: f.frameIndex, imageUrl: f.imageUrl }));
+    };
   }, [snap]);
 
   return (

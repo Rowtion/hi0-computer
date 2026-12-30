@@ -11,7 +11,6 @@ import {
   PcmPrebufferGate,
 } from '../src/managed-agent/live-audio-output';
 import {
-  DEFAULT_LIVE_VOICE_MODEL,
   readPersistedExperimentalDuplexEnabled,
   resolvePreferredLiveVoiceModel,
   writePersistedExperimentalDuplexEnabled,
@@ -45,7 +44,7 @@ test('live-voice-preferences defaults to gemini-live-duplex-1 and allows explici
   });
 
   try {
-    assert.equal(DEFAULT_LIVE_VOICE_MODEL, 'gemini-live-duplex-1');
+    assert.equal(resolvePreferredLiveVoiceModel(), 'gemini-live-duplex-1');
     store.set('hi0.liveVoice.model.v1', 'gemini-live-duplex-1');
     assert.equal(readPersistedExperimentalDuplexEnabled(), true);
     assert.equal(resolvePreferredLiveVoiceModel(), 'gemini-live-duplex-1');

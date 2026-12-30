@@ -18,9 +18,6 @@ export interface LiveVoiceUsageSnapshot {
   updatedAt: number;
 }
 
-/** Default real-time full-duplex Google Live Voice engine (`gemini-live-duplex-1`). */
-export const DEFAULT_LIVE_VOICE_MODEL: PreferredLiveVoiceModel = 'gemini-live-duplex-1';
-
 const LIVE_VOICE_VOLUME_STORAGE_KEY = 'hi0.liveVoice.volume.v1';
 const LIVE_VOICE_EXPERIMENTAL_DUPLEX_KEY = 'hi0.liveVoice.experimentalDuplex.v1';
 const LEGACY_LIVE_VOICE_MODEL_STORAGE_KEY = 'hi0.liveVoice.model.v1';

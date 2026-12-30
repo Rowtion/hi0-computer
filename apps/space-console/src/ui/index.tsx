@@ -58,7 +58,6 @@ export {
   VisuallyHidden,
   StatusBadge,
   ToggleButton,
-  ResourceMeter,
   useRovingList,
   type DisclosureButtonProps,
 } from "./a11y-primitives";

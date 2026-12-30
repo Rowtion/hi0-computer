@@ -5,7 +5,6 @@ import {
   buildSessionExportJson,
   buildSessionExportMarkdown,
   buildStepScreenshotUrl,
-  collectSessionReplayFrames,
   collectToolTraceReplayFrames,
   type SessionExportJson,
 } from '../src/managed-agent/session-export';
@@ -154,8 +153,10 @@ test('session-export preserves backward compatibility for legacy sessions withou
   assert.ok(md.includes('hi0_search'));
 });
 
-test('collectSessionReplayFrames orders captured step screenshots chronologically', () => {
-  const frames = collectSessionReplayFrames(SAMPLE_SESSION, null, new Map(), 'en');
+test('collectToolTraceReplayFrames orders captured step screenshots chronologically', () => {
+  const frames = SAMPLE_SESSION.messages.flatMap((msg) =>
+    collectToolTraceReplayFrames(SAMPLE_SESSION.id, msg.toolTraces, new Map(), 'en'),
+  );
   assert.equal(frames.length, 2);
   assert.equal(frames[0]!.frameIndex, 0);
   assert.equal(frames[0]!.screenshot.filename, 'step_1.png');
@@ -164,7 +165,7 @@ test('collectSessionReplayFrames orders captured step screenshots chronologicall
   assert.ok(buildStepScreenshotUrl('wrun_abc', 'step_1.png').includes('/api/managed/sessions/wrun_abc/screenshots/step_1.png'));
 });
 
-test('collectToolTraceReplayFrames offsets frameIndex by startIndex and matches collectSessionReplayFrames across history and streaming', () => {
+test('collectToolTraceReplayFrames offsets frameIndex by startIndex across history and streaming', () => {
   assert.deepEqual(collectToolTraceReplayFrames(SAMPLE_SESSION.id, undefined, new Map(), 'en'), []);
   assert.deepEqual(collectToolTraceReplayFrames(SAMPLE_SESSION.id, [], new Map(), 'en', 4), []);
 
@@ -233,7 +234,6 @@ test('collectToolTraceReplayFrames offsets frameIndex by startIndex and matches 
     historyFrames.length,
   );
   const combinedFrames = [...historyFrames, ...streamingFrames];
-  const unifiedFrames = collectSessionReplayFrames(SAMPLE_SESSION, streamingState, new Map(), 'en');
 
   assert.equal(historyFrames.length, 2);
   assert.equal(streamingFrames.length, 2);
@@ -244,15 +244,34 @@ test('collectToolTraceReplayFrames offsets frameIndex by startIndex and matches 
       { key: 'stream_call_1:stream_shot_2', frameIndex: 3 },
     ],
   );
-  assert.deepEqual(combinedFrames, unifiedFrames);
+  assert.deepEqual(
+    combinedFrames.map((f) => ({
+      key: f.key,
+      frameIndex: f.frameIndex,
+      filename: f.screenshot.filename,
+    })),
+    [
+      { key: 'call_1:shot_1', frameIndex: 0, filename: 'step_1.png' },
+      { key: 'call_2:shot_2', frameIndex: 1, filename: 'step_2.jpg' },
+      { key: 'stream_call_1:stream_shot_1', frameIndex: 2, filename: 'stream_1.png' },
+      { key: 'stream_call_1:stream_shot_2', frameIndex: 3, filename: 'stream_2.png' },
+    ],
+  );
 
   // Mismatched streaming.sessionId must not include streaming frames
-  const mismatchedFrames = collectSessionReplayFrames(
-    SAMPLE_SESSION,
-    { ...streamingState, sessionId: 'wrun_other_session' },
-    new Map(),
-    'en',
-  );
+  const mismatchedStreaming = { ...streamingState, sessionId: 'wrun_other_session' };
+  const mismatchedFrames = [
+    ...historyFrames,
+    ...(mismatchedStreaming.sessionId === SAMPLE_SESSION.id
+      ? collectToolTraceReplayFrames(
+          SAMPLE_SESSION.id,
+          mismatchedStreaming.tools,
+          new Map(),
+          'en',
+          historyFrames.length,
+        )
+      : []),
+  ];
   assert.deepEqual(mismatchedFrames, historyFrames);
 });
 

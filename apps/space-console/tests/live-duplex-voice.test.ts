@@ -1161,7 +1161,6 @@ test('Independent Skydive-style LiveSubtitleOverlay voice styling, Q2 minimal ca
   const {
     DEFAULT_LIVE_SUBTITLE_STYLE,
     patchLiveSubtitleStyle,
-    resetLiveSubtitleStyle,
   } = await import('../src/managed-agent/live-subtitle-style');
   const { LiveSubtitleOverlay } = await import('../src/managed-agent/LiveSubtitleOverlay');
   await Promise.all([
@@ -1181,10 +1180,10 @@ test('Independent Skydive-style LiveSubtitleOverlay voice styling, Q2 minimal ca
 
     // 1. LiveSubtitleOverlay frameless air typography & voice-controlled styling (`configure_subtitles` client store):
   //    clean 21px default, zero chunky stroke, wallpaper-aware empty-desktop air ink, edge-less scrim only when occluded
-  resetLiveSubtitleStyle();
+  patchLiveSubtitleStyle({ reset: true });
   assert.equal(patchLiveSubtitleStyle({ scale: 1.25 }).fontSizePx, 30);
   assert.equal(patchLiveSubtitleStyle({ scale: 1.25 }).fontSizePx, 38);
-  resetLiveSubtitleStyle();
+  patchLiveSubtitleStyle({ reset: true });
 
   // Empty light wallpaper desktop -> pure air dark ink, zero scrim, zero stroke
   const airLightHtml = renderToStaticMarkup(
@@ -1417,7 +1416,7 @@ test('Independent Skydive-style LiveSubtitleOverlay voice styling, Q2 minimal ca
     ),
   );
   assert.equal(hiddenSubtitleHtml, '');
-  assert.deepEqual(resetLiveSubtitleStyle(), DEFAULT_LIVE_SUBTITLE_STYLE);
+  assert.deepEqual(patchLiveSubtitleStyle({ reset: true }), DEFAULT_LIVE_SUBTITLE_STYLE);
 
   // 2. Q2 = Option A: Minimal `capsule` text composer (`⌘K` / hover micro-keyboard entry)
   const capsuleHtml = renderToStaticMarkup(
@@ -1622,7 +1621,6 @@ test('Live voice persona store and bilingual subtitle style patch normalization 
     getPreferredLiveVoice,
     normalizeClientLiveVoiceId,
     patchLiveSubtitleStyle,
-    resetLiveSubtitleStyle,
     setPreferredLiveVoice,
   } = await import('../src/managed-agent/live-subtitle-style');
   const { buildManagedLiveWebSocketUrl } = await import('../src/managed-agent/live-voice-helpers');
@@ -1644,7 +1642,7 @@ test('Live voice persona store and bilingual subtitle style patch normalization 
   assert.match(wsUrl, /voice=Puck/);
   setPreferredLiveVoice(DEFAULT_CLIENT_LIVE_VOICE);
 
-  resetLiveSubtitleStyle();
+  patchLiveSubtitleStyle({ reset: true });
   assert.equal(getLiveSubtitleStyle().fontSizePx, 24);
   patchLiveSubtitleStyle({ action: '调大' });
   assert.equal(getLiveSubtitleStyle().fontSizePx, 28);
@@ -1652,7 +1650,7 @@ test('Live voice persona store and bilingual subtitle style patch normalization 
   assert.equal(getLiveSubtitleStyle().fontSizePx, 32);
   patchLiveSubtitleStyle({ action: '隐藏' });
   assert.equal(getLiveSubtitleStyle().visible, false);
-  resetLiveSubtitleStyle();
+  patchLiveSubtitleStyle({ reset: true });
 });
 
 test('Live captions strip <hidden> control tags and SpatialDeliverableCard renders sandboxed interactive HTML apps cleanly without duplicate buttons', async () => {

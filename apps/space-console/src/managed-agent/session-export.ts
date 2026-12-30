@@ -5,7 +5,6 @@ import type {
   ManagedMessage,
   ManagedSessionDetail,
   ManagedSessionSummary,
-  ManagedStreamingTurnState,
   ManagedToolScreenshot,
   ManagedToolTrace,
 } from './types';
@@ -48,44 +47,6 @@ export function collectToolTraceReplayFrames(
         trace: tr,
         parsed,
       });
-    }
-  }
-  return frames;
-}
-
-export function collectSessionReplayFrames(
-  session: ManagedSessionDetail | ManagedSessionSummary | null,
-  streaming: ManagedStreamingTurnState | null,
-  outputsByRel: ReadonlyMap<string, LiveWorkspaceOutput>,
-  locale: string,
-): SessionReplayFrame[] {
-  if (!session) return [];
-  const frames: SessionReplayFrame[] = [];
-  const messages: readonly ManagedMessage[] =
-    'messages' in session && Array.isArray(session.messages) ? session.messages : [];
-
-  for (const msg of messages) {
-    const msgFrames = collectToolTraceReplayFrames(
-      session.id,
-      msg.toolTraces,
-      outputsByRel,
-      locale,
-      frames.length,
-    );
-    for (const frame of msgFrames) {
-      frames.push(frame);
-    }
-  }
-  if (streaming && streaming.sessionId === session.id) {
-    const streamingFrames = collectToolTraceReplayFrames(
-      session.id,
-      streaming.tools,
-      outputsByRel,
-      locale,
-      frames.length,
-    );
-    for (const frame of streamingFrames) {
-      frames.push(frame);
     }
   }
   return frames;
