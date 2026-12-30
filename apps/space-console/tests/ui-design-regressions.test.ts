@@ -1364,7 +1364,8 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
     /\{voiceBootstrapPhase !== 'abyss' \?\s*\(\s*<DesktopToastLayer\b/,
     'App.tsx must gate DesktopToastLayer on voiceBootstrapPhase !== "abyss" so onboarding toasts remain visible while abyss hides them',
   );
-  const desktopRootCloseIdx = appSrc.indexOf('</Dialog>\n    </div>');
+  const desktopRootCloseMatch = /<\/Dialog>\r?\n    <\/div>/.exec(appSrc);
+  const desktopRootCloseIdx = desktopRootCloseMatch?.index ?? -1;
   const toastLayerIdx = appSrc.indexOf('<DesktopToastLayer');
   const abyssVeilIdx = appSrc.indexOf('className="hi0-abyss-veil"');
   assert.ok(
