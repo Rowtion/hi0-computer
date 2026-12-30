@@ -193,6 +193,8 @@
   "activity.rail.liveStatus": "正在运行",
   "editor.task.completed": "已完成任务",
   "editor.task.incomplete": "未完成任务",
+  "editor.image.unavailable": "图片无法加载",
+  "editor.image.unavailableWithLabel": "图片无法加载：{{label}}",
   "outputs.upload.button": "上传文件",
   "outputs.upload.uploading": "正在上传 {{completed}}/{{total}}…",
   "outputs.upload.dropTitle": "松开以上传文件",

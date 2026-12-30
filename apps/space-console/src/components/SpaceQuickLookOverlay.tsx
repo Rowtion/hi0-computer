@@ -50,6 +50,7 @@ import {
   copyQuickLookTextContent,
   isIsolatedPreviewOriginUrl,
   openQuickLookExternalUrl,
+  resolveQuickLookMarkdownImageSrc,
   shouldIgnoreQuickLookArrowKey,
   type QuickLookOriginRect,
 } from './quick-look-helpers';
@@ -111,7 +112,7 @@ export function resolveQuickLookKind(name: string): QuickLookKind {
   if (ext === '.pdf') return 'pdf';
   if (ext === '.html' || ext === '.htm') return 'html';
   if (ext === '.xlsx' || ext === '.xlsm') return 'spreadsheet';
-  if (ext === '.md' || ext === '.markdown' || ext === '.txt') return 'markdown';
+  if (ext === '.md' || ext === '.markdown') return 'markdown';
   if (ext === '.csv' || ext === '.tsv') return 'data';
   if (classifyWorkspaceFile(name).isCode) return 'code';
   return 'doc';
@@ -1453,26 +1454,8 @@ function SpaceQuickLookOverlayBody({
                         ) : (
                           <div className="hi0-md-view">
                             {renderMarkdownDocument(docState.text, {
-                              resolveImageSrc: (rawSrc) => {
-                                if (/^(https?:|data:image\/)/i.test(rawSrc)) return rawSrc;
-                                const cleaned = rawSrc.split(/[?#]/)[0]?.trim() ?? '';
-                                if (!cleaned || cleaned.includes('..')) return null;
-                                let workspaceRel = cleaned;
-                                if (cleaned.startsWith('/workspace/')) {
-                                  workspaceRel = cleaned.slice('/workspace/'.length);
-                                } else if (cleaned.startsWith('/')) {
-                                  workspaceRel = cleaned.slice(1);
-                                } else {
-                                  const parentDir = activeMeta.rel.includes('/')
-                                    ? activeMeta.rel.slice(0, activeMeta.rel.lastIndexOf('/'))
-                                    : '';
-                                  const relNoDot = cleaned.replace(/^\.\//, '');
-                                  workspaceRel = parentDir ? `${parentDir}/${relNoDot}` : relNoDot;
-                                }
-                                return appendViewerTokenToUrl(
-                                  `/api/space/file?path=${encodeURIComponent(normalizeWorkspaceRel(workspaceRel))}`,
-                                );
-                              },
+                              resolveImageSrc: (rawSrc) =>
+                                resolveQuickLookMarkdownImageSrc(rawSrc, activeMeta.rel),
                             })}
                           </div>
                         )

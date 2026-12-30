@@ -1,4 +1,5 @@
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
+import { ImageOff } from 'lucide-react';
 import { t } from '../i18n';
 import type { EditorLanguage } from '../lib/file-types';
 import {
@@ -370,20 +371,182 @@ function renderInlineMathExpression(expr: string): ReactNode[] {
   return out;
 }
 
-function resolveMarkdownImageUrl(rawSrc: string, options?: MarkdownRenderOptions): string | null {
-  const trimmed = rawSrc.trim().replace(/^<|>$/g, '');
-  if (!trimmed) return null;
-  if (options?.resolveImageSrc) {
-    const resolved = options.resolveImageSrc(trimmed);
-    if (resolved) return resolved;
+interface ParsedMarkdownImageTarget {
+  src: string;
+  title?: string;
+}
+
+function unescapeMarkdownTitle(value: string): string {
+  return value.replace(/\\([\\"'()])/g, '$1');
+}
+
+function parseMarkdownImageTarget(rawTarget: string): ParsedMarkdownImageTarget {
+  const trimmed = rawTarget.trim();
+  if (!trimmed) return { src: '' };
+
+  if (trimmed.startsWith('<')) {
+    const bracketed =
+      /^<((?:\\.|[^<>\\\n])*)>(?:\s+(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|\(((?:\\.|[^()\\])*)\)))?$/.exec(
+        trimmed,
+      );
+    if (bracketed) {
+      const titleRaw = bracketed[2] ?? bracketed[3] ?? bracketed[4];
+      return {
+        src: (bracketed[1] ?? '').trim(),
+        title: titleRaw !== undefined ? unescapeMarkdownTitle(titleRaw) : undefined,
+      };
+    }
   }
-  return isSafeHref(trimmed) ? trimmed : null;
+
+  const withTitle =
+    /^(\S+)\s+(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|\(((?:\\.|[^()\\])*)\))$/.exec(trimmed);
+  if (withTitle) {
+    const titleRaw = withTitle[2] ?? withTitle[3] ?? withTitle[4];
+    return {
+      src: (withTitle[1] ?? '').trim(),
+      title: titleRaw !== undefined ? unescapeMarkdownTitle(titleRaw) : undefined,
+    };
+  }
+
+  return { src: trimmed.replace(/^<|>$/g, '').trim() };
+}
+
+function resolveMarkdownImageUrl(
+  rawTarget: string,
+  options?: MarkdownRenderOptions,
+): { url: string; rawSrc: string; title?: string } | null {
+  const parsed = parseMarkdownImageTarget(rawTarget);
+  if (!parsed.src) return null;
+  if (options?.resolveImageSrc) {
+    const resolved = options.resolveImageSrc(parsed.src);
+    if (resolved) {
+      return { url: resolved, rawSrc: parsed.src, title: parsed.title };
+    }
+  }
+  return isSafeHref(parsed.src)
+    ? { url: parsed.src, rawSrc: parsed.src, title: parsed.title }
+    : null;
+}
+
+function extractImageFallbackLabel(alt: string, rawSrc?: string, src?: string): string {
+  const trimmedAlt = alt.trim();
+  if (trimmedAlt) return trimmedAlt;
+
+  const candidate = (rawSrc || src || '').trim();
+  if (!candidate || /^data:image\//i.test(candidate)) return '';
+
+  const withoutQuery = candidate.split(/[?#]/)[0] ?? '';
+  const lastSegment = withoutQuery.replace(/\\/g, '/').split('/').filter(Boolean).pop() ?? '';
+  if (!lastSegment) return '';
+  try {
+    return decodeURIComponent(lastSegment).trim();
+  } catch {
+    return lastSegment.trim();
+  }
+}
+
+export function MarkdownImageFallback({
+  alt,
+  rawSrc,
+  src,
+  variant,
+}: {
+  alt: string;
+  rawSrc?: string;
+  src?: string;
+  variant: 'inline' | 'figure';
+}) {
+  const label = extractImageFallbackLabel(alt, rawSrc, src);
+  const message = label
+    ? t('editor.image.unavailableWithLabel', { label })
+    : t('editor.image.unavailable');
+
+  if (variant === 'figure') {
+    return (
+      <div
+        className="hi0-md-img-fallback hi0-md-img-fallback--figure"
+        role="img"
+        aria-label={message}
+      >
+        <ImageOff size={20} aria-hidden="true" />
+        <span>{message}</span>
+      </div>
+    );
+  }
+
+  return (
+    <span
+      className="hi0-md-img-fallback hi0-md-img-fallback--inline"
+      role="img"
+      aria-label={message}
+    >
+      <ImageOff size={14} aria-hidden="true" />
+      <span>{message}</span>
+    </span>
+  );
+}
+
+function MarkdownImage({
+  src,
+  alt,
+  title,
+  rawSrc,
+}: {
+  src: string;
+  alt: string;
+  title?: string;
+  rawSrc?: string;
+}) {
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  if (failedSrc === src) {
+    return <MarkdownImageFallback alt={alt} rawSrc={rawSrc} src={src} variant="inline" />;
+  }
+  return (
+    <img
+      className="hi0-md-img"
+      src={src}
+      alt={alt}
+      title={title}
+      loading="lazy"
+      onError={() => setFailedSrc(src)}
+    />
+  );
+}
+
+function MarkdownFigure({
+  src,
+  alt,
+  title,
+  rawSrc,
+}: {
+  src: string;
+  alt: string;
+  title?: string;
+  rawSrc?: string;
+}) {
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  if (failedSrc === src) {
+    return <MarkdownImageFallback alt={alt} rawSrc={rawSrc} src={src} variant="figure" />;
+  }
+  return (
+    <figure className="hi0-md-figure">
+      <img
+        className="hi0-md-img"
+        src={src}
+        alt={alt}
+        title={title}
+        loading="lazy"
+        onError={() => setFailedSrc(src)}
+      />
+      {alt ? <figcaption className="hi0-md-figcaption">{alt}</figcaption> : null}
+    </figure>
+  );
 }
 
 function renderInlineMarkdown(text: string, options?: MarkdownRenderOptions): ReactNode[] {
   const nodes: ReactNode[] = [];
   const re =
-    /(`[^`]+`)|(!\[([^\]]*)\]\(([^)]+)\))|(\*\*[^*]+\*\*)|(__[^_]+__)|(~~[^~]+~~)|(\*[^*\n]+\*)|(\[([^\]]+)\]\(([^)]+)\))|(\$([^$\n]+?)\$)/g;
+    /(`[^`]+`)|(!\[([^\]]*)\]\(((?:[^()]|\([^()]*\))+)\))|(\*\*[^*]+\*\*)|(__[^_]+__)|(~~[^~]+~~)|(\*[^*\n]+\*)|(\[([^\]]+)\]\(([^)]+)\))|(\$([^$\n]+?)\$)/g;
   let last = 0;
   let m: RegExpExecArray | null;
   let key = 0;
@@ -396,16 +559,16 @@ function renderInlineMarkdown(text: string, options?: MarkdownRenderOptions): Re
       nodes.push(<code key={key++}>{m[1].slice(1, -1)}</code>);
     } else if (m[2]) {
       const alt = m[3] ?? '';
-      const rawSrc = m[4] ?? '';
-      const resolved = resolveMarkdownImageUrl(rawSrc, options);
+      const rawTarget = m[4] ?? '';
+      const resolved = resolveMarkdownImageUrl(rawTarget, options);
       if (resolved) {
         nodes.push(
-          <img
+          <MarkdownImage
             key={key++}
-            className="hi0-md-img"
-            src={resolved}
+            src={resolved.url}
             alt={alt}
-            loading="lazy"
+            title={resolved.title}
+            rawSrc={resolved.rawSrc}
           />,
         );
       } else if (alt) {
@@ -498,7 +661,7 @@ function renderEditorListGroup(
   );
 }
 
-const STANDALONE_MD_IMAGE_RE = /^!\[([^\]]*)\]\(([^)]+)\)$/;
+const STANDALONE_MD_IMAGE_RE = /^!\[([^\]]*)\]\(((?:[^()]|\([^()]*\))+)\)$/;
 
 export function renderMarkdownDocument(
   source: string,
@@ -577,10 +740,13 @@ export function renderMarkdownDocument(
           const resolved = resolveMarkdownImageUrl(standaloneImg[2] ?? '', options);
           if (resolved) {
             blocks.push(
-              <figure key={key++} className="hi0-md-figure">
-                <img className="hi0-md-img" src={resolved} alt={alt} loading="lazy" />
-                {alt ? <figcaption className="hi0-md-figcaption">{alt}</figcaption> : null}
-              </figure>,
+              <MarkdownFigure
+                key={key++}
+                src={resolved.url}
+                alt={alt}
+                title={resolved.title}
+                rawSrc={resolved.rawSrc}
+              />,
             );
             break;
           }
