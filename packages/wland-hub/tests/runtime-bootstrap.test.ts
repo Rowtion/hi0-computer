@@ -5014,3 +5014,344 @@ test('RuntimeBootstrapManager does not count an aborted staged import as a faile
   }
 });
 
+test('RuntimeBootstrapManager ignores stale driver.ensureRunning() resolution after cancel() and resetToIdle()', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-stale-vm-start-'));
+  try {
+    let freshnessFetchCalls = 0;
+    let notifyEntered!: () => void;
+    let enteredEnsureRunning = new Promise<void>((resolve) => {
+      notifyEntered = resolve;
+    });
+    let resolveEnsureRunning!: (status: { vmRunning: boolean; waylandReady: boolean }) => void;
+
+    const driver: RuntimeBootstrapDriver = {
+      image: 'hi0-runtime:v1',
+      guestArch: 'arm64',
+      async checkContainerCli() {
+        return true;
+      },
+      async ensureSystemStarted() {},
+      async hasImage() {
+        return true;
+      },
+      async loadImageArchive() {},
+      ensureRunning() {
+        notifyEntered();
+        return new Promise((resolve) => {
+          resolveEnsureRunning = resolve;
+        });
+      },
+    };
+
+    const mgr = new RuntimeBootstrapManager({
+      driver,
+      cacheDir: dir,
+      manifestUrl: 'https://dl.hi0.dev/runtime/stale-vm/manifest.json',
+      checkRemoteFreshness: true,
+      fetchFn: async () => {
+        freshnessFetchCalls += 1;
+        return new Response('', { status: 500 });
+      },
+    });
+
+    // 1. cancel() while ensureRunning() is pending and resolves healthy
+    const run1 = mgr.start();
+    await enteredEnsureRunning;
+    assert.equal(mgr.getSnapshot().phase, 'starting_vm');
+
+    mgr.cancel();
+    resolveEnsureRunning({ vmRunning: true, waylandReady: true });
+    const snap1 = await run1;
+    assert.equal(snap1.phase, 'starting_vm');
+    assert.equal(snap1.ready, false);
+    assert.equal(snap1.error, null);
+    assert.equal(mgr.getSnapshot().phase, 'starting_vm');
+    assert.equal(mgr.getSnapshot().ready, false);
+    await mgr.waitForBackgroundUpdate();
+    assert.equal(freshnessFetchCalls, 0, 'cancelled run must not start background freshness check');
+
+    // 2. cancel() while ensureRunning() is pending and resolves unhealthy (must not throw into error state)
+    enteredEnsureRunning = new Promise<void>((resolve) => {
+      notifyEntered = resolve;
+    });
+    const run2 = mgr.start();
+    await enteredEnsureRunning;
+    mgr.cancel();
+    resolveEnsureRunning({ vmRunning: false, waylandReady: false });
+    const snap2 = await run2;
+    assert.equal(snap2.phase, 'starting_vm');
+    assert.equal(snap2.ready, false);
+    assert.equal(snap2.error, null);
+    assert.equal(snap2.errorCode, null);
+    assert.equal(freshnessFetchCalls, 0);
+
+    // 3. resetToIdle() while ensureRunning() is pending and resolves healthy
+    enteredEnsureRunning = new Promise<void>((resolve) => {
+      notifyEntered = resolve;
+    });
+    const run3 = mgr.start();
+    await enteredEnsureRunning;
+    mgr.resetToIdle({ imagePresent: false });
+    resolveEnsureRunning({ vmRunning: true, waylandReady: true });
+    const snap3 = await run3;
+    assert.equal(snap3.phase, 'idle');
+    assert.equal(snap3.ready, false);
+    assert.equal(snap3.imagePresent, false);
+    assert.equal(snap3.error, null);
+    assert.equal(mgr.getSnapshot().phase, 'idle');
+    assert.equal(mgr.getSnapshot().ready, false);
+    await mgr.waitForBackgroundUpdate();
+    assert.equal(freshnessFetchCalls, 0, 'reset run must not start background freshness check');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager ignores stale driver.ensureRunning() resolution when superseded by start({ forceRetry: true })', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-stale-vm-retry-'));
+  try {
+    let freshnessFetchCalls = 0;
+    const resolvers: Array<(status: { vmRunning: boolean; waylandReady: boolean }) => void> = [];
+    const entryWaiters: Array<() => void> = [];
+    const waitForEnsureRunningCall = (index: number): Promise<void> =>
+      resolvers.length > index
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => {
+            entryWaiters[index] = resolve;
+          });
+
+    const driver: RuntimeBootstrapDriver = {
+      image: 'hi0-runtime:v1',
+      guestArch: 'arm64',
+      async checkContainerCli() {
+        return true;
+      },
+      async ensureSystemStarted() {},
+      async hasImage() {
+        return true;
+      },
+      async loadImageArchive() {},
+      ensureRunning() {
+        const idx = resolvers.length;
+        return new Promise((resolve) => {
+          resolvers.push(resolve);
+          entryWaiters[idx]?.();
+        });
+      },
+    };
+
+    const mgr = new RuntimeBootstrapManager({
+      driver,
+      cacheDir: dir,
+      manifestUrl: 'https://dl.hi0.dev/runtime/stale-retry/manifest.json',
+      checkRemoteFreshness: true,
+      fetchFn: async (_input, init) => {
+        freshnessFetchCalls += 1;
+        await new Promise<void>((_resolve, reject) => {
+          if (init?.signal?.aborted) {
+            reject(new Error('aborted'));
+            return;
+          }
+          init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        });
+        return new Response('', { status: 500 });
+      },
+    });
+
+    const run1 = mgr.start();
+    await waitForEnsureRunningCall(0);
+    assert.equal(mgr.getSnapshot().phase, 'starting_vm');
+
+    const observedPhasesBeforeRetryCompletes: string[] = [];
+    const unsubscribe = mgr.subscribe((snap) => {
+      observedPhasesBeforeRetryCompletes.push(snap.phase);
+    });
+
+    const retryPromise = mgr.start({ forceRetry: true });
+    // Resolve the stale first run while the forceRetry run is waiting to start
+    resolvers[0]({ vmRunning: true, waylandReady: true });
+    await run1;
+    await waitForEnsureRunningCall(1);
+
+    unsubscribe();
+    assert.equal(
+      observedPhasesBeforeRetryCompletes.includes('ready'),
+      false,
+      'stale run must not transition phase to ready before forceRetry run completes',
+    );
+    assert.equal(mgr.getSnapshot().phase, 'starting_vm');
+    assert.equal(mgr.getSnapshot().ready, false);
+    assert.equal(freshnessFetchCalls, 0, 'stale run must not start background freshness check');
+
+    // Complete the retry run cleanly
+    resolvers[1]({ vmRunning: true, waylandReady: true });
+    const retrySnap = await retryPromise;
+    assert.equal(retrySnap.phase, 'ready');
+    assert.equal(retrySnap.ready, true);
+
+    mgr.cancel();
+    await mgr.waitForBackgroundUpdate();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager ignores stale driver.reset() resolution after cancel(), resetToIdle(), and start({ forceRetry: true })', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-stale-vm-reset-'));
+  try {
+    let freshnessFetchCalls = 0;
+
+    const writeStagedUpgrade = (version: string) => {
+      const payload = Buffer.from(`staged-oci-upgrade-payload-${version}`);
+      const sha256 = createHash('sha256').update(payload).digest('hex');
+      const stagedFilename = 'hi0-runtime_v1-arm64.staged.tar';
+      writeFileSync(join(dir, stagedFilename), payload);
+      writeFileSync(
+        join(dir, STAGED_RUNTIME_UPDATE_FILENAME),
+        JSON.stringify({
+          image: 'hi0-runtime:v1',
+          arch: 'arm64',
+          format: 'oci',
+          version,
+          sha256,
+          archiveFilename: stagedFilename,
+          sizeBytes: payload.byteLength,
+          compression: 'none',
+          stagedAt: new Date().toISOString(),
+        }),
+        'utf8',
+      );
+    };
+
+    let notifyResetEntered!: () => void;
+    let enteredReset = new Promise<void>((resolve) => {
+      notifyResetEntered = resolve;
+    });
+    let resolveReset!: (status: { vmRunning: boolean; waylandReady: boolean }) => void;
+
+    let notifyEnsureRunningEntered!: () => void;
+    let enteredEnsureRunning = new Promise<void>((resolve) => {
+      notifyEnsureRunningEntered = resolve;
+    });
+    let resolveEnsureRunning!: (status: { vmRunning: boolean; waylandReady: boolean }) => void;
+
+    const driver: RuntimeBootstrapDriver = {
+      image: 'hi0-runtime:v1',
+      guestArch: 'arm64',
+      swapsInstanceOnImport: false,
+      async checkContainerCli() {
+        return true;
+      },
+      async ensureSystemStarted() {},
+      async hasImage() {
+        return true;
+      },
+      async loadImageArchive() {},
+      reset() {
+        notifyResetEntered();
+        return new Promise((resolve) => {
+          resolveReset = resolve;
+        });
+      },
+      ensureRunning() {
+        notifyEnsureRunningEntered();
+        return new Promise((resolve) => {
+          resolveEnsureRunning = resolve;
+        });
+      },
+    };
+
+    const mgr = new RuntimeBootstrapManager({
+      driver,
+      cacheDir: dir,
+      manifestUrl: 'https://dl.hi0.dev/runtime/stale-reset/manifest.json',
+      checkRemoteFreshness: true,
+      fetchFn: async (_input, init) => {
+        freshnessFetchCalls += 1;
+        await new Promise<void>((_resolve, reject) => {
+          if (init?.signal?.aborted) {
+            reject(new Error('aborted'));
+            return;
+          }
+          init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        });
+        return new Response('', { status: 500 });
+      },
+    });
+
+    // 1. cancel() while driver.reset() is pending
+    writeStagedUpgrade('2.0.1');
+    const run1 = mgr.start();
+    await enteredReset;
+    assert.equal(mgr.getSnapshot().phase, 'starting_vm');
+
+    mgr.cancel();
+    resolveReset({ vmRunning: true, waylandReady: true });
+    const snap1 = await run1;
+    assert.equal(snap1.phase, 'starting_vm');
+    assert.equal(snap1.ready, false);
+    assert.equal(snap1.error, null);
+    assert.equal(freshnessFetchCalls, 0);
+
+    // 2. resetToIdle() while driver.reset() is pending (resolves unhealthy, must stay idle without error)
+    writeStagedUpgrade('2.0.2');
+    enteredReset = new Promise<void>((resolve) => {
+      notifyResetEntered = resolve;
+    });
+    const run2 = mgr.start();
+    await enteredReset;
+
+    mgr.resetToIdle({ imagePresent: false });
+    resolveReset({ vmRunning: false, waylandReady: false });
+    const snap2 = await run2;
+    assert.equal(snap2.phase, 'idle');
+    assert.equal(snap2.ready, false);
+    assert.equal(snap2.imagePresent, false);
+    assert.equal(snap2.error, null);
+    assert.equal(snap2.errorCode, null);
+    assert.equal(freshnessFetchCalls, 0);
+
+    // 3. start({ forceRetry: true }) while driver.reset() is pending
+    writeStagedUpgrade('2.0.3');
+    enteredReset = new Promise<void>((resolve) => {
+      notifyResetEntered = resolve;
+    });
+    enteredEnsureRunning = new Promise<void>((resolve) => {
+      notifyEnsureRunningEntered = resolve;
+    });
+    const run3 = mgr.start();
+    await enteredReset;
+
+    const observedPhasesBeforeRetryCompletes: string[] = [];
+    const unsubscribe = mgr.subscribe((snap) => {
+      observedPhasesBeforeRetryCompletes.push(snap.phase);
+    });
+
+    const retryPromise = mgr.start({ forceRetry: true });
+    resolveReset({ vmRunning: true, waylandReady: true });
+    await run3;
+    await enteredEnsureRunning;
+
+    unsubscribe();
+    assert.equal(
+      observedPhasesBeforeRetryCompletes.includes('ready'),
+      false,
+      'stale driver.reset() must not transition phase to ready before forceRetry run completes',
+    );
+    assert.equal(mgr.getSnapshot().phase, 'starting_vm');
+    assert.equal(mgr.getSnapshot().ready, false);
+    assert.equal(freshnessFetchCalls, 0);
+
+    resolveEnsureRunning({ vmRunning: true, waylandReady: true });
+    const retrySnap = await retryPromise;
+    assert.equal(retrySnap.phase, 'ready');
+    assert.equal(retrySnap.ready, true);
+
+    mgr.cancel();
+    await mgr.waitForBackgroundUpdate();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+

@@ -2125,6 +2125,7 @@ export class RuntimeBootstrapManager {
         upgradingExistingImage && this.driver.reset && !this.driver.swapsInstanceOnImport
           ? await this.driver.reset()
           : await this.driver.ensureRunning();
+      if (isStale()) return this.getSnapshot();
       if (!vmStatus.vmRunning) {
         throw new Error('容器未能进入运行态');
       }
