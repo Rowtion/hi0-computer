@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   chmodSync,
+  closeSync,
   constants as fsConstants,
   copyFileSync,
   createReadStream,
@@ -8,13 +9,16 @@ import {
   linkSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   renameSync,
   rmSync,
   statSync,
   type Stats,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import {
   copyFile,
@@ -28,9 +32,24 @@ import {
   rm,
   stat,
   writeFile,
+  type FileHandle,
 } from 'node:fs/promises';
-import { basename, dirname, extname, join, posix, resolve, sep } from 'node:path';
+import { basename, dirname, extname, join, posix, resolve } from 'node:path';
 import { runWithConcurrency } from '../concurrency.js';
+import {
+  isPathEqualOrInside,
+  normalizeComparablePath,
+  realpathCanonical,
+  realpathCanonicalAsync,
+} from '../platform.js';
+import {
+  assertSafeSharedAncestors,
+  assertSafeSharedAncestorsAsync,
+  safeOpenRegularFileNoFollow,
+  safeOpenRegularFileNoFollowAsync,
+  safeReadFileNoFollow,
+  safeReadFileNoFollowAsync,
+} from '../space-config.js';
 import {
   wrapStandaloneReactArtifact,
   wrapStandaloneReactArtifactAsync,
@@ -397,6 +416,100 @@ async function linkOrCopyFileAsync(src: string, dest: string): Promise<void> {
 
 const NOFOLLOW_READ_FLAGS = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
 
+function validateArtifactMetaFilesList(files: unknown): files is string[] {
+  if (!Array.isArray(files)) return false;
+  for (const entry of files) {
+    if (typeof entry !== 'string') return false;
+    if (entry.split(/[\\/]/).includes('..')) return false;
+    const cleaned = cleanArtifactRelPath(entry, false);
+    if (!cleaned || cleaned !== entry) return false;
+  }
+  return true;
+}
+
+function validateLoadedArtifactMeta(parsed: unknown, expectedId: string): parsed is ArtifactMeta {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  const rec = parsed as Partial<ArtifactMeta>;
+  if (rec.id !== expectedId || !Array.isArray(rec.versions)) return false;
+  for (const ver of rec.versions) {
+    if (!ver || typeof ver !== 'object' || Array.isArray(ver)) return false;
+    if (!Number.isInteger(ver.n) || ver.n < 1) return false;
+    if (!validateArtifactMetaFilesList(ver.files)) return false;
+  }
+  return true;
+}
+
+function copyRegularFileNoFollowSync(
+  srcPath: string,
+  destPath: string,
+  maxBytes: number,
+  label: string,
+): number {
+  let srcFd: number;
+  let stats: Stats;
+  try {
+    const opened = safeOpenRegularFileNoFollow(srcPath);
+    srcFd = opened.fd;
+    stats = opened.stats;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') {
+      throw new ArtifactStoreError('not_found', `File "${label}" missing.`);
+    }
+    if (code === 'ELOOP' || code === 'EISDIR' || code === 'EACCES') {
+      throw new ArtifactStoreError(
+        'invalid_content',
+        `Symbolic link or non-regular file rejected while restoring artifact file: ${label}`,
+      );
+    }
+    throw err;
+  }
+
+  let dstFd: number | null = null;
+  try {
+    if (!stats.isFile()) {
+      throw new ArtifactStoreError('invalid_content', `Source path is not a regular file: ${label}`);
+    }
+    if (stats.size > maxBytes) {
+      throw new ArtifactStoreError('too_large', `File "${label}" exceeds ${maxBytes >> 20} MiB limit.`);
+    }
+    const createFlags =
+      fsConstants.O_WRONLY |
+      fsConstants.O_CREAT |
+      fsConstants.O_EXCL |
+      (fsConstants.O_NOFOLLOW ?? 0);
+    dstFd = openSync(destPath, createFlags, 0o600);
+    let total = 0;
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    while (true) {
+      const bytesRead = readSync(srcFd, buf, 0, buf.length, null);
+      if (bytesRead <= 0) break;
+      total += bytesRead;
+      if (total > maxBytes) {
+        throw new ArtifactStoreError('too_large', `File "${label}" exceeds ${maxBytes >> 20} MiB limit.`);
+      }
+      let written = 0;
+      while (written < bytesRead) {
+        written += writeSync(dstFd, buf, written, bytesRead - written, null);
+      }
+    }
+    return total;
+  } finally {
+    if (dstFd !== null) {
+      try {
+        closeSync(dstFd);
+      } catch {
+        // Ignore close failure
+      }
+    }
+    try {
+      closeSync(srcFd);
+    } catch {
+      // Ignore close failure
+    }
+  }
+}
+
 async function readRegularFileBoundedNoFollowAsync(
   srcPath: string,
   maxBytes: number,
@@ -732,21 +845,95 @@ export class ArtifactStore {
     return join(artDir, `v${version}`);
   }
 
+  private resolveSafeArtifactsRootSync(): string | null {
+    const spaceDir = this.getSpaceDir()?.trim();
+    if (!spaceDir) return null;
+    try {
+      const spaceReal = realpathCanonical(resolve(spaceDir));
+      const artifactsRootFull = join(spaceReal, '.hi0', 'artifacts');
+      assertSafeSharedAncestors(spaceReal, artifactsRootFull, false);
+      return artifactsRootFull;
+    } catch {
+      return null;
+    }
+  }
+
+  private async resolveSafeArtifactsRootAsync(): Promise<string | null> {
+    const spaceDir = this.getSpaceDir()?.trim();
+    if (!spaceDir) return null;
+    try {
+      const spaceReal = await realpathCanonicalAsync(resolve(spaceDir));
+      const artifactsRootFull = join(spaceReal, '.hi0', 'artifacts');
+      await assertSafeSharedAncestorsAsync(spaceReal, artifactsRootFull, false);
+      return artifactsRootFull;
+    } catch {
+      return null;
+    }
+  }
+
+  private resolveSafeArtifactDirSync(id: string): { rootReal: string; artDirReal: string } | null {
+    if (!isValidArtifactId(id)) return null;
+    const rootReal = this.resolveSafeArtifactsRootSync();
+    if (!rootReal) return null;
+    const artDirReal = resolve(rootReal, id);
+    if (
+      !isPathEqualOrInside(artDirReal, rootReal) ||
+      normalizeComparablePath(artDirReal) === normalizeComparablePath(rootReal)
+    ) {
+      return null;
+    }
+    try {
+      assertSafeSharedAncestors(rootReal, artDirReal, false);
+      return { rootReal, artDirReal };
+    } catch {
+      return null;
+    }
+  }
+
+  private async resolveSafeArtifactDirAsync(
+    id: string,
+  ): Promise<{ rootReal: string; artDirReal: string } | null> {
+    if (!isValidArtifactId(id)) return null;
+    const rootReal = await this.resolveSafeArtifactsRootAsync();
+    if (!rootReal) return null;
+    const artDirReal = resolve(rootReal, id);
+    if (
+      !isPathEqualOrInside(artDirReal, rootReal) ||
+      normalizeComparablePath(artDirReal) === normalizeComparablePath(rootReal)
+    ) {
+      return null;
+    }
+    try {
+      await assertSafeSharedAncestorsAsync(rootReal, artDirReal, false);
+      return { rootReal, artDirReal };
+    } catch {
+      return null;
+    }
+  }
+
   hasThumbnail(id: string): boolean {
-    const artDir = this.getArtifactDir(id);
-    if (!artDir) return false;
-    return existsSync(join(artDir, THUMB_FILENAME));
+    const safe = this.resolveSafeArtifactDirSync(id);
+    if (!safe) return false;
+    try {
+      const lst = lstatSync(join(safe.artDirReal, THUMB_FILENAME));
+      return !lst.isSymbolicLink() && lst.isFile();
+    } catch {
+      return false;
+    }
   }
 
   readThumbnail(id: string): { data: Buffer; mtimeMs: number } | null {
-    const artDir = this.getArtifactDir(id);
-    if (!artDir) return null;
-    const thumbPath = join(artDir, THUMB_FILENAME);
-    if (!existsSync(thumbPath)) return null;
+    const safe = this.resolveSafeArtifactDirSync(id);
+    if (!safe) return null;
+    const thumbPath = join(safe.artDirReal, THUMB_FILENAME);
     try {
-      const st = statSync(thumbPath);
-      if (!st.isFile() || st.size <= 0 || st.size > MAX_ARTIFACT_THUMB_BYTES) return null;
-      return { data: readFileSync(thumbPath), mtimeMs: st.mtimeMs };
+      const { data, stats } = safeReadFileNoFollow(thumbPath, {
+        failIfLargerThan: MAX_ARTIFACT_THUMB_BYTES,
+      });
+      if (!stats.isFile() || data.byteLength <= 0 || data.byteLength > MAX_ARTIFACT_THUMB_BYTES) {
+        return null;
+      }
+      return { data, mtimeMs: stats.mtimeMs };
     } catch {
       return null;
     }
@@ -805,24 +992,38 @@ export class ArtifactStore {
   get(id: string): ArtifactMeta | null {
     const artDir = this.getArtifactDir(id);
     if (!artDir) return null;
-    const metaPath = join(artDir, META_FILENAME);
-    let st: Stats;
+    const safe = this.resolveSafeArtifactDirSync(id);
+    if (!safe) {
+      this.invalidateCachedMeta(artDir);
+      return null;
+    }
+    const metaPath = join(safe.artDirReal, META_FILENAME);
+    let lst: Stats;
     try {
-      st = statSync(metaPath);
+      lst = lstatSync(metaPath);
+      if (lst.isSymbolicLink() || !lst.isFile()) {
+        this.invalidateCachedMeta(artDir);
+        return null;
+      }
     } catch {
       this.invalidateCachedMeta(artDir);
       return null;
     }
     const cached = this.getCachedMetaEntry(artDir);
-    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    if (cached && cached.mtimeMs === lst.mtimeMs && cached.size === lst.size) {
       return cached.meta;
     }
     try {
-      const parsed = JSON.parse(readFileSync(metaPath, 'utf8')) as ArtifactMeta;
-      if (!parsed || parsed.id !== id || !Array.isArray(parsed.versions)) return null;
-      this.setCachedMeta(artDir, parsed, st.mtimeMs, st.size);
+      const { data, stats } = safeReadFileNoFollow(metaPath);
+      const parsed: unknown = JSON.parse(data.toString('utf8'));
+      if (!validateLoadedArtifactMeta(parsed, id)) {
+        this.invalidateCachedMeta(artDir);
+        return null;
+      }
+      this.setCachedMeta(artDir, parsed, stats.mtimeMs, stats.size);
       return parsed;
     } catch {
+      this.invalidateCachedMeta(artDir);
       return null;
     }
   }
@@ -830,11 +1031,24 @@ export class ArtifactStore {
   async getAsync(id: string): Promise<ArtifactMeta | null> {
     const artDir = this.getArtifactDir(id);
     if (!artDir) return null;
-    const metaPath = join(artDir, META_FILENAME);
     const epochBefore = this.metaMutationEpoch;
-    let st: Stats;
+    const safe = await this.resolveSafeArtifactDirAsync(id);
+    if (!safe) {
+      if (this.metaMutationEpoch === epochBefore) {
+        this.invalidateCachedMeta(artDir);
+      }
+      return null;
+    }
+    const metaPath = join(safe.artDirReal, META_FILENAME);
+    let lst: Stats;
     try {
-      st = await stat(metaPath);
+      lst = await lstat(metaPath);
+      if (lst.isSymbolicLink() || !lst.isFile()) {
+        if (this.metaMutationEpoch === epochBefore) {
+          this.invalidateCachedMeta(artDir);
+        }
+        return null;
+      }
     } catch {
       if (this.metaMutationEpoch === epochBefore) {
         this.invalidateCachedMeta(artDir);
@@ -842,18 +1056,26 @@ export class ArtifactStore {
       return null;
     }
     const cached = this.getCachedMetaEntry(artDir);
-    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    if (cached && cached.mtimeMs === lst.mtimeMs && cached.size === lst.size) {
       return cached.meta;
     }
     try {
-      const raw = await readFile(metaPath, 'utf8');
-      const parsed = JSON.parse(raw) as ArtifactMeta;
-      if (!parsed || parsed.id !== id || !Array.isArray(parsed.versions)) return null;
+      const { data, stats } = await safeReadFileNoFollowAsync(metaPath);
+      const parsed: unknown = JSON.parse(data.toString('utf8'));
+      if (!validateLoadedArtifactMeta(parsed, id)) {
+        if (this.metaMutationEpoch === epochBefore) {
+          this.invalidateCachedMeta(artDir);
+        }
+        return null;
+      }
       if (this.metaMutationEpoch === epochBefore) {
-        this.setCachedMeta(artDir, parsed, st.mtimeMs, st.size);
+        this.setCachedMeta(artDir, parsed, stats.mtimeMs, stats.size);
       }
       return parsed;
     } catch {
+      if (this.metaMutationEpoch === epochBefore) {
+        this.invalidateCachedMeta(artDir);
+      }
       return null;
     }
   }
@@ -972,13 +1194,13 @@ export class ArtifactStore {
     return this.filterAndSortList(items, options);
   }
 
-  async resolveVersionFileAsync(
+  async openVersionFileAsync(
     id: string,
     versionNum: number | undefined,
     relPath: string,
     knownMeta?: ArtifactMeta,
   ): Promise<
-    | { ok: true; absPath: string; size: number; version: ArtifactVersionRecord }
+    | { ok: true; handle: FileHandle; absPath: string; size: number; version: ArtifactVersionRecord }
     | { ok: false; error: string }
   > {
     const meta = knownMeta ?? (await this.getAsync(id));
@@ -991,20 +1213,96 @@ export class ArtifactStore {
     const vDir = this.getVersionDir(id, ver.n);
     if (!vDir) return { ok: false, error: 'Version directory unavailable' };
 
-    const abs = resolve(vDir, clean);
-    if (!abs.startsWith(vDir + '/') && !abs.startsWith(vDir + sep) && abs !== vDir) {
+    const safe = await this.resolveSafeArtifactDirAsync(id);
+    if (!safe) return { ok: false, error: 'Path escapes version directory' };
+
+    const vDirReal = resolve(safe.artDirReal, `v${ver.n}`);
+    const full = resolve(vDirReal, clean);
+    if (
+      !isPathEqualOrInside(full, vDirReal) ||
+      normalizeComparablePath(full) === normalizeComparablePath(vDirReal)
+    ) {
       return { ok: false, error: 'Path escapes version directory' };
     }
-    let st: Stats;
+
+    const parentDir = dirname(full);
     try {
-      st = await lstat(abs);
-    } catch {
-      return { ok: false, error: `File not found in v${ver.n}: ${clean}` };
+      await assertSafeSharedAncestorsAsync(safe.rootReal, parentDir, false);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') {
+        return { ok: false, error: `File not found in v${ver.n}: ${clean}` };
+      }
+      if (code === 'ELOOP' || code === 'ENOTDIR') {
+        return { ok: false, error: 'Not a regular file' };
+      }
+      return { ok: false, error: 'Path escapes version directory' };
     }
-    if (!st.isFile() || st.isSymbolicLink()) {
-      return { ok: false, error: 'Not a regular file' };
+
+    let handle: FileHandle;
+    let stats: Stats;
+    try {
+      const opened = await safeOpenRegularFileNoFollowAsync(full);
+      handle = opened.handle;
+      stats = opened.stats;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') {
+        return { ok: false, error: `File not found in v${ver.n}: ${clean}` };
+      }
+      if (code === 'ELOOP' || code === 'EISDIR' || code === 'ENOTDIR') {
+        return { ok: false, error: 'Not a regular file' };
+      }
+      return { ok: false, error: 'Path escapes version directory' };
     }
-    return { ok: true, absPath: abs, size: st.size, version: ver };
+
+    try {
+      await assertSafeSharedAncestorsAsync(safe.rootReal, parentDir, false);
+      const realParent = await realpathCanonicalAsync(parentDir);
+      if (!isPathEqualOrInside(realParent, vDirReal)) {
+        throw Object.assign(new Error('Version file parent escapes version directory'), { code: 'EACCES' });
+      }
+    } catch (err) {
+      try {
+        await handle.close();
+      } catch {
+        // Ignore close failure
+      }
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') {
+        return { ok: false, error: `File not found in v${ver.n}: ${clean}` };
+      }
+      if (code === 'ELOOP' || code === 'ENOTDIR') {
+        return { ok: false, error: 'Not a regular file' };
+      }
+      return { ok: false, error: 'Path escapes version directory' };
+    }
+
+    const abs = resolve(vDir, clean);
+    return { ok: true, handle, absPath: abs, size: stats.size, version: ver };
+  }
+
+  async resolveVersionFileAsync(
+    id: string,
+    versionNum: number | undefined,
+    relPath: string,
+    knownMeta?: ArtifactMeta,
+  ): Promise<
+    | { ok: true; absPath: string; size: number; version: ArtifactVersionRecord }
+    | { ok: false; error: string }
+  > {
+    const opened = await this.openVersionFileAsync(id, versionNum, relPath, knownMeta);
+    if (!opened.ok) return opened;
+    try {
+      return {
+        ok: true,
+        absPath: opened.absPath,
+        size: opened.size,
+        version: opened.version,
+      };
+    } finally {
+      await opened.handle.close().catch(() => {});
+    }
   }
 
   async readVersionFileAsync(
@@ -1016,13 +1314,15 @@ export class ArtifactStore {
     | { ok: true; data: Buffer; absPath: string; version: ArtifactVersionRecord }
     | { ok: false; error: string }
   > {
-    const resolved = await this.resolveVersionFileAsync(id, versionNum, relPath, knownMeta);
-    if (!resolved.ok) return resolved;
+    const opened = await this.openVersionFileAsync(id, versionNum, relPath, knownMeta);
+    if (!opened.ok) return opened;
     try {
-      const data = await readFile(resolved.absPath);
-      return { ok: true, data, absPath: resolved.absPath, version: resolved.version };
+      const data = await opened.handle.readFile();
+      return { ok: true, data, absPath: opened.absPath, version: opened.version };
     } catch {
-      return { ok: false, error: `File not found in v${resolved.version.n}: ${relPath}` };
+      return { ok: false, error: `File not found in v${opened.version.n}: ${relPath}` };
+    } finally {
+      await opened.handle.close().catch(() => {});
     }
   }
 
@@ -1041,18 +1341,38 @@ export class ArtifactStore {
     const vDir = this.getVersionDir(id, ver.n);
     if (!vDir) return { ok: false, error: 'Version directory unavailable' };
 
-    const abs = resolve(vDir, clean);
-    if (!abs.startsWith(vDir + '/') && !abs.startsWith(vDir + sep) && abs !== vDir) {
+    const safe = this.resolveSafeArtifactDirSync(id);
+    if (!safe) return { ok: false, error: 'Path escapes version directory' };
+
+    const vDirReal = resolve(safe.artDirReal, `v${ver.n}`);
+    const full = resolve(vDirReal, clean);
+    if (
+      !isPathEqualOrInside(full, vDirReal) ||
+      normalizeComparablePath(full) === normalizeComparablePath(vDirReal)
+    ) {
       return { ok: false, error: 'Path escapes version directory' };
     }
-    if (!existsSync(abs)) {
-      return { ok: false, error: `File not found in v${ver.n}: ${clean}` };
+
+    const parentDir = dirname(full);
+    try {
+      assertSafeSharedAncestors(safe.rootReal, parentDir, false);
+      const realParent = realpathCanonical(parentDir);
+      if (!isPathEqualOrInside(realParent, vDirReal)) {
+        return { ok: false, error: 'Path escapes version directory' };
+      }
+      const { data } = safeReadFileNoFollow(full);
+      const abs = resolve(vDir, clean);
+      return { ok: true, data, absPath: abs, version: ver };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') {
+        return { ok: false, error: `File not found in v${ver.n}: ${clean}` };
+      }
+      if (code === 'ELOOP' || code === 'EISDIR' || code === 'ENOTDIR') {
+        return { ok: false, error: 'Not a regular file' };
+      }
+      return { ok: false, error: 'Path escapes version directory' };
     }
-    const st = lstatSync(abs);
-    if (!st.isFile() || st.isSymbolicLink()) {
-      return { ok: false, error: 'Not a regular file' };
-    }
-    return { ok: true, data: readFileSync(abs), absPath: abs, version: ver };
   }
 
   private resolveExternalFile(rawPath: string): Buffer {
@@ -2501,39 +2821,122 @@ export class ArtifactStore {
     }
 
     const artDir = this.getArtifactDir(id);
-    if (!artDir) throw new ArtifactStoreError('not_found', `Artifact "${id}" not found.`);
-    const srcDir = join(artDir, `v${target.n}`);
-    const relPaths = [ARTIFACT_PAGE_FILE, ...target.files];
-
-    let totalSize = 0;
-    const sources: Array<{ rel: string; srcPath: string }> = [];
-    for (const rel of relPaths) {
-      const srcPath = join(srcDir, rel);
-      if (!existsSync(srcPath)) {
+    const safe = this.resolveSafeArtifactDirSync(id);
+    if (!artDir || !safe) {
+      throw new ArtifactStoreError('not_found', `Artifact "${id}" not found.`);
+    }
+    const srcDirReal = resolve(safe.artDirReal, `v${target.n}`);
+    try {
+      assertSafeSharedAncestors(safe.rootReal, srcDirReal, false);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') {
         throw new ArtifactStoreError(
           'not_found',
-          `File "${rel}" missing in version v${target.n} of artifact "${id}".`,
+          `Version directory v${target.n} missing for artifact "${id}".`,
         );
       }
-      totalSize += statSync(srcPath).size;
-      sources.push({ rel, srcPath });
+      throw new ArtifactStoreError(
+        'invalid_content',
+        `Version directory v${target.n} is not a safe directory for artifact "${id}".`,
+      );
+    }
+
+    const validatedFiles: string[] = [];
+    for (const rawRel of target.files) {
+      if (typeof rawRel !== 'string' || rawRel.split(/[\\/]/).includes('..')) {
+        throw new ArtifactStoreError(
+          'invalid_content',
+          `Invalid file path in version v${target.n} metadata for artifact "${id}".`,
+        );
+      }
+      const clean = cleanArtifactRelPath(rawRel, false);
+      if (!clean || clean !== rawRel) {
+        throw new ArtifactStoreError(
+          'invalid_content',
+          `Invalid file path "${rawRel}" in version v${target.n} metadata for artifact "${id}".`,
+        );
+      }
+      validatedFiles.push(clean);
+    }
+    const relPaths = [ARTIFACT_PAGE_FILE, ...validatedFiles];
+
+    const sources: Array<{ rel: string; srcPath: string }> = [];
+    for (const rel of relPaths) {
+      const srcFull = resolve(srcDirReal, rel);
+      if (
+        !isPathEqualOrInside(srcFull, srcDirReal) ||
+        normalizeComparablePath(srcFull) === normalizeComparablePath(srcDirReal)
+      ) {
+        throw new ArtifactStoreError(
+          'invalid_content',
+          `File "${rel}" escapes version directory v${target.n} of artifact "${id}".`,
+        );
+      }
+      const srcParent = dirname(srcFull);
+      try {
+        assertSafeSharedAncestors(safe.rootReal, srcParent, false);
+        const realParent = realpathCanonical(srcParent);
+        if (!isPathEqualOrInside(realParent, srcDirReal)) {
+          throw Object.assign(new Error('Source parent escapes version directory'), { code: 'EACCES' });
+        }
+        const lst = lstatSync(srcFull);
+        if (lst.isSymbolicLink() || !lst.isFile()) {
+          throw Object.assign(new Error('Source file is a symbolic link or not a regular file'), {
+            code: 'ELOOP',
+          });
+        }
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'ENOENT') {
+          throw new ArtifactStoreError(
+            'not_found',
+            `File "${rel}" missing in version v${target.n} of artifact "${id}".`,
+          );
+        }
+        throw new ArtifactStoreError(
+          'invalid_content',
+          `Unsafe or symlinked file "${rel}" rejected in version v${target.n} of artifact "${id}".`,
+        );
+      }
+      sources.push({ rel, srcPath: srcFull });
     }
 
     const nextVersionNum = latest.n + 1;
-    const stageDir = join(artDir, `.v${nextVersionNum}-${randomBytes(4).toString('hex')}`);
-    const finalDir = join(artDir, `v${nextVersionNum}`);
-    mkdirSync(stageDir, { recursive: true });
+    const stageDir = resolve(safe.artDirReal, `.v${nextVersionNum}-${randomBytes(4).toString('hex')}`);
+    const finalDir = resolve(safe.artDirReal, `v${nextVersionNum}`);
+    mkdirSync(stageDir, { mode: 0o755 });
+    const stageDirReal = realpathCanonical(stageDir);
 
+    let totalSize = 0;
     try {
       for (const { rel, srcPath } of sources) {
-        const dest = join(stageDir, rel);
-        mkdirSync(dirname(dest), { recursive: true });
-        linkOrCopyFile(srcPath, dest);
+        const destFull = resolve(stageDirReal, rel);
+        if (
+          !isPathEqualOrInside(destFull, stageDirReal) ||
+          normalizeComparablePath(destFull) === normalizeComparablePath(stageDirReal)
+        ) {
+          throw new ArtifactStoreError(
+            'invalid_content',
+            `Destination "${rel}" escapes staging directory for artifact "${id}".`,
+          );
+        }
+        assertSafeSharedAncestors(stageDirReal, dirname(destFull), true);
+        assertSafeSharedAncestors(safe.rootReal, dirname(srcPath), false);
+        const copied = copyRegularFileNoFollowSync(srcPath, destFull, MAX_ARTIFACT_FILE_BYTES, rel);
+        totalSize += copied;
+        if (totalSize > MAX_ARTIFACT_VERSION_BYTES) {
+          throw new ArtifactStoreError(
+            'too_large',
+            `Restored version exceeds ${MAX_ARTIFACT_VERSION_BYTES >> 20} MiB limit.`,
+          );
+        }
       }
+      assertSafeSharedAncestors(safe.rootReal, safe.artDirReal, false);
       if (existsSync(finalDir)) {
         rmSync(finalDir, { recursive: true, force: true });
       }
-      renameSync(stageDir, finalDir);
+      renameSync(stageDirReal, finalDir);
     } catch (err) {
       rmSync(stageDir, { recursive: true, force: true });
       throw err;

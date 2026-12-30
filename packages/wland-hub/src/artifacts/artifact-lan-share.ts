@@ -1,6 +1,5 @@
 import { randomBytes } from 'node:crypto';
 import { createReadStream, statSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
 import {
   createServer,
   type IncomingMessage,
@@ -556,65 +555,74 @@ export class ArtifactLanShareManager {
           return;
         }
       }
-      const resolved = await this.store.resolveVersionFileAsync(share.artifactId, latest.n, rel);
+      const resolved = await this.store.openVersionFileAsync(share.artifactId, latest.n, rel);
       if (!resolved.ok) {
         res.writeHead(404);
         res.end();
         return;
       }
-      const buildLanPageHeaders = (
-        contentType: string,
-        contentLength: number,
-      ): Record<string, string> => ({
-        'Content-Type': contentType,
-        'Content-Length': String(contentLength),
-        'Access-Control-Allow-Origin': '*',
-        'X-Content-Type-Options': 'nosniff',
-        'Referrer-Policy': 'no-referrer',
-        'Cache-Control': 'no-store',
-        'Content-Security-Policy':
-          "sandbox allow-scripts allow-forms allow-modals allow-popups allow-downloads allow-pointer-lock; default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' data: blob:;",
-      });
-      if (rel === ARTIFACT_PAGE_FILE) {
-        const rawHtml = await readFile(resolved.absPath, 'utf8');
-        const injected = injectArtifactRuntime(rawHtml, {
-          artifactId: share.artifactId,
-          version: latest.n,
-          apiBase: '',
-          pageToken: '',
-          capabilities: {},
-          theme: 'dark',
-          readOnlyShare: true,
+      let streamOwnsHandle = false;
+      try {
+        const buildLanPageHeaders = (
+          contentType: string,
+          contentLength: number,
+        ): Record<string, string> => ({
+          'Content-Type': contentType,
+          'Content-Length': String(contentLength),
+          'Access-Control-Allow-Origin': '*',
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
+          'Cache-Control': 'no-store',
+          'Content-Security-Policy':
+            "sandbox allow-scripts allow-forms allow-modals allow-popups allow-downloads allow-pointer-lock; default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' data: blob:;",
         });
-        const outBuf = Buffer.from(injected, 'utf8');
-        res.writeHead(200, buildLanPageHeaders('text/html; charset=utf-8', outBuf.byteLength));
-        if (method === 'HEAD') res.end();
-        else res.end(outBuf);
-        return;
-      }
-
-      if (isTranspilableArtifactScript(rel)) {
-        const rawBuf = await readFile(resolved.absPath);
-        const compiled = await transformArtifactScriptAsync(rel, rawBuf.toString('utf8'));
-        const outBuf = compiled.ok ? Buffer.from(compiled.code, 'utf8') : rawBuf;
-        const ct = compiled.ok ? 'text/javascript; charset=utf-8' : lookupArtifactMime(rel);
-        res.writeHead(200, buildLanPageHeaders(ct, outBuf.byteLength));
-        if (method === 'HEAD') res.end();
-        else res.end(outBuf);
-        return;
-      }
-
-      res.writeHead(200, buildLanPageHeaders(lookupArtifactMime(rel), resolved.size));
-      if (method === 'HEAD') {
-        res.end();
-        return;
-      }
-      pipeline(createReadStream(resolved.absPath), res, (err) => {
-        if (err && !res.destroyed) {
-          res.destroy();
+        if (rel === ARTIFACT_PAGE_FILE) {
+          const rawHtml = await resolved.handle.readFile({ encoding: 'utf8' });
+          const injected = injectArtifactRuntime(rawHtml, {
+            artifactId: share.artifactId,
+            version: latest.n,
+            apiBase: '',
+            pageToken: '',
+            capabilities: {},
+            theme: 'dark',
+            readOnlyShare: true,
+          });
+          const outBuf = Buffer.from(injected, 'utf8');
+          res.writeHead(200, buildLanPageHeaders('text/html; charset=utf-8', outBuf.byteLength));
+          if (method === 'HEAD') res.end();
+          else res.end(outBuf);
+          return;
         }
-      });
-      return;
+
+        if (isTranspilableArtifactScript(rel)) {
+          const rawBuf = await resolved.handle.readFile();
+          const compiled = await transformArtifactScriptAsync(rel, rawBuf.toString('utf8'));
+          const outBuf = compiled.ok ? Buffer.from(compiled.code, 'utf8') : rawBuf;
+          const ct = compiled.ok ? 'text/javascript; charset=utf-8' : lookupArtifactMime(rel);
+          res.writeHead(200, buildLanPageHeaders(ct, outBuf.byteLength));
+          if (method === 'HEAD') res.end();
+          else res.end(outBuf);
+          return;
+        }
+
+        res.writeHead(200, buildLanPageHeaders(lookupArtifactMime(rel), resolved.size));
+        if (method === 'HEAD') {
+          res.end();
+          return;
+        }
+        const stream = resolved.handle.createReadStream({ autoClose: true });
+        streamOwnsHandle = true;
+        pipeline(stream, res, (err) => {
+          if (err && !res.destroyed) {
+            res.destroy();
+          }
+        });
+        return;
+      } finally {
+        if (!streamOwnsHandle) {
+          await resolved.handle.close().catch(() => {});
+        }
+      }
     }
 
     // 4. Viewer shell (`/<token>/`) and guest comments (`/<token>/comments`)

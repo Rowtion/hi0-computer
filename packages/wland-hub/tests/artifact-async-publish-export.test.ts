@@ -238,12 +238,19 @@ test('ArtifactStore mtime-checked meta.json cache avoids redundant reads and rel
     const freshStore = new ArtifactStore({ getSpaceDir: () => wsDir });
     let metaReads = 0;
     const origReadFile = fs.promises.readFile;
+    const origOpen = fs.promises.open;
     fs.promises.readFile = (async (...args: Parameters<typeof fs.promises.readFile>) => {
       if (String(args[0] ?? '').endsWith('meta.json')) {
         metaReads += 1;
       }
       return origReadFile(...args);
     }) as typeof fs.promises.readFile;
+    fs.promises.open = (async (...args: Parameters<typeof fs.promises.open>) => {
+      if (String(args[0] ?? '').endsWith('meta.json')) {
+        metaReads += 1;
+      }
+      return origOpen(...args);
+    }) as typeof fs.promises.open;
     syncBuiltinESMExports();
 
     try {
@@ -271,6 +278,7 @@ test('ArtifactStore mtime-checked meta.json cache avoids redundant reads and rel
       assert.equal(metaReads, 2);
     } finally {
       fs.promises.readFile = origReadFile;
+      fs.promises.open = origOpen;
       syncBuiltinESMExports();
     }
   } finally {
@@ -457,6 +465,7 @@ test('exportArtifactAsZipStream and exportArtifactAsStandaloneHtmlAsync run zero
     const origReadFileSync = fs.readFileSync;
     const origDeflateRawSync = zlib.deflateRawSync;
     const origPromisesReadFile = fs.promises.readFile;
+    const origPromisesOpen = fs.promises.open;
 
     fs.readFileSync = ((...args: Parameters<typeof fs.readFileSync>) => {
       syncReadCalls.push(String(args[0] ?? ''));
@@ -472,6 +481,12 @@ test('exportArtifactAsZipStream and exportArtifactAsStandaloneHtmlAsync run zero
       }
       return origPromisesReadFile(...args);
     }) as typeof fs.promises.readFile;
+    fs.promises.open = (async (...args: Parameters<typeof fs.promises.open>) => {
+      if (String(args[0] ?? '').endsWith('meta.json')) {
+        metaAsyncReads += 1;
+      }
+      return origPromisesOpen(...args);
+    }) as typeof fs.promises.open;
     syncBuiltinESMExports();
 
     let zipBuffer: Buffer;
@@ -488,6 +503,7 @@ test('exportArtifactAsZipStream and exportArtifactAsStandaloneHtmlAsync run zero
       fs.readFileSync = origReadFileSync;
       zlib.deflateRawSync = origDeflateRawSync;
       fs.promises.readFile = origPromisesReadFile;
+      fs.promises.open = origPromisesOpen;
       syncBuiltinESMExports();
     }
 

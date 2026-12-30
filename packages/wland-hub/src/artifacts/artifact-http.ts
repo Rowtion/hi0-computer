@@ -1,6 +1,6 @@
-import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { posix } from 'node:path';
+import { pipeline } from 'node:stream';
 import { lookupArtifactMime } from '@hi0/protocol/artifact-mime';
 import {
   createRequestAbortScope,
@@ -449,125 +449,133 @@ export class ArtifactHttpController {
       return;
     }
 
-    const resolved = await this.deps.store.resolveVersionFileAsync(ref.id, ref.version, relPath);
+    const resolved = await this.deps.store.openVersionFileAsync(ref.id, ref.version, relPath);
     if (!resolved.ok) {
       sendJsonResponse(res, 404, { ok: false, error: resolved.error });
       return;
     }
 
-    const previewOrigin = this.deps.getPreviewOrigin() ?? "'self'";
-    const extraAncestors = (this.deps.getAllowedFrameAncestors?.() ?? [])
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0 && !/[\r\n;'"<>]/.test(s));
-    const frameAncestors = ["'self'", 'http://127.0.0.1:*', 'http://localhost:*', ...extraAncestors].join(' ');
+    let streamOwnsHandle = false;
+    try {
+      const previewOrigin = this.deps.getPreviewOrigin() ?? "'self'";
+      const extraAncestors = (this.deps.getAllowedFrameAncestors?.() ?? [])
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0 && !/[\r\n;'"<>]/.test(s));
+      const frameAncestors = ["'self'", 'http://127.0.0.1:*', 'http://localhost:*', ...extraAncestors].join(' ');
 
-    const docOrigin = url.origin && url.origin !== 'null' ? url.origin : previewOrigin;
-    const originSrc = docOrigin === "'self'" ? "'self'" : `'self' ${docOrigin}`;
+      const docOrigin = url.origin && url.origin !== 'null' ? url.origin : previewOrigin;
+      const originSrc = docOrigin === "'self'" ? "'self'" : `'self' ${docOrigin}`;
 
-    const isHtml =
-      relPath === ARTIFACT_PAGE_FILE ||
-      lowerRel.endsWith('.html') ||
-      lowerRel.endsWith('.htm');
+      const isHtml =
+        relPath === ARTIFACT_PAGE_FILE ||
+        lowerRel.endsWith('.html') ||
+        lowerRel.endsWith('.htm');
 
-    const buildHeaders = (contentType: string, contentLength: number): Record<string, string> => {
-      const headers: Record<string, string> = {
-        'Content-Type': contentType,
-        'Content-Length': String(contentLength),
-        'X-Content-Type-Options': 'nosniff',
-        'Referrer-Policy': 'no-referrer',
-        'Cross-Origin-Resource-Policy': 'cross-origin',
-        'Access-Control-Allow-Origin': '*',
-        'Vary': 'Accept, Sec-Fetch-Mode',
-        'Cache-Control': ref.version ? 'public, max-age=31536000, immutable' : 'no-cache',
-        'ETag': `"${ref.id}-v${resolved.version.n}"`,
+      const buildHeaders = (contentType: string, contentLength: number): Record<string, string> => {
+        const headers: Record<string, string> = {
+          'Content-Type': contentType,
+          'Content-Length': String(contentLength),
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
+          'Cross-Origin-Resource-Policy': 'cross-origin',
+          'Access-Control-Allow-Origin': '*',
+          'Vary': 'Accept, Sec-Fetch-Mode',
+          'Cache-Control': ref.version ? 'public, max-age=31536000, immutable' : 'no-cache',
+          'ETag': `"${ref.id}-v${resolved.version.n}"`,
+        };
+        if (isActiveXmlOrSvgMimeType(contentType)) {
+          headers['Content-Security-Policy'] =
+            `default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src ${originSrc} data: blob:; font-src ${originSrc} data:; connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'; frame-ancestors ${frameAncestors}`;
+        } else if (extraAncestors.length > 0) {
+          headers['Content-Security-Policy'] = `frame-ancestors ${frameAncestors}`;
+        }
+        return headers;
       };
-      if (isActiveXmlOrSvgMimeType(contentType)) {
-        headers['Content-Security-Policy'] =
-          `default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src ${originSrc} data: blob:; font-src ${originSrc} data:; connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'; frame-ancestors ${frameAncestors}`;
-      } else if (extraAncestors.length > 0) {
-        headers['Content-Security-Policy'] = `frame-ancestors ${frameAncestors}`;
-      }
-      return headers;
-    };
 
-    if (isHtml) {
-      let htmlOut = await readFile(resolved.absPath, 'utf8');
-      // Embed Dual-Surface discovery link + non-executable Markdown reference on the entry page
-      if (relPath === ARTIFACT_PAGE_FILE && this.deps.getAgentReference) {
-        const resolvedRef = this.deps.getAgentReference(ref.id, resolved.version.n);
-        if (resolvedRef) {
-          htmlOut = injectAgentReferenceMetadataIntoHtml(htmlOut, {
-            referenceMd: resolvedRef.markdown,
-            referenceHref: `./${ARTIFACT_REFERENCE_FILE}`,
+      if (isHtml) {
+        let htmlOut = await resolved.handle.readFile({ encoding: 'utf8' });
+        // Embed Dual-Surface discovery link + non-executable Markdown reference on the entry page
+        if (relPath === ARTIFACT_PAGE_FILE && this.deps.getAgentReference) {
+          const resolvedRef = this.deps.getAgentReference(ref.id, resolved.version.n);
+          if (resolvedRef) {
+            htmlOut = injectAgentReferenceMetadataIntoHtml(htmlOut, {
+              referenceMd: resolvedRef.markdown,
+              referenceHref: `./${ARTIFACT_REFERENCE_FILE}`,
+            });
+          }
+        }
+        // Inject runtime + PageToken ONLY on document navigations (never cross-origin fetches!)
+        const fetchMode = String(req.headers['sec-fetch-mode'] ?? '').toLowerCase();
+        const isNavigate = !fetchMode || fetchMode === 'navigate';
+        if (isNavigate) {
+          const qTheme = url.searchParams.get('theme');
+          const effectiveTheme: 'dark' | 'light' =
+            qTheme === 'light' || qTheme === 'dark' ? qTheme : this.deps.getTheme();
+          const apiBase = `/a/${ref.version ? `${ref.id}@${ref.version}` : ref.id}/_api`;
+          htmlOut = injectArtifactRuntime(htmlOut, {
+            artifactId: ref.id,
+            version: resolved.version.n,
+            apiBase,
+            pageToken: this.deps.store.mintPageToken(ref.id),
+            capabilities: resolved.version.capabilities ?? {},
+            theme: effectiveTheme,
           });
         }
-      }
-      // Inject runtime + PageToken ONLY on document navigations (never cross-origin fetches!)
-      const fetchMode = String(req.headers['sec-fetch-mode'] ?? '').toLowerCase();
-      const isNavigate = !fetchMode || fetchMode === 'navigate';
-      if (isNavigate) {
-        const qTheme = url.searchParams.get('theme');
-        const effectiveTheme: 'dark' | 'light' =
-          qTheme === 'light' || qTheme === 'dark' ? qTheme : this.deps.getTheme();
-        const apiBase = `/a/${ref.version ? `${ref.id}@${ref.version}` : ref.id}/_api`;
-        htmlOut = injectArtifactRuntime(htmlOut, {
-          artifactId: ref.id,
-          version: resolved.version.n,
-          apiBase,
-          pageToken: this.deps.store.mintPageToken(ref.id),
-          capabilities: resolved.version.capabilities ?? {},
-          theme: effectiveTheme,
-        });
-      }
-      const payloadBuf = Buffer.from(htmlOut, 'utf8');
-      const headers = buildHeaders('text/html; charset=utf-8', payloadBuf.byteLength);
-      headers['Content-Security-Policy'] =
-        `default-src ${originSrc} data: blob:; script-src 'unsafe-inline' 'wasm-unsafe-eval' ${originSrc} blob:; worker-src ${originSrc} blob:; style-src 'unsafe-inline' ${originSrc}; img-src ${originSrc} data: blob:; font-src ${originSrc} data:; media-src ${originSrc} data: blob:; connect-src ${originSrc} data: blob:; object-src 'none'; base-uri 'self'; frame-ancestors ${frameAncestors}`;
-      headers['Permissions-Policy'] = 'fullscreen=*, autoplay=*, clipboard-write=*';
+        const payloadBuf = Buffer.from(htmlOut, 'utf8');
+        const headers = buildHeaders('text/html; charset=utf-8', payloadBuf.byteLength);
+        headers['Content-Security-Policy'] =
+          `default-src ${originSrc} data: blob:; script-src 'unsafe-inline' 'wasm-unsafe-eval' ${originSrc} blob:; worker-src ${originSrc} blob:; style-src 'unsafe-inline' ${originSrc}; img-src ${originSrc} data: blob:; font-src ${originSrc} data:; media-src ${originSrc} data: blob:; connect-src ${originSrc} data: blob:; object-src 'none'; base-uri 'self'; frame-ancestors ${frameAncestors}`;
+        headers['Permissions-Policy'] = 'fullscreen=*, autoplay=*, clipboard-write=*';
 
-      res.writeHead(200, headers);
-      if (method === 'HEAD') res.end();
-      else res.end(payloadBuf);
-      return;
-    }
+        res.writeHead(200, headers);
+        if (method === 'HEAD') res.end();
+        else res.end(payloadBuf);
+        return;
+      }
 
-    if (isTranspilableArtifactScript(relPath) && url.searchParams.get('raw') !== '1') {
-      const cacheKey = `${ref.id}@${resolved.version.n}:${relPath}`;
-      let payloadBuf = this.transpiledScriptCache.get(cacheKey);
-      if (payloadBuf) {
-        this.transpiledScriptCache.delete(cacheKey);
-        this.transpiledScriptCache.set(cacheKey, payloadBuf);
-      } else {
-        const sourceText = await readFile(resolved.absPath, 'utf8');
-        const compiled = await transformArtifactScriptAsync(relPath, sourceText);
-        if (!compiled.ok) {
-          sendJsonResponse(res, 422, { ok: false, error: compiled.error });
-          return;
+      if (isTranspilableArtifactScript(relPath) && url.searchParams.get('raw') !== '1') {
+        const cacheKey = `${ref.id}@${resolved.version.n}:${relPath}`;
+        let payloadBuf = this.transpiledScriptCache.get(cacheKey);
+        if (payloadBuf) {
+          this.transpiledScriptCache.delete(cacheKey);
+          this.transpiledScriptCache.set(cacheKey, payloadBuf);
+        } else {
+          const sourceText = await resolved.handle.readFile({ encoding: 'utf8' });
+          const compiled = await transformArtifactScriptAsync(relPath, sourceText);
+          if (!compiled.ok) {
+            sendJsonResponse(res, 422, { ok: false, error: compiled.error });
+            return;
+          }
+          payloadBuf = Buffer.from(compiled.code, 'utf8');
+          if (this.transpiledScriptCache.size >= 128) {
+            const oldestKey = this.transpiledScriptCache.keys().next().value;
+            if (oldestKey !== undefined) this.transpiledScriptCache.delete(oldestKey);
+          }
+          this.transpiledScriptCache.set(cacheKey, payloadBuf);
         }
-        payloadBuf = Buffer.from(compiled.code, 'utf8');
-        if (this.transpiledScriptCache.size >= 128) {
-          const oldestKey = this.transpiledScriptCache.keys().next().value;
-          if (oldestKey !== undefined) this.transpiledScriptCache.delete(oldestKey);
-        }
-        this.transpiledScriptCache.set(cacheKey, payloadBuf);
+        const headers = buildHeaders('text/javascript; charset=utf-8', payloadBuf.byteLength);
+        res.writeHead(200, headers);
+        if (method === 'HEAD') res.end();
+        else res.end(payloadBuf);
+        return;
       }
-      const headers = buildHeaders('text/javascript; charset=utf-8', payloadBuf.byteLength);
-      res.writeHead(200, headers);
-      if (method === 'HEAD') res.end();
-      else res.end(payloadBuf);
-      return;
-    }
 
-    const headers = buildHeaders(lookupArtifactMime(relPath), resolved.size);
-    const streamed = await pipeFileToResponse(resolved.absPath, res, {
-      method,
-      headers,
-    });
-    if (!streamed.ok) {
-      if (streamed.code === 'not_found') {
-        sendJsonResponse(res, 404, { ok: false, error: 'Artifact file not found' });
-      } else {
-        throw streamed.error;
+      const headers = buildHeaders(lookupArtifactMime(relPath), resolved.size);
+      res.writeHead(200, headers);
+      if (method === 'HEAD') {
+        res.end();
+        return;
+      }
+      const stream = resolved.handle.createReadStream({ autoClose: true });
+      streamOwnsHandle = true;
+      pipeline(stream, res, (err) => {
+        if (err && !res.destroyed) {
+          res.destroy();
+        }
+      });
+    } finally {
+      if (!streamOwnsHandle) {
+        await resolved.handle.close().catch(() => {});
       }
     }
   }
