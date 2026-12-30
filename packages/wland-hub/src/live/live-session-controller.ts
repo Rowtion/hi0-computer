@@ -2187,7 +2187,7 @@ export async function runLiveClientSession(
   };
 
   const notifySessionSystemText = (text: string): boolean => {
-    if (cleanedUp || !transport.connected) return false;
+    if (cleanedUp || !transport.canAcceptSystemEvents()) return false;
     return transport.notifySystemEvent(text);
   };
 
@@ -3594,13 +3594,18 @@ export async function runLiveClientSession(
     if (msgType === 'webrtc.offer' && typeof parsed.offerSdp === 'string' && parsed.offerSdp) {
       if (!webrtcActiveMode) return;
       const msgEpoch = parseHandshakeEpoch(parsed.handshakeEpoch);
+      let epochAdvanced = false;
       if (msgEpoch !== null) {
         if (msgEpoch < webrtcHandshakeEpoch) return;
         if (msgEpoch > webrtcHandshakeEpoch) {
           webrtcHandshakeEpoch = transport.syncWebRtcHandshakeEpoch(msgEpoch);
+          epochAdvanced = true;
         }
       } else if (webrtcHandshakeEpoch === 0) {
         webrtcHandshakeEpoch = transport.advanceWebRtcHandshakeEpoch('webrtc_offer_init');
+      }
+      if (epochAdvanced) {
+        transport.suspendWebRtcDataChannelBridge();
       }
       const activeEpoch = webrtcHandshakeEpoch;
       const offerSdp = parsed.offerSdp;

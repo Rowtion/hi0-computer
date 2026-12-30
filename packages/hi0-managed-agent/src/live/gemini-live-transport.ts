@@ -663,6 +663,11 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       : this.ws?.readyState === WS_OPEN_STATE;
   }
 
+  /** True when the transport can accept mid-session system events (connected or renegotiating WebRTC). */
+  canAcceptSystemEvents(): boolean {
+    return !this.isTearingDown() && (this.connected || this.isWebRtcRenegotiatingState());
+  }
+
   get capabilities(): LiveVoiceTransportCapabilities {
     return getLiveVoiceTransportCapabilities(this.activeModel);
   }
@@ -1384,7 +1389,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
 
     this.flushWebRtcRenegotiationQueue(sendJson);
 
-    if (options?.emitReady !== false && this.attachedOptions?.sessionId) {
+    if (options?.emitReady !== false && this.isConnectedState() && this.attachedOptions?.sessionId) {
       this.emit({
         type: 'audio.ready',
         sessionId: this.attachedOptions.sessionId,
@@ -1395,6 +1400,15 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     }
     this.drainPendingVoiceSwitch();
     this.maybeRunPendingBootstrapExitSwap();
+  }
+
+  /** Detaches the active WebRTC DataChannel bridge and enters renegotiating state while preserving queued events. */
+  suspendWebRtcDataChannelBridge(): void {
+    if (this.isTearingDown() || this.activeTransportKind !== 'webrtc') {
+      return;
+    }
+    this.externalEventSender = null;
+    this.lifecycleState = 'connecting';
   }
 
   /** Resets WebRTC bridge state silently (e.g. before falling back to WebSocket transport). */
@@ -1443,12 +1457,17 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     );
   }
 
-  private enqueueWebRtcRenegotiationEvent(
-    payload: Record<string, unknown>,
+  private shiftPendingWebRtcEvent(): void {
+    const removed = this.pendingWebRtcEvents.shift();
+    if (!removed) return;
+    this.pendingWebRtcEventBytes = Math.max(0, this.pendingWebRtcEventBytes - removed.byteLength);
+  }
+
+  private enqueueBudgetedWebRtcRenegotiationEvent(
+    budgeted: { payload: Record<string, unknown>; byteLength: number },
     interactionId: string | null = this.interactionId,
   ): boolean {
-    const budgeted = budgetWebRtcPayload(payload, this.webrtcMaxMessageBytes);
-    if (!budgeted || budgeted.byteLength > MAX_WEBRTC_RENEGOTIATION_QUEUE_BYTES) {
+    if (budgeted.byteLength > MAX_WEBRTC_RENEGOTIATION_QUEUE_BYTES) {
       return false;
     }
     while (
@@ -1468,6 +1487,45 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     return true;
   }
 
+  private sendOrQueueWebRtcPayload(
+    payload: Record<string, unknown>,
+    interactionId: string | null = this.interactionId,
+  ): boolean {
+    if (this.isTearingDown() || this.activeTransportKind !== 'webrtc') {
+      return false;
+    }
+    const budgeted = budgetWebRtcPayload(payload, this.webrtcMaxMessageBytes);
+    if (!budgeted) {
+      return false;
+    }
+    if (this.isConnectedState() && this.externalEventSender) {
+      const sender = this.externalEventSender;
+      let sent = false;
+      try {
+        sent = sender(budgeted.payload);
+      } catch {
+        sent = false;
+      }
+      if (sent) {
+        return true;
+      }
+      if (this.isTearingDown() || this.activeTransportKind !== 'webrtc') {
+        return false;
+      }
+      if (this.externalEventSender === sender) {
+        this.suspendWebRtcDataChannelBridge();
+      }
+      if (interactionId && this.interactionId && this.interactionId !== interactionId) {
+        return false;
+      }
+      return this.enqueueBudgetedWebRtcRenegotiationEvent(budgeted, interactionId);
+    }
+    if (this.isWebRtcRenegotiatingState()) {
+      return this.enqueueBudgetedWebRtcRenegotiationEvent(budgeted, interactionId);
+    }
+    return false;
+  }
+
   private emitBudgetedWebRtcPayload(
     payload: Record<string, unknown>,
     sender: (p: Record<string, unknown>) => boolean = this.externalEventSender!,
@@ -1482,10 +1540,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
   private flushWebRtcRenegotiationQueue(
     sender: (payload: Record<string, unknown>) => boolean,
   ): void {
-    if (this.pendingWebRtcEvents.length === 0) return;
-    const queued = this.pendingWebRtcEvents.splice(0, this.pendingWebRtcEvents.length);
-    this.pendingWebRtcEventBytes = 0;
-    for (const item of queued) {
+    while (this.pendingWebRtcEvents.length > 0) {
       if (
         this.isTearingDown() ||
         this.activeTransportKind !== 'webrtc' ||
@@ -1493,13 +1548,34 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       ) {
         return;
       }
+      const item = this.pendingWebRtcEvents[0]!;
       if (item.interactionId && this.interactionId && item.interactionId !== this.interactionId) {
+        this.shiftPendingWebRtcEvent();
         continue;
       }
+      const budgeted = budgetWebRtcPayload(item.payload, this.webrtcMaxMessageBytes);
+      if (!budgeted) {
+        this.shiftPendingWebRtcEvent();
+        continue;
+      }
+      let sent = false;
       try {
-        this.emitBudgetedWebRtcPayload(item.payload, sender);
+        sent = sender(budgeted.payload);
       } catch {
-        // Ignore send races on DataChannel close
+        sent = false;
+      }
+      if (!sent) {
+        if (
+          !this.isTearingDown() &&
+          this.activeTransportKind === 'webrtc' &&
+          this.externalEventSender === sender
+        ) {
+          this.suspendWebRtcDataChannelBridge();
+        }
+        return;
+      }
+      if (this.pendingWebRtcEvents[0] === item) {
+        this.shiftPendingWebRtcEvent();
       }
     }
   }
@@ -2286,15 +2362,11 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
 
     try {
       if (this.activeTransportKind === 'webrtc') {
-        if (this.isConnectedState() && this.externalEventSender) {
+        const accepted = this.sendOrQueueWebRtcPayload(payload);
+        if (accepted) {
           this.hasSessionActivity = true;
-          return this.emitBudgetedWebRtcPayload(payload);
         }
-        if (this.isWebRtcRenegotiatingState()) {
-          this.hasSessionActivity = true;
-          return this.enqueueWebRtcRenegotiationEvent(payload);
-        }
-        return false;
+        return accepted;
       }
       if (!this.connected || !this.ws || this.ws.readyState !== WS_OPEN_STATE) {
         return false;
@@ -2359,7 +2431,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
    */
   notifySystemEvent(text: string, options?: { immediate?: boolean }): boolean {
     const clean = redactSecrets(text).replace(/\s+/g, ' ').trim();
-    if (!clean || this.isTearingDown() || !this.connected) {
+    if (!clean || !this.canAcceptSystemEvents()) {
       return false;
     }
     const sessionId = this.attachedOptions?.sessionId ?? '';
@@ -2874,17 +2946,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
           is_error: isError,
           result: serialized,
         };
-        if (this.isConnectedState() && this.externalEventSender) {
-          try {
-            this.emitBudgetedWebRtcPayload(functionResultPayload);
-          } catch {
-            // Ignore send races on DataChannel close
-          }
-          return;
-        }
-        if (this.isWebRtcRenegotiatingState()) {
-          this.enqueueWebRtcRenegotiationEvent(functionResultPayload, callInteractionId);
-        }
+        this.sendOrQueueWebRtcPayload(functionResultPayload, callInteractionId);
         return;
       }
 

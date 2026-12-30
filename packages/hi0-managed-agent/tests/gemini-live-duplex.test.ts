@@ -6694,4 +6694,472 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     assert.equal(renegotiates[0]!.voice, 'Puck');
     await transport.detach();
   });
+
+  it('queues function_result and mid-session input when externalEventSender returns false or throws, without queuing oversized payloads', async () => {
+    const fetchMock: typeof fetch = async () =>
+      new Response(JSON.stringify({ id: 'int_fail_queue_1', status: 'idle' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    let resolveTool1!: (val: Record<string, unknown>) => void;
+    let resolveTool2!: (val: Record<string, unknown>) => void;
+    let observeCall = 0;
+
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-1',
+      fetchImpl: fetchMock,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeFailQueueKey',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+      workerBridge: {
+        dispatchOrSteer: async () => ({
+          accepted: true,
+          sessionId: 'msess_fail_queue',
+          action: 'dispatched' as const,
+          status: 'running',
+        }),
+        stopWorker: async () => ({
+          stopped: false,
+          sessionId: 'msess_fail_queue',
+          status: 'idle',
+        }),
+        uiObserve: () => {
+          observeCall += 1;
+          return new Promise<Record<string, unknown>>((resolve) => {
+            if (observeCall === 1) resolveTool1 = resolve;
+            else resolveTool2 = resolve;
+          });
+        },
+      },
+    });
+    cleanups.push(() => transport.detach());
+
+    await transport.prepareWebRtcInteraction(
+      { sessionId: 'msess_fail_queue', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_fail_queue', isRunning: false, recentMessages: [] }),
+    );
+
+    // 1. Sender returns false (e.g., epoch mismatch) during executeToolCall -> detaches stale sender and queues function_result
+    let senderShouldFail = false;
+    const dc1Sent: Array<Record<string, unknown>> = [];
+    transport.attachWebRtcDataChannelBridge((payload) => {
+      if (senderShouldFail) return false;
+      dc1Sent.push(payload);
+      return true;
+    });
+
+    transport.handleExternalUpstreamEvent({
+      event_type: 'function_call',
+      call_id: 'call_epoch_shift_1',
+      name: 'ui_observe',
+      arguments: { query: 'first' },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    senderShouldFail = true;
+    resolveTool1({ ok: true, step: 'after_epoch_shift' });
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(dc1Sent.length, 0);
+    assert.equal(transport.connected, false);
+    assert.equal(transport.state, 'connecting');
+    assert.equal(transport.canAcceptSystemEvents(), true);
+
+    // Next bridge attach flushes queued function_result
+    const dc2Sent: Array<Record<string, unknown>> = [];
+    let senderShouldThrow = false;
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        if (senderShouldThrow) throw new Error('DataChannel closing');
+        dc2Sent.push(payload);
+        return true;
+      },
+      { emitReady: false },
+    );
+    assert.equal(dc2Sent.length, 1);
+    assert.equal(dc2Sent[0]?.event_type, 'function_result');
+    assert.equal(dc2Sent[0]?.call_id, 'call_epoch_shift_1');
+
+    // 2. Sender throws during executeToolCall and sendMidSessionInput -> detaches sender and queues both
+    transport.handleExternalUpstreamEvent({
+      event_type: 'function_call',
+      call_id: 'call_throw_2',
+      name: 'ui_observe',
+      arguments: { query: 'second' },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    senderShouldThrow = true;
+    resolveTool2({ ok: true, step: 'after_throw' });
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(transport.connected, false);
+    assert.equal(transport.state, 'connecting');
+    assert.equal(transport.sendMidSessionInput('Queued after throw', 'queue'), true);
+
+    const dc3Sent: Array<Record<string, unknown>> = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        dc3Sent.push(payload);
+        return true;
+      },
+      { emitReady: false },
+    );
+    assert.equal(dc3Sent.length, 2);
+    assert.equal(dc3Sent[0]?.event_type, 'function_result');
+    assert.equal(dc3Sent[0]?.call_id, 'call_throw_2');
+    assert.equal(dc3Sent[1]?.event_type, 'input');
+
+    // 3. Oversized payload failing budgetWebRtcPayload must NOT detach sender or enqueue
+    // Force a tiny maxMessageSize where an uncompactable custom payload fails budget validation
+    const dc4Sent: Array<Record<string, unknown>> = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        dc4Sent.push(payload);
+        return true;
+      },
+      { emitReady: false, maxMessageSize: 1_024 },
+    );
+    const oversizedUncompactable = (
+      transport as unknown as {
+        sendOrQueueWebRtcPayload: (p: Record<string, unknown>) => boolean;
+        pendingWebRtcEvents: unknown[];
+      }
+    ).sendOrQueueWebRtcPayload({
+      event_type: 'custom.oversized',
+      blob: 'X'.repeat(2_048),
+    });
+    assert.equal(oversizedUncompactable, false);
+    assert.equal(transport.connected, true, 'Oversized payload must not detach healthy sender');
+    assert.equal(
+      (transport as unknown as { pendingWebRtcEvents: unknown[] }).pendingWebRtcEvents.length,
+      0,
+      'Oversized payload must not be enqueued',
+    );
+
+    // 4. suspendWebRtcDataChannelBridge() detaches bridge and preserves queued items; resetWebRtcBridgeOnly clears them
+    transport.suspendWebRtcDataChannelBridge();
+    assert.equal(transport.connected, false);
+    assert.equal(transport.state, 'connecting');
+    assert.equal(transport.canAcceptSystemEvents(), true);
+    assert.equal(transport.sendMidSessionInput('Preserved across suspend', 'queue'), true);
+    transport.suspendWebRtcDataChannelBridge(); // idempotent
+    assert.equal(
+      (transport as unknown as { pendingWebRtcEvents: unknown[] }).pendingWebRtcEvents.length,
+      1,
+    );
+
+    transport.resetWebRtcBridgeOnly();
+    assert.equal(transport.canAcceptSystemEvents(), false);
+    assert.equal(
+      (transport as unknown as { pendingWebRtcEvents: unknown[] }).pendingWebRtcEvents.length,
+      0,
+    );
+    await transport.detach();
+  });
+
+  it('preserves unsent items and exact pendingWebRtcEventBytes when flushWebRtcRenegotiationQueue hits false, throw, or sender swap, and skips superseded interactionId items', async () => {
+    const fetchMock: typeof fetch = async () =>
+      new Response(JSON.stringify({ id: 'int_flush_safe_1', status: 'idle' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-1',
+      fetchImpl: fetchMock,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeFlushSafeKey',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+    });
+    cleanups.push(() => transport.detach());
+
+    const internals = transport as unknown as {
+      pendingWebRtcEvents: Array<{
+        payload: Record<string, unknown>;
+        byteLength: number;
+        interactionId: string | null;
+      }>;
+      pendingWebRtcEventBytes: number;
+    };
+
+    const assertExactByteCount = () => {
+      const expected = internals.pendingWebRtcEvents.reduce((sum, item) => sum + item.byteLength, 0);
+      assert.equal(
+        internals.pendingWebRtcEventBytes,
+        expected,
+        'pendingWebRtcEventBytes must exactly match sum of remaining queued items',
+      );
+    };
+
+    await transport.prepareWebRtcInteraction(
+      { sessionId: 'msess_flush_safe', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_flush_safe', isRunning: false, recentMessages: [] }),
+    );
+    transport.attachWebRtcDataChannelBridge(() => true);
+
+    // 1. False return on item 1 -> items 1 and 2 remain with exact byte count and flush on next attach
+    transport.suspendWebRtcDataChannelBridge();
+    assert.equal(transport.sendMidSessionInput('msg-0', 'queue'), true);
+    assert.equal(transport.sendMidSessionInput('msg-1', 'queue'), true);
+    assert.equal(transport.sendMidSessionInput('msg-2', 'queue'), true);
+    assert.equal(internals.pendingWebRtcEvents.length, 3);
+    assertExactByteCount();
+
+    const sentBeforeFalse: string[] = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        const text = (payload.content as Array<{ text: string }>)[0]?.text ?? '';
+        if (text === 'msg-1') return false;
+        sentBeforeFalse.push(text);
+        return true;
+      },
+      { emitReady: false },
+    );
+    assert.deepEqual(sentBeforeFalse, ['msg-0']);
+    assert.equal(internals.pendingWebRtcEvents.length, 2);
+    assertExactByteCount();
+    assert.equal(transport.connected, false);
+    assert.equal(transport.state, 'connecting');
+
+    const sentAfterFalse: string[] = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        sentAfterFalse.push((payload.content as Array<{ text: string }>)[0]?.text ?? '');
+        return true;
+      },
+      { emitReady: false },
+    );
+    assert.deepEqual(sentAfterFalse, ['msg-1', 'msg-2']);
+    assert.equal(internals.pendingWebRtcEvents.length, 0);
+    assert.equal(internals.pendingWebRtcEventBytes, 0);
+
+    // 2. Thrown error on item 1 -> items 1 and 2 remain with exact byte count and flush on next attach
+    transport.suspendWebRtcDataChannelBridge();
+    assert.equal(transport.sendMidSessionInput('throw-0', 'queue'), true);
+    assert.equal(transport.sendMidSessionInput('throw-1', 'queue'), true);
+    assert.equal(transport.sendMidSessionInput('throw-2', 'queue'), true);
+
+    const sentBeforeThrow: string[] = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        const text = (payload.content as Array<{ text: string }>)[0]?.text ?? '';
+        if (text === 'throw-1') throw new Error('DC send failed');
+        sentBeforeThrow.push(text);
+        return true;
+      },
+      { emitReady: false },
+    );
+    assert.deepEqual(sentBeforeThrow, ['throw-0']);
+    assert.equal(internals.pendingWebRtcEvents.length, 2);
+    assertExactByteCount();
+
+    const sentAfterThrow: string[] = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        sentAfterThrow.push((payload.content as Array<{ text: string }>)[0]?.text ?? '');
+        return true;
+      },
+      { emitReady: false },
+    );
+    assert.deepEqual(sentAfterThrow, ['throw-1', 'throw-2']);
+    assert.equal(internals.pendingWebRtcEvents.length, 0);
+    assert.equal(internals.pendingWebRtcEventBytes, 0);
+
+    // 3. Sender swap mid-flush -> unsent items remain with exact byte count and flush on next attach
+    transport.suspendWebRtcDataChannelBridge();
+    assert.equal(transport.sendMidSessionInput('swap-0', 'queue'), true);
+    assert.equal(transport.sendMidSessionInput('swap-1', 'queue'), true);
+    assert.equal(transport.sendMidSessionInput('swap-2', 'queue'), true);
+
+    const sentBeforeSwap: string[] = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        const text = (payload.content as Array<{ text: string }>)[0]?.text ?? '';
+        sentBeforeSwap.push(text);
+        if (text === 'swap-0') {
+          transport.suspendWebRtcDataChannelBridge();
+        }
+        return true;
+      },
+      { emitReady: false },
+    );
+    assert.deepEqual(sentBeforeSwap, ['swap-0']);
+    assert.equal(internals.pendingWebRtcEvents.length, 2);
+    assertExactByteCount();
+
+    // 4. Superseded interactionId items are skipped while active interactionId items replay in FIFO order
+    const stalePayload = {
+      event_type: 'input',
+      content: [{ type: 'text', text: 'stale-interaction-msg' }],
+      mode: 'queue',
+    };
+    const staleBytes = Buffer.byteLength(JSON.stringify(stalePayload), 'utf8');
+    internals.pendingWebRtcEvents.unshift({
+      payload: stalePayload,
+      byteLength: staleBytes,
+      interactionId: 'int_superseded_0',
+    });
+    internals.pendingWebRtcEventBytes += staleBytes;
+    assertExactByteCount();
+
+    const sentAfterSwap: string[] = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        sentAfterSwap.push((payload.content as Array<{ text: string }>)[0]?.text ?? '');
+        return true;
+      },
+      { emitReady: false },
+    );
+    assert.deepEqual(sentAfterSwap, ['swap-1', 'swap-2']);
+    assert.equal(internals.pendingWebRtcEvents.length, 0);
+    assert.equal(internals.pendingWebRtcEventBytes, 0);
+
+    await transport.detach();
+  });
+
+  it('accepts notifySystemEvent during requires_reconnection, bootstrap exit, and voice switch, recording milestones and flushing on reconnect while preserving duplex-1 fallback', async () => {
+    let createSeq = 0;
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/interactions') && init?.method === 'POST') {
+        createSeq += 1;
+        return new Response(JSON.stringify({ id: `int_sys_ev_${createSeq}`, status: 'idle' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ error: { message: 'unexpected' } }), { status: 404 });
+    };
+
+    const milestones: string[] = [];
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-1',
+      bootstrapMode: true,
+      bootstrapLocale: 'en',
+      fetchImpl: fetchMock,
+      onMilestone: (m) => milestones.push(m.summary),
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeSysEvKey',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+    });
+    cleanups.push(() => transport.detach());
+
+    await transport.prepareWebRtcInteraction(
+      { sessionId: 'msess_sys_ev', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_sys_ev', isRunning: false, recentMessages: [] }),
+    );
+    transport.attachWebRtcDataChannelBridge(() => true);
+
+    // 1. During interaction.requires_reconnection
+    transport.handleExternalUpstreamEvent({ event_type: 'interaction.requires_reconnection' });
+    assert.equal(transport.connected, false);
+    assert.equal(transport.canAcceptSystemEvents(), true);
+    assert.equal(transport.notifySystemEvent('[Worker] Build completed during reconnect'), true);
+    assert.ok(milestones.includes('[Worker] Build completed during reconnect'));
+
+    const flushedAfterReconnect: Array<Record<string, unknown>> = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        flushedAfterReconnect.push(payload);
+        return true;
+      },
+      { emitReady: false },
+    );
+    assert.equal(flushedAfterReconnect.length, 1);
+    assert.equal(flushedAfterReconnect[0]?.event_type, 'input');
+    assert.equal(
+      (flushedAfterReconnect[0]?.content as Array<{ text: string }>)[0]?.text,
+      '[Worker] Build completed during reconnect',
+    );
+
+    // 2. During bootstrap exit renegotiation window
+    const exited = await transport.exitBootstrapMode();
+    assert.equal(exited, true);
+    assert.equal(transport.connected, false);
+    assert.equal(transport.canAcceptSystemEvents(), true);
+    assert.equal(transport.notifySystemEvent('[Bootstrap] User typed during exit'), true);
+    assert.ok(milestones.includes('[Bootstrap] User typed during exit'));
+
+    const flushedAfterBootstrap: Array<Record<string, unknown>> = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        flushedAfterBootstrap.push(payload);
+        return true;
+      },
+      { emitReady: false },
+    );
+    assert.equal(flushedAfterBootstrap.length, 1);
+    assert.equal(
+      (flushedAfterBootstrap[0]?.content as Array<{ text: string }>)[0]?.text,
+      '[Bootstrap] User typed during exit',
+    );
+
+    // 3. During voice switch renegotiation window
+    const switched = await transport.switchVoice('Puck', { announce: false });
+    assert.equal(switched, true);
+    assert.equal(transport.connected, false);
+    assert.equal(transport.canAcceptSystemEvents(), true);
+    assert.equal(transport.notifySystemEvent('[VoiceSwitch] Worker milestone arrived', { immediate: true }), true);
+    assert.ok(milestones.includes('[VoiceSwitch] Worker milestone arrived'));
+
+    const flushedAfterVoiceSwitch: Array<Record<string, unknown>> = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        flushedAfterVoiceSwitch.push(payload);
+        return true;
+      },
+      { emitReady: false },
+    );
+    assert.equal(flushedAfterVoiceSwitch.length, 1);
+    assert.equal(flushedAfterVoiceSwitch[0]?.mode, 'immediate');
+    assert.equal(
+      (flushedAfterVoiceSwitch[0]?.content as Array<{ text: string }>)[0]?.text,
+      '[VoiceSwitch] Worker milestone arrived',
+    );
+
+    await transport.detach();
+
+    // 4. gemini-live-duplex-1 still records milestones/piggybacks without emitting illegal input frames
+    const duplexMilestones: string[] = [];
+    const duplexTransport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-duplex-1',
+      fetchImpl: fetchMock,
+      onMilestone: (m) => duplexMilestones.push(m.summary),
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeDuplexSysEvKey',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+    });
+    cleanups.push(() => duplexTransport.detach());
+
+    await duplexTransport.prepareWebRtcInteraction(
+      { sessionId: 'msess_duplex_sys_ev', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_duplex_sys_ev', isRunning: false, recentMessages: [] }),
+    );
+    duplexTransport.attachWebRtcDataChannelBridge(() => true);
+    duplexTransport.handleExternalUpstreamEvent({ event_type: 'interaction.requires_reconnection' });
+    assert.equal(duplexTransport.notifySystemEvent('[Duplex] Background task done'), true);
+    assert.ok(duplexMilestones.includes('[Duplex] Background task done'));
+
+    const duplexSent: Array<Record<string, unknown>> = [];
+    duplexTransport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        duplexSent.push(payload);
+        return true;
+      },
+      { emitReady: false },
+    );
+    assert.equal(
+      duplexSent.some((p) => p.event_type === 'input'),
+      false,
+      'gemini-live-duplex-1 must never emit illegal mid-session input frames on reconnect',
+    );
+
+    await duplexTransport.detach();
+  });
 });
