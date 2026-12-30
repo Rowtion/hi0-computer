@@ -296,7 +296,7 @@
   position: fixed;
   left: 72px;
   right: 72px;
-  z-index: var(--z-voice-subtitles, 4258);
+  z-index: var(--z-overlay-subtitles, 4550);
   pointer-events: none;
   display: flex;
   justify-content: center;
@@ -495,9 +495,15 @@
 }
 
 @media (max-width: 760px) {
-  .hi0-spirit-text-receipt {
+  .hi0-spirit-text-receipt,
+  .hi0-spirit-text-receipt[data-companion-open='true'][data-companion-side='right'],
+  .hi0-spirit-text-receipt[data-companion-open='true'][data-companion-side='left'] {
     left: 24px;
     right: 24px;
+  }
+
+  .hi0-spirit-text-receipt[data-companion-open='true'] {
+    z-index: var(--z-overlay-subtitles, 4550);
   }
 
   .hi0-spirit-text-receipt__close {

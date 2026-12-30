@@ -2750,3 +2750,45 @@ test('DesktopToastLayer, SpiritOrbDock, and managed-stage.css scope dark-obsidia
     );
   }
 });
+
+test('managed-stage.css aligns .hi0-spirit-text-receipt z-index token and <=760px companion overrides with live subtitles', () => {
+  const stageCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
+    'utf8',
+  );
+
+  assert.doesNotMatch(
+    stageCss,
+    /--z-voice-subtitles/,
+    'managed-stage.css must not reference the undefined --z-voice-subtitles token',
+  );
+
+  const baseReceiptBlock = stageCss.match(/\.hi0-spirit-text-receipt\s*\{([^}]*)\}/);
+  assert.ok(baseReceiptBlock, 'managed-stage.css must define .hi0-spirit-text-receipt');
+  assert.match(
+    baseReceiptBlock[1],
+    /z-index:\s*var\(--z-overlay-subtitles,\s*4550\);/,
+    '.hi0-spirit-text-receipt must use var(--z-overlay-subtitles, 4550)',
+  );
+
+  const narrowMediaMatch = stageCss.match(
+    /@media\s*\(max-width:\s*760px\)\s*\{[\s\S]*?\.hi0-spirit-text-receipt__close\s*\{[^}]*\}\s*\}/,
+  );
+  assert.ok(
+    narrowMediaMatch,
+    'managed-stage.css must define @media (max-width: 760px) block for .hi0-spirit-text-receipt',
+  );
+  const narrowMediaBlock = narrowMediaMatch[0];
+
+  assert.match(
+    narrowMediaBlock,
+    /\.hi0-spirit-text-receipt,\s*\.hi0-spirit-text-receipt\[data-companion-open='true'\]\[data-companion-side='right'\],\s*\.hi0-spirit-text-receipt\[data-companion-open='true'\]\[data-companion-side='left'\]\s*\{[^}]*left:\s*24px;[^}]*right:\s*24px;/s,
+    '@media (max-width: 760px) must override both right and left companion-open side insets at (0,3,0) specificity',
+  );
+  assert.match(
+    narrowMediaBlock,
+    /\.hi0-spirit-text-receipt\[data-companion-open='true'\]\s*\{[^}]*z-index:\s*var\(--z-overlay-subtitles,\s*4550\);/s,
+    '@media (max-width: 760px) must restore companion-open z-index to var(--z-overlay-subtitles, 4550)',
+  );
+});
+
