@@ -379,12 +379,11 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
   let slotAncestors = null;
   let shadowRootsWithSlots = null;
   let labelDescendants = null;
-  let svgPxRe = null;
+  const svgPxRe = /^\\s*(\\d+(?:\\.\\d+)?)\\s*(?:px)?\\s*$/i;
   if (queryNeedle) {
     slotAncestors = new Set();
     shadowRootsWithSlots = new Set();
     labelDescendants = new Set();
-    svgPxRe = /^\\s*(\\d+(?:\\.\\d+)?)\\s*(?:px)?\\s*$/i;
     const hasShadowRootCtor = typeof ShadowRoot === 'function';
     for (const scope of scopes) {
       const root = scope.root;
@@ -431,26 +430,26 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
     const oy = entry.offsetY;
     const tag = el.tagName.toLowerCase();
     if (tag === 'option') continue;
+    // Explicit-size SVG icon fast-path: skip SVGs whose numeric pixel HTML width/height
+    // attributes are strictly below the 80x50 chart threshold when no inline style exists.
+    // Narrow boundary: an external CSS stylesheet overriding small explicit HTML width/height
+    // attributes on a chart <svg> to >=80x50 without an inline style will be skipped here.
+    if (tag === 'svg' && !el.hasAttribute('style')) {
+      const wAttr = el.getAttribute('width');
+      const hAttr = el.getAttribute('height');
+      if (wAttr && hAttr) {
+        const wm = svgPxRe.exec(wAttr);
+        const hm = svgPxRe.exec(hAttr);
+        if (wm && hm) {
+          const sw = parseFloat(wm[1]);
+          const sh = parseFloat(hm[1]);
+          if (sw > 0 && sh > 0 && (sw < 80 || sh < 50)) continue;
+        }
+      }
+    }
     let inputType;
     let role;
     if (queryNeedle) {
-      // Explicit-size SVG icon fast-path: skip SVGs whose numeric pixel HTML width/height
-      // attributes are strictly below the 80x50 chart threshold when no inline style exists.
-      // Narrow boundary: an external CSS stylesheet overriding small explicit HTML width/height
-      // attributes on a chart <svg> to >=80x50 without an inline style will be skipped here.
-      if (tag === 'svg' && !el.hasAttribute('style')) {
-        const wAttr = el.getAttribute('width');
-        const hAttr = el.getAttribute('height');
-        if (wAttr && hAttr) {
-          const wm = svgPxRe.exec(wAttr);
-          const hm = svgPxRe.exec(hAttr);
-          if (wm && hm) {
-            const sw = parseFloat(wm[1]);
-            const sh = parseFloat(hm[1]);
-            if (sw > 0 && sh > 0 && (sw < 80 || sh < 50)) continue;
-          }
-        }
-      }
       inputType = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : undefined;
       role = resolveDomRole(el, tag, inputType);
       const rawAriaLabel = el.getAttribute('aria-label');

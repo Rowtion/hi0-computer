@@ -4154,9 +4154,10 @@ test('OBSERVE_EXPRESSION scope-indexed slot/label sets and explicit-size SVG fas
     getComputedStyle: topDoc.defaultView!.getComputedStyle,
   };
 
-  // Unqueried observe pays zero extra cost: no label or slot scope queries
+  // Unqueried observe pays zero extra cost: no label or slot scope queries and zero small-SVG rect reads
   const unqueried = runObserveInProcess(topDoc, fakeWindow, 's-unq', 60, '');
   assert.ok(unqueried.nodes.length > 0);
+  assert.equal(smallSvgRectReads, 0);
   assert.equal(lightLabelQueryAllCalls, 0);
   assert.equal(lightSlotQueryAllCalls, 0);
 
@@ -4273,4 +4274,23 @@ test('regression: queried OBSERVE_EXPRESSION performs zero per-candidate closest
   assert.ok(preFilterBlock.includes('labelDescendants.has(el)'));
   assert.ok(preFilterBlock.includes('slotAncestors.has(el)'));
   assert.ok(preFilterBlock.includes('shadowRootsWithSlots.has(el.shadowRoot)'));
+});
+
+test('regression: unfiltered OBSERVE_EXPRESSION skips small explicit-size <svg> rect reads while preserving charts', () => {
+  const topDoc = makeFakeRoot({});
+  let smallSvgRectReads = 0, nextTop = 10;
+  const mkSvg = (attrs: Record<string, string>, w: number, h: number, track = false) =>
+    makeFakeEl({ tagName: 'svg', attrs, textContent: '', rect: { left: 10, top: (nextTop += 140), width: w, height: h }, ...(track ? { onRectRead: () => { smallSvgRectReads += 1; } } : {}), ownerDocument: topDoc });
+  const candidates = [
+    mkSvg({ width: '16', height: '16' }, 16, 16, true), mkSvg({ width: '24px', height: '24px' }, 24, 24, true), mkSvg({ width: '120', height: '40' }, 120, 40, true),
+    mkSvg({ width: '240', height: '120', 'aria-label': 'Large Chart' }, 240, 120),
+    mkSvg({ 'aria-label': 'CSS Chart' }, 240, 120),
+    mkSvg({ width: '100%', height: '200', 'aria-label': 'Pct Chart' }, 240, 120),
+    mkSvg({ width: '16', height: '16', style: 'width: 240px; height: 120px;', 'aria-label': 'Inline Style Chart' }, 240, 120),
+  ];
+  topDoc.querySelectorAll = (sel: string) => (sel === '*' || sel === 'p,span,div,li,td,th,label,h4,h5,h6' || sel === 'label' || sel === 'slot' ? [] : candidates);
+  const res = runObserveInProcess(topDoc, { innerWidth: 1280, innerHeight: 800, getComputedStyle: topDoc.defaultView!.getComputedStyle }, 's-unq-svg', 60, '');
+  assert.equal(smallSvgRectReads, 0);
+  assert.deepEqual(res.nodes.map((n) => n.name), ['Large Chart', 'CSS Chart', 'Pct Chart', 'Inline Style Chart']);
+  assert.ok(OBSERVE_EXPRESSION.indexOf("if (tag === 'svg' && !el.hasAttribute('style'))") < OBSERVE_EXPRESSION.indexOf('if (queryNeedle) {\n      inputType ='));
 });
