@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import { connect as netConnect, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { WebSocketServer } from 'ws';
+import { WebSocket, WebSocketServer } from 'ws';
 import {
   HostEgressProxy,
   isChromeHousekeepingHost,
@@ -3852,6 +3853,386 @@ test('HostBrowserManager isolates tab ownership, prevents background desktops fr
     // Switching viewer focus to Desktop B activates Desktop B's tab cleanly
     await mgr.setViewerFocusOwner('session:sess-b');
     assert.equal(mgr.getStatus().activeTabId, tidB);
+  } finally {
+    await mgr.stop();
+    await new Promise<void>((r) => wss.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('HostBrowserManager.stop() mid-doStart() awaits startup settlement and terminates launched browser handle', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-hb-stop-mid-start-'));
+  const profileDir = join(root, 'profile');
+  const downloadsDir = join(root, 'space', 'downloads');
+  mkdirSync(profileDir, { recursive: true });
+  mkdirSync(downloadsDir, { recursive: true });
+
+  let resolveLaunch: (() => void) | null = null;
+  let launchedAlive = true;
+  const stopGraceCalls: Array<number | undefined> = [];
+  let launchEntered = false;
+
+  const mgr = new HostBrowserManager({
+    profileDir,
+    downloadsDir,
+    spaceDir: join(root, 'space'),
+    egressBrowserPort: 19999,
+    binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+    launchImpl: async (opts) => {
+      launchEntered = true;
+      await new Promise<void>((resolve) => {
+        resolveLaunch = resolve;
+      });
+      return {
+        binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+        pid: 42001,
+        wsUrl: 'ws://127.0.0.1:1',
+        debugPort: 1,
+        profileDir: opts.profileDir,
+        process: {} as unknown as import('node:child_process').ChildProcess,
+        isAlive: () => launchedAlive,
+        stop: async (graceMs?: number) => {
+          stopGraceCalls.push(graceMs);
+          launchedAlive = false;
+        },
+        onExit: () => () => undefined,
+      };
+    },
+  });
+
+  try {
+    const startPromise = mgr.ensureStarted();
+    const waitDeadline = Date.now() + 1_000;
+    while (!launchEntered && Date.now() < waitDeadline) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(launchEntered, true, 'doStart() should reach launchImpl');
+
+    let stopSettled = false;
+    const stopPromise = mgr.stop(200).then(() => {
+      stopSettled = true;
+    });
+
+    // stop() must wait for in-flight doStart() to settle before returning
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(stopSettled, false, 'stop() must wait for active startPromise settlement');
+
+    // Release launchImpl -> doStart() must detect stale generation, stop launched handle, and reject
+    (resolveLaunch as (() => void) | null)?.();
+
+    await assert.rejects(startPromise, /stopped during startup/i);
+    await stopPromise;
+
+    assert.equal(stopSettled, true);
+    assert.equal(launchedAlive, false, 'Launched browser handle must be terminated');
+    assert.deepEqual(stopGraceCalls, [200], 'Aborted startup must terminate launched handle with stop() graceMs');
+    assert.equal(mgr.isRunning(), false);
+    assert.equal(mgr.getStatus().pid, null);
+  } finally {
+    await mgr.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('HostBrowserManager.stop() bounds hung Page.stopScreencast and Browser.close so browser.stop() runs within 500ms', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-hb-bounded-stop-'));
+  const profileDir = join(root, 'profile');
+  const downloadsDir = join(root, 'space', 'downloads');
+  mkdirSync(profileDir, { recursive: true });
+  mkdirSync(downloadsDir, { recursive: true });
+
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((resolve) => wss.once('listening', () => resolve()));
+  const cdpPort = (wss.address() as AddressInfo).port;
+
+  let stopScreencastReceived = false;
+  let browserCloseReceived = false;
+  let launchedAlive = true;
+  let browserStopCalledAt = 0;
+  const stopGraceCalls: Array<number | undefined> = [];
+
+  wss.on('connection', (ws) => {
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString()) as { id: number; method: string; sessionId?: string };
+      if (msg.method === 'Target.getTargets') {
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: { targetInfos: [{ targetId: 'T1', type: 'page', title: 'Page', url: 'https://example.com/' }] },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'Target.attachToTarget') {
+        ws.send(JSON.stringify({ id: msg.id, result: { sessionId: 'S1' } }));
+        return;
+      }
+      if (msg.method === 'Page.stopScreencast') {
+        stopScreencastReceived = true;
+        // Intentionally hang — never reply
+        return;
+      }
+      if (msg.method === 'Browser.close') {
+        browserCloseReceived = true;
+        // Intentionally hang — never reply
+        return;
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+
+  const mgr = new HostBrowserManager({
+    profileDir,
+    downloadsDir,
+    spaceDir: join(root, 'space'),
+    egressBrowserPort: 19999,
+    binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+    launchImpl: async (opts) => ({
+      binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+      pid: 42002,
+      wsUrl: `ws://127.0.0.1:${cdpPort}`,
+      debugPort: cdpPort,
+      profileDir: opts.profileDir,
+      process: {} as unknown as import('node:child_process').ChildProcess,
+      isAlive: () => launchedAlive,
+      stop: async (graceMs?: number) => {
+        browserStopCalledAt = Date.now();
+        stopGraceCalls.push(graceMs);
+        launchedAlive = false;
+      },
+      onExit: () => () => undefined,
+    }),
+  });
+
+  try {
+    // Subscribe frames so screencastSessionId is active during stop()
+    const unsub = mgr.subscribeFrames(() => undefined);
+    await mgr.ensureStarted();
+    assert.equal(mgr.isRunning(), true);
+
+    const stopStartedAt = Date.now();
+    await mgr.stop(200);
+    const totalElapsedMs = Date.now() - stopStartedAt;
+    const elapsedToBrowserStopMs = browserStopCalledAt - stopStartedAt;
+
+    unsub();
+    assert.equal(stopScreencastReceived, true, 'stop() should attempt Page.stopScreencast');
+    assert.equal(browserCloseReceived, false, 'Hung Page.stopScreencast should exhaust shared 150ms budget and skip Browser.close');
+    assert.equal(launchedAlive, false);
+    assert.deepEqual(stopGraceCalls, [200]);
+    assert.ok(
+      elapsedToBrowserStopMs < 500,
+      `browser.stop() must be invoked well before 500ms step budget (took ${elapsedToBrowserStopMs}ms)`,
+    );
+    assert.ok(
+      totalElapsedMs < 500,
+      `stop() with hung CDP teardown must complete within 500ms (took ${totalElapsedMs}ms)`,
+    );
+  } finally {
+    await mgr.stop();
+    await new Promise<void>((r) => wss.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('HostBrowserManager terminates stale browser on unexpected CDP WebSocket close before next ensureStarted()', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-hb-unexpected-close-'));
+  const profileDir = join(root, 'profile');
+  const downloadsDir = join(root, 'space', 'downloads');
+  mkdirSync(profileDir, { recursive: true });
+  mkdirSync(downloadsDir, { recursive: true });
+
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((resolve) => wss.once('listening', () => resolve()));
+  const cdpPort = (wss.address() as AddressInfo).port;
+
+  const serverSockets: WebSocket[] = [];
+  wss.on('connection', (ws) => {
+    serverSockets.push(ws);
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString()) as { id: number; method: string };
+      if (msg.method === 'Target.getTargets') {
+        ws.send(
+          JSON.stringify({
+            id: msg.id,
+            result: { targetInfos: [{ targetId: 'T1', type: 'page', title: 'Page', url: 'https://example.com/' }] },
+          }),
+        );
+        return;
+      }
+      if (msg.method === 'Target.attachToTarget') {
+        ws.send(JSON.stringify({ id: msg.id, result: { sessionId: 'S1' } }));
+        return;
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+
+  let launchCount = 0;
+  let firstBrowserStopped = false;
+  let releaseFirstBrowserStop: (() => void) | null = null;
+  let secondLaunchStartedBeforeFirstStopFinished = false;
+  const aliveByPid = new Map<number, boolean>();
+
+  const mgr = new HostBrowserManager({
+    profileDir,
+    downloadsDir,
+    spaceDir: join(root, 'space'),
+    egressBrowserPort: 19999,
+    binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+    launchImpl: async (opts) => {
+      launchCount += 1;
+      const pid = 42100 + launchCount;
+      if (launchCount === 2 && !firstBrowserStopped) {
+        secondLaunchStartedBeforeFirstStopFinished = true;
+      }
+      aliveByPid.set(pid, true);
+      return {
+        binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+        pid,
+        wsUrl: `ws://127.0.0.1:${cdpPort}`,
+        debugPort: cdpPort,
+        profileDir: opts.profileDir,
+        process: {} as unknown as import('node:child_process').ChildProcess,
+        isAlive: () => aliveByPid.get(pid) === true,
+        stop: async () => {
+          if (pid === 42101) {
+            await new Promise<void>((resolve) => {
+              releaseFirstBrowserStop = resolve;
+            });
+            firstBrowserStopped = true;
+          }
+          aliveByPid.set(pid, false);
+        },
+        onExit: () => () => undefined,
+      };
+    },
+  });
+
+  try {
+    await mgr.ensureStarted();
+    assert.equal(launchCount, 1);
+    assert.equal(mgr.isRunning(), true);
+    assert.equal(mgr.getStatus().pid, 42101);
+
+    // Server abruptly closes CDP WebSocket while Chromium process is still alive
+    serverSockets[0]!.close(1011, 'unexpected drop');
+
+    const waitDeadline = Date.now() + 1_000;
+    while (!releaseFirstBrowserStop && Date.now() < waitDeadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.ok(releaseFirstBrowserStop, 'Unexpected WebSocket close must immediately trigger browser.stop()');
+    assert.equal(mgr.isRunning(), false);
+    assert.equal(mgr.getStatus().pid, null, 'this.browser must be cleared immediately on unexpected close');
+
+    // Calling ensureStarted() right away must wait until the stale browser finishes stopping
+    const relaunchPromise = mgr.ensureStarted();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(launchCount, 1, 'ensureStarted() must not spawn a second browser while stale browser is still terminating');
+
+    (releaseFirstBrowserStop as () => void)();
+    await relaunchPromise;
+
+    assert.equal(secondLaunchStartedBeforeFirstStopFinished, false);
+    assert.equal(firstBrowserStopped, true);
+    assert.equal(aliveByPid.get(42101), false);
+    assert.equal(launchCount, 2);
+    assert.equal(mgr.isRunning(), true);
+    assert.equal(mgr.getStatus().pid, 42102);
+  } finally {
+    await mgr.stop();
+    await new Promise<void>((r) => wss.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('HostBrowserManager.connectWebSocket() rejects pre-open close without error, cleans up listeners, and clears startPromise', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-hb-preopen-close-'));
+  const profileDir = join(root, 'profile');
+  const downloadsDir = join(root, 'space', 'downloads');
+  mkdirSync(profileDir, { recursive: true });
+  mkdirSync(downloadsDir, { recursive: true });
+
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((resolve) => wss.once('listening', () => resolve()));
+  const cdpPort = (wss.address() as AddressInfo).port;
+
+  wss.on('connection', (ws) => {
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString()) as { id: number; method: string };
+      if (msg.method === 'Target.getTargets') {
+        ws.send(JSON.stringify({ id: msg.id, result: { targetInfos: [] } }));
+        return;
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+
+  let wsAttempt = 0;
+  let fakeWs: EventEmitter | null = null;
+  let launchCount = 0;
+  const stoppedPids: number[] = [];
+
+  const mgr = new HostBrowserManager({
+    profileDir,
+    downloadsDir,
+    spaceDir: join(root, 'space'),
+    egressBrowserPort: 19999,
+    binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+    launchImpl: async (opts) => {
+      launchCount += 1;
+      const pid = 42200 + launchCount;
+      let alive = true;
+      return {
+        binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+        pid,
+        wsUrl: `ws://127.0.0.1:${cdpPort}`,
+        debugPort: cdpPort,
+        profileDir: opts.profileDir,
+        process: {} as unknown as import('node:child_process').ChildProcess,
+        isAlive: () => alive,
+        stop: async () => {
+          alive = false;
+          stoppedPids.push(pid);
+        },
+        onExit: () => () => undefined,
+      };
+    },
+    webSocketFactory: (wsUrl, wsOptions) => {
+      wsAttempt += 1;
+      if (wsAttempt === 1) {
+        const emitter = new EventEmitter();
+        fakeWs = emitter;
+        (emitter as unknown as { readyState: number; close: () => void }).readyState = WebSocket.CONNECTING;
+        (emitter as unknown as { close: () => void }).close = () => undefined;
+        // Emit close before open with NO error event
+        setTimeout(() => {
+          emitter.emit('close', 1006, Buffer.from('handshake closed'));
+        }, 15);
+        return emitter as unknown as WebSocket;
+      }
+      return new WebSocket(wsUrl, wsOptions);
+    },
+  });
+
+  try {
+    await assert.rejects(
+      mgr.ensureStarted(),
+      /CDP WebSocket closed before open.*code=1006.*handshake closed/,
+    );
+    assert.ok(fakeWs);
+    const settledEmitter = fakeWs as EventEmitter;
+    assert.equal(settledEmitter.listenerCount('open'), 0, 'open startup listener must be removed on close');
+    assert.equal(settledEmitter.listenerCount('close'), 0, 'close startup listener must be removed on close');
+    assert.deepEqual(stoppedPids, [42201], 'Failed startup must stop the launched browser handle');
+    assert.equal(mgr.isRunning(), false);
+
+    // Subsequent ensureStarted() must not be wedged by a stale startPromise and should succeed
+    await mgr.ensureStarted();
+    assert.equal(launchCount, 2);
+    assert.equal(mgr.isRunning(), true);
+    assert.equal(mgr.getStatus().pid, 42202);
   } finally {
     await mgr.stop();
     await new Promise<void>((r) => wss.close(() => r()));

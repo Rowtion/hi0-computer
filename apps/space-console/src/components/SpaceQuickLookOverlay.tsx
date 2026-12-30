@@ -1451,7 +1451,30 @@ function SpaceQuickLookOverlayBody({
                             )}
                           />
                         ) : (
-                          <div className="hi0-md-view">{renderMarkdownDocument(docState.text)}</div>
+                          <div className="hi0-md-view">
+                            {renderMarkdownDocument(docState.text, {
+                              resolveImageSrc: (rawSrc) => {
+                                if (/^(https?:|data:image\/)/i.test(rawSrc)) return rawSrc;
+                                const cleaned = rawSrc.split(/[?#]/)[0]?.trim() ?? '';
+                                if (!cleaned || cleaned.includes('..')) return null;
+                                let workspaceRel = cleaned;
+                                if (cleaned.startsWith('/workspace/')) {
+                                  workspaceRel = cleaned.slice('/workspace/'.length);
+                                } else if (cleaned.startsWith('/')) {
+                                  workspaceRel = cleaned.slice(1);
+                                } else {
+                                  const parentDir = activeMeta.rel.includes('/')
+                                    ? activeMeta.rel.slice(0, activeMeta.rel.lastIndexOf('/'))
+                                    : '';
+                                  const relNoDot = cleaned.replace(/^\.\//, '');
+                                  workspaceRel = parentDir ? `${parentDir}/${relNoDot}` : relNoDot;
+                                }
+                                return appendViewerTokenToUrl(
+                                  `/api/space/file?path=${encodeURIComponent(normalizeWorkspaceRel(workspaceRel))}`,
+                                );
+                              },
+                            })}
+                          </div>
                         )
                       ) : activeMeta.kind === 'code' && docState.text ? (
                         <pre className="hi0-ql-code">
@@ -1637,7 +1660,7 @@ function SpaceQuickLookOverlayBody({
             <DialogContent
               title={t('quickLook.deleteDialogTitle')}
               description={t('quickLook.deleteDialogDescription', { name: activeMeta.title })}
-              closeLabel={t('common.cancel')}
+              closeLabel={t('common.close')}
             >
               {deleteError ? (
                 <p className="hi0-ql-delete-error" role="alert">

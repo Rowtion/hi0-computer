@@ -12,35 +12,85 @@ export interface ManagedPromptContext {
   extraInstructions?: string;
 }
 
-const managedPromptOverlayStorage = new AsyncLocalStorage<string>();
+interface ManagedPromptOverlayEntry {
+  resolvedValue?: string;
+  settled: boolean;
+  promise: Promise<string | undefined>;
+}
+
+const managedPromptOverlayStorage = new AsyncLocalStorage<ManagedPromptOverlayEntry>();
 
 /**
  * Attaches a request-scoped dynamic prompt overlay (such as recent cross-channel
  * Live Voice <-> Text IM turns or active browser page snapshots) for the duration
  * of `fn`, with full concurrency isolation across sessions and tests.
  *
+ * Accepts either a pre-resolved string or an in-flight Promise so callers can
+ * overlap overlay construction with provider/driver setup without blocking turn entry.
+ *
  * NOTE: The overlay is read by `ManagedFxDriver` and attached to the per-turn user
  * prompt (`<hi0_turn_context>`) rather than `system_instruction`, preserving static
  * prompt prefix KV-cache hit rates across turns.
  */
 export function runWithManagedPromptOverlay<T>(
-  overlay: string | undefined,
+  overlay: string | undefined | PromiseLike<string | undefined>,
   fn: () => T,
 ): T {
-  const clean = overlay?.trim();
-  if (!clean) {
-    return fn();
+  if (overlay === undefined || typeof overlay === 'string') {
+    const clean = overlay?.trim();
+    if (!clean) {
+      return fn();
+    }
+    const entry: ManagedPromptOverlayEntry = {
+      resolvedValue: clean,
+      settled: true,
+      promise: Promise.resolve(clean),
+    };
+    return managedPromptOverlayStorage.run(entry, fn);
   }
-  return managedPromptOverlayStorage.run(clean, fn);
+
+  const entry: ManagedPromptOverlayEntry = {
+    resolvedValue: undefined,
+    settled: false,
+    promise: Promise.resolve(overlay)
+      .then((value) => {
+        const clean = typeof value === 'string' ? value.trim() : '';
+        entry.resolvedValue = clean || undefined;
+        entry.settled = true;
+        return entry.resolvedValue;
+      })
+      .catch(() => {
+        entry.resolvedValue = undefined;
+        entry.settled = true;
+        return undefined;
+      }),
+  };
+  return managedPromptOverlayStorage.run(entry, fn);
 }
 
 /**
  * Returns the active request-scoped dynamic turn overlay attached via
- * `runWithManagedPromptOverlay`, if any.
+ * `runWithManagedPromptOverlay`, if already resolved.
  */
 export function getActiveManagedPromptOverlay(): string | undefined {
-  const dynamicOverlay = managedPromptOverlayStorage.getStore()?.trim();
-  return dynamicOverlay || undefined;
+  const entry = managedPromptOverlayStorage.getStore();
+  if (!entry?.settled) {
+    return undefined;
+  }
+  return entry.resolvedValue || undefined;
+}
+
+/**
+ * Resolves the active request-scoped dynamic turn overlay attached via
+ * `runWithManagedPromptOverlay`, awaiting an in-flight overlay promise if needed.
+ * Never rejects; returns `undefined` if no overlay is attached or resolution fails.
+ */
+export function resolveActiveManagedPromptOverlay(): Promise<string | undefined> {
+  const entry = managedPromptOverlayStorage.getStore();
+  if (!entry) {
+    return Promise.resolve(undefined);
+  }
+  return entry.promise;
 }
 
 /**

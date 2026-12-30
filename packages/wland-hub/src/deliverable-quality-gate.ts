@@ -29,6 +29,7 @@ export interface OffscreenPageVerificationResult {
   webglAvailable?: boolean;
   measuredFps?: number;
   screenshotBase64?: string;
+  screenshotMimeType?: 'image/jpeg' | 'image/png';
   extraScreenshotsBase64?: string[];
   actionResults?: OffscreenPageActionResult[];
   reason?: string;

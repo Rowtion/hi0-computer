@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import test from 'node:test';
 import vm from 'node:vm';
 import {
@@ -7,8 +8,11 @@ import {
   listArtifactLibs,
   listVirtualEsmArtifactLibs,
   readArtifactLib,
+  shutdownArtifactJsxWorker,
   transformArtifactScript,
+  transformArtifactScriptAsync,
   wrapStandaloneReactArtifact,
+  wrapStandaloneReactArtifactAsync,
 } from '../src/artifacts/index.js';
 
 test('offline artifact libraries resolve cleanly, guard traversal, and ship zero Magpie alias trailers', () => {
@@ -363,4 +367,186 @@ test('evicts least-recently-used entries rather than FIFO across more than 256 c
     callsAfterFill + 2,
     'Unaccessed entry 1 must be evicted before promoted entry 0',
   );
+});
+
+test('transformArtifactScriptAsync and wrapStandaloneReactArtifactAsync match sync output and recover cleanly after worker errors or teardown', async () => {
+  try {
+    const cases = [
+      {
+        file: 'AsyncCounter.tsx',
+        src: `
+import React, { useState } from 'react';
+import { Sparkles } from 'lucide-react';
+interface CounterProps { start: number; }
+export default function AsyncCounter({ start = 3 }: CounterProps) {
+  const [count, setCount] = useState<number>(start);
+  return <button onClick={() => setCount(count + 1)}><Sparkles size={14} /> Async: {count}</button>;
+}
+`,
+      },
+      {
+        file: 'AsyncCard.jsx',
+        src: `export default function AsyncCard() { return <article className="card">Worker JSX</article>; }`,
+      },
+      {
+        file: 'AsyncUtil.ts',
+        src: `export function multiply(a: number, b: number): number { return a * b; }`,
+      },
+    ];
+
+    // Compile via async worker first (cold miss) and compare against sync compilation on a distinct cache key
+    for (const c of cases) {
+      const asyncRes = await transformArtifactScriptAsync(c.file, c.src);
+      assert.equal(asyncRes.ok, true, `Expected async compile of ${c.file} to succeed`);
+      // Use a distinct filename extension-preserving variant only for sync comparison via comment-free check:
+      // Compare against sync on identical source (note: cache hit would match too, so verify sync with a fresh suffix or compare structure)
+      const syncFresh = transformArtifactScript(c.file, `${c.src}\n`);
+      assert.equal(syncFresh.ok, true);
+      if (asyncRes.ok && syncFresh.ok) {
+        assert.equal(asyncRes.code.trim(), syncFresh.code.trim());
+      }
+    }
+
+    // Wrap standalone React artifact async and verify exact HTML parity with sync
+    const wrapSource = `
+import React from 'react';
+export default function AsyncWrappedDemo() {
+  return <main><h1>Async Wrapped</h1></main>;
+}
+`;
+    const asyncWrapped = await wrapStandaloneReactArtifactAsync({
+      filename: 'AsyncWrappedDemo.tsx',
+      source: wrapSource,
+      title: 'Async Wrapped Title',
+      theme: 'light',
+    });
+    const syncWrapped = wrapStandaloneReactArtifact({
+      filename: 'AsyncWrappedDemo.tsx',
+      source: wrapSource,
+      title: 'Async Wrapped Title',
+      theme: 'light',
+    });
+    assert.deepEqual(asyncWrapped, syncWrapped);
+
+    // Syntax error inside worker resets VM context and returns structured error; next compile succeeds
+    const brokenAsync = await transformArtifactScriptAsync(
+      'AsyncBroken.tsx',
+      'export default function AsyncBroken( { return <div />; }',
+    );
+    assert.equal(brokenAsync.ok, false);
+    if (!brokenAsync.ok) {
+      assert.match(brokenAsync.error, /^JSX\/TSX compile error in AsyncBroken\.tsx:/);
+    }
+
+    const recoveredAsync = await transformArtifactScriptAsync(
+      'AsyncRecovered.tsx',
+      'export default function AsyncRecovered() { return <span>recovered-ok</span>; }',
+    );
+    assert.equal(recoveredAsync.ok, true);
+    if (recoveredAsync.ok) {
+      assert.match(recoveredAsync.code, /recovered-ok/);
+    }
+
+    // Unexpected worker teardown while a job is in flight returns structured { ok: false, error }
+    // and subsequent compiles cleanly respawn the worker.
+    const bigSrc =
+      'export default function TearDownTarget() {\n' +
+      Array.from({ length: 1200 }, (_, i) => `  const v${i}: number = ${i};`).join('\n') +
+      '\n  return <div>{v0}</div>;\n}\n';
+    const inflightPromise = transformArtifactScriptAsync('TeardownInflight.tsx', bigSrc);
+    shutdownArtifactJsxWorker();
+    const teardownRes = await inflightPromise;
+    assert.equal(teardownRes.ok, false);
+    if (!teardownRes.ok) {
+      assert.match(teardownRes.error, /^JSX\/TSX compile error in TeardownInflight\.tsx:/);
+    }
+
+    const afterTeardown = await transformArtifactScriptAsync(
+      'AfterTeardown.tsx',
+      'export default function AfterTeardown() { return <div>respawned</div>; }',
+    );
+    assert.equal(afterTeardown.ok, true);
+    if (afterTeardown.ok) {
+      assert.match(afterTeardown.code, /respawned/);
+    }
+  } finally {
+    shutdownArtifactJsxWorker();
+  }
+});
+
+function buildSizedTsxSource(targetBytes: number, tag: string): string {
+  const header = `import React from 'react';\ninterface Row_${tag} { id: number; label: string; }\nexport default function Bench_${tag}() {\n  const rows: Row_${tag}[] = [\n`;
+  const footer = `  ];\n  return <section data-tag="${tag}">{rows.map((r) => <div key={r.id}><span>{r.label}</span></div>)}</section>;\n}\n`;
+  const rows: string[] = [];
+  let len = header.length + footer.length;
+  let i = 0;
+  while (len < targetBytes) {
+    const line = `    { id: ${i}, label: "${tag}-item-${i}-payload-data" },\n`;
+    rows.push(line);
+    len += line.length;
+    i += 1;
+  }
+  return header + rows.join('') + footer;
+}
+
+test('Benchmark: async worker JSX compilation keeps main-thread event-loop delay low on cold start and 50 KiB to 1 MiB TSX', async () => {
+  try {
+    // Ensure cold worker startup (including gunzipSync + VM init inside worker)
+    shutdownArtifactJsxWorker();
+
+    const asyncSmall = buildSizedTsxSource(50 * 1024, 'async_50k');
+    const asyncLarge = buildSizedTsxSource(1024 * 1024, 'async_1m');
+    const syncSmall = buildSizedTsxSource(50 * 1024, 'sync_50k');
+    const syncLarge = buildSizedTsxSource(1024 * 1024, 'sync_1m');
+
+    // Measure async worker path (cold 50 KiB + warm 1 MiB)
+    const asyncMonitor = monitorEventLoopDelay({ resolution: 1 });
+    asyncMonitor.enable();
+    const asyncTick = setInterval(() => undefined, 2);
+    await new Promise((r) => setTimeout(r, 10));
+
+    const asyncResSmall = await transformArtifactScriptAsync('BenchAsync50k.tsx', asyncSmall);
+    const asyncResLarge = await transformArtifactScriptAsync('BenchAsync1m.tsx', asyncLarge);
+    assert.equal(asyncResSmall.ok, true);
+    assert.equal(asyncResLarge.ok, true);
+
+    await new Promise((r) => setTimeout(r, 15));
+    clearInterval(asyncTick);
+    asyncMonitor.disable();
+    const asyncP99Ms = asyncMonitor.percentile(99) / 1e6;
+    const asyncMaxMs = asyncMonitor.max / 1e6;
+
+    // Measure synchronous main-thread baseline (50 KiB + 1 MiB)
+    const syncMonitor = monitorEventLoopDelay({ resolution: 1 });
+    syncMonitor.enable();
+    const syncTick = setInterval(() => undefined, 2);
+    await new Promise((r) => setTimeout(r, 10));
+
+    const syncResSmall = transformArtifactScript('BenchSync50k.tsx', syncSmall);
+    const syncResLarge = transformArtifactScript('BenchSync1m.tsx', syncLarge);
+    assert.equal(syncResSmall.ok, true);
+    assert.equal(syncResLarge.ok, true);
+
+    await new Promise((r) => setTimeout(r, 15));
+    clearInterval(syncTick);
+    syncMonitor.disable();
+    const syncP99Ms = syncMonitor.percentile(99) / 1e6;
+    const syncMaxMs = syncMonitor.max / 1e6;
+
+    console.log(
+      `[bench] JSX compile (cold 50 KiB + 1 MiB TSX): sync p99=${syncP99Ms.toFixed(1)}ms max=${syncMaxMs.toFixed(1)}ms | async p99=${asyncP99Ms.toFixed(1)}ms max=${asyncMaxMs.toFixed(1)}ms`,
+    );
+
+    const maxAsyncP99Ms = process.platform === 'win32' ? 60 : 25;
+    assert.ok(
+      asyncP99Ms < maxAsyncP99Ms,
+      `Expected async JSX p99 event-loop lag < ${maxAsyncP99Ms}ms, got ${asyncP99Ms.toFixed(2)}ms (sync p99=${syncP99Ms.toFixed(2)}ms, max=${syncMaxMs.toFixed(2)}ms)`,
+    );
+    assert.ok(
+      asyncMaxMs < syncMaxMs,
+      `Expected async JSX max lag (${asyncMaxMs.toFixed(2)}ms) to improve over sync max lag (${syncMaxMs.toFixed(2)}ms)`,
+    );
+  } finally {
+    shutdownArtifactJsxWorker();
+  }
 });

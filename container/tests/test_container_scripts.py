@@ -1,5 +1,6 @@
 import base64
 import contextlib
+import errno
 import io
 import json
 import os
@@ -22,7 +23,7 @@ from hi0_guest import boot_setup
 CONTAINERFILE = os.path.join(CONTAINER_DIR, "Containerfile")
 ENTRYPOINT_SH = os.path.join(CONTAINER_DIR, "entrypoint.sh")
 BOOT_SETUP_PY = os.path.join(CONTAINER_DIR, "hi0_guest", "boot_setup.py")
-FIREWALL_SH = os.path.join(CONTAINER_DIR, "firewall.sh")
+FIREWALL_PY = os.path.join(CONTAINER_DIR, "firewall.py")
 PROFILE_SH = os.path.join(CONTAINER_DIR, "configs", "hi0-profile.sh")
 GTK3_INI = os.path.join(CONTAINER_DIR, "configs", "gtk-settings.ini")
 GTK4_INI = os.path.join(CONTAINER_DIR, "configs", "gtk-4.0-settings.ini")
@@ -203,7 +204,9 @@ class TestContainerScriptsHardening(unittest.TestCase):
 
         # Required runtime files still copied, hi0-app linked, bookmarks seeded, and bytecode precompiled
         self.assertIn("'file:///host Host Workspace'", content)
-        copy_scripts = "COPY guest_launcher.py hi0_app.py /usr/local/lib/hi0/"
+        copy_scripts = (
+            "COPY guest_launcher.py hi0_app.py firewall.py /usr/local/lib/hi0/"
+        )
         copy_pkg = "COPY hi0_guest /usr/local/lib/hi0/hi0_guest"
         compile_cmd = "python3 -m compileall -q /usr/local/lib/hi0"
         self.assertIn(copy_scripts, content)
@@ -339,7 +342,7 @@ class TestContainerScriptsHardening(unittest.TestCase):
             text = f.read()
         with open(BOOT_SETUP_PY, encoding="utf-8") as f:
             boot_text = f.read()
-        with open(FIREWALL_SH, encoding="utf-8") as f:
+        with open(FIREWALL_PY, encoding="utf-8") as f:
             fw_text = f.read()
 
         # Removed dead items
@@ -356,10 +359,12 @@ class TestContainerScriptsHardening(unittest.TestCase):
                 dead, text, f"Dead reference still in entrypoint.sh: {dead}"
             )
 
-        # Thin entrypoint wrapper: one python3 -I boot_setup call, --refresh-if-changed firewall call,
+        # Thin entrypoint wrapper: two python3 -I calls (synchronous boot_setup.main() and
+        # detached WSL2 ensure_wsl_ldconfig() helper), --refresh-if-changed firewall call,
         # zero su calls, zero per-path shell fork helpers, and no duplicate proxy env Python block
-        self.assertEqual(text.count("python3 -I"), 1)
+        self.assertEqual(text.count("python3 -I"), 2)
         self.assertIn("import boot_setup; boot_setup.main()", text)
+        self.assertIn("import boot_setup; boot_setup.ensure_wsl_ldconfig()", text)
         self.assertIn("/usr/local/bin/hi0-firewall.sh --refresh-if-changed", text)
         self.assertNotIn("su -s /bin/sh", text)
         self.assertNotIn("safe_mkdir()", text)
@@ -387,7 +392,7 @@ class TestContainerScriptsHardening(unittest.TestCase):
         self.assertIn("export PYTHONUSERBASE=/opt/hi0-apps/user/python", text)
         self.assertIn("/opt/hi0-apps/user/python/bin", text)
 
-        # Proxy propagation owned by firewall.sh and sourced in /run/hi0-gui-session.sh
+        # Proxy propagation owned by firewall.py and sourced in /run/hi0-gui-session.sh
         self.assertIn("/run/hi0-proxy.env", text)
         self.assertIn("HI0_EGRESS_PROXY_URL", fw_text)
         self.assertIn("/etc/environment", fw_text)
@@ -1047,81 +1052,92 @@ class TestContainerScriptsHardening(unittest.TestCase):
             with open(victim, encoding="utf-8") as vf:
                 self.assertEqual(vf.read(), "DO_NOT_TOUCH")
 
-    def test_boot_setup_main_overlaps_and_joins_ldconfig_thread(self) -> None:
-        # Case A: ldconfig runs on a worker thread overlapping setup_wsl_mounts and is joined
-        main_tid = threading.get_ident()
-        ld_started = threading.Event()
-        allow_ld_finish = threading.Event()
-        ld_finished = threading.Event()
-        ld_thread_ids: list[int] = []
-        overlapped = False
-
-        def _fake_ldconfig() -> bool:
-            ld_thread_ids.append(threading.get_ident())
-            ld_started.set()
-            allow_ld_finish.wait(timeout=5.0)
-            time.sleep(0.03)
-            ld_finished.set()
-            return True
-
-        def _fake_mounts() -> None:
-            nonlocal overlapped
-            overlapped = ld_started.wait(timeout=5.0)
-            allow_ld_finish.set()
-
+    def test_boot_setup_main_skips_ldconfig_and_entrypoint_detaches_it(self) -> None:
+        # boot_setup.main() must not invoke ensure_wsl_ldconfig() or expose join timeout knobs
+        self.assertFalse(hasattr(boot_setup, "_LDCONFIG_JOIN_TIMEOUT_SEC"))
         with (
+            mock.patch.object(boot_setup, "ensure_wsl_ldconfig") as mock_ldconfig,
+            mock.patch.object(boot_setup, "setup_wsl_mounts") as mock_mounts,
+            mock.patch.object(boot_setup, "setup_filesystem") as mock_fs,
             mock.patch.object(
-                boot_setup, "ensure_wsl_ldconfig", side_effect=_fake_ldconfig
-            ),
-            mock.patch.object(boot_setup, "setup_wsl_mounts", side_effect=_fake_mounts),
-            mock.patch.object(boot_setup, "setup_filesystem"),
-            mock.patch.object(boot_setup, "align_workspace_groups_and_permissions"),
-            mock.patch.object(boot_setup, "detect_gpu_and_write_json"),
-            mock.patch.object(boot_setup, "stage_launcher_token"),
+                boot_setup, "align_workspace_groups_and_permissions"
+            ) as mock_align,
+            mock.patch.object(boot_setup, "detect_gpu_and_write_json") as mock_gpu,
+            mock.patch.object(boot_setup, "stage_launcher_token") as mock_token,
         ):
             boot_setup.main()
 
-        self.assertTrue(overlapped, "ensure_wsl_ldconfig must overlap setup_wsl_mounts")
-        self.assertEqual(len(ld_thread_ids), 1)
-        self.assertNotEqual(ld_thread_ids[0], main_tid)
-        self.assertTrue(
-            ld_finished.is_set(),
-            "boot_setup.main() must join the ldconfig thread before returning",
+        mock_ldconfig.assert_not_called()
+        mock_mounts.assert_called_once_with()
+        mock_fs.assert_called_once_with()
+        mock_align.assert_called_once_with()
+        mock_gpu.assert_called_once_with()
+        mock_token.assert_called_once_with()
+
+        # entrypoint.sh launches ensure_wsl_ldconfig() asynchronously after token scrubbing,
+        # guarded by [ -d /usr/lib/wsl/lib ], with setpriv --no-new-privs, capability drops,
+        # token env scrubbing, and a bounded outer timeout, before auth proxy FIFO / UID 1000 drop.
+        with open(ENTRYPOINT_SH, encoding="utf-8") as f:
+            ep_text = f.read()
+
+        ldconfig_block = re.search(
+            r"if \[ -d /usr/lib/wsl/lib \]; then\n(?P<body>.*?)\nfi(?:\n|$)",
+            ep_text,
+            re.DOTALL,
         )
+        self.assertIsNotNone(ldconfig_block)
+        assert ldconfig_block is not None
+        block_text = ldconfig_block.group("body")
 
-        # Case B: fatal SystemExit in setup_wsl_mounts still joins the ldconfig thread
-        fail_ld_finished = threading.Event()
-
-        def _slow_ldconfig() -> bool:
-            time.sleep(0.05)
-            fail_ld_finished.set()
-            return True
-
-        with (
-            mock.patch.object(
-                boot_setup, "ensure_wsl_ldconfig", side_effect=_slow_ldconfig
-            ),
-            mock.patch.object(
-                boot_setup, "setup_wsl_mounts", side_effect=SystemExit(1)
-            ),
-            mock.patch.object(boot_setup, "setup_filesystem"),
-            mock.patch.object(boot_setup, "align_workspace_groups_and_permissions"),
-            mock.patch.object(boot_setup, "detect_gpu_and_write_json"),
-            mock.patch.object(boot_setup, "stage_launcher_token"),
-        ):
-            with self.assertRaises(SystemExit) as ctx:
-                boot_setup.main()
-            self.assertEqual(ctx.exception.code, 1)
-
-        self.assertTrue(
-            fail_ld_finished.is_set(),
-            "boot_setup.main() must join ldconfig thread in finally on SystemExit",
+        self.assertIn(
+            "setpriv --no-new-privs --inh-caps=-net_admin,-net_raw,-sys_admin "
+            "--bounding-set=-net_admin,-net_raw,-sys_admin --",
+            block_text,
         )
+        self.assertIn(
+            "env -u HI0_LAUNCHER_TOKEN -u _HI0_STDIN_LAUNCHER_TOKEN",
+            block_text,
+        )
+        self.assertIn("timeout -k 3 15 python3 -I -c", block_text)
+        self.assertIn("import boot_setup; boot_setup.ensure_wsl_ldconfig()", block_text)
+        self.assertIn("</dev/null >/dev/null 2>&1 &", block_text)
+
+        scrub_idx = ep_text.index("unset HI0_LAUNCHER_TOKEN _HI0_STDIN_LAUNCHER_TOKEN")
+        rc_unset_idx = ep_text.index("unset _boot_setup_rc")
+        ldconfig_idx = ldconfig_block.start()
+        fifo_idx = ep_text.index("_AUTH_PROXY_PIPE=")
+        setpriv_uid1000_idx = ep_text.index("exec setpriv --reuid=1000")
+        self.assertLess(scrub_idx, ldconfig_idx)
+        self.assertLess(rc_unset_idx, ldconfig_idx)
+        self.assertLess(ldconfig_idx, fifo_idx)
+        self.assertLess(ldconfig_idx, setpriv_uid1000_idx)
 
     def test_wsl_mountinfo_parsing_and_umount_skip_or_fallback(self) -> None:
         self.assertEqual(
             boot_setup._unescape_mountinfo_path(r"/mnt/my\040dir\011tab\134040"),
             "/mnt/my dir\ttab\\040",
+        )
+        self.assertEqual(
+            boot_setup._normalize_windows_mount_source(
+                r"C:\134work\134my\040dir\134", unescape_procfs=True
+            ),
+            "C:/work/my dir",
+        )
+        self.assertEqual(
+            boot_setup._normalize_windows_mount_source(r"C:\work\ws\\"),
+            "C:/work/ws",
+        )
+        self.assertEqual(
+            boot_setup._normalize_windows_mount_source(r"C:\\"),
+            "C:/",
+        )
+        self.assertEqual(
+            boot_setup._normalize_windows_mount_source(r"\\server\share\dir\\"),
+            "//server/share/dir",
+        )
+        self.assertEqual(
+            boot_setup._normalize_windows_mount_source("/"),
+            "/",
         )
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1130,18 +1146,46 @@ class TestContainerScriptsHardening(unittest.TestCase):
             proj_dir = os.path.join(real_tmp, "projects")
             mountinfo = os.path.join(real_tmp, "mountinfo")
             escaped_dir = os.path.join(proj_dir, "my proj").replace(" ", r"\040")
+            malformed_dir = os.path.join(proj_dir, "malformed")
+            stacked_dir = os.path.join(proj_dir, "stacked")
 
             # Clean mountinfo: neither workspace nor projects mounted -> 0 umount calls
             with open(mountinfo, "w", encoding="utf-8") as mf:
                 mf.write(
-                    "22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n"
-                    f"23 22 0:9 / {escaped_dir} rw - drvfs C:\\\\x rw\n"
+                    "22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n"
+                    f"23 22 0:9 / {escaped_dir} rw,noatime shared:2 - drvfs "
+                    r"C:\134my\040work\134x rw,metadata,uid=1000,gid=1000,umask=022"
+                    "\n"
+                    f"24 22 0:10 / {malformed_dir} rw missing_separator drvfs C:\\x rw\n"
+                    f"25 22 0:11 / {stacked_dir} rw - drvfs C:\\134a rw,metadata,uid=1000,gid=1000\n"
+                    f"26 22 0:12 / {stacked_dir} rw - drvfs C:\\134b rw,metadata,uid=1000,gid=1000\n"
                 )
             parsed = boot_setup._read_mounted_targets(mountinfo)
             self.assertIsNotNone(parsed)
             assert parsed is not None
             self.assertIn("/", parsed)
-            self.assertIn(os.path.join(proj_dir, "my proj"), parsed)
+            root_entry = parsed["/"]
+            self.assertIsNotNone(root_entry)
+            assert root_entry is not None
+            self.assertEqual(root_entry.fs_type, "ext4")
+            self.assertEqual(root_entry.mount_source, "/dev/sda1")
+            self.assertIn("rw", root_entry.vfs_options)
+            self.assertIn("rw", root_entry.super_options)
+
+            proj_entry = parsed[os.path.join(proj_dir, "my proj")]
+            self.assertIsNotNone(proj_entry)
+            assert proj_entry is not None
+            self.assertEqual(proj_entry.fs_type, "drvfs")
+            self.assertEqual(proj_entry.mount_source, r"C:\my work\x")
+            self.assertIn("metadata", proj_entry.super_options)
+            self.assertIn("uid=1000", proj_entry.super_options)
+            self.assertIn("gid=1000", proj_entry.super_options)
+
+            # Malformed and stacked entries stay present with unknown (None) metadata
+            self.assertIn(malformed_dir, parsed)
+            self.assertIsNone(parsed[malformed_dir])
+            self.assertIn(stacked_dir, parsed)
+            self.assertIsNone(parsed[stacked_dir])
 
             projects_payload = json.dumps(
                 [
@@ -1184,12 +1228,50 @@ class TestContainerScriptsHardening(unittest.TestCase):
             self.assertEqual(umount_cmds, [])
             self.assertEqual(len(mount_cmds), 3)
 
-            # Active mounts in mountinfo: only mounted targets get umounted
             alpha_target = os.path.join(proj_dir, "alpha")
+            beta_target = os.path.join(proj_dir, "beta")
+
+            # Matching active drvfs mounts skip both umount and mount
             with open(mountinfo, "w", encoding="utf-8") as mf:
                 mf.write(
-                    f"30 22 0:10 / {ws_dir} rw - drvfs C:\\\\work\\\\ws rw\n"
-                    f"31 22 0:11 / {alpha_target} rw - drvfs C:\\\\work\\\\alpha rw\n"
+                    f"30 22 0:10 / {ws_dir} rw,relatime shared:1 - drvfs "
+                    r"C:\134work\134ws\134 rw,metadata,uid=1000,gid=1000,umask=022"
+                    "\n"
+                    f"31 22 0:11 / {alpha_target} rw - drvfs "
+                    "C:/work/alpha/ rw,metadata,uid=1000,gid=1000,umask=022\n"
+                    f"32 22 0:12 / {beta_target} ro,noatime - drvfs "
+                    r"C:\134work\134beta ro,metadata,uid=1000,gid=1000,umask=022"
+                    "\n"
+                )
+            cmds.clear()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch.object(
+                    boot_setup.subprocess, "run", side_effect=_record_run
+                ),
+            ):
+                boot_setup.setup_wsl_mounts(
+                    mountinfo_path=mountinfo,
+                    workspace_dir=ws_dir,
+                    projects_dir=proj_dir,
+                )
+            self.assertEqual(cmds, [])
+
+            # Mismatched active mounts still trigger umount + mount; matching target skips
+            with open(mountinfo, "w", encoding="utf-8") as mf:
+                mf.write(
+                    # ws_dir matches -> skipped
+                    f"30 22 0:10 / {ws_dir} rw - drvfs "
+                    r"C:\134work\134ws rw,metadata,uid=1000,gid=1000,umask=022"
+                    "\n"
+                    # alpha_target missing metadata -> umount + mount
+                    f"31 22 0:11 / {alpha_target} rw - drvfs "
+                    r"C:\134work\134alpha rw,uid=1000,gid=1000"
+                    "\n"
+                    # beta_target mounted rw instead of ro -> umount + mount
+                    f"32 22 0:12 / {beta_target} rw - drvfs "
+                    r"C:\134work\134beta rw,metadata,uid=1000,gid=1000"
+                    "\n"
                 )
             cmds.clear()
             with (
@@ -1205,9 +1287,11 @@ class TestContainerScriptsHardening(unittest.TestCase):
                 )
 
             umount_targets = {c[1] for c in cmds if c[0] == "umount"}
-            self.assertEqual(umount_targets, {ws_dir, alpha_target})
+            mount_targets = {c[4] for c in cmds if c[0] == "mount"}
+            self.assertEqual(umount_targets, {alpha_target, beta_target})
+            self.assertEqual(mount_targets, {alpha_target, beta_target})
 
-            # Unreadable/missing mountinfo falls back to unconditional umount
+            # Unreadable/missing mountinfo falls back to unconditional umount + mount
             cmds.clear()
             missing_mountinfo = os.path.join(real_tmp, "no-such-mountinfo")
             self.assertIsNone(boot_setup._read_mounted_targets(missing_mountinfo))
@@ -1223,9 +1307,133 @@ class TestContainerScriptsHardening(unittest.TestCase):
                     projects_dir=proj_dir,
                 )
 
-            beta_target = os.path.join(proj_dir, "beta")
             fallback_umounts = {c[1] for c in cmds if c[0] == "umount"}
             self.assertEqual(fallback_umounts, {ws_dir, alpha_target, beta_target})
+
+            # Direct _mount_drvfs_target mismatch matrix and symlink rejection
+            mismatch_cases: list[
+                tuple[str, boot_setup._MountInfoEntry | None, bool]
+            ] = [
+                (
+                    "wrong source",
+                    boot_setup._MountInfoEntry(
+                        "drvfs",
+                        r"C:\work\other",
+                        frozenset({"rw"}),
+                        frozenset({"rw", "metadata", "uid=1000", "gid=1000"}),
+                    ),
+                    False,
+                ),
+                (
+                    "ro vfs bind for rw target",
+                    boot_setup._MountInfoEntry(
+                        "drvfs",
+                        r"C:\work\ws",
+                        frozenset({"ro"}),
+                        frozenset({"rw", "metadata", "uid=1000", "gid=1000"}),
+                    ),
+                    False,
+                ),
+                (
+                    "ro superblock for rw target",
+                    boot_setup._MountInfoEntry(
+                        "drvfs",
+                        r"C:\work\ws",
+                        frozenset({"rw"}),
+                        frozenset({"ro", "metadata", "uid=1000", "gid=1000"}),
+                    ),
+                    False,
+                ),
+                (
+                    "rw superblock for ro target",
+                    boot_setup._MountInfoEntry(
+                        "drvfs",
+                        r"C:\work\ws",
+                        frozenset({"ro"}),
+                        frozenset({"rw", "metadata", "uid=1000", "gid=1000"}),
+                    ),
+                    True,
+                ),
+                (
+                    "missing uid=1000",
+                    boot_setup._MountInfoEntry(
+                        "drvfs",
+                        r"C:\work\ws",
+                        frozenset({"rw"}),
+                        frozenset({"rw", "metadata", "uid=0", "gid=1000"}),
+                    ),
+                    False,
+                ),
+                (
+                    "missing gid=1000",
+                    boot_setup._MountInfoEntry(
+                        "drvfs",
+                        r"C:\work\ws",
+                        frozenset({"rw"}),
+                        frozenset({"rw", "metadata", "uid=1000", "gid=0"}),
+                    ),
+                    False,
+                ),
+                (
+                    "missing metadata",
+                    boot_setup._MountInfoEntry(
+                        "drvfs",
+                        r"C:\work\ws",
+                        frozenset({"rw"}),
+                        frozenset({"rw", "uid=1000", "gid=1000"}),
+                    ),
+                    False,
+                ),
+                (
+                    "non-drvfs fs_type",
+                    boot_setup._MountInfoEntry(
+                        "ext4",
+                        r"C:\work\ws",
+                        frozenset({"rw"}),
+                        frozenset({"rw", "metadata", "uid=1000", "gid=1000"}),
+                    ),
+                    False,
+                ),
+                ("unknown/stacked entry", None, False),
+            ]
+            for label, entry, ro in mismatch_cases:
+                with self.subTest(case=label):
+                    cmds.clear()
+                    with mock.patch.object(
+                        boot_setup.subprocess, "run", side_effect=_record_run
+                    ):
+                        rc = boot_setup._mount_drvfs_target(
+                            r"C:\work\ws",
+                            ws_dir,
+                            read_only=ro,
+                            mounted_targets={ws_dir: entry},
+                        )
+                    self.assertEqual(rc, 0)
+                    self.assertEqual([c[0] for c in cmds], ["umount", "mount"])
+
+            # Symlinked target is rejected even when mounted_targets has a matching entry
+            outside = os.path.join(real_tmp, "outside")
+            os.makedirs(outside, exist_ok=True)
+            sym_target = os.path.join(real_tmp, "sym-target")
+            os.symlink(outside, sym_target)
+            matching_entry = boot_setup._MountInfoEntry(
+                "drvfs",
+                r"C:\work\ws",
+                frozenset({"rw"}),
+                frozenset({"rw", "metadata", "uid=1000", "gid=1000"}),
+            )
+            cmds.clear()
+            with mock.patch.object(
+                boot_setup.subprocess, "run", side_effect=_record_run
+            ):
+                rc = boot_setup._mount_drvfs_target(
+                    r"C:\work\ws",
+                    sym_target,
+                    read_only=False,
+                    mounted_targets={sym_target: matching_entry},
+                )
+            self.assertEqual(rc, 1)
+            self.assertEqual(cmds, [])
 
     def test_wsl_mounts_bounded_parallel_dedup_fallback_and_error_semantics(
         self,
@@ -1424,7 +1632,7 @@ class TestContainerScriptsHardening(unittest.TestCase):
                     r"C:\work\ws",
                     target,
                     read_only=False,
-                    mounted_targets={target},
+                    mounted_targets={target: None},
                 )
             self.assertEqual(rc, boot_setup._TIMEOUT_EXIT_CODE)
             self.assertEqual([c[0] for c in seen_cmds], ["umount"])
@@ -1451,7 +1659,7 @@ class TestContainerScriptsHardening(unittest.TestCase):
                     r"C:\work\ws",
                     target,
                     read_only=False,
-                    mounted_targets=set(),
+                    mounted_targets={},
                 )
             self.assertEqual(rc, boot_setup._TIMEOUT_EXIT_CODE)
             self.assertEqual(len(seen_cmds), 1)
@@ -1719,71 +1927,49 @@ class TestContainerScriptsHardening(unittest.TestCase):
             finally:
                 release_ws_worker.set()
 
-    def test_boot_setup_main_bounded_ldconfig_join_normal_and_system_exit(self) -> None:
-        # Case A: stalled ldconfig does not block normal main() exit and runs as daemon thread
-        release_ld = threading.Event()
-        observed_daemon: list[bool] = []
-        try:
+    def test_boot_setup_main_does_not_block_on_ldconfig_normal_and_system_exit(
+        self,
+    ) -> None:
+        # Case A: normal main() returns immediately without calling ensure_wsl_ldconfig
+        def _would_block_ldconfig() -> bool:
+            raise AssertionError("boot_setup.main() must not call ensure_wsl_ldconfig")
 
-            def _stalled_ldconfig() -> bool:
-                observed_daemon.append(threading.current_thread().daemon)
-                release_ld.wait(timeout=5.0)
-                return True
+        start = time.monotonic()
+        with (
+            mock.patch.object(
+                boot_setup, "ensure_wsl_ldconfig", side_effect=_would_block_ldconfig
+            ) as mock_ldconfig,
+            mock.patch.object(boot_setup, "setup_wsl_mounts"),
+            mock.patch.object(boot_setup, "setup_filesystem"),
+            mock.patch.object(boot_setup, "align_workspace_groups_and_permissions"),
+            mock.patch.object(boot_setup, "detect_gpu_and_write_json"),
+            mock.patch.object(boot_setup, "stage_launcher_token"),
+        ):
+            boot_setup.main()
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 1.0)
+        mock_ldconfig.assert_not_called()
 
-            stderr_buf = io.StringIO()
-            start = time.monotonic()
-            with (
-                mock.patch.object(
-                    boot_setup, "ensure_wsl_ldconfig", side_effect=_stalled_ldconfig
-                ),
-                mock.patch.object(boot_setup, "setup_wsl_mounts"),
-                mock.patch.object(boot_setup, "setup_filesystem"),
-                mock.patch.object(boot_setup, "align_workspace_groups_and_permissions"),
-                mock.patch.object(boot_setup, "detect_gpu_and_write_json"),
-                mock.patch.object(boot_setup, "stage_launcher_token"),
-                contextlib.redirect_stderr(stderr_buf),
-            ):
-                boot_setup.main(ldconfig_join_timeout=0.05)
-            elapsed = time.monotonic() - start
-            self.assertLess(elapsed, 1.0)
-            self.assertEqual(observed_daemon, [True])
-            self.assertIn("ldconfig thread still running", stderr_buf.getvalue())
-        finally:
-            release_ld.set()
-
-        # Case B: stalled ldconfig does not block SystemExit propagation from setup_wsl_mounts
-        release_ld_exit = threading.Event()
-        try:
-
-            def _stalled_ldconfig_exit() -> bool:
-                release_ld_exit.wait(timeout=5.0)
-                return True
-
-            stderr_buf = io.StringIO()
-            start = time.monotonic()
-            with (
-                mock.patch.object(
-                    boot_setup,
-                    "ensure_wsl_ldconfig",
-                    side_effect=_stalled_ldconfig_exit,
-                ),
-                mock.patch.object(
-                    boot_setup, "setup_wsl_mounts", side_effect=SystemExit(124)
-                ),
-                mock.patch.object(boot_setup, "setup_filesystem"),
-                mock.patch.object(boot_setup, "align_workspace_groups_and_permissions"),
-                mock.patch.object(boot_setup, "detect_gpu_and_write_json"),
-                mock.patch.object(boot_setup, "stage_launcher_token"),
-                contextlib.redirect_stderr(stderr_buf),
-                self.assertRaises(SystemExit) as ctx,
-            ):
-                boot_setup.main(ldconfig_join_timeout=0.05)
-            elapsed = time.monotonic() - start
-            self.assertEqual(ctx.exception.code, 124)
-            self.assertLess(elapsed, 1.0)
-            self.assertIn("ldconfig thread still running", stderr_buf.getvalue())
-        finally:
-            release_ld_exit.set()
+        # Case B: SystemExit from setup_wsl_mounts propagates immediately without calling ldconfig
+        start = time.monotonic()
+        with (
+            mock.patch.object(
+                boot_setup, "ensure_wsl_ldconfig", side_effect=_would_block_ldconfig
+            ) as mock_ldconfig_exit,
+            mock.patch.object(
+                boot_setup, "setup_wsl_mounts", side_effect=SystemExit(124)
+            ),
+            mock.patch.object(boot_setup, "setup_filesystem"),
+            mock.patch.object(boot_setup, "align_workspace_groups_and_permissions"),
+            mock.patch.object(boot_setup, "detect_gpu_and_write_json"),
+            mock.patch.object(boot_setup, "stage_launcher_token"),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            boot_setup.main()
+        elapsed = time.monotonic() - start
+        self.assertEqual(ctx.exception.code, 124)
+        self.assertLess(elapsed, 1.0)
+        mock_ldconfig_exit.assert_not_called()
 
     def test_entrypoint_outer_timeout_guards_boot_setup_main(self) -> None:
         with open(ENTRYPOINT_SH, encoding="utf-8") as f:
@@ -1836,6 +2022,420 @@ fi
         )
         self.assertEqual(proc_fail.returncode, 32)
         self.assertEqual(proc_fail.stderr, "")
+
+    def test_boot_setup_stat_cache_reduces_warm_boot_lstat_and_preserves_symlink_rejection(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.realpath(tmp)
+            lstat_calls: list[str] = []
+            real_lstat = os.lstat
+            real_makedirs = os.makedirs
+            real_open = os.open
+            real_listdir = os.listdir
+            real_symlink = os.symlink
+            real_readlink = os.readlink
+            real_unlink = os.unlink
+            real_replace = os.replace
+            real_chmod = os.chmod
+            real_rmdir = os.rmdir
+            real_isfile = os.path.isfile
+            real_isdir = os.path.isdir
+
+            def _map(path: str) -> str:
+                if path == "/":
+                    return root
+                if path.startswith("/") and not path.startswith(root):
+                    return os.path.join(root, path.lstrip("/"))
+                return path
+
+            def _counting_lstat(
+                path: str, *args: object, **kwargs: object
+            ) -> os.stat_result:
+                lstat_calls.append(path)
+                return real_lstat(_map(path), *args, **kwargs)  # type: ignore[arg-type]
+
+            def _mapped_makedirs(name: str, *args: object, **kwargs: object) -> None:
+                real_makedirs(_map(name), *args, **kwargs)  # type: ignore[arg-type]
+
+            def _mapped_open(path: str, *args: object, **kwargs: object) -> int:
+                return real_open(_map(path), *args, **kwargs)  # type: ignore[arg-type]
+
+            def _mapped_listdir(path: str = ".") -> list[str]:
+                return real_listdir(_map(path))
+
+            def _mapped_symlink(
+                src: str, dst: str, *args: object, **kwargs: object
+            ) -> None:
+                real_symlink(src, _map(dst), *args, **kwargs)  # type: ignore[arg-type]
+
+            def _mapped_readlink(path: str, *args: object, **kwargs: object) -> str:
+                return real_readlink(_map(path), *args, **kwargs)  # type: ignore[arg-type]
+
+            def _mapped_unlink(path: str, *args: object, **kwargs: object) -> None:
+                real_unlink(_map(path), *args, **kwargs)  # type: ignore[arg-type]
+
+            def _mapped_replace(
+                src: str, dst: str, *args: object, **kwargs: object
+            ) -> None:
+                real_replace(_map(src), _map(dst), *args, **kwargs)  # type: ignore[arg-type]
+
+            def _mapped_chmod(
+                path: str, mode: int, *args: object, **kwargs: object
+            ) -> None:
+                real_chmod(_map(path), mode, *args, **kwargs)  # type: ignore[arg-type]
+
+            def _mapped_rmdir(path: str, *args: object, **kwargs: object) -> None:
+                real_rmdir(_map(path), *args, **kwargs)  # type: ignore[arg-type]
+
+            def _mapped_isfile(path: str) -> bool:
+                return real_isfile(_map(path))
+
+            def _mapped_isdir(path: str) -> bool:
+                return real_isdir(_map(path))
+
+            # Pre-create /home/guiuser so setup_filesystem populates the warm-boot tree
+            real_makedirs(os.path.join(root, "home/guiuser"), exist_ok=True)
+            real_makedirs(os.path.join(root, "dev/shm"), exist_ok=True)
+
+            with (
+                mock.patch.object(os, "lstat", side_effect=_counting_lstat),
+                mock.patch.object(os, "makedirs", side_effect=_mapped_makedirs),
+                mock.patch.object(os, "open", side_effect=_mapped_open),
+                mock.patch.object(os, "listdir", side_effect=_mapped_listdir),
+                mock.patch.object(os, "symlink", side_effect=_mapped_symlink),
+                mock.patch.object(os, "readlink", side_effect=_mapped_readlink),
+                mock.patch.object(os, "unlink", side_effect=_mapped_unlink),
+                mock.patch.object(os, "replace", side_effect=_mapped_replace),
+                mock.patch.object(os, "chmod", side_effect=_mapped_chmod),
+                mock.patch.object(os, "rmdir", side_effect=_mapped_rmdir),
+                mock.patch.object(os.path, "isfile", side_effect=_mapped_isfile),
+                mock.patch.object(os.path, "isdir", side_effect=_mapped_isdir),
+                mock.patch.object(os, "geteuid", return_value=1000),
+            ):
+                # Cold boot creates dirs, stamp, dotfiles, bookmarks, and symlinks
+                boot_setup.setup_filesystem()
+                # Warm boot should reuse stat_cache and stay well below the uncached 1,122 lstat calls
+                lstat_calls.clear()
+                boot_setup.setup_filesystem()
+
+            self.assertLess(
+                len(lstat_calls),
+                200,
+                f"Expected warm-boot setup_filesystem() to run < 200 lstat() calls, got {len(lstat_calls)}",
+            )
+
+            # Verify symlink-escape rejection is preserved with stat_cache, including after mutation
+            outside = os.path.join(root, "outside_escape")
+            os.makedirs(outside, exist_ok=True)
+            victim = os.path.join(outside, "secret")
+            with open(victim, "w", encoding="utf-8") as vf:
+                vf.write("KEEP")
+            os.chmod(victim, 0o700)
+
+            parent_dir = os.path.join(root, "cached_parent")
+            os.makedirs(parent_dir, exist_ok=True)
+            cache: dict[str, os.stat_result] = {}
+            self.assertTrue(
+                boot_setup.path_has_no_symlinks(parent_dir, stat_cache=cache)
+            )
+            self.assertIn(parent_dir, cache)
+
+            # Replacing a cached path via _replace_symlink invalidates the cache so escape is rejected
+            os.rmdir(parent_dir)
+            boot_setup._replace_symlink(outside, parent_dir, stat_cache=cache)
+            self.assertNotIn(parent_dir, cache)
+            self.assertFalse(
+                boot_setup.path_has_no_symlinks(
+                    os.path.join(parent_dir, "secret"), stat_cache=cache
+                )
+            )
+            boot_setup.safe_chmod(
+                0o755, os.path.join(parent_dir, "secret"), stat_cache=cache
+            )
+            self.assertEqual(stat.S_IMODE(os.lstat(victim).st_mode), 0o700)
+
+            # _unlink_if_symlink invalidates cached entries and unlinks symlinks
+            boot_setup._unlink_if_symlink(parent_dir, stat_cache=cache)
+            self.assertFalse(os.path.lexists(parent_dir))
+
+    def test_persist_linkers_skip_lchown_on_unchanged_symlinks_and_update_on_mismatch(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = os.path.realpath(tmp)
+            src_dir = os.path.join(base, "src-dir")
+            os.makedirs(src_dir, exist_ok=True)
+            src_file = os.path.join(base, "src-file")
+            with open(src_file, "w", encoding="utf-8") as sf:
+                sf.write("data")
+            seed_src = os.path.join(base, "seed-src")
+            os.makedirs(seed_src, exist_ok=True)
+
+            dst_dir = os.path.join(base, "links", "dst-dir")
+            dst_file = os.path.join(base, "links", "dst-file")
+            dst_seed = os.path.join(base, "links", "dst-seed")
+            os.makedirs(os.path.dirname(dst_dir), exist_ok=True)
+            os.symlink(src_dir, dst_dir)
+            os.symlink(src_file, dst_file)
+            os.symlink(seed_src, dst_seed)
+
+            st_dir = os.lstat(dst_dir)
+            uid, gid = st_dir.st_uid, st_dir.st_gid
+            cache: dict[str, os.stat_result] = {}
+
+            # Matching target and owner -> os.lchown must be skipped for all three linkers
+            with (
+                mock.patch.object(os, "geteuid", return_value=0),
+                mock.patch.object(os, "lchown") as mock_lchown,
+            ):
+                boot_setup.link_persist_dir(
+                    src_dir, dst_dir, uid=uid, gid=gid, stat_cache=cache
+                )
+                boot_setup.link_persist_file(
+                    src_file, dst_file, uid=uid, gid=gid, stat_cache=cache
+                )
+                boot_setup.seed_and_link_persist_dir(
+                    seed_src, dst_seed, uid=uid, gid=gid, stat_cache=cache
+                )
+                mock_lchown.assert_not_called()
+
+            # Owner mismatch -> os.lchown must run
+            with (
+                mock.patch.object(os, "geteuid", return_value=0),
+                mock.patch.object(os, "lchown") as mock_lchown,
+            ):
+                boot_setup.link_persist_dir(
+                    src_dir, dst_dir, uid=uid + 1, gid=gid, stat_cache=cache
+                )
+                mock_lchown.assert_called_once_with(dst_dir, uid + 1, gid)
+
+            # Target mismatch -> symlink is replaced and os.lchown must run
+            other_src = os.path.join(base, "other-src")
+            os.makedirs(other_src, exist_ok=True)
+            with (
+                mock.patch.object(os, "geteuid", return_value=0),
+                mock.patch.object(os, "lchown") as mock_lchown,
+            ):
+                boot_setup.link_persist_dir(
+                    other_src, dst_dir, uid=uid, gid=gid, stat_cache=cache
+                )
+                self.assertEqual(os.readlink(dst_dir), other_src)
+                mock_lchown.assert_called_once_with(dst_dir, uid, gid)
+
+    def test_posix_permission_fast_path_bypasses_setpriv_and_falls_back_on_acl_ro_or_denial(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = os.path.realpath(tmp)
+            os.chmod(base, 0o755)
+            target_dir = os.path.join(base, "ws")
+            os.makedirs(target_dir, mode=0o755, exist_ok=True)
+            os.chmod(target_dir, 0o755)
+            dxg_file = os.path.join(base, "dxg")
+            with open(dxg_file, "w", encoding="utf-8") as df:
+                df.write("")
+            os.chmod(dxg_file, 0o660)
+
+            real_lstat = os.lstat
+
+            def _make_stat(mode: int, uid: int, gid: int) -> os.stat_result:
+                return os.stat_result((mode, 1, 1, 1, uid, gid, 0, 0, 0, 0))
+
+            def _fake_lstat_factory(
+                overrides: dict[str, os.stat_result],
+            ) -> object:
+                def _inner(path: str) -> os.stat_result:
+                    if path in overrides:
+                        return overrides[path]
+                    return real_lstat(path)
+
+                return _inner
+
+            # 1. Owner/group POSIX bits clearly grant access (including ENOTSUP from listxattr)
+            rw_vfs = mock.Mock(f_flag=0)
+            ro_vfs = mock.Mock(f_flag=getattr(os, "ST_RDONLY", 1))
+            enotsup_err = OSError(errno.ENOTSUP, "Operation not supported")
+            eio_err = OSError(errno.EIO, "I/O error")
+
+            with (
+                mock.patch.object(os, "getgrouplist", return_value=[1000, 44]),
+                mock.patch.object(
+                    os,
+                    "lstat",
+                    side_effect=_fake_lstat_factory(
+                        {
+                            "/": _make_stat(stat.S_IFDIR | 0o755, 0, 0),
+                            "/workspace": _make_stat(stat.S_IFDIR | 0o755, 0, 0),
+                            "/workspace/downloads": _make_stat(
+                                stat.S_IFDIR | 0o755, 1000, 1000
+                            ),
+                            "/workspace/out": _make_stat(stat.S_IFDIR | 0o775, 0, 44),
+                            "/workspace/input": _make_stat(stat.S_IFDIR | 0o555, 0, 0),
+                        }
+                    ),
+                ),
+                mock.patch.object(
+                    os, "listxattr", side_effect=enotsup_err, create=True
+                ),
+                mock.patch.object(os, "statvfs", return_value=rw_vfs),
+                mock.patch.object(boot_setup, "ensure_host_groups"),
+                mock.patch.object(boot_setup, "_run_as_guiuser") as mock_run_gui,
+            ):
+                boot_setup.align_workspace_groups_and_permissions()
+                mock_run_gui.assert_not_called()
+
+            # 2. POSIX ACL xattr present -> must fall back to _run_as_guiuser()
+            with (
+                mock.patch.object(os, "getgrouplist", return_value=[1000, 44]),
+                mock.patch.object(
+                    os,
+                    "lstat",
+                    side_effect=_fake_lstat_factory(
+                        {
+                            "/": _make_stat(stat.S_IFDIR | 0o755, 0, 0),
+                            "/workspace": _make_stat(stat.S_IFDIR | 0o755, 0, 0),
+                            "/workspace/downloads": _make_stat(
+                                stat.S_IFDIR | 0o755, 1000, 1000
+                            ),
+                            "/workspace/out": _make_stat(stat.S_IFDIR | 0o775, 0, 44),
+                            "/workspace/input": _make_stat(stat.S_IFDIR | 0o555, 0, 0),
+                        }
+                    ),
+                ),
+                mock.patch.object(
+                    os,
+                    "listxattr",
+                    return_value=["system.posix_acl_access"],
+                    create=True,
+                ),
+                mock.patch.object(os, "statvfs", return_value=rw_vfs),
+                mock.patch.object(boot_setup, "ensure_host_groups"),
+                mock.patch.object(
+                    boot_setup, "_run_as_guiuser", return_value=0
+                ) as mock_run_gui,
+            ):
+                boot_setup.align_workspace_groups_and_permissions()
+                mock_run_gui.assert_called_once()
+
+            # 3. Denied POSIX mode or ST_RDONLY or unexpected listxattr error -> must fall back
+            for desc, target_stat, xattr_effect, vfs_ret in (
+                (
+                    "denied mode",
+                    _make_stat(stat.S_IFDIR | 0o700, 0, 0),
+                    [],
+                    rw_vfs,
+                ),
+                (
+                    "read-only mount",
+                    _make_stat(stat.S_IFDIR | 0o755, 1000, 1000),
+                    [],
+                    ro_vfs,
+                ),
+                (
+                    "unexpected listxattr error",
+                    _make_stat(stat.S_IFDIR | 0o755, 1000, 1000),
+                    eio_err,
+                    rw_vfs,
+                ),
+            ):
+                with self.subTest(case=desc):
+                    listxattr_patch = (
+                        mock.patch.object(
+                            os, "listxattr", side_effect=xattr_effect, create=True
+                        )
+                        if isinstance(xattr_effect, Exception)
+                        else mock.patch.object(
+                            os, "listxattr", return_value=xattr_effect, create=True
+                        )
+                    )
+                    with (
+                        mock.patch.object(os, "getgrouplist", return_value=[1000]),
+                        mock.patch.object(
+                            os,
+                            "lstat",
+                            side_effect=_fake_lstat_factory(
+                                {
+                                    "/": _make_stat(stat.S_IFDIR | 0o755, 0, 0),
+                                    "/workspace": _make_stat(
+                                        stat.S_IFDIR | 0o755, 0, 0
+                                    ),
+                                    "/workspace/downloads": target_stat,
+                                    "/workspace/out": _make_stat(
+                                        stat.S_IFDIR | 0o755, 1000, 1000
+                                    ),
+                                    "/workspace/input": _make_stat(
+                                        stat.S_IFDIR | 0o555, 0, 0
+                                    ),
+                                }
+                            ),
+                        ),
+                        listxattr_patch,
+                        mock.patch.object(os, "statvfs", return_value=vfs_ret),
+                        mock.patch.object(boot_setup, "ensure_host_groups"),
+                        mock.patch.object(
+                            boot_setup, "_run_as_guiuser", return_value=0
+                        ) as mock_run_gui,
+                    ):
+                        boot_setup.align_workspace_groups_and_permissions()
+                        mock_run_gui.assert_called_once()
+
+            # 4. detect_gpu_and_write_json skips _run_as_guiuser when /dev/dxg POSIX bits grant rw,
+            #    and falls back to _run_as_guiuser when denied
+            dxg_stat_ok = _make_stat(stat.S_IFCHR | 0o660, 0, 44)
+            dxg_stat_denied = _make_stat(stat.S_IFCHR | 0o600, 0, 0)
+            dxg_ancestors: dict[str, os.stat_result] = {}
+            cur_anc = os.path.dirname(dxg_file)
+            while cur_anc:
+                dxg_ancestors[cur_anc] = _make_stat(stat.S_IFDIR | 0o755, 0, 0)
+                if cur_anc == "/":
+                    break
+                cur_anc = os.path.dirname(cur_anc)
+            with (
+                mock.patch.object(os, "getgrouplist", return_value=[1000, 44]),
+                mock.patch.object(
+                    os,
+                    "lstat",
+                    side_effect=_fake_lstat_factory(
+                        {**dxg_ancestors, dxg_file: dxg_stat_ok}
+                    ),
+                ),
+                mock.patch.object(os, "listxattr", return_value=[], create=True),
+                mock.patch.object(os, "statvfs", return_value=rw_vfs),
+                mock.patch.object(boot_setup, "_run_as_guiuser") as mock_run_gui,
+            ):
+                payload = boot_setup.detect_gpu_and_write_json(
+                    "auto",
+                    gpu_dir=base,
+                    dxg_path=dxg_file,
+                    wsl_lib_dir=os.path.join(base, "no-wsl-lib"),
+                )
+                mock_run_gui.assert_not_called()
+                self.assertEqual(payload["device"], dxg_file)
+
+            with (
+                mock.patch.object(os, "getgrouplist", return_value=[1000, 44]),
+                mock.patch.object(
+                    os,
+                    "lstat",
+                    side_effect=_fake_lstat_factory(
+                        {**dxg_ancestors, dxg_file: dxg_stat_denied}
+                    ),
+                ),
+                mock.patch.object(os, "listxattr", return_value=[], create=True),
+                mock.patch.object(os, "statvfs", return_value=rw_vfs),
+                mock.patch.object(
+                    boot_setup, "_run_as_guiuser", return_value=1
+                ) as mock_run_gui,
+            ):
+                payload = boot_setup.detect_gpu_and_write_json(
+                    "auto",
+                    gpu_dir=base,
+                    dxg_path=dxg_file,
+                    wsl_lib_dir=os.path.join(base, "no-wsl-lib"),
+                )
+                mock_run_gui.assert_called_once()
+                self.assertFalse(payload["available"])
 
 
 if __name__ == "__main__":

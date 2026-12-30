@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -451,6 +451,101 @@ test(
     });
     assert.equal(r3.exitCode, 0);
     assert.notEqual(r3.stdout.trim(), 'http=http://evil.invalid:80');
+  } finally {
+    dispatcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test(
+  'ShellDispatcher clears stale inherited proxy keys on proxy file unlink or symlink while preserving HI0_HOST_GATEWAY_IP',
+  { skip: SKIP_POSIX_SHELL },
+  async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-sh-proxy-clear-'));
+  const proxyFile = join(dir, 'hi0-proxy.env');
+  const bootProxyEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    HI0_EGRESS_PROXY_URL: 'http://127.0.0.1:18080',
+    HI0_EGRESS_PROXY_PORT: '18080',
+    HI0_HOST_GATEWAY_IP: '192.168.64.1',
+    HTTP_PROXY: 'http://127.0.0.1:18080',
+    HTTPS_PROXY: 'http://127.0.0.1:18080',
+    ALL_PROXY: 'http://127.0.0.1:18080',
+    NO_PROXY: 'localhost,127.0.0.1',
+    http_proxy: 'http://127.0.0.1:18080',
+    https_proxy: 'http://127.0.0.1:18080',
+    all_proxy: 'http://127.0.0.1:18080',
+    no_proxy: 'localhost,127.0.0.1',
+    HI0_NON_PROXY_KEEP: 'keep-me',
+  };
+  const spawnWithBootProxy = (runnerPyCode: string): GuestExecSpec => ({
+    command: PYTHON_BIN,
+    args: ['-u', '-c', runnerPyCode],
+    env: bootProxyEnv,
+  });
+  const dispatcher = new ShellDispatcher(spawnWithBootProxy, {
+    idleTimeoutMs: 60_000,
+    proxyEnvPath: proxyFile,
+  });
+
+  const inspectCmd = [
+    'echo "url=${HI0_EGRESS_PROXY_URL:-unset}',
+    'port=${HI0_EGRESS_PROXY_PORT:-unset}',
+    'gw=${HI0_HOST_GATEWAY_IP:-unset}',
+    'HTTP=${HTTP_PROXY:-unset}',
+    'HTTPS=${HTTPS_PROXY:-unset}',
+    'ALL=${ALL_PROXY:-unset}',
+    'NO=${NO_PROXY:-unset}',
+    'http=${http_proxy:-unset}',
+    'https=${https_proxy:-unset}',
+    'all=${all_proxy:-unset}',
+    'no=${no_proxy:-unset}',
+    'keep=${HI0_NON_PROXY_KEEP:-unset}"',
+  ].join(';');
+
+  try {
+    // Partial proxy file updates HTTP_PROXY and clears other inherited stale proxy keys
+    writeFileSync(proxyFile, 'export HTTP_PROXY="http://127.0.0.1:19090"\n', 'utf8');
+    const r1 = await dispatcher.execute(inspectCmd, {
+      cwd: dir,
+      timeoutMs: 10_000,
+      maxBytes: 1024 * 1024,
+    });
+    assert.equal(r1.exitCode, 0);
+    assert.equal(
+      r1.stdout.trim(),
+      'url=unset;port=unset;gw=192.168.64.1;HTTP=http://127.0.0.1:19090;HTTPS=unset;ALL=unset;NO=unset;http=unset;https=unset;all=unset;no=unset;keep=keep-me',
+    );
+
+    // Unlinking proxy file removes all clearable proxy keys without restarting supervisor
+    rmSync(proxyFile, { force: true });
+    const r2 = await dispatcher.execute(inspectCmd, {
+      cwd: dir,
+      timeoutMs: 10_000,
+      maxBytes: 1024 * 1024,
+    });
+    assert.equal(r2.exitCode, 0);
+    assert.equal(
+      r2.stdout.trim(),
+      'url=unset;port=unset;gw=192.168.64.1;HTTP=unset;HTTPS=unset;ALL=unset;NO=unset;http=unset;https=unset;all=unset;no=unset;keep=keep-me',
+    );
+    assert.equal(dispatcher.stats().spawns, 1);
+
+    // Symlinked proxy file ignores target and keeps stale proxy keys cleared while keeping gateway IP
+    const targetFile = join(dir, 'evil-target.env');
+    writeFileSync(targetFile, 'HTTP_PROXY=http://evil.invalid:80\n', 'utf8');
+    symlinkSync(targetFile, proxyFile);
+    const r3 = await dispatcher.execute(inspectCmd, {
+      cwd: dir,
+      timeoutMs: 10_000,
+      maxBytes: 1024 * 1024,
+    });
+    assert.equal(r3.exitCode, 0);
+    assert.equal(
+      r3.stdout.trim(),
+      'url=unset;port=unset;gw=192.168.64.1;HTTP=unset;HTTPS=unset;ALL=unset;NO=unset;http=unset;https=unset;all=unset;no=unset;keep=keep-me',
+    );
+    assert.equal(dispatcher.stats().spawns, 1);
   } finally {
     dispatcher.close();
     rmSync(dir, { recursive: true, force: true });
@@ -1422,3 +1517,165 @@ test('ShellDispatcher background warmup({ keepAlive: false }) never blocks Node.
     `Expected process to exit promptly after foreground boot timeout, took ${bootTimeout.elapsedMs.toFixed(0)}ms`,
   );
 });
+
+async function getProcessThreadAndFdCounts(pid: number): Promise<{ threads: number; fds: number }> {
+  const procTaskDir = `/proc/${pid}/task`;
+  const procFdDir = `/proc/${pid}/fd`;
+  if (existsSync(procTaskDir) && existsSync(procFdDir)) {
+    return {
+      threads: readdirSync(procTaskDir).length,
+      fds: readdirSync(procFdDir).length,
+    };
+  }
+  const [psRes, lsofRes] = await Promise.all([
+    execFileAsync('ps', ['-M', '-p', String(pid)]),
+    execFileAsync('lsof', ['-a', '-d', '0-1024', '-p', String(pid)]),
+  ]);
+  const threads = Math.max(0, psRes.stdout.trim().split('\n').length - 1);
+  const fds = Math.max(0, lsofRes.stdout.trim().split('\n').length - 1);
+  return { threads, fds };
+}
+
+test(
+  'ShellDispatcher closes job pipes and avoids thread/FD leaks or late frames when backgrounded children inherit stdout/stderr',
+  { skip: SKIP_POSIX_SHELL },
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hi0-sh-bg-pipes-'));
+    const dispatcher = new ShellDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+    const spawnedBgPids: number[] = [];
+
+    try {
+      // Boot supervisor and obtain its PID ($PPID of /bin/bash)
+      const initRes = await dispatcher.execute('echo $PPID', {
+        cwd: dir,
+        timeoutMs: 10_000,
+        maxBytes: 1024 * 1024,
+      });
+      assert.equal(initRes.exitCode, 0);
+      const supervisorPid = Number(initRes.stdout.trim());
+      assert.ok(supervisorPid > 0);
+
+      // Attach raw wire listener to detect any STDOUT/STDERR frame emitted after EXIT for the same runId
+      const internal = dispatcher as unknown as {
+        child: { stdout: NodeJS.ReadableStream | null } | null;
+      };
+      assert.ok(internal.child?.stdout);
+      let rawBuf = '';
+      const closedRunIds = new Set<string>();
+      const lateFrames: Array<{ type: 'stdout' | 'stderr'; runId: string }> = [];
+      internal.child.stdout.on('data', (chunk: Buffer | string) => {
+        rawBuf += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+        while (true) {
+          const nl = rawBuf.indexOf('\n');
+          if (nl === -1) break;
+          const line = rawBuf.slice(0, nl).replace(/\r$/, '');
+          rawBuf = rawBuf.slice(nl + 1);
+          if (line.startsWith('__HI0_SH_EXIT__ ')) {
+            const obj = JSON.parse(line.slice('__HI0_SH_EXIT__ '.length)) as { runId?: string };
+            if (obj.runId) closedRunIds.add(obj.runId);
+          } else if (line.startsWith('__HI0_SH_STDOUT__ ')) {
+            const obj = JSON.parse(line.slice('__HI0_SH_STDOUT__ '.length)) as { runId?: string };
+            if (obj.runId && closedRunIds.has(obj.runId)) {
+              lateFrames.push({ type: 'stdout', runId: obj.runId });
+            }
+          } else if (line.startsWith('__HI0_SH_STDERR__ ')) {
+            const obj = JSON.parse(line.slice('__HI0_SH_STDERR__ '.length)) as { runId?: string };
+            if (obj.runId && closedRunIds.has(obj.runId)) {
+              lateFrames.push({ type: 'stderr', runId: obj.runId });
+            }
+          }
+        }
+      });
+
+      // Allow initial job thread to exit before recording idle baseline counts
+      await new Promise((r) => setTimeout(r, 80));
+      const baseline = await getProcessThreadAndFdCounts(supervisorPid);
+
+      // 1. Repeated runs spawning backgrounded children inheriting stdout/stderr with delayed writes
+      for (let i = 0; i < 5; i += 1) {
+        const pidFile = join(dir, `bg-${i}.pid`);
+        const t0 = performance.now();
+        const res = await dispatcher.execute(
+          `(sleep 0.2; echo late-out-${i}; echo late-err-${i} >&2; sleep 10) & echo $! > ${JSON.stringify(pidFile)}; echo fg-done-${i}`,
+          {
+            cwd: dir,
+            timeoutMs: 10_000,
+            maxBytes: 1024 * 1024,
+          },
+        );
+        const elapsedMs = performance.now() - t0;
+        assert.equal(res.exitCode, 0);
+        assert.match(res.stdout, new RegExp(`fg-done-${i}`));
+        assert.ok(
+          elapsedMs < 1_500,
+          `Run ${i} with backgrounded child should complete promptly, took ${elapsedMs.toFixed(0)}ms`,
+        );
+        if (existsSync(pidFile)) {
+          const bgPid = Number(readFileSync(pidFile, 'utf8').trim());
+          if (bgPid > 0) spawnedBgPids.push(bgPid);
+        }
+      }
+
+      // Wait past the 0.2s delayed writes so any leaked reader thread would emit late frames
+      await new Promise((r) => setTimeout(r, 350));
+      assert.deepEqual(lateFrames, [], 'No STDOUT/STDERR frames may arrive after EXIT');
+
+      const afterBgRuns = await getProcessThreadAndFdCounts(supervisorPid);
+      assert.ok(
+        afterBgRuns.threads <= baseline.threads,
+        `Supervisor thread count leaked across backgrounded runs: baseline=${baseline.threads}, after=${afterBgRuns.threads}`,
+      );
+      assert.ok(
+        afterBgRuns.fds <= baseline.fds,
+        `Supervisor FD count leaked across backgrounded runs: baseline=${baseline.fds}, after=${afterBgRuns.fds}`,
+      );
+
+      // 2. Noisy background child continuously writing after /bin/bash exits must hit bounded post-exit drain deadline
+      const noisyPidFile = join(dir, 'bg-noisy.pid');
+      const tNoisy = performance.now();
+      const noisyRes = await dispatcher.execute(
+        `(while true; do echo spam-out; echo spam-err >&2; done) & echo $! > ${JSON.stringify(noisyPidFile)}; echo fg-noisy-ok`,
+        {
+          cwd: dir,
+          timeoutMs: 10_000,
+          maxBytes: 1024 * 1024,
+        },
+      );
+      const noisyElapsedMs = performance.now() - tNoisy;
+      if (existsSync(noisyPidFile)) {
+        const noisyPid = Number(readFileSync(noisyPidFile, 'utf8').trim());
+        if (noisyPid > 0) spawnedBgPids.push(noisyPid);
+      }
+      assert.equal(noisyRes.exitCode, 0);
+      assert.match(noisyRes.stdout, /fg-noisy-ok/);
+      assert.ok(
+        noisyElapsedMs < 2_000,
+        `Noisy backgrounded child should hit bounded post-exit drain deadline, took ${noisyElapsedMs.toFixed(0)}ms`,
+      );
+
+      await new Promise((r) => setTimeout(r, 150));
+      assert.deepEqual(lateFrames, [], 'No late frames may arrive after noisy background child run exits');
+
+      const afterNoisy = await getProcessThreadAndFdCounts(supervisorPid);
+      assert.ok(
+        afterNoisy.threads <= baseline.threads,
+        `Supervisor thread count leaked after noisy background run: baseline=${baseline.threads}, after=${afterNoisy.threads}`,
+      );
+      assert.ok(
+        afterNoisy.fds <= baseline.fds,
+        `Supervisor FD count leaked after noisy background run: baseline=${baseline.fds}, after=${afterNoisy.fds}`,
+      );
+      assert.equal(dispatcher.stats().spawns, 1);
+    } finally {
+      for (const pid of spawnedBgPids) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // Already exited (e.g. SIGPIPE after pipe read end closed)
+        }
+      }
+      dispatcher.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);

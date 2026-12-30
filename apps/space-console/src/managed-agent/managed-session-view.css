@@ -3,12 +3,55 @@
 .hi0-msess {
   display: flex;
   flex-direction: column;
-  gap: 20px;
   flex: 1;
-  min-height: 100%;
+  min-height: 0;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+}
+
+.hi0-msess__scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block: 12px;
+  padding: 24px var(--hi0-sheet-pad, 34px) 24px;
+  box-sizing: border-box;
+}
+
+.hi0-msess__scroll::-webkit-scrollbar {
+  width: 6px;
+}
+
+.hi0-msess__scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.hi0-msess__scroll::-webkit-scrollbar-thumb {
+  border-radius: var(--radius-pill);
+  background: transparent;
+}
+
+.hi0-msess__scroll:hover::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--hi0-ink) 16%, transparent);
+}
+
+.hi0-msess__inner {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
   max-width: 820px;
   width: 100%;
   margin: 0 auto;
+}
+
+.hi0-msess__confirm-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 14px;
 }
 
 .hi0-msess__empty-wrap {
@@ -634,27 +677,20 @@
   gap: 6px;
 }
 
-/* ── Bottom Follow-Up Composer ───────────────────────────────────────────── */
+/* ── Bottom Follow-Up Composer (Non-Overlapping Docked Flex Footer) ──────── */
 
 .hi0-msess__composer-dock {
-  position: sticky;
-  bottom: 0;
+  flex-shrink: 0;
   z-index: 3;
-  margin-top: auto;
-  margin-inline: -6px;
-  padding: 10px 6px 16px;
+  padding: 12px var(--hi0-sheet-pad, 34px) 16px;
   background: var(--hi0-card);
+  border-top: 1px solid color-mix(in srgb, var(--hi0-border) 22%, transparent);
 }
 
-.hi0-msess__composer-dock::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 100%;
-  height: 24px;
-  background: linear-gradient(to bottom, transparent, var(--hi0-card));
-  pointer-events: none;
+.hi0-msess__composer-inner {
+  max-width: 820px;
+  width: 100%;
+  margin: 0 auto;
 }
 
 .hi0-msess__composer {

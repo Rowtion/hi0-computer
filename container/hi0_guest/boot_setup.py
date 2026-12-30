@@ -19,12 +19,11 @@ import shutil
 import stat
 import subprocess
 import sys
-import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
-from typing import Any
+from typing import Any, NamedTuple
 
 GUI_UID = 1000
 GUI_GID = 1000
@@ -48,7 +47,6 @@ _USER_GROUP_TIMEOUT_SEC = 5.0
 _PROBE_TIMEOUT_SEC = 3.0
 _SETFACL_TIMEOUT_SEC = 5.0
 _LDCONFIG_TIMEOUT_SEC = 10.0
-_LDCONFIG_JOIN_TIMEOUT_SEC = 5.0
 
 _ROOT_SYS_DIRS = (
     "/opt/hi0-apps",
@@ -182,6 +180,14 @@ _USER_CHMOD_0755_DIRS = (
     "/opt/hi0-apps/user/dotfiles",
 )
 
+_USER_CHMOD_0755_SET = frozenset(_USER_CHMOD_0755_DIRS)
+_USER_CHMOD_0700_SET = frozenset(
+    (
+        "/opt/hi0-apps/user/agents",
+        "/opt/hi0-apps/user/dotfiles/ssh",
+    )
+)
+
 _USER_DOTFILES = (
     "/opt/hi0-apps/user/dotfiles/gitconfig",
     "/opt/hi0-apps/user/dotfiles/npmrc",
@@ -300,7 +306,52 @@ def resolve_parent_dir(path: str) -> str:
     return parent if parent else "/"
 
 
-def path_has_no_symlinks(path: str) -> bool:
+def _is_cacheable_path(path: str) -> bool:
+    return (
+        path.startswith("/")
+        and "//" not in path
+        and "/./" not in path
+        and "/../" not in path
+        and not path.endswith(("/.", "/.."))
+    )
+
+
+def _invalidate_stat_cache(
+    stat_cache: dict[str, os.stat_result] | None,
+    path: str,
+    *,
+    recursive: bool = False,
+) -> None:
+    if stat_cache is None:
+        return
+    norm = _strip_trailing_slashes(path)
+    if not norm:
+        return
+    stat_cache.pop(norm, None)
+    if recursive:
+        prefix = "/" if norm == "/" else f"{norm}/"
+        for key in [k for k in stat_cache if k.startswith(prefix)]:
+            stat_cache.pop(key, None)
+
+
+def _lstat_cached(
+    path: str, stat_cache: dict[str, os.stat_result] | None
+) -> os.stat_result:
+    if stat_cache is not None and path in stat_cache:
+        return stat_cache[path]
+    st = os.lstat(path)
+    if (
+        stat_cache is not None
+        and _is_cacheable_path(path)
+        and not stat.S_ISLNK(st.st_mode)
+    ):
+        stat_cache[path] = st
+    return st
+
+
+def path_has_no_symlinks(
+    path: str, *, stat_cache: dict[str, os.stat_result] | None = None
+) -> bool:
     """Return True only if ``path`` and all of its existing parent components are non-symlinks."""
     if not path:
         return True
@@ -308,15 +359,18 @@ def path_has_no_symlinks(path: str) -> bool:
     if cur in ("/", "."):
         return True
     while cur and cur not in ("/", "."):
-        try:
-            st = os.lstat(cur)
-        except FileNotFoundError:
-            pass
-        except OSError:
-            return False
-        else:
-            if stat.S_ISLNK(st.st_mode):
+        if stat_cache is None or cur not in stat_cache:
+            try:
+                st = os.lstat(cur)
+            except FileNotFoundError:
+                pass
+            except OSError:
                 return False
+            else:
+                if stat.S_ISLNK(st.st_mode):
+                    return False
+                if stat_cache is not None and _is_cacheable_path(cur):
+                    stat_cache[cur] = st
         if "/" not in cur:
             break
         nxt = cur.rsplit("/", 1)[0].rstrip("/")
@@ -326,7 +380,10 @@ def path_has_no_symlinks(path: str) -> bool:
     return True
 
 
-def _unlink_if_symlink(path: str) -> None:
+def _unlink_if_symlink(
+    path: str, *, stat_cache: dict[str, os.stat_result] | None = None
+) -> None:
+    _invalidate_stat_cache(stat_cache, path, recursive=True)
     try:
         st = os.lstat(path)
     except OSError:
@@ -338,7 +395,10 @@ def _unlink_if_symlink(path: str) -> None:
             pass
 
 
-def _replace_symlink(src: str, dst: str) -> None:
+def _replace_symlink(
+    src: str, dst: str, *, stat_cache: dict[str, os.stat_result] | None = None
+) -> None:
+    _invalidate_stat_cache(stat_cache, dst, recursive=True)
     try:
         st = os.lstat(dst)
     except FileNotFoundError:
@@ -370,30 +430,43 @@ def _replace_symlink(src: str, dst: str) -> None:
             pass
 
 
-def safe_mkdir(*paths: str) -> None:
+def safe_mkdir(
+    *paths: str, stat_cache: dict[str, os.stat_result] | None = None
+) -> None:
     """Create directories only when neither the leaf nor any parent is a symlink."""
     for raw in paths:
         p = _strip_trailing_slashes(raw)
         if not p or p == "/":
             continue
-        if not path_has_no_symlinks(p):
+        if not path_has_no_symlinks(p, stat_cache=stat_cache):
             continue
+        if stat_cache is not None:
+            st = stat_cache.get(p)
+            if st is not None and stat.S_ISDIR(st.st_mode):
+                continue
         try:
             os.makedirs(p, exist_ok=True)
         except OSError:
             pass
+        else:
+            _invalidate_stat_cache(stat_cache, p)
 
 
-def safe_chown(uid: int, gid: int, *paths: str) -> None:
+def safe_chown(
+    uid: int,
+    gid: int,
+    *paths: str,
+    stat_cache: dict[str, os.stat_result] | None = None,
+) -> None:
     """Change ownership without following symlinks when no component is a symlink."""
     if os.geteuid() != 0:
         return
     for raw in paths:
         p = _strip_trailing_slashes(raw)
-        if not p or not path_has_no_symlinks(p):
+        if not p or not path_has_no_symlinks(p, stat_cache=stat_cache):
             continue
         try:
-            st = os.lstat(p)
+            st = _lstat_cached(p, stat_cache)
         except OSError:
             continue
         if stat.S_ISLNK(st.st_mode):
@@ -404,16 +477,22 @@ def safe_chown(uid: int, gid: int, *paths: str) -> None:
             os.lchown(p, uid, gid)
         except OSError:
             pass
+        else:
+            _invalidate_stat_cache(stat_cache, p)
 
 
-def safe_chmod(mode: int, *paths: str) -> None:
+def safe_chmod(
+    mode: int,
+    *paths: str,
+    stat_cache: dict[str, os.stat_result] | None = None,
+) -> None:
     """Change file/dir mode without following symlinks when no component is a symlink."""
     for raw in paths:
         p = _strip_trailing_slashes(raw)
-        if not p or not path_has_no_symlinks(p):
+        if not p or not path_has_no_symlinks(p, stat_cache=stat_cache):
             continue
         try:
-            st = os.lstat(p)
+            st = _lstat_cached(p, stat_cache)
         except OSError:
             continue
         if stat.S_ISLNK(st.st_mode):
@@ -428,6 +507,7 @@ def safe_chmod(mode: int, *paths: str) -> None:
                     st2 = os.lstat(p)
                     if not stat.S_ISLNK(st2.st_mode):
                         os.chmod(p, mode)
+                        _invalidate_stat_cache(stat_cache, p)
                 except OSError:
                     pass
             continue
@@ -435,24 +515,79 @@ def safe_chmod(mode: int, *paths: str) -> None:
             os.fchmod(fd, mode)
         except OSError:
             pass
+        else:
+            _invalidate_stat_cache(stat_cache, p)
         finally:
             os.close(fd)
 
 
+def _ensure_dir(
+    path: str,
+    *,
+    uid: int | None = None,
+    gid: int | None = None,
+    mode: int | None = None,
+    stat_cache: dict[str, os.stat_result] | None = None,
+) -> None:
+    """Create a directory and align its ownership/mode in a single stat pass."""
+    p = _strip_trailing_slashes(path)
+    if not p or p == "/":
+        return
+    if not path_has_no_symlinks(p, stat_cache=stat_cache):
+        return
+    st = stat_cache.get(p) if stat_cache is not None else None
+    if st is None or not stat.S_ISDIR(st.st_mode):
+        try:
+            os.makedirs(p, exist_ok=True)
+        except OSError:
+            pass
+        else:
+            _invalidate_stat_cache(stat_cache, p)
+            try:
+                st = _lstat_cached(p, stat_cache)
+            except OSError:
+                return
+    if st is None:
+        try:
+            st = _lstat_cached(p, stat_cache)
+        except OSError:
+            return
+    if stat.S_ISLNK(st.st_mode):
+        return
+    if (
+        uid is not None
+        and gid is not None
+        and os.geteuid() == 0
+        and (st.st_uid != uid or st.st_gid != gid)
+    ):
+        try:
+            os.lchown(p, uid, gid)
+        except OSError:
+            pass
+        else:
+            _invalidate_stat_cache(stat_cache, p)
+    if mode is not None and stat.S_IMODE(st.st_mode) != mode:
+        safe_chmod(mode, p, stat_cache=stat_cache)
+
+
 def safe_ensure_user_file(
-    mode: int, *paths: str, uid: int = GUI_UID, gid: int = GUI_GID
+    mode: int,
+    *paths: str,
+    uid: int = GUI_UID,
+    gid: int = GUI_GID,
+    stat_cache: dict[str, os.stat_result] | None = None,
 ) -> None:
     """Create missing regular files atomically with O_NOFOLLOW or align existing ones."""
     is_root = os.geteuid() == 0
     for raw in paths:
         p = _strip_trailing_slashes(raw)
-        if not p or not path_has_no_symlinks(p):
+        if not p or not path_has_no_symlinks(p, stat_cache=stat_cache):
             continue
         try:
             fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, mode)
         except FileExistsError:
             try:
-                st = os.lstat(p)
+                st = _lstat_cached(p, stat_cache)
             except OSError:
                 continue
             if not stat.S_ISREG(st.st_mode):
@@ -462,8 +597,10 @@ def safe_ensure_user_file(
                     os.lchown(p, uid, gid)
                 except OSError:
                     pass
+                else:
+                    _invalidate_stat_cache(stat_cache, p)
             if stat.S_IMODE(st.st_mode) != mode:
-                safe_chmod(mode, p)
+                safe_chmod(mode, p, stat_cache=stat_cache)
         except OSError:
             continue
         else:
@@ -475,20 +612,28 @@ def safe_ensure_user_file(
                 pass
             finally:
                 os.close(fd)
+            _invalidate_stat_cache(stat_cache, p)
 
 
-def _chown_recursive_nofollow(root: str, uid: int, gid: int) -> None:
+def _chown_recursive_nofollow(
+    root: str,
+    uid: int,
+    gid: int,
+    *,
+    stat_cache: dict[str, os.stat_result] | None = None,
+) -> None:
     if os.geteuid() != 0:
         return
     p = _strip_trailing_slashes(root)
-    if not p or not path_has_no_symlinks(p):
+    if not p or not path_has_no_symlinks(p, stat_cache=stat_cache):
         return
     try:
-        st = os.lstat(p)
+        st = _lstat_cached(p, stat_cache)
     except OSError:
         return
     if not stat.S_ISDIR(st.st_mode):
         return
+    _invalidate_stat_cache(stat_cache, p, recursive=True)
     try:
         os.lchown(p, uid, gid)
     except OSError:
@@ -509,14 +654,20 @@ def _chown_recursive_nofollow(root: str, uid: int, gid: int) -> None:
 
 
 def link_persist_dir(
-    src: str, dst: str, uid: int = GUI_UID, gid: int = GUI_GID
+    src: str,
+    dst: str,
+    uid: int = GUI_UID,
+    gid: int = GUI_GID,
+    *,
+    stat_cache: dict[str, os.stat_result] | None = None,
 ) -> None:
     """Bind ``dst`` -> ``src`` as a symlink, refusing symlinked parent dirs."""
     dst_clean = _strip_trailing_slashes(dst)
     parent = resolve_parent_dir(dst_clean)
-    if not path_has_no_symlinks(parent):
+    if not path_has_no_symlinks(parent, stat_cache=stat_cache):
         return
-    safe_mkdir(parent)
+    safe_mkdir(parent, stat_cache=stat_cache)
+    needs_lchown = True
     try:
         st = os.lstat(dst_clean)
     except FileNotFoundError:
@@ -528,30 +679,46 @@ def link_persist_dir(
         return
     else:
         if stat.S_ISLNK(st.st_mode):
-            _replace_symlink(src, dst_clean)
+            try:
+                target_matches = os.readlink(dst_clean) == src
+            except OSError:
+                target_matches = False
+            if target_matches:
+                needs_lchown = st.st_uid != uid or st.st_gid != gid
+            else:
+                _replace_symlink(src, dst_clean, stat_cache=stat_cache)
         elif stat.S_ISDIR(st.st_mode):
             try:
                 if not os.listdir(dst_clean):
                     os.rmdir(dst_clean)
+                    _invalidate_stat_cache(stat_cache, dst_clean, recursive=True)
                     os.symlink(src, dst_clean)
             except OSError:
                 pass
-    if os.geteuid() == 0:
+    if needs_lchown and os.geteuid() == 0:
         try:
             os.lchown(dst_clean, uid, gid)
         except OSError:
             pass
+        else:
+            _invalidate_stat_cache(stat_cache, dst_clean, recursive=True)
 
 
 def link_persist_file(
-    src: str, dst: str, uid: int = GUI_UID, gid: int = GUI_GID
+    src: str,
+    dst: str,
+    uid: int = GUI_UID,
+    gid: int = GUI_GID,
+    *,
+    stat_cache: dict[str, os.stat_result] | None = None,
 ) -> None:
     """Bind file ``dst`` -> ``src`` as a symlink, refusing symlinked parent dirs."""
     dst_clean = _strip_trailing_slashes(dst)
     parent = resolve_parent_dir(dst_clean)
-    if not path_has_no_symlinks(parent):
+    if not path_has_no_symlinks(parent, stat_cache=stat_cache):
         return
-    safe_mkdir(parent)
+    safe_mkdir(parent, stat_cache=stat_cache)
+    needs_lchown = True
     try:
         st = os.lstat(dst_clean)
     except FileNotFoundError:
@@ -563,30 +730,48 @@ def link_persist_file(
         return
     else:
         if stat.S_ISLNK(st.st_mode):
-            _replace_symlink(src, dst_clean)
+            try:
+                target_matches = os.readlink(dst_clean) == src
+            except OSError:
+                target_matches = False
+            if target_matches:
+                needs_lchown = st.st_uid != uid or st.st_gid != gid
+            else:
+                _replace_symlink(src, dst_clean, stat_cache=stat_cache)
         elif stat.S_ISREG(st.st_mode) and st.st_size == 0:
             try:
                 os.unlink(dst_clean)
+                _invalidate_stat_cache(stat_cache, dst_clean, recursive=True)
                 os.symlink(src, dst_clean)
             except OSError:
                 pass
-    if os.geteuid() == 0:
+    if needs_lchown and os.geteuid() == 0:
         try:
             os.lchown(dst_clean, uid, gid)
         except OSError:
             pass
+        else:
+            _invalidate_stat_cache(stat_cache, dst_clean, recursive=True)
 
 
 def seed_and_link_persist_dir(
-    src: str, dst: str, uid: int = GUI_UID, gid: int = GUI_GID
+    src: str,
+    dst: str,
+    uid: int = GUI_UID,
+    gid: int = GUI_GID,
+    *,
+    stat_cache: dict[str, os.stat_result] | None = None,
 ) -> None:
     """Seed empty persistent ``src`` from existing ``dst`` and bind ``dst`` -> ``src``."""
     src_clean = _strip_trailing_slashes(src)
     dst_clean = _strip_trailing_slashes(dst)
     parent = resolve_parent_dir(dst_clean)
-    if not path_has_no_symlinks(src_clean) or not path_has_no_symlinks(parent):
+    if not path_has_no_symlinks(
+        src_clean, stat_cache=stat_cache
+    ) or not path_has_no_symlinks(parent, stat_cache=stat_cache):
         return
-    safe_mkdir(src_clean, parent)
+    safe_mkdir(src_clean, parent, stat_cache=stat_cache)
+    needs_lchown = True
     try:
         st = os.lstat(dst_clean)
     except FileNotFoundError:
@@ -598,23 +783,37 @@ def seed_and_link_persist_dir(
         return
     else:
         if stat.S_ISLNK(st.st_mode):
-            _replace_symlink(src_clean, dst_clean)
-        elif stat.S_ISDIR(st.st_mode) and path_has_no_symlinks(dst_clean):
+            try:
+                target_matches = os.readlink(dst_clean) == src_clean
+            except OSError:
+                target_matches = False
+            if target_matches:
+                needs_lchown = st.st_uid != uid or st.st_gid != gid
+            else:
+                _replace_symlink(src_clean, dst_clean, stat_cache=stat_cache)
+        elif stat.S_ISDIR(st.st_mode) and path_has_no_symlinks(
+            dst_clean, stat_cache=stat_cache
+        ):
             try:
                 if not os.listdir(src_clean) and os.listdir(dst_clean):
                     shutil.copytree(
                         dst_clean, src_clean, symlinks=True, dirs_exist_ok=True
                     )
-                    _chown_recursive_nofollow(src_clean, uid, gid)
+                    _chown_recursive_nofollow(
+                        src_clean, uid, gid, stat_cache=stat_cache
+                    )
                 shutil.rmtree(dst_clean)
-                _replace_symlink(src_clean, dst_clean)
+                _invalidate_stat_cache(stat_cache, dst_clean, recursive=True)
+                _replace_symlink(src_clean, dst_clean, stat_cache=stat_cache)
             except OSError:
                 pass
-    if os.geteuid() == 0:
+    if needs_lchown and os.geteuid() == 0:
         try:
             os.lchown(dst_clean, uid, gid)
         except OSError:
             pass
+        else:
+            _invalidate_stat_cache(stat_cache, dst_clean, recursive=True)
 
 
 def ensure_gtk_bookmark(
@@ -622,20 +821,24 @@ def ensure_gtk_bookmark(
     entry: str = "file:///host Host Workspace",
     uid: int = GUI_UID,
     gid: int = GUI_GID,
+    *,
+    stat_cache: dict[str, os.stat_result] | None = None,
 ) -> bool:
     """Ensure ``entry`` exists in GTK bookmarks without following symlinks or calling ``su``."""
     p = _strip_trailing_slashes(bookmarks_path)
     parent = resolve_parent_dir(p)
     try:
-        pst = os.lstat(parent)
+        pst = _lstat_cached(parent, stat_cache)
     except OSError:
         return False
-    if not stat.S_ISDIR(pst.st_mode) or not path_has_no_symlinks(p):
+    if not stat.S_ISDIR(pst.st_mode) or not path_has_no_symlinks(
+        p, stat_cache=stat_cache
+    ):
         return False
 
     existing = ""
     try:
-        st = os.lstat(p)
+        st = _lstat_cached(p, stat_cache)
     except FileNotFoundError:
         pass
     except OSError:
@@ -669,38 +872,43 @@ def ensure_gtk_bookmark(
         return False
     finally:
         os.close(wfd)
+    _invalidate_stat_cache(stat_cache, p)
     return True
 
 
-def _migrate_legacy_gui_dotfiles() -> None:
+def _migrate_legacy_gui_dotfiles(
+    *, stat_cache: dict[str, os.stat_result] | None = None
+) -> None:
     legacy_root = "/opt/hi0-apps/user/gui-dotfiles"
     new_root = "/opt/hi0-apps/user/dotfiles"
     try:
         lst = os.lstat(legacy_root)
-        nst = os.lstat(new_root)
+        nst = _lstat_cached(new_root, stat_cache)
     except OSError:
         return
     if not (
         stat.S_ISDIR(lst.st_mode)
         and stat.S_ISDIR(nst.st_mode)
-        and path_has_no_symlinks(legacy_root)
-        and path_has_no_symlinks(new_root)
+        and path_has_no_symlinks(legacy_root, stat_cache=stat_cache)
+        and path_has_no_symlinks(new_root, stat_cache=stat_cache)
     ):
         return
 
     for name in ("gitconfig", "npmrc"):
         src = os.path.join(legacy_root, name)
         dst = os.path.join(new_root, name)
-        if not path_has_no_symlinks(src) or not path_has_no_symlinks(dst):
+        if not path_has_no_symlinks(
+            src, stat_cache=stat_cache
+        ) or not path_has_no_symlinks(dst, stat_cache=stat_cache):
             continue
         try:
-            src_st = os.lstat(src)
+            src_st = _lstat_cached(src, stat_cache)
         except OSError:
             continue
         if not stat.S_ISREG(src_st.st_mode) or src_st.st_size <= 0:
             continue
         try:
-            dst_st = os.lstat(dst)
+            dst_st: os.stat_result | None = _lstat_cached(dst, stat_cache)
         except FileNotFoundError:
             dst_st = None
         except OSError:
@@ -726,6 +934,7 @@ def _migrate_legacy_gui_dotfiles() -> None:
                     os.fchown(wfd, src_st.st_uid, src_st.st_gid)
             finally:
                 os.close(wfd)
+            _invalidate_stat_cache(stat_cache, dst)
         except OSError:
             pass
 
@@ -733,21 +942,31 @@ def _migrate_legacy_gui_dotfiles() -> None:
     new_ssh = os.path.join(new_root, "ssh")
     try:
         lssh = os.lstat(legacy_ssh)
-        nssh = os.lstat(new_ssh)
+        nssh = _lstat_cached(new_ssh, stat_cache)
     except OSError:
         return
     if (
         stat.S_ISDIR(lssh.st_mode)
         and stat.S_ISDIR(nssh.st_mode)
-        and path_has_no_symlinks(legacy_ssh)
-        and path_has_no_symlinks(new_ssh)
+        and path_has_no_symlinks(legacy_ssh, stat_cache=stat_cache)
+        and path_has_no_symlinks(new_ssh, stat_cache=stat_cache)
     ):
         try:
             if not os.listdir(new_ssh):
                 shutil.copytree(legacy_ssh, new_ssh, symlinks=True, dirs_exist_ok=True)
-                _chown_recursive_nofollow(new_ssh, GUI_UID, GUI_GID)
+                _chown_recursive_nofollow(
+                    new_ssh, GUI_UID, GUI_GID, stat_cache=stat_cache
+                )
+                safe_chmod(0o700, new_ssh, stat_cache=stat_cache)
         except OSError:
             pass
+
+
+class _MountInfoEntry(NamedTuple):
+    fs_type: str
+    mount_source: str
+    vfs_options: frozenset[str]
+    super_options: frozenset[str]
 
 
 def _unescape_mountinfo_path(raw: str) -> str:
@@ -755,24 +974,111 @@ def _unescape_mountinfo_path(raw: str) -> str:
     return _MOUNTINFO_OCTAL_RE.sub(lambda m: chr(int(m.group(1), 8)), raw)
 
 
+def _parse_mount_options(raw: str) -> frozenset[str]:
+    """Split a comma-separated mountinfo options field into a frozenset."""
+    return frozenset(opt for opt in raw.split(",") if opt)
+
+
+def _normalize_windows_mount_source(path: str, *, unescape_procfs: bool = False) -> str:
+    """Normalize a Windows drvfs mount source path for comparison.
+
+    Optionally decodes procfs octal escapes, normalizes slash separators, and
+    strips non-root trailing slashes while preserving drive roots (``C:/``),
+    POSIX root (``/``), and UNC prefixes (``//server/share``).
+    """
+    decoded = _unescape_mountinfo_path(path) if unescape_procfs else path
+    if not decoded:
+        return ""
+    normalized = decoded.replace("\\", "/")
+    if normalized.startswith("//") and not normalized.startswith("///"):
+        rest = re.sub(r"/+", "/", normalized[2:]).rstrip("/")
+        return f"//{rest}" if rest else "//"
+    normalized = re.sub(r"/+", "/", normalized)
+    if normalized == "/":
+        return "/"
+    if len(normalized) == 3 and normalized[0].isalpha() and normalized[1:] == ":/":
+        return normalized
+    return normalized.rstrip("/")
+
+
 def _read_mounted_targets(
     mountinfo_path: str = "/proc/self/mountinfo",
-) -> set[str] | None:
-    """Return normalized mount-point paths from mountinfo, or None if unreadable."""
+) -> dict[str, _MountInfoEntry | None] | None:
+    """Return mount metadata keyed by normalized mount point, or None if unreadable.
+
+    Malformed or stacked entries for a mount point map to ``None`` so callers
+    still treat the target as mounted and force a clean remount.
+    """
     try:
         with open(mountinfo_path, encoding="utf-8", errors="surrogateescape") as f:
             lines = f.read().splitlines()
     except OSError:
         return None
-    targets: set[str] = set()
+    targets: dict[str, _MountInfoEntry | None] = {}
     for line in lines:
         parts = line.split(" ")
         if len(parts) < 5:
             continue
         mount_point = _strip_trailing_slashes(_unescape_mountinfo_path(parts[4]))
-        if mount_point:
-            targets.add(mount_point)
+        if not mount_point:
+            continue
+        if mount_point in targets:
+            # Stacked/duplicate mounts on the same target: force clean remount.
+            targets[mount_point] = None
+            continue
+        if len(parts) < 6:
+            targets[mount_point] = None
+            continue
+        try:
+            sep_idx = parts.index("-", 6)
+        except ValueError:
+            targets[mount_point] = None
+            continue
+        if len(parts) != sep_idx + 4:
+            targets[mount_point] = None
+            continue
+        fs_type = parts[sep_idx + 1]
+        mount_source = _unescape_mountinfo_path(parts[sep_idx + 2])
+        if not fs_type or not mount_source:
+            targets[mount_point] = None
+            continue
+        targets[mount_point] = _MountInfoEntry(
+            fs_type=fs_type,
+            mount_source=mount_source,
+            vfs_options=_parse_mount_options(parts[5]),
+            super_options=_parse_mount_options(parts[sep_idx + 3]),
+        )
     return targets
+
+
+def _drvfs_mount_matches(
+    entry: _MountInfoEntry | None,
+    win_path: str,
+    *,
+    read_only: bool,
+    require_metadata: bool = True,
+) -> bool:
+    """Return True only if an active mountinfo entry satisfies all drvfs requirements."""
+    if entry is None or entry.fs_type != "drvfs":
+        return False
+    expected_source = _normalize_windows_mount_source(win_path)
+    actual_source = _normalize_windows_mount_source(entry.mount_source)
+    if not expected_source or actual_source != expected_source:
+        return False
+    expected_mode = "ro" if read_only else "rw"
+    disallowed_mode = "rw" if read_only else "ro"
+    if (
+        expected_mode not in entry.vfs_options
+        or disallowed_mode in entry.vfs_options
+        or expected_mode not in entry.super_options
+        or disallowed_mode in entry.super_options
+    ):
+        return False
+    if f"uid={GUI_UID}" not in entry.super_options:
+        return False
+    if f"gid={GUI_GID}" not in entry.super_options:
+        return False
+    return not (require_metadata and "metadata" not in entry.super_options)
 
 
 def _mount_drvfs_target(
@@ -780,7 +1086,7 @@ def _mount_drvfs_target(
     target: str,
     *,
     read_only: bool,
-    mounted_targets: set[str] | None,
+    mounted_targets: Mapping[str, _MountInfoEntry | None] | None,
     mount_timeout: float = _MOUNT_DRVFS_TIMEOUT_SEC,
     umount_timeout: float = _UMOUNT_TIMEOUT_SEC,
 ) -> int:
@@ -788,6 +1094,17 @@ def _mount_drvfs_target(
     if not path_has_no_symlinks(target):
         return 1
     norm_target = _strip_trailing_slashes(target)
+    if (
+        mounted_targets is not None
+        and norm_target in mounted_targets
+        and _drvfs_mount_matches(
+            mounted_targets[norm_target],
+            win_path,
+            read_only=read_only,
+            require_metadata=True,
+        )
+    ):
+        return 0
     if mounted_targets is None or norm_target in mounted_targets:
         _, umount_timed_out = _run_bounded(
             ["umount", target],
@@ -987,46 +1304,53 @@ def setup_wsl_mounts(
 
 def setup_filesystem() -> None:
     """Create persistent directories, align ownership/modes, migrate dotfiles, and bind symlinks."""
+    stat_cache: dict[str, os.stat_result] = {}
+
+    _ensure_dir(
+        "/run/hi0-gui", uid=GUI_UID, gid=GUI_GID, mode=0o700, stat_cache=stat_cache
+    )
+    _ensure_dir("/host", uid=GUI_UID, gid=GUI_GID, mode=0o755, stat_cache=stat_cache)
     safe_mkdir(
-        "/run/hi0-gui",
-        "/host",
-        "/opt/hi0-apps",
         "/workspace/input",
         "/workspace/downloads",
         "/workspace/out",
+        stat_cache=stat_cache,
     )
-    safe_chown(GUI_UID, GUI_GID, "/run/hi0-gui", "/host")
-    safe_chmod(0o700, "/run/hi0-gui")
-    safe_chmod(0o755, "/host")
 
     # System/root-owned trees under /opt/hi0-apps: NEVER writable by guiuser
     for sys_dir in _ROOT_SYS_DIRS:
-        _unlink_if_symlink(sys_dir)
-    safe_mkdir("/opt/hi0-apps/apt-cache/partial", "/opt/hi0-apps/opt")
-    safe_chown(0, 0, *_ROOT_SYS_DIRS)
-    safe_chmod(0o755, *_ROOT_SYS_DIRS)
+        _unlink_if_symlink(sys_dir, stat_cache=stat_cache)
+    for sys_dir in _ROOT_SYS_DIRS:
+        _ensure_dir(sys_dir, uid=0, gid=0, mode=0o755, stat_cache=stat_cache)
 
     # Persistent user-owned developer toolchains, CLI caches, dotfiles & agent configs
-    _unlink_if_symlink("/opt/hi0-apps/user")
-    safe_mkdir(*_USER_MKDIR_DIRS)
+    _unlink_if_symlink("/opt/hi0-apps/user", stat_cache=stat_cache)
+    for user_dir in _USER_SKELETON_CHOWN_DIRS:
+        if user_dir in _USER_CHMOD_0700_SET:
+            mode: int | None = 0o700
+        elif user_dir in _USER_CHMOD_0755_SET:
+            mode = 0o755
+        else:
+            mode = None
+        _ensure_dir(
+            user_dir, uid=GUI_UID, gid=GUI_GID, mode=mode, stat_cache=stat_cache
+        )
 
     # Native ext4 package/build caches & fast local scratch workspace (avoids WSL2 drvfs 8.4x slowdown)
-    safe_mkdir(*_EXT4_CACHE_DIRS)
-    safe_chown(GUI_UID, GUI_GID, *_EXT4_CACHE_DIRS)
-    safe_chmod(0o755, *_EXT4_CACHE_DIRS)
+    for cache_dir in _EXT4_CACHE_DIRS:
+        _ensure_dir(
+            cache_dir, uid=GUI_UID, gid=GUI_GID, mode=0o755, stat_cache=stat_cache
+        )
 
-    _migrate_legacy_gui_dotfiles()
-    safe_ensure_user_file(0o600, *_USER_DOTFILES)
-
-    # Non-recursive ownership on skeleton dirs every boot; one-time recursive migration per stamp
-    safe_chown(GUI_UID, GUI_GID, *_USER_SKELETON_CHOWN_DIRS)
+    _migrate_legacy_gui_dotfiles(stat_cache=stat_cache)
+    safe_ensure_user_file(0o600, *_USER_DOTFILES, stat_cache=stat_cache)
 
     perms_stamp = "/opt/hi0-apps/.hi0-perms-v4"
     if not os.path.isfile(perms_stamp):
         for udir in _USER_RECURSIVE_MIGRATION_DIRS:
-            _chown_recursive_nofollow(udir, GUI_UID, GUI_GID)
-        _unlink_if_symlink(perms_stamp)
-        if path_has_no_symlinks(perms_stamp):
+            _chown_recursive_nofollow(udir, GUI_UID, GUI_GID, stat_cache=stat_cache)
+        _unlink_if_symlink(perms_stamp, stat_cache=stat_cache)
+        if path_has_no_symlinks(perms_stamp, stat_cache=stat_cache):
             try:
                 fd = os.open(
                     perms_stamp,
@@ -1054,7 +1378,7 @@ def setup_filesystem() -> None:
             continue
         opt_dir = os.path.join(opt_root, opt_name)
         try:
-            st = os.lstat(opt_dir)
+            st = _lstat_cached(opt_dir, stat_cache)
         except OSError:
             continue
         if not stat.S_ISDIR(st.st_mode):
@@ -1063,40 +1387,33 @@ def setup_filesystem() -> None:
         try:
             dst_st = os.lstat(dst)
         except FileNotFoundError:
-            _replace_symlink(opt_dir, dst)
+            _replace_symlink(opt_dir, dst, stat_cache=stat_cache)
         except OSError:
             continue
         else:
             if stat.S_ISLNK(dst_st.st_mode):
-                _replace_symlink(opt_dir, dst)
-
-    safe_chmod(
-        0o700,
-        "/run/hi0-gui",
-        "/opt/hi0-apps/user/agents",
-        "/opt/hi0-apps/user/dotfiles/ssh",
-    )
-    safe_chmod(0o600, *_USER_DOTFILES)
-    safe_chmod(0o755, *_USER_CHMOD_0755_DIRS)
+                _replace_symlink(opt_dir, dst, stat_cache=stat_cache)
 
     for src, dst in _PERSIST_DIR_LINKS:
-        link_persist_dir(src, dst)
+        link_persist_dir(src, dst, stat_cache=stat_cache)
     for src, dst in _PERSIST_FILE_LINKS:
-        link_persist_file(src, dst)
+        link_persist_file(src, dst, stat_cache=stat_cache)
 
-    safe_mkdir("/home/guiuser/.local/bin")
+    safe_mkdir("/home/guiuser/.local/bin", stat_cache=stat_cache)
     local_dir = "/home/guiuser/.local"
     try:
-        lst = os.lstat(local_dir)
+        lst = _lstat_cached(local_dir, stat_cache)
     except OSError:
         lst = None
     if (
         lst is not None
         and stat.S_ISDIR(lst.st_mode)
-        and path_has_no_symlinks(local_dir)
+        and path_has_no_symlinks(local_dir, stat_cache=stat_cache)
     ):
         if lst.st_uid != GUI_UID or lst.st_gid != GUI_GID:
-            _chown_recursive_nofollow(local_dir, GUI_UID, GUI_GID)
+            _chown_recursive_nofollow(
+                local_dir, GUI_UID, GUI_GID, stat_cache=stat_cache
+            )
         else:
             safe_chown(
                 GUI_UID,
@@ -1104,45 +1421,63 @@ def setup_filesystem() -> None:
                 local_dir,
                 "/home/guiuser/.local/bin",
                 "/home/guiuser/.local/share",
+                stat_cache=stat_cache,
             )
-    safe_chmod(0o755, "/home/guiuser/.local", "/home/guiuser/.local/bin")
+    safe_chmod(
+        0o755,
+        "/home/guiuser/.local",
+        "/home/guiuser/.local/bin",
+        stat_cache=stat_cache,
+    )
 
     config_dir = "/home/guiuser/.config"
     try:
-        cst = os.lstat(config_dir)
+        cst = _lstat_cached(config_dir, stat_cache)
     except OSError:
         cst = None
     if (
         cst is not None
         and stat.S_ISDIR(cst.st_mode)
-        and path_has_no_symlinks(config_dir)
+        and path_has_no_symlinks(config_dir, stat_cache=stat_cache)
     ):
-        safe_mkdir("/home/guiuser/.config/gtk-3.0")
-        safe_chown(GUI_UID, GUI_GID, "/home/guiuser/.config/gtk-3.0")
-        ensure_gtk_bookmark("/home/guiuser/.config/gtk-3.0/bookmarks")
+        _ensure_dir(
+            "/home/guiuser/.config/gtk-3.0",
+            uid=GUI_UID,
+            gid=GUI_GID,
+            stat_cache=stat_cache,
+        )
+        ensure_gtk_bookmark(
+            "/home/guiuser/.config/gtk-3.0/bookmarks", stat_cache=stat_cache
+        )
         if cst.st_uid != GUI_UID or cst.st_gid != GUI_GID:
-            _chown_recursive_nofollow(config_dir, GUI_UID, GUI_GID)
+            _chown_recursive_nofollow(
+                config_dir, GUI_UID, GUI_GID, stat_cache=stat_cache
+            )
         else:
-            safe_chown(GUI_UID, GUI_GID, config_dir, "/home/guiuser/.config/gtk-3.0")
+            safe_chown(
+                GUI_UID,
+                GUI_GID,
+                config_dir,
+                "/home/guiuser/.config/gtk-3.0",
+                stat_cache=stat_cache,
+            )
 
     # Persistent host-backed user state (browser profiles & desktop configs)
-    _unlink_if_symlink("/var/lib/hi0-state")
-    safe_mkdir(*_STATE_DIRS)
-    safe_chown(GUI_UID, GUI_GID, *_STATE_DIRS)
-    safe_chmod(
-        0o755,
-        "/var/lib/hi0-state",
-        "/var/lib/hi0-state/config",
-        "/var/lib/hi0-state/config/chromium",
-        "/var/lib/hi0-state/config/gtk-3.0",
-        "/var/lib/hi0-state/config/gtk-4.0",
-        "/var/lib/hi0-state/config/foot",
-        "/var/lib/hi0-state/local-share",
-    )
-    safe_chmod(0o700, "/var/lib/hi0-state/browser-profile")
+    _unlink_if_symlink("/var/lib/hi0-state", stat_cache=stat_cache)
+    for state_dir in _STATE_DIRS:
+        state_mode = (
+            0o700 if state_dir == "/var/lib/hi0-state/browser-profile" else 0o755
+        )
+        _ensure_dir(
+            state_dir,
+            uid=GUI_UID,
+            gid=GUI_GID,
+            mode=state_mode,
+            stat_cache=stat_cache,
+        )
 
     for src, dst in _STATE_SEED_LINKS:
-        seed_and_link_persist_dir(src, dst)
+        seed_and_link_persist_dir(src, dst, stat_cache=stat_cache)
 
     if os.path.isdir("/dev/shm"):
         try:
@@ -1262,6 +1597,136 @@ def _can_rx_dir(path: str) -> bool:
     )
 
 
+def _posix_mode_allows(
+    st: os.stat_result,
+    *,
+    uid: int,
+    gids: set[int],
+    need_read: bool,
+    need_write: bool,
+    need_exec: bool,
+) -> bool:
+    mode = stat.S_IMODE(st.st_mode)
+    if st.st_uid == uid:
+        r_bit, w_bit, x_bit = stat.S_IRUSR, stat.S_IWUSR, stat.S_IXUSR
+    elif st.st_gid in gids:
+        r_bit, w_bit, x_bit = stat.S_IRGRP, stat.S_IWGRP, stat.S_IXGRP
+    else:
+        r_bit, w_bit, x_bit = stat.S_IROTH, stat.S_IWOTH, stat.S_IXOTH
+    if need_read and not (mode & r_bit):
+        return False
+    if need_write and not (mode & w_bit):
+        return False
+    return not (need_exec and not (mode & x_bit))
+
+
+def _has_blocking_or_unknown_acl(path: str) -> bool:
+    """Return True if path has a POSIX access ACL or xattr inspection fails unexpectedly."""
+    listxattr = getattr(os, "listxattr", None)
+    if listxattr is None:
+        return True
+    try:
+        attrs = listxattr(path, follow_symlinks=False)
+    except OSError as exc:
+        unsupported = {
+            err
+            for err in (
+                getattr(errno, "ENOTSUP", None),
+                getattr(errno, "EOPNOTSUPP", None),
+            )
+            if err is not None
+        }
+        return exc.errno not in unsupported
+    return "system.posix_acl_access" in attrs
+
+
+def _posix_guiuser_can_access(
+    path: str,
+    *,
+    need_read: bool = False,
+    need_write: bool = False,
+    need_exec: bool = False,
+    uid: int = GUI_UID,
+    gid: int = GUI_GID,
+    gids: set[int] | None = None,
+) -> bool:
+    """Fast-path POSIX DAC check for guiuser; returns True only when access is unambiguously granted."""
+    if not path or not path.startswith("/"):
+        return False
+    cur = _strip_trailing_slashes(path)
+    if not cur:
+        return False
+
+    if gids is None:
+        try:
+            gids = set(os.getgrouplist("guiuser", gid)) | {gid}
+        except (OSError, PermissionError):
+            return False
+
+    ancestors: list[str] = []
+    if cur != "/":
+        walk = resolve_parent_dir(cur)
+        while True:
+            ancestors.append(walk)
+            if walk == "/":
+                break
+            nxt = resolve_parent_dir(walk)
+            if nxt == walk:
+                break
+            walk = nxt
+
+    for anc in reversed(ancestors):
+        try:
+            ast = os.lstat(anc)
+        except OSError:
+            return False
+        if stat.S_ISLNK(ast.st_mode) or not stat.S_ISDIR(ast.st_mode):
+            return False
+        if _has_blocking_or_unknown_acl(anc):
+            return False
+        if not _posix_mode_allows(
+            ast,
+            uid=uid,
+            gids=gids,
+            need_read=False,
+            need_write=False,
+            need_exec=True,
+        ):
+            return False
+
+    try:
+        st = os.lstat(cur)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return False
+    if _has_blocking_or_unknown_acl(cur):
+        return False
+    if not _posix_mode_allows(
+        st,
+        uid=uid,
+        gids=gids,
+        need_read=need_read,
+        need_write=need_write,
+        need_exec=need_exec,
+    ):
+        return False
+
+    if need_write:
+        statvfs = getattr(os, "statvfs", None)
+        if statvfs is None:
+            return False
+        try:
+            vfs = statvfs(cur)
+        except OSError:
+            return False
+        st_rdonly = getattr(os, "ST_RDONLY", 1)
+        if vfs.f_flag & st_rdonly:
+            return False
+
+    return True
+
+
 def _is_safe_dir(path: str) -> bool:
     if not path_has_no_symlinks(path):
         return False
@@ -1295,6 +1760,45 @@ def align_workspace_groups_and_permissions() -> None:
 
     ws_dl_ok, ws_out_ok, ws_in_ok = ws_present
     if not (ws_dl_ok or ws_out_ok or ws_in_ok):
+        return
+
+    try:
+        gui_gids: set[int] | None = set(os.getgrouplist("guiuser", GUI_GID)) | {GUI_GID}
+    except (OSError, PermissionError):
+        gui_gids = None
+
+    if (
+        gui_gids is not None
+        and (
+            not ws_dl_ok
+            or _posix_guiuser_can_access(
+                "/workspace/downloads",
+                need_read=True,
+                need_write=True,
+                need_exec=True,
+                gids=gui_gids,
+            )
+        )
+        and (
+            not ws_out_ok
+            or _posix_guiuser_can_access(
+                "/workspace/out",
+                need_read=True,
+                need_write=True,
+                need_exec=True,
+                gids=gui_gids,
+            )
+        )
+        and (
+            not ws_in_ok
+            or _posix_guiuser_can_access(
+                "/workspace/input",
+                need_read=True,
+                need_exec=True,
+                gids=gui_gids,
+            )
+        )
+    ):
         return
 
     fast_script = (
@@ -1468,12 +1972,15 @@ def detect_gpu_and_write_json(
     )
     gui_can_access = False
     if has_dxg:
-        gui_can_access = (
-            _run_as_guiuser(
-                ["/bin/sh", "-c", 'test -r "$1" && test -w "$1"', "--", dxg_path]
+        if _posix_guiuser_can_access(dxg_path, need_read=True, need_write=True):
+            gui_can_access = True
+        else:
+            gui_can_access = (
+                _run_as_guiuser(
+                    ["/bin/sh", "-c", 'test -r "$1" && test -w "$1"', "--", dxg_path]
+                )
+                == 0
             )
-            == 0
-        )
 
     adapter = None
     available = has_dxg and has_d3d12_lib and has_mesa_dri and gui_can_access
@@ -1651,30 +2158,15 @@ def stage_launcher_token(
     return True
 
 
-def main(*, ldconfig_join_timeout: float = _LDCONFIG_JOIN_TIMEOUT_SEC) -> None:
-    ldconfig_thread = threading.Thread(
-        target=ensure_wsl_ldconfig,
-        name="hi0-wsl-ldconfig",
-        daemon=True,
-    )
-    ldconfig_thread.start()
+def main() -> None:
+    setup_wsl_mounts()
+    setup_filesystem()
+    align_workspace_groups_and_permissions()
     try:
-        setup_wsl_mounts()
-        setup_filesystem()
-        align_workspace_groups_and_permissions()
-        try:
-            detect_gpu_and_write_json()
-        except OSError:
-            pass
-        stage_launcher_token()
-    finally:
-        ldconfig_thread.join(timeout=ldconfig_join_timeout)
-        if ldconfig_thread.is_alive():
-            sys.stderr.write(
-                f"[hi0-boot] ldconfig thread still running after "
-                f"{ldconfig_join_timeout:g}s; continuing boot\n"
-            )
-            sys.stderr.flush()
+        detect_gpu_and_write_json()
+    except OSError:
+        pass
+    stage_launcher_token()
 
 
 if __name__ == "__main__":

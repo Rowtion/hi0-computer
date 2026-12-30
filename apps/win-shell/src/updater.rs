@@ -39,7 +39,8 @@ const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 /// Win32 `ERROR_CANCELLED` (1223): returned by `ShellExecuteExW` when the user cancels UAC.
 pub const WIN32_ERROR_CANCELLED: u32 = 1223;
 /// Maximum time (5 minutes) `hi0-updater.exe` waits for the silent Inno Setup installer before
-/// timing out and relaunching the previous `Hi0.exe`.
+/// timing out and exiting without relaunching `Hi0.exe` or deleting staging files (allowing a slow
+/// elevated installer to finish cleanly and relaunch via `/RELAUNCH`).
 pub const INSTALLER_WAIT_TIMEOUT_MS: u32 = 300_000;
 /// Win32 `WAIT_OBJECT_0` (0x00000000): waited process exited before timeout.
 pub const WIN32_WAIT_OBJECT_0: u32 = 0x0000_0000;
@@ -70,7 +71,14 @@ pub enum InstallerOutcome {
 
 impl InstallerOutcome {
     pub fn needs_recovery_relaunch(&self) -> bool {
-        !matches!(self, InstallerOutcome::Succeeded)
+        !matches!(
+            self,
+            InstallerOutcome::Succeeded | InstallerOutcome::TimedOut { .. }
+        )
+    }
+
+    pub fn should_cleanup_staging(&self) -> bool {
+        !matches!(self, InstallerOutcome::TimedOut { .. })
     }
 
     pub fn format_log_message(&self, staged_exe: &Path) -> String {
@@ -96,7 +104,7 @@ impl InstallerOutcome {
                 staged_exe.display()
             ),
             InstallerOutcome::TimedOut { timeout_ms } => format!(
-                "Update installer timed out after {}s ({timeout_ms}ms) for {}; relaunching previous Hi0.exe",
+                "Update installer timed out after {}s ({timeout_ms}ms) for {}; installer may still be running, skipping recovery relaunch and staging cleanup",
                 timeout_ms / 1000,
                 staged_exe.display()
             ),
@@ -511,7 +519,13 @@ fn main() {
         }
     }
 
-    cleanup_staging_and_schedule_self_delete(&staged_exe_path, &manifest_path, &staging_root_dir);
+    if outcome.should_cleanup_staging() {
+        cleanup_staging_and_schedule_self_delete(
+            &staged_exe_path,
+            &manifest_path,
+            &staging_root_dir,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -576,18 +590,28 @@ mod tests {
     fn classifies_installer_outcomes_and_formats_update_log_entries() {
         let exe = Path::new(r"C:\stage\Hi0-0.4.1-setup.exe");
         assert!(!InstallerOutcome::Succeeded.needs_recovery_relaunch());
+        assert!(InstallerOutcome::Succeeded.should_cleanup_staging());
 
         let cancelled = InstallerOutcome::UserCancelled {
             win32_error: WIN32_ERROR_CANCELLED,
         };
         assert!(cancelled.needs_recovery_relaunch());
+        assert!(cancelled.should_cleanup_staging());
         let msg = cancelled.format_log_message(exe);
         assert!(msg.contains("ERROR_CANCELLED"));
         assert!(msg.contains("1223"));
         assert!(msg.contains("relaunching previous Hi0.exe"));
 
+        let launch_failed = InstallerOutcome::LaunchFailed { win32_error: 5 };
+        assert!(launch_failed.needs_recovery_relaunch());
+        assert!(launch_failed.should_cleanup_staging());
+
+        assert!(InstallerOutcome::MissingInstaller.needs_recovery_relaunch());
+        assert!(InstallerOutcome::MissingInstaller.should_cleanup_staging());
+
         let non_zero = InstallerOutcome::NonZeroExit { exit_code: 5 };
         assert!(non_zero.needs_recovery_relaunch());
+        assert!(non_zero.should_cleanup_staging());
         let msg = non_zero.format_log_message(exe);
         assert!(msg.contains("non-zero code 5"));
         assert!(msg.contains("relaunching previous Hi0.exe"));
@@ -596,10 +620,13 @@ mod tests {
             timeout_ms: INSTALLER_WAIT_TIMEOUT_MS,
         };
         assert_eq!(INSTALLER_WAIT_TIMEOUT_MS, 300_000);
-        assert!(timed_out.needs_recovery_relaunch());
+        assert!(!timed_out.needs_recovery_relaunch());
+        assert!(!timed_out.should_cleanup_staging());
         let timeout_msg = timed_out.format_log_message(exe);
         assert!(timeout_msg.contains("timed out after 300s (300000ms)"));
-        assert!(timeout_msg.contains("relaunching previous Hi0.exe"));
+        assert!(timeout_msg.contains("installer may still be running"));
+        assert!(timeout_msg.contains("skipping recovery relaunch and staging cleanup"));
+        assert!(!timeout_msg.contains("relaunching previous Hi0.exe"));
 
         assert_eq!(
             classify_installer_wait_result(WIN32_WAIT_TIMEOUT, None, 0, INSTALLER_WAIT_TIMEOUT_MS,),

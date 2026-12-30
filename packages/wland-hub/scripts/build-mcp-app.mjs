@@ -9,8 +9,8 @@ const pkgRoot = resolve(here, '..');
 const liveEntryFile = join(pkgRoot, 'mcp-app-ui', 'live-desktop.ts');
 const distDir = join(pkgRoot, 'dist');
 const liveOutHtmlFile = join(distDir, 'mcp-app-live.html');
-const firewallSrcFile = resolve(pkgRoot, '..', '..', 'container', 'firewall.sh');
-const firewallOutFile = join(distDir, 'firewall.sh');
+const firewallSrcFile = resolve(pkgRoot, '..', '..', 'container', 'firewall.py');
+const firewallOutFile = join(distDir, 'firewall.py');
 const artifactLibsSrcDir = join(pkgRoot, 'assets', 'artifact-libs');
 const artifactLibsOutDir = join(distDir, 'artifact-libs');
 

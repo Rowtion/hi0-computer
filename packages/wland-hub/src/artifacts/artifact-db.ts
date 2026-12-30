@@ -717,6 +717,11 @@ export class ArtifactDbManager {
     const existing = this.handles.get(artifactId);
     if (existing) {
       try {
+        existing.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      } catch {
+        // Ignore checkpoint error before close
+      }
+      try {
         existing.db.close();
       } catch {
         // Ignore

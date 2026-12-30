@@ -31,6 +31,7 @@ import {
   normalizeTimezone,
   normalizeTurnUsage,
   rememberUserProfileFact,
+  resolveActiveManagedPromptOverlay,
   runWithManagedPromptOverlay,
   syncExternalModelCatalog,
   type FxAgentHostTool,
@@ -531,7 +532,14 @@ export interface ManagedAgentBackend {
   startQueuedTaskTurn?(sessionId: string, prompt: string, taskId?: string): Promise<void>;
   migrateLegacyPlaintextSecrets?(): void;
   exportSqliteSnapshot?(destPath: string): void;
-  restoreSqliteSnapshot?(srcPath: string): { conversations: number; providerProfiles: number };
+  beginRestoreQuiesce?(): Promise<void>;
+  endRestoreQuiesce?(): void;
+  restoreSqliteSnapshot?(
+    srcPath: string,
+    options?: { preserveCredentials?: boolean },
+  ): Promise<{ conversations: number; providerProfiles: number }>;
+  closeRuntime?(options?: { timeoutMs?: number }): Promise<void> | void;
+  closePersistence?(): Promise<void> | void;
   close(): Promise<void> | void;
 }
 
@@ -736,13 +744,39 @@ export interface ManagedAgentHostDeps {
   schedulerTickIntervalMs?: number;
 }
 
+const BROWSER_INTENT_URL_RE = /(?:https?:\/\/|www\.|localhost:\d+)/i;
+const BROWSER_INTENT_EN_RE =
+  /\b(?:browser|chromium|chrome|tabs?|pages?|webpage|website|sites?|web|url|screens?|screenshot|viewport|dom|iframe|canvas|localstorage|buttons?|inputs?|forms?|dropdown|checkbox|modal|dialog|popup|navbar|sidebar|menu|links?|selectors?|xpath|elements?|table|textbox|textarea|slider|captcha|click|double-?click|right-?click|scroll|hover|navigate|browse|reload|refresh|submit|fill|autofill|scrape|crawl|automate|browser_script|browser_action|play|game|2048|score|highscore|high\s+score|leaderboard|sign\s+in|log\s+in|login|checkout)\b/i;
+const BROWSER_INTENT_ZH_RE =
+  /浏览器|网页|页面|标签页?|网站|网址|链接|屏幕|画面|当前页|按钮|输入框|表单|下拉|弹窗|菜单|元素|选择[器框]|复选框|画布|点击|点一下|滚动|翻页|刷新|跳转|导航|浏览|打开|搜索|填写|提交|抓取|爬取|自动化|玩|游戏|分数|高分|刷分|刷爆|登录|下单|结算/;
+
+/**
+ * Positive browser-intent matcher used to gate pre-turn CDP page inspection.
+ * Returns true only when the user prompt explicitly references a URL, browser,
+ * page, tab, screen, web UI element, or active-page action.
+ */
+export function promptHasBrowserIntent(promptText: string): boolean {
+  const clean = promptText.trim();
+  if (!clean) return false;
+  return (
+    BROWSER_INTENT_URL_RE.test(clean) ||
+    BROWSER_INTENT_EN_RE.test(clean) ||
+    BROWSER_INTENT_ZH_RE.test(clean)
+  );
+}
+
 export interface ManagedAgentHost {
   readonly tools: readonly FxAgentHostTool[];
   isConfigured(): boolean;
   ensureVaultReady?(): Promise<boolean>;
   migrateLegacyPlaintextSecrets(): void;
   exportSqliteSnapshot?(destPath: string): void;
-  restoreSqliteSnapshot?(srcPath: string): { conversations: number; providerProfiles: number };
+  beginRestoreQuiesce?(): Promise<void>;
+  endRestoreQuiesce?(): void;
+  restoreSqliteSnapshot?(
+    srcPath: string,
+    options?: { preserveCredentials?: boolean },
+  ): Promise<{ conversations: number; providerProfiles: number }>;
   getStatus(): ManagedAgentStatusResponse;
   getProviders(): {
     ok: true;
@@ -939,6 +973,8 @@ export interface ManagedAgentHost {
   deleteSchedule(scheduleId: string): boolean;
   nudgeScheduler(): void;
   runSchedulerTick(now?: number): Promise<void>;
+  closeRuntime?(options?: { timeoutMs?: number }): Promise<void>;
+  closePersistence?(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -1656,6 +1692,9 @@ function createDefaultInMemoryBackend(
           );
         }
 
+        if (hooks?.turnExecutor) {
+          await resolveActiveManagedPromptOverlay();
+        }
         const execOutcome = hooks?.turnExecutor
           ? await hooks.turnExecutor({
               sessionId: rec.id,
@@ -4522,6 +4561,9 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
   }
 
   let schedulerRef: ManagedTaskScheduler | null = null;
+  let runtimeClosePromise: Promise<void> | null = null;
+  let persistenceClosePromise: Promise<void> | null = null;
+  let hostClosePromise: Promise<void> | null = null;
   const lastMirroredTaskMessageIdBySession = new Map<string, string>();
 
   function onTurnFinished(info: { sessionId: string; hasRemainingActiveTurns: boolean }): void {
@@ -4971,24 +5013,16 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       }
 
       // On fresh Task Desktop turns (or mainSession turns when Host Browser ALREADY has a live
-      // non-blank tab open), pre-attach a fast (<300ms) privacy-safe snapshot of the active
-      // browser tab so automation workers can launch on Turn 1 without probe turns.
-      // Gate strictly on an open non-blank Host Browser tab (when wired) + skip pure
-      // non-browser shell/code prompts so text Q&A / coding turns never stall on CDP inspect.
+      // non-blank HTTP/HTTPS tab open), pre-attach a fast (<300ms) privacy-safe snapshot of the
+      // active browser tab so automation workers can launch on Turn 1 without probe turns.
+      // Gate strictly on an open non-blank Host Browser tab (when wired) AND positive browser
+      // intent in the prompt so non-browser Q&A / coding turns never stall on CDP inspect.
       const hasLiveBrowserTab = deps.hasLiveHostBrowserTab ? deps.hasLiveHostBrowserTab() : true;
       const cleanPrompt = (promptText ?? '').trim();
-      const looksPureLocalCodeOrChat =
-        cleanPrompt.length > 0 &&
-        !/https?:\/\/|browser|tab|page|site|website|web|screen|click|scroll|play|game|2048|score|button|dom|url|浏览器|网页|页面|标签|屏幕|画面|点击|滚动|游戏|高分|刷爆|打开|搜索/i.test(
-          cleanPrompt,
-        ) &&
-        /^(?:hi|hello|hey|thanks|thank you|ok|okay|你好|谢谢|好的|git\b|npm\b|pnpm\b|python\b|node\b|ls\b|cat\b|grep\b|rg\b|explain\b|summarize\b|write a script|refactor\b|fix\b|写个|解释|总结)/i.test(
-          cleanPrompt,
-        );
 
       if (
         hasLiveBrowserTab &&
-        !looksPureLocalCodeOrChat &&
+        promptHasBrowserIntent(cleanPrompt) &&
         !isExplicitPrivacyTakeoverActive(deps.arbiter) &&
         sharedRegistry.has('browser_script') &&
         (isMainTarget || targetMessageCount <= 2)
@@ -5061,8 +5095,8 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       ? {
           ...(backend as ManagedTaskSchedulerBackend),
           startQueuedTaskTurn: async (sid, prompt, taskId) => {
-            const overlay = await buildCrossChannelPromptOverlay(sid, prompt);
-            return await runWithManagedPromptOverlay(overlay, () =>
+            const overlayPromise = buildCrossChannelPromptOverlay(sid, prompt);
+            return await runWithManagedPromptOverlay(overlayPromise, () =>
               (backend as ManagedTaskSchedulerBackend).startQueuedTaskTurn(sid, prompt, taskId),
             );
           },
@@ -5113,10 +5147,27 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
           },
         }
       : {}),
+    ...(backend.beginRestoreQuiesce
+      ? {
+          beginRestoreQuiesce(): Promise<void> {
+            return backend.beginRestoreQuiesce!();
+          },
+        }
+      : {}),
+    ...(backend.endRestoreQuiesce
+      ? {
+          endRestoreQuiesce(): void {
+            backend.endRestoreQuiesce!();
+          },
+        }
+      : {}),
     ...(backend.restoreSqliteSnapshot
       ? {
-          restoreSqliteSnapshot(srcPath: string): { conversations: number; providerProfiles: number } {
-            return backend.restoreSqliteSnapshot!(srcPath);
+          restoreSqliteSnapshot(
+            srcPath: string,
+            options?: { preserveCredentials?: boolean },
+          ): Promise<{ conversations: number; providerProfiles: number }> {
+            return backend.restoreSqliteSnapshot!(srcPath, options);
           },
         }
       : {}),
@@ -5458,8 +5509,8 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       return await backend.askSession(sessionId, question, options);
     },
     async submitInput(sessionId, text, options) {
-      const overlay = await buildCrossChannelPromptOverlay(sessionId, text);
-      const res = await runWithManagedPromptOverlay(overlay, () =>
+      const overlayPromise = buildCrossChannelPromptOverlay(sessionId, text);
+      const res = await runWithManagedPromptOverlay(overlayPromise, () =>
         backend.submitInput(sessionId, text, options),
       );
       if (res.mode === 'queued') {
@@ -5468,8 +5519,8 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       return res;
     },
     async steerSession(sessionId, text) {
-      const overlay = await buildCrossChannelPromptOverlay(sessionId, text);
-      return await runWithManagedPromptOverlay(overlay, () =>
+      const overlayPromise = buildCrossChannelPromptOverlay(sessionId, text);
+      return await runWithManagedPromptOverlay(overlayPromise, () =>
         backend.steerSession(sessionId, text),
       );
     },
@@ -5670,9 +5721,59 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         await schedulerRef.tick(now);
       }
     },
+    async closeRuntime(closeOptions) {
+      if (!runtimeClosePromise) {
+        runtimeClosePromise = (async () => {
+          schedulerRef?.close();
+          if (backend.closeRuntime) {
+            await backend.closeRuntime(closeOptions);
+          } else {
+            await backend.close();
+          }
+        })();
+      }
+      return runtimeClosePromise;
+    },
+    async closePersistence() {
+      if (!persistenceClosePromise) {
+        persistenceClosePromise = (async () => {
+          await backend.closePersistence?.();
+        })();
+      }
+      return persistenceClosePromise;
+    },
     async close() {
-      schedulerRef?.close();
-      await backend.close();
+      if (!hostClosePromise) {
+        hostClosePromise = (async () => {
+          let runtimeErr: unknown = null;
+          try {
+            if (!runtimeClosePromise) {
+              runtimeClosePromise = (async () => {
+                schedulerRef?.close();
+                if (backend.closeRuntime) {
+                  await backend.closeRuntime();
+                } else {
+                  await backend.close();
+                }
+              })();
+            }
+            await runtimeClosePromise;
+          } catch (err) {
+            runtimeErr = err;
+          } finally {
+            if (!persistenceClosePromise) {
+              persistenceClosePromise = (async () => {
+                await backend.closePersistence?.();
+              })();
+            }
+            await persistenceClosePromise;
+          }
+          if (runtimeErr) {
+            throw runtimeErr;
+          }
+        })();
+      }
+      return hostClosePromise;
     },
   };
 }

@@ -296,5 +296,8 @@
   "activity.queue.validationCron": "Please enter a valid 5-field cron expression.",
   "quickLook.copyFailed": "Copy failed",
   "activity.historyPanel.connectApps": "Connect AI apps",
-  "activity.historyPanel.expandSidebar": "Expand sidebar"
+  "activity.historyPanel.expandSidebar": "Expand sidebar",
+  "activity.managed.deleteConfirmTitle": "Delete task session?",
+  "activity.managed.deleteConfirmDesc": "Permanently delete \"{{title}}\" and its full conversation and execution log. This cannot be undone.",
+  "activity.queue.form.runAtRequiredLabel": "Run at"
 }

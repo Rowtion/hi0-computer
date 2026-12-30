@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
-import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { register } from 'node:module';
-import { createServer as createNetServer } from 'node:net';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { createServer as createViteServer } from 'vite';
+import {
+  findChromiumBinary,
+  launchHeadlessChromium,
+  startIsolatedViteServer,
+} from './chromium-harness';
 
 (globalThis as { React?: unknown }).React = React;
 
@@ -773,38 +774,6 @@ test('spatial-deliverable-store coalesces streaming compiles, flushes on timer &
   }
 });
 
-function findChromeBinaryForTest(): string | null {
-  const candidates = [
-    process.env.CHROME_BIN,
-    '/usr/bin/google-chrome',
-    '/usr/bin/google-chrome-stable',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  ].filter((p): p is string => Boolean(p));
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return null;
-}
-
-async function allocateFreePortForTest(): Promise<number> {
-  return await new Promise<number>((res, rej) => {
-    const srv = createNetServer();
-    srv.unref();
-    srv.on('error', rej);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      if (!addr || typeof addr !== 'object') {
-        srv.close(() => rej(new Error('Failed to allocate ephemeral port')));
-        return;
-      }
-      const { port } = addr;
-      srv.close((err) => (err ? rej(err) : res(port)));
-    });
-  });
-}
-
 async function waitForCondition<T>(
   fn: () => Promise<T>,
   predicate: (v: T) => boolean,
@@ -928,7 +897,7 @@ test('DesktopWidgetLayer observes data-theme switches for tone=auto custom-html 
   assert.match(ssrHtml, /data-widget-id="dark-w"[\s\S]*?color:\s*#eaf0f7/);
   assert.match(ssrHtml, /data-widget-id="light-w"[\s\S]*?color:\s*#111318/);
 
-  const chromeBin = findChromeBinaryForTest();
+  const chromeBin = findChromiumBinary();
   if (!chromeBin) {
     t.skip('No Chrome/Chromium binary available for live MutationObserver verification');
     return;
@@ -972,15 +941,12 @@ createRoot(document.getElementById('root')).render(
 window.__widgetThemeHarnessReady = true;
 `;
 
-  const vitePort = await allocateFreePortForTest();
-  const vite = await createViteServer({
+  const vite = await startIsolatedViteServer({
     root: consoleRoot,
-    cacheDir: resolve(consoleRoot, 'node_modules/.vite-test-widget-theme'),
-    logLevel: 'silent',
+    prefix: 'hi0-vite-widget-theme-',
     optimizeDeps: {
       entries: ['src/managed-agent/DesktopWidgetLayer.tsx'],
     },
-    server: { port: vitePort, strictPort: false, host: '127.0.0.1' },
     plugins: [
       {
         name: 'widget-theme-observer-test-harness',
@@ -1010,49 +976,20 @@ window.__widgetThemeHarnessReady = true;
     ],
   });
 
-  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-widget-theme-test-'));
-  let chrome: ChildProcess | null = null;
+  let chrome: Awaited<ReturnType<typeof launchHeadlessChromium>> | null = null;
   let ws: WebSocket | null = null;
 
   try {
-    await vite.listen();
-    const addr = vite.httpServer?.address();
-    assert.ok(addr && typeof addr === 'object');
-    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    const baseUrl = vite.baseUrl;
 
-    const cdpPort = await allocateFreePortForTest();
-    chrome = spawn(
-      chromeBin,
-      [
-        '--headless=new',
-        '--no-sandbox',
-        '--disable-gpu',
-        '--disable-dev-shm-usage',
-        '--window-size=1280,800',
-        `--remote-debugging-port=${cdpPort}`,
-        `--user-data-dir=${userDataDir}`,
-        `${baseUrl}/__widget_theme_test__.html`,
-      ],
-      { stdio: 'ignore' },
-    );
+    chrome = await launchHeadlessChromium({
+      chromePath: chromeBin,
+      windowSize: '1280,800',
+      url: `${baseUrl}/__widget_theme_test__.html`,
+      prefix: 'hi0-widget-theme-test-',
+    });
 
-    const targets = await waitForCondition(
-      async () => {
-        try {
-          const r = await fetch(`http://127.0.0.1:${cdpPort}/json`);
-          if (!r.ok) return [];
-          return (await r.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
-        } catch {
-          return [];
-        }
-      },
-      (list) => list.some((item) => item.type === 'page' && Boolean(item.webSocketDebuggerUrl)),
-      10_000,
-    );
-    const pageTarget = targets.find((item) => item.type === 'page' && item.webSocketDebuggerUrl);
-    assert.ok(pageTarget?.webSocketDebuggerUrl, 'Chrome page CDP target should be available');
-
-    ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+    ws = new WebSocket(chrome.pageWebSocketUrl);
     let nextId = 1;
     const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
     ws.addEventListener('message', (ev) => {
@@ -1191,35 +1128,7 @@ window.__widgetThemeHarnessReady = true;
     } catch {
       // ignore
     }
-    if (chrome && chrome.exitCode === null) {
-      await new Promise<void>((resolveExit) => {
-        const timer = setTimeout(() => {
-          if (chrome && chrome.exitCode === null) {
-            try {
-              chrome.kill('SIGKILL');
-            } catch {
-              // ignore
-            }
-          }
-          resolveExit();
-        }, 1500);
-        chrome!.once('exit', () => {
-          clearTimeout(timer);
-          resolveExit();
-        });
-        try {
-          chrome!.kill('SIGTERM');
-        } catch {
-          clearTimeout(timer);
-          resolveExit();
-        }
-      });
-    }
+    chrome?.cleanup();
     await vite.close();
-    try {
-      rmSync(userDataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-    } catch {
-      // Ignore transient Chromium helper cleanup race on temp profile dir
-    }
   }
 });

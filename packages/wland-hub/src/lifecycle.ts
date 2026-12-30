@@ -6,7 +6,17 @@ import { redactSecretText } from './redaction.js';
  * bounds worst-case teardown to 4,000ms, fitting inside the 5,000ms CLI
  * force-exit timer budget with a 1,000ms margin.
  */
-export const DEFAULT_TEARDOWN_STEP_TIMEOUT_MS = 500;
+const DEFAULT_TEARDOWN_STEP_TIMEOUT_MS = 500;
+
+/**
+ * Default per-wave budgets for phased hub shutdown teardown.
+ * Wave 1 (ingress/listeners: 500ms) + Wave 2 (parallel subsystems: 2,000ms)
+ * + Wave 3 (reserved persistence flush: 1,500ms) = 4,000ms worst case,
+ * leaving a 1,000ms safety margin inside `CLI_SHUTDOWN_FORCE_EXIT_MS` (5,000ms).
+ */
+export const DEFAULT_INGRESS_TEARDOWN_WAVE_TIMEOUT_MS = 500;
+export const DEFAULT_SUBSYSTEM_TEARDOWN_WAVE_TIMEOUT_MS = 2_000;
+export const DEFAULT_PERSISTENCE_TEARDOWN_WAVE_TIMEOUT_MS = 1_500;
 
 /** Force-exit timer budget used by the CLI shutdown signal handler. */
 export const CLI_SHUTDOWN_FORCE_EXIT_MS = 5_000;
@@ -16,6 +26,12 @@ export interface TeardownStep {
   run: () => void | Promise<void>;
 }
 
+export interface TeardownWave {
+  name: string;
+  timeoutMs?: number;
+  steps: readonly TeardownStep[];
+}
+
 interface TeardownFailure {
   subsystem: string;
   error: Error;
@@ -23,6 +39,11 @@ interface TeardownFailure {
 
 export interface RunIsolatedTeardownOptions {
   stepTimeoutMs?: number;
+  logError?: (message: string) => void;
+}
+
+interface RunPhasedTeardownOptions {
+  defaultWaveTimeoutMs?: number;
   logError?: (message: string) => void;
 }
 
@@ -95,6 +116,69 @@ export async function runIsolatedTeardown(
       failures.push({ subsystem: step.name, error: taggedError });
       logError(`[hi0-hub] shutdown teardown failed subsystem=${step.name}: ${error.message}`);
     }
+  }
+
+  if (failures.length > 0) {
+    const names = failures.map((f) => f.subsystem).join(', ');
+    throw new AggregateError(
+      failures.map((f) => f.error),
+      `Hub shutdown failed in ${failures.length} subsystem(s): ${names}`,
+    );
+  }
+}
+
+/**
+ * Execute ordered teardown waves sequentially while running steps inside each
+ * wave concurrently with complete error isolation and a shared per-wave timeout
+ * budget. Subsequent waves (such as a final persistence flush) always run even
+ * if earlier waves report errors or timeouts.
+ * Logs every failing subsystem and throws an `AggregateError` if one or more
+ * steps fail.
+ */
+export async function runPhasedTeardown(
+  waves: readonly TeardownWave[],
+  options?: RunPhasedTeardownOptions,
+): Promise<void> {
+  const defaultWaveTimeoutMs =
+    typeof options?.defaultWaveTimeoutMs === 'number' &&
+    Number.isFinite(options.defaultWaveTimeoutMs) &&
+    options.defaultWaveTimeoutMs > 0
+      ? options.defaultWaveTimeoutMs
+      : DEFAULT_TEARDOWN_STEP_TIMEOUT_MS;
+  const logError = options?.logError ?? ((message: string) => console.error(message));
+
+  const failures: TeardownFailure[] = [];
+
+  for (const wave of waves) {
+    const waveTimeoutMs =
+      typeof wave.timeoutMs === 'number' && Number.isFinite(wave.timeoutMs) && wave.timeoutMs > 0
+        ? wave.timeoutMs
+        : defaultWaveTimeoutMs;
+    const waveDeadlineMs = Date.now() + waveTimeoutMs;
+
+    await Promise.all(
+      wave.steps.map(async (step) => {
+        try {
+          const result = step.run();
+          if (isPromiseLike(result)) {
+            const remainingMs = Math.max(1, waveDeadlineMs - Date.now());
+            try {
+              await awaitWithTimeout(Promise.resolve(result), remainingMs);
+            } catch (err) {
+              if (err instanceof Error && err.message === `Timed out after ${remainingMs}ms`) {
+                throw new Error(`Timed out after ${waveTimeoutMs}ms`, { cause: err });
+              }
+              throw err;
+            }
+          }
+        } catch (err) {
+          const error = toError(err);
+          const taggedError = new Error(`[${step.name}] ${error.message}`, { cause: error });
+          failures.push({ subsystem: step.name, error: taggedError });
+          logError(`[hi0-hub] shutdown teardown failed subsystem=${step.name}: ${error.message}`);
+        }
+      }),
+    );
   }
 
   if (failures.length > 0) {

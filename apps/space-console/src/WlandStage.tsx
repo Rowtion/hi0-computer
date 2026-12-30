@@ -1524,7 +1524,7 @@ export const WlandStage = memo(function WlandStage({
 
   const allocZ = (): number => {
     if (allocateWindowZRef.current) return allocateWindowZRef.current();
-    localZFallbackRef.current = localZFallbackRef.current >= 3090 ? 101 : localZFallbackRef.current + 1;
+    localZFallbackRef.current = localZFallbackRef.current >= 3088 ? 102 : localZFallbackRef.current + 2;
     return localZFallbackRef.current;
   };
   const topZ = (): number => getTopWindowZRef.current?.() ?? localZFallbackRef.current;
@@ -1560,9 +1560,14 @@ export const WlandStage = memo(function WlandStage({
     // instead of stealing focus and popping over the user's active panel.
     const preserveNativeFocus =
       nativeFocusedRef.current && controlStateRef.current !== 'AGENT_CONTROL';
-    const nextZ = preserveNativeFocus ? Math.max(100, topZ() - 1) : allocZ();
+    const nextZ = preserveNativeFocus ? Math.max(100, topZ() - 2) : allocZ();
     windowZMapRef.current.set(key, nextZ);
     if (notifyIfNew && !preserveNativeFocus) {
+      if (unifiedSpatialStageRef.current) {
+        windowZMapRef.current.set(HOST_BROWSER_WINDOW_KEY, nextZ);
+        browserZIndexRef.current = nextZ;
+        setBrowserZIndex(nextZ);
+      }
       nativeFocusedRef.current = false;
       onWaylandWindowFocusRef.current?.();
     }
@@ -1578,9 +1583,18 @@ export const WlandStage = memo(function WlandStage({
         const target = ev.target as HTMLElement | null;
         if (target?.closest('.hi0-win-ghost--minimize, .hi0-win-ghost--close')) return;
         lastFocusedRef.current = vw.key;
-        setBrowserFocused(false);
-        browserFocusedRef.current = false;
-        raiseWindowKey(vw.key, vw.element, true);
+        if (unifiedSpatialStageRef.current) {
+          const nextZ = raiseWindowKey(HOST_BROWSER_WINDOW_KEY, null, true);
+          browserZIndexRef.current = nextZ;
+          setBrowserZIndex(nextZ);
+          setBrowserFocused(true);
+          browserFocusedRef.current = true;
+          vw.element.style.zIndex = String(nextZ + 1);
+        } else {
+          setBrowserFocused(false);
+          browserFocusedRef.current = false;
+          raiseWindowKey(vw.key, vw.element, true);
+        }
         if (ev.target === vw.element && controlStateRef.current !== 'AGENT_CONTROL') {
           wlandRef.current?.input.focus(vw.conn, vw.surface);
         }
@@ -2003,6 +2017,9 @@ export const WlandStage = memo(function WlandStage({
     setBrowserFocused(true);
     browserFocusedRef.current = true;
     wlandRef.current?.input.blur();
+    if (unifiedSpatialStageRef.current) {
+      applyWaylandCanvasProjection(waylandProjectionRef.current);
+    }
   };
 
   const restoreHostBrowser = (preferOverview = false) => {
@@ -2318,7 +2335,9 @@ export const WlandStage = memo(function WlandStage({
       wl.engine.requestResize(vw.conn, vw.surface, w, h);
     };
 
-    const overlayZ = Math.max(121, browserZIndexRef.current + 1);
+    // Pair every projected Wayland canvas strictly at browserZIndex + 1 (within the 2-slot band
+    // allocated by allocateWindowZ), so guest frames + canvases never tear across SystemWindows.
+    const overlayZ = browserZIndexRef.current + 1;
     const hideAllProjected = proj.mode === 'hidden' || browserMinimizedRef.current;
     for (const vw of viewWins) {
       vw.element.dataset.spatialCard = 'true';
@@ -2346,7 +2365,7 @@ export const WlandStage = memo(function WlandStage({
       vw.element.dataset.spatialNeighbor = slot.stripNeighbor ? 'true' : 'false';
       vw.element.dataset.spatialPanning = proj.panning ? 'true' : 'false';
       vw.element.style.display = '';
-      vw.element.style.zIndex = String(isInteractive ? overlayZ + 1 : overlayZ);
+      vw.element.style.zIndex = String(overlayZ);
       vw.element.style.pointerEvents = isInteractive ? 'auto' : 'none';
       vw.element.style.left = '0px';
       vw.element.style.top = '0px';
@@ -3339,6 +3358,7 @@ export const WlandStage = memo(function WlandStage({
             const body = (await res.json()) as { ok?: boolean; sha256?: unknown };
             if (!cancelled && typeof body?.sha256 === 'string' && body.sha256) {
               lastSyncedGuestDigest = `image/png:${body.sha256}`;
+              lastSyncedGuestEtag = `"image/png:${body.sha256}"`;
             }
           } catch {
             // Fail silently if image conversion or guest clipboard upload fails.
@@ -3349,6 +3369,7 @@ export const WlandStage = memo(function WlandStage({
       const text = ev.clipboardData?.getData('text/plain');
       if (text) {
         lastSyncedGuestClipboard = text;
+        lastSyncedGuestEtag = '';
         setSelectionText(instance.engine, text);
       }
     };
@@ -3363,30 +3384,40 @@ export const WlandStage = memo(function WlandStage({
     let clipboardSyncSeq = 0;
     let lastSyncedGuestClipboard = '';
     let lastSyncedGuestDigest = '';
+    let lastSyncedGuestEtag = '';
     let isSyncingHostClipboard = false;
 
-    // Seed baseline guest clipboard state on mount without modifying the host clipboard so an early
-    // terminal Ctrl+C (SIGINT) never overwrites host clipboard contents with pre-existing guest data.
+    // Seed baseline guest clipboard state on mount via HEAD without downloading any payload body
+    // or modifying the host clipboard so an early terminal Ctrl+C (SIGINT) never overwrites host
+    // clipboard contents with pre-existing guest data.
     void hubFetch('/api/clipboard', {
+      method: 'HEAD',
       cache: 'no-store',
       headers: { Accept: CLIPBOARD_ACCEPT_HEADER },
     })
-      .then(async (res) => {
+      .then((res) => {
         if (cancelled || clipboardSyncSeq !== 0 || !res.ok) return;
         const contentType = (res.headers.get('content-type') || '').toLowerCase();
         const digestHeader = (res.headers.get('x-hi0-clipboard-sha256') || '').trim();
+        const etagHeader = (res.headers.get('etag') || '').trim();
         if (contentType.startsWith('image/png')) {
-          if (!cancelled && clipboardSyncSeq === 0 && digestHeader) {
+          if (digestHeader) {
             lastSyncedGuestDigest = `image/png:${digestHeader}`;
+          }
+          if (etagHeader) {
+            lastSyncedGuestEtag = etagHeader;
+          } else if (digestHeader) {
+            lastSyncedGuestEtag = `"image/png:${digestHeader}"`;
           }
           return;
         }
-        const body = (await res.json()) as { ok?: boolean; text?: unknown };
-        if (!cancelled && clipboardSyncSeq === 0 && typeof body?.text === 'string') {
-          lastSyncedGuestClipboard = body.text;
-          if (digestHeader) {
-            lastSyncedGuestDigest = `text/plain:${digestHeader}`;
-          }
+        if (digestHeader) {
+          lastSyncedGuestDigest = `text/plain:${digestHeader}`;
+        }
+        if (etagHeader) {
+          lastSyncedGuestEtag = etagHeader;
+        } else if (digestHeader) {
+          lastSyncedGuestEtag = `"text/plain:${digestHeader}"`;
         }
       })
       .catch(() => {});
@@ -3396,16 +3427,34 @@ export const WlandStage = memo(function WlandStage({
         return;
       }
       try {
+        const reqHeaders: Record<string, string> = { Accept: CLIPBOARD_ACCEPT_HEADER };
+        if (lastSyncedGuestEtag) {
+          reqHeaders['If-None-Match'] = lastSyncedGuestEtag;
+        }
         const res = await hubFetch('/api/clipboard', {
           cache: 'no-store',
-          headers: { Accept: CLIPBOARD_ACCEPT_HEADER },
+          headers: reqHeaders,
         });
         if (cancelled || !instance || isAgentControlRef.current || seq !== clipboardSyncSeq) {
+          return;
+        }
+        if (res.status === 304) {
+          const etagHeader = (res.headers.get('etag') || '').trim();
+          if (etagHeader) {
+            lastSyncedGuestEtag = etagHeader;
+          }
+          if (attempt === 0) {
+            clipboardSyncTimer = window.setTimeout(() => {
+              clipboardSyncTimer = undefined;
+              void runGuestClipboardSync(seq, 1);
+            }, GUEST_CLIPBOARD_RETRY_DELAY_MS);
+          }
           return;
         }
         if (!res.ok) return;
         const contentType = (res.headers.get('content-type') || '').toLowerCase();
         const digestHeader = (res.headers.get('x-hi0-clipboard-sha256') || '').trim();
+        const etagHeader = (res.headers.get('etag') || '').trim();
         if (contentType.startsWith('image/png')) {
           const imageDigest = digestHeader ? `image/png:${digestHeader}` : '';
           if (attempt === 0 && imageDigest && imageDigest === lastSyncedGuestDigest) {
@@ -3433,8 +3482,15 @@ export const WlandStage = memo(function WlandStage({
           isSyncingHostClipboard = true;
           try {
             const ok = await copyImageToClipboard(blob);
-            if (ok && imageDigest) {
-              lastSyncedGuestDigest = imageDigest;
+            if (ok) {
+              if (imageDigest) {
+                lastSyncedGuestDigest = imageDigest;
+              }
+              if (etagHeader) {
+                lastSyncedGuestEtag = etagHeader;
+              } else if (imageDigest) {
+                lastSyncedGuestEtag = `"${imageDigest}"`;
+              }
             }
           } finally {
             isSyncingHostClipboard = false;
@@ -3466,6 +3522,11 @@ export const WlandStage = memo(function WlandStage({
             lastSyncedGuestClipboard = text;
             if (textDigest) {
               lastSyncedGuestDigest = textDigest;
+            }
+            if (etagHeader) {
+              lastSyncedGuestEtag = etagHeader;
+            } else if (textDigest) {
+              lastSyncedGuestEtag = `"${textDigest}"`;
             }
           }
         } finally {
@@ -4476,7 +4537,7 @@ export const WlandStage = memo(function WlandStage({
           return;
         }
         const target = ev.target as HTMLElement | null;
-        if (target?.closest('.hi0-browser-win, .hi0-window')) {
+        if (target?.closest('.hi0-browser-win, .hi0-window, .hi0-syswin')) {
           return;
         }
         const totalCards =

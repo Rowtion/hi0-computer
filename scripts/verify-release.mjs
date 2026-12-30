@@ -324,7 +324,7 @@ await runCheck('Workspace dist artifacts present', async () => {
     'packages/wland-hub/dist/index.js',
     'packages/wland-hub/dist/server.js',
     'packages/wland-hub/dist/workspace-preview.js',
-    'packages/wland-hub/dist/firewall.sh',
+    'packages/wland-hub/dist/firewall.py',
     'packages/wland-hub/dist/mcp-app-live.html',
     'packages/mcp-server/dist/stdio.js',
     'apps/space-console/dist/index.html',
@@ -332,10 +332,10 @@ await runCheck('Workspace dist artifacts present', async () => {
   for (const rel of required) {
     assert.ok(existsSync(join(ROOT, rel)), `Missing built artifact: ${rel} (run pnpm build first)`);
   }
-  const fwSrc = sha256File(join(ROOT, 'container/firewall.sh'));
-  const fwDist = sha256File(join(ROOT, 'packages/wland-hub/dist/firewall.sh'));
-  assert.equal(fwDist, fwSrc, 'packages/wland-hub/dist/firewall.sh is out of sync with container/firewall.sh');
-  return `v${version}, firewall.sh synced`;
+  const fwSrc = sha256File(join(ROOT, 'container/firewall.py'));
+  const fwDist = sha256File(join(ROOT, 'packages/wland-hub/dist/firewall.py'));
+  assert.equal(fwDist, fwSrc, 'packages/wland-hub/dist/firewall.py is out of sync with container/firewall.py');
+  return `v${version}, firewall.py synced`;
 });
 
 // 2. macOS app bundle & DMG freshness (checked if present or --require-dmg)
@@ -363,14 +363,14 @@ if (process.platform === 'darwin' && (REQUIRE_DMG || existsSync(appBundleDir) ||
     );
     const bundledFw = join(
       appBundleDir,
-      'Contents/Resources/runtime/packages/wland-hub/dist/firewall.sh',
+      'Contents/Resources/runtime/packages/wland-hub/dist/firewall.py',
     );
     const bundledManagedAgent = join(
       appBundleDir,
       'Contents/Resources/runtime/packages/wland-hub/node_modules/@hi0/managed-agent/dist/index.js',
     );
     assert.ok(existsSync(bundledIndex), 'Missing bundled space-console/dist/index.html inside Hi0.app');
-    assert.ok(existsSync(bundledFw), 'Missing bundled firewall.sh inside Hi0.app');
+    assert.ok(existsSync(bundledFw), 'Missing bundled firewall.py inside Hi0.app');
     assert.ok(
       existsSync(bundledManagedAgent),
       'Missing bundled @hi0/managed-agent/dist/index.js inside Hi0.app',
@@ -383,8 +383,8 @@ if (process.platform === 'darwin' && (REQUIRE_DMG || existsSync(appBundleDir) ||
     );
     assert.equal(
       sha256File(bundledFw),
-      sha256File(join(ROOT, 'packages/wland-hub/dist/firewall.sh')),
-      'dist/Hi0.app contains stale firewall.sh — rerun pnpm mac:dmg',
+      sha256File(join(ROOT, 'packages/wland-hub/dist/firewall.py')),
+      'dist/Hi0.app contains stale firewall.py — rerun pnpm mac:dmg',
     );
     assert.equal(
       sha256File(bundledManagedAgent),

@@ -1053,6 +1053,14 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
             aria-label={t('workspaceStrip.overviewAria' as never)}
             onClick={(ev) => ev.stopPropagation()}
           >
+            <ChromeButton
+              className="hi0-mission-band__close"
+              aria-label={t('common.close' as never)}
+              title={t('common.close' as never)}
+              onClick={() => setOverviewOpen(false)}
+            >
+              <X size={15} strokeWidth={2} aria-hidden="true" />
+            </ChromeButton>
             <div className="hi0-mission-band__track">
               {/* Slot 0: Home Space */}
               <div className="hi0-mission-card-wrap">

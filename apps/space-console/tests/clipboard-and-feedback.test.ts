@@ -363,7 +363,8 @@ test('WlandStage bridges guest clipboard reads through copyTextToClipboard and s
     'WlandStage must not call navigator.clipboard.write/writeText directly',
   );
 
-  // Fetch /api/clipboard with cache: no-store and Accept: image/png, application/json, and POST image/png on paste
+  // Fetch /api/clipboard with HEAD mount seeding, cache: no-store, Accept: image/png, application/json,
+  // If-None-Match conditional sync, 304 handling, and POST image/png on paste
   assert.match(
     stageSrc,
     /CLIPBOARD_ACCEPT_HEADER\s*=\s*'image\/png,\s*application\/json'/,
@@ -371,8 +372,23 @@ test('WlandStage bridges guest clipboard reads through copyTextToClipboard and s
   );
   assert.match(
     stageSrc,
-    /hubFetch\('\/api\/clipboard',\s*\{\s*cache:\s*'no-store',\s*headers:\s*\{\s*Accept:\s*CLIPBOARD_ACCEPT_HEADER\s*\},?\s*\}\)/,
-    'WlandStage must fetch /api/clipboard with cache: no-store and Accept header',
+    /hubFetch\('\/api\/clipboard',\s*\{\s*method:\s*'HEAD',\s*cache:\s*'no-store',\s*headers:\s*\{\s*Accept:\s*CLIPBOARD_ACCEPT_HEADER\s*\},?\s*\}\)/,
+    'WlandStage must seed baseline clipboard state via HEAD /api/clipboard with cache: no-store',
+  );
+  assert.match(
+    stageSrc,
+    /reqHeaders\['If-None-Match'\]\s*=\s*lastSyncedGuestEtag/,
+    'WlandStage must send If-None-Match on guest clipboard sync polls when ETag is known',
+  );
+  assert.match(
+    stageSrc,
+    /hubFetch\('\/api\/clipboard',\s*\{\s*cache:\s*'no-store',\s*headers:\s*reqHeaders,?\s*\}\)/,
+    'WlandStage must poll /api/clipboard with cache: no-store and conditional headers',
+  );
+  assert.match(
+    stageSrc,
+    /if \(res\.status === 304\)/,
+    'WlandStage must treat 304 Not Modified as unchanged without reading a response body',
   );
   assert.match(
     stageSrc,

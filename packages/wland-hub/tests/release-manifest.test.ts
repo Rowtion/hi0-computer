@@ -395,33 +395,43 @@ test('release and CI workflows share reusable verify-gates workflow and package-
   assert.match(verifyGatesWorkflow, /^on:\r?\n  workflow_call:/m);
   assert.match(verifyGatesWorkflow, /^permissions:\r?\n  contents: read/m);
 
-  const lintInfraMatch = verifyGatesWorkflow.match(/^  lint-infra:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
-  assert.ok(lintInfraMatch, 'expected lint-infra job in verify-gates.yml');
-  assert.match(lintInfraMatch[1], /^\s+runs-on:\s*ubuntu-latest/m);
-  assert.match(lintInfraMatch[1], /shellcheck --/);
-  assert.match(lintInfraMatch[1], /hadolint container\/Containerfile/);
-  assert.match(lintInfraMatch[1], /actionlint -shellcheck/);
-
-  const staticChecksMatch = verifyGatesWorkflow.match(/^  static-checks:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
-  assert.ok(staticChecksMatch, 'expected static-checks job in verify-gates.yml');
-  assert.match(staticChecksMatch[1], /^\s+runs-on:\s*ubuntu-latest/m);
-  assert.match(staticChecksMatch[1], /run:\s*pnpm install --frozen-lockfile/);
-  assert.match(staticChecksMatch[1], /run:\s*pnpm build/);
-  assert.match(staticChecksMatch[1], /run:\s*pnpm typecheck:only/);
-  assert.match(staticChecksMatch[1], /run:\s*pnpm verify:release --offline/);
-  assert.match(staticChecksMatch[1], /run:\s*pnpm design:check/);
-  assert.match(staticChecksMatch[1], /run:\s*pnpm deadcode:check/);
-  assert.match(staticChecksMatch[1], /uvx ruff==0\.17\.6 check container/);
-  assert.match(staticChecksMatch[1], /uvx ruff==0\.17\.6 format --check container/);
-  assert.match(staticChecksMatch[1], /uvx mypy==2\.4\.1 container/);
-  assert.match(staticChecksMatch[1], /unittest discover -s container\/tests -v/);
+  const jobsSectionMatch = verifyGatesWorkflow.match(/^jobs:\r?\n([\s\S]*)$/m);
+  assert.ok(jobsSectionMatch, 'expected jobs section in verify-gates.yml');
+  const jobIds = Array.from(jobsSectionMatch[1].matchAll(/^  ([a-zA-Z0-9_-]+):$/gm), (m) => m[1]);
+  assert.deepEqual(jobIds, ['verify-linux'], 'expected verify-gates.yml to define exactly one consolidated verify-linux job');
 
   const verifyLinuxMatch = verifyGatesWorkflow.match(/^  verify-linux:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
   assert.ok(verifyLinuxMatch, 'expected verify-linux job in verify-gates.yml');
-  assert.match(verifyLinuxMatch[1], /^\s+runs-on:\s*ubuntu-latest/m);
-  assert.match(verifyLinuxMatch[1], /sudo sysctl -w kernel\.apparmor_restrict_unprivileged_userns=0 \|\| true/);
-  assert.match(verifyLinuxMatch[1], /HI0_WLAND_TEST_CONCURRENCY:\s*['"]2['"]/);
-  assert.match(verifyLinuxMatch[1], /run:\s*pnpm -r test/);
+  const verifyLinuxJob = verifyLinuxMatch[1];
+  assert.match(verifyLinuxJob, /^\s+runs-on:\s*ubuntu-latest/m);
+  assert.match(verifyLinuxJob, /^\s+timeout-minutes:\s*30/m);
+  assert.match(verifyLinuxJob, /shellcheck --/);
+  assert.match(verifyLinuxJob, /hadolint container\/Containerfile/);
+  assert.match(verifyLinuxJob, /actionlint -shellcheck/);
+  assert.equal((verifyLinuxJob.match(/run:\s*pnpm install --frozen-lockfile/g) ?? []).length, 1);
+  assert.equal((verifyLinuxJob.match(/run:\s*pnpm build/g) ?? []).length, 1);
+  assert.match(verifyLinuxJob, /run:\s*pnpm typecheck:only/);
+  assert.match(verifyLinuxJob, /run:\s*pnpm verify:release --offline/);
+  assert.match(verifyLinuxJob, /run:\s*pnpm design:check/);
+  assert.match(verifyLinuxJob, /run:\s*pnpm deadcode:check/);
+  assert.match(verifyLinuxJob, /uvx ruff==0\.17\.6 check container/);
+  assert.match(verifyLinuxJob, /uvx ruff==0\.17\.6 format --check container/);
+  assert.match(verifyLinuxJob, /uvx mypy==2\.4\.1 container/);
+  assert.match(verifyLinuxJob, /unittest discover -s container\/tests -v/);
+  assert.match(verifyLinuxJob, /sudo sysctl -w kernel\.apparmor_restrict_unprivileged_userns=0 \|\| true/);
+  assert.match(verifyLinuxJob, /HI0_WLAND_TEST_CONCURRENCY:\s*['"]2['"]/);
+  assert.match(verifyLinuxJob, /HI0_CONSOLE_TEST_CONCURRENCY:\s*['"]2['"]/);
+  assert.match(verifyLinuxJob, /run:\s*pnpm -r --workspace-concurrency=2 test/);
+
+  const actionlintIdx = verifyLinuxJob.indexOf('actionlint -shellcheck');
+  const installIdx = verifyLinuxJob.indexOf('run: pnpm install --frozen-lockfile');
+  const buildIdx = verifyLinuxJob.indexOf('run: pnpm build');
+  const typecheckIdx = verifyLinuxJob.indexOf('run: pnpm typecheck:only');
+  const testIdx = verifyLinuxJob.indexOf('run: pnpm -r --workspace-concurrency=2 test');
+  assert.ok(
+    actionlintIdx > 0 && installIdx > actionlintIdx && buildIdx > installIdx && typecheckIdx > buildIdx && testIdx > typecheckIdx,
+    'expected infra linters before pnpm install/build, followed by static checks and bounded pnpm -r test',
+  );
 
   const releaseVerifyMatch = releaseWorkflow.match(/^  verify-gates:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
   assert.ok(releaseVerifyMatch, 'expected verify-gates job in release.yml');
@@ -502,8 +512,22 @@ test('release workflow publishes installers before signed latest.json to dl.hi0.
   assert.match(publishJob, /DEFAULT_UPDATE_PUBLIC_KEYS/);
 });
 
-test('build-windows workflow publishes runtime VHDX and merged manifest to dl.hi0.dev R2 while preserving linux/arm64:oci', () => {
+test('build-windows workflow publishes runtime VHDX and merged manifest to versioned immutable R2 paths while preserving linux/arm64:oci', () => {
   const workflow = readFileSync(join(ROOT, '.github/workflows/build-windows.yml'), 'utf8');
+
+  const buildRuntimeMatch = workflow.match(
+    /^  build-runtime-amd64:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m,
+  );
+  assert.ok(buildRuntimeMatch, 'expected build-runtime-amd64 job in build-windows.yml');
+  const buildRuntimeJob = buildRuntimeMatch[1];
+
+  assert.match(buildRuntimeJob, /^\s+runtime_build_id:\s*\$\{\{\s*steps\.export-runtime\.outputs\.runtime_build_id\s*\}\}/m);
+  assert.match(
+    buildRuntimeJob,
+    /export HI0_RELEASE_BASE_URL="https:\/\/dl\.hi0\.dev\/runtime\/v1\/builds\/\$\{runtime_build_id\}"/,
+  );
+  assert.match(buildRuntimeJob, /bash scripts\/export-runtime-image\.sh/);
+  assert.match(buildRuntimeJob, /expected_base_url = f"https:\/\/dl\.hi0\.dev\/runtime\/v1\/builds\/\{runtime_build_id\}"/);
 
   const publishRuntimeMatch = workflow.match(
     /^  publish-runtime-amd64:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m,
@@ -519,11 +543,15 @@ test('build-windows workflow publishes runtime VHDX and merged manifest to dl.hi
     publishRuntimeJob,
     /AWS_SECRET_ACCESS_KEY:\s*\$\{\{\s*secrets\.R2_SECRET_ACCESS_KEY\s*\}\}/,
   );
+  assert.match(
+    publishRuntimeJob,
+    /RUNTIME_BUILD_ID:\s*\$\{\{\s*needs\.build-runtime-amd64\.outputs\.runtime_build_id\s*\}\}/,
+  );
   assert.match(publishRuntimeJob, /"linux\/arm64:oci"/);
   assert.match(publishRuntimeJob, /"linux\/amd64:wsl-vhdx"/);
 
   const archiveUploadIdx = publishRuntimeJob.indexOf(
-    'aws s3 cp "$asset" "s3://${R2_BUCKET}/runtime/v1/${file_name}"',
+    'aws s3 cp "$asset" "s3://${R2_BUCKET}/runtime/v1/builds/${RUNTIME_BUILD_ID}/${file_name}"',
   );
   const manifestUploadIdx = publishRuntimeJob.indexOf(
     'aws s3 cp "release-assets/manifest.json" "s3://${R2_BUCKET}/runtime/v1/manifest.json"',
@@ -531,15 +559,113 @@ test('build-windows workflow publishes runtime VHDX and merged manifest to dl.hi
   const liveVerifyIdx = publishRuntimeJob.indexOf(
     'Verify live dl.hi0.dev runtime manifest and assets',
   );
+  const pruneIdx = publishRuntimeJob.indexOf('Prune superseded R2 runtime builds');
   assert.ok(
-    archiveUploadIdx > 0 && manifestUploadIdx > archiveUploadIdx && liveVerifyIdx > manifestUploadIdx,
-    'expected runtime binary uploads before manifest.json upload and live verification',
+    archiveUploadIdx > 0 &&
+      manifestUploadIdx > archiveUploadIdx &&
+      liveVerifyIdx > manifestUploadIdx &&
+      pruneIdx > liveVerifyIdx,
+    'expected versioned runtime archive uploads before manifest.json upload, live verification, and retention pruning',
   );
+
+  // Forbid uploading unversioned mutable runtime/v1/${file_name} objects or setting immutable on mutable keys
+  assert.doesNotMatch(
+    publishRuntimeJob,
+    /s3:\/\/\$\{R2_BUCKET\}\/runtime\/v1\/\$\{file_name\}/,
+    'publish-runtime-amd64 must not upload unversioned runtime/v1/${file_name} keys',
+  );
+  const s3UploadBlocks = Array.from(
+    publishRuntimeJob.matchAll(/aws s3 cp\s+([^\n]+(?:\n[ \t]+--[^\n]+)*)/g),
+    (m) => m[0],
+  );
+  assert.ok(s3UploadBlocks.length >= 2, 'expected at least two aws s3 cp uploads in publish-runtime-amd64');
+  for (const block of s3UploadBlocks) {
+    if (block.includes('immutable')) {
+      assert.match(
+        block,
+        /s3:\/\/\$\{R2_BUCKET\}\/runtime\/v1\/builds\/\$\{RUNTIME_BUILD_ID\}\//,
+        `immutable Cache-Control is only permitted on versioned runtime/v1/builds/<build_id>/ keys: ${block}`,
+      );
+    }
+    if (block.includes('runtime/v1/manifest.json')) {
+      assert.match(block, /--cache-control "public, max-age=60, must-revalidate"/);
+      assert.doesNotMatch(block, /immutable/);
+    }
+  }
+
   assert.match(publishRuntimeJob, /hi0-runtime-v1-amd64\.vhdx\.zst/);
   assert.match(publishRuntimeJob, /hi0-runtime-v1-amd64-rootfs\.tar\.zst/);
   assert.match(publishRuntimeJob, /hi0-runtime-v1-amd64\.tar\.zst/);
   assert.match(publishRuntimeJob, /--cache-control "public, max-age=31536000, immutable"/);
   assert.match(publishRuntimeJob, /--cache-control "public, max-age=60, must-revalidate"/);
+  assert.match(publishRuntimeJob, /node scripts\/prune-runtime-builds\.mjs/);
+
+  const pruneWorkflow = readFileSync(
+    join(ROOT, '.github/workflows/prune-r2-runtime-builds.yml'),
+    'utf8',
+  );
+  assert.match(pruneWorkflow, /^\s+schedule:/m);
+  assert.match(pruneWorkflow, /^\s+environment:\s*release$/m);
+  assert.match(pruneWorkflow, /node scripts\/prune-runtime-builds\.mjs/);
+});
+
+test('prune-runtime-builds.mjs protects active manifest builds and only prunes expired superseded builds', async () => {
+  const pruneScriptPath = join(ROOT, 'scripts/prune-runtime-builds.mjs');
+  const pruneMod = await import(pathToFileURL(pruneScriptPath).href);
+
+  const manifest = {
+    url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-arm64.tar.zst',
+    platforms: {
+      'linux/arm64:oci': {
+        url: 'https://dl.hi0.dev/runtime/v1/builds/arm64-active-1/hi0-runtime-v1-arm64.tar.zst',
+      },
+      'linux/amd64:oci': {
+        url: 'https://dl.hi0.dev/runtime/v1/builds/amd64-active-9/hi0-runtime-v1-amd64.tar.zst',
+      },
+      'linux/amd64:wsl-rootfs': {
+        url: 'https://dl.hi0.dev/runtime/v1/builds/amd64-active-9/hi0-runtime-v1-amd64-rootfs.tar.zst',
+      },
+      'linux/amd64:wsl-vhdx': {
+        url: 'https://dl.hi0.dev/runtime/v1/builds/amd64-active-9/hi0-runtime-v1-amd64.vhdx.zst',
+      },
+    },
+  };
+
+  const protectedIds = pruneMod.extractProtectedBuildIds(manifest);
+  assert.deepEqual(Array.from(protectedIds).sort(), ['amd64-active-9', 'arm64-active-1']);
+
+  const nowMs = Date.parse('2026-06-01T00:00:00Z');
+  const daysAgo = (days: number) => new Date(nowMs - days * 86_400_000).toISOString();
+
+  const objects = [
+    // Active builds (even if 90 days old) must never be pruned
+    { Key: 'runtime/v1/builds/arm64-active-1/hi0-runtime-v1-arm64.tar.zst', LastModified: daysAgo(90) },
+    { Key: 'runtime/v1/builds/amd64-active-9/hi0-runtime-v1-amd64.vhdx.zst', LastModified: daysAgo(60) },
+    // Superseded build within 30-day retention window -> kept
+    { Key: 'runtime/v1/builds/old-within-window/hi0-runtime-v1-amd64.vhdx.zst', LastModified: daysAgo(10) },
+    // Superseded builds older than 30 days, but within keepRecent=2 buffer (newest superseded) -> kept
+    { Key: 'runtime/v1/builds/old-recent-2/hi0-runtime-v1-amd64.vhdx.zst', LastModified: daysAgo(35) },
+    // Superseded build older than 30 days and outside keepRecent=2 -> pruned
+    { Key: 'runtime/v1/builds/expired-1/hi0-runtime-v1-amd64.vhdx.zst', LastModified: daysAgo(45) },
+    { Key: 'runtime/v1/builds/expired-1/hi0-runtime-v1-amd64.vhdx.zst.sha256', LastModified: daysAgo(45) },
+    // Unversioned key outside builds/ prefix -> ignored
+    { Key: 'runtime/v1/manifest.json', LastModified: daysAgo(120) },
+  ];
+
+  const plan = pruneMod.selectBuildsToPrune(objects, {
+    protectedBuildIds: protectedIds,
+    nowMs,
+    retentionDays: 30,
+    keepRecent: 2,
+  });
+
+  assert.deepEqual(plan.protectedBuildIds, ['amd64-active-9', 'arm64-active-1']);
+  assert.deepEqual(plan.keptBuildIds, ['old-within-window', 'old-recent-2']);
+  assert.deepEqual(plan.prunedBuildIds, ['expired-1']);
+  assert.deepEqual(plan.keysToDelete, [
+    'runtime/v1/builds/expired-1/hi0-runtime-v1-amd64.vhdx.zst',
+    'runtime/v1/builds/expired-1/hi0-runtime-v1-amd64.vhdx.zst.sha256',
+  ]);
 });
 
 test('verify-release.mjs remote helpers enforce linux/amd64:wsl-vhdx and Ed25519 release manifest signatures', async () => {
@@ -600,7 +726,7 @@ test('verify-release.mjs remote helpers enforce linux/amd64:wsl-vhdx and Ed25519
             'linux/amd64:wsl-vhdx': {
               arch: 'amd64',
               format: 'wsl-vhdx',
-              url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-amd64.vhdx.zst',
+              url: 'https://dl.hi0.dev/runtime/v1/builds/96c7ee24abcd-100-1/hi0-runtime-v1-amd64.vhdx.zst',
               sizeBytes: 300,
             },
           },
@@ -696,3 +822,69 @@ test('verify-release.mjs remote helpers enforce linux/amd64:wsl-vhdx and Ed25519
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('CI workflow gates pull requests, main, schedule, and manual runs with bundled macOS smoke tests', () => {
+  const ciWorkflow = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
+
+  const changesMatch = ciWorkflow.match(/^  changes:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+  assert.ok(changesMatch, 'expected changes job in ci.yml');
+  const changesJob = changesMatch[1];
+  assert.match(
+    changesJob,
+    /"\$EVENT_NAME" == "push" \|\| "\$EVENT_NAME" == "schedule" \|\| "\$EVENT_NAME" == "workflow_dispatch"/,
+  );
+  for (const requiredPattern of [
+    'apps/mac-shell/*',
+    'plugins/*',
+    'package.json',
+    'pnpm-lock.yaml',
+    '.node-version',
+    'scripts/build-dmg.sh',
+    'scripts/build-preview-mac-app.sh',
+    'scripts/e2e-mac-smoke.sh',
+    '.github/workflows/ci.yml',
+  ]) {
+    assert.ok(
+      changesJob.includes(requiredPattern),
+      `expected changes macOS path filter to include ${requiredPattern}`,
+    );
+  }
+
+  const macNativeMatch = ciWorkflow.match(
+    /^  verify-macos-native:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m,
+  );
+  assert.ok(macNativeMatch, 'expected verify-macos-native job in ci.yml');
+  const macNativeJob = macNativeMatch[1];
+  assert.match(macNativeJob, /github\.event_name == 'push'/);
+  assert.match(macNativeJob, /github\.event_name == 'schedule'/);
+  assert.match(macNativeJob, /github\.event_name == 'workflow_dispatch'/);
+  assert.match(
+    macNativeJob,
+    /\(github\.event_name == 'pull_request' && needs\.changes\.outputs\.macos == 'true'\)/,
+  );
+  assert.match(macNativeJob, /uses:\s*pnpm\/action-setup@/);
+  assert.match(macNativeJob, /uses:\s*actions\/setup-node@/);
+  assert.match(macNativeJob, /node-version-file:\s*\.node-version/);
+  assert.match(macNativeJob, /run:\s*pnpm install --frozen-lockfile/);
+  assert.match(macNativeJob, /run:\s*pnpm build/);
+  assert.match(macNativeJob, /path:\s*apps\/mac-shell\/\.build/);
+  assert.match(macNativeJob, /path:\s*~\/\.cache\/hi0-build/);
+  assert.match(macNativeJob, /HI0_BUNDLE_RUNTIME:\s*['"]1['"]/);
+  assert.doesNotMatch(macNativeJob, /HI0_BUNDLE_RUNTIME:\s*['"]0['"]/);
+  assert.doesNotMatch(macNativeJob, /scripts\/build-dmg\.sh/);
+
+  const pnpmBuildIdx = macNativeJob.indexOf('run: pnpm build');
+  const swiftTestIdx = macNativeJob.indexOf('swift test --package-path apps/mac-shell');
+  const macBuildIdx = macNativeJob.indexOf('run: bash apps/mac-shell/build.sh');
+  const codesignIdx = macNativeJob.indexOf('codesign --verify --deep --strict dist/Hi0.app');
+  const smokeIdx = macNativeJob.indexOf('run: bash scripts/e2e-mac-smoke.sh');
+  assert.ok(
+    pnpmBuildIdx > 0 &&
+      swiftTestIdx > pnpmBuildIdx &&
+      macBuildIdx > swiftTestIdx &&
+      codesignIdx > macBuildIdx &&
+      smokeIdx > codesignIdx,
+    'expected pnpm build -> swift test -> apps/mac-shell/build.sh -> codesign -> scripts/e2e-mac-smoke.sh order in verify-macos-native',
+  );
+});
+

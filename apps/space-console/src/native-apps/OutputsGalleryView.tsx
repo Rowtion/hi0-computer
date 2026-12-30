@@ -145,8 +145,8 @@ export function OutputsGalleryView({
   }, [artifacts]);
 
   const unifiedOutputs = useMemo<readonly LiveWorkspaceOutput[]>(
-    () => projectUnifiedOutputs(outputs, artifacts, ownerFallback),
-    [artifacts, outputs, ownerFallback],
+    () => projectUnifiedOutputs(outputs, artifacts),
+    [artifacts, outputs],
   );
 
   const agentOptions = useMemo(

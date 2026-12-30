@@ -75,6 +75,7 @@ import {
   WSL2_MODERN_MSI_MIRROR_URL,
   WSL2_MODERN_MSI_SHA256,
   WslVmDriver,
+  type WslInstallProxyConfig,
 } from '../src/wsl-vm-driver.js';
 
 test('platform helpers handle Windows base paths, drive roots, and case-insensitive containment', () => {
@@ -1155,6 +1156,7 @@ test('WslVmDriver.loadImageArchive stages into a fresh slot, cleans orphaned ext
     await driver1.loadImageArchive(join(dir, 'rootfs.tar'));
     assert.notEqual(importedIntoDir1, installDir1);
     assert.ok(existsSync(importedIntoDir1));
+    await driver1.waitForPendingRetirement();
     assert.equal(existsSync(join(installDir1, 'ext4.vhdx')), false);
 
     // Case 2: First --import fails with ERROR_FILE_EXISTS -> cleans failed staged slot and retries into a fresh staged slot
@@ -1180,6 +1182,7 @@ test('WslVmDriver.loadImageArchive stages into a fresh slot, cleans orphaned ext
       },
     });
     await driver2.loadImageArchive(join(dir, 'rootfs.tar'));
+    await driver2.waitForPendingRetirement();
     assert.equal(importDirs.length, 2);
     assert.notEqual(importDirs[0], importDirs[1]);
     assert.equal(existsSync(importDirs[0]!), false);
@@ -1292,7 +1295,8 @@ test('WslVmDriver stages upgrades side-by-side, preserves active distro on impor
     assert.equal(reloadedDriver.distroName, newActiveDistro);
     assert.equal(reloadedDriver.wslInstallDir, newActiveDir);
 
-    // Old managed distros were retired, while unrelated Ubuntu was never touched
+    // Old managed distros were retired asynchronously, while unrelated Ubuntu was never touched
+    await swapDriver.waitForPendingRetirement();
     assert.ok(swapCalls.some((c) => c[0] === '--unregister' && c[1] === 'Hi0Computer'));
     assert.ok(swapCalls.some((c) => c[0] === '--unregister' && c[1] === 'Hi0Computer-1700000000001'));
     assert.equal(swapCalls.some((c) => c[1] === 'Ubuntu'), false);
@@ -1630,6 +1634,94 @@ test('Windows Inno Setup script coordinates Restart Manager shutdown, scoped run
   assert.match(readme, /WM_QUERYENDSESSION/);
   assert.match(readme, /WM_ENDSESSION/);
   assert.match(readme, /\{app\}\\runtime/);
+});
+
+test('Windows Inno Setup bounds same-user cleanup with CreateProcessW, separates delegation failures, and cleans interactive user Programs\\Hi0', () => {
+  const repoRoot = join(import.meta.dirname, '..', '..', '..');
+  const iss = readFileSync(join(repoRoot, 'apps', 'win-installer', 'hi0-setup.iss'), 'utf8');
+
+  // 1. Tri-state delegation result enum and TryRunAsInteractiveUser return type
+  assert.match(
+    iss,
+    /TInteractiveRunResult\s*=\s*\(\s*SameUser,\s*Delegated,\s*DelegationFailed\s*\);/,
+  );
+  const tryRunMatch = iss.match(
+    /function\s+TryRunAsInteractiveUser\([^)]*\):\s*TInteractiveRunResult;([\s\S]*?)\r?\nend;/,
+  );
+  assert.ok(tryRunMatch, 'expected TryRunAsInteractiveUser to return TInteractiveRunResult');
+  const tryRunBody = tryRunMatch[1];
+  assert.match(tryRunBody, /Result\s*:=\s*DelegationFailed;/);
+  assert.match(tryRunBody, /if\s+EqualSid\(SelfUser\.SidPtr,\s*ShellUser\.SidPtr\)\s+then[\s\S]*Result\s*:=\s*SameUser;/);
+  assert.match(tryRunBody, /CreateProcessWithTokenW[\s\S]*Result\s*:=\s*Delegated;/);
+  assert.match(tryRunBody, /WaitForSingleObject\(ProcInfo\.hProcess,\s*UNINSTALL_CLI_TIMEOUT_MS\)/);
+  assert.match(tryRunBody, /TerminateProcess\(ProcInfo\.hProcess,\s*1\)/);
+
+  // 2. Bounded CreateProcessW helper enforces timeout and terminates stalled child processes
+  assert.match(iss, /function\s+CreateProcessW\([\s\S]*external\s+'CreateProcessW@kernel32\.dll\s+stdcall';/);
+  const boundedMatch = iss.match(
+    /function\s+RunBoundedProcess\([^)]*\):\s*Boolean;([\s\S]*?)\r?\nend;/,
+  );
+  assert.ok(boundedMatch, 'expected RunBoundedProcess helper');
+  const boundedBody = boundedMatch[1];
+  assert.match(boundedBody, /CreateProcessW\(/);
+  assert.match(boundedBody, /WaitForSingleObject\(ProcInfo\.hProcess,\s*TimeoutMs\)/);
+  assert.match(boundedBody, /TerminateProcess\(ProcInfo\.hProcess,\s*1\)/);
+
+  // 3. RunUnifiedUninstallCleanup uses tri-state dispatch, never falls back to admin token on DelegationFailed,
+  //    never uses unbounded Exec(ewWaitUntilTerminated), and guards interactive warning with UninstallSilent
+  const cleanupMatch = iss.match(/procedure\s+RunUnifiedUninstallCleanup;([\s\S]*?)\r?\nend;/);
+  assert.ok(cleanupMatch, 'expected RunUnifiedUninstallCleanup procedure');
+  const cleanupBody = cleanupMatch[1];
+  assert.doesNotMatch(cleanupBody, /\bExec\s*\(/);
+  assert.doesNotMatch(cleanupBody, /ewWaitUntilTerminated/);
+  assert.match(cleanupBody, /RunResult\s*:=\s*TryRunAsInteractiveUser\(NodeExe,\s*Params,\s*WorkDir\);/);
+  assert.match(cleanupBody, /if\s+RunResult\s*=\s*Delegated\s+then\s+Exit;/);
+  assert.match(
+    cleanupBody,
+    /if\s+RunResult\s*=\s*DelegationFailed\s+then[\s\S]*if\s+not\s+UninstallSilent\s+then[\s\S]*SuppressibleMsgBox\(CustomMessage\('UninstallDelegationFailed'\)/,
+  );
+  assert.match(
+    cleanupBody,
+    /RunBoundedProcess\(NodeExe,\s*Params,\s*WorkDir,\s*UNINSTALL_CLI_TIMEOUT_MS,\s*ExitCode\)/,
+  );
+
+  // 4. Bilingual delegation-failure notice includes manual hi0 uninstall --yes command
+  assert.match(iss, /english\.UninstallDelegationFailed=.*hi0 uninstall --yes/);
+  assert.match(iss, /chinesesimplified\.UninstallDelegationFailed=.*hi0 uninstall --yes/);
+
+  // 5. [InstallDelete] and [UninstallDelete] do not rely on elevated {localappdata}\Programs\Hi0;
+  //    interactive user's %LOCALAPPDATA%\Programs\Hi0 is removed via GetUserProfileDirectoryW in both install and uninstall
+  const installDeleteMatch = iss.match(/\[InstallDelete\]([\s\S]*?)\n\[/);
+  assert.ok(installDeleteMatch, 'expected [InstallDelete] section');
+  assert.doesNotMatch(installDeleteMatch[1], /\{localappdata\}\\Programs\\Hi0/i);
+
+  const uninstallDeleteMatch = iss.match(/\[UninstallDelete\]([\s\S]*?)\n\[/);
+  assert.ok(uninstallDeleteMatch, 'expected [UninstallDelete] section');
+  assert.doesNotMatch(uninstallDeleteMatch[1], /\{localappdata\}\\Programs\\Hi0/i);
+
+  assert.match(
+    iss,
+    /function\s+GetUserProfileDirectoryW\([\s\S]*external\s+'GetUserProfileDirectoryW@userenv\.dll\s+stdcall';/,
+  );
+  const legacyDirMatch = iss.match(
+    /procedure\s+RemoveInteractiveUserLegacyProgramsDir;([\s\S]*?)\r?\nend;/,
+  );
+  assert.ok(legacyDirMatch, 'expected RemoveInteractiveUserLegacyProgramsDir procedure');
+  const legacyDirBody = legacyDirMatch[1];
+  assert.match(legacyDirBody, /GetUserProfileDirectoryW\(ShellToken,\s*ProfileDir,\s*BufLen\)/);
+  assert.match(legacyDirBody, /AppData\\Local\\Programs\\Hi0/);
+  assert.match(legacyDirBody, /FILE_ATTRIBUTE_REPARSE_POINT/);
+  assert.match(legacyDirBody, /DelTree\(LegacyProgramsDir,\s*True,\s*True,\s*True\)/);
+
+  const curStepMatch = iss.match(/procedure\s+CurStepChanged\(CurStep:\s*TSetupStep\);([\s\S]*?)\r?\nend;/);
+  assert.ok(curStepMatch, 'expected CurStepChanged procedure');
+  assert.match(curStepMatch[1], /RemoveInteractiveUserLegacyProgramsDir;/);
+
+  const curUninstallMatch = iss.match(
+    /procedure\s+CurUninstallStepChanged\(CurUninstallStep:\s*TUninstallStep\);([\s\S]*?)\r?\nend;/,
+  );
+  assert.ok(curUninstallMatch, 'expected CurUninstallStepChanged procedure');
+  assert.match(curUninstallMatch[1], /RemoveInteractiveUserLegacyProgramsDir;/);
 });
 
 test('Windows release pipeline signs installer, uninstaller, and binaries with optional CI PFX secrets and signer pins', () => {
@@ -3848,5 +3940,495 @@ test('WslVmDriver injects native ext4 cache env vars and flags drvfs workspace p
     assert.equal(nativeExt4.severity, 'info');
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('buildWslInstallPowerShellScript emits proxy flags for custom/system proxies, no-proxy flags for off mode, and redacts proxy credentials from logs', () => {
+  const customProxyConfig: WslInstallProxyConfig = {
+    mode: 'custom',
+    proxyByUrl: {
+      [WSL2_MODERN_MSI_MIRROR_URL]: 'http://alice:superSecretPass!@proxy.corp.local:8080/',
+      [WSL2_MODERN_MSI_GITHUB_URL]: 'http://127.0.0.1:7890/',
+      [WSL2_KERNEL_UPDATE_MSI_URL]: null,
+    },
+  };
+  const customScript = buildWslInstallPowerShellScript({
+    resultPath: 'C:\\Temp\\hi0-wsl-result.json',
+    msiTempPath: 'C:\\Windows\\Temp\\hi0-wsl-update.msi',
+    needsKernelUpdate: false,
+    proxyConfig: customProxyConfig,
+  });
+
+  assert.ok(customScript.includes("$proxyMode = 'custom'"));
+  assert.ok(
+    customScript.includes(
+      `'${WSL2_MODERN_MSI_MIRROR_URL}' = 'http://alice:superSecretPass!@proxy.corp.local:8080/'`,
+    ),
+  );
+  assert.ok(customScript.includes(`'${WSL2_MODERN_MSI_GITHUB_URL}' = 'http://127.0.0.1:7890/'`));
+  assert.ok(customScript.includes('$curlArgs.Add("--proxy")'));
+  assert.ok(customScript.includes('$curlArgs.Add($resolvedProxy)'));
+  assert.ok(
+    customScript.includes(
+      'Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing -Proxy $proxyBase -ProxyCredential $proxyCred',
+    ),
+  );
+  assert.ok(
+    customScript.includes(
+      'Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing -Proxy $proxyBase',
+    ),
+  );
+  // Step labels never include proxy URL or credentials; Add-Log scrubs embedded credentials
+  assert.ok(customScript.includes('Invoke-Step ("curl.exe " + $url) $curlBin ($curlArgs.ToArray())'));
+  assert.ok(customScript.includes("[regex]::Replace($clean, '([a-z][a-z0-9+.-]*://)([^\\s/@?#]+)@', '$1***@'"));
+
+  // System mode with WinINET/env resolved proxy
+  const systemScript = buildWslInstallPowerShellScript({
+    resultPath: 'C:\\Temp\\hi0-wsl-result.json',
+    msiTempPath: 'C:\\Windows\\Temp\\hi0-wsl-update.msi',
+    needsKernelUpdate: false,
+    proxyConfig: {
+      mode: 'system',
+      proxyByUrl: {
+        [WSL2_MODERN_MSI_MIRROR_URL]: 'http://127.0.0.1:7890/',
+      },
+    },
+  });
+  assert.ok(systemScript.includes("$proxyMode = 'system'"));
+  assert.ok(systemScript.includes(`'${WSL2_MODERN_MSI_MIRROR_URL}' = 'http://127.0.0.1:7890/'`));
+
+  // Off mode emits --noproxy * and clears DefaultWebProxy, omitting any proxy map entries
+  const offScript = buildWslInstallPowerShellScript({
+    resultPath: 'C:\\Temp\\hi0-wsl-result.json',
+    msiTempPath: 'C:\\Windows\\Temp\\hi0-wsl-update.msi',
+    needsKernelUpdate: false,
+    proxyConfig: {
+      mode: 'off',
+      proxyByUrl: {
+        [WSL2_MODERN_MSI_MIRROR_URL]: 'http://should-not-appear:8080/',
+      },
+    },
+  });
+  assert.ok(offScript.includes("$proxyMode = 'off'"));
+  assert.ok(offScript.includes('$proxyByUrl = @{}'));
+  assert.ok(!offScript.includes('should-not-appear'));
+  assert.ok(offScript.includes('$curlArgs.Add("--noproxy")'));
+  assert.ok(offScript.includes('$curlArgs.Add("*")'));
+  assert.ok(offScript.includes('[System.Net.WebRequest]::DefaultWebProxy = $null'));
+
+  // parseWslInstallScriptResult redacts any proxy credentials from output
+  const parsed = parseWslInstallScriptResult(
+    JSON.stringify({
+      ok: false,
+      needsReboot: false,
+      method: 'microsoft-modern-wsl-msi',
+      exitCode: 1,
+      output: 'curl failed via http://alice:superSecretPass@proxy.corp.local:8080/ timeout',
+    }),
+  );
+  assert.ok(parsed?.output);
+  assert.ok(!parsed.output.includes('superSecretPass'));
+  assert.ok(parsed.output.includes('http://***@proxy.corp.local:8080/'));
+
+  if (process.platform === 'win32') {
+    const dir = mkdtempSync(join(tmpdir(), 'hi0-ps-proxy-ast-'));
+    const psFile = join(dir, 'check-proxy.ps1');
+    try {
+      writeFileSync(psFile, `\uFEFF${customScript}`, 'utf8');
+      const errors = execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          `$t = $null; $e = $null; [System.Management.Automation.Language.Parser]::ParseFile('${psFile.replace(/'/g, "''")}', [ref]$t, [ref]$e) | Out-Null; if ($e.Count -gt 0) { $e | ForEach-Object { $_.Message }; exit 1 }`,
+        ],
+        { encoding: 'utf8' },
+      );
+      assert.equal(errors.trim(), '');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('WslVmDriver.stageImageArchive defers retirement until commit(), never unregisters unrelated distros, and makes commit()/rollback() idempotent', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-stage-commit-'));
+  try {
+    const wslRoot = join(dir, 'wsl');
+    const prevInstallDir = join(wslRoot, 'Hi0Computer');
+    const staleOrphanDir = join(wslRoot, 'Hi0Computer-1111111111111');
+    mkdirSync(prevInstallDir, { recursive: true });
+    mkdirSync(staleOrphanDir, { recursive: true });
+    const prevVhdxPath = join(prevInstallDir, 'ext4.vhdx');
+    writeFileSync(prevVhdxPath, 'prior-vhdx-bytes');
+    const archivePath = join(dir, 'upgrade.tar.gz');
+    writeFileSync(archivePath, gzipSync(Buffer.from('wsl-upgrade-v2')));
+
+    const registeredDistros = new Set<string>(['Hi0Computer', 'Ubuntu']);
+    const calls: string[][] = [];
+    const driver = new WslVmDriver({
+      baseDataDir: dir,
+      execWsl: async (args) => {
+        calls.push([...args]);
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: `${Array.from(registeredDistros).join('\n')}\n`, stderr: '' };
+        }
+        if (args[0] === '--list' && args[1] === '--running') {
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '--import') {
+          registeredDistros.add(args[1]!);
+          mkdirSync(args[2]!, { recursive: true });
+          writeFileSync(join(args[2]!, 'ext4.vhdx'), 'staged-vhdx-bytes');
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '--unregister') {
+          registeredDistros.delete(args[1]!);
+          return { stdout: '', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+
+    const tx = await driver.stageImageArchive(archivePath);
+    const stagedDistro = driver.distroName;
+    const stagedDir = driver.wslInstallDir;
+    assert.notEqual(stagedDistro, 'Hi0Computer');
+    assert.equal(registeredDistros.has(stagedDistro), true);
+    assert.equal(registeredDistros.has('Hi0Computer'), true, 'prior distro must not be unregistered before commit');
+    assert.equal(registeredDistros.has('Ubuntu'), true, 'unrelated distro must remain registered');
+    assert.equal(existsSync(prevVhdxPath), true, 'prior ext4.vhdx must remain intact before commit');
+    assert.ok(
+      calls.some((c) => c[0] === '--terminate' && c[1] === 'Hi0Computer'),
+      'previous managed distro should be terminated before booting staged distro',
+    );
+    assert.equal(
+      calls.some((c) => c[0] === '--unregister'),
+      false,
+      'no distro may be unregistered prior to commit()',
+    );
+    assert.equal(
+      calls.some((c) => (c[0] === '--terminate' || c[0] === '--unregister') && c[1] === 'Ubuntu'),
+      false,
+      'unrelated user distro Ubuntu must never be terminated or unregistered',
+    );
+
+    // Commit retires prior managed distro and orphaned dirs
+    await tx.commit();
+    assert.equal(registeredDistros.has('Hi0Computer'), false, 'commit() must unregister prior managed distro');
+    assert.equal(registeredDistros.has(stagedDistro), true, 'commit() must keep active staged distro');
+    assert.equal(registeredDistros.has('Ubuntu'), true, 'commit() must never unregister Ubuntu');
+    assert.equal(existsSync(staleOrphanDir), false, 'commit() must remove orphaned managed install dirs');
+    assert.equal(existsSync(stagedDir), true, 'commit() must keep active staged install dir');
+
+    // Duplicate commit() and post-commit rollback() must be idempotent no-ops
+    const callCountAfterCommit = calls.length;
+    await tx.commit();
+    await tx.rollback();
+    assert.equal(calls.length, callCountAfterCommit, 'duplicate commit() and post-commit rollback() must be no-ops');
+    assert.equal(driver.distroName, stagedDistro);
+    assert.equal(registeredDistros.has(stagedDistro), true);
+    assert.equal(existsSync(stagedDir), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WslVmDriver.stageImageArchive rollback() unregisters failed staged distro, deletes staged dir, restores active-distro.json, and restarts previous distro when it was running', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-stage-rollback-'));
+  try {
+    const wslRoot = join(dir, 'wsl');
+    const prevInstallDir = join(wslRoot, 'Hi0Computer');
+    mkdirSync(prevInstallDir, { recursive: true });
+    const prevVhdxPath = join(prevInstallDir, 'ext4.vhdx');
+    writeFileSync(prevVhdxPath, 'prior-working-vhdx');
+    const archivePath = join(dir, 'broken-upgrade.tar.gz');
+    writeFileSync(archivePath, gzipSync(Buffer.from('broken-wsl-upgrade')));
+
+    const registeredDistros = new Set<string>(['Hi0Computer', 'Ubuntu']);
+    const calls: string[][] = [];
+    const spawnedDistros: string[] = [];
+
+    const driver = new WslVmDriver({
+      baseDataDir: dir,
+      execWsl: async (args) => {
+        calls.push([...args]);
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: `${Array.from(registeredDistros).join('\n')}\n`, stderr: '' };
+        }
+        if (args[0] === '--list' && args[1] === '--running') {
+          // Simulate previous distro actively running before upgrade
+          return { stdout: 'Hi0Computer\n', stderr: '' };
+        }
+        if (args[0] === '--import') {
+          registeredDistros.add(args[1]!);
+          mkdirSync(args[2]!, { recursive: true });
+          writeFileSync(join(args[2]!, 'ext4.vhdx'), 'broken-staged-vhdx');
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '--unregister') {
+          registeredDistros.delete(args[1]!);
+          return { stdout: '', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+      spawnWsl: (_cmd, args) => {
+        const dIdx = args.indexOf('-d');
+        if (dIdx >= 0 && args[dIdx + 1]) {
+          spawnedDistros.push(args[dIdx + 1]!);
+        }
+        const fakeChild = new EventEmitter() as ChildProcess;
+        Object.assign(fakeChild, {
+          pid: 12345,
+          exitCode: null,
+          stdin: null,
+          stdout: null,
+          stderr: null,
+          kill: () => true,
+        });
+        return fakeChild;
+      },
+    });
+
+    const tx = await driver.stageImageArchive(archivePath);
+    const stagedDistro = driver.distroName;
+    const stagedDir = driver.wslInstallDir;
+    assert.notEqual(stagedDistro, 'Hi0Computer');
+    assert.equal(existsSync(stagedDir), true);
+
+    await tx.rollback();
+
+    assert.equal(driver.distroName, 'Hi0Computer', 'rollback() must restore in-memory distroName');
+    assert.equal(driver.wslInstallDir, prevInstallDir, 'rollback() must restore in-memory installDir');
+    const pointer = JSON.parse(readFileSync(join(dir, WSL_ACTIVE_DISTRO_FILENAME), 'utf8')) as {
+      distroName: string;
+      installDir: string;
+    };
+    assert.equal(pointer.distroName, 'Hi0Computer', 'rollback() must restore active-distro.json distroName');
+    assert.equal(pointer.installDir, prevInstallDir, 'rollback() must restore active-distro.json installDir');
+    assert.equal(registeredDistros.has(stagedDistro), false, 'rollback() must unregister failed staged distro');
+    assert.equal(registeredDistros.has('Hi0Computer'), true, 'rollback() must keep previous distro registered');
+    assert.equal(registeredDistros.has('Ubuntu'), true, 'rollback() must never touch unrelated Ubuntu distro');
+    assert.equal(existsSync(stagedDir), false, 'rollback() must delete failed staged install directory');
+    assert.equal(existsSync(prevVhdxPath), true, 'rollback() must keep prior ext4.vhdx intact');
+    assert.ok(
+      spawnedDistros.includes('Hi0Computer'),
+      'rollback() must restart previous distro when it was running before staging',
+    );
+
+    // Duplicate rollback() and post-rollback commit() must be idempotent no-ops
+    const callCountAfterRollback = calls.length;
+    await tx.rollback();
+    await tx.commit();
+    assert.equal(calls.length, callCountAfterRollback, 'duplicate rollback() and post-rollback commit() must be no-ops');
+    assert.equal(registeredDistros.has('Hi0Computer'), true);
+    assert.equal(existsSync(prevVhdxPath), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test('WslVmDriver.loadImageArchive returns immediately while retiring old distro asynchronously, stops previous guest entrypoint, and skips probe cache invalidation for non-active distros', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-async-retire-'));
+  try {
+    const wslParent = join(dir, 'wsl');
+    const oldDir = join(wslParent, 'Hi0Computer');
+    mkdirSync(oldDir, { recursive: true });
+    writeFileSync(join(oldDir, 'ext4.vhdx'), 'old-vhdx', 'utf8');
+
+    let releaseUnregister!: () => void;
+    const unregisterBlocked = new Promise<void>((resolve) => {
+      releaseUnregister = resolve;
+    });
+    let unregisterStarted = false;
+    let unregisterFinished = false;
+    const wslCalls: string[][] = [];
+
+    const driver = new WslVmDriver({
+      baseDataDir: dir,
+      execWsl: async (args) => {
+        wslCalls.push([...args]);
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: 'Ubuntu\nHi0Computer\n', stderr: '' };
+        }
+        if (args[0] === '--unregister' && args[1] === 'Hi0Computer') {
+          unregisterStarted = true;
+          await unregisterBlocked;
+          unregisterFinished = true;
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+
+    // Simulate a running guest entrypoint and active port mapping from the previous distro
+    let killed = false;
+    const fakeProc = Object.assign(new EventEmitter(), {
+      exitCode: null,
+      pid: undefined,
+      kill: () => {
+        killed = true;
+        return true;
+      },
+    });
+    const driverInternal = driver as unknown as {
+      guestEntryProc: ChildProcess | null;
+      activeMappedPorts: { displayPort: number; launcherPort: number } | null;
+      invalidateProbeCache: (opts?: { keepEngine?: boolean }) => void;
+    };
+    driverInternal.guestEntryProc = fakeProc as unknown as ChildProcess;
+    driverInternal.activeMappedPorts = { displayPort: 48080, launcherPort: 48081 };
+
+    let probeInvalidationsAfterSwap = 0;
+    const origInvalidate = driverInternal.invalidateProbeCache.bind(driver);
+    let trackInvalidations = false;
+    driverInternal.invalidateProbeCache = (opts?: { keepEngine?: boolean }) => {
+      if (trackInvalidations) {
+        probeInvalidationsAfterSwap += 1;
+      }
+      origInvalidate(opts);
+    };
+
+    // loadImageArchive must resolve without waiting for --unregister to finish
+    await driver.loadImageArchive(join(dir, 'upgrade.tar'));
+    trackInvalidations = true;
+
+    assert.ok(driver.distroName.startsWith('Hi0Computer-'));
+    assert.equal(unregisterFinished, false, 'loadImageArchive must return before background --unregister completes');
+    assert.equal(killed, true, 'loadImageArchive must stop previous guestEntryProc before returning');
+    assert.equal(driverInternal.guestEntryProc, null);
+    assert.equal(driverInternal.activeMappedPorts, null);
+    assert.equal(existsSync(oldDir), true, 'old VHDX dir should not be removed until background retirement runs');
+
+    // Wait a tick to ensure background retirement reaches --unregister
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(unregisterStarted, true, 'background retirement should have started');
+
+    releaseUnregister();
+    await driver.waitForPendingRetirement();
+
+    assert.equal(unregisterFinished, true);
+    assert.equal(existsSync(oldDir), false, 'old VHDX dir must be removed asynchronously');
+    assert.equal(existsSync(driver.wslInstallDir), true, 'new active VHDX dir must remain intact');
+    assert.equal(
+      probeInvalidationsAfterSwap,
+      0,
+      'retiring a non-active distro in the background must not invalidate active boot probe cache',
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('WslVmDriver serializes concurrent swaps, protects active and staging slots during background retirement, and drains pending retirement in unregisterDistro', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-retire-queue-'));
+  try {
+    const wslParent = join(dir, 'wsl');
+    const initialDir = join(wslParent, 'Hi0Computer');
+    mkdirSync(initialDir, { recursive: true });
+    writeFileSync(join(initialDir, 'ext4.vhdx'), 'v0', 'utf8');
+
+    const registeredDistros = new Set<string>(['Ubuntu', 'Hi0Computer']);
+    const events: string[] = [];
+    let activeUnregisters = 0;
+    let maxConcurrentUnregisters = 0;
+
+    let releaseFirstRetire!: () => void;
+    const firstRetireGate = new Promise<void>((resolve) => {
+      releaseFirstRetire = resolve;
+    });
+    let firstRetireEntered!: () => void;
+    const firstRetireStarted = new Promise<void>((resolve) => {
+      firstRetireEntered = resolve;
+    });
+    let releaseSecondImport!: () => void;
+    const secondImportGate = new Promise<void>((resolve) => {
+      releaseSecondImport = resolve;
+    });
+    let secondImportEntered!: () => void;
+    const secondImportStarted = new Promise<void>((resolve) => {
+      secondImportEntered = resolve;
+    });
+    let importCount = 0;
+    let secondStagedDistro = '';
+    let secondStagedDir = '';
+
+    const driver = new WslVmDriver({
+      baseDataDir: dir,
+      execWsl: async (args) => {
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: `${[...registeredDistros].join('\n')}\n`, stderr: '' };
+        }
+        if (args[0] === '--import') {
+          importCount += 1;
+          const distro = args[1]!;
+          const installDir = args[2]!;
+          writeFileSync(join(installDir, 'ext4.vhdx'), `v${importCount}`, 'utf8');
+          if (importCount === 2) {
+            secondStagedDistro = distro;
+            secondStagedDir = installDir;
+            secondImportEntered();
+            await secondImportGate;
+          }
+          registeredDistros.add(distro);
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '--unregister') {
+          const distro = args[1]!;
+          activeUnregisters += 1;
+          maxConcurrentUnregisters = Math.max(maxConcurrentUnregisters, activeUnregisters);
+          events.push(`unregister:start:${distro}`);
+          if (distro === 'Hi0Computer') {
+            firstRetireEntered();
+            await firstRetireGate;
+          } else {
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          registeredDistros.delete(distro);
+          events.push(`unregister:end:${distro}`);
+          activeUnregisters -= 1;
+          return { stdout: '', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+
+    // Swap 1: Hi0Computer -> slot1 (retires Hi0Computer in background, blocked on firstRetireGate)
+    await driver.loadImageArchive(join(dir, 'v1.tar'));
+    const slot1Distro = driver.distroName;
+    const slot1Dir = driver.wslInstallDir;
+    await firstRetireStarted;
+
+    // Swap 2 starts while Swap 1's retirement is still in flight; pause inside Swap 2's --import
+    const swap2Promise = driver.loadImageArchive(join(dir, 'v2.tar'));
+    await secondImportStarted;
+
+    // Release Swap 1's retirement while Swap 2 is actively staging in secondStagedDir!
+    // Swap 1's cleanupOrphanedInstallDirs MUST NOT delete secondStagedDir or slot1Dir.
+    releaseFirstRetire();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(existsSync(secondStagedDir), true, 'active staging dir must be protected from background cleanup');
+    assert.equal(existsSync(slot1Dir), true, 'active slot1 dir must remain intact while swap 2 is staging');
+    assert.equal(existsSync(initialDir), false, 'retired initial dir should be deleted by swap 1 cleanup');
+
+    // Finish Swap 2: slot1 -> slot2 (enqueues retirement of slot1)
+    releaseSecondImport();
+    await swap2Promise;
+    assert.equal(driver.distroName, secondStagedDistro);
+
+    // Call unregisterDistro() immediately while Swap 2's retirement is still pending -> must drain first!
+    events.push('factory-reset:requested');
+    await driver.unregisterDistro();
+
+    assert.equal(maxConcurrentUnregisters, 1, 'background retirements must be strictly serialized');
+    const slot1EndIdx = events.indexOf(`unregister:end:${slot1Distro}`);
+    const slot2StartIdx = events.indexOf(`unregister:start:${secondStagedDistro}`);
+    assert.ok(slot1EndIdx >= 0, 'slot1 must be retired by queued background cleanup');
+    assert.ok(slot2StartIdx > slot1EndIdx, 'unregisterDistro must wait for pending background retirement before unregistering active slot2');
+    assert.equal(registeredDistros.has('Ubuntu'), true, 'unrelated Ubuntu distro must never be touched');
+    assert.equal(registeredDistros.size, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
