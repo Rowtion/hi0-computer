@@ -45,6 +45,7 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          RELEASE_REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_TAG: ${{ github.event.inputs.tag }}
           INPUT_DRY_RUN: ${{ github.event.inputs.dry_run }}
@@ -78,6 +79,13 @@ jobs:
               else
                 IS_DRAFT="false"
               fi
+            fi
+          fi
+
+          if [[ "$SHOULD_PUBLISH" == "true" ]]; then
+            if [[ "$RELEASE_REF" != "refs/heads/main" && "$RELEASE_REF" != refs/tags/v* ]]; then
+              echo "Error: Live release publish (should_publish=true) requires refs/heads/main or a refs/tags/v* tag (got '$RELEASE_REF'). Re-run with dry_run=true to validate packaging on a feature branch." >&2
+              exit 1
             fi
           fi
 
@@ -650,7 +658,7 @@ jobs:
   publish-release:
     name: Attest & Publish GitHub Release
     needs: [validate, prepare-manifest]
-    if: needs.validate.outputs.should_publish == 'true'
+    if: needs.validate.outputs.should_publish == 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     environment: release
     timeout-minutes: 15
@@ -703,57 +711,7 @@ jobs:
             console.log("Verified latest.json signature metadata (signatureAlg=" + signatureAlg + ", signatureLength=" + signature.length + ")");
           '
 
-      - name: Create or update GitHub Release and upload assets
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
-          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-          IS_PRERELEASE: ${{ needs.validate.outputs.prerelease }}
-          IS_DRAFT: ${{ needs.validate.outputs.is_draft }}
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          ASSETS=(
-            "release-assets/Hi0-${RELEASE_VERSION}.dmg"
-            release-assets/Hi0-"${RELEASE_VERSION}"-win-*-setup.exe
-            release-assets/Hi0-"${RELEASE_VERSION}"-win-*-portable.zip
-            "release-assets/SHA256SUMS.txt"
-            "release-assets/latest.json"
-          )
-
-          if gh release view "$RELEASE_TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            echo "Updating existing GitHub Release $RELEASE_TAG..."
-            gh release upload "$RELEASE_TAG" --repo "${GITHUB_REPOSITORY}" "${ASSETS[@]}" --clobber
-            EDIT_ARGS=(--title "Hi0 ${RELEASE_TAG}")
-            if [[ "$IS_PRERELEASE" == "true" ]]; then
-              EDIT_ARGS+=(--prerelease)
-            else
-              EDIT_ARGS+=(--prerelease=false)
-            fi
-            if [[ "$IS_DRAFT" == "true" ]]; then
-              EDIT_ARGS+=(--draft)
-            else
-              EDIT_ARGS+=(--draft=false)
-            fi
-            gh release edit "$RELEASE_TAG" --repo "${GITHUB_REPOSITORY}" "${EDIT_ARGS[@]}"
-          else
-            echo "Creating GitHub Release $RELEASE_TAG..."
-            CREATE_ARGS=(
-              --title "Hi0 ${RELEASE_TAG}"
-              --generate-notes
-            )
-            if [[ "$IS_PRERELEASE" == "true" ]]; then
-              CREATE_ARGS+=(--prerelease)
-            fi
-            if [[ "$IS_DRAFT" == "true" ]]; then
-              CREATE_ARGS+=(--draft)
-            fi
-            gh release create "$RELEASE_TAG" --repo "${GITHUB_REPOSITORY}" "${ASSETS[@]}" "${CREATE_ARGS[@]}"
-          fi
-
-      - name: Publish installers and signed latest.json to dl.hi0.dev (R2)
+      - name: Upload versioned release assets to dl.hi0.dev (R2)
         if: needs.validate.outputs.prerelease != 'true' && needs.validate.outputs.is_draft != 'true'
         shell: bash
         env:
@@ -772,7 +730,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$IS_PRERELEASE" == "true" || "$IS_DRAFT" == "true" ]]; then
-            echo "Skipping dl.hi0.dev latest.json publish for draft or prerelease ($RELEASE_TAG)."
+            echo "Skipping dl.hi0.dev versioned asset upload for draft or prerelease ($RELEASE_TAG)."
             exit 0
           fi
 
@@ -815,6 +773,181 @@ jobs:
               --cache-control "public, max-age=31536000, immutable"
           done
 
+      - name: Verify versioned release assets on dl.hi0.dev
+        if: needs.validate.outputs.prerelease != 'true' && needs.validate.outputs.is_draft != 'true'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          IS_PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+          IS_DRAFT: ${{ needs.validate.outputs.is_draft }}
+        run: |
+          set -euo pipefail
+          if [[ "$IS_PRERELEASE" == "true" || "$IS_DRAFT" == "true" ]]; then
+            echo "Skipping dl.hi0.dev versioned asset verification for draft or prerelease ($RELEASE_TAG)."
+            exit 0
+          fi
+
+          shopt -s nullglob
+          VERSIONED_ASSETS=(
+            "release-assets/Hi0-${RELEASE_VERSION}.dmg"
+            release-assets/Hi0-"${RELEASE_VERSION}"-win-*-setup.exe
+            release-assets/Hi0-"${RELEASE_VERSION}"-win-*-portable.zip
+            "release-assets/SHA256SUMS.txt"
+          )
+
+          if ((${#VERSIONED_ASSETS[@]} < 4)); then
+            echo "Error: Expected at least 4 versioned release assets before dl.hi0.dev verification, found ${#VERSIONED_ASSETS[@]}." >&2
+            exit 1
+          fi
+
+          for asset in "${VERSIONED_ASSETS[@]}"; do
+            if [[ ! -f "$asset" ]]; then
+              echo "Error: Missing expected release asset for dl.hi0.dev verification: $asset" >&2
+              exit 1
+            fi
+          done
+
+          RELEASE_TAG="$RELEASE_TAG" node --input-type=module - "${VERSIONED_ASSETS[@]}" <<'EOF'
+            import { statSync } from "node:fs";
+            import { basename } from "node:path";
+
+            const releaseTag = String(process.env.RELEASE_TAG || "").trim();
+            const assetPaths = process.argv.slice(2);
+            if (!releaseTag) {
+              console.error("Error: RELEASE_TAG is required for versioned asset verification.");
+              process.exit(1);
+            }
+            if (assetPaths.length < 4) {
+              console.error(`Error: Expected at least 4 versioned release assets, got ${assetPaths.length}.`);
+              process.exit(1);
+            }
+
+            const maxAttempts = 6;
+            const retryDelayMs = 5_000;
+
+            for (const assetPath of assetPaths) {
+              const fileName = basename(assetPath);
+              const expectedBytes = statSync(assetPath).size;
+              if (expectedBytes <= 0) {
+                console.error(`Error: Local release asset ${assetPath} has invalid byte length (${expectedBytes}).`);
+                process.exit(1);
+              }
+
+              const url = `https://dl.hi0.dev/releases/${releaseTag}/${fileName}`;
+              let verified = false;
+              let lastErr = null;
+
+              for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+                try {
+                  const head = await fetch(url, { method: "HEAD", cache: "no-store" });
+                  if (head.status !== 200) {
+                    throw new Error(`HEAD ${url} returned HTTP ${head.status}`);
+                  }
+                  const contentLength = Number(head.headers.get("content-length") || 0);
+                  if (contentLength !== expectedBytes) {
+                    throw new Error(`Content-Length mismatch for ${url}: expected ${expectedBytes}, got ${contentLength}`);
+                  }
+                  console.log(`Verified versioned R2 asset: ${url} (${contentLength} bytes)`);
+                  verified = true;
+                  break;
+                } catch (err) {
+                  lastErr = err;
+                  if (attempt < maxAttempts) {
+                    console.log(`Waiting for versioned asset propagation (${attempt}/${maxAttempts}) for ${fileName}: ${err instanceof Error ? err.message : String(err)}`);
+                    await new Promise((r) => setTimeout(r, retryDelayMs));
+                  }
+                }
+              }
+
+              if (!verified) {
+                console.error(`Error: Versioned R2 asset verification failed for ${url}: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`);
+                process.exit(1);
+              }
+            }
+          EOF
+
+      - name: Create or update GitHub Release and upload assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          IS_PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+          IS_DRAFT: ${{ needs.validate.outputs.is_draft }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          ASSETS=(
+            "release-assets/Hi0-${RELEASE_VERSION}.dmg"
+            release-assets/Hi0-"${RELEASE_VERSION}"-win-*-setup.exe
+            release-assets/Hi0-"${RELEASE_VERSION}"-win-*-portable.zip
+            "release-assets/SHA256SUMS.txt"
+            "release-assets/latest.json"
+          )
+
+          if gh release view "$RELEASE_TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Updating existing GitHub Release $RELEASE_TAG..."
+            gh release upload "$RELEASE_TAG" --repo "${GITHUB_REPOSITORY}" "${ASSETS[@]}" --clobber
+            EDIT_ARGS=(--title "Hi0 ${RELEASE_TAG}")
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              EDIT_ARGS+=(--prerelease)
+            else
+              EDIT_ARGS+=(--prerelease=false)
+            fi
+            if [[ "$IS_DRAFT" == "true" ]]; then
+              EDIT_ARGS+=(--draft)
+            else
+              EDIT_ARGS+=(--draft=false)
+            fi
+            gh release edit "$RELEASE_TAG" --repo "${GITHUB_REPOSITORY}" "${EDIT_ARGS[@]}"
+          else
+            echo "Creating GitHub Release $RELEASE_TAG..."
+            CREATE_ARGS=(
+              --title "Hi0 ${RELEASE_TAG}"
+              --target "${GITHUB_SHA}"
+              --generate-notes
+            )
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            if [[ "$IS_DRAFT" == "true" ]]; then
+              CREATE_ARGS+=(--draft)
+            fi
+            gh release create "$RELEASE_TAG" --repo "${GITHUB_REPOSITORY}" "${ASSETS[@]}" "${CREATE_ARGS[@]}"
+          fi
+
+      - name: Publish signed latest.json to dl.hi0.dev (R2)
+        if: needs.validate.outputs.prerelease != 'true' && needs.validate.outputs.is_draft != 'true'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+          IS_DRAFT: ${{ needs.validate.outputs.is_draft }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: 'true'
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: |
+          set -euo pipefail
+          if [[ "$IS_PRERELEASE" == "true" || "$IS_DRAFT" == "true" ]]; then
+            echo "Skipping dl.hi0.dev latest.json publish for draft or prerelease ($RELEASE_TAG)."
+            exit 0
+          fi
+
+          for var_name in R2_ACCOUNT_ID R2_BUCKET AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
+            if [[ -z "${!var_name:-}" ]]; then
+              echo "Error: Required release environment secret is missing ($var_name)." >&2
+              exit 1
+            fi
+          done
+
+          R2_ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
           echo "Uploading signed latest.json to s3://${R2_BUCKET}/releases/latest.json..."
           aws s3 cp "release-assets/latest.json" "s3://${R2_BUCKET}/releases/latest.json" \
             --endpoint-url "$R2_ENDPOINT" \
