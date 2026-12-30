@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { createServer, request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { readUserProfileEntries, rememberUserProfileFact, USER_PROFILE_REL_PATH } from '@hi0/managed-agent';
@@ -246,7 +247,7 @@ test('export -> inspect -> restore round-trip recovers all workspace state with 
     assert.equal(summary.counts.artifacts, 1);
 
     // Export backup archive
-    const exported = exportWorkspaceBackupArchive(src.deps);
+    const exported = await exportWorkspaceBackupArchive(src.deps);
     assert.match(exported.filename, /^hi0-workspace-\d{4}-\d{2}-\d{2}\.hi0backup$/);
     assert.equal(exported.manifest.excludedSecrets, true);
     assert.ok(exported.manifest.files.length >= 5);
@@ -271,7 +272,7 @@ test('export -> inspect -> restore round-trip recovers all workspace state with 
     }
 
     // Inspect archive
-    const inspection = inspectWorkspaceBackupArchive(exported.archive);
+    const inspection = await inspectWorkspaceBackupArchive(exported.archive);
     assert.equal(inspection.valid, true);
     assert.equal(inspection.checksumVerified, true);
     assert.equal(inspection.excludedSecrets, true);
@@ -361,7 +362,7 @@ test('inspect and restore reject diagnostic support bundles and corrupted archiv
   const harness = createWorkspaceHarness('invalid', { language: 'en' });
   try {
     harness.backend.createSession({ title: 'Existing Important Chat' });
-    const exported = exportWorkspaceBackupArchive(harness.deps);
+    const exported = await exportWorkspaceBackupArchive(harness.deps);
 
     // 1. Diagnostic support bundle JSON
     const supportBundle = Buffer.from(
@@ -375,28 +376,32 @@ test('inspect and restore reject diagnostic support bundles and corrupted archiv
       }),
       'utf8',
     );
-    assert.throws(
+    await assert.rejects(
       () => inspectWorkspaceBackupArchive(supportBundle),
       (err: unknown) =>
-        err instanceof WorkspaceBackupError && err.code === 'SUPPORT_BUNDLE_NOT_BACKUP',
+        err instanceof WorkspaceBackupError &&
+        err.status === 400 &&
+        err.code === 'SUPPORT_BUNDLE_NOT_BACKUP',
     );
     await assert.rejects(
       () => restoreWorkspaceBackupArchive(supportBundle, harness.deps),
       (err: unknown) =>
-        err instanceof WorkspaceBackupError && err.code === 'SUPPORT_BUNDLE_NOT_BACKUP',
+        err instanceof WorkspaceBackupError &&
+        err.status === 400 &&
+        err.code === 'SUPPORT_BUNDLE_NOT_BACKUP',
     );
 
     // 2. Corrupted archive (flip a byte inside payload)
     const corrupted = Buffer.from(exported.archive);
     const flipIdx = Math.floor(corrupted.length / 2);
     corrupted[flipIdx] = corrupted[flipIdx]! ^ 0xff;
-    assert.throws(
+    await assert.rejects(
       () => inspectWorkspaceBackupArchive(corrupted),
-      (err: unknown) => err instanceof WorkspaceBackupError,
+      (err: unknown) => err instanceof WorkspaceBackupError && err.status === 400,
     );
     await assert.rejects(
       () => restoreWorkspaceBackupArchive(corrupted, harness.deps),
-      (err: unknown) => err instanceof WorkspaceBackupError,
+      (err: unknown) => err instanceof WorkspaceBackupError && err.status === 400,
     );
 
     // Verify existing data is untouched
@@ -415,7 +420,7 @@ test('restore rolls back SQLite, memories, and preferences automatically when a 
   try {
     src.backend.createSession({ title: 'Backup Chat' });
     rememberUserProfileFact(src.baseDataDir, 'Backup memory fact');
-    const exported = exportWorkspaceBackupArchive(src.deps);
+    const exported = await exportWorkspaceBackupArchive(src.deps);
 
     dest.backend.createSession({ title: 'Original Local Chat' });
     rememberUserProfileFact(dest.baseDataDir, 'Original local memory');
@@ -587,7 +592,7 @@ test('backup export redacts outbound proxy credentials and restore invalidates A
     assert.equal(harness.artifactService.store.get(artId)?.title, 'Original Backup Title');
 
     // Export backup and assert proxy password is NEVER present in the archive bytes
-    const exported = exportWorkspaceBackupArchive(harness.deps);
+    const exported = await exportWorkspaceBackupArchive(harness.deps);
     assert.equal(
       exported.archive.toString('latin1').includes('proxy-secret-999'),
       false,
@@ -622,7 +627,7 @@ test('mid-restore artifact failure rolls back deleted artifacts, preserves .secr
       title: 'Backup Artifact',
       html: '<!doctype html><html><body>backup</body></html>',
     });
-    const exported = exportWorkspaceBackupArchive(src.deps);
+    const exported = await exportWorkspaceBackupArchive(src.deps);
 
     // Destination workspace has a pre-existing artifact, local .secret, and saved API key + OAuth credentials
     const existingArt = await dest.artifactService.publish({
@@ -756,7 +761,7 @@ test('export checkpoints WAL artifact DBs without -wal/-shm sidecars and restore
     });
 
     // Export while WAL handle is open
-    const exported = exportWorkspaceBackupArchive(harness.deps);
+    const exported = await exportWorkspaceBackupArchive(harness.deps);
     const manifestPaths = exported.manifest.files.map((f) => f.path);
     assert.ok(
       manifestPaths.includes(`artifacts/${artId}/data.db`),
@@ -956,7 +961,7 @@ test('restore synchronizes fx_side_effect_ledger, enforces quiesce gate, clears 
 
 test('stalled upload to POST /api/system/backup/restore times out with HTTP 408 without locking out concurrent or subsequent restores', async () => {
   const harness = createWorkspaceHarness('stalled-upload', { language: 'en' });
-  const exported = exportWorkspaceBackupArchive(harness.deps);
+  const exported = await exportWorkspaceBackupArchive(harness.deps);
 
   const handler = createSystemRouteHandler({
     baseDataDir: harness.baseDataDir,
@@ -1082,6 +1087,103 @@ test('stalled upload to POST /api/system/backup/restore times out with HTTP 408 
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await harness.cleanup();
+  }
+});
+
+test('export, inspect, and restore keep main-thread event loop delay bounded on multi-megabyte payloads', async () => {
+  const src = createWorkspaceHarness('eld-src');
+  const dest = createWorkspaceHarness('eld-dest');
+
+  try {
+    src.backend.createSession({ title: 'Large Payload Session' });
+    const pub = await src.artifactService.publish({
+      title: 'Multi-Megabyte Artifact',
+      html: '<!doctype html><html><body>large</body></html>',
+    });
+    const artVersionDir = join(
+      src.artifactService.store.getArtifactsRootDir()!,
+      pub.artifact.id,
+      'v1',
+    );
+    const fileSize = 256 * 1024;
+    const chunk = Buffer.alloc(fileSize);
+    for (let i = 0; i < fileSize; i += 1) {
+      chunk[i] = ((i * 31) ^ (i >>> 3) ^ 0x5a) & 0xff;
+    }
+    // 32 files * 256 KiB = 8 MiB uncompressed payload
+    for (let i = 0; i < 32; i += 1) {
+      writeFileSync(join(artVersionDir, `blob-${String(i).padStart(2, '0')}.bin`), chunk);
+    }
+
+    // Warm up the lazily-spawned worker thread before measuring steady-state event loop delay
+    await inspectWorkspaceBackupArchive(
+      (await exportWorkspaceBackupArchive(dest.deps)).archive,
+    );
+
+    const measureOp = async <T>(fn: () => Promise<T>): Promise<{ result: T; maxDelayMs: number }> => {
+      const histogram = monitorEventLoopDelay({ resolution: 10 });
+      histogram.enable();
+      let maxTimerLagMs = 0;
+      let expected = performance.now() + 10;
+      const ticker = setInterval(() => {
+        const now = performance.now();
+        const lag = Math.max(0, now - expected);
+        if (lag > maxTimerLagMs) maxTimerLagMs = lag;
+        expected = now + 10;
+      }, 10);
+      try {
+        const result = await fn();
+        await new Promise((r) => setTimeout(r, 20));
+        return {
+          result,
+          maxDelayMs: Math.max(histogram.max / 1e6, maxTimerLagMs),
+        };
+      } finally {
+        clearInterval(ticker);
+        histogram.disable();
+      }
+    };
+
+    const { result: exported, maxDelayMs: exportDelayMs } = await measureOp(() =>
+      exportWorkspaceBackupArchive(src.deps),
+    );
+    assert.ok(exported.archive.length > 0);
+    assert.ok(
+      exportDelayMs < 150,
+      `Expected export peak event loop delay < 150ms, got ${exportDelayMs.toFixed(1)}ms`,
+    );
+
+    const { result: inspection, maxDelayMs: inspectDelayMs } = await measureOp(() =>
+      inspectWorkspaceBackupArchive(exported.archive),
+    );
+    assert.equal(inspection.valid, true);
+    assert.equal(inspection.counts.artifacts, 1);
+    assert.ok(
+      inspectDelayMs < 150,
+      `Expected inspect peak event loop delay < 150ms, got ${inspectDelayMs.toFixed(1)}ms`,
+    );
+
+    const { result: restored, maxDelayMs: restoreDelayMs } = await measureOp(() =>
+      restoreWorkspaceBackupArchive(exported.archive, dest.deps),
+    );
+    assert.equal(restored.restored, true);
+    assert.ok(
+      restoreDelayMs < 150,
+      `Expected restore peak event loop delay < 150ms, got ${restoreDelayMs.toFixed(1)}ms`,
+    );
+
+    const restoredBlob = dest.artifactService.store.readVersionFile(
+      pub.artifact.id,
+      pub.version.n,
+      'blob-00.bin',
+    );
+    assert.equal(restoredBlob.ok, true);
+    if (restoredBlob.ok) {
+      assert.equal(restoredBlob.data.length, fileSize);
+    }
+  } finally {
+    await src.cleanup();
+    await dest.cleanup();
   }
 });
 

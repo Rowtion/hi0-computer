@@ -39,6 +39,7 @@
         "src/png-worker.ts",
         "src/shadow-compositor-worker.ts",
         "src/screencast-worker.ts",
+        "src/workspace-backup-worker.ts",
         "mcp-app-ui/*.ts",
         "tests/*.test.ts"
       ]

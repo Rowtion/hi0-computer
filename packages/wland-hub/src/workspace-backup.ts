@@ -1,22 +1,10 @@
-import { createHash, randomBytes } from 'node:crypto';
-import {
-  copyFileSync,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, posix, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { crc32, inflateRawSync } from 'node:zlib';
 import { readUserProfileEntries, USER_PROFILE_REL_PATH } from '@hi0/managed-agent';
-import { buildZipArchive, type ZipEntryInput } from './artifacts/artifact-exporter.js';
 import type { ArtifactService } from './artifacts/artifact-service.js';
 import { isValidArtifactId } from './artifacts/artifact-store.js';
 import type { HostConnectorVault } from './connectors/connector-vault.js';
@@ -25,25 +13,38 @@ import type { NetworkEgressApplyStatus, NetworkEgressPolicy } from './network-eg
 import { redactProxyCredentials, validateProxyUrl } from './proxy-fetch.js';
 import { redactSecretText } from './redaction.js';
 import type { OnboardingSceneId, SystemPreferences } from './routes/system-routes.js';
+import {
+  copyToTransferableBuffer,
+  createSingletonWorkerPool,
+  resolveHubWorkerUrl,
+} from './singleton-worker-pool.js';
 import { CURRENT_HI0_VERSION } from './update-checker.js';
+import {
+  BACKUP_FORMAT,
+  BACKUP_SCHEMA_VERSION,
+  CONNECTORS_ENTRY_NAME,
+  copyDirRecursiveAsync,
+  countConfiguredConnectors,
+  countUserProfileLines,
+  MANIFEST_ENTRY_NAME,
+  packWorkspaceBackupSync,
+  pathExists,
+  PREFERENCES_ENTRY_NAME,
+  sha256Hex,
+  SQLITE_ENTRY_NAME,
+  USER_PROFILE_ENTRY_NAME,
+  writeAtomicFileAsync,
+  type BackupCounts,
+  type BackupManifestFileEntry,
+  type WorkspaceBackupExportInput,
+  type WorkspaceBackupManifest,
+} from './workspace-backup-helpers.js';
 
 export const MAX_BACKUP_ARCHIVE_BYTES = 256 * 1024 * 1024;
 const MAX_UNCOMPRESSED_TOTAL_BYTES = 512 * 1024 * 1024;
 const MAX_ZIP_ENTRIES = 10_000;
-const BACKUP_FORMAT = 'hi0-workspace-backup' as const;
-const BACKUP_SCHEMA_VERSION = 1 as const;
-const MANIFEST_ENTRY_NAME = 'manifest.json';
-const PREFERENCES_ENTRY_NAME = 'preferences.json';
-const SQLITE_ENTRY_NAME = 'managed-agent.sqlite';
-const USER_PROFILE_ENTRY_NAME = 'user-profile.md';
-const CONNECTORS_ENTRY_NAME = 'connectors.json';
-const ARTIFACTS_IGNORED_FILES = new Set([
-  '.secret',
-  '.share-owner-key',
-  '.migrated-v1',
-  '.DS_Store',
-  'Thumbs.db',
-]);
+const BACKUP_WORKER_SCRIPT_NAME = 'workspace-backup-worker.js';
+const BACKUP_WORKER_JOB_TIMEOUT_MS = 120_000;
 
 export class WorkspaceBackupError extends Error {
   readonly status: number;
@@ -55,31 +56,6 @@ export class WorkspaceBackupError extends Error {
     this.status = status;
     this.code = code;
   }
-}
-
-interface BackupCounts {
-  preferences: number;
-  conversations: number;
-  memories: number;
-  providerProfiles: number;
-  connectorConfigs: number;
-  artifacts: number;
-}
-
-interface BackupManifestFileEntry {
-  path: string;
-  bytes: number;
-  sha256: string;
-}
-
-interface WorkspaceBackupManifest {
-  format: typeof BACKUP_FORMAT;
-  schemaVersion: typeof BACKUP_SCHEMA_VERSION;
-  createdAt: string;
-  appVersion: string;
-  excludedSecrets: true;
-  counts: BackupCounts;
-  files: BackupManifestFileEntry[];
 }
 
 export interface WorkspaceBackupDeps {
@@ -114,8 +90,95 @@ interface ParsedZipEntry {
   data: Buffer;
 }
 
-function sha256Hex(buf: Buffer): string {
-  return createHash('sha256').update(buf).digest('hex');
+interface WorkspaceBackupInspectResult {
+  valid: true;
+  createdAt: string;
+  appVersion: string;
+  schemaVersion: number;
+  archiveBytes: number;
+  excludedSecrets: true;
+  checksumVerified: true;
+  counts: BackupCounts;
+  requiresCredentialReconnect: boolean;
+  providerIds: string[];
+  configuredConnectors: string[];
+}
+
+interface StagedWorkspaceBackupRestore {
+  manifest: WorkspaceBackupManifest;
+  providerIds: string[];
+  configuredConnectors: string[];
+  hasSqlite: boolean;
+  profileBuffer: ArrayBuffer | null;
+  preferencesJson: string | null;
+  connectorsJson: string | null;
+  restoredArtifactIds: string[];
+  restoredHostArtifactIds: string[];
+}
+
+interface WorkspaceBackupWorkerReply {
+  id: number;
+  ok: boolean;
+  kind?: 'export' | 'inspect' | 'stageRestore' | 'backupError';
+  filename?: string;
+  archive?: ArrayBuffer;
+  manifest?: WorkspaceBackupManifest;
+  inspection?: WorkspaceBackupInspectResult;
+  staged?: StagedWorkspaceBackupRestore;
+  backupError?: { status: number; code: string; message: string };
+  error?: string;
+}
+
+type WorkspaceBackupWorkerResult =
+  | { kind: 'export'; filename: string; archive: Buffer; manifest: WorkspaceBackupManifest }
+  | { kind: 'inspect'; inspection: WorkspaceBackupInspectResult }
+  | { kind: 'stageRestore'; staged: StagedWorkspaceBackupRestore }
+  | { kind: 'backupError'; status: number; code: string; message: string };
+
+const workspaceBackupWorkerPool = createSingletonWorkerPool<
+  WorkspaceBackupWorkerReply,
+  WorkspaceBackupWorkerResult
+>({
+  label: 'WorkspaceBackup',
+  scriptName: BACKUP_WORKER_SCRIPT_NAME,
+  jobTimeoutMs: BACKUP_WORKER_JOB_TIMEOUT_MS,
+  parseReply: (msg) => {
+    if (msg.kind === 'backupError' && msg.backupError) {
+      const { status, code, message } = msg.backupError;
+      if (typeof status === 'number' && typeof code === 'string' && typeof message === 'string') {
+        return { kind: 'backupError', status, code, message };
+      }
+      return null;
+    }
+    if (msg.kind === 'export' && msg.filename && msg.archive instanceof ArrayBuffer && msg.manifest) {
+      return {
+        kind: 'export',
+        filename: msg.filename,
+        archive: Buffer.from(msg.archive),
+        manifest: msg.manifest,
+      };
+    }
+    if (msg.kind === 'inspect' && msg.inspection) {
+      return { kind: 'inspect', inspection: msg.inspection };
+    }
+    if (msg.kind === 'stageRestore' && msg.staged) {
+      return { kind: 'stageRestore', staged: msg.staged };
+    }
+    return null;
+  },
+});
+
+function assertArchiveBufferBounds(archiveBuffer: Buffer): void {
+  if (!Buffer.isBuffer(archiveBuffer) || archiveBuffer.length === 0) {
+    throw new WorkspaceBackupError(400, 'EMPTY_ARCHIVE', 'Backup archive is empty.');
+  }
+  if (archiveBuffer.length > MAX_BACKUP_ARCHIVE_BYTES) {
+    throw new WorkspaceBackupError(
+      413,
+      'ARCHIVE_TOO_LARGE',
+      'Backup archive exceeds the maximum allowed size.',
+    );
+  }
 }
 
 function normalizeArchiveEntryPath(raw: string): string | null {
@@ -393,144 +456,6 @@ function parseZipArchive(buf: Buffer): Map<string, ParsedZipEntry> {
   return entries;
 }
 
-function countConfiguredConnectors(snapshot: {
-  github?: {
-    appId?: number | null;
-    appSlug?: string | null;
-    identityLabel?: string | null;
-    allowedRepos?: readonly string[];
-  };
-  slack?: {
-    botUserId?: string | null;
-    teamName?: string | null;
-    identityLabel?: string | null;
-    allowedChannels?: readonly string[];
-  };
-  telegram?: {
-    botId?: number | null;
-    botUsername?: string | null;
-    identityLabel?: string | null;
-    allowedChatIds?: readonly string[];
-  };
-}): { count: number; configuredNames: string[] } {
-  const configuredNames: string[] = [];
-  if (
-    snapshot.github &&
-    (snapshot.github.appId !== null ||
-      Boolean(snapshot.github.appSlug) ||
-      Boolean(snapshot.github.identityLabel) ||
-      (snapshot.github.allowedRepos?.length ?? 0) > 0)
-  ) {
-    configuredNames.push('github');
-  }
-  if (
-    snapshot.slack &&
-    (Boolean(snapshot.slack.botUserId) ||
-      Boolean(snapshot.slack.teamName) ||
-      Boolean(snapshot.slack.identityLabel) ||
-      (snapshot.slack.allowedChannels?.length ?? 0) > 0)
-  ) {
-    configuredNames.push('slack');
-  }
-  if (
-    snapshot.telegram &&
-    (snapshot.telegram.botId !== null ||
-      Boolean(snapshot.telegram.botUsername) ||
-      Boolean(snapshot.telegram.identityLabel) ||
-      (snapshot.telegram.allowedChatIds?.length ?? 0) > 0)
-  ) {
-    configuredNames.push('telegram');
-  }
-  return { count: configuredNames.length, configuredNames };
-}
-
-function countUserProfileLines(rawMarkdown: string): number {
-  let count = 0;
-  for (const line of rawMarkdown.split(/\r?\n/)) {
-    const match = /^\s*[-*]\s+(.+)$/.exec(line);
-    if (match?.[1]?.trim()) {
-      count += 1;
-    }
-  }
-  return count;
-}
-
-function collectArtifactFiles(
-  artifactService: ArtifactService | null,
-): { entries: ZipEntryInput[]; artifactCount: number } {
-  if (!artifactService) return { entries: [], artifactCount: 0 };
-  const rootDir = artifactService.store.getArtifactsRootDir();
-  const hostStateDir = artifactService.store.getHostArtifactStateDir();
-  if (!hostStateDir || !existsSync(hostStateDir)) {
-    return { entries: [], artifactCount: 0 };
-  }
-
-  // Checkpoint and close open WAL-mode artifact DB handles before reading data.db files
-  artifactService.db.closeAll();
-
-  const ids = artifactService.store.listAllIds();
-  const entries: ZipEntryInput[] = [];
-  let artifactCount = 0;
-
-  const walk = (absDir: string, archivePrefix: string, isArtifactRoot: boolean): void => {
-    const dirents = readdirSync(absDir, { withFileTypes: true }).sort((a, b) =>
-      a.name.localeCompare(b.name),
-    );
-    for (const ent of dirents) {
-      if (
-        ARTIFACTS_IGNORED_FILES.has(ent.name) ||
-        ent.name.endsWith('.tmp') ||
-        ent.name.endsWith('-wal') ||
-        ent.name.endsWith('-shm')
-      ) {
-        continue;
-      }
-      // Never trust or export a guest-planted meta.json from <spaceDir>; authoritative meta.json comes from hostStateDir
-      if (isArtifactRoot && ent.name === 'meta.json') {
-        continue;
-      }
-      const absPath = join(absDir, ent.name);
-      const st = lstatSync(absPath);
-      if (st.isSymbolicLink()) continue;
-      const relArchivePath = `${archivePrefix}/${ent.name}`;
-      if (st.isDirectory()) {
-        walk(absPath, relArchivePath, false);
-      } else if (st.isFile()) {
-        entries.push({
-          name: relArchivePath,
-          data: readFileSync(absPath),
-        });
-      }
-    }
-  };
-
-  for (const id of ids) {
-    if (!isValidArtifactId(id)) continue;
-    const beforeLen = entries.length;
-    const hostMetaPath = join(hostStateDir, id, 'meta.json');
-    if (existsSync(hostMetaPath)) {
-      const st = lstatSync(hostMetaPath);
-      if (!st.isSymbolicLink() && st.isFile()) {
-        entries.push({
-          name: `artifacts/${id}/meta.json`,
-          data: readFileSync(hostMetaPath),
-        });
-      }
-    }
-    if (rootDir) {
-      const artDir = join(rootDir, id);
-      if (existsSync(artDir)) {
-        walk(artDir, `artifacts/${id}`, true);
-      }
-    }
-    if (entries.length > beforeLen) {
-      artifactCount += 1;
-    }
-  }
-
-  return { entries, artifactCount };
-}
-
 function inspectSqliteBuffer(sqliteBuf: Buffer): {
   conversations: number;
   providerProfiles: number;
@@ -655,15 +580,13 @@ export function getWorkspaceBackupSummary(deps: WorkspaceBackupDeps): {
   };
 }
 
-export function exportWorkspaceBackupArchive(deps: WorkspaceBackupDeps): {
+export async function exportWorkspaceBackupArchive(deps: WorkspaceBackupDeps): Promise<{
   filename: string;
   archive: Buffer;
   manifest: WorkspaceBackupManifest;
-} {
-  const workDir = mkdtempSync(join(tmpdir(), 'hi0-backup-export-'));
+}> {
+  let workDir: string | null = null;
   try {
-    const payloadEntries: ZipEntryInput[] = [];
-
     // 1. Preferences (scrub any embedded outbound proxy credentials before export)
     const rawPreferences = deps.getSystemPreferences();
     const safePreferences: SystemPreferences = {
@@ -675,128 +598,68 @@ export function exportWorkspaceBackupArchive(deps: WorkspaceBackupDeps): {
           : {}),
       },
     };
-    const prefsBuf = Buffer.from(`${JSON.stringify(safePreferences, null, 2)}\n`, 'utf8');
-    payloadEntries.push({ name: PREFERENCES_ENTRY_NAME, data: prefsBuf });
+    const preferencesJson = `${JSON.stringify(safePreferences, null, 2)}\n`;
 
-    // 2. Consistent SQLite snapshot with all secret columns scrubbed + re-vacuumed
-    let conversations = 0;
-    let providerProfiles = 0;
+    // 2. Capture consistent SQLite snapshot on main thread; scrub + VACUUM in worker
+    let rawSqliteSnapPath: string | null = null;
     const managedHost = deps.getManagedAgentHost?.() ?? null;
     if (managedHost?.exportSqliteSnapshot) {
-      const rawSnapPath = join(workDir, 'managed-agent.raw.sqlite');
-      managedHost.exportSqliteSnapshot(rawSnapPath);
-      const scrubDb = new DatabaseSync(rawSnapPath);
-      try {
-        const hasCredsTable = Boolean(
-          scrubDb
-            .prepare(
-              `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'provider_credentials'`,
-            )
-            .get(),
-        );
-        if (hasCredsTable) {
-          scrubDb.exec(
-            `UPDATE provider_credentials
-             SET api_key = NULL,
-                 oauth_access_token = NULL,
-                 oauth_refresh_token = NULL`,
-          );
-          const provRow = scrubDb
-            .prepare('SELECT COUNT(*) AS cnt FROM provider_credentials')
-            .get() as { cnt?: number } | undefined;
-          providerProfiles = Number(provRow?.cnt ?? 0);
-        }
-        const hasSessionsTable = Boolean(
-          scrubDb
-            .prepare(
-              `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'managed_sessions'`,
-            )
-            .get(),
-        );
-        if (hasSessionsTable) {
-          const convRow = scrubDb
-            .prepare('SELECT COUNT(*) AS cnt FROM managed_sessions')
-            .get() as { cnt?: number } | undefined;
-          conversations = Number(convRow?.cnt ?? 0);
-        }
-        // Purge free pages so no residual secret bytes survive in unallocated SQLite space
-        scrubDb.exec('VACUUM');
-      } finally {
-        scrubDb.close();
-      }
-      payloadEntries.push({
-        name: SQLITE_ENTRY_NAME,
-        data: readFileSync(rawSnapPath),
-      });
+      workDir = await mkdtemp(join(tmpdir(), 'hi0-backup-export-'));
+      rawSqliteSnapPath = join(workDir, 'managed-agent.raw.sqlite');
+      managedHost.exportSqliteSnapshot(rawSqliteSnapPath);
     }
 
-    // 3. User profile memories
-    let memories = 0;
-    if (deps.baseDataDir) {
-      const profilePath = join(resolve(deps.baseDataDir), USER_PROFILE_REL_PATH);
-      if (existsSync(profilePath)) {
-        const rawProfile = redactSecretText(readFileSync(profilePath, 'utf8'));
-        memories = countUserProfileLines(rawProfile);
-        payloadEntries.push({
-          name: USER_PROFILE_ENTRY_NAME,
-          data: Buffer.from(rawProfile, 'utf8'),
-        });
-      }
-    }
+    const profilePath = deps.baseDataDir
+      ? join(resolve(deps.baseDataDir), USER_PROFILE_REL_PATH)
+      : null;
 
-    // 4. Non-secret connector metadata & approval policy
+    let connectorsJson: string | null = null;
     let connectorConfigs = 0;
     const connectorVault = deps.getConnectorVault?.() ?? null;
     if (connectorVault) {
       const nonSecretConnectors = connectorVault.exportNonSecretMetadata();
       connectorConfigs = countConfiguredConnectors(nonSecretConnectors).count;
-      payloadEntries.push({
-        name: CONNECTORS_ENTRY_NAME,
-        data: Buffer.from(`${JSON.stringify(nonSecretConnectors, null, 2)}\n`, 'utf8'),
-      });
+      connectorsJson = `${JSON.stringify(nonSecretConnectors, null, 2)}\n`;
     }
 
-    // 5. Published artifact bundles (strictly excluding .secret)
+    // Checkpoint and close open WAL-mode artifact DB handles before worker reads data.db files
+    let artifacts: WorkspaceBackupExportInput['artifacts'] = null;
     const artifactService = deps.getArtifactService?.() ?? null;
-    const { entries: artifactEntries, artifactCount } = collectArtifactFiles(artifactService);
-    payloadEntries.push(...artifactEntries);
+    if (artifactService) {
+      const rootDir = artifactService.store.getArtifactsRootDir();
+      const hostStateDir = artifactService.store.getHostArtifactStateDir();
+      if (hostStateDir && (await pathExists(hostStateDir))) {
+        artifactService.db.closeAll();
+        artifacts = { rootDir, hostStateDir, ids: artifactService.store.listAllIds() };
+      }
+    }
 
-    // 6. Build manifest with SHA-256 checksums for every payload file
-    const createdAt = new Date().toISOString();
-    const manifestFiles: BackupManifestFileEntry[] = payloadEntries.map((entry) => ({
-      path: entry.name,
-      bytes: entry.data.length,
-      sha256: sha256Hex(entry.data),
-    }));
-
-    const manifest: WorkspaceBackupManifest = {
-      format: BACKUP_FORMAT,
-      schemaVersion: BACKUP_SCHEMA_VERSION,
-      createdAt,
-      appVersion: CURRENT_HI0_VERSION,
-      excludedSecrets: true,
-      counts: {
-        preferences: 1,
-        conversations,
-        memories,
-        providerProfiles,
-        connectorConfigs,
-        artifacts: artifactCount,
-      },
-      files: manifestFiles,
+    const input: WorkspaceBackupExportInput = {
+      preferencesJson,
+      rawSqliteSnapPath,
+      profilePath,
+      connectorsJson,
+      connectorConfigs,
+      artifacts,
     };
 
-    const manifestBuf = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
-    const archive = buildZipArchive([
-      { name: MANIFEST_ENTRY_NAME, data: manifestBuf },
-      ...payloadEntries,
-    ]);
-
-    const dateStamp = createdAt.slice(0, 10);
-    const filename = `hi0-workspace-${dateStamp}.hi0backup`;
-    return { filename, archive, manifest };
+    if (!resolveHubWorkerUrl(BACKUP_WORKER_SCRIPT_NAME)) {
+      return packWorkspaceBackupSync(input);
+    }
+    const res = await workspaceBackupWorkerPool.run((id) => ({
+      message: { id, action: 'export', input },
+    }));
+    if (res.kind === 'backupError') {
+      throw new WorkspaceBackupError(res.status, res.code, res.message);
+    }
+    if (res.kind !== 'export') {
+      throw new Error('Unexpected workspace backup worker reply for export');
+    }
+    return { filename: res.filename, archive: res.archive, manifest: res.manifest };
   } finally {
-    rmSync(workDir, { recursive: true, force: true });
+    if (workDir) {
+      await rm(workDir, { recursive: true, force: true }).catch(() => undefined);
+    }
   }
 }
 
@@ -809,16 +672,7 @@ interface VerifiedBackupArchive {
 }
 
 function validateAndParseBackupArchive(archiveBuffer: Buffer): VerifiedBackupArchive {
-  if (!Buffer.isBuffer(archiveBuffer) || archiveBuffer.length === 0) {
-    throw new WorkspaceBackupError(400, 'EMPTY_ARCHIVE', 'Backup archive is empty.');
-  }
-  if (archiveBuffer.length > MAX_BACKUP_ARCHIVE_BYTES) {
-    throw new WorkspaceBackupError(
-      413,
-      'ARCHIVE_TOO_LARGE',
-      'Backup archive exceeds the maximum allowed size.',
-    );
-  }
+  assertArchiveBufferBounds(archiveBuffer);
 
   const entries = parseZipArchive(archiveBuffer);
   const manifestEntry = entries.get(MANIFEST_ENTRY_NAME);
@@ -1049,19 +903,9 @@ function validateAndParseBackupArchive(archiveBuffer: Buffer): VerifiedBackupArc
   };
 }
 
-export function inspectWorkspaceBackupArchive(archiveBuffer: Buffer): {
-  valid: true;
-  createdAt: string;
-  appVersion: string;
-  schemaVersion: number;
-  archiveBytes: number;
-  excludedSecrets: true;
-  checksumVerified: true;
-  counts: BackupCounts;
-  requiresCredentialReconnect: boolean;
-  providerIds: string[];
-  configuredConnectors: string[];
-} {
+export function inspectWorkspaceBackupArchiveSync(
+  archiveBuffer: Buffer,
+): WorkspaceBackupInspectResult {
   const verified = validateAndParseBackupArchive(archiveBuffer);
   return {
     valid: true,
@@ -1079,35 +923,78 @@ export function inspectWorkspaceBackupArchive(archiveBuffer: Buffer): {
   };
 }
 
-function copyDirRecursive(srcDir: string, destDir: string): void {
-  mkdirSync(destDir, { recursive: true });
-  for (const ent of readdirSync(srcDir, { withFileTypes: true })) {
-    const src = join(srcDir, ent.name);
-    const dest = join(destDir, ent.name);
-    const st = lstatSync(src);
-    if (st.isSymbolicLink()) continue;
-    if (st.isDirectory()) {
-      copyDirRecursive(src, dest);
-    } else if (st.isFile()) {
-      copyFileSync(src, dest);
-    }
+export async function inspectWorkspaceBackupArchive(
+  archiveBuffer: Buffer,
+): Promise<WorkspaceBackupInspectResult> {
+  assertArchiveBufferBounds(archiveBuffer);
+  if (!resolveHubWorkerUrl(BACKUP_WORKER_SCRIPT_NAME)) {
+    return inspectWorkspaceBackupArchiveSync(archiveBuffer);
   }
+  const transferable = copyToTransferableBuffer(archiveBuffer);
+  const res = await workspaceBackupWorkerPool.run((id) => ({
+    message: { id, action: 'inspect', archiveBuffer: transferable },
+    transferList: [transferable],
+  }));
+  if (res.kind === 'backupError') {
+    throw new WorkspaceBackupError(res.status, res.code, res.message);
+  }
+  if (res.kind !== 'inspect') {
+    throw new Error('Unexpected workspace backup worker reply for inspect');
+  }
+  return res.inspection;
 }
 
-function writeAtomicFile(filePath: string, data: Buffer | string): void {
-  mkdirSync(dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  try {
-    writeFileSync(tmpPath, data);
-    renameSync(tmpPath, filePath);
-  } catch (err) {
-    try {
-      rmSync(tmpPath, { force: true });
-    } catch {
-      // Ignore cleanup error
-    }
-    throw err;
+export function stageWorkspaceBackupRestoreSync(
+  archiveBuffer: Buffer,
+  workDir: string,
+): StagedWorkspaceBackupRestore {
+  const verified = validateAndParseBackupArchive(archiveBuffer);
+  let hasSqlite = false;
+  const sqliteEntry = verified.entries.get(SQLITE_ENTRY_NAME);
+  if (sqliteEntry) {
+    writeFileSync(join(workDir, 'restored-managed-agent.sqlite'), sqliteEntry.data, {
+      mode: 0o600,
+    });
+    hasSqlite = true;
   }
+
+  const stagedArtifactsDir = join(workDir, 'staged-artifacts');
+  const stagedHostArtifactsDir = join(workDir, 'staged-host-artifacts');
+  const restoredArtifactIds = new Set<string>();
+  const restoredHostArtifactIds = new Set<string>();
+  for (const [entryName, entry] of verified.entries.entries()) {
+    if (!entryName.startsWith('artifacts/')) continue;
+    const rel = entryName.slice('artifacts/'.length);
+    const parts = rel.split('/');
+    const artId = parts[0];
+    if (!artId || !isValidArtifactId(artId) || parts.length < 2) continue;
+    if (parts.length === 2 && parts[1] === 'meta.json') {
+      restoredHostArtifactIds.add(artId);
+      const hostDest = join(stagedHostArtifactsDir, rel);
+      mkdirSync(dirname(hostDest), { recursive: true });
+      writeFileSync(hostDest, entry.data, { mode: 0o600 });
+    } else {
+      restoredArtifactIds.add(artId);
+      const dest = join(stagedArtifactsDir, rel);
+      mkdirSync(dirname(dest), { recursive: true });
+      writeFileSync(dest, entry.data);
+    }
+  }
+
+  const profileEntry = verified.entries.get(USER_PROFILE_ENTRY_NAME);
+  const prefsEntry = verified.entries.get(PREFERENCES_ENTRY_NAME);
+  const connectorsEntry = verified.entries.get(CONNECTORS_ENTRY_NAME);
+  return {
+    manifest: verified.manifest,
+    providerIds: verified.providerIds,
+    configuredConnectors: verified.configuredConnectors,
+    hasSqlite,
+    profileBuffer: profileEntry ? copyToTransferableBuffer(profileEntry.data) : null,
+    preferencesJson: prefsEntry ? prefsEntry.data.toString('utf8') : null,
+    connectorsJson: connectorsEntry ? connectorsEntry.data.toString('utf8') : null,
+    restoredArtifactIds: Array.from(restoredArtifactIds),
+    restoredHostArtifactIds: Array.from(restoredHostArtifactIds),
+  };
 }
 
 export async function restoreWorkspaceBackupArchive(
@@ -1122,391 +1009,400 @@ export async function restoreWorkspaceBackupArchive(
   providerIds: string[];
   configuredConnectors: string[];
 }> {
-  // Step 1: Full validation BEFORE touching any local files
-  const verified = validateAndParseBackupArchive(archiveBuffer);
+  assertArchiveBufferBounds(archiveBuffer);
+  const workDir = await mkdtemp(join(tmpdir(), 'hi0-backup-restore-'));
   const managedHost = deps.getManagedAgentHost?.() ?? null;
   let quiesceAcquired = false;
-  if (managedHost) {
-    if (managedHost.beginRestoreQuiesce) {
-      try {
-        await managedHost.beginRestoreQuiesce();
-        quiesceAcquired = true;
-      } catch (err) {
-        const code = (err as { code?: string })?.code;
-        if (code === 'ACTIVE_AGENT_RUN') {
-          throw new WorkspaceBackupError(
-            409,
-            'ACTIVE_AGENT_RUN',
-            'Stop active agent tasks before restoring a workspace backup.',
-          );
-        }
-        throw err;
-      }
-    } else {
-      try {
-        const running = managedHost
-          .listSessions(1000)
-          .sessions.some((s) => s.status === 'running');
-        if (running) {
-          throw new WorkspaceBackupError(
-            409,
-            'ACTIVE_AGENT_RUN',
-            'Stop active agent tasks before restoring a workspace backup.',
-          );
-        }
-      } catch (err) {
-        if (err instanceof WorkspaceBackupError) throw err;
-      }
-    }
-  }
-  const workDir = mkdtempSync(join(tmpdir(), 'hi0-backup-restore-'));
-  const rollbackDir = join(workDir, 'rollback');
-  mkdirSync(rollbackDir, { recursive: true });
-
-  const connectorVault = deps.getConnectorVault?.() ?? null;
-  const artifactService = deps.getArtifactService?.() ?? null;
-  const artifactsRootDir = artifactService?.store.getArtifactsRootDir() ?? null;
-  const hostArtifactStateDir = artifactService?.store.getHostArtifactStateDir() ?? null;
-  const profilePath = deps.baseDataDir
-    ? join(resolve(deps.baseDataDir), USER_PROFILE_REL_PATH)
-    : null;
-
-  // Step 2: Stage complete rollback snapshot of current local state
-  const prevPreferences = structuredClone(deps.getSystemPreferences());
-  const prevConnectors = connectorVault ? connectorVault.exportNonSecretMetadata() : null;
-  const rollbackSqlitePath = join(rollbackDir, 'managed-agent.sqlite');
-  let hasRollbackSqlite = false;
-  let prevProfileContent: Buffer | null = null;
-  const rollbackArtifactsDir = join(rollbackDir, 'artifacts');
-  const prevArtifactIds: string[] = [];
-  const rollbackHostArtifactsDir = join(rollbackDir, 'host-artifacts');
-  const prevHostArtifactIds: string[] = [];
-
-  // Track which steps were applied so we can roll back cleanly on any mid-operation failure
-  let appliedSqlite = false;
-  let appliedProfile = false;
-  let appliedPreferences = false;
-  let appliedConnectors = false;
-  let appliedArtifacts = false;
 
   try {
-    if (managedHost?.exportSqliteSnapshot) {
-      managedHost.exportSqliteSnapshot(rollbackSqlitePath);
-      hasRollbackSqlite = true;
-    }
-
-    if (profilePath && existsSync(profilePath)) {
-      prevProfileContent = readFileSync(profilePath);
-    }
-
-    if (artifactsRootDir && existsSync(artifactsRootDir)) {
-      artifactService?.db.closeAll();
-      mkdirSync(rollbackArtifactsDir, { recursive: true });
-      for (const ent of readdirSync(artifactsRootDir, { withFileTypes: true })) {
-        if (!ent.isDirectory() || !isValidArtifactId(ent.name)) continue;
-        prevArtifactIds.push(ent.name);
-        copyDirRecursive(join(artifactsRootDir, ent.name), join(rollbackArtifactsDir, ent.name));
+    // Step 1: Full validation + staging in worker BEFORE touching any local workspace files
+    let staged: StagedWorkspaceBackupRestore;
+    if (!resolveHubWorkerUrl(BACKUP_WORKER_SCRIPT_NAME)) {
+      staged = stageWorkspaceBackupRestoreSync(archiveBuffer, workDir);
+    } else {
+      const transferable = copyToTransferableBuffer(archiveBuffer);
+      const res = await workspaceBackupWorkerPool.run((id) => ({
+        message: { id, action: 'stageRestore', archiveBuffer: transferable, workDir },
+        transferList: [transferable],
+      }));
+      if (res.kind === 'backupError') {
+        throw new WorkspaceBackupError(res.status, res.code, res.message);
       }
-    }
-
-    if (hostArtifactStateDir && existsSync(hostArtifactStateDir)) {
-      mkdirSync(rollbackHostArtifactsDir, { recursive: true });
-      for (const ent of readdirSync(hostArtifactStateDir, { withFileTypes: true })) {
-        if (!ent.isDirectory() || !isValidArtifactId(ent.name)) continue;
-        prevHostArtifactIds.push(ent.name);
-        copyDirRecursive(join(hostArtifactStateDir, ent.name), join(rollbackHostArtifactsDir, ent.name));
+      if (res.kind !== 'stageRestore') {
+        throw new Error('Unexpected workspace backup worker reply for stageRestore');
       }
+      staged = res.staged;
     }
 
-    // 3a. Restore SQLite database into live ManagedAgentHost
-    const sqliteEntry = verified.entries.get(SQLITE_ENTRY_NAME);
-    if (sqliteEntry && managedHost?.restoreSqliteSnapshot) {
-      const stagedSqlitePath = join(workDir, 'restored-managed-agent.sqlite');
-      writeFileSync(stagedSqlitePath, sqliteEntry.data, { mode: 0o600 });
-      await managedHost.restoreSqliteSnapshot(stagedSqlitePath);
-      appliedSqlite = true;
-    }
-
-    // 3b. Restore USER_PROFILE.md
-    if (profilePath) {
-      const profileEntry = verified.entries.get(USER_PROFILE_ENTRY_NAME);
-      if (profileEntry) {
-        writeAtomicFile(profilePath, profileEntry.data);
-      } else if (existsSync(profilePath)) {
-        rmSync(profilePath, { force: true });
-      }
-      appliedProfile = true;
-    }
-
-    // 3c. Restore SystemPreferences
-    const prefsEntry = verified.entries.get(PREFERENCES_ENTRY_NAME);
-    if (prefsEntry) {
-      const rawPrefs = JSON.parse(prefsEntry.data.toString('utf8')) as Record<string, unknown>;
-      const nextLang = deps.normalizeLanguage(rawPrefs.language, prevPreferences.language);
-      const rawNextNetwork = deps.normalizeNetworkPrefs(rawPrefs.network, prevPreferences.network);
-      let effectiveProxyUrl = rawNextNetwork.proxyUrl ?? '';
-      const prevProxyUrl = prevPreferences.network.proxyUrl ?? '';
-      if (prevProxyUrl && effectiveProxyUrl === redactProxyCredentials(prevProxyUrl)) {
-        effectiveProxyUrl = prevProxyUrl;
-      }
-      let effectiveProxyMode = rawNextNetwork.proxyMode ?? 'system';
-      if (effectiveProxyMode === 'custom') {
-        const proxyCheck = validateProxyUrl(effectiveProxyUrl);
-        if (!proxyCheck.ok) {
-          effectiveProxyMode = 'system';
-          effectiveProxyUrl = '';
-        }
-      }
-      const nextNetwork = {
-        ...rawNextNetwork,
-        proxyMode: effectiveProxyMode,
-        proxyUrl: effectiveProxyUrl,
-      };
-      const nextScenes = deps.normalizeScenes(rawPrefs.scenes, prevPreferences.scenes);
-      const rawQuota =
-        rawPrefs.resourceQuota && typeof rawPrefs.resourceQuota === 'object'
-          ? (rawPrefs.resourceQuota as Record<string, unknown>)
-          : {};
-      const nextCpu =
-        typeof rawQuota.cpuCores === 'number' && Number.isFinite(rawQuota.cpuCores) && rawQuota.cpuCores >= 1
-          ? Math.round(rawQuota.cpuCores)
-          : prevPreferences.resourceQuota.cpuCores;
-      const nextMem =
-        typeof rawQuota.memoryGb === 'number' && Number.isFinite(rawQuota.memoryGb) && rawQuota.memoryGb >= 2
-          ? Math.round(rawQuota.memoryGb)
-          : prevPreferences.resourceQuota.memoryGb;
-      const nextTheme: 'light' | 'dark' | undefined =
-        rawPrefs.theme === 'light' || rawPrefs.theme === 'dark'
-          ? rawPrefs.theme
-          : prevPreferences.theme;
-      const nextThemePref: 'light' | 'dark' | 'system' | undefined =
-        rawPrefs.themePreference === 'light' ||
-        rawPrefs.themePreference === 'dark' ||
-        rawPrefs.themePreference === 'system'
-          ? rawPrefs.themePreference
-          : prevPreferences.themePreference;
-      const nextLiveVoice =
-        rawPrefs.liveVoice &&
-        typeof rawPrefs.liveVoice === 'object' &&
-        !Array.isArray(rawPrefs.liveVoice) &&
-        deps.normalizeLiveVoicePrefs
-          ? deps.normalizeLiveVoicePrefs(rawPrefs.liveVoice, prevPreferences.liveVoice)
-          : prevPreferences.liveVoice;
-
-      const restoredPrefs: SystemPreferences = {
-        ...prevPreferences,
-        language: nextLang,
-        externalAgentAccess:
-          typeof rawPrefs.externalAgentAccess === 'boolean'
-            ? rawPrefs.externalAgentAccess
-            : prevPreferences.externalAgentAccess,
-        resourceQuotaMode:
-          rawPrefs.resourceQuotaMode === 'manual' || rawPrefs.resourceQuotaMode === 'auto'
-            ? rawPrefs.resourceQuotaMode
-            : prevPreferences.resourceQuotaMode,
-        resourceQuota: { cpuCores: nextCpu, memoryGb: nextMem },
-        network: nextNetwork,
-        scenes: nextScenes,
-        ...(nextTheme ? { theme: nextTheme } : {}),
-        ...(nextThemePref ? { themePreference: nextThemePref } : {}),
-        ...(nextLiveVoice ? { liveVoice: nextLiveVoice } : {}),
-      };
-
-      deps.saveSystemPreferences(restoredPrefs);
-      appliedPreferences = true;
-    }
-
-    // 3d. Restore non-secret connector metadata
-    const connectorsEntry = verified.entries.get(CONNECTORS_ENTRY_NAME);
-    if (connectorsEntry && connectorVault) {
-      const parsedConnectors = JSON.parse(connectorsEntry.data.toString('utf8'));
-      connectorVault.restoreNonSecretMetadata(parsedConnectors);
-      appliedConnectors = true;
-    }
-
-    // 3e. Restore published artifacts atomically: version content in spaceDir, authoritative meta.json in host-only state, and rotate .secret
-    if (artifactsRootDir && hostArtifactStateDir) {
-      mkdirSync(artifactsRootDir, { recursive: true });
-      mkdirSync(hostArtifactStateDir, { recursive: true, mode: 0o700 });
-      const stagedArtifactsDir = join(workDir, 'staged-artifacts');
-      const stagedHostArtifactsDir = join(workDir, 'staged-host-artifacts');
-      mkdirSync(stagedArtifactsDir, { recursive: true });
-      mkdirSync(stagedHostArtifactsDir, { recursive: true });
-      const restoredArtifactIds = new Set<string>();
-      const restoredHostArtifactIds = new Set<string>();
-
-      for (const [entryName, entry] of verified.entries.entries()) {
-        if (!entryName.startsWith('artifacts/')) continue;
-        const rel = entryName.slice('artifacts/'.length);
-        const parts = rel.split('/');
-        const artId = parts[0];
-        if (!artId || !isValidArtifactId(artId) || parts.length < 2) continue;
-        if (parts.length === 2 && parts[1] === 'meta.json') {
-          restoredHostArtifactIds.add(artId);
-          const hostDest = join(stagedHostArtifactsDir, rel);
-          mkdirSync(dirname(hostDest), { recursive: true });
-          writeFileSync(hostDest, entry.data, { mode: 0o600 });
-        } else {
-          restoredArtifactIds.add(artId);
-          const dest = join(stagedArtifactsDir, rel);
-          mkdirSync(dirname(dest), { recursive: true });
-          writeFileSync(dest, entry.data);
-        }
-      }
-
-      // Close open artifact SQLite handles before mutating directories on disk
-      artifactService?.db.closeAll();
-      // Mark artifacts as mutated before the first deletion so any mid-loop error triggers rollback
-      appliedArtifacts = true;
-      // Remove existing artifact ID directories and any legacy secret files from spaceDir
-      for (const ent of readdirSync(artifactsRootDir, { withFileTypes: true })) {
-        if (!ent.isDirectory() || !isValidArtifactId(ent.name)) continue;
-        rmSync(join(artifactsRootDir, ent.name), { recursive: true, force: true });
-      }
-      rmSync(join(artifactsRootDir, '.secret'), { force: true });
-      rmSync(join(artifactsRootDir, '.share-owner-key'), { force: true });
-      // Copy staged artifact content directories into artifactsRootDir
-      for (const artId of restoredArtifactIds) {
-        copyDirRecursive(join(stagedArtifactsDir, artId), join(artifactsRootDir, artId));
-      }
-
-      // Replace host-only metadata directories
-      for (const ent of readdirSync(hostArtifactStateDir, { withFileTypes: true })) {
-        if (!ent.isDirectory() || !isValidArtifactId(ent.name)) continue;
-        rmSync(join(hostArtifactStateDir, ent.name), { recursive: true, force: true });
-      }
-      for (const artId of restoredHostArtifactIds) {
-        copyDirRecursive(join(stagedHostArtifactsDir, artId), join(hostArtifactStateDir, artId));
-      }
-      writeFileSync(join(hostArtifactStateDir, '.migrated-v1'), '1\n', { mode: 0o600 });
-
-      artifactService?.store.invalidateCache?.();
-      artifactService?.store.rotateSecret?.();
-    }
-
-    // Best-effort live UI/egress notifications after commit
-    const finalPrefs = deps.getSystemPreferences();
-    if (finalPrefs.language !== prevPreferences.language) {
-      deps.onLocaleChanged?.({ locale: finalPrefs.language, source: 'backup-restore' });
-    }
-    if (finalPrefs.theme && finalPrefs.theme !== prevPreferences.theme) {
-      await deps
-        .onThemeChanged?.({
-          theme: finalPrefs.theme,
-          preference: finalPrefs.themePreference ?? finalPrefs.theme,
-          source: 'backup-restore',
-        })
-        ?.catch?.(() => undefined);
-    }
-    if (deps.applyAndRecordEgressPolicy) {
-      await deps
-        .applyAndRecordEgressPolicy({
-          mode: finalPrefs.network.mode,
-          allowedDomains: finalPrefs.network.allowedDomains,
-        })
-        .catch(() => undefined);
-    }
-
-    return {
-      restored: true,
-      createdAt: verified.manifest.createdAt,
-      appVersion: verified.manifest.appVersion,
-      counts: verified.manifest.counts,
-      requiresCredentialReconnect:
-        verified.providerIds.length > 0 || verified.configuredConnectors.length > 0,
-      providerIds: verified.providerIds,
-      configuredConnectors: verified.configuredConnectors,
-    };
-  } catch (err) {
-    // Automatic rollback of all applied changes, tracking any rollback failures explicitly
-    const rollbackErrors: Array<{ step: string; message: string }> = [];
-    const recordRollbackError = (step: string, rbErr: unknown): void => {
-      const rbMsg = rbErr instanceof Error ? rbErr.message : String(rbErr);
-      rollbackErrors.push({ step, message: redactSecretText(rbMsg) });
-    };
-
-    if (appliedArtifacts && artifactsRootDir) {
-      try {
-        artifactService?.db.closeAll();
-        for (const ent of readdirSync(artifactsRootDir, { withFileTypes: true })) {
-          if (!ent.isDirectory() || !isValidArtifactId(ent.name)) continue;
-          rmSync(join(artifactsRootDir, ent.name), { recursive: true, force: true });
-        }
-        for (const artId of prevArtifactIds) {
-          copyDirRecursive(join(rollbackArtifactsDir, artId), join(artifactsRootDir, artId));
-        }
-        if (hostArtifactStateDir && existsSync(hostArtifactStateDir)) {
-          for (const ent of readdirSync(hostArtifactStateDir, { withFileTypes: true })) {
-            if (!ent.isDirectory() || !isValidArtifactId(ent.name)) continue;
-            rmSync(join(hostArtifactStateDir, ent.name), { recursive: true, force: true });
-          }
-          for (const artId of prevHostArtifactIds) {
-            copyDirRecursive(
-              join(rollbackHostArtifactsDir, artId),
-              join(hostArtifactStateDir, artId),
+    if (managedHost) {
+      if (managedHost.beginRestoreQuiesce) {
+        try {
+          await managedHost.beginRestoreQuiesce();
+          quiesceAcquired = true;
+        } catch (err) {
+          const code = (err as { code?: string })?.code;
+          if (code === 'ACTIVE_AGENT_RUN') {
+            throw new WorkspaceBackupError(
+              409,
+              'ACTIVE_AGENT_RUN',
+              'Stop active agent tasks before restoring a workspace backup.',
             );
           }
+          throw err;
         }
-        artifactService?.store.invalidateCache?.();
-      } catch (rbErr) {
-        recordRollbackError('artifacts', rbErr);
-      }
-    }
-    if (appliedConnectors && connectorVault && prevConnectors) {
-      try {
-        connectorVault.restoreNonSecretMetadata(prevConnectors);
-      } catch (rbErr) {
-        recordRollbackError('connectors', rbErr);
-      }
-    }
-    if (appliedPreferences) {
-      try {
-        deps.saveSystemPreferences(prevPreferences);
-      } catch (rbErr) {
-        recordRollbackError('preferences', rbErr);
-      }
-    }
-    if (appliedProfile && profilePath) {
-      try {
-        if (prevProfileContent !== null) {
-          writeAtomicFile(profilePath, prevProfileContent);
-        } else if (existsSync(profilePath)) {
-          rmSync(profilePath, { force: true });
+      } else {
+        try {
+          const running = managedHost
+            .listSessions(1000)
+            .sessions.some((s) => s.status === 'running');
+          if (running) {
+            throw new WorkspaceBackupError(
+              409,
+              'ACTIVE_AGENT_RUN',
+              'Stop active agent tasks before restoring a workspace backup.',
+            );
+          }
+        } catch (err) {
+          if (err instanceof WorkspaceBackupError) throw err;
         }
-      } catch (rbErr) {
-        recordRollbackError('profile', rbErr);
-      }
-    }
-    if (appliedSqlite && hasRollbackSqlite && managedHost?.restoreSqliteSnapshot) {
-      try {
-        await managedHost.restoreSqliteSnapshot(rollbackSqlitePath, {
-          preserveCredentials: true,
-        });
-      } catch (rbErr) {
-        recordRollbackError('sqlite', rbErr);
       }
     }
 
-    const msg = err instanceof Error ? err.message : String(err);
-    if (rollbackErrors.length > 0) {
-      const failedSteps = rollbackErrors.map((e) => `${e.step}: ${e.message}`).join('; ');
+    const rollbackDir = join(workDir, 'rollback');
+    await mkdir(rollbackDir, { recursive: true });
+
+    const connectorVault = deps.getConnectorVault?.() ?? null;
+    const artifactService = deps.getArtifactService?.() ?? null;
+    const artifactsRootDir = artifactService?.store.getArtifactsRootDir() ?? null;
+    const hostArtifactStateDir = artifactService?.store.getHostArtifactStateDir() ?? null;
+    const profilePath = deps.baseDataDir
+      ? join(resolve(deps.baseDataDir), USER_PROFILE_REL_PATH)
+      : null;
+
+    // Step 2: Stage complete rollback snapshot of current local state
+    const prevPreferences = structuredClone(deps.getSystemPreferences());
+    const prevConnectors = connectorVault ? connectorVault.exportNonSecretMetadata() : null;
+    const rollbackSqlitePath = join(rollbackDir, 'managed-agent.sqlite');
+    let hasRollbackSqlite = false;
+    let prevProfileContent: Buffer | null = null;
+    const rollbackArtifactsDir = join(rollbackDir, 'artifacts');
+    const prevArtifactIds: string[] = [];
+    const rollbackHostArtifactsDir = join(rollbackDir, 'host-artifacts');
+    const prevHostArtifactIds: string[] = [];
+
+    // Track which steps were applied so we can roll back cleanly on any mid-operation failure
+    let appliedSqlite = false;
+    let appliedProfile = false;
+    let appliedPreferences = false;
+    let appliedConnectors = false;
+    let appliedArtifacts = false;
+
+    try {
+      if (managedHost?.exportSqliteSnapshot) {
+        managedHost.exportSqliteSnapshot(rollbackSqlitePath);
+        hasRollbackSqlite = true;
+      }
+
+      if (profilePath && (await pathExists(profilePath))) {
+        prevProfileContent = await readFile(profilePath);
+      }
+
+      if (artifactsRootDir && (await pathExists(artifactsRootDir))) {
+        artifactService?.db.closeAll();
+        await mkdir(rollbackArtifactsDir, { recursive: true });
+        for (const ent of await readdir(artifactsRootDir, { withFileTypes: true })) {
+          if (!ent.isDirectory() || !isValidArtifactId(ent.name)) continue;
+          prevArtifactIds.push(ent.name);
+          await copyDirRecursiveAsync(
+            join(artifactsRootDir, ent.name),
+            join(rollbackArtifactsDir, ent.name),
+          );
+        }
+      }
+
+      if (hostArtifactStateDir && (await pathExists(hostArtifactStateDir))) {
+        await mkdir(rollbackHostArtifactsDir, { recursive: true });
+        for (const ent of await readdir(hostArtifactStateDir, { withFileTypes: true })) {
+          if (!ent.isDirectory() || !isValidArtifactId(ent.name)) continue;
+          prevHostArtifactIds.push(ent.name);
+          await copyDirRecursiveAsync(
+            join(hostArtifactStateDir, ent.name),
+            join(rollbackHostArtifactsDir, ent.name),
+          );
+        }
+      }
+
+      // 3a. Restore SQLite database into live ManagedAgentHost
+      if (staged.hasSqlite && managedHost?.restoreSqliteSnapshot) {
+        const stagedSqlitePath = join(workDir, 'restored-managed-agent.sqlite');
+        await managedHost.restoreSqliteSnapshot(stagedSqlitePath);
+        appliedSqlite = true;
+      }
+
+      // 3b. Restore USER_PROFILE.md
+      if (profilePath) {
+        if (staged.profileBuffer !== null) {
+          await writeAtomicFileAsync(profilePath, Buffer.from(staged.profileBuffer));
+        } else if (await pathExists(profilePath)) {
+          await rm(profilePath, { force: true });
+        }
+        appliedProfile = true;
+      }
+
+      // 3c. Restore SystemPreferences
+      if (staged.preferencesJson !== null) {
+        const rawPrefs = JSON.parse(staged.preferencesJson) as Record<string, unknown>;
+        const nextLang = deps.normalizeLanguage(rawPrefs.language, prevPreferences.language);
+        const rawNextNetwork = deps.normalizeNetworkPrefs(rawPrefs.network, prevPreferences.network);
+        let effectiveProxyUrl = rawNextNetwork.proxyUrl ?? '';
+        const prevProxyUrl = prevPreferences.network.proxyUrl ?? '';
+        if (prevProxyUrl && effectiveProxyUrl === redactProxyCredentials(prevProxyUrl)) {
+          effectiveProxyUrl = prevProxyUrl;
+        }
+        let effectiveProxyMode = rawNextNetwork.proxyMode ?? 'system';
+        if (effectiveProxyMode === 'custom') {
+          const proxyCheck = validateProxyUrl(effectiveProxyUrl);
+          if (!proxyCheck.ok) {
+            effectiveProxyMode = 'system';
+            effectiveProxyUrl = '';
+          }
+        }
+        const nextNetwork = {
+          ...rawNextNetwork,
+          proxyMode: effectiveProxyMode,
+          proxyUrl: effectiveProxyUrl,
+        };
+        const nextScenes = deps.normalizeScenes(rawPrefs.scenes, prevPreferences.scenes);
+        const rawQuota =
+          rawPrefs.resourceQuota && typeof rawPrefs.resourceQuota === 'object'
+            ? (rawPrefs.resourceQuota as Record<string, unknown>)
+            : {};
+        const nextCpu =
+          typeof rawQuota.cpuCores === 'number' && Number.isFinite(rawQuota.cpuCores) && rawQuota.cpuCores >= 1
+            ? Math.round(rawQuota.cpuCores)
+            : prevPreferences.resourceQuota.cpuCores;
+        const nextMem =
+          typeof rawQuota.memoryGb === 'number' && Number.isFinite(rawQuota.memoryGb) && rawQuota.memoryGb >= 2
+            ? Math.round(rawQuota.memoryGb)
+            : prevPreferences.resourceQuota.memoryGb;
+        const nextTheme: 'light' | 'dark' | undefined =
+          rawPrefs.theme === 'light' || rawPrefs.theme === 'dark'
+            ? rawPrefs.theme
+            : prevPreferences.theme;
+        const nextThemePref: 'light' | 'dark' | 'system' | undefined =
+          rawPrefs.themePreference === 'light' ||
+          rawPrefs.themePreference === 'dark' ||
+          rawPrefs.themePreference === 'system'
+            ? rawPrefs.themePreference
+            : prevPreferences.themePreference;
+        const nextLiveVoice =
+          rawPrefs.liveVoice &&
+          typeof rawPrefs.liveVoice === 'object' &&
+          !Array.isArray(rawPrefs.liveVoice) &&
+          deps.normalizeLiveVoicePrefs
+            ? deps.normalizeLiveVoicePrefs(rawPrefs.liveVoice, prevPreferences.liveVoice)
+            : prevPreferences.liveVoice;
+
+        const restoredPrefs: SystemPreferences = {
+          ...prevPreferences,
+          language: nextLang,
+          externalAgentAccess:
+            typeof rawPrefs.externalAgentAccess === 'boolean'
+              ? rawPrefs.externalAgentAccess
+              : prevPreferences.externalAgentAccess,
+          resourceQuotaMode:
+            rawPrefs.resourceQuotaMode === 'manual' || rawPrefs.resourceQuotaMode === 'auto'
+              ? rawPrefs.resourceQuotaMode
+              : prevPreferences.resourceQuotaMode,
+          resourceQuota: { cpuCores: nextCpu, memoryGb: nextMem },
+          network: nextNetwork,
+          scenes: nextScenes,
+          ...(nextTheme ? { theme: nextTheme } : {}),
+          ...(nextThemePref ? { themePreference: nextThemePref } : {}),
+          ...(nextLiveVoice ? { liveVoice: nextLiveVoice } : {}),
+        };
+
+        deps.saveSystemPreferences(restoredPrefs);
+        appliedPreferences = true;
+      }
+
+      // 3d. Restore non-secret connector metadata
+      if (staged.connectorsJson !== null && connectorVault) {
+        const parsedConnectors = JSON.parse(staged.connectorsJson);
+        connectorVault.restoreNonSecretMetadata(parsedConnectors);
+        appliedConnectors = true;
+      }
+
+      // 3e. Restore published artifacts atomically: version content in spaceDir, authoritative meta.json in host-only state, and rotate .secret
+      if (artifactsRootDir && hostArtifactStateDir) {
+        await mkdir(artifactsRootDir, { recursive: true });
+        await mkdir(hostArtifactStateDir, { recursive: true, mode: 0o700 });
+        const stagedArtifactsDir = join(workDir, 'staged-artifacts');
+        const stagedHostArtifactsDir = join(workDir, 'staged-host-artifacts');
+
+        // Close open artifact SQLite handles before mutating directories on disk
+        artifactService?.db.closeAll();
+        // Mark artifacts as mutated before the first deletion so any mid-loop error triggers rollback
+        appliedArtifacts = true;
+        // Remove existing artifact ID directories and any legacy secret files from spaceDir
+        for (const ent of await readdir(artifactsRootDir, { withFileTypes: true })) {
+          if (!ent.isDirectory() || !isValidArtifactId(ent.name)) continue;
+          await rm(join(artifactsRootDir, ent.name), { recursive: true, force: true });
+        }
+        await rm(join(artifactsRootDir, '.secret'), { force: true });
+        await rm(join(artifactsRootDir, '.share-owner-key'), { force: true });
+        // Copy staged artifact content directories into artifactsRootDir
+        for (const artId of staged.restoredArtifactIds) {
+          await copyDirRecursiveAsync(
+            join(stagedArtifactsDir, artId),
+            join(artifactsRootDir, artId),
+          );
+        }
+
+        // Replace host-only metadata directories
+        for (const ent of await readdir(hostArtifactStateDir, { withFileTypes: true })) {
+          if (!ent.isDirectory() || !isValidArtifactId(ent.name)) continue;
+          await rm(join(hostArtifactStateDir, ent.name), { recursive: true, force: true });
+        }
+        for (const artId of staged.restoredHostArtifactIds) {
+          await copyDirRecursiveAsync(
+            join(stagedHostArtifactsDir, artId),
+            join(hostArtifactStateDir, artId),
+          );
+        }
+        await writeFile(join(hostArtifactStateDir, '.migrated-v1'), '1\n', { mode: 0o600 });
+
+        artifactService?.store.invalidateCache?.();
+        artifactService?.store.rotateSecret?.();
+      }
+
+      // Best-effort live UI/egress notifications after commit
+      const finalPrefs = deps.getSystemPreferences();
+      if (finalPrefs.language !== prevPreferences.language) {
+        deps.onLocaleChanged?.({ locale: finalPrefs.language, source: 'backup-restore' });
+      }
+      if (finalPrefs.theme && finalPrefs.theme !== prevPreferences.theme) {
+        await deps
+          .onThemeChanged?.({
+            theme: finalPrefs.theme,
+            preference: finalPrefs.themePreference ?? finalPrefs.theme,
+            source: 'backup-restore',
+          })
+          ?.catch?.(() => undefined);
+      }
+      if (deps.applyAndRecordEgressPolicy) {
+        await deps
+          .applyAndRecordEgressPolicy({
+            mode: finalPrefs.network.mode,
+            allowedDomains: finalPrefs.network.allowedDomains,
+          })
+          .catch(() => undefined);
+      }
+
+      return {
+        restored: true,
+        createdAt: staged.manifest.createdAt,
+        appVersion: staged.manifest.appVersion,
+        counts: staged.manifest.counts,
+        requiresCredentialReconnect:
+          staged.providerIds.length > 0 || staged.configuredConnectors.length > 0,
+        providerIds: staged.providerIds,
+        configuredConnectors: staged.configuredConnectors,
+      };
+    } catch (err) {
+      // Automatic rollback of all applied changes, tracking any rollback failures explicitly
+      const rollbackErrors: Array<{ step: string; message: string }> = [];
+      const recordRollbackError = (step: string, rbErr: unknown): void => {
+        const rbMsg = rbErr instanceof Error ? rbErr.message : String(rbErr);
+        rollbackErrors.push({ step, message: redactSecretText(rbMsg) });
+      };
+
+      if (appliedArtifacts && artifactsRootDir) {
+        try {
+          artifactService?.db.closeAll();
+          for (const ent of await readdir(artifactsRootDir, { withFileTypes: true })) {
+            if (!ent.isDirectory() || !isValidArtifactId(ent.name)) continue;
+            await rm(join(artifactsRootDir, ent.name), { recursive: true, force: true });
+          }
+          for (const artId of prevArtifactIds) {
+            await copyDirRecursiveAsync(
+              join(rollbackArtifactsDir, artId),
+              join(artifactsRootDir, artId),
+            );
+          }
+          if (hostArtifactStateDir && (await pathExists(hostArtifactStateDir))) {
+            for (const ent of await readdir(hostArtifactStateDir, { withFileTypes: true })) {
+              if (!ent.isDirectory() || !isValidArtifactId(ent.name)) continue;
+              await rm(join(hostArtifactStateDir, ent.name), { recursive: true, force: true });
+            }
+            for (const artId of prevHostArtifactIds) {
+              await copyDirRecursiveAsync(
+                join(rollbackHostArtifactsDir, artId),
+                join(hostArtifactStateDir, artId),
+              );
+            }
+          }
+          artifactService?.store.invalidateCache?.();
+        } catch (rbErr) {
+          recordRollbackError('artifacts', rbErr);
+        }
+      }
+      if (appliedConnectors && connectorVault && prevConnectors) {
+        try {
+          connectorVault.restoreNonSecretMetadata(prevConnectors);
+        } catch (rbErr) {
+          recordRollbackError('connectors', rbErr);
+        }
+      }
+      if (appliedPreferences) {
+        try {
+          deps.saveSystemPreferences(prevPreferences);
+        } catch (rbErr) {
+          recordRollbackError('preferences', rbErr);
+        }
+      }
+      if (appliedProfile && profilePath) {
+        try {
+          if (prevProfileContent !== null) {
+            await writeAtomicFileAsync(profilePath, prevProfileContent);
+          } else if (await pathExists(profilePath)) {
+            await rm(profilePath, { force: true });
+          }
+        } catch (rbErr) {
+          recordRollbackError('profile', rbErr);
+        }
+      }
+      if (appliedSqlite && hasRollbackSqlite && managedHost?.restoreSqliteSnapshot) {
+        try {
+          await managedHost.restoreSqliteSnapshot(rollbackSqlitePath, {
+            preserveCredentials: true,
+          });
+        } catch (rbErr) {
+          recordRollbackError('sqlite', rbErr);
+        }
+      }
+
+      const msg = err instanceof Error ? err.message : String(err);
+      if (rollbackErrors.length > 0) {
+        const failedSteps = rollbackErrors.map((e) => `${e.step}: ${e.message}`).join('; ');
+        throw new WorkspaceBackupError(
+          500,
+          'RESTORE_ROLLBACK_PARTIAL',
+          `Restore failed (${redactSecretText(msg)}) and rollback was incomplete (${failedSteps})`,
+        );
+      }
+
+      if (err instanceof WorkspaceBackupError) throw err;
       throw new WorkspaceBackupError(
         500,
-        'RESTORE_ROLLBACK_PARTIAL',
-        `Restore failed (${redactSecretText(msg)}) and rollback was incomplete (${failedSteps})`,
+        'RESTORE_FAILED',
+        `Restore failed and previous workspace state was rolled back: ${redactSecretText(msg)}`,
       );
     }
-
-    if (err instanceof WorkspaceBackupError) throw err;
-    throw new WorkspaceBackupError(
-      500,
-      'RESTORE_FAILED',
-      `Restore failed and previous workspace state was rolled back: ${redactSecretText(msg)}`,
-    );
   } finally {
     if (quiesceAcquired) {
       managedHost?.endRestoreQuiesce?.();
     }
-    rmSync(workDir, { recursive: true, force: true });
+    await rm(workDir, { recursive: true, force: true }).catch(() => undefined);
   }
 }

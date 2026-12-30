@@ -1266,7 +1266,9 @@ export function createSystemRouteHandler(deps: {
 
     if (req.method === 'POST' && url.pathname === '/api/system/backup/export') {
       try {
-        const { filename, archive, manifest } = exportWorkspaceBackupArchive(buildBackupDeps());
+        const { filename, archive, manifest } = await exportWorkspaceBackupArchive(
+          buildBackupDeps(),
+        );
         res.writeHead(200, {
           'Content-Type': 'application/octet-stream',
           'Content-Disposition': `attachment; filename="${filename}"`,
@@ -1299,7 +1301,7 @@ export function createSystemRouteHandler(deps: {
     if (req.method === 'POST' && url.pathname === '/api/system/backup/inspect') {
       try {
         const archiveBuf = await readBinaryBody(req, MAX_BACKUP_ARCHIVE_BYTES, binaryBodyTimeoutMs);
-        const inspection = inspectWorkspaceBackupArchive(archiveBuf);
+        const inspection = await inspectWorkspaceBackupArchive(archiveBuf);
         deps.sendJson(res, 200, { ok: true, ...inspection });
       } catch (err) {
         if (err instanceof PayloadTooLargeError) {
