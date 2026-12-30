@@ -342,18 +342,34 @@ fn should_auto_recover_webview_on_focus(
         && (!webview_loaded_hub || !webview_present || webview_invalidated)
 }
 
-fn should_build_boot_splash_on_timeout(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BootSplashTimeoutAction {
+    NoOp,
+    LoadHtml,
+    BuildWithHtml,
+}
+
+fn plan_boot_splash_timeout_action(
     boot_splash_pending: bool,
     is_window_visible: bool,
     webview_present: bool,
+    webview_invalidated: bool,
+    webview_recovery_blocked: bool,
     hub_url_present: bool,
     active_error_page_present: bool,
-) -> bool {
-    boot_splash_pending
-        && is_window_visible
-        && !webview_present
-        && !hub_url_present
-        && !active_error_page_present
+) -> BootSplashTimeoutAction {
+    if !boot_splash_pending
+        || !is_window_visible
+        || webview_recovery_blocked
+        || hub_url_present
+        || active_error_page_present
+    {
+        BootSplashTimeoutAction::NoOp
+    } else if webview_present && !webview_invalidated {
+        BootSplashTimeoutAction::LoadHtml
+    } else {
+        BootSplashTimeoutAction::BuildWithHtml
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2739,6 +2755,10 @@ fn main() {
     );
     let mut webview: Option<wry::WebView> = None;
     let mut boot_splash_pending = show_window_on_launch;
+    let mut is_window_visible = show_window_on_launch;
+    let mut user_hid_window = false;
+    let mut webview_invalidated = false;
+    let mut webview_recovery_blocked = false;
 
     if show_window_on_launch {
         window.set_visible(true);
@@ -2750,6 +2770,24 @@ fn main() {
                 let _ = splash_proxy.send_event(UserEvent::BootSplashTimeout);
             }
         });
+        match webview_factory.build(&window, initial_is_dark, None, None) {
+            Ok(new_wv) => {
+                apply_native_theme(&window, &new_wv, initial_is_dark);
+                webview = Some(new_wv);
+            }
+            Err(err) => {
+                log_shell(&format!(
+                    "failed to initialize blank WebView2 on launch: {err}"
+                ));
+                boot_splash_pending = false;
+                webview_invalidated = true;
+                webview_recovery_blocked = true;
+                is_window_visible = false;
+                user_hid_window = true;
+                window.set_visible(false);
+                show_webview2_error_dialog(initial_locale, &err.to_string());
+            }
+        }
     }
 
     // Build native Windows system tray menu
@@ -2757,7 +2795,7 @@ fn main() {
     let tray_menu = Menu::new();
     let item_toggle = MenuItem::with_id(
         "toggle",
-        if show_window_on_launch {
+        if is_window_visible {
             s.hide_window
         } else {
             s.open_space
@@ -2789,13 +2827,9 @@ fn main() {
         .ok();
 
     let mut single_instance = Some(single_instance);
-    let mut is_window_visible = show_window_on_launch;
-    let mut user_hid_window = false;
     let mut last_wake_session_key: Option<String> = None;
     let mut dismissed_wake_session_key: Option<String> = None;
     let mut webview_loaded_hub = false;
-    let mut webview_invalidated = false;
-    let mut webview_recovery_blocked = false;
     let mut hub_url: Option<String> = None;
     let mut active_error_page: Option<ActiveErrorPage> = None;
     let mut webview_crash_tracker = WebViewCrashTracker::new();
@@ -3114,42 +3148,42 @@ fn main() {
                     if terminating.load(Ordering::SeqCst) {
                         return;
                     }
-                    let should_build = should_build_boot_splash_on_timeout(
+                    let action = plan_boot_splash_timeout_action(
                         boot_splash_pending,
                         is_window_visible,
                         webview.is_some(),
+                        webview_invalidated,
+                        webview_recovery_blocked,
                         hub_url.is_some(),
                         active_error_page.is_some(),
                     );
                     boot_splash_pending = false;
-                    if should_build {
-                        let loc = *locale_ref.lock().unwrap();
-                        let is_dark = theme_preference.resolve_is_dark(system_dark);
-                        let boot = boot_html(loc, is_dark);
-                        match webview_factory.build(&window, is_dark, Some(&boot), None) {
-                            Ok(new_wv) => {
-                                apply_native_theme(&window, &new_wv, is_dark);
-                                webview = Some(new_wv);
-                                webview_invalidated = false;
-                                webview_loaded_hub = false;
-                                log_shell("built deferred boot splash WebView2 after timeout");
+                    match action {
+                        BootSplashTimeoutAction::NoOp => {}
+                        BootSplashTimeoutAction::LoadHtml => {
+                            if let Some(ref wv) = webview {
+                                let loc = *locale_ref.lock().unwrap();
+                                let is_dark = theme_preference.resolve_is_dark(system_dark);
+                                let _ = wv.load_html(&boot_html(loc, is_dark));
+                                log_shell("loaded deferred boot splash in WebView2 after timeout");
                             }
-                            Err(err) => {
-                                log_shell(&format!(
-                                    "failed to initialize WebView2 for boot splash: {err}"
-                                ));
-                                handle_webview_failure(
-                                    &mut webview,
-                                    &mut webview_invalidated,
-                                    &mut webview_loaded_hub,
-                                    &mut webview_recovery_blocked,
-                                    &mut active_error_page,
-                                    &mut is_window_visible,
-                                    &mut user_hid_window,
-                                    loc,
-                                    &err.to_string(),
-                                );
-                            }
+                        }
+                        BootSplashTimeoutAction::BuildWithHtml => {
+                            let loc = *locale_ref.lock().unwrap();
+                            let is_dark = theme_preference.resolve_is_dark(system_dark);
+                            ensure_webview_loaded(
+                                &mut webview,
+                                &mut webview_invalidated,
+                                &mut webview_loaded_hub,
+                                &mut webview_recovery_blocked,
+                                &mut webview_factory,
+                                &hub_url,
+                                &mut active_error_page,
+                                &mut is_window_visible,
+                                &mut user_hid_window,
+                                loc,
+                                is_dark,
+                            );
                         }
                     }
                 }
@@ -4066,14 +4100,15 @@ mod tests {
         boot_html, classify_main_frame_navigation, classify_new_window_request,
         compute_initial_window_bounds, decide_pre_spawn_hub_action, ensure_hub_child_started,
         is_allowed_ipc_request, is_trusted_ipc_sender_uri, is_trusted_media_permission_uri,
-        plan_ensure_webview_loaded, plan_hub_crash_recovery, plan_hub_ready_webview_action,
-        plan_webview_failure_action, reset_webview_recovery_for_explicit_retry,
-        run_end_session_teardown, should_apply_shell_wake, should_auto_recover_webview_on_focus,
-        should_build_boot_splash_on_timeout, should_handle_window_focus, should_label_hide,
-        should_reclaim_existing_hub, should_reveal_window, should_show_window_on_launch,
-        shutdown_hub, startup_error_html, stop_hub_for_restart_if_generation,
-        wait_for_hub_readiness, ActiveErrorPage, EnsureWebViewAction, HideUnloadScheduler,
-        HubCrashAction, HubReadinessOutcome, HubReadyWebViewAction, HubSpawnTransition, HubState,
+        plan_boot_splash_timeout_action, plan_ensure_webview_loaded, plan_hub_crash_recovery,
+        plan_hub_ready_webview_action, plan_webview_failure_action,
+        reset_webview_recovery_for_explicit_retry, run_end_session_teardown,
+        should_apply_shell_wake, should_auto_recover_webview_on_focus, should_handle_window_focus,
+        should_label_hide, should_reclaim_existing_hub, should_reveal_window,
+        should_show_window_on_launch, shutdown_hub, startup_error_html,
+        stop_hub_for_restart_if_generation, wait_for_hub_readiness, ActiveErrorPage,
+        BootSplashTimeoutAction, EnsureWebViewAction, HideUnloadScheduler, HubCrashAction,
+        HubReadinessOutcome, HubReadyWebViewAction, HubSpawnTransition, HubState,
         InitialWindowBounds, IpcMessage, MainFrameNavPolicy, NewWindowPolicy, PreSpawnHubAction,
         WebViewCrashTracker, WebViewFailureAction, HIDE_UNLOAD_GRACE, MAX_WEBVIEW_CRASH_RELOADS,
         NATIVE_BRIDGE_INIT_SCRIPT,
@@ -4641,50 +4676,34 @@ mod tests {
 
     #[test]
     fn deferred_boot_splash_supports_direct_hub_ready_and_cold_start_timeout() {
-        // Warm launch: visible window starts with webview=None and boot_splash_pending=true.
-        // Initial focus does not trigger eager boot_html creation.
+        use BootSplashTimeoutAction::{BuildWithHtml, LoadHtml, NoOp};
+        use HubReadyWebViewAction::{BuildDirect, LoadUrl};
+
         assert!(!should_auto_recover_webview_on_focus(
-            true, false, true, false, false, false
+            true, false, true, false, true, false
         ));
-        // HubReady arrives before BootSplashTimeout -> builds WebView2 directly with Hub URL.
-        assert_eq!(
-            plan_hub_ready_webview_action(false, false),
-            HubReadyWebViewAction::BuildDirect
-        );
-        // Subsequent BootSplashTimeout is a no-op once boot_splash_pending is cleared / hub_url is set.
-        assert!(!should_build_boot_splash_on_timeout(
-            false, true, true, true, false
-        ));
-        assert!(!should_build_boot_splash_on_timeout(
-            true, true, false, true, false
-        ));
+        assert_eq!(plan_hub_ready_webview_action(true, false), LoadUrl);
+        assert_eq!(plan_hub_ready_webview_action(false, false), BuildDirect);
+        assert_eq!(plan_hub_ready_webview_action(true, true), BuildDirect);
 
-        // Slow cold start: BootSplashTimeout fires while visible with no WebView, Hub URL, or error.
-        assert!(should_build_boot_splash_on_timeout(
-            true, true, false, false, false
-        ));
-        // Once splash WebView2 is built, later HubReady navigates it in-place with load_url.
-        assert_eq!(
-            plan_hub_ready_webview_action(true, false),
-            HubReadyWebViewAction::LoadUrl
-        );
-        // Invalidated WebView2 still rebuilds directly with Hub URL.
-        assert_eq!(
-            plan_hub_ready_webview_action(true, true),
-            HubReadyWebViewAction::BuildDirect
-        );
-
-        // Hidden launch or user hiding window before timeout must not spawn WebView2 in background.
-        assert!(!should_build_boot_splash_on_timeout(
-            false, false, false, false, false
-        ));
-        assert!(!should_build_boot_splash_on_timeout(
-            true, false, false, false, false
-        ));
-        // Startup error already active suppresses boot splash creation.
-        assert!(!should_build_boot_splash_on_timeout(
-            true, true, false, false, true
-        ));
+        let plan = plan_boot_splash_timeout_action;
+        for (p, vis, wv, inv, blk, hub, err, expected) in [
+            // Fast HubReady cleared boot_splash_pending or set hub_url -> NoOp
+            (false, true, true, false, false, true, false, NoOp),
+            (true, true, true, false, false, true, false, NoOp),
+            // Eager blank launch timeout -> LoadHtml in place
+            (true, true, true, false, false, false, false, LoadHtml),
+            // Absent or invalidated WebView2 (unblocked) -> BuildWithHtml fallback
+            (true, true, false, false, false, false, false, BuildWithHtml),
+            (true, true, true, true, false, false, false, BuildWithHtml),
+            // Hidden launch, active error page, or blocked recovery -> NoOp
+            (false, false, false, false, false, false, false, NoOp),
+            (true, false, false, false, false, false, false, NoOp),
+            (true, true, true, false, false, false, true, NoOp),
+            (true, true, false, true, true, false, false, NoOp),
+        ] {
+            assert_eq!(plan(p, vis, wv, inv, blk, hub, err), expected);
+        }
     }
 
     #[test]
