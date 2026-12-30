@@ -1110,14 +1110,22 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
   const budget = Math.max(40, Math.min(4000, Number(maxMs) || 1000));
   const THROTTLE_MS = 25;
   const FALLBACK_POLL_MS = 500;
+  const FALLBACK_SCAN_BUDGET = 1500;
   const MAX_DEPTH = 8;
-  const OBSERVER_OPTS = { childList: true, subtree: true, characterData: true, attributes: true };
+  const SHOW_ELEMENT = typeof NodeFilter !== 'undefined' ? NodeFilter.SHOW_ELEMENT : 1;
+  const VISIBILITY_ATTRS = ['style', 'class', 'hidden', 'open', 'inert', 'content-visibility', 'aria-hidden', 'data-state', 'data-open', 'data-hidden'];
+  const hasDomPredicate = Boolean(selector || needleText);
+  const OBSERVER_OPTS = selector
+    ? { childList: true, subtree: true, characterData: Boolean(needleText), attributes: true }
+    : { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: VISIBILITY_ATTRS };
   const needleHasWs = Boolean(needleText) && /\\s/.test(needleText);
   const needleTokens = needleHasWs ? needleText.trim().split(/\\s+/).filter(Boolean) : null;
 
   let done = false;
   let observing = false;
   let rootsInitialized = false;
+  let docInitialTextClean = false;
+  let fallbackTick = 0;
   let pollTimer = null;
   let fallbackPollTimer = null;
   let deadlineTimer = null;
@@ -1141,7 +1149,7 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
   };
 
   const attachRootObserver = (root, entry) => {
-    if (!observing || done || entry.observer || typeof MutationObserver !== 'function') return;
+    if (!hasDomPredicate || !observing || done || entry.observer || typeof MutationObserver !== 'function') return;
     try {
       const target = root === document
         ? (document.documentElement || document.body || document)
@@ -1164,6 +1172,8 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
         ownerEl: ownerEl || null,
         isFrameDoc: Boolean(isFrameDoc),
         isShadow: Boolean(isShadow),
+        textDirty: root === document ? !docInitialTextClean : true,
+        walker: null,
       };
       rootRegistry.set(root, entry);
       isNew = true;
@@ -1176,8 +1186,15 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
     return isNew;
   };
 
+  const markAllRootsTextDirty = () => {
+    docInitialTextClean = false;
+    for (const entry of rootRegistry.values()) {
+      entry.textDirty = true;
+    }
+  };
+
   const attachFrameListener = (frameEl, frameEntry) => {
-    if (!observing || done || frameEntry.listener) return;
+    if (!hasDomPredicate || !observing || done || frameEntry.listener) return;
     const onLoad = () => {
       if (done) return;
       const doc = tryGetContentDoc(frameEl);
@@ -1187,6 +1204,7 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
             try { entry.observer.disconnect(); } catch {}
             entry.observer = null;
           }
+          entry.walker = null;
           rootRegistry.delete(root);
         }
       }
@@ -1260,6 +1278,55 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
     }
   };
 
+  const fallbackScanRoots = () => {
+    for (const [frameEl, frameEntry] of knownFrames) {
+      const doc = tryGetContentDoc(frameEl);
+      if (doc && frameEntry.depth < MAX_DEPTH && !rootRegistry.has(doc)) {
+        scanRoot(doc, frameEntry.depth + 1, frameEl, true, false, false);
+      }
+    }
+    const entries = Array.from(rootRegistry.entries());
+    let remaining = FALLBACK_SCAN_BUDGET;
+    for (let i = 0; i < entries.length && remaining > 0; i += 1) {
+      const [root, entry] = entries[i];
+      if (!rootRegistry.has(root) || entry.depth >= MAX_DEPTH) continue;
+      const walkRoot = root.documentElement || root.body || root;
+      if (!walkRoot) continue;
+      const ownerDoc = root.nodeType === 9 ? root : (root.ownerDocument || document);
+      if (!ownerDoc || typeof ownerDoc.createTreeWalker !== 'function') continue;
+      const rootsLeft = entries.length - i;
+      let slice = Math.max(1, Math.floor(remaining / rootsLeft));
+      try {
+        if (entry.walker) {
+          const cur = entry.walker.currentNode;
+          if (!cur || (cur !== walkRoot && !cur.isConnected)) {
+            entry.walker = null;
+          }
+        }
+        if (!entry.walker) {
+          entry.walker = ownerDoc.createTreeWalker(walkRoot, SHOW_ELEMENT);
+          if (walkRoot.nodeType === 1) {
+            inspectElement(walkRoot, entry.depth, false);
+            slice -= 1;
+            remaining -= 1;
+          }
+        }
+        while (slice > 0 && remaining > 0) {
+          const nextEl = entry.walker.nextNode();
+          if (!nextEl) {
+            entry.walker = null;
+            break;
+          }
+          inspectElement(nextEl, entry.depth, false);
+          slice -= 1;
+          remaining -= 1;
+        }
+      } catch {
+        entry.walker = null;
+      }
+    }
+  };
+
   const pruneDetached = () => {
     if (rootRegistry.size <= 1 && knownFrames.size === 0) return;
     let changed = true;
@@ -1309,6 +1376,7 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
             try { entry.observer.disconnect(); } catch {}
             entry.observer = null;
           }
+          entry.walker = null;
           rootRegistry.delete(root);
           changed = true;
         }
@@ -1352,16 +1420,31 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
   };
 
   const rootHasText = (root, needle) => {
+    const entry = rootRegistry.get(root);
+    if (entry && !entry.textDirty) return false;
+    let matched = false;
     try {
       if (root.body) {
         const rawText = root.body.textContent;
-        if (typeof rawText === 'string' && !textContentCanMatch(rawText, needle)) return false;
-        return (root.body.innerText || '').includes(needle);
+        if (typeof rawText === 'string' && !textContentCanMatch(rawText, needle)) {
+          matched = false;
+        } else {
+          matched = (root.body.innerText || '').includes(needle);
+        }
+      } else {
+        matched = (root.textContent || '').includes(needle);
       }
-      return (root.textContent || '').includes(needle);
     } catch {
-      return false;
+      matched = false;
     }
+    if (!matched) {
+      if (entry) {
+        entry.textDirty = false;
+      } else if (root === document) {
+        docInitialTextClean = true;
+      }
+    }
+    return matched;
   };
 
   const deepHasText = (needle) => {
@@ -1429,6 +1512,7 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
         try { entry.observer.disconnect(); } catch {}
         entry.observer = null;
       }
+      entry.walker = null;
     }
     rootRegistry.clear();
     for (const [frameEl, frameEntry] of knownFrames) {
@@ -1480,29 +1564,61 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
 
   const onMutations = (records, sourceRoot) => {
     if (done) return;
-    dirty = true;
     const sourceEntry = rootRegistry.get(sourceRoot);
     const parentDepth = sourceEntry ? sourceEntry.depth : 0;
     let sawRemoved = false;
+    let shouldSchedule = Boolean(selector);
     if (Array.isArray(records)) {
       for (let i = 0; i < records.length; i += 1) {
         const rec = records[i];
-        if (!rec || rec.type !== 'childList') continue;
-        if (rec.removedNodes && rec.removedNodes.length > 0) {
-          sawRemoved = true;
-        }
-        if (parentDepth < MAX_DEPTH && rec.addedNodes && rec.addedNodes.length > 0) {
-          for (let j = 0; j < rec.addedNodes.length; j += 1) {
-            const added = rec.addedNodes[j];
-            if (added && added.nodeType === 1) {
-              scanElementSubtree(added, parentDepth);
+        if (!rec) continue;
+        if (rec.type === 'childList') {
+          if (sourceEntry) sourceEntry.textDirty = true;
+          shouldSchedule = true;
+          if (rec.removedNodes && rec.removedNodes.length > 0) {
+            sawRemoved = true;
+          }
+          if (parentDepth < MAX_DEPTH && rec.addedNodes && rec.addedNodes.length > 0) {
+            for (let j = 0; j < rec.addedNodes.length; j += 1) {
+              const added = rec.addedNodes[j];
+              if (added && added.nodeType === 1) {
+                scanElementSubtree(added, parentDepth);
+              }
+            }
+          }
+        } else if (rec.type === 'characterData') {
+          if (sourceEntry) sourceEntry.textDirty = true;
+          shouldSchedule = true;
+        } else if (rec.type === 'attributes') {
+          if (needleText && sourceEntry && !sourceEntry.textDirty) {
+            const target = rec.target;
+            if (
+              target === sourceRoot.documentElement ||
+              target === sourceRoot.body ||
+              target === document.documentElement ||
+              target === document.body
+            ) {
+              sourceEntry.textDirty = true;
+              shouldSchedule = true;
+            } else if (target && target.nodeType === 1) {
+              let targetText = '';
+              try {
+                targetText = target.textContent || '';
+              } catch {}
+              if (textContentCanMatch(targetText, needleText)) {
+                sourceEntry.textDirty = true;
+                shouldSchedule = true;
+              }
             }
           }
         }
       }
     }
     if (sawRemoved) pruneDetached();
-    scheduleCheck();
+    if (shouldSchedule) {
+      dirty = true;
+      scheduleCheck();
+    }
   };
 
   const onUrlChange = () => {
@@ -1511,10 +1627,20 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
 
   const onPoll = () => {
     if (done) return;
+    if (!hasDomPredicate) {
+      if (urlContains) {
+        const currentUrl = location.href || '';
+        if (currentUrl !== lastUrl && currentUrl.includes(urlContains)) {
+          runCheck();
+        }
+      }
+      return;
+    }
     const docEntry = rootRegistry.get(document);
     if (!docEntry || !docEntry.observer) {
       pruneDetached();
       collectNestedRoots(true);
+      markAllRootsTextDirty();
       runCheck();
       return;
     }
@@ -1532,8 +1658,12 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
 
   const onFallbackPoll = () => {
     if (done) return;
+    fallbackTick += 1;
     pruneDetached();
-    collectNestedRoots(true);
+    fallbackScanRoots();
+    if (budget < 1200 || fallbackTick % 2 === 0) {
+      markAllRootsTextDirty();
+    }
     runCheck();
   };
 
@@ -1547,22 +1677,25 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
   window.addEventListener('popstate', onUrlChange);
   window.addEventListener('hashchange', onUrlChange);
   listenersAttached = true;
-  registerRoot(document, 0, null, false, false);
-  for (const [root, entry] of rootRegistry) {
-    attachRootObserver(root, entry);
-  }
-  for (const [frameEl, frameEntry] of knownFrames) {
-    attachFrameListener(frameEl, frameEntry);
+  if (hasDomPredicate) {
+    registerRoot(document, 0, null, false, false);
+    for (const [root, entry] of rootRegistry) {
+      attachRootObserver(root, entry);
+    }
+    for (const [frameEl, frameEntry] of knownFrames) {
+      attachFrameListener(frameEl, frameEntry);
+    }
   }
 
-  const hasDocObserver = Boolean(rootRegistry.get(document) && rootRegistry.get(document).observer);
+  const hasDocObserver = hasDomPredicate && Boolean(rootRegistry.get(document) && rootRegistry.get(document).observer);
   deadlineTimer = setTimeout(() => {
+    markAllRootsTextDirty();
     finish(check());
   }, budget);
-  if (urlContains || !hasDocObserver) {
+  if (urlContains || (hasDomPredicate && !hasDocObserver)) {
     pollTimer = setInterval(onPoll, 60);
   }
-  if (hasDocObserver && (selector || needleText) && budget > FALLBACK_POLL_MS) {
+  if (hasDocObserver && hasDomPredicate && budget > FALLBACK_POLL_MS) {
     fallbackPollTimer = setInterval(onFallbackPoll, FALLBACK_POLL_MS);
   }
 })`;
