@@ -45,7 +45,8 @@ async function waitForCondition(
 function createMockReqRes(overrides?: {
   writeImpl?: (chunk: string) => boolean;
   endImpl?: () => void;
-  aborted?: boolean;
+  reqDestroyed?: boolean;
+  reqComplete?: boolean;
   destroyed?: boolean;
   writableEnded?: boolean;
 }) {
@@ -54,7 +55,8 @@ function createMockReqRes(overrides?: {
   const written: string[] = [];
 
   const req = Object.assign(reqEmitter, {
-    aborted: overrides?.aborted ?? false,
+    destroyed: overrides?.reqDestroyed ?? false,
+    complete: overrides?.reqComplete ?? false,
   }) as unknown as IncomingMessage;
 
   const res = Object.assign(resEmitter, {
@@ -177,20 +179,19 @@ test('createRequestAbortScope aborts on client disconnect after POST body is con
   }
 });
 
-test('createRequestAbortScope supports direct onAbort callback, req aborted event, and already-destroyed sockets', () => {
-  // Direct callback + req.aborted event
+test('createRequestAbortScope supports direct onAbort callback, res close event, destroyed sockets, and completed POST requests', () => {
+  // Direct callback + res close event before writableEnded
   const mock1 = createMockReqRes();
   let abortCount1 = 0;
   const scope1 = createRequestAbortScope(mock1.req, mock1.res, () => {
     abortCount1 += 1;
   });
   assert.equal(scope1.signal.aborted, false);
-  mock1.reqEmitter.emit('aborted');
+  mock1.resEmitter.emit('close');
   mock1.resEmitter.emit('close');
   assert.equal(scope1.signal.aborted, true);
   assert.equal(abortCount1, 1);
   scope1.cleanup();
-  assert.equal(mock1.reqEmitter.listenerCount('aborted'), 0);
   assert.equal(mock1.resEmitter.listenerCount('close'), 0);
 
   // Already-destroyed response aborts immediately
@@ -202,6 +203,30 @@ test('createRequestAbortScope supports direct onAbort callback, req aborted even
   assert.equal(scope2.signal.aborted, true);
   assert.equal(abortCount2, 1);
   scope2.cleanup();
+
+  // Already-destroyed incomplete request aborts immediately
+  const mock3 = createMockReqRes({ reqDestroyed: true, reqComplete: false });
+  let abortCount3 = 0;
+  const scope3 = createRequestAbortScope(mock3.req, mock3.res, () => {
+    abortCount3 += 1;
+  });
+  assert.equal(scope3.signal.aborted, true);
+  assert.equal(abortCount3, 1);
+  scope3.cleanup();
+
+  // Completed POST request (req.destroyed && req.complete) does NOT falsely abort
+  const mock4 = createMockReqRes({ reqDestroyed: true, reqComplete: true });
+  let abortCount4 = 0;
+  const scope4 = createRequestAbortScope(mock4.req, mock4.res, () => {
+    abortCount4 += 1;
+  });
+  assert.equal(scope4.signal.aborted, false);
+  assert.equal(abortCount4, 0);
+  mock4.resEmitter.emit('close');
+  assert.equal(scope4.signal.aborted, true);
+  assert.equal(abortCount4, 1);
+  scope4.cleanup();
+  assert.equal(mock4.resEmitter.listenerCount('close'), 0);
 });
 
 test('ManagedSseRegistry guards heartbeats against broken sockets, unrefs timers, and invokes closeAll hooks once', async () => {
@@ -231,8 +256,33 @@ test('ManagedSseRegistry guards heartbeats against broken sockets, unrefs timers
   await waitForCondition(() => stream1.closed, 1_000, 10);
   assert.equal(cleanupCount1, 1);
   assert.equal(registry.size, 0);
-  assert.equal(mock1.reqEmitter.listenerCount('aborted'), 0);
   assert.equal(mock1.resEmitter.listenerCount('close'), 0);
+
+  // Already-destroyed incomplete request cleans up immediately, while completed POST stays open
+  const mockIncomplete = createMockReqRes({ reqDestroyed: true, reqComplete: false });
+  let incompleteCleanups = 0;
+  const incompleteStream = registry.register(mockIncomplete.req, mockIncomplete.res, {
+    onCleanup: () => {
+      incompleteCleanups += 1;
+    },
+  });
+  assert.equal(incompleteStream.closed, true);
+  assert.equal(incompleteCleanups, 1);
+  assert.equal(registry.size, 0);
+
+  const mockCompletedPost = createMockReqRes({ reqDestroyed: true, reqComplete: true });
+  let completedPostCleanups = 0;
+  const completedPostStream = registry.register(mockCompletedPost.req, mockCompletedPost.res, {
+    onCleanup: () => {
+      completedPostCleanups += 1;
+    },
+  });
+  assert.equal(completedPostStream.closed, false);
+  assert.equal(registry.size, 1);
+  mockCompletedPost.resEmitter.emit('close');
+  assert.equal(completedPostStream.closed, true);
+  assert.equal(completedPostCleanups, 1);
+  assert.equal(registry.size, 0);
 
   // Stream 2 & 3: closeAll() runs every teardown hook exactly once and ends responses
   const mock2 = createMockReqRes();

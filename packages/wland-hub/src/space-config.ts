@@ -761,7 +761,7 @@ export async function safeStreamWriteSpaceUpload(options: {
         options.stream.off('data', onData);
         options.stream.off('end', onEnd);
         options.stream.off('error', onError);
-        options.stream.off('aborted', onAborted);
+        options.stream.off('close', onClose);
         if (err) rejectStream(err);
         else resolveStream();
       };
@@ -796,13 +796,21 @@ export async function safeStreamWriteSpaceUpload(options: {
 
       const onEnd = () => finish();
       const onError = (err: Error) => finish(err);
-      const onAborted = () =>
-        finish(Object.assign(new Error('Upload stream aborted'), { code: 'ECONNRESET' }));
+      const onClose = () => {
+        if (!settled) {
+          finish(Object.assign(new Error('Upload stream closed prematurely'), { code: 'ECONNRESET' }));
+        }
+      };
+
+      if (options.stream.destroyed && !options.stream.readableEnded) {
+        finish(Object.assign(new Error('Upload stream closed prematurely'), { code: 'ECONNRESET' }));
+        return;
+      }
 
       options.stream.on('data', onData);
       options.stream.on('end', onEnd);
       options.stream.on('error', onError);
-      options.stream.on('aborted', onAborted);
+      options.stream.on('close', onClose);
     });
 
     closeFdSafe();

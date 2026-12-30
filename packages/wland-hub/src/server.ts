@@ -5263,7 +5263,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
             chunks.push(chunk);
           });
           req.on('end', () => finish());
-          req.on('aborted', () => finish(new Error('Clipboard upload aborted')));
           req.on('close', () => {
             if (!req.complete) {
               finish(new Error('Clipboard upload connection closed prematurely'));

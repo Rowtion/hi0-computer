@@ -11,9 +11,14 @@ import {
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { createHubServer, isAllowedViewerApiRoute } from '../src/server.ts';
-import { sanitizeUploadFilename, SpaceConfigManager } from '../src/space-config.ts';
+import {
+  safeStreamWriteSpaceUpload,
+  sanitizeUploadFilename,
+  SpaceConfigManager,
+} from '../src/space-config.ts';
 
 function withTempDir(fn: (dir: string) => Promise<void> | void) {
   return async () => {
@@ -252,5 +257,52 @@ test(
     } finally {
       await hub.close();
     }
+  }),
+);
+
+test(
+  'safeStreamWriteSpaceUpload rejects with ECONNRESET and cleans up temp files on premature close or already-destroyed stream',
+  withTempDir(async (dir) => {
+    const spaceDir = dir;
+
+    // 1. Premature close mid-stream (destroy without error)
+    const midStream = new PassThrough();
+    const midPromise = safeStreamWriteSpaceUpload({
+      spaceDir,
+      rawFilename: 'partial.bin',
+      stream: midStream,
+      maxBytes: 1024,
+    });
+    midStream.write(Buffer.from('partial-data'));
+    midStream.destroy();
+
+    await assert.rejects(
+      midPromise,
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ECONNRESET',
+    );
+    assert.equal(existsSync(join(spaceDir, 'input', 'partial.bin')), false);
+    assert.deepEqual(
+      readdirSync(join(spaceDir, 'input')).filter((n) => n.includes('.hi0tmp.')),
+      [],
+    );
+
+    // 2. Already-destroyed stream before listener attachment
+    const alreadyDestroyed = new PassThrough();
+    alreadyDestroyed.destroy();
+
+    await assert.rejects(
+      safeStreamWriteSpaceUpload({
+        spaceDir,
+        rawFilename: 'pre-destroyed.bin',
+        stream: alreadyDestroyed,
+        maxBytes: 1024,
+      }),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ECONNRESET',
+    );
+    assert.equal(existsSync(join(spaceDir, 'input', 'pre-destroyed.bin')), false);
+    assert.deepEqual(
+      readdirSync(join(spaceDir, 'input')).filter((n) => n.includes('.hi0tmp.')),
+      [],
+    );
   }),
 );

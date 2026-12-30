@@ -20,7 +20,8 @@ export interface RequestAbortScopeOptions {
  *
  * In Node.js 16+, `req` emits `'close'` as soon as the request body is consumed,
  * so POST handlers that read the body before streaming must observe `res.once('close')`
- * (guarded by `!res.writableEnded`) and `req.once('aborted')` instead of `req.on('close')`.
+ * (guarded by `!res.writableEnded`) instead of `req.on('close')`, and check
+ * `req.destroyed && !req.complete` for already-aborted requests.
  */
 export function createRequestAbortScope(
   req: IncomingMessage,
@@ -43,10 +44,6 @@ export function createRequestAbortScope(
     onAbort?.(controller.signal.reason);
   };
 
-  const onReqAborted = (): void => {
-    triggerAbort();
-  };
-
   const onResClose = (): void => {
     if (!res.writableEnded) {
       triggerAbort();
@@ -61,16 +58,14 @@ export function createRequestAbortScope(
     cleanup: () => {
       if (cleanedUp) return;
       cleanedUp = true;
-      req.off('aborted', onReqAborted);
       res.off('close', onResClose);
       registry?.delete(scope);
     },
   };
 
-  if (req.aborted || (!res.writableEnded && res.destroyed)) {
+  if ((req.destroyed && !req.complete) || (!res.writableEnded && res.destroyed)) {
     triggerAbort();
   } else {
-    req.once('aborted', onReqAborted);
     res.once('close', onResClose);
     registry?.add(scope);
   }
@@ -121,7 +116,6 @@ export class ManagedSseRegistry {
         heartbeatTimer = null;
       }
       this.streams.delete(stream);
-      req.off('aborted', onDisconnect);
       res.off('close', onDisconnect);
       try {
         onCleanup?.(stream);
@@ -162,13 +156,12 @@ export class ManagedSseRegistry {
       cleanup,
     };
 
-    if (req.aborted || res.writableEnded || res.destroyed) {
+    if ((req.destroyed && !req.complete) || res.writableEnded || res.destroyed) {
       cleanup(false);
       return stream;
     }
 
     this.streams.add(stream);
-    req.once('aborted', onDisconnect);
     res.once('close', onDisconnect);
 
     if (heartbeatMs > 0) {

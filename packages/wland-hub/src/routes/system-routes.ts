@@ -313,7 +313,6 @@ function readBinaryBody(
       req.off('data', onData);
       req.off('end', onEnd);
       req.off('error', onError);
-      req.off('aborted', onAborted);
       req.off('close', onClose);
     };
 
@@ -360,10 +359,6 @@ function readBinaryBody(
       fail(err);
     };
 
-    const onAborted = () => {
-      fail(new Error('Upload stream aborted'));
-    };
-
     const onClose = () => {
       if (!settled) {
         fail(new Error('Upload stream closed prematurely'));
@@ -374,7 +369,6 @@ function readBinaryBody(
     req.on('data', onData);
     req.on('end', onEnd);
     req.on('error', onError);
-    req.on('aborted', onAborted);
     req.on('close', onClose);
   });
 }
