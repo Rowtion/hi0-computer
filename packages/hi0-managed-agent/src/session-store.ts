@@ -60,6 +60,10 @@ import {
   isTransientSqliteError,
 } from './sqlite-retry.js';
 import {
+  recoverInterruptedSessionsAndRunsInSavepoint,
+  runInSqliteSavepoint,
+} from './sqlite-world-recovery.js';
+import {
   createDurableSessionId,
   hardenSqliteFilePermissions,
   openManagedSqliteDb,
@@ -1094,21 +1098,7 @@ export class ManagedSessionStore {
   }
 
   private runInSavepoint<T>(fn: () => T): T {
-    const sp = `sp_store_${++this.txCounter}`;
-    this.db.exec(`SAVEPOINT ${sp}`);
-    try {
-      const result = fn();
-      this.db.exec(`RELEASE SAVEPOINT ${sp}`);
-      return result;
-    } catch (err) {
-      try {
-        this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
-        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
-      } catch {
-        // Ignore rollback cleanup failure
-      }
-      throw err;
-    }
+    return runInSqliteSavepoint(this.db, `sp_store_${++this.txCounter}`, fn);
   }
 
   private hardenPermissions(): void {
@@ -3143,29 +3133,10 @@ export class ManagedSessionStore {
   }
 
   recoverInterruptedSessions(): number {
-    const now = Date.now();
-    const res = this.db
-      .prepare(
-        `UPDATE managed_sessions
-         SET status = 'idle',
-             pending_question_json = NULL,
-             updated_at = ?
-         WHERE status IN ('running', 'waiting_question', 'waiting_human')`,
-      )
-      .run(now);
-    // Mark interrupted active queue executions as failed while preserving all queued/paused tasks
-    // and active/paused schedules across hub restarts.
-    this.db
-      .prepare(
-        `UPDATE managed_task_queue
-         SET status = 'failed',
-             error = COALESCE(error, 'Interrupted by hub restart'),
-             completed_at = COALESCE(completed_at, ?),
-             updated_at = ?
-         WHERE status = 'running'`,
-      )
-      .run(now, now);
-    return Number(res.changes);
+    return recoverInterruptedSessionsAndRunsInSavepoint(
+      this.db,
+      `sp_store_${++this.txCounter}`,
+    );
   }
 
   appendMessage(input: {

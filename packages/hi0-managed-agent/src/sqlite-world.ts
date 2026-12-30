@@ -11,6 +11,16 @@ import {
   computeTransientBackoffMs,
   isTransientSqliteError,
 } from './sqlite-retry.js';
+import {
+  ensureFxWorldRunsBootIdColumn,
+  formatWorldEventId,
+  recoverOrphanedQueueDeliveriesInTx,
+  recoverOrphanedRunsInTx,
+  recoverOrphanedSideEffectIntentsInTx,
+  recoverStaleInProcessQueueDeliveriesInDb,
+  runInSqliteSavepoint,
+  syncRecoveredManagedSessionsInTx,
+} from './sqlite-world-recovery.js';
 
 const encoder = new TextEncoder();
 const MAX_CLOSED_STREAMS_CACHE_SIZE = 1024;
@@ -34,8 +44,11 @@ export function openManagedSqliteDb(dbPath: string): DatabaseSync {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     try {
       chmodSync(dir, 0o700);
-    } catch {
-      // Best-effort on platforms without POSIX chmod semantics
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'ENOSYS' && code !== 'EPERM' && code !== 'ENOTSUP') {
+        console.warn(`[hi0-sqlite-world] failed to chmod sqlite directory "${dir}":`, err);
+      }
     }
   }
 
@@ -65,8 +78,11 @@ export function hardenSqliteFilePermissions(dbPath: string): void {
     if (existsSync(candidate)) {
       try {
         chmodSync(candidate, 0o600);
-      } catch {
-        // Best-effort on non-POSIX filesystems
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== 'ENOSYS' && code !== 'EPERM' && code !== 'ENOTSUP') {
+          console.warn(`[hi0-sqlite-world] failed to chmod sqlite file "${candidate}":`, err);
+        }
       }
     }
   }
@@ -269,10 +285,6 @@ function mapSideEffectRow(row: SideEffectLedgerRow): SideEffectIntentRecord {
   };
 }
 
-function formatEventId(slot: number): string {
-  return `evnt_${String(slot).padStart(26, '0')}`;
-}
-
 /**
  * Generates a fresh 32-character lowercase hex run token (without `wrun_` prefix),
  * matching `libfx/durable-world`'s `World.createRunId()` contract (where `libfx`
@@ -461,8 +473,7 @@ export class SqliteDurableWorld implements World {
        ORDER BY e.slot ASC
        LIMIT ?`,
     );
-    this.recoverOrphanedQueueDeliveries();
-    this.recoverOrphanedSideEffectIntents();
+    this.recoverStartupState();
 
     this.events = {
       create: (runId: string, data: unknown, params?: unknown) =>
@@ -498,6 +509,7 @@ export class SqliteDurableWorld implements World {
         spec_version INTEGER,
         next_slot INTEGER NOT NULL DEFAULT 1,
         seq_in_band INTEGER NOT NULL DEFAULT 1,
+        boot_id TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
@@ -570,60 +582,46 @@ export class SqliteDurableWorld implements World {
       CREATE INDEX IF NOT EXISTS idx_fx_side_effect_session
         ON fx_side_effect_ledger (session_id, updated_at DESC);
     `);
+    ensureFxWorldRunsBootIdColumn(this.db);
   }
 
   private runInSavepoint<T>(fn: () => T): T {
-    const sp = `sp_world_${++this.txCounter}`;
-    this.db.exec(`SAVEPOINT ${sp}`);
-    try {
-      const result = fn();
-      this.db.exec(`RELEASE SAVEPOINT ${sp}`);
-      return result;
-    } catch (err) {
-      try {
-        this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
-        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
-      } catch {
-        // Ignore rollback cleanup failure
+    return runInSqliteSavepoint(this.db, `sp_world_${++this.txCounter}`, fn);
+  }
+
+  private recoverOrphanedRuns(now = Date.now()): string[] {
+    return recoverOrphanedRunsInTx(this.db, {
+      bootId: this.bootId,
+      defaultSpecVersion: this.specVersion,
+      now,
+    });
+  }
+
+  private recoverStartupState(): void {
+    const { recoveredRunIds, recoveredSideEffects } = this.runInSavepoint(() => {
+      const now = Date.now();
+      recoverOrphanedQueueDeliveriesInTx(this.db, this.bootId, now);
+      const sideEffectCount = recoverOrphanedSideEffectIntentsInTx(this.db, this.bootId, now);
+      const runIds = this.recoverOrphanedRuns(now);
+      if (runIds.length > 0) {
+        syncRecoveredManagedSessionsInTx(this.db, runIds, now);
       }
-      throw err;
-    }
-  }
+      return {
+        recoveredRunIds: runIds,
+        recoveredSideEffects: sideEffectCount,
+      };
+    });
 
-  private recoverOrphanedQueueDeliveries(): void {
-    const now = Date.now();
-    this.db
-      .prepare(
-        `UPDATE fx_world_queue
-         SET status = 'pending', available_at = ?, boot_id = NULL, updated_at = ?
-         WHERE status = 'delivering' AND (boot_id IS NULL OR boot_id != ?)`,
-      )
-      .run(now, now, this.bootId);
-  }
-
-  /**
-   * Two-phase side-effect crash-recovery invariant (inspired by Apache Maka CallerIntent):
-   * Any non-idempotent tool call left `in_flight` by a previous crashed/restarted Hub boot
-   * MUST transition to `unknown` rather than `not_executed`, blocking blind replay.
-   */
-  private recoverOrphanedSideEffectIntents(): number {
-    const now = Date.now();
-    const res = this.db
-      .prepare(
-        `UPDATE fx_side_effect_ledger
-         SET outcome = 'unknown',
-             error_message = COALESCE(error_message, 'Process crashed or restarted before tool receipt was recorded'),
-             updated_at = ?
-         WHERE outcome = 'in_flight' AND boot_id != ?`,
-      )
-      .run(now, this.bootId);
-    const count = Number(res.changes);
-    if (count > 0) {
+    if (recoveredRunIds.length > 0) {
       console.warn(
-        `[hi0-sqlite-world] marked ${count} orphaned in-flight side-effect intent(s) as unknown to prevent blind replay`,
+        `[hi0-sqlite-world] recovered ${recoveredRunIds.length} orphaned workflow run(s) to failed after crash/restart`,
       );
     }
-    return count;
+    if (recoveredSideEffects > 0) {
+      console.warn(
+        `[hi0-sqlite-world] marked ${recoveredSideEffects} orphaned in-flight side-effect intent(s) as unknown to prevent blind replay`,
+      );
+    }
   }
 
   private scheduleQueueRecovery(delayMs: number): void {
@@ -650,41 +648,12 @@ export class SqliteDurableWorld implements World {
   private recoverStaleInProcessQueueDeliveries(): void {
     if (this.closed || this.paused) return;
     try {
-      const deliveringRows = this.db
-        .prepare(
-          `SELECT seq
-           FROM fx_world_queue
-           WHERE status = 'delivering' AND boot_id = ?`,
-        )
-        .all(this.bootId) as unknown as Array<{ seq: number }>;
-
-      const orphanedSeqs = deliveringRows
-        .map((row) => row.seq)
-        .filter((seq) => !this.inFlightQueueSeqs.has(seq));
-
-      if (orphanedSeqs.length === 0) {
-        this.queueRecoveryErrorStreak = 0;
-        return;
-      }
-
-      const recovered = this.runInSavepoint(() => {
-        const now = Date.now();
-        const resetStmt = this.db.prepare(
-          `UPDATE fx_world_queue
-           SET status = 'pending', available_at = ?, boot_id = NULL, updated_at = ?
-           WHERE seq = ? AND status = 'delivering' AND boot_id = ?`,
-        );
-        let count = 0;
-        for (const seq of orphanedSeqs) {
-          if (this.inFlightQueueSeqs.has(seq)) continue;
-          const res = resetStmt.run(now, now, seq, this.bootId);
-          if (Number(res.changes) > 0) {
-            count += 1;
-          }
-        }
-        return count;
-      });
-
+      const recovered = recoverStaleInProcessQueueDeliveriesInDb(
+        this.db,
+        this.bootId,
+        this.inFlightQueueSeqs,
+        (fn) => this.runInSavepoint(fn),
+      );
       this.queueRecoveryErrorStreak = 0;
       if (recovered > 0 && !this.closed) {
         console.warn(
@@ -746,7 +715,11 @@ export class SqliteDurableWorld implements World {
       if (row.event_data_json) {
         try {
           dataObj = JSON.parse(row.event_data_json) as Record<string, unknown>;
-        } catch {
+        } catch (err) {
+          console.warn(
+            `[hi0-sqlite-world] malformed event_data_json for run "${row.run_id}" event "${row.event_id}":`,
+            err,
+          );
           dataObj = undefined;
         }
       }
@@ -829,10 +802,10 @@ export class SqliteDurableWorld implements World {
           .prepare(
             `INSERT INTO fx_world_runs (
               run_id, status, deployment_id, workflow_name, spec_version,
-              next_slot, seq_in_band, created_at, updated_at
-            ) VALUES (?, 'pending', ?, ?, ?, 2, 1, ?, ?)`,
+              next_slot, seq_in_band, boot_id, created_at, updated_at
+            ) VALUES (?, 'pending', ?, ?, ?, 2, 1, ?, ?, ?)`,
           )
-          .run(runId, deploymentId, workflowName, specVersion, now, now);
+          .run(runId, deploymentId, workflowName, specVersion, this.bootId, now, now);
       } else {
         if (!existingRun) {
           throw new WorldHttpError(`Workflow run "${runId}" not found`, 404);
@@ -846,10 +819,10 @@ export class SqliteDurableWorld implements World {
           this.db
             .prepare(
               `UPDATE fx_world_runs
-               SET status = 'running', next_slot = ?, updated_at = ?
+               SET status = 'running', next_slot = ?, boot_id = ?, updated_at = ?
                WHERE run_id = ?`,
             )
-            .run(slot + 1, now, runId);
+            .run(slot + 1, this.bootId, now, runId);
         } else {
           if (params?.inBand === true && params.expectedSeqInBand !== undefined) {
             if (existingRun.seq_in_band !== params.expectedSeqInBand) {
@@ -868,6 +841,10 @@ export class SqliteDurableWorld implements World {
 
           slot = existingRun.next_slot;
           const nextSeqInBand = existingRun.seq_in_band + (allocated ?? 0);
+          const isTerminal =
+            input.eventType === 'run_completed' ||
+            input.eventType === 'run_failed' ||
+            input.eventType === 'run_cancelled';
           const nextStatus =
             input.eventType === 'run_completed'
               ? 'completed'
@@ -880,10 +857,12 @@ export class SqliteDurableWorld implements World {
           this.db
             .prepare(
               `UPDATE fx_world_runs
-               SET status = ?, next_slot = ?, seq_in_band = ?, updated_at = ?
+               SET status = ?, next_slot = ?, seq_in_band = ?,
+                   boot_id = CASE WHEN ? = 1 THEN NULL ELSE boot_id END,
+                   updated_at = ?
                WHERE run_id = ?`,
             )
-            .run(nextStatus, slot + 1, nextSeqInBand, now, runId);
+            .run(nextStatus, slot + 1, nextSeqInBand, isTerminal ? 1 : 0, now, runId);
         }
       }
 
@@ -908,7 +887,7 @@ export class SqliteDurableWorld implements World {
         }
       }
 
-      const eventId = formatEventId(slot);
+      const eventId = formatWorldEventId(slot);
       this.db
         .prepare(
           `INSERT INTO fx_world_events (
@@ -1433,8 +1412,10 @@ export class SqliteDurableWorld implements World {
           cleanup();
           try {
             controller.close();
-          } catch {
-            // Stream already closed
+          } catch (err) {
+            if (!(err instanceof TypeError)) {
+              console.warn(`[hi0-sqlite-world] stream "${name}" close error on run "${runId}":`, err);
+            }
           }
         }
       },
@@ -1535,8 +1516,9 @@ export class SqliteDurableWorld implements World {
       let message: unknown;
       try {
         message = await request.json();
-      } catch {
-        return Response.json({ error: 'Invalid JSON request body' }, { status: 400 });
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        return Response.json({ error: 'Invalid JSON request body', detail }, { status: 400 });
       }
 
       try {
@@ -1784,7 +1766,11 @@ export class SqliteDurableWorld implements World {
     let response: Response;
     try {
       response = await handler(request);
-    } catch {
+    } catch (err) {
+      console.warn(
+        `[hi0-sqlite-world] queue handler threw for seq=${row.seq} message=${row.message_id}:`,
+        err,
+      );
       if (!this.closed && !this.paused) {
         await this.requeueOrFail(row.seq, attempt);
       }
@@ -1800,8 +1786,13 @@ export class SqliteDurableWorld implements World {
         if (typeof body?.timeoutSeconds === 'number' && Number.isFinite(body.timeoutSeconds) && body.timeoutSeconds >= 0) {
           timeoutSeconds = body.timeoutSeconds;
         }
-      } catch {
-        // Empty or non-JSON 200 response means completed
+      } catch (err) {
+        if (!(err instanceof SyntaxError)) {
+          console.warn(
+            `[hi0-sqlite-world] failed to parse 200 queue response for seq=${row.seq}:`,
+            err,
+          );
+        }
       }
 
       if (this.closed || this.paused) return;
@@ -2082,8 +2073,8 @@ export class SqliteDurableWorld implements World {
 
     try {
       this.flushAllPendingStreamChunks();
-    } catch {
-      // Ignore flush failures while quiescing for restore
+    } catch (err) {
+      console.warn('[hi0-sqlite-world] stream flush failed while quiescing for restore:', err);
     }
     for (const batch of this.pendingStreamBatches.values()) {
       if (batch.timer !== null) {
@@ -2137,8 +2128,8 @@ export class SqliteDurableWorld implements World {
     if (this.closed) return;
     try {
       this.flushAllPendingStreamChunks();
-    } catch {
-      // Ignore flush failures during shutdown
+    } catch (err) {
+      console.warn('[hi0-sqlite-world] stream flush failed during shutdown:', err);
     }
     for (const batch of this.pendingStreamBatches.values()) {
       if (batch.timer !== null) {
@@ -2165,8 +2156,8 @@ export class SqliteDurableWorld implements World {
     if (this.ownsDb) {
       try {
         this.db.close();
-      } catch {
-        // Already closed
+      } catch (err) {
+        console.warn('[hi0-sqlite-world] sqlite database close failed during shutdown:', err);
       }
     }
   }
