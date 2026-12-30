@@ -538,6 +538,8 @@ export interface ManagedAgentBackend {
     srcPath: string,
     options?: { preserveCredentials?: boolean },
   ): Promise<{ conversations: number; providerProfiles: number }>;
+  closeRuntime?(options?: { timeoutMs?: number }): Promise<void> | void;
+  closePersistence?(): Promise<void> | void;
   close(): Promise<void> | void;
 }
 
@@ -971,6 +973,8 @@ export interface ManagedAgentHost {
   deleteSchedule(scheduleId: string): boolean;
   nudgeScheduler(): void;
   runSchedulerTick(now?: number): Promise<void>;
+  closeRuntime?(options?: { timeoutMs?: number }): Promise<void>;
+  closePersistence?(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -4557,6 +4561,9 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
   }
 
   let schedulerRef: ManagedTaskScheduler | null = null;
+  let runtimeClosePromise: Promise<void> | null = null;
+  let persistenceClosePromise: Promise<void> | null = null;
+  let hostClosePromise: Promise<void> | null = null;
   const lastMirroredTaskMessageIdBySession = new Map<string, string>();
 
   function onTurnFinished(info: { sessionId: string; hasRemainingActiveTurns: boolean }): void {
@@ -5714,9 +5721,59 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         await schedulerRef.tick(now);
       }
     },
+    async closeRuntime(closeOptions) {
+      if (!runtimeClosePromise) {
+        runtimeClosePromise = (async () => {
+          schedulerRef?.close();
+          if (backend.closeRuntime) {
+            await backend.closeRuntime(closeOptions);
+          } else {
+            await backend.close();
+          }
+        })();
+      }
+      return runtimeClosePromise;
+    },
+    async closePersistence() {
+      if (!persistenceClosePromise) {
+        persistenceClosePromise = (async () => {
+          await backend.closePersistence?.();
+        })();
+      }
+      return persistenceClosePromise;
+    },
     async close() {
-      schedulerRef?.close();
-      await backend.close();
+      if (!hostClosePromise) {
+        hostClosePromise = (async () => {
+          let runtimeErr: unknown = null;
+          try {
+            if (!runtimeClosePromise) {
+              runtimeClosePromise = (async () => {
+                schedulerRef?.close();
+                if (backend.closeRuntime) {
+                  await backend.closeRuntime();
+                } else {
+                  await backend.close();
+                }
+              })();
+            }
+            await runtimeClosePromise;
+          } catch (err) {
+            runtimeErr = err;
+          } finally {
+            if (!persistenceClosePromise) {
+              persistenceClosePromise = (async () => {
+                await backend.closePersistence?.();
+              })();
+            }
+            await persistenceClosePromise;
+          }
+          if (runtimeErr) {
+            throw runtimeErr;
+          }
+        })();
+      }
+      return hostClosePromise;
     },
   };
 }

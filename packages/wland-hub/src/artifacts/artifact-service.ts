@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type * as net from 'node:net';
 import type { Readable } from 'node:stream';
 import type { OffscreenPageVerificationResult } from '../deliverable-quality-gate.js';
-import { runIsolatedTeardown } from '../lifecycle.js';
+import { runPhasedTeardown } from '../lifecycle.js';
 import { ArtifactAssetManager } from './artifact-assets.js';
 import { ArtifactBackendSupervisor } from './artifact-backend-supervisor.js';
 import {
@@ -451,16 +451,52 @@ export class ArtifactService {
     return this.http.isAllowedArtifactPathname(rawPathname);
   }
 
-  async close(): Promise<void> {
-    await runIsolatedTeardown(
-      [
-        { name: 'artifactHttp.closeAllStreams', run: () => this.http.closeAllStreams() },
-        { name: 'artifactPublicShare.close', run: () => this.publicShare.close() },
-        { name: 'artifactLanShare.close', run: () => this.lanShare.close() },
-        { name: 'artifactBackend.stopAll', run: () => this.backend.stopAll() },
-        { name: 'artifactDb.closeAll', run: () => this.db.closeAll() },
-      ],
-      { stepTimeoutMs: 200 },
-    );
+  private runtimeClosePromise: Promise<void> | null = null;
+  private dbClosed = false;
+
+  async closeRuntime(options?: { timeoutMs?: number }): Promise<void> {
+    if (!this.runtimeClosePromise) {
+      const runtimeTimeoutMs =
+        typeof options?.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+          ? options.timeoutMs
+          : 1_500;
+      this.runtimeClosePromise = runPhasedTeardown([
+        {
+          name: 'artifact-streams',
+          timeoutMs: runtimeTimeoutMs,
+          steps: [{ name: 'artifactHttp.closeAllStreams', run: () => this.http.closeAllStreams() }],
+        },
+        {
+          name: 'artifact-runtime',
+          timeoutMs: runtimeTimeoutMs,
+          steps: [
+            { name: 'artifactPublicShare.close', run: () => this.publicShare.close() },
+            { name: 'artifactLanShare.close', run: () => this.lanShare.close() },
+            { name: 'artifactBackend.stopAll', run: () => this.backend.stopAll() },
+          ],
+        },
+      ]);
+    }
+    return this.runtimeClosePromise;
+  }
+
+  closePersistence(): void {
+    if (this.dbClosed) return;
+    this.dbClosed = true;
+    this.db.closeAll();
+  }
+
+  async close(options?: { timeoutMs?: number }): Promise<void> {
+    let runtimeErr: unknown = null;
+    try {
+      await this.closeRuntime(options);
+    } catch (err) {
+      runtimeErr = err;
+    } finally {
+      this.closePersistence();
+    }
+    if (runtimeErr) {
+      throw runtimeErr;
+    }
   }
 }

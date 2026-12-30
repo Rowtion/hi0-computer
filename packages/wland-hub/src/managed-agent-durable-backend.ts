@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { join, resolve } from 'node:path';
+import { runPhasedTeardown } from './lifecycle.js';
 import {
   AdaptiveEffortPolicy,
   buildStructuredCompactionSummary,
@@ -1211,6 +1212,8 @@ export function createDurableManagedAgentBackend(
 
   let closed = false;
   let restoreQuiesceDepth = 0;
+  let runtimeClosePromise: Promise<void> | null = null;
+  let persistenceClosed = false;
 
   const assertNotRestoring = (): void => {
     if (restoreQuiesceDepth > 0) {
@@ -2396,24 +2399,88 @@ export function createDurableManagedAgentBackend(
       }
     },
 
-    async close() {
-      if (closed) return;
+    closeRuntime(closeOptions) {
+      if (!runtimeClosePromise) {
+        closed = true;
+        turnState.clearAll();
+        existingSessionIds.clear();
+        pinnedUserContextBySession.clear();
+        const runtimeTimeoutMs =
+          typeof closeOptions?.timeoutMs === 'number' &&
+          Number.isFinite(closeOptions.timeoutMs) &&
+          closeOptions.timeoutMs > 0
+            ? closeOptions.timeoutMs
+            : 1_500;
+        runtimeClosePromise = runPhasedTeardown([
+          {
+            name: 'managed-agent-runtime-stop',
+            timeoutMs: runtimeTimeoutMs,
+            steps: [
+              {
+                name: 'duplexSidecar.close',
+                run: async () => {
+                  try {
+                    await duplexSidecar.close();
+                  } finally {
+                    await Promise.allSettled(Array.from(sidecarPersistQueues.values()));
+                    sidecarPersistQueues.clear();
+                  }
+                },
+              },
+              {
+                name: 'fxDriver.close+worldInstance.close',
+                run: async () => {
+                  let firstErr: unknown = null;
+                  try {
+                    await fxDriver.close();
+                  } catch (err) {
+                    firstErr = err;
+                  }
+                  try {
+                    await worldInstance.close();
+                  } catch (err) {
+                    if (!firstErr) firstErr = err;
+                  }
+                  if (firstErr) throw firstErr;
+                },
+              },
+            ],
+          },
+        ]).finally(() => {
+          turnState.clearAll();
+        });
+      }
+      return runtimeClosePromise;
+    },
+
+    closePersistence() {
+      if (persistenceClosed) return;
+      persistenceClosed = true;
       closed = true;
-      turnState.clearAll();
-      existingSessionIds.clear();
-      pinnedUserContextBySession.clear();
-      await duplexSidecar.close();
-      await Promise.allSettled(Array.from(sidecarPersistQueues.values()));
-      sidecarPersistQueues.clear();
-      await fxDriver.close();
-      turnState.clearAll();
-      await worldInstance.close();
       storeClosed = true;
-      store.close();
+      try {
+        store.close();
+      } catch {
+        // Already closed
+      }
       try {
         db.close();
       } catch {
         // Already closed
+      }
+    },
+
+    async close() {
+      let runtimeErr: unknown = null;
+      try {
+        await this.closeRuntime?.();
+      } catch (err) {
+        runtimeErr = err;
+      } finally {
+        this.closePersistence?.();
+      }
+      if (runtimeErr) {
+        throw runtimeErr;
       }
     },
   };

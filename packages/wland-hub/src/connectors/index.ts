@@ -1,4 +1,5 @@
 import type { FxAgentHostTool } from '@hi0/managed-agent';
+import { runPhasedTeardown } from '../lifecycle.js';
 import type { ManagedAgentHost } from '../managed-agent-host.js';
 import { redactSecretText } from '../redaction.js';
 import type { WindowsVaultProtectionRuntime } from '../windows-vault-protection.js';
@@ -235,7 +236,7 @@ export interface ConnectorSubsystem {
   bindManagedAgentHost: (host: ManagedAgentHost) => void;
   warmupAsync: () => Promise<void>;
   getVaultError: () => ConnectorVaultInitError | null;
-  close: () => Promise<void>;
+  close: (options?: { timeoutMs?: number }) => Promise<void>;
 }
 
 function buildSlackThreadRoutingTag(channel: string, threadTs: string): string {
@@ -599,15 +600,50 @@ export function createConnectorSubsystem(
     }
   }
 
-  async function close(): Promise<void> {
-    closed = true;
-    unbindHostEvents?.();
-    unbindHostEvents = null;
-    githubAutonomy.close();
-    github.close();
-    await slack.close();
-    await telegram.close();
-    broker.close();
+  let closePromise: Promise<void> | null = null;
+
+  function close(closeOptions?: { timeoutMs?: number }): Promise<void> {
+    if (!closePromise) {
+      closed = true;
+      const socketTimeoutMs =
+        typeof closeOptions?.timeoutMs === 'number' &&
+        Number.isFinite(closeOptions.timeoutMs) &&
+        closeOptions.timeoutMs > 0
+          ? closeOptions.timeoutMs
+          : 1_500;
+      closePromise = (async () => {
+        try {
+          await runPhasedTeardown([
+            {
+              name: 'connectors-sync',
+              timeoutMs: socketTimeoutMs,
+              steps: [
+                {
+                  name: 'connectors.unbindHostEvents',
+                  run: () => {
+                    unbindHostEvents?.();
+                    unbindHostEvents = null;
+                  },
+                },
+                { name: 'githubAutonomy.close', run: () => githubAutonomy.close() },
+                { name: 'github.close', run: () => github.close() },
+              ],
+            },
+            {
+              name: 'connectors-sockets',
+              timeoutMs: socketTimeoutMs,
+              steps: [
+                { name: 'slack.close', run: () => slack.close() },
+                { name: 'telegram.close', run: () => telegram.close() },
+              ],
+            },
+          ]);
+        } finally {
+          broker.close();
+        }
+      })();
+    }
+    return closePromise;
   }
 
   return {

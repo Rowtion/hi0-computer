@@ -113,10 +113,13 @@ import {
 } from './host-mcp.js';
 import { shutdownJpegWorker } from './image-codec.js';
 import {
-  DEFAULT_TEARDOWN_STEP_TIMEOUT_MS,
-  runIsolatedTeardown,
+  DEFAULT_INGRESS_TEARDOWN_WAVE_TIMEOUT_MS,
+  DEFAULT_PERSISTENCE_TEARDOWN_WAVE_TIMEOUT_MS,
+  DEFAULT_SUBSYSTEM_TEARDOWN_WAVE_TIMEOUT_MS,
+  runPhasedTeardown,
   sanitizeDegradedMessage,
   type DegradedSubsystemEntry,
+  type TeardownWave,
 } from './lifecycle.js';
 import { redactSecretText, shutdownPngWorker } from './redaction.js';
 import { createMcpActionRunner } from './mcp-action-runner.js';
@@ -6487,94 +6490,146 @@ export async function createHubServer(options: HubServerOptions = {}) {
     syncExternalAgentAccess,
     close() {
       if (!closePromise) {
-        closePromise = runIsolatedTeardown(
-          [
-            { name: 'readinessSubscriptions.dispose', run: () => { unsubVmStatus?.(); unsubBootstrap?.(); } },
-            { name: 'timerManager.dispose', run: () => hubSharedCapabilities.timerManager.dispose() },
-            { name: 'managedLiveWs.close', run: () => managedLiveWs.close() },
-            { name: 'connectorSubsystem.close', run: () => connectorSubsystem.close() },
-            { name: 'managedAgentRoutes.close', run: () => managedAgentRoutes.close() },
-            { name: 'managedAgentHost.close', run: () => managedAgentHost.close() },
-            { name: 'osUsers.close', run: () => osUsers.close() },
-            { name: 'hostBrowserRoutes.close', run: () => hostBrowserRoutes.close() },
-            { name: 'workspacePreview.close', run: () => workspacePreview.close() },
-            { name: 'artifactService.close', run: () => artifactService.close() },
-            { name: 'egressProxy.stop', run: () => egressProxy.stop() },
-            {
-              name: 'bootstrapWarmup.unsubscribe',
-              run: () => {
-                unsubscribeBootstrapWarmup?.();
-                unsubscribeBootstrapWarmup = null;
+        const overrideTimeoutMs =
+          typeof options.closeStepTimeoutMs === 'number' &&
+          Number.isFinite(options.closeStepTimeoutMs) &&
+          options.closeStepTimeoutMs > 0
+            ? options.closeStepTimeoutMs
+            : null;
+        const wave1TimeoutMs = overrideTimeoutMs ?? DEFAULT_INGRESS_TEARDOWN_WAVE_TIMEOUT_MS;
+        const wave2TimeoutMs = overrideTimeoutMs ?? DEFAULT_SUBSYSTEM_TEARDOWN_WAVE_TIMEOUT_MS;
+        const wave3TimeoutMs = overrideTimeoutMs ?? DEFAULT_PERSISTENCE_TEARDOWN_WAVE_TIMEOUT_MS;
+        const innerSubsystemTimeoutMs = wave2TimeoutMs > 100 ? wave2TimeoutMs - 50 : wave2TimeoutMs;
+
+        const teardownWaves: TeardownWave[] = [
+          {
+            name: 'ingress-and-listeners',
+            timeoutMs: wave1TimeoutMs,
+            steps: [
+              { name: 'readinessSubscriptions.dispose', run: () => { unsubVmStatus?.(); unsubBootstrap?.(); } },
+              {
+                name: 'bootstrapWarmup.unsubscribe',
+                run: () => {
+                  unsubscribeBootstrapWarmup?.();
+                  unsubscribeBootstrapWarmup = null;
+                },
               },
-            },
-            { name: 'abortActiveCodeModeRuns', run: () => abortActiveCodeModeRuns() },
-            { name: 'codeModeDispatcher.close', run: () => codeModeDispatcher?.close() },
-            { name: 'vm.closeShellDispatcher', run: () => options.vm?.closeShellDispatcher?.() },
-            { name: 'controlCoordinator.dispose', run: () => controlCoordinator.dispose() },
-            {
-              name: 'cancelAllPendingFolderLinkRequests',
-              run: () => cancelAllPendingFolderLinkRequests('Hub server closing', false),
-            },
-            { name: 'shellRuns.dispose', run: () => shellRuns.dispose() },
-            { name: 'mcpRuntime.close', run: () => mcpRuntime.close() },
-            { name: 'devPortProxy.close', run: () => devPortProxy.close() },
-            { name: 'shadow.disconnect', run: () => shadow?.disconnect() },
-            { name: 'shutdownJpegWorker', run: () => shutdownJpegWorker() },
-            { name: 'shutdownPngWorker', run: () => shutdownPngWorker() },
-            { name: 'shutdownArtifactJsxWorker', run: () => shutdownArtifactJsxWorker() },
-            { name: 'displayMux.close', run: () => displayMux.close() },
-            {
-              name: 'controlClients.close',
-              run: () => {
-                let firstErr: unknown = null;
-                for (const client of controlClients) {
-                  try {
-                    client.close();
-                  } catch (err) {
-                    if (!firstErr) firstErr = err;
+              { name: 'timerManager.dispose', run: () => hubSharedCapabilities.timerManager.dispose() },
+              { name: 'controlCoordinator.dispose', run: () => controlCoordinator.dispose() },
+              {
+                name: 'cancelAllPendingFolderLinkRequests',
+                run: () => cancelAllPendingFolderLinkRequests('Hub server closing', false),
+              },
+              { name: 'abortActiveCodeModeRuns', run: () => abortActiveCodeModeRuns() },
+              { name: 'managedAgentRoutes.close', run: () => managedAgentRoutes.close() },
+              { name: 'managedLiveWs.close', run: () => managedLiveWs.close() },
+              {
+                name: 'controlClients.close',
+                run: () => {
+                  let firstErr: unknown = null;
+                  for (const client of controlClients) {
+                    try {
+                      client.close();
+                    } catch (err) {
+                      if (!firstErr) firstErr = err;
+                    }
                   }
-                }
-                if (firstErr) throw firstErr;
+                  if (firstErr) throw firstErr;
+                },
               },
-            },
-            {
-              name: 'activityClients.close',
-              run: () => {
-                let firstErr: unknown = null;
-                for (const client of activityClients) {
-                  try {
-                    client.close();
-                  } catch (err) {
-                    if (!firstErr) firstErr = err;
+              {
+                name: 'activityClients.close',
+                run: () => {
+                  let firstErr: unknown = null;
+                  for (const client of activityClients) {
+                    try {
+                      client.close();
+                    } catch (err) {
+                      if (!firstErr) firstErr = err;
+                    }
                   }
-                }
-                if (firstErr) throw firstErr;
+                  if (firstErr) throw firstErr;
+                },
               },
-            },
-            { name: 'controlWss.close', run: () => { controlWss.close(); } },
-            { name: 'displayWss.close', run: () => { displayWss.close(); } },
-            { name: 'audioMux.close', run: () => { audioMux.close(); } },
-            { name: 'audioWss.close', run: () => { audioWss.close(); } },
-            { name: 'activityWss.close', run: () => { activityWss.close(); } },
-            { name: 'hostBrowserWss.close', run: () => { hostBrowserWss.close(); } },
-            {
-              name: 'httpServer.closeIdleConnections',
-              run: () => { httpServer.closeIdleConnections?.(); },
-            },
-            {
-              name: 'httpServer.closeAllConnections',
-              run: () => { httpServer.closeAllConnections?.(); },
-            },
-            {
-              name: 'httpServer.close',
-              run: () =>
-                new Promise<void>((resolveClose, rejectClose) => {
-                  httpServer.close((err) => (err ? rejectClose(err) : resolveClose()));
-                }),
-            },
-          ],
-          { stepTimeoutMs: options.closeStepTimeoutMs ?? DEFAULT_TEARDOWN_STEP_TIMEOUT_MS },
-        );
+              { name: 'controlWss.close', run: () => { controlWss.close(); } },
+              { name: 'displayWss.close', run: () => { displayWss.close(); } },
+              { name: 'audioWss.close', run: () => { audioWss.close(); } },
+              { name: 'activityWss.close', run: () => { activityWss.close(); } },
+              { name: 'hostBrowserWss.close', run: () => { hostBrowserWss.close(); } },
+              {
+                name: 'httpServer.closeIdleConnections',
+                run: () => { httpServer.closeIdleConnections?.(); },
+              },
+              {
+                name: 'httpServer.closeAllConnections',
+                run: () => { httpServer.closeAllConnections?.(); },
+              },
+              {
+                name: 'httpServer.close',
+                run: () =>
+                  new Promise<void>((resolveClose, rejectClose) => {
+                    httpServer.close((err) => (err ? rejectClose(err) : resolveClose()));
+                  }),
+              },
+            ],
+          },
+          {
+            name: 'async-subsystems',
+            timeoutMs: wave2TimeoutMs,
+            steps: [
+              {
+                name: 'connectorSubsystem.close',
+                run: () => connectorSubsystem.close({ timeoutMs: innerSubsystemTimeoutMs }),
+              },
+              {
+                name: 'managedAgentHost.close',
+                run: () =>
+                  managedAgentHost.closeRuntime
+                    ? managedAgentHost.closeRuntime({ timeoutMs: innerSubsystemTimeoutMs })
+                    : managedAgentHost.close(),
+              },
+              { name: 'osUsers.close', run: () => osUsers.close() },
+              { name: 'hostBrowserRoutes.close', run: () => hostBrowserRoutes.close() },
+              { name: 'workspacePreview.close', run: () => workspacePreview.close() },
+              {
+                name: 'artifactService.close',
+                run: () => artifactService.closeRuntime({ timeoutMs: innerSubsystemTimeoutMs }),
+              },
+              { name: 'egressProxy.stop', run: () => egressProxy.stop() },
+              { name: 'codeModeDispatcher.close', run: () => codeModeDispatcher?.close() },
+              { name: 'vm.closeShellDispatcher', run: () => options.vm?.closeShellDispatcher?.() },
+              { name: 'shellRuns.dispose', run: () => shellRuns.dispose() },
+              { name: 'mcpRuntime.close', run: () => mcpRuntime.close() },
+              { name: 'devPortProxy.close', run: () => devPortProxy.close() },
+              { name: 'shadow.disconnect', run: () => shadow?.disconnect() },
+              { name: 'shutdownJpegWorker', run: () => shutdownJpegWorker() },
+              { name: 'shutdownPngWorker', run: () => shutdownPngWorker() },
+              { name: 'shutdownArtifactJsxWorker', run: () => shutdownArtifactJsxWorker() },
+              { name: 'displayMux.close', run: () => displayMux.close() },
+              { name: 'audioMux.close', run: () => { audioMux.close(); } },
+            ],
+          },
+          {
+            name: 'persistence-flush',
+            timeoutMs: wave3TimeoutMs,
+            steps: [
+              {
+                name: 'managedAgentHost.closePersistence',
+                run: () => managedAgentHost.closePersistence?.(),
+              },
+              {
+                name: 'artifactDb.closeAll',
+                run: () => artifactService.closePersistence(),
+              },
+              {
+                name: 'connectorBroker.close',
+                run: () => connectorSubsystem.broker.close(),
+              },
+            ],
+          },
+        ];
+
+        closePromise = runPhasedTeardown(teardownWaves);
       }
       return closePromise;
     },
