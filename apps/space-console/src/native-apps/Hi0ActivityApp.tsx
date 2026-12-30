@@ -245,6 +245,8 @@ export function Hi0ActivityApp({
   const [messageMatches, setMessageMatches] = useState<ManagedHistorySearchItem[]>([]);
   const [searchingMessages, setSearchingMessages] = useState(false);
   const [highlightMessageId, setHighlightMessageId] = useState<string | null>(null);
+  const [highlightJumpSeq, setHighlightJumpSeq] = useState(0);
+  const [selectedMatchMeta, setSelectedMatchMeta] = useState<ManagedHistorySearchItem | null>(null);
   const [taskFilter, setTaskFilter] = useState<'tasks' | 'all'>('tasks');
   const [manualCollapsed, setManualCollapsed] = useState<boolean | null>(null);
   const [autoNarrow, setAutoNarrow] = useState(false);
@@ -423,6 +425,8 @@ export function Hi0ActivityApp({
     setQueueViewActive(false);
     setManagedViewId(item.sessionId);
     setHighlightMessageId(item.messageId);
+    setHighlightJumpSeq((seq) => seq + 1);
+    setSelectedMatchMeta(item);
     void managed.selectSession(item.sessionId);
   };
 
@@ -941,28 +945,51 @@ export function Hi0ActivityApp({
     selectedUserId,
   ]);
 
+  const activeManagedSessionId =
+    managedViewId && managedViewId !== '__empty__' ? managedViewId : null;
+
   const activeManagedSession = useMemo(() => {
-    if (!managedViewId || managedViewId === '__empty__') return null;
+    if (!activeManagedSessionId) return null;
     return (
-      managed.sessionDetails[managedViewId] ??
-      managed.sessions.find((s) => s.id === managedViewId) ??
+      managed.sessionDetails[activeManagedSessionId] ??
+      managed.sessions.find((s) => s.id === activeManagedSessionId) ??
       null
     );
-  }, [managedViewId, managed.sessionDetails, managed.sessions]);
+  }, [activeManagedSessionId, managed.sessionDetails, managed.sessions]);
+
+  const activeHydrationEntry = activeManagedSessionId
+    ? (managed.sessionHydrationById?.[activeManagedSessionId] ?? null)
+    : null;
+
+  const activeHydrationStatus =
+    activeHydrationEntry?.status ??
+    (activeManagedSession &&
+    'messages' in activeManagedSession &&
+    Array.isArray(activeManagedSession.messages)
+      ? 'ready'
+      : 'idle');
+
+  const activeHydrationError = activeHydrationEntry?.error ?? null;
+
+  const activeSearchMatchMeta =
+    selectedMatchMeta && activeManagedSessionId && selectedMatchMeta.sessionId === activeManagedSessionId
+      ? selectedMatchMeta
+      : null;
 
   const activeManagedOutputs = useMemo(() => {
-    if (!managedViewId || managedViewId === '__empty__') return [];
-    return outputsBySession.get(managedViewId) ?? [];
-  }, [managedViewId, outputsBySession]);
+    if (!activeManagedSessionId) return [];
+    return outputsBySession.get(activeManagedSessionId) ?? [];
+  }, [activeManagedSessionId, outputsBySession]);
 
-  const activeManagedStreaming =
-    managedViewId && managedViewId !== '__empty__'
-      ? (managed.streamingBySession[managedViewId] ?? null)
-      : null;
+  const activeManagedStreaming = activeManagedSessionId
+    ? (managed.streamingBySession[activeManagedSessionId] ?? null)
+    : null;
 
   const handleCreateManagedSession = async () => {
     setGalleryViewActive(false);
     setQueueViewActive(false);
+    setHighlightMessageId(null);
+    setSelectedMatchMeta(null);
     const created = await managed.createNewSession();
     if (created) {
       setManagedViewId(created.id);
@@ -1273,6 +1300,7 @@ export function Hi0ActivityApp({
                             setGalleryViewActive(false);
                             setQueueViewActive(false);
                             setHighlightMessageId(null);
+                            setSelectedMatchMeta(null);
                             setManagedViewId(sess.id);
                             void managed.selectSession(sess.id);
                           }}
@@ -1410,6 +1438,8 @@ export function Hi0ActivityApp({
                 onOpenSession={(sessionId) => {
                   setQueueViewActive(false);
                   setGalleryViewActive(false);
+                  setHighlightMessageId(null);
+                  setSelectedMatchMeta(null);
                   setManagedViewId(sessionId);
                   void managed.selectSession(sessionId);
                 }}
@@ -1439,13 +1469,27 @@ export function Hi0ActivityApp({
                 >
                   <ManagedSessionDetailView
                     configured={managed.configured}
+                    sessionId={activeManagedSessionId}
                     session={activeManagedSession}
+                    hydrationStatus={activeHydrationStatus}
+                    hydrationError={activeHydrationError}
+                    searchMatchMeta={activeSearchMatchMeta}
                     streaming={activeManagedStreaming}
                     taskOutputs={activeManagedOutputs}
                     outputsByRel={outputByRel}
                     sending={managed.sending}
                     lastError={managed.lastError}
                     highlightMessageId={highlightMessageId}
+                    highlightJumpSeq={highlightJumpSeq}
+                    onRetryHydration={
+                      activeManagedSessionId
+                        ? () => {
+                            void managed.ensureSessionHydrated(activeManagedSessionId, {
+                              force: true,
+                            });
+                          }
+                        : undefined
+                    }
                     onOpenOutput={onOpenOutput}
                     onCreateSession={handleCreateManagedSession}
                     onRerunSession={async (promptText) => {

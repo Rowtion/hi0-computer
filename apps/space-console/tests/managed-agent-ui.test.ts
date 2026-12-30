@@ -4736,3 +4736,451 @@ test('MANAGED_AGENT_ACTIONS schedule CRUD updates schedules, captures lastError 
     resetManagedAgentStoreForTest();
   }
 });
+
+test('per-session hydration state machine tracks loading, ready, 401/500/network errors, and force-retry recovery', async () => {
+  const { setMcpViewerTokenForTest } = await import('../src/lib/hub-auth');
+  const {
+    ensureManagedSessionHydrated,
+    fetchManagedSessionDetail,
+    getManagedAgentShellSnapshot,
+    getManagedAgentSnapshot,
+    resetManagedAgentStoreForTest,
+  } = await import('../src/managed-agent/useManagedAgent');
+
+  resetManagedAgentStoreForTest();
+  setMcpViewerTokenForTest('tok_hydration_verify');
+
+  try {
+    const sid = 'sess-old-archive-77';
+    let releaseDeferred!: () => void;
+    const deferred = new Promise<void>((resolvePromise) => {
+      releaseDeferred = resolvePromise;
+    });
+
+    // 1. Transitions to loading before fetch resolves, then ready on 200
+    const loadingPromise = fetchManagedSessionDetail(sid, (async () => {
+      await deferred;
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          session: {
+            id: sid,
+            agentId: 'default-operator',
+            provider: 'anthropic',
+            model: 'claude-sonnet-4-6',
+            title: 'Q3 Revenue Audit - Archive',
+            status: 'idle',
+            createdAt: 1_735_000_000_000,
+            updatedAt: 1_735_000_060_000,
+            messages: [
+              {
+                id: 'm-user-77',
+                role: 'user',
+                text: 'Audit Q3 quarterly revenue',
+                createdAt: 1_735_000_000_000,
+              },
+            ],
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch);
+
+    assert.equal(getManagedAgentSnapshot().sessionHydrationById[sid]?.status, 'loading');
+    assert.equal(getManagedAgentShellSnapshot().sessionHydrationById[sid]?.status, 'loading');
+    releaseDeferred();
+    const detail = await loadingPromise;
+    assert.equal(detail?.id, sid);
+    assert.equal(getManagedAgentSnapshot().sessionHydrationById[sid]?.status, 'ready');
+    assert.equal(getManagedAgentSnapshot().sessionHydrationById[sid]?.error, null);
+
+    // 2. Records error with user-readable reason on HTTP 401
+    const sid401 = 'sess-auth-401';
+    const res401 = await fetchManagedSessionDetail(sid401, (async () =>
+      new Response(JSON.stringify({ ok: false }), { status: 401 })) as typeof fetch);
+    assert.equal(res401, null);
+    assert.equal(getManagedAgentSnapshot().sessionHydrationById[sid401]?.status, 'error');
+    assert.ok(
+      (getManagedAgentSnapshot().sessionHydrationById[sid401]?.error ?? '').length > 0,
+      'Expected non-empty user-readable error on HTTP 401',
+    );
+
+    // 3. Records error on HTTP 500 and recovers via ensureManagedSessionHydrated(id, { force: true })
+    const sid500 = 'sess-fail-500';
+    const res500 = await fetchManagedSessionDetail(sid500, (async () =>
+      new Response(JSON.stringify({ ok: false, error: 'SQLite database busy' }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' },
+      })) as typeof fetch);
+    assert.equal(res500, null);
+    assert.equal(getManagedAgentSnapshot().sessionHydrationById[sid500]?.status, 'error');
+    assert.equal(
+      getManagedAgentSnapshot().sessionHydrationById[sid500]?.error,
+      'SQLite database busy',
+    );
+
+    const recovered = await ensureManagedSessionHydrated(sid500, {
+      force: true,
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({
+            ok: true,
+            session: {
+              id: sid500,
+              agentId: 'default-operator',
+              provider: 'anthropic',
+              model: 'claude-sonnet-4-6',
+              title: 'Recovered Session',
+              status: 'idle',
+              createdAt: 1_735_000_000_000,
+              updatedAt: 1_735_000_060_000,
+              messages: [
+                {
+                  id: 'm-rec-1',
+                  role: 'user',
+                  text: 'Retry test prompt',
+                  createdAt: 1_735_000_000_000,
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )) as typeof fetch,
+    });
+    assert.equal(recovered?.id, sid500);
+    assert.equal(getManagedAgentSnapshot().sessionHydrationById[sid500]?.status, 'ready');
+    assert.equal(getManagedAgentSnapshot().sessionHydrationById[sid500]?.error, null);
+
+    // 4. Records error on network exception
+    const sidNet = 'sess-net-err';
+    const resNet = await fetchManagedSessionDetail(sidNet, (async () => {
+      throw new Error('Failed to fetch');
+    }) as typeof fetch);
+    assert.equal(resNet, null);
+    assert.equal(getManagedAgentSnapshot().sessionHydrationById[sidNet]?.status, 'error');
+    assert.equal(getManagedAgentSnapshot().sessionHydrationById[sidNet]?.error, 'Failed to fetch');
+  } finally {
+    resetManagedAgentStoreForTest();
+  }
+});
+
+test('ManagedSessionDetailView renders skeleton without EmptyState flash, inline error with Retry, and re-scrolls on repeat highlightJumpSeq clicks', async () => {
+  const { ManagedSessionDetailView } = await import(
+    '../src/managed-agent/ManagedSessionDetailView.js'
+  );
+  const { I18nProvider } = await import('../src/i18n/index.js');
+  const noop = () => {};
+
+  // 1. Older search-match session (session=null, sessionId set): renders search-match title + matte skeleton, NEVER EmptyState
+  const loadingHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(ManagedSessionDetailView, {
+        configured: true,
+        sessionId: 'sess-older-99',
+        session: null,
+        hydrationStatus: 'loading',
+        searchMatchMeta: {
+          sessionId: 'sess-older-99',
+          sessionTitle: 'Q3 Revenue Audit - Archive',
+          createdAt: 1_735_000_000_000,
+        },
+        streaming: null,
+        onCreateSession: noop,
+        onDeleteSession: noop,
+        onRerunSession: noop,
+        onSendPrompt: noop,
+        onSteer: noop,
+        onCancel: noop,
+        onAnswerQuestion: noop,
+      }),
+    ),
+  );
+  assert.match(loadingHtml, /Q3 Revenue Audit - Archive/);
+  assert.match(loadingHtml, /Loading transcript/);
+  assert.match(loadingHtml, /data-hydration-state="loading"/);
+  assert.doesNotMatch(loadingHtml, /hi0-msess__empty-wrap/);
+  assert.doesNotMatch(loadingHtml, /Re-run/);
+
+  // 2. Sentinel __empty__ view still renders EmptyState
+  const emptyHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(ManagedSessionDetailView, {
+        configured: true,
+        sessionId: '__empty__',
+        session: null,
+        hydrationStatus: 'idle',
+        streaming: null,
+        onCreateSession: noop,
+        onDeleteSession: noop,
+        onSendPrompt: noop,
+        onSteer: noop,
+        onCancel: noop,
+        onAnswerQuestion: noop,
+      }),
+    ),
+  );
+  assert.match(emptyHtml, /hi0-msess__empty-wrap/);
+
+  // 3. Failed hydration renders inline error state with Retry button and no EmptyState flash
+  const errorHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(ManagedSessionDetailView, {
+        configured: true,
+        sessionId: 'sess-older-99',
+        session: null,
+        hydrationStatus: 'error',
+        hydrationError: 'HTTP 500',
+        searchMatchMeta: {
+          sessionId: 'sess-older-99',
+          sessionTitle: 'Q3 Revenue Audit - Archive',
+          createdAt: 1_735_000_000_000,
+        },
+        streaming: null,
+        onRetryHydration: noop,
+        onCreateSession: noop,
+        onDeleteSession: noop,
+        onRerunSession: noop,
+        onSendPrompt: noop,
+        onSteer: noop,
+        onCancel: noop,
+        onAnswerQuestion: noop,
+      }),
+    ),
+  );
+  assert.match(errorHtml, /data-hydration-state="error"/);
+  assert.match(errorHtml, /HTTP 500/);
+  assert.match(errorHtml, /data-action="msess-retry-hydration"/);
+  assert.doesNotMatch(errorHtml, /hi0-msess__empty-wrap/);
+  assert.doesNotMatch(errorHtml, /Re-run/);
+
+  // 4. Hi0ActivityApp wires highlightJumpSeq and onRetryHydration
+  const activitySrc = readFileSync(
+    resolve(consoleRoot, 'src/native-apps/Hi0ActivityApp.tsx'),
+    'utf8',
+  );
+  assert.match(activitySrc, /setHighlightJumpSeq\(\(seq\) => seq \+ 1\)/);
+  assert.match(activitySrc, /highlightJumpSeq=\{highlightJumpSeq\}/);
+  assert.match(activitySrc, /ensureSessionHydrated\(activeManagedSessionId,\s*\{\s*force:\s*true/);
+
+  // 5. Real Chromium check: repeat clicks with incrementing highlightJumpSeq always trigger scrollIntoView
+  const {
+    findChromiumBinary,
+    launchHeadlessChromium,
+    startIsolatedViteServer,
+  } = await import('./chromium-harness');
+
+  const chromeBin = findChromiumBinary();
+  if (!chromeBin) return;
+
+  const harnessCode = `
+import React, { useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { I18nProvider, setLocale } from '/src/i18n/index.tsx';
+import { ManagedSessionDetailView } from '/src/managed-agent/ManagedSessionDetailView.tsx';
+
+const SESSION = {
+  id: 'sess-jump-1',
+  agentId: 'default-operator',
+  title: 'Q3 Revenue Audit - Archive',
+  status: 'idle',
+  provider: 'anthropic',
+  model: 'claude-sonnet-4-6',
+  createdAt: 1735000000000,
+  updatedAt: 1735000060000,
+  messages: [
+    { id: 'msg-1', role: 'user', text: 'Audit quarterly revenue', createdAt: 1735000001000 },
+    { id: 'msg-hit', role: 'assistant', text: 'Reconciled quarterly revenue figures against Stripe ledger exports.', createdAt: 1735000002000 },
+  ],
+};
+
+function Harness() {
+  const [phase, setPhase] = useState('error');
+  const [jumpSeq, setJumpSeq] = useState(1);
+  const [retryCalls, setRetryCalls] = useState(0);
+  window.__jumpHarness = {
+    triggerRepeatJump: () => setJumpSeq((s) => s + 1),
+    setLoaded: () => setPhase('ready'),
+    getRetryCalls: () => retryCalls,
+  };
+  return (
+    <I18nProvider>
+      <div style={{ height: '640px', display: 'flex' }}>
+        <ManagedSessionDetailView
+          configured={true}
+          sessionId="sess-jump-1"
+          session={phase === 'ready' ? SESSION : null}
+          hydrationStatus={phase}
+          hydrationError={phase === 'error' ? 'HTTP 500' : null}
+          searchMatchMeta={{ sessionId: 'sess-jump-1', sessionTitle: 'Q3 Revenue Audit - Archive', createdAt: 1735000000000 }}
+          streaming={null}
+          highlightMessageId="msg-hit"
+          highlightJumpSeq={jumpSeq}
+          onRetryHydration={() => {
+            setRetryCalls((c) => c + 1);
+            setPhase('ready');
+          }}
+          onCreateSession={() => undefined}
+          onDeleteSession={() => undefined}
+          onRerunSession={() => undefined}
+          onSendPrompt={() => undefined}
+          onSteer={() => undefined}
+          onCancel={() => undefined}
+          onAnswerQuestion={() => Promise.resolve({ ok: true })}
+        />
+      </div>
+    </I18nProvider>
+  );
+}
+
+setLocale('en', { persist: false, syncStorage: false }).then(() => {
+  createRoot(document.getElementById('root')).render(<Harness />);
+});
+`;
+
+  const vite = await startIsolatedViteServer({
+    root: consoleRoot,
+    prefix: 'hi0-vite-jump-tokens-',
+    plugins: [
+      {
+        name: 'jump-tokens-test-harness',
+        enforce: 'pre',
+        configureServer(server) {
+          server.middlewares.use(async (req, res, next) => {
+            if (req.url === '/__jump_harness__.html') {
+              const rawHtml =
+                '<!doctype html><html><body><div id="root"></div><script type="module" src="/__jump_harness__.tsx"></script></body></html>';
+              const html = await server.transformIndexHtml(req.url, rawHtml);
+              res.setHeader('Content-Type', 'text/html; charset=utf-8');
+              res.end(html);
+              return;
+            }
+            next();
+          });
+        },
+        resolveId(id) {
+          if (id === '/__jump_harness__.tsx') return '/__jump_harness__.tsx';
+          return null;
+        },
+        load(id) {
+          if (id === '/__jump_harness__.tsx') return harnessCode;
+          return null;
+        },
+      },
+    ],
+  });
+
+  let chrome: Awaited<ReturnType<typeof launchHeadlessChromium>> | null = null;
+  let ws: WebSocket | null = null;
+
+  try {
+    chrome = await launchHeadlessChromium({
+      chromePath: chromeBin,
+      url: `${vite.baseUrl}/__jump_harness__.html`,
+      prefix: 'hi0-jump-tokens-test-',
+    });
+
+    ws = new WebSocket(chrome.pageWebSocketUrl);
+    let nextId = 1;
+    const pending = new Map<number, { res: (v: unknown) => void; rej: (e: Error) => void }>();
+    ws.addEventListener('message', (ev) => {
+      const msg = JSON.parse(String(ev.data)) as { id?: number; result?: unknown; error?: { message: string } };
+      if (typeof msg.id === 'number') {
+        const entry = pending.get(msg.id);
+        if (entry) {
+          pending.delete(msg.id);
+          if (msg.error) entry.rej(new Error(msg.error.message));
+          else entry.res(msg.result);
+        }
+      }
+    });
+    await new Promise<void>((res, rej) => {
+      ws!.addEventListener('open', () => res(), { once: true });
+      ws!.addEventListener('error', (e) => rej(e), { once: true });
+    });
+    const send = (method: string, params: Record<string, unknown> = {}) =>
+      new Promise<unknown>((res, rej) => {
+        const id = nextId++;
+        pending.set(id, { res, rej });
+        ws!.send(JSON.stringify({ id, method, params }));
+      });
+    const evalJs = async <T>(expression: string): Promise<T> => {
+      const out = (await send('Runtime.evaluate', {
+        expression,
+        awaitPromise: true,
+        returnByValue: true,
+      })) as { result?: { value?: T }; exceptionDetails?: { text?: string } };
+      if (out.exceptionDetails) {
+        throw new Error(out.exceptionDetails.text ?? 'Runtime.evaluate failed');
+      }
+      return out.result?.value as T;
+    };
+    const waitFor = async <T>(fn: () => Promise<T>, pred: (v: T) => boolean, ms = 15_000): Promise<T> => {
+      const start = Date.now();
+      while (Date.now() - start < ms) {
+        const val = await fn();
+        if (pred(val)) return val;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      return fn();
+    };
+
+    await send('Runtime.enable');
+
+    const hasRetry = await waitFor(
+      () => evalJs<boolean>(`Boolean(document.querySelector('[data-action="msess-retry-hydration"]'))`),
+      Boolean,
+    );
+    assert.equal(hasRetry, true, 'Expected Retry button to render on hydration error');
+
+    // Click Retry to transition error -> ready and track scrollIntoView calls
+    await evalJs(`(() => {
+      window.__scrollCalls = 0;
+      const orig = Element.prototype.scrollIntoView;
+      Element.prototype.scrollIntoView = function(...args) {
+        if (this.getAttribute('data-message-id') === 'msg-hit') {
+          window.__scrollCalls += 1;
+        }
+        return orig.apply(this, args);
+      };
+      document.querySelector('[data-action="msess-retry-hydration"]').click();
+    })()`);
+
+    const firstCount = await waitFor(
+      () => evalJs<number>('window.__scrollCalls ?? 0'),
+      (n) => n >= 1,
+    );
+    assert.equal(firstCount, 1, 'Expected initial hydration to scroll matched message into view');
+
+    // Trigger repeat click on same message with incremented highlightJumpSeq
+    await evalJs(`window.__jumpHarness.triggerRepeatJump()`);
+    const secondCount = await waitFor(
+      () => evalJs<number>('window.__scrollCalls ?? 0'),
+      (n) => n >= 2,
+    );
+    assert.equal(
+      secondCount,
+      2,
+      'Expected repeat click with incremented highlightJumpSeq to call scrollIntoView again',
+    );
+
+    const retryCalls = await evalJs<number>('window.__jumpHarness.getRetryCalls()');
+    assert.equal(retryCalls, 1, 'Expected Retry button to invoke onRetryHydration');
+  } finally {
+    if (ws) {
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+    }
+    chrome?.cleanup();
+    await vite.close();
+  }
+});
+
