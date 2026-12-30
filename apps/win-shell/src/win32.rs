@@ -998,9 +998,12 @@ mod imp {
         }
     }
 
-    pub fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    fn dpapi_transform<F>(input: &[u8], op_name: &str, call: F) -> Result<Vec<u8>, String>
+    where
+        F: FnOnce(&CRYPT_INTEGER_BLOB, &mut CRYPT_INTEGER_BLOB) -> i32,
+    {
         unsafe {
-            let mut in_buf = plaintext.to_vec();
+            let mut in_buf = input.to_vec();
             let in_blob = CRYPT_INTEGER_BLOB {
                 cbData: in_buf.len() as u32,
                 pbData: in_buf.as_mut_ptr(),
@@ -1009,59 +1012,47 @@ mod imp {
                 cbData: 0,
                 pbData: std::ptr::null_mut(),
             };
-            let ok = CryptProtectData(
-                &in_blob,
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut out_blob,
-            );
+            let ok = call(&in_blob, &mut out_blob);
             if ok == 0 || out_blob.pbData.is_null() {
-                return Err(format!(
-                    "CryptProtectData failed (error {})",
-                    GetLastError()
-                ));
+                return Err(format!("{op_name} failed (error {})", GetLastError()));
             }
             let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
-            let protected = slice.to_vec();
+            let output = slice.to_vec();
             LocalFree(out_blob.pbData as _);
-            Ok(protected)
+            Ok(output)
         }
     }
 
-    pub fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
-        unsafe {
-            let mut in_buf = ciphertext.to_vec();
-            let in_blob = CRYPT_INTEGER_BLOB {
-                cbData: in_buf.len() as u32,
-                pbData: in_buf.as_mut_ptr(),
-            };
-            let mut out_blob = CRYPT_INTEGER_BLOB {
-                cbData: 0,
-                pbData: std::ptr::null_mut(),
-            };
-            let ok = CryptUnprotectData(
-                &in_blob,
-                std::ptr::null_mut(),
+    pub fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        dpapi_transform(plaintext, "CryptProtectData", |in_blob, out_blob| unsafe {
+            CryptProtectData(
+                in_blob,
+                std::ptr::null(),
                 std::ptr::null(),
                 std::ptr::null_mut(),
                 std::ptr::null(),
                 CRYPTPROTECT_UI_FORBIDDEN,
-                &mut out_blob,
-            );
-            if ok == 0 || out_blob.pbData.is_null() {
-                return Err(format!(
-                    "CryptUnprotectData failed (error {})",
-                    GetLastError()
-                ));
-            }
-            let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
-            let plaintext = slice.to_vec();
-            LocalFree(out_blob.pbData as _);
-            Ok(plaintext)
-        }
+                out_blob,
+            )
+        })
+    }
+
+    pub fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+        dpapi_transform(
+            ciphertext,
+            "CryptUnprotectData",
+            |in_blob, out_blob| unsafe {
+                CryptUnprotectData(
+                    in_blob,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    out_blob,
+                )
+            },
+        )
     }
 
     /// Read the PE `VS_FIXEDFILEINFO` major file version (`dwFileVersionMS >> 16`) from `path`

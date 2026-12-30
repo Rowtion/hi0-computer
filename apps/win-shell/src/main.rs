@@ -779,21 +779,45 @@ fn is_trusted_hub_ipc_sender_uri(uri: &str, hub_port: u16) -> bool {
     false
 }
 
-fn is_trusted_ipc_sender_uri(uri: &str, hub_port: u16, hub_displayed: bool) -> bool {
-    if is_trusted_hub_ipc_sender_uri(uri, hub_port) {
-        return true;
-    }
-    !hub_displayed && uri.trim().eq_ignore_ascii_case("about:blank")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IpcSenderTrust {
+    Hub,
+    ShellSurface,
+    Untrusted,
 }
 
-fn is_allowed_ipc_request(uri: &str, hub_port: u16, hub_displayed: bool, msg: &IpcMessage) -> bool {
+impl IpcSenderTrust {
+    fn is_trusted(self) -> bool {
+        !matches!(self, Self::Untrusted)
+    }
+
+    fn allows_message(self, msg: &IpcMessage) -> bool {
+        match self {
+            Self::Hub => true,
+            Self::ShellSurface => msg.is_allowed_on_shell_surface(),
+            Self::Untrusted => false,
+        }
+    }
+}
+
+fn classify_ipc_sender_uri(uri: &str, hub_port: u16, hub_displayed: bool) -> IpcSenderTrust {
     if is_trusted_hub_ipc_sender_uri(uri, hub_port) {
-        return true;
+        return IpcSenderTrust::Hub;
     }
     if !hub_displayed && uri.trim().eq_ignore_ascii_case("about:blank") {
-        return msg.is_allowed_on_shell_surface();
+        return IpcSenderTrust::ShellSurface;
     }
-    false
+    IpcSenderTrust::Untrusted
+}
+
+#[cfg(test)]
+fn is_trusted_ipc_sender_uri(uri: &str, hub_port: u16, hub_displayed: bool) -> bool {
+    classify_ipc_sender_uri(uri, hub_port, hub_displayed).is_trusted()
+}
+
+#[cfg(test)]
+fn is_allowed_ipc_request(uri: &str, hub_port: u16, hub_displayed: bool, msg: &IpcMessage) -> bool {
+    classify_ipc_sender_uri(uri, hub_port, hub_displayed).allows_message(msg)
 }
 
 fn classify_main_frame_navigation(
@@ -840,14 +864,7 @@ fn classify_new_window_request(uri: &str, hub_port: u16) -> NewWindowPolicy {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 fn is_trusted_media_permission_uri(uri: &str, hub_port: u16, hub_loaded: bool) -> bool {
-    if !hub_loaded {
-        return false;
-    }
-    let trimmed = uri.trim();
-    if let Some(path) = match_local_hub_path(trimmed, hub_port) {
-        return !is_untrusted_subframe_hub_path(path);
-    }
-    false
+    hub_loaded && is_trusted_hub_ipc_sender_uri(uri, hub_port)
 }
 
 #[cfg(windows)]
@@ -2094,21 +2111,7 @@ fn kick_hub_restart(
 }
 
 fn shutdown_hub(hub_state: &Arc<Mutex<HubState>>) {
-    let (child, prev_signal) = {
-        let mut guard = hub_state.lock().unwrap();
-        guard.hub_generation = guard.hub_generation.wrapping_add(1);
-        guard.loaded = false;
-        guard.shell_owns_hub = false;
-        let prev_signal = std::mem::replace(
-            &mut guard.listening_signal,
-            Arc::new(HubListeningSignal::new()),
-        );
-        (guard.child.take(), prev_signal)
-    };
-    prev_signal.notify();
-    if let Some(child) = child {
-        stop_child_process(child);
-    }
+    let _ = stop_hub_for_restart_if_generation(hub_state, None);
     // Dropping JobObjectGuard guarantees no descendant node processes survive
     hub_state.lock().unwrap().job = None;
 }
@@ -2525,13 +2528,14 @@ impl WebViewFactory {
                     (g.port, g.is_hub_displayed())
                 };
                 let sender_uri = req.uri().to_string();
-                if !is_trusted_ipc_sender_uri(&sender_uri, port, hub_displayed) {
+                let sender_trust = classify_ipc_sender_uri(&sender_uri, port, hub_displayed);
+                if !sender_trust.is_trusted() {
                     log_shell(&format!("blocked untrusted IPC sender: {sender_uri}"));
                     return;
                 }
                 let body = req.body();
                 if let Ok(msg) = serde_json::from_str::<IpcMessage>(body) {
-                    if !is_allowed_ipc_request(&sender_uri, port, hub_displayed, &msg) {
+                    if !sender_trust.allows_message(&msg) {
                         log_shell(&format!(
                             "blocked privileged IPC message from non-Hub surface: {sender_uri}"
                         ));
