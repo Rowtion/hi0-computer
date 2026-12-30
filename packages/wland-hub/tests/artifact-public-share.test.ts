@@ -19,7 +19,7 @@ test('ArtifactPublicShareManager publishes, updates, renames, tracks outdated ve
   const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-pubshare-'));
   try {
     const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
-    const pub = store.publish({
+    const pub = await store.publishAsync({
       title: 'Pomodoro Timer',
       html: '<!doctype html><html><body><h1>25:00</h1></body></html>',
       reference: '# Pomodoro Timer\n\nFocus timer brief.\n',
@@ -114,7 +114,7 @@ test('ArtifactPublicShareManager publishes, updates, renames, tracks outdated ve
     assert.equal(published.outdated, false);
 
     // Publishing local v2 marks public share as outdated until synced
-    store.publish({
+    await store.publishAsync({
       id: pub.artifact.id,
       html: '<!doctype html><html><body><h1>30:00</h1></body></html>',
     });
@@ -147,7 +147,7 @@ test('ArtifactPublicShareManager blocks non-HTTPS, loopback, private, metadata, 
   const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-pubshare-ssrf-'));
   try {
     const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
-    const pub = store.publish({
+    const pub = await store.publishAsync({
       title: 'SSRF Guard Test',
       html: '<!doctype html><html><body><h1>Hi</h1></body></html>',
     });
@@ -234,7 +234,7 @@ test('ArtifactPublicShareManager fails closed on DNS lookup errors and private/m
   const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-pubshare-dns-'));
   try {
     const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
-    const pub = store.publish({
+    const pub = await store.publishAsync({
       title: 'DNS Guard Test',
       html: '<!doctype html><html><body><h1>DNS</h1></body></html>',
     });
@@ -310,11 +310,11 @@ test('ArtifactPublicShareManager scopes x-hi0-owner-key per origin, sets redirec
   const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-pubshare-scope-'));
   try {
     const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
-    const pub1 = store.publish({
+    const pub1 = await store.publishAsync({
       title: 'Default Origin',
       html: '<!doctype html><html><body><h1>Default</h1></body></html>',
     });
-    const pub2 = store.publish({
+    const pub2 = await store.publishAsync({
       title: 'Custom Origin',
       html: '<!doctype html><html><body><h1>Custom</h1></body></html>',
     });
@@ -438,7 +438,7 @@ test('POST /api/artifacts/<id>/public-share rejects loopback endpoint with HTTP 
   });
 
   const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
-  const pub = store.publish({
+  const pub = await store.publishAsync({
     title: 'Route SSRF Test',
     html: '<!doctype html><html><body><h1>Route</h1></body></html>',
   });
@@ -546,7 +546,7 @@ test('ArtifactPublicShareManager defaults to proxyFetch and honors HTTPS_PROXY w
 
   try {
     const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
-    const pub = store.publish({
+    const pub = await store.publishAsync({
       title: 'Proxied App',
       html: '<!doctype html><html><body><h1>Via Proxy</h1></body></html>',
     });
@@ -587,7 +587,7 @@ test('ArtifactPublicShareManager aborts stalled publish(), rename(), and unpubli
   const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-pubshare-timeout-'));
   try {
     const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
-    const pub = store.publish({
+    const pub = await store.publishAsync({
       title: 'Timeout App',
       html: '<!doctype html><html><body><h1>Slow</h1></body></html>',
     });

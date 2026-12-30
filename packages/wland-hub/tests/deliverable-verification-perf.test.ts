@@ -1107,7 +1107,7 @@ test('checkArtifactWithBrowser executes multi-viewport probes concurrently, pres
       getArtifactDir: (artId) => store.getArtifactDir(artId),
       listArtifactIds: () => store.listAllIds(),
     });
-    const pub = store.publish({
+    const pub = await store.publishAsync({
       title: 'Parallel Check Test',
       html: '<!doctype html><html><body><h1>Hello</h1><canvas width="300" height="200"></canvas></body></html>',
     });
@@ -1492,7 +1492,7 @@ test('HostBrowserManager.inspectOffscreenPageUrl defaults to JPEG quality 82, su
         };
       },
     });
-    const pub = service.store.publish({
+    const pub = await service.store.publishAsync({
       title: 'MIME Propagation Test',
       html: '<!doctype html><html><body><h1>MIME</h1></body></html>',
     });

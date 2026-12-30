@@ -75,7 +75,7 @@ test('Canary verification: HTTP serving, readVersionFile, readThumbnail, and res
   });
   const comments = new ArtifactCommentsManager((artId) => store.getArtifactDir(artId));
 
-  const demoPub = store.publish({
+  const demoPub = await store.publishAsync({
     title: 'Demo Artifact',
     html: '<!doctype html><html><body>demo</body></html>',
     files: {
@@ -86,8 +86,8 @@ test('Canary verification: HTTP serving, readVersionFile, readThumbnail, and res
   const demoArtDir = store.getArtifactDir(demoId)!;
   const demoV1 = store.getVersionDir(demoId, 1)!;
 
-  // Artifact for restoreVersion symlink test (v1 has leak.txt, v2 is latest so restoreVersion(id, 1) runs)
-  const restorePub1 = store.publish({
+  // Artifact for restoreVersion symlink test (v1 has leak.txt, v2 is latest so restoreVersionAsync(id, 1) runs)
+  const restorePub1 = await store.publishAsync({
     title: 'Restore Artifact',
     html: '<!doctype html><html><body>v1</body></html>',
     files: {
@@ -95,7 +95,7 @@ test('Canary verification: HTTP serving, readVersionFile, readThumbnail, and res
     },
   });
   const restoreId = restorePub1.artifact.id;
-  store.publish({
+  await store.publishAsync({
     id: restoreId,
     html: '<!doctype html><html><body>v2</body></html>',
   });
@@ -192,9 +192,9 @@ test('Canary verification: HTTP serving, readVersionFile, readThumbnail, and res
     assert.equal(store.hasThumbnail(demoId), false);
     assert.equal(store.readThumbnail(demoId), null);
 
-    // 4. restoreVersion rejects symlinked source file and does not create v3
-    assert.throws(
-      () => store.restoreVersion(restoreId, 1),
+    // 4. restoreVersionAsync rejects symlinked source file and does not create v3
+    await assert.rejects(
+      () => store.restoreVersionAsync(restoreId, 1),
       (err: unknown) => err instanceof ArtifactStoreError && err.code === 'invalid_content',
     );
     assert.equal(existsSync(join(store.getArtifactDir(restoreId)!, 'v3')), false);
@@ -216,7 +216,7 @@ test('ArtifactStore rejects symlinks on .hi0, .hi0/artifacts, artifact directory
     writeFileSync(join(outsideA, 'index.html'), '<html>outside</html>', 'utf8');
 
     const storeA = new ArtifactStore({ getSpaceDir: () => spaceA });
-    const pubA = storeA.publish({
+    const pubA = await storeA.publishAsync({
       title: 'Test A',
       html: '<html><body>a</body></html>',
     });
@@ -245,7 +245,7 @@ test('ArtifactStore rejects symlinks on .hi0, .hi0/artifacts, artifact directory
     const outsideArtDir = join(rootTmp, 'outside-art');
     mkdirSync(spaceB, { recursive: true });
     const storeB = new ArtifactStore({ getSpaceDir: () => spaceB });
-    const pubB = storeB.publish({
+    const pubB = await storeB.publishAsync({
       title: 'Test B',
       html: '<html><body>b</body></html>',
     });
@@ -274,7 +274,7 @@ test('ArtifactStore rejects symlinks on .hi0, .hi0/artifacts, artifact directory
     mkdirSync(outsideArtifactsRoot, { recursive: true });
     const storeSeed = new ArtifactStore({ getSpaceDir: () => join(rootTmp, 'seed') });
     mkdirSync(join(rootTmp, 'seed'), { recursive: true });
-    const seedPub = storeSeed.publish({
+    const seedPub = await storeSeed.publishAsync({
       title: 'Seed',
       html: '<html><body>seed</body></html>',
     });
@@ -298,7 +298,7 @@ test('ArtifactStore validates meta.json versions[].files during get/getAsync and
 
   try {
     const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
-    const pub1 = store.publish({
+    const pub1 = await store.publishAsync({
       title: 'Restore Validation',
       html: '<!doctype html><html><body>v1</body></html>',
       files: {
@@ -306,7 +306,7 @@ test('ArtifactStore validates meta.json versions[].files during get/getAsync and
       },
     });
     const id = pub1.artifact.id;
-    store.publish({
+    await store.publishAsync({
       id,
       html: '<!doctype html><html><body>v2</body></html>',
       files: {
@@ -315,7 +315,7 @@ test('ArtifactStore validates meta.json versions[].files during get/getAsync and
     });
 
     // Normal restore works and copies nested regular files
-    const restored = store.restoreVersion(id, 1);
+    const restored = await store.restoreVersionAsync(id, 1);
     assert.equal(restored.version.n, 3);
     const v3Read = store.readVersionFile(id, 3, 'nested/data.txt');
     assert.equal(v3Read.ok, true);
@@ -336,10 +336,10 @@ test('ArtifactStore validates meta.json versions[].files during get/getAsync and
 
       assert.equal(store.get(id), null, `get() should reject bad files entry: ${badEntry}`);
       assert.equal(await store.getAsync(id), null, `getAsync() should reject bad files entry: ${badEntry}`);
-      assert.throws(() => store.restoreVersion(id, 1));
+      await assert.rejects(() => store.restoreVersionAsync(id, 1));
     }
 
-    // Restore valid meta.json and test intermediate directory symlink during restoreVersion
+    // Restore valid meta.json and test intermediate directory symlink during restoreVersionAsync
     writeFileSync(metaPath, JSON.stringify(originalMeta, null, 2), 'utf8');
     store.invalidateCache();
     const v1Dir = store.getVersionDir(id, 1)!;
@@ -349,8 +349,8 @@ test('ArtifactStore validates meta.json versions[].files during get/getAsync and
     rmSync(join(v1Dir, 'nested'), { recursive: true, force: true });
     symlinkSync(hostOutsideDir, join(v1Dir, 'nested'));
 
-    assert.throws(
-      () => store.restoreVersion(id, 1),
+    await assert.rejects(
+      () => store.restoreVersionAsync(id, 1),
       (err: unknown) => err instanceof ArtifactStoreError && err.code === 'invalid_content',
     );
     assert.equal(existsSync(join(artDir, 'v4')), false);

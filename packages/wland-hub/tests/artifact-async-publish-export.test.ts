@@ -21,7 +21,6 @@ import { ArtifactAssetManager } from '../src/artifacts/artifact-assets.js';
 import { ArtifactDbManager } from '../src/artifacts/artifact-db.js';
 import {
   exportArtifactAsStandaloneHtmlAsync,
-  exportArtifactAsZip,
   exportArtifactAsZipAsync,
   exportArtifactAsZipStream,
 } from '../src/artifacts/artifact-exporter.js';
@@ -566,25 +565,11 @@ test('Benchmark: async 512-file publish and multi-MiB streaming ZIP export keep 
       listArtifactIds: () => store.listAllIds(),
     });
 
-    // Measure synchronous baseline (publish + exportArtifactAsZip)
-    const syncMonitor = monitorEventLoopDelay({ resolution: 1 });
-    syncMonitor.enable();
-    const syncTick = setInterval(() => undefined, 2);
-    // Allow monitorEventLoopDelay to arm on an active event-loop turn before blocking
-    await new Promise((r) => setTimeout(r, 10));
-    const syncPub = store.publish({ title: 'Sync Bench', dirPath: buildDir });
-    const syncZip = exportArtifactAsZip(store, db, assets, syncPub.artifact.id);
-    assert.ok(syncZip.buffer.byteLength > 0);
-    await new Promise((r) => setTimeout(r, 15));
-    clearInterval(syncTick);
-    syncMonitor.disable();
-    const syncP99Ms = syncMonitor.percentile(99) / 1e6;
-    const syncMaxMs = syncMonitor.max / 1e6;
-
     // Measure async path (publishAsync + exportArtifactAsZipStream)
     const asyncMonitor = monitorEventLoopDelay({ resolution: 1 });
     asyncMonitor.enable();
     const asyncTick = setInterval(() => undefined, 2);
+    // Allow monitorEventLoopDelay to arm on an active event-loop turn before measuring
     await new Promise((r) => setTimeout(r, 10));
     const asyncPub = await store.publishAsync({ title: 'Async Bench', dirPath: buildDir });
     const { stream } = await exportArtifactAsZipStream(store, db, assets, asyncPub.artifact.id);
@@ -601,19 +586,15 @@ test('Benchmark: async 512-file publish and multi-MiB streaming ZIP export keep 
 
     // Report benchmark numbers for visibility
     console.log(
-      `[bench] 512-file publish + 16 MiB ZIP export: sync p99=${syncP99Ms.toFixed(1)}ms max=${syncMaxMs.toFixed(1)}ms | async p99=${asyncP99Ms.toFixed(1)}ms max=${asyncMaxMs.toFixed(1)}ms`,
+      `[bench] 512-file publish + 16 MiB ZIP export: async p99=${asyncP99Ms.toFixed(1)}ms max=${asyncMaxMs.toFixed(1)}ms`,
     );
 
     // Windows default OS timer resolution is 15.625 ms, so allow headroom on win32 CI runners while
-    // keeping the strict < 20 ms p99 target on POSIX and verifying improvement over sync everywhere.
+    // keeping the strict < 20 ms p99 target on POSIX.
     const maxAsyncP99Ms = process.platform === 'win32' ? 60 : 20;
     assert.ok(
       asyncP99Ms < maxAsyncP99Ms,
-      `Expected async p99 event-loop lag < ${maxAsyncP99Ms}ms, got ${asyncP99Ms.toFixed(2)}ms (sync p99=${syncP99Ms.toFixed(2)}ms, max=${syncMaxMs.toFixed(2)}ms)`,
-    );
-    assert.ok(
-      asyncMaxMs < syncMaxMs,
-      `Expected async max lag (${asyncMaxMs.toFixed(2)}ms) to improve over sync max lag (${syncMaxMs.toFixed(2)}ms)`,
+      `Expected async p99 event-loop lag < ${maxAsyncP99Ms}ms, got ${asyncP99Ms.toFixed(2)}ms (max=${asyncMaxMs.toFixed(2)}ms)`,
     );
   } finally {
     db?.closeAll();

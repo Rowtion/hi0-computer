@@ -1005,7 +1005,7 @@ test('Page self-publish rejects external fromPath/artifact specs and invalid fil
   }
 });
 
-test('ArtifactStore.publish enforces allowExternalRefs defense-in-depth for page and untrusted publishes', () => {
+test('ArtifactStore.publishAsync enforces allowExternalRefs defense-in-depth for page and untrusted publishes', async () => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-art-store-extref-'));
   const dataDir = join(tmpDir, 'data');
   const wsDir = join(tmpDir, 'workspace');
@@ -1023,13 +1023,13 @@ test('ArtifactStore.publish enforces allowExternalRefs defense-in-depth for page
     });
 
     // Trusted publishes can still use fromPath and artifact specs
-    const target = store.publish({
+    const target = await store.publishAsync({
       title: 'Target Artifact',
       html: '<html><body>Target</body></html>',
       files: { 'secret.txt': 'SECRET-DATA' },
       agent: 'claude',
     });
-    const trusted = store.publish({
+    const trusted = await store.publishAsync({
       title: 'Trusted Artifact',
       html: '<html><body>Trusted</body></html>',
       files: {
@@ -1040,37 +1040,37 @@ test('ArtifactStore.publish enforces allowExternalRefs defense-in-depth for page
     });
     assert.equal(trusted.version.n, 1);
 
-    const assertRejected = (fn: () => unknown) => {
-      assert.throws(
+    const assertRejected = async (fn: () => Promise<unknown>) => {
+      await assert.rejects(
         fn,
         (err: unknown) => err instanceof ArtifactStoreError && err.code === 'invalid_content',
       );
     };
 
     // Blocked when agent === 'page' (even if allowExternalRefs is omitted)
-    assertRejected(() =>
-      store.publish({
+    await assertRejected(() =>
+      store.publishAsync({
         id: trusted.artifact.id,
         files: { 'leak1.txt': { fromPath: '/workspace/canary.txt' } },
         agent: 'page',
       }),
     );
-    assertRejected(() =>
-      store.publish({
+    await assertRejected(() =>
+      store.publishAsync({
         id: trusted.artifact.id,
         files: { 'leak2.txt': { artifact: target.artifact.id, path: 'secret.txt' } },
         agent: 'page',
       }),
     );
-    assertRejected(() =>
-      store.publish({
+    await assertRejected(() =>
+      store.publishAsync({
         id: trusted.artifact.id,
         pageFromPath: '/workspace/page.html',
         agent: 'page',
       }),
     );
-    assertRejected(() =>
-      store.publish({
+    await assertRejected(() =>
+      store.publishAsync({
         id: trusted.artifact.id,
         dirPath: '/workspace/site',
         agent: 'page',
@@ -1078,32 +1078,32 @@ test('ArtifactStore.publish enforces allowExternalRefs defense-in-depth for page
     );
 
     // Blocked when allowExternalRefs: false regardless of agent
-    assertRejected(() =>
-      store.publish({
+    await assertRejected(() =>
+      store.publishAsync({
         id: trusted.artifact.id,
         files: { 'leak3.txt': { fromPath: '/workspace/canary.txt' } },
         agent: 'claude',
         allowExternalRefs: false,
       }),
     );
-    assertRejected(() =>
-      store.publish({
+    await assertRejected(() =>
+      store.publishAsync({
         id: trusted.artifact.id,
         files: { 'leak4.txt': { artifact: target.artifact.id, path: 'secret.txt' } },
         agent: 'claude',
         allowExternalRefs: false,
       }),
     );
-    assertRejected(() =>
-      store.publish({
+    await assertRejected(() =>
+      store.publishAsync({
         id: trusted.artifact.id,
         pageFromPath: '/workspace/page.html',
         agent: 'claude',
         allowExternalRefs: false,
       }),
     );
-    assertRejected(() =>
-      store.publish({
+    await assertRejected(() =>
+      store.publishAsync({
         id: trusted.artifact.id,
         dirPath: '/workspace/site',
         agent: 'claude',

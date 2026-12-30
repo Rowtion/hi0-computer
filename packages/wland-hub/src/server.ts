@@ -2963,7 +2963,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     sessionId?: string;
   }) => {
     const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
-    const saved = saveTextDeliverableToOutputs({
+    const saved = await saveTextDeliverableToOutputs({
       wsRoot,
       extraRoots: getEffectiveSpaceRoots(),
       declaredOutputs,
@@ -5463,7 +5463,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
             : typeof body.markdown === 'string'
               ? body.markdown
               : '';
-        const saved = saveTextDeliverableToOutputs({
+        const saved = await saveTextDeliverableToOutputs({
           wsRoot,
           extraRoots: getEffectiveSpaceRoots(),
           declaredOutputs,

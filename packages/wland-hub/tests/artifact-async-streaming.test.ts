@@ -56,7 +56,7 @@ test('ArtifactStore.getAsync caches meta.json, updates/invalidates on mutations,
   const wsDir = mkdtempSync(join(tmpdir(), 'hi0-art-meta-cache-'));
   try {
     const store = new ArtifactStore({ getSpaceDir: () => wsDir });
-    const pub1 = store.publish({
+    const pub1 = await store.publishAsync({
       title: 'Cached Artifact',
       html: '<html><body>v1</body></html>',
     });
@@ -73,16 +73,16 @@ test('ArtifactStore.getAsync caches meta.json, updates/invalidates on mutations,
     const meta2 = await freshStore.getAsync(id);
     assert.equal(meta2, meta1);
 
-    // updateMetadata updates cache immediately
-    const updated = freshStore.updateMetadata(id, { title: 'Updated Title', pinned: true });
+    // updateMetadataAsync updates cache immediately
+    const updated = await freshStore.updateMetadataAsync(id, { title: 'Updated Title', pinned: true });
     assert.equal(updated.title, 'Updated Title');
     const afterUpdate = await freshStore.getAsync(id);
     assert.ok(afterUpdate);
     assert.equal(afterUpdate.title, 'Updated Title');
     assert.equal(afterUpdate.pinned, true);
 
-    // publish updates cache with v2
-    freshStore.publish({ id, html: '<html><body>v2</body></html>' });
+    // publishAsync updates cache with v2
+    await freshStore.publishAsync({ id, html: '<html><body>v2</body></html>' });
     const afterPublish = await freshStore.getAsync(id);
     assert.ok(afterPublish);
     assert.equal(afterPublish.versions.length, 2);
@@ -105,7 +105,7 @@ test('ArtifactStore.resolveVersionFileAsync validates path containment, rejects 
   try {
     const store = new ArtifactStore({ getSpaceDir: () => wsDir });
     const binPayload = Buffer.from([0x00, 0x01, 0x02, 0x03, 0xff, 0xfe]);
-    const pub = store.publish({
+    const pub = await store.publishAsync({
       title: 'Resolve Test',
       html: '<html><body>ok</body></html>',
       files: {
@@ -175,7 +175,7 @@ test('Preview HTTP and LAN Share serve HTML, transpiled JSX, and streamed static
     binaryAsset[i] = (i * 31) & 0xff;
   }
   const jsxSource = `import React from 'react';\nexport default function Widget() { return <div>Hello JSX</div>; }\n`;
-  const pub = store.publish({
+  const pub = await store.publishAsync({
     title: 'Streaming Test Artifact',
     html: '<!doctype html><html><head><title>Stream</title></head><body><div id="root"></div></body></html>',
     files: {

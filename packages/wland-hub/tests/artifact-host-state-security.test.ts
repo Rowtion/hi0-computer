@@ -253,7 +253,7 @@ test('ArtifactPublicShareManager stores owner key in host-only state with 0o600 
     );
 
     const store = new ArtifactStore({ getSpaceDir: () => spaceDir, hostStateDir });
-    const pub = store.publish({
+    const pub = await store.publishAsync({
       title: 'Shareable',
       html: '<!doctype html><html><body><h1>Share</h1></body></html>',
     });
