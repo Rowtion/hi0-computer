@@ -1940,6 +1940,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
       spaceRelPath: string;
     };
 
+    const prevState: SpaceState = {
+      ...currentSpaceState,
+      linkedFolders: currentSpaceState.linkedFolders.map((f) => ({ ...f })),
+    };
+
     if (spaceConfig) {
       result = spaceConfig.addLinkedFolder(rawHostPath, opts);
       currentSpaceState = result.state;
@@ -2011,6 +2016,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
       try {
         const vmRes = await options.vm.setLinkedFolders(currentSpaceState.linkedFolders);
         reloaded = Boolean(vmRes && vmRes.recreated);
+      } catch (err) {
+        if (spaceConfig) {
+          currentSpaceState = spaceConfig.restoreLinkedFolders(prevState.linkedFolders);
+        } else {
+          currentSpaceState = prevState;
+        }
+        throw err;
       } finally {
         options.bootstrap?.setVmReconfiguring?.(false);
       }
@@ -2040,6 +2052,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
     reloaded: boolean;
     linkedFolders: LinkedHostFolder[];
   }> {
+    const prevState: SpaceState = {
+      ...currentSpaceState,
+      linkedFolders: currentSpaceState.linkedFolders.map((f) => ({ ...f })),
+    };
     let removed: LinkedHostFolder | null = null;
     let changed = false;
     if (spaceConfig) {
@@ -2066,6 +2082,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
       try {
         const vmRes = await options.vm.setLinkedFolders(currentSpaceState.linkedFolders);
         reloaded = Boolean(vmRes && vmRes.recreated);
+      } catch (err) {
+        if (spaceConfig) {
+          currentSpaceState = spaceConfig.restoreLinkedFolders(prevState.linkedFolders);
+        } else {
+          currentSpaceState = prevState;
+        }
+        throw err;
       } finally {
         options.bootstrap?.setVmReconfiguring?.(false);
       }
