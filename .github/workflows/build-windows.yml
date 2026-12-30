@@ -90,7 +90,7 @@ jobs:
                   ;;
               esac
               case "${file}" in
-                apps/win-shell/*|apps/win-installer/*|scripts/build-win.ps1|scripts/e2e-win-smoke.ps1|scripts/verify-win-bundle.mjs|package.json|pnpm-lock.yaml|pnpm-workspace.yaml|.node-version|.github/workflows/build-windows.yml)
+                apps/win-shell/*|apps/win-installer/*|plugins/*|scripts/build-win.ps1|scripts/check-version-parity.mjs|scripts/e2e-win-smoke.ps1|scripts/verify-release.mjs|scripts/verify-win-bundle.mjs|package.json|pnpm-lock.yaml|pnpm-workspace.yaml|.node-version|.github/workflows/build-windows.yml)
                   run_windows_installer="true"
                   echo "Matched Windows installer path: ${file}"
                   ;;
@@ -278,6 +278,14 @@ jobs:
       - name: Build self-contained Hi0 Windows x64 Inno Setup installer & portable ZIP
         shell: pwsh
         run: pwsh -File scripts/build-win.ps1 -Arch x64
+
+      - name: Verify Windows staged bundle, checksums & embedded Hub
+        shell: pwsh
+        env:
+          TARGET_ARCH: x64
+        run: |
+          node scripts/verify-release.mjs --require-win --offline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: E2E smoke-test Windows installer, Hi0.exe, Hub, MCP stdio & uninstaller
         shell: pwsh

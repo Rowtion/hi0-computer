@@ -134,6 +134,16 @@ swift test --package-path apps/mac-shell
 HI0_BUNDLE_RUNTIME=0 pnpm mac:build
 ```
 
+### Windows Installer & Bundle Verification
+
+Run these checks locally on Windows when modifying `apps/win-shell/`, `apps/win-installer/`, `plugins/`, or Windows packaging/verification scripts:
+
+```powershell
+pwsh -File scripts/build-win.ps1 -Arch x64
+$env:TARGET_ARCH = 'x64'
+node scripts/verify-release.mjs --require-win --offline
+```
+
 ### Dead-Code Ratchet (`pnpm deadcode:check`)
 
 `pnpm deadcode:check` runs two Knip gates:
