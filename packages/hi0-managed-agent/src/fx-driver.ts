@@ -2935,6 +2935,22 @@ export class ManagedFxDriver {
     return true;
   }
 
+  hasActiveRuns(): boolean {
+    return this.activeRuns.size > 0;
+  }
+
+  resetForRestore(): void {
+    this.fxSessionIds.clear();
+    this.followupQueues.clear();
+    this.activeTurnIds.clear();
+    this.latestGoogleErrorByTurn.clear();
+    this.activeGoogleWireModels.clear();
+    for (const [questionId, pending] of this.pendingQuestions.entries()) {
+      this.pendingQuestions.delete(questionId);
+      pending.resolve({ action: 'declined', answers: {} });
+    }
+  }
+
   async close(): Promise<void> {
     this.unsubscribeOAuth?.();
     for (const sessionId of [...this.activeRuns.keys()]) {
