@@ -13,7 +13,11 @@ import {
   isAllowedCodeModeRpcMethod,
 } from '../src/code-mode-bridge.js';
 import { searchCodeModeRecipes } from '../src/code-mode-recipes.js';
-import { HI0_PYTHON_SDK_SOURCE } from '../src/code-mode-sdk.js';
+import {
+  CODE_MODE_DISPATCHER_PY,
+  HI0_JS_SDK_SOURCE,
+  HI0_PYTHON_SDK_SOURCE,
+} from '../src/code-mode-sdk.js';
 import { DeclaredOutputsStore } from '../src/declared-outputs.js';
 import { convertMcpToolResponseToFxResult } from '../src/managed-agent-host.js';
 import { createMcpActionRunner } from '../src/mcp-action-runner.js';
@@ -4579,6 +4583,312 @@ return { fallback: 'javascript' };
   } finally {
     dispatcher.close();
     rmSync(wsDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('CODE_MODE_DISPATCHER_PY _cleanup_proc reaps children and closes pipes on standby write failures, zygote spawn/close, and _run_job exceptions', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-cleanup-unit-'));
+  try {
+    const dispatcherPyPath = join(tmp, 'dispatcher.py');
+    const jsSdkPath = join(tmp, 'hi0.mjs');
+    const pySdkPath = join(tmp, 'hi0.py');
+    writeFileSync(dispatcherPyPath, CODE_MODE_DISPATCHER_PY, 'utf8');
+    writeFileSync(jsSdkPath, HI0_JS_SDK_SOURCE, 'utf8');
+    writeFileSync(pySdkPath, HI0_PYTHON_SDK_SOURCE, 'utf8');
+
+    const harness = `
+import errno, io, os, shutil, subprocess, sys, tempfile, threading, time
+
+with open(${JSON.stringify(dispatcherPyPath)}, "r", encoding="utf-8") as f:
+    src = f.read()
+
+ns = {"__name__": "hi0_dispatcher_test"}
+exec(compile(src, "dispatcher.py", "exec"), ns)
+
+def assert_no_zombie_children():
+    if not os.path.isdir("/proc"):
+        return
+    me = os.getpid()
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/status", "r", encoding="utf-8") as sf:
+                txt = sf.read()
+        except OSError:
+            continue
+        ppid = None
+        state = None
+        for line in txt.splitlines():
+            if line.startswith("PPid:"):
+                ppid = int(line.split()[1])
+            elif line.startswith("State:"):
+                state = line.split()[1]
+        if ppid == me and state == "Z":
+            raise AssertionError(f"Found zombie child PID {entry} under {me}")
+
+def assert_fd_closed(fd):
+    try:
+        os.fstat(fd)
+    except OSError as exc:
+        assert exc.errno == errno.EBADF, f"Expected EBADF for fd {fd}, got {exc}"
+        return
+    raise AssertionError(f"Expected fd {fd} to be closed")
+
+# 1. _cleanup_proc reaps Popen with pipes and closes stdin/stdout/stderr
+p1 = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(30)"],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    start_new_session=(os.name != "nt"),
+)
+fds1 = [p1.stdin.fileno(), p1.stdout.fileno(), p1.stderr.fileno()]
+ns["_cleanup_proc"](p1)
+assert p1.poll() is not None, "Expected p1 to be reaped"
+assert p1.stdin.closed and p1.stdout.closed and p1.stderr.closed
+for fd in fds1:
+    assert_fd_closed(fd)
+
+# 2. _cleanup_proc tolerates DEVNULL streams (None attributes)
+p2 = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(30)"],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    start_new_session=(os.name != "nt"),
+)
+ns["_cleanup_proc"](p2)
+assert p2.poll() is not None, "Expected p2 to be reaped"
+
+# 3. _ZygoteProc.wait(timeout=...) raises TimeoutExpired and _cleanup_proc tolerates missing stdin + timeout
+out_r, out_w = os.pipe()
+err_r, err_w = os.pipe()
+os.close(out_w)
+os.close(err_w)
+zproc = ns["_ZygoteProc"](99999999, os.fdopen(out_r, "rb", 0), os.fdopen(err_r, "rb", 0))
+try:
+    zproc.wait(timeout=0.02)
+    raise AssertionError("Expected TimeoutExpired")
+except subprocess.TimeoutExpired:
+    pass
+ns["_cleanup_proc"](zproc, wait_timeout=0.02)
+assert zproc.stdout.closed and zproc.stderr.closed
+assert_fd_closed(out_r)
+assert_fd_closed(err_r)
+
+# Prepare temp tpl_dir + runs_dir + dummy RPC server for _run_job tests
+tpl_dir = tempfile.mkdtemp(prefix="hi0-cm-test-tpl-")
+runs_dir = os.path.join(tpl_dir, "runs")
+os.makedirs(runs_dir, exist_ok=True)
+try:
+    shutil.copyfile(${JSON.stringify(jsSdkPath)}, os.path.join(tpl_dir, "hi0.mjs"))
+    shutil.copyfile(${JSON.stringify(pySdkPath)}, os.path.join(tpl_dir, "hi0.py"))
+    with open(os.path.join(tpl_dir, "run_py.py"), "w", encoding="utf-8") as f:
+        f.write(
+            "import hi0, sys\\n"
+            "with open(sys.argv[1], 'r', encoding='utf-8') as _f:\\n"
+            "    _src = _f.read()\\n"
+            "_ns = {'__name__': '__main__', '__file__': sys.argv[1], 'hi0': hi0}\\n"
+            "exec(compile(_src, sys.argv[1], 'exec'), _ns)\\n"
+        )
+
+    emitted = []
+    ns["emit"] = lambda prefix, obj: emitted.append((prefix, obj))
+
+    class DummyRpcServer:
+        endpoint = os.path.join(tpl_dir, "dummy.sock")
+        def disconnect_conns(self, conns):
+            pass
+
+    base_env = ns["_build_base_env"](tpl_dir)
+
+    # 4. Standby write failure in _run_job reaps standby child, closes pipes, and falls back to cold Node
+    standby_proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=(os.name != "nt"),
+    )
+    standby_out_fd = standby_proc.stdout.fileno()
+    standby_err_fd = standby_proc.stderr.fileno()
+    standby_proc.stdin.close()  # Forces standby.stdin.write(desc) to raise ValueError
+
+    class FakeNodeMgr:
+        def __init__(self, p):
+            self._p = p
+            self.released = 0
+        def take(self):
+            p = self._p
+            self._p = None
+            return p
+        def _cleanup_proc(self, proc, close_output=True):
+            ns["_cleanup_proc"](proc, close_output=close_output, wait_timeout=0.5 if close_output else None)
+        def release_active(self):
+            self.released += 1
+
+    fake_mgr = FakeNodeMgr(standby_proc)
+    ns["_run_job"](
+        "run_standby_fail",
+        "javascript",
+        "return { ok: true };",
+        tpl_dir,
+        tpl_dir,
+        runs_dir,
+        DummyRpcServer(),
+        base_env,
+        node_mgr=fake_mgr,
+    )
+    assert standby_proc.poll() is not None, "Expected failed standby child to be reaped"
+    assert standby_proc.stdout.closed and standby_proc.stderr.closed
+    assert_fd_closed(standby_out_fd)
+    assert_fd_closed(standby_err_fd)
+    assert fake_mgr.released == 1
+    assert_no_zombie_children()
+
+    # 5. _run_job exception after state["proc"] = proc (before t_out starts and after t_out starts)
+    orig_thread = ns["threading"].Thread
+    spawned_procs = []
+    orig_popen = ns["subprocess"].Popen
+
+    def tracking_popen(*args, **kwargs):
+        p = orig_popen(*args, **kwargs)
+        spawned_procs.append(p)
+        return p
+
+    ns["subprocess"].Popen = tracking_popen
+    try:
+        # 5a. Exception before stream threads start
+        def fail_first_thread(*args, **kwargs):
+            raise RuntimeError("boom-before-threads")
+        ns["threading"].Thread = fail_first_thread
+        ns["_run_job"](
+            "run_exc_before_threads",
+            "python",
+            "import time; time.sleep(30)",
+            tpl_dir,
+            tpl_dir,
+            runs_dir,
+            DummyRpcServer(),
+            base_env,
+        )
+        p_a = spawned_procs[-1]
+        assert p_a.poll() is not None, "Expected worker to be reaped on exception before threads"
+        assert p_a.stdout.closed and p_a.stderr.closed
+        assert_no_zombie_children()
+
+        # 5b. Exception after t_out starts (on t_err creation)
+        created_threads = []
+        def fail_second_thread(*args, **kwargs):
+            if len(created_threads) == 0:
+                t = orig_thread(*args, **kwargs)
+                created_threads.append(t)
+                return t
+            raise RuntimeError("boom-on-second-thread")
+        ns["threading"].Thread = fail_second_thread
+        ns["_run_job"](
+            "run_exc_after_tout",
+            "python",
+            "import time; time.sleep(30)",
+            tpl_dir,
+            tpl_dir,
+            runs_dir,
+            DummyRpcServer(),
+            base_env,
+        )
+        p_b = spawned_procs[-1]
+        assert p_b.poll() is not None, "Expected worker to be reaped on exception after t_out"
+        assert not created_threads[0].is_alive(), "Expected t_out to be joined in finally"
+        assert p_b.stdout.closed and p_b.stderr.closed
+        assert_no_zombie_children()
+    finally:
+        ns["threading"].Thread = orig_thread
+        ns["subprocess"].Popen = orig_popen
+
+    # 6. _ZygoteManager spawn failure and close() leave zero zombies
+    if os.name != "nt":
+        with open(os.path.join(tpl_dir, "zygote_py.py"), "w", encoding="utf-8") as f:
+            f.write(ns["_ZYGOTE_PY_SOURCE"])
+        zm = ns["_ZygoteManager"](tpl_dir, base_env)
+        zm._spawn_sync()
+        assert zm._proc is not None and zm._proc.poll() is None
+        zm.close()
+        assert_no_zombie_children()
+finally:
+    shutil.rmtree(tpl_dir, ignore_errors=True)
+
+print("CLEANUP_OK")
+`;
+
+    const out = execFileSync(PYTHON_BIN, ['-u', '-c', harness], {
+      encoding: 'utf8',
+      timeout: 20_000,
+    });
+    assert.match(out, /CLEANUP_OK/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('CodeModeDispatcher reaps crashed Python zygote child on respawn with zero zombie children under dispatcher', async () => {
+  if (process.platform !== 'linux') return;
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-zygote-reap-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+  try {
+    await dispatcher.warmup();
+
+    const probe = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 10_000,
+      code: `import os; hi0.result({"ppid": os.getppid()})`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(probe.ok, true, probe.stderrTail);
+    const oldZygotePid = (probe.result as { ppid: number }).ppid;
+    const zygoteStatus = readFileSync(`/proc/${oldZygotePid}/status`, 'utf8');
+    const dispMatch = zygoteStatus.match(/^PPid:\s+(\d+)/m);
+    assert.ok(dispMatch, 'Expected dispatcher PPid in /proc/<zygote>/status');
+    const dispatcherPid = Number(dispMatch[1]);
+
+    // Crash the zygote via SIGKILL and wait for respawn
+    process.kill(oldZygotePid, 'SIGKILL');
+    await new Promise((r) => setTimeout(r, 350));
+
+    const after = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 10_000,
+      code: `import os; hi0.result({"ppid": os.getppid()})`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(after.ok, true, after.stderrTail);
+    assert.notEqual((after.result as { ppid: number }).ppid, oldZygotePid);
+
+    // Verify zero zombie children under the dispatcher process (including oldZygotePid)
+    const zombies: number[] = [];
+    for (const entry of readdirSync('/proc')) {
+      if (!/^\d+$/.test(entry)) continue;
+      try {
+        const status = readFileSync(`/proc/${entry}/status`, 'utf8');
+        const ppidMatch = status.match(/^PPid:\s+(\d+)/m);
+        const stateMatch = status.match(/^State:\s+([A-Z])/m);
+        if (ppidMatch && Number(ppidMatch[1]) === dispatcherPid && stateMatch?.[1] === 'Z') {
+          zombies.push(Number(entry));
+        }
+      } catch {
+        // Process exited concurrently
+      }
+    }
+    assert.deepEqual(
+      zombies,
+      [],
+      `Expected zero zombie children under dispatcher PID ${dispatcherPid} after zygote crash/respawn, found: ${zombies.join(', ')}`,
+    );
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
