@@ -34,6 +34,7 @@ import {
   rememberUserProfileFact,
   resolveAuxiliaryGeminiModels,
   shouldProactivelyRotateEpoch,
+  shouldScheduleBackgroundPreCompaction,
   SqliteDurableWorld,
   syncExternalModelCatalog,
   tokenizeForCjkFts,
@@ -249,7 +250,9 @@ export function createDurableManagedAgentBackend(
 
   let fxDriver!: ManagedFxDriver;
   const preCompactor = new BackgroundPreCompactor({
+    maxAgeMs: 60 * 60 * 1_000,
     guardTimeoutMs: 80,
+    takeReadyTimeoutMs: 150,
   });
 
   const handleDriverEvent = (sessionId: string, payload: ManagedSessionEventPayload): void => {
@@ -525,11 +528,17 @@ export function createDurableManagedAgentBackend(
           hasRemainingActiveTurns,
         });
 
-        // Tier-3 async background pre-compaction between turns when approaching visual/text watermark
+        // Tier-3 async background pre-compaction between turns when approaching any proactive rotation trigger
         if (!isCancelled && !hasRemainingActiveTurns) {
           const fxCtxNow = store.getFxSessionContext(sessionId);
-          const precompactThreshold = fxCtxNow && fxCtxNow.epochImageStepCount > 0 ? 28_000 : 84_000;
-          if (fxCtxNow && fxCtxNow.lastTurnPromptTokens >= precompactThreshold) {
+          if (
+            fxCtxNow &&
+            shouldScheduleBackgroundPreCompaction({
+              epochTurnCount: fxCtxNow.epochTurnCount,
+              lastTurnPromptTokens: fxCtxNow.lastTurnPromptTokens,
+              epochImageStepCount: fxCtxNow.epochImageStepCount,
+            }).schedule
+          ) {
             const rawEpochMsgs = store.listMessagesWithSeqAfter(
               sessionId,
               fxCtxNow.compactedThroughSeq,
@@ -1069,7 +1078,7 @@ export function createDurableManagedAgentBackend(
           mode: compactionMode,
           previousSummary: fxCtx.compactionSummary,
           messages: priorMessages,
-          ...(compactionMode === 'standard'
+          ...(compactionMode === 'standard' && reason !== 'proactive'
             ? {
                 llmSummarize: (prompt) => runAuxiliaryGoogleCompactionSummary(sessionId, prompt),
               }
