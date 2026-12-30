@@ -3607,41 +3607,17 @@ test('ManagedSessionDetailView transitions from null to loaded session and back 
   }
 
   // 2. Real React 19 client transition in Chromium: session={null} -> loaded -> null under one stable key
-  const { existsSync, mkdtempSync, rmSync } = await import('node:fs');
-  const { spawn } = await import('node:child_process');
-  const { createServer: createNetServer } = await import('node:net');
-  const { tmpdir } = await import('node:os');
-  const { join } = await import('node:path');
-  const { createServer: createViteServer } = await import('vite');
+  const {
+    findChromiumBinary,
+    launchHeadlessChromium,
+    startIsolatedViteServer,
+  } = await import('./chromium-harness');
 
-  const chromeBin = [
-    process.env.CHROME_BIN,
-    '/usr/bin/google-chrome',
-    '/usr/bin/google-chrome-stable',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  ].find((p): p is string => Boolean(p) && existsSync(p!));
+  const chromeBin = findChromiumBinary();
 
   if (!chromeBin) {
     return;
   }
-
-  const allocateFreePort = () =>
-    new Promise<number>((res, rej) => {
-      const srv = createNetServer();
-      srv.unref();
-      srv.on('error', rej);
-      srv.listen(0, '127.0.0.1', () => {
-        const addr = srv.address();
-        if (!addr || typeof addr !== 'object') {
-          srv.close(() => rej(new Error('Failed to allocate port')));
-          return;
-        }
-        const { port } = addr;
-        srv.close((err) => (err ? rej(err) : res(port)));
-      });
-    });
 
   const harnessCode = `
 import React, { Component, useState } from 'react';
@@ -3727,13 +3703,9 @@ void setLocale('en', { persist: false, syncStorage: false }).then(() => {
 });
 `;
 
-  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-detail-hooks-test-'));
-  const vitePort = await allocateFreePort();
-  const vite = await createViteServer({
+  const vite = await startIsolatedViteServer({
     root: consoleRoot,
-    cacheDir: resolve(consoleRoot, 'node_modules/.vite-test-detail-hooks'),
-    logLevel: 'silent',
-    server: { port: vitePort, strictPort: false, host: '127.0.0.1' },
+    prefix: 'hi0-vite-detail-hooks-',
     plugins: [
       {
         name: 'detail-hooks-test-harness',
@@ -3763,27 +3735,15 @@ void setLocale('en', { persist: false, syncStorage: false }).then(() => {
     ],
   });
 
-  let chrome: import('node:child_process').ChildProcess | null = null;
+  let chrome: Awaited<ReturnType<typeof launchHeadlessChromium>> | null = null;
   let ws: WebSocket | null = null;
 
   try {
-    await vite.listen();
-    const addr = vite.httpServer?.address();
-    assert.ok(addr && typeof addr === 'object');
-    const cdpPort = await allocateFreePort();
-    chrome = spawn(
-      chromeBin,
-      [
-        '--headless=new',
-        '--no-sandbox',
-        '--disable-gpu',
-        '--disable-dev-shm-usage',
-        `--remote-debugging-port=${cdpPort}`,
-        `--user-data-dir=${userDataDir}`,
-        `http://127.0.0.1:${addr.port}/__detail_hooks__.html`,
-      ],
-      { stdio: 'ignore' },
-    );
+    chrome = await launchHeadlessChromium({
+      chromePath: chromeBin,
+      url: `${vite.baseUrl}/__detail_hooks__.html`,
+      prefix: 'hi0-detail-hooks-test-',
+    });
 
     const waitFor = async <T>(fn: () => Promise<T>, pred: (v: T) => boolean, ms = 20_000): Promise<T> => {
       const start = Date.now();
@@ -3795,21 +3755,7 @@ void setLocale('en', { persist: false, syncStorage: false }).then(() => {
       return fn();
     };
 
-    const targets = await waitFor(
-      async () => {
-        try {
-          const r = await fetch(`http://127.0.0.1:${cdpPort}/json`);
-          return r.ok ? ((await r.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>) : [];
-        } catch {
-          return [];
-        }
-      },
-      (list) => list.some((t) => t.type === 'page' && Boolean(t.webSocketDebuggerUrl)),
-    );
-    const pageTarget = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
-    assert.ok(pageTarget?.webSocketDebuggerUrl);
-
-    ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+    ws = new WebSocket(chrome.pageWebSocketUrl);
     let nextId = 1;
     const pending = new Map<number, { res: (v: unknown) => void; rej: (e: Error) => void }>();
     ws.addEventListener('message', (ev) => {
@@ -3891,24 +3837,8 @@ void setLocale('en', { persist: false, syncStorage: false }).then(() => {
     } catch {
       // Ignore
     }
-    if (chrome) {
-      const exitPromise = new Promise<void>((res) => {
-        chrome!.once('exit', () => res());
-        setTimeout(() => res(), 2000);
-      });
-      try {
-        chrome.kill('SIGKILL');
-      } catch {
-        // Ignore
-      }
-      await exitPromise;
-    }
+    chrome?.cleanup();
     await vite.close();
-    try {
-      rmSync(userDataDir, { recursive: true, force: true });
-    } catch {
-      // Ignore
-    }
   }
 });
 

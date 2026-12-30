@@ -123,7 +123,7 @@ pnpm deadcode:check
 Notes:
 - `pnpm typecheck:only` skips rebuilding core workspace packages when `pnpm build` has already run (matching CI); `pnpm typecheck` and `pnpm test` remain self-contained for standalone local runs.
 - `pnpm design:check` runs the design-system token and ratchet verification standalone (`pnpm test` only runs `@hi0/design-system` unit tests).
-- Set `HI0_WLAND_TEST_CONCURRENCY=2` when running `pnpm test` or `pnpm -r test` (matching Linux, Windows, and scheduled macOS CI) to cap concurrent `@hi0/wland-hub` test processes.
+- Set `HI0_WLAND_TEST_CONCURRENCY=2` and `HI0_CONSOLE_TEST_CONCURRENCY=2` with `pnpm -r --workspace-concurrency=2 test` (matching Linux CI; `HI0_WLAND_TEST_CONCURRENCY=2` also applies on Windows and scheduled macOS CI) to cap concurrent workspace packages, `@hi0/wland-hub` test processes, and `@hi0/space-console` test workers.
 
 ### macOS Native Shell (`apps/mac-shell`)
 
@@ -132,6 +132,16 @@ Run these checks locally on macOS when modifying Swift sources or macOS bundle s
 ```bash
 swift test --package-path apps/mac-shell
 HI0_BUNDLE_RUNTIME=0 pnpm mac:build
+```
+
+### Windows Installer & Bundle Verification
+
+Run these checks locally on Windows when modifying `apps/win-shell/`, `apps/win-installer/`, `plugins/`, or Windows packaging/verification scripts:
+
+```powershell
+pwsh -File scripts/build-win.ps1 -Arch x64
+$env:TARGET_ARCH = 'x64'
+node scripts/verify-release.mjs --require-win --offline
 ```
 
 ### Dead-Code Ratchet (`pnpm deadcode:check`)

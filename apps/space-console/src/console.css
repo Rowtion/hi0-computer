@@ -1615,9 +1615,8 @@
   }
 }
 
-/* System OS Right-Click & Desktop Action Menu (Dark-Locked Material Design 3 Pill Menu) */
+/* System OS Right-Click & Desktop Action Menu (Adaptive Light/Dark Material Design 3 Pill Menu) */
 .hi0-ctx-menu {
-  color-scheme: dark;
   position: relative;
   z-index: var(--z-overlay-popover-portal, 6100);
   min-width: 216px;

@@ -28,6 +28,8 @@ import {
   Badge,
   Button,
   ChromeButton,
+  Dialog,
+  DialogContent,
   DisclosureButton,
   DropdownMenu,
   EmptyState,
@@ -812,6 +814,8 @@ export function ManagedSessionDetailView({
   const [maxStepsDraft, setMaxStepsDraft] = useState('');
   const [maxSpendDraft, setMaxSpendDraft] = useState('');
   const [savingBudget, setSavingBudget] = useState(false);
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [deletingSession, setDeletingSession] = useState(false);
   const composerRef = useRef<HTMLDivElement | null>(null);
   const streamRef = useRef<HTMLDivElement | null>(null);
   const streamEndRef = useRef<HTMLDivElement | null>(null);
@@ -1181,6 +1185,8 @@ export function ManagedSessionDetailView({
 
   return (
     <div className="hi0-msess">
+      <div className="hi0-msess__scroll">
+        <div className="hi0-msess__inner">
       {!compactCompanion ? (
       <header className="hi0-msess__header">
         <div className="hi0-msess__heading">
@@ -1310,7 +1316,7 @@ export function ManagedSessionDetailView({
             size="sm"
             variant="ghost"
             className="hi0-msess__action-delete"
-            onClick={() => void onDeleteSession(session.id)}
+            onClick={() => setDeleteConfirmOpen(true)}
           >
             <Trash2 size={13} aria-hidden="true" />
             <span>{t('activity.managed.deleteAction')}</span>
@@ -1527,8 +1533,11 @@ export function ManagedSessionDetailView({
         ) : null}
         <div ref={streamEndRef} aria-hidden="true" />
       </div>
+        </div>
+      </div>
 
       <div ref={composerRef} className="hi0-msess__composer-dock">
+        <div className="hi0-msess__composer-inner">
         <div
           className="hi0-msess__composer"
           data-drag-active={dragActive ? 'true' : 'false'}
@@ -1766,6 +1775,7 @@ export function ManagedSessionDetailView({
           </>
         )}
         </div>
+        </div>
       </div>
 
       <StepReplayModal
@@ -1775,6 +1785,49 @@ export function ManagedSessionDetailView({
         frames={replayFrames}
         initialIndex={replayStartIndex}
       />
+
+      <Dialog
+        open={deleteConfirmOpen}
+        onOpenChange={(next) => {
+          if (!deletingSession) setDeleteConfirmOpen(next);
+        }}
+      >
+        <DialogContent
+          title={t('activity.managed.deleteConfirmTitle')}
+          description={t('activity.managed.deleteConfirmDesc', { title: displayTitle })}
+          closeLabel={t('common.close')}
+        >
+          <div className="hi0-msess__confirm-actions">
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={deletingSession}
+              onClick={() => setDeleteConfirmOpen(false)}
+            >
+              {t('common.cancel')}
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              disabled={deletingSession}
+              data-action="msess-confirm-delete"
+              onClick={() => {
+                void (async () => {
+                  setDeletingSession(true);
+                  try {
+                    await onDeleteSession(session.id);
+                    setDeleteConfirmOpen(false);
+                  } finally {
+                    setDeletingSession(false);
+                  }
+                })();
+              }}
+            >
+              {t('activity.managed.deleteAction')}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

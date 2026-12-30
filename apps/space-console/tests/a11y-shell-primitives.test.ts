@@ -53,6 +53,17 @@ register(`data:text/javascript;base64,${Buffer.from(assetLoaderSource, 'utf8').t
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const consoleRoot = resolve(__dirname, '..');
 
+const DORMANT_TOOLTIP_HOVER_OPEN_RE =
+  /<div\b[^>]*\bid=\{dormantTipId\}[^>]*\bonPointerEnter=\{scheduleHoverOpen\}[^>]*>/;
+
+function normalizeLineEndings(source: string): string {
+  return source.replace(/\r\n/g, '\n');
+}
+
+function readSourceFile(relPath: string): string {
+  return normalizeLineEndings(readFileSync(resolve(consoleRoot, relPath), 'utf8'));
+}
+
 test('src/ui exports VisuallyHidden, StatusBadge, ToggleButton, and ResourceMeter with proper ARIA semantics', async () => {
   const ui = await import('../src/ui');
   assert.equal(typeof ui.VisuallyHidden, 'function');
@@ -206,29 +217,29 @@ test('DesktopToastLayer assigns role="region" to toast tray', async () => {
 });
 
 test('Shell and feature modules adopt semantic landmarks, roles, and shared primitives', () => {
-  const wlandSrc = readFileSync(resolve(consoleRoot, 'src/WlandStage.tsx'), 'utf8');
+  const wlandSrc = readSourceFile('src/WlandStage.tsx');
   assert.match(wlandSrc, /className="hi0-wland-canvas-host"[\s\S]{0,120}role="region"/);
 
-  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  const appSrc = readSourceFile('src/App.tsx');
   assert.match(appSrc, /useDocumentTitle\(/);
   assert.match(appSrc, /className="hi0-skip-link"/);
   assert.match(appSrc, /<main id="hi0-main-content" className="hi0-hub-offline"/);
   assert.match(appSrc, /<VisuallyHidden as="h1">/);
   assert.match(appSrc, /<StatusBadge[\s\S]{0,120}className="hi0-dock__badge"/);
 
-  const settingsSrc = readFileSync(resolve(consoleRoot, 'src/settings/SettingsModal.tsx'), 'utf8');
+  const settingsSrc = readSourceFile('src/settings/SettingsModal.tsx');
   assert.match(settingsSrc, /<SegmentedControl[\s\S]{0,160}label=\{t\('settings\.general\.language'\)\}/);
 
-  const wallpaperSrc = readFileSync(resolve(consoleRoot, 'src/settings/WallpaperSettingsSection.tsx'), 'utf8');
+  const wallpaperSrc = readSourceFile('src/settings/WallpaperSettingsSection.tsx');
   assert.match(wallpaperSrc, /<ToggleButton[\s\S]{0,120}pressed=\{activeKey === 'custom'\}/);
   assert.match(wallpaperSrc, /<ToggleButton[\s\S]{0,120}pressed=\{isSelected\}/);
 
-  const activitySrc = readFileSync(resolve(consoleRoot, 'src/native-apps/Hi0ActivityApp.tsx'), 'utf8');
+  const activitySrc = readSourceFile('src/native-apps/Hi0ActivityApp.tsx');
   assert.match(activitySrc, /<StatusBadge[\s\S]{0,120}hi0-act-rail__pip/);
 });
 
 test('Desktop shell exposes a single top-level main landmark with dock nav outside main and Activity sheet as a labeled section', async () => {
-  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  const appSrc = readSourceFile('src/App.tsx');
   assert.doesNotMatch(
     appSrc,
     /className="hi0-desktop-root"[\s\S]{0,120}(?:role="main"|aria-label=)/,
@@ -252,7 +263,7 @@ test('Desktop shell exposes a single top-level main landmark with dock nav outsi
     'dock <nav> must render outside the closing </div> of .hi0-desktop-main',
   );
 
-  const activitySrc = readFileSync(resolve(consoleRoot, 'src/native-apps/Hi0ActivityApp.tsx'), 'utf8');
+  const activitySrc = readSourceFile('src/native-apps/Hi0ActivityApp.tsx');
   assert.doesNotMatch(
     activitySrc,
     /<main\b[^>]*className="hi0-act-sheet"/,
@@ -297,7 +308,7 @@ test('NetworkSettingsSection and SettingsModal use semantic h3 headings for sect
     'NetworkSettingsSection must not use a <div> for its section heading',
   );
 
-  const settingsSrc = readFileSync(resolve(consoleRoot, 'src/settings/SettingsModal.tsx'), 'utf8');
+  const settingsSrc = readSourceFile('src/settings/SettingsModal.tsx');
   assert.doesNotMatch(
     settingsSrc,
     /<div\s+className="hi0-macset__section-label"/,
@@ -398,7 +409,7 @@ test('Audited components enforce accessible names, label-in-name, disclosures, t
   ];
 
   for (const rel of auditedFiles) {
-    const src = readFileSync(resolve(consoleRoot, rel), 'utf8');
+    const src = readSourceFile(rel);
     const violations = findAccessibleNameViolations(src);
     assert.deepEqual(
       violations,
@@ -407,55 +418,34 @@ test('Audited components enforce accessible names, label-in-name, disclosures, t
     );
   }
 
-  const byokSrc = readFileSync(
-    resolve(consoleRoot, 'src/onboarding/OnboardingByokBrainForm.tsx'),
-    'utf8',
-  );
+  const byokSrc = readSourceFile('src/onboarding/OnboardingByokBrainForm.tsx');
   assert.match(byokSrc, /<IconButton[\s\S]{0,180}settings\.agent\.oauthDisconnectAria/);
   assert.match(byokSrc, /<PasswordField[\s\S]{0,1400}error=\{saveError \?\? undefined\}/);
 
-  const sessionSrc = readFileSync(
-    resolve(consoleRoot, 'src/managed-agent/ManagedSessionDetailView.tsx'),
-    'utf8',
-  );
+  const sessionSrc = readSourceFile('src/managed-agent/ManagedSessionDetailView.tsx');
   assert.match(sessionSrc, /activity\.historyPanel\.copyStepInputAria/);
   assert.match(sessionSrc, /activity\.historyPanel\.copyStepOutputAria/);
   assert.match(sessionSrc, /<DisclosureButton[\s\S]{0,200}expanded=\{thoughtOpen\}/);
   assert.match(sessionSrc, /managed\.sendFollowupAria/);
 
-  const agentModelsSrc = readFileSync(
-    resolve(consoleRoot, 'src/settings/AgentModelsSettingsSection.tsx'),
-    'utf8',
-  );
+  const agentModelsSrc = readSourceFile('src/settings/AgentModelsSettingsSection.tsx');
   assert.match(
     agentModelsSrc,
     /<(?:Button|IconButton)[\s\S]{0,220}data-action="remove-provider"[\s\S]{0,160}settings\.agent\.removeProviderAria/,
   );
 
-  const popoverSrc = readFileSync(
-    resolve(consoleRoot, 'src/managed-agent/StageModelPopover.tsx'),
-    'utf8',
-  );
+  const popoverSrc = readSourceFile('src/managed-agent/StageModelPopover.tsx');
   assert.match(
     popoverSrc,
     /<DisclosureButton[\s\S]{0,260}managed\.modelPopover\.showMoreModelsAria/,
   );
 
-  const orbSrc = readFileSync(
-    resolve(consoleRoot, 'src/managed-agent/SpiritOrbDock.tsx'),
-    'utf8',
-  );
+  const orbSrc = readSourceFile('src/managed-agent/SpiritOrbDock.tsx');
   assert.match(orbSrc, /id=\{dormantTipId\}[\s\S]{0,120}role="tooltip"/);
-  assert.match(
-    orbSrc,
-    /id=\{dormantTipId\}[\s\S]{0,240}onPointerEnter=\{scheduleHoverOpen\}/,
-  );
+  assert.match(orbSrc, DORMANT_TOOLTIP_HOVER_OPEN_RE);
   assert.match(orbSrc, /className="hi0-spirit-orb-btn"[\s\S]{0,260}aria-describedby=/);
 
-  const managedStageCss = readFileSync(
-    resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
-    'utf8',
-  );
+  const managedStageCss = readSourceFile('src/managed-agent/managed-stage.css');
   assert.match(
     managedStageCss,
     /\.hi0-spirit-dock__hover-tip\s*\{[^}]*pointer-events:\s*auto;/,
@@ -474,20 +464,33 @@ test('Audited components enforce accessible names, label-in-name, disclosures, t
     );
   }
 
-  const modelSysSrc = readFileSync(
-    resolve(consoleRoot, 'src/onboarding/OnboardingModelSystemStep.tsx'),
-    'utf8',
-  );
+  const modelSysSrc = readSourceFile('src/onboarding/OnboardingModelSystemStep.tsx');
   assert.match(modelSysSrc, /<PasswordField[\s\S]{0,1400}error=\{submitError \?\? undefined\}/);
 
-  const onboardingSrc = readFileSync(
-    resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'),
-    'utf8',
-  );
+  const onboardingSrc = readSourceFile('src/onboarding/Hi0Onboarding.tsx');
   assert.match(
     onboardingSrc,
     /<PasswordField[\s\S]{0,1400}error=\{voiceKeyError \?\? undefined\}/,
   );
+});
+
+test('SpiritOrbDock dormant tooltip assertion passes on both LF and CRLF inputs and stays scoped to the opening div tag', () => {
+  const lfSource = readSourceFile('src/managed-agent/SpiritOrbDock.tsx');
+  const crlfSource = lfSource.replace(/\n/g, '\r\n');
+
+  assert.ok(crlfSource.includes('\r\n'), 'Expected CRLF test fixture to contain CRLF newlines');
+  assert.equal(normalizeLineEndings(crlfSource), lfSource);
+
+  for (const source of [lfSource, crlfSource, normalizeLineEndings(crlfSource)]) {
+    assert.match(source, DORMANT_TOOLTIP_HOVER_OPEN_RE);
+  }
+
+  const splitTagFixture = [
+    '<div id={dormantTipId} role="tooltip">',
+    '</div>',
+    '<div onPointerEnter={scheduleHoverOpen}></div>',
+  ].join('\r\n');
+  assert.doesNotMatch(normalizeLineEndings(splitTagFixture), DORMANT_TOOLTIP_HOVER_OPEN_RE);
 });
 
 test('Button accessibleContext renders VisuallyHidden outside labelSlot without leaking DOM props', async () => {

@@ -15,7 +15,6 @@ import type { LiveWorkspaceOutput } from '../types/activity';
 export function projectUnifiedOutputs(
   outputs: readonly LiveWorkspaceOutput[],
   artifacts: readonly ArtifactSummaryItem[],
-  ownerFallback: string,
 ): readonly LiveWorkspaceOutput[] {
   const activeArtifacts = artifacts.filter((art) => !art.archived);
   if (activeArtifacts.length === 0) return outputs;
@@ -53,7 +52,8 @@ export function projectUnifiedOutputs(
       createdAtMs: art.createdAt || art.updatedAt,
       isDirectory: false,
       previewPath: buildAuthenticatedArtifactThumbUrl(art) ?? undefined,
-      ownerDisplayName: matchedHtml?.ownerDisplayName || ownerFallback,
+      ownerUserId: matchedHtml?.ownerUserId,
+      ownerDisplayName: matchedHtml?.ownerDisplayName,
       ownerColor: matchedHtml?.ownerColor,
     });
   }

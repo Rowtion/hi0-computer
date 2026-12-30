@@ -233,9 +233,9 @@ export function Hi0ActivityApp({
   const managed = useManagedAgent(true);
   const artifacts = useArtifactsList();
   const unifiedOutputsCount = useMemo(() => {
-    const unified = projectUnifiedOutputs(recentOutputs, artifacts, t('outputs.ownerFallback'));
+    const unified = projectUnifiedOutputs(recentOutputs, artifacts);
     return unified.filter((o) => !o.isDirectory).length;
-  }, [artifacts, recentOutputs, t]);
+  }, [artifacts, recentOutputs]);
 
   const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
   const [managedViewId, setManagedViewId] = useState<string | null>(() => initialManagedSessionId);

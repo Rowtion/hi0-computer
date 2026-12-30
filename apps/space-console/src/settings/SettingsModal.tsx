@@ -44,6 +44,7 @@ import { Hi0ComputerMark } from '../components/Hi0BootLogo';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { canSystemWindowHandleEscape, SystemWindow } from '../components/SystemWindow';
 import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
+import { renderMarkdownDocument } from '../native-apps/editor-render';
 import { RollingNumber } from '../agent-island/MotionPrimitives';
 import { useActionFeedback } from '../lib/action-feedback';
 import { formatUserError } from '../lib/error-format';
@@ -1642,7 +1643,9 @@ export function SettingsModal({
                   {/* Open Source Licenses */}
                   {currentRoute === 'general/licenses' ? (
                     <div className="hi0-macset__group hi0-macset__notice-card">
-                      <pre className="hi0-macset__notice-pre">{thirdPartyNotices}</pre>
+                      <div className="hi0-md-view hi0-macset__notice-pre">
+                        {renderMarkdownDocument(thirdPartyNotices)}
+                      </div>
                     </div>
                   ) : null}
 

@@ -637,11 +637,14 @@ test('P1-4: TOML quoted segment removal, Codex HTTP->stdio install upgrade, dual
     assert.equal(v1AfterUninstall.mcpServers.hi0, undefined);
 
     const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
-    const claudeManifest = JSON.parse(
-      readFileSync(join(repoRoot, 'plugins', 'claude-desktop', 'manifest.json'), 'utf8'),
-    ) as {
+    const rootPkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8')) as { version: string };
+
+    const claudeRaw = readFileSync(join(repoRoot, 'plugins', 'claude-desktop', 'manifest.json'), 'utf8');
+    const claudeManifest = JSON.parse(claudeRaw) as {
+      version: string;
       server: { mcp_config: { platform_overrides: { win32: { command: string; args: string[] } } } };
     };
+    assert.equal(claudeManifest.version, rootPkg.version);
     assert.equal(
       claudeManifest.server.mcp_config.platform_overrides.win32.command,
       '${ProgramFiles}\\Hi0\\runtime\\node.exe',
@@ -650,19 +653,51 @@ test('P1-4: TOML quoted segment removal, Codex HTTP->stdio install upgrade, dual
       '${ProgramFiles}\\Hi0\\runtime\\packages\\mcp-server\\dist\\stdio.js',
     ]);
 
-    const agyWin = JSON.parse(
-      readFileSync(join(repoRoot, 'plugins', 'antigravity', 'mcp.win32.json'), 'utf8'),
-    ) as { mcpServers: { hi0: { command: string; args: string[] } } };
+    const agyWinRaw = readFileSync(join(repoRoot, 'plugins', 'antigravity', 'mcp.win32.json'), 'utf8');
+    const agyWin = JSON.parse(agyWinRaw) as { mcpServers: { hi0: { command: string; args: string[] } } };
     assert.equal(agyWin.mcpServers.hi0.command, '${ProgramFiles}\\Hi0\\runtime\\node.exe');
     assert.deepEqual(agyWin.mcpServers.hi0.args, [
       '${ProgramFiles}\\Hi0\\runtime\\packages\\mcp-server\\dist\\stdio.js',
     ]);
+    const agyPlugin = JSON.parse(readFileSync(join(repoRoot, 'plugins', 'antigravity', 'plugin.json'), 'utf8')) as {
+      version: string;
+    };
+    assert.equal(agyPlugin.version, rootPkg.version);
 
-    const codexWin = JSON.parse(
-      readFileSync(join(repoRoot, 'plugins', 'codex', '.mcp.win32.json'), 'utf8'),
-    ) as { mcpServers: { hi0: { command: string; args: string[]; tool_timeout_sec?: number } } };
+    const codexWinRaw = readFileSync(join(repoRoot, 'plugins', 'codex', '.mcp.win32.json'), 'utf8');
+    const codexWin = JSON.parse(codexWinRaw) as {
+      mcpServers: { hi0: { command: string; args: string[]; tool_timeout_sec?: number } };
+    };
     assert.equal(codexWin.mcpServers.hi0.command, '${ProgramFiles}\\Hi0\\runtime\\node.exe');
+    assert.deepEqual(codexWin.mcpServers.hi0.args, [
+      '${ProgramFiles}\\Hi0\\runtime\\packages\\mcp-server\\dist\\stdio.js',
+    ]);
     assert.equal(codexWin.mcpServers.hi0.tool_timeout_sec, 300);
+    const codexPlugin = JSON.parse(
+      readFileSync(join(repoRoot, 'plugins', 'codex', '.codex-plugin', 'plugin.json'), 'utf8'),
+    ) as { version: string };
+    assert.equal(codexPlugin.version, rootPkg.version);
+
+    // Verify build-time staging replacement (${ProgramFiles}\\Hi0 -> C:\\Program Files\\Hi0)
+    // and Inno Setup custom-path rewrite (C:\\Program Files\\Hi0 -> D:\\Custom Path\\Hi0)
+    // both produce valid JSON with zero ${...} placeholders.
+    for (const rawTemplate of [claudeRaw, agyWinRaw, codexWinRaw]) {
+      const staged = rawTemplate.replaceAll('${ProgramFiles}\\\\Hi0', 'C:\\\\Program Files\\\\Hi0');
+      assert.equal(/\$\{[^}]+\}/.test(staged), false);
+      const stagedParsed = JSON.parse(staged);
+      const stagedWin =
+        stagedParsed?.server?.mcp_config?.platform_overrides?.win32 ?? stagedParsed?.mcpServers?.hi0;
+      assert.equal(stagedWin.command, 'C:\\Program Files\\Hi0\\runtime\\node.exe');
+      assert.deepEqual(stagedWin.args, ['C:\\Program Files\\Hi0\\runtime\\packages\\mcp-server\\dist\\stdio.js']);
+
+      const customInstalled = staged.replaceAll('C:\\\\Program Files\\\\Hi0', 'D:\\\\Custom Path\\\\Hi0');
+      assert.equal(/\$\{[^}]+\}/.test(customInstalled), false);
+      const customParsed = JSON.parse(customInstalled);
+      const customWin =
+        customParsed?.server?.mcp_config?.platform_overrides?.win32 ?? customParsed?.mcpServers?.hi0;
+      assert.equal(customWin.command, 'D:\\Custom Path\\Hi0\\runtime\\node.exe');
+      assert.deepEqual(customWin.args, ['D:\\Custom Path\\Hi0\\runtime\\packages\\mcp-server\\dist\\stdio.js']);
+    }
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

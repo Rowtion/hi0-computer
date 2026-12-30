@@ -12,7 +12,8 @@
   "workspaces": {
     "apps/space-console": {
       "entry": [
-        "public/worklets/*.js"
+        "public/worklets/*.js",
+        "tests/*.test.ts"
       ],
       "ignore": [
         "src/components/liquid-glass/**"

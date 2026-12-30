@@ -1,3 +1,10 @@
+# Standardize text checkouts to LF across platforms (including Windows runners with core.autocrlf=true)
+* text=auto eol=lf
+
 # Preserve LF line endings for Linux container runtime scripts and shell helpers across Windows checkouts
 container/** text eol=lf
 *.sh text eol=lf
+
+# Use CRLF for Windows batch scripts
+*.bat text eol=crlf
+*.cmd text eol=crlf

@@ -1,29 +1,16 @@
 import assert from 'node:assert/strict';
-import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createServer as createViteServer } from 'vite';
+import {
+  findChromiumBinary,
+  launchHeadlessChromium,
+  startIsolatedViteServer,
+} from './chromium-harness';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const consoleRoot = resolve(__dirname, '..');
-
-function findChromeBinary(): string | null {
-  const candidates = [
-    process.env.CHROME_BIN,
-    '/usr/bin/google-chrome',
-    '/usr/bin/google-chrome-stable',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  ].filter((p): p is string => Boolean(p));
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return null;
-}
 
 class SimpleCdpClient {
   private ws: WebSocket;
@@ -250,7 +237,7 @@ test('DialogContent exposes shared portal container context used by DropdownMenu
 });
 
 test('ExternalAgentAccessRow dropdown portals inside DialogContent with keyboard, pointer, Escape, aria-hidden, and forced-colors compliance in Chromium', async (t) => {
-  const chromeBin = findChromeBinary();
+  const chromeBin = findChromiumBinary();
   if (!chromeBin) {
     t.skip('No Chrome/Chromium binary available on this host');
     return;
@@ -393,18 +380,11 @@ function SettingsDropdownHarness() {
 createRoot(document.getElementById('root')).render(<SettingsDropdownHarness />);
 `;
 
-  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-dropdown-portal-test-'));
-  const vite = await createViteServer({
+  const vite = await startIsolatedViteServer({
     root: consoleRoot,
-    cacheDir: resolve(consoleRoot, 'node_modules/.vite-test-dropdown-portal'),
-    logLevel: 'silent',
+    prefix: 'hi0-vite-dropdown-portal-',
     optimizeDeps: {
       entries: ['index.html', 'src/ui/index.tsx'],
-    },
-    server: {
-      port: 41500 + Math.floor(Math.random() * 4000),
-      strictPort: false,
-      host: '127.0.0.1',
     },
     plugins: [
       {
@@ -434,48 +414,20 @@ createRoot(document.getElementById('root')).render(<SettingsDropdownHarness />);
     ],
   });
 
-  let chrome: ChildProcess | null = null;
+  let chrome: Awaited<ReturnType<typeof launchHeadlessChromium>> | null = null;
   let cdp: SimpleCdpClient | null = null;
 
   try {
-    await vite.listen();
-    const addr = vite.httpServer?.address();
-    assert.ok(addr && typeof addr === 'object');
-    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    const baseUrl = vite.baseUrl;
 
-    const cdpPort = 39600 + Math.floor(Math.random() * 1000);
-    chrome = spawn(
-      chromeBin,
-      [
-        '--headless=new',
-        '--no-sandbox',
-        '--disable-gpu',
-        '--disable-dev-shm-usage',
-        '--window-size=1100,820',
-        `--remote-debugging-port=${cdpPort}`,
-        `--user-data-dir=${userDataDir}`,
-        `${baseUrl}/__dropdown_portal_test__.html`,
-      ],
-      { stdio: 'ignore' },
-    );
+    chrome = await launchHeadlessChromium({
+      chromePath: chromeBin,
+      windowSize: '1100,820',
+      url: `${baseUrl}/__dropdown_portal_test__.html`,
+      prefix: 'hi0-dropdown-portal-test-',
+    });
 
-    const targets = await waitFor(
-      async () => {
-        try {
-          const r = await fetch(`http://127.0.0.1:${cdpPort}/json`);
-          if (!r.ok) return [];
-          return (await r.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
-        } catch {
-          return [];
-        }
-      },
-      (list) => list.some((item) => item.type === 'page' && Boolean(item.webSocketDebuggerUrl)),
-      10_000,
-    );
-    const pageTarget = targets.find((item) => item.type === 'page' && item.webSocketDebuggerUrl);
-    assert.ok(pageTarget?.webSocketDebuggerUrl, 'Chrome page CDP target should be available');
-
-    cdp = await SimpleCdpClient.connect(pageTarget.webSocketDebuggerUrl);
+    cdp = await SimpleCdpClient.connect(chrome.pageWebSocketUrl);
     await cdp.send('Runtime.enable');
     await cdp.send('Page.enable');
 
@@ -750,17 +702,7 @@ createRoot(document.getElementById('root')).render(<SettingsDropdownHarness />);
     await verifyRouteFlow('mcp', 3);
   } finally {
     cdp?.close();
-    if (chrome && !chrome.killed) {
-      chrome.kill('SIGKILL');
-    }
+    chrome?.cleanup();
     await vite.close();
-    for (let attempt = 0; attempt < 5; attempt++) {
-      try {
-        rmSync(userDataDir, { recursive: true, force: true });
-        break;
-      } catch {
-        await new Promise((r) => setTimeout(r, 80));
-      }
-    }
   }
 });
