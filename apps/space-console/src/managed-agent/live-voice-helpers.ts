@@ -798,7 +798,7 @@ export interface UseLiveDuplexVoiceResult {
     mission?: string,
   ) => boolean;
   launchBootstrapMission: (instruction: string, label?: string) => boolean;
-  completeBootstrap: () => void;
+  completeBootstrap: (opts?: { userTranscript?: string }) => void;
   bootstrapSignal: LiveVoiceBootstrapSignal;
   silentMode: boolean;
 }
