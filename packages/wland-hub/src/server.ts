@@ -2725,19 +2725,33 @@ export async function createHubServer(options: HubServerOptions = {}) {
     sendJson,
   });
 
-  const connectorSubsystem = createConnectorSubsystem({
-    dataDir: options.baseDataDir,
-    getWorkspaceDir: () => currentSpaceState.spaceDir || options.workspaceDir,
-    captureStagePhoto: async () => {
-      if (arbiter.guardMcpTool('ui_screenshot')) {
-        return null;
-      }
-      return (await shadow?.screenshotPng(undefined, { scale: 1 }).catch(() => null))?.png ?? null;
-    },
-    autoConnectSlackOnBoot: Boolean(options.baseDataDir),
-    autoConnectTelegramOnBoot: Boolean(options.baseDataDir),
-    ...options.connectorOptions,
-  });
+  let connectorSubsystem: ReturnType<typeof createConnectorSubsystem>;
+  let connectorStartupDegraded = false;
+  try {
+    connectorSubsystem = createConnectorSubsystem({
+      dataDir: options.baseDataDir,
+      deferLoad: true,
+      getWorkspaceDir: () => currentSpaceState.spaceDir || options.workspaceDir,
+      captureStagePhoto: async () => {
+        if (arbiter.guardMcpTool('ui_screenshot')) {
+          return null;
+        }
+        return (await shadow?.screenshotPng(undefined, { scale: 1 }).catch(() => null))?.png ?? null;
+      },
+      autoConnectSlackOnBoot: Boolean(options.baseDataDir),
+      autoConnectTelegramOnBoot: Boolean(options.baseDataDir),
+      ...options.connectorOptions,
+    });
+  } catch (err) {
+    connectorStartupDegraded = true;
+    recordDegradedStartup('connectors', err);
+    connectorSubsystem = createConnectorSubsystem({
+      getWorkspaceDir: () => currentSpaceState.spaceDir || options.workspaceDir,
+      autoConnectSlackOnBoot: false,
+      autoConnectTelegramOnBoot: false,
+    });
+    connectorSubsystem.vault.recordInitError(err, { fatal: true });
+  }
   connectorSubsystemRef = connectorSubsystem;
 
   const systemControlDeps: Hi0SystemControlDeps = {
@@ -6123,6 +6137,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
   const addr = httpServer.address();
   actualPort = typeof addr === 'object' && addr ? addr.port : port;
+
+  if (!connectorStartupDegraded) {
+    void connectorSubsystem.warmupAsync().catch((err) => {
+      recordDegradedStartup('connectors', err);
+    });
+  }
 
   if (shadow) {
     // Route ShadowCompositor through DisplayMux with per-process secret token so external clients cannot spoof __hi0_shadow__.

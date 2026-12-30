@@ -10,6 +10,7 @@ import {
   hardenVaultDirectory,
   hardenVaultFile,
   loadOrCreateProtectedMasterKey,
+  WindowsVaultProtectionError,
   type WindowsVaultProtectionRuntime,
   writeAtomicSecure,
 } from '../windows-vault-protection.js';
@@ -139,6 +140,12 @@ interface PersistedVaultEnvelope {
   sealedTelegram?: AesGcmSealedBox | null;
 }
 
+export interface ConnectorVaultInitError {
+  code: string;
+  message: string;
+  at: number;
+}
+
 export interface HostConnectorVaultOptions {
   /** Host data directory (`<dataDir>/connectors/vault.enc.json`). If omitted, operates strictly in memory. */
   dataDir?: string;
@@ -146,6 +153,11 @@ export interface HostConnectorVaultOptions {
   masterKey?: Buffer | string;
   /** Optional Windows vault protection runtime overrides for deterministic cross-platform testing. */
   vaultProtection?: WindowsVaultProtectionRuntime;
+  /**
+   * When true, skips synchronous disk loading in the constructor even if `vault.enc.json` exists.
+   * Call `loadFromDiskIfNeeded()` or `warmupAsync()` after HTTP listen to unseal persisted state.
+   */
+  deferLoad?: boolean;
 }
 
 const VAULT_AAD_PREFIX = 'hi0-connector-vault:v1:';
@@ -411,7 +423,12 @@ export class HostConnectorVault {
   private readonly vaultFilePath: string | null;
   private readonly keyFilePath: string | null;
   private readonly vaultProtection?: WindowsVaultProtectionRuntime;
-  private readonly masterKey: Buffer;
+  private readonly explicitMasterKey?: Buffer | string;
+  private masterKey: Buffer | null = null;
+  private diskLoaded = false;
+  private initError: ConnectorVaultInitError | null = null;
+  private fatalInitError: Error | null = null;
+  private warmupPromise: Promise<boolean> | null = null;
 
   private metadata: PersistedConnectorSnapshot = {
     github: createDefaultGitHubStatus(),
@@ -438,10 +455,15 @@ export class HostConnectorVault {
 
   constructor(options: HostConnectorVaultOptions = {}) {
     this.vaultProtection = options.vaultProtection;
+    if (options.masterKey !== undefined) {
+      if (typeof options.masterKey === 'string' && !options.masterKey.trim()) {
+        throw new Error('Explicit masterKey cannot be empty.');
+      }
+      this.explicitMasterKey = options.masterKey;
+    }
+
     if (options.dataDir && options.dataDir.trim()) {
       const dir = join(resolve(options.dataDir), 'connectors');
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
-      hardenVaultDirectory(dir, this.vaultProtection);
       this.connectorsDir = dir;
       this.vaultFilePath = join(dir, 'vault.enc.json');
       this.keyFilePath = join(dir, 'vault.key');
@@ -449,10 +471,15 @@ export class HostConnectorVault {
       this.connectorsDir = null;
       this.vaultFilePath = null;
       this.keyFilePath = null;
+      this.diskLoaded = true;
     }
 
-    this.masterKey = this.resolveOrCreateMasterKey(options.masterKey);
-    this.loadFromDisk();
+    if (!options.deferLoad && this.vaultFilePath) {
+      if (existsSync(this.vaultFilePath)) {
+        this.loadFromDisk();
+      }
+      this.diskLoaded = true;
+    }
   }
 
   getVaultPaths(): {
@@ -465,6 +492,108 @@ export class HostConnectorVault {
       vaultFilePath: this.vaultFilePath,
       keyFilePath: this.keyFilePath,
     };
+  }
+
+  isLoaded(): boolean {
+    return this.diskLoaded;
+  }
+
+  getInitError(): ConnectorVaultInitError | null {
+    return this.initError ? { ...this.initError } : null;
+  }
+
+  recordInitError(err: unknown, options?: { fatal?: boolean }): ConnectorVaultInitError {
+    const rawMsg = err instanceof Error ? err.message : String(err ?? 'Unknown vault initialization error');
+    const code =
+      err instanceof WindowsVaultProtectionError
+        ? 'CONNECTOR_VAULT_UNAVAILABLE'
+        : 'CONNECTOR_VAULT_INIT_FAILED';
+    const entry: ConnectorVaultInitError = {
+      code,
+      message: redactSecretText(rawMsg.trim() || 'Connector vault initialization failed'),
+      at: Date.now(),
+    };
+    this.initError = entry;
+    if (options?.fatal) {
+      this.fatalInitError =
+        err instanceof Error
+          ? err
+          : new Error(entry.message);
+    }
+    return { ...entry };
+  }
+
+  /**
+   * Loads persisted connector vault data from disk if `vault.enc.json` exists and has not been loaded yet.
+   * Performs zero directory creation, ACL hardening, or DPAPI calls when no persisted vault file exists.
+   */
+  loadFromDiskIfNeeded(): boolean {
+    if (this.fatalInitError) {
+      throw this.fatalInitError;
+    }
+    if (this.diskLoaded) {
+      return Boolean(this.vaultFilePath && existsSync(this.vaultFilePath));
+    }
+    if (!this.vaultFilePath || !existsSync(this.vaultFilePath)) {
+      this.diskLoaded = true;
+      this.initError = null;
+      return false;
+    }
+    try {
+      this.loadFromDisk();
+      this.diskLoaded = true;
+      this.initError = null;
+      return true;
+    } catch (err) {
+      this.recordInitError(err);
+      throw err;
+    }
+  }
+
+  /**
+   * Asynchronously loads a persisted connector vault after yielding to the event loop so
+   * HTTP server bind/readiness is never blocked.
+   */
+  warmupAsync(): Promise<boolean> {
+    if (this.warmupPromise) {
+      return this.warmupPromise;
+    }
+    this.warmupPromise = new Promise<boolean>((resolvePromise, rejectPromise) => {
+      setImmediate(() => {
+        try {
+          resolvePromise(this.loadFromDiskIfNeeded());
+        } catch (err) {
+          this.warmupPromise = null;
+          rejectPromise(err);
+        }
+      });
+    });
+    return this.warmupPromise;
+  }
+
+  private ensureMasterKey(): Buffer {
+    if (this.masterKey) {
+      return this.masterKey;
+    }
+    const key = this.resolveOrCreateMasterKey(this.explicitMasterKey);
+    this.masterKey = key;
+    return key;
+  }
+
+  private prepareForWrite(): void {
+    if (this.fatalInitError) {
+      throw this.fatalInitError;
+    }
+    if (!this.diskLoaded) {
+      this.loadFromDiskIfNeeded();
+    }
+    try {
+      this.ensureMasterKey();
+      this.initError = null;
+    } catch (err) {
+      this.recordInitError(err);
+      throw err;
+    }
   }
 
   private resolveOrCreateMasterKey(explicitKey?: Buffer | string): Buffer {
@@ -494,7 +623,7 @@ export class HostConnectorVault {
 
   private sealBox(plaintextJson: string, aad: Buffer): AesGcmSealedBox {
     const iv = randomBytes(12);
-    const cipher = createCipheriv('aes-256-gcm', this.masterKey, iv);
+    const cipher = createCipheriv('aes-256-gcm', this.ensureMasterKey(), iv);
     cipher.setAAD(aad);
     const plaintext = Buffer.from(plaintextJson, 'utf8');
     const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
@@ -514,7 +643,7 @@ export class HostConnectorVault {
     const iv = Buffer.from(sealed.iv, 'base64');
     const tag = Buffer.from(sealed.tag, 'base64');
     const ciphertext = Buffer.from(sealed.ciphertext, 'base64');
-    const decipher = createDecipheriv('aes-256-gcm', this.masterKey, iv);
+    const decipher = createDecipheriv('aes-256-gcm', this.ensureMasterKey(), iv);
     decipher.setAAD(aad);
     decipher.setAuthTag(tag);
     try {
@@ -772,6 +901,7 @@ export class HostConnectorVault {
     if (!pem.includes('PRIVATE KEY-----')) {
       throw new Error('Valid PEM RSA private key is required.');
     }
+    this.prepareForWrite();
     const now = Date.now();
     const gitAuthor = buildBotGitAuthor(input.appId, cleanSlug);
     const allowedRepos =
@@ -836,6 +966,7 @@ export class HostConnectorVault {
       >
     >,
   ): GitHubConnectorPublicStatus {
+    this.prepareForWrite();
     const cur = this.metadata.github;
     this.metadata.github = {
       ...cur,
@@ -877,6 +1008,7 @@ export class HostConnectorVault {
   }
 
   disconnectGitHub(): GitHubConnectorPublicStatus {
+    this.prepareForWrite();
     this.runtimeHealth.github = createDefaultRuntimeHealth();
     this.secrets.github = null;
     this.metadata.github = createDefaultGitHubStatus();
@@ -905,6 +1037,7 @@ export class HostConnectorVault {
     if (!xoxbToken.startsWith('xoxb-')) {
       throw new Error('Slack Bot token must start with "xoxb-".');
     }
+    this.prepareForWrite();
     const now = Date.now();
     const rawLabel = input.identityLabel?.trim() || this.metadata.slack.identityLabel || '@Hi0';
     const identityLabel = rawLabel.startsWith('@') ? rawLabel : `@${rawLabel}`;
@@ -944,6 +1077,7 @@ export class HostConnectorVault {
       >
     >,
   ): SlackConnectorPublicStatus {
+    this.prepareForWrite();
     const cur = this.metadata.slack;
     const nextLabel =
       patch.identityLabel !== undefined && patch.identityLabel
@@ -971,6 +1105,7 @@ export class HostConnectorVault {
   }
 
   disconnectSlack(): SlackConnectorPublicStatus {
+    this.prepareForWrite();
     this.runtimeSlackSocketConnected = false;
     this.runtimeHealth.slack = createDefaultRuntimeHealth();
     this.secrets.slack = null;
@@ -1004,6 +1139,7 @@ export class HostConnectorVault {
       throw new Error('Telegram botUsername is required.');
     }
 
+    this.prepareForWrite();
     const now = Date.now();
     this.telegramSecrets = { botToken };
     this.metadata.telegram = {
@@ -1042,6 +1178,7 @@ export class HostConnectorVault {
       >
     >,
   ): TelegramConnectorPublicStatus {
+    this.prepareForWrite();
     const cur = this.metadata.telegram;
     const cleanUsername =
       patch.botUsername !== undefined
@@ -1078,6 +1215,7 @@ export class HostConnectorVault {
   }
 
   disconnectTelegram(): TelegramConnectorPublicStatus {
+    this.prepareForWrite();
     this.runtimeTelegramPollingActive = false;
     this.runtimeTelegramPairingExpiresAt = null;
     this.runtimeHealth.telegram = createDefaultRuntimeHealth();
@@ -1092,6 +1230,7 @@ export class HostConnectorVault {
   }
 
   updateApprovalPolicy(patch: Partial<ConnectorApprovalPolicy>): ConnectorApprovalPolicy {
+    this.prepareForWrite();
     this.metadata.policy = {
       ...this.metadata.policy,
       ...(typeof patch.requireApprovalForMergePr === 'boolean'
@@ -1148,6 +1287,7 @@ export class HostConnectorVault {
    * prompt the user to reconnect credentials.
    */
   restoreNonSecretMetadata(raw: Partial<PersistedConnectorSnapshot> | null | undefined): ConnectorPublicSnapshot {
+    this.prepareForWrite();
     const rawMeta = raw && typeof raw === 'object' ? raw : {};
     const ghRaw =
       rawMeta.github && typeof rawMeta.github === 'object'

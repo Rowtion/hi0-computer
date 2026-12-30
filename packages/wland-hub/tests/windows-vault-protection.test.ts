@@ -482,17 +482,25 @@ test('Vaults fail closed when Windows DPAPI sealing fails and never write plaint
     assert.equal(existsSync(join(geminiDir, 'vault', 'gemini-key.master.key')), false);
     assert.equal(existsSync(join(geminiDir, 'vault', 'gemini-key.enc.json')), false);
 
-    // HostConnectorVault fails closed with WindowsVaultProtectionError and writes no key file
+    // HostConnectorVault defers init on empty dir, fails closed with WindowsVaultProtectionError on write, and writes no key file
     const connectorDir = join(root, 'connector');
+    const connectorVault = new HostConnectorVault({
+      dataDir: connectorDir,
+      vaultProtection: failing.runtime,
+    });
+    assert.equal(existsSync(join(connectorDir, 'connectors', 'vault.key')), false);
     assert.throws(
       () =>
-        new HostConnectorVault({
-          dataDir: connectorDir,
-          vaultProtection: failing.runtime,
+        connectorVault.setTelegramConnection({
+          botUsername: 'hi0_fail_closed_bot',
+          botId: 42,
+          secrets: { botToken: '123456:FAIL-CLOSED-TELEGRAM-TOKEN' },
         }),
       (err: unknown) => err instanceof WindowsVaultProtectionError && err.operation === 'dpapi-protect',
     );
     assert.equal(existsSync(join(connectorDir, 'connectors', 'vault.key')), false);
+    assert.equal(existsSync(join(connectorDir, 'connectors', 'vault.enc.json')), false);
+    assert.equal(connectorVault.getPublicSnapshot().telegram.connected, false);
 
     // Loading a DPAPI-sealed key on non-Windows fails closed with unsupported-platform
     const sealedDir = join(root, 'cross-platform');
@@ -577,6 +585,261 @@ test('Explicit masterKey and HI0_VAULT_MASTER_KEY bypass DPAPI keyfile creation 
     } else {
       process.env.HI0_VAULT_MASTER_KEY = prevEnv;
     }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('HI0_SECRET_VAULT_HELPER routes Windows DPAPI protect/unprotect through native Hi0.exe without spawning PowerShell', () => {
+  const dpapi = makeFakeDpapiTransform('native-helper-user');
+  const helperPath = 'C:\\Program Files\\Hi0\\Hi0.exe';
+  const helperCalls: RecordedSubprocessCall[] = [];
+  const powershellCalls: RecordedSubprocessCall[] = [];
+
+  const mockExecFileSync = ((
+    file: string,
+    args?: readonly string[],
+    execOptions?: Record<string, unknown>,
+  ) => {
+    const record: RecordedSubprocessCall = {
+      file,
+      args: args ? [...args] : [],
+      options: execOptions,
+    };
+    if (file === helperPath) {
+      helperCalls.push(record);
+      const action = record.args[1];
+      const inputB64 = typeof execOptions?.input === 'string' ? execOptions.input.trim() : '';
+      const inputBytes = Buffer.from(inputB64, 'base64');
+      if (action === 'protect') {
+        return dpapi.protect(inputBytes).toString('base64');
+      }
+      if (action === 'unprotect') {
+        return dpapi.unprotect(inputBytes).toString('base64');
+      }
+      throw Object.assign(new Error('unsupported action'), { status: 1 });
+    }
+    if (file.toLowerCase().endsWith('powershell.exe')) {
+      powershellCalls.push(record);
+      throw new Error('powershell.exe must not be invoked when HI0_SECRET_VAULT_HELPER succeeds');
+    }
+    throw new Error(`Unexpected subprocess invocation: ${file}`);
+  }) as unknown as typeof execFileSync;
+
+  const runtime: WindowsVaultProtectionRuntime = {
+    platform: 'win32',
+    env: {
+      SystemRoot: 'C:\\Windows',
+      HI0_SECRET_VAULT_HELPER: helperPath,
+    },
+    execFileSync: mockExecFileSync,
+  };
+
+  const masterKey = randomBytes(32);
+  const rawB64 = masterKey.toString('base64');
+  const rawHex = masterKey.toString('hex');
+
+  const sealed = protectWithWindowsDpapi(masterKey, runtime);
+  assert.equal(sealed.equals(masterKey), false);
+  const unsealed = unprotectWithWindowsDpapi(sealed, runtime);
+  assert.deepEqual(unsealed, masterKey);
+
+  assert.equal(powershellCalls.length, 0);
+  assert.equal(helperCalls.length, 2);
+  assert.deepEqual(helperCalls[0]!.args, ['--hi0-vault', 'protect', '--stdin']);
+  assert.deepEqual(helperCalls[1]!.args, ['--hi0-vault', 'unprotect', '--stdin']);
+  for (const call of helperCalls) {
+    assert.equal(call.options?.windowsHide, true);
+    const joined = call.args.join(' ');
+    assert.equal(joined.includes(rawB64), false);
+    assert.equal(joined.includes(rawHex), false);
+  }
+  assert.equal(helperCalls[0]!.options?.input, rawB64);
+  assert.equal(helperCalls[1]!.options?.input, sealed.toString('base64'));
+});
+
+test('Windows DPAPI falls back to PowerShell on older Hi0.exe version skew and fails closed if both fail', () => {
+  const dpapi = makeFakeDpapiTransform('fallback-user');
+  const helperPath = 'C:\\Program Files\\Hi0\\Hi0.exe';
+  const helperCalls: RecordedSubprocessCall[] = [];
+  const powershellCalls: RecordedSubprocessCall[] = [];
+  let failPowerShell = false;
+
+  const mockExecFileSync = ((
+    file: string,
+    args?: readonly string[],
+    execOptions?: Record<string, unknown>,
+  ) => {
+    const record: RecordedSubprocessCall = {
+      file,
+      args: args ? [...args] : [],
+      options: execOptions,
+    };
+    if (file === helperPath) {
+      helperCalls.push(record);
+      // Simulate older Hi0.exe returning exit code 1 for unknown `protect`/`unprotect` action
+      throw Object.assign(new Error('Command failed with exit code 1'), {
+        status: 1,
+        stderr: '',
+      });
+    }
+    if (file.toLowerCase().endsWith('powershell.exe')) {
+      powershellCalls.push(record);
+      if (failPowerShell) {
+        throw Object.assign(new Error('Add-Type blocked by ConstrainedLanguage mode'), {
+          status: 1,
+          stderr: 'Cannot add type in ConstrainedLanguage mode',
+        });
+      }
+      const script = record.args[record.args.length - 1] ?? '';
+      const inputB64 = typeof execOptions?.input === 'string' ? execOptions.input.trim() : '';
+      const inputBytes = Buffer.from(inputB64, 'base64');
+      return script.includes('::Protect(')
+        ? dpapi.protect(inputBytes).toString('base64')
+        : dpapi.unprotect(inputBytes).toString('base64');
+    }
+    throw new Error(`Unexpected subprocess invocation: ${file}`);
+  }) as unknown as typeof execFileSync;
+
+  const runtime: WindowsVaultProtectionRuntime = {
+    platform: 'win32',
+    env: {
+      SystemRoot: 'C:\\Windows',
+      HI0_SECRET_VAULT_HELPER: helperPath,
+    },
+    execFileSync: mockExecFileSync,
+  };
+
+  const masterKey = randomBytes(32);
+  const sealed = protectWithWindowsDpapi(masterKey, runtime);
+  const unsealed = unprotectWithWindowsDpapi(sealed, runtime);
+  assert.deepEqual(unsealed, masterKey);
+  assert.equal(helperCalls.length, 2);
+  assert.equal(powershellCalls.length, 2);
+
+  // If both native helper and PowerShell fail, must fail closed and never leak raw key material
+  failPowerShell = true;
+  assert.throws(
+    () => protectWithWindowsDpapi(masterKey, runtime),
+    (err: unknown) => {
+      assert.ok(err instanceof WindowsVaultProtectionError);
+      assert.equal(err.operation, 'dpapi-protect');
+      assert.equal(err.message.includes(masterKey.toString('base64')), false);
+      assert.equal(err.message.includes(masterKey.toString('hex')), false);
+      assert.ok(err.message.includes('native helper:'));
+      assert.ok(err.message.includes('powershell fallback:'));
+      return true;
+    },
+  );
+});
+
+test('HostConnectorVault defers directory hardening, key creation, and disk loading until write or warmupAsync', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-win-lazy-connector-vault-'));
+  const helperPath = 'C:\\Program Files\\Hi0\\Hi0.exe';
+  const dpapi = makeFakeDpapiTransform('lazy-user');
+  const calls: RecordedSubprocessCall[] = [];
+
+  const mockExecFileSync = ((
+    file: string,
+    args?: readonly string[],
+    execOptions?: Record<string, unknown>,
+  ) => {
+    const record: RecordedSubprocessCall = {
+      file,
+      args: args ? [...args] : [],
+      options: execOptions,
+    };
+    calls.push(record);
+    const lower = file.toLowerCase();
+    if (lower.endsWith('whoami.exe')) {
+      return `"WORKSTATION\\User","${TEST_USER_SID}"\r\n`;
+    }
+    if (lower.endsWith('icacls.exe')) {
+      return 'Successfully processed 1 files; Failed processing 0 files\r\n';
+    }
+    if (file === helperPath) {
+      const action = record.args[1];
+      const inputB64 = typeof execOptions?.input === 'string' ? execOptions.input.trim() : '';
+      const inputBytes = Buffer.from(inputB64, 'base64');
+      return action === 'protect'
+        ? dpapi.protect(inputBytes).toString('base64')
+        : dpapi.unprotect(inputBytes).toString('base64');
+    }
+    throw new Error(`Unexpected subprocess invocation: ${file}`);
+  }) as unknown as typeof execFileSync;
+
+  const runtime: WindowsVaultProtectionRuntime = {
+    platform: 'win32',
+    env: {
+      SystemRoot: 'C:\\Windows',
+      HI0_SECRET_VAULT_HELPER: helperPath,
+    },
+    execFileSync: mockExecFileSync,
+  };
+
+  try {
+    // 1. Empty dataDir: constructor spawns ZERO subprocesses and creates no directory or key file
+    const vault1 = new HostConnectorVault({
+      dataDir: root,
+      vaultProtection: runtime,
+      deferLoad: true,
+    });
+    assert.equal(calls.length, 0);
+    assert.equal(existsSync(join(root, 'connectors')), false);
+    assert.equal(vault1.isLoaded(), false);
+
+    // warmupAsync on empty dir still spawns ZERO subprocesses
+    const loadedEmpty = await vault1.warmupAsync();
+    assert.equal(loadedEmpty, false);
+    assert.equal(vault1.isLoaded(), true);
+    assert.equal(calls.length, 0);
+    assert.equal(existsSync(join(root, 'connectors')), false);
+
+    // 2. First write triggers lazy init using native Hi0.exe helper (never PowerShell)
+    vault1.setTelegramConnection({
+      botId: 101,
+      botUsername: 'hi0_lazy_bot',
+      secrets: { botToken: '101010:LAZY-INIT-BOT-TOKEN-1234567890' },
+    });
+    assert.equal(existsSync(join(root, 'connectors', 'vault.key')), true);
+    assert.equal(existsSync(join(root, 'connectors', 'vault.enc.json')), true);
+    assert.equal(
+      isDpapiSealedMasterKey(readFileSync(join(root, 'connectors', 'vault.key'), 'utf8')),
+      true,
+    );
+    assert.equal(
+      calls.some((c) => c.file.toLowerCase().endsWith('powershell.exe')),
+      false,
+    );
+    assert.equal(
+      calls.some((c) => c.file === helperPath && c.args[1] === 'protect'),
+      true,
+    );
+
+    // 3. Reloading with deferLoad: true performs zero subprocesses in constructor until warmupAsync()
+    calls.length = 0;
+    const vault2 = new HostConnectorVault({
+      dataDir: root,
+      vaultProtection: runtime,
+      deferLoad: true,
+    });
+    assert.equal(calls.length, 0);
+    assert.equal(vault2.isLoaded(), false);
+    assert.equal(vault2.getPublicSnapshot().telegram.connected, false);
+
+    const loadedPersisted = await vault2.warmupAsync();
+    assert.equal(loadedPersisted, true);
+    assert.equal(vault2.isLoaded(), true);
+    assert.equal(vault2.getPublicSnapshot().telegram.connected, true);
+    assert.equal(vault2.getTelegramSecrets()?.botToken, '101010:LAZY-INIT-BOT-TOKEN-1234567890');
+    assert.equal(
+      calls.some((c) => c.file === helperPath && c.args[1] === 'unprotect'),
+      true,
+    );
+    assert.equal(
+      calls.some((c) => c.file.toLowerCase().endsWith('powershell.exe')),
+      false,
+    );
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
