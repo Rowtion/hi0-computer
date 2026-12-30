@@ -720,3 +720,112 @@ export const InertLayer = forwardRef<HTMLElement, InertLayerProps>(function Iner
     </Component>
   );
 });
+
+function isDisclosureTargetFocusable(el: HTMLElement | null): el is HTMLElement {
+  if (!el) return false;
+  if ('isConnected' in el && el.isConnected === false) return false;
+  if (el.hidden) return false;
+  if (el.getAttribute?.('aria-hidden') === 'true') return false;
+  if (el.hasAttribute?.('inert') || (el as HTMLElement & { inert?: boolean }).inert) return false;
+  if (typeof el.closest === 'function' && el.closest('[inert], [aria-hidden="true"]')) return false;
+  return true;
+}
+
+interface UseDisclosureFocusHandoffOptions {
+  /** Whether the disclosure panel is currently open and mounted. */
+  open: boolean;
+  /** Ref to the disclosure trigger element (remounted on close when using AnimatePresence). */
+  triggerRef: RefObject<HTMLElement | null>;
+  /** Ref to the expanded disclosure panel element. */
+  panelRef: RefObject<HTMLElement | null>;
+  /**
+   * When false, suppresses restoring focus to `triggerRef` on close (e.g. when the disclosure
+   * host is hidden or receded behind a modal). Defaults to `true`.
+   */
+  canRestore?: boolean;
+}
+
+interface UseDisclosureFocusHandoffResult {
+  /**
+   * Arms focus restoration for the next open -> closed transition.
+   * Call this only on user-initiated restoring closes (e.g. Escape or Close button).
+   */
+  requestRestoreFocus: () => void;
+}
+
+/**
+ * Coordinates keyboard focus handoff across disclosure expand/collapse transitions
+ * (including `AnimatePresence` mount/unmount swaps). Moves focus into `panelRef` on open
+ * and restores focus to `triggerRef` on close only when `requestRestoreFocus()` was called
+ * and `canRestore` is true.
+ */
+export function useDisclosureFocusHandoff({
+  open,
+  triggerRef,
+  panelRef,
+  canRestore = true,
+}: UseDisclosureFocusHandoffOptions): UseDisclosureFocusHandoffResult {
+  const prevOpenRef = useRef(open);
+  const shouldRestoreRef = useRef(false);
+
+  const requestRestoreFocus = useCallback(() => {
+    shouldRestoreRef.current = true;
+  }, []);
+
+  useIsomorphicLayoutEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
+
+    if (wasOpen === open) {
+      if (!canRestore) {
+        shouldRestoreRef.current = false;
+      }
+      return;
+    }
+
+    let cancelled = false;
+    let rafId: number | null = null;
+    let remainingFrames = 6;
+
+    const tryFocusRef = (ref: RefObject<HTMLElement | null>): boolean => {
+      const target = ref.current;
+      if (!isDisclosureTargetFocusable(target)) return false;
+      focusFallbackTarget(target);
+      return true;
+    };
+
+    const scheduleFocus = (ref: RefObject<HTMLElement | null>) => {
+      if (tryFocusRef(ref)) return;
+      if (typeof requestAnimationFrame !== 'function') return;
+      const tick = () => {
+        if (cancelled) return;
+        if (tryFocusRef(ref)) return;
+        remainingFrames -= 1;
+        if (remainingFrames > 0) {
+          rafId = requestAnimationFrame(tick);
+        }
+      };
+      rafId = requestAnimationFrame(tick);
+    };
+
+    if (open) {
+      shouldRestoreRef.current = false;
+      scheduleFocus(panelRef);
+    } else {
+      const restore = shouldRestoreRef.current && canRestore;
+      shouldRestoreRef.current = false;
+      if (restore) {
+        scheduleFocus(triggerRef);
+      }
+    }
+
+    return () => {
+      cancelled = true;
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+      }
+    };
+  }, [open, canRestore, panelRef, triggerRef]);
+
+  return { requestRestoreFocus };
+}

@@ -11,7 +11,7 @@
       "rawButtons": 6
     },
     "apps/space-console/src/agent-island/ActivityTimeline.tsx": {
-      "rawButtons": 8,
+      "rawButtons": 6,
       "tsxColors": 17
     },
     "apps/space-console/src/agent-island/MotionPrimitives.tsx": {
