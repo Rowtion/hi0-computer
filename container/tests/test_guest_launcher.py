@@ -1,5 +1,7 @@
+import contextlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -238,6 +240,242 @@ Exec={py_bin}
             missing = guest_launcher.uninstall_app("demo-gui")
             self.assertFalse(missing["ok"])
             self.assertEqual(missing.get("status"), 404)
+
+    def _spawn_session_leader_with_child(
+        self,
+        *,
+        leader_ignore_term: bool = False,
+        child_ignore_term: bool = False,
+    ) -> tuple[subprocess.Popen[bytes], int]:
+        """Spawn a start_new_session leader process with a sleeping child in the same pgrp."""
+        import time
+
+        child_pid_file = os.path.join(
+            self.tmp.name,
+            f"child-{int(leader_ignore_term)}-{int(child_ignore_term)}-{time.monotonic_ns()}.pid",
+        )
+        child_code = (
+            "import signal, time\n"
+            + (
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                if child_ignore_term
+                else ""
+            )
+            + "time.sleep(60)\n"
+        )
+        leader_code = (
+            "import signal, subprocess, sys, time\n"
+            + (
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                if leader_ignore_term
+                else ""
+            )
+            + "child = subprocess.Popen([sys.executable, '-c', sys.argv[2]])\n"
+            + "with open(sys.argv[1], 'w', encoding='utf-8') as f:\n"
+            + "    f.write(str(child.pid))\n"
+            + "time.sleep(60)\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", leader_code, child_pid_file, child_code],
+            start_new_session=True,
+        )
+        deadline = time.monotonic() + 5.0
+        child_pid: int | None = None
+        while time.monotonic() < deadline:
+            if os.path.isfile(child_pid_file):
+                with open(child_pid_file, encoding="utf-8") as f:
+                    raw = f.read().strip()
+                if raw.isdigit():
+                    child_pid = int(raw)
+                    break
+            time.sleep(0.02)
+        if child_pid is None:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=2.0)
+            self.fail("Timed out waiting for spawned child PID")
+        return proc, child_pid
+
+    def _assert_pid_not_alive(self, pid: int, timeout: float = 2.0) -> None:
+        import time
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            except PermissionError:
+                pass
+            stat_path = f"/proc/{pid}/stat"
+            if os.path.isfile(stat_path):
+                try:
+                    with open(stat_path, encoding="utf-8") as f:
+                        stat_txt = f.read()
+                    rparen = stat_txt.rfind(")")
+                    if rparen != -1 and stat_txt[rparen + 2 : rparen + 3] == "Z":
+                        return
+                except OSError:
+                    return
+            time.sleep(0.02)
+        self.fail(f"Process {pid} is still alive after uninstall teardown")
+
+    def test_uninstall_terminates_running_app_process_group_with_sigterm(self) -> None:
+        import hi0_app
+
+        user_root = os.path.join(self.tmp.name, "hi0-user-apps-term")
+        script = os.path.join(self.tmp.name, "term_app.py")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write("#!/usr/bin/env python3\nprint('term')\n")
+        reg = hi0_app.register_native_app(
+            name="Term App", exec_spec=script, root=user_root
+        )
+        self.assertTrue(reg["ok"], reg)
+
+        proc, child_pid = self._spawn_session_leader_with_child()
+        try:
+            guest_launcher.PROCESSES["term-app"] = proc
+            with mock.patch.object(guest_launcher, "USER_APPS_DIR", user_root):
+                rm = guest_launcher.uninstall_app("term-app")
+            self.assertTrue(rm["ok"], rm)
+            self.assertIsNotNone(proc.poll())
+            self._assert_pid_not_alive(child_pid)
+            self.assertNotIn("term-app", guest_launcher.PROCESSES)
+            self.assertEqual(guest_launcher.RETIRED_PROCS, [])
+            self.assertFalse(os.path.exists(reg["desktopPath"]))
+        finally:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                proc.wait(timeout=2.0)
+
+    def test_uninstall_escalates_to_sigkill_when_process_group_ignores_sigterm(
+        self,
+    ) -> None:
+        import hi0_app
+
+        user_root = os.path.join(self.tmp.name, "hi0-user-apps-kill")
+        script = os.path.join(self.tmp.name, "kill_app.py")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write("#!/usr/bin/env python3\nprint('kill')\n")
+        reg = hi0_app.register_native_app(
+            name="Kill App", exec_spec=script, root=user_root
+        )
+        self.assertTrue(reg["ok"], reg)
+
+        proc, child_pid = self._spawn_session_leader_with_child(
+            leader_ignore_term=True,
+            child_ignore_term=True,
+        )
+        try:
+            guest_launcher.PROCESSES["kill-app"] = proc
+            with (
+                mock.patch.object(guest_launcher, "USER_APPS_DIR", user_root),
+                mock.patch.object(guest_launcher, "_UNINSTALL_STOP_GRACE_SEC", 0.2),
+            ):
+                rm = guest_launcher.uninstall_app("kill-app")
+            self.assertTrue(rm["ok"], rm)
+            self.assertEqual(proc.poll(), -signal.SIGKILL)
+            self._assert_pid_not_alive(child_pid)
+            self.assertEqual(guest_launcher.RETIRED_PROCS, [])
+            self.assertFalse(os.path.exists(reg["desktopPath"]))
+        finally:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                proc.wait(timeout=2.0)
+
+    def test_uninstall_sigkills_surviving_child_after_leader_exits_on_sigterm(
+        self,
+    ) -> None:
+        import hi0_app
+
+        user_root = os.path.join(self.tmp.name, "hi0-user-apps-child-kill")
+        script = os.path.join(self.tmp.name, "orphan_child_app.py")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write("#!/usr/bin/env python3\nprint('orphan')\n")
+        reg = hi0_app.register_native_app(
+            name="Orphan Child App", exec_spec=script, root=user_root
+        )
+        self.assertTrue(reg["ok"], reg)
+
+        proc, child_pid = self._spawn_session_leader_with_child(
+            leader_ignore_term=False,
+            child_ignore_term=True,
+        )
+        try:
+            guest_launcher.PROCESSES["orphan-child-app"] = proc
+            with (
+                mock.patch.object(guest_launcher, "USER_APPS_DIR", user_root),
+                mock.patch.object(guest_launcher, "_UNINSTALL_STOP_GRACE_SEC", 0.2),
+            ):
+                rm = guest_launcher.uninstall_app("orphan-child-app")
+            self.assertTrue(rm["ok"], rm)
+            self.assertEqual(proc.poll(), -signal.SIGTERM)
+            self._assert_pid_not_alive(child_pid)
+            self.assertEqual(guest_launcher.RETIRED_PROCS, [])
+        finally:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                proc.wait(timeout=2.0)
+
+    def test_uninstall_tracks_unexited_proc_in_retired_procs_and_guards_pgrp(
+        self,
+    ) -> None:
+        import hi0_app
+
+        user_root = os.path.join(self.tmp.name, "hi0-user-apps-retired")
+        script = os.path.join(self.tmp.name, "stubborn_app.py")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write("#!/usr/bin/env python3\nprint('stubborn')\n")
+        reg = hi0_app.register_native_app(
+            name="Stubborn App", exec_spec=script, root=user_root
+        )
+        self.assertTrue(reg["ok"], reg)
+
+        events: list[str] = []
+
+        class _StubbornProc:
+            pid = os.getpid()
+
+            def poll(self) -> None:
+                return None
+
+            def terminate(self) -> None:
+                events.append("terminate")
+
+            def kill(self) -> None:
+                events.append("kill")
+
+            def wait(self, timeout: float | None = None) -> int:
+                events.append(f"wait:{timeout}")
+                raise subprocess.TimeoutExpired(cmd="stubborn", timeout=timeout or 0.0)
+
+        stub_proc = _StubbornProc()
+        guest_launcher.PROCESSES["stubborn-app"] = stub_proc
+        orig_remove = hi0_app.remove_user_app
+
+        def _tracked_remove(app_id: str, *, root: str | None = None) -> dict:
+            events.append("remove_user_app")
+            return orig_remove(app_id, root=root)
+
+        with (
+            mock.patch.object(guest_launcher, "USER_APPS_DIR", user_root),
+            mock.patch.object(guest_launcher, "_UNINSTALL_STOP_GRACE_SEC", 0.2),
+            mock.patch.object(os, "killpg") as mock_killpg,
+            mock.patch.object(hi0_app, "remove_user_app", side_effect=_tracked_remove),
+        ):
+            rm = guest_launcher.uninstall_app("stubborn-app")
+
+        self.assertTrue(rm["ok"], rm)
+        mock_killpg.assert_not_called()
+        self.assertIn(stub_proc, guest_launcher.RETIRED_PROCS)
+        self.assertNotIn("stubborn-app", guest_launcher.PROCESSES)
+        self.assertEqual(
+            events,
+            ["terminate", "wait:0.2", "kill", "wait:1.0", "remove_user_app"],
+        )
 
     def test_builtin_launch_flags_and_removed_legacy_apps(self) -> None:
         # Only `foot` is built in

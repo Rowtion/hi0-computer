@@ -1862,6 +1862,84 @@ def launch_app(app: str, args: list[str] | None = None) -> dict:
     return {"ok": True, "app": app, "pid": proc.pid, "alreadyRunning": False}
 
 
+_UNINSTALL_STOP_GRACE_SEC = 3.0
+
+
+def _process_group_alive(pgid: int) -> bool:
+    """Return True if any process remains in the given POSIX process group."""
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _terminate_process_group(
+    proc, grace_sec: float = _UNINSTALL_STOP_GRACE_SEC
+) -> None:
+    """Stop an app process group with SIGTERM, escalating to SIGKILL on timeout."""
+    if proc is None or proc.poll() is not None:
+        return
+
+    import subprocess
+
+    pgid: int | None = None
+    pid = getattr(proc, "pid", None)
+    if isinstance(pid, int) and pid > 0 and hasattr(os, "killpg"):
+        with contextlib.suppress(OSError):
+            resolved = os.getpgid(pid)
+            if resolved > 0 and resolved != os.getpgrp():
+                pgid = resolved
+
+    if pgid is not None:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            with contextlib.suppress(OSError):
+                proc.terminate()
+    else:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+
+    grace = max(0.0, grace_sec)
+    deadline = time.monotonic() + grace
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        proc.wait(timeout=grace)
+
+    if pgid is not None and proc.poll() is not None:
+        while _process_group_alive(pgid):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.05, remaining))
+
+    leader_alive = proc.poll() is None
+    group_alive = pgid is not None and _process_group_alive(pgid)
+    if leader_alive or group_alive:
+        if pgid is not None:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                if proc.poll() is None:
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+        elif leader_alive:
+            with contextlib.suppress(OSError):
+                proc.kill()
+
+        if proc.poll() is None:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                proc.wait(timeout=1.0)
+
+
 def uninstall_app(app_id: str) -> dict:
     """Safely remove a user-installed app under /opt/hi0-apps/user via hi0_app.remove_user_app."""
     clean_id = (app_id or "").strip()
@@ -1880,11 +1958,10 @@ def uninstall_app(app_id: str) -> dict:
         with PROC_LOCK:
             proc = PROCESSES.pop(clean_id, None)
         if proc is not None and proc.poll() is None:
-            import subprocess
-
-            with contextlib.suppress(OSError, subprocess.SubprocessError):
-                proc.terminate()
-                proc.wait(timeout=3.0)
+            _terminate_process_group(proc, grace_sec=_UNINSTALL_STOP_GRACE_SEC)
+            if proc.poll() is None:
+                with PROC_LOCK:
+                    RETIRED_PROCS.append(proc)
 
         res = hi0_app.remove_user_app(clean_id, root=USER_APPS_DIR)
         if not res.get("ok"):
