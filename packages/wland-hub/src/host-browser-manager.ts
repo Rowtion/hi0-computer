@@ -2580,6 +2580,8 @@ export class HostBrowserManager {
       captureScreenshot?: boolean;
       captureFrames?: number;
       frameDelayMs?: number;
+      measureFps?: boolean;
+      screenshotFormat?: 'jpeg' | 'png';
       actions?: ReadonlyArray<{
         type: 'eval' | 'click' | 'type' | 'wait';
         selector?: string;
@@ -2607,6 +2609,7 @@ export class HostBrowserManager {
     const width = Math.max(320, Math.min(2560, Math.round(options?.width ?? 1280)));
     const height = Math.max(320, Math.min(1800, Math.round(options?.height ?? 800)));
     const theme = options?.theme;
+    const measureFps = options?.measureFps !== false;
 
     interface InspectEvalResult {
       readyState: string;
@@ -2727,6 +2730,26 @@ export class HostBrowserManager {
                 }
                 return nonBlank;
               };
+              if (!${measureFps ? 'true' : 'false'}) {
+                if (typeof requestAnimationFrame === 'function') {
+                  requestAnimationFrame(() => {
+                    resolve({
+                      ...domMetrics,
+                      canvasCount: canvases.length,
+                      nonBlankCanvasCount: sampleCanvases(),
+                      ...capFields,
+                    });
+                  });
+                } else {
+                  resolve({
+                    ...domMetrics,
+                    canvasCount: canvases.length,
+                    nonBlankCanvasCount: sampleCanvases(),
+                    ...capFields,
+                  });
+                }
+                return;
+              }
               const t0 = performance.now();
               let frames = 0;
               let done = false;
@@ -3079,6 +3102,11 @@ export class HostBrowserManager {
             ? Math.max(60, Math.min(2_000, Math.round(options.frameDelayMs)))
             : 250;
 
+        const screenshotFormat: 'jpeg' | 'png' =
+          options?.screenshotFormat === 'png' ? 'png' : 'jpeg';
+        const screenshotMimeType: 'image/jpeg' | 'image/png' =
+          screenshotFormat === 'png' ? 'image/png' : 'image/jpeg';
+
         let screenshotBase64: string | undefined;
         const extraScreenshotsBase64: string[] = [];
         for (let shotIdx = 0; shotIdx < totalShots; shotIdx += 1) {
@@ -3087,10 +3115,16 @@ export class HostBrowserManager {
           }
           const cap = (await this.sendRaw(
             'Page.captureScreenshot',
-            {
-              format: 'png',
-              fromSurface: true,
-            },
+            screenshotFormat === 'jpeg'
+              ? {
+                  format: 'jpeg',
+                  quality: 82,
+                  fromSurface: true,
+                }
+              : {
+                  format: 'png',
+                  fromSurface: true,
+                },
             sessionId,
             2_500,
           ).catch(() => null)) as { data?: string } | null;
@@ -3159,6 +3193,9 @@ export class HostBrowserManager {
               }
             : {}),
           ...(screenshotBase64 ? { screenshotBase64 } : {}),
+          ...(screenshotBase64 || extraScreenshotsBase64.length > 0
+            ? { screenshotMimeType }
+            : {}),
           ...(extraScreenshotsBase64.length > 0 ? { extraScreenshotsBase64 } : {}),
           ...(actionResults.length > 0 ? { actionResults } : {}),
           ...(reasons.length > 0 ? { reason: reasons.join('; ') } : {}),

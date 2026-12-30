@@ -985,3 +985,40 @@ test('POST /api/artifacts/<id>/restore enforces canControl, validates input, ret
     rmSync(spaceDir, { recursive: true, force: true });
   }
 });
+
+test('ArtifactStore.writeThumbnailAsync persists thumbnails asynchronously, validates inputs, and clears on new version publish', async () => {
+  const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-art-thumb-async-'));
+  try {
+    const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
+    const pub = store.publish({
+      title: 'Async Cover Test',
+      html: '<html><body><h1>v1</h1></body></html>',
+    });
+    const id = pub.artifact.id;
+
+    assert.equal(store.hasThumbnail(id), false);
+    assert.equal(await store.writeThumbnailAsync(id, Buffer.alloc(0)), false);
+    assert.equal(await store.writeThumbnailAsync(id, Buffer.alloc(1024 * 1024 + 1, 1)), false);
+    assert.equal(
+      await store.writeThumbnailAsync('aaaaaaaaaaaaaaaaaaaaaaaaaa', Buffer.from([0xff, 0xd8, 0xff])),
+      false,
+    );
+
+    const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+    assert.equal(await store.writeThumbnailAsync(id, fakeJpeg), true);
+    assert.equal(store.hasThumbnail(id), true);
+    const read = store.readThumbnail(id);
+    assert.ok(read);
+    assert.deepEqual(read.data, fakeJpeg);
+
+    // Publishing v2 invalidates stale v1 cover thumbnail
+    store.publish({
+      id,
+      html: '<html><body><h1>v2</h1></body></html>',
+    });
+    assert.equal(store.hasThumbnail(id), false);
+    assert.equal(store.readThumbnail(id), null);
+  } finally {
+    rmSync(spaceDir, { recursive: true, force: true });
+  }
+});
