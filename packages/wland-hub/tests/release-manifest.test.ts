@@ -395,34 +395,43 @@ test('release and CI workflows share reusable verify-gates workflow and package-
   assert.match(verifyGatesWorkflow, /^on:\r?\n  workflow_call:/m);
   assert.match(verifyGatesWorkflow, /^permissions:\r?\n  contents: read/m);
 
-  const lintInfraMatch = verifyGatesWorkflow.match(/^  lint-infra:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
-  assert.ok(lintInfraMatch, 'expected lint-infra job in verify-gates.yml');
-  assert.match(lintInfraMatch[1], /^\s+runs-on:\s*ubuntu-latest/m);
-  assert.match(lintInfraMatch[1], /shellcheck --/);
-  assert.match(lintInfraMatch[1], /hadolint container\/Containerfile/);
-  assert.match(lintInfraMatch[1], /actionlint -shellcheck/);
-
-  const staticChecksMatch = verifyGatesWorkflow.match(/^  static-checks:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
-  assert.ok(staticChecksMatch, 'expected static-checks job in verify-gates.yml');
-  assert.match(staticChecksMatch[1], /^\s+runs-on:\s*ubuntu-latest/m);
-  assert.match(staticChecksMatch[1], /run:\s*pnpm install --frozen-lockfile/);
-  assert.match(staticChecksMatch[1], /run:\s*pnpm build/);
-  assert.match(staticChecksMatch[1], /run:\s*pnpm typecheck:only/);
-  assert.match(staticChecksMatch[1], /run:\s*pnpm verify:release --offline/);
-  assert.match(staticChecksMatch[1], /run:\s*pnpm design:check/);
-  assert.match(staticChecksMatch[1], /run:\s*pnpm deadcode:check/);
-  assert.match(staticChecksMatch[1], /uvx ruff==0\.17\.6 check container/);
-  assert.match(staticChecksMatch[1], /uvx ruff==0\.17\.6 format --check container/);
-  assert.match(staticChecksMatch[1], /uvx mypy==2\.4\.1 container/);
-  assert.match(staticChecksMatch[1], /unittest discover -s container\/tests -v/);
+  const jobsSectionMatch = verifyGatesWorkflow.match(/^jobs:\r?\n([\s\S]*)$/m);
+  assert.ok(jobsSectionMatch, 'expected jobs section in verify-gates.yml');
+  const jobIds = Array.from(jobsSectionMatch[1].matchAll(/^  ([a-zA-Z0-9_-]+):$/gm), (m) => m[1]);
+  assert.deepEqual(jobIds, ['verify-linux'], 'expected verify-gates.yml to define exactly one consolidated verify-linux job');
 
   const verifyLinuxMatch = verifyGatesWorkflow.match(/^  verify-linux:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
   assert.ok(verifyLinuxMatch, 'expected verify-linux job in verify-gates.yml');
-  assert.match(verifyLinuxMatch[1], /^\s+runs-on:\s*ubuntu-latest/m);
-  assert.match(verifyLinuxMatch[1], /sudo sysctl -w kernel\.apparmor_restrict_unprivileged_userns=0 \|\| true/);
-  assert.match(verifyLinuxMatch[1], /HI0_WLAND_TEST_CONCURRENCY:\s*['"]2['"]/);
-  assert.match(verifyLinuxMatch[1], /HI0_CONSOLE_TEST_CONCURRENCY:\s*['"]2['"]/);
-  assert.match(verifyLinuxMatch[1], /run:\s*pnpm -r --workspace-concurrency=2 test/);
+  const verifyLinuxJob = verifyLinuxMatch[1];
+  assert.match(verifyLinuxJob, /^\s+runs-on:\s*ubuntu-latest/m);
+  assert.match(verifyLinuxJob, /^\s+timeout-minutes:\s*30/m);
+  assert.match(verifyLinuxJob, /shellcheck --/);
+  assert.match(verifyLinuxJob, /hadolint container\/Containerfile/);
+  assert.match(verifyLinuxJob, /actionlint -shellcheck/);
+  assert.equal((verifyLinuxJob.match(/run:\s*pnpm install --frozen-lockfile/g) ?? []).length, 1);
+  assert.equal((verifyLinuxJob.match(/run:\s*pnpm build/g) ?? []).length, 1);
+  assert.match(verifyLinuxJob, /run:\s*pnpm typecheck:only/);
+  assert.match(verifyLinuxJob, /run:\s*pnpm verify:release --offline/);
+  assert.match(verifyLinuxJob, /run:\s*pnpm design:check/);
+  assert.match(verifyLinuxJob, /run:\s*pnpm deadcode:check/);
+  assert.match(verifyLinuxJob, /uvx ruff==0\.17\.6 check container/);
+  assert.match(verifyLinuxJob, /uvx ruff==0\.17\.6 format --check container/);
+  assert.match(verifyLinuxJob, /uvx mypy==2\.4\.1 container/);
+  assert.match(verifyLinuxJob, /unittest discover -s container\/tests -v/);
+  assert.match(verifyLinuxJob, /sudo sysctl -w kernel\.apparmor_restrict_unprivileged_userns=0 \|\| true/);
+  assert.match(verifyLinuxJob, /HI0_WLAND_TEST_CONCURRENCY:\s*['"]2['"]/);
+  assert.match(verifyLinuxJob, /HI0_CONSOLE_TEST_CONCURRENCY:\s*['"]2['"]/);
+  assert.match(verifyLinuxJob, /run:\s*pnpm -r --workspace-concurrency=2 test/);
+
+  const actionlintIdx = verifyLinuxJob.indexOf('actionlint -shellcheck');
+  const installIdx = verifyLinuxJob.indexOf('run: pnpm install --frozen-lockfile');
+  const buildIdx = verifyLinuxJob.indexOf('run: pnpm build');
+  const typecheckIdx = verifyLinuxJob.indexOf('run: pnpm typecheck:only');
+  const testIdx = verifyLinuxJob.indexOf('run: pnpm -r --workspace-concurrency=2 test');
+  assert.ok(
+    actionlintIdx > 0 && installIdx > actionlintIdx && buildIdx > installIdx && typecheckIdx > buildIdx && testIdx > typecheckIdx,
+    'expected infra linters before pnpm install/build, followed by static checks and bounded pnpm -r test',
+  );
 
   const releaseVerifyMatch = releaseWorkflow.match(/^  verify-gates:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
   assert.ok(releaseVerifyMatch, 'expected verify-gates job in release.yml');
