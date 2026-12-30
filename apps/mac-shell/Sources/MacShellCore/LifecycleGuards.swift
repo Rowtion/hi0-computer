@@ -153,10 +153,6 @@ public struct HubStopCoordinator {
         activeStopID != nil
     }
 
-    public var inFlightBridgeGeneration: UInt64? {
-        activeStopBridgeGeneration
-    }
-
     /// Advances and returns the new stdout bridge generation when installing a new Hub bridge.
     @discardableResult
     public mutating func nextBridgeGeneration() -> UInt64 {

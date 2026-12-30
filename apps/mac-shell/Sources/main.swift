@@ -270,9 +270,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         comps?.queryItems = [URLQueryItem(name: "sessionToken", value: hubSessionToken)]
         return comps?.url ?? hubURL
     }
-    private var hubBrowserAuthURL: URL {
-        hubAuthURL
-    }
     private let hubSessionToken: String
     private let hasExternalSessionToken: Bool
     private var shellOwnsHub = false
@@ -2075,29 +2072,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private func processHubStdoutLine(_ lineData: Data, logHandle: FileHandle?) {
         if let line = String(data: lineData, encoding: .utf8) {
             let trimmed = line.hasSuffix("\r") ? String(line.dropLast()) : line
-            if trimmed.hasPrefix(hi0ShellCommandPrefix) {
-                let jsonText = String(trimmed.dropFirst(hi0ShellCommandPrefix.count))
-                if let jsonData = jsonText.data(using: .utf8),
-                   let cmd = try? JSONDecoder().decode(ShellWakeCommand.self, from: jsonData) {
-                    if cmd.action == "show_window" {
-                        DispatchQueue.main.async { [weak self] in
-                            self?.handleShellWakeWindow(
-                                focus: cmd.focus ?? false,
-                                force: cmd.force ?? false,
-                                sessionKey: cmd.sessionKey,
-                                reason: cmd.reason
-                            )
-                        }
-                        return
+            if let cmd = ShellWakeCommand.decode(fromLine: trimmed) {
+                if cmd.action == "show_window" {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.handleShellWakeWindow(
+                            focus: cmd.focus ?? false,
+                            force: cmd.force ?? false,
+                            sessionKey: cmd.sessionKey,
+                            reason: cmd.reason
+                        )
                     }
-                    if cmd.action == "power_assertion" {
-                        DispatchQueue.main.async { [weak self] in
-                            guard let self else { return }
-                            self.hubPowerAssertionActive = cmd.active ?? false
-                            self.syncPowerAssertion()
-                        }
-                        return
+                    return
+                }
+                if cmd.action == "power_assertion" {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else { return }
+                        self.hubPowerAssertionActive = cmd.active ?? false
+                        self.syncPowerAssertion()
                     }
+                    return
                 }
             }
             if trimmed.hasPrefix(hi0HubListeningPrefix) {
@@ -2350,11 +2343,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 if let resolved {
                     self.externalHubAuth = resolved
                 }
-                NSWorkspace.shared.open(self.hubBrowserAuthURL)
+                NSWorkspace.shared.open(self.hubAuthURL)
             }
             return
         }
-        NSWorkspace.shared.open(hubBrowserAuthURL)
+        NSWorkspace.shared.open(hubAuthURL)
     }
 
     @objc private func openLogsFolder() {

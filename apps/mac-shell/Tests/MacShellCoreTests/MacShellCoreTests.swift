@@ -192,6 +192,43 @@ final class MacShellCoreTests: XCTestCase {
 
         let fromLine = ShellWakeCommand.decode(fromLine: "\(hi0ShellCommandPrefix)\(fullJSON)\n")
         XCTAssertEqual(fromLine, decoded)
+
+        let crlfLine = ShellWakeCommand.decode(fromLine: "\(hi0ShellCommandPrefix)\(fullJSON)\r\n")
+        XCTAssertEqual(crlfLine, decoded)
+
+        let showWindowJSON = #"{"action":"show_window","focus":true,"force":true,"reason":"user_notify","sessionKey":"sess-99"}"#
+        let showWindow = ShellWakeCommand.decode(fromLine: "  \(hi0ShellCommandPrefix)\(showWindowJSON)\r\n")
+        XCTAssertEqual(
+            showWindow,
+            ShellWakeCommand(
+                action: "show_window",
+                focus: true,
+                force: true,
+                reason: "user_notify",
+                sessionKey: "sess-99"
+            )
+        )
+
+        let powerAssertionOnJSON = #"{"action":"power_assertion","active":true}"#
+        let powerAssertionOn = ShellWakeCommand.decode(fromLine: "\(hi0ShellCommandPrefix)\(powerAssertionOnJSON)\r\n")
+        XCTAssertEqual(
+            powerAssertionOn,
+            ShellWakeCommand(
+                action: "power_assertion",
+                active: true
+            )
+        )
+
+        let powerAssertionOffJSON = #"{"action":"power_assertion","active":false}"#
+        let powerAssertionOff = ShellWakeCommand.decode(fromLine: "\(hi0ShellCommandPrefix)\(powerAssertionOffJSON)\n")
+        XCTAssertEqual(
+            powerAssertionOff,
+            ShellWakeCommand(
+                action: "power_assertion",
+                active: false
+            )
+        )
+
         XCTAssertNil(ShellWakeCommand.decode(fromLine: "regular stdout log line"))
         XCTAssertNil(ShellWakeCommand.decode(fromLine: "\(hi0ShellCommandPrefix){not-json"))
     }
