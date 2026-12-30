@@ -24,6 +24,18 @@ _SELF_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SELF_DIR not in sys.path:
     sys.path.insert(0, _SELF_DIR)
 
+from hi0_guest.desktop_apps_cache import (
+    DesktopAppsCache,
+)
+from hi0_guest.desktop_apps_cache import (
+    clone_desktop_entry as _clone_desktop_entry,
+)
+from hi0_guest.desktop_apps_cache import (
+    list_desktop_dirs as _list_desktop_dirs,  # noqa: F401
+)
+from hi0_guest.desktop_apps_cache import (
+    stat_desktop_dirs as _stat_desktop_dirs,  # noqa: F401
+)
 from hi0_guest.http_lite import (
     CLIENT_SOCKET_TIMEOUT_SEC,
     DEFAULT_LAUNCHER_BACKEND_SOCKET,
@@ -512,6 +524,7 @@ def _clean_exec_command(exec_raw: str) -> list[str]:
 BINARY_AVAILABILITY_CACHE_TTL_SEC = 10.0
 _BINARY_AVAILABILITY_CACHE_LOCK = threading.Lock()
 _BINARY_AVAILABILITY_CACHE: dict[tuple[str, str], tuple[float, bool]] = {}
+_BINARY_AVAILABILITY_CACHE_GENERATION: int = 0
 
 
 def _binary_search_path() -> str:
@@ -531,22 +544,28 @@ def _is_binary_available(bin_name: str) -> bool:
         cached = _BINARY_AVAILABILITY_CACHE.get(cache_key)
         if cached is not None and (now - cached[0]) < BINARY_AVAILABILITY_CACHE_TTL_SEC:
             return cached[1]
-        if os.path.isabs(bin_name):
-            available = os.path.isfile(bin_name) and os.access(bin_name, os.X_OK)
-        else:
-            import shutil
+        generation = _BINARY_AVAILABILITY_CACHE_GENERATION
 
-            available = shutil.which(bin_name, path=search_path) is not None
-        if len(_BINARY_AVAILABILITY_CACHE) > 256:
-            expired = [
-                k
-                for k, (ts, _) in _BINARY_AVAILABILITY_CACHE.items()
-                if (now - ts) >= BINARY_AVAILABILITY_CACHE_TTL_SEC
-            ]
-            for k in expired:
-                _BINARY_AVAILABILITY_CACHE.pop(k, None)
-        _BINARY_AVAILABILITY_CACHE[cache_key] = (now, available)
-        return available
+    if os.path.isabs(bin_name):
+        available = os.path.isfile(bin_name) and os.access(bin_name, os.X_OK)
+    else:
+        import shutil
+
+        available = shutil.which(bin_name, path=search_path) is not None
+
+    completed_at = time.monotonic()
+    with _BINARY_AVAILABILITY_CACHE_LOCK:
+        if _BINARY_AVAILABILITY_CACHE_GENERATION == generation:
+            if len(_BINARY_AVAILABILITY_CACHE) > 256:
+                expired = [
+                    k
+                    for k, (ts, _) in _BINARY_AVAILABILITY_CACHE.items()
+                    if (completed_at - ts) >= BINARY_AVAILABILITY_CACHE_TTL_SEC
+                ]
+                for k in expired:
+                    _BINARY_AVAILABILITY_CACHE.pop(k, None)
+            _BINARY_AVAILABILITY_CACHE[cache_key] = (completed_at, available)
+    return available
 
 
 DESKTOP_CATEGORY_TO_UNIFIED: dict[str, str] = {
@@ -735,12 +754,9 @@ def parse_desktop_file(path: str) -> dict | None:
 
 
 DESKTOP_APPS_CACHE_TTL_SEC = 10.0
-_DESKTOP_APPS_CACHE_LOCK = threading.Lock()
-_DESKTOP_APPS_CACHE_KEY: (
-    tuple[tuple[str, ...], tuple[tuple[bool, int, int, int], ...], str] | None
-) = None
-_DESKTOP_APPS_CACHE_TS: float = 0.0
-_DESKTOP_APPS_CACHE_ENTRIES: tuple[dict, ...] = ()
+_DESKTOP_APPS_CACHE = DesktopAppsCache()
+_DESKTOP_APPS_CACHE_LOCK = _DESKTOP_APPS_CACHE.lock
+_DESKTOP_APPS_CACHE_COND = _DESKTOP_APPS_CACHE.cond
 
 _DEFAULT_EXCLUDED_DESKTOP_IDS: frozenset[str] = frozenset(
     {
@@ -771,46 +787,11 @@ _DEFAULT_EXCLUDED_DESKTOP_BINS: frozenset[str] = frozenset(
 
 def invalidate_app_discovery_caches() -> None:
     """Clear cached binary availability lookups and parsed .desktop entries."""
-    global _DESKTOP_APPS_CACHE_KEY, _DESKTOP_APPS_CACHE_TS, _DESKTOP_APPS_CACHE_ENTRIES
+    global _BINARY_AVAILABILITY_CACHE_GENERATION
     with _BINARY_AVAILABILITY_CACHE_LOCK:
         _BINARY_AVAILABILITY_CACHE.clear()
-    with _DESKTOP_APPS_CACHE_LOCK:
-        _DESKTOP_APPS_CACHE_KEY = None
-        _DESKTOP_APPS_CACHE_TS = 0.0
-        _DESKTOP_APPS_CACHE_ENTRIES = ()
-
-
-def _clone_desktop_entry(entry: dict) -> dict:
-    cloned = dict(entry)
-    if isinstance(entry.get("execCmd"), list):
-        cloned["execCmd"] = list(entry["execCmd"])
-    if isinstance(entry.get("wmAppIds"), list):
-        cloned["wmAppIds"] = list(entry["wmAppIds"])
-    return cloned
-
-
-def _snapshot_desktop_dirs(
-    dirs: tuple[str, ...],
-) -> tuple[tuple[tuple[bool, int, int, int], ...], list[tuple[str, list[str]]]]:
-    sig: list[tuple[bool, int, int, int]] = []
-    dir_entries: list[tuple[str, list[str]]] = []
-    for directory in dirs:
-        try:
-            st = os.stat(directory)
-        except OSError:
-            sig.append((False, 0, 0, 0))
-            continue
-        if not stat.S_ISDIR(st.st_mode):
-            sig.append((False, 0, 0, 0))
-            continue
-        try:
-            names = os.listdir(directory)
-        except OSError:
-            sig.append((True, st.st_mtime_ns, st.st_ctime_ns, -1))
-            continue
-        sig.append((True, st.st_mtime_ns, st.st_ctime_ns, len(names)))
-        dir_entries.append((directory, names))
-    return tuple(sig), dir_entries
+        _BINARY_AVAILABILITY_CACHE_GENERATION += 1
+    _DESKTOP_APPS_CACHE.invalidate()
 
 
 def discover_desktop_apps(
@@ -818,39 +799,16 @@ def discover_desktop_apps(
     exclude_bins: set[str] | None = None,
 ) -> list[dict]:
     """Scan DESKTOP_APP_DIRS for GUI .desktop apps, deduplicating against builtins."""
-    global _DESKTOP_APPS_CACHE_KEY, _DESKTOP_APPS_CACHE_TS, _DESKTOP_APPS_CACHE_ENTRIES
     seen_ids = set(exclude_ids or ()) | _DEFAULT_EXCLUDED_DESKTOP_IDS
     seen_bins = set(exclude_bins or ()) | _DEFAULT_EXCLUDED_DESKTOP_BINS
 
-    dirs_tuple = tuple(DESKTOP_APP_DIRS)
-    dir_stat_signature, dir_entries = _snapshot_desktop_dirs(dirs_tuple)
-    search_path = _binary_search_path()
-    cache_key = (dirs_tuple, dir_stat_signature, search_path)
-    now = time.monotonic()
-
-    with _DESKTOP_APPS_CACHE_LOCK:
-        if (
-            _DESKTOP_APPS_CACHE_KEY == cache_key
-            and (now - _DESKTOP_APPS_CACHE_TS) < DESKTOP_APPS_CACHE_TTL_SEC
-        ):
-            cached_entries = _DESKTOP_APPS_CACHE_ENTRIES
-        else:
-            parsed: list[dict] = []
-            for directory, names in dir_entries:
-                for fname in sorted(names):
-                    if not fname.endswith(".desktop"):
-                        continue
-                    fpath = os.path.join(directory, fname)
-                    if not os.path.isfile(fpath):
-                        continue
-                    entry = parse_desktop_file(fpath)
-                    if not entry:
-                        continue
-                    parsed.append(entry)
-            cached_entries = tuple(parsed)
-            _DESKTOP_APPS_CACHE_KEY = cache_key
-            _DESKTOP_APPS_CACHE_TS = now
-            _DESKTOP_APPS_CACHE_ENTRIES = cached_entries
+    cached_entries = _DESKTOP_APPS_CACHE.get_or_refresh(
+        dirs=tuple(DESKTOP_APP_DIRS),
+        search_path=_binary_search_path(),
+        ttl_sec=DESKTOP_APPS_CACHE_TTL_SEC,
+        parse_desktop_file=parse_desktop_file,
+        monotonic=time.monotonic,
+    )
 
     discovered: dict[str, dict] = {}
     for entry in cached_entries:
