@@ -512,8 +512,22 @@ test('release workflow publishes installers before signed latest.json to dl.hi0.
   assert.match(publishJob, /DEFAULT_UPDATE_PUBLIC_KEYS/);
 });
 
-test('build-windows workflow publishes runtime VHDX and merged manifest to dl.hi0.dev R2 while preserving linux/arm64:oci', () => {
+test('build-windows workflow publishes runtime VHDX and merged manifest to versioned immutable R2 paths while preserving linux/arm64:oci', () => {
   const workflow = readFileSync(join(ROOT, '.github/workflows/build-windows.yml'), 'utf8');
+
+  const buildRuntimeMatch = workflow.match(
+    /^  build-runtime-amd64:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m,
+  );
+  assert.ok(buildRuntimeMatch, 'expected build-runtime-amd64 job in build-windows.yml');
+  const buildRuntimeJob = buildRuntimeMatch[1];
+
+  assert.match(buildRuntimeJob, /^\s+runtime_build_id:\s*\$\{\{\s*steps\.export-runtime\.outputs\.runtime_build_id\s*\}\}/m);
+  assert.match(
+    buildRuntimeJob,
+    /export HI0_RELEASE_BASE_URL="https:\/\/dl\.hi0\.dev\/runtime\/v1\/builds\/\$\{runtime_build_id\}"/,
+  );
+  assert.match(buildRuntimeJob, /bash scripts\/export-runtime-image\.sh/);
+  assert.match(buildRuntimeJob, /expected_base_url = f"https:\/\/dl\.hi0\.dev\/runtime\/v1\/builds\/\{runtime_build_id\}"/);
 
   const publishRuntimeMatch = workflow.match(
     /^  publish-runtime-amd64:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m,
@@ -529,11 +543,15 @@ test('build-windows workflow publishes runtime VHDX and merged manifest to dl.hi
     publishRuntimeJob,
     /AWS_SECRET_ACCESS_KEY:\s*\$\{\{\s*secrets\.R2_SECRET_ACCESS_KEY\s*\}\}/,
   );
+  assert.match(
+    publishRuntimeJob,
+    /RUNTIME_BUILD_ID:\s*\$\{\{\s*needs\.build-runtime-amd64\.outputs\.runtime_build_id\s*\}\}/,
+  );
   assert.match(publishRuntimeJob, /"linux\/arm64:oci"/);
   assert.match(publishRuntimeJob, /"linux\/amd64:wsl-vhdx"/);
 
   const archiveUploadIdx = publishRuntimeJob.indexOf(
-    'aws s3 cp "$asset" "s3://${R2_BUCKET}/runtime/v1/${file_name}"',
+    'aws s3 cp "$asset" "s3://${R2_BUCKET}/runtime/v1/builds/${RUNTIME_BUILD_ID}/${file_name}"',
   );
   const manifestUploadIdx = publishRuntimeJob.indexOf(
     'aws s3 cp "release-assets/manifest.json" "s3://${R2_BUCKET}/runtime/v1/manifest.json"',
@@ -541,15 +559,113 @@ test('build-windows workflow publishes runtime VHDX and merged manifest to dl.hi
   const liveVerifyIdx = publishRuntimeJob.indexOf(
     'Verify live dl.hi0.dev runtime manifest and assets',
   );
+  const pruneIdx = publishRuntimeJob.indexOf('Prune superseded R2 runtime builds');
   assert.ok(
-    archiveUploadIdx > 0 && manifestUploadIdx > archiveUploadIdx && liveVerifyIdx > manifestUploadIdx,
-    'expected runtime binary uploads before manifest.json upload and live verification',
+    archiveUploadIdx > 0 &&
+      manifestUploadIdx > archiveUploadIdx &&
+      liveVerifyIdx > manifestUploadIdx &&
+      pruneIdx > liveVerifyIdx,
+    'expected versioned runtime archive uploads before manifest.json upload, live verification, and retention pruning',
   );
+
+  // Forbid uploading unversioned mutable runtime/v1/${file_name} objects or setting immutable on mutable keys
+  assert.doesNotMatch(
+    publishRuntimeJob,
+    /s3:\/\/\$\{R2_BUCKET\}\/runtime\/v1\/\$\{file_name\}/,
+    'publish-runtime-amd64 must not upload unversioned runtime/v1/${file_name} keys',
+  );
+  const s3UploadBlocks = Array.from(
+    publishRuntimeJob.matchAll(/aws s3 cp\s+([^\n]+(?:\n[ \t]+--[^\n]+)*)/g),
+    (m) => m[0],
+  );
+  assert.ok(s3UploadBlocks.length >= 2, 'expected at least two aws s3 cp uploads in publish-runtime-amd64');
+  for (const block of s3UploadBlocks) {
+    if (block.includes('immutable')) {
+      assert.match(
+        block,
+        /s3:\/\/\$\{R2_BUCKET\}\/runtime\/v1\/builds\/\$\{RUNTIME_BUILD_ID\}\//,
+        `immutable Cache-Control is only permitted on versioned runtime/v1/builds/<build_id>/ keys: ${block}`,
+      );
+    }
+    if (block.includes('runtime/v1/manifest.json')) {
+      assert.match(block, /--cache-control "public, max-age=60, must-revalidate"/);
+      assert.doesNotMatch(block, /immutable/);
+    }
+  }
+
   assert.match(publishRuntimeJob, /hi0-runtime-v1-amd64\.vhdx\.zst/);
   assert.match(publishRuntimeJob, /hi0-runtime-v1-amd64-rootfs\.tar\.zst/);
   assert.match(publishRuntimeJob, /hi0-runtime-v1-amd64\.tar\.zst/);
   assert.match(publishRuntimeJob, /--cache-control "public, max-age=31536000, immutable"/);
   assert.match(publishRuntimeJob, /--cache-control "public, max-age=60, must-revalidate"/);
+  assert.match(publishRuntimeJob, /node scripts\/prune-runtime-builds\.mjs/);
+
+  const pruneWorkflow = readFileSync(
+    join(ROOT, '.github/workflows/prune-r2-runtime-builds.yml'),
+    'utf8',
+  );
+  assert.match(pruneWorkflow, /^\s+schedule:/m);
+  assert.match(pruneWorkflow, /^\s+environment:\s*release$/m);
+  assert.match(pruneWorkflow, /node scripts\/prune-runtime-builds\.mjs/);
+});
+
+test('prune-runtime-builds.mjs protects active manifest builds and only prunes expired superseded builds', async () => {
+  const pruneScriptPath = join(ROOT, 'scripts/prune-runtime-builds.mjs');
+  const pruneMod = await import(pathToFileURL(pruneScriptPath).href);
+
+  const manifest = {
+    url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-arm64.tar.zst',
+    platforms: {
+      'linux/arm64:oci': {
+        url: 'https://dl.hi0.dev/runtime/v1/builds/arm64-active-1/hi0-runtime-v1-arm64.tar.zst',
+      },
+      'linux/amd64:oci': {
+        url: 'https://dl.hi0.dev/runtime/v1/builds/amd64-active-9/hi0-runtime-v1-amd64.tar.zst',
+      },
+      'linux/amd64:wsl-rootfs': {
+        url: 'https://dl.hi0.dev/runtime/v1/builds/amd64-active-9/hi0-runtime-v1-amd64-rootfs.tar.zst',
+      },
+      'linux/amd64:wsl-vhdx': {
+        url: 'https://dl.hi0.dev/runtime/v1/builds/amd64-active-9/hi0-runtime-v1-amd64.vhdx.zst',
+      },
+    },
+  };
+
+  const protectedIds = pruneMod.extractProtectedBuildIds(manifest);
+  assert.deepEqual(Array.from(protectedIds).sort(), ['amd64-active-9', 'arm64-active-1']);
+
+  const nowMs = Date.parse('2026-06-01T00:00:00Z');
+  const daysAgo = (days: number) => new Date(nowMs - days * 86_400_000).toISOString();
+
+  const objects = [
+    // Active builds (even if 90 days old) must never be pruned
+    { Key: 'runtime/v1/builds/arm64-active-1/hi0-runtime-v1-arm64.tar.zst', LastModified: daysAgo(90) },
+    { Key: 'runtime/v1/builds/amd64-active-9/hi0-runtime-v1-amd64.vhdx.zst', LastModified: daysAgo(60) },
+    // Superseded build within 30-day retention window -> kept
+    { Key: 'runtime/v1/builds/old-within-window/hi0-runtime-v1-amd64.vhdx.zst', LastModified: daysAgo(10) },
+    // Superseded builds older than 30 days, but within keepRecent=2 buffer (newest superseded) -> kept
+    { Key: 'runtime/v1/builds/old-recent-2/hi0-runtime-v1-amd64.vhdx.zst', LastModified: daysAgo(35) },
+    // Superseded build older than 30 days and outside keepRecent=2 -> pruned
+    { Key: 'runtime/v1/builds/expired-1/hi0-runtime-v1-amd64.vhdx.zst', LastModified: daysAgo(45) },
+    { Key: 'runtime/v1/builds/expired-1/hi0-runtime-v1-amd64.vhdx.zst.sha256', LastModified: daysAgo(45) },
+    // Unversioned key outside builds/ prefix -> ignored
+    { Key: 'runtime/v1/manifest.json', LastModified: daysAgo(120) },
+  ];
+
+  const plan = pruneMod.selectBuildsToPrune(objects, {
+    protectedBuildIds: protectedIds,
+    nowMs,
+    retentionDays: 30,
+    keepRecent: 2,
+  });
+
+  assert.deepEqual(plan.protectedBuildIds, ['amd64-active-9', 'arm64-active-1']);
+  assert.deepEqual(plan.keptBuildIds, ['old-within-window', 'old-recent-2']);
+  assert.deepEqual(plan.prunedBuildIds, ['expired-1']);
+  assert.deepEqual(plan.keysToDelete, [
+    'runtime/v1/builds/expired-1/hi0-runtime-v1-amd64.vhdx.zst',
+    'runtime/v1/builds/expired-1/hi0-runtime-v1-amd64.vhdx.zst.sha256',
+  ]);
 });
 
 test('verify-release.mjs remote helpers enforce linux/amd64:wsl-vhdx and Ed25519 release manifest signatures', async () => {
@@ -610,7 +726,7 @@ test('verify-release.mjs remote helpers enforce linux/amd64:wsl-vhdx and Ed25519
             'linux/amd64:wsl-vhdx': {
               arch: 'amd64',
               format: 'wsl-vhdx',
-              url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-amd64.vhdx.zst',
+              url: 'https://dl.hi0.dev/runtime/v1/builds/96c7ee24abcd-100-1/hi0-runtime-v1-amd64.vhdx.zst',
               sizeBytes: 300,
             },
           },
