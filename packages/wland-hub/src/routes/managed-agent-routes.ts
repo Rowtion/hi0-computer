@@ -21,6 +21,15 @@ import {
 } from '@hi0/protocol';
 import { ManagedSseRegistry } from '../http-stream-lifecycle.js';
 import {
+  DEFAULT_SSE_MAX_BUFFERED_REPLAY_EVENTS,
+  DEFAULT_SSE_REPLAY_MAX_EVENTS,
+  DEFAULT_SSE_REPLAY_PAGE_SIZE,
+  createSharedSseFrameGetter,
+  streamManagedEventsReplay,
+  type BufferedReplayEvent,
+  type SharedSseFrameGetter,
+} from './managed-sse-replay.js';
+import {
   isValidManagedEffortMode,
   isValidManagedProviderId,
   type ManagedAgentHost,
@@ -64,6 +73,11 @@ export interface ManagedAgentRouteDeps {
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   sendJson: (res: ServerResponse, status: number, payload: unknown) => void;
   sseHeartbeatMs?: number;
+  sseMaxBufferedBytes?: number;
+  sseDrainTimeoutMs?: number;
+  sseReplayPageSize?: number;
+  sseReplayMaxEvents?: number;
+  sseMaxBufferedReplayEvents?: number;
   ensureVaultReady?: () => Promise<boolean>;
   prewarmLiveSession?: (options?: {
     sessionId?: string;
@@ -156,32 +170,6 @@ function sendErrorFromException(
   sendJson(res, status, { ok: false, error: message });
 }
 
-type SharedSseFrameGetter = (namedEvents: boolean) => string;
-
-function createSharedSseFrameGetter(ev: ManagedSessionEvent): SharedSseFrameGetter {
-  let serializedPayload: string | null = null;
-  let defaultFrame: string | null = null;
-  let namedFrame: string | null = null;
-  return (namedEvents: boolean): string => {
-    if (namedEvents) {
-      if (namedFrame === null) {
-        if (serializedPayload === null) {
-          serializedPayload = JSON.stringify(ev);
-        }
-        namedFrame = `id: ${ev.seq}\nevent: ${ev.type}\ndata: ${serializedPayload}\n\n`;
-      }
-      return namedFrame;
-    }
-    if (defaultFrame === null) {
-      if (serializedPayload === null) {
-        serializedPayload = JSON.stringify(ev);
-      }
-      defaultFrame = `id: ${ev.seq}\ndata: ${serializedPayload}\n\n`;
-    }
-    return defaultFrame;
-  };
-}
-
 export function createManagedAgentRouteController(
   deps: ManagedAgentRouteDeps,
 ): ManagedAgentRouteController {
@@ -191,23 +179,30 @@ export function createManagedAgentRouteController(
   const sseSubscribers = new Set<
     (ev: ManagedSessionEvent, getFrame: SharedSseFrameGetter) => void
   >();
+  let sseSubscribersSnapshot: Array<
+    (ev: ManagedSessionEvent, getFrame: SharedSseFrameGetter) => void
+  > = [];
   let unsubscribeSharedEvents: (() => void) | null = null;
 
   const subscribeSharedEvents = (
     listener: (ev: ManagedSessionEvent, getFrame: SharedSseFrameGetter) => void,
   ): (() => void) => {
     sseSubscribers.add(listener);
+    sseSubscribersSnapshot = [...sseSubscribers];
     if (unsubscribeSharedEvents === null) {
       unsubscribeSharedEvents = host.subscribeEvents((ev) => {
-        if (sseSubscribers.size === 0) return;
+        const snapshot = sseSubscribersSnapshot;
+        if (snapshot.length === 0) return;
         const getFrame = createSharedSseFrameGetter(ev);
-        for (const subscriber of [...sseSubscribers]) {
-          subscriber(ev, getFrame);
+        for (let i = 0; i < snapshot.length; i += 1) {
+          snapshot[i]!(ev, getFrame);
         }
       });
     }
     return () => {
-      sseSubscribers.delete(listener);
+      if (sseSubscribers.delete(listener)) {
+        sseSubscribersSnapshot = [...sseSubscribers];
+      }
       if (sseSubscribers.size === 0 && unsubscribeSharedEvents !== null) {
         const unsub = unsubscribeSharedEvents;
         unsubscribeSharedEvents = null;
@@ -1460,9 +1455,13 @@ export function createManagedAgentRouteController(
       res.flushHeaders?.();
 
       let unsubscribe: (() => void) | null = null;
+      const bufferedDuringReplay: BufferedReplayEvent[] = [];
       const stream = sseRegistry.register(req, res, {
         heartbeatMs,
+        maxBufferedBytes: deps.sseMaxBufferedBytes,
+        drainTimeoutMs: deps.sseDrainTimeoutMs,
         onCleanup: () => {
+          bufferedDuringReplay.length = 0;
           unsubscribe?.();
           unsubscribe = null;
         },
@@ -1478,10 +1477,10 @@ export function createManagedAgentRouteController(
 
       let replaying = afterSeq !== null;
       let lastSentSeq = afterSeq ?? -1;
-      const bufferedDuringReplay: Array<{
-        ev: ManagedSessionEvent;
-        getFrame: SharedSseFrameGetter;
-      }> = [];
+      const maxBufferedReplayEvents = Math.max(
+        1,
+        Math.floor(deps.sseMaxBufferedReplayEvents ?? DEFAULT_SSE_MAX_BUFFERED_REPLAY_EVENTS),
+      );
 
       const writeEventFrame = (ev: ManagedSessionEvent, getFrame?: SharedSseFrameGetter) => {
         if (stream.closed) return;
@@ -1496,7 +1495,13 @@ export function createManagedAgentRouteController(
 
       unsubscribe = subscribeSharedEvents((ev, getFrame) => {
         if (stream.closed) return;
+        if (filterSessionId && ev.sessionId !== filterSessionId) return;
         if (replaying) {
+          if (bufferedDuringReplay.length >= maxBufferedReplayEvents) {
+            bufferedDuringReplay.length = 0;
+            stream.cleanup(true);
+            return;
+          }
           bufferedDuringReplay.push({ ev, getFrame });
           return;
         }
@@ -1504,15 +1509,26 @@ export function createManagedAgentRouteController(
       });
 
       if (afterSeq !== null) {
-        const missed = host.listEventsAfter(afterSeq, filterSessionId);
-        for (const ev of missed) {
-          writeEventFrame(ev);
-        }
-        replaying = false;
-        for (const item of bufferedDuringReplay) {
-          writeEventFrame(item.ev, item.getFrame);
-        }
-        bufferedDuringReplay.length = 0;
+        void streamManagedEventsReplay({
+          host,
+          stream,
+          afterSeq,
+          filterSessionId,
+          namedEvents,
+          pageSize: deps.sseReplayPageSize ?? DEFAULT_SSE_REPLAY_PAGE_SIZE,
+          maxEvents: deps.sseReplayMaxEvents ?? DEFAULT_SSE_REPLAY_MAX_EVENTS,
+          bufferedDuringReplay,
+          getLastSentSeq: () => lastSentSeq,
+          setLastSentSeq: (seq) => {
+            lastSentSeq = seq;
+          },
+          formatEventFrame: (ev) => createSharedSseFrameGetter(ev)(namedEvents),
+          onReplayComplete: () => {
+            replaying = false;
+          },
+        }).catch(() => {
+          stream.cleanup(true);
+        });
       }
       return true;
     }

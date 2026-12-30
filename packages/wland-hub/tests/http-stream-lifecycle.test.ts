@@ -266,6 +266,86 @@ test('ManagedSseRegistry guards heartbeats against broken sockets, unrefs timers
   assert.equal(stream2.write('data: ignored\n\n'), false);
 });
 
+test('ManagedSseRegistry enforces maxBufferedBytes and drainTimeoutMs and supports waitForDrain', async () => {
+  const registry = new ManagedSseRegistry();
+
+  // Case 1: writableLength exceeds maxBufferedBytes -> tears down via cleanup(true) and invokes onCleanup
+  let buffered = 0;
+  const mockHighWater = createMockReqRes({
+    writeImpl: (chunk) => {
+      buffered += Buffer.byteLength(chunk, 'utf8');
+      return false;
+    },
+  });
+  Object.defineProperty(mockHighWater.res, 'writableLength', {
+    get: () => buffered,
+    configurable: true,
+  });
+
+  let cleanupCount1 = 0;
+  const s1 = registry.register(mockHighWater.req, mockHighWater.res, {
+    maxBufferedBytes: 64,
+    drainTimeoutMs: 5_000,
+    onCleanup: () => {
+      cleanupCount1 += 1;
+    },
+  });
+  assert.equal(s1.write('a'.repeat(32)), true);
+  assert.equal(s1.backpressured, true);
+  assert.equal(s1.closed, false);
+
+  // Exceeds 64 bytes -> immediate teardown
+  assert.equal(s1.write('b'.repeat(48)), false);
+  assert.equal(s1.closed, true);
+  assert.equal(cleanupCount1, 1);
+  assert.equal(mockHighWater.res.writableEnded, true);
+  assert.equal(mockHighWater.res.destroyed, true);
+  assert.equal(registry.size, 0);
+
+  // Case 2: write returns false, drain fires before timeout -> stream recovers and stays open
+  const mockRecover = createMockReqRes({
+    writeImpl: () => false,
+  });
+  let cleanupCount2 = 0;
+  const s2 = registry.register(mockRecover.req, mockRecover.res, {
+    maxBufferedBytes: 1024,
+    drainTimeoutMs: 250,
+    onCleanup: () => {
+      cleanupCount2 += 1;
+    },
+  });
+  assert.equal(s2.write('chunk-1'), true);
+  assert.equal(s2.backpressured, true);
+  const drainPromise = s2.waitForDrain();
+  mockRecover.resEmitter.emit('drain');
+  assert.equal(await drainPromise, true);
+  assert.equal(s2.backpressured, false);
+  assert.equal(s2.closed, false);
+  assert.equal(cleanupCount2, 0);
+  s2.cleanup(true);
+
+  // Case 3: write returns false and drain never fires -> drain timeout tears down stream
+  const mockTimeout = createMockReqRes({
+    writeImpl: () => false,
+  });
+  let cleanupCount3 = 0;
+  const s3 = registry.register(mockTimeout.req, mockTimeout.res, {
+    maxBufferedBytes: 1024,
+    drainTimeoutMs: 40,
+    onCleanup: () => {
+      cleanupCount3 += 1;
+    },
+  });
+  assert.equal(s3.write('stalled-chunk'), true);
+  const timedOutDrain = s3.waitForDrain();
+  await waitForCondition(() => s3.closed, 1_000, 10);
+  assert.equal(await timedOutDrain, false);
+  assert.equal(cleanupCount3, 1);
+  assert.equal(mockTimeout.res.writableEnded, true);
+  assert.equal(mockTimeout.res.destroyed, true);
+  assert.equal(registry.size, 0);
+});
+
 test('pipeFileToResponse serves 200/206/416/HEAD, returns not_found on ENOENT, and destroys res on pipeline error', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-pipe-file-'));
   const filePath = join(dir, 'sample.bin');

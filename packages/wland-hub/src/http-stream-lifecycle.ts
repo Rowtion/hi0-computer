@@ -78,21 +78,34 @@ export function createRequestAbortScope(
   return scope;
 }
 
+const DEFAULT_SSE_MAX_BUFFERED_BYTES = 1024 * 1024;
+const DEFAULT_SSE_DRAIN_TIMEOUT_MS = 15_000;
+
 export interface ManagedSseStreamOptions {
   heartbeatMs?: number;
   heartbeatFrame?: string;
+  maxBufferedBytes?: number;
+  drainTimeoutMs?: number;
   onCleanup?: (stream: ManagedSseStream) => void;
 }
 
 export interface ManagedSseStream {
   readonly closed: boolean;
+  readonly backpressured: boolean;
   write: (chunk: string) => boolean;
+  waitForDrain: () => Promise<boolean>;
   cleanup: (endResponse?: boolean) => void;
+}
+
+function getResponseBufferedBytes(res: ServerResponse): number {
+  const len = res.writableLength;
+  return typeof len === 'number' && Number.isFinite(len) && len > 0 ? len : 0;
 }
 
 /**
  * Manages active Server-Sent Events (SSE) streams with guarded writes,
- * try/catch-protected unref'd heartbeats, idempotent teardown, and bulk shutdown.
+ * bounded socket backpressure limits & drain timeouts, try/catch-protected
+ * unref'd heartbeats, idempotent teardown, and bulk shutdown.
  */
 export class ManagedSseRegistry {
   private readonly streams = new Set<ManagedSseStream>();
@@ -108,10 +121,49 @@ export class ManagedSseRegistry {
   ): ManagedSseStream {
     const heartbeatMs = options.heartbeatMs ?? 0;
     const heartbeatFrame = options.heartbeatFrame ?? ': ping\n\n';
+    const maxBufferedBytes =
+      typeof options.maxBufferedBytes === 'number' &&
+      Number.isFinite(options.maxBufferedBytes) &&
+      options.maxBufferedBytes > 0
+        ? Math.floor(options.maxBufferedBytes)
+        : DEFAULT_SSE_MAX_BUFFERED_BYTES;
+    const drainTimeoutMs =
+      typeof options.drainTimeoutMs === 'number' &&
+      Number.isFinite(options.drainTimeoutMs) &&
+      options.drainTimeoutMs >= 0
+        ? Math.floor(options.drainTimeoutMs)
+        : DEFAULT_SSE_DRAIN_TIMEOUT_MS;
     const onCleanup = options.onCleanup;
 
     let closed = false;
+    let backpressured = false;
+    let destroyOnCleanup = false;
     let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    let drainTimer: ReturnType<typeof setTimeout> | null = null;
+    let drainWaiters: Array<(drained: boolean) => void> = [];
+
+    const resolveDrainWaiters = (drained: boolean): void => {
+      if (drainWaiters.length === 0) return;
+      const waiters = drainWaiters;
+      drainWaiters = [];
+      for (const resolve of waiters) {
+        resolve(drained);
+      }
+    };
+
+    const clearDrainState = (): void => {
+      backpressured = false;
+      if (drainTimer !== null) {
+        clearTimeout(drainTimer);
+        drainTimer = null;
+      }
+      res.off('drain', onDrain);
+    };
+
+    const onDrain = (): void => {
+      clearDrainState();
+      resolveDrainWaiters(!closed);
+    };
 
     const cleanup = (endResponse = false): void => {
       if (closed) return;
@@ -120,6 +172,8 @@ export class ManagedSseRegistry {
         clearInterval(heartbeatTimer);
         heartbeatTimer = null;
       }
+      clearDrainState();
+      resolveDrainWaiters(false);
       this.streams.delete(stream);
       req.off('aborted', onDisconnect);
       res.off('close', onDisconnect);
@@ -133,6 +187,35 @@ export class ManagedSseRegistry {
             // Ignore broken socket during shutdown
           }
         }
+        if (destroyOnCleanup && !res.destroyed && typeof res.destroy === 'function') {
+          try {
+            res.destroy();
+          } catch {
+            // Ignore broken socket during backpressure teardown
+          }
+        }
+      }
+    };
+
+    const teardownForBackpressure = (): void => {
+      destroyOnCleanup = true;
+      cleanup(true);
+    };
+
+    const armBackpressure = (): void => {
+      if (closed) return;
+      if (!backpressured) {
+        backpressured = true;
+        res.once('drain', onDrain);
+      }
+      if (drainTimeoutMs > 0 && drainTimer === null) {
+        drainTimer = setTimeout(() => {
+          drainTimer = null;
+          if (!closed && backpressured) {
+            teardownForBackpressure();
+          }
+        }, drainTimeoutMs);
+        drainTimer.unref?.();
       }
     };
 
@@ -145,8 +228,19 @@ export class ManagedSseRegistry {
         cleanup(false);
         return false;
       }
+      if (getResponseBufferedBytes(res) >= maxBufferedBytes) {
+        teardownForBackpressure();
+        return false;
+      }
       try {
-        res.write(chunk);
+        const ok = res.write(chunk);
+        if (getResponseBufferedBytes(res) > maxBufferedBytes) {
+          teardownForBackpressure();
+          return false;
+        }
+        if (!ok) {
+          armBackpressure();
+        }
         return true;
       } catch {
         cleanup(false);
@@ -154,11 +248,27 @@ export class ManagedSseRegistry {
       }
     };
 
+    const waitForDrain = (): Promise<boolean> => {
+      if (closed || res.writableEnded || res.destroyed) {
+        return Promise.resolve(false);
+      }
+      if (!backpressured) {
+        return Promise.resolve(true);
+      }
+      return new Promise<boolean>((resolve) => {
+        drainWaiters.push(resolve);
+      });
+    };
+
     const stream: ManagedSseStream = {
       get closed(): boolean {
         return closed;
       },
+      get backpressured(): boolean {
+        return backpressured;
+      },
       write,
+      waitForDrain,
       cleanup,
     };
 
@@ -175,6 +285,9 @@ export class ManagedSseRegistry {
       heartbeatTimer = setInterval(() => {
         if (closed || res.writableEnded || res.destroyed) {
           cleanup(false);
+          return;
+        }
+        if (backpressured) {
           return;
         }
         write(heartbeatFrame);

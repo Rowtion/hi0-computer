@@ -41,6 +41,7 @@ import {
   type ManagedHistoryRecallItem,
   type ManagedLiveExecutionSnapshot,
   type ManagedLiveToolActivitySnapshot,
+  type ManagedRawSseEventFrame,
   type ManagedScheduledCadence,
   type ManagedSidecarSampleInput,
   type ManagedSidecarSampleResult,
@@ -456,7 +457,8 @@ export interface ManagedAgentBackend {
     sessionId: string,
     input: ManagedAnswerInput,
   ): Promise<{ resolved: boolean; session: ManagedSessionSummary | null }>;
-  listEventsAfter(afterSeq: number, sessionId?: string): ManagedSessionEvent[];
+  listEventsAfter(afterSeq: number, sessionId?: string, limit?: number): ManagedSessionEvent[];
+  listEventFramesAfter?(afterSeq: number, sessionId?: string, limit?: number, options?: { namedEvents?: boolean }): ManagedRawSseEventFrame[];
   subscribeEvents(listener: (event: ManagedSessionEvent) => void): () => void;
   notifyWaitingHuman?(sessionId: string, waiting: boolean): void;
   resolveLiveVoiceCredentials?(sessionId?: string): {
@@ -893,7 +895,8 @@ export interface ManagedAgentHost {
     sessionId: string,
     input: ManagedAnswerInput,
   ): Promise<{ resolved: boolean; session: ManagedSessionSummary | null }>;
-  listEventsAfter(afterSeq: number, sessionId?: string): ManagedSessionEvent[];
+  listEventsAfter(afterSeq: number, sessionId?: string, limit?: number): ManagedSessionEvent[];
+  listEventFramesAfter?(afterSeq: number, sessionId?: string, limit?: number, options?: { namedEvents?: boolean }): ManagedRawSseEventFrame[];
   subscribeEvents(listener: (event: ManagedSessionEvent) => void): () => void;
   getDesktopCustomization(): DesktopCustomizationState;
   updateDesktopCustomization(patch: DesktopCustomizationPatch): DesktopCustomizationState;
@@ -2865,10 +2868,11 @@ function createDefaultInMemoryBackend(
       });
       return { resolved: true, session: toSummary(rec) };
     },
-    listEventsAfter(afterSeq, sessionId) {
-      return eventLog.filter(
+    listEventsAfter(afterSeq, sessionId, limit) {
+      const filtered = eventLog.filter(
         (ev) => ev.seq > afterSeq && (sessionId === undefined || ev.sessionId === sessionId),
       );
+      return typeof limit === 'number' && limit > 0 ? filtered.slice(0, limit) : filtered;
     },
     subscribeEvents(listener) {
       emitter.on('event', listener);
@@ -5544,9 +5548,21 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     async answerQuestion(sessionId, input) {
       return await backend.answerQuestion(sessionId, input);
     },
-    listEventsAfter(afterSeq, sessionId) {
-      return backend.listEventsAfter(afterSeq, sessionId);
+    listEventsAfter(afterSeq, sessionId, limit) {
+      return backend.listEventsAfter(afterSeq, sessionId, limit);
     },
+    ...(backend.listEventFramesAfter
+      ? {
+          listEventFramesAfter(
+            afterSeq: number,
+            sessionId?: string,
+            limit?: number,
+            options?: { namedEvents?: boolean },
+          ) {
+            return backend.listEventFramesAfter!(afterSeq, sessionId, limit, options);
+          },
+        }
+      : {}),
     subscribeEvents(listener) {
       return backend.subscribeEvents(listener);
     },

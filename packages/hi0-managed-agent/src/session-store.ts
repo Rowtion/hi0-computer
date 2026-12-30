@@ -65,7 +65,10 @@ import {
   openManagedSqliteDb,
 } from './sqlite-world.js';
 import { SECRET_REDACTION_VERSION, redactSecrets } from './secret-redaction.js';
+import { formatRawSseEventFrame, type ManagedRawSseEventFrame } from './sse-replay-format.js';
 import { deleteSessionScreenshotsDir } from './step-screenshots.js';
+
+export type { ManagedRawSseEventFrame };
 import {
   buildCjkFtsQueryTerms,
   tokenizeForCjkFts,
@@ -568,6 +571,8 @@ export class ManagedSessionStore {
   private readonly stmtGetFxSessionMetadata: StatementSync;
   private readonly stmtGetFxSessionContext: StatementSync;
   private readonly stmtInsertEvent: StatementSync;
+  private readonly stmtListEventsAfter: StatementSync;
+  private readonly stmtListEventsAfterBySession: StatementSync;
   private readonly stmtListRecentMessages: StatementSync;
   private readonly stmtFindDeltaPruneCutoff: StatementSync;
   private readonly stmtDeleteSupersededDeltas: StatementSync;
@@ -637,6 +642,12 @@ export class ManagedSessionStore {
     this.stmtInsertEvent = this.db.prepare(
       `INSERT INTO managed_events (session_id, type, payload_json, timestamp, redaction_version)
        VALUES (?, ?, ?, ?, ?)`,
+    );
+    this.stmtListEventsAfter = this.db.prepare(
+      `SELECT seq, session_id, type, payload_json, timestamp, redaction_version FROM managed_events WHERE seq > ? ORDER BY seq ASC LIMIT ?`,
+    );
+    this.stmtListEventsAfterBySession = this.db.prepare(
+      `SELECT seq, session_id, type, payload_json, timestamp, redaction_version FROM managed_events WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?`,
     );
     this.stmtListRecentMessages = this.db.prepare(
       `SELECT ${MESSAGE_SELECT_COLUMNS}
@@ -3941,59 +3952,58 @@ export class ManagedSessionStore {
     }
   }
 
+  private queryEventRowsAfter(afterSeq = 0, sessionId?: string, limit = 500): EventRow[] {
+    this.flushPendingDeltas(sessionId);
+    const safeAfter = Number.isFinite(afterSeq) && afterSeq >= 0 ? Math.floor(afterSeq) : 0;
+    const safeLimit = Math.max(1, Math.min(5000, limit));
+    return sessionId
+      ? (this.stmtListEventsAfterBySession.all(sessionId, safeAfter, safeLimit) as unknown as EventRow[])
+      : (this.stmtListEventsAfter.all(safeAfter, safeLimit) as unknown as EventRow[]);
+  }
+
+  private parseAndScrubEventRow(row: EventRow, rawSecrets: readonly string[]): ManagedSessionEvent {
+    let rest: Record<string, unknown> = {};
+    try {
+      rest = JSON.parse(row.payload_json) as Record<string, unknown>;
+    } catch {
+      rest = {};
+    }
+    const eventObj = {
+      ...rest,
+      type: row.type,
+      seq: row.seq,
+      sessionId: row.session_id,
+      timestamp: row.timestamp,
+    } as ManagedSessionEvent;
+    if ((row.redaction_version ?? 0) >= SECRET_REDACTION_VERSION) {
+      return this.scrubStructuredRawSecretsOnly(eventObj, rawSecrets);
+    }
+    return this.scrubStructured(eventObj);
+  }
+
   /**
    * Replays persisted events strictly after `afterSeq` (`seq > afterSeq`) in monotonic order,
    * optionally filtered to a single `sessionId`.
    */
-  listEventsAfter(
+  listEventsAfter(afterSeq = 0, sessionId?: string, limit = 500): ManagedSessionEvent[] {
+    const rows = this.queryEventRowsAfter(afterSeq, sessionId, limit);
+    const rawSecrets = this.collectRawSecrets();
+    return rows.map((row) => this.parseAndScrubEventRow(row, rawSecrets));
+  }
+
+  /** Replays persisted events directly as pre-formatted SSE frames without redundant JSON round-trips. */
+  listEventFramesAfter(
     afterSeq = 0,
     sessionId?: string,
     limit = 500,
-  ): ManagedSessionEvent[] {
-    this.flushPendingDeltas(sessionId);
-    const safeAfter = Number.isFinite(afterSeq) && afterSeq >= 0 ? Math.floor(afterSeq) : 0;
-    const safeLimit = Math.max(1, Math.min(5000, limit));
-
-    const rows = sessionId
-      ? (this.db
-          .prepare(
-            `SELECT seq, session_id, type, payload_json, timestamp, redaction_version
-             FROM managed_events
-             WHERE session_id = ? AND seq > ?
-             ORDER BY seq ASC
-             LIMIT ?`,
-          )
-          .all(sessionId, safeAfter, safeLimit) as unknown as EventRow[])
-      : (this.db
-          .prepare(
-            `SELECT seq, session_id, type, payload_json, timestamp, redaction_version
-             FROM managed_events
-             WHERE seq > ?
-             ORDER BY seq ASC
-             LIMIT ?`,
-          )
-          .all(safeAfter, safeLimit) as unknown as EventRow[]);
-
+    options?: { namedEvents?: boolean },
+  ): ManagedRawSseEventFrame[] {
+    const rows = this.queryEventRowsAfter(afterSeq, sessionId, limit);
     const rawSecrets = this.collectRawSecrets();
-    return rows.map((row) => {
-      let rest: Record<string, unknown> = {};
-      try {
-        rest = JSON.parse(row.payload_json) as Record<string, unknown>;
-      } catch {
-        rest = {};
-      }
-      const eventObj = {
-        ...rest,
-        type: row.type,
-        seq: row.seq,
-        sessionId: row.session_id,
-        timestamp: row.timestamp,
-      } as ManagedSessionEvent;
-      if ((row.redaction_version ?? 0) >= SECRET_REDACTION_VERSION) {
-        return this.scrubStructuredRawSecretsOnly(eventObj, rawSecrets);
-      }
-      return this.scrubStructured(eventObj);
-    });
+    const namedEvents = options?.namedEvents === true;
+    return rows.map((row) =>
+      formatRawSseEventFrame(row, namedEvents, rawSecrets, (r, s) => this.parseAndScrubEventRow(r, s)),
+    );
   }
 
   subscribe(

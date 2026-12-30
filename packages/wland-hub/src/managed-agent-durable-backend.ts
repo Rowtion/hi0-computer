@@ -1912,8 +1912,12 @@ export function createDurableManagedAgentBackend(
       return { resolved: true, session: store.getSession(sessionId) };
     },
 
-    listEventsAfter(afterSeq, sessionId) {
-      return store.listEventsAfter(afterSeq, sessionId);
+    listEventsAfter(afterSeq, sessionId, limit) {
+      return store.listEventsAfter(afterSeq, sessionId, limit);
+    },
+
+    listEventFramesAfter(afterSeq, sessionId, limit, options) {
+      return store.listEventFramesAfter(afterSeq, sessionId, limit, options);
     },
 
     subscribeEvents(listener) {
