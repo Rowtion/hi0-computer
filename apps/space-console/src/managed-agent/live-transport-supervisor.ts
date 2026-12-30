@@ -250,6 +250,7 @@ export class LiveTransportSupervisor {
     if (this.disposed) return;
     this.clearWsOpenTimer();
     this.clearLiveReadyTimer();
+    this.clearRetryTimer();
     this.wsOpened = false;
     this.liveReady = false;
     const ms = Math.max(50, timeoutMs ?? this.wsOpenTimeoutMs);
@@ -269,6 +270,7 @@ export class LiveTransportSupervisor {
     if (this.disposed) return;
     this.wsOpened = true;
     this.clearWsOpenTimer();
+    this.clearRetryTimer();
     if (options?.startReadyDeadline !== false) {
       this.beginLiveReadyDeadline(options?.readyTimeoutMs);
     }
@@ -278,6 +280,7 @@ export class LiveTransportSupervisor {
   beginLiveReadyDeadline(timeoutMs?: number): void {
     if (this.disposed) return;
     this.clearLiveReadyTimer();
+    this.clearRetryTimer();
     this.liveReady = false;
     const ms = Math.max(50, timeoutMs ?? this.liveReadyTimeoutMs);
     this.liveReadyTimer = setTimeout(() => {
@@ -318,6 +321,7 @@ export class LiveTransportSupervisor {
       return false;
     }
     this.fallbackTriggered = true;
+    this.clearRetryTimer();
     this.opts.onFallbackTransition?.({
       reason,
       from: 'webrtc',

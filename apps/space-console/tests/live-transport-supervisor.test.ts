@@ -911,3 +911,134 @@ test('LiveTransportSupervisor treats WebSocket close code 4409 (superseded tab) 
   assert.deepEqual(retries, []);
   supervisor.dispose();
 });
+
+test('LiveTransportSupervisor cancels pending retryTimer on fallback and handshake transitions so stale retries never fire', async () => {
+  const transitions: Array<{
+    name: string;
+    run: (supervisor: LiveTransportSupervisor) => void;
+  }> = [
+    {
+      name: 'beginFallbackToWebSocket',
+      run: (supervisor) => {
+        assert.equal(supervisor.beginFallbackToWebSocket('webrtc_failed'), true);
+      },
+    },
+    {
+      name: 'beginWsOpenDeadline',
+      run: (supervisor) => {
+        supervisor.beginWsOpenDeadline(200);
+      },
+    },
+    {
+      name: 'markWsOpened (startReadyDeadline: false)',
+      run: (supervisor) => {
+        supervisor.markWsOpened({ startReadyDeadline: false });
+      },
+    },
+    {
+      name: 'markWsOpened (default)',
+      run: (supervisor) => {
+        supervisor.markWsOpened({ readyTimeoutMs: 200 });
+      },
+    },
+    {
+      name: 'beginLiveReadyDeadline',
+      run: (supervisor) => {
+        supervisor.beginLiveReadyDeadline(200);
+      },
+    },
+  ];
+
+  for (const transition of transitions) {
+    const retryDueEvents: number[] = [];
+    const supervisor = new LiveTransportSupervisor({
+      epoch: 12,
+      maxRetries: 3,
+      retryBaseDelayMs: 25,
+      retryMaxDelayMs: 50,
+      retryJitterRatio: 0,
+      onRetryDue: ({ attempt }) => {
+        retryDueEvents.push(attempt);
+      },
+    });
+
+    assert.equal(
+      supervisor.handleWebSocketDisconnect({ code: 1006, reason: `before_${transition.name}` }),
+      'retrying',
+    );
+    assert.equal(supervisor.retryCount, 1);
+
+    transition.run(supervisor);
+    // retryAttempt must remain preserved until markLiveReady()
+    assert.equal(supervisor.retryCount, 1);
+
+    await sleep(60);
+    assert.deepEqual(
+      retryDueEvents,
+      [],
+      `${transition.name} should cancel the armed retryTimer so onRetryDue never fires`,
+    );
+
+    supervisor.dispose();
+  }
+});
+
+test('LiveTransportSupervisor preserves retry budget if fallback WebSocket disconnects before markLiveReady after cancelling stale retry', async () => {
+  const scheduled: number[] = [];
+  const retryDue: number[] = [];
+  const exhausted: Array<{ attempt: number; maxRetries: number; reason: string }> = [];
+
+  const supervisor = new LiveTransportSupervisor({
+    epoch: 13,
+    maxRetries: 2,
+    retryBaseDelayMs: 25,
+    retryMaxDelayMs: 50,
+    retryJitterRatio: 0,
+    onScheduleRetry: ({ attempt }) => scheduled.push(attempt),
+    onRetryDue: ({ attempt }) => retryDue.push(attempt),
+    onExhausted: (info) => exhausted.push(info),
+  });
+
+  // 1. Control socket disconnects abnormally while WebRTC is still active -> arms retry #1
+  assert.equal(
+    supervisor.handleWebSocketDisconnect({ code: 1006, reason: 'control_socket_drop' }),
+    'retrying',
+  );
+  assert.deepEqual(scheduled, [1]);
+  assert.equal(supervisor.retryCount, 1);
+
+  // 2. WebRTC falls back and opens fallback WebSocket before retry #1 fires -> cancels stale timer
+  assert.equal(supervisor.beginFallbackToWebSocket('webrtc_ice_failed'), true);
+  supervisor.beginWsOpenDeadline(200);
+  supervisor.markWsOpened({ readyTimeoutMs: 200 });
+
+  // Stale retry #1 must never fire against the healthy fallback socket
+  await sleep(60);
+  assert.deepEqual(retryDue, []);
+  assert.equal(supervisor.retryCount, 1);
+
+  // 3. Fallback socket disconnects before markLiveReady() -> schedules retry #2 within maxRetries=2
+  assert.equal(
+    supervisor.handleWebSocketDisconnect({ code: 1006, reason: 'fallback_socket_drop' }),
+    'retrying',
+  );
+  assert.deepEqual(scheduled, [1, 2]);
+  assert.equal(supervisor.retryCount, 2);
+
+  await sleep(75);
+  assert.deepEqual(retryDue, [2]);
+
+  // 4. Another disconnect before markLiveReady() exhausts maxRetries=2
+  assert.equal(
+    supervisor.handleWebSocketDisconnect({ code: 1006, reason: 'fallback_retry_drop' }),
+    'exhausted',
+  );
+  assert.equal(exhausted.length, 1);
+  assert.deepEqual(exhausted[0], {
+    attempt: 2,
+    maxRetries: 2,
+    reason: 'fallback_retry_drop',
+  });
+
+  supervisor.dispose();
+});
