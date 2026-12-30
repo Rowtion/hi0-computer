@@ -356,10 +356,12 @@ class TestContainerScriptsHardening(unittest.TestCase):
                 dead, text, f"Dead reference still in entrypoint.sh: {dead}"
             )
 
-        # Thin entrypoint wrapper: one python3 -I boot_setup call, --refresh-if-changed firewall call,
+        # Thin entrypoint wrapper: two python3 -I calls (synchronous boot_setup.main() and
+        # detached WSL2 ensure_wsl_ldconfig() helper), --refresh-if-changed firewall call,
         # zero su calls, zero per-path shell fork helpers, and no duplicate proxy env Python block
-        self.assertEqual(text.count("python3 -I"), 1)
+        self.assertEqual(text.count("python3 -I"), 2)
         self.assertIn("import boot_setup; boot_setup.main()", text)
+        self.assertIn("import boot_setup; boot_setup.ensure_wsl_ldconfig()", text)
         self.assertIn("/usr/local/bin/hi0-firewall.sh --refresh-if-changed", text)
         self.assertNotIn("su -s /bin/sh", text)
         self.assertNotIn("safe_mkdir()", text)
@@ -1047,76 +1049,65 @@ class TestContainerScriptsHardening(unittest.TestCase):
             with open(victim, encoding="utf-8") as vf:
                 self.assertEqual(vf.read(), "DO_NOT_TOUCH")
 
-    def test_boot_setup_main_overlaps_and_joins_ldconfig_thread(self) -> None:
-        # Case A: ldconfig runs on a worker thread overlapping setup_wsl_mounts and is joined
-        main_tid = threading.get_ident()
-        ld_started = threading.Event()
-        allow_ld_finish = threading.Event()
-        ld_finished = threading.Event()
-        ld_thread_ids: list[int] = []
-        overlapped = False
-
-        def _fake_ldconfig() -> bool:
-            ld_thread_ids.append(threading.get_ident())
-            ld_started.set()
-            allow_ld_finish.wait(timeout=5.0)
-            time.sleep(0.03)
-            ld_finished.set()
-            return True
-
-        def _fake_mounts() -> None:
-            nonlocal overlapped
-            overlapped = ld_started.wait(timeout=5.0)
-            allow_ld_finish.set()
-
+    def test_boot_setup_main_skips_ldconfig_and_entrypoint_detaches_it(self) -> None:
+        # boot_setup.main() must not invoke ensure_wsl_ldconfig() or expose join timeout knobs
+        self.assertFalse(hasattr(boot_setup, "_LDCONFIG_JOIN_TIMEOUT_SEC"))
         with (
+            mock.patch.object(boot_setup, "ensure_wsl_ldconfig") as mock_ldconfig,
+            mock.patch.object(boot_setup, "setup_wsl_mounts") as mock_mounts,
+            mock.patch.object(boot_setup, "setup_filesystem") as mock_fs,
             mock.patch.object(
-                boot_setup, "ensure_wsl_ldconfig", side_effect=_fake_ldconfig
-            ),
-            mock.patch.object(boot_setup, "setup_wsl_mounts", side_effect=_fake_mounts),
-            mock.patch.object(boot_setup, "setup_filesystem"),
-            mock.patch.object(boot_setup, "align_workspace_groups_and_permissions"),
-            mock.patch.object(boot_setup, "detect_gpu_and_write_json"),
-            mock.patch.object(boot_setup, "stage_launcher_token"),
+                boot_setup, "align_workspace_groups_and_permissions"
+            ) as mock_align,
+            mock.patch.object(boot_setup, "detect_gpu_and_write_json") as mock_gpu,
+            mock.patch.object(boot_setup, "stage_launcher_token") as mock_token,
         ):
             boot_setup.main()
 
-        self.assertTrue(overlapped, "ensure_wsl_ldconfig must overlap setup_wsl_mounts")
-        self.assertEqual(len(ld_thread_ids), 1)
-        self.assertNotEqual(ld_thread_ids[0], main_tid)
-        self.assertTrue(
-            ld_finished.is_set(),
-            "boot_setup.main() must join the ldconfig thread before returning",
+        mock_ldconfig.assert_not_called()
+        mock_mounts.assert_called_once_with()
+        mock_fs.assert_called_once_with()
+        mock_align.assert_called_once_with()
+        mock_gpu.assert_called_once_with()
+        mock_token.assert_called_once_with()
+
+        # entrypoint.sh launches ensure_wsl_ldconfig() asynchronously after token scrubbing,
+        # guarded by [ -d /usr/lib/wsl/lib ], with setpriv --no-new-privs, capability drops,
+        # token env scrubbing, and a bounded outer timeout, before auth proxy FIFO / UID 1000 drop.
+        with open(ENTRYPOINT_SH, encoding="utf-8") as f:
+            ep_text = f.read()
+
+        ldconfig_block = re.search(
+            r"if \[ -d /usr/lib/wsl/lib \]; then\n(?P<body>.*?)\nfi(?:\n|$)",
+            ep_text,
+            re.DOTALL,
         )
+        self.assertIsNotNone(ldconfig_block)
+        assert ldconfig_block is not None
+        block_text = ldconfig_block.group("body")
 
-        # Case B: fatal SystemExit in setup_wsl_mounts still joins the ldconfig thread
-        fail_ld_finished = threading.Event()
-
-        def _slow_ldconfig() -> bool:
-            time.sleep(0.05)
-            fail_ld_finished.set()
-            return True
-
-        with (
-            mock.patch.object(
-                boot_setup, "ensure_wsl_ldconfig", side_effect=_slow_ldconfig
-            ),
-            mock.patch.object(
-                boot_setup, "setup_wsl_mounts", side_effect=SystemExit(1)
-            ),
-            mock.patch.object(boot_setup, "setup_filesystem"),
-            mock.patch.object(boot_setup, "align_workspace_groups_and_permissions"),
-            mock.patch.object(boot_setup, "detect_gpu_and_write_json"),
-            mock.patch.object(boot_setup, "stage_launcher_token"),
-        ):
-            with self.assertRaises(SystemExit) as ctx:
-                boot_setup.main()
-            self.assertEqual(ctx.exception.code, 1)
-
-        self.assertTrue(
-            fail_ld_finished.is_set(),
-            "boot_setup.main() must join ldconfig thread in finally on SystemExit",
+        self.assertIn(
+            "setpriv --no-new-privs --inh-caps=-net_admin,-net_raw,-sys_admin "
+            "--bounding-set=-net_admin,-net_raw,-sys_admin --",
+            block_text,
         )
+        self.assertIn(
+            "env -u HI0_LAUNCHER_TOKEN -u _HI0_STDIN_LAUNCHER_TOKEN",
+            block_text,
+        )
+        self.assertIn("timeout -k 3 15 python3 -I -c", block_text)
+        self.assertIn("import boot_setup; boot_setup.ensure_wsl_ldconfig()", block_text)
+        self.assertIn("</dev/null >/dev/null 2>&1 &", block_text)
+
+        scrub_idx = ep_text.index("unset HI0_LAUNCHER_TOKEN _HI0_STDIN_LAUNCHER_TOKEN")
+        rc_unset_idx = ep_text.index("unset _boot_setup_rc")
+        ldconfig_idx = ldconfig_block.start()
+        fifo_idx = ep_text.index("_AUTH_PROXY_PIPE=")
+        setpriv_uid1000_idx = ep_text.index("exec setpriv --reuid=1000")
+        self.assertLess(scrub_idx, ldconfig_idx)
+        self.assertLess(rc_unset_idx, ldconfig_idx)
+        self.assertLess(ldconfig_idx, fifo_idx)
+        self.assertLess(ldconfig_idx, setpriv_uid1000_idx)
 
     def test_wsl_mountinfo_parsing_and_umount_skip_or_fallback(self) -> None:
         self.assertEqual(
@@ -1719,71 +1710,49 @@ class TestContainerScriptsHardening(unittest.TestCase):
             finally:
                 release_ws_worker.set()
 
-    def test_boot_setup_main_bounded_ldconfig_join_normal_and_system_exit(self) -> None:
-        # Case A: stalled ldconfig does not block normal main() exit and runs as daemon thread
-        release_ld = threading.Event()
-        observed_daemon: list[bool] = []
-        try:
+    def test_boot_setup_main_does_not_block_on_ldconfig_normal_and_system_exit(
+        self,
+    ) -> None:
+        # Case A: normal main() returns immediately without calling ensure_wsl_ldconfig
+        def _would_block_ldconfig() -> bool:
+            raise AssertionError("boot_setup.main() must not call ensure_wsl_ldconfig")
 
-            def _stalled_ldconfig() -> bool:
-                observed_daemon.append(threading.current_thread().daemon)
-                release_ld.wait(timeout=5.0)
-                return True
+        start = time.monotonic()
+        with (
+            mock.patch.object(
+                boot_setup, "ensure_wsl_ldconfig", side_effect=_would_block_ldconfig
+            ) as mock_ldconfig,
+            mock.patch.object(boot_setup, "setup_wsl_mounts"),
+            mock.patch.object(boot_setup, "setup_filesystem"),
+            mock.patch.object(boot_setup, "align_workspace_groups_and_permissions"),
+            mock.patch.object(boot_setup, "detect_gpu_and_write_json"),
+            mock.patch.object(boot_setup, "stage_launcher_token"),
+        ):
+            boot_setup.main()
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 1.0)
+        mock_ldconfig.assert_not_called()
 
-            stderr_buf = io.StringIO()
-            start = time.monotonic()
-            with (
-                mock.patch.object(
-                    boot_setup, "ensure_wsl_ldconfig", side_effect=_stalled_ldconfig
-                ),
-                mock.patch.object(boot_setup, "setup_wsl_mounts"),
-                mock.patch.object(boot_setup, "setup_filesystem"),
-                mock.patch.object(boot_setup, "align_workspace_groups_and_permissions"),
-                mock.patch.object(boot_setup, "detect_gpu_and_write_json"),
-                mock.patch.object(boot_setup, "stage_launcher_token"),
-                contextlib.redirect_stderr(stderr_buf),
-            ):
-                boot_setup.main(ldconfig_join_timeout=0.05)
-            elapsed = time.monotonic() - start
-            self.assertLess(elapsed, 1.0)
-            self.assertEqual(observed_daemon, [True])
-            self.assertIn("ldconfig thread still running", stderr_buf.getvalue())
-        finally:
-            release_ld.set()
-
-        # Case B: stalled ldconfig does not block SystemExit propagation from setup_wsl_mounts
-        release_ld_exit = threading.Event()
-        try:
-
-            def _stalled_ldconfig_exit() -> bool:
-                release_ld_exit.wait(timeout=5.0)
-                return True
-
-            stderr_buf = io.StringIO()
-            start = time.monotonic()
-            with (
-                mock.patch.object(
-                    boot_setup,
-                    "ensure_wsl_ldconfig",
-                    side_effect=_stalled_ldconfig_exit,
-                ),
-                mock.patch.object(
-                    boot_setup, "setup_wsl_mounts", side_effect=SystemExit(124)
-                ),
-                mock.patch.object(boot_setup, "setup_filesystem"),
-                mock.patch.object(boot_setup, "align_workspace_groups_and_permissions"),
-                mock.patch.object(boot_setup, "detect_gpu_and_write_json"),
-                mock.patch.object(boot_setup, "stage_launcher_token"),
-                contextlib.redirect_stderr(stderr_buf),
-                self.assertRaises(SystemExit) as ctx,
-            ):
-                boot_setup.main(ldconfig_join_timeout=0.05)
-            elapsed = time.monotonic() - start
-            self.assertEqual(ctx.exception.code, 124)
-            self.assertLess(elapsed, 1.0)
-            self.assertIn("ldconfig thread still running", stderr_buf.getvalue())
-        finally:
-            release_ld_exit.set()
+        # Case B: SystemExit from setup_wsl_mounts propagates immediately without calling ldconfig
+        start = time.monotonic()
+        with (
+            mock.patch.object(
+                boot_setup, "ensure_wsl_ldconfig", side_effect=_would_block_ldconfig
+            ) as mock_ldconfig_exit,
+            mock.patch.object(
+                boot_setup, "setup_wsl_mounts", side_effect=SystemExit(124)
+            ),
+            mock.patch.object(boot_setup, "setup_filesystem"),
+            mock.patch.object(boot_setup, "align_workspace_groups_and_permissions"),
+            mock.patch.object(boot_setup, "detect_gpu_and_write_json"),
+            mock.patch.object(boot_setup, "stage_launcher_token"),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            boot_setup.main()
+        elapsed = time.monotonic() - start
+        self.assertEqual(ctx.exception.code, 124)
+        self.assertLess(elapsed, 1.0)
+        mock_ldconfig_exit.assert_not_called()
 
     def test_entrypoint_outer_timeout_guards_boot_setup_main(self) -> None:
         with open(ENTRYPOINT_SH, encoding="utf-8") as f:
