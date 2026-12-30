@@ -159,6 +159,7 @@ test('BaseOciContainerVmDriver: VirtioFS .hi0-mount-id matching reuses container
   try {
     const displayPort = 48180;
     const launcherPort = launcher.port;
+    const audioPort = 48182;
     const vmName = 'hi0-mount-test';
     const runningListJson = JSON.stringify([
       {
@@ -169,6 +170,7 @@ test('BaseOciContainerVmDriver: VirtioFS .hi0-mount-id matching reuses container
           publishedPorts: [
             { hostPort: displayPort, containerPort: 48080 },
             { hostPort: launcherPort, containerPort: 48081 },
+            { hostPort: audioPort, containerPort: 48082 },
           ],
         },
       },
@@ -181,6 +183,7 @@ test('BaseOciContainerVmDriver: VirtioFS .hi0-mount-id matching reuses container
       vmName,
       displayPort,
       launcherPort,
+      audioPort,
       execContainer: async (args) => {
         matchCalls.push([...args]);
         if (args[0] === 'system' && args[1] === 'status') return 'running';
@@ -205,6 +208,16 @@ test('BaseOciContainerVmDriver: VirtioFS .hi0-mount-id matching reuses container
     assert.equal(existsSync(join(vmMatch.workspaceDir, '.hi0', '.hi0-mount-id')), true);
     writeFileSync(join(vmMatch.appsDir, '.hi0-mount-id'), 'mount-id-abc\n', 'utf8');
     writeFileSync(join(vmMatch.workspaceDir, '.hi0', '.hi0-mount-id'), 'ws-mount-id-xyz\n', 'utf8');
+    writeFileSync(
+      join(dir, '.container-config-fingerprint.json'),
+      JSON.stringify({
+        version: 1,
+        runtime: vmMatch.runtime,
+        vmName: vmMatch.vmName,
+        fingerprint: vmMatch.computeContainerConfigFingerprint(),
+      }),
+      'utf8',
+    );
 
     const matchStatus = await vmMatch.ensureRunning();
     assert.equal(matchStatus.vmRunning, true);
@@ -219,6 +232,7 @@ test('BaseOciContainerVmDriver: VirtioFS .hi0-mount-id matching reuses container
       vmName,
       displayPort,
       launcherPort,
+      audioPort,
       execContainer: async (args) => {
         mismatchCalls.push([...args]);
         if (args[0] === 'system' && args[1] === 'status') return 'running';
@@ -249,6 +263,7 @@ test('BaseOciContainerVmDriver: VirtioFS .hi0-mount-id matching reuses container
       vmName,
       displayPort,
       launcherPort,
+      audioPort,
       execContainer: async (args) => {
         errorCalls.push([...args]);
         if (args[0] === 'system' && args[1] === 'status') return 'running';
