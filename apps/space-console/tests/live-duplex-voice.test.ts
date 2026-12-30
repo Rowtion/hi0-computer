@@ -9620,3 +9620,636 @@ test('useLiveDuplexVoice reconciles live.output attribution, reconnect voice/ses
       prevCancelAnimationFrame;
   }
 });
+
+test('useLiveDuplexVoice attaches and replaces live mic capture on the latest active stream during WebSocket startup recovery', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const { useLiveDuplexVoice } = await import('../src/managed-agent/useLiveDuplexVoice');
+
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevNavigator = (globalThis as { navigator?: unknown }).navigator;
+  const prevWebSocket = (globalThis as { WebSocket?: unknown }).WebSocket;
+  const prevRtcPeerConnection = (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection;
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const prevAudioWorkletNode = (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode;
+  const prevCancelAnimationFrame = (globalThis as { cancelAnimationFrame?: unknown })
+    .cancelAnimationFrame;
+
+  const createDeferred = <T,>() => {
+    let resolve!: (value: T) => void;
+    let reject!: (err: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+
+  const waitFor = async (predicate: () => boolean, timeoutMs = 4_000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() > deadline) {
+        throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+      }
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
+
+  interface FakeTrack {
+    kind: 'audio';
+    readyState: 'live' | 'ended';
+    stopped: boolean;
+    onended: (() => void) | null;
+    getSettings: () => { deviceId: string };
+    stop: () => void;
+    emitEnded: () => void;
+  }
+
+  interface FakeStream {
+    id: string;
+    track: FakeTrack;
+    getTracks: () => FakeTrack[];
+    getAudioTracks: () => FakeTrack[];
+  }
+
+  const createFakeMicStream = (id: string): FakeStream => {
+    const track: FakeTrack = {
+      kind: 'audio',
+      readyState: 'live',
+      stopped: false,
+      onended: null,
+      getSettings: () => ({ deviceId: id }),
+      stop() {
+        this.stopped = true;
+        this.readyState = 'ended';
+      },
+      emitEnded() {
+        this.readyState = 'ended';
+        this.onended?.();
+      },
+    };
+    return {
+      id,
+      track,
+      getTracks: () => [track],
+      getAudioTracks: () => [track],
+    };
+  };
+
+  interface FakeSourceNode {
+    stream: FakeStream;
+    connectedTo: unknown[];
+    disconnected: boolean;
+    disconnectedTargets: unknown[];
+    connect: (dest: unknown) => void;
+    disconnect: (dest?: unknown) => void;
+  }
+
+  interface FakeScriptProcessor {
+    onaudioprocess: ((ev: AudioProcessingEvent) => void) | null;
+    disconnected: boolean;
+    connect: () => void;
+    disconnect: () => void;
+    emitPcmFrame: (amplitude?: number) => void;
+  }
+
+  interface FakeAudioContextRecord {
+    state: AudioContextState;
+    mediaStreamSources: FakeSourceNode[];
+    scriptProcessors: FakeScriptProcessor[];
+  }
+
+  const activeHooks: Array<ReturnType<typeof useLiveDuplexVoice>> = [];
+
+  const setupHarness = (opts: {
+    search?: string;
+    deferPlayerAddModule?: boolean;
+    withRtcPeerConnection?: boolean;
+  }) => {
+    const sockets: FakeWebSocket[] = [];
+    const audioContexts: FakeAudioContextRecord[] = [];
+    const mediaStreamSources: FakeSourceNode[] = [];
+    const scriptProcessors: FakeScriptProcessor[] = [];
+    const diagEvents: Array<{ stage: string; detail?: string }> = [];
+    const getUserMediaQueue: Array<Promise<MediaStream>> = [];
+    const playerAddModuleDeferred = createDeferred<void>();
+    let playerAddModuleCalls = 0;
+
+    class FakeAudioWorkletNode {
+      readonly port = {
+        onmessage: null as ((ev: MessageEvent) => void) | null,
+        postMessage: () => undefined,
+      };
+      connect() {
+        return undefined;
+      }
+      disconnect() {
+        return undefined;
+      }
+    }
+
+    class FakeWebSocket {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      static readonly CLOSED = 3;
+
+      url: string;
+      binaryType = 'blob';
+      readyState = FakeWebSocket.CONNECTING;
+      bufferedAmount = 0;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: ((ev: CloseEvent) => void) | null = null;
+      sentBinary: ArrayBuffer[] = [];
+
+      constructor(url: string) {
+        this.url = url;
+        sockets.push(this);
+      }
+
+      send(data: unknown) {
+        if (data instanceof ArrayBuffer) {
+          this.sentBinary.push(data);
+        } else if (typeof data === 'string') {
+          try {
+            const parsed = JSON.parse(data) as { type?: string; stage?: string; detail?: string };
+            if (parsed.type === 'client.audio_diag' && typeof parsed.stage === 'string') {
+              diagEvents.push({ stage: parsed.stage, detail: parsed.detail });
+            }
+          } catch {
+            // Ignore non-JSON
+          }
+        }
+      }
+
+      close() {
+        this.readyState = FakeWebSocket.CLOSED;
+      }
+
+      simulateOpen() {
+        this.readyState = FakeWebSocket.OPEN;
+        this.onopen?.();
+      }
+
+      simulateJsonMessage(payload: Record<string, unknown>) {
+        this.onmessage?.({ data: JSON.stringify(payload) } as MessageEvent);
+      }
+
+      simulateClose(code: number, reason = '') {
+        this.readyState = FakeWebSocket.CLOSED;
+        this.onclose?.({ code, reason } as CloseEvent);
+      }
+    }
+
+    class FakeAudioContext {
+      sampleRate = 48_000;
+      currentTime = 1.0;
+      destination = {};
+      onstatechange: (() => void) | null = null;
+      readonly record: FakeAudioContextRecord;
+      readonly audioWorklet = {
+        addModule: (url: string) => {
+          if (url.includes('live-pcm-player')) {
+            playerAddModuleCalls += 1;
+            if (opts.deferPlayerAddModule) {
+              return playerAddModuleDeferred.promise;
+            }
+            return Promise.resolve();
+          }
+          return Promise.reject(new Error('worklet_disabled_in_test'));
+        },
+      };
+
+      constructor() {
+        this.record = {
+          state: 'running',
+          mediaStreamSources: [],
+          scriptProcessors: [],
+        };
+        audioContexts.push(this.record);
+      }
+
+      get state(): AudioContextState {
+        return this.record.state;
+      }
+
+      resume() {
+        if (this.record.state !== 'closed') {
+          this.record.state = 'running';
+        }
+        return Promise.resolve();
+      }
+
+      close() {
+        this.record.state = 'closed';
+        return Promise.resolve();
+      }
+
+      createGain() {
+        return {
+          gain: {
+            value: 1,
+            setValueAtTime: () => undefined,
+            setTargetAtTime: () => undefined,
+            linearRampToValueAtTime: () => undefined,
+            exponentialRampToValueAtTime: () => undefined,
+          },
+          connect: () => undefined,
+          disconnect: () => undefined,
+        };
+      }
+
+      createAnalyser() {
+        return {
+          fftSize: 256,
+          smoothingTimeConstant: 0.5,
+          connect: () => undefined,
+          disconnect: () => undefined,
+          getFloatTimeDomainData: () => undefined,
+        };
+      }
+
+      createMediaStreamSource(stream: MediaStream) {
+        const node: FakeSourceNode = {
+          stream: stream as unknown as FakeStream,
+          connectedTo: [],
+          disconnected: false,
+          disconnectedTargets: [],
+          connect(dest: unknown) {
+            this.connectedTo.push(dest);
+          },
+          disconnect(dest?: unknown) {
+            if (dest !== undefined) {
+              this.disconnectedTargets.push(dest);
+            } else {
+              this.disconnected = true;
+            }
+          },
+        };
+        this.record.mediaStreamSources.push(node);
+        mediaStreamSources.push(node);
+        return node;
+      }
+
+      createScriptProcessor() {
+        const proc: FakeScriptProcessor = {
+          onaudioprocess: null,
+          disconnected: false,
+          connect: () => undefined,
+          disconnect() {
+            this.disconnected = true;
+          },
+          emitPcmFrame(amplitude = 0.25) {
+            const channel = new Float32Array(512).fill(amplitude);
+            this.onaudioprocess?.({
+              inputBuffer: {
+                sampleRate: 48_000,
+                getChannelData: () => channel,
+              },
+            } as unknown as AudioProcessingEvent);
+          },
+        };
+        this.record.scriptProcessors.push(proc);
+        scriptProcessors.push(proc);
+        return proc;
+      }
+
+      createMediaStreamDestination() {
+        const fakeTrack = { kind: 'audio', stop: () => undefined };
+        return {
+          stream: {
+            getTracks: () => [fakeTrack],
+            getAudioTracks: () => [fakeTrack],
+          },
+          connect: () => undefined,
+          disconnect: () => undefined,
+        };
+      }
+
+      createBuffer(channels: number, length: number, sampleRate: number) {
+        const data = new Float32Array(length);
+        return {
+          numberOfChannels: channels,
+          length,
+          sampleRate,
+          duration: length / sampleRate,
+          getChannelData: () => data,
+        };
+      }
+
+      createBufferSource() {
+        return {
+          buffer: null,
+          onended: null,
+          connect: () => undefined,
+          disconnect: () => undefined,
+          start: () => undefined,
+          stop: () => undefined,
+        };
+      }
+    }
+
+    (globalThis as { WebSocket?: unknown }).WebSocket = FakeWebSocket;
+    (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode = FakeAudioWorkletNode;
+    (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection = opts.withRtcPeerConnection
+      ? class FakeUnusedRtcPeerConnection {
+          close() {
+            return undefined;
+          }
+        }
+      : undefined;
+    (globalThis as { document?: unknown }).document = {
+      hidden: false,
+      body: { appendChild: () => undefined },
+      createElement: () => ({
+        autoplay: false,
+        playsInline: false,
+        muted: false,
+        volume: 1,
+        srcObject: null,
+        style: {},
+        setAttribute: () => undefined,
+        play: () => Promise.resolve(),
+        pause: () => undefined,
+        remove: () => undefined,
+      }),
+    };
+    const fakeCancelRaf = () => undefined;
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = fakeCancelRaf;
+    (globalThis as { window?: unknown }).window = {
+      AudioContext: FakeAudioContext,
+      location: {
+        origin: 'http://127.0.0.1:17788',
+        search: opts.search ?? '?liveTransport=websocket',
+      },
+      localStorage: {
+        getItem: () => null,
+        setItem: () => undefined,
+        removeItem: () => undefined,
+      },
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: fakeCancelRaf,
+    };
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: {
+        mediaDevices: {
+          getUserMedia: () => {
+            const next = getUserMediaQueue.shift();
+            if (!next) {
+              throw new Error('Unexpected getUserMedia call with empty queue');
+            }
+            return next;
+          },
+          addEventListener: () => undefined,
+          removeEventListener: () => undefined,
+        },
+      },
+    });
+
+    let capturedHook: ReturnType<typeof useLiveDuplexVoice> | null = null;
+    function Harness() {
+      capturedHook = useLiveDuplexVoice({ sessionId: 'msess_ws_mic_recovery', configured: true });
+      return null;
+    }
+    renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(Harness)));
+    assert.ok(capturedHook);
+    const hook = capturedHook as ReturnType<typeof useLiveDuplexVoice>;
+    activeHooks.push(hook);
+
+    return {
+      hook,
+      sockets,
+      audioContexts,
+      mediaStreamSources,
+      scriptProcessors,
+      diagEvents,
+      enqueueMicStream: (stream: FakeStream) => {
+        getUserMediaQueue.push(Promise.resolve(stream as unknown as MediaStream));
+      },
+      enqueueDeferredMic: () => {
+        const d = createDeferred<MediaStream>();
+        getUserMediaQueue.push(d.promise);
+        return d;
+      },
+      resolvePlayerAddModule: () => {
+        playerAddModuleDeferred.resolve();
+      },
+      getPlayerAddModuleCalls: () => playerAddModuleCalls,
+    };
+  };
+
+  try {
+    // 1. Mic replacement (including repeated device switches) while sink.init() is pending
+    {
+      const h = setupHarness({ search: '?liveTransport=websocket', deferPlayerAddModule: true });
+      const initialMicDeferred = h.enqueueDeferredMic();
+      const stream1 = createFakeMicStream('mic-initial-1');
+      const stream2 = createFakeMicStream('mic-recovered-2');
+      const stream3 = createFakeMicStream('mic-recovered-3');
+
+      void h.hook.start();
+      assert.equal(h.sockets.length, 1);
+      h.sockets[0]!.simulateOpen();
+      h.sockets[0]!.simulateJsonMessage({ type: 'live.ready', transport: 'websocket' });
+
+      await waitFor(() => h.getPlayerAddModuleCalls() === 1);
+      initialMicDeferred.resolve(stream1 as unknown as MediaStream);
+      await waitFor(() => stream1.track.onended !== null);
+
+      assert.equal(
+        h.mediaStreamSources.length,
+        0,
+        'No mic source should be attached while sink.init() is pending before recovery',
+      );
+      assert.equal(h.scriptProcessors.length, 0);
+
+      // First recovery during pending sink.init() must attach live capture on stream2
+      h.enqueueMicStream(stream2);
+      stream1.track.emitEnded();
+      await waitFor(() => h.diagEvents.filter((e) => e.stage === 'mic_recovered').length === 1);
+
+      assert.equal(stream1.track.stopped, true, 'Replaced initial stream tracks must be stopped');
+      assert.equal(h.mediaStreamSources.length, 1, 'First recovery must create one source node');
+      assert.equal(
+        h.mediaStreamSources[0]!.stream.id,
+        'mic-recovered-2',
+        'Capture must attach to the recovered stream, not the stopped initial stream',
+      );
+      assert.equal(
+        h.scriptProcessors.length,
+        1,
+        'First recovery during pending sink.init() must start live mic capture',
+      );
+      assert.ok(
+        h.mediaStreamSources[0]!.connectedTo.includes(h.scriptProcessors[0]),
+        'Recovered source node must be connected to live capture processor',
+      );
+
+      h.scriptProcessors[0]!.emitPcmFrame(0.3);
+      assert.equal(
+        h.sockets[0]!.sentBinary.length,
+        1,
+        'PCM frames from recovered mic must stream over WebSocket immediately',
+      );
+
+      // Second recovery while sink.init() is STILL pending must hot-swap source without duplicating capture
+      h.enqueueMicStream(stream3);
+      stream2.track.emitEnded();
+      await waitFor(() => h.diagEvents.filter((e) => e.stage === 'mic_recovered').length === 2);
+
+      assert.equal(stream2.track.stopped, true);
+      assert.equal(h.mediaStreamSources.length, 2);
+      assert.equal(h.mediaStreamSources[0]!.disconnected, true, 'Previous source must disconnect');
+      assert.equal(h.mediaStreamSources[1]!.stream.id, 'mic-recovered-3');
+      assert.equal(
+        h.scriptProcessors.length,
+        1,
+        'Subsequent recovery must reuse existing capture controller via replaceSource',
+      );
+      assert.ok(
+        h.mediaStreamSources[1]!.connectedTo.includes(h.scriptProcessors[0]),
+        'Second recovered source must connect to the existing capture processor',
+      );
+
+      // Resolving sink.init() lets finishWebSocketStartup resume; it must NOT duplicate capture or revert to stream1
+      h.resolvePlayerAddModule();
+      await new Promise((r) => setTimeout(r, 30));
+
+      assert.equal(h.mediaStreamSources.length, 2);
+      assert.equal(h.scriptProcessors.length, 1);
+      h.scriptProcessors[0]!.emitPcmFrame(0.3);
+      assert.equal(
+        h.sockets[0]!.sentBinary.length,
+        2,
+        'Capture must continue streaming PCM after sink.init() finishes',
+      );
+      h.hook.stop();
+    }
+
+    // 2. Mic replacement before fallbackCtxRef creation -> finishWebSocketStartup attaches latest active stream
+    {
+      const h = setupHarness({
+        search: '?liveTransport=webrtc',
+        deferPlayerAddModule: false,
+        withRtcPeerConnection: true,
+      });
+      const stream1 = createFakeMicStream('mic-pre-ctx-1');
+      const stream2 = createFakeMicStream('mic-pre-ctx-2');
+      h.enqueueMicStream(stream1);
+
+      void h.hook.start();
+      assert.equal(h.sockets.length, 1);
+      await waitFor(() => stream1.track.onended !== null);
+
+      // Mic recovers while WS is still connecting (WebRTC branch updates mediaStreamRef; fallbackCtx has no capture yet)
+      h.enqueueMicStream(stream2);
+      stream1.track.emitEnded();
+      await waitFor(() => stream1.track.stopped);
+      const fallbackCtx = h.audioContexts[0]!;
+      assert.equal(
+        fallbackCtx.mediaStreamSources.length,
+        0,
+        'Fallback AudioContext must not have attached mic capture before WebSocket fallback activates',
+      );
+
+      // Abnormal close on WS #1 triggers early retry which switches transport to WebSocket
+      h.sockets[0]!.simulateClose(1006, 'Early drop before open');
+      await waitFor(() => h.sockets.length === 2, 3_500);
+      h.sockets[1]!.simulateOpen();
+      h.sockets[1]!.simulateJsonMessage({ type: 'live.ready', transport: 'websocket' });
+
+      await waitFor(() => fallbackCtx.scriptProcessors.length === 1);
+      assert.equal(fallbackCtx.mediaStreamSources.length, 1);
+      assert.equal(
+        fallbackCtx.mediaStreamSources[0]!.stream.id,
+        'mic-pre-ctx-2',
+        'finishWebSocketStartup must attach mediaStreamRef.current rather than the stopped initial stream',
+      );
+      assert.equal(stream2.track.stopped, false);
+      fallbackCtx.scriptProcessors[0]!.emitPcmFrame(0.3);
+      assert.equal(
+        h.sockets[1]!.sentBinary.length,
+        1,
+        'Active recovered stream must transmit PCM over the fallback WebSocket',
+      );
+      h.hook.stop();
+    }
+
+    // 3. Post-startup source replacement swaps source on existing capture without creating a second capture
+    {
+      const h = setupHarness({ search: '?liveTransport=websocket', deferPlayerAddModule: false });
+      const stream1 = createFakeMicStream('mic-post-1');
+      const stream2 = createFakeMicStream('mic-post-2');
+      h.enqueueMicStream(stream1);
+
+      void h.hook.start();
+      h.sockets[0]!.simulateOpen();
+      h.sockets[0]!.simulateJsonMessage({ type: 'live.ready', transport: 'websocket' });
+
+      await waitFor(() => h.scriptProcessors.length === 1);
+      assert.equal(h.mediaStreamSources.length, 1);
+      assert.equal(h.mediaStreamSources[0]!.stream.id, 'mic-post-1');
+
+      h.enqueueMicStream(stream2);
+      stream1.track.emitEnded();
+      await waitFor(() => h.diagEvents.filter((e) => e.stage === 'mic_recovered').length === 1);
+
+      assert.equal(h.mediaStreamSources.length, 2);
+      assert.equal(h.mediaStreamSources[0]!.disconnected, true);
+      assert.equal(h.mediaStreamSources[1]!.stream.id, 'mic-post-2');
+      assert.equal(h.scriptProcessors.length, 1, 'Post-startup swap must not recreate capture');
+      assert.ok(h.mediaStreamSources[1]!.connectedTo.includes(h.scriptProcessors[0]));
+
+      h.scriptProcessors[0]!.emitPcmFrame(0.3);
+      assert.equal(h.sockets[0]!.sentBinary.length, 1);
+      h.hook.stop();
+    }
+
+    // 4. Stopping session while sink.init() is pending skips mic attachment cleanly
+    {
+      const h = setupHarness({ search: '?liveTransport=websocket', deferPlayerAddModule: true });
+      const stream1 = createFakeMicStream('mic-stop-pending');
+      h.enqueueMicStream(stream1);
+
+      void h.hook.start();
+      h.sockets[0]!.simulateOpen();
+      await waitFor(() => h.getPlayerAddModuleCalls() === 1 && stream1.track.onended !== null);
+
+      h.hook.stop();
+      h.resolvePlayerAddModule();
+      await new Promise((r) => setTimeout(r, 30));
+
+      assert.equal(
+        h.mediaStreamSources.length,
+        0,
+        'Stopping before finishWebSocketStartup resumes must skip mic attachment',
+      );
+      assert.equal(h.scriptProcessors.length, 0);
+    }
+  } finally {
+    for (const h of activeHooks) {
+      try {
+        h.stop();
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+    (globalThis as { window?: unknown }).window = prevWindow;
+    if (prevNavigator !== undefined) {
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        writable: true,
+        value: prevNavigator,
+      });
+    }
+    (globalThis as { WebSocket?: unknown }).WebSocket = prevWebSocket;
+    (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection = prevRtcPeerConnection;
+    (globalThis as { document?: unknown }).document = prevDocument;
+    (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode = prevAudioWorkletNode;
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame =
+      prevCancelAnimationFrame;
+  }
+});
