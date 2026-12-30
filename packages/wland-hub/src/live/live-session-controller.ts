@@ -2847,6 +2847,9 @@ export async function runLiveClientSession(
           capabilities: transport.capabilities,
         });
         bootstrapOrchestrator.onLiveReady();
+        if (!cleanedUp && !bootstrapOrchestrator.isBootstrapMode) {
+          imBridge.flushPendingInputs();
+        }
         return;
       }
       case 'audio.output': {
