@@ -702,8 +702,9 @@ test('No-voice Act 1 entry, voice-error fallback reveal, progress ring, and gate
 
   // App.tsx forwards skipLiveVoice to SpiritOrbDock.startBootstrapVoice
   const startIdx = appSrc.indexOf('const handleStartVoiceBootstrap = useCallback(');
-  assert.ok(startIdx >= 0);
-  const startSlice = appSrc.slice(startIdx, startIdx + 800);
+  const replayIdx = appSrc.indexOf('const handleReplayVoiceBootstrap = useCallback(', startIdx);
+  assert.ok(startIdx >= 0 && replayIdx > startIdx);
+  const startSlice = appSrc.slice(startIdx, replayIdx);
   assert.ok(startSlice.includes('skipLiveVoice: Boolean(opts.skipLiveVoice)'));
 
   // SpiritOrbDock.startBootstrapVoice returns before liveStartVoice when skipLiveVoice is true
