@@ -244,9 +244,6 @@ export class LiveImBridge {
     }
 
     if (ev.type === 'question.asked') {
-      if (isDelegated) {
-        this.options.onDelegatedTaskTerminal?.(ev.sessionId);
-      }
       this.options.onAllowedModelReplyTrigger?.();
       const firstPrompt = ev.question?.questions?.[0]?.question ?? 'Worker needs confirmation.';
       const summary = redactSecretText(firstPrompt).slice(0, 260);
