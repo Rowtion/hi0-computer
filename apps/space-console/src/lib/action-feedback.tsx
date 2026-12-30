@@ -16,6 +16,7 @@ export interface DesktopToastPayload {
   tone: 'info' | 'success' | 'warning';
   actionLabel?: string;
   onAction?: () => void;
+  onDismiss?: () => void;
   createdAt?: string;
 }
 
@@ -61,6 +62,8 @@ interface ToastScheduleEntry {
 export function ActionFeedbackProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<DesktopToastPayload[]>([]);
   const schedulesRef = useRef<Map<string, ToastScheduleEntry>>(new Map());
+  const dismissCallbacksRef = useRef<Map<string, () => void>>(new Map());
+  const activeIdsRef = useRef<string[]>([]);
   const pausedRef = useRef(false);
 
   const clearTimer = useCallback((id: string) => {
@@ -73,29 +76,42 @@ export function ActionFeedbackProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const scheduleExpiry = useCallback((id: string, delayMs: number) => {
-    const existing = schedulesRef.current.get(id);
-    if (existing?.timer !== null && existing?.timer !== undefined) {
-      clearTimeout(existing.timer);
+  const invokeOnDismiss = useCallback((id: string) => {
+    const cb = dismissCallbacksRef.current.get(id);
+    if (cb) {
+      dismissCallbacksRef.current.delete(id);
+      cb();
     }
-    if (pausedRef.current) {
+  }, []);
+
+  const scheduleExpiry = useCallback(
+    (id: string, delayMs: number) => {
+      const existing = schedulesRef.current.get(id);
+      if (existing?.timer !== null && existing?.timer !== undefined) {
+        clearTimeout(existing.timer);
+      }
+      if (pausedRef.current) {
+        schedulesRef.current.set(id, {
+          timer: null,
+          remainingMs: delayMs,
+          startedAtMs: Date.now(),
+        });
+        return;
+      }
+      const timer = setTimeout(() => {
+        schedulesRef.current.delete(id);
+        activeIdsRef.current = activeIdsRef.current.filter((itemId) => itemId !== id);
+        invokeOnDismiss(id);
+        setToasts((prev) => prev.filter((item) => item.id !== id));
+      }, delayMs);
       schedulesRef.current.set(id, {
-        timer: null,
+        timer,
         remainingMs: delayMs,
         startedAtMs: Date.now(),
       });
-      return;
-    }
-    const timer = setTimeout(() => {
-      schedulesRef.current.delete(id);
-      setToasts((prev) => prev.filter((item) => item.id !== id));
-    }, delayMs);
-    schedulesRef.current.set(id, {
-      timer,
-      remainingMs: delayMs,
-      startedAtMs: Date.now(),
-    });
-  }, []);
+    },
+    [invokeOnDismiss],
+  );
 
   const setTrayPaused = useCallback(
     (paused: boolean) => {
@@ -126,9 +142,11 @@ export function ActionFeedbackProvider({ children }: { children: ReactNode }) {
   const dismissToast = useCallback(
     (id: string) => {
       clearTimer(id);
+      activeIdsRef.current = activeIdsRef.current.filter((itemId) => itemId !== id);
+      invokeOnDismiss(id);
       setToasts((prev) => prev.filter((item) => item.id !== id));
     },
-    [clearTimer],
+    [clearTimer, invokeOnDismiss],
   );
 
   const pushToast = useCallback(
@@ -140,6 +158,17 @@ export function ActionFeedbackProvider({ children }: { children: ReactNode }) {
         createdAt: toast.createdAt ?? new Date().toISOString(),
       };
       clearTimer(id);
+      invokeOnDismiss(id);
+      if (toast.onDismiss) {
+        dismissCallbacksRef.current.set(id, toast.onDismiss);
+      }
+      const filteredIds = activeIdsRef.current.filter((itemId) => itemId !== id);
+      const evictedIds = filteredIds.length > 2 ? filteredIds.slice(0, filteredIds.length - 2) : [];
+      for (const evictedId of evictedIds) {
+        clearTimer(evictedId);
+        invokeOnDismiss(evictedId);
+      }
+      activeIdsRef.current = [...filteredIds.slice(-2), id];
       setToasts((prev) => {
         const filtered = prev.filter((item) => item.id !== id);
         return [...filtered.slice(-2), entry];
@@ -149,7 +178,7 @@ export function ActionFeedbackProvider({ children }: { children: ReactNode }) {
       }
       return id;
     },
-    [clearTimer, scheduleExpiry],
+    [clearTimer, invokeOnDismiss, scheduleExpiry],
   );
 
   const notifyWarning = useCallback(
@@ -160,6 +189,7 @@ export function ActionFeedbackProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const schedules = schedulesRef.current;
+    const dismissCallbacks = dismissCallbacksRef.current;
     return () => {
       for (const entry of schedules.values()) {
         if (entry.timer !== null) {
@@ -167,6 +197,11 @@ export function ActionFeedbackProvider({ children }: { children: ReactNode }) {
         }
       }
       schedules.clear();
+      for (const cb of dismissCallbacks.values()) {
+        cb();
+      }
+      dismissCallbacks.clear();
+      activeIdsRef.current = [];
     };
   }, []);
 
