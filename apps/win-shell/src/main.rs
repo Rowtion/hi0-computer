@@ -59,6 +59,7 @@ const SINGLE_INSTANCE_MUTEX: &str = "Local\\Hi0ComputerSingleInstanceMutex";
 const WEBVIEW2_DOWNLOAD_URL: &str = "https://go.microsoft.com/fwlink/p/?LinkId=2124703";
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../resources/tray-icon.png");
 const HIDE_UNLOAD_GRACE: Duration = Duration::from_secs(60);
+const BOOT_SPLASH_DELAY: Duration = Duration::from_millis(200);
 const MAX_HUB_RESTART_ATTEMPTS: u32 = 3;
 const HUB_MONITOR_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const HUB_LIVENESS_PROBE_INTERVAL: Duration = Duration::from_secs(10);
@@ -93,6 +94,7 @@ enum UserEvent {
     UnloadHiddenWebView {
         generation: u64,
     },
+    BootSplashTimeout,
     SingleInstanceWake,
     WakeWindow(ShellWakeCommand),
     Ipc(IpcMessage),
@@ -330,12 +332,45 @@ fn should_handle_window_focus(is_window_visible: bool, webview_recovery_blocked:
 fn should_auto_recover_webview_on_focus(
     is_window_visible: bool,
     webview_recovery_blocked: bool,
+    boot_splash_pending: bool,
     webview_loaded_hub: bool,
     webview_present: bool,
     webview_invalidated: bool,
 ) -> bool {
     should_handle_window_focus(is_window_visible, webview_recovery_blocked)
+        && !boot_splash_pending
         && (!webview_loaded_hub || !webview_present || webview_invalidated)
+}
+
+fn should_build_boot_splash_on_timeout(
+    boot_splash_pending: bool,
+    is_window_visible: bool,
+    webview_present: bool,
+    hub_url_present: bool,
+    active_error_page_present: bool,
+) -> bool {
+    boot_splash_pending
+        && is_window_visible
+        && !webview_present
+        && !hub_url_present
+        && !active_error_page_present
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HubReadyWebViewAction {
+    BuildDirect,
+    LoadUrl,
+}
+
+fn plan_hub_ready_webview_action(
+    webview_present: bool,
+    webview_invalidated: bool,
+) -> HubReadyWebViewAction {
+    if !webview_present || webview_invalidated {
+        HubReadyWebViewAction::BuildDirect
+    } else {
+        HubReadyWebViewAction::LoadUrl
+    }
 }
 
 fn should_reveal_window(webview_present: bool, webview_invalidated: bool) -> bool {
@@ -2565,22 +2600,19 @@ fn main() {
         Arc::clone(&hub_state),
         Arc::clone(&terminating),
     );
-    let initial_boot = boot_html(initial_locale, initial_is_dark);
-    let mut webview: Option<wry::WebView> =
-        match webview_factory.build(&window, initial_is_dark, Some(&initial_boot), None) {
-            Ok(wv) => Some(wv),
-            Err(err) => {
-                log_shell(&format!("failed to initialize WebView2: {err}"));
-                terminating.store(true, Ordering::SeqCst);
-                shutdown_hub(&hub_state);
-                flush_shell_logs(SHELL_LOG_FLUSH_TIMEOUT);
-                show_webview2_error_dialog(initial_locale, &err.to_string());
-                return;
-            }
-        };
+    let mut webview: Option<wry::WebView> = None;
+    let mut boot_splash_pending = show_window_on_launch;
 
     if show_window_on_launch {
         window.set_visible(true);
+        let splash_proxy = proxy.clone();
+        let splash_terminating = Arc::clone(&terminating);
+        thread::spawn(move || {
+            thread::sleep(BOOT_SPLASH_DELAY);
+            if !splash_terminating.load(Ordering::SeqCst) {
+                let _ = splash_proxy.send_event(UserEvent::BootSplashTimeout);
+            }
+        });
     }
 
     // Build native Windows system tray menu
@@ -2829,6 +2861,7 @@ fn main() {
                 ..
             } => {
                 // Hide to system tray with 60s grace window before unloading hidden WebView (D13)
+                boot_splash_pending = false;
                 user_hid_window = true;
                 dismissed_wake_session_key = last_wake_session_key.clone();
                 set_webview2_visible(&webview, false);
@@ -2899,6 +2932,7 @@ fn main() {
                 if should_auto_recover_webview_on_focus(
                     is_window_visible,
                     webview_recovery_blocked,
+                    boot_splash_pending,
                     webview_loaded_hub,
                     webview.is_some(),
                     webview_invalidated,
@@ -2939,10 +2973,54 @@ fn main() {
                         log_shell("released hidden WebView2 controller after 60s grace window");
                     }
                 }
+                UserEvent::BootSplashTimeout => {
+                    if terminating.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let should_build = should_build_boot_splash_on_timeout(
+                        boot_splash_pending,
+                        is_window_visible,
+                        webview.is_some(),
+                        hub_url.is_some(),
+                        active_error_page.is_some(),
+                    );
+                    boot_splash_pending = false;
+                    if should_build {
+                        let loc = *locale_ref.lock().unwrap();
+                        let is_dark = theme_preference.resolve_is_dark(system_dark);
+                        let boot = boot_html(loc, is_dark);
+                        match webview_factory.build(&window, is_dark, Some(&boot), None) {
+                            Ok(new_wv) => {
+                                apply_native_theme(&window, &new_wv, is_dark);
+                                webview = Some(new_wv);
+                                webview_invalidated = false;
+                                webview_loaded_hub = false;
+                                log_shell("built deferred boot splash WebView2 after timeout");
+                            }
+                            Err(err) => {
+                                log_shell(&format!(
+                                    "failed to initialize WebView2 for boot splash: {err}"
+                                ));
+                                handle_webview_failure(
+                                    &mut webview,
+                                    &mut webview_invalidated,
+                                    &mut webview_loaded_hub,
+                                    &mut webview_recovery_blocked,
+                                    &mut active_error_page,
+                                    &mut is_window_visible,
+                                    &mut user_hid_window,
+                                    loc,
+                                    &err.to_string(),
+                                );
+                            }
+                        }
+                    }
+                }
                 UserEvent::SingleInstanceWake => {
                     if terminating.load(Ordering::SeqCst) {
                         return;
                     }
+                    boot_splash_pending = false;
                     log_shell("single-instance IPC wake received; restoring window");
                     reset_webview_recovery_for_explicit_retry(
                         &mut webview_recovery_blocked,
@@ -2991,6 +3069,7 @@ fn main() {
                         cmd.reason.as_deref().unwrap_or("unknown")
                     ));
                     hide_unload.cancel();
+                    boot_splash_pending = false;
                     user_hid_window = false;
                     if cmd.force || cmd.focus {
                         dismissed_wake_session_key = None;
@@ -3035,6 +3114,7 @@ fn main() {
                     url,
                     needs_onboarding,
                 } => {
+                    boot_splash_pending = false;
                     active_error_page = None;
                     hub_url = Some(url.clone());
                     let loc = *locale_ref.lock().unwrap();
@@ -3050,36 +3130,42 @@ fn main() {
                     {
                         hide_unload.cancel();
                         let is_dark = theme_preference.resolve_is_dark(system_dark);
-                        if webview.is_none() || webview_invalidated {
-                            webview = None;
-                            match webview_factory.build(&window, is_dark, None, Some(&url)) {
-                                Ok(new_wv) => {
-                                    apply_native_theme(&window, &new_wv, is_dark);
-                                    webview = Some(new_wv);
-                                    webview_invalidated = false;
-                                    webview_loaded_hub = true;
-                                }
-                                Err(err) => {
-                                    log_shell(&format!(
-                                        "failed to rebuild WebView2 on HubReady: {err}"
-                                    ));
-                                    handle_webview_failure(
-                                        &mut webview,
-                                        &mut webview_invalidated,
-                                        &mut webview_loaded_hub,
-                                        &mut webview_recovery_blocked,
-                                        &mut active_error_page,
-                                        &mut is_window_visible,
-                                        &mut user_hid_window,
-                                        loc,
-                                        &err.to_string(),
-                                    );
-                                    return;
+                        match plan_hub_ready_webview_action(webview.is_some(), webview_invalidated)
+                        {
+                            HubReadyWebViewAction::BuildDirect => {
+                                webview = None;
+                                match webview_factory.build(&window, is_dark, None, Some(&url)) {
+                                    Ok(new_wv) => {
+                                        apply_native_theme(&window, &new_wv, is_dark);
+                                        webview = Some(new_wv);
+                                        webview_invalidated = false;
+                                        webview_loaded_hub = true;
+                                    }
+                                    Err(err) => {
+                                        log_shell(&format!(
+                                            "failed to rebuild WebView2 on HubReady: {err}"
+                                        ));
+                                        handle_webview_failure(
+                                            &mut webview,
+                                            &mut webview_invalidated,
+                                            &mut webview_loaded_hub,
+                                            &mut webview_recovery_blocked,
+                                            &mut active_error_page,
+                                            &mut is_window_visible,
+                                            &mut user_hid_window,
+                                            loc,
+                                            &err.to_string(),
+                                        );
+                                        return;
+                                    }
                                 }
                             }
-                        } else if let Some(ref wv) = webview {
-                            webview_loaded_hub = true;
-                            let _ = wv.load_url(&url);
+                            HubReadyWebViewAction::LoadUrl => {
+                                if let Some(ref wv) = webview {
+                                    webview_loaded_hub = true;
+                                    let _ = wv.load_url(&url);
+                                }
+                            }
                         }
                         if should_reveal_window(webview.is_some(), webview_invalidated)
                             && (!is_window_visible || window.is_minimized())
@@ -3325,6 +3411,7 @@ fn main() {
                     }
                 }
                 UserEvent::ShowStartupError { title, detail } => {
+                    boot_splash_pending = false;
                     hide_unload.cancel();
                     {
                         let mut g = hub_state.lock().unwrap();
@@ -3409,6 +3496,7 @@ fn main() {
                         item_toggle.set_text(ShellStrings::for_locale(loc).open_space);
                     }
                     IpcMessage::Close => {
+                        boot_splash_pending = false;
                         user_hid_window = true;
                         dismissed_wake_session_key = last_wake_session_key.clone();
                         set_webview2_visible(&webview, false);
@@ -3495,6 +3583,7 @@ fn main() {
                         open_logs_folder();
                     }
                     IpcMessage::Retry => {
+                        boot_splash_pending = false;
                         hide_unload.cancel();
                         reset_webview_recovery_for_explicit_retry(
                             &mut webview_recovery_blocked,
@@ -3595,6 +3684,7 @@ fn main() {
                     }
                 },
                 UserEvent::TrayClick => {
+                    boot_splash_pending = false;
                     reset_webview_recovery_for_explicit_retry(
                         &mut webview_recovery_blocked,
                         &mut webview_crash_tracker,
@@ -3619,6 +3709,7 @@ fn main() {
                 }
                 UserEvent::TrayMenu(id) => match id.as_str() {
                     "toggle" => {
+                        boot_splash_pending = false;
                         let loc = *locale_ref.lock().unwrap();
                         let s = ShellStrings::for_locale(loc);
                         if should_label_hide(is_window_visible, window.is_minimized()) {
@@ -3669,6 +3760,7 @@ fn main() {
                         open_logs_folder();
                     }
                     "reload" => {
+                        boot_splash_pending = false;
                         hide_unload.cancel();
                         reset_webview_recovery_for_explicit_retry(
                             &mut webview_recovery_blocked,
@@ -3837,16 +3929,17 @@ mod tests {
         boot_html, classify_main_frame_navigation, classify_new_window_request,
         compute_initial_window_bounds, decide_pre_spawn_hub_action, ensure_hub_child_started,
         is_allowed_ipc_request, is_trusted_ipc_sender_uri, is_trusted_media_permission_uri,
-        plan_ensure_webview_loaded, plan_hub_crash_recovery, plan_webview_failure_action,
-        reset_webview_recovery_for_explicit_retry, run_end_session_teardown,
-        should_apply_shell_wake, should_auto_recover_webview_on_focus, should_handle_window_focus,
-        should_label_hide, should_reclaim_existing_hub, should_reveal_window,
-        should_show_window_on_launch, shutdown_hub, startup_error_html,
-        stop_hub_for_restart_if_generation, wait_for_hub_readiness, ActiveErrorPage,
-        EnsureWebViewAction, HideUnloadScheduler, HubCrashAction, HubReadinessOutcome,
-        HubSpawnTransition, HubState, InitialWindowBounds, IpcMessage, MainFrameNavPolicy,
-        NewWindowPolicy, PreSpawnHubAction, WebViewCrashTracker, WebViewFailureAction,
-        HIDE_UNLOAD_GRACE, MAX_WEBVIEW_CRASH_RELOADS, NATIVE_BRIDGE_INIT_SCRIPT,
+        plan_ensure_webview_loaded, plan_hub_crash_recovery, plan_hub_ready_webview_action,
+        plan_webview_failure_action, reset_webview_recovery_for_explicit_retry,
+        run_end_session_teardown, should_apply_shell_wake, should_auto_recover_webview_on_focus,
+        should_build_boot_splash_on_timeout, should_handle_window_focus, should_label_hide,
+        should_reclaim_existing_hub, should_reveal_window, should_show_window_on_launch,
+        shutdown_hub, startup_error_html, stop_hub_for_restart_if_generation,
+        wait_for_hub_readiness, ActiveErrorPage, EnsureWebViewAction, HideUnloadScheduler,
+        HubCrashAction, HubReadinessOutcome, HubReadyWebViewAction, HubSpawnTransition, HubState,
+        InitialWindowBounds, IpcMessage, MainFrameNavPolicy, NewWindowPolicy, PreSpawnHubAction,
+        WebViewCrashTracker, WebViewFailureAction, HIDE_UNLOAD_GRACE, MAX_WEBVIEW_CRASH_RELOADS,
+        NATIVE_BRIDGE_INIT_SCRIPT,
     };
     use crate::runtime::{
         build_hub_auth_url, build_hub_process_command, build_terminate_stale_hub_ps_script,
@@ -4068,11 +4161,13 @@ mod tests {
         assert!(should_auto_recover_webview_on_focus(
             true,
             false,
+            false,
             webview_loaded_hub,
             webview_present,
             webview_invalidated,
         ));
         assert!(!should_auto_recover_webview_on_focus(
+            false,
             false,
             false,
             webview_loaded_hub,
@@ -4374,31 +4469,84 @@ mod tests {
         // Blocked focus recovery must skip focus handling and auto-recovery even if window visibility has not settled
         assert!(!should_handle_window_focus(true, true));
         assert!(!should_auto_recover_webview_on_focus(
-            true, true, false, false, true
+            true, true, false, false, false, true
+        ));
+
+        // Initial focus during deferred boot splash window must not eagerly build boot_html
+        assert!(!should_auto_recover_webview_on_focus(
+            true, false, true, false, false, false
         ));
 
         // Queued focus events while hidden to tray must be ignored even when recovery is not blocked
         assert!(!should_handle_window_focus(false, false));
         assert!(!should_auto_recover_webview_on_focus(
-            false, false, false, false, true
+            false, false, false, false, false, true
         ));
         assert!(!should_auto_recover_webview_on_focus(
-            false, false, false, true, false
+            false, false, false, false, true, false
         ));
 
         // Visible, unblocked window auto-recovers only when WebView needs reload or rebuild
         assert!(should_handle_window_focus(true, false));
         assert!(!should_auto_recover_webview_on_focus(
-            true, false, true, true, false
+            true, false, false, true, true, false
         ));
         assert!(should_auto_recover_webview_on_focus(
-            true, false, false, true, false
+            true, false, false, false, true, false
         ));
         assert!(should_auto_recover_webview_on_focus(
-            true, false, true, false, false
+            true, false, false, true, false, false
         ));
         assert!(should_auto_recover_webview_on_focus(
-            true, false, true, true, true
+            true, false, false, true, true, true
+        ));
+    }
+
+    #[test]
+    fn deferred_boot_splash_supports_direct_hub_ready_and_cold_start_timeout() {
+        // Warm launch: visible window starts with webview=None and boot_splash_pending=true.
+        // Initial focus does not trigger eager boot_html creation.
+        assert!(!should_auto_recover_webview_on_focus(
+            true, false, true, false, false, false
+        ));
+        // HubReady arrives before BootSplashTimeout -> builds WebView2 directly with Hub URL.
+        assert_eq!(
+            plan_hub_ready_webview_action(false, false),
+            HubReadyWebViewAction::BuildDirect
+        );
+        // Subsequent BootSplashTimeout is a no-op once boot_splash_pending is cleared / hub_url is set.
+        assert!(!should_build_boot_splash_on_timeout(
+            false, true, true, true, false
+        ));
+        assert!(!should_build_boot_splash_on_timeout(
+            true, true, false, true, false
+        ));
+
+        // Slow cold start: BootSplashTimeout fires while visible with no WebView, Hub URL, or error.
+        assert!(should_build_boot_splash_on_timeout(
+            true, true, false, false, false
+        ));
+        // Once splash WebView2 is built, later HubReady navigates it in-place with load_url.
+        assert_eq!(
+            plan_hub_ready_webview_action(true, false),
+            HubReadyWebViewAction::LoadUrl
+        );
+        // Invalidated WebView2 still rebuilds directly with Hub URL.
+        assert_eq!(
+            plan_hub_ready_webview_action(true, true),
+            HubReadyWebViewAction::BuildDirect
+        );
+
+        // Hidden launch or user hiding window before timeout must not spawn WebView2 in background.
+        assert!(!should_build_boot_splash_on_timeout(
+            false, false, false, false, false
+        ));
+        assert!(!should_build_boot_splash_on_timeout(
+            true, false, false, false, false
+        ));
+        // Startup error already active suppresses boot splash creation.
+        assert!(!should_build_boot_splash_on_timeout(
+            true, true, false, false, true
         ));
     }
 
@@ -4429,14 +4577,14 @@ mod tests {
         // After WebView2 failure blocks recovery, focus auto-recovery stays disabled until explicit retry
         blocked = true;
         assert!(!should_auto_recover_webview_on_focus(
-            true, blocked, false, false, true
+            true, blocked, false, false, false, true
         ));
 
         // Explicit tray click / toggle / single-instance wake while blocked clears block and resets crash budget
         reset_webview_recovery_for_explicit_retry(&mut blocked, &mut tracker, false);
         assert!(!blocked);
         assert!(should_auto_recover_webview_on_focus(
-            true, blocked, false, false, true
+            true, blocked, false, false, false, true
         ));
         assert!(tracker.record_and_should_reload(now + Duration::from_secs(7)));
 
