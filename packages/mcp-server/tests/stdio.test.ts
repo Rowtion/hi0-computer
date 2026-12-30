@@ -1981,8 +1981,9 @@ test('stdio server cancels queued mutating tools/call on writeChain before it re
       arguments: { code: 'THIRD_OK' },
     });
 
-    // Give notifications/cancelled a moment to process out-of-band before releasing id=10
-    await new Promise((r) => setTimeout(r, 50));
+    // Synchronize via out-of-band ping so the child has deterministically read and processed
+    // id=11, notifications/cancelled(11), and id=12 over stdin before releasing id=10.
+    await rpc(13, 'ping');
     releaseFirst();
 
     const [firstRes, thirdRes] = await Promise.all([firstPromise, thirdPromise]);

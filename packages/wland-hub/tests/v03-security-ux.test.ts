@@ -1470,6 +1470,35 @@ test('async safe*NoFollowAsync helpers and executeWorkspaceFilesTool enforce con
         }),
       (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ELOOP',
     );
+    // Directory copy rejects symlink destination directly, merges cleanly into an existing real
+    // directory without leaving staging temps, and rejects copying a directory into itself.
+    const dirSrc = join(wsDir, 'dir-src');
+    mkdirSync(join(dirSrc, 'nested'), { recursive: true });
+    writeFileSync(join(dirSrc, 'nested', 'new.txt'), 'new-val');
+    writeFileSync(join(dirSrc, 'shared.txt'), 'from-src');
+    const dirExisting = join(wsDir, 'dir-existing');
+    mkdirSync(join(dirExisting, 'nested'), { recursive: true });
+    writeFileSync(join(dirExisting, 'keep.txt'), 'keep-val');
+    writeFileSync(join(dirExisting, 'shared.txt'), 'old-val');
+    writeFileSync(join(dirExisting, 'nested', 'keep-nested.txt'), 'keep-nested');
+    await assert.rejects(
+      () => safeCopyNoFollowAsync(dirSrc, join(wsDir, 'sym-dir'), { destBoundaryRoot: wsDir }),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ELOOP',
+    );
+    await assert.rejects(
+      () => safeCopyNoFollowAsync(dirSrc, join(dirSrc, 'inside'), { destBoundaryRoot: wsDir }),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'EINVAL',
+    );
+    await safeCopyNoFollowAsync(dirSrc, dirExisting, { destBoundaryRoot: wsDir });
+    assert.equal(readFileSync(join(dirExisting, 'keep.txt'), 'utf8'), 'keep-val');
+    assert.equal(readFileSync(join(dirExisting, 'shared.txt'), 'utf8'), 'from-src');
+    assert.equal(readFileSync(join(dirExisting, 'nested', 'new.txt'), 'utf8'), 'new-val');
+    assert.equal(readFileSync(join(dirExisting, 'nested', 'keep-nested.txt'), 'utf8'), 'keep-nested');
+    assert.equal(
+      readdirSync(wsDir).some((name) => name.startsWith('.hi0copy')),
+      false,
+      'No leftover staging directories should remain in workspace root',
+    );
     assert.equal(readFileSync(join(outsideDir, 'secret.txt'), 'utf8'), 'OUTSIDE_SECRET');
     assert.deepEqual(readdirSync(outsideDir).sort(), ['existing_sub', 'secret.txt']);
     assert.deepEqual(readdirSync(join(outsideDir, 'existing_sub')), []);
