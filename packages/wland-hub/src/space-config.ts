@@ -2592,4 +2592,21 @@ export class SpaceConfigManager {
       changed: true,
     };
   }
+
+  restoreLinkedFolders(linkedFolders: readonly LinkedHostFolder[]): SpaceState {
+    const prev = this.getState();
+    const nextLinked = linkedFolders.map((f) => ({ ...f }));
+    this.writeState({
+      initialized: prev.initialized,
+      spaceDir: prev.spaceDir,
+      ...(nextLinked.length > 0 ? { linkedFolders: nextLinked } : {}),
+      ...(prev.voiceBootstrapCompletedAt !== undefined
+        ? { voiceBootstrapCompletedAt: prev.voiceBootstrapCompletedAt }
+        : {}),
+    });
+    return {
+      ...prev,
+      linkedFolders: nextLinked,
+    };
+  }
 }

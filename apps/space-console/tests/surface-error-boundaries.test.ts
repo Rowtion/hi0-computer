@@ -1,30 +1,16 @@
 import assert from 'node:assert/strict';
-import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { createServer as createNetServer } from 'node:net';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createServer as createViteServer } from 'vite';
+import {
+  findChromiumBinary,
+  launchHeadlessChromium,
+  startIsolatedViteServer,
+} from './chromium-harness';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const consoleRoot = resolve(__dirname, '..');
-
-function findChromeBinary(): string | null {
-  const candidates = [
-    process.env.CHROME_BIN,
-    '/usr/bin/google-chrome',
-    '/usr/bin/google-chrome-stable',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  ].filter((p): p is string => Boolean(p));
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return null;
-}
 
 class SimpleCdpClient {
   private ws: WebSocket;
@@ -129,23 +115,6 @@ async function waitFor<T>(fn: () => Promise<T>, predicate: (v: T) => boolean, ti
   return fn();
 }
 
-async function allocateFreePort(): Promise<number> {
-  return await new Promise<number>((res, rej) => {
-    const srv = createNetServer();
-    srv.unref();
-    srv.on('error', rej);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      if (!addr || typeof addr !== 'object') {
-        srv.close(() => rej(new Error('Failed to allocate ephemeral port')));
-        return;
-      }
-      const { port } = addr;
-      srv.close((err) => (err ? rej(err) : res(port)));
-    });
-  });
-}
-
 test('Source wiring preserves scoped SurfaceErrorBoundary invariants across IUI, SpatialDeliverableCard, Hi0Onboarding, SettingsModal, and DesktopWidgetLayer', () => {
   const iuiSrc = readFileSync(
     resolve(consoleRoot, 'src/managed-agent/IntelligentUiRenderer.tsx'),
@@ -202,7 +171,7 @@ test('Source wiring preserves scoped SurfaceErrorBoundary invariants across IUI,
 });
 
 test('SurfaceErrorBoundary isolates IntelligentUiRenderer, SpatialDeliverableCard, Hi0Onboarding, and SettingsModal with resetKey recovery in Chromium', async (t) => {
-  const chromeBin = findChromeBinary();
+  const chromeBin = findChromiumBinary();
   if (!chromeBin) {
     t.skip('No Chrome/Chromium binary available on this host');
     return;
@@ -448,12 +417,9 @@ void setLocale('en', { persist: false, syncStorage: false }).then(() => {
 });
 `;
 
-  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-boundary-test-'));
-  const vitePort = await allocateFreePort();
-  const vite = await createViteServer({
+  const vite = await startIsolatedViteServer({
     root: consoleRoot,
-    cacheDir: resolve(consoleRoot, 'node_modules/.vite-test-boundary'),
-    logLevel: 'silent',
+    prefix: 'hi0-vite-boundary-',
     optimizeDeps: {
       entries: [
         'index.html',
@@ -463,7 +429,6 @@ void setLocale('en', { persist: false, syncStorage: false }).then(() => {
         'src/settings/SettingsModal.tsx',
       ],
     },
-    server: { port: vitePort, strictPort: false, host: '127.0.0.1' },
     plugins: [
       {
         name: 'surface-error-boundaries-test-harness',
@@ -543,47 +508,19 @@ export function UninstallSection() {
     ],
   });
 
-  let chrome: ChildProcess | null = null;
+  let chrome: Awaited<ReturnType<typeof launchHeadlessChromium>> | null = null;
   let cdp: SimpleCdpClient | null = null;
 
   try {
-    await vite.listen();
-    const addr = vite.httpServer?.address();
-    assert.ok(addr && typeof addr === 'object');
-    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    const baseUrl = vite.baseUrl;
 
-    const cdpPort = await allocateFreePort();
-    chrome = spawn(
-      chromeBin,
-      [
-        '--headless=new',
-        '--no-sandbox',
-        '--disable-gpu',
-        '--disable-dev-shm-usage',
-        `--remote-debugging-port=${cdpPort}`,
-        `--user-data-dir=${userDataDir}`,
-        `${baseUrl}/__boundary_test__.html`,
-      ],
-      { stdio: 'ignore' },
-    );
+    chrome = await launchHeadlessChromium({
+      chromePath: chromeBin,
+      url: `${baseUrl}/__boundary_test__.html`,
+      prefix: 'hi0-boundary-test-',
+    });
 
-    const targets = await waitFor(
-      async () => {
-        try {
-          const r = await fetch(`http://127.0.0.1:${cdpPort}/json`);
-          if (!r.ok) return [];
-          return (await r.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
-        } catch {
-          return [];
-        }
-      },
-      (list) => list.some((item) => item.type === 'page' && Boolean(item.webSocketDebuggerUrl)),
-      20_000,
-    );
-    const pageTarget = targets.find((item) => item.type === 'page' && item.webSocketDebuggerUrl);
-    assert.ok(pageTarget?.webSocketDebuggerUrl, 'Chrome page CDP target should be available');
-
-    cdp = await SimpleCdpClient.connect(pageTarget.webSocketDebuggerUrl);
+    cdp = await SimpleCdpClient.connect(chrome.pageWebSocketUrl);
     await cdp.send('Runtime.enable');
     await cdp.send('Page.enable');
 
@@ -800,24 +737,8 @@ export function UninstallSection() {
     assert.equal(settingsRecovered.accountOkVisible, true, 'Unified Settings sections must render cleanly after route switch');
   } finally {
     cdp?.close();
-    if (chrome) {
-      const exitPromise = new Promise<void>((res) => {
-        chrome!.once('exit', () => res());
-        setTimeout(() => res(), 2000);
-      });
-      try {
-        chrome.kill('SIGKILL');
-      } catch {
-        // Ignore
-      }
-      await exitPromise;
-    }
+    chrome?.cleanup();
     await vite.close();
-    try {
-      rmSync(userDataDir, { recursive: true, force: true });
-    } catch {
-      // Ignore temp cleanup races
-    }
   }
 });
 
@@ -856,7 +777,7 @@ test('Source wiring preserves scoped SurfaceErrorBoundary invariants across Hi0A
 });
 
 test('SurfaceErrorBoundary isolates Hi0ActivityApp panes and resets when resetKey changes in Chromium', async (t) => {
-  const chromeBin = findChromeBinary();
+  const chromeBin = findChromiumBinary();
   if (!chromeBin) {
     t.skip('No Chrome/Chromium binary available on this host');
     return;
@@ -942,13 +863,9 @@ void setLocale('en', { persist: false, syncStorage: false }).then(() => {
 });
 `;
 
-  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-activity-boundary-test-'));
-  const vitePort = await allocateFreePort();
-  const vite = await createViteServer({
+  const vite = await startIsolatedViteServer({
     root: consoleRoot,
-    cacheDir: resolve(consoleRoot, 'node_modules/.vite-test-activity-boundary'),
-    logLevel: 'silent',
-    server: { port: vitePort, strictPort: false, host: '127.0.0.1' },
+    prefix: 'hi0-vite-activity-boundary-',
     plugins: [
       {
         name: 'activity-pane-boundary-test-harness',
@@ -1087,45 +1004,17 @@ export function OutputsGalleryView() {
     ],
   });
 
-  let chrome: ChildProcess | null = null;
+  let chrome: Awaited<ReturnType<typeof launchHeadlessChromium>> | null = null;
   let cdp: SimpleCdpClient | null = null;
 
   try {
-    await vite.listen();
-    const addr = vite.httpServer?.address();
-    assert.ok(addr && typeof addr === 'object');
-    const cdpPort = await allocateFreePort();
-    chrome = spawn(
-      chromeBin,
-      [
-        '--headless=new',
-        '--no-sandbox',
-        '--disable-gpu',
-        '--disable-dev-shm-usage',
-        `--remote-debugging-port=${cdpPort}`,
-        `--user-data-dir=${userDataDir}`,
-        `http://127.0.0.1:${addr.port}/__activity_boundary__.html`,
-      ],
-      { stdio: 'ignore' },
-    );
+    chrome = await launchHeadlessChromium({
+      chromePath: chromeBin,
+      url: `${vite.baseUrl}/__activity_boundary__.html`,
+      prefix: 'hi0-activity-boundary-test-',
+    });
 
-    const targets = await waitFor(
-      async () => {
-        try {
-          const r = await fetch(`http://127.0.0.1:${cdpPort}/json`);
-          if (!r.ok) return [];
-          return (await r.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
-        } catch {
-          return [];
-        }
-      },
-      (list) => list.some((item) => item.type === 'page' && Boolean(item.webSocketDebuggerUrl)),
-      20_000,
-    );
-    const pageTarget = targets.find((item) => item.type === 'page' && item.webSocketDebuggerUrl);
-    assert.ok(pageTarget?.webSocketDebuggerUrl);
-
-    cdp = await SimpleCdpClient.connect(pageTarget.webSocketDebuggerUrl);
+    cdp = await SimpleCdpClient.connect(chrome.pageWebSocketUrl);
     await cdp.send('Runtime.enable');
     await cdp.send('Page.enable');
 
@@ -1232,23 +1121,7 @@ export function OutputsGalleryView() {
     assert.match(galleryHealthy.galleryText, /Outputs Gallery OK/);
   } finally {
     cdp?.close();
-    if (chrome) {
-      const exitPromise = new Promise<void>((res) => {
-        chrome!.once('exit', () => res());
-        setTimeout(() => res(), 2000);
-      });
-      try {
-        chrome.kill('SIGKILL');
-      } catch {
-        // Ignore
-      }
-      await exitPromise;
-    }
+    chrome?.cleanup();
     await vite.close();
-    try {
-      rmSync(userDataDir, { recursive: true, force: true });
-    } catch {
-      // Ignore temp cleanup races
-    }
   }
 });

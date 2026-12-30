@@ -19,6 +19,7 @@ import {
   type ManagedTaskScheduleStatus,
   type ManagedTaskScheduleType,
 } from '@hi0/protocol';
+import { ManagedSseRegistry } from '../http-stream-lifecycle.js';
 import {
   isValidManagedEffortMode,
   isValidManagedProviderId,
@@ -186,7 +187,7 @@ export function createManagedAgentRouteController(
 ): ManagedAgentRouteController {
   const { host, readJsonBody, sendJson, ensureVaultReady } = deps;
   const heartbeatMs = Math.max(100, deps.sseHeartbeatMs ?? DEFAULT_MANAGED_SSE_HEARTBEAT_MS);
-  const activeSseCleanups = new Set<() => void>();
+  const sseRegistry = new ManagedSseRegistry();
   const sseSubscribers = new Set<
     (ev: ManagedSessionEvent, getFrame: SharedSseFrameGetter) => void
   >();
@@ -296,36 +297,25 @@ export function createManagedAgentRouteController(
         'X-Accel-Buffering': 'no',
       });
       res.flushHeaders?.();
-      let closed = false;
-      const pushState = (state: unknown) => {
-        if (closed || res.writableEnded || res.destroyed) return;
-        res.write(`data: ${JSON.stringify({ type: 'desktop.updated', state })}\n\n`);
-      };
-      pushState(host.getDesktopCustomization());
-      const unsub = host.subscribeDesktopCustomization((nextState) => {
-        pushState(nextState);
+      let unsub: (() => void) | null = null;
+      const stream = sseRegistry.register(req, res, {
+        heartbeatMs,
+        onCleanup: () => {
+          unsub?.();
+          unsub = null;
+        },
       });
-      const heartbeat = setInterval(() => {
-        if (closed || res.writableEnded || res.destroyed) {
-          cleanupDesktopSse();
-          return;
-        }
-        res.write(': ping\n\n');
-      }, heartbeatMs);
-      heartbeat.unref?.();
-      const cleanupDesktopSse = () => {
-        if (closed) return;
-        closed = true;
-        clearInterval(heartbeat);
-        unsub();
-        activeSseCleanups.delete(cleanupDesktopSse);
-        if (!res.writableEnded && !res.destroyed) {
-          res.end();
-        }
+      const pushState = (state: unknown) => {
+        stream.write(`data: ${JSON.stringify({ type: 'desktop.updated', state })}\n\n`);
       };
-      activeSseCleanups.add(cleanupDesktopSse);
-      req.on('close', cleanupDesktopSse);
-      res.on('close', cleanupDesktopSse);
+      if (!stream.closed) {
+        pushState(host.getDesktopCustomization());
+      }
+      if (!stream.closed) {
+        unsub = host.subscribeDesktopCustomization((nextState) => {
+          pushState(nextState);
+        });
+      }
       return true;
     }
 
@@ -1465,10 +1455,24 @@ export function createManagedAgentRouteController(
         'X-Accel-Buffering': 'no',
       });
       res.flushHeaders?.();
-      // 2 KB comment prelude forces WebKit / WKWebView / HTTP proxies out of initial response buffering
-      res.write(`: connected ${' '.repeat(2048)}\n\n`);
 
-      let closed = false;
+      let unsubscribe: (() => void) | null = null;
+      const stream = sseRegistry.register(req, res, {
+        heartbeatMs,
+        onCleanup: () => {
+          unsubscribe?.();
+          unsubscribe = null;
+        },
+      });
+      if (stream.closed) {
+        return true;
+      }
+
+      // 2 KB comment prelude forces WebKit / WKWebView / HTTP proxies out of initial response buffering
+      if (!stream.write(`: connected ${' '.repeat(2048)}\n\n`)) {
+        return true;
+      }
+
       let replaying = afterSeq !== null;
       let lastSentSeq = afterSeq ?? -1;
       const bufferedDuringReplay: Array<{
@@ -1477,18 +1481,18 @@ export function createManagedAgentRouteController(
       }> = [];
 
       const writeEventFrame = (ev: ManagedSessionEvent, getFrame?: SharedSseFrameGetter) => {
-        if (closed || res.writableEnded || res.destroyed) return;
+        if (stream.closed) return;
         if (filterSessionId && ev.sessionId !== filterSessionId) return;
         if (ev.seq <= lastSentSeq) return;
         lastSentSeq = ev.seq;
         const frame = getFrame
           ? getFrame(namedEvents)
           : createSharedSseFrameGetter(ev)(namedEvents);
-        res.write(frame);
+        stream.write(frame);
       };
 
-      const unsubscribe = subscribeSharedEvents((ev, getFrame) => {
-        if (closed) return;
+      unsubscribe = subscribeSharedEvents((ev, getFrame) => {
+        if (stream.closed) return;
         if (replaying) {
           bufferedDuringReplay.push({ ev, getFrame });
           return;
@@ -1507,36 +1511,6 @@ export function createManagedAgentRouteController(
         }
         bufferedDuringReplay.length = 0;
       }
-
-      const heartbeatTimer = setInterval(() => {
-        if (closed || res.writableEnded || res.destroyed) {
-          cleanup();
-          return;
-        }
-        res.write(': ping\n\n');
-      }, heartbeatMs);
-      heartbeatTimer.unref?.();
-
-      const cleanup = (endResponse = false) => {
-        if (closed) return;
-        closed = true;
-        clearInterval(heartbeatTimer);
-        unsubscribe();
-        activeSseCleanups.delete(closeFromServer);
-        req.off('close', onDisconnect);
-        req.off('aborted', onDisconnect);
-        res.off('close', onDisconnect);
-        if (endResponse && !res.writableEnded && !res.destroyed) {
-          res.end();
-        }
-      };
-      const onDisconnect = () => cleanup(false);
-      const closeFromServer = () => cleanup(true);
-
-      activeSseCleanups.add(closeFromServer);
-      req.once('close', onDisconnect);
-      req.once('aborted', onDisconnect);
-      res.once('close', onDisconnect);
       return true;
     }
 
@@ -1949,10 +1923,7 @@ export function createManagedAgentRouteController(
   }
 
   function close(): void {
-    for (const closeClient of [...activeSseCleanups]) {
-      closeClient();
-    }
-    activeSseCleanups.clear();
+    sseRegistry.closeAll();
     sseSubscribers.clear();
     if (unsubscribeSharedEvents !== null) {
       const unsub = unsubscribeSharedEvents;
@@ -1963,7 +1934,7 @@ export function createManagedAgentRouteController(
 
   return {
     handleRequest,
-    activeSseClientCount: () => activeSseCleanups.size,
+    activeSseClientCount: () => sseRegistry.size,
     close,
   };
 }

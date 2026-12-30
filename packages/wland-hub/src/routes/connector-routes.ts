@@ -7,6 +7,7 @@ import {
   type ConnectorSubsystem,
 } from '../connectors/index.js';
 import { redactSecretText } from '../redaction.js';
+import { WindowsVaultProtectionError } from '../windows-vault-protection.js';
 
 export interface ConnectorRouteDeps {
   connectors: ConnectorSubsystem;
@@ -38,6 +39,14 @@ function sendConnectorError(
   res: ServerResponse,
   err: unknown,
 ): void {
+  if (err instanceof WindowsVaultProtectionError) {
+    sendJson(res, 503, {
+      ok: false,
+      code: 'CONNECTOR_VAULT_UNAVAILABLE',
+      error: redactSecretText(err.message),
+    });
+    return;
+  }
   const typed = err as { statusCode?: number; code?: string; message?: string };
   const status =
     typeof typed?.statusCode === 'number' && typed.statusCode >= 400 && typed.statusCode < 600
@@ -201,6 +210,7 @@ export function createConnectorRouteController(
     if (method === 'GET' && (pathname === '/api/connectors/status' || pathname === '/api/connectors')) {
       const snap = connectors.vault.getPublicSnapshot();
       const approvals = connectors.broker.approvals.list();
+      const vaultError = connectors.getVaultError();
       sendJson(res, 200, {
         ok: true,
         github: snap.github,
@@ -209,6 +219,7 @@ export function createConnectorRouteController(
         policy: snap.policy,
         pendingApprovalsCount: connectors.broker.approvals.getPendingCount(),
         approvals,
+        ...(vaultError ? { degraded: true, vaultError } : {}),
       });
       return true;
     }

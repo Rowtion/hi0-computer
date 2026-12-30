@@ -9,6 +9,8 @@ ENGINE="${HI0_EXPORT_ENGINE:-auto}"
 FORMAT="${HI0_EXPORT_FORMAT:-oci}"
 # Archive compression for OCI, WSL2 rootfs & WSL2 VHDX: zstd (default) | gzip | none
 OCI_COMPRESSION="${HI0_OCI_COMPRESSION:-zstd}"
+# zstd compression level (1-19; default 6 for fast local builds, 19 for release packaging)
+ZSTD_LEVEL="${HI0_ZSTD_LEVEL:-6}"
 # Virtual disk size in MiB for dynamic ext4.vhdx (sparse on disk)
 VHDX_SIZE_MB="${HI0_VHDX_SIZE_MB:-32768}"
 VERSION="${HI0_RUNTIME_VERSION:-1.1.0}"
@@ -22,6 +24,13 @@ case "$OCI_COMPRESSION" in
     exit 1
     ;;
 esac
+
+if [[ "$OCI_COMPRESSION" == "zstd" ]]; then
+  if [[ ! "$ZSTD_LEVEL" =~ ^[1-9][0-9]*$ ]] || (( ZSTD_LEVEL < 1 || ZSTD_LEVEL > 19 )); then
+    echo "Error: invalid HI0_ZSTD_LEVEL '$ZSTD_LEVEL' (expected integer 1-19)" >&2
+    exit 1
+  fi
+fi
 
 if [[ "$ENGINE" == "auto" ]]; then
   if command -v container >/dev/null 2>&1 && container image inspect "$IMAGE_REF" >/dev/null 2>&1; then
@@ -149,7 +158,7 @@ export_oci() {
       if [[ "$OCI_COMPRESSION" == "gzip" ]]; then
         gzip -6 -c "$raw_tmp_tar" > "$tmp_tar"
       else
-        zstd -T0 -6 -c "$raw_tmp_tar" > "$tmp_tar"
+        zstd -T0 "-${ZSTD_LEVEL}" -c "$raw_tmp_tar" > "$tmp_tar"
       fi
       rm -f "$raw_tmp_tar"
       CLEANUP_RAW_TMP_TAR=""
@@ -158,7 +167,7 @@ export_oci() {
     if [[ "$OCI_COMPRESSION" == "gzip" ]]; then
       docker save "$IMAGE_REF" | gzip -6 > "$tmp_tar"
     elif [[ "$OCI_COMPRESSION" == "zstd" ]]; then
-      docker save "$IMAGE_REF" | zstd -T0 -6 -c > "$tmp_tar"
+      docker save "$IMAGE_REF" | zstd -T0 "-${ZSTD_LEVEL}" -c > "$tmp_tar"
     else
       docker save -o "$tmp_tar" "$IMAGE_REF"
     fi
@@ -201,7 +210,7 @@ export_wsl_rootfs() {
   cid="$(docker create --platform "linux/$ARCH" "$IMAGE_REF" /bin/true)"
   CLEANUP_CONTAINER_ID="$cid"
   if [[ "$OCI_COMPRESSION" == "zstd" ]]; then
-    docker export "$cid" | zstd -T0 -6 -c > "$tmp_tar"
+    docker export "$cid" | zstd -T0 "-${ZSTD_LEVEL}" -c > "$tmp_tar"
   elif [[ "$OCI_COMPRESSION" == "gzip" ]]; then
     docker export "$cid" | gzip -6 > "$tmp_tar"
   else
@@ -328,7 +337,7 @@ export_wsl_vhdx() {
   local uncompressed_size_bytes size_bytes sha256 created_at
   uncompressed_size_bytes="$(file_size_bytes "$tmp_vhdx")"
   if [[ "$OCI_COMPRESSION" == "zstd" ]]; then
-    zstd -T0 -6 -c "$tmp_vhdx" > "$tmp_vhdx_out"
+    zstd -T0 "-${ZSTD_LEVEL}" -c "$tmp_vhdx" > "$tmp_vhdx_out"
     rm -f "$tmp_vhdx"
   elif [[ "$OCI_COMPRESSION" == "gzip" ]]; then
     gzip -6 -c "$tmp_vhdx" > "$tmp_vhdx_out"

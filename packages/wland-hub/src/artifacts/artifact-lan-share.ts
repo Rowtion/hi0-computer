@@ -13,7 +13,7 @@ import { lookupArtifactMime } from '@hi0/protocol/artifact-mime';
 import { listenServerSafely } from '../emitter-lifecycle.js';
 import type { ArtifactAssetManager } from './artifact-assets.js';
 import type { ArtifactCommentsManager } from './artifact-comments.js';
-import { isTranspilableArtifactScript, transformArtifactScript } from './artifact-jsx.js';
+import { isTranspilableArtifactScript, transformArtifactScriptAsync } from './artifact-jsx.js';
 import {
   COMPAT_ARTIFACT_LIBS_PREFIX,
   HI0_ARTIFACT_LIBS_PREFIX,
@@ -600,7 +600,7 @@ export class ArtifactLanShareManager {
 
         if (isTranspilableArtifactScript(rel)) {
           const rawBuf = await resolved.handle.readFile();
-          const compiled = transformArtifactScript(rel, rawBuf.toString('utf8'));
+          const compiled = await transformArtifactScriptAsync(rel, rawBuf.toString('utf8'));
           const outBuf = compiled.ok ? Buffer.from(compiled.code, 'utf8') : rawBuf;
           const ct = compiled.ok ? 'text/javascript; charset=utf-8' : lookupArtifactMime(rel);
           res.writeHead(200, buildLanPageHeaders(ct, outBuf.byteLength));

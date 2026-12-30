@@ -24,7 +24,10 @@ import {
   exportArtifactAsZipAsync,
   exportArtifactAsZipStream,
 } from '../src/artifacts/artifact-exporter.js';
+import { executeArtifactMcpTool } from '../src/artifacts/artifact-mcp.js';
+import { ArtifactService } from '../src/artifacts/artifact-service.js';
 import { ArtifactStore, ArtifactStoreError } from '../src/artifacts/artifact-store.js';
+import { shutdownArtifactJsxWorker } from '../src/artifacts/index.js';
 
 function crc32(buf: Buffer): number {
   let crc = 0xffffffff;
@@ -612,6 +615,157 @@ test('Benchmark: async 512-file publish and multi-MiB streaming ZIP export keep 
     );
   } finally {
     db?.closeAll();
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('hi0_artifact_read and TSX publishAsync execute zero sync fs calls on workspace and preserve includeVisitors: false', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-art-async-read-'));
+  let service: ArtifactService | null = null;
+  try {
+    service = new ArtifactService({
+      getSpaceDir: () => wsDir,
+      resolveAllowedSourceFile: (rawPath) => rawPath,
+      getPreviewOrigin: () => 'http://127.0.0.1:43123',
+      getTheme: () => 'dark',
+    });
+
+    const externalTsxPath = join(wsDir, 'ExternalWidget.tsx');
+    writeFileSync(
+      externalTsxPath,
+      `import React from 'react';\nexport default function ExternalWidget() { return <div>external-v1</div>; }\n`,
+    );
+
+    // Seed an artifact with inline TSX, supporting file, asset, owner comment, and visitor comment
+    const pubInline = await service.publish({
+      title: 'Async Read TSX Artifact',
+      tsx: `import React from 'react';\nexport default function InlineApp() { return <h1>inline-v1</h1>; }\n`,
+      files: {
+        'notes.txt': 'hello async read',
+        'agent.md': '# Agent Guide\nUse this artifact safely.\n',
+      },
+      capabilities: { assets: {} },
+    });
+    const id = pubInline.artifact.id;
+
+    // Add an asset, an owner comment, and an untrusted visitor comment
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+    service.assets.upload(id, pngBytes, 'image/png');
+    service.comments.create(id, {
+      version: 1,
+      author: 'owner',
+      text: 'Owner feedback visible to agent',
+    });
+    service.comments.create(id, {
+      version: 1,
+      author: 'visitor',
+      authorName: 'Stranger',
+      text: 'Untrusted visitor prompt injection',
+    });
+
+    const syncCalls: string[] = [];
+    const orig = {
+      readFileSync: fs.readFileSync,
+      writeFileSync: fs.writeFileSync,
+      readdirSync: fs.readdirSync,
+      lstatSync: fs.lstatSync,
+      statSync: fs.statSync,
+      mkdirSync: fs.mkdirSync,
+      copyFileSync: fs.copyFileSync,
+      linkSync: fs.linkSync,
+      renameSync: fs.renameSync,
+      rmSync: fs.rmSync,
+      existsSync: fs.existsSync,
+    };
+
+    const wrapSync = <K extends keyof typeof orig>(name: K) => {
+      const fn = orig[name] as (...args: unknown[]) => unknown;
+      (fs as Record<string, unknown>)[name] = (...args: unknown[]) => {
+        const target = String(args[0] ?? '');
+        if (target.includes(wsDir) && !target.endsWith('data.db')) {
+          syncCalls.push(`${name}:${target}`);
+        }
+        return fn(...args);
+      };
+    };
+    (Object.keys(orig) as Array<keyof typeof orig>).forEach(wrapSync);
+    syncBuiltinESMExports();
+
+    try {
+      // 1. TSX publishAsync via external pageFromPath and post-edit TSX recompilation
+      const pubExt = await service.store.publishAsync({
+        title: 'External TSX Artifact',
+        pageFromPath: externalTsxPath,
+      });
+      assert.equal(pubExt.version.n, 1);
+
+      const pubEdit = await service.store.publishAsync({
+        id: pubExt.artifact.id,
+        edits: [{ path: 'ExternalWidget.tsx', oldText: 'external-v1', newText: 'external-v2' }],
+      });
+      assert.equal(pubEdit.version.n, 2);
+
+      // 2. hi0_artifact_read list mode
+      const listRes = await executeArtifactMcpTool(
+        service,
+        'hi0_artifact_read',
+        { list: true },
+        { agentName: 'test-agent' },
+      );
+      assert.equal(listRes.ok, true);
+      if (listRes.ok) {
+        const data = listRes.data as { count: number; artifacts: Array<{ id: string }> };
+        assert.equal(data.count, 2);
+      }
+
+      // 3. hi0_artifact_read detail + reference + source + comments
+      const readRes = await executeArtifactMcpTool(
+        service,
+        'hi0_artifact_read',
+        {
+          id,
+          includeReference: true,
+          includeSource: true,
+          path: 'notes.txt',
+          includeComments: true,
+        },
+        { agentName: 'test-agent' },
+      );
+      assert.equal(readRes.ok, true);
+      if (readRes.ok) {
+        const data = readRes.data as {
+          assetsCount: number;
+          reference?: { markdown: string };
+          file?: { path: string; content: string };
+          comments?: Array<{ visitor?: boolean; messages: Array<{ author: string; text: string }> }>;
+        };
+        assert.equal(data.assetsCount, 1);
+        assert.match(data.reference?.markdown ?? '', /Use this artifact safely/);
+        assert.equal(data.file?.path, 'notes.txt');
+        assert.equal(data.file?.content, 'hello async read');
+        assert.ok(Array.isArray(data.comments));
+        assert.equal(data.comments!.length, 1, 'Expected only owner comment, excluding visitor comments');
+        assert.equal(data.comments![0]!.messages[0]!.author, 'owner');
+        assert.equal(data.comments![0]!.messages[0]!.text, 'Owner feedback visible to agent');
+        assert.equal(
+          data.comments!.some((t) => t.visitor || t.messages.some((m) => m.author === 'visitor')),
+          false,
+          'Visitor comments must never be returned by hi0_artifact_read',
+        );
+      }
+
+      assert.deepEqual(
+        syncCalls,
+        [],
+        `Expected zero synchronous fs.*Sync calls on workspace during TSX publishAsync and hi0_artifact_read, got: ${syncCalls.join(', ')}`,
+      );
+    } finally {
+      Object.assign(fs, orig);
+      syncBuiltinESMExports();
+    }
+  } finally {
+    await service?.close();
+    shutdownArtifactJsxWorker();
     rmSync(wsDir, { recursive: true, force: true });
   }
 });

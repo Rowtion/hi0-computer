@@ -13,7 +13,11 @@ import {
   isAllowedCodeModeRpcMethod,
 } from '../src/code-mode-bridge.js';
 import { searchCodeModeRecipes } from '../src/code-mode-recipes.js';
-import { HI0_PYTHON_SDK_SOURCE } from '../src/code-mode-sdk.js';
+import {
+  CODE_MODE_DISPATCHER_PY,
+  HI0_JS_SDK_SOURCE,
+  HI0_PYTHON_SDK_SOURCE,
+} from '../src/code-mode-sdk.js';
 import { DeclaredOutputsStore } from '../src/declared-outputs.js';
 import { convertMcpToolResponseToFxResult } from '../src/managed-agent-host.js';
 import { createMcpActionRunner } from '../src/mcp-action-runner.js';
@@ -1383,7 +1387,9 @@ hi0.result({"moves": 5})
     const before = await runScenario(false);
     const after = await runScenario(true);
 
-    assert.equal(before.screenshotCalls, 3);
+    // Pre-action-1 fallback screenshot is skipped when includeScreenshot is false;
+    // fallback still captures mid-loop (before action 5) and post-script (2 total).
+    assert.equal(before.screenshotCalls, 2);
     assert.equal(after.screenshotCalls, 0);
     assert.equal(before.data.uiChanged, true);
     assert.equal(after.data.uiChanged, true);
@@ -1391,6 +1397,379 @@ hi0.result({"moves": 5})
       after.elapsedMs < before.elapsedMs,
       `Expected signature path (${after.elapsedMs.toFixed(1)}ms) to be faster than fallback (${before.elapsedMs.toFixed(1)}ms)`,
     );
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('createMcpRuntime.getDesktopDomStateSignature enforces arbiter fence, hostBrowser preference, and deterministic hashing', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-domsig-'));
+  try {
+    const arbiter = new InputArbiter({ initialState: 'AGENT_CONTROL' });
+    let preferHostBrowser = true;
+    let hostBrowserRunning = true;
+    let activeTabId = 'tab-1';
+    let cdpCalls = 0;
+    let probeResult: Record<string, unknown> = {
+      unavailable: false,
+      url: 'https://example.com/app',
+      hash: '#home',
+      vp: [1280, 800],
+      scroll: [0, 0, 1280, 2000],
+      focus: { tag: 'body', rect: [0, 0, 1280, 800] },
+      modals: { count: 0, rects: [] },
+      elCount: 42,
+      text: { nodes: 10, len: 120, hash: 12345 },
+    };
+    let cdpOk = true;
+
+    const fakeShadow = {
+      isConnected: () => true,
+      windows: () => [{ key: 'w1', minimized: false, width: 1280, height: 800 }],
+      getDesktopFrameDigest: () => ({ commitSeq: 1, hash: 'wayland-hash' }),
+    };
+    const fakeHostBrowser = {
+      isRunning: () => hostBrowserRunning,
+      shouldPreferForDesktopScreenshot: () => preferHostBrowser,
+      getActiveTabId: () => activeTabId,
+      getLatestScreencastJpeg: () => null,
+      cdpCommand: async (method: string, params?: Record<string, unknown>) => {
+        cdpCalls += 1;
+        assert.equal(method, 'Runtime.evaluate');
+        assert.equal(params?.returnByValue, true);
+        if (!cdpOk) {
+          return { ok: false as const, error: 'Execution context was destroyed' };
+        }
+        return {
+          ok: true as const,
+          targetId: activeTabId,
+          result: { result: { value: probeResult } },
+        };
+      },
+    };
+
+    const runtime = createMcpRuntime({
+      arbiter,
+      workspaceDir: tmp,
+      shadow: fakeShadow as unknown as ShadowCompositor,
+      hostBrowser: fakeHostBrowser as unknown as Parameters<typeof createMcpRuntime>[0]['hostBrowser'],
+    });
+    try {
+      // Unwatched host browser returns unavailable for sync screencast signature
+      assert.deepEqual(runtime.getDesktopFrameSignature(), { status: 'unavailable' });
+
+      // Async DOM state fingerprint succeeds with deterministic SHA-256 hash
+      const sig1 = await runtime.getDesktopDomStateSignature();
+      const sig2 = await runtime.getDesktopDomStateSignature();
+      assert.equal(sig1.status, 'ok');
+      assert.equal(sig2.status, 'ok');
+      if (sig1.status === 'ok' && sig2.status === 'ok') {
+        assert.equal(sig1.targetId, 'tab-1');
+        assert.equal(sig1.hash.length, 64);
+        assert.equal(sig1.hash, sig2.hash);
+      }
+      assert.equal(cdpCalls, 2);
+
+      // Changing DOM probe state changes hash
+      probeResult = { ...probeResult, scroll: [0, 240, 1280, 2000] };
+      const sigScrolled = await runtime.getDesktopDomStateSignature();
+      assert.equal(sigScrolled.status, 'ok');
+      if (sig1.status === 'ok' && sigScrolled.status === 'ok') {
+        assert.notEqual(sigScrolled.hash, sig1.hash);
+      }
+
+      // Switching active targetId changes hash even with identical DOM state
+      activeTabId = 'tab-2';
+      const sigTab2 = await runtime.getDesktopDomStateSignature();
+      assert.equal(sigTab2.status, 'ok');
+      if (sigScrolled.status === 'ok' && sigTab2.status === 'ok') {
+        assert.equal(sigTab2.targetId, 'tab-2');
+        assert.notEqual(sigTab2.hash, sigScrolled.hash);
+      }
+
+      // Canvas-dominant / unavailable probe falls back to unavailable
+      probeResult = { unavailable: true, reason: 'canvas_or_video_dominant' };
+      assert.deepEqual(await runtime.getDesktopDomStateSignature(), { status: 'unavailable' });
+
+      // CDP failure falls back to unavailable
+      probeResult = { unavailable: false, url: 'https://example.com' };
+      cdpOk = false;
+      assert.deepEqual(await runtime.getDesktopDomStateSignature(), { status: 'unavailable' });
+      cdpOk = true;
+
+      // Not preferred over Wayland windows -> unavailable without invoking CDP
+      const callsBefore = cdpCalls;
+      preferHostBrowser = false;
+      assert.deepEqual(await runtime.getDesktopDomStateSignature(), { status: 'unavailable' });
+      assert.equal(cdpCalls, callsBefore);
+      preferHostBrowser = true;
+
+      // Not running -> unavailable without invoking CDP
+      hostBrowserRunning = false;
+      assert.deepEqual(await runtime.getDesktopDomStateSignature(), { status: 'unavailable' });
+      assert.equal(cdpCalls, callsBefore);
+      hostBrowserRunning = true;
+
+      // HUMAN_TAKEOVER privacy fence blocks without invoking CDP
+      arbiter.takeover('human');
+      assert.deepEqual(runtime.getDesktopFrameSignature(), { status: 'blocked' });
+      assert.deepEqual(await runtime.getDesktopDomStateSignature(), { status: 'blocked' });
+      assert.equal(cdpCalls, callsBefore);
+    } finally {
+      runtime.close();
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('hi0_execute uses lightweight DOM state fingerprints on unwatched host-browser runs with zero screenshots when changing, single screenshot when stuck, and safe canvas fallback', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-dom-checkpoint-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec);
+  try {
+    let domHash = 'dom-hash-0';
+    let domTargetId = 'tab-1';
+    let domAvailable = true;
+    let frameCounter = 0;
+    let screenshotCalls = 0;
+    let domSigCalls = 0;
+    let actionCount = 0;
+    let mode: 'changing' | 'stuck-all' | 'stuck-modal' | 'canvas-changing' = 'changing';
+    let triggerTakeoverOnAction: number | null = null;
+
+    const arbiter = new InputArbiter({ initialState: 'AGENT_CONTROL' });
+    const osUsers = new OsUserManager();
+
+    const fakeMcpRuntime = {
+      getDesktopFrameSignature: () => {
+        if (arbiter.guardMcpTool('ui_screenshot')) {
+          return { status: 'blocked' as const };
+        }
+        return { status: 'unavailable' as const };
+      },
+      getDesktopDomStateSignature: async () => {
+        domSigCalls += 1;
+        if (arbiter.guardMcpTool('ui_screenshot')) {
+          return { status: 'blocked' as const };
+        }
+        if (!domAvailable) {
+          return { status: 'unavailable' as const };
+        }
+        return { status: 'ok' as const, targetId: domTargetId, hash: domHash };
+      },
+      executeTool: async (tool: string) => {
+        if (tool === 'ui_screenshot') {
+          screenshotCalls += 1;
+          return {
+            ok: true as const,
+            epoch: 0,
+            controlState: 'AGENT_CONTROL' as const,
+            data: {
+              dataBase64: Buffer.from(`redacted-frame-${frameCounter}`).toString('base64'),
+              mimeType: 'image/png',
+              width: 1280,
+              height: 800,
+              redactedRegions: 1,
+            },
+          };
+        }
+        if (tool === 'ui_act' || tool === 'ui_pointer' || tool === 'ui_type') {
+          actionCount += 1;
+          if (mode === 'changing') {
+            frameCounter += 1;
+            domHash = `dom-hash-${frameCounter}`;
+          } else if (mode === 'stuck-modal' && actionCount === 1) {
+            frameCounter += 1;
+            domHash = 'dom-hash-modal-open';
+          } else if (mode === 'canvas-changing') {
+            frameCounter += 1;
+          }
+          if (triggerTakeoverOnAction === actionCount) {
+            arbiter.takeover('human');
+          }
+          return {
+            ok: true as const,
+            epoch: 0,
+            controlState: 'AGENT_CONTROL' as const,
+            data: { executed: true },
+          };
+        }
+        return {
+          ok: true as const,
+          epoch: 0,
+          controlState: 'AGENT_CONTROL' as const,
+          data: {},
+        };
+      },
+    };
+
+    const { runMcpTool } = createMcpActionRunner({
+      autoYieldOnAgentTask: false,
+      workspaceDir: tmp,
+      arbiter,
+      osUsers,
+      shellRuns: new ShellRunRegistry(),
+      declaredOutputs: new DeclaredOutputsStore({ getSpaceDir: () => tmp }),
+      outputOwners: new Map(),
+      activityLog: [],
+      activeCodeModeAborts: new Set(),
+      getMcpRuntime: () => fakeMcpRuntime as unknown as ReturnType<typeof createMcpRuntime>,
+      getShadow: () => undefined,
+      getSessionTracker: () => null,
+      getCurrentSpaceState: () => ({ initialized: true, spaceDir: tmp, defaultSpaceDir: tmp, linkedFolders: [] }),
+      getEffectiveSpaceRoots: () => [],
+      getNetworkEgressPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+      getOrCreateCodeModeDispatcher: () => dispatcher,
+      recordMcpClient: () => 'test-client',
+      listOutputsWithOwners: async () => [],
+      findLinkedFolderForHostPath: () => ({ approved: false }),
+      requestHostFolderLinkFromMcp: async () => ({ approved: false, reason: 'denied' }),
+      isFolderApprovalTakeoverActive: () => false,
+      setFolderApprovalTakeoverActive: () => {},
+      hasPendingFolderLinkRequests: () => false,
+      cancelAllPendingFolderLinkRequests: () => {},
+      getLastHumanClientId: () => 'human',
+      setLastHumanClientId: () => {},
+      clearExternalAgentIdleTimer: () => {},
+      incrementActiveExternalAgentTools: () => {},
+      decrementActiveExternalAgentTools: () => 0,
+      scheduleExternalAgentIdleYield: () => {},
+      nextSeq: () => 1,
+      makeStateEvent: () => ({
+        type: 'session.state',
+        seq: 1,
+        state: 'AGENT_CONTROL',
+        epoch: 0,
+        controllerClientId: null,
+        locked: false,
+      }),
+      broadcastControlEvent: () => {},
+      broadcastActivityEvent: () => {},
+    });
+
+    const threeActionsCode = `
+for _ in range(3):
+    hi0.ui.act("press", key="Tab", app="chromium")
+hi0.result({"moves": 3})
+`;
+    const sixActionsCode = `
+for _ in range(6):
+    hi0.ui.act("press", key="ArrowDown", app="chromium")
+hi0.result({"moves": 6})
+`;
+    const elevenActionsCode = `
+hi0.ui.pointer("click", x=120, y=80, app="chromium")
+for _ in range(10):
+    hi0.ui.act("press", key="ArrowLeft", app="chromium")
+hi0.result({"moves": 11})
+`;
+
+    // 1. Changing 6-action unwatched DOM run with includeScreenshot: false -> ZERO ui_screenshot calls
+    mode = 'changing';
+    domAvailable = true;
+    actionCount = 0;
+    screenshotCalls = 0;
+    domSigCalls = 0;
+    const changingRes = await runMcpTool(
+      'hi0_execute',
+      { language: 'python', includeScreenshot: false, code: sixActionsCode },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(changingRes.ok, true, JSON.stringify(changingRes));
+    const changingData = changingRes.data as Record<string, unknown>;
+    assert.equal(screenshotCalls, 0);
+    assert.equal(domSigCalls, 3);
+    assert.equal(changingData.uiChanged, true);
+    assert.equal(changingData.uiActionCount, 6);
+    assert.equal(changingData.warning, undefined);
+    assert.equal(changingData.screenshotBase64, undefined);
+
+    // 2. Stuck 6-action DOM run with includeScreenshot: false -> 1 redacted ui_screenshot + warning
+    mode = 'stuck-all';
+    actionCount = 0;
+    screenshotCalls = 0;
+    domSigCalls = 0;
+    const stuckAllRes = await runMcpTool(
+      'hi0_execute',
+      { language: 'python', includeScreenshot: false, code: sixActionsCode },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(stuckAllRes.ok, true, JSON.stringify(stuckAllRes));
+    const stuckAllData = stuckAllRes.data as Record<string, unknown>;
+    assert.equal(screenshotCalls, 1);
+    assert.equal(domSigCalls, 3);
+    assert.equal(stuckAllData.uiChanged, false);
+    assert.equal(stuckAllData.unchangedUiActions, 6);
+    assert.match(String(stuckAllData.warning ?? ''), /UI_UNCHANGED_AFTER_ACTIONS/);
+    assert.equal(typeof stuckAllData.screenshotBase64, 'string');
+
+    // 3. Mid-loop modal stuck (action 1 opens modal, next 10 actions stuck) -> unchangedUiActions = 7 + 1 screenshot
+    mode = 'stuck-modal';
+    actionCount = 0;
+    screenshotCalls = 0;
+    domSigCalls = 0;
+    const modalRes = await runMcpTool(
+      'hi0_execute',
+      { language: 'python', includeScreenshot: false, code: elevenActionsCode },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(modalRes.ok, true, JSON.stringify(modalRes));
+    const modalData = modalRes.data as Record<string, unknown>;
+    assert.equal(screenshotCalls, 1);
+    assert.equal(modalData.uiChanged, false);
+    assert.equal(modalData.unchangedUiActions, 7);
+    assert.match(String(modalData.warning ?? ''), /UI_UNCHANGED_AFTER_ACTIONS/);
+    assert.equal(typeof modalData.screenshotBase64, 'string');
+
+    // 4. Canvas-dominant surface (dom_signature unavailable) on 1-to-4 action script with includeScreenshot: false -> ZERO fallback screenshots
+    mode = 'canvas-changing';
+    domAvailable = false;
+    actionCount = 0;
+    screenshotCalls = 0;
+    domSigCalls = 0;
+    const shortCanvasRes = await runMcpTool(
+      'hi0_execute',
+      { language: 'python', includeScreenshot: false, code: threeActionsCode },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(shortCanvasRes.ok, true, JSON.stringify(shortCanvasRes));
+    const shortCanvasData = shortCanvasRes.data as Record<string, unknown>;
+    assert.equal(screenshotCalls, 0);
+    assert.equal(shortCanvasData.warning, undefined);
+
+    // 5. Canvas-dominant surface on 6-action changing run -> falls back to visual checkpointing without false warning
+    actionCount = 0;
+    screenshotCalls = 0;
+    domSigCalls = 0;
+    const longCanvasRes = await runMcpTool(
+      'hi0_execute',
+      { language: 'python', includeScreenshot: false, code: sixActionsCode },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(longCanvasRes.ok, true, JSON.stringify(longCanvasRes));
+    const longCanvasData = longCanvasRes.data as Record<string, unknown>;
+    assert.equal(screenshotCalls, 2);
+    assert.equal(longCanvasData.uiChanged, true);
+    assert.equal(longCanvasData.warning, undefined);
+
+    // 6. HUMAN_TAKEOVER mid-script blocks post-script DOM fingerprint & screenshot
+    mode = 'stuck-all';
+    domAvailable = true;
+    actionCount = 0;
+    screenshotCalls = 0;
+    domSigCalls = 0;
+    triggerTakeoverOnAction = 6;
+    const fencedRes = await runMcpTool(
+      'hi0_execute',
+      { language: 'python', includeScreenshot: true, code: sixActionsCode },
+      { userId: 'admin', trustedInternalAdmin: true },
+    );
+    assert.equal(fencedRes.ok, true, JSON.stringify(fencedRes));
+    const fencedData = fencedRes.data as Record<string, unknown>;
+    assert.equal(domSigCalls, 2);
+    assert.equal(screenshotCalls, 0);
+    assert.equal(fencedData.screenshotBase64, undefined);
   } finally {
     dispatcher.close();
     rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
@@ -4582,5 +4961,684 @@ return { fallback: 'javascript' };
   }
 });
 
+test('CODE_MODE_DISPATCHER_PY _cleanup_proc reaps children and closes pipes on standby write failures, zygote spawn/close, and _run_job exceptions', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-cleanup-unit-'));
+  try {
+    const dispatcherPyPath = join(tmp, 'dispatcher.py');
+    const jsSdkPath = join(tmp, 'hi0.mjs');
+    const pySdkPath = join(tmp, 'hi0.py');
+    writeFileSync(dispatcherPyPath, CODE_MODE_DISPATCHER_PY, 'utf8');
+    writeFileSync(jsSdkPath, HI0_JS_SDK_SOURCE, 'utf8');
+    writeFileSync(pySdkPath, HI0_PYTHON_SDK_SOURCE, 'utf8');
 
+    const harness = `
+import errno, io, os, shutil, subprocess, sys, tempfile, threading, time
+
+with open(${JSON.stringify(dispatcherPyPath)}, "r", encoding="utf-8") as f:
+    src = f.read()
+
+ns = {"__name__": "hi0_dispatcher_test"}
+exec(compile(src, "dispatcher.py", "exec"), ns)
+
+def assert_no_zombie_children():
+    if not os.path.isdir("/proc"):
+        return
+    me = os.getpid()
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/status", "r", encoding="utf-8") as sf:
+                txt = sf.read()
+        except OSError:
+            continue
+        ppid = None
+        state = None
+        for line in txt.splitlines():
+            if line.startswith("PPid:"):
+                ppid = int(line.split()[1])
+            elif line.startswith("State:"):
+                state = line.split()[1]
+        if ppid == me and state == "Z":
+            raise AssertionError(f"Found zombie child PID {entry} under {me}")
+
+def assert_fd_closed(fd):
+    try:
+        os.fstat(fd)
+    except OSError as exc:
+        assert exc.errno == errno.EBADF, f"Expected EBADF for fd {fd}, got {exc}"
+        return
+    raise AssertionError(f"Expected fd {fd} to be closed")
+
+# 1. _cleanup_proc reaps Popen with pipes and closes stdin/stdout/stderr
+p1 = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(30)"],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    start_new_session=(os.name != "nt"),
+)
+fds1 = [p1.stdin.fileno(), p1.stdout.fileno(), p1.stderr.fileno()]
+ns["_cleanup_proc"](p1)
+assert p1.poll() is not None, "Expected p1 to be reaped"
+assert p1.stdin.closed and p1.stdout.closed and p1.stderr.closed
+for fd in fds1:
+    assert_fd_closed(fd)
+
+# 2. _cleanup_proc tolerates DEVNULL streams (None attributes)
+p2 = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(30)"],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    start_new_session=(os.name != "nt"),
+)
+ns["_cleanup_proc"](p2)
+assert p2.poll() is not None, "Expected p2 to be reaped"
+
+# 3. _ZygoteProc.wait(timeout=...) raises TimeoutExpired and _cleanup_proc tolerates missing stdin + timeout
+out_r, out_w = os.pipe()
+err_r, err_w = os.pipe()
+os.close(out_w)
+os.close(err_w)
+zproc = ns["_ZygoteProc"](99999999, os.fdopen(out_r, "rb", 0), os.fdopen(err_r, "rb", 0))
+try:
+    zproc.wait(timeout=0.02)
+    raise AssertionError("Expected TimeoutExpired")
+except subprocess.TimeoutExpired:
+    pass
+ns["_cleanup_proc"](zproc, wait_timeout=0.02)
+assert zproc.stdout.closed and zproc.stderr.closed
+assert_fd_closed(out_r)
+assert_fd_closed(err_r)
+
+# Prepare temp tpl_dir + runs_dir + dummy RPC server for _run_job tests
+tpl_dir = tempfile.mkdtemp(prefix="hi0-cm-test-tpl-")
+runs_dir = os.path.join(tpl_dir, "runs")
+os.makedirs(runs_dir, exist_ok=True)
+try:
+    shutil.copyfile(${JSON.stringify(jsSdkPath)}, os.path.join(tpl_dir, "hi0.mjs"))
+    shutil.copyfile(${JSON.stringify(pySdkPath)}, os.path.join(tpl_dir, "hi0.py"))
+    with open(os.path.join(tpl_dir, "run_py.py"), "w", encoding="utf-8") as f:
+        f.write(
+            "import hi0, sys\\n"
+            "with open(sys.argv[1], 'r', encoding='utf-8') as _f:\\n"
+            "    _src = _f.read()\\n"
+            "_ns = {'__name__': '__main__', '__file__': sys.argv[1], 'hi0': hi0}\\n"
+            "exec(compile(_src, sys.argv[1], 'exec'), _ns)\\n"
+        )
+
+    emitted = []
+    ns["emit"] = lambda prefix, obj: emitted.append((prefix, obj))
+
+    class DummyRpcServer:
+        endpoint = os.path.join(tpl_dir, "dummy.sock")
+        def disconnect_conns(self, conns):
+            pass
+
+    base_env = ns["_build_base_env"](tpl_dir)
+
+    # 4. Standby write failure in _run_job reaps standby child, closes pipes, and falls back to cold Node
+    standby_proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=(os.name != "nt"),
+    )
+    standby_out_fd = standby_proc.stdout.fileno()
+    standby_err_fd = standby_proc.stderr.fileno()
+    standby_proc.stdin.close()  # Forces standby.stdin.write(desc) to raise ValueError
+
+    class FakeNodeMgr:
+        def __init__(self, p):
+            self._p = p
+            self.released = 0
+        def take(self):
+            p = self._p
+            self._p = None
+            return p
+        def _cleanup_proc(self, proc, close_output=True):
+            ns["_cleanup_proc"](proc, close_output=close_output, wait_timeout=0.5 if close_output else None)
+        def release_active(self):
+            self.released += 1
+
+    fake_mgr = FakeNodeMgr(standby_proc)
+    ns["_run_job"](
+        "run_standby_fail",
+        "javascript",
+        "return { ok: true };",
+        tpl_dir,
+        tpl_dir,
+        runs_dir,
+        DummyRpcServer(),
+        base_env,
+        node_mgr=fake_mgr,
+    )
+    assert standby_proc.poll() is not None, "Expected failed standby child to be reaped"
+    assert standby_proc.stdout.closed and standby_proc.stderr.closed
+    assert_fd_closed(standby_out_fd)
+    assert_fd_closed(standby_err_fd)
+    assert fake_mgr.released == 1
+    assert_no_zombie_children()
+
+    # 5. _run_job exception after state["proc"] = proc (before t_out starts and after t_out starts)
+    orig_thread = ns["threading"].Thread
+    spawned_procs = []
+    orig_popen = ns["subprocess"].Popen
+
+    def tracking_popen(*args, **kwargs):
+        p = orig_popen(*args, **kwargs)
+        spawned_procs.append(p)
+        return p
+
+    ns["subprocess"].Popen = tracking_popen
+    try:
+        # 5a. Exception before stream threads start
+        def fail_first_thread(*args, **kwargs):
+            raise RuntimeError("boom-before-threads")
+        ns["threading"].Thread = fail_first_thread
+        ns["_run_job"](
+            "run_exc_before_threads",
+            "python",
+            "import time; time.sleep(30)",
+            tpl_dir,
+            tpl_dir,
+            runs_dir,
+            DummyRpcServer(),
+            base_env,
+        )
+        p_a = spawned_procs[-1]
+        assert p_a.poll() is not None, "Expected worker to be reaped on exception before threads"
+        assert p_a.stdout.closed and p_a.stderr.closed
+        assert_no_zombie_children()
+
+        # 5b. Exception after t_out starts (on t_err creation)
+        created_threads = []
+        def fail_second_thread(*args, **kwargs):
+            if len(created_threads) == 0:
+                t = orig_thread(*args, **kwargs)
+                created_threads.append(t)
+                return t
+            raise RuntimeError("boom-on-second-thread")
+        ns["threading"].Thread = fail_second_thread
+        ns["_run_job"](
+            "run_exc_after_tout",
+            "python",
+            "import time; time.sleep(30)",
+            tpl_dir,
+            tpl_dir,
+            runs_dir,
+            DummyRpcServer(),
+            base_env,
+        )
+        p_b = spawned_procs[-1]
+        assert p_b.poll() is not None, "Expected worker to be reaped on exception after t_out"
+        assert not created_threads[0].is_alive(), "Expected t_out to be joined in finally"
+        assert p_b.stdout.closed and p_b.stderr.closed
+        assert_no_zombie_children()
+    finally:
+        ns["threading"].Thread = orig_thread
+        ns["subprocess"].Popen = orig_popen
+
+    # 6. _ZygoteManager spawn failure and close() leave zero zombies
+    if os.name != "nt":
+        with open(os.path.join(tpl_dir, "zygote_py.py"), "w", encoding="utf-8") as f:
+            f.write(ns["_ZYGOTE_PY_SOURCE"])
+        zm = ns["_ZygoteManager"](tpl_dir, base_env)
+        zm._spawn_sync()
+        assert zm._proc is not None and zm._proc.poll() is None
+        zm.close()
+        assert_no_zombie_children()
+finally:
+    shutil.rmtree(tpl_dir, ignore_errors=True)
+
+print("CLEANUP_OK")
+`;
+
+    const out = execFileSync(PYTHON_BIN, ['-u', '-c', harness], {
+      encoding: 'utf8',
+      timeout: 20_000,
+    });
+    assert.match(out, /CLEANUP_OK/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('CodeModeDispatcher reaps crashed Python zygote child on respawn with zero zombie children under dispatcher', async () => {
+  if (process.platform !== 'linux') return;
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-zygote-reap-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+  try {
+    await dispatcher.warmup();
+
+    const probe = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 10_000,
+      code: `import os; hi0.result({"ppid": os.getppid()})`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(probe.ok, true, probe.stderrTail);
+    const oldZygotePid = (probe.result as { ppid: number }).ppid;
+    const zygoteStatus = readFileSync(`/proc/${oldZygotePid}/status`, 'utf8');
+    const dispMatch = zygoteStatus.match(/^PPid:\s+(\d+)/m);
+    assert.ok(dispMatch, 'Expected dispatcher PPid in /proc/<zygote>/status');
+    const dispatcherPid = Number(dispMatch[1]);
+
+    // Crash the zygote via SIGKILL and wait for respawn
+    process.kill(oldZygotePid, 'SIGKILL');
+    await new Promise((r) => setTimeout(r, 350));
+
+    const after = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 10_000,
+      code: `import os; hi0.result({"ppid": os.getppid()})`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(after.ok, true, after.stderrTail);
+    assert.notEqual((after.result as { ppid: number }).ppid, oldZygotePid);
+
+    // Verify zero zombie children under the dispatcher process (including oldZygotePid)
+    const zombies: number[] = [];
+    for (const entry of readdirSync('/proc')) {
+      if (!/^\d+$/.test(entry)) continue;
+      try {
+        const status = readFileSync(`/proc/${entry}/status`, 'utf8');
+        const ppidMatch = status.match(/^PPid:\s+(\d+)/m);
+        const stateMatch = status.match(/^State:\s+([A-Z])/m);
+        if (ppidMatch && Number(ppidMatch[1]) === dispatcherPid && stateMatch?.[1] === 'Z') {
+          zombies.push(Number(entry));
+        }
+      } catch {
+        // Process exited concurrently
+      }
+    }
+    assert.deepEqual(
+      zombies,
+      [],
+      `Expected zero zombie children under dispatcher PID ${dispatcherPid} after zygote crash/respawn, found: ${zombies.join(', ')}`,
+    );
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+
+
+
+test('CodeModeDispatcher aborts a concurrent run cleanly without teardownChild while a peer RPC socket send buffer is stalled', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-stall-abort-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+  const teardownReasons: string[] = [];
+  const origTeardown = (dispatcher as unknown as {
+    teardownChild: (reason: string) => void;
+  }).teardownChild.bind(dispatcher);
+  (dispatcher as unknown as {
+    teardownChild: (reason: string) => void;
+  }).teardownChild = (reason: string) => {
+    teardownReasons.push(reason);
+    origTeardown(reason);
+  };
+
+  try {
+    await dispatcher.warmup();
+    assert.equal(dispatcher.stats().spawns, 1);
+
+    const stallSentCount = 6;
+    let stallRepliesSent = 0;
+    const stallAc = new AbortController();
+    const stalledRunPromise = dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 20_000,
+      signal: stallAc.signal,
+      code: `
+import json, os, socket, time
+
+endpoint = os.environ["HI0_RPC_SOCK"]
+if endpoint.startswith("tcp://"):
+    host, port = endpoint[len("tcp://"):].rsplit(":", 1)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    except OSError:
+        pass
+    sock.connect((host, int(port)))
+else:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    except OSError:
+        pass
+    sock.connect(endpoint)
+
+for idx in range(${stallSentCount}):
+    frame = json.dumps({
+        "id": f"stall-{idx}",
+        "runId": os.environ["HI0_RUN_ID"],
+        "token": os.environ["HI0_RUN_TOKEN"],
+        "method": "app_list",
+        "params": {"stall": True, "idx": idx},
+    }) + "\\n"
+    sock.sendall(frame.encode("utf-8"))
+
+# Intentionally never read from sock so the dispatcher's send buffer fills and stalls.
+time.sleep(15)
+`,
+      onRpcCall: async (req) => {
+        stallRepliesSent += 1;
+        return {
+          id: req.id,
+          ok: true,
+          data: { blob: 'x'.repeat(1024 * 1024), idx: req.params.idx },
+        };
+      },
+    });
+
+    // Wait for all stalled replies to be dispatched to the shared dispatcher
+    const stallDeadline = Date.now() + 5_000;
+    while (stallRepliesSent < stallSentCount && Date.now() < stallDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(stallRepliesSent, stallSentCount, 'Expected all stalled RPC replies to be sent');
+    // Give the dispatcher main loop + selector a brief moment to fill the kernel buffer and enter EVENT_WRITE stall
+    await new Promise((r) => setTimeout(r, 150));
+
+    // Launch a second concurrent run, verify it completes an RPC, then abort it mid-flight
+    let peerReady = false;
+    const peerAc = new AbortController();
+    const peerRunPromise = dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      signal: peerAc.signal,
+      code: `
+import time
+info = hi0.app.list()
+assert info["peerOk"] is True
+time.sleep(15)
+`,
+      onRpcCall: async (req) => {
+        peerReady = true;
+        return { id: req.id, ok: true, data: { peerOk: true } };
+      },
+    });
+
+    const peerDeadline = Date.now() + 5_000;
+    while (!peerReady && Date.now() < peerDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(peerReady, true, 'Expected concurrent peer run to execute RPC while stalled peer is blocked');
+    // Let the peer receive its reply and enter time.sleep(15)
+    await new Promise((r) => setTimeout(r, 100));
+
+    const tAbort = performance.now();
+    peerAc.abort();
+    const peerRes = await peerRunPromise;
+    const abortElapsedMs = performance.now() - tAbort;
+
+    assert.equal(peerRes.ok, false);
+    assert.equal(peerRes.aborted, true);
+    assert.equal(peerRes.error?.code, 'HUMAN_IN_CONTROL');
+    assert.ok(
+      abortElapsedMs < 900,
+      `Expected abort to complete before 900ms fallback timer, took ${abortElapsedMs.toFixed(1)}ms`,
+    );
+    assert.deepEqual(teardownReasons, [], `Expected no teardownChild calls, got: ${teardownReasons.join('; ')}`);
+    assert.equal(dispatcher.stats().spawns, 1);
+
+    stallAc.abort();
+    await stalledRunPromise;
+    assert.deepEqual(teardownReasons, [], `Expected no teardownChild after aborting stalled run, got: ${teardownReasons.join('; ')}`);
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('CodeModeDispatcher delivers RPC replies to healthy concurrent runs while evicting stalled peers on write-stall timeout and queue-limit breach', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-stall-evict-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+  const teardownReasons: string[] = [];
+  const origTeardown = (dispatcher as unknown as {
+    teardownChild: (reason: string) => void;
+  }).teardownChild.bind(dispatcher);
+  (dispatcher as unknown as {
+    teardownChild: (reason: string) => void;
+  }).teardownChild = (reason: string) => {
+    teardownReasons.push(reason);
+    origTeardown(reason);
+  };
+
+  try {
+    await dispatcher.warmup();
+    assert.equal(dispatcher.stats().spawns, 1);
+
+    // 1. Write-stall deadline eviction: 6 x 1 MiB = 6 MiB fills both AF_UNIX and Windows TCP loopback buffers
+    // (< 8 MiB queue cap, <= MAX_CONCURRENT_RPCS=8) and stalls without reading until _RPC_WRITE_STALL_TIMEOUT_SEC (5.0s) evicts only this connection.
+    const stallSentCount = 6;
+    let stallRepliesSent = 0;
+    const stalledRunPromise = dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      code: `
+import json, os, signal, socket, time
+
+if hasattr(signal, "SIGPIPE"):
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+
+endpoint = os.environ["HI0_RPC_SOCK"]
+if endpoint.startswith("tcp://"):
+    host, port = endpoint[len("tcp://"):].rsplit(":", 1)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    except OSError:
+        pass
+    sock.connect((host, int(port)))
+else:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    except OSError:
+        pass
+    sock.connect(endpoint)
+
+for idx in range(${stallSentCount}):
+    frame = json.dumps({
+        "id": f"evict-{idx}",
+        "runId": os.environ["HI0_RUN_ID"],
+        "token": os.environ["HI0_RUN_TOKEN"],
+        "method": "app_list",
+        "params": {"stall": True, "idx": idx},
+    }) + "\\n"
+    sock.sendall(frame.encode("utf-8"))
+
+# Never call recv(); probe with harmless empty lines until the dispatcher closes the stalled socket.
+t0 = time.monotonic()
+evicted = False
+while time.monotonic() - t0 < 10.0:
+    time.sleep(0.15)
+    try:
+        sock.sendall(b"\\n")
+    except OSError:
+        evicted = True
+        break
+elapsed = time.monotonic() - t0
+try:
+    sock.close()
+except OSError:
+    pass
+hi0.result({"evicted": evicted, "elapsedSec": elapsed})
+`,
+      onRpcCall: async (req) => {
+        stallRepliesSent += 1;
+        return {
+          id: req.id,
+          ok: true,
+          data: { blob: 's'.repeat(1024 * 1024), idx: req.params.idx },
+        };
+      },
+    });
+
+    const stallDeadline = Date.now() + 5_000;
+    while (stallRepliesSent < stallSentCount && Date.now() < stallDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(stallRepliesSent, stallSentCount);
+    await new Promise((r) => setTimeout(r, 150));
+
+    // While the peer is stalled, healthy Python and JS concurrent runs must receive RPC replies promptly.
+    const tHealthy = performance.now();
+    const [healthyPy, healthyJs] = await Promise.all([
+      dispatcher.execute({
+        language: 'python',
+        cwd: tmp,
+        timeoutMs: 10_000,
+        code: `
+r1 = hi0.app.list()
+r2 = hi0.app.list()
+hi0.result({"calls": [r1["seq"], r2["seq"]]})
+`,
+        onRpcCall: (() => {
+          let seq = 0;
+          return async (req) => {
+            seq += 1;
+            return { id: req.id, ok: true, data: { seq } };
+          };
+        })(),
+      }),
+      dispatcher.execute({
+        language: 'javascript',
+        cwd: tmp,
+        timeoutMs: 10_000,
+        code: `
+const a = await hi0.app.list();
+const b = await hi0.app.list();
+return { ok: a.tag === 'js' && b.tag === 'js', count: 2 };
+`,
+        onRpcCall: async (req) => ({ id: req.id, ok: true, data: { tag: 'js' } }),
+      }),
+    ]);
+    const healthyElapsedMs = performance.now() - tHealthy;
+
+    assert.equal(healthyPy.ok, true, healthyPy.stderrTail);
+    assert.deepEqual(healthyPy.result, { calls: [1, 2] });
+    assert.equal(healthyJs.ok, true, healthyJs.stderrTail);
+    assert.deepEqual(healthyJs.result, { ok: true, count: 2 });
+    assert.ok(
+      healthyElapsedMs < 4_000,
+      `Expected healthy concurrent runs to complete well before 5s stall eviction, took ${healthyElapsedMs.toFixed(1)}ms`,
+    );
+
+    // Stalled peer should be evicted after ~5.0s write-stall deadline
+    const stalledRes = await stalledRunPromise;
+    assert.equal(stalledRes.ok, true, stalledRes.stderrTail);
+    const stallOut = stalledRes.result as { evicted: boolean; elapsedSec: number };
+    assert.equal(stallOut.evicted, true, 'Expected stalled RPC connection to be evicted after write-stall deadline');
+    assert.ok(
+      stallOut.elapsedSec >= 4.5 && stallOut.elapsedSec < 9.0,
+      `Expected write-stall eviction around 5s, saw ${stallOut.elapsedSec.toFixed(2)}s`,
+    );
+    assert.deepEqual(teardownReasons, []);
+    assert.equal(dispatcher.stats().spawns, 1);
+
+    // 2. Outbound queue-limit breach eviction: 6 x 2.5 MiB = 15 MiB (<= MAX_CONCURRENT_RPCS=8)
+    // exceeds _MAX_RPC_OUTBUF_BYTES (8 MiB) even after kernel TCP loopback buffering, evicting immediately.
+    const burstCount = 6;
+    const burstRes = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 12_000,
+      code: `
+import json, os, signal, socket, time
+
+if hasattr(signal, "SIGPIPE"):
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+
+endpoint = os.environ["HI0_RPC_SOCK"]
+if endpoint.startswith("tcp://"):
+    host, port = endpoint[len("tcp://"):].rsplit(":", 1)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    except OSError:
+        pass
+    sock.connect((host, int(port)))
+else:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    except OSError:
+        pass
+    sock.connect(endpoint)
+
+for idx in range(${burstCount}):
+    frame = json.dumps({
+        "id": f"burst-{idx}",
+        "runId": os.environ["HI0_RUN_ID"],
+        "token": os.environ["HI0_RUN_TOKEN"],
+        "method": "app_list",
+        "params": {"burst": True, "idx": idx},
+    }) + "\\n"
+    try:
+        sock.sendall(frame.encode("utf-8"))
+    except OSError:
+        break
+
+t0 = time.monotonic()
+evicted = False
+while time.monotonic() - t0 < 4.0:
+    try:
+        sock.sendall(b"\\n")
+    except OSError:
+        evicted = True
+        break
+    time.sleep(0.05)
+elapsed = time.monotonic() - t0
+try:
+    sock.close()
+except OSError:
+    pass
+hi0.result({"evicted": evicted, "elapsedSec": elapsed})
+`,
+      onRpcCall: async (req) => ({
+        id: req.id,
+        ok: true,
+        data: { blob: 'q'.repeat(Math.floor(2.5 * 1024 * 1024)), idx: req.params.idx },
+      }),
+    });
+    assert.equal(burstRes.ok, true, burstRes.stderrTail);
+    const burstOut = burstRes.result as { evicted: boolean; elapsedSec: number };
+    assert.equal(burstOut.evicted, true, 'Expected burst exceeding outbound queue cap to evict connection');
+    assert.ok(
+      burstOut.elapsedSec < 3.5,
+      `Expected queue-limit eviction well before 5s stall timeout, saw ${burstOut.elapsedSec.toFixed(2)}s`,
+    );
+
+    // Subsequent healthy run on the same shared dispatcher succeeds with no teardown
+    const afterRes = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 10_000,
+      code: `
+info = hi0.app.list()
+hi0.result({"after": info["ok"]})
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: { ok: true } }),
+    });
+    assert.equal(afterRes.ok, true, afterRes.stderrTail);
+    assert.deepEqual(afterRes.result, { after: true });
+    assert.deepEqual(teardownReasons, []);
+    assert.equal(dispatcher.stats().spawns, 1);
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
 

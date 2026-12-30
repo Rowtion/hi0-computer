@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { join, resolve } from 'node:path';
+import { runPhasedTeardown } from './lifecycle.js';
 import {
   AdaptiveEffortPolicy,
   buildStructuredCompactionSummary,
@@ -1210,6 +1211,83 @@ export function createDurableManagedAgentBackend(
   });
 
   let closed = false;
+  let restoreQuiesceDepth = 0;
+  let runtimeClosePromise: Promise<void> | null = null;
+  let persistenceClosed = false;
+
+  const assertNotRestoring = (): void => {
+    if (restoreQuiesceDepth > 0) {
+      const err = new Error(
+        'A workspace restore is in progress. Please retry once restore completes.',
+      ) as Error & { statusCode?: number; code?: string };
+      err.statusCode = 409;
+      err.code = 'RESTORE_IN_PROGRESS';
+      throw err;
+    }
+  };
+
+  const beginRestoreQuiesce = async (): Promise<void> => {
+    if (closed || storeClosed) {
+      throw new Error('Managed agent durable database is closed');
+    }
+    const isOuter = restoreQuiesceDepth === 0;
+    restoreQuiesceDepth += 1;
+    try {
+      if (turnState.hasActiveTurn() || fxDriver.hasActiveRuns()) {
+        const err = new Error(
+          'Stop active agent tasks before restoring a workspace backup.',
+        ) as Error & { statusCode?: number; code?: string };
+        err.statusCode = 409;
+        err.code = 'ACTIVE_AGENT_RUN';
+        throw err;
+      }
+      if (isOuter) {
+        const hasRunningSessionInDb = store
+          .listSessions({ limit: 1000 })
+          .some((s) => s.status === 'running');
+        if (hasRunningSessionInDb) {
+          const err = new Error(
+            'Stop active agent tasks before restoring a workspace backup.',
+          ) as Error & { statusCode?: number; code?: string };
+          err.statusCode = 409;
+          err.code = 'ACTIVE_AGENT_RUN';
+          throw err;
+        }
+      }
+      try {
+        store.flushPendingDeltas();
+      } catch {
+        // Ignore flush failures while quiescing
+      }
+      await worldInstance.quiesceForRestore();
+      if (sidecarPersistQueues.size > 0) {
+        await Promise.allSettled(Array.from(sidecarPersistQueues.values()));
+        sidecarPersistQueues.clear();
+      }
+      if (turnState.hasActiveTurn() || fxDriver.hasActiveRuns()) {
+        const err = new Error(
+          'Stop active agent tasks before restoring a workspace backup.',
+        ) as Error & { statusCode?: number; code?: string };
+        err.statusCode = 409;
+        err.code = 'ACTIVE_AGENT_RUN';
+        throw err;
+      }
+    } catch (err) {
+      restoreQuiesceDepth = Math.max(0, restoreQuiesceDepth - 1);
+      if (restoreQuiesceDepth === 0 && !closed && !storeClosed) {
+        worldInstance.resumeAfterRestore();
+      }
+      throw err;
+    }
+  };
+
+  const endRestoreQuiesce = (): void => {
+    if (restoreQuiesceDepth <= 0) return;
+    restoreQuiesceDepth -= 1;
+    if (restoreQuiesceDepth === 0 && !closed && !storeClosed) {
+      worldInstance.resumeAfterRestore();
+    }
+  };
 
   const maybeSyncCatalogInBackground = (force = false): Promise<void> => {
     const cached = store.loadExternalCatalogCache();
@@ -1550,6 +1628,7 @@ export function createDurableManagedAgentBackend(
     },
 
     async askSession(sessionId, question, askOptions): Promise<ManagedAskResponse> {
+      assertNotRestoring();
       const existing = store.getSession(sessionId);
       if (!existing) {
         const err = new Error(`Session not found: ${sessionId}`) as Error & { statusCode?: number };
@@ -1594,6 +1673,7 @@ export function createDurableManagedAgentBackend(
     },
 
     async submitInput(sessionId, text, submitOptions) {
+      assertNotRestoring();
       const existing = store.getSession(sessionId);
       if (!existing) {
         const err = new Error(`Session not found: ${sessionId}`) as Error & { statusCode?: number };
@@ -2084,6 +2164,7 @@ export function createDurableManagedAgentBackend(
     },
 
     async startQueuedTaskTurn(sessionId, prompt, taskId) {
+      assertNotRestoring();
       const existing = store.getSession(sessionId);
       if (!existing) {
         if (taskId) turnState.deleteQueuedTaskImages(taskId);
@@ -2146,176 +2227,260 @@ export function createDurableManagedAgentBackend(
       db.exec(`VACUUM INTO '${escaped}'`);
     },
 
-    restoreSqliteSnapshot(srcPath: string): { conversations: number; providerProfiles: number } {
+    beginRestoreQuiesce() {
+      return beginRestoreQuiesce();
+    },
+
+    endRestoreQuiesce() {
+      endRestoreQuiesce();
+    },
+
+    async restoreSqliteSnapshot(
+      srcPath: string,
+      restoreOptions?: { preserveCredentials?: boolean },
+    ): Promise<{ conversations: number; providerProfiles: number }> {
       if (closed || storeClosed) {
         throw new Error('Managed agent durable database is closed');
       }
-      const escaped = resolve(srcPath).replace(/'/g, "''");
-      const restoreTables = [
-        'agents',
-        'managed_settings',
-        'provider_credentials',
-        'managed_sessions',
-        'managed_messages',
-        'managed_events',
-        'managed_task_schedules',
-        'managed_task_queue',
-        'fx_world_runs',
-        'fx_world_events',
-        'fx_world_streams',
-        'fx_world_stream_chunks',
-        'fx_world_queue',
-      ] as const;
-
-      const listTableColumns = (schema: 'main' | 'backup_src', table: string): string[] => {
-        try {
-          const rows = db.prepare(`PRAGMA ${schema}.table_info("${table}")`).all() as Array<{
-            name?: string;
-          }>;
-          return rows
-            .map((r) => (typeof r.name === 'string' ? r.name : ''))
-            .filter(Boolean);
-        } catch {
-          return [];
-        }
-      };
-
-      const hasMainTable = (table: string): boolean => listTableColumns('main', table).length > 0;
-
-      db.exec(`ATTACH DATABASE '${escaped}' AS backup_src`);
-      let inTx = false;
+      const preserveCredentials = restoreOptions?.preserveCredentials === true;
+      await beginRestoreQuiesce();
       try {
-        db.exec('PRAGMA foreign_keys = OFF');
-        db.exec('BEGIN IMMEDIATE');
-        inTx = true;
+        const escaped = resolve(srcPath).replace(/'/g, "''");
+        const restoreTables = [
+          'agents',
+          'managed_settings',
+          'provider_credentials',
+          'managed_sessions',
+          'managed_messages',
+          'managed_events',
+          'managed_task_schedules',
+          'managed_task_queue',
+          'fx_world_runs',
+          'fx_world_events',
+          'fx_world_streams',
+          'fx_world_stream_chunks',
+          'fx_world_queue',
+          'fx_side_effect_ledger',
+        ] as const;
 
-        for (const table of restoreTables) {
-          if (!hasMainTable(table)) continue;
-          const mainCols = listTableColumns('main', table);
-          const srcCols = new Set(listTableColumns('backup_src', table));
-          db.exec(`DELETE FROM main."${table}"`);
-          if (srcCols.size === 0) continue;
-          const commonCols = mainCols.filter((c) => srcCols.has(c));
-          if (commonCols.length === 0) continue;
-          const quotedCols = commonCols.map((c) => `"${c}"`).join(', ');
-          db.exec(
-            `INSERT INTO main."${table}" (${quotedCols}) SELECT ${quotedCols} FROM backup_src."${table}"`,
-          );
-        }
+        const listTableColumns = (schema: 'main' | 'backup_src', table: string): string[] => {
+          try {
+            const rows = db.prepare(`PRAGMA ${schema}.table_info("${table}")`).all() as Array<{
+              name?: string;
+            }>;
+            return rows
+              .map((r) => (typeof r.name === 'string' ? r.name : ''))
+              .filter(Boolean);
+          } catch {
+            return [];
+          }
+        };
 
-        // Guarantee restored provider rows never import plaintext API keys or OAuth tokens
-        if (hasMainTable('provider_credentials')) {
-          db.exec(
-            `UPDATE main.provider_credentials
-             SET api_key = NULL,
-                 oauth_access_token = NULL,
-                 oauth_refresh_token = NULL`,
-          );
-        }
+        const hasMainTable = (table: string): boolean => listTableColumns('main', table).length > 0;
 
-        // Rebuild FTS5 index if present
-        const ftsExists = Boolean(
-          db
-            .prepare(
-              `SELECT name FROM main.sqlite_master WHERE type = 'table' AND name = 'managed_messages_fts'`,
-            )
-            .get(),
-        );
-        if (ftsExists) {
-          db.exec('DELETE FROM main.managed_messages_fts');
-          const messages = db
-            .prepare(
-              `SELECT seq, session_id, role, text, created_at
-               FROM main.managed_messages
-               WHERE is_sidecar = 0
-               ORDER BY seq ASC`,
-            )
-            .all() as Array<{
-            seq: number;
-            session_id: string;
-            role: string;
-            text: string;
-            created_at: number;
-          }>;
-          const insertFts = db.prepare(
-            `INSERT INTO main.managed_messages_fts (rowid, indexed_text, message_seq, session_id, role, created_at)
-             VALUES (?, ?, ?, ?, ?, ?)`,
+        db.exec(`ATTACH DATABASE '${escaped}' AS backup_src`);
+        let inTx = false;
+        try {
+          db.exec('PRAGMA foreign_keys = OFF');
+          db.exec('BEGIN IMMEDIATE');
+          inTx = true;
+
+          for (const table of restoreTables) {
+            if (!hasMainTable(table)) continue;
+            const mainCols = listTableColumns('main', table);
+            const srcCols = new Set(listTableColumns('backup_src', table));
+            db.exec(`DELETE FROM main."${table}"`);
+            if (srcCols.size === 0) continue;
+            const commonCols = mainCols.filter((c) => srcCols.has(c));
+            if (commonCols.length === 0) continue;
+            const quotedCols = commonCols.map((c) => `"${c}"`).join(', ');
+            db.exec(
+              `INSERT INTO main."${table}" (${quotedCols}) SELECT ${quotedCols} FROM backup_src."${table}"`,
+            );
+          }
+
+          // Guarantee untrusted backup imports never import plaintext API keys or OAuth tokens
+          if (!preserveCredentials && hasMainTable('provider_credentials')) {
+            db.exec(
+              `UPDATE main.provider_credentials
+               SET api_key = NULL,
+                   oauth_access_token = NULL,
+                   oauth_refresh_token = NULL`,
+            );
+          }
+
+          // Rebuild FTS5 index if present
+          const ftsExists = Boolean(
+            db
+              .prepare(
+                `SELECT name FROM main.sqlite_master WHERE type = 'table' AND name = 'managed_messages_fts'`,
+              )
+              .get(),
           );
-          for (const msg of messages) {
-            const indexed = tokenizeForCjkFts(msg.text ?? '');
-            if (indexed) {
-              insertFts.run(
-                msg.seq,
-                indexed,
-                msg.seq,
-                msg.session_id,
-                msg.role,
-                msg.created_at,
-              );
+          if (ftsExists) {
+            db.exec('DELETE FROM main.managed_messages_fts');
+            const messages = db
+              .prepare(
+                `SELECT seq, session_id, role, text, created_at
+                 FROM main.managed_messages
+                 WHERE is_sidecar = 0
+                 ORDER BY seq ASC`,
+              )
+              .all() as Array<{
+              seq: number;
+              session_id: string;
+              role: string;
+              text: string;
+              created_at: number;
+            }>;
+            const insertFts = db.prepare(
+              `INSERT INTO main.managed_messages_fts (rowid, indexed_text, message_seq, session_id, role, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)`,
+            );
+            for (const msg of messages) {
+              const indexed = tokenizeForCjkFts(msg.text ?? '');
+              if (indexed) {
+                insertFts.run(
+                  msg.seq,
+                  indexed,
+                  msg.seq,
+                  msg.session_id,
+                  msg.role,
+                  msg.created_at,
+                );
+              }
             }
           }
-        }
 
-        db.exec('COMMIT');
-        inTx = false;
-      } catch (err) {
-        if (inTx) {
+          db.exec('COMMIT');
+          inTx = false;
+        } catch (err) {
+          if (inTx) {
+            try {
+              db.exec('ROLLBACK');
+            } catch {
+              // Ignore rollback error
+            }
+          }
+          throw err;
+        } finally {
           try {
-            db.exec('ROLLBACK');
+            db.exec('PRAGMA foreign_keys = ON');
           } catch {
-            // Ignore rollback error
+            // Ignore
+          }
+          try {
+            db.exec('DETACH DATABASE backup_src');
+          } catch {
+            // Ignore
           }
         }
-        throw err;
+
+        turnState.clearAll();
+        fxDriver.resetForRestore();
+        pinnedUserContextBySession.clear();
+        existingSessionIds.clear();
+        for (const s of store.listSessions({ limit: 10_000 })) {
+          existingSessionIds.add(s.id);
+        }
+
+        const convRow = db
+          .prepare('SELECT COUNT(*) AS cnt FROM main.managed_sessions')
+          .get() as { cnt?: number } | undefined;
+        const provRow = db
+          .prepare('SELECT COUNT(*) AS cnt FROM main.provider_credentials')
+          .get() as { cnt?: number } | undefined;
+        return {
+          conversations: Number(convRow?.cnt ?? 0),
+          providerProfiles: Number(provRow?.cnt ?? 0),
+        };
       } finally {
-        try {
-          db.exec('PRAGMA foreign_keys = ON');
-        } catch {
-          // Ignore
-        }
-        try {
-          db.exec('DETACH DATABASE backup_src');
-        } catch {
-          // Ignore
-        }
+        endRestoreQuiesce();
       }
-
-      pinnedUserContextBySession.clear();
-      existingSessionIds.clear();
-      for (const s of store.listSessions({ limit: 10_000 })) {
-        existingSessionIds.add(s.id);
-      }
-
-      const convRow = db
-        .prepare('SELECT COUNT(*) AS cnt FROM main.managed_sessions')
-        .get() as { cnt?: number } | undefined;
-      const provRow = db
-        .prepare('SELECT COUNT(*) AS cnt FROM main.provider_credentials')
-        .get() as { cnt?: number } | undefined;
-      return {
-        conversations: Number(convRow?.cnt ?? 0),
-        providerProfiles: Number(provRow?.cnt ?? 0),
-      };
     },
 
-    async close() {
-      if (closed) return;
+    closeRuntime(closeOptions) {
+      if (!runtimeClosePromise) {
+        closed = true;
+        turnState.clearAll();
+        existingSessionIds.clear();
+        pinnedUserContextBySession.clear();
+        const runtimeTimeoutMs =
+          typeof closeOptions?.timeoutMs === 'number' &&
+          Number.isFinite(closeOptions.timeoutMs) &&
+          closeOptions.timeoutMs > 0
+            ? closeOptions.timeoutMs
+            : 1_500;
+        runtimeClosePromise = runPhasedTeardown([
+          {
+            name: 'managed-agent-runtime-stop',
+            timeoutMs: runtimeTimeoutMs,
+            steps: [
+              {
+                name: 'duplexSidecar.close',
+                run: async () => {
+                  try {
+                    await duplexSidecar.close();
+                  } finally {
+                    await Promise.allSettled(Array.from(sidecarPersistQueues.values()));
+                    sidecarPersistQueues.clear();
+                  }
+                },
+              },
+              {
+                name: 'fxDriver.close+worldInstance.close',
+                run: async () => {
+                  let firstErr: unknown = null;
+                  try {
+                    await fxDriver.close();
+                  } catch (err) {
+                    firstErr = err;
+                  }
+                  try {
+                    await worldInstance.close();
+                  } catch (err) {
+                    if (!firstErr) firstErr = err;
+                  }
+                  if (firstErr) throw firstErr;
+                },
+              },
+            ],
+          },
+        ]).finally(() => {
+          turnState.clearAll();
+        });
+      }
+      return runtimeClosePromise;
+    },
+
+    closePersistence() {
+      if (persistenceClosed) return;
+      persistenceClosed = true;
       closed = true;
-      turnState.clearAll();
-      existingSessionIds.clear();
-      pinnedUserContextBySession.clear();
-      await duplexSidecar.close();
-      await Promise.allSettled(Array.from(sidecarPersistQueues.values()));
-      sidecarPersistQueues.clear();
-      await fxDriver.close();
-      turnState.clearAll();
-      await worldInstance.close();
       storeClosed = true;
-      store.close();
+      try {
+        store.close();
+      } catch {
+        // Already closed
+      }
       try {
         db.close();
       } catch {
         // Already closed
+      }
+    },
+
+    async close() {
+      let runtimeErr: unknown = null;
+      try {
+        await this.closeRuntime?.();
+      } catch (err) {
+        runtimeErr = err;
+      } finally {
+        this.closePersistence?.();
+      }
+      if (runtimeErr) {
+        throw runtimeErr;
       }
     },
   };

@@ -189,6 +189,185 @@ function collectValidChunkIndices(done: unknown, totalChunks: number): Set<numbe
   return valid;
 }
 
+export interface ParsedChunkMetadata {
+  url?: string;
+  totalBytes: number;
+  chunkSize: number;
+  totalChunks: number;
+  validDone: Set<number>;
+  completedBytes: number;
+  completed: boolean;
+}
+
+export type DownloadPartState =
+  | { status: 'missing'; partSize: 0; completedBytes: 0 }
+  | {
+      status: 'completed_parallel';
+      partSize: number;
+      completedBytes: number;
+      meta: ParsedChunkMetadata;
+    }
+  | {
+      status: 'incomplete_parallel';
+      partSize: number;
+      completedBytes: number;
+      meta: ParsedChunkMetadata;
+    }
+  | { status: 'completed_single'; partSize: number; completedBytes: number }
+  | { status: 'incomplete_single'; partSize: number; completedBytes: number }
+  | { status: 'invalid_metadata'; partSize: number; completedBytes: 0; reason: string };
+
+/**
+ * Parse and validate a parallel download `.chunks.json` sidecar file.
+ * Returns `null` if the file is missing, unreadable, malformed, or invalid.
+ */
+export function readChunkMetadata(metaPath: string): ParsedChunkMetadata | null {
+  if (!existsSync(metaPath)) return null;
+  try {
+    const raw = JSON.parse(readFileSync(metaPath, 'utf8')) as {
+      url?: unknown;
+      totalBytes?: unknown;
+      chunkSize?: unknown;
+      done?: unknown;
+      completed?: unknown;
+    } | null;
+    if (!raw || typeof raw !== 'object') return null;
+    if (
+      typeof raw.totalBytes !== 'number' ||
+      !Number.isSafeInteger(raw.totalBytes) ||
+      raw.totalBytes <= 0 ||
+      typeof raw.chunkSize !== 'number' ||
+      !Number.isSafeInteger(raw.chunkSize) ||
+      raw.chunkSize <= 0 ||
+      !Array.isArray(raw.done)
+    ) {
+      return null;
+    }
+    const totalBytes = raw.totalBytes;
+    const chunkSize = raw.chunkSize;
+    const totalChunks = Math.ceil(totalBytes / chunkSize);
+    const validDone = collectValidChunkIndices(raw.done, totalChunks);
+    let completedBytes = 0;
+    for (const idx of validDone) {
+      const start = idx * chunkSize;
+      const end = Math.min(totalBytes - 1, start + chunkSize - 1);
+      if (end >= start) {
+        completedBytes += end - start + 1;
+      }
+    }
+    return {
+      ...(typeof raw.url === 'string' && raw.url.length > 0 ? { url: raw.url } : {}),
+      totalBytes,
+      chunkSize,
+      totalChunks,
+      validDone,
+      completedBytes,
+      completed: raw.completed === true && totalChunks > 0 && validDone.size === totalChunks,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Inspect an on-disk `.part` file and its `.chunks.json` sidecar against an optional
+ * expected byte size to determine whether the download is complete, resumable, or stale/invalid.
+ */
+export function inspectDownloadPartState(
+  partPath: string,
+  expectedSizeBytes = 0,
+): DownloadPartState {
+  const chunksMetaPath = `${partPath}.chunks.json`;
+  const hasPart = existsSync(partPath);
+  const hasMeta = existsSync(chunksMetaPath);
+  const expectedSize =
+    typeof expectedSizeBytes === 'number' &&
+    Number.isFinite(expectedSizeBytes) &&
+    expectedSizeBytes > 0
+      ? expectedSizeBytes
+      : 0;
+
+  if (!hasPart) {
+    if (hasMeta) {
+      return {
+        status: 'invalid_metadata',
+        partSize: 0,
+        completedBytes: 0,
+        reason: 'chunks_metadata_without_part_file',
+      };
+    }
+    return { status: 'missing', partSize: 0, completedBytes: 0 };
+  }
+
+  let partSize: number;
+  try {
+    partSize = statSync(partPath).size;
+  } catch {
+    return { status: 'missing', partSize: 0, completedBytes: 0 };
+  }
+
+  if (hasMeta) {
+    const meta = readChunkMetadata(chunksMetaPath);
+    if (!meta) {
+      return {
+        status: 'invalid_metadata',
+        partSize,
+        completedBytes: 0,
+        reason: 'malformed_chunks_metadata',
+      };
+    }
+    if (expectedSize > 0 && meta.totalBytes !== expectedSize) {
+      return {
+        status: 'invalid_metadata',
+        partSize,
+        completedBytes: 0,
+        reason: 'chunks_total_bytes_mismatch',
+      };
+    }
+    if (partSize !== meta.totalBytes) {
+      return {
+        status: 'invalid_metadata',
+        partSize,
+        completedBytes: 0,
+        reason: 'part_size_mismatch_chunks_metadata',
+      };
+    }
+    if (meta.completed) {
+      return {
+        status: 'completed_parallel',
+        partSize,
+        completedBytes: meta.totalBytes,
+        meta,
+      };
+    }
+    return {
+      status: 'incomplete_parallel',
+      partSize,
+      completedBytes: meta.completedBytes,
+      meta,
+    };
+  }
+
+  if (partSize <= 0) {
+    return { status: 'incomplete_single', partSize: 0, completedBytes: 0 };
+  }
+  if (expectedSize > 0) {
+    if (partSize === expectedSize) {
+      return { status: 'completed_single', partSize, completedBytes: partSize };
+    }
+    if (partSize > expectedSize) {
+      return {
+        status: 'invalid_metadata',
+        partSize,
+        completedBytes: 0,
+        reason: 'part_size_exceeds_expected',
+      };
+    }
+    return { status: 'incomplete_single', partSize, completedBytes: partSize };
+  }
+  return { status: 'completed_single', partSize, completedBytes: partSize };
+}
+
 export interface DownloadProgressInfo {
   downloadedBytes: number;
   totalBytes: number;
@@ -341,35 +520,8 @@ export async function downloadSingleStream(
   if (resume) {
     const parallelMetaPath = `${options.destPath}.chunks.json`;
     if (existsSync(parallelMetaPath)) {
-      let preserveCompletedFile = false;
-      try {
-        const saved = JSON.parse(readFileSync(parallelMetaPath, 'utf8')) as {
-          completed?: boolean;
-          totalBytes?: number;
-          chunkSize?: number;
-          done?: unknown;
-        };
-        const savedTotalChunks =
-          typeof saved.totalBytes === 'number' &&
-          saved.totalBytes > 0 &&
-          typeof saved.chunkSize === 'number' &&
-          saved.chunkSize > 0
-            ? Math.ceil(saved.totalBytes / saved.chunkSize)
-            : 0;
-        const validDone = collectValidChunkIndices(saved.done, savedTotalChunks);
-        if (
-          saved.completed === true &&
-          savedTotalChunks > 0 &&
-          validDone.size === savedTotalChunks &&
-          existsSync(options.destPath) &&
-          statSync(options.destPath).size === saved.totalBytes &&
-          (expectedSize === 0 || expectedSize === saved.totalBytes)
-        ) {
-          preserveCompletedFile = true;
-        }
-      } catch {
-        // Treat unreadable metadata as incomplete
-      }
+      const partState = inspectDownloadPartState(options.destPath, expectedSize);
+      const preserveCompletedFile = partState.status === 'completed_parallel';
       await removeFileWithRetry(parallelMetaPath);
       if (!preserveCompletedFile) {
         await removeFileWithRetry(options.destPath);
@@ -654,34 +806,18 @@ export async function downloadParallelRanges(
   const completedSet = new Set<number>();
 
   if (existsSync(options.destPath) && existsSync(metaPath)) {
-    try {
-      const saved = JSON.parse(readFileSync(metaPath, 'utf8')) as {
-        url?: string;
-        totalBytes?: number;
-        chunkSize?: number;
-        done?: unknown;
-        completed?: boolean;
-      };
-      const urlOk = !matchUrlInMeta || !saved.url || saved.url === options.url;
-      if (
-        urlOk &&
-        saved.totalBytes === totalBytes &&
-        saved.chunkSize === chunkSize &&
-        statSync(options.destPath).size === totalBytes
-      ) {
-        const validDone = collectValidChunkIndices(saved.done, totalChunks);
-        if (saved.completed === true && validDone.size === totalChunks) {
-          for (let i = 0; i < totalChunks; i += 1) {
-            completedSet.add(i);
-          }
-        } else {
-          for (const idx of validDone) {
-            completedSet.add(idx);
-          }
-        }
+    const saved = readChunkMetadata(metaPath);
+    const urlOk = !matchUrlInMeta || !saved?.url || saved.url === options.url;
+    if (
+      saved &&
+      urlOk &&
+      saved.totalBytes === totalBytes &&
+      saved.chunkSize === chunkSize &&
+      statSync(options.destPath).size === totalBytes
+    ) {
+      for (const idx of saved.validDone) {
+        completedSet.add(idx);
       }
-    } catch {
-      // Restart cleanly on corrupted chunk metadata
     }
   }
 
@@ -1126,6 +1262,33 @@ export async function downloadVerifiedFile(
       return { filePath: options.destPath, fromCache: true, sourceUrl: null, sizeBytes: size, sha256: actual };
     }
     await removeFileWithRetry(options.destPath);
+  }
+
+  if (existsSync(partPath)) {
+    try {
+      const size = statSync(partPath).size;
+      options.onVerifying?.({
+        source: 'cache',
+        filePath: partPath,
+        downloadedBytes: size,
+        totalBytes: size || expectedSizeBytes,
+      });
+      const actual = await computeFileSha256(partPath);
+      if (actual === expectedSha256) {
+        await removeFileWithRetry(options.destPath);
+        await renameFileWithRetry(partPath, options.destPath);
+        await removeFileWithRetry(chunksMetaPath);
+        return { filePath: options.destPath, fromCache: true, sourceUrl: null, sizeBytes: size, sha256: actual };
+      }
+    } catch (err) {
+      const errCode = (err as NodeJS.ErrnoException | null)?.code;
+      if (errCode && RETRYABLE_FS_ERROR_CODES.has(errCode)) {
+        throw err;
+      }
+      if (errCode !== 'ENOENT') {
+        throw err;
+      }
+    }
   }
 
   const candidates = Array.from(new Set(options.urls.filter(Boolean)));

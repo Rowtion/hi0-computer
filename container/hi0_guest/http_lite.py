@@ -625,7 +625,8 @@ class LiteHTTPRequestHandler(socketserver.StreamRequestHandler):
             self.send_header("Connection", "close")
         try:
             self.end_headers()
-            self.wfile.write(raw)
+            if self.command != "HEAD":
+                self.wfile.write(raw)
         except OSError:
             self.close_connection = True
 
@@ -991,10 +992,9 @@ class UnixHTTPConnection:
         lines.append("\r\n")
 
         raw_head = "".join(lines).encode("latin-1")
+        self.sock.sendall(raw_head)
         if body_bytes:
-            self.sock.sendall(raw_head + body_bytes)
-        else:
-            self.sock.sendall(raw_head)
+            self.sock.sendall(body_bytes)
 
     def getresponse(self) -> UnixHTTPResponse:
         if self._rfile is None:

@@ -52,6 +52,10 @@ DEFAULT_CAPTURE_READ_TIMEOUT_S = 2.0
 DEFAULT_CAPTURE_RETRY_BACKOFF_INITIAL_S = 0.5
 DEFAULT_CAPTURE_RETRY_BACKOFF_MAX_S = 5.0
 _CAPTURE_SELECT_SLICE_S = 0.05
+_DEFAULT_FRAME_BYTES = (
+    ((DEFAULT_SAMPLE_RATE * DEFAULT_FRAME_DURATION_MS) // 1000) * DEFAULT_CHANNELS * 2
+)
+_DEFAULT_SILENT_PCM = b"\x00" * _DEFAULT_FRAME_BYTES
 
 FRAME_MAGIC = b"HI0A"
 FRAME_VERSION = 1
@@ -131,14 +135,23 @@ def is_pcm_silence(pcm: bytes, threshold: int = 4) -> bool:
     """Return True if 16-bit signed little-endian PCM frame is effectively silent."""
     if not pcm:
         return True
+    if threshold >= 0 and pcm == _DEFAULT_SILENT_PCM:
+        return True
     sample_count = len(pcm) // 2
     if sample_count == 0:
         return True
     # Sample every 16th value for fast silence detection across 1920 samples.
+    neg_threshold = -threshold
+    if sys.byteorder == "little":
+        samples = memoryview(pcm)[: sample_count * 2].cast("h")[::16]
+        for sample in samples:
+            if sample > threshold or sample < neg_threshold:
+                return False
+        return True
     step = 32
     for offset in range(0, len(pcm) - 1, step):
         sample = struct.unpack_from("<h", pcm, offset)[0]
-        if sample > threshold or sample < -threshold:
+        if sample > threshold or sample < neg_threshold:
             return False
     return True
 
@@ -194,6 +207,7 @@ class LibOpusEncoder:
         self._memmove = ctypes.memmove
         self._memset = ctypes.memset
         self._addressof = ctypes.addressof
+        self._string_at = ctypes.string_at
         self._lib.opus_encoder_create.argtypes = [
             ctypes.c_int32,
             ctypes.c_int,
@@ -271,7 +285,7 @@ class LibOpusEncoder:
         )
         if nbytes < 0:
             raise RuntimeError(f"opus_encode failed (err={nbytes})")
-        return bytes(self._out_buf[:nbytes])
+        return self._string_at(self._out_buf, nbytes)
 
     def close(self) -> None:
         if self._state is not None:
@@ -326,6 +340,25 @@ class PipeWireCaptureStream:
             stderr=subprocess.DEVNULL,
             bufsize=0,
         )
+        initial_buf_size = max(1, ((sample_rate * latency_ms) // 1000) * channels * 2)
+        self._read_buf = bytearray(initial_buf_size)
+        self._read_view = memoryview(self._read_buf)
+        self._selector: selectors.BaseSelector | None = None
+        self._stdout_fd: int | None = None
+        stdout = self._proc.stdout
+        if stdout is not None:
+            try:
+                fd = stdout.fileno()
+                sel = selectors.DefaultSelector()
+                try:
+                    sel.register(fd, selectors.EVENT_READ)
+                except Exception:
+                    sel.close()
+                    raise
+                self._selector = sel
+                self._stdout_fd = fd
+            except (OSError, ValueError):
+                pass
 
     def interrupt(self) -> None:
         """Signal any active read() to exit promptly without closing proc.stdout."""
@@ -336,21 +369,21 @@ class PipeWireCaptureStream:
                 proc.terminate()
 
     def read(self, size: int) -> bytes:
-        if self._stop_event.is_set():
+        if self._stop_event.is_set() or size <= 0:
             return b""
-        stdout = self._proc.stdout
-        if stdout is None:
+        sel = self._selector
+        fd = self._stdout_fd
+        if sel is None or fd is None:
             return b""
-        try:
-            fd = stdout.fileno()
-        except (OSError, ValueError):
-            return b""
-        buf = bytearray()
+        if size > len(self._read_buf):
+            self._read_view.release()
+            self._read_buf = bytearray(size)
+            self._read_view = memoryview(self._read_buf)
+        view = self._read_view
+        received = 0
         deadline = time.monotonic() + self._read_timeout
-        sel = selectors.DefaultSelector()
         try:
-            sel.register(fd, selectors.EVENT_READ)
-            while len(buf) < size:
+            while received < size:
                 if self._stop_event.is_set():
                     return b""
                 remaining = deadline - time.monotonic()
@@ -363,15 +396,19 @@ class PipeWireCaptureStream:
                     return b""
                 if not events:
                     continue
-                chunk = os.read(fd, size - len(buf))
+                chunk = os.read(fd, size - received)
                 if not chunk:
                     break
-                buf.extend(chunk)
+                chunk_len = len(chunk)
+                if received == 0 and chunk_len == size:
+                    return chunk
+                view[received : received + chunk_len] = chunk
+                received += chunk_len
         except ValueError:
             return b""
-        finally:
-            sel.close()
-        return bytes(buf)
+        if received == 0:
+            return b""
+        return bytes(view[:received])
 
     def close(self) -> None:
         self._stop_event.set()
@@ -386,9 +423,17 @@ class PipeWireCaptureStream:
                     proc.kill()
                 with contextlib.suppress(OSError, subprocess.SubprocessError):
                     proc.wait(timeout=0.5)
+        sel = self._selector
+        self._selector = None
+        self._stdout_fd = None
+        if sel is not None:
+            with contextlib.suppress(OSError, ValueError):
+                sel.close()
         if proc.stdout is not None:
             with contextlib.suppress(OSError):
                 proc.stdout.close()
+        with contextlib.suppress(BufferError, ValueError):
+            self._read_view.release()
 
 
 class _WsClient:

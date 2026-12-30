@@ -1,12 +1,18 @@
-import { createReadStream, statSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { posix } from 'node:path';
 import { pipeline } from 'node:stream';
 import { lookupArtifactMime } from '@hi0/protocol/artifact-mime';
+import {
+  createRequestAbortScope,
+  ManagedSseRegistry,
+  pipeFileToResponse,
+  type ManagedSseStream,
+  type RequestAbortScope,
+} from '../http-stream-lifecycle.js';
 import { ArtifactAssetError, isValidAssetId, type ArtifactAssetManager } from './artifact-assets.js';
 import type { ArtifactBackendSupervisor } from './artifact-backend-supervisor.js';
 import { ArtifactDbError, type ArtifactDbBatchOp, type ArtifactDbManager, type ArtifactDbQuery, type ArtifactDbTxReadCheck } from './artifact-db.js';
-import { isTranspilableArtifactScript, transformArtifactScript } from './artifact-jsx.js';
+import { isTranspilableArtifactScript, transformArtifactScriptAsync } from './artifact-jsx.js';
 import {
   ARTIFACT_REFERENCE_ALIAS,
   ARTIFACT_REFERENCE_FILE,
@@ -220,7 +226,9 @@ export class ArtifactHttpController {
   private readonly deps: ArtifactHttpHandlerDeps;
   private readonly sampleLimiter = new SlidingMinuteLimiter();
   private readonly publishLimiter = new SlidingMinuteLimiter();
-  private readonly sseStreams = new Map<string, Set<ServerResponse>>();
+  private readonly sseRegistry = new ManagedSseRegistry();
+  private readonly sseStreams = new Map<string, Set<ManagedSseStream>>();
+  private readonly activeAbortScopes = new Set<RequestAbortScope>();
   private readonly transpiledScriptCache = new Map<string, Buffer>();
 
   constructor(deps: ArtifactHttpHandlerDeps) {
@@ -231,28 +239,19 @@ export class ArtifactHttpController {
     const set = this.sseStreams.get(artifactId);
     if (!set) return;
     const frame = `data: ${JSON.stringify({ version })}\n\n`;
-    for (const res of set) {
-      if (!res.writableEnded) {
-        try {
-          res.write(frame);
-        } catch {
-          // Ignore broken stream
-        }
-      }
+    for (const stream of [...set]) {
+      stream.write(frame);
     }
   }
 
   closeAllStreams(): void {
-    for (const set of this.sseStreams.values()) {
-      for (const res of set) {
-        try {
-          res.end();
-        } catch {
-          // Ignore
-        }
-      }
-    }
+    this.sseRegistry.closeAll();
     this.sseStreams.clear();
+    for (const scope of [...this.activeAbortScopes]) {
+      scope.abort(new Error('Artifact HTTP controller shutting down'));
+      scope.cleanup();
+    }
+    this.activeAbortScopes.clear();
   }
 
   isAllowedArtifactPathname(rawPathname: string): boolean {
@@ -280,7 +279,17 @@ export class ArtifactHttpController {
       return true;
     }
     if (pathname.startsWith('/_blob/')) {
-      this.handleBlobGet(req, res, pathname.slice('/_blob/'.length));
+      void this.handleBlobGet(req, res, pathname.slice('/_blob/'.length)).catch((err) => {
+        if (!res.headersSent) {
+          sendJsonResponse(res, 500, {
+            ok: false,
+            code: 'upstream_error',
+            error: err instanceof Error ? err.message : String(err),
+          });
+        } else if (!res.writableEnded && !res.destroyed) {
+          res.destroy();
+        }
+      });
       return true;
     }
     if (!pathname.startsWith('/a/')) {
@@ -345,7 +354,11 @@ export class ArtifactHttpController {
     return true;
   }
 
-  private handleBlobGet(req: IncomingMessage, res: ServerResponse, assetId: string): void {
+  private async handleBlobGet(
+    req: IncomingMessage,
+    res: ServerResponse,
+    assetId: string,
+  ): Promise<void> {
     const method = (req.method ?? 'GET').toUpperCase();
     if (method !== 'GET' && method !== 'HEAD') {
       sendJsonResponse(res, 405, { ok: false, error: 'Method not allowed' });
@@ -360,8 +373,6 @@ export class ArtifactHttpController {
       sendJsonResponse(res, 404, { ok: false, error: 'Asset not found' });
       return;
     }
-    const st = statSync(resolved.absPath);
-    const totalSize = st.size;
     const baseHeaders: Record<string, string> = {
       'Content-Type': resolved.meta.contentType,
       'Accept-Ranges': 'bytes',
@@ -375,50 +386,18 @@ export class ArtifactHttpController {
       baseHeaders['Content-Security-Policy'] = "sandbox; default-src 'none'";
     }
 
-    const rawRange = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
-    const rangeMatch = /^bytes=(\d*)-(\d*)$/i.exec(rawRange);
-    if (rangeMatch && totalSize > 0 && (rangeMatch[1] !== '' || rangeMatch[2] !== '')) {
-      let start: number;
-      let end: number;
-      if (rangeMatch[1] === '') {
-        const suffix = Number(rangeMatch[2]);
-        start = Math.max(0, totalSize - suffix);
-        end = totalSize - 1;
-      } else {
-        start = Number(rangeMatch[1]);
-        end = rangeMatch[2] === '' ? totalSize - 1 : Math.min(totalSize - 1, Number(rangeMatch[2]));
-      }
-      if (
-        !Number.isInteger(start) ||
-        !Number.isInteger(end) ||
-        start < 0 ||
-        start > end ||
-        start >= totalSize
-      ) {
-        res.writeHead(416, {
-          ...baseHeaders,
-          'Content-Range': `bytes */${totalSize}`,
-        });
-        res.end();
-        return;
-      }
-      const chunkLen = end - start + 1;
-      res.writeHead(206, {
-        ...baseHeaders,
-        'Content-Range': `bytes ${start}-${end}/${totalSize}`,
-        'Content-Length': String(chunkLen),
-      });
-      if (method === 'HEAD') res.end();
-      else pipeline(createReadStream(resolved.absPath, { start, end }), res, () => {});
-      return;
-    }
-
-    res.writeHead(200, {
-      ...baseHeaders,
-      'Content-Length': String(totalSize),
+    const streamed = await pipeFileToResponse(resolved.absPath, res, {
+      method,
+      headers: baseHeaders,
+      rangeHeader: typeof req.headers.range === 'string' ? req.headers.range : undefined,
     });
-    if (method === 'HEAD') res.end();
-    else pipeline(createReadStream(resolved.absPath), res, () => {});
+    if (!streamed.ok) {
+      if (streamed.code === 'not_found') {
+        sendJsonResponse(res, 404, { ok: false, error: 'Asset not found' });
+      } else {
+        throw streamed.error;
+      }
+    }
   }
 
   private sendAgentReferenceResponse(
@@ -562,7 +541,7 @@ export class ArtifactHttpController {
           this.transpiledScriptCache.set(cacheKey, payloadBuf);
         } else {
           const sourceText = await resolved.handle.readFile({ encoding: 'utf8' });
-          const compiled = transformArtifactScript(relPath, sourceText);
+          const compiled = await transformArtifactScriptAsync(relPath, sourceText);
           if (!compiled.ok) {
             sendJsonResponse(res, 422, { ok: false, error: compiled.error });
             return;
@@ -643,42 +622,44 @@ export class ArtifactHttpController {
         'Access-Control-Allow-Origin': '*',
         'Cross-Origin-Resource-Policy': 'cross-origin',
       });
-      res.write(': connected\n\n');
+
+      let unsubDb: (() => void) | null = null;
+      const stream = this.sseRegistry.register(req, res, {
+        heartbeatMs: 25_000,
+        onCleanup: (s) => {
+          unsubDb?.();
+          unsubDb = null;
+          const bucket = this.sseStreams.get(ref.id);
+          if (bucket) {
+            bucket.delete(s);
+            if (bucket.size === 0) this.sseStreams.delete(ref.id);
+          }
+        },
+      });
+      if (stream.closed) {
+        return;
+      }
 
       let set = this.sseStreams.get(ref.id);
       if (!set) {
         set = new Set();
         this.sseStreams.set(ref.id, set);
       }
-      set.add(res);
+      set.add(stream);
 
-      const unsubDb = this.deps.db.subscribe(ref.id, () => {
-        if (!res.writableEnded) {
-          try {
-            res.write(`data: ${JSON.stringify({ db: true })}\n\n`);
-          } catch {
-            // Ignore
-          }
-        }
+      unsubDb = this.deps.db.subscribe(ref.id, () => {
+        stream.write(`data: ${JSON.stringify({ db: true })}\n\n`);
       });
+
+      if (!stream.write(': connected\n\n')) {
+        return;
+      }
 
       const clientV = Number(url.searchParams.get('v') ?? 0);
       const latestV = this.deps.store.getLatestVersion(meta)?.n ?? ver.n;
       if (clientV > 0 && latestV > clientV) {
-        res.write(`data: ${JSON.stringify({ version: latestV })}\n\n`);
+        stream.write(`data: ${JSON.stringify({ version: latestV })}\n\n`);
       }
-
-      const hb = setInterval(() => {
-        if (!res.writableEnded) res.write(': ping\n\n');
-      }, 25_000);
-      if (typeof hb.unref === 'function') hb.unref();
-
-      req.on('close', () => {
-        clearInterval(hb);
-        unsubDb();
-        set?.delete(res);
-        if (set && set.size === 0) this.sseStreams.delete(ref.id);
-      });
       return;
     }
 
@@ -961,8 +942,18 @@ export class ArtifactHttpController {
         return;
       }
 
-      const abort = new AbortController();
-      req.on('close', () => abort.abort());
+      const abortScope = createRequestAbortScope(req, res, {
+        reason: new Error('Artifact sample client disconnected'),
+        registry: this.activeAbortScopes,
+      });
+      const safeWrite = (line: string): void => {
+        if (abortScope.signal.aborted || res.writableEnded || res.destroyed) return;
+        try {
+          res.write(line);
+        } catch {
+          abortScope.abort(new Error('Artifact sample stream write failed'));
+        }
+      };
 
       res.writeHead(200, {
         'Content-Type': 'application/x-ndjson; charset=utf-8',
@@ -979,23 +970,38 @@ export class ArtifactHttpController {
             body.modelTier === 'quick' || body.modelTier === 'complex' ? body.modelTier : 'default',
           system: typeof body.system === 'string' ? body.system : undefined,
           json: Boolean(body.json),
-          signal: abort.signal,
+          signal: abortScope.signal,
           onDelta: (delta) => {
-            if (!res.writableEnded && delta) {
-              res.write(`${JSON.stringify({ delta })}\n`);
+            if (delta) {
+              safeWrite(`${JSON.stringify({ delta })}\n`);
             }
           },
         });
-        if (!res.writableEnded) {
-          res.write(`${JSON.stringify({ end: { truncated: Boolean(result.truncated), model: result.model } })}\n`);
-          res.end();
+        if (!abortScope.signal.aborted && !res.writableEnded && !res.destroyed) {
+          safeWrite(
+            `${JSON.stringify({ end: { truncated: Boolean(result.truncated), model: result.model } })}\n`,
+          );
+          if (!res.writableEnded && !res.destroyed) {
+            res.end();
+          }
         }
       } catch (err) {
-        if (!res.writableEnded) {
-          res.write(
+        if (!abortScope.signal.aborted && !res.writableEnded && !res.destroyed) {
+          safeWrite(
             `${JSON.stringify({ error: { code: 'upstream_error', message: (err as Error).message } })}\n`,
           );
-          res.end();
+          if (!res.writableEnded && !res.destroyed) {
+            res.end();
+          }
+        }
+      } finally {
+        abortScope.cleanup();
+        if (!res.writableEnded && !res.destroyed) {
+          try {
+            res.end();
+          } catch {
+            // Ignore broken socket
+          }
         }
       }
       return;

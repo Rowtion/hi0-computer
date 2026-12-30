@@ -8,16 +8,26 @@ import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import tls from 'node:tls';
 import { fetchProviderModels, probeProviderConnection } from '@hi0/managed-agent';
 import { WebSocketServer } from 'ws';
 import { downloadParallelRanges, downloadSingleStream } from '../src/download-manager.js';
 import { validateGeminiApiKey } from '../src/gemini-key-vault.js';
 import {
+  clearPooledProxyAgents,
   createProxyAwareFetch,
   createProxyAwareWebSocket,
   createProxyWebSocketAgent,
+  DEFAULT_PROXY_BYPASS,
   isNoProxyMatch,
+  parseWindowsRegQueryOutput,
   resolveProxyUrlForTarget,
+  setRuntimeProxyConfig,
+  setWindowsWinInetProxyReaderForTests,
+  testProxyConnection,
+  translateWindowsProxyOverride,
+  type WindowsWinInetProxySettings,
+  type WindowsWinInetReaderOverrides,
 } from '../src/proxy-fetch.js';
 import { checkForHi0Update, clearUpdateCheckCache } from '../src/update-checker.js';
 
@@ -1108,5 +1118,750 @@ test('createProxyAwareWebSocket tunnels wss:// via HTTPS_PROXY CONNECT with Prox
       new Promise<void>((resolve) => stallProxy.close(() => resolve())),
     ]);
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+async function waitForCondition(predicate: () => boolean, timeoutMs = 2000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate() && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  return predicate();
+}
+
+test('blackholed TCP proxy rejects pooled HTTPS, direct HTTP, and WebSocket within configured timeout while preserving healthy streams', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-proxy-timeout-'));
+  const { key, cert } = createSelfSignedCert(root);
+  const blackholeSockets = new Set<net.Socket>();
+  let totalBlackholeConnections = 0;
+
+  const blackholeServer = net.createServer((socket) => {
+    totalBlackholeConnections += 1;
+    blackholeSockets.add(socket);
+    socket.resume();
+    socket.once('close', () => {
+      blackholeSockets.delete(socket);
+    });
+    socket.on('error', () => {});
+  });
+  await new Promise<void>((resolve) => blackholeServer.listen(0, '127.0.0.1', () => resolve()));
+  const blackholePort = (blackholeServer.address() as net.AddressInfo).port;
+
+  // Proxy that accepts CONNECT 200 immediately but stalls before forwarding WebSocket 101 upgrade
+  const wsUpgradeStallSockets = new Set<net.Socket>();
+  const wsUpgradeStallProxy = http.createServer();
+  wsUpgradeStallProxy.on('connect', (_req, clientSocket) => {
+    wsUpgradeStallSockets.add(clientSocket as net.Socket);
+    clientSocket.resume();
+    clientSocket.once('close', () => wsUpgradeStallSockets.delete(clientSocket as net.Socket));
+    clientSocket.on('error', () => {});
+    clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+  });
+  await new Promise<void>((resolve) => wsUpgradeStallProxy.listen(0, '127.0.0.1', () => resolve()));
+  const wsUpgradeStallPort = (wsUpgradeStallProxy.address() as net.AddressInfo).port;
+
+  // Healthy slow-body streaming servers (headers arrive immediately, body streams over 240ms)
+  const streamHandler = (_req: http.IncomingMessage, res: http.ServerResponse) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write('data: first\n\n');
+    setTimeout(() => {
+      if (!res.destroyed) {
+        res.end('data: second\n\n');
+      }
+    }, 240);
+  };
+  const httpStreamServer = http.createServer(streamHandler);
+  const httpsStreamServer = https.createServer({ key, cert }, streamHandler);
+  await Promise.all([
+    new Promise<void>((resolve) => httpStreamServer.listen(0, '127.0.0.1', () => resolve())),
+    new Promise<void>((resolve) => httpsStreamServer.listen(0, '127.0.0.1', () => resolve())),
+  ]);
+  const httpStreamPort = (httpStreamServer.address() as net.AddressInfo).port;
+  const httpsStreamPort = (httpsStreamServer.address() as net.AddressInfo).port;
+  const healthyProxy = await startTestProxy();
+
+  try {
+    const secretProxyUrl = `http://alice:SuperSecretPass@127.0.0.1:${blackholePort}`;
+    const timeoutFetch = createProxyAwareFetch({
+      env: { HTTP_PROXY: secretProxyUrl, HTTPS_PROXY: secretProxyUrl },
+      connectTimeoutMs: 120,
+      headersTimeoutMs: 120,
+    });
+
+    // 1. Pooled HTTPS against blackholed TCP proxy times out promptly and redacts credentials
+    const httpsStart = Date.now();
+    await assert.rejects(
+      () => timeoutFetch('https://127.0.0.1:4443/stalled'),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /timed out/i);
+        assert.ok(!err.message.includes('SuperSecretPass'), 'timeout error must redact proxy password');
+        return true;
+      },
+    );
+    assert.ok(Date.now() - httpsStart < 1500, 'pooled HTTPS timeout should fire promptly');
+
+    // 2. Direct HTTP against blackholed TCP proxy times out promptly and redacts credentials
+    const httpStart = Date.now();
+    await assert.rejects(
+      () => timeoutFetch('http://127.0.0.1:8080/stalled'),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /timed out/i);
+        assert.ok(!err.message.includes('SuperSecretPass'), 'timeout error must redact proxy password');
+        return true;
+      },
+    );
+    assert.ok(Date.now() - httpStart < 1500, 'direct HTTP timeout should fire promptly');
+
+    // 3. WebSocket against blackholed TCP proxy times out promptly and redacts credentials
+    const wsStart = Date.now();
+    const wsErr = await new Promise<Error>((resolve) => {
+      const ws = createProxyAwareWebSocket('wss://127.0.0.1:4443/ws', {
+        env: { HTTPS_PROXY: secretProxyUrl },
+        connectTimeoutMs: 120,
+        headersTimeoutMs: 500,
+      });
+      ws.once('error', (err) => resolve(err));
+    });
+    assert.match(wsErr.message, /timed out/i);
+    assert.ok(!wsErr.message.includes('SuperSecretPass'), 'WS timeout error must redact proxy password');
+    assert.ok(Date.now() - wsStart < 1500, 'WebSocket CONNECT timeout should fire promptly');
+
+    // 4. WebSocket upgrade header timeout fires when CONNECT succeeds but 101 never arrives
+    const wsUpgradeStart = Date.now();
+    const wsUpgradeErr = await new Promise<Error>((resolve) => {
+      const ws = createProxyAwareWebSocket('ws://127.0.0.1:4443/ws', {
+        env: { HTTP_PROXY: `http://127.0.0.1:${wsUpgradeStallPort}` },
+        connectTimeoutMs: 1500,
+        headersTimeoutMs: 120,
+      });
+      ws.once('error', (err) => resolve(err));
+    });
+    assert.match(wsUpgradeErr.message, /timed out/i);
+    assert.ok(Date.now() - wsUpgradeStart < 1500, 'WebSocket upgrade timeout should fire promptly');
+
+    assert.ok(totalBlackholeConnections >= 3);
+    assert.equal(
+      await waitForCondition(() => blackholeSockets.size === 0),
+      true,
+      'all timed-out blackhole proxy sockets must be closed',
+    );
+
+    // 5. Healthy long-lived streaming responses (SSE) are NOT terminated after headers arrive
+    const streamFetch = createProxyAwareFetch({
+      env: { HTTP_PROXY: healthyProxy.proxyUrl, HTTPS_PROXY: healthyProxy.proxyUrl },
+      tlsOptions: { ca: cert },
+      connectTimeoutMs: 100,
+      headersTimeoutMs: 100,
+    });
+    const httpStreamRes = await streamFetch(`http://127.0.0.1:${httpStreamPort}/sse`);
+    assert.equal(await httpStreamRes.text(), 'data: first\n\ndata: second\n\n');
+
+    const httpsStreamRes = await streamFetch(`https://127.0.0.1:${httpsStreamPort}/sse`);
+    assert.equal(await httpsStreamRes.text(), 'data: first\n\ndata: second\n\n');
+  } finally {
+    clearPooledProxyAgents();
+    for (const sock of blackholeSockets) sock.destroy();
+    blackholeSockets.clear();
+    for (const sock of wsUpgradeStallSockets) sock.destroy();
+    wsUpgradeStallSockets.clear();
+    await healthyProxy.close();
+    httpStreamServer.closeAllConnections();
+    httpsStreamServer.closeAllConnections();
+    wsUpgradeStallProxy.closeAllConnections();
+    await Promise.all([
+      new Promise<void>((resolve) => blackholeServer.close(() => resolve())),
+      new Promise<void>((resolve) => wsUpgradeStallProxy.close(() => resolve())),
+      new Promise<void>((resolve) => httpStreamServer.close(() => resolve())),
+      new Promise<void>((resolve) => httpsStreamServer.close(() => resolve())),
+    ]);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('aborting a pooled HTTPS request while CONNECT is pending cancels proxy socket and skips tls.connect on late reply', async (t) => {
+  const openProxySockets = new Set<net.Socket>();
+  let connectReceived!: (sock: net.Socket) => void;
+  const connectPromise = new Promise<net.Socket>((resolve) => {
+    connectReceived = resolve;
+  });
+
+  const slowProxy = http.createServer();
+  slowProxy.on('connect', (_req, clientSocket) => {
+    const sock = clientSocket as net.Socket;
+    openProxySockets.add(sock);
+    sock.resume();
+    sock.once('end', () => sock.destroy());
+    sock.once('close', () => openProxySockets.delete(sock));
+    sock.on('error', () => {});
+    connectReceived(sock);
+  });
+  await new Promise<void>((resolve) => slowProxy.listen(0, '127.0.0.1', () => resolve()));
+  const proxyPort = (slowProxy.address() as net.AddressInfo).port;
+
+  const tlsConnectSpy = t.mock.method(tls, 'connect');
+
+  try {
+    const pooledFetch = createProxyAwareFetch({
+      env: { HTTPS_PROXY: `http://127.0.0.1:${proxyPort}` },
+      connectTimeoutMs: 5000,
+    });
+
+    const controller = new AbortController();
+    const fetchPromise = pooledFetch('https://127.0.0.1:4443/abort-connect', {
+      signal: controller.signal,
+    });
+
+    const serverSideSock = await connectPromise;
+    controller.abort(new Error('caller cancelled connect'));
+
+    await assert.rejects(
+      () => fetchPromise,
+      (err: unknown) => err instanceof Error && err.message.includes('caller cancelled connect'),
+    );
+
+    assert.equal(
+      await waitForCondition(() => openProxySockets.size === 0),
+      true,
+      'aborted pooled HTTPS request must close proxy CONNECT socket immediately',
+    );
+
+    // Attempt a late reply after abort — tls.connect must never be invoked
+    if (!serverSideSock.destroyed) {
+      serverSideSock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    }
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(tlsConnectSpy.mock.callCount(), 0, 'tls.connect must not be called for aborted CONNECT');
+  } finally {
+    clearPooledProxyAgents();
+    for (const sock of openProxySockets) sock.destroy();
+    openProxySockets.clear();
+    slowProxy.closeAllConnections();
+    await new Promise<void>((resolve) => slowProxy.close(() => resolve()));
+  }
+});
+
+test('clearPooledProxyAgents, setRuntimeProxyConfig, and LRU eviction abort in-flight CONNECT tunnels and destroy sockets', async () => {
+  const openSockets = new Set<net.Socket>();
+  const socketsByTarget = new Map<string, net.Socket[]>();
+  const waiters = new Map<string, Array<() => void>>();
+
+  const waitForTargetConnect = (authority: string): Promise<void> => {
+    if ((socketsByTarget.get(authority)?.length ?? 0) > 0) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      const list = waiters.get(authority) ?? [];
+      list.push(resolve);
+      waiters.set(authority, list);
+    });
+  };
+
+  const stallProxy = http.createServer();
+  stallProxy.on('connect', (req, clientSocket) => {
+    const authority = req.url ?? '';
+    const sock = clientSocket as net.Socket;
+    openSockets.add(sock);
+    const list = socketsByTarget.get(authority) ?? [];
+    list.push(sock);
+    socketsByTarget.set(authority, list);
+    sock.resume();
+    sock.once('end', () => sock.destroy());
+    sock.once('close', () => {
+      openSockets.delete(sock);
+      const arr = socketsByTarget.get(authority);
+      if (arr) {
+        const idx = arr.indexOf(sock);
+        if (idx !== -1) arr.splice(idx, 1);
+      }
+    });
+    sock.on('error', () => {});
+    const pending = waiters.get(authority);
+    if (pending) {
+      waiters.delete(authority);
+      for (const fn of pending) fn();
+    }
+  });
+  await new Promise<void>((resolve) => stallProxy.listen(0, '127.0.0.1', () => resolve()));
+  const proxyUrl = `http://127.0.0.1:${(stallProxy.address() as net.AddressInfo).port}`;
+
+  try {
+    // 1. clearPooledProxyAgents() aborts in-flight CONNECT and closes socket
+    const fetchA = createProxyAwareFetch({
+      env: { HTTPS_PROXY: proxyUrl },
+      connectTimeoutMs: 10_000,
+    });
+    const reqA = fetchA('https://origin-clear.test:443/a');
+    await waitForTargetConnect('origin-clear.test:443');
+    clearPooledProxyAgents();
+    await assert.rejects(() => reqA, Error);
+    assert.equal(
+      await waitForCondition(() => (socketsByTarget.get('origin-clear.test:443')?.length ?? 0) === 0),
+      true,
+      'clearPooledProxyAgents must close in-flight CONNECT sockets',
+    );
+
+    // 2. setRuntimeProxyConfig() aborts in-flight CONNECT and closes socket
+    setRuntimeProxyConfig({ mode: 'custom', proxyUrl, bypass: '' });
+    const fetchB = createProxyAwareFetch({ connectTimeoutMs: 10_000 });
+    const reqB = fetchB('https://origin-config.test:443/b');
+    await waitForTargetConnect('origin-config.test:443');
+    setRuntimeProxyConfig({ mode: 'off', proxyUrl: '', bypass: DEFAULT_PROXY_BYPASS });
+    await assert.rejects(() => reqB, Error);
+    assert.equal(
+      await waitForCondition(() => (socketsByTarget.get('origin-config.test:443')?.length ?? 0) === 0),
+      true,
+      'setRuntimeProxyConfig must close in-flight CONNECT sockets',
+    );
+
+    // 3. LRU eviction (MAX_POOLED_PROXY_AGENTS = 32) aborts oldest agent's in-flight CONNECT
+    const fetchLru = createProxyAwareFetch({
+      env: { HTTPS_PROXY: proxyUrl },
+      connectTimeoutMs: 10_000,
+    });
+    const oldestReq = fetchLru('https://origin-0.lru.test:443/first');
+    await waitForTargetConnect('origin-0.lru.test:443');
+
+    const fillerReqs: Array<Promise<Response>> = [];
+    const fillerCtrl = new AbortController();
+    for (let i = 1; i <= 32; i += 1) {
+      fillerReqs.push(
+        fetchLru(`https://origin-${i}.lru.test:443/fill`, { signal: fillerCtrl.signal }),
+      );
+    }
+
+    await assert.rejects(() => oldestReq, Error);
+    assert.equal(
+      await waitForCondition(() => (socketsByTarget.get('origin-0.lru.test:443')?.length ?? 0) === 0),
+      true,
+      'LRU eviction must abort and close oldest pooled agent CONNECT socket',
+    );
+
+    fillerCtrl.abort();
+    await Promise.allSettled(fillerReqs);
+    assert.equal(
+      await waitForCondition(() => openSockets.size === 0),
+      true,
+      'all remaining LRU test sockets must close on abort',
+    );
+  } finally {
+    setRuntimeProxyConfig({ mode: 'system', proxyUrl: '', bypass: DEFAULT_PROXY_BYPASS });
+    clearPooledProxyAgents();
+    for (const sock of openSockets) sock.destroy();
+    openSockets.clear();
+    stallProxy.closeAllConnections();
+    await new Promise<void>((resolve) => stallProxy.close(() => resolve()));
+  }
+});
+
+test('concurrent pooled HTTPS calls to a slow proxy respect PROXY_MAX_SOCKETS_PER_ORIGIN across pending tunnels', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-proxy-concurrency-'));
+  const { key, cert } = createSelfSignedCert(root);
+
+  const httpsServer = https.createServer({ key, cert }, (_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('ok');
+  });
+  await new Promise<void>((resolve) => httpsServer.listen(0, '127.0.0.1', () => resolve()));
+  const httpsPort = (httpsServer.address() as net.AddressInfo).port;
+
+  let activePendingConnects = 0;
+  let maxPendingConnects = 0;
+  let totalConnects = 0;
+  const openSockets = new Set<net.Socket>();
+
+  const slowProxy = http.createServer();
+  slowProxy.on('connect', (req, clientSocket, head) => {
+    totalConnects += 1;
+    activePendingConnects += 1;
+    if (activePendingConnects > maxPendingConnects) {
+      maxPendingConnects = activePendingConnects;
+    }
+    const sock = clientSocket as net.Socket;
+    openSockets.add(sock);
+    sock.once('close', () => openSockets.delete(sock));
+    sock.on('error', () => {});
+
+    const [host, portStr] = (req.url ?? '').split(':');
+    const port = Number(portStr || 443);
+    setTimeout(() => {
+      activePendingConnects = Math.max(0, activePendingConnects - 1);
+      if (sock.destroyed) return;
+      const upstream = net.connect(port, host, () => {
+        sock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        if (head && head.length > 0) upstream.write(head);
+        upstream.pipe(sock);
+        sock.pipe(upstream);
+      });
+      openSockets.add(upstream);
+      upstream.once('close', () => openSockets.delete(upstream));
+      upstream.on('error', () => sock.destroy());
+      sock.on('error', () => upstream.destroy());
+    }, 80);
+  });
+  await new Promise<void>((resolve) => slowProxy.listen(0, '127.0.0.1', () => resolve()));
+  const proxyPort = (slowProxy.address() as net.AddressInfo).port;
+
+  try {
+    const pooledFetch = createProxyAwareFetch({
+      env: { HTTPS_PROXY: `http://127.0.0.1:${proxyPort}` },
+      tlsOptions: { ca: cert },
+      connectTimeoutMs: 5000,
+      headersTimeoutMs: 5000,
+    });
+
+    const results = await Promise.all(
+      Array.from({ length: 24 }, (_, idx) =>
+        pooledFetch(`https://127.0.0.1:${httpsPort}/item-${idx}`).then((r) => r.text()),
+      ),
+    );
+    assert.equal(results.length, 24);
+    assert.ok(results.every((body) => body === 'ok'));
+    assert.ok(
+      maxPendingConnects <= 16,
+      `expected concurrent pending CONNECTs (${maxPendingConnects}) to stay <= PROXY_MAX_SOCKETS_PER_ORIGIN (16)`,
+    );
+    assert.ok(totalConnects <= 16, `expected keep-alive reuse to cap total CONNECTs <= 16, got ${totalConnects}`);
+  } finally {
+    clearPooledProxyAgents();
+    for (const sock of openSockets) sock.destroy();
+    openSockets.clear();
+    slowProxy.closeAllConnections();
+    httpsServer.closeAllConnections();
+    await Promise.all([
+      new Promise<void>((resolve) => slowProxy.close(() => resolve())),
+      new Promise<void>((resolve) => httpsServer.close(() => resolve())),
+    ]);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('NO_PROXY-bypassed requests stream ReadableStream directly to baseFetch without buffering, still follow 3xx redirects, and proxied body buffering honors AbortSignal', async () => {
+  const proxy = await startTestProxy();
+
+  // Target server that serves a final response when reached via proxy
+  const finalServer = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('redirected-via-proxy');
+  });
+  await new Promise<void>((resolve) => finalServer.listen(0, '127.0.0.1', () => resolve()));
+  const finalPort = (finalServer.address() as net.AddressInfo).port;
+
+  // Local NO_PROXY server that returns a 302 redirect to the proxied host
+  const localRedirectServer = http.createServer((_req, res) => {
+    res.writeHead(302, { Location: `http://127.0.0.1:${finalPort}/final` });
+    res.end();
+  });
+  await new Promise<void>((resolve) => localRedirectServer.listen(0, 'localhost', () => resolve()));
+  const localPort = (localRedirectServer.address() as net.AddressInfo).port;
+
+  try {
+    // 1. NO_PROXY-bypassed POST with default redirect: 'follow' passes original ReadableStream directly to baseFetch
+    let receivedBody: unknown;
+    let receivedRedirect: RequestRedirect | undefined;
+    const chunks = ['chunk-1-', 'chunk-2'];
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) {
+          controller.enqueue(new TextEncoder().encode(chunk));
+        }
+        controller.close();
+      },
+    });
+
+    const mockBaseFetch: typeof fetch = async (_input, init) => {
+      receivedBody = init?.body;
+      receivedRedirect = init?.redirect;
+      assert.equal(stream.locked, false, 'ReadableStream must not be consumed before baseFetch');
+      const text = await new Response(init?.body as ReadableStream).text();
+      return new Response(`streamed:${text}`, { status: 200 });
+    };
+
+    const bypassedFetch = createProxyAwareFetch({
+      env: { HTTP_PROXY: proxy.proxyUrl, NO_PROXY: 'localhost' },
+      baseFetch: mockBaseFetch,
+    });
+
+    const streamRes = await bypassedFetch('http://localhost:18080/upload', {
+      method: 'POST',
+      body: stream,
+      // Intentionally omit redirect (defaults to 'follow')
+    });
+    assert.equal(await streamRes.text(), 'streamed:chunk-1-chunk-2');
+    assert.equal(receivedBody, stream, 'expected original ReadableStream instance passed to baseFetch');
+    assert.equal(receivedRedirect, 'manual', 'expected first hop on NO_PROXY to use redirect: manual');
+    assert.equal(proxy.httpRequests.length, 0);
+
+    // 2. NO_PROXY-bypassed request still follows 3xx redirect (including redirecting to a proxied target)
+    const redirectFetch = createProxyAwareFetch({
+      env: { HTTP_PROXY: proxy.proxyUrl, NO_PROXY: 'localhost' },
+    });
+    const redirectedRes = await redirectFetch(`http://localhost:${localPort}/start`);
+    assert.equal(redirectedRes.status, 200);
+    assert.equal(await redirectedRes.text(), 'redirected-via-proxy');
+    assert.ok(
+      proxy.httpRequests.some((r) => r.includes('/final')),
+      'expected 302 redirect target not in NO_PROXY to route through HTTP_PROXY',
+    );
+
+    // 3. resolveBodyBuffer observes caller AbortSignal when buffering a stalled ReadableStream for a proxied request
+    let streamCancelled = false;
+    const stalledStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('partial'));
+        // Intentionally never close
+      },
+      cancel() {
+        streamCancelled = true;
+      },
+    });
+    const abortCtrl = new AbortController();
+    const proxiedFetch = createProxyAwareFetch({
+      env: { HTTP_PROXY: proxy.proxyUrl },
+    });
+    const abortTimer = setTimeout(() => abortCtrl.abort(new Error('body buffer aborted')), 50);
+    const startedAt = Date.now();
+    try {
+      await assert.rejects(
+        () =>
+          proxiedFetch(`http://127.0.0.1:${finalPort}/upload`, {
+            method: 'POST',
+            body: stalledStream,
+            signal: abortCtrl.signal,
+          }),
+        (err: unknown) => err instanceof Error && err.message.includes('body buffer aborted'),
+      );
+    } finally {
+      clearTimeout(abortTimer);
+    }
+    assert.ok(Date.now() - startedAt < 1500, 'stalled body buffering must abort promptly');
+    assert.equal(streamCancelled, true, 'stalled ReadableStream must be cancelled on abort');
+    assert.equal(getEventListeners(abortCtrl.signal, 'abort').length, 0);
+  } finally {
+    clearPooledProxyAgents();
+    await proxy.close();
+    finalServer.closeAllConnections();
+    localRedirectServer.closeAllConnections();
+    await Promise.all([
+      new Promise<void>((resolve) => finalServer.close(() => resolve())),
+      new Promise<void>((resolve) => localRedirectServer.close(() => resolve())),
+    ]);
+  }
+});
+
+test('parseWindowsRegQueryOutput and translateWindowsProxyOverride parse WinINET registry output and bypass rules', () => {
+  const sampleOutput = [
+    '',
+    'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings',
+    '    ProxyEnable    REG_DWORD    0x1',
+    '    ProxyServer    REG_SZ    127.0.0.1:7890',
+    '    ProxyOverride    REG_SZ    localhost;127.*;*.corp.local;https://intranet.example.com/*;<local>',
+    '',
+  ].join('\r\n');
+
+  const parsed = parseWindowsRegQueryOutput(sampleOutput);
+  assert.deepEqual(parsed, {
+    proxyEnable: true,
+    proxyServer: '127.0.0.1:7890',
+    proxyOverride: 'localhost;127.*;*.corp.local;https://intranet.example.com/*;<local>',
+  });
+
+  const disabledOutput = [
+    'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings',
+    '    ProxyEnable    REG_DWORD    0x0',
+    '    ProxyServer    REG_SZ    127.0.0.1:7890',
+  ].join('\r\n');
+  assert.equal(parseWindowsRegQueryOutput(disabledOutput).proxyEnable, false);
+
+  const translated = translateWindowsProxyOverride(parsed.proxyOverride);
+  assert.equal(translated, 'localhost,127.*,*.corp.local,intranet.example.com,<local>');
+
+  assert.equal(isNoProxyMatch('localhost', '80', translated), true);
+  assert.equal(isNoProxyMatch('127.0.0.1', '8080', translated), true);
+  assert.equal(isNoProxyMatch('127.5.6.7', '443', translated), true);
+  assert.equal(isNoProxyMatch('api.corp.local', '443', translated), true);
+  assert.equal(isNoProxyMatch('intranet.example.com', '443', translated), true);
+  assert.equal(isNoProxyMatch('myserver', '80', translated), true);
+  assert.equal(isNoProxyMatch('::1', '443', translated), true);
+  assert.equal(isNoProxyMatch('dl.hi0.dev', '443', translated), false);
+  assert.equal(isNoProxyMatch('1270.0.0.1', '443', translated), false);
+  assert.equal(isNoProxyMatch('2001:db8::1', '443', '<local>'), false);
+});
+
+test('resolveProxyUrlForTarget falls back to Windows WinINET single-host and per-scheme proxies, honors ProxyOverride, cache TTL, and env precedence', () => {
+  let currentNow = 10_000;
+  let readCount = 0;
+  let currentSettings: WindowsWinInetProxySettings | null = {
+    proxyEnable: true,
+    proxyServer: '127.0.0.1:7890',
+    proxyOverride: 'localhost;127.*;*.corp.local;<local>',
+  };
+
+  const overrides: WindowsWinInetReaderOverrides = {
+    platform: 'win32',
+    now: () => currentNow,
+    ttlMs: 5_000,
+    readSettings: () => {
+      readCount += 1;
+      return currentSettings;
+    },
+  };
+
+  try {
+    setWindowsWinInetProxyReaderForTests(overrides);
+
+    // 1. Single-endpoint WinINET proxy applies to http, https, ws, wss
+    assert.equal(
+      resolveProxyUrlForTarget('https://dl.hi0.dev/runtime.tar.zst', {}),
+      'http://127.0.0.1:7890/',
+    );
+    assert.equal(
+      resolveProxyUrlForTarget('http://example.com/file', {}),
+      'http://127.0.0.1:7890/',
+    );
+    assert.equal(
+      resolveProxyUrlForTarget('wss://example.com/ws', {}),
+      'http://127.0.0.1:7890/',
+    );
+    // Repeated calls within TTL hit cache (single registry read)
+    assert.equal(readCount, 1);
+
+    // 2. ProxyOverride bypasses <local>, 127.*, and *.corp.local
+    assert.equal(resolveProxyUrlForTarget('http://intranet/status', {}), null);
+    assert.equal(resolveProxyUrlForTarget('http://127.0.0.5:8080/health', {}), null);
+    assert.equal(resolveProxyUrlForTarget('https://mirror.corp.local/pkg', {}), null);
+    assert.equal(readCount, 1);
+
+    // 3. Explicit env vars override WinINET (both proxy vars and NO_PROXY)
+    assert.equal(
+      resolveProxyUrlForTarget('https://dl.hi0.dev/file', {
+        HTTPS_PROXY: 'http://env-proxy.internal:8443',
+      }),
+      'http://env-proxy.internal:8443/',
+    );
+    assert.equal(
+      resolveProxyUrlForTarget('https://dl.hi0.dev/file', {
+        HTTP_PROXY: 'http://env-http-only.internal:8080',
+      }),
+      null,
+    );
+    assert.equal(
+      resolveProxyUrlForTarget('https://dl.hi0.dev/file', {
+        NO_PROXY: 'dl.hi0.dev',
+      }),
+      null,
+    );
+
+    // 4. Per-scheme WinINET ProxyServer after cache TTL expiration
+    currentSettings = {
+      proxyEnable: true,
+      proxyServer: 'http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:1080',
+      proxyOverride: '',
+    };
+    // Still cached before TTL expires
+    currentNow += 4_999;
+    assert.equal(
+      resolveProxyUrlForTarget('https://dl.hi0.dev/file', {}),
+      'http://127.0.0.1:7890/',
+    );
+    assert.equal(readCount, 1);
+
+    // Expires at TTL boundary and picks up new per-scheme values
+    currentNow += 1;
+    assert.equal(
+      resolveProxyUrlForTarget('http://example.com/file', {}),
+      'http://127.0.0.1:7890/',
+    );
+    assert.equal(
+      resolveProxyUrlForTarget('https://dl.hi0.dev/file', {}),
+      'http://127.0.0.1:7891/',
+    );
+    assert.equal(readCount, 2);
+
+    // 5. ProxyEnable = 0 disables WinINET proxy after TTL expires
+    currentSettings = {
+      proxyEnable: false,
+      proxyServer: '127.0.0.1:7890',
+      proxyOverride: '',
+    };
+    currentNow += 5_000;
+    assert.equal(resolveProxyUrlForTarget('https://dl.hi0.dev/file', {}), null);
+    assert.equal(readCount, 3);
+
+    // 6. Registry read failure falls back gracefully to direct connection
+    currentSettings = null;
+    currentNow += 5_000;
+    assert.equal(resolveProxyUrlForTarget('https://dl.hi0.dev/file', {}), null);
+    assert.equal(readCount, 4);
+
+    // 7. Non-Windows platforms never invoke WinINET registry reader
+    let nonWinReads = 0;
+    setWindowsWinInetProxyReaderForTests({
+      platform: 'linux',
+      readSettings: () => {
+        nonWinReads += 1;
+        return {
+          proxyEnable: true,
+          proxyServer: '127.0.0.1:7890',
+          proxyOverride: '',
+        };
+      },
+    });
+    assert.equal(resolveProxyUrlForTarget('https://dl.hi0.dev/file', {}), null);
+    assert.equal(nonWinReads, 0);
+  } finally {
+    setWindowsWinInetProxyReaderForTests(null);
+  }
+});
+
+test('createProxyAwareFetch and testProxyConnection route through active Windows WinINET proxy in system mode', async () => {
+  const payload = Buffer.from('wininet-ok', 'utf8');
+  const targetServer = http.createServer(createTargetHandler(payload, '{}'));
+  await new Promise<void>((resolve) => targetServer.listen(0, '127.0.0.1', () => resolve()));
+  const targetPort = (targetServer.address() as net.AddressInfo).port;
+  const proxy = await startTestProxy();
+  const proxyHostPort = new URL(proxy.proxyUrl).host;
+
+  try {
+    setWindowsWinInetProxyReaderForTests({
+      platform: 'win32',
+      readSettings: () => ({
+        proxyEnable: true,
+        proxyServer: proxyHostPort,
+        proxyOverride: '',
+      }),
+    });
+
+    // 1. createProxyAwareFetch in system mode with empty env routes via WinINET proxy
+    const fetchWithWinInet = createProxyAwareFetch({ env: {} });
+    const res = await fetchWithWinInet(`http://127.0.0.1:${targetPort}/wininet-check`);
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), 'wininet-ok');
+    assert.ok(
+      proxy.httpRequests.some((r) => r.includes('/wininet-check')),
+      `expected request to route through WinINET proxy, got ${JSON.stringify(proxy.httpRequests)}`,
+    );
+
+    // 2. testProxyConnection in system mode reports usedProxy: true and WinINET proxyHost
+    proxy.httpRequests.length = 0;
+    const testResult = await testProxyConnection({
+      mode: 'system',
+      targetUrl: `http://127.0.0.1:${targetPort}/probe`,
+      env: {},
+    });
+    assert.equal(testResult.ok, true);
+    assert.equal(testResult.mode, 'system');
+    assert.equal(testResult.usedProxy, true);
+    assert.equal(testResult.proxyHost, proxyHostPort);
+    assert.ok(
+      proxy.httpRequests.some((r) => r.startsWith('HEAD ') && r.includes('/probe')),
+      'expected testProxyConnection to probe through WinINET proxy',
+    );
+  } finally {
+    setWindowsWinInetProxyReaderForTests(null);
+    await proxy.close();
+    targetServer.closeAllConnections();
+    await new Promise<void>((resolve) => targetServer.close(() => resolve()));
   }
 });

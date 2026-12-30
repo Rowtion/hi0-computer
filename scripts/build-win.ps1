@@ -425,6 +425,24 @@ if (Test-Path $PluginsSource) {
   if (Test-Path $CodexWinMcp) {
     Move-Item -Force $CodexWinMcp (Join-Path $PluginsDest 'codex\.mcp.json')
   }
+
+  # Materialize ${ProgramFiles}\Hi0 placeholders to the concrete default Windows install path
+  # (C:\Program Files\Hi0) with JSON-escaped backslashes so staged/portable manifests are valid.
+  # Inno Setup rewrites this prefix to the actual {app} directory at install time.
+  $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+  $DefaultInstallPrefixJson = 'C:\\Program Files\\Hi0'
+  $PluginManifestsToMaterialize = @(
+    (Join-Path $PluginsDest 'antigravity\mcp.json'),
+    (Join-Path $PluginsDest 'codex\.mcp.json'),
+    (Join-Path $PluginsDest 'claude-desktop\manifest.json')
+  )
+  foreach ($manifestPath in $PluginManifestsToMaterialize) {
+    if (Test-Path $manifestPath) {
+      $rawManifest = [System.IO.File]::ReadAllText($manifestPath, $Utf8NoBom)
+      $materialized = $rawManifest.Replace('${ProgramFiles}\\Hi0', $DefaultInstallPrefixJson)
+      [System.IO.File]::WriteAllText($manifestPath, $materialized, $Utf8NoBom)
+    }
+  }
 }
 
 # Embed offline WSL2 rootfs runtime image into runtime\images\ so first boot needs zero CDN download

@@ -2,6 +2,11 @@ import { createHash } from 'node:crypto';
 import { extname, basename } from 'node:path';
 import vm from 'node:vm';
 import {
+  createSingletonWorkerPool,
+  resolveHubWorkerUrl,
+  type WorkerReplyBase,
+} from '../singleton-worker-pool.js';
+import {
   getArtifactImportMapJson,
   HI0_ARTIFACT_LIBS_PREFIX,
   readRawSucraseSource,
@@ -9,6 +14,8 @@ import {
 
 const MAX_TRANSPILABLE_SCRIPT_BYTES = 2 * 1024 * 1024;
 const JSX_COMPILE_TIMEOUT_MS = 4_000;
+const JSX_WORKER_JOB_TIMEOUT_MS = 6_000;
+const JSX_WORKER_SCRIPT_NAME = 'artifact-jsx-worker.js';
 const JSX_CACHE_MAX_ENTRIES = 256;
 const JSX_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 const JSX_CACHE_MAX_SINGLE_BYTES = 8 * 1024 * 1024;
@@ -174,6 +181,77 @@ export type TransformArtifactScriptResult =
   | { ok: true; code: string }
   | { ok: false; error: string };
 
+interface ArtifactJsxWorkerReply extends WorkerReplyBase {
+  result?: TransformArtifactScriptResult;
+}
+
+const artifactJsxWorkerPool = createSingletonWorkerPool<
+  ArtifactJsxWorkerReply,
+  TransformArtifactScriptResult
+>({
+  label: 'ArtifactJSX',
+  scriptName: JSX_WORKER_SCRIPT_NAME,
+  jobTimeoutMs: JSX_WORKER_JOB_TIMEOUT_MS,
+  parseReply: (msg) =>
+    msg.result && typeof msg.result.ok === 'boolean' ? msg.result : null,
+});
+
+export function shutdownArtifactJsxWorker(): void {
+  artifactJsxWorkerPool.shutdown();
+}
+
+/**
+ * Executes Sucrase JSX/TSX/TS compilation inside the isolated `node:vm` context without touching
+ * the main-thread LRU cache. Used both by the synchronous API and inside `artifact-jsx-worker.ts`.
+ */
+export function compileArtifactScriptInVm(
+  filename: string,
+  source: string,
+  isTsOnly: boolean,
+): TransformArtifactScriptResult {
+  let vmState: SucraseVmState | null = null;
+  try {
+    const rewritten = rewriteOfflineModuleImports(source);
+    vmState = getSucraseVm();
+    vmState.sandbox.__src = rewritten;
+    vmState.sandbox.__isTsOnly = isTsOnly;
+    const compiled = getTransformScript().runInContext(vmState.ctx, {
+      timeout: JSX_COMPILE_TIMEOUT_MS,
+    });
+    if (typeof compiled !== 'string') {
+      resetSucraseVm();
+    }
+    const code = typeof compiled === 'string' ? compiled : '';
+    if (!code && source.trim().length > 0) {
+      resetSucraseVm();
+      return {
+        ok: false,
+        error: `JSX/TSX compiler returned empty output for ${filename}.`,
+      };
+    }
+    return { ok: true, code };
+  } catch (err) {
+    resetSucraseVm();
+    return {
+      ok: false,
+      error: `JSX/TSX compile error in ${filename}: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    if (vmState) {
+      delete vmState.sandbox.__src;
+      delete vmState.sandbox.__isTsOnly;
+    }
+  }
+}
+
+function storeCompileResult(cacheKey: string, result: TransformArtifactScriptResult): void {
+  if (result.ok) {
+    storeCache(cacheKey, { code: result.code, size: Buffer.byteLength(result.code, 'utf8') });
+  } else {
+    storeCache(cacheKey, { error: result.error, size: result.error.length });
+  }
+}
+
 /**
  * Compiles `.tsx`, `.jsx`, or `.ts` source into browser JavaScript via embedded pure-JS Sucrase
  * running inside an isolated `node:vm` context with strict timeout and SHA-256 LRU caching.
@@ -200,37 +278,60 @@ export function transformArtifactScript(
     return hit.error ? { ok: false, error: hit.error } : { ok: true, code: hit.code ?? '' };
   }
 
-  let vmState: SucraseVmState | null = null;
+  const result = compileArtifactScriptInVm(filename, source, isTsOnly);
+  storeCompileResult(cacheKey, result);
+  return result;
+}
+
+/**
+ * Off-main-thread `.tsx` / `.jsx` / `.ts` compilation via a lazily-spawned Node `worker_threads`
+ * worker running the hardened `node:vm` Sucrase context, while keeping the main-thread SHA-256
+ * LRU cache for instant hits. Transparently falls back to synchronous `transformArtifactScript`
+ * if the compiled worker script is unavailable.
+ */
+export async function transformArtifactScriptAsync(
+  filename: string,
+  source: string,
+): Promise<TransformArtifactScriptResult> {
+  const byteLen = Buffer.byteLength(source, 'utf8');
+  if (byteLen > MAX_TRANSPILABLE_SCRIPT_BYTES) {
+    return {
+      ok: false,
+      error: `Script "${filename}" exceeds ${MAX_TRANSPILABLE_SCRIPT_BYTES >> 20} MiB transpilation limit.`,
+    };
+  }
+
+  const ext = extname(filename.trim()).toLowerCase();
+  const isTsOnly = ext === '.ts';
+  const cacheKey = createHash('sha256').update(`${ext}\0${source}`).digest('hex');
+  const hit = compileCache.get(cacheKey);
+  if (hit) {
+    compileCache.delete(cacheKey);
+    compileCache.set(cacheKey, hit);
+    return hit.error ? { ok: false, error: hit.error } : { ok: true, code: hit.code ?? '' };
+  }
+
+  if (!resolveHubWorkerUrl(JSX_WORKER_SCRIPT_NAME)) {
+    return transformArtifactScript(filename, source);
+  }
+
   try {
-    const rewritten = rewriteOfflineModuleImports(source);
-    vmState = getSucraseVm();
-    vmState.sandbox.__src = rewritten;
-    vmState.sandbox.__isTsOnly = isTsOnly;
-    const compiled = getTransformScript().runInContext(vmState.ctx, {
-      timeout: JSX_COMPILE_TIMEOUT_MS,
-    });
-    if (typeof compiled !== 'string') {
-      resetSucraseVm();
-    }
-    const code = typeof compiled === 'string' ? compiled : '';
-    if (!code && source.trim().length > 0) {
-      resetSucraseVm();
-      const err = `JSX/TSX compiler returned empty output for ${filename}.`;
-      storeCache(cacheKey, { error: err, size: err.length });
-      return { ok: false, error: err };
-    }
-    storeCache(cacheKey, { code, size: Buffer.byteLength(code, 'utf8') });
-    return { ok: true, code };
+    const result = await artifactJsxWorkerPool.run((id) => ({
+      message: {
+        id,
+        filename,
+        source,
+        isTsOnly,
+      },
+    }));
+    storeCompileResult(cacheKey, result);
+    return result;
   } catch (err) {
-    resetSucraseVm();
-    const msg = `JSX/TSX compile error in ${filename}: ${err instanceof Error ? err.message : String(err)}`;
-    storeCache(cacheKey, { error: msg, size: msg.length });
-    return { ok: false, error: msg };
-  } finally {
-    if (vmState) {
-      delete vmState.sandbox.__src;
-      delete vmState.sandbox.__isTsOnly;
-    }
+    const detail = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      error: `JSX/TSX compile error in ${filename}: ${detail}`,
+    };
   }
 }
 
@@ -250,25 +351,20 @@ export interface WrapStandaloneReactArtifactOptions {
   libsPrefix?: string;
 }
 
-/**
- * Wraps a standalone React `.tsx` / `.jsx` component into a complete zero-CDN HTML5 artifact
- * wired with React 18, ReactDOM, Twind (Tailwind v3), Lucide icons, offline OFL fonts,
- * ErrorBoundary, and any additional offline libraries referenced in `source`.
- */
-export function wrapStandaloneReactArtifact(
+function adaptStandaloneReactSource(source: string): string {
+  return source
+    .replace(EXPORT_DEFAULT_RE, 'globalThis.__Hi0App = ')
+    .replace(NAMED_EXPORT_RE, '$1');
+}
+
+function buildStandaloneReactHtml(
   options: WrapStandaloneReactArtifactOptions,
-): { ok: true; html: string } | { ok: false; error: string } {
+  compiledCode: string,
+): { ok: true; html: string } {
   const prefix = options.libsPrefix ?? HI0_ARTIFACT_LIBS_PREFIX;
   const p = prefix.endsWith('/') ? prefix : `${prefix}/`;
 
-  const adapted = options.source
-    .replace(EXPORT_DEFAULT_RE, 'globalThis.__Hi0App = ')
-    .replace(NAMED_EXPORT_RE, '$1');
-
-  const compiled = transformArtifactScript(options.filename, adapted);
-  if (!compiled.ok) return compiled;
-
-  const safeJs = compiled.code
+  const safeJs = compiledCode
     .replace(/<\/(script)/gi, '<\\/$1')
     .replace(/<!--/g, '\\x3c!--');
 
@@ -368,4 +464,31 @@ ${safeJs}
 `;
 
   return { ok: true, html };
+}
+
+/**
+ * Wraps a standalone React `.tsx` / `.jsx` component into a complete zero-CDN HTML5 artifact
+ * wired with React 18, ReactDOM, Twind (Tailwind v3), Lucide icons, offline OFL fonts,
+ * ErrorBoundary, and any additional offline libraries referenced in `source`.
+ */
+export function wrapStandaloneReactArtifact(
+  options: WrapStandaloneReactArtifactOptions,
+): { ok: true; html: string } | { ok: false; error: string } {
+  const adapted = adaptStandaloneReactSource(options.source);
+  const compiled = transformArtifactScript(options.filename, adapted);
+  if (!compiled.ok) return compiled;
+  return buildStandaloneReactHtml(options, compiled.code);
+}
+
+/**
+ * Off-main-thread counterpart to `wrapStandaloneReactArtifact`, delegating Sucrase JSX/TSX
+ * compilation to the artifact JSX worker pool while preserving identical HTML output.
+ */
+export async function wrapStandaloneReactArtifactAsync(
+  options: WrapStandaloneReactArtifactOptions,
+): Promise<{ ok: true; html: string } | { ok: false; error: string }> {
+  const adapted = adaptStandaloneReactSource(options.source);
+  const compiled = await transformArtifactScriptAsync(options.filename, adapted);
+  if (!compiled.ok) return compiled;
+  return buildStandaloneReactHtml(options, compiled.code);
 }

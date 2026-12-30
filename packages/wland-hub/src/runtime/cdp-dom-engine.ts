@@ -376,6 +376,54 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
     : false;
   const sensitiveNameRe =
     /(^|[\\s_\\-./:])(pass(word|wd|code|phrase)?|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|cvv|cvc|otp|totp|pin)($|[\\s_\\-./:])/i;
+  let slotAncestors = null;
+  let shadowRootsWithSlots = null;
+  let labelDescendants = null;
+  let svgPxRe = null;
+  if (queryNeedle) {
+    slotAncestors = new Set();
+    shadowRootsWithSlots = new Set();
+    labelDescendants = new Set();
+    svgPxRe = /^\\s*(\\d+(?:\\.\\d+)?)\\s*(?:px)?\\s*$/i;
+    const hasShadowRootCtor = typeof ShadowRoot === 'function';
+    for (const scope of scopes) {
+      const root = scope.root;
+      if (!root || typeof root.querySelectorAll !== 'function') continue;
+      const isShadowScope = hasShadowRootCtor ? root instanceof ShadowRoot : Boolean(root.host);
+      if (isShadowScope) {
+        let slots = [];
+        try {
+          slots = root.querySelectorAll('slot');
+        } catch {}
+        if (slots.length > 0) {
+          shadowRootsWithSlots.add(root);
+          for (const slot of slots) {
+            let p = slot.parentElement;
+            while (p && !slotAncestors.has(p)) {
+              slotAncestors.add(p);
+              p = p.parentElement;
+            }
+          }
+        }
+      }
+      let labels = [];
+      try {
+        labels = root.querySelectorAll('label');
+      } catch {}
+      if (labels.length > 0) {
+        for (const lbl of labels) {
+          if (typeof lbl.querySelectorAll !== 'function') continue;
+          let descendants = [];
+          try {
+            descendants = lbl.querySelectorAll('*');
+          } catch {}
+          for (const d of descendants) {
+            labelDescendants.add(d);
+          }
+        }
+      }
+    }
+  }
   for (const entry of entries) {
     if (nodes.length >= limit) break;
     const el = entry.el;
@@ -386,6 +434,23 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
     let inputType;
     let role;
     if (queryNeedle) {
+      // Explicit-size SVG icon fast-path: skip SVGs whose numeric pixel HTML width/height
+      // attributes are strictly below the 80x50 chart threshold when no inline style exists.
+      // Narrow boundary: an external CSS stylesheet overriding small explicit HTML width/height
+      // attributes on a chart <svg> to >=80x50 without an inline style will be skipped here.
+      if (tag === 'svg' && !el.hasAttribute('style')) {
+        const wAttr = el.getAttribute('width');
+        const hAttr = el.getAttribute('height');
+        if (wAttr && hAttr) {
+          const wm = svgPxRe.exec(wAttr);
+          const hm = svgPxRe.exec(hAttr);
+          if (wm && hm) {
+            const sw = parseFloat(wm[1]);
+            const sh = parseFloat(hm[1]);
+            if (sw > 0 && sh > 0 && (sw < 80 || sh < 50)) continue;
+          }
+        }
+      }
       inputType = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : undefined;
       role = resolveDomRole(el, tag, inputType);
       const rawAriaLabel = el.getAttribute('aria-label');
@@ -396,13 +461,9 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
         queryMatchesRedacted ||
         Boolean(el.getAttribute('aria-labelledby')) ||
         (!hasAriaLabel && 'labels' in el && Boolean(el.labels && el.labels.length > 0)) ||
-        (!hasAriaLabel && typeof el.closest === 'function' && Boolean(el.closest('label'))) ||
-        (el.firstElementChild !== null &&
-          typeof el.querySelector === 'function' &&
-          Boolean(el.querySelector('slot'))) ||
-        (Boolean(el.shadowRoot) &&
-          typeof el.shadowRoot.querySelector === 'function' &&
-          Boolean(el.shadowRoot.querySelector('slot')));
+        (!hasAriaLabel && labelDescendants.has(el)) ||
+        slotAncestors.has(el) ||
+        (Boolean(el.shadowRoot) && shadowRootsWithSlots.has(el.shadowRoot));
       if (!bypassPreFilter) {
         let quickHayRaw = role || '';
         if (rawAriaLabel) quickHayRaw += ' ' + rawAriaLabel;
@@ -688,6 +749,99 @@ export function buildObserveHelperKey(expression: string): string {
 }
 
 export const OBSERVE_HELPER_KEY = buildObserveHelperKey(OBSERVE_EXPRESSION);
+
+export const BATCH_ASSERT_PROBE_EXPRESSION = `(opts) => {
+  const cfg = opts && typeof opts === 'object' ? opts : {};
+  const out = {};
+  if (cfg.needUrl) {
+    out.url = location.href;
+  }
+  if (cfg.needTitle) {
+    out.title = document.title || '';
+  }
+  if (cfg.needDialog) {
+    const dialogs = document.querySelectorAll(
+      'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]',
+    );
+    for (let i = 0; i < dialogs.length; i += 1) {
+      const dlg = dialogs[i];
+      if (!dlg || !dlg.isConnected) continue;
+      const win = (dlg.ownerDocument && dlg.ownerDocument.defaultView) || window;
+      const cs = win.getComputedStyle(dlg);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') === 0) {
+        continue;
+      }
+      const r = dlg.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      let label = dlg.getAttribute('aria-label') || '';
+      if (!label) {
+        const labelledBy = dlg.getAttribute('aria-labelledby');
+        if (labelledBy) {
+          const doc = dlg.ownerDocument || document;
+          const parts = labelledBy
+            .split(/\\s+/)
+            .map((id) => {
+              const refEl = typeof doc.getElementById === 'function' ? doc.getElementById(id) : null;
+              return refEl ? String(refEl.innerText || refEl.textContent || '') : '';
+            })
+            .filter(Boolean);
+          if (parts.length > 0) label = parts.join(' ');
+        }
+      }
+      if (!label) {
+        const heading = dlg.querySelector('h1, h2, h3, h4, [class*="title"]');
+        if (heading) label = String(heading.innerText || heading.textContent || '');
+      }
+      if (!label) {
+        label = String(dlg.innerText || dlg.textContent || '');
+      }
+      const clean = String(label).replace(/\\s+/g, ' ').trim().slice(0, 64);
+      out.activeDialog = clean || 'modal';
+      break;
+    }
+  }
+  if (cfg.ref && typeof cfg.ref === 'object' && cfg.ref.snapId && cfg.ref.nodeId) {
+    const reg = window.__hi0Refs;
+    const el = reg && reg[cfg.ref.snapId] && reg[cfg.ref.snapId][cfg.ref.nodeId];
+    let refPresent = false;
+    if (el && el.isConnected) {
+      let connected = true;
+      let curDoc = el.ownerDocument;
+      let guard = 0;
+      while (curDoc && curDoc !== document && guard < 8) {
+        guard += 1;
+        try {
+          const f = curDoc.defaultView && curDoc.defaultView.frameElement;
+          if (!f || !f.isConnected) {
+            connected = false;
+            break;
+          }
+          curDoc = f.ownerDocument;
+        } catch {
+          connected = false;
+          break;
+        }
+      }
+      if (connected) {
+        const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+        const cs = elWin.getComputedStyle(el);
+        if (cs.display !== 'none' && cs.visibility !== 'hidden') {
+          const r = el.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) {
+            refPresent = true;
+          }
+        }
+      }
+    }
+    out.refPresent = refPresent;
+  }
+  return out;
+}`;
+
+export const BATCH_ASSERT_PROBE_HELPER_KEY = buildCdpHelperKey(
+  '__hi0BatchAssertProbe',
+  BATCH_ASSERT_PROBE_EXPRESSION,
+);
 
 export const SCROLL_REF_INTO_VIEW_EXPRESSION = `async (snapId, nodeId, expectedRole, expectedName) => {
   const el = window.__hi0Refs && window.__hi0Refs[snapId] && window.__hi0Refs[snapId][nodeId];
@@ -1049,14 +1203,22 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
   const budget = Math.max(40, Math.min(4000, Number(maxMs) || 1000));
   const THROTTLE_MS = 25;
   const FALLBACK_POLL_MS = 500;
+  const FALLBACK_SCAN_BUDGET = 1500;
   const MAX_DEPTH = 8;
-  const OBSERVER_OPTS = { childList: true, subtree: true, characterData: true, attributes: true };
+  const SHOW_ELEMENT = typeof NodeFilter !== 'undefined' ? NodeFilter.SHOW_ELEMENT : 1;
+  const VISIBILITY_ATTRS = ['style', 'class', 'hidden', 'open', 'inert', 'content-visibility', 'aria-hidden', 'data-state', 'data-open', 'data-hidden'];
+  const hasDomPredicate = Boolean(selector || needleText);
+  const OBSERVER_OPTS = selector
+    ? { childList: true, subtree: true, characterData: Boolean(needleText), attributes: true }
+    : { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: VISIBILITY_ATTRS };
   const needleHasWs = Boolean(needleText) && /\\s/.test(needleText);
   const needleTokens = needleHasWs ? needleText.trim().split(/\\s+/).filter(Boolean) : null;
 
   let done = false;
   let observing = false;
   let rootsInitialized = false;
+  let docInitialTextClean = false;
+  let fallbackTick = 0;
   let pollTimer = null;
   let fallbackPollTimer = null;
   let deadlineTimer = null;
@@ -1080,7 +1242,7 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
   };
 
   const attachRootObserver = (root, entry) => {
-    if (!observing || done || entry.observer || typeof MutationObserver !== 'function') return;
+    if (!hasDomPredicate || !observing || done || entry.observer || typeof MutationObserver !== 'function') return;
     try {
       const target = root === document
         ? (document.documentElement || document.body || document)
@@ -1103,6 +1265,8 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
         ownerEl: ownerEl || null,
         isFrameDoc: Boolean(isFrameDoc),
         isShadow: Boolean(isShadow),
+        textDirty: root === document ? !docInitialTextClean : true,
+        walker: null,
       };
       rootRegistry.set(root, entry);
       isNew = true;
@@ -1115,8 +1279,15 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
     return isNew;
   };
 
+  const markAllRootsTextDirty = () => {
+    docInitialTextClean = false;
+    for (const entry of rootRegistry.values()) {
+      entry.textDirty = true;
+    }
+  };
+
   const attachFrameListener = (frameEl, frameEntry) => {
-    if (!observing || done || frameEntry.listener) return;
+    if (!hasDomPredicate || !observing || done || frameEntry.listener) return;
     const onLoad = () => {
       if (done) return;
       const doc = tryGetContentDoc(frameEl);
@@ -1126,6 +1297,7 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
             try { entry.observer.disconnect(); } catch {}
             entry.observer = null;
           }
+          entry.walker = null;
           rootRegistry.delete(root);
         }
       }
@@ -1199,6 +1371,55 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
     }
   };
 
+  const fallbackScanRoots = () => {
+    for (const [frameEl, frameEntry] of knownFrames) {
+      const doc = tryGetContentDoc(frameEl);
+      if (doc && frameEntry.depth < MAX_DEPTH && !rootRegistry.has(doc)) {
+        scanRoot(doc, frameEntry.depth + 1, frameEl, true, false, false);
+      }
+    }
+    const entries = Array.from(rootRegistry.entries());
+    let remaining = FALLBACK_SCAN_BUDGET;
+    for (let i = 0; i < entries.length && remaining > 0; i += 1) {
+      const [root, entry] = entries[i];
+      if (!rootRegistry.has(root) || entry.depth >= MAX_DEPTH) continue;
+      const walkRoot = root.documentElement || root.body || root;
+      if (!walkRoot) continue;
+      const ownerDoc = root.nodeType === 9 ? root : (root.ownerDocument || document);
+      if (!ownerDoc || typeof ownerDoc.createTreeWalker !== 'function') continue;
+      const rootsLeft = entries.length - i;
+      let slice = Math.max(1, Math.floor(remaining / rootsLeft));
+      try {
+        if (entry.walker) {
+          const cur = entry.walker.currentNode;
+          if (!cur || (cur !== walkRoot && !cur.isConnected)) {
+            entry.walker = null;
+          }
+        }
+        if (!entry.walker) {
+          entry.walker = ownerDoc.createTreeWalker(walkRoot, SHOW_ELEMENT);
+          if (walkRoot.nodeType === 1) {
+            inspectElement(walkRoot, entry.depth, false);
+            slice -= 1;
+            remaining -= 1;
+          }
+        }
+        while (slice > 0 && remaining > 0) {
+          const nextEl = entry.walker.nextNode();
+          if (!nextEl) {
+            entry.walker = null;
+            break;
+          }
+          inspectElement(nextEl, entry.depth, false);
+          slice -= 1;
+          remaining -= 1;
+        }
+      } catch {
+        entry.walker = null;
+      }
+    }
+  };
+
   const pruneDetached = () => {
     if (rootRegistry.size <= 1 && knownFrames.size === 0) return;
     let changed = true;
@@ -1248,6 +1469,7 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
             try { entry.observer.disconnect(); } catch {}
             entry.observer = null;
           }
+          entry.walker = null;
           rootRegistry.delete(root);
           changed = true;
         }
@@ -1291,16 +1513,31 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
   };
 
   const rootHasText = (root, needle) => {
+    const entry = rootRegistry.get(root);
+    if (entry && !entry.textDirty) return false;
+    let matched = false;
     try {
       if (root.body) {
         const rawText = root.body.textContent;
-        if (typeof rawText === 'string' && !textContentCanMatch(rawText, needle)) return false;
-        return (root.body.innerText || '').includes(needle);
+        if (typeof rawText === 'string' && !textContentCanMatch(rawText, needle)) {
+          matched = false;
+        } else {
+          matched = (root.body.innerText || '').includes(needle);
+        }
+      } else {
+        matched = (root.textContent || '').includes(needle);
       }
-      return (root.textContent || '').includes(needle);
     } catch {
-      return false;
+      matched = false;
     }
+    if (!matched) {
+      if (entry) {
+        entry.textDirty = false;
+      } else if (root === document) {
+        docInitialTextClean = true;
+      }
+    }
+    return matched;
   };
 
   const deepHasText = (needle) => {
@@ -1368,6 +1605,7 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
         try { entry.observer.disconnect(); } catch {}
         entry.observer = null;
       }
+      entry.walker = null;
     }
     rootRegistry.clear();
     for (const [frameEl, frameEntry] of knownFrames) {
@@ -1419,29 +1657,61 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
 
   const onMutations = (records, sourceRoot) => {
     if (done) return;
-    dirty = true;
     const sourceEntry = rootRegistry.get(sourceRoot);
     const parentDepth = sourceEntry ? sourceEntry.depth : 0;
     let sawRemoved = false;
+    let shouldSchedule = Boolean(selector);
     if (Array.isArray(records)) {
       for (let i = 0; i < records.length; i += 1) {
         const rec = records[i];
-        if (!rec || rec.type !== 'childList') continue;
-        if (rec.removedNodes && rec.removedNodes.length > 0) {
-          sawRemoved = true;
-        }
-        if (parentDepth < MAX_DEPTH && rec.addedNodes && rec.addedNodes.length > 0) {
-          for (let j = 0; j < rec.addedNodes.length; j += 1) {
-            const added = rec.addedNodes[j];
-            if (added && added.nodeType === 1) {
-              scanElementSubtree(added, parentDepth);
+        if (!rec) continue;
+        if (rec.type === 'childList') {
+          if (sourceEntry) sourceEntry.textDirty = true;
+          shouldSchedule = true;
+          if (rec.removedNodes && rec.removedNodes.length > 0) {
+            sawRemoved = true;
+          }
+          if (parentDepth < MAX_DEPTH && rec.addedNodes && rec.addedNodes.length > 0) {
+            for (let j = 0; j < rec.addedNodes.length; j += 1) {
+              const added = rec.addedNodes[j];
+              if (added && added.nodeType === 1) {
+                scanElementSubtree(added, parentDepth);
+              }
+            }
+          }
+        } else if (rec.type === 'characterData') {
+          if (sourceEntry) sourceEntry.textDirty = true;
+          shouldSchedule = true;
+        } else if (rec.type === 'attributes') {
+          if (needleText && sourceEntry && !sourceEntry.textDirty) {
+            const target = rec.target;
+            if (
+              target === sourceRoot.documentElement ||
+              target === sourceRoot.body ||
+              target === document.documentElement ||
+              target === document.body
+            ) {
+              sourceEntry.textDirty = true;
+              shouldSchedule = true;
+            } else if (target && target.nodeType === 1) {
+              let targetText = '';
+              try {
+                targetText = target.textContent || '';
+              } catch {}
+              if (textContentCanMatch(targetText, needleText)) {
+                sourceEntry.textDirty = true;
+                shouldSchedule = true;
+              }
             }
           }
         }
       }
     }
     if (sawRemoved) pruneDetached();
-    scheduleCheck();
+    if (shouldSchedule) {
+      dirty = true;
+      scheduleCheck();
+    }
   };
 
   const onUrlChange = () => {
@@ -1450,10 +1720,20 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
 
   const onPoll = () => {
     if (done) return;
+    if (!hasDomPredicate) {
+      if (urlContains) {
+        const currentUrl = location.href || '';
+        if (currentUrl !== lastUrl && currentUrl.includes(urlContains)) {
+          runCheck();
+        }
+      }
+      return;
+    }
     const docEntry = rootRegistry.get(document);
     if (!docEntry || !docEntry.observer) {
       pruneDetached();
       collectNestedRoots(true);
+      markAllRootsTextDirty();
       runCheck();
       return;
     }
@@ -1471,8 +1751,12 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
 
   const onFallbackPoll = () => {
     if (done) return;
+    fallbackTick += 1;
     pruneDetached();
-    collectNestedRoots(true);
+    fallbackScanRoots();
+    if (budget < 1200 || fallbackTick % 2 === 0) {
+      markAllRootsTextDirty();
+    }
     runCheck();
   };
 
@@ -1486,22 +1770,25 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
   window.addEventListener('popstate', onUrlChange);
   window.addEventListener('hashchange', onUrlChange);
   listenersAttached = true;
-  registerRoot(document, 0, null, false, false);
-  for (const [root, entry] of rootRegistry) {
-    attachRootObserver(root, entry);
-  }
-  for (const [frameEl, frameEntry] of knownFrames) {
-    attachFrameListener(frameEl, frameEntry);
+  if (hasDomPredicate) {
+    registerRoot(document, 0, null, false, false);
+    for (const [root, entry] of rootRegistry) {
+      attachRootObserver(root, entry);
+    }
+    for (const [frameEl, frameEntry] of knownFrames) {
+      attachFrameListener(frameEl, frameEntry);
+    }
   }
 
-  const hasDocObserver = Boolean(rootRegistry.get(document) && rootRegistry.get(document).observer);
+  const hasDocObserver = hasDomPredicate && Boolean(rootRegistry.get(document) && rootRegistry.get(document).observer);
   deadlineTimer = setTimeout(() => {
+    markAllRootsTextDirty();
     finish(check());
   }, budget);
-  if (urlContains || !hasDocObserver) {
+  if (urlContains || (hasDomPredicate && !hasDocObserver)) {
     pollTimer = setInterval(onPoll, 60);
   }
-  if (hasDocObserver && (selector || needleText) && budget > FALLBACK_POLL_MS) {
+  if (hasDocObserver && hasDomPredicate && budget > FALLBACK_POLL_MS) {
     fallbackPollTimer = setInterval(onFallbackPoll, FALLBACK_POLL_MS);
   }
 })`;
@@ -1611,6 +1898,217 @@ export const SENSITIVE_RECTS_PROBE_HELPER_KEY = buildCdpHelperKey(
 );
 
 /**
+ * Lightweight, read-only DOM state fingerprint probe for unwatched hi0_execute checkpoints.
+ * Runs in a single bounded CDP Runtime.evaluate call and returns < 1 KiB of non-sensitive
+ * structural signals (or `{ unavailable: true }` for canvas/video-dominant or non-DOM surfaces).
+ * Raw form values, password inputs, and sensitive field contents are strictly excluded.
+ */
+export const DOM_STATE_FINGERPRINT_PROBE_EXPRESSION = `(() => {
+  try {
+    if (typeof document === 'undefined' || !document || !document.documentElement) {
+      return { unavailable: true, reason: 'no_document' };
+    }
+    const vw = Math.round(Number(window.innerWidth) || 0);
+    const vh = Math.round(Number(window.innerHeight) || 0);
+    const vpArea = vw * vh;
+    if (vpArea <= 0) {
+      return { unavailable: true, reason: 'empty_viewport' };
+    }
+    const contentType = String(document.contentType || '').toLowerCase();
+    if (
+      contentType === 'application/pdf' ||
+      contentType.startsWith('image/') ||
+      contentType.startsWith('video/') ||
+      contentType.startsWith('audio/')
+    ) {
+      return { unavailable: true, reason: 'non_dom_surface' };
+    }
+    if (
+      document.body &&
+      document.body.children &&
+      document.body.children.length === 1 &&
+      document.body.children[0].tagName === 'EMBED'
+    ) {
+      return { unavailable: true, reason: 'embed_surface' };
+    }
+
+    const mediaEls = document.querySelectorAll('canvas, video');
+    const maxMediaScan = Math.min(mediaEls.length, 16);
+    let maxSurfaceArea = 0;
+    let totalSurfaceArea = 0;
+    for (let i = 0; i < maxMediaScan; i += 1) {
+      const el = mediaEls[i];
+      try {
+        const cs = window.getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) {
+          continue;
+        }
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        const ix = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
+        const iy = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+        const area = ix * iy;
+        if (area > maxSurfaceArea) maxSurfaceArea = area;
+        totalSurfaceArea += area;
+      } catch {}
+    }
+    if (maxSurfaceArea / vpArea >= 0.25 || Math.min(totalSurfaceArea, vpArea) / vpArea >= 0.35) {
+      return { unavailable: true, reason: 'canvas_or_video_dominant' };
+    }
+
+    const fnv1a = (str, seed) => {
+      let h = seed >>> 0;
+      for (let i = 0; i < str.length; i += 1) {
+        h ^= str.charCodeAt(i);
+        h = Math.imul(h, 16777619) >>> 0;
+      }
+      return h >>> 0;
+    };
+
+    const sensitiveRe = /(^|[\\s_\\-./:])(pass(word|wd|code|phrase)?|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|cvv|cvc|otp|totp|pin)($|[\\s_\\-./:])/i;
+    const sensitiveAc = new Set(['current-password', 'new-password', 'one-time-code', 'cc-number', 'cc-csc']);
+    const isSensitiveEl = (el) => {
+      if (!el || typeof el.getAttribute !== 'function') return true;
+      const tag = el.tagName ? el.tagName.toLowerCase() : '';
+      const t = tag === 'input' ? String(el.getAttribute('type') || 'text').toLowerCase() : '';
+      if (t === 'password' || el.hasAttribute('data-hi0-secret') || String(el.getAttribute('data-secret') || '').toLowerCase() === 'true') {
+        return true;
+      }
+      const ac = el.getAttribute('autocomplete');
+      if (ac) {
+        const toks = String(ac).toLowerCase().split(/\\s+/);
+        for (let i = 0; i < toks.length; i += 1) {
+          if (sensitiveAc.has(toks[i])) return true;
+        }
+      }
+      const attrs = [el.getAttribute('name'), el.id, el.getAttribute('aria-label'), el.getAttribute('placeholder')];
+      for (let i = 0; i < attrs.length; i += 1) {
+        if (attrs[i] && sensitiveRe.test(String(attrs[i]))) return true;
+      }
+      return false;
+    };
+
+    let active = document.activeElement;
+    let shadowDepth = 0;
+    while (active && active.shadowRoot && active.shadowRoot.activeElement && shadowDepth < 6) {
+      active = active.shadowRoot.activeElement;
+      shadowDepth += 1;
+    }
+    let focus = null;
+    if (active && active.tagName) {
+      const fTag = String(active.tagName).toLowerCase();
+      const fType = fTag === 'input' ? String(active.getAttribute('type') || 'text').toLowerCase() : '';
+      const fRole = String(active.getAttribute('role') || '').slice(0, 32);
+      let fRect = [0, 0, 0, 0];
+      try {
+        const fr = active.getBoundingClientRect();
+        fRect = [
+          Math.round(Number(fr.left) || 0),
+          Math.round(Number(fr.top) || 0),
+          Math.round(Number(fr.width) || 0),
+          Math.round(Number(fr.height) || 0),
+        ];
+      } catch {}
+      focus = {
+        tag: fTag,
+        ...(fType ? { type: fType } : {}),
+        ...(fRole ? { role: fRole } : {}),
+        rect: fRect,
+      };
+      if ((fTag === 'input' || fTag === 'textarea') && !isSensitiveEl(active)) {
+        const val = typeof active.value === 'string' ? active.value : '';
+        focus.valLen = val.length;
+      }
+    }
+
+    const modalEls = document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]');
+    const maxModalScan = Math.min(modalEls.length, 16);
+    let visibleModalCount = 0;
+    const modalRects = [];
+    for (let i = 0; i < maxModalScan; i += 1) {
+      const m = modalEls[i];
+      try {
+        const cs = window.getComputedStyle(m);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) {
+          continue;
+        }
+        const mr = m.getBoundingClientRect();
+        if (mr.width <= 0 || mr.height <= 0) continue;
+        visibleModalCount += 1;
+        if (modalRects.length < 4) {
+          modalRects.push([
+            Math.round(Number(mr.left) || 0),
+            Math.round(Number(mr.top) || 0),
+            Math.round(Number(mr.width) || 0),
+            Math.round(Number(mr.height) || 0),
+          ]);
+        }
+      } catch {}
+    }
+
+    let textNodes = 0;
+    let textLen = 0;
+    let textHash = 2166136261;
+    const rootNode = document.body || document.documentElement;
+    if (rootNode && typeof document.createTreeWalker === 'function') {
+      const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'INPUT', 'TEXTAREA']);
+      const showText = typeof NodeFilter !== 'undefined' ? NodeFilter.SHOW_TEXT : 4;
+      const walker = document.createTreeWalker(rootNode, showText);
+      let scannedNodes = 0;
+      let scannedChars = 0;
+      let node = walker.nextNode();
+      while (node && scannedNodes < 256 && scannedChars < 4096) {
+        scannedNodes += 1;
+        const parentTag = node.parentElement && node.parentElement.tagName ? node.parentElement.tagName.toUpperCase() : '';
+        if (!skipTags.has(parentTag)) {
+          const raw = typeof node.nodeValue === 'string' ? node.nodeValue.trim() : '';
+          if (raw.length > 0) {
+            textNodes += 1;
+            textLen += raw.length;
+            const remain = 4096 - scannedChars;
+            const slice = raw.length > remain ? raw.slice(0, remain) : raw;
+            scannedChars += slice.length;
+            textHash = fnv1a(slice, textHash ^ raw.length);
+          }
+        }
+        node = walker.nextNode();
+      }
+    }
+
+    let activeStates = 0;
+    try {
+      activeStates = document.querySelectorAll(
+        'input[type="checkbox"]:checked, input[type="radio"]:checked, [aria-expanded="true"], [aria-selected="true"], [aria-pressed="true"]',
+      ).length;
+    } catch {}
+
+    const titleStr = String(document.title || '');
+    return {
+      unavailable: false,
+      url: String(window.location && window.location.href ? window.location.href : '').slice(0, 512),
+      hash: String(window.location && window.location.hash ? window.location.hash : '').slice(0, 128),
+      titleLen: titleStr.length,
+      titleHash: fnv1a(titleStr.slice(0, 256), 2166136261),
+      vp: [vw, vh],
+      scroll: [
+        Math.round(Number(window.scrollX) || 0),
+        Math.round(Number(window.scrollY) || 0),
+        Math.round(Number(document.documentElement.scrollWidth) || 0),
+        Math.round(Number(document.documentElement.scrollHeight) || 0),
+      ],
+      focus,
+      modals: { count: visibleModalCount, rects: modalRects },
+      elCount: document.getElementsByTagName('*').length,
+      bodyChildren: document.body && document.body.children ? document.body.children.length : 0,
+      activeStates,
+      text: { nodes: textNodes, len: textLen, hash: textHash },
+    };
+  } catch {
+    return { unavailable: true, reason: 'probe_error' };
+  }
+})()`;
+
+/**
  * Isolated-world visual-coordinate-to-DOM semantic grounding helper.
  * Given logical viewport `(rawX, rawY)` from the live video stream or screenshot,
  * pierces open shadow roots and same-origin iframes to snap onto compact interactive
@@ -1620,6 +2118,14 @@ export const SENSITIVE_RECTS_PROBE_HELPER_KEY = buildCdpHelperKey(
 export const VISUAL_POINT_GROUND_EXPRESSION = `(rawX, rawY, snapRadius = 12) => {
   ${DOM_DEEP_TRAVERSAL_SNIPPET}
   ${DOM_SECRET_FIELD_CHECK_HELPER}
+  const pageMeta = {
+    url: (window.location && window.location.href) || '',
+    title: (document && document.title) || '',
+    viewport: {
+      width: window.innerWidth || 0,
+      height: window.innerHeight || 0,
+    },
+  };
   const INTERACTIVE_SEL =
     'button, a[href], input, textarea, select, summary, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="checkbox"], [role="radio"], [role="switch"], [role="option"], [role="combobox"], [role="textbox"], [role="searchbox"], [tabindex]:not([tabindex="-1"])';
   const hitDeepPoint = (px, py) => {
@@ -1671,27 +2177,28 @@ export const VISUAL_POINT_GROUND_EXPRESSION = `(rawX, rawY, snapRadius = 12) => 
   };
   const inspectHit = (px, py) => {
     const { el, ox, oy } = hitDeepPoint(px, py);
-    if (!el || typeof el.tagName !== 'string') return { kind: 'miss' };
+    if (!el || typeof el.tagName !== 'string') return { kind: 'miss', hitProtected: false };
+    const elProtected = Boolean(classifyDomSecretElement(el).protected);
     const tag = el.tagName.toUpperCase();
     const ctrl = typeof el.closest === 'function' ? el.closest(INTERACTIVE_SEL) : null;
     if (!ctrl) {
       if (tag === 'CANVAS' || tag === 'VIDEO') {
-        return { kind: 'canvas', tag: tag.toLowerCase() };
+        return { kind: 'canvas', tag: tag.toLowerCase(), hitProtected: elProtected };
       }
-      return { kind: 'miss' };
+      return { kind: 'miss', hitProtected: elProtected };
     }
     const ctrlTag = ctrl.tagName.toLowerCase();
     if (ctrlTag === 'canvas' || ctrlTag === 'video') {
-      return { kind: 'canvas', tag: ctrlTag };
+      return { kind: 'canvas', tag: ctrlTag, hitProtected: elProtected };
     }
     const win = (ctrl.ownerDocument && ctrl.ownerDocument.defaultView) || window;
     const cs = win.getComputedStyle(ctrl);
     if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity || '1') <= 0.04) {
-      return { kind: 'miss' };
+      return { kind: 'miss', hitProtected: Boolean(elProtected || classifyDomSecretElement(ctrl).protected) };
     }
     const r = ctrl.getBoundingClientRect();
     if (r.width < 4 || r.height < 4 || r.width > 480 || r.height > 180) {
-      return { kind: 'miss' };
+      return { kind: 'miss', hitProtected: Boolean(elProtected || classifyDomSecretElement(ctrl).protected) };
     }
     const left = Math.round(r.left + ox);
     const top = Math.round(r.top + oy);
@@ -1702,7 +2209,7 @@ export const VISUAL_POINT_GROUND_EXPRESSION = `(rawX, rawY, snapRadius = 12) => 
       ctrlTag === 'input'
         ? String(ctrl.getAttribute?.('type') || ctrl.type || 'text').toLowerCase()
         : undefined;
-    const secretCheck = classifyDomSecretElement(ctrl);
+    const hitProtected = Boolean(elProtected || classifyDomSecretElement(ctrl).protected);
     return {
       kind: 'control',
       tag: ctrlTag,
@@ -1715,15 +2222,16 @@ export const VISUAL_POINT_GROUND_EXPRESSION = `(rawX, rawY, snapRadius = 12) => 
       width,
       height,
       ...(inputType ? { inputType } : {}),
-      ...(secretCheck.protected ? { protectedSecret: true } : {}),
+      ...(hitProtected ? { protectedSecret: true } : {}),
+      hitProtected,
     };
   };
   const direct = inspectHit(rawX, rawY);
   if (direct.kind === 'control' || direct.kind === 'canvas') {
-    return { ...direct, inside: true };
+    return { ...direct, inside: true, ...pageMeta };
   }
   const r = Math.max(0, Math.min(20, Math.round(Number(snapRadius) || 0)));
-  if (r <= 0) return direct;
+  if (r <= 0) return { ...direct, ...pageMeta };
   const offsets = [
     [r, 0], [-r, 0], [0, r], [0, -r],
     [Math.round(r * 0.7), Math.round(r * 0.7)],
@@ -1743,7 +2251,7 @@ export const VISUAL_POINT_GROUND_EXPRESSION = `(rawX, rawY, snapRadius = 12) => 
       }
     }
   }
-  return best ? { ...best, inside: false } : direct;
+  return best ? { ...best, inside: false, ...pageMeta } : { ...direct, ...pageMeta };
 }`;
 
 export const VISUAL_POINT_GROUND_HELPER_KEY = buildCdpHelperKey(

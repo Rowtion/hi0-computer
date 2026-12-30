@@ -23,6 +23,7 @@ import {
 } from '../src/network-egress.js';
 import { createHubServer, type VmController } from '../src/server.js';
 import { AppleContainerVmDriver } from '../src/vm-driver.js';
+import { WslVmDriver } from '../src/wsl-vm-driver.js';
 import { checkForHi0Update, clearUpdateCheckCache } from '../src/update-checker.js';
 import {
   canonicalizeReleaseManifest,
@@ -380,9 +381,9 @@ test('P0-1: Ed25519 manifest signing, CLI keygen/sign, and fail-closed verificat
   }
 });
 
-test('P0-3b: single-source firewall.sh loads cleanly and stays byte-for-byte identical between container/firewall.sh and dist/firewall.sh', () => {
-  const containerPath = join(import.meta.dirname, '..', '..', '..', 'container', 'firewall.sh');
-  const distPath = join(import.meta.dirname, '..', 'dist', 'firewall.sh');
+test('P0-3b: single-source firewall.py loads cleanly and stays byte-for-byte identical between container/firewall.py and dist/firewall.py', () => {
+  const containerPath = join(import.meta.dirname, '..', '..', '..', 'container', 'firewall.py');
+  const distPath = join(import.meta.dirname, '..', 'dist', 'firewall.py');
   const resolvedPath = resolveFirewallScriptPath();
   assert.ok(resolvedPath && existsSync(resolvedPath));
   const loaded = loadFirewallScript();
@@ -393,7 +394,7 @@ test('P0-3b: single-source firewall.sh loads cleanly and stays byte-for-byte ide
   }
 });
 
-test('P0-3e: applyNetworkEgressPolicy pipes single-source firewall.sh over stdin to /bin/sh -s with JSON payload', async () => {
+test('P0-3e: applyNetworkEgressPolicy pipes single-source firewall.py over stdin to python3 -I - with JSON payload', async () => {
   const baseDir = makeTmpDir('hi0-egress-stdin-');
   const observedSpecs: Array<{
     args: readonly string[];
@@ -454,9 +455,50 @@ test('P0-3e: applyNetworkEgressPolicy pipes single-source firewall.sh over stdin
     assert.equal(status.applyMethod, 'restore');
     assert.equal(observedSpecs.length, 1);
     const call = observedSpecs[0]!;
-    assert.deepEqual(call.args.slice(0, 3), ['/bin/sh', '-s', '--']);
+    assert.deepEqual(call.args.slice(0, 3), ['python3', '-I', '-']);
     assert.ok(call.args.every((arg) => arg.length < 4096), 'argv must never carry the full firewall script');
     assert.equal(call.stdin, loadFirewallScript());
+    const sentPayload = JSON.parse(call.args[3] ?? '{}') as Record<string, unknown>;
+    assert.equal(sentPayload.displayPort, 48080);
+    assert.equal(sentPayload.launcherPort, 48081);
+    assert.equal(sentPayload.audioPort, 48082);
+
+    const wslObservedSpecs: Array<{ args: readonly string[]; stdin?: string }> = [];
+    class WslStdinInspectVmDriver extends WslVmDriver {
+      override async isVmRunning(): Promise<boolean> {
+        return true;
+      }
+
+      override async execGuestRootCommand(
+        guestArgs: readonly string[],
+        timeoutOrOptions: number | { timeoutMs?: number; stdin?: string; maxBufferBytes?: number } = 360_000,
+      ): Promise<{ ok: boolean; exitCode: number; stdout: string; stderr: string }> {
+        const opts = typeof timeoutOrOptions === 'number' ? { timeoutMs: timeoutOrOptions } : timeoutOrOptions;
+        wslObservedSpecs.push({ args: [...guestArgs], stdin: opts?.stdin });
+        return {
+          ok: true,
+          exitCode: 0,
+          stdout: `${JSON.stringify({ ok: true, firewallActive: true, applyMethod: 'restore' })}\n`,
+          stderr: '',
+        };
+      }
+    }
+
+    const wslDriver = new WslStdinInspectVmDriver({
+      baseDataDir: baseDir,
+      workspaceDir: join(baseDir, 'space'),
+      localMode: false,
+      displayPort: 19080,
+      launcherPort: 19081,
+      audioPort: 19082,
+    });
+    const wslStatus = await wslDriver.applyNetworkEgressPolicy({ mode: 'none', allowedDomains: [] });
+    assert.equal(wslStatus.ok, true);
+    assert.equal(wslObservedSpecs.length, 1);
+    const wslPayload = JSON.parse(wslObservedSpecs[0]!.args[3] ?? '{}') as Record<string, unknown>;
+    assert.equal(wslPayload.displayPort, 19080);
+    assert.equal(wslPayload.launcherPort, 19081);
+    assert.equal(wslPayload.audioPort, 19082);
   } finally {
     rmSync(baseDir, { recursive: true, force: true });
   }

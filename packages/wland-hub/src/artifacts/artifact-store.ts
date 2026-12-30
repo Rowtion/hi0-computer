@@ -49,7 +49,10 @@ import {
   safeReadFileNoFollow,
   safeReadFileNoFollowAsync,
 } from '../space-config.js';
-import { wrapStandaloneReactArtifact } from './artifact-jsx.js';
+import {
+  wrapStandaloneReactArtifact,
+  wrapStandaloneReactArtifactAsync,
+} from './artifact-jsx.js';
 import {
   ARTIFACT_REFERENCE_FILE,
   sanitizeAgentReferenceMarkdown,
@@ -983,6 +986,22 @@ export class ArtifactStore {
     }
   }
 
+  async writeThumbnailAsync(id: string, data: Buffer): Promise<boolean> {
+    const artDir = this.getArtifactDir(id);
+    if (!artDir) return false;
+    if (!Buffer.isBuffer(data) || data.byteLength === 0 || data.byteLength > MAX_ARTIFACT_THUMB_BYTES) {
+      return false;
+    }
+    try {
+      const st = await stat(artDir);
+      if (!st.isDirectory()) return false;
+      await atomicWriteFileAsync(join(artDir, THUMB_FILENAME), data);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   clearThumbnail(id: string): void {
     const artDir = this.getArtifactDir(id);
     if (!artDir) return;
@@ -1116,22 +1135,15 @@ export class ArtifactStore {
     return ids;
   }
 
-  list(options?: {
-    query?: string;
-    scope?: 'all' | 'pinned' | 'archived';
-    folder?: string;
-    limit?: number;
-  }): ArtifactMeta[] {
-    const root = this.getArtifactsRootDir();
-    if (!root || !existsSync(root)) return [];
-
-    const items: ArtifactMeta[] = [];
-    for (const ent of readdirSync(root, { withFileTypes: true })) {
-      if (!ent.isDirectory() || !isValidArtifactId(ent.name)) continue;
-      const meta = this.get(ent.name);
-      if (meta) items.push(meta);
-    }
-
+  private filterAndSortList(
+    items: ArtifactMeta[],
+    options?: {
+      query?: string;
+      scope?: 'all' | 'pinned' | 'archived';
+      folder?: string;
+      limit?: number;
+    },
+  ): ArtifactMeta[] {
     const q = (options?.query ?? '').trim().toLowerCase();
     const scope = options?.scope ?? 'all';
     const folder = options?.folder?.trim();
@@ -1162,6 +1174,57 @@ export class ArtifactStore {
 
     const limit = Math.max(1, Math.min(200, options?.limit ?? 100));
     return filtered.slice(0, limit);
+  }
+
+  list(options?: {
+    query?: string;
+    scope?: 'all' | 'pinned' | 'archived';
+    folder?: string;
+    limit?: number;
+  }): ArtifactMeta[] {
+    const root = this.getArtifactsRootDir();
+    if (!root || !existsSync(root)) return [];
+
+    const items: ArtifactMeta[] = [];
+    for (const ent of readdirSync(root, { withFileTypes: true })) {
+      if (!ent.isDirectory() || !isValidArtifactId(ent.name)) continue;
+      const meta = this.get(ent.name);
+      if (meta) items.push(meta);
+    }
+
+    return this.filterAndSortList(items, options);
+  }
+
+  async listAsync(options?: {
+    query?: string;
+    scope?: 'all' | 'pinned' | 'archived';
+    folder?: string;
+    limit?: number;
+  }): Promise<ArtifactMeta[]> {
+    const root = this.getArtifactsRootDir();
+    if (!root) return [];
+
+    let entries: import('node:fs').Dirent[];
+    try {
+      entries = await readdir(root, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+
+    const ids: string[] = [];
+    for (const ent of entries) {
+      if (ent.isDirectory() && isValidArtifactId(ent.name)) {
+        ids.push(ent.name);
+      }
+    }
+
+    const metas = await Promise.all(ids.map((id) => this.getAsync(id)));
+    const items: ArtifactMeta[] = [];
+    for (const meta of metas) {
+      if (meta) items.push(meta);
+    }
+
+    return this.filterAndSortList(items, options);
   }
 
   async openVersionFileAsync(
@@ -2307,7 +2370,7 @@ export class ArtifactStore {
       }
     } else if (typeof input.tsx === 'string' && input.tsx.trim()) {
       const tsxRel = cleanArtifactRelPath(input.tsxFilename || 'App.tsx') || 'App.tsx';
-      const wrapped = wrapStandaloneReactArtifact({
+      const wrapped = await wrapStandaloneReactArtifactAsync({
         filename: tsxRel,
         source: input.tsx,
         title: input.title ?? existing?.title,
@@ -2336,7 +2399,7 @@ export class ArtifactStore {
         const tsxRel =
           cleanArtifactRelPath(input.tsxFilename || basename(input.pageFromPath)) || 'App.tsx';
         const tsxStr = rawBuf.toString('utf8');
-        const wrapped = wrapStandaloneReactArtifact({
+        const wrapped = await wrapStandaloneReactArtifactAsync({
           filename: tsxRel,
           source: tsxStr,
           title: input.title ?? existing?.title,
@@ -2551,7 +2614,7 @@ export class ArtifactStore {
           updatedTsxEntry.kind === 'buf'
             ? updatedTsxEntry.data.toString('utf8')
             : await readFile(updatedTsxEntry.srcPath, 'utf8');
-        const rewrapped = wrapStandaloneReactArtifact({
+        const rewrapped = await wrapStandaloneReactArtifactAsync({
           filename: activeTsxSource,
           source: updatedTsxText,
           title: input.title ?? existing?.title,

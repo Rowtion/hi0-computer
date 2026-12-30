@@ -1089,7 +1089,7 @@ export class SlackSocketConnector {
           // Ignore terminate error
         }
         done();
-      }, 1_000);
+      }, 400);
       fallbackTimer.unref?.();
       socket.once('close', done);
       try {

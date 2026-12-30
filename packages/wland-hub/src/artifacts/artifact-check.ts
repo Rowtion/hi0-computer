@@ -171,6 +171,8 @@ export async function checkArtifactWithBrowser(
         captureScreenshot?: boolean;
         captureFrames?: number;
         frameDelayMs?: number;
+        measureFps?: boolean;
+        screenshotFormat?: 'jpeg' | 'png';
         actions?: readonly ArtifactCheckAction[];
       },
     ) => Promise<OffscreenPageVerificationResult | null>;
@@ -209,31 +211,33 @@ export async function checkArtifactWithBrowser(
       ? options.widths.slice(0, 3).map((w) => Math.max(320, Math.min(2000, Math.round(w))))
       : [1280];
 
-  const previews: OffscreenPageVerificationResult[] = [];
-  for (let i = 0; i < widths.length; i += 1) {
-    const res = await deps
-      .inspectOffscreenPageUrl(previewUrl, {
-        width: widths[i]!,
-        height: widths[i]! <= 500 ? 840 : 800,
-        theme: options.theme,
-        captureScreenshot: Boolean(options.captureScreenshot),
-        captureFrames: i === 0 ? options.captureFrames : undefined,
-        frameDelayMs: options.frameDelayMs,
-        // Run interactive actions only on first viewport pass
-        actions: i === 0 ? options.actions : undefined,
-      })
-      .catch(() => null);
-    if (res) {
-      previews.push(res);
-    }
-  }
+  const rawPreviews = await Promise.all(
+    widths.map((w, i) =>
+      deps
+        .inspectOffscreenPageUrl!(previewUrl, {
+          width: w,
+          height: w <= 500 ? 840 : 800,
+          theme: options.theme,
+          captureScreenshot: Boolean(options.captureScreenshot),
+          captureFrames: i === 0 ? options.captureFrames : undefined,
+          frameDelayMs: options.frameDelayMs,
+          // Run interactive actions and full FPS probe only on first viewport pass
+          actions: i === 0 ? options.actions : undefined,
+          measureFps: i === 0,
+        })
+        .catch(() => null),
+    ),
+  );
+  const previews = rawPreviews.filter(
+    (res): res is OffscreenPageVerificationResult => res !== null,
+  );
 
   const firstShot = previews.find(
     (p) => typeof p.screenshotBase64 === 'string' && p.screenshotBase64.length > 0,
   )?.screenshotBase64;
   if (firstShot) {
     try {
-      deps.store.writeThumbnail(options.id, Buffer.from(firstShot, 'base64'));
+      await deps.store.writeThumbnailAsync(options.id, Buffer.from(firstShot, 'base64'));
     } catch {
       // Non-fatal thumbnail caching error
     }

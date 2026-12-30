@@ -6,6 +6,7 @@ import {
   CDP_POST_ACTION_SETTLE_EXPRESSION,
   PAGE_SUMMARY_EXPRESSION,
   SCROLL_REF_INTO_VIEW_EXPRESSION,
+  VISUAL_POINT_GROUND_EXPRESSION,
 } from '../src/runtime/cdp-dom-engine.js';
 import { CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_EXPRESSION } from '../src/ui-commitment-guard.js';
 
@@ -460,4 +461,130 @@ test('ui_act(fill) folds pre-fill checks for ref fills, preserves coordinate-onl
   } finally {
     runtime.close();
   }
+});
+
+test('VISUAL_POINT_GROUND_EXPRESSION bundles url, title, viewport, and hitProtected on control, canvas, and miss paths', () => {
+  const runGround = (
+    hitFn: (x: number, y: number) => Record<string, unknown> | null,
+    opts: { url?: string; title?: string; width?: number; height?: number } = {},
+  ) => {
+    const fakeWindow = {
+      innerWidth: opts.width ?? 1280,
+      innerHeight: opts.height ?? 800,
+      location: { href: opts.url ?? 'https://example.com/checkout' },
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    };
+    const fakeDocument = {
+      title: opts.title ?? 'Checkout',
+      elementFromPoint: (x: number, y: number) => hitFn(x, y),
+    };
+    return new Function('window', 'document', `return (${VISUAL_POINT_GROUND_EXPRESSION});`)(
+      fakeWindow,
+      fakeDocument,
+    ) as (rawX: number, rawY: number, snapRadius?: number) => Record<string, unknown>;
+  };
+
+  const makeGroundEl = (opts: {
+    tagName: string;
+    attrs?: Record<string, string>;
+    rect?: { left: number; top: number; width: number; height: number };
+    closestCtrl?: Record<string, unknown> | null;
+    text?: string;
+  }) => {
+    const attrs = opts.attrs ?? {};
+    const rect = opts.rect ?? { left: 100, top: 80, width: 160, height: 36 };
+    const el: Record<string, unknown> = {
+      tagName: opts.tagName.toUpperCase(),
+      type: attrs.type ?? '',
+      innerText: opts.text ?? '',
+      textContent: opts.text ?? '',
+      getAttribute: (name: string) => (name in attrs ? attrs[name] : null),
+      getBoundingClientRect: () => ({
+        ...rect,
+        right: rect.left + rect.width,
+        bottom: rect.top + rect.height,
+      }),
+      closest: (sel: string) => {
+        if (sel === 'input') {
+          return opts.tagName.toUpperCase() === 'INPUT' ? el : null;
+        }
+        if (opts.closestCtrl !== undefined) return opts.closestCtrl;
+        return ['BUTTON', 'INPUT', 'A', 'TEXTAREA', 'SELECT'].includes(opts.tagName.toUpperCase())
+          ? el
+          : null;
+      },
+    };
+    return el;
+  };
+
+  // 1. Standard control hit
+  const btn = makeGroundEl({ tagName: 'button', text: 'Submit' });
+  const btnRes = runGround(() => btn)(180, 98, 12);
+  assert.equal(btnRes.kind, 'control');
+  assert.equal(btnRes.inside, true);
+  assert.equal(btnRes.hitProtected, false);
+  assert.equal(btnRes.protectedSecret, undefined);
+  assert.equal(btnRes.url, 'https://example.com/checkout');
+  assert.equal(btnRes.title, 'Checkout');
+  assert.deepEqual(btnRes.viewport, { width: 1280, height: 800 });
+
+  // 2. Password control hit
+  const pw = makeGroundEl({ tagName: 'input', attrs: { type: 'password', name: 'pwd' } });
+  const pwRes = runGround(() => pw)(180, 98, 12);
+  assert.equal(pwRes.kind, 'control');
+  assert.equal(pwRes.hitProtected, true);
+  assert.equal(pwRes.protectedSecret, true);
+  assert.equal(pwRes.url, 'https://example.com/checkout');
+  assert.deepEqual(pwRes.viewport, { width: 1280, height: 800 });
+
+  // 3. Oversized (> 480px) password input -> kind: 'miss' but hitProtected: true
+  const widePw = makeGroundEl({
+    tagName: 'input',
+    attrs: { type: 'password', name: 'wide_password' },
+    rect: { left: 20, top: 80, width: 640, height: 44 },
+  });
+  const widePwRes = runGround(() => widePw)(300, 100, 12);
+  assert.equal(widePwRes.kind, 'miss');
+  assert.equal(widePwRes.hitProtected, true);
+  assert.equal(widePwRes.url, 'https://example.com/checkout');
+  assert.equal(widePwRes.title, 'Checkout');
+  assert.deepEqual(widePwRes.viewport, { width: 1280, height: 800 });
+
+  // 4. Oversized (> 180px tall) payment-card input -> kind: 'miss' with hitProtected: true
+  const tallCc = makeGroundEl({
+    tagName: 'input',
+    attrs: { type: 'text', autocomplete: 'cc-number' },
+    rect: { left: 20, top: 80, width: 320, height: 220 },
+  });
+  const tallCcRes = runGround(() => tallCc)(100, 150, 0);
+  assert.equal(tallCcRes.kind, 'miss');
+  assert.equal(tallCcRes.hitProtected, true);
+  assert.deepEqual(tallCcRes.viewport, { width: 1280, height: 800 });
+
+  // 5. Canvas hit -> kind: 'canvas' with metadata and hitProtected: false
+  const canvas = makeGroundEl({ tagName: 'canvas', closestCtrl: null });
+  const canvasRes = runGround(() => canvas)(200, 200, 12);
+  assert.equal(canvasRes.kind, 'canvas');
+  assert.equal(canvasRes.inside, true);
+  assert.equal(canvasRes.hitProtected, false);
+  assert.equal(canvasRes.url, 'https://example.com/checkout');
+  assert.equal(canvasRes.title, 'Checkout');
+  assert.deepEqual(canvasRes.viewport, { width: 1280, height: 800 });
+
+  // 6. Miss on empty space -> kind: 'miss' with metadata and hitProtected: false
+  const missRes = runGround(() => null)(50, 50, 12);
+  assert.equal(missRes.kind, 'miss');
+  assert.equal(missRes.hitProtected, false);
+  assert.equal(missRes.url, 'https://example.com/checkout');
+  assert.equal(missRes.title, 'Checkout');
+  assert.deepEqual(missRes.viewport, { width: 1280, height: 800 });
+
+  // 7. Snap-radius hit (inside: false) -> bundles metadata and hitProtected
+  const snappedRes = runGround((x, y) => (x === 112 && y === 100 ? pw : null))(100, 100, 12);
+  assert.equal(snappedRes.kind, 'control');
+  assert.equal(snappedRes.inside, false);
+  assert.equal(snappedRes.hitProtected, true);
+  assert.equal(snappedRes.protectedSecret, true);
+  assert.equal(snappedRes.url, 'https://example.com/checkout');
+  assert.deepEqual(snappedRes.viewport, { width: 1280, height: 800 });
 });
