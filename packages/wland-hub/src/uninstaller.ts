@@ -525,6 +525,9 @@ export function resolveHostAppDataPaths(options: {
     push(join(homeDir, 'Library', 'HTTPStorages', EXPECTED_BUNDLE_IDENTIFIER));
     push(join(homeDir, 'Library', 'Preferences', `${EXPECTED_BUNDLE_IDENTIFIER}.plist`));
     push(join(homeDir, 'Library', 'Saved Application State', `${EXPECTED_BUNDLE_IDENTIFIER}.savedState`));
+  } else if (platform === 'win32') {
+    const localAppData = options.env?.LOCALAPPDATA?.trim() || join(homeDir, 'AppData', 'Local');
+    push(join(localAppData, 'Hi0Computer'));
   } else if (platform === 'linux') {
     const xdgCache = options.env?.XDG_CACHE_HOME || join(homeDir, '.cache');
     push(join(xdgCache, 'hi0'));
@@ -561,15 +564,20 @@ function hasExplicitImageTagOrDigest(name: string): boolean {
 function parseAppleContainerIds(listStdout: string, vmName: string): string[] {
   const ids = new Set<string>();
   const targetLower = vmName.toLowerCase();
+  const targetSlotPrefix = `${targetLower}-slot-`;
+  const defaultSlotPrefix = 'hi0-computer-slot-';
   for (const line of listStdout.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed || /^ID\s+/i.test(trimmed)) continue;
     const cols = trimmed.split(/\s+/);
     const id = cols[0] ?? '';
+    const idLower = id.toLowerCase();
     const image = cols[1] ?? '';
     if (
-      id.toLowerCase() === targetLower ||
-      id.toLowerCase() === 'hi0-computer' ||
+      idLower === targetLower ||
+      idLower.startsWith(targetSlotPrefix) ||
+      idLower === 'hi0-computer' ||
+      idLower.startsWith(defaultSlotPrefix) ||
       isManagedHi0Image(image)
     ) {
       ids.add(id);

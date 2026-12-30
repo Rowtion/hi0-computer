@@ -302,9 +302,88 @@ export function renderHighlightedCode(code: string, lang: EditorLanguage): React
   return lines.map((line, idx) => renderHighlightedLine(line, idx, idx < lines.length - 1, lang));
 }
 
-function renderInlineMarkdown(text: string): ReactNode[] {
+interface MarkdownRenderOptions {
+  /** Optional resolver converting relative/workspace image paths (e.g. `chart.png` or `/workspace/out/chart.png`) into renderable URLs. */
+  resolveImageSrc?: (rawSrc: string) => string | null;
+}
+
+const MATH_SYMBOL_MAP: Record<string, string> = {
+  '\\approx': '≈',
+  '\\times': '×',
+  '\\cdot': '·',
+  '\\pm': '±',
+  '\\le': '≤',
+  '\\leq': '≤',
+  '\\ge': '≥',
+  '\\geq': '≥',
+  '\\neq': '≠',
+  '\\ne': '≠',
+  '\\to': '→',
+  '\\rightarrow': '→',
+  '\\leftarrow': '←',
+  '\\infty': '∞',
+  '\\alpha': 'α',
+  '\\beta': 'β',
+  '\\gamma': 'γ',
+  '\\delta': 'δ',
+  '\\Delta': 'Δ',
+  '\\mu': 'μ',
+  '\\sigma': 'σ',
+  '\\pi': 'π',
+  '\\lambda': 'λ',
+  '\\sum': '∑',
+  '\\prod': '∏',
+  '\\sqrt': '√',
+  '\\%': '%',
+};
+
+function looksLikeInlineMath(expr: string): boolean {
+  const s = expr.trim();
+  if (!s || s.length > 96) return false;
+  // Avoid matching prose currency ranges like "$0.50 to $1.20"
+  if (/^\d[\d,.]*(?:\s|$)/.test(s) && !/[\\^_=<>]/.test(s)) return false;
+  return /[\\^_=<>+\-*/]/.test(s) || /^[A-Za-z][A-Za-z0-9]?$/.test(s);
+}
+
+function renderInlineMathExpression(expr: string): ReactNode[] {
+  const cleaned = expr
+    .trim()
+    .replace(/\\text\{([^}]*)\}/g, '$1')
+    .replace(/\\(?:mathrm|mathbf|mathit)\{([^}]*)\}/g, '$1')
+    .replace(/\\[A-Za-z]+|\\%/g, (tok) => MATH_SYMBOL_MAP[tok] ?? tok);
+
+  const out: ReactNode[] = [];
+  const tokenRe = /\^\{([^}]+)\}|\^([A-Za-z0-9+-])|_\{([^}]+)\}|_([A-Za-z0-9+-])/g;
+  let last = 0;
+  let m: RegExpExecArray | null;
+  let k = 0;
+  while ((m = tokenRe.exec(cleaned)) !== null) {
+    if (m.index > last) out.push(cleaned.slice(last, m.index));
+    if (m[1] !== undefined || m[2] !== undefined) {
+      out.push(<sup key={`sup-${k++}`}>{m[1] ?? m[2]}</sup>);
+    } else if (m[3] !== undefined || m[4] !== undefined) {
+      out.push(<sub key={`sub-${k++}`}>{m[3] ?? m[4]}</sub>);
+    }
+    last = tokenRe.lastIndex;
+  }
+  if (last < cleaned.length) out.push(cleaned.slice(last));
+  return out;
+}
+
+function resolveMarkdownImageUrl(rawSrc: string, options?: MarkdownRenderOptions): string | null {
+  const trimmed = rawSrc.trim().replace(/^<|>$/g, '');
+  if (!trimmed) return null;
+  if (options?.resolveImageSrc) {
+    const resolved = options.resolveImageSrc(trimmed);
+    if (resolved) return resolved;
+  }
+  return isSafeHref(trimmed) ? trimmed : null;
+}
+
+function renderInlineMarkdown(text: string, options?: MarkdownRenderOptions): ReactNode[] {
   const nodes: ReactNode[] = [];
-  const re = /(`[^`]+`)|(\*\*[^*]+\*\*)|(__[^_]+__)|(~~[^~]+~~)|(\*[^*\n]+\*)|(\[([^\]]+)\]\(([^)]+)\))/g;
+  const re =
+    /(`[^`]+`)|(!\[([^\]]*)\]\(([^)]+)\))|(\*\*[^*]+\*\*)|(__[^_]+__)|(~~[^~]+~~)|(\*[^*\n]+\*)|(\[([^\]]+)\]\(([^)]+)\))|(\$([^$\n]+?)\$)/g;
   let last = 0;
   let m: RegExpExecArray | null;
   let key = 0;
@@ -315,24 +394,52 @@ function renderInlineMarkdown(text: string): ReactNode[] {
     }
     if (m[1]) {
       nodes.push(<code key={key++}>{m[1].slice(1, -1)}</code>);
-    } else if (m[2] || m[3]) {
-      const inner = (m[2] ?? m[3]).slice(2, -2);
-      nodes.push(<strong key={key++}>{inner}</strong>);
-    } else if (m[4]) {
-      nodes.push(<del key={key++}>{m[4].slice(2, -2)}</del>);
-    } else if (m[5]) {
-      nodes.push(<em key={key++}>{m[5].slice(1, -1)}</em>);
-    } else if (m[6]) {
-      const label = m[7];
-      const href = m[8];
+    } else if (m[2]) {
+      const alt = m[3] ?? '';
+      const rawSrc = m[4] ?? '';
+      const resolved = resolveMarkdownImageUrl(rawSrc, options);
+      if (resolved) {
+        nodes.push(
+          <img
+            key={key++}
+            className="hi0-md-img"
+            src={resolved}
+            alt={alt}
+            loading="lazy"
+          />,
+        );
+      } else if (alt) {
+        nodes.push(alt);
+      }
+    } else if (m[5] || m[6]) {
+      const inner = (m[5] ?? m[6]).slice(2, -2);
+      nodes.push(<strong key={key++}>{renderInlineMarkdown(inner, options)}</strong>);
+    } else if (m[7]) {
+      nodes.push(<del key={key++}>{renderInlineMarkdown(m[7].slice(2, -2), options)}</del>);
+    } else if (m[8]) {
+      nodes.push(<em key={key++}>{renderInlineMarkdown(m[8].slice(1, -1), options)}</em>);
+    } else if (m[9]) {
+      const label = m[10];
+      const href = m[11];
       if (isSafeHref(href)) {
         nodes.push(
           <a key={key++} href={href} target="_blank" rel="noreferrer noopener">
-            {label}
+            {renderInlineMarkdown(label, options)}
           </a>,
         );
       } else {
-        nodes.push(label);
+        nodes.push(renderInlineMarkdown(label, options));
+      }
+    } else if (m[12]) {
+      const expr = m[13] ?? '';
+      if (looksLikeInlineMath(expr)) {
+        nodes.push(
+          <span key={key++} className="hi0-md-math">
+            {renderInlineMathExpression(expr)}
+          </span>,
+        );
+      } else {
+        nodes.push(m[12]);
       }
     }
     last = re.lastIndex;
@@ -343,14 +450,18 @@ function renderInlineMarkdown(text: string): ReactNode[] {
   return nodes;
 }
 
-function renderEditorListGroup(group: MarkdownListGroup, key: number | string): ReactNode {
+function renderEditorListGroup(
+  group: MarkdownListGroup,
+  key: number | string,
+  options?: MarkdownRenderOptions,
+): ReactNode {
   if (group.ordered) {
     return (
       <ol key={key} start={group.start !== 1 ? group.start : undefined}>
         {group.items.map((item, idx) => (
           <li key={idx}>
-            {renderInlineMarkdown(item.rawText)}
-            {item.children ? renderEditorListGroup(item.children, `${key}-${idx}-c`) : null}
+            {renderInlineMarkdown(item.rawText, options)}
+            {item.children ? renderEditorListGroup(item.children, `${key}-${idx}-c`, options) : null}
           </li>
         ))}
       </ol>
@@ -371,15 +482,15 @@ function renderEditorListGroup(group: MarkdownListGroup, key: number | string): 
               >
                 {checked ? '✓' : ''}
               </StatusBadge>
-              <span>{renderInlineMarkdown(taskMatch[2])}</span>
-              {item.children ? renderEditorListGroup(item.children, `${key}-${idx}-c`) : null}
+              <span>{renderInlineMarkdown(taskMatch[2], options)}</span>
+              {item.children ? renderEditorListGroup(item.children, `${key}-${idx}-c`, options) : null}
             </li>
           );
         }
         return (
           <li key={idx}>
-            {renderInlineMarkdown(item.rawText)}
-            {item.children ? renderEditorListGroup(item.children, `${key}-${idx}-c`) : null}
+            {renderInlineMarkdown(item.rawText, options)}
+            {item.children ? renderEditorListGroup(item.children, `${key}-${idx}-c`, options) : null}
           </li>
         );
       })}
@@ -387,7 +498,12 @@ function renderEditorListGroup(group: MarkdownListGroup, key: number | string): 
   );
 }
 
-export function renderMarkdownDocument(source: string): ReactNode[] {
+const STANDALONE_MD_IMAGE_RE = /^!\[([^\]]*)\]\(([^)]+)\)$/;
+
+export function renderMarkdownDocument(
+  source: string,
+  options?: MarkdownRenderOptions,
+): ReactNode[] {
   const tokens = parseMarkdownBlocks(source);
   const blocks: ReactNode[] = [];
   let key = 0;
@@ -410,7 +526,7 @@ export function renderMarkdownDocument(source: string): ReactNode[] {
         blocks.push(<hr key={key++} />);
         break;
       case 'heading': {
-        const content = token.text ? renderInlineMarkdown(token.text) : '\u00A0';
+        const content = token.text ? renderInlineMarkdown(token.text, options) : '\u00A0';
         if (token.level === 1) blocks.push(<h1 key={key++}>{content}</h1>);
         else if (token.level === 2) blocks.push(<h2 key={key++}>{content}</h2>);
         else if (token.level === 3) blocks.push(<h3 key={key++}>{content}</h3>);
@@ -421,7 +537,7 @@ export function renderMarkdownDocument(source: string): ReactNode[] {
         blocks.push(
           <blockquote key={key++}>
             {token.lines.map((q, qIdx) => (
-              <p key={qIdx}>{renderInlineMarkdown(q)}</p>
+              <p key={qIdx}>{renderInlineMarkdown(q, options)}</p>
             ))}
           </blockquote>,
         );
@@ -433,7 +549,7 @@ export function renderMarkdownDocument(source: string): ReactNode[] {
               <thead>
                 <tr>
                   {token.headers.map((h, hIdx) => (
-                    <th key={hIdx}>{renderInlineMarkdown(h)}</th>
+                    <th key={hIdx}>{renderInlineMarkdown(h, options)}</th>
                   ))}
                 </tr>
               </thead>
@@ -441,7 +557,7 @@ export function renderMarkdownDocument(source: string): ReactNode[] {
                 {token.rows.map((row, rIdx) => (
                   <tr key={rIdx}>
                     {token.headers.map((_, cIdx) => (
-                      <td key={cIdx}>{renderInlineMarkdown(row[cIdx] ?? '')}</td>
+                      <td key={cIdx}>{renderInlineMarkdown(row[cIdx] ?? '', options)}</td>
                     ))}
                   </tr>
                 ))}
@@ -451,20 +567,36 @@ export function renderMarkdownDocument(source: string): ReactNode[] {
         );
         break;
       case 'list':
-        blocks.push(renderEditorListGroup(token.group, key++));
+        blocks.push(renderEditorListGroup(token.group, key++, options));
         break;
-      case 'paragraph':
+      case 'paragraph': {
+        const singleLine = token.lines.length === 1 ? token.lines[0]!.trim() : '';
+        const standaloneImg = singleLine ? STANDALONE_MD_IMAGE_RE.exec(singleLine) : null;
+        if (standaloneImg) {
+          const alt = standaloneImg[1] ?? '';
+          const resolved = resolveMarkdownImageUrl(standaloneImg[2] ?? '', options);
+          if (resolved) {
+            blocks.push(
+              <figure key={key++} className="hi0-md-figure">
+                <img className="hi0-md-img" src={resolved} alt={alt} loading="lazy" />
+                {alt ? <figcaption className="hi0-md-figcaption">{alt}</figcaption> : null}
+              </figure>,
+            );
+            break;
+          }
+        }
         blocks.push(
           <p key={key++}>
             {token.lines.map((pLine, pIdx) => (
               <span key={pIdx}>
-                {renderInlineMarkdown(pLine)}
+                {renderInlineMarkdown(pLine, options)}
                 {pIdx < token.lines.length - 1 ? <br /> : null}
               </span>
             ))}
           </p>,
         );
         break;
+      }
     }
   }
 

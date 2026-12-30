@@ -616,9 +616,30 @@
   background: var(--hi0-canvas);
 }
 
-.hi0-browser-win[data-spatial-stage='true'][data-canvas-fullscreen='true']
+/* Pass pointer events through the transparent outer gutter of single-card spatial stage
+ * so users can click exposed SystemWindows (Settings, Activity, Artifacts, Quick Look)
+ * sitting behind a focused Terminal/Browser card without accidentally minimizing it. */
+.hi0-browser-win[data-spatial-stage='true'][data-canvas-fullscreen='true']:has(> .hi0-browser-viewport[data-layout='single']) {
+  pointer-events: none;
+}
+
+.hi0-browser-win[data-spatial-stage='true'][data-canvas-fullscreen='true']:has(> .hi0-browser-viewport[data-layout='single'])
   > .hi0-browser-viewport[data-layout='single'] {
   background: transparent;
+  pointer-events: none;
+}
+
+.hi0-browser-win[data-spatial-stage='true'][data-canvas-fullscreen='true']:has(> .hi0-browser-viewport[data-layout='single'])
+  .hi0-browser-spatial-card,
+.hi0-browser-win[data-spatial-stage='true'][data-canvas-fullscreen='true']:has(> .hi0-browser-viewport[data-layout='single'])
+  .hi0-browser-live-slot[data-strip-interactive='true'],
+.hi0-browser-win[data-spatial-stage='true'][data-canvas-fullscreen='true']:has(> .hi0-browser-viewport[data-layout='single'])
+  .hi0-browser-navbar,
+.hi0-browser-win[data-spatial-stage='true'][data-canvas-fullscreen='true']:has(> .hi0-browser-viewport[data-layout='single'])
+  .hi0-browser-guide,
+.hi0-browser-win[data-spatial-stage='true'][data-canvas-fullscreen='true']:has(> .hi0-browser-viewport[data-layout='single'])
+  .hi0-browser-nav-error {
+  pointer-events: auto;
 }
 
 .hi0-browser-viewport[data-layout='overview'] {

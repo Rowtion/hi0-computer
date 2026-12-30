@@ -915,7 +915,7 @@ export function ManagedQueueScheduleView({
                 <div className="hi0-qs-field hi0-qs-datetime-field">
                   <Input
                     ref={schedRunAtRef}
-                    label={t('activity.queue.form.runAfterLabel')}
+                    label={t('activity.queue.form.runAtRequiredLabel')}
                     type="datetime-local"
                     className="hi0-qs-input"
                     value={schedRunAt}

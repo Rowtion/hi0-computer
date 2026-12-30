@@ -1,6 +1,8 @@
+import { execFileSync } from 'node:child_process';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
+import { win32 } from 'node:path';
 import { Readable, type Duplex } from 'node:stream';
 import tls from 'node:tls';
 import WebSocket, { type ClientOptions } from 'ws';
@@ -18,7 +20,206 @@ export interface RuntimeProxyConfig {
 
 export const DEFAULT_PROXY_BYPASS = 'localhost, 127.0.0.1, ::1';
 const PROXY_TEST_TIMEOUT_MS = 8_000;
+const DEFAULT_PROXY_CONNECT_TIMEOUT_MS = 15_000;
+const DEFAULT_PROXY_HEADERS_TIMEOUT_MS = 30_000;
 const DEFAULT_PROXY_TEST_TARGET_URL = 'https://www.gstatic.com/generate_204';
+const PROXY_REQUEST_SIGNAL = Symbol('proxyRequestSignal');
+
+function resolveTimeoutMs(value: number | undefined, fallback: number): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return Math.max(1, Math.round(value));
+  }
+  return fallback;
+}
+
+const WININET_INTERNET_SETTINGS_KEY =
+  'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
+const WININET_PROXY_CACHE_TTL_MS = 5_000;
+const WININET_REG_QUERY_TIMEOUT_MS = 1_500;
+
+export interface WindowsWinInetProxySettings {
+  proxyEnable: boolean;
+  proxyServer: string;
+  proxyOverride: string;
+}
+
+export interface WindowsWinInetReaderOverrides {
+  platform?: NodeJS.Platform;
+  readSettings?: (env: NodeJS.ProcessEnv) => WindowsWinInetProxySettings | null;
+  now?: () => number;
+  ttlMs?: number;
+}
+
+interface WinInetProxyCacheEntry {
+  settings: WindowsWinInetProxySettings | null;
+  expiresAt: number;
+}
+
+let winInetProxyCache: WinInetProxyCacheEntry | null = null;
+let winInetReaderOverrides: WindowsWinInetReaderOverrides | null = null;
+
+/**
+ * Overrides the Windows WinINET registry reader, platform check, clock, or cache TTL for unit tests.
+ * Pass `null` to restore production defaults. Always clears the cached WinINET entry.
+ */
+export function setWindowsWinInetProxyReaderForTests(
+  overrides: WindowsWinInetReaderOverrides | null,
+): void {
+  winInetReaderOverrides = overrides;
+  winInetProxyCache = null;
+}
+
+/**
+ * Parses `reg.exe query "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"`
+ * output into structured WinINET proxy settings.
+ */
+export function parseWindowsRegQueryOutput(stdout: string): WindowsWinInetProxySettings {
+  let proxyEnable = false;
+  let proxyServer = '';
+  let proxyOverride = '';
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const match = /^\s+(ProxyEnable|ProxyServer|ProxyOverride)\s+REG_(?:DWORD|SZ|EXPAND_SZ)\s*(.*)$/i.exec(
+      rawLine,
+    );
+    if (!match) continue;
+    const key = match[1]!.toLowerCase();
+    const value = (match[2] ?? '').trim();
+    if (key === 'proxyenable') {
+      const parsed = Number.parseInt(value, 0);
+      proxyEnable = Number.isFinite(parsed) && parsed !== 0;
+    } else if (key === 'proxyserver') {
+      proxyServer = value;
+    } else if (key === 'proxyoverride') {
+      proxyOverride = value;
+    }
+  }
+
+  return { proxyEnable, proxyServer, proxyOverride };
+}
+
+function readWindowsWinInetProxyFromRegistry(
+  env: NodeJS.ProcessEnv = process.env,
+): WindowsWinInetProxySettings | null {
+  const sysRoot = env.SystemRoot?.trim() || env.WINDIR?.trim() || 'C:\\Windows';
+  const regExe = win32.join(sysRoot, 'System32', 'reg.exe');
+  try {
+    const stdout = execFileSync(regExe, ['query', WININET_INTERNET_SETTINGS_KEY], {
+      encoding: 'utf8',
+      timeout: WININET_REG_QUERY_TIMEOUT_MS,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return parseWindowsRegQueryOutput(stdout);
+  } catch {
+    return null;
+  }
+}
+
+function getCachedWindowsWinInetProxySettings(
+  env: NodeJS.ProcessEnv = process.env,
+): WindowsWinInetProxySettings | null {
+  const effectivePlatform = winInetReaderOverrides?.platform ?? process.platform;
+  if (effectivePlatform !== 'win32') {
+    return null;
+  }
+  const now = winInetReaderOverrides?.now ?? Date.now;
+  const ttlMs = winInetReaderOverrides?.ttlMs ?? WININET_PROXY_CACHE_TTL_MS;
+  const currentTime = now();
+  if (winInetProxyCache && currentTime < winInetProxyCache.expiresAt) {
+    return winInetProxyCache.settings;
+  }
+  const reader = winInetReaderOverrides?.readSettings ?? readWindowsWinInetProxyFromRegistry;
+  let settings: WindowsWinInetProxySettings | null = null;
+  try {
+    settings = reader(env);
+  } catch {
+    settings = null;
+  }
+  winInetProxyCache = {
+    settings,
+    expiresAt: currentTime + Math.max(0, ttlMs),
+  };
+  return settings;
+}
+
+function hasActiveWindowsWinInetProxy(env: NodeJS.ProcessEnv = process.env): boolean {
+  const settings = getCachedWindowsWinInetProxySettings(env);
+  return Boolean(settings && settings.proxyEnable && settings.proxyServer.trim());
+}
+
+/**
+ * Translates Windows WinINET `ProxyOverride` rules (semicolon-separated, with optional scheme
+ * prefixes and `<local>`) into a comma-separated bypass list compatible with `isNoProxyMatch`.
+ */
+export function translateWindowsProxyOverride(proxyOverrideRaw?: string | null): string {
+  if (!proxyOverrideRaw || !proxyOverrideRaw.trim()) return '';
+  const entries: string[] = [];
+  for (const rawPart of proxyOverrideRaw.split(/[;,]/)) {
+    let part = rawPart.trim();
+    if (!part) continue;
+    if (part.toLowerCase() === '<local>') {
+      entries.push('<local>');
+      continue;
+    }
+    part = part.replace(/^(?:https?|wss?|ftp):\/\//i, '');
+    part = part.replace(/\/\*?$/, '').trim();
+    if (part) {
+      entries.push(part);
+    }
+  }
+  return entries.join(',');
+}
+
+function parseHttpOrHttpsProxyUrl(rawProxy: string): string | null {
+  const trimmed = rawProxy.trim();
+  if (!trimmed) return null;
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+  let proxyParsed: URL;
+  try {
+    proxyParsed = new URL(withScheme);
+  } catch {
+    return null;
+  }
+  if (
+    (proxyParsed.protocol !== 'http:' && proxyParsed.protocol !== 'https:') ||
+    !proxyParsed.hostname
+  ) {
+    return null;
+  }
+  return proxyParsed.toString();
+}
+
+function parseWindowsProxyServerForScheme(
+  proxyServerRaw: string,
+  isSecure: boolean,
+): string | null {
+  const trimmed = proxyServerRaw.trim();
+  if (!trimmed) return null;
+
+  const parts = trimmed
+    .split(';')
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  if (parts.length === 0) return null;
+
+  const isPerScheme = parts.some((part) => /^[a-z][a-z0-9+.-]*=/i.test(part));
+  if (isPerScheme) {
+    const targetScheme = isSecure ? 'https' : 'http';
+    for (const part of parts) {
+      const eqIdx = part.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const scheme = part.slice(0, eqIdx).trim().toLowerCase();
+      const endpoint = part.slice(eqIdx + 1).trim();
+      if (scheme === targetScheme && endpoint) {
+        return parseHttpOrHttpsProxyUrl(endpoint);
+      }
+    }
+    return null;
+  }
+
+  return parseHttpOrHttpsProxyUrl(parts[0]!);
+}
 
 type ProxyTestErrorCategory =
   | 'invalid_url'
@@ -106,6 +307,7 @@ export function setRuntimeProxyConfig(config: RuntimeProxyConfig): void {
     next.bypass !== activeRuntimeProxyConfig.bypass;
   activeRuntimeProxyConfig = next;
   if (changed) {
+    winInetProxyCache = null;
     clearPooledProxyAgents();
   }
 }
@@ -200,10 +402,17 @@ function normalizeHostname(raw: string): string {
   return trimmed;
 }
 
+function matchWildcardHost(targetHost: string, pattern: string): boolean {
+  const collapsed = pattern.replace(/\*+/g, '*');
+  const escaped = collapsed.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+  return new RegExp(`^${escaped}$`, 'i').test(targetHost);
+}
+
 /**
  * Returns true if `hostname` (and optional `port`) matches a `NO_PROXY` / `no_proxy` rule list.
- * Supports `*`, exact hostnames, leading-dot suffixes (`.example.com`), domain suffixes
- * (`example.com` matching `sub.example.com`), and optional `:port` qualifiers.
+ * Supports `*`, `<local>`, exact hostnames, leading-dot suffixes (`.example.com`), domain suffixes
+ * (`example.com` matching `sub.example.com`), wildcard patterns (`127.*`, `*.corp.local`),
+ * and optional `:port` qualifiers.
  */
 export function isNoProxyMatch(
   hostname: string,
@@ -218,6 +427,17 @@ export function isNoProxyMatch(
     const entry = rawEntry.trim();
     if (!entry) continue;
     if (entry === '*') return true;
+    if (entry.toLowerCase() === '<local>') {
+      if (
+        targetHost === 'localhost' ||
+        targetHost === '127.0.0.1' ||
+        targetHost === '::1' ||
+        (!targetHost.includes('.') && !targetHost.includes(':'))
+      ) {
+        return true;
+      }
+      continue;
+    }
 
     let ruleHost = entry;
     let rulePort: string | null = null;
@@ -248,11 +468,16 @@ export function isNoProxyMatch(
 
     const rawNormalizedRule = normalizeHostname(ruleHost);
     if (!rawNormalizedRule) continue;
-    const normalizedRule = rawNormalizedRule.startsWith('*.')
-      ? rawNormalizedRule.slice(1)
-      : rawNormalizedRule;
+    const normalizedRule =
+      rawNormalizedRule.startsWith('*.') && !rawNormalizedRule.slice(2).includes('*')
+        ? rawNormalizedRule.slice(1)
+        : rawNormalizedRule;
 
-    if (normalizedRule.startsWith('.')) {
+    if (normalizedRule.includes('*')) {
+      if (matchWildcardHost(targetHost, normalizedRule)) {
+        return true;
+      }
+    } else if (normalizedRule.startsWith('.')) {
       const suffix = normalizedRule.slice(1);
       if (targetHost === suffix || targetHost.endsWith(normalizedRule)) {
         return true;
@@ -326,18 +551,42 @@ export function resolveProxyUrlForTarget(
   const trimmedProxy = isSecure
     ? firstNonEmptyEnv(env.HTTPS_PROXY, env.https_proxy, env.ALL_PROXY, env.all_proxy)
     : firstNonEmptyEnv(env.HTTP_PROXY, env.http_proxy, env.ALL_PROXY, env.all_proxy);
-  if (!trimmedProxy) return null;
+  if (trimmedProxy) {
+    let proxyParsed: URL;
+    try {
+      proxyParsed = new URL(trimmedProxy);
+    } catch {
+      return null;
+    }
+    if (proxyParsed.protocol !== 'http:' && proxyParsed.protocol !== 'https:') {
+      return null;
+    }
+    return proxyParsed.toString();
+  }
 
-  let proxyParsed: URL;
-  try {
-    proxyParsed = new URL(trimmedProxy);
-  } catch {
+  const hasAnyEnvProxy = Boolean(
+    firstNonEmptyEnv(
+      env.HTTPS_PROXY,
+      env.https_proxy,
+      env.HTTP_PROXY,
+      env.http_proxy,
+      env.ALL_PROXY,
+      env.all_proxy,
+    ),
+  );
+  if (hasAnyEnvProxy) {
     return null;
   }
-  if (proxyParsed.protocol !== 'http:' && proxyParsed.protocol !== 'https:') {
+
+  const winInet = getCachedWindowsWinInetProxySettings(env);
+  if (!winInet || !winInet.proxyEnable || !winInet.proxyServer) {
     return null;
   }
-  return proxyParsed.toString();
+  const translatedOverride = translateWindowsProxyOverride(winInet.proxyOverride);
+  if (translatedOverride && isNoProxyMatch(parsed.hostname, effectivePort, translatedOverride)) {
+    return null;
+  }
+  return parseWindowsProxyServerForScheme(winInet.proxyServer, isSecure);
 }
 
 function buildProxyAuthHeader(proxyUrl: URL): string | null {
@@ -445,7 +694,11 @@ function incomingMessageToResponse(
 async function resolveBodyBuffer(
   input: string | URL | Request,
   init?: RequestInit,
+  signal?: AbortSignal | null,
 ): Promise<Buffer | null> {
+  if (signal?.aborted) {
+    throw createAbortError(signal);
+  }
   const body = init?.body ?? (typeof Request !== 'undefined' && input instanceof Request ? input.body : null);
   if (body == null) return null;
   if (typeof body === 'string') return Buffer.from(body, 'utf8');
@@ -454,9 +707,83 @@ async function resolveBodyBuffer(
   if (ArrayBuffer.isView(body)) {
     return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
   }
+
+  if (typeof ReadableStream !== 'undefined' && body instanceof ReadableStream) {
+    const reader = body.getReader();
+    const chunks: Uint8Array[] = [];
+    let abortReject: ((err: Error) => void) | null = null;
+    const onAbort = () => {
+      const err = createAbortError(signal);
+      void reader.cancel(err).catch(() => undefined);
+      abortReject?.(err);
+    };
+    const abortPromise = signal
+      ? new Promise<never>((_resolve, reject) => {
+          abortReject = reject;
+          if (signal.aborted) {
+            onAbort();
+          } else {
+            signal.addEventListener('abort', onAbort, { once: true });
+          }
+        })
+      : null;
+
+    try {
+      while (true) {
+        if (signal?.aborted) {
+          throw createAbortError(signal);
+        }
+        const result = abortPromise
+          ? await Promise.race([reader.read(), abortPromise])
+          : await reader.read();
+        if (result.done) break;
+        if (result.value) {
+          chunks.push(
+            result.value instanceof Uint8Array
+              ? result.value
+              : new Uint8Array(result.value as ArrayBufferLike),
+          );
+        }
+      }
+      return Buffer.concat(chunks);
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore if stream is already errored/cancelled
+      }
+    }
+  }
+
   const res = new Response(body as ConstructorParameters<typeof Response>[0]);
-  const ab = await res.arrayBuffer();
-  return Buffer.from(ab);
+  if (!signal) {
+    const ab = await res.arrayBuffer();
+    return Buffer.from(ab);
+  }
+
+  let onAbort: (() => void) | null = null;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    onAbort = () => {
+      const err = createAbortError(signal);
+      void res.body?.cancel(err).catch(() => undefined);
+      reject(err);
+    };
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+
+  try {
+    const ab = await Promise.race([res.arrayBuffer(), abortPromise]);
+    return Buffer.from(ab);
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
 }
 
 function createAbortError(signal?: AbortSignal | null): Error {
@@ -477,8 +804,13 @@ async function openProxyConnectTunnel(params: {
   proxyUrl: URL;
   signal?: AbortSignal | null;
   tlsOptions?: tls.ConnectionOptions;
+  connectTimeoutMs?: number;
 }): Promise<net.Socket> {
   const { targetUrl, proxyUrl, signal, tlsOptions } = params;
+  const connectTimeoutMs = resolveTimeoutMs(
+    params.connectTimeoutMs,
+    DEFAULT_PROXY_CONNECT_TIMEOUT_MS,
+  );
   if (signal?.aborted) {
     throw createAbortError(signal);
   }
@@ -521,15 +853,33 @@ async function openProxyConnectTunnel(params: {
       ...(proxyUrl.protocol === 'https:' ? tlsOptions : undefined),
     });
 
+    const connectTimer = setTimeout(() => {
+      if (connectSettled) return;
+      connectSettled = true;
+      const err = new ProxyConnectError(
+        redactProxyCredentials(
+          `Proxy CONNECT to ${connectAuthority} via ${proxyUrl.hostname}:${proxyPort} timed out after ${connectTimeoutMs} ms. Check ${proxyEnvLabel} / NO_PROXY settings.`,
+        ),
+        { errorCode: 'ETIMEDOUT' },
+      );
+      connectReq.socket?.destroy(err);
+      connectReq.destroy(err);
+      cleanup();
+      rejectSocket(err);
+    }, connectTimeoutMs);
+    connectTimer.unref?.();
+
     const onAbort = () => {
       if (connectSettled) return;
       connectSettled = true;
       const err = createAbortError(signal);
+      connectReq.socket?.destroy(err);
       connectReq.destroy(err);
       cleanup();
       rejectSocket(err);
     };
     const cleanup = () => {
+      clearTimeout(connectTimer);
       signal?.removeEventListener('abort', onAbort);
     };
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -551,7 +901,9 @@ async function openProxyConnectTunnel(params: {
             : `Check ${proxyEnvLabel} and NO_PROXY settings.`;
         rejectSocket(
           new ProxyConnectError(
-            `Proxy CONNECT to ${connectAuthority} via ${proxyUrl.hostname}:${proxyPort} failed (HTTP ${connectRes.statusCode ?? 0}). ${hint}`,
+            redactProxyCredentials(
+              `Proxy CONNECT to ${connectAuthority} via ${proxyUrl.hostname}:${proxyPort} failed (HTTP ${connectRes.statusCode ?? 0}). ${hint}`,
+            ),
             { statusCode: connectRes.statusCode ?? 0 },
           ),
         );
@@ -571,7 +923,9 @@ async function openProxyConnectTunnel(params: {
       const errCode = (err as NodeJS.ErrnoException).code;
       rejectSocket(
         new ProxyConnectError(
-          `Proxy CONNECT via ${proxyUrl.hostname}:${proxyPort} failed: ${redactProxyCredentials(err.message)}. Check ${proxyEnvLabel} / NO_PROXY settings.`,
+          redactProxyCredentials(
+            `Proxy CONNECT via ${proxyUrl.hostname}:${proxyPort} failed: ${err.message}. Check ${proxyEnvLabel} / NO_PROXY settings.`,
+          ),
           { errorCode: errCode },
         ),
       );
@@ -587,12 +941,16 @@ async function openProxyConnectTunnel(params: {
   if (tunnelState.error) {
     tunneledSocket.destroy();
     throw new Error(
-      `Proxy CONNECT tunnel to ${connectAuthority} via ${proxyUrl.hostname}:${proxyPort} failed: ${tunnelState.error.message}. Check ${proxyEnvLabel} / NO_PROXY settings.`,
+      redactProxyCredentials(
+        `Proxy CONNECT tunnel to ${connectAuthority} via ${proxyUrl.hostname}:${proxyPort} failed: ${tunnelState.error.message}. Check ${proxyEnvLabel} / NO_PROXY settings.`,
+      ),
     );
   }
   if (tunneledSocket.destroyed) {
     throw new Error(
-      `Proxy CONNECT tunnel to ${connectAuthority} via ${proxyUrl.hostname}:${proxyPort} closed before handshake. Check ${proxyEnvLabel} / NO_PROXY settings.`,
+      redactProxyCredentials(
+        `Proxy CONNECT tunnel to ${connectAuthority} via ${proxyUrl.hostname}:${proxyPort} closed before handshake. Check ${proxyEnvLabel} / NO_PROXY settings.`,
+      ),
     );
   }
 
@@ -605,6 +963,20 @@ const PROXY_MAX_SOCKETS_PER_ORIGIN = 16;
 const PROXY_MAX_FREE_SOCKETS_PER_ORIGIN = 6;
 const PROXY_IDLE_SOCKET_TIMEOUT_MS = 45_000;
 
+type ProxyClientRequestArgs = http.ClientRequestArgs & {
+  [PROXY_REQUEST_SIGNAL]?: AbortSignal | null;
+};
+
+function getAgentBusySocketCount(agent: http.Agent): number {
+  let count = 0;
+  for (const list of Object.values(agent.sockets)) {
+    if (Array.isArray(list)) {
+      count += list.length;
+    }
+  }
+  return count;
+}
+
 function getOrCreatePooledProxyAgent(
   pool: Map<string, http.Agent>,
   params: {
@@ -612,6 +984,7 @@ function getOrCreatePooledProxyAgent(
     targetUrl: URL;
     cleanTargetHost: string;
     tlsOptions?: tls.ConnectionOptions;
+    connectTimeoutMs?: number;
   },
 ): http.Agent {
   const authKey =
@@ -649,21 +1022,162 @@ function getOrCreatePooledProxyAgent(
     scheduling: 'lifo',
   });
 
-  // Override `createConnection` to establish a TLS-over-HTTP-CONNECT tunnel on demand.
-  // Idle sockets are reused across subsequent requests to the same (proxy, target) origin.
+  const activeAbortControllers = new Set<AbortController>();
+  const activeSockets = new Set<Duplex>();
+  let pendingConnects = 0;
+  let destroyed = false;
+
+  interface WaitingRequestEntry {
+    req: http.ClientRequest;
+    options: ProxyClientRequestArgs;
+    reqSignal?: AbortSignal | null;
+    detach: () => void;
+  }
+  const waitingRequests: WaitingRequestEntry[] = [];
+
   const customAgent = agent as unknown as {
+    addRequest: (req: http.ClientRequest, options: ProxyClientRequestArgs) => void;
     createConnection: (
-      options: http.ClientRequestArgs,
+      options: ProxyClientRequestArgs,
       callback?: (err: Error | null, socket?: net.Socket) => void,
     ) => net.Socket | undefined;
   };
-  customAgent.createConnection = (_reqOpts, callback) => {
+  const baseAddRequest = customAgent.addRequest.bind(agent);
+  const baseDestroy = agent.destroy.bind(agent);
+
+  const drainWaitingRequests = () => {
+    if (destroyed) return;
+    while (
+      waitingRequests.length > 0 &&
+      pendingConnects + getAgentBusySocketCount(agent) < PROXY_MAX_SOCKETS_PER_ORIGIN
+    ) {
+      const next = waitingRequests.shift();
+      if (!next) break;
+      next.detach();
+      if (next.req.destroyed || next.reqSignal?.aborted) {
+        continue;
+      }
+      baseAddRequest(next.req, next.options);
+    }
+  };
+
+  agent.on('free', () => {
+    drainWaitingRequests();
+  });
+
+  agent.destroy = () => {
+    destroyed = true;
+    for (const ctrl of activeAbortControllers) {
+      ctrl.abort();
+    }
+    activeAbortControllers.clear();
+    for (const sock of activeSockets) {
+      sock.destroy();
+    }
+    activeSockets.clear();
+    const queued = waitingRequests.splice(0, waitingRequests.length);
+    for (const entry of queued) {
+      entry.detach();
+      if (!entry.req.destroyed) {
+        entry.req.destroy(createAbortError(entry.reqSignal));
+      }
+    }
+    baseDestroy();
+  };
+
+  customAgent.addRequest = (req, options) => {
+    const reqSignal = options?.[PROXY_REQUEST_SIGNAL];
+    if (destroyed || reqSignal?.aborted) {
+      req.destroy(createAbortError(reqSignal));
+      return;
+    }
+
+    if (pendingConnects + getAgentBusySocketCount(agent) >= PROXY_MAX_SOCKETS_PER_ORIGIN) {
+      const entry: WaitingRequestEntry = {
+        req,
+        options,
+        reqSignal,
+        detach: () => {},
+      };
+      const removeEntry = () => {
+        const idx = waitingRequests.indexOf(entry);
+        if (idx !== -1) {
+          waitingRequests.splice(idx, 1);
+        }
+        entry.detach();
+      };
+      const onReqAbort = () => {
+        removeEntry();
+        if (!req.destroyed) {
+          req.destroy(createAbortError(reqSignal));
+        }
+      };
+      entry.detach = () => {
+        reqSignal?.removeEventListener('abort', onReqAbort);
+        req.off('close', removeEntry);
+        req.off('error', removeEntry);
+      };
+      reqSignal?.addEventListener('abort', onReqAbort, { once: true });
+      req.once('close', removeEntry);
+      req.once('error', removeEntry);
+      waitingRequests.push(entry);
+      return;
+    }
+
+    baseAddRequest(req, options);
+  };
+
+  // Override `createConnection` to establish a TLS-over-HTTP-CONNECT tunnel on demand.
+  // Idle sockets are reused across subsequent requests to the same (proxy, target) origin.
+  customAgent.createConnection = (reqOpts, callback) => {
+    const reqSignal = reqOpts?.[PROXY_REQUEST_SIGNAL];
+    if (destroyed || reqSignal?.aborted) {
+      callback?.(createAbortError(reqSignal), undefined);
+      return undefined;
+    }
+
+    const connectAbort = new AbortController();
+    activeAbortControllers.add(connectAbort);
+    const onReqAbort = () => {
+      connectAbort.abort(reqSignal?.reason);
+    };
+    if (reqSignal) {
+      if (reqSignal.aborted) {
+        onReqAbort();
+      } else {
+        reqSignal.addEventListener('abort', onReqAbort, { once: true });
+      }
+    }
+    const detachReqSignal = () => {
+      reqSignal?.removeEventListener('abort', onReqAbort);
+    };
+
+    pendingConnects += 1;
     void openProxyConnectTunnel({
       targetUrl: params.targetUrl,
       proxyUrl: params.proxyUrl,
+      signal: connectAbort.signal,
       tlsOptions: params.tlsOptions,
+      connectTimeoutMs: params.connectTimeoutMs,
     }).then(
       (tunneledSocket) => {
+        pendingConnects = Math.max(0, pendingConnects - 1);
+        activeAbortControllers.delete(connectAbort);
+        detachReqSignal();
+
+        if (destroyed || connectAbort.signal.aborted || reqSignal?.aborted) {
+          tunneledSocket.on('error', () => {});
+          tunneledSocket.destroy();
+          callback?.(createAbortError(reqSignal ?? connectAbort.signal), undefined);
+          drainWaitingRequests();
+          return;
+        }
+
+        activeSockets.add(tunneledSocket);
+        tunneledSocket.once('close', () => {
+          activeSockets.delete(tunneledSocket);
+        });
+
         const tlsSocket = tls.connect({
           socket: tunneledSocket,
           host: params.cleanTargetHost,
@@ -672,11 +1186,14 @@ function getOrCreatePooledProxyAgent(
             : undefined),
           ...params.tlsOptions,
         });
+        activeSockets.add(tlsSocket);
         tlsSocket.on('error', () => {});
         tlsSocket.once('close', () => {
+          activeSockets.delete(tlsSocket);
           if (!tunneledSocket.destroyed) {
             tunneledSocket.destroy();
           }
+          drainWaitingRequests();
         });
         tlsSocket.on('free', () => {
           tlsSocket.unref?.();
@@ -687,7 +1204,11 @@ function getOrCreatePooledProxyAgent(
         callback?.(null, tlsSocket);
       },
       (err) => {
+        pendingConnects = Math.max(0, pendingConnects - 1);
+        activeAbortControllers.delete(connectAbort);
+        detachReqSignal();
         callback?.(err instanceof Error ? err : new Error(String(err)), undefined);
+        drainWaitingRequests();
       },
     );
     return undefined;
@@ -706,8 +1227,18 @@ async function sendSingleProxiedRequest(params: {
   signal?: AbortSignal | null;
   tlsOptions?: tls.ConnectionOptions;
   agentPool?: Map<string, http.Agent>;
+  connectTimeoutMs?: number;
+  headersTimeoutMs?: number;
 }): Promise<Response> {
   const { targetUrl, proxyUrl, method, headers, body, signal, tlsOptions, agentPool } = params;
+  const connectTimeoutMs = resolveTimeoutMs(
+    params.connectTimeoutMs,
+    DEFAULT_PROXY_CONNECT_TIMEOUT_MS,
+  );
+  const headersTimeoutMs = resolveTimeoutMs(
+    params.headersTimeoutMs,
+    DEFAULT_PROXY_HEADERS_TIMEOUT_MS,
+  );
   if (signal?.aborted) {
     throw createAbortError(signal);
   }
@@ -737,6 +1268,21 @@ async function sendSingleProxiedRequest(params: {
 
       const transport = proxyUrl.protocol === 'https:' ? https : http;
       let settled = false;
+      let connectTimer: ReturnType<typeof setTimeout> | null = null;
+      let headersTimer: ReturnType<typeof setTimeout> | null = null;
+      const clearConnectTimer = () => {
+        if (connectTimer) {
+          clearTimeout(connectTimer);
+          connectTimer = null;
+        }
+      };
+      const clearHeadersTimer = () => {
+        if (headersTimer) {
+          clearTimeout(headersTimer);
+          headersTimer = null;
+        }
+      };
+
       const req = transport.request(
         {
           agent: false,
@@ -762,15 +1308,64 @@ async function sendSingleProxiedRequest(params: {
         },
       );
 
+      connectTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        const err = new ProxyConnectError(
+          redactProxyCredentials(
+            `Proxy connection to ${proxyUrl.hostname}:${proxyPort} timed out after ${connectTimeoutMs} ms. Check HTTP_PROXY / NO_PROXY settings.`,
+          ),
+          { errorCode: 'ETIMEDOUT' },
+        );
+        req.socket?.destroy(err);
+        req.destroy(err);
+        cleanup();
+        rejectPromise(err);
+      }, connectTimeoutMs);
+      connectTimer.unref?.();
+
+      headersTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        const err = new ProxyConnectError(
+          redactProxyCredentials(
+            `Proxy response headers via ${proxyUrl.hostname}:${proxyPort} timed out after ${headersTimeoutMs} ms. Check HTTP_PROXY / NO_PROXY settings.`,
+          ),
+          { errorCode: 'ETIMEDOUT' },
+        );
+        req.socket?.destroy(err);
+        req.destroy(err);
+        cleanup();
+        rejectPromise(err);
+      }, headersTimeoutMs);
+      headersTimer.unref?.();
+
+      req.on('socket', (sock) => {
+        if (proxyUrl.protocol === 'https:') {
+          if ((sock as tls.TLSSocket).authorized || !sock.connecting) {
+            clearConnectTimer();
+          } else {
+            sock.once('secureConnect', clearConnectTimer);
+          }
+        } else if (!sock.connecting) {
+          clearConnectTimer();
+        } else {
+          sock.once('connect', clearConnectTimer);
+        }
+      });
+
       const onAbort = () => {
         if (settled) return;
         settled = true;
         const err = createAbortError(signal);
+        req.socket?.destroy(err);
         req.destroy(err);
         cleanup();
         rejectPromise(err);
       };
       const cleanup = () => {
+        clearConnectTimer();
+        clearHeadersTimer();
         signal?.removeEventListener('abort', onAbort);
       };
       signal?.addEventListener('abort', onAbort, { once: true });
@@ -782,7 +1377,9 @@ async function sendSingleProxiedRequest(params: {
         const errCode = (err as NodeJS.ErrnoException).code;
         rejectPromise(
           new ProxyConnectError(
-            `Proxy request via ${proxyUrl.hostname}:${proxyPort} failed: ${redactProxyCredentials(err.message)}. Check HTTP_PROXY / NO_PROXY settings.`,
+            redactProxyCredentials(
+              `Proxy request via ${proxyUrl.hostname}:${proxyPort} failed: ${err.message}. Check HTTP_PROXY / NO_PROXY settings.`,
+            ),
             { errorCode: errCode },
           ),
         );
@@ -804,6 +1401,7 @@ async function sendSingleProxiedRequest(params: {
         targetUrl,
         cleanTargetHost,
         tlsOptions,
+        connectTimeoutMs,
       })
     : null;
 
@@ -817,30 +1415,57 @@ async function sendSingleProxiedRequest(params: {
         reqHeaders['content-length'] = String(body.byteLength);
       }
 
+      const requestAbort = new AbortController();
       let settled = false;
-      const req = http.request(
-        {
-          agent: pooledAgent,
-          host: cleanTargetHost,
-          port: targetPort,
-          method,
-          path: `${targetUrl.pathname}${targetUrl.search}`,
-          headers: reqHeaders,
-        },
-        (res) => {
-          if (settled) {
-            res.destroy();
-            return;
-          }
-          settled = true;
-          cleanup();
-          resolvePromise(
-            incomingMessageToResponse(res, method, targetUrl.toString(), signal, (err) => {
-              req.destroy(err);
-            }),
-          );
-        },
-      );
+      let headersTimer: ReturnType<typeof setTimeout> | null = null;
+      const clearHeadersTimer = () => {
+        if (headersTimer) {
+          clearTimeout(headersTimer);
+          headersTimer = null;
+        }
+      };
+
+      const reqOptions: ProxyClientRequestArgs = {
+        agent: pooledAgent,
+        host: cleanTargetHost,
+        port: targetPort,
+        method,
+        path: `${targetUrl.pathname}${targetUrl.search}`,
+        headers: reqHeaders,
+        [PROXY_REQUEST_SIGNAL]: requestAbort.signal,
+      };
+
+      const req = http.request(reqOptions, (res) => {
+        if (settled) {
+          res.destroy();
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolvePromise(
+          incomingMessageToResponse(res, method, targetUrl.toString(), signal, (err) => {
+            requestAbort.abort(err);
+            req.destroy(err);
+          }),
+        );
+      });
+
+      headersTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        const err = new ProxyConnectError(
+          redactProxyCredentials(
+            `Proxy response headers via ${proxyUrl.hostname}:${proxyPort} timed out after ${headersTimeoutMs} ms. Check HTTPS_PROXY / NO_PROXY settings.`,
+          ),
+          { errorCode: 'ETIMEDOUT' },
+        );
+        requestAbort.abort(err);
+        req.socket?.destroy(err);
+        req.destroy(err);
+        cleanup();
+        rejectPromise(err);
+      }, headersTimeoutMs);
+      headersTimer.unref?.();
 
       req.on('socket', (sock) => {
         sock.ref?.();
@@ -850,11 +1475,14 @@ async function sendSingleProxiedRequest(params: {
         if (settled) return;
         settled = true;
         const err = createAbortError(signal);
+        requestAbort.abort(err);
+        req.socket?.destroy(err);
         req.destroy(err);
         cleanup();
         rejectPromise(err);
       };
       const cleanup = () => {
+        clearHeadersTimer();
         signal?.removeEventListener('abort', onAbort);
       };
       signal?.addEventListener('abort', onAbort, { once: true });
@@ -863,7 +1491,18 @@ async function sendSingleProxiedRequest(params: {
         if (settled) return;
         settled = true;
         cleanup();
-        rejectPromise(err);
+        if (err instanceof ProxyConnectError) {
+          rejectPromise(err);
+          return;
+        }
+        const safeErr =
+          err instanceof Error && err.name === 'AbortError'
+            ? err
+            : new ProxyConnectError(
+                redactProxyCredentials(err instanceof Error ? err.message : String(err)),
+                { errorCode: (err as NodeJS.ErrnoException)?.code },
+              );
+        rejectPromise(safeErr);
       });
 
       if (body) {
@@ -878,6 +1517,7 @@ async function sendSingleProxiedRequest(params: {
     proxyUrl,
     signal,
     tlsOptions,
+    connectTimeoutMs,
   });
 
   return await new Promise<Response>((resolvePromise, rejectPromise) => {
@@ -904,6 +1544,13 @@ async function sendSingleProxiedRequest(params: {
     };
 
     let settled = false;
+    let headersTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearHeadersTimer = () => {
+      if (headersTimer) {
+        clearTimeout(headersTimer);
+        headersTimer = null;
+      }
+    };
     const req = http.request(
       {
         agent: tunnelAgent,
@@ -930,6 +1577,23 @@ async function sendSingleProxiedRequest(params: {
       },
     );
 
+    headersTimer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      const err = new ProxyConnectError(
+        redactProxyCredentials(
+          `Proxy response headers via ${proxyUrl.hostname}:${proxyPort} timed out after ${headersTimeoutMs} ms. Check HTTPS_PROXY / NO_PROXY settings.`,
+        ),
+        { errorCode: 'ETIMEDOUT' },
+      );
+      req.destroy(err);
+      createdTlsSocket?.destroy(err);
+      tunneledSocket.destroy(err);
+      cleanup();
+      rejectPromise(err);
+    }, headersTimeoutMs);
+    headersTimer.unref?.();
+
     const onAbort = () => {
       if (settled) return;
       settled = true;
@@ -941,6 +1605,7 @@ async function sendSingleProxiedRequest(params: {
       rejectPromise(err);
     };
     const cleanup = () => {
+      clearHeadersTimer();
       signal?.removeEventListener('abort', onAbort);
     };
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -968,6 +1633,10 @@ interface CreateProxyAwareFetchOptions {
   tlsOptions?: tls.ConnectionOptions;
   /** Optional runtime proxy config override (defaults to live runtime proxy config when `env` is omitted). */
   runtimeConfig?: RuntimeProxyConfig | (() => RuntimeProxyConfig);
+  /** Optional timeout (ms) for establishing proxy connections and CONNECT tunnels. */
+  connectTimeoutMs?: number;
+  /** Optional timeout (ms) for receiving initial HTTP response headers via proxy. */
+  headersTimeoutMs?: number;
 }
 
 /**
@@ -1015,7 +1684,7 @@ export function createProxyAwareFetch(
               env.ALL_PROXY,
               env.all_proxy,
             ),
-          );
+          ) || hasActiveWindowsWinInetProxy(env);
     if (!hasPotentialProxy) {
       return baseFetch(input, init);
     }
@@ -1030,9 +1699,57 @@ export function createProxyAwareFetch(
       (typeof Request !== 'undefined' && input instanceof Request ? input.method : 'GET')
     ).toUpperCase();
     let currentHeaders = collectRequestHeaders(input, init);
-    let currentBody = await resolveBodyBuffer(input, init);
+    let currentBody: Buffer | null = null;
+    let bodyResolved = false;
+    let startHop = 0;
 
-    for (let hop = 0; hop <= MAX_FOLLOW_REDIRECTS; hop += 1) {
+    if (!initialProxy) {
+      // Fast-path bypassed NO_PROXY requests directly through baseFetch with redirect: 'manual'
+      // so streaming bodies are not buffered in memory unless a body-preserving redirect occurs.
+      const firstHopInit: RequestInit = init
+        ? { ...init, redirect: 'manual' }
+        : { redirect: 'manual' };
+      const firstResponse = await baseFetch(input, firstHopInit);
+      if (!REDIRECT_STATUSES.has(firstResponse.status)) {
+        return firstResponse;
+      }
+      const location = firstResponse.headers.get('location');
+      if (!location) {
+        return firstResponse;
+      }
+      await firstResponse.body?.cancel().catch(() => undefined);
+
+      const nextUrl = new URL(location, currentUrl);
+      if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
+        throw new Error(`Disallowed redirect scheme: ${nextUrl.protocol}`);
+      }
+      if (currentUrl.protocol === 'https:' && nextUrl.protocol !== 'https:') {
+        throw new Error('Disallowed HTTPS to HTTP redirect downgrade');
+      }
+      if (nextUrl.origin !== currentUrl.origin) {
+        delete currentHeaders.authorization;
+        delete currentHeaders.cookie;
+      }
+      if (
+        firstResponse.status === 303 ||
+        ((firstResponse.status === 301 || firstResponse.status === 302) && currentMethod === 'POST')
+      ) {
+        currentMethod = 'GET';
+        currentBody = null;
+        bodyResolved = true;
+        delete currentHeaders['content-length'];
+        delete currentHeaders['content-type'];
+      }
+      currentUrl = nextUrl;
+      startHop = 1;
+    }
+
+    if (!bodyResolved) {
+      currentBody = await resolveBodyBuffer(input, init, signal);
+      bodyResolved = true;
+    }
+
+    for (let hop = startHop; hop <= MAX_FOLLOW_REDIRECTS; hop += 1) {
       const proxyStr = resolveProxyUrlForTarget(currentUrl, env, effectiveConfig);
       const response = proxyStr
         ? await sendSingleProxiedRequest({
@@ -1044,6 +1761,8 @@ export function createProxyAwareFetch(
             signal,
             tlsOptions: options.tlsOptions,
             agentPool: proxyAgentPool,
+            connectTimeoutMs: options.connectTimeoutMs,
+            headersTimeoutMs: options.headersTimeoutMs,
           })
         : await baseFetch(currentUrl.toString(), {
             method: currentMethod,
@@ -1101,6 +1820,10 @@ interface CreateProxyWebSocketOptions {
   wsOptions?: ClientOptions;
   /** Optional runtime proxy config override. */
   runtimeConfig?: RuntimeProxyConfig;
+  /** Optional timeout (ms) for establishing proxy CONNECT tunnels. */
+  connectTimeoutMs?: number;
+  /** Optional timeout (ms) for receiving initial WebSocket upgrade headers via proxy. */
+  headersTimeoutMs?: number;
 }
 
 /**
@@ -1132,8 +1855,22 @@ export function createProxyWebSocketAgent(
 
   const cleanTargetHost = stripHostBrackets(parsedTarget.hostname);
   const isSecureTarget = parsedTarget.protocol === 'wss:' || parsedTarget.protocol === 'https:';
+  const connectTimeoutMs = resolveTimeoutMs(
+    options.connectTimeoutMs,
+    DEFAULT_PROXY_CONNECT_TIMEOUT_MS,
+  );
+  const headersTimeoutMs = resolveTimeoutMs(
+    options.headersTimeoutMs,
+    DEFAULT_PROXY_HEADERS_TIMEOUT_MS,
+  );
+  const proxyPort = parsedProxy.port
+    ? Number(parsedProxy.port)
+    : parsedProxy.protocol === 'https:'
+      ? 443
+      : 80;
   const activeAbortControllers = new Set<AbortController>();
   const activeSockets = new Set<Duplex>();
+  const activeHeadersTimers = new Set<ReturnType<typeof setTimeout>>();
   let destroyed = false;
 
   const agent: http.Agent = isSecureTarget
@@ -1143,6 +1880,10 @@ export function createProxyWebSocketAgent(
 
   agent.destroy = () => {
     destroyed = true;
+    for (const timer of activeHeadersTimers) {
+      clearTimeout(timer);
+    }
+    activeHeadersTimers.clear();
     for (const ctrl of activeAbortControllers) {
       ctrl.abort();
     }
@@ -1155,33 +1896,97 @@ export function createProxyWebSocketAgent(
   };
 
   type AgentCreateConnectionCallback = (err: Error | null, socket?: Duplex) => void;
-  (
-    agent as unknown as {
-      createConnection: (
-        _opts: http.ClientRequestArgs,
-        callback: AgentCreateConnectionCallback,
-      ) => void;
-    }
-  ).createConnection = (_opts, callback) => {
+  const wsCustomAgent = agent as unknown as {
+    addRequest: (req: http.ClientRequest, opts: ProxyClientRequestArgs) => void;
+    createConnection: (
+      _opts: ProxyClientRequestArgs,
+      callback: AgentCreateConnectionCallback,
+    ) => void;
+  };
+  const baseAddRequest = wsCustomAgent.addRequest.bind(agent);
+
+  wsCustomAgent.addRequest = (req, opts) => {
     if (destroyed) {
-      callback(createAbortError(null));
+      req.destroy(createAbortError(null));
+      return;
+    }
+
+    const reqAbort = new AbortController();
+    let headersTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearHeadersTimer = () => {
+      if (headersTimer) {
+        clearTimeout(headersTimer);
+        activeHeadersTimers.delete(headersTimer);
+        headersTimer = null;
+      }
+      req.off('upgrade', clearHeadersTimer);
+      req.off('response', clearHeadersTimer);
+      req.off('close', clearHeadersTimer);
+      req.off('error', clearHeadersTimer);
+    };
+
+    headersTimer = setTimeout(() => {
+      clearHeadersTimer();
+      const err = new ProxyConnectError(
+        redactProxyCredentials(
+          `Proxy WebSocket upgrade via ${parsedProxy.hostname}:${proxyPort} timed out after ${headersTimeoutMs} ms. Check ${isSecureTarget ? 'HTTPS_PROXY' : 'HTTP_PROXY'} / NO_PROXY settings.`,
+        ),
+        { errorCode: 'ETIMEDOUT' },
+      );
+      reqAbort.abort(err);
+      req.socket?.destroy(err);
+      req.destroy(err);
+    }, headersTimeoutMs);
+    headersTimer.unref?.();
+    activeHeadersTimers.add(headersTimer);
+
+    req.once('upgrade', clearHeadersTimer);
+    req.once('response', clearHeadersTimer);
+    req.once('close', clearHeadersTimer);
+    req.once('error', clearHeadersTimer);
+
+    baseAddRequest(req, {
+      ...opts,
+      [PROXY_REQUEST_SIGNAL]: reqAbort.signal,
+    });
+  };
+
+  wsCustomAgent.createConnection = (reqOpts, callback) => {
+    const reqSignal = reqOpts?.[PROXY_REQUEST_SIGNAL];
+    if (destroyed || reqSignal?.aborted) {
+      callback(createAbortError(reqSignal));
       return;
     }
 
     const connectAbort = new AbortController();
     activeAbortControllers.add(connectAbort);
+    const onReqAbort = () => {
+      connectAbort.abort(reqSignal?.reason);
+    };
+    if (reqSignal) {
+      if (reqSignal.aborted) {
+        onReqAbort();
+      } else {
+        reqSignal.addEventListener('abort', onReqAbort, { once: true });
+      }
+    }
+    const detachReqSignal = () => {
+      reqSignal?.removeEventListener('abort', onReqAbort);
+    };
 
     void openProxyConnectTunnel({
       targetUrl: parsedTarget,
       proxyUrl: parsedProxy,
       signal: connectAbort.signal,
       tlsOptions: options.tlsOptions,
+      connectTimeoutMs,
     }).then(
       (tunneledSocket) => {
         activeAbortControllers.delete(connectAbort);
-        if (destroyed || connectAbort.signal.aborted) {
+        detachReqSignal();
+        if (destroyed || connectAbort.signal.aborted || reqSignal?.aborted) {
           tunneledSocket.destroy();
-          callback(createAbortError(connectAbort.signal));
+          callback(createAbortError(reqSignal ?? connectAbort.signal));
           return;
         }
 
@@ -1212,6 +2017,7 @@ export function createProxyWebSocketAgent(
       },
       (err) => {
         activeAbortControllers.delete(connectAbort);
+        detachReqSignal();
         callback(err instanceof Error ? err : new Error(String(err)));
       },
     );
@@ -1232,6 +2038,8 @@ export function createProxyAwareWebSocket(
     env: options.env,
     tlsOptions: options.tlsOptions,
     runtimeConfig: options.runtimeConfig,
+    connectTimeoutMs: options.connectTimeoutMs,
+    headersTimeoutMs: options.headersTimeoutMs,
   });
   if (!agent) {
     return options.wsOptions ? new WebSocket(targetUrl, options.wsOptions) : new WebSocket(targetUrl);
@@ -1424,6 +2232,7 @@ export async function testProxyConnection(
           proxyUrl: effectiveProxyUrl,
           signal: controller.signal,
           tlsOptions: options.tlsOptions,
+          connectTimeoutMs: timeoutMs,
         });
         socket.destroy();
         return {
@@ -1443,6 +2252,8 @@ export async function testProxyConnection(
         body: null,
         signal: controller.signal,
         tlsOptions: options.tlsOptions,
+        connectTimeoutMs: timeoutMs,
+        headersTimeoutMs: timeoutMs,
       });
       await response.body?.cancel().catch(() => undefined);
 

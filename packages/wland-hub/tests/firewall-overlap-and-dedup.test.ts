@@ -447,6 +447,7 @@ test('Hub reconnect deduplicates firewall push between createHubServer() and boo
                 publishedPorts: [
                   { hostPort: 18080, containerPort: 48080 },
                   { hostPort: launcher.port, containerPort: 48081 },
+                  { hostPort: driver.audioPort, containerPort: 48082 },
                 ],
               },
             },
@@ -502,6 +503,18 @@ test('Hub reconnect deduplicates firewall push between createHubServer() and boo
     });
     assert.equal(rootExecPayloads.length, 1);
     assert.equal(rootExecPayloads[0]?.refreshIfChanged, true);
+
+    // Persist the matching config fingerprint for the simulated already-running container
+    writeFileSync(
+      join(baseDir, '.container-config-fingerprint.json'),
+      JSON.stringify({
+        version: 1,
+        runtime: driver.runtime,
+        vmName: driver.vmName,
+        fingerprint: driver.computeContainerConfigFingerprint(),
+      }),
+      'utf8',
+    );
 
     // 2. Follow-up bootstrap.start() -> driver.ensureRunning() reuses that verified state (no duplicate push)
     const bootstrap = new RuntimeBootstrapManager({

@@ -1,15 +1,14 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import http from 'node:http';
 import { register } from 'node:module';
-import { homedir, tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createEscapeStack, ESCAPE_LAYER_PRIORITY } from '../src/lib/escape-stack';
+import { findChromiumBinary, launchHeadlessChromium } from './chromium-harness';
 
 (globalThis as { React?: unknown }).React = React;
 
@@ -42,38 +41,6 @@ function rectsOverlap(a: Rect, b: Rect): boolean {
   const overlapX = Math.min(a.right, b.right) - Math.max(a.left, b.left);
   const overlapY = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
   return overlapX > 0.5 && overlapY > 0.5;
-}
-
-function findChromiumBinary(): string | null {
-  const candidates = [
-    process.env.CHROME_PATH,
-    '/usr/bin/google-chrome',
-    '/usr/bin/google-chrome-stable',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-  ].filter((p): p is string => Boolean(p));
-
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
-  }
-
-  const playwrightCache = join(homedir(), '.cache', 'ms-playwright');
-  if (existsSync(playwrightCache)) {
-    for (const entry of readdirSync(playwrightCache)) {
-      if (!entry.startsWith('chromium-')) continue;
-      for (const rel of [
-        'chrome-linux/chrome',
-        'chrome-linux64/chrome',
-        'chrome-mac/Chromium.app/Contents/MacOS/Chromium',
-      ]) {
-        const full = join(playwrightCache, entry, rel);
-        if (existsSync(full)) return full;
-      }
-    }
-  }
-  return null;
 }
 
 class CdpSession {
@@ -144,68 +111,22 @@ class CdpSession {
 }
 
 async function launchHeadlessChrome(chromePath: string) {
-  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-ql-insets-chrome-'));
-  const proc = spawn(
+  const chrome = await launchHeadlessChromium({
     chromePath,
-    [
-      '--headless=new',
-      '--no-sandbox',
-      '--disable-gpu',
-      '--disable-dev-shm-usage',
-      '--disable-extensions',
-      '--no-first-run',
-      '--remote-debugging-port=0',
-      '--remote-debugging-address=127.0.0.1',
-      '--window-size=1280,800',
-      `--user-data-dir=${userDataDir}`,
-      'about:blank',
-    ],
-    { stdio: ['ignore', 'pipe', 'pipe'] },
-  );
-
-  let stderrBuf = '';
-  const wsUrl = await new Promise<string>((res, rej) => {
-    const timeout = setTimeout(() => {
-      rej(new Error(`Timed out waiting for headless Chrome DevTools endpoint.\n${stderrBuf}`));
-    }, 15_000);
-    proc.stderr?.on('data', (chunk: Buffer) => {
-      stderrBuf += chunk.toString('utf8');
-      const match = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-      if (match) {
-        clearTimeout(timeout);
-        res(match[1]);
-      }
-    });
-    proc.once('exit', (code) => {
-      clearTimeout(timeout);
-      rej(new Error(`Headless Chrome exited early (code ${String(code)}).\n${stderrBuf}`));
-    });
+    windowSize: '1280,800',
+    prefix: 'hi0-ql-insets-chrome-',
   });
-
-  const debugOrigin = wsUrl.replace(/^ws:/, 'http:').replace(/\/devtools\/.*$/, '');
-  const targets = (await fetch(`${debugOrigin}/json/list`).then((r) => r.json())) as Array<{
-    type: string;
-    webSocketDebuggerUrl?: string;
-  }>;
-  const pageTarget = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
-  assert.ok(pageTarget?.webSocketDebuggerUrl, 'Expected an inspectable page target');
-
-  const cdp = await CdpSession.connect(pageTarget.webSocketDebuggerUrl);
-
+  let cdp: CdpSession;
+  try {
+    cdp = await CdpSession.connect(chrome.pageWebSocketUrl);
+  } catch (error) {
+    chrome.cleanup();
+    throw error;
+  }
   const cleanup = () => {
     cdp.close();
-    try {
-      proc.kill('SIGKILL');
-    } catch {
-      // ignore
-    }
-    try {
-      rmSync(userDataDir, { recursive: true, force: true });
-    } catch {
-      // ignore
-    }
+    chrome.cleanup();
   };
-
   return { cdp, cleanup };
 }
 

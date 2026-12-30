@@ -1,29 +1,16 @@
 import assert from 'node:assert/strict';
-import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createServer as createViteServer } from 'vite';
+import {
+  findChromiumBinary,
+  launchHeadlessChromium,
+  startIsolatedViteServer,
+} from './chromium-harness';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const consoleRoot = resolve(__dirname, '..');
-
-function findChromeBinary(): string | null {
-  const candidates = [
-    process.env.CHROME_BIN,
-    '/usr/bin/google-chrome',
-    '/usr/bin/google-chrome-stable',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  ].filter((p): p is string => Boolean(p));
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return null;
-}
 
 class SimpleCdpClient {
   private ws: WebSocket;
@@ -210,7 +197,7 @@ test('Artifacts overlays adopt OverlayDialog, InertLayer, .hi0-focus-ring-within
 });
 
 test('ArtifactsLibraryWindow, ArtifactWorkbenchOverlay, and ArtifactInspectorDrawer enforce WCAG 2.2 focus, inert isolation, focus rings, and Escape stacking in Chromium', async (t) => {
-  const chromeBin = findChromeBinary();
+  const chromeBin = findChromiumBinary();
   if (!chromeBin) {
     t.skip('No Chrome/Chromium binary available on this host');
     return;
@@ -412,16 +399,9 @@ function Harness() {
 createRoot(document.getElementById('root')).render(<Harness />);
 `;
 
-  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-artifacts-a11y-'));
-  const vite = await createViteServer({
+  const vite = await startIsolatedViteServer({
     root: consoleRoot,
-    cacheDir: resolve(consoleRoot, 'node_modules/.vite-test-artifacts-a11y'),
-    logLevel: 'silent',
-    server: {
-      port: 46000 + Math.floor(Math.random() * 4000),
-      strictPort: false,
-      host: '127.0.0.1',
-    },
+    prefix: 'hi0-vite-artifacts-overlay-a11y-',
     plugins: [
       {
         name: 'artifacts-a11y-test-harness',
@@ -451,48 +431,19 @@ createRoot(document.getElementById('root')).render(<Harness />);
     ],
   });
 
-  let chrome: ChildProcess | null = null;
+  let chrome: Awaited<ReturnType<typeof launchHeadlessChromium>> | null = null;
   let cdp: SimpleCdpClient | null = null;
   try {
-    await vite.listen();
-    const addr = vite.httpServer?.address();
-    assert.ok(addr && typeof addr === 'object');
-    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    const baseUrl = vite.baseUrl;
 
-    const debugPort = 47000 + Math.floor(Math.random() * 2000);
-    chrome = spawn(
-      chromeBin,
-      [
-        '--headless=new',
-        '--lang=en-US',
-        '--no-sandbox',
-        '--disable-gpu',
-        '--disable-dev-shm-usage',
-        `--remote-debugging-port=${debugPort}`,
-        `--user-data-dir=${userDataDir}`,
-        '--window-size=1024,768',
-        'about:blank',
-      ],
-      { stdio: 'ignore' },
-    );
+    chrome = await launchHeadlessChromium({
+      chromePath: chromeBin,
+      lang: 'en-US',
+      windowSize: '1024,768',
+      prefix: 'hi0-artifacts-a11y-',
+    });
 
-    const targets = await waitFor(
-      async () => {
-        try {
-          const res = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
-          if (!res.ok) return [];
-          return (await res.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
-        } catch {
-          return [];
-        }
-      },
-      (list) => list.some((item) => item.type === 'page' && Boolean(item.webSocketDebuggerUrl)),
-      10_000,
-    );
-    const pageTarget = targets.find((item) => item.type === 'page' && item.webSocketDebuggerUrl);
-    assert.ok(pageTarget?.webSocketDebuggerUrl, 'Failed to connect to headless Chrome page target');
-
-    cdp = await SimpleCdpClient.connect(pageTarget.webSocketDebuggerUrl);
+    cdp = await SimpleCdpClient.connect(chrome.pageWebSocketUrl);
     await cdp.send('Page.enable');
     await cdp.send('Runtime.enable');
     await cdp.send('Emulation.setDeviceMetricsOverride', {
@@ -819,17 +770,7 @@ createRoot(document.getElementById('root')).render(<Harness />);
     assert.equal(afterWbEscape.activeId, 'desktop-card-btn');
   } finally {
     cdp?.close();
-    if (chrome) {
-      chrome.kill('SIGKILL');
-    }
+    chrome?.cleanup();
     await vite.close();
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      try {
-        rmSync(userDataDir, { recursive: true, force: true });
-        break;
-      } catch {
-        await new Promise((r) => setTimeout(r, 100));
-      }
-    }
   }
 });

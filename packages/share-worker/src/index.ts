@@ -978,11 +978,19 @@ export function createShareWorkerHandler() {
         if (!timingSafeEqualStrings(row.owner_hash, ownerHash)) {
           return jsonResponse(403, { ok: false, error: 'Forbidden' });
         }
+        if (row.abuse_state !== 'active') {
+          return jsonResponse(410, { ok: false, error: 'This subdomain has been disabled.' });
+        }
 
         if (!subAction && method === 'DELETE') {
-          await env.SHARE_DB.prepare(`DELETE FROM shared_artifacts WHERE slug = ?`)
+          const deleteResult = await env.SHARE_DB.prepare(
+            `DELETE FROM shared_artifacts WHERE slug = ? AND abuse_state = 'active'`,
+          )
             .bind(slug)
             .run();
+          if ((deleteResult.meta?.changes ?? 0) === 0) {
+            return jsonResponse(410, { ok: false, error: 'This subdomain has been disabled.' });
+          }
           ctx.waitUntil(purgeR2Prefix(env.ARTIFACTS_BUCKET, `a/${slug}/`));
           logEvent('info', 'share.unpublished', { slug });
           return jsonResponse(200, { ok: true, slug, unpublished: true });
@@ -1059,18 +1067,24 @@ export function createShareWorkerHandler() {
 
           const now = Date.now();
           if (targetSlug !== slug) {
-            await env.SHARE_DB.prepare(
-              `UPDATE shared_artifacts SET slug = ?, title = ?, description = ?, updated_at = ? WHERE slug = ?`,
+            const updateResult = await env.SHARE_DB.prepare(
+              `UPDATE shared_artifacts SET slug = ?, title = ?, description = ?, updated_at = ? WHERE slug = ? AND abuse_state = 'active'`,
             )
               .bind(targetSlug, nextTitle, nextDesc, now, slug)
               .run();
+            if ((updateResult.meta?.changes ?? 0) === 0) {
+              return jsonResponse(410, { ok: false, error: 'This subdomain has been disabled.' });
+            }
             ctx.waitUntil(purgeR2Prefix(env.ARTIFACTS_BUCKET, `a/${slug}/`));
           } else {
-            await env.SHARE_DB.prepare(
-              `UPDATE shared_artifacts SET title = ?, description = ?, updated_at = ? WHERE slug = ?`,
+            const updateResult = await env.SHARE_DB.prepare(
+              `UPDATE shared_artifacts SET title = ?, description = ?, updated_at = ? WHERE slug = ? AND abuse_state = 'active'`,
             )
               .bind(nextTitle, nextDesc, now, slug)
               .run();
+            if ((updateResult.meta?.changes ?? 0) === 0) {
+              return jsonResponse(410, { ok: false, error: 'This subdomain has been disabled.' });
+            }
           }
 
           const urls = buildPublicUrls(reqUrl, rootDomain, targetSlug);

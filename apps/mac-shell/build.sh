@@ -305,7 +305,7 @@ if [[ "${HI0_BUNDLE_RUNTIME:-0}" == "1" ]]; then
   if [[ -z "$BUNDLED_IMG_FILE" && ! -f "$BUNDLED_IMG_SRC_DIR/hi0-runtime-v1-arm64.tar.zst" && ! -f "$BUNDLED_IMG_SRC_DIR/hi0-runtime-v1-arm64.tar" && ! -f "$BUNDLED_IMG_SRC_DIR/hi0-runtime-v1-arm64.tar.gz" ]]; then
     if [[ "${HI0_AUTO_EXPORT_RUNTIME_IMAGE:-0}" == "1" ]]; then
       echo "Exporting local arm64 OCI runtime image for offline bundling..."
-      HI0_RUNTIME_ARCH=arm64 HI0_EXPORT_FORMAT=oci HI0_RELEASE_OUT_DIR="$BUNDLED_IMG_SRC_DIR" \
+      HI0_RUNTIME_ARCH=arm64 HI0_EXPORT_FORMAT=oci HI0_ZSTD_LEVEL="${HI0_ZSTD_LEVEL:-19}" HI0_RELEASE_OUT_DIR="$BUNDLED_IMG_SRC_DIR" \
         bash "$ROOT_DIR/scripts/export-runtime-image.sh"
     fi
   fi

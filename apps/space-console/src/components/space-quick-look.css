@@ -536,6 +536,200 @@
   flex-shrink: 0;
 }
 
+/* Publication-grade Markdown Document View (Quick Look + Open Source Licenses) */
+.hi0-md-view {
+  max-width: 780px;
+  margin: 0 auto;
+  color: var(--hi0-ink);
+  font-size: 14px;
+  line-height: 1.72;
+  word-break: break-word;
+}
+
+.hi0-md-view h1,
+.hi0-md-view h2,
+.hi0-md-view h3,
+.hi0-md-view h4 {
+  color: var(--hi0-ink-strong);
+  font-weight: 620;
+  letter-spacing: -0.015em;
+  line-height: 1.32;
+  margin: 1.35em 0 0.55em;
+}
+
+.hi0-md-view > :first-child {
+  margin-top: 0;
+}
+
+.hi0-md-view h1 {
+  font-size: 21px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--hi0-border) 28%, transparent);
+}
+
+.hi0-md-view h2 {
+  font-size: 16.5px;
+}
+
+.hi0-md-view h3 {
+  font-size: 14.5px;
+}
+
+.hi0-md-view p {
+  margin: 0.7em 0;
+}
+
+.hi0-md-view ul,
+.hi0-md-view ol {
+  margin: 0.65em 0;
+  padding-left: 1.45em;
+}
+
+.hi0-md-view li {
+  margin: 0.3em 0;
+}
+
+.hi0-md-view hr {
+  border: 0;
+  height: 1px;
+  margin: 1.4em 0;
+  background: color-mix(in srgb, var(--hi0-border) 28%, transparent);
+}
+
+.hi0-md-view a {
+  color: var(--hi0-accent-text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.hi0-md-view code {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  padding: 1.5px 5.5px;
+  border-radius: var(--radius-xs);
+  background: var(--hi0-sunken);
+  border: 1px solid color-mix(in srgb, var(--hi0-border) 26%, transparent);
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-md-view blockquote {
+  margin: 0.9em 0;
+  padding: 8px 14px;
+  border-left: 3px solid var(--hi0-accent);
+  border-radius: var(--radius-xs);
+  background: var(--hi0-sunken);
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-md-view blockquote p {
+  margin: 0.25em 0;
+}
+
+.hi0-md-codeblock {
+  margin: 1em 0;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--hi0-border) 28%, transparent);
+  background: var(--hi0-sunken);
+  overflow: hidden;
+}
+
+.hi0-md-codeblock__lang {
+  padding: 5px 12px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--hi0-ink-tertiary);
+  border-bottom: 1px solid color-mix(in srgb, var(--hi0-border) 22%, transparent);
+}
+
+.hi0-md-codeblock pre {
+  margin: 0;
+  padding: 12px 14px;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.58;
+}
+
+.hi0-md-codeblock pre code {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.hi0-md-table-wrap {
+  margin: 1em 0;
+  overflow-x: auto;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--hi0-border) 30%, transparent);
+}
+
+.hi0-md-table-wrap table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.hi0-md-table-wrap th,
+.hi0-md-table-wrap td {
+  padding: 8px 12px;
+  text-align: left;
+  border-bottom: 1px solid color-mix(in srgb, var(--hi0-border) 22%, transparent);
+  border-right: 1px solid color-mix(in srgb, var(--hi0-border) 18%, transparent);
+}
+
+.hi0-md-table-wrap th:last-child,
+.hi0-md-table-wrap td:last-child {
+  border-right: 0;
+}
+
+.hi0-md-table-wrap tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.hi0-md-table-wrap thead th {
+  background: var(--hi0-sunken);
+  color: var(--hi0-ink-strong);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.hi0-md-figure {
+  margin: 1.15em 0;
+  padding: 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, var(--hi0-border) 26%, transparent);
+  background: var(--hi0-sunken);
+  text-align: center;
+}
+
+.hi0-md-img {
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--radius-sm);
+  display: block;
+  margin: 0 auto;
+}
+
+.hi0-md-figcaption {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-md-math {
+  font-family: Georgia, 'Times New Roman', serif;
+  font-style: italic;
+  font-size: 0.98em;
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-md-math sup,
+.hi0-md-math sub {
+  font-size: 0.74em;
+  line-height: 0;
+}
+
 .hi0-ql-tool-btn {
   height: 30px;
   padding: 0 11px;

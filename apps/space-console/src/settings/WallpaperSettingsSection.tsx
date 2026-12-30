@@ -43,11 +43,20 @@ function PhotoThumb({
   isCached: boolean;
 }) {
   const [cachedSrc, setCachedSrc] = useState<string | null>(null);
+  const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
+    setLoaded(false);
     setFailed(false);
   }, [photo.id, online]);
+
+  // If external picsum thumbnail stalls on restricted networks, fall back gracefully to the placeholder icon.
+  useEffect(() => {
+    if (cachedSrc || !online || loaded || failed) return;
+    const timer = window.setTimeout(() => setFailed(true), 4500);
+    return () => window.clearTimeout(timer);
+  }, [cachedSrc, online, loaded, failed]);
 
   useEffect(() => {
     if (!isCached) {
@@ -89,17 +98,25 @@ function PhotoThumb({
   }
 
   return (
-    <img
-      src={thumbUrl(photo.id)}
-      alt=""
-      crossOrigin="anonymous"
-      referrerPolicy="no-referrer"
-      loading="lazy"
-      decoding="async"
-      draggable={false}
-      onError={() => setFailed(true)}
-      className="hi0-macset__wp-photo-img"
-    />
+    <>
+      {!loaded ? (
+        <span className="hi0-macset__wp-photo-empty" aria-hidden="true">
+          <ImageIcon size={15} />
+        </span>
+      ) : null}
+      <img
+        src={thumbUrl(photo.id)}
+        alt=""
+        crossOrigin="anonymous"
+        referrerPolicy="no-referrer"
+        loading="lazy"
+        decoding="async"
+        draggable={false}
+        onLoad={() => setLoaded(true)}
+        onError={() => setFailed(true)}
+        className="hi0-macset__wp-photo-img"
+      />
+    </>
   );
 }
 
