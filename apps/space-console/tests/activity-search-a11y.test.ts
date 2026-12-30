@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer as createNetServer } from 'node:net';
+import { readFileSync } from 'node:fs';
 import { register } from 'node:module';
-import { homedir, tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import {
+  findChromiumBinary,
+  launchHeadlessChromium,
+  startIsolatedViteServer,
+} from './chromium-harness';
 
 (globalThis as { React?: unknown }).React = React;
 
@@ -54,39 +56,6 @@ register(`data:text/javascript;base64,${Buffer.from(assetLoaderSource, 'utf8').t
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const consoleRoot = resolve(__dirname, '..');
-
-function findChromiumBinary(): string | null {
-  const candidates = [
-    process.env.CHROME_PATH,
-    process.env.CHROME_BIN,
-    '/usr/bin/google-chrome',
-    '/usr/bin/google-chrome-stable',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-  ].filter((p): p is string => Boolean(p));
-
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
-  }
-
-  const playwrightCache = join(homedir(), '.cache', 'ms-playwright');
-  if (existsSync(playwrightCache)) {
-    for (const entry of readdirSync(playwrightCache)) {
-      if (!entry.startsWith('chromium-')) continue;
-      for (const rel of [
-        'chrome-linux/chrome',
-        'chrome-linux64/chrome',
-        'chrome-mac/Chromium.app/Contents/MacOS/Chromium',
-      ]) {
-        const full = join(playwrightCache, entry, rel);
-        if (existsSync(full)) return full;
-      }
-    }
-  }
-  return null;
-}
 
 class CdpSession {
   private ws: WebSocket;
@@ -208,87 +177,24 @@ async function waitFor<T>(
   throw new Error(`waitFor timed out after ${timeoutMs}ms (last value: ${JSON.stringify(lastValue)})`);
 }
 
-async function allocateFreePort(): Promise<number> {
-  return new Promise<number>((res, rej) => {
-    const srv = createNetServer();
-    srv.unref();
-    srv.on('error', rej);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      if (!addr || typeof addr !== 'object') {
-        srv.close(() => rej(new Error('Failed to allocate port')));
-        return;
-      }
-      const { port } = addr;
-      srv.close((err) => (err ? rej(err) : res(port)));
-    });
-  });
-}
-
 async function launchHeadlessChrome(chromePath: string) {
-  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-activity-a11y-chrome-'));
-  const proc = spawn(
+  const launched = await launchHeadlessChromium({
     chromePath,
-    [
-      '--headless=new',
-      '--no-sandbox',
-      '--disable-gpu',
-      '--disable-dev-shm-usage',
-      '--disable-extensions',
-      '--no-first-run',
-      '--remote-debugging-port=0',
-      '--remote-debugging-address=127.0.0.1',
-      '--window-size=1120,760',
-      `--user-data-dir=${userDataDir}`,
-      'about:blank',
-    ],
-    { stdio: ['ignore', 'pipe', 'pipe'] },
-  );
-
-  let stderrBuf = '';
-  const wsUrl = await new Promise<string>((res, rej) => {
-    const timeout = setTimeout(() => {
-      rej(new Error(`Timed out waiting for headless Chrome DevTools endpoint.\n${stderrBuf}`));
-    }, 15_000);
-    proc.stderr?.on('data', (chunk: Buffer) => {
-      stderrBuf += chunk.toString('utf8');
-      const match = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-      if (match) {
-        clearTimeout(timeout);
-        res(match[1]);
-      }
-    });
-    proc.once('exit', (code) => {
-      clearTimeout(timeout);
-      rej(new Error(`Headless Chrome exited early (code ${String(code)}).\n${stderrBuf}`));
-    });
+    url: 'about:blank',
+    windowSize: '1120,760',
+    prefix: 'hi0-activity-a11y-chrome-',
   });
-
-  const httpPort = new URL(wsUrl).port;
-  const targetsRes = await fetch(`http://127.0.0.1:${httpPort}/json/list`);
-  const targets = (await targetsRes.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
-  const pageTarget = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
-  if (!pageTarget?.webSocketDebuggerUrl) {
-    proc.kill('SIGKILL');
-    rmSync(userDataDir, { recursive: true, force: true });
-    throw new Error('Could not find Chrome page target for CDP');
+  try {
+    const cdp = await CdpSession.connect(launched.pageWebSocketUrl);
+    const cleanup = () => {
+      cdp.close();
+      launched.cleanup();
+    };
+    return { cdp, cleanup };
+  } catch (err) {
+    launched.cleanup();
+    throw err;
   }
-
-  const cdp = await CdpSession.connect(pageTarget.webSocketDebuggerUrl);
-  const cleanup = () => {
-    cdp.close();
-    try {
-      proc.kill('SIGKILL');
-    } catch {
-      // ignore
-    }
-    try {
-      rmSync(userDataDir, { recursive: true, force: true });
-    } catch {
-      // ignore
-    }
-  };
-  return { cdp, cleanup };
 }
 
 test('focusProgrammatically ensures tabindex=-1 when needed and calls focus({ preventScroll: true }) with safe fallback', async () => {
@@ -455,7 +361,6 @@ test('Hi0ActivityApp browser a11y: turn focus, repeat jump, polite live announce
     return;
   }
 
-  const { createServer: createViteServer } = await import('vite');
 
   const harnessCode = `
 import React from 'react';
@@ -639,12 +544,9 @@ void setLocale('en', { persist: false, syncStorage: false }).then(() => {
 });
 `;
 
-  const vitePort = await allocateFreePort();
-  const vite = await createViteServer({
+  const vite = await startIsolatedViteServer({
     root: consoleRoot,
-    cacheDir: resolve(consoleRoot, 'node_modules/.vite-test-activity-a11y'),
-    logLevel: 'silent',
-    server: { port: vitePort, strictPort: false, host: '127.0.0.1' },
+    prefix: 'hi0-vite-activity-a11y-',
     plugins: [
       {
         name: 'activity-a11y-test-harness',
@@ -674,10 +576,7 @@ void setLocale('en', { persist: false, syncStorage: false }).then(() => {
     ],
   });
 
-  await vite.listen();
-  const address = vite.httpServer?.address();
-  const port = address && typeof address === 'object' ? address.port : vitePort;
-  const url = `http://127.0.0.1:${port}/__activity_a11y__.html`;
+  const url = `${vite.baseUrl}/__activity_a11y__.html`;
 
   const { cdp, cleanup } = await launchHeadlessChrome(chromePath);
   try {
