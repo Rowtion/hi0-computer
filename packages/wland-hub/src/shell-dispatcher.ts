@@ -82,10 +82,12 @@ import base64
 import json
 import os
 import queue
+import selectors
 import signal
 import subprocess
 import sys
 import threading
+import time
 
 READY_PREFIX = "${SHELL_READY_PREFIX}"
 STDOUT_PREFIX = "${SHELL_STDOUT_PREFIX}"
@@ -251,17 +253,6 @@ def _abort_run_async(state):
 
 
 def _run_job(run_id, command, cwd, has_stdin, state, base_env, proxy_env_path):
-    def stream_pipe(pipe, prefix):
-        try:
-            fd = pipe.fileno()
-            while True:
-                chunk = os.read(fd, 16384)
-                if not chunk:
-                    break
-                emit(prefix, {"runId": run_id, "dataB64": base64.b64encode(chunk).decode("ascii")})
-        except Exception:
-            pass
-
     def feed_stdin(pipe):
         q = state["stdin_queue"]
         try:
@@ -286,6 +277,8 @@ def _run_job(run_id, command, cwd, has_stdin, state, base_env, proxy_env_path):
                 pass
 
     exit_code = 1
+    t_in = None
+    selector = None
     try:
         if state["aborted"] or global_shutdown.is_set():
             return
@@ -315,22 +308,53 @@ def _run_job(run_id, command, cwd, has_stdin, state, base_env, proxy_env_path):
         if state["aborted"] or global_shutdown.is_set():
             _terminate_proc_group(proc, grace_sec=0.2)
 
-        t_in = None
         if has_stdin and proc.stdin is not None:
             t_in = threading.Thread(target=feed_stdin, args=(proc.stdin,), daemon=True)
             t_in.start()
 
-        t_out = threading.Thread(target=stream_pipe, args=(proc.stdout, STDOUT_PREFIX), daemon=True)
-        t_err = threading.Thread(target=stream_pipe, args=(proc.stderr, STDERR_PREFIX), daemon=True)
-        t_out.start()
-        t_err.start()
+        selector = selectors.DefaultSelector()
+        for pipe, prefix in ((proc.stdout, STDOUT_PREFIX), (proc.stderr, STDERR_PREFIX)):
+            if pipe is not None:
+                try:
+                    os.set_blocking(pipe.fileno(), False)
+                except Exception:
+                    pass
+                selector.register(pipe, selectors.EVENT_READ, prefix)
 
-        exit_code = proc.wait()
-        t_out.join(timeout=2.0)
-        t_err.join(timeout=2.0)
-        if t_in is not None:
-            state["stdin_queue"].put(None)
-            t_in.join(timeout=1.0)
+        polled_exit = None
+        drain_deadline = None
+        while selector.get_map():
+            if polled_exit is None:
+                polled = proc.poll()
+                if polled is not None:
+                    polled_exit = polled
+                    drain_deadline = time.monotonic() + 0.2
+            if drain_deadline is not None and time.monotonic() >= drain_deadline:
+                break
+            timeout = 0.0 if drain_deadline is not None else 0.05
+            events = selector.select(timeout=timeout)
+            if not events:
+                if drain_deadline is not None:
+                    break
+                continue
+            for key, _ in events:
+                pipe_obj = key.fileobj
+                prefix = key.data
+                try:
+                    chunk = os.read(key.fd, 16384)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    try:
+                        selector.unregister(pipe_obj)
+                    except Exception:
+                        pass
+                    continue
+                emit(prefix, {"runId": run_id, "dataB64": base64.b64encode(chunk).decode("ascii")})
+
+        exit_code = polled_exit if polled_exit is not None else proc.wait()
     except Exception as exc:
         err_bytes = (str(exc) + "\n").encode("utf-8", errors="replace")
         emit(STDERR_PREFIX, {"runId": run_id, "dataB64": base64.b64encode(err_bytes).decode("ascii")})
@@ -339,6 +363,31 @@ def _run_job(run_id, command, cwd, has_stdin, state, base_env, proxy_env_path):
         proc = state.get("proc")
         if proc is not None and proc.poll() is None:
             _terminate_proc_group(proc, grace_sec=0.2)
+        if selector is not None:
+            for key in list(selector.get_map().values()):
+                try:
+                    selector.unregister(key.fileobj)
+                except Exception:
+                    pass
+            try:
+                selector.close()
+            except Exception:
+                pass
+        if proc is not None:
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
+            if t_in is None and proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+        if t_in is not None:
+            state["stdin_queue"].put(None)
+            t_in.join(timeout=1.0)
         with runs_lock:
             runs.pop(run_id, None)
         emit(EXIT_PREFIX, {"runId": run_id, "exitCode": exit_code})
