@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { Upload } from 'lucide-react';
 import { useLiveAnnouncer } from './ui';
 import { sharedHumanInputCoordinator } from './managed-agent/human-input-coordinator';
+import { computeReconnectDelayMs } from './lib/reconnecting-ws';
 import {
   createWland,
   createWsLink,
@@ -3132,7 +3133,10 @@ export const WlandStage = memo(function WlandStage({
       // Show quiet 'reconnecting' for transient blips (hub restart / Mac wake);
       // only escalate to the action pill after several failed attempts, while STILL retrying in background.
       setLinkStatus(retryCountRef.current >= 5 ? 'error' : 'reconnecting');
-      const delayMs = Math.min(3000, 600 + (retryCountRef.current - 1) * 500);
+      const delayMs = computeReconnectDelayMs(retryCountRef.current - 1, {
+        baseDelayMs: 600,
+        maxDelayMs: 3_000,
+      });
       retryTimer = window.setTimeout(() => {
         retryTimer = undefined;
         if (!cancelled) setReconnectTick((n) => n + 1);

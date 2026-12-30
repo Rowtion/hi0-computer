@@ -9,6 +9,7 @@
  */
 
 import type { WebRtcDataChannelSendResult } from './gemini-live-webrtc-client';
+import { computeReconnectDelayMs } from '../lib/reconnecting-ws';
 
 const DEFAULT_WS_OPEN_TIMEOUT_MS = 8_000;
 const DEFAULT_LIVE_READY_TIMEOUT_MS = 12_000;
@@ -116,14 +117,14 @@ export function computeRetryBackoffDelayMs(
   );
   const rng = options?.random ?? Math.random;
   const safeAttempt = Math.max(1, Math.floor(attempt));
-  const exponential = Math.min(maxDelayMs, baseDelayMs * 2 ** (safeAttempt - 1));
-  if (jitterRatio === 0) {
-    return Math.round(exponential);
-  }
-  const unit = Math.max(0, Math.min(1, rng()));
-  const factor = 1 + (unit * 2 - 1) * jitterRatio;
-  const jittered = Math.round(exponential * factor);
-  return Math.max(10, Math.min(maxDelayMs, jittered));
+  return computeReconnectDelayMs(safeAttempt - 1, {
+    baseDelayMs,
+    maxDelayMs,
+    minDelayMs: 10,
+    jitterMin: 1 - jitterRatio,
+    jitterMax: 1 + jitterRatio,
+    random: rng,
+  });
 }
 
 export interface WebRtcDataChannelSendParams {

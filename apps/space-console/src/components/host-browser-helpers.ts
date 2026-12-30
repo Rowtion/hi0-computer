@@ -9,6 +9,10 @@ import {
   onMcpViewerTokenChange,
   requestMcpViewerTokenRefresh,
 } from '../lib/hub-auth';
+import {
+  computeReconnectDelayMs as computeSharedReconnectDelayMs,
+  ReconnectingWebSocket,
+} from '../lib/reconnecting-ws';
 
 type BrowserBackendKind = 'host-cdp';
 export type HostBrowserActiveSurface = 'host-browser' | 'wayland' | null;
@@ -253,9 +257,18 @@ export function computeContainedRect(
   return { left, top, width, height, scale };
 }
 
-export function computeReconnectDelayMs(attempt: number): number {
-  const safeAttempt = Math.max(0, Math.floor(Number.isFinite(attempt) ? attempt : 0));
-  return Math.min(5000, Math.round(400 * Math.pow(2, Math.min(safeAttempt, 4))));
+const HOST_BROWSER_RECONNECT_BASE_DELAY_MS = 400;
+const HOST_BROWSER_RECONNECT_MAX_DELAY_MS = 5_000;
+
+export function computeReconnectDelayMs(
+  attempt: number,
+  options?: { random?: () => number },
+): number {
+  return computeSharedReconnectDelayMs(attempt, {
+    baseDelayMs: HOST_BROWSER_RECONNECT_BASE_DELAY_MS,
+    maxDelayMs: HOST_BROWSER_RECONNECT_MAX_DELAY_MS,
+    random: options?.random,
+  });
 }
 
 export function buildHostBrowserWsUrl(
@@ -457,9 +470,7 @@ export function createManagedHostBrowserSocket(
   let sleeping =
     typeof document !== 'undefined' && shouldSleepHostBrowserStream(document.visibilityState);
   let activeSocket: WebSocket | null = null;
-  let reconnectTimer: number | null = null;
   let hiddenSleepTimer: number | null = null;
-  let attempt = 0;
 
   let lastAuthProbeMs = 0;
   const probeViewerTokenExpiry = () => {
@@ -476,82 +487,49 @@ export function createManagedHostBrowserSocket(
       .catch(() => undefined);
   };
 
-  const closeSocketQuietly = () => {
-    if (reconnectTimer !== null) {
-      window.clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-    }
-    if (activeSocket) {
-      activeSocket.onopen = null;
-      activeSocket.onmessage = null;
-      activeSocket.onerror = null;
-      activeSocket.onclose = null;
-      try {
-        activeSocket.close();
-      } catch {
-        // Ignore
-      }
-      activeSocket = null;
-    }
-    opts.onCloseQuietly?.();
-  };
-
-  const scheduleReconnect = () => {
-    if (disposed || sleeping || reconnectTimer !== null) return;
-    const delay = computeReconnectDelayMs(attempt);
-    attempt += 1;
-    opts.onScheduleReconnect?.();
-    reconnectTimer = window.setTimeout(() => {
-      reconnectTimer = null;
-      if (!disposed) connect();
-    }, delay);
-  };
-
-  const connect = () => {
-    if (disposed || sleeping) return;
-    const targetUrl = opts.buildUrl();
-    let sock: WebSocket;
-    try {
-      sock = new WebSocket(targetUrl);
-    } catch {
-      scheduleReconnect();
-      return;
-    }
-    if (opts.binaryType) {
-      sock.binaryType = opts.binaryType;
-    }
-    activeSocket = sock;
-    opts.onSocketCreated?.(sock);
-
-    sock.onopen = () => {
-      if (disposed || activeSocket !== sock) return;
-      attempt = 0;
-      opts.onOpen?.(sock);
-    };
-
-    sock.onmessage = (ev: MessageEvent) => {
-      if (disposed || activeSocket !== sock) return;
-      opts.onMessage(ev, sock);
-    };
-
-    sock.onerror = () => {
-      try {
-        sock.close();
-      } catch {
-        // Ignore
-      }
-    };
-
-    sock.onclose = () => {
-      if (activeSocket === sock) {
+  const rws = new ReconnectingWebSocket({
+    url: opts.buildUrl,
+    binaryType: opts.binaryType,
+    baseDelayMs: HOST_BROWSER_RECONNECT_BASE_DELAY_MS,
+    maxDelayMs: HOST_BROWSER_RECONNECT_MAX_DELAY_MS,
+    heartbeatIntervalMs: null,
+    pauseWhenHidden: false,
+    windowTarget: null,
+    documentTarget: null,
+    onSocketCreated: (sock) => {
+      const ws = sock as unknown as WebSocket;
+      activeSocket = ws;
+      opts.onSocketCreated?.(ws);
+    },
+    onOpen: (sock) => {
+      if (disposed) return;
+      opts.onOpen?.(sock as unknown as WebSocket);
+    },
+    onMessage: (ev, sock) => {
+      if (disposed) return;
+      opts.onMessage(ev as MessageEvent, sock as unknown as WebSocket);
+    },
+    onClose: (sock) => {
+      const ws = sock as unknown as WebSocket;
+      if (activeSocket === ws) {
         activeSocket = null;
       }
-      opts.onSocketClosed?.(sock);
+      opts.onSocketClosed?.(ws);
       if (!disposed) {
         probeViewerTokenExpiry();
-        scheduleReconnect();
       }
-    };
+    },
+    onScheduleReconnect: () => {
+      if (!disposed && !sleeping) {
+        opts.onScheduleReconnect?.();
+      }
+    },
+  });
+
+  const closeSocketQuietly = () => {
+    rws.stop();
+    activeSocket = null;
+    opts.onCloseQuietly?.();
   };
 
   const wake = (notifyWhenConnected = false, force = false) => {
@@ -570,20 +548,14 @@ export function createManagedHostBrowserSocket(
     if (force) {
       sleeping = false;
       closeSocketQuietly();
-      attempt = 0;
       opts.onBeforeWakeReconnect?.(true);
-      connect();
+      rws.reconnectNow({ force: true });
       return;
     }
     if (sleeping || !activeSocket || activeSocket.readyState === WebSocket.CLOSED) {
       sleeping = false;
-      if (reconnectTimer !== null) {
-        window.clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
-      attempt = 0;
       opts.onBeforeWakeReconnect?.(false);
-      connect();
+      rws.reconnectNow();
       return;
     }
     if (notifyWhenConnected) {
@@ -623,14 +595,13 @@ export function createManagedHostBrowserSocket(
     sleeping = false;
     if (!activeSocket || activeSocket.readyState !== WebSocket.OPEN) {
       closeSocketQuietly();
-      attempt = 0;
       opts.onBeforeWakeReconnect?.(false);
-      connect();
+      rws.reconnectNow({ force: true });
     }
   });
 
   if (!sleeping) {
-    connect();
+    rws.start();
   }
   window.addEventListener('online', onVisibilityOrOnline);
   window.addEventListener('focus', onVisibilityOrOnline);
@@ -648,7 +619,9 @@ export function createManagedHostBrowserSocket(
         window.clearTimeout(hiddenSleepTimer);
         hiddenSleepTimer = null;
       }
-      closeSocketQuietly();
+      rws.dispose();
+      activeSocket = null;
+      opts.onCloseQuietly?.();
     },
   };
 }
