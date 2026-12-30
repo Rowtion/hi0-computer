@@ -1750,35 +1750,48 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
     assert.equal(k1.status, 'verified');
     assert.equal(k2.status, 'verified');
 
-    // 4. reset() clears both recentExecutions and inFlightExecutions
-    let releaseFirst!: () => void;
-    const firstGate = new Promise<void>((resolve) => {
-      releaseFirst = resolve;
+    // 4. reset() clears maps and guards post-await cache writes & callbacks for pre-reset actions
+    let visualMutations = 0;
+    const localReceipts: string[] = [];
+    let resetInVisualCb = false;
+    const resetArbiter = new LiveActionArbiter({
+      onAfterVisualMutation: async () => {
+        visualMutations += 1;
+        if (resetInVisualCb) { resetInVisualCb = false; resetArbiter.reset(); }
+      },
+      onLocalActionReceipt: (summary) => localReceipts.push(summary),
     });
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
     let resetExecCount = 0;
-    const pendingFirst = actionArbiter.execute(
-      { tool: 'ui_act', args: { action: 'click', ref: 's1:reset' }, origin: 'voice_tool' },
-      async () => {
-        resetExecCount += 1;
-        await firstGate;
-        return { ok: true, uiChanged: true };
-      },
-    );
+    let cacheExecCount = 0;
+    const clickReset = { tool: 'ui_act' as const, args: { action: 'click', ref: 's1:reset' } };
+    const clickCache = { tool: 'ui_act' as const, args: { action: 'click', ref: 's1:reset-cache' } };
+    const okChanged = { ok: true, uiChanged: true };
+    const pendingFirst = resetArbiter.execute({ ...clickReset, origin: 'tier0_local_fast_path' }, async () => { resetExecCount += 1; await firstGate; return okChanged; });
+    const pendingCache = resetArbiter.execute({ ...clickCache, origin: 'tier0_local_fast_path' }, async () => { cacheExecCount += 1; await firstGate; return okChanged; });
 
-    actionArbiter.reset();
-
-    const afterReset = await actionArbiter.execute(
-      { tool: 'ui_act', args: { action: 'click', ref: 's1:reset' }, origin: 'voice_tool' },
-      async () => {
-        resetExecCount += 1;
-        return { ok: true, uiChanged: true };
-      },
-    );
+    resetArbiter.reset();
+    const afterReset = await resetArbiter.execute({ ...clickReset, origin: 'voice_tool' }, async () => { resetExecCount += 1; return okChanged; });
     releaseFirst();
-    await pendingFirst;
-
+    const [firstResult, cacheResult] = await Promise.all([pendingFirst, pendingCache]);
     assert.equal(resetExecCount, 2, 'reset() must clear in-flight executions so subsequent calls run');
-    assert.equal(afterReset.status, 'verified');
+    assert.deepEqual([afterReset.status, firstResult.status, cacheResult.status], ['verified', 'verified', 'verified']);
+    assert.equal(visualMutations, 1, 'pre-reset actions must not trigger onAfterVisualMutation after reset()');
+    assert.equal(localReceipts.length, 0, 'pre-reset actions must not emit onLocalActionReceipt after reset()');
+
+    const postResolve = await resetArbiter.execute({ ...clickCache, origin: 'tier0_local_fast_path' }, async () => { cacheExecCount += 1; return okChanged; });
+    assert.equal(cacheExecCount, 2, 'resolving pre-reset action must not repopulate recentExecutions');
+    assert.deepEqual([postResolve.status, visualMutations, localReceipts.length], ['verified', 2, 1]);
+
+    resetInVisualCb = true;
+    const midCb = await resetArbiter.execute(
+      { tool: 'ui_act', args: { action: 'click', ref: 's1:reset-mid-cb' }, origin: 'tier0_local_fast_path' },
+      async () => okChanged,
+    );
+    assert.equal(midCb.status, 'verified');
+    assert.equal(visualMutations, 3);
+    assert.equal(localReceipts.length, 1, 'reset() during onAfterVisualMutation must suppress onLocalActionReceipt');
   });
 
   it('LiveActionArbiter: retries waiting concurrent callers when an in-flight call fails, blocks, or throws, and re-checks privacy takeover', async () => {

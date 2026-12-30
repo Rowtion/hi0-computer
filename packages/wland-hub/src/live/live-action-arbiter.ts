@@ -413,6 +413,7 @@ export class LiveActionArbiter {
     { actionId: string; promise: Promise<LiveArbitratedActionResult> }
   >();
   private nextActionSeq = 0;
+  private resetGeneration = 0;
 
   constructor(options: LiveActionArbiterOptions = {}) {
     this.options = options;
@@ -513,6 +514,7 @@ export class LiveActionArbiter {
       }
     }
 
+    const capturedResetGen = this.resetGeneration;
     let inFlightEntry: {
       actionId: string;
       promise: Promise<LiveArbitratedActionResult>;
@@ -588,7 +590,12 @@ export class LiveActionArbiter {
         origin,
       };
 
-      if (dedupeWindow > 0 && dedupeKey && finalResult.ok) {
+      if (
+        this.resetGeneration === capturedResetGen &&
+        dedupeWindow > 0 &&
+        dedupeKey &&
+        finalResult.ok
+      ) {
         this.recentExecutions.set(dedupeKey, {
           at: this.now(),
           actionId,
@@ -597,12 +604,18 @@ export class LiveActionArbiter {
       }
 
       // 5. Post-action immediate fresh frame push so the voice model sees ground-truth post-action state
-      if (finalResult.ok && shouldPushFreshFrameAfterAction(call) && this.options.onAfterVisualMutation) {
+      if (
+        this.resetGeneration === capturedResetGen &&
+        finalResult.ok &&
+        shouldPushFreshFrameAfterAction(call) &&
+        this.options.onAfterVisualMutation
+      ) {
         await Promise.resolve(this.options.onAfterVisualMutation()).catch(() => undefined);
       }
 
       // 6. Passively sync local/sidecar action receipts into Live voice context without triggering unsolicited turns
       if (
+        this.resetGeneration === capturedResetGen &&
         (origin === 'tier0_local_fast_path' || origin === 'helium_sidecar') &&
         finalResult.ok &&
         this.options.onLocalActionReceipt
@@ -635,6 +648,7 @@ export class LiveActionArbiter {
   }
 
   reset(): void {
+    this.resetGeneration += 1;
     this.recentExecutions.clear();
     this.inFlightExecutions.clear();
   }
