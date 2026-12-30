@@ -38,7 +38,7 @@
 - **Material Design 3 极简空间桌面与堆叠窗口卡。** 统一遵循 Google Material Design 3 规范（`packages/design-system/DESIGN.md`）：左上角悬浮「活动记录」卡片流（支持原地展开执行轨迹与定时任务）、灵球旁按需唤出的双行悬浮对话面板、右下角 `⋯` 快捷菜单（Chromium、终端、换一张壁纸、设置），以及支持「单窗口独占 → 平铺画布 → 桌面 1:1 堆叠缩略窗口卡」自然切换的真实应用舞台。
 - **纯 Wayland 按窗口直出（最高 120 FPS）。** 窗口由无头 Wayland 合成器（`wland`，STREAM v2）按独立 Surface 实时流式呈现，告别整屏 VNC 糊画质。
 - **同时兼容任意外部 MCP Agent。** 通过 Streamable HTTP（`http://127.0.0.1:1108/mcp`）或 stdio（`@hi0/mcp-server`）暴露精简的 4 工具 Code Mode 接口（`hi0_search`、`hi0_execute`、`hi0_screenshot`、`human_takeover`），一键接入 Claude Code、Codex、Antigravity、Grok Build 等客户端。
-- **本地纵深安全隔离。** 长期记忆与个性化配置存放于宿主机私有目录（与容器可写 `/workspace` 彻底隔离），禁止 Agent 读取宿主机剪贴板，生成的 HTML 应用在零权限 `node --permission` 子进程中预检，密码自动去敏并由基于 `epoch` 的 `InputArbiter` 自动触发人类接管，容器内物理分离 `guiuser`/`shelluser`，默认启用 RFC1918 出站防火墙，挂载宿主机目录（`/host/<name>`）与 GitHub 推送均需人类显式审批。
+- **本地纵深安全隔离。** 长期记忆与个性化配置存放于宿主机私有目录（与容器可写 `/workspace` 彻底隔离），禁止 Agent 读取宿主机剪贴板，生成的 HTML 应用在零权限 `node --permission` 子进程中预检，密码自动去敏并由基于 `epoch` 的 `InputArbiter` 自动触发人类接管，容器内 `guiuser`（uid 1000，已永久剥离 `CAP_NET_ADMIN`/`NET_RAW`/`SYS_ADMIN`）与零权限 `hi0launcher`（uid 1001，`nologin`）鉴权网关分离，默认启用 Fail-Closed RFC1918 出站防火墙，挂载宿主机目录（`/host/<name>`）与 GitHub 推送均需人类显式审批。
 
 ## 快速开始
 
@@ -124,10 +124,10 @@ npx skills add Rowtion/hi0-computer
             │
             ▼  Apple container (macOS) · WSL 2 (Windows) · Docker / Podman (Linux)
   隔离 Linux 微虚拟机 (container/)
-    ├── wland                纯 Wayland 合成器 (STREAM v2，最高 120 FPS)
-    ├── guiuser (uid 1000)   Chromium, VS Code, LibreOffice, Inkscape, GIMP, Foot, Nautilus
-    ├── shelluser (uid 1001) 与 GUI 物理隔离的脚本与命令执行账号
-    └── 出站防火墙           默认阻断 RFC1918 / 链路本地 / ULA 私网段
+    ├── wland                  纯 Wayland 合成器 (STREAM v2，最高 120 FPS)
+    ├── guiuser (uid 1000)     桌面应用与脚本运行时（已剥离 CAP_NET_ADMIN/NET_RAW/SYS_ADMIN）
+    ├── hi0launcher (uid 1001) nologin 零权限鉴权网关，转发认证后的 Launcher 请求
+    └── 出站防火墙             默认 Fail-Closed 阻断 RFC1918 / 链路本地 / ULA 私网段
 ```
 
 ## 当前状态与已知局限

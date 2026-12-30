@@ -92,8 +92,17 @@ jobs:
       - name: Check architecture & file-size ratchet
         run: pnpm arch:check
 
-      - name: Test architecture ratchet script
-        run: node --test scripts/check-architecture-ratchet.test.mjs
+      - name: Test root verification & tooling scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tests=(scripts/*.test.mjs)
+          if ((${#tests[@]} == 0)); then
+            echo "No scripts/*.test.mjs files found" >&2
+            exit 1
+          fi
+          node --test "${tests[@]}"
 
       - name: Setup uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2

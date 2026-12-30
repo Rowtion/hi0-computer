@@ -124,10 +124,43 @@ if [ "${HI0_WSL_MODE:-0}" = "1" ] && [ -f /sys/fs/cgroup/cgroup.controllers ]; t
   esac
 fi
 
-# Apply egress LAN/metadata firewall and sync proxy files as root before launching guest processes
-if [ -x /usr/local/bin/hi0-firewall.sh ]; then
-  /usr/local/bin/hi0-firewall.sh --refresh-if-changed || true
+# Apply egress LAN/metadata firewall and sync proxy files as root before launching guest processes.
+# Fail-closed by default: abort startup if the firewall script is missing, exits non-zero,
+# or reports ok/firewallActive != true, unless HI0_ALLOW_UNPROTECTED_EGRESS=1 is explicitly set.
+_fw_err=""
+_fw_rc=0
+if [ ! -x /usr/local/bin/hi0-firewall.sh ]; then
+  _fw_err="firewall script missing or not executable: /usr/local/bin/hi0-firewall.sh"
+  _fw_rc=1
+else
+  _fw_out=""
+  if _fw_out="$(/usr/local/bin/hi0-firewall.sh --refresh-if-changed)"; then
+    if [ -n "$_fw_out" ]; then
+      printf '%s\n' "$_fw_out"
+    fi
+    if ! printf '%s\n' "$_fw_out" | grep -Eq '"ok"[[:space:]]*:[[:space:]]*true([[:space:]]*[,}]|$)' \
+      || ! printf '%s\n' "$_fw_out" | grep -Eq '"firewallActive"[[:space:]]*:[[:space:]]*true([[:space:]]*[,}]|$)'; then
+      _fw_err="firewall did not activate (firewallActive != true)"
+      _fw_rc=1
+    fi
+  else
+    _fw_rc=$?
+    if [ -n "$_fw_out" ]; then
+      printf '%s\n' "$_fw_out" >&2
+    fi
+    _fw_err="firewall command exited with status ${_fw_rc}"
+  fi
+  unset _fw_out
 fi
+if [ -n "$_fw_err" ]; then
+  if [ "${HI0_ALLOW_UNPROTECTED_EGRESS:-0}" = "1" ]; then
+    printf '[hi0-entrypoint] WARNING: %s; continuing because HI0_ALLOW_UNPROTECTED_EGRESS=1\n' "$_fw_err" >&2
+  else
+    printf '[hi0-entrypoint] FATAL: %s; aborting startup (set HI0_ALLOW_UNPROTECTED_EGRESS=1 to opt out)\n' "$_fw_err" >&2
+    exit "$_fw_rc"
+  fi
+fi
+unset _fw_err _fw_rc
 
 cat >/run/hi0-gui-session.sh <<'HI0_GUI_SESSION_EOF'
 set -eu

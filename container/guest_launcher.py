@@ -3864,39 +3864,41 @@ class Handler(LiteHTTPRequestHandler):
 _LAUNCHER_SHUTDOWN_EVENT = threading.Event()
 
 
-def _signal_child_group(proc, sig: int) -> bool:
-    """Signal a child process group when isolated from the launcher, else the child.
-
-    Returns True if a signal was dispatched to a running process or process group,
-    or False if the process had already exited.
-    """
-    if proc.poll() is not None:
-        return False
+def _resolve_isolated_pgid(proc, *, allow_zombie: bool = False) -> int | None:
+    """Return child's isolated process-group ID when distinct from launcher's pgrp."""
     pid = getattr(proc, "pid", None)
     if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
         try:
             pgid = os.getpgid(pid)
+            return pgid if pgid > 0 and pgid != os.getpgrp() else None
         except OSError:
-            pgid = None
-        if pgid is not None and pgid != os.getpgrp():
-            try:
-                os.killpg(pgid, sig)
-                return True
-            except PermissionError:
-                pass
-    if sig == signal.SIGKILL:
-        proc.kill()
-    else:
-        proc.terminate()
+            if allow_zombie and pid != os.getpgrp() and _process_group_alive(pid):
+                return pid
+    return None
+
+
+def _signal_child_group(proc, sig: int, pgid: int | None = None) -> bool:
+    """Signal isolated child process group (or child); force SIGKILL on cached pgid."""
+    alive = None if pgid is not None else (proc.poll() is None)
+    target = (
+        pgid if pgid is not None else (_resolve_isolated_pgid(proc) if alive else None)
+    )
+    if target is not None and target > 0 and target != os.getpgrp():
+        try:
+            os.killpg(target, sig)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
+    if (proc.poll() is not None) if alive is None else (not alive):
+        return False
+    (proc.kill if sig == signal.SIGKILL else proc.terminate)()
     return True
 
 
 def shutdown_launcher_children(grace_sec: float = 0.25) -> int:
-    """Stop background helper loops and terminate tracked child processes on exit.
-
-    Prevents orphaned helper processes or background threads from continuing to write
-    to workspace/host files after session termination.
-    """
+    """Stop background helper loops and terminate tracked child processes on exit."""
     import subprocess
 
     _LAUNCHER_SHUTDOWN_EVENT.set()
@@ -3907,11 +3909,25 @@ def shutdown_launcher_children(grace_sec: float = 0.25) -> int:
         procs_to_stop.extend(RETIRED_PROCS)
         RETIRED_PROCS.clear()
 
+    cached_pgids: list[int | None] = []
     terminated = 0
     for proc in procs_to_stop:
+        pgid: int | None = None
         with contextlib.suppress(OSError):
-            if _signal_child_group(proc, signal.SIGTERM):
-                terminated += 1
+            if isinstance(proc, subprocess.Popen) and proc.returncode is None:
+                pgid = _resolve_isolated_pgid(proc, allow_zombie=True)
+            if pgid is not None:
+                if _signal_child_group(proc, signal.SIGTERM, pgid=pgid):
+                    terminated += 1
+            elif proc.poll() is None:
+                pgid = _resolve_isolated_pgid(proc)
+                if pgid is not None:
+                    if _signal_child_group(proc, signal.SIGTERM, pgid=pgid):
+                        terminated += 1
+                else:
+                    proc.terminate()
+                    terminated += 1
+        cached_pgids.append(pgid)
 
     if terminated > 0 and grace_sec > 0:
         deadline = time.monotonic() + grace_sec
@@ -3920,11 +3936,12 @@ def shutdown_launcher_children(grace_sec: float = 0.25) -> int:
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 if proc.poll() is None:
                     proc.wait(timeout=remaining)
-    for proc in procs_to_stop:
+    for proc, pgid in zip(procs_to_stop, cached_pgids, strict=True):
         with contextlib.suppress(OSError):
-            if _signal_child_group(proc, signal.SIGKILL):
+            if _signal_child_group(proc, signal.SIGKILL, pgid=pgid):
                 with contextlib.suppress(OSError, subprocess.SubprocessError):
-                    proc.wait(timeout=0.1)
+                    if proc.poll() is None:
+                        proc.wait(timeout=0.1)
     return terminated
 
 

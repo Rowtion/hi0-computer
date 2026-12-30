@@ -28,7 +28,7 @@ function createStagedBundleFixture(pluginOverrides = {}) {
 
   const assetContents = [
     ['apps/space-console/dist/index.html', `${runtimePrefix}/apps/space-console/dist/index.html`, '<html></html>'],
-    ['packages/wland-hub/dist/firewall.sh', `${runtimePrefix}/packages/wland-hub/dist/firewall.sh`, '#!/bin/sh\n'],
+    ['packages/wland-hub/dist/firewall.py', `${runtimePrefix}/packages/wland-hub/dist/firewall.py`, '#!/usr/bin/env python3\n'],
     [
       'packages/hi0-managed-agent/dist/index.js',
       `${runtimePrefix}/packages/wland-hub/node_modules/@hi0/managed-agent/dist/index.js`,

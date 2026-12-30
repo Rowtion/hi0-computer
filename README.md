@@ -38,7 +38,7 @@ Already using **Claude Code, Codex, Antigravity, Grok Build, or another MCP clie
 - **Material Design 3 Spatial Desktop & Stacked Window Cards.** A calm, zero-clutter Material Design 3 desktop (`packages/design-system/DESIGN.md`): a top-left floating `Activity` card stream with in-place execution timelines and scheduled tasks, a hover-revealed 2-row floating chat dock beside the Spirit Orb, a bottom-right `⋯` quick menu (`Chromium`, `Terminal`, `Shuffle Wallpaper`, `Settings`), and live browser/Linux windows that step cleanly between exclusive focus, tiled canvas, and 1:1 optically scaled stacked miniature cards on the desktop.
 - **Real Isolated Linux Desktop (`wland`, up to 120 FPS).** Windows stream individually from a headless pure-Wayland compositor (`STREAM v2`) — no flat VNC framebuffer — running Chromium, VS Code, LibreOffice, Inkscape, GIMP, and Foot inside a local micro-VM.
 - **Works With Any MCP Agent Too.** Connect Claude Code, Codex, Antigravity, Grok Build, Windsurf, OpenCode, or any custom client over Streamable HTTP (`http://127.0.0.1:1108/mcp`) or stdio (`@hi0/mcp-server`) using 4 Code Mode tools (`hi0_search`, `hi0_execute`, `hi0_screenshot`, `human_takeover`).
-- **Defense-in-Depth Local Security.** Host-private `.hi0/` memory and preferences isolated from guest-writable `/workspace`, zero host clipboard read access, zero-permission Node `--permission` preflight sandbox for synthesized HTML apps, automatic password redaction with epoch-gated human takeover (`InputArbiter`), separated `guiuser`/`shelluser`, RFC1918 egress firewall, and explicit human approval for host folder mounts (`/host/<name>`) and GitHub pushes.
+- **Defense-in-Depth Local Security.** Host-private `.hi0/` memory and preferences isolated from guest-writable `/workspace`, zero host clipboard read access, zero-permission Node `--permission` preflight sandbox for synthesized HTML apps, automatic password redaction with epoch-gated human takeover (`InputArbiter`), capability-dropped `guiuser` (uid 1000) separated from the `hi0launcher` (uid 1001, `nologin`) auth gateway, fail-closed RFC1918 egress firewall, and explicit human approval for host folder mounts (`/host/<name>`) and GitHub pushes.
 
 ## Quick Start
 
@@ -125,10 +125,10 @@ npx skills add Rowtion/hi0-computer
             │
             ▼  Apple container (macOS) · WSL 2 (Windows) · Docker / Podman (Linux)
   Isolated Linux Micro-VM (container/)
-    ├── wland                pure-Wayland compositor (STREAM v2, up to 120 FPS)
-    ├── guiuser (uid 1000)   Chromium, VS Code, LibreOffice, Inkscape, GIMP, Foot, Nautilus
-    ├── shelluser (uid 1001) isolated script & shell execution user
-    └── egress firewall      blocks private RFC1918 / link-local / ULA ranges
+    ├── wland                  pure-Wayland compositor (STREAM v2, up to 120 FPS)
+    ├── guiuser (uid 1000)     desktop apps & shell runtime (CAP_NET_ADMIN/NET_RAW/SYS_ADMIN dropped)
+    ├── hi0launcher (uid 1001) nologin zero-capability auth gateway for launcher API
+    └── egress firewall        fail-closed RFC1918 / link-local / ULA egress block
 ```
 
 ## Current Status & Limitations

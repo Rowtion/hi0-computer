@@ -11,6 +11,7 @@ import unittest
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
@@ -7853,67 +7854,82 @@ class GuestLauncherShutdownTests(unittest.TestCase):
         # Repeated calls are idempotent and return 0 once tables are cleared
         self.assertEqual(guest_launcher.shutdown_launcher_children(grace_sec=0.05), 0)
 
+    @staticmethod
+    def _is_pid_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        with contextlib.suppress(OSError):
+            s = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+            i = s.rfind(")")
+            if i != -1 and s[i + 1 :].split()[:1] in (["Z"], ["X"], ["x"]):
+                return False
+        return True
+
     def test_shutdown_launcher_children_kills_isolated_process_group_descendants(
         self,
     ) -> None:
-        child_pid_file = os.path.join(self.tmp.name, "descendant.pid")
-        # Parent ignores SIGTERM, spawns a long-lived descendant in the same
-        # process group, writes descendant PID, then sleeps.
-        script = (
-            "import signal, subprocess, sys, time\n"
-            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-            f"with open({child_pid_file!r}, 'w', encoding='utf-8') as f:\n"
-            "    f.write(str(child.pid))\n"
-            "    f.flush()\n"
-            "time.sleep(60)\n"
-        )
-        parent = subprocess.Popen(
-            [sys.executable, "-c", script],
-            start_new_session=True,
-        )
-        descendant_pid: int | None = None
-        try:
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline:
-                if os.path.exists(child_pid_file):
-                    with open(child_pid_file, encoding="utf-8") as f:
-                        raw = f.read().strip()
-                    if raw.isdigit():
-                        descendant_pid = int(raw)
-                        break
-                time.sleep(0.02)
-            self.assertIsNotNone(descendant_pid, "descendant process did not start")
-            assert descendant_pid is not None
-
-            guest_launcher.PROCESSES["slow-tree"] = parent
-            terminated = guest_launcher.shutdown_launcher_children(grace_sec=0.05)
-            self.assertEqual(terminated, 1)
-            self.assertIsNotNone(parent.poll())
-
-            # Wait briefly for kernel teardown of the killed descendant
-            kill_deadline = time.monotonic() + 2.0
-            descendant_alive = True
-            while time.monotonic() < kill_deadline:
+        for mode in ("leader_ignores", "leader_exits", "leader_zombie"):
+            with self.subTest(mode=mode):
+                guest_launcher._LAUNCHER_SHUTDOWN_EVENT.clear()
+                pf = Path(self.tmp.name) / f"desc-{mode}.pid"
+                child_code = (
+                    "import os, pathlib, signal, time\n"
+                    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                    f"p = pathlib.Path({str(pf)!r}); t = p.with_suffix('.tmp')\n"
+                    "t.write_text(str(os.getpid()), 'utf-8'); t.replace(p); time.sleep(60)\n"
+                )
+                head = (
+                    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                    if mode == "leader_ignores"
+                    else ""
+                )
+                tail = (
+                    f"while not os.path.exists({str(pf)!r}): time.sleep(0.01)\n"
+                    if mode == "leader_zombie"
+                    else "time.sleep(60)\n"
+                )
+                script = f"import os, signal, subprocess, sys, time\n{head}subprocess.Popen([sys.executable, '-c', {child_code!r}])\n{tail}"
+                parent = subprocess.Popen(
+                    [sys.executable, "-c", script], start_new_session=True
+                )
+                pgid, desc_pid = os.getpgid(parent.pid), None
                 try:
-                    os.kill(descendant_pid, 0)
-                except ProcessLookupError:
-                    descendant_alive = False
-                    break
-                time.sleep(0.02)
-            self.assertFalse(
-                descendant_alive,
-                f"descendant pid {descendant_pid} survived process-group SIGKILL",
-            )
-        finally:
-            if parent.poll() is None:
-                with contextlib.suppress(OSError):
-                    os.killpg(os.getpgid(parent.pid), signal.SIGKILL)
-                with contextlib.suppress(OSError, subprocess.SubprocessError):
-                    parent.wait(timeout=1.0)
-            if descendant_pid is not None:
-                with contextlib.suppress(OSError):
-                    os.kill(descendant_pid, signal.SIGKILL)
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        if (
+                            pf.exists()
+                            and (raw := pf.read_text("utf-8").strip()).isdigit()
+                        ):
+                            desc_pid = int(raw)
+                            break
+                        time.sleep(0.02)
+                    self.assertIsNotNone(desc_pid, "descendant did not start")
+                    assert desc_pid is not None
+                    if mode == "leader_zombie":
+                        time.sleep(0.05)
+                    guest_launcher.PROCESSES["slow-tree"] = parent
+                    self.assertEqual(
+                        guest_launcher.shutdown_launcher_children(grace_sec=0.15), 1
+                    )
+                    self.assertIsNotNone(parent.poll())
+                    end = time.monotonic() + 2.0
+                    while time.monotonic() < end and self._is_pid_alive(desc_pid):
+                        time.sleep(0.02)
+                    self.assertFalse(
+                        self._is_pid_alive(desc_pid), f"[{mode}] {desc_pid} survived"
+                    )
+                finally:
+                    with contextlib.suppress(OSError):
+                        os.killpg(pgid, signal.SIGKILL)
+                    with contextlib.suppress(OSError, subprocess.SubprocessError):
+                        parent.wait(timeout=1.0)
+                    if desc_pid is not None:
+                        with contextlib.suppress(OSError):
+                            os.kill(desc_pid, signal.SIGKILL)
 
     def test_shutdown_launcher_children_same_pgrp_fallback_and_reaped_guard(
         self,

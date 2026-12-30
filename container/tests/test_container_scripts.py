@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 CONTAINER_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -366,6 +367,24 @@ class TestContainerScriptsHardening(unittest.TestCase):
         self.assertIn("import boot_setup; boot_setup.main()", text)
         self.assertIn("import boot_setup; boot_setup.ensure_wsl_ldconfig()", text)
         self.assertIn("/usr/local/bin/hi0-firewall.sh --refresh-if-changed", text)
+        fw_blk = "#" + text.split("# Apply egress LAN", 1)[1].split("cat >/run", 1)[0]
+        self.assertNotIn("|| true", fw_blk)
+        with tempfile.TemporaryDirectory() as fw_tmp:
+            fw, run = Path(fw_tmp) / "fw.sh", subprocess.run
+            fw_src = fw_blk.replace("/usr/local/bin/hi0-firewall.sh", str(fw))
+            for body, opt, rc, tag in (
+                (None, "0", 1, "FATAL"),
+                ("exit 7", "0", 7, "FATAL"),
+                ('echo \'{"ok":false,"firewallActive":false}\'', "0", 1, "FATAL"),
+                ('echo \'{"ok":true,"firewallActive":true}\'', "0", 0, ""),
+                ("exit 7", "1", 0, "WARNING"),
+            ):
+                if body:
+                    fw.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+                    fw.chmod(0o755)
+                env = {**os.environ, "HI0_ALLOW_UNPROTECTED_EGRESS": opt}
+                r = run(["sh", "-euc", fw_src], env=env, capture_output=True, text=True)
+                self.assertEqual((r.returncode, tag in r.stderr), (rc, True), r.stderr)
         self.assertNotIn("su -s /bin/sh", text)
         self.assertNotIn("safe_mkdir()", text)
         self.assertNotIn("safe_chown()", text)
