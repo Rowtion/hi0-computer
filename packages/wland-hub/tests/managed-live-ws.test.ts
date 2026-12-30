@@ -2279,9 +2279,11 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.equal(synthAck.status, 'generating_in_background');
 
     await waitForCondition(
-      () => browserMsgs.some((m) => m.type === 'live.output' && m.final === true),
+      () =>
+        browserMsgs.some((m) => m.type === 'live.output' && m.final === true && typeof m.text === 'string' && m.text.length > 0) &&
+        browserMsgs.some((m) => m.type === 'live.output' && m.final === true && typeof m.savedOutputPath === 'string'),
       3_000,
-      'final Dual-Engine synthesized hi0-ui live.output frame',
+      'final Dual-Engine synthesized hi0-ui live.output frame + async savedOutputPath patch',
     );
     assert.equal(
       upstreamWsMessages.some((m) => m.event_type === 'input'),
@@ -2295,7 +2297,9 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       'synthesizing',
       'First live.output frame must immediately announce status="synthesizing" for instant skeleton card feedback',
     );
-    const finalSynthFrame = outFrames[outFrames.length - 1]!;
+    const finalSynthFrame = outFrames.find(
+      (m) => m.final === true && typeof m.text === 'string' && m.text.length > 0,
+    )!;
     const finalText = String(finalSynthFrame.text ?? '');
     assert.match(finalText, /^```hi0-ui\n/);
     assert.match(finalText, /"stateKey": "targetFps"/);
@@ -2307,7 +2311,10 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.match(capturedSidecarBodies[0]!, /Atomic drmModeAtomicCommit latency/);
 
     // Confirm saved deliverable in `/workspace/out/` contains valid `hi0-ui` spec
-    const savedPath = String(finalSynthFrame.savedOutputPath ?? '');
+    const savedMetaFrame = outFrames.find(
+      (m) => m.final === true && typeof m.savedOutputPath === 'string',
+    )!;
+    const savedPath = String(savedMetaFrame.savedOutputPath ?? '');
     assert.ok(savedPath.startsWith('/workspace/out/'));
     const diskText = readFileSync(join(workspaceDir, savedPath.replace(/^\/workspace\//, '')), 'utf8');
     assert.match(diskText, /```hi0-ui/);
@@ -2560,15 +2567,15 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     );
 
     const finalSecond = browserMsgs.find(
-      (m) =>
-        m.type === 'live.output' &&
-        m.final === true &&
-        m.title === 'Updated Cloud Cost Estimator',
+      (m) => m.type === 'live.output' && m.final === true && m.title === 'Updated Cloud Cost Estimator' && typeof m.text === 'string' && m.text.length > 0,
     )!;
     assert.notEqual(finalSecond.outputId, firstOutputId);
     assert.match(String(finalSecond.text ?? ''), /"stateKey": "nodes"/);
+    const findSecondMeta = () =>
+      browserMsgs.find((m) => m.type === 'live.output' && m.outputId === finalSecond.outputId && m.final === true && typeof m.savedOutputPath === 'string');
+    await waitForCondition(() => Boolean(findSecondMeta()), 2_000, 'async savedOutputPath metadata patch for second synthesis');
     assert.ok(
-      typeof finalSecond.savedOutputPath === 'string' && finalSecond.savedOutputPath.startsWith('/workspace/out/'),
+      String(findSecondMeta()?.savedOutputPath ?? '').startsWith('/workspace/out/'),
       'Synthesized deliverables must auto-persist to /workspace/out/ by default so dismissing never loses work',
     );
     const readyMsg = browserMsgs.find((m) => m.type === 'live.ready')!;
@@ -3537,9 +3544,10 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     await waitForCondition(
       () =>
         browserMsgs.some((m) => m.type === 'live.output' && m.final === true && typeof m.html === 'string') &&
-        browserMsgs.some((m) => m.type === 'live.output' && m.final === true && typeof m.savedOutputPath === 'string'),
+        browserMsgs.some((m) => m.type === 'live.output' && m.final === true && typeof m.savedOutputPath === 'string') &&
+        browserMsgs.some((m) => m.type === 'live.output' && m.final === true && typeof m.artifactId === 'string'),
       3_000,
-      'final kind="html" live.output + async saved metadata',
+      'final kind="html" live.output + async saved & artifact metadata',
     );
 
     const outFrames = browserMsgs.filter((m) => m.type === 'live.output');
@@ -3559,21 +3567,25 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.doesNotMatch(renderedHtml, /evil\.invalid/);
     assert.match(renderedHtml, /id="chess-board"/);
 
-    const metadataFrame = outFrames.find(
+    const savedMetaFrame = outFrames.find(
       (m) => m.status === 'completed' && m.final === true && typeof m.savedOutputPath === 'string',
     )!;
-    assert.ok(metadataFrame, 'Async persistence must emit lightweight metadata update with savedOutputPath');
-    const savedPath = String(metadataFrame.savedOutputPath ?? '');
+    assert.ok(savedMetaFrame, 'Async persistence must emit lightweight metadata update with savedOutputPath');
+    const savedPath = String(savedMetaFrame.savedOutputPath ?? '');
     assert.match(savedPath, /^\/workspace\/out\/.*\.html$/);
     const savedOnDisk = readFileSync(join(workspaceDir, savedPath.replace(/^\/workspace\//, '')), 'utf8');
     assert.match(savedOnDisk, /id="chess-board"/);
 
     // Must return an isolated separate-origin previewUrl so inline <script> executes cleanly
     // without inheriting the console index.html strict `script-src 'self'` CSP!
-    const previewUrl = String(metadataFrame.previewUrl ?? '');
+    const artifactMetaFrame = outFrames.find(
+      (m) => m.status === 'completed' && m.final === true && typeof m.artifactId === 'string',
+    )!;
+    assert.ok(artifactMetaFrame, 'Async artifact publish must emit lightweight metadata update with artifactId');
+    const previewUrl = String(artifactMetaFrame.previewUrl ?? '');
     assert.match(previewUrl, /^http:\/\/(?:127\.0\.0\.1|[a-z2-7]{26}\.a\.localhost):\d+\/(?:a\/[a-zA-Z0-9_-]+\/|preview\/[a-f0-9]+\/out\/.*\.html)$/);
-    assert.ok(typeof metadataFrame.artifactId === 'string' && metadataFrame.artifactId.length > 0);
-    assert.equal(metadataFrame.artifactVersion, 1);
+    assert.ok(typeof artifactMetaFrame.artifactId === 'string' && artifactMetaFrame.artifactId.length > 0);
+    assert.equal(artifactMetaFrame.artifactVersion, 1);
     const parsedPreview = new URL(previewUrl);
     assert.notEqual(parsedPreview.port, String(hub.port));
     const previewRes = await new Promise<{ status: number; csp: string; body: string }>(

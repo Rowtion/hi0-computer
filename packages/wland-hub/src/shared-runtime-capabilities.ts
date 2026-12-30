@@ -42,6 +42,7 @@ import type {
   HostBrowserScriptResult,
 } from './host-browser-manager.js';
 import { runHtmlUiSynthesisPipeline } from './live/html-ui-synthesis-pipeline.js';
+import { scheduleGuardedOutputSave } from './live/async-output-persistence.js';
 import type {
   LiveReflexActuators,
   LiveReflexHostBrowserLike,
@@ -1860,6 +1861,7 @@ export function createHubSharedCapabilities(
   const completedArtifacts = new Map<string, SharedCanvasArtifactRecord>();
   let activeCards: SharedCanvasCardSummary[] = [];
   const activeTextSyntheses = new Map<string, AbortController>();
+  const artifactIdByOutputId = new Map<string, string>();
   const saveGenerationByOutputId = new Map<string, number>();
 
   const canvasArtifacts: SharedCanvasArtifactStore = {
@@ -1885,11 +1887,15 @@ export function createHubSharedCapabilities(
   const cancelCanvasSynthesis = (targetOutputId?: string): boolean => {
     const cleanId = typeof targetOutputId === 'string' ? targetOutputId.trim() : '';
     if (cleanId) {
+      saveGenerationByOutputId.set(cleanId, (saveGenerationByOutputId.get(cleanId) ?? 0) + 1);
       const ctrl = activeTextSyntheses.get(cleanId);
       if (!ctrl) return false;
       activeTextSyntheses.delete(cleanId);
       ctrl.abort();
       return true;
+    }
+    for (const id of saveGenerationByOutputId.keys()) {
+      saveGenerationByOutputId.set(id, (saveGenerationByOutputId.get(id) ?? 0) + 1);
     }
     if (activeTextSyntheses.size === 0) return false;
     for (const ctrl of activeTextSyntheses.values()) {
@@ -2238,6 +2244,7 @@ export function createHubSharedCapabilities(
           else ctx.signal.addEventListener('abort', onParentAbort, { once: true });
         }
         activeTextSyntheses.set(outputId, synthAbort);
+        saveGenerationByOutputId.set(outputId, (saveGenerationByOutputId.get(outputId) ?? 0) + 1);
 
         const broadcast = deps.broadcastSpatialDeliverable!;
         const synthesize = deps.synthesizeIntelligentUi!;
@@ -2328,6 +2335,7 @@ export function createHubSharedCapabilities(
           };
 
           if (synthMode === 'app') {
+            const existingArtId = isInPlaceUpdate ? artifactIdByOutputId.get(outputId) : undefined;
             const appResult = await runHtmlUiSynthesisPipeline({
               sessionId: ctx.sessionId,
               outputId,
@@ -2348,12 +2356,14 @@ export function createHubSharedCapabilities(
                   title: displayLabel,
                   content: safeHtml,
                 });
+                if (activeTextSyntheses.get(outputId) === synthAbort) {
+                  activeTextSyntheses.delete(outputId);
+                }
               },
               publishArtifact: deps.publishLiveHtmlArtifact,
+              ...(existingArtId ? { existingArtifactId: existingArtId } : {}),
               publishTitle: displayLabel,
-              returnEarlyOnPublish: true,
               onCompleted: ({ safeHtml }) => {
-                // Fallback when ArtifactService is unavailable in standalone unit tests
                 broadcast({
                   sessionId: ctx.sessionId,
                   outputId,
@@ -2368,14 +2378,19 @@ export function createHubSharedCapabilities(
                   source: 'text-agent',
                 });
               },
+              onPublishSettled: (published) => {
+                if (published.artifactId) artifactIdByOutputId.set(outputId, published.artifactId);
+              },
               ...(saveToOutputs && deps.saveCanvasOutput
                 ? { saveOutput: deps.saveCanvasOutput }
                 : {}),
               saveTitle: displayLabel,
               filenameSource: displayLabel,
               filenameOptions: { prefixOutputId: true, preserveCjk: true },
-              onSaveMetadataReady: ({ savedPath, previewUrl }) => {
-                if (savedPath || previewUrl) {
+              onSaveMetadataReady: ({ savedPath, previewUrl, published }) => {
+                const publishedArtifactId = published?.artifactId || undefined;
+                const publishedArtifactVersion = published?.version;
+                if (savedPath || previewUrl || publishedArtifactId) {
                   broadcast({
                     sessionId: ctx.sessionId,
                     outputId,
@@ -2385,6 +2400,10 @@ export function createHubSharedCapabilities(
                     delta: '',
                     ...(previewUrl ? { previewUrl } : {}),
                     ...(savedPath ? { savedOutputPath: savedPath } : {}),
+                    ...(publishedArtifactId ? { artifactId: publishedArtifactId } : {}),
+                    ...(publishedArtifactVersion
+                      ? { artifactVersion: publishedArtifactVersion }
+                      : {}),
                     final: true,
                     timestamp: Date.now(),
                     source: 'text-agent',
@@ -2395,20 +2414,6 @@ export function createHubSharedCapabilities(
 
             if (appResult.status === 'aborted') {
               return { ok: false, aborted: true, outputId };
-            }
-            if (appResult.status === 'published_early') {
-              const publishedArt = appResult.published;
-              return {
-                ok: true,
-                ready: true,
-                renderedOnCanvas: true,
-                outputId: `art_${publishedArt.artifactId}`,
-                artifactId: publishedArt.artifactId,
-                version: publishedArt.version,
-                mode: 'app',
-                inPlaceUpdate: isInPlaceUpdate,
-                title: publishedArt.title || displayLabel,
-              };
             }
             if (appResult.status === 'completed') {
               return {
@@ -2508,24 +2513,16 @@ export function createHubSharedCapabilities(
             );
           }
 
-          let savedPath: string | undefined;
-          if (saveToOutputs && deps.saveCanvasOutput) {
-            const saved = await deps
-              .saveCanvasOutput({
-                title: displayLabel,
-                content: finalFencedText,
-                sessionId: ctx.sessionId,
-              })
-              .catch(() => null);
-            if (saved?.path) savedPath = saved.path;
-          }
-
           canvasArtifacts.rememberArtifact({
             outputId,
             kind: 'hi0-ui',
             title: displayLabel,
             content: finalFencedText,
           });
+          if (activeTextSyntheses.get(outputId) === synthAbort) {
+            activeTextSyntheses.delete(outputId);
+          }
+
           broadcast({
             sessionId: ctx.sessionId,
             outputId,
@@ -2537,11 +2534,27 @@ export function createHubSharedCapabilities(
               : finalFencedText,
             text: finalFencedText,
             ...(cardSources.length > 0 ? { sources: cardSources } : {}),
-            ...(savedPath ? { savedOutputPath: savedPath } : {}),
             final: true,
             timestamp: Date.now(),
             source: 'text-agent',
           });
+
+          if (saveToOutputs && deps.saveCanvasOutput) {
+            const saveCanvasOutput = deps.saveCanvasOutput;
+            scheduleGuardedOutputSave({
+              outputId,
+              saveGenerationByOutputId,
+              save: () => saveCanvasOutput({ title: displayLabel, content: finalFencedText, sessionId: ctx.sessionId }),
+              isStillValid: () => !synthAbort.signal.aborted && !activeTextSyntheses.has(outputId),
+              onSavedPath: (savedPath) => {
+                broadcast({
+                  sessionId: ctx.sessionId, outputId, kind: 'hi0-ui',
+                  ...(cleanTitle ? { title: cleanTitle } : {}), status: 'completed', delta: '',
+                  savedOutputPath: savedPath, final: true, timestamp: Date.now(), source: 'text-agent',
+                });
+              },
+            });
+          }
 
           return {
             ok: true,
@@ -2551,10 +2564,11 @@ export function createHubSharedCapabilities(
             mode: 'dashboard',
             inPlaceUpdate: isInPlaceUpdate,
             title: displayLabel,
-            ...(savedPath ? { savedOutputPath: savedPath } : {}),
           };
         } finally {
-          activeTextSyntheses.delete(outputId);
+          if (activeTextSyntheses.get(outputId) === synthAbort) {
+            activeTextSyntheses.delete(outputId);
+          }
           if (ctx.signal) {
             ctx.signal.removeEventListener('abort', onParentAbort);
           }

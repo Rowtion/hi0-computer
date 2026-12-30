@@ -457,10 +457,19 @@ describe('Hub shared runtime capabilities', () => {
         undefined,
         'Incremental streaming frame must omit redundant full text to keep WS traffic O(N)',
       );
-      assert.equal(broadcasts[broadcasts.length - 1]?.status, 'completed');
-      assert.match(String(broadcasts[broadcasts.length - 1]?.text ?? ''), /"unit": "°C"/);
+      const firstCompleted = broadcasts.find(
+        (b) => b.outputId === cardId && b.status === 'completed' && typeof b.text === 'string' && b.text.length > 0,
+      );
+      assert.ok(firstCompleted, 'Must broadcast completed hi0-ui frame immediately');
+      assert.match(String(firstCompleted.text ?? ''), /"unit": "°C"/);
+      await new Promise((r) => setTimeout(r, 20));
+      const firstMeta = broadcasts.find(
+        (b) => b.outputId === cardId && b.status === 'completed' && typeof b.savedOutputPath === 'string',
+      );
+      assert.ok(firstMeta, 'Must broadcast lightweight savedOutputPath patch once dashboard save settles');
 
       // 2. Refine same card in place via targetOutputId (as if Voice or follow-up text asked to switch to °F)
+      const beforeRefineBroadcastCount = broadcasts.length;
       const refineRes = await bundle.registry.execute(
         'synthesize_intelligent_ui',
         { goal: '把温度全部换成华氏度', targetOutputId: cardId },
@@ -470,7 +479,11 @@ describe('Hub shared runtime capabilities', () => {
       assert.equal(refineRes.outputId, cardId);
       assert.equal(refineRes.inPlaceUpdate, true);
       assert.match(String(seenSynthOpts[1]?.previousContent ?? ''), /"unit": "°C"/);
-      assert.match(String(broadcasts[broadcasts.length - 1]?.text ?? ''), /"unit": "°F"/);
+      const refineCompleted = broadcasts
+        .slice(beforeRefineBroadcastCount)
+        .find((b) => b.outputId === cardId && b.status === 'completed' && typeof b.text === 'string');
+      assert.ok(refineCompleted, 'Must broadcast refined completed hi0-ui frame immediately');
+      assert.match(String(refineCompleted.text ?? ''), /"unit": "°F"/);
 
       // 3. Freeform HTML app via text worker delivers inline HTML immediately and attaches isolated previewUrl asynchronously
       const beforeAppBroadcastCount = broadcasts.length;

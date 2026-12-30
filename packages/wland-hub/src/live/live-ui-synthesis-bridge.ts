@@ -34,6 +34,7 @@ import {
 } from '../shared-runtime-capabilities.js';
 import type { CdpTarget } from '../vm-driver.js';
 import { runHtmlUiSynthesisPipeline } from './html-ui-synthesis-pipeline.js';
+import { scheduleGuardedOutputSave } from './async-output-persistence.js';
 import type { OutboundFramePriority } from './live-ws-gateway.js';
 
 export interface ActiveCanvasAppState {
@@ -255,6 +256,7 @@ export class LiveUiSynthesisBridge {
     const entry = this.activeSyntheses.get(outputId);
     if (!entry) return false;
     this.activeSyntheses.delete(outputId);
+    this.saveGenerationByOutputId.set(outputId, (this.saveGenerationByOutputId.get(outputId) ?? 0) + 1);
     try {
       entry.abort.abort();
     } catch {
@@ -788,6 +790,7 @@ export class LiveUiSynthesisBridge {
       kind: deliverableKind,
       ...(cleanTitle ? { title: cleanTitle } : {}),
     });
+    this.saveGenerationByOutputId.set(outputId, (this.saveGenerationByOutputId.get(outputId) ?? 0) + 1);
 
     const startCursorLabel = cleanTitle || cleanGoal.slice(0, 32) || 'Artifact';
     this.deps.emitLiveAgentCursor({
@@ -1066,15 +1069,7 @@ export class LiveUiSynthesisBridge {
           publishArtifact: this.deps.publishLiveHtmlArtifact,
           ...(existingArtId ? { existingArtifactId: existingArtId } : {}),
           publishTitle: cleanTitle || cleanGoal.slice(0, 72),
-          publishTimeoutMs: 1_500,
-          reserveSaveGenerationBeforePublish: true,
-          onCompleted: ({ safeHtml, published }) => {
-            const publishedArtifactId = published?.artifactId || undefined;
-            const publishedArtifactVersion = published?.version;
-            if (publishedArtifactId) {
-              this.artifactIdByOutputId.set(outputId, publishedArtifactId);
-            }
-
+          onCompleted: ({ safeHtml }) => {
             this.deps.sendClientJson({
               type: 'live.output',
               sessionId: synthesisSessionId,
@@ -1085,9 +1080,6 @@ export class LiveUiSynthesisBridge {
               delta: '',
               text: '',
               html: safeHtml,
-              ...(published?.previewUrl ? { previewUrl: published.previewUrl } : {}),
-              ...(publishedArtifactId ? { artifactId: publishedArtifactId } : {}),
-              ...(publishedArtifactVersion ? { artifactVersion: publishedArtifactVersion } : {}),
               final: true,
               timestamp: Date.now(),
             });
@@ -1097,6 +1089,9 @@ export class LiveUiSynthesisBridge {
                 ? `[系统事件] 交互应用「${displayLabel}」(outputId=${outputId}) 已在 Artifact 工作台${isInPlaceUpdate ? '原地更新' : '打开'}并可直接操作（内置的即时引擎会代表你和用户实时配合，应用状态也会持续同步给你）。请用一句简短自然的中文告诉用户已经准备好了。`
                 : `[System event] Interactive app "${displayLabel}" (outputId=${outputId}) is now ${isInPlaceUpdate ? 'updated in place' : 'open in the Artifact Workbench'} and ready to interact with on screen (its built-in engine acts on your behalf in real time and syncs updates back to you). Briefly tell the user in one short sentence that it is ready.`,
             );
+          },
+          onPublishSettled: (published) => {
+            if (published.artifactId) this.artifactIdByOutputId.set(outputId, published.artifactId);
           },
           saveOutput: this.deps.saveLiveOutput,
           saveTitle: cleanTitle || cleanGoal.slice(0, 72),
@@ -1227,32 +1222,6 @@ export class LiveUiSynthesisBridge {
         );
       }
 
-      let savedPath: string | undefined;
-      const shouldAutoSave = saveToOutputs !== false;
-      if (shouldAutoSave && this.deps.saveLiveOutput) {
-        const saved = await this.deps
-          .saveLiveOutput({
-            title: cleanTitle || cleanGoal.slice(0, 72),
-            content: finalFencedText,
-            sessionId: synthesisSessionId,
-          })
-          .catch(() => null);
-        if (saved?.path) {
-          savedPath = saved.path;
-        }
-      }
-
-      try {
-        this.deps.host.appendLiveMessage?.(synthesisSessionId, {
-          role: 'assistant',
-          text: finalFencedText,
-          titleHint: cleanTitle || cleanGoal.slice(0, 64),
-          channel: 'voice',
-        });
-      } catch {
-        // Non-fatal
-      }
-
       this.streamedOutputState = { id: outputId, emittedText: finalFencedText };
       this.rememberCompletedCanvasArtifact({
         outputId,
@@ -1279,15 +1248,41 @@ export class LiveUiSynthesisBridge {
         text: finalFencedText,
         ...(cardSources.length > 0 ? { sources: cardSources } : {}),
         final: true,
-        ...(savedPath ? { savedOutputPath: savedPath } : {}),
         timestamp: Date.now(),
       });
-
       this.deps.notifyVoiceSystemEvent(
         preferZhNotice
           ? `[系统事件] 交互视图「${displayLabel}」(outputId=${outputId}) 已在画布上${isInPlaceUpdate ? '原地更新' : '渲染'}完成。请用一句简短自然的中文告诉用户已经准备好了。`
           : `[System event] Interactive view "${displayLabel}" (outputId=${outputId}) is now ${isInPlaceUpdate ? 'updated in place' : 'rendered'} on screen. Briefly tell the user in one short sentence that it is ready.`,
       );
+      try {
+        this.deps.host.appendLiveMessage?.(synthesisSessionId, {
+          role: 'assistant',
+          text: finalFencedText,
+          titleHint: cleanTitle || cleanGoal.slice(0, 64),
+          channel: 'voice',
+        });
+      } catch {
+        // Non-fatal
+      }
+
+      const shouldAutoSave = saveToOutputs !== false;
+      if (shouldAutoSave && this.deps.saveLiveOutput) {
+        const saveLiveOutput = this.deps.saveLiveOutput;
+        scheduleGuardedOutputSave({
+          outputId,
+          saveGenerationByOutputId: this.saveGenerationByOutputId,
+          save: () => saveLiveOutput({ title: cleanTitle || cleanGoal.slice(0, 72), content: finalFencedText, sessionId: synthesisSessionId }),
+          isStillValid: () => !this.deps.isCleanedUp() && !synthAbort.signal.aborted && !this.activeSyntheses.has(outputId) && this.deps.isClientOpen(),
+          onSavedPath: (savedPath) => {
+            this.deps.sendClientJson({
+              type: 'live.output', sessionId: synthesisSessionId, outputId, kind: 'hi0-ui',
+              ...(cleanTitle ? { title: cleanTitle } : {}), status: 'completed', delta: '',
+              savedOutputPath: savedPath, final: true, timestamp: Date.now(),
+            });
+          },
+        });
+      }
     } catch (err) {
       const safeErr = redactSecretText(err instanceof Error ? err.message : String(err));
       console.warn('[hi0-live] background synthesize_intelligent_ui failed:', safeErr);
@@ -1314,28 +1309,38 @@ export class LiveUiSynthesisBridge {
   async renderLiveOutput(output: LiveVisualOutputPayload): Promise<Record<string, unknown>> {
     this.clearOutputStreamTimer();
     const originSessionId = this.deps.getActiveSessionId();
-    let savedPath: string | undefined;
-    if (output.saveToOutputs && this.deps.saveLiveOutput) {
-      const saved = await this.deps
-        .saveLiveOutput({
-          title: output.title,
-          content: output.markdown,
-          sessionId: originSessionId,
-        })
-        .catch(() => null);
-      if (saved?.path) {
-        savedPath = saved.path;
-      }
-    }
-
     if (this.deps.isCleanedUp() || this.deps.getActiveSessionId() !== originSessionId) {
-      return savedPath ? { savedOutputPath: savedPath } : {};
+      return {};
     }
 
     const cleanMarkdown = redactSecretText(output.markdown);
     const cleanTitle = output.title ? redactSecretText(output.title) : undefined;
     if (!cleanMarkdown.trim()) {
       return {};
+    }
+
+    let savedPath: string | undefined;
+    let finalChunkEmitted = false;
+    if (output.saveToOutputs && this.deps.saveLiveOutput) {
+      const saveLiveOutput = this.deps.saveLiveOutput;
+      scheduleGuardedOutputSave({
+        outputId: output.id,
+        saveGenerationByOutputId: this.saveGenerationByOutputId,
+        save: () => saveLiveOutput({ title: output.title, content: output.markdown, sessionId: originSessionId }),
+        isStillValid: () => !this.deps.isCleanedUp() && this.deps.getActiveSessionId() === originSessionId && !this.activeSyntheses.has(output.id) && this.deps.isClientOpen(),
+        onSavedPath: (resolvedPath) => {
+          savedPath = resolvedPath;
+          if (finalChunkEmitted) {
+            this.deps.sendClientJson({
+              type: 'live.output', sessionId: originSessionId, outputId: output.id,
+              ...(cleanTitle ? { title: cleanTitle } : {}), delta: '',
+              savedOutputPath: resolvedPath, final: true, timestamp: Date.now(),
+            });
+          }
+        },
+      });
+    } else {
+      this.saveGenerationByOutputId.set(output.id, (this.saveGenerationByOutputId.get(output.id) ?? 0) + 1);
     }
 
     const canAppendIncremental =
@@ -1352,6 +1357,7 @@ export class LiveUiSynthesisBridge {
 
     if (this.deps.outputStreamIntervalMs <= 0) {
       this.streamedOutputState = { id: output.id, emittedText: cleanMarkdown };
+      finalChunkEmitted = true;
       this.deps.sendClientJson({
         type: 'live.output',
         sessionId: originSessionId,
@@ -1372,6 +1378,7 @@ export class LiveUiSynthesisBridge {
 
     if (chunks.length === 0) {
       this.streamedOutputState = { id: output.id, emittedText: cleanMarkdown };
+      finalChunkEmitted = true;
       this.deps.sendClientJson({
         type: 'live.output',
         sessionId: originSessionId,
@@ -1388,6 +1395,7 @@ export class LiveUiSynthesisBridge {
 
     if (chunks.length === 1) {
       this.streamedOutputState = { id: output.id, emittedText: cleanMarkdown };
+      finalChunkEmitted = true;
       this.deps.sendClientJson({
         type: 'live.output',
         sessionId: originSessionId,
@@ -1419,6 +1427,7 @@ export class LiveUiSynthesisBridge {
       idx += 1;
       const isFinal = idx >= chunks.length;
       if (isFinal) {
+        finalChunkEmitted = true;
         this.clearOutputStreamTimer();
       }
       this.deps.sendClientJson({
@@ -1453,6 +1462,9 @@ export class LiveUiSynthesisBridge {
     this.streamedOutputState = null;
     this.discoveredSourcesByUrl.clear();
     this.discoveredPageSummariesByUrl.clear();
+    if (!preserveSessionId) {
+      this.saveGenerationByOutputId.clear();
+    }
     let preservedMatchingSynthesis = false;
     for (const [id, entry] of Array.from(this.activeSyntheses.entries())) {
       if (preserveSessionId && entry.sessionId === preserveSessionId) {
@@ -1475,6 +1487,7 @@ export class LiveUiSynthesisBridge {
 
   dispose(): void {
     this.clearOutputStreamTimer();
+    this.saveGenerationByOutputId.clear();
     this.abortAllSyntheses({ emitTerminal: false });
   }
 }

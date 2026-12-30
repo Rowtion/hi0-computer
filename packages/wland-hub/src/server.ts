@@ -38,6 +38,7 @@ import {
   type PendingHostFolderLinkRequest,
 } from './activity.js';
 import { AppIconStore, isValidAppIconId } from './app-icons.js';
+import { createCoalescedBackgroundTask } from './live/async-output-persistence.js';
 import { MacAppUpdater } from './app-updater.js';
 import { AppleContainerInstaller } from './apple-container-installer.js';
 import {
@@ -2951,6 +2952,20 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
   let livePlaybackVolume = 1.0;
   let managedAgentHostRef: ReturnType<typeof createManagedAgentHost> | null = null;
+  const outputsActivitySnapshotTask = createCoalescedBackgroundTask<string | undefined>(
+    async (wsRoot) => {
+      const updatedOutputs = await listOutputsWithOwners(wsRoot);
+      broadcastActivityEvent({
+        type: 'activity.snapshot',
+        entries: activityLog,
+        recentOutputs: updatedOutputs,
+        recentClients: listRecentClients(),
+        liveHierarchies: sessionTracker.getLiveHierarchies(),
+        shellRuns: shellRuns.listRuns(),
+      });
+    },
+  );
+
   const saveCanvasOutput = async ({
     title,
     content,
@@ -2973,15 +2988,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       sessionId,
     });
     if (!saved.ok) return null;
-    const updatedOutputs = await listOutputsWithOwners(wsRoot);
-    broadcastActivityEvent({
-      type: 'activity.snapshot',
-      entries: activityLog,
-      recentOutputs: updatedOutputs,
-      recentClients: listRecentClients(),
-      liveHierarchies: sessionTracker.getLiveHierarchies(),
-      shellRuns: shellRuns.listRuns(),
-    });
+    outputsActivitySnapshotTask.schedule(wsRoot);
     const previewUrl =
       wsRoot && saved.relPath.toLowerCase().endsWith('.html')
         ? (workspacePreview.issueFilePreviewUrl(wsRoot, saved.relPath) ?? undefined)
@@ -3048,7 +3055,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         title: title || 'Interactive App',
         html,
         agent: 'hi0-builtin',
-        openOnStage: true,
+        openOnStage: false,
         sessionId,
       });
       return {
@@ -6105,7 +6112,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         title: title || 'Interactive App',
         html,
         agent: 'hi0-voice',
-        openOnStage: true,
+        openOnStage: false,
         sessionId,
       });
       return {
@@ -6530,6 +6537,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
                 },
               },
               { name: 'timerManager.dispose', run: () => hubSharedCapabilities.timerManager.dispose() },
+              { name: 'outputsSnapshot.dispose', run: () => outputsActivitySnapshotTask.dispose() },
               { name: 'controlCoordinator.dispose', run: () => controlCoordinator.dispose() },
               {
                 name: 'cancelAllPendingFolderLinkRequests',
