@@ -46,6 +46,11 @@ import { SurfaceErrorBoundary } from './components/SurfaceErrorBoundary';
 import { extractLiveTailLines, StageLiveStreamStrip } from './components/StageLiveStreamStrip';
 import { syncHostBrowserViewerFocus } from './components/host-browser-helpers';
 import { shouldYieldGlobalShortcut } from './lib/keyboard-shortcut-guard';
+import {
+  focusSystemWindowZ,
+  INITIAL_SYSTEM_WINDOW_Z,
+  type SystemWindowId,
+} from './lib/system-window-z';
 import type { Hi0ImLinkedArtifactInfo } from './managed-agent/Hi0ImPanel';
 import {
   IntelligentUiActionProvider,
@@ -661,30 +666,38 @@ export function App() {
   const [focusedSystemWindow, setFocusedSystemWindow] = useState<
     'activity' | 'settings' | 'artifacts-library' | 'artifact-workbench' | 'quick-look' | null
   >(null);
-  const [systemWindowZ, setSystemWindowZ] = useState({
-    settings: 100,
-    artifactsLibrary: 100,
-    artifactWorkbench: 100,
-    quickLook: 100,
-  });
+  const [systemWindowZ, setSystemWindowZ] = useState(INITIAL_SYSTEM_WINDOW_Z);
   const [nativeApps, setNativeApps] = useState<Record<NativeAppId, NativeAppWindowState>>({
     activity: { id: 'activity', open: false, minimized: false, zIndex: 100 },
   });
 
   const focusSystemWindow = useCallback(
-    (id: 'settings' | 'artifacts-library' | 'artifact-workbench' | 'quick-look') => {
+    (id: SystemWindowId) => {
       wlandRef.current?.input.blur();
       setFocusedNativeApp(null);
       setFocusedSystemWindow(id);
-      const z = allocateWindowZ();
-      setSystemWindowZ((prev) => {
-        if (id === 'settings') return { ...prev, settings: z };
-        if (id === 'artifacts-library') return { ...prev, artifactsLibrary: z };
-        if (id === 'artifact-workbench') return { ...prev, artifactWorkbench: z };
-        return { ...prev, quickLook: z };
-      });
+      setSystemWindowZ((prev) =>
+        focusSystemWindowZ(prev, id, windowZRef.current, allocateWindowZ),
+      );
     },
     [allocateWindowZ],
+  );
+
+  const handleFocusArtifactsLibrary = useCallback(
+    () => focusSystemWindow('artifacts-library'),
+    [focusSystemWindow],
+  );
+  const handleFocusArtifactWorkbench = useCallback(
+    () => focusSystemWindow('artifact-workbench'),
+    [focusSystemWindow],
+  );
+  const handleFocusQuickLook = useCallback(
+    () => focusSystemWindow('quick-look'),
+    [focusSystemWindow],
+  );
+  const handleFocusSettings = useCallback(
+    () => focusSystemWindow('settings'),
+    [focusSystemWindow],
   );
 
   const [orbObstacleRect, setOrbObstacleRect] = useState<ViewportObstacleBox | null>(null);
@@ -4814,7 +4827,7 @@ export function App() {
                   companionSide={companionSide}
                   zIndex={systemWindowZ.artifactsLibrary}
                   focused={focusedSystemWindow === 'artifacts-library'}
-                  onFocus={() => focusSystemWindow('artifacts-library')}
+                  onFocus={handleFocusArtifactsLibrary}
                   onClose={() => {
                     setArtifactsLibraryOpen(false);
                     setFocusedSystemWindow((curr) => (curr === 'artifacts-library' ? null : curr));
@@ -5760,7 +5773,7 @@ export function App() {
               topStripVisible={workspaceStripVisible}
               zIndex={systemWindowZ.artifactWorkbench}
               focused={focusedSystemWindow === 'artifact-workbench'}
-              onFocus={() => focusSystemWindow('artifact-workbench')}
+              onFocus={handleFocusArtifactWorkbench}
               returnFocusRef={artifactWorkbenchReturnFocusRef}
               stageToggle={
                 activeDesktopId !== 'home' && desktopViewMode === 'artifact'
@@ -5800,7 +5813,7 @@ export function App() {
               focused={focusedSystemWindow === 'quick-look'}
               companionOpen={companionDrawerOpen}
               companionSide={companionSide}
-              onFocus={() => focusSystemWindow('quick-look')}
+              onFocus={handleFocusQuickLook}
               onClose={() => {
                 handleQuickLookClose();
                 setFocusedSystemWindow((curr) => (curr === 'quick-look' ? null : curr));
@@ -5845,7 +5858,7 @@ export function App() {
               focused={focusedSystemWindow === 'settings'}
               companionOpen={companionDrawerOpen}
               companionSide={companionSide}
-              onFocus={() => focusSystemWindow('settings')}
+              onFocus={handleFocusSettings}
             requestedRoute={settingsRequestedRoute}
             theme={theme}
             themePreference={themePreference}

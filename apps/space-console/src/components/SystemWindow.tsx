@@ -390,7 +390,6 @@ export function SystemWindow({
       const target = ev.target as HTMLElement | null;
       if (target?.closest(INTERACTIVE_DRAG_EXCLUDE)) return;
 
-      onFocus?.();
       if (maximized) return;
 
       ev.preventDefault();
@@ -445,7 +444,7 @@ export function SystemWindow({
       window.addEventListener('pointerup', onUp);
       window.addEventListener('pointercancel', onUp);
     },
-    [onFocus, maximized, companionOpen, companionSide, minWidth, minHeight, windowId],
+    [maximized, companionOpen, companionSide, minWidth, minHeight, windowId],
   );
 
   const handleResizePointerDown = useCallback(
@@ -453,7 +452,6 @@ export function SystemWindow({
       if (ev.button !== 0 || maximized) return;
       ev.preventDefault();
       ev.stopPropagation();
-      onFocus?.();
 
       const pointerId = ev.pointerId;
       const startX = ev.clientX;
@@ -530,7 +528,7 @@ export function SystemWindow({
       window.addEventListener('pointerup', onUp);
       window.addEventListener('pointercancel', onUp);
     },
-    [maximized, onFocus, minWidth, minHeight, windowId, companionOpen, companionSide],
+    [maximized, minWidth, minHeight, windowId, companionOpen, companionSide],
   );
 
   if (!open) return null;
