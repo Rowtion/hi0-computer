@@ -186,7 +186,7 @@ export async function executeSharedCapabilityWithDeadline<TCtx extends { readonl
   formatError: (err: unknown) => string,
 ): Promise<Record<string, unknown>> {
   if (ctx.signal?.aborted) {
-    return { ok: false, error: 'capability_aborted', name };
+    return { ok: false, aborted: true, error: 'capability_aborted', name };
   }
   const outcome = await raceWithToolDeadline(
     (effectiveSignal) => execute(args, effectiveSignal ? { ...ctx, signal: effectiveSignal } : ctx),
@@ -196,7 +196,7 @@ export async function executeSharedCapabilityWithDeadline<TCtx extends { readonl
     return { ok: false, error: 'tool_timeout', name, timeoutMs: outcome.timeoutMs };
   }
   if (outcome.status === 'aborted') {
-    return { ok: false, error: 'capability_aborted', name };
+    return { ok: false, aborted: true, error: 'capability_aborted', name };
   }
   if (outcome.status === 'rejected') {
     return { ok: false, error: formatError(outcome.error) || 'capability_execution_failed' };

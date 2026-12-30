@@ -251,6 +251,7 @@ describe('SharedCapabilityRegistry (Single Source of Truth for Voice + Text)', (
     );
     assert.deepEqual(voiceRes, {
       ok: false,
+      aborted: true,
       error: 'capability_aborted',
       name: 'abort_guard_test',
     });
@@ -268,6 +269,7 @@ describe('SharedCapabilityRegistry (Single Source of Truth for Voice + Text)', (
     );
     assert.deepEqual(textRes, {
       ok: false,
+      aborted: true,
       error: 'capability_aborted',
       name: 'abort_guard_test',
     });
@@ -369,6 +371,7 @@ describe('SharedCapabilityRegistry (Single Source of Truth for Voice + Text)', (
       );
       assert.deepEqual(midAbortRes, {
         ok: false,
+        aborted: true,
         error: 'capability_aborted',
         name: 'hung_cap',
       });
