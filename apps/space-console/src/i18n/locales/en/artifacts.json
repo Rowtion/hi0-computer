@@ -86,6 +86,7 @@
   "artifact.gallery.deleteConfirm": "Delete this Artifact and its version history?",
   "artifact.gallery.rename": "Rename",
   "artifact.gallery.renameAria": "Rename artifact title",
+  "artifact.gallery.renameTitleAria": "{{title}}, Rename artifact title",
   "artifact.gallery.renameHint": "Click to rename",
   "artifact.gallery.moveToFolder": "Move to folder",
   "artifact.gallery.archive": "Archive",
