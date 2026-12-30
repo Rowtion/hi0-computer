@@ -40,6 +40,7 @@ import {
   patchArtifactMeta,
 } from './artifact-api';
 import { ArtifactDeleteConfirmDialog } from './ArtifactDeleteConfirmDialog';
+import { ArtifactInlineRename } from './ArtifactInlineRename';
 import { ArtifactMoveFolderDialog } from './ArtifactMoveFolderDialog';
 import {
   buildAuthenticatedArtifactThumbUrl,
@@ -145,9 +146,16 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const searchWrapRef = useRef<HTMLDivElement | null>(null);
-  const renameWrapRef = useRef<HTMLDivElement | null>(null);
+  const titleTriggerRefs = useRef<Map<string, RefObject<HTMLButtonElement | null>>>(new Map());
   const pendingRenameFocusRef = useRef(false);
-  const renameCommittedOrCancelledRef = useRef(false);
+  const getTitleTriggerRef = useCallback((id: string): RefObject<HTMLButtonElement | null> => {
+    let ref = titleTriggerRefs.current.get(id);
+    if (!ref) {
+      ref = { current: null };
+      titleTriggerRefs.current.set(id, ref);
+    }
+    return ref;
+  }, []);
   const searchShortcut = useMemo(
     () => (detectClientHostOs() === 'macos' ? '⌘F' : 'Ctrl+F'),
     [],
@@ -179,26 +187,9 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
   });
 
   const cancelRename = useCallback(() => {
-    renameCommittedOrCancelledRef.current = true;
     setEditingId(null);
     setEditingTitle('');
   }, []);
-
-  useEscapeLayer(open && editingId !== null, ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY + 4, () => {
-    cancelRename();
-    return true;
-  });
-
-  // Focus inline rename input when opened
-  useEffect(() => {
-    if (!editingId) return;
-    const timer = window.setTimeout(() => {
-      const inputEl = renameWrapRef.current?.querySelector('input');
-      inputEl?.focus();
-      inputEl?.select();
-    }, 10);
-    return () => window.clearTimeout(timer);
-  }, [editingId]);
 
   // Reset transient overlays when window closes
   useEffect(() => {
@@ -224,7 +215,6 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
   }, [open]);
 
   const startRename = useCallback((item: ArtifactSummaryItem) => {
-    renameCommittedOrCancelledRef.current = false;
     pendingRenameFocusRef.current = true;
     setOpenMenuId(null);
     setEditingId(item.id);
@@ -233,8 +223,6 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
 
   const commitRename = useCallback(
     async (item: ArtifactSummaryItem) => {
-      if (renameCommittedOrCancelledRef.current) return;
-      renameCommittedOrCancelledRef.current = true;
       const trimmed = editingTitle.trim();
       setEditingId(null);
       setEditingTitle('');
@@ -708,40 +696,25 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
 
                 <div className="hi0-artlib-card__info">
                   <div className="hi0-artlib-card__text">
-                    {isEditing ? (
-                      <div
-                        ref={renameWrapRef}
-                        className="hi0-artlib-rename-wrap"
-                        onClick={(ev) => ev.stopPropagation()}
-                      >
-                        <Input
-                          label={t('artifact.gallery.renameAria')}
-                          hideLabel
-                          value={editingTitle}
-                          onChange={(ev) => setEditingTitle(ev.target.value)}
-                          onBlur={() => void commitRename(item)}
-                          onKeyDown={(ev) => {
-                            if (ev.key === 'Enter') {
-                              ev.preventDefault();
-                              void commitRename(item);
-                            } else if (ev.key === 'Escape') {
-                              ev.preventDefault();
-                              ev.stopPropagation();
-                              cancelRename();
-                            }
-                          }}
-                        />
-                      </div>
-                    ) : (
-                      <ChromeButton
-                        className="hi0-artlib-card__title-btn"
-                        onClick={() => {
+                    <ArtifactInlineRename
+                      editing={open && isEditing}
+                      value={editingTitle}
+                      inputLabel={t('artifact.gallery.renameAria')}
+                      escapePriority={ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY + 4}
+                      triggerRef={getTitleTriggerRef(item.id)}
+                      editWrapClassName="hi0-artlib-rename-wrap"
+                      triggerProps={{
+                        className: 'hi0-artlib-card__title-btn',
+                        onClick: () => {
                           onOpenArtifact(item);
-                        }}
-                      >
-                        <span className="hi0-artlib-card__title">{item.title}</span>
-                      </ChromeButton>
-                    )}
+                        },
+                      }}
+                      onChange={setEditingTitle}
+                      onCommit={() => commitRename(item)}
+                      onCancel={cancelRename}
+                    >
+                      <span className="hi0-artlib-card__title">{item.title}</span>
+                    </ArtifactInlineRename>
                     <span className="hi0-artlib-card__time">
                       {formatOpenedRelative(item.updatedAt, locale)}
                     </span>
@@ -786,65 +759,53 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
             });
             return (
               <div key={item.id} className="hi0-artlib-list-row">
-                {isEditing ? (
-                  <div className="hi0-artlib-list-row__editing">
-                    <div className="hi0-artlib-list-thumb">
-                      {thumbUrl ? (
-                        <img src={thumbUrl} alt={item.title} loading="lazy" />
-                      ) : (
-                        <Layers size={15} strokeWidth={1.6} aria-hidden="true" />
-                      )}
+                <ArtifactInlineRename
+                  editing={open && isEditing}
+                  value={editingTitle}
+                  inputLabel={t('artifact.gallery.renameAria')}
+                  escapePriority={ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY + 4}
+                  triggerRef={getTitleTriggerRef(item.id)}
+                  editWrapClassName="hi0-artlib-rename-wrap hi0-artlib-rename-wrap--list"
+                  renderEditContainer={(editNode) => (
+                    <div className="hi0-artlib-list-row__editing">
+                      <div className="hi0-artlib-list-thumb">
+                        {thumbUrl ? (
+                          <img src={thumbUrl} alt={item.title} loading="lazy" />
+                        ) : (
+                          <Layers size={15} strokeWidth={1.6} aria-hidden="true" />
+                        )}
+                      </div>
+                      {editNode}
+                      <span className="hi0-artlib-card__time">
+                        {formatOpenedRelative(item.updatedAt, locale)}
+                      </span>
                     </div>
-                    <div
-                      ref={renameWrapRef}
-                      className="hi0-artlib-rename-wrap hi0-artlib-rename-wrap--list"
-                      onClick={(ev) => ev.stopPropagation()}
-                    >
-                      <Input
-                        label={t('artifact.gallery.renameAria')}
-                        hideLabel
-                        value={editingTitle}
-                        onChange={(ev) => setEditingTitle(ev.target.value)}
-                        onBlur={() => void commitRename(item)}
-                        onKeyDown={(ev) => {
-                          if (ev.key === 'Enter') {
-                            ev.preventDefault();
-                            void commitRename(item);
-                          } else if (ev.key === 'Escape') {
-                            ev.preventDefault();
-                            ev.stopPropagation();
-                            cancelRename();
-                          }
-                        }}
-                      />
-                    </div>
-                    <span className="hi0-artlib-card__time">
-                      {formatOpenedRelative(item.updatedAt, locale)}
-                    </span>
-                  </div>
-                ) : (
-                  <ChromeButton
-                    className="hi0-artlib-list-row__main"
-                    aria-label={t('artifactsLibrary.openDesktopAria' as never, {
+                  )}
+                  triggerProps={{
+                    className: 'hi0-artlib-list-row__main',
+                    'aria-label': t('artifactsLibrary.openDesktopAria' as never, {
                       title: item.title,
-                    })}
-                    onClick={() => {
+                    }),
+                    onClick: () => {
                       onOpenArtifact(item);
-                    }}
-                  >
-                    <div className="hi0-artlib-list-thumb">
-                      {thumbUrl ? (
-                        <img src={thumbUrl} alt={item.title} loading="lazy" />
-                      ) : (
-                        <Layers size={15} strokeWidth={1.6} aria-hidden="true" />
-                      )}
-                    </div>
-                    <span className="hi0-artlib-list-title">{item.title}</span>
-                    <span className="hi0-artlib-card__time">
-                      {formatOpenedRelative(item.updatedAt, locale)}
-                    </span>
-                  </ChromeButton>
-                )}
+                    },
+                  }}
+                  onChange={setEditingTitle}
+                  onCommit={() => commitRename(item)}
+                  onCancel={cancelRename}
+                >
+                  <div className="hi0-artlib-list-thumb">
+                    {thumbUrl ? (
+                      <img src={thumbUrl} alt={item.title} loading="lazy" />
+                    ) : (
+                      <Layers size={15} strokeWidth={1.6} aria-hidden="true" />
+                    )}
+                  </div>
+                  <span className="hi0-artlib-list-title">{item.title}</span>
+                  <span className="hi0-artlib-card__time">
+                    {formatOpenedRelative(item.updatedAt, locale)}
+                  </span>
+                </ArtifactInlineRename>
 
                 <div className="hi0-artlib-list-actions">
                   {publicUrl ? (
