@@ -140,6 +140,24 @@ function parseCodeLanguage(raw?: string): EditorLanguage {
   return 'text';
 }
 
+const MemoizedHi0UiCodeBlock = memo(function Hi0UiCodeBlock({
+  code,
+  language,
+}: {
+  code: string;
+  language?: string;
+}) {
+  const highlighted = useMemo(
+    () => (code ? renderHighlightedCode(code, parseCodeLanguage(language)) : null),
+    [code, language],
+  );
+  return (
+    <pre className="hi0-iui__code">
+      <code>{highlighted}</code>
+    </pre>
+  );
+});
+
 function mapBadgeTone(tone?: Hi0UiTone): 'neutral' | 'info' | 'success' | 'warning' | 'danger' {
   if (
     tone === 'info' ||
@@ -1636,11 +1654,7 @@ const MemoizedHi0UiNode = memo(function Hi0UiNodeView({
       );
 
     case 'code':
-      return (
-        <pre key={pathKey} className="hi0-iui__code">
-          <code>{renderHighlightedCode(node.code, parseCodeLanguage(node.language))}</code>
-        </pre>
-      );
+      return <MemoizedHi0UiCodeBlock key={pathKey} code={node.code} language={node.language} />;
 
     case 'slider':
       return renderSlider(node, pathKey);

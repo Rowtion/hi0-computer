@@ -781,6 +781,27 @@ function SpaceQuickLookOverlayBody({
     };
   }, [activeMeta, docState.path, docState.text]);
 
+  const renderedMarkdown = useMemo(() => {
+    if (activeMeta?.kind !== 'markdown' || !docState.text) return null;
+    if (hasInlineHi0UiDeliverableFence(docState.text)) return null;
+    const rel = activeMeta.rel;
+    return renderMarkdownDocument(docState.text, {
+      resolveImageSrc: (rawSrc) => resolveQuickLookMarkdownImageSrc(rawSrc, rel),
+    });
+  }, [activeMeta?.kind, activeMeta?.rel, docState.text]);
+
+  const renderedCode = useMemo(() => {
+    if (activeMeta?.kind !== 'code' || !docState.text) return null;
+    return renderHighlightedCode(docState.text, classifyWorkspaceFile(activeMeta.name).language);
+  }, [activeMeta?.kind, activeMeta?.name, docState.text]);
+
+  const renderedHtmlFallback = useMemo(() => {
+    if (activeMeta?.kind !== 'html' || !htmlPreview.fallbackText || htmlPreview.path !== activeMeta.rel) {
+      return null;
+    }
+    return renderHighlightedCode(htmlPreview.fallbackText, 'html');
+  }, [activeMeta?.kind, activeMeta?.rel, htmlPreview.path, htmlPreview.fallbackText]);
+
   const activeXlsxSheets =
     activeMeta?.kind === 'spreadsheet' && sheetState.path === activeMeta.rel
       ? sheetState.sheets
@@ -1276,9 +1297,7 @@ function SpaceQuickLookOverlayBody({
                     />
                   ) : htmlPreview.fallbackText !== null && htmlPreview.path === activeMeta.rel ? (
                     <div className="hi0-ql-card__body">
-                      <pre className="hi0-ql-code">
-                        {renderHighlightedCode(htmlPreview.fallbackText, 'html')}
-                      </pre>
+                      <pre className="hi0-ql-code">{renderedHtmlFallback}</pre>
                     </div>
                   ) : (
                     <div className="hi0-ql-empty-state">
@@ -1459,20 +1478,10 @@ function SpaceQuickLookOverlayBody({
                             )}
                           />
                         ) : (
-                          <div className="hi0-md-view">
-                            {renderMarkdownDocument(docState.text, {
-                              resolveImageSrc: (rawSrc) =>
-                                resolveQuickLookMarkdownImageSrc(rawSrc, activeMeta.rel),
-                            })}
-                          </div>
+                          <div className="hi0-md-view">{renderedMarkdown}</div>
                         )
                       ) : activeMeta.kind === 'code' && docState.text ? (
-                        <pre className="hi0-ql-code">
-                          {renderHighlightedCode(
-                            docState.text,
-                            classifyWorkspaceFile(activeMeta.name).language,
-                          )}
-                        </pre>
+                        <pre className="hi0-ql-code">{renderedCode}</pre>
                       ) : docState.text ? (
                         <pre className="hi0-ql-code">{docState.text}</pre>
                       ) : (

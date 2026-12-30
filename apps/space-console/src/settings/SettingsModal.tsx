@@ -26,7 +26,7 @@ import {
   Trash2,
   Wrench,
 } from 'lucide-react';
-import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { m, useReducedMotion } from 'motion/react';
 import { isSettingsRouteId, type SettingsRouteId } from '@hi0/protocol';
 import {
@@ -296,6 +296,11 @@ export function SettingsModal({
       cancelled = true;
     };
   }, [open, route, thirdPartyNotices]);
+
+  const renderedThirdPartyNotices = useMemo(
+    () => (thirdPartyNotices ? renderMarkdownDocument(thirdPartyNotices) : null),
+    [thirdPartyNotices],
+  );
 
   useEffect(() => {
     if (!requestedRoute) return;
@@ -1815,7 +1820,7 @@ export function SettingsModal({
                   {currentRoute === 'general/licenses' ? (
                     <div className="hi0-macset__group hi0-macset__notice-card">
                       <div className="hi0-md-view hi0-macset__notice-pre">
-                        {renderMarkdownDocument(thirdPartyNotices)}
+                        {renderedThirdPartyNotices}
                       </div>
                     </div>
                   ) : null}

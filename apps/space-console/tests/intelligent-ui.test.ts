@@ -1275,3 +1275,93 @@ test('syncHi0UiScopeDefaults preserves touchedKeys and skips walking unchanged s
   assert.doesNotMatch(canvasHtml, /hi0-iui__stack/, 'Empty stack containing only suppressed send_prompt buttons must not render');
 });
 
+test('IntelligentUiRenderer memoizes highlighted code blocks and preserves identical syntax markup across card state updates', async () => {
+  const { setLocale } = await import('../src/i18n');
+  const {
+    compileStreamingHi0Ui,
+    resetHi0UiStateStoreForTest,
+    setHi0UiScopeValue,
+  } = await import('../src/managed-agent/intelligent-ui-compiler');
+  const { IntelligentUiRenderer } = await import('../src/managed-agent/IntelligentUiRenderer');
+  const { renderHighlightedCode } = await import('../src/native-apps/editor-render');
+
+  await setLocale('en', { persist: false, syncStorage: false });
+  resetHi0UiStateStoreForTest();
+
+  const rendererSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/IntelligentUiRenderer.tsx'),
+    'utf8',
+  );
+  assert.match(
+    rendererSrc,
+    /const MemoizedHi0UiCodeBlock = memo\(function Hi0UiCodeBlock\([\s\S]*?useMemo\([\s\S]*?\(code \? renderHighlightedCode\(code,\s*parseCodeLanguage\(language\)\) : null\),[\s\S]*?\[code,\s*language\]/,
+    'IntelligentUiRenderer must wrap code highlighting in a React.memo component using useMemo([code, language])',
+  );
+  assert.match(
+    rendererSrc,
+    /case 'code':\r?\n\s*return <MemoizedHi0UiCodeBlock key=\{pathKey\} code=\{node\.code\} language=\{node\.language\} \/>;/,
+    'IntelligentUiRenderer code branch must delegate to MemoizedHi0UiCodeBlock',
+  );
+
+  const sampleCode = 'export function total(n: number) {\n  return n * 2;\n}';
+  const compiled = compileStreamingHi0Ui(
+    JSON.stringify({
+      version: 1,
+      id: 'memo-code-card',
+      title: 'Code Card',
+      root: {
+        type: 'stack',
+        children: [
+          { type: 'toggle', stateKey: 'enabled', label: 'Enabled', defaultValue: false },
+          { type: 'code', language: 'typescript', code: sampleCode },
+          { type: 'code', language: 'typescript', code: '' },
+        ],
+      },
+    }),
+    { fenceClosed: true },
+  );
+  assert.equal(compiled.ok, true);
+  const scopeKey = 'inline:id:memo-code-card';
+
+  const expectedCodeHtml = renderToStaticMarkup(
+    React.createElement(
+      'pre',
+      { className: 'hi0-iui__code' },
+      React.createElement('code', null, renderHighlightedCode(sampleCode, 'typescript')),
+    ),
+  );
+
+  const htmlBefore = renderToStaticMarkup(
+    React.createElement(IntelligentUiRenderer, {
+      document: compiled.document!,
+      scopeKey,
+      surface: 'inline',
+      streaming: false,
+    }),
+  );
+  assert.ok(
+    htmlBefore.includes(expectedCodeHtml),
+    'MemoizedHi0UiCodeBlock must render identical highlighted markup to renderHighlightedCode',
+  );
+  assert.ok(
+    htmlBefore.includes('<pre class="hi0-iui__code"><code></code></pre>'),
+    'Empty code block must render empty <code> without invoking syntax highlighting',
+  );
+
+  // Unrelated sibling state update preserves identical highlighted code block markup
+  setHi0UiScopeValue(scopeKey, 'enabled', true);
+  const htmlAfter = renderToStaticMarkup(
+    React.createElement(IntelligentUiRenderer, {
+      document: compiled.document!,
+      scopeKey,
+      surface: 'inline',
+      streaming: false,
+    }),
+  );
+  assert.ok(
+    htmlAfter.includes(expectedCodeHtml),
+    'Highlighted code markup must remain identical after unrelated card state update',
+  );
+});
+
+

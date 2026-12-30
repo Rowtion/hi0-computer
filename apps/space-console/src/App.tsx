@@ -4673,6 +4673,38 @@ export function App() {
     setQuickLookPath(rel);
   }, []);
 
+  const handleQuickLookOverlayClose = useCallback(() => {
+    handleQuickLookClose();
+    setFocusedSystemWindow((curr) => (curr === 'quick-look' ? null : curr));
+  }, [handleQuickLookClose]);
+
+  const handleQuickLookUpgradeToArtifact = useCallback(
+    (relPath: string, title: string) => {
+      setQuickLookPath(null);
+      const relativeFile = relPath.replace(/^\/?workspace\//, '').replace(/^\/+/, '');
+      const cleanTitle = title.trim();
+      const targetLabel =
+        cleanTitle && relativeFile && cleanTitle !== relativeFile
+          ? `${cleanTitle} (${relativeFile})`
+          : cleanTitle || relativeFile;
+      const prompt =
+        locale === 'en'
+          ? `Turn ${targetLabel} into an interactive dashboard artifact.`
+          : `请把 ${targetLabel} 做成一个可交互的数据看板作品。`;
+      void managedActions.sendPrompt(prompt);
+    },
+    [locale, managedActions],
+  );
+
+  const handleSettingsOpenChange = useCallback(
+    (next: boolean) => {
+      setSettingsOpen(next);
+      if (next) focusSystemWindow('settings');
+      else setFocusedSystemWindow((curr) => (curr === 'settings' ? null : curr));
+    },
+    [focusSystemWindow],
+  );
+
   if (hubOffline) {
     return (
       <>
@@ -5842,25 +5874,9 @@ export function App() {
               companionOpen={companionDrawerOpen}
               companionSide={companionSide}
               onFocus={handleFocusQuickLook}
-              onClose={() => {
-                handleQuickLookClose();
-                setFocusedSystemWindow((curr) => (curr === 'quick-look' ? null : curr));
-              }}
+              onClose={handleQuickLookOverlayClose}
               onSelectPath={handleQuickLookSelectPath}
-              onUpgradeToArtifact={(relPath, title) => {
-                setQuickLookPath(null);
-                const relativeFile = relPath.replace(/^\/?workspace\//, '').replace(/^\/+/, '');
-                const cleanTitle = title.trim();
-                const targetLabel =
-                  cleanTitle && relativeFile && cleanTitle !== relativeFile
-                    ? `${cleanTitle} (${relativeFile})`
-                    : cleanTitle || relativeFile;
-                const prompt =
-                  locale === 'en'
-                    ? `Turn ${targetLabel} into an interactive dashboard artifact.`
-                    : `请把 ${targetLabel} 做成一个可交互的数据看板作品。`;
-                void managedActions.sendPrompt(prompt);
-              }}
+              onUpgradeToArtifact={handleQuickLookUpgradeToArtifact}
             />
           </Suspense>
         ) : null}
@@ -5877,11 +5893,7 @@ export function App() {
           <Suspense fallback={<ModalSuspenseFallback />}>
             <SettingsModal
               open={settingsOpen}
-              onOpenChange={(next) => {
-                setSettingsOpen(next);
-                if (next) focusSystemWindow('settings');
-                else setFocusedSystemWindow((curr) => (curr === 'settings' ? null : curr));
-              }}
+              onOpenChange={handleSettingsOpenChange}
               zIndex={systemWindowZ.settings}
               focused={focusedSystemWindow === 'settings'}
               companionOpen={companionDrawerOpen}

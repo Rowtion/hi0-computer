@@ -1065,3 +1065,139 @@ test('SpaceQuickLookOverlay copy content wires polite live announcements on succ
   assert.deepEqual(announcements, [{ message: 'Copied', politeness: 'polite' }]);
 });
 
+test('App.tsx stabilizes overlay/modal callbacks and SpaceQuickLookOverlay & SettingsModal memoize markdown and code parsing', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { dirname, resolve } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const { SpaceQuickLookOverlay } = await import('../src/components/SpaceQuickLookOverlay');
+  const { resolveQuickLookMarkdownImageSrc } = await import('../src/components/quick-look-helpers');
+  const { renderHighlightedCode, renderMarkdownDocument } = await import(
+    '../src/native-apps/editor-render'
+  );
+
+  const __dirname = dirname(fileURLToPath(import.meta.url));
+  const appSrc = readFileSync(resolve(__dirname, '../src/App.tsx'), 'utf8');
+  const overlaySrc = readFileSync(
+    resolve(__dirname, '../src/components/SpaceQuickLookOverlay.tsx'),
+    'utf8',
+  );
+  const settingsSrc = readFileSync(
+    resolve(__dirname, '../src/settings/SettingsModal.tsx'),
+    'utf8',
+  );
+
+  // SpaceQuickLookOverlay preserves its React.memo boundary
+  assert.equal(
+    (SpaceQuickLookOverlay as unknown as { $$typeof?: symbol }).$$typeof,
+    Symbol.for('react.memo'),
+    'SpaceQuickLookOverlay must remain wrapped in React.memo',
+  );
+
+  // App.tsx passes stable useCallback handlers rather than inline closures
+  assert.match(
+    appSrc,
+    /const handleQuickLookOverlayClose = useCallback\([\s\S]*?handleQuickLookClose\(\);[\s\S]*?setFocusedSystemWindow\([\s\S]*?\],\s*\);/,
+    'App.tsx must memoize SpaceQuickLookOverlay onClose via useCallback',
+  );
+  assert.match(
+    appSrc,
+    /const handleQuickLookUpgradeToArtifact = useCallback\([\s\S]*?managedActions\.sendPrompt\(prompt\);[\s\S]*?\[locale,\s*managedActions\]/,
+    'App.tsx must memoize SpaceQuickLookOverlay onUpgradeToArtifact via useCallback',
+  );
+  assert.match(
+    appSrc,
+    /const handleSettingsOpenChange = useCallback\([\s\S]*?focusSystemWindow\('settings'\);[\s\S]*?\[focusSystemWindow\]/,
+    'App.tsx must memoize SettingsModal onOpenChange via useCallback',
+  );
+  assert.match(
+    appSrc,
+    /<SpaceQuickLookOverlay[\s\S]*?onClose=\{handleQuickLookOverlayClose\}[\s\S]*?onUpgradeToArtifact=\{handleQuickLookUpgradeToArtifact\}/,
+    'SpaceQuickLookOverlay must receive memoized onClose and onUpgradeToArtifact props',
+  );
+  assert.match(
+    appSrc,
+    /<SettingsModal[\s\S]*?onOpenChange=\{handleSettingsOpenChange\}/,
+    'SettingsModal must receive memoized onOpenChange prop',
+  );
+
+  // SpaceQuickLookOverlay memoizes markdown, code, and HTML fallback parsing with proper invalidation keys
+  assert.match(
+    overlaySrc,
+    /const renderedMarkdown = useMemo\(\(\) => \{[\s\S]*?if \(activeMeta\?\.kind !== 'markdown' \|\| !docState\.text\) return null;[\s\S]*?if \(hasInlineHi0UiDeliverableFence\(docState\.text\)\) return null;[\s\S]*?renderMarkdownDocument\(docState\.text,[\s\S]*?\[activeMeta\?\.kind,\s*activeMeta\?\.rel,\s*docState\.text\]/,
+    'SpaceQuickLookOverlay must memoize renderMarkdownDocument keyed on kind, rel, and text',
+  );
+  assert.match(
+    overlaySrc,
+    /const renderedCode = useMemo\(\(\) => \{[\s\S]*?if \(activeMeta\?\.kind !== 'code' \|\| !docState\.text\) return null;[\s\S]*?renderHighlightedCode\(docState\.text,\s*classifyWorkspaceFile\(activeMeta\.name\)\.language\);[\s\S]*?\[activeMeta\?\.kind,\s*activeMeta\?\.name,\s*docState\.text\]/,
+    'SpaceQuickLookOverlay must memoize renderHighlightedCode keyed on kind, name, and text',
+  );
+  assert.match(
+    overlaySrc,
+    /const renderedHtmlFallback = useMemo\(\(\) => \{[\s\S]*?if \(activeMeta\?\.kind !== 'html' \|\| !htmlPreview\.fallbackText \|\| htmlPreview\.path !== activeMeta\.rel\)[\s\S]*?return null;[\s\S]*?renderHighlightedCode\(htmlPreview\.fallbackText,\s*'html'\);[\s\S]*?\[activeMeta\?\.kind,\s*activeMeta\?\.rel,\s*htmlPreview\.path,\s*htmlPreview\.fallbackText\]/,
+    'SpaceQuickLookOverlay must memoize HTML fallback highlighting keyed on kind, rel, path, and fallbackText',
+  );
+  assert.match(
+    overlaySrc,
+    /<div className="hi0-md-view">\{renderedMarkdown\}<\/div>/,
+    'SpaceQuickLookOverlay JSX must render memoized renderedMarkdown',
+  );
+  assert.match(
+    overlaySrc,
+    /<pre className="hi0-ql-code">\{renderedCode\}<\/pre>/,
+    'SpaceQuickLookOverlay JSX must render memoized renderedCode',
+  );
+  assert.match(
+    overlaySrc,
+    /<pre className="hi0-ql-code">\{renderedHtmlFallback\}<\/pre>/,
+    'SpaceQuickLookOverlay JSX must render memoized renderedHtmlFallback',
+  );
+
+  // SettingsModal memoizes thirdPartyNotices markdown parsing and skips empty string
+  assert.match(
+    settingsSrc,
+    /const renderedThirdPartyNotices = useMemo\([\s\S]*?\(thirdPartyNotices \? renderMarkdownDocument\(thirdPartyNotices\) : null\),[\s\S]*?\[thirdPartyNotices\]/,
+    'SettingsModal must memoize renderMarkdownDocument(thirdPartyNotices) keyed on thirdPartyNotices',
+  );
+  assert.match(
+    settingsSrc,
+    /\{renderedThirdPartyNotices\}/,
+    'SettingsModal JSX must render memoized renderedThirdPartyNotices',
+  );
+
+  // Identical markdown in different directories resolves distinct relative image URLs via activeMeta.rel
+  const sharedMd = '# Report\n\n![Chart](./chart.png)';
+  const dirAHtml = renderToStaticMarkup(
+    React.createElement(
+      'div',
+      { className: 'hi0-md-view' },
+      renderMarkdownDocument(sharedMd, {
+        resolveImageSrc: (rawSrc) => resolveQuickLookMarkdownImageSrc(rawSrc, 'out/q1/report.md'),
+      }),
+    ),
+  );
+  const dirBHtml = renderToStaticMarkup(
+    React.createElement(
+      'div',
+      { className: 'hi0-md-view' },
+      renderMarkdownDocument(sharedMd, {
+        resolveImageSrc: (rawSrc) => resolveQuickLookMarkdownImageSrc(rawSrc, 'out/q2/report.md'),
+      }),
+    ),
+  );
+  assert.match(dirAHtml, /out%2Fq1%2Fchart\.png/);
+  assert.match(dirBHtml, /out%2Fq2%2Fchart\.png/);
+  assert.notEqual(dirAHtml, dirBHtml);
+
+  // Code highlighting output preserves syntax token classes
+  const codeHtml = renderToStaticMarkup(
+    React.createElement(
+      'pre',
+      { className: 'hi0-ql-code' },
+      renderHighlightedCode('export const count = 42;', 'typescript'),
+    ),
+  );
+  assert.match(codeHtml, /hi0-tok-kw/);
+  assert.match(codeHtml, /hi0-tok-num/);
+});
+
+
