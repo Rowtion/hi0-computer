@@ -9,7 +9,6 @@
   overflow-y: auto;
   overflow-x: hidden;
   overscroll-behavior: contain;
-  -webkit-overflow-scrolling: touch;
   background: var(--hi0-canvas);
   color: var(--hi0-ink);
   font-family: var(--font-ui);

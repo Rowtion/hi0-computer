@@ -168,7 +168,7 @@
   padding: 0;
   margin: -1px;
   overflow: hidden;
-  clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
   white-space: nowrap;
   border: 0;
 }
@@ -182,7 +182,7 @@
   margin: 0;
   padding: 0 8px;
   overflow: visible;
-  clip: auto;
+  clip-path: none;
   border-radius: var(--radius-sm);
   background: var(--hi0-control-hover);
   color: var(--hi0-ink-strong);

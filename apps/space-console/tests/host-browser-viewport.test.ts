@@ -906,7 +906,7 @@ test('HostBrowserViewport IME controller exits capture on Shift+Escape without b
   //    and keeps .hi0-host-browser-kbd-hint screen-reader-only without floating visual clutter on the canvas.
   const css = readFileSync(resolve(consoleRoot, 'src/components/hi0-browser.css'), 'utf8');
   assert.match(css, /\.hi0-host-browser-canvas:focus-visible\s*\{[\s\S]*?2px var\(--hi0-accent\)/);
-  assert.match(css, /\.hi0-host-browser-kbd-hint\s*\{[\s\S]*?clip:\s*rect\(0,\s*0,\s*0,\s*0\)/);
+  assert.match(css, /\.hi0-host-browser-kbd-hint\s*\{[\s\S]*?clip-path:\s*inset\(50%\)/);
 });
 
 test('resolveHostBrowserTargetViewport computes aspect-matched >=1024px desktop viewport for narrow sidebars with zero black letterbox bars', async () => {
