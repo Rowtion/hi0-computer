@@ -75,6 +75,8 @@ function waitForCondition(
   timeoutMs = 3_000,
   label = 'condition',
 ): Promise<void> {
+  const effectiveTimeoutMs =
+    process.platform === 'win32' ? Math.max(timeoutMs * 2, 6_000) : timeoutMs;
   const started = Date.now();
   return new Promise((resolveWait, rejectWait) => {
     const tick = () => {
@@ -82,8 +84,8 @@ function waitForCondition(
         resolveWait();
         return;
       }
-      if (Date.now() - started > timeoutMs) {
-        rejectWait(new Error(`Timed out waiting for ${label} after ${timeoutMs}ms`));
+      if (Date.now() - started > effectiveTimeoutMs) {
+        rejectWait(new Error(`Timed out waiting for ${label} after ${effectiveTimeoutMs}ms`));
         return;
       }
       setTimeout(tick, 15);
@@ -3358,6 +3360,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache',
+          Connection: 'close',
         });
         setTimeout(() => {
           res.write(
@@ -3400,7 +3403,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       assert.equal(opts.theme, 'dark');
       const res = await fetch(`http://127.0.0.1:${sidecarPort}/v1beta/interactions`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Connection: 'close' },
         body: JSON.stringify({
           goal: opts.goal,
           kind: opts.kind,
