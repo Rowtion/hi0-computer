@@ -10,6 +10,7 @@ import {
 } from './code-mode-mcp.js';
 import { spawnDetachedSafely } from './emitter-lifecycle.js';
 import {
+  CODE_MODE_BOOTSTRAP_PY,
   CODE_MODE_DISPATCHER_PY,
   CODE_MODE_EXIT_PREFIX,
   CODE_MODE_READY_PREFIX,
@@ -810,7 +811,7 @@ export class CodeModeDispatcher {
       return this.readyPromise;
     }
 
-    const spec = this.buildSpawnSpec(CODE_MODE_DISPATCHER_PY, '/workspace');
+    const spec = this.buildSpawnSpec(CODE_MODE_BOOTSTRAP_PY, '/workspace');
     this.lineBuf = '';
     this.discardingOversizedLine = false;
     this.stdoutDecoder = new StringDecoder('utf8');
@@ -915,6 +916,7 @@ export class CodeModeDispatcher {
 
     const sent = this.writeStdin({
       type: 'init',
+      dispatcherPy: CODE_MODE_DISPATCHER_PY,
       pySdk: HI0_PYTHON_SDK_SOURCE,
       jsSdk: HI0_JS_SDK_SOURCE,
     });

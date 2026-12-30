@@ -398,6 +398,19 @@
   border-bottom: 0;
 }
 
+.hi0-msess__turn-group {
+  border-radius: var(--radius-md);
+}
+
+.hi0-msess__turn-group:focus {
+  outline: none;
+}
+
+.hi0-msess__turn-group:focus-visible {
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--hi0-accent));
+  outline-offset: var(--hi0-focus-ring-offset, 2px);
+}
+
 .hi0-msess__turn[data-highlighted='true'] {
   padding: 12px 14px;
   border: 1px solid color-mix(in srgb, var(--hi0-accent) 42%, var(--hi0-border));

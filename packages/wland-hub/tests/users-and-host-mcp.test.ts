@@ -363,6 +363,7 @@ test('HostMcpRegistry strictly converges to 9 Tier-1 clients, creates zero .hi0.
 
     // ChatGPT.app alone triggers codex detection on macOS
     const chatgptOnlyReg = new HostMcpRegistry({
+      platform: 'darwin',
       homeDir: join(tmp, 'empty-home'),
       hubUrl: 'http://127.0.0.1:1108',
       stdioCommand: '/usr/local/bin/node',

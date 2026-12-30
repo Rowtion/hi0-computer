@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -3562,11 +3562,37 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.match(previewUrl, /^http:\/\/(?:127\.0\.0\.1|[a-z2-7]{26}\.a\.localhost):\d+\/(?:a\/[a-zA-Z0-9_-]+\/|preview\/[a-f0-9]+\/out\/.*\.html)$/);
     assert.ok(typeof metadataFrame.artifactId === 'string' && metadataFrame.artifactId.length > 0);
     assert.equal(metadataFrame.artifactVersion, 1);
-    assert.notEqual(new URL(previewUrl).port, String(hub.port));
-    const previewRes = await fetch(previewUrl);
+    const parsedPreview = new URL(previewUrl);
+    assert.notEqual(parsedPreview.port, String(hub.port));
+    const previewRes = await new Promise<{ status: number; csp: string; body: string }>(
+      (resolveRes, rejectRes) => {
+        const req = httpRequest(
+          {
+            hostname: '127.0.0.1',
+            port: parsedPreview.port,
+            path: parsedPreview.pathname + parsedPreview.search,
+            method: 'GET',
+            headers: { Host: parsedPreview.host },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+            res.on('end', () =>
+              resolveRes({
+                status: res.statusCode ?? 0,
+                csp: String(res.headers['content-security-policy'] ?? ''),
+                body: Buffer.concat(chunks).toString('utf8'),
+              }),
+            );
+          },
+        );
+        req.on('error', rejectRes);
+        req.end();
+      },
+    );
     assert.equal(previewRes.status, 200);
-    assert.doesNotMatch(previewRes.headers.get('content-security-policy') ?? '', /script-src\s+'self'/i);
-    assert.match(await previewRes.text(), /id="chess-board"/);
+    assert.doesNotMatch(previewRes.csp, /script-src\s+'self'/i);
+    assert.match(previewRes.body, /id="chess-board"/);
 
     assert.equal(
       upstreamWsMessages.some((m) => m.event_type === 'input'),

@@ -33,8 +33,8 @@ export function ArtifactHistoryBanner({
     <div
       className="hi0-art-history-banner"
       data-artifact-history-banner="true"
-      role="status"
-      aria-live="polite"
+      role="region"
+      aria-label={t('artifact.versions')}
     >
       <div className="hi0-art-history-banner__info">
         <History
@@ -43,7 +43,12 @@ export function ArtifactHistoryBanner({
           className="hi0-art-history-banner__icon"
           aria-hidden="true"
         />
-        <span className="hi0-art-history-banner__text tabular-nums">
+        <span
+          className="hi0-art-history-banner__text tabular-nums"
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+        >
           {t('artifact.history.viewing', {
             version: viewingVersion,
             latest: latestVersion,

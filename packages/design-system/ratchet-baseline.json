@@ -11,7 +11,7 @@
       "rawButtons": 6
     },
     "apps/space-console/src/agent-island/ActivityTimeline.tsx": {
-      "rawButtons": 8,
+      "rawButtons": 6,
       "tsxColors": 17
     },
     "apps/space-console/src/agent-island/MotionPrimitives.tsx": {
@@ -149,7 +149,7 @@
       "rawButtons": 4
     },
     "apps/space-console/src/onboarding/onboarding.css": {
-      "hardcodedColors": 124,
+      "hardcodedColors": 120,
       "pixelRadii": 40
     },
     "apps/space-console/src/settings/ConnectorsSettingsSection.tsx": {

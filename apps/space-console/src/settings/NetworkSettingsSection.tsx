@@ -181,10 +181,19 @@ export function NetworkSettingsSection({
     blocked: 0,
   });
   const [loadingLedger, setLoadingLedger] = useState(false);
+  const [quickAllowFocusTick, setQuickAllowFocusTick] = useState(0);
   const domainInputRef = useRef<HTMLInputElement>(null);
   const proxyUrlInputRef = useRef<HTMLInputElement>(null);
   const proxyTestAbortRef = useRef<AbortController | null>(null);
   const proxyTestInFlightRef = useRef(false);
+  const ledgerRegionRef = useRef<HTMLDivElement>(null);
+  const quickAllowBtnRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const pendingQuickAllowFocusRef = useRef<{
+    originEntryId: string;
+    nextEntryIds: string[];
+    prevEntryIds: string[];
+    outcome: 'pending' | 'succeeded' | 'failed';
+  } | null>(null);
 
   const errorBoundToDomainField = egressMode === 'allowlist';
   const domainFieldError =
@@ -351,6 +360,42 @@ export function NetworkSettingsSection({
       announce(t('settings.resources.restartNotice'), { politeness: 'polite' });
     }
   }, [announce, restartRequired, t]);
+
+  useEffect(() => {
+    if (savingNetwork) return;
+    const pending = pendingQuickAllowFocusRef.current;
+    if (!pending || pending.outcome === 'pending') return;
+
+    pendingQuickAllowFocusRef.current = null;
+
+    const region = ledgerRegionRef.current;
+    const activeEl = document.activeElement;
+    const focusWithinLedgerOrBody =
+      !activeEl ||
+      activeEl === document.body ||
+      activeEl === document.documentElement ||
+      (region ? region.contains(activeEl) : false);
+    if (!focusWithinLedgerOrBody) return;
+
+    if (pending.outcome === 'failed') {
+      const originBtn = quickAllowBtnRefs.current.get(pending.originEntryId);
+      if (originBtn && !originBtn.disabled && originBtn.isConnected) {
+        originBtn.focus();
+        return;
+      }
+      region?.focus({ preventScroll: true });
+      return;
+    }
+
+    for (const candidateId of [...pending.nextEntryIds, ...pending.prevEntryIds]) {
+      const candidateBtn = quickAllowBtnRefs.current.get(candidateId);
+      if (candidateBtn && !candidateBtn.disabled && candidateBtn.isConnected) {
+        candidateBtn.focus();
+        return;
+      }
+    }
+    region?.focus({ preventScroll: true });
+  }, [savingNetwork, quickAllowFocusTick]);
 
   const saveNetworkPolicy = async (next: {
     mode?: NetworkEgressMode;
@@ -661,6 +706,69 @@ export function NetworkSettingsSection({
     void saveNetworkPolicy({ mode: 'allowlist', allowedDomains: next });
   };
 
+  const handleQuickAllow = async (entry: EgressLedgerEntry) => {
+    if (savingNetwork) return;
+    const entryId = String(entry.id);
+    const normalizedHost = entry.host.toLowerCase();
+    const quickAllowable = ledgerEntries.filter(
+      (candidate) =>
+        candidate.action === 'blocked' &&
+        candidate.reason === 'domain_not_allowlisted' &&
+        egressMode === 'allowlist' &&
+        !allowedDomains.includes(candidate.host.toLowerCase()),
+    );
+    const currentIndex = quickAllowable.findIndex((candidate) => candidate.id === entry.id);
+    const nextEntryIds =
+      currentIndex >= 0
+        ? quickAllowable
+            .slice(currentIndex + 1)
+            .filter((candidate) => candidate.host.toLowerCase() !== normalizedHost)
+            .map((candidate) => String(candidate.id))
+        : [];
+    const prevEntryIds =
+      currentIndex > 0
+        ? quickAllowable
+            .slice(0, currentIndex)
+            .filter((candidate) => candidate.host.toLowerCase() !== normalizedHost)
+            .reverse()
+            .map((candidate) => String(candidate.id))
+        : [];
+
+    pendingQuickAllowFocusRef.current = {
+      originEntryId: entryId,
+      nextEntryIds,
+      prevEntryIds,
+      outcome: 'pending',
+    };
+
+    const region = ledgerRegionRef.current;
+    const activeEl = document.activeElement;
+    if (
+      region &&
+      (!activeEl ||
+        activeEl === document.body ||
+        activeEl === document.documentElement ||
+        region.contains(activeEl))
+    ) {
+      region.focus({ preventScroll: true });
+    }
+
+    const merged = Array.from(new Set([...allowedDomains, normalizedHost]));
+    const ok = await saveNetworkPolicy({
+      mode: 'allowlist',
+      allowedDomains: merged,
+    });
+    if (ok) {
+      announce(t('settings.network.ledgerAllowDomainSuccess', { domain: entry.host }), {
+        politeness: 'polite',
+      });
+    }
+    if (pendingQuickAllowFocusRef.current?.originEntryId === entryId) {
+      pendingQuickAllowFocusRef.current.outcome = ok ? 'succeeded' : 'failed';
+      setQuickAllowFocusTick((tick) => tick + 1);
+    }
+  };
+
   return (
     <>
       <section className="hi0-macset__section" data-section="network-egress">
@@ -848,6 +956,7 @@ export function NetworkSettingsSection({
               </div>
             ) : (
               <div
+                ref={ledgerRegionRef}
                 tabIndex={0}
                 role="region"
                 aria-label={t('settings.network.ledgerRegionAria')}
@@ -896,17 +1005,20 @@ export function NetworkSettingsSection({
                             </span>
                             {canQuickAllow ? (
                               <ChromeButton
-                                className="hi0-net-ledger__allow-btn"
-                                disabled={savingNetwork}
-                                onClick={() => {
-                                  const merged = Array.from(
-                                    new Set([...allowedDomains, entry.host.toLowerCase()]),
-                                  );
-                                  void saveNetworkPolicy({
-                                    mode: 'allowlist',
-                                    allowedDomains: merged,
-                                  });
+                                ref={(node) => {
+                                  const key = String(entry.id);
+                                  if (node) {
+                                    quickAllowBtnRefs.current.set(key, node);
+                                  } else {
+                                    quickAllowBtnRefs.current.delete(key);
+                                  }
                                 }}
+                                className="hi0-net-ledger__allow-btn"
+                                aria-label={t('settings.network.ledgerAllowDomainAria', {
+                                  domain: entry.host,
+                                })}
+                                disabled={savingNetwork}
+                                onClick={() => void handleQuickAllow(entry)}
                               >
                                 {t('settings.network.ledgerAllowDomain')}
                               </ChromeButton>

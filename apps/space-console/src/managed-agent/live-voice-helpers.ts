@@ -1,4 +1,4 @@
-import { collapseIntraCjkWhitespace, sanitizeLiveTranscriptText } from "@hi0/protocol";
+import { collapseIntraCjkWhitespace, sanitizeLiveTranscriptText, type VoiceBootstrapPhase } from "@hi0/protocol";
 import type { MutableRefObject } from "react";
 import { t, type LocaleId, type MessageKey } from "../i18n";
 import { appendViewerTokenToUrl } from "../lib/hub-auth";
@@ -90,6 +90,7 @@ export interface LiveVoiceDesktopSpawnedInfo {
 export interface UseLiveDuplexVoiceOptions {
   sessionId: string | null;
   configured: boolean;
+  bootstrapPhase?: VoiceBootstrapPhase;
   onOpenAgentSettings?: () => void;
   onDesktopSpawned?: (info: LiveVoiceDesktopSpawnedInfo) => void;
   preUnlockedAudioCtxRef?: MutableRefObject<AudioContext | null>;
@@ -788,7 +789,7 @@ export interface UseLiveDuplexVoiceResult {
   toggle: () => void;
   prewarmMic: (opts?: { force?: boolean; ttlMs?: number }) => void;
   cancelPrewarmMic: () => void;
-  prepareBootstrapAudio: (opts?: { silent?: boolean }) => void;
+  prepareBootstrapAudio: (opts?: { silent?: boolean; skipHubPrewarm?: boolean }) => void;
   cancelBootstrapAudioPrep: () => void;
   sendTextTurn: (text: string, opts?: { muteReplyAudio?: boolean }) => boolean;
   setOutputMuted: (muted: boolean) => void;
@@ -798,7 +799,7 @@ export interface UseLiveDuplexVoiceResult {
     mission?: string,
   ) => boolean;
   launchBootstrapMission: (instruction: string, label?: string) => boolean;
-  completeBootstrap: () => void;
+  completeBootstrap: (opts?: { userTranscript?: string }) => void;
   bootstrapSignal: LiveVoiceBootstrapSignal;
   silentMode: boolean;
 }

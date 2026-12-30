@@ -1157,8 +1157,8 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
   assert.equal(zSubtitles, 4550);
   assert.equal(zVoicePill, 4560);
   assert.equal(zDialog, 5000);
-  assert.equal(zToast, 5500);
   assert.equal(zOnboarding, 6000);
+  assert.equal(zToast, 6025);
   assert.equal(zErrorRecovery, 6050);
   assert.equal(zPopoverPortal, 6100);
   assert.equal(zHandoff, 6150);
@@ -1176,13 +1176,13 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
       zSubtitlesScrim < zSubtitles &&
       zSubtitles < zVoicePill &&
       zVoicePill < zDialog &&
-      zDialog < zToast &&
-      zToast < zOnboarding &&
-      zOnboarding < zErrorRecovery &&
+      zDialog < zOnboarding &&
+      zOnboarding < zToast &&
+      zToast < zErrorRecovery &&
       zErrorRecovery < zPopoverPortal &&
       zPopoverPortal < zHandoff &&
       zHandoff < zWinCaptionControls,
-    'z-index token scale must strictly order voice-ambient < fullscreen-exit < fullscreen overlays < island < open island < settings < launcher < subtitles scrim < subtitles < voice pill < dialog < toast < onboarding < error recovery < portal popovers < security handoff < Windows caption controls',
+    'z-index token scale must strictly order voice-ambient < fullscreen-exit < fullscreen overlays < island < open island < settings < launcher < subtitles scrim < subtitles < voice pill < dialog < onboarding < toast < error recovery < portal popovers < security handoff < Windows caption controls',
   );
 
   // 2. DesktopToastLayer renders independently
@@ -1335,7 +1335,7 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
   assert.match(errorBoundaryTsx, /zIndex:\s*'var\(--z-overlay-error-recovery,\s*6050\)'/);
   assert.match(
     diCss,
-    /\.hi0-di-toast-tray\s*\{[^}]*position:\s*fixed;[^}]*z-index:\s*var\(--z-toast,\s*5500\);[^}]*pointer-events:\s*none;/s,
+    /\.hi0-di-toast-tray\s*\{[^}]*position:\s*fixed;[^}]*z-index:\s*var\(--z-toast,\s*6025\);[^}]*pointer-events:\s*none;/s,
   );
   assert.match(diCss, /\.hi0-di-toast-tray\[data-offset='island'\]\s*\{[^}]*top:\s*\d+px;/s);
   assert.match(diCss, /\.hi0-di-toast-tray\[data-offset='handoff'\]\s*\{[^}]*top:\s*\d+px;/s);
@@ -1354,12 +1354,55 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
   const onboardingCss = readFileSync(resolve(consoleRoot, 'src/onboarding/onboarding.css'), 'utf8');
   assert.match(onboardingCss, /z-index:\s*6000;/);
 
-  // 4. App.tsx mounts DesktopToastLayer cleanly outside setupModalOpen, retires AgentActivityDrawer,
-  //    defers startup toasts while setupModalOpen is true, and gates .hi0-fs-exit-zone + resets fsBarPeek via fsExitZoneVisible
+  // 4. App.tsx mounts DesktopToastLayer during onboarding (hiding only during Act 1 abyss),
+  //    clears stale toasts on abyss entry, retires AgentActivityDrawer, defers background desktop
+  //    toasts until onboarding and voice bootstrap finish, and gates .hi0-fs-exit-zone + resets fsBarPeek via fsExitZoneVisible
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
   assert.doesNotMatch(appSrc, /<AgentActivityDrawer\b/);
-  assert.match(appSrc, /<DesktopToastLayer\b/);
-  assert.match(appSrc, /pendingSetupToastsRef/);
+  assert.match(
+    appSrc,
+    /\{voiceBootstrapPhase !== 'abyss' \?\s*\(\s*<DesktopToastLayer\b/,
+    'App.tsx must gate DesktopToastLayer on voiceBootstrapPhase !== "abyss" so onboarding toasts remain visible while abyss hides them',
+  );
+  const desktopRootCloseMatch = /<\/Dialog>\r?\n    <\/div>/.exec(appSrc);
+  const desktopRootCloseIdx = desktopRootCloseMatch?.index ?? -1;
+  const toastLayerIdx = appSrc.indexOf('<DesktopToastLayer');
+  const abyssVeilIdx = appSrc.indexOf('className="hi0-abyss-veil"');
+  assert.ok(
+    desktopRootCloseIdx >= 0 && toastLayerIdx > desktopRootCloseIdx && abyssVeilIdx > toastLayerIdx,
+    'DesktopToastLayer must mount in the root stacking context outside .hi0-desktop-root and inert .hi0-desktop-main so onboarding toasts paint above .hi0-os-ob',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /\{!setupModalOpen \?\s*\(\s*<DesktopToastLayer\b/,
+    'App.tsx must not unmount DesktopToastLayer solely because setupModalOpen is true',
+  );
+  assert.match(
+    appSrc,
+    /if \(setupModalOpenRef\.current \|\| voiceBootstrapPhaseRef\.current !== 'inactive'\) \{\s*pendingSetupToastsRef\.current = \[/,
+    'pushDesktopToast must queue background toasts while onboarding or voice bootstrap is active',
+  );
+  assert.match(
+    appSrc,
+    /useEffect\(\(\) => \{\s*if \(\s*setupModalOpen \|\|\s*voiceBootstrapPhase !== 'inactive' \|\|\s*pendingSetupToastsRef\.current\.length === 0\s*\) \{\s*return;\s*\}\s*const queued = pendingSetupToastsRef\.current;\s*pendingSetupToastsRef\.current = \[\];\s*for \(const entry of queued\) \{\s*pushDesktopToast\(entry\.toast, entry\.durationMs\);\s*\}\s*\},\s*\[setupModalOpen,\s*voiceBootstrapPhase,\s*pushDesktopToast\]\);/,
+    'pendingSetupToastsRef flush effect must wait for both setupModalOpen === false and voiceBootstrapPhase === "inactive"',
+  );
+  const startVoiceIdx = appSrc.indexOf('const handleStartVoiceBootstrap = useCallback(');
+  const replayVoiceIdx = appSrc.indexOf('const handleReplayVoiceBootstrap = useCallback(', startVoiceIdx);
+  const launchMissionIdx = appSrc.indexOf('const handleLaunchBootstrapMission = useCallback(', replayVoiceIdx);
+  assert.ok(startVoiceIdx >= 0 && replayVoiceIdx > startVoiceIdx && launchMissionIdx > replayVoiceIdx);
+  const startVoiceBody = appSrc.slice(startVoiceIdx, replayVoiceIdx);
+  const replayVoiceBody = appSrc.slice(replayVoiceIdx, launchMissionIdx);
+  assert.match(
+    startVoiceBody,
+    /\bclearToasts\(\);/,
+    'handleStartVoiceBootstrap must clear stale onboarding toasts when entering abyss',
+  );
+  assert.match(
+    replayVoiceBody,
+    /\bclearToasts\(\);/,
+    'handleReplayVoiceBootstrap must clear active toasts when replaying voice bootstrap into abyss',
+  );
   assert.match(appSrc, /if \(!fsExitZoneVisible\) \{\s*setFsBarPeek\(false\);\s*\}/);
   assert.match(appSrc, /\{fsExitZoneVisible \? \(\s*<div\s+className="hi0-fs-exit-zone"/);
 
@@ -2518,4 +2561,192 @@ test('ManagedSessionDetailView prevents header flex-crush, egg-shaped usage pill
     /ref=\{composerRef\}\s+className="hi0-msess__composer-dock"/,
     'ManagedSessionDetailView must keep composerRef attached to the docked footer',
   );
+});
+
+test('DesktopToastLayer, SpiritOrbDock, and managed-stage.css scope dark-obsidian polarity to active theme and Abyss/bootstrap states', async () => {
+  const toastSrc = readFileSync(
+    resolve(consoleRoot, 'src/agent-island/DesktopToastLayer.tsx'),
+    'utf8',
+  );
+  const dockSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/SpiritOrbDock.tsx'),
+    'utf8',
+  );
+  const stageCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
+    'utf8',
+  );
+
+  // 1. DesktopToastLayer subscribes to useDocumentTheme and conditionally scopes dark-obsidian/dark
+  assert.match(
+    toastSrc,
+    /import\s*\{\s*useDocumentTheme\s*\}\s*from\s*'\.\.\/lib\/use-document-theme';/,
+    'DesktopToastLayer must import useDocumentTheme',
+  );
+  assert.match(
+    toastSrc,
+    /const\s+docTheme\s*=\s*useDocumentTheme\(\);/,
+    'DesktopToastLayer must read the active document theme via useDocumentTheme()',
+  );
+  assert.match(
+    toastSrc,
+    /className="hi0-di-toast-tray arc-ui"[\s\S]*?data-hi0-scope=\{isDark \? 'dark-obsidian' : undefined\}[\s\S]*?data-hi0-theme=\{isDark \? 'dark' : undefined\}/,
+    'DesktopToastLayer must scope dark-obsidian and dark theme attributes on .hi0-di-toast-tray only when docTheme === "dark"',
+  );
+  assert.doesNotMatch(
+    toastSrc,
+    /data-hi0-scope="dark-obsidian"/,
+    'DesktopToastLayer must not hardcode data-hi0-scope="dark-obsidian"',
+  );
+
+  // 2. SpiritOrbDock derives isDarkChrome from isAbyssOrRevealing || docTheme === 'dark'
+  assert.match(
+    dockSrc,
+    /const\s+isDarkChrome\s*=\s*isAbyssOrRevealing\s*\|\|\s*docTheme\s*===\s*'dark';/,
+    'SpiritOrbDock must derive isDarkChrome from isAbyssOrRevealing || docTheme === "dark"',
+  );
+  assert.match(
+    dockSrc,
+    /className="hi0-spirit-capsule hi0-spirit-capsule--m3 arc-ui"[\s\S]*?data-hi0-scope=\{isDarkChrome \? 'dark-obsidian' : undefined\}[\s\S]*?data-hi0-theme=\{isDarkChrome \? 'dark' : undefined\}/,
+    'SpiritOrbDock capsule form must conditionally apply dark-obsidian and dark theme attributes via isDarkChrome',
+  );
+  assert.match(
+    dockSrc,
+    /className="hi0-spirit-dock__overhead arc-ui"[\s\S]*?data-hi0-scope=\{isDarkChrome \? 'dark-obsidian' : undefined\}[\s\S]*?data-hi0-theme=\{isDarkChrome \? 'dark' : undefined\}/,
+    'SpiritOrbDock overhead stack must conditionally apply dark-obsidian and dark theme attributes via isDarkChrome',
+  );
+  assert.match(
+    dockSrc,
+    /className="hi0-spirit-orb-kbd-trigger"[\s\S]*?data-hi0-scope=\{isDarkChrome \? 'dark-obsidian' : undefined\}[\s\S]*?data-hi0-theme=\{isDarkChrome \? 'dark' : undefined\}/,
+    'SpiritOrbDock orb keyboard trigger must conditionally apply dark-obsidian and dark theme attributes via isDarkChrome',
+  );
+  assert.doesNotMatch(
+    dockSrc,
+    /data-hi0-scope="dark-obsidian"/,
+    'SpiritOrbDock must not hardcode data-hi0-scope="dark-obsidian"',
+  );
+
+  // 3. managed-stage.css removes hardcoded color-scheme: dark from theme-adaptive controls while keeping it on .hi0-spirit-abyss-kbd-btn
+  const overheadBlock = stageCss.match(/\.hi0-spirit-dock__overhead\s*\{([^}]*)\}/);
+  assert.ok(overheadBlock, 'managed-stage.css must define .hi0-spirit-dock__overhead');
+  assert.doesNotMatch(
+    overheadBlock[1],
+    /color-scheme:\s*dark/,
+    '.hi0-spirit-dock__overhead must not hardcode color-scheme: dark',
+  );
+
+  const satelliteBlock = stageCss.match(
+    /\.hi0-spirit-orb-position-trigger,\s*\.hi0-spirit-orb-kbd-trigger,\s*\.hi0-spirit-orb-settings-trigger\s*\{([^}]*)\}/,
+  );
+  assert.ok(satelliteBlock, 'managed-stage.css must define orb satellite trigger rule');
+  assert.doesNotMatch(
+    satelliteBlock[1],
+    /color-scheme:\s*dark/,
+    'Orb satellite triggers must not hardcode color-scheme: dark',
+  );
+
+  const capsuleShellBlock = stageCss.match(/\.hi0-spirit-shell--capsule\s*\{([^}]*)\}/);
+  assert.ok(capsuleShellBlock, 'managed-stage.css must define .hi0-spirit-shell--capsule');
+  assert.doesNotMatch(
+    capsuleShellBlock[1],
+    /color-scheme:\s*dark/,
+    '.hi0-spirit-shell--capsule must not hardcode color-scheme: dark',
+  );
+
+  const abyssKbdBtnBlock = stageCss.match(/\.hi0-spirit-abyss-kbd-btn\s*\{([^}]*)\}/);
+  assert.ok(abyssKbdBtnBlock, 'managed-stage.css must define .hi0-spirit-abyss-kbd-btn');
+  assert.match(
+    abyssKbdBtnBlock[1],
+    /color-scheme:\s*dark;/,
+    '.hi0-spirit-abyss-kbd-btn must keep color-scheme: dark for the dark Abyss bootstrap stage',
+  );
+
+  // 4. SSR render checks (Cloud / light mode server snapshot)
+  const { DesktopToastLayer } = await import('../src/agent-island/DesktopToastLayer');
+  const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
+
+  const cloudToastHtml = renderToStaticMarkup(
+    React.createElement(DesktopToastLayer, {
+      topBarOffset: 'island',
+      toasts: [
+        {
+          id: 'cloud-toast',
+          title: 'Workspace ready',
+          body: 'Your cloud desktop is connected',
+          tone: 'info',
+        },
+      ],
+      onDismissToast: () => undefined,
+    }),
+  );
+  assert.match(cloudToastHtml, /class="hi0-di-toast-tray arc-ui"/);
+  assert.doesNotMatch(
+    cloudToastHtml,
+    /data-hi0-scope="dark-obsidian"/,
+    'DesktopToastLayer must omit dark-obsidian scope in Cloud (light) mode',
+  );
+  assert.doesNotMatch(
+    cloudToastHtml,
+    /data-hi0-theme="dark"/,
+    'DesktopToastLayer must omit dark theme attribute in Cloud (light) mode',
+  );
+
+  const noop = () => undefined;
+  const baseDockProps = {
+    visible: true,
+    configured: true,
+    session: null,
+    streaming: null,
+    lastError: null,
+    onSendPrompt: noop,
+    onCancel: noop,
+    onAnswerQuestion: noop,
+    onCreateNewSession: noop,
+    onOpenFullActivitySession: noop,
+    onOpenAgentSettings: noop,
+  };
+
+  // Cloud mode (light + inactive): orb keyboard trigger & capsule omit dark-obsidian
+  const cloudOrbHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      ...baseDockProps,
+      bootstrapPhase: 'inactive',
+    }),
+  );
+  assert.match(cloudOrbHtml, /class="hi0-spirit-orb-kbd-trigger"/);
+  assert.doesNotMatch(
+    cloudOrbHtml,
+    /hi0-spirit-orb-kbd-trigger"[^>]*data-hi0-scope="dark-obsidian"/,
+    'Orb keyboard trigger must omit dark-obsidian scope in Cloud (light) mode',
+  );
+
+  const cloudCapsuleHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      ...baseDockProps,
+      initialStage: 'capsule',
+      bootstrapPhase: 'inactive',
+    }),
+  );
+  assert.match(cloudCapsuleHtml, /class="hi0-spirit-capsule hi0-spirit-capsule--m3 arc-ui"/);
+  assert.doesNotMatch(
+    cloudCapsuleHtml,
+    /hi0-spirit-capsule hi0-spirit-capsule--m3 arc-ui"[^>]*data-hi0-scope="dark-obsidian"/,
+    'SpiritOrbDock capsule must omit dark-obsidian scope in Cloud (light) mode',
+  );
+
+  // Act 1 / Act 2 bootstrap states (`abyss` and `revealing`) preserve dark-obsidian even under light root theme
+  for (const phase of ['abyss', 'revealing'] as const) {
+    const bootstrapCapsuleHtml = renderToStaticMarkup(
+      React.createElement(SpiritOrbDock, {
+        ...baseDockProps,
+        initialStage: 'capsule',
+        bootstrapPhase: phase,
+      }),
+    );
+    assert.match(
+      bootstrapCapsuleHtml,
+      /class="hi0-spirit-capsule hi0-spirit-capsule--m3 arc-ui"[^>]*data-hi0-scope="dark-obsidian"[^>]*data-hi0-theme="dark"/,
+      `SpiritOrbDock capsule must preserve dark-obsidian and dark theme during bootstrapPhase="${phase}"`,
+    );
+  }
 });

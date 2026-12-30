@@ -504,7 +504,6 @@ test('Pure-OS architectural invariants: matte Cloud × Abyss + M3 Gemini surface
     'src/managed-agent/hi0-shell-rail.css',
     'src/managed-agent/hi0-workspace-strip.css',
     'src/managed-agent/right-companion-drawer.css',
-    'src/artifacts/artifacts-library-window.css',
   ]) {
     const css = readFileSync(resolve(consoleRoot, frostedCss), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
     assert.match(
@@ -513,6 +512,17 @@ test('Pure-OS architectural invariants: matte Cloud × Abyss + M3 Gemini surface
       `${frostedCss} must apply the unified frosted OS surface token --hi0-os-surface-blur`,
     );
   }
+  const artLibCss = readFileSync(
+    resolve(consoleRoot, 'src/artifacts/artifacts-library-window.css'),
+    'utf8',
+  ).replace(/\/\*[\s\S]*?\*\//g, '');
+  const artLibWindowRule = artLibCss.match(/\.hi0-artlib-window\s*\{[^}]*\}/);
+  assert.ok(artLibWindowRule, 'artifacts-library-window.css must define .hi0-artlib-window');
+  assert.doesNotMatch(
+    artLibWindowRule[0],
+    /(?:-webkit-)?backdrop-filter\s*:/i,
+    '.hi0-artlib-window must remain matte (glassBlur: 0px) without backdrop-filter',
+  );
 });
 
 test('Phase 2.1/2.2 convergence: retires Shibumi ShellStyleSettingsSection, ActivitySidebar, and AgentActivityDrawer while preserving converged shell and thought heading extraction', async () => {

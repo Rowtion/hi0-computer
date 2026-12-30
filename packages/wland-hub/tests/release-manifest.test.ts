@@ -305,10 +305,19 @@ test('pnpm release:manifest executes end-to-end with signing key and --require-s
       .toString();
     const escapedPublicKeyPem = publicKeyPem.trim().replace(/\n/g, '\\n');
 
-    const pnpmBin = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
+    const pnpmArgs = ['release:manifest', '--', '--assets-dir', tmpDir, '--require-signature'];
+    const npmExecPath = process.env.npm_execpath?.trim();
+    const useNodeExecPath = Boolean(
+      npmExecPath && /\.(?:cjs|mjs|js)$/i.test(npmExecPath),
+    );
+    const pnpmCmd = useNodeExecPath
+      ? process.execPath
+      : process.platform === 'win32'
+        ? 'pnpm.cmd'
+        : 'pnpm';
     execFileSync(
-      pnpmBin,
-      ['release:manifest', '--', '--assets-dir', tmpDir, '--require-signature'],
+      pnpmCmd,
+      useNodeExecPath ? [npmExecPath!, ...pnpmArgs] : pnpmArgs,
       {
         cwd: ROOT,
         env: {
@@ -317,6 +326,8 @@ test('pnpm release:manifest executes end-to-end with signing key and --require-s
           HI0_UPDATE_PUBLIC_KEY: escapedPublicKeyPem,
         },
         stdio: 'pipe',
+        shell: !useNodeExecPath && process.platform === 'win32',
+        windowsHide: true,
       },
     );
 

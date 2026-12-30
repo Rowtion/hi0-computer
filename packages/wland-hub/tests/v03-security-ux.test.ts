@@ -1337,6 +1337,7 @@ test('P1-7b: safeMkdirNoFollow, safeWriteFileNoFollow, and executeWorkspaceFiles
           assert.ok(
             code === 'ELOOP' ||
               code === 'EACCES' ||
+              code === 'EPERM' ||
               code === 'ENOENT' ||
               code === 'EINVAL' ||
               code === 'ENOTDIR' ||

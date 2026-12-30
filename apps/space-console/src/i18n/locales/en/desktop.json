@@ -520,6 +520,7 @@
   "workspaceStrip.homeLabel": "Home",
   "workspaceStrip.closeSpaceAria": "Close space {{title}}",
   "workspaceStrip.executionFlowAria": "View active task execution flow",
+  "workspaceStrip.taskSwitcherAria": "Task spaces",
   "workspaceStrip.overviewAria": "Spaces Overview (Ctrl+↑)",
   "workspaceStrip.confirmCloseRunningTitle": "Stop and close task space",
   "workspaceStrip.confirmCloseRunningBody": "\"{{title}}\" is still running. Closing this space will stop the task.",
