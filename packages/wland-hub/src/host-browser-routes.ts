@@ -6,6 +6,13 @@ import {
   type ViewportDimensions,
 } from './display/viewport-size-lease.js';
 import {
+  extractCdpMouseCursor,
+  isStaleEpochError,
+  resolveAgentEpochFence,
+  type EpochFenceContext,
+  type EpochFenceProvider,
+} from './host-browser-epoch-fence.js';
+import {
   encodeHostBrowserFrame,
   validateHostBrowserCdpCommand,
   validateHostBrowserNavigationUrl,
@@ -111,6 +118,31 @@ export type HostBrowserErrorCode =
   | 'HOST_BROWSER_UNAVAILABLE'
   | 'NAVIGATE_FAILED';
 
+type HostBrowserScreencastSnapshot = {
+  buffer: Buffer;
+  updatedAt: number;
+  live?: boolean;
+  capturedAt?: number;
+  targetId?: string;
+  seq?: number;
+  hash?: string;
+};
+
+type HostBrowserOffscreenInspectOptions = {
+  timeoutMs?: number;
+  width?: number;
+  height?: number;
+  theme?: 'light' | 'dark';
+  captureScreenshot?: boolean;
+  actions?: ReadonlyArray<{
+    type: 'eval' | 'click' | 'type' | 'wait';
+    selector?: string;
+    expression?: string;
+    text?: string;
+    ms?: number;
+  }>;
+};
+
 export interface HostBrowserLike {
   isAvailable(): boolean;
   isRunning(): boolean;
@@ -125,14 +157,14 @@ export interface HostBrowserLike {
   listTabs(): Promise<HostBrowserTabsResponse>;
   newTab(
     url?: string,
-    options?: { background?: boolean } & HostBrowserTabOwnerOptions,
+    options?: { background?: boolean } & HostBrowserTabOwnerOptions & EpochFenceContext,
   ): Promise<HostBrowserTabsResponse>;
   setViewerFocusOwner?(ownerKey: string | null): Promise<void> | void;
   getViewerFocusOwner?(): string | null;
-  activateTab(targetId: string): Promise<HostBrowserTabsResponse>;
-  closeTab(targetId: string): Promise<HostBrowserTabsResponse>;
-  navigate(targetId: string, url: string): Promise<HostBrowserNavigateResult>;
-  history(targetId: string, action: HostBrowserHistoryAction): Promise<HostBrowserHistoryResult>;
+  activateTab(targetId: string, fence?: EpochFenceContext): Promise<HostBrowserTabsResponse>;
+  closeTab(targetId: string, fence?: EpochFenceContext): Promise<HostBrowserTabsResponse>;
+  navigate(targetId: string, url: string, fence?: EpochFenceContext): Promise<HostBrowserNavigateResult>;
+  history(targetId: string, action: HostBrowserHistoryAction, fence?: EpochFenceContext): Promise<HostBrowserHistoryResult>;
   inspectContext?(targetId: string, x: number, y: number): Promise<HostBrowserContextInfo>;
   resizeViewport(width: number, height: number, dpr?: number): Promise<HostBrowserViewport>;
   closeAll(): Promise<HostBrowserTabsResponse>;
@@ -144,27 +176,10 @@ export interface HostBrowserLike {
     targetId: string,
     options?: { forceRefresh?: boolean; maxAgeMs?: number },
   ): Promise<{ buffer: Buffer; seq: number } | null>;
-  getLatestScreencastJpeg?(
-    targetId?: string,
-  ): {
-    buffer: Buffer;
-    updatedAt: number;
-    live?: boolean;
-    capturedAt?: number;
-    targetId?: string;
-    seq?: number;
-    hash?: string;
-  } | null;
-  onScreencastFrame?(
-    listener: (info: { targetId: string; seq: number }) => void,
-  ): () => void;
-  inspectActivePageSnapshot?(
-    targetId?: string,
-    timeoutMs?: number,
-  ): Promise<HostBrowserPageSnapshot>;
-  runBrowserScript?(
-    options: HostBrowserScriptOptions,
-  ): Promise<HostBrowserScriptResult>;
+  getLatestScreencastJpeg?(targetId?: string): HostBrowserScreencastSnapshot | null;
+  onScreencastFrame?(listener: (info: { targetId: string; seq: number }) => void): () => void;
+  inspectActivePageSnapshot?(targetId?: string, timeoutMs?: number): Promise<HostBrowserPageSnapshot>;
+  runBrowserScript?(options: HostBrowserScriptOptions): Promise<HostBrowserScriptResult>;
   subscribeFrames(
     cb: (frame: HostBrowserFrameEvent) => void,
     options?: HostBrowserFrameSubscribeOptions,
@@ -176,7 +191,8 @@ export interface HostBrowserLike {
   dispatchInput(
     inputEvent: HostBrowserInputEvent,
     targetId?: string,
-  ): Promise<{ ok: boolean; error?: string }>;
+    fence?: EpochFenceContext,
+  ): Promise<{ ok: boolean; errorCode?: 'STALE_EPOCH'; error?: string }>;
   hasTrackedTarget?(targetId: string): boolean;
   getMainFrameId?(targetId?: string): string | null;
   cdpTargets(options?: CdpCallOptions & { forceRefresh?: boolean }): Promise<CdpTarget[]>;
@@ -195,70 +211,34 @@ export interface HostBrowserLike {
   getNetworkLogs?(options?: HostBrowserNetworkQuery): HostBrowserNetworkResult;
   getDialogLogs?(options?: HostBrowserDialogQuery): HostBrowserDialogResult;
   setDialogPolicy?(policy: HostBrowserDialogPolicy): HostBrowserDialogPolicy;
-  verifyOffscreenPageUrl?(
-    url: string,
-    options?: { timeoutMs?: number },
-  ): Promise<OffscreenPageVerificationResult>;
-  inspectOffscreenPageUrl?(
-    url: string,
-    options?: {
-      timeoutMs?: number;
-      width?: number;
-      height?: number;
-      theme?: 'light' | 'dark';
-      captureScreenshot?: boolean;
-      actions?: ReadonlyArray<{
-        type: 'eval' | 'click' | 'type' | 'wait';
-        selector?: string;
-        expression?: string;
-        text?: string;
-        ms?: number;
-      }>;
-    },
-  ): Promise<OffscreenPageVerificationResult>;
+  verifyOffscreenPageUrl?(url: string, options?: { timeoutMs?: number }): Promise<OffscreenPageVerificationResult>;
+  inspectOffscreenPageUrl?(url: string, options?: HostBrowserOffscreenInspectOptions): Promise<OffscreenPageVerificationResult>;
 }
 
 export interface HostBrowserRuntimeBridge {
   isEnabled(): boolean;
   isRunning(): boolean;
   getStatus?(): HostBrowserStatus;
-  getLatestScreencastJpeg?(
-    targetId?: string,
-  ): {
-    buffer: Buffer;
-    updatedAt: number;
-    live?: boolean;
-    capturedAt?: number;
-    targetId?: string;
-    seq?: number;
-    hash?: string;
-  } | null;
-  onScreencastFrame?(
-    listener: (info: { targetId: string; seq: number }) => void,
-  ): () => void;
-  inspectActivePageSnapshot?(
-    targetId?: string,
-    timeoutMs?: number,
-  ): Promise<HostBrowserPageSnapshot>;
-  runBrowserScript?(
-    options: HostBrowserScriptOptions,
-  ): Promise<HostBrowserScriptResult>;
+  getLatestScreencastJpeg?(targetId?: string): HostBrowserScreencastSnapshot | null;
+  onScreencastFrame?(listener: (info: { targetId: string; seq: number }) => void): () => void;
+  inspectActivePageSnapshot?(targetId?: string, timeoutMs?: number): Promise<HostBrowserPageSnapshot>;
+  runBrowserScript?(options: HostBrowserScriptOptions): Promise<HostBrowserScriptResult>;
   getActiveSurface(): HostBrowserActiveSurface;
   getActiveTabId?(): string | null;
   listTabs?(): Promise<HostBrowserTabsResponse | null>;
   launchApp(
     app: string,
     args?: string[],
-    owner?: HostBrowserTabOwnerOptions,
+    owner?: HostBrowserTabOwnerOptions & EpochFenceContext,
   ): Promise<LaunchAppResult | null>;
   openTab?(
     url: string,
-    options?: { background?: boolean } & HostBrowserTabOwnerOptions,
+    options?: { background?: boolean } & HostBrowserTabOwnerOptions & EpochFenceContext,
   ): Promise<HostBrowserTabsResponse | null>;
   setViewerFocusOwner?(ownerKey: string | null): Promise<void> | void;
-  activateTab?(targetId: string): Promise<HostBrowserTabsResponse | null>;
-  closeTab?(targetId: string): Promise<HostBrowserTabsResponse | null>;
-  navigateTab?(targetId: string, url: string): Promise<HostBrowserNavigateResult | null>;
+  activateTab?(targetId: string, fence?: EpochFenceContext): Promise<HostBrowserTabsResponse | null>;
+  closeTab?(targetId: string, fence?: EpochFenceContext): Promise<HostBrowserTabsResponse | null>;
+  navigateTab?(targetId: string, url: string, fence?: EpochFenceContext): Promise<HostBrowserNavigateResult | null>;
   markWaylandActive(): void;
   resolveSpacePreviewUrl?: (rawTarget: string) => string | null;
   shouldPreferForDesktopScreenshot(visibleWaylandWindowCount: number): boolean;
@@ -282,32 +262,14 @@ export interface HostBrowserRuntimeBridge {
   getNetworkLogs?(options?: HostBrowserNetworkQuery): HostBrowserNetworkResult;
   getDialogLogs?(options?: HostBrowserDialogQuery): HostBrowserDialogResult;
   setDialogPolicy?(policy: HostBrowserDialogPolicy): HostBrowserDialogPolicy;
-  verifyOffscreenPageUrl?(
-    url: string,
-    options?: { timeoutMs?: number },
-  ): Promise<OffscreenPageVerificationResult>;
-  inspectOffscreenPageUrl?(
-    url: string,
-    options?: {
-      timeoutMs?: number;
-      width?: number;
-      height?: number;
-      theme?: 'light' | 'dark';
-      captureScreenshot?: boolean;
-      actions?: ReadonlyArray<{
-        type: 'eval' | 'click' | 'type' | 'wait';
-        selector?: string;
-        expression?: string;
-        text?: string;
-        ms?: number;
-      }>;
-    },
-  ): Promise<OffscreenPageVerificationResult>;
+  verifyOffscreenPageUrl?(url: string, options?: { timeoutMs?: number }): Promise<OffscreenPageVerificationResult>;
+  inspectOffscreenPageUrl?(url: string, options?: HostBrowserOffscreenInspectOptions): Promise<OffscreenPageVerificationResult>;
 }
 
 export interface HostBrowserRouteControllerDeps {
   disabled?: boolean;
   hostBrowser: HostBrowserLike | null;
+  arbiter?: EpochFenceProvider;
   canForwardInput: (clientId: string) => boolean;
   canForwardResize?: (
     clientId: string,
@@ -590,32 +552,8 @@ export function shouldRouteAppLaunchToHostBrowser(
   return { route: false };
 }
 
-function extractCdpMouseCursor(
-  method: string,
-  params?: Record<string, unknown>,
-): { x: number; y: number; action: string } | null {
-  if (method !== 'Input.dispatchMouseEvent' || !params) return null;
-  const x = typeof params.x === 'number' && Number.isFinite(params.x) ? params.x : null;
-  const y = typeof params.y === 'number' && Number.isFinite(params.y) ? params.y : null;
-  if (x === null || y === null) return null;
-  const rawType = typeof params.type === 'string' ? params.type : '';
-  if (rawType === 'mousePressed') return { x, y, action: 'click' };
-  if (rawType === 'mouseWheel') return { x, y, action: 'scroll' };
-  if (rawType === 'mouseMoved') return { x, y, action: 'move' };
-  return null;
-}
-
-function validateCdpCommandSafety(
-  method: string,
-  params?: Record<string, unknown>,
-  options?: HostBrowserNavigationUrlOptions,
-): string | null {
-  const check = validateHostBrowserCdpCommand(method, params, options);
-  return check.ok ? null : check.error;
-}
-
 export function createHostBrowserRouteController(deps: HostBrowserRouteControllerDeps) {
-  const { hostBrowser, canForwardInput, readJsonBody, sendJson } = deps;
+  const { hostBrowser, arbiter, canForwardInput, readJsonBody, sendJson } = deps;
   const canForwardResize = deps.canForwardResize ?? canForwardInput;
   const navUrlOptions: HostBrowserNavigationUrlOptions | undefined = deps.isAllowedLoopbackUrl
     ? { isAllowedLoopbackUrl: deps.isAllowedLoopbackUrl }
@@ -1627,7 +1565,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
   const tryLaunchApp = async (
     app: string,
     args?: string[],
-    owner?: HostBrowserTabOwnerOptions,
+    owner?: HostBrowserTabOwnerOptions & EpochFenceContext,
   ): Promise<LaunchAppResult | null> => {
     if (!isEnabled() || !hostBrowser) return null;
     const route = shouldRouteAppLaunchToHostBrowser(app, args, {
@@ -1636,6 +1574,8 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       isAllowedLoopbackUrl: deps.isAllowedLoopbackUrl,
     });
     if (!route.route) return null;
+    const fence: EpochFenceContext | undefined =
+      owner?.expectedEpoch !== undefined || owner?.signal ? owner : undefined;
 
     let tabRes: HostBrowserTabsResponse;
     if (route.url) {
@@ -1652,7 +1592,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
             )
           : undefined;
       if (blankFirst) {
-        const navRes = await hostBrowser.navigate(blankFirst.targetId || blankFirst.id, route.url);
+        const navRes = await hostBrowser.navigate(blankFirst.targetId || blankFirst.id, route.url, fence);
         tabRes = navRes.ok
           ? await hostBrowser.listTabs()
           : {
@@ -1687,7 +1627,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     } else {
       const status = hostBrowser.getStatus();
       if (status.running && status.tabCount > 0 && status.activeTabId && !owner?.ownerSessionId && !owner?.ownerClient) {
-        tabRes = await hostBrowser.activateTab(status.activeTabId);
+        tabRes = await hostBrowser.activateTab(status.activeTabId, fence);
       } else {
         tabRes = await hostBrowser.newTab(undefined, owner);
       }
@@ -2182,6 +2122,25 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     return true;
   };
 
+  const resolveBridgeFence = (
+    explicit: EpochFenceContext | undefined,
+    op: string,
+    allowIdleYieldReadOnly = false,
+  ): { ok: true; fence?: EpochFenceContext } | { ok: false; errorCode?: 'STALE_EPOCH'; error: string } => {
+    try {
+      return {
+        ok: true,
+        fence: resolveAgentEpochFence(arbiter, explicit, op, { allowIdleYieldReadOnly }),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        ...(isStaleEpochError(err) ? { errorCode: 'STALE_EPOCH' as const } : {}),
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  };
+
   const runtimeBridge: HostBrowserRuntimeBridge = {
     isEnabled,
     isRunning: () => isEnabled() && Boolean(hostBrowser?.isRunning()),
@@ -2229,54 +2188,34 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     },
     runBrowserScript: async (options: HostBrowserScriptOptions): Promise<HostBrowserScriptResult> => {
       if (!isEnabled() || !hostBrowser?.runBrowserScript) {
-        return {
-          ok: false,
-          targetId: options.targetId ?? null,
-          logs: [],
-          inputCount: 0,
-          elapsedMs: 0,
-          error: 'Host GPU browser script bridge is unavailable',
-        };
+        return { ok: false, targetId: options.targetId ?? null, logs: [], inputCount: 0, elapsedMs: 0, error: 'Host GPU browser script bridge is unavailable' };
       }
-      const res = await hostBrowser.runBrowserScript(options);
-      if (res.inputCount > 0) {
-        setActiveSurface('host-browser');
+      const checkedFence = resolveBridgeFence(options, 'runtimeBridge.runBrowserScript');
+      if (!checkedFence.ok) {
+        return { ok: false, targetId: options.targetId ?? null, logs: [], inputCount: 0, elapsedMs: 0, aborted: true, errorCode: checkedFence.errorCode, error: checkedFence.error };
       }
+      const res = await hostBrowser.runBrowserScript({ ...options, ...checkedFence.fence });
+      if (res.inputCount > 0) setActiveSurface('host-browser');
       return res;
     },
     getActiveSurface: () => lastActiveSurface,
-    getActiveTabId: () => {
-      if (!isEnabled() || !hostBrowser || !hostBrowser.isRunning()) return null;
-      return hostBrowser.getStatus().activeTabId;
-    },
-    listTabs: async () => {
+    getActiveTabId: () => (isEnabled() && hostBrowser?.isRunning() ? hostBrowser.getStatus().activeTabId : null),
+    listTabs: async () => (isEnabled() && hostBrowser ? hostBrowser.listTabs() : null),
+    launchApp: async (app, args, owner) => {
       if (!isEnabled() || !hostBrowser) return null;
-      return hostBrowser.listTabs();
+      const checkedFence = resolveBridgeFence(owner, 'runtimeBridge.launchApp');
+      if (!checkedFence.ok) return { ok: false, app: 'chromium', error: checkedFence.error };
+      return tryLaunchApp(app, args, checkedFence.fence ? { ...owner, ...checkedFence.fence } : owner);
     },
-    launchApp: (app, args, owner) => tryLaunchApp(app, args, owner),
-    openTab: async (
-      rawUrl: string,
-      options?: { background?: boolean } & HostBrowserTabOwnerOptions,
-    ) => {
+    openTab: async (rawUrl: string, options?: { background?: boolean } & HostBrowserTabOwnerOptions & EpochFenceContext) => {
       if (!isEnabled() || !hostBrowser) return null;
+      const checkedFence = resolveBridgeFence(options, 'runtimeBridge.openTab');
+      if (!checkedFence.ok) return { ok: false, backend: 'host-cdp', activeTabId: null, tabs: [], errorCode: checkedFence.errorCode, error: checkedFence.error };
       const checked = normalizeHostBrowserUserUrl(rawUrl, userUrlOptions);
-      if (!checked.ok) {
-        return {
-          ok: false,
-          backend: 'host-cdp',
-          activeTabId: null,
-          tabs: [],
-          error: checked.error,
-        };
-      }
-      const tabRes = await hostBrowser.newTab(checked.url, options);
+      if (!checked.ok) return { ok: false, backend: 'host-cdp', activeTabId: null, tabs: [], error: checked.error };
+      const tabRes = await hostBrowser.newTab(checked.url, checkedFence.fence ? { ...options, ...checkedFence.fence } : options);
       if (tabRes.ok) {
-        setActiveSurface('host-browser', {
-          forceBroadcast: true,
-          running: true,
-          tabs: tabRes.tabs,
-          activeTabId: tabRes.activeTabId,
-        });
+        setActiveSurface('host-browser', { forceBroadcast: true, running: true, tabs: tabRes.tabs, activeTabId: tabRes.activeTabId });
       }
       return tabRes;
     },
@@ -2284,55 +2223,40 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       if (!isEnabled() || !hostBrowser?.setViewerFocusOwner) return;
       await hostBrowser.setViewerFocusOwner(ownerKey);
     },
-    activateTab: async (targetId: string) => {
+    activateTab: async (targetId: string, explicitFence?: EpochFenceContext) => {
       if (!isEnabled() || !hostBrowser) return null;
       const cleanId = targetId.trim();
       if (!cleanId) return null;
-      const tabRes = await hostBrowser.activateTab(cleanId);
+      const checkedFence = resolveBridgeFence(explicitFence, 'runtimeBridge.activateTab');
+      if (!checkedFence.ok) return { ok: false, backend: 'host-cdp', activeTabId: null, tabs: [], errorCode: checkedFence.errorCode, error: checkedFence.error };
+      const tabRes = await hostBrowser.activateTab(cleanId, checkedFence.fence);
       if (tabRes.ok) {
-        setActiveSurface('host-browser', {
-          forceBroadcast: true,
-          running: true,
-          tabs: tabRes.tabs,
-          activeTabId: tabRes.activeTabId,
-        });
+        setActiveSurface('host-browser', { forceBroadcast: true, running: true, tabs: tabRes.tabs, activeTabId: tabRes.activeTabId });
       }
       return tabRes;
     },
-    closeTab: async (targetId: string) => {
+    closeTab: async (targetId: string, explicitFence?: EpochFenceContext) => {
       if (!isEnabled() || !hostBrowser) return null;
       const cleanId = targetId.trim();
       if (!cleanId) return null;
-      const tabRes = await hostBrowser.closeTab(cleanId);
+      const checkedFence = resolveBridgeFence(explicitFence, 'runtimeBridge.closeTab');
+      if (!checkedFence.ok) return { ok: false, backend: 'host-cdp', activeTabId: null, tabs: [], errorCode: checkedFence.errorCode, error: checkedFence.error };
+      const tabRes = await hostBrowser.closeTab(cleanId, checkedFence.fence);
       if (tabRes.ok) {
-        setActiveSurface('host-browser', {
-          forceBroadcast: true,
-          running: tabRes.tabs.length > 0,
-          tabs: tabRes.tabs,
-          activeTabId: tabRes.activeTabId,
-        });
+        setActiveSurface('host-browser', { forceBroadcast: true, running: tabRes.tabs.length > 0, tabs: tabRes.tabs, activeTabId: tabRes.activeTabId });
       }
       return tabRes;
     },
-    navigateTab: async (targetId: string, rawUrl: string) => {
+    navigateTab: async (targetId: string, rawUrl: string, explicitFence?: EpochFenceContext) => {
       if (!isEnabled() || !hostBrowser) return null;
+      const checkedFence = resolveBridgeFence(explicitFence, 'runtimeBridge.navigateTab');
+      if (!checkedFence.ok) return { ok: false, backend: 'host-cdp', tabId: targetId, errorCode: checkedFence.errorCode, error: checkedFence.error };
       const checked = normalizeHostBrowserUserUrl(rawUrl, userUrlOptions);
-      if (!checked.ok) {
-        return {
-          ok: false,
-          backend: 'host-cdp',
-          tabId: targetId,
-          error: checked.error,
-        };
-      }
-      const navRes = await hostBrowser.navigate(targetId, checked.url);
+      if (!checked.ok) return { ok: false, backend: 'host-cdp', tabId: targetId, error: checked.error };
+      const navRes = await hostBrowser.navigate(targetId, checked.url, checkedFence.fence);
       if (navRes.ok) {
         const list = await hostBrowser.listTabs().catch(() => null);
-        setActiveSurface('host-browser', {
-          forceBroadcast: true,
-          running: true,
-          ...(list ? { tabs: list.tabs, activeTabId: list.activeTabId } : {}),
-        });
+        setActiveSurface('host-browser', { forceBroadcast: true, running: true, ...(list ? { tabs: list.tabs, activeTabId: list.activeTabId } : {}) });
       }
       return navRes;
     },
@@ -2375,9 +2299,15 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       if (!isEnabled() || !hostBrowser) {
         return { ok: false, error: 'Host GPU browser is unavailable' };
       }
-      const safetyErr = validateCdpCommandSafety(method, params, navUrlOptions);
-      if (safetyErr) {
-        return { ok: false, targetId: targetId ?? null, error: safetyErr };
+      const check = validateHostBrowserCdpCommand(method, params, navUrlOptions);
+      if (!check.ok) return { ok: false, targetId: targetId ?? null, error: check.error };
+      const checkedFence = resolveBridgeFence(
+        options,
+        `runtimeBridge.cdpCommand:${method}`,
+        !shouldCdpMethodClaimActiveSurface(method) && method !== 'Runtime.evaluate',
+      );
+      if (!checkedFence.ok) {
+        return { ok: false, targetId: targetId ?? null, errorCode: checkedFence.errorCode, error: checkedFence.error };
       }
       const cursor = extractCdpMouseCursor(method, params);
       if (cursor) {
@@ -2388,35 +2318,35 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           ...(targetId ? { targetId } : {}),
         });
       }
-      if (shouldCdpMethodClaimActiveSurface(method)) {
-        setActiveSurface('host-browser');
-      }
-      return hostBrowser.cdpCommand<T>(method, params, targetId, options);
+      if (shouldCdpMethodClaimActiveSurface(method)) setActiveSurface('host-browser');
+      return hostBrowser.cdpCommand<T>(method, params, targetId, checkedFence.fence ? { ...options, ...checkedFence.fence } : options);
     },
     cdpBatch: async (
       commands: readonly CdpBatchCommand[],
       targetId?: string,
       options?: HostBrowserCdpCallOptions,
     ): Promise<CdpBatchResult> => {
-      if (!isEnabled() || !hostBrowser) {
-        return { ok: false, error: 'Host GPU browser is unavailable' };
-      }
+      if (!isEnabled() || !hostBrowser) return { ok: false, error: 'Host GPU browser is unavailable' };
       let bestCursor: { x: number; y: number; action: string } | null = null;
       let shouldClaimSurface = false;
+      let hasEvalOrMutate = false;
       for (const cmd of commands) {
-        const safetyErr = validateCdpCommandSafety(cmd.method, cmd.params, navUrlOptions);
-        if (safetyErr) {
-          return { ok: false, targetId: targetId ?? null, error: safetyErr };
-        }
+        const check = validateHostBrowserCdpCommand(cmd.method, cmd.params, navUrlOptions);
+        if (!check.ok) return { ok: false, targetId: targetId ?? null, error: check.error };
         if (shouldCdpMethodClaimActiveSurface(cmd.method)) {
           shouldClaimSurface = true;
+          hasEvalOrMutate = true;
+        } else if (cmd.method === 'Runtime.evaluate') {
+          hasEvalOrMutate = true;
         }
         const cur = extractCdpMouseCursor(cmd.method, cmd.params);
-        if (cur) {
-          if (!bestCursor || cur.action === 'click' || cur.action === 'scroll' || bestCursor.action === 'move') {
-            bestCursor = cur;
-          }
+        if (cur && (!bestCursor || cur.action === 'click' || cur.action === 'scroll' || bestCursor.action === 'move')) {
+          bestCursor = cur;
         }
+      }
+      const checkedFence = resolveBridgeFence(options, 'runtimeBridge.cdpBatch', !hasEvalOrMutate);
+      if (!checkedFence.ok) {
+        return { ok: false, targetId: targetId ?? null, errorCode: checkedFence.errorCode, error: checkedFence.error };
       }
       if (bestCursor) {
         broadcastCursor({
@@ -2426,10 +2356,8 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           ...(targetId ? { targetId } : {}),
         });
       }
-      if (shouldClaimSurface) {
-        setActiveSurface('host-browser');
-      }
-      return hostBrowser.cdpBatch(commands, targetId, options);
+      if (shouldClaimSurface) setActiveSurface('host-browser');
+      return hostBrowser.cdpBatch(commands, targetId, checkedFence.fence ? { ...options, ...checkedFence.fence } : options);
     },
   };
 

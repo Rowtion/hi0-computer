@@ -302,6 +302,7 @@ test('Single-stack MCP Apps: SEP-1865 negotiation, zero hidden polling tools, sl
     });
     assert.equal(takeOverRes.status, 200);
     assert.equal(hub.arbiter.getSnapshot().state, 'HUMAN_TAKEOVER');
+    assert.equal(hub.arbiter.getSnapshot().epoch, epochBefore + 1);
 
     const handBackRes = await fetch(`${hub.url}/api/control/handback`, {
       method: 'POST',
@@ -310,7 +311,7 @@ test('Single-stack MCP Apps: SEP-1865 negotiation, zero hidden polling tools, sl
     });
     assert.equal(handBackRes.status, 200);
     assert.equal(hub.arbiter.getSnapshot().state, 'AGENT_CONTROL');
-    assert.equal(hub.arbiter.getSnapshot().epoch, epochBefore + 1);
+    assert.equal(hub.arbiter.getSnapshot().epoch, epochBefore + 2);
 
     // 7. DELETE /mcp revokes viewer grant token immediately
     const delRes = await fetch(`${hub.url}/mcp`, {

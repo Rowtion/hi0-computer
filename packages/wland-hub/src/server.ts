@@ -924,7 +924,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
       });
     });
 
-  const arbiter = new InputArbiter();
+  const initLocked = options.initialControlLocked ?? true;
+  const arbiter = new InputArbiter({
+    initialState: options.initialControlState,
+    ...(options.initialControlState === 'HUMAN_TAKEOVER'
+      ? { initialLocked: initLocked, initialControllerClientId: options.initialControllerClientId ?? 'local-console', initialIdleYielded: Boolean((options.autoYieldOnAgentTask ?? false) && !initLocked) }
+      : {}),
+  });
   const activeMcpToolDefinitions = ALL_EXTERNAL_MCP_TOOL_DEFINITIONS;
   const activeCodeModeAborts = new Set<AbortController>();
   const resolveCodeModeSpawnSpec = () =>
@@ -1756,11 +1762,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     return expected.length === provided.length && timingSafeEqual(expected, provided);
   };
   const shadow = options.vm
-    ? new ShadowCompositor({
-        upstreamWsUrl: upstreamDisplayWsUrl,
-        idleDisconnectMs: options.shadowIdleDisconnectMs,
-        isBusy: () => getActiveExternalAgentTools() > 0 || getActiveMcpViewerCount() > 0,
-      })
+    ? new ShadowCompositor({ upstreamWsUrl: upstreamDisplayWsUrl, idleDisconnectMs: options.shadowIdleDisconnectMs, epochFence: arbiter, isBusy: () => getActiveExternalAgentTools() > 0 || getActiveMcpViewerCount() > 0 })
     : undefined;
   shadowRef = shadow;
 
@@ -1801,18 +1803,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
     options.hostBrowser !== undefined
       ? options.hostBrowser
       : new HostBrowserManager({
-          profileDir: hostBrowserProfileDir,
-          downloadsDir: hostBrowserDownloadsDir,
-          spaceDir: hostBrowserSpaceDir,
-          egressProxy,
-          isAllowedLoopbackUrl: isAllowedHostBrowserLoopbackUrl,
-          defaultNewTabUrl: () => workspacePreview.getNewTabUrl(),
-          initialColorScheme: currentTheme ?? 'dark',
-          cftInstaller: options.cftInstaller ?? null,
+          profileDir: hostBrowserProfileDir, downloadsDir: hostBrowserDownloadsDir, spaceDir: hostBrowserSpaceDir,
+          egressProxy, isAllowedLoopbackUrl: isAllowedHostBrowserLoopbackUrl, defaultNewTabUrl: () => workspacePreview.getNewTabUrl(),
+          initialColorScheme: currentTheme ?? 'dark', cftInstaller: options.cftInstaller ?? null, epochFence: arbiter,
         });
   const hostBrowserRoutes = createHostBrowserRouteController({
-    disabled: options.hostBrowser === null,
-    hostBrowser: hostBrowserInstance,
+    disabled: options.hostBrowser === null, hostBrowser: hostBrowserInstance, arbiter,
     canForwardInput: (clientId) => arbiter.canForwardClientDisplayCall(clientId),
     canForwardResize: (clientId, size) => {
       const snap = arbiter.getSnapshot();
@@ -3156,6 +3152,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       : undefined,
     openGuestTunnel: (guestPort, timeoutMs) => devPortProxy.openTunnel(guestPort, timeoutMs),
     isContainerOnline: () => Boolean(options.vm && options.vm.getCachedVmRunning?.() !== false),
+    epochFence: arbiter,
     onBroadcastSpatialArtifact: (payload) => {
       const isZhUi = systemPreferences.language !== 'en';
       emitBuiltinAgentCursor({

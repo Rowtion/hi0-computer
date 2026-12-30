@@ -10,6 +10,21 @@ import { isNonPublicHostname } from './network-blocklist.js';
 import { redactSecretText } from './redaction.js';
 import { shouldDropIgnoredRawCdpEventFrame } from './host-browser-cdp-filter.js';
 import {
+  assertEpochFence,
+  composeEpochSignal,
+  createStaleAbortError,
+  executeFencedCdpBatch,
+  executeFencedCdpCommand,
+  isStaleEpochError,
+  raceWithEpochFence,
+  resolveAgentEpochFence,
+  resolveFencedScriptKeySpec,
+  sleepWithEpochFence,
+  type EpochFenceContext,
+  type EpochFenceProvider,
+  type FencedCdpDispatchRuntime,
+} from './host-browser-epoch-fence.js';
+import {
   HostBrowserDiagnosticsStore,
   type HostBrowserConsoleQuery,
   type HostBrowserConsoleResult,
@@ -537,6 +552,7 @@ export interface HostBrowserTabsResponse {
   activeTabId: string | null;
   tabs: HostBrowserTabItem[];
   tab?: HostBrowserTabItem;
+  errorCode?: 'STALE_EPOCH';
   error?: string;
 }
 
@@ -547,6 +563,7 @@ export interface HostBrowserNavigateResult {
   url?: string;
   frameId?: string;
   errorText?: string;
+  errorCode?: 'STALE_EPOCH';
   error?: string;
 }
 
@@ -555,6 +572,7 @@ export interface HostBrowserHistoryResult {
   backend: 'host-cdp';
   action: HostBrowserHistoryAction;
   noop?: boolean;
+  errorCode?: 'STALE_EPOCH';
   error?: string;
 }
 
@@ -655,6 +673,7 @@ export interface HostBrowserScriptOptions {
   targetId?: string;
   timeoutMs?: number;
   maxInputs?: number;
+  expectedEpoch?: number;
   signal?: AbortSignal;
   /** Checked before every trusted input action; returning false immediately aborts input (e.g. HUMAN_IN_CONTROL). */
   canDispatchInput?: () => boolean;
@@ -672,6 +691,7 @@ export interface HostBrowserScriptResult {
   inputCount: number;
   elapsedMs: number;
   aborted?: boolean;
+  errorCode?: 'STALE_EPOCH';
   error?: string;
 }
 
@@ -935,6 +955,8 @@ export interface HostBrowserManagerOptions {
   ) => WebSocket;
   /** Optional worker factory override for deterministic screencast worker lifecycle tests. */
   screencastWorkerFactory?: (workerUrl: URL) => Worker;
+  /** Optional InputArbiter epoch fence provider for agent CDP cancellation on human takeover. */
+  epochFence?: EpochFenceProvider;
 }
 
 interface CdpTargetInfo {
@@ -950,6 +972,7 @@ interface PendingCdpRequest {
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+  cleanup?: () => void;
 }
 
 interface TrackedTab {
@@ -966,26 +989,6 @@ interface TrackedTab {
   snapshotSeq?: number;
   ownerSessionId?: string | null;
   ownerClient?: string | null;
-}
-
-const BROWSER_SCOPE_PREFIXES = ['Browser.', 'SystemInfo.'];
-const BROWSER_SCOPE_METHODS = new Set([
-  'Target.getTargets',
-  'Target.createTarget',
-  'Target.closeTarget',
-  'Target.activateTarget',
-  'Target.attachToTarget',
-  'Target.detachFromTarget',
-  'Target.setAutoAttach',
-  'Target.setDiscoverTargets',
-  'Target.createBrowserContext',
-  'Target.disposeBrowserContext',
-  'Target.getBrowserContexts',
-]);
-
-function isBrowserScopeMethod(method: string): boolean {
-  if (BROWSER_SCOPE_METHODS.has(method)) return true;
-  return BROWSER_SCOPE_PREFIXES.some((prefix) => method.startsWith(prefix));
 }
 
 function clampDpr(val: number | undefined, fallback: number): number {
@@ -1051,6 +1054,7 @@ export class HostBrowserManager {
     wsUrl: string,
     options: { handshakeTimeout: number; perMessageDeflate: boolean },
   ) => WebSocket;
+  private readonly epochFence?: EpochFenceProvider;
 
   private viewport: HostBrowserViewport;
   private readonly pendingDownloads = new Map<string, string>();
@@ -1184,6 +1188,7 @@ export class HostBrowserManager {
     this.colorScheme = options.initialColorScheme ?? null;
     this.cftInstaller = options.cftInstaller ?? null;
     this.launchImpl = options.launchImpl ?? launchHostBrowser;
+    this.epochFence = options.epochFence;
     this.webSocketFactory =
       options.webSocketFactory ?? ((wsUrl, wsOptions) => new WebSocket(wsUrl, wsOptions));
     this.viewport = {
@@ -2215,6 +2220,7 @@ export class HostBrowserManager {
 
     for (const req of this.pending.values()) {
       clearTimeout(req.timer);
+      req.cleanup?.();
       req.reject(new Error(`CDP connection closed while awaiting ${req.method}`));
     }
     this.pending.clear();
@@ -3269,7 +3275,11 @@ export class HostBrowserManager {
     params?: Record<string, unknown>,
     sessionId?: string,
     timeoutMs = this.commandTimeoutMs,
+    signal?: AbortSignal,
   ): Promise<unknown> {
+    if (signal?.aborted) {
+      return Promise.reject(createStaleAbortError(`cdp:${method}`, signal, this.epochFence));
+    }
     const ws = this.ws;
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       return Promise.reject(new Error(`CDP WebSocket is not connected (method=${method})`));
@@ -3280,13 +3290,26 @@ export class HostBrowserManager {
     if (sessionId) payload.sessionId = sessionId;
 
     return new Promise<unknown>((resolve, reject) => {
+      const cleanup = () => {
+        if (signal) signal.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => {
+        const entry = this.pending.get(id);
+        if (!entry) return;
+        this.pending.delete(id);
+        clearTimeout(entry.timer);
+        cleanup();
+        entry.reject(createStaleAbortError(`cdp:${method}`, signal!, this.epochFence));
+      };
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        cleanup();
         reject(new Error(`CDP command timed out after ${timeoutMs}ms: ${method}`));
       }, timeoutMs);
       timer.unref?.();
 
-      this.pending.set(id, { method, resolve, reject, timer });
+      this.pending.set(id, { method, resolve, reject, timer, cleanup });
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
       try {
         ws.send(JSON.stringify(payload), (err) => {
           if (err) {
@@ -3294,6 +3317,7 @@ export class HostBrowserManager {
             if (entry) {
               this.pending.delete(id);
               clearTimeout(entry.timer);
+              entry.cleanup?.();
               entry.reject(new Error(`CDP send failed (${method}): ${err.message}`));
             }
           }
@@ -3301,6 +3325,7 @@ export class HostBrowserManager {
       } catch (err) {
         this.pending.delete(id);
         clearTimeout(timer);
+        cleanup();
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
@@ -3350,6 +3375,7 @@ export class HostBrowserManager {
       if (!pending) return;
       this.pending.delete(msg.id);
       clearTimeout(pending.timer);
+      pending.cleanup?.();
       if (msg.error) {
         const detail = msg.error.data ? ` (${msg.error.data})` : '';
         pending.reject(
@@ -4336,63 +4362,50 @@ export class HostBrowserManager {
     return this.fetchLiveCdpTargets(this.normalizeOptionalTimeoutMs(options?.timeoutMs));
   }
 
+  private checkFenceFail(
+    fence: EpochFenceContext | undefined,
+    operation: string,
+  ): { errorCode?: 'STALE_EPOCH'; error: string } | null {
+    if (!fence) return null;
+    try {
+      assertEpochFence(this.epochFence, fence, operation);
+      return null;
+    } catch (err) {
+      return {
+        ...(isStaleEpochError(err) ? { errorCode: 'STALE_EPOCH' as const } : {}),
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  private getFencedCdpRuntime(): FencedCdpDispatchRuntime {
+    return {
+      epochFence: this.epochFence,
+      validateCommand: (method, params) =>
+        validateHostBrowserCdpCommand(method, params, { isAllowedLoopbackUrl: this.isAllowedLoopbackUrl }),
+      getActiveTabId: () => this.activeTabId,
+      isRunning: () => this.isRunning(),
+      isStaleTargetError: (error) => HostBrowserManager.isStaleTargetError(error),
+      normalizeOptionalTimeoutMs: (raw) => this.normalizeOptionalTimeoutMs(raw),
+      ensureStarted: () => this.ensureStarted(),
+      touchActivity: () => this.touchActivity(),
+      resolveActiveOrTargetSession: (tid, timeoutMs, owner) =>
+        this.resolveActiveOrTargetSession(tid, timeoutMs, owner),
+      sendRaw: (method, params, sessionId, timeoutMs, signal) =>
+        this.sendRaw(method, params, sessionId, timeoutMs, signal),
+      refreshTargets: async () => {
+        await this.cdpTargets({ forceRefresh: true });
+      },
+    };
+  }
+
   async cdpCommand<T = unknown>(
     method: string,
     params?: Record<string, unknown>,
     targetId?: string,
     options?: HostBrowserCdpCallOptions,
   ): Promise<CdpCommandResult<T>> {
-    const check = validateHostBrowserCdpCommand(method, params, {
-      isAllowedLoopbackUrl: this.isAllowedLoopbackUrl,
-    });
-    if (!check.ok) {
-      return {
-        ok: false,
-        targetId: targetId ?? this.activeTabId,
-        error: check.error,
-      };
-    }
-    const timeoutMs = this.normalizeOptionalTimeoutMs(options?.timeoutMs);
-    const deadlineAt = timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
-    const remainingBudgetMs = (): number | undefined => {
-      if (deadlineAt === undefined) return undefined;
-      const rem = deadlineAt - Date.now();
-      if (rem <= 0) {
-        throw new Error(`CDP command timed out after ${timeoutMs}ms: ${method}`);
-      }
-      return rem;
-    };
-    try {
-      await this.ensureStarted();
-      this.touchActivity();
-      if (!targetId && isBrowserScopeMethod(method)) {
-        const result = (await this.sendRaw(method, params, undefined, remainingBudgetMs())) as T;
-        return { ok: true, targetId: null, sessionId: null, result };
-      }
-      const resolved = await this.resolveActiveOrTargetSession(targetId, remainingBudgetMs(), options);
-      const result = (await this.sendRaw(
-        method,
-        params,
-        resolved.sessionId,
-        remainingBudgetMs(),
-      )) as T;
-      return {
-        ok: true,
-        targetId: resolved.targetId,
-        sessionId: resolved.sessionId,
-        result,
-      };
-    } catch (err) {
-      const error = err instanceof Error ? err.message : String(err);
-      if (this.isRunning() && HostBrowserManager.isStaleTargetError(error)) {
-        await this.cdpTargets({ forceRefresh: true }).catch(() => undefined);
-      }
-      return {
-        ok: false,
-        targetId: targetId ?? this.activeTabId,
-        error,
-      };
-    }
+    return executeFencedCdpCommand<T>(this.getFencedCdpRuntime(), method, params, targetId, options);
   }
 
   async cdpBatch(
@@ -4400,60 +4413,7 @@ export class HostBrowserManager {
     targetId?: string,
     options?: HostBrowserCdpCallOptions,
   ): Promise<CdpBatchResult> {
-    const timeoutMs = this.normalizeOptionalTimeoutMs(options?.timeoutMs);
-    for (const cmd of commands) {
-      const check = validateHostBrowserCdpCommand(cmd.method, cmd.params, {
-        isAllowedLoopbackUrl: this.isAllowedLoopbackUrl,
-      });
-      if (!check.ok) {
-        return {
-          ok: false,
-          targetId: targetId ?? this.activeTabId,
-          error: check.error,
-        };
-      }
-    }
-    try {
-      await this.ensureStarted();
-      this.touchActivity();
-      const resolved = await this.resolveActiveOrTargetSession(targetId, timeoutMs, options);
-      const planned = commands.map((cmd) => ({
-        cmd,
-        sessionForCmd:
-          !targetId && isBrowserScopeMethod(cmd.method) ? undefined : resolved.sessionId,
-      }));
-      const hasMixedSessions =
-        planned.length > 1 &&
-        planned.some((item) => item.sessionForCmd !== planned[0]!.sessionForCmd);
-      let results: unknown[];
-      if (hasMixedSessions) {
-        results = [];
-        for (const { cmd, sessionForCmd } of planned) {
-          results.push(await this.sendRaw(cmd.method, cmd.params, sessionForCmd, timeoutMs));
-        }
-      } else {
-        const pending = planned.map(({ cmd, sessionForCmd }) =>
-          this.sendRaw(cmd.method, cmd.params, sessionForCmd, timeoutMs),
-        );
-        results = await Promise.all(pending);
-      }
-      return {
-        ok: true,
-        targetId: resolved.targetId,
-        sessionId: resolved.sessionId,
-        results,
-      };
-    } catch (err) {
-      const error = err instanceof Error ? err.message : String(err);
-      if (this.isRunning() && HostBrowserManager.isStaleTargetError(error)) {
-        await this.cdpTargets({ forceRefresh: true }).catch(() => undefined);
-      }
-      return {
-        ok: false,
-        targetId: targetId ?? this.activeTabId,
-        error,
-      };
-    }
+    return executeFencedCdpBatch(this.getFencedCdpRuntime(), commands, targetId, options);
   }
 
   // ---------------------------------------------------------------------------
@@ -4534,8 +4494,13 @@ export class HostBrowserManager {
 
   async newTab(
     url?: string,
-    options?: { background?: boolean } & HostBrowserTabOwnerOptions,
+    options?: { background?: boolean } & HostBrowserTabOwnerOptions & EpochFenceContext,
   ): Promise<HostBrowserTabsResponse> {
+    const fence = options?.expectedEpoch !== undefined || options?.signal ? options : undefined;
+    const fenceFail = this.checkFenceFail(fence, 'hostBrowser.newTab');
+    if (fenceFail) {
+      return { ok: false, backend: 'host-cdp', activeTabId: this.isRunning() ? this.activeTabId : null, tabs: this.isRunning() ? this.snapshotTabs() : [], ...fenceFail };
+    }
     let targetUrl = 'about:blank';
     if (url !== undefined && url.trim() !== '') {
       const checked = validateHostBrowserNavigationUrl(url, {
@@ -4565,10 +4530,23 @@ export class HostBrowserManager {
 
     const wasRunning = this.isRunning();
     try {
-      await this.ensureStarted();
+      await (fence
+        ? raceWithEpochFence(this.ensureStarted(), this.epochFence, fence, 'hostBrowser.newTab')
+        : this.ensureStarted());
+      if (fence) assertEpochFence(this.epochFence, fence, 'hostBrowser.newTab');
       this.lastLaunchFailed = false;
       this.touchActivity();
     } catch (err) {
+      if (isStaleEpochError(err)) {
+        return {
+          ok: false,
+          backend: 'host-cdp',
+          activeTabId: this.isRunning() ? this.activeTabId : null,
+          tabs: this.isRunning() ? this.snapshotTabs() : [],
+          errorCode: 'STALE_EPOCH',
+          error: err.message,
+        };
+      }
       this.lastLaunchFailed = true;
       throw err;
     }
@@ -4609,73 +4587,69 @@ export class HostBrowserManager {
       this.activeTabId !== null &&
       this.tabs.has(this.activeTabId);
 
-    if (onlyInitialTab) {
-      targetId = this.tabs.keys().next().value as string;
-      this.setTabOwner(targetId, { ownerSessionId, ownerClient });
-      const sessionId = await this.waitForTargetSession(targetId);
-      if (targetUrl !== 'about:blank') {
-        await this.sendRaw('Page.navigate', { url: targetUrl }, sessionId);
-        const tab = this.tabs.get(targetId);
-        if (tab) {
-          tab.url = targetUrl;
-          this.markTabHistoryDirty(tab);
-        }
-      }
-    } else {
-      // Always spawn new tabs at about:blank first so installTargetSecurityFence attaches and
-      // applies Fetch.enable + Emulation.setUserAgentOverride (stripping HeadlessChrome/ + UA-CH)
-      // BEFORE the initial document HTTP request is sent via Page.navigate.
-      const createParams: Record<string, unknown> = openInBackground
-        ? { url: 'about:blank', background: true }
-        : { url: 'about:blank' };
-      const created = (await this.sendRaw('Target.createTarget', createParams).catch(async () =>
-        openInBackground
-          ? this.sendRaw('Target.createTarget', { url: 'about:blank' })
-          : Promise.reject(new Error('Target.createTarget failed')),
-      )) as {
-        targetId: string;
-      };
-      targetId = created.targetId;
-      if (!this.tabs.has(targetId)) {
-        this.tabs.set(targetId, {
-          targetId,
-          title: '',
-          url: targetUrl,
-          canGoBack: false,
-          canGoForward: false,
-          historyDirty: true,
-          historyRevision: 1,
-          ownerSessionId,
-          ownerClient,
-        });
-      } else {
+    const composed = fence ? composeEpochSignal(this.epochFence, fence) : null;
+    try {
+      if (onlyInitialTab) {
+        targetId = this.tabs.keys().next().value as string;
         this.setTabOwner(targetId, { ownerSessionId, ownerClient });
-      }
-      if (callerOwnerKey) {
-        this.lastTargetIdByOwner.set(callerOwnerKey, targetId);
-      }
-      const sessionId = await this.waitForTargetSession(targetId);
-      if (targetUrl !== 'about:blank') {
-        await this.sendRaw('Page.navigate', { url: targetUrl }, sessionId);
-        const tab = this.tabs.get(targetId);
-        if (tab) {
-          tab.url = targetUrl;
-          this.markTabHistoryDirty(tab);
+        const sessionId = fence
+          ? await raceWithEpochFence(this.waitForTargetSession(targetId), this.epochFence, fence, 'hostBrowser.newTab')
+          : await this.waitForTargetSession(targetId);
+        if (targetUrl !== 'about:blank') {
+          if (fence) assertEpochFence(this.epochFence, fence, 'hostBrowser.newTab');
+          await this.sendRaw('Page.navigate', { url: targetUrl }, sessionId, undefined, composed?.signal);
+          const tab = this.tabs.get(targetId);
+          if (tab) { tab.url = targetUrl; this.markTabHistoryDirty(tab); }
+        }
+      } else {
+        const createParams: Record<string, unknown> = openInBackground
+          ? { url: 'about:blank', background: true }
+          : { url: 'about:blank' };
+        if (fence) assertEpochFence(this.epochFence, fence, 'hostBrowser.newTab');
+        const created = (await this.sendRaw('Target.createTarget', createParams, undefined, undefined, composed?.signal).catch(async (err) => {
+          if (isStaleEpochError(err)) throw err;
+          return openInBackground
+            ? this.sendRaw('Target.createTarget', { url: 'about:blank' }, undefined, undefined, composed?.signal)
+            : Promise.reject(new Error('Target.createTarget failed'));
+        })) as { targetId: string };
+        targetId = created.targetId;
+        if (!this.tabs.has(targetId)) {
+          this.tabs.set(targetId, { targetId, title: '', url: targetUrl, canGoBack: false, canGoForward: false, historyDirty: true, historyRevision: 1, ownerSessionId, ownerClient });
+        } else {
+          this.setTabOwner(targetId, { ownerSessionId, ownerClient });
+        }
+        if (callerOwnerKey) this.lastTargetIdByOwner.set(callerOwnerKey, targetId);
+        const sessionId = fence
+          ? await raceWithEpochFence(this.waitForTargetSession(targetId), this.epochFence, fence, 'hostBrowser.newTab')
+          : await this.waitForTargetSession(targetId);
+        if (targetUrl !== 'about:blank') {
+          if (fence) assertEpochFence(this.epochFence, fence, 'hostBrowser.newTab');
+          await this.sendRaw('Page.navigate', { url: targetUrl }, sessionId, undefined, composed?.signal);
+          const tab = this.tabs.get(targetId);
+          if (tab) { tab.url = targetUrl; this.markTabHistoryDirty(tab); }
         }
       }
-    }
-
-    if (!openInBackground) {
-      this.activeTabId = targetId;
-      await this.sendRaw('Target.activateTarget', { targetId }).catch(() => undefined);
-      const sid = this.targetToSession.get(targetId);
-      if (sid) {
-        await this.sendRaw('Page.bringToFront', {}, sid).catch(() => undefined);
+      if (!openInBackground) {
+        if (fence) assertEpochFence(this.epochFence, fence, 'hostBrowser.newTab');
+        this.activeTabId = targetId;
+        await this.sendRaw('Target.activateTarget', { targetId }, undefined, undefined, composed?.signal).catch((err) => {
+          if (isStaleEpochError(err)) throw err;
+        });
+        const sid = this.targetToSession.get(targetId);
+        if (sid) {
+          await this.sendRaw('Page.bringToFront', {}, sid, undefined, composed?.signal).catch((err) => {
+            if (isStaleEpochError(err)) throw err;
+          });
+        }
+        if (this.frameSubscribers.size > 0) await this.syncScreencast();
       }
-
-      if (this.frameSubscribers.size > 0) {
-        await this.syncScreencast();
+    } catch (err) {
+      if (isStaleEpochError(err)) {
+        return { ok: false, backend: 'host-cdp', activeTabId: this.isRunning() ? this.activeTabId : null, tabs: this.isRunning() ? this.snapshotTabs() : [], errorCode: 'STALE_EPOCH', error: err.message };
       }
+      throw err;
+    } finally {
+      composed?.dispose();
     }
 
     const list = await this.listTabs();
@@ -4697,7 +4671,11 @@ export class HostBrowserManager {
     };
   }
 
-  async activateTab(targetId: string): Promise<HostBrowserTabsResponse> {
+  async activateTab(targetId: string, fence?: EpochFenceContext): Promise<HostBrowserTabsResponse> {
+    const fenceFail = this.checkFenceFail(fence, 'hostBrowser.activateTab');
+    if (fenceFail) {
+      return { ok: false, backend: 'host-cdp', activeTabId: this.isRunning() ? this.activeTabId : null, tabs: this.isRunning() ? this.snapshotTabs() : [], ...fenceFail };
+    }
     if (!this.isRunning()) {
       return {
         ok: false,
@@ -4737,7 +4715,11 @@ export class HostBrowserManager {
     return list;
   }
 
-  async closeTab(targetId: string): Promise<HostBrowserTabsResponse> {
+  async closeTab(targetId: string, fence?: EpochFenceContext): Promise<HostBrowserTabsResponse> {
+    const fenceFail = this.checkFenceFail(fence, 'hostBrowser.closeTab');
+    if (fenceFail) {
+      return { ok: false, backend: 'host-cdp', activeTabId: this.isRunning() ? this.activeTabId : null, tabs: this.isRunning() ? this.snapshotTabs() : [], ...fenceFail };
+    }
     if (!this.isRunning()) {
       return {
         ok: true,
@@ -4821,7 +4803,13 @@ export class HostBrowserManager {
     return list;
   }
 
-  async navigate(targetId: string, url: string): Promise<HostBrowserNavigateResult> {
+  async navigate(
+    targetId: string,
+    url: string,
+    fence?: EpochFenceContext,
+  ): Promise<HostBrowserNavigateResult> {
+    const fenceFail = this.checkFenceFail(fence, 'hostBrowser.navigate');
+    if (fenceFail) return { ok: false, backend: 'host-cdp', tabId: targetId, ...fenceFail };
     const checked = validateHostBrowserNavigationUrl(url, {
       isAllowedLoopbackUrl: this.isAllowedLoopbackUrl,
     });
@@ -4843,7 +4831,19 @@ export class HostBrowserManager {
           error: 'Host browser is not running',
         };
       }
-      await this.ensureStarted();
+      try {
+        await (fence
+          ? raceWithEpochFence(this.ensureStarted(), this.epochFence, fence, 'hostBrowser.navigate')
+          : this.ensureStarted());
+      } catch (err) {
+        return {
+          ok: false,
+          backend: 'host-cdp',
+          tabId: targetId,
+          ...(isStaleEpochError(err) ? { errorCode: 'STALE_EPOCH' as const } : {}),
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
     }
 
     const resolvedTid = targetId && this.tabs.has(targetId) ? targetId : this.activeTabId;
@@ -4856,10 +4856,25 @@ export class HostBrowserManager {
       };
     }
 
+    const composed = fence ? composeEpochSignal(this.epochFence, fence) : null;
     try {
       this.touchActivity();
-      const sessionId = await this.waitForTargetSession(resolvedTid);
-      const navRes = (await this.sendRaw('Page.navigate', { url: checked.url }, sessionId)) as {
+      const sessionId = fence
+        ? await raceWithEpochFence(
+            this.waitForTargetSession(resolvedTid),
+            this.epochFence,
+            fence,
+            'hostBrowser.navigate',
+          )
+        : await this.waitForTargetSession(resolvedTid);
+      if (fence) assertEpochFence(this.epochFence, fence, 'hostBrowser.navigate');
+      const navRes = (await this.sendRaw(
+        'Page.navigate',
+        { url: checked.url },
+        sessionId,
+        undefined,
+        composed?.signal,
+      )) as {
         frameId?: string;
         errorText?: string;
       };
@@ -4893,42 +4908,40 @@ export class HostBrowserManager {
         ok: false,
         backend: 'host-cdp',
         tabId: resolvedTid,
+        ...(isStaleEpochError(err) ? { errorCode: 'STALE_EPOCH' as const } : {}),
         error: err instanceof Error ? err.message : String(err),
       };
+    } finally {
+      composed?.dispose();
     }
   }
 
   async history(
     targetId: string,
     action: HostBrowserHistoryAction,
+    fence?: EpochFenceContext,
   ): Promise<HostBrowserHistoryResult> {
+    const fenceFail = this.checkFenceFail(fence, `hostBrowser.history:${action}`);
+    if (fenceFail) return { ok: false, backend: 'host-cdp', action, ...fenceFail };
     if (!this.isRunning()) {
-      return {
-        ok: false,
-        backend: 'host-cdp',
-        action,
-        error: 'Host browser is not running',
-      };
+      return { ok: false, backend: 'host-cdp', action, error: 'Host browser is not running' };
     }
     const resolvedTid = targetId && this.tabs.has(targetId) ? targetId : this.activeTabId;
     if (!resolvedTid || !this.tabs.has(resolvedTid)) {
-      return {
-        ok: false,
-        backend: 'host-cdp',
-        action,
-        error: `Browser tab ${targetId} not found`,
-      };
+      return { ok: false, backend: 'host-cdp', action, error: `Browser tab ${targetId} not found` };
     }
 
+    const composed = fence ? composeEpochSignal(this.epochFence, fence) : null;
     try {
       this.touchActivity();
-      const sessionId = await this.waitForTargetSession(resolvedTid);
+      const sessionId = fence
+        ? await raceWithEpochFence(this.waitForTargetSession(resolvedTid), this.epochFence, fence, `hostBrowser.history:${action}`)
+        : await this.waitForTargetSession(resolvedTid);
+      if (fence) assertEpochFence(this.epochFence, fence, `hostBrowser.history:${action}`);
       const tab = this.tabs.get(resolvedTid);
       if (action === 'stop') {
-        await this.sendRaw('Page.stopLoading', {}, sessionId, 3_000);
-        if (tab && this.setTabLoading(tab, false)) {
-          this.emitState();
-        }
+        await this.sendRaw('Page.stopLoading', {}, sessionId, 3_000, composed?.signal);
+        if (tab && this.setTabLoading(tab, false)) this.emitState();
         return { ok: true, backend: 'host-cdp', action };
       }
       if (action === 'reload') {
@@ -4936,61 +4949,42 @@ export class HostBrowserManager {
           this.setTabLoading(tab, true);
           this.emitState();
         }
-        await this.sendRaw('Page.reload', {}, sessionId);
+        await this.sendRaw('Page.reload', {}, sessionId, undefined, composed?.signal);
         return { ok: true, backend: 'host-cdp', action };
       }
 
-      let hist: {
-        currentIndex?: number;
-        entries?: Array<{ id: number; url?: string }>;
-      } | null = null;
+      let hist: { currentIndex?: number; entries?: Array<{ id: number; url?: string }> } | null = null;
       let lastHistErr: unknown;
       for (let attempt = 0; attempt < 4; attempt += 1) {
         try {
-          hist = (await this.sendRaw('Page.getNavigationHistory', {}, sessionId)) as {
+          if (fence) assertEpochFence(this.epochFence, fence, `hostBrowser.history:${action}`);
+          hist = (await this.sendRaw('Page.getNavigationHistory', {}, sessionId, undefined, composed?.signal)) as {
             currentIndex?: number;
             entries?: Array<{ id: number; url?: string }>;
           };
           break;
         } catch (err) {
+          if (isStaleEpochError(err)) throw err;
           lastHistErr = err;
           const msg = err instanceof Error ? err.message : String(err);
-          if (!msg.includes('Not attached to an active page') || attempt === 3) {
-            throw err;
-          }
-          await new Promise((r) => setTimeout(r, 80 * (attempt + 1)));
+          if (!msg.includes('Not attached to an active page') || attempt === 3) throw err;
+          await sleepWithEpochFence(80 * (attempt + 1), this.epochFence, fence, `hostBrowser.history:${action}`);
         }
       }
-      if (!hist) {
-        throw lastHistErr ?? new Error('Unable to query navigation history');
-      }
+      if (!hist) throw lastHistErr ?? new Error('Unable to query navigation history');
       const idx = typeof hist.currentIndex === 'number' ? hist.currentIndex : 0;
       const entries = Array.isArray(hist.entries) ? hist.entries : [];
       const nextIdx = action === 'back' ? idx - 1 : idx + 1;
       if (nextIdx >= 0 && nextIdx < entries.length && entries[nextIdx]) {
         const entry = entries[nextIdx]!;
         if (entry.url) {
-          const check = validateHostBrowserNavigationUrl(entry.url, {
-            isAllowedLoopbackUrl: this.isAllowedLoopbackUrl,
-          });
-          if (!check.ok) {
-            return {
-              ok: false,
-              backend: 'host-cdp',
-              action,
-              error: check.error,
-            };
-          }
+          const check = validateHostBrowserNavigationUrl(entry.url, { isAllowedLoopbackUrl: this.isAllowedLoopbackUrl });
+          if (!check.ok) return { ok: false, backend: 'host-cdp', action, error: check.error };
         }
-        await this.sendRaw(
-          'Page.navigateToHistoryEntry',
-          { entryId: entry.id },
-          sessionId,
-        );
+        if (fence) assertEpochFence(this.epochFence, fence, `hostBrowser.history:${action}`);
+        await this.sendRaw('Page.navigateToHistoryEntry', { entryId: entry.id }, sessionId, undefined, composed?.signal);
         if (tab) {
-          if (entry.url) {
-            tab.url = entry.url;
-          }
+          if (entry.url) tab.url = entry.url;
           this.markTabHistoryDirty(tab);
         }
         await this.refreshTabHistoryFlags(resolvedTid);
@@ -5003,8 +4997,11 @@ export class HostBrowserManager {
         ok: false,
         backend: 'host-cdp',
         action,
+        ...(isStaleEpochError(err) ? { errorCode: 'STALE_EPOCH' as const } : {}),
         error: err instanceof Error ? err.message : String(err),
       };
+    } finally {
+      composed?.dispose();
     }
   }
 
@@ -5833,39 +5830,54 @@ export class HostBrowserManager {
     method: 'Input.dispatchMouseEvent' | 'Input.dispatchKeyEvent',
     params: Record<string, unknown>,
     targetId?: string,
+    fence?: EpochFenceContext,
   ): Promise<void> {
-    let resolved!: { targetId: string; sessionId: string };
-    let sendPromise!: Promise<unknown>;
-
-    // Serialize session resolution and send initiation (not CDP response) so pipelined
-    // inputs preserve strict FIFO wire order and pause while stale-session recovery runs.
-    const gate = this.inputSendGate.then(async () => {
-      while (true) {
-        const checkTid = targetId && targetId.trim() ? targetId.trim() : this.activeTabId;
-        const pendingRecovery = checkTid ? this.inputRecoveryInFlight.get(checkTid) : undefined;
-        if (!pendingRecovery) break;
-        await pendingRecovery.catch(() => undefined);
-      }
-      resolved = await this.resolveActiveOrTargetSession(targetId);
-      sendPromise = this.sendRaw(method, params, resolved.sessionId);
-      sendPromise.catch(() => undefined);
-    });
-    this.inputSendGate = gate.catch(() => undefined);
-    await gate;
-
+    if (fence) assertEpochFence(this.epochFence, fence, method);
+    const composed = fence ? composeEpochSignal(this.epochFence, fence) : null;
     try {
-      await sendPromise;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (!/session.*not found|target closed|not attached/i.test(msg)) {
-        throw err;
+      let resolved!: { targetId: string; sessionId: string };
+      let sendPromise!: Promise<unknown>;
+
+      // Serialize session resolution and send initiation (not CDP response) so pipelined
+      // inputs preserve strict FIFO wire order and abort immediately on epoch takeover.
+      const gate = this.inputSendGate.then(async () => {
+        if (fence) assertEpochFence(this.epochFence, fence, method);
+        while (true) {
+          const checkTid = targetId && targetId.trim() ? targetId.trim() : this.activeTabId;
+          const pendingRecovery = checkTid ? this.inputRecoveryInFlight.get(checkTid) : undefined;
+          if (!pendingRecovery) break;
+          await (fence
+            ? raceWithEpochFence(pendingRecovery, this.epochFence, fence, method)
+            : pendingRecovery
+          ).catch((err) => {
+            if (isStaleEpochError(err)) throw err;
+          });
+        }
+        resolved = await (fence
+          ? raceWithEpochFence(this.resolveActiveOrTargetSession(targetId), this.epochFence, fence, method)
+          : this.resolveActiveOrTargetSession(targetId));
+        if (fence) assertEpochFence(this.epochFence, fence, method);
+        sendPromise = this.sendRaw(method, params, resolved.sessionId, undefined, composed?.signal);
+        sendPromise.catch(() => undefined);
+      });
+      this.inputSendGate = gate.catch(() => undefined);
+      await (fence ? raceWithEpochFence(gate, this.epochFence, fence, method) : gate);
+
+      try {
+        await sendPromise;
+      } catch (err) {
+        if (isStaleEpochError(err)) throw err;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/session.*not found|target closed|not attached/i.test(msg)) {
+          throw err;
+        }
+        if (fence) assertEpochFence(this.epochFence, fence, method);
+        const retried = await this.recoverInputSession(resolved.targetId, resolved.sessionId, targetId);
+        if (fence) assertEpochFence(this.epochFence, fence, method);
+        await this.sendRaw(method, params, retried.sessionId, undefined, composed?.signal);
       }
-      const retried = await this.recoverInputSession(
-        resolved.targetId,
-        resolved.sessionId,
-        targetId,
-      );
-      await this.sendRaw(method, params, retried.sessionId);
+    } finally {
+      composed?.dispose();
     }
   }
 
@@ -5876,7 +5888,10 @@ export class HostBrowserManager {
   async dispatchInput(
     inputEvent: HostBrowserInputEvent,
     targetId?: string,
-  ): Promise<{ ok: boolean; error?: string }> {
+    fence?: EpochFenceContext,
+  ): Promise<{ ok: boolean; errorCode?: 'STALE_EPOCH'; error?: string }> {
+    const fenceFail = this.checkFenceFail(fence, `dispatchInput:${inputEvent.type}`);
+    if (fenceFail) return { ok: false, ...fenceFail };
     if (!this.isRunning()) {
       return { ok: false, error: 'Host browser is not running' };
     }
@@ -5909,16 +5924,9 @@ export class HostBrowserManager {
 
         await this.sendInputWithRecovery(
           'Input.dispatchMouseEvent',
-          {
-            type: eventType,
-            x,
-            y,
-            button,
-            buttons,
-            clickCount,
-            modifiers,
-          },
+          { type: eventType, x, y, button, buttons, clickCount, modifiers },
           targetId,
+          fence,
         );
         return { ok: true };
       }
@@ -5932,15 +5940,9 @@ export class HostBrowserManager {
 
         await this.sendInputWithRecovery(
           'Input.dispatchMouseEvent',
-          {
-            type: 'mouseWheel',
-            x,
-            y,
-            deltaX,
-            deltaY,
-            modifiers,
-          },
+          { type: 'mouseWheel', x, y, deltaX, deltaY, modifiers },
           targetId,
+          fence,
         );
         return { ok: true };
       }
@@ -5955,20 +5957,14 @@ export class HostBrowserManager {
         const modifiers = typeof inputEvent.modifiers === 'number' ? inputEvent.modifiers : 0;
         const hasCommandMod = (modifiers & (1 | 2 | 4)) !== 0;
 
-        const params: Record<string, unknown> = {
-          type: eventType,
-          modifiers,
-        };
+        const params: Record<string, unknown> = { type: eventType, modifiers };
         if (inputEvent.key !== undefined) params.key = inputEvent.key;
         if (inputEvent.code !== undefined) params.code = inputEvent.code;
 
         let text = inputEvent.text;
         if (text === undefined && (eventType === 'keyDown' || eventType === 'char') && !hasCommandMod) {
-          if (inputEvent.key === 'Enter') {
-            text = '\r';
-          } else if (typeof inputEvent.key === 'string' && inputEvent.key.length === 1) {
-            text = inputEvent.key;
-          }
+          if (inputEvent.key === 'Enter') text = '\r';
+          else if (typeof inputEvent.key === 'string' && inputEvent.key.length === 1) text = inputEvent.key;
         }
         if (text !== undefined) {
           params.text = text;
@@ -5994,12 +5990,10 @@ export class HostBrowserManager {
         if (typeof inputEvent.isKeypad === 'boolean') params.isKeypad = inputEvent.isKeypad;
         if (eventType === 'keyDown') {
           const editCommands = resolveCdpEditCommands(inputEvent.key, modifiers);
-          if (editCommands) {
-            params.commands = editCommands;
-          }
+          if (editCommands) params.commands = editCommands;
         }
 
-        await this.sendInputWithRecovery('Input.dispatchKeyEvent', params, targetId);
+        await this.sendInputWithRecovery('Input.dispatchKeyEvent', params, targetId, fence);
         return { ok: true };
       }
 
@@ -6007,111 +6001,10 @@ export class HostBrowserManager {
     } catch (err) {
       return {
         ok: false,
+        ...(isStaleEpochError(err) ? { errorCode: 'STALE_EPOCH' as const } : {}),
         error: err instanceof Error ? err.message : String(err),
       };
     }
-  }
-
-  private resolveScriptKeySpec(rawKey: string, extraModifiers = 0): {
-    key: string;
-    code?: string;
-    text?: string;
-    windowsVirtualKeyCode?: number;
-    modifiers: number;
-  } {
-    let modifiers = typeof extraModifiers === 'number' && Number.isFinite(extraModifiers)
-      ? Math.max(0, Math.floor(extraModifiers))
-      : 0;
-    const parts = rawKey
-      .split('+')
-      .map((p) => p.trim())
-      .filter(Boolean);
-    const baseRaw = parts.length > 0 ? parts[parts.length - 1]! : rawKey;
-    for (let i = 0; i < parts.length - 1; i += 1) {
-      const mod = parts[i]!.toLowerCase();
-      if (mod === 'alt' || mod === 'option') modifiers |= 1;
-      else if (mod === 'ctrl' || mod === 'control') modifiers |= 2;
-      else if (mod === 'meta' || mod === 'cmd' || mod === 'command' || mod === 'super') modifiers |= 4;
-      else if (mod === 'shift') modifiers |= 8;
-    }
-
-    const low = baseRaw.toLowerCase();
-    const specialMap: Record<
-      string,
-      { key: string; code: string; vk: number; text?: string }
-    > = {
-      arrowleft: { key: 'ArrowLeft', code: 'ArrowLeft', vk: 37 },
-      left: { key: 'ArrowLeft', code: 'ArrowLeft', vk: 37 },
-      arrowup: { key: 'ArrowUp', code: 'ArrowUp', vk: 38 },
-      up: { key: 'ArrowUp', code: 'ArrowUp', vk: 38 },
-      arrowright: { key: 'ArrowRight', code: 'ArrowRight', vk: 39 },
-      right: { key: 'ArrowRight', code: 'ArrowRight', vk: 39 },
-      arrowdown: { key: 'ArrowDown', code: 'ArrowDown', vk: 40 },
-      down: { key: 'ArrowDown', code: 'ArrowDown', vk: 40 },
-      enter: { key: 'Enter', code: 'Enter', vk: 13, text: '\r' },
-      return: { key: 'Enter', code: 'Enter', vk: 13, text: '\r' },
-      space: { key: ' ', code: 'Space', vk: 32, text: ' ' },
-      ' ': { key: ' ', code: 'Space', vk: 32, text: ' ' },
-      escape: { key: 'Escape', code: 'Escape', vk: 27 },
-      esc: { key: 'Escape', code: 'Escape', vk: 27 },
-      tab: { key: 'Tab', code: 'Tab', vk: 9 },
-      backspace: { key: 'Backspace', code: 'Backspace', vk: 8 },
-      delete: { key: 'Delete', code: 'Delete', vk: 46 },
-      home: { key: 'Home', code: 'Home', vk: 36 },
-      end: { key: 'End', code: 'End', vk: 35 },
-      pageup: { key: 'PageUp', code: 'PageUp', vk: 33 },
-      pagedown: { key: 'PageDown', code: 'PageDown', vk: 34 },
-    };
-    const special = specialMap[low];
-    if (special) {
-      return {
-        key: special.key,
-        code: special.code,
-        windowsVirtualKeyCode: special.vk,
-        ...(special.text !== undefined && (modifiers & (1 | 2 | 4)) === 0
-          ? { text: special.text }
-          : {}),
-        modifiers,
-      };
-    }
-
-    if (/^f([1-9]|1[0-2])$/i.test(baseRaw)) {
-      const n = Number(baseRaw.slice(1));
-      const fKey = `F${n}`;
-      return { key: fKey, code: fKey, windowsVirtualKeyCode: 111 + n, modifiers };
-    }
-
-    if (baseRaw.length === 1) {
-      const ch = baseRaw;
-      const upper = ch.toUpperCase();
-      const hasCommandMod = (modifiers & (1 | 2 | 4)) !== 0;
-      if (/^[A-Z]$/.test(upper)) {
-        if (ch !== ch.toLowerCase()) modifiers |= 8;
-        return {
-          key: ch,
-          code: `Key${upper}`,
-          windowsVirtualKeyCode: upper.charCodeAt(0),
-          ...(!hasCommandMod ? { text: ch } : {}),
-          modifiers,
-        };
-      }
-      if (/^[0-9]$/.test(ch)) {
-        return {
-          key: ch,
-          code: `Digit${ch}`,
-          windowsVirtualKeyCode: ch.charCodeAt(0),
-          ...(!hasCommandMod ? { text: ch } : {}),
-          modifiers,
-        };
-      }
-      return {
-        key: ch,
-        ...(!hasCommandMod ? { text: ch } : {}),
-        modifiers,
-      };
-    }
-
-    return { key: baseRaw, modifiers };
   }
 
   /**
@@ -6475,6 +6368,21 @@ export class HostBrowserManager {
       };
     }
 
+    let effectiveFence: EpochFenceContext | undefined;
+    try {
+      effectiveFence = resolveAgentEpochFence(this.epochFence, options, 'browser_script');
+    } catch (err) {
+      return {
+        ok: false,
+        targetId: options.targetId ?? this.activeTabId,
+        logs: [],
+        inputCount: 0,
+        elapsedMs: 0,
+        aborted: true,
+        ...(isStaleEpochError(err) ? { errorCode: 'STALE_EPOCH' as const } : {}),
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
     if (options.signal?.aborted || options.canDispatchInput?.() === false) {
       return {
         ok: false,
@@ -6483,6 +6391,7 @@ export class HostBrowserManager {
         inputCount: 0,
         elapsedMs: 0,
         aborted: true,
+        ...(options.signal?.aborted ? { errorCode: 'STALE_EPOCH' as const } : {}),
         error: 'HUMAN_IN_CONTROL or aborted before script start',
       };
     }
@@ -6548,10 +6457,23 @@ export class HostBrowserManager {
     const bindingName = `__hi0_bridge_${runId}`;
     const nonce = randomBytes(16).toString('hex');
 
+    const composedSignal = composeEpochSignal(this.epochFence, effectiveFence);
+    const activeSignal = composedSignal.signal;
+    let staleEpochAbort = false;
     const checkAllowed = (): { ok: true } | { ok: false; aborted: boolean; error: string } => {
-      if (aborted || options.signal?.aborted || !this.isRunning()) {
+      if (effectiveFence) {
+        try {
+          assertEpochFence(this.epochFence, effectiveFence, 'browser_script');
+        } catch (err) {
+          aborted = true;
+          staleEpochAbort = true;
+          return { ok: false, aborted: true, error: err instanceof Error ? err.message : 'STALE_EPOCH' };
+        }
+      }
+      if (aborted || activeSignal?.aborted || !this.isRunning()) {
         aborted = true;
-        return { ok: false, aborted: true, error: 'Script aborted' };
+        if (activeSignal?.aborted) staleEpochAbort = true;
+        return { ok: false, aborted: true, error: staleEpochAbort ? 'STALE_EPOCH: Script aborted' : 'Script aborted' };
       }
       if (options.canDispatchInput && !options.canDispatchInput()) {
         aborted = true;
@@ -6577,7 +6499,7 @@ export class HostBrowserManager {
       const gate = checkAllowed();
       if (!gate.ok) return false;
       if (inputCount >= maxInputs) return false;
-      const spec = this.resolveScriptKeySpec(rawKey, extraMods);
+      const spec = resolveFencedScriptKeySpec(rawKey, extraMods);
       inputCount += 1;
       const downParams: Record<string, unknown> = {
         type: 'keyDown',
@@ -6605,8 +6527,8 @@ export class HostBrowserManager {
           : {}),
       };
       await Promise.all([
-        this.sendRaw('Input.dispatchKeyEvent', downParams, sessionId, 2_500),
-        this.sendRaw('Input.dispatchKeyEvent', upParams, sessionId, 2_500),
+        this.sendRaw('Input.dispatchKeyEvent', downParams, sessionId, 2_500, activeSignal),
+        this.sendRaw('Input.dispatchKeyEvent', upParams, sessionId, 2_500, activeSignal),
       ]);
       return true;
     };
@@ -6689,7 +6611,7 @@ export class HostBrowserManager {
                 if (!ok) break;
                 sent += 1;
                 if (intervalMs > 0 && i < rawKeys.length - 1) {
-                  await new Promise((r) => setTimeout(r, intervalMs));
+                  await sleepWithEpochFence(intervalMs, this.epochFence, effectiveFence, 'browser_script.pressKeys');
                 }
               }
               resolveInPageCall(reqId, {
@@ -6806,10 +6728,11 @@ export class HostBrowserManager {
     this.runtimeBindingHandlers.set(bindingName, handleBindingPayload);
 
     const onAbort = () => {
+      staleEpochAbort = true;
       signalInPageAbort();
     };
-    if (options.signal) {
-      options.signal.addEventListener('abort', onAbort, { once: true });
+    if (activeSignal) {
+      activeSignal.addEventListener('abort', onAbort, { once: true });
     }
     const deadlineTimer = setTimeout(() => {
       signalInPageAbort();
@@ -7013,6 +6936,7 @@ ${rawCode}
         },
         sessionId,
         timeoutMs + 2_500,
+        activeSignal,
       )) as {
         result?: {
           value?: {
@@ -7067,6 +6991,7 @@ ${rawCode}
       };
     } catch (err) {
       const tab = this.tabs.get(targetId);
+      const stale = staleEpochAbort || isStaleEpochError(err);
       return {
         ok: false,
         targetId,
@@ -7075,14 +7000,16 @@ ${rawCode}
         logs,
         inputCount,
         elapsedMs: Date.now() - startedAt,
-        ...(aborted ? { aborted: true } : {}),
+        ...(aborted || stale ? { aborted: true } : {}),
+        ...(stale ? { errorCode: 'STALE_EPOCH' as const } : {}),
         error: redactSecretText(err instanceof Error ? err.message : String(err)).slice(0, 600),
       };
     } finally {
       clearTimeout(deadlineTimer);
-      if (options.signal) {
-        options.signal.removeEventListener('abort', onAbort);
+      if (activeSignal) {
+        activeSignal.removeEventListener('abort', onAbort);
       }
+      composedSignal.dispose();
       this.runtimeBindingHandlers.delete(bindingName);
       if (this.isRunning()) {
         void this.sendRaw('Runtime.removeBinding', { name: bindingName }, sessionId, 1_500).catch(

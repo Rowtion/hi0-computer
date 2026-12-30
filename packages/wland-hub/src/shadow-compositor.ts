@@ -9,6 +9,16 @@ import {
   type Key,
   type WindowRef,
 } from 'wland/headless';
+import {
+  assertEpochFence,
+  composeEpochSignal,
+  createStaleAbortError,
+  raceWithEpochFence,
+  resolveAgentEpochFence,
+  sleepWithEpochFence,
+  type EpochFenceContext,
+  type EpochFenceProvider,
+} from './host-browser-epoch-fence.js';
 import { cropRgbaImage, encodeJPEG, encodeJPEGAsync, type CropRegion } from './image-codec.js';
 import { maskRgbaRegions, type RedactRect } from './redaction.js';
 import type {
@@ -414,7 +424,8 @@ export class ShadowCompositor {
   private viewport: { width: number; height: number } = { width: 1280, height: 800 };
   private arranging = false;
   private arrangeTimer: ReturnType<typeof setTimeout> | null = null;
-  private typeQueue: Promise<unknown> = Promise.resolve();
+  private inputQueue: Promise<unknown> = Promise.resolve();
+  private readonly epochFence?: EpochFenceProvider;
   private readonly idleDisconnectMs: number;
   private readonly frameIntervalMs: number;
   private readonly isBusy?: () => boolean;
@@ -437,6 +448,7 @@ export class ShadowCompositor {
       resolve: (value: unknown) => void;
       reject: (err: Error) => void;
       timer: ReturnType<typeof setTimeout>;
+      cleanup?: () => void;
     }
   >();
   private workerConnectCallbacks: {
@@ -480,8 +492,11 @@ export class ShadowCompositor {
     onLinkClose?: (takenOver?: boolean) => void;
     /** Internal worker hook invoked when the underlying headless link errors. */
     onLinkError?: (detail: string) => void;
+    /** Optional InputArbiter epoch fence provider for agent input cancellation on human takeover. */
+    epochFence?: EpochFenceProvider;
   }) {
     this.upstreamWsUrl = options.upstreamWsUrl;
+    this.epochFence = options.epochFence;
     this.onWindowsSync = options.onWindowsSync;
     this.idleDisconnectMs =
       typeof options.idleDisconnectMs === 'number' && Number.isFinite(options.idleDisconnectMs)
@@ -569,6 +584,7 @@ export class ShadowCompositor {
       this.pendingWorkerRpcs.clear();
       for (const entry of entries) {
         clearTimeout(entry.timer);
+        entry.cleanup?.();
         entry.reject(reason);
       }
     }
@@ -607,7 +623,11 @@ export class ShadowCompositor {
   private callWorkerRpc<T>(
     buildMessage: (id: number) => ShadowWorkerInboundMessage,
     timeoutMs = 15_000,
+    signal?: AbortSignal,
   ): Promise<T> {
+    if (signal?.aborted) {
+      return Promise.reject(createStaleAbortError('shadow.workerRpc', signal, this.epochFence));
+    }
     if (!this.worker || !this.synced) {
       return Promise.reject(new Error('ShadowCompositor worker is not connected'));
     }
@@ -615,31 +635,64 @@ export class ShadowCompositor {
     const id = ++this.workerRpcSeq;
     const msg = buildMessage(id);
     return new Promise<T>((resolve, reject) => {
+      const cleanup = () => {
+        if (signal) signal.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => {
+        const entry = this.pendingWorkerRpcs.get(id);
+        if (!entry) return;
+        this.pendingWorkerRpcs.delete(id);
+        clearTimeout(entry.timer);
+        cleanup();
+        this.updateWorkerRef();
+        entry.reject(createStaleAbortError('shadow.workerRpc', signal!, this.epochFence));
+      };
       const timer = setTimeout(() => {
         if (!this.pendingWorkerRpcs.has(id)) return;
+        cleanup();
         const timeoutErr = new Error(`ShadowCompositor worker RPC timed out after ${timeoutMs}ms`);
-        if (this.worker === w) {
-          this.teardownWorker(timeoutErr, true);
-        } else {
+        if (this.worker === w) this.teardownWorker(timeoutErr, true);
+        else {
           this.pendingWorkerRpcs.delete(id);
           reject(timeoutErr);
         }
       }, timeoutMs);
       timer.unref?.();
-      this.pendingWorkerRpcs.set(id, {
-        resolve: resolve as (value: unknown) => void,
-        reject,
-        timer,
-      });
+      this.pendingWorkerRpcs.set(id, { resolve: resolve as (value: unknown) => void, reject, timer, cleanup });
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
       this.updateWorkerRef();
       try {
         w.postMessage(msg);
       } catch (err) {
         this.pendingWorkerRpcs.delete(id);
         clearTimeout(timer);
+        cleanup();
         this.updateWorkerRef();
         reject(err instanceof Error ? err : new Error(String(err)));
       }
+    });
+  }
+
+  private runFencedInput<T>(
+    fence: EpochFenceContext | undefined,
+    operation: string,
+    fn: (effectiveFence: EpochFenceContext | undefined, signal?: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    let effectiveFence: EpochFenceContext | undefined;
+    try {
+      effectiveFence = resolveAgentEpochFence(this.epochFence, fence, operation);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    const composed = composeEpochSignal(this.epochFence, effectiveFence);
+    const run = async (): Promise<T> => {
+      assertEpochFence(this.epochFence, effectiveFence, operation);
+      return await fn(effectiveFence, composed.signal);
+    };
+    const queued = this.inputQueue.then(run, run);
+    this.inputQueue = queued.catch(() => undefined);
+    return raceWithEpochFence(queued, this.epochFence, effectiveFence, operation).finally(() => {
+      composed.dispose();
     });
   }
 
@@ -1563,6 +1616,7 @@ export class ShadowCompositor {
           if (!entry) return;
           this.pendingWorkerRpcs.delete(msg.id);
           clearTimeout(entry.timer);
+          entry.cleanup?.();
           this.updateWorkerRef();
           if (msg.ok) {
             if (msg.state) {
@@ -1994,38 +2048,17 @@ export class ShadowCompositor {
   }
 
   async getWindowPreviewPng(windowKey: string): Promise<Buffer | null> {
-    if (this.isWorkerActive()) {
-      if (!this.synced) return null;
-      this.touchActivity();
-      const win = this.cachedWindows.find((w) => w.key === windowKey);
-      if (!win || win.minimized || win.hidden) return null;
-      const now = Date.now();
-      const cached = this.windowPreviewCache.get(windowKey);
-      if (cached && (cached.seq === this.commitSeq || now - cached.at < 80)) {
-        return cached.png;
-      }
-      try {
-        const { png } = await this.screenshotPng(windowKey, { scale: 1 });
-        this.windowPreviewCache.set(windowKey, { seq: this.commitSeq, at: now, png });
-        if (this.windowPreviewCache.size > 24) {
-          const oldest = this.windowPreviewCache.keys().next().value;
-          if (oldest) this.windowPreviewCache.delete(oldest);
-        }
-        return png;
-      } catch {
-        return null;
-      }
-    }
-    if (!this.headless || !this.synced) return null;
+    const workerMode = this.isWorkerActive();
+    if (!this.synced || (!workerMode && !this.headless)) return null;
     this.touchActivity();
-    this.headless.tick();
-    const win = this.headless.window(windowKey);
+    if (!workerMode) this.headless!.tick();
+    const win = workerMode
+      ? this.cachedWindows.find((w) => w.key === windowKey)
+      : this.headless!.window(windowKey);
     if (!win || win.minimized || win.hidden) return null;
     const now = Date.now();
     const cached = this.windowPreviewCache.get(windowKey);
-    if (cached && (cached.seq === this.commitSeq || now - cached.at < 80)) {
-      return cached.png;
-    }
+    if (cached && (cached.seq === this.commitSeq || now - cached.at < 80)) return cached.png;
     try {
       const { png } = await this.screenshotPng(windowKey, { scale: 1 });
       this.windowPreviewCache.set(windowKey, { seq: this.commitSeq, at: now, png });
@@ -2270,23 +2303,32 @@ export class ShadowCompositor {
       height?: number;
       maximized?: boolean;
       layout?: 'maximize' | 'left' | 'right' | 'center';
+      expectedEpoch?: number;
+      signal?: AbortSignal;
     } = {},
   ): Promise<HeadlessWindow> {
-    const connectedHl = await this.ensureConnected();
-    if (this.isWorkerActive()) {
-      return await this.callWorkerRpc<HeadlessWindow>((id) => ({
-        type: 'rpc',
-        id,
-        op: 'windowAction',
-        query,
-        action,
-        params,
-      }));
-    }
-    const hl = connectedHl ?? this.headless;
-    if (!hl) {
-      throw new Error('ShadowCompositor not connected');
-    }
+    const explicitFence = params.expectedEpoch !== undefined || params.signal ? params : undefined;
+    const fence = explicitFence
+      ? resolveAgentEpochFence(this.epochFence, explicitFence, `shadow.windowAction:${action}`)
+      : undefined;
+    const composed = fence ? composeEpochSignal(this.epochFence, fence) : null;
+    try {
+      const connectedHl = await (fence
+        ? raceWithEpochFence(this.ensureConnected(), this.epochFence, fence, `shadow.windowAction:${action}`)
+        : this.ensureConnected());
+      if (fence) assertEpochFence(this.epochFence, fence, `shadow.windowAction:${action}`);
+      if (this.isWorkerActive()) {
+        const { expectedEpoch: _e, signal: _s, ...workerParams } = params;
+        return await this.callWorkerRpc<HeadlessWindow>(
+          (id) => ({ type: 'rpc', id, op: 'windowAction', query, action, params: workerParams }),
+          15_000,
+          composed?.signal,
+        );
+      }
+      const hl = connectedHl ?? this.headless;
+      if (!hl) {
+        throw new Error('ShadowCompositor not connected');
+      }
     const win = this.findWindow(query);
     if (!win) {
       throw new Error(`Window not found (${query.windowId ?? query.app ?? 'active'})`);
@@ -2409,6 +2451,25 @@ export class ShadowCompositor {
     }
     hl.tick();
     return hl.window(ref) ?? win;
+    } finally {
+      composed?.dispose();
+    }
+  }
+
+  private estimateStrokeDurationMs(
+    stroke: Array<{ x: number; y: number }>,
+    stepDelayMs: number,
+    stepsPerSegment?: number,
+  ): number {
+    let segSteps = 0;
+    for (let i = 1; i < stroke.length; i += 1) {
+      const d = Math.hypot(stroke[i].x - stroke[i - 1].x, stroke[i].y - stroke[i - 1].y);
+      segSteps +=
+        stepsPerSegment !== undefined
+          ? Math.max(1, Math.min(Math.round(stepsPerSegment), 24))
+          : Math.max(1, Math.min(10, Math.ceil(d / 16)));
+    }
+    return Math.max(240, Math.min(2400, segSteps * Math.max(6, stepDelayMs) + 120));
   }
 
   async pointerAction(params: {
@@ -2421,77 +2482,77 @@ export class ShadowCompositor {
     deltaX?: number;
     deltaY?: number;
     key?: string;
+    expectedEpoch?: number;
+    signal?: AbortSignal;
   }): Promise<void> {
-    const connectedHl = await this.ensureConnected();
-    if (this.isWorkerActive()) {
-      await this.callWorkerRpc<null>((id) => ({
-        type: 'rpc',
-        id,
-        op: 'pointerAction',
-        params,
-      }));
-      return;
-    }
-    const hl = connectedHl ?? this.headless;
-    if (!hl) {
-      throw new Error('ShadowCompositor not connected');
-    }
-    const x = Math.round(params.x ?? 0);
-    const y = Math.round(params.y ?? 0);
-    const btn: Button = params.button ?? 'left';
-
-    if (params.action === 'move') {
-      hl.pointerMove(x, y);
-    } else if (params.action === 'click') {
-      hl.click(x, y, btn);
-    } else if (params.action === 'dblclick') {
-      hl.click(x, y, btn);
-      await new Promise((r) => setTimeout(r, 40));
-      hl.click(x, y, btn);
-    } else if (params.action === 'down') {
-      hl.pointerMove(x, y);
-      hl.pointerDown(btn);
-    } else if (params.action === 'up') {
-      hl.pointerMove(x, y);
-      hl.pointerUp(btn);
-    } else if (params.action === 'wheel') {
-      hl.pointerMove(x, y);
-      hl.tick();
-      hl.scroll(
-        pixelsToWheelDetents(params.deltaY ?? 240),
-        pixelsToWheelDetents(params.deltaX ?? 0),
-      );
-    } else if (params.action === 'drag') {
-      const ex = Math.round(params.endX ?? x);
-      const ey = Math.round(params.endY ?? y);
-      const dist = Math.hypot(ex - x, ey - y);
-      const steps = Math.max(4, Math.min(12, Math.ceil(dist / 24)));
-      hl.pointerMove(x, y);
-      hl.tick();
-      hl.pointerDown(btn);
-      hl.tick();
-      await new Promise((r) => setTimeout(r, 25));
-      for (let s = 1; s <= steps; s += 1) {
-        const t = s / steps;
-        hl.pointerMove(Math.round(x + (ex - x) * t), Math.round(y + (ey - y) * t));
-        hl.tick();
-        await new Promise((r) => setTimeout(r, 12));
+    const op = `shadow.pointerAction:${params.action}`;
+    return this.runFencedInput(params, op, async (fence, signal) => {
+      const connectedHl = await raceWithEpochFence(this.ensureConnected(), this.epochFence, fence, op);
+      assertEpochFence(this.epochFence, fence, op);
+      if (this.isWorkerActive()) {
+        const { expectedEpoch: _e, signal: _s, ...workerParams } = params;
+        await this.callWorkerRpc<null>((id) => ({ type: 'rpc', id, op: 'pointerAction', params: workerParams }), 15_000, signal);
+        return;
       }
-      await new Promise((r) => setTimeout(r, 25));
-      hl.pointerUp(btn);
-    } else if (params.action === 'key') {
-      if (!params.key) throw new Error('key is required');
-      const chords = normalizeKeyChordSequence(params.key);
-      if (chords.length === 0) throw new Error(`key is empty: ${params.key}`);
-      for (let i = 0; i < chords.length; i += 1) {
-        hl.press(...chords[i]);
-        if (i < chords.length - 1) {
+      const hl = connectedHl ?? this.headless;
+      if (!hl) throw new Error('ShadowCompositor not connected');
+      const x = Math.round(params.x ?? 0);
+      const y = Math.round(params.y ?? 0);
+      const btn: Button = params.button ?? 'left';
+
+      if (params.action === 'move') {
+        hl.pointerMove(x, y);
+      } else if (params.action === 'click') {
+        hl.click(x, y, btn);
+      } else if (params.action === 'dblclick') {
+        hl.click(x, y, btn);
+        await sleepWithEpochFence(40, this.epochFence, fence, op);
+        assertEpochFence(this.epochFence, fence, op);
+        hl.click(x, y, btn);
+      } else if (params.action === 'down') {
+        hl.pointerMove(x, y);
+        hl.pointerDown(btn);
+      } else if (params.action === 'up') {
+        hl.pointerMove(x, y);
+        hl.pointerUp(btn);
+      } else if (params.action === 'wheel') {
+        hl.pointerMove(x, y);
+        hl.tick();
+        hl.scroll(pixelsToWheelDetents(params.deltaY ?? 240), pixelsToWheelDetents(params.deltaX ?? 0));
+      } else if (params.action === 'drag') {
+        const ex = Math.round(params.endX ?? x);
+        const ey = Math.round(params.endY ?? y);
+        const steps = Math.max(4, Math.min(12, Math.ceil(Math.hypot(ex - x, ey - y) / 24)));
+        hl.pointerMove(x, y);
+        hl.tick();
+        hl.pointerDown(btn);
+        hl.tick();
+        await sleepWithEpochFence(25, this.epochFence, fence, op);
+        for (let s = 1; s <= steps; s += 1) {
+          assertEpochFence(this.epochFence, fence, op);
+          const t = s / steps;
+          hl.pointerMove(Math.round(x + (ex - x) * t), Math.round(y + (ey - y) * t));
           hl.tick();
-          await new Promise((r) => setTimeout(r, 60));
+          await sleepWithEpochFence(12, this.epochFence, fence, op);
+        }
+        await sleepWithEpochFence(25, this.epochFence, fence, op);
+        assertEpochFence(this.epochFence, fence, op);
+        hl.pointerUp(btn);
+      } else if (params.action === 'key') {
+        if (!params.key) throw new Error('key is required');
+        const chords = normalizeKeyChordSequence(params.key);
+        if (chords.length === 0) throw new Error(`key is empty: ${params.key}`);
+        for (let i = 0; i < chords.length; i += 1) {
+          assertEpochFence(this.epochFence, fence, op);
+          hl.press(...chords[i]);
+          if (i < chords.length - 1) {
+            hl.tick();
+            await sleepWithEpochFence(60, this.epochFence, fence, op);
+          }
         }
       }
-    }
-    hl.tick();
+      hl.tick();
+    });
   }
 
   /**
@@ -2505,128 +2566,98 @@ export class ShadowCompositor {
       stepDelayMs?: number;
       stepsPerSegment?: number;
       onStrokeStart?: (stroke: Array<{ x: number; y: number }>, strokeIndex: number, estDurationMs: number) => void;
+      expectedEpoch?: number;
+      signal?: AbortSignal;
     } = {},
   ): Promise<{ strokeCount: number; pointCount: number; eventCount: number }> {
-    const connectedHl = await this.ensureConnected();
-    const btn: Button = options.button ?? 'left';
-    const stepDelayMs = Math.max(0, Math.min(Math.round(options.stepDelayMs ?? 6), 60));
-    if (this.isWorkerActive()) {
+    const op = 'shadow.pointerStroke';
+    return this.runFencedInput(options, op, async (fence, signal) => {
+      const connectedHl = await raceWithEpochFence(this.ensureConnected(), this.epochFence, fence, op);
+      assertEpochFence(this.epochFence, fence, op);
+      const btn: Button = options.button ?? 'left';
+      const stepDelayMs = Math.max(0, Math.min(Math.round(options.stepDelayMs ?? 6), 60));
+      if (this.isWorkerActive()) {
+        let strokeCount = 0;
+        let pointCount = 0;
+        let eventCount = 0;
+        for (const stroke of strokes) {
+          if (!Array.isArray(stroke) || stroke.length === 0) continue;
+          assertEpochFence(this.epochFence, fence, op);
+          const strokeIdx = strokeCount;
+          strokeCount += 1;
+          options.onStrokeStart?.(stroke, strokeIdx, this.estimateStrokeDurationMs(stroke, stepDelayMs, options.stepsPerSegment));
+          const res = await this.callWorkerRpc<{ strokeCount: number; pointCount: number; eventCount: number }>(
+            (id) => ({ type: 'rpc', id, op: 'pointerStrokeSingle', stroke, button: btn, stepDelayMs, stepsPerSegment: options.stepsPerSegment }),
+            30_000,
+            signal,
+          );
+          pointCount += res.pointCount;
+          eventCount += res.eventCount;
+          if (stepDelayMs > 0 && strokeCount < strokes.length) {
+            await sleepWithEpochFence(Math.max(12, stepDelayMs * 2), this.epochFence, fence, op);
+          }
+        }
+        return { strokeCount, pointCount, eventCount };
+      }
+      const hl = connectedHl ?? this.headless;
+      if (!hl) throw new Error('ShadowCompositor not connected');
       let strokeCount = 0;
       let pointCount = 0;
       let eventCount = 0;
+
       for (const stroke of strokes) {
         if (!Array.isArray(stroke) || stroke.length === 0) continue;
+        assertEpochFence(this.epochFence, fence, op);
         const strokeIdx = strokeCount;
         strokeCount += 1;
-        if (options.onStrokeStart) {
-          let segSteps = 0;
+        pointCount += stroke.length;
+        options.onStrokeStart?.(stroke, strokeIdx, this.estimateStrokeDurationMs(stroke, stepDelayMs, options.stepsPerSegment));
+
+        const p0 = stroke[0];
+        let prevX = Math.round(p0.x);
+        let prevY = Math.round(p0.y);
+        hl.pointerMove(prevX, prevY);
+        hl.pointerDown(btn);
+        hl.tick();
+        eventCount += 2;
+        if (stepDelayMs > 0) await sleepWithEpochFence(stepDelayMs, this.epochFence, fence, op);
+
+        if (stroke.length === 1) {
+          assertEpochFence(this.epochFence, fence, op);
+          hl.pointerMove(prevX + 1, prevY);
+          hl.tick();
+          eventCount += 1;
+        } else {
           for (let i = 1; i < stroke.length; i += 1) {
-            const d = Math.hypot(stroke[i].x - stroke[i - 1].x, stroke[i].y - stroke[i - 1].y);
-            segSteps +=
+            const targetX = Math.round(stroke[i].x);
+            const targetY = Math.round(stroke[i].y);
+            const steps =
               options.stepsPerSegment !== undefined
                 ? Math.max(1, Math.min(Math.round(options.stepsPerSegment), 24))
-                : Math.max(1, Math.min(10, Math.ceil(d / 16)));
+                : Math.max(1, Math.min(10, Math.ceil(Math.hypot(targetX - prevX, targetY - prevY) / 16)));
+            for (let s = 1; s <= steps; s += 1) {
+              assertEpochFence(this.epochFence, fence, op);
+              const t = s / steps;
+              hl.pointerMove(Math.round(prevX + (targetX - prevX) * t), Math.round(prevY + (targetY - prevY) * t));
+              hl.tick();
+              eventCount += 1;
+              if (stepDelayMs > 0) await sleepWithEpochFence(stepDelayMs, this.epochFence, fence, op);
+            }
+            prevX = targetX;
+            prevY = targetY;
           }
-          const estDurationMs = Math.max(240, Math.min(2400, segSteps * Math.max(6, stepDelayMs) + 120));
-          options.onStrokeStart(stroke, strokeIdx, estDurationMs);
         }
-        const res = await this.callWorkerRpc<{ strokeCount: number; pointCount: number; eventCount: number }>(
-          (id) => ({
-            type: 'rpc',
-            id,
-            op: 'pointerStrokeSingle',
-            stroke,
-            button: btn,
-            stepDelayMs,
-            stepsPerSegment: options.stepsPerSegment,
-          }),
-          30_000,
-        );
-        pointCount += res.pointCount;
-        eventCount += res.eventCount;
+
+        assertEpochFence(this.epochFence, fence, op);
+        hl.pointerUp(btn);
+        hl.tick();
+        eventCount += 1;
         if (stepDelayMs > 0 && strokeCount < strokes.length) {
-          await new Promise((r) => setTimeout(r, Math.max(12, stepDelayMs * 2)));
+          await sleepWithEpochFence(Math.max(12, stepDelayMs * 2), this.epochFence, fence, op);
         }
       }
       return { strokeCount, pointCount, eventCount };
-    }
-    const hl = connectedHl ?? this.headless;
-    if (!hl) {
-      throw new Error('ShadowCompositor not connected');
-    }
-    let strokeCount = 0;
-    let pointCount = 0;
-    let eventCount = 0;
-
-    for (const stroke of strokes) {
-      if (!Array.isArray(stroke) || stroke.length === 0) continue;
-      const strokeIdx = strokeCount;
-      strokeCount += 1;
-      pointCount += stroke.length;
-
-      if (options.onStrokeStart) {
-        let segSteps = 0;
-        for (let i = 1; i < stroke.length; i += 1) {
-          const d = Math.hypot(stroke[i].x - stroke[i - 1].x, stroke[i].y - stroke[i - 1].y);
-          segSteps +=
-            options.stepsPerSegment !== undefined
-              ? Math.max(1, Math.min(Math.round(options.stepsPerSegment), 24))
-              : Math.max(1, Math.min(10, Math.ceil(d / 16)));
-        }
-        const estDurationMs = Math.max(240, Math.min(2400, segSteps * Math.max(6, stepDelayMs) + 120));
-        options.onStrokeStart(stroke, strokeIdx, estDurationMs);
-      }
-
-      const p0 = stroke[0];
-      let prevX = Math.round(p0.x);
-      let prevY = Math.round(p0.y);
-      hl.pointerMove(prevX, prevY);
-      hl.pointerDown(btn);
-      hl.tick();
-      eventCount += 2;
-      if (stepDelayMs > 0) {
-        await new Promise((r) => setTimeout(r, stepDelayMs));
-      }
-
-      if (stroke.length === 1) {
-        // Single-point tap/dot stroke
-        hl.pointerMove(prevX + 1, prevY);
-        hl.tick();
-        eventCount += 1;
-      } else {
-        for (let i = 1; i < stroke.length; i += 1) {
-          const targetX = Math.round(stroke[i].x);
-          const targetY = Math.round(stroke[i].y);
-          const dist = Math.hypot(targetX - prevX, targetY - prevY);
-          const steps =
-            options.stepsPerSegment !== undefined
-              ? Math.max(1, Math.min(Math.round(options.stepsPerSegment), 24))
-              : Math.max(1, Math.min(10, Math.ceil(dist / 16)));
-          for (let s = 1; s <= steps; s += 1) {
-            const t = s / steps;
-            const ix = Math.round(prevX + (targetX - prevX) * t);
-            const iy = Math.round(prevY + (targetY - prevY) * t);
-            hl.pointerMove(ix, iy);
-            hl.tick();
-            eventCount += 1;
-            if (stepDelayMs > 0) {
-              await new Promise((r) => setTimeout(r, stepDelayMs));
-            }
-          }
-          prevX = targetX;
-          prevY = targetY;
-        }
-      }
-
-      hl.pointerUp(btn);
-      hl.tick();
-      eventCount += 1;
-      if (stepDelayMs > 0 && strokeCount < strokes.length) {
-        await new Promise((r) => setTimeout(r, Math.max(12, stepDelayMs * 2)));
-      }
-    }
-
-    return { strokeCount, pointCount, eventCount };
+    });
   }
 
   async typeText(
@@ -2636,10 +2667,14 @@ export class ShadowCompositor {
       clipboardCopy?: (txt: string) => Promise<void>;
       terminalPaste?: boolean;
       windowKey?: string;
+      expectedEpoch?: number;
+      signal?: AbortSignal;
     } = {},
   ): Promise<{ method: 'wland_type' | 'clipboard_paste' }> {
-    const run = async (): Promise<{ method: 'wland_type' | 'clipboard_paste' }> => {
-      const connectedHl = await this.ensureConnected();
+    const op = 'shadow.typeText';
+    return this.runFencedInput(options, op, async (fence, signal): Promise<{ method: 'wland_type' | 'clipboard_paste' }> => {
+      const connectedHl = await raceWithEpochFence(this.ensureConnected(), this.epochFence, fence, op);
+      assertEpochFence(this.epochFence, fence, op);
       const normalized = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
       const hasNonAsciiOrEmoji = (s: string) => /[^\x20-\x7E]/.test(s);
       const hasNonBmp = (s: string) => /[\uD800-\uDFFF]/.test(s);
@@ -2647,85 +2682,50 @@ export class ShadowCompositor {
 
       if (this.isWorkerActive()) {
         const pasteTextWorker = async (value: string) => {
-          if (!options.clipboardCopy) {
-            throw new Error('Focused app rejected unicode key typing and clipboard copy unavailable');
-          }
-          await options.clipboardCopy(Buffer.from(value, 'utf8').toString('utf8'));
-          await new Promise((r) => setTimeout(r, 60));
-          await this.callWorkerRpc<null>((id) => ({
-            type: 'rpc',
-            id,
-            op: 'pasteFromClipboard',
-            terminalPaste: options.terminalPaste,
-            windowKey: options.windowKey,
-          }));
+          if (!options.clipboardCopy) throw new Error('Focused app rejected unicode key typing and clipboard copy unavailable');
+          assertEpochFence(this.epochFence, fence, op);
+          await raceWithEpochFence(options.clipboardCopy(Buffer.from(value, 'utf8').toString('utf8')), this.epochFence, fence, op);
+          await sleepWithEpochFence(60, this.epochFence, fence, op);
+          assertEpochFence(this.epochFence, fence, op);
+          await this.callWorkerRpc<null>((id) => ({ type: 'rpc', id, op: 'pasteFromClipboard', terminalPaste: options.terminalPaste, windowKey: options.windowKey }), 15_000, signal);
           method = 'clipboard_paste';
-          await new Promise((r) => setTimeout(r, 35));
+          await sleepWithEpochFence(35, this.epochFence, fence, op);
         };
 
         if (normalized.length > 0) {
-          if (
-            options.clipboardCopy &&
-            (normalized.includes('\n') || hasNonBmp(normalized) || hasNonAsciiOrEmoji(normalized))
-          ) {
+          if (options.clipboardCopy && (normalized.includes('\n') || hasNonBmp(normalized) || hasNonAsciiOrEmoji(normalized))) {
             await pasteTextWorker(normalized);
           } else if (!normalized.includes('\n')) {
-            const { typed } = await this.callWorkerRpc<{ typed: boolean }>((id) => ({
-              type: 'rpc',
-              id,
-              op: 'typeLine',
-              text: normalized,
-              windowKey: options.windowKey,
-            }));
-            if (!typed) {
-              await pasteTextWorker(normalized);
-            }
+            const { typed } = await this.callWorkerRpc<{ typed: boolean }>((id) => ({ type: 'rpc', id, op: 'typeLine', text: normalized, windowKey: options.windowKey }), 15_000, signal);
+            if (!typed) await pasteTextWorker(normalized);
           } else {
             const lines = normalized.split('\n');
             for (let i = 0; i < lines.length; i += 1) {
+              assertEpochFence(this.epochFence, fence, op);
               const line = lines[i];
               if (line.length > 0) {
-                const { typed } = await this.callWorkerRpc<{ typed: boolean }>((id) => ({
-                  type: 'rpc',
-                  id,
-                  op: 'typeLine',
-                  text: line,
-                  windowKey: options.windowKey,
-                }));
-                if (!typed) {
-                  await pasteTextWorker(line);
-                }
+                const { typed } = await this.callWorkerRpc<{ typed: boolean }>((id) => ({ type: 'rpc', id, op: 'typeLine', text: line, windowKey: options.windowKey }), 15_000, signal);
+                if (!typed) await pasteTextWorker(line);
               }
               if (i < lines.length - 1) {
-                await new Promise((r) => setTimeout(r, 30));
-                await this.callWorkerRpc<null>((id) => ({
-                  type: 'rpc',
-                  id,
-                  op: 'pressEnter',
-                  windowKey: options.windowKey,
-                }));
-                await new Promise((r) => setTimeout(r, 30));
+                await sleepWithEpochFence(30, this.epochFence, fence, op);
+                assertEpochFence(this.epochFence, fence, op);
+                await this.callWorkerRpc<null>((id) => ({ type: 'rpc', id, op: 'pressEnter', windowKey: options.windowKey }), 15_000, signal);
+                await sleepWithEpochFence(30, this.epochFence, fence, op);
               }
             }
           }
         }
-
         if (options.pressEnter) {
-          await new Promise((r) => setTimeout(r, 40));
-          await this.callWorkerRpc<null>((id) => ({
-            type: 'rpc',
-            id,
-            op: 'pressEnter',
-            windowKey: options.windowKey,
-          }));
+          await sleepWithEpochFence(40, this.epochFence, fence, op);
+          assertEpochFence(this.epochFence, fence, op);
+          await this.callWorkerRpc<null>((id) => ({ type: 'rpc', id, op: 'pressEnter', windowKey: options.windowKey }), 15_000, signal);
         }
         return { method };
       }
 
       const hl = connectedHl ?? this.headless;
-      if (!hl) {
-        throw new Error('ShadowCompositor not connected');
-      }
+      if (!hl) throw new Error('ShadowCompositor not connected');
 
       const ensureTargetFocused = () => {
         if (!options.windowKey) return;
@@ -2741,29 +2741,22 @@ export class ShadowCompositor {
       };
 
       const pasteText = async (value: string) => {
-        if (!options.clipboardCopy) {
-          throw new Error('Focused app rejected unicode key typing and clipboard copy unavailable');
-        }
-        await options.clipboardCopy(Buffer.from(value, 'utf8').toString('utf8'));
-        await new Promise((r) => setTimeout(r, 60));
+        if (!options.clipboardCopy) throw new Error('Focused app rejected unicode key typing and clipboard copy unavailable');
+        assertEpochFence(this.epochFence, fence, op);
+        await raceWithEpochFence(options.clipboardCopy(Buffer.from(value, 'utf8').toString('utf8')), this.epochFence, fence, op);
+        await sleepWithEpochFence(60, this.epochFence, fence, op);
+        assertEpochFence(this.epochFence, fence, op);
         ensureTargetFocused();
-        if (options.terminalPaste) {
-          hl.press('ControlLeft', 'ShiftLeft', 'KeyV');
-        } else {
-          hl.press('ControlLeft', 'KeyV');
-        }
+        if (options.terminalPaste) hl.press('ControlLeft', 'ShiftLeft', 'KeyV');
+        else hl.press('ControlLeft', 'KeyV');
         hl.tick();
         method = 'clipboard_paste';
-        await new Promise((r) => setTimeout(r, 35));
+        await sleepWithEpochFence(35, this.epochFence, fence, op);
       };
 
       ensureTargetFocused();
       if (normalized.length > 0) {
-        // Multi-line, non-BMP emoji, or Unicode text uses a single lossless UTF-8 clipboard paste when available
-        if (
-          options.clipboardCopy &&
-          (normalized.includes('\n') || hasNonBmp(normalized) || hasNonAsciiOrEmoji(normalized))
-        ) {
+        if (options.clipboardCopy && (normalized.includes('\n') || hasNonBmp(normalized) || hasNonAsciiOrEmoji(normalized))) {
           await pasteText(normalized);
         } else if (!normalized.includes('\n')) {
           try {
@@ -2775,6 +2768,7 @@ export class ShadowCompositor {
         } else {
           const lines = normalized.split('\n');
           for (let i = 0; i < lines.length; i += 1) {
+            assertEpochFence(this.epochFence, fence, op);
             const line = lines[i];
             if (line.length > 0) {
               ensureTargetFocused();
@@ -2786,28 +2780,25 @@ export class ShadowCompositor {
               }
             }
             if (i < lines.length - 1) {
-              await new Promise((r) => setTimeout(r, 30));
+              await sleepWithEpochFence(30, this.epochFence, fence, op);
+              assertEpochFence(this.epochFence, fence, op);
               ensureTargetFocused();
               hl.press('Enter');
               hl.tick();
-              await new Promise((r) => setTimeout(r, 30));
+              await sleepWithEpochFence(30, this.epochFence, fence, op);
             }
           }
         }
       }
-
       if (options.pressEnter) {
-        await new Promise((r) => setTimeout(r, 40));
+        await sleepWithEpochFence(40, this.epochFence, fence, op);
+        assertEpochFence(this.epochFence, fence, op);
         ensureTargetFocused();
         hl.press('Enter');
         hl.tick();
       }
       return { method };
-    };
-
-    const next = this.typeQueue.then(run, run);
-    this.typeQueue = next.catch(() => undefined);
-    return next;
+    });
   }
 
   private formatWindowRefCacheKey(windowRef?: WindowRef): string {

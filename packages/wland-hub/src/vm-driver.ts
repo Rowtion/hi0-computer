@@ -264,9 +264,7 @@ export interface GuestRootExecOptions {
   maxBufferBytes?: number;
 }
 
-export interface CdpCallOptions {
-  timeoutMs?: number;
-}
+export interface CdpCallOptions { timeoutMs?: number; expectedEpoch?: number; signal?: AbortSignal; }
 
 export interface CdpTarget {
   targetId: string;
@@ -284,19 +282,16 @@ export interface CdpCommandResult<T = unknown> {
   targetId?: string | null;
   sessionId?: string | null;
   result?: T;
+  errorCode?: 'STALE_EPOCH';
   error?: string;
 }
-
-export interface CdpBatchCommand {
-  method: string;
-  params?: Record<string, unknown>;
-}
-
+export interface CdpBatchCommand { method: string; params?: Record<string, unknown>; }
 export interface CdpBatchResult {
   ok: boolean;
   targetId?: string | null;
   sessionId?: string | null;
   results?: unknown[];
+  errorCode?: 'STALE_EPOCH';
   error?: string;
 }
 

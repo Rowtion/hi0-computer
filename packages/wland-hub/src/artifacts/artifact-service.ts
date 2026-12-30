@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type * as net from 'node:net';
 import type { Readable } from 'node:stream';
 import type { OffscreenPageVerificationResult } from '../deliverable-quality-gate.js';
+import type { EpochFenceProvider } from '../host-browser-epoch-fence.js';
 import { runPhasedTeardown } from '../lifecycle.js';
 import { ArtifactAssetManager } from './artifact-assets.js';
 import { ArtifactBackendSupervisor } from './artifact-backend-supervisor.js';
@@ -71,6 +72,7 @@ export interface ArtifactServiceOptions {
     timeoutMs?: number,
   ) => Promise<{ socket: net.Socket; initialData: Buffer }>;
   isContainerOnline?: () => boolean;
+  epochFence?: EpochFenceProvider;
   onBroadcastSpatialArtifact?: (payload: {
     sessionId?: string;
     artifactId: string;
@@ -126,6 +128,7 @@ export class ArtifactService {
       execInContainer: options.execInContainer,
       openGuestTunnel: options.openGuestTunnel,
       isContainerOnline: options.isContainerOnline,
+      epochFence: options.epochFence,
     });
     this.lanShare = new ArtifactLanShareManager({
       store: this.store,
@@ -143,6 +146,7 @@ export class ArtifactService {
       db: this.db,
       assets: this.assets,
       backend: this.backend,
+      epochFence: options.epochFence,
       getTheme: options.getTheme,
       getAllowedFrameAncestors: options.getAllowedFrameAncestors,
       getPreviewOrigin: options.getPreviewOrigin,

@@ -8,6 +8,7 @@ import {
   type ManagedSseStream,
   type RequestAbortScope,
 } from '../http-stream-lifecycle.js';
+import type { EpochFenceContext, EpochFenceProvider } from '../host-browser-epoch-fence.js';
 import { ArtifactAssetError, isValidAssetId, type ArtifactAssetManager } from './artifact-assets.js';
 import type { ArtifactBackendSupervisor } from './artifact-backend-supervisor.js';
 import { ArtifactDbError, type ArtifactDbBatchOp, type ArtifactDbManager, type ArtifactDbQuery, type ArtifactDbTxReadCheck } from './artifact-db.js';
@@ -56,6 +57,7 @@ export interface ArtifactHttpHandlerDeps {
   db: ArtifactDbManager;
   assets: ArtifactAssetManager;
   backend?: ArtifactBackendSupervisor;
+  epochFence?: EpochFenceProvider;
   getTheme: () => 'dark' | 'light';
   getAllowedFrameAncestors?: () => readonly string[];
   getPreviewOrigin: () => string | null;
@@ -593,9 +595,7 @@ export class ArtifactHttpController {
       }
       const mimeType = url.searchParams.get('type') || 'application/octet-stream';
       try {
-        const bytes = await readBodyBuffer(req, MAX_UPLOAD_BODY);
-        const uploaded = this.deps.assets.upload(ref.id, bytes, mimeType);
-        sendJsonResponse(res, 200, { ok: true, ...uploaded });
+        sendJsonResponse(res, 200, { ok: true, ...this.deps.assets.upload(ref.id, await readBodyBuffer(req, MAX_UPLOAD_BODY), mimeType) });
       } catch (err) {
         const code = err instanceof ArtifactAssetError ? err.code : 'invalid_request';
         const status = code === 'too_large' ? 413 : code === 'unsupported_type' ? 415 : code === 'quota_or_state' ? 409 : 400;
@@ -606,9 +606,7 @@ export class ArtifactHttpController {
 
     // 3. Headless Linux VM backend proxy (`/_api/backend/...`)
     if (apiPath === 'backend' || apiPath.startsWith('backend/')) {
-      const token =
-        url.searchParams.get('t') ||
-        (typeof req.headers['x-hi0-page-token'] === 'string' ? req.headers['x-hi0-page-token'] : null);
+      const token = url.searchParams.get('t') || (typeof req.headers['x-hi0-page-token'] === 'string' ? req.headers['x-hi0-page-token'] : null);
       if (!this.deps.store.verifyPageToken(ref.id, token) || !caps.backend || !this.deps.backend) {
         sendJsonResponse(res, 403, { ok: false, code: 'not_granted', error: 'Backend capability not granted' });
         return;
@@ -617,15 +615,17 @@ export class ArtifactHttpController {
       const cleanParams = new URLSearchParams(url.searchParams);
       cleanParams.delete('t');
       const qs = cleanParams.toString();
-      const targetPath = `${backendSub}${qs ? `?${qs}` : ''}`;
-      await this.deps.backend.proxyRequest(
-        req,
-        res,
-        ref.id,
-        ver.n,
-        caps.backend as ArtifactBackendCapabilityConfig,
-        targetPath,
-      );
+      const rawAgentEpoch = typeof req.headers['x-hi0-agent-epoch'] === 'string' ? req.headers['x-hi0-agent-epoch'].trim() : '';
+      let fence: EpochFenceContext | undefined;
+      if (rawAgentEpoch) {
+        const expectedEpoch = Number(rawAgentEpoch);
+        if (!Number.isInteger(expectedEpoch)) {
+          sendJsonResponse(res, 409, { ok: false, code: 'STALE_EPOCH', error: `STALE_EPOCH: Invalid x-hi0-agent-epoch header "${rawAgentEpoch}"` });
+          return;
+        }
+        fence = { expectedEpoch, signal: this.deps.epochFence?.getEpochSignal() };
+      }
+      await this.deps.backend.proxyRequest(req, res, ref.id, ver.n, caps.backend as ArtifactBackendCapabilityConfig, `${backendSub}${qs ? `?${qs}` : ''}`, fence);
       return;
     }
 

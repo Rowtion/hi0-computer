@@ -160,18 +160,55 @@ export class InputArbiter {
   private locked = false;
   private idleYielded = false;
   private pendingTakeover: TakeoverRequest | null = null;
+  private epochAbortController = new AbortController();
 
-  constructor(options?: { initialState?: ControlState }) {
+  constructor(options?: {
+    initialState?: ControlState;
+    initialLocked?: boolean;
+    initialControllerClientId?: string | null;
+    initialIdleYielded?: boolean;
+  }) {
     if (options?.initialState === 'PAUSED') {
       this.state = 'PAUSED';
       this.locked = true;
     } else if (options?.initialState === 'HUMAN_TAKEOVER') {
       this.state = 'HUMAN_TAKEOVER';
-      this.locked = true;
+      this.locked = options.initialLocked ?? true;
+      this.controllerClientId = options.initialControllerClientId ?? null;
+      this.idleYielded = Boolean(options.initialIdleYielded && !this.locked);
     } else if (options?.initialState === 'AWAITING_HUMAN') {
       this.state = 'AWAITING_HUMAN';
       this.locked = true;
     }
+  }
+
+  private rotateEpoch(reason: string): void {
+    this.epoch += 1;
+    const prev = this.epochAbortController;
+    this.epochAbortController = new AbortController();
+    const abortErr = new Error(`STALE_EPOCH: ${reason} (epoch ${this.epoch})`);
+    (abortErr as Error & { code: ErrorCode }).code = 'STALE_EPOCH';
+    prev.abort(abortErr);
+  }
+
+  getEpochSignal(): AbortSignal {
+    return this.epochAbortController.signal;
+  }
+
+  assertAgentEpoch(expectedEpoch: number): ToolResponse<never> | null {
+    if (!Number.isInteger(expectedEpoch) || expectedEpoch !== this.epoch) {
+      return this.deny(
+        'STALE_EPOCH',
+        `Expected epoch ${expectedEpoch} does not match current epoch ${this.epoch} (state=${this.state}).`,
+      );
+    }
+    if (this.state !== 'AGENT_CONTROL') {
+      return this.deny(
+        'STALE_EPOCH',
+        `Agent epoch ${expectedEpoch} is fenced because control state is ${this.state}.`,
+      );
+    }
+    return null;
   }
 
   getSnapshot(): ArbiterSnapshot {
@@ -189,19 +226,24 @@ export class InputArbiter {
     clientId: string,
     options?: { locked?: boolean; idleYield?: boolean; bumpEpoch?: boolean },
   ): TransitionEffects {
-    const changed = this.state !== 'HUMAN_TAKEOVER';
+    const prevState = this.state;
+    const prevIdleYielded = this.idleYielded;
+    const changed = prevState !== 'HUMAN_TAKEOVER';
     const nextLocked = options?.locked ?? true;
+    const nextIdleYielded = Boolean(options?.idleYield && !nextLocked);
     const unlocking = this.locked && !nextLocked;
+    const leavingAgentControl = prevState === 'AGENT_CONTROL' && !nextIdleYielded;
+    const leavingIdleYield = prevState === 'HUMAN_TAKEOVER' && prevIdleYielded && !nextIdleYielded;
     this.state = 'HUMAN_TAKEOVER';
     this.controllerClientId = clientId;
     this.locked = nextLocked;
     // Only mark idleYielded when an automated idle timer yields control with locked=false.
-    // Any explicit human takeover or casual human touch clears idleYielded so handback MUST bump epoch
-    // and active human desktop activity is shielded from agent observation/screenshots.
-    this.idleYielded = Boolean(options?.idleYield && !nextLocked);
+    // Any explicit human takeover or casual human touch clears idleYielded and immediately
+    // bumps epoch + aborts the prior epoch signal so queued/in-flight agent actions fail closed.
+    this.idleYielded = nextIdleYielded;
     this.pendingTakeover = null;
-    if (options?.bumpEpoch || unlocking) {
-      this.epoch += 1;
+    if (options?.bumpEpoch || unlocking || leavingAgentControl || leavingIdleYield) {
+      this.rotateEpoch(`control transitioned ${prevState} -> HUMAN_TAKEOVER`);
     }
     return {
       snapshot: this.getSnapshot(),
@@ -219,6 +261,7 @@ export class InputArbiter {
     this.locked = true;
     this.idleYielded = false;
     this.pendingTakeover = { ...request };
+    this.rotateEpoch('control transitioned AGENT_CONTROL -> AWAITING_HUMAN');
     return {
       snapshot: this.getSnapshot(),
       releaseAllPressedInputs: true,
@@ -251,7 +294,7 @@ export class InputArbiter {
     this.idleYielded = false;
     this.pendingTakeover = null;
     if (!preserveEpoch) {
-      this.epoch += 1;
+      this.rotateEpoch('human handed control back to AGENT_CONTROL');
     }
     return {
       snapshot: this.getSnapshot(),
@@ -261,11 +304,16 @@ export class InputArbiter {
   }
 
   pause(): TransitionEffects {
-    const changed = this.state !== 'PAUSED';
+    const prevState = this.state;
+    const prevIdleYielded = this.idleYielded;
+    const changed = prevState !== 'PAUSED';
     this.state = 'PAUSED';
     this.controllerClientId = null;
     this.locked = true;
     this.idleYielded = false;
+    if (prevState === 'AGENT_CONTROL' || (prevState === 'HUMAN_TAKEOVER' && prevIdleYielded)) {
+      this.rotateEpoch(`control transitioned ${prevState} -> PAUSED`);
+    }
     return {
       snapshot: this.getSnapshot(),
       releaseAllPressedInputs: changed,
@@ -280,7 +328,7 @@ export class InputArbiter {
     this.state = 'AGENT_CONTROL';
     this.locked = false;
     this.idleYielded = false;
-    this.epoch += 1;
+    this.rotateEpoch('control resumed from PAUSED to AGENT_CONTROL');
     return {
       snapshot: this.getSnapshot(),
       releaseAllPressedInputs: true,

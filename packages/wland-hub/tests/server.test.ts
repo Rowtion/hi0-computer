@@ -48,8 +48,9 @@ test('hub /api/status and /ws/control enforce state transitions and epoch bump',
 
     assert.equal(events[0].state, 'AGENT_CONTROL');
     assert.equal(events[1].state, 'HUMAN_TAKEOVER');
+    assert.equal(events[1].epoch, 1);
     assert.equal(events[2].state, 'AGENT_CONTROL');
-    assert.equal(events[2].epoch, 1);
+    assert.equal(events[2].epoch, 2);
   } finally {
     await hub.close();
   }

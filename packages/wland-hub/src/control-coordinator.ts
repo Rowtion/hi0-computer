@@ -87,13 +87,14 @@ export function createControlCoordinator(deps: {
   broadcastActivityEvent: (ev: ActivityStreamEvent) => void;
 }) {
   let lastHumanClientId = deps.initialControllerClientId ?? 'local-console';
-  if (deps.initialControlState === 'HUMAN_TAKEOVER') {
+  const initialSnap = deps.arbiter.getSnapshot();
+  if (deps.initialControlState === 'HUMAN_TAKEOVER' && initialSnap.state !== 'HUMAN_TAKEOVER') {
     const initLocked = deps.initialControlLocked ?? true;
     deps.arbiter.takeover(lastHumanClientId, {
       locked: initLocked,
       idleYield: Boolean(deps.autoYieldOnAgentTask && !initLocked),
     });
-  } else if (deps.initialControlState === 'PAUSED') {
+  } else if (deps.initialControlState === 'PAUSED' && initialSnap.state !== 'PAUSED') {
     deps.arbiter.pause();
   }
 
@@ -331,7 +332,7 @@ export function createControlCoordinator(deps: {
     if (effectiveLocked && hasWaitingExternalTakeover()) {
       resolveHandbackWaiters({ handedBack: false, cancelled: true, clipboardCleared: false });
     }
-    deps.arbiter.takeover(clientId, { locked: effectiveLocked });
+    deps.arbiter.takeover(clientId, { locked: effectiveLocked, bumpEpoch: true });
     if (effectiveLocked) {
       deps.abortActiveCodeModeRuns();
       deps.shellRuns.cancelAllRunning();

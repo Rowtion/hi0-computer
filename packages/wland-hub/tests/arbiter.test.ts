@@ -24,19 +24,26 @@ test('human takeover blocks all agent observation, shell, and UI tools', () => {
 
 test('handback increments epoch, requests clipboard clear, and invalidates stale refs', () => {
   const arbiter = new InputArbiter();
-  arbiter.takeover('console-1');
+  const sig0 = arbiter.getEpochSignal();
+  const taken = arbiter.takeover('console-1');
+  assert.equal(taken.snapshot.epoch, 1);
+  assert.equal(sig0.aborted, true);
 
   const handback = arbiter.handback('console-1');
   assert.equal(handback.clearClipboard, true);
   assert.equal(handback.releaseAllPressedInputs, true);
   assert.equal(handback.snapshot.state, 'AGENT_CONTROL');
-  assert.equal(handback.snapshot.epoch, 1);
+  assert.equal(handback.snapshot.epoch, 2);
 
   const stale = arbiter.guardMcpTool('ui_act', { ref: '@e0:snap1:n2' });
   assert.ok(stale);
   assert.equal(stale.error?.code, 'STALE_EPOCH');
 
-  const fresh = arbiter.guardMcpTool('ui_act', { ref: '@e1:snap2:n2' });
+  const staleTakeoverEpoch = arbiter.guardMcpTool('ui_act', { ref: '@e1:snap1:n2' });
+  assert.ok(staleTakeoverEpoch);
+  assert.equal(staleTakeoverEpoch.error?.code, 'STALE_EPOCH');
+
+  const fresh = arbiter.guardMcpTool('ui_act', { ref: '@e2:snap2:n2' });
   assert.equal(fresh, null);
 });
 
@@ -55,10 +62,13 @@ test('unlocked human takeover permits any local human console client while locke
   assert.equal(arbiter.canForwardClientDisplayCall('local-console'), false);
 });
 
-test('PAUSED blocks all agent tools while letting the user operate desktop, and resume bumps epoch', () => {
+test('PAUSED blocks all agent tools while letting the user operate desktop, and pause/resume both bump epoch', () => {
   const arbiter = new InputArbiter();
+  const sig0 = arbiter.getEpochSignal();
   const paused = arbiter.pause();
   assert.equal(paused.snapshot.state, 'PAUSED');
+  assert.equal(paused.snapshot.epoch, 1);
+  assert.equal(sig0.aborted, true);
   assert.equal(arbiter.canForwardClientDisplayCall('local-console'), true);
   assert.equal(arbiter.canForwardClientDisplayCall('mcp-console'), true);
   const blocked = arbiter.guardMcpTool('hi0_execute');
@@ -66,7 +76,7 @@ test('PAUSED blocks all agent tools while letting the user operate desktop, and 
 
   const resumed = arbiter.resume();
   assert.equal(resumed.snapshot.state, 'AGENT_CONTROL');
-  assert.equal(resumed.snapshot.epoch, 1);
+  assert.equal(resumed.snapshot.epoch, 2);
   assert.equal(resumed.releaseAllPressedInputs, true);
   assert.equal(arbiter.canForwardClientDisplayCall('local-console'), false);
 });
