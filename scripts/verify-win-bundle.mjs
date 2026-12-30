@@ -65,6 +65,8 @@ function findBrokenOrExternalLinks(rootDir) {
   return issues;
 }
 
+const PLACEHOLDER_TOKEN_RE = /\$\{[^}]+\}/;
+
 function verifyWindowsPluginManifests(runtimeDir) {
   const pluginsDir = join(runtimeDir, 'plugins');
   if (!existsSync(pluginsDir)) {
@@ -100,6 +102,11 @@ function verifyWindowsPluginManifests(runtimeDir) {
       !winOverrideText.includes('/Applications/Hi0.app'),
       `macOS bundle path found in win32 override of ${claudeManifest}`,
     );
+    const winPlaceholder = PLACEHOLDER_TOKEN_RE.exec(winOverrideText);
+    assert.ok(
+      !winPlaceholder,
+      `Unexpanded placeholder (${winPlaceholder?.[0]}) found in win32 override of ${claudeManifest}`,
+    );
   }
 
   let checkedJsonCount = 0;
@@ -111,10 +118,22 @@ function verifyWindowsPluginManifests(runtimeDir) {
       } else if (ent.isFile() && ent.name.endsWith('.json')) {
         checkedJsonCount += 1;
         const rel = relative(pluginsDir, full).replace(/\\/g, '/');
+        const content = readFileSync(full, 'utf8');
+        try {
+          JSON.parse(content);
+        } catch (err) {
+          assert.fail(
+            `Invalid JSON in Windows plugin manifest ${rel}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        const placeholderMatch = PLACEHOLDER_TOKEN_RE.exec(content);
+        assert.ok(
+          !placeholderMatch,
+          `Unexpanded placeholder (${placeholderMatch?.[0]}) found in Windows plugin manifest: ${rel}`,
+        );
         if (rel === 'claude-desktop/manifest.json') {
           continue;
         }
-        const content = readFileSync(full, 'utf8');
         assert.ok(
           !content.includes('/Applications/Hi0.app'),
           `macOS bundle path (/Applications/Hi0.app) found in Windows plugin manifest: ${rel}`,

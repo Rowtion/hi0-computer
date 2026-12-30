@@ -1632,6 +1632,94 @@ test('Windows Inno Setup script coordinates Restart Manager shutdown, scoped run
   assert.match(readme, /\{app\}\\runtime/);
 });
 
+test('Windows Inno Setup bounds same-user cleanup with CreateProcessW, separates delegation failures, and cleans interactive user Programs\\Hi0', () => {
+  const repoRoot = join(import.meta.dirname, '..', '..', '..');
+  const iss = readFileSync(join(repoRoot, 'apps', 'win-installer', 'hi0-setup.iss'), 'utf8');
+
+  // 1. Tri-state delegation result enum and TryRunAsInteractiveUser return type
+  assert.match(
+    iss,
+    /TInteractiveRunResult\s*=\s*\(\s*SameUser,\s*Delegated,\s*DelegationFailed\s*\);/,
+  );
+  const tryRunMatch = iss.match(
+    /function\s+TryRunAsInteractiveUser\([^)]*\):\s*TInteractiveRunResult;([\s\S]*?)\r?\nend;/,
+  );
+  assert.ok(tryRunMatch, 'expected TryRunAsInteractiveUser to return TInteractiveRunResult');
+  const tryRunBody = tryRunMatch[1];
+  assert.match(tryRunBody, /Result\s*:=\s*DelegationFailed;/);
+  assert.match(tryRunBody, /if\s+EqualSid\(SelfUser\.SidPtr,\s*ShellUser\.SidPtr\)\s+then[\s\S]*Result\s*:=\s*SameUser;/);
+  assert.match(tryRunBody, /CreateProcessWithTokenW[\s\S]*Result\s*:=\s*Delegated;/);
+  assert.match(tryRunBody, /WaitForSingleObject\(ProcInfo\.hProcess,\s*UNINSTALL_CLI_TIMEOUT_MS\)/);
+  assert.match(tryRunBody, /TerminateProcess\(ProcInfo\.hProcess,\s*1\)/);
+
+  // 2. Bounded CreateProcessW helper enforces timeout and terminates stalled child processes
+  assert.match(iss, /function\s+CreateProcessW\([\s\S]*external\s+'CreateProcessW@kernel32\.dll\s+stdcall';/);
+  const boundedMatch = iss.match(
+    /function\s+RunBoundedProcess\([^)]*\):\s*Boolean;([\s\S]*?)\r?\nend;/,
+  );
+  assert.ok(boundedMatch, 'expected RunBoundedProcess helper');
+  const boundedBody = boundedMatch[1];
+  assert.match(boundedBody, /CreateProcessW\(/);
+  assert.match(boundedBody, /WaitForSingleObject\(ProcInfo\.hProcess,\s*TimeoutMs\)/);
+  assert.match(boundedBody, /TerminateProcess\(ProcInfo\.hProcess,\s*1\)/);
+
+  // 3. RunUnifiedUninstallCleanup uses tri-state dispatch, never falls back to admin token on DelegationFailed,
+  //    never uses unbounded Exec(ewWaitUntilTerminated), and guards interactive warning with UninstallSilent
+  const cleanupMatch = iss.match(/procedure\s+RunUnifiedUninstallCleanup;([\s\S]*?)\r?\nend;/);
+  assert.ok(cleanupMatch, 'expected RunUnifiedUninstallCleanup procedure');
+  const cleanupBody = cleanupMatch[1];
+  assert.doesNotMatch(cleanupBody, /\bExec\s*\(/);
+  assert.doesNotMatch(cleanupBody, /ewWaitUntilTerminated/);
+  assert.match(cleanupBody, /RunResult\s*:=\s*TryRunAsInteractiveUser\(NodeExe,\s*Params,\s*WorkDir\);/);
+  assert.match(cleanupBody, /if\s+RunResult\s*=\s*Delegated\s+then\s+Exit;/);
+  assert.match(
+    cleanupBody,
+    /if\s+RunResult\s*=\s*DelegationFailed\s+then[\s\S]*if\s+not\s+UninstallSilent\s+then[\s\S]*SuppressibleMsgBox\(CustomMessage\('UninstallDelegationFailed'\)/,
+  );
+  assert.match(
+    cleanupBody,
+    /RunBoundedProcess\(NodeExe,\s*Params,\s*WorkDir,\s*UNINSTALL_CLI_TIMEOUT_MS,\s*ExitCode\)/,
+  );
+
+  // 4. Bilingual delegation-failure notice includes manual hi0 uninstall --yes command
+  assert.match(iss, /english\.UninstallDelegationFailed=.*hi0 uninstall --yes/);
+  assert.match(iss, /chinesesimplified\.UninstallDelegationFailed=.*hi0 uninstall --yes/);
+
+  // 5. [InstallDelete] and [UninstallDelete] do not rely on elevated {localappdata}\Programs\Hi0;
+  //    interactive user's %LOCALAPPDATA%\Programs\Hi0 is removed via GetUserProfileDirectoryW in both install and uninstall
+  const installDeleteMatch = iss.match(/\[InstallDelete\]([\s\S]*?)\n\[/);
+  assert.ok(installDeleteMatch, 'expected [InstallDelete] section');
+  assert.doesNotMatch(installDeleteMatch[1], /\{localappdata\}\\Programs\\Hi0/i);
+
+  const uninstallDeleteMatch = iss.match(/\[UninstallDelete\]([\s\S]*?)\n\[/);
+  assert.ok(uninstallDeleteMatch, 'expected [UninstallDelete] section');
+  assert.doesNotMatch(uninstallDeleteMatch[1], /\{localappdata\}\\Programs\\Hi0/i);
+
+  assert.match(
+    iss,
+    /function\s+GetUserProfileDirectoryW\([\s\S]*external\s+'GetUserProfileDirectoryW@userenv\.dll\s+stdcall';/,
+  );
+  const legacyDirMatch = iss.match(
+    /procedure\s+RemoveInteractiveUserLegacyProgramsDir;([\s\S]*?)\r?\nend;/,
+  );
+  assert.ok(legacyDirMatch, 'expected RemoveInteractiveUserLegacyProgramsDir procedure');
+  const legacyDirBody = legacyDirMatch[1];
+  assert.match(legacyDirBody, /GetUserProfileDirectoryW\(ShellToken,\s*ProfileDir,\s*BufLen\)/);
+  assert.match(legacyDirBody, /AppData\\Local\\Programs\\Hi0/);
+  assert.match(legacyDirBody, /FILE_ATTRIBUTE_REPARSE_POINT/);
+  assert.match(legacyDirBody, /DelTree\(LegacyProgramsDir,\s*True,\s*True,\s*True\)/);
+
+  const curStepMatch = iss.match(/procedure\s+CurStepChanged\(CurStep:\s*TSetupStep\);([\s\S]*?)\r?\nend;/);
+  assert.ok(curStepMatch, 'expected CurStepChanged procedure');
+  assert.match(curStepMatch[1], /RemoveInteractiveUserLegacyProgramsDir;/);
+
+  const curUninstallMatch = iss.match(
+    /procedure\s+CurUninstallStepChanged\(CurUninstallStep:\s*TUninstallStep\);([\s\S]*?)\r?\nend;/,
+  );
+  assert.ok(curUninstallMatch, 'expected CurUninstallStepChanged procedure');
+  assert.match(curUninstallMatch[1], /RemoveInteractiveUserLegacyProgramsDir;/);
+});
+
 test('Windows release pipeline signs installer, uninstaller, and binaries with optional CI PFX secrets and signer pins', () => {
   const repoRoot = join(import.meta.dirname, '..', '..', '..');
   const iss = readFileSync(join(repoRoot, 'apps', 'win-installer', 'hi0-setup.iss'), 'utf8');

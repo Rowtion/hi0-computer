@@ -1863,15 +1863,23 @@ exit 1
     );
     chmodSync(stubDocker, 0o755);
 
+    const zstdArgsLog = join(dir, 'zstd-args.log');
     const stubZstd = join(fakeBin, 'zstd');
     writeFileSync(
       stubZstd,
       `#!${process.execPath}
 const fs = require('node:fs');
 const zlib = require('node:zlib');
-const args = process.argv.slice(2).filter((a) => !a.startsWith('-'));
+const rawArgs = process.argv.slice(2);
+if (process.env.HI0_TEST_ZSTD_ARGS_LOG) {
+  fs.appendFileSync(process.env.HI0_TEST_ZSTD_ARGS_LOG, rawArgs.join(' ') + '\\n', 'utf8');
+}
+const levelArg = rawArgs.find((a) => /^-[0-9]+$/.test(a));
+const level = levelArg ? Number(levelArg.slice(1)) : undefined;
+const args = rawArgs.filter((a) => !a.startsWith('-'));
 const input = args.length > 0 ? fs.createReadStream(args[0]) : process.stdin;
-input.pipe(zlib.createZstdCompress()).pipe(process.stdout);
+const opts = level !== undefined ? { params: { [zlib.constants.ZSTD_c_compressionLevel]: level } } : undefined;
+input.pipe(zlib.createZstdCompress(opts)).pipe(process.stdout);
 `,
       'utf8',
     );
@@ -1879,13 +1887,15 @@ input.pipe(zlib.createZstdCompress()).pipe(process.stdout);
 
     const scriptPath = resolve(import.meta.dirname, '../../../scripts/export-runtime-image.sh');
 
-    // 1. Default HI0_OCI_COMPRESSION (zstd) produces .tar.zst for both OCI and WSL2 rootfs
+    // 1. Default HI0_OCI_COMPRESSION (zstd) produces .tar.zst at default level 6 for both OCI and WSL2 rootfs
     const cleanEnv = { ...process.env };
     delete cleanEnv.HI0_OCI_COMPRESSION;
+    delete cleanEnv.HI0_ZSTD_LEVEL;
     execFileSync('bash', [scriptPath], {
       env: {
         ...cleanEnv,
         PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+        HI0_TEST_ZSTD_ARGS_LOG: zstdArgsLog,
         HI0_EXPORT_ENGINE: 'docker',
         HI0_EXPORT_FORMAT: 'both',
         HI0_RUNTIME_ARCH: 'amd64',
@@ -1894,6 +1904,12 @@ input.pipe(zlib.createZstdCompress()).pipe(process.stdout);
       },
       stdio: 'pipe',
     });
+
+    const defaultZstdCalls = readFileSync(zstdArgsLog, 'utf8').trim().split('\n');
+    assert.equal(defaultZstdCalls.length, 2, 'expected two zstd invocations for HI0_EXPORT_FORMAT=both');
+    for (const call of defaultZstdCalls) {
+      assert.match(call, /(?:^|\s)-6(?:\s|$)/, `expected default zstd level -6, got: ${call}`);
+    }
 
     const zstOciPath = join(outDirZstd, 'hi0-runtime-v1-amd64.tar.zst');
     const zstWslPath = join(outDirZstd, 'hi0-runtime-v1-amd64-rootfs.tar.zst');
@@ -1967,6 +1983,77 @@ input.pipe(zlib.createZstdCompress()).pipe(process.stdout);
     assert.match(gzManifest.url ?? '', /hi0-runtime-v1-arm64\.tar\.gz$/);
     assert.equal(gzManifest.platforms?.['linux/arm64:oci']?.compression, 'gzip');
     assert.equal(gzManifest.platforms?.['linux/arm64:oci']?.sha256, expectedGzSha);
+
+    // 3. Explicit HI0_ZSTD_LEVEL=19 passes -19 and preserves SHA-256 sidecar & manifest parity
+    const outDirZstd19 = join(dir, 'out-zstd-19');
+    const zstd19ArgsLog = join(dir, 'zstd-19-args.log');
+    mkdirSync(outDirZstd19, { recursive: true });
+    execFileSync('bash', [scriptPath], {
+      env: {
+        ...cleanEnv,
+        PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+        HI0_TEST_ZSTD_ARGS_LOG: zstd19ArgsLog,
+        HI0_EXPORT_ENGINE: 'docker',
+        HI0_EXPORT_FORMAT: 'both',
+        HI0_ZSTD_LEVEL: '19',
+        HI0_RUNTIME_ARCH: 'amd64',
+        HI0_VM_IMAGE: 'hi0-runtime:v1',
+        HI0_RELEASE_OUT_DIR: outDirZstd19,
+      },
+      stdio: 'pipe',
+    });
+
+    const level19Calls = readFileSync(zstd19ArgsLog, 'utf8').trim().split('\n');
+    assert.equal(level19Calls.length, 2, 'expected two zstd invocations at level 19');
+    for (const call of level19Calls) {
+      assert.match(call, /(?:^|\s)-19(?:\s|$)/, `expected zstd level -19, got: ${call}`);
+    }
+
+    const zst19OciPath = join(outDirZstd19, 'hi0-runtime-v1-amd64.tar.zst');
+    const zst19WslPath = join(outDirZstd19, 'hi0-runtime-v1-amd64-rootfs.tar.zst');
+    const zst19OciBytes = readFileSync(zst19OciPath);
+    const zst19WslBytes = readFileSync(zst19WslPath);
+    assert.equal(zstdDecompressSync(zst19OciBytes).toString('utf8'), 'fake-oci-tar-stream-payload-1234567890');
+    assert.equal(zstdDecompressSync(zst19WslBytes).toString('utf8'), 'fake-wsl-rootfs-tar-payload-1234567890');
+    const expected19OciSha = createHash('sha256').update(zst19OciBytes).digest('hex');
+    const expected19WslSha = createHash('sha256').update(zst19WslBytes).digest('hex');
+    assert.equal(
+      readFileSync(`${zst19OciPath}.sha256`, 'utf8').trim(),
+      `${expected19OciSha}  hi0-runtime-v1-amd64.tar.zst`,
+    );
+    assert.equal(
+      readFileSync(`${zst19WslPath}.sha256`, 'utf8').trim(),
+      `${expected19WslSha}  hi0-runtime-v1-amd64-rootfs.tar.zst`,
+    );
+    const zst19Manifest = JSON.parse(readFileSync(join(outDirZstd19, 'manifest.json'), 'utf8')) as {
+      platforms?: Record<string, { compression?: string; sha256?: string; sizeBytes?: number }>;
+    };
+    assert.equal(zst19Manifest.platforms?.['linux/amd64:oci']?.sha256, expected19OciSha);
+    assert.equal(zst19Manifest.platforms?.['linux/amd64:oci']?.sizeBytes, zst19OciBytes.byteLength);
+    assert.equal(zst19Manifest.platforms?.['linux/amd64:wsl-rootfs']?.sha256, expected19WslSha);
+    assert.equal(zst19Manifest.platforms?.['linux/amd64:wsl-rootfs']?.sizeBytes, zst19WslBytes.byteLength);
+
+    // 4. Invalid HI0_ZSTD_LEVEL values are rejected before exporting
+    for (const invalidLevel of ['0', '20', '22', '-1', '08', 'abc']) {
+      const badLevelDir = join(dir, `out-bad-${invalidLevel.replace(/[^a-z0-9]/gi, '_')}`);
+      mkdirSync(badLevelDir, { recursive: true });
+      assert.throws(() => {
+        execFileSync('bash', [scriptPath], {
+          env: {
+            ...cleanEnv,
+            PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+            HI0_EXPORT_ENGINE: 'docker',
+            HI0_EXPORT_FORMAT: 'oci',
+            HI0_ZSTD_LEVEL: invalidLevel,
+            HI0_RUNTIME_ARCH: 'amd64',
+            HI0_VM_IMAGE: 'hi0-runtime:v1',
+            HI0_RELEASE_OUT_DIR: badLevelDir,
+          },
+          stdio: 'pipe',
+        });
+      }, /HI0_ZSTD_LEVEL/);
+      assert.equal(existsSync(join(badLevelDir, 'hi0-runtime-v1-amd64.tar.zst')), false);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -2033,13 +2120,18 @@ cp "$src" "$dst"
     );
     chmodSync(stubQemuImg, 0o755);
 
+    const vhdxZstdArgsLog = join(dir, 'vhdx-zstd-args.log');
     const stubZstd = join(fakeBin, 'zstd');
     writeFileSync(
       stubZstd,
       `#!${process.execPath}
 const fs = require('node:fs');
 const zlib = require('node:zlib');
-const args = process.argv.slice(2).filter((a) => !a.startsWith('-'));
+const rawArgs = process.argv.slice(2);
+if (process.env.HI0_TEST_ZSTD_ARGS_LOG) {
+  fs.appendFileSync(process.env.HI0_TEST_ZSTD_ARGS_LOG, rawArgs.join(' ') + '\\n', 'utf8');
+}
+const args = rawArgs.filter((a) => !a.startsWith('-'));
 const input = args.length > 0 ? fs.createReadStream(args[0]) : process.stdin;
 input.pipe(zlib.createZstdCompress()).pipe(process.stdout);
 `,
@@ -2050,12 +2142,14 @@ input.pipe(zlib.createZstdCompress()).pipe(process.stdout);
     const scriptPath = resolve(import.meta.dirname, '../../../scripts/export-runtime-image.sh');
     const cleanVhdxEnv = { ...process.env };
     delete cleanVhdxEnv.HI0_OCI_COMPRESSION;
+    delete cleanVhdxEnv.HI0_ZSTD_LEVEL;
 
-    // 1. Default HI0_OCI_COMPRESSION (zstd) produces .vhdx.zst with matching sidecar & manifest
+    // 1. Default HI0_OCI_COMPRESSION (zstd) produces .vhdx.zst at default level 6 with matching sidecar & manifest
     execFileSync('bash', [scriptPath], {
       env: {
         ...cleanVhdxEnv,
         PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin:/sbin:/usr/sbin'}`,
+        HI0_TEST_ZSTD_ARGS_LOG: vhdxZstdArgsLog,
         HI0_TEST_ROOTFS_DIR: rootfsFixture,
         HI0_ALLOW_UNPRIVILEGED_VHDX_TEST: '1',
         HI0_EXPORT_ENGINE: 'docker',
@@ -2067,6 +2161,8 @@ input.pipe(zlib.createZstdCompress()).pipe(process.stdout);
       },
       stdio: 'pipe',
     });
+
+    assert.match(readFileSync(vhdxZstdArgsLog, 'utf8').trim(), /(?:^|\s)-6(?:\s|$)/);
 
     const vhdxZstPath = join(outDir, 'hi0-runtime-v1-amd64.vhdx.zst');
     const shaPath = `${vhdxZstPath}.sha256`;
@@ -2127,6 +2223,70 @@ input.pipe(zlib.createZstdCompress()).pipe(process.stdout);
     assert.equal(gzManifest.platforms?.['linux/amd64:wsl-vhdx']?.compression, 'gzip');
     assert.match(gzManifest.platforms?.['linux/amd64:wsl-vhdx']?.url ?? '', /hi0-runtime-v1-amd64\.vhdx\.gz$/);
 
+    // 2b. Explicit HI0_ZSTD_LEVEL=19 passes -19 for wsl-vhdx and maintains SHA-256 sidecar & manifest parity
+    const zst19OutDir = join(dir, 'zst19-out');
+    const vhdxZstd19ArgsLog = join(dir, 'vhdx-zstd-19-args.log');
+    mkdirSync(zst19OutDir, { recursive: true });
+    execFileSync('bash', [scriptPath], {
+      env: {
+        ...cleanVhdxEnv,
+        PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin:/sbin:/usr/sbin'}`,
+        HI0_TEST_ZSTD_ARGS_LOG: vhdxZstd19ArgsLog,
+        HI0_TEST_ROOTFS_DIR: rootfsFixture,
+        HI0_ALLOW_UNPRIVILEGED_VHDX_TEST: '1',
+        HI0_EXPORT_ENGINE: 'docker',
+        HI0_EXPORT_FORMAT: 'wsl-vhdx',
+        HI0_ZSTD_LEVEL: '19',
+        HI0_RUNTIME_ARCH: 'amd64',
+        HI0_VM_IMAGE: 'hi0-runtime:v1',
+        HI0_VHDX_SIZE_MB: '8',
+        HI0_RELEASE_OUT_DIR: zst19OutDir,
+      },
+      stdio: 'pipe',
+    });
+    assert.match(readFileSync(vhdxZstd19ArgsLog, 'utf8').trim(), /(?:^|\s)-19(?:\s|$)/);
+    const vhdxZst19Path = join(zst19OutDir, 'hi0-runtime-v1-amd64.vhdx.zst');
+    const vhdxZst19Bytes = readFileSync(vhdxZst19Path);
+    const expectedVhdx19Sha = createHash('sha256').update(vhdxZst19Bytes).digest('hex');
+    assert.equal(
+      readFileSync(`${vhdxZst19Path}.sha256`, 'utf8').trim(),
+      `${expectedVhdx19Sha}  hi0-runtime-v1-amd64.vhdx.zst`,
+    );
+    const zst19VhdxManifest = JSON.parse(readFileSync(join(zst19OutDir, 'manifest.json'), 'utf8')) as {
+      platforms?: Record<
+        string,
+        { compression?: string; sha256?: string; sizeBytes?: number; uncompressedSizeBytes?: number }
+      >;
+    };
+    const entry19 = zst19VhdxManifest.platforms?.['linux/amd64:wsl-vhdx'];
+    assert.equal(entry19?.compression, 'zstd');
+    assert.equal(entry19?.sha256, expectedVhdx19Sha);
+    assert.equal(entry19?.sizeBytes, vhdxZst19Bytes.byteLength);
+    assert.equal(zstdDecompressSync(vhdxZst19Bytes).byteLength, entry19?.uncompressedSizeBytes);
+
+    // 2c. Invalid HI0_ZSTD_LEVEL is rejected for wsl-vhdx
+    const badVhdxLevelDir = join(dir, 'bad-vhdx-level-out');
+    mkdirSync(badVhdxLevelDir, { recursive: true });
+    assert.throws(() => {
+      execFileSync('bash', [scriptPath], {
+        env: {
+          ...cleanVhdxEnv,
+          PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin:/sbin:/usr/sbin'}`,
+          HI0_TEST_ROOTFS_DIR: rootfsFixture,
+          HI0_ALLOW_UNPRIVILEGED_VHDX_TEST: '1',
+          HI0_EXPORT_ENGINE: 'docker',
+          HI0_EXPORT_FORMAT: 'wsl-vhdx',
+          HI0_ZSTD_LEVEL: '20',
+          HI0_RUNTIME_ARCH: 'amd64',
+          HI0_VM_IMAGE: 'hi0-runtime:v1',
+          HI0_VHDX_SIZE_MB: '8',
+          HI0_RELEASE_OUT_DIR: badVhdxLevelDir,
+        },
+        stdio: 'pipe',
+      });
+    }, /HI0_ZSTD_LEVEL/);
+    assert.equal(existsSync(join(badVhdxLevelDir, 'hi0-runtime-v1-amd64.vhdx.zst')), false);
+
     // 3. Tamper /etc/wsl.conf so automount is enabled and verify export fails before publishing
     writeFileSync(
       join(rootfsFixture, 'etc', 'wsl.conf'),
@@ -2173,10 +2333,11 @@ test('.github/workflows/build-windows.yml aligns runtime-amd64 jobs with zstd OC
   const buildJob = extractJobSection('build-runtime-amd64');
   const publishJob = extractJobSection('publish-runtime-amd64');
 
-  // Install zstd and pin zstd compression + all formats explicitly in the export step
+  // Install zstd and pin zstd compression + level 19 + all formats explicitly in the export step
   assert.match(buildJob, /apt-get install -y --no-install-recommends e2fsprogs qemu-utils zstd\b/);
   assert.match(buildJob, /^\s+HI0_EXPORT_FORMAT:\s*all$/m);
   assert.match(buildJob, /^\s+HI0_OCI_COMPRESSION:\s*zstd$/m);
+  assert.match(buildJob, /^\s+HI0_ZSTD_LEVEL:\s*['"]?19['"]?$/m);
 
   // build-runtime-amd64 verifies and uploads .tar.zst, -rootfs.tar.zst, and .vhdx.zst
   assert.match(

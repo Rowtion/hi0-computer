@@ -7,10 +7,10 @@ permissions:
   contents: read
 
 jobs:
-  lint-infra:
-    name: Lint Infrastructure (Shell, Containerfile & Workflows)
+  verify-linux:
+    name: Lint, Build & Test (Linux)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -62,14 +62,6 @@ jobs:
         shell: bash
         run: actionlint -shellcheck "$(command -v shellcheck)" .github/workflows/*.yml
 
-  static-checks:
-    name: Static Checks, Typecheck & Python
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
       - name: Setup pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
@@ -118,33 +110,11 @@ jobs:
           PYTHONDONTWRITEBYTECODE: '1'
         run: PYTHONDONTWRITEBYTECODE=1 uv run --no-project --python 3.13 python -B -m unittest discover -s container/tests -v
 
-  verify-linux:
-    name: Build & Test (Linux)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version-file: .node-version
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build workspace
-        run: pnpm build
-
       - name: Allow Chromium user-namespace sandbox on Ubuntu 24.04 runners
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
 
       - name: Run unit tests
         env:
           HI0_WLAND_TEST_CONCURRENCY: '2'
-        run: pnpm -r test
+          HI0_CONSOLE_TEST_CONCURRENCY: '2'
+        run: pnpm -r --workspace-concurrency=2 test

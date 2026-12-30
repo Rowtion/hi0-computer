@@ -10,6 +10,9 @@
  *   - packages/protocol/package.json
  *   - packages/share-worker/package.json
  *   - packages/wland-hub/package.json
+ *   - plugins/claude-desktop/manifest.json
+ *   - plugins/antigravity/plugin.json
+ *   - plugins/codex/.codex-plugin/plugin.json
  *   - apps/win-shell/Cargo.toml ([package] version)
  *   - apps/win-shell/resources/Hi0.exe.manifest (assemblyIdentity version in X.Y.Z.0 format)
  *   - apps/win-installer/hi0-setup.iss (#define MyAppVersion and #define MyAppFileVersion)
@@ -97,6 +100,9 @@ function checkVersionParity({ rootDir = DEFAULT_ROOT, expectedVersion = '' } = {
   const protocolPkgPath = join(rootDir, 'packages', 'protocol', 'package.json');
   const shareWorkerPkgPath = join(rootDir, 'packages', 'share-worker', 'package.json');
   const hubPkgPath = join(rootDir, 'packages', 'wland-hub', 'package.json');
+  const claudePluginManifestPath = join(rootDir, 'plugins', 'claude-desktop', 'manifest.json');
+  const antigravityPluginPath = join(rootDir, 'plugins', 'antigravity', 'plugin.json');
+  const codexPluginPath = join(rootDir, 'plugins', 'codex', '.codex-plugin', 'plugin.json');
   const cargoTomlPath = join(rootDir, 'apps', 'win-shell', 'Cargo.toml');
   const winManifestPath = join(rootDir, 'apps', 'win-shell', 'resources', 'Hi0.exe.manifest');
   const innoSetupPath = join(rootDir, 'apps', 'win-installer', 'hi0-setup.iss');
@@ -145,6 +151,24 @@ function checkVersionParity({ rootDir = DEFAULT_ROOT, expectedVersion = '' } = {
     {
       relPath: 'packages/wland-hub/package.json',
       absPath: hubPkgPath,
+      expected: targetVersion,
+      read: readJsonVersion,
+    },
+    {
+      relPath: 'plugins/claude-desktop/manifest.json',
+      absPath: claudePluginManifestPath,
+      expected: targetVersion,
+      read: readJsonVersion,
+    },
+    {
+      relPath: 'plugins/antigravity/plugin.json',
+      absPath: antigravityPluginPath,
+      expected: targetVersion,
+      read: readJsonVersion,
+    },
+    {
+      relPath: 'plugins/codex/.codex-plugin/plugin.json',
+      absPath: codexPluginPath,
       expected: targetVersion,
       read: readJsonVersion,
     },
@@ -248,7 +272,7 @@ if (isMain) {
     const opts = parseCliArgs(process.argv.slice(2));
     const res = assertVersionParity(opts);
     console.log(
-      `Version parity OK: v${res.version} (package.json, 6 workspace packages, apps/win-shell/Cargo.toml, Hi0.exe.manifest=${res.winFileVersion}, hi0-setup.iss=${res.version}/${res.winFileVersion})`,
+      `Version parity OK: v${res.version} (package.json, 6 workspace packages, 3 plugin manifests, apps/win-shell/Cargo.toml, Hi0.exe.manifest=${res.winFileVersion}, hi0-setup.iss=${res.version}/${res.winFileVersion})`,
     );
   } catch (err) {
     console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
