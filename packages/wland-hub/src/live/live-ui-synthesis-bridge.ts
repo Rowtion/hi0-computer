@@ -1066,15 +1066,7 @@ export class LiveUiSynthesisBridge {
           publishArtifact: this.deps.publishLiveHtmlArtifact,
           ...(existingArtId ? { existingArtifactId: existingArtId } : {}),
           publishTitle: cleanTitle || cleanGoal.slice(0, 72),
-          publishTimeoutMs: 1_500,
-          reserveSaveGenerationBeforePublish: true,
-          onCompleted: ({ safeHtml, published }) => {
-            const publishedArtifactId = published?.artifactId || undefined;
-            const publishedArtifactVersion = published?.version;
-            if (publishedArtifactId) {
-              this.artifactIdByOutputId.set(outputId, publishedArtifactId);
-            }
-
+          onCompleted: ({ safeHtml }) => {
             this.deps.sendClientJson({
               type: 'live.output',
               sessionId: synthesisSessionId,
@@ -1085,9 +1077,6 @@ export class LiveUiSynthesisBridge {
               delta: '',
               text: '',
               html: safeHtml,
-              ...(published?.previewUrl ? { previewUrl: published.previewUrl } : {}),
-              ...(publishedArtifactId ? { artifactId: publishedArtifactId } : {}),
-              ...(publishedArtifactVersion ? { artifactVersion: publishedArtifactVersion } : {}),
               final: true,
               timestamp: Date.now(),
             });
@@ -1124,6 +1113,9 @@ export class LiveUiSynthesisBridge {
           onSaveMetadataReady: ({ savedPath, previewUrl, published }) => {
             const publishedArtifactId = published?.artifactId || undefined;
             const publishedArtifactVersion = published?.version;
+            if (publishedArtifactId) {
+              this.artifactIdByOutputId.set(outputId, publishedArtifactId);
+            }
             if (savedPath || previewUrl || publishedArtifactId) {
               this.deps.sendClientJson({
                 type: 'live.output',
@@ -1227,32 +1219,6 @@ export class LiveUiSynthesisBridge {
         );
       }
 
-      let savedPath: string | undefined;
-      const shouldAutoSave = saveToOutputs !== false;
-      if (shouldAutoSave && this.deps.saveLiveOutput) {
-        const saved = await this.deps
-          .saveLiveOutput({
-            title: cleanTitle || cleanGoal.slice(0, 72),
-            content: finalFencedText,
-            sessionId: synthesisSessionId,
-          })
-          .catch(() => null);
-        if (saved?.path) {
-          savedPath = saved.path;
-        }
-      }
-
-      try {
-        this.deps.host.appendLiveMessage?.(synthesisSessionId, {
-          role: 'assistant',
-          text: finalFencedText,
-          titleHint: cleanTitle || cleanGoal.slice(0, 64),
-          channel: 'voice',
-        });
-      } catch {
-        // Non-fatal
-      }
-
       this.streamedOutputState = { id: outputId, emittedText: finalFencedText };
       this.rememberCompletedCanvasArtifact({
         outputId,
@@ -1279,7 +1245,6 @@ export class LiveUiSynthesisBridge {
         text: finalFencedText,
         ...(cardSources.length > 0 ? { sources: cardSources } : {}),
         final: true,
-        ...(savedPath ? { savedOutputPath: savedPath } : {}),
         timestamp: Date.now(),
       });
 
@@ -1288,6 +1253,54 @@ export class LiveUiSynthesisBridge {
           ? `[系统事件] 交互视图「${displayLabel}」(outputId=${outputId}) 已在画布上${isInPlaceUpdate ? '原地更新' : '渲染'}完成。请用一句简短自然的中文告诉用户已经准备好了。`
           : `[System event] Interactive view "${displayLabel}" (outputId=${outputId}) is now ${isInPlaceUpdate ? 'updated in place' : 'rendered'} on screen. Briefly tell the user in one short sentence that it is ready.`,
       );
+
+      try {
+        this.deps.host.appendLiveMessage?.(synthesisSessionId, {
+          role: 'assistant',
+          text: finalFencedText,
+          titleHint: cleanTitle || cleanGoal.slice(0, 64),
+          channel: 'voice',
+        });
+      } catch {
+        // Non-fatal
+      }
+
+      const reservedGen = (this.saveGenerationByOutputId.get(outputId) ?? 0) + 1;
+      this.saveGenerationByOutputId.set(outputId, reservedGen);
+      if (saveToOutputs !== false && this.deps.saveLiveOutput) {
+        void this.deps
+          .saveLiveOutput({
+            title: cleanTitle || cleanGoal.slice(0, 72),
+            content: finalFencedText,
+            sessionId: synthesisSessionId,
+          })
+          .catch(() => null)
+          .then((saved) => {
+            const savedPath = saved?.path || undefined;
+            if (
+              !savedPath ||
+              this.deps.isCleanedUp() ||
+              synthAbort.signal.aborted ||
+              this.activeSyntheses.has(outputId) ||
+              this.saveGenerationByOutputId.get(outputId) !== reservedGen ||
+              !this.deps.isClientOpen()
+            ) {
+              return;
+            }
+            this.deps.sendClientJson({
+              type: 'live.output',
+              sessionId: synthesisSessionId,
+              outputId,
+              kind: 'hi0-ui',
+              ...(cleanTitle ? { title: cleanTitle } : {}),
+              status: 'completed',
+              delta: '',
+              savedOutputPath: savedPath,
+              final: true,
+              timestamp: Date.now(),
+            });
+          });
+      }
     } catch (err) {
       const safeErr = redactSecretText(err instanceof Error ? err.message : String(err));
       console.warn('[hi0-live] background synthesize_intelligent_ui failed:', safeErr);
@@ -1314,28 +1327,52 @@ export class LiveUiSynthesisBridge {
   async renderLiveOutput(output: LiveVisualOutputPayload): Promise<Record<string, unknown>> {
     this.clearOutputStreamTimer();
     const originSessionId = this.deps.getActiveSessionId();
-    let savedPath: string | undefined;
-    if (output.saveToOutputs && this.deps.saveLiveOutput) {
-      const saved = await this.deps
-        .saveLiveOutput({
-          title: output.title,
-          content: output.markdown,
-          sessionId: originSessionId,
-        })
-        .catch(() => null);
-      if (saved?.path) {
-        savedPath = saved.path;
-      }
-    }
-
     if (this.deps.isCleanedUp() || this.deps.getActiveSessionId() !== originSessionId) {
-      return savedPath ? { savedOutputPath: savedPath } : {};
+      return {};
     }
 
     const cleanMarkdown = redactSecretText(output.markdown);
     const cleanTitle = output.title ? redactSecretText(output.title) : undefined;
     if (!cleanMarkdown.trim()) {
       return {};
+    }
+
+    const saveGen = (this.saveGenerationByOutputId.get(output.id) ?? 0) + 1;
+    this.saveGenerationByOutputId.set(output.id, saveGen);
+    let savedPath: string | undefined;
+    let finalEmitted = false;
+    if (output.saveToOutputs && this.deps.saveLiveOutput) {
+      void this.deps
+        .saveLiveOutput({
+          title: output.title,
+          content: output.markdown,
+          sessionId: originSessionId,
+        })
+        .catch(() => null)
+        .then((saved) => {
+          const path = saved?.path || undefined;
+          if (!path) return;
+          savedPath = path;
+          if (
+            !finalEmitted ||
+            this.deps.isCleanedUp() ||
+            this.deps.getActiveSessionId() !== originSessionId ||
+            this.saveGenerationByOutputId.get(output.id) !== saveGen ||
+            !this.deps.isClientOpen()
+          ) {
+            return;
+          }
+          this.deps.sendClientJson({
+            type: 'live.output',
+            sessionId: originSessionId,
+            outputId: output.id,
+            ...(cleanTitle ? { title: cleanTitle } : {}),
+            delta: '',
+            savedOutputPath: path,
+            final: true,
+            timestamp: Date.now(),
+          });
+        });
     }
 
     const canAppendIncremental =
@@ -1350,56 +1387,32 @@ export class LiveUiSynthesisBridge {
       ? cleanMarkdown.slice(accumulated.length)
       : cleanMarkdown;
 
-    if (this.deps.outputStreamIntervalMs <= 0) {
+    const emitSingleFinalFrame = (delta: string) => {
       this.streamedOutputState = { id: output.id, emittedText: cleanMarkdown };
+      finalEmitted = true;
       this.deps.sendClientJson({
         type: 'live.output',
         sessionId: originSessionId,
         outputId: output.id,
         ...(cleanTitle ? { title: cleanTitle } : {}),
-        delta: suffixToStream.trim() ? suffixToStream : '',
+        delta,
         text: cleanMarkdown,
         final: true,
         ...(savedPath ? { savedOutputPath: savedPath } : {}),
         timestamp: Date.now(),
       });
       return savedPath ? { savedOutputPath: savedPath } : {};
+    };
+
+    if (this.deps.outputStreamIntervalMs <= 0) {
+      return emitSingleFinalFrame(suffixToStream.trim() ? suffixToStream : '');
     }
 
     const chunks = splitProgressiveOutputDeltas(suffixToStream, 96, {
       preserveLeadingWhitespace: canAppendIncremental,
     });
-
-    if (chunks.length === 0) {
-      this.streamedOutputState = { id: output.id, emittedText: cleanMarkdown };
-      this.deps.sendClientJson({
-        type: 'live.output',
-        sessionId: originSessionId,
-        outputId: output.id,
-        ...(cleanTitle ? { title: cleanTitle } : {}),
-        delta: '',
-        text: cleanMarkdown,
-        final: true,
-        ...(savedPath ? { savedOutputPath: savedPath } : {}),
-        timestamp: Date.now(),
-      });
-      return savedPath ? { savedOutputPath: savedPath } : {};
-    }
-
-    if (chunks.length === 1) {
-      this.streamedOutputState = { id: output.id, emittedText: cleanMarkdown };
-      this.deps.sendClientJson({
-        type: 'live.output',
-        sessionId: originSessionId,
-        outputId: output.id,
-        ...(cleanTitle ? { title: cleanTitle } : {}),
-        delta: suffixToStream,
-        text: cleanMarkdown,
-        final: true,
-        ...(savedPath ? { savedOutputPath: savedPath } : {}),
-        timestamp: Date.now(),
-      });
-      return savedPath ? { savedOutputPath: savedPath } : {};
+    if (chunks.length <= 1) {
+      return emitSingleFinalFrame(chunks.length === 1 ? suffixToStream : '');
     }
 
     let idx = 0;
@@ -1419,6 +1432,7 @@ export class LiveUiSynthesisBridge {
       idx += 1;
       const isFinal = idx >= chunks.length;
       if (isFinal) {
+        finalEmitted = true;
         this.clearOutputStreamTimer();
       }
       this.deps.sendClientJson({
@@ -1451,6 +1465,9 @@ export class LiveUiSynthesisBridge {
     const hadActive = this.activeSyntheses.size > 0;
     this.clearOutputStreamTimer();
     this.streamedOutputState = null;
+    if (!preserveSessionId) {
+      this.saveGenerationByOutputId.clear();
+    }
     this.discoveredSourcesByUrl.clear();
     this.discoveredPageSummariesByUrl.clear();
     let preservedMatchingSynthesis = false;

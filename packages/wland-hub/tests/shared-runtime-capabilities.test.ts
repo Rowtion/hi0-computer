@@ -457,10 +457,14 @@ describe('Hub shared runtime capabilities', () => {
         undefined,
         'Incremental streaming frame must omit redundant full text to keep WS traffic O(N)',
       );
-      assert.equal(broadcasts[broadcasts.length - 1]?.status, 'completed');
-      assert.match(String(broadcasts[broadcasts.length - 1]?.text ?? ''), /"unit": "°C"/);
+      const firstCompleted = broadcasts.find(
+        (b) => b.outputId === cardId && b.status === 'completed' && typeof b.text === 'string' && b.text.length > 0,
+      );
+      assert.ok(firstCompleted, 'Completed dashboard frame must be broadcast immediately');
+      assert.match(String(firstCompleted.text ?? ''), /"unit": "°C"/);
 
       // 2. Refine same card in place via targetOutputId (as if Voice or follow-up text asked to switch to °F)
+      const beforeRefineCount = broadcasts.length;
       const refineRes = await bundle.registry.execute(
         'synthesize_intelligent_ui',
         { goal: '把温度全部换成华氏度', targetOutputId: cardId },
@@ -470,7 +474,10 @@ describe('Hub shared runtime capabilities', () => {
       assert.equal(refineRes.outputId, cardId);
       assert.equal(refineRes.inPlaceUpdate, true);
       assert.match(String(seenSynthOpts[1]?.previousContent ?? ''), /"unit": "°C"/);
-      assert.match(String(broadcasts[broadcasts.length - 1]?.text ?? ''), /"unit": "°F"/);
+      const refineCompleted = broadcasts
+        .slice(beforeRefineCount)
+        .find((b) => b.outputId === cardId && b.status === 'completed' && typeof b.text === 'string' && b.text.length > 0);
+      assert.match(String(refineCompleted?.text ?? ''), /"unit": "°F"/);
 
       // 3. Freeform HTML app via text worker delivers inline HTML immediately and attaches isolated previewUrl asynchronously
       const beforeAppBroadcastCount = broadcasts.length;

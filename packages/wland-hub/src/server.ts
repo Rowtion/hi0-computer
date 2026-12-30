@@ -2951,6 +2951,32 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
   let livePlaybackVolume = 1.0;
   let managedAgentHostRef: ReturnType<typeof createManagedAgentHost> | null = null;
+  let outputsSnapshotInFlight = false;
+  let outputsSnapshotPending = false;
+  const scheduleOutputsActivitySnapshot = (): void => {
+    if (outputsSnapshotInFlight) { outputsSnapshotPending = true; return; }
+    outputsSnapshotInFlight = true;
+    queueMicrotask(() => {
+      void (async () => {
+        try {
+          do {
+            outputsSnapshotPending = false;
+            const recentOutputs = await listOutputsWithOwners(currentSpaceState.spaceDir || options.workspaceDir);
+            broadcastActivityEvent({
+              type: 'activity.snapshot',
+              entries: activityLog,
+              recentOutputs,
+              recentClients: listRecentClients(),
+              liveHierarchies: sessionTracker.getLiveHierarchies(),
+              shellRuns: shellRuns.listRuns(),
+            });
+          } while (outputsSnapshotPending);
+        } catch { /* non-fatal */ } finally {
+          outputsSnapshotInFlight = false;
+        }
+      })();
+    });
+  };
   const saveCanvasOutput = async ({
     title,
     content,
@@ -2973,15 +2999,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       sessionId,
     });
     if (!saved.ok) return null;
-    const updatedOutputs = await listOutputsWithOwners(wsRoot);
-    broadcastActivityEvent({
-      type: 'activity.snapshot',
-      entries: activityLog,
-      recentOutputs: updatedOutputs,
-      recentClients: listRecentClients(),
-      liveHierarchies: sessionTracker.getLiveHierarchies(),
-      shellRuns: shellRuns.listRuns(),
-    });
+    scheduleOutputsActivitySnapshot();
     const previewUrl =
       wsRoot && saved.relPath.toLowerCase().endsWith('.html')
         ? (workspacePreview.issueFilePreviewUrl(wsRoot, saved.relPath) ?? undefined)
@@ -3048,7 +3066,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         title: title || 'Interactive App',
         html,
         agent: 'hi0-builtin',
-        openOnStage: true,
+        openOnStage: false,
         sessionId,
       });
       return {
@@ -6105,7 +6123,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         title: title || 'Interactive App',
         html,
         agent: 'hi0-voice',
-        openOnStage: true,
+        openOnStage: false,
         sessionId,
       });
       return {

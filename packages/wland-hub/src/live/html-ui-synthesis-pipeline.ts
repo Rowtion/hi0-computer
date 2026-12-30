@@ -6,7 +6,6 @@ import {
   type UiSynthesisPhase,
   type UiSynthesisProgressEvent,
 } from '@hi0/managed-agent';
-import { withTimeoutOrNull } from '../async-timeout.js';
 
 const HTML_APP_STRUCTURE_RE = /<(?:div|canvas|svg|main|section|body|script|table)\b/i;
 
@@ -67,10 +66,7 @@ interface HtmlUiSynthesisPipelineOptions {
   }) => Promise<PublishedHtmlArtifact | null>;
   existingArtifactId?: string;
   publishTitle: string;
-  publishTimeoutMs?: number;
-  returnEarlyOnPublish?: boolean;
-  reserveSaveGenerationBeforePublish?: boolean;
-  onCompleted: (result: { safeHtml: string; published: PublishedHtmlArtifact | null }) => void;
+  onCompleted: (result: { safeHtml: string }) => void;
   saveOutput?: (input: {
     title: string;
     content: string;
@@ -95,7 +91,6 @@ interface HtmlUiSynthesisPipelineOptions {
 type HtmlUiSynthesisPipelineResult =
   | { status: 'aborted' }
   | { status: 'empty' }
-  | { status: 'published_early'; safeHtml: string; published: PublishedHtmlArtifact }
   | { status: 'completed'; safeHtml: string; published: PublishedHtmlArtifact | null };
 
 function buildHtmlAppFilename(
@@ -186,43 +181,46 @@ export async function runHtmlUiSynthesisPipeline(
 
   options.onSafeHtmlReady(safeHtml);
 
-  let saveGen: number | undefined;
-  if (options.reserveSaveGenerationBeforePublish) {
-    saveGen = (options.saveGenerationByOutputId.get(options.outputId) ?? 0) + 1;
-    options.saveGenerationByOutputId.set(options.outputId, saveGen);
-  }
+  const reservedGen = (options.saveGenerationByOutputId.get(options.outputId) ?? 0) + 1;
+  options.saveGenerationByOutputId.set(options.outputId, reservedGen);
 
-  let published: PublishedHtmlArtifact | null = null;
+  options.onCompleted({ safeHtml });
+
+  const isGenerationActive = () =>
+    !options.isAborted() &&
+    !options.hasActiveSynthesis(options.outputId) &&
+    options.saveGenerationByOutputId.get(options.outputId) === reservedGen &&
+    (!options.isClientOpen || options.isClientOpen());
+
+  let latestPublished: PublishedHtmlArtifact | null = null;
+  let latestSaved: SavedHtmlOutput | null = null;
+
   if (options.publishArtifact) {
-    const publishPromise = options
+    void options
       .publishArtifact({
         ...(options.existingArtifactId ? { artifactId: options.existingArtifactId } : {}),
         title: options.publishTitle,
         html: safeHtml,
         sessionId: options.sessionId,
       })
-      .catch(() => null);
-    published =
-      typeof options.publishTimeoutMs === 'number'
-        ? await withTimeoutOrNull(publishPromise, options.publishTimeoutMs)
-        : await publishPromise;
-    if (options.isAborted()) {
-      return { status: 'aborted' };
-    }
+      .catch(() => null)
+      .then((published) => {
+        if (!published) return;
+        latestPublished = published;
+        if (!isGenerationActive()) {
+          return;
+        }
+        const savedPath = latestSaved?.path || undefined;
+        const previewUrl = published.previewUrl || latestSaved?.previewUrl || undefined;
+        options.onSaveMetadataReady?.({
+          ...(savedPath ? { savedPath } : {}),
+          ...(previewUrl ? { previewUrl } : {}),
+          published,
+        });
+      });
   }
-
-  if (published && options.returnEarlyOnPublish) {
-    return { status: 'published_early', safeHtml, published };
-  }
-
-  options.onCompleted({ safeHtml, published });
 
   if (options.saveOutput || options.alwaysRunSaveLifecycle) {
-    if (saveGen === undefined) {
-      saveGen = (options.saveGenerationByOutputId.get(options.outputId) ?? 0) + 1;
-      options.saveGenerationByOutputId.set(options.outputId, saveGen);
-    }
-    const reservedGen = saveGen;
     const filename = buildHtmlAppFilename(
       options.filenameSource,
       options.outputId,
@@ -240,24 +238,22 @@ export async function runHtmlUiSynthesisPipeline(
       : Promise.resolve(null);
 
     void savePromise.then((saved) => {
-      options.onSaveSettled?.({ saved, published });
-      if (
-        options.isAborted() ||
-        options.hasActiveSynthesis(options.outputId) ||
-        options.saveGenerationByOutputId.get(options.outputId) !== reservedGen ||
-        (options.isClientOpen && !options.isClientOpen())
-      ) {
+      latestSaved = saved;
+      options.onSaveSettled?.({ saved, published: latestPublished });
+      if (!isGenerationActive()) {
         return;
       }
       const savedPath = saved?.path || undefined;
-      const previewUrl = published?.previewUrl || saved?.previewUrl || undefined;
-      options.onSaveMetadataReady?.({
-        ...(savedPath ? { savedPath } : {}),
-        ...(previewUrl ? { previewUrl } : {}),
-        published,
-      });
+      const previewUrl = latestPublished?.previewUrl || saved?.previewUrl || undefined;
+      if (savedPath || previewUrl || latestPublished?.artifactId) {
+        options.onSaveMetadataReady?.({
+          ...(savedPath ? { savedPath } : {}),
+          ...(previewUrl ? { previewUrl } : {}),
+          published: latestPublished,
+        });
+      }
     });
   }
 
-  return { status: 'completed', safeHtml, published };
+  return { status: 'completed', safeHtml, published: null };
 }
