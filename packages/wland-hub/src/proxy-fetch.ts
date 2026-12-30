@@ -30,6 +30,8 @@ function resolveTimeoutMs(value: number | undefined, fallback: number): number {
     return Math.max(1, Math.round(value));
   }
   return fallback;
+}
+
 const WININET_INTERNET_SETTINGS_KEY =
   'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
 const WININET_PROXY_CACHE_TTL_MS = 5_000;

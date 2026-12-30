@@ -1647,6 +1647,9 @@ test('NO_PROXY-bypassed requests stream ReadableStream directly to baseFetch wit
       new Promise<void>((resolve) => finalServer.close(() => resolve())),
       new Promise<void>((resolve) => localRedirectServer.close(() => resolve())),
     ]);
+  }
+});
+
 test('parseWindowsRegQueryOutput and translateWindowsProxyOverride parse WinINET registry output and bypass rules', () => {
   const sampleOutput = [
     '',

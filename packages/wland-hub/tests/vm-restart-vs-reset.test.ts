@@ -922,7 +922,7 @@ test('BaseOciContainerVmDriver: restart() reconciles non-quota config drift (lin
             {
               status: containerRunning ? 'running' : 'stopped',
               configuration: {
-                id: vm.vmName,
+                id: vm.getActiveContainerName(),
                 publishedPorts: [
                   { hostPort: vm.displayPort, containerPort: 48080 },
                   { hostPort: vm.launcherPort, containerPort: 48081 },
@@ -966,12 +966,15 @@ test('BaseOciContainerVmDriver: restart() reconciles non-quota config drift (lin
     const vm1 = createAppleDriver();
     const snap = await vm1.createSnapshot({ name: 'Drift Snap', includeWorkspace: false });
     await vm1.restoreSnapshot(snap.id);
+    await vm1.flushBackgroundCleanups();
+    const restoredSlotName = vm1.getActiveContainerName();
 
     // 2. Simulate Hub restart with unchanged config -> restart() stays in-place (stop + start, no delete/run)
     calls.length = 0;
     const vmSame = createAppleDriver();
+    assert.equal(vmSame.getActiveContainerName(), restoredSlotName);
     await vmSame.restart();
-    assert.ok(calls.some((c) => c[0] === 'start' && c[1] === vmSame.vmName));
+    assert.ok(calls.some((c) => c[0] === 'start' && c[1] === restoredSlotName));
     assert.equal(calls.some((c) => c[0] === 'delete'), false);
     assert.equal(calls.some((c) => c[0] === 'run'), false);
 
@@ -990,7 +993,7 @@ test('BaseOciContainerVmDriver: restart() reconciles non-quota config drift (lin
       ],
     });
     await vmLinkedDrift.restart();
-    assert.ok(calls.some((c) => c.join(' ') === `delete --force ${vmLinkedDrift.vmName}`));
+    assert.ok(calls.some((c) => c.join(' ') === `delete --force ${restoredSlotName}`));
     const linkedRun = calls.find((c) => c[0] === 'run');
     assert.ok(linkedRun, 'linked folder drift must recreate container on restart()');
     assert.ok(
