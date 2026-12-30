@@ -161,7 +161,7 @@ function applyWindowsOwnerOnlyAcl(
 
   const args = [targetPath, '/inheritance:r', '/grant:r', `*${WINDOWS_SYSTEM_SID}${permSuffix}`];
   if (userSid !== WINDOWS_SYSTEM_SID) {
-    args.push(`*${userSid}${permSuffix}`);
+    args.push('/grant:r', `*${userSid}${permSuffix}`);
   }
 
   execFn(icaclsBin, args, {

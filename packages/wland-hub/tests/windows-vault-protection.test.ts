@@ -94,6 +94,34 @@ function createSimulatedWin32Runtime(options: {
     }
     if (lowerFile.endsWith('icacls.exe')) {
       icaclsCalls.push(record);
+      const icaclsArgs = record.args;
+      if (icaclsArgs.length < 2 || !icaclsArgs[0]) {
+        throw Object.assign(new Error('Invalid parameter'), {
+          status: 87,
+          stderr: 'Invalid parameter',
+        });
+      }
+      for (let i = 1; i < icaclsArgs.length; i += 1) {
+        const arg = icaclsArgs[i]!;
+        if (arg === '/inheritance:r') {
+          continue;
+        }
+        if (arg === '/grant:r') {
+          const grantSpec = icaclsArgs[i + 1];
+          if (!grantSpec || !/^\*S-1-\d+(?:-\d+)+:.+/.test(grantSpec)) {
+            throw Object.assign(new Error(`Invalid parameter "${grantSpec ?? ''}"`), {
+              status: 87,
+              stderr: `Invalid parameter "${grantSpec ?? ''}"`,
+            });
+          }
+          i += 1;
+          continue;
+        }
+        throw Object.assign(new Error(`Invalid parameter "${arg}"`), {
+          status: 87,
+          stderr: `Invalid parameter "${arg}"`,
+        });
+      }
       return 'Successfully processed 1 files; Failed processing 0 files\r\n';
     }
     if (lowerFile.endsWith('powershell.exe')) {
@@ -181,7 +209,8 @@ test('Windows DPAPI subprocess helper uses CRYPTPROTECT_UI_FORBIDDEN, stdin-only
   assert.equal(powershellCalls[1]!.options?.input, sealed.toString('base64'));
 });
 
-test('NTFS ACL helper resolves non-English user SID via whoami.exe and applies owner-only icacls grants', () => {
+test('NTFS ACL helper resolves non-English user SID via whoami.exe and applies owner-only icacls grants', (t) => {
+  const warnMock = t.mock.method(console, 'warn', () => {});
   const { runtime, icaclsCalls } = createSimulatedWin32Runtime();
   const root = mkdtempSync(join(tmpdir(), 'hi0-win-acl-'));
   const filePath = join(root, 'secret.key');
@@ -199,6 +228,7 @@ test('NTFS ACL helper resolves non-English user SID via whoami.exe and applies o
       '/inheritance:r',
       '/grant:r',
       '*S-1-5-18:(OI)(CI)F',
+      '/grant:r',
       `*${TEST_USER_SID}:(OI)(CI)F`,
     ]);
     assert.equal(icaclsCalls[0]!.options?.windowsHide, true);
@@ -209,6 +239,7 @@ test('NTFS ACL helper resolves non-English user SID via whoami.exe and applies o
       '/inheritance:r',
       '/grant:r',
       '*S-1-5-18:F',
+      '/grant:r',
       `*${TEST_USER_SID}:F`,
     ]);
 
@@ -221,6 +252,22 @@ test('NTFS ACL helper resolves non-English user SID via whoami.exe and applies o
       '/grant:r',
       '*S-1-5-18:F',
     ]);
+
+    // Valid icacls invocations must not trigger fallback warnings
+    assert.equal(warnMock.mock.callCount(), 0);
+
+    // Simulated icacls.exe rejects bare SID grants without a preceding /grant:r flag (ERROR_INVALID_PARAMETER = 87)
+    assert.throws(
+      () =>
+        runtime.execFileSync!('C:\\Windows\\System32\\icacls.exe', [
+          filePath,
+          '/inheritance:r',
+          '/grant:r',
+          '*S-1-5-18:F',
+          `*${TEST_USER_SID}:F`,
+        ]),
+      (err: unknown) => (err as { status?: unknown }).status === 87,
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
