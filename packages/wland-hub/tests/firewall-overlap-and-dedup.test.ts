@@ -63,6 +63,10 @@ test('waitForGuestReadyUnlocked overlaps applyNetworkEgressPolicy with health po
   const firewallPushGate = new Promise<void>((resolve) => {
     releaseFirewallPush = resolve;
   });
+  let signalWaylandReadyPolled!: () => void;
+  const waylandReadyPolled = new Promise<void>((resolve) => {
+    signalWaylandReadyPolled = resolve;
+  });
 
   class OverlappedPushDriver extends AppleContainerVmDriver {
     override async ensureSystemStarted(): Promise<void> {}
@@ -77,6 +81,7 @@ test('waitForGuestReadyUnlocked overlaps applyNetworkEgressPolicy with health po
       if (healthPolls < 3) {
         return null;
       }
+      signalWaylandReadyPolled();
       return {
         waylandReady: true,
         firewallActive: false,
@@ -118,7 +123,8 @@ test('waitForGuestReadyUnlocked overlaps applyNetworkEgressPolicy with health po
       settled = true;
     });
 
-    // Wait a tick so health polling reaches waylandReady while firewall push is still in flight
+    // Wait until health polling reaches waylandReady while firewall push is still in flight
+    await waylandReadyPolled;
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(events[0], 'fw:start', 'firewall push must start before/alongside first health poll');
     assert.ok(events.includes('health:3'), 'health polling must progress concurrently while firewall push is in flight');
@@ -639,6 +645,11 @@ test('waitForGuestReadyUnlocked aborts sleepFirewallRetry immediately on wayland
     releaseHealth = resolve;
   });
 
+  let signalHealthDone!: () => void;
+  const healthDone = new Promise<void>((resolve) => {
+    signalHealthDone = resolve;
+  });
+
   let releaseSecondAttempt!: () => void;
   const secondAttemptGate = new Promise<void>((resolve) => {
     releaseSecondAttempt = resolve;
@@ -670,6 +681,7 @@ test('waitForGuestReadyUnlocked aborts sleepFirewallRetry immediately on wayland
       events.push('health:start');
       await healthGate;
       events.push('health:done');
+      signalHealthDone();
       return {
         waylandReady: true,
         firewallActive: false,
@@ -740,6 +752,7 @@ test('waitForGuestReadyUnlocked aborts sleepFirewallRetry immediately on wayland
     // Even after fetchGuestHealth() resolves, waitForGuestReadyUnlocked must still
     // block until activeFirewallPush.promise settles.
     releaseHealth();
+    await healthDone;
     await new Promise((r) => setTimeout(r, 20));
     assert.ok(events.includes('health:done'));
     assert.equal(
