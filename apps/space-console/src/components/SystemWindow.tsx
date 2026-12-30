@@ -8,9 +8,30 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react';
-import { Maximize2, Minimize2, Minus, X } from 'lucide-react';
+import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  Maximize2,
+  Minimize2,
+  Minus,
+  MoreHorizontal,
+  MoveHorizontal,
+  MoveVertical,
+  PanelLeft,
+  PanelRight,
+  Square,
+  X,
+} from 'lucide-react';
 import { useI18n } from '../i18n';
-import { ChromeButton } from '../ui';
+import {
+  WINDOW_NUDGE_STEP,
+  WINDOW_RESIZE_STEP,
+  WINDOW_SIZE_PRESETS,
+  type WindowSizePreset,
+} from '../lib/window-actions';
+import { ChromeButton, DropdownMenu, ToggleButton, useLiveAnnouncer } from '../ui';
 import './system-window.css';
 
 export interface SystemWindowRect {
@@ -212,6 +233,102 @@ export function clampSystemWindowRect(
   return { x, y, width, height };
 }
 
+export function computeSnappedSystemWindowRect(
+  side: 'left' | 'right' | 'center',
+  workArea: SystemWindowWorkArea,
+  minWidth: number,
+  minHeight: number,
+  currentRect?: SystemWindowRect,
+): SystemWindowRect {
+  const effectiveMinW = Math.min(minWidth, workArea.width);
+  const effectiveMinH = Math.min(minHeight, workArea.height);
+  if (side === 'left' || side === 'right') {
+    const gap = Math.min(12, Math.max(0, workArea.width - 2));
+    const halfWidth = Math.floor((workArea.width - gap) / 2);
+    const width = Math.max(effectiveMinW, Math.min(halfWidth, workArea.width));
+    const x = side === 'left' ? workArea.x : workArea.x + workArea.width - width;
+    return clampSystemWindowRect(
+      { x, y: workArea.y, width, height: workArea.height },
+      workArea,
+      minWidth,
+      minHeight,
+    );
+  }
+
+  const targetW = currentRect
+    ? currentRect.width
+    : Math.max(effectiveMinW, Math.round(workArea.width * 0.72));
+  const targetH = currentRect
+    ? currentRect.height
+    : Math.max(effectiveMinH, Math.round(workArea.height * 0.86));
+  const width = Math.max(effectiveMinW, Math.min(targetW, workArea.width));
+  const height = Math.max(effectiveMinH, Math.min(targetH, workArea.height));
+  const x = workArea.x + Math.round((workArea.width - width) / 2);
+  const y = workArea.y + Math.round((workArea.height - height) / 2);
+  return clampSystemWindowRect({ x, y, width, height }, workArea, minWidth, minHeight);
+}
+
+export function computeNudgedSystemWindowRect(
+  rect: SystemWindowRect,
+  dx: number,
+  dy: number,
+  workArea: SystemWindowWorkArea,
+  minWidth: number,
+  minHeight: number,
+): SystemWindowRect {
+  return clampSystemWindowRect(
+    {
+      ...rect,
+      x: rect.x + dx,
+      y: rect.y + dy,
+    },
+    workArea,
+    minWidth,
+    minHeight,
+  );
+}
+
+export function computeResizedSystemWindowRect(
+  rect: SystemWindowRect,
+  dw: number,
+  dh: number,
+  workArea: SystemWindowWorkArea,
+  minWidth: number,
+  minHeight: number,
+): SystemWindowRect {
+  return clampSystemWindowRect(
+    {
+      ...rect,
+      width: rect.width + dw,
+      height: rect.height + dh,
+    },
+    workArea,
+    minWidth,
+    minHeight,
+  );
+}
+
+export function computePresetSystemWindowRect(
+  rect: SystemWindowRect,
+  preset: WindowSizePreset,
+  workArea: SystemWindowWorkArea,
+  minWidth: number,
+  minHeight: number,
+): SystemWindowRect {
+  const target = WINDOW_SIZE_PRESETS[preset];
+  return clampSystemWindowRect(
+    {
+      x: rect.x,
+      y: rect.y,
+      width: target.width,
+      height: target.height,
+    },
+    workArea,
+    minWidth,
+    minHeight,
+  );
+}
+
 export function SystemWindow({
   windowId,
   open,
@@ -242,8 +359,10 @@ export function SystemWindow({
   children,
 }: SystemWindowProps) {
   const { t } = useI18n();
+  const { announce } = useLiveAnnouncer();
   const [maximized, setMaximized] = useState(false);
   const [interacting, setInteracting] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [rect, setRect] = useState<SystemWindowRect>(() => {
     const workArea = computeSystemWindowWorkArea({ companionOpen, companionSide });
     const saved = persistedRects.get(windowId);
@@ -263,11 +382,23 @@ export function SystemWindow({
   const rectRef = useRef(rect);
   rectRef.current = rect;
 
+  const maximizedRef = useRef(maximized);
+  maximizedRef.current = maximized;
+
   const winRef = useRef<HTMLElement | null>(null);
+  const menuTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const skipTriggerFocusRestoreRef = useRef(false);
   const prevOpenRef = useRef(false);
   const prevCompanionOpenRef = useRef(companionOpen);
   const preCompanionRectRef = useRef<SystemWindowRect | null>(null);
   const previousActiveRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      setMenuOpen(false);
+      skipTriggerFocusRestoreRef.current = false;
+    }
+  }, [open]);
 
   // Track live open SystemWindow z-order so Escape always dismisses the topmost window first.
   useEffect(() => {
@@ -381,8 +512,112 @@ export function SystemWindow({
   const handleToggleMaximize = useCallback(() => {
     if (!maximizable) return;
     onFocus?.();
-    setMaximized((prev) => !prev);
-  }, [maximizable, onFocus]);
+    const nextMaximized = !maximizedRef.current;
+    maximizedRef.current = nextMaximized;
+    setMaximized(nextMaximized);
+    announce(
+      `${title}: ${nextMaximized ? t('stage.window.maximize') : t('stage.window.restore')}`,
+      {
+        politeness: 'polite',
+        dedupeKey: `syswin:${windowId}:maximize`,
+      },
+    );
+  }, [announce, maximizable, onFocus, t, title, windowId]);
+
+  const handleSnap = useCallback(
+    (side: 'left' | 'right' | 'center') => {
+      onFocus?.();
+      const workArea = computeSystemWindowWorkArea({ companionOpen, companionSide });
+      const next = computeSnappedSystemWindowRect(side, workArea, minWidth, minHeight, rectRef.current);
+      maximizedRef.current = false;
+      setMaximized(false);
+      rectRef.current = next;
+      setRect(next);
+      persistedRects.set(windowId, next);
+      const actionLabel =
+        side === 'left'
+          ? t('stage.window.snapLeft')
+          : side === 'right'
+            ? t('stage.window.snapRight')
+            : t('stage.window.center');
+      announce(`${title}: ${actionLabel}`, {
+        politeness: 'polite',
+        dedupeKey: `syswin:${windowId}:geometry`,
+      });
+    },
+    [announce, companionOpen, companionSide, minHeight, minWidth, onFocus, t, title, windowId],
+  );
+
+  const handleNudge = useCallback(
+    (dx: number, dy: number, label: string) => {
+      if (maximizedRef.current) return;
+      onFocus?.();
+      const workArea = computeSystemWindowWorkArea({ companionOpen, companionSide });
+      const next = computeNudgedSystemWindowRect(
+        rectRef.current,
+        dx,
+        dy,
+        workArea,
+        minWidth,
+        minHeight,
+      );
+      rectRef.current = next;
+      setRect(next);
+      persistedRects.set(windowId, next);
+      announce(`${title}: ${label}`, {
+        politeness: 'polite',
+        dedupeKey: `syswin:${windowId}:geometry`,
+      });
+    },
+    [announce, companionOpen, companionSide, minHeight, minWidth, onFocus, title, windowId],
+  );
+
+  const handleResizeStep = useCallback(
+    (dw: number, dh: number, label: string) => {
+      if (maximizedRef.current) return;
+      onFocus?.();
+      const workArea = computeSystemWindowWorkArea({ companionOpen, companionSide });
+      const next = computeResizedSystemWindowRect(
+        rectRef.current,
+        dw,
+        dh,
+        workArea,
+        minWidth,
+        minHeight,
+      );
+      rectRef.current = next;
+      setRect(next);
+      persistedRects.set(windowId, next);
+      announce(`${title}: ${label} (${next.width}×${next.height})`, {
+        politeness: 'polite',
+        dedupeKey: `syswin:${windowId}:geometry`,
+      });
+    },
+    [announce, companionOpen, companionSide, minHeight, minWidth, onFocus, title, windowId],
+  );
+
+  const handleResizePreset = useCallback(
+    (preset: WindowSizePreset, label: string) => {
+      if (maximizedRef.current) return;
+      onFocus?.();
+      const workArea = computeSystemWindowWorkArea({ companionOpen, companionSide });
+      const next = computePresetSystemWindowRect(
+        rectRef.current,
+        preset,
+        workArea,
+        minWidth,
+        minHeight,
+      );
+      rectRef.current = next;
+      setRect(next);
+      persistedRects.set(windowId, next);
+      announce(`${title}: ${label} (${next.width}×${next.height})`, {
+        politeness: 'polite',
+        dedupeKey: `syswin:${windowId}:geometry`,
+      });
+    },
+    [announce, companionOpen, companionSide, minHeight, minWidth, onFocus, title, windowId],
+  );
 
   const handleTitlebarPointerDown = useCallback(
     (ev: ReactPointerEvent<HTMLElement>) => {
@@ -547,6 +782,231 @@ export function SystemWindow({
     zIndex,
   };
 
+  const actionsMenuContent = (
+    <DropdownMenu.Content
+      className="hi0-syswin__menu arc-ui"
+      aria-label={t('stage.window.actionsMenuAria')}
+      side="bottom"
+      align="end"
+      sideOffset={6}
+      collisionPadding={10}
+      onPointerDown={(ev) => ev.stopPropagation()}
+      onCloseAutoFocus={(ev) => {
+        if (skipTriggerFocusRestoreRef.current) {
+          skipTriggerFocusRestoreRef.current = false;
+          return;
+        }
+        ev.preventDefault();
+        menuTriggerRef.current?.focus({ preventScroll: true });
+      }}
+    >
+      <DropdownMenu.Item className="hi0-syswin__menu-item" onSelect={() => handleSnap('left')}>
+        <span className="hi0-syswin__menu-icon" aria-hidden="true">
+          <PanelLeft size={14} strokeWidth={1.9} />
+        </span>
+        <span>{t('stage.window.snapLeft')}</span>
+      </DropdownMenu.Item>
+      <DropdownMenu.Item className="hi0-syswin__menu-item" onSelect={() => handleSnap('right')}>
+        <span className="hi0-syswin__menu-icon" aria-hidden="true">
+          <PanelRight size={14} strokeWidth={1.9} />
+        </span>
+        <span>{t('stage.window.snapRight')}</span>
+      </DropdownMenu.Item>
+      <DropdownMenu.Item className="hi0-syswin__menu-item" onSelect={() => handleSnap('center')}>
+        <span className="hi0-syswin__menu-icon" aria-hidden="true">
+          <Square size={14} strokeWidth={1.9} />
+        </span>
+        <span>{t('stage.window.center')}</span>
+      </DropdownMenu.Item>
+
+      <DropdownMenu.Separator className="hi0-syswin__menu-sep" />
+
+      <DropdownMenu.Item
+        className="hi0-syswin__menu-item"
+        disabled={maximized}
+        onSelect={(ev) => {
+          ev.preventDefault();
+          handleNudge(-WINDOW_NUDGE_STEP, 0, t('stage.window.moveLeft'));
+        }}
+      >
+        <span className="hi0-syswin__menu-icon" aria-hidden="true">
+          <ArrowLeft size={14} strokeWidth={1.9} />
+        </span>
+        <span>{t('stage.window.moveLeft')}</span>
+      </DropdownMenu.Item>
+      <DropdownMenu.Item
+        className="hi0-syswin__menu-item"
+        disabled={maximized}
+        onSelect={(ev) => {
+          ev.preventDefault();
+          handleNudge(WINDOW_NUDGE_STEP, 0, t('stage.window.moveRight'));
+        }}
+      >
+        <span className="hi0-syswin__menu-icon" aria-hidden="true">
+          <ArrowRight size={14} strokeWidth={1.9} />
+        </span>
+        <span>{t('stage.window.moveRight')}</span>
+      </DropdownMenu.Item>
+      <DropdownMenu.Item
+        className="hi0-syswin__menu-item"
+        disabled={maximized}
+        onSelect={(ev) => {
+          ev.preventDefault();
+          handleNudge(0, -WINDOW_NUDGE_STEP, t('stage.window.moveUp'));
+        }}
+      >
+        <span className="hi0-syswin__menu-icon" aria-hidden="true">
+          <ArrowUp size={14} strokeWidth={1.9} />
+        </span>
+        <span>{t('stage.window.moveUp')}</span>
+      </DropdownMenu.Item>
+      <DropdownMenu.Item
+        className="hi0-syswin__menu-item"
+        disabled={maximized}
+        onSelect={(ev) => {
+          ev.preventDefault();
+          handleNudge(0, WINDOW_NUDGE_STEP, t('stage.window.moveDown'));
+        }}
+      >
+        <span className="hi0-syswin__menu-icon" aria-hidden="true">
+          <ArrowDown size={14} strokeWidth={1.9} />
+        </span>
+        <span>{t('stage.window.moveDown')}</span>
+      </DropdownMenu.Item>
+
+      <DropdownMenu.Separator className="hi0-syswin__menu-sep" />
+
+      <DropdownMenu.Item
+        className="hi0-syswin__menu-item"
+        disabled={maximized}
+        onSelect={(ev) => {
+          ev.preventDefault();
+          handleResizeStep(WINDOW_RESIZE_STEP, 0, t('stage.window.wider'));
+        }}
+      >
+        <span className="hi0-syswin__menu-icon" aria-hidden="true">
+          <MoveHorizontal size={14} strokeWidth={1.9} />
+        </span>
+        <span>{t('stage.window.wider')}</span>
+      </DropdownMenu.Item>
+      <DropdownMenu.Item
+        className="hi0-syswin__menu-item"
+        disabled={maximized}
+        onSelect={(ev) => {
+          ev.preventDefault();
+          handleResizeStep(-WINDOW_RESIZE_STEP, 0, t('stage.window.narrower'));
+        }}
+      >
+        <span className="hi0-syswin__menu-icon" aria-hidden="true">
+          <MoveHorizontal size={14} strokeWidth={1.9} />
+        </span>
+        <span>{t('stage.window.narrower')}</span>
+      </DropdownMenu.Item>
+      <DropdownMenu.Item
+        className="hi0-syswin__menu-item"
+        disabled={maximized}
+        onSelect={(ev) => {
+          ev.preventDefault();
+          handleResizeStep(0, WINDOW_RESIZE_STEP, t('stage.window.taller'));
+        }}
+      >
+        <span className="hi0-syswin__menu-icon" aria-hidden="true">
+          <MoveVertical size={14} strokeWidth={1.9} />
+        </span>
+        <span>{t('stage.window.taller')}</span>
+      </DropdownMenu.Item>
+      <DropdownMenu.Item
+        className="hi0-syswin__menu-item"
+        disabled={maximized}
+        onSelect={(ev) => {
+          ev.preventDefault();
+          handleResizeStep(0, -WINDOW_RESIZE_STEP, t('stage.window.shorter'));
+        }}
+      >
+        <span className="hi0-syswin__menu-icon" aria-hidden="true">
+          <MoveVertical size={14} strokeWidth={1.9} />
+        </span>
+        <span>{t('stage.window.shorter')}</span>
+      </DropdownMenu.Item>
+
+      <DropdownMenu.Separator className="hi0-syswin__menu-sep" />
+
+      <DropdownMenu.Item
+        className="hi0-syswin__menu-item"
+        disabled={maximized}
+        onSelect={() => handleResizePreset('compact', t('stage.window.sizeCompact'))}
+      >
+        <span className="hi0-syswin__menu-icon" aria-hidden="true">
+          <Square size={14} strokeWidth={1.9} />
+        </span>
+        <span>{t('stage.window.sizeCompact')}</span>
+      </DropdownMenu.Item>
+      <DropdownMenu.Item
+        className="hi0-syswin__menu-item"
+        disabled={maximized}
+        onSelect={() => handleResizePreset('medium', t('stage.window.sizeMedium'))}
+      >
+        <span className="hi0-syswin__menu-icon" aria-hidden="true">
+          <Square size={14} strokeWidth={1.9} />
+        </span>
+        <span>{t('stage.window.sizeMedium')}</span>
+      </DropdownMenu.Item>
+      <DropdownMenu.Item
+        className="hi0-syswin__menu-item"
+        disabled={maximized}
+        onSelect={() => handleResizePreset('large', t('stage.window.sizeLarge'))}
+      >
+        <span className="hi0-syswin__menu-icon" aria-hidden="true">
+          <Maximize2 size={14} strokeWidth={1.9} />
+        </span>
+        <span>{t('stage.window.sizeLarge')}</span>
+      </DropdownMenu.Item>
+
+      <DropdownMenu.Separator className="hi0-syswin__menu-sep" />
+
+      {maximizable ? (
+        <DropdownMenu.Item className="hi0-syswin__menu-item" onSelect={handleToggleMaximize}>
+          <span className="hi0-syswin__menu-icon" aria-hidden="true">
+            {maximized ? (
+              <Minimize2 size={14} strokeWidth={1.9} />
+            ) : (
+              <Maximize2 size={14} strokeWidth={1.9} />
+            )}
+          </span>
+          <span>{maximized ? t('stage.window.restore') : t('stage.window.maximize')}</span>
+        </DropdownMenu.Item>
+      ) : null}
+
+      {onMinimize ? (
+        <DropdownMenu.Item
+          className="hi0-syswin__menu-item"
+          onSelect={() => {
+            skipTriggerFocusRestoreRef.current = true;
+            onMinimize();
+          }}
+        >
+          <span className="hi0-syswin__menu-icon" aria-hidden="true">
+            <Minus size={14} strokeWidth={2} />
+          </span>
+          <span>{t('stage.window.minimize')}</span>
+        </DropdownMenu.Item>
+      ) : null}
+
+      <DropdownMenu.Item
+        className="hi0-syswin__menu-item hi0-syswin__menu-item--danger"
+        onSelect={() => {
+          skipTriggerFocusRestoreRef.current = true;
+          onClose();
+        }}
+      >
+        <span className="hi0-syswin__menu-icon" aria-hidden="true">
+          <X size={14} strokeWidth={2} />
+        </span>
+        <span>{t('common.close')}</span>
+      </DropdownMenu.Item>
+    </DropdownMenu.Content>
+  );
+
   return (
     <section
       ref={winRef}
@@ -591,6 +1051,35 @@ export function SystemWindow({
           {headerActions ? <div className="hi0-syswin__actions">{headerActions}</div> : null}
 
           <div className="hi0-syswin__controls">
+            <DropdownMenu.Root
+              open={menuOpen}
+              onOpenChange={(nextOpen) => {
+                if (nextOpen) {
+                  onFocus?.();
+                }
+                setMenuOpen(nextOpen);
+              }}
+              modal={false}
+            >
+              <DropdownMenu.Trigger asChild>
+                <ChromeButton
+                  ref={menuTriggerRef}
+                  type="button"
+                  className="hi0-syswin__ctrl hi0-syswin__ctrl--menu"
+                  aria-label={t('stage.window.actionsMenuAria')}
+                  title={t('stage.window.actionsMenuAria')}
+                  onPointerDown={(ev) => ev.stopPropagation()}
+                >
+                  <MoreHorizontal size={13} strokeWidth={2} aria-hidden="true" />
+                </ChromeButton>
+              </DropdownMenu.Trigger>
+              {typeof document === 'undefined' ? (
+                actionsMenuContent
+              ) : (
+                <DropdownMenu.Portal>{actionsMenuContent}</DropdownMenu.Portal>
+              )}
+            </DropdownMenu.Root>
+
             {onMinimize ? (
               <ChromeButton
                 type="button"
@@ -604,11 +1093,11 @@ export function SystemWindow({
             ) : null}
 
             {maximizable ? (
-              <ChromeButton
-                type="button"
+              <ToggleButton
+                pressed={maximized}
                 className="hi0-syswin__ctrl"
-                aria-label={t('stage.window.maximizeToggle')}
-                title={t('stage.window.maximizeToggle')}
+                aria-label={t('stage.window.maximize')}
+                title={t('stage.window.maximize')}
                 onClick={handleToggleMaximize}
               >
                 {maximized ? (
@@ -616,7 +1105,7 @@ export function SystemWindow({
                 ) : (
                   <Maximize2 size={12.5} strokeWidth={1.9} aria-hidden="true" />
                 )}
-              </ChromeButton>
+              </ToggleButton>
             ) : null}
 
             <ChromeButton

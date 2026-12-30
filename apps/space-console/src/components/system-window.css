@@ -146,7 +146,8 @@
     transform var(--duration-fast, 120ms) var(--ease-standard);
 }
 
-.hi0-syswin__ctrl:hover {
+.hi0-syswin__ctrl:hover,
+.hi0-syswin__ctrl--menu[data-state='open'] {
   background: var(--hi0-control-hover);
   color: var(--hi0-ink-strong);
 }
@@ -163,6 +164,85 @@
 .hi0-syswin__ctrl:focus-visible {
   outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--hi0-accent));
   outline-offset: 1px;
+}
+
+.hi0-syswin__menu {
+  z-index: var(--z-overlay-popover-portal, 6100);
+  min-width: 212px;
+  max-height: min(var(--radix-dropdown-menu-content-available-height, 82vh), 82vh);
+  overflow-y: auto;
+  padding: 5px;
+  border-radius: var(--radius-md);
+  background: var(--hi0-card);
+  border: 1px solid var(--hi0-border-strong);
+  box-shadow: var(--hi0-shadow-float);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-family: var(--font-ui);
+}
+
+.hi0-syswin__menu-item {
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--hi0-ink);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 520;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  text-align: left;
+  cursor: pointer;
+  user-select: none;
+  box-sizing: border-box;
+  transition:
+    background-color var(--duration-fast, 120ms) var(--ease-standard),
+    color var(--duration-fast, 120ms) var(--ease-standard);
+}
+
+.hi0-syswin__menu-item:hover:not(:disabled):not([data-disabled]),
+.hi0-syswin__menu-item[data-highlighted]:not([data-disabled]),
+.hi0-syswin__menu-item:focus-visible {
+  background: var(--hi0-control-hover);
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-syswin__menu-item[data-disabled] {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.hi0-syswin__menu-item--danger {
+  color: var(--hi0-danger);
+}
+
+.hi0-syswin__menu-item--danger .hi0-syswin__menu-icon {
+  color: var(--hi0-danger);
+}
+
+.hi0-syswin__menu-item--danger:hover:not(:disabled):not([data-disabled]),
+.hi0-syswin__menu-item--danger[data-highlighted]:not([data-disabled]) {
+  background: color-mix(in srgb, var(--hi0-danger) 12%, transparent);
+  color: var(--hi0-danger);
+}
+
+.hi0-syswin__menu-icon {
+  width: 16px;
+  display: inline-grid;
+  place-items: center;
+  color: var(--hi0-ink-secondary);
+  flex-shrink: 0;
+}
+
+.hi0-syswin__menu-sep {
+  border: 0;
+  border-top: 1px solid var(--hi0-border);
+  margin: 4px 6px;
 }
 
 .hi0-syswin__body {
