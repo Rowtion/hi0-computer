@@ -22,9 +22,9 @@ Notes:
 
 ## Container Python Checks (`container/`)
 
-The guest runtime and tests under `container/` target Python 3.13 (matching `debian:trixie-slim` in `container/Containerfile`) and are configured in the root `pyproject.toml`.
+The guest runtime (including `container/firewall.py`) and tests under `container/` target Python 3.13 (matching `debian:trixie-slim` in `container/Containerfile`) and are configured in the root `pyproject.toml`.
 
-Run the full Python check suite (identical to CI) before pushing:
+Run the full Python check suite (identical to CI, covering `container/firewall.py` and all other Python modules under `container/`) before pushing:
 
 ```bash
 pnpm python:check

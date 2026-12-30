@@ -380,9 +380,9 @@ test('P0-1: Ed25519 manifest signing, CLI keygen/sign, and fail-closed verificat
   }
 });
 
-test('P0-3b: single-source firewall.sh loads cleanly and stays byte-for-byte identical between container/firewall.sh and dist/firewall.sh', () => {
-  const containerPath = join(import.meta.dirname, '..', '..', '..', 'container', 'firewall.sh');
-  const distPath = join(import.meta.dirname, '..', 'dist', 'firewall.sh');
+test('P0-3b: single-source firewall.py loads cleanly and stays byte-for-byte identical between container/firewall.py and dist/firewall.py', () => {
+  const containerPath = join(import.meta.dirname, '..', '..', '..', 'container', 'firewall.py');
+  const distPath = join(import.meta.dirname, '..', 'dist', 'firewall.py');
   const resolvedPath = resolveFirewallScriptPath();
   assert.ok(resolvedPath && existsSync(resolvedPath));
   const loaded = loadFirewallScript();
@@ -393,7 +393,7 @@ test('P0-3b: single-source firewall.sh loads cleanly and stays byte-for-byte ide
   }
 });
 
-test('P0-3e: applyNetworkEgressPolicy pipes single-source firewall.sh over stdin to /bin/sh -s with JSON payload', async () => {
+test('P0-3e: applyNetworkEgressPolicy pipes single-source firewall.py over stdin to python3 -I - with JSON payload', async () => {
   const baseDir = makeTmpDir('hi0-egress-stdin-');
   const observedSpecs: Array<{
     args: readonly string[];
@@ -454,7 +454,7 @@ test('P0-3e: applyNetworkEgressPolicy pipes single-source firewall.sh over stdin
     assert.equal(status.applyMethod, 'restore');
     assert.equal(observedSpecs.length, 1);
     const call = observedSpecs[0]!;
-    assert.deepEqual(call.args.slice(0, 3), ['/bin/sh', '-s', '--']);
+    assert.deepEqual(call.args.slice(0, 3), ['python3', '-I', '-']);
     assert.ok(call.args.every((arg) => arg.length < 4096), 'argv must never carry the full firewall script');
     assert.equal(call.stdin, loadFirewallScript());
   } finally {

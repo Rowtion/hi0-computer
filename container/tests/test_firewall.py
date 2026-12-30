@@ -13,32 +13,17 @@ from unittest import mock
 
 CONTAINER_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 FIREWALL_SH = os.path.join(CONTAINER_DIR, "firewall.sh")
-
-
-def _extract_firewall_python() -> str:
-    with open(FIREWALL_SH, encoding="utf-8") as f:
-        text = f.read()
-    marker = "<<'PY'\n"
-    start = text.index(marker) + len(marker)
-    end = text.rindex("\nPY")
-    return text[start:end] + "\n"
+FIREWALL_PY = os.path.join(CONTAINER_DIR, "firewall.py")
 
 
 def _load_firewall_module(
     env_overrides: dict[str, str] | None = None,
 ) -> types.ModuleType:
-    code = _extract_firewall_python()
-    with tempfile.TemporaryDirectory() as tmp:
-        script_path = os.path.join(tmp, "hi0_firewall_embedded.py")
-        with open(script_path, "w", encoding="utf-8") as f:
-            f.write(code)
-        spec = importlib.util.spec_from_file_location(
-            "hi0_firewall_embedded", script_path
-        )
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        with mock.patch.dict(os.environ, env_overrides or {}, clear=False):
-            spec.loader.exec_module(mod)
+    spec = importlib.util.spec_from_file_location("hi0_firewall", FIREWALL_PY)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    with mock.patch.dict(os.environ, env_overrides or {}, clear=False):
+        spec.loader.exec_module(mod)
     return mod
 
 
@@ -221,6 +206,10 @@ class TestFirewallHardening(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         with open(FIREWALL_SH, encoding="utf-8") as f:
+            wrapper_src = f.read()
+        self.assertIn("/usr/local/lib/hi0/firewall.py", wrapper_src)
+        self.assertIn("python3 -I", wrapper_src)
+        with open(FIREWALL_PY, encoding="utf-8") as f:
             src = f.read()
         self.assertNotIn("getaddrinfo", src)
         self.assertNotIn("HI0_EGRESS_CACHE_FILE", src)
@@ -755,7 +744,7 @@ class TestFirewallHardening(unittest.TestCase):
             }
             payload = json.dumps({"mode": "none", "allowedDomains": []})
 
-            # 1. Direct execution from a directory containing shadow hashlib.py
+            # 1. Direct wrapper execution from a directory containing shadow hashlib.py
             direct = subprocess.run(
                 [FIREWALL_SH, payload],
                 check=False,
@@ -768,15 +757,15 @@ class TestFirewallHardening(unittest.TestCase):
             self.assertEqual(direct.returncode, 0, direct.stderr)
             self.assertFalse(
                 os.path.exists(canary_file),
-                "direct firewall.sh execution imported shadow hashlib.py",
+                "direct firewall.sh wrapper execution imported shadow hashlib.py",
             )
             self.assertTrue(os.path.isfile(status_file))
 
-            # 2. Piped execution (/bin/sh -s -- <payload>) from a directory containing shadow hashlib.py
-            with open(FIREWALL_SH, encoding="utf-8") as f:
+            # 2. Piped execution (python3 -I - <payload>) from a directory containing shadow hashlib.py
+            with open(FIREWALL_PY, encoding="utf-8") as f:
                 script_text = f.read()
             piped = subprocess.run(
-                ["/bin/sh", "-s", "--", payload],
+                ["python3", "-I", "-", payload],
                 check=False,
                 input=script_text,
                 cwd=shadow_dir,
@@ -788,7 +777,7 @@ class TestFirewallHardening(unittest.TestCase):
             self.assertEqual(piped.returncode, 0, piped.stderr)
             self.assertFalse(
                 os.path.exists(canary_file),
-                "piped firewall.sh execution imported shadow hashlib.py",
+                "piped firewall.py execution imported shadow hashlib.py",
             )
             with open(status_file, encoding="utf-8") as f:
                 st = json.load(f)

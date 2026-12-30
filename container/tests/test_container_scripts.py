@@ -22,7 +22,7 @@ from hi0_guest import boot_setup
 CONTAINERFILE = os.path.join(CONTAINER_DIR, "Containerfile")
 ENTRYPOINT_SH = os.path.join(CONTAINER_DIR, "entrypoint.sh")
 BOOT_SETUP_PY = os.path.join(CONTAINER_DIR, "hi0_guest", "boot_setup.py")
-FIREWALL_SH = os.path.join(CONTAINER_DIR, "firewall.sh")
+FIREWALL_PY = os.path.join(CONTAINER_DIR, "firewall.py")
 PROFILE_SH = os.path.join(CONTAINER_DIR, "configs", "hi0-profile.sh")
 GTK3_INI = os.path.join(CONTAINER_DIR, "configs", "gtk-settings.ini")
 GTK4_INI = os.path.join(CONTAINER_DIR, "configs", "gtk-4.0-settings.ini")
@@ -203,7 +203,9 @@ class TestContainerScriptsHardening(unittest.TestCase):
 
         # Required runtime files still copied, hi0-app linked, bookmarks seeded, and bytecode precompiled
         self.assertIn("'file:///host Host Workspace'", content)
-        copy_scripts = "COPY guest_launcher.py hi0_app.py /usr/local/lib/hi0/"
+        copy_scripts = (
+            "COPY guest_launcher.py hi0_app.py firewall.py /usr/local/lib/hi0/"
+        )
         copy_pkg = "COPY hi0_guest /usr/local/lib/hi0/hi0_guest"
         compile_cmd = "python3 -m compileall -q /usr/local/lib/hi0"
         self.assertIn(copy_scripts, content)
@@ -339,7 +341,7 @@ class TestContainerScriptsHardening(unittest.TestCase):
             text = f.read()
         with open(BOOT_SETUP_PY, encoding="utf-8") as f:
             boot_text = f.read()
-        with open(FIREWALL_SH, encoding="utf-8") as f:
+        with open(FIREWALL_PY, encoding="utf-8") as f:
             fw_text = f.read()
 
         # Removed dead items
@@ -387,7 +389,7 @@ class TestContainerScriptsHardening(unittest.TestCase):
         self.assertIn("export PYTHONUSERBASE=/opt/hi0-apps/user/python", text)
         self.assertIn("/opt/hi0-apps/user/python/bin", text)
 
-        # Proxy propagation owned by firewall.sh and sourced in /run/hi0-gui-session.sh
+        # Proxy propagation owned by firewall.py and sourced in /run/hi0-gui-session.sh
         self.assertIn("/run/hi0-proxy.env", text)
         self.assertIn("HI0_EGRESS_PROXY_URL", fw_text)
         self.assertIn("/etc/environment", fw_text)
