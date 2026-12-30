@@ -1664,10 +1664,8 @@ test('Live captions strip <hidden> control tags and SpatialDeliverableCard rende
     dismissSpatialDeliverable,
     getSpatialDeliverable,
     getSpatialDeliverables,
-    getStashedDeliverableSnapshot,
     publishSpatialAppEvent,
     resetSpatialDeliverableForTest,
-    restoreStashedDeliverable,
     subscribeSpatialAppEvents,
     updateSpatialDeliverableSources,
     upsertSpatialDeliverableFromLiveOutput,
@@ -1941,7 +1939,7 @@ test('Live captions strip <hidden> control tags and SpatialDeliverableCard rende
     'Aborting one pending build must keep completed sibling cards intact',
   );
 
-  // Verify stashing a synthesizing card lets background generation update the stashed item silently
+  // Verify dismissing a synthesizing card keeps it dismissed even when a late completion update arrives
   resetSpatialDeliverableForTest();
   upsertSpatialDeliverableFromLiveOutput({
     outputId: 'iui_bg_xiangqi',
@@ -1952,7 +1950,6 @@ test('Live captions strip <hidden> control tags and SpatialDeliverableCard rende
   });
   dismissSpatialDeliverable('iui_bg_xiangqi');
   assert.equal(getSpatialDeliverable(), null);
-  const pulseBeforeDone = getStashedDeliverableSnapshot().pulseSeq;
   upsertSpatialDeliverableFromLiveOutput({
     outputId: 'iui_bg_xiangqi',
     kind: 'html',
@@ -1964,16 +1961,7 @@ test('Live captions strip <hidden> control tags and SpatialDeliverableCard rende
     savedOutputPath: '/workspace/out/xiangqi.html',
   });
   assert.equal(getSpatialDeliverable(), null, 'Completed background update must not pop over user workspace');
-  const stashedAfterDone = getStashedDeliverableSnapshot();
-  assert.ok(stashedAfterDone.pulseSeq > pulseBeforeDone, 'Completion must pulse stashed pill');
-  assert.equal(stashedAfterDone.item?.synthesizing, false);
-  assert.equal(
-    stashedAfterDone.item?.previewUrl,
-    'http://127.0.0.1:50641/preview/cafe1234/out/xiangqi.html',
-  );
-  const restored = restoreStashedDeliverable();
-  assert.equal(restored?.final, true);
-  assert.equal(restored?.previewUrl, 'http://127.0.0.1:50641/preview/cafe1234/out/xiangqi.html');
+  assert.equal(getSpatialDeliverables().length, 0);
 
   // Verify A2UI-style in-place refinement: re-synthesizing an existing outputId preserves current
   // rendered document seamlessly while streaming (no duplicate card and no flash-to-blank)
