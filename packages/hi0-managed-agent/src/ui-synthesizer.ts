@@ -811,7 +811,7 @@ const { spawn } = require('node:child_process');
 const { parentPort, workerData: cfg } = require('node:worker_threads');
 const standby = [], exiting = new Map(), activeRuns = new Map();
 let lastCheckoutAtMs = 0, pendingRefillTarget = 0, refillTimer = null;
-const isDisposed = () => Atomics.load(cfg.control, 0) !== 0;
+const isStale = (gen) => Atomics.load(cfg.control, 0) !== gen;
 function setChildRef(child, keepRef) {
   const fn = keepRef ? 'ref' : 'unref';
   child[fn](); child.stdin?.[fn]?.(); child.stdout?.[fn]?.(); child.stderr?.[fn]?.();
@@ -820,12 +820,12 @@ function killChild(child) {
   try { if (child.exitCode === null && child.signalCode === null && !child.killed) child.kill('SIGKILL'); } catch {}
   child.stdin?.destroy(); child.stdout?.destroy(); child.stderr?.destroy();
 }
-function spawnChild() {
+function spawnChild(gen) {
   const child = spawn(process.execPath, cfg.nodeArgs, { env: {}, stdio: ['pipe', 'pipe', 'pipe'] });
   const pid = child.pid;
-  if (isDisposed()) { killChild(child); return child; }
+  if (isStale(gen)) { killChild(child); return child; }
   if (typeof pid === 'number') {
-    parentPort.postMessage({ type: 'pid-add', pid });
+    parentPort.postMessage({ type: 'pid-add', pid, generation: gen });
     let removed = false;
     const onDone = () => { if (!removed) { removed = true; parentPort.postMessage({ type: 'pid-remove', pid }); } };
     child.once('exit', onDone); child.once('error', onDone);
@@ -842,10 +842,10 @@ function removeStandby(entry, kill) {
   if (idx >= 0) standby.splice(idx, 1);
   if (kill) killChild(entry.child);
 }
-function enqueueStandby() {
-  if (isDisposed() || standby.length >= cfg.maxSize) return;
-  const child = spawnChild();
-  if (isDisposed()) { killChild(child); return; }
+function enqueueStandby(gen) {
+  if (isStale(gen) || standby.length >= cfg.maxSize) return;
+  const child = spawnChild(gen);
+  if (isStale(gen)) { killChild(child); return; }
   let stderrBuf = '';
   const entry = {
     child, exited: false, ready: false,
@@ -874,8 +874,8 @@ function cancelRefill() {
   pendingRefillTarget = 0;
   if (refillTimer) { clearTimeout(refillTimer); refillTimer = null; }
 }
-function scheduleRefill(count, isBurst) {
-  if (isDisposed()) return;
+function scheduleRefill(count, isBurst, gen) {
+  if (isStale(gen)) return;
   const target = Math.min(Math.max(0, Math.floor(count)), cfg.maxSize);
   pendingRefillTarget = isBurst ? Math.max(pendingRefillTarget, target) : target;
   if (standby.length >= pendingRefillTarget) { cancelRefill(); return; }
@@ -883,9 +883,9 @@ function scheduleRefill(count, isBurst) {
   const scheduleNext = (delayMs) => {
     refillTimer = setTimeout(() => {
       refillTimer = null;
-      if (isDisposed() || standby.length >= pendingRefillTarget) { pendingRefillTarget = 0; return; }
-      try { enqueueStandby(); } catch { pendingRefillTarget = 0; return; }
-      if (!isDisposed() && standby.length < pendingRefillTarget) scheduleNext(cfg.refillStaggerMs);
+      if (isStale(gen) || standby.length >= pendingRefillTarget) { pendingRefillTarget = 0; return; }
+      try { enqueueStandby(gen); } catch { pendingRefillTarget = 0; return; }
+      if (!isStale(gen) && standby.length < pendingRefillTarget) scheduleNext(cfg.refillStaggerMs);
       else pendingRefillTarget = 0;
     }, delayMs);
     refillTimer.unref();
@@ -912,7 +912,7 @@ function isStandbyAlive(entry) {
   return !entry.exited && c.exitCode === null && c.signalCode === null && !c.killed &&
     Boolean(c.stdin && !c.stdin.destroyed && !c.stdin.writableEnded);
 }
-function checkoutChild() {
+function checkoutChild(gen) {
   for (let i = standby.length - 1; i >= 0; i -= 1) {
     if (!isStandbyAlive(standby[i])) removeStandby(standby[i], true);
   }
@@ -923,17 +923,17 @@ function checkoutChild() {
   if (selectedIdx >= 0) {
     const entry = standby[selectedIdx];
     removeStandby(entry, false); setChildRef(entry.child, true); child = entry.child;
-  } else { consumedUnready = true; child = spawnChild(); }
+  } else { consumedUnready = true; child = spawnChild(gen); }
   const now = Date.now();
   const isBurst = consumedUnready || (lastCheckoutAtMs > 0 && now - lastCheckoutAtMs <= cfg.burstWindowMs);
   lastCheckoutAtMs = now;
-  scheduleRefill(isBurst ? cfg.maxSize : cfg.targetSize, isBurst);
+  scheduleRefill(isBurst ? cfg.maxSize : cfg.targetSize, isBurst, gen);
   return child;
 }
-function runPayload(id, payload) {
+function runPayload(id, payload, gen) {
   const replyErr = (error) => parentPort.postMessage({ type: 'result', id, ok: false, error });
-  if (isDisposed()) { replyErr({ message: 'The operation was aborted', name: 'AbortError', code: 'ABORT_ERR' }); return; }
-  const child = checkoutChild();
+  if (isStale(gen)) { replyErr({ message: 'The operation was aborted', name: 'AbortError', code: 'ABORT_ERR' }); return; }
+  const child = checkoutChild(gen);
   let settled = false, timedOut = false, aborted = false, maxBufferExceeded = false, stdoutBytes = 0;
   const stdoutChunks = [];
   const finish = (fn) => {
@@ -981,17 +981,17 @@ function disposeAll() {
 parentPort.on('message', (msg) => {
   if (!msg || typeof msg !== 'object') return;
   if (msg.type === 'warm') {
-    if (isDisposed()) return;
+    if (isStale(msg.generation)) return;
     const target = Math.min(Math.max(0, Math.floor(msg.count || 0)), cfg.maxSize);
-    while (!isDisposed() && standby.length < target) enqueueStandby();
+    while (!isStale(msg.generation) && standby.length < target) enqueueStandby(msg.generation);
     if (standby.length >= pendingRefillTarget) cancelRefill();
-  } else if (msg.type === 'run') runPayload(msg.id, msg.payload);
+  } else if (msg.type === 'run') runPayload(msg.id, msg.payload, msg.generation);
   else if (msg.type === 'abort') activeRuns.get(msg.id)?.abort();
-  else if (msg.type === 'dispose') { disposeAll(); parentPort.close(); process.exit(0); }
+  else if (msg.type === 'dispose') disposeAll();
 });`;
 
 type SmokeCoordinatorMessage =
-  | { type: 'pid-add'; pid: number }
+  | { type: 'pid-add'; pid: number; generation: number }
   | { type: 'pid-remove'; pid: number }
   | { type: 'result'; id: number; ok: true; stdout: string }
   | {
@@ -1009,6 +1009,7 @@ interface PendingSmokeRun {
 
 let smokeCoordinatorWorker: Worker | null = null;
 let smokeCoordinatorControl: Int32Array | null = null;
+let smokePoolGeneration = 1;
 const trackedSmokeChildPids = new Set<number>();
 const pendingSmokeRuns = new Map<number, PendingSmokeRun>();
 let nextSmokeRunId = 1;
@@ -1046,8 +1047,10 @@ function ensureSmokePoolCoordinator(): Worker {
   if (smokeCoordinatorWorker) return smokeCoordinatorWorker;
   registerSmokePoolExitHook();
   const control = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.store(control, 0, smokePoolGeneration);
   const worker = new Worker(SMOKE_POOL_COORDINATOR_SCRIPT, {
     eval: true,
+    execArgv: [],
     workerData: {
       nodeArgs: ISOLATED_SMOKE_NODE_ARGS,
       bootstrapFrame: ISOLATED_SMOKE_BOOTSTRAP_FRAME,
@@ -1069,8 +1072,11 @@ function ensureSmokePoolCoordinator(): Worker {
 
   worker.on('message', (msg: SmokeCoordinatorMessage) => {
     if (msg.type === 'pid-add') {
-      if (smokeCoordinatorWorker !== worker) killTrackedSmokeChildPid(msg.pid);
-      else trackedSmokeChildPids.add(msg.pid);
+      if (smokeCoordinatorWorker !== worker || msg.generation !== smokePoolGeneration) {
+        killTrackedSmokeChildPid(msg.pid);
+      } else {
+        trackedSmokeChildPids.add(msg.pid);
+      }
       return;
     }
     if (msg.type === 'pid-remove') {
@@ -1098,7 +1104,8 @@ function ensureSmokePoolCoordinator(): Worker {
     if (smokeCoordinatorWorker !== worker) return;
     smokeCoordinatorWorker = null;
     smokeCoordinatorControl = null;
-    Atomics.store(control, 0, 1);
+    smokePoolGeneration = (smokePoolGeneration + 1) | 0;
+    Atomics.store(control, 0, smokePoolGeneration);
     for (const pid of Array.from(trackedSmokeChildPids)) killTrackedSmokeChildPid(pid);
     trackedSmokeChildPids.clear();
     rejectPendingSmokeRuns(err ?? new Error('Smoke test coordinator worker exited unexpectedly.'));
@@ -1116,7 +1123,11 @@ function ensureSmokePoolCoordinator(): Worker {
 export function warmSmokeTestWorkerPool(count = SMOKE_WORKER_POOL_TARGET_SIZE): void {
   const target = Math.min(Math.max(0, Math.floor(count)), SMOKE_WORKER_POOL_MAX_SIZE);
   if (target <= 0) return;
-  ensureSmokePoolCoordinator().postMessage({ type: 'warm', count: target });
+  ensureSmokePoolCoordinator().postMessage({
+    type: 'warm',
+    count: target,
+    generation: smokePoolGeneration,
+  });
 }
 
 /**
@@ -1124,26 +1135,20 @@ export function warmSmokeTestWorkerPool(count = SMOKE_WORKER_POOL_TARGET_SIZE): 
  * and cancels any queued deferred refill timers.
  */
 export function disposeSmokeTestWorkerPool(): void {
-  const worker = smokeCoordinatorWorker;
-  const control = smokeCoordinatorControl;
-  smokeCoordinatorWorker = null;
-  smokeCoordinatorControl = null;
-  if (control) Atomics.store(control, 0, 1);
+  smokePoolGeneration = (smokePoolGeneration + 1) | 0;
+  if (smokeCoordinatorControl) Atomics.store(smokeCoordinatorControl, 0, smokePoolGeneration);
   for (const pid of Array.from(trackedSmokeChildPids)) killTrackedSmokeChildPid(pid);
   trackedSmokeChildPids.clear();
   rejectPendingSmokeRuns(
     Object.assign(new Error('The operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR' }),
   );
-  if (worker) {
-    worker.unref();
+  if (smokeCoordinatorWorker) {
+    smokeCoordinatorWorker.unref();
     try {
-      worker.postMessage({ type: 'dispose' });
+      smokeCoordinatorWorker.postMessage({ type: 'dispose', generation: smokePoolGeneration });
     } catch {
       // Ignore if worker is already terminating
     }
-    const terminateTimer = setTimeout(() => void worker.terminate(), 100);
-    terminateTimer.unref();
-    worker.once('exit', () => clearTimeout(terminateTimer));
   }
 }
 
@@ -1155,6 +1160,7 @@ function runSmokePayloadInCoordinator(payload: string, signal?: AbortSignal): Pr
   }
   const worker = ensureSmokePoolCoordinator();
   const id = nextSmokeRunId++;
+  const generation = smokePoolGeneration;
   return new Promise<string>((resolve, reject) => {
     const onAbort = (): void => {
       if (smokeCoordinatorWorker !== worker) return;
@@ -1169,7 +1175,7 @@ function runSmokePayloadInCoordinator(payload: string, signal?: AbortSignal): Pr
     syncSmokeCoordinatorRef();
     signal?.addEventListener('abort', onAbort, { once: true });
     try {
-      worker.postMessage({ type: 'run', id, payload });
+      worker.postMessage({ type: 'run', id, payload, generation });
     } catch (err) {
       pendingSmokeRuns.delete(id);
       cleanup();
