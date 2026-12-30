@@ -281,7 +281,7 @@ test('resolveDesktopToastOffset returns quicklook during Quick Look (including o
   );
   assert.equal(
     resolveDesktopToastOffset({ ...base, quickLookOpen: true, settingsOpen: true }),
-    'none',
+    'quicklook',
   );
   assert.equal(
     resolveDesktopToastOffset({ ...base, quickLookOpen: true, launcherOpen: true }),
@@ -293,7 +293,43 @@ test('resolveDesktopToastOffset returns quicklook during Quick Look (including o
   );
   assert.equal(resolveDesktopToastOffset({ ...base, activityFullscreenOpen: true }), 'none');
   assert.equal(resolveDesktopToastOffset({ ...base, handoffVisible: true }), 'handoff');
+  assert.equal(
+    resolveDesktopToastOffset({ ...base, handoffVisible: true, settingsOpen: true }),
+    'handoff',
+  );
+  assert.equal(
+    resolveDesktopToastOffset({ ...base, handoffVisible: true, activityFullscreenOpen: true }),
+    'handoff',
+  );
+  assert.equal(
+    resolveDesktopToastOffset({ ...base, folderApprovalVisible: true, settingsOpen: true }),
+    'handoff',
+  );
+  assert.equal(
+    resolveDesktopToastOffset({
+      ...base,
+      folderApprovalVisible: true,
+      activityFullscreenOpen: true,
+    }),
+    'handoff',
+  );
   assert.equal(resolveDesktopToastOffset({ ...base, islandVisible: true }), 'island');
+  assert.equal(
+    resolveDesktopToastOffset({ ...base, islandVisible: true, settingsOpen: true }),
+    'island',
+  );
+  assert.equal(
+    resolveDesktopToastOffset({ ...base, islandVisible: true, activityFullscreenOpen: true }),
+    'island',
+  );
+  assert.equal(
+    resolveDesktopToastOffset({ ...base, islandVisible: true, topChromeOverflow: true }),
+    'quicklook',
+  );
+  assert.equal(
+    resolveDesktopToastOffset({ ...base, handoffVisible: true, topChromeOverflow: true }),
+    'quicklook',
+  );
 
   const html = renderToStaticMarkup(
     React.createElement(DesktopToastLayer, {

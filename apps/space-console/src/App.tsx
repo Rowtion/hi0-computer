@@ -115,6 +115,10 @@ import {
   shouldShowFullscreenExitZone,
   type DesktopToastOffset,
 } from './agent-island/DesktopToastLayer';
+import {
+  createTopChromeInsetCoordinator,
+  type TopChromeInsetCoordinator,
+} from './agent-island/top-chrome-inset';
 import { countNeedsYouDecisions } from './agent-island/needs-you-count';
 import type { SpatialTaskWindowData } from './components/SpatialTaskWindowCard';
 import type {
@@ -4471,6 +4475,19 @@ export function App() {
     }
   }, [fsExitZoneVisible]);
 
+  const [topChromeOverflow, setTopChromeOverflow] = useState(false);
+  const topChromeCoordinatorRef = useRef<TopChromeInsetCoordinator | null>(null);
+
+  const toastIslandVisible =
+    !fullscreenWindow &&
+    !setupModalOpen &&
+    ((workspaceStripVisible && !workspaceStripReceded) ||
+      floatingNeedsYouVisible ||
+      stageNeedsYouCount > 0 ||
+      Boolean(blockedNotice) ||
+      controlState === 'PAUSED' ||
+      (controlState === 'HUMAN_TAKEOVER' && controlLocked));
+
   const toastTopOffset: DesktopToastOffset = resolveDesktopToastOffset({
     settingsOpen,
     launcherOpen,
@@ -4479,15 +4496,47 @@ export function App() {
     confirmUninstallOpen: confirmUninstallApp !== null,
     handoffVisible,
     folderApprovalVisible,
-    islandVisible:
-      !fullscreenWindow &&
-      !setupModalOpen &&
-      (floatingNeedsYouVisible ||
-        stageNeedsYouCount > 0 ||
-        Boolean(blockedNotice) ||
-        controlState === 'PAUSED' ||
-        (controlState === 'HUMAN_TAKEOVER' && controlLocked)),
+    islandVisible: toastIslandVisible,
+    topChromeOverflow,
   });
+
+  const shouldMeasureTopChrome =
+    handoffVisible ||
+    folderApprovalVisible ||
+    (!launcherOpen && confirmUninstallApp === null && !quickLookPath && toastIslandVisible);
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || !shouldMeasureTopChrome) {
+      topChromeCoordinatorRef.current?.disconnect();
+      topChromeCoordinatorRef.current = null;
+      setTopChromeOverflow(false);
+      return;
+    }
+
+    const coordinator = createTopChromeInsetCoordinator({
+      onOverflowChange: setTopChromeOverflow,
+    });
+    topChromeCoordinatorRef.current = coordinator;
+
+    return () => {
+      coordinator.disconnect();
+      if (topChromeCoordinatorRef.current === coordinator) {
+        topChromeCoordinatorRef.current = null;
+      }
+    };
+  }, [shouldMeasureTopChrome]);
+
+  useEffect(() => {
+    topChromeCoordinatorRef.current?.sync();
+  }, [
+    handoffVisible,
+    folderApprovalVisible,
+    floatingNeedsYouVisible,
+    workspaceStripVisible,
+    workspaceStripReceded,
+    workspacePopoverOpen,
+    windowsShell,
+  ]);
 
   const floatingNeedsYouRef = useRef<HTMLDivElement | null>(null);
   const quickLookUrgentOverlayVisible = Boolean(quickLookPath) && floatingNeedsYouVisible;

@@ -247,10 +247,12 @@
 
 .hi0-di-toast-tray[data-offset='island'] {
   top: 66px;
+  top: var(--hi0-top-chrome-bottom-inset, 66px);
 }
 
 .hi0-di-toast-tray[data-offset='handoff'] {
   top: 72px;
+  top: var(--hi0-top-chrome-bottom-inset, 72px);
 }
 
 .hi0-di-toast-tray[data-offset='quicklook'] {
@@ -267,16 +269,28 @@
 }
 
 :root[data-hi0-shell='windows'] .hi0-di-toast-tray[data-offset='island'] {
-  top: calc(var(--hi0-win-caption-height) + 66px);
+  top: max(
+    var(--hi0-top-chrome-bottom-inset, calc(var(--hi0-win-caption-height) + 66px)),
+    calc(var(--hi0-win-caption-height) + 18px)
+  );
 }
 
 :root[data-hi0-shell='windows'] .hi0-di-toast-tray[data-offset='handoff'] {
-  top: calc(var(--hi0-win-caption-height) + 72px);
+  top: max(
+    var(--hi0-top-chrome-bottom-inset, calc(var(--hi0-win-caption-height) + 72px)),
+    calc(var(--hi0-win-caption-height) + 18px)
+  );
 }
 
 :root[data-hi0-shell='windows'] .hi0-di-toast-tray[data-offset='quicklook'] {
   top: calc(var(--hi0-win-caption-height) + 14px);
   right: 22px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hi0-di-toast-tray {
+    transition: none;
+  }
 }
 
 @media (max-width: 900px) {

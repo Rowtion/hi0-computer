@@ -27,24 +27,25 @@ interface DesktopToastOffsetInput {
   handoffVisible: boolean;
   folderApprovalVisible: boolean;
   islandVisible: boolean;
+  topChromeOverflow?: boolean;
 }
 
 export function resolveDesktopToastOffset(
   input: DesktopToastOffsetInput,
 ): DesktopToastOffset {
-  if (input.settingsOpen || input.launcherOpen || input.confirmUninstallOpen) {
+  if (input.handoffVisible || input.folderApprovalVisible) {
+    return input.topChromeOverflow ? 'quicklook' : 'handoff';
+  }
+  if (input.launcherOpen || input.confirmUninstallOpen) {
     return 'none';
   }
   if (input.quickLookOpen) {
     return 'quicklook';
   }
-  if (input.activityFullscreenOpen) {
-    return 'none';
+  if (input.islandVisible) {
+    return input.topChromeOverflow ? 'quicklook' : 'island';
   }
-  if (input.handoffVisible || input.folderApprovalVisible) {
-    return 'handoff';
-  }
-  return input.islandVisible ? 'island' : 'none';
+  return 'none';
 }
 
 export interface DesktopToastLayerProps {
