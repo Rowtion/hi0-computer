@@ -102,7 +102,8 @@ function isTopmostSystemWindow(windowId: string): boolean {
 
 /**
  * Whether a system window should consume an Escape keypress.
- * - Focus inside a system window: only that window handles Escape.
+ * - Focus inside a system window: only that window handles Escape, and only when it
+ *   is also the topmost open system window (preventing hidden background dismissal).
  * - Focus inside a guest app / browser window / other desktop surface: no system
  *   window handles it, so Escape reaches vim, terminals, web pages, etc.
  * - No meaningful focus (body): the topmost open system window handles it.
@@ -114,7 +115,12 @@ export function canSystemWindowHandleEscape(windowId: string): boolean {
     return isTopmostSystemWindow(windowId);
   }
   const owner = active.closest('[data-system-window]');
-  if (owner) return owner.getAttribute('data-system-window') === windowId;
+  if (owner) {
+    return (
+      owner.getAttribute('data-system-window') === windowId &&
+      isTopmostSystemWindow(windowId)
+    );
+  }
   return false;
 }
 
@@ -265,9 +271,26 @@ export function SystemWindow({
 
   const winRef = useRef<HTMLElement | null>(null);
   const prevOpenRef = useRef(false);
+  const prevFocusedRef = useRef(focused);
+  const pointerFocusRef = useRef(false);
+  const pointerFocusRafRef = useRef<number | null>(null);
   const prevCompanionOpenRef = useRef(companionOpen);
   const preCompanionRectRef = useRef<SystemWindowRect | null>(null);
   const previousActiveRef = useRef<HTMLElement | null>(null);
+
+  // Cancel any pending pointer-focus guard frame on unmount.
+  useEffect(() => {
+    return () => {
+      if (
+        pointerFocusRafRef.current !== null &&
+        typeof window !== 'undefined' &&
+        typeof window.cancelAnimationFrame === 'function'
+      ) {
+        window.cancelAnimationFrame(pointerFocusRafRef.current);
+        pointerFocusRafRef.current = null;
+      }
+    };
+  }, []);
 
   // Track live open SystemWindow z-order so Escape always dismisses the topmost window first.
   useEffect(() => {
@@ -311,6 +334,27 @@ export function SystemWindow({
     }
     return undefined;
   }, [open, returnFocusRef]);
+
+  // Transfer focus into the window frame when an already-open window is reactivated
+  // from outside (e.g. shell rail, dock, or shortcut), without clobbering pointer clicks
+  // on focusable children inside the window.
+  useEffect(() => {
+    const wasFocused = prevFocusedRef.current;
+    prevFocusedRef.current = open ? focused : false;
+    if (!open || !focused || wasFocused || pointerFocusRef.current) {
+      return;
+    }
+    const frame = winRef.current;
+    if (!frame || typeof document === 'undefined' || frame.contains(document.activeElement)) {
+      return;
+    }
+    const active =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (active && active !== document.body && active !== document.documentElement) {
+      previousActiveRef.current = active;
+    }
+    frame.focus({ preventScroll: true });
+  }, [open, focused]);
 
   // Re-clamp cleanly whenever the window opens or viewport / companion drawer changes.
   // When Companion Drawer opens, snapshot the pre-companion geometry so closing it restores cleanly.
@@ -561,7 +605,26 @@ export function SystemWindow({
       data-interacting={interacting ? 'true' : 'false'}
       style={frameStyle}
       onPointerDownCapture={() => {
+        pointerFocusRef.current = true;
+        if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+          if (pointerFocusRafRef.current !== null) {
+            window.cancelAnimationFrame(pointerFocusRafRef.current);
+          }
+          pointerFocusRafRef.current = window.requestAnimationFrame(() => {
+            pointerFocusRafRef.current = null;
+            pointerFocusRef.current = false;
+          });
+        } else {
+          queueMicrotask(() => {
+            pointerFocusRef.current = false;
+          });
+        }
         onFocus?.();
+      }}
+      onFocusCapture={() => {
+        if (!focused) {
+          onFocus?.();
+        }
       }}
       {...dataAttributes}
     >
