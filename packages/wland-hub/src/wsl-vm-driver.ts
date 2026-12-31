@@ -845,6 +845,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   private launcherKnownClosedUntil = 0;
   private retirementTail: Promise<void> = Promise.resolve();
   private startupOrphanCleanupDone = false;
+  private startupListedDistros: string[] | null = null;
   private readonly activeStagingSlots = new Set<{ distroName: string; installDir: string }>();
 
   constructor(options: WslVmDriverOptions = {}) {
@@ -1371,6 +1372,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     try {
       const { stdout } = await this.execWslFn(['--list', '--quiet'], 10_000);
       const distros = parseWslDistroList(stdout);
+      this.startupListedDistros = distros;
       return distros.some((name) => name.toLowerCase() === this.distroName.toLowerCase());
     } catch {
       return false;
@@ -1582,6 +1584,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       throw createAbortError(signal.reason);
     }
     this.lastImportedArchivePath = archivePath;
+    this.startupListedDistros = null;
 
     const previousDistro = this._activeDistroName;
     const previousInstallDir = this._activeInstallDir;
@@ -1752,14 +1755,14 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     await this.cleanupOrphanedInstallDirs(staged.stagedInstallDir, staged.previousInstallDir);
   }
 
-  async cleanupOrphanedStagedDistros(): Promise<void> {
+  async cleanupOrphanedStagedDistros(knownDistros?: string[]): Promise<void> {
     if (this.localMode) return;
     await this.retireOldDistrosAfterSwap({
       previousDistro: '',
       stagedDistro: this._activeDistroName,
       stagedInstallDir: this._activeInstallDir,
-      existingDistros: [],
-      listSucceeded: false,
+      existingDistros: knownDistros ?? [],
+      listSucceeded: knownDistros !== undefined,
     });
   }
 
@@ -1770,7 +1773,9 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   private enqueueStartupOrphanCleanup(): void {
     if (this.startupOrphanCleanupDone || this.localMode || this.activeStagingSlots.size > 0) return;
     this.startupOrphanCleanupDone = true;
-    this.enqueueRetirementTask(() => this.cleanupOrphanedStagedDistros());
+    const knownDistros = this.startupListedDistros ?? undefined;
+    this.startupListedDistros = null;
+    this.enqueueRetirementTask(() => this.cleanupOrphanedStagedDistros(knownDistros));
   }
 
   private enqueueOldDistroRetirement(staged: StagedWslDistroImport): void {
@@ -2368,6 +2373,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
    */
   async unregisterDistro(): Promise<void> {
     await this.waitForPendingRetirement();
+    this.startupListedDistros = null;
     this.invalidateProbeCache();
     await this.stopAndRemoveGuestUnlocked();
 

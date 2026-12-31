@@ -601,12 +601,15 @@ test('WslVmDriver reaps orphaned staged distros and directories on startup clean
     );
 
     const registeredDistros = new Set<string>([activeDistro, orphanDistro1, 'Ubuntu']);
+    let listQuietCalls = 0;
 
-    // Part 1: Startup cleanup via ensureGuestStartedUnlocked() reaps crashed orphan
+    // Part 1: Startup cleanup via hasImage() + ensureGuestStartedUnlocked() reaps crashed orphan
+    // while reusing the distro list from hasImage() (single wsl --list --quiet call)
     const driver = new WslVmDriver({
       baseDataDir: dir,
       execWsl: async (args) => {
         if (args[0] === '--list' && args[1] === '--quiet') {
+          listQuietCalls += 1;
           return { stdout: `${Array.from(registeredDistros).join('\n')}\n`, stderr: '' };
         }
         if (args[0] === '--list' && args[1] === '--running') {
@@ -633,9 +636,15 @@ test('WslVmDriver reaps orphaned staged distros and directories on startup clean
     };
     driverInternal.fetchGuestHealth = async () => null;
 
+    assert.equal(await driver.hasImage(), true);
     await driverInternal.ensureGuestStartedUnlocked();
     await driver.waitForPendingRetirement();
 
+    assert.equal(
+      listQuietCalls,
+      1,
+      'startup orphan cleanup must reuse hasImage() distro list instead of running a duplicate wsl --list --quiet',
+    );
     assert.equal(registeredDistros.has(orphanDistro1), false, 'startup cleanup must unregister crashed orphan distro');
     assert.equal(existsSync(orphanDir1), false, 'startup cleanup must remove crashed orphan dir');
     assert.equal(registeredDistros.has(activeDistro), true, 'startup cleanup must preserve persisted active distro');
