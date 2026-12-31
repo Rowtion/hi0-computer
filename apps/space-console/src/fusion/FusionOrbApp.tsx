@@ -237,13 +237,14 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
     onTasksEmptied: handleTasksEmptied,
   });
 
+  const { clearDoneBeat } = lifecycle;
   const openComposer = useCallback(() => {
     setTasksPopoverOpen(false);
-    lifecycle.clearDoneBeat();
+    clearDoneBeat();
     setComposerOpen(true);
     getFusionBridge()?.focusOrbComposer?.();
     window.setTimeout(() => inputRef.current?.focus(), 40);
-  }, [lifecycle]);
+  }, [clearDoneBeat]);
 
   const closeComposer = useCallback(() => {
     setComposerOpen(false);
@@ -426,38 +427,40 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
     handleExpandBrowserWindow();
   }, [control.controlState, handleExpandBrowserWindow, handleOpenSessionInChat, waitingQuestionSession]);
 
+  const { clearPendingDecisionCard, clearVaultSaveOffer, clearBudgetCheckpoint } = control;
+
   const handleRespondDecisionCard = useCallback(
     (card: FusionWaitingDecisionCard, action: 'approve' | 'deny') => {
-      control.clearPendingDecisionCard();
+      clearPendingDecisionCard();
       void hubMutate('/api/control/decision', {
         method: 'POST',
         json: { cardId: card.cardId, sessionId: card.sessionId, action },
       }).catch(() => {});
     },
-    [control],
+    [clearPendingDecisionCard],
   );
 
   const handleRespondVaultSaveOffer = useCallback(
     (offer: TakeoverCredentialSaveOffer, action: 'save' | 'dismiss') => {
-      control.clearVaultSaveOffer();
+      clearVaultSaveOffer();
       void hubMutate(`/api/vault/takeover-offer/${encodeURIComponent(offer.offerId)}`, {
         method: 'POST',
         json: { action },
       }).catch(() => {});
     },
-    [control],
+    [clearVaultSaveOffer],
   );
 
   const handleRespondBudgetCheckpoint = useCallback(
     (checkpoint: FusionBudgetCheckpoint, action: 'continue' | 'stop') => {
-      control.clearBudgetCheckpoint();
+      clearBudgetCheckpoint();
       if (action === 'stop') void managedActions.cancel(checkpoint.sessionId ?? activeSessionId);
       void hubMutate('/api/control/budget-checkpoint', {
         method: 'POST',
         json: { checkpointId: checkpoint.checkpointId, sessionId: checkpoint.sessionId, action },
       }).catch(() => {});
     },
-    [activeSessionId, control, managedActions],
+    [activeSessionId, clearBudgetCheckpoint, managedActions],
   );
 
   const islandTitle = useMemo(() => {

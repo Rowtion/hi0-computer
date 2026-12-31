@@ -166,10 +166,14 @@ test('Native Fusion Layer 1 polish: subtitle cadence, prewarm, composer focus, d
   assert.match(interactionsSrc, /startOrbCornerDrag/);
   assert.match(interactionsSrc, /suppressNextOrbClickRef/);
 
-  // Done settle beat (2.4s), artifact auto-dismiss (20s), vault save delay (5s)
+  // Done settle beat (2.4s) uses its own dedicated [doneBeatTitle] auto-clear timer + memoized clearDoneBeat
   assert.match(lifecycleSrc, /DONE_BEAT_MS\s*=\s*2_400/);
   assert.match(lifecycleSrc, /ARTIFACT_AUTO_DISMISS_MS\s*=\s*20_000/);
   assert.match(lifecycleSrc, /VAULT_OFFER_RETURN_DELAY_MS\s*=\s*5_000/);
+  assert.match(lifecycleSrc, /const clearDoneBeat = useCallback\(\(\) => setDoneBeatTitle\(null\), \[\]\);/);
+  assert.match(lifecycleSrc, /window\.setTimeout\(\(\) => setDoneBeatTitle\(null\), DONE_BEAT_MS\);[\s\S]*?\}, \[doneBeatTitle\]\);/);
+  assert.match(orbSrc, /const \{ clearDoneBeat \} = lifecycle;/);
+  assert.doesNotMatch(orbSrc, /\}, \[lifecycle\]\);/);
 
   // Bulletproof drag-and-drop: dragDepthRef + native drag/drop events + localized prompts + no island expansion on dropActive
   assert.match(interactionsSrc, /dragDepthRef/);
@@ -192,9 +196,12 @@ test('Native Fusion Layer 1 polish: subtitle cadence, prewarm, composer focus, d
   assert.match(bridgeSrc, /userCaptionText\?:\s*string\s*\|\s*null/);
   assert.match(bridgeSrc, /forwardCaptionTexts\s*&&\s*liveVoice\.active/);
 
-  // Streaming subtitle cadence + audio resume chip
+  // Streaming subtitle cadence + audio resume chip (effect must not depend on `displayed` state object)
   const subtitleSrc = readRepoFile('apps/space-console/src/fusion/FusionLiveSubtitle.tsx');
   assert.match(subtitleSrc, /SUBTITLE_HOLD_MS\s*=\s*2_000/);
+  assert.match(subtitleSrc, /displayedRef/);
+  assert.match(subtitleSrc, /prev\.text === incomingText && prev\.role === incomingRole/);
+  assert.match(subtitleSrc, /\}, \[incomingRole, incomingText\]\);/);
   assert.match(subtitleSrc, /playbackBlocked/);
   assert.match(subtitleSrc, /onResumeAudio/);
   assert.match(subtitleSrc, /fusion\.orb\.resumeAudio/);

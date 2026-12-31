@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { hubFetch } from '../lib/hub-auth';
 import type { ManagedSessionSummary } from '../managed-agent/types';
 import type {
@@ -71,39 +71,42 @@ export function useFusionOrbLifecycle({
   const lastTakeoverReturnAtRef = useRef(0);
 
   const activeTaskCount = runningSessions.length;
+  const firstRunningTitle = runningSessions[0]?.title || null;
+  const clearDoneBeat = useCallback(() => setDoneBeatTitle(null), []);
 
-  // Brief 2.4s "Done" settle confirmation beat when a running task completes cleanly
+  // Trigger brief 2.4s "Done" settle confirmation beat when a running task completes cleanly
   useEffect(() => {
     if (activeTaskCount > 0) {
-      lastRunningTaskTitleRef.current = runningSessions[0]?.title || fallbackWorkingLabel;
+      lastRunningTaskTitleRef.current = firstRunningTitle || fallbackWorkingLabel;
       setDoneBeatTitle(null);
       prevActiveTaskCountRef.current = activeTaskCount;
       return;
     }
     const hadRunningTasks = prevActiveTaskCountRef.current > 0;
     prevActiveTaskCountRef.current = 0;
-    onTasksEmptied();
-    if (
-      hadRunningTasks &&
-      !hasError &&
-      !needsHuman &&
-      !budgetCheckpoint &&
-      !pendingDecisionCard
-    ) {
-      setDoneBeatTitle(lastRunningTaskTitleRef.current || fallbackWorkingLabel);
-      const timer = window.setTimeout(() => setDoneBeatTitle(null), DONE_BEAT_MS);
-      return () => window.clearTimeout(timer);
+    if (hadRunningTasks) {
+      onTasksEmptied();
+      if (!hasError && !needsHuman && !budgetCheckpoint && !pendingDecisionCard) {
+        setDoneBeatTitle(lastRunningTaskTitleRef.current || fallbackWorkingLabel);
+      }
     }
   }, [
     activeTaskCount,
     budgetCheckpoint,
     fallbackWorkingLabel,
+    firstRunningTitle,
     hasError,
     needsHuman,
     onTasksEmptied,
     pendingDecisionCard,
-    runningSessions,
   ]);
+
+  // Dedicated auto-clear timer for Done beat so post-completion session metadata updates never cancel it
+  useEffect(() => {
+    if (!doneBeatTitle) return;
+    const timer = window.setTimeout(() => setDoneBeatTitle(null), DONE_BEAT_MS);
+    return () => window.clearTimeout(timer);
+  }, [doneBeatTitle]);
 
   // Gentle 20s auto-dismiss timer for latestArtifact arrival so it never sticks open forever
   useEffect(() => {
@@ -212,7 +215,7 @@ export function useFusionOrbLifecycle({
 
   return {
     doneBeatTitle,
-    clearDoneBeat: () => setDoneBeatTitle(null),
+    clearDoneBeat,
     visibleVaultSaveOffer: vaultOfferReady ? vaultSaveOffer : null,
     browserTabTitle,
     setBrowserTabTitle,

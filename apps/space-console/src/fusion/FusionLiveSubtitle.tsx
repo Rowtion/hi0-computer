@@ -42,6 +42,7 @@ export function FusionLiveSubtitle({
 
   const [displayed, setDisplayed] = useState<CaptionEntry | null>(incoming);
   const [phase, setPhase] = useState<'visible' | 'fading'>('visible');
+  const displayedRef = useRef<boolean>(Boolean(incoming));
   const holdTimerRef = useRef<number | null>(null);
   const clearTimerRef = useRef<number | null>(null);
 
@@ -62,12 +63,17 @@ export function FusionLiveSubtitle({
 
     if (incomingText && incomingRole) {
       clearTimers();
-      setDisplayed({ text: incomingText, role: incomingRole });
+      displayedRef.current = true;
+      setDisplayed((prev) =>
+        prev && prev.text === incomingText && prev.role === incomingRole
+          ? prev
+          : { text: incomingText, role: incomingRole },
+      );
       setPhase('visible');
       return clearTimers;
     }
 
-    if (!displayed) {
+    if (!displayedRef.current) {
       return clearTimers;
     }
 
@@ -77,13 +83,14 @@ export function FusionLiveSubtitle({
       setPhase('fading');
       clearTimerRef.current = window.setTimeout(() => {
         clearTimerRef.current = null;
+        displayedRef.current = false;
         setDisplayed(null);
         setPhase('visible');
       }, SUBTITLE_FADE_MS);
     }, SUBTITLE_HOLD_MS);
 
     return clearTimers;
-  }, [displayed, incomingRole, incomingText]);
+  }, [incomingRole, incomingText]);
 
   if (!displayed && !playbackBlocked) {
     return null;
