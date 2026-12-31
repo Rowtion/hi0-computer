@@ -146,6 +146,7 @@ interface ManagedOAuthRefreshCoordinatorOptions {
 interface InflightOAuthRefreshEntry {
   promise: Promise<ManagedOAuthCredentials>;
   generation: number;
+  controller: AbortController;
 }
 
 /**
@@ -277,6 +278,28 @@ export class ManagedOAuthRefreshCoordinator {
     this.notify(providerId, null);
   }
 
+  resetAll(): void {
+    const providers = new Set<ManagedOAuthProviderId>([
+      'codex',
+      'grok',
+      ...this.cached.keys(),
+      ...this.inflight.keys(),
+      ...this.generations.keys(),
+      ...this.clearedProviders,
+    ]);
+    this.clearedProviders.clear();
+    for (const providerId of providers) {
+      this.bumpGeneration(providerId);
+      const inflight = this.inflight.get(providerId);
+      if (inflight) {
+        this.inflight.delete(providerId);
+        inflight.controller.abort(createAbortError('OAuth refresh cancelled by reset.'));
+      }
+      this.cached.delete(providerId);
+      this.notify(providerId, null);
+    }
+  }
+
   async resolveCredentials(
     providerId: ManagedOAuthProviderId,
     fallbackCredentials?: ManagedOAuthCredentials | null,
@@ -391,7 +414,7 @@ export class ManagedOAuthRefreshCoordinator {
     // Prevent unhandled rejection if the initiating caller aborts before the shared refresh fails.
     promise.catch(() => {});
 
-    entry = { promise, generation: startGen };
+    entry = { promise, generation: startGen, controller };
     this.inflight.set(providerId, entry);
     return awaitWithCallerSignal(promise, options.signal);
   }

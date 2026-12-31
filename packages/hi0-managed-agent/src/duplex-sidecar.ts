@@ -1665,19 +1665,9 @@ export class ManagedDuplexSidecar {
     }
   }
 
-  async close(): Promise<void> {
-    this.closed = true;
-    this.clearIdleReclaimTimer();
-    this.unsubscribeOAuth?.();
-    disposeSmokeTestWorkerPool();
-    for (const ctrl of this.activeQueries.values()) {
-      ctrl.abort();
-    }
-    this.activeQueries.clear();
-    this.activeGoogleWireModels.clear();
-
+  private async closeAllGenerations(detachAudio: boolean): Promise<void> {
     await this.runWithAgentLock(async () => {
-      if (this.audioTransport) {
+      if (detachAudio && this.audioTransport) {
         await this.audioTransport.detach().catch(() => {});
         this.audioTransport = null;
       }
@@ -1699,5 +1689,30 @@ export class ManagedDuplexSidecar {
         await Promise.all(Array.from(agentsToClose, (agent) => this.closeAgentOnce(agent)));
       }
     });
+  }
+
+  async resetForRestore(): Promise<void> {
+    this.clearIdleReclaimTimer();
+    for (const ctrl of this.activeQueries.values()) {
+      ctrl.abort();
+    }
+    this.activeQueries.clear();
+    this.activeGoogleWireModels.clear();
+    this.latestConfig = null;
+    await this.closeAllGenerations(false);
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    this.clearIdleReclaimTimer();
+    this.unsubscribeOAuth?.();
+    disposeSmokeTestWorkerPool();
+    for (const ctrl of this.activeQueries.values()) {
+      ctrl.abort();
+    }
+    this.activeQueries.clear();
+    this.activeGoogleWireModels.clear();
+    this.latestConfig = null;
+    await this.closeAllGenerations(true);
   }
 }

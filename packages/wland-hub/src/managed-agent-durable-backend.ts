@@ -2368,6 +2368,9 @@ export function createDurableManagedAgentBackend(
             }
           }
 
+          store.recoverInterruptedSessions();
+          worldInstance.recoverAfterRestore();
+
           db.exec('COMMIT');
           inTx = false;
         } catch (err) {
@@ -2393,7 +2396,10 @@ export function createDurableManagedAgentBackend(
         }
 
         turnState.clearAll();
-        fxDriver.resetForRestore();
+        oauthCoordinator.resetAll();
+        preCompactor.clear();
+        await fxDriver.resetForRestore();
+        await duplexSidecar.resetForRestore();
         pinnedUserContextBySession.clear();
         existingSessionIds.clear();
         for (const s of store.listSessions({ limit: 10_000 })) {

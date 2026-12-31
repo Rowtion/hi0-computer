@@ -2012,7 +2012,7 @@ test('ManagedFxDriver.resetForRestore clears cached fxSessionIds so subsequent t
 
     // Simulate SQLite restore changing the persisted fxSessionId and calling resetForRestore()
     resolvedValue = 'wrun_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
-    driver.resetForRestore();
+    await driver.resetForRestore();
 
     const third = await ensureFxSessionId('sess_restore_1', fakeAgent);
     assert.equal(third, 'wrun_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');

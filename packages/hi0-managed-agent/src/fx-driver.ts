@@ -2999,26 +2999,7 @@ export class ManagedFxDriver {
     return this.activeRuns.size > 0;
   }
 
-  resetForRestore(): void {
-    this.fxSessionIds.clear();
-    this.followupQueues.clear();
-    this.activeTurnIds.clear();
-    this.latestGoogleErrorByTurn.clear();
-    this.activeGoogleWireModels.clear();
-    for (const [questionId, pending] of this.pendingQuestions.entries()) {
-      this.pendingQuestions.delete(questionId);
-      pending.resolve({ action: 'declined', answers: {} });
-    }
-  }
-
-  async close(): Promise<void> {
-    this.unsubscribeOAuth?.();
-    for (const sessionId of [...this.activeRuns.keys()]) {
-      await this.cancelSession(sessionId);
-    }
-    if (this.sessionEmitChains.size > 0) {
-      await Promise.allSettled([...this.sessionEmitChains.values()]);
-    }
+  private async closeAllAgents(): Promise<void> {
     await this.runWithAgentSwitchLock(async () => {
       const agentsToClose = new Set<FxAgent>();
       if (this.fxAgent) {
@@ -3038,5 +3019,30 @@ export class ManagedFxDriver {
         await Promise.all(Array.from(agentsToClose, (agent) => this.closeAgentOnce(agent)));
       }
     });
+  }
+
+  async resetForRestore(): Promise<void> {
+    this.fxSessionIds.clear();
+    this.followupQueues.clear();
+    this.activeTurnIds.clear();
+    this.latestGoogleErrorByTurn.clear();
+    this.activeGoogleWireModels.clear();
+    this.latestConfig = null;
+    for (const [questionId, pending] of this.pendingQuestions.entries()) {
+      this.pendingQuestions.delete(questionId);
+      pending.resolve({ action: 'declined', answers: {} });
+    }
+    await this.closeAllAgents();
+  }
+
+  async close(): Promise<void> {
+    this.unsubscribeOAuth?.();
+    for (const sessionId of [...this.activeRuns.keys()]) {
+      await this.cancelSession(sessionId);
+    }
+    if (this.sessionEmitChains.size > 0) {
+      await Promise.allSettled([...this.sessionEmitChains.values()]);
+    }
+    await this.closeAllAgents();
   }
 }

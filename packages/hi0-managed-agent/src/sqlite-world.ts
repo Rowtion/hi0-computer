@@ -590,15 +590,13 @@ export class SqliteDurableWorld implements World {
     }
   }
 
-  private recoverOrphanedQueueDeliveries(): void {
+  private recoverOrphanedQueueDeliveries(includeCurrentBoot = false): number {
     const now = Date.now();
-    this.db
-      .prepare(
-        `UPDATE fx_world_queue
-         SET status = 'pending', available_at = ?, boot_id = NULL, updated_at = ?
-         WHERE status = 'delivering' AND (boot_id IS NULL OR boot_id != ?)`,
-      )
-      .run(now, now, this.bootId);
+    const where = includeCurrentBoot ? `status = 'delivering'` : `status = 'delivering' AND (boot_id IS NULL OR boot_id != ?)`;
+    const stmt = this.db.prepare(
+      `UPDATE fx_world_queue SET status = 'pending', available_at = ?, boot_id = NULL, updated_at = ? WHERE ${where}`,
+    );
+    return Number((includeCurrentBoot ? stmt.run(now, now) : stmt.run(now, now, this.bootId)).changes);
   }
 
   /**
@@ -606,18 +604,16 @@ export class SqliteDurableWorld implements World {
    * Any non-idempotent tool call left `in_flight` by a previous crashed/restarted Hub boot
    * MUST transition to `unknown` rather than `not_executed`, blocking blind replay.
    */
-  private recoverOrphanedSideEffectIntents(): number {
+  private recoverOrphanedSideEffectIntents(includeCurrentBoot = false): number {
     const now = Date.now();
-    const res = this.db
-      .prepare(
-        `UPDATE fx_side_effect_ledger
-         SET outcome = 'unknown',
-             error_message = COALESCE(error_message, 'Process crashed or restarted before tool receipt was recorded'),
-             updated_at = ?
-         WHERE outcome = 'in_flight' AND boot_id != ?`,
-      )
-      .run(now, this.bootId);
-    const count = Number(res.changes);
+    const msg = includeCurrentBoot
+      ? 'Workspace restored before tool receipt was recorded'
+      : 'Process crashed or restarted before tool receipt was recorded';
+    const where = includeCurrentBoot ? `outcome = 'in_flight'` : `outcome = 'in_flight' AND boot_id != ?`;
+    const stmt = this.db.prepare(
+      `UPDATE fx_side_effect_ledger SET outcome = 'unknown', error_message = COALESCE(error_message, ?), updated_at = ? WHERE ${where}`,
+    );
+    const count = Number((includeCurrentBoot ? stmt.run(msg, now) : stmt.run(msg, now, this.bootId)).changes);
     if (count > 0) {
       console.warn(
         `[hi0-sqlite-world] marked ${count} orphaned in-flight side-effect intent(s) as unknown to prevent blind replay`,
@@ -2108,6 +2104,14 @@ export class SqliteDurableWorld implements World {
     this.inFlightQueueSeqs.clear();
     this.drainErrorStreak = 0;
     this.queueRecoveryErrorStreak = 0;
+  }
+
+  recoverAfterRestore(): { recoveredQueueDeliveries: number; recoveredSideEffectIntents: number } {
+    if (this.closed) return { recoveredQueueDeliveries: 0, recoveredSideEffectIntents: 0 };
+    return {
+      recoveredQueueDeliveries: this.recoverOrphanedQueueDeliveries(true),
+      recoveredSideEffectIntents: this.recoverOrphanedSideEffectIntents(true),
+    };
   }
 
   /**

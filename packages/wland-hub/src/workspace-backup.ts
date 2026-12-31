@@ -687,37 +687,35 @@ export function exportWorkspaceBackupArchive(deps: WorkspaceBackupDeps): {
       managedHost.exportSqliteSnapshot(rawSnapPath);
       const scrubDb = new DatabaseSync(rawSnapPath);
       try {
-        const hasCredsTable = Boolean(
-          scrubDb
-            .prepare(
-              `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'provider_credentials'`,
-            )
-            .get(),
-        );
-        if (hasCredsTable) {
-          scrubDb.exec(
-            `UPDATE provider_credentials
-             SET api_key = NULL,
-                 oauth_access_token = NULL,
-                 oauth_refresh_token = NULL`,
-          );
-          const provRow = scrubDb
-            .prepare('SELECT COUNT(*) AS cnt FROM provider_credentials')
-            .get() as { cnt?: number } | undefined;
+        const hasScrubTable = (table: string): boolean =>
+          Boolean(scrubDb.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`).get(table));
+        const now = Date.now();
+        if (hasScrubTable('provider_credentials')) {
+          scrubDb.exec(`UPDATE provider_credentials SET api_key = NULL, oauth_access_token = NULL, oauth_refresh_token = NULL`);
+          const provRow = scrubDb.prepare('SELECT COUNT(*) AS cnt FROM provider_credentials').get() as { cnt?: number } | undefined;
           providerProfiles = Number(provRow?.cnt ?? 0);
         }
-        const hasSessionsTable = Boolean(
+        if (hasScrubTable('managed_sessions')) {
           scrubDb
-            .prepare(
-              `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'managed_sessions'`,
-            )
-            .get(),
-        );
-        if (hasSessionsTable) {
-          const convRow = scrubDb
-            .prepare('SELECT COUNT(*) AS cnt FROM managed_sessions')
-            .get() as { cnt?: number } | undefined;
+            .prepare(`UPDATE managed_sessions SET status = 'idle', pending_question_json = NULL, updated_at = ? WHERE status IN ('running', 'waiting_question', 'waiting_human')`)
+            .run(now);
+          const convRow = scrubDb.prepare('SELECT COUNT(*) AS cnt FROM managed_sessions').get() as { cnt?: number } | undefined;
           conversations = Number(convRow?.cnt ?? 0);
+        }
+        if (hasScrubTable('managed_task_queue')) {
+          scrubDb
+            .prepare(`UPDATE managed_task_queue SET status = 'failed', error = COALESCE(error, 'Interrupted by backup snapshot'), completed_at = COALESCE(completed_at, ?), updated_at = ? WHERE status = 'running'`)
+            .run(now, now);
+        }
+        if (hasScrubTable('fx_world_queue')) {
+          scrubDb
+            .prepare(`UPDATE fx_world_queue SET status = 'pending', available_at = ?, boot_id = NULL, updated_at = ? WHERE status = 'delivering'`)
+            .run(now, now);
+        }
+        if (hasScrubTable('fx_side_effect_ledger')) {
+          scrubDb
+            .prepare(`UPDATE fx_side_effect_ledger SET outcome = 'unknown', error_message = COALESCE(error_message, 'Backup snapshot captured before tool receipt was recorded'), updated_at = ? WHERE outcome = 'in_flight'`)
+            .run(now);
         }
         // Purge free pages so no residual secret bytes survive in unallocated SQLite space
         scrubDb.exec('VACUUM');

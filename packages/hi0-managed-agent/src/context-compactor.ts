@@ -656,11 +656,7 @@ export class BackgroundPreCompactor {
           this.readyBySession.delete(sessionId);
           stored = undefined;
           if (!this.inflightBySession.has(sessionId)) {
-            return {
-              hit: false,
-              elapsedMs: Math.max(0, this.now() - t0),
-              staleReason: `seq_lag_${preSeqLag}`,
-            };
+            return { hit: false, elapsedMs: Math.max(0, this.now() - t0), staleReason: `seq_lag_${preSeqLag}` };
           }
         }
       }
@@ -674,11 +670,7 @@ export class BackgroundPreCompactor {
 
       const inflightSeqLag = Math.max(0, currentLatestSeq - inflight.targetSeq);
       if (inflightSeqLag > this.maxSeqLag) {
-        return {
-          hit: false,
-          elapsedMs: Math.max(0, this.now() - t0),
-          staleReason: `inflight_seq_lag_${inflightSeqLag}`,
-        };
+        return { hit: false, elapsedMs: Math.max(0, this.now() - t0), staleReason: `inflight_seq_lag_${inflightSeqLag}` };
       }
 
       let waitTimer: ReturnType<typeof setTimeout> | null = null;
@@ -791,6 +783,14 @@ export class BackgroundPreCompactor {
       this.inflightBySession.delete(sessionId);
       inflight.abortWaiters();
     }
+  }
+
+  clear(): void {
+    this.readyBySession.clear();
+    for (const inflight of this.inflightBySession.values()) {
+      inflight.abortWaiters();
+    }
+    this.inflightBySession.clear();
   }
 
   hasReady(sessionId: string): boolean {
