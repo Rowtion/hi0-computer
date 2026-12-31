@@ -371,8 +371,7 @@ public func computeOrbPanelFrame(
     return FusionRect(x: clampedX, y: clampedY, width: w, height: h)
 }
 
-/// Formats every Hi0 native window title with the `✦` identity badge + role suffix so users
-/// never confuse Hi0 isolated windows with host Chrome or host Terminal windows.
+/// Formats Hi0 native window titles cleanly without symbol noise or technical jargon.
 public func formatFusionWindowTitle(
     kind: FusionWindowKind,
     rawTitle: String,
@@ -390,32 +389,25 @@ public func formatFusionWindowTitle(
         stripped = trimmed
     }
 
-    let role: String
-    let fallback: String
     switch kind {
-    case .browser:
-        role = isZh ? "浏览器" : "Browser"
-        fallback = isZh ? "Hi0 隔离浏览器" : "Hi0 Isolated Browser"
-    case .artifact:
-        role = "Hi0"
-        fallback = isZh ? "Hi0 作品" : "Hi0 Artifact"
-    case .wayland:
-        role = isZh ? "隔离应用" : "Isolated App"
-        fallback = isZh ? "Hi0 车间应用" : "Hi0 Workshop App"
     case .panel:
-        role = "Hi0"
-        fallback = isZh ? "Hi0" : "Hi0"
+        return "Hi0"
     case .settings:
-        return isZh ? "✦ Hi0 设置" : "✦ Hi0 Settings"
+        return isZh ? "Hi0 设置" : "Hi0 Settings"
+    case .browser:
+        let fallback = isZh ? "Hi0 浏览器" : "Hi0 Browser"
+        if stripped.isEmpty || stripped == "Hi0 浏览器" || stripped == "Hi0 Browser" {
+            return fallback
+        }
+        return stripped.hasSuffix("— Hi0") ? stripped : "\(stripped) — Hi0"
+    case .artifact, .wayland:
+        if stripped.isEmpty || stripped == "Hi0" {
+            return "Hi0"
+        }
+        return stripped.hasSuffix("— Hi0") ? stripped : "\(stripped) — Hi0"
     case .classic:
-        return stripped.isEmpty ? "Hi0 Computer" : stripped
+        return stripped.isEmpty ? "Hi0" : stripped
     }
-
-    let base = stripped.isEmpty ? fallback : stripped
-    if base.hasSuffix("· \(role)") || base.hasSuffix("· Hi0") {
-        return "✦ \(base)"
-    }
-    return "✦ \(base) · \(role)"
 }
 
 /// Policy for releasing the Layer-3 on-demand Command/Library/Settings panel WKWebView

@@ -95,9 +95,9 @@ impl FusionWindowKind {
     pub const fn default_size(self) -> (f64, f64) {
         match self {
             Self::Browser => (1220.0, 820.0),
-            Self::Settings => (760.0, 640.0),
+            Self::Settings => (880.0, 640.0),
             Self::Artifact => (1120.0, 760.0),
-            Self::Panel => (1040.0, 680.0),
+            Self::Panel => (1040.0, 700.0),
             Self::Wayland => (980.0, 660.0),
             Self::Classic => (1360.0, 880.0),
         }
@@ -245,7 +245,7 @@ pub fn nearest_fusion_corner(point: FusionPoint, visible_frame: FusionRect) -> F
     }
 }
 
-/// Formats Hi0 native window titles with the `✦` identity badge & zh/en role suffix.
+/// Formats Hi0 native window titles cleanly without symbol noise or technical jargon.
 pub fn format_fusion_window_title(kind: FusionWindowKind, raw_title: &str, locale: &str) -> String {
     let trimmed = raw_title.trim();
     let is_zh = locale.trim().to_ascii_lowercase().starts_with("zh");
@@ -255,37 +255,39 @@ pub fn format_fusion_window_title(kind: FusionWindowKind, raw_title: &str, local
         .map(str::trim)
         .unwrap_or(trimmed);
 
-    let (role, fallback) = match (kind, is_zh) {
-        (FusionWindowKind::Browser, true) => ("浏览器", "Hi0 隔离浏览器"),
-        (FusionWindowKind::Browser, false) => ("Browser", "Hi0 Isolated Browser"),
-        (FusionWindowKind::Artifact, true) => ("Hi0", "Hi0 作品"),
-        (FusionWindowKind::Artifact, false) => ("Hi0", "Hi0 Artifact"),
-        (FusionWindowKind::Wayland, true) => ("隔离应用", "Hi0 车间应用"),
-        (FusionWindowKind::Wayland, false) => ("Isolated App", "Hi0 Workshop App"),
-        (FusionWindowKind::Panel, _) if stripped.is_empty() || stripped == "Hi0" => {
-            return "✦ Hi0".to_string();
-        }
-        (FusionWindowKind::Panel, _) => ("Hi0", "Hi0"),
-        (FusionWindowKind::Settings, true) => return "✦ Hi0 设置".to_string(),
-        (FusionWindowKind::Settings, false) => return "✦ Hi0 Settings".to_string(),
-        (FusionWindowKind::Classic, _) => {
-            return if stripped.is_empty() {
-                "Hi0 Computer"
+    match kind {
+        FusionWindowKind::Panel => "Hi0".to_string(),
+        FusionWindowKind::Settings => if is_zh { "Hi0 设置" } else { "Hi0 Settings" }.to_string(),
+        FusionWindowKind::Browser => {
+            let fallback = if is_zh {
+                "Hi0 浏览器"
             } else {
-                stripped
+                "Hi0 Browser"
+            };
+            if stripped.is_empty() || stripped == "Hi0 浏览器" || stripped == "Hi0 Browser" {
+                fallback.to_string()
+            } else if stripped.ends_with("— Hi0") {
+                stripped.to_string()
+            } else {
+                format!("{stripped} — Hi0")
             }
-            .to_string();
         }
-    };
-    let base = if stripped.is_empty() {
-        fallback
-    } else {
-        stripped
-    };
-    if base.ends_with(&format!("· {role}")) || base.ends_with("· Hi0") {
-        format!("✦ {base}")
-    } else {
-        format!("✦ {base} · {role}")
+        FusionWindowKind::Artifact | FusionWindowKind::Wayland => {
+            if stripped.is_empty() || stripped == "Hi0" {
+                "Hi0".to_string()
+            } else if stripped.ends_with("— Hi0") {
+                stripped.to_string()
+            } else {
+                format!("{stripped} — Hi0")
+            }
+        }
+        FusionWindowKind::Classic => {
+            if stripped.is_empty() {
+                "Hi0".to_string()
+            } else {
+                stripped.to_string()
+            }
+        }
     }
 }
 

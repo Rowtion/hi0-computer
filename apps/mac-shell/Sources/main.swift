@@ -249,10 +249,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var statusItem: NSStatusItem?
     private var statusToggleWindowItem: NSMenuItem?
     private var statusFusionVoiceItem: NSMenuItem?
-    private var statusFusionWakeWordItem: NSMenuItem?
     private var statusFusionPanelItem: NSMenuItem?
-    private var statusFusionBrowserItem: NSMenuItem?
-    private var statusFusionClassicItem: NSMenuItem?
+    private var statusFusionSettingsItem: NSMenuItem?
     private var statusRuntimeItem: NSMenuItem?
     private var statusBrowserItem: NSMenuItem?
     private var statusLogsItem: NSMenuItem?
@@ -1777,70 +1775,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         let s = shellStrings
         if isNativeFusionEnabled {
-            let orbItem = NSMenuItem(title: "", action: #selector(toggleFusionOrb), keyEquivalent: "")
-            orbItem.target = self
-            statusToggleWindowItem = orbItem
-            menu.addItem(orbItem)
+            let panelItem = NSMenuItem(title: "", action: #selector(openFusionPanelFromMenu), keyEquivalent: "")
+            panelItem.target = self
+            statusFusionPanelItem = panelItem
+            menu.addItem(panelItem)
 
             let voiceItem = NSMenuItem(title: "", action: #selector(toggleFusionVoice), keyEquivalent: "")
             voiceItem.target = self
             statusFusionVoiceItem = voiceItem
             menu.addItem(voiceItem)
 
-            let wakeWordItem = NSMenuItem(title: "", action: #selector(toggleFusionWakeWord), keyEquivalent: "")
-            wakeWordItem.target = self
-            statusFusionWakeWordItem = wakeWordItem
-            menu.addItem(wakeWordItem)
+            let orbItem = NSMenuItem(title: "", action: #selector(toggleFusionOrb), keyEquivalent: "")
+            orbItem.target = self
+            statusToggleWindowItem = orbItem
+            menu.addItem(orbItem)
 
-            let panelItem = NSMenuItem(title: "", action: #selector(openFusionPanelFromMenu), keyEquivalent: "")
-            panelItem.target = self
-            statusFusionPanelItem = panelItem
-            menu.addItem(panelItem)
+            menu.addItem(.separator())
 
-            let isolatedBrowserItem = NSMenuItem(title: "", action: #selector(openFusionBrowserFromMenu), keyEquivalent: "")
-            isolatedBrowserItem.target = self
-            statusFusionBrowserItem = isolatedBrowserItem
-            menu.addItem(isolatedBrowserItem)
+            let settingsItem = NSMenuItem(title: "", action: #selector(openFusionSettingsFromMenu), keyEquivalent: "")
+            settingsItem.target = self
+            statusFusionSettingsItem = settingsItem
+            menu.addItem(settingsItem)
 
-            let classicItem = NSMenuItem(title: "", action: #selector(toggleMainWindow), keyEquivalent: "")
-            classicItem.target = self
-            statusFusionClassicItem = classicItem
-            menu.addItem(classicItem)
+            menu.addItem(.separator())
+
+            let quitItem = NSMenuItem(title: "", action: #selector(quitApplication), keyEquivalent: "")
+            quitItem.target = self
+            statusQuitItem = quitItem
+            menu.addItem(quitItem)
         } else {
             let toggleItem = NSMenuItem(title: s.openSpace, action: #selector(toggleMainWindow), keyEquivalent: "")
             toggleItem.target = self
             statusToggleWindowItem = toggleItem
             menu.addItem(toggleItem)
+
+            let runtimeItem = NSMenuItem(title: s.runtimeRunning, action: nil, keyEquivalent: "")
+            runtimeItem.isEnabled = false
+            statusRuntimeItem = runtimeItem
+            menu.addItem(runtimeItem)
+
+            menu.addItem(.separator())
+
+            let browserItem = NSMenuItem(title: s.openInBrowser, action: #selector(openInBrowser), keyEquivalent: "")
+            browserItem.target = self
+            statusBrowserItem = browserItem
+            menu.addItem(browserItem)
+
+            let logsItem = NSMenuItem(title: s.openLogsFolder, action: #selector(openLogsFolder), keyEquivalent: "")
+            logsItem.target = self
+            statusLogsItem = logsItem
+            menu.addItem(logsItem)
+
+            let reloadItem = NSMenuItem(title: s.reload, action: #selector(reloadPage), keyEquivalent: "")
+            reloadItem.target = self
+            statusReloadItem = reloadItem
+            menu.addItem(reloadItem)
+
+            menu.addItem(.separator())
+
+            let quitItem = NSMenuItem(title: s.quitHi0, action: #selector(quitApplication), keyEquivalent: "")
+            quitItem.target = self
+            statusQuitItem = quitItem
+            menu.addItem(quitItem)
         }
-
-        let runtimeItem = NSMenuItem(title: s.runtimeRunning, action: nil, keyEquivalent: "")
-        runtimeItem.isEnabled = false
-        statusRuntimeItem = runtimeItem
-        menu.addItem(runtimeItem)
-
-        menu.addItem(.separator())
-
-        let browserItem = NSMenuItem(title: s.openInBrowser, action: #selector(openInBrowser), keyEquivalent: "")
-        browserItem.target = self
-        statusBrowserItem = browserItem
-        menu.addItem(browserItem)
-
-        let logsItem = NSMenuItem(title: s.openLogsFolder, action: #selector(openLogsFolder), keyEquivalent: "")
-        logsItem.target = self
-        statusLogsItem = logsItem
-        menu.addItem(logsItem)
-
-        let reloadItem = NSMenuItem(title: s.reload, action: #selector(reloadPage), keyEquivalent: "")
-        reloadItem.target = self
-        statusReloadItem = reloadItem
-        menu.addItem(reloadItem)
-
-        menu.addItem(.separator())
-
-        let quitItem = NSMenuItem(title: s.quitHi0, action: #selector(quitApplication), keyEquivalent: "")
-        quitItem.target = self
-        statusQuitItem = quitItem
-        menu.addItem(quitItem)
 
         item.menu = menu
         statusItem = item
@@ -1852,27 +1849,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if isNativeFusionEnabled {
             let isZh = currentLocale.lowercased().hasPrefix("zh")
             let orbVisible = fusionCoordinator?.isOrbVisible == true
+            statusFusionPanelItem?.title = isZh ? "打开 Hi0  ⌃⌥K" : "Open Hi0  ⌃⌥K"
+            statusFusionVoiceItem?.title = isZh ? "开始语音对话  ⌃⌥Space" : "Start Voice  ⌃⌥Space"
             statusToggleWindowItem?.title = orbVisible
-                ? (isZh ? "待机隐藏悬浮灵球" : "Hide Floating Orb")
-                : (isZh ? "显示悬浮灵球" : "Show Floating Orb")
-            statusFusionVoiceItem?.title = isZh ? "语音对话  ⌃⌥Space" : "Live Voice  ⌃⌥Space"
-            statusFusionWakeWordItem?.title = isZh ? "离线语音唤醒「Hi Zero」" : "Offline Wake Word \"Hi Zero\""
-            statusFusionWakeWordItem?.state = (fusionCoordinator?.isWakeWordEnabled == true) ? .on : .off
-            statusFusionPanelItem?.title = isZh ? "打开 Hi0 主窗口  ⌃⌥K" : "Open Hi0 Home  ⌃⌥K"
-            statusFusionBrowserItem?.title = isZh ? "打开 ✦ Hi0 隔离浏览器" : "Open ✦ Hi0 Browser"
-            let classicVisible = window?.isVisible == true && window?.isMiniaturized == false
-            statusFusionClassicItem?.title = classicVisible
-                ? (isZh ? "隐藏经典桌面窗口" : "Hide Classic Desktop")
-                : (isZh ? "打开经典桌面窗口" : "Open Classic Desktop")
+                ? (isZh ? "隐藏悬浮球" : "Hide Orb")
+                : (isZh ? "显示悬浮球" : "Show Orb")
+            statusFusionSettingsItem?.title = isZh ? "设置…  ⌘," : "Settings…  ⌘,"
+            statusQuitItem?.title = isZh ? "退出 Hi0" : "Quit Hi0"
         } else {
             let visible = window?.isVisible == true && window?.isMiniaturized == false
             statusToggleWindowItem?.title = visible ? s.hideWindow : s.openSpace
+            statusRuntimeItem?.title = hubReady ? s.runtimeRunning : s.runtimeStarting
+            statusBrowserItem?.title = s.openInBrowser
+            statusLogsItem?.title = s.openLogsFolder
+            statusReloadItem?.title = s.reload
+            statusQuitItem?.title = s.quitHi0
         }
-        statusRuntimeItem?.title = hubReady ? s.runtimeRunning : s.runtimeStarting
-        statusBrowserItem?.title = s.openInBrowser
-        statusLogsItem?.title = s.openLogsFolder
-        statusReloadItem?.title = s.reload
-        statusQuitItem?.title = s.quitHi0
     }
 
     @objc private func toggleFusionOrb() {
@@ -1885,17 +1877,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         fusionCoordinator?.toggleVoiceFromMenu()
     }
 
-    @objc private func toggleFusionWakeWord() {
-        fusionCoordinator?.toggleWakeWordFromMenu()
-        refreshStatusMenuTitles()
-    }
-
     @objc private func openFusionPanelFromMenu() {
         fusionCoordinator?.openPanel(tab: "works")
     }
 
-    @objc private func openFusionBrowserFromMenu() {
-        fusionCoordinator?.openBrowserWindow(locale: currentLocale)
+    @objc private func openFusionSettingsFromMenu() {
+        fusionCoordinator?.openSettingsWindow()
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -2211,6 +2198,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let appItem = NSMenuItem()
         mainMenu.addItem(appItem)
         let appMenu = NSMenu()
+
+        if isNativeFusionEnabled {
+            let isZh = currentLocale.lowercased().hasPrefix("zh")
+            let settingsMenuItem = NSMenuItem(
+                title: isZh ? "设置…" : "Settings…",
+                action: #selector(openFusionSettingsFromMenu),
+                keyEquivalent: ","
+            )
+            settingsMenuItem.keyEquivalentModifierMask = [.command]
+            settingsMenuItem.target = self
+            appMenu.addItem(settingsMenuItem)
+            appMenu.addItem(.separator())
+        }
 
         // D13: Do NOT hijack Cmd+W / Cmd+R / Cmd+O so in-app Browser tabs & native windows
         // receive standard shortcuts cleanly; bind shell window actions to modified chords.

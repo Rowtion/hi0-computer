@@ -15,7 +15,7 @@ pub enum FusionHotkeyKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(dead_code)]
 pub enum OrbMenuChoice {
     ToggleVoice,
     QuickComposer,
@@ -28,9 +28,60 @@ pub enum OrbMenuChoice {
     OpenSettings,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct OrbMenuLabels {
+    pub voice: &'static str,
+    pub composer: &'static str,
+    pub open_hi0: String,
+    pub move_corner: &'static str,
+    pub corners: [(FusionCorner, &'static str); 4],
+    pub hide_orb: &'static str,
+    pub settings: &'static str,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn build_orb_menu_labels(
+    voice_active: bool,
+    active_task_count: u32,
+    locale: &str,
+) -> OrbMenuLabels {
+    let zh = locale.trim().to_ascii_lowercase().starts_with("zh");
+    let pick = |z: &'static str, e: &'static str| if zh { z } else { e };
+    let voice = if voice_active {
+        pick("结束语音对话  Ctrl+Alt+Space", "End Voice  Ctrl+Alt+Space")
+    } else {
+        pick(
+            "开始语音对话  Ctrl+Alt+Space",
+            "Start Voice  Ctrl+Alt+Space",
+        )
+    };
+    let open_hi0 = if active_task_count > 0 && zh {
+        format!("打开 Hi0（{active_task_count} 项进行中）  Ctrl+Alt+K")
+    } else if active_task_count > 0 {
+        format!("Open Hi0 ({active_task_count} running)  Ctrl+Alt+K")
+    } else {
+        pick("打开 Hi0  Ctrl+Alt+K", "Open Hi0  Ctrl+Alt+K").into()
+    };
+    OrbMenuLabels {
+        voice,
+        composer: pick("写一句话…", "Type a Message…"),
+        open_hi0,
+        move_corner: pick("停靠角落", "Move to Corner"),
+        corners: [
+            (FusionCorner::BottomRight, pick("右下角", "Bottom Right")),
+            (FusionCorner::BottomLeft, pick("左下角", "Bottom Left")),
+            (FusionCorner::TopLeft, pick("左上角", "Top Left")),
+            (FusionCorner::TopRight, pick("右上角", "Top Right")),
+        ],
+        hide_orb: pick("隐藏悬浮球", "Hide Orb"),
+        settings: pick("设置…", "Settings…"),
+    }
+}
+
 #[cfg(windows)]
 mod imp {
-    use super::{FusionHotkeyKind, OrbMenuChoice};
+    use super::{build_orb_menu_labels, FusionHotkeyKind, OrbMenuChoice};
     use crate::native_fusion::runtime::FusionEvent;
     use crate::native_fusion::FusionCorner;
     use crate::runtime::log_shell;
@@ -248,7 +299,7 @@ mod imp {
         hwnd: isize,
         corner: FusionCorner,
         voice_active: bool,
-        live_viewport_open: bool,
+        _live_viewport_open: bool,
         active_task_count: u32,
         locale: &str,
     ) -> Option<OrbMenuChoice> {
@@ -256,7 +307,7 @@ mod imp {
         if hwnd_ptr.is_null() {
             return None;
         }
-        let zh = locale.to_ascii_lowercase().starts_with("zh");
+        let labels = build_orb_menu_labels(voice_active, active_task_count, locale);
         unsafe {
             let menu = CreatePopupMenu();
             if menu.is_null() {
@@ -265,79 +316,25 @@ mod imp {
             let add = |m, flags, id: usize, s: &str| {
                 let _ = AppendMenuW(m, flags, id, to_wide(s).as_ptr());
             };
-            let pick = |z: &'static str, e: &'static str| if zh { z } else { e };
-            let voice = if voice_active {
-                pick("结束语音对话  Ctrl+Alt+Space", "Stop Voice  Ctrl+Alt+Space")
-            } else {
-                pick(
-                    "开始语音对话  Ctrl+Alt+Space",
-                    "Start Voice  Ctrl+Alt+Space",
-                )
-            };
-            let vp = if live_viewport_open {
-                pick("收起实时活跃窗", "Collapse Live Viewport")
-            } else {
-                pick("展开实时活跃窗", "Show Live Viewport")
-            };
-            let panel = if active_task_count > 0 && zh {
-                format!("打开 Hi0 主窗口（{active_task_count} 个进行中）  Ctrl+Alt+K")
-            } else if active_task_count > 0 {
-                format!("Open Hi0 Home ({active_task_count} running)  Ctrl+Alt+K")
-            } else {
-                pick("打开 Hi0 主窗口  Ctrl+Alt+K", "Open Hi0 Home  Ctrl+Alt+K").into()
-            };
-            add(menu, MF_STRING, 1, voice);
-            add(
-                menu,
-                MF_STRING,
-                2,
-                pick("打字下达指令...", "Quick Text Command..."),
-            );
-            add(menu, MF_STRING, 3, vp);
-            add(menu, MF_STRING, 4, &panel);
+            add(menu, MF_STRING, 1, labels.voice);
+            add(menu, MF_STRING, 2, labels.composer);
+            add(menu, MF_STRING, 4, &labels.open_hi0);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             let cm = CreatePopupMenu();
             if !cm.is_null() {
-                for (id, opt, z, e) in [
-                    (
-                        11usize,
-                        FusionCorner::BottomRight,
-                        "右下角（推荐）",
-                        "Bottom Right",
-                    ),
-                    (12, FusionCorner::BottomLeft, "左下角", "Bottom Left"),
-                    (13, FusionCorner::TopLeft, "左上角", "Top Left"),
-                    (14, FusionCorner::TopRight, "右上角", "Top Right"),
-                ] {
+                for (offset, (opt, label)) in labels.corners.into_iter().enumerate() {
                     let fl = if opt == corner {
                         MF_STRING | MF_CHECKED
                     } else {
                         MF_STRING
                     };
-                    add(cm, fl, id, pick(z, e));
+                    add(cm, fl, 11 + offset, label);
                 }
-                add(menu, MF_POPUP, cm as usize, pick("停靠位置", "Dock Corner"));
+                add(menu, MF_POPUP, cm as usize, labels.move_corner);
             }
-            add(
-                menu,
-                MF_STRING,
-                5,
-                pick("待机隐藏灵球", "Hide Orb to Standby"),
-            );
+            add(menu, MF_STRING, 5, labels.hide_orb);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-            add(
-                menu,
-                MF_STRING,
-                6,
-                pick("打开 ✦ Hi0 隔离浏览器", "Open ✦ Hi0 Browser"),
-            );
-            add(
-                menu,
-                MF_STRING,
-                7,
-                pick("打开经典桌面窗口", "Open Classic Desktop"),
-            );
-            add(menu, MF_STRING, 8, pick("设置...", "Settings..."));
+            add(menu, MF_STRING, 8, labels.settings);
 
             let mut pt = POINT { x: 0, y: 0 };
             let _ = GetCursorPos(&mut pt);
@@ -356,11 +353,8 @@ mod imp {
             match cmd {
                 1 => Some(OrbMenuChoice::ToggleVoice),
                 2 => Some(OrbMenuChoice::QuickComposer),
-                3 => Some(OrbMenuChoice::ToggleViewport),
                 4 => Some(OrbMenuChoice::OpenPanel),
                 5 => Some(OrbMenuChoice::HideStandby),
-                6 => Some(OrbMenuChoice::OpenBrowser),
-                7 => Some(OrbMenuChoice::OpenClassic),
                 8 => Some(OrbMenuChoice::OpenSettings),
                 11 => Some(OrbMenuChoice::Corner(FusionCorner::BottomRight)),
                 12 => Some(OrbMenuChoice::Corner(FusionCorner::BottomLeft)),

@@ -37,13 +37,13 @@ fn parses_corners_window_kinds_and_launch_flags() {
             Some("panel"),
             FusionWindowKind::Panel,
             false,
-            (1040.0, 680.0),
+            (1040.0, 700.0),
         ),
         (
             Some("settings"),
             FusionWindowKind::Settings,
             false,
-            (760.0, 640.0),
+            (880.0, 640.0),
         ),
         (
             Some("classic"),
@@ -151,69 +151,53 @@ fn formats_localized_window_titles_and_sanitizes_paths() {
             FusionWindowKind::Browser,
             "东京机票调研",
             "zh-Hans",
-            "✦ 东京机票调研 · 浏览器",
+            "东京机票调研 — Hi0",
         ),
-        (FusionWindowKind::Browser, "2048", "en", "✦ 2048 · Browser"),
+        (FusionWindowKind::Browser, "2048", "en", "2048 — Hi0"),
+        (FusionWindowKind::Browser, "", "zh-CN", "Hi0 浏览器"),
+        (FusionWindowKind::Browser, "", "en-US", "Hi0 Browser"),
         (
             FusionWindowKind::Browser,
-            "",
+            "Hi0 浏览器",
             "zh-CN",
-            "✦ Hi0 隔离浏览器 · 浏览器",
-        ),
-        (
-            FusionWindowKind::Browser,
-            "",
-            "en-US",
-            "✦ Hi0 Isolated Browser · Browser",
+            "Hi0 浏览器",
         ),
         (
             FusionWindowKind::Artifact,
             "Q4 营收看板",
             "zh-Hans",
-            "✦ Q4 营收看板 · Hi0",
+            "Q4 营收看板 — Hi0",
         ),
-        (FusionWindowKind::Artifact, "", "en", "✦ Hi0 Artifact · Hi0"),
-        (
-            FusionWindowKind::Wayland,
-            "foot",
-            "zh-Hans",
-            "✦ foot · 隔离应用",
-        ),
-        (
-            FusionWindowKind::Wayland,
-            "foot",
-            "en",
-            "✦ foot · Isolated App",
-        ),
-        (FusionWindowKind::Panel, "", "en", "✦ Hi0"),
-        (FusionWindowKind::Panel, "Hi0", "zh-Hans", "✦ Hi0"),
-        (FusionWindowKind::Panel, "Works", "en", "✦ Works · Hi0"),
-        (
-            FusionWindowKind::Settings,
-            "ignored",
-            "zh-Hans",
-            "✦ Hi0 设置",
-        ),
-        (
-            FusionWindowKind::Settings,
-            "ignored",
-            "en",
-            "✦ Hi0 Settings",
-        ),
-        (FusionWindowKind::Classic, "", "en", "Hi0 Computer"),
+        (FusionWindowKind::Artifact, "", "en", "Hi0"),
+        (FusionWindowKind::Artifact, "Hi0", "en", "Hi0"),
+        (FusionWindowKind::Wayland, "foot", "zh-Hans", "foot — Hi0"),
+        (FusionWindowKind::Wayland, "foot", "en", "foot — Hi0"),
+        (FusionWindowKind::Wayland, "", "zh-Hans", "Hi0"),
+        (FusionWindowKind::Panel, "", "en", "Hi0"),
+        (FusionWindowKind::Panel, "Hi0", "zh-Hans", "Hi0"),
+        (FusionWindowKind::Panel, "Works", "en", "Hi0"),
+        (FusionWindowKind::Settings, "ignored", "zh-Hans", "Hi0 设置"),
+        (FusionWindowKind::Settings, "ignored", "en", "Hi0 Settings"),
+        (FusionWindowKind::Classic, "", "en", "Hi0"),
         (FusionWindowKind::Classic, "✦ Custom", "en", "Custom"),
-        // Idempotent when already formatted
+        // Strips leading star prefix and stays idempotent when already formatted
         (
             FusionWindowKind::Browser,
-            "✦ 2048 · Browser",
+            "✦ 2048 — Hi0",
             "en",
-            "✦ 2048 · Browser",
+            "2048 — Hi0",
         ),
         (
             FusionWindowKind::Artifact,
-            "✦ Board · Hi0",
+            "✦ Board — Hi0",
             "en",
-            "✦ Board · Hi0",
+            "Board — Hi0",
+        ),
+        (
+            FusionWindowKind::Wayland,
+            "✦ foot — Hi0",
+            "en",
+            "foot — Hi0",
         ),
     ] {
         assert_eq!(format_fusion_window_title(kind, raw, locale), expected);
@@ -434,4 +418,49 @@ fn parses_all_ipc_actions_generates_js_bridge_and_checks_grace_policy() {
         FusionCorner::TopLeft
     );
     let _ = fs::remove_file(&tmp);
+}
+
+#[test]
+fn builds_clean_consumer_orb_menu_labels_without_jargon() {
+    let zh_idle = win32::build_orb_menu_labels(false, 0, "zh-Hans");
+    assert_eq!(zh_idle.voice, "开始语音对话  Ctrl+Alt+Space");
+    assert_eq!(zh_idle.composer, "写一句话…");
+    assert_eq!(zh_idle.open_hi0, "打开 Hi0  Ctrl+Alt+K");
+    assert_eq!(zh_idle.move_corner, "停靠角落");
+    assert_eq!(
+        zh_idle.corners,
+        [
+            (FusionCorner::BottomRight, "右下角"),
+            (FusionCorner::BottomLeft, "左下角"),
+            (FusionCorner::TopLeft, "左上角"),
+            (FusionCorner::TopRight, "右上角"),
+        ]
+    );
+    assert_eq!(zh_idle.hide_orb, "隐藏悬浮球");
+    assert_eq!(zh_idle.settings, "设置…");
+
+    let zh_busy = win32::build_orb_menu_labels(true, 3, "zh-CN");
+    assert_eq!(zh_busy.voice, "结束语音对话  Ctrl+Alt+Space");
+    assert_eq!(zh_busy.open_hi0, "打开 Hi0（3 项进行中）  Ctrl+Alt+K");
+
+    let en_idle = win32::build_orb_menu_labels(false, 0, "en-US");
+    assert_eq!(en_idle.voice, "Start Voice  Ctrl+Alt+Space");
+    assert_eq!(en_idle.composer, "Type a Message…");
+    assert_eq!(en_idle.open_hi0, "Open Hi0  Ctrl+Alt+K");
+    assert_eq!(en_idle.move_corner, "Move to Corner");
+    assert_eq!(
+        en_idle.corners,
+        [
+            (FusionCorner::BottomRight, "Bottom Right"),
+            (FusionCorner::BottomLeft, "Bottom Left"),
+            (FusionCorner::TopLeft, "Top Left"),
+            (FusionCorner::TopRight, "Top Right"),
+        ]
+    );
+    assert_eq!(en_idle.hide_orb, "Hide Orb");
+    assert_eq!(en_idle.settings, "Settings…");
+
+    let en_busy = win32::build_orb_menu_labels(true, 2, "en");
+    assert_eq!(en_busy.voice, "End Voice  Ctrl+Alt+Space");
+    assert_eq!(en_busy.open_hi0, "Open Hi0 (2 running)  Ctrl+Alt+K");
 }

@@ -263,28 +263,61 @@ final class NativeFusionCoreTests: XCTestCase {
         )
     }
 
-    func testFormatFusionWindowTitleAlwaysCarriesStarBadgeAndRole() {
+    func testFormatFusionWindowTitleUsesCleanConsumerTitlesWithoutJargon() {
+        XCTAssertEqual(formatFusionWindowTitle(kind: .panel, rawTitle: "", locale: "en"), "Hi0")
+        XCTAssertEqual(formatFusionWindowTitle(kind: .panel, rawTitle: "✦ Works", locale: "zh-Hans"), "Hi0")
+
+        XCTAssertEqual(formatFusionWindowTitle(kind: .settings, rawTitle: "", locale: "zh-Hans"), "Hi0 设置")
+        XCTAssertEqual(formatFusionWindowTitle(kind: .settings, rawTitle: "ignored", locale: "en"), "Hi0 Settings")
+
+        XCTAssertEqual(
+            formatFusionWindowTitle(kind: .browser, rawTitle: "", locale: "zh-Hans"),
+            "Hi0 浏览器"
+        )
+        XCTAssertEqual(
+            formatFusionWindowTitle(kind: .browser, rawTitle: "", locale: "en"),
+            "Hi0 Browser"
+        )
         XCTAssertEqual(
             formatFusionWindowTitle(kind: .browser, rawTitle: "东京机票调研", locale: "zh-Hans"),
-            "✦ 东京机票调研 · 浏览器"
+            "东京机票调研 — Hi0"
         )
         XCTAssertEqual(
             formatFusionWindowTitle(kind: .browser, rawTitle: "2048", locale: "en"),
-            "✦ 2048 · Browser"
+            "2048 — Hi0"
         )
+        // Strips leading star prefix and stays idempotent when already formatted
+        XCTAssertEqual(
+            formatFusionWindowTitle(kind: .browser, rawTitle: "✦ 2048 — Hi0", locale: "en"),
+            "2048 — Hi0"
+        )
+        XCTAssertEqual(
+            formatFusionWindowTitle(kind: .browser, rawTitle: "Hi0 浏览器", locale: "zh-Hans"),
+            "Hi0 浏览器"
+        )
+
         XCTAssertEqual(
             formatFusionWindowTitle(kind: .artifact, rawTitle: "Q4 营收看板", locale: "zh-Hans"),
-            "✦ Q4 营收看板 · Hi0"
+            "Q4 营收看板 — Hi0"
         )
+        XCTAssertEqual(formatFusionWindowTitle(kind: .artifact, rawTitle: "", locale: "en"), "Hi0")
+        XCTAssertEqual(
+            formatFusionWindowTitle(kind: .artifact, rawTitle: "✦ Q4 营收看板 — Hi0", locale: "zh-Hans"),
+            "Q4 营收看板 — Hi0"
+        )
+
         XCTAssertEqual(
             formatFusionWindowTitle(kind: .wayland, rawTitle: "foot", locale: "zh-Hans"),
-            "✦ foot · 隔离应用"
+            "foot — Hi0"
         )
-        // Idempotent when already prefixed
+        XCTAssertEqual(formatFusionWindowTitle(kind: .wayland, rawTitle: "", locale: "en"), "Hi0")
         XCTAssertEqual(
-            formatFusionWindowTitle(kind: .browser, rawTitle: "✦ 2048 · Browser", locale: "en"),
-            "✦ 2048 · Browser"
+            formatFusionWindowTitle(kind: .wayland, rawTitle: "✦ foot — Hi0", locale: "en"),
+            "foot — Hi0"
         )
+
+        XCTAssertEqual(formatFusionWindowTitle(kind: .classic, rawTitle: "", locale: "en"), "Hi0")
+        XCTAssertEqual(formatFusionWindowTitle(kind: .classic, rawTitle: "✦ Custom", locale: "en"), "Custom")
     }
 
     func testFusionPanelGracePolicyUnloadsOnlyAfterHiddenGracePeriod() {

@@ -147,9 +147,9 @@ private final class FusionNativeWindowEntry {
     }
 }
 
-/// Orchestrates Layer 2 true native macOS windows (`artifact:<id>`, `browser`, `wayland:<surface>`)
-/// with `✦` identity titlebar badges, park-on-close background preservation for isolated browser/Wayland
-/// apps, and Layer 3 on-demand MD3 panel with automatic 60-second hidden WebView reclamation.
+/// Orchestrates Layer 2 true native macOS windows (`artifact:<id>`, `browser`, `wayland:<surface>`,
+/// `settings`) with park-on-close background preservation for browser/Wayland apps, and the Layer 3
+/// on-demand Hi0 Home window with automatic 60-second hidden WebView reclamation.
 final class FusionWindowManager: NSObject, NSWindowDelegate {
     private let actions: FusionWindowHostActions
     private var entriesById: [String: FusionNativeWindowEntry] = [:]
@@ -215,7 +215,7 @@ final class FusionWindowManager: NSObject, NSWindowDelegate {
             return
         }
 
-        let defaultW: Double = (kind == .browser) ? 1220 : (kind == .settings ? 760 : (kind == .artifact ? 1120 : 980))
+        let defaultW: Double = (kind == .browser) ? 1220 : (kind == .settings ? 880 : (kind == .artifact ? 1120 : 980))
         let defaultH: Double = (kind == .browser) ? 820 : (kind == .settings ? 640 : (kind == .artifact ? 760 : 660))
         let w = max(540, min(width ?? defaultW, 1800))
         let h = max(400, min(height ?? defaultH, 1200))
@@ -227,17 +227,26 @@ final class FusionWindowManager: NSObject, NSWindowDelegate {
         let y = vf.origin.y + max(24, (vf.height - CGFloat(h)) * 0.5) - cascadeOffset
         let rect = NSRect(x: x, y: y, width: CGFloat(w), height: CGFloat(h))
 
+        var styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
+        if kind == .settings {
+            styleMask.insert(.fullSizeContentView)
+        }
         let win = NSWindow(
             contentRect: rect,
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            styleMask: styleMask,
             backing: .buffered,
             defer: false
         )
         win.delegate = self
         win.isReleasedWhenClosed = false
         win.collectionBehavior = [.managed, .fullScreenPrimary, .participatesInCycle]
-        win.minSize = NSSize(width: 520, height: 380)
+        win.minSize = (kind == .settings) ? NSSize(width: 740, height: 520) : NSSize(width: 520, height: 380)
         win.title = formatFusionWindowTitle(kind: kind, rawTitle: title, locale: actions.currentLocale())
+        if kind == .settings {
+            win.titleVisibility = .hidden
+            win.titlebarAppearsTransparent = true
+            win.titlebarSeparatorStyle = .none
+        }
         win.appearance = actions.currentAppearance()
 
         let wv = makeManagedWebView(frame: NSRect(origin: .zero, size: rect.size))
@@ -288,7 +297,7 @@ final class FusionWindowManager: NSObject, NSWindowDelegate {
             kind: .settings,
             title: "",
             urlPath: "/?fusion=settings",
-            width: 760,
+            width: 880,
             height: 640
         )
     }
@@ -316,7 +325,7 @@ final class FusionWindowManager: NSObject, NSWindowDelegate {
         panelActiveTab = tab
 
         if panelWindow == nil {
-            let size = NSSize(width: 1040, height: 680)
+            let size = NSSize(width: 1040, height: 700)
             let screen = NSScreen.main ?? NSScreen.screens.first
             let vf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
             let rect = NSRect(
@@ -334,11 +343,11 @@ final class FusionWindowManager: NSObject, NSWindowDelegate {
             win.delegate = self
             win.isReleasedWhenClosed = false
             win.collectionBehavior = [.managed, .fullScreenPrimary, .participatesInCycle]
-            win.title = "✦ Hi0"
+            win.title = "Hi0"
             win.titleVisibility = .hidden
             win.titlebarAppearsTransparent = true
             win.titlebarSeparatorStyle = .none
-            win.minSize = NSSize(width: 780, height: 520)
+            win.minSize = NSSize(width: 760, height: 520)
             win.appearance = actions.currentAppearance()
             panelWindow = win
         }
@@ -397,6 +406,18 @@ final class FusionWindowManager: NSObject, NSWindowDelegate {
                 rawTitle: entry.rawTitle,
                 locale: locale
             )
+        }
+    }
+
+    func syncWakeWordState(_ enabled: Bool) {
+        let literal = enabled ? "true" : "false"
+        let js = """
+        if (window.hi0Native && window.hi0Native.fusion) { window.hi0Native.fusion.wakeWordEnabled = \(literal); }
+        window.dispatchEvent(new CustomEvent('hi0-fusion-command', { detail: { command: 'set-wake-word', enabled: \(literal) } }));
+        """
+        panelWebView?.evaluateJavaScript(js, completionHandler: nil)
+        for entry in entriesById.values {
+            entry.webView?.evaluateJavaScript(js, completionHandler: nil)
         }
     }
 

@@ -130,11 +130,7 @@ struct FusionOrbHostActions {
     let navigationDelegate: WKNavigationDelegate
     let uiDelegate: WKUIDelegate
     let currentLocale: () -> String
-    let isWakeWordEnabled: () -> Bool
-    let onToggleWakeWord: () -> Void
     let onOpenPanel: (String) -> Void
-    let onOpenBrowserWindow: () -> Void
-    let onOpenClassicDesktop: () -> Void
     let onOpenSettings: () -> Void
     let onQuit: () -> Void
     let onLog: (String) -> Void

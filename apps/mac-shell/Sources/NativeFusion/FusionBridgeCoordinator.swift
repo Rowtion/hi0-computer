@@ -63,7 +63,6 @@ final class FusionBridgeCoordinator: NSObject {
         )
         self.windowManager = wm
 
-        var wakeWordRef: (() -> FusionWakeWordController?) = { nil }
         self.orbController = FusionOrbPanelController(
             actions: FusionOrbHostActions(
                 makeConfiguration: makeConfiguration,
@@ -71,20 +70,7 @@ final class FusionBridgeCoordinator: NSObject {
                 navigationDelegate: navigationDelegate,
                 uiDelegate: uiDelegate,
                 currentLocale: currentLocale,
-                isWakeWordEnabled: { wakeWordRef()?.isEnabled == true },
-                onToggleWakeWord: { wakeWordRef()?.toggle(userInitiated: true) },
                 onOpenPanel: { tab in wm.openPanel(tab: tab) },
-                onOpenBrowserWindow: {
-                    wm.openWindow(
-                        windowId: "browser",
-                        kind: .browser,
-                        title: currentLocale().lowercased().hasPrefix("zh") ? "隔离浏览器" : "Isolated Browser",
-                        urlPath: "/?fusion=browser",
-                        width: 1220,
-                        height: 820
-                    )
-                },
-                onOpenClassicDesktop: onOpenClassicDesktop,
                 onOpenSettings: { wm.openSettingsWindow() },
                 onQuit: onQuit,
                 onLog: onLog
@@ -105,12 +91,12 @@ final class FusionBridgeCoordinator: NSObject {
                     "command": "set-wake-word",
                     "enabled": enabled,
                 ])
+                self.windowManager.syncWakeWordState(enabled)
                 self.onWakeWordStateChanged(enabled)
             },
             onLog: onLog
         )
         self.wakeWordController = wakeController
-        wakeWordRef = { [weak self] in self?.wakeWordController }
     }
 
     func installHotkeys() {
@@ -142,11 +128,8 @@ final class FusionBridgeCoordinator: NSObject {
         guard isHubReady() else { return }
         if !orbController.isVisible {
             orbController.showFromStandby(hubReady: true, toggleVoiceAfterWake: false)
-            return
         }
-        if !windowManager.hasVisibleNativeWindows {
-            windowManager.openPanel(tab: "works")
-        }
+        windowManager.openPanel(tab: "works")
     }
 
     func toggleOrbVisibility() {
@@ -156,10 +139,6 @@ final class FusionBridgeCoordinator: NSObject {
     func toggleVoiceFromMenu() {
         guard isHubReady() else { return }
         orbController.showFromStandby(hubReady: true, toggleVoiceAfterWake: true)
-    }
-
-    func toggleWakeWordFromMenu() {
-        wakeWordController?.toggle(userInitiated: true)
     }
 
     func setWakeWordEnabled(_ enabled: Bool, userInitiated: Bool = true) {
@@ -178,19 +157,6 @@ final class FusionBridgeCoordinator: NSObject {
     func openSettingsWindow() {
         guard isHubReady() else { return }
         windowManager.openSettingsWindow()
-    }
-
-    func openBrowserWindow(locale: String) {
-        guard isHubReady() else { return }
-        let title = locale.lowercased().hasPrefix("zh") ? "隔离浏览器" : "Isolated Browser"
-        windowManager.openWindow(
-            windowId: "browser",
-            kind: .browser,
-            title: title,
-            urlPath: "/?fusion=browser",
-            width: 1220,
-            height: 820
-        )
     }
 
     func reloadOrb() {
@@ -304,11 +270,9 @@ final class FusionBridgeCoordinator: NSObject {
         case "showOrbContextMenu":
             let payload = dict["payload"] as? [String: Any]
             let voiceActive = (payload?["voiceActive"] as? Bool) ?? false
-            let liveViewportOpen = (payload?["liveViewportOpen"] as? Bool) ?? false
             let activeTaskCount = (payload?["activeTaskCount"] as? NSNumber)?.intValue ?? 0
             orbController.presentContextMenu(
                 voiceActive: voiceActive,
-                liveViewportOpen: liveViewportOpen,
                 activeTaskCount: activeTaskCount
             )
         case "openClassicDesktop":
