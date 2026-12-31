@@ -186,12 +186,9 @@ final class FusionWindowManager: NSObject, NSWindowDelegate {
             openPanel(tab: "works")
             return
         }
-        if kind == .settings {
-            openSettingsWindow()
-            return
-        }
+        let resolvedId = (kind == .settings) ? "settings" : safeId
 
-        if let existing = entriesById[safeId] {
+        if let existing = entriesById[resolvedId] {
             existing.unloadWorkItem?.cancel()
             existing.unloadWorkItem = nil
             existing.rawTitle = title
@@ -214,7 +211,7 @@ final class FusionWindowManager: NSObject, NSWindowDelegate {
             }
             existing.window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
-            actions.onLog("fusion focused native window id=\(safeId) kind=\(kind.rawValue)")
+            actions.onLog("fusion focused native window id=\(resolvedId) kind=\(kind.rawValue)")
             return
         }
 
@@ -247,18 +244,18 @@ final class FusionWindowManager: NSObject, NSWindowDelegate {
         win.contentView = wv
 
         let entry = FusionNativeWindowEntry(
-            id: safeId,
+            id: resolvedId,
             kind: kind,
             urlPath: urlPath,
             rawTitle: title,
             window: win,
             webView: wv
         )
-        entriesById[safeId] = entry
-        idByWindowNumber[win.windowNumber] = safeId
+        entriesById[resolvedId] = entry
+        idByWindowNumber[win.windowNumber] = resolvedId
 
         let authURL = actions.buildAuthURL(urlPath)
-        actions.onLog("fusion opening native window id=\(safeId) kind=\(kind.rawValue) path=\(urlPath)")
+        actions.onLog("fusion opening native window id=\(resolvedId) kind=\(kind.rawValue) path=\(urlPath)")
         wv.load(URLRequest(url: authURL))
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)

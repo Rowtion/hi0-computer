@@ -90,6 +90,12 @@ test('mac-shell NativeFusion modules are thin WKWebView orchestrators with zero 
   assert.match(winSwift, /formatFusionWindowTitle/);
   assert.match(winSwift, /FusionPanelGracePolicy/);
   assert.doesNotMatch(winSwift, /AXIsProcessTrusted|CGPreflightScreenCaptureAccess/);
+  // Regression guard: openWindow(kind: .settings) must NEVER recurse back into openSettingsWindow()
+  assert.doesNotMatch(
+    winSwift,
+    /if kind == \.settings\s*\{[\s\S]*?openSettingsWindow\(\)/,
+    'openWindow(kind: .settings) must not recurse into openSettingsWindow()',
+  );
 
   const keychainSwift = readRepoFile('apps/mac-shell/Sources/NativeFusion/MacKeychainVault.swift');
   assert.match(keychainSwift, /kSecUseDataProtectionKeychain/);
