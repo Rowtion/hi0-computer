@@ -43,6 +43,265 @@ public struct FusionRect: Equatable, Sendable {
     }
 }
 
+public struct FusionPoint: Equatable, Sendable {
+    public let x: Double
+    public let y: Double
+
+    public init(x: Double, y: Double) {
+        self.x = x
+        self.y = y
+    }
+}
+
+/// Returns the screen corner closest to `point` inside macOS AppKit coordinates
+/// (bottom-left origin, increasing Y upward). Exact center ties favor `.bottomRight`.
+public func nearestFusionCorner(point: FusionPoint, visibleFrame: FusionRect) -> FusionCorner {
+    let midX = visibleFrame.x + max(0, visibleFrame.width) * 0.5
+    let midY = visibleFrame.y + max(0, visibleFrame.height) * 0.5
+    let isRight = point.x >= midX
+    let isTop = point.y > midY
+    switch (isRight, isTop) {
+    case (true, false):
+        return .bottomRight
+    case (false, false):
+        return .bottomLeft
+    case (false, true):
+        return .topLeft
+    case (true, true):
+        return .topRight
+    }
+}
+
+/// Bounds limits and anti-jitter coalescing policy for the floating Layer-1 Orb panel.
+public enum FusionOrbBoundsPolicy {
+    public static let minWidth: Double = 128.0
+    public static let maxWidth: Double = 480.0
+    public static let minHeight: Double = 128.0
+    public static let maxHeight: Double = 640.0
+    public static let sizeDeltaThreshold: Double = 1.5
+    public static let heightCoalesceThreshold: Double = 6.0
+}
+
+public struct FusionOrbBoundsDecision: Equatable, Sendable {
+    public let targetWidth: Double
+    public let targetHeight: Double
+    public let shouldUpdateFrame: Bool
+    public let shouldAnimate: Bool
+
+    public init(
+        targetWidth: Double,
+        targetHeight: Double,
+        shouldUpdateFrame: Bool,
+        shouldAnimate: Bool
+    ) {
+        self.targetWidth = targetWidth
+        self.targetHeight = targetHeight
+        self.shouldUpdateFrame = shouldUpdateFrame
+        self.shouldAnimate = shouldAnimate
+    }
+}
+
+/// Evaluates an incoming `setOrbBounds` request against the panel's current size, clamping to
+/// generous 480x640 Live Viewport + subtitle headroom, ignoring updates during active drags,
+/// and coalescing tiny height deltas (<= 6pt) so streaming captions never cause frame jitter.
+public func evaluateOrbBoundsUpdate(
+    currentWidth: Double,
+    currentHeight: Double,
+    requestedWidth: Double,
+    requestedHeight: Double,
+    cornerChanged: Bool,
+    immediate: Bool,
+    isInteractionLocked: Bool
+) -> FusionOrbBoundsDecision {
+    if isInteractionLocked {
+        return FusionOrbBoundsDecision(
+            targetWidth: currentWidth,
+            targetHeight: currentHeight,
+            shouldUpdateFrame: false,
+            shouldAnimate: false
+        )
+    }
+
+    let safeW = requestedWidth.isFinite ? requestedWidth : currentWidth
+    let safeH = requestedHeight.isFinite ? requestedHeight : currentHeight
+    let clampedW = ceil(max(FusionOrbBoundsPolicy.minWidth, min(safeW, FusionOrbBoundsPolicy.maxWidth)))
+    let clampedH = ceil(max(FusionOrbBoundsPolicy.minHeight, min(safeH, FusionOrbBoundsPolicy.maxHeight)))
+
+    let dw = abs(clampedW - currentWidth)
+    let dh = abs(clampedH - currentHeight)
+
+    if !cornerChanged && dw <= FusionOrbBoundsPolicy.sizeDeltaThreshold && dh <= FusionOrbBoundsPolicy.sizeDeltaThreshold {
+        return FusionOrbBoundsDecision(
+            targetWidth: currentWidth,
+            targetHeight: currentHeight,
+            shouldUpdateFrame: false,
+            shouldAnimate: false
+        )
+    }
+
+    // Coalesce tiny height-only deltas (<= 6pt) when not immediate to avoid 0.16s animation jitter
+    // during streaming captions while bounding maximum drift to 6pt (well within the 68pt aura pad).
+    if !cornerChanged && !immediate
+        && dw <= FusionOrbBoundsPolicy.sizeDeltaThreshold
+        && dh <= FusionOrbBoundsPolicy.heightCoalesceThreshold {
+        return FusionOrbBoundsDecision(
+            targetWidth: currentWidth,
+            targetHeight: currentHeight,
+            shouldUpdateFrame: false,
+            shouldAnimate: false
+        )
+    }
+
+    let shouldAnimate = !immediate && (
+        cornerChanged
+            || dw > FusionOrbBoundsPolicy.sizeDeltaThreshold
+            || dh > FusionOrbBoundsPolicy.heightCoalesceThreshold
+    )
+    return FusionOrbBoundsDecision(
+        targetWidth: clampedW,
+        targetHeight: clampedH,
+        shouldUpdateFrame: true,
+        shouldAnimate: shouldAnimate
+    )
+}
+
+/// Pure offline wake-word phrase matcher for on-device Apple Speech recognition transcripts.
+public enum FusionWakeWordMatcher {
+    private static let englishPhrases: [(tokens: [String], canonical: String)] = [
+        (["hi", "zero"], "hi zero"),
+        (["hey", "zero"], "hey zero"),
+        (["hi", "0"], "hi zero"),
+        (["hey", "0"], "hey zero"),
+    ]
+
+    private static let cjkPhrases: [(needle: String, canonical: String)] = [
+        ("你好零", "你好零"),
+        ("嗨零", "嗨零"),
+        ("你好0", "你好零"),
+        ("嗨0", "嗨零"),
+    ]
+
+    public static func normalizeTranscript(_ raw: String) -> String {
+        let lowered = raw.lowercased()
+        let cleaned = lowered.unicodeScalars.map { scalar -> Character in
+            if CharacterSet.punctuationCharacters.contains(scalar)
+                || CharacterSet.symbols.contains(scalar)
+                || CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                return " "
+            }
+            return Character(scalar)
+        }
+        return String(cleaned)
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+    }
+
+    /// Returns the matched canonical wake phrase if `transcript` contains a supported wake word,
+    /// using whole-word matching for English phrases and space-insensitive matching for Chinese phrases.
+    public static func matchPhrase(in transcript: String) -> String? {
+        let normalized = normalizeTranscript(transcript)
+        guard !normalized.isEmpty else { return nil }
+
+        let compact = normalized.replacingOccurrences(of: " ", with: "")
+        for entry in cjkPhrases where compact.contains(entry.needle) {
+            return entry.canonical
+        }
+
+        let tokens = normalized.split(separator: " ").map(String.init)
+        if tokens.count >= 2 {
+            for entry in englishPhrases {
+                let len = entry.tokens.count
+                guard tokens.count >= len else { continue }
+                for idx in 0...(tokens.count - len) {
+                    if Array(tokens[idx..<(idx + len)]) == entry.tokens {
+                        return entry.canonical
+                    }
+                }
+            }
+        }
+        return nil
+    }
+}
+
+/// Stateful cooldown and active-voice suppression gate for the offline wake-word controller.
+public struct FusionWakeWordGate: Equatable, Sendable {
+    public static let defaultCooldownSeconds: TimeInterval = 2.5
+
+    public let cooldownSeconds: TimeInterval
+    private var lastTriggerUptime: TimeInterval?
+
+    public init(cooldownSeconds: TimeInterval = FusionWakeWordGate.defaultCooldownSeconds) {
+        self.cooldownSeconds = max(0, cooldownSeconds)
+    }
+
+    public mutating func reset() {
+        lastTriggerUptime = nil
+    }
+
+    /// Evaluates a speech transcript at monotonic `now`. Returns the matched canonical wake phrase
+    /// only when Live Duplex Voice is inactive and the cooldown window has elapsed.
+    public mutating func evaluate(
+        transcript: String,
+        now: TimeInterval,
+        isVoiceActive: Bool
+    ) -> String? {
+        guard !isVoiceActive else { return nil }
+        guard let matched = FusionWakeWordMatcher.matchPhrase(in: transcript) else {
+            return nil
+        }
+        if let last = lastTriggerUptime, (now - last) < cooldownSeconds {
+            return nil
+        }
+        lastTriggerUptime = now
+        return matched
+    }
+}
+
+/// Bounded security and size limits for native drag-and-drop onto the corner orb.
+public enum FusionDropFilePolicy {
+    public static let maxFiles: Int = 5
+    public static let maxInlineBase64Bytes: Int = 8 * 1024 * 1024
+    public static let maxTotalInlineBase64Bytes: Int = 16 * 1024 * 1024
+    public static let maxPlainTextChars: Int = 32_768
+
+    /// Classifies a dropped plain-text string: promotes single-line `http(s)://` URLs into the
+    /// `url` slot, and truncates long text payloads safely to `maxPlainTextChars`.
+    public static func classifyDroppedText(_ raw: String?) -> (url: String?, text: String?) {
+        guard let raw else { return (nil, nil) }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return (nil, nil) }
+
+        if !trimmed.contains(where: \.isWhitespace),
+           let parsed = URL(string: trimmed),
+           let scheme = parsed.scheme?.lowercased(),
+           (scheme == "http" || scheme == "https"),
+           let host = parsed.host,
+           !host.isEmpty {
+            return (trimmed, nil)
+        }
+
+        if trimmed.count > maxPlainTextChars {
+            return (nil, String(trimmed.prefix(maxPlainTextChars)))
+        }
+        return (nil, trimmed)
+    }
+}
+
+/// Decides whether Hub startup status should be treated as requiring onboarding takeover.
+/// When Native Fusion is active and an agent provider is already configured (`agentConfigured == true`)
+/// or onboarding has completed, never falsely trigger classic onboarding takeover.
+public func shouldTreatAsNeedsOnboarding(
+    rawNeedsOnboarding: Bool,
+    isNativeFusionEnabled: Bool,
+    agentConfigured: Bool,
+    onboardingCompleted: Bool
+) -> Bool {
+    guard rawNeedsOnboarding else { return false }
+    if onboardingCompleted { return false }
+    if isNativeFusionEnabled && agentConfigured { return false }
+    return true
+}
+
 /// Decides whether the macOS Keychain CLI vault helper should be advertised to `wland-hub`.
 ///
 /// Ad-hoc signed (`codesign --sign -`) local development builds change CDHash on every compile,

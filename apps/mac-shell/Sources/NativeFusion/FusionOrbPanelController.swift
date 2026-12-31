@@ -2,15 +2,111 @@ import Cocoa
 import WebKit
 
 /// Transparent WKWebView that accepts the very first click even when its borderless
-/// floating NSPanel is non-activating, so single-clicking the corner Spirit Orb starts
-/// Live Duplex Voice immediately with zero wasted activation clicks.
+/// floating NSPanel is non-activating, handles native AppKit drag-and-drop (`.fileURL`,
+/// `.URL`, `.string`), and supports smooth direct orb corner dragging without delaying clicks.
 final class FusionTransparentWebView: WKWebView {
+    var isPointInOrbHitArea: ((NSPoint) -> Bool)?
+    var isOrbCornerDragActive: (() -> Bool)?
+    var onOrbDragRequested: ((NSPoint) -> Void)?
+    var onNativeDragStateChanged: ((Bool) -> Void)?
+    var onNativeDropSnapshot: ((FusionRawDropSnapshot) -> Void)?
+
+    private var isNativeDragActive = false
+    private var dragDownScreenPoint: NSPoint?
+    private var swallowedDragSession = false
+
+    override init(frame: CGRect, configuration: WKWebViewConfiguration) {
+        super.init(frame: frame, configuration: configuration)
+        registerForDraggedTypes(FusionOrbDropHandler.supportedPasteboardTypes)
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        registerForDraggedTypes(FusionOrbDropHandler.supportedPasteboardTypes)
+    }
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         return true
     }
 
     override var isOpaque: Bool {
         return false
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        swallowedDragSession = false
+        dragDownScreenPoint = nil
+        if event.clickCount == 1 && !event.modifierFlags.contains(.control) {
+            let screenPt = NSEvent.mouseLocation
+            if isPointInOrbHitArea?(screenPt) == true {
+                dragDownScreenPoint = screenPt
+            }
+        }
+        super.mouseDown(with: event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if isOrbCornerDragActive?() == true {
+            swallowedDragSession = true
+            return
+        }
+        if let down = dragDownScreenPoint {
+            let cur = NSEvent.mouseLocation
+            if hypot(cur.x - down.x, cur.y - down.y) > 18.0 {
+                swallowedDragSession = true
+                dragDownScreenPoint = nil
+                onOrbDragRequested?(down)
+                return
+            }
+        }
+        super.mouseDragged(with: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        dragDownScreenPoint = nil
+        if swallowedDragSession {
+            swallowedDragSession = false
+            return
+        }
+        super.mouseUp(with: event)
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard FusionOrbDropHandler.canAccept(pasteboard: sender.draggingPasteboard) else {
+            return []
+        }
+        setNativeDragActive(true)
+        return .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard isNativeDragActive || FusionOrbDropHandler.canAccept(pasteboard: sender.draggingPasteboard) else {
+            return []
+        }
+        setNativeDragActive(true)
+        return .copy
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        setNativeDragActive(false)
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        setNativeDragActive(false)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let snapshot = FusionOrbDropHandler.extractSnapshot(from: sender.draggingPasteboard)
+        setNativeDragActive(false)
+        guard !snapshot.isEmpty else { return false }
+        onNativeDropSnapshot?(snapshot)
+        return true
+    }
+
+    private func setNativeDragActive(_ active: Bool) {
+        guard isNativeDragActive != active else { return }
+        isNativeDragActive = active
+        onNativeDragStateChanged?(active)
     }
 }
 
@@ -34,6 +130,8 @@ struct FusionOrbHostActions {
     let navigationDelegate: WKNavigationDelegate
     let uiDelegate: WKUIDelegate
     let currentLocale: () -> String
+    let isWakeWordEnabled: () -> Bool
+    let onToggleWakeWord: () -> Void
     let onOpenPanel: (String) -> Void
     let onOpenBrowserWindow: () -> Void
     let onOpenClassicDesktop: () -> Void
@@ -42,24 +140,39 @@ struct FusionOrbHostActions {
     let onLog: (String) -> Void
 }
 
+private struct DeferredOrbBoundsRequest {
+    let width: Double
+    let height: Double
+    let cornerOverride: FusionCorner?
+    let immediate: Bool
+}
+
 /// Manages the Layer 1 corner floating Spirit Orb + Dynamic Island + attached Live Viewport.
 /// Renders ZERO SwiftUI fake chrome — 100% of visual UI comes from the real `FusionOrbApp` React view.
 final class FusionOrbPanelController: NSObject {
     private static let cornerDefaultsKey = "hi0.nativeFusion.corner"
 
-    private let actions: FusionOrbHostActions
+    let actions: FusionOrbHostActions
     private var panel: FusionOrbPanel?
     private var webView: FusionTransparentWebView?
     private var currentSize: NSSize = NSSize(width: 132, height: 132)
     private var loadedHub = false
     private var screenObserver: NSObjectProtocol?
     private var cursorGazeTimer: DispatchSourceTimer?
+    private var orbDragTimer: DispatchSourceTimer?
     private var lastGazeScreenPoint: NSPoint = .zero
     private var lastCursorMoveUptime: TimeInterval = 0
     private var gazeActiveInWeb = false
     private var lastPointerInsideOrb = false
     private var loggedFirstGazeError = false
     private var loggedFirstGazeActive = false
+
+    private var isNativeDragActive = false
+    private var isOrbCornerDragging = false
+    private var dragStartMouseScreen: NSPoint = .zero
+    private var dragStartPanelOrigin: NSPoint = .zero
+    private var deferredBoundsRequest: DeferredOrbBoundsRequest?
+    private weak var previousFrontmostApp: NSRunningApplication?
 
     private(set) var corner: FusionCorner
     private(set) var isInStandby: Bool = false
@@ -79,11 +192,13 @@ final class FusionOrbPanelController: NSObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.repositionPanel(animated: false)
+            guard let self, !self.isOrbCornerDragging else { return }
+            self.repositionPanel(animated: false)
         }
     }
 
     deinit {
+        stopOrbCornerDragTimer()
         stopCursorGazeTracking()
         if let screenObserver {
             NotificationCenter.default.removeObserver(screenObserver)
@@ -114,6 +229,10 @@ final class FusionOrbPanelController: NSObject {
 
     func hideToStandby() {
         isInStandby = true
+        stopOrbCornerDragTimer()
+        isOrbCornerDragging = false
+        isNativeDragActive = false
+        deferredBoundsRequest = nil
         stopCursorGazeTracking()
         panel?.orderOut(nil)
         actions.onLog("fusion orb entered standby (hidden)")
@@ -150,33 +269,120 @@ final class FusionOrbPanelController: NSObject {
         }
     }
 
-    func updateBounds(width: Double, height: Double, cornerOverride: FusionCorner?) {
+    func updateBounds(
+        width: Double,
+        height: Double,
+        cornerOverride: FusionCorner?,
+        immediate: Bool = false
+    ) {
+        if isNativeDragActive || isOrbCornerDragging {
+            deferredBoundsRequest = DeferredOrbBoundsRequest(
+                width: width,
+                height: height,
+                cornerOverride: cornerOverride,
+                immediate: immediate
+            )
+            return
+        }
+
+        let cornerChanged = cornerOverride != nil && cornerOverride != corner
         if let cornerOverride, cornerOverride != corner {
             corner = cornerOverride
             UserDefaults.standard.set(cornerOverride.rawValue, forKey: Self.cornerDefaultsKey)
         }
-        let clampedW = max(128.0, min(width, 460.0))
-        let clampedH = max(128.0, min(height, 480.0))
-        let nextSize = NSSize(width: ceil(clampedW), height: ceil(clampedH))
-        let sizeChanged = abs(nextSize.width - currentSize.width) > 1.5
-            || abs(nextSize.height - currentSize.height) > 1.5
-        currentSize = nextSize
-        repositionPanel(animated: sizeChanged)
+
+        let decision = evaluateOrbBoundsUpdate(
+            currentWidth: Double(currentSize.width),
+            currentHeight: Double(currentSize.height),
+            requestedWidth: width,
+            requestedHeight: height,
+            cornerChanged: cornerChanged,
+            immediate: immediate,
+            isInteractionLocked: false
+        )
+        guard decision.shouldUpdateFrame else { return }
+        currentSize = NSSize(width: decision.targetWidth, height: decision.targetHeight)
+        repositionPanel(animated: decision.shouldAnimate)
+    }
+
+    func focusComposer() {
+        guard let panel else { return }
+        if !NSApp.isActive,
+           let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            previousFrontmostApp = front
+        }
+        panel.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        if let webView {
+            panel.makeFirstResponder(webView)
+        }
+    }
+
+    func blurComposer() {
+        guard let panel else { return }
+        if panel.firstResponder === webView {
+            panel.makeFirstResponder(nil)
+        }
+        if panel.isKeyWindow {
+            panel.resignKey()
+        }
+        let hasOtherVisibleHi0Window = NSApp.windows.contains { win in
+            win !== panel && win.isVisible && !win.isMiniaturized && win.canBecomeKey
+        }
+        if !hasOtherVisibleHi0Window,
+           NSApp.isActive,
+           let prev = previousFrontmostApp,
+           !prev.isTerminated {
+            prev.activate(options: [])
+        }
+        previousFrontmostApp = nil
+    }
+
+    func beginOrbCornerDrag(anchorMouseScreenPoint: NSPoint? = nil) {
+        guard let panel, panel.isVisible, !isOrbCornerDragging else { return }
+        guard (NSEvent.pressedMouseButtons & 1) != 0 else { return }
+
+        dragStartMouseScreen = anchorMouseScreenPoint ?? NSEvent.mouseLocation
+        dragStartPanelOrigin = panel.frame.origin
+        isOrbCornerDragging = true
+
+        stopOrbCornerDragTimer()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(8), leeway: .milliseconds(2))
+        timer.setEventHandler { [weak self] in
+            self?.tickOrbCornerDrag()
+        }
+        orbDragTimer = timer
+        timer.resume()
     }
 
     func dispatchCommand(_ payload: [String: Any]) {
+        dispatchCustomEvent(name: "hi0-fusion-command", detail: payload)
+    }
+
+    func dispatchCustomEvent(name: String, detail: [String: Any]) {
         guard let webView,
-              let data = try? JSONSerialization.data(withJSONObject: payload),
-              let json = String(data: data, encoding: .utf8) else {
+              let json = FusionOrbDropHandler.encodeJSONForJS(detail) else {
             return
         }
-        let js = "window.dispatchEvent(new CustomEvent('hi0-fusion-command', { detail: \(json) }));"
+        let js = "window.dispatchEvent(new CustomEvent('\(name)', { detail: \(json) }));"
         webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
     func teardown(scriptMessageHandlerNames: [String]) {
+        stopOrbCornerDragTimer()
         stopCursorGazeTracking()
+        isOrbCornerDragging = false
+        isNativeDragActive = false
+        deferredBoundsRequest = nil
+        previousFrontmostApp = nil
         if let webView {
+            webView.isPointInOrbHitArea = nil
+            webView.isOrbCornerDragActive = nil
+            webView.onOrbDragRequested = nil
+            webView.onNativeDragStateChanged = nil
+            webView.onNativeDropSnapshot = nil
             let ucc = webView.configuration.userContentController
             for name in scriptMessageHandlerNames {
                 ucc.removeScriptMessageHandler(forName: name)
@@ -192,111 +398,7 @@ final class FusionOrbPanelController: NSObject {
         loadedHub = false
     }
 
-    func presentContextMenu(
-        voiceActive: Bool,
-        liveViewportOpen: Bool,
-        activeTaskCount: Int
-    ) {
-        let isZh = actions.currentLocale().lowercased().hasPrefix("zh")
-        let menu = NSMenu(title: "Hi0")
-        menu.autoenablesItems = false
-
-        let voiceTitle: String
-        if voiceActive {
-            voiceTitle = isZh ? "结束语音对话  ⌃⌥Space" : "Stop Voice  ⌃⌥Space"
-        } else {
-            voiceTitle = isZh ? "开始语音对话  ⌃⌥Space" : "Start Voice  ⌃⌥Space"
-        }
-        let voiceItem = NSMenuItem(title: voiceTitle, action: #selector(handleMenuToggleVoice), keyEquivalent: "")
-        voiceItem.target = self
-        menu.addItem(voiceItem)
-
-        let composerItem = NSMenuItem(
-            title: isZh ? "打字下达指令..." : "Quick Text Command...",
-            action: #selector(handleMenuQuickComposer),
-            keyEquivalent: ""
-        )
-        composerItem.target = self
-        menu.addItem(composerItem)
-
-        let viewportTitle = liveViewportOpen
-            ? (isZh ? "收起实时活跃窗" : "Collapse Live Viewport")
-            : (isZh ? "展开实时活跃窗" : "Show Live Viewport")
-        let viewportItem = NSMenuItem(title: viewportTitle, action: #selector(handleMenuToggleViewport), keyEquivalent: "")
-        viewportItem.target = self
-        menu.addItem(viewportItem)
-
-        let panelTitle = activeTaskCount > 0
-            ? (isZh ? "打开 Hi0 主窗口（\(activeTaskCount) 个进行中）  ⌃⌥K" : "Open Hi0 Home (\(activeTaskCount) running)  ⌃⌥K")
-            : (isZh ? "打开 Hi0 主窗口  ⌃⌥K" : "Open Hi0 Home  ⌃⌥K")
-        let panelItem = NSMenuItem(title: panelTitle, action: #selector(handleMenuOpenPanel), keyEquivalent: "")
-        panelItem.target = self
-        menu.addItem(panelItem)
-
-        menu.addItem(.separator())
-
-        let cornerMenu = NSMenu(title: isZh ? "停靠角落" : "Dock Corner")
-        let cornerOptions: [(FusionCorner, String)] = [
-            (.bottomRight, isZh ? "右下角（推荐）" : "Bottom Right (Recommended)"),
-            (.bottomLeft, isZh ? "左下角" : "Bottom Left"),
-            (.topLeft, isZh ? "左上角" : "Top Left"),
-            (.topRight, isZh ? "右上角" : "Top Right"),
-        ]
-        for (option, title) in cornerOptions {
-            let item = NSMenuItem(title: title, action: #selector(handleMenuSelectCorner(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = option.rawValue
-            item.state = (option == corner) ? .on : .off
-            cornerMenu.addItem(item)
-        }
-        let cornerParent = NSMenuItem(title: isZh ? "停靠位置" : "Dock Corner", action: nil, keyEquivalent: "")
-        cornerParent.submenu = cornerMenu
-        menu.addItem(cornerParent)
-
-        let standbyItem = NSMenuItem(
-            title: isZh ? "待机隐藏灵球（按 ⌃⌥Space 随时唤醒）" : "Hide Orb to Standby (⌃⌥Space to Wake)",
-            action: #selector(handleMenuHideToStandby),
-            keyEquivalent: ""
-        )
-        standbyItem.target = self
-        menu.addItem(standbyItem)
-
-        menu.addItem(.separator())
-
-        let browserItem = NSMenuItem(
-            title: isZh ? "打开 ✦ Hi0 隔离浏览器" : "Open ✦ Hi0 Isolated Browser",
-            action: #selector(handleMenuOpenBrowser),
-            keyEquivalent: ""
-        )
-        browserItem.target = self
-        menu.addItem(browserItem)
-
-        let classicItem = NSMenuItem(
-            title: isZh ? "打开经典桌面窗口" : "Open Classic Desktop Window",
-            action: #selector(handleMenuOpenClassic),
-            keyEquivalent: ""
-        )
-        classicItem.target = self
-        menu.addItem(classicItem)
-
-        let settingsItem = NSMenuItem(
-            title: isZh ? "设置..." : "Settings...",
-            action: #selector(handleMenuOpenSettings),
-            keyEquivalent: ""
-        )
-        settingsItem.target = self
-        menu.addItem(settingsItem)
-
-        menu.addItem(.separator())
-
-        let quitItem = NSMenuItem(
-            title: isZh ? "退出 Hi0 Computer" : "Quit Hi0 Computer",
-            action: #selector(handleMenuQuit),
-            keyEquivalent: ""
-        )
-        quitItem.target = self
-        menu.addItem(quitItem)
-
+    func popUpContextMenu(_ menu: NSMenu) {
         if let view = webView {
             let screenLoc = NSEvent.mouseLocation
             let windowLoc = panel?.convertPoint(fromScreen: screenLoc) ?? .zero
@@ -342,9 +444,115 @@ final class FusionOrbPanelController: NSObject {
         wv.wantsLayer = true
         wv.layer?.backgroundColor = NSColor.clear.cgColor
 
+        wv.isPointInOrbHitArea = { [weak self] screenPoint in
+            guard let self, let panel = self.panel else { return false }
+            let center = self.orbCenterScreenPoint(for: panel.frame, corner: self.corner)
+            return hypot(screenPoint.x - center.x, screenPoint.y - center.y) <= 42.0
+        }
+        wv.isOrbCornerDragActive = { [weak self] in
+            self?.isOrbCornerDragging == true
+        }
+        wv.onOrbDragRequested = { [weak self] anchorMouse in
+            self?.beginOrbCornerDrag(anchorMouseScreenPoint: anchorMouse)
+        }
+        wv.onNativeDragStateChanged = { [weak self] active in
+            self?.handleNativeDragStateChanged(active)
+        }
+        wv.onNativeDropSnapshot = { [weak self] snapshot in
+            self?.handleNativeDropSnapshot(snapshot)
+        }
+
         p.contentView = wv
         panel = p
         webView = wv
+    }
+
+    private func handleNativeDragStateChanged(_ active: Bool) {
+        isNativeDragActive = active
+        dispatchCustomEvent(name: "hi0-fusion-native-drag", detail: ["active": active])
+        if !active {
+            flushDeferredBoundsIfUnlocked(preserveCornerOverride: true)
+        }
+    }
+
+    private func handleNativeDropSnapshot(_ snapshot: FusionRawDropSnapshot) {
+        let onLog = actions.onLog
+        FusionOrbDropHandler.buildPayloadAsync(snapshot: snapshot, onLog: onLog) { [weak self] payload in
+            guard let self, let payload else { return }
+            self.dispatchCustomEvent(name: "hi0-fusion-native-drop", detail: payload)
+        }
+    }
+
+    private func tickOrbCornerDrag() {
+        guard let panel, isOrbCornerDragging else {
+            finishOrbCornerDrag()
+            return
+        }
+        let mouse = NSEvent.mouseLocation
+        let nextOrigin = NSPoint(
+            x: dragStartPanelOrigin.x + (mouse.x - dragStartMouseScreen.x),
+            y: dragStartPanelOrigin.y + (mouse.y - dragStartMouseScreen.y)
+        )
+        panel.setFrameOrigin(nextOrigin)
+        if (NSEvent.pressedMouseButtons & 1) == 0 {
+            finishOrbCornerDrag()
+        }
+    }
+
+    private func finishOrbCornerDrag() {
+        stopOrbCornerDragTimer()
+        guard isOrbCornerDragging else { return }
+        isOrbCornerDragging = false
+        guard let panel else { return }
+
+        let orbCenter = orbCenterScreenPoint(for: panel.frame, corner: corner)
+        let targetScreen = NSScreen.screens.first(where: { $0.frame.contains(orbCenter) })
+            ?? panel.screen
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        let vf = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let nextCorner = nearestFusionCorner(
+            point: FusionPoint(x: Double(orbCenter.x), y: Double(orbCenter.y)),
+            visibleFrame: FusionRect(
+                x: Double(vf.origin.x),
+                y: Double(vf.origin.y),
+                width: Double(vf.size.width),
+                height: Double(vf.size.height)
+            )
+        )
+        corner = nextCorner
+        UserDefaults.standard.set(nextCorner.rawValue, forKey: Self.cornerDefaultsKey)
+        repositionPanel(animated: true, duration: 0.22, targetScreen: targetScreen)
+        dispatchCommand([
+            "command": "set-corner",
+            "corner": nextCorner.rawValue,
+        ])
+        actions.onLog("fusion orb snapped to corner=\(nextCorner.rawValue)")
+        flushDeferredBoundsIfUnlocked(preserveCornerOverride: false)
+    }
+
+    private func flushDeferredBoundsIfUnlocked(preserveCornerOverride: Bool) {
+        guard !isNativeDragActive, !isOrbCornerDragging, let pending = deferredBoundsRequest else {
+            return
+        }
+        deferredBoundsRequest = nil
+        updateBounds(
+            width: pending.width,
+            height: pending.height,
+            cornerOverride: preserveCornerOverride ? pending.cornerOverride : nil,
+            immediate: pending.immediate
+        )
+    }
+
+    private func stopOrbCornerDragTimer() {
+        orbDragTimer?.cancel()
+        orbDragTimer = nil
+    }
+
+    private func orbCenterScreenPoint(for frame: NSRect, corner: FusionCorner) -> NSPoint {
+        let x: CGFloat = (corner == .bottomRight || corner == .topRight) ? (frame.maxX - 65.0) : (frame.minX + 65.0)
+        let y: CGFloat = (corner == .bottomRight || corner == .bottomLeft) ? (frame.minY + 65.0) : (frame.maxY - 65.0)
+        return NSPoint(x: x, y: y)
     }
 
     private func loadOrbView() {
@@ -356,8 +564,8 @@ final class FusionOrbPanelController: NSObject {
         webView.load(URLRequest(url: url))
     }
 
-    private func computeFrameForCurrentScreen() -> NSRect {
-        let screen = panel?.screen ?? NSScreen.main ?? NSScreen.screens.first
+    private func computeFrameForCurrentScreen(screenOverride: NSScreen? = nil) -> NSRect {
+        let screen = screenOverride ?? panel?.screen ?? NSScreen.main ?? NSScreen.screens.first
         let vf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let rect = computeOrbPanelFrame(
             visibleFrame: FusionRect(
@@ -373,9 +581,13 @@ final class FusionOrbPanelController: NSObject {
         return NSRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
     }
 
-    private func repositionPanel(animated: Bool) {
+    private func repositionPanel(
+        animated: Bool,
+        duration: TimeInterval = 0.16,
+        targetScreen: NSScreen? = nil
+    ) {
         guard let panel else { return }
-        let target = computeFrameForCurrentScreen()
+        let target = computeFrameForCurrentScreen(screenOverride: targetScreen)
         guard abs(panel.frame.origin.x - target.origin.x) > 0.5
             || abs(panel.frame.origin.y - target.origin.y) > 0.5
             || abs(panel.frame.size.width - target.size.width) > 0.5
@@ -384,7 +596,7 @@ final class FusionOrbPanelController: NSObject {
         }
         if animated {
             NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.16
+                ctx.duration = duration
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 panel.animator().setFrame(target, display: true)
             }
@@ -416,7 +628,15 @@ final class FusionOrbPanelController: NSObject {
     /// `ZeroSpiritOrb`'s peak 155pt gaze sweet spot so the corner orb's 3D eyes naturally follow
     /// the user's cursor anywhere on their macOS desktop, then relax into idle glances after 3.5s still.
     private func sampleDesktopCursorGaze() {
-        guard loadedHub, let panel, panel.isVisible, let webView, !webView.isLoading else { return }
+        guard loadedHub,
+              !isOrbCornerDragging,
+              !isNativeDragActive,
+              let panel,
+              panel.isVisible,
+              let webView,
+              !webView.isLoading else {
+            return
+        }
         let now = ProcessInfo.processInfo.systemUptime
         let mouse = NSEvent.mouseLocation
         let frame = panel.frame
@@ -477,49 +697,5 @@ final class FusionOrbPanelController: NSObject {
             }
             webView.evaluateJavaScript(js, completionHandler: nil)
         }
-    }
-
-    @objc private func handleMenuToggleVoice() {
-        dispatchCommand(["command": "toggle-voice"])
-    }
-
-    @objc private func handleMenuQuickComposer() {
-        panel?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        dispatchCommand(["command": "open-composer"])
-    }
-
-    @objc private func handleMenuToggleViewport() {
-        dispatchCommand(["command": "toggle-viewport"])
-    }
-
-    @objc private func handleMenuOpenPanel() {
-        actions.onOpenPanel("works")
-    }
-
-    @objc private func handleMenuSelectCorner(_ sender: NSMenuItem) {
-        if let raw = sender.representedObject as? String {
-            setCorner(FusionCorner.parse(raw), notifyWeb: true)
-        }
-    }
-
-    @objc private func handleMenuHideToStandby() {
-        hideToStandby()
-    }
-
-    @objc private func handleMenuOpenBrowser() {
-        actions.onOpenBrowserWindow()
-    }
-
-    @objc private func handleMenuOpenClassic() {
-        actions.onOpenClassicDesktop()
-    }
-
-    @objc private func handleMenuOpenSettings() {
-        actions.onOpenSettings()
-    }
-
-    @objc private func handleMenuQuit() {
-        actions.onQuit()
     }
 }

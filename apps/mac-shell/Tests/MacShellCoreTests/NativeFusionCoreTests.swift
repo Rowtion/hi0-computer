@@ -37,6 +37,232 @@ final class NativeFusionCoreTests: XCTestCase {
         XCTAssertEqual(tr.y, 40 + 835 - 200 - 34, "Top-right must include extra clearance below Siri / Control Center")
     }
 
+    func testComputeOrbPanelFrameSupportsExpandedLiveViewportHeadroom() {
+        let visible = FusionRect(x: 0, y: 40, width: 1440, height: 860)
+        let expanded = computeOrbPanelFrame(
+            visibleFrame: visible,
+            corner: .bottomRight,
+            contentWidth: 480,
+            contentHeight: 640
+        )
+        XCTAssertEqual(expanded.width, 480)
+        XCTAssertEqual(expanded.height, 640)
+        XCTAssertEqual(expanded.x, 1440 - 480 - 18)
+        XCTAssertEqual(expanded.y, 40 + 18)
+    }
+
+    func testNearestFusionCornerMapsAllFourQuadrantsAndMultiMonitorOffsets() {
+        let primary = FusionRect(x: 0, y: 40, width: 1440, height: 860)
+        XCTAssertEqual(
+            nearestFusionCorner(point: FusionPoint(x: 1300, y: 120), visibleFrame: primary),
+            .bottomRight
+        )
+        XCTAssertEqual(
+            nearestFusionCorner(point: FusionPoint(x: 120, y: 120), visibleFrame: primary),
+            .bottomLeft
+        )
+        XCTAssertEqual(
+            nearestFusionCorner(point: FusionPoint(x: 120, y: 800), visibleFrame: primary),
+            .topLeft
+        )
+        XCTAssertEqual(
+            nearestFusionCorner(point: FusionPoint(x: 1300, y: 800), visibleFrame: primary),
+            .topRight
+        )
+        // Exact center favors bottom-right default
+        XCTAssertEqual(
+            nearestFusionCorner(point: FusionPoint(x: 720, y: 470), visibleFrame: primary),
+            .bottomRight
+        )
+
+        // Secondary display positioned to the left of primary with negative origin
+        let leftDisplay = FusionRect(x: -1920, y: 0, width: 1920, height: 1080)
+        XCTAssertEqual(
+            nearestFusionCorner(point: FusionPoint(x: -1800, y: 950), visibleFrame: leftDisplay),
+            .topLeft
+        )
+        XCTAssertEqual(
+            nearestFusionCorner(point: FusionPoint(x: -120, y: 100), visibleFrame: leftDisplay),
+            .bottomRight
+        )
+    }
+
+    func testEvaluateOrbBoundsUpdateClampsTo640HeightAnd480Width() {
+        let grown = evaluateOrbBoundsUpdate(
+            currentWidth: 132,
+            currentHeight: 132,
+            requestedWidth: 540,
+            requestedHeight: 720,
+            cornerChanged: false,
+            immediate: false,
+            isInteractionLocked: false
+        )
+        XCTAssertTrue(grown.shouldUpdateFrame)
+        XCTAssertTrue(grown.shouldAnimate)
+        XCTAssertEqual(grown.targetWidth, 480)
+        XCTAssertEqual(grown.targetHeight, 640)
+
+        let shrunk = evaluateOrbBoundsUpdate(
+            currentWidth: 420,
+            currentHeight: 540,
+            requestedWidth: 64,
+            requestedHeight: 64,
+            cornerChanged: false,
+            immediate: true,
+            isInteractionLocked: false
+        )
+        XCTAssertTrue(shrunk.shouldUpdateFrame)
+        XCTAssertFalse(shrunk.shouldAnimate, "immediate flag must disable 0.16s animation")
+        XCTAssertEqual(shrunk.targetWidth, 128)
+        XCTAssertEqual(shrunk.targetHeight, 128)
+    }
+
+    func testEvaluateOrbBoundsUpdateCoalescesTinyCaptionHeightJitterAndRespectsDragLock() {
+        // <= 6pt height-only jitter during streaming captions is coalesced
+        let jitter = evaluateOrbBoundsUpdate(
+            currentWidth: 412,
+            currentHeight: 240,
+            requestedWidth: 412,
+            requestedHeight: 245.5,
+            cornerChanged: false,
+            immediate: false,
+            isInteractionLocked: false
+        )
+        XCTAssertFalse(jitter.shouldUpdateFrame)
+        XCTAssertFalse(jitter.shouldAnimate)
+        XCTAssertEqual(jitter.targetHeight, 240)
+
+        // > 6pt height change (e.g. second caption line or viewport) resizes smoothly
+        let secondLine = evaluateOrbBoundsUpdate(
+            currentWidth: 412,
+            currentHeight: 240,
+            requestedWidth: 412,
+            requestedHeight: 262,
+            cornerChanged: false,
+            immediate: false,
+            isInteractionLocked: false
+        )
+        XCTAssertTrue(secondLine.shouldUpdateFrame)
+        XCTAssertTrue(secondLine.shouldAnimate)
+        XCTAssertEqual(secondLine.targetHeight, 262)
+
+        // Immediate flag forces even small height update without animation
+        let immediateSmall = evaluateOrbBoundsUpdate(
+            currentWidth: 412,
+            currentHeight: 240,
+            requestedWidth: 412,
+            requestedHeight: 245,
+            cornerChanged: false,
+            immediate: true,
+            isInteractionLocked: false
+        )
+        XCTAssertTrue(immediateSmall.shouldUpdateFrame)
+        XCTAssertFalse(immediateSmall.shouldAnimate)
+        XCTAssertEqual(immediateSmall.targetHeight, 245)
+
+        // Native drag-over or orb corner-drag locks bounds so the drop target never jumps
+        let locked = evaluateOrbBoundsUpdate(
+            currentWidth: 132,
+            currentHeight: 132,
+            requestedWidth: 420,
+            requestedHeight: 520,
+            cornerChanged: true,
+            immediate: true,
+            isInteractionLocked: true
+        )
+        XCTAssertFalse(locked.shouldUpdateFrame)
+        XCTAssertEqual(locked.targetWidth, 132)
+        XCTAssertEqual(locked.targetHeight, 132)
+    }
+
+    func testWakeWordMatcherRecognizesEnglishAndChineseWakePhrasesWithoutFalsePositives() {
+        XCTAssertEqual(FusionWakeWordMatcher.matchPhrase(in: "Hi Zero"), "hi zero")
+        XCTAssertEqual(FusionWakeWordMatcher.matchPhrase(in: "hey, zero! open my notes"), "hey zero")
+        XCTAssertEqual(FusionWakeWordMatcher.matchPhrase(in: "um hi 0 please"), "hi zero")
+        XCTAssertEqual(FusionWakeWordMatcher.matchPhrase(in: "HEY-ZERO"), "hey zero")
+        XCTAssertEqual(FusionWakeWordMatcher.matchPhrase(in: "你好零，帮我查机票"), "你好零")
+        XCTAssertEqual(FusionWakeWordMatcher.matchPhrase(in: "你好 零"), "你好零")
+        XCTAssertEqual(FusionWakeWordMatcher.matchPhrase(in: "嗨零"), "嗨零")
+        XCTAssertEqual(FusionWakeWordMatcher.matchPhrase(in: "嗨，0"), "嗨零")
+
+        // Negative false-positive checks
+        XCTAssertNil(FusionWakeWordMatcher.matchPhrase(in: ""))
+        XCTAssertNil(FusionWakeWordMatcher.matchPhrase(in: "they zeroed out the balance"))
+        XCTAssertNil(FusionWakeWordMatcher.matchPhrase(in: "chi zero value"))
+        XCTAssertNil(FusionWakeWordMatcher.matchPhrase(in: "hi zeros"))
+        XCTAssertNil(FusionWakeWordMatcher.matchPhrase(in: "你好世界"))
+    }
+
+    func testWakeWordGateEnforcesCooldownAndSuppressesDuringActiveVoice() {
+        var gate = FusionWakeWordGate(cooldownSeconds: 2.5)
+
+        // Suppressed while Live Duplex Voice is already running
+        XCTAssertNil(gate.evaluate(transcript: "Hi Zero", now: 10.0, isVoiceActive: true))
+
+        // Triggers when voice is inactive
+        XCTAssertEqual(gate.evaluate(transcript: "Hi Zero", now: 10.0, isVoiceActive: false), "hi zero")
+
+        // Blocked inside 2.5s cooldown window
+        XCTAssertNil(gate.evaluate(transcript: "Hey Zero", now: 11.2, isVoiceActive: false))
+        XCTAssertNil(gate.evaluate(transcript: "你好零", now: 12.49, isVoiceActive: false))
+
+        // Allowed again once 2.5s cooldown elapses
+        XCTAssertEqual(gate.evaluate(transcript: "你好零", now: 12.5, isVoiceActive: false), "你好零")
+
+        gate.reset()
+        XCTAssertEqual(gate.evaluate(transcript: "嗨零", now: 12.6, isVoiceActive: false), "嗨零")
+    }
+
+    func testDropFilePolicyClassifiesUrlsAndTruncatesOversizedText() {
+        let urlResult = FusionDropFilePolicy.classifyDroppedText("  https://example.com/docs?q=1  ")
+        XCTAssertEqual(urlResult.url, "https://example.com/docs?q=1")
+        XCTAssertNil(urlResult.text)
+
+        let textResult = FusionDropFilePolicy.classifyDroppedText("Compare https://a.test and https://b.test")
+        XCTAssertNil(textResult.url)
+        XCTAssertEqual(textResult.text, "Compare https://a.test and https://b.test")
+
+        let huge = String(repeating: "a", count: FusionDropFilePolicy.maxPlainTextChars + 500)
+        let truncated = FusionDropFilePolicy.classifyDroppedText(huge)
+        XCTAssertNil(truncated.url)
+        XCTAssertEqual(truncated.text?.count, FusionDropFilePolicy.maxPlainTextChars)
+    }
+
+    func testShouldTreatAsNeedsOnboardingGuardsConfiguredNativeFusion() {
+        XCTAssertFalse(
+            shouldTreatAsNeedsOnboarding(
+                rawNeedsOnboarding: true,
+                isNativeFusionEnabled: true,
+                agentConfigured: true,
+                onboardingCompleted: false
+            )
+        )
+        XCTAssertTrue(
+            shouldTreatAsNeedsOnboarding(
+                rawNeedsOnboarding: true,
+                isNativeFusionEnabled: true,
+                agentConfigured: false,
+                onboardingCompleted: false
+            )
+        )
+        XCTAssertTrue(
+            shouldTreatAsNeedsOnboarding(
+                rawNeedsOnboarding: true,
+                isNativeFusionEnabled: false,
+                agentConfigured: true,
+                onboardingCompleted: false
+            )
+        )
+        XCTAssertFalse(
+            shouldTreatAsNeedsOnboarding(
+                rawNeedsOnboarding: true,
+                isNativeFusionEnabled: false,
+                agentConfigured: false,
+                onboardingCompleted: true
+            )
+        )
+    }
+
     func testFormatFusionWindowTitleAlwaysCarriesStarBadgeAndRole() {
         XCTAssertEqual(
             formatFusionWindowTitle(kind: .browser, rawTitle: "东京机票调研", locale: "zh-Hans"),

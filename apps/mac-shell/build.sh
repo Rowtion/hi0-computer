@@ -72,6 +72,7 @@ swiftc -O -target arm64-apple-macosx15.0 \
   -framework Cocoa \
   -framework WebKit \
   -framework AVFoundation \
+  -framework Speech \
   -framework Security \
   -framework LocalAuthentication \
   -framework Carbon \
@@ -508,7 +509,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Hi0 uses your microphone only when you turn on Live Duplex Voice.</string>
+  <string>Hi0 uses your microphone only when you turn on Live Duplex Voice or opt-in offline wake word.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>Hi0 uses Apple on-device Speech Recognition only when you opt in to offline wake-word detection ("Hi Zero"). No wake-word audio leaves your Mac.</string>
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsLocalNetworking</key>
@@ -524,14 +527,19 @@ STRINGS_DISPLAY_NAME="$(strings_escape "$APP_DISPLAY_NAME")"
 for loc in en zh-Hans; do
   mkdir -p "$RESOURCES_DIR/${loc}.lproj"
   if [[ "$loc" == "zh-Hans" ]]; then
-    MIC_USAGE_DESC="仅在你主动开启实时全双工语音时使用麦克风。"
+    MIC_USAGE_DESC="仅在你主动开启实时全双工语音或离线唤醒词时使用麦克风。"
+    SPEECH_USAGE_DESC="仅在你主动开启离线唤醒词「Hi Zero」时使用 Apple 端侧语音识别，音频绝不上传云端。"
   else
-    MIC_USAGE_DESC="Hi0 uses your microphone only when you turn on Live Duplex Voice."
+    MIC_USAGE_DESC="Hi0 uses your microphone only when you turn on Live Duplex Voice or opt-in offline wake word."
+    SPEECH_USAGE_DESC="Hi0 uses Apple on-device Speech Recognition only when you opt in to offline wake-word detection (\"Hi Zero\"). No wake-word audio leaves your Mac."
   fi
+  STRINGS_MIC_DESC="$(strings_escape "$MIC_USAGE_DESC")"
+  STRINGS_SPEECH_DESC="$(strings_escape "$SPEECH_USAGE_DESC")"
   cat > "$RESOURCES_DIR/${loc}.lproj/InfoPlist.strings" <<STRINGS
 "CFBundleDisplayName" = "${STRINGS_DISPLAY_NAME}";
 "CFBundleName" = "${STRINGS_DISPLAY_NAME}";
-"NSMicrophoneUsageDescription" = "${MIC_USAGE_DESC}";
+"NSMicrophoneUsageDescription" = "${STRINGS_MIC_DESC}";
+"NSSpeechRecognitionUsageDescription" = "${STRINGS_SPEECH_DESC}";
 STRINGS
 done
 

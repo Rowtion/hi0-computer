@@ -2,13 +2,16 @@ import Cocoa
 import WebKit
 
 /// Thin coordinator connecting AppDelegate to Layer 1 (Corner Orb NSPanel),
-/// Layer 2 (Native NSWindows), Layer 3 (On-Demand Panel), and Carbon Global Hotkeys.
+/// Layer 2 (Native NSWindows), Layer 3 (On-Demand Panel), Carbon Global Hotkeys,
+/// and the opt-in on-device offline wake-word controller.
 final class FusionBridgeCoordinator: NSObject {
     private let orbController: FusionOrbPanelController
     private let windowManager: FusionWindowManager
+    private var wakeWordController: FusionWakeWordController?
     private var hotkeys: FusionGlobalHotkeys?
     private let isHubReady: () -> Bool
     private let onOpenClassicDesktop: () -> Void
+    private let onWakeWordStateChanged: (Bool) -> Void
     private let onLog: (String) -> Void
 
     var currentCorner: FusionCorner {
@@ -17,6 +20,10 @@ final class FusionBridgeCoordinator: NSObject {
 
     var isOrbVisible: Bool {
         orbController.isVisible
+    }
+
+    var isWakeWordEnabled: Bool {
+        wakeWordController?.isEnabled == true
     }
 
     var hasAnyVisibleSurface: Bool {
@@ -33,11 +40,13 @@ final class FusionBridgeCoordinator: NSObject {
         scriptMessageHandlerNames: [String],
         isHubReady: @escaping () -> Bool,
         onOpenClassicDesktop: @escaping () -> Void,
+        onWakeWordStateChanged: @escaping (Bool) -> Void = { _ in },
         onQuit: @escaping () -> Void,
         onLog: @escaping (String) -> Void
     ) {
         self.isHubReady = isHubReady
         self.onOpenClassicDesktop = onOpenClassicDesktop
+        self.onWakeWordStateChanged = onWakeWordStateChanged
         self.onLog = onLog
 
         let wm = FusionWindowManager(
@@ -54,6 +63,7 @@ final class FusionBridgeCoordinator: NSObject {
         )
         self.windowManager = wm
 
+        var wakeWordRef: (() -> FusionWakeWordController?) = { nil }
         self.orbController = FusionOrbPanelController(
             actions: FusionOrbHostActions(
                 makeConfiguration: makeConfiguration,
@@ -61,6 +71,8 @@ final class FusionBridgeCoordinator: NSObject {
                 navigationDelegate: navigationDelegate,
                 uiDelegate: uiDelegate,
                 currentLocale: currentLocale,
+                isWakeWordEnabled: { wakeWordRef()?.isEnabled == true },
+                onToggleWakeWord: { wakeWordRef()?.toggle(userInitiated: true) },
                 onOpenPanel: { tab in wm.openPanel(tab: tab) },
                 onOpenBrowserWindow: {
                     wm.openWindow(
@@ -79,6 +91,26 @@ final class FusionBridgeCoordinator: NSObject {
             )
         )
         super.init()
+
+        let wakeController = FusionWakeWordController(
+            currentLocale: currentLocale,
+            onWakeDetected: { [weak self] phrase in
+                guard let self, self.isHubReady() else { return }
+                self.onLog("offline wake-word triggered phrase=\"\(phrase)\"")
+                self.orbController.showFromStandby(hubReady: true, toggleVoiceAfterWake: true)
+            },
+            onStateChanged: { [weak self] enabled in
+                guard let self else { return }
+                self.orbController.dispatchCommand([
+                    "command": "set-wake-word",
+                    "enabled": enabled,
+                ])
+                self.onWakeWordStateChanged(enabled)
+            },
+            onLog: onLog
+        )
+        self.wakeWordController = wakeController
+        wakeWordRef = { [weak self] in self?.wakeWordController }
     }
 
     func installHotkeys() {
@@ -103,6 +135,7 @@ final class FusionBridgeCoordinator: NSObject {
             NSApp.setActivationPolicy(.regular)
         }
         orbController.startAndShow(hubReady: true)
+        wakeWordController?.startIfPreviouslyEnabled()
     }
 
     func handleAppReopen() {
@@ -123,6 +156,18 @@ final class FusionBridgeCoordinator: NSObject {
     func toggleVoiceFromMenu() {
         guard isHubReady() else { return }
         orbController.showFromStandby(hubReady: true, toggleVoiceAfterWake: true)
+    }
+
+    func toggleWakeWordFromMenu() {
+        wakeWordController?.toggle(userInitiated: true)
+    }
+
+    func setWakeWordEnabled(_ enabled: Bool, userInitiated: Bool = true) {
+        wakeWordController?.setEnabled(enabled, userInitiated: userInitiated)
+    }
+
+    func setVoiceActive(_ active: Bool) {
+        wakeWordController?.setVoiceActive(active)
     }
 
     func openPanel(tab: String = "works") {
@@ -162,6 +207,8 @@ final class FusionBridgeCoordinator: NSObject {
     }
 
     func teardown(scriptMessageHandlerNames: [String]) {
+        wakeWordController?.stop()
+        wakeWordController = nil
         hotkeys?.unregister()
         hotkeys = nil
         orbController.teardown(scriptMessageHandlerNames: scriptMessageHandlerNames)
@@ -180,11 +227,33 @@ final class FusionBridgeCoordinator: NSObject {
                let w = (payload["width"] as? NSNumber)?.doubleValue,
                let h = (payload["height"] as? NSNumber)?.doubleValue {
                 let cornerOverride = (payload["corner"] as? String).map { FusionCorner.parse($0) }
-                orbController.updateBounds(width: w, height: h, cornerOverride: cornerOverride)
+                let immediate = (payload["immediate"] as? Bool) ?? false
+                orbController.updateBounds(
+                    width: w,
+                    height: h,
+                    cornerOverride: cornerOverride,
+                    immediate: immediate
+                )
             }
         case "setCorner":
             if let raw = dict["corner"] as? String {
                 orbController.setCorner(FusionCorner.parse(raw), notifyWeb: false)
+            }
+        case "focusOrbComposer":
+            orbController.focusComposer()
+        case "blurOrbComposer":
+            orbController.blurComposer()
+        case "startOrbCornerDrag", "startOrbDrag":
+            orbController.beginOrbCornerDrag()
+        case "setWakeWordEnabled":
+            let payload = dict["payload"] as? [String: Any]
+            if let enabled = (dict["enabled"] as? Bool) ?? (payload?["enabled"] as? Bool) {
+                setWakeWordEnabled(enabled, userInitiated: true)
+            }
+        case "setVoiceActive":
+            let payload = dict["payload"] as? [String: Any]
+            if let active = (dict["active"] as? Bool) ?? (payload?["active"] as? Bool) {
+                setVoiceActive(active)
             }
         case "openWindow":
             guard let payload = dict["payload"] as? [String: Any],
@@ -261,17 +330,41 @@ final class FusionBridgeCoordinator: NSObject {
         return trimmed
     }
 
-    static func jsBridgeLiteral(enabled: Bool, corner: FusionCorner) -> String {
+    static func jsBridgeLiteral(
+        enabled: Bool,
+        corner: FusionCorner,
+        wakeWordEnabled: Bool = false
+    ) -> String {
         guard enabled else { return "undefined" }
+        let wakeLiteral = wakeWordEnabled ? "true" : "false"
         return """
         {
           enabled: true,
           corner: '\(corner.rawValue)',
+          wakeWordEnabled: \(wakeLiteral),
           setOrbBounds: function(payload) {
             try { window.webkit.messageHandlers.hi0Fusion.postMessage({ action: 'setOrbBounds', payload: payload || {} }); } catch (_) {}
           },
           setCorner: function(nextCorner) {
             try { window.webkit.messageHandlers.hi0Fusion.postMessage({ action: 'setCorner', corner: nextCorner }); } catch (_) {}
+          },
+          focusOrbComposer: function() {
+            try { window.webkit.messageHandlers.hi0Fusion.postMessage({ action: 'focusOrbComposer' }); } catch (_) {}
+          },
+          blurOrbComposer: function() {
+            try { window.webkit.messageHandlers.hi0Fusion.postMessage({ action: 'blurOrbComposer' }); } catch (_) {}
+          },
+          startOrbCornerDrag: function() {
+            try { window.webkit.messageHandlers.hi0Fusion.postMessage({ action: 'startOrbCornerDrag' }); } catch (_) {}
+          },
+          startOrbDrag: function() {
+            try { window.webkit.messageHandlers.hi0Fusion.postMessage({ action: 'startOrbDrag' }); } catch (_) {}
+          },
+          setWakeWordEnabled: function(enabled) {
+            try { window.webkit.messageHandlers.hi0Fusion.postMessage({ action: 'setWakeWordEnabled', enabled: Boolean(enabled) }); } catch (_) {}
+          },
+          setVoiceActive: function(active) {
+            try { window.webkit.messageHandlers.hi0Fusion.postMessage({ action: 'setVoiceActive', active: Boolean(active) }); } catch (_) {}
           },
           openWindow: function(payload) {
             try { window.webkit.messageHandlers.hi0Fusion.postMessage({ action: 'openWindow', payload: payload || {} }); } catch (_) {}

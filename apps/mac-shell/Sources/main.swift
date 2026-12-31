@@ -249,6 +249,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var statusItem: NSStatusItem?
     private var statusToggleWindowItem: NSMenuItem?
     private var statusFusionVoiceItem: NSMenuItem?
+    private var statusFusionWakeWordItem: NSMenuItem?
     private var statusFusionPanelItem: NSMenuItem?
     private var statusFusionBrowserItem: NSMenuItem?
     private var statusFusionClassicItem: NSMenuItem?
@@ -542,7 +543,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let secretBackendLiteral = keychainVaultEnabled ? "macos-keychain" : "encrypted-vault"
         let fusionBridgeLiteral = FusionBridgeCoordinator.jsBridgeLiteral(
             enabled: isNativeFusionEnabled,
-            corner: fusionCoordinator?.currentCorner ?? .bottomRight
+            corner: fusionCoordinator?.currentCorner ?? .bottomRight,
+            wakeWordEnabled: fusionCoordinator?.isWakeWordEnabled ?? false
         )
 
         let bridgeScript = """
@@ -731,6 +733,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 scriptMessageHandlerNames: AppDelegate.scriptMessageHandlerNames,
                 isHubReady: { [weak self] in self?.hubReady == true },
                 onOpenClassicDesktop: { [weak self] in self?.showMainWindow() },
+                onWakeWordStateChanged: { [weak self] _ in self?.refreshStatusMenuTitles() },
                 onQuit: { [weak self] in self?.quitApplication() },
                 onLog: { [weak self] msg in self?.logShell(msg) }
             )
@@ -1072,6 +1075,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
             AppDelegate.waitAndForceKillHubProcess(proc, gracefulTimeout: gracefulTimeout) { forceKillPid in
                 self.logShell("force-killing hi0-hub pid=\(forceKillPid) (\(reason))")
+            }
+            let portReleaseDeadline = ProcessInfo.processInfo.systemUptime + 0.5
+            while !isLocalPortAvailable(hubPort) && ProcessInfo.processInfo.systemUptime < portReleaseDeadline {
+                Thread.sleep(forTimeInterval: 0.02)
             }
             cleanupHubStdoutBridge(expectedGeneration: bridgeGeneration)
             for queuedCompletion in queuedCompletions {
@@ -1780,6 +1787,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             statusFusionVoiceItem = voiceItem
             menu.addItem(voiceItem)
 
+            let wakeWordItem = NSMenuItem(title: "", action: #selector(toggleFusionWakeWord), keyEquivalent: "")
+            wakeWordItem.target = self
+            statusFusionWakeWordItem = wakeWordItem
+            menu.addItem(wakeWordItem)
+
             let panelItem = NSMenuItem(title: "", action: #selector(openFusionPanelFromMenu), keyEquivalent: "")
             panelItem.target = self
             statusFusionPanelItem = panelItem
@@ -1844,6 +1856,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 ? (isZh ? "待机隐藏悬浮灵球" : "Hide Floating Orb")
                 : (isZh ? "显示悬浮灵球" : "Show Floating Orb")
             statusFusionVoiceItem?.title = isZh ? "语音对话  ⌃⌥Space" : "Live Voice  ⌃⌥Space"
+            statusFusionWakeWordItem?.title = isZh ? "离线语音唤醒「Hi Zero」" : "Offline Wake Word \"Hi Zero\""
+            statusFusionWakeWordItem?.state = (fusionCoordinator?.isWakeWordEnabled == true) ? .on : .off
             statusFusionPanelItem?.title = isZh ? "打开 Hi0 主窗口  ⌃⌥K" : "Open Hi0 Home  ⌃⌥K"
             statusFusionBrowserItem?.title = isZh ? "打开 ✦ Hi0 隔离浏览器" : "Open ✦ Hi0 Browser"
             let classicVisible = window?.isVisible == true && window?.isMiniaturized == false
@@ -1869,6 +1883,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc private func toggleFusionVoice() {
         fusionCoordinator?.toggleVoiceFromMenu()
+    }
+
+    @objc private func toggleFusionWakeWord() {
+        fusionCoordinator?.toggleWakeWordFromMenu()
+        refreshStatusMenuTitles()
     }
 
     @objc private func openFusionPanelFromMenu() {
@@ -2509,6 +2528,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
         defer { close(fd) }
+        var reuse: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
@@ -2869,10 +2890,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     generation: generation
                 )
             case .unavailable:
-                // If default port is occupied by an unrelated non-Hi0 process, pick a free port automatically
-                if !self.isLocalPortAvailable(self.hubPort), let freePort = self.pickNonReservedFreeLocalPort() {
-                    self.logShell("port \(self.hubPort) occupied by non-Hi0 service; switching to \(freePort)")
-                    self.hubPort = freePort
+                if !self.isLocalPortAvailable(self.hubPort) {
+                    self.reclaimPortAndStartHub(
+                        reason: "unresponsive listener holds port",
+                        generation: generation
+                    )
+                    return
                 }
                 if !self.startHubProcess() {
                     return
@@ -3414,7 +3437,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return
         }
         hubLivenessProbeInFlight = true
-        checkStatus(timeout: HubLivenessTracker.probeTimeoutSeconds) { [weak self, weak process] probe in
+        checkStatus(timeout: HubLivenessTracker.probeTimeoutSeconds, verifyOnboardingWithStatus: false) { [weak self, weak process] probe in
             guard let self else { return }
             self.hubLivenessProbeInFlight = false
             guard !self.isExternalHubMode,
@@ -3479,9 +3502,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
-    private func checkStatus(timeout: TimeInterval = 1.0, _ completion: @escaping (HubStatusProbeResult) -> Void) {
+    private func checkStatus(
+        timeout: TimeInterval = 1.0,
+        verifyOnboardingWithStatus: Bool = true,
+        _ completion: @escaping (HubStatusProbeResult) -> Void
+    ) {
         let healthURL = hubURL.appendingPathComponent("api/health")
+        let statusURL = hubURL.appendingPathComponent("api/status")
         let expectedVersion = isExternalHubMode ? nil : expectedAppVersion
+        let fusionEnabled = isNativeFusionEnabled
         var req = URLRequest(url: healthURL)
         req.timeoutInterval = timeout
         req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
@@ -3498,7 +3527,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     result = .staleVersion(foundVersion: foundVersion.isEmpty ? "unknown" : foundVersion)
                 } else if json["control"] != nil {
                     let authRequired = (json["authRequired"] as? Bool) ?? false
-                    var needsOnboarding = false
+                    var rawNeedsOnboarding = false
                     let spaceUninitialized: Bool
                     if let initialized = json["spaceInitialized"] as? Bool {
                         spaceUninitialized = !initialized
@@ -3510,19 +3539,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                         ?? (vmObj?["waylandReady"] as? Bool)
                         ?? false
                     if spaceUninitialized {
-                        needsOnboarding = true
+                        rawNeedsOnboarding = true
                     } else if !vmWaylandReady,
                               let bootstrap = json["bootstrap"] as? [String: Any],
                               let ready = bootstrap["ready"] as? Bool,
                               !ready {
                         let phase = (bootstrap["phase"] as? String ?? "").lowercased()
-                        // Auto-open the standalone window for fresh-install idle (!ready) and real setup/error phases,
-                        // never for normal returning-user transient boot phases (checking/starting_engine/starting_vm).
                         if phase == "idle" || phase == "need_container_cli" || phase == "downloading" || phase == "verifying" || phase == "importing" || phase == "error" {
-                            needsOnboarding = true
+                            rawNeedsOnboarding = true
                         }
                     }
-                    result = .ready(needsOnboarding: needsOnboarding, authRequired: authRequired)
+                    let resolvedNeeds = shouldTreatAsNeedsOnboarding(
+                        rawNeedsOnboarding: rawNeedsOnboarding,
+                        isNativeFusionEnabled: fusionEnabled,
+                        agentConfigured: (json["agentConfigured"] as? Bool) ?? false,
+                        onboardingCompleted: (json["onboardingCompleted"] as? Bool) ?? false
+                    )
+                    if resolvedNeeds && verifyOnboardingWithStatus && fusionEnabled {
+                        var statusReq = URLRequest(url: statusURL)
+                        statusReq.timeoutInterval = min(timeout, 1.0)
+                        statusReq.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+                        URLSession.shared.dataTask(with: statusReq) { sData, sResp, _ in
+                            let sJson = ((sResp as? HTTPURLResponse)?.statusCode == 200)
+                                ? sData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                                : nil
+                            let finalNeeds = sJson.map {
+                                shouldTreatAsNeedsOnboarding(
+                                    rawNeedsOnboarding: rawNeedsOnboarding,
+                                    isNativeFusionEnabled: fusionEnabled,
+                                    agentConfigured: ($0["agentConfigured"] as? Bool) ?? false,
+                                    onboardingCompleted: ($0["onboardingCompleted"] as? Bool) ?? false
+                                )
+                            } ?? resolvedNeeds
+                            DispatchQueue.main.async { completion(.ready(needsOnboarding: finalNeeds, authRequired: authRequired)) }
+                        }.resume()
+                        return
+                    }
+                    result = .ready(needsOnboarding: resolvedNeeds, authRequired: authRequired)
                 }
             }
             DispatchQueue.main.async {
