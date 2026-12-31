@@ -964,27 +964,40 @@ test('DisplayProtocolLedger retains high-utilization immutable frames zero-copy 
   assert.equal(snapSlab[0][37], 0x66);
 });
 
-test('DisplayProtocolLedger ring buffer evicts incremental patches in exact O(1) order under frame and byte limits', () => {
-  // 1. MAX_SURFACE_BUFFER_FRAMES (32): base + 40 patches -> keeps base + patches 10..40 in order
+test('DisplayProtocolLedger preserves contiguous patch history and marks overflowed surfaces for full resync under frame and byte limits', () => {
+  // 1. MAX_SURFACE_BUFFER_FRAMES (32): base + 31 patches stays contiguous; 32nd patch overflows and awaits full replace
   const ledger = new DisplayProtocolLedger();
   const base = encodeRectBuffer(1, 1, 100, 100, 0, 0, 100, 100, 0);
   ledger.ingest(base, { immutable: true });
 
-  for (let i = 1; i <= 40; i++) {
+  for (let i = 1; i <= 31; i++) {
     const patch = encodeRectBuffer(1, 1, 100, 100, 0, 0, 4, 4, i);
     ledger.ingest(patch, { immutable: true });
   }
 
-  const snap = ledger.buildSnapshotFrames();
-  assert.equal(snap.length, 32, 'Must cap retained frames at MAX_SURFACE_BUFFER_FRAMES (32)');
-  assert.equal(snap[0][37], 0, 'Must preserve base full frame at index 0');
-  const patchTags = snap.slice(1).map((f) => f[37]);
-  const expectedTags = Array.from({ length: 31 }, (_, idx) => idx + 10);
-  assert.deepEqual(patchTags, expectedTags, 'Must retain the 31 newest patches in exact chronological order');
+  const snapAtCap = ledger.buildSnapshotFrames();
+  assert.equal(snapAtCap.length, 32, 'Must retain base + 31 contiguous patches up to MAX_SURFACE_BUFFER_FRAMES (32)');
+  assert.equal(snapAtCap[0][37], 0, 'Must preserve base full frame at index 0');
+  assert.deepEqual(
+    snapAtCap.slice(1).map((f) => f[37]),
+    Array.from({ length: 31 }, (_, idx) => idx + 1),
+    'Must retain contiguous patches 1..31 in exact chronological order',
+  );
 
-  // Full replace clears patch ring and resets cleanly
+  // 32nd patch overflows frame cap -> clears stale base+patches and waits for clean full-replace
+  ledger.ingest(encodeRectBuffer(1, 1, 100, 100, 0, 0, 4, 4, 32), { immutable: true });
+  assert.equal(ledger.isSurfacePendingFullResync(1, 1), true);
+  assert.equal(ledger.buildSnapshotFrames().length, 0, 'Overflowed surface must not emit stale base with missing patches');
+  assert.equal(ledger.getTotalSurfaceBufferBytes(), 0);
+
+  // Subsequent dirty-rect patch while pending full resync is ignored
+  ledger.ingest(encodeRectBuffer(1, 1, 100, 100, 0, 0, 4, 4, 33), { immutable: true });
+  assert.equal(ledger.buildSnapshotFrames().length, 0);
+
+  // Full replace clears overflow state and resets cleanly
   const replacement = encodeRectBuffer(1, 1, 100, 100, 0, 0, 100, 100, 0xfe);
   ledger.ingest(replacement, { immutable: true });
+  assert.equal(ledger.isSurfacePendingFullResync(1, 1), false);
   const afterReplace = ledger.buildSnapshotFrames();
   assert.equal(afterReplace.length, 1);
   assert.equal(afterReplace[0], replacement);
@@ -996,13 +1009,11 @@ test('DisplayProtocolLedger ring buffer evicts incremental patches in exact O(1)
     [0xfe, 0xfd],
   );
 
-  // 2. MAX_SURFACE_BUFFER_BYTES (6 MiB): drops oldest patches while preserving base when possible
+  // 2. MAX_SURFACE_BUFFER_BYTES (6 MiB): exceeding byte cap marks surface for full resync instead of dropping middle patches
   const byteLedger = new DisplayProtocolLedger();
   const mib = 1024 * 1024;
-  // Base = 2 MiB (full replace)
   const base2M = encodeRectBufferLz(2, 1, 1000, 1000, 0, 0, 1000, 1000, 2 * mib - 45, 0x01);
   byteLedger.ingest(base2M, { immutable: true });
-  // 3 patches of 1 MiB each -> total 5 MiB
   const p1 = encodeRectBufferLz(2, 1, 1000, 1000, 0, 0, 100, 100, 1 * mib - 45, 0x02);
   const p2 = encodeRectBufferLz(2, 1, 1000, 1000, 0, 0, 100, 100, 1 * mib - 45, 0x03);
   const p3 = encodeRectBufferLz(2, 1, 1000, 1000, 0, 0, 100, 100, 1 * mib - 45, 0x04);
@@ -1014,31 +1025,30 @@ test('DisplayProtocolLedger ring buffer evicts incremental patches in exact O(1)
     [0x01, 0x02, 0x03, 0x04],
   );
 
-  // Add 2.5 MiB patch -> 7.5 MiB > 6 MiB -> evicts p1 (6.5) and p2 (5.5 <= 6 MiB), keeps [base2M, p3, p4]
+  // Add 2.5 MiB patch -> 7.5 MiB > 6 MiB -> clears surface instead of emitting [base2M, p3, p4] with missing p1/p2
   const p4 = encodeRectBufferLz(2, 1, 1000, 1000, 0, 0, 100, 100, Math.floor(2.5 * mib) - 45, 0x05);
   byteLedger.ingest(p4, { immutable: true });
-  assert.deepEqual(
-    byteLedger.buildSnapshotFrames().map((f) => f[45]),
-    [0x01, 0x04, 0x05],
-    'Byte-limit eviction must drop oldest patches while preserving base when <= 6 MiB',
-  );
+  assert.equal(byteLedger.isSurfacePendingFullResync(2, 1), true);
+  assert.equal(byteLedger.buildSnapshotFrames().length, 0);
+  assert.equal(byteLedger.getTotalSurfaceBufferBytes(), 0);
 
-  // 3. MAX_SURFACE_BUFFER_BYTES when only 2 frames remain: drops base and promotes patch to base
+  // 3. MAX_SURFACE_BUFFER_BYTES when base + 1 patch exceeds 6 MiB: clears instead of promoting partial patch to base
   const promoteLedger = new DisplayProtocolLedger();
   const base4M = encodeRectBufferLz(3, 1, 1000, 1000, 0, 0, 1000, 1000, 4 * mib - 45, 0x10);
   const patch3M = encodeRectBufferLz(3, 1, 1000, 1000, 0, 0, 500, 500, 3 * mib - 45, 0x20);
   promoteLedger.ingest(base4M, { immutable: true });
   promoteLedger.ingest(patch3M, { immutable: true });
-  const afterPromote = promoteLedger.buildSnapshotFrames();
-  assert.equal(afterPromote.length, 1, 'Must drop base and promote single remaining patch when 2 frames exceed 6 MiB');
-  assert.equal(afterPromote[0], patch3M);
+  assert.equal(promoteLedger.isSurfacePendingFullResync(3, 1), true);
+  assert.equal(promoteLedger.buildSnapshotFrames().length, 0);
 
-  // Appending another small patch after promotion keeps [promotedBase, nextPatch]
+  // Recovering with a full-replace frame restores contiguous tracking
+  const recoveryBase = encodeRectBufferLz(3, 1, 1000, 1000, 0, 0, 1000, 1000, 1 * mib - 45, 0x25);
   const afterPatch = encodeRectBufferLz(3, 1, 1000, 1000, 0, 0, 100, 100, 1024, 0x30);
+  promoteLedger.ingest(recoveryBase, { immutable: true });
   promoteLedger.ingest(afterPatch, { immutable: true });
   assert.deepEqual(
     promoteLedger.buildSnapshotFrames().map((f) => f[45]),
-    [0x20, 0x30],
+    [0x25, 0x30],
   );
 });
 

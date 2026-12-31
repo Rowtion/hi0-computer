@@ -1,27 +1,45 @@
 import { WebSocket } from 'ws';
+import {
+  DEFAULT_MAX_TOTAL_SURFACE_BUFFER_BYTES,
+  DisplayProtocolLedger,
+  FRAME_ACK,
+  FRAME_BUFFER,
+  FRAME_BUFFER_LZ,
+  FRAME_CALL,
+  FRAME_COMMIT,
+  FRAME_CONN_CLOSE,
+  FRAME_CONN_OPEN,
+  FRAME_EVENT,
+  FRAME_FEATURE,
+  FRAME_HANDLE_CLOSE,
+  FRAME_HANDLE_OPEN,
+  FRAME_SURFACE,
+  MAX_SURFACE_BUFFER_BYTES,
+  splitStreamV2Frames,
+} from './display-mux-ledger.js';
+import {
+  createViewerReplayState,
+  holdLiveFramesDuringReplay,
+  promotePendingLiveToReplayQueue,
+  type ViewerReplayState,
+} from './display-mux-replay.js';
 
-// STREAM v2 frame types (from wland/dist/engine.mjs & remote-core.mjs)
-export const FRAME_BUFFER = 2;
-export const FRAME_CONN_OPEN = 3;
-export const FRAME_CONN_CLOSE = 4;
-export const FRAME_BUFFER_LZ = 7;
-export const FRAME_HANDLE_OPEN = 8;
-export const FRAME_HANDLE_CLOSE = 9;
-export const FRAME_COMMIT = 10;
-export const FRAME_ACK = 11;
-export const FRAME_FEATURE = 12;
-export const FRAME_CALL = 15;
-export const FRAME_EVENT = 16;
-export const FRAME_SURFACE = 17;
-
-const SURFACE_LEN = 65;
-const BUFFER_HEADER = 21;
-const SURFACE_DESTROYED = 0xffffffff;
-
-// EVENT opcodes that represent persistent surface state to replay to late-joining viewers
-const PERSISTENT_SURFACE_EVENT_OPS = new Set([2, 3, 8, 14, 15, 16, 17]);
-const REPLAY_EVENT_OP_ORDER = [14, 2, 16, 15, 8, 17, 3];
-const EVENT_OP_SYNCED = 13;
+export {
+  DisplayProtocolLedger,
+  FRAME_ACK,
+  FRAME_BUFFER,
+  FRAME_BUFFER_LZ,
+  FRAME_CALL,
+  FRAME_COMMIT,
+  FRAME_CONN_CLOSE,
+  FRAME_CONN_OPEN,
+  FRAME_EVENT,
+  FRAME_FEATURE,
+  FRAME_HANDLE_CLOSE,
+  FRAME_HANDLE_OPEN,
+  FRAME_SURFACE,
+  splitStreamV2Frames,
+};
 
 // CALL opcodes allowed even in read-only mode (includes CALL 41 set_keymap from wland v0.1.0-261208)
 const SETUP_CALL_OPS = new Set([1, 2, 3, 4, 5, 16, 30, 33, 41]);
@@ -31,95 +49,6 @@ const VIEWPORT_CALL_OPS = new Set([3, 4, 30]);
 // (includes wl_touch CALL 35-38 and browser-to-Wayland HTML DnD CALL 39-40)
 const ACTIVE_VIEWER_OPS = new Set([6, 8, 11, 12, 13, 15, 19, 20, 21, 23, 29, 32, 34, 35, 36, 37, 38, 39, 40]);
 
-function streamV2FrameLen(buf: Buffer, off: number, total = buf.length): number {
-  const room = total - off;
-  if (room < 1) return -1;
-  const u32 = (at: number) => (at + 4 <= total ? buf.readUInt32LE(at) : -1);
-  const t = buf[off];
-  switch (t) {
-    case 1:
-      return room < 9 ? -1 : 9 + u32(off + 5);
-    case FRAME_CONN_OPEN:
-    case FRAME_CONN_CLOSE:
-      return room < 5 ? -1 : 5;
-    case FRAME_BUFFER: {
-      if (room < BUFFER_HEADER) return -1;
-      const n = u32(off + 17);
-      if (n < 0 || room < BUFFER_HEADER + n * 16) return -1;
-      let len = BUFFER_HEADER + n * 16;
-      for (let i = 0; i < n; i++) {
-        const r = off + BUFFER_HEADER + i * 16;
-        const w = buf.readInt32LE(r + 8);
-        const h = buf.readInt32LE(r + 12);
-        if (w < 0 || h < 0) return -1;
-        len += w * h * 4;
-      }
-      return len;
-    }
-    case 5: {
-      if (room < 17) return -1;
-      const bl = u32(off + 9);
-      if (bl < 0 || off + 13 + bl + 4 > total) return -1;
-      const al = u32(off + 13 + bl);
-      return al < 0 ? -1 : 13 + bl + 4 + al;
-    }
-    case 6:
-      return room < 13 ? -1 : 13;
-    case FRAME_BUFFER_LZ: {
-      if (room < BUFFER_HEADER) return -1;
-      const n = u32(off + 17);
-      if (n < 0 || off + BUFFER_HEADER + n * 16 + 8 > total) return -1;
-      const comp = u32(off + BUFFER_HEADER + n * 16 + 4);
-      return comp < 0 ? -1 : BUFFER_HEADER + n * 16 + 8 + comp;
-    }
-    case FRAME_HANDLE_OPEN:
-      return room < 17 ? -1 : 17 + u32(off + 13);
-    case FRAME_HANDLE_CLOSE:
-    case FRAME_ACK:
-      return room < 9 ? -1 : 9;
-    case FRAME_FEATURE:
-      return room < 9 ? -1 : 9 + u32(off + 5);
-    case 18:
-      return room < 9 ? -1 : 9;
-    case FRAME_CALL:
-    case FRAME_EVENT:
-      return room < 7 ? -1 : 7 + u32(off + 3);
-    case FRAME_SURFACE:
-      return room < SURFACE_LEN ? -1 : SURFACE_LEN;
-    case FRAME_COMMIT:
-      return room < 25 ? -1 : 25 + u32(off + 21) + u32(off + 13) * 16;
-    default:
-      return -1;
-  }
-}
-
-export function splitStreamV2Frames(buf: Buffer): Buffer[] {
-  const frames: Buffer[] = [];
-  let off = 0;
-  while (off < buf.length) {
-    const len = streamV2FrameLen(buf, off, buf.length);
-    if (len <= 0 || off + len > buf.length) {
-      // Preserve remainder if unknown framing occurs
-      frames.push(off === 0 ? buf : buf.subarray(off));
-      break;
-    }
-    frames.push(off === 0 && len === buf.length ? buf : buf.subarray(off, off + len));
-    off += len;
-  }
-  return frames;
-}
-
-interface SurfaceBufferLog {
-  base: Buffer | null;
-  patches: Array<Buffer | undefined>;
-  head: number;
-  count: number;
-  bytes: number;
-}
-
-const MAX_SURFACE_BUFFER_BYTES = 6 * 1024 * 1024;
-const MAX_SURFACE_BUFFER_FRAMES = 32;
-const MAX_SURFACE_BUFFER_PATCHES = MAX_SURFACE_BUFFER_FRAMES - 1;
 const SHADOW_VIEWER_CLIENT_ID = '__hi0_shadow__';
 const MAX_VIEWER_ACK_BUFFERED_BYTES = 4 * 1024 * 1024;
 const DEFAULT_PIXEL_SHED_HIGH_WATER_BYTES = MAX_VIEWER_ACK_BUFFERED_BYTES;
@@ -140,211 +69,6 @@ function buildSetSuspendedCallFrame(suspended: boolean): Buffer {
 }
 const MAX_DEFERRED_SHADOW_ACKS = 64;
 
-export class DisplayProtocolLedger {
-  private features: Buffer[] = [];
-  private openConns = new Map<number, Buffer>();
-  private surfaces = new Map<string, Buffer>();
-  private surfaceEvents = new Map<string, Map<number, Buffer>>();
-  private surfaceBuffers = new Map<string, SurfaceBufferLog>();
-  private syncedFrame: Buffer | null = null;
-
-  reset(): void {
-    this.features = [];
-    this.openConns.clear();
-    this.surfaces.clear();
-    this.surfaceEvents.clear();
-    this.surfaceBuffers.clear();
-    this.syncedFrame = null;
-  }
-
-  isSynced(): boolean {
-    return this.syncedFrame !== null;
-  }
-
-  private dropSurface(key: string): void {
-    this.surfaces.delete(key);
-    this.surfaceEvents.delete(key);
-    this.surfaceBuffers.delete(key);
-  }
-
-  private dropConn(conn: number): void {
-    this.openConns.delete(conn);
-    const prefix = `${conn}:`;
-    for (const key of Array.from(this.surfaces.keys())) {
-      if (key.startsWith(prefix)) this.dropSurface(key);
-    }
-    for (const key of Array.from(this.surfaceEvents.keys())) {
-      if (key.startsWith(prefix)) this.surfaceEvents.delete(key);
-    }
-    for (const key of Array.from(this.surfaceBuffers.keys())) {
-      if (key.startsWith(prefix)) this.surfaceBuffers.delete(key);
-    }
-  }
-
-  ingest(raw: Buffer, options?: { immutable?: boolean }): void {
-    const immutable = options?.immutable === true;
-    for (const frame of splitStreamV2Frames(raw)) {
-      if (frame.length === 0) continue;
-      const t = frame[0];
-      if (t === FRAME_FEATURE) {
-        this.features.push(Buffer.from(frame));
-      } else if (t === FRAME_CONN_OPEN && frame.length >= 5) {
-        const conn = frame.readUInt32LE(1);
-        this.openConns.set(conn, Buffer.from(frame));
-      } else if (t === FRAME_CONN_CLOSE && frame.length >= 5) {
-        const conn = frame.readUInt32LE(1);
-        this.dropConn(conn);
-      } else if (t === FRAME_SURFACE && frame.length >= SURFACE_LEN) {
-        const conn = frame.readUInt32LE(1);
-        const surface = frame.readUInt32LE(5);
-        this.surfaces.set(`${conn}:${surface}`, Buffer.from(frame));
-      } else if (t === FRAME_EVENT && frame.length >= 7) {
-        const op = frame.readUInt16LE(1);
-        if (op === EVENT_OP_SYNCED) {
-          this.syncedFrame = Buffer.from(frame);
-        } else if (PERSISTENT_SURFACE_EVENT_OPS.has(op) && frame.length >= 15) {
-          const conn = frame.readUInt32LE(7);
-          const surface = frame.readUInt32LE(11);
-          const key = `${conn}:${surface}`;
-          if (op === 3 && frame.length >= 19 && frame.readUInt32LE(15) === SURFACE_DESTROYED) {
-            this.dropSurface(key);
-          } else {
-            let map = this.surfaceEvents.get(key);
-            if (!map) {
-              map = new Map<number, Buffer>();
-              this.surfaceEvents.set(key, map);
-            }
-            map.set(op, Buffer.from(frame));
-          }
-        }
-      } else if ((t === FRAME_BUFFER || t === FRAME_BUFFER_LZ) && frame.length >= BUFFER_HEADER) {
-        const conn = frame.readUInt32LE(1);
-        const surface = frame.readUInt32LE(5);
-        const width = frame.readInt32LE(9);
-        const height = frame.readInt32LE(13);
-        const nRects = frame.readUInt32LE(17);
-        const key = `${conn}:${surface}`;
-        const retained =
-          immutable && frame.byteLength * 5 >= frame.buffer.byteLength * 4
-            ? frame
-            : Buffer.from(frame);
-
-        let isFullReplace = false;
-        if (nRects === 1 && frame.length >= BUFFER_HEADER + 16) {
-          const rx = frame.readInt32LE(BUFFER_HEADER);
-          const ry = frame.readInt32LE(BUFFER_HEADER + 4);
-          const rw = frame.readInt32LE(BUFFER_HEADER + 8);
-          const rh = frame.readInt32LE(BUFFER_HEADER + 12);
-          if (rx <= 0 && ry <= 0 && rw >= width && rh >= height) {
-            isFullReplace = true;
-          }
-        }
-
-        if (isFullReplace) {
-          const log = this.surfaceBuffers.get(key);
-          if (log) {
-            for (let i = 0; i < log.count; i++) {
-              log.patches[(log.head + i) % MAX_SURFACE_BUFFER_PATCHES] = undefined;
-            }
-            log.base = retained;
-            log.head = 0;
-            log.count = 0;
-            log.bytes = retained.length;
-          } else {
-            this.surfaceBuffers.set(key, {
-              base: retained,
-              patches: new Array<Buffer | undefined>(MAX_SURFACE_BUFFER_PATCHES),
-              head: 0,
-              count: 0,
-              bytes: retained.length,
-            });
-          }
-        } else {
-          const log = this.surfaceBuffers.get(key);
-          if (!log) {
-            this.surfaceBuffers.set(key, {
-              base: retained,
-              patches: new Array<Buffer | undefined>(MAX_SURFACE_BUFFER_PATCHES),
-              head: 0,
-              count: 0,
-              bytes: retained.length,
-            });
-          } else if (log.base === null) {
-            log.base = retained;
-            log.head = 0;
-            log.count = 0;
-            log.bytes = retained.length;
-          } else {
-            if (log.count === MAX_SURFACE_BUFFER_PATCHES) {
-              const removed = log.patches[log.head]!;
-              log.bytes -= removed.length;
-              log.patches[log.head] = retained;
-              log.head = (log.head + 1) % MAX_SURFACE_BUFFER_PATCHES;
-              log.bytes += retained.length;
-            } else {
-              const tail = (log.head + log.count) % MAX_SURFACE_BUFFER_PATCHES;
-              log.patches[tail] = retained;
-              log.count += 1;
-              log.bytes += retained.length;
-            }
-            while (log.count > 0 && log.bytes > MAX_SURFACE_BUFFER_BYTES) {
-              if (log.count > 1) {
-                const removed = log.patches[log.head]!;
-                log.patches[log.head] = undefined;
-                log.head = (log.head + 1) % MAX_SURFACE_BUFFER_PATCHES;
-                log.count -= 1;
-                log.bytes -= removed.length;
-              } else {
-                log.bytes -= log.base.length;
-                const promoted = log.patches[log.head]!;
-                log.patches[log.head] = undefined;
-                log.base = promoted;
-                log.head = 0;
-                log.count = 0;
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-
-  buildSurfaceBufferFrames(): Buffer[] {
-    const out: Buffer[] = [];
-    for (const log of this.surfaceBuffers.values()) {
-      if (log.base) out.push(log.base);
-      for (let i = 0; i < log.count; i++) {
-        const patch = log.patches[(log.head + i) % MAX_SURFACE_BUFFER_PATCHES];
-        if (patch) out.push(patch);
-      }
-    }
-    return out;
-  }
-
-  buildSnapshotFrames(): Buffer[] {
-    const out: Buffer[] = [];
-    for (const f of this.features) out.push(f);
-    for (const f of this.openConns.values()) out.push(f);
-    for (const f of this.surfaces.values()) out.push(f);
-
-    for (const evMap of this.surfaceEvents.values()) {
-      for (const op of REPLAY_EVENT_OP_ORDER) {
-        const f = evMap.get(op);
-        if (f) out.push(f);
-      }
-    }
-
-    for (const f of this.buildSurfaceBufferFrames()) {
-      out.push(f);
-    }
-
-    if (this.syncedFrame) {
-      out.push(this.syncedFrame);
-    }
-    return out;
-  }
-}
-
 interface ViewerRecord {
   id: number;
   clientId: string;
@@ -354,6 +78,8 @@ interface ViewerRecord {
   suspended: boolean;
   /** True when pixel frames are being shed due to outbound WebSocket backpressure. */
   sheddingPixels: boolean;
+  /** Active paced surface buffer replay queue, if draining retained frames. */
+  replayState: ViewerReplayState | null;
   /** True only if this viewer was attached before any upstream frames were ingested. */
   receivesInitialStream: boolean;
   lastDprFrame?: Buffer;
@@ -395,6 +121,18 @@ export interface DisplayMuxOptions {
    * Periodic drain check interval (ms) for viewers in pixel-shedding mode so they resync even when upstream is idle (default 50ms).
    */
   pixelShedDrainCheckMs?: number;
+  /**
+   * Outbound WebSocket byte ceiling used while pacing surface replay frames (default 75% of pixelShedHighWaterBytes, i.e. 3 MiB).
+   */
+  pixelReplayBudgetBytes?: number;
+  /**
+   * Max retained buffer bytes per surface in DisplayProtocolLedger (default 6 MiB).
+   */
+  maxSurfaceBufferBytes?: number;
+  /**
+   * Max retained buffer bytes across all surfaces in DisplayProtocolLedger (default 16 MiB).
+   */
+  maxTotalSurfaceBufferBytes?: number;
 }
 
 export class DisplayMux {
@@ -409,6 +147,8 @@ export class DisplayMux {
   private readonly pixelShedHighWaterBytes: number;
   private readonly pixelShedLowWaterBytes: number;
   private readonly pixelShedDrainCheckMs: number;
+  private readonly pixelReplayBudgetBytes: number;
+  private readonly maxSurfaceBufferBytes: number;
 
   private upstream: WebSocket | null = null;
   private upstreamInitSent = false;
@@ -416,7 +156,7 @@ export class DisplayMux {
   private upstreamSuspended = false;
   private pendingUpstream: Buffer[] = [];
   private pendingUpstreamBytes = 0;
-  private ledger = new DisplayProtocolLedger();
+  private ledger: DisplayProtocolLedger;
   private viewers = new Map<number, ViewerRecord>();
   private activeViewportViewerId: number | null = null;
   private ackedSerials = new Set<string>();
@@ -424,6 +164,7 @@ export class DisplayMux {
   private deferredShadowAckTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private pendingBackpressureAcks: Array<{ timer: ReturnType<typeof setTimeout>; viewerId: number }> = [];
   private sheddingDrainTimers = new Map<number, ReturnType<typeof setTimeout>>();
+  private replayTimers = new Map<number, ReturnType<typeof setTimeout>>();
   private nextViewerId = 1;
   private closing = false;
 
@@ -480,6 +221,36 @@ export class DisplayMux {
       options.pixelShedDrainCheckMs > 0
         ? Math.max(1, Math.round(options.pixelShedDrainCheckMs))
         : DEFAULT_PIXEL_SHED_DRAIN_CHECK_MS;
+    const defaultReplayBudget = Math.max(
+      this.pixelShedLowWaterBytes,
+      Math.floor(this.pixelShedHighWaterBytes * 0.75),
+    );
+    const rawReplayBudget =
+      typeof options.pixelReplayBudgetBytes === 'number' &&
+      Number.isFinite(options.pixelReplayBudgetBytes) &&
+      options.pixelReplayBudgetBytes > 0
+        ? Math.floor(options.pixelReplayBudgetBytes)
+        : defaultReplayBudget;
+    this.pixelReplayBudgetBytes = Math.min(
+      this.pixelShedHighWaterBytes,
+      Math.max(this.pixelShedLowWaterBytes, rawReplayBudget),
+    );
+    this.maxSurfaceBufferBytes =
+      typeof options.maxSurfaceBufferBytes === 'number' &&
+      Number.isFinite(options.maxSurfaceBufferBytes) &&
+      options.maxSurfaceBufferBytes > 0
+        ? Math.floor(options.maxSurfaceBufferBytes)
+        : MAX_SURFACE_BUFFER_BYTES;
+    const maxTotalSurfaceBufferBytes =
+      typeof options.maxTotalSurfaceBufferBytes === 'number' &&
+      Number.isFinite(options.maxTotalSurfaceBufferBytes) &&
+      options.maxTotalSurfaceBufferBytes > 0
+        ? Math.floor(options.maxTotalSurfaceBufferBytes)
+        : DEFAULT_MAX_TOTAL_SURFACE_BUFFER_BYTES;
+    this.ledger = new DisplayProtocolLedger({
+      maxSurfaceBufferBytes: this.maxSurfaceBufferBytes,
+      maxTotalSurfaceBufferBytes,
+    });
   }
 
   viewerCount(): number {
@@ -503,6 +274,7 @@ export class DisplayMux {
       syncedSent: false,
       suspended: false,
       sheddingPixels: false,
+      replayState: null,
       receivesInitialStream: !this.upstreamFramesReceived && !this.ledger.isSynced(),
     };
     this.viewers.set(viewer.id, viewer);
@@ -542,6 +314,7 @@ export class DisplayMux {
     this.log(`[hi0-mux] viewer[${viewerId}] ${reason} remaining=${this.viewers.size}`);
     this.clearBackpressureTimersForViewer(viewerId);
     this.clearSheddingDrainTimers(viewerId);
+    this.clearReplayTimers(viewerId);
     if (this.viewers.size === 0) {
       this.activeViewportViewerId = null;
       this.closeUpstream();
@@ -770,27 +543,149 @@ export class DisplayMux {
     this.viewers.clear();
   }
 
-  private replaySurfaceBuffersTo(viewer: ViewerRecord): void {
+  private clearReplayTimers(viewerId?: number): void {
+    if (viewerId !== undefined) {
+      const timer = this.replayTimers.get(viewerId);
+      if (timer) {
+        clearTimeout(timer);
+        this.replayTimers.delete(viewerId);
+      }
+      const viewer = this.viewers.get(viewerId);
+      if (viewer) {
+        viewer.replayState = null;
+      }
+      return;
+    }
+    for (const timer of this.replayTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.replayTimers.clear();
+    for (const viewer of this.viewers.values()) {
+      viewer.replayState = null;
+    }
+  }
+
+  private scheduleViewerReplayPump(viewer: ViewerRecord): void {
+    if (this.closing || !this.upstream || !viewer.replayState) return;
+    if (this.replayTimers.has(viewer.id)) return;
+    const timer = setTimeout(() => {
+      this.replayTimers.delete(viewer.id);
+      if (this.closing || !this.upstream) return;
+      const current = this.viewers.get(viewer.id);
+      if (!current || !current.replayState) return;
+      this.pumpViewerReplay(current);
+    }, this.pixelShedDrainCheckMs);
+    timer.unref?.();
+    this.replayTimers.set(viewer.id, timer);
+  }
+
+  private pumpViewerReplay(viewer: ViewerRecord): void {
+    const state = viewer.replayState;
+    if (!state) return;
+    if (this.closing || !this.upstream || !this.viewers.has(viewer.id)) {
+      this.clearReplayTimers(viewer.id);
+      return;
+    }
+    if (viewer.ws.readyState !== WebSocket.OPEN || viewer.suspended) {
+      this.clearReplayTimers(viewer.id);
+      return;
+    }
+    if (!this.checkViewerBufferLimit(viewer)) return;
+
+    const isShadow = this.isShadowViewer(viewer.clientId);
+    const initialBuffered = viewer.ws.bufferedAmount;
+    let sentBytesThisPump = 0;
+
+    while (true) {
+      if (state.queueHead >= state.queue.length) {
+        state.queue.length = 0;
+        state.queueHead = 0;
+        promotePendingLiveToReplayQueue(state);
+        if (state.queue.length === 0) {
+          break;
+        }
+      }
+
+      if (viewer.ws.readyState !== WebSocket.OPEN) {
+        this.clearReplayTimers(viewer.id);
+        return;
+      }
+      if (!this.checkViewerBufferLimit(viewer)) return;
+
+      const next = state.queue[state.queueHead]!;
+      if (!isShadow) {
+        const currentBuffered = viewer.ws.bufferedAmount;
+        const effectiveBuffered = Math.max(currentBuffered, initialBuffered + sentBytesThisPump);
+        const fitsBudget = effectiveBuffered + next.frame.byteLength <= this.pixelReplayBudgetBytes;
+        if (!fitsBudget) {
+          const allowSingleOversized =
+            sentBytesThisPump === 0 && currentBuffered <= this.pixelShedLowWaterBytes;
+          if (!allowSingleOversized) {
+            this.scheduleViewerReplayPump(viewer);
+            return;
+          }
+          state.queueHead += 1;
+          viewer.ws.send(next.frame, { binary: true });
+          sentBytesThisPump += next.frame.byteLength;
+          if (
+            state.queueHead < state.queue.length ||
+            state.pendingLiveBySurface.size > 0 ||
+            state.pendingCommits.size > 0
+          ) {
+            this.scheduleViewerReplayPump(viewer);
+            return;
+          }
+          break;
+        }
+      }
+
+      state.queueHead += 1;
+      viewer.ws.send(next.frame, { binary: true });
+      sentBytesThisPump += next.frame.byteLength;
+    }
+
+    if (state.sendSyncedOnComplete) {
+      const syncedFrame = this.ledger.getSyncedFrame();
+      if (syncedFrame && viewer.ws.readyState === WebSocket.OPEN && this.checkViewerBufferLimit(viewer)) {
+        viewer.ws.send(syncedFrame, { binary: true });
+      }
+    }
+    if (state.markSyncedOnComplete && this.viewers.has(viewer.id)) {
+      viewer.syncedSent = true;
+    }
+    this.clearReplayTimers(viewer.id);
+  }
+
+  private replaySurfaceBuffersTo(
+    viewer: ViewerRecord,
+    options?: { sendSyncedOnComplete?: boolean; markSyncedOnComplete?: boolean },
+  ): void {
     if (viewer.ws.readyState !== WebSocket.OPEN) return;
     if (!this.checkViewerBufferLimit(viewer)) return;
-    const frames = this.ledger.buildSurfaceBufferFrames();
-    for (const frame of frames) {
-      if (viewer.ws.readyState !== WebSocket.OPEN) return;
-      if (!this.checkViewerBufferLimit(viewer)) return;
-      viewer.ws.send(frame, { binary: true });
+    const prevTimer = this.replayTimers.get(viewer.id);
+    if (prevTimer) {
+      clearTimeout(prevTimer);
+      this.replayTimers.delete(viewer.id);
     }
+    viewer.replayState = createViewerReplayState(this.ledger.buildSurfaceBufferEntries(), options);
+    this.pumpViewerReplay(viewer);
   }
 
   private replayLedgerTo(viewer: ViewerRecord): void {
     if (viewer.ws.readyState !== WebSocket.OPEN) return;
     if (!this.checkViewerBufferLimit(viewer)) return;
-    const frames = this.ledger.buildSnapshotFrames();
-    for (const frame of frames) {
+    const metadataFrames = this.ledger.buildMetadataSnapshotFrames();
+    for (const frame of metadataFrames) {
       if (viewer.ws.readyState !== WebSocket.OPEN) return;
       if (!this.checkViewerBufferLimit(viewer)) return;
       viewer.ws.send(frame, { binary: true });
     }
-    viewer.syncedSent = true;
+    if (viewer.ws.readyState !== WebSocket.OPEN) return;
+    if (!this.checkViewerBufferLimit(viewer)) return;
+    this.replaySurfaceBuffersTo(viewer, {
+      sendSyncedOnComplete: true,
+      markSyncedOnComplete: true,
+    });
   }
 
   private checkViewerBufferLimit(viewer: ViewerRecord): boolean {
@@ -821,6 +716,7 @@ export class DisplayMux {
     this.clearDeferredShadowAckTimers();
     this.clearBackpressureTimersForViewer();
     this.clearSheddingDrainTimers();
+    this.clearReplayTimers();
     this.ledger.reset();
   }
 
@@ -875,7 +771,13 @@ export class DisplayMux {
       for (const viewer of this.viewers.values()) {
         if (viewer.ws.readyState !== WebSocket.OPEN) continue;
         if (!this.checkViewerBufferLimit(viewer)) continue;
-        if (viewer.syncedSent) {
+        if (viewer.replayState) {
+          holdLiveFramesDuringReplay(viewer.replayState, buf, this.maxSurfaceBufferBytes);
+          const metaPayload = getSuspendedPayload();
+          if (metaPayload !== null) {
+            viewer.ws.send(metaPayload, { binary: true });
+          }
+        } else if (viewer.syncedSent) {
           if (viewer.sheddingPixels) {
             if (viewer.ws.bufferedAmount <= this.pixelShedLowWaterBytes) {
               viewer.sheddingPixels = false;
@@ -1063,7 +965,7 @@ export class DisplayMux {
         // Intercept duplicate wland_init (op=1) so late-joining viewers NEVER re-init upstream wlandr!
         if (op === 1) {
           if (this.upstreamInitSent) {
-            if (this.ledger.isSynced() && !viewer.syncedSent) {
+            if (this.ledger.isSynced() && !viewer.syncedSent && !viewer.replayState) {
               this.replayLedgerTo(viewer);
             }
             continue;
@@ -1079,6 +981,20 @@ export class DisplayMux {
           const isSuspended = frame.readUInt32LE(7) !== 0;
           const wasSuspended = viewer.suspended;
           viewer.suspended = isSuspended;
+          if (isSuspended && viewer.replayState) {
+            const pendingSynced = viewer.replayState.sendSyncedOnComplete;
+            const markSynced = viewer.replayState.markSyncedOnComplete;
+            this.clearReplayTimers(viewer.id);
+            if (pendingSynced) {
+              const syncedFrame = this.ledger.getSyncedFrame();
+              if (syncedFrame && viewer.ws.readyState === WebSocket.OPEN && this.checkViewerBufferLimit(viewer)) {
+                viewer.ws.send(syncedFrame, { binary: true });
+              }
+            }
+            if (markSynced && this.viewers.has(viewer.id)) {
+              viewer.syncedSent = true;
+            }
+          }
           if (isSuspended && !this.hasSyncedRealViewer() && this.deferredShadowAcks.size > 0) {
             this.flushDeferredShadowAcks();
           }
