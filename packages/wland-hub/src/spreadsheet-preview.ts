@@ -1,7 +1,7 @@
 import { extname } from 'node:path';
 import { inflateRawSync } from 'node:zlib';
-import { resolveSafeSpacePath, safeReadFileNoFollow, type LinkedHostFolder } from './space-config.js';
-import { normalizeSpaceRelPath } from './space-fs.js';
+import type { LinkedHostFolder } from './space-config.js';
+import { normalizeSpaceRelPath, readSafeSpaceBuffer } from './space-fs.js';
 
 const MAX_SPREADSHEET_FILE_BYTES = 12 * 1024 * 1024;
 const MAX_ZIP_ENTRIES = 512;
@@ -780,87 +780,60 @@ export function readSafeSpaceSpreadsheet(
   linkedFolders: readonly LinkedHostFolder[] = [],
 ): ReadSpaceSpreadsheetResult {
   const clean = normalizeSpaceRelPath(relPath);
-  if (!clean) {
-    return { ok: false, status: 400, code: 'NOT_FOUND', error: 'File path is required' };
-  }
-  const ext = extname(clean).toLowerCase();
-  if (ext !== '.xlsx' && ext !== '.xlsm') {
-    return {
-      ok: false,
-      status: 415,
-      code: 'UNSUPPORTED_FORMAT',
-      error: `Spreadsheet preview supports .xlsx files (received ${ext || 'unknown'})`,
-    };
-  }
-  try {
-    const target = resolveSafeSpacePath(spaceRoot, clean, linkedFolders);
-    let raw: Buffer;
-    let st: { size: number; mtimeMs: number };
-    try {
-      const readRes = safeReadFileNoFollow(target, { failIfLargerThan: MAX_SPREADSHEET_FILE_BYTES });
-      raw = readRes.data;
-      st = readRes.stats;
-    } catch (readErr) {
-      const errObj = readErr as NodeJS.ErrnoException & { size?: number };
-      if (errObj?.code === 'ENOENT' || errObj?.code === 'EISDIR') {
-        return { ok: false, status: 404, code: 'NOT_FOUND', error: 'File not found' };
-      }
-      if (errObj?.code === 'EFBIG') {
-        return {
-          ok: false,
-          status: 413,
-          code: 'FILE_TOO_LARGE',
-          size: errObj.size,
-          limitBytes: MAX_SPREADSHEET_FILE_BYTES,
-          error: 'Spreadsheet exceeds the 12 MB preview limit',
-        };
-      }
-      throw readErr;
-    }
-
-    try {
-      const sheets = parseXlsxBuffer(raw);
+  if (clean) {
+    const ext = extname(clean).toLowerCase();
+    if (ext !== '.xlsx' && ext !== '.xlsm') {
       return {
-        ok: true,
-        path: clean,
-        size: st.size,
-        mtimeMs: st.mtimeMs,
-        sheets,
+        ok: false,
+        status: 415,
+        code: 'UNSUPPORTED_FORMAT',
+        error: `Spreadsheet preview supports .xlsx files (received ${ext || 'unknown'})`,
       };
-    } catch (parseErr) {
-      const code = (parseErr as Error).message;
-      if (code === 'ENCRYPTED_ZIP') {
-        return {
-          ok: false,
-          status: 422,
-          code: 'ENCRYPTED_FILE',
-          size: st.size,
-          error: 'Encrypted spreadsheets cannot be previewed',
-        };
-      }
-      if (code === 'ZIP_ENTRY_TOO_LARGE' || code === 'ZIP_TOO_MANY_ENTRIES') {
-        return {
-          ok: false,
-          status: 413,
-          code: 'FILE_TOO_LARGE',
-          size: st.size,
-          error: 'Spreadsheet is too large to preview safely',
-        };
-      }
+    }
+  }
+  const readRes = readSafeSpaceBuffer(spaceRoot, clean, linkedFolders, {
+    maxBytes: MAX_SPREADSHEET_FILE_BYTES,
+    tooLargeError: 'Spreadsheet exceeds the 12 MB preview limit',
+  });
+  if (!readRes.ok) {
+    return readRes;
+  }
+
+  try {
+    const sheets = parseXlsxBuffer(readRes.data);
+    return {
+      ok: true,
+      path: readRes.path,
+      size: readRes.size,
+      mtimeMs: readRes.mtimeMs,
+      sheets,
+    };
+  } catch (parseErr) {
+    const code = (parseErr as Error).message;
+    if (code === 'ENCRYPTED_ZIP') {
       return {
         ok: false,
         status: 422,
-        code: 'PARSE_ERROR',
-        size: st.size,
-        error: 'Unable to parse spreadsheet contents',
+        code: 'ENCRYPTED_FILE',
+        size: readRes.size,
+        error: 'Encrypted spreadsheets cannot be previewed',
       };
     }
-  } catch (err) {
+    if (code === 'ZIP_ENTRY_TOO_LARGE' || code === 'ZIP_TOO_MANY_ENTRIES') {
+      return {
+        ok: false,
+        status: 413,
+        code: 'FILE_TOO_LARGE',
+        size: readRes.size,
+        error: 'Spreadsheet is too large to preview safely',
+      };
+    }
     return {
       ok: false,
-      status: 403,
-      code: 'FORBIDDEN',
-      error: (err as Error).message,
+      status: 422,
+      code: 'PARSE_ERROR',
+      size: readRes.size,
+      error: 'Unable to parse spreadsheet contents',
     };
   }
 }

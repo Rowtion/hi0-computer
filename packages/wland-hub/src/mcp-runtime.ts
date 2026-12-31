@@ -1885,7 +1885,7 @@ export function createMcpRuntime(options: {
     ) {
       throw new Error(`Invalid saveAs path: ${saveAs}`);
     }
-    resolveSafeWorkspacePath(wsRoot, workspaceRel);
+    await resolveSafeWorkspacePath(wsRoot, workspaceRel);
     writeWorkspaceSubpathNoSymlink(wsRoot, segments, png);
     return `/workspace/${segments.join('/')}`;
   }

@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { deflateRawSync } from 'node:zlib';
 import { formatToolCallJsonRpcResult } from '../src/mcp-protocol-core.js';
+import { resolveSafeWorkspacePath } from '../src/runtime/workspace-files-engine.js';
 import { createHubServer } from '../src/server.js';
-import { ensureSpaceSubdirs, SpaceConfigManager } from '../src/space-config.js';
-import { normalizeSpaceRelPath, readSafeSpaceText } from '../src/space-fs.js';
+import { ensureSpaceSubdirs, SpaceConfigManager, type LinkedHostFolder } from '../src/space-config.js';
+import { normalizeSpaceRelPath, readSafeSpaceBuffer, readSafeSpaceText } from '../src/space-fs.js';
 import { parseXlsxBuffer, readSafeSpaceSpreadsheet } from '../src/spreadsheet-preview.js';
 
 function makeTempSpace(): string {
@@ -561,4 +562,145 @@ test('parseXlsxBuffer preserves currency, grouping, percentage, and fixed-decima
     ['$125,000', '-€1,234.50', '9,876,543', '1,234.50', '25%', '12.34%', '18.5%', '12.30', '3.100', '43'],
     ['-$5,000', '€42.00', '1,000', '-9,876.54', '100%', '5%', '50%', '1000.50', '0.125', '1000'],
   ]);
+});
+
+test('readSafeSpaceBuffer, readSafeSpaceText, and readSafeSpaceSpreadsheet share consistent HTTP error mapping and validation order', () => {
+  const root = makeTempSpace();
+  try {
+    // Empty path returns English 400 error across all readers
+    for (const empty of ['', '   ', './']) {
+      const textEmpty = readSafeSpaceText(root, empty);
+      assert.deepEqual(textEmpty, {
+        ok: false,
+        status: 400,
+        code: 'NOT_FOUND',
+        error: 'File path is required',
+      });
+      const sheetEmpty = readSafeSpaceSpreadsheet(root, empty);
+      assert.deepEqual(sheetEmpty, {
+        ok: false,
+        status: 400,
+        code: 'NOT_FOUND',
+        error: 'File path is required',
+      });
+    }
+
+    // Spreadsheet validates extension (415) BEFORE confinement (403) and file read (404)
+    const badExtEscape = readSafeSpaceSpreadsheet(root, '../outside.txt');
+    assert.equal(badExtEscape.ok, false);
+    if (!badExtEscape.ok) {
+      assert.equal(badExtEscape.status, 415);
+      assert.equal(badExtEscape.code, 'UNSUPPORTED_FORMAT');
+    }
+
+    // Path traversal returns 403 FORBIDDEN for both text and valid-extension spreadsheet
+    const textEscape = readSafeSpaceText(root, '../outside.txt');
+    assert.equal(textEscape.ok, false);
+    if (!textEscape.ok) {
+      assert.equal(textEscape.status, 403);
+      assert.equal(textEscape.code, 'FORBIDDEN');
+    }
+    const sheetEscape = readSafeSpaceSpreadsheet(root, '../outside.xlsx');
+    assert.equal(sheetEscape.ok, false);
+    if (!sheetEscape.ok) {
+      assert.equal(sheetEscape.status, 403);
+      assert.equal(sheetEscape.code, 'FORBIDDEN');
+    }
+
+    // Missing files and directories return 404 NOT_FOUND
+    const missingText = readSafeSpaceText(root, 'notes/missing.txt');
+    assert.deepEqual(missingText, {
+      ok: false,
+      status: 404,
+      code: 'NOT_FOUND',
+      error: 'File not found',
+    });
+    const dirText = readSafeSpaceText(root, 'notes');
+    assert.deepEqual(dirText, {
+      ok: false,
+      status: 404,
+      code: 'NOT_FOUND',
+      error: 'File not found',
+    });
+    const missingSheet = readSafeSpaceSpreadsheet(root, 'out/missing.xlsx');
+    assert.deepEqual(missingSheet, {
+      ok: false,
+      status: 404,
+      code: 'NOT_FOUND',
+      error: 'File not found',
+    });
+
+    // readSafeSpaceBuffer enforces custom maxBytes and error message
+    writeFileSync(join(root, 'notes', 'sample.bin'), Buffer.alloc(64, 0x41));
+    const tooLarge = readSafeSpaceBuffer(root, 'notes/sample.bin', [], {
+      maxBytes: 16,
+      tooLargeError: 'Custom limit exceeded',
+    });
+    assert.equal(tooLarge.ok, false);
+    if (!tooLarge.ok) {
+      assert.equal(tooLarge.status, 413);
+      assert.equal(tooLarge.code, 'FILE_TOO_LARGE');
+      assert.equal(tooLarge.limitBytes, 16);
+      assert.equal(tooLarge.size, 64);
+      assert.equal(tooLarge.error, 'Custom limit exceeded');
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('resolveSafeWorkspacePath awaits async lstat confinement for dangling symlinks and read-only linked folders', async () => {
+  const root = makeTempSpace();
+  const roDir = mkdtempSync(join(tmpdir(), 'hi0-ro-mount-'));
+  try {
+    const linkedFolders: LinkedHostFolder[] = [
+      {
+        id: 'ro-docs',
+        name: 'ReadOnly Docs',
+        mountName: 'ro-docs',
+        hostPath: roDir,
+        readOnly: true,
+        addedAt: new Date().toISOString(),
+      },
+    ];
+
+    const validOut = await resolveSafeWorkspacePath(root, 'out/shot.png', linkedFolders, {
+      requireWritable: true,
+    });
+    assert.equal(validOut, join(root, 'out', 'shot.png'));
+
+    // Dangling symlink inside a linked folder or workspace is rejected during resolution
+    const danglingLink = join(roDir, 'dangling.png');
+    symlinkSync(join(roDir, 'does-not-exist.png'), danglingLink);
+    await assert.rejects(
+      () =>
+        resolveSafeWorkspacePath(root, '/projects/ro-docs/dangling.png', linkedFolders, {
+          requireWritable: true,
+        }),
+      /symlink escapes/i,
+    );
+
+    // Non-existent target in a read-only linked folder resolves for reads...
+    const readableTarget = await resolveSafeWorkspacePath(
+      root,
+      '/projects/ro-docs/new-output.png',
+      linkedFolders,
+    );
+    assert.equal(readableTarget, join(roDir, 'new-output.png'));
+
+    // ...and is blocked by async assertMountWritable when requireWritable is true
+    await assert.rejects(
+      () =>
+        resolveSafeWorkspacePath(root, '/projects/ro-docs/new-output.png', linkedFolders, {
+          requireWritable: true,
+        }),
+      (err: unknown) => {
+        const rec = err as Error & { code?: string };
+        return rec.code === 'ACTION_BLOCKED' && /read-only linked folder/i.test(rec.message);
+      },
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(roDir, { recursive: true, force: true });
+  }
 });

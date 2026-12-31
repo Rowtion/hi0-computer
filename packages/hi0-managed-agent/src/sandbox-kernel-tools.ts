@@ -9,7 +9,7 @@ import type { FileHandle } from 'node:fs/promises';
 import { basename, dirname, extname, join, posix, relative, resolve, sep } from 'node:path';
 import type { ControlState, ErrorCode } from '@hi0/protocol';
 import type { FxAgentHostTool, FxToolContext, FxToolImage, FxToolResult } from 'libfx';
-import { lstatOrNull } from './runtime-utils.js';
+import { isProbablyBinaryBuffer, lstatOrNull } from './runtime-utils.js';
 
 export const DEFAULT_READ_LINE_COUNT = 250;
 export const MAX_READ_LINE_COUNT = 1_000;
@@ -925,26 +925,6 @@ function detectImageMimeType(filePath: string, headerBuf: Buffer): string | null
   }
   const ext = extname(filePath).toLowerCase();
   return SUPPORTED_IMAGE_EXTENSIONS[ext] ?? null;
-}
-
-function isProbablyBinary(buf: Buffer): boolean {
-  if (buf.length === 0) return false;
-  if (
-    buf.length >= 2 &&
-    ((buf[0] === 0xff && buf[1] === 0xfe) || (buf[0] === 0xfe && buf[1] === 0xff))
-  ) {
-    return false;
-  }
-  const sampleLen = Math.min(buf.length, 8_192);
-  let suspicious = 0;
-  for (let i = 0; i < sampleLen; i += 1) {
-    const b = buf[i]!;
-    if (b === 0x00) return true;
-    if (b < 0x07 || (b > 0x0d && b < 0x20 && b !== 0x1b)) {
-      suspicious += 1;
-    }
-  }
-  return suspicious / sampleLen > 0.25;
 }
 
 function isAsciiString(value: string): boolean {
@@ -2095,7 +2075,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
         } finally {
           await handle.close();
         }
-        if (isProbablyBinary(rawBuf)) {
+        if (isProbablyBinaryBuffer(rawBuf)) {
           throw new SandboxJailError(
             'BINARY_FILE',
             `"${resolved.virtualPath}" (${totalFileBytes} bytes) is a binary file and cannot be read as UTF-8 text.`,
@@ -2490,7 +2470,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
               continue;
             }
             if (context.signal?.aborted || stopEarly) return;
-            if (isProbablyBinary(rawBuf)) {
+            if (isProbablyBinaryBuffer(rawBuf)) {
               markCompleted(currentIdx);
               continue;
             }
@@ -2808,7 +2788,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
         const { data: rawBuf } = await readRegularFileBytes(resolved.hostPath, {
           failIfLargerThan: MAX_WRITE_FILE_BYTES,
         });
-        if (isProbablyBinary(rawBuf)) {
+        if (isProbablyBinaryBuffer(rawBuf)) {
           throw new SandboxJailError(
             'BINARY_FILE',
             `Cannot apply text edit_file to binary file "${resolved.virtualPath}".`,

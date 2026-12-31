@@ -1,4 +1,3 @@
-import { existsSync } from 'node:fs';
 import * as fsPromises from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import type { ErrorCode, ToolResponse } from '@hi0/protocol';
@@ -10,7 +9,6 @@ import {
 import type { McpAppHostProfile } from '../mcp-app.js';
 import {
   isPathEqualOrInside,
-  realpathCanonical,
   realpathCanonicalAsync,
   trimIncompleteUtf8Tail,
 } from '../platform.js';
@@ -50,48 +48,6 @@ function createActionBlockedError(message: string): Error & { code: 'ACTION_BLOC
   const err = new Error(message) as Error & { code: 'ACTION_BLOCKED' };
   err.code = 'ACTION_BLOCKED';
   return err;
-}
-
-function canonicalizeForMountCompareSync(p: string): string {
-  const abs = resolve(p);
-  let cur = abs;
-  const suffix: string[] = [];
-  for (let i = 0; i < 64; i += 1) {
-    if (existsSync(cur)) {
-      try {
-        const real = realpathCanonical(cur);
-        return suffix.length > 0 ? join(real, ...suffix.reverse()) : real;
-      } catch {
-        break;
-      }
-    }
-    const parent = dirname(cur);
-    if (parent === cur) break;
-    suffix.push(basename(cur));
-    cur = parent;
-  }
-  return abs;
-}
-
-function assertMountWritableSync(
-  resolvedTarget: string,
-  rawPath: string,
-  linkedFolders: readonly LinkedHostFolder[],
-): void {
-  const readOnlyFolders = linkedFolders.filter((f) => f.readOnly);
-  if (readOnlyFolders.length === 0) return;
-  const canonTarget = canonicalizeForMountCompareSync(resolvedTarget);
-  for (const folder of readOnlyFolders) {
-    const canonFolder = canonicalizeForMountCompareSync(folder.hostPath);
-    if (
-      isPathEqualOrInside(resolvedTarget, folder.hostPath) ||
-      isPathEqualOrInside(canonTarget, canonFolder)
-    ) {
-      throw createActionBlockedError(
-        `Cannot modify read-only linked folder "${folder.name}" (${rawPath})`,
-      );
-    }
-  }
 }
 
 async function canonicalizeForMountCompare(p: string): Promise<string> {
@@ -166,23 +122,6 @@ function resolveWorkspaceTargetRaw(
   return { ...resolved, trimmed };
 }
 
-function resolveSafeWorkspaceTargetSync(
-  baseDir: string,
-  relPath: string,
-  linkedFolders: readonly LinkedHostFolder[] = [],
-  options?: { requireWritable?: boolean },
-): { target: string; boundaryRoot: string } {
-  const { target, boundaryRoot, trimmed } = resolveWorkspaceTargetRaw(
-    baseDir,
-    relPath,
-    linkedFolders,
-  );
-  if (options?.requireWritable) {
-    assertMountWritableSync(target, trimmed || relPath, linkedFolders);
-  }
-  return { target, boundaryRoot };
-}
-
 async function resolveSafeWorkspaceTargetAsync(
   baseDir: string,
   relPath: string,
@@ -200,13 +139,13 @@ async function resolveSafeWorkspaceTargetAsync(
   return { target, boundaryRoot };
 }
 
-export function resolveSafeWorkspacePath(
+export async function resolveSafeWorkspacePath(
   baseDir: string,
   relPath: string,
   linkedFolders: readonly LinkedHostFolder[] = [],
   options?: { requireWritable?: boolean },
-): string {
-  return resolveSafeWorkspaceTargetSync(baseDir, relPath, linkedFolders, options).target;
+): Promise<string> {
+  return (await resolveSafeWorkspaceTargetAsync(baseDir, relPath, linkedFolders, options)).target;
 }
 
 export async function executeWorkspaceFilesTool(params: {
