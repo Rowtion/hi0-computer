@@ -827,6 +827,17 @@ export class ManagedFxDriver {
     return this.enqueueEmit(sessionId, payload);
   }
 
+  private async emitBestEffort(
+    sessionId: string,
+    payload: ManagedSessionEventPayload,
+  ): Promise<void> {
+    try {
+      await this.emit(sessionId, payload);
+    } catch {
+      // Isolate event persistence errors during failure/cancellation reporting
+    }
+  }
+
   private buildAskUserQuestionsTool(): FxAgentHostTool {
     return {
       name: ASK_USER_QUESTIONS_TOOL_NAME,
@@ -1910,6 +1921,7 @@ export class ManagedFxDriver {
       resolveRun = resolve;
       rejectRun = reject;
     });
+    void runPromise.catch(() => {});
 
     // Reserve `activeRuns` synchronously before the first `await` so concurrent `submitInput`
     // calls on the same `sessionId` steer or queue deterministically without races!
@@ -2191,13 +2203,13 @@ export class ManagedFxDriver {
     } catch (err) {
       setupAbortController.abort();
       const errorMsg = err instanceof Error ? err.message : String(err);
-      await this.emit(sessionId, {
+      await this.emitBestEffort(sessionId, {
         type: 'turn.failed',
         turnId,
         messageId: currentMessageId,
         error: errorMsg,
       });
-      await this.emit(sessionId, {
+      await this.emitBestEffort(sessionId, {
         type: 'session.updated',
         status: 'error',
       });
@@ -2877,7 +2889,7 @@ export class ManagedFxDriver {
         }
 
         if (runRecord.cancelled || runRecord.abortController.signal.aborted) {
-          await this.emit(sessionId, {
+          await this.emitBestEffort(sessionId, {
             type: 'turn.completed',
             turnId,
             messageId: currentMessageId,
@@ -2885,7 +2897,7 @@ export class ManagedFxDriver {
             ...(accumulatedThought ? { thought: accumulatedThought } : {}),
             stopReason: 'cancelled',
           });
-          await this.emit(sessionId, {
+          await this.emitBestEffort(sessionId, {
             type: 'session.updated',
             status: 'cancelled',
           });
@@ -2900,14 +2912,14 @@ export class ManagedFxDriver {
         }
 
         const errorMsg = err instanceof Error ? err.message : String(err);
-        await this.emit(sessionId, {
+        await this.emitBestEffort(sessionId, {
           type: 'turn.failed',
           turnId,
           messageId: currentMessageId,
           error: errorMsg,
           ...(errCode !== undefined ? { code: String(errCode) } : {}),
         });
-        await this.emit(sessionId, {
+        await this.emitBestEffort(sessionId, {
           type: 'session.updated',
           status: 'error',
         });
@@ -2933,13 +2945,13 @@ export class ManagedFxDriver {
     }
 
     const exhaustedError = `Failed to negotiate compatible model options for "${activeModel}".`;
-    await this.emit(sessionId, {
+    await this.emitBestEffort(sessionId, {
       type: 'turn.failed',
       turnId,
       messageId: currentMessageId,
       error: exhaustedError,
     });
-    await this.emit(sessionId, {
+    await this.emitBestEffort(sessionId, {
       type: 'session.updated',
       status: 'error',
     });
