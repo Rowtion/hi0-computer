@@ -541,7 +541,7 @@ test('handleWsMessage skips JSON.parse for backpressured, unmatched, and worker-
   }
 });
 
-test('worker decode preserves monotonic ordering, bounds in-flight jobs, and drops stale results on subscriber or tab changes', async () => {
+test('worker decode preserves monotonic ordering, bounds in-flight jobs, delivers across second-viewer attach/detach, and drops stale results on tab change or last-subscriber detach', async () => {
   const workers: ControllableFakeWorker[] = [];
   const harness = await createMockHostBrowser({
     screencastWorkerFactory: () => {
@@ -590,7 +590,8 @@ test('worker decode preserves monotonic ordering, bounds in-flight jobs, and dro
     assert.equal(frames.length, 1, 'Out-of-order older worker result must be dropped');
     assert.equal(frames[0]!.seq, decodeJobs[1]!.seq);
 
-    // Stale result drop when subscriber count changes mid-flight
+    // Adding or removing a second subscriber mid-flight must still deliver the in-flight frame
+    const frames2: HostBrowserFrameEvent[] = [];
     ws.send(
       JSON.stringify({
         method: 'Page.screencastFrame',
@@ -599,17 +600,47 @@ test('worker decode preserves monotonic ordering, bounds in-flight jobs, and dro
       }),
     );
     await waitFor(() => worker.posted.filter((m) => !m.warmup).length >= 3);
-    const subChangeJob = worker.posted.filter((m) => !m.warmup).at(-1)!;
-    const framesBeforeSubChange = frames.length;
-    const unsub2 = harness.mgr.subscribeFrames(() => undefined);
-    worker.completeJob(subChangeJob);
-    await new Promise((r) => setTimeout(r, 15));
+    const addSubJob = worker.posted.filter((m) => !m.warmup).at(-1)!;
+    const framesBeforeAddSub = frames.length;
+    const unsub2 = harness.mgr.subscribeFrames((f) => frames2.push(f));
+    worker.completeJob(addSubJob);
+    await waitFor(() => frames.length >= framesBeforeAddSub + 1 && frames2.length >= 1);
     assert.equal(
       frames.length,
-      framesBeforeSubChange,
-      'In-flight worker result must be dropped when subscriber count changes',
+      framesBeforeAddSub + 1,
+      'In-flight worker result must still deliver to existing subscriber when a second viewer attaches',
     );
+    assert.equal(
+      frames2.length,
+      1,
+      'In-flight worker result must also deliver to the newly attached second viewer',
+    );
+
+    // Detaching the second subscriber mid-flight must still deliver to the remaining active subscriber
+    ws.send(
+      JSON.stringify({
+        method: 'Page.screencastFrame',
+        sessionId: activeSid,
+        params: { sessionId: 3101, data: jpegB64, metadata: { deviceWidth: 1280, deviceHeight: 800 } },
+      }),
+    );
+    await waitFor(() => worker.posted.filter((m) => !m.warmup).length >= 4);
+    const removeSubJob = worker.posted.filter((m) => !m.warmup).at(-1)!;
+    const framesBeforeRemoveSub = frames.length;
+    const frames2BeforeRemoveSub = frames2.length;
     unsub2();
+    worker.completeJob(removeSubJob);
+    await waitFor(() => frames.length >= framesBeforeRemoveSub + 1);
+    assert.equal(
+      frames.length,
+      framesBeforeRemoveSub + 1,
+      'In-flight worker result must still deliver to remaining active subscriber when second viewer detaches',
+    );
+    assert.equal(
+      frames2.length,
+      frames2BeforeRemoveSub,
+      'Detached subscriber must not receive subsequent frames',
+    );
 
     // Stale result drop when active tab changes mid-flight
     ws.send(
@@ -619,7 +650,7 @@ test('worker decode preserves monotonic ordering, bounds in-flight jobs, and dro
         params: { sessionId: 311, data: jpegB64, metadata: { deviceWidth: 1280, deviceHeight: 800 } },
       }),
     );
-    await waitFor(() => worker.posted.filter((m) => !m.warmup).length >= 4);
+    await waitFor(() => worker.posted.filter((m) => !m.warmup).length >= 5);
     const tabChangeJob = worker.posted.filter((m) => !m.warmup).at(-1)!;
     const framesBeforeTabChange = frames.length;
     await harness.mgr.newTab('https://example.org/');
@@ -839,5 +870,297 @@ test('HostBrowserManager.stop() terminates the decode worker cleanly and worker 
     assert.equal(secondWorker.terminated, 1, 'HostBrowserManager.stop() must terminate the decode worker');
   } finally {
     await harness.cleanup();
+  }
+});
+
+test('third screencast frame defers Page.screencastFrameAck while 2 decodes are in flight and flushes immediately when a decode slot opens', async () => {
+  const workers: ControllableFakeWorker[] = [];
+  const harness = await createMockHostBrowser({
+    screencastWorkerFactory: () => {
+      const w = new ControllableFakeWorker();
+      w.autoReply = false;
+      workers.push(w);
+      return w as unknown as Worker;
+    },
+  });
+
+  try {
+    await harness.mgr.newTab('https://example.com/');
+    let backpressured = false;
+    const frames: HostBrowserFrameEvent[] = [];
+    const unsub = harness.mgr.subscribeFrames((f) => frames.push(f), {
+      isBackpressured: () => backpressured,
+    });
+    await waitFor(
+      () => workers.length >= 1 && harness.cdpSent.some((c) => c.method === 'Page.startScreencast'),
+    );
+
+    const worker = workers[0]!;
+    const activeSid = harness.cdpSent.find((c) => c.method === 'Page.startScreencast')?.sessionId!;
+    assert.ok(activeSid);
+    const ws = harness.getSocket()!;
+    const jpegB64 = makeMinimalJpeg(1280, 800).toString('base64');
+
+    // Send 3 frames while the worker holds decodes in flight.
+    for (const ackId of [601, 602, 603]) {
+      ws.send(
+        JSON.stringify({
+          method: 'Page.screencastFrame',
+          sessionId: activeSid,
+          params: { sessionId: ackId, data: jpegB64, metadata: { deviceWidth: 1280, deviceHeight: 800 } },
+        }),
+      );
+    }
+    await waitFor(
+      () =>
+        worker.posted.filter((m) => !m.warmup).length >= 2 &&
+        harness.cdpSent.some((c) => c.method === 'Page.screencastFrameAck' && c.params?.sessionId === 602),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+
+    const decodeJobs = worker.posted.filter((m) => !m.warmup);
+    assert.equal(decodeJobs.length, 2, 'Only 2 decode jobs may be in flight simultaneously');
+    assert.equal(
+      harness.cdpSent.filter((c) => c.method === 'Page.screencastFrameAck' && c.params?.sessionId === 601).length,
+      1,
+      'Frame 1 must be ACKed immediately',
+    );
+    assert.equal(
+      harness.cdpSent.filter((c) => c.method === 'Page.screencastFrameAck' && c.params?.sessionId === 602).length,
+      1,
+      'Frame 2 must be ACKed immediately',
+    );
+    assert.equal(
+      harness.cdpSent.filter((c) => c.method === 'Page.screencastFrameAck' && c.params?.sessionId === 603).length,
+      0,
+      'Frame 3 ACK must be deferred while 2 decodes are in flight',
+    );
+
+    // Calling notifyFrameSubscriberReady while decode queue is still full must NOT flush ACK 603
+    harness.mgr.notifyFrameSubscriberReady();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(
+      harness.cdpSent.filter((c) => c.method === 'Page.screencastFrameAck' && c.params?.sessionId === 603).length,
+      0,
+      'Deferred ACK must not flush while decode queue is still at capacity',
+    );
+
+    // Complete 1st decode -> slot opens -> ACK 603 flushes immediately (< 20ms, faster than 35ms poll)
+    const wakeStart = performance.now();
+    worker.completeJob(decodeJobs[0]!);
+    await waitFor(() =>
+      harness.cdpSent.some((c) => c.method === 'Page.screencastFrameAck' && c.params?.sessionId === 603),
+    );
+    const wakeLatencyMs = performance.now() - wakeStart;
+    assert.ok(
+      wakeLatencyMs < 30,
+      `Expected immediate ACK flush on decode completion (<30ms), got ${wakeLatencyMs.toFixed(2)}ms`,
+    );
+    assert.equal(
+      harness.cdpSent.filter((c) => c.method === 'Page.screencastFrameAck' && c.params?.sessionId === 603).length,
+      1,
+      'Deferred ACK 603 must be sent exactly once',
+    );
+
+    // Complete remaining job so queue is empty, then test combined decode-load + subscriber backpressure
+    worker.completeJob(decodeJobs[1]!);
+    await waitFor(() => frames.length >= 2);
+
+    for (const ackId of [604, 605, 606]) {
+      ws.send(
+        JSON.stringify({
+          method: 'Page.screencastFrame',
+          sessionId: activeSid,
+          params: { sessionId: ackId, data: jpegB64, metadata: { deviceWidth: 1280, deviceHeight: 800 } },
+        }),
+      );
+    }
+    await waitFor(() => worker.posted.filter((m) => !m.warmup).length >= 4);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(
+      harness.cdpSent.filter((c) => c.method === 'Page.screencastFrameAck' && c.params?.sessionId === 606).length,
+      0,
+      'Frame 606 ACK must be deferred while decode queue is full',
+    );
+
+    // Subscriber becomes backpressured before decode finishes -> completing decode must NOT flush ACK 606 yet
+    backpressured = true;
+    const secondBatchJobs = worker.posted.filter((m) => !m.warmup).slice(2);
+    worker.completeJob(secondBatchJobs[0]!);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(
+      harness.cdpSent.filter((c) => c.method === 'Page.screencastFrameAck' && c.params?.sessionId === 606).length,
+      0,
+      'Deferred ACK must remain held after decode completes if all subscribers are backpressured',
+    );
+
+    // Clearing subscriber backpressure now flushes ACK 606 immediately
+    backpressured = false;
+    harness.mgr.notifyFrameSubscriberReady();
+    await waitFor(() =>
+      harness.cdpSent.some((c) => c.method === 'Page.screencastFrameAck' && c.params?.sessionId === 606),
+    );
+    assert.equal(
+      harness.cdpSent.filter((c) => c.method === 'Page.screencastFrameAck' && c.params?.sessionId === 606).length,
+      1,
+      'Deferred ACK 606 must flush once both decode capacity and subscriber readiness are satisfied',
+    );
+
+    worker.completeJob(secondBatchJobs[1]!);
+    unsub();
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test('decodeScreencastFrameBuffer produces byte-for-byte identical packets across padding modes, multi-chunk payloads, and backslashes', () => {
+  const makeSizedJpeg = (targetBytes: number): Buffer => {
+    const header = makeMinimalJpeg(1280, 800).subarray(0, -2);
+    const footer = Buffer.from([0xff, 0xd9]);
+    const bodyLen = Math.max(0, targetBytes - header.length - footer.length);
+    const body = Buffer.allocUnsafe(bodyLen);
+    for (let i = 0; i < bodyLen; i += 1) {
+      body[i] = (i * 131 + 17) & 0xff;
+    }
+    return Buffer.concat([header, body, footer]);
+  };
+
+  // 1. Padding variants: no padding (len % 3 === 0), single '=' (len % 3 === 2), double '==' (len % 3 === 1)
+  for (const [label, targetLen, expectedSuffix] of [
+    ['no-padding', 300, ''],
+    ['single-pad', 302, '='],
+    ['double-pad', 301, '=='],
+  ] as const) {
+    const jpeg = makeSizedJpeg(targetLen);
+    const b64 = jpeg.toString('base64');
+    if (expectedSuffix === '') {
+      assert.ok(!b64.endsWith('='), `${label}: expected no '=' padding`);
+    } else if (expectedSuffix === '=') {
+      assert.ok(b64.endsWith('=') && !b64.endsWith('=='), `${label}: expected single '=' padding`);
+    } else {
+      assert.ok(b64.endsWith('=='), `${label}: expected double '==' padding`);
+    }
+    const payload = Buffer.from(
+      JSON.stringify({
+        method: 'Page.screencastFrame',
+        params: { data: b64, metadata: { deviceWidth: 1280, deviceHeight: 800 }, sessionId: 1 },
+        sessionId: 'S1',
+      }),
+      'utf8',
+    );
+    const decoded = decodeScreencastFrameBuffer(payload, {
+      viewportWidth: 1280,
+      viewportHeight: 800,
+      viewportDpr: 1,
+      seq: 42,
+    });
+    assert.ok(decoded, `${label}: expected non-null decoded packet`);
+    const packet = Buffer.from(decoded.packetBuffer, 0, decoded.packetLength);
+    const parsed = decodeHostBrowserFrame(packet);
+    assert.ok(parsed, `${label}: expected valid framed header`);
+    assert.equal(parsed.seq, 42);
+    assert.equal(parsed.width, 1280);
+    assert.equal(parsed.height, 800);
+    assert.deepEqual(parsed.jpeg, jpeg, `${label}: decoded JPEG bytes must match byte-for-byte`);
+  }
+
+  // 2. Multi-chunk payloads spanning 200 KiB to 1200 KiB across multiple 64 KiB base64 chunks
+  for (const byteSize of [200 * 1024, 500 * 1024 + 1, 1200 * 1024 + 2]) {
+    const jpeg = makeSizedJpeg(byteSize);
+    const b64 = jpeg.toString('base64');
+    const payload = Buffer.from(
+      JSON.stringify({
+        method: 'Page.screencastFrame',
+        params: { data: b64, metadata: { deviceWidth: 1280, deviceHeight: 800 }, sessionId: 2 },
+        sessionId: 'S1',
+      }),
+      'utf8',
+    );
+    const decoded = decodeScreencastFrameBuffer(payload, {
+      viewportWidth: 1280,
+      viewportHeight: 800,
+      viewportDpr: 1,
+      seq: 99,
+    });
+    assert.ok(decoded, `multi-chunk ${byteSize}: expected non-null decoded packet`);
+    assert.equal(decoded.packetLength, HOST_BROWSER_FRAME_HEADER_BYTES + jpeg.length);
+    const outJpeg = Buffer.from(
+      decoded.packetBuffer,
+      HOST_BROWSER_FRAME_HEADER_BYTES,
+      decoded.packetLength - HOST_BROWSER_FRAME_HEADER_BYTES,
+    );
+    assert.equal(Buffer.compare(outJpeg, jpeg), 0, `multi-chunk ${byteSize}: JPEG bytes must match byte-for-byte`);
+  }
+
+  // 3. Backslash AFTER "data" field (e.g. in trailing metadata) must stay on fast path (no JSON.parse)
+  const jpegWithTrailingBackslash = makeSizedJpeg(210 * 1024);
+  const trailingBackslashPayload = Buffer.from(
+    JSON.stringify({
+      method: 'Page.screencastFrame',
+      params: {
+        data: jpegWithTrailingBackslash.toString('base64'),
+        metadata: { deviceWidth: 1280, deviceHeight: 800, note: 'C:\\Users\\hi0\\frame.jpg' },
+        sessionId: 3,
+      },
+      sessionId: 'S1',
+    }),
+    'utf8',
+  );
+  const origParse = JSON.parse;
+  let parseCalls = 0;
+  JSON.parse = ((...args: Parameters<typeof JSON.parse>) => {
+    parseCalls += 1;
+    return origParse(...args);
+  }) as typeof JSON.parse;
+  try {
+    const decoded = decodeScreencastFrameBuffer(trailingBackslashPayload, {
+      viewportWidth: 1280,
+      viewportHeight: 800,
+      viewportDpr: 1,
+      seq: 100,
+    });
+    assert.ok(decoded);
+    assert.equal(parseCalls, 0, 'Backslash after "data" field must not trigger JSON.parse fallback');
+    const outJpeg = Buffer.from(
+      decoded.packetBuffer,
+      HOST_BROWSER_FRAME_HEADER_BYTES,
+      decoded.packetLength - HOST_BROWSER_FRAME_HEADER_BYTES,
+    );
+    assert.equal(Buffer.compare(outJpeg, jpegWithTrailingBackslash), 0);
+  } finally {
+    JSON.parse = origParse;
+  }
+
+  // 4. Backslash INSIDE "data" field (escaped '\/' in base64) must fall back to JSON.parse and decode identically
+  const jpegWithSlash = makeSizedJpeg(1024);
+  const rawB64 = jpegWithSlash.toString('base64');
+  assert.ok(rawB64.includes('/'), 'Test JPEG base64 must contain "/" so we can escape it as "\\/"');
+  const escapedB64 = rawB64.replace(/\//g, '\\/');
+  const escapedPayload = Buffer.from(
+    `{"method":"Page.screencastFrame","params":{"data":"${escapedB64}","metadata":{"deviceWidth":1280,"deviceHeight":800},"sessionId":4},"sessionId":"S1"}`,
+    'utf8',
+  );
+  parseCalls = 0;
+  JSON.parse = ((...args: Parameters<typeof JSON.parse>) => {
+    parseCalls += 1;
+    return origParse(...args);
+  }) as typeof JSON.parse;
+  try {
+    const decoded = decodeScreencastFrameBuffer(escapedPayload, {
+      viewportWidth: 1280,
+      viewportHeight: 800,
+      viewportDpr: 1,
+      seq: 101,
+    });
+    assert.ok(decoded);
+    assert.equal(parseCalls, 1, 'Backslash inside "data" field must fall back to JSON.parse');
+    const outJpeg = Buffer.from(
+      decoded.packetBuffer,
+      HOST_BROWSER_FRAME_HEADER_BYTES,
+      decoded.packetLength - HOST_BROWSER_FRAME_HEADER_BYTES,
+    );
+    assert.equal(Buffer.compare(outJpeg, jpegWithSlash), 0);
+  } finally {
+    JSON.parse = origParse;
   }
 });

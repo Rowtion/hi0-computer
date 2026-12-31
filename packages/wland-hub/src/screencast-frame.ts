@@ -151,26 +151,51 @@ export function inspectRawScreencastFrame(
 const DATA_FIELD_MARKER = Buffer.from('"data":"', 'ascii');
 const QUOTE_BYTE = 0x22;
 const BACKSLASH_BYTE = 0x5c;
+const EQUALS_BYTE = 0x3d;
+// Strict multiple of 4 bytes so Buffer.write(..., 'base64') never splits a 4-char quantum,
+// while staying well below V8's Large Object Space threshold.
+const BASE64_DECODE_CHUNK_BYTES = 64 * 1024;
+
+interface FastScreencastFields {
+  valStart: number;
+  valEnd: number;
+  deviceWidth?: number;
+  deviceHeight?: number;
+}
+
+function estimateBase64DecodedLength(buf: Buffer, start: number, end: number): number {
+  const len = end - start;
+  if (len <= 0) return 0;
+  let padding = 0;
+  if (buf[end - 1] === EQUALS_BYTE) {
+    padding = len >= 2 && buf[end - 2] === EQUALS_BYTE ? 2 : 1;
+  }
+  const fullQuantaBytes = Math.floor(len / 4) * 3;
+  const rem = len & 3;
+  if (rem === 0) {
+    return Math.max(0, fullQuantaBytes - padding);
+  }
+  const tailBytes = rem === 2 ? 1 : rem === 3 ? 2 : 0;
+  return fullQuantaBytes + tailBytes;
+}
 
 /**
- * Extracts the base64 `"data"` field and `deviceWidth`/`deviceHeight` directly from the
+ * Extracts the base64 `"data"` field bounds and `deviceWidth`/`deviceHeight` directly from the
  * raw CDP JSON bytes without decoding or running `JSON.parse()` over a multi-megabyte
- * base64 payload. Falls back to `JSON.parse()` only for non-compact whitespace formatting.
+ * base64 payload. Falls back to `JSON.parse()` only for escaped strings or non-compact whitespace.
  */
-function extractScreencastFieldsFast(
-  buf: Buffer,
-): { dataB64: string; deviceWidth?: number; deviceHeight?: number } | null {
+function extractScreencastFieldsFast(buf: Buffer): FastScreencastFields | null {
   const markerIdx = buf.indexOf(DATA_FIELD_MARKER);
   if (markerIdx < 0) return null;
   const valStart = markerIdx + DATA_FIELD_MARKER.length;
   const valEnd = buf.indexOf(QUOTE_BYTE, valStart);
   if (valEnd <= valStart) return null;
-  // Bail out to JSON.parse if an escape sequence appears inside the base64 field
-  if (buf.indexOf(BACKSLASH_BYTE, valStart) >= 0 && buf.indexOf(BACKSLASH_BYTE, valStart) < valEnd) {
+  // Bail out to JSON.parse if an escape sequence appears inside the base64 field.
+  // Bounded to [valStart, valEnd) in a single scan so we never scan past valEnd.
+  if (buf.subarray(valStart, valEnd).indexOf(BACKSLASH_BYTE) !== -1) {
     return null;
   }
 
-  const dataB64 = buf.subarray(valStart, valEnd).toString('latin1');
   const metaTailStart = Math.max(0, valEnd);
   const metaTail = buf.subarray(metaTailStart, Math.min(buf.length, metaTailStart + 1024)).toString('utf8');
   const headText =
@@ -179,7 +204,8 @@ function extractScreencastFieldsFast(
   const wMatch = /"deviceWidth"\s*:\s*([\d.]+)/.exec(metaSearch);
   const hMatch = /"deviceHeight"\s*:\s*([\d.]+)/.exec(metaSearch);
   return {
-    dataB64,
+    valStart,
+    valEnd,
     deviceWidth: wMatch ? Number(wMatch[1]) : undefined,
     deviceHeight: hMatch ? Number(hMatch[1]) : undefined,
   };
@@ -195,13 +221,12 @@ export function decodeScreencastFrameBuffer(
   options: DecodeScreencastFrameOptions,
 ): DecodedScreencastPacket | null {
   const buf = Buffer.from(rawBuffer.buffer, rawBuffer.byteOffset, rawBuffer.byteLength);
-  let dataB64 = '';
+  let fallbackDataB64 = '';
   let rawDeviceWidth: number | undefined;
   let rawDeviceHeight: number | undefined;
 
   const fast = extractScreencastFieldsFast(buf);
   if (fast) {
-    dataB64 = fast.dataB64;
     rawDeviceWidth = fast.deviceWidth;
     rawDeviceHeight = fast.deviceHeight;
   } else {
@@ -215,12 +240,12 @@ export function decodeScreencastFrameBuffer(
       };
     };
     const params = parsed?.params;
-    dataB64 = typeof params?.data === 'string' ? params.data : '';
+    fallbackDataB64 = typeof params?.data === 'string' ? params.data : '';
     rawDeviceWidth = params?.metadata?.deviceWidth;
     rawDeviceHeight = params?.metadata?.deviceHeight;
-  }
-  if (!dataB64) {
-    return null;
+    if (!fallbackDataB64) {
+      return null;
+    }
   }
 
   const width = clampViewportDimension(
@@ -236,14 +261,27 @@ export function decodeScreencastFrameBuffer(
     options.viewportHeight,
   );
 
-  const estimatedJpegBytes = Buffer.byteLength(dataB64, 'base64');
+  const estimatedJpegBytes = fast
+    ? estimateBase64DecodedLength(buf, fast.valStart, fast.valEnd)
+    : Buffer.byteLength(fallbackDataB64, 'base64');
   if (estimatedJpegBytes === 0) {
     return null;
   }
 
   const packetBuffer = new ArrayBuffer(HOST_BROWSER_FRAME_HEADER_BYTES + estimatedJpegBytes);
   const rawPacket = Buffer.from(packetBuffer);
-  const jpegBytes = rawPacket.write(dataB64, HOST_BROWSER_FRAME_HEADER_BYTES, 'base64');
+  let jpegBytes: number;
+  if (fast) {
+    let writeOffset = HOST_BROWSER_FRAME_HEADER_BYTES;
+    for (let pos = fast.valStart; pos < fast.valEnd; pos += BASE64_DECODE_CHUNK_BYTES) {
+      const chunkEnd = Math.min(fast.valEnd, pos + BASE64_DECODE_CHUNK_BYTES);
+      const chunkStr = buf.toString('latin1', pos, chunkEnd);
+      writeOffset += rawPacket.write(chunkStr, writeOffset, 'base64');
+    }
+    jpegBytes = writeOffset - HOST_BROWSER_FRAME_HEADER_BYTES;
+  } else {
+    jpegBytes = rawPacket.write(fallbackDataB64, HOST_BROWSER_FRAME_HEADER_BYTES, 'base64');
+  }
   if (jpegBytes === 0) {
     return null;
   }

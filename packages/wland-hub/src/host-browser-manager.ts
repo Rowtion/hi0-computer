@@ -5250,7 +5250,9 @@ export class HostBrowserManager {
   ): () => void {
     const wasEmpty = this.frameSubscribers.size === 0;
     this.frameSubscribers.set(cb, options ?? {});
-    this.screencastGeneration += 1;
+    if (wasEmpty) {
+      this.screencastGeneration += 1;
+    }
     this.clearIdleTimer();
 
     if (wasEmpty && this.isRunning()) {
@@ -5270,8 +5272,8 @@ export class HostBrowserManager {
       if (unsubscribed) return;
       unsubscribed = true;
       this.frameSubscribers.delete(cb);
-      this.screencastGeneration += 1;
       if (this.frameSubscribers.size === 0) {
+        this.screencastGeneration += 1;
         if (!this.hasActiveUiSubscribers()) {
           this.clearAllTabSnapshotSettleTimers();
         }
@@ -5317,7 +5319,10 @@ export class HostBrowserManager {
       this.clearDeferredScreencastAck();
       return;
     }
-    if (!this.areAllFrameSubscribersBackpressured()) {
+    if (
+      !this.areAllFrameSubscribersBackpressured() &&
+      this.screencastDecodeInFlight < MAX_IN_FLIGHT_SCREENCAST_DECODES
+    ) {
       this.clearDeferredScreencastAck();
       this.sendScreencastAck(entry.ackId, entry.sessionId);
     }
@@ -5361,7 +5366,8 @@ export class HostBrowserManager {
       }
       const heldMs = Date.now() - entry.startedAt;
       if (
-        !this.areAllFrameSubscribersBackpressured() ||
+        (!this.areAllFrameSubscribersBackpressured() &&
+          this.screencastDecodeInFlight < MAX_IN_FLIGHT_SCREENCAST_DECODES) ||
         heldMs >= SCREENCAST_BACKPRESSURE_MAX_HOLD_MS
       ) {
         this.deferredAck = null;
@@ -5531,25 +5537,23 @@ export class HostBrowserManager {
       return;
     }
 
-    // Backpressure: skip full UTF-8 conversion, JSON.parse, and worker dispatch completely.
-    if (this.areAllFrameSubscribersBackpressured()) {
+    // Backpressure or decode queue saturation: skip worker dispatch and hold the CDP ACK
+    // so Chromium pauses encoding new quality-95 frames until capacity returns.
+    if (
+      this.areAllFrameSubscribersBackpressured() ||
+      this.screencastDecodeInFlight >= MAX_IN_FLIGHT_SCREENCAST_DECODES
+    ) {
       this.scheduleDeferredScreencastAck(ackId, cdpSessionId);
       return;
     }
 
-    // Consumer is ready: immediately ACK the screencast frame so Chromium's compositor stays smooth.
+    // Consumer and decode queue are ready: immediately ACK the screencast frame so Chromium's compositor stays smooth.
     this.sendScreencastAck(ackId, cdpSessionId);
-
-    // Bound in-flight worker decode jobs so a slow worker cannot accumulate unbounded memory.
-    if (this.screencastDecodeInFlight >= MAX_IN_FLIGHT_SCREENCAST_DECODES) {
-      return;
-    }
 
     const dispatchGeneration = this.screencastGeneration;
     const dispatchSessionId = this.screencastSessionId;
     const dispatchActiveTabId = this.activeTabId;
     const dispatchTargetId = this.screencastTargetId ?? this.activeTabId ?? '';
-    const dispatchSubscriberCount = this.frameSubscribers.size;
     const viewportWidth = this.viewport.width;
     const viewportHeight = this.viewport.height;
     const viewportDpr = this.viewport.dpr;
@@ -5582,13 +5586,13 @@ export class HostBrowserManager {
       })
       .then((outcome) => {
         this.screencastDecodeInFlight = Math.max(0, this.screencastDecodeInFlight - 1);
+        this.notifyFrameSubscriberReady();
         if ('empty' in outcome) {
           return;
         }
         if (
           !this.isRunning() ||
           this.frameSubscribers.size === 0 ||
-          this.frameSubscribers.size !== dispatchSubscriberCount ||
           this.activeTabId !== dispatchActiveTabId ||
           this.screencastSessionId !== dispatchSessionId ||
           this.screencastGeneration !== dispatchGeneration ||
@@ -5601,13 +5605,13 @@ export class HostBrowserManager {
       })
       .catch(() => {
         this.screencastDecodeInFlight = Math.max(0, this.screencastDecodeInFlight - 1);
+        this.notifyFrameSubscriberReady();
         // If the worker script was unavailable before transfer detached the buffer,
         // fall back synchronously so streaming still works in unbuilt environments.
         if (
           buffer.byteLength > 0 &&
           this.isRunning() &&
           this.frameSubscribers.size > 0 &&
-          this.frameSubscribers.size === dispatchSubscriberCount &&
           this.activeTabId === dispatchActiveTabId &&
           this.screencastSessionId === dispatchSessionId &&
           this.screencastGeneration === dispatchGeneration &&
