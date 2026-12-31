@@ -410,9 +410,10 @@ export function wrapKernelHostTool(
           target,
           kind: predicate ? 'write' : 'read',
           intentUuid: openedIntentUuid,
+          intentOutcome: openedIntentUuid ? 'unknown' : undefined,
           ok: false,
           isError: true,
-          interrupted: isInterruptedToolError(err),
+          interrupted: Boolean(openedIntentUuid) || isInterruptedToolError(err),
           error: err instanceof Error ? err.message : String(err),
         });
         throw err;

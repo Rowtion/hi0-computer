@@ -17,7 +17,7 @@ import { CallerIntentJournal, type CallerIntentRecord, type OwnerUnknownResoluti
 import {
   SpendBudgetLedger, type BudgetUpdateResult, type ProactiveReleaseResult,
   type ProactiveReservationResult, type ProactiveSettlementResult,
-  type SpendBudgetLimits, type SpendBudgetStatus,
+  type SpendBudgetLimits, type SpendBudgetStatus, type SpendChannel,
 } from './ledger/spend-budget-ledger.js';
 import { formatPreTurnRecallOverlay, runPreTurnRecall, type HistoryFtsLookupFn } from './memory/memory-preturn-recall.js';
 import type { ProvenanceGateOptions } from './memory/memory-provenance-gate.js';
@@ -605,6 +605,7 @@ export class PersonalAgentKernel {
     providerId: ManagedProviderId;
     modelId: string;
     usage?: ManagedTurnUsage;
+    channel?: SpendChannel;
   }): { text: string; verification: CompletionVerificationResult } {
     const verification = this.beforeFinalizeAssistantReply(input.replyText, {
       sessionId: input.sessionId,
@@ -622,6 +623,7 @@ export class PersonalAgentKernel {
       providerId: input.providerId,
       modelId: input.modelId,
       usage: input.usage,
+      channel: input.channel,
     });
     return { text, verification };
   }

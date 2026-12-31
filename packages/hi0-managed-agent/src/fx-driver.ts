@@ -2265,6 +2265,7 @@ export class ManagedFxDriver {
       sessionId,
       ownerInput: params.text,
       ownerMessageId: currentMessageId,
+      origin: params.background ? 'background_proactive' : 'owner_direct',
     }).turnContextOverlay;
     if (kernelOverlay) overlayParts.push(kernelOverlay);
     const effectivePromptText =
@@ -2838,6 +2839,7 @@ export class ManagedFxDriver {
           ? this.options.personalAgentKernel.finalizeDriverTurn({
               sessionId, turnId, replyText: accumulatedText, succeeded: !wasCancelled,
               providerId: config.providerId, modelId: activeModel, usage: normalizedTurnUsage,
+              channel: params.background ? 'proactive' : 'interactive',
             }).text
           : accumulatedText;
 
