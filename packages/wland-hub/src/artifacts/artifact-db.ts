@@ -1194,9 +1194,14 @@ export class ArtifactDbManager {
   }
 
   dumpSnapshot(artifactId: string): Record<string, Record<string, unknown>> {
+    const db = this.open(artifactId, false);
+    if (!db) return {};
     const out: Record<string, Record<string, unknown>> = {};
-    for (const doc of this.listAll(artifactId, MAX_DOCS_PER_ARTIFACT)) {
-      out[doc.path] = doc.data;
+    const rows = db
+      .prepare('SELECT path, data FROM docs ORDER BY path ASC')
+      .iterate() as Iterable<{ path: string; data: string }>;
+    for (const row of rows) {
+      out[row.path] = JSON.parse(row.data) as Record<string, unknown>;
     }
     return out;
   }

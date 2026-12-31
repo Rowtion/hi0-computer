@@ -1022,3 +1022,59 @@ test('ArtifactStore.writeThumbnailAsync persists thumbnails asynchronously, vali
     rmSync(spaceDir, { recursive: true, force: true });
   }
 });
+
+test('ArtifactDbManager.dumpSnapshot exports all rows past 1,000 in path order while listAll remains capped at 1,000', async () => {
+  const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-art-db-snapshot-'));
+  const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
+  const db = new ArtifactDbManager((id) => store.getArtifactDir(id));
+  try {
+    const pub = await store.publishAsync({
+      title: 'Large Snapshot DB',
+      html: '<html><body>Snapshot</body></html>',
+      capabilities: { db: {} },
+    });
+    const id = pub.artifact.id;
+
+    // Missing DB file returns {} without creating data.db
+    assert.deepEqual(db.dumpSnapshot(id), {});
+
+    const totalDocs = 1250;
+    for (let start = 0; start < totalDocs; start += 200) {
+      const ops = [];
+      const end = Math.min(start + 200, totalDocs);
+      for (let i = start; i < end; i += 1) {
+        const key = String(i).padStart(4, '0');
+        ops.push({
+          op: 'set' as const,
+          path: `records/r_${key}`,
+          data: { index: i, label: `row-${key}` },
+        });
+      }
+      db.batch(id, ops);
+    }
+
+    // listAll stays capped at MAX_QUERY_LIMIT (1,000) even when a larger limit is requested
+    const listed = db.listAll(id, 10_000);
+    assert.equal(listed.length, 1000);
+    assert.equal(listed[0]?.path, 'records/r_0000');
+    assert.equal(listed[999]?.path, 'records/r_0999');
+
+    // dumpSnapshot returns every stored document in deterministic ORDER BY path ASC order
+    const snapshot = db.dumpSnapshot(id);
+    const keys = Object.keys(snapshot);
+    assert.equal(keys.length, totalDocs);
+    assert.equal(keys[0], 'records/r_0000');
+    assert.equal(keys[1000], 'records/r_1000');
+    assert.equal(keys[totalDocs - 1], 'records/r_1249');
+    assert.deepEqual(snapshot['records/r_0000'], { index: 0, label: 'row-0000' });
+    assert.deepEqual(snapshot['records/r_1000'], { index: 1000, label: 'row-1000' });
+    assert.deepEqual(snapshot['records/r_1249'], { index: 1249, label: 'row-1249' });
+
+    // Cleared / empty DB returns {}
+    db.clearArtifact(id);
+    assert.deepEqual(db.dumpSnapshot(id), {});
+  } finally {
+    db.closeAll();
+    rmSync(spaceDir, { recursive: true, force: true });
+  }
+});

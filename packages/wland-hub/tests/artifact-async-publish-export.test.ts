@@ -752,3 +752,81 @@ test('hi0_artifact_read and TSX publishAsync execute zero sync fs calls on works
     rmSync(wsDir, { recursive: true, force: true });
   }
 });
+
+test('ZIP db-snapshot.json and standalone HTML exports include all documents past 1,000 rows while omitting empty DB shims', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-art-export-large-db-'));
+  let db: ArtifactDbManager | null = null;
+  try {
+    const store = new ArtifactStore({ getSpaceDir: () => wsDir });
+    db = new ArtifactDbManager((id) => store.getArtifactDir(id));
+    const assets = new ArtifactAssetManager({
+      getArtifactDir: (id) => store.getArtifactDir(id),
+      listArtifactIds: () => store.listAllIds(),
+    });
+
+    const pub = await store.publishAsync({
+      title: 'Large DB Export',
+      html: '<!doctype html><html><head><title>Large DB</title></head><body><h1>Docs</h1></body></html>',
+      capabilities: { db: {} },
+    });
+    const id = pub.artifact.id;
+
+    // Without any stored documents, exports omit db-snapshot.json and the offline DB shim
+    const emptyZip = await exportArtifactAsZipAsync(store, db, assets, id);
+    const emptyEntries = parseAndVerifyZip(emptyZip.buffer);
+    assert.equal(emptyEntries.has('db-snapshot.json'), false);
+    assert.equal(emptyEntries.get('index.html')!.toString('utf8').includes('data-hi0-offline-export="1"'), false);
+
+    const emptyHtml = await exportArtifactAsStandaloneHtmlAsync(store, db, assets, id);
+    assert.equal(emptyHtml.html.includes('data-hi0-offline-export="1"'), false);
+
+    // Insert 1,250 documents (> MAX_QUERY_LIMIT = 1,000)
+    const totalDocs = 1250;
+    for (let start = 0; start < totalDocs; start += 200) {
+      const ops = [];
+      const end = Math.min(start + 200, totalDocs);
+      for (let i = start; i < end; i += 1) {
+        const key = String(i).padStart(4, '0');
+        ops.push({
+          op: 'set' as const,
+          path: `items/item_${key}`,
+          data: { seq: i, tag: `doc-${key}` },
+        });
+      }
+      db.batch(id, ops);
+    }
+
+    // listAll still caps at 1,000
+    assert.equal(db.listAll(id, 10_000).length, 1000);
+
+    // ZIP export includes every document in db-snapshot.json in deterministic order
+    const zipRes = await exportArtifactAsZipAsync(store, db, assets, id);
+    const zipEntries = parseAndVerifyZip(zipRes.buffer);
+    const rawSnapshot = zipEntries.get('db-snapshot.json')?.toString('utf8');
+    assert.ok(rawSnapshot, 'Expected db-snapshot.json entry in ZIP export');
+    const zipSnapshot = JSON.parse(rawSnapshot) as Record<string, { seq: number; tag: string }>;
+    const zipKeys = Object.keys(zipSnapshot);
+    assert.equal(zipKeys.length, totalDocs);
+    assert.equal(zipKeys[0], 'items/item_0000');
+    assert.equal(zipKeys[1000], 'items/item_1000');
+    assert.equal(zipKeys[totalDocs - 1], 'items/item_1249');
+    assert.deepEqual(zipSnapshot['items/item_1000'], { seq: 1000, tag: 'doc-1000' });
+    assert.deepEqual(zipSnapshot['items/item_1249'], { seq: 1249, tag: 'doc-1249' });
+
+    // Standalone HTML export embeds every document in the offline DB shim
+    const htmlRes = await exportArtifactAsStandaloneHtmlAsync(store, db, assets, id);
+    const snapMatch = htmlRes.html.match(/var SNAP = (\{[\s\S]*?\});\n  function wrapDoc/);
+    assert.ok(snapMatch?.[1], 'Expected embedded SNAP payload in standalone HTML export');
+    const htmlSnapshot = JSON.parse(snapMatch[1]) as Record<string, { seq: number; tag: string }>;
+    const htmlKeys = Object.keys(htmlSnapshot);
+    assert.equal(htmlKeys.length, totalDocs);
+    assert.equal(htmlKeys[0], 'items/item_0000');
+    assert.equal(htmlKeys[1000], 'items/item_1000');
+    assert.equal(htmlKeys[totalDocs - 1], 'items/item_1249');
+    assert.deepEqual(htmlSnapshot['items/item_1000'], { seq: 1000, tag: 'doc-1000' });
+    assert.deepEqual(htmlSnapshot['items/item_1249'], { seq: 1249, tag: 'doc-1249' });
+  } finally {
+    db?.closeAll();
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});
