@@ -2,6 +2,7 @@
 
 mod i18n;
 mod runtime;
+mod startup_error;
 mod win32;
 
 use std::env;
@@ -39,6 +40,10 @@ use crate::runtime::{
     resolve_runtime_paths, save_theme_preference, spawn_detached_updater_runner, spawn_hub_process,
     terminate_stale_hub_on_port, webview_data_dir, HubListeningSignal, HubProbeResult,
     HubStatusProbe, ShellWakeCommand, ThemePreference, SHELL_LOG_FLUSH_TIMEOUT,
+};
+use crate::startup_error::{
+    plan_startup_error_webview_action, should_reveal_startup_error_window, should_reveal_window,
+    StartupErrorWebViewAction,
 };
 #[cfg(windows)]
 use crate::win32::{
@@ -371,10 +376,6 @@ fn plan_hub_ready_webview_action(
     } else {
         HubReadyWebViewAction::LoadUrl
     }
-}
-
-fn should_reveal_window(webview_present: bool, webview_invalidated: bool) -> bool {
-    webview_present && !webview_invalidated
 }
 
 fn reset_webview_recovery_for_explicit_retry(
@@ -3559,46 +3560,64 @@ fn main() {
                     hub_url = None;
                     let loc = *locale_ref.lock().unwrap();
                     let is_dark = theme_preference.resolve_is_dark(system_dark);
-                    let err_html = startup_error_html(loc, is_dark, &title, &detail);
-                    let loaded = if webview.is_none() || webview_invalidated {
-                        webview = None;
-                        match webview_factory.build(&window, is_dark, Some(&err_html), None) {
-                            Ok(new_wv) => {
-                                apply_native_theme(&window, &new_wv, is_dark);
-                                webview = Some(new_wv);
-                                webview_invalidated = false;
-                                true
+                    let loaded = match plan_startup_error_webview_action(
+                        webview.is_some(),
+                        webview_invalidated,
+                        webview_recovery_blocked,
+                        is_window_visible,
+                        user_hid_window,
+                    ) {
+                        StartupErrorWebViewAction::Skip => false,
+                        StartupErrorWebViewAction::Rebuild => {
+                            let err_html = startup_error_html(loc, is_dark, &title, &detail);
+                            webview = None;
+                            match webview_factory.build(&window, is_dark, Some(&err_html), None) {
+                                Ok(new_wv) => {
+                                    apply_native_theme(&window, &new_wv, is_dark);
+                                    webview = Some(new_wv);
+                                    webview_invalidated = false;
+                                    true
+                                }
+                                Err(err) => {
+                                    log_shell(&format!(
+                                        "failed to rebuild WebView2 for startup error view: {err}"
+                                    ));
+                                    handle_webview_failure(
+                                        &mut webview,
+                                        &mut webview_invalidated,
+                                        &mut webview_loaded_hub,
+                                        &mut webview_recovery_blocked,
+                                        &mut active_error_page,
+                                        &mut is_window_visible,
+                                        &mut user_hid_window,
+                                        loc,
+                                        &err.to_string(),
+                                    );
+                                    false
+                                }
                             }
-                            Err(err) => {
-                                log_shell(&format!(
-                                    "failed to rebuild WebView2 for startup error view: {err}"
-                                ));
-                                handle_webview_failure(
-                                    &mut webview,
-                                    &mut webview_invalidated,
-                                    &mut webview_loaded_hub,
-                                    &mut webview_recovery_blocked,
-                                    &mut active_error_page,
-                                    &mut is_window_visible,
-                                    &mut user_hid_window,
-                                    loc,
-                                    &detail,
-                                );
+                        }
+                        StartupErrorWebViewAction::LoadHtml => {
+                            if let Some(ref wv) = webview {
+                                let err_html = startup_error_html(loc, is_dark, &title, &detail);
+                                let _ = wv.load_html(&err_html);
+                                true
+                            } else {
                                 false
                             }
                         }
-                    } else if let Some(ref wv) = webview {
-                        let _ = wv.load_html(&err_html);
-                        true
-                    } else {
-                        false
                     };
                     active_error_page = Some(ActiveErrorPage {
                         title,
                         detail,
                         loaded,
                     });
-                    if should_reveal_window(webview.is_some(), webview_invalidated) {
+                    if should_reveal_startup_error_window(
+                        webview.is_some(),
+                        webview_invalidated,
+                        webview_recovery_blocked,
+                        user_hid_window,
+                    ) {
                         set_webview2_visible(&webview, true);
                         window.set_minimized(false);
                         window.set_visible(true);
