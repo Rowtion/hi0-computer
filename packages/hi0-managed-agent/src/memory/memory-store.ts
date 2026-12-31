@@ -627,5 +627,3 @@ export class Hi0MemoryStore {
     if (this.ownsDb) this.db.close();
   }
 }
-
-export { renderReadOnlyMemoryMirror };

@@ -33,7 +33,7 @@ import {
  * - Bidi overrides & isolates: U+202A..U+202E, U+2066..U+2069
  * - Unicode Tags block: U+E0000..U+E007F
  */
-export const HIDDEN_UNICODE_RE =
+const HIDDEN_UNICODE_RE =
   /[\u200B-\u200F\uFEFF\u202A-\u202E\u2066-\u2069\u{E0000}-\u{E007F}]/gu;
 
 export interface StripHiddenUnicodeResult {
@@ -102,7 +102,7 @@ const SENSITIVE_CATEGORY_RULES: ReadonlyArray<SensitivePatternSpec> = [
 const EXPLICIT_REMEMBER_REQUEST_RE =
   /\b(?:please\s+)?(?:remember|save|store|record|keep\s+in\s+memory|note\s+down|don'?t\s+forget)\b|请记住|帮我记住|帮我记一下|记下来|记住这条|存入记忆|写入记忆|保存到记忆|别忘了这条/i;
 
-export function detectSensitiveCategories(text: string): Hi0SensitiveCategory[] {
+function detectSensitiveCategories(text: string): Hi0SensitiveCategory[] {
   const cleaned = stripHiddenUnicode(text).cleaned;
   const matched: Hi0SensitiveCategory[] = [];
   for (const rule of SENSITIVE_CATEGORY_RULES) {
@@ -118,7 +118,7 @@ export function detectSensitiveCategories(text: string): Hi0SensitiveCategory[] 
   return matched;
 }
 
-export function hasExplicitRememberRequest(ownerMessageContent: string): boolean {
+function hasExplicitRememberRequest(ownerMessageContent: string): boolean {
   const cleaned = stripHiddenUnicode(ownerMessageContent).cleaned;
   return EXPLICIT_REMEMBER_REQUEST_RE.test(cleaned);
 }
@@ -144,7 +144,7 @@ function normalizeSentenceComparison(text: string): string {
  * Verifies that `supportQuote` is a real substring or punctuation-normalized
  * same-sentence span of `ownerMessageContent`.
  */
-export function verifySupportQuoteInOwnerMessage(
+function verifySupportQuoteInOwnerMessage(
   supportQuote: string,
   ownerMessageContent: string,
 ): boolean {

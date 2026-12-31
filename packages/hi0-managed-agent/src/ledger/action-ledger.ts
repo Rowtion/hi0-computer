@@ -4,7 +4,7 @@ export const ACTION_LEDGER_MAX_CHARS = 4_000;
 export const ACTION_LEDGER_DISCLAIMER =
   'Historical fact ledger only; NEVER authorizes future write/send/purchase actions.';
 
-export type ActionIdentifierKind =
+type ActionIdentifierKind =
   | 'order_id'
   | 'flight_number'
   | 'ticket_id'
@@ -15,7 +15,7 @@ export type ActionIdentifierKind =
 
 export type ActionFactSource = 'owner' | 'tool' | 'mutation';
 export type OwnerConstraintCategory = 'prohibition' | 'budget_cap' | 'filter' | 'approval_required';
-export type ActionMutationStatus = 'confirmed' | 'pending_user_approval' | 'unknown_interrupted';
+type ActionMutationStatus = 'confirmed' | 'pending_user_approval' | 'unknown_interrupted';
 
 export interface ExactIdentifierEntry {
   kind: ActionIdentifierKind;
@@ -168,7 +168,7 @@ function truncateLine(line: string, maxLen: number): string {
 }
 
 /** Deterministic (0-LLM) extraction of exact identifiers from text. */
-export function extractExactIdentifiers(
+function extractExactIdentifiers(
   text: string,
   source: ActionFactSource = 'tool',
   now: number = Date.now(),

@@ -1,4 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import type {
+  TrustAskReason,
+  WaitingOnYouActionKind,
+  WaitingOnYouDecisionCardDto,
+} from '@hi0/protocol';
 import { computeCanonicalArgsSha256 } from '../ledger/caller-intent-journal.js';
 
 export const TRUST_SIDE_EFFECT_PREDICATES = [
@@ -15,9 +20,8 @@ export const TRUST_SIDE_EFFECT_PREDICATES = [
 ] as const;
 
 export type TrustSideEffectPredicate = (typeof TRUST_SIDE_EFFECT_PREDICATES)[number];
-export type TrustAskReason = TrustSideEffectPredicate | 'budget_checkpoint' | 'unknown_replay';
-export type TrustDecisionKind = 'approve' | 'ask_owner' | 'deny';
-export type TrustReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high';
+type TrustDecisionKind = 'approve' | 'ask_owner' | 'deny';
+type TrustReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high';
 export type TrustContextOrigin =
   | 'owner_direct'
   | 'web_dom'
@@ -54,18 +58,6 @@ export interface OwnerApprovalGrant {
   createdAt: number;
   expiresAt: number;
   consumed?: boolean;
-}
-
-export interface WaitingOnYouDecisionCard {
-  cardId: string;
-  sessionId: string;
-  reason: TrustAskReason;
-  title: string;
-  summary: string;
-  actionPreview: string;
-  actions: readonly ('approve' | 'deny' | 'open_viewport' | 'continue')[];
-  createdAt: number;
-  expiresAt?: number;
 }
 
 export interface TrustReviewInput {
@@ -118,7 +110,7 @@ export type TrustReviewModelCall = (
   signal: AbortSignal,
 ) => Promise<TrustReviewModelResponse>;
 
-export type TrustFailureCode =
+type TrustFailureCode =
   | 'NO_REVIEW_MODEL'
   | 'REVIEW_TIMEOUT'
   | 'REVIEW_ERROR'
@@ -138,7 +130,7 @@ export interface TrustEvaluationResult {
   failureCode?: TrustFailureCode;
   packet: PureTrustReviewPacket;
   matchedApprovalId?: string;
-  card?: WaitingOnYouDecisionCard;
+  card?: WaitingOnYouDecisionCardDto;
 }
 
 export interface IndependentTrustReviewerOptions {
@@ -161,7 +153,7 @@ export interface JitResourceSnapshot {
   contentHash?: string;
 }
 
-export interface JitStateDrift {
+interface JitStateDrift {
   field: string;
   expected: unknown;
   actual: unknown;
@@ -174,7 +166,7 @@ export interface JitVerificationResult {
   driftReasons: string[];
   diffs: JitStateDrift[];
   latestSnapshot: JitResourceSnapshot | null;
-  card?: WaitingOnYouDecisionCard;
+  card?: WaitingOnYouDecisionCardDto;
 }
 
 const DEFAULT_REVIEW_TIMEOUT_MS = 15_000;
@@ -309,16 +301,18 @@ function buildDecisionCard(params: {
   argsSummary: Record<string, unknown>;
   now: number;
   ttlMs: number;
-}): WaitingOnYouDecisionCard {
+}): WaitingOnYouDecisionCardDto {
   const preview = JSON.stringify(params.argsSummary);
+  const title = `Approval needed: ${params.toolName}${params.target ? ` on ${params.target}` : ''}`;
+  const actions: WaitingOnYouActionKind[] = ['approve', 'deny', 'open_viewport'];
   return {
     cardId: `trust_${randomUUID()}`,
     sessionId: params.sessionId,
     reason: params.reason,
-    title: `Approval needed: ${params.toolName}${params.target ? ` on ${params.target}` : ''}`,
-    summary: params.summary,
+    title: title.slice(0, 200),
+    summary: params.summary.slice(0, 1_000),
     actionPreview: preview.length > 260 ? `${preview.slice(0, 257)}...` : preview,
-    actions: ['approve', 'deny', 'open_viewport'],
+    actions,
     createdAt: params.now,
     expiresAt: params.now + params.ttlMs,
   };

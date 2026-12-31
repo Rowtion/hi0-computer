@@ -1,13 +1,20 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import type { ManagedProviderId, ManagedTurnUsage } from '@hi0/protocol';
+import {
+  DEFAULT_MONTHLY_SPEND_LIMIT_USD,
+  DEFAULT_PROACTIVE_MONTHLY_LIMIT_USD as PROTOCOL_DEFAULT_PROACTIVE_MONTHLY_LIMIT_USD,
+  DEFAULT_TASK_CHECKPOINT_USD as PROTOCOL_DEFAULT_TASK_CHECKPOINT_USD,
+  type ManagedProviderId,
+  type ManagedTurnUsage,
+  type SpendBudgetStatusDto,
+} from '@hi0/protocol';
 import { estimateUsageCostUsd } from '../pricing.js';
 import { openManagedSqliteDb } from '../sqlite-world.js';
 import { runInSqliteSavepoint } from '../sqlite-world-recovery.js';
 
-export const DEFAULT_MONTHLY_LIMIT_USD = 200;
-export const DEFAULT_TASK_CHECKPOINT_USD = 5;
-export const DEFAULT_PROACTIVE_MONTHLY_LIMIT_USD = 5;
+export const DEFAULT_MONTHLY_LIMIT_USD = DEFAULT_MONTHLY_SPEND_LIMIT_USD;
+export const DEFAULT_TASK_CHECKPOINT_USD = PROTOCOL_DEFAULT_TASK_CHECKPOINT_USD;
+export const DEFAULT_PROACTIVE_MONTHLY_LIMIT_USD = PROTOCOL_DEFAULT_PROACTIVE_MONTHLY_LIMIT_USD;
 
 const MICROS_PER_USD = 1_000_000;
 
@@ -19,15 +26,9 @@ export interface SpendBudgetLimits {
   proactiveMonthlyLimitUsd: number;
 }
 
-export interface SpendBudgetStatus {
+export interface SpendBudgetStatus extends SpendBudgetStatusDto {
   monthKey: string;
-  monthlyLimitUsd: number;
-  monthlySpentUsd: number;
   monthlyRemainingUsd: number;
-  taskCheckpointUsd: number;
-  proactiveMonthlyLimitUsd: number;
-  proactiveSpentUsd: number;
-  proactiveReservedUsd: number;
   proactiveAvailableUsd: number;
 }
 
@@ -112,7 +113,7 @@ const toMicros = (usd: number): number => Math.round(usd * MICROS_PER_USD);
 const fromMicros = (micros: number): number => Math.round(micros) / MICROS_PER_USD;
 const isNonNegUsd = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0;
 
-export function formatBudgetMonthKey(now: number = Date.now()): string {
+function formatBudgetMonthKey(now: number = Date.now()): string {
   const d = new Date(now);
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
 }
@@ -273,6 +274,7 @@ export class SpendBudgetLedger {
       proactiveAvailableUsd: fromMicros(
         Math.max(0, cfg.proactive_monthly_limit_micros - proactiveSpent - proactiveReserved),
       ),
+      updatedAt: now,
     };
   }
 

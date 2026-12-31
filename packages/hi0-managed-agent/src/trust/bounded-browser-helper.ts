@@ -2,9 +2,9 @@ import { randomUUID } from 'node:crypto';
 
 export const BOUNDED_HELPER_MAX_CONCURRENCY = 4;
 export const BOUNDED_HELPER_MAX_STEPS = 6;
-export const BOUNDED_HELPER_TIMEOUT_MS = 45_000;
+const BOUNDED_HELPER_TIMEOUT_MS = 45_000;
 
-export type BoundedHelperStatus =
+type BoundedHelperStatus =
   | 'queued'
   | 'running'
   | 'synthesizing'
@@ -20,12 +20,12 @@ export interface BoundedHelperToolDefinition {
   sideEffect?: boolean;
 }
 
-export interface BoundedHelperToolCall {
+interface BoundedHelperToolCall {
   name: string;
   args?: Record<string, unknown>;
 }
 
-export interface BoundedHelperEvidenceEntry {
+interface BoundedHelperEvidenceEntry {
   step: number;
   toolName: string;
   args?: Record<string, unknown>;
@@ -34,7 +34,7 @@ export interface BoundedHelperEvidenceEntry {
   error?: string;
 }
 
-export interface BoundedHelperStepInput {
+interface BoundedHelperStepInput {
   helperId: string;
   label: string;
   prompt: string;
@@ -48,7 +48,7 @@ export interface BoundedHelperStepInput {
   signal: AbortSignal;
 }
 
-export interface BoundedHelperStepOutput {
+interface BoundedHelperStepOutput {
   text?: string;
   toolCalls?: readonly BoundedHelperToolCall[];
 }
@@ -127,7 +127,7 @@ const DEFAULT_READONLY_ALLOWLIST_PATTERNS: readonly RegExp[] = [
 ];
 
 /** Defense-in-depth read-only tool gate; forbidden denylist always takes precedence. */
-export function isToolAllowedForBoundedHelper(
+function isToolAllowedForBoundedHelper(
   tool: BoundedHelperToolDefinition,
   extraReadOnlyAllowlist?: readonly string[],
 ): boolean {

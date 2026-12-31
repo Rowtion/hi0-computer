@@ -3,20 +3,21 @@
  * 5-area provenance-gated personal memory kernel.
  */
 
-export const HI0_MEMORY_AREAS = [
-  'about',
-  'preferences',
-  'people',
-  'routines',
-  'lessons',
-] as const;
+import {
+  HI0_MEMORY_AREAS,
+  HI0_MEMORY_MAX_BODY_CHARS,
+  HI0_MEMORY_MAX_SLUG_CHARS,
+  HI0_MEMORY_MAX_SUPPORT_QUOTE_CHARS,
+  HI0_MEMORY_MAX_TOTAL_BYTES,
+  isHi0MemoryArea,
+  type Hi0MemoryArea,
+  type Hi0MemoryEntryDto,
+  type Hi0MemoryEntryStatus,
+} from '@hi0/protocol';
 
-export type Hi0MemoryArea = (typeof HI0_MEMORY_AREAS)[number];
+export { HI0_MEMORY_AREAS, type Hi0MemoryArea };
 
-export const HI0_MEMORY_STATUSES = ['active', 'archived'] as const;
-export type Hi0MemoryStatus = (typeof HI0_MEMORY_STATUSES)[number];
-
-export const HI0_MEMORY_MESSAGE_ORIGINS = [
+const HI0_MEMORY_MESSAGE_ORIGINS = [
   'owner_direct',
   'owner_manual_edit',
   'owner_import',
@@ -32,7 +33,7 @@ export const HI0_MEMORY_MESSAGE_ORIGINS = [
 
 export type Hi0MemoryMessageOrigin = (typeof HI0_MEMORY_MESSAGE_ORIGINS)[number];
 
-export const HI0_MEMORY_WRITE_CHANNELS = [
+const HI0_MEMORY_WRITE_CHANNELS = [
   'interactive',
   'settings',
   'background',
@@ -59,10 +60,10 @@ export type Hi0MemoryRejectionCode =
   | 'MEMORY_BUDGET_EXCEEDED';
 
 /** Hard capacity & frozen hot-tier budgets. */
-export const MAX_MEMORY_BYTES = 256 * 1024;
-export const MAX_BODY_CHARS = 4_000;
-export const MAX_SUPPORT_QUOTE_CHARS = 400;
-export const MAX_SLUG_CHARS = 96;
+export const MAX_MEMORY_BYTES = HI0_MEMORY_MAX_TOTAL_BYTES;
+export const MAX_BODY_CHARS = HI0_MEMORY_MAX_BODY_CHARS;
+export const MAX_SUPPORT_QUOTE_CHARS = HI0_MEMORY_MAX_SUPPORT_QUOTE_CHARS;
+const MAX_SLUG_CHARS = HI0_MEMORY_MAX_SLUG_CHARS;
 
 export const FROZEN_PINNED_MAX_ENTRIES = 20;
 export const FROZEN_PINNED_MAX_TOKENS = 1_000;
@@ -86,22 +87,12 @@ export type Hi0OwnerMessageLookup = (
   messageId: string,
 ) => Hi0OwnerSourceMessage | null | undefined;
 
-export interface Hi0MemoryEntry {
-  id: string;
-  area: Hi0MemoryArea;
-  slug: string;
-  body: string;
-  supportQuote: string;
-  sourceMessageId: string;
-  pinned: boolean;
+export interface Hi0MemoryEntry extends Hi0MemoryEntryDto {
   sensitive: boolean;
-  status: Hi0MemoryStatus;
-  expiresAt: string | null;
+  status: Hi0MemoryEntryStatus;
   replacedById: string | null;
-  replacedBySlug: string | null;
   accessCount: number;
   createdAt: number;
-  updatedAt: number;
 }
 
 export interface Hi0PendingMemoryWrite {
@@ -159,11 +150,10 @@ export interface CurrencyToken {
   ftsToken: string;
 }
 
-const VALID_AREA_SET = new Set<string>(HI0_MEMORY_AREAS);
 const CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/g;
 
 export function isValidMemoryArea(value: unknown): value is Hi0MemoryArea {
-  return typeof value === 'string' && VALID_AREA_SET.has(value);
+  return isHi0MemoryArea(value);
 }
 
 export function normalizeMemorySlug(raw: string): string {

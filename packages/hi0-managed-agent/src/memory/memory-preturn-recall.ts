@@ -21,14 +21,14 @@ import {
   type Hi0MemoryEntry,
 } from './memory-types.js';
 
-export const RRF_K = 60;
-export const LONG_INPUT_TAIL_THRESHOLD_CHARS = 200;
-export const LONG_INPUT_TAIL_WEIGHT = 2.0;
+const RRF_K = 60;
+const LONG_INPUT_TAIL_THRESHOLD_CHARS = 200;
+const LONG_INPUT_TAIL_WEIGHT = 2.0;
 
-export const NORMAL_MEMORY_QUOTA = 12;
-export const NORMAL_HISTORY_QUOTA = 20;
-export const AGGREGATION_MEMORY_QUOTA = 80;
-export const AGGREGATION_HISTORY_QUOTA = 80;
+const NORMAL_MEMORY_QUOTA = 12;
+const NORMAL_HISTORY_QUOTA = 20;
+const AGGREGATION_MEMORY_QUOTA = 80;
+const AGGREGATION_HISTORY_QUOTA = 80;
 
 export interface PreTurnQueryFeatures {
   cleanedInput: string;
@@ -46,14 +46,14 @@ export interface PreTurnQueryFeatures {
   hasExternalWriteIntent: boolean;
 }
 
-export interface RecalledMemoryItem {
+interface RecalledMemoryItem {
   entry: Hi0MemoryEntry;
   score: number;
   isUpdateCheck: boolean;
   tag: string | null;
 }
 
-export interface RecalledHistoryItem {
+interface RecalledHistoryItem {
   item: ManagedHistoryRecallItem;
   score: number;
 }

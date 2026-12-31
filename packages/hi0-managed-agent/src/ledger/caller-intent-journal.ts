@@ -1,9 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import {
+  isCallerIntentReplayBlocked,
+  type CallerIntentOutcome,
+  type CallerIntentUnknownPromptDto,
+} from '@hi0/protocol';
 import { openManagedSqliteDb } from '../sqlite-world.js';
 import { runInSqliteSavepoint } from '../sqlite-world-recovery.js';
 
-export type CallerIntentOutcome = 'in_flight' | 'returned' | 'unknown' | 'not_executed';
+export type { CallerIntentOutcome };
 export type CallerIntentCleanupStatus = 'none' | 'pending' | 'completed' | 'failed';
 export type OwnerUnknownResolutionKind = 'confirmed_applied' | 'confirmed_not_executed' | 'aborted';
 
@@ -20,16 +25,9 @@ export interface CallerIntentRecord {
   updatedAt: number;
 }
 
-export interface CallerIntentUnknownPrompt {
+export interface CallerIntentUnknownPrompt extends CallerIntentUnknownPromptDto {
   reason: 'unknown_replay';
-  intentUuid: string;
-  sessionId: string;
-  target: string;
-  actionName: string;
-  canonicalArgsSha256: string;
-  outcome: 'in_flight' | 'unknown';
   message: string;
-  createdAt: number;
   updatedAt: number;
   allowedResolutions: readonly OwnerUnknownResolutionKind[];
 }
@@ -100,7 +98,7 @@ function canonicalizeValue(value: unknown): unknown {
 }
 
 /** Produces a deterministic JSON representation with recursively sorted object keys. */
-export function canonicalizeArgs(args: unknown): string {
+function canonicalizeArgs(args: unknown): string {
   return JSON.stringify(canonicalizeValue(args ?? null)) ?? 'null';
 }
 
@@ -134,12 +132,18 @@ function mapRow(row: CallerIntentRow): CallerIntentRecord {
   };
 }
 
-function buildUnknownPrompt(record: CallerIntentRecord): CallerIntentUnknownPrompt {
+function buildUnknownPrompt(
+  record: CallerIntentRecord,
+  detectedAt: number = Date.now(),
+): CallerIntentUnknownPrompt {
   const outcome = record.outcome === 'in_flight' ? 'in_flight' : 'unknown';
   const hint =
     outcome === 'in_flight'
       ? 'is still in-flight without a recorded receipt'
       : 'was interrupted with an unknown external outcome';
+  const message =
+    `Blocked duplicate replay of "${record.actionName}" against "${record.target}": ` +
+    `prior intent ${record.intentUuid} ${hint}. Verify externally before retrying.`;
   return {
     reason: 'unknown_replay',
     intentUuid: record.intentUuid,
@@ -148,11 +152,11 @@ function buildUnknownPrompt(record: CallerIntentRecord): CallerIntentUnknownProm
     actionName: record.actionName,
     canonicalArgsSha256: record.canonicalArgsSha256,
     outcome,
-    message:
-      `Blocked duplicate replay of "${record.actionName}" against "${record.target}": ` +
-      `prior intent ${record.intentUuid} ${hint}. Verify externally before retrying.`,
+    summary: message.slice(0, 1_000),
+    message,
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
+    detectedAt,
     allowedResolutions: ALLOWED_OWNER_RESOLUTIONS,
   };
 }
@@ -270,12 +274,12 @@ export class CallerIntentJournal {
 
       const existing = this.getIntent(intentUuid);
       if (existing) {
-        if (existing.outcome === 'in_flight' || existing.outcome === 'unknown') {
+        if (isCallerIntentReplayBlocked(existing.outcome)) {
           return {
             allowed: false,
             blocked: true,
             record: existing,
-            prompt: buildUnknownPrompt(existing),
+            prompt: buildUnknownPrompt(existing, now),
           };
         }
         if (existing.outcome === 'returned') {
@@ -393,7 +397,7 @@ export class CallerIntentJournal {
     return this.inSavepoint(() => {
       const current = this.getIntent(intentUuid);
       if (!current) throw new Error(`CallerIntent "${intentUuid}" not found`);
-      if (current.outcome !== 'unknown' && current.outcome !== 'in_flight') {
+      if (!isCallerIntentReplayBlocked(current.outcome)) {
         throw new Error(
           `CallerIntent "${intentUuid}" has outcome "${current.outcome}" and cannot be resolved as unknown`,
         );

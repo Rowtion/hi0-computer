@@ -47,6 +47,7 @@ import {
   isNativeGoogleGeminiUrl,
 } from './providers.js';
 import { redactSecretText } from './secret-redaction.js';
+import type { PersonalAgentKernel } from './personal-agent-kernel.js';
 import type { SqliteDurableWorld } from './sqlite-world.js';
 import type {
   ManagedDriverEvent,
@@ -320,6 +321,8 @@ export interface ManagedFxDriverOptions {
   getTurnContextOverlay?: (
     sessionId: string,
   ) => string | undefined | Promise<string | undefined>;
+  /** Optional personal-agent runtime kernel (memory, SOP catalog, trust/replay/budget gates, postcondition verifier). */
+  personalAgentKernel?: PersonalAgentKernel;
   /** Optional factory override for unit testing. */
   createAgent?: (options: FxNodeAgentOptions) => FxAgent;
 }
@@ -1377,7 +1380,7 @@ export class ManagedFxDriver {
     if (!list.some((t) => t.name === ASK_USER_QUESTIONS_TOOL_NAME)) {
       list.push(this.buildAskUserQuestionsTool());
     }
-    return list.map((tool) => ({
+    const wrapped = list.map((tool) => ({
       ...tool,
       execute: async (input: unknown, ctx: FxToolContext) => {
         if (tool.name !== ASK_USER_QUESTIONS_TOOL_NAME) {
@@ -1501,23 +1504,25 @@ export class ManagedFxDriver {
         return res;
       },
     }));
+    const kernel = this.options.personalAgentKernel;
+    return kernel
+      ? wrapped.map((tool) => kernel.wrapHostTool(tool, { getActiveTurnId: (sid) => this.getActiveTurnId(sid) }))
+      : wrapped;
   }
 
   private async resolveInstructions(
     sessionId: string,
     config: ManagedResolvedProviderConfig,
   ): Promise<string> {
-    if (typeof this.options.instructions === 'function') {
-      return await this.options.instructions({
-        sessionId,
-        providerId: config.providerId,
-        model: config.model,
-      });
-    }
-    if (typeof this.options.instructions === 'string' && this.options.instructions.trim()) {
-      return this.options.instructions;
-    }
-    return composeManagedAgentInstructions();
+    const base =
+      typeof this.options.instructions === 'function'
+        ? await this.options.instructions({ sessionId, providerId: config.providerId, model: config.model })
+        : typeof this.options.instructions === 'string' && this.options.instructions.trim()
+          ? this.options.instructions
+          : composeManagedAgentInstructions();
+    return this.options.personalAgentKernel
+      ? this.options.personalAgentKernel.augmentSystemInstructions(base, sessionId)
+      : base;
   }
 
   private buildAgentOptionsAndSignature(
@@ -2254,12 +2259,14 @@ export class ManagedFxDriver {
     });
 
     const overlayParts: string[] = [];
-    if (scopedOverlay) {
-      overlayParts.push(scopedOverlay);
-    }
-    if (dynamicTurnOverlay) {
-      overlayParts.push(dynamicTurnOverlay);
-    }
+    if (scopedOverlay) overlayParts.push(scopedOverlay);
+    if (dynamicTurnOverlay) overlayParts.push(dynamicTurnOverlay);
+    const kernelOverlay = this.options.personalAgentKernel?.buildTurnPromptContext({
+      sessionId,
+      ownerInput: params.text,
+      ownerMessageId: currentMessageId,
+    }).turnContextOverlay;
+    if (kernelOverlay) overlayParts.push(kernelOverlay);
     const effectivePromptText =
       overlayParts.length > 0
         ? `<hi0_turn_context>\n${overlayParts.join('\n\n')}\n</hi0_turn_context>\n\n${params.text}`
@@ -2827,12 +2834,18 @@ export class ManagedFxDriver {
           runRecord.abortController.signal.aborted ||
           result.stopReason === 'cancelled';
         const finalStopReason = wasCancelled ? 'cancelled' : result.stopReason;
+        const finalText = this.options.personalAgentKernel
+          ? this.options.personalAgentKernel.finalizeDriverTurn({
+              sessionId, turnId, replyText: accumulatedText, succeeded: !wasCancelled,
+              providerId: config.providerId, modelId: activeModel, usage: normalizedTurnUsage,
+            }).text
+          : accumulatedText;
 
         await this.emit(sessionId, {
           type: 'turn.completed',
           turnId,
           messageId: currentMessageId,
-          text: accumulatedText,
+          text: finalText,
           ...(accumulatedThought ? { thought: accumulatedThought } : {}),
           stopReason: finalStopReason,
           ...(normalizedTurnUsage ? { usage: normalizedTurnUsage } : {}),
@@ -2846,7 +2859,7 @@ export class ManagedFxDriver {
           sessionId,
           turnId,
           messageId: currentMessageId,
-          text: accumulatedText,
+          text: finalText,
           thought: accumulatedThought,
           stopReason: finalStopReason,
           usage: normalizedTurnUsage,

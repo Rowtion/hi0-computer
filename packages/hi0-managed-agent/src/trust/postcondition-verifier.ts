@@ -1,7 +1,7 @@
 import { performance } from 'node:perf_hooks';
 import type { CallerIntentRecord } from '../ledger/caller-intent-journal.js';
 
-export type CompletionClaimCategory =
+type CompletionClaimCategory =
   | 'send'
   | 'cancel_unsubscribe'
   | 'book'
@@ -10,7 +10,7 @@ export type CompletionClaimCategory =
   | 'delete'
   | 'generic_complete';
 
-export interface DetectedCompletionClaim {
+interface DetectedCompletionClaim {
   category: CompletionClaimCategory;
   matchedText: string;
   clause: string;
@@ -62,8 +62,8 @@ export interface CircuitBreakerDiagnostic {
   message: string;
 }
 
-export const DEFAULT_MAX_CONSECUTIVE_TOOL_FAILURES = 5;
-export const DEFAULT_MAX_CONSECUTIVE_REPLAN_FAILURES = 3;
+const DEFAULT_MAX_CONSECUTIVE_TOOL_FAILURES = 5;
+const DEFAULT_MAX_CONSECUTIVE_REPLAN_FAILURES = 3;
 
 const NEGATION_OR_PENDING_RE =
   /(?:\b(?:not|never|haven['’]?t|hasn['’]?t|didn['’]?t|did\s+not|have\s+not|has\s+not|failed\s+to|unable\s+to|cannot|can['’]?t|couldn['’]?t|could\s+not|won['’]?t|will\s+not|waiting\s+(?:for|on)|pending|about\s+to|ready\s+to|drafted\s+but)\b|尚未|还没|还没有|未能|无法|未发送|未退订|未预订|未修改|未删除|未下单|没有发送|没有退订|没有预订|没有修改|没有下单|未能完成|失败|待您确认|请确认后|暂未)/i;
@@ -170,7 +170,7 @@ export function detectSilentBusinessFailure(payload: unknown, depth: number = 0)
 }
 
 /** Deterministically detects side-effect completion claims while filtering negated/pending statements. */
-export function detectCompletionClaims(replyText: string): DetectedCompletionClaim[] {
+function detectCompletionClaims(replyText: string): DetectedCompletionClaim[] {
   const clauses = replyText
     .split(/[\n.!?;。！？；]+/)
     .map((part) => part.replace(/\s+/g, ' ').trim())

@@ -17,27 +17,23 @@ import { stripHiddenUnicode } from '../memory/memory-provenance-gate.js';
 import { openManagedSqliteDb } from '../sqlite-world.js';
 import { runInSqliteSavepoint } from '../sqlite-world-recovery.js';
 import {
-  HIDDEN_UNICODE_RE,
-  MAX_IMPORTED_SKILL_CHARS,
-  PROMPT_INJECTION_ORDERS_RE,
   UNTRUSTED_LEARNED_SKILL_WARNING,
   sanitizeImportedSkillMarkdown,
   scanForSkillInjection,
   scrubSkillProcedureText,
   wrapUntrustedLearnedSkill,
-  type ScrubSkillResult,
 } from './skill-sanitizer.js';
 
 export const MIN_TOOL_STEPS_FOR_LEARNING = 4;
-export const MAX_TRAJECTORY_STEPS_FOR_SYNTHESIS = 30;
+const MAX_TRAJECTORY_STEPS_FOR_SYNTHESIS = 30;
 export const MAX_LEARNED_SKILLS = 40;
-export const MAX_IMPORTED_SKILLS = 40;
-export const MAX_CUSTOM_SKILL_CHARS = 6_000;
+const MAX_IMPORTED_SKILLS = 40;
+const MAX_CUSTOM_SKILL_CHARS = 6_000;
 export const MAX_SKILL_HISTORY_VERSIONS = 5;
-export const STALE_FAILURE_THRESHOLD = 2;
+const STALE_FAILURE_THRESHOLD = 2;
 
 export type LearnedSkillSource = 'learned' | 'imported';
-export type LearnedSkillStatus = 'active' | 'stale';
+type LearnedSkillStatus = 'active' | 'stale';
 
 export interface LearnedSkillRecord {
   id: string;
@@ -578,13 +574,8 @@ export class LearnedSkillCurator {
 }
 
 export {
-  HIDDEN_UNICODE_RE,
-  MAX_IMPORTED_SKILL_CHARS,
-  PROMPT_INJECTION_ORDERS_RE,
   UNTRUSTED_LEARNED_SKILL_WARNING,
   sanitizeImportedSkillMarkdown,
-  scanForSkillInjection,
   scrubSkillProcedureText,
   wrapUntrustedLearnedSkill,
-  type ScrubSkillResult,
 };

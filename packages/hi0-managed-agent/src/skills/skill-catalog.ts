@@ -18,7 +18,7 @@ import {
   type LearnedSkillRecord,
 } from './learned-skill-curator.js';
 
-export const MAX_LEVEL1_DESCRIPTION_CHARS = 200;
+const MAX_LEVEL1_DESCRIPTION_CHARS = 200;
 
 const VALID_SKILL_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const SAFE_REFERENCE_FILE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}\.md$/;
@@ -32,7 +32,7 @@ export interface BuiltinSkillSummary {
   references: string[];
 }
 
-export interface ParsedSkillFrontmatter {
+interface ParsedSkillFrontmatter {
   name: string | null;
   description: string | null;
   body: string;
@@ -70,7 +70,7 @@ export interface SkillCatalogOptions {
  * Resolves `packages/hi0-managed-agent/skills` cleanly both when executed from
  * `src/skills/skill-catalog.ts` (tsx / tests) and compiled `dist/skills/skill-catalog.js`.
  */
-export function resolveBuiltinSkillsDir(overrideDir?: string): string {
+function resolveBuiltinSkillsDir(overrideDir?: string): string {
   if (overrideDir?.trim()) {
     return resolve(overrideDir);
   }
@@ -87,7 +87,7 @@ export function resolveBuiltinSkillsDir(overrideDir?: string): string {
   return candidates[0]!;
 }
 
-export function parseSkillFrontmatter(markdown: string): ParsedSkillFrontmatter {
+function parseSkillFrontmatter(markdown: string): ParsedSkillFrontmatter {
   const normalized = markdown.replace(/\r\n/g, '\n');
   const match = /^---\n([\s\S]*?)\n---\n?/.exec(normalized);
   if (!match) {
@@ -144,7 +144,7 @@ function listSkillReferences(skillDir: string): string[] {
  * Blocks relative traversal (`..`), path separators, null bytes, encoded traversal,
  * non-markdown extensions, and symlink escapes.
  */
-export function resolveSafeReferencePath(
+function resolveSafeReferencePath(
   skillDir: string,
   rawReferenceFile: string,
 ): { ok: true; filePath: string; normalizedFile: string } | { ok: false; error: string } {
