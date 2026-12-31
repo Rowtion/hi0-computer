@@ -560,8 +560,11 @@ export function createMcpActionRunner(deps: {
       if (fgShellRunId) {
         deps.shellRuns.appendChunk(fgShellRunId, stream, chunk, { preRedacted: true });
       }
-      if (stream === 'stdout') pendingOut += chunk;
-      else pendingErr += chunk;
+      if (stream === 'stdout') {
+        pendingOut = (pendingOut + chunk).slice(-MAX_OUTPUT_TAIL_CHARS);
+      } else {
+        pendingErr = (pendingErr + chunk).slice(-MAX_OUTPUT_TAIL_CHARS);
+      }
       if (!flushTimer) {
         flushTimer = setTimeout(flushChunks, 100);
       }

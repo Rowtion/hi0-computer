@@ -8,6 +8,8 @@
  * Apple Container, Docker, and WSL).
  */
 
+import { CODE_MODE_STREAM_PIPE_PY } from './code-mode-stream-pipe.js';
+
 export const CODE_MODE_RPC_PREFIX = '__HI0_RPC_REQ__';
 export const CODE_MODE_STDOUT_PREFIX = '__HI0_STDOUT__';
 export const CODE_MODE_STDERR_PREFIX = '__HI0_STDERR__';
@@ -2321,6 +2323,7 @@ def emit(prefix, obj):
     with out_lock:
         sys.stdout.buffer.write(data)
         sys.stdout.buffer.flush()
+${CODE_MODE_STREAM_PIPE_PY}
 
 
 _stdin_buf = bytearray(globals().get("_HI0_STDIN_PREBUF", b""))
@@ -2874,21 +2877,7 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, runs_dir, rpc_server, base_env, e
         runs[run_id] = state
 
     def stream_pipe(pipe, prefix):
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        try:
-            fd = pipe.fileno()
-            while True:
-                chunk = os.read(fd, 4096)
-                if not chunk:
-                    tail = decoder.decode(b"", final=True)
-                    if tail:
-                        emit(prefix, {"runId": run_id, "chunk": tail})
-                    break
-                text = decoder.decode(chunk, final=False)
-                if text:
-                    emit(prefix, {"runId": run_id, "chunk": text})
-        except Exception:
-            pass
+        _stream_pipe(pipe, prefix, run_id)
 
     exit_code = -1
     took_node_standby = False
