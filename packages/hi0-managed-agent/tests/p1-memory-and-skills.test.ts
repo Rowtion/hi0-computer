@@ -19,6 +19,8 @@ import {
   FROZEN_SNAPSHOT_IDLE_REFRESH_MS,
   MAX_MEMORY_BYTES,
   estimateMemoryTokens,
+  isValidIsoDateString,
+  parseExpiryMs,
   type Hi0OwnerMessageLookup,
   type Hi0OwnerSourceMessage,
 } from '../src/memory/memory-types.js';
@@ -511,6 +513,69 @@ test('Expiry filtering and Maka frozen hot-tier snapshot caching (mutation / epo
       { nowMs: baseMs - 1_000 },
     );
     assert.equal(liveRes.ok, true);
+
+    // Calendar-invalid ISO dates (e.g. Feb 30 / non-leap Feb 29) must NOT silently roll over
+    assert.equal(isValidIsoDateString('2027-02-30'), false);
+    assert.equal(isValidIsoDateString('2027-02-29'), false);
+    assert.equal(isValidIsoDateString('2027-04-31'), false);
+    assert.equal(parseExpiryMs('2027-02-30'), null);
+    assert.equal(isValidIsoDateString('2028-02-29'), true);
+    const badDateWrite = store.writeMemory(
+      {
+        area: 'routines',
+        slug: 'invalid-date',
+        body: 'Always drinks black coffee.',
+        supportQuote: 'always drink black coffee',
+        sourceMessageId: 'm1',
+        expiresAt: '2027-02-30',
+      },
+      lookup,
+      { nowMs: baseMs },
+    );
+    assert.equal(badDateWrite.ok, false);
+    assert.equal(badDateWrite.code, 'PROVENANCE_REJECTED_INVALID_PAYLOAD');
+
+    // FTS5 BM25 weighting: slug_terms (2.0) strictly outranks body_terms-only (1.0)
+    const bm25Lookup = createLookup({
+      m_bm25: {
+        messageId: 'm_bm25',
+        role: 'user',
+        origin: 'owner_direct',
+        content: 'Keep track of my morning beverage notes.',
+      },
+    });
+    const bm25Store = new Hi0MemoryStore({ dbPath: ':memory:', now: () => baseMs });
+    try {
+      bm25Store.writeMemory(
+        {
+          area: 'preferences',
+          slug: 'morning-notes',
+          body: 'espresso',
+          supportQuote: 'morning beverage notes',
+          sourceMessageId: 'm_bm25',
+        },
+        bm25Lookup,
+        { nowMs: baseMs },
+      );
+      bm25Store.writeMemory(
+        {
+          area: 'preferences',
+          slug: 'espresso',
+          body: 'roaster',
+          supportQuote: 'morning beverage notes',
+          sourceMessageId: 'm_bm25',
+        },
+        bm25Lookup,
+        { nowMs: baseMs },
+      );
+      const bm25Hits = bm25Store.searchFts('"espresso"', 10, baseMs);
+      assert.equal(bm25Hits.length, 2);
+      assert.equal(bm25Hits[0]!.entry.slug, 'espresso');
+      assert.equal(bm25Hits[1]!.entry.slug, 'morning-notes');
+      assert.ok(bm25Hits[0]!.rank < bm25Hits[1]!.rank);
+    } finally {
+      bm25Store.close();
+    }
 
     // Expired entry is filtered out of active list, FTS, and snapshot
     const active = store.listActiveEntries({ nowMs: baseMs });

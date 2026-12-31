@@ -189,10 +189,40 @@ export function estimateMemoryTokens(text: string): number {
   return Math.ceil(cjkCount * 0.75 + otherCount * 0.25);
 }
 
+const ISO_DATE_RE =
+  /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(?:Z|([+-])(\d{2}):(\d{2}))?)?$/;
+
 export function isValidIsoDateString(value: string): boolean {
   const trimmed = value.trim();
-  if (!/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})?)?$/.test(trimmed)) {
+  const match = ISO_DATE_RE.exec(trimmed);
+  if (!match) {
     return false;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) {
+    return false;
+  }
+  // Reject calendar-invalid dates like '2027-02-30' or '2027-02-29' that Date.parse silently rolls over
+  const utcDate = new Date(Date.UTC(year, month - 1, day));
+  if (
+    utcDate.getUTCFullYear() !== year ||
+    utcDate.getUTCMonth() !== month - 1 ||
+    utcDate.getUTCDate() !== day
+  ) {
+    return false;
+  }
+  if (match[4] !== undefined) {
+    const hour = Number(match[4]);
+    const minute = Number(match[5]);
+    const second = match[6] !== undefined ? Number(match[6]) : 0;
+    if (hour > 23 || minute > 59 || second > 59) return false;
+  }
+  if (match[8] !== undefined) {
+    const tzHour = Number(match[8]);
+    const tzMin = Number(match[9]);
+    if (tzHour > 23 || tzMin > 59) return false;
   }
   const parsed = Date.parse(trimmed.length === 10 ? `${trimmed}T23:59:59.999Z` : trimmed);
   return Number.isFinite(parsed);
@@ -201,6 +231,7 @@ export function isValidIsoDateString(value: string): boolean {
 export function parseExpiryMs(expiresAt: string | null | undefined): number | null {
   if (!expiresAt || !expiresAt.trim()) return null;
   const trimmed = expiresAt.trim();
+  if (!isValidIsoDateString(trimmed)) return null;
   const iso = trimmed.length === 10 ? `${trimmed}T23:59:59.999Z` : trimmed;
   const ms = Date.parse(iso);
   return Number.isFinite(ms) ? ms : null;

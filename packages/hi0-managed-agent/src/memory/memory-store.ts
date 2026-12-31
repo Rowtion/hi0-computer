@@ -520,7 +520,7 @@ export class Hi0MemoryStore {
     try {
       rows = this.db
         .prepare(
-          `SELECT m.*, bm25(hi0_memories_fts, 2.0, 1.0, 0.8) AS bm25_rank
+          `SELECT m.*, bm25(hi0_memories_fts, 0.0, 0.0, 2.0, 1.0, 0.8) AS bm25_rank
            FROM hi0_memories_fts
            INNER JOIN hi0_memories m ON m.id = hi0_memories_fts.entry_id
            WHERE hi0_memories_fts MATCH ? AND m.status = 'active'
