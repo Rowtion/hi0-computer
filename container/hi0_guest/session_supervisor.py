@@ -73,15 +73,33 @@ def remove_stale_wayland_socket(path: str) -> bool:
     return False
 
 
-def enable_atspi_dbus_properties(timeout: float = 2.0) -> bool:
+def _screen_reader_enabled() -> bool:
+    return os.environ.get("HI0_SCREEN_READER_ENABLED") == "1"
+
+
+def enable_atspi_dbus_properties(
+    timeout: float = 2.0,
+    *,
+    screen_reader: bool | None = None,
+) -> bool:
     """Enable AT-SPI2 status properties on the session bus (best-effort).
 
-    Returns True when both `IsEnabled` and `ScreenReaderEnabled` succeed.
+    Sets `IsEnabled` by default and also sets `ScreenReaderEnabled` only when
+    `screen_reader` is True (or `HI0_SCREEN_READER_ENABLED=1` when omitted).
+    Returns True when all requested properties succeed.
     """
     if not _which("dbus-send"):
         return False
+    include_screen_reader = (
+        _screen_reader_enabled() if screen_reader is None else screen_reader
+    )
+    props: tuple[str, ...] = (
+        ("IsEnabled", "ScreenReaderEnabled")
+        if include_screen_reader
+        else ("IsEnabled",)
+    )
     all_ok = True
-    for prop in ("IsEnabled", "ScreenReaderEnabled"):
+    for prop in props:
         try:
             res = subprocess.run(
                 [

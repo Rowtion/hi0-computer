@@ -374,7 +374,6 @@ def _gui_env(wayland_display: str = "wayland-0") -> dict[str, str]:
             "GTK_MODULES": "gail:atk-bridge",
             "NO_AT_BRIDGE": "0",
             "QT_ACCESSIBILITY": "1",
-            "QT_LINUX_ACCESSIBILITY_ALWAYS_ON": "1",
             "ACCESSIBILITY_ENABLED": "1",
             "MOZ_ENABLE_WAYLAND": "1",
             "GDK_BACKEND": "wayland",
@@ -389,6 +388,10 @@ def _gui_env(wayland_display: str = "wayland-0") -> dict[str, str]:
             "SAL_USE_VCLPLUGIN": "gtk3",
         }
     )
+    if base_env.get("HI0_SCREEN_READER_ENABLED") == "1":
+        env["QT_LINUX_ACCESSIBILITY_ALWAYS_ON"] = "1"
+    else:
+        env.pop("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", None)
     gpu = read_gpu_status()
     if gpu.get("active") is not True:
         env["GSK_RENDERER"] = "cairo"

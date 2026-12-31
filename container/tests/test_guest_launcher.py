@@ -632,7 +632,18 @@ Exec={py_bin}
         ):
             os.environ.pop("GSK_RENDERER", None)
             os.environ.pop("HI0_GPU", None)
+            os.environ.pop("HI0_SCREEN_READER_ENABLED", None)
+            os.environ["QT_LINUX_ACCESSIBILITY_ALWAYS_ON"] = "1"
             env = guest_launcher._gui_env()
+            os.environ["HI0_SCREEN_READER_ENABLED"] = "1"
+            env_sr = guest_launcher._gui_env()
+        self.assertEqual(env["GTK_A11Y"], "atspi")
+        self.assertEqual(env["GTK_MODULES"], "gail:atk-bridge")
+        self.assertEqual(env["NO_AT_BRIDGE"], "0")
+        self.assertEqual(env["QT_ACCESSIBILITY"], "1")
+        self.assertEqual(env["ACCESSIBILITY_ENABLED"], "1")
+        self.assertNotIn("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", env)
+        self.assertEqual(env_sr.get("QT_LINUX_ACCESSIBILITY_ALWAYS_ON"), "1")
         self.assertEqual(env["GDK_BACKEND"], "wayland")
         self.assertEqual(env["QT_QPA_PLATFORM"], "wayland")
         self.assertEqual(env["ELECTRON_OZONE_PLATFORM_HINT"], "wayland")

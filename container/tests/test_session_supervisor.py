@@ -401,6 +401,73 @@ class SessionSupervisorTests(unittest.TestCase):
             self.assertFalse(thread2.is_alive())
             self.assertLess(time.monotonic() - t1, 1.0)
 
+    def test_enable_atspi_dbus_properties_defaults_to_is_enabled_only(self) -> None:
+        for env_overrides in ({}, {"HI0_SCREEN_READER_ENABLED": "0"}):
+            with (
+                mock.patch.dict(os.environ, env_overrides, clear=False),
+                mock.patch.object(
+                    session_supervisor, "_which", return_value="/usr/bin/dbus-send"
+                ),
+                mock.patch.object(
+                    session_supervisor.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess([], 0),
+                ) as run_mock,
+            ):
+                if "HI0_SCREEN_READER_ENABLED" not in env_overrides:
+                    os.environ.pop("HI0_SCREEN_READER_ENABLED", None)
+                self.assertTrue(session_supervisor.enable_atspi_dbus_properties())
+                self.assertEqual(run_mock.call_count, 1)
+                cmd = run_mock.call_args[0][0]
+                self.assertIn("string:IsEnabled", cmd)
+                self.assertNotIn("string:ScreenReaderEnabled", cmd)
+                self.assertIn("variant:boolean:true", cmd)
+
+        with (
+            mock.patch.object(session_supervisor, "_which", return_value=None),
+            mock.patch.object(session_supervisor.subprocess, "run") as run_mock,
+        ):
+            self.assertFalse(session_supervisor.enable_atspi_dbus_properties())
+            run_mock.assert_not_called()
+
+    def test_enable_atspi_dbus_properties_opt_in_enables_screen_reader(self) -> None:
+        with (
+            mock.patch.dict(
+                os.environ, {"HI0_SCREEN_READER_ENABLED": "1"}, clear=False
+            ),
+            mock.patch.object(
+                session_supervisor, "_which", return_value="/usr/bin/dbus-send"
+            ),
+            mock.patch.object(
+                session_supervisor.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess([], 0),
+            ) as run_mock,
+        ):
+            self.assertTrue(session_supervisor.enable_atspi_dbus_properties())
+            self.assertEqual(run_mock.call_count, 2)
+            props = [call[0][0][7] for call in run_mock.call_args_list]
+            self.assertEqual(props, ["string:IsEnabled", "string:ScreenReaderEnabled"])
+
+        with (
+            mock.patch.dict(
+                os.environ, {"HI0_SCREEN_READER_ENABLED": "1"}, clear=False
+            ),
+            mock.patch.object(
+                session_supervisor, "_which", return_value="/usr/bin/dbus-send"
+            ),
+            mock.patch.object(
+                session_supervisor.subprocess,
+                "run",
+                side_effect=[
+                    subprocess.CompletedProcess([], 0),
+                    subprocess.CompletedProcess([], 1),
+                ],
+            ) as run_mock,
+        ):
+            self.assertFalse(session_supervisor.enable_atspi_dbus_properties())
+            self.assertEqual(run_mock.call_count, 2)
+
     def test_starts_wlandr_and_guest_launcher_before_audio_daemons(self) -> None:
         wayland_sock = os.path.join(self.tmp.name, "wayland-0")
         wlandr_marker = os.path.join(self.tmp.name, "wlandr.pids")
