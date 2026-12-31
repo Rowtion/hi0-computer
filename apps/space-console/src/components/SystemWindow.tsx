@@ -29,6 +29,7 @@ import {
 import { useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { startPointerSession } from '../lib/pointer-session';
+import { startImperativeResizeSession } from '../lib/pointer-geometry-session';
 import {
   WINDOW_NUDGE_STEP,
   WINDOW_RESIZE_STEP,
@@ -820,32 +821,32 @@ export function SystemWindow({
 
       setInteracting(true);
 
-      const cleanup = startPointerSession({
+      const cleanup = startImperativeResizeSession({
+        element: winRef.current,
         captureTarget: ev.currentTarget,
         pointerId: ev.pointerId,
         startX: ev.clientX,
         startY: ev.clientY,
-        onMove: ({ dx, dy }) => {
-          const next = computeMultiEdgeResizeRect(origin, edge, dx, dy, {
+        origin,
+        computeRect: (orig, dx, dy) =>
+          computeMultiEdgeResizeRect(orig, edge, dx, dy, {
             minWidth: minW,
             minHeight: minH,
             bounds: resizeBounds,
             round: true,
-          });
-          const prev = rectRef.current;
-          if (
-            next.x === prev.x &&
-            next.y === prev.y &&
-            next.width === prev.width &&
-            next.height === prev.height
-          ) {
-            return;
-          }
+          }),
+        onFrame: (next) => {
           rectRef.current = next;
-          setRect(next);
         },
-        onUp: () => {
-          persistedRects.set(windowId, rectRef.current);
+        onCommit: (next, { changed }) => {
+          rectRef.current = next;
+          persistedRects.set(windowId, next);
+          if (changed) {
+            setRect(next);
+          }
+        },
+        onCancel: () => {
+          rectRef.current = origin;
         },
         onEnd: () => {
           setInteracting(false);

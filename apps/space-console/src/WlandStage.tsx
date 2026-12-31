@@ -87,6 +87,7 @@ import {
 } from './lib/display-lifecycle';
 import { detectNonUsKeymap } from './lib/keyboard-layout';
 import { startPointerSession } from './lib/pointer-session';
+import { createDimensionDeduplicator } from './lib/pointer-geometry-session';
 import type { VmLifecycleState } from './stores/hub-status-store';
 import { lazyWithReload } from './lib/lazy-with-reload';
 
@@ -672,6 +673,7 @@ function attachWindowDecorations(
         if (current?.maximized || current?.fullscreen) return;
 
         const origin = { x: 0, y: 0, width: el.offsetWidth, height: el.offsetHeight };
+        const dedupeResize = createDimensionDeduplicator(origin.width, origin.height);
         startPointerSession({
           target: handle,
           captureTarget: handle,
@@ -683,8 +685,12 @@ function attachWindowDecorations(
             const next = computeMultiEdgeResizeRect(origin, edge, dx, dy, {
               minWidth: 320,
               minHeight: 220,
+              round: true,
             });
-            wl.engine.requestResize(viewWin.conn, viewWin.surface, next.width, next.height);
+            const changed = dedupeResize(next.width, next.height);
+            if (changed) {
+              wl.engine.requestResize(viewWin.conn, viewWin.surface, changed.width, changed.height);
+            }
           },
         });
       });

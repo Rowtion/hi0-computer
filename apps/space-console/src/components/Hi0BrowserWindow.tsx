@@ -33,6 +33,10 @@ import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { appendViewerTokenToUrl } from '../lib/hub-auth';
 import { startPointerSession } from '../lib/pointer-session';
 import {
+  startImperativeDragSession,
+  startImperativeResizeSession,
+} from '../lib/pointer-geometry-session';
+import {
   buildWindowActionMenuItems,
   computeNudgedWindowRect,
   computeResizedWindowRect,
@@ -1912,33 +1916,37 @@ export function Hi0BrowserWindow({
     activePointerCleanupRef.current = cleanup;
   };
 
+  const syncWaylandProjection = () => computeWaylandProjectionRef.current?.();
+  const commitBrowserRect = (next: BrowserRect, { changed }: { changed: boolean }) => {
+    if (changed) onRectChange(next);
+  };
+
   const startDrag = (ev: React.PointerEvent) => {
-    if (ev.button !== 0) return;
-    if ((ev.target as HTMLElement).closest('button, input, form, [role="tab"]')) return;
+    if (ev.button !== 0 || (ev.target as HTMLElement).closest('button, input, form, [role="tab"]')) return;
     ev.preventDefault();
     ev.stopPropagation();
     onFocus();
     if (maximized) return;
     activePointerCleanupRef.current?.();
-
-    const origX = rect.x;
-    const origY = rect.y;
     const viewportWidth = window.innerWidth;
     const viewportHeight = window.innerHeight;
-
-    const cleanup = startPointerSession({
+    const cleanup = startImperativeDragSession({
+      element: winRef.current,
+      captureTarget: ev.currentTarget as HTMLElement,
       pointerId: ev.pointerId,
       startX: ev.clientX,
       startY: ev.clientY,
-      onMove: ({ dx, dy }) => {
-        const nextX = Math.max(16, Math.min(viewportWidth - 120, origX + dx));
-        const nextY = Math.max(48, Math.min(viewportHeight - 120, origY + dy));
-        onRectChange({ ...rect, x: nextX, y: nextY });
-      },
+      origin: { ...rect },
+      clampRect: (orig, dx, dy) => ({
+        ...orig,
+        x: Math.max(16, Math.min(viewportWidth - 120, orig.x + dx)),
+        y: Math.max(48, Math.min(viewportHeight - 120, orig.y + dy)),
+      }),
+      onFrame: syncWaylandProjection,
+      onCommit: commitBrowserRect,
+      onCancel: syncWaylandProjection,
       onEnd: () => {
-        if (activePointerCleanupRef.current === cleanup) {
-          activePointerCleanupRef.current = null;
-        }
+        if (activePointerCleanupRef.current === cleanup) activePointerCleanupRef.current = null;
       },
     });
     activePointerCleanupRef.current = cleanup;
@@ -1950,31 +1958,26 @@ export function Hi0BrowserWindow({
     ev.stopPropagation();
     onFocus();
     activePointerCleanupRef.current?.();
-
-    const orig = { ...rect };
     const viewportWidth = window.innerWidth;
     const viewportHeight = window.innerHeight;
-
-    const cleanup = startPointerSession({
+    const cleanup = startImperativeResizeSession({
+      element: winRef.current,
+      captureTarget: ev.currentTarget as HTMLElement,
       pointerId: ev.pointerId,
       startX: ev.clientX,
       startY: ev.clientY,
-      onMove: ({ dx, dy }) => {
-        onRectChange(
-          computeMultiEdgeResizeRect(orig, edges, dx, dy, {
-            minWidth: 320,
-            minHeight: 300,
-            bounds: {
-              maxRight: viewportWidth - 8,
-              maxBottom: viewportHeight - 96,
-            },
-          }),
-        );
-      },
+      origin: { ...rect },
+      computeRect: (orig, dx, dy) =>
+        computeMultiEdgeResizeRect(orig, edges, dx, dy, {
+          minWidth: 320,
+          minHeight: 300,
+          bounds: { maxRight: viewportWidth - 8, maxBottom: viewportHeight - 96 },
+        }),
+      onFrame: syncWaylandProjection,
+      onCommit: commitBrowserRect,
+      onCancel: syncWaylandProjection,
       onEnd: () => {
-        if (activePointerCleanupRef.current === cleanup) {
-          activePointerCleanupRef.current = null;
-        }
+        if (activePointerCleanupRef.current === cleanup) activePointerCleanupRef.current = null;
       },
     });
     activePointerCleanupRef.current = cleanup;
