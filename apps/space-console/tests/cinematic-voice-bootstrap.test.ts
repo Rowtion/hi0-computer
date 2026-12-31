@@ -523,9 +523,9 @@ test('Spirit Orb mouse/trackpad clicks activate voice during abyss without enabl
   );
 
   // Dragging remains disabled during abyss/revealing while pointer & click handlers toggle voice cleanly
-  const pointerMoveIdx = dockSrc.indexOf('const handleOrbPointerMove =');
-  assert.ok(pointerMoveIdx >= 0);
-  assert.ok(dockSrc.slice(pointerMoveIdx, pointerMoveIdx + 120).includes('if (isAbyssOrRevealing) return;'));
+  const startDragIdx = dockSrc.indexOf('startSpiritOrbDrag({');
+  assert.ok(startDragIdx >= 0);
+  assert.ok(dockSrc.slice(startDragIdx, startDragIdx + 400).includes('dragDisabled: isAbyssOrRevealing'));
   assert.ok(dockSrc.includes('allowPointerClick: isAbyssOrRevealing'));
 });
 

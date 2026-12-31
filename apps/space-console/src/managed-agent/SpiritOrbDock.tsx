@@ -224,7 +224,6 @@ import {
   shouldCollapsePastedTextToChip,
   shouldObserveRemoteTurnInWindow,
   shouldOrbClickToggleVoice,
-  snapPointToMagneticAnchor,
   SPIRIT_ORB_ANCHOR_LABEL_KEYS,
   usePersistedOrbRail,
   writePersistedRail,
@@ -233,6 +232,7 @@ import {
   type SpiritOrbStage,
   type ViewportSize,
 } from "./spirit-orb-geometry";
+import { startSpiritOrbDrag } from "./spirit-orb-drag";
 
 export type {
   SpiritOrbAnchor,
@@ -968,7 +968,8 @@ export function SpiritOrbDock({
   >([]);
   const [thinkingClockMs, setThinkingClockMs] = useState<number>(() => Date.now());
   const [fileDropActive, setFileDropActive] = useState(false);
-  const [dragOffset, setDragOffset] = useState<{ x: number; y: number } | null>(null);
+  const [activeSnapAnchor, setActiveSnapAnchor] = useState<SpiritOrbAnchor | null>(null);
+  const isDragging = activeSnapAnchor !== null;
   const [sentBubble, setSentBubble] = useState<{
     id: string;
     text: string;
@@ -1025,14 +1026,8 @@ export function SpiritOrbDock({
   const sentBubbleClearTimerRef = useRef<number | null>(null);
   const dismissEphemeralReplyRef = useRef<(() => void) | null>(null);
   const resetDismissedReceiptsRef = useRef<(() => void) | null>(null);
-  const dragStateRef = useRef<{
-    pointerId: number;
-    startX: number;
-    startY: number;
-    originCenterX: number;
-    originCenterY: number;
-    moved: boolean;
-  } | null>(null);
+  const shellRef = useRef<HTMLElement>(null);
+  const activeDragCleanupRef = useRef<(() => void) | null>(null);
   const handledOrbClickByPointerRef = useRef(false);
   const orbVoiceGuardUntilRef = useRef<number>(0);
   const lastRequestedSeqRef = useRef<number | null>(null);
@@ -2779,13 +2774,17 @@ export function SpiritOrbDock({
     visible,
   ]);
 
+  const abortOrbDrag = useCallback(() => {
+    activeDragCleanupRef.current?.();
+  }, []);
+
   const handleOrbPointerDown = (ev: React.PointerEvent<HTMLButtonElement>) => {
     if (ev.button !== 0) return;
     if (Date.now() < orbVoiceGuardUntilRef.current) {
       return;
     }
     handledOrbClickByPointerRef.current = false;
-    ev.currentTarget.setPointerCapture(ev.pointerId);
+    activeDragCleanupRef.current?.();
     // Pre-acquire macOS CoreAudio mic stream on pointerdown (~150-250ms before click release)
     // so opening syllables spoken right after clicking are never clipped; cancelled immediately on drag.
     if (
@@ -2801,78 +2800,45 @@ export function SpiritOrbDock({
     ) {
       liveVoice.prewarmMic();
     }
-    dragStateRef.current = {
+    const cleanup = startSpiritOrbDrag({
+      captureTarget: ev.currentTarget,
+      shellElement: shellRef.current,
       pointerId: ev.pointerId,
       startX: ev.clientX,
       startY: ev.clientY,
       originCenterX: safePoint.x,
       originCenterY: safePoint.y,
-      moved: false,
-    };
-  };
-
-  const handleOrbPointerMove = (ev: React.PointerEvent<HTMLButtonElement>) => {
-    if (isAbyssOrRevealing) return;
-    const st = dragStateRef.current;
-    if (!st || st.pointerId !== ev.pointerId) return;
-    const dx = ev.clientX - st.startX;
-    const dy = ev.clientY - st.startY;
-    if (!st.moved && Math.hypot(dx, dy) < 6) return;
-    if (!st.moved) {
-      liveVoice.cancelPrewarmMic();
-    }
-    st.moved = true;
-    setDragOffset({ x: dx, y: dy });
-  };
-
-  const handleOrbPointerUp = (ev: React.PointerEvent<HTMLButtonElement>) => {
-    const st = dragStateRef.current;
-    if (!st || st.pointerId !== ev.pointerId) return;
-    dragStateRef.current = null;
-    if (ev.currentTarget.hasPointerCapture(ev.pointerId)) {
-      ev.currentTarget.releasePointerCapture(ev.pointerId);
-    }
-    if (!st.moved) {
-      handledOrbClickByPointerRef.current = true;
-      setDragOffset(null);
-      if (Date.now() >= orbVoiceGuardUntilRef.current) {
-        handleOrbPrimaryAction();
-      }
-      return;
-    }
-    handledOrbClickByPointerRef.current = true;
-    const dropX = st.originCenterX + (ev.clientX - st.startX);
-    const dropY = st.originCenterY + (ev.clientY - st.startY);
-    const currentVp = getViewportSize();
-    setViewport(currentVp);
-    const snapped = snapPointToMagneticAnchor(dropX, dropY, currentVp, {
+      viewport,
       topIslandVisible: topBannerVisible,
-    });
-    writePersistedRail(snapped.rail, snapped.anchor);
-    setDragOffset(null);
-  };
-
-  const abortOrbDrag = useCallback(
-    (pointerId?: number) => {
-      const st = dragStateRef.current;
-      if (!st) return;
-      if (pointerId !== undefined && st.pointerId !== pointerId) return;
-      dragStateRef.current = null;
-      liveCancelPrewarmMic();
-      const orbBtn = orbBtnRef.current;
-      if (orbBtn) {
-        try {
-          if (orbBtn.hasPointerCapture?.(st.pointerId)) {
-            orbBtn.releasePointerCapture(st.pointerId);
-          }
-        } catch {
-          // Ignore NotFoundError if pointer capture was already released or invalidated.
+      dragDisabled: isAbyssOrRevealing,
+      onDragStart: () => {
+        liveCancelPrewarmMic();
+      },
+      onSnapAnchorChange: (nextAnchor) => {
+        setActiveSnapAnchor(nextAnchor);
+      },
+      onClick: () => {
+        handledOrbClickByPointerRef.current = true;
+        if (Date.now() >= orbVoiceGuardUntilRef.current) {
+          handleOrbPrimaryAction();
         }
-      }
-      setDragOffset(null);
-    },
-    [liveCancelPrewarmMic],
-  );
+      },
+      onDrop: ({ viewport: currentVp, snapped }) => {
+        handledOrbClickByPointerRef.current = true;
+        setViewport(currentVp);
+        writePersistedRail(snapped.rail, snapped.anchor);
+      },
+      onAbort: () => {
+        liveCancelPrewarmMic();
+      },
+      onEnd: () => {
+        if (activeDragCleanupRef.current === cleanup) {
+          activeDragCleanupRef.current = null;
+        }
+      },
+    });
+    activeDragCleanupRef.current = cleanup;
+  };
 
   useEffect(() => {
     const handleWindowBlur = () => {
@@ -2900,13 +2866,11 @@ export function SpiritOrbDock({
     };
   }, [abortOrbDrag]);
 
-  const handleOrbPointerCancel = (ev: React.PointerEvent<HTMLButtonElement>) => {
-    abortOrbDrag(ev.pointerId);
-  };
-
-  const handleOrbLostPointerCapture = (ev: React.PointerEvent<HTMLButtonElement>) => {
-    abortOrbDrag(ev.pointerId);
-  };
+  useEffect(() => {
+    if (stage !== 'orb') {
+      abortOrbDrag();
+    }
+  }, [stage, abortOrbDrag]);
 
   const handleOrbClick = (ev: React.MouseEvent<HTMLButtonElement>) => {
     const handledByPointer = handledOrbClickByPointerRef.current;
@@ -3019,11 +2983,11 @@ export function SpiritOrbDock({
           status: effectiveLiveVoiceStatus,
           voiceLevel: controlledVoiceLevel,
           voiceLevelChannel: liveVoiceLevelChannel,
-          originX: safePoint.x + (dragOffset?.x ?? 0),
+          originX: safePoint.x,
           originY:
             bootstrapPhase === 'abyss'
               ? Math.round(viewport.height * 0.5)
-              : safePoint.y + (dragOffset?.y ?? 0),
+              : safePoint.y,
           anchor: safePoint.anchor,
           wakePulseSeq: voiceWakePulseSeq,
           docTheme: isAbyssOrRevealing ? 'dark' : docTheme,
@@ -3099,17 +3063,8 @@ export function SpiritOrbDock({
         };
 
   const magneticSnapTargets =
-    stage === 'orb' && dragOffset
+    stage === 'orb' && isDragging
       ? resolveMagneticAnchorPoints(viewport, { topIslandVisible: topBannerVisible })
-      : null;
-  const activeSnapAnchor =
-    stage === 'orb' && dragOffset
-      ? snapPointToMagneticAnchor(
-          safePoint.x + dragOffset.x,
-          safePoint.y + dragOffset.y,
-          viewport,
-          { topIslandVisible: topBannerVisible },
-        ).anchor
       : null;
 
   // Anchor-invariant dock coordinates: identical across `orb` and `capsule` stages so
@@ -3509,7 +3464,7 @@ export function SpiritOrbDock({
         data-vzone={safePoint.verticalZone}
         data-halign={safePoint.horizontalAlign}
         data-panel-side={panelSide}
-        data-dragging={Boolean(dragOffset)}
+        data-dragging={isDragging}
         data-live-voice={effectiveLiveVoiceActive ? 'true' : undefined}
         style={dockPositionStyle}
         aria-hidden={isOnboardingHero ? 'true' : undefined}
@@ -3570,7 +3525,7 @@ export function SpiritOrbDock({
             data-placement={safePoint.verticalZone === 'top' ? 'bottom' : 'top'}
             data-halign={safePoint.horizontalAlign}
             data-has-audio-unlock={
-              effectiveLiveVoiceActive && effectivePlaybackBlocked && !dragOffset
+              effectiveLiveVoiceActive && effectivePlaybackBlocked && !isDragging
                 ? 'true'
                 : undefined
             }
@@ -3584,7 +3539,7 @@ export function SpiritOrbDock({
         ) : null}
 
         {/* One-click audio unlock CTA when browser autoplay policy blocks remote playback (visible across orb, capsule, and panel stages) */}
-        {effectiveLiveVoiceActive && effectivePlaybackBlocked && !dragOffset ? (
+        {effectiveLiveVoiceActive && effectivePlaybackBlocked && !isDragging ? (
           <div
             className="hi0-spirit-dock__voice-alert hi0-spirit-dock__voice-alert--audio-unlock"
             data-placement={safePoint.verticalZone === 'top' ? 'bottom' : 'top'}
@@ -3610,7 +3565,7 @@ export function SpiritOrbDock({
         ) : null}
 
         {/* Hardware mic/key error toast ONLY when voice connection failed (visible across orb & capsule dock stages) */}
-        {!effectiveLiveVoiceActive && visibleVoiceError && !dragOffset ? (
+        {!effectiveLiveVoiceActive && visibleVoiceError && !isDragging ? (
           <div
             className="hi0-spirit-dock__voice-alert"
             data-placement={safePoint.verticalZone === 'top' ? 'bottom' : 'top'}
@@ -3967,16 +3922,12 @@ export function SpiritOrbDock({
           data-hi0-theme={isAbyssOrRevealing ? 'dark' : undefined}
         >
         <m.section
+          ref={shellRef}
           className={`hi0-spirit-shell hi0-spirit-shell--${stage}`}
           data-stage={stage}
           data-tone={isAbyssOrRevealing ? 'dark' : isLightOrb ? 'light' : 'dark'}
           data-busy={isRunning}
           aria-label={t('managed.orb.agentAria')}
-          style={
-            stage === 'orb' && dragOffset && !isAbyssOrRevealing
-              ? { transform: `translate3d(${dragOffset.x}px, ${dragOffset.y}px, 0)` }
-              : undefined
-          }
         >
           <AnimatePresence initial={false}>
             {stage === 'orb' ? (
@@ -4008,7 +3959,7 @@ export function SpiritOrbDock({
               >
                 {orbHovered &&
                 !isOnboardingHero &&
-                !dragOffset &&
+                !isDragging &&
                 !visibleVoiceError &&
                 !isAbyssOrRevealing &&
                 !isBootstrapActive &&
@@ -4075,7 +4026,7 @@ export function SpiritOrbDock({
                   tabIndex={isOnboardingHero ? -1 : undefined}
                   aria-pressed={configured ? effectiveLiveVoiceActive : undefined}
                   aria-describedby={
-                    !configured && orbHovered && !dragOffset && !visibleVoiceError
+                    !configured && orbHovered && !isDragging && !visibleVoiceError
                       ? dormantTipId
                       : undefined
                   }
@@ -4089,10 +4040,6 @@ export function SpiritOrbDock({
                   onFocus={scheduleHoverOpen}
                   onBlur={scheduleHoverClose}
                   onPointerDown={handleOrbPointerDown}
-                  onPointerMove={handleOrbPointerMove}
-                  onPointerUp={handleOrbPointerUp}
-                  onPointerCancel={handleOrbPointerCancel}
-                  onLostPointerCapture={handleOrbLostPointerCapture}
                   onKeyDown={handleOrbKeyDown}
                   onClick={handleOrbClick}
                 >
@@ -4111,7 +4058,7 @@ export function SpiritOrbDock({
                 </ChromeButton>
 
                 {/* Hover-revealed micro-satellite control: Keyboard (`⌘K`) on right; left slot reserved for video */}
-                {!dragOffset && !isBootstrapActive && !isOnboardingHero ? (
+                {!isDragging && !isBootstrapActive && !isOnboardingHero ? (
                   <InertLayer
                     active={!orbHovered}
                     fallbackFocusRef={orbBtnRef}
