@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { deflateRawSync } from 'node:zlib';
+import { crc32, deflateRawSync } from 'node:zlib';
 import { formatToolCallJsonRpcResult } from '../src/mcp-protocol-core.js';
 import { createHubServer } from '../src/server.js';
 import { ensureSpaceSubdirs, SpaceConfigManager } from '../src/space-config.js';
@@ -287,7 +287,17 @@ test('HTTP Space FS routes support retired-endpoint 404s, binary rejection, and 
   }
 });
 
-function buildSyntheticZip(entries: Array<{ name: string; data: string; flags?: number }>): Buffer {
+function buildSyntheticZip(
+  entries: Array<{
+    name: string;
+    data: string;
+    flags?: number;
+    versionMadeBy?: number;
+    externalAttr?: number;
+    crcOverride?: number;
+    compressedSizeOverride?: number;
+  }>,
+): Buffer {
   const localChunks: Buffer[] = [];
   const cdChunks: Buffer[] = [];
   let offset = 0;
@@ -297,13 +307,18 @@ function buildSyntheticZip(entries: Array<{ name: string; data: string; flags?: 
     const rawBuf = Buffer.from(ent.data, 'utf8');
     const compressed = deflateRawSync(rawBuf);
     const flags = ent.flags ?? 0;
+    const versionMadeBy = ent.versionMadeBy ?? 20;
+    const externalAttr = ent.externalAttr ?? 0;
+    const entryCrc = ent.crcOverride ?? crc32(rawBuf);
+    const compSize = ent.compressedSizeOverride ?? compressed.length;
 
     const local = Buffer.alloc(30 + nameBuf.length);
     local.writeUInt32LE(0x04034b50, 0);
     local.writeUInt16LE(20, 4);
     local.writeUInt16LE(flags, 6);
     local.writeUInt16LE(8, 8);
-    local.writeUInt32LE(compressed.length, 18);
+    local.writeUInt32LE(entryCrc >>> 0, 14);
+    local.writeUInt32LE(compSize >>> 0, 18);
     local.writeUInt32LE(rawBuf.length, 22);
     local.writeUInt16LE(nameBuf.length, 26);
     nameBuf.copy(local, 30);
@@ -311,13 +326,15 @@ function buildSyntheticZip(entries: Array<{ name: string; data: string; flags?: 
 
     const cd = Buffer.alloc(46 + nameBuf.length);
     cd.writeUInt32LE(0x02014b50, 0);
-    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(versionMadeBy, 4);
     cd.writeUInt16LE(20, 6);
     cd.writeUInt16LE(flags, 8);
     cd.writeUInt16LE(8, 10);
-    cd.writeUInt32LE(compressed.length, 20);
+    cd.writeUInt32LE(entryCrc >>> 0, 16);
+    cd.writeUInt32LE(compSize >>> 0, 20);
     cd.writeUInt32LE(rawBuf.length, 24);
     cd.writeUInt16LE(nameBuf.length, 28);
+    cd.writeUInt32LE(externalAttr >>> 0, 38);
     cd.writeUInt32LE(offset, 42);
     nameBuf.copy(cd, 46);
     cdChunks.push(cd);
@@ -336,7 +353,7 @@ function buildSyntheticZip(entries: Array<{ name: string; data: string; flags?: 
   return Buffer.concat([...localChunks, cdBuf, eocd]);
 }
 
-test('parseXlsxBuffer & readSafeSpaceSpreadsheet reject encrypted or malformed workbooks cleanly', () => {
+test('parseXlsxBuffer & readSafeSpaceSpreadsheet reject encrypted, symlinked, out-of-bounds, CRC-corrupted, or malformed workbooks cleanly', () => {
   const root = makeTempSpace();
   try {
     const encryptedZip = buildSyntheticZip([
@@ -347,6 +364,57 @@ test('parseXlsxBuffer & readSafeSpaceSpreadsheet reject encrypted or malformed w
     assert.equal(encRes.ok, false);
     if (!encRes.ok) {
       assert.equal(encRes.code, 'ENCRYPTED_FILE');
+    }
+
+    const symlinkZip = buildSyntheticZip([
+      {
+        name: 'xl/workbook.xml',
+        data: '<workbook><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>',
+      },
+      {
+        name: 'xl/worksheets/sheet1.xml',
+        data: '<worksheet><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>',
+      },
+      {
+        name: 'xl/evil-link',
+        data: '/etc/passwd',
+        versionMadeBy: (3 << 8) | 20,
+        externalAttr: 0o120777 << 16,
+      },
+    ]);
+    writeFileSync(join(root, 'out', 'symlink.xlsx'), symlinkZip);
+    const symRes = readSafeSpaceSpreadsheet(root, 'out/symlink.xlsx');
+    assert.equal(symRes.ok, false);
+    if (!symRes.ok) {
+      assert.equal(symRes.code, 'PARSE_ERROR');
+    }
+
+    const outOfBoundsZip = buildSyntheticZip([
+      {
+        name: 'xl/workbook.xml',
+        data: '<workbook/>',
+        compressedSizeOverride: 1024,
+      },
+    ]);
+    writeFileSync(join(root, 'out', 'oob.xlsx'), outOfBoundsZip);
+    const oobRes = readSafeSpaceSpreadsheet(root, 'out/oob.xlsx');
+    assert.equal(oobRes.ok, false);
+    if (!oobRes.ok) {
+      assert.equal(oobRes.code, 'PARSE_ERROR');
+    }
+
+    const badCrcZip = buildSyntheticZip([
+      {
+        name: 'xl/workbook.xml',
+        data: '<workbook/>',
+        crcOverride: 0xdeadbeef,
+      },
+    ]);
+    writeFileSync(join(root, 'out', 'badcrc.xlsx'), badCrcZip);
+    const crcRes = readSafeSpaceSpreadsheet(root, 'out/badcrc.xlsx');
+    assert.equal(crcRes.ok, false);
+    if (!crcRes.ok) {
+      assert.equal(crcRes.code, 'PARSE_ERROR');
     }
 
     writeFileSync(join(root, 'out', 'broken.xlsx'), Buffer.from('not-a-zip'));

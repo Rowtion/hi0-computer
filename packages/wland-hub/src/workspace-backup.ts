@@ -14,7 +14,6 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, posix, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { crc32, inflateRawSync } from 'node:zlib';
 import { readUserProfileEntries, USER_PROFILE_REL_PATH } from '@hi0/managed-agent';
 import { buildZipArchive, type ZipEntryInput } from './artifacts/artifact-exporter.js';
 import type { ArtifactService } from './artifacts/artifact-service.js';
@@ -26,6 +25,12 @@ import { redactProxyCredentials, validateProxyUrl } from './proxy-fetch.js';
 import { redactSecretText } from './redaction.js';
 import type { OnboardingSceneId, SystemPreferences } from './routes/system-routes.js';
 import { CURRENT_HI0_VERSION } from './update-checker.js';
+import {
+  extractZipEntry,
+  readZipDirectory,
+  ZipReadError,
+  type ZipExtractBudget,
+} from './zip-reader.js';
 
 export const MAX_BACKUP_ARCHIVE_BYTES = 256 * 1024 * 1024;
 const MAX_UNCOMPRESSED_TOTAL_BYTES = 512 * 1024 * 1024;
@@ -168,125 +173,88 @@ function looksLikeSupportBundle(buf: Buffer): boolean {
   }
 }
 
-function parseZipArchive(buf: Buffer): Map<string, ParsedZipEntry> {
-  if (buf.length < 22) {
-    throw new WorkspaceBackupError(
-      400,
-      'INVALID_ARCHIVE',
-      'Archive is too small or corrupted. Select a valid .hi0backup file.',
-    );
-  }
-
-  // Locate End of Central Directory (EOCD) record (signature 0x06054b50)
-  const minEocdOffset = Math.max(0, buf.length - 22 - 65535);
-  let eocdOffset = -1;
-  for (let pos = buf.length - 22; pos >= minEocdOffset; pos -= 1) {
-    if (buf.readUInt32LE(pos) === 0x06054b50) {
-      const commentLen = buf.readUInt16LE(pos + 20);
-      if (pos + 22 + commentLen === buf.length) {
-        eocdOffset = pos;
-        break;
-      }
-    }
-  }
-  if (eocdOffset < 0) {
-    if (looksLikeSupportBundle(buf)) {
-      throw new WorkspaceBackupError(
+function mapZipReadErrorToBackupError(err: ZipReadError, buf: Buffer): WorkspaceBackupError {
+  switch (err.code) {
+    case 'ARCHIVE_TOO_SMALL':
+      return new WorkspaceBackupError(
         400,
-        'SUPPORT_BUNDLE_NOT_BACKUP',
-        'This file is a diagnostic support bundle, not a Hi0 workspace backup (.hi0backup).',
+        'INVALID_ARCHIVE',
+        'Archive is too small or corrupted. Select a valid .hi0backup file.',
       );
+    case 'EOCD_NOT_FOUND':
+      if (looksLikeSupportBundle(buf)) {
+        return new WorkspaceBackupError(
+          400,
+          'SUPPORT_BUNDLE_NOT_BACKUP',
+          'This file is a diagnostic support bundle, not a Hi0 workspace backup (.hi0backup).',
+        );
+      }
+      return new WorkspaceBackupError(
+        400,
+        'INVALID_ARCHIVE',
+        'Selected file is not a valid .hi0backup archive.',
+      );
+    case 'ZIP64_UNSUPPORTED':
+      return new WorkspaceBackupError(
+        400,
+        'INVALID_ARCHIVE',
+        'ZIP64 backup archives are not supported.',
+      );
+    case 'ENCRYPTED_ENTRY':
+      return new WorkspaceBackupError(
+        400,
+        'INVALID_ARCHIVE',
+        'Encrypted backup archives are not supported.',
+      );
+    case 'TOO_MANY_ENTRIES':
+      return new WorkspaceBackupError(400, 'ARCHIVE_TOO_MANY_ENTRIES', err.message);
+    case 'FORBIDDEN_SYMLINK':
+      return new WorkspaceBackupError(400, 'FORBIDDEN_SYMLINK', err.message);
+    case 'ENTRY_TOO_LARGE':
+    case 'TOTAL_SIZE_EXCEEDED':
+      return new WorkspaceBackupError(
+        400,
+        'ARCHIVE_TOO_LARGE',
+        'Backup archive uncompressed size exceeds safety limit.',
+      );
+    case 'UNSUPPORTED_COMPRESSION':
+      return new WorkspaceBackupError(400, 'UNSUPPORTED_COMPRESSION', err.message);
+    case 'CRC_MISMATCH':
+      return new WorkspaceBackupError(400, 'CHECKSUM_MISMATCH', err.message);
+    case 'CORRUPTED_CENTRAL_DIRECTORY':
+    case 'INVALID_LOCAL_HEADER':
+    case 'PAYLOAD_OUT_OF_BOUNDS':
+    case 'DECOMPRESSION_FAILED':
+    case 'SIZE_MISMATCH':
+      return new WorkspaceBackupError(400, 'CORRUPTED_ARCHIVE', err.message);
+  }
+}
+
+function parseZipArchive(buf: Buffer): Map<string, ParsedZipEntry> {
+  let directory;
+  try {
+    directory = readZipDirectory(buf, { maxEntries: MAX_ZIP_ENTRIES });
+  } catch (err) {
+    if (err instanceof ZipReadError) {
+      throw mapZipReadErrorToBackupError(err, buf);
     }
-    throw new WorkspaceBackupError(
-      400,
-      'INVALID_ARCHIVE',
-      'Selected file is not a valid .hi0backup archive.',
-    );
-  }
-
-  const totalEntries = buf.readUInt16LE(eocdOffset + 10);
-  const centralDirSize = buf.readUInt32LE(eocdOffset + 12);
-  const centralDirOffset = buf.readUInt32LE(eocdOffset + 16);
-
-  if (totalEntries > MAX_ZIP_ENTRIES) {
-    throw new WorkspaceBackupError(
-      400,
-      'ARCHIVE_TOO_MANY_ENTRIES',
-      `Backup archive contains too many files (${totalEntries}).`,
-    );
-  }
-  if (centralDirOffset + centralDirSize > eocdOffset) {
-    throw new WorkspaceBackupError(
-      400,
-      'CORRUPTED_ARCHIVE',
-      'Backup archive directory table is truncated or corrupted.',
-    );
+    throw err;
   }
 
   const entries = new Map<string, ParsedZipEntry>();
-  let cursor = centralDirOffset;
-  let totalUncompressed = 0;
-  let actualUncompressed = 0;
+  const budget: ZipExtractBudget = { remainingBytes: MAX_UNCOMPRESSED_TOTAL_BYTES };
+  let totalDeclaredUncompressed = 0;
 
-  for (let i = 0; i < totalEntries; i += 1) {
-    if (cursor + 46 > centralDirOffset + centralDirSize) {
-      throw new WorkspaceBackupError(
-        400,
-        'CORRUPTED_ARCHIVE',
-        'Backup archive central directory is truncated.',
-      );
-    }
-    if (buf.readUInt32LE(cursor) !== 0x02014b50) {
-      throw new WorkspaceBackupError(
-        400,
-        'CORRUPTED_ARCHIVE',
-        'Backup archive central directory signature is invalid.',
-      );
-    }
-
-    const versionMadeBy = buf.readUInt16LE(cursor + 4);
-    const method = buf.readUInt16LE(cursor + 10);
-    const expectedCrc = buf.readUInt32LE(cursor + 16);
-    const compSize = buf.readUInt32LE(cursor + 20);
-    const uncompSize = buf.readUInt32LE(cursor + 24);
-    const nameLen = buf.readUInt16LE(cursor + 28);
-    const extraLen = buf.readUInt16LE(cursor + 30);
-    const commentLen = buf.readUInt16LE(cursor + 32);
-    const externalAttr = buf.readUInt32LE(cursor + 38);
-    const localOffset = buf.readUInt32LE(cursor + 42);
-
-    const nameStart = cursor + 46;
-    const nameEnd = nameStart + nameLen;
-    if (nameEnd + extraLen + commentLen > centralDirOffset + centralDirSize) {
-      throw new WorkspaceBackupError(
-        400,
-        'CORRUPTED_ARCHIVE',
-        'Backup archive entry header exceeds directory bounds.',
-      );
-    }
-    const rawName = buf.subarray(nameStart, nameEnd).toString('utf8');
-    cursor = nameEnd + extraLen + commentLen;
-
-    // Reject Unix symbolic-link entries inside ZIP archives
-    const hostSystem = versionMadeBy >>> 8;
-    const unixFileType = (externalAttr >>> 16) & 0o170000;
-    if (hostSystem === 3 && unixFileType === 0o120000) {
-      throw new WorkspaceBackupError(
-        400,
-        'FORBIDDEN_SYMLINK',
-        `Backup archive must not contain symbolic links: ${rawName}`,
-      );
-    }
-
+  for (const entry of directory.entries) {
     // Skip explicit directory entries
-    if (rawName.endsWith('/')) continue;
+    if (entry.rawName.endsWith('/')) continue;
 
-    const normalizedName = normalizeArchiveEntryPath(rawName);
+    const normalizedName = normalizeArchiveEntryPath(entry.rawName);
     if (!normalizedName) {
       throw new WorkspaceBackupError(
         400,
         'INVALID_ENTRY_PATH',
-        `Backup archive contains an unsafe file path: ${rawName}`,
+        `Backup archive contains an unsafe file path: ${entry.rawName}`,
       );
     }
     if (entries.has(normalizedName)) {
@@ -297,8 +265,8 @@ function parseZipArchive(buf: Buffer): Map<string, ParsedZipEntry> {
       );
     }
 
-    totalUncompressed += uncompSize;
-    if (totalUncompressed > MAX_UNCOMPRESSED_TOTAL_BYTES) {
+    totalDeclaredUncompressed += entry.uncompressedSize;
+    if (totalDeclaredUncompressed > MAX_UNCOMPRESSED_TOTAL_BYTES) {
       throw new WorkspaceBackupError(
         400,
         'ARCHIVE_TOO_LARGE',
@@ -306,85 +274,14 @@ function parseZipArchive(buf: Buffer): Map<string, ParsedZipEntry> {
       );
     }
 
-    if (localOffset + 30 > centralDirOffset || buf.readUInt32LE(localOffset) !== 0x04034b50) {
-      throw new WorkspaceBackupError(
-        400,
-        'CORRUPTED_ARCHIVE',
-        `Backup archive local file header is invalid for ${normalizedName}.`,
-      );
-    }
-    const localNameLen = buf.readUInt16LE(localOffset + 26);
-    const localExtraLen = buf.readUInt16LE(localOffset + 28);
-    const dataStart = localOffset + 30 + localNameLen + localExtraLen;
-    const dataEnd = dataStart + compSize;
-    if (dataEnd > centralDirOffset) {
-      throw new WorkspaceBackupError(
-        400,
-        'CORRUPTED_ARCHIVE',
-        `Backup archive payload is truncated for ${normalizedName}.`,
-      );
-    }
-
-    const remainingBudget = MAX_UNCOMPRESSED_TOTAL_BYTES - actualUncompressed;
-    if (remainingBudget < 0) {
-      throw new WorkspaceBackupError(
-        400,
-        'ARCHIVE_TOO_LARGE',
-        'Backup archive uncompressed size exceeds safety limit.',
-      );
-    }
-    const maxEntryInflateBytes = Math.min(uncompSize + 1, remainingBudget + 1);
-    const compressed = buf.subarray(dataStart, dataEnd);
     let data: Buffer;
-    if (method === 0) {
-      if (compressed.length > remainingBudget) {
-        throw new WorkspaceBackupError(
-          400,
-          'ARCHIVE_TOO_LARGE',
-          'Backup archive uncompressed size exceeds safety limit.',
-        );
+    try {
+      data = extractZipEntry(buf, entry, { budget });
+    } catch (err) {
+      if (err instanceof ZipReadError) {
+        throw mapZipReadErrorToBackupError(err, buf);
       }
-      data = Buffer.from(compressed);
-    } else if (method === 8) {
-      try {
-        data = inflateRawSync(compressed, { maxOutputLength: maxEntryInflateBytes });
-      } catch {
-        throw new WorkspaceBackupError(
-          400,
-          'CORRUPTED_ARCHIVE',
-          `Failed to decompress ${normalizedName} from backup archive.`,
-        );
-      }
-    } else {
-      throw new WorkspaceBackupError(
-        400,
-        'UNSUPPORTED_COMPRESSION',
-        `Unsupported compression method (${method}) for ${normalizedName}.`,
-      );
-    }
-
-    actualUncompressed += data.length;
-    if (actualUncompressed > MAX_UNCOMPRESSED_TOTAL_BYTES) {
-      throw new WorkspaceBackupError(
-        400,
-        'ARCHIVE_TOO_LARGE',
-        'Backup archive uncompressed size exceeds safety limit.',
-      );
-    }
-
-    if (data.length !== uncompSize) {
-      throw new WorkspaceBackupError(
-        400,
-        'CORRUPTED_ARCHIVE',
-        `Decompressed size mismatch for ${normalizedName}.`,
-      );
-    }
-    if (crc32(data) !== expectedCrc) {
-      throw new WorkspaceBackupError(
-        400,
-        'CHECKSUM_MISMATCH',
-        `CRC checksum verification failed for ${normalizedName}.`,
-      );
+      throw err;
     }
 
     entries.set(normalizedName, { name: normalizedName, data });

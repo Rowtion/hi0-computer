@@ -408,6 +408,57 @@ test('inspect and restore reject diagnostic support bundles and corrupted archiv
   }
 });
 
+test('inspect and restore reject encrypted entries and ZIP64 sentinels in backup archives', async () => {
+  const harness = createWorkspaceHarness('zip-security', { language: 'en' });
+  try {
+    const exported = exportWorkspaceBackupArchive(harness.deps);
+
+    // Locate EOCD in valid exported archive
+    let eocdOffset = -1;
+    for (let pos = exported.archive.length - 22; pos >= 0; pos -= 1) {
+      if (exported.archive.readUInt32LE(pos) === 0x06054b50) {
+        const commentLen = exported.archive.readUInt16LE(pos + 20);
+        if (pos + 22 + commentLen === exported.archive.length) {
+          eocdOffset = pos;
+          break;
+        }
+      }
+    }
+    assert.ok(eocdOffset >= 0, 'Expected valid EOCD in exported archive');
+    const cdOffset = exported.archive.readUInt32LE(eocdOffset + 16);
+
+    // 1. Encrypted entry flag (bit 0 in central directory general purpose bit flag at offset +8)
+    const encryptedArchive = Buffer.from(exported.archive);
+    encryptedArchive.writeUInt16LE(encryptedArchive.readUInt16LE(cdOffset + 8) | 0x1, cdOffset + 8);
+    assert.throws(
+      () => inspectWorkspaceBackupArchive(encryptedArchive),
+      (err: unknown) => err instanceof WorkspaceBackupError && err.code === 'INVALID_ARCHIVE',
+    );
+    await assert.rejects(
+      () => restoreWorkspaceBackupArchive(encryptedArchive, harness.deps),
+      (err: unknown) => err instanceof WorkspaceBackupError && err.code === 'INVALID_ARCHIVE',
+    );
+
+    // 2. ZIP64 sentinel in EOCD totalEntries (0xffff)
+    const zip64EocdArchive = Buffer.from(exported.archive);
+    zip64EocdArchive.writeUInt16LE(0xffff, eocdOffset + 10);
+    assert.throws(
+      () => inspectWorkspaceBackupArchive(zip64EocdArchive),
+      (err: unknown) => err instanceof WorkspaceBackupError && err.code === 'INVALID_ARCHIVE',
+    );
+
+    // 3. ZIP64 sentinel in central directory entry uncompressedSize (0xffffffff at offset +24)
+    const zip64EntryArchive = Buffer.from(exported.archive);
+    zip64EntryArchive.writeUInt32LE(0xffffffff, cdOffset + 24);
+    assert.throws(
+      () => inspectWorkspaceBackupArchive(zip64EntryArchive),
+      (err: unknown) => err instanceof WorkspaceBackupError && err.code === 'INVALID_ARCHIVE',
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});
+
 test('restore rolls back SQLite, memories, and preferences automatically when a mid-restore write fails', async () => {
   const src = createWorkspaceHarness('rb-src', { language: 'zh-Hans' });
   const dest = createWorkspaceHarness('rb-dest', { language: 'en' });

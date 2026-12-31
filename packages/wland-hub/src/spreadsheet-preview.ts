@@ -1,7 +1,13 @@
 import { extname } from 'node:path';
-import { inflateRawSync } from 'node:zlib';
 import { resolveSafeSpacePath, safeReadFileNoFollow, type LinkedHostFolder } from './space-config.js';
 import { normalizeSpaceRelPath } from './space-fs.js';
+import {
+  extractZipEntry,
+  readZipDirectory,
+  ZipReadError,
+  type ZipDirectoryEntry,
+  type ZipExtractBudget,
+} from './zip-reader.js';
 
 const MAX_SPREADSHEET_FILE_BYTES = 12 * 1024 * 1024;
 const MAX_ZIP_ENTRIES = 512;
@@ -42,15 +48,6 @@ export type ReadSpaceSpreadsheetResult =
       limitBytes?: number;
       error: string;
     };
-
-interface ZipEntryMeta {
-  name: string;
-  compressionMethod: number;
-  compressedSize: number;
-  uncompressedSize: number;
-  localHeaderOffset: number;
-  flags: number;
-}
 
 interface ParsedStyles {
   xfNumFmtIds: number[];
@@ -94,133 +91,15 @@ function normalizeZipEntryName(raw: string): string {
   return raw.replace(/\\/g, '/').replace(/^\/+/, '');
 }
 
-function readZipCentralDirectory(buf: Buffer): Map<string, ZipEntryMeta> {
-  if (buf.length < 22) {
-    throw new Error('INVALID_ZIP');
-  }
-
-  // Locate End of Central Directory (EOCD) signature 0x06054b50
-  const minOffset = Math.max(0, buf.length - 22 - 65535);
-  let eocdOffset = -1;
-  for (let pos = buf.length - 22; pos >= minOffset; pos -= 1) {
-    if (
-      buf[pos] === 0x50 &&
-      buf[pos + 1] === 0x4b &&
-      buf[pos + 2] === 0x05 &&
-      buf[pos + 3] === 0x06
-    ) {
-      const commentLen = buf.readUInt16LE(pos + 20);
-      if (pos + 22 + commentLen === buf.length) {
-        eocdOffset = pos;
-        break;
-      }
-    }
-  }
-  if (eocdOffset < 0) {
-    throw new Error('INVALID_ZIP');
-  }
-
-  const totalEntries = buf.readUInt16LE(eocdOffset + 10);
-  const cdSize = buf.readUInt32LE(eocdOffset + 12);
-  const cdOffset = buf.readUInt32LE(eocdOffset + 16);
-  if (
-    totalEntries === 0xffff ||
-    cdSize === 0xffffffff ||
-    cdOffset === 0xffffffff ||
-    cdOffset + cdSize > eocdOffset
-  ) {
-    throw new Error('INVALID_ZIP');
-  }
-  if (totalEntries > MAX_ZIP_ENTRIES) {
-    throw new Error('ZIP_TOO_MANY_ENTRIES');
-  }
-
-  const entries = new Map<string, ZipEntryMeta>();
-  let cursor = cdOffset;
-  for (let i = 0; i < totalEntries; i += 1) {
-    if (cursor + 46 > cdOffset + cdSize) {
-      throw new Error('INVALID_ZIP');
-    }
-    const sig = buf.readUInt32LE(cursor);
-    if (sig !== 0x02014b50) {
-      throw new Error('INVALID_ZIP');
-    }
-    const flags = buf.readUInt16LE(cursor + 8);
-    const compressionMethod = buf.readUInt16LE(cursor + 10);
-    const compressedSize = buf.readUInt32LE(cursor + 20);
-    const uncompressedSize = buf.readUInt32LE(cursor + 24);
-    const nameLen = buf.readUInt16LE(cursor + 28);
-    const extraLen = buf.readUInt16LE(cursor + 30);
-    const commentLen = buf.readUInt16LE(cursor + 32);
-    const localHeaderOffset = buf.readUInt32LE(cursor + 42);
-
-    const nameEnd = cursor + 46 + nameLen;
-    if (nameEnd + extraLen + commentLen > cdOffset + cdSize) {
-      throw new Error('INVALID_ZIP');
-    }
-    const rawName = buf.subarray(cursor + 46, nameEnd).toString('utf8');
-    const name = normalizeZipEntryName(rawName);
-    if (name && !name.includes('..')) {
-      entries.set(name.toLowerCase(), {
-        name,
-        compressionMethod,
-        compressedSize,
-        uncompressedSize,
-        localHeaderOffset,
-        flags,
-      });
-    }
-    cursor = nameEnd + extraLen + commentLen;
-  }
-
-  return entries;
-}
-
-function extractZipEntryText(
+function readZipEntryText(
   buf: Buffer,
-  entry: ZipEntryMeta,
-  budget: { remainingBytes: number },
+  entry: ZipDirectoryEntry,
+  budget: ZipExtractBudget,
 ): string {
-  if ((entry.flags & 0x1) !== 0) {
-    throw new Error('ENCRYPTED_ZIP');
-  }
-  if (entry.uncompressedSize > MAX_XML_ENTRY_BYTES || entry.uncompressedSize > budget.remainingBytes) {
-    throw new Error('ZIP_ENTRY_TOO_LARGE');
-  }
-  const offset = entry.localHeaderOffset;
-  if (offset + 30 > buf.length || buf.readUInt32LE(offset) !== 0x04034b50) {
-    throw new Error('INVALID_ZIP');
-  }
-  const localNameLen = buf.readUInt16LE(offset + 26);
-  const localExtraLen = buf.readUInt16LE(offset + 28);
-  const dataStart = offset + 30 + localNameLen + localExtraLen;
-  const dataEnd = dataStart + entry.compressedSize;
-  if (dataEnd > buf.length) {
-    throw new Error('INVALID_ZIP');
-  }
-  const slice = buf.subarray(dataStart, dataEnd);
-  let out: Buffer;
-  if (entry.compressionMethod === 0) {
-    if (slice.length > MAX_XML_ENTRY_BYTES || slice.length > budget.remainingBytes) {
-      throw new Error('ZIP_ENTRY_TOO_LARGE');
-    }
-    out = slice;
-  } else if (entry.compressionMethod === 8) {
-    const cap = Math.min(MAX_XML_ENTRY_BYTES, budget.remainingBytes);
-    try {
-      out = inflateRawSync(slice, { maxOutputLength: cap });
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === 'ERR_BUFFER_TOO_LARGE') {
-        throw new Error('ZIP_ENTRY_TOO_LARGE');
-      }
-      throw new Error('INVALID_ZIP');
-    }
-  } else {
-    throw new Error('UNSUPPORTED_COMPRESSION');
-  }
-  budget.remainingBytes -= out.length;
-  return out.toString('utf8');
+  return extractZipEntry(buf, entry, {
+    maxEntryBytes: MAX_XML_ENTRY_BYTES,
+    budget,
+  }).toString('utf8');
 }
 
 const XML_ATTR_RE_CACHE = new Map<string, RegExp>();
@@ -564,13 +443,13 @@ function resolveWorkbookTarget(target: string): string {
 
 function discoverSheets(
   buf: Buffer,
-  entries: Map<string, ZipEntryMeta>,
-  budget: { remainingBytes: number },
-): Array<{ name: string; entry: ZipEntryMeta }> {
+  entries: Map<string, ZipDirectoryEntry>,
+  budget: ZipExtractBudget,
+): Array<{ name: string; entry: ZipDirectoryEntry }> {
   const relMap = new Map<string, string>();
   const relsEntry = entries.get('xl/_rels/workbook.xml.rels');
   if (relsEntry) {
-    const relsXml = extractZipEntryText(buf, relsEntry, budget);
+    const relsXml = readZipEntryText(buf, relsEntry, budget);
     REL_RE.lastIndex = 0;
     let rm: RegExpExecArray | null;
     while ((rm = REL_RE.exec(relsXml)) !== null) {
@@ -583,10 +462,10 @@ function discoverSheets(
     }
   }
 
-  const sheets: Array<{ name: string; entry: ZipEntryMeta }> = [];
+  const sheets: Array<{ name: string; entry: ZipDirectoryEntry }> = [];
   const wbEntry = entries.get('xl/workbook.xml');
   if (wbEntry) {
-    const wbXml = extractZipEntryText(buf, wbEntry, budget);
+    const wbXml = readZipEntryText(buf, wbEntry, budget);
     SHEET_RE.lastIndex = 0;
     let sm: RegExpExecArray | null;
     while ((sm = SHEET_RE.exec(wbXml)) !== null) {
@@ -749,19 +628,26 @@ function parseWorksheetXml(
 }
 
 export function parseXlsxBuffer(buf: Buffer): SpreadsheetSheetPreview[] {
-  const entries = readZipCentralDirectory(buf);
-  const budget = { remainingBytes: MAX_TOTAL_INFLATED_BYTES };
+  const directory = readZipDirectory(buf, { maxEntries: MAX_ZIP_ENTRIES });
+  const entries = new Map<string, ZipDirectoryEntry>();
+  for (const entry of directory.entries) {
+    const name = normalizeZipEntryName(entry.rawName);
+    if (name && !name.includes('..')) {
+      entries.set(name.toLowerCase(), entry);
+    }
+  }
+  const budget: ZipExtractBudget = { remainingBytes: MAX_TOTAL_INFLATED_BYTES };
 
   let sharedStrings: string[] = [];
   const sstEntry = entries.get('xl/sharedstrings.xml');
   if (sstEntry) {
-    sharedStrings = parseSharedStrings(extractZipEntryText(buf, sstEntry, budget));
+    sharedStrings = parseSharedStrings(readZipEntryText(buf, sstEntry, budget));
   }
 
   let styles: ParsedStyles = { xfNumFmtIds: [], customNumFmts: new Map() };
   const stylesEntry = entries.get('xl/styles.xml');
   if (stylesEntry) {
-    styles = parseStyles(extractZipEntryText(buf, stylesEntry, budget));
+    styles = parseStyles(readZipEntryText(buf, stylesEntry, budget));
   }
 
   const discovered = discoverSheets(buf, entries, budget);
@@ -770,7 +656,7 @@ export function parseXlsxBuffer(buf: Buffer): SpreadsheetSheetPreview[] {
   }
 
   return discovered.map(({ name, entry }) =>
-    parseWorksheetXml(name, extractZipEntryText(buf, entry, budget), sharedStrings, styles),
+    parseWorksheetXml(name, readZipEntryText(buf, entry, budget), sharedStrings, styles),
   );
 }
 
@@ -828,24 +714,29 @@ export function readSafeSpaceSpreadsheet(
         sheets,
       };
     } catch (parseErr) {
-      const code = (parseErr as Error).message;
-      if (code === 'ENCRYPTED_ZIP') {
-        return {
-          ok: false,
-          status: 422,
-          code: 'ENCRYPTED_FILE',
-          size: st.size,
-          error: 'Encrypted spreadsheets cannot be previewed',
-        };
-      }
-      if (code === 'ZIP_ENTRY_TOO_LARGE' || code === 'ZIP_TOO_MANY_ENTRIES') {
-        return {
-          ok: false,
-          status: 413,
-          code: 'FILE_TOO_LARGE',
-          size: st.size,
-          error: 'Spreadsheet is too large to preview safely',
-        };
+      if (parseErr instanceof ZipReadError) {
+        if (parseErr.code === 'ENCRYPTED_ENTRY') {
+          return {
+            ok: false,
+            status: 422,
+            code: 'ENCRYPTED_FILE',
+            size: st.size,
+            error: 'Encrypted spreadsheets cannot be previewed',
+          };
+        }
+        if (
+          parseErr.code === 'ENTRY_TOO_LARGE' ||
+          parseErr.code === 'TOTAL_SIZE_EXCEEDED' ||
+          parseErr.code === 'TOO_MANY_ENTRIES'
+        ) {
+          return {
+            ok: false,
+            status: 413,
+            code: 'FILE_TOO_LARGE',
+            size: st.size,
+            error: 'Spreadsheet is too large to preview safely',
+          };
+        }
       }
       return {
         ok: false,
