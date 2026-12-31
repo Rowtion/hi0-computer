@@ -17,15 +17,15 @@ test('normalizeFusionCorner defaults to bottom-right and accepts all four corner
   assert.equal(normalizeFusionCorner('bottom-right'), 'bottom-right');
 });
 
-test('normalizeFusionPanelTab defaults to chat and normalizes known tabs', () => {
-  assert.equal(normalizeFusionPanelTab(undefined), 'chat');
-  assert.equal(normalizeFusionPanelTab('unknown'), 'chat');
-  assert.equal(normalizeFusionPanelTab(' ARTIFACTS '), 'artifacts');
-  assert.equal(normalizeFusionPanelTab('workshop'), 'workshop');
-  assert.equal(normalizeFusionPanelTab('SETTINGS'), 'settings');
+test('normalizeFusionPanelTab defaults to works (Assets Home) and supports chat', () => {
+  assert.equal(normalizeFusionPanelTab(undefined), 'works');
+  assert.equal(normalizeFusionPanelTab('unknown'), 'works');
+  assert.equal(normalizeFusionPanelTab(' ARTIFACTS '), 'works');
+  assert.equal(normalizeFusionPanelTab('works'), 'works');
+  assert.equal(normalizeFusionPanelTab(' CHAT '), 'chat');
 });
 
-test('resolveFusionRoute parses orb, browser, wayland, and panel routes cleanly', () => {
+test('resolveFusionRoute parses orb, browser, wayland, panel, and dedicated settings routes', () => {
   assert.equal(resolveFusionRoute(''), null);
   assert.equal(resolveFusionRoute('?artifact=abc'), null);
   assert.equal(resolveFusionRoute('?fusion=invalid'), null);
@@ -47,10 +47,13 @@ test('resolveFusionRoute parses orb, browser, wayland, and panel routes cleanly'
   });
   assert.deepEqual(resolveFusionRoute('?fusion=panel'), {
     mode: 'panel',
+    tab: 'works',
+  });
+  assert.deepEqual(resolveFusionRoute('?fusion=panel&tab=chat'), {
+    mode: 'panel',
     tab: 'chat',
   });
-  assert.deepEqual(resolveFusionRoute('?fusion=panel&tab=settings'), {
-    mode: 'panel',
-    tab: 'settings',
+  assert.deepEqual(resolveFusionRoute('?fusion=settings'), {
+    mode: 'settings',
   });
 });

@@ -38,9 +38,13 @@ test('Native Fusion views reuse real Space Console components with zero parallel
 
   const panelSrc = readRepoFile('apps/space-console/src/fusion/FusionPanelApp.tsx');
   assert.match(panelSrc, /Hi0ImPanel/);
-  assert.match(panelSrc, /ArtifactsLibraryWindow/);
-  assert.match(panelSrc, /SettingsModal/);
-  assert.match(panelSrc, /hidePanel/);
+  assert.match(panelSrc, /buildAuthenticatedArtifactThumbUrl/);
+  assert.match(panelSrc, /openSettingsWindow/);
+  assert.doesNotMatch(panelSrc, /SettingsModal/, 'Settings must open in its own dedicated native window, never nested in Home');
+
+  const settingsSrc = readRepoFile('apps/space-console/src/fusion/FusionSettingsApp.tsx');
+  assert.match(settingsSrc, /SettingsModal/);
+  assert.match(settingsSrc, /closeOrHideWindow\('settings'\)/);
 
   const viewerSrc = readRepoFile('apps/space-console/src/artifacts/StandaloneArtifactViewer.tsx');
   assert.match(viewerSrc, /nativeWindow/);
@@ -128,6 +132,8 @@ test('main.tsx routes ?fusion=* into Native Fusion while preserving classic desk
   assert.match(mainTsx, /FusionBrowserApp/);
   assert.match(mainTsx, /FusionWaylandApp/);
   assert.match(mainTsx, /FusionPanelApp/);
+  assert.match(mainTsx, /FusionSettingsApp/);
   assert.equal(resolveFusionRoute(''), null);
   assert.equal(resolveFusionRoute('?fusion=orb')?.mode, 'orb');
+  assert.equal(resolveFusionRoute('?fusion=settings')?.mode, 'settings');
 });

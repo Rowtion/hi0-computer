@@ -2,56 +2,65 @@ import './fusion-shell.css';
 import type { FusionPanelTab } from '@hi0/protocol';
 import { normalizeFusionPanelTab } from '@hi0/protocol';
 import {
+  ArrowUp,
+  ArrowUpRight,
   FolderOpen,
   Globe,
   Layers,
   MessageSquare,
   Monitor,
+  Plus,
+  Search,
   Settings,
   Square,
   Terminal,
-  Wrench,
 } from 'lucide-react';
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useI18n } from '../i18n';
 import { hubMutate } from '../lib/hub-mutation';
-import { useDocumentTheme } from '../lib/use-document-theme';
 import { openInFinder } from '../settings/space-types';
 import { useHubStatusAppSlice, useHubStatusPollingLifecycle } from '../stores/hub-status-store';
-import { useArtifactsListState } from '../artifacts/artifacts-list-store';
-import type { ArtifactSummaryItem } from '../artifacts/artifacts-list-store';
+import {
+  buildAuthenticatedArtifactThumbUrl,
+  useArtifactsListState,
+  type ArtifactSummaryItem,
+} from '../artifacts/artifacts-list-store';
+import { Hi0ComputerMark } from '../components/Hi0BootLogo';
 import {
   useManagedAgentActions,
   useManagedAgentShell,
   useManagedSessionStreaming,
 } from '../managed-agent/useManagedAgent';
-import { Button, ChromeButton } from '../ui';
+import { Button, ChromeButton, IconButton, Input } from '../ui';
 
 const LazyHi0ImPanel = lazy(() =>
   import('../managed-agent/Hi0ImPanel').then((m) => ({ default: m.Hi0ImPanel })),
-);
-const LazyArtifactsLibraryWindow = lazy(() =>
-  import('../artifacts/ArtifactsLibraryWindow').then((m) => ({
-    default: m.ArtifactsLibraryWindow,
-  })),
-);
-const LazySettingsModal = lazy(() =>
-  import('../settings/SettingsModal').then((m) => ({ default: m.SettingsModal })),
 );
 
 interface FusionPanelAppProps {
   initialTab: FusionPanelTab;
 }
 
+function formatShortAge(ts: number): string {
+  if (!Number.isFinite(ts) || ts <= 0) return '';
+  const diffMin = Math.max(0, Math.floor((Date.now() - ts) / 60_000));
+  if (diffMin < 1) return '· now';
+  if (diffMin < 60) return `· ${diffMin}m`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `· ${diffHr}h`;
+  const d = new Date(ts);
+  return `· ${d.getMonth() + 1}/${d.getDate()}`;
+}
+
 /**
- * Layer 3 of Hi0 Native Fusion (`/?fusion=panel`).
- * On-demand MD3 frosted-glass Spotlight-style panel uniting real Chat/Tasks (`Hi0ImPanel`),
- * real Artifacts Library (`ArtifactsLibraryWindow`), Workshop launchers, and real `SettingsModal`.
- * Esc dismisses cleanly; mac-shell automatically unloads the hidden WKWebView after grace period.
+ * Standalone Native Fusion Home Window (`/?fusion=panel`).
+ * Clean macOS Finder/Linear-style native two-column layout:
+ * - Translucent frosted left sidebar (Works / Chat + quiet Workshop launchers + Settings ⌘,).
+ * - Full-bleed right canvas defaulting to the Works & Active Tasks Gallery (no chat-clone look,
+ *   no 4-tab Spotlight clutter, and ZERO nested SystemWindow modals!).
  */
 export function FusionPanelApp({ initialTab }: FusionPanelAppProps) {
   const { t } = useI18n();
-  const docTheme = useDocumentTheme();
   useHubStatusPollingLifecycle(true);
   const hubStatus = useHubStatusAppSlice();
   const managed = useManagedAgentShell(true);
@@ -59,15 +68,30 @@ export function FusionPanelApp({ initialTab }: FusionPanelAppProps) {
   const artifactsState = useArtifactsListState();
 
   const [activeTab, setActiveTab] = useState<FusionPanelTab>(initialTab);
-  const [themePref, setThemePref] = useState<'light' | 'dark' | 'system'>(() => {
-    try {
-      const saved = window.localStorage.getItem('hi0.theme');
-      if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
-    } catch {
-      // Ignore storage error
-    }
-    return 'system';
-  });
+  const [searchQuery, setSearchQuery] = useState('');
+  const [heroPrompt, setHeroPrompt] = useState('');
+  const [focusChatSeq, setFocusChatSeq] = useState(0);
+  const [loadedThumbIds, setLoadedThumbIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [failedThumbIds, setFailedThumbIds] = useState<ReadonlySet<string>>(() => new Set());
+  const heroInputRef = useRef<HTMLInputElement | null>(null);
+
+  const markThumbLoaded = useCallback((id: string) => {
+    setLoadedThumbIds((prev) => {
+      if (prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+  }, []);
+
+  const markThumbFailed = useCallback((id: string) => {
+    setFailedThumbIds((prev) => {
+      if (prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+  }, []);
 
   const activeSession =
     managed.selectedSession ??
@@ -79,8 +103,26 @@ export function FusionPanelApp({ initialTab }: FusionPanelAppProps) {
     [managed.sessions],
   );
 
-  // Sync tab selection from native shell commands & dismiss cleanly on Esc
+  const filteredArtifacts = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return artifactsState.items;
+    return artifactsState.items.filter(
+      (item) =>
+        item.title.toLowerCase().includes(q) ||
+        (item.folder && item.folder.toLowerCase().includes(q)),
+    );
+  }, [artifactsState.items, searchQuery]);
+
+  const openDedicatedSettings = useCallback(() => {
+    if (window.hi0Native?.fusion) {
+      window.hi0Native.fusion.openSettingsWindow();
+      return;
+    }
+    window.open('/?fusion=settings', '_blank', 'noopener');
+  }, []);
+
   useEffect(() => {
+    document.title = '✦ Hi0';
     const onNativeCommand = (ev: Event) => {
       const detail = (ev as CustomEvent<{ command?: string; tab?: string }>).detail;
       if (detail?.command === 'set-panel-tab' && detail.tab) {
@@ -88,9 +130,9 @@ export function FusionPanelApp({ initialTab }: FusionPanelAppProps) {
       }
     };
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key === ',') {
         ev.preventDefault();
-        window.hi0Native?.fusion?.hidePanel();
+        openDedicatedSettings();
       }
     };
     window.addEventListener('hi0-fusion-command', onNativeCommand);
@@ -99,7 +141,7 @@ export function FusionPanelApp({ initialTab }: FusionPanelAppProps) {
       window.removeEventListener('hi0-fusion-command', onNativeCommand);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, []);
+  }, [openDedicatedSettings]);
 
   const openArtifactWindow = useCallback((artifact: ArtifactSummaryItem) => {
     const urlPath = `/?artifact=${encodeURIComponent(artifact.id)}&nativeWindow=1`;
@@ -112,7 +154,6 @@ export function FusionPanelApp({ initialTab }: FusionPanelAppProps) {
         width: 1120,
         height: 760,
       });
-      window.hi0Native.fusion.hidePanel();
       return;
     }
     window.open(urlPath, '_blank', 'noopener');
@@ -123,16 +164,15 @@ export function FusionPanelApp({ initialTab }: FusionPanelAppProps) {
       window.hi0Native.fusion.openWindow({
         kind: 'browser',
         windowId: 'browser',
-        title: t('fusion.browser.title'),
+        title: '',
         urlPath: '/?fusion=browser',
         width: 1220,
         height: 820,
       });
-      window.hi0Native.fusion.hidePanel();
       return;
     }
     window.open('/?fusion=browser', '_blank', 'noopener');
-  }, [t]);
+  }, []);
 
   const openTerminalWindow = useCallback(async () => {
     await hubMutate('/api/apps/launch', { method: 'POST', json: { app: 'foot' } });
@@ -145,7 +185,6 @@ export function FusionPanelApp({ initialTab }: FusionPanelAppProps) {
         width: 980,
         height: 660,
       });
-      window.hi0Native.fusion.hidePanel();
       return;
     }
     window.open('/?fusion=wayland&surface=foot', '_blank', 'noopener');
@@ -154,211 +193,371 @@ export function FusionPanelApp({ initialTab }: FusionPanelAppProps) {
   const handleOpenSpaceFinder = useCallback(async () => {
     const opened = await openInFinder();
     if (!opened) {
-      setActiveTab('workshop');
+      setActiveTab('works');
     }
   }, []);
 
-  const applyTheme = useCallback((next: 'light' | 'dark') => {
-    document.documentElement.dataset.theme = next;
-    document.documentElement.dataset.hi0Theme = next;
-    document.documentElement.style.colorScheme = next;
-    window.hi0Native?.setTheme?.(next);
-  }, []);
+  const dispatchQuickPrompt = useCallback(
+    async (rawText: string) => {
+      const text = rawText.trim();
+      if (!text) return;
+      setHeroPrompt('');
+      setActiveTab('chat');
+      setFocusChatSeq((n) => n + 1);
+      await managedActions.sendPrompt(text, 'auto', {
+        sessionId: activeSession?.id ?? null,
+      });
+    },
+    [activeSession?.id, managedActions],
+  );
+
+  const handleHeroSubmit = useCallback(
+    async (ev: FormEvent) => {
+      ev.preventDefault();
+      await dispatchQuickPrompt(heroPrompt);
+    },
+    [dispatchQuickPrompt, heroPrompt],
+  );
+
+  const handleStartNewTask = useCallback(() => {
+    if (activeTab === 'works' && artifactsState.items.length === 0 && heroInputRef.current) {
+      heroInputRef.current.focus();
+      return;
+    }
+    setActiveTab('chat');
+    setFocusChatSeq((n) => n + 1);
+  }, [activeTab, artifactsState.items.length]);
+
+  const workshopReady = hubStatus.vmLifecycleState === 'running' || hubStatus.loaded;
 
   return (
-    <div className="hi0-fusion-panel" data-testid="fusion-panel-root">
-      <header className="hi0-fusion-panel__header">
-        <div className="hi0-fusion-panel__tabs" role="tablist">
-          {(
-            [
-              ['chat', MessageSquare, t('fusion.panel.tabChat')],
-              ['artifacts', Layers, t('fusion.panel.tabArtifacts')],
-              ['workshop', Wrench, t('fusion.panel.tabWorkshop')],
-              ['settings', Settings, t('fusion.panel.tabSettings')],
-            ] as const
-          ).map(([id, Icon, label]) => (
-            <ChromeButton
-              key={id}
-              role="tab"
-              aria-selected={activeTab === id}
-              data-active={activeTab === id ? 'true' : 'false'}
-              data-testid={`fusion-panel-tab-${id}`}
-              className="hi0-fusion-panel__tab"
-              onClick={() => setActiveTab(id)}
-            >
-              <Icon size={14} aria-hidden="true" />
-              <span>{label}</span>
-            </ChromeButton>
-          ))}
-        </div>
-        <span className="hi0-fusion-panel__esc">{t('fusion.panel.escClose')}</span>
-      </header>
+    <div className="hi0-fusion-home" data-testid="fusion-panel-root">
+      <aside className="hi0-fusion-sidebar" aria-label="Hi0">
+        <div
+          className="hi0-fusion-sidebar__drag-top"
+          onMouseDown={(ev) => {
+            if (ev.button === 0) window.hi0Native?.startWindowDrag?.();
+          }}
+        />
 
-      <div className="hi0-fusion-panel__body">
-        {activeTab === 'chat' ? (
-          <>
+        <nav className="hi0-fusion-sidebar__nav">
+          <ChromeButton
+            className="hi0-fusion-sidebar__item"
+            data-active={activeTab === 'works' ? 'true' : 'false'}
+            data-testid="fusion-panel-tab-works"
+            onClick={() => setActiveTab('works')}
+          >
+            <Layers size={15} strokeWidth={1.9} aria-hidden="true" />
+            <span className="hi0-fusion-sidebar__label">{t('fusion.panel.navWorks')}</span>
+            {artifactsState.items.length > 0 ? (
+              <span className="hi0-fusion-sidebar__count">{artifactsState.items.length}</span>
+            ) : null}
+          </ChromeButton>
+
+          <ChromeButton
+            className="hi0-fusion-sidebar__item"
+            data-active={activeTab === 'chat' ? 'true' : 'false'}
+            data-testid="fusion-panel-tab-chat"
+            onClick={() => {
+              setActiveTab('chat');
+              setFocusChatSeq((n) => n + 1);
+            }}
+          >
+            <MessageSquare size={15} strokeWidth={1.9} aria-hidden="true" />
+            <span className="hi0-fusion-sidebar__label">{t('fusion.panel.navChat')}</span>
             {runningSessions.length > 0 ? (
-              <div className="hi0-fusion-tasks-strip">
+              <span className="hi0-fusion-sidebar__live-dot" aria-hidden="true" />
+            ) : null}
+          </ChromeButton>
+        </nav>
+
+        <div className="hi0-fusion-sidebar__section-label">{t('fusion.panel.workshopSection')}</div>
+
+        <div className="hi0-fusion-sidebar__nav">
+          <ChromeButton className="hi0-fusion-sidebar__item" onClick={openBrowserWindow}>
+            <Globe size={15} strokeWidth={1.8} aria-hidden="true" />
+            <span className="hi0-fusion-sidebar__label">{t('fusion.panel.workshopBrowser')}</span>
+            <ArrowUpRight size={12} className="hi0-fusion-sidebar__ext" aria-hidden="true" />
+          </ChromeButton>
+
+          <ChromeButton
+            className="hi0-fusion-sidebar__item"
+            onClick={() => void openTerminalWindow()}
+          >
+            <Terminal size={15} strokeWidth={1.8} aria-hidden="true" />
+            <span className="hi0-fusion-sidebar__label">{t('fusion.panel.workshopTerminal')}</span>
+            <ArrowUpRight size={12} className="hi0-fusion-sidebar__ext" aria-hidden="true" />
+          </ChromeButton>
+
+          <ChromeButton
+            className="hi0-fusion-sidebar__item"
+            onClick={() => void handleOpenSpaceFinder()}
+          >
+            <FolderOpen size={15} strokeWidth={1.8} aria-hidden="true" />
+            <span className="hi0-fusion-sidebar__label">{t('fusion.panel.workshopFolder')}</span>
+          </ChromeButton>
+
+          <ChromeButton
+            className="hi0-fusion-sidebar__item"
+            onClick={() => {
+              if (window.hi0Native?.fusion) {
+                window.hi0Native.fusion.openClassicDesktop();
+              } else {
+                window.open('/', '_blank', 'noopener');
+              }
+            }}
+          >
+            <Monitor size={15} strokeWidth={1.8} aria-hidden="true" />
+            <span className="hi0-fusion-sidebar__label">{t('fusion.panel.workshopClassic')}</span>
+          </ChromeButton>
+        </div>
+
+        <div className="hi0-fusion-sidebar__footer">
+          <div className="hi0-fusion-sidebar__status">
+            <span
+              className="hi0-fusion-sidebar__status-dot"
+              data-ready={workshopReady ? 'true' : 'false'}
+            />
+            <span>
+              {workshopReady ? t('fusion.panel.runtimeReady') : t('fusion.panel.runtimeStarting')}
+            </span>
+          </div>
+          <ChromeButton
+            className="hi0-fusion-sidebar__item"
+            data-testid="fusion-panel-open-settings"
+            onClick={openDedicatedSettings}
+          >
+            <Settings size={15} strokeWidth={1.8} aria-hidden="true" />
+            <span className="hi0-fusion-sidebar__label">{t('fusion.panel.settings')}</span>
+            <span className="hi0-fusion-sidebar__kbd">⌘,</span>
+          </ChromeButton>
+        </div>
+      </aside>
+
+      <main className="hi0-fusion-main">
+        {activeTab === 'works' ? (
+          <>
+            <header
+              className="hi0-fusion-main__header"
+              onMouseDown={(ev) => {
+                if (ev.button === 0 && ev.target === ev.currentTarget) {
+                  window.hi0Native?.startWindowDrag?.();
+                }
+              }}
+            >
+              <h1 className="hi0-fusion-main__title">{t('fusion.panel.navWorks')}</h1>
+              <div className="hi0-fusion-main__actions">
+                {artifactsState.items.length > 0 ? (
+                  <div className="hi0-fusion-main__search">
+                    <Search size={13} className="hi0-fusion-main__search-icon" aria-hidden="true" />
+                    <Input
+                      label={t('fusion.panel.searchPlaceholder')}
+                      hideLabel
+                      className="hi0-fusion-main__search-input"
+                      value={searchQuery}
+                      onChange={(ev) => setSearchQuery(ev.target.value)}
+                      placeholder={t('fusion.panel.searchPlaceholder')}
+                    />
+                  </div>
+                ) : null}
+                <Button size="sm" variant="primary" onClick={handleStartNewTask}>
+                  <Plus size={13} aria-hidden="true" />
+                  <span>{t('fusion.panel.newTask')}</span>
+                </Button>
+              </div>
+            </header>
+
+            {runningSessions.length > 0 ? (
+              <div className="hi0-fusion-active-strip">
                 {runningSessions.map((sess) => (
-                  <div key={sess.id} className="hi0-fusion-task-item">
-                    <span>{sess.title || sess.id}</span>
+                  <div key={sess.id} className="hi0-fusion-active-pill">
+                    <span className="hi0-fusion-sidebar__live-dot" aria-hidden="true" />
+                    <span className="hi0-fusion-active-pill__title">{sess.title || sess.id}</span>
+                    <Button size="sm" variant="ghost" onClick={() => setActiveTab('chat')}>
+                      {t('fusion.panel.openChat')}
+                    </Button>
                     <Button
                       size="sm"
                       variant="ghost"
                       onClick={() => void managedActions.cancel(sess.id)}
                     >
-                      <Square size={11} aria-hidden="true" />
+                      <Square size={10} aria-hidden="true" />
                       <span>{t('fusion.panel.stopTask')}</span>
                     </Button>
                   </div>
                 ))}
               </div>
             ) : null}
-            <Suspense fallback={null}>
-              <LazyHi0ImPanel
-                configured={managed.configured}
-                session={activeSession}
-                streaming={activeStreaming}
-                sending={managed.sending}
-                lastError={managed.lastError}
-                onOpenArtifact={(artifactId, meta) => {
-                  openArtifactWindow({
-                    id: artifactId,
-                    title: meta?.title || artifactId,
-                    createdAt: Date.now(),
-                    updatedAt: Date.now(),
-                    latestVersion: 1,
-                    capabilities: [],
-                    previewUrl: meta?.previewUrl ?? null,
-                  });
-                }}
-                onSendPrompt={(text, mode, sid, images) =>
-                  managedActions.sendPrompt(text, mode, {
-                    sessionId: sid ?? activeSession?.id ?? null,
-                    images,
-                  })
-                }
-                onCancel={(sid) => managedActions.cancel(sid ?? activeSession?.id ?? null)}
-                onAnswerQuestion={(reqId, answers, action, sid) =>
-                  managedActions.answerQuestion(
-                    reqId,
-                    answers,
-                    action,
-                    sid ?? activeSession?.id ?? null,
-                  )
-                }
-                onOpenAgentSettings={() => setActiveTab('settings')}
-              />
-            </Suspense>
+
+            <div className="hi0-fusion-main__scroll">
+              {artifactsState.items.length === 0 ? (
+                <section className="hi0-fusion-empty-hero" data-testid="fusion-works-empty">
+                  <Hi0ComputerMark className="hi0-fusion-empty-hero__mark" aria-label="Hi0" />
+                  <h2 className="hi0-fusion-empty-hero__title">{t('fusion.panel.emptyTitle')}</h2>
+                  <p className="hi0-fusion-empty-hero__sub">{t('fusion.panel.emptySubtitle')}</p>
+
+                  <form
+                    className="hi0-fusion-empty-hero__form"
+                    onSubmit={(ev) => void handleHeroSubmit(ev)}
+                  >
+                    <div className="hi0-fusion-empty-hero__input-wrap">
+                      <Input
+                        ref={heroInputRef}
+                        label={t('fusion.panel.emptyPlaceholder')}
+                        hideLabel
+                        className="hi0-fusion-empty-hero__input"
+                        value={heroPrompt}
+                        onChange={(ev) => setHeroPrompt(ev.target.value)}
+                        placeholder={t('fusion.panel.emptyPlaceholder')}
+                      />
+                    </div>
+                    <IconButton
+                      size="sm"
+                      variant="primary"
+                      type="submit"
+                      aria-label={t('fusion.orb.quickPromptSend')}
+                      title={t('fusion.orb.quickPromptSend')}
+                    >
+                      <ArrowUp size={14} aria-hidden="true" />
+                    </IconButton>
+                  </form>
+
+                  <div className="hi0-fusion-starter-row">
+                    {(
+                      [
+                        t('fusion.panel.starterDashboard'),
+                        t('fusion.panel.starterGame'),
+                        t('fusion.panel.starterWorkspace'),
+                      ] as const
+                    ).map((promptText) => (
+                      <ChromeButton
+                        key={promptText}
+                        className="hi0-fusion-starter-chip"
+                        onClick={() => void dispatchQuickPrompt(promptText)}
+                      >
+                        <span>{promptText}</span>
+                      </ChromeButton>
+                    ))}
+                  </div>
+                </section>
+              ) : filteredArtifacts.length === 0 ? (
+                <div className="hi0-fusion-no-matches">{t('fusion.panel.noSearchMatches')}</div>
+              ) : (
+                <div className="hi0-fusion-works-grid" data-testid="fusion-works-grid">
+                  {filteredArtifacts.map((item) => {
+                    const thumbSrc = buildAuthenticatedArtifactThumbUrl(item);
+                    const showThumb = Boolean(thumbSrc) && !failedThumbIds.has(item.id);
+                    const isLoaded = loadedThumbIds.has(item.id);
+                    return (
+                      <ChromeButton
+                        key={item.id}
+                        className="hi0-fusion-work-card"
+                        onClick={() => openArtifactWindow(item)}
+                      >
+                        <div className="hi0-fusion-work-card__preview">
+                          <div className="hi0-fusion-work-card__placeholder">
+                            <span className="hi0-fusion-work-card__badge" aria-hidden="true">
+                              <Layers size={18} strokeWidth={1.7} />
+                            </span>
+                            <span className="hi0-fusion-work-card__placeholder-title">
+                              {item.title}
+                            </span>
+                          </div>
+                          {showThumb && thumbSrc ? (
+                            <img
+                              src={thumbSrc}
+                              alt=""
+                              loading="lazy"
+                              className="hi0-fusion-work-card__img"
+                              data-loaded={isLoaded ? 'true' : 'false'}
+                              onLoad={() => markThumbLoaded(item.id)}
+                              onError={() => markThumbFailed(item.id)}
+                            />
+                          ) : null}
+                        </div>
+                        <div className="hi0-fusion-work-card__meta">
+                          <span className="hi0-fusion-work-card__title">{item.title}</span>
+                          <span className="hi0-fusion-work-card__sub">
+                            v{item.latestVersion} {formatShortAge(item.updatedAt)}
+                          </span>
+                        </div>
+                      </ChromeButton>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </>
-        ) : null}
-
-        {activeTab === 'artifacts' ? (
-          <Suspense fallback={null}>
-            <LazyArtifactsLibraryWindow
-              open
-              artifacts={artifactsState.items}
-              status={artifactsState.status}
-              error={artifactsState.error}
-              onRetry={() => void artifactsState.retry()}
-              onClose={() => window.hi0Native?.fusion?.hidePanel()}
-              onOpenArtifact={openArtifactWindow}
-            />
-          </Suspense>
-        ) : null}
-
-        {activeTab === 'workshop' ? (
-          <div className="hi0-fusion-workshop-grid" data-testid="fusion-workshop-grid">
-            <ChromeButton className="hi0-fusion-workshop-card" onClick={openBrowserWindow}>
-              <span className="hi0-fusion-workshop-card__title">
-                <Globe size={16} aria-hidden="true" />
-                <span>{t('fusion.panel.workshopBrowser')}</span>
-              </span>
-              <span className="hi0-fusion-workshop-card__desc">
-                {t('fusion.panel.workshopBrowserDesc')}
-              </span>
-            </ChromeButton>
-
-            <ChromeButton
-              className="hi0-fusion-workshop-card"
-              onClick={() => void openTerminalWindow()}
-            >
-              <span className="hi0-fusion-workshop-card__title">
-                <Terminal size={16} aria-hidden="true" />
-                <span>{t('fusion.panel.workshopTerminal')}</span>
-              </span>
-              <span className="hi0-fusion-workshop-card__desc">
-                {t('fusion.panel.workshopTerminalDesc')}
-              </span>
-            </ChromeButton>
-
-            <ChromeButton
-              className="hi0-fusion-workshop-card"
-              onClick={() => void handleOpenSpaceFinder()}
-            >
-              <span className="hi0-fusion-workshop-card__title">
-                <FolderOpen size={16} aria-hidden="true" />
-                <span>{t('fusion.panel.workshopFolder')}</span>
-              </span>
-              <span className="hi0-fusion-workshop-card__desc">
-                {t('fusion.panel.workshopFolderDesc')}
-              </span>
-            </ChromeButton>
-
-            <ChromeButton
-              className="hi0-fusion-workshop-card"
-              onClick={() => {
-                if (window.hi0Native?.fusion) {
-                  window.hi0Native.fusion.openClassicDesktop();
-                  window.hi0Native.fusion.hidePanel();
-                } else {
-                  window.open('/', '_blank', 'noopener');
+        ) : (
+          <>
+            <header
+              className="hi0-fusion-main__header"
+              onMouseDown={(ev) => {
+                if (ev.button === 0 && ev.target === ev.currentTarget) {
+                  window.hi0Native?.startWindowDrag?.();
                 }
               }}
             >
-              <span className="hi0-fusion-workshop-card__title">
-                <Monitor size={16} aria-hidden="true" />
-                <span>{t('fusion.panel.workshopClassic')}</span>
-              </span>
-              <span className="hi0-fusion-workshop-card__desc">
-                {t('fusion.panel.workshopClassicDesc')}
-              </span>
-            </ChromeButton>
-          </div>
-        ) : null}
+              <h1 className="hi0-fusion-main__title">
+                {activeSession?.title || t('fusion.panel.navChat')}
+              </h1>
+              <div className="hi0-fusion-main__actions">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    void managedActions.createNewSession();
+                    setFocusChatSeq((n) => n + 1);
+                  }}
+                >
+                  <Plus size={13} aria-hidden="true" />
+                  <span>{t('fusion.panel.newChat')}</span>
+                </Button>
+              </div>
+            </header>
 
-        {activeTab === 'settings' ? (
-          <Suspense fallback={null}>
-            <LazySettingsModal
-              open
-              onOpenChange={(open) => {
-                if (!open) setActiveTab('chat');
-              }}
-              theme={docTheme}
-              themePreference={themePref}
-              onThemeChange={applyTheme}
-              onThemePreferenceChange={(pref) => {
-                setThemePref(pref);
-                try {
-                  window.localStorage.setItem('hi0.theme', pref);
-                } catch {
-                  // Ignore storage error
-                }
-                window.hi0Native?.setTheme?.(pref);
-              }}
-              customWallpaperUrl={null}
-              uploadingWallpaper={false}
-              onUploadWallpaper={() => undefined}
-              onRemoveCustomWallpaper={() => undefined}
-              vmLifecycleState={hubStatus.vmLifecycleState}
-              resetting={false}
-              onResetVm={() => void hubMutate('/api/vm/reset', { method: 'POST', json: {} })}
-              workspaceDir={hubStatus.workspaceDir}
-              onOpenSpaceFinder={() => void handleOpenSpaceFinder()}
-            />
-          </Suspense>
-        ) : null}
-      </div>
+            <div className="hi0-fusion-chat-stage">
+              <Suspense fallback={null}>
+                <LazyHi0ImPanel
+                  configured={managed.configured}
+                  session={activeSession}
+                  streaming={activeStreaming}
+                  focusInputSeq={focusChatSeq}
+                  sending={managed.sending}
+                  lastError={managed.lastError}
+                  onOpenArtifact={(artifactId, meta) => {
+                    openArtifactWindow({
+                      id: artifactId,
+                      title: meta?.title || artifactId,
+                      createdAt: Date.now(),
+                      updatedAt: Date.now(),
+                      latestVersion: 1,
+                      capabilities: [],
+                      previewUrl: meta?.previewUrl ?? null,
+                    });
+                  }}
+                  onSendPrompt={(text, mode, sid, images) =>
+                    managedActions.sendPrompt(text, mode, {
+                      sessionId: sid ?? activeSession?.id ?? null,
+                      images,
+                    })
+                  }
+                  onCancel={(sid) => managedActions.cancel(sid ?? activeSession?.id ?? null)}
+                  onAnswerQuestion={(reqId, answers, action, sid) =>
+                    managedActions.answerQuestion(
+                      reqId,
+                      answers,
+                      action,
+                      sid ?? activeSession?.id ?? null,
+                    )
+                  }
+                  onOpenAgentSettings={openDedicatedSettings}
+                />
+              </Suspense>
+            </div>
+          </>
+        )}
+      </main>
     </div>
   );
 }

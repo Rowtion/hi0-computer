@@ -73,7 +73,7 @@ final class FusionBridgeCoordinator: NSObject {
                     )
                 },
                 onOpenClassicDesktop: onOpenClassicDesktop,
-                onOpenSettings: { wm.openPanel(tab: "settings") },
+                onOpenSettings: { wm.openSettingsWindow() },
                 onQuit: onQuit,
                 onLog: onLog
             )
@@ -112,7 +112,7 @@ final class FusionBridgeCoordinator: NSObject {
             return
         }
         if !windowManager.hasVisibleNativeWindows {
-            windowManager.openPanel(tab: "chat")
+            windowManager.openPanel(tab: "works")
         }
     }
 
@@ -125,9 +125,14 @@ final class FusionBridgeCoordinator: NSObject {
         orbController.showFromStandby(hubReady: true, toggleVoiceAfterWake: true)
     }
 
-    func openPanel(tab: String = "chat") {
+    func openPanel(tab: String = "works") {
         guard isHubReady() else { return }
         windowManager.openPanel(tab: tab)
+    }
+
+    func openSettingsWindow() {
+        guard isHubReady() else { return }
+        windowManager.openSettingsWindow()
     }
 
     func openBrowserWindow(locale: String) {
@@ -223,6 +228,8 @@ final class FusionBridgeCoordinator: NSObject {
             windowManager.togglePanel(tab: tab)
         case "hidePanel":
             windowManager.hidePanel()
+        case "openSettingsWindow":
+            windowManager.openSettingsWindow()
         case "hideOrbToStandby":
             orbController.hideToStandby()
         case "showOrbContextMenu":
@@ -280,6 +287,9 @@ final class FusionBridgeCoordinator: NSObject {
           },
           hidePanel: function() {
             try { window.webkit.messageHandlers.hi0Fusion.postMessage({ action: 'hidePanel' }); } catch (_) {}
+          },
+          openSettingsWindow: function() {
+            try { window.webkit.messageHandlers.hi0Fusion.postMessage({ action: 'openSettingsWindow' }); } catch (_) {}
           },
           hideOrbToStandby: function() {
             try { window.webkit.messageHandlers.hi0Fusion.postMessage({ action: 'hideOrbToStandby' }); } catch (_) {}

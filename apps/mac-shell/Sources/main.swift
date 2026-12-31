@@ -1844,7 +1844,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 ? (isZh ? "待机隐藏悬浮灵球" : "Hide Floating Orb")
                 : (isZh ? "显示悬浮灵球" : "Show Floating Orb")
             statusFusionVoiceItem?.title = isZh ? "语音对话  ⌃⌥Space" : "Live Voice  ⌃⌥Space"
-            statusFusionPanelItem?.title = isZh ? "打开 Hi0 面板  ⌃⌥K" : "Open Hi0 Panel  ⌃⌥K"
+            statusFusionPanelItem?.title = isZh ? "打开 Hi0 主窗口  ⌃⌥K" : "Open Hi0 Home  ⌃⌥K"
             statusFusionBrowserItem?.title = isZh ? "打开 ✦ Hi0 隔离浏览器" : "Open ✦ Hi0 Browser"
             let classicVisible = window?.isVisible == true && window?.isMiniaturized == false
             statusFusionClassicItem?.title = classicVisible
@@ -1872,7 +1872,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     @objc private func openFusionPanelFromMenu() {
-        fusionCoordinator?.openPanel(tab: "chat")
+        fusionCoordinator?.openPanel(tab: "works")
     }
 
     @objc private func openFusionBrowserFromMenu() {

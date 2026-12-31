@@ -20,6 +20,7 @@ public enum FusionWindowKind: String, Equatable, Sendable {
     case browser
     case wayland
     case panel
+    case settings
     case classic
 
     public static func parse(_ raw: String?) -> FusionWindowKind {
@@ -144,7 +145,9 @@ public func formatFusionWindowTitle(
         fallback = isZh ? "Hi0 车间应用" : "Hi0 Workshop App"
     case .panel:
         role = "Hi0"
-        fallback = isZh ? "Hi0 面板" : "Hi0 Panel"
+        fallback = isZh ? "Hi0" : "Hi0"
+    case .settings:
+        return isZh ? "✦ Hi0 设置" : "✦ Hi0 Settings"
     case .classic:
         return stripped.isEmpty ? "Hi0 Computer" : stripped
     }

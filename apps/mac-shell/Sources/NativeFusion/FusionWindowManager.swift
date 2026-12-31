@@ -155,10 +155,10 @@ final class FusionWindowManager: NSObject, NSWindowDelegate {
     private var entriesById: [String: FusionNativeWindowEntry] = [:]
     private var idByWindowNumber: [Int: String] = [:]
 
-    // Layer 3 on-demand Spotlight-like panel
-    private var panelWindow: NSPanel?
+    // Native Hi0 Home Window (Two-column Works & Workshop window, unloads hidden WebView after 60s)
+    private var panelWindow: NSWindow?
     private var panelWebView: WKWebView?
-    private var panelActiveTab: String = "chat"
+    private var panelActiveTab: String = "works"
     private var panelUnloadWorkItem: DispatchWorkItem?
 
     var hasVisibleNativeWindows: Bool {
@@ -183,7 +183,11 @@ final class FusionWindowManager: NSObject, NSWindowDelegate {
         guard !safeId.isEmpty else { return }
 
         if kind == .panel {
-            openPanel(tab: "chat")
+            openPanel(tab: "works")
+            return
+        }
+        if kind == .settings {
+            openSettingsWindow()
             return
         }
 
@@ -214,8 +218,8 @@ final class FusionWindowManager: NSObject, NSWindowDelegate {
             return
         }
 
-        let defaultW: Double = (kind == .browser) ? 1220 : (kind == .artifact ? 1120 : 980)
-        let defaultH: Double = (kind == .browser) ? 820 : (kind == .artifact ? 760 : 660)
+        let defaultW: Double = (kind == .browser) ? 1220 : (kind == .settings ? 760 : (kind == .artifact ? 1120 : 980))
+        let defaultH: Double = (kind == .browser) ? 820 : (kind == .settings ? 640 : (kind == .artifact ? 760 : 660))
         let w = max(540, min(width ?? defaultW, 1800))
         let h = max(400, min(height ?? defaultH, 1200))
 
@@ -281,9 +285,20 @@ final class FusionWindowManager: NSObject, NSWindowDelegate {
         parkOrScheduleUnload(entry)
     }
 
+    func openSettingsWindow() {
+        openWindow(
+            windowId: "settings",
+            kind: .settings,
+            title: "",
+            urlPath: "/?fusion=settings",
+            width: 760,
+            height: 640
+        )
+    }
+
     func togglePanel(tab: String?) {
-        let normalizedTab = (tab ?? "chat").trimmingCharacters(in: .whitespacesAndNewlines)
-        let targetTab = normalizedTab.isEmpty ? "chat" : normalizedTab
+        let normalizedTab = (tab ?? "works").trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetTab = normalizedTab.isEmpty ? "works" : normalizedTab
         if let panel = panelWindow, panel.isVisible {
             if tab == nil || targetTab == panelActiveTab {
                 hidePanel()
@@ -298,37 +313,37 @@ final class FusionWindowManager: NSObject, NSWindowDelegate {
         openPanel(tab: targetTab)
     }
 
-    func openPanel(tab: String = "chat") {
+    func openPanel(tab: String = "works") {
         panelUnloadWorkItem?.cancel()
         panelUnloadWorkItem = nil
         panelActiveTab = tab
 
         if panelWindow == nil {
-            let size = NSSize(width: 880, height: 620)
+            let size = NSSize(width: 1040, height: 680)
             let screen = NSScreen.main ?? NSScreen.screens.first
             let vf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
             let rect = NSRect(
                 x: vf.origin.x + (vf.width - size.width) * 0.5,
-                y: vf.origin.y + (vf.height - size.height) * 0.54,
+                y: vf.origin.y + (vf.height - size.height) * 0.52,
                 width: size.width,
                 height: size.height
             )
-            let p = NSPanel(
+            let win = NSWindow(
                 contentRect: rect,
-                styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+                styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                 backing: .buffered,
                 defer: false
             )
-            p.delegate = self
-            p.isReleasedWhenClosed = false
-            p.level = .floating
-            p.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
-            p.titleVisibility = .hidden
-            p.titlebarAppearsTransparent = true
-            p.titlebarSeparatorStyle = .none
-            p.minSize = NSSize(width: 680, height: 480)
-            p.appearance = actions.currentAppearance()
-            panelWindow = p
+            win.delegate = self
+            win.isReleasedWhenClosed = false
+            win.collectionBehavior = [.managed, .fullScreenPrimary, .participatesInCycle]
+            win.title = "✦ Hi0"
+            win.titleVisibility = .hidden
+            win.titlebarAppearsTransparent = true
+            win.titlebarSeparatorStyle = .none
+            win.minSize = NSSize(width: 780, height: 520)
+            win.appearance = actions.currentAppearance()
+            panelWindow = win
         }
 
         guard let panel = panelWindow else { return }
@@ -337,12 +352,15 @@ final class FusionWindowManager: NSObject, NSWindowDelegate {
             panel.contentView = wv
             panelWebView = wv
             let path = "/?fusion=panel&tab=\(tab)"
-            actions.onLog("fusion loading Layer 3 panel path=\(path)")
+            actions.onLog("fusion loading Home window path=\(path)")
             wv.load(URLRequest(url: actions.buildAuthURL(path)))
         } else {
             dispatchPanelTab(tab)
         }
 
+        if panel.isMiniaturized {
+            panel.deminiaturize(nil)
+        }
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }

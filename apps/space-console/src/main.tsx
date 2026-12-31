@@ -50,6 +50,12 @@ const FusionPanelApp = lazy(() =>
   })),
 );
 
+const FusionSettingsApp = lazy(() =>
+  import('./fusion/FusionSettingsApp').then((m) => ({
+    default: m.FusionSettingsApp,
+  })),
+);
+
 function getStandaloneArtifactIdFromLocation(): string | null {
   if (typeof window === 'undefined') return null;
   try {
@@ -148,6 +154,10 @@ createRoot(document.getElementById('root')!).render(
                 ) : fusionRoute?.mode === 'panel' ? (
                   <Suspense fallback={null}>
                     <FusionPanelApp initialTab={fusionRoute.tab} />
+                  </Suspense>
+                ) : fusionRoute?.mode === 'settings' ? (
+                  <Suspense fallback={null}>
+                    <FusionSettingsApp />
                   </Suspense>
                 ) : showCraftLab ? (
                   <Suspense fallback={null}>

@@ -1,5 +1,5 @@
 import './fusion-shell.css';
-import type { FusionCorner, FusionPanelTab } from '@hi0/protocol';
+import type { FusionCorner } from '@hi0/protocol';
 import { normalizeFusionCorner } from '@hi0/protocol';
 import {
   ArrowUp,
@@ -38,14 +38,20 @@ import type {
   LiveVoiceRuntimeController,
   LiveVoiceRuntimeState,
 } from '../managed-agent/LiveVoiceRuntimeBridge';
-import {
-  createVoiceLevelChannel,
-  type LiveVoiceCaption,
-} from '../managed-agent/live-voice-preferences';
+import type { LiveVoiceCaption } from '../managed-agent/live-voice-preferences';
 import { DEFAULT_LIVE_SUBTITLE_STYLE } from '../managed-agent/live-subtitle-style';
 import { useDocumentTheme } from '../lib/use-document-theme';
 import { useManagedAgentActions, useManagedAgentShell } from '../managed-agent/useManagedAgent';
-import type { ZeroOrbState, ZeroSpiritOrb } from '../managed-agent/ZeroSpiritOrb';
+import { useDesktopCustomization } from '../managed-agent/useDesktopCustomization';
+import type { ZeroSpiritOrb } from '../managed-agent/ZeroSpiritOrb';
+import {
+  FusionTaskRingHalo,
+  INITIAL_FUSION_VOICE_STATE,
+  openFusionHomeWindow,
+  openFusionNativeWindow,
+  openFusionSettingsWindow,
+  resolveFusionOrbState,
+} from './fusion-orb-helpers';
 import { useFusionControlEvents, type FusionArtifactArrival } from './useFusionControlEvents';
 
 const LazyHostBrowserViewport = lazy(() =>
@@ -57,128 +63,9 @@ const LazyLiveVoiceRuntimeBridge = lazy(() =>
   })),
 );
 
-const INITIAL_VOICE_STATE: LiveVoiceRuntimeState = {
-  active: false,
-  status: 'idle',
-  voiceLevelChannel: createVoiceLevelChannel(0),
-  hasAssistantCaption: false,
-  turnTranscript: null,
-  error: null,
-  errorCode: null,
-  playbackBlocked: false,
-  silentMode: false,
-  recentToolCall: null,
-  liveActivityPhase: 'idle',
-  bootstrapSignal: {
-    identitySavedAt: null,
-    dawnAppliedAt: null,
-    userInteractionCount: 0,
-    assistantTurnCompletedCount: 0,
-    micDeniedAt: null,
-  },
-};
-
-function resolveFusionOrbState(input: {
-  configured: boolean;
-  isRunning: boolean;
-  hasError: boolean;
-  needsYou: boolean;
-  isComposing: boolean;
-  isSpeaking: boolean;
-  liveVoiceActive: boolean;
-}): ZeroOrbState {
-  if (input.needsYou) return 'needs_you';
-  if (input.hasError) return 'error';
-  if (input.isSpeaking) return 'speaking';
-  if (input.isRunning) return 'acting';
-  if (input.isComposing || input.liveVoiceActive) return 'composing';
-  if (!input.configured) return 'dormant';
-  return 'idle';
-}
-
 interface FusionOrbAppProps {
   initialCorner: FusionCorner;
   OrbComponent: ComponentType<ComponentProps<typeof ZeroSpiritOrb>>;
-}
-
-function openFusionNativeWindow(opts: {
-  kind: 'artifact' | 'browser' | 'wayland' | 'panel' | 'classic';
-  windowId: string;
-  title: string;
-  urlPath: string;
-  width?: number;
-  height?: number;
-  activeAiControl?: boolean;
-}) {
-  const bridge = window.hi0Native?.fusion;
-  if (bridge) {
-    bridge.openWindow(opts);
-    return;
-  }
-  window.open(opts.urlPath, '_blank', 'noopener');
-}
-
-function openFusionPanel(tab: FusionPanelTab = 'chat') {
-  const bridge = window.hi0Native?.fusion;
-  if (bridge) {
-    bridge.togglePanel(tab);
-    return;
-  }
-  window.open(`/?fusion=panel&tab=${encodeURIComponent(tab)}`, '_blank', 'noopener');
-}
-
-function TaskRingHalo({
-  count,
-  alertTone,
-}: {
-  count: number;
-  alertTone: 'warning' | 'danger' | null;
-}) {
-  if (alertTone) {
-    return (
-      <svg className="hi0-fusion-task-halo" viewBox="0 0 74 74" aria-hidden="true">
-        <circle
-          cx="37"
-          cy="37"
-          r="33.5"
-          fill="none"
-          strokeWidth="2.5"
-          strokeDasharray="192 20"
-          strokeLinecap="round"
-          className="hi0-fusion-task-halo__seg"
-          data-seg={alertTone}
-        />
-      </svg>
-    );
-  }
-  const clamped = Math.min(3, Math.max(0, count));
-  if (clamped === 0) return null;
-  const circumference = 2 * Math.PI * 33.5;
-  const gap = clamped === 1 ? 26 : 12;
-  const arcLen = Math.max(12, circumference / clamped - gap);
-
-  return (
-    <svg className="hi0-fusion-task-halo" viewBox="0 0 74 74" aria-hidden="true">
-      {Array.from({ length: clamped }, (_, idx) => {
-        const offset = -(idx * (circumference / clamped));
-        return (
-          <circle
-            key={idx}
-            cx="37"
-            cy="37"
-            r="33.5"
-            fill="none"
-            strokeWidth="2.4"
-            strokeDasharray={`${arcLen.toFixed(1)} ${(circumference - arcLen).toFixed(1)}`}
-            strokeDashoffset={offset.toFixed(1)}
-            strokeLinecap="round"
-            className="hi0-fusion-task-halo__seg"
-            data-seg={String(idx + 1)}
-          />
-        );
-      })}
-    </svg>
-  );
 }
 
 /**
@@ -192,6 +79,7 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
   const docTheme = useDocumentTheme();
   useHubStatusPollingLifecycle(true);
   const hubStatus = useHubStatusAppSlice();
+  const desktop = useDesktopCustomization(true);
   const managed = useManagedAgentShell(true);
   const managedActions = useManagedAgentActions();
 
@@ -203,6 +91,7 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
   const [composerOpen, setComposerOpen] = useState(false);
   const [draftText, setDraftText] = useState('');
   const [dropActive, setDropActive] = useState(false);
+  const [voiceWakePulse, setVoiceWakePulse] = useState(0);
   const [browserTabTitle, setBrowserTabTitle] = useState<string>('');
   const [browserHasActiveTab, setBrowserHasActiveTab] = useState(false);
 
@@ -213,7 +102,7 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
   const pendingVoiceToggleRef = useRef(false);
 
   const [voiceMounted, setVoiceMounted] = useState(false);
-  const [liveVoice, setLiveVoice] = useState<LiveVoiceRuntimeState>(INITIAL_VOICE_STATE);
+  const [liveVoice, setLiveVoice] = useState<LiveVoiceRuntimeState>(INITIAL_FUSION_VOICE_STATE);
   const [userCaption, setUserCaption] = useState<LiveVoiceCaption | null>(null);
 
   useEffect(() => {
@@ -224,6 +113,7 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
 
   const toggleLiveVoice = useCallback(() => {
     preUnlockAudioContext(preUnlockedAudioCtxRef);
+    setVoiceWakePulse((n) => n + 1);
     const ctrl = voiceControllerRef.current;
     if (ctrl) {
       ctrl.toggle();
@@ -253,7 +143,7 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
 
   const control = useFusionControlEvents({
     clientId: 'fusion-orb',
-    onOpenSettingsRequested: () => openFusionPanel('settings'),
+    onOpenSettingsRequested: () => openFusionSettingsWindow(),
   });
 
   const activeSessionId = managed.mainSessionId ?? managed.activeSession?.id ?? null;
@@ -410,7 +300,8 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
 
     const pushBounds = () => {
       const rect = el.getBoundingClientRect();
-      const pad = 28;
+      // Keep generous transparent margin around the orb/card so soft ambient shadows never clip
+      const pad = 44;
       bridge.setOrbBounds({
         width: Math.ceil(rect.width + pad),
         height: Math.ceil(rect.height + pad),
@@ -699,7 +590,7 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
                       variant="ghost"
                       aria-label={t('fusion.orb.openPanel')}
                       title={t('fusion.orb.openPanel')}
-                      onClick={() => openFusionPanel('chat')}
+                      onClick={() => openFusionHomeWindow('works')}
                     >
                       <LayoutGrid size={13} aria-hidden="true" />
                     </IconButton>
@@ -719,11 +610,11 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
             title={orbAriaLabel}
             onClick={(ev) => {
               if (ev.metaKey || ev.altKey) {
-                openFusionPanel('chat');
+                openFusionHomeWindow('works');
                 return;
               }
               if (!managed.configured) {
-                openFusionPanel('settings');
+                openFusionSettingsWindow();
                 return;
               }
               toggleLiveVoice();
@@ -738,14 +629,16 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
                   activeTaskCount,
                 });
               } else {
-                openFusionPanel('chat');
+                openFusionHomeWindow('works');
               }
             }}
           >
-            <TaskRingHalo count={activeTaskCount} alertTone={alertTone} />
+            <FusionTaskRingHalo count={activeTaskCount} alertTone={alertTone} />
             <span className="hi0-fusion-orb-shell">
               <OrbComponent
+                orbStyle={desktop.orbStyle}
                 state={orbState}
+                voiceWakePulse={voiceWakePulse}
                 voiceLevelChannel={liveVoice.voiceLevelChannel}
                 liveVoiceActive={liveVoice.active}
                 backdropOccluded={!hubStatus.loaded}
@@ -759,7 +652,7 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
           <LazyLiveVoiceRuntimeBridge
             sessionId={activeSessionId}
             configured={managed.configured}
-            onOpenAgentSettings={() => openFusionPanel('settings')}
+            onOpenAgentSettings={() => openFusionSettingsWindow()}
             onDesktopSpawned={() => {
               if (!viewportDismissedByUser) {
                 setViewportOpen(true);

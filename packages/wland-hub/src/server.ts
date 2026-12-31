@@ -188,6 +188,7 @@ import { createConnectorRouteController } from './routes/connector-routes.js';
 import { createManagedAgentRouteController } from './routes/managed-agent-routes.js';
 import { GeminiKeyVault, type GeminiKeyVaultOptions } from './gemini-key-vault.js';
 import { ProviderSecretVault } from './provider-secret-vault.js';
+import { seedProviderVaultFromLegacyAgentConfig } from './legacy-agent-config-vault-seed.js';
 import { DEFAULT_PROXY_BYPASS, proxyFetch, setRuntimeProxyConfig } from './proxy-fetch.js';
 import { createGeminiKeyRouteController } from './routes/gemini-key-routes.js';
 import {
@@ -3357,6 +3358,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     .then(() => {
       if (closePromise) return;
       if (!providerSecretVault.isLoaded()) return;
+      seedProviderVaultFromLegacyAgentConfig(options.baseDataDir, providerSecretVault, managedAgentHost);
       managedAgentHost.migrateLegacyPlaintextSecrets();
     })
     .catch((err) => {

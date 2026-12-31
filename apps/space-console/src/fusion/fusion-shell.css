@@ -1,5 +1,5 @@
-/* Hi0 Native Fusion — Layer 1 (Corner Spirit Orb + Dynamic Island + Live Viewport),
- * Layer 2 (Native Browser & Wayland Windows with AI Breathing Rim), and Layer 3 (On-Demand Panel).
+/* Hi0 Native Fusion — Tactile Corner Spirit Orb, Native Browser/Wayland Windows,
+ * Native macOS Two-Column Home Window (Works & Workshop), and Full-Bleed Native Settings Window.
  * Strictly token-driven (MD3 frosted glass `var(--hi0-os-surface-blur)`, zero hardcoded colors).
  */
 
@@ -20,7 +20,7 @@ html[data-hi0-fusion='orb'] #root {
   inset: 0;
   display: flex;
   pointer-events: none;
-  padding: 14px;
+  padding: 22px;
   box-sizing: border-box;
   font-family: var(--font-ui);
 }
@@ -72,7 +72,7 @@ html[data-hi0-fusion='orb'] #root {
 .hi0-fusion-subtitle {
   pointer-events: none;
   max-width: 340px;
-  padding: 6px 12px;
+  padding: 7px 13px;
   border-radius: var(--md-sys-shape-corner-md);
   background: var(--hi0-os-surface-bg-strong);
   backdrop-filter: var(--hi0-os-surface-blur);
@@ -102,7 +102,7 @@ html[data-hi0-fusion='orb'] #root {
   background: var(--hi0-os-surface-bg-strong);
   backdrop-filter: var(--hi0-os-surface-blur);
   -webkit-backdrop-filter: var(--hi0-os-surface-blur);
-  border: 1px solid var(--hi0-border-strong);
+  border: 1px solid var(--hi0-os-surface-hairline);
   box-shadow: var(--hi0-os-surface-shadow);
   display: flex;
   flex-direction: column;
@@ -179,7 +179,7 @@ html[data-hi0-fusion='orb'] #root {
   background: var(--hi0-os-surface-bg-strong);
   backdrop-filter: var(--hi0-os-surface-blur);
   -webkit-backdrop-filter: var(--hi0-os-surface-blur);
-  border: 1px solid var(--hi0-border);
+  border: 1px solid var(--hi0-os-surface-hairline);
   box-shadow: var(--hi0-os-pill-shadow);
   color: var(--hi0-ink-strong);
   font-size: 12px;
@@ -255,12 +255,14 @@ html[data-hi0-fusion='orb'] #root {
   border-color: var(--hi0-accent);
 }
 
-/* High-contrast physical orb button — NO platter behind it, crisp rim & drop shadow directly on the sphere */
+/* Pure Tactile Spirit Orb — preserves original WebGL Fresnel depth & living eyes,
+ * ZERO cartoon double-ring, ZERO platter, smooth unclipped ambient ground shadow.
+ */
 .hi0-fusion-orb-btn {
   pointer-events: auto;
   position: relative;
-  width: 66px;
-  height: 66px;
+  width: 64px;
+  height: 64px;
   padding: 0;
   border: none;
   border-radius: var(--radius-pill);
@@ -273,11 +275,11 @@ html[data-hi0-fusion='orb'] #root {
 }
 
 .hi0-fusion-orb-btn:hover {
-  transform: scale(1.045);
+  transform: translateY(-1px) scale(1.05);
 }
 
 .hi0-fusion-orb-btn:active {
-  transform: scale(0.96);
+  transform: scale(0.95);
 }
 
 .hi0-fusion-orb-btn:focus-visible {
@@ -287,33 +289,31 @@ html[data-hi0-fusion='orb'] #root {
 
 .hi0-fusion-orb-shell {
   position: relative;
-  width: 54px;
-  height: 54px;
+  width: 58px;
+  height: 58px;
   border-radius: var(--radius-pill);
   display: grid;
   place-items: center;
-  box-shadow:
-    0 0 0 1.5px var(--hi0-border-strong),
-    0 0 0 2.5px var(--hi0-rim),
-    var(--hi0-os-surface-shadow);
-  overflow: hidden;
+  overflow: visible;
+  filter:
+    drop-shadow(0 6px 14px color-mix(in srgb, var(--hi0-ink-strong) 22%, transparent))
+    drop-shadow(0 1px 2px color-mix(in srgb, var(--hi0-ink-strong) 16%, transparent));
 }
 
-.hi0-fusion-orb-shell > .zero-orb {
-  transform: scale(1.14);
-}
-
-.hi0-fusion-orb-btn[data-drop-active='true'] .hi0-fusion-orb-shell {
-  box-shadow:
-    0 0 0 2px var(--hi0-accent),
-    0 0 0 5px var(--hi0-accent-soft),
-    var(--hi0-os-surface-shadow);
+.hi0-fusion-orb-btn[data-drop-active='true'] .hi0-fusion-orb-shell::after {
+  content: '';
+  position: absolute;
+  inset: -2px;
+  border-radius: var(--radius-pill);
+  pointer-events: none;
+  border: 1.5px solid var(--hi0-accent);
+  box-shadow: 0 0 0 3px var(--hi0-accent-soft);
 }
 
 /* 1 / 2 / 3 concurrent task calm optical segmented halo (sapphire / cyan / emerald — ZERO rainbow!) */
 .hi0-fusion-task-halo {
   position: absolute;
-  inset: -4px;
+  inset: -5px;
   width: 74px;
   height: 74px;
   pointer-events: none;
@@ -497,133 +497,500 @@ html[data-hi0-fusion='orb'] #root {
   overflow: hidden;
 }
 
-/* Layer 3: On-Demand Native Command / Library / Chat / Workshop / Settings Panel */
-.hi0-fusion-panel {
+/* Layer 3: Apple/Linear-Grade Native macOS Home Window (Works + Chat + Workshop Sidebar) */
+.hi0-fusion-home {
   position: fixed;
   inset: 0;
   display: flex;
-  flex-direction: column;
-  background: var(--hi0-os-surface-bg);
-  backdrop-filter: var(--hi0-os-surface-blur);
-  -webkit-backdrop-filter: var(--hi0-os-surface-blur);
+  background: var(--hi0-canvas);
   color: var(--hi0-ink);
   font-family: var(--font-ui);
   overflow: hidden;
 }
 
-.hi0-fusion-panel__header {
+.hi0-fusion-sidebar {
+  width: 224px;
+  flex-shrink: 0;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--hi0-os-surface-hairline);
+  flex-direction: column;
+  padding: 0 10px 12px;
+  background: var(--hi0-chrome);
+  border-right: 1px solid var(--hi0-os-surface-hairline);
+  box-sizing: border-box;
+  user-select: none;
+}
+
+.hi0-fusion-sidebar__drag-top {
+  height: 44px;
   flex-shrink: 0;
 }
 
-html[data-hi0-shell='macos'] .hi0-fusion-panel__header {
-  padding-left: 78px;
+.hi0-fusion-sidebar__nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
-.hi0-fusion-panel__tabs {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 3px;
-  border-radius: var(--radius-md);
-  background: var(--hi0-sunken);
-}
-
-.hi0-fusion-panel__tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 30px;
-  padding: 0 12px;
+.hi0-fusion-sidebar__item {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
   border: none;
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--hi0-ink-secondary);
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 9px;
   cursor: pointer;
+  text-align: left;
+  transition: background var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
 }
 
-.hi0-fusion-panel__tab[data-active='true'] {
+.hi0-fusion-sidebar__item:hover {
+  background: var(--hi0-control-hover);
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-fusion-sidebar__item[data-active='true'] {
   background: var(--hi0-card);
   color: var(--hi0-ink-strong);
   box-shadow: var(--hi0-shadow-resting);
 }
 
-.hi0-fusion-panel__esc {
+.hi0-fusion-sidebar__label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hi0-fusion-sidebar__count {
+  font-size: 11px;
+  color: var(--hi0-ink-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.hi0-fusion-sidebar__live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--md-sys-color-secondary);
+  flex-shrink: 0;
+}
+
+.hi0-fusion-sidebar__ext {
+  opacity: 0.45;
+  flex-shrink: 0;
+}
+
+.hi0-fusion-sidebar__section-label {
+  margin: 18px 10px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--hi0-ink-tertiary);
+  text-transform: uppercase;
+}
+
+.hi0-fusion-sidebar__footer {
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid var(--hi0-os-surface-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hi0-fusion-sidebar__status {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 2px 10px 4px;
+  font-size: 11.5px;
+  color: var(--hi0-ink-tertiary);
+}
+
+.hi0-fusion-sidebar__status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--hi0-warning);
+  flex-shrink: 0;
+}
+
+.hi0-fusion-sidebar__status-dot[data-ready='true'] {
+  background: var(--hi0-success);
+}
+
+.hi0-fusion-sidebar__kbd {
   font-size: 11px;
   color: var(--hi0-ink-tertiary);
 }
 
-.hi0-fusion-panel__body {
-  position: relative;
+.hi0-fusion-main {
   flex: 1;
-  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--hi0-canvas);
   overflow: hidden;
-  display: flex;
-  flex-direction: column;
 }
 
-.hi0-fusion-workshop-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-  padding: 18px;
-}
-
-.hi0-fusion-workshop-card {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 6px;
-  padding: 16px;
-  border-radius: var(--md-sys-shape-corner-lg);
-  border: 1px solid var(--hi0-os-surface-hairline);
-  background: var(--hi0-os-surface-inner);
-  color: var(--hi0-ink-strong);
-  text-align: left;
-  cursor: pointer;
-  transition: background var(--duration-fast) var(--ease-standard),
-    transform var(--duration-fast) var(--ease-standard);
-}
-
-.hi0-fusion-workshop-card:hover {
-  background: var(--hi0-os-surface-inner-hover);
-  transform: translateY(-1px);
-}
-
-.hi0-fusion-workshop-card__title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 14px;
-  font-weight: 600;
-}
-
-.hi0-fusion-workshop-card__desc {
-  font-size: 12px;
-  color: var(--hi0-ink-secondary);
-  line-height: 1.45;
-}
-
-.hi0-fusion-tasks-strip {
-  padding: 10px 16px;
-  border-bottom: 1px solid var(--hi0-os-surface-hairline);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  background: var(--hi0-os-surface-inner);
-}
-
-.hi0-fusion-task-item {
+.hi0-fusion-main__header {
+  height: 54px;
+  flex-shrink: 0;
+  padding: 0 24px;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 14px;
+  border-bottom: 1px solid var(--hi0-os-surface-hairline);
+}
+
+.hi0-fusion-main__title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--hi0-ink-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hi0-fusion-main__actions {
+  display: flex;
+  align-items: center;
   gap: 10px;
+  flex-shrink: 0;
+}
+
+.hi0-fusion-main__search {
+  position: relative;
+  width: 210px;
+  display: flex;
+  align-items: center;
+}
+
+.hi0-fusion-main__search > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.hi0-fusion-main__search-icon {
+  position: absolute;
+  left: 10px;
+  color: var(--hi0-ink-tertiary);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.hi0-fusion-main__search-input {
+  width: 100%;
+  height: 30px;
+  padding: 0 10px 0 30px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--hi0-os-surface-hairline);
+  background: var(--hi0-sunken);
+  color: var(--hi0-ink-strong);
+  font-size: 12.5px;
+}
+
+.hi0-fusion-active-strip {
+  padding: 10px 24px;
+  border-bottom: 1px solid var(--hi0-os-surface-hairline);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  background: var(--hi0-chrome);
+}
+
+.hi0-fusion-active-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px 4px 12px;
+  border-radius: var(--radius-pill);
+  background: var(--hi0-card);
+  border: 1px solid var(--hi0-os-surface-hairline);
   font-size: 12px;
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-fusion-active-pill__title {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.hi0-fusion-main__scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.hi0-fusion-works-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 20px;
+  padding: 24px;
+}
+
+.hi0-fusion-work-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.hi0-fusion-work-card__preview {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  border-radius: var(--md-sys-shape-corner-md);
+  overflow: hidden;
+  background: var(--hi0-card);
+  border: 1px solid var(--hi0-os-surface-hairline);
+  box-shadow: var(--hi0-shadow-resting);
+  transition: transform var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard),
+    box-shadow var(--duration-fast) var(--ease-standard);
+}
+
+.hi0-fusion-work-card:hover .hi0-fusion-work-card__preview {
+  transform: translateY(-2px);
+  border-color: var(--hi0-border-strong);
+  box-shadow: var(--md-sys-elevation-2);
+}
+
+.hi0-fusion-work-card__img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  opacity: 0;
+  transition: opacity var(--duration-fast) var(--ease-standard);
+}
+
+.hi0-fusion-work-card__img[data-loaded='true'] {
+  opacity: 1;
+}
+
+.hi0-fusion-work-card__placeholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 16px;
+  box-sizing: border-box;
+  color: var(--hi0-ink-secondary);
+  background:
+    radial-gradient(
+      circle at 50% 0%,
+      color-mix(in srgb, var(--hi0-accent) 9%, transparent),
+      transparent 68%
+    ),
+    var(--hi0-chrome);
+}
+
+.hi0-fusion-work-card__badge {
+  width: 38px;
+  height: 38px;
+  border-radius: var(--md-sys-shape-corner-sm);
+  display: grid;
+  place-items: center;
+  background: var(--hi0-card);
+  border: 1px solid var(--hi0-os-surface-hairline);
+  box-shadow: var(--hi0-shadow-resting);
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-fusion-work-card__placeholder-title {
+  max-width: 100%;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--hi0-ink-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hi0-fusion-work-card__meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0 2px;
+}
+
+.hi0-fusion-work-card__title {
+  font-size: 13.5px;
+  font-weight: 560;
+  color: var(--hi0-ink-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hi0-fusion-work-card__sub {
+  font-size: 11.5px;
+  color: var(--hi0-ink-tertiary);
+}
+
+/* Tasteful Editorial Empty Hero when 0 works exist yet */
+.hi0-fusion-empty-hero {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 36px 28px 56px;
+  text-align: center;
+}
+
+.hi0-fusion-empty-hero__mark {
+  width: 38px;
+  height: 38px;
+  color: var(--hi0-ink-strong);
+  opacity: 0.9;
+  margin-bottom: 16px;
+}
+
+.hi0-fusion-empty-hero__title {
+  margin: 0 0 8px;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-fusion-empty-hero__sub {
+  margin: 0 0 24px;
+  max-width: 480px;
+  font-size: 13.5px;
+  line-height: 1.55;
+  text-wrap: balance;
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-fusion-empty-hero__form {
+  width: 100%;
+  max-width: 500px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 6px 6px 14px;
+  border-radius: var(--md-sys-shape-corner-xl);
+  background: var(--hi0-card);
+  border: 1px solid var(--hi0-border);
+  box-shadow: var(--hi0-shadow-resting);
+}
+
+.hi0-fusion-empty-hero__input-wrap {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+}
+
+.hi0-fusion-empty-hero__input-wrap > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.hi0-fusion-empty-hero__input {
+  width: 100%;
+  height: 34px;
+  border: none;
+  background: transparent;
+  color: var(--hi0-ink-strong);
+  font-size: 13.5px;
+  outline: none;
+}
+
+.hi0-fusion-starter-row {
+  margin-top: 16px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  max-width: 560px;
+}
+
+.hi0-fusion-starter-chip {
+  padding: 6px 12px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--hi0-os-surface-hairline);
+  background: var(--hi0-chrome);
+  color: var(--hi0-ink-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.hi0-fusion-starter-chip:hover {
+  background: var(--hi0-card);
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-fusion-no-matches {
+  padding: 64px 24px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--hi0-ink-tertiary);
+}
+
+.hi0-fusion-chat-stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* Dedicated Full-Bleed Native Settings Window (`/?fusion=settings`) — ZERO window-in-window! */
+.hi0-fusion-settings-host {
+  position: fixed;
+  inset: 0;
+  background: var(--hi0-canvas);
+  overflow: hidden;
+}
+
+html[data-hi0-fusion='settings'] .hi0-syswin {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  transform: none !important;
+  border: none !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  background: var(--hi0-canvas) !important;
+}
+
+html[data-hi0-fusion='settings'] .hi0-syswin__bar {
+  cursor: default !important;
+  background: var(--hi0-chrome) !important;
+  padding: 0 18px !important;
+}
+
+html[data-hi0-fusion='settings'] .hi0-syswin__controls {
+  display: none !important;
 }

@@ -216,8 +216,8 @@ final class FusionOrbPanelController: NSObject {
         menu.addItem(viewportItem)
 
         let panelTitle = activeTaskCount > 0
-            ? (isZh ? "打开 Hi0 面板（\(activeTaskCount) 个进行中）  ⌃⌥K" : "Open Hi0 Panel (\(activeTaskCount) running)  ⌃⌥K")
-            : (isZh ? "打开 Hi0 面板  ⌃⌥K" : "Open Hi0 Panel  ⌃⌥K")
+            ? (isZh ? "打开 Hi0 主窗口（\(activeTaskCount) 个进行中）  ⌃⌥K" : "Open Hi0 Home (\(activeTaskCount) running)  ⌃⌥K")
+            : (isZh ? "打开 Hi0 主窗口  ⌃⌥K" : "Open Hi0 Home  ⌃⌥K")
         let panelItem = NSMenuItem(title: panelTitle, action: #selector(handleMenuOpenPanel), keyEquivalent: "")
         panelItem.target = self
         menu.addItem(panelItem)
@@ -396,7 +396,7 @@ final class FusionOrbPanelController: NSObject {
     }
 
     @objc private func handleMenuOpenPanel() {
-        actions.onOpenPanel("chat")
+        actions.onOpenPanel("works")
     }
 
     @objc private func handleMenuSelectCorner(_ sender: NSMenuItem) {
