@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Hi0 Clip Bridge</title>
+    <style>
+      body {
+        width: 310px;
+        margin: 0;
+        padding: 14px;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        font-size: 13px;
+        color: #18181b;
+        background: #fafafa;
+      }
+      h1 {
+        margin: 0 0 6px;
+        font-size: 14px;
+        font-weight: 600;
+      }
+      p.hint {
+        margin: 0 0 12px;
+        font-size: 11px;
+        color: #52525b;
+      }
+      label {
+        display: block;
+        font-size: 11px;
+        font-weight: 600;
+        margin: 8px 0 4px;
+      }
+      input {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 6px 8px;
+        border: 1px solid #d4d4d8;
+        border-radius: 6px;
+        font-size: 12px;
+      }
+      .actions {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        margin-top: 12px;
+      }
+      button {
+        padding: 8px 10px;
+        border: 1px solid #18181b;
+        border-radius: 6px;
+        background: #18181b;
+        color: #fff;
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      button.secondary {
+        background: #fff;
+        color: #18181b;
+      }
+      #status {
+        margin-top: 10px;
+        font-size: 11px;
+        min-height: 16px;
+        color: #3f3f46;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Hi0 Clip Bridge (Read-Only)</h1>
+    <p class="hint">
+      Click-triggered only. Clips active tab context to your local Hi0 Hub on 127.0.0.1.
+    </p>
+    <label for="hubPort">Local Hub Port (127.0.0.1)</label>
+    <input id="hubPort" type="number" min="1024" max="65535" value="1108" />
+    <label for="hubToken">Hub Bearer Token</label>
+    <input id="hubToken" type="password" placeholder="Paste Hi0 Hub token" autocomplete="off" />
+    <div class="actions">
+      <button id="clipSelectionBtn" type="button">Clip Selection &amp; URL</button>
+      <button id="clipSnapshotBtn" type="button" class="secondary">Clip Visible Text Snapshot</button>
+      <button id="clipUrlBtn" type="button" class="secondary">Clip URL &amp; Title Only</button>
+    </div>
+    <div id="status" role="status" aria-live="polite"></div>
+    <script src="popup.js"></script>
+  </body>
+</html>

@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "Hi0 Clip Bridge (Read-Only)",
+  "version": "0.4.0",
+  "description": "Opt-in, user-click-triggered read-only page & selection clipper to your local Hi0 Hub (127.0.0.1).",
+  "permissions": ["activeTab"],
+  "optional_permissions": ["scripting"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Clip active tab to Hi0"
+  }
+}
