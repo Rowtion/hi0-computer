@@ -377,6 +377,11 @@ describe('Worker escalation, browser stability, and Voice<->Text backend continu
         <div class="board-cell" data-row="0" data-col="1">4</div>
         <div class="board-cell" data-row="0" data-col="2">8</div>
         <button id="boost">Boost +500</button>
+        <div style="display:none"><p>HIDDEN_MODAL_TEXT</p></div>
+        <div style="visibility:hidden">HIDDEN_VISIBILITY_TEXT</div>
+        <template>HIDDEN_TEMPLATE_TEXT</template>
+        <select aria-label="Mode"><option>HIDDEN_OPTION_TEXT</option></select>
+        <p id="long-copy">${'Arena visible summary text. '.repeat(24)}</p>
         <div id="login-slot"></div>
         <script>
           localStorage.setItem('boardState', JSON.stringify({ cells: [2, 4, 8], score: 128 }));
@@ -488,6 +493,8 @@ describe('Worker escalation, browser stability, and Voice<->Text backend continu
       domSummary?: {
         topClasses?: string[];
         dataAttributes?: string[];
+        customWindowKeys?: string[];
+        elementCounts?: { canvas: number; svg: number; iframe: number; input: number; table: number };
         repeatingGroups?: Array<{
           selector: string;
           count: number;
@@ -495,6 +502,7 @@ describe('Worker escalation, browser stability, and Voice<->Text backend continu
         }>;
         sampleElements?: Array<{ cls?: string; data?: Record<string, string>; text?: string }>;
       };
+      textSample?: string;
     };
     assert.equal(inspectParsed.ok, true);
     assert.equal(inspectParsed.title, 'Trusted Input Arena');
@@ -512,6 +520,94 @@ describe('Worker escalation, browser stability, and Voice<->Text backend continu
         (g) => g.selector === 'div.board-cell' && g.count === 3 && g.samples.length === 3,
       ),
       'inspect must summarize repeating DOM element groups with sample attributes and text',
+    );
+    assert.equal(inspectParsed.domSummary?.elementCounts?.input, 1);
+    assert.ok(
+      !inspectParsed.domSummary?.customWindowKeys?.some((k) => k.includes('__hi0_inspect_snapshot')),
+      'Symbol-cached snapshot helper must never leak into customWindowKeys',
+    );
+    assert.ok(
+      typeof inspectParsed.textSample === 'string' &&
+        inspectParsed.textSample.length > 0 &&
+        inspectParsed.textSample.length <= 420,
+      'textSample must be bounded to <= 420 characters',
+    );
+    for (const hiddenToken of [
+      'HIDDEN_MODAL_TEXT',
+      'HIDDEN_VISIBILITY_TEXT',
+      'HIDDEN_TEMPLATE_TEXT',
+      'HIDDEN_OPTION_TEXT',
+    ]) {
+      assert.ok(
+        !inspectParsed.textSample.includes(hiddenToken),
+        `textSample must exclude hidden/non-content text (${hiddenToken})`,
+      );
+    }
+
+    // 0a. Warm helper reuse & automatic re-installation after context reset
+    const wrapRaw = await browserScriptTool.execute(
+      {
+        expression: `(() => {
+          const sym = Symbol.for('__hi0_inspect_snapshot_v1');
+          const orig = globalThis[sym];
+          if (typeof orig !== 'function') return { installed: false, ownNameLeak: false };
+          const ownNameLeak = Object.getOwnPropertyNames(window).some((k) => k.includes('__hi0_inspect_snapshot'));
+          globalThis.__hi0SnapWarmHits = 0;
+          globalThis[sym] = () => { globalThis.__hi0SnapWarmHits += 1; return orig(); };
+          return { installed: true, ownNameLeak };
+        })()`,
+      },
+      { ...toolCtx, executionId: 'call_script_wrap_warm' },
+    );
+    const wrapParsed = (typeof wrapRaw === 'string' ? JSON.parse(wrapRaw) : wrapRaw) as {
+      ok: boolean;
+      value?: { installed: boolean; ownNameLeak: boolean };
+    };
+    assert.equal(wrapParsed.ok, true);
+    assert.equal(wrapParsed.value?.installed, true, 'First inspect must cache helper on Symbol.for key');
+    assert.equal(wrapParsed.value?.ownNameLeak, false, 'Symbol helper must be invisible to Object.getOwnPropertyNames(window)');
+
+    const warmInspectRaw = await browserScriptTool.execute(
+      { inspect: true },
+      { ...toolCtx, executionId: 'call_script_inspect_warm' },
+    );
+    const warmInspectParsed = (
+      typeof warmInspectRaw === 'string' ? JSON.parse(warmInspectRaw) : warmInspectRaw
+    ) as typeof inspectParsed;
+    assert.deepEqual(
+      warmInspectParsed,
+      inspectParsed,
+      'Warm cached snapshot must preserve exact structured field parity with cold snapshot',
+    );
+
+    const hitsRaw = await browserScriptTool.execute(
+      {
+        expression: `(() => {
+          const hits = globalThis.__hi0SnapWarmHits;
+          delete globalThis.__hi0SnapWarmHits;
+          delete globalThis[Symbol.for('__hi0_inspect_snapshot_v1')];
+          return hits;
+        })()`,
+      },
+      { ...toolCtx, executionId: 'call_script_check_warm_hits' },
+    );
+    const hitsParsed = (typeof hitsRaw === 'string' ? JSON.parse(hitsRaw) : hitsRaw) as {
+      ok: boolean;
+      value?: number;
+    };
+    assert.equal(hitsParsed.value, 1, 'Second inspect must invoke cached globalThis helper without reinstalling');
+
+    const reinstallInspectRaw = await browserScriptTool.execute(
+      { inspect: true },
+      { ...toolCtx, executionId: 'call_script_inspect_reinstall' },
+    );
+    const reinstallInspectParsed = (
+      typeof reinstallInspectRaw === 'string' ? JSON.parse(reinstallInspectRaw) : reinstallInspectRaw
+    ) as typeof inspectParsed;
+    assert.deepEqual(
+      reinstallInspectParsed,
+      inspectParsed,
+      'Clearing cached symbol (navigation/reset) must trigger automatic re-installation with exact parity',
     );
 
     // 0b. Turn-1 auto-snapshot injection: escalating a heavy task into a new Task Desktop automatically
@@ -658,10 +754,19 @@ describe('Worker escalation, browser stability, and Voice<->Text backend continu
     );
     const pwInspect = (
       typeof pwInspectRaw === 'string' ? JSON.parse(pwInspectRaw) : pwInspectRaw
-    ) as { ok: boolean; hasPasswordField?: boolean; localStorage?: unknown; textSample?: unknown };
+    ) as {
+      ok: boolean;
+      hasPasswordField?: boolean;
+      localStorage?: unknown;
+      visibleButtons?: unknown;
+      domSummary?: unknown;
+      textSample?: unknown;
+    };
     assert.equal(pwInspect.ok, true);
     assert.equal(pwInspect.hasPasswordField, true);
     assert.equal(pwInspect.localStorage, undefined);
+    assert.equal(pwInspect.visibleButtons, undefined);
+    assert.equal(pwInspect.domSummary, undefined);
     assert.equal(pwInspect.textSample, undefined);
 
     // 2. HUMAN_IN_CONTROL mid-script immediately aborts the loop cleanly (zero renderer hang!)

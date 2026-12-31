@@ -6114,6 +6114,245 @@ export class HostBrowserManager {
     return { key: baseRaw, modifiers };
   }
 
+  private static readonly INSPECT_SNAPSHOT_WARM_EXPR =
+    `((f)=>typeof f==='function'?f():null)(globalThis[Symbol.for('__hi0_inspect_snapshot_v1')])`;
+
+  private static readonly INSPECT_SNAPSHOT_INSTALL_EXPR = `(() => {
+    const fn = () => {
+      const clean = (s, max = 140) => String(s || '').replace(/\\s+/g, ' ').trim().slice(0, max);
+      const visRect = (el) => {
+        if (!el || typeof el.getBoundingClientRect !== 'function') return null;
+        const r = el.getBoundingClientRect();
+        if (r.width < 2 || r.height < 2) return null;
+        const st = window.getComputedStyle(el);
+        return st.display !== 'none' && st.visibility !== 'hidden' && Number(st.opacity || '1') > 0.04 ? r : null;
+      };
+      const hasPasswordField = Array.from(
+        document.querySelectorAll('input[type="password"], input[autocomplete="current-password"], input[autocomplete="new-password"]')
+      ).some(visRect);
+      const base = {
+        url: location.href || '',
+        title: clean(document.title, 140),
+        readyState: document.readyState || 'loading',
+        viewport: { width: Math.round(window.innerWidth || 0), height: Math.round(window.innerHeight || 0) },
+        hasPasswordField,
+      };
+      if (hasPasswordField) return base;
+
+      const secretKeyRe = /token|auth|secret|session|cookie|jwt|pass|cred|api[_-]?key|private/i;
+      const noiseKeyRe = /^(?:_ga|_gid|_fbp|_gcl|amp_|amplitude|mixpanel|intercom|ajs_|__gads|__gpi|fc_|google_ama|euconsent|usprivacy|optanon|cookieconsent|onesignal|sentry|datadog|clarity|hj_|matomo|plausible)/i;
+      const localStorageOut = {};
+      let lsBudget = 2400;
+      try {
+        const ls = window.localStorage;
+        if (ls) {
+          const entries = [];
+          for (let i = 0; i < Math.min(ls.length, 48); i++) {
+            const k = ls.key(i) || '';
+            if (!k || secretKeyRe.test(k) || noiseKeyRe.test(k)) continue;
+            const v = ls.getItem(k);
+            if (typeof v !== 'string') continue;
+            const trimmedV = v.trim();
+            entries.push({ k, v, isJsonLike: trimmedV.startsWith('{') || trimmedV.startsWith('[') });
+          }
+          entries.sort((a, b) => Number(b.isJsonLike) - Number(a.isJsonLike) || a.v.length - b.v.length);
+          let kept = 0;
+          for (const entry of entries) {
+            if (kept >= 10 || lsBudget <= 0) break;
+            const clipped = entry.v.length > 1100 ? entry.v.slice(0, 1100) + '…' : entry.v;
+            if (clipped.length > lsBudget && kept > 0) continue;
+            localStorageOut[entry.k] = clipped.slice(0, lsBudget);
+            lsBudget -= localStorageOut[entry.k].length;
+            kept += 1;
+          }
+        }
+      } catch (_) {}
+
+      const visibleButtons = [];
+      const seenBtn = new Set();
+      for (const el of document.querySelectorAll('button, [role="button"], input[type="button"], input[type="submit"], a[href]')) {
+        if (visibleButtons.length >= 12) break;
+        const isLeaf = el.childElementCount === 0;
+        let label = isLeaf ? clean(el.textContent || el.getAttribute('aria-label') || el.getAttribute('value'), 48) : '';
+        if (isLeaf && (!label || seenBtn.has(label))) continue;
+        const r = visRect(el);
+        if (!r) continue;
+        if (!isLeaf) {
+          label = clean(el.innerText || el.textContent || el.getAttribute('aria-label') || el.getAttribute('value'), 48);
+          if (!label || seenBtn.has(label)) continue;
+        }
+        seenBtn.add(label);
+        visibleButtons.push({ label, tag: el.tagName.toLowerCase(), x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) });
+      }
+
+      const canvases = [];
+      const canvasEls = document.getElementsByTagName('canvas');
+      for (let i = 0; i < canvasEls.length && canvases.length < 6; i++) {
+        const r = visRect(canvasEls[i]);
+        if (!r) continue;
+        canvases.push({ width: Math.round(r.width), height: Math.round(r.height), x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) });
+      }
+
+      const classCounts = new Map();
+      const dataAttrSet = new Set();
+      const sampleElements = [];
+      const sampleSigs = new Set();
+      const groupMap = new Map();
+      let shadowRootCount = 0;
+      const skipTags = new Set(['script', 'style', 'noscript', 'svg', 'path', 'meta', 'link', 'br', 'hr']);
+      const allEls = document.body ? document.body.getElementsByTagName('*') : [];
+      const cap = Math.min(allEls.length, 450);
+      for (let i = 0; i < cap; i++) {
+        const el = allEls[i];
+        if (!el) continue;
+        if (el.shadowRoot) shadowRootCount += 1;
+        const tag = el.tagName.toLowerCase();
+        if (skipTags.has(tag)) continue;
+        const clsStr = typeof el.className === 'string' ? el.className.trim() : '';
+        const clsTokens = clsStr ? clsStr.split(/\\s+/).filter((c) => c && c.length <= 40) : [];
+        for (const cls of clsTokens) classCounts.set(cls, (classCounts.get(cls) || 0) + 1);
+        const dataObj = {};
+        let hasData = false;
+        if (el.attributes) {
+          for (let j = 0; j < el.attributes.length; j++) {
+            const attr = el.attributes[j];
+            if (!attr || !attr.name || !attr.name.startsWith('data-') || secretKeyRe.test(attr.name)) continue;
+            if (dataAttrSet.size < 16) dataAttrSet.add(attr.name);
+            if (Object.keys(dataObj).length < 4) {
+              dataObj[attr.name] = clean(attr.value, 40);
+              hasData = true;
+            }
+          }
+        }
+        const r = el.children.length <= 3 ? visRect(el) : null;
+        if (r) {
+          const txt = clean(el.childElementCount === 0 ? el.textContent : (el.innerText || el.textContent), 36);
+          const shortCls = clsTokens.slice(0, 3).join(' ').slice(0, 64);
+          const inlineStyle = el.getAttribute('style') || '';
+          const posStyle = /(?:transform|grid-area|grid-row|grid-column|translate|left:|top:)/i.test(inlineStyle) ? clean(inlineStyle, 80) : '';
+          const primaryKey = clsTokens.length > 0
+            ? tag + '.' + clsTokens[0]
+            : hasData
+              ? tag + '[' + Object.keys(dataObj).slice(0, 2).join(',') + ']'
+              : '';
+          if (primaryKey) {
+            let g = groupMap.get(primaryKey);
+            if (!g) {
+              g = { selector: primaryKey, count: 0, textHits: 0, dataHits: 0, samples: [] };
+              groupMap.set(primaryKey, g);
+            }
+            g.count += 1;
+            if (txt) g.textHits += 1;
+            if (hasData || posStyle) g.dataHits += 1;
+            if (g.samples.length < 3 && (txt || hasData || posStyle || g.samples.length === 0)) {
+              g.samples.push({
+                ...(shortCls ? { cls: shortCls } : {}),
+                ...(hasData ? { data: dataObj } : {}),
+                ...(posStyle ? { style: posStyle } : {}),
+                ...(txt ? { text: txt } : {}),
+                rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
+              });
+            }
+          }
+          if (sampleElements.length < 6 && (hasData || clsStr || el.getAttribute('role') || el.id) && (txt || hasData)) {
+            const sig = tag + '|' + shortCls + '|' + Object.keys(dataObj).join(',');
+            if (!sampleSigs.has(sig)) {
+              sampleSigs.add(sig);
+              sampleElements.push({
+                tag,
+                ...(shortCls ? { cls: shortCls } : {}),
+                ...(hasData ? { data: dataObj } : {}),
+                ...(txt ? { text: txt } : {}),
+                rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
+              });
+            }
+          }
+        }
+      }
+      const repeatingGroups = Array.from(groupMap.values())
+        .filter((g) => g.count >= 3 && g.samples.length > 0)
+        .sort((a, b) => (b.textHits + b.dataHits * 2) - (a.textHits + a.dataHits * 2) || b.count - a.count)
+        .slice(0, 5)
+        .map((g) => ({ selector: g.selector, count: g.count, samples: g.samples }));
+
+      const customWindowKeys = [];
+      try {
+        const skipWinRe = /^(?:webkit|chrome|moz|ms|gtag|ga|gaGlobal|dataLayer|google|fbq|_fbp|__REACT|__NEXT|__NUXT|__VUE|__REDUX|__SENTRY|Sentry|DD_|amplitude|mixpanel|Intercom|OneSignal|adsbygoogle|googletag|__tcfapi|__uspapi|__gpp|performance|console|document|window|self|top|parent|frames|location|history|navigator|screen|localStorage|sessionStorage|indexedDB|caches|crypto|Intl|Math|JSON|Reflect|Atomics|WebAssembly|Promise|Symbol|Proxy|Array|Object|Function|String|Number|Boolean|RegExp|Date|Error|Map|Set|WeakMap|WeakSet|URL|fetch|setTimeout|setInterval|clearTimeout|clearInterval|requestAnimationFrame|cancelAnimationFrame|alert|confirm|prompt|open|close|postMessage|addEventListener|removeEventListener|dispatchEvent|on[a-z])/i;
+        for (const k of Object.getOwnPropertyNames(window)) {
+          if (customWindowKeys.length >= 12) break;
+          if (!k || k.length > 48 || skipWinRe.test(k) || secretKeyRe.test(k) || noiseKeyRe.test(k)) continue;
+          if (/^[A-Z][a-z]+(?:Event|Element|Error|Observer|Stream|Buffer|Array|List|Node|Storage|Media|Audio|Video|Canvas|GL|SVG|HTML|CSS|DOM|RTC|USB|HID|MIDI|XR|GPU|Crypto|Subtle|Worker|Lock|Cache|Cookie|Speech|Touch|Pointer|Mouse|Keyboard|Wheel|Focus|Input|Clipboard|Drag|PopState|HashChange|PageTransition|BeforeUnload|Message|Close|Progress|Track|Font|Image|Text|Range|Selection|NodeIterator|TreeWalker|Mutation|Intersection|Resize|Performance|Navigation|Reporting|Abort|Readable|Writable|Transform|Compression|Decompression|TextEncoder|TextDecoder|Broadcast|Channel|Notification|Permission|Credential|Payment|Presentation|Remote|Sensor|WakeLock|Screen|Visual|Window|Document|Shadow|Custom|Slot|Template|Form|File|Blob|Response|Request|Headers|AbortController|EventTarget|AbortSignal)/.test(k)) continue;
+          const desc = Object.getOwnPropertyDescriptor(window, k);
+          if (!desc || !desc.enumerable) continue;
+          const t = typeof window[k];
+          if (t === 'object' && window[k] !== null) customWindowKeys.push(k);
+          else if (t === 'function') customWindowKeys.push(k + '()');
+        }
+      } catch (_) {}
+
+      const topClasses = Array.from(classCounts.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 18)
+        .map(([cls, count]) => cls + '(' + count + ')');
+
+      const elementCounts = {
+        canvas: canvases.length,
+        svg: document.getElementsByTagName('svg').length,
+        iframe: document.getElementsByTagName('iframe').length,
+        input: document.getElementsByTagName('input').length + document.getElementsByTagName('textarea').length + document.getElementsByTagName('select').length,
+        table: document.getElementsByTagName('table').length,
+      };
+      let textSample = '';
+      if (document.body) {
+        const skipTextTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'OPTION']);
+        const visCache = new WeakMap();
+        const isAncShown = (el) => {
+          if (!el || el === document.body || el === document.documentElement) return true;
+          const cached = visCache.get(el);
+          if (cached !== undefined) return cached;
+          const ok = !skipTextTags.has(el.tagName) && window.getComputedStyle(el).display !== 'none' && isAncShown(el.parentElement);
+          visCache.set(el, ok);
+          return ok;
+        };
+        const parts = [];
+        let accLen = 0;
+        const tw = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        for (let n; accLen < 480 && (n = tw.nextNode()); ) {
+          const chunk = n.nodeValue ? n.nodeValue.replace(/\\s+/g, ' ').trim() : '';
+          if (!chunk) continue;
+          const p = n.parentElement;
+          if (p) {
+            if (skipTextTags.has(p.tagName)) continue;
+            const st = window.getComputedStyle(p);
+            if (st.display === 'none' || st.visibility === 'hidden' || !isAncShown(p.parentElement)) continue;
+          }
+          parts.push(chunk);
+          accLen += chunk.length + 1;
+        }
+        textSample = clean(parts.join(' '), 420);
+      }
+      return {
+        ...base,
+        localStorage: localStorageOut,
+        visibleButtons,
+        canvases,
+        domSummary: {
+          topClasses,
+          ...(dataAttrSet.size > 0 ? { dataAttributes: Array.from(dataAttrSet) } : {}),
+          ...(shadowRootCount > 0 ? { shadowRootCount } : {}),
+          ...(repeatingGroups.length > 0 ? { repeatingGroups } : {}),
+          ...(sampleElements.length > 0 ? { sampleElements } : {}),
+          ...(customWindowKeys.length > 0 ? { customWindowKeys } : {}),
+          elementCounts,
+          activeTag: document.activeElement ? document.activeElement.tagName.toLowerCase() : undefined,
+        },
+        textSample,
+      };
+    };
+    globalThis[Symbol.for('__hi0_inspect_snapshot_v1')] = fn;
+    return fn();
+  })()`;
+
   /**
    * Fast (<15ms) single-shot, privacy-safe page inspector for an open Host GPU Browser tab.
    * Returns URL, title, non-sensitive localStorage schema/values, visible interactive buttons,
@@ -6125,11 +6364,7 @@ export class HostBrowserManager {
     timeoutMs = 1_500,
   ): Promise<HostBrowserPageSnapshot> {
     if (!this.isRunning()) {
-      return {
-        ok: false,
-        targetId: targetId ?? null,
-        error: 'Host browser is not running',
-      };
+      return { ok: false, targetId: targetId ?? null, error: 'Host browser is not running' };
     }
     try {
       const candidateTid =
@@ -6138,252 +6373,32 @@ export class HostBrowserManager {
         (this.tabs.keys().next().value as string | undefined) ||
         '';
       if (!candidateTid || !this.tabs.has(candidateTid)) {
-        return {
-          ok: false,
-          targetId: candidateTid || null,
-          error: 'No active page open',
-        };
+        return { ok: false, targetId: candidateTid || null, error: 'No active page open' };
       }
       const resolved = await this.resolveActiveOrTargetSession(candidateTid, timeoutMs);
       const tab = this.tabs.get(resolved.targetId);
       const tabUrl = (tab?.url ?? '').trim();
       if (!tabUrl || tabUrl === 'about:blank' || tabUrl.includes('/new-tab')) {
-        return {
-          ok: false,
-          targetId: resolved.targetId,
-          url: tabUrl || 'about:blank',
-          error: 'No non-blank page loaded',
-        };
+        return { ok: false, targetId: resolved.targetId, url: tabUrl || 'about:blank', error: 'No non-blank page loaded' };
       }
-      const inspectExpr = `(() => {
-        const clean = (s, max = 140) => String(s || '').replace(/\\s+/g, ' ').trim().slice(0, max);
-        const isVis = (el) => {
-          if (!el || typeof el.getBoundingClientRect !== 'function') return false;
-          const r = el.getBoundingClientRect();
-          if (r.width < 2 || r.height < 2) return false;
-          const st = window.getComputedStyle(el);
-          return st.display !== 'none' && st.visibility !== 'hidden' && Number(st.opacity || '1') > 0.04;
-        };
-        const hasPasswordField = Array.from(
-          document.querySelectorAll('input[type="password"], input[autocomplete="current-password"], input[autocomplete="new-password"]')
-        ).some(isVis);
-        const base = {
-          url: location.href || '',
-          title: clean(document.title, 140),
-          readyState: document.readyState || 'loading',
-          viewport: { width: Math.round(window.innerWidth || 0), height: Math.round(window.innerHeight || 0) },
-          hasPasswordField,
-        };
-        if (hasPasswordField) return base;
-
-        const secretKeyRe = /token|auth|secret|session|cookie|jwt|pass|cred|api[_-]?key|private/i;
-        const noiseKeyRe = /^(?:_ga|_gid|_fbp|_gcl|amp_|amplitude|mixpanel|intercom|ajs_|__gads|__gpi|fc_|google_ama|euconsent|usprivacy|optanon|cookieconsent|onesignal|sentry|datadog|clarity|hj_|matomo|plausible)/i;
-        const localStorageOut = {};
-        let lsBudget = 2400;
-        try {
-          const ls = window.localStorage;
-          if (ls) {
-            const entries = [];
-            for (let i = 0; i < Math.min(ls.length, 48); i++) {
-              const k = ls.key(i) || '';
-              if (!k || secretKeyRe.test(k) || noiseKeyRe.test(k)) continue;
-              const v = ls.getItem(k);
-              if (typeof v !== 'string') continue;
-              const trimmedV = v.trim();
-              const isJsonLike = trimmedV.startsWith('{') || trimmedV.startsWith('[');
-              entries.push({ k, v, isJsonLike });
-            }
-            entries.sort((a, b) => Number(b.isJsonLike) - Number(a.isJsonLike) || a.v.length - b.v.length);
-            let kept = 0;
-            for (const entry of entries) {
-              if (kept >= 10 || lsBudget <= 0) break;
-              const clipped = entry.v.length > 1100 ? entry.v.slice(0, 1100) + '…' : entry.v;
-              if (clipped.length > lsBudget && kept > 0) continue;
-              localStorageOut[entry.k] = clipped.slice(0, lsBudget);
-              lsBudget -= localStorageOut[entry.k].length;
-              kept += 1;
-            }
-          }
-        } catch (_) {}
-
-        const visibleButtons = [];
-        const seenBtn = new Set();
-        for (const el of document.querySelectorAll('button, [role="button"], input[type="button"], input[type="submit"], a[href]')) {
-          if (visibleButtons.length >= 12) break;
-          if (!isVis(el)) continue;
-          const label = clean(el.innerText || el.textContent || el.getAttribute('aria-label') || el.getAttribute('value'), 48);
-          if (!label || seenBtn.has(label)) continue;
-          seenBtn.add(label);
-          const r = el.getBoundingClientRect();
-          visibleButtons.push({
-            label,
-            tag: el.tagName.toLowerCase(),
-            x: Math.round(r.left + r.width / 2),
-            y: Math.round(r.top + r.height / 2),
-          });
-        }
-
-        const canvases = Array.from(document.querySelectorAll('canvas'))
-          .filter(isVis)
-          .slice(0, 6)
-          .map((c) => {
-            const r = c.getBoundingClientRect();
-            return {
-              width: Math.round(r.width),
-              height: Math.round(r.height),
-              x: Math.round(r.left + r.width / 2),
-              y: Math.round(r.top + r.height / 2),
-            };
-          });
-
-        const classCounts = new Map();
-        const dataAttrSet = new Set();
-        const sampleElements = [];
-        const sampleSigs = new Set();
-        const groupMap = new Map();
-        let shadowRootCount = 0;
-        const skipTags = new Set(['script', 'style', 'noscript', 'svg', 'path', 'meta', 'link', 'br', 'hr']);
-        const allEls = document.querySelectorAll('body *');
-        const cap = Math.min(allEls.length, 450);
-        for (let i = 0; i < cap; i++) {
-          const el = allEls[i];
-          if (!el) continue;
-          if (el.shadowRoot) shadowRootCount += 1;
-          const tag = el.tagName.toLowerCase();
-          if (skipTags.has(tag)) continue;
-          const clsStr = typeof el.className === 'string' ? el.className.trim() : '';
-          const clsTokens = clsStr ? clsStr.split(/\\s+/).filter((c) => c && c.length <= 40) : [];
-          for (const cls of clsTokens) {
-            classCounts.set(cls, (classCounts.get(cls) || 0) + 1);
-          }
-          const dataObj = {};
-          let hasData = false;
-          if (el.attributes) {
-            for (let j = 0; j < el.attributes.length; j++) {
-              const attr = el.attributes[j];
-              if (!attr || !attr.name || !attr.name.startsWith('data-')) continue;
-              if (secretKeyRe.test(attr.name)) continue;
-              if (dataAttrSet.size < 16) dataAttrSet.add(attr.name);
-              if (Object.keys(dataObj).length < 4) {
-                dataObj[attr.name] = clean(attr.value, 40);
-                hasData = true;
-              }
-            }
-          }
-          if (isVis(el) && el.children.length <= 3) {
-            const txt = clean(el.innerText || el.textContent, 36);
-            const r = el.getBoundingClientRect();
-            const shortCls = clsTokens.slice(0, 3).join(' ').slice(0, 64);
-            const inlineStyle = el.getAttribute('style') || '';
-            const posStyle = /(?:transform|grid-area|grid-row|grid-column|translate|left:|top:)/i.test(inlineStyle)
-              ? clean(inlineStyle, 80)
-              : '';
-            const primaryKey = clsTokens.length > 0
-              ? tag + '.' + clsTokens[0]
-              : hasData
-                ? tag + '[' + Object.keys(dataObj).slice(0, 2).join(',') + ']'
-                : '';
-            if (primaryKey) {
-              let g = groupMap.get(primaryKey);
-              if (!g) {
-                g = { selector: primaryKey, count: 0, textHits: 0, dataHits: 0, samples: [] };
-                groupMap.set(primaryKey, g);
-              }
-              g.count += 1;
-              if (txt) g.textHits += 1;
-              if (hasData || posStyle) g.dataHits += 1;
-              if (g.samples.length < 3 && (txt || hasData || posStyle || g.samples.length === 0)) {
-                g.samples.push({
-                  ...(shortCls ? { cls: shortCls } : {}),
-                  ...(hasData ? { data: dataObj } : {}),
-                  ...(posStyle ? { style: posStyle } : {}),
-                  ...(txt ? { text: txt } : {}),
-                  rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
-                });
-              }
-            }
-            if (sampleElements.length < 6 && (hasData || clsStr || el.getAttribute('role') || el.id)) {
-              if (txt || hasData) {
-                const sig = tag + '|' + shortCls + '|' + Object.keys(dataObj).join(',');
-                if (!sampleSigs.has(sig)) {
-                  sampleSigs.add(sig);
-                  sampleElements.push({
-                    tag,
-                    ...(shortCls ? { cls: shortCls } : {}),
-                    ...(hasData ? { data: dataObj } : {}),
-                    ...(txt ? { text: txt } : {}),
-                    rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
-                  });
-                }
-              }
-            }
-          }
-        }
-        const repeatingGroups = Array.from(groupMap.values())
-          .filter((g) => g.count >= 3 && g.samples.length > 0)
-          .sort((a, b) => (b.textHits + b.dataHits * 2) - (a.textHits + a.dataHits * 2) || b.count - a.count)
-          .slice(0, 5)
-          .map((g) => ({ selector: g.selector, count: g.count, samples: g.samples }));
-
-        const customWindowKeys = [];
-        try {
-          const skipWinRe = /^(?:webkit|chrome|moz|ms|gtag|ga|gaGlobal|dataLayer|google|fbq|_fbp|__REACT|__NEXT|__NUXT|__VUE|__REDUX|__SENTRY|Sentry|DD_|amplitude|mixpanel|Intercom|OneSignal|adsbygoogle|googletag|__tcfapi|__uspapi|__gpp|performance|console|document|window|self|top|parent|frames|location|history|navigator|screen|localStorage|sessionStorage|indexedDB|caches|crypto|Intl|Math|JSON|Reflect|Atomics|WebAssembly|Promise|Symbol|Proxy|Array|Object|Function|String|Number|Boolean|RegExp|Date|Error|Map|Set|WeakMap|WeakSet|URL|fetch|setTimeout|setInterval|clearTimeout|clearInterval|requestAnimationFrame|cancelAnimationFrame|alert|confirm|prompt|open|close|postMessage|addEventListener|removeEventListener|dispatchEvent|on[a-z])/i;
-          for (const k of Object.getOwnPropertyNames(window)) {
-            if (customWindowKeys.length >= 12) break;
-            if (!k || k.length > 48 || skipWinRe.test(k) || secretKeyRe.test(k) || noiseKeyRe.test(k)) continue;
-            if (/^[A-Z][a-z]+(?:Event|Element|Error|Observer|Stream|Buffer|Array|List|Node|Storage|Media|Audio|Video|Canvas|GL|SVG|HTML|CSS|DOM|RTC|USB|HID|MIDI|XR|GPU|Crypto|Subtle|Worker|Lock|Cache|Cookie|Speech|Touch|Pointer|Mouse|Keyboard|Wheel|Focus|Input|Clipboard|Drag|PopState|HashChange|PageTransition|BeforeUnload|Message|Close|Progress|Track|Font|Image|Text|Range|Selection|NodeIterator|TreeWalker|Mutation|Intersection|Resize|Performance|Navigation|Reporting|Abort|Readable|Writable|Transform|Compression|Decompression|TextEncoder|TextDecoder|Broadcast|Channel|Notification|Permission|Credential|Payment|Presentation|Remote|Sensor|WakeLock|Screen|Visual|Window|Document|Shadow|Custom|Slot|Template|Form|File|Blob|Response|Request|Headers|AbortController|EventTarget|AbortSignal)/.test(k)) continue;
-            const desc = Object.getOwnPropertyDescriptor(window, k);
-            if (!desc || !desc.enumerable) continue;
-            const t = typeof window[k];
-            if (t === 'object' && window[k] !== null) {
-              customWindowKeys.push(k);
-            } else if (t === 'function') {
-              customWindowKeys.push(k + '()');
-            }
-          }
-        } catch (_) {}
-
-        const topClasses = Array.from(classCounts.entries())
-          .sort((a, b) => b[1] - a[1])
-          .slice(0, 18)
-          .map(([cls, count]) => cls + '(' + count + ')');
-
-        const elementCounts = {
-          canvas: canvases.length,
-          svg: document.querySelectorAll('svg').length,
-          iframe: document.querySelectorAll('iframe').length,
-          input: document.querySelectorAll('input, textarea, select').length,
-          table: document.querySelectorAll('table').length,
-        };
-        const textSample = clean(document.body ? (document.body.innerText || document.body.textContent) : '', 420);
-        return {
-          ...base,
-          localStorage: localStorageOut,
-          visibleButtons,
-          canvases,
-          domSummary: {
-            topClasses,
-            ...(dataAttrSet.size > 0 ? { dataAttributes: Array.from(dataAttrSet) } : {}),
-            ...(shadowRootCount > 0 ? { shadowRootCount } : {}),
-            ...(repeatingGroups.length > 0 ? { repeatingGroups } : {}),
-            ...(sampleElements.length > 0 ? { sampleElements } : {}),
-            ...(customWindowKeys.length > 0 ? { customWindowKeys } : {}),
-            elementCounts,
-            activeTag: document.activeElement ? document.activeElement.tagName.toLowerCase() : undefined,
-          },
-          textSample,
-        };
-      })()`;
-
-      const evalRes = (await this.sendRaw(
+      const evalTimeoutMs = Math.max(200, Math.min(3_000, timeoutMs));
+      type InspectEvalRes = { result?: { value?: Omit<HostBrowserPageSnapshot, 'ok' | 'targetId'> | null } };
+      let evalRes = (await this.sendRaw(
         'Runtime.evaluate',
-        { expression: inspectExpr, returnByValue: true },
+        { expression: HostBrowserManager.INSPECT_SNAPSHOT_WARM_EXPR, returnByValue: true },
         resolved.sessionId,
-        Math.max(200, Math.min(3_000, timeoutMs)),
-      )) as {
-        result?: { value?: Omit<HostBrowserPageSnapshot, 'ok' | 'targetId'> };
-      };
-      const val = evalRes?.result?.value;
+        evalTimeoutMs,
+      )) as InspectEvalRes;
+      let val = evalRes?.result?.value;
+      if (!val || typeof val !== 'object') {
+        evalRes = (await this.sendRaw(
+          'Runtime.evaluate',
+          { expression: HostBrowserManager.INSPECT_SNAPSHOT_INSTALL_EXPR, returnByValue: true },
+          resolved.sessionId,
+          evalTimeoutMs,
+        )) as InspectEvalRes;
+        val = evalRes?.result?.value;
+      }
       if (!val || typeof val !== 'object') {
         return { ok: false, targetId: resolved.targetId, error: 'Empty inspect result' };
       }
