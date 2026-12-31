@@ -86,7 +86,6 @@
     "packages/wland-hub/src/artifacts/artifact-db.ts": 1235,
     "packages/wland-hub/src/artifacts/artifact-http.ts": 954,
     "packages/wland-hub/src/artifacts/artifact-lan-share.ts": 821,
-    "packages/wland-hub/src/artifacts/artifact-libs.ts": 915,
     "packages/wland-hub/src/artifacts/artifact-public-share.ts": 1034,
     "packages/wland-hub/src/artifacts/artifact-store.ts": 2755,
     "packages/wland-hub/src/code-mode-bridge.ts": 1139,

@@ -29,7 +29,7 @@ import {
 } from '@hi0/protocol/artifact-http-policy';
 import {
   matchOfflineArtifactLibPathname,
-  serveOfflineArtifactLib,
+  serveOfflineArtifactLibAsync,
 } from './artifacts/artifact-http-responder.js';
 import {
   COMPAT_ARTIFACT_LIBS_PREFIX,
@@ -1127,14 +1127,19 @@ export function createWorkspacePreviewController(
     const rawOrigin = req.headers.origin;
 
     // 1. Offline bundled Artifact frontend libraries (`/__hi0_libs/*` and `/a/_libs/*`)
-    if (
-      rawPathname &&
-      serveOfflineArtifactLib(req, res, rawPathname, {
+    if (rawPathname && matchOfflineArtifactLibPathname(rawPathname)) {
+      void serveOfflineArtifactLibAsync(req, res, rawPathname, {
         onMethodNotAllowed: (r) =>
           sendPreviewError(req, r, 405, 'Method not allowed', { Allow: 'GET, HEAD' }),
         onNotFound: (r) => sendPreviewError(req, r, 404, 'Library not found'),
-      })
-    ) {
+      }).catch(() => {
+        if (res.destroyed || res.writableEnded) return;
+        if (!res.headersSent) {
+          sendPreviewError(req, res, 500, 'Failed to serve offline library');
+        } else {
+          res.destroy();
+        }
+      });
       return true;
     }
 

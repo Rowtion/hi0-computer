@@ -11,7 +11,7 @@ import { transformArtifactScriptAsync } from './artifact-jsx.js';
 import {
   COMPAT_ARTIFACT_LIBS_PREFIX,
   HI0_ARTIFACT_LIBS_PREFIX,
-  readArtifactLib,
+  readArtifactLibAsync,
 } from './artifact-libs.js';
 import {
   ARTIFACT_REFERENCE_ALIAS,
@@ -54,12 +54,12 @@ export interface ServeOfflineArtifactLibOptions {
  * with canonical immutable caching, CORP, Referrer-Policy, and sandbox CSP headers.
  * Returns `true` if `rawPathname` matched an offline library prefix and was handled.
  */
-export function serveOfflineArtifactLib(
+export async function serveOfflineArtifactLibAsync(
   req: IncomingMessage,
   res: ServerResponse,
   rawPathname: string,
   options: ServeOfflineArtifactLibOptions = {},
-): boolean {
+): Promise<boolean> {
   const hit = matchOfflineArtifactLibPathname(rawPathname);
   if (!hit) return false;
 
@@ -74,7 +74,8 @@ export function serveOfflineArtifactLib(
     return true;
   }
 
-  const lib = readArtifactLib(hit.name, hit.prefix);
+  const lib = await readArtifactLibAsync(hit.name, hit.prefix);
+  if (res.destroyed || res.writableEnded) return true;
   if (!lib) {
     if (options.onNotFound) {
       options.onNotFound(res);
@@ -166,7 +167,7 @@ export async function serveArtifactBlobResponse(
 
 export interface ArtifactMarkdownNegotiationOptions {
   relPath: string;
-  getAgentReference?: () => ResolvedAgentReference | null;
+  getAgentReference?: () => ResolvedAgentReference | null | Promise<ResolvedAgentReference | null>;
   buildHeaderOptions: (
     resolved: ResolvedAgentReference,
   ) => Omit<ArtifactMarkdownHeaderOptions, 'tokens' | 'referenceMode' | 'contentLength'>;
@@ -178,11 +179,11 @@ export interface ArtifactMarkdownNegotiationOptions {
  * or `Accept: text/markdown` on the entry HTML page.
  * Returns `true` if the response was handled.
  */
-export function tryServeArtifactMarkdownNegotiation(
+export async function tryServeArtifactMarkdownNegotiation(
   req: IncomingMessage,
   res: ServerResponse,
   options: ArtifactMarkdownNegotiationOptions,
-): boolean {
+): Promise<boolean> {
   if (!options.getAgentReference) return false;
   const lowerRel = options.relPath.toLowerCase();
   const wantsMarkdown =
@@ -191,7 +192,8 @@ export function tryServeArtifactMarkdownNegotiation(
     (options.relPath === ARTIFACT_PAGE_FILE && acceptsMarkdown(req.headers.accept));
   if (!wantsMarkdown) return false;
 
-  const resolvedRef = options.getAgentReference();
+  const resolvedRef = await options.getAgentReference();
+  if (res.destroyed || res.writableEnded) return true;
   if (!resolvedRef) {
     if (options.onNotFound) {
       options.onNotFound(res);

@@ -59,7 +59,10 @@ export interface ArtifactHttpHandlerDeps {
   getTheme: () => 'dark' | 'light';
   getAllowedFrameAncestors?: () => readonly string[];
   getPreviewOrigin: () => string | null;
-  getAgentReference?: (id: string, version?: number) => ResolvedAgentReference | null;
+  getAgentReference?: (
+    id: string,
+    version?: number,
+  ) => ResolvedAgentReference | null | Promise<ResolvedAgentReference | null>;
   runSample?: (req: ArtifactSampleRequest) => Promise<ArtifactSampleResult>;
   onArtifactPublished?: (artifactId: string, version: number) => void;
 }
@@ -352,7 +355,7 @@ export class ArtifactHttpController {
       String(req.headers.host ?? '').trim(),
     );
     const restrictToArtifactId = hostSubMatch ? hostSubMatch[1]!.toLowerCase() : undefined;
-    const resolved = this.deps.assets.resolveBlob(assetId, restrictToArtifactId);
+    const resolved = await this.deps.assets.resolveBlobAsync(assetId, restrictToArtifactId);
     await serveArtifactBlobResponse(
       req,
       res,
@@ -379,7 +382,7 @@ export class ArtifactHttpController {
 
     // Dual-Surface B-side endpoints: explicit `/agent.md` or `/reference.md`, OR `Accept: text/markdown` on entry HTML
     if (
-      tryServeArtifactMarkdownNegotiation(req, res, {
+      await tryServeArtifactMarkdownNegotiation(req, res, {
         relPath,
         getAgentReference: this.deps.getAgentReference
           ? () => this.deps.getAgentReference!(ref.id, ref.version)
@@ -441,7 +444,7 @@ export class ArtifactHttpController {
         let htmlOut = await resolved.handle.readFile({ encoding: 'utf8' });
         // Embed Dual-Surface discovery link + non-executable Markdown reference on the entry page
         if (relPath === ARTIFACT_PAGE_FILE && this.deps.getAgentReference) {
-          const resolvedRef = this.deps.getAgentReference(ref.id, resolved.version.n);
+          const resolvedRef = await this.deps.getAgentReference(ref.id, resolved.version.n);
           if (resolvedRef) {
             htmlOut = injectAgentReferenceMetadataIntoHtml(htmlOut, {
               referenceMd: resolvedRef.markdown,

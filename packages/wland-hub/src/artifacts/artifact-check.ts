@@ -8,7 +8,7 @@ import { ARTIFACT_REFERENCE_ALIAS, ARTIFACT_REFERENCE_FILE } from './artifact-re
 import {
   COMPAT_ARTIFACT_LIBS_PREFIX,
   HI0_ARTIFACT_LIBS_PREFIX,
-  readArtifactLib,
+  readArtifactLibAsync,
 } from './artifact-libs.js';
 import type { ArtifactAssetManager } from './artifact-assets.js';
 
@@ -49,16 +49,16 @@ export interface ArtifactCheckReport {
 const USE_CALL_RE = /(?:window\.)?(?:hi0|claude)\.use\(\s*["']([a-z0-9_-]+)["']\s*\)/gi;
 const LOCAL_REF_RE = /(?:src|href)\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
 
-function runStaticArtifactCheck(
+async function runStaticArtifactCheck(
   store: ArtifactStore,
   assets: ArtifactAssetManager,
   id: string,
   versionNum?: number,
-): ArtifactStaticCheckResult {
+): Promise<ArtifactStaticCheckResult> {
   const errors: string[] = [];
   const warnings: string[] = [];
 
-  const meta = store.get(id);
+  const meta = await store.getAsync(id);
   if (!meta) {
     return { ok: false, errors: [`Artifact "${id}" not found.`], warnings };
   }
@@ -66,7 +66,7 @@ function runStaticArtifactCheck(
   if (!ver) {
     return { ok: false, errors: [`Artifact version not found.`], warnings };
   }
-  const pageRead = store.readVersionFile(id, ver.n, ARTIFACT_PAGE_FILE);
+  const pageRead = await store.readVersionFileAsync(id, ver.n, ARTIFACT_PAGE_FILE, meta);
   if (!pageRead.ok) {
     return { ok: false, errors: [pageRead.error], warnings };
   }
@@ -118,14 +118,14 @@ function runStaticArtifactCheck(
         ? HI0_ARTIFACT_LIBS_PREFIX
         : COMPAT_ARTIFACT_LIBS_PREFIX;
       const libName = rawRef.slice(prefix.length).split(/[?#]/, 1)[0] ?? '';
-      if (!readArtifactLib(libName, prefix)) {
+      if (!(await readArtifactLibAsync(libName, prefix))) {
         errors.push(`Referenced offline library not found: ${rawRef}`);
       }
       continue;
     }
     if (rawRef.startsWith('/_blob/')) {
       const assetId = rawRef.slice('/_blob/'.length).split(/[?#]/, 1)[0] ?? '';
-      if (!assets.resolveBlob(assetId, id)) {
+      if (!(await assets.resolveBlobAsync(assetId, id))) {
         errors.push(`Referenced blob asset not found: ${rawRef}`);
       }
       continue;
@@ -179,11 +179,16 @@ export async function checkArtifactWithBrowser(
   },
   options: ArtifactCheckOptions,
 ): Promise<ArtifactCheckReport> {
-  const meta = deps.store.get(options.id);
+  const meta = await deps.store.getAsync(options.id);
   const ver = meta ? deps.store.getVersion(meta, options.version) : null;
   const resolvedVersion = ver?.n ?? options.version ?? 0;
 
-  const staticCheck = runStaticArtifactCheck(deps.store, deps.assets, options.id, resolvedVersion);
+  const staticCheck = await runStaticArtifactCheck(
+    deps.store,
+    deps.assets,
+    options.id,
+    resolvedVersion,
+  );
   if (!staticCheck.ok || options.mode === 'verify' || !deps.inspectOffscreenPageUrl) {
     return {
       ok: staticCheck.ok,

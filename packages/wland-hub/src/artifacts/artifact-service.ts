@@ -131,7 +131,7 @@ export class ArtifactService {
       store: this.store,
       assets: this.assets,
       comments: this.comments,
-      getAgentReference: (id, ver) => this.getAgentReference(id, ver),
+      getAgentReference: (id, ver) => this.getAgentReferenceAsync(id, ver),
     });
     this.publicShare = new ArtifactPublicShareManager({
       ...options.publicShare,
@@ -146,7 +146,7 @@ export class ArtifactService {
       getTheme: options.getTheme,
       getAllowedFrameAncestors: options.getAllowedFrameAncestors,
       getPreviewOrigin: options.getPreviewOrigin,
-      getAgentReference: (id, ver) => this.getAgentReference(id, ver),
+      getAgentReference: (id, ver) => this.getAgentReferenceAsync(id, ver),
       runSample: options.runSample,
     });
   }

@@ -1,10 +1,15 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { access, readFile } from 'node:fs/promises';
+import { access, readdir, readFile, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { gunzip, gunzipSync } from 'node:zlib';
 import { lookupArtifactMime } from '@hi0/protocol/artifact-mime';
+import {
+  BUNDLED_LIB_META,
+  FALLBACK_THREE_EXPORTS,
+  OFFLINE_ESM_LIBS,
+} from './artifact-libs-catalog.js';
 
 const gunzipAsync = promisify(gunzip);
 
@@ -27,131 +32,6 @@ export interface ReadArtifactLibResult {
   contentType: string;
   cacheable: boolean;
 }
-
-interface BundledLibMeta {
-  version: string;
-  global: string;
-  description: string;
-}
-
-const BUNDLED_LIB_META: Readonly<Record<string, BundledLibMeta>> = {
-  'chart.js': {
-    version: '4.5.0',
-    global: 'Chart',
-    description: 'Chart.js 4.5.0 UMD (bar, line, pie, doughnut, radar, scatter, bubble)',
-  },
-  'd3.js': {
-    version: '7.9.0',
-    global: 'd3',
-    description: 'D3 7.9.0 visualization toolkit (scales, shapes, layouts, transitions, SVG)',
-  },
-  'grid.js': {
-    version: '5.0.2',
-    global: 'gridjs',
-    description: 'Grid.js 5.0.2 interactive data grid',
-  },
-  'grid.css': {
-    version: '5.0.2',
-    global: '',
-    description: 'Grid.js 5.0.2 stylesheet',
-  },
-  'jsx.js': {
-    version: '3.35.0',
-    global: 'Sucrase / LucideReact',
-    description: 'Sucrase 3.35.0 JSX/TSX/TypeScript compiler + browser <script type="text/tsx"> runner & LucideReact proxy',
-  },
-  'katex.js': {
-    version: '0.16.21',
-    global: 'katex',
-    description: 'KaTeX 0.16.21 LaTeX math renderer',
-  },
-  'katex.css': {
-    version: '0.16.21',
-    global: '',
-    description: 'KaTeX 0.16.21 offline stylesheet',
-  },
-  'lodash.js': {
-    version: '4.17.21',
-    global: '_',
-    description: 'Lodash 4.17.21 utility library',
-  },
-  'lucide.js': {
-    version: '0.469.0',
-    global: 'lucide',
-    description: 'Lucide 0.469.0 UMD icon library (1500+ SVG icons)',
-  },
-  'marked.js': {
-    version: '15.0.12',
-    global: 'marked',
-    description: 'Marked 15.0.12 GFM Markdown parser with built-in XSS HTML/URL sanitization guard',
-  },
-  'mermaid.js': {
-    version: '11.17.2',
-    global: 'mermaid',
-    description: 'Mermaid 11.17.2 diagram renderer (flowchart, sequence, gantt, state, ER, mindmap)',
-  },
-  'papaparse.js': {
-    version: '5.5.2',
-    global: 'Papa',
-    description: 'PapaParse 5.5.2 RFC 4180 CSV parser & serializer',
-  },
-  'pele.js': {
-    version: '1.13.0',
-    global: 'pele',
-    description: 'Pele 1.13.0 instant SVG renderer for Mermaid diagrams',
-  },
-  'react.js': {
-    version: '18.3.1',
-    global: 'React',
-    description: 'React 18.3.1 production UMD',
-  },
-  'react-dom.js': {
-    version: '18.3.1',
-    global: 'ReactDOM',
-    description: 'ReactDOM 18.3.1 production UMD (createRoot / render)',
-  },
-  'recharts.js': {
-    version: '2.15.1',
-    global: 'Recharts',
-    description: 'Recharts 2.15.1 React charting library UMD (includes PropTypes 15.8.1)',
-  },
-  'tailwind.js': {
-    version: '1.0.8',
-    global: 'twind',
-    description: 'Twind 1.0.8 offline Tailwind CSS v3 utility compiler',
-  },
-  'three.js': {
-    version: '0.188.0',
-    global: 'THREE',
-    description: 'Three.js r188 WebGL 3D engine',
-  },
-  'three-addons.js': {
-    version: '0.188.0',
-    global: 'THREE_ADDONS',
-    description:
-      'Three.js r188 realism addons (RoomEnvironment, EffectComposer, RenderPass, UnrealBloomPass, OutputPass, RoundedBoxGeometry, OrbitControls, PointerLockControls, GLTFLoader, mergeGeometries)',
-  },
-  'fonts.css': {
-    version: '1.0',
-    global: '',
-    description: 'Offline @font-face declarations for Inter, DM Sans, and Space Grotesk',
-  },
-  'inter.woff2': {
-    version: '4.0',
-    global: '',
-    description: 'Inter variable webfont (SIL OFL 1.1)',
-  },
-  'dm-sans.woff2': {
-    version: '4.0',
-    global: '',
-    description: 'DM Sans variable webfont (SIL OFL 1.1)',
-  },
-  'space-grotesk.woff2': {
-    version: '2.0',
-    global: '',
-    description: 'Space Grotesk variable webfont (SIL OFL 1.1)',
-  },
-};
 
 /**
  * Security wrapper appended to `marked.js`: escapes raw HTML blocks (allowing safe bare <br>/<hr>)
@@ -396,141 +276,23 @@ const BROWSER_JSX_RUNNER_JS = `
 })();
 `;
 
-interface EsmLibSpec {
-  esmFile: string;
-  umdFile: string;
-  deps?: readonly string[];
-  globalName: string;
-  exports?: readonly string[];
-  dynamicThreeExports?: boolean;
-}
-
-const OFFLINE_ESM_LIBS: readonly EsmLibSpec[] = [
-  {
-    esmFile: 'esm-react.mjs',
-    umdFile: 'react.js',
-    globalName: 'React',
-    exports: [
-      'Component', 'PureComponent', 'Fragment', 'StrictMode', 'Suspense',
-      'createElement', 'cloneElement', 'createContext', 'createRef',
-      'forwardRef', 'memo', 'lazy', 'useState', 'useEffect', 'useLayoutEffect',
-      'useMemo', 'useCallback', 'useRef', 'useContext', 'useReducer',
-      'useId', 'useTransition', 'useDeferredValue',
-    ],
-  },
-  {
-    esmFile: 'esm-react-dom.mjs',
-    umdFile: 'react-dom.js',
-    deps: ['react.js'],
-    globalName: 'ReactDOM',
-    exports: ['createRoot', 'hydrateRoot', 'createPortal', 'flushSync', 'render'],
-  },
-  {
-    esmFile: 'esm-lucide-react.mjs',
-    umdFile: 'jsx.js',
-    deps: ['react.js', 'lucide.js'],
-    globalName: 'LucideReact',
-  },
-  {
-    esmFile: 'esm-recharts.mjs',
-    umdFile: 'recharts.js',
-    deps: ['react.js'],
-    globalName: 'Recharts',
-    exports: [
-      'ResponsiveContainer', 'LineChart', 'Line', 'BarChart', 'Bar',
-      'AreaChart', 'Area', 'PieChart', 'Pie', 'Cell', 'ScatterChart', 'Scatter',
-      'RadarChart', 'Radar', 'PolarGrid', 'PolarAngleAxis', 'PolarRadiusAxis',
-      'ComposedChart', 'XAxis', 'YAxis', 'ZAxis', 'CartesianGrid',
-      'Tooltip', 'Legend', 'ReferenceLine', 'ReferenceArea', 'Brush',
-    ],
-  },
-  {
-    esmFile: 'esm-papaparse.mjs',
-    umdFile: 'papaparse.js',
-    globalName: 'Papa',
-    exports: ['parse', 'unparse'],
-  },
-  {
-    esmFile: 'esm-lodash.mjs',
-    umdFile: 'lodash.js',
-    globalName: '_',
-    exports: [
-      'debounce', 'throttle', 'groupBy', 'sortBy', 'orderBy', 'cloneDeep',
-      'merge', 'uniq', 'uniqBy', 'chunk', 'flatten', 'flattenDeep', 'sumBy',
-      'meanBy', 'minBy', 'maxBy', 'pick', 'omit', 'get', 'set', 'isEqual',
-      'keyBy', 'mapValues', 'partition', 'range', 'clamp',
-    ],
-  },
-  {
-    esmFile: 'esm-d3.mjs',
-    umdFile: 'd3.js',
-    globalName: 'd3',
-    exports: [
-      'select', 'selectAll', 'scaleLinear', 'scaleBand', 'scaleOrdinal',
-      'scaleTime', 'axisBottom', 'axisLeft', 'line', 'area', 'arc', 'pie',
-      'extent', 'min', 'max', 'sum', 'mean', 'group', 'rollup',
-      'schemeCategory10', 'interpolateBlues', 'format', 'timeFormat', 'csvParse',
-    ],
-  },
-  {
-    esmFile: 'esm-three.mjs',
-    umdFile: 'three.js',
-    globalName: 'THREE',
-    dynamicThreeExports: true,
-  },
-  {
-    esmFile: 'esm-three-addons.mjs',
-    umdFile: 'three-addons.js',
-    deps: ['three.js'],
-    globalName: 'THREE_ADDONS',
-    exports: [
-      'RoomEnvironment',
-      'EffectComposer',
-      'RenderPass',
-      'UnrealBloomPass',
-      'OutputPass',
-      'RoundedBoxGeometry',
-      'OrbitControls',
-      'PointerLockControls',
-      'GLTFLoader',
-      'mergeGeometries',
-    ],
-  },
-  {
-    esmFile: 'esm-katex.mjs',
-    umdFile: 'katex.js',
-    globalName: 'katex',
-    exports: ['render', 'renderToString'],
-  },
-  {
-    esmFile: 'esm-chart.mjs',
-    umdFile: 'chart.js',
-    globalName: 'Chart',
-    exports: ['Chart', 'registerables'],
-  },
-  {
-    esmFile: 'esm-mermaid.mjs',
-    umdFile: 'mermaid.js',
-    globalName: 'mermaid',
-    exports: ['initialize', 'render', 'run', 'parse'],
-  },
-  {
-    esmFile: 'esm-pele.mjs',
-    umdFile: 'pele.js',
-    globalName: 'pele',
-    exports: ['render', 'mount', 'parse', 'detectType', 'supports', 'enableZoom', 'forgetTextWidths'],
-  },
-  {
-    esmFile: 'esm-marked.mjs',
-    umdFile: 'marked.js',
-    globalName: 'marked',
-    exports: ['parse', 'parseInline', 'marked'],
-  },
-];
+type CachedBundledLibEntry = Omit<ArtifactLibEntry, 'url'>;
 
 const decompressedCache = new Map<string, Buffer>();
+const pendingBundledLibs = new Map<string, Promise<Buffer | null>>();
 let cachedLibsDir: string | null = null;
 let cachedThreeExports: string[] | null = null;
+let pendingThreeExports: Promise<string[]> | null = null;
+let cachedBundledLibEntries: readonly CachedBundledLibEntry[] | null = null;
+let pendingBundledLibEntries: Promise<readonly CachedBundledLibEntry[]> | null = null;
+
+function parseThreeExports(raw: string): string[] | null {
+  const parsed = JSON.parse(raw);
+  if (!Array.isArray(parsed)) return null;
+  return parsed.filter(
+    (k): k is string => typeof k === 'string' && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k),
+  );
+}
 
 function resolveArtifactLibsDir(): string {
   if (cachedLibsDir && existsSync(cachedLibsDir)) {
@@ -554,24 +316,33 @@ function resolveArtifactLibsDir(): string {
 function loadThreeExports(): string[] {
   if (cachedThreeExports) return cachedThreeExports;
   try {
-    const raw = readFileSync(join(resolveArtifactLibsDir(), 'three-exports.json'), 'utf8');
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      cachedThreeExports = parsed.filter(
-        (k): k is string => typeof k === 'string' && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k),
-      );
+    const parsed = parseThreeExports(readFileSync(join(resolveArtifactLibsDir(), 'three-exports.json'), 'utf8'));
+    if (parsed) {
+      cachedThreeExports = parsed;
       return cachedThreeExports;
     }
-  } catch {
-    // Fallback minimal Three exports
-  }
-  cachedThreeExports = [
-    'Scene', 'PerspectiveCamera', 'OrthographicCamera', 'WebGLRenderer',
-    'Mesh', 'Group', 'BoxGeometry', 'SphereGeometry', 'PlaneGeometry',
-    'MeshStandardMaterial', 'MeshBasicMaterial', 'AmbientLight',
-    'DirectionalLight', 'PointLight', 'Color', 'Vector3', 'Clock',
-  ];
+  } catch { /* fallback */ }
+  cachedThreeExports = FALLBACK_THREE_EXPORTS;
   return cachedThreeExports;
+}
+
+async function loadThreeExportsAsync(): Promise<string[]> {
+  if (cachedThreeExports) return cachedThreeExports;
+  if (!pendingThreeExports) {
+    pendingThreeExports = (async () => {
+      try {
+        const libsDir = await resolveArtifactLibsDirAsync();
+        const parsed = parseThreeExports(await readFile(join(libsDir, 'three-exports.json'), 'utf8'));
+        cachedThreeExports = parsed ?? FALLBACK_THREE_EXPORTS;
+      } catch {
+        cachedThreeExports = FALLBACK_THREE_EXPORTS;
+      }
+      return cachedThreeExports;
+    })().finally(() => {
+      pendingThreeExports = null;
+    });
+  }
+  return pendingThreeExports;
 }
 
 function cleanArtifactLibName(rawName: string): string | null {
@@ -605,7 +376,7 @@ export function getArtifactImportMapJson(prefix = HI0_ARTIFACT_LIBS_PREFIX): str
   return JSON.stringify({ imports }, null, 2);
 }
 
-function buildVirtualEsmModule(cleanName: string): Buffer | null {
+function buildVirtualEsmModule(cleanName: string, threeExports?: string[]): Buffer | null {
   const spec = OFFLINE_ESM_LIBS.find((item) => item.esmFile === cleanName);
   if (!spec) return null;
 
@@ -633,7 +404,9 @@ function buildVirtualEsmModule(cleanName: string): Buffer | null {
   lines.push(`const __mod = globalThis.${spec.globalName} || {};`);
   lines.push('export default __mod;');
 
-  const exportList = spec.dynamicThreeExports ? loadThreeExports() : (spec.exports ?? []);
+  const exportList = spec.dynamicThreeExports
+    ? (threeExports ?? loadThreeExports())
+    : (spec.exports ?? []);
   for (const sym of exportList) {
     lines.push(`export const ${sym} = __mod.${sym};`);
   }
@@ -672,35 +445,33 @@ const TWIND_V34_PALETTE_TRAILER_JS = `
 })();
 `;
 
+function applyBundledLibTrailer(physicalCanon: string, raw: Buffer): Buffer {
+  if (physicalCanon === 'marked.js') return Buffer.concat([raw, Buffer.from(MARKED_SAFE_GUARD_JS, 'utf8')]);
+  if (physicalCanon === 'jsx.js') return Buffer.concat([raw, Buffer.from(BROWSER_JSX_RUNNER_JS, 'utf8')]);
+  if (physicalCanon === 'tailwind.js') return Buffer.concat([raw, Buffer.from(TWIND_V34_PALETTE_TRAILER_JS, 'utf8')]);
+  return raw;
+}
+
 function readRawBundledLib(canonical: string): Buffer | null {
-  const cached = decompressedCache.get(canonical);
+  const physicalCanon = canonical === 'three-188.js' ? 'three.js' : canonical;
+  const cached = decompressedCache.get(physicalCanon);
   if (cached) return cached;
 
   const libsDir = resolveArtifactLibsDir();
   if (!existsSync(libsDir)) return null;
 
-  // Allow compatibility alias `three-188.js` -> `three.js`
-  const physicalCanon = canonical === 'three-188.js' ? 'three.js' : canonical;
-
   const plainPath = join(libsDir, physicalCanon);
   if (existsSync(plainPath)) {
     const raw = readFileSync(plainPath);
-    decompressedCache.set(canonical, raw);
+    decompressedCache.set(physicalCanon, raw);
     return raw;
   }
 
   const gzPath = join(libsDir, `${physicalCanon}.gz`);
   if (!existsSync(gzPath)) return null;
 
-  let raw: Buffer = gunzipSync(readFileSync(gzPath));
-  if (physicalCanon === 'marked.js') {
-    raw = Buffer.concat([raw, Buffer.from(MARKED_SAFE_GUARD_JS, 'utf8')]);
-  } else if (physicalCanon === 'jsx.js') {
-    raw = Buffer.concat([raw, Buffer.from(BROWSER_JSX_RUNNER_JS, 'utf8')]);
-  } else if (physicalCanon === 'tailwind.js') {
-    raw = Buffer.concat([raw, Buffer.from(TWIND_V34_PALETTE_TRAILER_JS, 'utf8')]);
-  }
-  decompressedCache.set(canonical, raw);
+  const raw = applyBundledLibTrailer(physicalCanon, gunzipSync(readFileSync(gzPath)));
+  decompressedCache.set(physicalCanon, raw);
   return raw;
 }
 
@@ -823,40 +594,90 @@ async function resolveArtifactLibsDirAsync(): Promise<string> {
   return candidates[candidates.length - 1]!;
 }
 
+function formatArtifactLibEntries(
+  entries: readonly CachedBundledLibEntry[],
+  prefix: string,
+): ArtifactLibEntry[] {
+  const p = prefix.endsWith('/') ? prefix : `${prefix}/`;
+  return entries.map((entry) => ({ ...entry, url: `${p}${entry.name}` }));
+}
+
+export async function listArtifactLibsAsync(
+  prefix = HI0_ARTIFACT_LIBS_PREFIX,
+): Promise<ArtifactLibEntry[]> {
+  if (cachedBundledLibEntries) return formatArtifactLibEntries(cachedBundledLibEntries, prefix);
+  if (!pendingBundledLibEntries) {
+    pendingBundledLibEntries = (async () => {
+      const libsDir = await resolveArtifactLibsDirAsync();
+      let rawNames: string[];
+      try {
+        rawNames = await readdir(libsDir);
+      } catch {
+        return [];
+      }
+      const candidates = rawNames.filter((n) => !n.startsWith('.') && n !== 'three-exports.json');
+      const entries: CachedBundledLibEntry[] = [];
+      let nextIndex = 0;
+      const worker = async (): Promise<void> => {
+        while (nextIndex < candidates.length) {
+          const rawName = candidates[nextIndex++]!;
+          const canonical = rawName.endsWith('.gz') ? rawName.slice(0, -3) : rawName;
+          try {
+            const st = await stat(join(libsDir, rawName));
+            if (!st.isFile()) continue;
+            const size = rawName.endsWith('.gz')
+              ? ((await readRawBundledLibAsync(canonical))?.byteLength ?? st.size)
+              : st.size;
+            const meta = BUNDLED_LIB_META[canonical];
+            entries.push({
+              name: canonical,
+              contentType: lookupArtifactMime(canonical),
+              size,
+              ...(meta ? { version: meta.version, global: meta.global, description: meta.description } : {}),
+            });
+          } catch { /* skip unreadable entry */ }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(4, candidates.length) }, worker));
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      if (entries.length > 0) cachedBundledLibEntries = entries;
+      return entries;
+    })().finally(() => {
+      pendingBundledLibEntries = null;
+    });
+  }
+  return formatArtifactLibEntries(await pendingBundledLibEntries, prefix);
+}
+
 async function readRawBundledLibAsync(canonical: string): Promise<Buffer | null> {
-  const cached = decompressedCache.get(canonical);
-  if (cached) return cached;
-
-  const libsDir = await resolveArtifactLibsDirAsync();
   const physicalCanon = canonical === 'three-188.js' ? 'three.js' : canonical;
+  const cached = decompressedCache.get(physicalCanon);
+  if (cached) return cached;
+  const pending = pendingBundledLibs.get(physicalCanon);
+  if (pending) return pending;
 
-  const plainPath = join(libsDir, physicalCanon);
-  try {
-    const raw = await readFile(plainPath);
-    decompressedCache.set(canonical, raw);
+  const loadPromise = (async () => {
+    const libsDir = await resolveArtifactLibsDirAsync();
+    try {
+      const raw = await readFile(join(libsDir, physicalCanon));
+      decompressedCache.set(physicalCanon, raw);
+      return raw;
+    } catch { /* fall through to .gz */ }
+
+    let gzData: Buffer;
+    try {
+      gzData = await readFile(join(libsDir, `${physicalCanon}.gz`));
+    } catch {
+      return null;
+    }
+    const raw = applyBundledLibTrailer(physicalCanon, (await gunzipAsync(gzData)) as Buffer);
+    decompressedCache.set(physicalCanon, raw);
     return raw;
-  } catch {
-    // Fall through to .gz
-  }
-
-  const gzPath = join(libsDir, `${physicalCanon}.gz`);
-  let gzData: Buffer;
-  try {
-    gzData = await readFile(gzPath);
-  } catch {
-    return null;
-  }
-
-  let raw = (await gunzipAsync(gzData)) as Buffer;
-  if (physicalCanon === 'marked.js') {
-    raw = Buffer.concat([raw, Buffer.from(MARKED_SAFE_GUARD_JS, 'utf8')]);
-  } else if (physicalCanon === 'jsx.js') {
-    raw = Buffer.concat([raw, Buffer.from(BROWSER_JSX_RUNNER_JS, 'utf8')]);
-  } else if (physicalCanon === 'tailwind.js') {
-    raw = Buffer.concat([raw, Buffer.from(TWIND_V34_PALETTE_TRAILER_JS, 'utf8')]);
-  }
-  decompressedCache.set(canonical, raw);
-  return raw;
+  })().finally(() => {
+    pendingBundledLibs.delete(physicalCanon);
+  });
+  pendingBundledLibs.set(physicalCanon, loadPromise);
+  return loadPromise;
 }
 
 export async function readArtifactLibAsync(
@@ -866,29 +687,25 @@ export async function readArtifactLibAsync(
   const clean = cleanArtifactLibName(rawName);
   if (!clean || clean === 'three-exports.json') return null;
 
-  if (clean === 'manifest.json' || clean === 'importmap.json' || clean === 'importmap-three-188.json') {
-    return readArtifactLib(clean, prefix);
+  if (clean === 'manifest.json') {
+    const json = JSON.stringify({ libraries: await listArtifactLibsAsync(prefix) }, null, 2);
+    return { ok: true, data: Buffer.from(json, 'utf8'), contentType: 'application/json; charset=utf-8', cacheable: false };
+  }
+  if (clean === 'importmap.json' || clean === 'importmap-three-188.json') {
+    return { ok: true, data: Buffer.from(getArtifactImportMapJson(prefix), 'utf8'), contentType: 'application/json; charset=utf-8', cacheable: true };
   }
 
   const normalizedEsm = clean === 'esm-three-188.mjs' ? 'esm-three.mjs' : clean;
-  if (OFFLINE_ESM_LIBS.some((item) => item.esmFile === normalizedEsm)) {
-    const esmBuf = buildVirtualEsmModule(normalizedEsm);
+  const esmSpec = OFFLINE_ESM_LIBS.find((item) => item.esmFile === normalizedEsm);
+  if (esmSpec) {
+    const threeExports = esmSpec.dynamicThreeExports ? await loadThreeExportsAsync() : undefined;
+    const esmBuf = buildVirtualEsmModule(normalizedEsm, threeExports);
     if (esmBuf) {
-      return {
-        ok: true,
-        data: esmBuf,
-        contentType: 'text/javascript; charset=utf-8',
-        cacheable: true,
-      };
+      return { ok: true, data: esmBuf, contentType: 'text/javascript; charset=utf-8', cacheable: true };
     }
   }
 
   const raw = await readRawBundledLibAsync(clean);
   if (!raw) return null;
-  return {
-    ok: true,
-    data: raw,
-    contentType: lookupArtifactMime(clean),
-    cacheable: true,
-  };
+  return { ok: true, data: raw, contentType: lookupArtifactMime(clean), cacheable: true };
 }

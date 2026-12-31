@@ -19,7 +19,7 @@ import type { ArtifactAssetManager } from './artifact-assets.js';
 import type { ArtifactCommentsManager } from './artifact-comments.js';
 import {
   serveArtifactBlobResponse,
-  serveOfflineArtifactLib,
+  serveOfflineArtifactLibAsync,
   serveStaticArtifactFile,
   serveTranspiledArtifactScript,
   TranspiledArtifactScriptCache,
@@ -383,7 +383,10 @@ export class ArtifactLanShareManager {
   private readonly store: ArtifactStore;
   private readonly assets: ArtifactAssetManager;
   private readonly comments: ArtifactCommentsManager;
-  private readonly getAgentReference?: (id: string, version?: number) => ResolvedAgentReference | null;
+  private readonly getAgentReference?: (
+    id: string,
+    version?: number,
+  ) => ResolvedAgentReference | null | Promise<ResolvedAgentReference | null>;
   private readonly activeByArtifact = new Map<string, ActiveLanShare>();
   private readonly activeByToken = new Map<string, ActiveLanShare>();
   private readonly activeByPageKey = new Map<string, ActiveLanShare>();
@@ -396,7 +399,10 @@ export class ArtifactLanShareManager {
     store: ArtifactStore;
     assets: ArtifactAssetManager;
     comments: ArtifactCommentsManager;
-    getAgentReference?: (id: string, version?: number) => ResolvedAgentReference | null;
+    getAgentReference?: (
+      id: string,
+      version?: number,
+    ) => ResolvedAgentReference | null | Promise<ResolvedAgentReference | null>;
   }) {
     this.store = deps.store;
     this.assets = deps.assets;
@@ -473,14 +479,14 @@ export class ArtifactLanShareManager {
     const pathname = url.pathname;
 
     // 1. Offline libraries (`/__hi0_libs/*` & `/a/_libs/*`)
-    if (serveOfflineArtifactLib(req, res, pathname)) {
+    if (await serveOfflineArtifactLibAsync(req, res, pathname)) {
       return;
     }
 
     // 2. Shared artifact blobs (`/_blob/<assetId>`) — only for actively LAN-shared artifacts
     if (pathname.startsWith('/_blob/')) {
       const assetId = pathname.slice('/_blob/'.length);
-      const resolved = this.assets.resolveBlob(assetId);
+      const resolved = await this.assets.resolveBlobAsync(assetId);
       const allowedBlob =
         resolved && this.activeByArtifact.has(resolved.artifactId)
           ? { absPath: resolved.absPath, contentType: resolved.meta.contentType }
@@ -514,7 +520,7 @@ export class ArtifactLanShareManager {
       }
       const rel = slash >= 0 ? rest.slice(slash + 1) || ARTIFACT_PAGE_FILE : ARTIFACT_PAGE_FILE;
       if (
-        tryServeArtifactMarkdownNegotiation(req, res, {
+        await tryServeArtifactMarkdownNegotiation(req, res, {
           relPath: rel,
           getAgentReference: this.getAgentReference
             ? () => this.getAgentReference!(share.artifactId, latest.n)
@@ -611,7 +617,7 @@ export class ArtifactLanShareManager {
 
     if (segs.length === 1) {
       if (this.getAgentReference && acceptsMarkdown(req.headers.accept)) {
-        const resolvedRef = this.getAgentReference(share.artifactId, latest.n);
+        const resolvedRef = await this.getAgentReference(share.artifactId, latest.n);
         if (resolvedRef) {
           this.sendLanMarkdownResponse(res, method, resolvedRef);
           return;
@@ -637,7 +643,7 @@ export class ArtifactLanShareManager {
       (method === 'GET' || method === 'HEAD') &&
       this.getAgentReference
     ) {
-      const resolvedRef = this.getAgentReference(share.artifactId, latest.n);
+      const resolvedRef = await this.getAgentReference(share.artifactId, latest.n);
       if (!resolvedRef) {
         res.writeHead(404);
         res.end();
