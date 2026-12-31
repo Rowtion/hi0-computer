@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { WindowEntry } from 'wland/client';
 import type { BrowserTabItem } from './hi0-browser-helpers';
+import { isHostBrowserTabStateEqual } from './host-browser-tab-sync';
 import type { LiveActivityHighlight } from '../types/activity';
 import {
   appendViewerTokenToUrl,
@@ -806,17 +807,21 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
       applyActiveSurface(state.activeSurface, 'ws');
       return;
     }
-    const hadTabs = cur.apiTabsRef.current.length > 0;
+    const prevTabs = cur.apiTabsRef.current;
+    const prevActiveTabId = cur.activeTabIdRef.current;
+    const hadTabs = prevTabs.length > 0;
     const reconciled = reconcileHostBrowserTabs(
       state.tabs,
       cur.closingIdsRef.current,
-      cur.activeTabIdRef.current,
+      prevActiveTabId,
       state.activeTabId,
       cur.lastServerActiveTabIdRef.current,
       cur.userPickedTabRef.current,
     );
     cur.lastServerActiveTabIdRef.current = reconciled.nextLastServerActiveTabId;
-    cur.onTabsSynced(reconciled.tabs, reconciled.activeTabId, !hadTabs && reconciled.tabs.length > 0);
+    if (!isHostBrowserTabStateEqual(prevTabs, prevActiveTabId, reconciled.tabs, reconciled.activeTabId)) {
+      cur.onTabsSynced(reconciled.tabs, reconciled.activeTabId, !hadTabs && reconciled.tabs.length > 0);
+    }
     applyActiveSurface(state.activeSurface, 'ws');
   };
   handleStateChangeRef.current = handleStateChange;

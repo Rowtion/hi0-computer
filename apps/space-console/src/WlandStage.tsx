@@ -36,10 +36,12 @@ import {
   resolveNextViewportSize,
   type AgentStageWindowInput,
   type DragSnapZone,
+  type RafCoalescer,
   type SnapSide,
   type ViewportSize,
   type WindowRect,
 } from './window-layout';
+import { syncWindowTitlebarButtonLabels } from './stage-decoration-guards';
 import {
   createWaylandSnapshotCapturer,
   type WaylandSnapshotCapturer,
@@ -76,6 +78,7 @@ import {
   type HostBrowserActiveSurface,
   type HostBrowserContextRequest,
 } from './components/host-browser-helpers';
+import { planHostBrowserTabSync } from './components/host-browser-tab-sync';
 import {
   DesktopAudioPlayer,
   shouldRunDesktopAudioStream,
@@ -697,30 +700,12 @@ function attachWindowDecorations(
   if (titleEl && titleEl.textContent !== badge.label) {
     titleEl.textContent = badge.label;
   }
-  const menuBtnEl = bar.querySelector<HTMLButtonElement>('.hi0-win-ghost--menu');
-  if (menuBtnEl) {
-    const label = t('stage.window.actionsMenuAria');
-    menuBtnEl.setAttribute('aria-label', label);
-    menuBtnEl.title = label;
-  }
-  const minBtnEl = bar.querySelector<HTMLButtonElement>('.hi0-win-ghost--minimize');
-  if (minBtnEl) {
-    const label = t('stage.window.minimize');
-    minBtnEl.setAttribute('aria-label', label);
-    minBtnEl.title = label;
-  }
-  const maxBtnEl = bar.querySelector<HTMLButtonElement>('.hi0-win-ghost--maximize');
-  if (maxBtnEl) {
-    const label = t('stage.window.maximizeToggle');
-    maxBtnEl.setAttribute('aria-label', label);
-    maxBtnEl.title = label;
-  }
-  const closeBtnEl = bar.querySelector<HTMLButtonElement>('.hi0-win-ghost--close');
-  if (closeBtnEl) {
-    const label = t('common.close');
-    closeBtnEl.setAttribute('aria-label', label);
-    closeBtnEl.title = label;
-  }
+  syncWindowTitlebarButtonLabels(bar, {
+    menu: t('stage.window.actionsMenuAria'),
+    minimize: t('stage.window.minimize'),
+    maximize: t('stage.window.maximizeToggle'),
+    close: t('common.close'),
+  });
   const iconWrap = bar.querySelector<HTMLSpanElement>('.hi0-win-app-icon-wrap');
   const iconImg = bar.querySelector<HTMLImageElement>('.hi0-win-app-icon');
   if (iconWrap && iconImg) {
@@ -1727,15 +1712,38 @@ export const WlandStage = memo(function WlandStage({
     ) => void
   >(() => {});
 
+  const publishCurrentRef = useRef<() => void>(() => {});
+  const publishCoalescerRef = useRef<RafCoalescer<void> | null>(null);
+  const schedulePublishCurrent = () => {
+    if (!publishCoalescerRef.current) {
+      publishCoalescerRef.current = createRafCoalescer<void>(() => {
+        publishCurrentRef.current();
+      });
+    }
+    publishCoalescerRef.current.schedule(undefined);
+  };
+
   const applyHostBrowserTabs = (
     tabs: BrowserTabItem[],
     activeTabId: string | null,
     becameNonEmpty: boolean,
   ) => {
-    setApiBrowserTabs(tabs);
-    apiBrowserTabsRef.current = tabs;
-    setBrowserActiveTabId(activeTabId);
-    browserActiveTabIdRef.current = activeTabId;
+    const plan = planHostBrowserTabSync(
+      apiBrowserTabsRef.current,
+      browserActiveTabIdRef.current,
+      tabs,
+      activeTabId,
+      becameNonEmpty,
+    );
+    if (!plan.shouldSyncState) return;
+    if (plan.tabsChanged) {
+      setApiBrowserTabs(tabs);
+      apiBrowserTabsRef.current = tabs;
+    }
+    if (plan.activeTabChanged) {
+      setBrowserActiveTabId(activeTabId);
+      browserActiveTabIdRef.current = activeTabId;
+    }
     if (tabs.length === 0) {
       if (!showBrowserInstallGuideRef.current) {
         windowZMapRef.current.delete(HOST_BROWSER_WINDOW_KEY);
@@ -1772,7 +1780,9 @@ export const WlandStage = memo(function WlandStage({
       }
       }
     }
-    requestAnimationFrame(() => publishCurrent());
+    if (plan.shouldPublishStage) {
+      schedulePublishCurrent();
+    }
   };
 
   const refreshBrowserTabsRef = useRef<() => Promise<void>>(async () => {});
@@ -1926,7 +1936,7 @@ export const WlandStage = memo(function WlandStage({
     }
 
     if (changedAny && !opts?.fromSyncAllWindows) {
-      requestAnimationFrame(() => publishCurrent());
+      schedulePublishCurrent();
     }
   };
 
@@ -2008,7 +2018,7 @@ export const WlandStage = memo(function WlandStage({
       setBrowserPreferredLayout('overview');
     }
     focusActiveBrowserSurface();
-    requestAnimationFrame(() => publishCurrent());
+    schedulePublishCurrent();
   };
 
   const captureWaylandSnapshots = () => {
@@ -2039,7 +2049,7 @@ export const WlandStage = memo(function WlandStage({
     if (unifiedSpatialStageRef.current) {
       applyWaylandCanvasProjection(waylandProjectionRef.current);
     }
-    requestAnimationFrame(() => publishCurrent());
+    schedulePublishCurrent();
     captureWaylandSnapshots();
   };
 
@@ -2058,7 +2068,7 @@ export const WlandStage = memo(function WlandStage({
         setBrowserPreferredLayout('single');
         const wlNow = wlandRef.current;
         wlNow?.windows().find((w) => w.key === targetCard.key)?.raise();
-        requestAnimationFrame(() => publishCurrent());
+        schedulePublishCurrent();
       }
       return;
     }
@@ -2096,7 +2106,7 @@ export const WlandStage = memo(function WlandStage({
         raiseWindowKey(target.key, vw?.element ?? null, true);
       }
     }
-    requestAnimationFrame(() => publishCurrent());
+    schedulePublishCurrent();
   };
 
   const closeHostBrowser = () => {
@@ -2108,7 +2118,7 @@ export const WlandStage = memo(function WlandStage({
       setBrowserFocused(false);
       browserFocusedRef.current = false;
       windowZMapRef.current.delete(HOST_BROWSER_WINDOW_KEY);
-      requestAnimationFrame(() => publishCurrent());
+      schedulePublishCurrent();
       return;
     }
 
@@ -2149,7 +2159,7 @@ export const WlandStage = memo(function WlandStage({
     browserMinimizedRef.current = keepParkedForRemainingStageItems;
     browserActiveTabIdRef.current = null;
     windowZMapRef.current.delete(HOST_BROWSER_WINDOW_KEY);
-    requestAnimationFrame(() => publishCurrent());
+    schedulePublishCurrent();
 
     void hubMutate('/api/browser/close-all', {
       method: 'POST',
@@ -2504,7 +2514,7 @@ export const WlandStage = memo(function WlandStage({
             if (live.minimized) live.restore();
             live.raise();
           }
-          requestAnimationFrame(() => publishCurrent());
+          schedulePublishCurrent();
         },
         restore() {
           this.raise();
@@ -2552,6 +2562,11 @@ export const WlandStage = memo(function WlandStage({
     onWindowsChangeRef.current?.(list, wl.view.stats);
     reportWindowsToHub(list);
   };
+  publishCurrentRef.current = publishCurrent;
+
+  useEffect(() => () => {
+    publishCoalescerRef.current?.cancel();
+  }, []);
 
   useEffect(() => {
     nativeFocusedRef.current = nativeFocused;
@@ -2714,7 +2729,7 @@ export const WlandStage = memo(function WlandStage({
       if (hostBrowser.isHostBrowserModeRef.current && hostBrowser.activeSurfaceRef.current) {
         applyHostBrowserHandoffRef.current(hostBrowser.activeSurfaceRef.current, { changed: true });
       }
-      requestAnimationFrame(() => publishCurrent());
+      schedulePublishCurrent();
       return;
     }
 
@@ -2722,7 +2737,7 @@ export const WlandStage = memo(function WlandStage({
     if (isAgentStage) {
       // AWAITING_HUMAN in-place takeover: stay on Agent Stage without desktop relayout churn.
       wasAgentStageRef.current = true;
-      requestAnimationFrame(() => publishCurrent());
+      schedulePublishCurrent();
       return;
     }
 
@@ -2777,8 +2792,7 @@ export const WlandStage = memo(function WlandStage({
   // Re-fit read-only scaled Wayland surfaces whenever viewport or browser frame changes during AGENT_CONTROL
   useEffect(() => {
     if (!isAgentControl) return;
-    const raf = requestAnimationFrame(() => publishCurrent());
-    return () => cancelAnimationFrame(raf);
+    schedulePublishCurrent();
   }, [isAgentControl, stageViewport.width, stageViewport.height, browserRect, browserMaximized, liveSurfaceCount]);
 
   // On-demand single lightweight JSON geometry lookup (zero polling, zero PNGs) for exact Agent pointer coordinates
@@ -3898,7 +3912,7 @@ export const WlandStage = memo(function WlandStage({
         if (live.minimized) live.restore();
         live.raise();
       }
-      requestAnimationFrame(() => publishCurrent());
+      schedulePublishCurrent();
       return;
     }
     if (item.kind === 'browser-tab' && item.tabId) {
@@ -4058,7 +4072,7 @@ export const WlandStage = memo(function WlandStage({
     browserActiveTabIdRef.current = tabId;
     setBrowserNavError(null);
     focusActiveBrowserSurface();
-    requestAnimationFrame(() => publishCurrent());
+    schedulePublishCurrent();
     void hubMutate('/api/browser/tabs/activate', {
       method: 'POST',
       json: { id: tabId },
@@ -4116,7 +4130,7 @@ export const WlandStage = memo(function WlandStage({
         setBrowserMinimized(false);
         browserMinimizedRef.current = false;
         focusActiveBrowserSurface();
-        requestAnimationFrame(() => publishCurrent());
+        schedulePublishCurrent();
         return true;
       }
       setBrowserNavError(formatBrowserNavError(errorCode, errorText));
@@ -4168,7 +4182,7 @@ export const WlandStage = memo(function WlandStage({
         setBrowserMinimized(false);
         browserMinimizedRef.current = false;
         focusActiveBrowserSurface();
-        requestAnimationFrame(() => publishCurrent());
+        schedulePublishCurrent();
         return true;
       }
     }
@@ -4237,7 +4251,7 @@ export const WlandStage = memo(function WlandStage({
       setBrowserActiveTabId(nextActiveId);
       browserActiveTabIdRef.current = nextActiveId;
     }
-    requestAnimationFrame(() => publishCurrent());
+    schedulePublishCurrent();
 
     void hubMutate<{ ok?: boolean; activeTabId?: string | null; tabs?: BrowserTabItem[] }>(
       '/api/browser/tabs/close',
@@ -4255,7 +4269,7 @@ export const WlandStage = memo(function WlandStage({
           setApiBrowserTabs(nextTabs);
           apiBrowserTabsRef.current = nextTabs;
         }
-        requestAnimationFrame(() => publishCurrent());
+        schedulePublishCurrent();
       }
     });
   };
@@ -4524,7 +4538,7 @@ export const WlandStage = memo(function WlandStage({
           onInteract={() => {
             setBrowserContextMenu(null);
             focusActiveBrowserSurface();
-            requestAnimationFrame(() => publishCurrent());
+            schedulePublishCurrent();
           }}
           onContextMenuRequest={handleBrowserContextMenuRequest}
         />
@@ -4693,7 +4707,7 @@ export const WlandStage = memo(function WlandStage({
                   onOpenExternalUrl={onOpenExternalUrl}
                   onFocus={() => {
                     focusActiveBrowserSurface();
-                    requestAnimationFrame(() => publishCurrent());
+                    schedulePublishCurrent();
                   }}
                   onRectChange={(next) => {
                     userPositionedBrowserRef.current = true;
@@ -4738,7 +4752,7 @@ export const WlandStage = memo(function WlandStage({
                       if (live.minimized) live.restore();
                       live.raise();
                     }
-                    requestAnimationFrame(() => publishCurrent());
+                    schedulePublishCurrent();
                   }}
                   onCloseWaylandCard={(key) => {
                     const wlNow = wlandRef.current;
