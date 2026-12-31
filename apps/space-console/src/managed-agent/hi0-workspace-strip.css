@@ -401,13 +401,7 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .hi0-di-island__avatar[data-working='true']::after {
-    animation: hi0-di-island-spin 1s linear infinite;
-  }
-}
-
-@keyframes hi0-di-island-spin {
-  to {
-    transform: rotate(360deg);
+    animation: hi0-spin 1s linear infinite;
   }
 }
 
@@ -938,16 +932,7 @@
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  animation: hi0-mission-fade 180ms var(--md-sys-motion-easing-standard);
-}
-
-@keyframes hi0-mission-fade {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
+  animation: hi0-fade-in 180ms var(--md-sys-motion-easing-standard);
 }
 
 .hi0-mission-band {

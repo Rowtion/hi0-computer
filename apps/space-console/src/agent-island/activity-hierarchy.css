@@ -111,13 +111,7 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .hi0-hier__avatar-ring[data-running='true']::before {
-    animation: hi0-hier-spin 1.1s linear infinite;
-  }
-}
-
-@keyframes hi0-hier-spin {
-  to {
-    transform: rotate(360deg);
+    animation: hi0-spin 1.1s linear infinite;
   }
 }
 

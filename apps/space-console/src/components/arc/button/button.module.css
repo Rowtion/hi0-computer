@@ -42,7 +42,6 @@
 .chip.md { min-height: 28px; padding-inline: 13px; border-radius: var(--md-sys-shape-corner-full, var(--radius-pill, 9999px)); }
 .chip.lg { min-height: 32px; padding-inline: 16px; border-radius: var(--md-sys-shape-corner-full, var(--radius-pill, 9999px)); }
 .loader { position: absolute; left: 50%; top: 50%; display: grid; width: var(--space-4); height: var(--space-4); margin: calc(var(--space-4) / -2); }
-.spinner { border: 1.5px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .7s linear infinite; }
+.spinner { border: 1.5px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: var(--hi0-keyframe-spin, hi0-spin) .7s linear infinite; }
 .loadingLabel { opacity: 0; }
-@keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .button { transition: none; } .button:active:not(:disabled):not([aria-disabled="true"]) { transform: none; } .labelSlot { transition: opacity var(--duration-instant) linear; } .spinner { animation-duration: .01ms; animation-iteration-count: 1; } }

@@ -493,13 +493,7 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .hi0-cap-island__avatar[data-working='true']::after {
-    animation: hi0-cap-island-spin 1s linear infinite;
-  }
-}
-
-@keyframes hi0-cap-island-spin {
-  to {
-    transform: rotate(360deg);
+    animation: hi0-spin 1s linear infinite;
   }
 }
 

@@ -1535,19 +1535,6 @@
   overflow-wrap: anywhere;
 }
 
-.hi0-spin {
-  animation: hi0-spin-kf 0.9s linear infinite;
-}
-
-@keyframes hi0-spin-kf {
-  from {
-    transform: rotate(0deg);
-  }
-  to {
-    transform: rotate(360deg);
-  }
-}
-
 /* Single-Column Responsive Narrow Container */
 @container hi0-syswin (max-width: 720px) {
   .hi0-macset__scroll {
@@ -1583,8 +1570,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .hi0-macset__stack--enter,
-  .hi0-spin {
+  .hi0-macset__stack--enter {
     animation: none;
   }
 

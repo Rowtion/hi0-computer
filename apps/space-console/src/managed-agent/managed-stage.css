@@ -880,15 +880,6 @@
 }
 
 /* ── Single-Orb First-Boot Abyss Veil & In-Place 4-Act Transform (Zero Duplicate Orb, Zero Blur) ── */
-@keyframes hi0-abyss-veil-in {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
-}
-
 @keyframes hi0-spirit-orb-abyss-enter {
   from {
     opacity: 1;
@@ -918,7 +909,7 @@
   background: var(--hi0-abyss-bg, var(--hi0-canvas));
   opacity: 1;
   pointer-events: none;
-  animation: hi0-abyss-veil-in 480ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  animation: hi0-fade-in 480ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
   transition: opacity 1050ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
@@ -3117,13 +3108,7 @@
 }
 
 .hi0-stmp__spin {
-  animation: hi0-stmp-spin 900ms linear infinite;
-}
-
-@keyframes hi0-stmp-spin {
-  to {
-    transform: rotate(360deg);
-  }
+  animation: hi0-spin 900ms linear infinite;
 }
 
 .hi0-stmp__items {

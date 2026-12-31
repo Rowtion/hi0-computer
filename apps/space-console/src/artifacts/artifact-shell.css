@@ -1190,16 +1190,7 @@
 }
 
 .hi0-art-spin {
-  animation: hi0-art-spin 1s linear infinite;
-}
-
-@keyframes hi0-art-spin {
-  from {
-    transform: rotate(0deg);
-  }
-  to {
-    transform: rotate(360deg);
-  }
+  animation: hi0-spin 1s linear infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {

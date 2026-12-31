@@ -509,12 +509,6 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .hi0-im__send-spinner {
-    animation: hi0-im-spin 0.9s linear infinite;
-  }
-}
-
-@keyframes hi0-im-spin {
-  to {
-    transform: rotate(360deg);
+    animation: hi0-spin 0.9s linear infinite;
   }
 }
