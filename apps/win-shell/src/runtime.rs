@@ -552,9 +552,11 @@ pub fn consume_show_window_once_marker() -> bool {
     false
 }
 
-pub fn pending_update_handoff_path() -> PathBuf {
-    app_data_dir().join("pending-update.json")
-}
+#[cfg(test)]
+pub use crate::update_handoff::validate_pending_update_handoff;
+pub use crate::update_handoff::{
+    pending_update_handoff_path, PendingUpdateHandoff, PreparedUpdateRunner, ValidatedUpdateHandoff,
+};
 
 pub fn clear_pending_update_handoff() {
     let path = pending_update_handoff_path();
@@ -587,116 +589,6 @@ pub fn strip_win_verbatim_prefix(path: &Path) -> PathBuf {
         return PathBuf::from(rest);
     }
     path.to_path_buf()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PendingUpdateHandoff {
-    pub staged_exe_path: String,
-    pub staging_root_dir: String,
-    pub target_install_dir: String,
-    pub shell_pid: Option<u32>,
-    pub created_at: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ValidatedUpdateHandoff {
-    pub staged_exe_path: PathBuf,
-    pub staging_root_dir: PathBuf,
-    pub target_install_dir: PathBuf,
-    pub shell_pid: u32,
-    pub created_at: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PreparedUpdateRunner {
-    pub runner_exe_path: PathBuf,
-    pub manifest_path: PathBuf,
-}
-
-pub fn validate_pending_update_handoff(
-    raw_json: &str,
-    expected_shell_pid: u32,
-    updates_root: &Path,
-    now_ms: u64,
-) -> Option<ValidatedUpdateHandoff> {
-    let parsed: PendingUpdateHandoff = serde_json::from_str(raw_json.trim()).ok()?;
-    if parsed.shell_pid != Some(expected_shell_pid) {
-        return None;
-    }
-    let created_at = parsed.created_at?;
-    if now_ms.saturating_sub(created_at) > 300_000 || created_at > now_ms.saturating_add(60_000) {
-        return None;
-    }
-
-    let staging_root_dir = PathBuf::from(parsed.staging_root_dir.trim());
-    let staging_dir_name = staging_root_dir.file_name()?.to_str()?;
-    if !staging_dir_name
-        .to_ascii_lowercase()
-        .starts_with("hi0-win-update-stage-")
-    {
-        return None;
-    }
-    let staging_meta = fs::symlink_metadata(&staging_root_dir).ok()?;
-    if !staging_meta.file_type().is_dir() {
-        return None;
-    }
-
-    let staged_exe_path = PathBuf::from(parsed.staged_exe_path.trim());
-    let exe_name = staged_exe_path.file_name()?.to_str()?.to_ascii_lowercase();
-    if !exe_name.starts_with("hi0-") || !exe_name.ends_with(".exe") {
-        return None;
-    }
-    let exe_meta = fs::symlink_metadata(&staged_exe_path).ok()?;
-    if !exe_meta.file_type().is_file() {
-        return None;
-    }
-
-    let canon_updates_root = fs::canonicalize(updates_root).ok()?;
-    let canon_staging_root = fs::canonicalize(&staging_root_dir).ok()?;
-    let canon_staged_exe = fs::canonicalize(&staged_exe_path).ok()?;
-    if canon_staging_root == canon_updates_root
-        || !canon_staging_root.starts_with(&canon_updates_root)
-    {
-        return None;
-    }
-    if !canon_staged_exe.starts_with(&canon_staging_root) {
-        return None;
-    }
-
-    let target_install_dir = PathBuf::from(parsed.target_install_dir.trim());
-    let target_meta = fs::symlink_metadata(&target_install_dir).ok()?;
-    if !target_meta.file_type().is_dir() {
-        return None;
-    }
-    if !target_install_dir.join("Hi0.exe").is_file() {
-        return None;
-    }
-    let canon_target_dir = fs::canonicalize(&target_install_dir).ok()?;
-
-    Some(ValidatedUpdateHandoff {
-        staged_exe_path: strip_win_verbatim_prefix(&canon_staged_exe),
-        staging_root_dir: strip_win_verbatim_prefix(&canon_staging_root),
-        target_install_dir: strip_win_verbatim_prefix(&canon_target_dir),
-        shell_pid: expected_shell_pid,
-        created_at,
-    })
-}
-
-pub fn consume_pending_update_handoff() -> Option<ValidatedUpdateHandoff> {
-    let handoff_path = pending_update_handoff_path();
-    let raw = fs::read_to_string(&handoff_path).ok()?;
-    let _ = fs::remove_file(&handoff_path);
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    validate_pending_update_handoff(
-        &raw,
-        std::process::id(),
-        &windows_updates_root_dir(),
-        now_ms,
-    )
 }
 
 pub fn resolve_updater_helper_exe(target_install_dir: &Path) -> Option<PathBuf> {

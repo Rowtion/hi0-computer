@@ -167,7 +167,7 @@ mod imp {
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FlashWindowEx, GetClientRect, GetForegroundWindow, MessageBoxW, ShowWindow, FLASHWINFO,
-        FLASHW_TIMERNOFG, FLASHW_TRAY, IDYES, MB_ICONERROR, MB_YESNO, SW_SHOWNOACTIVATE,
+        FLASHW_TIMERNOFG, FLASHW_TRAY, IDYES, MB_ICONERROR, MB_OK, MB_YESNO, SW_SHOWNOACTIVATE,
         WM_ENDSESSION, WM_ERASEBKGND, WM_NCDESTROY, WM_QUERYENDSESSION,
     };
 
@@ -984,6 +984,19 @@ mod imp {
         }
     }
 
+    pub fn show_error_ok_dialog(title: &str, message: &str) {
+        unsafe {
+            let wide_title = to_wide_null(title);
+            let wide_msg = to_wide_null(message);
+            MessageBoxW(
+                std::ptr::null_mut(),
+                wide_msg.as_ptr(),
+                wide_title.as_ptr(),
+                MB_ICONERROR | MB_OK,
+            );
+        }
+    }
+
     pub fn show_error_yes_no_dialog(title: &str, message: &str) -> bool {
         unsafe {
             let wide_title = to_wide_null(title);
@@ -1178,6 +1191,8 @@ mod imp {
         false
     }
 
+    pub fn show_error_ok_dialog(_title: &str, _message: &str) {}
+
     pub fn show_error_yes_no_dialog(_title: &str, _message: &str) -> bool {
         false
     }
@@ -1213,7 +1228,8 @@ pub use imp::{
     apply_window_chrome, detect_system_dark_mode, detect_system_locale, dpapi_protect,
     dpapi_unprotect, fill_random_bytes, get_monitor_work_area, install_end_session_handler,
     read_pe_file_major_version, request_window_attention, set_window_dark_mode,
-    show_error_yes_no_dialog, show_window_no_activate, JobObjectGuard, SingleInstanceGuard,
+    show_error_ok_dialog, show_error_yes_no_dialog, show_window_no_activate, JobObjectGuard,
+    SingleInstanceGuard,
 };
 
 pub fn assign_child_to_job(job: &Option<JobObjectGuard>, child: &Child) {

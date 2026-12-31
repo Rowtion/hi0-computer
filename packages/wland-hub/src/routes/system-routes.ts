@@ -1620,6 +1620,18 @@ export function createSystemRouteHandler(deps: {
       return true;
     }
 
+    if (req.method === 'POST' && url.pathname === '/api/system/shell-pid') {
+      const body = (await deps.readJsonBody(req)) as { shellPid?: unknown };
+      const pid = body?.shellPid;
+      if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 1) {
+        deps.sendJson(res, 400, { ok: false, error: 'shellPid must be an integer greater than 1' });
+        return true;
+      }
+      deps.appUpdater.setShellPid?.(pid);
+      deps.sendJson(res, 200, { ok: true, shellPid: pid });
+      return true;
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/system/update-apply') {
       if (!deps.appUpdater.canSelfUpdate()) {
         sendApiError(deps.sendJson, res, 400, {

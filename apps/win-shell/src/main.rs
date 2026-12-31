@@ -2,6 +2,7 @@
 
 mod i18n;
 mod runtime;
+mod update_handoff;
 mod win32;
 
 use std::env;
@@ -32,13 +33,17 @@ use tao::platform::windows::WindowExtWindows;
 use crate::i18n::ShellStrings;
 use crate::runtime::{
     attach_hub_stdout_bridge, build_hub_auth_url, clear_pending_update_handoff,
-    consume_pending_update_handoff, consume_show_window_once_marker, flush_shell_logs,
-    is_local_port_available, load_persisted_theme_preference, log_shell, open_logs_folder,
-    open_url_in_browser, pick_free_local_port, prepare_staged_updater_runner, probe_hub_status,
-    probe_hub_status_detailed, probe_hub_status_with_timeout, resolve_hub_session_token,
-    resolve_runtime_paths, save_theme_preference, spawn_detached_updater_runner, spawn_hub_process,
+    consume_show_window_once_marker, flush_shell_logs, is_local_port_available,
+    load_persisted_theme_preference, log_shell, open_logs_folder, open_url_in_browser,
+    pick_free_local_port, probe_hub_status, probe_hub_status_detailed,
+    probe_hub_status_with_timeout, resolve_hub_session_token, resolve_runtime_paths,
+    save_theme_preference, spawn_detached_updater_runner, spawn_hub_process,
     terminate_stale_hub_on_port, webview_data_dir, HubListeningSignal, HubProbeResult,
     HubStatusProbe, ShellWakeCommand, ThemePreference, SHELL_LOG_FLUSH_TIMEOUT,
+};
+use crate::update_handoff::{
+    complete_quit_for_update_after_teardown_with, format_pre_teardown_update_error_dialog,
+    prepare_quit_for_update, relaunch_hi0_non_elevated, sync_reused_hub_shell_pid,
 };
 #[cfg(windows)]
 use crate::win32::{
@@ -46,8 +51,9 @@ use crate::win32::{
     request_window_attention, set_window_dark_mode, show_window_no_activate,
 };
 use crate::win32::{
-    assign_child_to_job, detect_system_dark_mode, detect_system_locale, show_error_yes_no_dialog,
-    EndSessionReason, JobObjectGuard, MonitorWorkArea, SingleInstanceGuard,
+    assign_child_to_job, detect_system_dark_mode, detect_system_locale, show_error_ok_dialog,
+    show_error_yes_no_dialog, EndSessionReason, JobObjectGuard, MonitorWorkArea,
+    SingleInstanceGuard,
 };
 
 const WINDOW_TITLE: &str = "Hi0 Computer";
@@ -1858,25 +1864,27 @@ fn run_hub_bootstrap(
                 terminate_stale_hub_on_port(port);
             }
             PreSpawnHubAction::ReuseReady(probe) => {
-                {
-                    let mut guard = hub_state.lock().unwrap();
-                    if let Some(expected) = expected_gen {
-                        if guard.hub_generation != expected {
-                            return;
+                if sync_reused_hub_shell_pid(port, &session_token, shell_owns_hub) {
+                    {
+                        let mut guard = hub_state.lock().unwrap();
+                        if let Some(expected) = expected_gen {
+                            if guard.hub_generation != expected {
+                                return;
+                            }
                         }
+                        guard.loaded = true;
                     }
-                    guard.loaded = true;
+                    let url = build_hub_auth_url("127.0.0.1", port, &session_token);
+                    log_shell(&format!(
+                        "hub ready port={port} needs_onboarding={}",
+                        probe.needs_onboarding
+                    ));
+                    let _ = proxy.send_event(UserEvent::HubReady {
+                        url,
+                        needs_onboarding: probe.needs_onboarding,
+                    });
+                    return;
                 }
-                let url = build_hub_auth_url("127.0.0.1", port, &session_token);
-                log_shell(&format!(
-                    "hub ready port={port} needs_onboarding={}",
-                    probe.needs_onboarding
-                ));
-                let _ = proxy.send_event(UserEvent::HubReady {
-                    url,
-                    needs_onboarding: probe.needs_onboarding,
-                });
-                return;
             }
             PreSpawnHubAction::ReclaimStaleVersion { found_version } => {
                 log_shell(&format!(
@@ -3782,37 +3790,38 @@ fn main() {
                         );
                     }
                     IpcMessage::QuitForUpdate => {
+                        log_shell("validating pending in-app update handoff before teardown");
+                        let loc = *locale_ref.lock().unwrap();
+                        let prepared = match prepare_quit_for_update() {
+                            Ok(prepared) => prepared,
+                            Err(err) => {
+                                let detail = err.to_string();
+                                log_shell(&format!(
+                                    "aborting quit for update before teardown: {detail}"
+                                ));
+                                let (title, msg) =
+                                    format_pre_teardown_update_error_dialog(loc, &detail);
+                                thread::spawn(move || {
+                                    show_error_ok_dialog(title, &msg);
+                                });
+                                return;
+                            }
+                        };
                         log_shell("quitting for in-app update");
                         terminating.store(true, Ordering::SeqCst);
                         hide_unload.cancel();
                         drop(tray.take());
                         drop(webview.take());
-                        let pending_handoff = consume_pending_update_handoff();
-                        let prepared_runner = pending_handoff.and_then(|handoff| {
-                            match prepare_staged_updater_runner(&handoff) {
-                                Ok(prepared) => Some(prepared),
-                                Err(err) => {
-                                    log_shell(&format!(
-                                        "failed to prepare staged updater runner: {err}"
-                                    ));
-                                    None
-                                }
-                            }
-                        });
                         shutdown_hub(&hub_state);
                         single_instance.take();
-                        if let Some(prepared) = prepared_runner {
-                            match spawn_detached_updater_runner(&prepared) {
-                                Ok(()) => log_shell(&format!(
-                                    "spawned detached updater runner {}",
-                                    prepared.runner_exe_path.display()
-                                )),
-                                Err(err) => log_shell(&format!(
-                                    "failed to spawn detached updater runner {}: {err}",
-                                    prepared.runner_exe_path.display()
-                                )),
-                            }
-                        }
+                        complete_quit_for_update_after_teardown_with(
+                            &prepared,
+                            loc,
+                            spawn_detached_updater_runner,
+                            log_shell,
+                            show_error_yes_no_dialog,
+                            relaunch_hi0_non_elevated,
+                        );
                         flush_shell_logs(SHELL_LOG_FLUSH_TIMEOUT);
                         *control_flow = ControlFlow::Exit;
                     }
@@ -4389,9 +4398,7 @@ mod tests {
         assert!(prepared.manifest_path.is_file());
 
         // Wrong PID rejected
-        assert!(
-            validate_pending_update_handoff(&valid_json, 9999, &updates_root, now_ms).is_none()
-        );
+        assert!(validate_pending_update_handoff(&valid_json, 9999, &updates_root, now_ms).is_err());
 
         // Stale timestamp rejected
         let stale_json = serde_json::json!({
@@ -4402,9 +4409,7 @@ mod tests {
             "createdAt": now_ms - 600_000
         })
         .to_string();
-        assert!(
-            validate_pending_update_handoff(&stale_json, 4242, &updates_root, now_ms).is_none()
-        );
+        assert!(validate_pending_update_handoff(&stale_json, 4242, &updates_root, now_ms).is_err());
 
         // Unexpected installer filename rejected
         let bad_name_json = serde_json::json!({
@@ -4416,7 +4421,7 @@ mod tests {
         })
         .to_string();
         assert!(
-            validate_pending_update_handoff(&bad_name_json, 4242, &updates_root, now_ms).is_none()
+            validate_pending_update_handoff(&bad_name_json, 4242, &updates_root, now_ms).is_err()
         );
 
         // Staging dir outside expected updates_root rejected
@@ -4429,7 +4434,7 @@ mod tests {
         })
         .to_string();
         assert!(
-            validate_pending_update_handoff(&outside_json, 4242, &updates_root, now_ms).is_none()
+            validate_pending_update_handoff(&outside_json, 4242, &updates_root, now_ms).is_err()
         );
 
         // Missing Hi0.exe in targetInstallDir rejected
@@ -4442,8 +4447,7 @@ mod tests {
         })
         .to_string();
         assert!(
-            validate_pending_update_handoff(&bad_target_json, 4242, &updates_root, now_ms)
-                .is_none()
+            validate_pending_update_handoff(&bad_target_json, 4242, &updates_root, now_ms).is_err()
         );
 
         // Updates root resolution respects HI0_DATA_DIR override

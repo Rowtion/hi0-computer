@@ -659,7 +659,7 @@ function defaultSpawnDetached(scriptPath: string, platform: NodeJS.Platform = pr
 export class MacAppUpdater {
   private readonly cacheDir: string;
   private readonly targetAppPath: string | null;
-  private readonly shellPid: number | null;
+  private shellPid: number | null;
   private readonly platform: NodeJS.Platform;
   private readonly expectedTeamId: string;
   private readonly expectedBundleId: string;
@@ -731,6 +731,15 @@ export class MacAppUpdater {
       error: null,
       updatedAt: Date.now(),
     };
+  }
+
+  setShellPid(pid: number): number {
+    if (!Number.isInteger(pid) || pid <= 1) {
+      throw new Error('shellPid must be an integer greater than 1');
+    }
+    this.shellPid = pid;
+    process.env.HI0_SHELL_PID = String(pid);
+    return pid;
   }
 
   getLinuxTargetFormat(): 'appimage' | 'tarball' | undefined {
