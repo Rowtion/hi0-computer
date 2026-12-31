@@ -25,6 +25,7 @@ import {
   type DownloadParallelRangesResult,
 } from './download-manager.js';
 import { proxyFetch } from './proxy-fetch.js';
+import { planRuntimeImportSource, type RuntimeImportSource } from './runtime-import-planner.js';
 import {
   getDefaultGuestArch,
   getHostPlatform,
@@ -1463,50 +1464,74 @@ export class RuntimeBootstrapManager {
         sourceKind: bundledImage ? 'bundled' : imageExists ? 'local' : null,
       });
 
-    let useBundledForImport = false;
-    let needsImageImport = !imageExists;
-    let upgradingExistingImage = false;
-    let appliedStagedUpdate = false;
+    const installedState = imageExists ? this.readInstalledImageState() : null;
+    const stagedStateFileExists = imageExists && existsSync(this.getStagedUpdateStatePath());
+    const stagedRecord = stagedStateFileExists ? this.readStagedUpdateState() : null;
+    const stagedArchivePath = stagedRecord ? join(this.cacheDir, stagedRecord.archiveFilename) : '';
+    const targetInfo = {
+      image: this.driver.image,
+      arch: this.state.guestArch,
+      format: this.state.runtimeImageFormat,
+    };
+    const importPlan = planRuntimeImportSource({
+      imageExists,
+      installedState,
+      bundledImage,
+      stagedStateFileExists,
+      staged: stagedRecord,
+      stagedArchiveExists: Boolean(stagedArchivePath && existsSync(stagedArchivePath)),
+      target: targetInfo,
+      maxStagedImportAttempts: MAX_STAGED_IMPORT_ATTEMPTS,
+      failedStagedImportSha256s: this.failedStagedImportSha256s,
+      compareVersions: compareRuntimeVersions,
+      isBundledOutdated: () =>
+        Boolean(bundledImage && isRuntimeImageOutdated(installedState, bundledImage.manifest, targetInfo)),
+      isCompatibleFormat: (stagedFormat, targetFormat) =>
+        this.isCompatibleFormat(stagedFormat, targetFormat),
+    });
 
-    if (bundledImage) {
-      if (!imageExists) {
-        useBundledForImport = true;
-        needsImageImport = true;
-      } else {
-        const installedState = this.readInstalledImageState();
-        if (
-          isRuntimeImageOutdated(installedState, bundledImage.manifest, {
-            image: this.driver.image,
-            arch: this.state.guestArch,
-            format: this.state.runtimeImageFormat,
-          })
-        ) {
-          useBundledForImport = true;
-          needsImageImport = true;
-          upgradingExistingImage = true;
-        } else if (installedState) {
-          this.patch({
-            installedImageVersion: installedState.version,
-            installedImageSha256: installedState.sha256,
-          });
-        }
+    if (importPlan.stagedCleanupAction !== 'none') {
+      if (importPlan.stagedCleanupAction === 'clear_exhausted' && importPlan.stagedRecord) {
+        this.failedStagedImportSha256s.add(importPlan.stagedRecord.sha256);
       }
+      this.clearStagedUpdateFiles(importPlan.stagedRecord);
+      this.patch({
+        ...(importPlan.stagedCleanupAction === 'clear_already_applied' && installedState
+          ? {
+              installedImageVersion: installedState.version,
+              installedImageSha256: installedState.sha256,
+            }
+          : {}),
+        backgroundUpdateStatus: 'idle',
+        stagedUpdateReady: false,
+        stagedUpdateVersion: null,
+        stagedUpdateSha256: null,
+      });
+    } else if (importPlan.source === 'none' && installedState) {
+      this.patch({
+        installedImageVersion: installedState.version,
+        installedImageSha256: installedState.sha256,
+      });
     }
 
-    // 3b. If local image exists and a staged update is pending in cacheDir, re-verify SHA-256 and import it
-    //     with zero network requests. Corrupted or mismatched staged archives are deleted immediately and
-    //     never block the existing local image from booting.
-    if (imageExists && existsSync(this.getStagedUpdateStatePath())) {
-      const staged = this.readStagedUpdateState();
-      const installedState = this.readInstalledImageState();
-      const matchesTarget =
-        staged !== null &&
-        staged.image === this.driver.image &&
-        staged.arch === this.state.guestArch &&
-        this.isCompatibleFormat(staged.format, this.state.runtimeImageFormat);
-      const stagedArchivePath = staged ? join(this.cacheDir, staged.archiveFilename) : '';
+    let selectedSource: RuntimeImportSource = importPlan.source;
+    let appliedImportSource: RuntimeImportSource = 'none';
 
-      if (!staged || !matchesTarget || !existsSync(stagedArchivePath)) {
+    // 3b. If the planner selected a staged update, re-verify SHA-256 and import it with zero network requests.
+    //     Corrupted or exhausted staged archives are deleted and fall back to the bundled image or local distro.
+    if (selectedSource === 'staged' && importPlan.stagedRecord) {
+      const staged = importPlan.stagedRecord;
+      this.patch({ phase: 'verifying', speedBps: 0, etaSec: null });
+      let actualSha = '';
+      try {
+        actualSha = (await computeFileSha256(stagedArchivePath)).toLowerCase();
+      } catch {
+        actualSha = '';
+      }
+      if (isStale()) return this.getSnapshot();
+
+      if (!actualSha || actualSha !== staged.sha256) {
+        // Corrupted or tampered staged archive: delete immediately and fall back
         this.clearStagedUpdateFiles(staged);
         this.patch({
           backgroundUpdateStatus: 'idle',
@@ -1514,173 +1539,125 @@ export class RuntimeBootstrapManager {
           stagedUpdateVersion: null,
           stagedUpdateSha256: null,
         });
-      } else if (
-        installedState &&
-        installedState.image === staged.image &&
-        installedState.arch === staged.arch &&
-        installedState.format === staged.format &&
-        installedState.sha256 &&
-        installedState.sha256 === staged.sha256
-      ) {
-        // Already applied in an earlier run; clean up leftover staged files and boot local image
-        this.clearStagedUpdateFiles(staged);
-        this.patch({
-          installedImageVersion: installedState.version,
-          installedImageSha256: installedState.sha256,
-          backgroundUpdateStatus: 'idle',
-          stagedUpdateReady: false,
-          stagedUpdateVersion: null,
-          stagedUpdateSha256: null,
-        });
-      } else if ((staged.failedImportAttempts ?? 0) >= MAX_STAGED_IMPORT_ATTEMPTS) {
-        // Staged archive already exhausted its import retry budget; clear it and boot local image
-        this.failedStagedImportSha256s.add(staged.sha256);
-        this.clearStagedUpdateFiles(staged);
-        this.patch({
-          backgroundUpdateStatus: 'idle',
-          stagedUpdateReady: false,
-          stagedUpdateVersion: null,
-          stagedUpdateSha256: null,
-        });
+        selectedSource = importPlan.bundledFallbackEligible && bundledImage ? 'bundled' : 'none';
       } else {
-        this.patch({ phase: 'verifying', speedBps: 0, etaSec: null });
-        let actualSha = '';
+        this.patch({ phase: 'importing', speedBps: 0, etaSec: null, percent: 100 });
+        const supportsGzipArchive = Boolean(this.driver.supportsGzipArchive);
+        const supportsZstdArchive = Boolean(this.driver.supportsZstdArchive);
+        const stem = sanitizeFileStem(`${staged.image}-${staged.arch}`);
+        const decompressedPath = join(
+          this.cacheDir,
+          `${stem}.staged.${staged.format === 'wsl-vhdx' ? 'vhdx' : 'tar'}`,
+        );
+        let importInputPath = stagedArchivePath;
+        let createdDecompressedFile = false;
+        let importSucceeded = false;
+        let shouldClearStaged = false;
         try {
-          actualSha = (await computeFileSha256(stagedArchivePath)).toLowerCase();
-        } catch {
-          actualSha = '';
-        }
-        if (isStale()) return this.getSnapshot();
-
-        if (!actualSha || actualSha !== staged.sha256) {
-          // Corrupted or tampered staged archive: delete immediately and fall back to local image
-          this.clearStagedUpdateFiles(staged);
+          if (
+            (staged.compression === 'gzip' && !supportsGzipArchive) ||
+            (staged.compression === 'zstd' && !supportsZstdArchive)
+          ) {
+            createdDecompressedFile = true;
+            await pipeline(
+              createReadStream(stagedArchivePath, { highWaterMark: 1024 * 1024 }),
+              createArchiveDecompressor(staged.compression),
+              createWriteStream(decompressedPath),
+              { signal },
+            );
+            importInputPath = decompressedPath;
+          }
+          const stagedManifest: RuntimeImageManifest = {
+            image: staged.image,
+            arch: staged.arch,
+            format: staged.format,
+            version: staged.version ?? undefined,
+            sha256: staged.sha256,
+            url: stagedArchivePath,
+            compression: staged.compression,
+            sizeBytes: staged.sizeBytes ?? undefined,
+            ...(staged.uncompressedSizeBytes
+              ? { uncompressedSizeBytes: staged.uncompressedSizeBytes }
+              : {}),
+          };
+          if (this.driver.stageImageArchive) {
+            const tx = await this.driver.stageImageArchive(importInputPath, signal);
+            pendingImport = {
+              tx,
+              manifest: stagedManifest,
+              source: 'staged',
+              stagedUpdate: staged,
+            };
+            appliedImportSource = 'staged';
+          } else {
+            await this.driver.loadImageArchive(importInputPath, signal);
+            importSucceeded = true;
+            const persisted = this.writeInstalledImageState(stagedManifest);
+            appliedImportSource = 'staged';
+            this.patch({
+              imagePresent: true,
+              installedImageVersion: persisted.version,
+              installedImageSha256: persisted.sha256,
+              backgroundUpdateStatus: 'idle',
+              stagedUpdateReady: false,
+              stagedUpdateVersion: null,
+              stagedUpdateSha256: null,
+            });
+          }
+        } catch (err) {
+          if (isStale()) return this.getSnapshot();
+          const nextFailedAttempts = (staged.failedImportAttempts ?? 0) + 1;
+          let persistedRetryState = false;
+          if (nextFailedAttempts < MAX_STAGED_IMPORT_ATTEMPTS) {
+            try {
+              this.writeStagedUpdateState({
+                ...staged,
+                failedImportAttempts: nextFailedAttempts,
+              });
+              persistedRetryState = true;
+            } catch {
+              persistedRetryState = false;
+            }
+          }
+          if (persistedRetryState) {
+            this.patch({
+              phase: 'error',
+              ready: false,
+              error: `导入隔离桌面镜像失败：${formatErrorMessage(err)}`,
+              errorCode: 'IMPORT_FAILED',
+              canRetry: true,
+              speedBps: 0,
+              etaSec: null,
+            });
+            return this.getSnapshot();
+          }
+          // Retry budget exhausted (or retry state could not be persisted):
+          // clear staged files, remember the failing digest, and fall back to bundled or local image.
+          this.failedStagedImportSha256s.add(staged.sha256);
+          shouldClearStaged = true;
           this.patch({
             backgroundUpdateStatus: 'idle',
             stagedUpdateReady: false,
             stagedUpdateVersion: null,
             stagedUpdateSha256: null,
           });
-        } else {
-          this.patch({ phase: 'importing', speedBps: 0, etaSec: null, percent: 100 });
-          const supportsGzipArchive = Boolean(this.driver.supportsGzipArchive);
-          const supportsZstdArchive = Boolean(this.driver.supportsZstdArchive);
-          const stem = sanitizeFileStem(`${staged.image}-${staged.arch}`);
-          const decompressedPath = join(
-            this.cacheDir,
-            `${stem}.staged.${staged.format === 'wsl-vhdx' ? 'vhdx' : 'tar'}`,
-          );
-          let importInputPath = stagedArchivePath;
-          let createdDecompressedFile = false;
-          let importSucceeded = false;
-          let shouldClearStaged = false;
-          try {
-            if (
-              (staged.compression === 'gzip' && !supportsGzipArchive) ||
-              (staged.compression === 'zstd' && !supportsZstdArchive)
-            ) {
-              createdDecompressedFile = true;
-              await pipeline(
-                createReadStream(stagedArchivePath, { highWaterMark: 1024 * 1024 }),
-                createArchiveDecompressor(staged.compression),
-                createWriteStream(decompressedPath),
-                { signal },
-              );
-              importInputPath = decompressedPath;
+          selectedSource = importPlan.bundledFallbackEligible && bundledImage ? 'bundled' : 'none';
+        } finally {
+          if (createdDecompressedFile) {
+            try {
+              rmSync(decompressedPath, { force: true });
+            } catch {
+              // Ignore
             }
-            const stagedManifest: RuntimeImageManifest = {
-              image: staged.image,
-              arch: staged.arch,
-              format: staged.format,
-              version: staged.version ?? undefined,
-              sha256: staged.sha256,
-              url: stagedArchivePath,
-              compression: staged.compression,
-              sizeBytes: staged.sizeBytes ?? undefined,
-              ...(staged.uncompressedSizeBytes
-                ? { uncompressedSizeBytes: staged.uncompressedSizeBytes }
-                : {}),
-            };
-            if (this.driver.stageImageArchive) {
-              const tx = await this.driver.stageImageArchive(importInputPath, signal);
-              pendingImport = {
-                tx,
-                manifest: stagedManifest,
-                source: 'staged',
-                stagedUpdate: staged,
-              };
-              upgradingExistingImage = true;
-              appliedStagedUpdate = true;
-            } else {
-              await this.driver.loadImageArchive(importInputPath, signal);
-              importSucceeded = true;
-              const persisted = this.writeInstalledImageState(stagedManifest);
-              upgradingExistingImage = true;
-              appliedStagedUpdate = true;
-              this.patch({
-                imagePresent: true,
-                installedImageVersion: persisted.version,
-                installedImageSha256: persisted.sha256,
-                backgroundUpdateStatus: 'idle',
-                stagedUpdateReady: false,
-                stagedUpdateVersion: null,
-                stagedUpdateSha256: null,
-              });
-            }
-          } catch (err) {
-            if (isStale()) return this.getSnapshot();
-            const nextFailedAttempts = (staged.failedImportAttempts ?? 0) + 1;
-            let persistedRetryState = false;
-            if (nextFailedAttempts < MAX_STAGED_IMPORT_ATTEMPTS) {
-              try {
-                this.writeStagedUpdateState({
-                  ...staged,
-                  failedImportAttempts: nextFailedAttempts,
-                });
-                persistedRetryState = true;
-              } catch {
-                persistedRetryState = false;
-              }
-            }
-            if (persistedRetryState) {
-              this.patch({
-                phase: 'error',
-                ready: false,
-                error: `导入隔离桌面镜像失败：${formatErrorMessage(err)}`,
-                errorCode: 'IMPORT_FAILED',
-                canRetry: true,
-                speedBps: 0,
-                etaSec: null,
-              });
-              return this.getSnapshot();
-            }
-            // Retry budget exhausted (or retry state could not be persisted):
-            // clear staged files, remember the failing digest, and fall back to booting the local image.
-            this.failedStagedImportSha256s.add(staged.sha256);
-            shouldClearStaged = true;
-            this.patch({
-              backgroundUpdateStatus: 'idle',
-              stagedUpdateReady: false,
-              stagedUpdateVersion: null,
-              stagedUpdateSha256: null,
-            });
-          } finally {
-            if (createdDecompressedFile) {
-              try {
-                rmSync(decompressedPath, { force: true });
-              } catch {
-                // Ignore
-              }
-            }
-            if (importSucceeded || shouldClearStaged) {
-              this.clearStagedUpdateFiles(staged);
-            }
+          }
+          if (importSucceeded || shouldClearStaged) {
+            this.clearStagedUpdateFiles(staged);
           }
         }
       }
     }
 
-    if (needsImageImport && useBundledForImport && bundledImage) {
+    if (selectedSource === 'bundled' && bundledImage) {
       // Offline zero-download path: verify & import bundled archive shipped inside the app package.
       const manifest = bundledImage.manifest;
       const totalBytes = manifest.sizeBytes ?? 0;
@@ -1747,13 +1724,20 @@ export class RuntimeBootstrapManager {
             manifest,
             source: 'bundled',
           };
+          appliedImportSource = 'bundled';
         } else {
           await this.driver.loadImageArchive(importInputPath, signal);
           const persisted = this.writeInstalledImageState(manifest);
+          this.clearStagedUpdateFiles();
+          appliedImportSource = 'bundled';
           this.patch({
             imagePresent: true,
             installedImageVersion: persisted.version,
             installedImageSha256: persisted.sha256,
+            backgroundUpdateStatus: 'idle',
+            stagedUpdateReady: false,
+            stagedUpdateVersion: null,
+            stagedUpdateSha256: null,
           });
         }
       } catch (err) {
@@ -1777,7 +1761,7 @@ export class RuntimeBootstrapManager {
           }
         }
       }
-    } else if (needsImageImport) {
+    } else if (selectedSource === 'remote') {
       let attemptedVhdxRootfsFallback = false;
       let preResolvedManifest: RuntimeImageManifest | null = null;
       for (;;) {
@@ -1865,7 +1849,7 @@ export class RuntimeBootstrapManager {
             compression,
             supportsGzipArchive,
             supportsZstdArchive,
-            upgradingExistingImage,
+            upgradingExistingImage: importPlan.upgradingExistingImage,
             runtimeEngine: this.state.runtimeEngine,
             existingPartBytes,
           });
@@ -2063,14 +2047,21 @@ export class RuntimeBootstrapManager {
             remotePartPath: partPath,
             remoteChunksMetaPath: chunksMetaPath,
           };
+          appliedImportSource = 'remote';
         } else {
           await this.driver.loadImageArchive(importInputPath, signal);
           importSucceeded = true;
           const persisted = this.writeInstalledImageState(manifest);
+          this.clearStagedUpdateFiles();
+          appliedImportSource = 'remote';
           this.patch({
             imagePresent: true,
             installedImageVersion: persisted.version,
             installedImageSha256: persisted.sha256,
+            backgroundUpdateStatus: 'idle',
+            stagedUpdateReady: false,
+            stagedUpdateVersion: null,
+            stagedUpdateSha256: null,
           });
         }
       } catch (err) {
@@ -2155,6 +2146,7 @@ export class RuntimeBootstrapManager {
     // 7. Boot isolated micro-VM and wait for Wayland display readiness
     //    When upgrading an existing image in place, recreate the container via reset() if supported,
     //    unless the driver already swaps instances atomically during loadImageArchive().
+    const upgradingExistingImage = imageExists && appliedImportSource !== 'none';
     this.patch({ phase: 'starting_vm', speedBps: 0, etaSec: null });
     try {
       if (!opts.forceRetry && !upgradingExistingImage && !pendingImport && this.driver.isPaused?.()) {
@@ -2188,16 +2180,19 @@ export class RuntimeBootstrapManager {
         const persisted = this.writeInstalledImageState(committed.manifest);
         if (committed.source === 'staged' && committed.stagedUpdate) {
           this.clearStagedUpdateFiles(committed.stagedUpdate);
-        } else if (committed.source === 'remote') {
-          try {
-            if (committed.remotePartPath) {
-              rmSync(committed.remotePartPath, { force: true });
+        } else {
+          this.clearStagedUpdateFiles();
+          if (committed.source === 'remote') {
+            try {
+              if (committed.remotePartPath) {
+                rmSync(committed.remotePartPath, { force: true });
+              }
+              if (committed.remoteChunksMetaPath) {
+                rmSync(committed.remoteChunksMetaPath, { force: true });
+              }
+            } catch {
+              // Ignore cleanup failure
             }
-            if (committed.remoteChunksMetaPath) {
-              rmSync(committed.remoteChunksMetaPath, { force: true });
-            }
-          } catch {
-            // Ignore cleanup failure
           }
         }
         try {
@@ -2208,14 +2203,10 @@ export class RuntimeBootstrapManager {
         committedUpdates = {
           installedImageVersion: persisted.version,
           installedImageSha256: persisted.sha256,
-          ...(committed.source === 'staged'
-            ? {
-                backgroundUpdateStatus: 'idle' as const,
-                stagedUpdateReady: false,
-                stagedUpdateVersion: null,
-                stagedUpdateSha256: null,
-              }
-            : {}),
+          backgroundUpdateStatus: 'idle' as const,
+          stagedUpdateReady: false,
+          stagedUpdateVersion: null,
+          stagedUpdateSha256: null,
         };
       }
       this.patch({
@@ -2231,9 +2222,8 @@ export class RuntimeBootstrapManager {
       });
       if (
         imageExists &&
-        !useBundledForImport &&
+        appliedImportSource === 'none' &&
         !bundledImage &&
-        !appliedStagedUpdate &&
         this.checkRemoteFreshness &&
         !this.directTarballUrl
       ) {

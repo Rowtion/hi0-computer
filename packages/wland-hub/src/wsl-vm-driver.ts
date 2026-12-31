@@ -835,6 +835,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   private launcherKnownClosedUntil = 0;
   private retirementTail: Promise<void> = Promise.resolve();
   private readonly activeStagingSlots = new Set<{ distroName: string; installDir: string }>();
+  private stagingInProgress = false;
 
   constructor(options: WslVmDriverOptions = {}) {
     super({
@@ -1764,116 +1765,126 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     if (signal?.aborted) {
       throw createAbortError(signal.reason);
     }
-
-    const wasRunning = await this.isVmRunning();
-    if (signal?.aborted) {
-      throw createAbortError(signal.reason);
-    }
-
-    // Wait for any prior background retirement before starting a new two-phase import,
-    // and protect the rollback slot until commit() or rollback() finalizes.
-    await this.waitForPendingRetirement();
-    if (signal?.aborted) {
-      throw createAbortError(signal.reason);
-    }
-
-    // Stage import into a fresh WSL2 distro slot without retiring the previous distro until commit().
-    const staged = await this.stageImportImageArchive(archivePath, signal);
-    const rollbackSlot = {
-      distroName: staged.previousDistro,
-      installDir: staged.previousInstallDir,
-    };
-    this.activeStagingSlots.add(rollbackSlot);
-
-    let finalized: 'commit' | 'rollback' | null = null;
-    let finalizePromise: Promise<void> | null = null;
-
-    const performRollback = async (): Promise<void> => {
-      if (finalized !== null) {
-        if (finalized === 'rollback' && finalizePromise) {
-          await finalizePromise;
-        }
-        return;
-      }
-      finalized = 'rollback';
-      finalizePromise = this.runSerializedLifecycle(async () => {
-        try {
-          if (this._activeDistroName === staged.stagedDistro) {
-            try {
-              await this.stopAndRemoveGuestUnlocked();
-            } catch {
-              // Ignore
-            }
-          }
-          await this.cleanupFailedStagedImport(staged.stagedDistro, staged.stagedInstallDir);
-          this.writeActiveDistroPointer(staged.previousDistro, staged.previousInstallDir);
-          this._activeDistroName = staged.previousDistro;
-          this._activeInstallDir = staged.previousInstallDir;
-          this.invalidateProbeCache({ keepEngine: true });
-          if (wasRunning) {
-            try {
-              await this.ensureGuestStartedUnlocked();
-            } catch {
-              // Best-effort restart of previous distro
-            }
-          }
-        } finally {
-          this.activeStagingSlots.delete(rollbackSlot);
-        }
-      });
-      await finalizePromise;
-    };
-
-    // Stop (do not unregister) the previous managed distro so the staged distro binds launcher ports cleanly.
-    this.invalidateVerifiedEgressPolicy();
-    this.invalidateStatusCache();
-    this.resetShellDispatcher();
-    if (this.guestEntryProc && this.guestEntryProc.exitCode === null) {
-      killProcessTree(this.guestEntryProc);
-      this.guestEntryProc = null;
-    }
-    this.activeMappedPorts = null;
-    const previousDistroExisted =
-      !staged.listSucceeded ||
-      staged.existingDistros.some(
-        (d) => d.toLowerCase() === staged.previousDistro.toLowerCase(),
+    if (this.activeStagingSlots.size > 0 || this.stagingInProgress) {
+      throw new Error(
+        'Cannot stage a WSL2 runtime image while another staging transaction is active; commit or roll back the existing transaction first.',
       );
-    if (
-      previousDistroExisted &&
-      staged.previousDistro.toLowerCase() !== staged.stagedDistro.toLowerCase() &&
-      this.isManagedDistroName(staged.previousDistro)
-    ) {
-      try {
-        await this.execWslFn(['--terminate', staged.previousDistro], 20_000, signal);
-      } catch {
-        // Ignore if previous distro was already stopped
+    }
+
+    this.stagingInProgress = true;
+    try {
+      const wasRunning = await this.isVmRunning();
+      if (signal?.aborted) {
+        throw createAbortError(signal.reason);
       }
-    }
 
-    if (signal?.aborted) {
-      await performRollback();
-      throw createAbortError(signal.reason);
-    }
+      // Wait for any prior background retirement before starting a new two-phase import,
+      // and protect the rollback slot until commit() or rollback() finalizes.
+      await this.waitForPendingRetirement();
+      if (signal?.aborted) {
+        throw createAbortError(signal.reason);
+      }
 
-    return {
-      commit: async () => {
+      // Stage import into a fresh WSL2 distro slot without retiring the previous distro until commit().
+      const staged = await this.stageImportImageArchive(archivePath, signal);
+      const rollbackSlot = {
+        distroName: staged.previousDistro,
+        installDir: staged.previousInstallDir,
+      };
+      this.activeStagingSlots.add(rollbackSlot);
+
+      let finalized: 'commit' | 'rollback' | null = null;
+      let finalizePromise: Promise<void> | null = null;
+
+      const performRollback = async (): Promise<void> => {
         if (finalized !== null) {
-          if (finalized === 'commit' && finalizePromise) {
+          if (finalized === 'rollback' && finalizePromise) {
             await finalizePromise;
           }
           return;
         }
-        finalized = 'commit';
-        this.activeStagingSlots.delete(rollbackSlot);
-        finalizePromise = (async () => {
-          await this.retireOldDistrosAfterSwap(staged);
-        })();
+        finalized = 'rollback';
+        finalizePromise = this.runSerializedLifecycle(async () => {
+          try {
+            if (this._activeDistroName === staged.stagedDistro) {
+              try {
+                await this.stopAndRemoveGuestUnlocked();
+              } catch {
+                // Ignore
+              }
+            }
+            await this.cleanupFailedStagedImport(staged.stagedDistro, staged.stagedInstallDir);
+            this.writeActiveDistroPointer(staged.previousDistro, staged.previousInstallDir);
+            this._activeDistroName = staged.previousDistro;
+            this._activeInstallDir = staged.previousInstallDir;
+            this.invalidateProbeCache({ keepEngine: true });
+            if (wasRunning) {
+              try {
+                await this.ensureGuestStartedUnlocked();
+              } catch {
+                // Best-effort restart of previous distro
+              }
+            }
+          } finally {
+            this.activeStagingSlots.delete(rollbackSlot);
+          }
+        });
         await finalizePromise;
-      },
-      rollback: async () => {
+      };
+
+      // Stop (do not unregister) the previous managed distro so the staged distro binds launcher ports cleanly.
+      this.invalidateVerifiedEgressPolicy();
+      this.invalidateStatusCache();
+      this.resetShellDispatcher();
+      if (this.guestEntryProc && this.guestEntryProc.exitCode === null) {
+        killProcessTree(this.guestEntryProc);
+        this.guestEntryProc = null;
+      }
+      this.activeMappedPorts = null;
+      const previousDistroExisted =
+        !staged.listSucceeded ||
+        staged.existingDistros.some(
+          (d) => d.toLowerCase() === staged.previousDistro.toLowerCase(),
+        );
+      if (
+        previousDistroExisted &&
+        staged.previousDistro.toLowerCase() !== staged.stagedDistro.toLowerCase() &&
+        this.isManagedDistroName(staged.previousDistro)
+      ) {
+        try {
+          await this.execWslFn(['--terminate', staged.previousDistro], 20_000, signal);
+        } catch {
+          // Ignore if previous distro was already stopped
+        }
+      }
+
+      if (signal?.aborted) {
         await performRollback();
-      },
-    };
+        throw createAbortError(signal.reason);
+      }
+
+      return {
+        commit: async () => {
+          if (finalized !== null) {
+            if (finalized === 'commit' && finalizePromise) {
+              await finalizePromise;
+            }
+            return;
+          }
+          finalized = 'commit';
+          this.activeStagingSlots.delete(rollbackSlot);
+          finalizePromise = (async () => {
+            await this.retireOldDistrosAfterSwap(staged);
+          })();
+          await finalizePromise;
+        },
+        rollback: async () => {
+          await performRollback();
+        },
+      };
+    } finally {
+      this.stagingInProgress = false;
+    }
   }
 
   async loadImageArchive(archivePath: string, signal?: AbortSignal): Promise<void> {

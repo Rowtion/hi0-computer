@@ -22,6 +22,15 @@ import {
 import { createHubServer } from '../src/server.js';
 import { AppleContainerVmDriver, createZstdDecompressorStream } from '../src/vm-driver.js';
 import { WslVmDriver } from '../src/wsl-vm-driver.js';
+import {
+  testBundledRollbackRestoresOriginalDistroAndPreservesStagedUntilCommit,
+  testBundledSupersedesOlderStagedAndNextLaunchHasZeroImports,
+  testCorruptNewerStagedFallsBackToBundledInSingleStage,
+  testFailedNewerStagedBootRollsBackAndBootsOriginalDistro,
+  testLoadImageArchiveBundledUpgradeClearsSupersededStagedFiles,
+  testStrictlyNewerStagedSkipsBundledImport,
+  testWslStageImageArchiveRejectsUnfinalizedSecondTransaction,
+} from './runtime-import-planning-helpers.js';
 
 async function startFixtureServer(payload: Buffer, opts?: { overrideSha256?: string }): Promise<{
   server: Server;
@@ -6114,3 +6123,11 @@ test('RuntimeBootstrapManager + WslVmDriver: resetToIdle() during Step 7 rolls b
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('RuntimeBootstrapManager + WslVmDriver: newer bundled supersedes older staged in single import, clears staged files, and boots with zero imports on next launch', testBundledSupersedesOlderStagedAndNextLaunchHasZeroImports);
+test('RuntimeBootstrapManager + WslVmDriver: strictly newer staged update skips older bundled import and avoids downgrade on next launch', testStrictlyNewerStagedSkipsBundledImport);
+test('RuntimeBootstrapManager + WslVmDriver: failed bundled upgrade rolls back to original pre-upgrade distro, clears activeStagingSlots, and preserves staged files', testBundledRollbackRestoresOriginalDistroAndPreservesStagedUntilCommit);
+test('RuntimeBootstrapManager + WslVmDriver: tampered newer staged archive falls back to bundled image in single stageImageArchive call', testCorruptNewerStagedFallsBackToBundledInSingleStage);
+test('RuntimeBootstrapManager + WslVmDriver: failed boot of strictly newer staged archive rolls back to original distro and clears staged files', testFailedNewerStagedBootRollsBackAndBootsOriginalDistro);
+test('WslVmDriver.stageImageArchive rejects a second staging call while prior transaction is unfinalized and succeeds after rollback/commit', testWslStageImageArchiveRejectsUnfinalizedSecondTransaction);
+test('RuntimeBootstrapManager: bundled loadImageArchive upgrade clears superseded staged files and resets staged snapshot fields', testLoadImageArchiveBundledUpgradeClearsSupersededStagedFiles);
