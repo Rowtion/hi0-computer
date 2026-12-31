@@ -137,7 +137,71 @@ Applications listed in the Hi0 Store (`container/app-catalog.json` and `containe
 
 ---
 
-## 6. Standard License Texts (Reference)
+## 6. Personal Agent Architectural & Adapted Pattern Attributions (Apache-2.0 / MIT)
+
+Hi0's Personal Agent cognitive architecture, protocol contracts, and security guardrails incorporate architectural concepts and adapted sanitization/recall/verification patterns informed by the following Apache-2.0 and MIT licensed open-source projects:
+
+### Apache License 2.0
+
+```text
+========================================================================
+n8n Nod (https://github.com/n8n-io/nod)
+Licensed under the Apache License, Version 2.0.
+Copyright (c) n8n GmbH and contributors.
+Architectural concepts and adapted sanitization/recall patterns in
+packages/hi0-managed-agent/src/{memory,skills,trust,ledger},
+packages/wland-hub/src/web-vault, and packages/protocol/src/ include
+modifications derived from n8n-io/nod under Apache-2.0.
+========================================================================
+Apache Maka (Incubating) (https://github.com/apache/maka)
+Licensed under the Apache License, Version 2.0.
+Copyright (c) The Apache Software Foundation.
+Two-phase CallerIntent outcome/cleanup state machine concepts,
+cache-preserving memory snapshot designs, and zero-LLM script watcher
+patterns are informed by Apache Maka.
+========================================================================
+Block Goose (https://github.com/aaif-goose/goose)
+Licensed under the Apache License, Version 2.0.
+Copyright (c) Block, Inc. / AAIF and contributors.
+Bounded non-recursive helper execution and independent verification
+loop concepts are informed by Block Goose.
+========================================================================
+Eigent (https://github.com/eigent-ai/eigent)
+Licensed under the Apache License, Version 2.0.
+Copyright (c) Eigent / CAMEL-AI contributors.
+Consecutive decomposition failure circuit-breaker concepts and live
+human-takeover browser handoff patterns are informed by Eigent.
+========================================================================
+```
+
+### MIT License
+
+```text
+========================================================================
+NousResearch Hermes Agent (https://github.com/NousResearch/hermes-agent)
+Licensed under the MIT License.
+Copyright (c) Nous Research and contributors.
+Context compaction summary structure, background memory write-approval
+staging, monotonic budget tightening, quiet-hours DND, and idle-sleep
+heartbeat concepts are informed by NousResearch Hermes Agent.
+========================================================================
+OpenClaw (https://github.com/openclaw/openclaw)
+Licensed under the MIT License.
+Copyright (c) OpenClaw contributors.
+Resumable workflow and time-bounded execution approval expiry concepts
+are informed by OpenClaw.
+========================================================================
+Browser-Use (https://github.com/browser-use/browser-use)
+Licensed under the MIT License.
+Copyright (c) Browser-Use contributors.
+Origin-scoped credential isolation and 2FA/TOTP browser automation
+security boundary analysis are informed by Browser-Use.
+========================================================================
+```
+
+---
+
+## 7. Standard License Texts (Reference)
 
 - **MIT License:** https://opensource.org/license/mit
 - **ISC License:** https://opensource.org/license/isc-license-txt

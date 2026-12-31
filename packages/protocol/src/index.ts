@@ -563,3 +563,7 @@ export * from './subtitle-style.js';
 export * from './strict-json.js';
 export * from './live-transcript-sanitizer.js';
 export * from './native-fusion.js';
+export * from './personal-memory-contracts.js';
+export * from './web-vault-contracts.js';
+export * from './trust-and-budget-contracts.js';
+export * from './watcher-contracts.js';
