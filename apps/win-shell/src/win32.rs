@@ -103,8 +103,8 @@ mod imp {
         classify_end_session, window_background_colorref, EndSessionAction, EndSessionReason,
         MonitorWorkArea,
     };
+    use hi0_win_shell::to_wide_null;
     use std::collections::HashMap;
-    use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
     use std::path::Path;
@@ -335,13 +335,6 @@ mod imp {
             }
             true
         }
-    }
-
-    fn to_wide_null(s: &str) -> Vec<u16> {
-        OsStr::new(s)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
     }
 
     fn current_session_id() -> u32 {
