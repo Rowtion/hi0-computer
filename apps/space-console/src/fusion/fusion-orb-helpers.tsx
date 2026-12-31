@@ -1,13 +1,44 @@
-import type { FusionPanelTab } from '@hi0/protocol';
+import type { FusionNativeBridge, FusionOrbBoundsPayload, FusionPanelTab } from '@hi0/protocol';
+import { useEffect, useState } from 'react';
 import type { LiveVoiceRuntimeState } from '../managed-agent/LiveVoiceRuntimeBridge';
 import { createVoiceLevelChannel } from '../managed-agent/live-voice-preferences';
 import type { ZeroOrbState } from '../managed-agent/ZeroSpiritOrb';
+import type { FusionDecisionCapsuleInput } from './FusionDecisionCapsule';
+
+export function hasActiveDecisionCapsule(input: FusionDecisionCapsuleInput): boolean {
+  return Boolean(
+    input.budgetCheckpoint ||
+      input.pendingDecisionCard ||
+      input.needsHuman ||
+      input.vaultSaveOffer ||
+      input.dropError ||
+      input.latestArtifact ||
+      input.doneBeatTitle,
+  );
+}
+
+export const FUSION_FOCUS_SESSION_STORAGE_KEY = 'hi0.fusion.focusSessionId';
+
+type ExtendedFusionNativeBridge = FusionNativeBridge & {
+  setOrbBounds: (payload: FusionOrbBoundsPayload & { immediate?: boolean }) => void;
+  setVoiceActive?: (active: boolean) => void;
+  focusOrbComposer?: () => void;
+  blurOrbComposer?: () => void;
+  startOrbCornerDrag?: () => void;
+  startOrbDrag?: () => void;
+};
+
+export function getFusionBridge(): ExtendedFusionNativeBridge | undefined {
+  return window.hi0Native?.fusion as ExtendedFusionNativeBridge | undefined;
+}
 
 export const INITIAL_FUSION_VOICE_STATE: LiveVoiceRuntimeState = {
   active: false,
   status: 'idle',
   voiceLevelChannel: createVoiceLevelChannel(0),
   hasAssistantCaption: false,
+  assistantCaptionText: null,
+  userCaptionText: null,
   turnTranscript: null,
   error: null,
   errorCode: null,
@@ -40,6 +71,67 @@ export function resolveFusionOrbState(input: {
   if (input.isComposing || input.liveVoiceActive) return 'composing';
   if (!input.configured) return 'dormant';
   return 'idle';
+}
+
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return false;
+  }
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+/**
+ * Lightweight mount/unmount presence hook so frosted Fusion panels can play
+ * an exit spring transition before detaching from the DOM (and shrinking NSPanel bounds).
+ */
+export function useAnimatedPresence(
+  visible: boolean,
+  exitMs = 200,
+): { rendered: boolean; exiting: boolean } {
+  const [rendered, setRendered] = useState(visible);
+  const [exiting, setExiting] = useState(false);
+
+  useEffect(() => {
+    if (visible) {
+      setRendered(true);
+      setExiting(false);
+      return;
+    }
+    if (!rendered) return;
+    if (exitMs <= 0 || prefersReducedMotion()) {
+      setExiting(false);
+      setRendered(false);
+      return;
+    }
+    setExiting(true);
+    const timer = window.setTimeout(() => {
+      setRendered(false);
+      setExiting(false);
+    }, exitMs);
+    return () => window.clearTimeout(timer);
+  }, [exitMs, rendered, visible]);
+
+  return { rendered, exiting };
+}
+
+export function decodeBase64ToFile(
+  name: string,
+  rawBase64: string,
+  mimeType = 'application/octet-stream',
+): File | null {
+  try {
+    const cleaned = rawBase64.includes(',') ? rawBase64.slice(rawBase64.indexOf(',') + 1) : rawBase64;
+    const binary = atob(cleaned.replace(/\s+/g, ''));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new File([bytes], name || 'dropped-file', {
+      type: mimeType || 'application/octet-stream',
+    });
+  } catch {
+    return null;
+  }
 }
 
 export function openFusionNativeWindow(opts: {

@@ -32,6 +32,7 @@ import {
   useManagedSessionStreaming,
 } from '../managed-agent/useManagedAgent';
 import { Button, ChromeButton, IconButton, Input } from '../ui';
+import { FUSION_FOCUS_SESSION_STORAGE_KEY } from './fusion-orb-helpers';
 
 const LazyHi0ImPanel = lazy(() =>
   import('../managed-agent/Hi0ImPanel').then((m) => ({ default: m.Hi0ImPanel })),
@@ -121,12 +122,43 @@ export function FusionPanelApp({ initialTab }: FusionPanelAppProps) {
     window.open('/?fusion=settings', '_blank', 'noopener');
   }, []);
 
+  const consumePendingSessionFocus = useCallback(() => {
+    try {
+      const raw = window.localStorage.getItem(FUSION_FOCUS_SESSION_STORAGE_KEY);
+      if (!raw) return;
+      window.localStorage.removeItem(FUSION_FOCUS_SESSION_STORAGE_KEY);
+      const parsed = JSON.parse(raw) as { sessionId?: string; ts?: number };
+      if (
+        typeof parsed.sessionId === 'string' &&
+        parsed.sessionId.trim() &&
+        typeof parsed.ts === 'number' &&
+        Date.now() - parsed.ts < 15_000
+      ) {
+        managedActions.selectSession(parsed.sessionId.trim(), false);
+        setActiveTab('chat');
+        setFocusChatSeq((n) => n + 1);
+      }
+    } catch {
+      // Ignore malformed cross-window session focus payload
+    }
+  }, [managedActions]);
+
   useEffect(() => {
     document.title = '✦ Hi0';
+    consumePendingSessionFocus();
     const onNativeCommand = (ev: Event) => {
       const detail = (ev as CustomEvent<{ command?: string; tab?: string }>).detail;
       if (detail?.command === 'set-panel-tab' && detail.tab) {
-        setActiveTab(normalizeFusionPanelTab(detail.tab));
+        const nextTab = normalizeFusionPanelTab(detail.tab);
+        setActiveTab(nextTab);
+        if (nextTab === 'chat') {
+          consumePendingSessionFocus();
+        }
+      }
+    };
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key === FUSION_FOCUS_SESSION_STORAGE_KEY && ev.newValue) {
+        consumePendingSessionFocus();
       }
     };
     const onKeyDown = (ev: KeyboardEvent) => {
@@ -136,12 +168,14 @@ export function FusionPanelApp({ initialTab }: FusionPanelAppProps) {
       }
     };
     window.addEventListener('hi0-fusion-command', onNativeCommand);
+    window.addEventListener('storage', onStorage);
     window.addEventListener('keydown', onKeyDown);
     return () => {
       window.removeEventListener('hi0-fusion-command', onNativeCommand);
+      window.removeEventListener('storage', onStorage);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [openDedicatedSettings]);
+  }, [consumePendingSessionFocus, openDedicatedSettings]);
 
   const openArtifactWindow = useCallback((artifact: ArtifactSummaryItem) => {
     const urlPath = `/?artifact=${encodeURIComponent(artifact.id)}&nativeWindow=1`;

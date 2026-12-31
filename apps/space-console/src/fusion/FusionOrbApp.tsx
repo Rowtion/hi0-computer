@@ -1,16 +1,5 @@
 import './fusion-shell.css';
 import type { FusionCorner } from '@hi0/protocol';
-import { normalizeFusionCorner } from '@hi0/protocol';
-import {
-  ArrowUp,
-  ArrowUpRight,
-  ExternalLink,
-  Eye,
-  EyeOff,
-  Keyboard,
-  LayoutGrid,
-  X,
-} from 'lucide-react';
 import {
   lazy,
   Suspense,
@@ -22,14 +11,13 @@ import {
   useState,
   type ComponentProps,
   type ComponentType,
-  type DragEvent as ReactDragEvent,
   type FormEvent,
 } from 'react';
 import { useI18n } from '../i18n';
-import { hubFetch } from '../lib/hub-auth';
 import { hubMutate } from '../lib/hub-mutation';
+import { useDocumentTheme } from '../lib/use-document-theme';
 import { useHubStatusPollingLifecycle } from '../stores/hub-status-store';
-import { ChromeButton, IconButton, Input } from '../ui';
+import { ChromeButton } from '../ui';
 import {
   disposePreUnlockedAudioContext,
   preUnlockAudioContext,
@@ -38,21 +26,34 @@ import type {
   LiveVoiceRuntimeController,
   LiveVoiceRuntimeState,
 } from '../managed-agent/LiveVoiceRuntimeBridge';
-import type { LiveVoiceCaption } from '../managed-agent/live-voice-preferences';
 import { DEFAULT_LIVE_SUBTITLE_STYLE } from '../managed-agent/live-subtitle-style';
-import { useDocumentTheme } from '../lib/use-document-theme';
-import { useManagedAgentActions, useManagedAgentShell } from '../managed-agent/useManagedAgent';
 import { useDesktopCustomization } from '../managed-agent/useDesktopCustomization';
+import { useManagedAgentActions, useManagedAgentShell } from '../managed-agent/useManagedAgent';
 import type { ZeroSpiritOrb } from '../managed-agent/ZeroSpiritOrb';
+import type {
+  FusionBudgetCheckpoint,
+  FusionWaitingDecisionCard,
+  TakeoverCredentialSaveOffer,
+} from './FusionDecisionCapsule';
+import { FusionDynamicIsland } from './FusionDynamicIsland';
+import { FusionLiveSubtitle } from './FusionLiveSubtitle';
+import { FusionLiveViewportCard } from './FusionLiveViewportCard';
+import { FusionMultiTaskPopover } from './FusionMultiTaskPopover';
 import {
+  FUSION_FOCUS_SESSION_STORAGE_KEY,
   FusionTaskRingHalo,
+  getFusionBridge,
+  hasActiveDecisionCapsule,
   INITIAL_FUSION_VOICE_STATE,
   openFusionHomeWindow,
   openFusionNativeWindow,
   openFusionSettingsWindow,
   resolveFusionOrbState,
+  useAnimatedPresence,
 } from './fusion-orb-helpers';
 import { useFusionControlEvents, type FusionArtifactArrival } from './useFusionControlEvents';
+import { useFusionOrbInteractions } from './useFusionOrbInteractions';
+import { useFusionOrbLifecycle } from './useFusionOrbLifecycle';
 
 const LazyHostBrowserViewport = lazy(() =>
   import('../components/HostBrowserViewport').then((m) => ({ default: m.HostBrowserViewport })),
@@ -63,6 +64,8 @@ const LazyLiveVoiceRuntimeBridge = lazy(() =>
   })),
 );
 
+const VOICE_PREWARM_IDLE_MS = 1_200;
+
 interface FusionOrbAppProps {
   initialCorner: FusionCorner;
   OrbComponent: ComponentType<ComponentProps<typeof ZeroSpiritOrb>>;
@@ -71,8 +74,7 @@ interface FusionOrbAppProps {
 /**
  * Layer 1 of Hi0 Native Fusion (`/?fusion=orb`).
  * Transparent, borderless corner Spirit Orb + Dynamic Island + attached `passivePreview=1` Live Viewport.
- * Reuses the real `ZeroSpiritOrb`, `useLiveDuplexVoice` (`gemini-live-duplex-1` + `gemini-helium` + 140ms AudioWorklet),
- * `useManagedAgentShell`, and `HostBrowserViewport` with zero parallel fake UI.
+ * Reuses the real `ZeroSpiritOrb`, `useLiveDuplexVoice`, `useManagedAgentShell`, and `HostBrowserViewport`.
  */
 export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps) {
   const { t } = useI18n();
@@ -88,12 +90,13 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
   const [viewportOpen, setViewportOpen] = useState(false);
   const [viewportDismissedByUser, setViewportDismissedByUser] = useState(false);
   const [composerOpen, setComposerOpen] = useState(false);
+  const [tasksPopoverOpen, setTasksPopoverOpen] = useState(false);
   const [draftText, setDraftText] = useState('');
-  const [dropActive, setDropActive] = useState(false);
+  const [dropError, setDropError] = useState<string | null>(null);
   const [orbHovered, setOrbHovered] = useState(false);
   const [voiceWakePulse, setVoiceWakePulse] = useState(0);
-  const [browserTabTitle, setBrowserTabTitle] = useState<string>('');
-  const [browserHasActiveTab, setBrowserHasActiveTab] = useState(false);
+  const [voiceMounted, setVoiceMounted] = useState(false);
+  const [liveVoice, setLiveVoice] = useState<LiveVoiceRuntimeState>(INITIAL_FUSION_VOICE_STATE);
 
   const stackRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -101,15 +104,27 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
   const preUnlockedAudioCtxRef = useRef<AudioContext | null>(null);
   const pendingVoiceToggleRef = useRef(false);
 
-  const [voiceMounted, setVoiceMounted] = useState(false);
-  const [liveVoice, setLiveVoice] = useState<LiveVoiceRuntimeState>(INITIAL_FUSION_VOICE_STATE);
-  const [userCaption, setUserCaption] = useState<LiveVoiceCaption | null>(null);
+  useEffect(() => () => disposePreUnlockedAudioContext(preUnlockedAudioCtxRef), []);
 
+  // Prewarm LiveVoiceRuntimeBridge lazy chunk during idle 1.2s after mount without opening audio/mic
   useEffect(() => {
+    if (voiceMounted) return;
+    const timer = window.setTimeout(() => {
+      void import('../managed-agent/LiveVoiceRuntimeBridge').catch(() => {});
+    }, VOICE_PREWARM_IDLE_MS);
+    return () => window.clearTimeout(timer);
+  }, [voiceMounted]);
+
+  // Sync active voice state to native shell so macOS offline wake-word pauses during live duplex voice
+  useEffect(() => {
+    const bridge = getFusionBridge();
+    bridge?.setVoiceActive?.(liveVoice.active);
     return () => {
-      disposePreUnlockedAudioContext(preUnlockedAudioCtxRef);
+      if (liveVoice.active) bridge?.setVoiceActive?.(false);
     };
-  }, []);
+  }, [liveVoice.active]);
+
+  useEffect(() => () => getFusionBridge()?.blurOrbComposer?.(), []);
 
   const toggleLiveVoice = useCallback(() => {
     preUnlockAudioContext(preUnlockedAudioCtxRef);
@@ -130,6 +145,226 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
     }
   }, []);
 
+  const toggleViewport = useCallback(() => {
+    setViewportOpen((prev) => {
+      const next = !prev;
+      setViewportDismissedByUser(!next);
+      return next;
+    });
+  }, []);
+
+  const control = useFusionControlEvents({
+    clientId: 'fusion-orb',
+    onOpenSettingsRequested: () => openFusionSettingsWindow(),
+  });
+
+  const activeSessionId = managed.mainSessionId ?? managed.activeSession?.id ?? null;
+  const runningSessions = useMemo(
+    () => managed.sessions.filter((s) => s.status === 'running'),
+    [managed.sessions],
+  );
+  const activeTaskCount = runningSessions.length;
+  const waitingQuestionSession = useMemo(
+    () => managed.sessions.find((s) => s.status === 'waiting_question') ?? null,
+    [managed.sessions],
+  );
+  const needsHuman =
+    control.controlState === 'AWAITING_HUMAN' ||
+    managed.sessions.some((s) => s.status === 'waiting_human' || s.status === 'waiting_question');
+  const hasError =
+    Boolean(liveVoice.error) ||
+    Boolean(managed.lastError) ||
+    Boolean(dropError) ||
+    managed.sessions.some((s) => s.status === 'error');
+  const alertTone: 'warning' | 'danger' | null =
+    control.budgetCheckpoint || control.pendingDecisionCard || needsHuman
+      ? 'warning'
+      : hasError
+        ? 'danger'
+        : null;
+
+  const orbState = useMemo(
+    () =>
+      resolveFusionOrbState({
+        configured: managed.configured,
+        isRunning: activeTaskCount > 0 || Boolean(control.agentActivity),
+        hasError,
+        needsYou: Boolean(control.budgetCheckpoint || control.pendingDecisionCard || needsHuman),
+        isComposing: composerOpen || liveVoice.status === 'listening' || liveVoice.status === 'connecting',
+        isSpeaking: liveVoice.status === 'speaking',
+        liveVoiceActive: liveVoice.active,
+      }),
+    [
+      activeTaskCount,
+      composerOpen,
+      control.agentActivity,
+      control.budgetCheckpoint,
+      control.pendingDecisionCard,
+      hasError,
+      liveVoice.active,
+      liveVoice.status,
+      managed.configured,
+      needsHuman,
+    ],
+  );
+
+  const handleAutoOpenViewport = useCallback(() => setViewportOpen(true), []);
+  const handleResetViewportDismissed = useCallback(() => setViewportDismissedByUser(false), []);
+  const handleClearDropError = useCallback(() => setDropError(null), []);
+  const handleTasksEmptied = useCallback(() => setTasksPopoverOpen(false), []);
+
+  const lifecycle = useFusionOrbLifecycle({
+    controlState: control.controlState,
+    agentActivity: control.agentActivity,
+    latestArtifact: control.latestArtifact,
+    clearLatestArtifact: control.clearLatestArtifact,
+    vaultSaveOffer: control.vaultSaveOffer,
+    clearVaultSaveOffer: control.clearVaultSaveOffer,
+    budgetCheckpoint: control.budgetCheckpoint,
+    pendingDecisionCard: control.pendingDecisionCard,
+    runningSessions,
+    hasError,
+    needsHuman,
+    liveVoiceActive: liveVoice.active,
+    liveActivityPhase: liveVoice.liveActivityPhase,
+    viewportOpen,
+    viewportDismissedByUser,
+    dropError,
+    fallbackWorkingLabel: t('fusion.orb.working'),
+    onAutoOpenViewport: handleAutoOpenViewport,
+    onResetViewportDismissed: handleResetViewportDismissed,
+    onClearDropError: handleClearDropError,
+    onTasksEmptied: handleTasksEmptied,
+  });
+
+  const openComposer = useCallback(() => {
+    setTasksPopoverOpen(false);
+    lifecycle.clearDoneBeat();
+    setComposerOpen(true);
+    getFusionBridge()?.focusOrbComposer?.();
+    window.setTimeout(() => inputRef.current?.focus(), 40);
+  }, [lifecycle]);
+
+  const closeComposer = useCallback(() => {
+    setComposerOpen(false);
+    getFusionBridge()?.blurOrbComposer?.();
+  }, []);
+
+  const uploadDroppedFiles = useCallback(
+    async (files: File[]) => {
+      if (files.length === 0) return;
+      const form = new FormData();
+      for (const f of files) form.append('file', f, f.name);
+      try {
+        const res = await hubMutate('/api/space/upload', { method: 'POST', init: { body: form } });
+        if (!res.ok) {
+          setDropError(res.error || t('fusion.orb.dropUploadFailed'));
+          return;
+        }
+        setDropError(null);
+        const names = files.map((f) => f.name).join(', ');
+        await managedActions.sendPrompt(t('fusion.orb.dropFilesPrompt', { names }), 'auto', {
+          sessionId: activeSessionId,
+        });
+      } catch (err) {
+        setDropError(err instanceof Error ? err.message : t('fusion.orb.dropUploadFailed'));
+      }
+    },
+    [activeSessionId, managedActions, t],
+  );
+
+  const sendDroppedPrompt = useCallback(
+    async (prompt: string) => {
+      await managedActions.sendPrompt(prompt, 'auto', { sessionId: activeSessionId });
+    },
+    [activeSessionId, managedActions],
+  );
+
+  const interactions = useFusionOrbInteractions({
+    onToggleVoice: toggleLiveVoice,
+    onToggleViewport: toggleViewport,
+    onOpenComposer: openComposer,
+    onSetCorner: setCorner,
+    onHoverChange: setOrbHovered,
+    onUploadFiles: uploadDroppedFiles,
+    onSendDroppedPrompt: sendDroppedPrompt,
+    onDropError: setDropError,
+    formatUrlPrompt: useCallback((url: string) => t('fusion.orb.dropUrlPrompt', { url }), [t]),
+    formatTextPrompt: useCallback((text: string) => t('fusion.orb.dropTextPrompt', { text }), [t]),
+    formatTooLargeError: useCallback(
+      (names: string) => t('fusion.orb.dropFileTooLarge', { names }),
+      [t],
+    ),
+  });
+
+  const decisionCapsuleInput = useMemo(
+    () => ({
+      budgetCheckpoint: control.budgetCheckpoint,
+      pendingDecisionCard: control.pendingDecisionCard,
+      needsHuman,
+      takeoverReason: control.takeoverReason,
+      vaultSaveOffer: lifecycle.visibleVaultSaveOffer,
+      dropError,
+      latestArtifact: control.latestArtifact,
+      doneBeatTitle: lifecycle.doneBeatTitle,
+    }),
+    [
+      control.budgetCheckpoint,
+      control.latestArtifact,
+      control.pendingDecisionCard,
+      control.takeoverReason,
+      dropError,
+      lifecycle.doneBeatTitle,
+      lifecycle.visibleVaultSaveOffer,
+      needsHuman,
+    ],
+  );
+  const hasDecisionCapsule = hasActiveDecisionCapsule(decisionCapsuleInput);
+
+  // Never show or expand the Dynamic Island during `dropActive` so NSPanel stays rock-steady mid-drag
+  const showIsland =
+    liveVoice.active ||
+    activeTaskCount > 0 ||
+    Boolean(control.agentActivity) ||
+    Boolean(alertTone) ||
+    composerOpen ||
+    hasDecisionCapsule;
+  const islandPresence = useAnimatedPresence(showIsland, 200);
+
+  // Sync tight physical bounding box to native transparent NSPanel so desktop clicks pass through cleanly
+  useLayoutEffect(() => {
+    const el = stackRef.current;
+    const bridge = getFusionBridge();
+    if (!el || !bridge) return;
+    const pushBounds = () => {
+      if (interactions.dropActiveRef.current) return;
+      const rect = el.getBoundingClientRect();
+      bridge.setOrbBounds({
+        width: Math.ceil(rect.width + 68),
+        height: Math.ceil(rect.height + 68),
+        corner,
+      });
+    };
+    pushBounds();
+    const ro = new ResizeObserver(pushBounds);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [
+    activeTaskCount,
+    alertTone,
+    composerOpen,
+    corner,
+    hasDecisionCapsule,
+    interactions.dropActiveRef,
+    islandPresence.rendered,
+    liveVoice.assistantCaptionText,
+    liveVoice.playbackBlocked,
+    liveVoice.userCaptionText,
+    showIsland,
+    tasksPopoverOpen,
+    viewportOpen,
+  ]);
+
   const openArtifactInNativeWindow = useCallback((artifact: FusionArtifactArrival) => {
     openFusionNativeWindow({
       kind: 'artifact',
@@ -141,273 +376,92 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
     });
   }, []);
 
-  const control = useFusionControlEvents({
-    clientId: 'fusion-orb',
-    onOpenSettingsRequested: () => openFusionSettingsWindow(),
-  });
-
-  const activeSessionId = managed.mainSessionId ?? managed.activeSession?.id ?? null;
-
-  const runningSessions = useMemo(
-    () => managed.sessions.filter((s) => s.status === 'running'),
-    [managed.sessions],
-  );
-  const activeTaskCount = runningSessions.length;
-
-  const needsHuman =
-    control.controlState === 'AWAITING_HUMAN' ||
-    managed.sessions.some((s) => s.status === 'waiting_human' || s.status === 'waiting_question');
-
-  const hasError =
-    Boolean(liveVoice.error) ||
-    Boolean(managed.lastError) ||
-    managed.sessions.some((s) => s.status === 'error');
-
-  const alertTone: 'warning' | 'danger' | null = needsHuman ? 'warning' : hasError ? 'danger' : null;
-
-  const orbState = useMemo(
-    () =>
-      resolveFusionOrbState({
-        configured: managed.configured,
-        isRunning: activeTaskCount > 0 || Boolean(control.agentActivity),
-        hasError,
-        needsYou: needsHuman,
-        isComposing: composerOpen || liveVoice.status === 'listening' || liveVoice.status === 'connecting',
-        isSpeaking: liveVoice.status === 'speaking',
-        liveVoiceActive: liveVoice.active,
-      }),
-    [
-      activeTaskCount,
-      composerOpen,
-      control.agentActivity,
-      hasError,
-      liveVoice.active,
-      liveVoice.status,
-      managed.configured,
-      needsHuman,
-    ],
-  );
-
-  // Auto-show the compact passive Live Viewport while AI actively operates the browser (unless user collapsed it)
-  useEffect(() => {
-    const aiWorkingInBrowser =
-      control.controlState === 'AGENT_CONTROL' &&
-      (liveVoice.liveActivityPhase === 'browsing' ||
-        Boolean(control.agentActivity) ||
-        activeTaskCount > 0);
-    if (aiWorkingInBrowser && browserHasActiveTab && !viewportDismissedByUser) {
-      setViewportOpen(true);
-    }
-    if (!aiWorkingInBrowser && !browserHasActiveTab) {
-      setViewportDismissedByUser(false);
-    }
-  }, [
-    activeTaskCount,
-    browserHasActiveTab,
-    control.agentActivity,
-    control.controlState,
-    liveVoice.liveActivityPhase,
-    viewportDismissedByUser,
-  ]);
-
-  // Poll lightweight browser status only while tasks/voice are active to detect live tabs
-  useEffect(() => {
-    if (!liveVoice.active && activeTaskCount === 0 && !viewportOpen) return;
-    let stopped = false;
-    const probe = async () => {
-      try {
-        const res = await hubFetch('/api/browser/status');
-        if (!res.ok || stopped) return;
-        const data = (await res.json()) as {
-          ok?: boolean;
-          running?: boolean;
-          tabCount?: number;
-          activeTitle?: string;
-        };
-        if (stopped) return;
-        const hasTabs = Boolean(data.running && (data.tabCount ?? 0) > 0);
-        setBrowserHasActiveTab(hasTabs);
-        if (typeof data.activeTitle === 'string' && data.activeTitle.trim()) {
-          setBrowserTabTitle(data.activeTitle.trim());
-        }
-      } catch {
-        // Non-fatal probe error
-      }
-    };
-    void probe();
-    const timer = window.setInterval(() => void probe(), 2_500);
-    return () => {
-      stopped = true;
-      window.clearInterval(timer);
-    };
-  }, [activeTaskCount, liveVoice.active, viewportOpen]);
-
-  // Listen for native shell commands (global hotkey ⌃⌥Space, native right-click menu, menubar)
-  useEffect(() => {
-    const onNativeCommand = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ command?: string; corner?: string; tab?: string }>).detail;
-      if (!detail?.command) return;
-      switch (detail.command) {
-        case 'toggle-voice':
-          toggleLiveVoice();
-          break;
-        case 'toggle-viewport':
-          setViewportOpen((prev) => {
-            const next = !prev;
-            setViewportDismissedByUser(!next);
-            return next;
-          });
-          break;
-        case 'open-composer':
-          setComposerOpen(true);
-          window.setTimeout(() => inputRef.current?.focus(), 40);
-          break;
-        case 'set-corner':
-          if (detail.corner) {
-            setCorner(normalizeFusionCorner(detail.corner));
-          }
-          break;
-        default:
-          break;
-      }
-    };
-    const onNativeHover = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ hovered?: boolean }>).detail;
-      if (typeof detail?.hovered === 'boolean') {
-        setOrbHovered(detail.hovered);
-      }
-    };
-    window.addEventListener('hi0-fusion-command', onNativeCommand);
-    window.addEventListener('hi0-fusion-hover', onNativeHover);
-    return () => {
-      window.removeEventListener('hi0-fusion-command', onNativeCommand);
-      window.removeEventListener('hi0-fusion-hover', onNativeHover);
-    };
-  }, [toggleLiveVoice]);
-
-  const activeCaption = liveVoice.turnTranscript?.assistantText
-    ? { text: liveVoice.turnTranscript.assistantText, role: 'assistant' as const }
-    : userCaption?.text
-      ? { text: userCaption.text, role: 'user' as const }
-      : liveVoice.turnTranscript?.userText
-        ? { text: liveVoice.turnTranscript.userText, role: 'user' as const }
-        : null;
-
-  const showIsland =
-    liveVoice.active ||
-    activeTaskCount > 0 ||
-    Boolean(control.agentActivity) ||
-    Boolean(alertTone) ||
-    composerOpen ||
-    dropActive ||
-    Boolean(control.latestArtifact);
-
-  // Sync tight physical bounding box to native transparent NSPanel so desktop clicks pass through cleanly
-  useLayoutEffect(() => {
-    const el = stackRef.current;
-    const bridge = window.hi0Native?.fusion;
-    if (!el || !bridge) return;
-
-    const pushBounds = () => {
-      const rect = el.getBoundingClientRect();
-      // Keep generous transparent margin around the 62px orb so its 186% WebGL mist/aura never clips
-      const pad = 68;
-      bridge.setOrbBounds({
-        width: Math.ceil(rect.width + pad),
-        height: Math.ceil(rect.height + pad),
-        corner,
-      });
-    };
-    pushBounds();
-    const ro = new ResizeObserver(pushBounds);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [
-    activeCaption?.text,
-    activeTaskCount,
-    alertTone,
-    composerOpen,
-    control.latestArtifact,
-    corner,
-    dropActive,
-    showIsland,
-    viewportOpen,
-  ]);
-
   const handleSubmitQuickPrompt = useCallback(
     async (ev: FormEvent) => {
       ev.preventDefault();
       const text = draftText.trim();
       if (!text) return;
       setDraftText('');
-      setComposerOpen(false);
-      if (liveVoice.active && voiceControllerRef.current?.sendTextTurn(text)) {
-        return;
-      }
+      closeComposer();
+      if (liveVoice.active && voiceControllerRef.current?.sendTextTurn(text)) return;
       await managedActions.sendPrompt(text, 'auto', { sessionId: activeSessionId });
     },
-    [activeSessionId, draftText, liveVoice.active, managedActions],
+    [activeSessionId, closeComposer, draftText, liveVoice.active, managedActions],
   );
 
   const handleExpandBrowserWindow = useCallback(() => {
     openFusionNativeWindow({
       kind: 'browser',
       windowId: 'browser',
-      title: browserTabTitle || t('fusion.browser.title'),
+      title: lifecycle.browserTabTitle || t('fusion.browser.title'),
       urlPath: '/?fusion=browser',
       width: 1220,
       height: 820,
       activeAiControl: control.controlState === 'AGENT_CONTROL',
     });
-  }, [browserTabTitle, control.controlState, t]);
+  }, [control.controlState, lifecycle.browserTabTitle, t]);
 
-  const handleOrbDrop = useCallback(
-    async (ev: ReactDragEvent) => {
-      ev.preventDefault();
-      setDropActive(false);
-      const files = Array.from(ev.dataTransfer.files ?? []);
-      if (files.length > 0) {
-        const form = new FormData();
-        for (const f of files) {
-          form.append('file', f, f.name);
-        }
-        try {
-          const res = await hubMutate('/api/space/upload', {
-            method: 'POST',
-            init: { body: form },
-          });
-          if (res.ok) {
-            const names = files.map((f) => f.name).join(', ');
-            await managedActions.sendPrompt(
-              `Handle dropped workspace file(s): ${names}`,
-              'auto',
-              { sessionId: activeSessionId },
-            );
-          }
-        } catch {
-          // Upload failure is non-fatal
-        }
-        return;
+  const handleOpenSessionInChat = useCallback(
+    (sessionId: string) => {
+      setTasksPopoverOpen(false);
+      managedActions.selectSession(sessionId, false);
+      try {
+        window.localStorage.setItem(
+          FUSION_FOCUS_SESSION_STORAGE_KEY,
+          JSON.stringify({ sessionId, ts: Date.now() }),
+        );
+      } catch {
+        // Ignore storage quota errors
       }
-      const rawUrl = (
-        ev.dataTransfer.getData('text/uri-list') ||
-        ev.dataTransfer.getData('text/plain') ||
-        ''
-      ).trim();
-      if (/^https?:\/\//i.test(rawUrl)) {
-        await managedActions.sendPrompt(`Open and inspect ${rawUrl}`, 'auto', {
-          sessionId: activeSessionId,
-        });
-      }
+      openFusionHomeWindow('chat');
     },
-    [activeSessionId, managedActions],
+    [managedActions],
+  );
+
+  const handleOpenTakeoverView = useCallback(() => {
+    if (waitingQuestionSession && control.controlState !== 'AWAITING_HUMAN') {
+      handleOpenSessionInChat(waitingQuestionSession.id);
+      return;
+    }
+    handleExpandBrowserWindow();
+  }, [control.controlState, handleExpandBrowserWindow, handleOpenSessionInChat, waitingQuestionSession]);
+
+  const handleRespondDecisionCard = useCallback(
+    (card: FusionWaitingDecisionCard, action: 'approve' | 'deny') => {
+      control.clearPendingDecisionCard();
+      void hubMutate('/api/control/decision', {
+        method: 'POST',
+        json: { cardId: card.cardId, sessionId: card.sessionId, action },
+      }).catch(() => {});
+    },
+    [control],
+  );
+
+  const handleRespondVaultSaveOffer = useCallback(
+    (offer: TakeoverCredentialSaveOffer, action: 'save' | 'dismiss') => {
+      control.clearVaultSaveOffer();
+      void hubMutate(`/api/vault/takeover-offer/${encodeURIComponent(offer.offerId)}`, {
+        method: 'POST',
+        json: { action },
+      }).catch(() => {});
+    },
+    [control],
+  );
+
+  const handleRespondBudgetCheckpoint = useCallback(
+    (checkpoint: FusionBudgetCheckpoint, action: 'continue' | 'stop') => {
+      control.clearBudgetCheckpoint();
+      if (action === 'stop') void managedActions.cancel(checkpoint.sessionId ?? activeSessionId);
+      void hubMutate('/api/control/budget-checkpoint', {
+        method: 'POST',
+        json: { checkpointId: checkpoint.checkpointId, sessionId: checkpoint.sessionId, action },
+      }).catch(() => {});
+    },
+    [activeSessionId, control, managedActions],
   );
 
   const islandTitle = useMemo(() => {
-    if (dropActive) return t('fusion.orb.dropHint');
-    if (needsHuman) return control.takeoverReason || t('fusion.orb.needsHuman');
     if (hasError) return liveVoice.error || managed.lastError || t('fusion.orb.errorAlert');
-    if (control.latestArtifact) return `${t('fusion.orb.artifactReady')} · ${control.latestArtifact.title}`;
     if (liveVoice.active) {
       if (liveVoice.status === 'speaking') return t('fusion.orb.speaking');
       if (liveVoice.status === 'connecting') return t('fusion.orb.connecting');
@@ -422,197 +476,117 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
   }, [
     activeTaskCount,
     control.agentActivity,
-    control.latestArtifact,
-    control.takeoverReason,
-    dropActive,
     hasError,
     liveVoice.active,
     liveVoice.error,
     liveVoice.status,
     managed.lastError,
-    needsHuman,
     runningSessions,
     t,
   ]);
 
-  const orbAriaLabel = liveVoice.active ? t('fusion.orb.stopVoice') : t('fusion.orb.clickToTalk');
+  const subtitleAssistantText = liveVoice.active
+    ? (liveVoice.assistantCaptionText ?? liveVoice.turnTranscript?.assistantText ?? null)
+    : null;
+  const subtitleUserText = liveVoice.active
+    ? (liveVoice.userCaptionText ?? liveVoice.turnTranscript?.userText ?? null)
+    : null;
+  const orbAriaLabel = interactions.dropActive
+    ? t('fusion.orb.dropHint')
+    : liveVoice.active
+      ? t('fusion.orb.stopVoice')
+      : t('fusion.orb.clickToTalk');
 
   return (
     <div
       className="hi0-fusion-orb-root"
       data-corner={corner}
       data-testid="fusion-orb-root"
-      onDragOver={(ev) => {
-        ev.preventDefault();
-        if (!dropActive) setDropActive(true);
-      }}
-      onDragLeave={() => setDropActive(false)}
-      onDrop={(ev) => void handleOrbDrop(ev)}
+      onDragEnter={interactions.handleDragEnter}
+      onDragOver={interactions.handleDragOver}
+      onDragLeave={interactions.handleDragLeave}
+      onDrop={(ev) => void interactions.handleDrop(ev)}
     >
       <div className="hi0-fusion-orb-stack" ref={stackRef}>
-        {activeCaption ? (
-          <div
-            className="hi0-fusion-subtitle"
-            data-role={activeCaption.role}
-            data-testid="fusion-live-subtitle"
-          >
-            {activeCaption.text}
-          </div>
-        ) : null}
+        <FusionLiveSubtitle
+          assistantText={subtitleAssistantText}
+          userText={subtitleUserText}
+          playbackBlocked={liveVoice.playbackBlocked}
+          onResumeAudio={() => void voiceControllerRef.current?.resumeBlockedAudio()}
+        />
 
-        {viewportOpen ? (
-          <section
-            className="hi0-fusion-live-viewport"
-            aria-label={t('fusion.orb.liveViewportTitle')}
-            data-testid="fusion-live-viewport"
-          >
-            <header className="hi0-fusion-live-viewport__head">
-              <span className="hi0-fusion-live-viewport__title">
-                <span className="hi0-fusion-live-viewport__dot" />
-                <span>{browserTabTitle || t('fusion.orb.liveViewportTitle')}</span>
-              </span>
-              <span className="hi0-fusion-live-viewport__actions">
-                <IconButton
-                  size="sm"
-                  variant="ghost"
-                  aria-label={t('fusion.orb.expandWindow')}
-                  title={t('fusion.orb.expandWindow')}
-                  onClick={handleExpandBrowserWindow}
-                >
-                  <ExternalLink size={13} aria-hidden="true" />
-                </IconButton>
-                <IconButton
-                  size="sm"
-                  variant="ghost"
-                  aria-label={t('fusion.orb.collapseViewport')}
-                  title={t('fusion.orb.collapseViewport')}
-                  onClick={() => {
-                    setViewportOpen(false);
-                    setViewportDismissedByUser(true);
-                  }}
-                >
-                  <X size={13} aria-hidden="true" />
-                </IconButton>
-              </span>
-            </header>
-            <div className="hi0-fusion-live-viewport__canvas">
-              <Suspense fallback={null}>
-                <LazyHostBrowserViewport
-                  interactive={false}
-                  passivePreview
-                  clientId="fusion-mini-preview"
-                  reconnectWakeKey={control.controlState}
-                  onStateChange={(st) => {
-                    const active = st.tabs?.find((tb) => tb.id === st.activeTabId) ?? st.tabs?.[0];
-                    if (active?.title) setBrowserTabTitle(active.title);
-                    setBrowserHasActiveTab(Boolean(st.tabs && st.tabs.length > 0));
-                  }}
-                />
-              </Suspense>
-            </div>
-          </section>
-        ) : null}
+        <FusionLiveViewportCard
+          open={viewportOpen}
+          corner={corner}
+          title={lifecycle.browserTabTitle}
+          aiActive={control.controlState === 'AGENT_CONTROL' && Boolean(control.agentActivity)}
+          onExpandBrowser={handleExpandBrowserWindow}
+          onCollapse={() => {
+            setViewportOpen(false);
+            setViewportDismissedByUser(true);
+          }}
+        >
+          <Suspense fallback={null}>
+            <LazyHostBrowserViewport
+              interactive={false}
+              passivePreview
+              clientId="fusion-mini-preview"
+              reconnectWakeKey={control.controlState}
+              onStateChange={(st) => {
+                const active = st.tabs?.find((tb) => tb.id === st.activeTabId) ?? st.tabs?.[0];
+                if (active?.title) lifecycle.setBrowserTabTitle(active.title);
+                lifecycle.setBrowserHasActiveTab(Boolean(st.tabs && st.tabs.length > 0));
+              }}
+            />
+          </Suspense>
+        </FusionLiveViewportCard>
+
+        <FusionMultiTaskPopover
+          open={tasksPopoverOpen}
+          corner={corner}
+          sessions={runningSessions}
+          onViewInChat={handleOpenSessionInChat}
+          onCancelSession={(sid) => void managedActions.cancel(sid)}
+          onClose={() => setTasksPopoverOpen(false)}
+        />
 
         <div className="hi0-fusion-orb-row">
-          {showIsland ? (
-            <div
-              className="hi0-fusion-island"
-              data-tone={alertTone ?? 'normal'}
-              data-testid="fusion-dynamic-island"
-            >
-              {composerOpen ? (
-                <form className="hi0-fusion-composer-form" onSubmit={(ev) => void handleSubmitQuickPrompt(ev)}>
-                  <Input
-                    ref={inputRef}
-                    label={t('fusion.orb.quickPromptPlaceholder')}
-                    hideLabel
-                    className="hi0-fusion-composer-input"
-                    value={draftText}
-                    onChange={(ev) => setDraftText(ev.target.value)}
-                    placeholder={t('fusion.orb.quickPromptPlaceholder')}
-                    onKeyDown={(ev) => {
-                      if (ev.key === 'Escape') {
-                        ev.preventDefault();
-                        setComposerOpen(false);
-                      }
-                    }}
-                  />
-                  <IconButton
-                    size="sm"
-                    aria-label={t('fusion.orb.quickPromptSend')}
-                    title={t('fusion.orb.quickPromptSend')}
-                    type="submit"
-                  >
-                    <ArrowUp size={13} aria-hidden="true" />
-                  </IconButton>
-                </form>
-              ) : (
-                <>
-                  <div className="hi0-fusion-island__text">
-                    <span className="hi0-fusion-island__label">{islandTitle}</span>
-                    {control.agentActivity && control.agentActivity !== islandTitle ? (
-                      <span className="hi0-fusion-island__sub">{control.agentActivity}</span>
-                    ) : null}
-                  </div>
-                  <div className="hi0-fusion-island__actions">
-                    {control.latestArtifact ? (
-                      <ChromeButton
-                        onClick={() => {
-                          const art = control.latestArtifact;
-                          if (!art) return;
-                          control.clearLatestArtifact();
-                          openArtifactInNativeWindow(art);
-                        }}
-                      >
-                        <ArrowUpRight size={12} aria-hidden="true" />
-                        <span>{t('fusion.orb.openArtifact')}</span>
-                      </ChromeButton>
-                    ) : null}
-                    <IconButton
-                      size="sm"
-                      variant="ghost"
-                      aria-label={t('fusion.orb.quickPromptToggle')}
-                      title={t('fusion.orb.quickPromptToggle')}
-                      onClick={() => {
-                        setComposerOpen(true);
-                        window.setTimeout(() => inputRef.current?.focus(), 40);
-                      }}
-                    >
-                      <Keyboard size={13} aria-hidden="true" />
-                    </IconButton>
-                    <IconButton
-                      size="sm"
-                      variant="ghost"
-                      aria-label={t('fusion.orb.toggleViewport')}
-                      title={t('fusion.orb.toggleViewport')}
-                      onClick={() => {
-                        setViewportOpen((prev) => {
-                          const next = !prev;
-                          setViewportDismissedByUser(!next);
-                          return next;
-                        });
-                      }}
-                    >
-                      {viewportOpen ? <EyeOff size={13} aria-hidden="true" /> : <Eye size={13} aria-hidden="true" />}
-                    </IconButton>
-                    <IconButton
-                      size="sm"
-                      variant="ghost"
-                      aria-label={t('fusion.orb.openPanel')}
-                      title={t('fusion.orb.openPanel')}
-                      onClick={() => openFusionHomeWindow('works')}
-                    >
-                      <LayoutGrid size={13} aria-hidden="true" />
-                    </IconButton>
-                  </div>
-                </>
-              )}
-            </div>
-          ) : null}
+          <FusionDynamicIsland
+            rendered={islandPresence.rendered}
+            exiting={islandPresence.exiting}
+            alertTone={alertTone}
+            composerOpen={composerOpen}
+            draftText={draftText}
+            inputRef={inputRef}
+            hasDecisionCapsule={hasDecisionCapsule}
+            decisionCapsuleInput={decisionCapsuleInput}
+            activeTaskCount={activeTaskCount}
+            tasksPopoverOpen={tasksPopoverOpen}
+            islandTitle={islandTitle}
+            agentActivity={control.agentActivity}
+            viewportOpen={viewportOpen}
+            onDraftChange={setDraftText}
+            onSubmitQuickPrompt={(ev) => void handleSubmitQuickPrompt(ev)}
+            onOpenComposer={openComposer}
+            onCloseComposer={closeComposer}
+            onToggleTasksPopover={() => setTasksPopoverOpen((prev) => !prev)}
+            onToggleViewport={toggleViewport}
+            onOpenPanel={() => openFusionHomeWindow('works')}
+            onRespondBudgetCheckpoint={handleRespondBudgetCheckpoint}
+            onRespondDecisionCard={handleRespondDecisionCard}
+            onOpenTakeoverView={handleOpenTakeoverView}
+            onRespondVaultSaveOffer={handleRespondVaultSaveOffer}
+            onDismissDropError={handleClearDropError}
+            onOpenArtifact={(art) => {
+              control.clearLatestArtifact();
+              openArtifactInNativeWindow(art);
+            }}
+            onDismissArtifact={control.clearLatestArtifact}
+          />
 
           <ChromeButton
             className="hi0-fusion-orb-btn"
-            data-drop-active={dropActive ? 'true' : 'false'}
+            data-drop-active={interactions.dropActive ? 'true' : 'false'}
             data-voice-active={liveVoice.active ? 'true' : 'false'}
             data-active-tasks={String(activeTaskCount)}
             data-testid="fusion-spirit-orb-btn"
@@ -620,7 +594,9 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
             title={orbAriaLabel}
             onPointerEnter={() => setOrbHovered(true)}
             onPointerLeave={() => setOrbHovered(false)}
+            onPointerDown={interactions.handleOrbPointerDown}
             onClick={(ev) => {
+              if (interactions.consumeSuppressedOrbClick()) return;
               if (ev.metaKey || ev.altKey) {
                 openFusionHomeWindow('works');
                 return;
@@ -668,16 +644,13 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
             configured={managed.configured}
             onOpenAgentSettings={() => openFusionSettingsWindow()}
             onDesktopSpawned={() => {
-              if (!viewportDismissedByUser) {
-                setViewportOpen(true);
-              }
+              if (!viewportDismissedByUser) setViewportOpen(true);
             }}
             controllerRef={voiceControllerRef}
             preUnlockedAudioCtxRef={preUnlockedAudioCtxRef}
             onStateChange={setLiveVoice}
             onReady={handleVoiceBridgeReady}
-            watchBootstrapUserCaption
-            onBootstrapUserCaption={setUserCaption}
+            forwardCaptionTexts
             visible={false}
             ambientProps={{
               active: false,

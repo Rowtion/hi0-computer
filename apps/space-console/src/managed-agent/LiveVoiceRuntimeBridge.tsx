@@ -27,6 +27,8 @@ export interface LiveVoiceRuntimeState {
   status: LiveVoiceStatus;
   voiceLevelChannel: LiveVoiceLevelChannel;
   hasAssistantCaption: boolean;
+  assistantCaptionText?: string | null;
+  userCaptionText?: string | null;
   turnTranscript: LiveVoiceTurnTranscript | null;
   error: string | null;
   errorCode: string | null;
@@ -72,6 +74,7 @@ export interface LiveVoiceRuntimeBridgeProps {
   onReady: (controller: LiveVoiceRuntimeController) => void;
   watchBootstrapUserCaption?: boolean;
   onBootstrapUserCaption?: (caption: LiveVoiceCaption | null) => void;
+  forwardCaptionTexts?: boolean;
   visible: boolean;
   ambientProps: LiveVoiceAmbientOverlayProps;
   subtitleProps: Omit<
@@ -96,6 +99,7 @@ export function LiveVoiceRuntimeBridge({
   onReady,
   watchBootstrapUserCaption = false,
   onBootstrapUserCaption,
+  forwardCaptionTexts = false,
   visible,
   ambientProps,
   subtitleProps,
@@ -148,6 +152,14 @@ export function LiveVoiceRuntimeBridge({
   }, [controllerRef]);
 
   const hasAssistantCaption = Boolean(liveVoice.assistantCaption?.text);
+  const assistantCaptionText =
+    forwardCaptionTexts && liveVoice.active
+      ? liveVoice.assistantCaption?.text?.trim() || null
+      : null;
+  const userCaptionText =
+    forwardCaptionTexts && liveVoice.active
+      ? liveVoice.userCaption?.text?.trim() || null
+      : null;
 
   useEffect(() => {
     onStateChangeRef.current({
@@ -155,6 +167,8 @@ export function LiveVoiceRuntimeBridge({
       status: liveVoice.status,
       voiceLevelChannel: liveVoice.voiceLevelChannel,
       hasAssistantCaption,
+      assistantCaptionText,
+      userCaptionText,
       turnTranscript: liveVoice.turnTranscript,
       error: liveVoice.error,
       errorCode: liveVoice.errorCode,
@@ -169,6 +183,8 @@ export function LiveVoiceRuntimeBridge({
     liveVoice.status,
     liveVoice.voiceLevelChannel,
     hasAssistantCaption,
+    assistantCaptionText,
+    userCaptionText,
     liveVoice.turnTranscript,
     liveVoice.error,
     liveVoice.errorCode,

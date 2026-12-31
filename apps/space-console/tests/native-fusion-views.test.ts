@@ -4,6 +4,11 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveFusionRoute } from '@hi0/protocol';
+import {
+  decodeBase64ToFile,
+  hasActiveDecisionCapsule,
+  resolveFusionOrbState,
+} from '../src/fusion/fusion-orb-helpers';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const CONSOLE_ROOT = join(__dirname, '..');
@@ -142,4 +147,193 @@ test('main.tsx routes ?fusion=* into Native Fusion while preserving classic desk
   assert.equal(resolveFusionRoute(''), null);
   assert.equal(resolveFusionRoute('?fusion=orb')?.mode, 'orb');
   assert.equal(resolveFusionRoute('?fusion=settings')?.mode, 'settings');
+});
+
+test('Native Fusion Layer 1 polish: subtitle cadence, prewarm, composer focus, drag-drop, corner drag, and modular subcomponents', () => {
+  const orbSrc = readRepoFile('apps/space-console/src/fusion/FusionOrbApp.tsx');
+  const lifecycleSrc = readRepoFile('apps/space-console/src/fusion/useFusionOrbLifecycle.ts');
+  const interactionsSrc = readRepoFile('apps/space-console/src/fusion/useFusionOrbInteractions.ts');
+  const orbLines = orbSrc.split(/\r?\n/).length;
+  assert.ok(orbLines <= 760, `FusionOrbApp.tsx must stay <= 760 lines, got ${orbLines}`);
+
+  // Prewarm, voice sync, composer focus/blur, and corner drag gesture
+  assert.match(orbSrc, /VOICE_PREWARM_IDLE_MS\s*=\s*1_200/);
+  assert.match(orbSrc, /import\('\.\.\/managed-agent\/LiveVoiceRuntimeBridge'\)/);
+  assert.match(orbSrc, /setVoiceActive\?\.\(liveVoice\.active\)/);
+  assert.match(orbSrc, /focusOrbComposer\?\.\(\)/);
+  assert.match(orbSrc, /blurOrbComposer\?\.\(\)/);
+  assert.match(interactionsSrc, /ORB_CORNER_DRAG_THRESHOLD_PX\s*=\s*14/);
+  assert.match(interactionsSrc, /startOrbCornerDrag/);
+  assert.match(interactionsSrc, /suppressNextOrbClickRef/);
+
+  // Done settle beat (2.4s), artifact auto-dismiss (20s), vault save delay (5s)
+  assert.match(lifecycleSrc, /DONE_BEAT_MS\s*=\s*2_400/);
+  assert.match(lifecycleSrc, /ARTIFACT_AUTO_DISMISS_MS\s*=\s*20_000/);
+  assert.match(lifecycleSrc, /VAULT_OFFER_RETURN_DELAY_MS\s*=\s*5_000/);
+
+  // Bulletproof drag-and-drop: dragDepthRef + native drag/drop events + localized prompts + no island expansion on dropActive
+  assert.match(interactionsSrc, /dragDepthRef/);
+  assert.match(interactionsSrc, /hi0-fusion-native-drag/);
+  assert.match(interactionsSrc, /hi0-fusion-native-drop/);
+  assert.match(orbSrc, /fusion\.orb\.dropFilesPrompt/);
+  assert.match(orbSrc, /fusion\.orb\.dropUrlPrompt/);
+  assert.match(orbSrc, /fusion\.orb\.dropTextPrompt/);
+  const showIslandMatch = orbSrc.match(/const showIsland\s*=[\s\S]*?;/);
+  assert.ok(showIslandMatch, 'showIsland declaration must exist');
+  assert.doesNotMatch(
+    showIslandMatch[0],
+    /\bdropActive\b/,
+    'showIsland must not expand the Dynamic Island while dropActive is true',
+  );
+
+  // LiveVoiceRuntimeBridge exposes gated caption text fields without regressing SpiritOrbDock perf
+  const bridgeSrc = readRepoFile('apps/space-console/src/managed-agent/LiveVoiceRuntimeBridge.tsx');
+  assert.match(bridgeSrc, /assistantCaptionText\?:\s*string\s*\|\s*null/);
+  assert.match(bridgeSrc, /userCaptionText\?:\s*string\s*\|\s*null/);
+  assert.match(bridgeSrc, /forwardCaptionTexts\s*&&\s*liveVoice\.active/);
+
+  // Streaming subtitle cadence + audio resume chip
+  const subtitleSrc = readRepoFile('apps/space-console/src/fusion/FusionLiveSubtitle.tsx');
+  assert.match(subtitleSrc, /SUBTITLE_HOLD_MS\s*=\s*2_000/);
+  assert.match(subtitleSrc, /playbackBlocked/);
+  assert.match(subtitleSrc, /onResumeAudio/);
+  assert.match(subtitleSrc, /fusion\.orb\.resumeAudio/);
+  assert.doesNotMatch(subtitleSrc, /onMouseEnter/);
+
+  // Decision capsule slots: Waiting on you, Vault save offer (redacted), Budget checkpoint, Artifact dismiss, Done beat
+  const capsuleSrc = readRepoFile('apps/space-console/src/fusion/FusionDecisionCapsule.tsx');
+  assert.match(capsuleSrc, /interface FusionWaitingDecisionCard/);
+  assert.match(capsuleSrc, /interface TakeoverCredentialSaveOffer/);
+  assert.match(capsuleSrc, /interface FusionBudgetCheckpoint/);
+  const vaultIface = capsuleSrc.match(/interface TakeoverCredentialSaveOffer\s*\{([\s\S]*?)\}/);
+  assert.ok(vaultIface, 'TakeoverCredentialSaveOffer interface must exist');
+  assert.doesNotMatch(
+    vaultIface[1]!,
+    /\b(password|totpSecret|cvv|secret)\b/i,
+    'TakeoverCredentialSaveOffer must never contain plaintext secrets',
+  );
+  assert.match(capsuleSrc, /fusion\.decision\.vaultSaveTitle/);
+  assert.match(capsuleSrc, /fusion\.decision\.budgetTitle/);
+  assert.match(capsuleSrc, /fusion\.orb\.dismissArtifact/);
+  assert.match(capsuleSrc, /fusion\.orb\.taskDone/);
+
+  // Extracted Live Viewport card with direct click-to-expand + hover affordance
+  const viewportSrc = readRepoFile('apps/space-console/src/fusion/FusionLiveViewportCard.tsx');
+  assert.match(viewportSrc, /useAnimatedPresence/);
+  assert.match(viewportSrc, /data-orientation/);
+  assert.match(viewportSrc, /fusion-live-viewport-expand-canvas/);
+  assert.match(viewportSrc, /fusion\.orb\.clickToTakeOver/);
+  assert.doesNotMatch(viewportSrc, /onMouseEnter/);
+
+  // Multi-Task concurrency popover
+  const tasksSrc = readRepoFile('apps/space-console/src/fusion/FusionMultiTaskPopover.tsx');
+  assert.match(tasksSrc, /fusion-multi-task-popover/);
+  assert.match(tasksSrc, /fusion\.tasks\.viewInChat/);
+  assert.match(tasksSrc, /fusion\.tasks\.cancelTask/);
+  assert.doesNotMatch(tasksSrc, /onMouseEnter/);
+
+  // Control event hook supports Personal Agent decision / vault / budget events
+  const controlSrc = readRepoFile('apps/space-console/src/fusion/useFusionControlEvents.ts');
+  assert.match(controlSrc, /waiting_on_you\.decision/);
+  assert.match(controlSrc, /vault\.credential_save_offer/);
+  assert.match(controlSrc, /budget\.checkpoint_paused/);
+
+  // CSS motion hygiene
+  const css = readRepoFile('apps/space-console/src/fusion/fusion-shell.css');
+  assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
+  assert.match(css, /@keyframes\s+hi0-fusion-island-in/);
+  assert.match(css, /@keyframes\s+hi0-fusion-surface-in/);
+  assert.doesNotMatch(css, /backdrop-filter:\s*blur\(/i);
+});
+
+test('Native Fusion runtime helpers: base64 file decode, decision capsule visibility, and orb state', () => {
+  const encoded = Buffer.from('hello hi0 fusion', 'utf8').toString('base64');
+  const file = decodeBase64ToFile('note.txt', encoded, 'text/plain');
+  assert.ok(file, 'expected valid File decoded from base64');
+  assert.equal(file.name, 'note.txt');
+  assert.equal(file.type, 'text/plain');
+  assert.equal(file.size, 16);
+
+  const dataUrlFile = decodeBase64ToFile('doc.txt', `data:text/plain;base64,${encoded}`);
+  assert.ok(dataUrlFile);
+  assert.equal(dataUrlFile.size, 16);
+
+  assert.equal(
+    hasActiveDecisionCapsule({
+      budgetCheckpoint: null,
+      pendingDecisionCard: null,
+      needsHuman: false,
+      takeoverReason: null,
+      vaultSaveOffer: null,
+      dropError: null,
+      latestArtifact: null,
+      doneBeatTitle: null,
+    }),
+    false,
+  );
+  assert.equal(
+    hasActiveDecisionCapsule({
+      budgetCheckpoint: { checkpointId: 'cp-1', spentUsd: 5, thresholdUsd: 5 },
+      pendingDecisionCard: null,
+      needsHuman: false,
+      takeoverReason: null,
+      vaultSaveOffer: null,
+      dropError: null,
+      latestArtifact: null,
+      doneBeatTitle: null,
+    }),
+    true,
+  );
+  assert.equal(
+    hasActiveDecisionCapsule({
+      budgetCheckpoint: null,
+      pendingDecisionCard: null,
+      needsHuman: false,
+      takeoverReason: null,
+      vaultSaveOffer: {
+        offerId: 'vo-1',
+        origin: 'https://example.com',
+        usernameHint: 'alice@example.com',
+        createdAt: Date.now(),
+      },
+      dropError: null,
+      latestArtifact: null,
+      doneBeatTitle: null,
+    }),
+    true,
+  );
+
+  assert.equal(
+    resolveFusionOrbState({
+      configured: true,
+      isRunning: false,
+      hasError: false,
+      needsYou: true,
+      isComposing: false,
+      isSpeaking: false,
+      liveVoiceActive: false,
+    }),
+    'needs_you',
+  );
+});
+
+test('fusion.* i18n interpolation placeholders stay symmetrical across en and zh-Hans', () => {
+  const en = JSON.parse(readRepoFile('apps/space-console/src/i18n/locales/en/core.json')) as Record<
+    string,
+    string
+  >;
+  const zh = JSON.parse(
+    readRepoFile('apps/space-console/src/i18n/locales/zh-Hans/core.json'),
+  ) as Record<string, string>;
+
+  const extractPlaceholders = (s: string) => [...s.matchAll(/\{\{(\w+)\}\}/g)].map((m) => m[1]).sort();
+  const fusionKeys = Object.keys(en).filter((k) => k.startsWith('fusion.')).sort();
+  assert.ok(fusionKeys.length >= 65, `expected >= 65 fusion i18n keys, got ${fusionKeys.length}`);
+  for (const key of fusionKeys) {
+    assert.deepEqual(
+      extractPlaceholders(en[key] ?? ''),
+      extractPlaceholders(zh[key] ?? ''),
+      `mismatched interpolation placeholders for ${key}`,
+    );
+  }
 });
