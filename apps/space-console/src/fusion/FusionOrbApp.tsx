@@ -654,7 +654,7 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
                 voiceWakePulse={voiceWakePulse}
                 voiceLevelChannel={liveVoice.voiceLevelChannel}
                 liveVoiceActive={liveVoice.active}
-                sleepAfterMs={45_000}
+                sleepAfterMs={120_000}
                 backdropOccluded={false}
               />
             </span>

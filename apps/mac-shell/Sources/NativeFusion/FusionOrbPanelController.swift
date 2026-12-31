@@ -55,7 +55,8 @@ final class FusionOrbPanelController: NSObject {
     private var screenObserver: NSObjectProtocol?
     private var cursorGazeTimer: Timer?
     private var lastGazeScreenPoint: NSPoint = .zero
-    private var lastGazeWasNear = false
+    private var lastCursorMoveUptime: TimeInterval = 0
+    private var gazeActiveInWeb = false
     private var lastPointerInsideOrb = false
 
     private(set) var corner: FusionCorner
@@ -403,40 +404,59 @@ final class FusionOrbPanelController: NSObject {
     private func stopCursorGazeTracking() {
         cursorGazeTimer?.invalidate()
         cursorGazeTimer = nil
-        lastGazeWasNear = false
+        gazeActiveInWeb = false
         lastPointerInsideOrb = false
     }
 
     /// Reads public AppKit `NSEvent.mouseLocation` (requires ZERO Accessibility, Input Monitoring,
-    /// or Screen Recording permissions) so the corner Spirit Orb naturally tracks the user's cursor
-    /// across their real macOS desktop and wakes smoothly on hover even when another app is active.
+    /// or Screen Recording permissions) and maps full-screen cursor direction smoothly into
+    /// `ZeroSpiritOrb`'s peak 155pt gaze sweet spot so the corner orb's 3D eyes naturally follow
+    /// the user's cursor anywhere on their macOS desktop, then relax into idle glances after 3.5s still.
     private func sampleDesktopCursorGaze() {
         guard loadedHub, let panel, panel.isVisible, let webView else { return }
+        let now = ProcessInfo.processInfo.systemUptime
         let mouse = NSEvent.mouseLocation
         let frame = panel.frame
-        let dxFromCenter = mouse.x - frame.midX
-        let dyFromCenter = mouse.y - frame.midY
-        let dist = hypot(dxFromCenter, dyFromCenter)
-        let isNear = dist <= 460.0
-        let isInside = frame.contains(mouse)
-        let moved = hypot(mouse.x - lastGazeScreenPoint.x, mouse.y - lastGazeScreenPoint.y) >= 1.0
 
-        guard (isNear && moved) || (isNear != lastGazeWasNear) || (isInside != lastPointerInsideOrb) else {
-            return
+        let orbLocalX: CGFloat = (corner == .bottomRight || corner == .topRight) ? (frame.width - 65.0) : 65.0
+        let orbLocalY: CGFloat = (corner == .bottomRight || corner == .bottomLeft) ? (frame.height - 65.0) : 65.0
+        let orbScreenX = frame.origin.x + orbLocalX
+        let orbScreenY = frame.maxY - orbLocalY
+
+        let dx = mouse.x - orbScreenX
+        let dy = orbScreenY - mouse.y
+        let dist = hypot(dx, dy)
+        let isInsideOrb = dist <= 52.0
+        let moved = hypot(mouse.x - lastGazeScreenPoint.x, mouse.y - lastGazeScreenPoint.y) >= 1.2
+
+        if moved {
+            lastGazeScreenPoint = mouse
+            lastCursorMoveUptime = now
         }
-        lastGazeScreenPoint = mouse
 
-        let hoverChanged = isInside != lastPointerInsideOrb
-        lastPointerInsideOrb = isInside
-        lastGazeWasNear = isNear
+        let hoverChanged = isInsideOrb != lastPointerInsideOrb
+        lastPointerInsideOrb = isInsideOrb
 
-        let clientX = isNear ? (mouse.x - frame.origin.x) : -9999.0
-        let clientY = isNear ? (frame.maxY - mouse.y) : -9999.0
-        var js = "window.dispatchEvent(new PointerEvent('pointermove',{clientX:\(String(format: "%.1f", clientX)),clientY:\(String(format: "%.1f", clientY)),bubbles:false}));"
-        if hoverChanged {
-            js += "window.dispatchEvent(new CustomEvent('hi0-fusion-hover',{detail:{hovered:\(isInside ? "true" : "false")}}));"
+        let shouldTrackGaze = isInsideOrb || (lastCursorMoveUptime > 0 && (now - lastCursorMoveUptime) < 3.5)
+
+        if shouldTrackGaze && (moved || hoverChanged || !gazeActiveInWeb) {
+            gazeActiveInWeb = true
+            let mappedDist: CGFloat = dist < 4.0 ? 0.0 : min(155.0, 52.0 + dist * 0.24)
+            let clientX = orbLocalX + (dist >= 4.0 ? (dx / dist) * mappedDist : 0.0)
+            let clientY = orbLocalY + (dist >= 4.0 ? (dy / dist) * mappedDist : 0.0)
+            var js = "window.dispatchEvent(new PointerEvent('pointermove',{clientX:\(String(format: "%.1f", clientX)),clientY:\(String(format: "%.1f", clientY)),bubbles:false}));"
+            if hoverChanged {
+                js += "window.dispatchEvent(new CustomEvent('hi0-fusion-hover',{detail:{hovered:\(isInsideOrb ? "true" : "false")}}));"
+            }
+            webView.evaluateJavaScript(js, completionHandler: nil)
+        } else if !shouldTrackGaze && (gazeActiveInWeb || hoverChanged) {
+            gazeActiveInWeb = false
+            var js = "window.dispatchEvent(new PointerEvent('pointermove',{clientX:-9999,clientY:-9999,bubbles:false}));"
+            if hoverChanged {
+                js += "window.dispatchEvent(new CustomEvent('hi0-fusion-hover',{detail:{hovered:false}}));"
+            }
+            webView.evaluateJavaScript(js, completionHandler: nil)
         }
-        webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
     @objc private func handleMenuToggleVoice() {
