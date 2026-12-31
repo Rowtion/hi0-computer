@@ -14,33 +14,27 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { DEFAULT_HI0_HUB_URL } from '@hi0/protocol';
 import { EXPECTED_BUNDLE_IDENTIFIER } from './app-updater.js';
 import { spawnDetachedSafely } from './emitter-lifecycle.js';
+import { listExternalAgentSkillDirs } from './external-agent-skills.js';
 import { HostMcpRegistry, type HostMcpClientId } from './host-mcp.js';
 import {
-  buildHostToolEnv,
   decodeWslOutput,
   execHostCommand,
   getDefaultBaseDataDir,
   isPathEqualOrInside,
   isWindowsDriveRoot,
   normalizeComparablePath,
-  type HostCommandOptions,
   type VmRuntimeKind,
 } from './platform.js';
 import { resolveVmRuntimeKind } from './vm-driver-factory.js';
 import {
+  createHostToolExecFn,
   detectWindowsWslRuntime,
-  execWslCommand,
-  isWslBinaryPath,
-  resolveModernWslBinary,
+  type HostExecResult,
+  type WslHostExecFileFn,
   type WslRuntimePrecheckFn,
 } from './wsl-runtime-probe.js';
 
-export interface UninstallExecResult {
-  ok: boolean;
-  stdout: string;
-  stderr: string;
-  error?: string;
-}
+export type UninstallExecResult = HostExecResult;
 
 export interface UninstallPathEntry {
   path: string;
@@ -156,75 +150,20 @@ const DEFAULT_DETACHED_KILL_WAIT_ITERATIONS = 20; // 20 * 0.25s = 5s post-SIGKIL
 export function makeDefaultExecFn(
   platform: NodeJS.Platform,
   env: NodeJS.ProcessEnv,
-  execFileFn: (
-    file: string,
-    args: readonly string[],
-    options?: HostCommandOptions,
-  ) => Promise<{ stdout: string | Buffer; stderr: string | Buffer }> = execHostCommand,
-): (file: string, args: string[], timeoutMs?: number) => Promise<UninstallExecResult> {
-  const toolEnv = buildHostToolEnv(env, platform);
-  return async (file, args, timeoutMs = 15_000): Promise<UninstallExecResult> => {
-    const isWsl = platform === 'win32' && isWslBinaryPath(file);
-    const resolvedFile =
-      isWsl && file.trim().toLowerCase() === 'wsl.exe' ? resolveModernWslBinary(env) : file;
-
-    if (isWsl) {
-      try {
-        const { stdout, stderr } = await execWslCommand(resolvedFile, args, {
-          timeoutMs,
-          env: toolEnv,
-          execFileFn,
-        });
-        return {
-          ok: true,
-          stdout: stdout.trim(),
-          stderr: stderr.trim(),
-        };
-      } catch (err: unknown) {
-        const e = err as {
-          stdout?: Buffer | string;
-          stderr?: Buffer | string;
-          message?: string;
-          code?: string | number | null;
-        };
-        return {
-          ok: false,
-          stdout: decodeWslOutput(e?.stdout ?? '').trim(),
-          stderr: decodeWslOutput(e?.stderr ?? '').trim(),
-          error:
-            e?.code === 'ENOENT'
-              ? `${resolvedFile} not found`
-              : decodeWslOutput(e?.message ?? String(err)).trim(),
-        };
-      }
-    }
-
-    try {
-      const { stdout, stderr } = await execFileFn(resolvedFile, args, {
-        timeout: timeoutMs,
-        env: toolEnv,
-        windowsHide: true,
-      });
-      return {
-        ok: true,
-        stdout: String(stdout ?? '').trim(),
-        stderr: String(stderr ?? '').trim(),
-      };
-    } catch (err: unknown) {
-      const e = err as {
-        stdout?: Buffer | string;
-        stderr?: Buffer | string;
-        message?: string;
-        code?: string;
-      };
-      return {
-        ok: false,
-        stdout: String(e?.stdout ?? '').trim(),
-        stderr: String(e?.stderr ?? '').trim(),
-        error: e?.code === 'ENOENT' ? `${resolvedFile} not found` : (e?.message ?? String(err)),
-      };
-    }
-  };
+  execFileFn: WslHostExecFileFn = execHostCommand,
+): (
+  file: string,
+  args: string[],
+  timeoutMs?: number,
+  signal?: AbortSignal,
+) => Promise<UninstallExecResult> {
+  return createHostToolExecFn({
+    platform,
+    env,
+    execFileFn,
+    defaultTimeoutMs: 15_000,
+    notFoundMessage: (resolvedFile) => `${resolvedFile} not found`,
+  });
 }
 
 function lstatSafe(p: string): ReturnType<typeof lstatSync> | null {
@@ -538,12 +477,7 @@ export function resolveHostAppDataPaths(options: {
 }
 
 function resolveInstalledSkillDirs(homeDir: string): string[] {
-  const candidates = [
-    join(homeDir, '.agents', 'skills', 'hi0-computer'),
-    join(homeDir, '.claude', 'skills', 'hi0-computer'),
-    join(homeDir, '.codex', 'skills', 'hi0-computer'),
-  ];
-  return candidates.filter((dir) => {
+  return listExternalAgentSkillDirs(homeDir).filter((dir) => {
     const st = lstatSafe(dir);
     return Boolean(st && !st.isSymbolicLink() && st.isDirectory());
   });

@@ -15,6 +15,10 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_HI0_HUB_PORT, DEFAULT_HI0_HUB_URL } from '@hi0/protocol';
 import {
+  listExternalAgentSkillDirs,
+  resolveExternalAgentSkillInstallTargets,
+} from './external-agent-skills.js';
+import {
   HOST_MCP_CLIENT_IDS,
   HostMcpRegistry,
   isHostMcpClientId,
@@ -22,7 +26,6 @@ import {
   type HostMcpClientStatus,
 } from './host-mcp.js';
 import {
-  buildHostToolEnv,
   decodeWslOutput,
   execHostCommand,
   getDefaultBaseDataDir,
@@ -44,10 +47,9 @@ import {
 } from './update-signature.js';
 import { resolveVmRuntimeKind } from './vm-driver-factory.js';
 import {
+  createHostToolExecFn,
   detectWindowsWslRuntime,
-  execWslCommand,
-  isWslBinaryPath,
-  resolveModernWslBinary,
+  type HostExecResult,
   type WslHostExecFileFn,
   type WslRuntimePrecheckFn,
 } from './wsl-runtime-probe.js';
@@ -105,12 +107,7 @@ export interface InitReport {
   warnings: string[];
 }
 
-export interface ExecResult {
-  ok: boolean;
-  stdout: string;
-  stderr: string;
-  error?: string;
-}
+export type ExecResult = HostExecResult;
 
 export interface Hi0CliDeps {
   platform?: NodeJS.Platform;
@@ -146,76 +143,13 @@ export function makeDefaultCliExecFn(
   env: NodeJS.ProcessEnv = process.env,
   execFileFn: WslHostExecFileFn = execHostCommand,
 ): (file: string, args: string[], timeoutMs?: number, signal?: AbortSignal) => Promise<ExecResult> {
-  const effectiveEnv =
-    env === process.env || env.PATH !== undefined || env.Path !== undefined
-      ? env
-      : {
-          ...env,
-          ...(process.env.PATH !== undefined ? { PATH: process.env.PATH } : {}),
-          ...(process.env.Path !== undefined ? { Path: process.env.Path } : {}),
-        };
-  const toolEnv = buildHostToolEnv(effectiveEnv, platform);
-  return async (file, args, timeoutMs = 5_000, signal?: AbortSignal): Promise<ExecResult> => {
-    const isWsl = platform === 'win32' && isWslBinaryPath(file);
-    const resolvedFile =
-      isWsl && file.trim().toLowerCase() === 'wsl.exe' ? resolveModernWslBinary(env) : file;
-
-    if (isWsl) {
-      try {
-        const { stdout, stderr } = await execWslCommand(resolvedFile, args, {
-          timeoutMs,
-          signal,
-          env: toolEnv,
-          execFileFn,
-        });
-        return {
-          ok: true,
-          stdout: stdout.trim(),
-          stderr: stderr.trim(),
-        };
-      } catch (err: unknown) {
-        const e = err as {
-          stdout?: Buffer | string;
-          stderr?: Buffer | string;
-          message?: string;
-          code?: string | number | null;
-        };
-        const stdout = decodeWslOutput(e?.stdout ?? '').trim();
-        const stderr = decodeWslOutput(e?.stderr ?? '').trim();
-        return {
-          ok: false,
-          stdout,
-          stderr,
-          error:
-            e?.code === 'ENOENT'
-              ? `${resolvedFile} not found in PATH`
-              : decodeWslOutput(e?.message ?? String(err)).trim(),
-        };
-      }
-    }
-
-    try {
-      const { stdout, stderr } = await execFileFn(resolvedFile, args, {
-        timeout: timeoutMs,
-        env: toolEnv,
-        windowsHide: true,
-        signal,
-      });
-      return {
-        ok: true,
-        stdout: String(stdout ?? '').trim(),
-        stderr: String(stderr ?? '').trim(),
-      };
-    } catch (err: unknown) {
-      const e = err as { stdout?: string | Buffer; stderr?: string | Buffer; message?: string; code?: string };
-      return {
-        ok: false,
-        stdout: String(e?.stdout ?? '').trim(),
-        stderr: String(e?.stderr ?? '').trim(),
-        error: e?.code === 'ENOENT' ? `${resolvedFile} not found in PATH` : (e?.message ?? String(err)),
-      };
-    }
-  };
+  return createHostToolExecFn({
+    platform,
+    env,
+    execFileFn,
+    defaultTimeoutMs: 5_000,
+    notFoundMessage: (resolvedFile) => `${resolvedFile} not found in PATH`,
+  });
 }
 
 export function normalizeHubUrl(raw?: string): string {
@@ -325,17 +259,7 @@ export function resolveSkillInstallTargets(
   homeDir: string,
   options?: { includeClaude?: boolean; includeCodex?: boolean; pathExists?: (p: string) => boolean },
 ): string[] {
-  const checkExists = options?.pathExists ?? existsSync;
-  const targets = [join(homeDir, '.agents', 'skills', 'hi0-computer')];
-  const claudeRoot = join(homeDir, '.claude');
-  if (options?.includeClaude || checkExists(claudeRoot)) {
-    targets.push(join(claudeRoot, 'skills', 'hi0-computer'));
-  }
-  const codexRoot = join(homeDir, '.codex');
-  if (options?.includeCodex || checkExists(codexRoot)) {
-    targets.push(join(codexRoot, 'skills', 'hi0-computer'));
-  }
-  return targets;
+  return resolveExternalAgentSkillInstallTargets(homeDir, options);
 }
 
 export function installHi0Skill(options: {
@@ -394,11 +318,7 @@ export function removeHi0Skills(homeDir: string): {
   removed: string[];
   errors: Array<{ targetDir: string; error: string }>;
 } {
-  const candidates = [
-    join(homeDir, '.agents', 'skills', 'hi0-computer'),
-    join(homeDir, '.claude', 'skills', 'hi0-computer'),
-    join(homeDir, '.codex', 'skills', 'hi0-computer'),
-  ];
+  const candidates = listExternalAgentSkillDirs(homeDir);
   const removed: string[] = [];
   const errors: Array<{ targetDir: string; error: string }> = [];
   for (const targetDir of candidates) {

@@ -4,6 +4,7 @@ import { release } from 'node:os';
 import { join } from 'node:path';
 import { isAbortError } from '@hi0/managed-agent';
 import {
+  buildHostToolEnv,
   decodeWslOutput,
   execHostCommand,
   killProcessTree,
@@ -116,6 +117,117 @@ export async function execWslCommand(
     }
     throw err;
   }
+}
+
+export interface HostExecResult {
+  ok: boolean;
+  stdout: string;
+  stderr: string;
+  error?: string;
+}
+
+interface CreateHostToolExecOptions {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  execFileFn?: WslHostExecFileFn;
+  defaultTimeoutMs?: number;
+  notFoundMessage?: (resolvedFile: string) => string;
+}
+
+export function createHostToolExecFn(
+  options: CreateHostToolExecOptions = {},
+): (
+  file: string,
+  args: string[],
+  timeoutMs?: number,
+  signal?: AbortSignal,
+) => Promise<HostExecResult> {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const execFileFn = options.execFileFn ?? execHostCommand;
+  const defaultTimeoutMs = options.defaultTimeoutMs ?? 15_000;
+  const formatNotFound =
+    options.notFoundMessage ?? ((resolvedFile: string) => `${resolvedFile} not found`);
+
+  const effectiveEnv =
+    env === process.env || env.PATH !== undefined || env.Path !== undefined
+      ? env
+      : {
+          ...env,
+          ...(process.env.PATH !== undefined ? { PATH: process.env.PATH } : {}),
+          ...(process.env.Path !== undefined ? { Path: process.env.Path } : {}),
+        };
+  const toolEnv = buildHostToolEnv(effectiveEnv, platform);
+
+  return async (
+    file: string,
+    args: string[],
+    timeoutMs = defaultTimeoutMs,
+    signal?: AbortSignal,
+  ): Promise<HostExecResult> => {
+    const isWsl = platform === 'win32' && isWslBinaryPath(file);
+    const resolvedFile =
+      isWsl && file.trim().toLowerCase() === 'wsl.exe' ? resolveModernWslBinary(env) : file;
+
+    if (isWsl) {
+      try {
+        const { stdout, stderr } = await execWslCommand(resolvedFile, args, {
+          timeoutMs,
+          signal,
+          env: toolEnv,
+          execFileFn,
+        });
+        return {
+          ok: true,
+          stdout: stdout.trim(),
+          stderr: stderr.trim(),
+        };
+      } catch (err: unknown) {
+        const e = err as {
+          stdout?: Buffer | string;
+          stderr?: Buffer | string;
+          message?: string;
+          code?: string | number | null;
+        };
+        return {
+          ok: false,
+          stdout: decodeWslOutput(e?.stdout ?? '').trim(),
+          stderr: decodeWslOutput(e?.stderr ?? '').trim(),
+          error:
+            e?.code === 'ENOENT'
+              ? formatNotFound(resolvedFile)
+              : decodeWslOutput(e?.message ?? String(err)).trim(),
+        };
+      }
+    }
+
+    try {
+      const { stdout, stderr } = await execFileFn(resolvedFile, args, {
+        timeout: timeoutMs,
+        env: toolEnv,
+        windowsHide: true,
+        signal,
+      });
+      return {
+        ok: true,
+        stdout: String(stdout ?? '').trim(),
+        stderr: String(stderr ?? '').trim(),
+      };
+    } catch (err: unknown) {
+      const e = err as {
+        stdout?: string | Buffer;
+        stderr?: string | Buffer;
+        message?: string;
+        code?: string;
+      };
+      return {
+        ok: false,
+        stdout: String(e?.stdout ?? '').trim(),
+        stderr: String(e?.stderr ?? '').trim(),
+        error: e?.code === 'ENOENT' ? formatNotFound(resolvedFile) : (e?.message ?? String(err)),
+      };
+    }
+  };
 }
 
 export async function defaultExecWsl(
