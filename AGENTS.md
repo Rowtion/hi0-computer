@@ -123,6 +123,7 @@ if ($results.Count -gt 0) {
 pnpm build
 pnpm typecheck:only
 pnpm verify:release --offline
+pnpm test:scripts
 pnpm test
 pnpm design:check
 pnpm deadcode:check
@@ -131,8 +132,9 @@ pnpm arch:check
 
 Notes:
 - `pnpm typecheck:only` skips rebuilding core workspace packages when `pnpm build` has already run (matching CI); `pnpm typecheck` and `pnpm test` remain self-contained for standalone local runs.
+- `pnpm test:scripts` runs all four root `scripts/*.test.mjs` suites (`check-version-parity.test.mjs`, `verify-win-bundle.test.mjs`, `run-package-tests.test.mjs`, and `check-architecture-ratchet.test.mjs`) and is invoked by both `pnpm test` and Linux/Windows CI.
 - `pnpm design:check` runs the design-system token and ratchet verification standalone (`pnpm test` only runs `@hi0/design-system` unit tests).
-- Set `HI0_WLAND_TEST_CONCURRENCY=2` and `HI0_CONSOLE_TEST_CONCURRENCY=2` with `pnpm -r --workspace-concurrency=2 test` (matching Linux CI; `HI0_WLAND_TEST_CONCURRENCY=2` also applies on Windows and scheduled macOS CI) to cap concurrent workspace packages, `@hi0/wland-hub` test processes, and `@hi0/space-console` test workers.
+- Set `HI0_WLAND_TEST_CONCURRENCY=2` and `HI0_CONSOLE_TEST_CONCURRENCY=2` with `pnpm -r --workspace-concurrency=2 test` (matching Linux CI; `HI0_WLAND_TEST_CONCURRENCY=2` also applies on scheduled macOS CI) to cap concurrent workspace packages, `@hi0/wland-hub` test processes, and `@hi0/space-console` test workers.
 
 ### macOS Native Shell (`apps/mac-shell`)
 
@@ -141,6 +143,27 @@ Run these checks locally on macOS when modifying Swift sources or macOS bundle s
 ```bash
 swift test --package-path apps/mac-shell
 HI0_BUNDLE_RUNTIME=0 pnpm mac:build
+```
+
+### Windows Unit & Script Tests
+
+Windows CI (`build-windows.yml`) splits unit and script tests into isolated matrix jobs with `--workspace-concurrency=1` and uploads failure logs (`output.log` + `summary.json`) per suite under `Windows CI Gate`. Run the matching commands locally on Windows:
+
+```powershell
+pnpm build
+pnpm typecheck:only
+pnpm test:scripts
+
+$env:HI0_VAULT_KEYFILE_ONLY = '0'
+$env:HI0_WLAND_TEST_CONCURRENCY = '2'
+$env:HI0_CONSOLE_TEST_CONCURRENCY = '2'
+$env:HI0_WLAND_TEST_TIMEOUT_MS = '120000'
+$env:HI0_WLAND_TEST_FORCE_EXIT = '1'
+
+pnpm -r --workspace-concurrency=1 --filter './packages/*' --filter '!@hi0/managed-agent' --filter '!@hi0/wland-hub' test
+pnpm -r --workspace-concurrency=1 --filter @hi0/managed-agent test
+pnpm -r --workspace-concurrency=1 --filter @hi0/wland-hub test
+pnpm -r --workspace-concurrency=1 --filter @hi0/space-console test
 ```
 
 ### Windows Installer & Bundle Verification
