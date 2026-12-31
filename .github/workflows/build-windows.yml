@@ -28,9 +28,10 @@ jobs:
       run_windows_tests: ${{ steps.filter.outputs.run_windows_tests }}
       run_windows_installer: ${{ steps.filter.outputs.run_windows_installer }}
       run_runtime_image: ${{ steps.filter.outputs.run_runtime_image }}
+      publish_runtime_image: ${{ steps.filter.outputs.publish_runtime_image }}
     steps:
       - name: Checkout
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
@@ -40,26 +41,110 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          EVENT_REF: ${{ github.ref }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
           BUILD_RUNTIME_IMAGE_INPUT: ${{ inputs.build_runtime_image }}
         run: |
           set -euo pipefail
+
+          publish_runtime_image="false"
 
           if [[ "${EVENT_NAME}" != "pull_request" ]]; then
             if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
               if [[ "${BUILD_RUNTIME_IMAGE_INPUT}" == "true" ]]; then
                 run_runtime_image="true"
+                if [[ "${EVENT_REF}" == "refs/heads/main" ]]; then
+                  publish_runtime_image="true"
+                fi
               else
                 run_runtime_image="false"
               fi
             else
               run_runtime_image="true"
+              if [[ "${EVENT_NAME}" == "push" && "${EVENT_REF}" == "refs/heads/main" ]]; then
+                zero_sha="0000000000000000000000000000000000000000"
+                changed_files=""
+                diff_base=""
+
+                if [[ -n "${BEFORE_SHA}" && "${BEFORE_SHA}" != "${zero_sha}" ]]; then
+                  if git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+                    diff_base="${BEFORE_SHA}"
+                  elif git fetch --no-tags --depth=1 origin "${BEFORE_SHA}" 2>/dev/null && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+                    diff_base="${BEFORE_SHA}"
+                  else
+                    echo "Warning: unable to resolve push before SHA '${BEFORE_SHA}'; falling back to HEAD~1." >&2
+                  fi
+                fi
+
+                if [[ -z "${diff_base}" ]]; then
+                  if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+                    diff_base="HEAD~1"
+                  else
+                    echo "Warning: unable to resolve HEAD~1 for push diff; skipping path-based runtime publish." >&2
+                  fi
+                fi
+
+                if [[ -n "${diff_base}" ]]; then
+                  if ! changed_files="$(git -c core.quotepath=false diff --name-only "${diff_base}" HEAD 2>/dev/null)"; then
+                    echo "Warning: git diff failed for '${diff_base}..HEAD'; skipping path-based runtime publish." >&2
+                    changed_files=""
+                  fi
+                fi
+
+                if [[ -n "${changed_files}" ]]; then
+                  while IFS= read -r file; do
+                    [[ -z "${file}" ]] && continue
+                    case "${file}" in
+                      container/*|scripts/export-runtime-image.sh|.github/workflows/build-windows.yml)
+                        publish_runtime_image="true"
+                        echo "Matched runtime publish path on main push: ${file}"
+                        ;;
+                    esac
+                  done <<< "${changed_files}"
+                fi
+
+                if [[ "${publish_runtime_image}" != "true" ]]; then
+                  manifest_url="${HI0_RUNTIME_MANIFEST_URL:-https://dl.hi0.dev/runtime/v1/manifest.json}"
+                  manifest_json=""
+                  if manifest_json="$(curl -fsSL --connect-timeout 10 --max-time 20 "${manifest_url}" 2>/dev/null)"; then
+                    manifest_status=0
+                    python3 -c '
+          import json, sys
+          try:
+              data = json.load(sys.stdin)
+          except Exception:
+              sys.exit(2)
+          if not isinstance(data, dict):
+              sys.exit(2)
+          platforms = data.get("platforms")
+          if not isinstance(platforms, dict):
+              platforms = data.get("images")
+          if not isinstance(platforms, dict):
+              sys.exit(1)
+          vhdx = platforms.get("linux/amd64:wsl-vhdx")
+          sys.exit(0 if isinstance(vhdx, dict) and isinstance(vhdx.get("url"), str) and vhdx["url"].startswith("https://") else 1)
+          ' <<< "${manifest_json}" || manifest_status=$?
+                    if [[ "${manifest_status}" -eq 1 ]]; then
+                      publish_runtime_image="true"
+                      echo "Live runtime manifest at ${manifest_url} lacks linux/amd64:wsl-vhdx; enabling publish_runtime_image."
+                    elif [[ "${manifest_status}" -eq 0 ]]; then
+                      echo "Live runtime manifest at ${manifest_url} already serves linux/amd64:wsl-vhdx."
+                    else
+                      echo "Warning: unexpected live runtime manifest payload from ${manifest_url}; skipping backfill trigger." >&2
+                    fi
+                  else
+                    echo "Warning: failed to fetch live runtime manifest from ${manifest_url}; skipping backfill trigger." >&2
+                  fi
+                fi
+              fi
             fi
-            echo "Event '${EVENT_NAME}' runs full Windows CI (run_runtime_image=${run_runtime_image})."
+            echo "Event '${EVENT_NAME}' on '${EVENT_REF}' runs full Windows CI (run_runtime_image=${run_runtime_image}, publish_runtime_image=${publish_runtime_image})."
             {
               echo "run_windows_tests=true"
               echo "run_windows_installer=true"
               echo "run_runtime_image=${run_runtime_image}"
+              echo "publish_runtime_image=${publish_runtime_image}"
             } >> "${GITHUB_OUTPUT}"
             exit 0
           fi
@@ -107,10 +192,12 @@ jobs:
           echo "run_windows_tests=${run_windows_tests}"
           echo "run_windows_installer=${run_windows_installer}"
           echo "run_runtime_image=${run_runtime_image}"
+          echo "publish_runtime_image=${publish_runtime_image}"
           {
             echo "run_windows_tests=${run_windows_tests}"
             echo "run_windows_installer=${run_windows_installer}"
             echo "run_runtime_image=${run_runtime_image}"
+            echo "publish_runtime_image=${publish_runtime_image}"
           } >> "${GITHUB_OUTPUT}"
 
   test-windows:
@@ -564,7 +651,7 @@ jobs:
           PY
 
       - name: Upload linux/amd64 runtime release assets artifact
-        if: github.event_name == 'workflow_dispatch' && inputs.build_runtime_image
+        if: github.ref == 'refs/heads/main' && needs.detect-changes.outputs.publish_runtime_image == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hi0-runtime-linux-amd64-release-assets
@@ -593,8 +680,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: release
-    needs: [build-runtime-amd64]
-    if: github.event_name == 'workflow_dispatch' && inputs.build_runtime_image && github.ref == 'refs/heads/main'
+    needs: [detect-changes, build-runtime-amd64]
+    if: github.ref == 'refs/heads/main' && needs.detect-changes.outputs.publish_runtime_image == 'true'
     permissions:
       contents: write
       id-token: write
