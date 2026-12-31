@@ -248,11 +248,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var dismissedWakeSessionKey: String?
     private var statusItem: NSStatusItem?
     private var statusToggleWindowItem: NSMenuItem?
+    private var statusFusionVoiceItem: NSMenuItem?
+    private var statusFusionPanelItem: NSMenuItem?
+    private var statusFusionBrowserItem: NSMenuItem?
+    private var statusFusionClassicItem: NSMenuItem?
     private var statusRuntimeItem: NSMenuItem?
     private var statusBrowserItem: NSMenuItem?
     private var statusLogsItem: NSMenuItem?
     private var statusReloadItem: NSMenuItem?
     private var statusQuitItem: NSMenuItem?
+    private let isNativeFusionEnabled: Bool = shouldLaunchNativeFusion(env: ProcessInfo.processInfo.environment)
+    private var fusionCoordinator: FusionBridgeCoordinator?
+    private var pendingPickFolderWebViews: [String: WKWebView] = [:]
+    private let keychainVaultEnabled: Bool = shouldEnableMacKeychainVaultHelper(
+        teamIdentifier: currentBinaryAppleTeamIdentifier(),
+        forceEnvValue: ProcessInfo.processInfo.environment["HI0_FORCE_MACOS_KEYCHAIN"]
+    )
     private let externalHubConfig: ExternalHubConfig?
     private let invalidExternalHubReason: String?
     private let isExternalHubMode: Bool
@@ -272,6 +283,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
     private var hubBrowserAuthURL: URL {
         hubAuthURL
+    }
+    private func hubAuthURL(forPathAndQuery pathAndQuery: String) -> URL {
+        let baseStr = hubURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let fullStr = baseStr + (pathAndQuery.hasPrefix("/") ? pathAndQuery : "/" + pathAndQuery)
+        guard var comps = URLComponents(string: fullStr) else { return hubAuthURL }
+        var items = comps.queryItems ?? []
+        if isExternalHubMode {
+            switch externalHubAuth ?? .noAuth {
+            case .noAuth:
+                break
+            case .sessionToken(let tok):
+                items.append(URLQueryItem(name: "sessionToken", value: tok))
+            case .inlineViewerToken(let tok), .mintedViewerToken(let tok, _, _, _):
+                items.append(URLQueryItem(name: "mcp", value: "1"))
+                items.append(URLQueryItem(name: "token", value: tok))
+            }
+        } else {
+            items.append(URLQueryItem(name: "sessionToken", value: hubSessionToken))
+        }
+        comps.queryItems = items.isEmpty ? nil : items
+        return comps.url ?? hubAuthURL
     }
     private let hubSessionToken: String
     private let hasExternalSessionToken: Bool
@@ -476,7 +508,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var hubPowerAssertionActive: Bool = false
 
     private func syncPowerAssertion() {
-        let shouldHold = !isTerminating && ((!userHidWindow && window?.isVisible == true) || hubPowerAssertionActive)
+        let fusionVisible = fusionCoordinator?.hasAnyVisibleSurface == true
+        let shouldHold = !isTerminating && ((!userHidWindow && window?.isVisible == true) || fusionVisible || hubPowerAssertionActive)
         if shouldHold {
             if backgroundWorkActivity == nil {
                 backgroundWorkActivity = ProcessInfo.processInfo.beginActivity(
@@ -500,11 +533,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         "hi0Retry",
         "hi0RequestAttention",
         "hi0OpenLogsFolder",
+        "hi0Fusion",
     ]
 
     private func makeWebViewConfiguration() -> WKWebViewConfiguration {
         let config = WKWebViewConfiguration()
         config.mediaTypesRequiringUserActionForPlayback = []
+        let secretBackendLiteral = keychainVaultEnabled ? "macos-keychain" : "encrypted-vault"
+        let fusionBridgeLiteral = FusionBridgeCoordinator.jsBridgeLiteral(
+            enabled: isNativeFusionEnabled,
+            corner: fusionCoordinator?.currentCorner ?? .bottomRight
+        )
 
         let bridgeScript = """
         (function() {
@@ -547,7 +586,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
           window.hi0Native = {
             isDesktopShell: true,
             platform: 'macos',
-            secretStorageBackend: 'macos-keychain',
+            secretStorageBackend: '\(secretBackendLiteral)',
+            fusion: \(fusionBridgeLiteral),
             startWindowDrag: function() {
               try { window.webkit.messageHandlers.hi0WindowDrag.postMessage('drag'); } catch (_) {}
             },
@@ -674,7 +714,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         ) { [weak self] _ in
             guard let self, !self.isTerminating else { return }
             self.logShell("received activation request from secondary launch")
-            self.showMainWindow()
+            if self.isNativeFusionEnabled {
+                self.fusionCoordinator?.handleAppReopen()
+            } else {
+                self.showMainWindow()
+            }
+        }
+        if isNativeFusionEnabled {
+            fusionCoordinator = FusionBridgeCoordinator(
+                makeConfiguration: { [weak self] in self?.makeWebViewConfiguration() ?? WKWebViewConfiguration() },
+                buildAuthURL: { [weak self] path in self?.hubAuthURL(forPathAndQuery: path) ?? URL(string: "http://127.0.0.1:1108/")! },
+                navigationDelegate: self,
+                uiDelegate: self,
+                currentLocale: { [weak self] in self?.currentLocale ?? "zh-Hans" },
+                currentAppearance: { [weak self] in self?.window?.appearance },
+                scriptMessageHandlerNames: AppDelegate.scriptMessageHandlerNames,
+                isHubReady: { [weak self] in self?.hubReady == true },
+                onOpenClassicDesktop: { [weak self] in self?.showMainWindow() },
+                onQuit: { [weak self] in self?.quitApplication() },
+                onLog: { [weak self] msg in self?.logShell(msg) }
+            )
+            fusionCoordinator?.installHotkeys()
         }
         setupMenu()
         setupStatusItem()
@@ -715,7 +775,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         syncShellBackgroundLayers()
 
         switch HiddenWebViewTeardownPolicy.launchAction(
-            showWindowOnLaunch: showWindowOnLaunch,
+            showWindowOnLaunch: isNativeFusionEnabled ? false : showWindowOnLaunch,
             pendingShowMainWindow: pendingShowMainWindow,
             hasPendingStartupError: pendingStartupError != nil
         ) {
@@ -757,7 +817,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showMainWindow()
+        if isNativeFusionEnabled {
+            fusionCoordinator?.handleAppReopen()
+        } else {
+            showMainWindow()
+        }
         return true
     }
 
@@ -887,6 +951,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         cancelPendingHubWait()
         cancelPendingWebViewRetry(resetAttempts: true)
         cancelWebViewRevealFailsafe()
+        fusionCoordinator?.teardown(scriptMessageHandlerNames: AppDelegate.scriptMessageHandlerNames)
         if let observer = activateObserver {
             DistributedNotificationCenter.default().removeObserver(observer)
             activateObserver = nil
@@ -1203,6 +1268,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.currentLocale = next
                 self.setupMenu()
                 self.refreshStatusMenuTitles()
+                self.fusionCoordinator?.refreshLocalizedTitles()
             }
             return
         }
@@ -1219,7 +1285,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 default:
                     self.window.appearance = nil
                 }
+                self.fusionCoordinator?.applyAppearance(self.window.appearance)
                 self.syncShellBackgroundLayers()
+            }
+            return
+        }
+        if message.name == "hi0Fusion" {
+            guard isTrustedHubFrame(message.frameInfo) else { return }
+            let payload = message.body
+            DispatchQueue.main.async { [weak self] in
+                self?.fusionCoordinator?.handleScriptMessage(payload)
             }
             return
         }
@@ -1279,6 +1354,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 logShell("hi0PickFolder missing request id")
                 return
             }
+            if let sourceWebView = message.webView {
+                pendingPickFolderWebViews[requestId] = sourceWebView
+            }
             presentFolderPicker(requestId: requestId)
         }
     }
@@ -1286,19 +1364,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private func presentFolderPicker(requestId: String) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            if self.window.attachedSheet != nil {
-                self.resolvePickFolder(requestId: requestId, path: nil)
-                return
-            }
-            NSApp.activate()
+            NSApp.activate(ignoringOtherApps: true)
             let panel = NSOpenPanel()
             panel.canChooseDirectories = true
             panel.canChooseFiles = false
             panel.allowsMultipleSelection = false
             panel.canCreateDirectories = true
-            panel.beginSheetModal(for: self.window) { [weak self] response in
-                let selectedPath = (response == .OK) ? panel.url?.path : nil
-                self?.resolvePickFolder(requestId: requestId, path: selectedPath)
+            if let hostWin = self.pendingPickFolderWebViews[requestId]?.window,
+               hostWin.styleMask.contains(.titled),
+               hostWin.attachedSheet == nil {
+                panel.beginSheetModal(for: hostWin) { [weak self] response in
+                    let selectedPath = (response == .OK) ? panel.url?.path : nil
+                    self?.resolvePickFolder(requestId: requestId, path: selectedPath)
+                }
+            } else {
+                panel.begin { [weak self] response in
+                    let selectedPath = (response == .OK) ? panel.url?.path : nil
+                    self?.resolvePickFolder(requestId: requestId, path: selectedPath)
+                }
             }
         }
     }
@@ -1308,7 +1391,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let pathLiteral = path.flatMap { jsonStringLiteral($0) } ?? "null"
         let js = "window.__hi0ResolvePickFolder && window.__hi0ResolvePickFolder(\(idLiteral), \(pathLiteral));"
         DispatchQueue.main.async { [weak self] in
-            self?.webView?.evaluateJavaScript(js, completionHandler: nil)
+            let target = self?.pendingPickFolderWebViews.removeValue(forKey: requestId) ?? self?.webView
+            target?.evaluateJavaScript(js, completionHandler: nil)
         }
     }
 
@@ -1506,11 +1590,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard webView === self.webView else { return }
         revealWebViewIfNeeded(trigger: "didCommit")
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         logShell("didFinish url=\(redactedURLForLog(webView.url))")
+        guard webView === self.webView else { return }
         if isTrustedHubURL(webView.url) {
             cancelPendingWebViewRetry(resetAttempts: true)
             webViewLoadInFlight = false
@@ -1521,14 +1607,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard webView === self.webView else {
+            if !AppDelegate.isBenignNavigationCancellation(error) {
+                logShell("fusion didFail error=\(error.localizedDescription)")
+            }
+            return
+        }
         handleWebViewNavigationFailure(stage: "didFail", error: error)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard webView === self.webView else {
+            if !AppDelegate.isBenignNavigationCancellation(error) {
+                logShell("fusion didFailProvisional error=\(error.localizedDescription)")
+            }
+            return
+        }
         handleWebViewNavigationFailure(stage: "didFailProvisional", error: error)
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard webView === self.webView else {
+            logShell("fusion webView renderer terminated — reloading")
+            if !isTerminating {
+                webView.reload()
+            }
+            return
+        }
         logShell("webContentProcessDidTerminate — evaluating crash budget")
         cancelPendingWebViewRetry(resetAttempts: true)
         webViewLoadInFlight = false
@@ -1637,8 +1742,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         panel.canChooseFiles = true
         panel.canChooseDirectories = parameters.allowsDirectories
         panel.allowsMultipleSelection = parameters.allowsMultipleSelection
-        panel.beginSheetModal(for: window) { response in
-            completionHandler(response == .OK ? panel.urls : nil)
+        if let hostWin = webView.window, hostWin.styleMask.contains(.titled) {
+            panel.beginSheetModal(for: hostWin) { response in
+                completionHandler(response == .OK ? panel.urls : nil)
+            }
+        } else {
+            panel.begin { response in
+                completionHandler(response == .OK ? panel.urls : nil)
+            }
         }
     }
 
@@ -1658,10 +1769,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         menu.delegate = self
 
         let s = shellStrings
-        let toggleItem = NSMenuItem(title: s.openSpace, action: #selector(toggleMainWindow), keyEquivalent: "")
-        toggleItem.target = self
-        statusToggleWindowItem = toggleItem
-        menu.addItem(toggleItem)
+        if isNativeFusionEnabled {
+            let orbItem = NSMenuItem(title: "", action: #selector(toggleFusionOrb), keyEquivalent: "")
+            orbItem.target = self
+            statusToggleWindowItem = orbItem
+            menu.addItem(orbItem)
+
+            let voiceItem = NSMenuItem(title: "", action: #selector(toggleFusionVoice), keyEquivalent: "")
+            voiceItem.target = self
+            statusFusionVoiceItem = voiceItem
+            menu.addItem(voiceItem)
+
+            let panelItem = NSMenuItem(title: "", action: #selector(openFusionPanelFromMenu), keyEquivalent: "")
+            panelItem.target = self
+            statusFusionPanelItem = panelItem
+            menu.addItem(panelItem)
+
+            let isolatedBrowserItem = NSMenuItem(title: "", action: #selector(openFusionBrowserFromMenu), keyEquivalent: "")
+            isolatedBrowserItem.target = self
+            statusFusionBrowserItem = isolatedBrowserItem
+            menu.addItem(isolatedBrowserItem)
+
+            let classicItem = NSMenuItem(title: "", action: #selector(toggleMainWindow), keyEquivalent: "")
+            classicItem.target = self
+            statusFusionClassicItem = classicItem
+            menu.addItem(classicItem)
+        } else {
+            let toggleItem = NSMenuItem(title: s.openSpace, action: #selector(toggleMainWindow), keyEquivalent: "")
+            toggleItem.target = self
+            statusToggleWindowItem = toggleItem
+            menu.addItem(toggleItem)
+        }
 
         let runtimeItem = NSMenuItem(title: s.runtimeRunning, action: nil, keyEquivalent: "")
         runtimeItem.isEnabled = false
@@ -1694,135 +1832,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         item.menu = menu
         statusItem = item
-    }
-
-    private func makeHi0MenuBarImage() -> NSImage {
-        let size = NSSize(width: 18, height: 18)
-        let image = NSImage(size: size, flipped: true) { rect in
-            // Exact Hi0 Computer mark geometry from docs/design/brand/hi0-mark.svg (viewBox 132 132 760 760)
-            let s = min(rect.width, rect.height) / 760.0
-            let ox = (rect.width - 760.0 * s) * 0.5 - 132.0 * s
-            let oy = (rect.height - 760.0 * s) * 0.5 - 132.0 * s
-            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
-            ctx.saveGState()
-            ctx.translateBy(x: ox, y: oy)
-            ctx.scaleBy(x: s, y: s)
-            NSColor.black.setFill()
-
-            let p = CGMutablePath()
-            p.move(to: CGPoint(x: 452.5, y: 184.1))
-            p.addCurve(to: CGPoint(x: 472.4, y: 181.9), control1: CGPoint(x: 458.6, y: 180.8), control2: CGPoint(x: 465.7, y: 180.1))
-            p.addLine(to: CGPoint(x: 753.9, y: 259.7))
-            p.addCurve(to: CGPoint(x: 773.0, y: 284.8), control1: CGPoint(x: 765.2, y: 262.8), control2: CGPoint(x: 773.0, y: 273.1))
-            p.addLine(to: CGPoint(x: 773.0, y: 304.6))
-            p.addCurve(to: CGPoint(x: 777.2, y: 310.3), control1: CGPoint(x: 773.0, y: 307.2), control2: CGPoint(x: 774.7, y: 309.5))
-            p.addLine(to: CGPoint(x: 800.0, y: 317.6))
-            p.addCurve(to: CGPoint(x: 814.0, y: 336.6), control1: CGPoint(x: 808.3, y: 320.2), control2: CGPoint(x: 814.0, y: 327.9))
-            p.addLine(to: CGPoint(x: 814.0, y: 524.6))
-            p.addCurve(to: CGPoint(x: 804.7, y: 542.6), control1: CGPoint(x: 814.0, y: 531.8), control2: CGPoint(x: 810.5, y: 538.5))
-            p.addLine(to: CGPoint(x: 772.1, y: 565.5))
-            p.addCurve(to: CGPoint(x: 770.0, y: 569.6), control1: CGPoint(x: 770.8, y: 566.4), control2: CGPoint(x: 770.0, y: 568.0))
-            p.addLine(to: CGPoint(x: 770.0, y: 573.3))
-            p.addCurve(to: CGPoint(x: 773.6, y: 578.1), control1: CGPoint(x: 770.0, y: 575.5), control2: CGPoint(x: 771.5, y: 577.5))
-            p.addLine(to: CGPoint(x: 799.7, y: 585.8))
-            p.addCurve(to: CGPoint(x: 814.0, y: 604.9), control1: CGPoint(x: 808.2, y: 588.3), control2: CGPoint(x: 814.0, y: 596.1))
-            p.addLine(to: CGPoint(x: 814.0, y: 664.4))
-            p.addCurve(to: CGPoint(x: 804.4, y: 682.5), control1: CGPoint(x: 814.0, y: 671.6), control2: CGPoint(x: 810.4, y: 678.4))
-            p.addLine(to: CGPoint(x: 576.2, y: 838.0))
-            p.addCurve(to: CGPoint(x: 554.1, y: 841.4), control1: CGPoint(x: 569.7, y: 842.4), control2: CGPoint(x: 561.6, y: 843.7))
-            p.addLine(to: CGPoint(x: 227.1, y: 743.1))
-            p.addCurve(to: CGPoint(x: 210.0, y: 720.2), control1: CGPoint(x: 217.0, y: 740.1), control2: CGPoint(x: 210.0, y: 730.8))
-            p.addLine(to: CGPoint(x: 210.0, y: 695.0))
-            p.addCurve(to: CGPoint(x: 216.3, y: 679.6), control1: CGPoint(x: 210.0, y: 689.2), control2: CGPoint(x: 212.3, y: 683.7))
-            p.addLine(to: CGPoint(x: 296.7, y: 597.4))
-            p.addCurve(to: CGPoint(x: 316.6, y: 591.2), control1: CGPoint(x: 301.9, y: 592.1), control2: CGPoint(x: 309.3, y: 589.8))
-            p.addLine(to: CGPoint(x: 351.1, y: 597.9))
-            p.addCurve(to: CGPoint(x: 355.2, y: 596.8), control1: CGPoint(x: 352.6, y: 598.2), control2: CGPoint(x: 354.1, y: 597.8))
-            p.addCurve(to: CGPoint(x: 357.0, y: 592.9), control1: CGPoint(x: 356.4, y: 595.8), control2: CGPoint(x: 357.0, y: 594.4))
-            p.addLine(to: CGPoint(x: 357.0, y: 584.7))
-            p.addCurve(to: CGPoint(x: 353.5, y: 579.9), control1: CGPoint(x: 357.0, y: 582.5), control2: CGPoint(x: 355.6, y: 580.6))
-            p.addLine(to: CGPoint(x: 320.5, y: 569.5))
-            p.addCurve(to: CGPoint(x: 303.0, y: 545.7), control1: CGPoint(x: 310.1, y: 566.2), control2: CGPoint(x: 303.0, y: 556.6))
-            p.addLine(to: CGPoint(x: 303.0, y: 278.4))
-            p.addCurve(to: CGPoint(x: 315.7, y: 257.2), control1: CGPoint(x: 303.0, y: 269.5), control2: CGPoint(x: 307.9, y: 261.4))
-            p.closeSubpath()
-
-            // Barrel-curved CRT screen cutout
-            p.move(to: CGPoint(x: 374.5, y: 322.8))
-            p.addCurve(to: CGPoint(x: 572.5, y: 382.2), control1: CGPoint(x: 420.2, y: 328.0), control2: CGPoint(x: 526.8, y: 360.0))
-            p.addCurve(to: CGPoint(x: 600.5, y: 418.6), control1: CGPoint(x: 589.9, y: 387.4), control2: CGPoint(x: 600.5, y: 401.2))
-            p.addCurve(to: CGPoint(x: 600.5, y: 574.6), control1: CGPoint(x: 606.0, y: 453.7), control2: CGPoint(x: 606.0, y: 542.8))
-            p.addCurve(to: CGPoint(x: 572.5, y: 594.2), control1: CGPoint(x: 600.5, y: 592.0), control2: CGPoint(x: 589.9, y: 599.4))
-            p.addCurve(to: CGPoint(x: 374.5, y: 534.8), control1: CGPoint(x: 526.8, y: 589.0), control2: CGPoint(x: 420.2, y: 557.0))
-            p.addCurve(to: CGPoint(x: 346.5, y: 498.4), control1: CGPoint(x: 357.1, y: 529.6), control2: CGPoint(x: 346.5, y: 515.8))
-            p.addCurve(to: CGPoint(x: 346.5, y: 342.4), control1: CGPoint(x: 341.0, y: 463.3), control2: CGPoint(x: 341.0, y: 374.2))
-            p.addCurve(to: CGPoint(x: 374.5, y: 322.8), control1: CGPoint(x: 346.5, y: 325.0), control2: CGPoint(x: 357.1, y: 317.6))
-            p.closeSubpath()
-
-            // Floppy slot cutout
-            p.move(to: CGPoint(x: 318.3, y: 689.3))
-            p.addCurve(to: CGPoint(x: 325.9, y: 687.3), control1: CGPoint(x: 320.3, y: 687.3), control2: CGPoint(x: 323.2, y: 686.5))
-            p.addLine(to: CGPoint(x: 465.1, y: 729.1))
-            p.addCurve(to: CGPoint(x: 469.6, y: 733.8), control1: CGPoint(x: 467.3, y: 729.8), control2: CGPoint(x: 469.0, y: 731.5))
-            p.addCurve(to: CGPoint(x: 467.9, y: 740.0), control1: CGPoint(x: 470.1, y: 736.0), control2: CGPoint(x: 469.5, y: 738.4))
-            p.addLine(to: CGPoint(x: 462.2, y: 745.9))
-            p.addCurve(to: CGPoint(x: 454.6, y: 747.9), control1: CGPoint(x: 460.2, y: 747.9), control2: CGPoint(x: 457.3, y: 748.7))
-            p.addLine(to: CGPoint(x: 315.4, y: 706.1))
-            p.addCurve(to: CGPoint(x: 310.9, y: 701.4), control1: CGPoint(x: 313.2, y: 705.4), control2: CGPoint(x: 311.5, y: 703.7))
-            p.addCurve(to: CGPoint(x: 312.6, y: 695.2), control1: CGPoint(x: 310.4, y: 699.2), control2: CGPoint(x: 311.0, y: 696.8))
-            p.closeSubpath()
-
-            // Power indicator cutout
-            p.move(to: CGPoint(x: 559.2, y: 694.9))
-            p.addCurve(to: CGPoint(x: 564.7, y: 693.5), control1: CGPoint(x: 560.6, y: 693.5), control2: CGPoint(x: 562.7, y: 692.9))
-            p.addLine(to: CGPoint(x: 586.8, y: 700.1))
-            p.addCurve(to: CGPoint(x: 590.6, y: 704.0), control1: CGPoint(x: 588.6, y: 700.6), control2: CGPoint(x: 590.1, y: 702.1))
-            p.addCurve(to: CGPoint(x: 589.2, y: 709.2), control1: CGPoint(x: 591.1, y: 705.8), control2: CGPoint(x: 590.5, y: 707.8))
-            p.addLine(to: CGPoint(x: 576.8, y: 721.9))
-            p.addCurve(to: CGPoint(x: 571.3, y: 723.3), control1: CGPoint(x: 575.4, y: 723.3), control2: CGPoint(x: 573.3, y: 723.9))
-            p.addLine(to: CGPoint(x: 549.2, y: 716.7))
-            p.addCurve(to: CGPoint(x: 545.4, y: 712.8), control1: CGPoint(x: 547.4, y: 716.2), control2: CGPoint(x: 545.9, y: 714.7))
-            p.addCurve(to: CGPoint(x: 546.8, y: 707.6), control1: CGPoint(x: 544.9, y: 711.0), control2: CGPoint(x: 545.5, y: 709.0))
-            p.closeSubpath()
-
-            // Two isometric pill eyes
-            p.move(to: CGPoint(x: 432.0, y: 425.8))
-            p.addLine(to: CGPoint(x: 432.0, y: 464.8))
-            p.addCurve(to: CGPoint(x: 413.0, y: 478.1), control1: CGPoint(x: 432.0, y: 475.2), control2: CGPoint(x: 423.5, y: 481.2))
-            p.addCurve(to: CGPoint(x: 394.0, y: 453.3), control1: CGPoint(x: 402.5, y: 474.9), control2: CGPoint(x: 394.0, y: 463.8))
-            p.addLine(to: CGPoint(x: 394.0, y: 414.3))
-            p.addCurve(to: CGPoint(x: 413.0, y: 401.1), control1: CGPoint(x: 394.0, y: 403.9), control2: CGPoint(x: 402.5, y: 397.9))
-            p.addCurve(to: CGPoint(x: 432.0, y: 425.8), control1: CGPoint(x: 423.5, y: 404.2), control2: CGPoint(x: 432.0, y: 415.3))
-            p.closeSubpath()
-
-            p.move(to: CGPoint(x: 544.5, y: 459.5))
-            p.addLine(to: CGPoint(x: 544.5, y: 498.5))
-            p.addCurve(to: CGPoint(x: 525.5, y: 511.8), control1: CGPoint(x: 544.5, y: 509.0), control2: CGPoint(x: 536.0, y: 514.9))
-            p.addCurve(to: CGPoint(x: 506.5, y: 487.1), control1: CGPoint(x: 515.0, y: 508.7), control2: CGPoint(x: 506.5, y: 497.6))
-            p.addLine(to: CGPoint(x: 506.5, y: 448.1))
-            p.addCurve(to: CGPoint(x: 525.5, y: 434.8), control1: CGPoint(x: 506.5, y: 437.6), control2: CGPoint(x: 515.0, y: 431.7))
-            p.addCurve(to: CGPoint(x: 544.5, y: 459.5), control1: CGPoint(x: 536.0, y: 437.9), control2: CGPoint(x: 544.5, y: 449.0))
-            p.closeSubpath()
-
-            ctx.addPath(p)
-            ctx.fillPath(using: .evenOdd)
-
-            ctx.restoreGState()
-            return true
-        }
-        image.isTemplate = true
-        return image
+        refreshStatusMenuTitles()
     }
 
     private func refreshStatusMenuTitles() {
         let s = shellStrings
-        let visible = window?.isVisible == true && window?.isMiniaturized == false
-        statusToggleWindowItem?.title = visible ? s.hideWindow : s.openSpace
+        if isNativeFusionEnabled {
+            let isZh = currentLocale.lowercased().hasPrefix("zh")
+            let orbVisible = fusionCoordinator?.isOrbVisible == true
+            statusToggleWindowItem?.title = orbVisible
+                ? (isZh ? "待机隐藏悬浮灵球" : "Hide Floating Orb")
+                : (isZh ? "显示悬浮灵球" : "Show Floating Orb")
+            statusFusionVoiceItem?.title = isZh ? "语音对话  ⌃⌥Space" : "Live Voice  ⌃⌥Space"
+            statusFusionPanelItem?.title = isZh ? "打开 Hi0 面板  ⌃⌥K" : "Open Hi0 Panel  ⌃⌥K"
+            statusFusionBrowserItem?.title = isZh ? "打开 ✦ Hi0 隔离浏览器" : "Open ✦ Hi0 Browser"
+            let classicVisible = window?.isVisible == true && window?.isMiniaturized == false
+            statusFusionClassicItem?.title = classicVisible
+                ? (isZh ? "隐藏经典桌面窗口" : "Hide Classic Desktop")
+                : (isZh ? "打开经典桌面窗口" : "Open Classic Desktop")
+        } else {
+            let visible = window?.isVisible == true && window?.isMiniaturized == false
+            statusToggleWindowItem?.title = visible ? s.hideWindow : s.openSpace
+        }
         statusRuntimeItem?.title = hubReady ? s.runtimeRunning : s.runtimeStarting
         statusBrowserItem?.title = s.openInBrowser
         statusLogsItem?.title = s.openLogsFolder
         statusReloadItem?.title = s.reload
         statusQuitItem?.title = s.quitHi0
+    }
+
+    @objc private func toggleFusionOrb() {
+        fusionCoordinator?.toggleOrbVisibility()
+        refreshStatusMenuTitles()
+        syncPowerAssertion()
+    }
+
+    @objc private func toggleFusionVoice() {
+        fusionCoordinator?.toggleVoiceFromMenu()
+    }
+
+    @objc private func openFusionPanelFromMenu() {
+        fusionCoordinator?.openPanel(tab: "chat")
+    }
+
+    @objc private func openFusionBrowserFromMenu() {
+        fusionCoordinator?.openBrowserWindow(locale: currentLocale)
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -1899,6 +1953,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         reason: String?
     ) {
         guard !isTerminating, window != nil else { return }
+        if isNativeFusionEnabled {
+            logShell("fusion wake focus=\(focus) force=\(force) reason=\(reason ?? "unknown")")
+            fusionCoordinator?.startOnHubReady()
+            if force {
+                fusionCoordinator?.openPanel(tab: "chat")
+            }
+            refreshStatusMenuTitles()
+            syncPowerAssertion()
+            return
+        }
         if let key = sessionKey, !key.isEmpty {
             lastWakeSessionKey = key
         }
@@ -2368,12 +2432,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         cancelPendingWebViewRetry(resetAttempts: true)
         webViewCrashTracker.reset()
         if hubReady {
-            if !window.isVisible || window.isMiniaturized {
+            if isNativeFusionEnabled {
+                fusionCoordinator?.reloadOrb()
+            }
+            if window.isVisible && !window.isMiniaturized {
+                reloadActiveHubEntry()
+            } else if !isNativeFusionEnabled {
                 webViewLoadedHub = false
                 webViewLoadInFlight = false
                 showMainWindow()
-            } else {
-                reloadActiveHubEntry()
             }
         } else {
             webViewLoadedHub = false
@@ -3128,9 +3195,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         env["HI0_APP_BUNDLE_PATH"] = Bundle.main.bundlePath
         env["HI0_SHELL_PID"] = String(ProcessInfo.processInfo.processIdentifier)
         let vaultHelperPath = Bundle.main.executablePath ?? CommandLine.arguments.first ?? ""
-        if !vaultHelperPath.isEmpty {
+        if keychainVaultEnabled && !vaultHelperPath.isEmpty {
             env["HI0_SECRET_VAULT_HELPER"] = vaultHelperPath
             env["HI0_SECRET_VAULT_BACKEND"] = "macos-keychain"
+        } else {
+            env.removeValue(forKey: "HI0_SECRET_VAULT_HELPER")
+            env["HI0_SECRET_VAULT_BACKEND"] = "encrypted-vault"
         }
         if dataDirInfo.isCustomOverride {
             env["HI0_DATA_DIR"] = dataDirInfo.url.path
@@ -3486,7 +3556,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 hubReady = true
                 logShell("external hub ready url=\(hubURL.absoluteString) authRequired=false")
                 refreshStatusMenuTitles()
-                if window?.isVisible == true || (!userHidWindow && (needsOnboarding || showWindowOnLaunch)) {
+                if isNativeFusionEnabled {
+                    fusionCoordinator?.startOnHubReady()
+                } else if window?.isVisible == true || (!userHidWindow && (needsOnboarding || showWindowOnLaunch)) {
                     showMainWindow()
                 }
                 return
@@ -3515,7 +3587,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.hubReady = true
                 self.logShell("external hub attached url=\(self.hubURL.absoluteString) needsOnboarding=\(needsOnboarding)")
                 self.refreshStatusMenuTitles()
-                if self.window?.isVisible == true || (!self.userHidWindow && (needsOnboarding || self.showWindowOnLaunch)) {
+                if self.isNativeFusionEnabled {
+                    self.fusionCoordinator?.startOnHubReady()
+                } else if self.window?.isVisible == true || (!self.userHidWindow && (needsOnboarding || self.showWindowOnLaunch)) {
                     self.showMainWindow()
                 }
             }
@@ -3530,7 +3604,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 startHubLivenessMonitor(for: proc)
             }
             refreshStatusMenuTitles()
-            if window?.isVisible == true || (!userHidWindow && (needsOnboarding || showWindowOnLaunch)) {
+            if isNativeFusionEnabled {
+                fusionCoordinator?.startOnHubReady()
+            } else if window?.isVisible == true || (!userHidWindow && (needsOnboarding || showWindowOnLaunch)) {
                 showMainWindow()
             }
         }
@@ -3597,126 +3673,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
             self.hubWaitWorkItem = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
-        }
-    }
-}
-
-private enum MacKeychainVault {
-    private static func isValidAccount(_ account: String) -> Bool {
-        guard !account.isEmpty, account.count <= 128, !account.hasPrefix("."), !account.contains("..") else { return false }
-        return account.unicodeScalars.allSatisfy { scalar in
-            CharacterSet.alphanumerics.contains(scalar) || scalar == "-" || scalar == "_" || scalar == "."
-        }
-    }
-
-    enum GetResult {
-        case found(String)
-        case notFound
-        case error(OSStatus)
-    }
-
-    static func get(account: String, service: String) -> GetResult {
-        guard isValidAccount(account) else { return .error(errSecParam) }
-        let query: [CFString: Any] = [
-            kSecClass: kSecClassGenericPassword,
-            kSecAttrService: service,
-            kSecAttrAccount: account,
-            kSecReturnData: kCFBooleanTrue as Any,
-            kSecMatchLimit: kSecMatchLimitOne,
-        ]
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecItemNotFound {
-            return .notFound
-        }
-        guard status == errSecSuccess, let data = result as? Data, let secret = String(data: data, encoding: .utf8) else {
-            return .error(status)
-        }
-        return .found(secret)
-    }
-
-    static func set(account: String, secret: String, service: String) -> Bool {
-        guard isValidAccount(account), let data = secret.data(using: .utf8) else { return false }
-        let query: [CFString: Any] = [
-            kSecClass: kSecClassGenericPassword,
-            kSecAttrService: service,
-            kSecAttrAccount: account,
-        ]
-        let attributes: [CFString: Any] = [
-            kSecValueData: data,
-            kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-        ]
-        let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-        if updateStatus == errSecSuccess {
-            return true
-        }
-        if updateStatus == errSecItemNotFound {
-            var addQuery = query
-            addQuery[kSecValueData] = data
-            addQuery[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
-        }
-        return false
-    }
-
-    static func delete(account: String, service: String) -> Bool {
-        guard isValidAccount(account) else { return false }
-        let query: [CFString: Any] = [
-            kSecClass: kSecClassGenericPassword,
-            kSecAttrService: service,
-            kSecAttrAccount: account,
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
-    }
-
-    /// Handles `--hi0-vault get|set|delete <account> [--data-dir <dir>]` invoked by the local wland-hub process.
-    /// Secrets are read strictly from stdin for `set` so they never appear in argv or process lists.
-    static func handleCliIfRequested(_ args: [String]) -> Int32? {
-        let request: Hi0VaultCliRequest
-        switch parseHi0VaultCliArgs(args) {
-        case .notRequested:
-            return nil
-        case .invalid:
-            return 1
-        case .valid(let parsed):
-            request = parsed
-        }
-        let service = resolveHi0KeychainService(dataDirOverride: request.dataDirOverride)
-        switch request.action {
-        case "get":
-            switch get(account: request.account, service: service) {
-            case .found(let secret):
-                if let out = secret.data(using: .utf8) {
-                    do {
-                        try FileHandle.standardOutput.write(contentsOf: out)
-                    } catch {
-                        return 1
-                    }
-                }
-                return 0
-            case .notFound:
-                return 2
-            case .error:
-                return 1
-            }
-        case "set":
-            let stdinData: Data
-            do {
-                stdinData = try FileHandle.standardInput.readToEnd() ?? Data()
-            } catch {
-                return 1
-            }
-            let secret = (String(data: stdinData, encoding: .utf8) ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !secret.isEmpty else {
-                return 1
-            }
-            return set(account: request.account, secret: secret, service: service) ? 0 : 1
-        case "delete":
-            return delete(account: request.account, service: service) ? 0 : 1
-        default:
-            return 1
         }
     }
 }
