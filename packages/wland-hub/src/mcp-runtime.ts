@@ -52,6 +52,7 @@ import {
   CDP_WAIT_CONDITION_EXPRESSION,
   CDP_WAIT_CONDITION_HELPER_KEY,
   DOM_STATE_FINGERPRINT_PROBE_EXPRESSION,
+  DOM_STATE_FINGERPRINT_PROBE_HELPER_KEY,
   KEY_CODE_MAP,
   OBSERVE_EXPRESSION,
   OBSERVE_HELPER_KEY,
@@ -1416,6 +1417,7 @@ export function createMcpRuntime(options: {
     args: readonly unknown[],
     targetId?: string,
     cdpPort?: number,
+    options?: { awaitPromise?: boolean; timeout?: number },
   ): Promise<{ targetId?: string | null; value: T }> {
     const cdp = await requireCdp();
     const serializedArgs = args
@@ -1439,7 +1441,8 @@ export function createMcpRuntime(options: {
           expression,
           ...(world ? { contextId: world.contextId } : {}),
           returnByValue: true,
-          awaitPromise: true,
+          awaitPromise: options?.awaitPromise ?? true,
+          ...(options?.timeout !== undefined ? { timeout: options.timeout } : {}),
         },
         evalTargetId ?? undefined,
         cdpPort,
@@ -6069,23 +6072,15 @@ export function createMcpRuntime(options: {
     }
     const activeTargetId = hostBrowser.getActiveTabId?.() ?? undefined;
     try {
-      const res = await hostBrowser.cdpCommand<{
-        result?: { value?: Record<string, unknown> };
-        exceptionDetails?: { text?: string };
-      }>(
-        'Runtime.evaluate',
-        {
-          expression: DOM_STATE_FINGERPRINT_PROBE_EXPRESSION,
-          returnByValue: true,
-          awaitPromise: false,
-          timeout: 250,
-        },
+      const res = await evalPageHelper<Record<string, unknown> | undefined>(
+        DOM_STATE_FINGERPRINT_PROBE_HELPER_KEY,
+        DOM_STATE_FINGERPRINT_PROBE_EXPRESSION,
+        [],
         activeTargetId,
+        undefined,
+        { awaitPromise: false, timeout: 250 },
       );
-      if (!res.ok || res.result?.exceptionDetails) {
-        return { status: 'unavailable' };
-      }
-      const probe = res.result?.result?.value;
+      const probe = res.value;
       if (!probe || typeof probe !== 'object' || probe.unavailable === true) {
         return { status: 'unavailable' };
       }

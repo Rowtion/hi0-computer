@@ -22,6 +22,7 @@ import { DeclaredOutputsStore } from '../src/declared-outputs.js';
 import { convertMcpToolResponseToFxResult } from '../src/managed-agent-host.js';
 import { createMcpActionRunner } from '../src/mcp-action-runner.js';
 import { createMcpRuntime } from '../src/mcp-runtime.js';
+import { DOM_STATE_FINGERPRINT_PROBE_HELPER_KEY } from '../src/runtime/cdp-dom-engine.js';
 import { RuntimeBootstrapManager, type RuntimeBootstrapDriver } from '../src/runtime-bootstrap.js';
 import { createHubServer, type VmController } from '../src/server.js';
 import { ShadowCompositor } from '../src/shadow-compositor.js';
@@ -1411,6 +1412,8 @@ test('createMcpRuntime.getDesktopDomStateSignature enforces arbiter fence, hostB
     let hostBrowserRunning = true;
     let activeTabId = 'tab-1';
     let cdpCalls = 0;
+    let nextContextId = 100;
+    const evalExprs: string[] = [];
     let probeResult: Record<string, unknown> = {
       unavailable: false,
       url: 'https://example.com/app',
@@ -1432,12 +1435,24 @@ test('createMcpRuntime.getDesktopDomStateSignature enforces arbiter fence, hostB
     const fakeHostBrowser = {
       isRunning: () => hostBrowserRunning,
       shouldPreferForDesktopScreenshot: () => preferHostBrowser,
+      shouldRouteDefaultCdp: () => true,
       getActiveTabId: () => activeTabId,
       getLatestScreencastJpeg: () => null,
       cdpCommand: async (method: string, params?: Record<string, unknown>) => {
+        if (method === 'Page.getFrameTree') {
+          return { ok: true as const, targetId: activeTabId, result: { frameTree: { frame: { id: `f-${activeTabId}` } } } };
+        }
+        if (method === 'Page.createIsolatedWorld') {
+          assert.equal(params?.worldName, 'hi0_isolated');
+          return { ok: true as const, targetId: activeTabId, result: { executionContextId: (nextContextId += 1) } };
+        }
         cdpCalls += 1;
         assert.equal(method, 'Runtime.evaluate');
         assert.equal(params?.returnByValue, true);
+        assert.equal(params?.awaitPromise, false);
+        assert.equal(params?.timeout, 250);
+        assert.equal(typeof params?.contextId, 'number');
+        evalExprs.push(String(params?.expression ?? ''));
         if (!cdpOk) {
           return { ok: false as const, error: 'Execution context was destroyed' };
         }
@@ -1470,6 +1485,10 @@ test('createMcpRuntime.getDesktopDomStateSignature enforces arbiter fence, hostB
         assert.equal(sig1.hash, sig2.hash);
       }
       assert.equal(cdpCalls, 2);
+      assert.ok(evalExprs[0].includes(`${DOM_STATE_FINGERPRINT_PROBE_HELPER_KEY}=(`));
+      assert.ok(evalExprs[0].length > 4000, 'Call 1 should install full fingerprint probe');
+      assert.ok(evalExprs[1].includes(DOM_STATE_FINGERPRINT_PROBE_HELPER_KEY));
+      assert.ok(evalExprs[1].length < 200, 'Call 2 should invoke cached helper without resending body');
 
       // Changing DOM probe state changes hash
       probeResult = { ...probeResult, scroll: [0, 240, 1280, 2000] };

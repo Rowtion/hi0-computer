@@ -1903,7 +1903,7 @@ export const SENSITIVE_RECTS_PROBE_HELPER_KEY = buildCdpHelperKey(
  * structural signals (or `{ unavailable: true }` for canvas/video-dominant or non-DOM surfaces).
  * Raw form values, password inputs, and sensitive field contents are strictly excluded.
  */
-export const DOM_STATE_FINGERPRINT_PROBE_EXPRESSION = `(() => {
+export const DOM_STATE_FINGERPRINT_PROBE_EXPRESSION = `() => {
   try {
     if (typeof document === 'undefined' || !document || !document.documentElement) {
       return { unavailable: true, reason: 'no_document' };
@@ -2106,7 +2106,12 @@ export const DOM_STATE_FINGERPRINT_PROBE_EXPRESSION = `(() => {
   } catch {
     return { unavailable: true, reason: 'probe_error' };
   }
-})()`;
+}`;
+
+export const DOM_STATE_FINGERPRINT_PROBE_HELPER_KEY = buildCdpHelperKey(
+  '__hi0DomFingerprint',
+  DOM_STATE_FINGERPRINT_PROBE_EXPRESSION,
+);
 
 /**
  * Isolated-world visual-coordinate-to-DOM semantic grounding helper.

@@ -24,6 +24,8 @@ import {
   CDP_POST_ACTION_SETTLE_HELPER_KEY,
   CDP_WAIT_CONDITION_EXPRESSION,
   CDP_WAIT_CONDITION_HELPER_KEY,
+  DOM_STATE_FINGERPRINT_PROBE_EXPRESSION,
+  DOM_STATE_FINGERPRINT_PROBE_HELPER_KEY,
   OBSERVE_EXPRESSION,
   OBSERVE_HELPER_KEY,
   SCROLL_REF_INTO_VIEW_EXPRESSION,
@@ -3373,6 +3375,7 @@ test('all migrated CDP helper keys are deterministic, distinct, version on sourc
     { prefix: '__hi0Observe', key: OBSERVE_HELPER_KEY, expr: OBSERVE_EXPRESSION },
     { prefix: '__hi0ScrollRef', key: SCROLL_REF_INTO_VIEW_HELPER_KEY, expr: SCROLL_REF_INTO_VIEW_EXPRESSION },
     { prefix: '__hi0SensitiveRects', key: SENSITIVE_RECTS_PROBE_HELPER_KEY, expr: SENSITIVE_RECTS_PROBE_EXPRESSION },
+    { prefix: '__hi0DomFingerprint', key: DOM_STATE_FINGERPRINT_PROBE_HELPER_KEY, expr: DOM_STATE_FINGERPRINT_PROBE_EXPRESSION },
     { prefix: '__hi0WaitCond', key: CDP_WAIT_CONDITION_HELPER_KEY, expr: CDP_WAIT_CONDITION_EXPRESSION },
     { prefix: '__hi0PostSettle', key: CDP_POST_ACTION_SETTLE_HELPER_KEY, expr: CDP_POST_ACTION_SETTLE_EXPRESSION },
     { prefix: '__hi0NavSettle', key: CDP_NAVIGATE_SETTLE_HELPER_KEY, expr: CDP_NAVIGATE_SETTLE_EXPRESSION },
@@ -3687,6 +3690,7 @@ test('regression: mcp-runtime routes all migrated hot CDP scripts through evalPa
   const migratedSymbols = [
     'SCROLL_REF_INTO_VIEW_EXPRESSION',
     'SENSITIVE_RECTS_PROBE_EXPRESSION',
+    'DOM_STATE_FINGERPRINT_PROBE_EXPRESSION',
     'CDP_WAIT_CONDITION_EXPRESSION',
     'CDP_POST_ACTION_SETTLE_EXPRESSION',
     'CDP_NAVIGATE_SETTLE_EXPRESSION',
@@ -3695,8 +3699,8 @@ test('regression: mcp-runtime routes all migrated hot CDP scripts through evalPa
     'buildDetectDomSecretFieldExpr',
   ];
 
-  // Extract balanced-parenthesis argument spans for every raw `evalPage(` / `evalPage<...>(...)` call
-  const callHeaderRe = /\bevalPage(?:<[^>;]*>)?\s*\(/g;
+  // Extract balanced-parenthesis argument spans for every raw `evalPage(` / `cdpCommand(` call
+  const callHeaderRe = /(?:\bevalPage|\bcdpCommand)(?:<[^>;]*>)?\s*\(/g;
   let headerMatch: RegExpExecArray | null;
   while ((headerMatch = callHeaderRe.exec(src)) !== null) {
     const startIdx = headerMatch.index;
