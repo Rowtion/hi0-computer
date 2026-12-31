@@ -151,8 +151,8 @@ export function FusionDecisionCapsule({
           <IconButton
             size="sm"
             variant="ghost"
-            aria-label={t('fusion.decision.takeOverView')}
-            title={t('fusion.decision.takeOverView')}
+            aria-label={t('fusion.decision.viewDetails')}
+            title={t('fusion.decision.viewDetails')}
             onClick={onOpenTakeoverView}
           >
             <Eye size={13} aria-hidden="true" />
@@ -204,15 +204,13 @@ export function FusionDecisionCapsule({
           >
             {t('fusion.decision.vaultSaveAction')}
           </Button>
-          <IconButton
+          <Button
             size="sm"
             variant="ghost"
-            aria-label={t('fusion.decision.dismiss')}
-            title={t('fusion.decision.dismiss')}
             onClick={() => onRespondVaultSaveOffer(vaultSaveOffer, 'dismiss')}
           >
-            <X size={13} aria-hidden="true" />
-          </IconButton>
+            {t('fusion.decision.vaultDismissAction')}
+          </Button>
         </div>
       </div>
     );

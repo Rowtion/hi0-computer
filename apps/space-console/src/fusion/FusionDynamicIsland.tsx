@@ -1,5 +1,5 @@
 import type { TakeoverCredentialSaveOfferDto, WaitingOnYouDecisionCardDto } from '@hi0/protocol';
-import { ArrowUp, ChevronDown, ChevronUp, Eye, EyeOff, Keyboard, LayoutGrid, Upload } from 'lucide-react';
+import { ArrowUp, ChevronDown, ChevronUp, Eye, EyeOff, Keyboard, Upload } from 'lucide-react';
 import type { FormEvent, RefObject } from 'react';
 import { useI18n } from '../i18n';
 import { ChromeButton, IconButton, Input } from '../ui';
@@ -21,6 +21,8 @@ interface FusionDynamicIslandProps {
   inputRef: RefObject<HTMLInputElement | null>;
   hasDecisionCapsule: boolean;
   decisionCapsuleInput: FusionDecisionCapsuleInput;
+  liveVoiceActive: boolean;
+  browserHasActiveTab: boolean;
   activeTaskCount: number;
   tasksPopoverOpen: boolean;
   islandTitle: string;
@@ -32,7 +34,6 @@ interface FusionDynamicIslandProps {
   onCloseComposer: () => void;
   onToggleTasksPopover: () => void;
   onToggleViewport: () => void;
-  onOpenPanel: () => void;
   onRespondBudgetCheckpoint: (checkpoint: FusionBudgetCheckpoint, action: 'continue' | 'stop') => void;
   onRespondDecisionCard: (card: WaitingOnYouDecisionCardDto, action: 'approve' | 'deny') => void;
   onOpenTakeoverView: () => void;
@@ -43,9 +44,12 @@ interface FusionDynamicIslandProps {
 }
 
 /**
- * Dynamic Island pill docked beside the corner Spirit Orb.
- * Switches smoothly between inline Quick Text Composer, Decision/Arrival Capsules,
- * and active voice/task status with clickable multi-task popover trigger.
+ * Whisper-quiet Dynamic Island pill docked beside the corner Spirit Orb.
+ * Shows only contextual controls:
+ * - Voice active: calm status + single Type (Keyboard) button
+ * - Tasks running: crisp task label (or multi-task trigger) + Eye button ONLY when browser tab is active
+ * - Composer open: inline pill input (IME-safe Enter, Esc closes)
+ * - Decision / Drop / Done beats: clear human-readable controls
  */
 export function FusionDynamicIsland({
   rendered,
@@ -58,6 +62,8 @@ export function FusionDynamicIsland({
   inputRef,
   hasDecisionCapsule,
   decisionCapsuleInput,
+  liveVoiceActive,
+  browserHasActiveTab,
   activeTaskCount,
   tasksPopoverOpen,
   islandTitle,
@@ -69,7 +75,6 @@ export function FusionDynamicIsland({
   onCloseComposer,
   onToggleTasksPopover,
   onToggleViewport,
-  onOpenPanel,
   onRespondBudgetCheckpoint,
   onRespondDecisionCard,
   onOpenTakeoverView,
@@ -80,6 +85,8 @@ export function FusionDynamicIsland({
 }: FusionDynamicIslandProps) {
   const { t } = useI18n();
   if (!rendered) return null;
+
+  const viewportLabel = viewportOpen ? t('fusion.orb.collapseViewport') : t('fusion.orb.viewLive');
 
   return (
     <div
@@ -112,6 +119,10 @@ export function FusionDynamicIsland({
             onChange={(ev) => onDraftChange(ev.target.value)}
             placeholder={t('fusion.orb.quickPromptPlaceholder')}
             onKeyDown={(ev) => {
+              if (ev.key === 'Enter' && (ev.nativeEvent.isComposing || ev.keyCode === 229)) {
+                ev.preventDefault();
+                return;
+              }
               if (ev.key === 'Escape') {
                 ev.preventDefault();
                 onCloseComposer();
@@ -120,9 +131,11 @@ export function FusionDynamicIsland({
           />
           <IconButton
             size="sm"
+            variant="primary"
             aria-label={t('fusion.orb.quickPromptSend')}
             title={t('fusion.orb.quickPromptSend')}
             type="submit"
+            disabled={!draftText.trim()}
           >
             <ArrowUp size={13} aria-hidden="true" />
           </IconButton>
@@ -166,39 +179,38 @@ export function FusionDynamicIsland({
               ) : null}
             </div>
           )}
-          <div className="hi0-fusion-island__actions">
-            <IconButton
-              size="sm"
-              variant="ghost"
-              aria-label={t('fusion.orb.quickPromptToggle')}
-              title={t('fusion.orb.quickPromptToggle')}
-              onClick={onOpenComposer}
-            >
-              <Keyboard size={13} aria-hidden="true" />
-            </IconButton>
-            <IconButton
-              size="sm"
-              variant="ghost"
-              aria-label={t('fusion.orb.toggleViewport')}
-              title={t('fusion.orb.toggleViewport')}
-              onClick={onToggleViewport}
-            >
-              {viewportOpen ? (
-                <EyeOff size={13} aria-hidden="true" />
-              ) : (
-                <Eye size={13} aria-hidden="true" />
-              )}
-            </IconButton>
-            <IconButton
-              size="sm"
-              variant="ghost"
-              aria-label={t('fusion.orb.openPanel')}
-              title={t('fusion.orb.openPanel')}
-              onClick={onOpenPanel}
-            >
-              <LayoutGrid size={13} aria-hidden="true" />
-            </IconButton>
-          </div>
+
+          {liveVoiceActive ? (
+            <div className="hi0-fusion-island__actions">
+              <IconButton
+                size="sm"
+                variant="ghost"
+                aria-label={t('fusion.orb.typeInstead')}
+                title={t('fusion.orb.typeInstead')}
+                data-testid="fusion-island-type-btn"
+                onClick={onOpenComposer}
+              >
+                <Keyboard size={13} aria-hidden="true" />
+              </IconButton>
+            </div>
+          ) : browserHasActiveTab ? (
+            <div className="hi0-fusion-island__actions">
+              <IconButton
+                size="sm"
+                variant="ghost"
+                aria-label={viewportLabel}
+                title={viewportLabel}
+                data-testid="fusion-island-viewport-btn"
+                onClick={onToggleViewport}
+              >
+                {viewportOpen ? (
+                  <EyeOff size={13} aria-hidden="true" />
+                ) : (
+                  <Eye size={13} aria-hidden="true" />
+                )}
+              </IconButton>
+            </div>
+          ) : null}
         </>
       )}
     </div>

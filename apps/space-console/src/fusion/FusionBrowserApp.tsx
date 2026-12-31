@@ -38,7 +38,7 @@ export function FusionBrowserApp() {
   useEffect(() => {
     const tabTitle = activeTab?.title?.trim() || '';
     const roleTitle = t('fusion.browser.title');
-    document.title = tabTitle ? `✦ ${tabTitle} · ${roleTitle}` : `✦ Hi0 ${roleTitle}`;
+    document.title = tabTitle ? `✦ ${tabTitle} · ${roleTitle}` : `✦ ${roleTitle}`;
     window.hi0Native?.fusion?.updateWindowState({
       windowId: 'browser',
       title: tabTitle,
@@ -155,6 +155,11 @@ export function FusionBrowserApp() {
             onFocus={() => setUrlEditing(true)}
             onBlur={() => setUrlEditing(false)}
             onChange={(ev) => setUrlInput(ev.target.value)}
+            onKeyDown={(ev) => {
+              if (ev.key === 'Enter' && (ev.nativeEvent.isComposing || ev.keyCode === 229)) {
+                ev.preventDefault();
+              }
+            }}
             placeholder={t('fusion.browser.urlPlaceholder')}
           />
         </div>

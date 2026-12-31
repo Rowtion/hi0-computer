@@ -11,6 +11,7 @@ import {
 import { decodeBase64ToFile, getFusionBridge } from './fusion-orb-helpers';
 
 const ORB_CORNER_DRAG_THRESHOLD_PX = 14;
+const ORB_LONG_PRESS_MS = 320;
 
 interface FusionNativeDropFile {
   name: string;
@@ -59,10 +60,27 @@ export function useFusionOrbInteractions({
 }: UseFusionOrbInteractionsOptions) {
   const [dropActive, setDropActive] = useState(false);
   const [systemDragActive, setSystemDragActive] = useState(false);
+  const [longPressing, setLongPressing] = useState(false);
   const dragDepthRef = useRef(0);
   const dropActiveRef = useRef(false);
   dropActiveRef.current = dropActive;
   const suppressNextOrbClickRef = useRef(false);
+  const suppressResetTimerRef = useRef<number | null>(null);
+  const activePointerCleanupRef = useRef<(() => void) | null>(null);
+  const onOpenComposerRef = useRef(onOpenComposer);
+  onOpenComposerRef.current = onOpenComposer;
+
+  useEffect(
+    () => () => {
+      activePointerCleanupRef.current?.();
+      activePointerCleanupRef.current = null;
+      if (suppressResetTimerRef.current !== null) {
+        window.clearTimeout(suppressResetTimerRef.current);
+        suppressResetTimerRef.current = null;
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     const onNativeCommand = (ev: Event) => {
@@ -235,52 +253,101 @@ export function useFusionOrbInteractions({
     [formatTextPrompt, formatUrlPrompt, onSendDroppedPrompt, onUploadFiles],
   );
 
-  const handleOrbPointerDown = useCallback((ev: ReactPointerEvent) => {
-    if (ev.button !== 0) return;
-    suppressNextOrbClickRef.current = false;
-    const startX = ev.clientX;
-    const startY = ev.clientY;
-    const pointerId = ev.pointerId;
-
-    const cleanup = () => {
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', cleanup);
-      window.removeEventListener('pointercancel', cleanup);
-    };
-
-    const onMove = (moveEv: PointerEvent) => {
-      if (moveEv.pointerId !== pointerId) return;
-      if (
-        Math.hypot(moveEv.clientX - startX, moveEv.clientY - startY) > ORB_CORNER_DRAG_THRESHOLD_PX
-      ) {
-        cleanup();
-        suppressNextOrbClickRef.current = true;
-        window.setTimeout(() => {
-          suppressNextOrbClickRef.current = false;
-        }, 400);
-        const bridge = getFusionBridge();
-        if (bridge?.startOrbCornerDrag) {
-          bridge.startOrbCornerDrag();
-        } else {
-          bridge?.startOrbDrag?.();
-        }
-      }
-    };
-
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', cleanup);
-    window.addEventListener('pointercancel', cleanup);
+  const scheduleSuppressReset = useCallback(() => {
+    if (suppressResetTimerRef.current !== null) {
+      window.clearTimeout(suppressResetTimerRef.current);
+    }
+    suppressResetTimerRef.current = window.setTimeout(() => {
+      suppressResetTimerRef.current = null;
+      suppressNextOrbClickRef.current = false;
+    }, 400);
   }, []);
+
+  const handleOrbPointerDown = useCallback(
+    (ev: ReactPointerEvent) => {
+      if (ev.button !== 0) return;
+      activePointerCleanupRef.current?.();
+      activePointerCleanupRef.current = null;
+      suppressNextOrbClickRef.current = false;
+      const startX = ev.clientX;
+      const startY = ev.clientY;
+      const pointerId = ev.pointerId;
+      let longPressTriggered = false;
+      let longPressTimer: number | null = null;
+
+      setLongPressing(true);
+
+      const cleanup = () => {
+        if (longPressTimer !== null) {
+          window.clearTimeout(longPressTimer);
+          longPressTimer = null;
+        }
+        setLongPressing(false);
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onRelease);
+        window.removeEventListener('pointercancel', onRelease);
+        if (activePointerCleanupRef.current === cleanup) {
+          activePointerCleanupRef.current = null;
+        }
+      };
+
+      const onMove = (moveEv: PointerEvent) => {
+        if (moveEv.pointerId !== pointerId) return;
+        if (
+          Math.hypot(moveEv.clientX - startX, moveEv.clientY - startY) >=
+          ORB_CORNER_DRAG_THRESHOLD_PX
+        ) {
+          cleanup();
+          suppressNextOrbClickRef.current = true;
+          scheduleSuppressReset();
+          const bridge = getFusionBridge();
+          if (bridge?.startOrbCornerDrag) {
+            bridge.startOrbCornerDrag();
+          } else {
+            bridge?.startOrbDrag?.();
+          }
+        }
+      };
+
+      const onRelease = (upEv: PointerEvent) => {
+        if (upEv.pointerId !== pointerId) return;
+        cleanup();
+        if (longPressTriggered) {
+          scheduleSuppressReset();
+        }
+      };
+
+      longPressTimer = window.setTimeout(() => {
+        longPressTimer = null;
+        longPressTriggered = true;
+        setLongPressing(false);
+        suppressNextOrbClickRef.current = true;
+        window.removeEventListener('pointermove', onMove);
+        onOpenComposerRef.current();
+      }, ORB_LONG_PRESS_MS);
+
+      activePointerCleanupRef.current = cleanup;
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onRelease);
+      window.addEventListener('pointercancel', onRelease);
+    },
+    [scheduleSuppressReset],
+  );
 
   const consumeSuppressedOrbClick = useCallback(() => {
     if (!suppressNextOrbClickRef.current) return false;
     suppressNextOrbClickRef.current = false;
+    if (suppressResetTimerRef.current !== null) {
+      window.clearTimeout(suppressResetTimerRef.current);
+      suppressResetTimerRef.current = null;
+    }
     return true;
   }, []);
 
   return {
     dropActive,
     systemDragActive,
+    longPressing,
     dropActiveRef,
     handleDragEnter,
     handleDragOver,

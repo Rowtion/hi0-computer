@@ -28,7 +28,6 @@ test('Native Fusion views reuse real Space Console components with zero parallel
   assert.match(orbSrc, /setOrbBounds/);
   assert.match(orbSrc, /showOrbContextMenu/);
   assert.match(orbSrc, /\/api\/space\/upload/);
-  // Must never auto-pop hover drawers on mouseenter
   assert.doesNotMatch(orbSrc, /onMouseEnter/);
 
   const browserSrc = readRepoFile('apps/space-console/src/fusion/FusionBrowserApp.tsx');
@@ -36,6 +35,7 @@ test('Native Fusion views reuse real Space Console components with zero parallel
   assert.match(browserSrc, /passivePreview=\{false\}/);
   assert.match(browserSrc, /data-ai-active=/);
   assert.match(browserSrc, /\/api\/control\/takeover/);
+  assert.match(browserSrc, /isComposing/);
 
   const waylandSrc = readRepoFile('apps/space-console/src/fusion/FusionWaylandApp.tsx');
   assert.match(waylandSrc, /subscribedSurfaces=/);
@@ -48,9 +48,26 @@ test('Native Fusion views reuse real Space Console components with zero parallel
   assert.doesNotMatch(panelSrc, /SettingsModal/, 'Settings must open in its own dedicated native window, never nested in Home');
 
   const settingsSrc = readRepoFile('apps/space-console/src/fusion/FusionSettingsApp.tsx');
-  assert.match(settingsSrc, /SettingsModal/);
+  assert.ok(
+    settingsSrc.split(/\r?\n/).length <= 380,
+    'FusionSettingsApp.tsx must stay <= 380 lines',
+  );
+  assert.match(settingsSrc, /loadI18nNamespace\('settings'\)/);
+  assert.match(settingsSrc, /VoiceAndOrbSettingsSection/);
+  assert.match(settingsSrc, /AgentModelsSettingsSection/);
+  assert.match(settingsSrc, /ConnectorsSettingsSection/);
+  assert.match(settingsSrc, /ExternalMcpSettingsSection/);
+  assert.match(settingsSrc, /NetworkSettingsSection/);
+  assert.match(settingsSrc, /DataBackupSettingsSection/);
+  assert.match(settingsSrc, /DiagnosticsSettingsSection/);
   assert.match(settingsSrc, /FusionPersonalSettingsPanel/);
+  assert.match(settingsSrc, /setWakeWordEnabled/);
   assert.match(settingsSrc, /closeOrHideWindow\('settings'\)/);
+  assert.match(settingsSrc, /<details\b/);
+  assert.doesNotMatch(settingsSrc, /SettingsModal|fusion\.settings\.tabGeneral|fusion\.settings\.tabPersonal/);
+  for (const navId of ['general', 'voice', 'models', 'memory', 'vault', 'budget', 'notifications', 'connections', 'advanced']) {
+    assert.match(settingsSrc, new RegExp(`id:\\s*'${navId}'`), `unified Settings sidebar must include '${navId}'`);
+  }
 
   const personalSettingsSrc = readRepoFile(
     'apps/space-console/src/fusion/FusionPersonalSettingsPanel.tsx',
@@ -59,6 +76,7 @@ test('Native Fusion views reuse real Space Console components with zero parallel
     personalSettingsSrc.split(/\r?\n/).length <= 550,
     'FusionPersonalSettingsPanel.tsx must stay <= 550 lines',
   );
+  assert.match(personalSettingsSrc, /section\?:\s*'memory'\s*\|\s*'vault'\s*\|\s*'budget'\s*\|\s*'notifications'\s*\|\s*'all'/);
   assert.match(personalSettingsSrc, /\/api\/personal\/overview/);
   assert.match(personalSettingsSrc, /\/api\/personal\/memory\/settings/);
   assert.match(personalSettingsSrc, /\/api\/personal\/memory\/pending\//);
@@ -70,6 +88,9 @@ test('Native Fusion views reuse real Space Console components with zero parallel
   assert.match(personalSettingsSrc, /\/api\/personal\/watchers\/flush-morning/);
   assert.match(personalSettingsSrc, /parseHourOrFallback\(dndStartHour,\s*22\)/);
   assert.match(personalSettingsSrc, /parseHourOrFallback\(dndEndHour,\s*8\)/);
+  assert.match(personalSettingsSrc, /HOUR_OPTIONS/);
+  assert.match(personalSettingsSrc, /role="progressbar"/);
+  assert.match(personalSettingsSrc, /<details\b/);
   assert.doesNotMatch(personalSettingsSrc, /\bpassword\b/i, 'Personal settings panel must never render plaintext password fields');
 
   const viewerSrc = readRepoFile('apps/space-console/src/artifacts/StandaloneArtifactViewer.tsx');
@@ -81,6 +102,29 @@ test('Native Fusion views reuse real Space Console components with zero parallel
   assert.match(controlHookSrc, /\}, \[clientId\]\);/);
 });
 
+test('Modern C-End Home Window removes legacy workshop sidebar and renders floating header, always-on hero capsule, and semantic search', () => {
+  const panelSrc = readRepoFile('apps/space-console/src/fusion/FusionPanelApp.tsx');
+  assert.ok(panelSrc.split(/\r?\n/).length <= 800, 'FusionPanelApp.tsx must stay <= 800 lines');
+  assert.doesNotMatch(panelSrc, /hi0-fusion-sidebar|workshopBrowser|workshopTerminal|workshopClassic|runtimeReady/);
+  assert.match(panelSrc, /fusion-panel-topbar/);
+  assert.match(panelSrc, /fusion-panel-tab-works/);
+  assert.match(panelSrc, /fusion-panel-tab-chat/);
+  assert.match(panelSrc, /fusion-panel-open-settings/);
+  assert.match(panelSrc, /fusion-hero-capsule/);
+  assert.match(panelSrc, /isComposing/);
+  assert.match(panelSrc, /⌃⌥Space/);
+  assert.match(panelSrc, /fusion\.panel\.trustPromise/);
+  assert.match(panelSrc, /<search\b/);
+  assert.match(panelSrc, /hi0-fusion-chat-column/);
+
+  const css = readRepoFile('apps/space-console/src/fusion/fusion-shell.css');
+  assert.match(css, /\.hi0-fusion-topbar\s*\{[\s\S]*padding-inline-start:\s*80px;/);
+  assert.match(css, /\.hi0-fusion-chat-column\s*\{[\s\S]*max-width:\s*860px;/);
+  assert.match(css, /\.hi0-fusion-settings__sidebar\s*\{[\s\S]*width:\s*204px;/);
+  assert.match(css, /\.hi0-fusion-settings__pane\s*\{[\s\S]*max-width:\s*640px;/);
+  assert.match(css, /@starting-style/);
+});
+
 test('Native Fusion CSS enforces transparent orb canvas, calm MD3 tokens, and zero rainbow gradients', () => {
   const css = readRepoFile('apps/space-console/src/fusion/fusion-shell.css');
   assert.match(css, /html\[data-hi0-fusion='orb'\][\s\S]*background:\s*transparent\s*!important/);
@@ -90,8 +134,10 @@ test('Native Fusion CSS enforces transparent orb canvas, calm MD3 tokens, and ze
   assert.match(css, /\.hi0-fusion-task-halo__seg\[data-seg='3'\]/);
   assert.match(css, /\.hi0-fusion-task-halo__seg\[data-seg='warning'\]/);
   assert.match(css, /\.hi0-fusion-task-halo__seg\[data-seg='danger'\]/);
+  assert.match(css, /\.hi0-fusion-orb-btn\[data-long-pressing='true'\]/);
   assert.doesNotMatch(css, /conic-gradient/i);
   assert.doesNotMatch(css, /#[0-9a-fA-F]{3,8}\b/);
+  assert.doesNotMatch(css, /backdrop-filter:\s*blur\(/i);
 });
 
 test('mac-shell NativeFusion modules are thin WKWebView orchestrators with zero SwiftUI fake UI and zero-prompt Keychain', () => {
@@ -118,7 +164,6 @@ test('mac-shell NativeFusion modules are thin WKWebView orchestrators with zero 
   assert.match(winSwift, /formatFusionWindowTitle/);
   assert.match(winSwift, /FusionPanelGracePolicy/);
   assert.doesNotMatch(winSwift, /AXIsProcessTrusted|CGPreflightScreenCaptureAccess/);
-  // Regression guard: openWindow(kind: .settings) must NEVER recurse back into openSettingsWindow()
   assert.doesNotMatch(
     winSwift,
     /if kind == \.settings\s*\{[\s\S]*?openSettingsWindow\(\)/,
@@ -136,7 +181,7 @@ test('mac-shell NativeFusion modules are thin WKWebView orchestrators with zero 
   assert.match(mainSwift, /"hi0Fusion"/);
 });
 
-test('fusion.* i18n keys exist symmetrically in en and zh-Hans core locales', () => {
+test('fusion.* i18n keys exist symmetrically in en and zh-Hans core locales with zero engineer jargon', () => {
   const en = JSON.parse(readRepoFile('apps/space-console/src/i18n/locales/en/core.json')) as Record<
     string,
     string
@@ -152,10 +197,45 @@ test('fusion.* i18n keys exist symmetrically in en and zh-Hans core locales', ()
     .filter((k) => k.startsWith('fusion.'))
     .sort();
   assert.deepEqual(enKeys, zhKeys);
-  assert.ok(enKeys.length >= 40, `expected >= 40 fusion i18n keys, got ${enKeys.length}`);
+  assert.ok(enKeys.length >= 90, `expected >= 90 fusion i18n keys, got ${enKeys.length}`);
+
+  const bannedZhJargon = [
+    '隔离车间',
+    '隔离浏览器',
+    '隔离应用',
+    '实时活跃窗',
+    '经典桌面',
+    '五区',
+    '域绑定',
+    '来源校验',
+    '预算护栏',
+    '待机隐藏',
+    '轻量文字指令',
+    'Linux 终端',
+  ];
+  const bannedEnJargon = [
+    /isolated workshop/i,
+    /isolated browser/i,
+    /isolated app/i,
+    /live workshop/i,
+    /five-area/i,
+    /origin-bound/i,
+    /provenance-gated/i,
+    /spend guardrails/i,
+    /zero-token/i,
+  ];
+
   for (const k of enKeys) {
-    assert.ok(en[k]?.trim().length > 0, `empty en translation for ${k}`);
-    assert.ok(zh[k]?.trim().length > 0, `empty zh-Hans translation for ${k}`);
+    const enVal = en[k] ?? '';
+    const zhVal = zh[k] ?? '';
+    assert.ok(enVal.trim().length > 0, `empty en translation for ${k}`);
+    assert.ok(zhVal.trim().length > 0, `empty zh-Hans translation for ${k}`);
+    for (const term of bannedZhJargon) {
+      assert.ok(!zhVal.includes(term), `zh-Hans ${k} contains banned engineer jargon "${term}": ${zhVal}`);
+    }
+    for (const re of bannedEnJargon) {
+      assert.doesNotMatch(enVal, re, `en ${k} contains banned engineer jargon ${re}: ${enVal}`);
+    }
   }
 });
 
@@ -172,22 +252,35 @@ test('main.tsx routes ?fusion=* into Native Fusion while preserving classic desk
   assert.equal(resolveFusionRoute('?fusion=settings')?.mode, 'settings');
 });
 
-test('Native Fusion Layer 1 polish: subtitle cadence, prewarm, composer focus, drag-drop, corner drag, and modular subcomponents', () => {
+test('Native Fusion Layer 1 polish: long-press composer, whisper-quiet island, subtitle cadence, prewarm, drag-drop, and modular subcomponents', () => {
   const orbSrc = readRepoFile('apps/space-console/src/fusion/FusionOrbApp.tsx');
   const lifecycleSrc = readRepoFile('apps/space-console/src/fusion/useFusionOrbLifecycle.ts');
   const interactionsSrc = readRepoFile('apps/space-console/src/fusion/useFusionOrbInteractions.ts');
+  const islandSrc = readRepoFile('apps/space-console/src/fusion/FusionDynamicIsland.tsx');
   const orbLines = orbSrc.split(/\r?\n/).length;
-  assert.ok(orbLines <= 760, `FusionOrbApp.tsx must stay <= 760 lines, got ${orbLines}`);
+  assert.ok(orbLines <= 720, `FusionOrbApp.tsx must stay <= 720 lines, got ${orbLines}`);
 
-  // Prewarm, voice sync, composer focus/blur, and corner drag gesture
+  // Prewarm, voice sync, composer focus/blur, stationary long-press (>= 320ms, < 14px), and corner drag gesture
   assert.match(orbSrc, /VOICE_PREWARM_IDLE_MS\s*=\s*1_200/);
   assert.match(orbSrc, /import\('\.\.\/managed-agent\/LiveVoiceRuntimeBridge'\)/);
   assert.match(orbSrc, /setVoiceActive\?\.\(liveVoice\.active\)/);
   assert.match(orbSrc, /focusOrbComposer\?\.\(\)/);
   assert.match(orbSrc, /blurOrbComposer\?\.\(\)/);
+  assert.match(orbSrc, /data-long-pressing=\{interactions\.longPressing/);
+  assert.match(orbSrc, /browserHasActiveTab=\{lifecycle\.browserHasActiveTab\}/);
   assert.match(interactionsSrc, /ORB_CORNER_DRAG_THRESHOLD_PX\s*=\s*14/);
+  assert.match(interactionsSrc, /ORB_LONG_PRESS_MS\s*=\s*320/);
+  assert.match(interactionsSrc, /setLongPressing/);
+  assert.match(interactionsSrc, /onOpenComposerRef\.current\(\)/);
   assert.match(interactionsSrc, /startOrbCornerDrag/);
   assert.match(interactionsSrc, /suppressNextOrbClickRef/);
+
+  // Whisper-quiet Dynamic Island: zero 3-icon clutter, contextual Keyboard/Eye only, IME-safe composer
+  assert.doesNotMatch(islandSrc, /LayoutGrid/, 'Dynamic Island must remove cluttered 3-icon toolbar');
+  assert.match(islandSrc, /liveVoiceActive \?/);
+  assert.match(islandSrc, /browserHasActiveTab \?/);
+  assert.match(islandSrc, /isComposing/);
+  assert.doesNotMatch(islandSrc, /onMouseEnter/);
 
   // Done settle beat (2.4s) uses its own dedicated [doneBeatTitle] auto-clear timer + memoized clearDoneBeat
   assert.match(lifecycleSrc, /DONE_BEAT_MS\s*=\s*2_400/);
@@ -248,6 +341,7 @@ test('Native Fusion Layer 1 polish: subtitle cadence, prewarm, composer focus, d
     'FusionDecisionCapsule must never reference plaintext vault secrets',
   );
   assert.match(capsuleSrc, /fusion\.decision\.vaultSaveTitle/);
+  assert.match(capsuleSrc, /fusion\.decision\.vaultDismissAction/);
   assert.match(capsuleSrc, /fusion\.decision\.budgetTitle/);
   assert.match(capsuleSrc, /fusion\.orb\.dismissArtifact/);
   assert.match(capsuleSrc, /fusion\.orb\.taskDone/);
@@ -289,6 +383,7 @@ test('Native Fusion Layer 1 polish: subtitle cadence, prewarm, composer focus, d
   assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
   assert.match(css, /@keyframes\s+hi0-fusion-island-in/);
   assert.match(css, /@keyframes\s+hi0-fusion-surface-in/);
+  assert.match(css, /@keyframes\s+hi0-fusion-long-press-pulse/);
   assert.doesNotMatch(css, /backdrop-filter:\s*blur\(/i);
 });
 
@@ -375,7 +470,7 @@ test('fusion.* i18n interpolation placeholders stay symmetrical across en and zh
 
   const extractPlaceholders = (s: string) => [...s.matchAll(/\{\{(\w+)\}\}/g)].map((m) => m[1]).sort();
   const fusionKeys = Object.keys(en).filter((k) => k.startsWith('fusion.')).sort();
-  assert.ok(fusionKeys.length >= 65, `expected >= 65 fusion i18n keys, got ${fusionKeys.length}`);
+  assert.ok(fusionKeys.length >= 90, `expected >= 90 fusion i18n keys, got ${fusionKeys.length}`);
   for (const key of fusionKeys) {
     assert.deepEqual(
       extractPlaceholders(en[key] ?? ''),

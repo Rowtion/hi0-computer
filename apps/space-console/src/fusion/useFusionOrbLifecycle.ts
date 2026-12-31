@@ -215,6 +215,7 @@ export function useFusionOrbLifecycle({
     clearDoneBeat,
     visibleVaultSaveOffer: vaultOfferReady ? vaultSaveOffer : null,
     browserTabTitle,
+    browserHasActiveTab,
     setBrowserTabTitle,
     setBrowserHasActiveTab,
   };

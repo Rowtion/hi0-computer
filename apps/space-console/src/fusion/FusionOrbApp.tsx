@@ -127,6 +127,8 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
   useEffect(() => () => getFusionBridge()?.blurOrbComposer?.(), []);
 
   const toggleLiveVoice = useCallback(() => {
+    setComposerOpen(false);
+    getFusionBridge()?.blurOrbComposer?.();
     preUnlockAudioContext(preUnlockedAudioCtxRef);
     setVoiceWakePulse((n) => n + 1);
     const ctrl = voiceControllerRef.current;
@@ -584,6 +586,8 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
             inputRef={inputRef}
             hasDecisionCapsule={hasDecisionCapsule}
             decisionCapsuleInput={decisionCapsuleInput}
+            liveVoiceActive={liveVoice.active}
+            browserHasActiveTab={lifecycle.browserHasActiveTab}
             activeTaskCount={activeTaskCount}
             tasksPopoverOpen={tasksPopoverOpen}
             islandTitle={islandTitle}
@@ -595,7 +599,6 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
             onCloseComposer={closeComposer}
             onToggleTasksPopover={() => setTasksPopoverOpen((prev) => !prev)}
             onToggleViewport={toggleViewport}
-            onOpenPanel={() => openFusionHomeWindow('works')}
             onRespondBudgetCheckpoint={handleRespondBudgetCheckpoint}
             onRespondDecisionCard={handleRespondDecisionCard}
             onOpenTakeoverView={handleOpenTakeoverView}
@@ -612,6 +615,7 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
             className="hi0-fusion-orb-btn"
             data-drop-active={dropTargetActive ? 'true' : 'false'}
             data-voice-active={liveVoice.active ? 'true' : 'false'}
+            data-long-pressing={interactions.longPressing ? 'true' : 'false'}
             data-active-tasks={String(activeTaskCount)}
             data-testid="fusion-spirit-orb-btn"
             aria-label={orbAriaLabel}

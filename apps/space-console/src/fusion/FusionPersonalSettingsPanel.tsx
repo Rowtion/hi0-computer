@@ -16,12 +16,12 @@ import {
   type WebVaultCsvImportReceiptDto,
   type WebVaultSummaryItem,
 } from '@hi0/protocol';
-import { BellOff, Brain, Check, KeyRound, RefreshCw, RotateCcw, Trash2, Upload, Wallet, X } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { Check, ChevronRight, RefreshCw, RotateCcw, Trash2, Upload, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
 import { useI18n, type MessageKey } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
 import { hubMutate } from '../lib/hub-mutation';
-import { Badge, Button, Input, SegmentedControl, Select, Switch, Textarea } from '../ui';
+import { Badge, Button, IconButton, Input, SegmentedControl, Select, Switch, Textarea } from '../ui';
 
 interface PersonalWatcherRow {
   id: string;
@@ -48,6 +48,10 @@ interface PersonalOverviewResponse {
   };
 }
 
+interface FusionPersonalSettingsPanelProps {
+  section?: 'memory' | 'vault' | 'budget' | 'notifications' | 'all';
+}
+
 const MEMORY_AREA_KEYS: Record<Hi0MemoryArea, MessageKey> = {
   about: 'fusion.personal.memory.areaAbout',
   preferences: 'fusion.personal.memory.areaPreferences',
@@ -67,12 +71,26 @@ const parseHourOrFallback = (raw: string, fallback: number): number => {
   return Number.isInteger(n) && n >= 0 && n <= 23 ? n : fallback;
 };
 
+const HOUR_OPTIONS = Array.from({ length: 24 }, (_, h) => ({ value: String(h), label: formatHour(h) }));
+
+function SectionHeader({ title, subtitle, trailing }: { title: string; subtitle: string; trailing: ReactNode }) {
+  return (
+    <div className="hi0-fusion-pane-head">
+      <div>
+        <h2 className="hi0-fusion-pane-title">{title}</h2>
+        <p className="hi0-fusion-pane-sub">{subtitle}</p>
+      </div>
+      <div className="hi0-fusion-pane-head__right">{trailing}</div>
+    </div>
+  );
+}
+
 /**
- * Native Fusion Personal Agent control panel rendered inside the dedicated `✦ Hi0 设置` window.
- * Manages 5-area Memory + approvals, redacted Web Vault + CSV import, `$200/$5/$5` spend caps,
- * and Zero-Token Watcher DND quiet hours (22:00–08:00). Never displays plaintext vault secrets.
+ * Consumer Personal Assistant sections rendered inside the unified Settings window.
+ * Supports focused single-section mode (`memory` | `vault` | `budget` | `notifications`) or `all`.
+ * Never renders plaintext credential secrets.
  */
-export function FusionPersonalSettingsPanel() {
+export function FusionPersonalSettingsPanel({ section = 'all' }: FusionPersonalSettingsPanelProps) {
   const { t } = useI18n();
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -102,6 +120,9 @@ export function FusionPersonalSettingsPanel() {
   const [dndStartHour, setDndStartHour] = useState(String(DEFAULT_PROACTIVE_DND_CONFIG.startHour));
   const [dndEndHour, setDndEndHour] = useState(String(DEFAULT_PROACTIVE_DND_CONFIG.endHour));
   const [dndTimezone, setDndTimezone] = useState('');
+
+  const show = (target: 'memory' | 'vault' | 'budget' | 'notifications') => section === 'all' || section === target;
+  useEffect(() => setNotice(null), [section]);
 
   const applyOverview = useCallback((data: PersonalOverviewResponse) => {
     if (data.memory) {
@@ -193,10 +214,7 @@ export function FusionPersonalSettingsPanel() {
   const handleToggleSensitiveMemory = useCallback(
     async (checked: boolean) => {
       setSensitiveMemoryEnabled(checked);
-      const ok = await runMutation('/api/personal/memory/settings', {
-        method: 'POST',
-        json: { sensitiveMemoryEnabled: checked },
-      }, () => undefined);
+      const ok = await runMutation('/api/personal/memory/settings', { method: 'POST', json: { sensitiveMemoryEnabled: checked } }, () => undefined);
       if (!ok) setSensitiveMemoryEnabled(!checked);
     },
     [runMutation],
@@ -241,12 +259,8 @@ export function FusionPersonalSettingsPanel() {
   const handleSaveDnd = useCallback(
     async (ev: FormEvent) => {
       ev.preventDefault();
-      const startHour = Number.parseInt(dndStartHour, 10);
-      const endHour = Number.parseInt(dndEndHour, 10);
-      if (!Number.isInteger(startHour) || startHour < 0 || startHour > 23 || !Number.isInteger(endHour) || endHour < 0 || endHour > 23) {
-        setNotice({ tone: 'error', text: t('fusion.personal.watchers.invalidHours') });
-        return;
-      }
+      const startHour = parseHourOrFallback(dndStartHour, 22);
+      const endHour = parseHourOrFallback(dndEndHour, 8);
       await runMutation<{ dnd?: ProactiveDndConfigDto; dndActive?: boolean }>(
         '/api/personal/watchers/dnd',
         { method: 'POST', json: { enabled: dndEnabled, startHour, endHour, timezone: dndTimezone.trim() || '' } },
@@ -261,55 +275,61 @@ export function FusionPersonalSettingsPanel() {
         },
       );
     },
-    [dndEnabled, dndEndHour, dndStartHour, dndTimezone, runMutation, t],
+    [dndEnabled, dndEndHour, dndStartHour, dndTimezone, runMutation],
+  );
+
+  const monthlyPct = budget.monthlyLimitUsd > 0 ? Math.min(100, Math.round((budget.monthlySpentUsd / budget.monthlyLimitUsd) * 100)) : 0;
+  const budgetTone = monthlyPct >= 100 ? 'danger' : monthlyPct >= 80 ? 'warning' : 'normal';
+  const everydaySpentUsd = Math.max(0, budget.monthlySpentUsd - budget.proactiveSpentUsd);
+  const backgroundUsedUsd = budget.proactiveSpentUsd + budget.proactiveReservedUsd;
+  const refreshBtn = (
+    <IconButton size="sm" variant="ghost" disabled={loading || busy} aria-label={t('fusion.personal.refresh')} title={t('fusion.personal.refresh')} onClick={() => void loadOverview()}>
+      <RefreshCw size={14} aria-hidden="true" />
+    </IconButton>
   );
 
   return (
-    <div className="hi0-fusion-personal-panel" data-testid="fusion-personal-settings-panel">
-      <div className="hi0-fusion-personal-header">
-        <div className="hi0-fusion-personal-header__meta">
-          <h2 className="hi0-fusion-personal-title">{t('fusion.personal.title')}</h2>
-          <p className="hi0-fusion-personal-subtitle">{t('fusion.personal.subtitle')}</p>
-        </div>
-        <Button size="sm" variant="secondary" disabled={loading || busy} onClick={() => void loadOverview()}>
-          <RefreshCw size={13} aria-hidden="true" />
-          <span>{t('fusion.personal.refresh')}</span>
-        </Button>
-      </div>
+    <div className="hi0-fusion-personal-panel" data-section={section} data-testid="fusion-personal-settings-panel">
+      {notice ? <div className="hi0-fusion-personal-banner" data-tone={notice.tone} role="status">{notice.text}</div> : null}
 
-      {notice ? (
-        <div className="hi0-fusion-personal-banner" data-tone={notice.tone} role="status">{notice.text}</div>
-      ) : null}
-
-      <div className="hi0-fusion-personal-grid">
-        <section className="hi0-fusion-personal-card" data-testid="personal-memory-section">
-          <div className="hi0-fusion-personal-card__head">
-            <div>
-              <h3 className="hi0-fusion-personal-card__title"><Brain size={15} aria-hidden="true" /><span>{t('fusion.personal.memory.title')}</span></h3>
-              <p className="hi0-fusion-personal-card__sub">{t('fusion.personal.memory.subtitle')}</p>
+      {show('memory') ? (
+        <section className="hi0-fusion-personal-section" data-testid="personal-memory-section">
+          <SectionHeader title={t('fusion.personal.memory.title')} subtitle={t('fusion.personal.memory.subtitle')} trailing={refreshBtn} />
+          <div className="hi0-fusion-settings-card">
+            <div className="hi0-fusion-settings-row">
+              <div className="hi0-fusion-settings-row__text">
+                <span className="hi0-fusion-settings-row__title">{t('fusion.personal.memory.sensitiveToggle')}</span>
+                <span className="hi0-fusion-settings-row__sub">{t('fusion.personal.memory.sensitiveHint')}</span>
+              </div>
+              <Switch aria-label={t('fusion.personal.memory.sensitiveToggle')} checked={sensitiveMemoryEnabled} onCheckedChange={(c) => void handleToggleSensitiveMemory(c)} />
             </div>
-            <Switch label={t('fusion.personal.memory.sensitiveToggle')} checked={sensitiveMemoryEnabled} onCheckedChange={(c) => void handleToggleSensitiveMemory(c)} />
           </div>
-          <SegmentedControl label={t('fusion.personal.memory.areaFilter')} options={areaOptions} value={selectedArea} onValueChange={(v) => setSelectedArea(v as 'all' | Hi0MemoryArea)} />
+
+          <div className="hi0-fusion-personal-tabs">
+            <SegmentedControl label={t('fusion.personal.memory.areaFilter')} options={areaOptions} value={selectedArea} onValueChange={(v) => setSelectedArea(v as 'all' | Hi0MemoryArea)} />
+          </div>
 
           {pendingMemories.length > 0 ? (
-            <div className="hi0-fusion-personal-list" data-testid="personal-memory-pending-list">
-              {pendingMemories.map((p) => (
-                <div key={p.approvalId} className="hi0-fusion-personal-item">
-                  <div className="hi0-fusion-personal-item__main">
-                    <span className="hi0-fusion-personal-item__title"><Badge>{t(MEMORY_AREA_KEYS[p.area])}</Badge> {p.slug}</span>
-                    <span className="hi0-fusion-personal-item__meta">{p.body}</span>
+            <div className="hi0-fusion-settings-card" data-testid="personal-memory-pending-list">
+              <h3 className="hi0-fusion-settings-card__label">{t('fusion.personal.memory.pendingTitle')}</h3>
+              <div className="hi0-fusion-personal-list">
+                {pendingMemories.map((p) => (
+                  <div key={p.approvalId} className="hi0-fusion-personal-item">
+                    <div className="hi0-fusion-personal-item__main">
+                      <span className="hi0-fusion-personal-item__title"><Badge>{t(MEMORY_AREA_KEYS[p.area])}</Badge> {p.slug}</span>
+                      <span className="hi0-fusion-personal-item__meta">{p.body}</span>
+                    </div>
+                    <div className="hi0-fusion-personal-item__actions">
+                      <Button size="sm" variant="primary" disabled={busy} onClick={() => void runMutation<{ memory?: PersonalOverviewResponse['memory'] }>(`/api/personal/memory/pending/${encodeURIComponent(p.approvalId)}/resolve`, { method: 'POST', json: { action: 'approve' } }, (d) => { if (d.memory) applyOverview({ memory: d.memory }); })}>
+                        <Check size={12} aria-hidden="true" /><span>{t('fusion.personal.memory.approve')}</span>
+                      </Button>
+                      <Button size="sm" variant="ghost" disabled={busy} onClick={() => void runMutation<{ memory?: PersonalOverviewResponse['memory'] }>(`/api/personal/memory/pending/${encodeURIComponent(p.approvalId)}/resolve`, { method: 'POST', json: { action: 'reject' } }, (d) => { if (d.memory) applyOverview({ memory: d.memory }); })}>
+                        <X size={12} aria-hidden="true" /><span>{t('fusion.personal.memory.ignore')}</span>
+                      </Button>
+                    </div>
                   </div>
-                  <div className="hi0-fusion-personal-item__actions">
-                    <Button size="sm" variant="primary" disabled={busy} onClick={() => void runMutation<{ memory?: PersonalOverviewResponse['memory'] }>(`/api/personal/memory/pending/${encodeURIComponent(p.approvalId)}/resolve`, { method: 'POST', json: { action: 'approve' } }, (d) => { if (d.memory) applyOverview({ memory: d.memory }); })}>
-                      <Check size={12} aria-hidden="true" /><span>{t('fusion.decision.approve')}</span>
-                    </Button>
-                    <Button size="sm" variant="ghost" disabled={busy} onClick={() => void runMutation<{ memory?: PersonalOverviewResponse['memory'] }>(`/api/personal/memory/pending/${encodeURIComponent(p.approvalId)}/resolve`, { method: 'POST', json: { action: 'reject' } }, (d) => { if (d.memory) applyOverview({ memory: d.memory }); })}>
-                      <X size={12} aria-hidden="true" /><span>{t('fusion.decision.deny')}</span>
-                    </Button>
-                  </div>
-                </div>
-              ))}
+                ))}
+              </div>
             </div>
           ) : null}
 
@@ -333,34 +353,36 @@ export function FusionPersonalSettingsPanel() {
             <p className="hi0-fusion-personal-empty">{t('fusion.personal.memory.empty')}</p>
           )}
         </section>
+      ) : null}
 
-        <section className="hi0-fusion-personal-card" data-testid="personal-vault-section">
-          <div className="hi0-fusion-personal-card__head">
-            <div>
-              <h3 className="hi0-fusion-personal-card__title"><KeyRound size={15} aria-hidden="true" /><span>{t('fusion.personal.vault.title')}</span></h3>
-              <p className="hi0-fusion-personal-card__sub">{t('fusion.personal.vault.subtitle')}</p>
-            </div>
-            <Badge>{t('fusion.personal.vault.count', { count: String(vaultItems.length) })}</Badge>
-          </div>
-
+      {show('vault') ? (
+        <section className="hi0-fusion-personal-section" data-testid="personal-vault-section">
+          <SectionHeader
+            title={t('fusion.personal.vault.title')}
+            subtitle={t('fusion.personal.vault.subtitle')}
+            trailing={<><Badge>{t('fusion.personal.vault.count', { count: String(vaultItems.length) })}</Badge>{refreshBtn}</>}
+          />
           {vaultOffers.length > 0 ? (
-            <div className="hi0-fusion-personal-list">
-              {vaultOffers.map((offer) => (
-                <div key={offer.offerId} className="hi0-fusion-personal-item">
-                  <div className="hi0-fusion-personal-item__main">
-                    <span className="hi0-fusion-personal-item__title">{offer.origin}</span>
-                    <span className="hi0-fusion-personal-item__meta">{offer.usernameHint}</span>
+            <div className="hi0-fusion-settings-card">
+              <h3 className="hi0-fusion-settings-card__label">{t('fusion.personal.vault.pendingTitle')}</h3>
+              <div className="hi0-fusion-personal-list">
+                {vaultOffers.map((offer) => (
+                  <div key={offer.offerId} className="hi0-fusion-personal-item">
+                    <div className="hi0-fusion-personal-item__main">
+                      <span className="hi0-fusion-personal-item__title">{offer.origin}</span>
+                      <span className="hi0-fusion-personal-item__meta">{offer.usernameHint}</span>
+                    </div>
+                    <div className="hi0-fusion-personal-item__actions">
+                      <Button size="sm" variant="primary" disabled={busy} onClick={() => void runMutation<{ items?: WebVaultSummaryItem[]; pendingOffers?: TakeoverCredentialSaveOfferDto[] }>(`/api/personal/vault/offers/${encodeURIComponent(offer.offerId)}/resolve`, { method: 'POST', json: { action: 'save' } }, (d) => { if (d.items) setVaultItems(d.items); if (d.pendingOffers) setVaultOffers(d.pendingOffers); })}>
+                        {t('fusion.decision.vaultSaveAction')}
+                      </Button>
+                      <Button size="sm" variant="ghost" disabled={busy} onClick={() => void runMutation<{ items?: WebVaultSummaryItem[]; pendingOffers?: TakeoverCredentialSaveOfferDto[] }>(`/api/personal/vault/offers/${encodeURIComponent(offer.offerId)}/resolve`, { method: 'POST', json: { action: 'dismiss' } }, (d) => { if (d.items) setVaultItems(d.items); if (d.pendingOffers) setVaultOffers(d.pendingOffers); })}>
+                        {t('fusion.decision.vaultDismissAction')}
+                      </Button>
+                    </div>
                   </div>
-                  <div className="hi0-fusion-personal-item__actions">
-                    <Button size="sm" variant="primary" disabled={busy} onClick={() => void runMutation<{ items?: WebVaultSummaryItem[]; pendingOffers?: TakeoverCredentialSaveOfferDto[] }>(`/api/personal/vault/offers/${encodeURIComponent(offer.offerId)}/resolve`, { method: 'POST', json: { action: 'save' } }, (d) => { if (d.items) setVaultItems(d.items); if (d.pendingOffers) setVaultOffers(d.pendingOffers); })}>
-                      {t('fusion.decision.vaultSaveAction')}
-                    </Button>
-                    <Button size="sm" variant="ghost" disabled={busy} onClick={() => void runMutation<{ items?: WebVaultSummaryItem[]; pendingOffers?: TakeoverCredentialSaveOfferDto[] }>(`/api/personal/vault/offers/${encodeURIComponent(offer.offerId)}/resolve`, { method: 'POST', json: { action: 'dismiss' } }, (d) => { if (d.items) setVaultItems(d.items); if (d.pendingOffers) setVaultOffers(d.pendingOffers); })}>
-                      {t('fusion.decision.dismiss')}
-                    </Button>
-                  </div>
-                </div>
-              ))}
+                ))}
+              </div>
             </div>
           ) : null}
 
@@ -387,67 +409,90 @@ export function FusionPersonalSettingsPanel() {
             <p className="hi0-fusion-personal-empty">{t('fusion.personal.vault.empty')}</p>
           )}
 
-          <form className="hi0-fusion-personal-fields" onSubmit={(ev) => void handleImportCsv(ev)}>
-            <div className="hi0-fusion-personal-row">
-              <Select label={t('fusion.personal.vault.csvFormat')} options={csvFormatOptions} value={csvFormat} onValueChange={(v) => setCsvFormat(v as WebVaultCsvImportFormat)} />
-              <Switch label={t('fusion.personal.vault.overwrite')} checked={csvOverwrite} onCheckedChange={setCsvOverwrite} />
-            </div>
-            <Textarea label={t('fusion.personal.vault.csvLabel')} placeholder={t('fusion.personal.vault.csvPlaceholder')} value={csvContent} onChange={(ev) => setCsvContent(ev.target.value)} rows={3} />
-            <div className="hi0-fusion-personal-row">
-              <Button size="sm" variant="primary" type="submit" disabled={busy || !csvContent.trim()}>
-                <Upload size={12} aria-hidden="true" /><span>{t('fusion.personal.vault.importCsv')}</span>
-              </Button>
-              {csvReceipt ? (
-                <span className="hi0-fusion-personal-item__meta">
-                  {t('fusion.personal.vault.importReceipt', { imported: String(csvReceipt.importedCount), updated: String(csvReceipt.updatedCount), skipped: String(csvReceipt.skippedCount), errors: String(csvReceipt.errorCount) })}
-                </span>
-              ) : null}
-            </div>
-          </form>
+          <details className="hi0-fusion-disclosure" data-testid="personal-vault-import-disclosure">
+            <summary className="hi0-fusion-disclosure__summary">
+              <ChevronRight size={14} className="hi0-fusion-disclosure__chevron" aria-hidden="true" />
+              <span>{t('fusion.personal.vault.importDisclosure')}</span>
+            </summary>
+            <form className="hi0-fusion-disclosure__body hi0-fusion-personal-fields" onSubmit={(ev) => void handleImportCsv(ev)}>
+              <div className="hi0-fusion-personal-row">
+                <Select label={t('fusion.personal.vault.csvFormat')} options={csvFormatOptions} value={csvFormat} onValueChange={(v) => setCsvFormat(v as WebVaultCsvImportFormat)} />
+                <Switch label={t('fusion.personal.vault.overwrite')} checked={csvOverwrite} onCheckedChange={setCsvOverwrite} />
+              </div>
+              <Textarea label={t('fusion.personal.vault.csvLabel')} placeholder={t('fusion.personal.vault.csvPlaceholder')} value={csvContent} onChange={(ev) => setCsvContent(ev.target.value)} rows={3} />
+              <div className="hi0-fusion-personal-row">
+                <Button size="sm" variant="primary" type="submit" disabled={busy || !csvContent.trim()}>
+                  <Upload size={12} aria-hidden="true" /><span>{t('fusion.personal.vault.importCsv')}</span>
+                </Button>
+                {csvReceipt ? (
+                  <span className="hi0-fusion-personal-item__meta">
+                    {t('fusion.personal.vault.importReceipt', { imported: String(csvReceipt.importedCount), updated: String(csvReceipt.updatedCount), skipped: String(csvReceipt.skippedCount), errors: String(csvReceipt.errorCount) })}
+                  </span>
+                ) : null}
+              </div>
+            </form>
+          </details>
         </section>
+      ) : null}
 
-        <section className="hi0-fusion-personal-card" data-testid="personal-budget-section">
-          <div className="hi0-fusion-personal-card__head">
-            <div>
-              <h3 className="hi0-fusion-personal-card__title"><Wallet size={15} aria-hidden="true" /><span>{t('fusion.personal.budget.title')}</span></h3>
-              <p className="hi0-fusion-personal-card__sub">{t('fusion.personal.budget.subtitle')}</p>
+      {show('budget') ? (
+        <section className="hi0-fusion-personal-section" data-testid="personal-budget-section">
+          <SectionHeader title={t('fusion.personal.budget.title')} subtitle={t('fusion.personal.budget.subtitle')} trailing={refreshBtn} />
+          <div className="hi0-fusion-settings-card hi0-fusion-budget-hero">
+            <div className="hi0-fusion-budget-hero__top">
+              <div>
+                <span className="hi0-fusion-personal-item__meta">{t('fusion.personal.budget.heroLabel')}</span>
+                <div className="hi0-fusion-budget-hero__value">
+                  {t('fusion.personal.budget.heroValue', { spent: formatUsd(budget.monthlySpentUsd), limit: formatUsd(budget.monthlyLimitUsd) })}
+                </div>
+              </div>
+              <Badge>{t('fusion.personal.budget.remaining', { amount: formatUsd(getRemainingMonthlyBudgetUsd(budget)) })}</Badge>
+            </div>
+            <div className="hi0-fusion-progress" role="progressbar" aria-label={t('fusion.personal.budget.heroLabel')} aria-valuenow={monthlyPct} aria-valuemin={0} aria-valuemax={100}>
+              <div className="hi0-fusion-progress__fill" data-tone={budgetTone} style={{ width: `${monthlyPct}%` }} />
+            </div>
+            <div className="hi0-fusion-personal-stats">
+              <div className="hi0-fusion-personal-stat">
+                <span className="hi0-fusion-personal-item__meta">{t('fusion.personal.budget.everydayLabel')}</span>
+                <strong className="hi0-fusion-personal-item__title">{formatUsd(everydaySpentUsd)}</strong>
+              </div>
+              <div className="hi0-fusion-personal-stat">
+                <span className="hi0-fusion-personal-item__meta">{t('fusion.personal.budget.backgroundLabel')}</span>
+                <strong className="hi0-fusion-personal-item__title">{formatUsd(backgroundUsedUsd)} / {formatUsd(budget.proactiveMonthlyLimitUsd)}</strong>
+                <span className="hi0-fusion-personal-item__meta">{t('fusion.personal.budget.remaining', { amount: formatUsd(getRemainingProactiveBudgetUsd(budget)) })}</span>
+              </div>
             </div>
           </div>
-          <div className="hi0-fusion-personal-stats">
-            <div className="hi0-fusion-personal-stat">
-              <span className="hi0-fusion-personal-item__meta">{t('fusion.personal.budget.monthlySpent')}</span>
-              <strong className="hi0-fusion-personal-item__title">{formatUsd(budget.monthlySpentUsd)} / {formatUsd(budget.monthlyLimitUsd)}</strong>
-              <span className="hi0-fusion-personal-item__meta">{t('fusion.personal.budget.remaining', { amount: formatUsd(getRemainingMonthlyBudgetUsd(budget)) })}</span>
-            </div>
-            <div className="hi0-fusion-personal-stat">
-              <span className="hi0-fusion-personal-item__meta">{t('fusion.personal.budget.proactiveSpent')}</span>
-              <strong className="hi0-fusion-personal-item__title">{formatUsd(budget.proactiveSpentUsd + budget.proactiveReservedUsd)} / {formatUsd(budget.proactiveMonthlyLimitUsd)}</strong>
-              <span className="hi0-fusion-personal-item__meta">{t('fusion.personal.budget.remaining', { amount: formatUsd(getRemainingProactiveBudgetUsd(budget)) })}</span>
-            </div>
-          </div>
-          <form className="hi0-fusion-personal-fields" onSubmit={(ev) => void handleSaveBudget(ev)}>
+
+          <form className="hi0-fusion-settings-card hi0-fusion-personal-fields" onSubmit={(ev) => void handleSaveBudget(ev)}>
             <div className="hi0-fusion-personal-row">
               <Input label={t('fusion.personal.budget.monthlyLimit')} type="number" min="0" step="1" value={monthlyInput} onChange={(ev) => setMonthlyInput(ev.target.value)} />
               <Input label={t('fusion.personal.budget.taskCheckpoint')} type="number" min="0" step="0.5" value={taskInput} onChange={(ev) => setTaskInput(ev.target.value)} />
               <Input label={t('fusion.personal.budget.proactiveLimit')} type="number" min="0" step="0.5" value={proactiveInput} onChange={(ev) => setProactiveInput(ev.target.value)} />
             </div>
-            <Button size="sm" variant="primary" type="submit" disabled={busy}>{t('fusion.personal.budget.save')}</Button>
+            <div><Button size="sm" variant="primary" type="submit" disabled={busy}>{t('fusion.personal.budget.save')}</Button></div>
           </form>
         </section>
+      ) : null}
 
-        <section className="hi0-fusion-personal-card" data-testid="personal-watchers-section">
-          <div className="hi0-fusion-personal-card__head">
-            <div>
-              <h3 className="hi0-fusion-personal-card__title"><BellOff size={15} aria-hidden="true" /><span>{t('fusion.personal.watchers.title')}</span></h3>
-              <p className="hi0-fusion-personal-card__sub">{t('fusion.personal.watchers.windowSummary', { start: formatHour(parseHourOrFallback(dndStartHour, 22)), end: formatHour(parseHourOrFallback(dndEndHour, 8)) })}</p>
+      {show('notifications') ? (
+        <section className="hi0-fusion-personal-section" data-testid="personal-watchers-section">
+          <SectionHeader
+            title={t('fusion.personal.watchers.title')}
+            subtitle={t('fusion.personal.watchers.windowSummary', {
+              start: formatHour(parseHourOrFallback(dndStartHour, 22)),
+              end: formatHour(parseHourOrFallback(dndEndHour, 8)),
+            })}
+            trailing={<><Badge>{dndActive ? t('fusion.personal.watchers.dndNow') : t('fusion.personal.watchers.awakeNow')}</Badge>{refreshBtn}</>}
+          />
+          <form className="hi0-fusion-settings-card hi0-fusion-personal-fields" onSubmit={(ev) => void handleSaveDnd(ev)}>
+            <div className="hi0-fusion-settings-row">
+              <span className="hi0-fusion-settings-row__title">{t('fusion.personal.watchers.dndEnabled')}</span>
+              <Switch aria-label={t('fusion.personal.watchers.dndEnabled')} checked={dndEnabled} onCheckedChange={setDndEnabled} />
             </div>
-            <Badge>{dndActive ? t('fusion.personal.watchers.dndNow') : t('fusion.personal.watchers.awakeNow')}</Badge>
-          </div>
-          <form className="hi0-fusion-personal-fields" onSubmit={(ev) => void handleSaveDnd(ev)}>
-            <Switch label={t('fusion.personal.watchers.dndEnabled')} checked={dndEnabled} onCheckedChange={setDndEnabled} />
             <div className="hi0-fusion-personal-row">
-              <Input label={t('fusion.personal.watchers.startHour')} type="number" min="0" max="23" value={dndStartHour} onChange={(ev) => setDndStartHour(ev.target.value)} />
-              <Input label={t('fusion.personal.watchers.endHour')} type="number" min="0" max="23" value={dndEndHour} onChange={(ev) => setDndEndHour(ev.target.value)} />
+              <Select label={t('fusion.personal.watchers.startHour')} options={HOUR_OPTIONS} value={String(parseHourOrFallback(dndStartHour, 22))} onValueChange={setDndStartHour} />
+              <Select label={t('fusion.personal.watchers.endHour')} options={HOUR_OPTIONS} value={String(parseHourOrFallback(dndEndHour, 8))} onValueChange={setDndEndHour} />
               <Input label={t('fusion.personal.watchers.timezone')} placeholder="UTC" value={dndTimezone} onChange={(ev) => setDndTimezone(ev.target.value)} />
             </div>
             <div className="hi0-fusion-personal-row">
@@ -457,22 +502,26 @@ export function FusionPersonalSettingsPanel() {
               </Button>
             </div>
           </form>
-          {watchers.length > 0 ? (
-            <div className="hi0-fusion-personal-list">
-              {watchers.map((w) => (
-                <div key={w.id} className="hi0-fusion-personal-item">
-                  <div className="hi0-fusion-personal-item__main">
-                    <span className="hi0-fusion-personal-item__title">{w.name} <Badge>{w.sleeping ? t('fusion.personal.watchers.sleeping') : w.cron}</Badge></span>
-                    <span className="hi0-fusion-personal-item__meta">{t('fusion.personal.watchers.stats', { runs: String(w.runCount), wakes: String(w.llmWakeCount) })}</span>
+
+          <div className="hi0-fusion-settings-card">
+            <h3 className="hi0-fusion-settings-card__label">{t('fusion.personal.watchers.listTitle')}</h3>
+            {watchers.length > 0 ? (
+              <div className="hi0-fusion-personal-list">
+                {watchers.map((w) => (
+                  <div key={w.id} className="hi0-fusion-personal-item">
+                    <div className="hi0-fusion-personal-item__main">
+                      <span className="hi0-fusion-personal-item__title">{w.name} <Badge>{w.sleeping ? t('fusion.personal.watchers.sleeping') : w.cron}</Badge></span>
+                      <span className="hi0-fusion-personal-item__meta">{t('fusion.personal.watchers.stats', { runs: String(w.runCount), wakes: String(w.llmWakeCount) })}</span>
+                    </div>
                   </div>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <p className="hi0-fusion-personal-empty">{t('fusion.personal.watchers.empty')}</p>
-          )}
+                ))}
+              </div>
+            ) : (
+              <p className="hi0-fusion-personal-empty">{t('fusion.personal.watchers.empty')}</p>
+            )}
+          </div>
         </section>
-      </div>
+      ) : null}
     </div>
   );
 }
