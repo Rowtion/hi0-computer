@@ -1569,3 +1569,22 @@ test('validateGeminiApiKey maps both TimeoutError and AbortError to the timeout 
     }
   }
 });
+
+test('GeminiKeyVault catches windows-dpapi backoff retry rejections and advances backoff', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-gemini-dpapi-retry-'));
+  const dataDir = join(root, 'data'), helperPath = join(root, 'helper.mjs'), countPath = join(root, 'count.log');
+  new GeminiKeyVault({ baseDataDir: dataDir }).setKey('AIzaSyLegacyDpapiRetrySecret12345');
+  writeFileSync(join(dataDir, 'vault', 'gemini-key.master.key'), 'hi0-dpapi-v1:AAAA\n', 'utf8');
+  writeFileSync(helperPath, `#!/usr/bin/env node\nimport { appendFileSync, readFileSync } from 'node:fs';\nappendFileSync(${JSON.stringify(countPath)}, 'g\\n');\nprocess.exit(readFileSync(${JSON.stringify(countPath)}, 'utf8').trim().split('\\n').length === 1 ? 1 : 2);\n`, 'utf8'); chmodSync(helperPath, 0o755);
+  const unhandled: unknown[] = [], onUnhandled = (err: unknown) => { unhandled.push(err); }; process.on('unhandledRejection', onUnhandled);
+  try {
+    const readCount = () => { try { return readFileSync(countPath, 'utf8').trim().split('\n').filter(Boolean).length; } catch { return 0; } };
+    const vault = new GeminiKeyVault({ baseDataDir: dataDir, nativeHelperPath: helperPath, nativeBackend: 'windows-dpapi', failureBackoffBaseMs: 60, failureBackoffMaxMs: 240, vaultProtection: { platform: 'win32', env: { SystemRoot: 'C:\\Windows' }, execFile: ((f: string, _a: unknown, _o: unknown, cb: (e: null, o: string, s: string) => void) => cb(null, String(f).toLowerCase().includes('whoami') ? 'u\tS-1-5-21-1-2-3' : '', '')) as never, dpapiUnprotect: () => { throw new Error('CryptUnprotectData failed'); } } });
+    assert.equal(vault.getKey(), null); assert.equal(vault.isLoaded(), false); assert.equal(readCount(), 1);
+    await new Promise((r) => setTimeout(r, 80)); assert.equal(vault.getKey(), null);
+    for (let i = 0; i < 40 && readCount() < 2; i++) await new Promise((r) => setTimeout(r, 10));
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(unhandled.length, 0); assert.equal(vault.isLoaded(), false); assert.equal(readCount(), 2);
+    for (let i = 0; i < 5; i++) assert.equal(vault.getKey(), null); assert.equal(readCount(), 2);
+  } finally { process.off('unhandledRejection', onUnhandled); rmSync(root, { recursive: true, force: true }); }
+});

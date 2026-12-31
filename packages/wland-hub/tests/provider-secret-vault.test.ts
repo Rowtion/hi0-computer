@@ -1144,3 +1144,176 @@ test('Live Voice WebSocket emits gemini_api_key_required and closes with 4400 wh
   }
 });
 
+test('ProviderSecretVault catches windows-dpapi backoff retry rejections, advances backoff, and skips stale backoff after concurrent write', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-provider-dpapi-retry-'));
+  const dataDir = join(root, 'data');
+  const helperPath = join(root, 'dpapi-retry-helper.mjs');
+  const statePath = join(root, 'state.json');
+  const countPath = join(root, 'count.log');
+
+  // Seed legacy encrypted envelope and replace master key with a DPAPI-sealed marker
+  const seedVault = new ProviderSecretVault({ baseDataDir: dataDir });
+  seedVault.setApiKey('openai', 'sk-legacy-dpapi-retry-secret-12345');
+  writeFileSync(
+    join(dataDir, 'vault', 'provider-secrets.master.key'),
+    'hi0-dpapi-v1:AAAA\n',
+    'utf8',
+  );
+
+  writeFileSync(statePath, JSON.stringify({ mode: 'fail', delayMs: 0 }), 'utf8');
+  writeFileSync(
+    helperPath,
+    `#!/usr/bin/env node
+import { appendFileSync, readFileSync } from 'node:fs';
+const state = JSON.parse(readFileSync(${JSON.stringify(statePath)}, 'utf8'));
+const action = process.argv[3];
+if (action === 'get') {
+  appendFileSync(${JSON.stringify(countPath)}, 'get\\n');
+  setTimeout(() => {
+    if (state.mode === 'not-found') process.exit(2);
+    if (state.mode === 'found') {
+      process.stdout.write(JSON.stringify({ apiKeys: { openai: state.secret }, oauth: {} }));
+      process.exit(0);
+    }
+    process.exit(1);
+  }, state.delayMs || 0);
+} else if (action === 'set') {
+  readFileSync(0, 'utf8');
+  process.exit(0);
+} else {
+  process.exit(0);
+}
+`,
+    'utf8',
+  );
+  chmodSync(helperPath, 0o755);
+
+  const readCount = (): number => {
+    try {
+      return readFileSync(countPath, 'utf8').trim().split('\n').filter(Boolean).length;
+    } catch {
+      return 0;
+    }
+  };
+
+  const failingVaultProtection = {
+    platform: 'win32' as const,
+    env: { SystemRoot: 'C:\\Windows' },
+    execFile: ((
+      file: string,
+      _args: unknown,
+      _opts: unknown,
+      cb: (err: Error | null, stdout: string, stderr: string) => void,
+    ) => {
+      const stdout = String(file).toLowerCase().includes('whoami')
+        ? 'hi0-user\tS-1-5-21-1-2-3'
+        : '';
+      cb(null, stdout, '');
+    }) as never,
+    dpapiUnprotect: () => {
+      throw new Error('CryptUnprotectData failed (error 13)');
+    },
+  };
+
+  const unhandled: unknown[] = [];
+  const onUnhandled = (err: unknown) => {
+    unhandled.push(err);
+  };
+  process.on('unhandledRejection', onUnhandled);
+
+  try {
+    const vault = new ProviderSecretVault({
+      baseDataDir: dataDir,
+      nativeHelperPath: helperPath,
+      nativeBackend: 'windows-dpapi',
+      failureBackoffBaseMs: 60,
+      failureBackoffMaxMs: 240,
+      vaultProtection: failingVaultProtection,
+    });
+
+    // 1. Initial transient failure arms first backoff window (60ms)
+    assert.equal(vault.getApiKey('openai'), null);
+    assert.equal(vault.isLoaded(), false);
+    assert.equal(readCount(), 1);
+
+    // 2. After backoff expires, helper returns not-found (exit 2) and dpapiUnprotect throws
+    //    WindowsVaultProtectionError inside readFromEnvelopeAsync().
+    writeFileSync(statePath, JSON.stringify({ mode: 'not-found', delayMs: 0 }), 'utf8');
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(vault.getApiKey('openai'), null);
+
+    for (let i = 0; i < 40 && readCount() < 2; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(unhandled.length, 0, 'retry rejection must be caught without unhandledRejection');
+    assert.equal(vault.isLoaded(), false, 'vault must remain unloaded after retry failure');
+    assert.equal(readCount(), 2);
+
+    // 3. Immediate retries must be suppressed because backoff advanced to 120ms
+    for (let i = 0; i < 5; i++) {
+      assert.equal(vault.getApiKey('openai'), null);
+    }
+    assert.equal(readCount(), 2, 'immediate retries must be suppressed until next backoff window');
+
+    // 4. After second backoff window expires (120ms), retry runs again and still advances backoff
+    await new Promise((r) => setTimeout(r, 130));
+    assert.equal(vault.getApiKey('openai'), null);
+    for (let i = 0; i < 40 && readCount() < 3; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(unhandled.length, 0);
+    assert.equal(vault.isLoaded(), false);
+    assert.equal(readCount(), 3);
+    assert.equal(vault.getApiKey('openai'), null);
+    assert.equal(readCount(), 3, 'third failure must suppress immediate retries with 240ms backoff');
+
+    // 5. Concurrent mutation incrementing stateGeneration while retry is in flight skips stale backoff
+    const raceDir = join(root, 'race-data');
+    const raceSeed = new ProviderSecretVault({ baseDataDir: raceDir });
+    raceSeed.setApiKey('openai', 'sk-legacy-race-secret-12345');
+    writeFileSync(
+      join(raceDir, 'vault', 'provider-secrets.master.key'),
+      'hi0-dpapi-v1:AAAA\n',
+      'utf8',
+    );
+    writeFileSync(statePath, JSON.stringify({ mode: 'fail', delayMs: 0 }), 'utf8');
+    const raceVault = new ProviderSecretVault({
+      baseDataDir: raceDir,
+      nativeHelperPath: helperPath,
+      nativeBackend: 'windows-dpapi',
+      failureBackoffBaseMs: 40,
+      failureBackoffMaxMs: 200,
+      vaultProtection: failingVaultProtection,
+    });
+    assert.equal(raceVault.getApiKey('openai'), null);
+    assert.equal(raceVault.isLoaded(), false);
+
+    // Trigger slow failing retry, then mutate via setApiKey (requires helper returning found/not-found for sync read)
+    writeFileSync(statePath, JSON.stringify({ mode: 'not-found', delayMs: 80 }), 'utf8');
+    await new Promise((r) => setTimeout(r, 55));
+    assert.equal(raceVault.getApiKey('openai'), null);
+
+    // Switch helper to fast found for the synchronous mutation read while background retry is still in flight
+    writeFileSync(
+      statePath,
+      JSON.stringify({ mode: 'found', delayMs: 0, secret: 'sk-existing-before-write' }),
+      'utf8',
+    );
+    raceVault.setApiKey('openai', 'sk-written-during-retry-9999');
+    assert.equal(raceVault.isLoaded(), true);
+    assert.equal(raceVault.getApiKey('openai'), 'sk-written-during-retry-9999');
+
+    // Wait for the stale background retry to reject and verify no unhandledRejection or state corruption
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(unhandled.length, 0);
+    assert.equal(raceVault.isLoaded(), true);
+    assert.equal(raceVault.getApiKey('openai'), 'sk-written-during-retry-9999');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+

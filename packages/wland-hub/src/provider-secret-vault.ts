@@ -775,7 +775,14 @@ export class ProviderSecretVault {
           if (Date.now() < this.nextRetryAtMs) {
             return;
           }
-          void this.refreshAsync();
+          const generation = this.stateGeneration;
+          void this.refreshAsync().catch((err) => {
+            if (this.loaded || generation !== this.stateGeneration) {
+              return;
+            }
+            this.logVaultDiagnostic('read', err);
+            this.recordReadFailure();
+          });
           return;
         }
       }
