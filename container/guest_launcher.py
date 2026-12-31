@@ -41,7 +41,11 @@ from hi0_guest.http_lite import (
 from hi0_guest.http_lite import (
     read_token_file_no_symlink as _read_token_file_no_symlink,  # noqa: F401
 )
-from hi0_guest.sys_utils import probe_unix_socket
+from hi0_guest.sys_utils import (
+    ELECTRON_BASE_FLAGS,
+    get_electron_auto_flags,
+    probe_unix_socket,
+)
 
 WAYLAND_PROBE_TIMEOUT_SEC = 0.25
 MAX_CLIPBOARD_TEXT_BYTES = 1024 * 1024  # 1 MiB UTF-8 text clipboard cap
@@ -85,13 +89,7 @@ ELECTRON_MARKERS = (
     "libffmpeg.so",
     "snapshot_blob.bin",
 )
-ELECTRON_AUTO_FLAGS: tuple[str, ...] = (
-    "--ozone-platform=wayland",
-    "--enable-features=UseOzonePlatform",
-    "--no-sandbox",
-    "--disable-gpu-sandbox",
-    "--disable-dev-shm-usage",
-)
+ELECTRON_AUTO_FLAGS: tuple[str, ...] = ELECTRON_BASE_FLAGS
 
 BUILTIN_APPS: tuple[dict, ...] = (
     {
@@ -1335,7 +1333,7 @@ def build_app_cmd(
             existing_args = list(exec_cmd[prefix_len:])
             present = set(existing_args) | set(extra)
             injected: list[str] = list(existing_args)
-            for flag in ELECTRON_AUTO_FLAGS:
+            for flag in get_electron_auto_flags():
                 if flag.startswith("--enable-features=") or flag not in present:
                     injected.append(flag)
             has_extra_features = any(
@@ -1360,15 +1358,9 @@ def _build_direct_launch_cmd(abs_path: str, clean_args: list[str]) -> list[str]:
         return [abs_path, "--no-sandbox", *clean_args]
     parent = os.path.dirname(abs_path)
     if any(os.path.exists(os.path.join(parent, m)) for m in ELECTRON_MARKERS):
-        return [
-            abs_path,
-            "--no-sandbox",
-            "--ozone-platform=wayland",
-            "--enable-features=UseOzonePlatform",
-            "--disable-gpu-sandbox",
-            "--disable-dev-shm-usage",
-            *clean_args,
-        ]
+        present = set(clean_args)
+        flags = [f for f in get_electron_auto_flags() if f not in present]
+        return [abs_path, *flags, *clean_args]
     return [abs_path, *clean_args]
 
 

@@ -18,6 +18,16 @@ import tempfile
 import zipfile
 import zlib
 
+_SELF_DIR = os.path.dirname(os.path.realpath(__file__))
+if _SELF_DIR not in sys.path:
+    sys.path.insert(0, _SELF_DIR)
+
+from hi0_guest.sys_utils import (
+    DISABLE_DEV_SHM_USAGE_FLAG,
+    ELECTRON_BASE_FLAGS,
+    build_electron_shm_wrapper_lines,
+)
+
 USER_APPS_ROOT = os.environ.get("HI0_USER_APPS_DIR", "/opt/hi0-apps/user")
 
 
@@ -75,13 +85,7 @@ WAYLAND_WRAPPER_ENV = (
     'export ELECTRON_OZONE_PLATFORM_HINT="${ELECTRON_OZONE_PLATFORM_HINT:-wayland}" MOZ_ENABLE_WAYLAND="${MOZ_ENABLE_WAYLAND:-1}"',
     'export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-wayland}" SAL_USE_VCLPLUGIN="${SAL_USE_VCLPLUGIN:-gtk3}" APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"',
 )
-ELECTRON_FLAGS = (
-    "--no-sandbox",
-    "--ozone-platform=wayland",
-    "--enable-features=UseOzonePlatform",
-    "--disable-gpu-sandbox",
-    "--disable-dev-shm-usage",
-)
+ELECTRON_FLAGS = ELECTRON_BASE_FLAGS
 
 
 def _paths(root: str | None = None) -> dict[str, str]:
@@ -324,12 +328,18 @@ def write_wrapper_script(
         cmd.extend(f for f in ELECTRON_FLAGS if f not in cmd)
     elif appimage and "--no-sandbox" not in cmd:
         cmd.append("--no-sandbox")
+    quoted_cmd = " ".join(shlex.quote(t) for t in cmd)
+    exec_lines = (
+        build_electron_shm_wrapper_lines(quoted_cmd)
+        if electron and DISABLE_DEV_SHM_USAGE_FLAG not in cmd
+        else [f'exec {quoted_cmd} "$@"']
+    )
     lines = [
         "#!/usr/bin/env bash",
         "set -euo pipefail",
         *WAYLAND_WRAPPER_ENV,
         *([f"cd {shlex.quote(cwd)}"] if cwd else []),
-        f'exec {" ".join(shlex.quote(t) for t in cmd)} "$@"',
+        *exec_lines,
     ]
     _atomic_write_text(wrapper_path, "\n".join(lines) + "\n", 0o755)
 

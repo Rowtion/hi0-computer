@@ -105,6 +105,86 @@ class SysUtilsTests(unittest.TestCase):
             srv.close()
             t.join(timeout=1.0)
 
+    def test_needs_disable_dev_shm_usage_thresholds_fallbacks_and_overrides(
+        self,
+    ) -> None:
+        shm_dir = os.path.join(self.tmp.name, "shm")
+        os.makedirs(shm_dir)
+
+        class _FakeStatVfs:
+            def __init__(self, total_bytes: int, frsize: int = 4096) -> None:
+                self.f_frsize = frsize
+                self.f_bsize = frsize
+                self.f_blocks = total_bytes // frsize
+
+        base_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k != sys_utils.DISABLE_DEV_SHM_USAGE_ENV
+        }
+        self.assertNotIn(
+            sys_utils.DISABLE_DEV_SHM_USAGE_FLAG, sys_utils.ELECTRON_BASE_FLAGS
+        )
+
+        with mock.patch.dict(os.environ, base_env, clear=True):
+            # 512 MiB and exact 256 MiB boundary omit --disable-dev-shm-usage
+            for size_bytes in (512 * 1024 * 1024, 256 * 1024 * 1024):
+                with mock.patch.object(
+                    os, "statvfs", return_value=_FakeStatVfs(size_bytes)
+                ):
+                    self.assertFalse(sys_utils.needs_disable_dev_shm_usage(shm_dir))
+                    self.assertNotIn(
+                        sys_utils.DISABLE_DEV_SHM_USAGE_FLAG,
+                        sys_utils.get_electron_auto_flags(shm_dir),
+                    )
+
+            # Below 256 MiB (e.g. 256 MiB - 4 KiB or 64 MiB) injects the flag
+            for size_bytes in (256 * 1024 * 1024 - 4096, 64 * 1024 * 1024):
+                with mock.patch.object(
+                    os, "statvfs", return_value=_FakeStatVfs(size_bytes)
+                ):
+                    self.assertTrue(sys_utils.needs_disable_dev_shm_usage(shm_dir))
+                    self.assertIn(
+                        sys_utils.DISABLE_DEV_SHM_USAGE_FLAG,
+                        sys_utils.get_electron_auto_flags(shm_dir),
+                    )
+
+            # Missing path, unwritable dir, and statvfs OSError fall back safely
+            self.assertTrue(
+                sys_utils.needs_disable_dev_shm_usage(
+                    os.path.join(self.tmp.name, "missing-shm")
+                )
+            )
+            with mock.patch.object(os, "access", return_value=False):
+                self.assertTrue(sys_utils.needs_disable_dev_shm_usage(shm_dir))
+            with mock.patch.object(os, "statvfs", side_effect=OSError("statvfs fail")):
+                self.assertTrue(sys_utils.needs_disable_dev_shm_usage(shm_dir))
+
+        # HI0_DISABLE_DEV_SHM_USAGE=1 forces flag on even with 512 MiB
+        with (
+            mock.patch.dict(
+                os.environ,
+                {**base_env, sys_utils.DISABLE_DEV_SHM_USAGE_ENV: "1"},
+                clear=True,
+            ),
+            mock.patch.object(
+                os, "statvfs", return_value=_FakeStatVfs(512 * 1024 * 1024)
+            ),
+        ):
+            self.assertTrue(sys_utils.needs_disable_dev_shm_usage(shm_dir))
+
+        # HI0_DISABLE_DEV_SHM_USAGE=0 forces flag off even when shm is missing
+        with mock.patch.dict(
+            os.environ,
+            {**base_env, sys_utils.DISABLE_DEV_SHM_USAGE_ENV: "0"},
+            clear=True,
+        ):
+            self.assertFalse(
+                sys_utils.needs_disable_dev_shm_usage(
+                    os.path.join(self.tmp.name, "missing-shm")
+                )
+            )
+
     def test_cold_import_excludes_heavy_stdlib_modules(self) -> None:
         code = (
             "import sys\n"

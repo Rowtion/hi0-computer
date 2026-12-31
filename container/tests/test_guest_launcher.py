@@ -1166,16 +1166,33 @@ StartupWMClass=Code
 """
             )
 
-        cmd = guest_launcher.build_app_cmd("code", ["/workspace/demo.py"])
-        self.assertEqual(cmd[0], code_shim)
-        self.assertIn("--ozone-platform=wayland", cmd)
-        self.assertIn("--no-sandbox", cmd)
-        self.assertIn("--disable-gpu-sandbox", cmd)
-        self.assertIn("--disable-dev-shm-usage", cmd)
-        self.assertIn(
-            "--enable-features=WaylandWindowDecorations,UseOzonePlatform", cmd
-        )
-        self.assertEqual(cmd[-1], "/workspace/demo.py")
+        base_flags = guest_launcher.ELECTRON_AUTO_FLAGS
+        with mock.patch.object(
+            guest_launcher, "get_electron_auto_flags", return_value=base_flags
+        ):
+            cmd = guest_launcher.build_app_cmd("code", ["/workspace/demo.py"])
+            self.assertEqual(cmd[0], code_shim)
+            for flag in (
+                "--ozone-platform=wayland",
+                "--no-sandbox",
+                "--disable-gpu-sandbox",
+                "--enable-features=WaylandWindowDecorations,UseOzonePlatform",
+            ):
+                self.assertIn(flag, cmd)
+            self.assertNotIn("--disable-dev-shm-usage", cmd)
+            self.assertEqual(cmd[-1], "/workspace/demo.py")
+            self.assertIn(
+                "--disable-dev-shm-usage",
+                guest_launcher.build_app_cmd("code", ["--disable-dev-shm-usage"]),
+            )
+        low_flags = (*base_flags, "--disable-dev-shm-usage")
+        with mock.patch.object(
+            guest_launcher, "get_electron_auto_flags", return_value=low_flags
+        ):
+            self.assertIn(
+                "--disable-dev-shm-usage",
+                guest_launcher.build_app_cmd("code", ["/workspace/demo.py"]),
+            )
 
         # Non-Electron .desktop app MUST NOT receive Electron flags
         plain_bin = os.path.join(self.tmp.name, "plain-gtk-app")

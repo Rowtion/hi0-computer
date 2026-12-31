@@ -582,6 +582,211 @@ class Hi0AppSlimRegistrarTests(unittest.TestCase):
                 self.assertEqual(buf_out.getvalue(), "")
                 self.assertIn("permission denied", buf_err.getvalue())
 
+    def test_direct_launch_cmd_gates_dev_shm_flag_and_preserves_explicit_flag(
+        self,
+    ) -> None:
+        from hi0_guest import sys_utils
+
+        self.assertEqual(hi0_app.ELECTRON_FLAGS, guest_launcher.ELECTRON_AUTO_FLAGS)
+        self.assertNotIn("--disable-dev-shm-usage", hi0_app.ELECTRON_FLAGS)
+
+        class _FakeStatVfs:
+            def __init__(self, total_bytes: int) -> None:
+                self.f_frsize = 4096
+                self.f_bsize = 4096
+                self.f_blocks = total_bytes // 4096
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_bin = os.path.join(tmp, "demo-electron")
+            with open(app_bin, "wb") as f:
+                f.write(b"\x7fELF" + b"\x00" * 32)
+            with open(os.path.join(tmp, "resources.pak"), "wb") as f:
+                f.write(b"pak")
+
+            base_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k != sys_utils.DISABLE_DEV_SHM_USAGE_ENV
+            }
+            with (
+                mock.patch.dict(os.environ, base_env, clear=True),
+                mock.patch.object(os.path, "isdir", return_value=True),
+                mock.patch.object(os, "access", return_value=True),
+            ):
+                # 512 MiB /dev/shm omits --disable-dev-shm-usage
+                with mock.patch.object(
+                    os, "statvfs", return_value=_FakeStatVfs(512 * 1024 * 1024)
+                ):
+                    cmd_512 = guest_launcher._build_direct_launch_cmd(
+                        app_bin, ["/workspace/a.txt"]
+                    )
+                    self.assertNotIn("--disable-dev-shm-usage", cmd_512)
+                    self.assertIn("--ozone-platform=wayland", cmd_512)
+                    self.assertIn("--no-sandbox", cmd_512)
+                    # Explicit caller flag is preserved
+                    cmd_explicit = guest_launcher._build_direct_launch_cmd(
+                        app_bin, ["--disable-dev-shm-usage", "/workspace/a.txt"]
+                    )
+                    self.assertEqual(cmd_explicit.count("--disable-dev-shm-usage"), 1)
+
+                # 64 MiB /dev/shm injects --disable-dev-shm-usage
+                with mock.patch.object(
+                    os, "statvfs", return_value=_FakeStatVfs(64 * 1024 * 1024)
+                ):
+                    cmd_64 = guest_launcher._build_direct_launch_cmd(
+                        app_bin, ["/workspace/a.txt"]
+                    )
+                    self.assertIn("--disable-dev-shm-usage", cmd_64)
+                    # Explicit caller flag is not duplicated
+                    cmd_64_explicit = guest_launcher._build_direct_launch_cmd(
+                        app_bin, ["--disable-dev-shm-usage"]
+                    )
+                    self.assertEqual(
+                        cmd_64_explicit.count("--disable-dev-shm-usage"), 1
+                    )
+
+                # Unreadable /dev/shm falls back to injecting --disable-dev-shm-usage
+                with mock.patch.object(
+                    os, "statvfs", side_effect=OSError("permission denied")
+                ):
+                    cmd_err = guest_launcher._build_direct_launch_cmd(app_bin, [])
+                    self.assertIn("--disable-dev-shm-usage", cmd_err)
+
+            # Env overrides force flag on (=1) or off (=0) regardless of /dev/shm
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {**base_env, sys_utils.DISABLE_DEV_SHM_USAGE_ENV: "1"},
+                    clear=True,
+                ),
+                mock.patch.object(os.path, "isdir", return_value=True),
+                mock.patch.object(os, "access", return_value=True),
+                mock.patch.object(
+                    os, "statvfs", return_value=_FakeStatVfs(512 * 1024 * 1024)
+                ),
+            ):
+                self.assertIn(
+                    "--disable-dev-shm-usage",
+                    guest_launcher._build_direct_launch_cmd(app_bin, []),
+                )
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {**base_env, sys_utils.DISABLE_DEV_SHM_USAGE_ENV: "0"},
+                    clear=True,
+                ),
+                mock.patch.object(os, "statvfs", side_effect=OSError("missing")),
+            ):
+                self.assertNotIn(
+                    "--disable-dev-shm-usage",
+                    guest_launcher._build_direct_launch_cmd(app_bin, []),
+                )
+
+    def test_electron_wrapper_script_gates_dev_shm_at_runtime(self) -> None:
+        if not (os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK | os.X_OK)):
+            self.skipTest("/dev/shm is not a writable directory on this host")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "echo-args.sh")
+            with open(target, "w", encoding="utf-8") as f:
+                f.write('#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n')
+            os.chmod(target, 0o755)
+
+            wrapper = os.path.join(tmp, "demo-electron-wrapper")
+            hi0_app.write_wrapper_script(wrapper, [target], electron=True)
+
+            # Generated wrapper must be valid bash syntax
+            subprocess.run(["bash", "-n", wrapper], check=True)
+
+            fake_bin = os.path.join(tmp, "fake-bin")
+            os.makedirs(fake_bin)
+            fake_df = os.path.join(fake_bin, "df")
+
+            def _run_wrapper(
+                df_script: str,
+                *,
+                extra_args: list[str] | None = None,
+                override: str | None = None,
+                wrapper_path: str = wrapper,
+            ) -> list[str]:
+                with open(fake_df, "w", encoding="utf-8") as f:
+                    f.write("#!/usr/bin/env bash\n" + df_script + "\n")
+                os.chmod(fake_df, 0o755)
+                env = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if k != "HI0_DISABLE_DEV_SHM_USAGE"
+                }
+                env["PATH"] = f"{fake_bin}:{env.get('PATH', '/usr/bin:/bin')}"
+                if override is not None:
+                    env["HI0_DISABLE_DEV_SHM_USAGE"] = override
+                res = subprocess.run(
+                    [wrapper_path, *(extra_args or [])],
+                    env=env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                )
+                return [line for line in res.stdout.splitlines() if line]
+
+            df_512m = (
+                'printf "Filesystem 1024-blocks Used Available Capacity Mounted on\\n'
+                'tmpfs 524288 0 524288 0%% /dev/shm\\n"'
+            )
+            df_64m = (
+                'printf "Filesystem 1024-blocks Used Available Capacity Mounted on\\n'
+                'tmpfs 65536 0 65536 0%% /dev/shm\\n"'
+            )
+            df_fail = "exit 1"
+
+            # 512 MiB omits --disable-dev-shm-usage
+            args_512 = _run_wrapper(df_512m, extra_args=["/workspace/file.txt"])
+            self.assertNotIn("--disable-dev-shm-usage", args_512)
+            self.assertIn("--ozone-platform=wayland", args_512)
+            self.assertEqual(args_512[-1], "/workspace/file.txt")
+
+            # 64 MiB and failing df inject --disable-dev-shm-usage
+            args_64 = _run_wrapper(df_64m, extra_args=["/workspace/file.txt"])
+            self.assertIn("--disable-dev-shm-usage", args_64)
+            self.assertEqual(args_64[-1], "/workspace/file.txt")
+
+            args_fail = _run_wrapper(df_fail)
+            self.assertIn("--disable-dev-shm-usage", args_fail)
+
+            # Env overrides force flag on (=1) or off (=0)
+            self.assertIn(
+                "--disable-dev-shm-usage", _run_wrapper(df_512m, override="1")
+            )
+            self.assertNotIn(
+                "--disable-dev-shm-usage", _run_wrapper(df_64m, override="0")
+            )
+            self.assertNotIn(
+                "--disable-dev-shm-usage", _run_wrapper(df_fail, override="0")
+            )
+
+            # Explicit caller-supplied flag in runtime args is preserved without duplication
+            args_explicit_512 = _run_wrapper(
+                df_512m, extra_args=["--disable-dev-shm-usage"], override="0"
+            )
+            self.assertEqual(args_explicit_512.count("--disable-dev-shm-usage"), 1)
+            args_explicit_64 = _run_wrapper(
+                df_64m, extra_args=["--disable-dev-shm-usage"]
+            )
+            self.assertEqual(args_explicit_64.count("--disable-dev-shm-usage"), 1)
+
+            # Explicit flag in exec_cmd is preserved unconditionally
+            explicit_wrapper = os.path.join(tmp, "explicit-wrapper")
+            hi0_app.write_wrapper_script(
+                explicit_wrapper,
+                [target, "--disable-dev-shm-usage"],
+                electron=True,
+            )
+            args_baked = _run_wrapper(
+                df_512m, override="0", wrapper_path=explicit_wrapper
+            )
+            self.assertEqual(args_baked.count("--disable-dev-shm-usage"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
