@@ -3860,17 +3860,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
           this.lastSessionCreatedWithBootstrapMode
         ) {
           if (!isNonRetryableErrorMessage(safeErr)) {
-            this.pendingBootstrapExitSwap = true;
-            this.bootstrapExitRetryCount += 1;
-            if (this.bootstrapExitRetryCount <= 1) {
-              this.bootstrapExitNextRetryAt = 0;
-            } else {
-              const delayMs = Math.min(
-                BOOTSTRAP_EXIT_RETRY_MAX_DELAY_MS,
-                BOOTSTRAP_EXIT_RETRY_BASE_DELAY_MS * 2 ** (this.bootstrapExitRetryCount - 2),
-              );
-              this.bootstrapExitNextRetryAt = Date.now() + delayMs;
-            }
+            this.scheduleBootstrapExitRetry();
           }
         }
 
@@ -3895,6 +3885,20 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
         }
         return;
       }
+    }
+  }
+
+  private scheduleBootstrapExitRetry(): void {
+    this.pendingBootstrapExitSwap = true;
+    this.bootstrapExitRetryCount += 1;
+    if (this.bootstrapExitRetryCount <= 1) {
+      this.bootstrapExitNextRetryAt = 0;
+    } else {
+      const delayMs = Math.min(
+        BOOTSTRAP_EXIT_RETRY_MAX_DELAY_MS,
+        BOOTSTRAP_EXIT_RETRY_BASE_DELAY_MS * 2 ** (this.bootstrapExitRetryCount - 2),
+      );
+      this.bootstrapExitNextRetryAt = Date.now() + delayMs;
     }
   }
 
@@ -3934,9 +3938,17 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
 
     this.bootstrapExitSwapInFlight = true;
     this.silentRefreshInFlight = true;
-    this.pendingBootstrapExitSwap = false;
     try {
-      return await this.performMakeBeforeBreakWebSocketSwap('Bootstrap mode exited');
+      const swapped = await this.performMakeBeforeBreakWebSocketSwap('Bootstrap mode exited');
+      if (
+        !swapped &&
+        !this.isTearingDown() &&
+        !this.bootstrapMode &&
+        this.lastSessionCreatedWithBootstrapMode
+      ) {
+        this.scheduleBootstrapExitRetry();
+      }
+      return swapped;
     } finally {
       this.silentRefreshInFlight = false;
       this.bootstrapExitSwapInFlight = false;
