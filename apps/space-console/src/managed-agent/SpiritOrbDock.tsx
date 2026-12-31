@@ -3357,6 +3357,24 @@ export function SpiritOrbDock({
     ? Math.min(effectiveSubtitleStyle.fontSizePx, 20)
     : effectiveSubtitleStyle.fontSizePx;
 
+  const overlayPlacement = safePoint.verticalZone === 'top' ? 'bottom' : 'top';
+  const showOrbStagedBanner =
+    !fileDropActive && stage === 'orb' && (pendingFiles.length > 0 || pendingImages.length > 0);
+  const showOrbQuestion =
+    !isOnboardingHero && (stage === 'orb' || stage === 'capsule') && Boolean(pendingQuestion);
+  const showAudioUnlockAlert = effectiveLiveVoiceActive && effectivePlaybackBlocked && !dragOffset;
+  const showVoiceErrorAlert =
+    !effectiveLiveVoiceActive && Boolean(visibleVoiceError) && !dragOffset;
+  const showOverheadGroup =
+    showOverheadThinkingPill || showCapsuleAttachments || Boolean(sentBubble && stage !== 'panel');
+  const hasOverlayStack =
+    fileDropActive ||
+    showOrbStagedBanner ||
+    showOrbQuestion ||
+    showAudioUnlockAlert ||
+    showVoiceErrorAlert ||
+    showOverheadGroup;
+
   return (
     <>
       {/* Lazy Live Voice runtime + Full-Viewport Ambient Overlay & Independent Frameless Subtitles */}
@@ -3529,143 +3547,60 @@ export function SpiritOrbDock({
           }}
         />
 
-        {fileDropActive ? (
+        {/* Unified Flex Overlay Stack: question card (farthest) -> drop banner -> overhead chips/sent bubble -> voice alerts (closest to dock) */}
+        {hasOverlayStack ? (
           <div
-            className="hi0-spirit-drop-banner"
-            data-placement={safePoint.verticalZone === 'top' ? 'bottom' : 'top'}
-            role="status"
-          >
-            <Paperclip size={13} aria-hidden="true" />
-            <span>{t('managed.orb.dropHint')}</span>
-          </div>
-        ) : stage === 'orb' && (pendingFiles.length > 0 || pendingImages.length > 0) ? (
-          <div
-            className="hi0-spirit-drop-banner hi0-spirit-drop-banner--staged"
-            data-placement={safePoint.verticalZone === 'top' ? 'bottom' : 'top'}
-            role="status"
-          >
-            <FileText size={12.5} aria-hidden="true" />
-            <span>
-              {t('managed.orb.stagedInWorkspace', {
-                count: pendingFiles.length + pendingImages.length,
-              })}
-            </span>
-            <ChromeButton
-              type="button"
-              className="hi0-spirit-drop-banner__clear"
-              aria-label={t('common.close')}
-              onClick={() => {
-                clearAttachments();
-              }}
-            >
-              <X size={11} aria-hidden="true" />
-            </ChromeButton>
-          </div>
-        ) : null}
-
-        {/* Blocking human-in-the-loop question card above resting Orb or unified Capsule when `ask_user_question` fires */}
-        {!isOnboardingHero && (stage === 'orb' || stage === 'capsule') && pendingQuestion ? (
-          <div
-            className="hi0-spirit-dock__orb-question"
-            data-placement={safePoint.verticalZone === 'top' ? 'bottom' : 'top'}
+            className="hi0-spirit-dock__overlay-stack"
+            data-placement={overlayPlacement}
             data-halign={safePoint.horizontalAlign}
-            data-has-audio-unlock={
-              effectiveLiveVoiceActive && effectivePlaybackBlocked && !dragOffset
-                ? 'true'
-                : undefined
-            }
           >
-            <ManagedQuestionCard
-              request={pendingQuestion}
-              onAnswer={(reqId, answers) => onAnswerQuestion(reqId, answers, 'answered')}
-              onDecline={(reqId) => onAnswerQuestion(reqId, {}, 'declined')}
-            />
-          </div>
-        ) : null}
-
-        {/* One-click audio unlock CTA when browser autoplay policy blocks remote playback (visible across orb, capsule, and panel stages) */}
-        {effectiveLiveVoiceActive && effectivePlaybackBlocked && !dragOffset ? (
-          <div
-            className="hi0-spirit-dock__voice-alert hi0-spirit-dock__voice-alert--audio-unlock"
-            data-placement={safePoint.verticalZone === 'top' ? 'bottom' : 'top'}
-            data-halign={safePoint.horizontalAlign}
-            role="alert"
-          >
-            <VolumeX
-              size={14}
-              className="hi0-spirit-dock__voice-alert-icon"
-              aria-hidden="true"
-            />
-            <span className="hi0-spirit-dock__voice-alert-text">
-              {t('managed.voice.audioBlockedHint')}
-            </span>
-            <ChromeButton
-              type="button"
-              className="hi0-spirit-live-caption__cta"
-              onClick={handleResumeBlockedAudio}
-            >
-              {t('managed.voice.enableAudio')}
-            </ChromeButton>
-          </div>
-        ) : null}
-
-        {/* Hardware mic/key error toast ONLY when voice connection failed (visible across orb & capsule dock stages) */}
-        {!effectiveLiveVoiceActive && visibleVoiceError && !dragOffset ? (
-          <div
-            className="hi0-spirit-dock__voice-alert"
-            data-placement={safePoint.verticalZone === 'top' ? 'bottom' : 'top'}
-            data-halign={safePoint.horizontalAlign}
-            role="alert"
-          >
-            <span className="hi0-spirit-dock__voice-alert-text">{visibleVoiceError}</span>
-            {liveVoice.errorCode === 'gemini_api_key_required' ? (
-              <ChromeButton
-                type="button"
-                className="hi0-spirit-live-caption__cta"
-                onClick={onOpenAgentSettings}
-              >
-                {t('managed.voice.configureKey')}
-              </ChromeButton>
+            {/* Blocking human-in-the-loop question card above resting Orb or unified Capsule when `ask_user_question` fires */}
+            {showOrbQuestion && pendingQuestion ? (
+              <div className="hi0-spirit-dock__orb-question">
+                <ManagedQuestionCard
+                  request={pendingQuestion}
+                  onAnswer={(reqId, answers) => onAnswerQuestion(reqId, answers, 'answered')}
+                  onDecline={(reqId) => onAnswerQuestion(reqId, {}, 'declined')}
+                />
+              </div>
             ) : null}
-            <ChromeButton
-              type="button"
-              className="hi0-spirit-live-caption__cta"
-              onClick={handleToggleVoice}
-            >
-              {t('managed.voice.retry')}
-            </ChromeButton>
-            {isBootstrapActive &&
-            (onCompleteVoiceBootstrap || onAbortVoiceBootstrapToOnboarding) ? (
-              <ChromeButton
-                type="button"
-                className="hi0-spirit-live-caption__cta"
-                onClick={handleBootstrapExitAction}
-              >
-                {t('onboarding.voice.continueToDesktop')}
-              </ChromeButton>
-            ) : null}
-            <ChromeButton
-              type="button"
-              className="hi0-spirit-live-caption__mute"
-              aria-label={t('common.close')}
-              onClick={() => setDismissedVoiceError(visibleVoiceError)}
-            >
-              <X size={12} aria-hidden="true" />
-            </ChromeButton>
-          </div>
-        ) : null}
 
-        {/* Weightless Overhead Stack: Staged Attachments & Sent Bubble */}
-        {showOverheadThinkingPill ||
-        showCapsuleAttachments ||
-        (sentBubble && stage !== 'panel') ? (
-          <div
-            className="hi0-spirit-dock__overhead arc-ui"
-            data-hi0-scope={isDarkChrome ? 'dark-obsidian' : undefined}
-            data-hi0-theme={isDarkChrome ? 'dark' : undefined}
-            data-placement={safePoint.verticalZone === 'top' ? 'bottom' : 'top'}
-            data-halign={safePoint.horizontalAlign}
-          >
+            {fileDropActive ? (
+              <div className="hi0-spirit-drop-banner" role="status">
+                <Paperclip size={13} aria-hidden="true" />
+                <span>{t('managed.orb.dropHint')}</span>
+              </div>
+            ) : showOrbStagedBanner ? (
+              <div
+                className="hi0-spirit-drop-banner hi0-spirit-drop-banner--staged"
+                role="status"
+              >
+                <FileText size={12.5} aria-hidden="true" />
+                <span>
+                  {t('managed.orb.stagedInWorkspace', {
+                    count: pendingFiles.length + pendingImages.length,
+                  })}
+                </span>
+                <ChromeButton
+                  type="button"
+                  className="hi0-spirit-drop-banner__clear"
+                  aria-label={t('common.close')}
+                  onClick={() => {
+                    clearAttachments();
+                  }}
+                >
+                  <X size={11} aria-hidden="true" />
+                </ChromeButton>
+              </div>
+            ) : null}
+
+            {/* Weightless Overhead Stack: Staged Attachments & Sent Bubble */}
+            {showOverheadGroup ? (
+              <div
+                className="hi0-spirit-dock__overhead arc-ui"
+                data-hi0-scope={isDarkChrome ? 'dark-obsidian' : undefined}
+                data-hi0-theme={isDarkChrome ? 'dark' : undefined}
+              >
             <AnimatePresence>
               {showOverheadThinkingPill ? (
                 <m.div
@@ -3886,6 +3821,73 @@ export function SpiritOrbDock({
           </div>
         ) : null}
 
+            {/* One-click audio unlock CTA when browser autoplay policy blocks remote playback (visible across orb, capsule, and panel stages) */}
+            {showAudioUnlockAlert ? (
+              <div
+                className="hi0-spirit-dock__voice-alert hi0-spirit-dock__voice-alert--audio-unlock"
+                role="alert"
+              >
+                <VolumeX
+                  size={14}
+                  className="hi0-spirit-dock__voice-alert-icon"
+                  aria-hidden="true"
+                />
+                <span className="hi0-spirit-dock__voice-alert-text">
+                  {t('managed.voice.audioBlockedHint')}
+                </span>
+                <ChromeButton
+                  type="button"
+                  className="hi0-spirit-live-caption__cta"
+                  onClick={handleResumeBlockedAudio}
+                >
+                  {t('managed.voice.enableAudio')}
+                </ChromeButton>
+              </div>
+            ) : null}
+
+            {/* Hardware mic/key error toast ONLY when voice connection failed (visible across orb, capsule, and panel dock stages) */}
+            {showVoiceErrorAlert ? (
+              <div className="hi0-spirit-dock__voice-alert" role="alert">
+                <span className="hi0-spirit-dock__voice-alert-text">{visibleVoiceError}</span>
+                {liveVoice.errorCode === 'gemini_api_key_required' ? (
+                  <ChromeButton
+                    type="button"
+                    className="hi0-spirit-live-caption__cta"
+                    onClick={onOpenAgentSettings}
+                  >
+                    {t('managed.voice.configureKey')}
+                  </ChromeButton>
+                ) : null}
+                <ChromeButton
+                  type="button"
+                  className="hi0-spirit-live-caption__cta"
+                  onClick={handleToggleVoice}
+                >
+                  {t('managed.voice.retry')}
+                </ChromeButton>
+                {isBootstrapActive &&
+                (onCompleteVoiceBootstrap || onAbortVoiceBootstrapToOnboarding) ? (
+                  <ChromeButton
+                    type="button"
+                    className="hi0-spirit-live-caption__cta"
+                    onClick={handleBootstrapExitAction}
+                  >
+                    {t('onboarding.voice.continueToDesktop')}
+                  </ChromeButton>
+                ) : null}
+                <ChromeButton
+                  type="button"
+                  className="hi0-spirit-live-caption__mute"
+                  aria-label={t('common.close')}
+                  onClick={() => setDismissedVoiceError(visibleVoiceError)}
+                >
+                  <X size={12} aria-hidden="true" />
+                </ChromeButton>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
         {/* Act 3 (`docked_missions`): 3 lightweight try-me mission pills with staggered float-in & smooth dismiss */}
         <AnimatePresence initial={false}>
           {bootstrapPhase === 'docked_missions' && stage === 'orb' ? (
@@ -4009,6 +4011,7 @@ export function SpiritOrbDock({
                 {orbHovered &&
                 !isOnboardingHero &&
                 !dragOffset &&
+                !hasOverlayStack &&
                 !visibleVoiceError &&
                 !isAbyssOrRevealing &&
                 !isBootstrapActive &&

@@ -577,13 +577,10 @@
 }
 
 .hi0-spirit-drop-banner {
-  position: absolute;
-  left: 50%;
-  bottom: calc(100% + 12px);
-  transform: translateX(-50%);
   display: inline-flex;
   align-items: center;
   gap: 7px;
+  max-width: min(520px, calc(100vw - 32px));
   padding: 6px 13px;
   border-radius: 999px;
   background: var(--hi0-card);
@@ -596,12 +593,6 @@
   font-weight: 560;
   white-space: nowrap;
   pointer-events: auto;
-  z-index: 6;
-}
-
-.hi0-spirit-drop-banner[data-placement='bottom'] {
-  bottom: auto;
-  top: calc(100% + 12px);
 }
 
 .hi0-spirit-drop-banner--staged {

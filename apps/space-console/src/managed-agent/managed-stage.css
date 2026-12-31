@@ -249,10 +249,11 @@
   align-items: center;
 }
 
-.hi0-spirit-dock__overhead {
+.hi0-spirit-dock__overlay-stack {
   position: absolute;
   z-index: 6;
-  width: min(520px, calc(100vw - 32px));
+  width: max-content;
+  max-width: min(560px, calc(100vw - 32px));
   pointer-events: none;
   display: flex;
   flex-direction: column;
@@ -260,35 +261,60 @@
   gap: var(--space-2);
 }
 
-.hi0-spirit-dock__overhead > * {
+.hi0-spirit-dock__overlay-stack > :not(.hi0-spirit-dock__overhead) {
   pointer-events: auto;
 }
 
-.hi0-spirit-dock__overhead[data-placement='top'] {
+.hi0-spirit-dock__overlay-stack[data-placement='top'] {
   left: 50%;
   bottom: calc(100% + 12px);
   transform: translateX(-50%);
 }
 
-.hi0-spirit-dock__overhead[data-placement='bottom'] {
+.hi0-spirit-dock__overlay-stack[data-placement='bottom'] {
   left: 50%;
   top: calc(100% + 12px);
   transform: translateX(-50%);
   flex-direction: column-reverse;
 }
 
-.hi0-spirit-dock__overhead[data-halign='left'] {
+.hi0-spirit-dock__overlay-stack[data-halign='left'] {
   left: 0;
   right: auto;
   transform: none;
   align-items: flex-start;
 }
 
-.hi0-spirit-dock__overhead[data-halign='right'] {
+.hi0-spirit-dock__overlay-stack[data-halign='right'] {
   left: auto;
   right: 0;
   transform: none;
   align-items: flex-end;
+}
+
+.hi0-spirit-dock__overhead {
+  max-width: min(520px, calc(100vw - 32px));
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  align-items: inherit;
+  gap: var(--space-2);
+}
+
+.hi0-spirit-dock__overlay-stack[data-placement='bottom'] .hi0-spirit-dock__overhead {
+  flex-direction: column-reverse;
+}
+
+.hi0-spirit-dock__overhead > * {
+  pointer-events: auto;
+}
+
+.hi0-spirit-dock__overlay-stack[data-halign='left'] .hi0-spirit-capsule__attachments {
+  justify-content: flex-start;
+}
+
+.hi0-spirit-dock__overlay-stack[data-halign='right'] .hi0-spirit-capsule__attachments {
+  justify-content: flex-end;
 }
 
 /* Unified Frameless Top Subtitle Receipt for Text Mode (exact cinema typography as Live Voice, zero toast pill) */
@@ -1370,13 +1396,12 @@
 
 .hi0-spirit-dock__orb-question,
 .hi0-spirit-dock__voice-alert {
-  position: absolute;
-  z-index: 6;
   pointer-events: auto;
 }
 
 .hi0-spirit-dock__orb-question {
   width: min(380px, calc(100vw - 32px));
+  max-width: 100%;
 }
 
 .hi0-spirit-dock__voice-alert {
@@ -1395,7 +1420,8 @@
   gap: 8px;
 }
 
-.hi0-spirit-dock[data-bootstrap-phase='abyss'] .hi0-spirit-dock__voice-alert[data-placement='top'] {
+.hi0-spirit-dock[data-bootstrap-phase='abyss']
+  .hi0-spirit-dock__overlay-stack[data-placement='top'] {
   bottom: calc(100% + 72px);
 }
 
@@ -1413,42 +1439,6 @@
 .hi0-spirit-dock__voice-alert-icon {
   color: var(--hi0-warning);
   flex-shrink: 0;
-}
-
-.hi0-spirit-dock__orb-question[data-placement='top'],
-.hi0-spirit-dock__voice-alert[data-placement='top'] {
-  left: 50%;
-  bottom: calc(100% + 12px);
-  transform: translateX(-50%);
-}
-
-.hi0-spirit-dock__orb-question[data-has-audio-unlock='true'][data-placement='top'] {
-  bottom: calc(100% + 56px);
-}
-
-.hi0-spirit-dock__orb-question[data-placement='bottom'],
-.hi0-spirit-dock__voice-alert[data-placement='bottom'] {
-  left: 50%;
-  top: calc(100% + 12px);
-  transform: translateX(-50%);
-}
-
-.hi0-spirit-dock__orb-question[data-has-audio-unlock='true'][data-placement='bottom'] {
-  top: calc(100% + 56px);
-}
-
-.hi0-spirit-dock__orb-question[data-halign='left'],
-.hi0-spirit-dock__voice-alert[data-halign='left'] {
-  left: 0;
-  right: auto;
-  transform: none;
-}
-
-.hi0-spirit-dock__orb-question[data-halign='right'],
-.hi0-spirit-dock__voice-alert[data-halign='right'] {
-  left: auto;
-  right: 0;
-  transform: none;
 }
 
 .hi0-spirit-dock[data-dragging='true'] .hi0-spirit-orb-btn {
