@@ -1,5 +1,6 @@
 import type { LiveActivityEntry } from '../types/activity';
 import { formatDate, formatTime, t, type LocaleId } from '../i18n';
+import { formatBytes } from '../lib/byte-format';
 import { extractFileExtension } from '../lib/file-types';
 import { normalizeWorkspaceRel } from '../lib/outputs-model';
 
@@ -102,10 +103,12 @@ export function extOfName(name: string): string {
 }
 
 export function formatByteSize(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return '—';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes >= 10 * 1024 ? 0 : 1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return formatBytes(bytes, {
+    invalidFallback: '—',
+    treatZeroAsInvalid: false,
+    maxUnit: 'MB',
+    kbZeroDecimalsAt: 10,
+  });
 }
 
 export function formatClockTime(

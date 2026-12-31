@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { t } from '../i18n';
+import { formatTransferSpeed } from './byte-format';
 import { hubFetch } from './hub-auth';
 import { hubMutate } from './hub-mutation';
 import {
@@ -80,10 +81,7 @@ export interface Hi0AppUpdateSnapshot {
 }
 
 export function formatUpdateSpeed(bps: number): string {
-  if (!Number.isFinite(bps) || bps <= 0) return '';
-  const mbps = bps / (1024 * 1024);
-  if (mbps >= 1) return `${mbps.toFixed(1)} MB/s`;
-  return `${Math.round(bps / 1024)} KB/s`;
+  return formatTransferSpeed(bps);
 }
 
 export function useInAppUpdater(active: boolean) {

@@ -31,6 +31,7 @@ import { selectSpaceDir, type SpaceSelectResponse } from '../settings/space-type
 import { Hi0Wordmark } from '../components/Hi0BootLogo';
 import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
 import { SUPPORTED_LOCALES, useI18n, type LocaleId, type MessageKey } from '../i18n';
+import { formatTransferSpeed } from '../lib/byte-format';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
 import { formatUserError } from '../lib/error-format';
 import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
@@ -140,12 +141,6 @@ const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffec
 function formatDisplayPath(raw: string): string {
   if (!raw) return '~/Hi0-Computer';
   return raw.replace(/^\/Users\/[^/]+/, '~').replace(/^\/home\/[^/]+/, '~');
-}
-
-function formatSpeed(bps: number): string {
-  if (!Number.isFinite(bps) || bps <= 0) return '';
-  const mbps = bps / (1024 * 1024);
-  return mbps >= 1 ? `${mbps.toFixed(1)} MB/s` : `${Math.round(bps / 1024)} KB/s`;
 }
 
 type OnboardingQuickProviderId = 'gemini' | 'openai' | 'anthropic' | 'openrouter';
@@ -1205,7 +1200,7 @@ export function Hi0Onboarding({
 
   const wslInstaller = wsl.installer;
   const activeEngineSnap = isWslEngine ? wslInstaller : isAppleEngine ? appleInstaller : null;
-  const activeEngineSpeed = formatSpeed(activeEngineSnap?.speedBps ?? 0);
+  const activeEngineSpeed = formatTransferSpeed(activeEngineSnap?.speedBps ?? 0);
   const engineRecoverySub = needsEngineRecovery
     ? isWslEngine
       ? formatWslRowSub({

@@ -6,6 +6,7 @@ import {
   type TechnicalDetailEntry,
 } from '../components/TechnicalDetailsDisclosure';
 import { useI18n } from '../i18n';
+import { formatBytes } from '../lib/byte-format';
 import { formatUserError } from '../lib/error-format';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { hubFetch } from '../lib/hub-auth';
@@ -48,16 +49,6 @@ interface UninstallExecuteResponse {
     errors: string[];
   };
   error?: string;
-}
-
-function formatSize(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  if (bytes < 1024) return `${bytes} B`;
-  const kb = bytes / 1024;
-  if (kb < 1024) return `${kb.toFixed(1)} KB`;
-  const mb = kb / 1024;
-  if (mb < 1024) return `${mb.toFixed(1)} MB`;
-  return `${(mb / 1024).toFixed(2)} GB`;
 }
 
 export interface UninstallSectionProps {
@@ -315,7 +306,7 @@ export function UninstallSection({
   const dataCount = plan ? plan.appDataPaths.filter((p) => p.exists).length : 0;
   const dataSummary = plan
     ? dataCount > 0
-      ? `${formatSize(plan.estimatedAppDataBytes)} (${dataCount})`
+      ? `${formatBytes(plan.estimatedAppDataBytes)} (${dataCount})`
       : t('settings.general.uninstallNone')
     : '';
 
@@ -544,7 +535,7 @@ export function UninstallSection({
                               {plan.workspaceProtectedReason
                                 ? plan.workspaceProtectedReason
                                 : t('settings.general.uninstallWorkspaceSize', {
-                                    size: formatSize(plan.workspaceBytes),
+                                    size: formatBytes(plan.workspaceBytes),
                                   })}
                             </span>
                           }

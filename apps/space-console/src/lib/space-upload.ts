@@ -1,3 +1,4 @@
+import { formatBytes } from './byte-format';
 import { hubMutate } from './hub-mutation';
 
 export interface SpaceUploadedFile {
@@ -32,15 +33,12 @@ export function hasDraggedFiles(dataTransfer: DataTransfer | null | undefined): 
 }
 
 export function formatUploadLimit(maxBytes: number): string {
-  if (maxBytes >= 1024 * 1024) {
-    const mb = maxBytes / (1024 * 1024);
-    return Number.isInteger(mb) ? `${mb} MB` : `${mb.toFixed(1)} MB`;
-  }
-  if (maxBytes >= 1024) {
-    const kb = maxBytes / 1024;
-    return Number.isInteger(kb) ? `${kb} KB` : `${kb.toFixed(1)} KB`;
-  }
-  return `${maxBytes} bytes`;
+  return formatBytes(maxBytes, {
+    invalidFallback: null,
+    byteUnit: 'bytes',
+    maxUnit: 'MB',
+    elideWholeDecimals: true,
+  });
 }
 
 export async function uploadSpaceFile(

@@ -10,6 +10,7 @@ import {
 import { m, useReducedMotion } from 'motion/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useI18n, type MessageKey } from '../i18n';
+import { formatBytes } from '../lib/byte-format';
 import { hubFetch } from '../lib/hub-auth';
 import { hubMutate } from '../lib/hub-mutation';
 import { Button, motionTokens, OverlayDialog, useLiveAnnouncer } from '../ui';
@@ -103,16 +104,6 @@ interface BackupRestoreResponse {
   configuredConnectors?: string[];
   error?: string;
   errorCode?: string;
-}
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  if (bytes < 1024) return `${bytes} B`;
-  const kb = bytes / 1024;
-  if (kb < 1024) return `${kb.toFixed(1)} KB`;
-  const mb = kb / 1024;
-  if (mb < 1024) return `${mb.toFixed(1)} MB`;
-  return `${(mb / 1024).toFixed(2)} GB`;
 }
 
 function formatArchiveDate(iso: string, locale: string): string {
