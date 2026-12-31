@@ -117,7 +117,7 @@
     "packages/wland-hub/src/mcp-runtime.ts": 6363,
     "packages/wland-hub/src/platform.ts": 841,
     "packages/wland-hub/src/provider-secret-vault.ts": 1011,
-    "packages/wland-hub/src/proxy-fetch.ts": 2338,
+    "packages/wland-hub/src/proxy-fetch.ts": 2209,
     "packages/wland-hub/src/redaction.ts": 961,
     "packages/wland-hub/src/routes/managed-agent-routes.ts": 1964,
     "packages/wland-hub/src/routes/mcp-http-routes.ts": 1011,

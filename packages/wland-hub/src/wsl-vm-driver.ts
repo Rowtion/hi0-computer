@@ -54,7 +54,7 @@ import {
 import {
   getRuntimeProxyConfig,
   redactProxyCredentials,
-  resolveProxyUrlForTarget,
+  resolveProxyUrlForTargetAsync,
   type RuntimeProxyMode,
 } from './proxy-fetch.js';
 import {
@@ -1229,7 +1229,11 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         const proxyByUrl: Record<string, string | null> = {};
         if (runtimeProxy.mode !== 'off') {
           for (const targetUrl of [...modernMsiUrls, kernelMsiUrl]) {
-            proxyByUrl[targetUrl] = resolveProxyUrlForTarget(targetUrl, process.env, runtimeProxy);
+            proxyByUrl[targetUrl] = await resolveProxyUrlForTargetAsync(
+              targetUrl,
+              process.env,
+              runtimeProxy,
+            );
           }
         }
         const scriptContent = buildWslInstallPowerShellScript({

@@ -1,12 +1,30 @@
-import { execFileSync } from 'node:child_process';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
-import { win32 } from 'node:path';
 import { Readable, type Duplex } from 'node:stream';
 import tls from 'node:tls';
 import { createAbortError } from '@hi0/managed-agent';
 import WebSocket, { type ClientOptions } from 'ws';
+import {
+  getCachedWindowsWinInetProxySettings,
+  getCachedWindowsWinInetProxySettingsAsync,
+  hasActiveWindowsWinInetProxyAsync,
+  invalidateWindowsWinInetProxyCache,
+  parseWindowsProxyServerForScheme,
+  parseWindowsRegQueryOutput,
+  setWindowsWinInetProxyReaderForTests,
+  translateWindowsProxyOverride,
+  type WindowsWinInetProxySettings,
+  type WindowsWinInetReaderOverrides,
+} from './wininet-proxy-cache.js';
+
+export {
+  parseWindowsRegQueryOutput,
+  setWindowsWinInetProxyReaderForTests,
+  translateWindowsProxyOverride,
+  type WindowsWinInetProxySettings,
+  type WindowsWinInetReaderOverrides,
+};
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const MAX_FOLLOW_REDIRECTS = 20;
@@ -31,195 +49,6 @@ function resolveTimeoutMs(value: number | undefined, fallback: number): number {
     return Math.max(1, Math.round(value));
   }
   return fallback;
-}
-
-const WININET_INTERNET_SETTINGS_KEY =
-  'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
-const WININET_PROXY_CACHE_TTL_MS = 5_000;
-const WININET_REG_QUERY_TIMEOUT_MS = 1_500;
-
-export interface WindowsWinInetProxySettings {
-  proxyEnable: boolean;
-  proxyServer: string;
-  proxyOverride: string;
-}
-
-export interface WindowsWinInetReaderOverrides {
-  platform?: NodeJS.Platform;
-  readSettings?: (env: NodeJS.ProcessEnv) => WindowsWinInetProxySettings | null;
-  now?: () => number;
-  ttlMs?: number;
-}
-
-interface WinInetProxyCacheEntry {
-  settings: WindowsWinInetProxySettings | null;
-  expiresAt: number;
-}
-
-let winInetProxyCache: WinInetProxyCacheEntry | null = null;
-let winInetReaderOverrides: WindowsWinInetReaderOverrides | null = null;
-
-/**
- * Overrides the Windows WinINET registry reader, platform check, clock, or cache TTL for unit tests.
- * Pass `null` to restore production defaults. Always clears the cached WinINET entry.
- */
-export function setWindowsWinInetProxyReaderForTests(
-  overrides: WindowsWinInetReaderOverrides | null,
-): void {
-  winInetReaderOverrides = overrides;
-  winInetProxyCache = null;
-}
-
-/**
- * Parses `reg.exe query "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"`
- * output into structured WinINET proxy settings.
- */
-export function parseWindowsRegQueryOutput(stdout: string): WindowsWinInetProxySettings {
-  let proxyEnable = false;
-  let proxyServer = '';
-  let proxyOverride = '';
-
-  for (const rawLine of stdout.split(/\r?\n/)) {
-    const match = /^\s+(ProxyEnable|ProxyServer|ProxyOverride)\s+REG_(?:DWORD|SZ|EXPAND_SZ)\s*(.*)$/i.exec(
-      rawLine,
-    );
-    if (!match) continue;
-    const key = match[1]!.toLowerCase();
-    const value = (match[2] ?? '').trim();
-    if (key === 'proxyenable') {
-      const parsed = Number.parseInt(value, 0);
-      proxyEnable = Number.isFinite(parsed) && parsed !== 0;
-    } else if (key === 'proxyserver') {
-      proxyServer = value;
-    } else if (key === 'proxyoverride') {
-      proxyOverride = value;
-    }
-  }
-
-  return { proxyEnable, proxyServer, proxyOverride };
-}
-
-function readWindowsWinInetProxyFromRegistry(
-  env: NodeJS.ProcessEnv = process.env,
-): WindowsWinInetProxySettings | null {
-  const sysRoot = env.SystemRoot?.trim() || env.WINDIR?.trim() || 'C:\\Windows';
-  const regExe = win32.join(sysRoot, 'System32', 'reg.exe');
-  try {
-    const stdout = execFileSync(regExe, ['query', WININET_INTERNET_SETTINGS_KEY], {
-      encoding: 'utf8',
-      timeout: WININET_REG_QUERY_TIMEOUT_MS,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    return parseWindowsRegQueryOutput(stdout);
-  } catch {
-    return null;
-  }
-}
-
-function getCachedWindowsWinInetProxySettings(
-  env: NodeJS.ProcessEnv = process.env,
-): WindowsWinInetProxySettings | null {
-  const effectivePlatform = winInetReaderOverrides?.platform ?? process.platform;
-  if (effectivePlatform !== 'win32') {
-    return null;
-  }
-  const now = winInetReaderOverrides?.now ?? Date.now;
-  const ttlMs = winInetReaderOverrides?.ttlMs ?? WININET_PROXY_CACHE_TTL_MS;
-  const currentTime = now();
-  if (winInetProxyCache && currentTime < winInetProxyCache.expiresAt) {
-    return winInetProxyCache.settings;
-  }
-  const reader = winInetReaderOverrides?.readSettings ?? readWindowsWinInetProxyFromRegistry;
-  let settings: WindowsWinInetProxySettings | null = null;
-  try {
-    settings = reader(env);
-  } catch {
-    settings = null;
-  }
-  winInetProxyCache = {
-    settings,
-    expiresAt: currentTime + Math.max(0, ttlMs),
-  };
-  return settings;
-}
-
-function hasActiveWindowsWinInetProxy(env: NodeJS.ProcessEnv = process.env): boolean {
-  const settings = getCachedWindowsWinInetProxySettings(env);
-  return Boolean(settings && settings.proxyEnable && settings.proxyServer.trim());
-}
-
-/**
- * Translates Windows WinINET `ProxyOverride` rules (semicolon-separated, with optional scheme
- * prefixes and `<local>`) into a comma-separated bypass list compatible with `isNoProxyMatch`.
- */
-export function translateWindowsProxyOverride(proxyOverrideRaw?: string | null): string {
-  if (!proxyOverrideRaw || !proxyOverrideRaw.trim()) return '';
-  const entries: string[] = [];
-  for (const rawPart of proxyOverrideRaw.split(/[;,]/)) {
-    let part = rawPart.trim();
-    if (!part) continue;
-    if (part.toLowerCase() === '<local>') {
-      entries.push('<local>');
-      continue;
-    }
-    part = part.replace(/^(?:https?|wss?|ftp):\/\//i, '');
-    part = part.replace(/\/\*?$/, '').trim();
-    if (part) {
-      entries.push(part);
-    }
-  }
-  return entries.join(',');
-}
-
-function parseHttpOrHttpsProxyUrl(rawProxy: string): string | null {
-  const trimmed = rawProxy.trim();
-  if (!trimmed) return null;
-  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
-  let proxyParsed: URL;
-  try {
-    proxyParsed = new URL(withScheme);
-  } catch {
-    return null;
-  }
-  if (
-    (proxyParsed.protocol !== 'http:' && proxyParsed.protocol !== 'https:') ||
-    !proxyParsed.hostname
-  ) {
-    return null;
-  }
-  return proxyParsed.toString();
-}
-
-function parseWindowsProxyServerForScheme(
-  proxyServerRaw: string,
-  isSecure: boolean,
-): string | null {
-  const trimmed = proxyServerRaw.trim();
-  if (!trimmed) return null;
-
-  const parts = trimmed
-    .split(';')
-    .map((part) => part.trim())
-    .filter((part) => part.length > 0);
-  if (parts.length === 0) return null;
-
-  const isPerScheme = parts.some((part) => /^[a-z][a-z0-9+.-]*=/i.test(part));
-  if (isPerScheme) {
-    const targetScheme = isSecure ? 'https' : 'http';
-    for (const part of parts) {
-      const eqIdx = part.indexOf('=');
-      if (eqIdx <= 0) continue;
-      const scheme = part.slice(0, eqIdx).trim().toLowerCase();
-      const endpoint = part.slice(eqIdx + 1).trim();
-      if (scheme === targetScheme && endpoint) {
-        return parseHttpOrHttpsProxyUrl(endpoint);
-      }
-    }
-    return null;
-  }
-
-  return parseHttpOrHttpsProxyUrl(parts[0]!);
 }
 
 type ProxyTestErrorCategory =
@@ -308,7 +137,7 @@ export function setRuntimeProxyConfig(config: RuntimeProxyConfig): void {
     next.bypass !== activeRuntimeProxyConfig.bypass;
   activeRuntimeProxyConfig = next;
   if (changed) {
-    winInetProxyCache = null;
+    invalidateWindowsWinInetProxyCache();
     clearPooledProxyAgents();
   }
 }
@@ -499,23 +328,20 @@ function firstNonEmptyEnv(...values: Array<string | undefined>): string {
   return '';
 }
 
-/**
- * Resolves the effective proxy URL for `targetUrl` using the live runtime proxy configuration
- * (`system`, `custom`, or `off`) and `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY`
- * environment variables.
- * Supports `http:`, `https:`, `ws:`, and `wss:` target URLs.
- * Returns `null` when proxy mode is `off`, no proxy is configured, or the target host is excluded by bypass rules.
- */
-export function resolveProxyUrlForTarget(
+type PreWinInetProxyResolution =
+  | { resolved: true; proxyUrl: string | null }
+  | { resolved: false; hostname: string; effectivePort: string; isSecure: boolean };
+
+function resolveProxyBeforeWinInet(
   targetUrl: string | URL,
-  env: NodeJS.ProcessEnv = process.env,
+  env: NodeJS.ProcessEnv,
   runtimeConfig?: RuntimeProxyConfig,
-): string | null {
+): PreWinInetProxyResolution {
   let parsed: URL;
   try {
     parsed = targetUrl instanceof URL ? targetUrl : new URL(targetUrl);
   } catch {
-    return null;
+    return { resolved: true, proxyUrl: null };
   }
   if (
     parsed.protocol !== 'http:' &&
@@ -523,14 +349,14 @@ export function resolveProxyUrlForTarget(
     parsed.protocol !== 'ws:' &&
     parsed.protocol !== 'wss:'
   ) {
-    return null;
+    return { resolved: true, proxyUrl: null };
   }
 
   const effectiveConfig: RuntimeProxyConfig =
     runtimeConfig ?? (env === process.env ? activeRuntimeProxyConfig : { mode: 'system' });
 
   if (effectiveConfig.mode === 'off') {
-    return null;
+    return { resolved: true, proxyUrl: null };
   }
 
   const isSecure = parsed.protocol === 'https:' || parsed.protocol === 'wss:';
@@ -538,15 +364,15 @@ export function resolveProxyUrlForTarget(
 
   if (effectiveConfig.mode === 'custom') {
     if (isNoProxyMatch(parsed.hostname, effectivePort, effectiveConfig.bypass ?? '')) {
-      return null;
+      return { resolved: true, proxyUrl: null };
     }
     const validated = validateProxyUrl(effectiveConfig.proxyUrl ?? '');
-    return validated.ok ? validated.normalizedUrl : null;
+    return { resolved: true, proxyUrl: validated.ok ? validated.normalizedUrl : null };
   }
 
   const noProxyRaw = env.NO_PROXY ?? env.no_proxy ?? '';
   if (isNoProxyMatch(parsed.hostname, effectivePort, noProxyRaw)) {
-    return null;
+    return { resolved: true, proxyUrl: null };
   }
 
   const trimmedProxy = isSecure
@@ -557,12 +383,12 @@ export function resolveProxyUrlForTarget(
     try {
       proxyParsed = new URL(trimmedProxy);
     } catch {
-      return null;
+      return { resolved: true, proxyUrl: null };
     }
     if (proxyParsed.protocol !== 'http:' && proxyParsed.protocol !== 'https:') {
-      return null;
+      return { resolved: true, proxyUrl: null };
     }
-    return proxyParsed.toString();
+    return { resolved: true, proxyUrl: proxyParsed.toString() };
   }
 
   const hasAnyEnvProxy = Boolean(
@@ -576,18 +402,63 @@ export function resolveProxyUrlForTarget(
     ),
   );
   if (hasAnyEnvProxy) {
-    return null;
+    return { resolved: true, proxyUrl: null };
   }
 
-  const winInet = getCachedWindowsWinInetProxySettings(env);
+  return { resolved: false, hostname: parsed.hostname, effectivePort, isSecure };
+}
+
+function resolveProxyFromWinInetSettings(
+  winInet: WindowsWinInetProxySettings | null,
+  hostname: string,
+  effectivePort: string,
+  isSecure: boolean,
+): string | null {
   if (!winInet || !winInet.proxyEnable || !winInet.proxyServer) {
     return null;
   }
   const translatedOverride = translateWindowsProxyOverride(winInet.proxyOverride);
-  if (translatedOverride && isNoProxyMatch(parsed.hostname, effectivePort, translatedOverride)) {
+  if (translatedOverride && isNoProxyMatch(hostname, effectivePort, translatedOverride)) {
     return null;
   }
   return parseWindowsProxyServerForScheme(winInet.proxyServer, isSecure);
+}
+
+/**
+ * Resolves the effective proxy URL for `targetUrl` using the live runtime proxy configuration
+ * (`system`, `custom`, or `off`) and `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY`
+ * environment variables.
+ * Supports `http:`, `https:`, `ws:`, and `wss:` target URLs.
+ * Returns `null` when proxy mode is `off`, no proxy is configured, or the target host is excluded by bypass rules.
+ */
+export function resolveProxyUrlForTarget(
+  targetUrl: string | URL,
+  env: NodeJS.ProcessEnv = process.env,
+  runtimeConfig?: RuntimeProxyConfig,
+): string | null {
+  const pre = resolveProxyBeforeWinInet(targetUrl, env, runtimeConfig);
+  if (pre.resolved) {
+    return pre.proxyUrl;
+  }
+  const winInet = getCachedWindowsWinInetProxySettings(env);
+  return resolveProxyFromWinInetSettings(winInet, pre.hostname, pre.effectivePort, pre.isSecure);
+}
+
+/**
+ * Asynchronous variant of `resolveProxyUrlForTarget` that awaits a non-blocking Windows WinINET
+ * registry read on a cold cache and uses stale-while-revalidate on TTL expiry.
+ */
+export async function resolveProxyUrlForTargetAsync(
+  targetUrl: string | URL,
+  env: NodeJS.ProcessEnv = process.env,
+  runtimeConfig?: RuntimeProxyConfig,
+): Promise<string | null> {
+  const pre = resolveProxyBeforeWinInet(targetUrl, env, runtimeConfig);
+  if (pre.resolved) {
+    return pre.proxyUrl;
+  }
+  const winInet = await getCachedWindowsWinInetProxySettingsAsync(env);
+  return resolveProxyFromWinInetSettings(winInet, pre.hostname, pre.effectivePort, pre.isSecure);
 }
 
 function buildProxyAuthHeader(proxyUrl: URL): string | null {
@@ -1676,11 +1547,11 @@ export function createProxyAwareFetch(
               env.ALL_PROXY,
               env.all_proxy,
             ),
-          ) || hasActiveWindowsWinInetProxy(env);
+          ) || (await hasActiveWindowsWinInetProxyAsync(env));
     if (!hasPotentialProxy) {
       return baseFetch(input, init);
     }
-    const initialProxy = resolveProxyUrlForTarget(rawUrl, env, effectiveConfig);
+    const initialProxy = await resolveProxyUrlForTargetAsync(rawUrl, env, effectiveConfig);
     if (!initialProxy && redirectMode !== 'follow') {
       return baseFetch(input, init);
     }
@@ -1742,7 +1613,7 @@ export function createProxyAwareFetch(
     }
 
     for (let hop = startHop; hop <= MAX_FOLLOW_REDIRECTS; hop += 1) {
-      const proxyStr = resolveProxyUrlForTarget(currentUrl, env, effectiveConfig);
+      const proxyStr = await resolveProxyUrlForTargetAsync(currentUrl, env, effectiveConfig);
       const response = proxyStr
         ? await sendSingleProxiedRequest({
             targetUrl: currentUrl,
@@ -2198,7 +2069,7 @@ export async function testProxyConnection(
     proxyHost = validated.proxyHost;
   } else if (mode === 'system') {
     const env = options.env ?? process.env;
-    const resolved = resolveProxyUrlForTarget(parsedTarget, env, { mode: 'system' });
+    const resolved = await resolveProxyUrlForTargetAsync(parsedTarget, env, { mode: 'system' });
     if (resolved) {
       const validated = validateProxyUrl(resolved);
       if (validated.ok) {
