@@ -51,12 +51,13 @@ import {
   type VmSnapshotInfo,
   type VmStatus,
 } from './vm-driver.js';
+import { redactProxyCredentials } from './proxy-fetch.js';
 import {
-  getRuntimeProxyConfig,
-  redactProxyCredentials,
-  resolveProxyUrlForTarget,
-  type RuntimeProxyMode,
-} from './proxy-fetch.js';
+  buildWslInstallProxyPsFunctions,
+  buildWslInstallProxyPsVars,
+  resolveWslInstallProxyConfig,
+  type WslInstallProxyConfig,
+} from './wsl-install-proxy.js';
 import {
   buildWslCgroupCapLockedUserExecArgs,
   DEFAULT_WSL_CGROUP_PATH,
@@ -283,11 +284,7 @@ function escapePsSingleQuote(value: string): string {
  *    registered) and legacy `wsl_update_x64.msi` (older Windows 10 builds).
  * 4. Writes a UTF-8 JSON report to `resultPath` so the caller never sees opaque Start-Process errors.
  */
-export interface WslInstallProxyConfig {
-  mode: RuntimeProxyMode;
-  proxyByUrl?: Record<string, string | null>;
-  defaultProxyUrl?: string | null;
-}
+export { type WslInstallProxyConfig };
 
 export function buildWslInstallPowerShellScript(options: {
   resultPath: string;
@@ -318,27 +315,7 @@ export function buildWslInstallPowerShellScript(options: {
     .map((h) => `'${escapePsSingleQuote(h.trim().toLowerCase())}'`)
     .join(', ');
   const kernelOnly = options.needsKernelUpdate ? '$true' : '$false';
-  const proxyMode: RuntimeProxyMode =
-    options.proxyConfig?.mode === 'custom' ||
-    options.proxyConfig?.mode === 'off' ||
-    options.proxyConfig?.mode === 'system'
-      ? options.proxyConfig.mode
-      : 'system';
-  const defaultProxyPs =
-    proxyMode === 'off'
-      ? ''
-      : escapePsSingleQuote((options.proxyConfig?.defaultProxyUrl ?? '').trim());
-  const proxyMapEntries: string[] = [];
-  if (proxyMode !== 'off' && options.proxyConfig?.proxyByUrl) {
-    for (const [targetUrl, resolvedProxy] of Object.entries(options.proxyConfig.proxyByUrl)) {
-      if (typeof resolvedProxy === 'string' && resolvedProxy.trim()) {
-        proxyMapEntries.push(
-          `'${escapePsSingleQuote(targetUrl)}' = '${escapePsSingleQuote(resolvedProxy.trim())}'`,
-        );
-      }
-    }
-  }
-  const proxyMapPs = proxyMapEntries.length > 0 ? `@{ ${proxyMapEntries.join('; ')} }` : '@{}';
+  const proxyPsVars = buildWslInstallProxyPsVars(options.proxyConfig, escapePsSingleQuote);
 
   return [
     '$ErrorActionPreference = "Continue"',
@@ -354,9 +331,7 @@ export function buildWslInstallPowerShellScript(options: {
     `$legacyMsiUrl = '${msiUrlPs}'`,
     `$legacyMsiAllowedSha256 = @(${legacyShasPs})`,
     `$kernelOnly = ${kernelOnly}`,
-    `$proxyMode = '${proxyMode}'`,
-    `$defaultProxyUrl = '${defaultProxyPs}'`,
-    `$proxyByUrl = ${proxyMapPs}`,
+    ...proxyPsVars,
     '$logLines = New-Object System.Collections.Generic.List[string]',
     '$needsReboot = $false',
     '$dismOk = $false',
@@ -430,63 +405,7 @@ export function buildWslInstallPowerShellScript(options: {
     '$system32 = Join-Path $env:SystemRoot "System32"',
     '$dismBin = Join-Path $system32 "dism.exe"',
     '',
-    'function Resolve-DownloadProxy([string]$url) {',
-    '  if ($proxyMode -eq "off") { return "" }',
-    '  if ($proxyByUrl.ContainsKey($url)) { return [string]$proxyByUrl[$url] }',
-    '  return $defaultProxyUrl',
-    '}',
-    '',
-    'function Download-FileFast([string]$url, [string]$dest) {',
-    '  $resolvedProxy = Resolve-DownloadProxy $url',
-    '  $curlBin = Join-Path $system32 "curl.exe"',
-    '  if (Test-Path -LiteralPath $curlBin) {',
-    '    $curlArgs = New-Object System.Collections.Generic.List[string]',
-    '    $curlArgs.AddRange([string[]]@("-fsSL", "-C", "-", "--retry", "3", "--connect-timeout", "20", "--speed-limit", "10240", "--speed-time", "30"))',
-    '    if ($proxyMode -eq "off") {',
-    '      $curlArgs.Add("--noproxy")',
-    '      $curlArgs.Add("*")',
-    '    } elseif (-not [string]::IsNullOrWhiteSpace($resolvedProxy)) {',
-    '      $curlArgs.Add("--proxy")',
-    '      $curlArgs.Add($resolvedProxy)',
-    '    }',
-    '    $curlArgs.Add("-o")',
-    '    $curlArgs.Add($dest)',
-    '    $curlArgs.Add($url)',
-    '    $c = Invoke-Step ("curl.exe " + $url) $curlBin ($curlArgs.ToArray())',
-    '    if ($c.code -eq 0 -and (Test-Path $dest)) { return $true }',
-    '  }',
-    '  try {',
-    '    if (Test-Path $dest) { Remove-Item -Force $dest -ErrorAction SilentlyContinue }',
-    '    if ($proxyMode -eq "off") {',
-    '      $prevWebProxy = [System.Net.WebRequest]::DefaultWebProxy',
-    '      try {',
-    '        [System.Net.WebRequest]::DefaultWebProxy = $null',
-    '        Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing',
-    '      } finally {',
-    '        [System.Net.WebRequest]::DefaultWebProxy = $prevWebProxy',
-    '      }',
-    '    } elseif (-not [string]::IsNullOrWhiteSpace($resolvedProxy)) {',
-    '      $proxyUriObj = [System.Uri]$resolvedProxy',
-    '      $proxyBase = $proxyUriObj.Scheme + "://" + $proxyUriObj.Authority',
-    '      if (-not [string]::IsNullOrEmpty($proxyUriObj.UserInfo)) {',
-    '        $userInfoParts = $proxyUriObj.UserInfo.Split([char[]]@(\':\'), 2)',
-    '        $proxyUser = [System.Uri]::UnescapeDataString($userInfoParts[0])',
-    '        $proxyPass = if ($userInfoParts.Length -gt 1) { [System.Uri]::UnescapeDataString($userInfoParts[1]) } else { "" }',
-    '        $secPass = ConvertTo-SecureString $proxyPass -AsPlainText -Force',
-    '        $proxyCred = New-Object System.Management.Automation.PSCredential($proxyUser, $secPass)',
-    '        Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing -Proxy $proxyBase -ProxyCredential $proxyCred',
-    '      } else {',
-    '        Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing -Proxy $proxyBase',
-    '      }',
-    '    } else {',
-    '      Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing',
-    '    }',
-    '    return (Test-Path $dest)',
-    '  } catch {',
-    '    Add-Log ("Invoke-WebRequest failed: " + $_.Exception.Message)',
-    '    return $false',
-    '  }',
-    '}',
+    ...buildWslInstallProxyPsFunctions(),
     '',
     'try {',
     '  if (-not $kernelOnly) {',
@@ -612,7 +531,7 @@ export function buildWslInstallPowerShellScript(options: {
     '',
     '  if (-not $kernelOk -and (Test-ModernWslInstalled)) {',
     '    $wslExe = Resolve-ModernWslExe',
-    '    $w2 = Invoke-Step ($wslExe + " --update --web-download") $wslExe @("--update", "--web-download")',
+    '    $w2 = Invoke-WithWslUpdateProxy { Invoke-Step ($wslExe + " --update --web-download") $wslExe @("--update", "--web-download") }',
     '    if ($w2.code -eq 0 -or $w2.code -eq 3010 -or (Test-RebootText $w2.text)) {',
     '      $kernelOk = $true',
     '      $method = "wsl-web-download"',
@@ -1225,13 +1144,11 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       try {
         const modernMsiUrls = [WSL2_MODERN_MSI_MIRROR_URL, WSL2_MODERN_MSI_GITHUB_URL];
         const kernelMsiUrl = WSL2_KERNEL_UPDATE_MSI_URL;
-        const runtimeProxy = getRuntimeProxyConfig();
-        const proxyByUrl: Record<string, string | null> = {};
-        if (runtimeProxy.mode !== 'off') {
-          for (const targetUrl of [...modernMsiUrls, kernelMsiUrl]) {
-            proxyByUrl[targetUrl] = resolveProxyUrlForTarget(targetUrl, process.env, runtimeProxy);
-          }
-        }
+        const proxyConfig = resolveWslInstallProxyConfig({
+          modernMsiUrls,
+          kernelMsiUrl,
+          wslUpdateTargetUrl: WSL2_MODERN_MSI_GITHUB_URL,
+        });
         const scriptContent = buildWslInstallPowerShellScript({
           resultPath,
           msiTempPath,
@@ -1239,10 +1156,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
           preDownloadedMsiPath: opts?.preDownloadedMsiPath,
           modernMsiUrls,
           kernelMsiUrl,
-          proxyConfig: {
-            mode: runtimeProxy.mode,
-            proxyByUrl,
-          },
+          proxyConfig,
         });
         // UTF-8 with BOM ensures Windows PowerShell 5.1 parses UTF-8 script text reliably
         const scriptBuf = Buffer.from(`\uFEFF${scriptContent}`, 'utf8');

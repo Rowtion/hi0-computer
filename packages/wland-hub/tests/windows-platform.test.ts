@@ -3948,9 +3948,11 @@ test('buildWslInstallPowerShellScript emits proxy flags for custom/system proxie
     mode: 'custom',
     proxyByUrl: {
       [WSL2_MODERN_MSI_MIRROR_URL]: 'http://alice:superSecretPass!@proxy.corp.local:8080/',
-      [WSL2_MODERN_MSI_GITHUB_URL]: 'http://127.0.0.1:7890/',
+      [WSL2_MODERN_MSI_GITHUB_URL]: 'http://user:@proxy.corp.local:8080/',
       [WSL2_KERNEL_UPDATE_MSI_URL]: null,
     },
+    wslUpdateProxyUrl: 'http://user@proxy.corp.local:8080/',
+    wslUpdateNoProxy: 'dl.hi0.dev, localhost',
   };
   const customScript = buildWslInstallPowerShellScript({
     resultPath: 'C:\\Temp\\hi0-wsl-result.json',
@@ -3960,29 +3962,26 @@ test('buildWslInstallPowerShellScript emits proxy flags for custom/system proxie
   });
 
   assert.ok(customScript.includes("$proxyMode = 'custom'"));
-  assert.ok(
-    customScript.includes(
-      `'${WSL2_MODERN_MSI_MIRROR_URL}' = 'http://alice:superSecretPass!@proxy.corp.local:8080/'`,
-    ),
-  );
-  assert.ok(customScript.includes(`'${WSL2_MODERN_MSI_GITHUB_URL}' = 'http://127.0.0.1:7890/'`));
+  assert.ok(customScript.includes(`'${WSL2_MODERN_MSI_MIRROR_URL}' = 'http://alice:superSecretPass!@proxy.corp.local:8080/'`));
+  assert.ok(customScript.includes(`'${WSL2_MODERN_MSI_GITHUB_URL}' = 'http://user:@proxy.corp.local:8080/'`));
+  assert.ok(customScript.includes(`'${WSL2_KERNEL_UPDATE_MSI_URL}' = $null`));
+  assert.ok(customScript.includes('if ($isDirect) {'));
   assert.ok(customScript.includes('$curlArgs.Add("--proxy")'));
   assert.ok(customScript.includes('$curlArgs.Add($resolvedProxy)'));
-  assert.ok(
-    customScript.includes(
-      'Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing -Proxy $proxyBase -ProxyCredential $proxyCred',
-    ),
-  );
-  assert.ok(
-    customScript.includes(
-      'Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing -Proxy $proxyBase',
-    ),
-  );
+  assert.ok(customScript.includes('if ([string]::IsNullOrEmpty($proxyPass)) { New-Object System.Security.SecureString } else { ConvertTo-SecureString $proxyPass -AsPlainText -Force }'));
+  assert.ok(customScript.includes('Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing -Proxy $proxyBase -ProxyCredential $proxyCred'));
+  assert.ok(customScript.includes('Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing -Proxy $proxyBase'));
+  // Fallback wsl.exe --update --web-download applies scoped proxy env and restores in finally
+  assert.ok(customScript.includes("$wslUpdateDirect = $false"));
+  assert.ok(customScript.includes("$wslUpdateProxyUrl = 'http://user@proxy.corp.local:8080/'"));
+  assert.ok(customScript.includes("$wslUpdateNoProxy = 'dl.hi0.dev, localhost'"));
+  assert.ok(customScript.includes('Invoke-WithWslUpdateProxy { Invoke-Step ($wslExe + " --update --web-download")'));
+  assert.ok(customScript.includes('$proxyEnvNames = @("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")'));
   // Step labels never include proxy URL or credentials; Add-Log scrubs embedded credentials
   assert.ok(customScript.includes('Invoke-Step ("curl.exe " + $url) $curlBin ($curlArgs.ToArray())'));
   assert.ok(customScript.includes("[regex]::Replace($clean, '([a-z][a-z0-9+.-]*://)([^\\s/@?#]+)@', '$1***@'"));
 
-  // System mode with WinINET/env resolved proxy
+  // System mode preserves bypassed null URLs and direct wsl.exe handoff
   const systemScript = buildWslInstallPowerShellScript({
     resultPath: 'C:\\Temp\\hi0-wsl-result.json',
     msiTempPath: 'C:\\Windows\\Temp\\hi0-wsl-update.msi',
@@ -3990,14 +3989,18 @@ test('buildWslInstallPowerShellScript emits proxy flags for custom/system proxie
     proxyConfig: {
       mode: 'system',
       proxyByUrl: {
-        [WSL2_MODERN_MSI_MIRROR_URL]: 'http://127.0.0.1:7890/',
+        [WSL2_MODERN_MSI_MIRROR_URL]: null,
+        [WSL2_MODERN_MSI_GITHUB_URL]: 'http://127.0.0.1:7890/',
       },
+      wslUpdateProxyUrl: null,
     },
   });
   assert.ok(systemScript.includes("$proxyMode = 'system'"));
-  assert.ok(systemScript.includes(`'${WSL2_MODERN_MSI_MIRROR_URL}' = 'http://127.0.0.1:7890/'`));
+  assert.ok(systemScript.includes(`'${WSL2_MODERN_MSI_MIRROR_URL}' = $null`));
+  assert.ok(systemScript.includes(`'${WSL2_MODERN_MSI_GITHUB_URL}' = 'http://127.0.0.1:7890/'`));
+  assert.ok(systemScript.includes('$wslUpdateDirect = $true'));
 
-  // Off mode emits --noproxy * and clears DefaultWebProxy, omitting any proxy map entries
+  // Off mode emits --noproxy *, clears DefaultWebProxy + wsl.exe proxy env, omitting any proxy map entries
   const offScript = buildWslInstallPowerShellScript({
     resultPath: 'C:\\Temp\\hi0-wsl-result.json',
     msiTempPath: 'C:\\Windows\\Temp\\hi0-wsl-update.msi',
@@ -4007,27 +4010,30 @@ test('buildWslInstallPowerShellScript emits proxy flags for custom/system proxie
       proxyByUrl: {
         [WSL2_MODERN_MSI_MIRROR_URL]: 'http://should-not-appear:8080/',
       },
+      wslUpdateProxyUrl: 'http://should-not-appear:8080/',
     },
   });
   assert.ok(offScript.includes("$proxyMode = 'off'"));
   assert.ok(offScript.includes('$proxyByUrl = @{}'));
+  assert.ok(offScript.includes('$wslUpdateDirect = $true'));
   assert.ok(!offScript.includes('should-not-appear'));
   assert.ok(offScript.includes('$curlArgs.Add("--noproxy")'));
   assert.ok(offScript.includes('$curlArgs.Add("*")'));
   assert.ok(offScript.includes('[System.Net.WebRequest]::DefaultWebProxy = $null'));
 
-  // parseWslInstallScriptResult redacts any proxy credentials from output
+  // parseWslInstallScriptResult redacts passworded and passwordless proxy credentials from output
   const parsed = parseWslInstallScriptResult(
     JSON.stringify({
       ok: false,
       needsReboot: false,
       method: 'microsoft-modern-wsl-msi',
       exitCode: 1,
-      output: 'curl failed via http://alice:superSecretPass@proxy.corp.local:8080/ timeout',
+      output: 'curl failed via http://alice:superSecretPass@proxy.corp.local:8080/ and http://user@proxy.corp.local:8080/ timeout',
     }),
   );
   assert.ok(parsed?.output);
   assert.ok(!parsed.output.includes('superSecretPass'));
+  assert.ok(!parsed.output.includes('user@proxy.corp.local'));
   assert.ok(parsed.output.includes('http://***@proxy.corp.local:8080/'));
 
   if (process.platform === 'win32') {
