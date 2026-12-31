@@ -1077,7 +1077,7 @@ export class HostBrowserManager {
     null;
   private readonly tabSnapshots = new Map<
     string,
-    { buffer: Buffer; updatedAt: number; url: string; seq: number; hash: string }
+    { buffer: Buffer; updatedAt: number; url: string; seq: number; hash: string | null }
   >();
   private readonly tabSnapshotInFlight = new Map<
     string,
@@ -1653,17 +1653,19 @@ export class HostBrowserManager {
   }
 
   private computeFastBufferHash(buf: Buffer): string {
-    // Fast FNV-1a 64-bit sampled digest (<0.02ms even on 500KB JPEGs) for O(1) frame checkpoints.
-    let h = 0xcbf29ce484222325n;
-    const prime = 0x100000001b3n;
-    const mask = 0xffffffffffffffffn;
+    // Fast dual-lane 32-bit FNV-1a sampled digest (no BigInt heap allocations) for O(1) frame checkpoints.
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
     const len = buf.length;
-    h = ((h ^ BigInt(len)) * prime) & mask;
+    h1 = Math.imul(h1 ^ len, 0x01000193);
+    h2 = Math.imul(h2 ^ len, 0x01000193);
     const stride = len > 4096 ? Math.floor(len / 4096) : 1;
     for (let i = 0; i < len; i += stride) {
-      h = ((h ^ BigInt(buf[i]!)) * prime) & mask;
+      const b = buf[i]!;
+      h1 = Math.imul(h1 ^ b, 0x01000193);
+      h2 = Math.imul(h2 ^ b ^ i, 0x01000193);
     }
-    return h.toString(16).padStart(16, '0');
+    return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
   }
 
   private recordTabSnapshot(
@@ -1676,14 +1678,13 @@ export class HostBrowserManager {
     const prev = this.tabSnapshots.get(targetId);
     const urlChanged = !prev || prev.url !== tab.url;
     const seq = ++this.nextSnapshotSeq;
-    const hash = this.computeFastBufferHash(jpegBuf);
     tab.snapshotSeq = seq;
     this.tabSnapshots.set(targetId, {
       buffer: jpegBuf,
       updatedAt: Date.now(),
       url: tab.url,
       seq,
-      hash,
+      hash: null,
     });
     if (this.screencastFrameListeners.size > 0) {
       const info = { targetId, seq };
@@ -1745,6 +1746,7 @@ export class HostBrowserManager {
         this.screencastTargetId === id &&
         this.frameSubscribers.size > 0,
     );
+    const hash = cached.hash ?? (cached.hash = this.computeFastBufferHash(cached.buffer));
     return {
       buffer: cached.buffer,
       // While CDP screencast is actively streaming this tab, Chromium only pushes frames on
@@ -1754,7 +1756,7 @@ export class HostBrowserManager {
       capturedAt: cached.updatedAt,
       targetId: id,
       seq: cached.seq,
-      hash: cached.hash,
+      hash,
     };
   }
 

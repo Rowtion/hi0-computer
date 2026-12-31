@@ -841,3 +841,115 @@ test('HostBrowserManager.stop() terminates the decode worker cleanly and worker 
     await harness.cleanup();
   }
 });
+
+test('recordTabSnapshot skips eager hashing and getLatestScreencastJpeg computes and caches 16-char hex hashes lazily', async () => {
+  const harness = await createMockHostBrowser();
+  try {
+    await harness.mgr.newTab('https://example.com/');
+    const frames: HostBrowserFrameEvent[] = [];
+    const unsub = harness.mgr.subscribeFrames((f) => frames.push(f));
+    await waitFor(() => harness.cdpSent.some((c) => c.method === 'Page.startScreencast'));
+
+    const activeSid = harness.cdpSent.find((c) => c.method === 'Page.startScreencast')?.sessionId;
+    assert.ok(activeSid);
+    const ws = harness.getSocket()!;
+
+    const internal = harness.mgr as unknown as {
+      computeFastBufferHash: (buf: Buffer) => string;
+      tabSnapshots: Map<string, { buffer: Buffer; hash: string | null; seq: number }>;
+    };
+    const origComputeHash = internal.computeFastBufferHash.bind(harness.mgr);
+    let hashCalls = 0;
+    internal.computeFastBufferHash = (buf: Buffer) => {
+      hashCalls += 1;
+      return origComputeHash(buf);
+    };
+
+    // 1. Small buffer (<= 4096 bytes, stride = 1): recording screencast frame must NOT hash eagerly
+    const frame1 = Buffer.concat([
+      makeMinimalJpeg(1280, 800).subarray(0, -2),
+      Buffer.alloc(128, 0x11),
+      Buffer.from([0xff, 0xd9]),
+    ]);
+    ws.send(
+      JSON.stringify({
+        method: 'Page.screencastFrame',
+        sessionId: activeSid,
+        params: {
+          sessionId: 601,
+          data: frame1.toString('base64'),
+          metadata: { deviceWidth: 1280, deviceHeight: 800 },
+        },
+      }),
+    );
+    await waitFor(() => frames.length >= 1);
+    assert.equal(hashCalls, 0, 'recordTabSnapshot must skip eager hashing during screencast delivery');
+
+    const targetId = frames[0]!.targetId;
+    assert.ok(targetId, 'Delivered screencast frame must include targetId');
+    const snapshotEntry1 = internal.tabSnapshots.get(targetId);
+    assert.ok(snapshotEntry1);
+    assert.equal(snapshotEntry1.hash, null, 'Stored snapshot hash must start as null before first read');
+
+    // 2. First getLatestScreencastJpeg lazily computes a 16-char lowercase hex hash and caches it
+    const latest1a = harness.mgr.getLatestScreencastJpeg(targetId);
+    assert.ok(latest1a);
+    assert.match(latest1a.hash, /^[0-9a-f]{16}$/);
+    assert.equal(hashCalls, 1, 'First getLatestScreencastJpeg call must compute hash once');
+    assert.equal(snapshotEntry1.hash, latest1a.hash, 'Computed hash must be cached on snapshot entry');
+
+    // Subsequent read reuses the cached hash without recomputing
+    const latest1b = harness.mgr.getLatestScreencastJpeg(targetId);
+    assert.ok(latest1b);
+    assert.equal(latest1b.hash, latest1a.hash);
+    assert.equal(hashCalls, 1, 'Subsequent getLatestScreencastJpeg calls must reuse cached hash');
+
+    // 3. Overwriting snapshot with changed small-buffer bytes resets hash to null and yields a new hash
+    const frame2 = Buffer.from(frame1);
+    frame2[frame2.length - 3] = 0x22;
+    ws.send(
+      JSON.stringify({
+        method: 'Page.screencastFrame',
+        sessionId: activeSid,
+        params: {
+          sessionId: 602,
+          data: frame2.toString('base64'),
+          metadata: { deviceWidth: 1280, deviceHeight: 800 },
+        },
+      }),
+    );
+    await waitFor(() => frames.length >= 2);
+    assert.equal(hashCalls, 1, 'New frame must not eagerly compute hash');
+    assert.equal(
+      internal.tabSnapshots.get(targetId)?.hash,
+      null,
+      'Overwriting snapshot for same targetId must reset cached hash to null',
+    );
+
+    const latest2 = harness.mgr.getLatestScreencastJpeg(targetId);
+    assert.ok(latest2);
+    assert.match(latest2.hash, /^[0-9a-f]{16}$/);
+    assert.notEqual(latest2.hash, latest1a.hash, 'Changed frame bytes must produce a different hash');
+    assert.equal(hashCalls, 2);
+
+    // 4. Large buffer (> 4096 bytes, sampled stride > 1): changed sampled bytes produce different hash
+    const largeFrameA = Buffer.concat([
+      makeMinimalJpeg(1280, 800).subarray(0, -2),
+      Buffer.alloc(24_000, 0x33),
+      Buffer.from([0xff, 0xd9]),
+    ]);
+    const largeFrameB = Buffer.from(largeFrameA);
+    largeFrameB[0] = 0xfe;
+    const largeHashA1 = origComputeHash(largeFrameA);
+    const largeHashA2 = origComputeHash(largeFrameA);
+    const largeHashB = origComputeHash(largeFrameB);
+    assert.match(largeHashA1, /^[0-9a-f]{16}$/);
+    assert.equal(largeHashA1, largeHashA2, 'Hash must be deterministic for identical buffers');
+    assert.notEqual(largeHashA1, largeHashB, 'Changed sampled bytes in large buffer must change hash');
+
+    unsub();
+  } finally {
+    await harness.cleanup();
+  }
+});
+
