@@ -2,22 +2,28 @@ import { createHmac, randomBytes } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import {
   chmodSync,
+  closeSync,
+  constants,
   existsSync,
+  lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   renameSync,
   rmSync,
-  writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { isIP } from 'node:net';
-import { extname, join } from 'node:path';
+import { dirname, extname, join } from 'node:path';
 import {
   classifyResolvedAddress,
   getBlockedLocalOrRebindHostnameReason,
   type DnsLookupFn,
 } from '../egress-proxy.js';
+import { realpathCanonical } from '../platform.js';
 import { proxyFetch } from '../proxy-fetch.js';
 import { redactSecretText } from '../redaction.js';
+import { assertSafeSharedAncestors } from '../space-config.js';
 import type { ResolvedAgentReference } from './artifact-reference.js';
 import { ARTIFACT_PAGE_FILE, type ArtifactStore } from './artifact-store.js';
 
@@ -100,19 +106,39 @@ const SHARE_CONFIG_FILE = '.share-config.json';
 const PENDING_TAKEDOWNS_FILE = '.pending-share-takedowns.json';
 const PUBLIC_SHARE_RECORD_FILE = 'public-share.json';
 const TEXT_EXTS = new Set([
-  '.html',
-  '.htm',
-  '.js',
-  '.mjs',
-  '.cjs',
-  '.css',
-  '.json',
-  '.md',
-  '.txt',
-  '.svg',
-  '.csv',
-  '.xml',
+  '.html', '.htm', '.js', '.mjs', '.cjs', '.css', '.json', '.md', '.txt', '.svg', '.csv', '.xml',
 ]);
+
+function ensureHostDir(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32') {
+    try { chmodSync(dir, 0o700); } catch { /* Non-fatal */ }
+  }
+}
+
+function writeHostFileAtomic(dir: string, filename: string, content: string): void {
+  ensureHostDir(dir);
+  const tmpPath = join(dir, `.${filename}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`);
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+  const fd = openSync(tmpPath, flags, 0o600);
+  let closed = false;
+  try {
+    const buf = Buffer.from(content, 'utf8');
+    for (let offset = 0; offset < buf.length; ) {
+      offset += writeSync(fd, buf, offset, buf.length - offset);
+    }
+    closeSync(fd);
+    closed = true;
+    if (process.platform !== 'win32') {
+      try { chmodSync(tmpPath, 0o600); } catch { /* Non-fatal */ }
+    }
+    renameSync(tmpPath, join(dir, filename));
+  } catch (err) {
+    if (!closed) { try { closeSync(fd); } catch { /* ignore */ } }
+    try { rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+    throw err;
+  }
+}
 
 function resolvePositiveMs(value: number | undefined, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback;
@@ -333,8 +359,8 @@ export class ArtifactPublicShareManager {
   }
 
   private getPendingTakedownsPath(): string | null {
-    const root = this.store.getArtifactsRootDir();
-    return root ? join(root, PENDING_TAKEDOWNS_FILE) : null;
+    const hostRoot = this.store.getHostArtifactStateDir();
+    return hostRoot ? join(hostRoot, PENDING_TAKEDOWNS_FILE) : null;
   }
 
   private readPendingTakedowns(): PendingPublicShareTakedown[] {
@@ -371,23 +397,14 @@ export class ArtifactPublicShareManager {
   }
 
   private writePendingTakedowns(entries: PendingPublicShareTakedown[]): void {
-    const root = this.store.getArtifactsRootDir();
-    if (!root) return;
-    const journalPath = join(root, PENDING_TAKEDOWNS_FILE);
+    const hostRoot = this.store.getHostArtifactStateDir();
+    if (!hostRoot) return;
+    const journalPath = join(hostRoot, PENDING_TAKEDOWNS_FILE);
     if (entries.length === 0) {
       rmSync(journalPath, { force: true });
       return;
     }
-    mkdirSync(root, { recursive: true });
-    const tmpPath = join(root, `${PENDING_TAKEDOWNS_FILE}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`);
-    const payload = `${JSON.stringify(entries, null, 2)}\n`;
-    writeFileSync(tmpPath, payload, { mode: 0o600 });
-    try {
-      chmodSync(tmpPath, 0o600);
-    } catch {
-      // Ignore on filesystems that do not support POSIX chmod
-    }
-    renameSync(tmpPath, journalPath);
+    writeHostFileAtomic(hostRoot, PENDING_TAKEDOWNS_FILE, `${JSON.stringify(entries, null, 2)}\n`);
   }
 
   private enqueuePendingTakedown(input: {
@@ -566,22 +583,21 @@ export class ArtifactPublicShareManager {
     if (!hostRoot) {
       throw new Error('Artifact host state directory is unavailable.');
     }
-    mkdirSync(hostRoot, { recursive: true, mode: 0o700 });
-    try {
-      if (process.platform !== 'win32') chmodSync(hostRoot, 0o700);
-    } catch {
-      // Non-fatal
-    }
+    ensureHostDir(hostRoot);
     // Never trust or retain a legacy owner key under <spaceDir>/.hi0/artifacts/
     const legacyRoot = this.store.getArtifactsRootDir();
     if (legacyRoot) {
-      const legacyKeyPath = join(legacyRoot, OWNER_KEY_FILE);
-      if (existsSync(legacyKeyPath)) {
-        try {
+      try {
+        const spaceReal = realpathCanonical(dirname(dirname(legacyRoot)));
+        const safeLegacyRoot = join(spaceReal, '.hi0', 'artifacts');
+        assertSafeSharedAncestors(spaceReal, safeLegacyRoot, false);
+        const legacyKeyPath = join(safeLegacyRoot, OWNER_KEY_FILE);
+        const lst = lstatSync(legacyKeyPath);
+        if (!lst.isSymbolicLink() && lst.isFile()) {
           rmSync(legacyKeyPath, { force: true });
-        } catch {
-          // Non-fatal
         }
+      } catch {
+        // Non-fatal (missing path, symlink ancestor, or non-regular file)
       }
     }
     const keyPath = join(hostRoot, OWNER_KEY_FILE);
@@ -590,12 +606,7 @@ export class ArtifactPublicShareManager {
       if (existing.length >= 32) return existing;
     }
     const fresh = randomBytes(32).toString('hex');
-    writeFileSync(keyPath, `${fresh}\n`, { mode: 0o600 });
-    try {
-      if (process.platform !== 'win32') chmodSync(keyPath, 0o600);
-    } catch {
-      // Non-fatal
-    }
+    writeHostFileAtomic(hostRoot, OWNER_KEY_FILE, `${fresh}\n`);
     return fresh;
   }
 
@@ -643,9 +654,9 @@ export class ArtifactPublicShareManager {
   }
 
   getConfiguredEndpoint(): string | null {
-    const root = this.store.getArtifactsRootDir();
-    if (root) {
-      const cfgPath = join(root, SHARE_CONFIG_FILE);
+    const hostRoot = this.store.getHostArtifactStateDir();
+    if (hostRoot) {
+      const cfgPath = join(hostRoot, SHARE_CONFIG_FILE);
       if (existsSync(cfgPath)) {
         try {
           const parsed = JSON.parse(readFileSync(cfgPath, 'utf8')) as { endpoint?: unknown };
@@ -663,10 +674,9 @@ export class ArtifactPublicShareManager {
   }
 
   setConfiguredEndpoint(rawEndpoint: string | null): string | null {
-    const root = this.store.getArtifactsRootDir();
-    if (!root) return null;
-    mkdirSync(root, { recursive: true });
-    const cfgPath = join(root, SHARE_CONFIG_FILE);
+    const hostRoot = this.store.getHostArtifactStateDir();
+    if (!hostRoot) return null;
+    const cfgPath = join(hostRoot, SHARE_CONFIG_FILE);
     if (rawEndpoint === null || rawEndpoint.trim() === '') {
       rmSync(cfgPath, { force: true });
       return this.defaultEndpoint;
@@ -677,16 +687,18 @@ export class ArtifactPublicShareManager {
     if (!validated.ok) {
       throw new Error(validated.error);
     }
-    writeFileSync(cfgPath, `${JSON.stringify({ endpoint: validated.endpoint }, null, 2)}\n`, {
-      mode: 0o600,
-    });
+    writeHostFileAtomic(
+      hostRoot,
+      SHARE_CONFIG_FILE,
+      `${JSON.stringify({ endpoint: validated.endpoint }, null, 2)}\n`,
+    );
     return validated.endpoint;
   }
 
   private readRecord(id: string): ArtifactPublicShareRecord | null {
-    const dir = this.store.getArtifactDir(id);
-    if (!dir) return null;
-    const recPath = join(dir, PUBLIC_SHARE_RECORD_FILE);
+    const hostDir = this.store.getHostArtifactDir(id);
+    if (!hostDir) return null;
+    const recPath = join(hostDir, PUBLIC_SHARE_RECORD_FILE);
     if (!existsSync(recPath)) return null;
     try {
       const parsed = JSON.parse(readFileSync(recPath, 'utf8')) as Partial<ArtifactPublicShareRecord>;
@@ -715,16 +727,17 @@ export class ArtifactPublicShareManager {
   }
 
   private writeRecord(id: string, record: ArtifactPublicShareRecord): void {
-    const dir = this.store.getArtifactDir(id);
-    if (!dir) return;
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, PUBLIC_SHARE_RECORD_FILE), `${JSON.stringify(record, null, 2)}\n`);
+    const hostRoot = this.store.getHostArtifactStateDir();
+    const hostDir = this.store.getHostArtifactDir(id);
+    if (!hostRoot || !hostDir) return;
+    ensureHostDir(hostRoot);
+    writeHostFileAtomic(hostDir, PUBLIC_SHARE_RECORD_FILE, `${JSON.stringify(record, null, 2)}\n`);
   }
 
   private removeRecord(id: string): void {
-    const dir = this.store.getArtifactDir(id);
-    if (!dir) return;
-    rmSync(join(dir, PUBLIC_SHARE_RECORD_FILE), { force: true });
+    const hostDir = this.store.getHostArtifactDir(id);
+    if (!hostDir) return;
+    rmSync(join(hostDir, PUBLIC_SHARE_RECORD_FILE), { force: true });
   }
 
   getState(id: string): ArtifactPublicShareState {

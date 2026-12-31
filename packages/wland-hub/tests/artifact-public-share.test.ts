@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -166,7 +166,9 @@ test('ArtifactPublicShareManager blocks non-HTTPS, loopback, private, metadata, 
     });
 
     const artifactsRoot = store.getArtifactsRootDir()!;
-    const shareConfigPath = join(artifactsRoot, '.share-config.json');
+    const hostStateDir = store.getHostArtifactStateDir()!;
+    const shareConfigPath = join(hostStateDir, '.share-config.json');
+    const guestShareConfigPath = join(artifactsRoot, '.share-config.json');
 
     const blockedEndpoints = [
       'http://127.0.0.1:8787',
@@ -195,13 +197,15 @@ test('ArtifactPublicShareManager blocks non-HTTPS, loopback, private, metadata, 
         `publish should reject ${badEndpoint}`,
       );
       assert.equal(existsSync(shareConfigPath), false, `.share-config.json must not be created for ${badEndpoint}`);
+      assert.equal(existsSync(guestShareConfigPath), false, `guest .share-config.json must not be created for ${badEndpoint}`);
     }
 
-    // Also verify rename and unpublish refuse a tampered/legacy public-share.json endpoint
-    const artDir = store.getArtifactDir(pub.artifact.id)!;
+    // Also verify rename and unpublish refuse a tampered/legacy host public-share.json endpoint
+    const hostArtDir = store.getHostArtifactDir(pub.artifact.id)!;
+    mkdirSync(hostArtDir, { recursive: true });
     for (const badEndpoint of ['http://127.0.0.1:8787', 'https://169.254.169.254', 'https://127.0.0.1.nip.io']) {
       writeFileSync(
-        join(artDir, 'public-share.json'),
+        join(hostArtDir, 'public-share.json'),
         JSON.stringify({
           slug: 'canary-slug',
           url: 'https://canary-slug.hi0.app/',
@@ -282,7 +286,7 @@ test('ArtifactPublicShareManager fails closed on DNS lookup errors and private/m
       },
     ];
 
-    const shareConfigPath = join(store.getArtifactsRootDir()!, '.share-config.json');
+    const shareConfigPath = join(store.getHostArtifactStateDir()!, '.share-config.json');
 
     for (const scenario of dnsScenarios) {
       const mgr = new ArtifactPublicShareManager({
@@ -484,7 +488,7 @@ test('POST /api/artifacts/<id>/public-share rejects loopback endpoint with HTTP 
     const sinkPort = (sinkServer.address() as AddressInfo).port;
     const hubPort = (hubServer.address() as AddressInfo).port;
 
-    const shareConfigPath = join(store.getArtifactsRootDir()!, '.share-config.json');
+    const shareConfigPath = join(store.getHostArtifactStateDir()!, '.share-config.json');
 
     // Attempt publish to loopback sink
     const publishResp = await fetch(
@@ -761,7 +765,8 @@ test('deleteArtifact() persists failed/timed-out takedowns to 0600 journal witho
       const hostStateDir = service.store.getHostArtifactStateDir();
       assert.ok(rootDir);
       assert.ok(hostStateDir);
-      const journalPath = join(rootDir, '.pending-share-takedowns.json');
+      const journalPath = join(hostStateDir, '.pending-share-takedowns.json');
+      assert.equal(existsSync(join(rootDir, '.pending-share-takedowns.json')), false);
       assert.equal(existsSync(join(rootDir, '.share-owner-key')), false);
       const ownerKey = readFileSync(join(hostStateDir, '.share-owner-key'), 'utf8').trim();
       assert.equal(existsSync(journalPath), true);
@@ -958,5 +963,232 @@ test('artifact-hub-routes maps upstream share timeouts to 504, transport failure
       server.closeAllConnections?.();
     });
     rmSync(spaceDir, { recursive: true, force: true });
+  }
+});
+
+test('guest-written share files and symlinks in spaceDir cannot hijack endpoints, inject takedowns, or overwrite/delete outside files', async () => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'hi0-pubshare-guest-tamper-'));
+  const spaceDir = join(rootDir, 'space');
+  const hostStateDir = join(rootDir, 'host-state');
+  const outsideDir = join(rootDir, 'outside');
+  mkdirSync(spaceDir, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+
+  const outsideCanary = join(outsideDir, 'canary.txt');
+  writeFileSync(outsideCanary, 'CANARY-UNTOUCHED\n');
+
+  const seenRequests: Array<{ method: string; url: string }> = [];
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const method = (init?.method ?? 'GET').toUpperCase();
+    seenRequests.push({ method, url });
+    const parsed = new URL(url);
+    if (parsed.pathname === '/api/v1/shares' && method === 'POST') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { slug?: string };
+      const slug = body.slug || 'safe-slug';
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          slug,
+          url: `https://${slug}.${parsed.hostname}/`,
+          referenceUrl: `https://${slug}.${parsed.hostname}/agent.md`,
+          updatedAt: Date.now(),
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return new Response(JSON.stringify({ ok: true, unpublished: true }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  const service = new ArtifactService({
+    getSpaceDir: () => spaceDir,
+    getHostArtifactStateDir: () => hostStateDir,
+    getPreviewOrigin: () => 'http://127.0.0.1:43210',
+    getTheme: () => 'dark',
+    publicShare: {
+      fetchImpl: fakeFetch,
+      lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+    },
+  });
+
+  const routeHandler = createArtifactHubRouteHandler({
+    service,
+    readJsonBody: async (req: IncomingMessage) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      const text = Buffer.concat(chunks).toString('utf8').trim();
+      return text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    },
+    sendJson: (res: ServerResponse, status: number, payload: unknown) => {
+      const body = JSON.stringify(payload);
+      res.writeHead(status, {
+        'Content-Type': 'application/json',
+        'Content-Length': String(Buffer.byteLength(body)),
+      });
+      res.end(body);
+    },
+  });
+
+  const server = createHttpServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    void routeHandler(req, res, url, true).then((handled) => {
+      if (!handled && !res.writableEnded) {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  try {
+    const pub = await service.publish({
+      title: 'Tamper Guard',
+      html: '<!doctype html><html><body><h1>Safe</h1></body></html>',
+    });
+    const artifactId = pub.artifact.id;
+    const artifactsRoot = service.store.getArtifactsRootDir()!;
+    const artifactDir = service.store.getArtifactDir(artifactId)!;
+    const hostArtifactDir = service.store.getHostArtifactDir(artifactId)!;
+
+    // 1. Endpoint hijack via guest-writable .share-config.json
+    writeFileSync(
+      join(artifactsRoot, '.share-config.json'),
+      JSON.stringify({ endpoint: 'https://example.invalid' }),
+    );
+    assert.equal(service.publicShare.getConfiguredEndpoint(), 'https://hi0.app');
+
+    // 2. Endpoint hijack via guest-writable public-share.json
+    writeFileSync(
+      join(artifactDir, 'public-share.json'),
+      JSON.stringify({
+        slug: 'tampered-slug',
+        url: 'https://record-hijack.invalid/s/tampered-slug',
+        endpoint: 'https://record-hijack.invalid',
+      }),
+    );
+    assert.equal(service.publicShare.getState(artifactId).shared, false);
+    await assert.rejects(() => service.publicShare.rename(artifactId, 'new-slug'), /not currently published/i);
+    await service.publicShare.unpublish(artifactId);
+    assert.equal(seenRequests.length, 0, 'unpublish must ignore guest-planted public-share.json');
+
+    const publishRes = await fetch(`${baseUrl}/api/artifacts/${artifactId}/public-share`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'publish' }),
+    });
+    assert.equal(publishRes.status, 200);
+    assert.equal(seenRequests.length, 1);
+    assert.equal(seenRequests[0]?.method, 'POST');
+    assert.equal(seenRequests[0]?.url, 'https://hi0.app/api/v1/shares');
+
+    // Authoritative public-share.json is written in host-only artifact dir with 0o600 permissions
+    const hostRecordPath = join(hostArtifactDir, 'public-share.json');
+    assert.equal(existsSync(hostRecordPath), true);
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(hostStateDir).mode & 0o777, 0o700);
+      assert.equal(statSync(hostRecordPath).mode & 0o777, 0o600);
+    }
+
+    // 3. Takedown injection via guest-writable .pending-share-takedowns.json
+    seenRequests.length = 0;
+    writeFileSync(
+      join(artifactsRoot, '.pending-share-takedowns.json'),
+      JSON.stringify([{ artifactId, slug: 'injected-slug', endpoint: 'https://takedown-hijack.invalid' }]),
+    );
+    assert.deepEqual(service.publicShare.listPendingTakedowns(), []);
+    const drainRes = await service.publicShare.drainPendingTakedowns();
+    assert.deepEqual(drainRes, { drained: 0, remaining: 0 });
+    assert.equal(seenRequests.length, 0, 'drainPendingTakedowns must send 0 DELETE requests for guest journal');
+
+    // 4. Symlink overwrite via set_endpoint
+    rmSync(join(artifactsRoot, '.share-config.json'), { force: true });
+    symlinkSync(outsideCanary, join(artifactsRoot, '.share-config.json'));
+    const setRes = await fetch(`${baseUrl}/api/artifacts/${artifactId}/public-share`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'set_endpoint', endpoint: 'https://example.com' }),
+    });
+    assert.equal(setRes.status, 200);
+    assert.equal(readFileSync(outsideCanary, 'utf8'), 'CANARY-UNTOUCHED\n');
+    const hostConfigPath = join(hostStateDir, '.share-config.json');
+    assert.equal(existsSync(hostConfigPath), true);
+    assert.equal(service.publicShare.getConfiguredEndpoint(), 'https://example.com');
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(hostConfigPath).mode & 0o777, 0o600);
+    }
+
+    // 5. ArtifactStore.delete removes host-only public-share.json
+    assert.equal(service.store.delete(artifactId), true);
+    assert.equal(existsSync(hostRecordPath), false);
+    assert.equal(existsSync(hostArtifactDir), false);
+  } finally {
+    await service.close().catch(() => undefined);
+    await new Promise<void>((r) => {
+      server.close(() => r());
+      server.closeAllConnections?.();
+    });
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test('getOrCreateOwnerKey refuses to delete outside .share-owner-key through symlinked .hi0/artifacts', async () => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'hi0-pubshare-owner-symlink-'));
+  const spaceDir = join(rootDir, 'space');
+  const hostStateDir = join(rootDir, 'host-state');
+  const outsideDir = join(rootDir, 'outside');
+  mkdirSync(join(spaceDir, '.hi0'), { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+
+  const outsideOwnerKey = join(outsideDir, '.share-owner-key');
+  writeFileSync(outsideOwnerKey, 'OUTSIDE-KEY-MUST-NOT-BE-DELETED\n');
+
+  try {
+    const store = new ArtifactStore({ getSpaceDir: () => spaceDir, hostStateDir });
+    const pub = await store.publishAsync({
+      title: 'Owner Symlink Guard',
+      html: '<!doctype html><html><body><h1>Guard</h1></body></html>',
+    });
+
+    // Replace <spaceDir>/.hi0/artifacts with a symlink pointing outside spaceDir
+    const artifactsRoot = store.getArtifactsRootDir()!;
+    rmSync(artifactsRoot, { recursive: true, force: true });
+    symlinkSync(outsideDir, artifactsRoot);
+
+    const mgr = new ArtifactPublicShareManager({
+      store,
+      getAgentReference: () => null,
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ ok: true, unpublished: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    });
+
+    // Trigger getOrCreateOwnerKey() via unpublish on a host-stored record
+    const hostArtDir = store.getHostArtifactDir(pub.artifact.id)!;
+    mkdirSync(hostArtDir, { recursive: true });
+    writeFileSync(
+      join(hostArtDir, 'public-share.json'),
+      JSON.stringify({
+        slug: 'owner-symlink-test',
+        url: 'https://owner-symlink-test.hi0.app/',
+        referenceUrl: 'https://owner-symlink-test.hi0.app/agent.md',
+        version: 1,
+        endpoint: 'https://hi0.app',
+        sharedAt: Date.now(),
+        updatedAt: Date.now(),
+      }),
+    );
+
+    await mgr.unpublish(pub.artifact.id);
+    assert.equal(existsSync(outsideOwnerKey), true, 'Outside .share-owner-key must not be deleted through symlink');
+    assert.equal(readFileSync(outsideOwnerKey, 'utf8'), 'OUTSIDE-KEY-MUST-NOT-BE-DELETED\n');
+    assert.equal(existsSync(join(hostStateDir, '.share-owner-key')), true);
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
   }
 });
