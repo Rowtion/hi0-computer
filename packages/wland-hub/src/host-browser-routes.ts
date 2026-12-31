@@ -37,6 +37,7 @@ import {
   type HostBrowserViewport,
 } from './host-browser-manager.js';
 import type { OffscreenPageVerificationResult } from './deliverable-quality-gate.js';
+import type { OffscreenInspectOptions } from './host-browser-offscreen-pool.js';
 import type {
   CdpBatchCommand,
   CdpBatchResult,
@@ -197,21 +198,12 @@ export interface HostBrowserLike {
   ): Promise<OffscreenPageVerificationResult>;
   inspectOffscreenPageUrl?(
     url: string,
-    options?: {
-      timeoutMs?: number;
-      width?: number;
-      height?: number;
-      theme?: 'light' | 'dark';
-      captureScreenshot?: boolean;
-      actions?: ReadonlyArray<{
-        type: 'eval' | 'click' | 'type' | 'wait';
-        selector?: string;
-        expression?: string;
-        text?: string;
-        ms?: number;
-      }>;
-    },
+    options?: OffscreenInspectOptions,
   ): Promise<OffscreenPageVerificationResult>;
+  inspectOffscreenPageViewports?(
+    url: string,
+    options?: OffscreenInspectOptions,
+  ): Promise<OffscreenPageVerificationResult[]>;
 }
 
 export interface HostBrowserRuntimeBridge {
@@ -284,21 +276,12 @@ export interface HostBrowserRuntimeBridge {
   ): Promise<OffscreenPageVerificationResult>;
   inspectOffscreenPageUrl?(
     url: string,
-    options?: {
-      timeoutMs?: number;
-      width?: number;
-      height?: number;
-      theme?: 'light' | 'dark';
-      captureScreenshot?: boolean;
-      actions?: ReadonlyArray<{
-        type: 'eval' | 'click' | 'type' | 'wait';
-        selector?: string;
-        expression?: string;
-        text?: string;
-        ms?: number;
-      }>;
-    },
+    options?: OffscreenInspectOptions,
   ): Promise<OffscreenPageVerificationResult>;
+  inspectOffscreenPageViewports?(
+    url: string,
+    options?: OffscreenInspectOptions,
+  ): Promise<OffscreenPageVerificationResult[]>;
 }
 
 export interface HostBrowserRouteControllerDeps {

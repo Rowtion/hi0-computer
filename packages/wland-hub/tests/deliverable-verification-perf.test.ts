@@ -439,9 +439,13 @@ test('HostBrowserManager.verifyOffscreenPageUrl fast-path resolves immediately w
     internal.targetToSession.set(targetId, sid);
     return sid;
   };
-  internal.sendRaw = async (method: string) => {
+  internal.sendRaw = async (method: string, params?: Record<string, unknown>) => {
     if (method === 'Target.createTarget') return { targetId: 'tid-fast' };
     if (method === 'Runtime.evaluate') {
+      const expr = String(params?.expression ?? '');
+      if (expr.includes('sessionStorage')) {
+        return { result: { value: undefined } };
+      }
       evalCount += 1;
       return {
         result: {
@@ -470,12 +474,14 @@ test('HostBrowserManager.verifyOffscreenPageUrl fast-path resolves immediately w
   assert.equal(res.ok, true);
   assert.equal(res.visibleTextLength, 42);
   assert.equal(res.visualElementCount, 2);
-  assert.equal(evalCount, 1, 'Fast-path should only run a single Runtime.evaluate');
-  assert.equal(closeCount, 1);
+  assert.equal(evalCount, 1, 'Fast-path should only run a single probe Runtime.evaluate');
+  assert.equal(closeCount, 0, 'Healthy target should be retained in warm pool until stop');
   assert.ok(
     elapsedMs < 40,
     `Fast-path should resolve without 60ms poll or 45ms sleep (took ${elapsedMs}ms)`,
   );
+  await manager.stop();
+  assert.equal(closeCount, 1, 'stop() should close pooled warm target');
   assertZeroOffscreenLeaks(internal);
 });
 
@@ -547,13 +553,17 @@ test('HostBrowserManager.verifyOffscreenPageUrl waits on CDP load events, catche
   assert.equal(okRes.ok, true);
   assert.equal(okRes.visibleTextLength, 100);
   assert.ok(elapsed >= 12 && elapsed < 55, `Expected immediate wakeup after 15ms load event (took ${elapsed}ms)`);
+  await manager.stop();
   assertZeroOffscreenLeaks(internal);
 
   // 2. Uncaught JS exception caught via Runtime.exceptionThrown
   evalCallsBySession.clear();
-  internal.sendRaw = async (method: string, _params, sessionId) => {
+  internal.sendRaw = async (method: string, params, sessionId) => {
     if (method === 'Target.createTarget') return { targetId: 'tid-exc' };
     if (method === 'Runtime.evaluate' && sessionId) {
+      if (String(params?.expression ?? '').includes('sessionStorage')) {
+        return { result: { value: undefined } };
+      }
       internal.handleCdpEvent(
         'Runtime.exceptionThrown',
         { exceptionDetails: { text: 'Uncaught ReferenceError: chartLib is not defined' } },
@@ -577,6 +587,7 @@ test('HostBrowserManager.verifyOffscreenPageUrl waits on CDP load events, catche
   });
   assert.equal(excRes.ok, false);
   assert.match(excRes.reason ?? '', /Uncaught JS exception/);
+  await manager.stop();
   assertZeroOffscreenLeaks(internal);
 
   // 3. Blank page caught after load
@@ -602,6 +613,7 @@ test('HostBrowserManager.verifyOffscreenPageUrl waits on CDP load events, catche
   );
   assert.equal(blankRes.ok, false);
   assert.match(blankRes.reason ?? '', /completely blank/);
+  await manager.stop();
   assertZeroOffscreenLeaks(internal);
 
   // 4. Timeout cleanup (never fires loadEventFired)
@@ -708,6 +720,7 @@ test('HostBrowserManager.verifyOffscreenPageUrl bounds concurrent probes to 3 an
     assert.equal(r.ok, true);
   }
   assert.equal(maxActiveTargets, 3, `Expected max 3 concurrent CDP targets, saw ${maxActiveTargets}`);
+  await manager.stop();
   assertZeroOffscreenLeaks(internal);
 });
 
@@ -1224,6 +1237,9 @@ test('HostBrowserManager.inspectOffscreenPageUrl wakes on event-driven load, cle
       return { targetId: probeTargetId };
     }
     if (method === 'Page.navigate') {
+      if (String(params?.url ?? '').startsWith('about:blank')) {
+        return { frameId: 'main-frame-blank' };
+      }
       clearedBeforeNavigate = !internal.offscreenLoadedTargets.has(probeTargetId);
       setTimeout(() => {
         internal.handleCdpEvent(
@@ -1275,6 +1291,7 @@ test('HostBrowserManager.inspectOffscreenPageUrl wakes on event-driven load, cle
   assert.equal(combinedEvalCount, 1, 'Expected single combined DOM + SPA MutationObserver + graphics evaluate');
   assert.ok(lastExpr.includes('MutationObserver'), 'Combined inspect must include bounded SPA hydration MutationObserver');
   assert.ok(elapsedMs < 600, `Expected fast event-driven load + single inspect, took ${Math.round(elapsedMs)}ms`);
+  await manager.stop();
   assertZeroOffscreenLeaks(internal);
 });
 
@@ -1343,6 +1360,7 @@ test('HostBrowserManager.inspectOffscreenPageUrl skips 80ms idle sleep when idle
       measureFps: opts.measureFps,
     });
     const elapsedMs = performance.now() - t0;
+    await manager.stop();
     assertZeroOffscreenLeaks(internal);
     return { res, elapsedMs, lastGfxExpr };
   };
@@ -1366,13 +1384,13 @@ test('HostBrowserManager.inspectOffscreenPageUrl skips 80ms idle sleep when idle
     `Expected theme-only probe to avoid Node-side 80ms sleep, took ${Math.round(withTheme.elapsedMs)}ms`,
   );
 
-  // Actions executed -> runs 80ms settle delay
+  // Actions executed -> uses batched rAF settle without unconditional 80ms sleep
   const withAction = await runCase({ actions: [{ type: 'eval', expression: '1 + 1' }] });
   assert.equal(withAction.res.ok, true);
   assert.equal(withAction.res.actionResults?.length, 1);
   assert.ok(
-    withAction.elapsedMs >= 70,
-    `Expected post-action probe to wait ~80ms settle delay, took ${Math.round(withAction.elapsedMs)}ms`,
+    withAction.elapsedMs < 60,
+    `Expected post-action probe to skip unconditional 80ms sleep via rAF settle, took ${Math.round(withAction.elapsedMs)}ms`,
   );
 });
 

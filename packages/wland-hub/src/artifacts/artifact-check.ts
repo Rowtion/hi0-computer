@@ -176,6 +176,21 @@ export async function checkArtifactWithBrowser(
         actions?: readonly ArtifactCheckAction[];
       },
     ) => Promise<OffscreenPageVerificationResult | null>;
+    inspectOffscreenPageViewports?: (
+      url: string,
+      options?: {
+        timeoutMs?: number;
+        widths?: readonly number[];
+        viewports?: ReadonlyArray<{ width: number; height: number }>;
+        theme?: 'light' | 'dark';
+        captureScreenshot?: boolean;
+        captureFrames?: number;
+        frameDelayMs?: number;
+        measureFps?: boolean;
+        screenshotFormat?: 'jpeg' | 'png';
+        actions?: readonly ArtifactCheckAction[];
+      },
+    ) => Promise<OffscreenPageVerificationResult[] | null>;
   },
   options: ArtifactCheckOptions,
 ): Promise<ArtifactCheckReport> {
@@ -184,7 +199,11 @@ export async function checkArtifactWithBrowser(
   const resolvedVersion = ver?.n ?? options.version ?? 0;
 
   const staticCheck = runStaticArtifactCheck(deps.store, deps.assets, options.id, resolvedVersion);
-  if (!staticCheck.ok || options.mode === 'verify' || !deps.inspectOffscreenPageUrl) {
+  if (
+    !staticCheck.ok ||
+    options.mode === 'verify' ||
+    (!deps.inspectOffscreenPageViewports && !deps.inspectOffscreenPageUrl)
+  ) {
     return {
       ok: staticCheck.ok,
       artifactId: options.id,
@@ -211,26 +230,42 @@ export async function checkArtifactWithBrowser(
       ? options.widths.slice(0, 3).map((w) => Math.max(320, Math.min(2000, Math.round(w))))
       : [1280];
 
-  const rawPreviews = await Promise.all(
-    widths.map((w, i) =>
-      deps
-        .inspectOffscreenPageUrl!(previewUrl, {
-          width: w,
-          height: w <= 500 ? 840 : 800,
-          theme: options.theme,
-          captureScreenshot: Boolean(options.captureScreenshot),
-          captureFrames: i === 0 ? options.captureFrames : undefined,
-          frameDelayMs: options.frameDelayMs,
-          // Run interactive actions and full FPS probe only on first viewport pass
-          actions: i === 0 ? options.actions : undefined,
-          measureFps: i === 0,
-        })
-        .catch(() => null),
-    ),
-  );
-  const previews = rawPreviews.filter(
-    (res): res is OffscreenPageVerificationResult => res !== null,
-  );
+  let previews: OffscreenPageVerificationResult[] = [];
+  if (deps.inspectOffscreenPageViewports) {
+    const swept = await deps
+      .inspectOffscreenPageViewports(previewUrl, {
+        viewports: widths.map((w) => ({ width: w, height: w <= 500 ? 840 : 800 })),
+        theme: options.theme,
+        captureScreenshot: Boolean(options.captureScreenshot),
+        captureFrames: options.captureFrames,
+        frameDelayMs: options.frameDelayMs,
+        actions: options.actions,
+        measureFps: true,
+      })
+      .catch(() => null);
+    if (Array.isArray(swept)) {
+      previews = swept;
+    }
+  } else if (deps.inspectOffscreenPageUrl) {
+    const rawPreviews = await Promise.all(
+      widths.map((w, i) =>
+        deps
+          .inspectOffscreenPageUrl!(previewUrl, {
+            width: w,
+            height: w <= 500 ? 840 : 800,
+            theme: options.theme,
+            captureScreenshot: Boolean(options.captureScreenshot),
+            captureFrames: i === 0 ? options.captureFrames : undefined,
+            frameDelayMs: options.frameDelayMs,
+            // Run interactive actions and full FPS probe only on first viewport pass
+            actions: i === 0 ? options.actions : undefined,
+            measureFps: i === 0,
+          })
+          .catch(() => null),
+      ),
+    );
+    previews = rawPreviews.filter((res): res is OffscreenPageVerificationResult => res !== null);
+  }
 
   const firstShot = previews.find(
     (p) => typeof p.screenshotBase64 === 'string' && p.screenshotBase64.length > 0,

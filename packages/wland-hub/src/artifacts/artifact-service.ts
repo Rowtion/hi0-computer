@@ -61,6 +61,21 @@ export interface ArtifactServiceOptions {
       actions?: readonly ArtifactCheckAction[];
     },
   ) => Promise<OffscreenPageVerificationResult | null>;
+  inspectOffscreenPageViewports?: (
+    url: string,
+    options?: {
+      timeoutMs?: number;
+      widths?: readonly number[];
+      viewports?: ReadonlyArray<{ width: number; height: number }>;
+      theme?: 'light' | 'dark';
+      captureScreenshot?: boolean;
+      captureFrames?: number;
+      frameDelayMs?: number;
+      measureFps?: boolean;
+      screenshotFormat?: 'jpeg' | 'png';
+      actions?: readonly ArtifactCheckAction[];
+    },
+  ) => Promise<OffscreenPageVerificationResult[] | null>;
   runSample?: (req: ArtifactSampleRequest) => Promise<ArtifactSampleResult>;
   execInContainer?: (
     command: string,
@@ -238,6 +253,7 @@ export class ArtifactService {
         assets: this.assets,
         getArtifactPreviewUrl: (id, ver) => this.getPreviewUrl(id, ver),
         inspectOffscreenPageUrl: this.options.inspectOffscreenPageUrl,
+        inspectOffscreenPageViewports: this.options.inspectOffscreenPageViewports,
       },
       options,
     );

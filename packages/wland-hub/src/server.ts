@@ -3175,6 +3175,17 @@ export async function createHubServer(options: HubServerOptions = {}) {
       }
       return hostBrowserInstance.inspectOffscreenPageUrl(url, inspectOpts);
     },
+    inspectOffscreenPageViewports: async (url, inspectOpts) => {
+      if (
+        !hostBrowserRoutes.isEnabled() ||
+        !hostBrowserInstance ||
+        typeof hostBrowserInstance.inspectOffscreenPageViewports !== 'function' ||
+        !hostBrowserInstance.isAvailable()
+      ) {
+        return null;
+      }
+      return hostBrowserInstance.inspectOffscreenPageViewports(url, inspectOpts);
+    },
     runSample: async (sampleReq) => {
       if (!managedAgentHostRef) {
         throw new Error('Managed Agent host is unavailable for Artifact AI sampling.');
