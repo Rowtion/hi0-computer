@@ -28,7 +28,7 @@ import {
 import { useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
 import { hubMutate } from '../lib/hub-mutation';
-import { useHubStatusAppSlice, useHubStatusPollingLifecycle } from '../stores/hub-status-store';
+import { useHubStatusPollingLifecycle } from '../stores/hub-status-store';
 import { ChromeButton, IconButton, Input } from '../ui';
 import {
   disposePreUnlockedAudioContext,
@@ -78,7 +78,6 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
   const { t } = useI18n();
   const docTheme = useDocumentTheme();
   useHubStatusPollingLifecycle(true);
-  const hubStatus = useHubStatusAppSlice();
   const desktop = useDesktopCustomization(true);
   const managed = useManagedAgentShell(true);
   const managedActions = useManagedAgentActions();
@@ -91,6 +90,7 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
   const [composerOpen, setComposerOpen] = useState(false);
   const [draftText, setDraftText] = useState('');
   const [dropActive, setDropActive] = useState(false);
+  const [orbHovered, setOrbHovered] = useState(false);
   const [voiceWakePulse, setVoiceWakePulse] = useState(0);
   const [browserTabTitle, setBrowserTabTitle] = useState<string>('');
   const [browserHasActiveTab, setBrowserHasActiveTab] = useState(false);
@@ -271,8 +271,18 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
           break;
       }
     };
+    const onNativeHover = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ hovered?: boolean }>).detail;
+      if (typeof detail?.hovered === 'boolean') {
+        setOrbHovered(detail.hovered);
+      }
+    };
     window.addEventListener('hi0-fusion-command', onNativeCommand);
-    return () => window.removeEventListener('hi0-fusion-command', onNativeCommand);
+    window.addEventListener('hi0-fusion-hover', onNativeHover);
+    return () => {
+      window.removeEventListener('hi0-fusion-command', onNativeCommand);
+      window.removeEventListener('hi0-fusion-hover', onNativeHover);
+    };
   }, [toggleLiveVoice]);
 
   const activeCaption = liveVoice.turnTranscript?.assistantText
@@ -300,8 +310,8 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
 
     const pushBounds = () => {
       const rect = el.getBoundingClientRect();
-      // Keep generous transparent margin around the orb/card so soft ambient shadows never clip
-      const pad = 44;
+      // Keep generous transparent margin around the 62px orb so its 186% WebGL mist/aura never clips
+      const pad = 68;
       bridge.setOrbBounds({
         width: Math.ceil(rect.width + pad),
         height: Math.ceil(rect.height + pad),
@@ -608,6 +618,8 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
             data-testid="fusion-spirit-orb-btn"
             aria-label={orbAriaLabel}
             title={orbAriaLabel}
+            onPointerEnter={() => setOrbHovered(true)}
+            onPointerLeave={() => setOrbHovered(false)}
             onClick={(ev) => {
               if (ev.metaKey || ev.altKey) {
                 openFusionHomeWindow('works');
@@ -638,10 +650,12 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
               <OrbComponent
                 orbStyle={desktop.orbStyle}
                 state={orbState}
+                hovered={orbHovered}
                 voiceWakePulse={voiceWakePulse}
                 voiceLevelChannel={liveVoice.voiceLevelChannel}
                 liveVoiceActive={liveVoice.active}
-                backdropOccluded={!hubStatus.loaded}
+                sleepAfterMs={45_000}
+                backdropOccluded={false}
               />
             </span>
           </ChromeButton>

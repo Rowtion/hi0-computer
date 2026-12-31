@@ -50,9 +50,13 @@ final class FusionOrbPanelController: NSObject {
     private let actions: FusionOrbHostActions
     private var panel: FusionOrbPanel?
     private var webView: FusionTransparentWebView?
-    private var currentSize: NSSize = NSSize(width: 112, height: 112)
+    private var currentSize: NSSize = NSSize(width: 132, height: 132)
     private var loadedHub = false
     private var screenObserver: NSObjectProtocol?
+    private var cursorGazeTimer: Timer?
+    private var lastGazeScreenPoint: NSPoint = .zero
+    private var lastGazeWasNear = false
+    private var lastPointerInsideOrb = false
 
     private(set) var corner: FusionCorner
     private(set) var isInStandby: Bool = false
@@ -77,6 +81,7 @@ final class FusionOrbPanelController: NSObject {
     }
 
     deinit {
+        stopCursorGazeTracking()
         if let screenObserver {
             NotificationCenter.default.removeObserver(screenObserver)
         }
@@ -90,6 +95,7 @@ final class FusionOrbPanelController: NSObject {
         }
         repositionPanel(animated: false)
         panel?.orderFrontRegardless()
+        startCursorGazeTracking()
     }
 
     func showFromStandby(hubReady: Bool, toggleVoiceAfterWake: Bool = false) {
@@ -105,6 +111,7 @@ final class FusionOrbPanelController: NSObject {
 
     func hideToStandby() {
         isInStandby = true
+        stopCursorGazeTracking()
         panel?.orderOut(nil)
         actions.onLog("fusion orb entered standby (hidden)")
     }
@@ -145,8 +152,8 @@ final class FusionOrbPanelController: NSObject {
             corner = cornerOverride
             UserDefaults.standard.set(cornerOverride.rawValue, forKey: Self.cornerDefaultsKey)
         }
-        let clampedW = max(92.0, min(width, 460.0))
-        let clampedH = max(92.0, min(height, 480.0))
+        let clampedW = max(128.0, min(width, 460.0))
+        let clampedH = max(128.0, min(height, 480.0))
         let nextSize = NSSize(width: ceil(clampedW), height: ceil(clampedH))
         let sizeChanged = abs(nextSize.width - currentSize.width) > 1.5
             || abs(nextSize.height - currentSize.height) > 1.5
@@ -165,6 +172,7 @@ final class FusionOrbPanelController: NSObject {
     }
 
     func teardown(scriptMessageHandlerNames: [String]) {
+        stopCursorGazeTracking()
         if let webView {
             let ucc = webView.configuration.userContentController
             for name in scriptMessageHandlerNames {
@@ -312,6 +320,7 @@ final class FusionOrbPanelController: NSObject {
         p.hasShadow = false
         p.isMovableByWindowBackground = false
         p.hidesOnDeactivate = false
+        p.acceptsMouseMovedEvents = true
         p.becomesKeyOnlyIfNeeded = true
         p.isReleasedWhenClosed = false
 
@@ -379,6 +388,55 @@ final class FusionOrbPanelController: NSObject {
         } else {
             panel.setFrame(target, display: true)
         }
+    }
+
+    private func startCursorGazeTracking() {
+        guard cursorGazeTimer == nil else { return }
+        let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+            self?.sampleDesktopCursorGaze()
+        }
+        timer.tolerance = 0.008
+        RunLoop.main.add(timer, forMode: .common)
+        cursorGazeTimer = timer
+    }
+
+    private func stopCursorGazeTracking() {
+        cursorGazeTimer?.invalidate()
+        cursorGazeTimer = nil
+        lastGazeWasNear = false
+        lastPointerInsideOrb = false
+    }
+
+    /// Reads public AppKit `NSEvent.mouseLocation` (requires ZERO Accessibility, Input Monitoring,
+    /// or Screen Recording permissions) so the corner Spirit Orb naturally tracks the user's cursor
+    /// across their real macOS desktop and wakes smoothly on hover even when another app is active.
+    private func sampleDesktopCursorGaze() {
+        guard loadedHub, let panel, panel.isVisible, let webView else { return }
+        let mouse = NSEvent.mouseLocation
+        let frame = panel.frame
+        let dxFromCenter = mouse.x - frame.midX
+        let dyFromCenter = mouse.y - frame.midY
+        let dist = hypot(dxFromCenter, dyFromCenter)
+        let isNear = dist <= 460.0
+        let isInside = frame.contains(mouse)
+        let moved = hypot(mouse.x - lastGazeScreenPoint.x, mouse.y - lastGazeScreenPoint.y) >= 1.0
+
+        guard (isNear && moved) || (isNear != lastGazeWasNear) || (isInside != lastPointerInsideOrb) else {
+            return
+        }
+        lastGazeScreenPoint = mouse
+
+        let hoverChanged = isInside != lastPointerInsideOrb
+        lastPointerInsideOrb = isInside
+        lastGazeWasNear = isNear
+
+        let clientX = isNear ? (mouse.x - frame.origin.x) : -9999.0
+        let clientY = isNear ? (frame.maxY - mouse.y) : -9999.0
+        var js = "window.dispatchEvent(new PointerEvent('pointermove',{clientX:\(String(format: "%.1f", clientX)),clientY:\(String(format: "%.1f", clientY)),bubbles:false}));"
+        if hoverChanged {
+            js += "window.dispatchEvent(new CustomEvent('hi0-fusion-hover',{detail:{hovered:\(isInside ? "true" : "false")}}));"
+        }
+        webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
     @objc private func handleMenuToggleVoice() {

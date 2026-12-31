@@ -20,7 +20,7 @@ html[data-hi0-fusion='orb'] #root {
   inset: 0;
   display: flex;
   pointer-events: none;
-  padding: 22px;
+  padding: 34px;
   box-sizing: border-box;
   font-family: var(--font-ui);
 }
@@ -255,14 +255,14 @@ html[data-hi0-fusion='orb'] #root {
   border-color: var(--hi0-accent);
 }
 
-/* Pure Tactile Spirit Orb — preserves original WebGL Fresnel depth & living eyes,
- * ZERO cartoon double-ring, ZERO platter, smooth unclipped ambient ground shadow.
+/* Pure Tactile Spirit Orb — preserves original 62px WebGL sphere, 186% ink-mist/aura,
+ * gentle living levitation breath, hover lift, and signature voice wake spring pop.
  */
 .hi0-fusion-orb-btn {
   pointer-events: auto;
   position: relative;
-  width: 64px;
-  height: 64px;
+  width: 62px;
+  height: 62px;
   padding: 0;
   border: none;
   border-radius: var(--radius-pill);
@@ -271,15 +271,52 @@ html[data-hi0-fusion='orb'] #root {
   display: grid;
   place-items: center;
   flex-shrink: 0;
-  transition: transform var(--duration-fast) var(--ease-standard);
+  overflow: visible;
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .hi0-fusion-orb-btn:hover {
-  transform: translateY(-1px) scale(1.05);
+  transform: translateY(-1.5px) scale(1.06);
 }
 
 .hi0-fusion-orb-btn:active {
-  transform: scale(0.95);
+  transform: scale(0.94);
+}
+
+.hi0-fusion-orb-btn[data-voice-active='true'] {
+  transform: scale(1.04);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .hi0-fusion-orb-btn[data-voice-active='true'] {
+    animation: hi0-fusion-orb-wake-pop 560ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  .hi0-fusion-orb-shell {
+    animation: hi0-fusion-orb-float 4.2s ease-in-out infinite;
+  }
+}
+
+@keyframes hi0-fusion-orb-wake-pop {
+  0% {
+    transform: scale(0.94);
+  }
+  36% {
+    transform: scale(1.12);
+  }
+  100% {
+    transform: scale(1.04);
+  }
+}
+
+@keyframes hi0-fusion-orb-float {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-2.5px);
+  }
 }
 
 .hi0-fusion-orb-btn:focus-visible {
@@ -289,8 +326,8 @@ html[data-hi0-fusion='orb'] #root {
 
 .hi0-fusion-orb-shell {
   position: relative;
-  width: 58px;
-  height: 58px;
+  width: 62px;
+  height: 62px;
   border-radius: var(--radius-pill);
   display: grid;
   place-items: center;
