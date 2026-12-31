@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer as createHttpServer, type Server as HttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -512,6 +513,263 @@ describe('Connector timeout helper and resilient reconnect behavior', () => {
     await slack2.disconnectSocket();
     await new Promise((resolve) => setTimeout(resolve, 90));
     assert.equal(transientCalls, 0, 'disconnectSocket must cancel pending reconnect timer');
+  });
+
+  it('SlackSocketConnector absorbs late post-teardown error events after terminate and synchronous close throw', async () => {
+    const { wsUrl } = await startWsServer();
+    const vault = makeVault('slack-teardown-late-error');
+    vault.setSlackConnection({
+      botUserId: 'U_BOT',
+      secrets: {
+        xappToken: 'xapp-1-A0123456789-1760000000000-abcdef0123456789abcdef0123456789',
+        xoxbToken: 'xoxb-123456789012-1234567890123-abcdefghij1234567890abcd',
+      },
+    });
+
+    // Case 1: socket.close() throws synchronously during teardown
+    const throwingSockets: WebSocket[] = [];
+    const slack1 = new SlackSocketConnector({
+      vault,
+      autoReconnect: false,
+      createWebSocket: (url) => {
+        const ws = new WebSocket(url);
+        throwingSockets.push(ws);
+        return ws;
+      },
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ ok: true, url: wsUrl }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })) as typeof fetch,
+    });
+    closers.push(() => slack1.close());
+
+    await slack1.connectSocketMode();
+    const throwingSocket = throwingSockets[0];
+    assert.ok(throwingSocket);
+    throwingSocket.close = () => {
+      throw new Error('sync close failure');
+    };
+    await slack1.disconnectSocket();
+    assert.doesNotThrow(() => {
+      throwingSocket.emit('error', new Error('late async error after sync close throw'));
+    });
+
+    // Case 2: socket.close() hangs until 400ms fallbackTimer calls terminate()
+    const stalledCloseSockets: WebSocket[] = [];
+    let terminatedByFallback = false;
+    const slack2 = new SlackSocketConnector({
+      vault,
+      autoReconnect: false,
+      createWebSocket: (url) => {
+        const ws = new WebSocket(url);
+        stalledCloseSockets.push(ws);
+        return ws;
+      },
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ ok: true, url: wsUrl }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })) as typeof fetch,
+    });
+    closers.push(() => slack2.close());
+
+    await slack2.connectSocketMode();
+    const stalledCloseSocket = stalledCloseSockets[0];
+    assert.ok(stalledCloseSocket);
+    const origTerminate = stalledCloseSocket.terminate.bind(stalledCloseSocket);
+    stalledCloseSocket.close = () => {
+      // Simulate socket that ignores close() so fallbackTimer terminates it
+    };
+    stalledCloseSocket.terminate = () => {
+      terminatedByFallback = true;
+      return origTerminate();
+    };
+    await slack2.disconnectSocket();
+    assert.equal(terminatedByFallback, true, 'fallback timer must terminate hung socket');
+    assert.doesNotThrow(() => {
+      stalledCloseSocket.emit('error', new Error('late async error after terminate'));
+    });
+  });
+
+  it('SlackSocketConnector ignores stale close events from a previous socket generation during reconnect', async () => {
+    const { wsUrl } = await startWsServer();
+    const vault = makeVault('slack-stale-close-gen');
+    vault.setSlackConnection({
+      botUserId: 'U_BOT',
+      secrets: {
+        xappToken: 'xapp-1-A0123456789-1760000000000-abcdef0123456789abcdef0123456789',
+        xoxbToken: 'xoxb-123456789012-1234567890123-abcdefghij1234567890abcd',
+      },
+    });
+
+    const sockets: WebSocket[] = [];
+    let openCalls = 0;
+    const slack = new SlackSocketConnector({
+      vault,
+      autoReconnect: true,
+      reconnectDelayMs: 25,
+      reconnectJitterRatio: 0,
+      createWebSocket: (url) => {
+        const ws = new WebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      fetchImpl: (async () => {
+        openCalls += 1;
+        return new Response(JSON.stringify({ ok: true, url: wsUrl }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch,
+    });
+    closers.push(() => slack.close());
+
+    await slack.connectSocketMode();
+    assert.equal(sockets.length, 1);
+    const firstSocket = sockets[0]!;
+
+    // Trigger a manual reconnect (generation 2); firstSocket is torn down while this.closing is false.
+    await slack.connectSocketMode();
+    assert.equal(sockets.length, 2);
+    assert.equal(openCalls, 2);
+    assert.equal(slack.isSocketConnected(), true);
+
+    // Emit a late stale close event on the old socket; it must not drop runtime state or schedule a 3rd connect.
+    firstSocket.emit('close', 1006, Buffer.alloc(0));
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(openCalls, 2, 'stale close event must not schedule competing reconnect');
+    assert.equal(slack.isSocketConnected(), true, 'active generation must remain connected');
+  });
+
+  it('SlackSocketConnector propagates pre-open permanent auth error to close handler and stops reconnect retries', async () => {
+    const { wsUrl } = await startWsServer();
+    const vault = makeVault('slack-preopen-auth-error');
+    vault.setSlackConnection({
+      botUserId: 'U_BOT',
+      secrets: {
+        xappToken: 'xapp-1-A0123456789-1760000000000-abcdef0123456789abcdef0123456789',
+        xoxbToken: 'xoxb-123456789012-1234567890123-abcdefghij1234567890abcd',
+      },
+    });
+
+    let openCalls = 0;
+    const slack = new SlackSocketConnector({
+      vault,
+      autoReconnect: true,
+      reconnectDelayMs: 20,
+      reconnectJitterRatio: 0,
+      createWebSocket: () => {
+        // Fake pre-open failure that emits a permanent auth error followed by close
+        const ws = Object.assign(new EventEmitter(), {
+          readyState: WebSocket.CONNECTING as number,
+          close() {
+            this.readyState = WebSocket.CLOSED;
+          },
+          terminate() {
+            this.readyState = WebSocket.CLOSED;
+          },
+        }) as unknown as WebSocket;
+        queueMicrotask(() => {
+          ws.emit('error', new Error('Unexpected server response: token_revoked'));
+          ws.emit('close', 1006, Buffer.alloc(0));
+        });
+        return ws;
+      },
+      fetchImpl: (async () => {
+        openCalls += 1;
+        return new Response(JSON.stringify({ ok: true, url: wsUrl }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch,
+    });
+    closers.push(() => slack.close());
+
+    await assert.rejects(() => slack.connectSocketMode(), /token_revoked/);
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    assert.equal(openCalls, 1, 'permanent pre-open auth error must prevent reconnect scheduling');
+  });
+
+  it('SlackSocketConnector aborts a stalled WebSocket handshake immediately via AbortSignal without scheduling reconnect', async () => {
+    const stalled = await startStalledUpgradeServer();
+    const healthy = await startWsServer();
+    const vault = makeVault('slack-handshake-abort');
+    vault.setSlackConnection({
+      botUserId: 'U_BOT',
+      secrets: {
+        xappToken: 'xapp-1-A0123456789-1760000000000-abcdef0123456789abcdef0123456789',
+        xoxbToken: 'xoxb-123456789012-1234567890123-abcdefghij1234567890abcd',
+      },
+    });
+
+    let openCalls = 0;
+    let terminated = false;
+    const stalledSockets: WebSocket[] = [];
+    const slack = new SlackSocketConnector({
+      vault,
+      autoReconnect: true,
+      wsHandshakeTimeoutMs: 5_000,
+      reconnectDelayMs: 25,
+      reconnectJitterRatio: 0,
+      createWebSocket: (url) => {
+        const ws = new WebSocket(url);
+        if (openCalls === 1) {
+          stalledSockets.push(ws);
+          const origTerminate = ws.terminate.bind(ws);
+          ws.terminate = () => {
+            terminated = true;
+            return origTerminate();
+          };
+        }
+        return ws;
+      },
+      fetchImpl: (async () => {
+        openCalls += 1;
+        const url = openCalls === 1 ? stalled.wsUrl : healthy.wsUrl;
+        return new Response(JSON.stringify({ ok: true, url }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch,
+    });
+    closers.push(() => slack.close());
+
+    const ac = new AbortController();
+    const started = Date.now();
+    setTimeout(() => ac.abort(new Error('caller cancelled handshake')), 25);
+
+    await assert.rejects(
+      () => slack.connectSocketMode(ac.signal),
+      (err: unknown) =>
+        err instanceof ConnectorHttpError &&
+        err.code === 'SLACK_SOCKET_ABORTED' &&
+        err.statusCode === 499,
+    );
+    assert.ok(Date.now() - started < 1_000, 'handshake abort must return immediately');
+    assert.equal(terminated, true, 'aborted handshake socket must be terminated');
+    const stalledSocket = stalledSockets[0];
+    assert.ok(stalledSocket);
+    assert.doesNotThrow(() => {
+      stalledSocket.emit('error', new Error('late async error after handshake abort'));
+    });
+
+    // Wait past reconnectDelayMs to confirm abort did not schedule a reconnect
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    assert.equal(openCalls, 1, 'aborted handshake must not schedule reconnect');
+
+    // Verify normal handshake removes abort listener on long-lived signal
+    const longLivedAc = new AbortController();
+    let removeCalls = 0;
+    const origRemove = longLivedAc.signal.removeEventListener.bind(longLivedAc.signal);
+    longLivedAc.signal.removeEventListener = ((...args: Parameters<AbortSignal['removeEventListener']>) => {
+      removeCalls += 1;
+      return origRemove(...args);
+    }) as AbortSignal['removeEventListener'];
+
+    await slack.connectSocketMode(longLivedAc.signal);
+    assert.equal(slack.isSocketConnected(), true);
+    assert.ok(removeCalls >= 1, 'abort listener must be cleaned up after handshake settles');
   });
 
   it('createConnectorSubsystem schedules Slack reconnect retries when boot-time connectSocketMode fails', async () => {

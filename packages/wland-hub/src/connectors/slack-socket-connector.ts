@@ -28,6 +28,27 @@ const PERMANENT_SLACK_AUTH_ERRORS = [
   'missing_scope',
 ];
 
+const NOOP_SOCKET_ERROR_LISTENER = () => {};
+
+function detachSocketForTeardown(socket: WebSocket): void {
+  for (const event of ['open', 'message', 'close', 'error'] as const) {
+    socket.removeAllListeners(event);
+  }
+  socket.on('error', NOOP_SOCKET_ERROR_LISTENER);
+}
+
+function terminateSocketSafely(socket: WebSocket): void {
+  detachSocketForTeardown(socket);
+  try {
+    socket.terminate();
+  } catch {
+    // Ignore terminate error
+  }
+}
+
+const createSocketAbortedError = () =>
+  new ConnectorHttpError('SLACK_SOCKET_ABORTED', 499, 'Slack Socket Mode connection cancelled.');
+
 function isPermanentSlackAuthError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const typed = err as { code?: unknown; message?: unknown };
@@ -355,11 +376,7 @@ export class SlackSocketConnector {
     const myGen = this.connectionGeneration;
     await this.teardownActiveSockets();
     if (this.closing || this.connectionGeneration !== myGen) {
-      throw new ConnectorHttpError(
-        'SLACK_SOCKET_ABORTED',
-        499,
-        'Slack Socket Mode connection cancelled.',
-      );
+      throw createSocketAbortedError();
     }
 
     // Best-effort auth.test so we know our own botUserId for self-message filtering
@@ -371,11 +388,7 @@ export class SlackSocketConnector {
       });
     }
     if (this.closing || this.connectionGeneration !== myGen) {
-      throw new ConnectorHttpError(
-        'SLACK_SOCKET_ABORTED',
-        499,
-        'Slack Socket Mode connection cancelled.',
-      );
+      throw createSocketAbortedError();
     }
 
     const res = await fetchWithConnectorTimeout(
@@ -410,12 +423,8 @@ export class SlackSocketConnector {
       throw err;
     }
 
-    if (this.closing || this.connectionGeneration !== myGen) {
-      throw new ConnectorHttpError(
-        'SLACK_SOCKET_ABORTED',
-        499,
-        'Slack Socket Mode connection cancelled.',
-      );
+    if (this.closing || this.connectionGeneration !== myGen || signal?.aborted) {
+      throw createSocketAbortedError();
     }
 
     const wsUrl = payload.url;
@@ -423,26 +432,37 @@ export class SlackSocketConnector {
       const socket = this.createWebSocket(wsUrl);
       this.connectingSocket = socket;
       let settled = false;
+      let lastSocketError: Error | undefined;
 
-      const clearHandshakeTimer = () => {
+      const finishHandshake = () => {
         if (handshakeTimer !== null) {
           clearTimeout(handshakeTimer);
           handshakeTimer = null;
         }
+        signal?.removeEventListener('abort', onAbort);
+        if (this.connectingSocket === socket) this.connectingSocket = null;
+      };
+
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        finishHandshake();
+        if (this.connectionGeneration === myGen) this.vault.setRuntimeSlackSocketConnected(false);
+        terminateSocketSafely(socket);
+        reject(createSocketAbortedError());
       };
 
       let handshakeTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
         if (settled) return;
         settled = true;
         handshakeTimer = null;
-        if (this.connectingSocket === socket) {
-          this.connectingSocket = null;
-        }
-        this.vault.setRuntimeSlackSocketConnected(false);
-        try {
-          socket.terminate();
-        } catch {
-          // Ignore terminate error on stalled handshake
+        finishHandshake();
+        const stale = this.closing || this.connectionGeneration !== myGen;
+        if (!stale) this.vault.setRuntimeSlackSocketConnected(false);
+        terminateSocketSafely(socket);
+        if (stale) {
+          reject(createSocketAbortedError());
+          return;
         }
         const timeoutErr = new ConnectorHttpError(
           'SLACK_WS_HANDSHAKE_TIMEOUT',
@@ -452,7 +472,7 @@ export class SlackSocketConnector {
           ),
         );
         this.reportError('socket.handshake', timeoutErr, 'SLACK_WS_HANDSHAKE_TIMEOUT');
-        if (!this.closing && this.autoReconnect && this.vault.getPublicSnapshot().slack.connected) {
+        if (this.autoReconnect && this.vault.getPublicSnapshot().slack.connected) {
           this.scheduleReconnect(timeoutErr);
         }
         reject(timeoutErr);
@@ -461,23 +481,10 @@ export class SlackSocketConnector {
       const onOpen = () => {
         if (settled) return;
         settled = true;
-        clearHandshakeTimer();
-        if (this.connectingSocket === socket) {
-          this.connectingSocket = null;
-        }
-        if (this.closing || this.connectionGeneration !== myGen) {
-          try {
-            socket.terminate();
-          } catch {
-            // Ignore terminate error
-          }
-          reject(
-            new ConnectorHttpError(
-              'SLACK_SOCKET_ABORTED',
-              499,
-              'Slack Socket Mode connection cancelled.',
-            ),
-          );
+        finishHandshake();
+        if (this.closing || this.connectionGeneration !== myGen || signal?.aborted) {
+          terminateSocketSafely(socket);
+          reject(createSocketAbortedError());
           return;
         }
         this.ws = socket;
@@ -491,16 +498,17 @@ export class SlackSocketConnector {
         const redactedErr = new Error(
           redactSecretText(err instanceof Error ? err.message : String(err)),
         );
+        if (!lastSocketError || !isPermanentSlackAuthError(lastSocketError)) {
+          lastSocketError = redactedErr;
+        }
         if (!settled) {
           settled = true;
-          clearHandshakeTimer();
-          if (this.connectingSocket === socket) {
-            this.connectingSocket = null;
-          }
-          this.vault.setRuntimeSlackSocketConnected(false);
+          finishHandshake();
+          if (this.connectionGeneration === myGen) this.vault.setRuntimeSlackSocketConnected(false);
           reject(redactedErr);
           return;
         }
+        if (this.connectionGeneration !== myGen) return;
         // Post-open socket error: keep listener persistent so Node never throws an uncaught error event.
         this.reportError('socket.error', redactedErr, 'SLACK_WS_ERROR');
         if (this.ws === socket && socket.readyState !== WebSocket.OPEN) {
@@ -512,6 +520,7 @@ export class SlackSocketConnector {
       socket.on('error', onError);
 
       socket.on('message', (rawBuf) => {
+        if (this.connectionGeneration !== myGen) return;
         const text =
           typeof rawBuf === 'string'
             ? rawBuf
@@ -522,13 +531,10 @@ export class SlackSocketConnector {
       });
 
       socket.on('close', () => {
-        clearHandshakeTimer();
-        if (this.connectingSocket === socket) {
-          this.connectingSocket = null;
-        }
+        finishHandshake();
         if (!settled) {
           settled = true;
-          this.vault.setRuntimeSlackSocketConnected(false);
+          if (this.connectionGeneration === myGen) this.vault.setRuntimeSlackSocketConnected(false);
           reject(
             new ConnectorHttpError(
               'SLACK_WS_CLOSED',
@@ -539,12 +545,23 @@ export class SlackSocketConnector {
         }
         if (this.ws === socket) {
           this.ws = null;
-          this.vault.setRuntimeSlackSocketConnected(false);
+          if (this.connectionGeneration === myGen) this.vault.setRuntimeSlackSocketConnected(false);
         }
-        if (!this.closing && this.autoReconnect && this.vault.getPublicSnapshot().slack.connected) {
-          this.scheduleReconnect();
+        if (
+          this.connectionGeneration === myGen &&
+          !this.closing &&
+          this.autoReconnect &&
+          this.vault.getPublicSnapshot().slack.connected
+        ) {
+          this.scheduleReconnect(lastSocketError);
         }
       });
+
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener('abort', onAbort, { once: true });
     });
 
     return {
@@ -1059,11 +1076,7 @@ export class SlackSocketConnector {
     const connecting = this.connectingSocket;
     this.connectingSocket = null;
     if (connecting && connecting !== this.ws) {
-      try {
-        connecting.terminate();
-      } catch {
-        // Ignore terminate error
-      }
+      terminateSocketSafely(connecting);
     }
 
     const socket = this.ws;
@@ -1071,15 +1084,16 @@ export class SlackSocketConnector {
     this.vault.setRuntimeSlackSocketConnected(false);
     if (!socket) return;
 
+    detachSocketForTeardown(socket);
+    if (socket.readyState === WebSocket.CLOSED) return;
+
     await new Promise<void>((resolve) => {
-      if (socket.readyState === WebSocket.CLOSED) {
-        socket.removeAllListeners();
-        resolve();
-        return;
-      }
+      let finished = false;
       const done = () => {
+        if (finished) return;
+        finished = true;
         clearTimeout(fallbackTimer);
-        socket.removeAllListeners();
+        socket.off('close', done);
         resolve();
       };
       const fallbackTimer = setTimeout(() => {
