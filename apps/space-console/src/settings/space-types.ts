@@ -1,4 +1,4 @@
-import type { PendingHostFolderLinkRequest } from '@hi0/protocol';
+import type { FusionNativeBridge, PendingHostFolderLinkRequest } from '@hi0/protocol';
 import { t } from '../i18n';
 import { hubMutate } from '../lib/hub-mutation';
 
@@ -10,6 +10,7 @@ declare global {
       isDesktopShell?: boolean;
       platform?: 'macos' | 'windows' | 'linux';
       secretStorageBackend?: string;
+      fusion?: FusionNativeBridge;
       startWindowDrag?: () => void;
       toggleWindowZoom?: () => void;
       minimizeWindow?: () => void;

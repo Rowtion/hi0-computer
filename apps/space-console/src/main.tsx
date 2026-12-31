@@ -1,10 +1,12 @@
 import { lazy, StrictMode, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
 import { LazyMotion, MotionConfig } from 'motion/react';
+import { resolveFusionRoute } from '@hi0/protocol';
 import './styles/global.css';
 import './console.css';
 import './security/handoff.css';
 import { App } from './App';
+import { ZeroSpiritOrb } from './managed-agent/ZeroSpiritOrb';
 import { AppErrorBoundary } from './components/AppErrorBoundary';
 import { getLocale, I18nProvider } from './i18n';
 import { ActionFeedbackProvider } from './lib/action-feedback';
@@ -21,6 +23,30 @@ const StandaloneArtifactViewer = lazy(() =>
 const Hi0CraftLab = lazy(() =>
   import('./components/Hi0CraftLab').then((m) => ({
     default: m.Hi0CraftLab,
+  })),
+);
+
+const FusionOrbApp = lazy(() =>
+  import('./fusion/FusionOrbApp').then((m) => ({
+    default: m.FusionOrbApp,
+  })),
+);
+
+const FusionBrowserApp = lazy(() =>
+  import('./fusion/FusionBrowserApp').then((m) => ({
+    default: m.FusionBrowserApp,
+  })),
+);
+
+const FusionWaylandApp = lazy(() =>
+  import('./fusion/FusionWaylandApp').then((m) => ({
+    default: m.FusionWaylandApp,
+  })),
+);
+
+const FusionPanelApp = lazy(() =>
+  import('./fusion/FusionPanelApp').then((m) => ({
+    default: m.FusionPanelApp,
   })),
 );
 
@@ -82,7 +108,15 @@ const loadMotionFeatures = () =>
   import('./lib/motion-features').then((mod) => mod.default);
 
 const standaloneArtifactId = getStandaloneArtifactIdFromLocation();
-const showCraftLab = !standaloneArtifactId && isCraftLabLocation();
+const fusionRoute =
+  !standaloneArtifactId && typeof window !== 'undefined'
+    ? resolveFusionRoute(window.location.search)
+    : null;
+const showCraftLab = !standaloneArtifactId && !fusionRoute && isCraftLabLocation();
+
+if (typeof document !== 'undefined' && fusionRoute) {
+  document.documentElement.dataset.hi0Fusion = fusionRoute.mode;
+}
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
@@ -95,6 +129,25 @@ createRoot(document.getElementById('root')!).render(
                 {standaloneArtifactId ? (
                   <Suspense fallback={null}>
                     <StandaloneArtifactViewer artifactId={standaloneArtifactId} />
+                  </Suspense>
+                ) : fusionRoute?.mode === 'orb' ? (
+                  <Suspense fallback={null}>
+                    <FusionOrbApp
+                      initialCorner={fusionRoute.corner}
+                      OrbComponent={ZeroSpiritOrb}
+                    />
+                  </Suspense>
+                ) : fusionRoute?.mode === 'browser' ? (
+                  <Suspense fallback={null}>
+                    <FusionBrowserApp />
+                  </Suspense>
+                ) : fusionRoute?.mode === 'wayland' ? (
+                  <Suspense fallback={null}>
+                    <FusionWaylandApp surfaceKey={fusionRoute.surfaceKey} />
+                  </Suspense>
+                ) : fusionRoute?.mode === 'panel' ? (
+                  <Suspense fallback={null}>
+                    <FusionPanelApp initialTab={fusionRoute.tab} />
                   </Suspense>
                 ) : showCraftLab ? (
                   <Suspense fallback={null}>

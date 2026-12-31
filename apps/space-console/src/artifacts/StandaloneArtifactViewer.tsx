@@ -36,11 +36,21 @@ export function StandaloneArtifactViewer({ artifactId }: StandaloneArtifactViewe
 
   const title = session.detail?.artifact.title || t('artifact.badge');
 
+  const nativeWindowMode =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('nativeWindow') === '1';
+
   useEffect(() => {
     if (typeof document !== 'undefined' && title) {
-      document.title = `${title} · Hi0`;
+      document.title = nativeWindowMode ? `✦ ${title} · Hi0` : `${title} · Hi0`;
+      if (nativeWindowMode) {
+        window.hi0Native?.fusion?.updateWindowState({
+          windowId: `artifact:${artifactId}`,
+          title,
+        });
+      }
     }
-  }, [title]);
+  }, [artifactId, nativeWindowMode, title]);
 
   const handleOpenInspectorTab = (tab: ArtifactInspectorTab) => {
     session.setInspectorTab(tab);
@@ -54,14 +64,16 @@ export function StandaloneArtifactViewer({ artifactId }: StandaloneArtifactViewe
     <div className="hi0-art-viewer">
       <header className="hi0-art-viewer__bar">
         <div className="hi0-art-viewer__left">
-          <a
-            href={homeHref}
-            className="hi0-art-viewer__home"
-            aria-label={t('artifact.home')}
-            title={t('artifact.home')}
-          >
-            <Home size={16} strokeWidth={1.8} aria-hidden="true" />
-          </a>
+          {!nativeWindowMode ? (
+            <a
+              href={homeHref}
+              className="hi0-art-viewer__home"
+              aria-label={t('artifact.home')}
+              title={t('artifact.home')}
+            >
+              <Home size={16} strokeWidth={1.8} aria-hidden="true" />
+            </a>
+          ) : null}
 
           <h1 className="hi0-art-viewer__title" title={title}>
             {title}

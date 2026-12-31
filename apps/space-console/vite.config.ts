@@ -53,7 +53,7 @@ function isSharedCoreModule(normalized: string, id: string, meta: { getModuleInf
     return isStaticallyReachableFromEntry(id, meta.getModuleInfo, staticReachabilityCache);
   }
   return (
-    /\/src\/managed-agent\/(types|orb-style|live-subtitle-style|hi0-ui-compiler-registry|spatial-deliverable-store|workspace-attachments|live-voice-preferences|live-voice-bridge-registry|spirit-orb-geometry)\.ts$/.test(
+    /\/src\/managed-agent\/(types|orb-style|live-subtitle-style|hi0-ui-compiler-registry|spatial-deliverable-store|workspace-attachments|live-voice-preferences|live-voice-bridge-registry|live-audio-preunlock|spirit-orb-geometry)\.ts$/.test(
       normalized,
     ) ||
     /\/src\/lib\/(escape-stack|keyboard-shortcut-guard|agent-cursor-style|hub-auth|hub-mutation|host-platform|lazy-with-reload|action-feedback|clipboard|activity-summary|human-copy-utils|human-copy|space-upload|webgl-utils|error-format|hub-response|use-in-app-updater|use-document-theme|pointer-session)\.(ts|tsx)$/.test(
@@ -159,6 +159,7 @@ export default defineConfig({
     assetsInlineLimit: 0,
     rollupOptions: {
       output: {
+        hoistTransitiveImports: false,
         manualChunks: resolveManualChunk,
       },
     },
