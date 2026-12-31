@@ -3558,6 +3558,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 refreshStatusMenuTitles()
                 if isNativeFusionEnabled {
                     fusionCoordinator?.startOnHubReady()
+                    syncPowerAssertion()
                 } else if window?.isVisible == true || (!userHidWindow && (needsOnboarding || showWindowOnLaunch)) {
                     showMainWindow()
                 }
@@ -3589,6 +3590,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.refreshStatusMenuTitles()
                 if self.isNativeFusionEnabled {
                     self.fusionCoordinator?.startOnHubReady()
+                    self.syncPowerAssertion()
                 } else if self.window?.isVisible == true || (!self.userHidWindow && (needsOnboarding || self.showWindowOnLaunch)) {
                     self.showMainWindow()
                 }
@@ -3606,6 +3608,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             refreshStatusMenuTitles()
             if isNativeFusionEnabled {
                 fusionCoordinator?.startOnHubReady()
+                syncPowerAssertion()
             } else if window?.isVisible == true || (!userHidWindow && (needsOnboarding || showWindowOnLaunch)) {
                 showMainWindow()
             }

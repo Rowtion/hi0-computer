@@ -332,9 +332,6 @@ html[data-hi0-fusion='orb'] #root {
   display: grid;
   place-items: center;
   overflow: visible;
-  filter:
-    drop-shadow(0 6px 14px color-mix(in srgb, var(--hi0-ink-strong) 22%, transparent))
-    drop-shadow(0 1px 2px color-mix(in srgb, var(--hi0-ink-strong) 16%, transparent));
 }
 
 .hi0-fusion-orb-btn[data-drop-active='true'] .hi0-fusion-orb-shell::after {

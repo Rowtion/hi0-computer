@@ -53,11 +53,13 @@ final class FusionOrbPanelController: NSObject {
     private var currentSize: NSSize = NSSize(width: 132, height: 132)
     private var loadedHub = false
     private var screenObserver: NSObjectProtocol?
-    private var cursorGazeTimer: Timer?
+    private var cursorGazeTimer: DispatchSourceTimer?
     private var lastGazeScreenPoint: NSPoint = .zero
     private var lastCursorMoveUptime: TimeInterval = 0
     private var gazeActiveInWeb = false
     private var lastPointerInsideOrb = false
+    private var loggedFirstGazeError = false
+    private var loggedFirstGazeActive = false
 
     private(set) var corner: FusionCorner
     private(set) var isInStandby: Bool = false
@@ -393,16 +395,17 @@ final class FusionOrbPanelController: NSObject {
 
     private func startCursorGazeTracking() {
         guard cursorGazeTimer == nil else { return }
-        let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(33), leeway: .milliseconds(8))
+        timer.setEventHandler { [weak self] in
             self?.sampleDesktopCursorGaze()
         }
-        timer.tolerance = 0.008
-        RunLoop.main.add(timer, forMode: .common)
+        timer.resume()
         cursorGazeTimer = timer
     }
 
     private func stopCursorGazeTracking() {
-        cursorGazeTimer?.invalidate()
+        cursorGazeTimer?.cancel()
         cursorGazeTimer = nil
         gazeActiveInWeb = false
         lastPointerInsideOrb = false
@@ -413,7 +416,7 @@ final class FusionOrbPanelController: NSObject {
     /// `ZeroSpiritOrb`'s peak 155pt gaze sweet spot so the corner orb's 3D eyes naturally follow
     /// the user's cursor anywhere on their macOS desktop, then relax into idle glances after 3.5s still.
     private func sampleDesktopCursorGaze() {
-        guard loadedHub, let panel, panel.isVisible, let webView else { return }
+        guard loadedHub, let panel, panel.isVisible, let webView, !webView.isLoading else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let mouse = NSEvent.mouseLocation
         let frame = panel.frame
@@ -448,7 +451,24 @@ final class FusionOrbPanelController: NSObject {
             if hoverChanged {
                 js += "window.dispatchEvent(new CustomEvent('hi0-fusion-hover',{detail:{hovered:\(isInsideOrb ? "true" : "false")}}));"
             }
-            webView.evaluateJavaScript(js, completionHandler: nil)
+            if !loggedFirstGazeActive {
+                loggedFirstGazeActive = true
+                let diagJs = js + "(function(){var e=document.querySelector('.zero-orb');var r=document.querySelector('.zero-orb__eyes rect');return JSON.stringify({v:e&&e.dataset.visual,gl:e&&e.dataset.webgl,ex:r&&r.getAttribute('x'),cx:\(String(format: "%.0f", clientX)),cy:\(String(format: "%.0f", clientY))});})()"
+                webView.evaluateJavaScript(diagJs) { [weak self] res, err in
+                    if let err {
+                        self?.actions.onLog("fusion gaze eval error=\(err.localizedDescription)")
+                    } else if let s = res as? String {
+                        self?.actions.onLog("fusion gaze first-dispatch \(s)")
+                    }
+                }
+            } else {
+                webView.evaluateJavaScript(js) { [weak self] _, err in
+                    if let err, self?.loggedFirstGazeError == false {
+                        self?.loggedFirstGazeError = true
+                        self?.actions.onLog("fusion gaze eval error=\(err.localizedDescription)")
+                    }
+                }
+            }
         } else if !shouldTrackGaze && (gazeActiveInWeb || hoverChanged) {
             gazeActiveInWeb = false
             var js = "window.dispatchEvent(new PointerEvent('pointermove',{clientX:-9999,clientY:-9999,bubbles:false}));"
