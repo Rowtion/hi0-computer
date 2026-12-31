@@ -8,4 +8,8 @@ export * from './live/live-transport-diagnostics.js';
 export * from './live/live-transcript-sanitizer.js';
 export * from './live/live-voice-prompts.js';
 export * from './live/live-preconnect-pool.js';
+export {
+  isExplicitlyAddressedToZero,
+  matchInstantListeningModeReflex,
+} from './live/live-narration-guard.js';
 export * from './live/gemini-live-transport.js';

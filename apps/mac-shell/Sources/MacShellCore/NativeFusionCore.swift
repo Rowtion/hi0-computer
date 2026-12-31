@@ -165,16 +165,47 @@ public func evaluateOrbBoundsUpdate(
     )
 }
 
+/// Configurable on-device offline wake-word preset.
+/// Defaults to `.lingHao` ("零号") to avoid phonetic collisions with Apple's "Hey Siri".
+public enum FusionWakeWordOption: String, CaseIterable, Codable, Hashable, Sendable {
+    case lingHao = "ling-hao"
+    case zero = "zero"
+    case hiZero = "hi-zero"
+
+    public static let defaultOption: FusionWakeWordOption = .lingHao
+
+    public var phrase: String {
+        switch self {
+        case .lingHao: return "零号"
+        case .zero: return "Zero"
+        case .hiZero: return "Hi Zero"
+        }
+    }
+
+    public var contextualStrings: [String] {
+        switch self {
+        case .lingHao: return ["零号", "你好零号", "零号同学"]
+        case .zero: return ["Zero", "零号"]
+        case .hiZero: return ["Hi Zero", "Hey Zero", "你好零", "嗨零"]
+        }
+    }
+}
+
 /// Pure offline wake-word phrase matcher for on-device Apple Speech recognition transcripts.
 public enum FusionWakeWordMatcher {
-    private static let englishPhrases: [(tokens: [String], canonical: String)] = [
+    private static let lingHaoCjkPhrases: [(needle: String, canonical: String)] = [
+        ("零号", "零号"),
+        ("0号", "零号"),
+    ]
+
+    private static let hiZeroEnglishPhrases: [(tokens: [String], canonical: String)] = [
         (["hi", "zero"], "hi zero"),
         (["hey", "zero"], "hey zero"),
         (["hi", "0"], "hi zero"),
         (["hey", "0"], "hey zero"),
     ]
 
-    private static let cjkPhrases: [(needle: String, canonical: String)] = [
+    private static let hiZeroCjkPhrases: [(needle: String, canonical: String)] = [
         ("你好零", "你好零"),
         ("嗨零", "嗨零"),
         ("你好0", "你好零"),
@@ -196,30 +227,52 @@ public enum FusionWakeWordMatcher {
             .joined(separator: " ")
     }
 
-    /// Returns the matched canonical wake phrase if `transcript` contains a supported wake word,
-    /// using whole-word matching for English phrases and space-insensitive matching for Chinese phrases.
-    public static func matchPhrase(in transcript: String) -> String? {
+    /// Returns the matched canonical wake phrase if `transcript` contains the active wake word
+    /// preset (defaulting to low-collision `.lingHao` / "零号"), using whole-word matching for
+    /// English phrases and space-insensitive matching for Chinese phrases.
+    public static func matchPhrase(
+        in transcript: String,
+        option: FusionWakeWordOption = .defaultOption
+    ) -> String? {
         let normalized = normalizeTranscript(transcript)
         guard !normalized.isEmpty else { return nil }
 
         let compact = normalized.replacingOccurrences(of: " ", with: "")
-        for entry in cjkPhrases where compact.contains(entry.needle) {
-            return entry.canonical
-        }
+        switch option {
+        case .lingHao:
+            for entry in lingHaoCjkPhrases where compact.contains(entry.needle) {
+                return entry.canonical
+            }
+            return nil
 
-        let tokens = normalized.split(separator: " ").map(String.init)
-        if tokens.count >= 2 {
-            for entry in englishPhrases {
-                let len = entry.tokens.count
-                guard tokens.count >= len else { continue }
-                for idx in 0...(tokens.count - len) {
-                    if Array(tokens[idx..<(idx + len)]) == entry.tokens {
-                        return entry.canonical
+        case .zero:
+            for entry in lingHaoCjkPhrases where compact.contains(entry.needle) {
+                return entry.canonical
+            }
+            let tokens = normalized.split(separator: " ").map(String.init)
+            if tokens.contains("zero") {
+                return "zero"
+            }
+            return nil
+
+        case .hiZero:
+            for entry in hiZeroCjkPhrases where compact.contains(entry.needle) {
+                return entry.canonical
+            }
+            let tokens = normalized.split(separator: " ").map(String.init)
+            if tokens.count >= 2 {
+                for entry in hiZeroEnglishPhrases {
+                    let len = entry.tokens.count
+                    guard tokens.count >= len else { continue }
+                    for idx in 0...(tokens.count - len) {
+                        if Array(tokens[idx..<(idx + len)]) == entry.tokens {
+                            return entry.canonical
+                        }
                     }
                 }
             }
+            return nil
         }
-        return nil
     }
 }
 
@@ -228,10 +281,15 @@ public struct FusionWakeWordGate: Equatable, Sendable {
     public static let defaultCooldownSeconds: TimeInterval = 2.5
 
     public let cooldownSeconds: TimeInterval
+    public var option: FusionWakeWordOption
     private var lastTriggerUptime: TimeInterval?
 
-    public init(cooldownSeconds: TimeInterval = FusionWakeWordGate.defaultCooldownSeconds) {
+    public init(
+        cooldownSeconds: TimeInterval = FusionWakeWordGate.defaultCooldownSeconds,
+        option: FusionWakeWordOption = .defaultOption
+    ) {
         self.cooldownSeconds = max(0, cooldownSeconds)
+        self.option = option
     }
 
     public mutating func reset() {
@@ -246,7 +304,7 @@ public struct FusionWakeWordGate: Equatable, Sendable {
         isVoiceActive: Bool
     ) -> String? {
         guard !isVoiceActive else { return nil }
-        guard let matched = FusionWakeWordMatcher.matchPhrase(in: transcript) else {
+        guard let matched = FusionWakeWordMatcher.matchPhrase(in: transcript, option: option) else {
             return nil
         }
         if let last = lastTriggerUptime, (now - last) < cooldownSeconds {

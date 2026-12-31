@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { VoiceListeningMode } from '@hi0/protocol';
 import {
   formatLiveExecutionSnapshot,
   type ManagedDuplexAudioAttachOptions,
@@ -33,6 +34,7 @@ import {
   scrubSecretText,
 } from './live-transcript-sanitizer.js';
 import { computeLiveCredentialFingerprint } from './live-preconnect-pool.js';
+import { LiveNarrationGuardController } from './live-narration-guard.js';
 import {
   budgetWebRtcPayload,
   isNonRetryableCloseCode,
@@ -407,6 +409,8 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
   private currentOutputSampleRateHz = GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ;
   private activeVisualOutput: LiveVisualOutputPayload | null = null;
   private abortCleanup: (() => void) | null = null;
+  private readonly narrationGuard = new LiveNarrationGuardController();
+  private readonly emitGuardEvent = (ev: ManagedDuplexAudioEvent): void => { this.emit(ev); };
   private hasSessionActivity = false;
   private receivedTerminalUsage = false;
   private lastUsageTotals: {
@@ -2345,7 +2349,20 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     return true;
   }
 
+  get listeningMode(): VoiceListeningMode { return this.narrationGuard.listeningMode; }
+  isTurnAuthorizedInNarrationGuard(): boolean { return this.narrationGuard.isTurnAuthorizedInNarrationGuard(); }
+  setVoiceListeningMode(mode: VoiceListeningMode, reason?: string, options?: { allowCurrentTurnResponse?: boolean }): void {
+    this.narrationGuard.setMode(mode, reason, options, this.attachedOptions?.sessionId ?? '', this.emitGuardEvent);
+  }
+  sendUserTextTurn(text: string, options?: { immediate?: boolean }): boolean {
+    const clean = redactSecrets(text).replace(/\s+/g, ' ').trim();
+    if (!clean) return false;
+    this.narrationGuard.markDirectTextTurn(this.emitGuardEvent);
+    return this.notifySystemEvent(clean, options);
+  }
+
   interruptOutput(): void {
+    this.narrationGuard.resetTurn();
     const sessionId = this.attachedOptions?.sessionId;
     if (!sessionId) return;
     this.emit({
@@ -2421,7 +2438,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     const sessionId = this.attachedOptions?.sessionId ?? '';
     const eventType = typeof msg.event_type === 'string' ? msg.event_type : '';
 
-    if (eventType === 'interaction.connected') {
+    if (eventType === 'interaction.connected' || this.narrationGuard.handleControlEvent(eventType, this.emitGuardEvent)) {
       return;
     }
 
@@ -2431,6 +2448,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       if (status === 'idle' || status === 'completed') {
         this.modelOutputAudioActive = false;
         this.clearPendingMidSessionReply();
+        this.narrationGuard.onModelTurnComplete(this.emitGuardEvent);
         if (this.lastUsageTotals !== null) {
           this.receivedTerminalUsage = true;
         }
@@ -2451,6 +2469,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     if (eventType === 'output.audio.start') {
       this.hasSessionActivity = true;
       this.modelOutputAudioActive = true;
+      this.narrationGuard.onModelAudioStart();
       this.currentOutputSampleRateHz = parseSampleRateFromMimeType(
         msg.mime_type,
         GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
@@ -2461,6 +2480,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     if (eventType === 'output.audio.stop') {
       this.modelOutputAudioActive = false;
       this.clearPendingMidSessionReply();
+      this.narrationGuard.onModelAudioStop(this.emitGuardEvent);
       this.maybeRunPendingBootstrapExitSwap();
       return;
     }
@@ -2470,6 +2490,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       // so any subsequent user `output.transcript.delta` (which omits `source`) never falls back to `'model'`.
       this.modelOutputAudioActive = false;
       this.clearPendingMidSessionReply();
+      this.narrationGuard.resetTurn();
       this.transcripts.clear();
       this.emit({
         type: 'audio.barge_in',
@@ -2489,16 +2510,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
           typeof msg.mime_type === 'string'
             ? parseSampleRateFromMimeType(msg.mime_type, this.currentOutputSampleRateHz)
             : this.currentOutputSampleRateHz;
-        this.emit({
-          type: 'audio.output',
-          sessionId,
-          frame: {
-            pcm16: data,
-            sampleRateHz: rate,
-            channels: 1,
-            timestamp: Date.now(),
-          },
-        });
+        this.narrationGuard.emitOrBufferAudio(sessionId, { pcm16: data, sampleRateHz: rate, channels: 1, timestamp: Date.now() }, this.emitGuardEvent);
       }
       return;
     }
@@ -2539,6 +2551,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
           this.transcriptSources.delete(oldestKey);
         }
       }
+      this.narrationGuard.onTranscriptStart(resolvedSource);
       this.transcripts.set(transcriptId, {
         source: resolvedSource,
         text: '',
@@ -2596,6 +2609,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
           return;
         }
         this.transcriptSources.set(transcriptId, resolvedSource);
+        this.narrationGuard.onTranscriptStart(resolvedSource);
         track = {
           source: resolvedSource,
           text: '',
@@ -2610,6 +2624,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       if (track.source === 'user') {
         const cleanUser = sanitizeLiveTranscriptText(track.text).trimStart();
         if (!cleanUser) return;
+        this.narrationGuard.onUserTranscript(cleanUser, this.emitGuardEvent);
         this.emit({
           type: 'audio.transcript.input',
           sessionId,
@@ -2620,14 +2635,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
           timestamp: Date.now(),
         });
       } else {
-        this.emit({
-          type: 'audio.transcript.output',
-          sessionId,
-          queryId: transcriptId,
-          delta,
-          final: false,
-          timestamp: Date.now(),
-        });
+        this.narrationGuard.emitOrBufferTranscript(sessionId, { queryId: transcriptId, delta, final: false, timestamp: Date.now() }, this.emitGuardEvent);
       }
       return;
     }
@@ -2640,6 +2648,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
         if (track.source === 'user') {
           const cleanFinal = sanitizeLiveTranscriptText(track.text, { trim: true });
           if (!cleanFinal) return;
+          this.narrationGuard.onUserTranscript(cleanFinal, this.emitGuardEvent);
           const stopTranscriptionType =
             msg.transcription_type === 'interim'
               ? 'interim'
@@ -2657,14 +2666,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
             timestamp: Date.now(),
           });
         } else {
-          this.emit({
-            type: 'audio.transcript.output',
-            sessionId,
-            queryId: transcriptId,
-            delta: '',
-            final: true,
-            timestamp: Date.now(),
-          });
+          this.narrationGuard.onModelTranscriptStop(sessionId, transcriptId, this.emitGuardEvent);
           this.maybeRunPendingBootstrapExitSwap();
         }
       }
@@ -3396,6 +3398,10 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
         userName,
         agentName,
       });
+    }
+
+    if (name === 'set_voice_listening_mode') {
+      return this.narrationGuard.handleListeningModeToolCall(args, sessionId, this.emitGuardEvent);
     }
 
     return { ok: false, error: `unknown_tool:${name}` };
@@ -4438,6 +4444,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     this.pendingBootstrapExitSwap = false;
     this.bootstrapExitRetryCount = 0;
     this.bootstrapExitNextRetryAt = 0;
+    this.narrationGuard.resetAll();
     this.lifecycleState = 'closed';
 
     if (shouldEmitPartialUsage) {
@@ -4738,6 +4745,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     this.transcripts.clear();
     this.pendingToolSystemUpdates.length = 0;
     this.activeVisualOutput = null;
+    this.narrationGuard.resetAll();
     this.attachedOptions = null;
     this.snapshotGetter = null;
     this.lifecycleState = 'closed';

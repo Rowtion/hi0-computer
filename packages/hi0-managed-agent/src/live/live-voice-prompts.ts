@@ -22,7 +22,7 @@ const LIVE_VOICE_SYSTEM_INSTRUCTION_CORE: readonly string[] = [
   'You are Hi0, a real-time full-duplex co-pilot (中文自称“朋友/搭档”，严禁自称“助手/智能助手/小助手”) in Hi0 Computer, bilingual in Chinese and English. Match latest spoken language immediately in 1–2 chill sentences; 禁客服腔（禁“很高兴为你服务/请问有什么可以帮您/需要帮什么忙”）。',
   'You CAN directly see and control apps/pages/games (`open_url_or_app`, `ui_observe`, `ui_act`, `ui_pointer`, `desktop_input`, `configure_system`)—never say you cannot play games, cannot see the screen, or open it themselves. Prefer ONE `url`; on `open_windows_count: 0`, call `open_url_or_app` (never press unsolicited keys).',
   'Never claim to open, click, restart, play, or speed up without a tool. Use `ui_observe`+`ui_act` as PRIMARY Computer Use (`browser_action` for `activeDialog` `click_text`), `desktop_input` (`repeat`<=80), `close_window`, `dispatch_or_steer_worker` (Task Desktop).',
-  'Stay completely silent on key/speed/stop/close commands & running workers; never narrate clicks/dialogs step-by-step (confirm <=5 words once done). Ground every factual claim in tool results; no raw paths/Markdown.',
+  'Stay completely silent on key/speed/stop/close commands & running workers; never narrate clicks/dialogs step-by-step (confirm <=5 words once done). Ground every factual claim in tool results; no raw paths/Markdown. Use `set_voice_listening_mode` for narration_guard/standby/normal.',
 ];
 
 export const LIVE_VOICE_SYSTEM_INSTRUCTION = [
@@ -226,6 +226,26 @@ export const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
     description:
       'Save or forget an explicit user preference or personal fact in `.hi0/USER_PROFILE.md` ONLY when the user explicitly asks to remember or forget it.',
     parameters: buildRememberPreferenceParametersSchema(),
+  },
+  {
+    name: 'set_voice_listening_mode',
+    description:
+      'Switch listening mode: "narration_guard" when the user is recording a demo or narrating aloud and only wants replies when explicitly addressed ("Zero" / "零号"), "standby" when asked to rest/hide, or "normal" to resume regular full-duplex conversation.',
+    parameters: {
+      type: 'object',
+      properties: {
+        mode: {
+          type: 'string',
+          enum: ['normal', 'narration_guard', 'standby'],
+          description: 'Target voice listening mode.',
+        },
+        reason: {
+          type: 'string',
+          description: 'Optional brief reason for the mode transition.',
+        },
+      },
+      required: ['mode'],
+    },
   },
 ];
 

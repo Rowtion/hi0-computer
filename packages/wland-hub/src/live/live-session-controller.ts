@@ -8,7 +8,9 @@ import {
   GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
   GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
   GeminiLiveTransport,
+  isExplicitlyAddressedToZero,
   isNativeGoogleGeminiUrl,
+  matchInstantListeningModeReflex,
   matchInstantLiveSystemReflex,
   normalizeExactHi0VoiceId,
   normalizeLiveVoiceModel,
@@ -2743,6 +2745,7 @@ export async function runLiveClientSession(
           protocol: transport.protocolMode,
           model: transport.modelId,
           voice: transport.currentVoiceName ?? voiceName,
+          listeningMode: transport.listeningMode,
           inputSampleRateHz: GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
           outputSampleRateHz: ev.sampleRateHz,
           binaryAudioOut,
@@ -2816,6 +2819,13 @@ export async function runLiveClientSession(
             recordSidecarTurn('user', trimmedTranscript);
           }
           latestUserSpeechTranscript = trimmedTranscript;
+
+          if (!bootstrapOrchestrator.isBootstrapMode) {
+            const lm = matchInstantListeningModeReflex(trimmedTranscript, { currentMode: transport.listeningMode, final: ev.final });
+            if (lm && (lm.mode !== 'standby' || transport.listeningMode !== 'narration_guard' || isExplicitlyAddressedToZero(trimmedTranscript))) {
+              transport.setVoiceListeningMode(lm.mode, lm.reason, { allowCurrentTurnResponse: lm.mode === 'narration_guard' });
+            }
+          }
 
           let turnHandledLocally = false;
 
@@ -3314,6 +3324,10 @@ export async function runLiveClientSession(
         });
         return;
       }
+      case 'live.listening_mode': {
+        sendClientJson({ type: 'live.listening_mode', sessionId: activeSessionId, mode: ev.mode, ...(ev.reason ? { reason: redactSecretText(ev.reason) } : {}), timestamp: ev.timestamp });
+        return;
+      }
       case 'audio.reconnecting': {
         sendClientJson({
           type: 'live.reconnecting',
@@ -3738,7 +3752,7 @@ export async function runLiveClientSession(
         final: true,
         timestamp: Date.now(),
       });
-      transport.notifySystemEvent(cleanText, {
+      transport.sendUserTextTurn(cleanText, {
         immediate: parsed.immediate === true,
       });
     } else if (msgType === 'audio.mute_output') {
@@ -3818,6 +3832,12 @@ export async function runLiveClientSession(
       );
     } else if (msgType === 'audio.interrupt') {
       transport.interruptOutput();
+    } else if (msgType === 'voice.listening_mode') {
+      const rawMode = typeof parsed.mode === 'string' ? parsed.mode.trim().toLowerCase() : '';
+      if (rawMode === 'normal' || rawMode === 'narration_guard' || rawMode === 'standby') {
+        const reason = typeof parsed.reason === 'string' && parsed.reason.trim() ? redactSecretText(parsed.reason.trim()).slice(0, 160) : undefined;
+        transport.setVoiceListeningMode(rawMode, reason);
+      }
     } else if (msgType === 'voice.switch' && typeof parsed.voice === 'string') {
       const prevVoice = transport.currentVoiceName ?? voiceName;
       const resolved =

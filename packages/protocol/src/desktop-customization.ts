@@ -223,6 +223,7 @@ export type Hi0ShellForm = 'material' | 'outlined';
 export type Hi0ShellEdge = 'left' | 'right';
 export type Hi0ShellLayout = 'floating' | 'docked' | 'split';
 export type Hi0ShellMarkerStyle = 'numeral' | 'kanji' | 'dot';
+export type VoiceListeningMode = 'normal' | 'narration_guard' | 'standby';
 
 export interface Hi0ShellStyleTokens {
   plate?: string;

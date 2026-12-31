@@ -182,14 +182,15 @@ test('mac-shell NativeFusion modules are thin WKWebView orchestrators with zero 
   assert.match(mainSwift, /"hi0Fusion"/);
 });
 
-test('fusion.* i18n keys exist symmetrically in en and zh-Hans core locales with zero engineer jargon', () => {
-  const en = JSON.parse(readRepoFile('apps/space-console/src/i18n/locales/en/core.json')) as Record<
-    string,
-    string
-  >;
-  const zh = JSON.parse(
-    readRepoFile('apps/space-console/src/i18n/locales/zh-Hans/core.json'),
-  ) as Record<string, string>;
+test('fusion.* i18n keys exist symmetrically in en and zh-Hans locales with zero engineer jargon', () => {
+  const en = {
+    ...(JSON.parse(readRepoFile('apps/space-console/src/i18n/locales/en/core.json')) as Record<string, string>),
+    ...(JSON.parse(readRepoFile('apps/space-console/src/i18n/locales/en/settings.json')) as Record<string, string>),
+  };
+  const zh = {
+    ...(JSON.parse(readRepoFile('apps/space-console/src/i18n/locales/zh-Hans/core.json')) as Record<string, string>),
+    ...(JSON.parse(readRepoFile('apps/space-console/src/i18n/locales/zh-Hans/settings.json')) as Record<string, string>),
+  };
 
   const enKeys = Object.keys(en)
     .filter((k) => k.startsWith('fusion.'))
@@ -463,13 +464,14 @@ test('Native Fusion runtime helpers: base64 file decode, decision capsule visibi
 });
 
 test('fusion.* i18n interpolation placeholders stay symmetrical across en and zh-Hans', () => {
-  const en = JSON.parse(readRepoFile('apps/space-console/src/i18n/locales/en/core.json')) as Record<
-    string,
-    string
-  >;
-  const zh = JSON.parse(
-    readRepoFile('apps/space-console/src/i18n/locales/zh-Hans/core.json'),
-  ) as Record<string, string>;
+  const en = {
+    ...(JSON.parse(readRepoFile('apps/space-console/src/i18n/locales/en/core.json')) as Record<string, string>),
+    ...(JSON.parse(readRepoFile('apps/space-console/src/i18n/locales/en/settings.json')) as Record<string, string>),
+  };
+  const zh = {
+    ...(JSON.parse(readRepoFile('apps/space-console/src/i18n/locales/zh-Hans/core.json')) as Record<string, string>),
+    ...(JSON.parse(readRepoFile('apps/space-console/src/i18n/locales/zh-Hans/settings.json')) as Record<string, string>),
+  };
 
   const extractPlaceholders = (s: string) => [...s.matchAll(/\{\{(\w+)\}\}/g)].map((m) => m[1]).sort();
   const fusionKeys = Object.keys(en).filter((k) => k.startsWith('fusion.')).sort();

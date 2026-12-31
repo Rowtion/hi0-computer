@@ -31,7 +31,7 @@ import {
   isNativeGoogleGeminiUrl,
 } from './providers.js';
 import { normalizePromptImageBlocks } from './prompt-images.js';
-import type { ManagedDesktopDigestItem } from '@hi0/protocol';
+import type { ManagedDesktopDigestItem, VoiceListeningMode } from '@hi0/protocol';
 import type {
   ManagedDriverEvent,
   ManagedInputImage,
@@ -160,6 +160,13 @@ export type ManagedDuplexAudioEvent =
       type: 'audio.error';
       sessionId: string;
       error: string;
+      timestamp: number;
+    }
+  | {
+      type: 'live.listening_mode';
+      sessionId: string;
+      mode: VoiceListeningMode;
+      reason?: string;
       timestamp: number;
     };
 

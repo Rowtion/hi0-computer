@@ -175,42 +175,52 @@ final class NativeFusionCoreTests: XCTestCase {
         XCTAssertEqual(locked.targetHeight, 132)
     }
 
-    func testWakeWordMatcherRecognizesEnglishAndChineseWakePhrasesWithoutFalsePositives() {
-        XCTAssertEqual(FusionWakeWordMatcher.matchPhrase(in: "Hi Zero"), "hi zero")
-        XCTAssertEqual(FusionWakeWordMatcher.matchPhrase(in: "hey, zero! open my notes"), "hey zero")
-        XCTAssertEqual(FusionWakeWordMatcher.matchPhrase(in: "um hi 0 please"), "hi zero")
-        XCTAssertEqual(FusionWakeWordMatcher.matchPhrase(in: "HEY-ZERO"), "hey zero")
-        XCTAssertEqual(FusionWakeWordMatcher.matchPhrase(in: "你好零，帮我查机票"), "你好零")
-        XCTAssertEqual(FusionWakeWordMatcher.matchPhrase(in: "你好 零"), "你好零")
-        XCTAssertEqual(FusionWakeWordMatcher.matchPhrase(in: "嗨零"), "嗨零")
-        XCTAssertEqual(FusionWakeWordMatcher.matchPhrase(in: "嗨，0"), "嗨零")
+    func testWakeWordDefaultsToLowCollisionLingHaoAndAvoidsSiriCollision() {
+        XCTAssertEqual(FusionWakeWordOption.defaultOption, .lingHao)
+        XCTAssertNotEqual(FusionWakeWordOption.defaultOption, .hiZero)
+        XCTAssertEqual(FusionWakeWordOption.defaultOption.phrase, "零号")
+        XCTAssertEqual(FusionWakeWordGate().option, .lingHao)
 
-        // Negative false-positive checks
+        // Default `.lingHao` matches low-collision "零号" variants
+        XCTAssertEqual(FusionWakeWordMatcher.matchPhrase(in: "零号"), "零号")
+        XCTAssertEqual(FusionWakeWordMatcher.matchPhrase(in: "零号，帮我查机票"), "零号")
+        XCTAssertEqual(FusionWakeWordMatcher.matchPhrase(in: "你好 零号"), "零号")
+        XCTAssertEqual(FusionWakeWordMatcher.matchPhrase(in: "0号打开浏览器"), "零号")
+
+        // Default `.lingHao` must NOT match Siri-prone "Hi Zero" / "Hey Zero" or unrelated phrases
         XCTAssertNil(FusionWakeWordMatcher.matchPhrase(in: ""))
-        XCTAssertNil(FusionWakeWordMatcher.matchPhrase(in: "they zeroed out the balance"))
-        XCTAssertNil(FusionWakeWordMatcher.matchPhrase(in: "chi zero value"))
-        XCTAssertNil(FusionWakeWordMatcher.matchPhrase(in: "hi zeros"))
+        XCTAssertNil(FusionWakeWordMatcher.matchPhrase(in: "Hi Zero"))
+        XCTAssertNil(FusionWakeWordMatcher.matchPhrase(in: "Hey Zero"))
+        XCTAssertNil(FusionWakeWordMatcher.matchPhrase(in: "Hey Siri"))
         XCTAssertNil(FusionWakeWordMatcher.matchPhrase(in: "你好世界"))
+        XCTAssertNil(FusionWakeWordMatcher.matchPhrase(in: "零售业报告"))
+
+        // Explicit opt-in `.hiZero` still works with strict whole-word boundaries when chosen
+        XCTAssertEqual(FusionWakeWordMatcher.matchPhrase(in: "Hi Zero", option: .hiZero), "hi zero")
+        XCTAssertEqual(FusionWakeWordMatcher.matchPhrase(in: "HEY-ZERO", option: .hiZero), "hey zero")
+        XCTAssertNil(FusionWakeWordMatcher.matchPhrase(in: "they zeroed out the balance", option: .hiZero))
+        XCTAssertNil(FusionWakeWordMatcher.matchPhrase(in: "hi zeros", option: .hiZero))
     }
 
     func testWakeWordGateEnforcesCooldownAndSuppressesDuringActiveVoice() {
         var gate = FusionWakeWordGate(cooldownSeconds: 2.5)
+        XCTAssertEqual(gate.option, .lingHao)
 
         // Suppressed while Live Duplex Voice is already running
-        XCTAssertNil(gate.evaluate(transcript: "Hi Zero", now: 10.0, isVoiceActive: true))
+        XCTAssertNil(gate.evaluate(transcript: "零号", now: 10.0, isVoiceActive: true))
 
         // Triggers when voice is inactive
-        XCTAssertEqual(gate.evaluate(transcript: "Hi Zero", now: 10.0, isVoiceActive: false), "hi zero")
+        XCTAssertEqual(gate.evaluate(transcript: "零号，帮我查日程", now: 10.0, isVoiceActive: false), "零号")
 
         // Blocked inside 2.5s cooldown window
-        XCTAssertNil(gate.evaluate(transcript: "Hey Zero", now: 11.2, isVoiceActive: false))
-        XCTAssertNil(gate.evaluate(transcript: "你好零", now: 12.49, isVoiceActive: false))
+        XCTAssertNil(gate.evaluate(transcript: "零号", now: 11.2, isVoiceActive: false))
+        XCTAssertNil(gate.evaluate(transcript: "你好零号", now: 12.49, isVoiceActive: false))
 
         // Allowed again once 2.5s cooldown elapses
-        XCTAssertEqual(gate.evaluate(transcript: "你好零", now: 12.5, isVoiceActive: false), "你好零")
+        XCTAssertEqual(gate.evaluate(transcript: "你好零号", now: 12.5, isVoiceActive: false), "零号")
 
         gate.reset()
-        XCTAssertEqual(gate.evaluate(transcript: "嗨零", now: 12.6, isVoiceActive: false), "嗨零")
+        XCTAssertEqual(gate.evaluate(transcript: "0号", now: 12.6, isVoiceActive: false), "零号")
     }
 
     func testDropFilePolicyClassifiesUrlsAndTruncatesOversizedText() {

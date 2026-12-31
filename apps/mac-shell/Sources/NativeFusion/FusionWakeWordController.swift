@@ -7,6 +7,7 @@ import Speech
 /// permission prompts, and automatic mic release whenever Live Duplex Voice is active.
 final class FusionWakeWordController: NSObject {
     static let enabledDefaultsKey = "hi0.nativeFusion.wakeWordEnabled"
+    static let optionDefaultsKey = "hi0.nativeFusion.wakeWordOption"
     private static let sessionRotationSeconds: TimeInterval = 50.0
     private static let resumeAfterVoiceDelaySeconds: TimeInterval = 0.65
     private static let postTriggerFallbackResumeSeconds: TimeInterval = 4.0
@@ -16,7 +17,8 @@ final class FusionWakeWordController: NSObject {
     private let onStateChanged: (Bool) -> Void
     private let onLog: (String) -> Void
 
-    private var gate = FusionWakeWordGate(cooldownSeconds: FusionWakeWordGate.defaultCooldownSeconds)
+    private var gate: FusionWakeWordGate
+    private(set) var wakeWordOption: FusionWakeWordOption
     private var audioEngine: AVAudioEngine?
     private var speechRecognizer: SFSpeechRecognizer?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
@@ -42,6 +44,14 @@ final class FusionWakeWordController: NSObject {
         self.onWakeDetected = onWakeDetected
         self.onStateChanged = onStateChanged
         self.onLog = onLog
+        let savedOption = UserDefaults.standard
+            .string(forKey: Self.optionDefaultsKey)
+            .flatMap(FusionWakeWordOption.init(rawValue:)) ?? .defaultOption
+        self.wakeWordOption = savedOption
+        self.gate = FusionWakeWordGate(
+            cooldownSeconds: FusionWakeWordGate.defaultCooldownSeconds,
+            option: savedOption
+        )
         self.isEnabled = UserDefaults.standard.bool(forKey: Self.enabledDefaultsKey)
         super.init()
     }
@@ -169,8 +179,11 @@ final class FusionWakeWordController: NSObject {
     }
 
     private func resolveOnDeviceRecognizer() -> SFSpeechRecognizer? {
-        let preferred = currentLocale().lowercased().hasPrefix("zh") ? "zh-CN" : "en-US"
-        for identifier in [preferred, "en-US", "zh-CN"] {
+        let localePreferred = currentLocale().lowercased().hasPrefix("zh") ? "zh-CN" : "en-US"
+        let candidates: [String] = wakeWordOption == .lingHao
+            ? ["zh-CN", localePreferred, "en-US"]
+            : [localePreferred, "en-US", "zh-CN"]
+        for identifier in candidates {
             if let rec = SFSpeechRecognizer(locale: Locale(identifier: identifier)),
                rec.supportsOnDeviceRecognition {
                 return rec
@@ -201,7 +214,7 @@ final class FusionWakeWordController: NSObject {
         request.requiresOnDeviceRecognition = true
         request.shouldReportPartialResults = true
         request.taskHint = .dictation
-        request.contextualStrings = ["Hi Zero", "Hey Zero", "你好零", "嗨零"]
+        request.contextualStrings = wakeWordOption.contextualStrings
 
         generation &+= 1
         let activeGen = generation
