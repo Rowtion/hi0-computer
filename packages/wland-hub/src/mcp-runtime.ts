@@ -3001,20 +3001,26 @@ export function createMcpRuntime(options: {
             Boolean(reqApp || matchedWin) &&
             !cdpRoute.useCdp);
 
-        const safeGetDesktopFrameDigest = (): { commitSeq: number; hash: string } | null => {
-          if (!shadow || typeof shadow.getDesktopFrameDigest !== 'function') return null;
+        const safeGetDesktopFrameDigest = async (): Promise<{ commitSeq: number; hash: string } | null> => {
+          if (!shadow) return null;
           try {
-            return shadow.getDesktopFrameDigest() ?? null;
+            if (typeof shadow.getDesktopFrameDigestAsync === 'function') {
+              return (await shadow.getDesktopFrameDigestAsync()) ?? null;
+            }
+            if (typeof shadow.getDesktopFrameDigest === 'function') {
+              return shadow.getDesktopFrameDigest() ?? null;
+            }
+            return null;
           } catch {
             return null;
           }
         };
 
-        const computeAtspiStaticFrameDigest = (): string | null => {
+        const computeAtspiStaticFrameDigest = async (): Promise<string | null> => {
           const winTag = matchedWin
             ? `${matchedWin.key}:${matchedWin.x},${matchedWin.y},${matchedWin.width}x${matchedWin.height}:${matchedWin.title ?? ''}`
             : `${reqApp ?? 'default'}`;
-          const deskDigest = safeGetDesktopFrameDigest();
+          const deskDigest = await safeGetDesktopFrameDigest();
           if (deskDigest && deskDigest.hash && deskDigest.commitSeq > 0) {
             return `e=${currentEpoch}|atspi|seq=${deskDigest.commitSeq}|h=${deskDigest.hash}|win=${winTag}`;
           }
@@ -3027,7 +3033,7 @@ export function createMcpRuntime(options: {
 
         const STATIC_FRAME_CACHE_TTL_MS = 10_000;
 
-        const computeCdpStaticFrameDigest = (targetId?: string): string | null => {
+        const computeCdpStaticFrameDigest = async (targetId?: string): Promise<string | null> => {
           const portTag = reqCdpPort ?? cdpRoute.cdpPort;
           if (portTag === undefined && hostBrowser?.shouldRouteDefaultCdp() && hostBrowser.isRunning()) {
             const latestShot = hostBrowser.getLatestScreencastJpeg?.(targetId);
@@ -3047,7 +3053,7 @@ export function createMcpRuntime(options: {
             }
             return null;
           }
-          const deskDigest = safeGetDesktopFrameDigest();
+          const deskDigest = await safeGetDesktopFrameDigest();
           if (deskDigest && deskDigest.hash && deskDigest.commitSeq > 0) {
             return `e=${currentEpoch}|wl|p=${portTag ?? 'pipe'}|t=${targetId ?? 'default'}|seq=${deskDigest.commitSeq}|h=${deskDigest.hash}`;
           }
@@ -3111,7 +3117,7 @@ export function createMcpRuntime(options: {
             ? `atspi:${matchedWin.key}`
             : `atspi:${reqApp ?? 'default'}:${matchedWin?.title || 'main'}`;
           const preAtspiCacheKey = `${preAtspiScopeKey}|${observeVariantTag}`;
-          const atspiStaticDigest = computeAtspiStaticFrameDigest();
+          const atspiStaticDigest = await computeAtspiStaticFrameDigest();
           const cachedAtspi = tryReadCachedStaticObserve(preAtspiCacheKey, atspiStaticDigest);
           if (cachedAtspi) {
             return makeOk(cachedAtspi);
@@ -3226,7 +3232,7 @@ export function createMcpRuntime(options: {
             ...(res.modalBlocking ? { modalBlocking: true, ...(res.modalTitle ? { modalTitle: res.modalTitle } : {}) } : {}),
             ...(reqQuery ? { query: reqQuery } : {}),
           };
-          const postAtspiStaticDigest = computeAtspiStaticFrameDigest();
+          const postAtspiStaticDigest = await computeAtspiStaticFrameDigest();
           const recordAtspiStaticResult = (payload: Record<string, unknown>): void => {
             if (!atspiStaticDigest || postAtspiStaticDigest !== atspiStaticDigest) return;
             const serialized = JSON.stringify(payload);
@@ -3362,7 +3368,7 @@ export function createMcpRuntime(options: {
             : undefined);
         const preCdpScopeKey = `cdp:${effectiveCdpPort ?? 'pipe'}:${preResolvedTargetId ?? 'default'}`;
         const preCdpCacheKey = `${preCdpScopeKey}|${observeVariantTag}`;
-        const preCdpStaticDigest = computeCdpStaticFrameDigest(preResolvedTargetId);
+        const preCdpStaticDigest = await computeCdpStaticFrameDigest(preResolvedTargetId);
         const cachedCdp = tryReadCachedStaticObserve(preCdpCacheKey, preCdpStaticDigest);
         if (cachedCdp) {
           return makeOk(cachedCdp);
@@ -3379,7 +3385,7 @@ export function createMcpRuntime(options: {
               win: matchedWin,
             });
             if (effectiveTargetId && effectiveTargetId !== preResolvedTargetId) {
-              const resolvedDigest = computeCdpStaticFrameDigest(effectiveTargetId);
+              const resolvedDigest = await computeCdpStaticFrameDigest(effectiveTargetId);
               const resolvedHit = tryReadCachedStaticObserve(
                 `cdp:${effectiveCdpPort ?? 'pipe'}:${effectiveTargetId}|${observeVariantTag}`,
                 resolvedDigest,
@@ -3389,7 +3395,7 @@ export function createMcpRuntime(options: {
               }
               preEvalCdpDigest = resolvedDigest;
             } else {
-              preEvalCdpDigest = computeCdpStaticFrameDigest(effectiveTargetId ?? preResolvedTargetId);
+              preEvalCdpDigest = await computeCdpStaticFrameDigest(effectiveTargetId ?? preResolvedTargetId);
             }
             evaluated = await evalPageHelper(
               OBSERVE_HELPER_KEY,
@@ -3478,7 +3484,7 @@ export function createMcpRuntime(options: {
         const effectiveTitle =
           evaluated.value.title || matchedWin?.title || evaluated.value.url || '';
 
-        const cdpStaticDigest = computeCdpStaticFrameDigest(resolvedTargetId);
+        const cdpStaticDigest = await computeCdpStaticFrameDigest(resolvedTargetId);
         const recordCdpStaticResult = (payload: Record<string, unknown>): void => {
           if (!cdpStaticDigest || !preEvalCdpDigest || cdpStaticDigest !== preEvalCdpDigest) return;
           const serialized = JSON.stringify(payload);
@@ -6003,10 +6009,11 @@ export function createMcpRuntime(options: {
     }
   }
 
-  function getDesktopFrameSignature():
+  async function getDesktopFrameSignature(): Promise<
     | { status: 'ok'; commitSeq: number; hash: string }
     | { status: 'blocked' }
-    | { status: 'unavailable' } {
+    | { status: 'unavailable' }
+  > {
     if (arbiter.guardMcpTool('ui_screenshot')) {
       return { status: 'blocked' };
     }
@@ -6035,11 +6042,13 @@ export function createMcpRuntime(options: {
     if (!shadow || !shadow.isConnected()) {
       return { status: 'unavailable' };
     }
-    if (typeof shadow.getDesktopFrameDigest !== 'function') {
-      return { status: 'unavailable' };
-    }
     try {
-      const digest = shadow.getDesktopFrameDigest();
+      const digest =
+        typeof shadow.getDesktopFrameDigestAsync === 'function'
+          ? await shadow.getDesktopFrameDigestAsync()
+          : typeof shadow.getDesktopFrameDigest === 'function'
+            ? shadow.getDesktopFrameDigest()
+            : null;
       if (!digest) {
         return { status: 'unavailable' };
       }
@@ -6121,7 +6130,7 @@ export function createMcpRuntime(options: {
 
     let frameDigest: string | null | undefined;
     if (needFrameDigest) {
-      const sig = getDesktopFrameSignature();
+      const sig = await getDesktopFrameSignature();
       frameDigest = sig.status === 'ok' ? sig.hash : null;
     }
 

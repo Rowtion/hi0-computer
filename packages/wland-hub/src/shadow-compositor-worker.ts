@@ -35,7 +35,6 @@ export function attachShadowCompositorWorker(
   let engine: ShadowCompositor | null = null;
   let sessionEpoch = 0;
   let closed = false;
-  let digestTimer: ReturnType<typeof setTimeout> | null = null;
 
   const post = (msg: ShadowWorkerOutboundMessage, transferList?: ArrayBuffer[]): void => {
     if (closed) return;
@@ -47,13 +46,6 @@ export function attachShadowCompositorWorker(
       }
     } catch {
       // Ignore postMessage errors if port closed concurrently
-    }
-  };
-
-  const clearDigestTimer = (): void => {
-    if (digestTimer) {
-      clearTimeout(digestTimer);
-      digestTimer = null;
     }
   };
 
@@ -77,27 +69,9 @@ export function attachShadowCompositorWorker(
     return targetEngine.exportWorkerState(includeDigest);
   };
 
-  const scheduleCoalescedDigest = (targetEngine: ShadowCompositor, targetEpoch: number): void => {
-    if (digestTimer || !isSessionActive(targetEngine, targetEpoch)) return;
-    digestTimer = setTimeout(() => {
-      digestTimer = null;
-      if (!isSessionActive(targetEngine, targetEpoch) || !targetEngine.isConnected()) return;
-      try {
-        const digest = targetEngine.getDesktopFrameDigest();
-        if (digest && isSessionActive(targetEngine, targetEpoch)) {
-          post({ type: 'digest', digest });
-        }
-      } catch {
-        // Ignore transient digest errors while link is closing
-      }
-    }, 40);
-    digestTimer.unref?.();
-  };
-
   const handleMessage = async (msg: ShadowWorkerInboundMessage): Promise<void> => {
     if (msg.type === 'disconnect') {
       sessionEpoch += 1;
-      clearDigestTimer();
       const prev = engine;
       engine = null;
       let disconnectErr: unknown = null;
@@ -122,7 +96,6 @@ export function attachShadowCompositorWorker(
     if (msg.type === 'connect') {
       sessionEpoch += 1;
       const epoch = sessionEpoch;
-      clearDigestTimer();
       const prev = engine;
       engine = null;
       try {
@@ -143,11 +116,9 @@ export function attachShadowCompositorWorker(
         onCommitPush: (seq, at) => {
           if (!isSessionActive(nextEngine, epoch)) return;
           post({ type: 'commit', commitSeq: seq, at });
-          scheduleCoalescedDigest(nextEngine, epoch);
         },
         onLinkClose: (takenOver) => {
           if (!isSessionActive(nextEngine, epoch)) return;
-          clearDigestTimer();
           post({ type: 'close', ...(takenOver ? { takenOver: true } : {}) });
         },
         onLinkError: (detail) => {
@@ -161,7 +132,7 @@ export function attachShadowCompositorWorker(
       try {
         await nextEngine.ensureConnected(msg.timeoutMs);
         if (!isSessionActive(nextEngine, epoch)) return;
-        post({ type: 'synced', state: buildState(nextEngine, true) });
+        post({ type: 'synced', state: buildState(nextEngine, false) });
       } catch (err) {
         if (!isSessionActive(nextEngine, epoch)) return;
         const detail = err instanceof Error ? err.message : String(err);
@@ -173,7 +144,7 @@ export function attachShadowCompositorWorker(
     if (msg.type === 'setViewport') {
       if (!engine) return;
       engine.setViewport(msg.width, msg.height);
-      post({ type: 'state', state: buildState(engine, true) });
+      post({ type: 'state', state: buildState(engine, false) });
       return;
     }
 
@@ -222,6 +193,11 @@ export function attachShadowCompositorWorker(
         return true;
       };
       try {
+        if (msg.op === 'getDesktopFrameDigest') {
+          const digest = activeEngine.getDesktopFrameDigest();
+          post({ type: 'reply', id: msg.id, ok: true, result: digest });
+          return;
+        }
         if (msg.op === 'windowAction') {
           const win = await activeEngine.windowAction(msg.query, msg.action, msg.params);
           if (abortIfStale()) return;
@@ -230,7 +206,7 @@ export function attachShadowCompositorWorker(
             id: msg.id,
             ok: true,
             result: win,
-            state: buildState(activeEngine, true),
+            state: buildState(activeEngine, false),
           });
           return;
         }

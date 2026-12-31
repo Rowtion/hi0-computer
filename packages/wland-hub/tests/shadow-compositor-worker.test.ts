@@ -139,9 +139,11 @@ test('ShadowCompositor runs real wland headless in a dedicated worker thread, en
     assert.ok(snap, 'Expected stage snapshot from worker sync');
     assert.deepEqual(snap.viewport, { width: 1280, height: 800 });
 
-    const digest = shadow.getDesktopFrameDigest();
-    assert.ok(digest, 'Expected cached desktop frame digest from worker sync');
+    // Frame digest is computed on demand via async worker RPC and then served from main-thread cache
+    const digest = await shadow.getDesktopFrameDigestAsync();
+    assert.ok(digest, 'Expected on-demand desktop frame digest from worker RPC');
     assert.equal(digest.hash.length, 64);
+    assert.deepEqual(shadow.getDesktopFrameDigest(), digest);
 
     // Off-main-thread JPEG and PNG encoding inside the compositor worker
     const jpegShot = await shadow.screenshotEncoded(undefined, {

@@ -13,11 +13,13 @@ import { cropRgbaImage, encodeJPEG, encodeJPEGAsync, type CropRegion } from './i
 import { maskRgbaRegions, type RedactRect } from './redaction.js';
 import type {
   ShadowWorkerActiveWindowJpegResult,
+  ShadowWorkerDigest,
   ShadowWorkerInboundMessage,
   ShadowWorkerOutboundMessage,
   ShadowWorkerScreenshotEncodedResult,
   ShadowWorkerStateSync,
 } from './shadow-compositor-protocol.js';
+import { DesktopFrameDigestCoordinator } from './shadow-frame-digest.js';
 import { resolveHubWorkerUrl } from './singleton-worker-pool.js';
 
 const KEY_ALIASES: Record<string, string> = {
@@ -388,7 +390,7 @@ export class ShadowCompositor {
   private commitListeners = new Set<(seq: number) => void>();
   private windowChangeWaiters = new Set<() => void>();
   private windowPreviewCache = new Map<string, { seq: number; at: number; png: Buffer }>();
-  private desktopFrameDigestCache: { commitSeq: number; hash: string } | null = null;
+  private readonly digestCoord = new DesktopFrameDigestCoordinator();
   private encodedShotCache = new Map<
     string,
     {
@@ -543,12 +545,10 @@ export class ShadowCompositor {
     this.cachedManualLayouts = state.manualLayouts;
     if (state.commitSeq > this.commitSeq) {
       this.commitSeq = state.commitSeq;
+      this.digestCoord.invalidate();
     }
     if (state.digest) {
-      this.desktopFrameDigestCache = {
-        commitSeq: state.digest.commitSeq,
-        hash: state.digest.hash,
-      };
+      this.digestCoord.set(state.digest);
     }
   }
 
@@ -573,7 +573,7 @@ export class ShadowCompositor {
       }
     }
     this.windowPreviewCache.clear();
-    this.desktopFrameDigestCache = null;
+    this.digestCoord.invalidate(true);
     this.encodedShotCache.clear();
     this.activeWindowJpegCache.clear();
     this.cachedWindows = [];
@@ -848,7 +848,7 @@ export class ShadowCompositor {
     }
     this.viewport = { width: w, height: h };
     this.windowPreviewCache.clear();
-    this.desktopFrameDigestCache = null;
+    this.digestCoord.invalidate();
     this.encodedShotCache.clear();
     this.activeWindowJpegCache.clear();
     if (this.cachedStageSnapshot) {
@@ -881,33 +881,52 @@ export class ShadowCompositor {
   }
 
   /**
-   * Lightweight compositor frame digest for stuck-UI detection without PNG/JPEG
-   * encoding or base64 conversion. Caches the last { commitSeq, hash } pair and
-   * returns it immediately when commitSeq has not advanced.
+   * Cache-first synchronous digest helper. Returns a matching cached digest or,
+   * in worker mode, triggers a single coalesced `refreshDigest` when stale.
    */
-  getDesktopFrameDigest(): { commitSeq: number; hash: string } | null {
+  getDesktopFrameDigest(): ShadowWorkerDigest | null {
     if (this.isWorkerActive()) {
       if (!this.synced) return null;
-      const cached = this.desktopFrameDigestCache;
-      if (!cached || cached.commitSeq !== this.commitSeq) {
+      const cached = this.digestCoord.getCached(this.commitSeq);
+      if (cached) return cached;
+      if (this.digestCoord.tryMarkRefreshRequested()) {
         this.postWorkerMessage({ type: 'refreshDigest' });
       }
-      return cached ? { commitSeq: cached.commitSeq, hash: cached.hash } : null;
+      return null;
     }
     if (!this.headless || !this.synced) return null;
     this.headless.tick();
-    const cached = this.desktopFrameDigestCache;
-    if (cached && cached.commitSeq === this.commitSeq) {
-      return { commitSeq: cached.commitSeq, hash: cached.hash };
-    }
+    const cached = this.digestCoord.getCached(this.commitSeq);
+    if (cached) return cached;
     const seqAtCapture = this.commitSeq;
     const raw = this.headless.screenshot({ scale: 0.25 });
     const hash = createHash('sha256').update(raw.data).digest('hex');
     const digest = { commitSeq: seqAtCapture, hash };
     if (seqAtCapture === this.commitSeq) {
-      this.desktopFrameDigestCache = digest;
+      this.digestCoord.set(digest);
     }
     return { commitSeq: digest.commitSeq, hash: digest.hash };
+  }
+
+  /**
+   * On-demand frame digest RPC. Returns cached digest immediately when
+   * `commitSeq` matches, or coalesces concurrent callers onto one worker RPC.
+   */
+  async getDesktopFrameDigestAsync(): Promise<ShadowWorkerDigest | null> {
+    if (!this.isConnected()) return null;
+    if (!this.isWorkerActive()) return this.getDesktopFrameDigest();
+    return await this.digestCoord.getOrFetch(
+      () => this.commitSeq,
+      (seq) => {
+        this.commitSeq = seq;
+      },
+      () =>
+        this.callWorkerRpc<ShadowWorkerDigest | null>((id) => ({
+          type: 'rpc',
+          id,
+          op: 'getDesktopFrameDigest',
+        })),
+    );
   }
 
   /**
@@ -1395,7 +1414,7 @@ export class ShadowCompositor {
             } else if (ev.type === 'close') {
               this.synced = false;
               this.stopTickTimer();
-              this.desktopFrameDigestCache = null;
+              this.digestCoord.invalidate(true);
               this.activeWindowJpegCache.clear();
               if (hl && this.headless === hl) {
                 this.headless = null;
@@ -1519,6 +1538,7 @@ export class ShadowCompositor {
         if (msg.type === 'commit') {
           this.commitSeq = Math.max(this.commitSeq + 1, msg.commitSeq);
           this.lastCommitAt = msg.at || Date.now();
+          this.digestCoord.invalidate();
           if (this.commitWaiters.size > 0) {
             const list = Array.from(this.commitWaiters);
             this.commitWaiters.clear();
@@ -1552,10 +1572,10 @@ export class ShadowCompositor {
           return;
         }
         if (msg.type === 'digest') {
-          this.desktopFrameDigestCache = {
-            commitSeq: msg.digest.commitSeq,
-            hash: msg.digest.hash,
-          };
+          if (msg.digest.commitSeq > this.commitSeq) {
+            this.commitSeq = msg.digest.commitSeq;
+          }
+          this.digestCoord.acceptPush(msg.digest, this.commitSeq);
           return;
         }
         if (msg.type === 'reply') {
@@ -1654,7 +1674,7 @@ export class ShadowCompositor {
     this.connecting = null;
     this.synced = false;
     this.windowPreviewCache.clear();
-    this.desktopFrameDigestCache = null;
+    this.digestCoord.invalidate(true);
     this.encodedShotCache.clear();
     this.activeWindowJpegCache.clear();
     if (this.worker) {

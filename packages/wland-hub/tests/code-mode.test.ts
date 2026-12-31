@@ -1001,7 +1001,7 @@ test('ShadowCompositor.getDesktopFrameDigest caches by commitSeq and hashes raw 
   assert.equal(shadow.getDesktopFrameDigest(), null);
 });
 
-test('createMcpRuntime.getDesktopFrameSignature enforces arbiter fence and hostBrowser preference', () => {
+test('createMcpRuntime.getDesktopFrameSignature enforces arbiter fence and hostBrowser preference', async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-sig-'));
   try {
     const arbiter = new InputArbiter({ initialState: 'AGENT_CONTROL' });
@@ -1029,7 +1029,7 @@ test('createMcpRuntime.getDesktopFrameSignature enforces arbiter fence and hostB
       hostBrowser: fakeHostBrowser as unknown as Parameters<typeof createMcpRuntime>[0]['hostBrowser'],
     });
     try {
-      assert.deepEqual(runtime.getDesktopFrameSignature(), {
+      assert.deepEqual(await runtime.getDesktopFrameSignature(), {
         status: 'ok',
         commitSeq: 7,
         hash: 'deadbeef',
@@ -1038,19 +1038,19 @@ test('createMcpRuntime.getDesktopFrameSignature enforces arbiter fence and hostB
 
       // Host browser desktop preference falls back to unavailable
       preferHostBrowser = true;
-      assert.deepEqual(runtime.getDesktopFrameSignature(), { status: 'unavailable' });
+      assert.deepEqual(await runtime.getDesktopFrameSignature(), { status: 'unavailable' });
       assert.equal(digestCalls, 1);
       preferHostBrowser = false;
 
       // Disconnected shadow falls back to unavailable
       connected = false;
-      assert.deepEqual(runtime.getDesktopFrameSignature(), { status: 'unavailable' });
+      assert.deepEqual(await runtime.getDesktopFrameSignature(), { status: 'unavailable' });
       assert.equal(digestCalls, 1);
       connected = true;
 
       // HUMAN_TAKEOVER privacy fence blocks observation without touching shadow
       arbiter.takeover('human');
-      assert.deepEqual(runtime.getDesktopFrameSignature(), { status: 'blocked' });
+      assert.deepEqual(await runtime.getDesktopFrameSignature(), { status: 'blocked' });
       assert.equal(digestCalls, 1);
     } finally {
       runtime.close();
@@ -1457,7 +1457,7 @@ test('createMcpRuntime.getDesktopDomStateSignature enforces arbiter fence, hostB
     });
     try {
       // Unwatched host browser returns unavailable for sync screencast signature
-      assert.deepEqual(runtime.getDesktopFrameSignature(), { status: 'unavailable' });
+      assert.deepEqual(await runtime.getDesktopFrameSignature(), { status: 'unavailable' });
 
       // Async DOM state fingerprint succeeds with deterministic SHA-256 hash
       const sig1 = await runtime.getDesktopDomStateSignature();
@@ -1513,7 +1513,7 @@ test('createMcpRuntime.getDesktopDomStateSignature enforces arbiter fence, hostB
 
       // HUMAN_TAKEOVER privacy fence blocks without invoking CDP
       arbiter.takeover('human');
-      assert.deepEqual(runtime.getDesktopFrameSignature(), { status: 'blocked' });
+      assert.deepEqual(await runtime.getDesktopFrameSignature(), { status: 'blocked' });
       assert.deepEqual(await runtime.getDesktopDomStateSignature(), { status: 'blocked' });
       assert.equal(cdpCalls, callsBefore);
     } finally {

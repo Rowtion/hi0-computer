@@ -1127,7 +1127,7 @@ export function createMcpActionRunner(deps: {
                   return null;
                 }
                 if (typeof mcpRuntime.getDesktopFrameSignature === 'function') {
-                  const sig = mcpRuntime.getDesktopFrameSignature();
+                  const sig = await mcpRuntime.getDesktopFrameSignature();
                   if (sig.status === 'blocked') {
                     return null;
                   }
@@ -2725,7 +2725,7 @@ export function createMcpActionRunner(deps: {
                   hasSignatureCheckpoint &&
                   typeof mcpRuntime.getDesktopFrameSignature === 'function'
                 ) {
-                  const postSig = mcpRuntime.getDesktopFrameSignature();
+                  const postSig = await mcpRuntime.getDesktopFrameSignature();
                   if (postSig.status === 'blocked') {
                     handledViaLightweightCheckpoint = true;
                   } else if (postSig.status === 'ok') {

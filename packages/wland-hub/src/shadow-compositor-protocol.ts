@@ -7,7 +7,7 @@ import type {
   StripSlotRect,
 } from './shadow-compositor.js';
 
-interface ShadowWorkerDigest {
+export interface ShadowWorkerDigest {
   commitSeq: number;
   hash: string;
 }
@@ -69,6 +69,11 @@ export type ShadowWorkerInboundMessage =
   | { type: 'setTickActive'; active: boolean }
   | { type: 'arrangeStrip'; preferredFocusKey?: string }
   | { type: 'refreshDigest' }
+  | {
+      type: 'rpc';
+      id: number;
+      op: 'getDesktopFrameDigest';
+    }
   | {
       type: 'rpc';
       id: number;

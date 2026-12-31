@@ -907,7 +907,7 @@ export async function runLiveClientSession(
   // 2. Single-Authority Action Arbiter (all voice tools, Tier-0 fast paths, and Helium sidecar converge here)
   const actionArbiter = new LiveActionArbiter({
     arbiter: deps.arbiter,
-    getCleanFrameDigest: () => {
+    getCleanFrameDigest: async () => {
       if (isHostBrowserForegroundSurface()) {
         const latest = deps.hostBrowser?.getLatestScreencastJpeg?.();
         if (latest && latest.buffer && latest.buffer.byteLength > 0) {
@@ -917,9 +917,15 @@ export async function runLiveClientSession(
         return null;
       }
       const shadow = deps.getShadow?.();
-      if (!shadow || typeof shadow.getDesktopFrameDigest !== 'function') return null;
+      if (!shadow) return null;
       try {
-        return shadow.getDesktopFrameDigest()?.hash ?? null;
+        if (typeof shadow.getDesktopFrameDigestAsync === 'function') {
+          return (await shadow.getDesktopFrameDigestAsync())?.hash ?? null;
+        }
+        if (typeof shadow.getDesktopFrameDigest === 'function') {
+          return shadow.getDesktopFrameDigest()?.hash ?? null;
+        }
+        return null;
       } catch {
         return null;
       }
