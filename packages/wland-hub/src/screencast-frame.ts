@@ -20,6 +20,8 @@ export interface DecodedScreencastPacket {
   packetLength: number;
   width: number;
   height: number;
+  jpegWidth?: number;
+  jpegHeight?: number;
   seq: number;
   aspectDrift: boolean;
 }
@@ -274,6 +276,7 @@ export function decodeScreencastFrameBuffer(
     packetLength,
     width: frameWidth,
     height: frameHeight,
+    ...(jpegDims ? { jpegWidth: jpegDims.width, jpegHeight: jpegDims.height } : {}),
     seq: options.seq,
     aspectDrift,
   };

@@ -50,6 +50,7 @@ import {
   type DecodedScreencastPacket,
   type RawScreencastPrecheck,
 } from './screencast-frame.js';
+import { isMutatingCdpCommand, shouldOptimizePngForSpeed, type ScreencastJpegSnapshot } from './screenshot-policy.js';
 import {
   copyToTransferableBuffer,
   createSingletonWorkerPool,
@@ -1075,10 +1076,8 @@ export class HostBrowserManager {
   private readonly targetColorScheme = new Map<string, 'light' | 'dark'>();
   private graphicsCapabilitiesCache: { webglAvailable: boolean; webgpuAvailable: boolean } | null =
     null;
-  private readonly tabSnapshots = new Map<
-    string,
-    { buffer: Buffer; updatedAt: number; url: string; seq: number; hash: string }
-  >();
+  private readonly tabSnapshots = new Map<string, { buffer: Buffer; updatedAt: number; url: string; seq: number; hash: string; width?: number; height?: number; quality?: number }>();
+  private readonly tabMutatedAt = new Map<string, number>();
   private readonly tabSnapshotInFlight = new Map<
     string,
     Promise<{ buffer: Buffer; seq: number } | null>
@@ -1666,10 +1665,14 @@ export class HostBrowserManager {
     return h.toString(16).padStart(16, '0');
   }
 
+  private markTabMutated(targetId?: string | null): void {
+    const id = (targetId && targetId.trim()) || this.activeTabId;
+    if (id) this.tabMutatedAt.set(id, Math.max(this.tabMutatedAt.get(id) ?? 0, Date.now()));
+  }
   private recordTabSnapshot(
     targetId: string,
     jpegBuf: Buffer,
-    options?: { emitIfBackground?: boolean },
+    options?: { emitIfBackground?: boolean; width?: number; height?: number; quality?: number },
   ): { buffer: Buffer; seq: number } | null {
     const tab = this.tabs.get(targetId);
     if (!tab || !jpegBuf || jpegBuf.length === 0) return null;
@@ -1677,6 +1680,7 @@ export class HostBrowserManager {
     const urlChanged = !prev || prev.url !== tab.url;
     const seq = ++this.nextSnapshotSeq;
     const hash = this.computeFastBufferHash(jpegBuf);
+    const dims = (options?.width ?? 0) > 0 && (options?.height ?? 0) > 0 ? { width: options!.width!, height: options!.height! } : parseJpegDimensions(jpegBuf);
     tab.snapshotSeq = seq;
     this.tabSnapshots.set(targetId, {
       buffer: jpegBuf,
@@ -1684,6 +1688,8 @@ export class HostBrowserManager {
       url: tab.url,
       seq,
       hash,
+      ...(dims ? { width: dims.width, height: dims.height } : {}),
+      ...(typeof options?.quality === 'number' ? { quality: options.quality } : {}),
     });
     if (this.screencastFrameListeners.size > 0) {
       const info = { targetId, seq };
@@ -1722,17 +1728,7 @@ export class HostBrowserManager {
     };
   }
 
-  getLatestScreencastJpeg(
-    targetId?: string,
-  ): {
-    buffer: Buffer;
-    updatedAt: number;
-    live: boolean;
-    capturedAt: number;
-    targetId: string;
-    seq: number;
-    hash: string;
-  } | null {
+  getLatestScreencastJpeg(targetId?: string): ScreencastJpegSnapshot | null {
     if (!this.isRunning()) return null;
     const id = (targetId && targetId.trim()) || this.activeTabId || this.screencastTargetId || '';
     if (!id) return null;
@@ -1755,6 +1751,11 @@ export class HostBrowserManager {
       targetId: id,
       seq: cached.seq,
       hash: cached.hash,
+      ...(cached.width !== undefined ? { width: cached.width } : {}),
+      ...(cached.height !== undefined ? { height: cached.height } : {}),
+      ...(cached.quality !== undefined ? { quality: cached.quality } : {}),
+      lastMutatedAt: this.tabMutatedAt.get(id) ?? 0,
+      lastViewportResizeAt: this.lastViewportResizeAt,
     };
   }
 
@@ -1795,6 +1796,7 @@ export class HostBrowserManager {
       }
       return this.recordTabSnapshot(cleanId, shot.buffer, {
         emitIfBackground: cleanId !== this.activeTabId,
+        quality: 74,
       });
     })().finally(() => {
       this.tabSnapshotInFlight.delete(cleanId);
@@ -1835,6 +1837,7 @@ export class HostBrowserManager {
   }
 
   private emitNavigationInvalidation(event: Omit<HostBrowserNavigationEvent, 'type'>): void {
+    if (event.targetId) this.markTabMutated(event.targetId);
     if (this.navigationSubscribers.size === 0) return;
     const payload: HostBrowserNavigationEvent = {
       type: 'navigation',
@@ -2197,6 +2200,7 @@ export class HostBrowserManager {
     this.screencastSelfHealState = { key: '', count: 0 };
     this.runtimeBindingHandlers.clear();
     this.tabSnapshots.clear();
+    this.tabMutatedAt.clear();
     this.tabSnapshotInFlight.clear();
     this.tabHistoryRefreshInFlight.clear();
     this.clearAllTabSnapshotSettleTimers();
@@ -3103,15 +3107,8 @@ export class HostBrowserManager {
           const cap = (await this.sendRaw(
             'Page.captureScreenshot',
             screenshotFormat === 'jpeg'
-              ? {
-                  format: 'jpeg',
-                  quality: 82,
-                  fromSurface: true,
-                }
-              : {
-                  format: 'png',
-                  fromSurface: true,
-                },
+              ? { format: 'jpeg', quality: 82, fromSurface: true }
+              : { format: 'png', fromSurface: true, optimizeForSpeed: true },
             sessionId,
             2_500,
           ).catch(() => null)) as { data?: string } | null;
@@ -3551,6 +3548,7 @@ export class HostBrowserManager {
           this.tabs.delete(tid);
           this.tabViewportSig.delete(tid);
           this.tabSnapshots.delete(tid);
+          this.tabMutatedAt.delete(tid);
           this.tabSnapshotInFlight.delete(tid);
           this.tabHistoryRefreshInFlight.delete(tid);
           this.clearTabSnapshotSettleTimer(tid);
@@ -4376,6 +4374,7 @@ export class HostBrowserManager {
         resolved.sessionId,
         remainingBudgetMs(),
       )) as T;
+      if (isMutatingCdpCommand(method, params)) this.markTabMutated(resolved.targetId);
       return {
         ok: true,
         targetId: resolved.targetId,
@@ -4437,6 +4436,7 @@ export class HostBrowserManager {
         );
         results = await Promise.all(pending);
       }
+      if (commands.some((c) => isMutatingCdpCommand(c.method, c.params))) this.markTabMutated(resolved.targetId);
       return {
         ok: true,
         targetId: resolved.targetId,
@@ -4764,6 +4764,7 @@ export class HostBrowserManager {
     }
     this.tabViewportSig.delete(targetId);
     this.tabSnapshots.delete(targetId);
+    this.tabMutatedAt.delete(targetId);
     this.tabSnapshotInFlight.delete(targetId);
     this.tabHistoryRefreshInFlight.delete(targetId);
     this.clearTabSnapshotSettleTimer(targetId);
@@ -4937,6 +4938,7 @@ export class HostBrowserManager {
           this.emitState();
         }
         await this.sendRaw('Page.reload', {}, sessionId);
+        this.markTabMutated(resolvedTid);
         return { ok: true, backend: 'host-cdp', action };
       }
 
@@ -4987,6 +4989,7 @@ export class HostBrowserManager {
           { entryId: entry.id },
           sessionId,
         );
+        this.markTabMutated(resolvedTid);
         if (tab) {
           if (entry.url) {
             tab.url = entry.url;
@@ -5184,7 +5187,7 @@ export class HostBrowserManager {
 
   async captureScreenshot(
     targetId?: string,
-    options?: { format?: 'png' | 'jpeg'; quality?: number },
+    options?: { format?: 'png' | 'jpeg'; quality?: number; optimizeForSpeed?: boolean },
   ): Promise<HostBrowserScreenshotResult> {
     const format = options?.format ?? 'png';
     try {
@@ -5198,6 +5201,8 @@ export class HostBrowserManager {
       };
       if (format === 'jpeg') {
         params.quality = Math.max(10, Math.min(100, Math.round(options?.quality ?? 94)));
+      } else if (shouldOptimizePngForSpeed({ optimizeForSpeed: options?.optimizeForSpeed })) {
+        params.optimizeForSpeed = true;
       }
       const res = (await this.sendRaw('Page.captureScreenshot', params, resolved.sessionId)) as {
         data?: string;
@@ -5662,7 +5667,7 @@ export class HostBrowserManager {
     const packet = Buffer.from(decoded.packetBuffer, 0, decoded.packetLength);
     const jpeg = packet.subarray(HOST_BROWSER_FRAME_HEADER_BYTES);
     if (targetId) {
-      this.recordTabSnapshot(targetId, jpeg);
+      this.recordTabSnapshot(targetId, jpeg, { width: decoded.jpegWidth, height: decoded.jpegHeight, quality: this.screencastQuality });
     }
     const event: HostBrowserFrameEvent = {
       targetId,
@@ -5779,7 +5784,7 @@ export class HostBrowserManager {
     writeHostBrowserFrameHeader(packet, frameWidth, frameHeight, seq);
     const targetId = this.screencastTargetId ?? this.activeTabId ?? '';
     if (targetId) {
-      this.recordTabSnapshot(targetId, jpeg);
+      this.recordTabSnapshot(targetId, jpeg, { width: jpegDims?.width, height: jpegDims?.height, quality: this.screencastQuality });
     }
     const event: HostBrowserFrameEvent = {
       targetId,
@@ -5855,6 +5860,7 @@ export class HostBrowserManager {
 
     try {
       await sendPromise;
+      this.markTabMutated(resolved.targetId);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (!/session.*not found|target closed|not attached/i.test(msg)) {
@@ -5866,6 +5872,7 @@ export class HostBrowserManager {
         targetId,
       );
       await this.sendRaw(method, params, retried.sessionId);
+      this.markTabMutated(retried.targetId);
     }
   }
 
@@ -6532,6 +6539,7 @@ export class HostBrowserManager {
     let resolved: { targetId: string; sessionId: string };
     try {
       resolved = await this.resolveActiveOrTargetSession(options.targetId, 5_000);
+      this.markTabMutated(resolved.targetId);
     } catch (err) {
       return {
         ok: false,

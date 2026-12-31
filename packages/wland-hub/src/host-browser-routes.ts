@@ -37,6 +37,7 @@ import {
   type HostBrowserViewport,
 } from './host-browser-manager.js';
 import type { OffscreenPageVerificationResult } from './deliverable-quality-gate.js';
+import type { ScreencastJpegSnapshot } from './screenshot-policy.js';
 import type {
   CdpBatchCommand,
   CdpBatchResult,
@@ -134,23 +135,13 @@ export interface HostBrowserLike {
   closeAll(): Promise<HostBrowserTabsResponse>;
   captureScreenshot(
     targetId?: string,
-    options?: { format?: 'png' | 'jpeg'; quality?: number },
+    options?: { format?: 'png' | 'jpeg'; quality?: number; optimizeForSpeed?: boolean },
   ): Promise<HostBrowserScreenshotResult>;
   getTabSnapshot?(
     targetId: string,
     options?: { forceRefresh?: boolean; maxAgeMs?: number },
   ): Promise<{ buffer: Buffer; seq: number } | null>;
-  getLatestScreencastJpeg?(
-    targetId?: string,
-  ): {
-    buffer: Buffer;
-    updatedAt: number;
-    live?: boolean;
-    capturedAt?: number;
-    targetId?: string;
-    seq?: number;
-    hash?: string;
-  } | null;
+  getLatestScreencastJpeg?(targetId?: string): ScreencastJpegSnapshot | null;
   onScreencastFrame?(
     listener: (info: { targetId: string; seq: number }) => void,
   ): () => void;
@@ -218,17 +209,7 @@ export interface HostBrowserRuntimeBridge {
   isEnabled(): boolean;
   isRunning(): boolean;
   getStatus?(): HostBrowserStatus;
-  getLatestScreencastJpeg?(
-    targetId?: string,
-  ): {
-    buffer: Buffer;
-    updatedAt: number;
-    live?: boolean;
-    capturedAt?: number;
-    targetId?: string;
-    seq?: number;
-    hash?: string;
-  } | null;
+  getLatestScreencastJpeg?(targetId?: string): ScreencastJpegSnapshot | null;
   onScreencastFrame?(
     listener: (info: { targetId: string; seq: number }) => void,
   ): () => void;

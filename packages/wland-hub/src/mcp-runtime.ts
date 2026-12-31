@@ -22,6 +22,7 @@ import {
 } from './compact-snapshot.js';
 import { resolveCdpEditCommands } from './host-browser-manager.js';
 import type { HostBrowserRuntimeBridge } from './host-browser-routes.js';
+import { canReuseScreencastJpeg, shouldOptimizePngForSpeed } from './screenshot-policy.js';
 import type { CropRegion } from './image-codec.js';
 import type { McpAppHostProfile } from './mcp-app.js';
 import { isLoopbackHostname } from './network-blocklist.js';
@@ -5601,10 +5602,10 @@ export function createMcpRuntime(options: {
           rawCdpSaveAs.toLowerCase().endsWith('.png') ||
           (input.format === undefined && rawCdpSaveAs.length > 0 && !/\.jpe?g$/i.test(rawCdpSaveAs));
         const cdpFormat: 'png' | 'jpeg' = cdpWantsPng ? 'png' : 'jpeg';
-        const cdpQuality =
-          typeof input.quality === 'number' && Number.isFinite(input.quality)
-            ? Math.max(40, Math.min(95, Math.round(input.quality)))
-            : 82;
+        const explicitCdpQuality = typeof input.quality === 'number' && Number.isFinite(input.quality);
+        const cdpQuality = explicitCdpQuality
+          ? Math.max(40, Math.min(95, Math.round(input.quality as number)))
+          : 82;
         const cdpRegion = parseRegionInput(input.region);
         // Never pass `clip` to CDP Page.captureScreenshot for viewport-local region crops:
         // Chromium temporarily resizes the live compositor viewport to the clip box, which
@@ -5618,12 +5619,13 @@ export function createMcpRuntime(options: {
           dpr: number;
           sensitiveRects?: RedactRect[];
         };
-        const captureCdpScreenshot = (format: 'png' | 'jpeg') =>
+        const captureCdpScreenshot = (format: 'png' | 'jpeg', optimizeForSpeed = false) =>
           cdp<{ data?: string }>(
             'Page.captureScreenshot',
             {
               format,
               ...(format === 'jpeg' ? { quality: cdpQuality } : {}),
+              ...(format === 'png' && optimizeForSpeed ? { optimizeForSpeed: true } : {}),
               ...(cdpRegion && !useLocalRegionCrop
                 ? { clip: { x: cdpRegion.x, y: cdpRegion.y, width: cdpRegion.width, height: cdpRegion.height, scale: 1 } }
                 : {}),
@@ -5636,6 +5638,7 @@ export function createMcpRuntime(options: {
         let shot: Awaited<ReturnType<typeof captureCdpScreenshot>>;
         let vpEval: { targetId?: string | null; value: SensitiveProbeValue } | null = null;
         let cdpFinalFormat: 'png' | 'jpeg' = captureFormat;
+        let reusedShotBuf: Buffer | null = null;
         if (captureFormat === 'jpeg') {
           // Probe sensitive inputs before capturing so pages with secrets perform a single
           // lossless PNG capture instead of a wasted speculative JPEG + PNG recapture.
@@ -5663,12 +5666,28 @@ export function createMcpRuntime(options: {
             ? vpEval.value.sensitiveRects
             : [];
           cdpFinalFormat = probedRects.length > 0 ? 'png' : 'jpeg';
-          shot = await captureCdpScreenshot(cdpFinalFormat);
+          const cachedShot =
+            cdpFinalFormat === 'jpeg' && !cdpRegion && !input.fullPage && shotCdpPort === undefined &&
+            hostBrowser?.shouldRouteDefaultCdp() && hostBrowser.isRunning()
+              ? hostBrowser.getLatestScreencastJpeg?.(targetId)
+              : null;
+          if (cachedShot && canReuseScreencastJpeg({ cached: cachedShot, targetId, viewport: vpEval.value, cdpQuality, explicitQuality: explicitCdpQuality })) {
+            reusedShotBuf = cachedShot.buffer;
+            shot = { ok: true, targetId: cachedShot.targetId ?? targetId ?? null, result: { data: cachedShot.buffer.toString('base64') } };
+          } else {
+            shot = await captureCdpScreenshot(cdpFinalFormat, cdpFinalFormat === 'png');
+          }
         } else {
           // Explicit PNG or viewport-local region crop already requires PNG bytes;
           // run the DOM probe and full-viewport PNG capture in parallel.
+          const pngSpeed = shouldOptimizePngForSpeed({
+            isIntermediate: useLocalRegionCrop,
+            fullPage: Boolean(input.fullPage),
+            saveAs: rawCdpSaveAs.length > 0,
+            optimizeForSpeed: typeof input.optimizeForSpeed === 'boolean' ? input.optimizeForSpeed : undefined,
+          });
           [shot, vpEval] = await Promise.all([
-            captureCdpScreenshot('png'),
+            captureCdpScreenshot('png', pngSpeed),
             evalPageHelper<SensitiveProbeValue>(
               SENSITIVE_RECTS_PROBE_HELPER_KEY,
               SENSITIVE_RECTS_PROBE_EXPRESSION,
@@ -5686,7 +5705,7 @@ export function createMcpRuntime(options: {
           ? vpEval!.value.sensitiveRects
           : [];
         const vp = vpEval?.value && vpEval.value.width > 0 ? vpEval.value : undefined;
-        let finalImgBuf: Buffer | null = null;
+        let finalImgBuf: Buffer | null = reusedShotBuf;
         let finalBase64: string = rawShotBase64;
         let redactedCount = 0;
         if (useLocalRegionCrop && cdpRegion) {
