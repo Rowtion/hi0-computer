@@ -2,7 +2,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type * as net from 'node:net';
 import type { Readable } from 'node:stream';
 import type { OffscreenPageVerificationResult } from '../deliverable-quality-gate.js';
-import type { EpochFenceProvider } from '../host-browser-epoch-fence.js';
+import type { EpochFenceContext, EpochFenceProvider } from '../host-browser-epoch-fence.js';
+import { isStaleEpochError } from '../host-browser-epoch-fence.js';
 import { runPhasedTeardown } from '../lifecycle.js';
 import { ArtifactAssetManager } from './artifact-assets.js';
 import { ArtifactBackendSupervisor } from './artifact-backend-supervisor.js';
@@ -59,6 +60,7 @@ export interface ArtifactServiceOptions {
       frameDelayMs?: number;
       measureFps?: boolean;
       screenshotFormat?: 'jpeg' | 'png';
+      extraHeaders?: Record<string, string>;
       actions?: readonly ArtifactCheckAction[];
     },
   ) => Promise<OffscreenPageVerificationResult | null>;
@@ -86,6 +88,7 @@ export interface ArtifactServiceOptions {
 export interface ServicePublishInput extends PublishArtifactInput {
   openOnStage?: boolean;
   sessionId?: string;
+  epochFence?: EpochFenceContext;
 }
 
 export interface ServicePublishResult extends PublishArtifactResult {
@@ -194,7 +197,9 @@ export class ArtifactService {
   async publish(input: ServicePublishInput): Promise<ServicePublishResult> {
     const result = await this.store.publishAsync(input);
     // Recycle any running VM backend if version changed
-    await this.backend.stopArtifact(result.artifact.id).catch(() => undefined);
+    await this.backend.stopArtifact(result.artifact.id, input.epochFence).catch((err) => {
+      if (isStaleEpochError(err)) throw err;
+    });
     this.http.notifyVersionPublished(result.artifact.id, result.version.n);
 
     const previewUrl = this.getPreviewUrl(result.artifact.id);
@@ -236,6 +241,10 @@ export class ArtifactService {
   }
 
   async check(options: ArtifactCheckOptions): Promise<ArtifactCheckReport> {
+    const epochFence = this.options.epochFence;
+    const extraHeaders =
+      options.extraHeaders ??
+      (epochFence ? { 'x-hi0-agent-epoch': String(epochFence.getSnapshot().epoch) } : undefined);
     return checkArtifactWithBrowser(
       {
         store: this.store,
@@ -243,7 +252,7 @@ export class ArtifactService {
         getArtifactPreviewUrl: (id, ver) => this.getPreviewUrl(id, ver),
         inspectOffscreenPageUrl: this.options.inspectOffscreenPageUrl,
       },
-      options,
+      extraHeaders ? { ...options, extraHeaders } : options,
     );
   }
 

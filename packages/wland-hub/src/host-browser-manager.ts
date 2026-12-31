@@ -2575,6 +2575,7 @@ export class HostBrowserManager {
       frameDelayMs?: number;
       measureFps?: boolean;
       screenshotFormat?: 'jpeg' | 'png';
+      extraHeaders?: Record<string, string>;
       actions?: ReadonlyArray<{
         type: 'eval' | 'click' | 'type' | 'wait';
         selector?: string;
@@ -2896,7 +2897,13 @@ export class HostBrowserManager {
         const loadWaitPromise = this.waitForOffscreenTargetLoad(targetId, timeoutMs);
 
         let waitOutcome: 'load' | 'stopped' | 'destroyed' | 'disconnected' | 'timeout' = 'load';
+        const hasExtraHeaders = Boolean(options?.extraHeaders && Object.keys(options.extraHeaders).length > 0);
         try {
+          if (hasExtraHeaders) {
+            await this.sendRaw('Network.enable', {}, sessionId, 1_500).catch(() => undefined);
+            await this.sendRaw('Network.setExtraHTTPHeaders', { headers: options!.extraHeaders }, sessionId, 1_500).catch(() => undefined);
+          }
+          try {
           // Pipeline only non-redundant emulation overrides together with Page.navigate.
           const setupAndNavCalls: Promise<unknown>[] = [];
           if (mobile || this.tabViewportSig.get(targetId) !== desiredViewportSig) {
@@ -3193,6 +3200,11 @@ export class HostBrowserManager {
           ...(actionResults.length > 0 ? { actionResults } : {}),
           ...(reasons.length > 0 ? { reason: reasons.join('; ') } : {}),
         };
+        } finally {
+          if (hasExtraHeaders) {
+            await this.sendRaw('Network.setExtraHTTPHeaders', { headers: {} }, sessionId, 1_000).catch(() => undefined);
+          }
+        }
       },
     );
   }

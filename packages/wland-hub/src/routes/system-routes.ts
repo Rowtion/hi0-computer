@@ -863,7 +863,10 @@ export function createSystemRouteHandler(deps: {
   getSystemPreferences: () => SystemPreferences;
   saveSystemPreferences: (next: SystemPreferences) => void;
   getExternalAgentAccessStatus?: () => Promise<ExternalAgentAccessStatus> | ExternalAgentAccessStatus;
-  setExternalAgentAccess?: (enabled: boolean) => Promise<ExternalAgentAccessStatus> | ExternalAgentAccessStatus;
+  setExternalAgentAccess?: (
+    enabled: boolean,
+    options?: { confirmWrite?: boolean },
+  ) => Promise<ExternalAgentAccessStatus> | ExternalAgentAccessStatus;
   getThemeState?: () => {
     theme: 'light' | 'dark' | null;
     preference: 'light' | 'dark' | 'system' | null;
@@ -1771,7 +1774,9 @@ export function createSystemRouteHandler(deps: {
         deps.sendJson(res, 400, { ok: false, error: 'Body must include boolean "enabled"' });
         return true;
       }
-      const result = await deps.setExternalAgentAccess(body.enabled);
+      const result = await deps.setExternalAgentAccess(body.enabled, {
+        confirmWrite: body.confirmWrite === true,
+      });
       deps.sendJson(res, 200, {
         ok: true,
         ...result,
@@ -1903,7 +1908,9 @@ export function createSystemRouteHandler(deps: {
       });
 
       if (externalAccessChanged) {
-        await deps.setExternalAgentAccess?.(nextExternalAccess);
+        await deps.setExternalAgentAccess?.(nextExternalAccess, {
+          confirmWrite: body.confirmWrite === true,
+        });
       }
 
       if (localeChanged) {

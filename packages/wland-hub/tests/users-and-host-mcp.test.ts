@@ -426,7 +426,8 @@ test('Hub /api/mcp/clients 1-click install provisions Bearer token, enforces Cod
     const authHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
     const installRes = await fetch(`${hub.url}/api/mcp/clients/claude-code/install`, {
       method: 'POST',
-      headers: authHeaders,
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ confirmWrite: true }),
     });
     assert.equal(installRes.status, 200);
     const installBody = (await installRes.json()) as {
@@ -925,7 +926,8 @@ test('HostMcpRegistry detects token drift & broken stdio paths as needsUpgrade, 
       const auth = { 'X-Hi0-Session-Token': hub.sessionToken };
       const installRes = await fetch(`${hub.url}/api/mcp/clients/claude-code/install`, {
         method: 'POST',
-        headers: auth,
+        headers: { 'Content-Type': 'application/json', ...auth },
+        body: JSON.stringify({ confirmWrite: true }),
       });
       assert.equal(installRes.status, 200);
 
@@ -983,7 +985,8 @@ test('HostMcpRegistry writes 0600 host MCP config files and 0700 parent director
     // Install JSON client (claude-code) over pre-existing 0600 .claude.json
     const claudeInstall = await fetch(`${hub.url}/api/mcp/clients/claude-code/install`, {
       method: 'POST',
-      headers: auth,
+      headers: { 'Content-Type': 'application/json', ...auth },
+      body: JSON.stringify({ confirmWrite: true }),
     });
     assert.equal(claudeInstall.status, 200);
     assert.equal(statSync(claudeCfg).mode & 0o777, 0o600);
@@ -991,7 +994,8 @@ test('HostMcpRegistry writes 0600 host MCP config files and 0700 parent director
     // Install TOML client (codex) creating new .codex parent directory
     const codexInstall = await fetch(`${hub.url}/api/mcp/clients/codex/install`, {
       method: 'POST',
-      headers: auth,
+      headers: { 'Content-Type': 'application/json', ...auth },
+      body: JSON.stringify({ confirmWrite: true }),
     });
     assert.equal(codexInstall.status, 200);
     const codexDir = join(fakeHome, '.codex');
@@ -1163,7 +1167,8 @@ test('Hub /api/mcp/clients separates static configured status from liveHandshake
       // 2. After /install: configured=true (backward-compat connected=true), liveHandshake=false, lastSeenAt=null
       const installRes = await fetch(`${hub.url}/api/mcp/clients/claude-code/install`, {
         method: 'POST',
-        headers: auth,
+        headers: { 'Content-Type': 'application/json', ...auth },
+        body: JSON.stringify({ confirmWrite: true }),
       });
       assert.equal(installRes.status, 200);
       const installJson = (await installRes.json()) as {
@@ -1253,7 +1258,8 @@ test('Hub POST /api/mcp/clients/:id/install sanitizes user.token on install and 
       // 1. Initial install: returns sanitized PublicOsUser (id + tokenPreview, no token)
       const res1 = await fetch(`${hub.url}/api/mcp/clients/cursor/install`, {
         method: 'POST',
-        headers: authHeaders,
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({ confirmWrite: true }),
       });
       assert.equal(res1.status, 200);
       const body1 = (await res1.json()) as {
@@ -1280,7 +1286,8 @@ test('Hub POST /api/mcp/clients/:id/install sanitizes user.token on install and 
       // 2. Re-install (re-POST): still omits user.token and preserves the provisioned Bearer token
       const res2 = await fetch(`${hub.url}/api/mcp/clients/cursor/install`, {
         method: 'POST',
-        headers: authHeaders,
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({ confirmWrite: true }),
       });
       assert.equal(res2.status, 200);
       const body2 = (await res2.json()) as {
@@ -1553,13 +1560,14 @@ test('POST /api/mcp/clients/:id/manual-config provisions a real token without wr
       const disableRes = await fetch(`${hub.url}/api/system/external-agent-access`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json', ...auth },
-        body: JSON.stringify({ enabled: false }),
+        body: JSON.stringify({ enabled: false, confirmWrite: true }),
       });
       assert.equal(disableRes.status, 200);
 
       const installRes = await fetch(`${hub.url}/api/mcp/clients/claude-code/install`, {
         method: 'POST',
-        headers: auth,
+        headers: { 'Content-Type': 'application/json', ...auth },
+        body: JSON.stringify({ confirmWrite: true }),
       });
       assert.equal(installRes.status, 200);
 

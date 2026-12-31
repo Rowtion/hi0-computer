@@ -35,6 +35,7 @@ import {
 } from '../stores/mcp-clients-store';
 import { Badge, Button, IconButton, useLiveAnnouncer } from '../ui';
 import { ExternalAgentAccessRow } from './ExternalAgentAccessRow';
+import { HostMcpDiffConfirmDialog, useHostMcpClientToggle } from './HostMcpDiffConfirmDialog';
 
 interface ExternalMcpSettingsSectionProps {
   active: boolean;
@@ -64,7 +65,6 @@ export function ExternalMcpSettingsSection({
   const store = useMcpClientsLease(active, true);
   const { copiedKeys, copyKey } = useKeyedCopyFeedback(1800);
 
-  const [busyId, setBusyId] = useState<string | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [copyingId, setCopyingId] = useState<string | null>(null);
   const [openingId, setOpeningId] = useState<string | null>(null);
@@ -75,6 +75,8 @@ export function ExternalMcpSettingsSection({
     tone: 'ok' | 'error';
     text: string;
   } | null>(null);
+  const { busyId, pendingDiff, setPendingDiff, handleToggleClient, handleConfirmDiffWrite } =
+    useHostMcpClientToggle({ announce, setFeedback, onChanged });
   const lastAnnouncedDiscoveryErrorRef = useRef<string | null>(null);
 
   const discoveryError = useMemo(
@@ -129,62 +131,6 @@ export function ExternalMcpSettingsSection({
     const secondary = tier1Ordered.filter((c) => !c.detected && !isBuiltinClientConfigured(c));
     return { detectedOrConfigured: primary, otherClients: secondary };
   }, [store.clients]);
-
-  const handleToggleClient = useCallback(
-    async (client: HostMcpClientStatus) => {
-      if (busyId) return;
-      const configured = isBuiltinClientConfigured(client);
-      const shouldInstall = !configured || Boolean(client.needsUpgrade);
-      setBusyId(client.id);
-      setFeedback(null);
-      try {
-        const fallback = shouldInstall
-          ? t('settings.mcp.connectError')
-          : t('settings.mcp.disconnectError');
-        const result = await hubMutate<{
-          ok?: boolean;
-          clients?: HostMcpClientStatus[];
-          users?: McpOsUser[];
-        }>(
-          shouldInstall
-            ? `/api/mcp/clients/${encodeURIComponent(client.id)}/install`
-            : `/api/mcp/clients/${encodeURIComponent(client.id)}`,
-          {
-            method: shouldInstall ? 'POST' : 'DELETE',
-            fallbackError: fallback,
-            validate: (d) => Boolean(d && typeof d === 'object' && (d as { ok?: unknown }).ok),
-          },
-        );
-        if (!result.ok) {
-          const formatted = formatUserError(result.error, { fallbackMessage: fallback, locale });
-          setFeedback({ clientId: client.id, tone: 'error', text: formatted.summary });
-          announce(formatted.summary, { politeness: 'assertive' });
-          return;
-        }
-        const data = result.data;
-        if (Array.isArray(data.clients) || Array.isArray(data.users)) {
-          applyMcpClientsPayload({
-            ...(Array.isArray(data.clients) ? { clients: data.clients } : {}),
-            ...(Array.isArray(data.users) ? { users: data.users } : {}),
-          });
-        } else {
-          void refreshMcpClients();
-        }
-        if (shouldInstall) {
-          const meta = BUILTIN_AGENT_META[client.id];
-          const nextStep = meta
-            ? `${t(meta.openTipKey, { name: meta.name })} · ${t(meta.connectHintKey, { name: meta.name })}`
-            : t('settings.mcp.status.awaitingHandshake');
-          setFeedback({ clientId: client.id, tone: 'ok', text: nextStep });
-          announce(nextStep, { politeness: 'polite' });
-        }
-        onChanged?.();
-      } finally {
-        setBusyId(null);
-      }
-    },
-    [announce, busyId, locale, onChanged, t],
-  );
 
   const handleTestClient = useCallback(
     async (client: HostMcpClientStatus) => {
@@ -779,6 +725,15 @@ export function ExternalMcpSettingsSection({
             {otherClients.map(renderClientRow)}
           </ul>
         </section>
+      ) : null}
+      {pendingDiff ? (
+        <HostMcpDiffConfirmDialog
+          clientName={BUILTIN_AGENT_META[pendingDiff.client.id]?.name ?? pendingDiff.client.name}
+          preview={pendingDiff.preview}
+          busy={busyId === pendingDiff.client.id}
+          onCancel={() => setPendingDiff(null)}
+          onConfirm={() => void handleConfirmDiffWrite()}
+        />
       ) : null}
     </>
   );

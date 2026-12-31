@@ -447,12 +447,12 @@ test('Cloud light-mode Dynamic Island defines WCAG AA CTA/accent tokens and matc
   }
 });
 
-test('Quick Look Studio iframe CSP allows loopback/hi0.localhost origins and MCP embed routes external opens via hi0-mcp-open-url', async () => {
+test('Quick Look Studio iframe CSP allows loopback/*.devport.localhost/*.a.localhost origins and MCP embed routes external opens via hi0-mcp-open-url', async () => {
   const indexHtml = readFileSync(resolve(consoleRoot, 'index.html'), 'utf8');
   assert.match(
     indexHtml,
-    /frame-src\s+'self'\s+http:\/\/127\.0\.0\.1:\*\s+http:\/\/localhost:\*\s+http:\/\/hi0\.localhost:\*\s+http:\/\/\*\.hi0\.localhost:\*\s+http:\/\/\*\.a\.localhost:\*;/,
-    'index.html CSP must allow local loopback, hi0.localhost Studio, and *.a.localhost Artifact iframes',
+    /frame-src\s+'self'\s+http:\/\/127\.0\.0\.1:\*\s+http:\/\/localhost:\*\s+http:\/\/\*\.devport\.localhost:\*\s+http:\/\/\*\.a\.localhost:\*;/,
+    'index.html CSP must allow local loopback, *.devport.localhost dev-port, and *.a.localhost Artifact iframes',
   );
   assert.match(
     indexHtml,

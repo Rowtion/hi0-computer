@@ -150,6 +150,8 @@ export interface HostBrowserViewportProps {
    * so websites never collapse into narrow mobile hamburger layouts.
    */
   preserveDesktopLayout?: boolean;
+  /** Mark this viewer as a passive/mini preview that never claims ViewportSizeLease leadership. */
+  passivePreview?: boolean;
 }
 
 /**
@@ -367,6 +369,8 @@ export function resolveHostBrowserTargetViewport(opts: {
   interactive: boolean;
   clientId?: string;
   preserveDesktopLayout?: boolean;
+  /** Mark this viewer as a passive/mini preview that never claims ViewportSizeLease leadership. */
+  passivePreview?: boolean;
 }): ViewportSizeLike | null {
   if (!Number.isFinite(opts.width) || !Number.isFinite(opts.height)) {
     return null;
@@ -992,6 +996,7 @@ export function HostBrowserViewport({
   onConnectionChange,
   reconnectWakeKey,
   preserveDesktopLayout = false,
+  passivePreview = false,
 }: HostBrowserViewportProps) {
   const { t } = useI18n();
   const keyboardHintId = useId();
@@ -1010,6 +1015,8 @@ export function HostBrowserViewport({
   interactiveRef.current = interactive;
   const preserveDesktopLayoutRef = useRef(preserveDesktopLayout);
   preserveDesktopLayoutRef.current = preserveDesktopLayout;
+  const passivePreviewRef = useRef(passivePreview);
+  passivePreviewRef.current = passivePreview;
   const onStateChangeRef = useRef(onStateChange);
   onStateChangeRef.current = onStateChange;
   const onAgentCursorRef = useRef(onAgentCursor);
@@ -1154,6 +1161,7 @@ export function HostBrowserViewport({
     force = false,
     opts?: { isFromServerStateSync?: boolean; forceFocused?: boolean },
   ) => {
+    if (passivePreviewRef.current) return;
     const rawWinState = getWindowVisibilitySnapshot();
     const winState = opts?.forceFocused
       ? { visible: true, focused: true }
@@ -1521,7 +1529,10 @@ export function HostBrowserViewport({
 
     const managed = createManagedHostBrowserSocket({
       buildUrl: () =>
-        wsUrl ?? buildHostBrowserWsUrl(window.location.protocol, window.location.host, clientId),
+        wsUrl ??
+        buildHostBrowserWsUrl(window.location.protocol, window.location.host, clientId, {
+          passivePreview: passivePreviewRef.current,
+        }),
       binaryType: 'arraybuffer',
       onSocketCreated: (sock) => {
         wsRef.current = sock;

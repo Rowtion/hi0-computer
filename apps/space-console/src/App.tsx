@@ -43,6 +43,7 @@ import { ModalSuspenseFallback } from './components/ModalSuspenseFallback';
 import { OverlayDragStrip } from './components/OverlayDragStrip';
 import { ShellWindowChrome } from './components/ShellWindowChrome';
 import { SurfaceErrorBoundary } from './components/SurfaceErrorBoundary';
+import { parseDisplayViewerModeFromSearch } from './lib/display-ws-url';
 import { extractLiveTailLines, StageLiveStreamStrip } from './components/StageLiveStreamStrip';
 import {
   isPassiveReadOnlyHighlight,
@@ -465,6 +466,7 @@ export function App() {
   }, []);
 
   const windowsShell = isWindowsDesktopShell();
+  const displayViewerMode = useMemo(() => parseDisplayViewerModeFromSearch(typeof window !== 'undefined' ? window.location.search : ''), []);
 
   const embedMode = useMemo(() => {
     try {
@@ -5081,6 +5083,8 @@ export function App() {
         onFilesUploaded={handleSpaceFilesUploaded}
         onWindowsChange={handleStageWindowsChange}
         spiritOrbVoiceActive={liveVoiceActive}
+        subscribedSurfaces={displayViewerMode.surfaces}
+        passivePreview={displayViewerMode.passivePreview}
       />
 
       {/* Desktop toasts are now unified seamlessly beneath the Dynamic Island */}

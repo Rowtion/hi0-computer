@@ -117,7 +117,7 @@ export function ExternalAgentAccessRow({
         '/api/system/external-agent-access',
         {
           method: 'PUT',
-          json: { enabled: next },
+          json: { enabled: next, confirmWrite: true },
           validate: (d) => Boolean(d && typeof d === 'object' && (d as { ok?: unknown }).ok),
         },
       );

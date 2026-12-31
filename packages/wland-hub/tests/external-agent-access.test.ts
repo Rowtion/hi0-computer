@@ -225,7 +225,7 @@ test('External Agent Access API defaults ON, provisions skills, gates /mcp with 
       const offRes = await fetch(`${hub.url}/api/system/external-agent-access`, {
         method: 'PUT',
         headers: adminHeaders,
-        body: JSON.stringify({ enabled: false }),
+        body: JSON.stringify({ enabled: false, confirmWrite: true }),
       });
       assert.equal(offRes.status, 200);
       const offJson = (await offRes.json()) as {
@@ -344,7 +344,7 @@ test('GET and PUT /api/system/external-agent-access invoke listClientsAsync() in
       const putRes = await fetch(`${hub.url}/api/system/external-agent-access`, {
         method: 'PUT',
         headers: adminHeaders,
-        body: JSON.stringify({ enabled: true }),
+        body: JSON.stringify({ enabled: true, confirmWrite: true }),
       });
       assert.equal(putRes.status, 200);
       const putJson = (await putRes.json()) as {

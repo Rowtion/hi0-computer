@@ -1689,6 +1689,7 @@ export interface CreateHubSharedCapabilitiesDeps {
   }) => Promise<{ path: string; relPath: string; title: string; previewUrl?: string } | null>;
   publishLiveHtmlArtifact?: (input: {
     artifactId?: string;
+    baseVersion?: number;
     title: string;
     html: string;
     sessionId?: string;

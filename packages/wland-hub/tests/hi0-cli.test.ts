@@ -514,7 +514,8 @@ test('Hub 1-click MCP install registers OsUser + installs skill, and GET /api/mc
     // 2. POST /api/mcp/clients/cursor/install writes .cursor/mcp.json, creates cursor OsUser, and installs SKILL.md
     const instRes = await fetch(`${hub.url}/api/mcp/clients/cursor/install`, {
       method: 'POST',
-      headers: authHeaders,
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ confirmWrite: true }),
     });
     assert.equal(instRes.status, 200);
     const instJson = (await instRes.json()) as {

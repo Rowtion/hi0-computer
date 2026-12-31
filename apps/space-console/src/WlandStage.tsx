@@ -4,6 +4,7 @@ import { Upload } from 'lucide-react';
 import { useLiveAnnouncer } from './ui';
 import { sharedHumanInputCoordinator } from './managed-agent/human-input-coordinator';
 import { computeReconnectDelayMs } from './lib/reconnecting-ws';
+import { buildDisplayWsUrl, parseDisplayViewerModeFromSearch } from './lib/display-ws-url';
 import {
   createWland,
   createWsLink,
@@ -103,7 +104,6 @@ const HostBrowserViewport = lazyWithReload(() =>
 );
 import { t, useI18n } from './i18n';
 import {
-  appendViewerTokenToUrl,
   hubFetch,
   requestMcpViewerTokenRefresh,
 } from './lib/hub-auth';
@@ -234,6 +234,10 @@ export interface WlandStageProps {
   companionSide?: 'left' | 'right';
   /** True while a top floating strip (Top Agent-Spaces Bar / Dynamic Island banner) sits above the stage. */
   topStripVisible?: boolean;
+  /** Optional Wayland surface key filter forwarded to `/ws/display?surface=...`. */
+  subscribedSurfaces?: readonly string[];
+  /** Mark this stage as a passive/mini preview (`?passivePreview=1`) that never claims resize leadership. */
+  passivePreview?: boolean;
 }
 
 interface AgentWindowGeometry {
@@ -1108,7 +1112,12 @@ export const WlandStage = memo(function WlandStage({
   companionOpen = false,
   companionSide = 'right',
   topStripVisible = false,
+  subscribedSurfaces,
+  passivePreview,
 }: WlandStageProps) {
+  const urlDisplayMode = parseDisplayViewerModeFromSearch(typeof window !== 'undefined' ? window.location.search : '');
+  const effectiveSurfaces = subscribedSurfaces ?? urlDisplayMode.surfaces;
+  const effectivePassivePreview = passivePreview ?? urlDisplayMode.passivePreview ?? false;
   const { t, locale } = useI18n();
   const { pushToast, dismissToast, notifyWarning } = useActionFeedback();
   const tRef = useRef(t);
@@ -3098,10 +3107,10 @@ export const WlandStage = memo(function WlandStage({
       }, delayMs);
     };
 
-    const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-    const wsUrl = appendViewerTokenToUrl(
-      `${protocol}://${window.location.host}/ws/display?clientId=${encodeURIComponent(clientId)}`,
-    );
+    const wsUrl = buildDisplayWsUrl(window.location.protocol, window.location.host, clientId, {
+      surfaces: effectiveSurfaces,
+      passivePreview: effectivePassivePreview,
+    });
 
     const publish = (wl: Wland) => {
       if (cancelled) return;
@@ -4513,8 +4522,9 @@ export const WlandStage = memo(function WlandStage({
     hostBrowser.isHostBrowserMode && hasBrowserWindow && !browserMinimized ? (
       <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
         <HostBrowserViewport
-          interactive={!isAgentControl}
+          interactive={!isAgentControl && !effectivePassivePreview}
           clientId={clientId}
+          passivePreview={effectivePassivePreview}
           remoteViewport={hostBrowser.viewport}
           reconnectWakeKey={controlState}
           preserveDesktopLayout={!unifiedSpatialStage && effectiveBrowserLayout !== 'single'}

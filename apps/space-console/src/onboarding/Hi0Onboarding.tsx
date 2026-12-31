@@ -1995,7 +1995,7 @@ export function Hi0Onboarding({
     try {
       await hubMutate('/api/system/external-agent-access', {
         method: 'PUT',
-        json: { enabled: true },
+        json: { enabled: true, confirmWrite: true },
       });
       onAgentChanged?.();
     } finally {
@@ -2041,12 +2041,21 @@ export function Hi0Onboarding({
     try {
       for (const client of pendingSelectedClients) {
         const displayName = BUILTIN_AGENT_META[client.id]?.name ?? client.name;
+        const previewRes = await hubMutate<{
+          ok?: boolean;
+          preview?: { diffHash?: string };
+        }>(`/api/mcp/clients/${encodeURIComponent(client.id)}/install`, {
+          method: 'POST',
+          json: { previewOnly: true },
+        });
+        const approvedDiffHash = previewRes.ok ? previewRes.data.preview?.diffHash : undefined;
         const res = await hubMutate<{
           ok?: boolean;
           clients?: HostMcpClientStatus[];
           users?: McpOsUser[];
         }>(`/api/mcp/clients/${encodeURIComponent(client.id)}/install`, {
           method: 'POST',
+          json: { confirmWrite: true, ...(approvedDiffHash ? { approvedDiffHash } : {}) },
         });
         if (res.ok && res.data.ok) {
           succeededIds.push(client.id);

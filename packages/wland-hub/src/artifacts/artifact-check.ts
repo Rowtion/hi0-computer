@@ -35,6 +35,7 @@ export interface ArtifactCheckOptions {
   captureScreenshot?: boolean;
   captureFrames?: number;
   frameDelayMs?: number;
+  extraHeaders?: Record<string, string>;
   actions?: ArtifactCheckAction[];
 }
 
@@ -173,6 +174,7 @@ export async function checkArtifactWithBrowser(
         frameDelayMs?: number;
         measureFps?: boolean;
         screenshotFormat?: 'jpeg' | 'png';
+        extraHeaders?: Record<string, string>;
         actions?: readonly ArtifactCheckAction[];
       },
     ) => Promise<OffscreenPageVerificationResult | null>;
@@ -222,6 +224,7 @@ export async function checkArtifactWithBrowser(
           captureFrames: i === 0 ? options.captureFrames : undefined,
           frameDelayMs: options.frameDelayMs,
           // Run interactive actions and full FPS probe only on first viewport pass
+          ...(options.extraHeaders ? { extraHeaders: options.extraHeaders } : {}),
           actions: i === 0 ? options.actions : undefined,
           measureFps: i === 0,
         })

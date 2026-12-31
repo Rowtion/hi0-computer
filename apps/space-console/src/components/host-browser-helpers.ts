@@ -271,16 +271,13 @@ export function buildHostBrowserWsUrl(
   protocol: string,
   host: string,
   clientId?: string,
-  options?: { stateOnly?: boolean },
+  options?: { stateOnly?: boolean; passivePreview?: boolean },
 ): string {
   const wsProto = protocol === 'https:' || protocol === 'wss:' ? 'wss' : 'ws';
   const params: string[] = [];
-  if (clientId) {
-    params.push(`clientId=${encodeURIComponent(clientId)}`);
-  }
-  if (options?.stateOnly) {
-    params.push('stateOnly=1');
-  }
+  if (clientId) params.push(`clientId=${encodeURIComponent(clientId)}`);
+  if (options?.stateOnly) params.push('stateOnly=1');
+  if (options?.passivePreview) params.push('passivePreview=1');
   const query = params.length > 0 ? `?${params.join('&')}` : '';
   return appendViewerTokenToUrl(`${wsProto}://${host}/ws/host-browser${query}`);
 }

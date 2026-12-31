@@ -653,5 +653,9 @@
   "settings.backup.error.uploadFailed": "无法读取所选备份文件，请重新选择后重试。",
   "settings.general.uninstallBackupTitle": "删除应用数据前建议先备份工作区",
   "settings.general.uninstallBackupDesc": "导出本地 .hi0backup 档案，保留偏好设置、对话记录、记忆与作品。",
-  "settings.general.uninstallBackupAction": "前往数据与备份"
+  "settings.general.uninstallBackupAction": "前往数据与备份",
+  "settings.mcp.diffConfirmTitle": "确认更新本机 {{name}} MCP 配置",
+  "settings.mcp.diffConfirmDesc": "以下为即将写入本机配置文件的精确差异，确认后才会落盘：",
+  "settings.mcp.diffConfirmNoChanges": "（无变更）",
+  "settings.mcp.diffConfirmAction": "确认写入"
 }

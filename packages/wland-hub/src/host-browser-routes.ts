@@ -134,6 +134,7 @@ type HostBrowserOffscreenInspectOptions = {
   height?: number;
   theme?: 'light' | 'dark';
   captureScreenshot?: boolean;
+  extraHeaders?: Record<string, string>;
   actions?: ReadonlyArray<{
     type: 'eval' | 'click' | 'type' | 'wait';
     selector?: string;

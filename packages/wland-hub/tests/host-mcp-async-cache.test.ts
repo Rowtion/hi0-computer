@@ -278,7 +278,8 @@ test('GET /api/mcp/clients performs zero sync FS calls on steady-state polls and
     // Install mutation invalidates cache immediately
     const installRes = await fetch(`${hub.url}/api/mcp/clients/claude-code/install`, {
       method: 'POST',
-      headers: authHeaders,
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ confirmWrite: true }),
     });
     assert.equal(installRes.status, 200);
 

@@ -653,5 +653,9 @@
   "settings.backup.error.uploadFailed": "Couldn’t read the selected backup file. Try choosing it again.",
   "settings.general.uninstallBackupTitle": "Back up your workspace before removing app data",
   "settings.general.uninstallBackupDesc": "Export a local .hi0backup archive to save preferences, conversations, memories, and artifacts first.",
-  "settings.general.uninstallBackupAction": "Open Data & Backup"
+  "settings.general.uninstallBackupAction": "Open Data & Backup",
+  "settings.mcp.diffConfirmTitle": "Confirm host MCP config update for {{name}}",
+  "settings.mcp.diffConfirmDesc": "Review the exact host config diff below before writing to disk:",
+  "settings.mcp.diffConfirmNoChanges": "(no changes)",
+  "settings.mcp.diffConfirmAction": "Confirm write"
 }

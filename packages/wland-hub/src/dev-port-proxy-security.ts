@@ -429,15 +429,16 @@ export function createDevPortProxyGate(deps: HubDevPortGateDeps) {
     } catch {
       return { kind: 'reject', status: 400, code: 'MALFORMED_URL', error: 'Malformed request URL' };
     }
+    const auth = authenticate(req, url, parsed, isUpgrade);
+    if (!auth.ok) return { kind: 'reject', status: 401, code: 'UNAUTHORIZED', error: 'Authentication required for Hi0 dev port proxy' };
     const sec = validatePortlessRequestSecurity({
       method: req.method, hostHeader: req.headers.host, originHeader: req.headers.origin,
       refererHeader: req.headers.referer, secFetchSiteHeader: req.headers['sec-fetch-site'],
-      hubPort: activePort, parsed, isUpgrade, hasExplicitAuthHeader: true,
-      isOAuthCallbackRewrite: !isUpgrade && deps.isAuthorizedOAuthCallbackRewrite(req, parsed),
+      hubPort: activePort, parsed, isUpgrade,
+      hasExplicitAuthHeader: auth.ctx.hasExplicitAuthHeader === true,
+      isOAuthCallbackRewrite: auth.ctx.isOAuthCallbackRewrite === true,
     });
     if (!sec.ok) return { kind: 'reject', status: 403, code: sec.code ?? 'FORBIDDEN_ORIGIN', error: sec.reason ?? 'Forbidden host or origin' };
-    const auth = authenticate(req, url, parsed, isUpgrade);
-    if (!auth.ok) return { kind: 'reject', status: 401, code: 'UNAUTHORIZED', error: 'Authentication required for Hi0 dev port proxy' };
     return { kind: 'allow', parsed, url, ctx: auth.ctx, shouldSetCookie: auth.shouldSetCookie };
   };
 

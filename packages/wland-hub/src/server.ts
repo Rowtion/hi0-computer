@@ -2637,7 +2637,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     getSystemPreferences: () => systemPreferences,
     saveSystemPreferences,
     getExternalAgentAccessStatus: () => collectExternalAgentAccessSnapshot(),
-    setExternalAgentAccess: (enabled) => syncExternalAgentAccess(enabled, { confirmWrite: true }),
+    setExternalAgentAccess: (enabled, syncOptions) => syncExternalAgentAccess(enabled, { confirmWrite: syncOptions?.confirmWrite === true }),
     getThemeState: () => ({
       theme: currentTheme,
       preference: currentThemePreference,
@@ -2992,10 +2992,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
     getHostBrowser: () => hostBrowserRoutes.getRuntimeBridge(),
     getShadow: () => shadow,
     reflexActuators: hubReflexActuators,
-    publishLiveHtmlArtifact: async ({ artifactId, title, html, sessionId }) => {
+    publishLiveHtmlArtifact: async ({ artifactId, baseVersion, title, html, sessionId }) => {
       if (!artifactServiceRef) return null;
       const pub = await artifactServiceRef.publish({
         ...(artifactId ? { id: artifactId } : {}),
+        ...(typeof baseVersion === 'number' ? { baseVersion } : {}),
         title: title || 'Interactive App',
         html,
         agent: 'hi0-builtin',
@@ -4442,7 +4443,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         }
         const installed = registry.install(clientId as HostMcpClientId, {
           token: user.token,
-          confirmWrite: body.confirmWrite !== false,
+          confirmWrite: body.confirmWrite === true,
           ...(typeof body.approvedDiffHash === 'string' ? { approvedDiffHash: body.approvedDiffHash } : {}),
         });
         if (systemPreferences.externalAgentAccess === false) {
