@@ -376,36 +376,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return 1108
     }
 
-    private static func pickIsolatedFreeLocalPort() -> Int? {
+    private static func bindLoopbackTCPPort(_ port: Int) -> Int? {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port == 0 ? 0 : in_port_t(port).bigEndian
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bindRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRes == 0 else { return nil }
+        if port != 0 {
+            return port
+        }
+        var boundAddr = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRes = withUnsafeMutablePointer(to: &boundAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &len)
+            }
+        }
+        guard nameRes == 0 else { return nil }
+        return Int(UInt16(bigEndian: boundAddr.sin_port))
+    }
+
+    private static func pickFreeLocalPort(excluding excludedPorts: Set<Int>) -> Int? {
         for _ in 0..<8 {
-            let fd = socket(AF_INET, SOCK_STREAM, 0)
-            guard fd >= 0 else { return nil }
-            defer { close(fd) }
-            var addr = sockaddr_in()
-            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-            addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = 0
-            addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-            let bindRes = withUnsafePointer(to: &addr) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-                }
-            }
-            guard bindRes == 0 else { continue }
-            var boundAddr = sockaddr_in()
-            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let nameRes = withUnsafeMutablePointer(to: &boundAddr) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    getsockname(fd, $0, &len)
-                }
-            }
-            guard nameRes == 0 else { continue }
-            let candidate = Int(UInt16(bigEndian: boundAddr.sin_port))
-            if candidate > 0 && candidate != 17700 && candidate != 1108 {
+            if let candidate = bindLoopbackTCPPort(0),
+               candidate > 0,
+               !excludedPorts.contains(candidate) {
                 return candidate
             }
         }
         return nil
+    }
+
+    private static func pickIsolatedFreeLocalPort() -> Int? {
+        return pickFreeLocalPort(excluding: [17700, 1108])
     }
 
     private func buildExternalHubEntryURL(for auth: ExternalHubAuthKind) -> URL {
@@ -818,6 +830,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
+    private func detachUnifiedToolbarForFullScreen() {
+        if window.toolbar != nil {
+            window.toolbar?.isVisible = false
+            window.toolbar = nil
+        }
+        enforceFullBleedChrome(fullScreen: true)
+    }
+
+    private func restoreUnifiedToolbarAfterFullScreen() {
+        window.isTransitioningOrInFullScreen = false
+        if window.toolbar == nil, let toolbar = unifiedToolbar {
+            window.toolbar = toolbar
+            window.toolbarStyle = .unified
+        }
+        window.toolbar?.isVisible = true
+        enforceFullBleedChrome(fullScreen: false)
+    }
+
     func window(
         _ window: NSWindow,
         willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions
@@ -825,20 +855,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         // Detach the empty unified NSToolbar BEFORE AppKit constructs NSToolbarFullScreenWindow so
         // native macOS fullscreen never allocates a reserved 38–52pt white toolbar/titlebar strip.
         self.window.isTransitioningOrInFullScreen = true
-        if self.window.toolbar != nil {
-            self.window.toolbar?.isVisible = false
-            self.window.toolbar = nil
-        }
-        enforceFullBleedChrome(fullScreen: true)
+        detachUnifiedToolbarForFullScreen()
         return [.fullScreen, .autoHideMenuBar]
     }
 
     func windowWillEnterFullScreen(_ notification: Notification) {
-        if window.toolbar != nil {
-            window.toolbar?.isVisible = false
-            window.toolbar = nil
-        }
-        enforceFullBleedChrome(fullScreen: true)
+        detachUnifiedToolbarForFullScreen()
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
@@ -858,23 +880,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
-        window.isTransitioningOrInFullScreen = false
-        if window.toolbar == nil, let toolbar = unifiedToolbar {
-            window.toolbar = toolbar
-            window.toolbarStyle = .unified
-        }
-        window.toolbar?.isVisible = true
-        enforceFullBleedChrome(fullScreen: false)
+        restoreUnifiedToolbarAfterFullScreen()
     }
 
     func windowDidFailToEnterFullScreen(_ window: NSWindow) {
-        self.window.isTransitioningOrInFullScreen = false
-        if self.window.toolbar == nil, let toolbar = unifiedToolbar {
-            self.window.toolbar = toolbar
-            self.window.toolbarStyle = .unified
-        }
-        self.window.toolbar?.isVisible = true
-        enforceFullBleedChrome(fullScreen: false)
+        restoreUnifiedToolbarAfterFullScreen()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -921,6 +931,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
+    private func takeOverInFlightHubStopSynchronously(
+        excludingProcess: Process? = nil,
+        reason: String,
+        gracefulTimeout: TimeInterval
+    ) -> (bridgeGeneration: UInt64, completions: [() -> Void])? {
+        let inFlightProc = stoppingHubProcess
+        stoppingHubProcess = nil
+        let takenOver = hubStopCoordinator.takeOverInFlightStopSynchronously()
+        if let inFlightProc, inFlightProc !== excludingProcess, inFlightProc.isRunning {
+            logShell("waiting for in-flight hi0-hub stop pid=\(inFlightProc.processIdentifier) (\(reason))")
+            AppDelegate.waitAndForceKillHubProcess(
+                inFlightProc,
+                gracefulTimeout: gracefulTimeout
+            ) { inFlightPid in
+                self.logShell("force-killing hi0-hub pid=\(inFlightPid) (\(reason))")
+            }
+        }
+        return takenOver
+    }
+
     private func stopManagedHubProcess(
         reason: String,
         synchronous: Bool = false,
@@ -947,19 +977,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if !hasRunningManagedProcess {
             if hubStopCoordinator.isStopInFlight {
                 if synchronous {
-                    let inFlightProc = stoppingHubProcess
-                    stoppingHubProcess = nil
-                    let takenOver = hubStopCoordinator.takeOverInFlightStopSynchronously()
-                    if let inFlightProc, inFlightProc.isRunning {
-                        logShell("waiting for in-flight hi0-hub stop pid=\(inFlightProc.processIdentifier) (\(reason))")
-                        AppDelegate.waitAndForceKillHubProcess(
-                            inFlightProc,
-                            gracefulTimeout: gracefulTimeout
-                        ) { pid in
-                            self.logShell("force-killing hi0-hub pid=\(pid) (\(reason))")
-                        }
-                    }
-                    if let takenOver {
+                    if let takenOver = takeOverInFlightHubStopSynchronously(
+                        reason: reason,
+                        gracefulTimeout: gracefulTimeout
+                    ) {
                         cleanupHubStdoutBridge(expectedGeneration: takenOver.bridgeGeneration)
                         for queuedCompletion in takenOver.completions {
                             queuedCompletion()
@@ -989,21 +1010,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         if synchronous {
             var queuedCompletions: [() -> Void] = []
-            if hubStopCoordinator.isStopInFlight {
-                let inFlightProc = stoppingHubProcess
-                stoppingHubProcess = nil
-                if let takenOver = hubStopCoordinator.takeOverInFlightStopSynchronously() {
-                    queuedCompletions = takenOver.completions
-                }
-                if let inFlightProc, inFlightProc !== proc, inFlightProc.isRunning {
-                    logShell("waiting for in-flight hi0-hub stop pid=\(inFlightProc.processIdentifier) (\(reason))")
-                    AppDelegate.waitAndForceKillHubProcess(
-                        inFlightProc,
-                        gracefulTimeout: gracefulTimeout
-                    ) { inFlightPid in
-                        self.logShell("force-killing hi0-hub pid=\(inFlightPid) (\(reason))")
-                    }
-                }
+            if hubStopCoordinator.isStopInFlight,
+               let takenOver = takeOverInFlightHubStopSynchronously(
+                   excludingProcess: proc,
+                   reason: reason,
+                   gracefulTimeout: gracefulTimeout
+               ) {
+                queuedCompletions = takenOver.completions
             }
             AppDelegate.waitAndForceKillHubProcess(proc, gracefulTimeout: gracefulTimeout) { forceKillPid in
                 self.logShell("force-killing hi0-hub pid=\(forceKillPid) (\(reason))")
@@ -1119,15 +1132,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return true
     }
 
-    private func isTrustedHubURL(_ url: URL?) -> Bool {
-        guard let url else { return false }
+    private enum HubURLClassification {
+        case trustedHub
+        case untrustedHubApi
+        case external
+    }
+
+    private func classifyHubURL(_ url: URL) -> HubURLClassification {
         let scheme = url.scheme?.lowercased() ?? ""
         let host = url.host?.lowercased() ?? ""
         let port = url.port ?? (scheme == "https" ? 443 : 80)
         guard scheme == "http" && isLocalHubHost(host) && port == hubPort else {
-            return false
+            return .external
         }
-        return !isUntrustedHubApiPath(rawPercentEncodedPath(for: url))
+        return isUntrustedHubApiPath(rawPercentEncodedPath(for: url)) ? .untrustedHubApi : .trustedHub
+    }
+
+    private func isTrustedHubURL(_ url: URL?) -> Bool {
+        guard let url else { return false }
+        return classifyHubURL(url) == .trustedHub
     }
 
     private func isTrustedHubFrame(_ frameInfo: WKFrameInfo) -> Bool {
@@ -1365,16 +1388,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             decisionHandler(.allow)
             return
         }
-        let host = url.host?.lowercased() ?? ""
-        let port = url.port ?? (scheme == "https" ? 443 : 80)
-        if scheme == "http" && isLocalHubHost(host) && port == hubPort {
-            if !isUntrustedHubApiPath(rawPercentEncodedPath(for: url)) {
-                decisionHandler(.allow)
-                return
-            }
+        switch classifyHubURL(url) {
+        case .trustedHub:
+            decisionHandler(.allow)
+            return
+        case .untrustedHubApi:
             logShell("blocked untrusted Hub /api/* main-frame navigation: \(redactedURLForLog(url).prefix(160))")
             decisionHandler(.cancel)
             return
+        case .external:
+            break
         }
         // User-clicked external links open in the system browser rather than inside the privileged WKWebView
         if navigationAction.navigationType == .linkActivated && (scheme == "https" || scheme == "http") {
@@ -1580,10 +1603,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if let url = navigationAction.request.url,
            let scheme = url.scheme?.lowercased(),
            scheme == "https" || scheme == "http" {
-            let host = url.host?.lowercased() ?? ""
-            let port = url.port ?? (scheme == "https" ? 443 : 80)
-            if scheme == "http" && isLocalHubHost(host) && port == hubPort
-                && isUntrustedHubApiPath(rawPercentEncodedPath(for: url)) {
+            if classifyHubURL(url) == .untrustedHubApi {
                 logShell("blocked popup targeting Hub /api/* path")
                 return nil
             }
@@ -2045,29 +2065,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         hubStdoutDiscardingOversizedLine = false
     }
 
-    private func drainHubStdoutFDOnQueue(_ readFD: Int32, maxBytes: Int = 1024 * 1024) {
+    @discardableResult
+    private func drainHubStdoutFDOnQueue(_ readFD: Int32, maxBytes: Int? = 1024 * 1024) -> Bool {
         var buffer = [UInt8](repeating: 0, count: 8192)
         var totalRead = 0
-        while totalRead < maxBytes {
+        while true {
+            if let maxBytes, totalRead >= maxBytes {
+                return false
+            }
             let bytesRead = Darwin.read(readFD, &buffer, buffer.count)
             if bytesRead > 0 {
-                totalRead += bytesRead
+                if maxBytes != nil {
+                    totalRead += bytesRead
+                }
                 ingestHubStdoutChunkOnQueue(Data(bytes: buffer, count: bytesRead))
             } else if bytesRead == 0 {
                 hubStdoutReachedEOF = true
                 flushHubStdoutTailOnQueue()
-                break
+                return true
             } else {
                 let err = errno
                 if err == EINTR {
                     continue
                 }
                 if err == EAGAIN || err == EWOULDBLOCK {
-                    break
+                    return false
                 }
                 hubStdoutReachedEOF = true
                 flushHubStdoutTailOnQueue()
-                break
+                return true
             }
         }
     }
@@ -2439,46 +2465,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func isLocalPortAvailable(_ port: Int) -> Bool {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
-        defer { close(fd) }
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = in_port_t(port).bigEndian
-        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-        let res = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        return res == 0
+        return AppDelegate.bindLoopbackTCPPort(port) != nil
     }
 
     private func pickFreeLocalPort() -> Int? {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return nil }
-        defer { close(fd) }
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = 0
-        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-        let bindRes = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        guard bindRes == 0 else { return nil }
-        var boundAddr = sockaddr_in()
-        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let nameRes = withUnsafeMutablePointer(to: &boundAddr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                getsockname(fd, $0, &len)
-            }
-        }
-        guard nameRes == 0 else { return nil }
-        return Int(UInt16(bigEndian: boundAddr.sin_port))
+        return AppDelegate.bindLoopbackTCPPort(0)
     }
 
     private func resolveNodeExecutable(bundledRuntimeDir: String?) -> String? {
@@ -2715,15 +2706,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func pickNonReservedFreeLocalPort() -> Int? {
-        if isIsolatedPreviewInstance {
-            return AppDelegate.pickIsolatedFreeLocalPort()
-        }
-        for _ in 0..<8 {
-            if let port = pickFreeLocalPort(), port != 17700 {
-                return port
-            }
-        }
-        return nil
+        return AppDelegate.pickFreeLocalPort(excluding: isIsolatedPreviewInstance ? [17700, 1108] : [17700])
     }
 
     private func reclaimPortAndStartHub(reason: String, generation: UInt64) {
@@ -2884,14 +2867,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return nil
     }
 
-    private func revokeMintedExternalMcpSessionSync() {
-        guard case .mintedViewerToken(_, let sid?, let bearer, let userId) = externalHubAuth,
-              !sid.isEmpty else {
-            return
-        }
+    private func buildExternalMcpSessionRevocationRequest(
+        sessionId: String,
+        bearerToken: String,
+        userId: String,
+        timeoutInterval: TimeInterval
+    ) -> URLRequest? {
         var comps = URLComponents(url: hubURL.appendingPathComponent("mcp"), resolvingAgainstBaseURL: false)
         comps?.queryItems = [URLQueryItem(name: "user", value: userId)]
-        guard let mcpURL = comps?.url else { return }
+        guard let mcpURL = comps?.url else { return nil }
+
+        var req = URLRequest(url: mcpURL)
+        req.httpMethod = "DELETE"
+        req.timeoutInterval = timeoutInterval
+        req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        req.setValue(sessionId, forHTTPHeaderField: "Mcp-Session-Id")
+        req.setValue(hubURL.absoluteString, forHTTPHeaderField: "Origin")
+        return req
+    }
+
+    private func revokeMintedExternalMcpSessionSync() {
+        guard case .mintedViewerToken(_, let sid?, let bearer, let userId) = externalHubAuth,
+              !sid.isEmpty,
+              let req = buildExternalMcpSessionRevocationRequest(
+                  sessionId: sid,
+                  bearerToken: bearer,
+                  userId: userId,
+                  timeoutInterval: 1.0
+              ) else {
+            return
+        }
 
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 1.0
@@ -2899,11 +2904,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let session = URLSession(configuration: cfg)
         defer { session.finishTasksAndInvalidate() }
 
-        var req = URLRequest(url: mcpURL)
-        req.httpMethod = "DELETE"
-        req.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
-        req.setValue(sid, forHTTPHeaderField: "Mcp-Session-Id")
-        req.setValue(hubURL.absoluteString, forHTTPHeaderField: "Origin")
         let sem = DispatchSemaphore(value: 0)
         session.dataTask(with: req) { _, _, _ in sem.signal() }.resume()
         _ = sem.wait(timeout: .now() + 1.0)
@@ -3079,18 +3079,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let next = self.resolveExternalHubAuthSynchronously()
             if next != nil,
                case .mintedViewerToken(_, let oldSid?, let oldBearer, let oldUser) = priorAuth,
-               !oldSid.isEmpty {
-                var comps = URLComponents(url: self.hubURL.appendingPathComponent("mcp"), resolvingAgainstBaseURL: false)
-                comps?.queryItems = [URLQueryItem(name: "user", value: oldUser)]
-                if let mcpURL = comps?.url {
-                    var req = URLRequest(url: mcpURL)
-                    req.httpMethod = "DELETE"
-                    req.timeoutInterval = 1.5
-                    req.setValue("Bearer \(oldBearer)", forHTTPHeaderField: "Authorization")
-                    req.setValue(oldSid, forHTTPHeaderField: "Mcp-Session-Id")
-                    req.setValue(self.hubURL.absoluteString, forHTTPHeaderField: "Origin")
-                    URLSession.shared.dataTask(with: req).resume()
-                }
+               !oldSid.isEmpty,
+               let req = self.buildExternalMcpSessionRevocationRequest(
+                   sessionId: oldSid,
+                   bearerToken: oldBearer,
+                   userId: oldUser,
+                   timeoutInterval: 1.5
+               ) {
+                URLSession.shared.dataTask(with: req).resume()
             }
             DispatchQueue.main.async {
                 completion(next)
@@ -3244,29 +3240,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     source.cancel()
                     return
                 }
-                var buffer = [UInt8](repeating: 0, count: 8192)
-                while true {
-                    let bytesRead = Darwin.read(readFD, &buffer, buffer.count)
-                    if bytesRead > 0 {
-                        self.ingestHubStdoutChunkOnQueue(Data(bytes: buffer, count: bytesRead))
-                    } else if bytesRead == 0 {
-                        self.hubStdoutReachedEOF = true
-                        self.flushHubStdoutTailOnQueue()
-                        source.cancel()
-                        break
-                    } else {
-                        let err = errno
-                        if err == EINTR {
-                            continue
-                        }
-                        if err == EAGAIN || err == EWOULDBLOCK {
-                            break
-                        }
-                        self.hubStdoutReachedEOF = true
-                        self.flushHubStdoutTailOnQueue()
-                        source.cancel()
-                        break
-                    }
+                if self.drainHubStdoutFDOnQueue(readFD, maxBytes: nil) {
+                    source.cancel()
                 }
             }
             source.setCancelHandler { [weak self] in
@@ -3476,19 +3451,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
+    private func completeHubReadyTransition(
+        needsOnboarding: Bool,
+        logMessage: String,
+        externalAuth: ExternalHubAuthKind? = nil,
+        startLivenessMonitor: Bool = false
+    ) {
+        cancelPendingHubWait()
+        if let externalAuth {
+            externalHubAuth = externalAuth
+        }
+        loadingStarted = true
+        hubReady = true
+        logShell(logMessage)
+        if startLivenessMonitor, shellOwnsHub, !isExternalHubMode, let proc = hubProcess, proc.isRunning {
+            startHubLivenessMonitor(for: proc)
+        }
+        refreshStatusMenuTitles()
+        if window?.isVisible == true || (!userHidWindow && (needsOnboarding || showWindowOnLaunch)) {
+            showMainWindow()
+        }
+    }
+
     private func handleHubReadyProbe(needsOnboarding: Bool, authRequired: Bool, generation: UInt64) {
         if isExternalHubMode {
             guard !hubReady && !loadingStarted && !isResolvingExternalHubAuth else { return }
             if !authRequired {
-                cancelPendingHubWait()
-                externalHubAuth = .noAuth
-                loadingStarted = true
-                hubReady = true
-                logShell("external hub ready url=\(hubURL.absoluteString) authRequired=false")
-                refreshStatusMenuTitles()
-                if window?.isVisible == true || (!userHidWindow && (needsOnboarding || showWindowOnLaunch)) {
-                    showMainWindow()
-                }
+                completeHubReadyTransition(
+                    needsOnboarding: needsOnboarding,
+                    logMessage: "external hub ready url=\(hubURL.absoluteString) authRequired=false",
+                    externalAuth: .noAuth
+                )
                 return
             }
             isResolvingExternalHubAuth = true
@@ -3509,30 +3502,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     )
                     return
                 }
-                self.cancelPendingHubWait()
-                self.externalHubAuth = resolvedAuth
-                self.loadingStarted = true
-                self.hubReady = true
-                self.logShell("external hub attached url=\(self.hubURL.absoluteString) needsOnboarding=\(needsOnboarding)")
-                self.refreshStatusMenuTitles()
-                if self.window?.isVisible == true || (!self.userHidWindow && (needsOnboarding || self.showWindowOnLaunch)) {
-                    self.showMainWindow()
-                }
+                self.completeHubReadyTransition(
+                    needsOnboarding: needsOnboarding,
+                    logMessage: "external hub attached url=\(self.hubURL.absoluteString) needsOnboarding=\(needsOnboarding)",
+                    externalAuth: resolvedAuth
+                )
             }
             return
         }
         if !hubReady && !loadingStarted {
-            cancelPendingHubWait()
-            loadingStarted = true
-            hubReady = true
-            logShell("hub ready port=\(hubPort) needsOnboarding=\(needsOnboarding)")
-            if shellOwnsHub, !isExternalHubMode, let proc = hubProcess, proc.isRunning {
-                startHubLivenessMonitor(for: proc)
-            }
-            refreshStatusMenuTitles()
-            if window?.isVisible == true || (!userHidWindow && (needsOnboarding || showWindowOnLaunch)) {
-                showMainWindow()
-            }
+            completeHubReadyTransition(
+                needsOnboarding: needsOnboarding,
+                logMessage: "hub ready port=\(hubPort) needsOnboarding=\(needsOnboarding)",
+                startLivenessMonitor: true
+            )
         }
     }
 
