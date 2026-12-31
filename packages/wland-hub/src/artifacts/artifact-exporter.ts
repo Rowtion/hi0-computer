@@ -2,6 +2,7 @@ import { createReadStream } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { PassThrough, Readable, Transform } from 'node:stream';
 import { crc32, createDeflateRaw, deflateRawSync } from 'node:zlib';
+import { runWithConcurrency } from '../concurrency.js';
 import type { ArtifactAssetManager } from './artifact-assets.js';
 import type { ArtifactDbManager } from './artifact-db.js';
 import {
@@ -20,6 +21,8 @@ import { ARTIFACT_PAGE_FILE, type ArtifactStore } from './artifact-store.js';
 type ZipStreamEntry =
   | { name: string; kind: 'buf'; data: Buffer }
   | { name: string; kind: 'file'; absPath: string };
+
+const EXPORT_IO_CONCURRENCY = 6;
 
 async function writeChunkWithBackpressure(out: PassThrough, chunk: Buffer): Promise<void> {
   if (out.destroyed) return;
@@ -388,29 +391,49 @@ export async function exportArtifactAsZipStream(
   if (!ver) throw new Error('Artifact version not found.');
 
   const allPaths = [ARTIFACT_PAGE_FILE, ...ver.files];
+  type VersionFileLoadResult =
+    | { kind: 'text'; rel: string; data: Buffer; scannable: boolean }
+    | { kind: 'binary'; rel: string; absPath: string }
+    | null;
+  const scannableExt = /\.(?:html?|css|m?js|tsx?|jsx?|json|svg)$/i;
+  const fileResults: Array<VersionFileLoadResult> = new Array(allPaths.length).fill(null);
+
+  await runWithConcurrency(
+    allPaths.map((rel, index) => ({ rel, index })),
+    EXPORT_IO_CONCURRENCY,
+    async ({ rel, index }) => {
+      const isScannableExt = scannableExt.test(rel);
+      const isScannableText =
+        rel === ARTIFACT_PAGE_FILE ||
+        rel === ARTIFACT_REFERENCE_FILE ||
+        isScannableExt;
+      if (isScannableText) {
+        const read = await store.readVersionFileAsync(id, ver.n, rel, meta);
+        if (!read.ok) return;
+        fileResults[index] = { kind: 'text', rel, data: read.data, scannable: isScannableExt };
+      } else {
+        const resolved = await store.resolveVersionFileAsync(id, ver.n, rel, meta);
+        if (!resolved.ok) return;
+        fileResults[index] = { kind: 'binary', rel, absPath: resolved.absPath };
+      }
+    },
+  );
+
   const textContents: string[] = [];
   const textBufs = new Map<string, Buffer>();
   const binaryPaths = new Map<string, string>();
   const orderedPaths: string[] = [];
 
-  for (const rel of allPaths) {
-    const isScannableText =
-      rel === ARTIFACT_PAGE_FILE ||
-      rel === ARTIFACT_REFERENCE_FILE ||
-      /\.(?:html?|css|m?js|tsx?|jsx?|json|svg)$/i.test(rel);
-    if (isScannableText) {
-      const read = await store.readVersionFileAsync(id, ver.n, rel, meta);
-      if (!read.ok) continue;
-      orderedPaths.push(rel);
-      textBufs.set(rel, read.data);
-      if (/\.(?:html?|css|m?js|tsx?|jsx?|json|svg)$/i.test(rel)) {
-        textContents.push(read.data.toString('utf8'));
+  for (const res of fileResults) {
+    if (!res) continue;
+    orderedPaths.push(res.rel);
+    if (res.kind === 'text') {
+      textBufs.set(res.rel, res.data);
+      if (res.scannable) {
+        textContents.push(res.data.toString('utf8'));
       }
     } else {
-      const resolved = await store.resolveVersionFileAsync(id, ver.n, rel, meta);
-      if (!resolved.ok) continue;
-      orderedPaths.push(rel);
-      binaryPaths.set(rel, resolved.absPath);
+      binaryPaths.set(res.rel, res.absPath);
     }
   }
 
@@ -472,18 +495,39 @@ export async function exportArtifactAsZipStream(
     data: Buffer.from(resolvedRef.markdown, 'utf8'),
   });
 
-  for (const libName of libs) {
-    const lib = await readArtifactLibAsync(libName, './_libs/');
-    if (lib) {
-      entries.push({ name: `_libs/${libName}`, kind: 'buf', data: lib.data });
-    }
-  }
+  const libList = Array.from(libs);
+  const libEntries: Array<ZipStreamEntry | null> = new Array(libList.length).fill(null);
+  const blobList = Array.from(blobs);
+  const blobEntries: Array<ZipStreamEntry | null> = new Array(blobList.length).fill(null);
 
-  for (const assetId of blobs) {
-    const resolved = await assets.resolveBlobAsync(assetId, id);
-    if (resolved) {
-      entries.push({ name: `_blobs/${assetId}`, kind: 'file', absPath: resolved.absPath });
-    }
+  await Promise.all([
+    runWithConcurrency(
+      libList.map((libName, index) => ({ libName, index })),
+      EXPORT_IO_CONCURRENCY,
+      async ({ libName, index }) => {
+        const lib = await readArtifactLibAsync(libName, './_libs/');
+        if (lib) {
+          libEntries[index] = { name: `_libs/${libName}`, kind: 'buf', data: lib.data };
+        }
+      },
+    ),
+    runWithConcurrency(
+      blobList.map((assetId, index) => ({ assetId, index })),
+      EXPORT_IO_CONCURRENCY,
+      async ({ assetId, index }) => {
+        const resolved = await assets.resolveBlobAsync(assetId, id);
+        if (resolved) {
+          blobEntries[index] = { name: `_blobs/${assetId}`, kind: 'file', absPath: resolved.absPath };
+        }
+      },
+    ),
+  ]);
+
+  for (const entry of libEntries) {
+    if (entry) entries.push(entry);
+  }
+  for (const entry of blobEntries) {
+    if (entry) entries.push(entry);
   }
 
   if (hasDbDocs) {
@@ -554,30 +598,33 @@ export async function exportArtifactAsStandaloneHtmlAsync(
   for (const m of html.matchAll(linkRe)) {
     if (m[1]) libNames.add(m[1]);
   }
-  const loadedLibs = new Map<string, Buffer>();
-  for (const libName of libNames) {
-    const lib = await readArtifactLibAsync(libName);
-    if (lib) loadedLibs.set(libName, lib.data);
-  }
-
   const blobIds = new Set<string>();
   for (const m of html.matchAll(BLOB_REF_RE)) {
     if (m[1]) blobIds.add(m[1]);
   }
+
+  const loadedLibs = new Map<string, Buffer>();
   const loadedBlobs = new Map<string, string>();
-  for (const assetId of blobIds) {
-    const resolved = await assets.resolveBlobAsync(assetId, id);
-    if (!resolved) continue;
-    try {
-      const st = await stat(resolved.absPath);
-      if (st.size > 4 * 1024 * 1024) continue;
-      const raw = await readFile(resolved.absPath);
-      if (raw.byteLength > 4 * 1024 * 1024) continue;
-      loadedBlobs.set(assetId, `data:${resolved.meta.contentType};base64,${raw.toString('base64')}`);
-    } catch {
-      // Skip unreadable blob
-    }
-  }
+  const [, , refRead] = await Promise.all([
+    runWithConcurrency(Array.from(libNames), EXPORT_IO_CONCURRENCY, async (libName) => {
+      const lib = await readArtifactLibAsync(libName);
+      if (lib) loadedLibs.set(libName, lib.data);
+    }),
+    runWithConcurrency(Array.from(blobIds), EXPORT_IO_CONCURRENCY, async (assetId) => {
+      const resolved = await assets.resolveBlobAsync(assetId, id);
+      if (!resolved) return;
+      try {
+        const st = await stat(resolved.absPath);
+        if (st.size > 4 * 1024 * 1024) return;
+        const raw = await readFile(resolved.absPath);
+        if (raw.byteLength > 4 * 1024 * 1024) return;
+        loadedBlobs.set(assetId, `data:${resolved.meta.contentType};base64,${raw.toString('base64')}`);
+      } catch {
+        // Skip unreadable blob
+      }
+    }),
+    store.readVersionFileAsync(id, ver.n, ARTIFACT_REFERENCE_FILE, meta),
+  ]);
 
   // Inline `<script src="/__hi0_libs/foo.js"></script>`
   html = html.replace(scriptRe, (full, libName: string) => {
@@ -606,7 +653,6 @@ export async function exportArtifactAsStandaloneHtmlAsync(
   }
 
   // Embed privacy-scrubbed Agent Reference Markdown directly inside standalone HTML export
-  const refRead = await store.readVersionFileAsync(id, ver.n, ARTIFACT_REFERENCE_FILE, meta);
   const resolvedRef = formatAgentReferenceDocument({
     artifact: meta,
     version: ver,

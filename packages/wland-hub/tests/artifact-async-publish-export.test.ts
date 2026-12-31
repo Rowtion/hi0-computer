@@ -752,3 +752,288 @@ test('hi0_artifact_read and TSX publishAsync execute zero sync fs calls on works
     rmSync(wsDir, { recursive: true, force: true });
   }
 });
+
+test('exportArtifactAsZipStream and exportArtifactAsStandaloneHtmlAsync overlap bounded concurrent reads with deterministic order, HTML parity, and zero sync I/O', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-art-export-parallel-'));
+  let db: ArtifactDbManager | null = null;
+  try {
+    const store = new ArtifactStore({ getSpaceDir: () => wsDir });
+    db = new ArtifactDbManager((id) => store.getArtifactDir(id));
+    const assets = new ArtifactAssetManager({
+      getArtifactDir: (id) => store.getArtifactDir(id),
+      listArtifactIds: () => store.listAllIds(),
+    });
+
+    const pub1 = await store.publishAsync({
+      title: 'Parallel Export Parity',
+      html: '<!doctype html><html><head><title>Parallel</title></head><body>init</body></html>',
+      capabilities: { db: {}, assets: {} },
+    });
+    const id = pub1.artifact.id;
+
+    // Upload 4 valid blobs + 1 blob that will be truncated past 4 MiB for standalone HTML skip check
+    const blobPayloads = [
+      Buffer.from('blob-alpha-0001'),
+      Buffer.from('blob-beta-0002'),
+      Buffer.from('blob-gamma-0003'),
+      Buffer.from('blob-delta-0004'),
+    ];
+    const uploadedBlobs = blobPayloads.map((buf) => assets.upload(id, buf, 'application/octet-stream'));
+    const oversizedBlob = assets.upload(id, Buffer.from('oversized-seed'), 'application/octet-stream');
+    const oversizedPath = join(store.getArtifactDir(id)!, 'blobs', oversizedBlob.id);
+    truncateSync(oversizedPath, 4 * 1024 * 1024 + 1);
+
+    const html = [
+      '<!doctype html>',
+      '<html>',
+      '<head>',
+      '<title>Parallel Export</title>',
+      '<link rel="stylesheet" href="/__hi0_libs/katex.css">',
+      '<link rel="stylesheet" href="/__hi0_libs/fonts.css">',
+      '<script src="/__hi0_libs/marked.js"></script>',
+      '<script src="/__hi0_libs/katex.js"></script>',
+      '</head>',
+      '<body>',
+      ...uploadedBlobs.map((b, idx) => `<img data-idx="${idx}" src="${b.url}">`),
+      `<img data-oversized="1" src="${oversizedBlob.url}">`,
+      '</body>',
+      '</html>',
+    ].join('\n');
+
+    const supportingFiles: Record<string, string | { base64: string }> = {
+      'agent.md': '# Parallel Agent Guide\nDeterministic reference metadata.\n',
+      'scripts/f1.js': 'export const f1 = 1;\n',
+      'scripts/f2.js': 'export const f2 = 2;\n',
+      'scripts/f3.js': 'export const f3 = 3;\n',
+      'scripts/f4.js': 'export const f4 = 4;\n',
+      'scripts/f5.js': 'export const f5 = 5;\n',
+      'styles/s1.css': '.s1 { color: red; }\n',
+      'data/d1.json': '{"ok":true}\n',
+      'bin/b1.bin': { base64: Buffer.from([1, 2, 3]).toString('base64') },
+      'bin/b2.bin': { base64: Buffer.from([4, 5, 6]).toString('base64') },
+      'bin/b3.bin': { base64: Buffer.from([7, 8, 9]).toString('base64') },
+    };
+
+    const pub2 = await store.publishAsync({
+      id,
+      html,
+      files: supportingFiles,
+    });
+    const expectedVersionFiles = pub2.version.files.filter((f) => f !== 'agent.md');
+
+    // Wrap store and asset async readers with reverse-order delays to prove:
+    // 1. Concurrent overlap occurs (peak in-flight > 1) and stays bounded (<= 6).
+    // 2. Out-of-order completion still produces deterministic ZIP entry ordering.
+    let fileInFlight = 0;
+    let maxFileInFlight = 0;
+    let fileCallSeq = 0;
+    const origReadVersion = store.readVersionFileAsync.bind(store);
+    const origResolveVersion = store.resolveVersionFileAsync.bind(store);
+
+    store.readVersionFileAsync = async (...args) => {
+      const seq = fileCallSeq++;
+      fileInFlight += 1;
+      maxFileInFlight = Math.max(maxFileInFlight, fileInFlight);
+      try {
+        await new Promise((r) => setTimeout(r, Math.max(2, 26 - seq * 2)));
+        return await origReadVersion(...args);
+      } finally {
+        fileInFlight -= 1;
+      }
+    };
+    store.resolveVersionFileAsync = async (...args) => {
+      const seq = fileCallSeq++;
+      fileInFlight += 1;
+      maxFileInFlight = Math.max(maxFileInFlight, fileInFlight);
+      try {
+        await new Promise((r) => setTimeout(r, Math.max(2, 26 - seq * 2)));
+        return await origResolveVersion(...args);
+      } finally {
+        fileInFlight -= 1;
+      }
+    };
+
+    let blobInFlight = 0;
+    let maxBlobInFlight = 0;
+    let blobCallSeq = 0;
+    const origResolveBlob = assets.resolveBlobAsync.bind(assets);
+    assets.resolveBlobAsync = async (...args) => {
+      const seq = blobCallSeq++;
+      blobInFlight += 1;
+      maxBlobInFlight = Math.max(maxBlobInFlight, blobInFlight);
+      try {
+        await new Promise((r) => setTimeout(r, Math.max(2, 20 - seq * 3)));
+        return await origResolveBlob(...args);
+      } finally {
+        blobInFlight -= 1;
+      }
+    };
+
+    const syncReadCalls: string[] = [];
+    let deflateSyncCalls = 0;
+    const origReadFileSync = fs.readFileSync;
+    const origDeflateRawSync = zlib.deflateRawSync;
+    fs.readFileSync = ((...args: Parameters<typeof fs.readFileSync>) => {
+      syncReadCalls.push(String(args[0] ?? ''));
+      return origReadFileSync(...args);
+    }) as typeof fs.readFileSync;
+    zlib.deflateRawSync = ((...args: Parameters<typeof zlib.deflateRawSync>) => {
+      deflateSyncCalls += 1;
+      return origDeflateRawSync(...args);
+    }) as typeof zlib.deflateRawSync;
+    syncBuiltinESMExports();
+
+    let zipRes: { filename: string; buffer: Buffer };
+    let htmlRes: { filename: string; html: string };
+    let zipMaxFileInFlight = 0;
+    let zipMaxBlobInFlight = 0;
+    let htmlMaxBlobInFlight = 0;
+    try {
+      zipRes = await exportArtifactAsZipAsync(store, db, assets, id);
+      zipMaxFileInFlight = maxFileInFlight;
+      zipMaxBlobInFlight = maxBlobInFlight;
+
+      blobInFlight = 0;
+      maxBlobInFlight = 0;
+      blobCallSeq = 0;
+      htmlRes = await exportArtifactAsStandaloneHtmlAsync(store, db, assets, id);
+      htmlMaxBlobInFlight = maxBlobInFlight;
+    } finally {
+      fs.readFileSync = origReadFileSync;
+      zlib.deflateRawSync = origDeflateRawSync;
+      syncBuiltinESMExports();
+    }
+
+    assert.equal(deflateSyncCalls, 0, 'Expected zero deflateRawSync calls');
+    assert.deepEqual(syncReadCalls, [], `Expected zero readFileSync calls, got: ${syncReadCalls.join(', ')}`);
+
+    assert.ok(
+      zipMaxFileInFlight > 1 && zipMaxFileInFlight <= 6,
+      `Expected ZIP version file concurrency in [2, 6], got ${zipMaxFileInFlight}`,
+    );
+    assert.ok(
+      zipMaxBlobInFlight > 1 && zipMaxBlobInFlight <= 6,
+      `Expected ZIP blob concurrency in [2, 6], got ${zipMaxBlobInFlight}`,
+    );
+    assert.ok(
+      htmlMaxBlobInFlight > 1 && htmlMaxBlobInFlight <= 6,
+      `Expected standalone HTML blob concurrency in [2, 6], got ${htmlMaxBlobInFlight}`,
+    );
+
+    const entries = parseAndVerifyZip(zipRes.buffer);
+    const actualEntryOrder = Array.from(entries.keys());
+    const expectedEntryOrder = [
+      'index.html',
+      ...expectedVersionFiles,
+      'agent.md',
+      '_libs/katex.css',
+      '_libs/fonts.css',
+      '_libs/marked.js',
+      '_libs/katex.js',
+      '_libs/inter.woff2',
+      '_libs/dm-sans.woff2',
+      '_libs/space-grotesk.woff2',
+      ...uploadedBlobs.map((b) => `_blobs/${b.id}`),
+      `_blobs/${oversizedBlob.id}`,
+    ];
+    assert.deepEqual(actualEntryOrder, expectedEntryOrder);
+
+    // Verify standalone HTML inlining parity across libs, blobs, oversized skip, and agent.md
+    assert.match(htmlRes.html, /data-inlined-css="katex\.css"/);
+    assert.match(htmlRes.html, /data-inlined-css="fonts\.css"/);
+    assert.match(htmlRes.html, /data-inlined-lib="marked\.js"/);
+    assert.match(htmlRes.html, /data-inlined-lib="katex\.js"/);
+    for (let i = 0; i < uploadedBlobs.length; i += 1) {
+      const expectedDataUri = `data:application/octet-stream;base64,${blobPayloads[i]!.toString('base64')}`;
+      assert.ok(htmlRes.html.includes(expectedDataUri), `Expected blob ${i} to be inlined as data URI`);
+    }
+    assert.ok(
+      htmlRes.html.includes(oversizedBlob.url),
+      'Expected >4 MiB blob to remain un-inlined without aborting sibling blob loads',
+    );
+    assert.match(htmlRes.html, /Deterministic reference metadata/);
+  } finally {
+    db?.closeAll();
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('exportArtifactAsZipStream and exportArtifactAsStandaloneHtmlAsync reject symlinked files and blobs without aborting sibling reads', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-art-export-symlink-'));
+  let db: ArtifactDbManager | null = null;
+  try {
+    const store = new ArtifactStore({ getSpaceDir: () => wsDir });
+    db = new ArtifactDbManager((id) => store.getArtifactDir(id));
+    const assets = new ArtifactAssetManager({
+      getArtifactDir: (id) => store.getArtifactDir(id),
+      listArtifactIds: () => store.listAllIds(),
+    });
+
+    const pub1 = await store.publishAsync({
+      title: 'Symlink Export Guard',
+      html: '<!doctype html><html><body>init</body></html>',
+      capabilities: { assets: {} },
+    });
+    const id = pub1.artifact.id;
+
+    const goodBlobBytes = Buffer.from('good-blob-content');
+    const goodBlob = assets.upload(id, goodBlobBytes, 'text/plain');
+    const evilBlob = assets.upload(id, Buffer.from('to-be-symlinked'), 'text/plain');
+
+    await store.publishAsync({
+      id,
+      html: `<!doctype html><html><body><a href="${goodBlob.url}">good</a><a href="${evilBlob.url}">evil</a></body></html>`,
+      files: {
+        'good.js': 'export const ok = true;\n',
+        'evil.js': 'export const ok = false;\n',
+        'bin/good.bin': { base64: Buffer.from([10, 20, 30]).toString('base64') },
+        'bin/evil.bin': { base64: Buffer.from([40, 50, 60]).toString('base64') },
+      },
+    });
+
+    const secretText = 'TOP_SECRET_OUTSIDE_ARTIFACT_CONTENT';
+    const outsideSecretPath = join(wsDir, 'outside-secret.txt');
+    writeFileSync(outsideSecretPath, secretText);
+
+    const evilJsRes = await store.resolveVersionFileAsync(id, 2, 'evil.js');
+    assert.equal(evilJsRes.ok, true);
+    const evilBinRes = await store.resolveVersionFileAsync(id, 2, 'bin/evil.bin');
+    assert.equal(evilBinRes.ok, true);
+    const evilBlobRes = await assets.resolveBlobAsync(evilBlob.id, id);
+    assert.ok(evilBlobRes);
+
+    rmSync(evilJsRes.absPath);
+    symlinkSync(outsideSecretPath, evilJsRes.absPath);
+    rmSync(evilBinRes.absPath);
+    symlinkSync(outsideSecretPath, evilBinRes.absPath);
+    rmSync(evilBlobRes.absPath);
+    symlinkSync(outsideSecretPath, evilBlobRes.absPath);
+
+    const zipRes = await exportArtifactAsZipAsync(store, db, assets, id);
+    const entries = parseAndVerifyZip(zipRes.buffer);
+
+    assert.equal(entries.has('index.html'), true);
+    assert.equal(entries.has('good.js'), true);
+    assert.equal(entries.has('bin/good.bin'), true);
+    assert.equal(entries.has(`_blobs/${goodBlob.id}`), true);
+    assert.equal(entries.has('evil.js'), false, 'Symlinked text file must be omitted from ZIP');
+    assert.equal(entries.has('bin/evil.bin'), false, 'Symlinked binary file must be omitted from ZIP');
+    assert.equal(entries.has(`_blobs/${evilBlob.id}`), false, 'Symlinked blob must be omitted from ZIP');
+    for (const [name, buf] of entries) {
+      assert.equal(
+        buf.toString('utf8').includes(secretText),
+        false,
+        `ZIP entry ${name} leaked symlinked secret content`,
+      );
+    }
+
+    const htmlRes = await exportArtifactAsStandaloneHtmlAsync(store, db, assets, id);
+    const expectedGoodUri = `data:text/plain;base64,${goodBlobBytes.toString('base64')}`;
+    assert.ok(htmlRes.html.includes(expectedGoodUri), 'Valid sibling blob must still be inlined');
+    assert.ok(htmlRes.html.includes(evilBlob.url), 'Symlinked blob must not be inlined');
+    assert.equal(htmlRes.html.includes(secretText), false, 'Standalone HTML leaked symlinked secret content');
+  } finally {
+    db?.closeAll();
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});
