@@ -1,7 +1,6 @@
 /* Hi0 Native Browser & Spatial Window Card Chrome (Material Design 3) */
 
 .hi0-browser-win {
-  --hi0-browser-strip-bg: var(--md-sys-color-surface-container-lowest);
   --hi0-browser-bar-bg: var(--md-sys-color-surface-container-low);
   --hi0-browser-pill-bg: var(--md-sys-color-surface-container-high);
   --hi0-browser-pill-hover: var(--md-sys-color-surface-container-highest);

@@ -8,22 +8,11 @@
 
 :root {
   --hi0-target-min: 24px;
-  --measure-chat: 46rem;
-  --measure-prose: min(66ch, 38rem);
-  --inset-panel: clamp(1rem, 2.5vw, 1.5rem);
-  --surface-reading: var(--hi0-canvas);
-  --surface-control: var(--hi0-card);
-  --surface-overlay: var(--hi0-card);
-  --shell-max: 1120px;
-  --shell-max-split: 1360px;
-  --command-height: 8.5rem;
   --hi0-voice-pill-clearance: 0px;
 
   /* Unified desktop & overlay z-index scale (onboarding: 6000, Windows caption controls: 6200) */
   --hi0-z-dock: 4000;
   --z-voice-ambient: 4255;
-  --z-activity-trigger: 4262;
-  --z-activity-sheet: 4265;
   --z-fullscreen-exit: 4270;
   --hi0-z-workspace-strip: 4275;
   --hi0-z-dock-peek: 4280;

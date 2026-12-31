@@ -149,7 +149,7 @@
       "rawButtons": 4
     },
     "apps/space-console/src/onboarding/onboarding.css": {
-      "hardcodedColors": 120,
+      "hardcodedColors": 108,
       "pixelRadii": 40
     },
     "apps/space-console/src/settings/ConnectorsSettingsSection.tsx": {

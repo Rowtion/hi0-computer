@@ -2098,18 +2098,6 @@
 }
 
 /* Top-Center Dynamic Island (Hi0 OS v2 — 4 States + Switch 2 Iridescent Working Rim) */
-@property --hi0-island-angle {
-  syntax: '<angle>';
-  initial-value: 0deg;
-  inherits: false;
-}
-
-@keyframes hi0IslandRimSpin {
-  to {
-    --hi0-island-angle: 360deg;
-  }
-}
-
 @keyframes hi0IslandPulse {
   0%,
   100% {

@@ -25,9 +25,6 @@
   --control-track-hover: #C6CAD2;
   --control-thumb: #FFFFFF;
   --control-thumb-on: #FFFFFF;
-  --control-thumb-shadow: 0 0 0 0.5px rgba(17, 19, 24, 0.08), 0 1px 2px rgba(17, 19, 24, 0.16), 0 2px 4px rgba(17, 19, 24, 0.06);
-  --control-on-subtle: color-mix(in oklab, var(--control-on) 12%, transparent);
-  --control-fill: var(--control-on);
   --focus-ring: var(--hi0-focus-ring, #1868C4);
   --focus-outline: var(--hi0-focus-ring, #1868C4);
   --success: var(--hi0-success, #16803F);
@@ -63,32 +60,21 @@
   --font-body: var(--font-ui, system-ui, sans-serif);
   --text-xs: var(--text-caption, 12px);
   --text-sm: var(--text-control, 13px);
-  --text-base: var(--text-small, 14px);
-  --text-lg: 16px;
-  --text-xl: 20px;
-  --text-2xl: 26px;
-  --tracking-display: -0.02em;
   --tracking-body: -0.01em;
-  --leading-display: 1.2;
   --leading-body: 1.42;
 
   /* Motion */
   --ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-standard: cubic-bezier(0.22, 1, 0.36, 1);
-  --ease-exit: cubic-bezier(0.7, 0, 0.84, 0);
-  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
   --ease-spring: linear(0, 0.0258, 0.09, 0.1763, 0.2732, 0.3724, 0.4683, 0.5573, 0.6376, 0.7082, 0.7689, 0.8202, 0.8628, 0.8976, 0.9256, 0.9476, 0.9648, 0.9778, 0.9875, 0.9945, 0.9994, 1.0026, 1.0047, 1.0058, 1.0062, 1.0062, 1.0059, 1.0055, 1.0049, 1.0043, 1.0036, 1.0031, 1.0025, 1.002, 1.0016, 1.0013, 1);
   --duration-instant: 120ms;
   --duration-fast: 160ms;
-  --duration-standard: 240ms;
   --duration-considered: 480ms;
-  --duration-spring: 580ms;
 }
 
 :root[data-theme="dark"] .arc-ui,
 [data-hi0-theme="dark"] .arc-ui {
   color-scheme: dark;
-  --control-thumb-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.35), 0 1px 2px rgba(0, 0, 0, 0.42), 0 2px 4px rgba(0, 0, 0, 0.24);
   --focus-ring: var(--hi0-focus-ring, #A8C7FA);
   --focus-outline: var(--hi0-focus-ring, #A8C7FA);
 }
