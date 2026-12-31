@@ -113,6 +113,15 @@ export function createPersonalAgentRouteController(
     return true;
   };
 
+  const sendRedactedVaultJson = (res: ServerResponse, status: number, payload: unknown): true => {
+    if (hasForbiddenVaultPlaintextKeys(payload)) {
+      sendJson(res, 500, { ok: false, code: 'VAULT_REDACTION_VIOLATION', error: 'Refused to return unredacted vault payload.' });
+      return true;
+    }
+    sendJson(res, status, payload);
+    return true;
+  };
+
   async function readBodyOrRespond(
     req: IncomingMessage,
     res: ServerResponse,
@@ -236,12 +245,7 @@ export function createPersonalAgentRouteController(
           }),
           pendingOffers: service.takeoverCapture.listPendingOffers(),
         };
-        if (hasForbiddenVaultPlaintextKeys(payload)) {
-          sendJson(res, 500, { ok: false, code: 'VAULT_REDACTION_VIOLATION', error: 'Refused to return unredacted vault payload.' });
-          return true;
-        }
-        sendJson(res, 200, payload);
-        return true;
+        return sendRedactedVaultJson(res, 200, payload);
       }
 
       if (pathname === '/api/personal/vault/import-csv') {
@@ -254,8 +258,7 @@ export function createPersonalAgentRouteController(
           return true;
         }
         const receipt = service.webVault.importCsv(parsed.data);
-        sendJson(res, 200, { ok: true, receipt, items: service.webVault.listSummaries() });
-        return true;
+        return sendRedactedVaultJson(res, 200, { ok: true, receipt, items: service.webVault.listSummaries() });
       }
 
       const offerMatch = /^\/api\/personal\/vault\/offers\/([^/]+)\/resolve$/.exec(pathname);
@@ -275,12 +278,7 @@ export function createPersonalAgentRouteController(
         const label = typeof body.label === 'string' ? body.label.trim() : undefined;
         const outcome = service.resolveTakeoverOffer(offerId, body.action, label);
         const payload = { ...outcome, pendingOffers: service.takeoverCapture.listPendingOffers(), items: service.webVault.listSummaries() };
-        if (hasForbiddenVaultPlaintextKeys(payload)) {
-          sendJson(res, 500, { ok: false, code: 'VAULT_REDACTION_VIOLATION', error: 'Refused to return unredacted vault payload.' });
-          return true;
-        }
-        sendJson(res, 200, payload);
-        return true;
+        return sendRedactedVaultJson(res, 200, payload);
       }
 
       const deleteVaultMatch = /^\/api\/personal\/vault\/([^/]+)$/.exec(pathname);
@@ -295,8 +293,7 @@ export function createPersonalAgentRouteController(
           sendJson(res, 404, { ok: false, code: 'ITEM_NOT_FOUND', error: `Web Vault item '${itemId}' not found.` });
           return true;
         }
-        sendJson(res, 200, { ok: true, deleted: true, itemId, items: service.webVault.listSummaries() });
-        return true;
+        return sendRedactedVaultJson(res, 200, { ok: true, deleted: true, itemId, items: service.webVault.listSummaries() });
       }
 
       if (pathname === '/api/personal/budget') {
@@ -373,7 +370,7 @@ export function createPersonalAgentRouteController(
         sendJson(res, 200, {
           ok: true,
           result,
-          pendingDecisions: service.kernel.getPendingDecisionCards(),
+          pendingDecisions: service.getPendingDecisionCards(),
           budget: service.kernel.getBudgetStatus(),
         });
         return true;

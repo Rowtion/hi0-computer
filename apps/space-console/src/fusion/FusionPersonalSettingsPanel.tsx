@@ -62,6 +62,11 @@ const formatUsd = (val: number): string =>
 const formatHour = (hour: number): string =>
   `${String(Math.max(0, Math.min(23, Math.trunc(hour)))).padStart(2, '0')}:00`;
 
+const parseHourOrFallback = (raw: string, fallback: number): number => {
+  const n = Number.parseInt(raw, 10);
+  return Number.isInteger(n) && n >= 0 && n <= 23 ? n : fallback;
+};
+
 /**
  * Native Fusion Personal Agent control panel rendered inside the dedicated `✦ Hi0 设置` window.
  * Manages 5-area Memory + approvals, redacted Web Vault + CSV import, `$200/$5/$5` spend caps,
@@ -434,7 +439,7 @@ export function FusionPersonalSettingsPanel() {
           <div className="hi0-fusion-personal-card__head">
             <div>
               <h3 className="hi0-fusion-personal-card__title"><BellOff size={15} aria-hidden="true" /><span>{t('fusion.personal.watchers.title')}</span></h3>
-              <p className="hi0-fusion-personal-card__sub">{t('fusion.personal.watchers.windowSummary', { start: formatHour(Number(dndStartHour) || 22), end: formatHour(Number(dndEndHour) || 8) })}</p>
+              <p className="hi0-fusion-personal-card__sub">{t('fusion.personal.watchers.windowSummary', { start: formatHour(parseHourOrFallback(dndStartHour, 22)), end: formatHour(parseHourOrFallback(dndEndHour, 8)) })}</p>
             </div>
             <Badge>{dndActive ? t('fusion.personal.watchers.dndNow') : t('fusion.personal.watchers.awakeNow')}</Badge>
           </div>

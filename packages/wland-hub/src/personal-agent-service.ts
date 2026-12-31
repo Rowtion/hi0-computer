@@ -10,55 +10,28 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { PersonalAgentKernel, type PersonalAgentKernelOptions, type PersonalMemoryOverviewDto, type ResolveDecisionCardResult } from '@hi0/managed-agent';
 import {
-  PersonalAgentKernel,
-  type PersonalAgentKernelOptions,
-  type PersonalMemoryOverviewDto,
-  type ResolveDecisionCardResult,
-} from '@hi0/managed-agent';
-import {
-  hasForbiddenVaultPlaintextKeys,
-  stripHiddenMemoryUnicode,
-  TakeoverCredentialSaveOfferDtoSchema,
-  WaitingOnYouDecisionCardDtoSchema,
-  type CallerIntentUnknownPromptDto,
-  type Hi0MemoryArea,
-  type ProactiveDndConfigDto,
-  type SpendBudgetStatusDto,
-  type TakeoverCredentialSaveOfferDto,
-  type WaitingOnYouActionKind,
-  type WaitingOnYouDecisionCardDto,
-  type WebVaultAutofillStatusDto,
+  hasForbiddenVaultPlaintextKeys, stripHiddenMemoryUnicode, TakeoverCredentialSaveOfferDtoSchema,
+  WaitingOnYouDecisionCardDtoSchema, type CallerIntentUnknownPromptDto, type Hi0MemoryArea,
+  type ProactiveDndConfigDto, type SpendBudgetStatusDto, type TakeoverCredentialSaveOfferDto,
+  type WaitingOnYouActionKind, type WaitingOnYouDecisionCardDto, type WebVaultAutofillStatusDto,
   type WebVaultSummaryItem,
 } from '@hi0/protocol';
 import { CalDavGcalConnector, type CalDavGcalConnectorOptions } from './connectors/caldav-gcal-connector.js';
 import { ImapSmtpMailConnector, type ImapSmtpMailConnectorOptions } from './connectors/imap-smtp-mail-connector.js';
 import type { HostBrowserLike } from './host-browser-routes.js';
 import { TakeoverCredentialCapture, type TakeoverCredentialCaptureOptions } from './web-vault/takeover-credential-capture.js';
-import {
-  WebVaultAutofillController,
-  type WebVaultAutofillControllerOptions,
-  type WebVaultCdpAdapter,
-} from './web-vault/web-vault-autofill.js';
+import { WebVaultAutofillController, type WebVaultAutofillControllerOptions, type WebVaultCdpAdapter } from './web-vault/web-vault-autofill.js';
 import { WebVaultStore, type WebVaultStoreOptions } from './web-vault/web-vault-store.js';
-import {
-  ProactiveDeliveryGate,
-  type DeliveredProactivePayload,
-  type MorningBriefingBatch,
-  type ProactiveDeliveryGateOptions,
-  type QueuedMorningBriefingItem,
-} from './watchers/proactive-delivery-gate.js';
-import {
-  ZeroTokenWatcherRunner,
-  type ProactiveBudgetController,
-  type RegisteredWatcherRecord,
-  type ZeroTokenWatcherRunnerOptions,
-} from './watchers/zero-token-watcher-runner.js';
+import { ProactiveDeliveryGate, type DeliveredProactivePayload, type MorningBriefingBatch, type ProactiveDeliveryGateOptions, type QueuedMorningBriefingItem } from './watchers/proactive-delivery-gate.js';
+import { ZeroTokenWatcherRunner, type ProactiveBudgetController, type RegisteredWatcherRecord, type ZeroTokenWatcherRunnerOptions } from './watchers/zero-token-watcher-runner.js';
 
 const MAX_RECENT_CHROME_CLIPS = 25;
 const MAX_CLIP_TITLE_CHARS = 400;
 const MAX_CLIP_SELECTION_CHARS = 12_000;
 const MAX_CLIP_SNAPSHOT_CHARS = 24_000;
+const DEFAULT_SMTP_GRANT_TTL_MS = 30 * 60 * 1_000;
 const CLIP_TAG_RE = /<\/?\s*untrusted_chrome_clip\b[^>]*>/gi;
 
 export type PersonalControlWsEvent =
@@ -207,18 +180,21 @@ export class PersonalAgentService {
   readonly watcherRunner: ZeroTokenWatcherRunner;
 
   private readonly now: () => number;
+  private readonly approvalGrantTtlMs: number;
   private readonly broadcastControlEvent?: (event: PersonalControlWsEvent) => void;
   private readonly resolveActiveSessionId?: () => string | null;
   private readonly onChromeClip?: (clip: ChromeClipRecord) => void;
   private readonly recentChromeClips: ChromeClipRecord[] = [];
   private readonly recentAutofillStatuses: WebVaultAutofillStatusDto[] = [];
   private readonly proactivePendingCards = new Map<string, WaitingOnYouDecisionCardDto>();
+  private readonly smtpApprovalGrants = new Map<string, { sessionId: string; expiresAt: number }>();
   private mailConnector: ImapSmtpMailConnector | null = null;
   private calendarConnector: CalDavGcalConnector | null = null;
   private closed = false;
 
   constructor(options: PersonalAgentServiceOptions = {}) {
     this.now = options.now ?? (() => Date.now());
+    this.approvalGrantTtlMs = Math.max(60_000, options.kernelOptions?.approvalGrantTtlMs ?? DEFAULT_SMTP_GRANT_TTL_MS);
     this.broadcastControlEvent = options.broadcastControlEvent;
     this.resolveActiveSessionId = options.resolveActiveSessionId;
     this.onChromeClip = options.onChromeClip;
@@ -401,10 +377,18 @@ export class PersonalAgentService {
       ...config,
       verifyTrustApproval:
         config.verifyTrustApproval ??
-        (async (input) => ({
-          approved: Boolean(input.sessionId && input.token.trim().startsWith('grant_')),
-          reason: 'SMTP send requires a verified owner trust grant from PersonalAgentKernel.',
-        })),
+        (async (input) => {
+          const token = input.token.trim();
+          const grant = token ? this.smtpApprovalGrants.get(token) : undefined;
+          if (!grant || !input.sessionId || grant.sessionId !== input.sessionId) {
+            return { approved: false, reason: 'Missing or invalid single-use owner_send trust grant for SMTP send.' };
+          }
+          this.smtpApprovalGrants.delete(token);
+          if (this.now() > grant.expiresAt) {
+            return { approved: false, reason: 'SMTP owner_send trust grant has expired.' };
+          }
+          return { approved: true };
+        }),
     });
     this.mailConnector = connector;
     return connector;
@@ -424,33 +408,42 @@ export class PersonalAgentService {
     return this.calendarConnector;
   }
 
+  getPendingDecisionCards(sessionId?: string): WaitingOnYouDecisionCardDto[] {
+    const byId = new Map<string, WaitingOnYouDecisionCardDto>();
+    for (const c of this.kernel.getPendingDecisionCards(sessionId)) byId.set(c.cardId, c);
+    for (const c of this.proactivePendingCards.values()) {
+      if ((!sessionId || c.sessionId === sessionId) && !byId.has(c.cardId)) byId.set(c.cardId, c);
+    }
+    return [...byId.values()];
+  }
+
   resolveDecisionCard(input: {
     cardId: string;
     action: WaitingOnYouActionKind | 'stop';
     sessionId?: string;
     note?: string;
   }): ResolveDecisionCardResult {
-    const matched =
-      this.kernel.getPendingDecisionCards().find((c) => c.cardId === input.cardId) ??
-      this.proactivePendingCards.get(input.cardId);
+    const matched = this.getPendingDecisionCards().find((c) => c.cardId === input.cardId);
     const sessionId = input.sessionId?.trim() || matched?.sessionId || '';
     const mappedAction: WaitingOnYouActionKind = input.action === 'stop' ? 'deny' : input.action;
+    const nowMs = this.now();
     const result = this.kernel.resolveDecisionCard({
       cardId: input.cardId,
       sessionId,
       action: mappedAction,
-      decidedAt: this.now(),
+      decidedAt: nowMs,
       ...(input.note ? { note: input.note } : {}),
     });
     if (result.ok && result.status === 'resolved') {
       this.proactivePendingCards.delete(input.cardId);
+      if (result.approvalGrantId && matched?.reason === 'owner_send' && sessionId) {
+        this.smtpApprovalGrants.set(result.approvalGrantId, { sessionId, expiresAt: nowMs + this.approvalGrantTtlMs });
+      }
       this.emitControlEvent({ type: 'personal.decision_resolved', cardId: input.cardId, sessionId, action: input.action });
       return result;
     }
     if (result.status === 'not_found' && this.proactivePendingCards.has(input.cardId)) {
-      if (mappedAction === 'open_viewport') {
-        return { ok: true, status: 'awaiting_owner', cardId: input.cardId };
-      }
+      if (mappedAction === 'open_viewport') return { ok: true, status: 'awaiting_owner', cardId: input.cardId };
       this.proactivePendingCards.delete(input.cardId);
       this.emitControlEvent({ type: 'personal.decision_resolved', cardId: input.cardId, sessionId, action: input.action });
       return { ok: true, status: 'resolved', cardId: input.cardId };
@@ -546,20 +539,8 @@ export class PersonalAgentService {
     const nowMs = this.now();
     const sessionId = options?.sessionId?.trim() || undefined;
     const morningBriefingQueue = this.proactiveDeliveryGate.getMorningBriefingQueue();
-    const unknownIntents = sessionId
-      ? this.kernel.getUnknownIntents(sessionId, nowMs)
-      : this.kernel.getRecoveredOrphanedIntents().map((rec) => ({
-          intentUuid: rec.intentUuid,
-          sessionId: rec.sessionId,
-          target: rec.target,
-          actionName: rec.actionName,
-          canonicalArgsSha256: rec.canonicalArgsSha256,
-          outcome: (rec.outcome === 'in_flight' ? 'in_flight' : 'unknown') as 'in_flight' | 'unknown',
-          summary: `Interrupted ${rec.actionName} on ${rec.target}`,
-          createdAt: rec.createdAt,
-          detectedAt: nowMs,
-        }));
-
+    const pendingDecisions = this.getPendingDecisionCards(sessionId);
+    const unknownIntents = this.collectLiveUnknownIntents(sessionId, pendingDecisions, nowMs);
     return {
       memory: this.kernel.getMemoryOverview({ area: options?.area, nowMs }),
       budget: this.kernel.getBudgetStatus(nowMs),
@@ -571,18 +552,40 @@ export class PersonalAgentService {
         morningBriefingCount: morningBriefingQueue.length,
         morningBriefingQueue,
       },
-      pendingDecisions: [
-        ...this.kernel.getPendingDecisionCards(sessionId),
-        ...[...this.proactivePendingCards.values()].filter((c) => !sessionId || c.sessionId === sessionId),
-      ],
+      pendingDecisions,
       unknownIntents,
       connectors: { mailConfigured: Boolean(this.mailConnector), calendarConfigured: Boolean(this.calendarConnector) },
     };
   }
 
+  private collectLiveUnknownIntents(
+    sessionId: string | undefined,
+    pendingDecisions: readonly WaitingOnYouDecisionCardDto[],
+    nowMs: number,
+  ): CallerIntentUnknownPromptDto[] {
+    if (sessionId) return this.kernel.getUnknownIntents(sessionId, nowMs);
+    const byId = new Map<string, CallerIntentUnknownPromptDto>();
+    const sessionIds = new Set<string>();
+    const activeSid = this.resolveActiveSessionId?.();
+    if (activeSid) sessionIds.add(activeSid);
+    for (const c of pendingDecisions) if (c.sessionId) sessionIds.add(c.sessionId);
+    for (const orphan of this.kernel.getRecoveredOrphanedIntents()) {
+      const live = this.kernel.callerIntentJournal.getIntent(orphan.intentUuid);
+      if (live && (live.outcome === 'unknown' || live.outcome === 'in_flight')) {
+        sessionIds.add(live.sessionId);
+      }
+    }
+    for (const sid of sessionIds) {
+      for (const item of this.kernel.getUnknownIntents(sid, nowMs)) byId.set(item.intentUuid, item);
+    }
+    return [...byId.values()];
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.smtpApprovalGrants.clear();
+    this.proactivePendingCards.clear();
     this.takeoverCapture.dispose();
     this.kernel.close();
   }

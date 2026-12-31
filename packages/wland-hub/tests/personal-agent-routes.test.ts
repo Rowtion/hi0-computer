@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { CallerIntentJournal } from '@hi0/managed-agent';
 import {
   hasForbiddenVaultPlaintextKeys,
   TAKEOVER_CREDENTIAL_OFFER_TTL_MS,
@@ -10,6 +12,7 @@ import {
   WaitingOnYouDecisionCardDtoSchema,
 } from '@hi0/protocol';
 import { WebSocket } from 'ws';
+import type { MailTransportSocket } from '../src/connectors/imap-smtp-mail-connector.ts';
 import { createHubServer } from '../src/server.ts';
 
 async function connectControlWs(hub: { url: string; sessionToken: string }) {
@@ -657,5 +660,96 @@ test('watchers couple proactive budget to kernel ledger, enforce DND, flush morn
   } finally {
     ws.close();
     await hub.close();
+  }
+});
+
+function createFakeSmtpSocket(): MailTransportSocket {
+  const ee = new EventEmitter();
+  let inData = false;
+  let greeted = false;
+  return {
+    write(chunk: string | Buffer) {
+      const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : chunk;
+      queueMicrotask(() => {
+        if (inData) { if (text.includes('\r\n.\r\n')) { inData = false; ee.emit('data', Buffer.from('250 2.0.0 queued\r\n')); } return; }
+        if (text.startsWith('EHLO')) ee.emit('data', Buffer.from('250-fake.smtp\r\n250 AUTH PLAIN\r\n'));
+        else if (text.startsWith('AUTH')) ee.emit('data', Buffer.from('235 2.7.0 ok\r\n'));
+        else if (text.startsWith('MAIL FROM') || text.startsWith('RCPT TO')) ee.emit('data', Buffer.from('250 ok\r\n'));
+        else if (text.startsWith('DATA')) { inData = true; ee.emit('data', Buffer.from('354 go ahead\r\n')); }
+        else if (text.startsWith('QUIT')) { ee.emit('data', Buffer.from('221 bye\r\n')); ee.emit('close'); }
+      });
+      return true;
+    },
+    end() { ee.emit('close'); },
+    destroy() { ee.emit('close'); },
+    on(event: 'data' | 'error' | 'close', listener: (...args: never[]) => void) {
+      ee.on(event, listener as (...args: unknown[]) => void);
+      if (event === 'data' && !greeted) { greeted = true; queueMicrotask(() => ee.emit('data', Buffer.from('220 fake.smtp ESMTP\r\n'))); }
+      return this;
+    },
+  };
+}
+
+test('default mail connector enforces single-use owner_send grants and overview clears resolved orphaned unknown intents', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-personal-sec-'));
+  const dbDir = join(tmp, 'personal-agent');
+  mkdirSync(dbDir, { recursive: true });
+  const preJournal = new CallerIntentJournal({ dbPath: join(dbDir, 'personal-agent.sqlite') });
+  const preIntent = preJournal.beginIntent({ sessionId: 'sess-orphan', target: 'payments.example', actionName: 'submit_payment', args: { orderId: 'ORD-9' } });
+  assert.equal(preIntent.allowed, true);
+  const orphanUuid = preIntent.record.intentUuid;
+  preJournal.close();
+
+  const hub = await createHubServer({ port: 0, baseDataDir: tmp });
+  try {
+    const auth = { 'X-Hi0-Session-Token': hub.sessionToken, 'Content-Type': 'application/json' };
+    let socketConnectCount = 0;
+    const mail = hub.personalAgentService.createMailConnector({
+      imap: { host: 'imap.example', port: 993, auth: { type: 'password', username: 'me@example.test', password: 'pw' } },
+      smtp: { host: 'smtp.example', port: 465, auth: { type: 'password', username: 'me@example.test', password: 'pw' } },
+      socketFactory: () => { socketConnectCount += 1; return createFakeSmtpSocket(); },
+    });
+    const isApprovalErr = (err: { code?: string }) => err?.code === 'SMTP_SEND_REQUIRES_TRUST_APPROVAL';
+
+    // 1. Forged grant_ token MUST fail closed before touching socket
+    await assert.rejects(() => mail.sendMail({ to: ['partner@example.test'], subject: 'Hello', text: 'Body', sessionId: 'sess-smtp', trustApprovalToken: 'grant_forged' }), isApprovalErr);
+    assert.equal(socketConnectCount, 0);
+
+    // 2. Real single-use owner_send grant from PersonalAgentKernel works once, rejects wrong session & replay
+    const gate = await hub.personalAgentService.kernel.beforeSideEffectTool({
+      sessionId: 'sess-smtp', toolName: 'smtp_send', target: 'partner@example.test', args: { to: 'partner@example.test', subject: 'Hello' }, predicate: 'owner_send',
+    });
+    assert.equal(gate.allowed, false);
+    assert.ok(gate.card);
+    const approveRes = await fetch(`${hub.url}/api/personal/decisions/${encodeURIComponent(gate.card.cardId)}/resolve`, { method: 'POST', headers: auth, body: JSON.stringify({ action: 'approve', sessionId: 'sess-smtp' }) });
+    assert.equal(approveRes.status, 200);
+    const { result } = (await approveRes.json()) as { result: { approvalGrantId?: string } };
+    assert.ok(result.approvalGrantId);
+
+    // Wrong session rejected without consuming grant
+    await assert.rejects(() => mail.sendMail({ to: ['partner@example.test'], subject: 'Hello', text: 'Body', sessionId: 'sess-other', trustApprovalToken: result.approvalGrantId }), isApprovalErr);
+    assert.equal(socketConnectCount, 0);
+
+    // Matching session succeeds ONCE
+    const sent = await mail.sendMail({ to: ['partner@example.test'], subject: 'Hello', text: 'Body', sessionId: 'sess-smtp', trustApprovalToken: result.approvalGrantId });
+    assert.equal(sent.sent, true);
+    assert.equal(sent.trustApprovalVerified, true);
+    assert.equal(sent.acceptedRecipients.length, 1);
+    assert.equal(socketConnectCount, 1);
+
+    // Replaying the consumed grant token is rejected (single-use)
+    await assert.rejects(() => mail.sendMail({ to: ['partner@example.test'], subject: 'Replay', text: 'Replay', sessionId: 'sess-smtp', trustApprovalToken: result.approvalGrantId }), isApprovalErr);
+    assert.equal(socketConnectCount, 1);
+
+    // 3. Startup orphaned unknown intent appears in overview without ?sessionId=, and clears once resolved
+    const beforeOv = (await (await fetch(`${hub.url}/api/personal/overview`, { headers: auth })).json()) as { unknownIntents: Array<{ intentUuid: string }> };
+    assert.ok(beforeOv.unknownIntents.some((u) => u.intentUuid === orphanUuid));
+    const resolveOrphan = await fetch(`${hub.url}/api/personal/intents/${encodeURIComponent(orphanUuid)}/resolve`, { method: 'POST', headers: auth, body: JSON.stringify({ kind: 'confirmed_not_executed' }) });
+    assert.equal(resolveOrphan.status, 200);
+    const afterOv = (await (await fetch(`${hub.url}/api/personal/overview`, { headers: auth })).json()) as { unknownIntents: Array<{ intentUuid: string }> };
+    assert.equal(afterOv.unknownIntents.some((u) => u.intentUuid === orphanUuid), false);
+  } finally {
+    await hub.close();
+    rmSync(tmp, { recursive: true, force: true });
   }
 });

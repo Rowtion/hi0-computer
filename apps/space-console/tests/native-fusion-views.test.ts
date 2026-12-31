@@ -68,6 +68,8 @@ test('Native Fusion views reuse real Space Console components with zero parallel
   assert.match(personalSettingsSrc, /\/api\/personal\/budget/);
   assert.match(personalSettingsSrc, /\/api\/personal\/watchers\/dnd/);
   assert.match(personalSettingsSrc, /\/api\/personal\/watchers\/flush-morning/);
+  assert.match(personalSettingsSrc, /parseHourOrFallback\(dndStartHour,\s*22\)/);
+  assert.match(personalSettingsSrc, /parseHourOrFallback\(dndEndHour,\s*8\)/);
   assert.doesNotMatch(personalSettingsSrc, /\bpassword\b/i, 'Personal settings panel must never render plaintext password fields');
 
   const viewerSrc = readRepoFile('apps/space-console/src/artifacts/StandaloneArtifactViewer.tsx');
