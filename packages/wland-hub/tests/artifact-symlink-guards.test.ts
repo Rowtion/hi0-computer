@@ -13,11 +13,12 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { ArtifactAssetManager } from '../src/artifacts/artifact-assets.js';
+import { ArtifactAssetError, ArtifactAssetManager } from '../src/artifacts/artifact-assets.js';
 import { ArtifactCommentsManager } from '../src/artifacts/artifact-comments.js';
-import { ArtifactDbManager } from '../src/artifacts/artifact-db.js';
+import { ArtifactDbError, ArtifactDbManager } from '../src/artifacts/artifact-db.js';
 import { ArtifactHttpController } from '../src/artifacts/artifact-http.js';
 import { ArtifactLanShareManager } from '../src/artifacts/artifact-lan-share.js';
+import { ArtifactService } from '../src/artifacts/artifact-service.js';
 import { ArtifactStore, ArtifactStoreError } from '../src/artifacts/artifact-store.js';
 
 interface HttpResponseResult {
@@ -355,6 +356,251 @@ test('ArtifactStore validates meta.json versions[].files during get/getAsync and
     );
     assert.equal(existsSync(join(artDir, 'v4')), false);
   } finally {
+    rmSync(rootTmp, { recursive: true, force: true });
+  }
+});
+
+test('ArtifactService blocks all six symlinked <artifactId> directory escapes across db, assets, comments, thumbnails, and delete', async () => {
+  const rootTmp = mkdtempSync(join(tmpdir(), 'hi0-art-svc-dir-symlink-'));
+  const spaceDir = join(rootTmp, 'space');
+  const hostStateDir = join(rootTmp, 'host-state');
+  const canaryDir = join(rootTmp, 'canary-dir');
+  mkdirSync(join(spaceDir, '.hi0', 'artifacts'), { recursive: true });
+  mkdirSync(hostStateDir, { recursive: true });
+  mkdirSync(join(canaryDir, 'blobs'), { recursive: true });
+
+  const canaryBlobId = 'a'.repeat(40);
+  const canaryBlobPath = join(canaryDir, 'blobs', canaryBlobId);
+  const canaryDbPath = join(canaryDir, 'data.db');
+  const canaryThumbPath = join(canaryDir, 'thumb.jpg');
+  const canaryCommentsPath = join(canaryDir, 'comments.json');
+  writeFileSync(canaryBlobPath, 'CANARY-BLOB-SECRET', 'utf8');
+  writeFileSync(
+    join(canaryDir, 'blobs.json'),
+    JSON.stringify({
+      assets: [
+        {
+          id: canaryBlobId,
+          contentType: 'text/plain',
+          sizeBytes: 18,
+          uploadedAt: Date.now(),
+          url: `/_blob/${canaryBlobId}`,
+        },
+      ],
+    }),
+    'utf8',
+  );
+  writeFileSync(canaryDbPath, 'CANARY-DB-SENTINEL', 'utf8');
+  writeFileSync(canaryThumbPath, 'CANARY-THUMB-SENTINEL', 'utf8');
+  writeFileSync(canaryCommentsPath, 'CANARY-COMMENTS-SENTINEL', 'utf8');
+
+  const artifactId = 'aaaaaaaaaaaaaaaaaaaaaaaaaa';
+  symlinkSync(canaryDir, join(spaceDir, '.hi0', 'artifacts', artifactId), 'dir');
+
+  const service = new ArtifactService({
+    getSpaceDir: () => spaceDir,
+    hostStateDir,
+    getPreviewOrigin: () => 'http://127.0.0.1:0',
+    getTheme: () => 'dark',
+  });
+
+  try {
+    // 0. getArtifactDir / getArtifactDirAsync must reject symlinked <artifactId>
+    assert.equal(service.store.getArtifactDir(artifactId), null);
+    assert.equal(await service.store.getArtifactDirAsync(artifactId), null);
+
+    // 1. ArtifactDbManager.set rejects symlinked dir
+    assert.throws(
+      () => service.db.set(artifactId, 'items/marker', { marker: 'INERT_DB_MARKER' }),
+      (err: unknown) => err instanceof ArtifactDbError && err.code === 'unavailable',
+    );
+    assert.equal(readFileSync(canaryDbPath, 'utf8'), 'CANARY-DB-SENTINEL');
+
+    // 2. ArtifactDbManager.clearArtifact leaves canaryDir untouched
+    service.db.clearArtifact(artifactId);
+    assert.equal(existsSync(canaryDbPath), true);
+    assert.equal(readFileSync(canaryDbPath, 'utf8'), 'CANARY-DB-SENTINEL');
+
+    // 3. ArtifactAssetManager.resolveBlob & resolveBlobAsync return null
+    assert.equal(service.assets.resolveBlob(canaryBlobId, artifactId), null);
+    assert.equal(await service.assets.resolveBlobAsync(canaryBlobId, artifactId), null);
+
+    // 4. ArtifactAssetManager.upload rejects symlinked dir
+    assert.throws(
+      () => service.assets.upload(artifactId, Buffer.from('INERT_UPLOAD_MARKER\n'), 'text/plain'),
+      (err: unknown) => err instanceof ArtifactAssetError && err.code === 'quota_or_state',
+    );
+
+    // 5. ArtifactAssetManager.delete & clearArtifact leave canaryDir untouched
+    assert.deepEqual(service.assets.delete(artifactId, canaryBlobId), { deleted: false });
+    service.assets.clearArtifact(artifactId);
+    assert.equal(existsSync(canaryBlobPath), true);
+    assert.equal(existsSync(join(canaryDir, 'blobs.json')), true);
+
+    // 6. ArtifactCommentsManager.create rejects symlinked dir
+    assert.throws(() =>
+      service.comments.create(artifactId, {
+        version: 1,
+        author: 'owner',
+        text: 'INERT_COMMENT_MARKER',
+      }),
+    );
+    assert.equal(readFileSync(canaryCommentsPath, 'utf8'), 'CANARY-COMMENTS-SENTINEL');
+
+    // 7. ArtifactStore thumbnail and delete methods leave canaryDir untouched
+    assert.equal(service.store.writeThumbnail(artifactId, Buffer.from([0xff, 0xd8, 0xff, 0xd9])), false);
+    assert.equal(
+      await service.store.writeThumbnailAsync(artifactId, Buffer.from([0xff, 0xd8, 0xff, 0xd9])),
+      false,
+    );
+    service.store.clearThumbnail(artifactId);
+    assert.equal(readFileSync(canaryThumbPath, 'utf8'), 'CANARY-THUMB-SENTINEL');
+    assert.equal(service.store.delete(artifactId), false);
+    assert.equal(existsSync(canaryDir), true);
+    assert.equal(existsSync(canaryBlobPath), true);
+  } finally {
+    await service.close();
+    rmSync(rootTmp, { recursive: true, force: true });
+  }
+});
+
+test('Artifact managers reject symlinked leaf files (data.db*, blobs, blobs.json, comments.json, visitors.json, thumb.jpg)', async () => {
+  const rootTmp = mkdtempSync(join(tmpdir(), 'hi0-art-leaf-symlinks-'));
+  const spaceDir = join(rootTmp, 'space');
+  const hostStateDir = join(rootTmp, 'host-state');
+  const outsideDir = join(rootTmp, 'outside');
+  mkdirSync(spaceDir, { recursive: true });
+  mkdirSync(hostStateDir, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+
+  const outsideDb = join(outsideDir, 'target.db');
+  const outsideWal = join(outsideDir, 'target.db-wal');
+  const outsideShm = join(outsideDir, 'target.db-shm');
+  const outsideBlobsDir = join(outsideDir, 'blobs-dir');
+  const outsideBlobsJson = join(outsideDir, 'blobs.json');
+  const outsideComments = join(outsideDir, 'comments.json');
+  const outsideVisitors = join(outsideDir, 'visitors.json');
+  const outsideThumb = join(outsideDir, 'thumb.jpg');
+  const outsideBlobFile = join(outsideDir, 'secret-blob.txt');
+  mkdirSync(outsideBlobsDir, { recursive: true });
+  writeFileSync(outsideDb, 'OUTSIDE-DB', 'utf8');
+  writeFileSync(outsideWal, 'OUTSIDE-WAL', 'utf8');
+  writeFileSync(outsideShm, 'OUTSIDE-SHM', 'utf8');
+  writeFileSync(outsideBlobsJson, '{"assets":[]}\n', 'utf8');
+  writeFileSync(outsideComments, '{"threads":[]}\n', 'utf8');
+  writeFileSync(outsideVisitors, '{"threads":[]}\n', 'utf8');
+  writeFileSync(outsideThumb, 'OUTSIDE-THUMB', 'utf8');
+  writeFileSync(outsideBlobFile, 'OUTSIDE-BLOB-SECRET', 'utf8');
+
+  const service = new ArtifactService({
+    getSpaceDir: () => spaceDir,
+    hostStateDir,
+    getPreviewOrigin: () => 'http://127.0.0.1:0',
+    getTheme: () => 'dark',
+  });
+
+  try {
+    const pub = await service.publish({
+      title: 'Leaf Guard Artifact',
+      html: '<!doctype html><html><body>leaf</body></html>',
+    });
+    const id = pub.artifact.id;
+    const artDir = service.store.getArtifactDir(id)!;
+    assert.ok(artDir);
+
+    // 1. Symlinked data.db, data.db-wal, data.db-shm
+    for (const [leaf, target] of [
+      ['data.db', outsideDb],
+      ['data.db-wal', outsideWal],
+      ['data.db-shm', outsideShm],
+    ] as const) {
+      const linkPath = join(artDir, leaf);
+      symlinkSync(target, linkPath);
+      assert.throws(
+        () => service.db.set(id, 'items/a', { ok: true }),
+        (err: unknown) => err instanceof ArtifactDbError && err.code === 'unavailable',
+      );
+      assert.throws(
+        () => service.db.clearArtifact(id),
+        (err: unknown) => err instanceof ArtifactDbError && err.code === 'unavailable',
+      );
+      if (leaf === 'data.db') {
+        assert.equal(service.db.getDiskSizeBytes(id), 0);
+      }
+      assert.equal(existsSync(target), true);
+      rmSync(linkPath, { force: true });
+    }
+    assert.equal(readFileSync(outsideDb, 'utf8'), 'OUTSIDE-DB');
+    assert.equal(readFileSync(outsideWal, 'utf8'), 'OUTSIDE-WAL');
+    assert.equal(readFileSync(outsideShm, 'utf8'), 'OUTSIDE-SHM');
+
+    // 2. Symlinked blobs.json
+    const blobsJsonLink = join(artDir, 'blobs.json');
+    symlinkSync(outsideBlobsJson, blobsJsonLink);
+    assert.throws(
+      () => service.assets.upload(id, Buffer.from('hello', 'utf8'), 'text/plain'),
+      (err: unknown) => err instanceof ArtifactAssetError && err.code === 'quota_or_state',
+    );
+    assert.throws(
+      () => service.assets.clearArtifact(id),
+      (err: unknown) => err instanceof ArtifactAssetError && err.code === 'quota_or_state',
+    );
+    assert.equal(readFileSync(outsideBlobsJson, 'utf8'), '{"assets":[]}\n');
+    rmSync(blobsJsonLink, { force: true });
+
+    // 3. Symlinked blobs directory
+    const blobsDirLink = join(artDir, 'blobs');
+    symlinkSync(outsideBlobsDir, blobsDirLink, 'dir');
+    assert.throws(
+      () => service.assets.upload(id, Buffer.from('hello', 'utf8'), 'text/plain'),
+      (err: unknown) => err instanceof ArtifactAssetError && err.code === 'quota_or_state',
+    );
+    assert.throws(
+      () => service.assets.clearArtifact(id),
+      (err: unknown) => err instanceof ArtifactAssetError && err.code === 'quota_or_state',
+    );
+    assert.equal(existsSync(outsideBlobsDir), true);
+    rmSync(blobsDirLink, { force: true });
+
+    // 4. Symlinked leaf blob file inside real blobs directory
+    const uploaded = service.assets.upload(id, Buffer.from('legit', 'utf8'), 'text/plain');
+    const uploadedPath = join(artDir, 'blobs', uploaded.id);
+    rmSync(uploadedPath, { force: true });
+    symlinkSync(outsideBlobFile, uploadedPath);
+    assert.equal(service.assets.resolveBlob(uploaded.id, id), null);
+    assert.equal(await service.assets.resolveBlobAsync(uploaded.id, id), null);
+    assert.throws(
+      () => service.assets.delete(id, uploaded.id),
+      (err: unknown) => err instanceof ArtifactAssetError && err.code === 'quota_or_state',
+    );
+    assert.equal(readFileSync(outsideBlobFile, 'utf8'), 'OUTSIDE-BLOB-SECRET');
+    rmSync(uploadedPath, { force: true });
+
+    // 5. Symlinked comments.json and visitors.json
+    symlinkSync(outsideComments, join(artDir, 'comments.json'));
+    symlinkSync(outsideVisitors, join(artDir, 'visitors.json'));
+    assert.throws(() =>
+      service.comments.create(id, { version: 1, author: 'owner', text: 'owner note' }),
+    );
+    assert.throws(() =>
+      service.comments.create(id, { version: 1, author: 'visitor', text: 'visitor note' }),
+    );
+    assert.deepEqual(service.comments.list(id, { includeVisitors: true }), []);
+    assert.deepEqual(await service.comments.listAsync(id, { includeVisitors: true }), []);
+    assert.equal(readFileSync(outsideComments, 'utf8'), '{"threads":[]}\n');
+    assert.equal(readFileSync(outsideVisitors, 'utf8'), '{"threads":[]}\n');
+
+    // 6. Symlinked thumb.jpg
+    symlinkSync(outsideThumb, join(artDir, 'thumb.jpg'));
+    assert.equal(service.store.writeThumbnail(id, Buffer.from([0xff, 0xd8, 0xff, 0xd9])), false);
+    assert.equal(
+      await service.store.writeThumbnailAsync(id, Buffer.from([0xff, 0xd8, 0xff, 0xd9])),
+      false,
+    );
+    service.store.clearThumbnail(id);
+    assert.equal(readFileSync(outsideThumb, 'utf8'), 'OUTSIDE-THUMB');
+  } finally {
+    await service.close();
     rmSync(rootTmp, { recursive: true, force: true });
   }
 });

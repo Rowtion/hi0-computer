@@ -1,7 +1,22 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { lstat, readFile } from 'node:fs/promises';
+import { closeSync, lstatSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import {
+  assertSafeSharedAncestors,
+  assertSafeSharedAncestorsAsync,
+  ensureSubdirNoSymlink,
+  safeOpenRegularFileNoFollow,
+  safeOpenRegularFileNoFollowAsync,
+  safeReadFileNoFollow,
+  safeReadFileNoFollowAsync,
+} from '../space-config.js';
+import {
+  assertFileNotSymlinkOrDirSync,
+  atomicWriteNoFollowSync,
+  resolveSafeArtifactDirAsync,
+  resolveSafeArtifactDirSync,
+  writeNewFileNoFollowSync,
+} from './artifact-fs-guards.js';
 
 const ALLOWED_ASSET_MIME_TYPES: Readonly<Record<string, number>> = {
   'image/png': 20 * 1024 * 1024,
@@ -97,26 +112,48 @@ function startsWithHtmlMarkup(buf: Buffer): boolean {
   );
 }
 
+function assertNotSymlinkOrDirSync(filePath: string, label: string): void {
+  try {
+    assertFileNotSymlinkOrDirSync(filePath, label);
+  } catch {
+    throw new ArtifactAssetError('quota_or_state', `Refusing symlink or directory for ${label}.`);
+  }
+}
+
 export class ArtifactAssetManager {
   private readonly getArtifactDir: (id: string) => string | null;
+  private readonly getArtifactDirAsync?: (id: string) => Promise<string | null>;
   private readonly listArtifactIds: () => string[];
   private readonly blobOwnerCache = new Map<string, string>();
 
   constructor(options: {
     getArtifactDir: (id: string) => string | null;
+    getArtifactDirAsync?: (id: string) => Promise<string | null>;
     listArtifactIds: () => string[];
   }) {
     this.getArtifactDir = options.getArtifactDir;
+    this.getArtifactDirAsync = options.getArtifactDirAsync;
     this.listArtifactIds = options.listArtifactIds;
   }
 
+  private resolveSafeDirSync(artifactId: string): string | null {
+    return resolveSafeArtifactDirSync(this.getArtifactDir(artifactId));
+  }
+
+  private async resolveSafeDirAsync(artifactId: string): Promise<string | null> {
+    const raw = this.getArtifactDirAsync
+      ? await this.getArtifactDirAsync(artifactId)
+      : this.getArtifactDir(artifactId);
+    return resolveSafeArtifactDirAsync(raw);
+  }
+
   private readIndex(artifactId: string): ArtifactAssetMeta[] {
-    const dir = this.getArtifactDir(artifactId);
+    const dir = this.resolveSafeDirSync(artifactId);
     if (!dir) return [];
     const idxPath = join(dir, 'blobs.json');
-    if (!existsSync(idxPath)) return [];
     try {
-      const parsed = JSON.parse(readFileSync(idxPath, 'utf8')) as Partial<PersistedAssetsIndex>;
+      const { data } = safeReadFileNoFollow(idxPath);
+      const parsed = JSON.parse(data.toString('utf8')) as Partial<PersistedAssetsIndex>;
       return Array.isArray(parsed.assets) ? parsed.assets : [];
     } catch {
       return [];
@@ -124,12 +161,12 @@ export class ArtifactAssetManager {
   }
 
   private async readIndexAsync(artifactId: string): Promise<ArtifactAssetMeta[]> {
-    const dir = this.getArtifactDir(artifactId);
+    const dir = await this.resolveSafeDirAsync(artifactId);
     if (!dir) return [];
     const idxPath = join(dir, 'blobs.json');
     try {
-      const raw = await readFile(idxPath, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<PersistedAssetsIndex>;
+      const { data } = await safeReadFileNoFollowAsync(idxPath);
+      const parsed = JSON.parse(data.toString('utf8')) as Partial<PersistedAssetsIndex>;
       return Array.isArray(parsed.assets) ? parsed.assets : [];
     } catch {
       return [];
@@ -137,15 +174,17 @@ export class ArtifactAssetManager {
   }
 
   private writeIndex(artifactId: string, assets: ArtifactAssetMeta[]): void {
-    const dir = this.getArtifactDir(artifactId);
+    const dir = this.resolveSafeDirSync(artifactId);
     if (!dir) {
       throw new ArtifactAssetError('quota_or_state', 'Artifact directory unavailable.');
     }
-    mkdirSync(dir, { recursive: true });
     const idxPath = join(dir, 'blobs.json');
-    const tmp = `${idxPath}.${randomBytes(4).toString('hex')}.tmp`;
-    writeFileSync(tmp, `${JSON.stringify({ assets }, null, 2)}\n`, { flag: 'wx' });
-    renameSync(tmp, idxPath);
+    const payload = Buffer.from(`${JSON.stringify({ assets }, null, 2)}\n`, 'utf8');
+    try {
+      atomicWriteNoFollowSync(dir, idxPath, payload, 'blobs.json', 0o600);
+    } catch {
+      throw new ArtifactAssetError('quota_or_state', 'Refusing to write blobs.json through symlink or directory.');
+    }
   }
 
   list(artifactId: string): {
@@ -183,10 +222,11 @@ export class ArtifactAssetManager {
   }
 
   upload(artifactId: string, rawBytes: Buffer, rawContentType: string): ArtifactAssetMeta {
-    const dir = this.getArtifactDir(artifactId);
-    if (!dir || !existsSync(dir)) {
+    const dir = this.resolveSafeDirSync(artifactId);
+    if (!dir) {
       throw new ArtifactAssetError('quota_or_state', `Artifact "${artifactId}" not found.`);
     }
+    assertNotSymlinkOrDirSync(join(dir, 'blobs.json'), 'blobs.json');
     const contentType = rawContentType.split(';', 1)[0]!.trim().toLowerCase();
     const maxForType = ALLOWED_ASSET_MIME_TYPES[contentType];
     if (!maxForType) {
@@ -233,9 +273,16 @@ export class ArtifactAssetManager {
     }
 
     const assetId = randomBytes(20).toString('hex');
-    const blobsDir = join(dir, 'blobs');
-    mkdirSync(blobsDir, { recursive: true });
-    writeFileSync(join(blobsDir, assetId), finalBytes);
+    let blobsDir: string;
+    try {
+      blobsDir = ensureSubdirNoSymlink(dir, ['blobs']);
+      assertSafeSharedAncestors(dir, blobsDir, false);
+    } catch {
+      throw new ArtifactAssetError('quota_or_state', 'Refusing symlink or unsafe blobs directory.');
+    }
+    const blobPath = join(blobsDir, assetId);
+    assertNotSymlinkOrDirSync(blobPath, `blobs/${assetId}`);
+    writeNewFileNoFollowSync(blobPath, finalBytes);
 
     const meta: ArtifactAssetMeta = {
       id: assetId,
@@ -252,12 +299,26 @@ export class ArtifactAssetManager {
   delete(artifactId: string, rawIdOrUrl: string): { deleted: boolean } {
     const assetId = rawIdOrUrl.trim().replace(/^\/_blob\//, '');
     if (!isValidAssetId(assetId)) return { deleted: false };
+    const dir = this.resolveSafeDirSync(artifactId);
+    if (!dir) return { deleted: false };
+    assertNotSymlinkOrDirSync(join(dir, 'blobs.json'), 'blobs.json');
     const current = this.readIndex(artifactId);
     const next = current.filter((a) => a.id !== assetId);
     if (next.length === current.length) return { deleted: false };
-    const dir = this.getArtifactDir(artifactId);
-    if (dir) {
-      rmSync(join(dir, 'blobs', assetId), { force: true });
+    const blobsDir = join(dir, 'blobs');
+    let blobsExists = false;
+    try {
+      assertSafeSharedAncestors(dir, blobsDir, false);
+      blobsExists = true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw new ArtifactAssetError('quota_or_state', 'Refusing symlink or unsafe blobs directory.');
+      }
+    }
+    if (blobsExists) {
+      const blobPath = join(blobsDir, assetId);
+      assertNotSymlinkOrDirSync(blobPath, `blobs/${assetId}`);
+      rmSync(blobPath, { force: true });
     }
     this.writeIndex(artifactId, next);
     this.blobOwnerCache.delete(assetId);
@@ -265,14 +326,28 @@ export class ArtifactAssetManager {
   }
 
   clearArtifact(artifactId: string): void {
+    const dir = this.resolveSafeDirSync(artifactId);
+    if (!dir) return;
+    const idxPath = join(dir, 'blobs.json');
+    const blobsDir = join(dir, 'blobs');
+    assertNotSymlinkOrDirSync(idxPath, 'blobs.json');
+    try {
+      const lst = lstatSync(blobsDir);
+      if (lst.isSymbolicLink() || !lst.isDirectory()) {
+        throw new ArtifactAssetError('quota_or_state', 'Refusing symlink or non-directory for blobs.');
+      }
+    } catch (err) {
+      if (err instanceof ArtifactAssetError) throw err;
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw new ArtifactAssetError('quota_or_state', 'Failed to verify blobs directory.');
+      }
+    }
     const current = this.readIndex(artifactId);
     for (const a of current) {
       this.blobOwnerCache.delete(a.id);
     }
-    const dir = this.getArtifactDir(artifactId);
-    if (!dir) return;
-    rmSync(join(dir, 'blobs'), { recursive: true, force: true });
-    rmSync(join(dir, 'blobs.json'), { force: true });
+    rmSync(blobsDir, { recursive: true, force: true });
+    rmSync(idxPath, { force: true });
   }
 
   resolveBlob(
@@ -281,12 +356,19 @@ export class ArtifactAssetManager {
   ): { artifactId: string; meta: ArtifactAssetMeta; absPath: string } | null {
     if (!isValidAssetId(assetId)) return null;
     const tryArtifact = (artId: string) => {
-      const dir = this.getArtifactDir(artId);
+      const dir = this.resolveSafeDirSync(artId);
       if (!dir) return null;
       const meta = this.readIndex(artId).find((a) => a.id === assetId);
       if (!meta) return null;
-      const absPath = join(dir, 'blobs', assetId);
-      if (!existsSync(absPath)) return null;
+      const blobsDir = join(dir, 'blobs');
+      const absPath = join(blobsDir, assetId);
+      try {
+        assertSafeSharedAncestors(dir, blobsDir, false);
+        const { fd } = safeOpenRegularFileNoFollow(absPath);
+        closeSync(fd);
+      } catch {
+        return null;
+      }
       this.blobOwnerCache.set(assetId, artId);
       return { artifactId: artId, meta, absPath };
     };
@@ -315,15 +397,17 @@ export class ArtifactAssetManager {
   ): Promise<{ artifactId: string; meta: ArtifactAssetMeta; absPath: string } | null> {
     if (!isValidAssetId(assetId)) return null;
     const tryArtifact = async (artId: string) => {
-      const dir = this.getArtifactDir(artId);
+      const dir = await this.resolveSafeDirAsync(artId);
       if (!dir) return null;
       const index = await this.readIndexAsync(artId);
       const meta = index.find((a) => a.id === assetId);
       if (!meta) return null;
-      const absPath = join(dir, 'blobs', assetId);
+      const blobsDir = join(dir, 'blobs');
+      const absPath = join(blobsDir, assetId);
       try {
-        const st = await lstat(absPath);
-        if (!st.isFile() || st.isSymbolicLink()) return null;
+        await assertSafeSharedAncestorsAsync(dir, blobsDir, false);
+        const { handle } = await safeOpenRegularFileNoFollowAsync(absPath);
+        await handle.close();
       } catch {
         return null;
       }

@@ -51,6 +51,7 @@ import {
   safeOpenRegularFileNoFollowAsync,
   safeReadFileNoFollow,
   safeReadFileNoFollowAsync,
+  safeWriteFileNoFollowAsync,
 } from '../space-config.js';
 import {
   wrapStandaloneReactArtifactAsync,
@@ -1103,10 +1104,11 @@ export class ArtifactStore {
   }
 
   getArtifactDir(id: string): string | null {
-    if (!isValidArtifactId(id)) return null;
-    const root = this.getArtifactsRootDir();
-    if (!root) return null;
-    return join(root, id);
+    return this.resolveSafeArtifactDirSync(id)?.artDirReal ?? null;
+  }
+
+  async getArtifactDirAsync(id: string): Promise<string | null> {
+    return (await this.resolveSafeArtifactDirAsync(id))?.artDirReal ?? null;
   }
 
   getVersionDir(id: string, version: number): string | null {
@@ -1211,12 +1213,17 @@ export class ArtifactStore {
 
   writeThumbnail(id: string, data: Buffer): boolean {
     const artDir = this.getArtifactDir(id);
-    if (!artDir || !existsSync(artDir)) return false;
+    if (!artDir) return false;
     if (!Buffer.isBuffer(data) || data.byteLength === 0 || data.byteLength > MAX_ARTIFACT_THUMB_BYTES) {
       return false;
     }
+    const thumbPath = join(artDir, THUMB_FILENAME);
     try {
-      atomicWriteFile(join(artDir, THUMB_FILENAME), data);
+      const existing = (() => {
+        try { return lstatSync(thumbPath); } catch (e) { if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') return null; throw e; }
+      })();
+      if (existing && (existing.isSymbolicLink() || existing.isDirectory())) return false;
+      atomicWriteFile(thumbPath, data);
       return true;
     } catch {
       return false;
@@ -1224,15 +1231,13 @@ export class ArtifactStore {
   }
 
   async writeThumbnailAsync(id: string, data: Buffer): Promise<boolean> {
-    const artDir = this.getArtifactDir(id);
+    const artDir = await this.getArtifactDirAsync(id);
     if (!artDir) return false;
     if (!Buffer.isBuffer(data) || data.byteLength === 0 || data.byteLength > MAX_ARTIFACT_THUMB_BYTES) {
       return false;
     }
     try {
-      const st = await stat(artDir);
-      if (!st.isDirectory()) return false;
-      await atomicWriteFileAsync(join(artDir, THUMB_FILENAME), data);
+      await safeWriteFileNoFollowAsync(join(artDir, THUMB_FILENAME), data, { boundaryRoot: artDir });
       return true;
     } catch {
       return false;
@@ -1242,18 +1247,24 @@ export class ArtifactStore {
   clearThumbnail(id: string): void {
     const artDir = this.getArtifactDir(id);
     if (!artDir) return;
+    const thumbPath = join(artDir, THUMB_FILENAME);
     try {
-      rmSync(join(artDir, THUMB_FILENAME), { force: true });
+      const lst = lstatSync(thumbPath);
+      if (lst.isSymbolicLink() || lst.isDirectory()) return;
+      rmSync(thumbPath, { force: true });
     } catch {
       // Non-fatal
     }
   }
 
   private async clearThumbnailAsync(id: string): Promise<void> {
-    const artDir = this.getArtifactDir(id);
+    const artDir = await this.getArtifactDirAsync(id);
     if (!artDir) return;
+    const thumbPath = join(artDir, THUMB_FILENAME);
     try {
-      await rm(join(artDir, THUMB_FILENAME), { force: true });
+      const lst = await lstat(thumbPath);
+      if (lst.isSymbolicLink() || lst.isDirectory()) return;
+      await rm(thumbPath, { force: true });
     } catch {
       // Non-fatal
     }
@@ -1488,8 +1499,6 @@ export class ArtifactStore {
 
     const clean = cleanArtifactRelPath(relPath, true);
     if (!clean) return { ok: false, error: 'Invalid artifact file path' };
-    const vDir = this.getVersionDir(id, ver.n);
-    if (!vDir) return { ok: false, error: 'Version directory unavailable' };
 
     const safe = await this.resolveSafeArtifactDirAsync(id);
     if (!safe) return { ok: false, error: 'Path escapes version directory' };
@@ -1556,8 +1565,7 @@ export class ArtifactStore {
       return { ok: false, error: 'Path escapes version directory' };
     }
 
-    const abs = resolve(vDir, clean);
-    return { ok: true, handle, absPath: abs, size: stats.size, version: ver };
+    return { ok: true, handle, absPath: full, size: stats.size, version: ver };
   }
 
   async resolveVersionFileAsync(
@@ -1890,7 +1898,8 @@ export class ArtifactStore {
     }
 
     const prevVer = existing ? this.getLatestVersion(existing) : null;
-    const prevDir = existing && prevVer ? this.getVersionDir(id, prevVer.n) : null;
+    const prevArtDir = existing && prevVer ? await this.getArtifactDirAsync(id) : null;
+    const prevDir = prevArtDir && prevVer ? join(prevArtDir, `v${prevVer.n}`) : null;
 
     // Metadata-only update without creating a new version
     const hasContentChange =
@@ -2648,9 +2657,16 @@ export class ArtifactStore {
       rmSync(hostArtDir, { recursive: true, force: true });
       deleted = true;
     }
-    if (artDir && existsSync(artDir)) {
-      rmSync(artDir, { recursive: true, force: true });
-      deleted = true;
+    if (artDir) {
+      try {
+        const lst = lstatSync(artDir);
+        if (!lst.isSymbolicLink() && lst.isDirectory()) {
+          rmSync(artDir, { recursive: true, force: true });
+          deleted = true;
+        }
+      } catch {
+        // Already removed or inaccessible
+      }
     }
     return deleted;
   }

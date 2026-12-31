@@ -116,12 +116,19 @@ export class ArtifactService {
       hostStateDir: options.hostStateDir,
       resolveAllowedSourceFile: options.resolveAllowedSourceFile,
     });
-    this.db = new ArtifactDbManager((id) => this.store.getArtifactDir(id));
+    this.db = new ArtifactDbManager(
+      (id) => this.store.getArtifactDir(id),
+      (id) => this.store.getArtifactDirAsync(id),
+    );
     this.assets = new ArtifactAssetManager({
       getArtifactDir: (id) => this.store.getArtifactDir(id),
+      getArtifactDirAsync: (id) => this.store.getArtifactDirAsync(id),
       listArtifactIds: () => this.store.listAllIds(),
     });
-    this.comments = new ArtifactCommentsManager((id) => this.store.getArtifactDir(id));
+    this.comments = new ArtifactCommentsManager(
+      (id) => this.store.getArtifactDir(id),
+      (id) => this.store.getArtifactDirAsync(id),
+    );
     this.backend = new ArtifactBackendSupervisor({
       execInContainer: options.execInContainer,
       openGuestTunnel: options.openGuestTunnel,

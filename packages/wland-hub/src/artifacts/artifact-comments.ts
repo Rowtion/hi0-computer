@@ -1,7 +1,11 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { safeReadFileNoFollow, safeReadFileNoFollowAsync } from '../space-config.js';
+import {
+  atomicWriteNoFollowSync,
+  resolveSafeArtifactDirAsync,
+  resolveSafeArtifactDirSync,
+} from './artifact-fs-guards.js';
 
 export interface ArtifactCommentAnchor {
   selector?: string;
@@ -70,22 +74,39 @@ function sanitizeAnchor(raw?: ArtifactCommentAnchor): ArtifactCommentAnchor | un
  */
 export class ArtifactCommentsManager {
   private readonly getArtifactDir: (id: string) => string | null;
+  private readonly getArtifactDirAsync?: (id: string) => Promise<string | null>;
 
-  constructor(getArtifactDir: (id: string) => string | null) {
+  constructor(
+    getArtifactDir: (id: string) => string | null,
+    getArtifactDirAsync?: (id: string) => Promise<string | null>,
+  ) {
     this.getArtifactDir = getArtifactDir;
+    this.getArtifactDirAsync = getArtifactDirAsync;
+  }
+
+  private resolveSafeDirSync(artifactId: string): string | null {
+    return resolveSafeArtifactDirSync(this.getArtifactDir(artifactId));
+  }
+
+  private async resolveSafeDirAsync(artifactId: string): Promise<string | null> {
+    const raw = this.getArtifactDirAsync
+      ? await this.getArtifactDirAsync(artifactId)
+      : this.getArtifactDir(artifactId);
+    return resolveSafeArtifactDirAsync(raw);
   }
 
   private filePath(artifactId: string, visitor: boolean): string | null {
-    const dir = this.getArtifactDir(artifactId);
+    const dir = this.resolveSafeDirSync(artifactId);
     if (!dir) return null;
     return join(dir, visitor ? 'visitors.json' : 'comments.json');
   }
 
   private readThreads(artifactId: string, visitor: boolean): ArtifactCommentThread[] {
     const fp = this.filePath(artifactId, visitor);
-    if (!fp || !existsSync(fp)) return [];
+    if (!fp) return [];
     try {
-      const parsed = JSON.parse(readFileSync(fp, 'utf8')) as Partial<PersistedCommentsFile>;
+      const { data } = safeReadFileNoFollow(fp);
+      const parsed = JSON.parse(data.toString('utf8')) as Partial<PersistedCommentsFile>;
       return Array.isArray(parsed.threads) ? parsed.threads : [];
     } catch {
       return [];
@@ -96,11 +117,12 @@ export class ArtifactCommentsManager {
     artifactId: string,
     visitor: boolean,
   ): Promise<ArtifactCommentThread[]> {
-    const fp = this.filePath(artifactId, visitor);
-    if (!fp) return [];
+    const dir = await this.resolveSafeDirAsync(artifactId);
+    if (!dir) return [];
+    const fp = join(dir, visitor ? 'visitors.json' : 'comments.json');
     try {
-      const raw = await readFile(fp, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<PersistedCommentsFile>;
+      const { data } = await safeReadFileNoFollowAsync(fp);
+      const parsed = JSON.parse(data.toString('utf8')) as Partial<PersistedCommentsFile>;
       return Array.isArray(parsed.threads) ? parsed.threads : [];
     } catch {
       return [];
@@ -112,13 +134,12 @@ export class ArtifactCommentsManager {
     visitor: boolean,
     threads: ArtifactCommentThread[],
   ): void {
-    const dir = this.getArtifactDir(artifactId);
-    const fp = this.filePath(artifactId, visitor);
-    if (!dir || !fp) throw new Error('Artifact directory unavailable.');
-    mkdirSync(dir, { recursive: true });
-    const tmp = `${fp}.${randomBytes(4).toString('hex')}.tmp`;
-    writeFileSync(tmp, `${JSON.stringify({ threads }, null, 2)}\n`, { flag: 'wx' });
-    renameSync(tmp, fp);
+    const dir = this.resolveSafeDirSync(artifactId);
+    if (!dir) throw new Error('Artifact directory unavailable.');
+    const filename = visitor ? 'visitors.json' : 'comments.json';
+    const fp = join(dir, filename);
+    const payload = Buffer.from(`${JSON.stringify({ threads }, null, 2)}\n`, 'utf8');
+    atomicWriteNoFollowSync(dir, fp, payload, filename, 0o600);
   }
 
   /**

@@ -1,7 +1,11 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, rmSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import {
+  assertArtifactDbFilesSafeSync, checkArtifactDbFilesSafeAsync,
+  resolveSafeArtifactDirAsync, resolveSafeArtifactDirSync,
+} from './artifact-fs-guards.js';
 
 const MAX_DOC_BYTES = 256 * 1024;
 const MAX_DOC_DEPTH = 32;
@@ -547,6 +551,7 @@ function collectAdaptiveIndexCandidates(
 
 export class ArtifactDbManager {
   private readonly getArtifactDir: (id: string) => string | null;
+  private readonly getArtifactDirAsync?: (id: string) => Promise<string | null>;
   private readonly handles = new Map<
     string,
     { dbPath: string; db: DatabaseSync; adaptiveIndexes: Map<string, string> }
@@ -554,8 +559,9 @@ export class ArtifactDbManager {
   private readonly listeners = new Map<string, Set<() => void>>();
   private readonly revisions = new Map<string, number>();
 
-  constructor(getArtifactDir: (id: string) => string | null) {
+  constructor(getArtifactDir: (id: string) => string | null, getArtifactDirAsync?: (id: string) => Promise<string | null>) {
     this.getArtifactDir = getArtifactDir;
+    this.getArtifactDirAsync = getArtifactDirAsync;
   }
 
   getRevision(artifactId: string): number {
@@ -591,15 +597,19 @@ export class ArtifactDbManager {
   }
 
   private getDbPath(artifactId: string): string {
-    const dir = this.getArtifactDir(artifactId);
-    if (!dir) {
-      throw new ArtifactDbError('unavailable', `Artifact "${artifactId}" directory unavailable.`);
-    }
-    return join(dir, 'data.db');
+    const safe = resolveSafeArtifactDirSync(this.getArtifactDir(artifactId));
+    if (!safe) throw new ArtifactDbError('unavailable', `Artifact "${artifactId}" directory unavailable.`);
+    return join(safe, 'data.db');
   }
 
   private open(artifactId: string, createIfMissing: boolean): DatabaseSync | null {
     const dbPath = this.getDbPath(artifactId);
+    try {
+      assertArtifactDbFilesSafeSync(dirname(dbPath));
+    } catch {
+      this.closeArtifact(artifactId);
+      throw new ArtifactDbError('unavailable', 'Refusing symlink or directory for artifact database file.');
+    }
     const existing = this.handles.get(artifactId);
     if (existing) {
       if (existing.dbPath === dbPath && existsSync(dbPath)) {
@@ -624,7 +634,6 @@ export class ArtifactDbManager {
         this.closeArtifact(oldestId);
       }
     }
-    mkdirSync(dirname(dbPath), { recursive: true });
     const db = new DatabaseSync(dbPath);
     db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;');
     db.exec(`
@@ -738,12 +747,20 @@ export class ArtifactDbManager {
 
   clearArtifact(artifactId: string): void {
     this.closeArtifact(artifactId);
-    const dir = this.getArtifactDir(artifactId);
-    if (!dir) return;
-    for (const suffix of ['', '-wal', '-shm']) {
-      rmSync(join(dir, `data.db${suffix}`), { force: true });
-    }
+    const raw = this.getArtifactDir(artifactId);
+    if (!raw) return;
+    const safeDir = resolveSafeArtifactDirSync(raw);
+    if (!safeDir) throw new ArtifactDbError('unavailable', `Artifact "${artifactId}" directory unavailable.`);
+    try { assertArtifactDbFilesSafeSync(safeDir); } catch { throw new ArtifactDbError('unavailable', 'Refusing symlink or directory for artifact database file.'); }
+    for (const suffix of ['', '-wal', '-shm']) rmSync(join(safeDir, `data.db${suffix}`), { force: true });
     this.notifyChange(artifactId);
+  }
+
+  async statsAsync(artifactId: string): Promise<ArtifactDbStats> {
+    const raw = this.getArtifactDirAsync ? await this.getArtifactDirAsync(artifactId) : this.getArtifactDir(artifactId);
+    const safeDir = await resolveSafeArtifactDirAsync(raw);
+    if (!safeDir || !(await checkArtifactDbFilesSafeAsync(safeDir))) return { docs: 0, bytes: 0, maxDocs: MAX_DOCS_PER_ARTIFACT, maxBytes: MAX_DB_BYTES };
+    return this.stats(artifactId);
   }
 
   stats(artifactId: string): ArtifactDbStats {
@@ -1202,11 +1219,11 @@ export class ArtifactDbManager {
   }
 
   getDiskSizeBytes(artifactId: string): number {
-    const dir = this.getArtifactDir(artifactId);
-    if (!dir) return 0;
-    const p = join(dir, 'data.db');
+    const safe = resolveSafeArtifactDirSync(this.getArtifactDir(artifactId));
+    if (!safe) return 0;
     try {
-      return existsSync(p) ? statSync(p).size : 0;
+      const lst = lstatSync(join(safe, 'data.db'));
+      return !lst.isSymbolicLink() && lst.isFile() ? lst.size : 0;
     } catch {
       return 0;
     }

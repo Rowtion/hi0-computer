@@ -335,7 +335,7 @@ export async function executeArtifactMcpTool(
       hasReference: Boolean(ver.hasReference),
       ...(resolvedRef ? { referenceTokens: resolvedRef.tokens } : {}),
       capabilities: ver.capabilities ?? {},
-      dbStats: service.db.stats(id),
+      dbStats: await service.db.statsAsync(id),
       assetsCount: assetList.usage.files,
     };
 
