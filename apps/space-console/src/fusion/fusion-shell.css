@@ -1746,7 +1746,7 @@ html[data-hi0-fusion='orb'] #root {
   }
 
   .hi0-fusion-orb-btn[data-long-pressing='true'] .hi0-fusion-orb-shell::before {
-    animation: hi0-fusion-long-press-pulse 320ms var(--ease-out) forwards;
+    animation: hi0-fusion-long-press-pulse 210ms var(--ease-out) forwards;
   }
 
   .hi0-fusion-orb-shell {

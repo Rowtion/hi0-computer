@@ -33,7 +33,7 @@ export function FusionWaylandApp({ surfaceKey }: FusionWaylandAppProps) {
 
   useEffect(() => {
     const title = surfaceKey || t('fusion.wayland.title');
-    document.title = `✦ ${title} · ${t('fusion.wayland.title')}`;
+    document.title = surfaceKey ? `${surfaceKey} — Hi0` : t('fusion.wayland.title');
     window.hi0Native?.fusion?.updateWindowState({
       windowId: surfaceKey ? `wayland:${surfaceKey}` : 'wayland',
       title,

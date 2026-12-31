@@ -38,7 +38,7 @@ export function FusionBrowserApp() {
   useEffect(() => {
     const tabTitle = activeTab?.title?.trim() || '';
     const roleTitle = t('fusion.browser.title');
-    document.title = tabTitle ? `✦ ${tabTitle} · ${roleTitle}` : `✦ ${roleTitle}`;
+    document.title = tabTitle ? `${tabTitle} — Hi0` : roleTitle;
     window.hi0Native?.fusion?.updateWindowState({
       windowId: 'browser',
       title: tabTitle,

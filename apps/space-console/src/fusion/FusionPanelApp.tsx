@@ -152,7 +152,7 @@ export function FusionPanelApp({ initialTab }: FusionPanelAppProps) {
   }, [managedActions]);
 
   useEffect(() => {
-    document.title = '✦ Hi0';
+    document.title = 'Hi0';
     consumePendingSessionFocus();
     const onNativeCommand = (ev: Event) => {
       const detail = (ev as CustomEvent<{ command?: string; tab?: string }>).detail;

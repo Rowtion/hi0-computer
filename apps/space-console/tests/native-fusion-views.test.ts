@@ -62,6 +62,7 @@ test('Native Fusion views reuse real Space Console components with zero parallel
   assert.match(settingsSrc, /DiagnosticsSettingsSection/);
   assert.match(settingsSrc, /FusionPersonalSettingsPanel/);
   assert.match(settingsSrc, /setWakeWordEnabled/);
+  assert.match(settingsSrc, /detail\?\.command === 'set-wake-word'/);
   assert.match(settingsSrc, /closeOrHideWindow\('settings'\)/);
   assert.match(settingsSrc, /<details\b/);
   assert.doesNotMatch(settingsSrc, /SettingsModal|fusion\.settings\.tabGeneral|fusion\.settings\.tabPersonal/);
@@ -166,7 +167,7 @@ test('mac-shell NativeFusion modules are thin WKWebView orchestrators with zero 
   assert.doesNotMatch(winSwift, /AXIsProcessTrusted|CGPreflightScreenCaptureAccess/);
   assert.doesNotMatch(
     winSwift,
-    /if kind == \.settings\s*\{[\s\S]*?openSettingsWindow\(\)/,
+    /if kind == \.settings\s*\{[^}]*openSettingsWindow\(\)/,
     'openWindow(kind: .settings) must not recurse into openSettingsWindow()',
   );
 
@@ -270,6 +271,8 @@ test('Native Fusion Layer 1 polish: long-press composer, whisper-quiet island, s
   assert.match(orbSrc, /browserHasActiveTab=\{lifecycle\.browserHasActiveTab\}/);
   assert.match(interactionsSrc, /ORB_CORNER_DRAG_THRESHOLD_PX\s*=\s*14/);
   assert.match(interactionsSrc, /ORB_LONG_PRESS_MS\s*=\s*320/);
+  assert.match(interactionsSrc, /ORB_LONG_PRESS_VISUAL_DELAY_MS\s*=\s*110/);
+  assert.match(interactionsSrc, /window\.addEventListener\('blur', cleanup\)/);
   assert.match(interactionsSrc, /setLongPressing/);
   assert.match(interactionsSrc, /onOpenComposerRef\.current\(\)/);
   assert.match(interactionsSrc, /startOrbCornerDrag/);

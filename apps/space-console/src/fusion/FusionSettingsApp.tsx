@@ -156,8 +156,20 @@ export function FusionSettingsApp() {
   }, []);
 
   useEffect(() => {
-    document.title = `✦ Hi0 ${t('fusion.settings.title')}`;
+    document.title = `Hi0 ${t('fusion.settings.title')}`;
   }, [t]);
+
+  useEffect(() => {
+    const onNativeCommand = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ command?: string; enabled?: boolean }>).detail;
+      if (detail?.command === 'set-wake-word' && typeof detail.enabled === 'boolean') {
+        setWakeWordEnabled(detail.enabled);
+        try { window.localStorage.setItem(WAKE_WORD_STORAGE_KEY, detail.enabled ? 'true' : 'false'); } catch { /* ignore */ }
+      }
+    };
+    window.addEventListener('hi0-fusion-command', onNativeCommand);
+    return () => window.removeEventListener('hi0-fusion-command', onNativeCommand);
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {

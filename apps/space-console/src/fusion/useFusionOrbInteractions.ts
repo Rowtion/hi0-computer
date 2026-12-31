@@ -12,6 +12,7 @@ import { decodeBase64ToFile, getFusionBridge } from './fusion-orb-helpers';
 
 const ORB_CORNER_DRAG_THRESHOLD_PX = 14;
 const ORB_LONG_PRESS_MS = 320;
+const ORB_LONG_PRESS_VISUAL_DELAY_MS = 110;
 
 interface FusionNativeDropFile {
   name: string;
@@ -273,11 +274,14 @@ export function useFusionOrbInteractions({
       const startY = ev.clientY;
       const pointerId = ev.pointerId;
       let longPressTriggered = false;
+      let visualTimer: number | null = null;
       let longPressTimer: number | null = null;
 
-      setLongPressing(true);
-
       const cleanup = () => {
+        if (visualTimer !== null) {
+          window.clearTimeout(visualTimer);
+          visualTimer = null;
+        }
         if (longPressTimer !== null) {
           window.clearTimeout(longPressTimer);
           longPressTimer = null;
@@ -286,6 +290,7 @@ export function useFusionOrbInteractions({
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onRelease);
         window.removeEventListener('pointercancel', onRelease);
+        window.removeEventListener('blur', cleanup);
         if (activePointerCleanupRef.current === cleanup) {
           activePointerCleanupRef.current = null;
         }
@@ -317,8 +322,17 @@ export function useFusionOrbInteractions({
         }
       };
 
+      visualTimer = window.setTimeout(() => {
+        visualTimer = null;
+        setLongPressing(true);
+      }, ORB_LONG_PRESS_VISUAL_DELAY_MS);
+
       longPressTimer = window.setTimeout(() => {
         longPressTimer = null;
+        if (visualTimer !== null) {
+          window.clearTimeout(visualTimer);
+          visualTimer = null;
+        }
         longPressTriggered = true;
         setLongPressing(false);
         suppressNextOrbClickRef.current = true;
@@ -330,6 +344,7 @@ export function useFusionOrbInteractions({
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onRelease);
       window.addEventListener('pointercancel', onRelease);
+      window.addEventListener('blur', cleanup);
     },
     [scheduleSuppressReset],
   );
