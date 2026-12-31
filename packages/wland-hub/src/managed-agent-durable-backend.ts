@@ -127,6 +127,42 @@ function toDriverProviderConfig(
   };
 }
 
+export function createSidecarPersistenceQueue(isClosed: () => boolean): {
+  queues: Map<string, Promise<void>>;
+  enqueue: (sessionId: string, task: () => void) => Promise<void>;
+} {
+  const sidecarPersistQueues = new Map<string, Promise<void>>();
+
+  const enqueueSidecarPersistence = (
+    sessionId: string,
+    task: () => void,
+  ): Promise<void> => {
+    const prev = sidecarPersistQueues.get(sessionId) ?? Promise.resolve();
+    const next = prev
+      .catch(() => undefined)
+      .then(() => {
+        if (isClosed()) return;
+        task();
+      });
+    const settled = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    sidecarPersistQueues.set(sessionId, settled);
+    void settled.finally(() => {
+      if (sidecarPersistQueues.get(sessionId) === settled) {
+        sidecarPersistQueues.delete(sessionId);
+      }
+    });
+    return next;
+  };
+
+  return {
+    queues: sidecarPersistQueues,
+    enqueue: enqueueSidecarPersistence,
+  };
+}
+
 /**
  * Production SQLite WAL + `libfx@0.0.20` (`SqliteDurableWorld` + `ManagedSessionStore` + `ManagedFxDriver`)
  * backend for `ManagedAgentHost`.
@@ -1158,27 +1194,8 @@ export function createDurableManagedAgentBackend(
   };
 
   let storeClosed = false;
-  const sidecarPersistQueues = new Map<string, Promise<void>>();
-
-  const enqueueSidecarPersistence = (
-    sessionId: string,
-    task: () => void,
-  ): Promise<void> => {
-    const prev = sidecarPersistQueues.get(sessionId) ?? Promise.resolve();
-    const next = prev
-      .catch(() => undefined)
-      .then(() => {
-        if (storeClosed) return;
-        task();
-      });
-    sidecarPersistQueues.set(sessionId, next);
-    void next.finally(() => {
-      if (sidecarPersistQueues.get(sessionId) === next) {
-        sidecarPersistQueues.delete(sessionId);
-      }
-    });
-    return next;
-  };
+  const { queues: sidecarPersistQueues, enqueue: enqueueSidecarPersistence } =
+    createSidecarPersistenceQueue(() => storeClosed);
 
   const duplexSidecar = new ManagedDuplexSidecar({
     fetchImpl: options.fetchImpl,
