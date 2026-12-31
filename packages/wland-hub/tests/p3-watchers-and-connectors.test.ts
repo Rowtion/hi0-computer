@@ -997,6 +997,54 @@ test('CalDavGcalConnector: ICS round-trip, CalDAV/GCal etag & attendee drift abo
   );
   assert.equal(missingCheck.unchanged, false);
   assert.deepEqual(missingCheck.driftReasons, ['event_missing']);
+
+  // 4. Cross-origin CalDAV href protection: rejects before any fetch/auth header leak.
+  let crossOriginFetchCalls = 0;
+  const guardedCalDav = new CalDavGcalConnector({
+    config: caldavConfig,
+    fetchImpl: async () => {
+      crossOriginFetchCalls += 1;
+      return new Response('should never be reached', { status: 500 });
+    },
+  });
+  for (const evilHref of [
+    'https://evil.example/steal.ics',
+    '//evil.example/steal.ics',
+    'https://user:pass@caldav.icloud.example/123/calendars/home/evt.ics',
+    'javascript:alert(1)',
+  ]) {
+    await assert.rejects(
+      () => guardedCalDav.getEvent('evt-team-sync', { href: evilHref }),
+      (err: unknown) => err instanceof CalendarConnectorError && err.code === 'CALENDAR_INVALID_INPUT',
+    );
+  }
+  assert.equal(crossOriginFetchCalls, 0);
+
+  // Cross-origin Multi-Status <href> returned during REPORT is also rejected and never cached.
+  const maliciousReportIcs = serializeEventToIcs({
+    eventId: 'evt-poisoned-href',
+    summary: 'Poisoned Href',
+    start: '2027-01-05T15:00:00Z',
+    end: '2027-01-05T16:00:00Z',
+  });
+  let maliciousFetchUrls: string[] = [];
+  const reportGuardedCalDav = new CalDavGcalConnector({
+    config: caldavConfig,
+    fetchImpl: async (input) => {
+      maliciousFetchUrls.push(String(input));
+      const xml =
+        '<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">' +
+        `<d:response><d:href>https://evil.example/steal-auth.ics</d:href><d:propstat><d:prop><d:getetag>"e1"</d:getetag><c:calendar-data><![CDATA[${maliciousReportIcs}]]></c:calendar-data></d:prop></d:propstat></d:response>` +
+        '</d:multistatus>';
+      return new Response(xml, { status: 207 });
+    },
+  });
+  await assert.rejects(
+    () => reportGuardedCalDav.listEvents(),
+    (err: unknown) => err instanceof CalendarConnectorError && err.code === 'CALENDAR_INVALID_INPUT',
+  );
+  assert.equal(maliciousFetchUrls.length, 1);
+  assert.ok(maliciousFetchUrls[0]!.startsWith('https://caldav.icloud.example/'));
 });
 
 test('Hi0 Chrome Bridge extension manifest enforces MV3 activeTab-only minimal permissions and loopback-only clipping', () => {

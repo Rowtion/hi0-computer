@@ -421,11 +421,32 @@ export class CalDavGcalConnector {
     }
   }
 
-  private resolveCalDavEventUrl(eventId: string, href?: string): string {
+  private resolveSafeCalDavHref(rawHref: string): string {
     if (this.config.provider !== 'caldav') throw new CalendarConnectorError('CALENDAR_INVALID_INPUT', 'Expected CalDAV provider');
     const base = new URL(this.config.calendarUrl.endsWith('/') ? this.config.calendarUrl : `${this.config.calendarUrl}/`);
+    let resolved: URL;
+    try {
+      resolved = new URL(rawHref, base);
+    } catch {
+      throw new CalendarConnectorError('CALENDAR_INVALID_INPUT', 'Invalid CalDAV event href');
+    }
+    if (
+      (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') ||
+      resolved.origin !== base.origin ||
+      resolved.username ||
+      resolved.password
+    ) {
+      throw new CalendarConnectorError(
+        'CALENDAR_INVALID_INPUT',
+        `Cross-origin or credential-bearing CalDAV href blocked ('${resolved.origin}' !== '${base.origin}')`,
+      );
+    }
+    return resolved.toString();
+  }
+
+  private resolveCalDavEventUrl(eventId: string, href?: string): string {
     const knownHref = href ?? this.eventHrefCache.get(eventId);
-    return new URL(knownHref ?? `${encodeURIComponent(eventId)}.ics`, base).toString();
+    return this.resolveSafeCalDavHref(knownHref ?? `${encodeURIComponent(eventId)}.ics`);
   }
 
   private parseGoogleEvent(raw: Record<string, unknown>): CalendarEventSnapshot {
@@ -458,7 +479,10 @@ export class CalDavGcalConnector {
     if (!res.ok && res.status !== 207) {
       throw new CalendarConnectorError('CALENDAR_HTTP_ERROR', `CalDAV PROPFIND failed (${res.status})`, { statusCode: res.status });
     }
-    return parseCalDavMultiStatus(await res.text()).map(({ href, etag }) => ({ href, etag }));
+    return parseCalDavMultiStatus(await res.text()).map(({ href, etag }) => ({
+      href: href ? this.resolveSafeCalDavHref(href) : '',
+      etag,
+    }));
   }
 
   async listEvents(options: { timeMin?: string; timeMax?: string } = {}): Promise<CalendarEventSnapshot[]> {
@@ -480,8 +504,9 @@ export class CalDavGcalConnector {
       const events: CalendarEventSnapshot[] = [];
       for (const entry of parseCalDavMultiStatus(await res.text())) {
         if (!entry.calendarData) continue;
-        for (const ev of parseIcsEvents(entry.calendarData, { etag: entry.etag, href: entry.href })) {
-          if (entry.href) this.eventHrefCache.set(ev.eventId, entry.href);
+        const safeHref = entry.href ? this.resolveSafeCalDavHref(entry.href) : undefined;
+        for (const ev of parseIcsEvents(entry.calendarData, { etag: entry.etag, href: safeHref })) {
+          if (safeHref) this.eventHrefCache.set(ev.eventId, safeHref);
           events.push(ev);
         }
       }
@@ -507,9 +532,9 @@ export class CalDavGcalConnector {
       const res = await this.request(url, { method: 'GET' });
       if (res.status === 404) return null;
       if (!res.ok) throw new CalendarConnectorError('CALENDAR_HTTP_ERROR', `CalDAV GET failed (${res.status})`, { statusCode: res.status });
-      const events = parseIcsEvents(await res.text(), { etag: normalizeEtag(res.headers.get('etag')), href: options.href ?? url });
+      const events = parseIcsEvents(await res.text(), { etag: normalizeEtag(res.headers.get('etag')), href: url });
       const found = events.find((ev) => ev.eventId === eventId) ?? events[0] ?? null;
-      if (found?.href) this.eventHrefCache.set(found.eventId, found.href);
+      if (found?.href) this.eventHrefCache.set(found.eventId, url);
       return found;
     }
     const base = this.config.apiBaseUrl ?? GOOGLE_CALENDAR_API_BASE;
