@@ -1,19 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createSign, randomBytes, timingSafeEqual } from 'node:crypto';
-import {
-  chmodSync,
-  closeSync,
-  constants as fsConstants,
-  fstatSync,
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { redactSecretText } from '../redaction.js';
@@ -32,6 +19,10 @@ import {
   type GitHubConnectorPublicStatus,
   type HostConnectorVault,
 } from './connector-vault.js';
+import {
+  stageIsolatedBareGitDir,
+  validateWorkspaceGitDirectory,
+} from './git-push-staging.js';
 
 const DEFAULT_GITHUB_API_BASE = 'https://api.github.com';
 const DEFAULT_GITHUB_WEB_BASE = 'https://github.com';
@@ -1509,48 +1500,7 @@ export class GitHubAppConnector {
 
     // Security Gate (P0): Verify `hostRepoDir` and `hostRepoDir/.git` are real directories inside `wsRoot`
     // (rejecting `.git` symlinks, plain `gitdir: /outside/...` redirect files, `.git/commondir` escapes, or `.git/config` symlinks).
-    const repoDirStat = lstatSync(hostRepoDir, { throwIfNoEntry: false });
-    if (!repoDirStat || repoDirStat.isSymbolicLink() || !repoDirStat.isDirectory()) {
-      throw new ConnectorHttpError(
-        'UNSAFE_GIT_DIRECTORY',
-        403,
-        'Refusing git push: target repository path must be a real directory inside /workspace.',
-      );
-    }
-    const dotGitStat = lstatSync(dotGitPath, { throwIfNoEntry: false });
-    if (!dotGitStat || dotGitStat.isSymbolicLink() || !dotGitStat.isDirectory()) {
-      throw new ConnectorHttpError(
-        'UNSAFE_GIT_DIRECTORY',
-        403,
-        'Refusing git push: repository .git must be a real directory inside /workspace (symlinks and gitdir redirect files are forbidden).',
-      );
-    }
-    const commonDirStat = lstatSync(join(dotGitPath, 'commondir'), { throwIfNoEntry: false });
-    if (commonDirStat) {
-      throw new ConnectorHttpError(
-        'UNSAFE_GIT_DIRECTORY',
-        403,
-        'Refusing git push: .git/commondir redirects are forbidden inside untrusted workspaces.',
-      );
-    }
-    const alternatesStat = lstatSync(join(dotGitPath, 'objects', 'info', 'alternates'), {
-      throwIfNoEntry: false,
-    });
-    if (alternatesStat) {
-      throw new ConnectorHttpError(
-        'UNSAFE_GIT_DIRECTORY',
-        403,
-        'Refusing git push: .git/objects/info/alternates redirects are forbidden inside untrusted workspaces.',
-      );
-    }
-    const gitConfigStat = lstatSync(join(dotGitPath, 'config'), { throwIfNoEntry: false });
-    if (gitConfigStat && gitConfigStat.isSymbolicLink()) {
-      throw new ConnectorHttpError(
-        'UNSAFE_GIT_DIRECTORY',
-        403,
-        'Refusing git push: .git/config must not be a symbolic link.',
-      );
-    }
+    await validateWorkspaceGitDirectory(hostRepoDir, dotGitPath);
 
     const author = this.getBotGitAuthor();
     if (!author) {
@@ -1561,13 +1511,22 @@ export class GitHubAppConnector {
       );
     }
 
-    const { token } = await this.mintInstallationToken(fullName);
+    const { token } = await this.mintInstallationToken(fullName, { signal: input.signal });
+    if (input.signal?.aborted) {
+      const reason = input.signal.reason;
+      if (reason instanceof Error) {
+        throw reason;
+      }
+      const abortErr = new Error('Git push aborted.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
     const remoteUrl = `${this.gitRemoteBase}/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}.git`;
 
-    const askPassDir = mkdtempSync(join(tmpdir(), 'hi0-git-askpass-'));
+    const askPassDir = await mkdtemp(join(tmpdir(), 'hi0-git-askpass-'));
     try {
       if (process.platform !== 'win32') {
-        chmodSync(askPassDir, 0o700);
+        await chmod(askPassDir, 0o700);
       }
 
       // Security Gate (P0-2): Stage a host-private bare mirror of ONLY refs/HEAD/objects
@@ -1575,135 +1534,27 @@ export class GitHubAppConnector {
       // minimal `config`. Host `git` NEVER reads `/workspace/.git/config` or `/workspace/.git/hooks`,
       // neutralizing URL-scoped `[credential "..."] helper = !...`, `url.*.pushInsteadOf`, and `http.*.proxy`.
       const stagedGitDir = join(askPassDir, 'repo.git');
-      mkdirSync(stagedGitDir, { recursive: true, mode: 0o700 });
-      const MAX_STAGED_FILES = 50_000;
-      const MAX_STAGED_BYTES = 256 * 1024 * 1024;
-      let stagedFiles = 0;
-      let stagedBytes = 0;
-
-      const copySafeFileNoFollow = (srcFile: string, dstFile: string): void => {
-        const noFollowFlag =
-          typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
-        let fd: number;
-        try {
-          fd = openSync(srcFile, fsConstants.O_RDONLY | noFollowFlag);
-        } catch (err) {
-          const code = (err as NodeJS.ErrnoException)?.code;
-          if (code === 'ELOOP') {
-            throw new ConnectorHttpError(
-              'UNSAFE_GIT_DIRECTORY',
-              403,
-              'Refusing git push: symlink detected inside repository .git metadata.',
-            );
-          }
-          throw err;
-        }
-        try {
-          const st = fstatSync(fd);
-          if (!st.isFile()) {
-            throw new ConnectorHttpError(
-              'UNSAFE_GIT_DIRECTORY',
-              403,
-              'Refusing git push: non-regular file detected inside repository .git metadata.',
-            );
-          }
-          stagedFiles += 1;
-          stagedBytes += st.size;
-          if (stagedFiles > MAX_STAGED_FILES || stagedBytes > MAX_STAGED_BYTES) {
-            throw new ConnectorHttpError(
-              'UNSAFE_GIT_DIRECTORY',
-              413,
-              'Refusing git push: repository .git metadata exceeds safe host staging limit.',
-            );
-          }
-          const buf = readFileSync(fd);
-          writeFileSync(dstFile, buf, { mode: 0o600 });
-        } finally {
-          closeSync(fd);
-        }
-      };
-
-      const copySafeTreeNoFollow = (srcDir: string, dstDir: string, depth = 0): void => {
-        if (depth > 16) {
-          throw new ConnectorHttpError(
-            'UNSAFE_GIT_DIRECTORY',
-            403,
-            'Refusing git push: excessive nesting inside repository .git directory.',
-          );
-        }
-        const st = lstatSync(srcDir, { throwIfNoEntry: false });
-        if (!st) return;
-        if (st.isSymbolicLink() || !st.isDirectory()) {
-          throw new ConnectorHttpError(
-            'UNSAFE_GIT_DIRECTORY',
-            403,
-            'Refusing git push: symlink or invalid entry detected inside repository .git directory.',
-          );
-        }
-        mkdirSync(dstDir, { recursive: true, mode: 0o700 });
-        for (const entry of readdirSync(srcDir)) {
-          if (entry === 'alternates' && srcDir.endsWith(join('objects', 'info'))) {
-            throw new ConnectorHttpError(
-              'UNSAFE_GIT_DIRECTORY',
-              403,
-              'Refusing git push: .git/objects/info/alternates redirects are forbidden.',
-            );
-          }
-          const childSrc = join(srcDir, entry);
-          const childDst = join(dstDir, entry);
-          const childStat = lstatSync(childSrc, { throwIfNoEntry: false });
-          if (!childStat) continue;
-          if (childStat.isSymbolicLink()) {
-            throw new ConnectorHttpError(
-              'UNSAFE_GIT_DIRECTORY',
-              403,
-              'Refusing git push: symlink detected inside repository .git directory.',
-            );
-          }
-          if (childStat.isDirectory()) {
-            copySafeTreeNoFollow(childSrc, childDst, depth + 1);
-          } else if (childStat.isFile()) {
-            copySafeFileNoFollow(childSrc, childDst);
-          }
-        }
-      };
-
-      for (const topFile of ['HEAD', 'packed-refs']) {
-        const src = join(dotGitPath, topFile);
-        const st = lstatSync(src, { throwIfNoEntry: false });
-        if (!st) continue;
-        if (st.isSymbolicLink() || !st.isFile()) {
-          throw new ConnectorHttpError(
-            'UNSAFE_GIT_DIRECTORY',
-            403,
-            `Refusing git push: invalid .git/${topFile} entry.`,
-          );
-        }
-        copySafeFileNoFollow(src, join(stagedGitDir, topFile));
-      }
-      copySafeTreeNoFollow(join(dotGitPath, 'refs'), join(stagedGitDir, 'refs'));
-      copySafeTreeNoFollow(join(dotGitPath, 'objects'), join(stagedGitDir, 'objects'));
-      writeFileSync(
-        join(stagedGitDir, 'config'),
-        '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n',
-        { mode: 0o600 },
-      );
+      await stageIsolatedBareGitDir({
+        dotGitPath,
+        stagedGitDir,
+        signal: input.signal,
+      });
 
       const isWin = process.platform === 'win32';
       const askPassScript = join(askPassDir, isWin ? 'askpass.cmd' : 'askpass.sh');
       if (isWin) {
-        writeFileSync(
+        await writeFile(
           askPassScript,
           '@echo off\r\nif "%~1"=="Username" (echo x-access-token) else (echo %HI0_GIT_EPHEMERAL_TOKEN%)\r\n',
           { mode: 0o700 },
         );
       } else {
-        writeFileSync(
+        await writeFile(
           askPassScript,
           '#!/bin/sh\ncase "$1" in\n  *Username*|*username*) printf "%s\\n" "x-access-token" ;;\n  *) printf "%s\\n" "$HI0_GIT_EPHEMERAL_TOKEN" ;;\nesac\n',
           { mode: 0o700 },
         );
-        chmodSync(askPassScript, 0o700);
+        await chmod(askPassScript, 0o700);
       }
 
       const allowLoopbackHttp =
@@ -1784,7 +1635,7 @@ export class GitHubAppConnector {
       };
     } finally {
       try {
-        rmSync(askPassDir, { recursive: true, force: true });
+        await rm(askPassDir, { recursive: true, force: true });
       } catch {
         // Ignore temp cleanup failure
       }
