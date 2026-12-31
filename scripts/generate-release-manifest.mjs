@@ -11,7 +11,7 @@
  * resulting signature before writing/completing.
  */
 
-import { createHash, createPrivateKey, createPublicKey } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -47,32 +47,6 @@ async function loadUpdateSignatureModule() {
 
 function sha256File(filePath) {
   return createHash('sha256').update(readFileSync(filePath)).digest('hex');
-}
-
-function normalizePrivateKeyInput(raw) {
-  const trimmed = String(raw || '').trim();
-  if (!trimmed) return '';
-  if (trimmed.includes('BEGIN PRIVATE KEY') && trimmed.includes('\\n')) {
-    return trimmed.replace(/\\n/g, '\n');
-  }
-  return trimmed;
-}
-
-function normalizePublicKeyInput(raw) {
-  const trimmed = String(raw || '').trim();
-  if (!trimmed) return '';
-  if (trimmed.includes('BEGIN PUBLIC KEY') && trimmed.includes('\\n')) {
-    return trimmed.replace(/\\n/g, '\n');
-  }
-  return trimmed;
-}
-
-function derivePublicKeyPem(privateKeyInput) {
-  const trimmed = normalizePrivateKeyInput(privateKeyInput);
-  const keyObj = trimmed.includes('BEGIN PRIVATE KEY')
-    ? createPrivateKey({ key: trimmed, format: 'pem', type: 'pkcs8' })
-    : createPrivateKey({ key: Buffer.from(trimmed, 'base64'), format: 'der', type: 'pkcs8' });
-  return createPublicKey(keyObj).export({ format: 'pem', type: 'spki' }).toString();
 }
 
 export function resolvePlatformKeyForAsset(fileName, version) {
@@ -170,18 +144,37 @@ export async function generateReleaseArtifacts(options) {
   };
 
   const requireSignature = Boolean(options.requireSignature);
-  const privateKey = normalizePrivateKeyInput(options.privateKey);
-  const configuredPublicKey = normalizePublicKeyInput(options.publicKey);
+  const privateKey = String(options.privateKey || '').trim();
   let signed = false;
 
   if (privateKey) {
-    const { signReleaseManifest, verifyReleaseManifestSignature } = await loadUpdateSignatureModule();
+    const {
+      deriveEd25519PublicKeyPem,
+      normalizePublicKeyList,
+      signReleaseManifest,
+      verifyReleaseManifestSignature,
+    } = await loadUpdateSignatureModule();
     manifest = signReleaseManifest(manifest, privateKey);
-    const verifyKey = configuredPublicKey || derivePublicKeyPem(privateKey);
-    const verification = verifyReleaseManifestSignature(manifest, verifyKey);
-    if (!verification.valid) {
+    const configuredPublicKeys = normalizePublicKeyList(options.publicKey);
+    const verifyKeys =
+      configuredPublicKeys.length > 0
+        ? configuredPublicKeys
+        : [deriveEd25519PublicKeyPem(privateKey)];
+    let verified = false;
+    let lastReason = 'unknown error';
+    for (const verifyKey of verifyKeys) {
+      const verification = verifyReleaseManifestSignature(manifest, verifyKey);
+      if (verification.valid) {
+        verified = true;
+        break;
+      }
+      if (verification.reason) {
+        lastReason = verification.reason;
+      }
+    }
+    if (!verified) {
       throw new Error(
-        `Generated latest.json failed Ed25519 signature verification: ${verification.reason || 'unknown error'}`,
+        `Generated latest.json failed Ed25519 signature verification: ${lastReason}`,
       );
     }
     signed = true;

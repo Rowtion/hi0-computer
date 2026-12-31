@@ -8,72 +8,43 @@
  * production signing key(s) in `DEFAULT_UPDATE_PUBLIC_KEYS`.
  */
 
-import { createPublicKey } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const pkgRoot = resolve(__dirname, '..');
 
-function parseUpdatePublicKeyList(rawInput) {
-  if (typeof rawInput !== 'string') return [];
-  const trimmed = rawInput.trim();
-  if (!trimmed) return [];
-  const normalized = trimmed.includes('BEGIN PUBLIC KEY') && trimmed.includes('\\n')
-    ? trimmed.replace(/\\n/g, '\n')
-    : trimmed;
-  const out = [];
-  const pemRe = /-----BEGIN PUBLIC KEY-----[\s\S]*?-----END PUBLIC KEY-----/g;
-  let matchedPem = false;
-  let m;
-  while ((m = pemRe.exec(normalized)) !== null) {
-    matchedPem = true;
-    out.push(m[0].trim());
-  }
-  const remainder = matchedPem ? normalized.replace(pemRe, '') : normalized;
-  for (const part of remainder.split(',')) {
-    const key = part.trim();
-    if (key) out.push(key);
-  }
-  return Array.from(new Set(out));
-}
-
-function validateEd25519PublicKey(keyInput) {
-  const trimmed = String(keyInput || '').trim();
-  if (!trimmed) {
-    throw new Error('Empty Ed25519 public key');
-  }
-  let keyObj;
-  if (trimmed.includes('BEGIN PUBLIC KEY')) {
-    const pem = trimmed.includes('\\n') ? trimmed.replace(/\\n/g, '\n') : trimmed;
-    keyObj = createPublicKey({ key: pem, format: 'pem', type: 'spki' });
-  } else {
-    const derOrRaw = Buffer.from(trimmed, 'base64');
-    if (derOrRaw.length === 0) {
-      throw new Error('Invalid base64 Ed25519 public key');
+async function loadUpdateSignatureModule() {
+  const distPath = join(pkgRoot, 'dist', 'update-signature.js');
+  const srcPath = join(pkgRoot, 'src', 'update-signature.ts');
+  const candidates = existsSync(distPath) ? [distPath, srcPath] : [srcPath, distPath];
+  let lastErr;
+  for (const candidate of candidates) {
+    if (!existsSync(candidate)) continue;
+    try {
+      return await import(pathToFileURL(candidate).href);
+    } catch (err) {
+      lastErr = err;
     }
-    const spki =
-      derOrRaw.length === 32 ? Buffer.concat([ED25519_SPKI_PREFIX, derOrRaw]) : derOrRaw;
-    keyObj = createPublicKey({ key: spki, format: 'der', type: 'spki' });
   }
-  if (keyObj.asymmetricKeyType !== 'ed25519') {
-    throw new Error(
-      `Expected Ed25519 public key, received ${keyObj.asymmetricKeyType ?? 'unknown'}`,
-    );
-  }
+  throw new Error(
+    `Unable to load @hi0/wland-hub update-signature module. Build @hi0/wland-hub or run with 'node --import tsx'.` +
+      (lastErr ? ` (${lastErr instanceof Error ? lastErr.message : String(lastErr)})` : ''),
+  );
 }
+
+const { normalizePublicKeyList, parseEd25519PublicKey } = await loadUpdateSignatureModule();
 
 export function writePinnedUpdateKeys(options = {}) {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const pkgRoot = resolve(here, '..');
   const outFile = resolve(options.outFile ?? join(pkgRoot, 'dist', 'pinned-update-keys.json'));
   const rawInput =
     options.rawPublicKey !== undefined ? options.rawPublicKey : process.env.HI0_UPDATE_PUBLIC_KEY;
   const requireKey = Boolean(options.requireKey);
 
-  const keys = parseUpdatePublicKeyList(rawInput);
+  const keys = normalizePublicKeyList(rawInput);
   for (const key of keys) {
-    validateEd25519PublicKey(key);
+    parseEd25519PublicKey(key);
   }
   if (requireKey && keys.length === 0) {
     throw new Error(

@@ -72,26 +72,98 @@ export function generateUpdateSigningKeyPair(): GeneratedUpdateSigningKeyPair {
   };
 }
 
-function parseEd25519PublicKey(input: string): KeyObject {
-  const trimmed = input.trim();
-  if (trimmed.includes('BEGIN PUBLIC KEY')) {
-    const normalizedPem = trimmed.includes('\\n') ? trimmed.replace(/\\n/g, '\n') : trimmed;
-    return createPublicKey({ key: normalizedPem, format: 'pem', type: 'spki' });
+/**
+ * Normalize single or multiple Ed25519 public key inputs (PEM blocks with real or
+ * escaped `\n` newlines, or comma-separated base64 raw/SPKI keys) into a
+ * deduplicated list of non-empty key strings.
+ */
+export function normalizePublicKeyList(
+  input: string | readonly string[] | null | undefined,
+): string[] {
+  if (!input) return [];
+  const rawList = typeof input === 'string' ? [input] : input;
+  const out: string[] = [];
+  for (const entry of rawList) {
+    if (typeof entry !== 'string') continue;
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    const normalized =
+      trimmed.includes('BEGIN PUBLIC KEY') && trimmed.includes('\\n')
+        ? trimmed.replace(/\\n/g, '\n')
+        : trimmed;
+    const pemRe = /-----BEGIN PUBLIC KEY-----[\s\S]*?-----END PUBLIC KEY-----/g;
+    let matchedPem = false;
+    let m: RegExpExecArray | null;
+    while ((m = pemRe.exec(normalized)) !== null) {
+      matchedPem = true;
+      out.push(m[0].trim());
+    }
+    const remainder = matchedPem ? normalized.replace(pemRe, '') : normalized;
+    for (const part of remainder.split(',')) {
+      const key = part.trim();
+      if (key) out.push(key);
+    }
   }
-  const derOrRaw = Buffer.from(trimmed, 'base64');
-  const spki =
-    derOrRaw.length === 32 ? Buffer.concat([ED25519_SPKI_PREFIX, derOrRaw]) : derOrRaw;
-  return createPublicKey({ key: spki, format: 'der', type: 'spki' });
+  return Array.from(new Set(out));
 }
 
-function parseEd25519PrivateKey(input: string): KeyObject {
-  const trimmed = input.trim();
+export function parseEd25519PublicKey(input: string): KeyObject {
+  const trimmed = String(input ?? '').trim();
+  if (!trimmed) {
+    throw new Error('Empty Ed25519 public key');
+  }
+  let keyObj: KeyObject;
+  if (trimmed.includes('BEGIN PUBLIC KEY')) {
+    const normalizedPem = trimmed.includes('\\n') ? trimmed.replace(/\\n/g, '\n') : trimmed;
+    keyObj = createPublicKey({ key: normalizedPem, format: 'pem', type: 'spki' });
+  } else {
+    const derOrRaw = Buffer.from(trimmed, 'base64');
+    if (derOrRaw.length === 0) {
+      throw new Error('Invalid base64 Ed25519 public key');
+    }
+    const spki =
+      derOrRaw.length === 32 ? Buffer.concat([ED25519_SPKI_PREFIX, derOrRaw]) : derOrRaw;
+    keyObj = createPublicKey({ key: spki, format: 'der', type: 'spki' });
+  }
+  if (keyObj.asymmetricKeyType !== 'ed25519') {
+    throw new Error(
+      `Expected Ed25519 public key, received ${keyObj.asymmetricKeyType ?? 'unknown'}`,
+    );
+  }
+  return keyObj;
+}
+
+export function parseEd25519PrivateKey(input: string): KeyObject {
+  const trimmed = String(input ?? '').trim();
+  if (!trimmed) {
+    throw new Error('Empty Ed25519 private key');
+  }
+  let keyObj: KeyObject;
   if (trimmed.includes('BEGIN PRIVATE KEY')) {
     const normalizedPem = trimmed.includes('\\n') ? trimmed.replace(/\\n/g, '\n') : trimmed;
-    return createPrivateKey({ key: normalizedPem, format: 'pem', type: 'pkcs8' });
+    keyObj = createPrivateKey({ key: normalizedPem, format: 'pem', type: 'pkcs8' });
+  } else {
+    const der = Buffer.from(trimmed, 'base64');
+    if (der.length === 0) {
+      throw new Error('Invalid base64 Ed25519 private key');
+    }
+    keyObj = createPrivateKey({ key: der, format: 'der', type: 'pkcs8' });
   }
-  const der = Buffer.from(trimmed, 'base64');
-  return createPrivateKey({ key: der, format: 'der', type: 'pkcs8' });
+  if (keyObj.asymmetricKeyType !== 'ed25519') {
+    throw new Error(
+      `Expected Ed25519 private key, received ${keyObj.asymmetricKeyType ?? 'unknown'}`,
+    );
+  }
+  return keyObj;
+}
+
+/**
+ * Derive a SPKI PEM-encoded Ed25519 public key from a PKCS#8 Ed25519 private key
+ * (PEM, escaped-newline PEM, or base64 DER).
+ */
+export function deriveEd25519PublicKeyPem(privateKeyInput: string): string {
+  const keyObj = parseEd25519PrivateKey(privateKeyInput);
+  return createPublicKey(keyObj).export({ format: 'pem', type: 'spki' }).toString();
 }
 
 /**
@@ -103,9 +175,6 @@ export function signReleaseManifest<T extends Record<string, unknown>>(
   privateKeyInput: string,
 ): T & { signatureAlg: 'ed25519'; signature: string } {
   const keyObj = parseEd25519PrivateKey(privateKeyInput);
-  if (keyObj.asymmetricKeyType !== 'ed25519') {
-    throw new Error(`Expected Ed25519 private key, received ${keyObj.asymmetricKeyType ?? 'unknown'}`);
-  }
   const payload = Buffer.from(canonicalizeReleaseManifest(manifest), 'utf8');
   const sig = sign(null, payload, keyObj);
   return {
@@ -138,13 +207,13 @@ export function verifyReleaseManifestSignature(
   try {
     keyObj = parseEd25519PublicKey(publicKeyInput);
   } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
     return {
       valid: false,
-      reason: `Invalid Ed25519 public key: ${err instanceof Error ? err.message : String(err)}`,
+      reason: message.startsWith('Expected Ed25519 public key,')
+        ? message
+        : `Invalid Ed25519 public key: ${message}`,
     };
-  }
-  if (keyObj.asymmetricKeyType !== 'ed25519') {
-    return { valid: false, reason: `Expected Ed25519 public key, received ${keyObj.asymmetricKeyType ?? 'unknown'}` };
   }
   const payload = Buffer.from(canonicalizeReleaseManifest(manifest), 'utf8');
   const ok = verify(null, payload, keyObj, sigBuf);

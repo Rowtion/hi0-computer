@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { proxyFetch } from './proxy-fetch.js';
-import { verifyReleaseManifestSignature } from './update-signature.js';
+import { normalizePublicKeyList, verifyReleaseManifestSignature } from './update-signature.js';
 
 const pkg = JSON.parse(
   readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
@@ -35,36 +35,6 @@ function loadBuildPinnedUpdatePublicKeys(): string[] {
   } catch {
     return [];
   }
-}
-
-function normalizePublicKeyList(
-  input: string | readonly string[] | null | undefined,
-): string[] {
-  if (!input) return [];
-  const rawList = typeof input === 'string' ? [input] : input;
-  const out: string[] = [];
-  for (const entry of rawList) {
-    if (typeof entry !== 'string') continue;
-    const trimmed = entry.trim();
-    if (!trimmed) continue;
-    const normalized =
-      trimmed.includes('BEGIN PUBLIC KEY') && trimmed.includes('\\n')
-        ? trimmed.replace(/\\n/g, '\n')
-        : trimmed;
-    const pemRe = /-----BEGIN PUBLIC KEY-----[\s\S]*?-----END PUBLIC KEY-----/g;
-    let matchedPem = false;
-    let m: RegExpExecArray | null;
-    while ((m = pemRe.exec(normalized)) !== null) {
-      matchedPem = true;
-      out.push(m[0].trim());
-    }
-    const remainder = matchedPem ? normalized.replace(pemRe, '') : normalized;
-    for (const part of remainder.split(',')) {
-      const key = part.trim();
-      if (key) out.push(key);
-    }
-  }
-  return Array.from(new Set(out));
 }
 
 /**

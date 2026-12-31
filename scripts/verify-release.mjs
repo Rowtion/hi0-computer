@@ -65,34 +65,6 @@ const MANIFEST_URL =
 const RELEASE_MANIFEST_URL =
   process.env.HI0_RELEASE_MANIFEST_URL || 'https://dl.hi0.dev/releases/latest.json';
 
-function parsePublicKeyList(rawInput) {
-  if (!rawInput) return [];
-  const rawList = typeof rawInput === 'string' ? [rawInput] : rawInput;
-  const out = [];
-  for (const entry of rawList) {
-    if (typeof entry !== 'string') continue;
-    const trimmed = entry.trim();
-    if (!trimmed) continue;
-    const normalized =
-      trimmed.includes('BEGIN PUBLIC KEY') && trimmed.includes('\\n')
-        ? trimmed.replace(/\\n/g, '\n')
-        : trimmed;
-    const pemRe = /-----BEGIN PUBLIC KEY-----[\s\S]*?-----END PUBLIC KEY-----/g;
-    let matchedPem = false;
-    let m;
-    while ((m = pemRe.exec(normalized)) !== null) {
-      matchedPem = true;
-      out.push(m[0].trim());
-    }
-    const remainder = matchedPem ? normalized.replace(pemRe, '') : normalized;
-    for (const part of remainder.split(',')) {
-      const key = part.trim();
-      if (key) out.push(key);
-    }
-  }
-  return Array.from(new Set(out));
-}
-
 async function loadHubUpdateVerificationHelpers() {
   const checkerMod = await import(
     pathToFileURL(join(ROOT, 'packages/wland-hub/dist/update-checker.js')).href
@@ -104,6 +76,7 @@ async function loadHubUpdateVerificationHelpers() {
     defaultPublicKeys: Array.isArray(checkerMod.DEFAULT_UPDATE_PUBLIC_KEYS)
       ? checkerMod.DEFAULT_UPDATE_PUBLIC_KEYS
       : [],
+    normalizePublicKeyList: sigMod.normalizePublicKeyList,
     verifyReleaseManifestSignature: sigMod.verifyReleaseManifestSignature,
   };
 }
@@ -181,12 +154,12 @@ export async function verifyRemoteReleaseManifest({
     `Release manifest at ${manifestUrl} has invalid Ed25519 signature length`,
   );
 
-  const { defaultPublicKeys, verifyReleaseManifestSignature } =
+  const { defaultPublicKeys, normalizePublicKeyList, verifyReleaseManifestSignature } =
     await loadHubUpdateVerificationHelpers();
   const candidateKeys =
     publicKeys !== undefined
-      ? parsePublicKeyList(publicKeys)
-      : parsePublicKeyList([...defaultPublicKeys, process.env.HI0_UPDATE_PUBLIC_KEY || '']);
+      ? normalizePublicKeyList(publicKeys)
+      : normalizePublicKeyList([...defaultPublicKeys, process.env.HI0_UPDATE_PUBLIC_KEY || '']);
 
   let sigSummary = 'ed25519 signature present (no pinned key in local build)';
   if (candidateKeys.length > 0) {
