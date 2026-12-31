@@ -515,7 +515,7 @@
   "companionDrawer.handleAria": "Open Hi0 chat (⌘K / ⌘\\)",
   "companionDrawer.closeAria": "Close chat",
   "companionDrawer.emptyTitle": "Message Hi0 anytime",
-  "companionDrawer.emptyHint": "Send messages here or tap the Spirit Orb below to talk face-to-face — voice and text share one continuous thread.",
+  "companionDrawer.emptyHint": "Send messages here or click the orb to start a voice chat — voice and text share one continuous thread.",
   "companionDrawer.unconfiguredTitle": "Connect a model to start chatting",
   "companionDrawer.unconfiguredHint": "Set up a provider to talk or message Hi0 anytime.",
   "companionDrawer.placeholder": "Message Hi0…",

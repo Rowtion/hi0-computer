@@ -1312,6 +1312,14 @@ html[data-hi0-fusion='orb'] #root {
   overflow: hidden;
 }
 
+.hi0-fusion-chat-column .hi0-im__top-fade {
+  display: none;
+}
+
+.hi0-fusion-chat-column .hi0-im__scroll {
+  padding-top: 20px;
+}
+
 /* Unified macOS Two-Column Settings Window (`/?fusion=settings`) */
 .hi0-fusion-settings {
   position: fixed;

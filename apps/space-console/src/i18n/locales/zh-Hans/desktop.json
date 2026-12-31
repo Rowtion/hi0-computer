@@ -515,7 +515,7 @@
   "companionDrawer.handleAria": "打开 Hi0 对话 (⌘K / ⌘\\)",
   "companionDrawer.closeAria": "收起对话",
   "companionDrawer.emptyTitle": "随时跟 Hi0 聊",
-  "companionDrawer.emptyHint": "在这里发消息，或点击底部灵球面对面说话——语音与文字始终连在同一个长期会话里。",
+  "companionDrawer.emptyHint": "在这里发消息，或点击悬浮球开始语音对话——语音与文字始终连在同一个会话里。",
   "companionDrawer.unconfiguredTitle": "连接模型后开始对话",
   "companionDrawer.unconfiguredHint": "配置好模型服务商即可随时语音或文字吩咐 Hi0。",
   "companionDrawer.placeholder": "给 Hi0 发消息…",
