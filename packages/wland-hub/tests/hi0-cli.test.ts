@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   installHi0Skill,
+  isMainModule,
   makeDefaultCliExecFn,
   parseCliArgs,
   resolveBundledSkillSourceDir,
@@ -1254,5 +1255,62 @@ test('runDoctor and makeDefaultCliExecFn decode UTF-16LE WSL errors (with and wi
     assert.equal(bomlessVm.detail.includes('\u0000'), false);
   } finally {
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('isMainModule matches Windows drive-letter case differences, 8.3 short paths, and symlinks', () => {
+  const moduleUrl = 'file:///C:/Program%20Files/Hi0/runtime/packages/wland-hub/dist/hi0-cli.js';
+  const canonicalPath = 'C:\\Program Files\\Hi0\\runtime\\packages\\wland-hub\\dist\\hi0-cli.js';
+
+  // 1. Windows drive-letter casing mismatch with realpath fallback to resolve
+  assert.equal(
+    isMainModule('c:\\Program Files\\Hi0\\runtime\\packages\\wland-hub\\dist\\hi0-cli.js', moduleUrl, {
+      platform: 'win32',
+      realpathNative: () => {
+        throw new Error('ENOENT');
+      },
+    }),
+    true,
+  );
+
+  // 2. Windows 8.3 short path canonicalized by realpathSync.native
+  const seenTargets: string[] = [];
+  assert.equal(
+    isMainModule('c:\\PROGRA~1\\Hi0\\runtime\\packages\\wland-hub\\dist\\hi0-cli.js', moduleUrl, {
+      platform: 'win32',
+      realpathNative: (target) => {
+        seenTargets.push(target);
+        if (target.toLowerCase().includes('progra~1')) {
+          return canonicalPath;
+        }
+        return target;
+      },
+    }),
+    true,
+  );
+  assert.equal(seenTargets.length, 2);
+
+  // 3. Different entrypoint path or undefined argv1 returns false
+  assert.equal(
+    isMainModule('C:\\Program Files\\Hi0\\runtime\\packages\\wland-hub\\dist\\cli.js', moduleUrl, {
+      platform: 'win32',
+      realpathNative: (target) => target,
+    }),
+    false,
+  );
+  assert.equal(isMainModule(undefined, moduleUrl, { platform: 'win32' }), false);
+
+  // 4. Real filesystem symlink canonicalization via realpathSync.native
+  if (process.platform !== 'win32') {
+    const dir = makeTempHome('hi0-cli-main-');
+    try {
+      const realScript = join(dir, 'hi0-cli.js');
+      const linkScript = join(dir, 'hi0-cli-link.js');
+      writeFileSync(realScript, '// cli\n', 'utf8');
+      symlinkSync(realScript, linkScript);
+      assert.equal(isMainModule(linkScript, `file://${realScript}`), true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });

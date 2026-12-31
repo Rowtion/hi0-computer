@@ -1640,10 +1640,10 @@ test('Windows Inno Setup bounds same-user cleanup with CreateProcessW, separates
   const repoRoot = join(import.meta.dirname, '..', '..', '..');
   const iss = readFileSync(join(repoRoot, 'apps', 'win-installer', 'hi0-setup.iss'), 'utf8');
 
-  // 1. Tri-state delegation result enum and TryRunAsInteractiveUser return type
+  // 1. Five-state delegation result enum and TryRunAsInteractiveUser return type
   assert.match(
     iss,
-    /TInteractiveRunResult\s*=\s*\(\s*SameUser,\s*Delegated,\s*DelegationFailed\s*\);/,
+    /TInteractiveRunResult\s*=\s*\(\s*SameUser,\s*Delegated,\s*DelegationFailed,\s*DelegatedTimedOut,\s*DelegatedFailed\s*\);/,
   );
   const tryRunMatch = iss.match(
     /function\s+TryRunAsInteractiveUser\([^)]*\):\s*TInteractiveRunResult;([\s\S]*?)\r?\nend;/,
@@ -1652,14 +1652,13 @@ test('Windows Inno Setup bounds same-user cleanup with CreateProcessW, separates
   const tryRunBody = tryRunMatch[1];
   assert.match(tryRunBody, /Result\s*:=\s*DelegationFailed;/);
   assert.match(tryRunBody, /if\s+EqualSid\(SelfUser\.SidPtr,\s*ShellUser\.SidPtr\)\s+then[\s\S]*Result\s*:=\s*SameUser;/);
-  assert.match(tryRunBody, /CreateProcessWithTokenW[\s\S]*Result\s*:=\s*Delegated;/);
-  assert.match(tryRunBody, /WaitForSingleObject\(ProcInfo\.hProcess,\s*UNINSTALL_CLI_TIMEOUT_MS\)/);
+  assert.match(tryRunBody, /WaitForSingleObject\(ProcInfo\.hProcess,\s*UNINSTALL_CLI_TIMEOUT_MS\)[\s\S]*WAIT_OBJECT_0[\s\S]*if\s+ExitCode\s*=\s*0\s+then\s+Result\s*:=\s*Delegated/);
   assert.match(tryRunBody, /TerminateProcess\(ProcInfo\.hProcess,\s*1\)/);
 
   // 2. Bounded CreateProcessW helper enforces timeout and terminates stalled child processes
   assert.match(iss, /function\s+CreateProcessW\([\s\S]*external\s+'CreateProcessW@kernel32\.dll\s+stdcall';/);
   const boundedMatch = iss.match(
-    /function\s+RunBoundedProcess\([^)]*\):\s*Boolean;([\s\S]*?)\r?\nend;/,
+    /function\s+RunBoundedProcess\([^)]*\):\s*TBoundedRunResult;([\s\S]*?)\r?\nend;/,
   );
   assert.ok(boundedMatch, 'expected RunBoundedProcess helper');
   const boundedBody = boundedMatch[1];
@@ -1667,14 +1666,14 @@ test('Windows Inno Setup bounds same-user cleanup with CreateProcessW, separates
   assert.match(boundedBody, /WaitForSingleObject\(ProcInfo\.hProcess,\s*TimeoutMs\)/);
   assert.match(boundedBody, /TerminateProcess\(ProcInfo\.hProcess,\s*1\)/);
 
-  // 3. RunUnifiedUninstallCleanup uses tri-state dispatch, never falls back to admin token on DelegationFailed,
-  //    never uses unbounded Exec(ewWaitUntilTerminated), and guards interactive warning with UninstallSilent
+  // 3. RunUnifiedUninstallCleanup uses multi-state dispatch, never falls back to admin token on DelegationFailed,
+  //    never uses unbounded Exec(ewWaitUntilTerminated), and guards interactive warnings with UninstallSilent
   const cleanupMatch = iss.match(/procedure\s+RunUnifiedUninstallCleanup;([\s\S]*?)\r?\nend;/);
   assert.ok(cleanupMatch, 'expected RunUnifiedUninstallCleanup procedure');
   const cleanupBody = cleanupMatch[1];
   assert.doesNotMatch(cleanupBody, /\bExec\s*\(/);
   assert.doesNotMatch(cleanupBody, /ewWaitUntilTerminated/);
-  assert.match(cleanupBody, /RunResult\s*:=\s*TryRunAsInteractiveUser\(NodeExe,\s*Params,\s*WorkDir\);/);
+  assert.match(cleanupBody, /RunResult\s*:=\s*TryRunAsInteractiveUser\(NodeExe,\s*Params,\s*WorkDir,\s*ExitCode\);/);
   assert.match(cleanupBody, /if\s+RunResult\s*=\s*Delegated\s+then\s+Exit;/);
   assert.match(
     cleanupBody,
@@ -1682,12 +1681,13 @@ test('Windows Inno Setup bounds same-user cleanup with CreateProcessW, separates
   );
   assert.match(
     cleanupBody,
-    /RunBoundedProcess\(NodeExe,\s*Params,\s*WorkDir,\s*UNINSTALL_CLI_TIMEOUT_MS,\s*ExitCode\)/,
+    /BoundedResult\s*:=\s*RunBoundedProcess\(NodeExe,\s*Params,\s*WorkDir,\s*UNINSTALL_CLI_TIMEOUT_MS,\s*ExitCode\)/,
   );
 
-  // 4. Bilingual delegation-failure notice includes manual hi0 uninstall --yes command
-  assert.match(iss, /english\.UninstallDelegationFailed=.*hi0 uninstall --yes/);
-  assert.match(iss, /chinesesimplified\.UninstallDelegationFailed=.*hi0 uninstall --yes/);
+  // 4. Bilingual recovery notices use built-in Windows commands and never reference nonexistent hi0 uninstall --yes
+  assert.match(iss, /english\.UninstallDelegationFailed=.*wsl --unregister hi0-computer.*%LOCALAPPDATA%\\Hi0/);
+  assert.match(iss, /chinesesimplified\.UninstallDelegationFailed=.*wsl --unregister hi0-computer.*%LOCALAPPDATA%\\Hi0/);
+  assert.doesNotMatch(iss, /hi0 uninstall --yes/);
 
   // 5. [InstallDelete] and [UninstallDelete] do not rely on elevated {localappdata}\Programs\Hi0;
   //    interactive user's %LOCALAPPDATA%\Programs\Hi0 is removed via GetUserProfileDirectoryW in both install and uninstall

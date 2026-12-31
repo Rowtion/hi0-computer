@@ -7,11 +7,12 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_HI0_HUB_PORT, DEFAULT_HI0_HUB_URL } from '@hi0/protocol';
 import {
@@ -26,6 +27,7 @@ import {
   decodeWslOutput,
   execHostCommand,
   getDefaultBaseDataDir,
+  normalizeComparablePath,
   type VmRuntimeKind,
 } from './platform.js';
 import { OsUserManager } from './users.js';
@@ -1612,11 +1614,24 @@ export async function runCli(
 }
 
 // Run when invoked directly as a CLI entrypoint
-const isMainModule =
-  process.argv[1] &&
-  resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+export function isMainModule(
+  argv1: string | undefined = process.argv[1],
+  moduleUrl: string = import.meta.url,
+  options?: { platform?: NodeJS.Platform; realpathNative?: (target: string) => string },
+): boolean {
+  if (!argv1) return false;
+  const platform = options?.platform ?? process.platform;
+  const realpathNative = options?.realpathNative ?? realpathSync.native;
+  const resolveFn = platform === 'win32' ? win32.resolve : resolve;
+  const canonicalize = (target: string): string => {
+    const resolved = resolveFn(target);
+    try { return realpathNative(resolved); } catch { return resolved; }
+  };
+  const selfPath = fileURLToPath(moduleUrl, { windows: platform === 'win32' });
+  return normalizeComparablePath(canonicalize(argv1), platform) === normalizeComparablePath(canonicalize(selfPath), platform);
+}
 
-if (isMainModule) {
+if (isMainModule()) {
   runCli(process.argv.slice(2))
     .then(({ exitCode, stdout, stderr }) => {
       if (stdout) process.stdout.write(stdout);

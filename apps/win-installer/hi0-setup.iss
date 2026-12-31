@@ -91,8 +91,12 @@ english.LaunchHi0=Launch Hi0 Computer
 chinesesimplified.LaunchHi0=运行 Hi0 Computer
 english.UninstallHi0=Uninstall Hi0 Computer
 chinesesimplified.UninstallHi0=卸载 Hi0 Computer
-english.UninstallDelegationFailed=Hi0 Computer was uninstalled, but user-scoped data (WSL 2 distro and app data) could not be cleaned automatically under the interactive user account.%n%nTo remove leftover user data, sign in to that user account and run:%nhi0 uninstall --yes
-chinesesimplified.UninstallDelegationFailed=Hi0 Computer 已卸载，但无法在交互用户账户下自动清理用户级数据（WSL 2 发行版和应用数据）。%n%n如需清理残留的用户数据，请登录该用户账户并运行：%nhi0 uninstall --yes
+english.UninstallDelegationFailed=Hi0 Computer was uninstalled, but user-scoped data (WSL 2 distro and app data) could not be cleaned automatically under the interactive user account.%n%nTo remove leftover user data, sign in to that user account, open Command Prompt, and run:%nwsl --unregister hi0-computer%nrmdir /s /q "%LOCALAPPDATA%\Hi0"
+chinesesimplified.UninstallDelegationFailed=Hi0 Computer 已卸载，但无法在交互用户账户下自动清理用户级数据（WSL 2 发行版和应用数据）。%n%n如需清理残留的用户数据，请登录该用户账户，打开命令提示符并运行：%nwsl --unregister hi0-computer%nrmdir /s /q "%LOCALAPPDATA%\Hi0"
+english.UninstallCleanupTimedOut=Hi0 Computer was uninstalled, but automatic cleanup of user-scoped data (WSL 2 distro and app data) timed out.%n%nTo remove any leftover user data, open Command Prompt under your user account and run:%nwsl --unregister hi0-computer%nrmdir /s /q "%LOCALAPPDATA%\Hi0"
+chinesesimplified.UninstallCleanupTimedOut=Hi0 Computer 已卸载，但自动清理用户级数据（WSL 2 发行版和应用数据）超时。%n%n如需清理残留的用户数据，请在您的用户账户下打开命令提示符并运行：%nwsl --unregister hi0-computer%nrmdir /s /q "%LOCALAPPDATA%\Hi0"
+english.UninstallCleanupFailed=Hi0 Computer was uninstalled, but automatic cleanup of user-scoped data (WSL 2 distro and app data) did not complete cleanly.%n%nTo remove any leftover user data, open Command Prompt under your user account and run:%nwsl --unregister hi0-computer%nrmdir /s /q "%LOCALAPPDATA%\Hi0"
+chinesesimplified.UninstallCleanupFailed=Hi0 Computer 已卸载，但用户级数据（WSL 2 发行版和应用数据）的自动清理未能顺利完成。%n%n如需清理残留的用户数据，请在您的用户账户下打开命令提示符并运行：%nwsl --unregister hi0-computer%nrmdir /s /q "%LOCALAPPDATA%\Hi0"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:DesktopShortcut}"; GroupDescription: "{cm:AdditionalShortcuts}"; Flags: unchecked
@@ -113,10 +117,9 @@ Name: "{autodesktop}\Hi0 Computer"; Filename: "{app}\Hi0.exe"; WorkingDir: "{app
 
 [Registry]
 Root: HKLM; Subkey: "Software\Hi0Computer"; ValueType: string; ValueName: "InstallDir"; ValueData: "{app}"; Flags: uninsdeletekey
-; Remove legacy pre-Inno uninstall/install registry keys if upgrading from an older install
+; Remove legacy pre-Inno machine-wide uninstall key if upgrading from an older install
+; (legacy per-user keys under Software\...\Hi0Computer are removed from HKEY_USERS\<SID> in [Code])
 Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Uninstall\Hi0Computer"; Flags: deletekey dontcreatekey
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Uninstall\Hi0Computer"; Flags: deletekey dontcreatekey
-Root: HKCU; Subkey: "Software\Hi0Computer"; Flags: deletekey dontcreatekey
 
 [Run]
 ; Inno Setup natively launches postinstall entries de-elevated as the original interactive user
@@ -154,7 +157,16 @@ type
   TInteractiveRunResult = (
     SameUser,
     Delegated,
-    DelegationFailed
+    DelegationFailed,
+    DelegatedTimedOut,
+    DelegatedFailed
+  );
+
+  TBoundedRunResult = (
+    BoundedSucceeded,
+    BoundedLaunchFailed,
+    BoundedTimedOut,
+    BoundedFailed
   );
 
   TTokenUserBuf = record
@@ -217,6 +229,12 @@ function GetTokenInformation(TokenHandle: THandle; TokenInformationClass: DWORD;
   external 'GetTokenInformation@advapi32.dll stdcall';
 function EqualSid(pSid1, pSid2: DWORD): BOOL;
   external 'EqualSid@advapi32.dll stdcall';
+function ConvertSidToStringSidW(Sid: DWORD; var StringSid: DWORD): BOOL;
+  external 'ConvertSidToStringSidW@advapi32.dll stdcall';
+function lstrcpynW(lpString1: String; lpString2: DWORD; iMaxLength: Integer): DWORD;
+  external 'lstrcpynW@kernel32.dll stdcall';
+function LocalFree(hMem: DWORD): DWORD;
+  external 'LocalFree@kernel32.dll stdcall';
 function DuplicateTokenEx(hExistingToken: THandle; dwDesiredAccess: DWORD; lpTokenAttributes: DWORD; ImpersonationLevel: DWORD; TokenType: DWORD; var phNewToken: THandle): BOOL;
   external 'DuplicateTokenEx@advapi32.dll stdcall';
 function CreateEnvironmentBlock(var lpEnvironment: DWORD; hToken: THandle; bInherit: BOOL): BOOL;
@@ -304,14 +322,45 @@ begin
   StartupInfo.hStdError := 0;
 end;
 
-function RunBoundedProcess(const ExePath, Params, WorkDir: String; TimeoutMs: DWORD; var ExitCode: DWORD): Boolean;
+function TryConvertSidToString(SidPtr: DWORD; var SidStr: String): Boolean;
+var
+  RawSidPtr: DWORD;
+  NullPos: Integer;
+begin
+  Result := False;
+  SidStr := '';
+  RawSidPtr := 0;
+  if not ConvertSidToStringSidW(SidPtr, RawSidPtr) then
+    Exit;
+
+  try
+    if RawSidPtr = 0 then
+      Exit;
+    SetLength(SidStr, 256);
+    if lstrcpynW(SidStr, RawSidPtr, Length(SidStr)) = 0 then
+    begin
+      SidStr := '';
+      Exit;
+    end;
+    NullPos := Pos(#0, SidStr);
+    if NullPos > 0 then
+      SidStr := Copy(SidStr, 1, NullPos - 1);
+    SidStr := Trim(SidStr);
+    Result := SidStr <> '';
+  finally
+    if RawSidPtr <> 0 then
+      LocalFree(RawSidPtr);
+  end;
+end;
+
+function RunBoundedProcess(const ExePath, Params, WorkDir: String; TimeoutMs: DWORD; var ExitCode: DWORD): TBoundedRunResult;
 var
   StartupInfo: TStartupInfo;
   ProcInfo: TProcessInformation;
   CmdLine: String;
   WaitRes: DWORD;
 begin
-  Result := False;
+  Result := BoundedLaunchFailed;
   ExitCode := 0;
   ProcInfo.hProcess := 0;
   ProcInfo.hThread := 0;
@@ -338,7 +387,6 @@ begin
       Exit;
     end;
 
-    Result := True;
     WaitRes := WaitForSingleObject(ProcInfo.hProcess, TimeoutMs);
     if WaitRes = WAIT_TIMEOUT then
     begin
@@ -346,16 +394,29 @@ begin
       TerminateProcess(ProcInfo.hProcess, 1);
       WaitForSingleObject(ProcInfo.hProcess, 5000);
       ExitCode := 1;
+      Result := BoundedTimedOut;
     end
     else if WaitRes = WAIT_OBJECT_0 then
     begin
-      if not GetExitCodeProcess(ProcInfo.hProcess, ExitCode) then
-        ExitCode := 0;
+      if GetExitCodeProcess(ProcInfo.hProcess, ExitCode) then
+      begin
+        if ExitCode = 0 then
+          Result := BoundedSucceeded
+        else
+          Result := BoundedFailed;
+      end
+      else
+      begin
+        Log('GetExitCodeProcess failed under current process token (error ' + IntToStr(DLLGetLastError) + ').');
+        ExitCode := 1;
+        Result := BoundedFailed;
+      end;
     end
     else
     begin
       Log('WaitForSingleObject returned unexpected status under current process token: ' + IntToStr(WaitRes));
       ExitCode := 1;
+      Result := BoundedFailed;
     end;
   finally
     if ProcInfo.hThread <> 0 then CloseHandle(ProcInfo.hThread);
@@ -363,7 +424,7 @@ begin
   end;
 end;
 
-function TryRunAsInteractiveUser(const ExePath, Params, WorkDir: String): TInteractiveRunResult;
+function TryRunAsInteractiveUser(const ExePath, Params, WorkDir: String; var ExitCode: DWORD): TInteractiveRunResult;
 var
   ShellWnd: HWND;
   ShellPid: DWORD;
@@ -379,9 +440,9 @@ var
   ProcInfo: TProcessInformation;
   CmdLine: String;
   WaitRes: DWORD;
-  ExitCode: DWORD;
 begin
   Result := DelegationFailed;
+  ExitCode := 0;
   ShellProc := 0;
   ShellToken := 0;
   SelfToken := 0;
@@ -481,26 +542,39 @@ begin
       Exit;
     end;
 
-    Result := Delegated;
     WaitRes := WaitForSingleObject(ProcInfo.hProcess, UNINSTALL_CLI_TIMEOUT_MS);
     if WaitRes = WAIT_TIMEOUT then
     begin
-      Log('Hi0 unified uninstall timed out under interactive user context; terminating child process.');
+      Log('Hi0 unified uninstall timed out under interactive user context after ' + IntToStr(UNINSTALL_CLI_TIMEOUT_MS) + ' ms; terminating child process.');
       TerminateProcess(ProcInfo.hProcess, 1);
       WaitForSingleObject(ProcInfo.hProcess, 5000);
+      ExitCode := 1;
+      Result := DelegatedTimedOut;
     end
     else if WaitRes = WAIT_OBJECT_0 then
     begin
-      ExitCode := 0;
       if GetExitCodeProcess(ProcInfo.hProcess, ExitCode) then
       begin
-        if ExitCode <> 0 then
+        if ExitCode = 0 then
+          Result := Delegated
+        else
+        begin
           Log('Hi0 unified uninstall exited with non-zero code under interactive user context: ' + IntToStr(ExitCode));
+          Result := DelegatedFailed;
+        end;
+      end
+      else
+      begin
+        Log('GetExitCodeProcess failed under interactive user context (error ' + IntToStr(DLLGetLastError) + ').');
+        ExitCode := 1;
+        Result := DelegatedFailed;
       end;
     end
     else
     begin
-      Log('WaitForSingleObject returned unexpected status: ' + IntToStr(WaitRes));
+      Log('WaitForSingleObject returned unexpected status under interactive user context: ' + IntToStr(WaitRes));
+      ExitCode := 1;
+      Result := DelegatedFailed;
     end;
   finally
     if ProcInfo.hThread <> 0 then CloseHandle(ProcInfo.hThread);
@@ -621,6 +695,93 @@ begin
   end;
 end;
 
+procedure RemoveInteractiveUserLegacyRegistryKeys;
+var
+  ShellWnd: HWND;
+  ShellPid: DWORD;
+  ShellProc: THandle;
+  ShellToken: THandle;
+  ShellUser: TTokenUserBuf;
+  RetLen: DWORD;
+  UserSid: String;
+  UninstallSubkey: String;
+  AppSubkey: String;
+begin
+  ShellProc := 0;
+  ShellToken := 0;
+  UserSid := '';
+
+  try
+    ShellWnd := GetShellWindow;
+    if ShellWnd = 0 then
+    begin
+      Log('Warning: No interactive desktop shell window found; skipping legacy HKEY_USERS registry cleanup.');
+      Exit;
+    end;
+
+    ShellPid := 0;
+    GetWindowThreadProcessId(ShellWnd, ShellPid);
+    if ShellPid = 0 then
+    begin
+      Log('Warning: Could not resolve interactive shell PID; skipping legacy HKEY_USERS registry cleanup.');
+      Exit;
+    end;
+
+    ShellProc := OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, ShellPid);
+    if ShellProc = 0 then
+    begin
+      Log('Warning: OpenProcess failed while resolving interactive user SID (error ' + IntToStr(DLLGetLastError) + '); skipping legacy HKEY_USERS registry cleanup.');
+      Exit;
+    end;
+
+    if not OpenProcessToken(ShellProc, TOKEN_QUERY, ShellToken) then
+    begin
+      Log('Warning: OpenProcessToken failed for interactive shell while resolving SID (error ' + IntToStr(DLLGetLastError) + '); skipping legacy HKEY_USERS registry cleanup.');
+      Exit;
+    end;
+
+    RetLen := 0;
+    if not GetTokenInformation(ShellToken, TOKEN_USER_INFO_CLASS, ShellUser, SizeOf(ShellUser), RetLen) then
+    begin
+      Log('Warning: GetTokenInformation(TokenUser) failed while resolving SID (error ' + IntToStr(DLLGetLastError) + '); skipping legacy HKEY_USERS registry cleanup.');
+      Exit;
+    end;
+
+    if not TryConvertSidToString(ShellUser.SidPtr, UserSid) then
+    begin
+      Log('Warning: ConvertSidToStringSidW failed for interactive user (error ' + IntToStr(DLLGetLastError) + '); skipping legacy HKEY_USERS registry cleanup.');
+      Exit;
+    end;
+
+    if not RegKeyExists(HKEY_USERS, UserSid) then
+    begin
+      Log('Warning: Interactive user registry hive HKEY_USERS\' + UserSid + ' is not loaded; skipping legacy registry cleanup.');
+      Exit;
+    end;
+
+    UninstallSubkey := UserSid + '\Software\Microsoft\Windows\CurrentVersion\Uninstall\Hi0Computer';
+    if RegKeyExists(HKEY_USERS, UninstallSubkey) then
+    begin
+      if RegDeleteKeyIncludingSubkeys(HKEY_USERS, UninstallSubkey) then
+        Log('Removed legacy interactive user registry key: HKEY_USERS\' + UninstallSubkey)
+      else
+        Log('Warning: Failed to remove legacy interactive user registry key: HKEY_USERS\' + UninstallSubkey);
+    end;
+
+    AppSubkey := UserSid + '\Software\Hi0Computer';
+    if RegKeyExists(HKEY_USERS, AppSubkey) then
+    begin
+      if RegDeleteKeyIncludingSubkeys(HKEY_USERS, AppSubkey) then
+        Log('Removed legacy interactive user registry key: HKEY_USERS\' + AppSubkey)
+      else
+        Log('Warning: Failed to remove legacy interactive user registry key: HKEY_USERS\' + AppSubkey);
+    end;
+  finally
+    if ShellToken <> 0 then CloseHandle(ShellToken);
+    if ShellProc <> 0 then CloseHandle(ShellProc);
+  end;
+end;
+
 procedure RunUnifiedUninstallCleanup;
 var
   NodeExe: String;
@@ -628,6 +789,7 @@ var
   WorkDir: String;
   Params: String;
   RunResult: TInteractiveRunResult;
+  BoundedResult: TBoundedRunResult;
   ExitCode: DWORD;
 begin
   NodeExe := ExpandConstant('{app}\runtime\node.exe');
@@ -637,32 +799,65 @@ begin
   if (not FileExists(NodeExe)) or (not FileExists(CliScript)) then
   begin
     Log('Skipping Hi0 unified uninstall cleanup because runtime CLI files are missing.');
+    if not UninstallSilent then
+      SuppressibleMsgBox(CustomMessage('UninstallCleanupFailed'), mbError, MB_OK, IDOK);
     Exit;
   end;
 
   Params := '"' + CliScript + '" uninstall --yes --external-uninstall';
 
-  RunResult := TryRunAsInteractiveUser(NodeExe, Params, WorkDir);
+  ExitCode := 0;
+  RunResult := TryRunAsInteractiveUser(NodeExe, Params, WorkDir, ExitCode);
   if RunResult = Delegated then
     Exit;
 
   if RunResult = DelegationFailed then
   begin
-    Log('Delegation to interactive user failed; skipping elevated administrator cleanup. Run "hi0 uninstall --yes" inside the interactive user session to remove leftover WSL 2 distros and user data.');
+    Log('Delegation to interactive user failed; skipping elevated administrator cleanup. Run "wsl --unregister hi0-computer" and remove "%LOCALAPPDATA%\Hi0" inside the interactive user session.');
     if not UninstallSilent then
-      SuppressibleMsgBox(CustomMessage('UninstallDelegationFailed'), mbInformation, MB_OK, IDOK);
+      SuppressibleMsgBox(CustomMessage('UninstallDelegationFailed'), mbError, MB_OK, IDOK);
+    Exit;
+  end;
+
+  if RunResult = DelegatedTimedOut then
+  begin
+    Log('Delegated Hi0 unified uninstall cleanup timed out under interactive user context.');
+    if not UninstallSilent then
+      SuppressibleMsgBox(CustomMessage('UninstallCleanupTimedOut'), mbError, MB_OK, IDOK);
+    Exit;
+  end;
+
+  if RunResult = DelegatedFailed then
+  begin
+    Log('Delegated Hi0 unified uninstall cleanup failed under interactive user context (exit code ' + IntToStr(ExitCode) + ').');
+    if not UninstallSilent then
+      SuppressibleMsgBox(CustomMessage('UninstallCleanupFailed'), mbError, MB_OK, IDOK);
     Exit;
   end;
 
   { RunResult = SameUser }
   ExitCode := 0;
-  if not RunBoundedProcess(NodeExe, Params, WorkDir, UNINSTALL_CLI_TIMEOUT_MS, ExitCode) then
+  BoundedResult := RunBoundedProcess(NodeExe, Params, WorkDir, UNINSTALL_CLI_TIMEOUT_MS, ExitCode);
+  if BoundedResult = BoundedSucceeded then
+    Exit;
+
+  if BoundedResult = BoundedTimedOut then
+  begin
+    Log('Hi0 unified uninstall cleanup timed out under current process token.');
+    if not UninstallSilent then
+      SuppressibleMsgBox(CustomMessage('UninstallCleanupTimedOut'), mbError, MB_OK, IDOK);
+  end
+  else if BoundedResult = BoundedLaunchFailed then
   begin
     Log('Failed to launch Hi0 unified uninstall under current process token.');
+    if not UninstallSilent then
+      SuppressibleMsgBox(CustomMessage('UninstallCleanupFailed'), mbError, MB_OK, IDOK);
   end
-  else if ExitCode <> 0 then
+  else
   begin
     Log('Hi0 unified uninstall exited with non-zero code under current process token: ' + IntToStr(ExitCode));
+    if not UninstallSilent then
+      SuppressibleMsgBox(CustomMessage('UninstallCleanupFailed'), mbError, MB_OK, IDOK);
   end;
 end;
 
@@ -765,6 +960,7 @@ begin
     end;
     StopBundledRuntimeNodeProcesses;
     RemoveInteractiveUserLegacyProgramsDir;
+    RemoveInteractiveUserLegacyRegistryKeys;
   end
   else if CurStep = ssPostInstall then
   begin
@@ -797,5 +993,6 @@ begin
     StopBundledRuntimeNodeProcesses;
     RunUnifiedUninstallCleanup;
     RemoveInteractiveUserLegacyProgramsDir;
+    RemoveInteractiveUserLegacyRegistryKeys;
   end;
 end;
