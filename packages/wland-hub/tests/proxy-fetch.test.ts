@@ -1431,12 +1431,13 @@ test('clearPooledProxyAgents, setRuntimeProxyConfig, and LRU eviction abort in-f
       'setRuntimeProxyConfig must close in-flight CONNECT sockets',
     );
 
-    // 3. LRU eviction (MAX_POOLED_PROXY_AGENTS = 32) aborts oldest agent's in-flight CONNECT
+    // 3. LRU eviction (MAX_POOLED_PROXY_AGENTS = 32) retires oldest busy agent without aborting its in-flight CONNECT
     const fetchLru = createProxyAwareFetch({
       env: { HTTPS_PROXY: proxyUrl },
       connectTimeoutMs: 10_000,
     });
-    const oldestReq = fetchLru('https://origin-0.lru.test:443/first');
+    const oldestCtrl = new AbortController();
+    const oldestReq = fetchLru('https://origin-0.lru.test:443/first', { signal: oldestCtrl.signal });
     await waitForTargetConnect('origin-0.lru.test:443');
 
     const fillerReqs: Array<Promise<Response>> = [];
@@ -1446,16 +1447,24 @@ test('clearPooledProxyAgents, setRuntimeProxyConfig, and LRU eviction abort in-f
         fetchLru(`https://origin-${i}.lru.test:443/fill`, { signal: fillerCtrl.signal }),
       );
     }
+    await waitForTargetConnect('origin-32.lru.test:443');
+    assert.equal(
+      (socketsByTarget.get('origin-0.lru.test:443')?.length ?? 0) > 0,
+      true,
+      'LRU eviction must retire busy oldest agent without aborting its in-flight CONNECT socket',
+    );
 
+    const settledFillers = Promise.allSettled(fillerReqs);
+    clearPooledProxyAgents();
     await assert.rejects(() => oldestReq, Error);
     assert.equal(
       await waitForCondition(() => (socketsByTarget.get('origin-0.lru.test:443')?.length ?? 0) === 0),
       true,
-      'LRU eviction must abort and close oldest pooled agent CONNECT socket',
+      'clearPooledProxyAgents must immediately destroy retiring pooled agent CONNECT socket',
     );
 
     fillerCtrl.abort();
-    await Promise.allSettled(fillerReqs);
+    await settledFillers;
     assert.equal(
       await waitForCondition(() => openSockets.size === 0),
       true,

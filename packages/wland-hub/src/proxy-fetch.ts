@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
@@ -46,7 +46,15 @@ export interface WindowsWinInetProxySettings {
 
 export interface WindowsWinInetReaderOverrides {
   platform?: NodeJS.Platform;
-  readSettings?: (env: NodeJS.ProcessEnv) => WindowsWinInetProxySettings | null;
+  readSettings?: (
+    env: NodeJS.ProcessEnv,
+  ) => WindowsWinInetProxySettings | null | Promise<WindowsWinInetProxySettings | null>;
+  execFile?: (
+    file: string,
+    args: readonly string[],
+    options: { encoding: 'utf8'; timeout: number; windowsHide: boolean },
+    callback: (err: Error | null, stdout: string) => void,
+  ) => unknown;
   now?: () => number;
   ttlMs?: number;
 }
@@ -57,7 +65,15 @@ interface WinInetProxyCacheEntry {
 }
 
 let winInetProxyCache: WinInetProxyCacheEntry | null = null;
+let winInetProxyInFlight: Promise<WindowsWinInetProxySettings | null> | null = null;
+let winInetCacheGeneration = 0;
 let winInetReaderOverrides: WindowsWinInetReaderOverrides | null = null;
+
+function resetWinInetProxyCache(): void {
+  winInetCacheGeneration += 1;
+  winInetProxyCache = null;
+  winInetProxyInFlight = null;
+}
 
 /**
  * Overrides the Windows WinINET registry reader, platform check, clock, or cache TTL for unit tests.
@@ -67,7 +83,7 @@ export function setWindowsWinInetProxyReaderForTests(
   overrides: WindowsWinInetReaderOverrides | null,
 ): void {
   winInetReaderOverrides = overrides;
-  winInetProxyCache = null;
+  resetWinInetProxyCache();
 }
 
 /**
@@ -101,51 +117,94 @@ export function parseWindowsRegQueryOutput(stdout: string): WindowsWinInetProxyS
 
 function readWindowsWinInetProxyFromRegistry(
   env: NodeJS.ProcessEnv = process.env,
-): WindowsWinInetProxySettings | null {
+): Promise<WindowsWinInetProxySettings | null> {
   const sysRoot = env.SystemRoot?.trim() || env.WINDIR?.trim() || 'C:\\Windows';
   const regExe = win32.join(sysRoot, 'System32', 'reg.exe');
+  const runExecFile = winInetReaderOverrides?.execFile ?? execFile;
+  return new Promise((resolve) => {
+    try {
+      runExecFile(
+        regExe,
+        ['query', WININET_INTERNET_SETTINGS_KEY],
+        { encoding: 'utf8', timeout: WININET_REG_QUERY_TIMEOUT_MS, windowsHide: true },
+        (err, stdout) => {
+          resolve(!err && typeof stdout === 'string' ? parseWindowsRegQueryOutput(stdout) : null);
+        },
+      );
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function startWindowsWinInetProxyRefresh(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<WindowsWinInetProxySettings | null> | null {
+  if (winInetProxyInFlight) return winInetProxyInFlight;
+  const now = winInetReaderOverrides?.now ?? Date.now;
+  const ttlMs = winInetReaderOverrides?.ttlMs ?? WININET_PROXY_CACHE_TTL_MS;
+  const gen = winInetCacheGeneration;
+  const reader = winInetReaderOverrides?.readSettings ?? readWindowsWinInetProxyFromRegistry;
+  let result: WindowsWinInetProxySettings | null | Promise<WindowsWinInetProxySettings | null>;
   try {
-    const stdout = execFileSync(regExe, ['query', WININET_INTERNET_SETTINGS_KEY], {
-      encoding: 'utf8',
-      timeout: WININET_REG_QUERY_TIMEOUT_MS,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    return parseWindowsRegQueryOutput(stdout);
+    result = reader(env);
   } catch {
-    return null;
+    result = null;
   }
+  if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+    const inFlight = Promise.resolve(result)
+      .catch(() => null)
+      .then((settings) => {
+        if (gen === winInetCacheGeneration) {
+          winInetProxyCache = { settings, expiresAt: now() + Math.max(0, ttlMs) };
+        }
+        return settings;
+      })
+      .finally(() => {
+        if (winInetProxyInFlight === inFlight) winInetProxyInFlight = null;
+      });
+    winInetProxyInFlight = inFlight;
+    return inFlight;
+  }
+  winInetProxyCache = {
+    settings: result as WindowsWinInetProxySettings | null,
+    expiresAt: now() + Math.max(0, ttlMs),
+  };
+  return null;
 }
 
 function getCachedWindowsWinInetProxySettings(
   env: NodeJS.ProcessEnv = process.env,
 ): WindowsWinInetProxySettings | null {
-  const effectivePlatform = winInetReaderOverrides?.platform ?? process.platform;
-  if (effectivePlatform !== 'win32') {
-    return null;
-  }
+  if ((winInetReaderOverrides?.platform ?? process.platform) !== 'win32') return null;
   const now = winInetReaderOverrides?.now ?? Date.now;
-  const ttlMs = winInetReaderOverrides?.ttlMs ?? WININET_PROXY_CACHE_TTL_MS;
-  const currentTime = now();
-  if (winInetProxyCache && currentTime < winInetProxyCache.expiresAt) {
+  if (winInetProxyCache && now() < winInetProxyCache.expiresAt) {
     return winInetProxyCache.settings;
   }
-  const reader = winInetReaderOverrides?.readSettings ?? readWindowsWinInetProxyFromRegistry;
-  let settings: WindowsWinInetProxySettings | null = null;
-  try {
-    settings = reader(env);
-  } catch {
-    settings = null;
-  }
-  winInetProxyCache = {
-    settings,
-    expiresAt: currentTime + Math.max(0, ttlMs),
-  };
-  return settings;
+  const staleSettings = winInetProxyCache?.settings ?? null;
+  const pending = startWindowsWinInetProxyRefresh(env);
+  return pending ? staleSettings : (winInetProxyCache?.settings ?? null);
 }
 
-function hasActiveWindowsWinInetProxy(env: NodeJS.ProcessEnv = process.env): boolean {
-  const settings = getCachedWindowsWinInetProxySettings(env);
+async function ensureWindowsWinInetProxySettings(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<WindowsWinInetProxySettings | null> {
+  if ((winInetReaderOverrides?.platform ?? process.platform) !== 'win32') return null;
+  const now = winInetReaderOverrides?.now ?? Date.now;
+  if (winInetProxyCache && now() < winInetProxyCache.expiresAt) {
+    return winInetProxyCache.settings;
+  }
+  const hadCache = winInetProxyCache !== null;
+  const staleSettings = winInetProxyCache?.settings ?? null;
+  const pending = startWindowsWinInetProxyRefresh(env);
+  if (!pending) return winInetProxyCache?.settings ?? null;
+  return hadCache ? staleSettings : await pending;
+}
+
+async function hasActiveWindowsWinInetProxy(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<boolean> {
+  const settings = await ensureWindowsWinInetProxySettings(env);
   return Boolean(settings && settings.proxyEnable && settings.proxyServer.trim());
 }
 
@@ -261,9 +320,19 @@ let activeRuntimeProxyConfig: RuntimeProxyConfig = {
   bypass: DEFAULT_PROXY_BYPASS,
 };
 
-const registeredProxyAgentPools = new Set<WeakRef<Map<string, http.Agent>>>();
+interface PooledProxyAgent extends http.Agent {
+  isIdleForEviction: () => boolean;
+  retire: () => void;
+}
 
-function registerProxyAgentPool(pool: Map<string, http.Agent>): void {
+interface ProxyAgentPool {
+  active: Map<string, PooledProxyAgent>;
+  retiring: Set<PooledProxyAgent>;
+}
+
+const registeredProxyAgentPools = new Set<WeakRef<ProxyAgentPool>>();
+
+function registerProxyAgentPool(pool: ProxyAgentPool): void {
   registeredProxyAgentPools.add(new WeakRef(pool));
 }
 
@@ -277,14 +346,15 @@ export function clearPooledProxyAgents(): void {
       registeredProxyAgentPools.delete(ref);
       continue;
     }
-    for (const agent of pool.values()) {
+    for (const agent of [...pool.active.values(), ...pool.retiring]) {
       try {
         agent.destroy();
       } catch {
         // Ignore cleanup errors
       }
     }
-    pool.clear();
+    pool.active.clear();
+    pool.retiring.clear();
   }
 }
 
@@ -308,7 +378,7 @@ export function setRuntimeProxyConfig(config: RuntimeProxyConfig): void {
     next.bypass !== activeRuntimeProxyConfig.bypass;
   activeRuntimeProxyConfig = next;
   if (changed) {
-    winInetProxyCache = null;
+    resetWinInetProxyCache();
     clearPooledProxyAgents();
   }
 }
@@ -338,24 +408,14 @@ export function redactProxyCredentials(text: string): string {
 export function validateProxyUrl(raw: string): ProxyUrlValidationResult {
   const trimmed = typeof raw === 'string' ? raw.trim() : '';
   if (!trimmed) {
-    return {
-      ok: false,
-      category: 'invalid_url',
-      message: 'Enter a proxy URL starting with http:// or https://.',
-    };
+    return { ok: false, category: 'invalid_url', message: 'Enter a proxy URL starting with http:// or https://.' };
   }
-
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    return {
-      ok: false,
-      category: 'invalid_url',
-      message: 'Proxy URL is not valid. Use http://host:port or https://host:port.',
-    };
+    return { ok: false, category: 'invalid_url', message: 'Proxy URL is not valid. Use http://host:port or https://host:port.' };
   }
-
   const proto = parsed.protocol.toLowerCase();
   if (proto !== 'http:' && proto !== 'https:') {
     return {
@@ -364,23 +424,11 @@ export function validateProxyUrl(raw: string): ProxyUrlValidationResult {
       message: `Unsupported proxy scheme "${proto.replace(/:$/, '')}". Only http:// and https:// proxies are supported.`,
     };
   }
-
   if (!parsed.hostname) {
-    return {
-      ok: false,
-      category: 'invalid_url',
-      message: 'Proxy URL must include a hostname.',
-    };
+    return { ok: false, category: 'invalid_url', message: 'Proxy URL must include a hostname.' };
   }
-
   const effectivePort = parsed.port || (proto === 'https:' ? '443' : '80');
-  const proxyHost = `${parsed.hostname}:${effectivePort}`;
-  return {
-    ok: true,
-    normalizedUrl: parsed.toString(),
-    proxyHost,
-    parsed,
-  };
+  return { ok: true, normalizedUrl: parsed.toString(), proxyHost: `${parsed.hostname}:${effectivePort}`, parsed };
 }
 
 class ProxyConnectError extends Error {
@@ -492,11 +540,52 @@ export function isNoProxyMatch(
 
 function firstNonEmptyEnv(...values: Array<string | undefined>): string {
   for (const value of values) {
-    if (value && value.trim()) {
-      return value.trim();
-    }
+    if (value && value.trim()) return value.trim();
   }
   return '';
+}
+
+function hasAnyEnvProxy(env: NodeJS.ProcessEnv): boolean {
+  return Boolean(
+    firstNonEmptyEnv(
+      env.HTTPS_PROXY,
+      env.https_proxy,
+      env.HTTP_PROXY,
+      env.http_proxy,
+      env.ALL_PROXY,
+      env.all_proxy,
+    ),
+  );
+}
+
+function linkAbortController(
+  reqSignal: AbortSignal | null | undefined,
+  activeAbortControllers: Set<AbortController>,
+): { connectAbort: AbortController; detachReqSignal: () => void } {
+  const connectAbort = new AbortController();
+  activeAbortControllers.add(connectAbort);
+  const onReqAbort = () => connectAbort.abort(reqSignal?.reason);
+  if (reqSignal) {
+    if (reqSignal.aborted) onReqAbort();
+    else reqSignal.addEventListener('abort', onReqAbort, { once: true });
+  }
+  return {
+    connectAbort,
+    detachReqSignal: () => reqSignal?.removeEventListener('abort', onReqAbort),
+  };
+}
+
+function createTlsOverTunnel(
+  tunneledSocket: net.Socket,
+  cleanTargetHost: string,
+  tlsOptions?: tls.ConnectionOptions,
+): tls.TLSSocket {
+  return tls.connect({
+    socket: tunneledSocket,
+    host: cleanTargetHost,
+    ...(net.isIP(cleanTargetHost) === 0 ? { servername: cleanTargetHost } : undefined),
+    ...tlsOptions,
+  });
 }
 
 /**
@@ -565,17 +654,7 @@ export function resolveProxyUrlForTarget(
     return proxyParsed.toString();
   }
 
-  const hasAnyEnvProxy = Boolean(
-    firstNonEmptyEnv(
-      env.HTTPS_PROXY,
-      env.https_proxy,
-      env.HTTP_PROXY,
-      env.http_proxy,
-      env.ALL_PROXY,
-      env.all_proxy,
-    ),
-  );
-  if (hasAnyEnvProxy) {
+  if (hasAnyEnvProxy(env)) {
     return null;
   }
 
@@ -692,6 +771,75 @@ function incomingMessageToResponse(
   return webRes;
 }
 
+class NonReplayableRedirectBodyError extends TypeError {
+  readonly code = 'ERR_NON_REPLAYABLE_REDIRECT_BODY';
+  readonly statusCode: number;
+
+  constructor(statusCode: number) {
+    super(
+      `Cannot follow HTTP ${statusCode} redirect because the request body stream has already been consumed or locked.`,
+    );
+    this.name = 'NonReplayableRedirectBodyError';
+    this.statusCode = statusCode;
+  }
+}
+
+async function readReadableStreamToBuffer(
+  stream: ReadableStream<Uint8Array>,
+  signal?: AbortSignal | null,
+): Promise<Buffer> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let abortReject: ((err: Error) => void) | null = null;
+  const onAbort = () => {
+    const err = createAbortError(signal?.reason);
+    void reader.cancel(err).catch(() => undefined);
+    abortReject?.(err);
+  };
+  const abortPromise = signal
+    ? new Promise<never>((_resolve, reject) => {
+        abortReject = reject;
+        if (signal.aborted) {
+          onAbort();
+        } else {
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+      })
+    : null;
+  abortPromise?.catch(() => undefined);
+
+  try {
+    while (true) {
+      if (signal?.aborted) {
+        const err = createAbortError(signal.reason);
+        void reader.cancel(err).catch(() => undefined);
+        throw err;
+      }
+      const readPromise = reader.read();
+      readPromise.catch(() => undefined);
+      const result = abortPromise
+        ? await Promise.race([readPromise, abortPromise])
+        : await readPromise;
+      if (result.done) break;
+      if (result.value) {
+        chunks.push(
+          result.value instanceof Uint8Array
+            ? result.value
+            : new Uint8Array(result.value as ArrayBufferLike),
+        );
+      }
+    }
+    return Buffer.concat(chunks);
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore if stream is already errored/cancelled
+    }
+  }
+}
+
 async function resolveBodyBuffer(
   input: string | URL | Request,
   init?: RequestInit,
@@ -710,76 +858,31 @@ async function resolveBodyBuffer(
   }
 
   if (typeof ReadableStream !== 'undefined' && body instanceof ReadableStream) {
-    const reader = body.getReader();
-    const chunks: Uint8Array[] = [];
-    let abortReject: ((err: Error) => void) | null = null;
-    const onAbort = () => {
-      const err = createAbortError(signal?.reason);
-      void reader.cancel(err).catch(() => undefined);
-      abortReject?.(err);
-    };
-    const abortPromise = signal
-      ? new Promise<never>((_resolve, reject) => {
-          abortReject = reject;
-          if (signal.aborted) {
-            onAbort();
-          } else {
-            signal.addEventListener('abort', onAbort, { once: true });
-          }
-        })
-      : null;
-
-    try {
-      while (true) {
-        if (signal?.aborted) {
-          throw createAbortError(signal.reason);
-        }
-        const result = abortPromise
-          ? await Promise.race([reader.read(), abortPromise])
-          : await reader.read();
-        if (result.done) break;
-        if (result.value) {
-          chunks.push(
-            result.value instanceof Uint8Array
-              ? result.value
-              : new Uint8Array(result.value as ArrayBufferLike),
-          );
-        }
-      }
-      return Buffer.concat(chunks);
-    } finally {
-      signal?.removeEventListener('abort', onAbort);
-      try {
-        reader.releaseLock();
-      } catch {
-        // Ignore if stream is already errored/cancelled
-      }
-    }
+    return readReadableStreamToBuffer(body, signal);
   }
 
   const res = new Response(body as ConstructorParameters<typeof Response>[0]);
+  if (res.body) {
+    return readReadableStreamToBuffer(res.body, signal);
+  }
   if (!signal) {
-    const ab = await res.arrayBuffer();
-    return Buffer.from(ab);
+    return Buffer.from(await res.arrayBuffer());
   }
 
   let onAbort: (() => void) | null = null;
   const abortPromise = new Promise<never>((_resolve, reject) => {
-    onAbort = () => {
-      const err = createAbortError(signal?.reason);
-      void res.body?.cancel(err).catch(() => undefined);
-      reject(err);
-    };
+    onAbort = () => reject(createAbortError(signal.reason));
     if (signal.aborted) {
       onAbort();
     } else {
       signal.addEventListener('abort', onAbort, { once: true });
     }
   });
-
+  abortPromise.catch(() => undefined);
+  const abPromise = res.arrayBuffer();
+  abPromise.catch(() => undefined);
   try {
-    const ab = await Promise.race([res.arrayBuffer(), abortPromise]);
-    return Buffer.from(ab);
+    return Buffer.from(await Promise.race([abPromise, abortPromise]));
   } finally {
     if (onAbort) {
       signal.removeEventListener('abort', onAbort);
@@ -970,7 +1073,7 @@ function getAgentBusySocketCount(agent: http.Agent): number {
 }
 
 function getOrCreatePooledProxyAgent(
-  pool: Map<string, http.Agent>,
+  pool: ProxyAgentPool,
   params: {
     proxyUrl: URL;
     targetUrl: URL;
@@ -978,29 +1081,42 @@ function getOrCreatePooledProxyAgent(
     tlsOptions?: tls.ConnectionOptions;
     connectTimeoutMs?: number;
   },
-): http.Agent {
+): PooledProxyAgent {
   const authKey =
     params.proxyUrl.username || params.proxyUrl.password
       ? `${params.proxyUrl.username}:${params.proxyUrl.password}`
       : '';
   const key = `${params.proxyUrl.origin}\0${authKey}\0${params.targetUrl.origin}`;
-  const existing = pool.get(key);
+  const existing = pool.active.get(key);
   if (existing) {
     // Refresh LRU order
-    pool.delete(key);
-    pool.set(key, existing);
+    pool.active.delete(key);
+    pool.active.set(key, existing);
     return existing;
   }
 
-  if (pool.size >= MAX_POOLED_PROXY_AGENTS) {
-    const oldestKey = pool.keys().next().value;
-    if (oldestKey !== undefined) {
-      const oldest = pool.get(oldestKey);
-      pool.delete(oldestKey);
-      try {
-        oldest?.destroy();
-      } catch {
-        // Ignore cleanup errors
+  if (pool.active.size >= MAX_POOLED_PROXY_AGENTS) {
+    let evictKey: string | undefined;
+    for (const [candidateKey, candidateAgent] of pool.active) {
+      if (candidateAgent.isIdleForEviction()) {
+        evictKey = candidateKey;
+        break;
+      }
+    }
+    evictKey ??= pool.active.keys().next().value;
+    if (evictKey !== undefined) {
+      const victim = pool.active.get(evictKey);
+      pool.active.delete(evictKey);
+      if (victim) {
+        if (victim.isIdleForEviction()) {
+          try {
+            victim.destroy();
+          } catch {
+            // Ignore cleanup errors
+          }
+        } else {
+          victim.retire();
+        }
       }
     }
   }
@@ -1012,11 +1128,12 @@ function getOrCreatePooledProxyAgent(
     maxFreeSockets: PROXY_MAX_FREE_SOCKETS_PER_ORIGIN,
     timeout: PROXY_IDLE_SOCKET_TIMEOUT_MS,
     scheduling: 'lifo',
-  });
+  }) as PooledProxyAgent;
 
   const activeAbortControllers = new Set<AbortController>();
   const activeSockets = new Set<Duplex>();
   let pendingConnects = 0;
+  let retiring = false;
   let destroyed = false;
 
   interface WaitingRequestEntry {
@@ -1037,6 +1154,25 @@ function getOrCreatePooledProxyAgent(
   const baseAddRequest = customAgent.addRequest.bind(agent);
   const baseDestroy = agent.destroy.bind(agent);
 
+  const isIdle = () =>
+    pendingConnects === 0 && getAgentBusySocketCount(agent) === 0 && waitingRequests.length === 0;
+  const maybeDestroyRetiring = () => {
+    if (retiring && !destroyed && isIdle()) {
+      agent.destroy();
+    }
+  };
+  const scheduleRetireCheck = () => {
+    if (retiring && !destroyed) queueMicrotask(maybeDestroyRetiring);
+  };
+
+  agent.isIdleForEviction = isIdle;
+  agent.retire = () => {
+    if (destroyed || retiring) return;
+    retiring = true;
+    pool.retiring.add(agent);
+    scheduleRetireCheck();
+  };
+
   const drainWaitingRequests = () => {
     if (destroyed) return;
     while (
@@ -1051,6 +1187,7 @@ function getOrCreatePooledProxyAgent(
       }
       baseAddRequest(next.req, next.options);
     }
+    scheduleRetireCheck();
   };
 
   agent.on('free', () => {
@@ -1059,6 +1196,7 @@ function getOrCreatePooledProxyAgent(
 
   agent.destroy = () => {
     destroyed = true;
+    pool.retiring.delete(agent);
     for (const ctrl of activeAbortControllers) {
       ctrl.abort();
     }
@@ -1079,7 +1217,7 @@ function getOrCreatePooledProxyAgent(
 
   customAgent.addRequest = (req, options) => {
     const reqSignal = options?.[PROXY_REQUEST_SIGNAL];
-    if (destroyed || reqSignal?.aborted) {
+    if (destroyed || retiring || reqSignal?.aborted) {
       req.destroy(createAbortError(reqSignal?.reason));
       return;
     }
@@ -1097,6 +1235,7 @@ function getOrCreatePooledProxyAgent(
           waitingRequests.splice(idx, 1);
         }
         entry.detach();
+        scheduleRetireCheck();
       };
       const onReqAbort = () => {
         removeEntry();
@@ -1128,21 +1267,7 @@ function getOrCreatePooledProxyAgent(
       return undefined;
     }
 
-    const connectAbort = new AbortController();
-    activeAbortControllers.add(connectAbort);
-    const onReqAbort = () => {
-      connectAbort.abort(reqSignal?.reason);
-    };
-    if (reqSignal) {
-      if (reqSignal.aborted) {
-        onReqAbort();
-      } else {
-        reqSignal.addEventListener('abort', onReqAbort, { once: true });
-      }
-    }
-    const detachReqSignal = () => {
-      reqSignal?.removeEventListener('abort', onReqAbort);
-    };
+    const { connectAbort, detachReqSignal } = linkAbortController(reqSignal, activeAbortControllers);
 
     pendingConnects += 1;
     void openProxyConnectTunnel({
@@ -1170,14 +1295,11 @@ function getOrCreatePooledProxyAgent(
           activeSockets.delete(tunneledSocket);
         });
 
-        const tlsSocket = tls.connect({
-          socket: tunneledSocket,
-          host: params.cleanTargetHost,
-          ...(net.isIP(params.cleanTargetHost) === 0
-            ? { servername: params.cleanTargetHost }
-            : undefined),
-          ...params.tlsOptions,
-        });
+        const tlsSocket = createTlsOverTunnel(
+          tunneledSocket,
+          params.cleanTargetHost,
+          params.tlsOptions,
+        );
         activeSockets.add(tlsSocket);
         tlsSocket.on('error', () => {});
         tlsSocket.once('close', () => {
@@ -1206,8 +1328,22 @@ function getOrCreatePooledProxyAgent(
     return undefined;
   };
 
-  pool.set(key, agent);
+  pool.active.set(key, agent);
   return agent;
+}
+
+function startTimeoutTimer(ms: number, onTimeout: () => void): () => void {
+  let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+    timer = null;
+    onTimeout();
+  }, ms);
+  timer.unref?.();
+  return () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
 }
 
 async function sendSingleProxiedRequest(params: {
@@ -1218,7 +1354,7 @@ async function sendSingleProxiedRequest(params: {
   body: Buffer | null;
   signal?: AbortSignal | null;
   tlsOptions?: tls.ConnectionOptions;
-  agentPool?: Map<string, http.Agent>;
+  agentPool?: ProxyAgentPool;
   connectTimeoutMs?: number;
   headersTimeoutMs?: number;
 }): Promise<Response> {
@@ -1260,21 +1396,6 @@ async function sendSingleProxiedRequest(params: {
 
       const transport = proxyUrl.protocol === 'https:' ? https : http;
       let settled = false;
-      let connectTimer: ReturnType<typeof setTimeout> | null = null;
-      let headersTimer: ReturnType<typeof setTimeout> | null = null;
-      const clearConnectTimer = () => {
-        if (connectTimer) {
-          clearTimeout(connectTimer);
-          connectTimer = null;
-        }
-      };
-      const clearHeadersTimer = () => {
-        if (headersTimer) {
-          clearTimeout(headersTimer);
-          headersTimer = null;
-        }
-      };
-
       const req = transport.request(
         {
           agent: false,
@@ -1300,37 +1421,25 @@ async function sendSingleProxiedRequest(params: {
         },
       );
 
-      connectTimer = setTimeout(() => {
+      const failTimeout = (msg: string) => {
         if (settled) return;
         settled = true;
-        const err = new ProxyConnectError(
-          redactProxyCredentials(
-            `Proxy connection to ${proxyUrl.hostname}:${proxyPort} timed out after ${connectTimeoutMs} ms. Check HTTP_PROXY / NO_PROXY settings.`,
-          ),
-          { errorCode: 'ETIMEDOUT' },
-        );
+        const err = new ProxyConnectError(redactProxyCredentials(msg), { errorCode: 'ETIMEDOUT' });
         req.socket?.destroy(err);
         req.destroy(err);
         cleanup();
         rejectPromise(err);
-      }, connectTimeoutMs);
-      connectTimer.unref?.();
-
-      headersTimer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        const err = new ProxyConnectError(
-          redactProxyCredentials(
-            `Proxy response headers via ${proxyUrl.hostname}:${proxyPort} timed out after ${headersTimeoutMs} ms. Check HTTP_PROXY / NO_PROXY settings.`,
-          ),
-          { errorCode: 'ETIMEDOUT' },
-        );
-        req.socket?.destroy(err);
-        req.destroy(err);
-        cleanup();
-        rejectPromise(err);
-      }, headersTimeoutMs);
-      headersTimer.unref?.();
+      };
+      const clearConnectTimer = startTimeoutTimer(connectTimeoutMs, () =>
+        failTimeout(
+          `Proxy connection to ${proxyUrl.hostname}:${proxyPort} timed out after ${connectTimeoutMs} ms. Check HTTP_PROXY / NO_PROXY settings.`,
+        ),
+      );
+      const clearHeadersTimer = startTimeoutTimer(headersTimeoutMs, () =>
+        failTimeout(
+          `Proxy response headers via ${proxyUrl.hostname}:${proxyPort} timed out after ${headersTimeoutMs} ms. Check HTTP_PROXY / NO_PROXY settings.`,
+        ),
+      );
 
       req.on('socket', (sock) => {
         if (proxyUrl.protocol === 'https:') {
@@ -1409,14 +1518,6 @@ async function sendSingleProxiedRequest(params: {
 
       const requestAbort = new AbortController();
       let settled = false;
-      let headersTimer: ReturnType<typeof setTimeout> | null = null;
-      const clearHeadersTimer = () => {
-        if (headersTimer) {
-          clearTimeout(headersTimer);
-          headersTimer = null;
-        }
-      };
-
       const reqOptions: ProxyClientRequestArgs = {
         agent: pooledAgent,
         host: cleanTargetHost,
@@ -1442,7 +1543,7 @@ async function sendSingleProxiedRequest(params: {
         );
       });
 
-      headersTimer = setTimeout(() => {
+      const clearHeadersTimer = startTimeoutTimer(headersTimeoutMs, () => {
         if (settled) return;
         settled = true;
         const err = new ProxyConnectError(
@@ -1456,8 +1557,7 @@ async function sendSingleProxiedRequest(params: {
         req.destroy(err);
         cleanup();
         rejectPromise(err);
-      }, headersTimeoutMs);
-      headersTimer.unref?.();
+      });
 
       req.on('socket', (sock) => {
         sock.ref?.();
@@ -1525,24 +1625,12 @@ async function sendSingleProxiedRequest(params: {
     let createdTlsSocket: tls.TLSSocket | null = null;
     const tunnelAgent = new http.Agent({ keepAlive: false });
     tunnelAgent.createConnection = () => {
-      createdTlsSocket = tls.connect({
-        socket: tunneledSocket,
-        host: cleanTargetHost,
-        ...(net.isIP(cleanTargetHost) === 0 ? { servername: cleanTargetHost } : undefined),
-        ...tlsOptions,
-      });
+      createdTlsSocket = createTlsOverTunnel(tunneledSocket, cleanTargetHost, tlsOptions);
       createdTlsSocket.on('error', () => {});
       return createdTlsSocket;
     };
 
     let settled = false;
-    let headersTimer: ReturnType<typeof setTimeout> | null = null;
-    const clearHeadersTimer = () => {
-      if (headersTimer) {
-        clearTimeout(headersTimer);
-        headersTimer = null;
-      }
-    };
     const req = http.request(
       {
         agent: tunnelAgent,
@@ -1569,7 +1657,7 @@ async function sendSingleProxiedRequest(params: {
       },
     );
 
-    headersTimer = setTimeout(() => {
+    const clearHeadersTimer = startTimeoutTimer(headersTimeoutMs, () => {
       if (settled) return;
       settled = true;
       const err = new ProxyConnectError(
@@ -1583,8 +1671,7 @@ async function sendSingleProxiedRequest(params: {
       tunneledSocket.destroy(err);
       cleanup();
       rejectPromise(err);
-    }, headersTimeoutMs);
-    headersTimer.unref?.();
+    });
 
     const onAbort = () => {
       if (settled) return;
@@ -1640,7 +1727,7 @@ export function createProxyAwareFetch(
   options: CreateProxyAwareFetchOptions = {},
 ): typeof fetch {
   const baseFetch = options.baseFetch ?? fetch;
-  const proxyAgentPool = new Map<string, http.Agent>();
+  const proxyAgentPool: ProxyAgentPool = { active: new Map(), retiring: new Set() };
   registerProxyAgentPool(proxyAgentPool);
 
   return (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
@@ -1667,16 +1754,7 @@ export function createProxyAwareFetch(
     const hasPotentialProxy =
       effectiveConfig.mode === 'custom'
         ? Boolean(effectiveConfig.proxyUrl && effectiveConfig.proxyUrl.trim())
-        : Boolean(
-            firstNonEmptyEnv(
-              env.HTTPS_PROXY,
-              env.https_proxy,
-              env.HTTP_PROXY,
-              env.http_proxy,
-              env.ALL_PROXY,
-              env.all_proxy,
-            ),
-          ) || hasActiveWindowsWinInetProxy(env);
+        : hasAnyEnvProxy(env) || (await hasActiveWindowsWinInetProxy(env));
     if (!hasPotentialProxy) {
       return baseFetch(input, init);
     }
@@ -1690,10 +1768,32 @@ export function createProxyAwareFetch(
       init?.method ??
       (typeof Request !== 'undefined' && input instanceof Request ? input.method : 'GET')
     ).toUpperCase();
-    let currentHeaders = collectRequestHeaders(input, init);
+    const currentHeaders = collectRequestHeaders(input, init);
     let currentBody: Buffer | null = null;
     let bodyResolved = false;
     let startHop = 0;
+
+    const applyRedirect = (status: number, location: string): void => {
+      const nextUrl = new URL(location, currentUrl);
+      if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
+        throw new Error(`Disallowed redirect scheme: ${nextUrl.protocol}`);
+      }
+      if (currentUrl.protocol === 'https:' && nextUrl.protocol !== 'https:') {
+        throw new Error('Disallowed HTTPS to HTTP redirect downgrade');
+      }
+      if (nextUrl.origin !== currentUrl.origin) {
+        delete currentHeaders.authorization;
+        delete currentHeaders.cookie;
+      }
+      if (status === 303 || ((status === 301 || status === 302) && currentMethod === 'POST')) {
+        currentMethod = 'GET';
+        currentBody = null;
+        bodyResolved = true;
+        delete currentHeaders['content-length'];
+        delete currentHeaders['content-type'];
+      }
+      currentUrl = nextUrl;
+    };
 
     if (!initialProxy) {
       // Fast-path bypassed NO_PROXY requests directly through baseFetch with redirect: 'manual'
@@ -1710,29 +1810,29 @@ export function createProxyAwareFetch(
         return firstResponse;
       }
       await firstResponse.body?.cancel().catch(() => undefined);
-
-      const nextUrl = new URL(location, currentUrl);
-      if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
-        throw new Error(`Disallowed redirect scheme: ${nextUrl.protocol}`);
+      applyRedirect(firstResponse.status, location);
+      if (!bodyResolved) {
+        const replayBody =
+          init?.body !== undefined
+            ? init.body
+            : typeof Request !== 'undefined' && input instanceof Request
+              ? input.body
+              : null;
+        const requestBodyUsed =
+          init?.body === undefined &&
+          typeof Request !== 'undefined' &&
+          input instanceof Request &&
+          input.body !== null &&
+          input.bodyUsed;
+        if (
+          requestBodyUsed ||
+          (typeof ReadableStream !== 'undefined' &&
+            replayBody instanceof ReadableStream &&
+            (replayBody.locked || Readable.isDisturbed(replayBody as unknown as NodeJS.ReadableStream)))
+        ) {
+          throw new NonReplayableRedirectBodyError(firstResponse.status);
+        }
       }
-      if (currentUrl.protocol === 'https:' && nextUrl.protocol !== 'https:') {
-        throw new Error('Disallowed HTTPS to HTTP redirect downgrade');
-      }
-      if (nextUrl.origin !== currentUrl.origin) {
-        delete currentHeaders.authorization;
-        delete currentHeaders.cookie;
-      }
-      if (
-        firstResponse.status === 303 ||
-        ((firstResponse.status === 301 || firstResponse.status === 302) && currentMethod === 'POST')
-      ) {
-        currentMethod = 'GET';
-        currentBody = null;
-        bodyResolved = true;
-        delete currentHeaders['content-length'];
-        delete currentHeaders['content-type'];
-      }
-      currentUrl = nextUrl;
       startHop = 1;
     }
 
@@ -1773,28 +1873,7 @@ export function createProxyAwareFetch(
         return response;
       }
       await response.body?.cancel().catch(() => undefined);
-
-      const nextUrl = new URL(location, currentUrl);
-      if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
-        throw new Error(`Disallowed redirect scheme: ${nextUrl.protocol}`);
-      }
-      if (currentUrl.protocol === 'https:' && nextUrl.protocol !== 'https:') {
-        throw new Error('Disallowed HTTPS to HTTP redirect downgrade');
-      }
-      if (nextUrl.origin !== currentUrl.origin) {
-        delete currentHeaders.authorization;
-        delete currentHeaders.cookie;
-      }
-      if (
-        response.status === 303 ||
-        ((response.status === 301 || response.status === 302) && currentMethod === 'POST')
-      ) {
-        currentMethod = 'GET';
-        currentBody = null;
-        delete currentHeaders['content-length'];
-        delete currentHeaders['content-type'];
-      }
-      currentUrl = nextUrl;
+      applyRedirect(response.status, location);
     }
 
     throw new Error('Too many redirects while fetching through proxy');
@@ -1950,21 +2029,7 @@ export function createProxyWebSocketAgent(
       return;
     }
 
-    const connectAbort = new AbortController();
-    activeAbortControllers.add(connectAbort);
-    const onReqAbort = () => {
-      connectAbort.abort(reqSignal?.reason);
-    };
-    if (reqSignal) {
-      if (reqSignal.aborted) {
-        onReqAbort();
-      } else {
-        reqSignal.addEventListener('abort', onReqAbort, { once: true });
-      }
-    }
-    const detachReqSignal = () => {
-      reqSignal?.removeEventListener('abort', onReqAbort);
-    };
+    const { connectAbort, detachReqSignal } = linkAbortController(reqSignal, activeAbortControllers);
 
     void openProxyConnectTunnel({
       targetUrl: parsedTarget,
@@ -1988,19 +2053,25 @@ export function createProxyWebSocketAgent(
         });
 
         if (isSecureTarget) {
-          const tlsSocket = tls.connect({
-            socket: tunneledSocket,
-            host: cleanTargetHost,
-            ...(net.isIP(cleanTargetHost) === 0 ? { servername: cleanTargetHost } : undefined),
-            ...options.tlsOptions,
-          });
+          const tlsSocket = createTlsOverTunnel(
+            tunneledSocket,
+            cleanTargetHost,
+            options.tlsOptions,
+          );
           activeSockets.add(tlsSocket);
+          const destroyTunnel = () => {
+            if (!tunneledSocket.destroyed) tunneledSocket.destroy();
+          };
+          const destroyTls = () => {
+            if (!tlsSocket.destroyed) tlsSocket.destroy();
+          };
+          tlsSocket.on('error', destroyTunnel);
           tlsSocket.once('close', () => {
             activeSockets.delete(tlsSocket);
-            if (!tunneledSocket.destroyed) {
-              tunneledSocket.destroy();
-            }
+            destroyTunnel();
           });
+          tunneledSocket.once('error', destroyTls);
+          tunneledSocket.once('close', destroyTls);
           callback(null, tlsSocket);
           return;
         }
@@ -2047,13 +2118,7 @@ export function createProxyAwareWebSocket(
 }
 
 const UNREACHABLE_ERROR_CODES = new Set([
-  'ECONNREFUSED',
-  'ENOTFOUND',
-  'EAI_AGAIN',
-  'EHOSTUNREACH',
-  'ENETUNREACH',
-  'ECONNRESET',
-  'EPIPE',
+  'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'ECONNRESET', 'EPIPE',
 ]);
 
 function extractErrorCode(err: unknown): string | undefined {
@@ -2072,14 +2137,8 @@ function extractErrorCode(err: unknown): string | undefined {
 function classifyProxyTestError(
   err: unknown,
   timedOut: boolean,
-): {
-  category: ProxyTestErrorCategory;
-  statusCode?: number;
-  message: string;
-  detail: string;
-} {
-  const rawMessage = err instanceof Error ? err.message : String(err);
-  const safeDetail = redactProxyCredentials(rawMessage);
+): { category: ProxyTestErrorCategory; statusCode?: number; message: string; detail: string } {
+  const safeDetail = redactProxyCredentials(err instanceof Error ? err.message : String(err));
   const statusCode = err instanceof ProxyConnectError ? err.statusCode : undefined;
   const errCode = extractErrorCode(err);
 
@@ -2091,7 +2150,6 @@ function classifyProxyTestError(
       detail: safeDetail,
     };
   }
-
   if (
     timedOut ||
     (err instanceof Error && err.name === 'AbortError') ||
@@ -2105,7 +2163,6 @@ function classifyProxyTestError(
       detail: safeDetail,
     };
   }
-
   if (
     (errCode && UNREACHABLE_ERROR_CODES.has(errCode)) ||
     /\b(ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ECONNRESET)\b/i.test(safeDetail)
@@ -2116,21 +2173,10 @@ function classifyProxyTestError(
       detail: safeDetail,
     };
   }
-
   if (typeof statusCode === 'number' && statusCode > 0) {
-    return {
-      category: 'proxy_error',
-      statusCode,
-      message: `Proxy rejected the connection (HTTP ${statusCode}).`,
-      detail: safeDetail,
-    };
+    return { category: 'proxy_error', statusCode, message: `Proxy rejected the connection (HTTP ${statusCode}).`, detail: safeDetail };
   }
-
-  return {
-    category: 'proxy_error',
-    message: 'Proxy connection test failed.',
-    detail: safeDetail,
-  };
+  return { category: 'proxy_error', message: 'Proxy connection test failed.', detail: safeDetail };
 }
 
 export interface TestProxyConnectionOptions {
@@ -2162,6 +2208,13 @@ export async function testProxyConnection(
       : PROXY_TEST_TIMEOUT_MS;
   const targetUrlStr = options.targetUrl?.trim() || DEFAULT_PROXY_TEST_TARGET_URL;
 
+  const latency = () => Math.max(1, Date.now() - startedAt);
+  const makeResult = (
+    ok: boolean,
+    usedProxy: boolean,
+    extra: Partial<ProxyConnectionTestResult> = {},
+  ): ProxyConnectionTestResult => ({ ok, mode, usedProxy, latencyMs: latency(), ...extra });
+
   let parsedTarget: URL;
   try {
     parsedTarget = new URL(targetUrlStr);
@@ -2169,14 +2222,11 @@ export async function testProxyConnection(
       throw new Error('Target URL must use http:// or https://');
     }
   } catch {
-    return {
-      ok: false,
-      mode,
-      usedProxy: false,
+    return makeResult(false, false, {
       latencyMs: Date.now() - startedAt,
       category: 'invalid_url',
       message: 'Invalid test target URL.',
-    };
+    });
   }
 
   let effectiveProxyUrl: URL | null = null;
@@ -2185,19 +2235,17 @@ export async function testProxyConnection(
   if (mode === 'custom') {
     const validated = validateProxyUrl(options.proxyUrl ?? '');
     if (!validated.ok) {
-      return {
-        ok: false,
-        mode,
-        usedProxy: false,
+      return makeResult(false, false, {
         latencyMs: Date.now() - startedAt,
         category: validated.category,
         message: validated.message,
-      };
+      });
     }
     effectiveProxyUrl = validated.parsed;
     proxyHost = validated.proxyHost;
   } else if (mode === 'system') {
     const env = options.env ?? process.env;
+    if (!hasAnyEnvProxy(env)) await ensureWindowsWinInetProxySettings(env);
     const resolved = resolveProxyUrlForTarget(parsedTarget, env, { mode: 'system' });
     if (resolved) {
       const validated = validateProxyUrl(resolved);
@@ -2227,13 +2275,7 @@ export async function testProxyConnection(
           connectTimeoutMs: timeoutMs,
         });
         socket.destroy();
-        return {
-          ok: true,
-          mode,
-          usedProxy: true,
-          latencyMs: Math.max(1, Date.now() - startedAt),
-          proxyHost,
-        };
+        return makeResult(true, true, { proxyHost });
       }
 
       const response = await sendSingleProxiedRequest({
@@ -2250,37 +2292,22 @@ export async function testProxyConnection(
       await response.body?.cancel().catch(() => undefined);
 
       if (response.status === 407) {
-        return {
-          ok: false,
-          mode,
-          usedProxy: true,
-          latencyMs: Math.max(1, Date.now() - startedAt),
+        return makeResult(false, true, {
           proxyHost,
           statusCode: 407,
           category: 'auth_failed',
           message: 'Proxy requires authentication (HTTP 407). Check the username and password.',
-        };
+        });
       }
       if (response.status >= 500) {
-        return {
-          ok: false,
-          mode,
-          usedProxy: true,
-          latencyMs: Math.max(1, Date.now() - startedAt),
+        return makeResult(false, true, {
           proxyHost,
           statusCode: response.status,
           category: 'proxy_error',
           message: `Proxy returned HTTP ${response.status}.`,
-        };
+        });
       }
-      return {
-        ok: true,
-        mode,
-        usedProxy: true,
-        latencyMs: Math.max(1, Date.now() - startedAt),
-        proxyHost,
-        statusCode: response.status,
-      };
+      return makeResult(true, true, { proxyHost, statusCode: response.status });
     }
 
     const directFetch = options.baseFetch ?? fetch;
@@ -2290,27 +2317,16 @@ export async function testProxyConnection(
       signal: controller.signal,
     });
     await response.body?.cancel().catch(() => undefined);
-    return {
-      ok: true,
-      mode,
-      usedProxy: false,
-      latencyMs: Math.max(1, Date.now() - startedAt),
-      proxyHost: null,
-      statusCode: response.status,
-    };
+    return makeResult(true, false, { proxyHost: null, statusCode: response.status });
   } catch (err) {
     const classified = classifyProxyTestError(err, timedOut);
-    return {
-      ok: false,
-      mode,
-      usedProxy: Boolean(effectiveProxyUrl),
-      latencyMs: Math.max(1, Date.now() - startedAt),
+    return makeResult(false, Boolean(effectiveProxyUrl), {
       proxyHost,
       ...(classified.statusCode !== undefined ? { statusCode: classified.statusCode } : {}),
       category: classified.category,
       message: classified.message,
       detail: classified.detail,
-    };
+    });
   } finally {
     clearTimeout(timer);
   }
