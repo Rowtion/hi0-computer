@@ -642,6 +642,13 @@ export function createConnectorSubsystem(
                 { name: 'telegram.close', run: () => telegram.close() },
               ],
             },
+            {
+              name: 'connectors-cursors',
+              timeoutMs: socketTimeoutMs,
+              steps: [
+                { name: 'vault.flushCursors', run: () => vault.flushCursors() },
+              ],
+            },
           ]);
         } finally {
           broker.close();

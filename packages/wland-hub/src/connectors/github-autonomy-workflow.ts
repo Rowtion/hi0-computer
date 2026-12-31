@@ -241,8 +241,9 @@ export class GitHubAutonomyWorkflow {
 
         this.inFlightMentionKeys.add(mentionKey);
         try {
-          // Persist mention IDs in vault metadata BEFORE submitting turn so restarts never double-run
+          // Persist mention IDs in cursor sidecar BEFORE submitting turn so restarts never double-run
           this.vault.recordProcessedGitHubMention([notifKey, mentionKey]);
+          await this.vault.flushCursors();
 
           const tag = buildGitHubIssueRoutingTag(context.repo, context.number);
           const existing = host

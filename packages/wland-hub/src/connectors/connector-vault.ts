@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -14,6 +14,23 @@ import {
   type WindowsVaultProtectionRuntime,
   writeAtomicSecure,
 } from '../windows-vault-protection.js';
+import { ConnectorCursorStore } from './connector-cursor-store.js';
+import {
+  createDefaultApprovalPolicy,
+  createDefaultGitHubStatus,
+  createDefaultRuntimeHealth,
+  createDefaultSlackStatus,
+  createDefaultTelegramStatus,
+  deriveMasterKeyBytes,
+  legacyPhase1MetadataAad,
+  legacyV1MetadataAad,
+  type PersistedConnectorSnapshot,
+  type PersistedGitHubStatus,
+  type PersistedSlackStatus,
+  type PersistedTelegramStatus,
+  stableMetadataAadV2,
+  stripRuntimeHealth,
+} from './connector-vault-aad.js';
 
 export type ConnectorId = 'github' | 'slack' | 'telegram';
 
@@ -121,19 +138,8 @@ interface AesGcmSealedBox {
   ciphertext: string;
 }
 
-type PersistedGitHubStatus = Omit<GitHubConnectorPublicStatus, keyof ConnectorRuntimeHealth>;
-type PersistedSlackStatus = Omit<SlackConnectorPublicStatus, keyof ConnectorRuntimeHealth>;
-type PersistedTelegramStatus = Omit<TelegramConnectorPublicStatus, keyof ConnectorRuntimeHealth>;
-
-interface PersistedConnectorSnapshot {
-  github: PersistedGitHubStatus;
-  slack: PersistedSlackStatus;
-  telegram: PersistedTelegramStatus;
-  policy: ConnectorApprovalPolicy;
-}
-
 interface PersistedVaultEnvelope {
-  version: 1;
+  version: 1 | 2;
   updatedAt: number;
   metadata: PersistedConnectorSnapshot;
   sealed: AesGcmSealedBox;
@@ -160,95 +166,8 @@ export interface HostConnectorVaultOptions {
   deferLoad?: boolean;
 }
 
-const VAULT_AAD_PREFIX = 'hi0-connector-vault:v1:';
 export const TELEGRAM_SECRET_AAD = 'connector:telegram';
 const MAX_PROCESSED_MENTION_IDS = 128;
-
-function createDefaultRuntimeHealth(): ConnectorRuntimeHealth {
-  return {
-    lastError: null,
-    lastErrorCode: null,
-    lastErrorAt: null,
-    consecutiveErrors: 0,
-    dispatchErrorCount: 0,
-  };
-}
-
-function stripRuntimeHealth<T extends Record<string, unknown>>(
-  status: T,
-): Omit<T, keyof ConnectorRuntimeHealth> {
-  const {
-    lastError: _lastError,
-    lastErrorCode: _lastErrorCode,
-    lastErrorAt: _lastErrorAt,
-    consecutiveErrors: _consecutiveErrors,
-    dispatchErrorCount: _dispatchErrorCount,
-    ...rest
-  } = status;
-  return rest;
-}
-
-function createDefaultGitHubStatus(): PersistedGitHubStatus {
-  return {
-    id: 'github',
-    connected: false,
-    actorType: 'agent',
-    identityLabel: null,
-    appId: null,
-    appSlug: null,
-    htmlUrl: null,
-    gitAuthor: null,
-    installationId: null,
-    allowedRepos: [],
-    etagPollerEnabled: false,
-    autoTriageMentions: false,
-    processedMentionIds: [],
-    lastEtag: null,
-    lastVerifiedAt: null,
-    updatedAt: null,
-  };
-}
-
-function createDefaultSlackStatus(): PersistedSlackStatus {
-  return {
-    id: 'slack',
-    connected: false,
-    actorType: 'agent',
-    identityLabel: null,
-    botUserId: null,
-    teamName: null,
-    socketConnected: false,
-    allowedChannels: [],
-    lastVerifiedAt: null,
-    updatedAt: null,
-  };
-}
-
-function createDefaultTelegramStatus(): PersistedTelegramStatus {
-  return {
-    id: 'telegram',
-    connected: false,
-    actorType: 'agent',
-    identityLabel: null,
-    botUsername: null,
-    botId: null,
-    allowedChatIds: [],
-    pollingActive: false,
-    lastUpdateOffset: 0,
-    pairingCodeExpiresAt: null,
-    lastVerifiedAt: null,
-    updatedAt: null,
-  };
-}
-
-function createDefaultApprovalPolicy(): ConnectorApprovalPolicy {
-  return {
-    requireApprovalForMergePr: true,
-    requireApprovalForPushBranch: true,
-    requireApprovalForUninvitedChannel: true,
-    requireApprovalForAllWrites: false,
-  };
-}
 
 export function normalizeAllowlistRepos(repos: readonly string[] | undefined): string[] {
   if (!repos || repos.length === 0) return [];
@@ -337,78 +256,6 @@ export function buildBotGitAuthor(appId: number, appSlug: string): BotGitAuthor 
   };
 }
 
-function stableMetadataAad(metadata: PersistedConnectorSnapshot): Buffer {
-  // Exclude transient runtime flags (`socketConnected`, `pollingActive`, `pairingCodeExpiresAt`,
-  // and in-memory error telemetry) from AAD so live runtime transitions never re-seal disk secrets.
-  const persistedMeta: PersistedConnectorSnapshot = {
-    github: {
-      ...stripRuntimeHealth(metadata.github as unknown as Record<string, unknown>),
-      allowedRepos: [...metadata.github.allowedRepos],
-      processedMentionIds: [...metadata.github.processedMentionIds],
-    } as PersistedGitHubStatus,
-    slack: {
-      ...stripRuntimeHealth(metadata.slack as unknown as Record<string, unknown>),
-      socketConnected: false,
-    } as PersistedSlackStatus,
-    telegram: {
-      ...stripRuntimeHealth(metadata.telegram as unknown as Record<string, unknown>),
-      pollingActive: false,
-      pairingCodeExpiresAt: null,
-      allowedChatIds: [...metadata.telegram.allowedChatIds],
-    } as PersistedTelegramStatus,
-    policy: { ...metadata.policy },
-  };
-  return Buffer.from(`${VAULT_AAD_PREFIX}${JSON.stringify(persistedMeta)}`, 'utf8');
-}
-
-function legacyPhase1MetadataAad(rawMeta: Partial<PersistedConnectorSnapshot>): Buffer {
-  const {
-    autoTriageMentions: _autoTriage,
-    processedMentionIds: _processedIds,
-    ...legacyDefaultGitHub
-  } = createDefaultGitHubStatus();
-  const legacyGitHub = {
-    ...legacyDefaultGitHub,
-    ...(rawMeta.github ?? {}),
-    id: 'github' as const,
-    actorType: 'agent' as const,
-    allowedRepos: normalizeAllowlistRepos(rawMeta.github?.allowedRepos),
-  };
-  delete (legacyGitHub as Record<string, unknown>).autoTriageMentions;
-  delete (legacyGitHub as Record<string, unknown>).processedMentionIds;
-  const legacySlack = {
-    ...createDefaultSlackStatus(),
-    ...(rawMeta.slack ?? {}),
-    id: 'slack' as const,
-    actorType: 'agent' as const,
-    socketConnected: false,
-    allowedChannels: normalizeAllowlistChannels(rawMeta.slack?.allowedChannels),
-  };
-  const legacyPolicy = {
-    ...createDefaultApprovalPolicy(),
-    ...(rawMeta.policy ?? {}),
-  };
-  return Buffer.from(
-    `${VAULT_AAD_PREFIX}${JSON.stringify({
-      github: legacyGitHub,
-      slack: legacySlack,
-      policy: legacyPolicy,
-    })}`,
-    'utf8',
-  );
-}
-
-function deriveMasterKeyBytes(raw: Buffer | string): Buffer {
-  if (Buffer.isBuffer(raw)) {
-    return raw.length === 32 ? Buffer.from(raw) : createHash('sha256').update(raw).digest();
-  }
-  const trimmed = raw.trim();
-  if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
-    return Buffer.from(trimmed, 'hex');
-  }
-  return createHash('sha256').update(trimmed, 'utf8').digest();
-}
-
 /**
  * Host-Only AES-256-GCM Connector Vault (`<dataDir>/connectors/vault.enc.json`).
  *
@@ -422,6 +269,7 @@ export class HostConnectorVault {
   private readonly connectorsDir: string | null;
   private readonly vaultFilePath: string | null;
   private readonly keyFilePath: string | null;
+  private readonly cursorStore: ConnectorCursorStore;
   private readonly vaultProtection?: WindowsVaultProtectionRuntime;
   private readonly explicitMasterKey?: Buffer | string;
   private masterKey: Buffer | null = null;
@@ -452,6 +300,7 @@ export class HostConnectorVault {
     slack: createDefaultRuntimeHealth(),
     telegram: createDefaultRuntimeHealth(),
   };
+  private processedMentionSet = new Set<string>();
 
   constructor(options: HostConnectorVaultOptions = {}) {
     this.vaultProtection = options.vaultProtection;
@@ -474,9 +323,26 @@ export class HostConnectorVault {
       this.diskLoaded = true;
     }
 
+    this.cursorStore = new ConnectorCursorStore({
+      connectorsDir: this.connectorsDir,
+      vaultProtection: this.vaultProtection,
+      getSnapshot: () => ({
+        github: {
+          lastEtag: this.metadata.github.lastEtag,
+          processedMentionIds: [...this.metadata.github.processedMentionIds],
+        },
+        telegram: {
+          lastUpdateOffset: this.metadata.telegram.lastUpdateOffset,
+        },
+      }),
+      normalizeMentionIds: (ids) => normalizeProcessedMentionIds(ids, MAX_PROCESSED_MENTION_IDS),
+    });
+
     if (!options.deferLoad && this.vaultFilePath) {
       if (existsSync(this.vaultFilePath)) {
         this.loadFromDisk();
+      } else if (this.cursorStore.existsOnDisk()) {
+        this.applyCursorSidecar(this.metadata);
       }
       this.diskLoaded = true;
     }
@@ -486,12 +352,18 @@ export class HostConnectorVault {
     connectorsDir: string | null;
     vaultFilePath: string | null;
     keyFilePath: string | null;
+    cursorsFilePath: string | null;
   } {
     return {
       connectorsDir: this.connectorsDir,
       vaultFilePath: this.vaultFilePath,
       keyFilePath: this.keyFilePath,
+      cursorsFilePath: this.cursorStore.getFilePath(),
     };
+  }
+
+  async flushCursors(): Promise<void> {
+    await this.cursorStore.flush();
   }
 
   isLoaded(): boolean {
@@ -535,6 +407,9 @@ export class HostConnectorVault {
       return Boolean(this.vaultFilePath && existsSync(this.vaultFilePath));
     }
     if (!this.vaultFilePath || !existsSync(this.vaultFilePath)) {
+      if (this.cursorStore.existsOnDisk()) {
+        this.applyCursorSidecar(this.metadata);
+      }
       this.diskLoaded = true;
       this.initError = null;
       return false;
@@ -578,6 +453,35 @@ export class HostConnectorVault {
     const key = this.resolveOrCreateMasterKey(this.explicitMasterKey);
     this.masterKey = key;
     return key;
+  }
+
+  private prepareForCursorWrite(): void {
+    if (this.fatalInitError) {
+      throw this.fatalInitError;
+    }
+    if (!this.diskLoaded) {
+      this.loadFromDiskIfNeeded();
+    }
+  }
+
+  private syncProcessedMentionSet(): void {
+    this.processedMentionSet = new Set(this.metadata.github.processedMentionIds);
+  }
+
+  private applyCursorSidecar(target: PersistedConnectorSnapshot): void {
+    const loaded = this.cursorStore.loadFromDiskSync();
+    if (loaded.status === 'loaded') {
+      target.github.lastEtag = loaded.cursors.github.lastEtag;
+      target.github.processedMentionIds = loaded.cursors.github.processedMentionIds;
+      target.telegram.lastUpdateOffset = loaded.cursors.telegram.lastUpdateOffset;
+    } else if (loaded.status === 'corrupted') {
+      target.github.lastEtag = null;
+      target.github.processedMentionIds = [];
+      target.telegram.lastUpdateOffset = 0;
+    }
+    if (target === this.metadata) {
+      this.syncProcessedMentionSet();
+    }
   }
 
   private prepareForWrite(): void {
@@ -704,7 +608,7 @@ export class HostConnectorVault {
     hardenVaultFile(this.vaultFilePath, this.vaultProtection);
     const rawText = readFileSync(this.vaultFilePath, 'utf8');
     const envelope = JSON.parse(rawText) as PersistedVaultEnvelope;
-    if (!envelope || envelope.version !== 1 || !envelope.metadata || !envelope.sealed) {
+    if (!envelope || (envelope.version !== 1 && envelope.version !== 2) || !envelope.metadata || !envelope.sealed) {
       throw new Error('Malformed HostConnectorVault envelope.');
     }
 
@@ -750,7 +654,15 @@ export class HostConnectorVault {
       },
     };
 
-    const aad = hasPhase2Metadata ? stableMetadataAad(meta) : legacyPhase1MetadataAad(rawMeta);
+    const aad =
+      envelope.version === 2
+        ? stableMetadataAadV2(meta)
+        : hasPhase2Metadata
+          ? legacyV1MetadataAad(meta)
+          : legacyPhase1MetadataAad(rawMeta, {
+              normalizeRepos: normalizeAllowlistRepos,
+              normalizeChannels: normalizeAllowlistChannels,
+            });
     const unsealed = this.unsealSecrets(envelope.sealed, aad);
     const unsealedTelegram = this.unsealTelegramSecretBox(envelope.sealedTelegram);
 
@@ -761,7 +673,10 @@ export class HostConnectorVault {
     meta.slack.connected = Boolean(unsealed.slack?.xappToken && unsealed.slack?.xoxbToken);
     meta.telegram.connected = Boolean(unsealedTelegram?.botToken);
 
+    this.applyCursorSidecar(meta);
+
     this.metadata = meta;
+    this.syncProcessedMentionSet();
     this.secrets = unsealed;
     this.telegramSecrets = unsealedTelegram;
   }
@@ -772,7 +687,8 @@ export class HostConnectorVault {
       github: {
         ...this.metadata.github,
         allowedRepos: [...this.metadata.github.allowedRepos],
-        processedMentionIds: [...this.metadata.github.processedMentionIds],
+        processedMentionIds: [],
+        lastEtag: null,
         gitAuthor: this.metadata.github.gitAuthor ? { ...this.metadata.github.gitAuthor } : null,
       },
       slack: {
@@ -784,13 +700,14 @@ export class HostConnectorVault {
         ...this.metadata.telegram,
         pollingActive: false,
         pairingCodeExpiresAt: null,
+        lastUpdateOffset: 0,
         allowedChatIds: [...this.metadata.telegram.allowedChatIds],
       },
       policy: { ...this.metadata.policy },
     };
-    const aad = stableMetadataAad(persistedMetadata);
+    const aad = stableMetadataAadV2(persistedMetadata);
     const envelope: PersistedVaultEnvelope = {
-      version: 1,
+      version: 2,
       updatedAt: Date.now(),
       metadata: persistedMetadata,
       sealed: this.sealSecrets(this.secrets, aad),
@@ -843,31 +760,39 @@ export class HostConnectorVault {
     this.runtimeHealth[connector].consecutiveErrors = 0;
   }
 
+  private cloneGitHubPublicStatus(): GitHubConnectorPublicStatus {
+    return {
+      ...this.metadata.github,
+      ...this.runtimeHealth.github,
+      gitAuthor: this.metadata.github.gitAuthor ? { ...this.metadata.github.gitAuthor } : null,
+      allowedRepos: [...this.metadata.github.allowedRepos],
+      processedMentionIds: [...this.metadata.github.processedMentionIds],
+    };
+  }
+
+  private cloneTelegramPublicStatus(): TelegramConnectorPublicStatus {
+    return {
+      ...this.metadata.telegram,
+      ...this.runtimeHealth.telegram,
+      pollingActive: this.runtimeTelegramPollingActive,
+      pairingCodeExpiresAt: this.runtimeTelegramPairingExpiresAt,
+      allowedChatIds: [...this.metadata.telegram.allowedChatIds],
+    };
+  }
+
   /**
    * Returns a deep-cloned public status snapshot containing ZERO raw secrets.
    */
   getPublicSnapshot(): ConnectorPublicSnapshot {
     return {
-      github: {
-        ...this.metadata.github,
-        ...this.runtimeHealth.github,
-        gitAuthor: this.metadata.github.gitAuthor ? { ...this.metadata.github.gitAuthor } : null,
-        allowedRepos: [...this.metadata.github.allowedRepos],
-        processedMentionIds: [...this.metadata.github.processedMentionIds],
-      },
+      github: this.cloneGitHubPublicStatus(),
       slack: {
         ...this.metadata.slack,
         ...this.runtimeHealth.slack,
         socketConnected: this.runtimeSlackSocketConnected,
         allowedChannels: [...this.metadata.slack.allowedChannels],
       },
-      telegram: {
-        ...this.metadata.telegram,
-        ...this.runtimeHealth.telegram,
-        pollingActive: this.runtimeTelegramPollingActive,
-        pairingCodeExpiresAt: this.runtimeTelegramPairingExpiresAt,
-        allowedChatIds: [...this.metadata.telegram.allowedChatIds],
-      },
+      telegram: this.cloneTelegramPublicStatus(),
       policy: {
         ...this.metadata.policy,
       },
@@ -948,6 +873,9 @@ export class HostConnectorVault {
 
     this.runtimeHealth.github = createDefaultRuntimeHealth();
     this.persistToDisk();
+    if (this.cursorStore.existsOnDisk()) {
+      this.cursorStore.scheduleWrite();
+    }
     return this.getPublicSnapshot().github;
   }
 
@@ -966,7 +894,24 @@ export class HostConnectorVault {
       >
     >,
   ): GitHubConnectorPublicStatus {
-    this.prepareForWrite();
+    const hasVaultMutation =
+      patch.allowedRepos !== undefined ||
+      patch.installationId !== undefined ||
+      patch.etagPollerEnabled !== undefined ||
+      patch.autoTriageMentions !== undefined ||
+      patch.lastVerifiedAt !== undefined ||
+      patch.htmlUrl !== undefined;
+    const hasCursorMutation =
+      patch.processedMentionIds !== undefined || patch.lastEtag !== undefined;
+
+    if (hasVaultMutation) {
+      this.prepareForWrite();
+    } else if (hasCursorMutation) {
+      this.prepareForCursorWrite();
+    } else {
+      return this.getPublicSnapshot().github;
+    }
+
     const cur = this.metadata.github;
     this.metadata.github = {
       ...cur,
@@ -986,25 +931,55 @@ export class HostConnectorVault {
       ...(patch.lastEtag !== undefined ? { lastEtag: patch.lastEtag } : {}),
       ...(patch.lastVerifiedAt !== undefined ? { lastVerifiedAt: patch.lastVerifiedAt } : {}),
       ...(patch.htmlUrl !== undefined ? { htmlUrl: patch.htmlUrl } : {}),
-      updatedAt: Date.now(),
+      ...(hasVaultMutation ? { updatedAt: Date.now() } : {}),
     };
-    this.persistToDisk();
-    return this.getPublicSnapshot().github;
+    if (patch.processedMentionIds !== undefined) {
+      this.syncProcessedMentionSet();
+    }
+    if (hasVaultMutation) {
+      this.persistToDisk();
+    }
+    if (hasCursorMutation) {
+      this.cursorStore.scheduleWrite();
+    }
+    return this.cloneGitHubPublicStatus();
   }
 
   hasProcessedGitHubMention(mentionId: string): boolean {
     const key = mentionId.trim();
     if (!key) return false;
-    return this.metadata.github.processedMentionIds.includes(key);
+    return this.processedMentionSet.has(key);
   }
 
   recordProcessedGitHubMention(mentionIds: string | readonly string[]): GitHubConnectorPublicStatus {
-    const list = typeof mentionIds === 'string' ? [mentionIds] : Array.from(mentionIds);
-    const merged = normalizeProcessedMentionIds(
-      [...this.metadata.github.processedMentionIds, ...list],
-      MAX_PROCESSED_MENTION_IDS,
-    );
-    return this.updateGitHubMetadata({ processedMentionIds: merged });
+    this.prepareForCursorWrite();
+    const ids = this.metadata.github.processedMentionIds;
+    let changed = false;
+    const appendOne = (raw: string) => {
+      if (typeof raw !== 'string') return;
+      const cleaned = raw.trim();
+      if (!cleaned || this.processedMentionSet.has(cleaned)) return;
+      this.processedMentionSet.add(cleaned);
+      ids.push(cleaned);
+      changed = true;
+    };
+    if (typeof mentionIds === 'string') {
+      appendOne(mentionIds);
+    } else {
+      for (let i = 0; i < mentionIds.length; i += 1) {
+        appendOne(mentionIds[i]!);
+      }
+    }
+    if (ids.length > MAX_PROCESSED_MENTION_IDS) {
+      const evicted = ids.splice(0, ids.length - MAX_PROCESSED_MENTION_IDS);
+      for (let i = 0; i < evicted.length; i += 1) {
+        this.processedMentionSet.delete(evicted[i]!);
+      }
+    }
+    if (changed) {
+      this.cursorStore.scheduleWrite();
+    }
+    return this.cloneGitHubPublicStatus();
   }
 
   disconnectGitHub(): GitHubConnectorPublicStatus {
@@ -1012,7 +987,9 @@ export class HostConnectorVault {
     this.runtimeHealth.github = createDefaultRuntimeHealth();
     this.secrets.github = null;
     this.metadata.github = createDefaultGitHubStatus();
+    this.processedMentionSet.clear();
     this.persistToDisk();
+    this.cursorStore.persistSync();
     return this.getPublicSnapshot().github;
   }
 
@@ -1167,6 +1144,13 @@ export class HostConnectorVault {
 
     this.runtimeHealth.telegram = createDefaultRuntimeHealth();
     this.persistToDisk();
+    if (
+      typeof input.lastUpdateOffset === 'number' &&
+      Number.isInteger(input.lastUpdateOffset) &&
+      input.lastUpdateOffset >= 0
+    ) {
+      this.cursorStore.scheduleWrite();
+    }
     return this.getPublicSnapshot().telegram;
   }
 
@@ -1178,7 +1162,24 @@ export class HostConnectorVault {
       >
     >,
   ): TelegramConnectorPublicStatus {
-    this.prepareForWrite();
+    const hasVaultMutation =
+      patch.botUsername !== undefined ||
+      patch.botId !== undefined ||
+      patch.allowedChatIds !== undefined ||
+      patch.lastVerifiedAt !== undefined;
+    const hasCursorMutation =
+      patch.lastUpdateOffset !== undefined &&
+      Number.isInteger(patch.lastUpdateOffset) &&
+      patch.lastUpdateOffset >= 0;
+
+    if (hasVaultMutation) {
+      this.prepareForWrite();
+    } else if (hasCursorMutation) {
+      this.prepareForCursorWrite();
+    } else {
+      return this.getPublicSnapshot().telegram;
+    }
+
     const cur = this.metadata.telegram;
     const cleanUsername =
       patch.botUsername !== undefined
@@ -1194,16 +1195,17 @@ export class HostConnectorVault {
       ...(patch.allowedChatIds !== undefined
         ? { allowedChatIds: normalizeAllowlistChatIds(patch.allowedChatIds) }
         : {}),
-      ...(patch.lastUpdateOffset !== undefined &&
-      Number.isInteger(patch.lastUpdateOffset) &&
-      patch.lastUpdateOffset >= 0
-        ? { lastUpdateOffset: patch.lastUpdateOffset }
-        : {}),
+      ...(hasCursorMutation ? { lastUpdateOffset: patch.lastUpdateOffset } : {}),
       ...(patch.lastVerifiedAt !== undefined ? { lastVerifiedAt: patch.lastVerifiedAt } : {}),
-      updatedAt: Date.now(),
+      ...(hasVaultMutation ? { updatedAt: Date.now() } : {}),
     };
-    this.persistToDisk();
-    return this.getPublicSnapshot().telegram;
+    if (hasVaultMutation) {
+      this.persistToDisk();
+    }
+    if (hasCursorMutation) {
+      this.cursorStore.scheduleWrite();
+    }
+    return this.cloneTelegramPublicStatus();
   }
 
   setRuntimeTelegramPollingActive(active: boolean): void {
@@ -1222,6 +1224,7 @@ export class HostConnectorVault {
     this.telegramSecrets = null;
     this.metadata.telegram = createDefaultTelegramStatus();
     this.persistToDisk();
+    this.cursorStore.persistSync();
     return this.getPublicSnapshot().telegram;
   }
 
@@ -1416,7 +1419,9 @@ export class HostConnectorVault {
       telegram: nextTelegram,
       policy: nextPolicy,
     };
+    this.syncProcessedMentionSet();
     this.persistToDisk();
+    this.cursorStore.persistSync();
     return this.getPublicSnapshot();
   }
 }
