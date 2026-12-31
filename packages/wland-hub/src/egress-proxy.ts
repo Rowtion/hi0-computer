@@ -14,6 +14,13 @@ import {
   listenServerSafely,
   logEmitterError,
 } from './emitter-lifecycle.js';
+import {
+  BoundedDnsResolver,
+  DEFAULT_DNS_CACHE_MAX_ENTRIES,
+  DEFAULT_DNS_CACHE_TTL_MS,
+  DEFAULT_DNS_TIMEOUT_MS,
+  type DnsLookupFn,
+} from './egress-dns-resolver.js';
 import type { NetworkEgressPolicy } from './network-egress.js';
 import {
   BLOCKED_LOCAL_HOSTNAME_SUFFIXES,
@@ -440,15 +447,16 @@ function matchesCompiledAllowlistCanonical(canonicalHost: string, compiled: Comp
   return false;
 }
 
-export type DnsLookupFn = (host: string) => Promise<Array<{ address: string; family: number }>>;
+export {
+  BoundedDnsResolver,
+  DEFAULT_DNS_CACHE_MAX_ENTRIES,
+  DEFAULT_DNS_CACHE_TTL_MS,
+  type DnsLookupFn,
+};
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
 const DEFAULT_TUNNEL_IDLE_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_HTTP_UPSTREAM_TIMEOUT_MS = 20_000;
-const DEFAULT_DNS_TIMEOUT_MS = 5_000;
-const DEFAULT_DNS_MAX_CONCURRENCY = 2;
-const MAX_DNS_CONCURRENCY = 3; // Strictly below libuv's default 4-thread pool
-const DEFAULT_DNS_MAX_QUEUE_SIZE = 64;
 
 function normalizePositiveMs(value: number | undefined, fallback: number): number {
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
@@ -457,201 +465,25 @@ function normalizePositiveMs(value: number | undefined, fallback: number): numbe
   return fallback;
 }
 
-function normalizeDnsConcurrency(value: number | undefined): number {
-  if (typeof value === 'number' && Number.isFinite(value) && value >= 1) {
-    return Math.max(1, Math.min(MAX_DNS_CONCURRENCY, Math.floor(value)));
-  }
-  return DEFAULT_DNS_MAX_CONCURRENCY;
-}
-
-function normalizeDnsQueueSize(value: number | undefined): number {
-  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
-    return Math.floor(value);
-  }
-  return DEFAULT_DNS_MAX_QUEUE_SIZE;
-}
-
-interface DnsQueueWaiter {
-  resolve: () => void;
-  cancelled: boolean;
-}
-
-interface InFlightDnsEntry {
-  promise: Promise<Array<{ address: string; family: number }>>;
-}
-
-/**
- * Bounds OS `getaddrinfo` (`dns.promises.lookup`) concurrency below libuv's
- * 4-thread pool, deduplicates concurrent lookups for the same canonical host
- * (single-flight), bounds the wait queue, and enforces a per-lookup deadline.
- */
-class BoundedDnsResolver {
-  private readonly maxConcurrency: number;
-  private readonly maxQueueSize: number;
-  private readonly defaultTimeoutMs: number;
-  private activeCount = 0;
-  private readonly waitQueue: DnsQueueWaiter[] = [];
-  private readonly inFlight = new Map<string, InFlightDnsEntry>();
-
-  constructor(options?: {
-    maxConcurrency?: number;
-    maxQueueSize?: number;
-    timeoutMs?: number;
-  }) {
-    this.maxConcurrency = normalizeDnsConcurrency(options?.maxConcurrency);
-    this.maxQueueSize = normalizeDnsQueueSize(options?.maxQueueSize);
-    this.defaultTimeoutMs = normalizePositiveMs(options?.timeoutMs, DEFAULT_DNS_TIMEOUT_MS);
-  }
-
-  private releasePermit(): void {
-    this.activeCount = Math.max(0, this.activeCount - 1);
-    while (this.waitQueue.length > 0 && this.activeCount < this.maxConcurrency) {
-      const next = this.waitQueue.shift()!;
-      if (next.cancelled) continue;
-      this.activeCount += 1;
-      next.resolve();
-      return;
-    }
-  }
-
-  private runWithTimeout<T>(
-    promise: Promise<T>,
-    timeoutMs: number,
-    host: string,
-    onTimeout?: () => void,
-  ): Promise<T> {
-    return new Promise<T>((resolve, reject) => {
-      let settled = false;
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        onTimeout?.();
-        reject(new Error(`DNS lookup timed out for ${host} after ${timeoutMs}ms`));
-      }, timeoutMs);
-      promise.then(
-        (value) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          resolve(value);
-        },
-        (err) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          reject(err);
-        },
-      );
-    });
-  }
-
-  resolve(
-    host: string,
-    lookupFn: DnsLookupFn,
-    timeoutMs?: number,
-  ): Promise<Array<{ address: string; family: number }>> {
-    const effectiveTimeoutMs = normalizePositiveMs(timeoutMs, this.defaultTimeoutMs);
-    const existing = this.inFlight.get(host);
-    if (existing) {
-      return this.runWithTimeout(existing.promise, effectiveTimeoutMs, host);
-    }
-
-    const executeSingleFlight = (): Promise<Array<{ address: string; family: number }>> =>
-      new Promise<Array<{ address: string; family: number }>>((resolve, reject) => {
-        let settled = false;
-        let waiter: DnsQueueWaiter | null = null;
-        let timer: ReturnType<typeof setTimeout> | null = null;
-
-        const finishResolve = (value: Array<{ address: string; family: number }>) => {
-          if (settled) return;
-          settled = true;
-          if (timer !== null) {
-            clearTimeout(timer);
-            timer = null;
-          }
-          if (this.inFlight.get(host)?.promise === singleFlightPromise) {
-            this.inFlight.delete(host);
-          }
-          resolve(value);
-        };
-
-        const finishReject = (err: unknown) => {
-          if (settled) return;
-          settled = true;
-          if (timer !== null) {
-            clearTimeout(timer);
-            timer = null;
-          }
-          if (this.inFlight.get(host)?.promise === singleFlightPromise) {
-            this.inFlight.delete(host);
-          }
-          reject(err);
-        };
-
-        const startLookup = () => {
-          if (settled) {
-            this.releasePermit();
-            return;
-          }
-          let lookupPromise: Promise<Array<{ address: string; family: number }>>;
-          try {
-            lookupPromise = Promise.resolve(lookupFn(host));
-          } catch (err) {
-            this.releasePermit();
-            finishReject(err);
-            return;
-          }
-          lookupPromise.then(
-            (answers) => {
-              this.releasePermit();
-              finishResolve(answers);
-            },
-            (err) => {
-              this.releasePermit();
-              finishReject(err);
-            },
-          );
-        };
-
-        timer = setTimeout(() => {
-          if (waiter) {
-            waiter.cancelled = true;
-            const idx = this.waitQueue.indexOf(waiter);
-            if (idx >= 0) {
-              this.waitQueue.splice(idx, 1);
-            }
-          }
-          finishReject(new Error(`DNS lookup timed out for ${host} after ${effectiveTimeoutMs}ms`));
-        }, effectiveTimeoutMs);
-
-        if (this.activeCount < this.maxConcurrency) {
-          this.activeCount += 1;
-          startLookup();
-        } else if (this.waitQueue.length >= this.maxQueueSize) {
-          finishReject(new Error(`DNS lookup queue exhausted for ${host}`));
-        } else {
-          waiter = {
-            cancelled: false,
-            resolve: startLookup,
-          };
-          this.waitQueue.push(waiter);
-        }
-      });
-
-    const singleFlightPromise = executeSingleFlight();
-    // Prevent unhandled rejections if all callers time out before the shared promise settles
-    singleFlightPromise.catch(() => {});
-    this.inFlight.set(host, { promise: singleFlightPromise });
-    return singleFlightPromise;
-  }
-}
-
 const defaultOsDnsResolver = new BoundedDnsResolver();
 const customLookupResolvers = new WeakMap<DnsLookupFn, BoundedDnsResolver>();
 
+/** @internal Test helper to clear the shared default OS DNS cache and optionally inject a clock. */
+export function resetDefaultDnsCacheForTest(options?: { nowImpl?: () => number }): void {
+  defaultOsDnsResolver.clearCache();
+  defaultOsDnsResolver.setNowImplForTest(options?.nowImpl);
+}
+
 function getDefaultResolverForLookup(
   lookupImpl: DnsLookupFn | undefined,
-  options?: { dnsTimeoutMs?: number; dnsMaxConcurrency?: number; dnsMaxQueueSize?: number },
+  options?: {
+    dnsTimeoutMs?: number;
+    dnsMaxConcurrency?: number;
+    dnsMaxQueueSize?: number;
+    dnsCacheTtlMs?: number;
+    dnsCacheMaxEntries?: number;
+    dnsCacheNowImpl?: () => number;
+  },
 ): BoundedDnsResolver {
   if (!lookupImpl) {
     return defaultOsDnsResolver;
@@ -662,6 +494,9 @@ function getDefaultResolverForLookup(
       timeoutMs: options?.dnsTimeoutMs,
       maxConcurrency: options?.dnsMaxConcurrency,
       maxQueueSize: options?.dnsMaxQueueSize,
+      dnsCacheTtlMs: options?.dnsCacheTtlMs,
+      dnsCacheMaxEntries: options?.dnsCacheMaxEntries,
+      nowImpl: options?.dnsCacheNowImpl,
     });
     customLookupResolvers.set(lookupImpl, resolver);
   }
@@ -684,6 +519,9 @@ export async function resolveAndGuardHost(
     dnsTimeoutMs?: number;
     dnsMaxConcurrency?: number;
     dnsMaxQueueSize?: number;
+    dnsCacheTtlMs?: number;
+    dnsCacheMaxEntries?: number;
+    dnsCacheNowImpl?: () => number;
     dnsResolver?: BoundedDnsResolver;
   },
 ): Promise<
@@ -719,32 +557,45 @@ export async function resolveAndGuardHost(
     };
   }
 
+  const resolver =
+    options?.dnsResolver ?? getDefaultResolverForLookup(options?.lookupImpl, options);
+  const cacheDisabled = options?.dnsCacheTtlMs === 0 || options?.dnsCacheMaxEntries === 0;
+  const cachedAnswers = cacheDisabled ? null : resolver.getCached(host);
+  const fromCache = cachedAnswers !== null;
+
   let answers: Array<{ address: string; family: number }>;
-  try {
-    const resolver =
-      options?.dnsResolver ?? getDefaultResolverForLookup(options?.lookupImpl, options);
-    answers = await resolver.resolve(
-      host,
-      options?.lookupImpl ?? osDnsLookup,
-      options?.dnsTimeoutMs,
-    );
-  } catch (err) {
-    return {
-      ok: false,
-      reason: 'dns_lookup_failed',
-      detail: err instanceof Error ? err.message : String(err),
-    };
+  if (fromCache) {
+    answers = cachedAnswers;
+  } else {
+    try {
+      answers = await resolver.resolve(
+        host,
+        options?.lookupImpl ?? osDnsLookup,
+        options?.dnsTimeoutMs,
+        { bypassCache: cacheDisabled },
+      );
+    } catch (err) {
+      return {
+        ok: false,
+        reason: 'dns_lookup_failed',
+        detail: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   if (!answers || answers.length === 0) {
+    if (fromCache) {
+      resolver.evict(host);
+    }
     return { ok: false, reason: 'dns_lookup_failed', detail: `No DNS records for ${host}` };
   }
 
-  const localIps = collectLocalInterfaceIps();
+  const ifaceSnapshot = getNetworkInterfaceSnapshot();
+  const localIps = ifaceSnapshot.localIps;
   const allowFakeIpTun =
     typeof options?.allowFakeIpTun === 'boolean'
       ? options.allowFakeIpTun
-      : !options?.lookupImpl && hasActiveFakeIpTunInterface();
+      : !options?.lookupImpl && ifaceSnapshot.fakeIpTunDetected;
   let firstAllowed: { ip: string; family: 4 | 6 } | null = null;
   for (const ans of answers) {
     const check = classifyResolvedAddress(ans.address, {
@@ -753,6 +604,9 @@ export async function resolveAndGuardHost(
       localIps,
     });
     if (!check.allowed) {
+      if (fromCache) {
+        resolver.evict(host);
+      }
       // Fail-closed: if ANY DNS answer for this host points to a private/metadata/loopback IP, refuse the hop!
       return { ok: false, reason: 'resolved_address_denied', detail: `${host} -> ${check.reason}` };
     }
@@ -762,7 +616,13 @@ export async function resolveAndGuardHost(
   }
 
   if (!firstAllowed) {
+    if (fromCache) {
+      resolver.evict(host);
+    }
     return { ok: false, reason: 'dns_lookup_failed', detail: `No usable addresses for ${host}` };
+  }
+  if (!fromCache && !cacheDisabled) {
+    resolver.setCached(host, answers);
   }
   return {
     ok: true,
@@ -912,6 +772,12 @@ export interface HostEgressProxyOptions {
   dnsMaxConcurrency?: number;
   /** Maximum queued DNS lookups waiting for a concurrency permit (default 64). */
   dnsMaxQueueSize?: number;
+  /** Positive DNS cache TTL in milliseconds (default 15_000ms; set to 0 to disable caching). */
+  dnsCacheTtlMs?: number;
+  /** Maximum entries in the positive DNS cache (default 512). */
+  dnsCacheMaxEntries?: number;
+  /** Optional clock override for deterministic DNS cache TTL tests. */
+  dnsCacheNowImpl?: () => number;
   /** Optional TCP dialer override (primarily for deterministic unit tests). */
   connectImpl?: (options: { host: string; port: number; family: 4 | 6 }) => Socket;
 }
@@ -1047,12 +913,18 @@ export class HostEgressProxy {
     const hasCustomDnsPool =
       options.lookupImpl !== undefined ||
       options.dnsMaxConcurrency !== undefined ||
-      options.dnsMaxQueueSize !== undefined;
+      options.dnsMaxQueueSize !== undefined ||
+      options.dnsCacheTtlMs !== undefined ||
+      options.dnsCacheMaxEntries !== undefined ||
+      options.dnsCacheNowImpl !== undefined;
     this.dnsResolver = hasCustomDnsPool
       ? new BoundedDnsResolver({
           timeoutMs: this.dnsTimeoutMs,
           maxConcurrency: options.dnsMaxConcurrency,
           maxQueueSize: options.dnsMaxQueueSize,
+          dnsCacheTtlMs: options.dnsCacheTtlMs,
+          dnsCacheMaxEntries: options.dnsCacheMaxEntries,
+          nowImpl: options.dnsCacheNowImpl,
         })
       : defaultOsDnsResolver;
     this.detectFakeIpTun = options.detectFakeIpTun ?? hasActiveFakeIpTunInterface;
@@ -1909,15 +1781,20 @@ export class HostEgressProxy {
       {
         peer: clientSocket,
         onError: (err) => {
-          if (!connected && !clientSocket.destroyed) {
-            const isTimeout = (err as NodeJS.ErrnoException)?.code === 'ETIMEDOUT';
-            const statusLine = isTimeout
-              ? 'HTTP/1.1 504 Gateway Timeout\r\nConnection: close\r\n\r\n'
-              : 'HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n';
-            try {
-              clientSocket.write(statusLine);
-            } catch {
-              // Ignore write failure on closing socket
+          if (!connected) {
+            if (!isAllowedDevPortConnect) {
+              this.dnsResolver.evict(decision.canonicalHost);
+            }
+            if (!clientSocket.destroyed) {
+              const isTimeout = (err as NodeJS.ErrnoException)?.code === 'ETIMEDOUT';
+              const statusLine = isTimeout
+                ? 'HTTP/1.1 504 Gateway Timeout\r\nConnection: close\r\n\r\n'
+                : 'HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n';
+              try {
+                clientSocket.write(statusLine);
+              } catch {
+                // Ignore write failure on closing socket
+              }
             }
           }
         },
@@ -2376,6 +2253,9 @@ export class HostEgressProxy {
     });
 
     upReq.once('error', (err) => {
+      if (!isAllowedBrowserLoopback && !browserRewrite && !activeUpRes) {
+        this.dnsResolver.evict(decision.canonicalHost);
+      }
       logEmitterError(
         {
           subsystem: 'egress-proxy',
