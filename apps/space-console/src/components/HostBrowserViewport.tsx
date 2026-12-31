@@ -1,6 +1,10 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
 import { sharedHumanInputCoordinator } from '../managed-agent/human-input-coordinator';
+import {
+  clearHostBrowserCursor,
+  publishHostBrowserCursor,
+} from '../stores/host-browser-cursor-store';
 import { Button, Textarea } from '../ui';
 import {
   buildHostBrowserWsUrl,
@@ -134,8 +138,6 @@ export interface HostBrowserViewportProps {
   remoteViewport?: HostBrowserViewportSize | null;
   /** Called whenever the server pushes a { type: 'state', ... } update. */
   onStateChange?: (state: HostBrowserStateMessage) => void;
-  /** Called whenever the server pushes a { type: 'cursor', ... } update. */
-  onAgentCursor?: (cursor: HostBrowserCursorMessage) => void;
   /** Called when the user interacts with the canvas so the parent window can raise/focus. */
   onInteract?: () => void;
   /** Called when the user right-clicks on the interactive canvas (Shift+RightClick still passes through to the page). */
@@ -986,7 +988,6 @@ export function HostBrowserViewport({
   wsUrl,
   remoteViewport = null,
   onStateChange,
-  onAgentCursor,
   onInteract,
   onContextMenuRequest,
   onConnectionChange,
@@ -1012,8 +1013,6 @@ export function HostBrowserViewport({
   preserveDesktopLayoutRef.current = preserveDesktopLayout;
   const onStateChangeRef = useRef(onStateChange);
   onStateChangeRef.current = onStateChange;
-  const onAgentCursorRef = useRef(onAgentCursor);
-  onAgentCursorRef.current = onAgentCursor;
   const onInteractRef = useRef(onInteract);
   onInteractRef.current = onInteract;
   const onContextMenuRequestRef = useRef(onContextMenuRequest);
@@ -1595,7 +1594,7 @@ export function HostBrowserViewport({
               typeof parsed.x === 'number' &&
               typeof parsed.y === 'number'
             ) {
-              onAgentCursorRef.current?.(parsed as unknown as HostBrowserCursorMessage);
+              publishHostBrowserCursor(parsed as unknown as HostBrowserCursorMessage);
             }
           } catch {
             // Ignore malformed JSON control frame
@@ -1619,6 +1618,7 @@ export function HostBrowserViewport({
       onCloseQuietly: () => {
         pendingFrame = null;
         wsRef.current = null;
+        clearHostBrowserCursor();
       },
       onScheduleReconnect: () => {
         setConnectionState('reconnecting');

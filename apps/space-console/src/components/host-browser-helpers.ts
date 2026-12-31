@@ -651,8 +651,6 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
   const [lastDownload, setLastDownload] = useState<HostBrowserDownloadNotice | null>(null);
   const [activeSurface, setActiveSurface] = useState<HostBrowserActiveSurface>(null);
   const activeSurfaceRef = useRef<HostBrowserActiveSurface>(null);
-  const [cursor, setCursor] = useState<HostBrowserCursorMessage | null>(null);
-  const cursorTimerRef = useRef<number | null>(null);
 
   const isHostBrowserMode = available;
   const isHostBrowserModeRef = useRef(isHostBrowserMode);
@@ -781,15 +779,6 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
     };
   }, [isHostBrowserMode, opts.hasVisibleBrowserWindow, opts.clientId]);
 
-  useEffect(() => {
-    return () => {
-      if (cursorTimerRef.current !== null) {
-        window.clearTimeout(cursorTimerRef.current);
-        cursorTimerRef.current = null;
-      }
-    };
-  }, []);
-
   const handleStateChange = (state: HostBrowserStateMessage) => {
     updateViewport(state.viewport);
     if (state.lastDownload) {
@@ -821,17 +810,6 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
   };
   handleStateChangeRef.current = handleStateChange;
 
-  const handleAgentCursor = (msg: HostBrowserCursorMessage) => {
-    setCursor(msg);
-    if (cursorTimerRef.current !== null) {
-      window.clearTimeout(cursorTimerRef.current);
-    }
-    cursorTimerRef.current = window.setTimeout(() => {
-      cursorTimerRef.current = null;
-      setCursor(null);
-    }, 2200);
-  };
-
   return {
     isHostBrowserMode,
     isHostBrowserModeRef,
@@ -841,10 +819,8 @@ export function useHostBrowserController(opts: UseHostBrowserControllerOptions) 
     lastDownload,
     activeSurface,
     activeSurfaceRef,
-    cursor,
     markHostBrowserMode,
     refreshStatus: () => refreshStatusRef.current(),
     handleStateChange,
-    handleAgentCursor,
   };
 }

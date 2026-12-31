@@ -1,4 +1,4 @@
-import { memo, Suspense, useCallback, useEffect, useRef, useState, type DragEvent as ReactDragEvent } from 'react';
+import { memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { Upload } from 'lucide-react';
 import { useLiveAnnouncer } from './ui';
@@ -16,7 +16,10 @@ import {
 import wasmUrl from 'wland/wland.wasm?url';
 import type { ControlState } from '@hi0/protocol';
 import type { LiveActivityHighlight } from './types/activity';
-import { AgentPointerOverlay } from './components/AgentPointerOverlay';
+import {
+  HostBrowserPointerOverlayHost,
+  StagePointerOverlayHost,
+} from './components/AgentPointerOverlayHost';
 import { ModalSuspenseFallback } from './components/ModalSuspenseFallback';
 import { SurfaceErrorBoundary } from './components/SurfaceErrorBoundary';
 import { renderFirstPartyTitlebarIconSvg } from './AppIcon';
@@ -64,11 +67,9 @@ import {
 } from './components/spatial-browser-canvas';
 import type { SpatialTaskWindowData } from './components/SpatialTaskWindowCard';
 import {
-  computeContainedRect,
   createHostBrowserWindowEntry,
   HOST_BROWSER_HIDDEN_SLEEP_MS,
   reconcileHostBrowserTabs,
-  resolveHostBrowserPointerHighlight,
   resolveHostBrowserSurfaceHandoff,
   shouldHideWaylandStatusPill,
   shouldSleepHostBrowserStream,
@@ -4337,136 +4338,45 @@ export const WlandStage = memo(function WlandStage({
   const activeAgentLabel = agentIdentity?.label?.trim() || '';
   const activeAgentColor = agentIdentity?.color || '';
 
-  const hostBrowserHighlight = resolveHostBrowserPointerHighlight({
-    isHostBrowserMode: hostBrowser.isHostBrowserMode,
-    browserVisible: hasBrowserWindow && !browserMinimized,
-    isAgentControl,
-    actionHighlight,
-    targetsNonBrowserWayland: Boolean(
-      actionHighlight?.windowKey &&
-        actionHighlight.windowKey !== HOST_BROWSER_WINDOW_KEY &&
-        wlandRef.current?.view.windows().some((v) => v.key === actionHighlight.windowKey),
+  const browserVisible = hasBrowserWindow && !browserMinimized;
+  const targetsNonBrowserWayland = Boolean(
+    actionHighlight?.windowKey &&
+      actionHighlight.windowKey !== HOST_BROWSER_WINDOW_KEY &&
+      wlandRef.current?.view.windows().some((v) => v.key === actionHighlight.windowKey),
+  );
+  const actionHighlightTargetsHostBrowser = Boolean(
+    hostBrowser.isHostBrowserMode &&
+      browserVisible &&
+      actionHighlight &&
+      actionHighlight.windowKey !== 'stage' &&
+      !targetsNonBrowserWayland,
+  );
+
+  const browserViewportOverlay = useMemo(
+    () => (
+      <HostBrowserPointerOverlayHost
+        isHostBrowserMode={hostBrowser.isHostBrowserMode}
+        browserVisible={browserVisible}
+        isAgentControl={isAgentControl}
+        actionHighlight={actionHighlight}
+        targetsNonBrowserWayland={targetsNonBrowserWayland}
+        viewportRef={browserViewportRef}
+        remoteViewport={hostBrowser.viewport}
+        agentLabel={activeAgentLabel}
+        agentColor={activeAgentColor}
+      />
     ),
-    hostBrowserCursor: hostBrowser.cursor,
-    agentLabel: activeAgentLabel,
-    agentColor: activeAgentColor,
-  });
-
-  const livePointerPlacement = (() => {
-    if (hostBrowserHighlight && browserViewportRef.current) {
-      const vpW = browserViewportRef.current.clientWidth;
-      const vpH = browserViewportRef.current.clientHeight;
-      const logicalW = hostBrowser.viewport.width > 0 ? hostBrowser.viewport.width : vpW;
-      const logicalH = hostBrowser.viewport.height > 0 ? hostBrowser.viewport.height : vpH;
-      if (vpW > 0 && vpH > 0 && logicalW > 0 && logicalH > 0) {
-        const canvasEl = browserViewportRef.current.querySelector<HTMLCanvasElement>(
-          '.hi0-host-browser-canvas',
-        );
-        const box =
-          canvasEl && canvasEl.offsetWidth > 0 && canvasEl.offsetHeight > 0
-            ? {
-                left: canvasEl.offsetLeft,
-                top: canvasEl.offsetTop,
-                width: canvasEl.offsetWidth,
-                height: canvasEl.offsetHeight,
-              }
-            : (() => {
-                const contained = computeContainedRect(vpW, vpH, logicalW, logicalH);
-                return {
-                  left: contained.left,
-                  top: contained.top,
-                  width: contained.width,
-                  height: contained.height,
-                };
-              })();
-        return {
-          kind: 'browser' as const,
-          highlight: hostBrowserHighlight,
-          box,
-          logicalWin: { x: 0, y: 0, width: logicalW, height: logicalH },
-        };
-      }
-    }
-
-    if (!actionHighlight) return null;
-    const stageEl = stageRef.current;
-    if (actionHighlight.windowKey === 'stage') {
-      const stageW = Math.max(320, stageEl?.clientWidth || stageViewport.width || 1280);
-      const stageH = Math.max(240, stageEl?.clientHeight || stageViewport.height || 800);
-      return {
-        kind: 'stage' as const,
-        highlight: actionHighlight,
-        box: {
-          left: 0,
-          top: 0,
-          width: stageW,
-          height: stageH,
-        },
-        logicalWin: { x: 0, y: 0, width: 1000, height: 1000 },
-      };
-    }
-
-    const wl = wlandRef.current;
-    const allViewWins = wl ? wl.view.windows() : [];
-    const targetKey = actionHighlight.windowKey ?? null;
-
-    if (!stageEl) return null;
-    const targetVw =
-      (targetKey ? allViewWins.find((v) => v.key === targetKey) : undefined) ??
-      allViewWins.find((v) => v.element.style.display !== 'none');
-    if (!targetVw) {
-      const stageW = Math.max(320, stageEl.clientWidth || stageViewport.width || 1280);
-      const stageH = Math.max(240, stageEl.clientHeight || stageViewport.height || 800);
-      return {
-        kind: 'stage' as const,
-        highlight: actionHighlight,
-        box: { left: 0, top: 0, width: stageW, height: stageH },
-        logicalWin: { x: 0, y: 0, width: stageW, height: stageH },
-      };
-    }
-    const stageRect = stageEl.getBoundingClientRect();
-    const winRect = targetVw.element.getBoundingClientRect();
-    if (winRect.width <= 0 || winRect.height <= 0) return null;
-    const geom = agentWindowGeoms[targetVw.key];
-    return {
-      kind: 'stage' as const,
-      highlight: actionHighlight,
-      box: {
-        left: Math.round(winRect.left - stageRect.left),
-        top: Math.round(winRect.top - stageRect.top),
-        width: Math.round(winRect.width),
-        height: Math.round(winRect.height),
-      },
-      logicalWin: geom
-        ? { x: geom.x, y: geom.y, width: geom.width, height: geom.height }
-        : {
-            x: targetVw.element.offsetLeft,
-            y: targetVw.element.offsetTop,
-            width: targetVw.element.offsetWidth || Math.round(winRect.width),
-            height: targetVw.element.offsetHeight || Math.round(winRect.height),
-          },
-    };
-  })();
-
-  const browserViewportOverlay =
-    livePointerPlacement?.kind === 'browser' && livePointerPlacement.highlight ? (
-      <div
-        style={{
-          position: 'absolute',
-          left: `${livePointerPlacement.box.left}px`,
-          top: `${livePointerPlacement.box.top}px`,
-          width: `${livePointerPlacement.box.width}px`,
-          height: `${livePointerPlacement.box.height}px`,
-          pointerEvents: 'none',
-          zIndex: 30,
-        }}
-      >
-        <AgentPointerOverlay
-          highlight={livePointerPlacement.highlight}
-          win={livePointerPlacement.logicalWin}
-        />
-      </div>
-    ) : null;
+    [
+      hostBrowser.isHostBrowserMode,
+      browserVisible,
+      isAgentControl,
+      actionHighlight,
+      targetsNonBrowserWayland,
+      hostBrowser.viewport,
+      activeAgentLabel,
+      activeAgentColor,
+    ],
+  );
 
   const isFullscreenSpatialStage =
     (unifiedSpatialStage && !showBrowserInstallGuide) || isFullscreenCanvasOverview;
@@ -4519,7 +4429,6 @@ export const WlandStage = memo(function WlandStage({
           reconnectWakeKey={controlState}
           preserveDesktopLayout={!unifiedSpatialStage && effectiveBrowserLayout !== 'single'}
           onStateChange={hostBrowser.handleStateChange}
-          onAgentCursor={hostBrowser.handleAgentCursor}
           onConnectionChange={(state) => setHostBrowserConnected(state === 'connected')}
           onInteract={() => {
             setBrowserContextMenu(null);
@@ -4634,21 +4543,14 @@ export const WlandStage = memo(function WlandStage({
         aria-label={t('stage.canvasAria')}
       />
 
-      {livePointerPlacement?.kind === 'stage' && actionHighlight ? (
-        <div
-          style={{
-            position: 'absolute',
-            left: `${livePointerPlacement.box.left}px`,
-            top: `${livePointerPlacement.box.top}px`,
-            width: `${livePointerPlacement.box.width}px`,
-            height: `${livePointerPlacement.box.height}px`,
-            pointerEvents: 'none',
-            zIndex: 4300,
-          }}
-        >
-          <AgentPointerOverlay highlight={actionHighlight} win={livePointerPlacement.logicalWin} />
-        </div>
-      ) : null}
+      <StagePointerOverlayHost
+        actionHighlight={actionHighlight}
+        suppressedByBrowserOverlay={actionHighlightTargetsHostBrowser}
+        stageRef={stageRef}
+        stageViewport={stageViewport}
+        wlandRef={wlandRef}
+        agentWindowGeoms={agentWindowGeoms}
+      />
 
       {shouldRenderBrowserWindow &&
       containerReady &&
