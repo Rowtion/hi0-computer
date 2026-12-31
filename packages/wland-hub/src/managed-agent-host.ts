@@ -118,15 +118,17 @@ import {
   type DurableManagedAgentBackendOptions,
 } from './managed-agent-durable-backend.js';
 import {
-  diffWorkspaceTree,
+  createCoalescedOutputsLister,
   normalizeWorkspaceOutputPath,
   resolveWorkspaceOpenTarget,
   snapshotWorkspaceTree,
   statWorkspaceTargetPath,
+  WorkspaceChangeWatcher,
   type ActivityEntry,
   type ActivitySessionTracker,
   type ActivityStreamEvent,
   type OutputOwnerInfo,
+  type WorkspaceChangeWatermark,
   type WorkspaceOutputItem,
 } from './activity.js';
 import { isExplicitPrivacyTakeoverActive, type InputArbiter } from './arbiter.js';
@@ -687,6 +689,7 @@ export interface ManagedAgentHostDeps {
   hasActivitySubscribers?: () => boolean;
   snapshotWorkspaceTree?: typeof snapshotWorkspaceTree;
   statWorkspaceTargetPath?: typeof statWorkspaceTargetPath;
+  workspaceWatcher?: WorkspaceChangeWatcher;
   /** Mints an isolated separate-origin preview URL for `/workspace/out/*` HTML & image deliverables. */
   issueFilePreviewUrl?: (spaceDir: string, relPath: string) => string | null;
   /** Broadcasts a presented HTML report or image directly onto Hi0's Spatial Canvas window strip. */
@@ -3328,13 +3331,22 @@ function createDefaultInMemoryBackend(
  */
 export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgentHost {
   let kernelActionSeq = 0;
+  let declaredOutputsRevision = 0;
   const takeWorkspaceSnapshot = deps.snapshotWorkspaceTree ?? snapshotWorkspaceTree;
   const checkWorkspaceTargetPath = deps.statWorkspaceTargetPath ?? statWorkspaceTargetPath;
+  const ownsWorkspaceWatcher = !deps.workspaceWatcher;
+  const workspaceWatcher = deps.workspaceWatcher ?? new WorkspaceChangeWatcher({
+    hasActivitySubscribers: deps.hasActivitySubscribers,
+    snapshotWorkspaceTree: takeWorkspaceSnapshot,
+    statWorkspaceTargetPath: checkWorkspaceTargetPath,
+  });
+  const listOutputsWithOwners = createCoalescedOutputsLister(deps.listOutputsWithOwners);
   const inflightKernelEntries = new Map<
     string,
     {
       entry: ActivityEntry;
-      wsBefore: ReturnType<typeof snapshotWorkspaceTree> | null;
+      opaqueWatermark: WorkspaceChangeWatermark | null;
+      declaredOutputsRevisionAtStart: number;
       explicitWrittenPath: string | null;
       shellRunId: string | null;
       streamRedactors: Record<'stdout' | 'stderr', StreamingSecretRedactor>;
@@ -3505,12 +3517,9 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       const hasSubscribersAtStart = deps.hasActivitySubscribers
         ? deps.hasActivitySubscribers()
         : true;
-      const wsBefore =
-        isOpaqueKernelTool && hasSubscribersAtStart
-          ? takeWorkspaceSnapshot(wsRoot).catch(
-              () => new Map<string, { mtimeMs: number; size: number }>(),
-            )
-          : null;
+      const opaqueWatermark = isOpaqueKernelTool && hasSubscribersAtStart
+        ? workspaceWatcher.captureWatermark(wsRoot, { snapshotWorkspaceTree: takeWorkspaceSnapshot })
+        : null;
       const shellRunId = ev.toolName === 'shell' && commandText ? actionId : null;
       if (shellRunId && commandText) {
         deps.shellRuns.startRun(
@@ -3531,7 +3540,8 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
 
       inflightKernelEntries.set(key, {
         entry,
-        wsBefore,
+        opaqueWatermark,
+        declaredOutputsRevisionAtStart: declaredOutputsRevision,
         explicitWrittenPath: startExplicitWrittenPath,
         shellRunId,
         streamRedactors: {
@@ -3662,11 +3672,13 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
             ...(completedMeta?.liveHierarchy ? { liveHierarchy: completedMeta.liveHierarchy } : {}),
           });
         };
-        if (!hasSubscribers) {
+        const hasWorkspaceDiff = Boolean(inflight.entry.workspaceDiff?.length);
+        const hasDeclaredChange = declaredOutputsRevision !== inflight.declaredOutputsRevisionAtStart;
+        if (!hasSubscribers || (!hasWorkspaceDiff && !hasDeclaredChange)) {
           emitDone();
           return;
         }
-        const outputsOrPromise = deps.listOutputsWithOwners(wsRoot);
+        const outputsOrPromise = listOutputsWithOwners(wsRoot);
         if (Array.isArray(outputsOrPromise)) {
           emitDone(outputsOrPromise);
         } else {
@@ -3725,15 +3737,14 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       } else if (explicitWrittenPath) {
         applyExplicitWrittenPath();
         finalizeDone();
-      } else if (inflight.wsBefore && hasSubscribersAtDone) {
-        const beforePromise = inflight.wsBefore;
+      } else if (inflight.opaqueWatermark && hasSubscribersAtDone) {
+        const watermark = inflight.opaqueWatermark;
         void (async () => {
           try {
-            const before = await beforePromise;
-            const wsAfter = await takeWorkspaceSnapshot(wsRoot).catch(
-              () => new Map<string, { mtimeMs: number; size: number }>(),
-            );
-            const diff = diffWorkspaceTree(before, wsAfter);
+            const diff = await workspaceWatcher.resolveDiff(watermark, {
+              snapshotWorkspaceTree: takeWorkspaceSnapshot,
+              statWorkspaceTargetPath: checkWorkspaceTargetPath,
+            });
             if (diff.length > 0) {
               inflight.entry.workspaceDiff = diff;
               for (const p of diff) {
@@ -4094,6 +4105,9 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         extraRoots,
       });
 
+      if (declared.length > 0) {
+        declaredOutputsRevision += 1;
+      }
       if (declared.length === 0) {
         return {
           type: 'libfx.tool-result',
@@ -5738,6 +5752,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       if (!runtimeClosePromise) {
         runtimeClosePromise = (async () => {
           schedulerRef?.close();
+          if (ownsWorkspaceWatcher) workspaceWatcher.close();
           if (backend.closeRuntime) {
             await backend.closeRuntime(closeOptions);
           } else {
@@ -5763,6 +5778,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
             if (!runtimeClosePromise) {
               runtimeClosePromise = (async () => {
                 schedulerRef?.close();
+                if (ownsWorkspaceWatcher) workspaceWatcher.close();
                 if (backend.closeRuntime) {
                   await backend.closeRuntime();
                 } else {

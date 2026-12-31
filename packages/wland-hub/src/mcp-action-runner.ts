@@ -13,8 +13,8 @@ import type {
   ToolResponse,
 } from '@hi0/protocol';
 import {
+  createCoalescedOutputsLister,
   describeMcpToolCall,
-  diffWorkspaceTree,
   formatToolInputPreview,
   formatToolResultPreview,
   inferActionTier,
@@ -22,6 +22,7 @@ import {
   parseWorkDeclaration,
   snapshotWorkspaceTree,
   statWorkspaceTargetPath,
+  WorkspaceChangeWatcher,
   type ActivityEntry,
   type ActivitySessionTracker,
   type ActivityStreamEvent,
@@ -200,12 +201,20 @@ export function createMcpActionRunner(deps: {
   }) => void;
   snapshotWorkspaceTree?: typeof snapshotWorkspaceTree;
   statWorkspaceTargetPath?: typeof statWorkspaceTargetPath;
+  workspaceWatcher?: WorkspaceChangeWatcher;
 }) {
   let actionSeq = 0;
-  let postActionEmitChain: Promise<void> = Promise.resolve();
   const elapsedActionClock = new ElapsedActionClock();
   const takeWorkspaceSnapshot = deps.snapshotWorkspaceTree ?? snapshotWorkspaceTree;
   const checkWorkspaceTargetPath = deps.statWorkspaceTargetPath ?? statWorkspaceTargetPath;
+  const workspaceWatcher =
+    deps.workspaceWatcher ??
+    new WorkspaceChangeWatcher({
+      hasActivitySubscribers: deps.hasActivitySubscribers,
+      snapshotWorkspaceTree: takeWorkspaceSnapshot,
+      statWorkspaceTargetPath: checkWorkspaceTargetPath,
+    });
+  const listOutputsWithOwners = createCoalescedOutputsLister(deps.listOutputsWithOwners);
 
   const BROWSER_OBSERVE_RPC_METHODS = new Set<string>([
     '__hi0_browser_console__',
@@ -498,11 +507,11 @@ export function createMcpActionRunner(deps: {
     const isOpaqueMutatingTool =
       !isNestedCodeMode && (tool === 'shell_exec' || tool === 'hi0_execute');
     const hasSubscribersAtStart = deps.hasActivitySubscribers ? deps.hasActivitySubscribers() : true;
-    const wsBeforePromise =
+    const opaqueWatermark =
       isOpaqueMutatingTool && hasSubscribersAtStart
-        ? takeWorkspaceSnapshot(currentSpaceState.spaceDir || deps.workspaceDir).catch(
-            () => new Map<string, { mtimeMs: number; size: number }>(),
-          )
+        ? workspaceWatcher.captureWatermark(currentSpaceState.spaceDir || deps.workspaceDir, {
+            snapshotWorkspaceTree: takeWorkspaceSnapshot,
+          })
         : null;
 
     deps.broadcastControlEvent({
@@ -3262,7 +3271,7 @@ export function createMcpActionRunner(deps: {
       if (shouldBroadcastOutputs && hasSubscribers) {
         let recentOutputs: Awaited<ReturnType<typeof deps.listOutputsWithOwners>> | undefined;
         try {
-          recentOutputs = await deps.listOutputsWithOwners(wsRoot);
+          recentOutputs = await listOutputsWithOwners(wsRoot);
         } catch {
           // Never drop activity.done on output listing errors
         } finally {
@@ -3273,21 +3282,16 @@ export function createMcpActionRunner(deps: {
       }
     };
 
-    const enqueuePostActionJob = (job: () => Promise<void>): void => {
-      postActionEmitChain = postActionEmitChain.then(job).catch(() => {});
-    };
-
     const resolvedExplicitTargetPath = isKnownPathMutatingTool
       ? (hasScreenshotSaveAs && typeof entry.savedPath === 'string'
           ? normalizeWorkspaceOutputPath(entry.savedPath)
           : null) ?? explicitTargetPath
       : null;
     const hasSubscribers = deps.hasActivitySubscribers ? deps.hasActivitySubscribers() : true;
-    const shouldBroadcastOutputs =
-      declaredDeliverables.length > 0 || codeModeDeliveredCount > 0;
 
     if (resolvedExplicitTargetPath && finalResult.ok) {
-      enqueuePostActionJob(async () => {
+      // Independent fast lane for known-path writes: never waits behind opaque diff jobs
+      void (async () => {
         let workspaceDiff: string[] = [];
         try {
           const verifiedPath = await checkWorkspaceTargetPath(wsRoot, resolvedExplicitTargetPath);
@@ -3300,16 +3304,16 @@ export function createMcpActionRunner(deps: {
           // Never drop action.result or activity.done on filesystem errors
         }
         await emitActionResultAndDone(workspaceDiff);
-      });
-    } else if (wsBeforePromise && hasSubscribers) {
-      enqueuePostActionJob(async () => {
+      })().catch(() => {});
+    } else if (opaqueWatermark && hasSubscribers) {
+      // Independent opaque diff lane: watcher-driven with automatic single-flight fallback
+      void (async () => {
         let workspaceDiff: string[] = [];
         try {
-          const wsBefore = await wsBeforePromise;
-          const wsAfter = await takeWorkspaceSnapshot(wsRoot).catch(
-            () => new Map<string, { mtimeMs: number; size: number }>(),
-          );
-          workspaceDiff = diffWorkspaceTree(wsBefore, wsAfter);
+          workspaceDiff = await workspaceWatcher.resolveDiff(opaqueWatermark, {
+            snapshotWorkspaceTree: takeWorkspaceSnapshot,
+            statWorkspaceTargetPath: checkWorkspaceTargetPath,
+          });
           if (workspaceDiff.length > 0) {
             entry.workspaceDiff = workspaceDiff;
             for (const p of workspaceDiff) {
@@ -3320,11 +3324,9 @@ export function createMcpActionRunner(deps: {
           // Never drop action.result or activity.done on filesystem errors
         }
         await emitActionResultAndDone(workspaceDiff);
-      });
-    } else if (shouldBroadcastOutputs && hasSubscribers) {
-      enqueuePostActionJob(() => emitActionResultAndDone([]));
+      })().catch(() => {});
     } else {
-      void emitActionResultAndDone([]);
+      void emitActionResultAndDone([]).catch(() => {});
     }
 
     return finalResult;

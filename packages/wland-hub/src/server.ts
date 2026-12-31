@@ -31,7 +31,9 @@ import {
 import { WebSocket, WebSocketServer } from 'ws';
 import {
   ActivitySessionTracker,
+  createCoalescedOutputsLister,
   resolveWorkspaceOpenTarget,
+  WorkspaceChangeWatcher,
   type ActivityEntry,
   type ActivityStreamEvent,
   type OutputOwnerInfo,
@@ -1206,14 +1208,20 @@ export async function createHubServer(options: HubServerOptions = {}) {
     getSpaceDir: () => currentSpaceState.spaceDir || options.workspaceDir,
   });
 
-  function listOutputsWithOwners(wsRoot: string | undefined, limit = 120) {
-    const extraRoots = getEffectiveSpaceRoots();
-    const resolveOwner = (uid: string) => {
-      const u = osUsers.get(uid);
-      return u ? { userId: u.id, displayName: u.displayName, color: u.color } : null;
-    };
-    return declaredOutputs.listAsync(wsRoot, extraRoots, resolveOwner, limit);
-  }
+  const workspaceWatcher = new WorkspaceChangeWatcher({
+    hasActivitySubscribers: () => activityClients.size > 0,
+  });
+
+  const listOutputsWithOwners = createCoalescedOutputsLister(
+    (wsRoot: string | undefined, limit = 120) => {
+      const extraRoots = getEffectiveSpaceRoots();
+      const resolveOwner = (uid: string) => {
+        const u = osUsers.get(uid);
+        return u ? { userId: u.id, displayName: u.displayName, color: u.color } : null;
+      };
+      return declaredOutputs.listAsync(wsRoot, extraRoots, resolveOwner, limit);
+    },
+  );
 
   function extractBearerToken(req: IncomingMessage, _url: URL): string | undefined {
     const auth = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
@@ -2447,6 +2455,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     broadcastControlEvent,
     broadcastActivityEvent,
     hasActivitySubscribers: () => activityClients.size > 0,
+    workspaceWatcher,
     onAgentCursor: (cursor) => {
       if (
         hostBrowserRoutes.isEnabled() &&
@@ -2600,7 +2609,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
     pendingFolderLinkRequests,
     getCurrentSpaceState: () => currentSpaceState,
     setCurrentSpaceState: (next) => {
+      const prevDir = currentSpaceState.spaceDir;
       currentSpaceState = next;
+      if (prevDir && prevDir !== next.spaceDir) workspaceWatcher.closeWorkspace(prevDir);
     },
     getEffectiveSpaceRoots,
     listPendingFolderLinkRequests,
@@ -2701,7 +2712,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
     buildUninstallerDeps,
     abortActiveCodeModeRuns,
     setCurrentSpaceState: (next) => {
+      const prevDir = currentSpaceState.spaceDir;
       currentSpaceState = next;
+      if (prevDir && prevDir !== next.spaceDir) workspaceWatcher.closeWorkspace(prevDir);
     },
     broadcastWallpaperChanged: (payload) => {
       seq += 1;
@@ -3349,6 +3362,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     recordMcpClient, getLastHumanClientId, setLastHumanClientId, settleExternalAgentIdle, runMcpTool,
     nextSeq: () => { seq += 1; return seq; }, makeStateEvent, broadcastControlEvent, broadcastActivityEvent,
     hasActivitySubscribers: () => activityClients.size > 0,
+    workspaceWatcher,
     issueFilePreviewUrl: (spaceDir, relPath) => workspacePreview.issueFilePreviewUrl(spaceDir, relPath),
     broadcastSpatialDeliverable: (payload) => {
       seq += 1;
@@ -5803,9 +5817,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
   activityWss.on('connection', (ws) => {
     ws.on('error', () => {
       activityClients.delete(ws);
+      if (activityClients.size === 0) workspaceWatcher.closeAll();
     });
     ws.on('close', () => {
       activityClients.delete(ws);
+      if (activityClients.size === 0) workspaceWatcher.closeAll();
     });
     ws.on('message', (raw) => {
       try {
@@ -6569,6 +6585,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
               { name: 'controlWss.close', run: () => { controlWss.close(); } },
               { name: 'displayWss.close', run: () => { displayWss.close(); } },
               { name: 'audioWss.close', run: () => { audioWss.close(); } },
+              { name: 'workspaceWatcher.close', run: () => { workspaceWatcher.close(); } },
               { name: 'activityWss.close', run: () => { activityWss.close(); } },
               { name: 'hostBrowserWss.close', run: () => { hostBrowserWss.close(); } },
               {

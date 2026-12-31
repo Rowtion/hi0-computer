@@ -15,6 +15,7 @@ import {
   normalizeWorkspaceOutputPath,
   snapshotWorkspaceTree,
   statWorkspaceTargetPath,
+  WorkspaceChangeWatcher,
 } from '../src/activity.js';
 import { CodeModeDispatcher } from '../src/code-mode-bridge.js';
 import { DeclaredOutputsStore } from '../src/declared-outputs.js';
@@ -605,8 +606,8 @@ hi0.result({"written": ${N}})
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
 
-    // Must only scan before + after outer hi0_execute (2 total, not 2 + 2*N)
-    assert.equal(scanCount, 2, `Expected exactly 2 workspace scans for ${N} nested writes, got ${scanCount}`);
+    // Watcher-driven outer hi0_execute must run 0 full workspace tree walks (instead of 2 + 2*N)
+    assert.equal(scanCount, 0, `Expected 0 workspace tree walks for ${N} nested writes, got ${scanCount}`);
 
     const outerEntry = activityLog.find((e) => e.tool === 'hi0_execute');
     assert.ok(outerEntry, 'Expected outer hi0_execute activity entry');
@@ -1477,6 +1478,13 @@ test('runMcpTool returns before delayed workspace snapshots resolve and skips li
       },
       hasActivitySubscribers: () => hasSubscribers,
       snapshotWorkspaceTree: delayedSnapshot,
+      workspaceWatcher: new WorkspaceChangeWatcher({
+        hasActivitySubscribers: () => hasSubscribers,
+        watchFn: () => {
+          throw Object.assign(new Error('simulated ENOSPC'), { code: 'ENOSPC' });
+        },
+        snapshotWorkspaceTree: delayedSnapshot,
+      }),
     });
 
     // 1. Headless known-path call (hasSubscribers === false): 0 full snapshots, records diff & outputOwners via targeted stat, skips listOutputsWithOwners
@@ -3228,7 +3236,7 @@ test('known-path MCP tools use targeted single-stat checks with 0 snapshotWorksp
   }
 });
 
-test('non-mutating MCP calls emit immediately while an earlier mutating snapshot is pending, while mutating jobs stay FIFO', async () => {
+test('known-path and non-mutating MCP calls emit immediately while an earlier opaque fallback snapshot is pending', async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'hi0-decouple-emit-'));
   mkdirSync(join(tmp, 'out'), { recursive: true });
 
@@ -3308,9 +3316,15 @@ test('non-mutating MCP calls emit immediately while an earlier mutating snapshot
         new Promise<SnapMap>((resolve) => {
           deferredSnaps.push({ resolve });
         }),
+      workspaceWatcher: new WorkspaceChangeWatcher({
+        hasActivitySubscribers: () => true,
+        watchFn: () => {
+          throw Object.assign(new Error('simulated ENOSPC'), { code: 'ENOSPC' });
+        },
+      }),
     });
 
-    // 1. Slow opaque mutating call starts and leaves its snapshot pending on postActionEmitChain
+    // 1. Slow opaque mutating call starts and leaves its fallback snapshot pending
     await runMcpTool(
       'shell_exec',
       { command: 'echo slow' },
@@ -3318,10 +3332,10 @@ test('non-mutating MCP calls emit immediately while an earlier mutating snapshot
     );
     assert.equal(deferredSnaps.length, 1);
 
-    // 2. Second mutating call (known-path write) must queue behind act_1 on postActionEmitChain (FIFO)
+    // 2. Known-path write runs on its independent fast lane without waiting behind act_1
     await runMcpTool(
       'workspace_files',
-      { action: 'write', path: 'out/second.txt', content: 'fifo' },
+      { action: 'write', path: 'out/second.txt', content: 'fast-lane' },
       { userId: 'admin', trustedInternalAdmin: true },
     );
 
@@ -3332,7 +3346,15 @@ test('non-mutating MCP calls emit immediately while an earlier mutating snapshot
       { userId: 'admin', trustedInternalAdmin: true },
     );
 
-    // Non-mutating act_3 must have emitted action.result and activity.done IMMEDIATELY without waiting
+    const fastDeadline = Date.now() + 2_000;
+    while (
+      Date.now() < fastDeadline &&
+      activityEvents.filter((e) => e.type === 'activity.done').length < 2
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+
+    // Both known-path act_2 and non-mutating act_3 must emit IMMEDIATELY without waiting for act_1
     const resultsBeforeResolve = controlEvents.filter(
       (e): e is Extract<HubServerEvent, { type: 'action.result' }> => e.type === 'action.result',
     );
@@ -3340,17 +3362,17 @@ test('non-mutating MCP calls emit immediately while an earlier mutating snapshot
       (e): e is Extract<ActivityStreamEvent, { type: 'activity.done' }> => e.type === 'activity.done',
     );
     assert.deepEqual(
-      resultsBeforeResolve.map((e) => e.actionId),
-      ['act_3'],
-      'Non-mutating action.result must emit immediately while earlier mutating snapshot is pending',
+      resultsBeforeResolve.map((e) => e.actionId).sort(),
+      ['act_2', 'act_3'],
+      'Known-path and non-mutating action.result must emit without waiting for opaque act_1',
     );
     assert.deepEqual(
-      doneBeforeResolve.map((e) => e.entry.actionId),
-      ['act_3'],
-      'Non-mutating activity.done must emit immediately while earlier mutating snapshot is pending',
+      doneBeforeResolve.map((e) => e.entry.actionId).sort(),
+      ['act_2', 'act_3'],
+      'Known-path and non-mutating activity.done must emit without waiting for opaque act_1',
     );
 
-    // Now resolve act_1's before + after snapshots -> act_1 must finish BEFORE act_2 (FIFO)
+    // Now resolve act_1's before + after fallback snapshots -> act_1 finishes last
     deferredSnaps[0]!.resolve(new Map());
     const snap2Deadline = Date.now() + 2_000;
     while (Date.now() < snap2Deadline && deferredSnaps.length < 2) {
@@ -3369,11 +3391,7 @@ test('non-mutating MCP calls emit immediately while an earlier mutating snapshot
     const finalDoneIds = activityEvents
       .filter((e): e is Extract<ActivityStreamEvent, { type: 'activity.done' }> => e.type === 'activity.done')
       .map((e) => e.entry.actionId);
-    assert.deepEqual(
-      finalDoneIds,
-      ['act_3', 'act_1', 'act_2'],
-      'Non-mutating act_3 emits immediately while mutating act_1 and act_2 stay FIFO',
-    );
+    assert.equal(finalDoneIds[2], 'act_1', 'Slow opaque act_1 finishes after fast-lane act_2 and act_3');
   } finally {
     rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
@@ -3515,7 +3533,7 @@ test('kernel write_file/edit_file use targeted stat with 0 workspace scans and k
     await waitDone(3);
     assert.equal(snapshotCalls, 0, 'Headless kernel shell must issue 0 snapshotWorkspaceTree calls');
 
-    // 3. Subscriber-connected kernel shell: runs dual snapshot and detects file
+    // 3. Subscriber-connected kernel shell: detects file via watcher with 0 full snapshots
     rmSync(join(tmp, 'out', 'shell-gated.txt'), { force: true });
     hasSubscribers = true;
     await shellTool.execute(
@@ -3523,7 +3541,7 @@ test('kernel write_file/edit_file use targeted stat with 0 workspace scans and k
       { sessionId: 'sess_k1', executionId: 'exec_k4', signal: new AbortController().signal },
     );
     await waitDone(4);
-    assert.equal(snapshotCalls, 2, 'Subscriber-connected kernel shell must run 2 snapshots');
+    assert.equal(snapshotCalls, 0, 'Subscriber-connected kernel shell must use watcher with 0 snapshotWorkspaceTree walks');
     const doneAfterSubShell = activityEvents.filter(
       (e): e is Extract<ActivityStreamEvent, { type: 'activity.done' }> => e.type === 'activity.done',
     );

@@ -1,6 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { readdir, stat } from 'node:fs/promises';
-import { extname, join, posix } from 'node:path';
+import { extname, posix } from 'node:path';
 import type {
   ActionTier,
   ActivityEntry,
@@ -610,153 +609,15 @@ export function formatToolResultPreview(tool: McpToolName, data: unknown): strin
   }
 }
 
-const MAX_SCAN_ENTRIES = 600;
-const MAX_SCAN_DEPTH = 3;
-const STAT_CONCURRENCY = 16;
-const IGNORED_OUTPUT_DIRS = new Set([
-  'node_modules',
-  '__pycache__',
-  'venv',
-  'env',
-  'site-packages',
-  'dist',
-  'build',
-]);
-
-export async function snapshotWorkspaceTree(
-  workspaceDir: string | undefined,
-): Promise<Map<string, { mtimeMs: number; size: number }>> {
-  const map = new Map<string, { mtimeMs: number; size: number }>();
-  if (!workspaceDir) return map;
-  let scanned = 0;
-  const fileJobs: Array<{ absPath: string; relPath: string }> = [];
-
-  const walk = async (absDir: string, relPrefix: string, depth: number): Promise<void> => {
-    if (depth > MAX_SCAN_DEPTH || scanned >= MAX_SCAN_ENTRIES) return;
-    let entries;
-    try {
-      entries = await readdir(absDir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    const subdirWalks: Array<Promise<void>> = [];
-    for (const ent of entries) {
-      if (scanned >= MAX_SCAN_ENTRIES) break;
-      if (ent.name.startsWith('.')) continue;
-      if (ent.isDirectory()) {
-        if (IGNORED_OUTPUT_DIRS.has(ent.name)) continue;
-        scanned += 1;
-        if (depth < MAX_SCAN_DEPTH && scanned < MAX_SCAN_ENTRIES) {
-          subdirWalks.push(walk(join(absDir, ent.name), posix.join(relPrefix, ent.name), depth + 1));
-        }
-      } else if (ent.isFile()) {
-        scanned += 1;
-        fileJobs.push({
-          absPath: join(absDir, ent.name),
-          relPath: posix.join('/workspace', relPrefix, ent.name),
-        });
-      }
-    }
-    if (subdirWalks.length > 0) {
-      await Promise.all(subdirWalks);
-    }
-  };
-
-  await Promise.all([
-    walk(join(workspaceDir, 'out'), 'out', 0),
-    walk(join(workspaceDir, 'downloads'), 'downloads', 0),
-  ]);
-
-  if (fileJobs.length > 0) {
-    let nextIdx = 0;
-    const workerCount = Math.min(STAT_CONCURRENCY, fileJobs.length);
-    const workers = Array.from({ length: workerCount }, async () => {
-      while (true) {
-        const idx = nextIdx;
-        if (idx >= fileJobs.length) return;
-        nextIdx = idx + 1;
-        const job = fileJobs[idx]!;
-        try {
-          const st = await stat(job.absPath);
-          map.set(job.relPath, { mtimeMs: Math.round(st.mtimeMs), size: st.size });
-        } catch {
-          // Ignore transient files
-        }
-      }
-    });
-    await Promise.all(workers);
-  }
-
-  return map;
-}
-
-export function diffWorkspaceTree(
-  before: Map<string, { mtimeMs: number; size: number }>,
-  after: Map<string, { mtimeMs: number; size: number }>,
-): string[] {
-  const changed: Array<{ path: string; mtimeMs: number }> = [];
-  for (const [path, info] of after.entries()) {
-    const prev = before.get(path);
-    if (!prev || prev.mtimeMs !== info.mtimeMs || prev.size !== info.size) {
-      changed.push({ path, mtimeMs: info.mtimeMs });
-    }
-  }
-  changed.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return changed.slice(0, 24).map((item) => item.path);
-}
-
-/**
- * Normalizes a raw tool target path into a canonical `/workspace/out/...` or
- * `/workspace/downloads/...` path for targeted `stat` checks, or returns `null`
- * if the path is invalid, escapes `/workspace`, or falls outside `out`/`downloads`.
- */
-export function normalizeWorkspaceOutputPath(
-  rawPath: string,
-  options?: { defaultOutPrefix?: boolean },
-): string | null {
-  const trimmed = rawPath.trim();
-  if (!trimmed || trimmed.includes('\0')) return null;
-
-  const slashed = trimmed.replace(/\\/g, '/');
-  let rel: string;
-  if (slashed.startsWith('/workspace/')) {
-    rel = slashed.slice('/workspace/'.length);
-  } else if (slashed === '/workspace' || slashed.startsWith('/')) {
-    return null;
-  } else {
-    const stripped = slashed.replace(/^(?:\.\/)+/, '');
-    if (!stripped) return null;
-    rel = options?.defaultOutPrefix ? `out/${stripped}` : stripped;
-  }
-
-  const rawSegments = rel.split('/');
-  if (rawSegments.some((seg) => seg === '..')) return null;
-
-  const normalized = posix.normalize(`/workspace/${rel}`).replace(/\/+$/, '');
-  if (!normalized.startsWith('/workspace/out/') && !normalized.startsWith('/workspace/downloads/')) {
-    return null;
-  }
-  return normalized;
-}
-
-/**
- * Performs a single targeted `stat` call for a normalized `/workspace/out/...`
- * or `/workspace/downloads/...` path, returning the normalized path if it exists.
- */
-export async function statWorkspaceTargetPath(
-  workspaceDir: string | undefined,
-  normalizedWorkspacePath: string,
-): Promise<string | null> {
-  if (!workspaceDir) return null;
-  const rel = normalizedWorkspacePath.slice('/workspace/'.length);
-  if (!rel) return null;
-  try {
-    await stat(join(workspaceDir, rel));
-    return normalizedWorkspacePath;
-  } catch {
-    return null;
-  }
-}
+export {
+  createCoalescedOutputsLister,
+  diffWorkspaceTree,
+  normalizeWorkspaceOutputPath,
+  snapshotWorkspaceTree,
+  statWorkspaceTargetPath,
+  WorkspaceChangeWatcher,
+  type WorkspaceChangeWatermark,
+} from './workspace-watcher.js';
 
 const WEB_EXTS = new Set(['.html', '.htm', '.svg']);
 
