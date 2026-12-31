@@ -180,38 +180,21 @@ import {
   type ManagedAgentBackend,
   type ManagedAgentBackendFactoryContext,
 } from './managed-agent-host.js';
-import {
-  createConnectorSubsystem,
-  type CreateConnectorSubsystemOptions,
-} from './connectors/index.js';
+import { createConnectorSubsystem, type CreateConnectorSubsystemOptions } from './connectors/index.js';
 import { createConnectorRouteController } from './routes/connector-routes.js';
 import { createManagedAgentRouteController } from './routes/managed-agent-routes.js';
+import { createPersonalAgentRouteController } from './routes/personal-agent-routes.js';
+import { PersonalAgentService, type PersonalAgentServiceOptions } from './personal-agent-service.js';
 import { GeminiKeyVault, type GeminiKeyVaultOptions } from './gemini-key-vault.js';
 import { ProviderSecretVault } from './provider-secret-vault.js';
 import { seedProviderVaultFromLegacyAgentConfig } from './legacy-agent-config-vault-seed.js';
 import { DEFAULT_PROXY_BYPASS, proxyFetch, setRuntimeProxyConfig } from './proxy-fetch.js';
 import { createGeminiKeyRouteController } from './routes/gemini-key-routes.js';
-import {
-  createManagedLiveWebSocketController,
-  type ManagedLiveWebSocketController,
-} from './managed-live-ws.js';
-import {
-  createLiveReflexActuators,
-  type ReflexPointerActionEvent,
-} from './managed-live-reflex.js';
-import {
-  createHi0SystemSettingsTool,
-  executeHi0SystemControl,
-  normalizePersistedLiveVoicePreferences,
-  type Hi0SystemControlDeps,
-} from './system-agent-control.js';
+import { createManagedLiveWebSocketController, type ManagedLiveWebSocketController } from './managed-live-ws.js';
+import { createLiveReflexActuators, type ReflexPointerActionEvent } from './managed-live-reflex.js';
+import { createHi0SystemSettingsTool, executeHi0SystemControl, normalizePersistedLiveVoicePreferences, type Hi0SystemControlDeps } from './system-agent-control.js';
 import { createHubSharedCapabilities } from './shared-runtime-capabilities.js';
-import {
-  MAX_WORKSPACE_INPUT_UPLOAD_BYTES,
-  saveLiveAudioClipToWorkspaceInput,
-  saveTextDeliverableToOutputs,
-  saveUploadedFileToWorkspaceInput,
-} from './workspace-output-writer.js';
+import { MAX_WORKSPACE_INPUT_UPLOAD_BYTES, saveLiveAudioClipToWorkspaceInput, saveTextDeliverableToOutputs, saveUploadedFileToWorkspaceInput } from './workspace-output-writer.js';
 import { createMcpHttpRouteHandler } from './routes/mcp-http-routes.js';
 import { createSpaceRouteHandler, type PendingFolderLinkItem } from './routes/space-routes.js';
 import {
@@ -542,10 +525,9 @@ export interface HubServerOptions {
   /** Maximum per-file upload size in bytes for `POST /api/space/upload` (defaults to 50 MiB). */
   maxUploadBytes?: number;
   connectorOptions?: Omit<CreateConnectorSubsystemOptions, 'dataDir' | 'getWorkspaceDir'>;
-  /** Optional GeminiKeyVault overrides (e.g. native helper path or masterKey in tests). */
   geminiKeyVaultOptions?: Omit<GeminiKeyVaultOptions, 'baseDataDir'>;
-  /** Optional fetch override for `/api/gemini/key` validation in isolated tests. */
   geminiFetchImpl?: typeof fetch;
+  personalAgentOptions?: Omit<PersonalAgentServiceOptions, 'baseDataDir' | 'workspaceDir' | 'broadcastControlEvent'>;
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -3244,8 +3226,24 @@ export async function createHubServer(options: HubServerOptions = {}) {
     },
   });
 
+  const personalAgentService = new PersonalAgentService({
+    ...options.personalAgentOptions,
+    baseDataDir: options.baseDataDir,
+    workspaceDir: options.workspaceDir,
+    getHostBrowser: () => hostBrowserInstance,
+    resolveActiveSessionId: () => {
+      const sessions = managedAgentHostRef?.listSessions(10).sessions ?? [];
+      return sessions.find((s) => s.status === 'running')?.id ?? sessions[0]?.id ?? null;
+    },
+    broadcastControlEvent: (ev) => {
+      seq += 1;
+      broadcastWebSocketSafely(controlClients, JSON.stringify({ ...ev, seq }), { subsystem: 'hub-server', operation: 'ws.control.broadcast', detail: `event=${ev.type}` });
+    },
+  });
+
   const managedAgentHost = createManagedAgentHost({
     baseDataDir: options.baseDataDir, workspaceDir: options.workspaceDir, autoYieldOnAgentTask,
+    personalAgentKernel: personalAgentService.kernel,
     arbiter, osUsers, shellRuns, declaredOutputs, activityLog, vm: options.vm,
     getShadow: () => shadow,
     hasLiveHostBrowserTab: () => {
@@ -3386,11 +3384,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
     fetchImpl: options.geminiFetchImpl ?? proxyFetch,
   });
   const connectorRoutes = createConnectorRouteController({
-    connectors: connectorSubsystem,
-    getHubHttpOrigin: () => `http://${host}:${actualPort ?? port}`,
-    isTrustedHubSession: (req, url) => hasValidHubSession(req, url),
-    readJsonBody: (req) => readJsonBody(req),
-    sendJson,
+    connectors: connectorSubsystem, getHubHttpOrigin: () => `http://${host}:${actualPort ?? port}`,
+    isTrustedHubSession: (req, url) => hasValidHubSession(req, url), readJsonBody: (req) => readJsonBody(req), sendJson,
+  });
+  const personalAgentRoutes = createPersonalAgentRouteController({
+    service: personalAgentService, isTrustedHubSession: (req, url) => hasValidHubSession(req, url),
+    readJsonBody: (req) => readJsonBody(req), sendJson,
   });
 
   type HubRequestAuth =
@@ -5539,6 +5538,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     if (await managedAgentRoutes.handleRequest(req, res, url)) return;
 
     if (await connectorRoutes.handleRequest(req, res, url)) return;
+    if (await personalAgentRoutes.handleRequest(req, res, url)) return;
 
     if (req.method === 'POST' && url.pathname === '/api/agent/handoff/resume') {
       try {
@@ -6243,6 +6243,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     await managedLiveWs.close().catch(() => undefined);
     await connectorSubsystem.close().catch(() => undefined);
     managedAgentRoutes.close();
+    personalAgentService.close();
     await managedAgentHost.close().catch(() => undefined);
     osUsers.close();
     await hostBrowserRoutes.close().catch(() => undefined);
@@ -6461,6 +6462,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     requestHumanHandoff,
     runMcpTool,
     managedAgentHost,
+    personalAgentService,
     connectors: connectorSubsystem,
     syncStaleMcpClients,
     syncExternalAgentAccess,
@@ -6606,10 +6608,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
                   }
                 },
               },
-              {
-                name: 'connectorBroker.close',
-                run: () => connectorSubsystem.broker.close(),
-              },
+              { name: 'connectorBroker.close', run: () => connectorSubsystem.broker.close() },
+              { name: 'personalAgentService.close', run: () => personalAgentService.close() },
             ],
           },
         ];

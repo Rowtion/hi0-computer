@@ -43,6 +43,7 @@ import {
   type FxToolResult,
   type ForgetUserProfileResult,
   type GeminiAuxiliaryModelCandidate,
+  type PersonalAgentKernel,
   type ManagedHistoryRecallItem,
   type ManagedInputImage,
   type ManagedLiveExecutionSnapshot,
@@ -95,6 +96,8 @@ export interface DurableManagedAgentBackendOptions {
   turnStateRegistry?: ManagedTurnStateRegistry;
   /** Maximum number of task virtual desktops permitted to execute concurrently (default: 3). */
   maxConcurrentTaskDesktops?: number;
+  /** Optional PersonalAgentKernel facade wired into ManagedFxDriver turns. */
+  personalAgentKernel?: PersonalAgentKernel;
 }
 
 function toDriverProviderConfig(
@@ -999,6 +1002,7 @@ export function createDurableManagedAgentBackend(
     ...(options.heartbeatIntervalMs !== undefined
       ? { heartbeatIntervalMs: options.heartbeatIntervalMs }
       : {}),
+    ...(options.personalAgentKernel ? { personalAgentKernel: options.personalAgentKernel } : {}),
     getLiveToolActivity: (sessionId, activeToolName, activityOptions) =>
       factoryCtx.getLiveToolActivity?.(sessionId, activeToolName, activityOptions) ?? null,
     getSessionBudgetState: (sessionId) => {

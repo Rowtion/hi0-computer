@@ -1,5 +1,9 @@
 {
   "$schema": "https://unpkg.com/knip@6/schema.json",
+  "ignore": [
+    "extensions/hi0-chrome-bridge/popup.js",
+    "packages/hi0-managed-agent/evals/run-personal-eval.mjs"
+  ],
   "ignoreBinaries": [
     "pwsh",
     "reg.exe",

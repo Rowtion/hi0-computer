@@ -1,11 +1,8 @@
+import type { TakeoverCredentialSaveOfferDto, WaitingOnYouDecisionCardDto } from '@hi0/protocol';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { hubFetch } from '../lib/hub-auth';
 import type { ManagedSessionSummary } from '../managed-agent/types';
-import type {
-  FusionBudgetCheckpoint,
-  FusionWaitingDecisionCard,
-  TakeoverCredentialSaveOffer,
-} from './FusionDecisionCapsule';
+import type { FusionBudgetCheckpoint } from './FusionDecisionCapsule';
 import type { FusionArtifactArrival } from './useFusionControlEvents';
 
 const DONE_BEAT_MS = 2_400;
@@ -18,10 +15,10 @@ interface UseFusionOrbLifecycleOptions {
   agentActivity: string | null;
   latestArtifact: FusionArtifactArrival | null;
   clearLatestArtifact: () => void;
-  vaultSaveOffer: TakeoverCredentialSaveOffer | null;
+  vaultSaveOffer: TakeoverCredentialSaveOfferDto | null;
   clearVaultSaveOffer: () => void;
   budgetCheckpoint: FusionBudgetCheckpoint | null;
-  pendingDecisionCard: FusionWaitingDecisionCard | null;
+  pendingDecisionCard: WaitingOnYouDecisionCardDto | null;
   runningSessions: readonly ManagedSessionSummary[];
   hasError: boolean;
   needsHuman: boolean;

@@ -49,7 +49,26 @@ test('Native Fusion views reuse real Space Console components with zero parallel
 
   const settingsSrc = readRepoFile('apps/space-console/src/fusion/FusionSettingsApp.tsx');
   assert.match(settingsSrc, /SettingsModal/);
+  assert.match(settingsSrc, /FusionPersonalSettingsPanel/);
   assert.match(settingsSrc, /closeOrHideWindow\('settings'\)/);
+
+  const personalSettingsSrc = readRepoFile(
+    'apps/space-console/src/fusion/FusionPersonalSettingsPanel.tsx',
+  );
+  assert.ok(
+    personalSettingsSrc.split(/\r?\n/).length <= 550,
+    'FusionPersonalSettingsPanel.tsx must stay <= 550 lines',
+  );
+  assert.match(personalSettingsSrc, /\/api\/personal\/overview/);
+  assert.match(personalSettingsSrc, /\/api\/personal\/memory\/settings/);
+  assert.match(personalSettingsSrc, /\/api\/personal\/memory\/pending\//);
+  assert.match(personalSettingsSrc, /\/api\/personal\/memory\/rollback/);
+  assert.match(personalSettingsSrc, /\/api\/personal\/vault\/import-csv/);
+  assert.match(personalSettingsSrc, /\/api\/personal\/vault\/offers\//);
+  assert.match(personalSettingsSrc, /\/api\/personal\/budget/);
+  assert.match(personalSettingsSrc, /\/api\/personal\/watchers\/dnd/);
+  assert.match(personalSettingsSrc, /\/api\/personal\/watchers\/flush-morning/);
+  assert.doesNotMatch(personalSettingsSrc, /\bpassword\b/i, 'Personal settings panel must never render plaintext password fields');
 
   const viewerSrc = readRepoFile('apps/space-console/src/artifacts/StandaloneArtifactViewer.tsx');
   assert.match(viewerSrc, /nativeWindow/);
@@ -207,22 +226,26 @@ test('Native Fusion Layer 1 polish: subtitle cadence, prewarm, composer focus, d
   assert.match(subtitleSrc, /fusion\.orb\.resumeAudio/);
   assert.doesNotMatch(subtitleSrc, /onMouseEnter/);
 
-  // Decision capsule slots: Waiting on you, Vault save offer (redacted), Budget checkpoint, Artifact dismiss, Done beat
+  // Decision capsule slots aligned directly to @hi0/protocol DTOs + live Personal Agent Hub routes
   const capsuleSrc = readRepoFile('apps/space-console/src/fusion/FusionDecisionCapsule.tsx');
-  assert.match(capsuleSrc, /interface FusionWaitingDecisionCard/);
-  assert.match(capsuleSrc, /interface TakeoverCredentialSaveOffer/);
+  assert.match(capsuleSrc, /WaitingOnYouDecisionCardDto/);
+  assert.match(capsuleSrc, /TakeoverCredentialSaveOfferDto/);
+  assert.match(capsuleSrc, /SpendBudgetStatusDto/);
   assert.match(capsuleSrc, /interface FusionBudgetCheckpoint/);
-  const vaultIface = capsuleSrc.match(/interface TakeoverCredentialSaveOffer\s*\{([\s\S]*?)\}/);
-  assert.ok(vaultIface, 'TakeoverCredentialSaveOffer interface must exist');
   assert.doesNotMatch(
-    vaultIface[1]!,
-    /\b(password|totpSecret|cvv|secret)\b/i,
-    'TakeoverCredentialSaveOffer must never contain plaintext secrets',
+    capsuleSrc,
+    /\b(password|totpSecret|cvv)\b/i,
+    'FusionDecisionCapsule must never reference plaintext vault secrets',
   );
   assert.match(capsuleSrc, /fusion\.decision\.vaultSaveTitle/);
   assert.match(capsuleSrc, /fusion\.decision\.budgetTitle/);
   assert.match(capsuleSrc, /fusion\.orb\.dismissArtifact/);
   assert.match(capsuleSrc, /fusion\.orb\.taskDone/);
+
+  // Live button actions in FusionOrbApp call real /api/personal/* Hub routes via hubMutate
+  assert.match(orbSrc, /\/api\/personal\/decisions\//);
+  assert.match(orbSrc, /\/api\/personal\/vault\/offers\//);
+  assert.match(orbSrc, /\/api\/personal\/budget/);
 
   // Extracted Live Viewport card with direct click-to-expand + hover affordance
   const viewportSrc = readRepoFile('apps/space-console/src/fusion/FusionLiveViewportCard.tsx');
@@ -239,8 +262,14 @@ test('Native Fusion Layer 1 polish: subtitle cadence, prewarm, composer focus, d
   assert.match(tasksSrc, /fusion\.tasks\.cancelTask/);
   assert.doesNotMatch(tasksSrc, /onMouseEnter/);
 
-  // Control event hook supports Personal Agent decision / vault / budget events
+  // Control event hook supports canonical Personal Agent WS events & protocol DTOs
   const controlSrc = readRepoFile('apps/space-console/src/fusion/useFusionControlEvents.ts');
+  assert.match(controlSrc, /WaitingOnYouDecisionCardDto/);
+  assert.match(controlSrc, /TakeoverCredentialSaveOfferDto/);
+  assert.match(controlSrc, /SpendBudgetStatusDto/);
+  assert.match(controlSrc, /personal\.decision_card/);
+  assert.match(controlSrc, /personal\.vault_save_offer/);
+  assert.match(controlSrc, /personal\.budget_checkpoint/);
   assert.match(controlSrc, /waiting_on_you\.decision/);
   assert.match(controlSrc, /vault\.credential_save_offer/);
   assert.match(controlSrc, /budget\.checkpoint_paused/);
@@ -300,8 +329,9 @@ test('Native Fusion runtime helpers: base64 file decode, decision capsule visibi
       vaultSaveOffer: {
         offerId: 'vo-1',
         origin: 'https://example.com',
-        usernameHint: 'alice@example.com',
+        usernameHint: 'al***@example.com',
         createdAt: Date.now(),
+        expiresAt: Date.now() + 600_000,
       },
       dropError: null,
       latestArtifact: null,

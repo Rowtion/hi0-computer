@@ -1,5 +1,9 @@
 import './fusion-shell.css';
-import type { FusionCorner } from '@hi0/protocol';
+import type {
+  FusionCorner,
+  TakeoverCredentialSaveOfferDto,
+  WaitingOnYouDecisionCardDto,
+} from '@hi0/protocol';
 import {
   lazy,
   Suspense,
@@ -30,11 +34,7 @@ import { DEFAULT_LIVE_SUBTITLE_STYLE } from '../managed-agent/live-subtitle-styl
 import { useDesktopCustomization } from '../managed-agent/useDesktopCustomization';
 import { useManagedAgentActions, useManagedAgentShell } from '../managed-agent/useManagedAgent';
 import type { ZeroSpiritOrb } from '../managed-agent/ZeroSpiritOrb';
-import type {
-  FusionBudgetCheckpoint,
-  FusionWaitingDecisionCard,
-  TakeoverCredentialSaveOffer,
-} from './FusionDecisionCapsule';
+import type { FusionBudgetCheckpoint } from './FusionDecisionCapsule';
 import { FusionDynamicIsland } from './FusionDynamicIsland';
 import { FusionLiveSubtitle } from './FusionLiveSubtitle';
 import { FusionLiveViewportCard } from './FusionLiveViewportCard';
@@ -430,20 +430,20 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
   const { clearPendingDecisionCard, clearVaultSaveOffer, clearBudgetCheckpoint } = control;
 
   const handleRespondDecisionCard = useCallback(
-    (card: FusionWaitingDecisionCard, action: 'approve' | 'deny') => {
+    (card: WaitingOnYouDecisionCardDto, action: 'approve' | 'deny') => {
       clearPendingDecisionCard();
-      void hubMutate('/api/control/decision', {
+      void hubMutate(`/api/personal/decisions/${encodeURIComponent(card.cardId)}/resolve`, {
         method: 'POST',
-        json: { cardId: card.cardId, sessionId: card.sessionId, action },
+        json: { sessionId: card.sessionId, action },
       }).catch(() => {});
     },
     [clearPendingDecisionCard],
   );
 
   const handleRespondVaultSaveOffer = useCallback(
-    (offer: TakeoverCredentialSaveOffer, action: 'save' | 'dismiss') => {
+    (offer: TakeoverCredentialSaveOfferDto, action: 'save' | 'dismiss') => {
       clearVaultSaveOffer();
-      void hubMutate(`/api/vault/takeover-offer/${encodeURIComponent(offer.offerId)}`, {
+      void hubMutate(`/api/personal/vault/offers/${encodeURIComponent(offer.offerId)}/resolve`, {
         method: 'POST',
         json: { action },
       }).catch(() => {});
@@ -455,10 +455,20 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
     (checkpoint: FusionBudgetCheckpoint, action: 'continue' | 'stop') => {
       clearBudgetCheckpoint();
       if (action === 'stop') void managedActions.cancel(checkpoint.sessionId ?? activeSessionId);
-      void hubMutate('/api/control/budget-checkpoint', {
+      void hubMutate(`/api/personal/decisions/${encodeURIComponent(checkpoint.checkpointId)}/resolve`, {
         method: 'POST',
-        json: { checkpointId: checkpoint.checkpointId, sessionId: checkpoint.sessionId, action },
-      }).catch(() => {});
+        json: { sessionId: checkpoint.sessionId, action },
+      })
+        .then((res) => {
+          if (!res.ok && res.status === 404 && action === 'continue') {
+            return hubMutate('/api/personal/budget', {
+              method: 'POST',
+              json: { taskCheckpointUsd: Math.max(checkpoint.thresholdUsd, checkpoint.spentUsd) + 5 },
+            });
+          }
+          return hubMutate('/api/personal/budget', { method: 'GET' });
+        })
+        .catch(() => {});
     },
     [activeSessionId, clearBudgetCheckpoint, managedActions],
   );

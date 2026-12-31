@@ -47,6 +47,7 @@ import {
   type ManagedSidecarUiSynthesisResult,
   type ManagedStageFrame,
   type ManagedStepScreenshotFile,
+  type PersonalAgentKernel,
   type ProviderSecretStore,
   type RememberUserProfileResult,
   type SandboxExecutionBackend,
@@ -744,6 +745,8 @@ export interface ManagedAgentHostDeps {
   ensureVaultReady?: () => Promise<boolean>;
   /** Optional scheduler tick interval override (ms), primarily for tests. */
   schedulerTickIntervalMs?: number;
+  /** Optional PersonalAgentKernel passed through to durable ManagedFxDriver turns. */
+  personalAgentKernel?: PersonalAgentKernel;
 }
 
 const BROWSER_INTENT_URL_RE = /(?:https?:\/\/|www\.|localhost:\d+)/i;
@@ -4952,6 +4955,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
               hooks: deps.defaultBackendHooks,
               fetchImpl: deps.fetchImpl ?? proxyFetch,
               ...(deps.secretStore ? { secretStore: deps.secretStore } : {}),
+              ...(deps.personalAgentKernel ? { personalAgentKernel: deps.personalAgentKernel } : {}),
             });
   backendRef = backend;
 

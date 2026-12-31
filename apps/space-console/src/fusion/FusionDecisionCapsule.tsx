@@ -1,3 +1,8 @@
+import type {
+  SpendBudgetStatusDto,
+  TakeoverCredentialSaveOfferDto,
+  WaitingOnYouDecisionCardDto,
+} from '@hi0/protocol';
 import {
   AlertCircle,
   ArrowUpRight,
@@ -12,44 +17,23 @@ import { useI18n } from '../i18n';
 import { Button, IconButton } from '../ui';
 import type { FusionArtifactArrival } from './useFusionControlEvents';
 
-/** Minimal local contract for pending Waiting-on-You approval cards (aligned with @hi0/protocol in Wave 2). */
-export interface FusionWaitingDecisionCard {
-  cardId: string;
-  sessionId?: string;
-  reason: string;
-  title: string;
-  summary: string;
-  actionPreview?: string;
-  budgetUsdSpent?: number;
-  createdAt: number;
-  expiresAt?: number;
-}
-
-/** Minimal redacted contract for Takeover -> Hi0 Vault credential save offer (never contains plaintext secrets). */
-export interface TakeoverCredentialSaveOffer {
-  offerId: string;
-  origin: string;
-  usernameHint: string;
-  createdAt: number;
-  expiresAt?: number;
-}
-
-/** Minimal local contract for task spend budget checkpoint pause capsule. */
+/** Task spend budget checkpoint pause capsule backed by `@hi0/protocol` `SpendBudgetStatusDto`. */
 export interface FusionBudgetCheckpoint {
   checkpointId: string;
   sessionId?: string;
   spentUsd: number;
   thresholdUsd: number;
+  budget?: SpendBudgetStatusDto;
   title?: string;
   summary?: string;
 }
 
 export interface FusionDecisionCapsuleInput {
   budgetCheckpoint: FusionBudgetCheckpoint | null;
-  pendingDecisionCard: FusionWaitingDecisionCard | null;
+  pendingDecisionCard: WaitingOnYouDecisionCardDto | null;
   needsHuman: boolean;
   takeoverReason: string | null;
-  vaultSaveOffer: TakeoverCredentialSaveOffer | null;
+  vaultSaveOffer: TakeoverCredentialSaveOfferDto | null;
   dropError: string | null;
   latestArtifact: FusionArtifactArrival | null;
   doneBeatTitle: string | null;
@@ -57,9 +41,9 @@ export interface FusionDecisionCapsuleInput {
 
 interface FusionDecisionCapsuleProps extends FusionDecisionCapsuleInput {
   onRespondBudgetCheckpoint: (checkpoint: FusionBudgetCheckpoint, action: 'continue' | 'stop') => void;
-  onRespondDecisionCard: (card: FusionWaitingDecisionCard, action: 'approve' | 'deny') => void;
+  onRespondDecisionCard: (card: WaitingOnYouDecisionCardDto, action: 'approve' | 'deny') => void;
   onOpenTakeoverView: () => void;
-  onRespondVaultSaveOffer: (offer: TakeoverCredentialSaveOffer, action: 'save' | 'dismiss') => void;
+  onRespondVaultSaveOffer: (offer: TakeoverCredentialSaveOfferDto, action: 'save' | 'dismiss') => void;
   onDismissDropError: () => void;
   onOpenArtifact: (artifact: FusionArtifactArrival) => void;
   onDismissArtifact: () => void;
@@ -75,7 +59,7 @@ function formatUsd(amount: number): string {
  * - Budget checkpoint pause (Continue / Stop)
  * - Waiting-on-you approval cards (Approve / Deny + View)
  * - Human takeover alert (Take Over / View)
- * - Post-takeover Hi0 Vault save offer (Save / Dismiss)
+ * - Post-takeover Hi0 Vault save offer (Save / Dismiss — strictly redacted `TakeoverCredentialSaveOfferDto`)
  * - Drop upload error feedback (Dismiss)
  * - Newly published Artifact notification (Open + Dismiss)
  * - Brief 2.4s Done confirmation beat
@@ -141,7 +125,7 @@ export function FusionDecisionCapsule({
         <span className="hi0-fusion-decision__icon" data-tone="warning" aria-hidden="true">
           <ShieldAlert size={14} />
         </span>
-        <div className="hi0-fusion-island__text">
+        <div className="hi0-fusion-island__text" title={pendingDecisionCard.actionPreview}>
           <span className="hi0-fusion-island__label">
             {pendingDecisionCard.title || t('fusion.decision.waitingTitle')}
           </span>

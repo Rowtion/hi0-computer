@@ -1,3 +1,4 @@
+import type { TakeoverCredentialSaveOfferDto, WaitingOnYouDecisionCardDto } from '@hi0/protocol';
 import { ArrowUp, ChevronDown, ChevronUp, Eye, EyeOff, Keyboard, LayoutGrid } from 'lucide-react';
 import type { FormEvent, RefObject } from 'react';
 import { useI18n } from '../i18n';
@@ -6,8 +7,6 @@ import {
   FusionDecisionCapsule,
   type FusionBudgetCheckpoint,
   type FusionDecisionCapsuleInput,
-  type FusionWaitingDecisionCard,
-  type TakeoverCredentialSaveOffer,
 } from './FusionDecisionCapsule';
 import type { FusionArtifactArrival } from './useFusionControlEvents';
 
@@ -33,9 +32,9 @@ interface FusionDynamicIslandProps {
   onToggleViewport: () => void;
   onOpenPanel: () => void;
   onRespondBudgetCheckpoint: (checkpoint: FusionBudgetCheckpoint, action: 'continue' | 'stop') => void;
-  onRespondDecisionCard: (card: FusionWaitingDecisionCard, action: 'approve' | 'deny') => void;
+  onRespondDecisionCard: (card: WaitingOnYouDecisionCardDto, action: 'approve' | 'deny') => void;
   onOpenTakeoverView: () => void;
-  onRespondVaultSaveOffer: (offer: TakeoverCredentialSaveOffer, action: 'save' | 'dismiss') => void;
+  onRespondVaultSaveOffer: (offer: TakeoverCredentialSaveOfferDto, action: 'save' | 'dismiss') => void;
   onDismissDropError: () => void;
   onOpenArtifact: (artifact: FusionArtifactArrival) => void;
   onDismissArtifact: () => void;

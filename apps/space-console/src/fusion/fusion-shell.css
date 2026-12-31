@@ -1328,15 +1328,42 @@ html[data-hi0-fusion='orb'] #root {
 .hi0-fusion-settings-host {
   position: fixed;
   inset: 0;
+  display: flex;
+  flex-direction: column;
   background: var(--hi0-canvas);
   overflow: hidden;
 }
 
+.hi0-fusion-settings-switcher {
+  flex: 0 0 46px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 18px;
+  background: var(--hi0-chrome);
+  border-bottom: 1px solid var(--hi0-os-surface-hairline);
+  z-index: 5;
+}
+
+.hi0-fusion-settings-switcher__title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-fusion-settings-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
 html[data-hi0-fusion='settings'] .hi0-syswin {
   position: fixed !important;
-  inset: 0 !important;
+  inset: 46px 0 0 0 !important;
   width: 100% !important;
-  height: 100% !important;
+  height: calc(100% - 46px) !important;
   transform: none !important;
   border: none !important;
   border-radius: 0 !important;
@@ -1352,4 +1379,179 @@ html[data-hi0-fusion='settings'] .hi0-syswin__bar {
 
 html[data-hi0-fusion='settings'] .hi0-syswin__controls {
   display: none !important;
+}
+
+/* Personal Agent Settings Panel (Memory, Web Vault, Spend Budget, Watcher DND) */
+.hi0-fusion-personal-panel {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 20px 24px 36px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.hi0-fusion-personal-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.hi0-fusion-personal-header__meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.hi0-fusion-personal-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-fusion-personal-subtitle {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-fusion-personal-banner {
+  padding: 10px 14px;
+  border-radius: var(--md-sys-shape-corner-md);
+  font-size: 12.5px;
+  border: 1px solid var(--hi0-border);
+  background: var(--hi0-card);
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-fusion-personal-banner[data-tone='error'] {
+  color: var(--hi0-danger-text);
+  border-color: var(--hi0-danger-border);
+}
+
+.hi0-fusion-personal-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+  gap: 16px;
+}
+
+.hi0-fusion-personal-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border-radius: var(--md-sys-shape-corner-lg);
+  background: var(--hi0-card);
+  border: 1px solid var(--hi0-border);
+}
+
+.hi0-fusion-personal-card__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.hi0-fusion-personal-card__title {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-fusion-personal-card__sub {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-fusion-personal-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.hi0-fusion-personal-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hi0-fusion-personal-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hi0-fusion-personal-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--md-sys-shape-corner-md);
+  background: var(--hi0-chrome);
+  border: 1px solid var(--hi0-os-surface-hairline);
+}
+
+.hi0-fusion-personal-item__main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.hi0-fusion-personal-item__title {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 560;
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-fusion-personal-item__meta {
+  font-size: 11.5px;
+  color: var(--hi0-ink-secondary);
+  word-break: break-word;
+}
+
+.hi0-fusion-personal-item__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.hi0-fusion-personal-empty {
+  margin: 0;
+  padding: 12px;
+  border-radius: var(--md-sys-shape-corner-md);
+  background: var(--hi0-chrome);
+  font-size: 12px;
+  color: var(--hi0-ink-tertiary);
+}
+
+.hi0-fusion-personal-stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.hi0-fusion-personal-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--md-sys-shape-corner-md);
+  background: var(--hi0-chrome);
+  border: 1px solid var(--hi0-os-surface-hairline);
 }
