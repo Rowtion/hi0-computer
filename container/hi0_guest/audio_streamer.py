@@ -51,8 +51,9 @@ DEFAULT_SAMPLE_RATE = 48000
 DEFAULT_CHANNELS = 2
 DEFAULT_FRAME_DURATION_MS = 20
 DEFAULT_BITRATE_BPS = 96000
+DEFAULT_OPUS_COMPLEXITY = 5
 DEFAULT_SILENCE_HANGOVER_FRAMES = 10
-DEFAULT_CLIENT_SEND_QUEUE_SIZE = 16
+DEFAULT_CLIENT_SEND_QUEUE_SIZE = 6
 DEFAULT_CLIENT_MAX_CONSECUTIVE_DROPS = 25
 DEFAULT_WS_FRAME_TIMEOUT_S = 5.0
 DEFAULT_CAPTURE_READ_TIMEOUT_S = 2.0
@@ -75,6 +76,7 @@ WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 OPUS_APPLICATION_AUDIO = 2049
 OPUS_SET_BITRATE_REQUEST = 4002
+OPUS_SET_COMPLEXITY_REQUEST = 4010
 OPUS_SET_SIGNAL_REQUEST = 4024
 OPUS_SIGNAL_MUSIC = 3002
 
@@ -179,6 +181,7 @@ class LibOpusEncoder:
         sample_rate: int = DEFAULT_SAMPLE_RATE,
         channels: int = DEFAULT_CHANNELS,
         bitrate: int = DEFAULT_BITRATE_BPS,
+        complexity: int = DEFAULT_OPUS_COMPLEXITY,
     ) -> None:
         import ctypes
 
@@ -243,6 +246,13 @@ class LibOpusEncoder:
             )
             self._lib.opus_encoder_ctl(
                 self._state, OPUS_SET_SIGNAL_REQUEST, ctypes.c_int32(OPUS_SIGNAL_MUSIC)
+            )
+        clamped_complexity = max(0, min(10, complexity))
+        with contextlib.suppress(Exception):
+            self._lib.opus_encoder_ctl(
+                self._state,
+                OPUS_SET_COMPLEXITY_REQUEST,
+                ctypes.c_int32(clamped_complexity),
             )
 
     def encode(self, pcm: bytes, frame_size: int) -> bytes:
@@ -515,7 +525,8 @@ class _WsClient:
                         frame = self._queue.popleft()
                 if not self.send_raw(frame):
                     return
-                self._consecutive_drops = 0
+                with self._queue_cond:
+                    self._consecutive_drops = 0
         finally:
             self.close()
             if self._on_disconnect is not None:
@@ -734,6 +745,9 @@ class DesktopAudioStreamer:
         return bytes(buf)
 
     def _handle_client(self, sock: socket.socket) -> None:
+        if sock.family in (socket.AF_INET, socket.AF_INET6):
+            with contextlib.suppress(OSError):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         sock.settimeout(5.0)
         try:
             raw_req = b""
