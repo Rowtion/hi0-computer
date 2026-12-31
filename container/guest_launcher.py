@@ -3822,14 +3822,19 @@ class Handler(LiteHTTPRequestHandler):
         """Loopback-only TCP tunnel (`CONNECT /dev/tunnel/<port>` or `CONNECT 127.0.0.1:<port>`)
         allowing host wland-hub to proxy any guest dev server (HTTP, WebSocket HMR, DB)
         over the existing launcherPort without container restarts."""
+        from hi0_guest import dev_ports
+
+        relay_fn = _load_hi0_guest_symbol("_relay_bidirectional_sockets")
+        if relay_fn is dev_ports._DEFAULT_RELAY_BIDIRECTIONAL_SOCKETS:
+            relay_fn = dev_ports._relay_bidirectional_sockets
         self._handle_connect_tunnel(
             is_allowed_port=lambda port_num: _load_hi0_guest_symbol(
                 "_is_allowed_dev_port"
             )(port_num),
             connect_loopback=lambda port_num: _connect_guest_loopback(port_num),
-            relay_sockets=lambda client_sock, upstream: _load_hi0_guest_symbol(
-                "_relay_bidirectional_sockets"
-            )(client_sock, upstream),
+            relay_sockets=None
+            if relay_fn is dev_ports._DEFAULT_RELAY_BIDIRECTIONAL_SOCKETS
+            else relay_fn,
         )
 
     def do_DELETE(self) -> None:

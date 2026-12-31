@@ -11,6 +11,12 @@ import struct
 import time
 
 from . import launcher_attr
+from .tunnel_relay import (
+    DEFAULT_MAX_ACTIVE_TUNNELS,
+    TunnelRelayHub,
+    _default_max_active_tunnels,
+    handle_connect_tunnel,
+)
 
 PROC_NET_TCP_PATHS: tuple[str, ...] = ("/proc/net/tcp", "/proc/net/tcp6")
 DEV_TUNNEL_IDLE_TIMEOUT_SEC = float(
@@ -399,3 +405,21 @@ def _relay_bidirectional_sockets(
                         a_shut_wr = True
     except (OSError, ValueError):
         pass
+
+
+_DEFAULT_RELAY_BIDIRECTIONAL_SOCKETS = _relay_bidirectional_sockets
+
+__all__ = [
+    "DEFAULT_MAX_ACTIVE_TUNNELS",
+    "DEV_TUNNEL_IDLE_TIMEOUT_SEC",
+    "PROC_NET_TCP_PATHS",
+    "_DEFAULT_RELAY_BIDIRECTIONAL_SOCKETS",
+    "TunnelRelayHub",
+    "_default_max_active_tunnels",
+    "_is_allowed_dev_port",
+    "_map_inodes_to_processes",
+    "_parse_proc_net_listen_inodes",
+    "_relay_bidirectional_sockets",
+    "discover_dev_ports",
+    "handle_connect_tunnel",
+]

@@ -507,6 +507,10 @@ class LiteHTTPRequestHandler(socketserver.StreamRequestHandler):
         else:
             self.headers = HeaderMap()
 
+        shed_fn = getattr(self.server, "_should_shed_keep_alive", None)
+        if not self.close_connection and shed_fn is not None and shed_fn():
+            self.close_connection = True
+
         method_fn = getattr(self, f"do_{self.command}", None)
         if method_fn is None:
             self.close_connection = True
@@ -704,59 +708,16 @@ class LiteHTTPRequestHandler(socketserver.StreamRequestHandler):
         """Loopback-only TCP tunnel (`CONNECT /dev/tunnel/<port>` or `CONNECT 127.0.0.1:<port>`)."""
         if not self._authorize_request(is_connect=True):
             return
-        raw_target = (self.path or "").strip()
-        port_num: int | None = None
-        if raw_target.startswith("/dev/tunnel/"):
-            raw_port = (
-                raw_target[len("/dev/tunnel/") :]
-                .split("/", 1)[0]
-                .split("?", 1)[0]
-                .strip()
-            )
-            if raw_port.isdigit():
-                port_num = int(raw_port)
-        elif ":" in raw_target:
-            host_part, _, port_part = raw_target.rpartition(":")
-            if host_part in ("127.0.0.1", "localhost", "[::1]") and port_part.isdigit():
-                port_num = int(port_part)
+        from hi0_guest.dev_ports import handle_connect_tunnel
 
-        if port_num is not None and is_allowed_port is None:
-            from hi0_guest.dev_ports import _is_allowed_dev_port
-
-            is_allowed_port = _is_allowed_dev_port
-
-        if port_num is None or not is_allowed_port(port_num):
-            self.close_connection = True
-            self.send_error(403, "Forbidden tunnel target")
-            return
-
-        dial = connect_guest_loopback if connect_loopback is None else connect_loopback
-        upstream: socket.socket | None = None
-        try:
-            upstream = dial(port_num)
-        except OSError as err:
-            self.close_connection = True
-            self.send_error(502, f"Cannot reach guest port {port_num}: {err}")
-            return
-
-        client_sock = self.connection
-        try:
-            with contextlib.suppress(OSError):
-                client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            with contextlib.suppress(OSError):
-                upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            with contextlib.suppress(OSError):
-                client_sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                client_sock.settimeout(None)
-                if relay_sockets is None:
-                    from hi0_guest.dev_ports import _relay_bidirectional_sockets
-
-                    relay_sockets = _relay_bidirectional_sockets
-                relay_sockets(client_sock, upstream)
-        finally:
-            with contextlib.suppress(OSError):
-                upstream.close()
-            self.close_connection = True
+        handle_connect_tunnel(
+            self,
+            is_allowed_port=is_allowed_port,
+            connect_loopback=(
+                connect_guest_loopback if connect_loopback is None else connect_loopback
+            ),
+            relay_sockets=relay_sockets,
+        )
 
 
 _DEFAULT_HTTP_MAX_WORKERS = 32
@@ -773,6 +734,32 @@ class _BoundedThreadingMixIn:
     daemon_threads = True
     max_workers: int = _DEFAULT_HTTP_MAX_WORKERS
 
+    def __init__(self, *args, **kwargs) -> None:
+        self._hi0_worker_lock = threading.Lock()
+        self._hi0_busy_workers = 0
+        self._hi0_handed_off: set[int] = set()
+        self._hi0_tunnel_relay: object = None
+        super().__init__(*args, **kwargs)
+
+    def _should_shed_keep_alive(self) -> bool:
+        return self._hi0_busy_workers * 2 > max(4, int(self.max_workers))
+
+    def _get_tunnel_relay(self):
+        relay = self._hi0_tunnel_relay
+        if relay is None:
+            with self._hi0_worker_lock:
+                relay = self._hi0_tunnel_relay
+                if relay is None:
+                    from hi0_guest.dev_ports import TunnelRelayHub
+
+                    relay = TunnelRelayHub()
+                    self._hi0_tunnel_relay = relay
+        return relay
+
+    def _mark_request_handed_off(self, request) -> None:
+        with self._hi0_worker_lock:
+            self._hi0_handed_off.add(id(request))
+
     def _get_executor(self):
         executor = getattr(self, "_hi0_executor", None)
         if executor is None:
@@ -786,12 +773,20 @@ class _BoundedThreadingMixIn:
         return executor
 
     def process_request_thread(self, request, client_address) -> None:
+        with self._hi0_worker_lock:
+            self._hi0_busy_workers += 1
         try:
             self.finish_request(request, client_address)  # type: ignore[attr-defined]
         except Exception:  # noqa: BLE001
             self.handle_error(request, client_address)  # type: ignore[attr-defined]
         finally:
-            self.shutdown_request(request)  # type: ignore[attr-defined]
+            with self._hi0_worker_lock:
+                self._hi0_busy_workers = max(0, self._hi0_busy_workers - 1)
+                handed_off = id(request) in self._hi0_handed_off
+                if handed_off:
+                    self._hi0_handed_off.discard(id(request))
+            if not handed_off:
+                self.shutdown_request(request)  # type: ignore[attr-defined]
 
     def process_request(self, request, client_address) -> None:
         try:
@@ -805,9 +800,14 @@ class _BoundedThreadingMixIn:
         executor = getattr(self, "_hi0_executor", None)
         if executor is not None:
             delattr(self, "_hi0_executor")
+        relay = self._hi0_tunnel_relay
+        self._hi0_tunnel_relay = None
         try:
             super().server_close()  # type: ignore[misc]
         finally:
+            if relay is not None:
+                with contextlib.suppress(RuntimeError, OSError):
+                    relay.close()  # type: ignore[attr-defined]
             if executor is not None:
                 with contextlib.suppress(RuntimeError, OSError):
                     executor.shutdown(wait=False, cancel_futures=True)
