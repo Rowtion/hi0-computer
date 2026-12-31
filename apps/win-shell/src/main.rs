@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod i18n;
+mod native_fusion;
 mod runtime;
 mod win32;
 
@@ -32,9 +33,9 @@ use tao::platform::windows::WindowExtWindows;
 use crate::i18n::ShellStrings;
 use crate::runtime::{
     attach_hub_stdout_bridge, build_hub_auth_url, clear_pending_update_handoff,
-    consume_pending_update_handoff, consume_show_window_once_marker, flush_shell_logs,
-    is_local_port_available, load_persisted_theme_preference, log_shell, open_logs_folder,
-    open_url_in_browser, pick_free_local_port, prepare_staged_updater_runner, probe_hub_status,
+    consume_pending_update_handoff, flush_shell_logs, is_local_port_available,
+    load_persisted_theme_preference, log_shell, open_logs_folder, open_url_in_browser,
+    pick_free_local_port, prepare_staged_updater_runner, probe_hub_status,
     probe_hub_status_detailed, probe_hub_status_with_timeout, resolve_hub_session_token,
     resolve_runtime_paths, save_theme_preference, spawn_detached_updater_runner, spawn_hub_process,
     terminate_stale_hub_on_port, webview_data_dir, HubListeningSignal, HubProbeResult,
@@ -70,7 +71,7 @@ const WEBVIEW_CRASH_WINDOW: Duration = Duration::from_secs(30);
 const MAX_WEBVIEW_CRASH_RELOADS: usize = 3;
 
 #[derive(Debug)]
-enum UserEvent {
+pub(crate) enum UserEvent {
     HubReady {
         url: String,
         needs_onboarding: bool,
@@ -98,6 +99,7 @@ enum UserEvent {
     SingleInstanceWake,
     WakeWindow(ShellWakeCommand),
     Ipc(IpcMessage),
+    Fusion(native_fusion::FusionEvent),
     TrayMenu(String),
     TrayClick,
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -547,7 +549,7 @@ fn should_show_window_on_launch(
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
-enum IpcMessage {
+pub(crate) enum IpcMessage {
     #[serde(rename = "drag")]
     Drag,
     #[serde(rename = "zoom")]
@@ -583,7 +585,7 @@ impl IpcMessage {
     }
 }
 
-const NATIVE_BRIDGE_INIT_SCRIPT: &str = r#"
+pub(crate) const NATIVE_BRIDGE_INIT_SCRIPT: &str = r#"
 (function() {
   if (window !== window.top) return;
   var nextId = 1;
@@ -691,14 +693,14 @@ const NATIVE_BRIDGE_INIT_SCRIPT: &str = r#"
 "#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MainFrameNavPolicy {
+pub(crate) enum MainFrameNavPolicy {
     Allow,
     OpenExternal,
     Block,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NewWindowPolicy {
+pub(crate) enum NewWindowPolicy {
     OpenExternal,
     Block,
 }
@@ -771,7 +773,7 @@ fn is_untrusted_subframe_hub_path(path: &str) -> bool {
     matches!(segments.first().map(String::as_str), Some("api"))
 }
 
-fn is_trusted_hub_ipc_sender_uri(uri: &str, hub_port: u16) -> bool {
+pub(crate) fn is_trusted_hub_ipc_sender_uri(uri: &str, hub_port: u16) -> bool {
     let trimmed = uri.trim();
     if let Some(path) = match_local_hub_path(trimmed, hub_port) {
         return !is_untrusted_subframe_hub_path(path);
@@ -796,7 +798,7 @@ fn is_allowed_ipc_request(uri: &str, hub_port: u16, hub_displayed: bool, msg: &I
     false
 }
 
-fn classify_main_frame_navigation(
+pub(crate) fn classify_main_frame_navigation(
     uri: &str,
     hub_port: u16,
     hub_loaded: bool,
@@ -824,7 +826,7 @@ fn classify_main_frame_navigation(
 /// Guard `window.open` / `target="_blank"` requests in WebView2: never spawn unmanaged popup
 /// WebView2 windows; route safe `http(s)` links (excluding Hub `/api/*` paths) to the system
 /// browser and block all non-HTTP(S) or sensitive Hub API targets.
-fn classify_new_window_request(uri: &str, hub_port: u16) -> NewWindowPolicy {
+pub(crate) fn classify_new_window_request(uri: &str, hub_port: u16) -> NewWindowPolicy {
     let trimmed = uri.trim();
     let lower = trimmed.to_ascii_lowercase();
     if !lower.starts_with("https://") && !lower.starts_with("http://") {
@@ -851,7 +853,7 @@ fn is_trusted_media_permission_uri(uri: &str, hub_port: u16, hub_loaded: bool) -
 }
 
 #[cfg(windows)]
-fn attach_webview2_permission_handler(webview: &wry::WebView, hub_state: Arc<Mutex<HubState>>) {
+pub(crate) fn attach_webview2_permission_handler(wv: &wry::WebView, hub: Arc<Mutex<HubState>>) {
     use webview2_com::{
         take_pwstr,
         Microsoft::Web::WebView2::Win32::{
@@ -864,7 +866,7 @@ fn attach_webview2_permission_handler(webview: &wry::WebView, hub_state: Arc<Mut
     use windows_core::PWSTR;
     use wry::WebViewExtWindows;
 
-    let controller = webview.controller();
+    let controller = wv.controller();
     let core = match unsafe { controller.CoreWebView2() } {
         Ok(c) => c,
         Err(err) => {
@@ -888,7 +890,7 @@ fn attach_webview2_permission_handler(webview: &wry::WebView, hub_state: Arc<Mut
             String::new()
         };
         let (port, hub_displayed) = {
-            let g = hub_state.lock().unwrap();
+            let g = hub.lock().unwrap();
             (g.port, g.is_hub_displayed())
         };
         if kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE {
@@ -922,10 +924,10 @@ fn attach_webview2_permission_handler(webview: &wry::WebView, hub_state: Arc<Mut
 }
 
 #[cfg(not(windows))]
-fn attach_webview2_permission_handler(_webview: &wry::WebView, _hub_state: Arc<Mutex<HubState>>) {}
+pub(crate) fn attach_webview2_permission_handler(_w: &wry::WebView, _h: Arc<Mutex<HubState>>) {}
 
 #[cfg(windows)]
-fn attach_webview2_crash_handler(
+pub(crate) fn attach_webview2_crash_handler(
     webview: &wry::WebView,
     proxy: EventLoopProxy<UserEvent>,
     terminating: Arc<AtomicBool>,
@@ -983,7 +985,7 @@ fn attach_webview2_crash_handler(
 }
 
 #[cfg(not(windows))]
-fn attach_webview2_crash_handler(
+pub(crate) fn attach_webview2_crash_handler(
     _webview: &wry::WebView,
     _proxy: EventLoopProxy<UserEvent>,
     _terminating: Arc<AtomicBool>,
@@ -1244,13 +1246,13 @@ fn load_tray_icon() -> TrayIconImage {
     TrayIconImage::from_rgba(fallback, 16, 16).expect("fallback tray icon")
 }
 
-struct HubState {
-    port: u16,
+pub(crate) struct HubState {
+    pub(crate) port: u16,
     child: Option<Child>,
     loaded: bool,
     webview_showing_error: bool,
     job: Option<JobObjectGuard>,
-    session_token: String,
+    pub(crate) session_token: String,
     has_external_token: bool,
     shell_owns_hub: bool,
     restart_attempts: u32,
@@ -1259,7 +1261,7 @@ struct HubState {
 }
 
 impl HubState {
-    fn is_hub_displayed(&self) -> bool {
+    pub(crate) fn is_hub_displayed(&self) -> bool {
         self.loaded && !self.webview_showing_error
     }
 }
@@ -2444,11 +2446,11 @@ fn apply_native_theme(window: &Window, webview: &wry::WebView, is_dark: bool) {
     let _ = webview.set_background_color(ThemePreference::webview_background_rgba(is_dark));
 }
 
-struct WebViewFactory {
-    web_context: WebContext,
-    proxy: EventLoopProxy<UserEvent>,
-    hub_state: Arc<Mutex<HubState>>,
-    terminating: Arc<AtomicBool>,
+pub(crate) struct WebViewFactory {
+    pub(crate) web_context: WebContext,
+    pub(crate) proxy: EventLoopProxy<UserEvent>,
+    pub(crate) hub_state: Arc<Mutex<HubState>>,
+    pub(crate) terminating: Arc<AtomicBool>,
 }
 
 impl WebViewFactory {
@@ -2480,7 +2482,7 @@ impl WebViewFactory {
         let mut builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
             .with_autoplay(true)
             .with_background_color(ThemePreference::webview_background_rgba(is_dark))
-            .with_initialization_script_for_main_only(NATIVE_BRIDGE_INIT_SCRIPT, true)
+            .with_initialization_script_for_main_only(native_fusion::bridge_js(), true)
             .with_devtools(cfg!(debug_assertions))
             .with_navigation_handler(move |uri: String| {
                 let policy = {
@@ -2529,8 +2531,7 @@ impl WebViewFactory {
                     log_shell(&format!("blocked untrusted IPC sender: {sender_uri}"));
                     return;
                 }
-                let body = req.body();
-                if let Ok(msg) = serde_json::from_str::<IpcMessage>(body) {
+                if let Ok(msg) = serde_json::from_str::<IpcMessage>(req.body()) {
                     if !is_allowed_ipc_request(&sender_uri, port, hub_displayed, &msg) {
                         log_shell(&format!(
                             "blocked privileged IPC message from non-Hub surface: {sender_uri}"
@@ -2538,6 +2539,8 @@ impl WebViewFactory {
                         return;
                     }
                     let _ = ipc_proxy.send_event(UserEvent::Ipc(msg));
+                } else {
+                    native_fusion::dispatch_ipc(req.body(), &sender_uri, port, &ipc_proxy);
                 }
             });
 
@@ -2652,7 +2655,7 @@ fn main() {
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         let _ = menu_proxy.send_event(UserEvent::TrayMenu(event.id.0));
     }));
-    let show_window_on_launch = requested_show_window || consume_show_window_once_marker();
+    let show_window_on_launch = native_fusion::show_classic_on_launch(requested_show_window);
 
     let tray_proxy = proxy.clone();
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| match event {
@@ -2737,6 +2740,7 @@ fn main() {
         Arc::clone(&hub_state),
         Arc::clone(&terminating),
     );
+    let mut fusion = native_fusion::init_runtime(&webview_factory, &locale_ref, initial_is_dark);
     let mut webview: Option<wry::WebView> = None;
     let mut boot_splash_pending = show_window_on_launch;
 
@@ -2800,7 +2804,7 @@ fn main() {
     let mut active_error_page: Option<ActiveErrorPage> = None;
     let mut webview_crash_tracker = WebViewCrashTracker::new();
 
-    event_loop.run(move |event, _, control_flow| {
+    event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
 
         let handle_webview_failure = |webview: &mut Option<wry::WebView>,
@@ -2993,6 +2997,9 @@ fn main() {
         };
 
         match event {
+            Event::WindowEvent { window_id, event, .. } if window_id != window.id() => {
+                fusion.on_window_event(window_id, &event);
+            }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
@@ -3032,6 +3039,7 @@ fn main() {
             } => {
                 system_dark = matches!(new_theme, WindowTheme::Dark);
                 let is_dark = theme_preference.resolve_is_dark(system_dark);
+                fusion.apply_theme(is_dark);
                 if theme_preference == ThemePreference::System {
                     if let Some(ref wv) = webview {
                         apply_native_theme(&window, wv, is_dark);
@@ -3166,20 +3174,22 @@ fn main() {
                     );
                     let loc = *locale_ref.lock().unwrap();
                     let is_dark = theme_preference.resolve_is_dark(system_dark);
-                    restore_and_focus_window(
-                        &mut webview,
-                        &mut webview_invalidated,
-                        &mut webview_loaded_hub,
-                        &mut webview_recovery_blocked,
-                        &mut webview_factory,
-                        &hub_url,
-                        &mut active_error_page,
-                        &mut user_hid_window,
-                        &mut dismissed_wake_session_key,
-                        &mut is_window_visible,
-                        loc,
-                        is_dark,
-                    );
+                    if !fusion.try_wake(target, &mut webview_factory) {
+                        restore_and_focus_window(
+                            &mut webview,
+                            &mut webview_invalidated,
+                            &mut webview_loaded_hub,
+                            &mut webview_recovery_blocked,
+                            &mut webview_factory,
+                            &hub_url,
+                            &mut active_error_page,
+                            &mut user_hid_window,
+                            &mut dismissed_wake_session_key,
+                            &mut is_window_visible,
+                            loc,
+                            is_dark,
+                        );
+                    }
                 }
                 UserEvent::WakeWindow(cmd) => {
                     if terminating.load(Ordering::SeqCst) || webview_recovery_blocked {
@@ -3262,7 +3272,8 @@ fn main() {
                         g.port
                     };
                     item_runtime.set_text(format!("{} · :{port}", s.runtime_running));
-                    if is_window_visible
+                    if fusion.on_hub_ready(target, &mut webview_factory) {
+                    } else if is_window_visible
                         || (!user_hid_window && (needs_onboarding || show_window_on_launch))
                     {
                         hide_unload.cancel();
@@ -3687,6 +3698,7 @@ fn main() {
                             item_logs.set_text(s.open_logs);
                             item_reload.set_text(s.reload);
                             item_quit.set_text(s.quit_hi0);
+                            fusion.refresh_titles();
                         }
                     }
                     IpcMessage::SetTheme { theme } => {
@@ -3700,6 +3712,7 @@ fn main() {
                                 system_dark = detect_system_dark_mode();
                             }
                             let is_dark = theme_preference.resolve_is_dark(system_dark);
+                            fusion.apply_theme(is_dark);
                             if let Some(ref wv) = webview {
                                 apply_native_theme(&window, wv, is_dark);
                             } else {
@@ -3787,6 +3800,7 @@ fn main() {
                         hide_unload.cancel();
                         drop(tray.take());
                         drop(webview.take());
+                        fusion.teardown();
                         let pending_handoff = consume_pending_update_handoff();
                         let prepared_runner = pending_handoff.and_then(|handoff| {
                             match prepare_staged_updater_runner(&handoff) {
@@ -3820,6 +3834,7 @@ fn main() {
                         log_shell(&format!("js {message}"));
                     }
                 },
+                UserEvent::Fusion(ev) => fusion.on_event(ev, target, &mut webview_factory),
                 UserEvent::TrayClick => {
                     boot_splash_pending = false;
                     reset_webview_recovery_for_explicit_retry(
@@ -3829,27 +3844,29 @@ fn main() {
                     );
                     let loc = *locale_ref.lock().unwrap();
                     let is_dark = theme_preference.resolve_is_dark(system_dark);
-                    restore_and_focus_window(
-                        &mut webview,
-                        &mut webview_invalidated,
-                        &mut webview_loaded_hub,
-                        &mut webview_recovery_blocked,
-                        &mut webview_factory,
-                        &hub_url,
-                        &mut active_error_page,
-                        &mut user_hid_window,
-                        &mut dismissed_wake_session_key,
-                        &mut is_window_visible,
-                        loc,
-                        is_dark,
-                    );
+                    if !fusion.try_wake(target, &mut webview_factory) {
+                        restore_and_focus_window(
+                            &mut webview,
+                            &mut webview_invalidated,
+                            &mut webview_loaded_hub,
+                            &mut webview_recovery_blocked,
+                            &mut webview_factory,
+                            &hub_url,
+                            &mut active_error_page,
+                            &mut user_hid_window,
+                            &mut dismissed_wake_session_key,
+                            &mut is_window_visible,
+                            loc,
+                            is_dark,
+                        );
+                    }
                 }
                 UserEvent::TrayMenu(id) => match id.as_str() {
-                    "toggle" => {
+                    "toggle" | "open_classic" => {
                         boot_splash_pending = false;
                         let loc = *locale_ref.lock().unwrap();
                         let s = ShellStrings::for_locale(loc);
-                        if should_label_hide(is_window_visible, window.is_minimized()) {
+                        if id == "toggle" && should_label_hide(is_window_visible, window.is_minimized()) {
                             user_hid_window = true;
                             dismissed_wake_session_key = last_wake_session_key.clone();
                             set_webview2_visible(&webview, false);
@@ -4017,6 +4034,7 @@ fn main() {
                         hide_unload.cancel();
                         drop(tray.take());
                         drop(webview.take());
+                        fusion.teardown();
                         shutdown_hub(&hub_state);
                         single_instance.take();
                         flush_shell_logs(SHELL_LOG_FLUSH_TIMEOUT);
@@ -4039,6 +4057,7 @@ fn main() {
                 hide_unload.cancel();
                 drop(tray.take());
                 drop(webview.take());
+                fusion.teardown();
                 shutdown_hub(&hub_state);
                 single_instance.take();
                 flush_shell_logs(SHELL_LOG_FLUSH_TIMEOUT);
