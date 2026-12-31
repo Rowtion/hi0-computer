@@ -326,40 +326,121 @@ final class NativeFusionCoreTests: XCTestCase {
         XCTAssertTrue(FusionPanelGracePolicy.shouldUnloadPanel(isVisible: false, hiddenDurationSeconds: 60.0))
     }
 
-    func testSystemDragDetectorExpandsOnFinderDragAndResetsOnRelease() {
+    func testSystemDragDetectorExpandsOnlyOnRealFileDragsAndIgnoresLinksOrText() {
+        XCTAssertTrue(FusionSystemDragDetector.isFileDrag(pasteboardTypes: ["public.file-url", "Apple URL pasteboard type"]))
+        XCTAssertTrue(FusionSystemDragDetector.isFileDrag(pasteboardTypes: ["NSFilenamesPboardType"]))
+        XCTAssertFalse(FusionSystemDragDetector.isFileDrag(pasteboardTypes: [
+            "public.url",
+            "public.utf8-plain-text",
+            "Apple URL pasteboard type",
+            "org.chromium.web-custom-data",
+        ]))
+        XCTAssertFalse(FusionSystemDragDetector.isFileDrag(pasteboardTypes: ["public.utf8-plain-text"]))
+        XCTAssertFalse(FusionSystemDragDetector.isFileDrag(pasteboardTypes: []))
+
         var detector = FusionSystemDragDetector()
         // Idle sample records baseline
-        XCTAssertNil(detector.sample(leftMouseDown: false, dragPasteboardChangeCount: 10, isOrbSelfDragging: false))
+        XCTAssertNil(
+            detector.sample(leftMouseDown: false, dragPasteboardChangeCount: 10, isOrbSelfDragging: false) { [] }
+        )
         XCTAssertFalse(detector.isActive)
 
         // Normal click without drag does not trigger
-        XCTAssertNil(detector.sample(leftMouseDown: true, dragPasteboardChangeCount: 10, isOrbSelfDragging: false))
+        XCTAssertNil(
+            detector.sample(leftMouseDown: true, dragPasteboardChangeCount: 10, isOrbSelfDragging: false) { [] }
+        )
         XCTAssertFalse(detector.isActive)
 
-        // Starting a Finder file drag increments drag pasteboard changeCount -> auto-expand
+        // Dragging an Electron/browser link or selected text (non-file) MUST NOT trigger auto-expand
+        var linkChecks = 0
+        XCTAssertNil(
+            detector.sample(
+                leftMouseDown: true,
+                dragPasteboardChangeCount: 11,
+                isOrbSelfDragging: false,
+                dragPasteboardTypes: {
+                    linkChecks += 1
+                    return ["public.url", "public.utf8-plain-text", "Apple URL pasteboard type"]
+                }
+            )
+        )
+        XCTAssertFalse(detector.isActive)
+        XCTAssertEqual(linkChecks, 1)
+
+        // Subsequent ticks during the same ignored link drag do NOT re-query pasteboard types
+        XCTAssertNil(
+            detector.sample(
+                leftMouseDown: true,
+                dragPasteboardChangeCount: 11,
+                isOrbSelfDragging: false,
+                dragPasteboardTypes: {
+                    linkChecks += 1
+                    return ["public.url"]
+                }
+            )
+        )
+        XCTAssertEqual(linkChecks, 1)
+
+        // Release after ignored drag emits nothing
+        XCTAssertNil(
+            detector.sample(leftMouseDown: false, dragPasteboardChangeCount: 11, isOrbSelfDragging: false) { [] }
+        )
+        XCTAssertFalse(detector.isActive)
+
+        // Two-step AppKit drag (`clearContents` -> `addTypes` with same changeCount):
+        // empty tick holds baseline so next tick with `public.file-url` still triggers!
+        XCTAssertNil(
+            detector.sample(
+                leftMouseDown: true,
+                dragPasteboardChangeCount: 12,
+                isOrbSelfDragging: false,
+                dragPasteboardTypes: { [] }
+            )
+        )
+        XCTAssertFalse(detector.isActive)
+
         XCTAssertEqual(
-            detector.sample(leftMouseDown: true, dragPasteboardChangeCount: 11, isOrbSelfDragging: false),
+            detector.sample(
+                leftMouseDown: true,
+                dragPasteboardChangeCount: 12,
+                isOrbSelfDragging: false,
+                dragPasteboardTypes: { ["public.file-url", "NSFilenamesPboardType"] }
+            ),
             true
         )
         XCTAssertTrue(detector.isActive)
         // Steady while still dragging
-        XCTAssertNil(detector.sample(leftMouseDown: true, dragPasteboardChangeCount: 11, isOrbSelfDragging: false))
+        XCTAssertNil(
+            detector.sample(leftMouseDown: true, dragPasteboardChangeCount: 12, isOrbSelfDragging: false) {
+                ["public.file-url"]
+            }
+        )
 
         // Mouse release collapses drop target and updates baseline
         XCTAssertEqual(
-            detector.sample(leftMouseDown: false, dragPasteboardChangeCount: 11, isOrbSelfDragging: false),
+            detector.sample(leftMouseDown: false, dragPasteboardChangeCount: 12, isOrbSelfDragging: false) { [] },
             false
         )
         XCTAssertFalse(detector.isActive)
 
-        // Fast drag (<33ms) between idle tick and pressed tick still triggers immediately
+        // Fast Finder drag (<33ms) between idle tick and pressed tick still triggers immediately
         XCTAssertEqual(
-            detector.sample(leftMouseDown: true, dragPasteboardChangeCount: 12, isOrbSelfDragging: false),
+            detector.sample(
+                leftMouseDown: true,
+                dragPasteboardChangeCount: 13,
+                isOrbSelfDragging: false,
+                dragPasteboardTypes: { ["public.file-url"] }
+            ),
             true
         )
         // Orb self-drag suppresses drop target
         XCTAssertEqual(
-            detector.sample(leftMouseDown: true, dragPasteboardChangeCount: 12, isOrbSelfDragging: true),
+            detector.sample(
+                leftMouseDown: true,
+                dragPasteboardChangeCount: 13,
+                isOrbSelfDragging: true,
+                dragPasteboardTypes: { ["public.file-url"] }
+            ),
             false
         )
         XCTAssertFalse(detector.isActive)

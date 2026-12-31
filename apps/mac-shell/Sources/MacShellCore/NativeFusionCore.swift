@@ -421,21 +421,36 @@ public enum FusionPanelGracePolicy {
     }
 }
 
-/// Zero-permission macOS system drag detector.
-/// Tracks `NSPasteboard(name: .drag).changeCount` (integer counter only; never reads contents)
-/// while the primary mouse button is held down so dragging a file in Finder or a link in a browser
-/// immediately expands the corner Spirit Orb into an inviting drop target before the cursor arrives.
+/// Zero-permission macOS system file-drag detector.
+/// Tracks `NSPasteboard(name: .drag).changeCount` while the primary mouse button is held down
+/// and checks only public pasteboard UTI type names (`public.file-url` / `NSFilenamesPboardType`,
+/// never reading contents) so dragging real files in Finder/Desktop/IDEs auto-expands the corner
+/// Spirit Orb, while dragging web/Electron links, browser tabs, text, or UI widgets stays quiet.
 public struct FusionSystemDragDetector: Equatable, Sendable {
+    public static let fileDragPasteboardTypes: Set<String> = [
+        "public.file-url",
+        "NSFilenamesPboardType",
+    ]
+
+    /// Returns true only when the drag pasteboard advertises a real file payload.
+    public static func isFileDrag(pasteboardTypes: [String]) -> Bool {
+        pasteboardTypes.contains { fileDragPasteboardTypes.contains($0) }
+    }
+
     private var baselineDragCount: Int?
     public private(set) var isActive: Bool = false
 
     public init() {}
 
     /// Samples current mouse/pasteboard state and returns the new active state only on transitions.
+    /// `dragPasteboardTypes` is evaluated lazily only when `dragPasteboardChangeCount` changes while
+    /// the primary button is held down. If `types` is transiently empty (e.g. between `clearContents`
+    /// and `addTypes`), the baseline is held so the next tick still sees the populated drag types.
     public mutating func sample(
         leftMouseDown: Bool,
         dragPasteboardChangeCount: Int,
-        isOrbSelfDragging: Bool
+        isOrbSelfDragging: Bool,
+        dragPasteboardTypes: () -> [String]
     ) -> Bool? {
         if !leftMouseDown {
             baselineDragCount = dragPasteboardChangeCount
@@ -460,6 +475,14 @@ public struct FusionSystemDragDetector: Equatable, Sendable {
         }
 
         if !isActive && dragPasteboardChangeCount != baseline {
+            let types = dragPasteboardTypes()
+            guard !types.isEmpty else {
+                return nil
+            }
+            baselineDragCount = dragPasteboardChangeCount
+            guard Self.isFileDrag(pasteboardTypes: types) else {
+                return nil
+            }
             isActive = true
             return true
         }

@@ -624,9 +624,11 @@ final class FusionOrbPanelController: NSObject {
         systemDragDetector.reset()
     }
 
-    /// Reads public AppKit `NSEvent.mouseLocation` and `NSPasteboard(name: .drag).changeCount`
-    /// (requires ZERO Accessibility, Input Monitoring, or Screen Recording permissions):
-    /// 1) Auto-expands the corner orb drop target as soon as the user drags a file/link anywhere on macOS.
+    /// Reads public AppKit `NSEvent.mouseLocation`, `NSPasteboard(name: .drag).changeCount`,
+    /// and public drag pasteboard type identifiers (requires ZERO Accessibility, Input Monitoring,
+    /// or Screen Recording permissions):
+    /// 1) Auto-expands the corner orb drop target ONLY when the user drags real files on macOS
+    ///    (`public.file-url` / `NSFilenamesPboardType`), ignoring links, tabs, text, and UI drags.
     /// 2) Maps full-screen cursor direction smoothly into `ZeroSpiritOrb`'s peak 155pt gaze sweet spot
     ///    so the corner orb's 3D eyes naturally follow the user's cursor, then relax after 3.5s still.
     private func sampleDesktopCursorGaze() {
@@ -639,11 +641,15 @@ final class FusionOrbPanelController: NSObject {
         }
 
         let leftMouseDown = (NSEvent.pressedMouseButtons & 1) != 0
-        let dragChangeCount = NSPasteboard(name: .drag).changeCount
+        let dragPasteboard = NSPasteboard(name: .drag)
+        let dragChangeCount = dragPasteboard.changeCount
         if let dragActive = systemDragDetector.sample(
             leftMouseDown: leftMouseDown,
             dragPasteboardChangeCount: dragChangeCount,
-            isOrbSelfDragging: isOrbCornerDragging
+            isOrbSelfDragging: isOrbCornerDragging,
+            dragPasteboardTypes: {
+                dragPasteboard.types?.map(\.rawValue) ?? []
+            }
         ) {
             dispatchCustomEvent(name: "hi0-fusion-system-drag", detail: ["active": dragActive])
             if dragActive {
