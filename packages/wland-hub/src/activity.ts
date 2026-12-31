@@ -187,7 +187,7 @@ export interface DescribedMcpToolCall {
 }
 
 export function describeMcpToolCall(
-  tool: McpToolName,
+  tool: McpToolName | 'hi0_artifact_data_read',
   input: Record<string, unknown>,
 ): DescribedMcpToolCall {
   if (tool === 'hi0_search') {
@@ -231,6 +231,12 @@ export function describeMcpToolCall(
   if (tool === 'hi0_artifact_check') {
     return {
       summary: 'Verified artifact visuals',
+    };
+  }
+  if (tool === 'hi0_artifact_data_read') {
+    const op = typeof input.op === 'string' ? input.op : 'query';
+    return {
+      summary: `Read artifact data (${op})`,
     };
   }
   if (tool === 'hi0_artifact_data') {

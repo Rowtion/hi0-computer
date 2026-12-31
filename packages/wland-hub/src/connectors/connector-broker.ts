@@ -1,5 +1,4 @@
 import { createHash, randomBytes } from 'node:crypto';
-import type { FxAgentHostTool } from '@hi0/managed-agent';
 import { REDACTED_VALUE, redactSecretText, redactStructuredValue } from '../redaction.js';
 import type {
   ConnectorApprovalPolicy,
@@ -49,6 +48,8 @@ export interface ConnectorToolSearchHit {
   title: string;
   description: string;
   writes: boolean;
+  idempotent: boolean;
+  hostTool: 'connector_read' | 'connector_call';
   requiresApproval: boolean;
   connectorConnected: boolean;
   score: number;
@@ -587,6 +588,10 @@ export class ConnectorBroker {
     return Array.from(this.tools.values());
   }
 
+  getToolDefinition(name: string): ConnectorToolDefinition | undefined {
+    return this.tools.get(name.trim());
+  }
+
   private ensureBm25Index(): {
     docs: IndexedBm25Doc[];
     df: Map<string, number>;
@@ -669,18 +674,29 @@ export class ConnectorBroker {
     const totalDocs = docs.length;
     if (totalDocs === 0) return [];
 
-    if (!trimmed || trimmed === '*') {
-      return docs.slice(0, clampedLimit).map(({ tool }) => ({
+    const toSearchHit = (tool: ConnectorToolDefinition, score: number): ConnectorToolSearchHit => {
+      const requiresApproval = this.doesToolRequireApproval(tool);
+      const hostTool: 'connector_read' | 'connector_call' =
+        tool.writes === false && tool.idempotent === true && !requiresApproval
+          ? 'connector_read'
+          : 'connector_call';
+      return {
         name: tool.name,
         connector: tool.connector,
         title: tool.title,
         description: tool.description,
         writes: tool.writes,
-        requiresApproval: this.doesToolRequireApproval(tool),
+        idempotent: tool.idempotent,
+        hostTool,
+        requiresApproval,
         connectorConnected: this.isConnectorConnected(tool.connector),
-        score: 1,
+        score,
         inputSchema: tool.inputSchema,
-      }));
+      };
+    };
+
+    if (!trimmed || trimmed === '*') {
+      return docs.slice(0, clampedLimit).map(({ tool }) => toSearchHit(tool, 1));
     }
 
     const queryTokens = Array.from(new Set(tokenizeForBm25(trimmed)));
@@ -711,17 +727,7 @@ export class ConnectorBroker {
       b.score !== a.score ? b.score - a.score : a.tool.name.localeCompare(b.tool.name),
     );
 
-    return scored.slice(0, clampedLimit).map(({ tool, score }) => ({
-      name: tool.name,
-      connector: tool.connector,
-      title: tool.title,
-      description: tool.description,
-      writes: tool.writes,
-      requiresApproval: this.doesToolRequireApproval(tool),
-      connectorConnected: this.isConnectorConnected(tool.connector),
-      score,
-      inputSchema: tool.inputSchema,
-    }));
+    return scored.slice(0, clampedLimit).map(({ tool, score }) => toSearchHit(tool, score));
   }
 
   /**
@@ -860,98 +866,4 @@ export class ConnectorBroker {
   }
 }
 
-/**
- * Builds the 2 NOCA-style lazy connector tools (`connector_search_tools` & `connector_call`)
- * for `ManagedAgentHost` so full schemas are only loaded into context on demand.
- */
-export function createConnectorAgentTools(broker: ConnectorBroker): FxAgentHostTool[] {
-  const searchTool: FxAgentHostTool<Record<string, unknown>> = {
-    name: 'connector_search_tools',
-    description:
-      'Search local Agent-Identity Connectors (GitHub <slug>[bot], Slack @Hi0, Telegram Bot) using zero-cost local BM25 lexical ranking to load exact tool schemas before calling connector_call.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        query: {
-          type: 'string',
-          description:
-            'Keywords describing the external action (e.g. "create github pull request", "comment issue", "reply slack thread", or "*" to list all).',
-        },
-        limit: {
-          type: 'number',
-          description: 'Maximum matching tools to return (1-20, default 6).',
-        },
-      },
-      required: ['query'],
-      additionalProperties: false,
-    },
-    idempotent: true,
-    writes: false,
-    execute: async (rawInput) => {
-      const input =
-        rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput) ? rawInput : {};
-      const query = typeof input.query === 'string' ? input.query : '*';
-      const limit = typeof input.limit === 'number' ? input.limit : 6;
-      const hits = broker.searchConnectorTools(query, limit);
-      return JSON.stringify({
-        ok: true,
-        summary: broker.getCompactConnectorSummary(),
-        tools: hits,
-      });
-    },
-  };
-
-  const callTool: FxAgentHostTool<Record<string, unknown>> = {
-    name: 'connector_call',
-    description:
-      'Execute an Agent-Identity Connector action discovered via connector_search_tools on the host (zero secrets enter container; high-risk mutations enforce SHA-256 argument-hash approval in Needs You).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        tool: {
-          type: 'string',
-          description: 'Exact connector tool name returned by connector_search_tools.',
-        },
-        args: {
-          type: 'object',
-          description: 'Arguments matching the discovered tool inputSchema.',
-        },
-        waitForApproval: {
-          type: 'boolean',
-          description:
-            'When true (default for interactive sessions), pause until the human approves or denies in the Needs You tray.',
-        },
-      },
-      required: ['tool'],
-      additionalProperties: false,
-    },
-    idempotent: false,
-    writes: true,
-    execute: async (rawInput, context) => {
-      const input =
-        rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput) ? rawInput : {};
-      const tool = typeof input.tool === 'string' ? input.tool : '';
-      const args =
-        input.args && typeof input.args === 'object' && !Array.isArray(input.args)
-          ? (input.args as Record<string, unknown>)
-          : {};
-      const waitForDecision = input.waitForApproval !== false;
-      const outcome = await broker.callTool({
-        tool,
-        args,
-        sessionId: context.sessionId,
-        signal: context.signal,
-        waitForDecision,
-      });
-      const serialized = redactSecretText(JSON.stringify(outcome));
-      return {
-        type: 'libfx.tool-result',
-        text: serialized,
-        images: [],
-        isError: !outcome.ok,
-      };
-    },
-  };
-
-  return [searchTool, callTool];
-}
+export { createConnectorAgentTools } from './connector-agent-tools.js';

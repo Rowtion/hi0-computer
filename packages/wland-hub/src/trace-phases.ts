@@ -527,6 +527,15 @@ export function classifyStepForPhase(
     };
   }
 
+  if ((tool as string) === 'hi0_artifact_data_read') {
+    return {
+      kind: 'inspect',
+      groupKey: 'artifact:data:read',
+      singleTitle:
+        entry.status === 'running' ? 'Reading artifact data' : 'Read artifact data',
+    };
+  }
+
   if (tool === 'hi0_artifact_data') {
     return {
       kind: 'edit',

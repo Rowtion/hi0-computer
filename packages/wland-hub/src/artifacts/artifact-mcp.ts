@@ -529,9 +529,12 @@ export interface CreateArtifactAgentToolsDeps {
   getWorkspaceDir: () => string | undefined;
 }
 
+const ARTIFACT_DATA_READ_OPS = new Set(['get', 'list', 'query', 'stats']);
+
 /**
- * Exposes the 4 unified `hi0_artifact_*` tools to the built-in `libfx` Managed Agent
- * using the exact same `runMcpTool` pipeline as external MCP clients.
+ * Exposes the 4 unified `hi0_artifact_*` tools plus the read-only `hi0_artifact_data_read`
+ * host tool to the built-in `libfx` Managed Agent using the exact same `runMcpTool` pipeline
+ * as external MCP clients.
  */
 export function createArtifactAgentTools(
   deps: CreateArtifactAgentToolsDeps,
@@ -549,7 +552,7 @@ export function createArtifactAgentTools(
     return context.sessionId;
   };
 
-  return ARTIFACT_MCP_TOOL_DEFINITIONS.map((def): FxAgentHostTool => {
+  const baseTools = ARTIFACT_MCP_TOOL_DEFINITIONS.map((def): FxAgentHostTool => {
     const toolName = def.name as ArtifactMcpToolName;
     const isReadOnly = toolName === 'hi0_artifact_read' || toolName === 'hi0_artifact_check';
     return {
@@ -577,4 +580,73 @@ export function createArtifactAgentTools(
       },
     };
   });
+
+  const artifactDataReadTool: FxAgentHostTool = {
+    name: 'hi0_artifact_data_read',
+    description:
+      'Read or query documents and stats from an Artifact’s persistent SQLite database (`db` capability) in parallel (`get`, `list`, `query`, `stats`). Use hi0_artifact_data for mutating operations (`set`, `update`, `add`, `delete`, `batch`).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Artifact ID.' },
+        op: {
+          type: 'string',
+          enum: ['get', 'list', 'query', 'stats'],
+          description: 'Read-only database operation.',
+        },
+        path: { type: 'string', description: 'Document path (even segments, e.g. "items/a").' },
+        collection: { type: 'string', description: 'Collection path (odd segments, e.g. "items").' },
+        where: { type: 'array', description: 'Filter list [{ field, op, value }] for query.' },
+        orderBy: { type: 'string' },
+        desc: { type: 'boolean' },
+        limit: { type: 'number' },
+        startAfter: { type: 'string' },
+      },
+      required: ['id', 'op'],
+      additionalProperties: false,
+    },
+    idempotent: true,
+    writes: false,
+    execute: async (rawInput, context) => {
+      const input =
+        rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)
+          ? (rawInput as Record<string, unknown>)
+          : {};
+      const op = typeof input.op === 'string' ? input.op.trim() : '';
+      const spillId = `hi0_artifact_data_read_${context.executionId || Date.now().toString(36)}`;
+      if (!ARTIFACT_DATA_READ_OPS.has(op)) {
+        const errRes: ToolResponse<unknown> = {
+          ok: false,
+          epoch: 0,
+          controlState: 'AGENT_CONTROL',
+          error: {
+            code: 'ACTION_BLOCKED',
+            message: `Operation "${op || '(missing)'}" is not allowed on hi0_artifact_data_read (allowed: get, list, query, stats). Use hi0_artifact_data for mutating operations.`,
+          },
+          disposition: { delivery: 'not_delivered', retry: 'safe' },
+        };
+        return await deps.convertResult('hi0_artifact_data_read', errRes, {
+          workspaceDir: deps.getWorkspaceDir(),
+          spillId,
+        });
+      }
+      const hi0SessionId = resolveSessionId(context);
+      const rawRes = await deps.runMcpTool(
+        'hi0_artifact_data',
+        { ...input, op },
+        {
+          client: 'hi0-builtin',
+          sessionId: hi0SessionId,
+          trustedInternalAdmin: true,
+          signal: context.signal,
+        },
+      );
+      return await deps.convertResult('hi0_artifact_data_read', rawRes, {
+        workspaceDir: deps.getWorkspaceDir(),
+        spillId,
+      });
+    },
+  };
+
+  return [...baseTools, artifactDataReadTool];
 }

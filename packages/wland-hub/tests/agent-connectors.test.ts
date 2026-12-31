@@ -924,9 +924,10 @@ describe('Phase 1 Local Agent-Identity Connectors', () => {
     });
     closers.push(() => hub.close());
 
-    // Confirm ManagedAgentHost automatically exposes `connector_search_tools` & `connector_call`
+    // Confirm ManagedAgentHost automatically exposes `connector_search_tools`, `connector_read`, & `connector_call`
     const registeredAgentToolNames = hub.managedAgentHost.tools.map((t) => t.name);
     assert.equal(registeredAgentToolNames.includes('connector_search_tools'), true);
+    assert.equal(registeredAgentToolNames.includes('connector_read'), true);
     assert.equal(registeredAgentToolNames.includes('connector_call'), true);
 
     const authHeaders = {
