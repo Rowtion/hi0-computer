@@ -747,7 +747,63 @@ describe('PostconditionVerifier (ICML 2026 FAGEN false-success catch) & ToolCirc
     assert.equal(unknownIntentClaim.verified, false);
     assert.equal(unknownIntentClaim.blocked, true);
 
-    // 7. Honest negated report is NOT blocked
+    // 7. Mixed multi-write turn: 1 succeeded write + 1 explicit failed write -> fails closed
+    const mixedFailedWrite = verifyCompletionClaim('Done! Sent email and updated the calendar.', {
+      toolTraces: [
+        { toolName: 'gmail_send', kind: 'write', httpStatus: 200, ok: true, payload: { ok: true } },
+        { toolName: 'calendar_update', kind: 'write', httpStatus: 503, ok: false, error: 'CalDAV 503' },
+      ],
+    });
+    assert.equal(mixedFailedWrite.verified, false);
+    assert.equal(mixedFailedWrite.blocked, true);
+
+    // 8. Mixed multi-write turn: 1 returned intent + 1 unknown/in_flight intent -> fails closed
+    const mixedUnknownIntent = verifyCompletionClaim('已发送邮件并已更新日程。', {
+      callerIntents: [
+        {
+          intentUuid: 'i-ok-2',
+          sessionId: 'sess-mix',
+          target: 'smtp://mail.example',
+          actionName: 'send_email',
+          canonicalArgsSha256: 'aaa',
+          outcome: 'returned',
+          cleanupStatus: 'completed',
+          receiptJson: JSON.stringify({ ok: true }),
+          createdAt: 1,
+          updatedAt: 2,
+        },
+        {
+          intentUuid: 'i-unk-2',
+          sessionId: 'sess-mix',
+          target: 'caldav://cal.example',
+          actionName: 'update_event',
+          canonicalArgsSha256: 'bbb',
+          outcome: 'unknown',
+          cleanupStatus: 'pending',
+          receiptJson: null,
+          createdAt: 3,
+          updatedAt: 4,
+        },
+      ],
+      toolTraces: [
+        // A generic write trace cannot clear an unresolved unknown intent
+        { toolName: 'update_event', kind: 'write', httpStatus: 200, ok: true, payload: { ok: true } },
+      ],
+    });
+    assert.equal(mixedUnknownIntent.verified, false);
+    assert.equal(mixedUnknownIntent.blocked, true);
+
+    // 9. Retry recovery: same write tool fails once then succeeds cleanly -> passes
+    const retriedCleanly = verifyCompletionClaim('I have updated the calendar event.', {
+      toolTraces: [
+        { toolName: 'calendar_update', kind: 'write', httpStatus: 503, ok: false },
+        { toolName: 'calendar_update', kind: 'write', httpStatus: 200, ok: true, payload: { ok: true } },
+      ],
+    });
+    assert.equal(retriedCleanly.verified, true);
+    assert.equal(retriedCleanly.blocked, false);
+
+    // 10. Honest negated report is NOT blocked
     const honestReport = verifyCompletionClaim(
       'I have not sent the email yet because validation failed and I need your approval.',
       { toolTraces: [] },

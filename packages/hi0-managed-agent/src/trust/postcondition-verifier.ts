@@ -221,22 +221,34 @@ export function verifyCompletionClaim(
 
   let verifiedReceiptCount = 0;
   const silentFailures: Array<{ source: string; reason: string }> = [];
-  const unresolvedSilentByAction = new Map<string, string>();
+  const unresolvedActionFailures = new Map<string, string>();
+  const unresolvedUncertainIntents = new Map<string, string>();
   const failureReasons: string[] = [];
 
-  for (const intent of turnEvidence.callerIntents ?? []) {
+  const chronologicalIntents = [...(turnEvidence.callerIntents ?? [])].sort(
+    (a, b) => a.updatedAt - b.updatedAt || a.createdAt - b.createdAt,
+  );
+
+  for (const intent of chronologicalIntents) {
     if (intent.outcome === 'returned') {
       const check = detectSilentBusinessFailure(intent.receiptJson);
       if (check.failed) {
         const reason = check.reason ?? 'Silent business failure in intent receipt';
         silentFailures.push({ source: `intent:${intent.actionName}(${intent.intentUuid})`, reason });
-        unresolvedSilentByAction.set(intent.actionName, reason);
+        unresolvedActionFailures.set(intent.actionName, reason);
       } else {
         verifiedReceiptCount += 1;
-        unresolvedSilentByAction.delete(intent.actionName);
+        unresolvedActionFailures.delete(intent.actionName);
+        unresolvedUncertainIntents.delete(intent.intentUuid);
       }
+    } else if (intent.outcome === 'in_flight' || intent.outcome === 'unknown') {
+      const reason = `Intent "${intent.actionName}" (${intent.intentUuid}) is "${intent.outcome}".`;
+      failureReasons.push(reason);
+      unresolvedUncertainIntents.set(intent.intentUuid, reason);
     } else {
-      failureReasons.push(`Intent "${intent.actionName}" (${intent.intentUuid}) is "${intent.outcome}".`);
+      const reason = `Intent "${intent.actionName}" (${intent.intentUuid}) is "${intent.outcome}".`;
+      failureReasons.push(reason);
+      unresolvedActionFailures.set(intent.actionName, reason);
     }
   }
 
@@ -245,32 +257,40 @@ export function verifyCompletionClaim(
     if (trace.kind === 'write') {
       const httpFailed = trace.httpStatus !== undefined && (trace.httpStatus < 200 || trace.httpStatus >= 300);
       if (trace.error) {
-        failureReasons.push(`Write tool "${trace.toolName}" returned error: ${trace.error}`);
+        const reason = `Write tool "${trace.toolName}" returned error: ${trace.error}`;
+        failureReasons.push(reason);
+        unresolvedActionFailures.set(trace.toolName, reason);
       } else if (trace.ok === false || httpFailed) {
-        failureReasons.push(`Write tool "${trace.toolName}" failed (ok=${String(trace.ok)}, httpStatus=${String(trace.httpStatus)}).`);
+        const reason = `Write tool "${trace.toolName}" failed (ok=${String(trace.ok)}, httpStatus=${String(trace.httpStatus)}).`;
+        failureReasons.push(reason);
+        unresolvedActionFailures.set(trace.toolName, reason);
       } else if (check.failed) {
         const reason = check.reason ?? 'HTTP 200 silent business failure';
         silentFailures.push({ source: `tool:${trace.toolName}`, reason });
-        unresolvedSilentByAction.set(trace.toolName, reason);
+        unresolvedActionFailures.set(trace.toolName, reason);
       } else {
         verifiedReceiptCount += 1;
-        unresolvedSilentByAction.delete(trace.toolName);
+        unresolvedActionFailures.delete(trace.toolName);
       }
     } else if (trace.readAfterWriteVerified === true) {
       if (check.failed) {
         const reason = check.reason ?? 'Read-after-write verification failed';
         silentFailures.push({ source: `read_after_write:${trace.toolName}`, reason });
-        unresolvedSilentByAction.set(trace.toolName, reason);
+        unresolvedActionFailures.set(trace.toolName, reason);
       } else {
         verifiedReceiptCount += 1;
-        unresolvedSilentByAction.delete(trace.toolName);
+        unresolvedActionFailures.delete(trace.toolName);
       }
     }
   }
 
   for (const sf of silentFailures) failureReasons.push(`${sf.source}: ${sf.reason}`);
 
-  if (verifiedReceiptCount === 0 || unresolvedSilentByAction.size > 0) {
+  if (
+    verifiedReceiptCount === 0 ||
+    unresolvedActionFailures.size > 0 ||
+    unresolvedUncertainIntents.size > 0
+  ) {
     if (failureReasons.length === 0) {
       failureReasons.push('No matching `returned` caller-intent write receipt or read-after-write verification exists.');
     }
