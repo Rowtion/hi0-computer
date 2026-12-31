@@ -21,6 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
+import { formatCompactElapsedClock } from '../lib/clock-format';
 import { Button, ChromeButton, Textarea } from '../ui';
 import { ManagedMarkdown } from './ManagedMarkdown';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
@@ -181,9 +182,7 @@ const Hi0ImRunningStatus = memo(function Hi0ImRunningStatus({
     return () => window.clearInterval(id);
   }, [startedAt]);
 
-  const mins = Math.floor(elapsedSec / 60);
-  const secs = elapsedSec % 60;
-  const clock = `${mins}:${secs.toString().padStart(2, '0')}`;
+  const clock = formatCompactElapsedClock(elapsedSec);
 
   return (
     <div

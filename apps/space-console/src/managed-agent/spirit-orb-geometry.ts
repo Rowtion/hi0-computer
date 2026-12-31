@@ -477,12 +477,7 @@ export function formatSubtitleReceiptText(raw: string): { text: string; truncate
   return { text: `${slice.trimEnd()}…`, truncated: true };
 }
 
-export function formatCompactElapsedClock(elapsedSeconds: number): string {
-  const safe = Math.max(0, Math.floor(elapsedSeconds));
-  const mins = Math.floor(safe / 60);
-  const secs = String(safe % 60).padStart(2, '0');
-  return `${mins}:${secs}`;
-}
+export { formatCompactElapsedClock } from '../lib/clock-format';
 
 const persistedRailListeners = new Set<() => void>();
 let cachedRailSnapshot: SpiritOrbRailPosition = { ...DEFAULT_ORB_RAIL };

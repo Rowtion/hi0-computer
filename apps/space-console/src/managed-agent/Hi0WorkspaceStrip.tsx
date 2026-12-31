@@ -35,6 +35,7 @@ import {
 import { MacScrollArea } from '../components/MacScrollArea';
 import { OverlayDragStrip } from '../components/OverlayDragStrip';
 import { useI18n } from '../i18n';
+import { formatCompactElapsedClockMs } from '../lib/clock-format';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { shouldYieldGlobalShortcut } from '../lib/keyboard-shortcut-guard';
 import { useDocumentTheme } from '../lib/use-document-theme';
@@ -99,13 +100,6 @@ function renderExternalProviderIcon(ext: ManagedDesktopDigestItem, size: number)
 type UnifiedFlowSpace =
   | { kind: 'managed'; id: string; session: ManagedSessionSummary }
   | { kind: 'external'; id: string; desktop: ManagedDesktopDigestItem };
-
-function formatElapsedClock(ms: number): string {
-  const totalSec = Math.max(0, Math.floor(ms / 1000));
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
-  return `${mins}:${secs.toString().padStart(2, '0')}`;
-}
 
 /**
  * Compresses verbose prompt-derived task titles (e.g. `"2048 冲高分"` or
@@ -983,7 +977,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                       <div className="hi0-di-island__expanded-tools">
                         {showExpandedClock ? (
                           <span className="hi0-execution-popover__clock tabular-nums">
-                            <RollingNumber value={formatElapsedClock(flowElapsedMs)} />
+                            <RollingNumber value={formatCompactElapsedClockMs(flowElapsedMs)} />
                           </span>
                         ) : flowStatus ? (
                           <span

@@ -20,6 +20,7 @@ import {
   localizePhaseTitle,
 } from '../lib/activity-summary';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
+import { formatCompactElapsedClockMs } from '../lib/clock-format';
 import { BUILTIN_AGENT_META, type BuiltinClientId } from '../onboarding/ai-agents';
 import {
   useActivityEntries,
@@ -137,13 +138,6 @@ function parseAnsiSpans(input: string): AnsiSpan[] {
     spans.push({ text: cleaned.slice(lastIdx), color, bold });
   }
   return spans;
-}
-
-function formatClockElapsed(ms: number): string {
-  const totalSec = Math.max(0, Math.floor(ms / 1000));
-  const min = Math.floor(totalSec / 60);
-  const sec = totalSec % 60;
-  return `${min}:${String(sec).padStart(2, '0')}`;
 }
 
 export function formatDurationMs(
@@ -465,7 +459,7 @@ function CompactActivityTimeline({
               <MorphingLabel text={heroTitle} className="hi0-hier__hero-title" title={heroTitle} multiline />
             </div>
             <div className="hi0-hier__hero-right">
-              <RollingNumber value={formatClockElapsed(elapsedMs)} className="hi0-hier__clock" />
+              <RollingNumber value={formatCompactElapsedClockMs(elapsedMs)} className="hi0-hier__clock" />
               {isRunning ? (
                 <RunCompletionRing
                   segments={ringSegments}

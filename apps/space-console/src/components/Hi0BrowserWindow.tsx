@@ -29,6 +29,7 @@ import { ModalSuspenseFallback } from './ModalSuspenseFallback';
 import { t, useI18n } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { copyTextToClipboard } from '../lib/clipboard';
+import { formatCompactElapsedClockMs } from '../lib/clock-format';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { appendViewerTokenToUrl } from '../lib/hub-auth';
 import { startPointerSession } from '../lib/pointer-session';
@@ -2750,9 +2751,6 @@ export function Hi0BrowserWindow({
                   const isBuilding = item.synthesizing || item.streaming;
                   const label =
                     item.document?.title || item.title || t('managed.deliverable.cardBadge');
-                  const sec = Math.max(0, Math.floor((switcherClockMs - item.startedAt) / 1000));
-                  const mins = Math.floor(sec / 60);
-                  const rem = String(sec % 60).padStart(2, '0');
                   return (
                     <ChromeButton
                       key={item.outputId}
@@ -2776,7 +2774,7 @@ export function Hi0BrowserWindow({
                       <span className="hi0-spatial-switcher-label">{label}</span>
                       {isBuilding ? (
                         <span className="hi0-spatial-switcher-time tabular-nums">
-                          {mins}:{rem}
+                          {formatCompactElapsedClockMs(switcherClockMs - item.startedAt)}
                         </span>
                       ) : null}
                     </ChromeButton>

@@ -43,6 +43,7 @@ import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
 import { OutputThumbnail } from '../components/OutputThumbnail';
 import { useI18n } from '../i18n';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
+import { formatCompactElapsedClockMs } from '../lib/clock-format';
 import { buildOutputThumbUrl, isImageOutputItem, normalizeWorkspaceRel } from '../lib/outputs-model';
 import {
   deliverableMicroBadge,
@@ -655,13 +656,6 @@ const ManagedHistoryTurnItem = memo(function ManagedHistoryTurnItem({
   );
 });
 
-function formatCompactDuration(ms: number): string {
-  const sec = Math.max(0, Math.floor(ms / 1000));
-  const m = Math.floor(sec / 60);
-  const s = sec % 60;
-  return `${m}:${s.toString().padStart(2, '0')}`;
-}
-
 const LinkedTaskInlineCard = memo(function LinkedTaskInlineCard({
   info,
   isCurrentDesktop,
@@ -702,7 +696,7 @@ const LinkedTaskInlineCard = memo(function LinkedTaskInlineCard({
 
   const statusText = isRunning
     ? info.startedAt
-      ? formatCompactDuration(nowMs - info.startedAt)
+      ? formatCompactElapsedClockMs(nowMs - info.startedAt)
       : t('managed.status.running')
     : info.status === 'error'
       ? t('managed.status.error')

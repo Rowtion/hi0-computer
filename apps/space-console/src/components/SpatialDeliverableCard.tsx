@@ -16,6 +16,7 @@ import { ChromeButton, DropdownMenu, InertLayer } from '../ui';
 import { useI18n } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { useCopyFeedback } from '../lib/clipboard';
+import { formatCompactElapsedClock } from '../lib/clock-format';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { appendViewerTokenToUrl } from '../lib/hub-auth';
 import { hubMutate } from '../lib/hub-mutation';
@@ -206,13 +207,6 @@ function serializeHi0UiDocumentAsMarkdown(doc: Hi0UiDocument, title?: string): s
   const heading = (title || doc.title || '').trim();
   const fence = `\`\`\`hi0-ui\n${JSON.stringify(doc, null, 2)}\n\`\`\``;
   return heading ? `# ${heading}\n\n${fence}\n` : `${fence}\n`;
-}
-
-function formatElapsedClock(totalSeconds: number): string {
-  const safe = Math.max(0, Math.floor(totalSeconds));
-  const mins = Math.floor(safe / 60);
-  const secs = String(safe % 60).padStart(2, '0');
-  return `${mins}:${secs}`;
 }
 
 type SynthesisPhaseI18nKey =
@@ -765,7 +759,7 @@ export function SpatialDeliverableCard({
     return (nonSearch.length > 0 ? nonSearch : deduped).slice(0, 6);
   }, [deliverable.sources, isHtmlApp, liveKeySet]);
 
-  const elapsedLabel = formatElapsedClock(synthElapsedSec);
+  const elapsedLabel = formatCompactElapsedClock(synthElapsedSec);
   const livePhaseKey = resolveSynthesisPhaseKey(deliverable);
   const livePhaseLabel = livePhaseKey ? t(livePhaseKey) : null;
   const liveProgressPercent = resolveSynthesisProgressPercent(deliverable);

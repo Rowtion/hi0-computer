@@ -4,17 +4,11 @@ import { Check, Clock, Hand, LoaderCircle, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { Button, motionTokens } from '../ui';
 import { useI18n } from '../i18n';
+import { formatCompactElapsedClock } from '../lib/clock-format';
 import { hubMutate } from '../lib/hub-mutation';
 import type { BuiltinClientId } from '../onboarding/ai-agents';
 
 const WARN_THRESHOLD_SEC = 30;
-
-function formatCountdown(remainingSec: number): string {
-  const clamped = Math.max(0, remainingSec);
-  const minutes = Math.floor(clamped / 60);
-  const seconds = clamped % 60;
-  return `${minutes}:${String(seconds).padStart(2, '0')}`;
-}
 
 export interface HandoffBannerProps {
   controlState: ControlState;
@@ -84,7 +78,7 @@ export function HandoffBanner({
     (!hasActiveDeadline && hadDeadline && !externalWaiting);
   const isWarning = remainingSec !== null && remainingSec > 0 && remainingSec <= WARN_THRESHOLD_SEC;
   const showTimer = hasActiveDeadline || isExpired;
-  const countdownText = remainingSec !== null ? formatCountdown(remainingSec) : '0:00';
+  const countdownText = remainingSec !== null ? formatCompactElapsedClock(remainingSec) : '0:00';
 
   async function handleResume() {
     if (busy) return;
