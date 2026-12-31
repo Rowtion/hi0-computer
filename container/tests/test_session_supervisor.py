@@ -587,6 +587,246 @@ class SessionSupervisorTests(unittest.TestCase):
                 session_supervisor._parse_args(bad_argv)
             self.assertEqual(ctx.exception.code, 2)
 
+    def test_optional_audio_daemon_initial_oserror_backs_off_and_disables_cleanly(
+        self,
+    ) -> None:
+        wayland_sock = os.path.join(self.tmp.name, "wayland-0")
+        wlandr_marker = os.path.join(self.tmp.name, "wlandr.pids")
+        launcher_marker = os.path.join(self.tmp.name, "launcher.pids")
+        as_marker = os.path.join(self.tmp.name, "as.pids")
+
+        sup = session_supervisor.SessionSupervisor(
+            wayland_socket=wayland_sock,
+            wlandr_cmd=_fake_wlandr_script(wayland_sock, wlandr_marker),
+            guest_launcher_cmd=_fake_sleep_daemon(launcher_marker),
+            atspi_cmd=None,
+            pipewire_cmd=["/nonexistent/hi0-missing-pipewire"],
+            audio_streamer_cmd=_fake_sleep_daemon(as_marker),
+            wlandr_log=os.path.join(self.tmp.name, "wlandr.log"),
+            pipewire_log=os.path.join(self.tmp.name, "pw.log"),
+            audio_streamer_log=os.path.join(self.tmp.name, "as.log"),
+            wayland_ready_timeout=5.0,
+            poll_interval=0.02,
+            max_restarts=2,
+            initial_backoff=0.05,
+            max_backoff=0.2,
+            shutdown_timeout=2.0,
+        )
+
+        attempt_times: list[float] = []
+        orig_start = session_supervisor.ManagedDaemon.start
+
+        def tracked_start(
+            daemon: session_supervisor.ManagedDaemon,
+        ) -> subprocess.Popen[bytes]:
+            if daemon.name == "pipewire":
+                attempt_times.append(time.monotonic())
+            return orig_start(daemon)
+
+        result: list[int] = []
+        with mock.patch.object(
+            session_supervisor.ManagedDaemon, "start", tracked_start
+        ):
+            t = threading.Thread(target=lambda: result.append(sup.run()), daemon=True)
+            t.start()
+            try:
+                self.assertEqual(len(_wait_for_lines(launcher_marker, 1)), 1)
+                self.assertEqual(len(_wait_for_lines(as_marker, 1)), 1)
+
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and len(attempt_times) < 3:
+                    time.sleep(0.02)
+
+                # Give the loop extra time to verify no hot retry or 4th attempt occurs.
+                time.sleep(0.12)
+                self.assertTrue(t.is_alive())
+                self.assertEqual(len(attempt_times), 3)
+                self.assertGreaterEqual(attempt_times[2] - attempt_times[0], 0.12)
+                self.assertEqual(sup._audio_daemons[0].restart_count, 3)
+                self.assertIsNone(sup._audio_daemons[0].next_restart_at)
+            finally:
+                sup.request_shutdown(signal.SIGTERM)
+                t.join(timeout=5.0)
+
+        self.assertFalse(t.is_alive())
+        self.assertEqual(result, [0])
+
+    def test_optional_daemon_restart_oserror_exhausts_max_restarts_without_killing_session(
+        self,
+    ) -> None:
+        wayland_sock = os.path.join(self.tmp.name, "wayland-0")
+        wlandr_marker = os.path.join(self.tmp.name, "wlandr.pids")
+        launcher_marker = os.path.join(self.tmp.name, "launcher.pids")
+        pw_marker = os.path.join(self.tmp.name, "pw.pids")
+
+        sup = session_supervisor.SessionSupervisor(
+            wayland_socket=wayland_sock,
+            wlandr_cmd=_fake_wlandr_script(wayland_sock, wlandr_marker),
+            guest_launcher_cmd=_fake_sleep_daemon(launcher_marker),
+            atspi_cmd=None,
+            pipewire_cmd=_fake_sleep_daemon(pw_marker),
+            wlandr_log=os.path.join(self.tmp.name, "wlandr.log"),
+            pipewire_log=os.path.join(self.tmp.name, "pw.log"),
+            wayland_ready_timeout=5.0,
+            poll_interval=0.02,
+            max_restarts=2,
+            initial_backoff=0.05,
+            max_backoff=0.2,
+            shutdown_timeout=2.0,
+        )
+
+        attempt_times: list[float] = []
+        orig_start = session_supervisor.ManagedDaemon.start
+
+        def tracked_start(
+            daemon: session_supervisor.ManagedDaemon,
+        ) -> subprocess.Popen[bytes]:
+            if daemon.name == "pipewire":
+                attempt_times.append(time.monotonic())
+            return orig_start(daemon)
+
+        result: list[int] = []
+        with mock.patch.object(
+            session_supervisor.ManagedDaemon, "start", tracked_start
+        ):
+            t = threading.Thread(target=lambda: result.append(sup.run()), daemon=True)
+            t.start()
+            try:
+                self.assertEqual(len(_wait_for_lines(launcher_marker, 1)), 1)
+                pw_pids = _wait_for_lines(pw_marker, 1)
+                self.assertEqual(len(pw_pids), 1)
+
+                # Make subsequent restarts raise OSError, then kill the running daemon.
+                sup._audio_daemons[0].cmd = ["/nonexistent/hi0-missing-pipewire"]
+                os.kill(int(pw_pids[0]), signal.SIGKILL)
+
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and len(attempt_times) < 3:
+                    time.sleep(0.02)
+
+                # Verify no hot retry loop or extra attempts after max_restarts is exhausted.
+                time.sleep(0.12)
+                self.assertTrue(t.is_alive())
+                self.assertEqual(len(attempt_times), 3)
+                self.assertGreaterEqual(attempt_times[2] - attempt_times[1], 0.08)
+                self.assertEqual(sup._audio_daemons[0].restart_count, 3)
+                self.assertIsNone(sup._audio_daemons[0].next_restart_at)
+            finally:
+                sup.request_shutdown(signal.SIGTERM)
+                t.join(timeout=5.0)
+
+        self.assertFalse(t.is_alive())
+        self.assertEqual(result, [0])
+
+    def test_critical_daemon_initial_oserror_returns_nonzero_and_stops_started_daemons(
+        self,
+    ) -> None:
+        wayland_sock = os.path.join(self.tmp.name, "wayland-0")
+        wlandr_marker = os.path.join(self.tmp.name, "wlandr.pids")
+        atspi_marker = os.path.join(self.tmp.name, "atspi.pids")
+
+        sup = session_supervisor.SessionSupervisor(
+            wayland_socket=wayland_sock,
+            wlandr_cmd=_fake_wlandr_script(wayland_sock, wlandr_marker),
+            guest_launcher_cmd=["/nonexistent/hi0-missing-guest-launcher"],
+            atspi_cmd=_fake_sleep_daemon(atspi_marker),
+            atspi_log=os.path.join(self.tmp.name, "atspi.log"),
+            wlandr_log=os.path.join(self.tmp.name, "wlandr.log"),
+            wayland_ready_timeout=5.0,
+            poll_interval=0.02,
+            shutdown_timeout=2.0,
+        )
+
+        rc = sup.run()
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(_wait_for_lines(wlandr_marker, 1, timeout=0.5)), 1)
+        self.assertEqual(len(_wait_for_lines(atspi_marker, 1, timeout=0.5)), 1)
+        self.assertIsNotNone(sup._wlandr.proc)
+        assert sup._wlandr.proc is not None
+        self.assertIsNotNone(sup._wlandr.proc.poll())
+        self.assertIsNotNone(sup._atspi)
+        assert sup._atspi is not None and sup._atspi.proc is not None
+        self.assertIsNotNone(sup._atspi.proc.poll())
+        self.assertFalse(os.path.exists(wayland_sock))
+
+    def test_critical_daemon_restart_oserror_exhausts_max_restarts_and_exits_nonzero(
+        self,
+    ) -> None:
+        wayland_sock = os.path.join(self.tmp.name, "wayland-0")
+        wlandr_marker = os.path.join(self.tmp.name, "wlandr.pids")
+        launcher_marker = os.path.join(self.tmp.name, "launcher.pids")
+        atspi_marker = os.path.join(self.tmp.name, "atspi.pids")
+
+        sup = session_supervisor.SessionSupervisor(
+            wayland_socket=wayland_sock,
+            wlandr_cmd=_fake_wlandr_script(wayland_sock, wlandr_marker),
+            guest_launcher_cmd=_fake_sleep_daemon(launcher_marker),
+            atspi_cmd=_fake_sleep_daemon(atspi_marker),
+            atspi_log=os.path.join(self.tmp.name, "atspi.log"),
+            wlandr_log=os.path.join(self.tmp.name, "wlandr.log"),
+            wayland_ready_timeout=5.0,
+            poll_interval=0.02,
+            max_restarts=2,
+            initial_backoff=0.05,
+            max_backoff=0.2,
+            shutdown_timeout=2.0,
+        )
+
+        result: list[int] = []
+        t = threading.Thread(target=lambda: result.append(sup.run()), daemon=True)
+        t.start()
+        try:
+            self.assertEqual(len(_wait_for_lines(launcher_marker, 1)), 1)
+            atspi_pids = _wait_for_lines(atspi_marker, 1)
+            self.assertEqual(len(atspi_pids), 1)
+            assert sup._atspi is not None
+
+            # Point log_path to a directory so open() raises IsADirectoryError (OSError).
+            sup._atspi.log_path = self.tmp.name
+            t0 = time.monotonic()
+            os.kill(int(atspi_pids[0]), signal.SIGKILL)
+
+            t.join(timeout=5.0)
+            elapsed = time.monotonic() - t0
+            self.assertFalse(t.is_alive())
+            self.assertEqual(result, [1])
+            self.assertGreaterEqual(elapsed, 0.12)
+            self.assertEqual(sup._atspi.restart_count, 3)
+            self.assertFalse(os.path.exists(wayland_sock))
+        finally:
+            if t.is_alive():
+                sup.request_shutdown(signal.SIGTERM)
+                t.join(timeout=5.0)
+
+    def test_post_start_oserror_keeps_spawned_child_tracked_for_cleanup(self) -> None:
+        wayland_sock = os.path.join(self.tmp.name, "wayland-0")
+        wlandr_marker = os.path.join(self.tmp.name, "wlandr.pids")
+        launcher_marker = os.path.join(self.tmp.name, "launcher.pids")
+        atspi_marker = os.path.join(self.tmp.name, "atspi.pids")
+
+        def failing_post_start() -> None:
+            raise OSError("post_start hook failed")
+
+        sup = session_supervisor.SessionSupervisor(
+            wayland_socket=wayland_sock,
+            wlandr_cmd=_fake_wlandr_script(wayland_sock, wlandr_marker),
+            guest_launcher_cmd=_fake_sleep_daemon(launcher_marker),
+            atspi_cmd=_fake_sleep_daemon(atspi_marker),
+            atspi_log=os.path.join(self.tmp.name, "atspi.log"),
+            atspi_post_start=failing_post_start,
+            wlandr_log=os.path.join(self.tmp.name, "wlandr.log"),
+            wayland_ready_timeout=5.0,
+            poll_interval=0.02,
+            shutdown_timeout=2.0,
+        )
+
+        rc = sup.run()
+        self.assertEqual(rc, 1)
+        assert sup._atspi is not None and sup._atspi.proc is not None
+        self.assertIsNotNone(sup._atspi.proc.poll())
+        self.assertFalse(os.path.exists(wlandr_marker))
+        self.assertFalse(os.path.exists(launcher_marker))
+
     def test_no_heavy_eager_imports(self) -> None:
         code = (
             "import json, sys\n"

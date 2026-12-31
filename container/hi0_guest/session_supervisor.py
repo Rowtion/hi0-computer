@@ -390,6 +390,39 @@ class SessionSupervisor:
         remove_stale_wayland_socket(self.wayland_socket)
         self._close_watch_fd()
 
+    def _try_start_daemon(self, daemon: ManagedDaemon) -> bool:
+        try:
+            daemon.start()
+        except OSError as exc:
+            _log(f"failed to start {daemon.name}: {exc}")
+            return False
+        return True
+
+    def _handle_daemon_failure(self, daemon: ManagedDaemon, reason: str) -> bool:
+        daemon.restart_count += 1
+        if daemon.restart_count > daemon.max_restarts:
+            daemon.next_restart_at = None
+            if not daemon.critical:
+                _log(
+                    f"optional daemon {daemon.name} {reason} and exceeded "
+                    f"max restarts ({daemon.max_restarts}); leaving disabled"
+                )
+                return True
+            _log(
+                f"{daemon.name} {reason} and exceeded "
+                f"max restarts ({daemon.max_restarts}); exiting"
+            )
+            self._shutdown_event.set()
+            return False
+        delay = daemon.next_backoff_delay()
+        daemon.next_restart_at = time.monotonic() + delay
+        _log(
+            f"{daemon.name} {reason}; restarting in "
+            f"{delay:.2f}s (attempt {daemon.restart_count}/"
+            f"{daemon.max_restarts})"
+        )
+        return True
+
     def run(self) -> int:
         exit_code = 0
         try:
@@ -399,10 +432,12 @@ class SessionSupervisor:
 
             if self._atspi is not None:
                 self._daemons.append(self._atspi)
-                self._atspi.start()
+                if not self._try_start_daemon(self._atspi):
+                    return 1
 
             self._daemons.append(self._wlandr)
-            self._wlandr.start()
+            if not self._try_start_daemon(self._wlandr):
+                return 1
 
             if not self._wait_for_wayland_ready():
                 return 0 if self._shutdown_event.is_set() else 1
@@ -411,15 +446,18 @@ class SessionSupervisor:
                 return 0
 
             self._daemons.append(self._guest_launcher)
-            self._guest_launcher.start()
+            if not self._try_start_daemon(self._guest_launcher):
+                return 1
 
             for audio_daemon in self._audio_daemons:
                 self._daemons.append(audio_daemon)
-                audio_daemon.start()
+                if not self._try_start_daemon(audio_daemon):
+                    self._handle_daemon_failure(audio_daemon, "failed to start")
 
             if self._audio_streamer is not None:
                 self._daemons.append(self._audio_streamer)
-                self._audio_streamer.start()
+                if not self._try_start_daemon(self._audio_streamer):
+                    self._handle_daemon_failure(self._audio_streamer, "failed to start")
 
             while not self._shutdown_event.is_set():
                 if self.is_auth_proxy_dead():
@@ -441,36 +479,24 @@ class SessionSupervisor:
                                 break
                             if uptime >= daemon.stable_reset_sec:
                                 daemon.restart_count = 0
-                            daemon.restart_count += 1
-                            if daemon.restart_count > daemon.max_restarts:
-                                if not daemon.critical:
-                                    _log(
-                                        f"optional daemon {daemon.name} exited (rc={rc}) and exceeded "
-                                        f"max restarts ({daemon.max_restarts}); leaving disabled"
-                                    )
-                                    daemon.next_restart_at = None
-                                    continue
-                                _log(
-                                    f"{daemon.name} exited (rc={rc}) and exceeded "
-                                    f"max restarts ({daemon.max_restarts}); exiting"
-                                )
+                            if not self._handle_daemon_failure(
+                                daemon, f"exited (rc={rc})"
+                            ):
                                 exit_code = 1
-                                self._shutdown_event.set()
                                 break
-                            delay = daemon.next_backoff_delay()
-                            daemon.next_restart_at = now + delay
-                            _log(
-                                f"{daemon.name} exited (rc={rc}); restarting in "
-                                f"{delay:.2f}s (attempt {daemon.restart_count}/"
-                                f"{daemon.max_restarts})"
-                            )
                     elif (
                         daemon.next_restart_at is not None
                         and now >= daemon.next_restart_at
                         and not self._shutdown_event.is_set()
                     ):
                         _log(f"restarting {daemon.name}")
-                        daemon.start()
+                        if not self._try_start_daemon(
+                            daemon
+                        ) and not self._handle_daemon_failure(
+                            daemon, "failed to start"
+                        ):
+                            exit_code = 1
+                            break
 
                 if not self._shutdown_event.is_set():
                     self._shutdown_event.wait(self.poll_interval)
