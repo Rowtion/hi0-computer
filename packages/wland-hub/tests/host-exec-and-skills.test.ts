@@ -13,6 +13,8 @@ test('makeDefaultExecFn preserves process.env PATH and Path when caller passes a
   const prevPath = process.env.Path;
   process.env.PATH = '/usr/local/bin:/usr/bin';
   process.env.Path = 'C:\\Windows\\System32';
+  // On Windows, process.env is case-insensitive so PATH and Path alias the same variable.
+  const isCaseInsensitiveEnv = process.env.PATH === 'C:\\Windows\\System32';
   try {
     let seenEnv: NodeJS.ProcessEnv | undefined;
     const execFn = makeDefaultExecFn('win32', { CUSTOM_FLAG: '1' }, async (_file, _args, options) => {
@@ -23,8 +25,11 @@ test('makeDefaultExecFn preserves process.env PATH and Path when caller passes a
     const res = await execFn('docker', ['ps']);
     assert.equal(res.ok, true);
     assert.equal(seenEnv?.CUSTOM_FLAG, '1');
-    assert.equal(seenEnv?.PATH, '/usr/local/bin:/usr/bin');
     assert.equal(seenEnv?.Path, 'C:\\Windows\\System32');
+    assert.equal(
+      seenEnv?.PATH,
+      isCaseInsensitiveEnv ? 'C:\\Windows\\System32' : '/usr/local/bin:/usr/bin',
+    );
 
     // Explicit Path in caller env is not overwritten by process.env.PATH
     let explicitEnv: NodeJS.ProcessEnv | undefined;
@@ -40,10 +45,15 @@ test('makeDefaultExecFn preserves process.env PATH and Path when caller passes a
     assert.equal(explicitEnv?.Path, 'D:\\Tools');
     assert.equal(explicitEnv?.PATH, undefined);
   } finally {
-    if (prevPATH === undefined) delete process.env.PATH;
-    else process.env.PATH = prevPATH;
-    if (prevPath === undefined) delete process.env.Path;
-    else process.env.Path = prevPath;
+    if (isCaseInsensitiveEnv) {
+      if (prevPath === undefined && prevPATH === undefined) delete process.env.Path;
+      else process.env.Path = prevPath ?? prevPATH;
+    } else {
+      if (prevPATH === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPATH;
+      if (prevPath === undefined) delete process.env.Path;
+      else process.env.Path = prevPath;
+    }
   }
 });
 
