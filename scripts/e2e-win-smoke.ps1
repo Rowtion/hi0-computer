@@ -10,8 +10,9 @@
     5. Bundled MCP stdio JSON-RPC (initialize + tools/list -> 8 MCP tools: 4 Code Mode + 4 Artifact)
     6. Silent in-place upgrade over a running Hi0.exe (sentinel file in runtime removed, old process closed, upgraded Hub healthy)
     7. Win32 Job Object cleanup (hard-killing Hi0.exe immediately tears down child node.exe Hub)
-    8. Portable ZIP extraction & Hub startup verification (with guaranteed temp & process cleanup)
+    8. Portable ZIP extraction, Hub startup & bundled plugin manifest path verification (with guaranteed temp & process cleanup)
     9. Live-process Inno Setup uninstallation (relaunch Hi0.exe -> unins000.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART) + clean file & registry removal
+   10. Custom /DIR= Inno Setup install bundled plugin manifest path verification + clean uninstall
 #>
 [CmdletBinding()]
 param(
@@ -178,8 +179,61 @@ function Invoke-RuntimeNodeCleanup {
   }
 }
 
+function Assert-BundledPluginManifests {
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]$InstallRoot,
+    [Parameter(Mandatory = $true)]
+    [string]$Label
+  )
+
+  $normalizedRoot = $InstallRoot.TrimEnd('\')
+  $expectedNode = Join-Path $normalizedRoot 'runtime\node.exe'
+  $expectedStdio = Join-Path $normalizedRoot 'runtime\packages\mcp-server\dist\stdio.js'
+
+  $antigravityPath = Join-Path $normalizedRoot 'runtime\plugins\antigravity\mcp.json'
+  $codexPath = Join-Path $normalizedRoot 'runtime\plugins\codex\.mcp.json'
+  $claudePath = Join-Path $normalizedRoot 'runtime\plugins\claude-desktop\manifest.json'
+
+  foreach ($manifestPath in @($antigravityPath, $codexPath, $claudePath)) {
+    if (-not (Test-Path -LiteralPath $manifestPath)) {
+      throw "[$Label] Expected bundled plugin manifest missing: $manifestPath"
+    }
+  }
+
+  $antigravity = Get-Content -LiteralPath $antigravityPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  if ($antigravity.mcpServers.hi0.command -ne $expectedNode) {
+    throw "[$Label] antigravity mcp.json command mismatch: expected '$expectedNode', got '$($antigravity.mcpServers.hi0.command)'"
+  }
+  if ($antigravity.mcpServers.hi0.args[0] -ne $expectedStdio) {
+    throw "[$Label] antigravity mcp.json args[0] mismatch: expected '$expectedStdio', got '$($antigravity.mcpServers.hi0.args[0])'"
+  }
+
+  $codex = Get-Content -LiteralPath $codexPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  if ($codex.mcpServers.hi0.command -ne $expectedNode) {
+    throw "[$Label] codex .mcp.json command mismatch: expected '$expectedNode', got '$($codex.mcpServers.hi0.command)'"
+  }
+  if ($codex.mcpServers.hi0.args[0] -ne $expectedStdio) {
+    throw "[$Label] codex .mcp.json args[0] mismatch: expected '$expectedStdio', got '$($codex.mcpServers.hi0.args[0])'"
+  }
+
+  $claude = Get-Content -LiteralPath $claudePath -Raw -Encoding UTF8 | ConvertFrom-Json
+  $winOverride = $claude.server.mcp_config.platform_overrides.win32
+  if ($winOverride.command -ne $expectedNode) {
+    throw "[$Label] claude-desktop manifest.json win32 command mismatch: expected '$expectedNode', got '$($winOverride.command)'"
+  }
+  if ($winOverride.args[0] -ne $expectedStdio) {
+    throw "[$Label] claude-desktop manifest.json win32 args[0] mismatch: expected '$expectedStdio', got '$($winOverride.args[0])'"
+  }
+  if ($claude.server.mcp_config.command -ne '/Applications/Hi0.app/Contents/Resources/runtime/node') {
+    throw "[$Label] claude-desktop manifest.json macOS command unexpectedly changed: '$($claude.server.mcp_config.command)'"
+  }
+
+  Write-Information "  OK: [$Label] All 3 bundled plugin manifests point to $normalizedRoot"
+}
+
 # 1. Verify dist/SHA256SUMS.txt against setup.exe and portable.zip
-Write-Information '[1/9] Verifying SHA256SUMS.txt checksums...'
+Write-Information '[1/10] Verifying SHA256SUMS.txt checksums...'
 $checksumMap = @{}
 foreach ($rawLine in (Get-Content -Path $ChecksumsFile)) {
   $line = $rawLine.Trim()
@@ -207,7 +261,7 @@ foreach ($artifact in @($SetupExe, $PortableZip)) {
 }
 
 # 2. Silent Inno Setup Install
-Write-Information '[2/9] Running silent Inno Setup install...'
+Write-Information '[2/10] Running silent Inno Setup install...'
 $installProc = Start-Process -FilePath $SetupExe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-' -Wait -PassThru
 if ($installProc.ExitCode -ne 0) {
   throw "Inno Setup silent install failed with exit code $($installProc.ExitCode)"
@@ -253,7 +307,7 @@ if ($signingExpected) {
 }
 
 # 3. Launch installed Hi0.exe on isolated port & wait for Hub readiness
-Write-Information "[3/9] Launching installed Hi0.exe on port $TestPort..."
+Write-Information "[3/10] Launching installed Hi0.exe on port $TestPort..."
 $prevPort = $env:HI0_HUB_PORT
 $prevSessionToken = $env:HI0_HUB_SESSION_TOKEN
 $prevVault = $env:HI0_VAULT_KEYFILE_ONLY
@@ -429,7 +483,7 @@ function detectArchiveCompression(filePath) {
   Write-Information "  OK: /api/system/update-status reports canSelfUpdate=$($updResp.canSelfUpdate) (signerPin=$hasWinSignerPin)"
 
   # 4. Single-instance Named Mutex verification
-  Write-Information '[4/9] Verifying single-instance Named Mutex...'
+  Write-Information '[4/10] Verifying single-instance Named Mutex...'
   $second = Start-Process -FilePath $Hi0Exe -PassThru
   $exited = $second.WaitForExit(8000)
   if (-not $exited) {
@@ -442,7 +496,7 @@ function detectArchiveCompression(filePath) {
   Write-Information '  OK: Second instance exited cleanly; primary instance stayed alive'
 
   # 5. Bundled MCP stdio JSON-RPC verification against live Hub
-  Write-Information '[5/9] Verifying bundled MCP stdio server (initialize + tools/list)...'
+  Write-Information '[5/10] Verifying bundled MCP stdio server (initialize + tools/list)...'
   $mcpCheckJs = @"
 const { spawn } = require('node:child_process');
 const { createInterface } = require('node:readline');
@@ -505,7 +559,7 @@ const rpc = (id, method, params) => new Promise((resolve, reject) => {
   Write-Information "  OK: $($mcpOut -join ' ')"
 
   # 6. Silent in-place upgrade over running Hi0.exe with runtime sentinel file
-  Write-Information '[6/9] Verifying silent in-place upgrade over running Hi0.exe...'
+  Write-Information '[6/10] Verifying silent in-place upgrade over running Hi0.exe...'
   $SentinelFile = Join-Path $InstallDir 'runtime\stale-upgrade-sentinel.txt'
   Set-Content -Path $SentinelFile -Value 'stale-runtime-sentinel' -Encoding ASCII
   if (-not (Test-Path $SentinelFile)) {
@@ -540,7 +594,7 @@ const rpc = (id, method, params) => new Promise((resolve, reject) => {
   Write-Information "  OK: Silent in-place upgrade closed live Hi0.exe, purged stale runtime sentinel, and booted upgraded Hub (v$($upgradedStatus.appVersion))"
 
   # 7. Win32 Job Object hard-kill teardown check
-  Write-Information '[7/9] Verifying Win32 Job Object kills child node.exe on Hi0.exe termination...'
+  Write-Information '[7/10] Verifying Win32 Job Object kills child node.exe on Hi0.exe termination...'
   Stop-Process -Id $hi0Proc.Id -Force
   $hi0Proc.WaitForExit(5000) | Out-Null
   $hi0Proc = $null
@@ -551,7 +605,7 @@ const rpc = (id, method, params) => new Promise((resolve, reject) => {
   Write-Information '  OK: Child node.exe Hub terminated automatically via Job Object'
 
   # 8. Portable ZIP extraction & Hub startup verification
-  Write-Information '[8/9] Verifying portable ZIP extraction and Hi0.exe Hub startup...'
+  Write-Information '[8/10] Verifying portable ZIP extraction and Hi0.exe Hub startup...'
   $PortableExtractDir = Join-Path ([System.IO.Path]::GetTempPath()) ("hi0-portable-smoke-" + [guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory -Force -Path $PortableExtractDir | Out-Null
   $tarExe = Get-Command tar.exe -ErrorAction SilentlyContinue
@@ -565,10 +619,11 @@ const rpc = (id, method, params) => new Promise((resolve, reject) => {
   }
 
   $PortableHi0Exe = Join-Path $PortableExtractDir 'Hi0.exe'
+  $PortableMarkerFile = Join-Path $PortableExtractDir 'hi0-portable.marker'
   $PortableNodeExe = Join-Path $PortableExtractDir 'runtime\node.exe'
   $PortableCliJs = Join-Path $PortableExtractDir 'runtime\packages\wland-hub\dist\cli.js'
   $PortableConsoleHtml = Join-Path $PortableExtractDir 'runtime\apps\space-console\dist\index.html'
-  foreach ($reqPortable in @($PortableHi0Exe, $PortableNodeExe, $PortableCliJs, $PortableConsoleHtml)) {
+  foreach ($reqPortable in @($PortableHi0Exe, $PortableMarkerFile, $PortableNodeExe, $PortableCliJs, $PortableConsoleHtml)) {
     if (-not (Test-Path $reqPortable)) {
       throw "Expected file missing from extracted portable ZIP: $reqPortable"
     }
@@ -587,6 +642,7 @@ const rpc = (id, method, params) => new Promise((resolve, reject) => {
   if ($reg.DisplayVersion -and $portableStatus.appVersion -ne $reg.DisplayVersion) {
     throw "Expected portable /api/status appVersion='$($reg.DisplayVersion)', got '$($portableStatus.appVersion)'"
   }
+  Assert-BundledPluginManifests -InstallRoot $PortableExtractDir -Label 'portable'
 
   Stop-Process -Id $portableProc.Id -Force
   $portableProc.WaitForExit(5000) | Out-Null
@@ -597,7 +653,7 @@ const rpc = (id, method, params) => new Promise((resolve, reject) => {
   Write-Information "  OK: Portable ZIP extracted and booted Hub cleanly on port $PortablePort (v$($portableStatus.appVersion))"
 
   # 9. Relaunch Hi0.exe and verify live-process Inno Setup Uninstall
-  Write-Information '[9/9] Relaunching Hi0.exe and verifying live-process Inno Setup uninstall...'
+  Write-Information '[9/10] Relaunching Hi0.exe and verifying live-process Inno Setup uninstall...'
   $issPath = Join-Path $RootDir 'apps\win-installer\hi0-setup.iss'
   if (-not (Test-Path $issPath)) {
     throw "Expected Inno Setup script missing: $issPath"
@@ -690,4 +746,46 @@ if (Test-Path $LocalAppDataHi0) {
   throw "LocalAppData Hi0 directory still exists after uninstall: $LocalAppDataHi0"
 }
 Write-Information '  OK: Cleanly uninstalled files, LocalAppData, ProgramData, and registry metadata'
+
+# 10. Custom /DIR= Inno Setup install & bundled plugin manifest rewrite verification
+Write-Information '[10/10] Verifying custom /DIR= Inno Setup install rewrites bundled plugin manifests...'
+$CustomInstallDir = Join-Path ([System.IO.Path]::GetTempPath()) ("hi0-custom-dir-smoke-" + [guid]::NewGuid().ToString('N'))
+$CustomHi0Exe = Join-Path $CustomInstallDir 'Hi0.exe'
+$CustomUninstallExe = Join-Path $CustomInstallDir 'unins000.exe'
+try {
+  $customInstallProc = Start-Process -FilePath $SetupExe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/DIR=`"$CustomInstallDir`"" -Wait -PassThru
+  if ($customInstallProc.ExitCode -ne 0) {
+    throw "Inno Setup custom /DIR= install failed with exit code $($customInstallProc.ExitCode)"
+  }
+  if (-not (Test-Path -LiteralPath $CustomHi0Exe)) {
+    throw "Expected Hi0.exe missing after custom /DIR= install: $CustomHi0Exe"
+  }
+  Assert-BundledPluginManifests -InstallRoot $CustomInstallDir -Label 'custom-dir-install'
+} finally {
+  if (Test-Path -LiteralPath $CustomUninstallExe) {
+    $customUninstProc = Start-Process -FilePath $CustomUninstallExe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+    if ($customUninstProc.ExitCode -ne 0) {
+      throw "Inno Setup custom /DIR= uninstall failed with exit code $($customUninstProc.ExitCode)"
+    }
+    for ($i = 0; $i -lt 25; $i++) {
+      if (-not (Test-Path -LiteralPath $CustomHi0Exe) -and -not (Test-Path $RegKey) -and -not (Test-Path $InstallDirRegKey)) {
+        break
+      }
+      Start-Sleep -Milliseconds 300
+    }
+  }
+  if (Test-Path -LiteralPath $CustomInstallDir) {
+    Remove-Item -LiteralPath $CustomInstallDir -Recurse -Force -ErrorAction SilentlyContinue
+  }
+}
+if (Test-Path -LiteralPath $CustomHi0Exe) {
+  throw "Custom /DIR= Hi0.exe still exists after uninstall: $CustomHi0Exe"
+}
+if (Test-Path $RegKey) {
+  throw "Uninstall registry key still exists after custom /DIR= uninstall: $RegKey"
+}
+if (Test-Path $InstallDirRegKey) {
+  throw "InstallDir registry key still exists after custom /DIR= uninstall: $InstallDirRegKey"
+}
+Write-Information "  OK: Custom /DIR= install rewrote bundled plugin manifests and uninstalled cleanly ($CustomInstallDir)"
 Write-Information 'ALL WINDOWS E2E SMOKE CHECKS PASSED!'

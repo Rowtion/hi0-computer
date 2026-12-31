@@ -37,8 +37,9 @@ use crate::runtime::{
     open_url_in_browser, pick_free_local_port, prepare_staged_updater_runner, probe_hub_status,
     probe_hub_status_detailed, probe_hub_status_with_timeout, resolve_hub_session_token,
     resolve_runtime_paths, save_theme_preference, spawn_detached_updater_runner, spawn_hub_process,
-    terminate_stale_hub_on_port, webview_data_dir, HubListeningSignal, HubProbeResult,
-    HubStatusProbe, ShellWakeCommand, ThemePreference, SHELL_LOG_FLUSH_TIMEOUT,
+    sync_portable_plugin_manifests_for_runtime, terminate_stale_hub_on_port, webview_data_dir,
+    HubListeningSignal, HubProbeResult, HubStatusProbe, ShellWakeCommand, ThemePreference,
+    SHELL_LOG_FLUSH_TIMEOUT,
 };
 #[cfg(windows)]
 use crate::win32::{
@@ -1911,6 +1912,9 @@ fn run_hub_bootstrap(
                 let Some(rt) = resolve_runtime_paths() else {
                     return Err(HubSpawnError::RuntimeMissing);
                 };
+                for warning in sync_portable_plugin_manifests_for_runtime(&rt.root) {
+                    log_shell(&warning);
+                }
                 spawn_hub_process(&rt, spawn_port, token).map_err(HubSpawnError::Io)
             },
             move |stdout| {

@@ -1363,7 +1363,12 @@ fn node_requires_experimental_wasm_jspi(node_path: &Path) -> bool {
     needs_flag
 }
 
-const WINDOWS_PORTABLE_MARKER_FILE: &str = "hi0-portable.marker";
+#[path = "portable_manifests.rs"]
+mod portable_manifests;
+
+pub use portable_manifests::{
+    sync_portable_plugin_manifests_for_runtime, WINDOWS_PORTABLE_MARKER_FILE,
+};
 const WINDOWS_INNO_UNINSTALLER_FILE: &str = "unins000.exe";
 
 fn is_inno_setup_install_dir(install_dir: &Path) -> bool {
