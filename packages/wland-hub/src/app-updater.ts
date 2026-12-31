@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import {
   accessSync,
   chmodSync,
@@ -21,15 +22,21 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
+import {
+  buildLinuxAtomicSwapScript,
+  buildMacAtomicSwapScript,
+  EXPECTED_APPLE_TEAM_ID,
+  EXPECTED_BUNDLE_IDENTIFIER,
+} from './app-updater-posix-scripts.js';
 import { computeFileSha256, downloadSingleStream } from './download-manager.js';
 import { spawnDetachedSafely } from './emitter-lifecycle.js';
 import { resolveWindowsSystem32Path } from './platform.js';
 import { proxyFetch } from './proxy-fetch.js';
 
+export { buildLinuxAtomicSwapScript, buildMacAtomicSwapScript, EXPECTED_BUNDLE_IDENTIFIER };
+
 const execFileAsync = promisify(execFile);
 
-const EXPECTED_APPLE_TEAM_ID = 'DCPB7FM7QK';
-export const EXPECTED_BUNDLE_IDENTIFIER = 'app.hi0.space';
 const EXPECTED_WINDOWS_SIGNER_SUBJECT_PATTERNS: readonly RegExp[] = [
   /\bCN=Hi0\b/i,
   /\bO=Rowtion\b/i,
@@ -132,7 +139,21 @@ export function moveFileSyncWithCrossDeviceFallback(
     doRename(srcPath, destPath);
   } catch (err) {
     if ((err as NodeJS.ErrnoException | null)?.code === 'EXDEV') {
-      doCopy(srcPath, destPath);
+      const tmpDest = join(
+        dirname(destPath),
+        `.${basename(destPath)}.hi0-tmp-${process.pid}-${randomBytes(6).toString('hex')}`,
+      );
+      try {
+        doCopy(srcPath, tmpDest);
+        doRename(tmpDest, destPath);
+      } catch (fallbackErr) {
+        try {
+          doRm(tmpDest, { force: true });
+        } catch {
+          // Preserve the original copy/rename error
+        }
+        throw fallbackErr;
+      }
       doRm(srcPath, { force: true });
       return;
     }
@@ -349,280 +370,6 @@ export function verifyWindowsInstallerPe(exePath: string): void {
 
 function escapePsSingle(value: string): string {
   return value.replace(/'/g, "''");
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
-}
-
-const APPLE_TEAM_ID_RE = /^[A-Z0-9]{10}$/;
-const BUNDLE_IDENTIFIER_RE = /^[A-Za-z0-9.-]+$/;
-
-const DEFAULT_MAC_GRACE_WAIT_ITERATIONS = 50;
-const DEFAULT_MAC_TERM_WAIT_ITERATIONS = 100;
-
-export function buildMacAtomicSwapScript(params: {
-  stagedAppPath: string;
-  targetAppPath: string;
-  stagingRootDir: string;
-  shellPid: number | null;
-  expectedTeamId?: string;
-  expectedBundleId?: string;
-  graceWaitIterations?: number;
-  termWaitIterations?: number;
-}): string {
-  const expectedTeamId = params.expectedTeamId ?? EXPECTED_APPLE_TEAM_ID;
-  const expectedBundleId = params.expectedBundleId ?? EXPECTED_BUNDLE_IDENTIFIER;
-  if (!APPLE_TEAM_ID_RE.test(expectedTeamId)) {
-    throw new Error(`Invalid Apple Team ID for macOS update script: ${expectedTeamId}`);
-  }
-  if (!BUNDLE_IDENTIFIER_RE.test(expectedBundleId)) {
-    throw new Error(`Invalid Bundle Identifier for macOS update script: ${expectedBundleId}`);
-  }
-  const graceWaitIterations = params.graceWaitIterations ?? DEFAULT_MAC_GRACE_WAIT_ITERATIONS;
-  const termWaitIterations = params.termWaitIterations ?? DEFAULT_MAC_TERM_WAIT_ITERATIONS;
-  if (!Number.isInteger(graceWaitIterations) || graceWaitIterations < 1) {
-    throw new Error(`Invalid graceWaitIterations for macOS update script: ${graceWaitIterations}`);
-  }
-  if (!Number.isInteger(termWaitIterations) || termWaitIterations < 1) {
-    throw new Error(`Invalid termWaitIterations for macOS update script: ${termWaitIterations}`);
-  }
-
-  const staged = shellQuote(params.stagedAppPath);
-  const target = shellQuote(params.targetAppPath);
-  const backup = shellQuote(`${params.targetAppPath}.hi0-prev`);
-  const targetDir = shellQuote(dirname(params.targetAppPath));
-  const stagingRoot = shellQuote(params.stagingRootDir);
-  const teamId = shellQuote(expectedTeamId);
-  const bundleId = shellQuote(expectedBundleId);
-  const pid =
-    typeof params.shellPid === 'number' && Number.isInteger(params.shellPid) && params.shellPid > 1
-      ? String(params.shellPid)
-      : '';
-
-  return `#!/bin/sh
-set -u
-SHELL_PID=${shellQuote(pid)}
-STAGED=${staged}
-TARGET=${target}
-BACKUP=${backup}
-TARGET_DIR=${targetDir}
-STAGING_ROOT=${stagingRoot}
-EXPECTED_TEAM_ID=${teamId}
-EXPECTED_BUNDLE_ID=${bundleId}
-SCRIPT_PATH=$0
-SCRIPT_DIR=$(dirname "$SCRIPT_PATH")
-
-is_shell_running() {
-  [ -n "$SHELL_PID" ] && kill -0 "$SHELL_PID" 2>/dev/null
-}
-
-wait_for_shell_exit() {
-  max_iter=$1
-  i=0
-  while [ "$i" -lt "$max_iter" ]; do
-    if ! is_shell_running; then
-      return 0
-    fi
-    sleep 0.1
-    i=$((i + 1))
-  done
-  ! is_shell_running
-}
-
-cleanup_and_recover() {
-  exit_code=$?
-  trap - EXIT HUP INT TERM
-
-  if [ "$exit_code" -ne 0 ] && [ ! -e "$TARGET" ] && [ -e "$BACKUP" ]; then
-    mv "$BACKUP" "$TARGET" 2>/dev/null || true
-  fi
-
-  rm -rf "$STAGING_ROOT" 2>/dev/null || true
-
-  if [ -d "$TARGET" ] && ! is_shell_running; then
-    /usr/bin/open -n "$TARGET" --args --show-window >/dev/null 2>&1 || true
-  fi
-
-  rm -f "$SCRIPT_PATH" 2>/dev/null || true
-  case "$(basename "$SCRIPT_DIR")" in
-    hi0-apply-*)
-      rm -rf "$SCRIPT_DIR" 2>/dev/null || true
-      ;;
-  esac
-
-  exit "$exit_code"
-}
-
-trap cleanup_and_recover EXIT
-trap 'exit 1' HUP INT TERM
-
-# Stage 1: Grace wait for hi0QuitForUpdate to terminate Hi0.app cleanly
-if is_shell_running; then
-  wait_for_shell_exit ${graceWaitIterations} || true
-fi
-
-# Stage 2: Escalate with SIGTERM and wait a second bounded window
-if is_shell_running; then
-  kill -TERM "$SHELL_PID" 2>/dev/null || true
-  wait_for_shell_exit ${termWaitIterations} || true
-fi
-
-# Abort before mutating TARGET or prompting for administrator privileges if shell is still alive
-if is_shell_running; then
-  exit 1
-fi
-
-if [ ! -d "$STAGED" ]; then
-  exit 1
-fi
-
-if [ -w "$TARGET_DIR" ] && [ -w "$TARGET" ]; then
-  rm -rf "$BACKUP" || exit 1
-  if mv "$TARGET" "$BACKUP"; then
-    if mv "$STAGED" "$TARGET"; then
-      rm -rf "$BACKUP"
-    else
-      mv "$BACKUP" "$TARGET" 2>/dev/null || true
-      exit 1
-    fi
-  else
-    exit 1
-  fi
-else
-  /usr/bin/osascript - "$STAGED" "$TARGET" "$BACKUP" "$TARGET_DIR" "$EXPECTED_TEAM_ID" "$EXPECTED_BUNDLE_ID" <<'APPLESCRIPT' || exit 1
-on run argv
-  set qStaged to quoted form of (item 1 of argv)
-  set qTarget to quoted form of (item 2 of argv)
-  set qBackup to quoted form of (item 3 of argv)
-  set qTargetDir to quoted form of (item 4 of argv)
-  set qTeamId to quoted form of (item 5 of argv)
-  set qBundleId to quoted form of (item 6 of argv)
-  set swapCmd to "set -e" & linefeed
-  set swapCmd to swapCmd & "umask 077" & linefeed
-  set swapCmd to swapCmd & "STAGED=" & qStaged & linefeed
-  set swapCmd to swapCmd & "TARGET=" & qTarget & linefeed
-  set swapCmd to swapCmd & "BACKUP=" & qBackup & linefeed
-  set swapCmd to swapCmd & "TARGET_DIR=" & qTargetDir & linefeed
-  set swapCmd to swapCmd & "EXPECTED_TEAM_ID=" & qTeamId & linefeed
-  set swapCmd to swapCmd & "EXPECTED_BUNDLE_ID=" & qBundleId & linefeed
-  set swapCmd to swapCmd & "[ ! -L \\"$STAGED\\" ] && [ -d \\"$STAGED\\" ]" & linefeed
-  set swapCmd to swapCmd & "ROOT_STAGE=$(/usr/bin/mktemp -d \\"$TARGET_DIR/.hi0-root-stage.XXXXXX\\")" & linefeed
-  set swapCmd to swapCmd & "trap 'rm -rf \\"$ROOT_STAGE\\"' EXIT" & linefeed
-  set swapCmd to swapCmd & "trap 'exit 1' HUP INT TERM" & linefeed
-  set swapCmd to swapCmd & "chmod 700 \\"$ROOT_STAGE\\"" & linefeed
-  set swapCmd to swapCmd & "chown root:wheel \\"$ROOT_STAGE\\"" & linefeed
-  set swapCmd to swapCmd & "ROOT_APP=\\"$ROOT_STAGE/Hi0.app\\"" & linefeed
-  set swapCmd to swapCmd & "/usr/bin/ditto \\"$STAGED\\" \\"$ROOT_APP\\"" & linefeed
-  set swapCmd to swapCmd & "chown -R root:wheel \\"$ROOT_APP\\"" & linefeed
-  set swapCmd to swapCmd & "[ -f \\"$ROOT_APP/Contents/Info.plist\\" ]" & linefeed
-  set swapCmd to swapCmd & "/usr/bin/codesign --verify --deep --strict \\"$ROOT_APP\\"" & linefeed
-  set swapCmd to swapCmd & "CS_INFO=$(/usr/bin/codesign -dvv \\"$ROOT_APP\\" 2>&1)" & linefeed
-  set swapCmd to swapCmd & "printf '%s\\\\n' \\"$CS_INFO\\" | /usr/bin/grep -Fqx -- \\"Identifier=$EXPECTED_BUNDLE_ID\\"" & linefeed
-  set swapCmd to swapCmd & "printf '%s\\\\n' \\"$CS_INFO\\" | /usr/bin/grep -Fqx -- \\"TeamIdentifier=$EXPECTED_TEAM_ID\\"" & linefeed
-  set swapCmd to swapCmd & "/usr/sbin/spctl -a -vvv -t exec \\"$ROOT_APP\\"" & linefeed
-  set swapCmd to swapCmd & "rm -rf \\"$BACKUP\\"" & linefeed
-  set swapCmd to swapCmd & "mv \\"$TARGET\\" \\"$BACKUP\\"" & linefeed
-  set swapCmd to swapCmd & "if mv \\"$ROOT_APP\\" \\"$TARGET\\"; then" & linefeed
-  set swapCmd to swapCmd & "  rm -rf \\"$BACKUP\\"" & linefeed
-  set swapCmd to swapCmd & "else" & linefeed
-  set swapCmd to swapCmd & "  mv \\"$BACKUP\\" \\"$TARGET\\" 2>/dev/null || true" & linefeed
-  set swapCmd to swapCmd & "  exit 1" & linefeed
-  set swapCmd to swapCmd & "fi"
-  do shell script swapCmd with administrator privileges
-end run
-APPLESCRIPT
-fi
-
-exit 0
-`;
-}
-
-export function buildLinuxAtomicSwapScript(params: {
-  stagedAppPath: string;
-  targetAppPath: string;
-  stagingRootDir: string;
-  shellPid: number | null;
-  targetKind: 'appimage' | 'directory';
-  launchRelPath?: string | null;
-}): string {
-  const staged = shellQuote(params.stagedAppPath);
-  const target = shellQuote(params.targetAppPath);
-  const backup = shellQuote(`${params.targetAppPath}.hi0-prev`);
-  const targetDir = shellQuote(dirname(params.targetAppPath));
-  const stagingRoot = shellQuote(params.stagingRootDir);
-  const launchTarget =
-    params.targetKind === 'appimage'
-      ? params.targetAppPath
-      : join(params.targetAppPath, params.launchRelPath || 'hi0');
-  const launchBin = shellQuote(launchTarget);
-  const targetKind = shellQuote(params.targetKind);
-  const pid =
-    typeof params.shellPid === 'number' && Number.isInteger(params.shellPid) && params.shellPid > 1
-      ? String(params.shellPid)
-      : '';
-
-  return `#!/bin/sh
-set -u
-SHELL_PID=${shellQuote(pid)}
-STAGED=${staged}
-TARGET=${target}
-BACKUP=${backup}
-TARGET_DIR=${targetDir}
-STAGING_ROOT=${stagingRoot}
-TARGET_KIND=${targetKind}
-LAUNCH_BIN=${launchBin}
-
-# Wait up to 15 seconds for the running Hi0 app to exit cleanly
-if [ -n "$SHELL_PID" ]; then
-  i=0
-  while [ "$i" -lt 150 ]; do
-    if ! kill -0 "$SHELL_PID" 2>/dev/null; then
-      break
-    fi
-    sleep 0.1
-    i=$((i + 1))
-  done
-fi
-
-if [ "$TARGET_KIND" = "directory" ]; then
-  if [ ! -d "$STAGED" ]; then
-    exit 1
-  fi
-else
-  if [ ! -f "$STAGED" ]; then
-    exit 1
-  fi
-fi
-
-# Never prompt for root elevation on Linux; require user-writable target and parent directory
-if [ ! -w "$TARGET_DIR" ] || [ ! -w "$TARGET" ]; then
-  exit 1
-fi
-
-rm -rf "$BACKUP"
-if mv "$TARGET" "$BACKUP"; then
-  if mv "$STAGED" "$TARGET"; then
-    rm -rf "$BACKUP"
-  else
-    rm -rf "$TARGET" 2>/dev/null || true
-    mv "$BACKUP" "$TARGET" 2>/dev/null || true
-    exit 1
-  fi
-else
-  exit 1
-fi
-
-if [ -f "$LAUNCH_BIN" ]; then
-  chmod +x "$LAUNCH_BIN" 2>/dev/null || true
-fi
-
-rm -rf "$STAGING_ROOT" 2>/dev/null || true
-if [ "\${HI0_SKIP_RELAUNCH:-0}" != "1" ] && [ -x "$LAUNCH_BIN" ]; then
-  nohup "$LAUNCH_BIN" --show-window >/dev/null 2>&1 &
-fi
-rm -f "$0" 2>/dev/null || true
-`;
 }
 
 async function defaultExecFile(
@@ -1015,9 +762,20 @@ export class MacAppUpdater {
         renameSync(partPath, dmgPath);
       }
 
-      // Mount DMG read-only and copy Hi0.app to clean staging directory
+      // Mount DMG read-only and copy Hi0.app to clean staging directory.
+      // Stage inside the target's parent directory when writable so the swap stays
+      // on the same volume; fall back to tmpdir() when administrator elevation is required.
       mountDir = mkdtempSync(join(tmpdir(), 'hi0-dmg-mount-'));
-      stagingDir = mkdtempSync(join(tmpdir(), 'hi0-app-stage-'));
+      const targetParentDir = dirname(resolve(this.targetAppPath!));
+      if (isWritablePath(targetParentDir)) {
+        try {
+          stagingDir = mkdtempSync(join(targetParentDir, '.hi0-app-stage-'));
+        } catch {
+          stagingDir = mkdtempSync(join(tmpdir(), 'hi0-app-stage-'));
+        }
+      } else {
+        stagingDir = mkdtempSync(join(tmpdir(), 'hi0-app-stage-'));
+      }
       const stagedAppPath = join(stagingDir, 'Hi0.app');
 
       await this.execFileFn(
@@ -1407,8 +1165,6 @@ export class MacAppUpdater {
         statSync(normalizedTarget).isFile() && /\.appimage$/i.test(normalizedTarget)
           ? 'appimage'
           : 'directory';
-      const scriptDir = mkdtempSync(join(tmpdir(), 'hi0-apply-'));
-      const scriptPath = join(scriptDir, 'apply-update.sh');
       const script = buildLinuxAtomicSwapScript({
         stagedAppPath: this.snapshot.stagedAppPath,
         targetAppPath: normalizedTarget,
@@ -1417,12 +1173,8 @@ export class MacAppUpdater {
         targetKind,
         launchRelPath: this.stagedLinuxLaunchRelPath,
       });
-      writeFileSync(scriptPath, script, 'utf8');
-      chmodSync(scriptPath, 0o700);
-      this.spawnDetachedFn(scriptPath);
+      this.writeAndSpawnPosixSwapScript(script);
     } else {
-      const scriptDir = mkdtempSync(join(tmpdir(), 'hi0-apply-'));
-      const scriptPath = join(scriptDir, 'apply-update.sh');
       const script = buildMacAtomicSwapScript({
         stagedAppPath: this.snapshot.stagedAppPath,
         targetAppPath: this.targetAppPath,
@@ -1431,14 +1183,28 @@ export class MacAppUpdater {
         expectedTeamId: this.expectedTeamId,
         expectedBundleId: this.expectedBundleId,
       });
-      writeFileSync(scriptPath, script, 'utf8');
-      chmodSync(scriptPath, 0o700);
-      this.spawnDetachedFn(scriptPath);
+      this.writeAndSpawnPosixSwapScript(script);
     }
     this.update({
       phase: 'applying',
       error: null,
     });
     return this.getSnapshot();
+  }
+
+  private writeAndSpawnPosixSwapScript(script: string): void {
+    let scriptDir: string | null = null;
+    try {
+      scriptDir = mkdtempSync(join(tmpdir(), 'hi0-apply-'));
+      const scriptPath = join(scriptDir, 'apply-update.sh');
+      writeFileSync(scriptPath, script, 'utf8');
+      chmodSync(scriptPath, 0o700);
+      this.spawnDetachedFn(scriptPath);
+    } catch (err) {
+      if (scriptDir) {
+        rmSync(scriptDir, { recursive: true, force: true });
+      }
+      throw err;
+    }
   }
 }

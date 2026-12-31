@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -442,6 +443,7 @@ test('MacAppUpdater downloads, verifies SHA-256 + codesign TeamID + spctl, and s
     });
     assert.equal(snap.phase, 'ready_to_restart');
     assert.ok(snap.stagedAppPath && existsSync(snap.stagedAppPath));
+    assert.equal(join(snap.stagedAppPath!, '..', '..'), root);
     assert.ok(cmds.includes('codesign --verify'));
     assert.ok(cmds.includes('codesign -dvv'));
     assert.ok(cmds.includes('spctl -a'));
@@ -1241,11 +1243,14 @@ test('Windows self-update stages in cacheDir/updates with EXDEV fallback, enforc
     const exdevDest = join(root, 'exdev-dest.exe');
     writeFileSync(exdevSrc, installerBytes);
     moveFileSyncWithCrossDeviceFallback(exdevSrc, exdevDest, {
-      rename: () => {
-        const err = Object.assign(new Error('EXDEV: cross-device link not permitted'), {
-          code: 'EXDEV',
-        });
-        throw err;
+      rename: (oldPath, newPath) => {
+        if (oldPath === exdevSrc) {
+          const err = Object.assign(new Error('EXDEV: cross-device link not permitted'), {
+            code: 'EXDEV',
+          });
+          throw err;
+        }
+        renameSync(oldPath, newPath);
       },
     });
     assert.equal(existsSync(exdevSrc), false);
