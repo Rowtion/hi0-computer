@@ -110,6 +110,8 @@ test('mac-shell NativeFusion modules are thin WKWebView orchestrators with zero 
   assert.match(orbSwift, /drawsBackground/);
   assert.match(orbSwift, /acceptsFirstMouse/);
   assert.match(orbSwift, /computeOrbPanelFrame/);
+  assert.match(orbSwift, /FusionSystemDragDetector/);
+  assert.match(orbSwift, /hi0-fusion-system-drag/);
 
   const winSwift = readRepoFile('apps/mac-shell/Sources/NativeFusion/FusionWindowManager.swift');
   assert.match(winSwift, /RegisterEventHotKey/);
@@ -196,8 +198,9 @@ test('Native Fusion Layer 1 polish: subtitle cadence, prewarm, composer focus, d
   assert.match(orbSrc, /const \{ clearDoneBeat \} = lifecycle;/);
   assert.doesNotMatch(orbSrc, /\}, \[lifecycle\]\);/);
 
-  // Bulletproof drag-and-drop: dragDepthRef + native drag/drop events + localized prompts + no island expansion on dropActive
+  // Bulletproof drag-and-drop: system-drag auto-expand + dragDepthRef + native drag/drop + rock-steady hover bounds
   assert.match(interactionsSrc, /dragDepthRef/);
+  assert.match(interactionsSrc, /hi0-fusion-system-drag/);
   assert.match(interactionsSrc, /hi0-fusion-native-drag/);
   assert.match(interactionsSrc, /hi0-fusion-native-drop/);
   assert.match(orbSrc, /fusion\.orb\.dropFilesPrompt/);
@@ -205,10 +208,15 @@ test('Native Fusion Layer 1 polish: subtitle cadence, prewarm, composer focus, d
   assert.match(orbSrc, /fusion\.orb\.dropTextPrompt/);
   const showIslandMatch = orbSrc.match(/const showIsland\s*=[\s\S]*?;/);
   assert.ok(showIslandMatch, 'showIsland declaration must exist');
-  assert.doesNotMatch(
+  assert.match(
     showIslandMatch[0],
-    /\bdropActive\b/,
-    'showIsland must not expand the Dynamic Island while dropActive is true',
+    /\bdropTargetActive\b/,
+    'showIsland must auto-expand the drop target pill when a system drag begins',
+  );
+  assert.match(
+    orbSrc,
+    /if \(interactions\.dropActiveRef\.current\) return;/,
+    'setOrbBounds must freeze once cursor hovers over the expanded drop panel',
   );
 
   // LiveVoiceRuntimeBridge exposes gated caption text fields without regressing SpiritOrbDock perf

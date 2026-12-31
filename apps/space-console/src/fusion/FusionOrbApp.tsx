@@ -183,31 +183,6 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
         ? 'danger'
         : null;
 
-  const orbState = useMemo(
-    () =>
-      resolveFusionOrbState({
-        configured: managed.configured,
-        isRunning: activeTaskCount > 0 || Boolean(control.agentActivity),
-        hasError,
-        needsYou: Boolean(control.budgetCheckpoint || control.pendingDecisionCard || needsHuman),
-        isComposing: composerOpen || liveVoice.status === 'listening' || liveVoice.status === 'connecting',
-        isSpeaking: liveVoice.status === 'speaking',
-        liveVoiceActive: liveVoice.active,
-      }),
-    [
-      activeTaskCount,
-      composerOpen,
-      control.agentActivity,
-      control.budgetCheckpoint,
-      control.pendingDecisionCard,
-      hasError,
-      liveVoice.active,
-      liveVoice.status,
-      managed.configured,
-      needsHuman,
-    ],
-  );
-
   const handleAutoOpenViewport = useCallback(() => setViewportOpen(true), []);
   const handleResetViewportDismissed = useCallback(() => setViewportDismissedByUser(false), []);
   const handleClearDropError = useCallback(() => setDropError(null), []);
@@ -298,6 +273,38 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
     ),
   });
 
+  const dropTargetActive = interactions.systemDragActive || interactions.dropActive;
+
+  const orbState = useMemo(
+    () =>
+      resolveFusionOrbState({
+        configured: managed.configured,
+        isRunning: activeTaskCount > 0 || Boolean(control.agentActivity),
+        hasError,
+        needsYou: Boolean(control.budgetCheckpoint || control.pendingDecisionCard || needsHuman),
+        isComposing:
+          dropTargetActive ||
+          composerOpen ||
+          liveVoice.status === 'listening' ||
+          liveVoice.status === 'connecting',
+        isSpeaking: liveVoice.status === 'speaking',
+        liveVoiceActive: liveVoice.active,
+      }),
+    [
+      activeTaskCount,
+      composerOpen,
+      control.agentActivity,
+      control.budgetCheckpoint,
+      control.pendingDecisionCard,
+      dropTargetActive,
+      hasError,
+      liveVoice.active,
+      liveVoice.status,
+      managed.configured,
+      needsHuman,
+    ],
+  );
+
   const decisionCapsuleInput = useMemo(
     () => ({
       budgetCheckpoint: control.budgetCheckpoint,
@@ -322,13 +329,15 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
   );
   const hasDecisionCapsule = hasActiveDecisionCapsule(decisionCapsuleInput);
 
-  // Never show or expand the Dynamic Island during `dropActive` so NSPanel stays rock-steady mid-drag
+  // Auto-expand the Dynamic Island when a macOS system file/link drag starts (before cursor reaches orb);
+  // bounds stay frozen once hovering over the expanded panel (`dropActiveRef`) so the drop target never jumps.
   const showIsland =
     liveVoice.active ||
     activeTaskCount > 0 ||
     Boolean(control.agentActivity) ||
     Boolean(alertTone) ||
     composerOpen ||
+    dropTargetActive ||
     hasDecisionCapsule;
   const islandPresence = useAnimatedPresence(showIsland, 200);
 
@@ -568,6 +577,8 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
             rendered={islandPresence.rendered}
             exiting={islandPresence.exiting}
             alertTone={alertTone}
+            dropTargetActive={dropTargetActive}
+            dropHoverActive={interactions.dropActive}
             composerOpen={composerOpen}
             draftText={draftText}
             inputRef={inputRef}
@@ -599,7 +610,7 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
 
           <ChromeButton
             className="hi0-fusion-orb-btn"
-            data-drop-active={interactions.dropActive ? 'true' : 'false'}
+            data-drop-active={dropTargetActive ? 'true' : 'false'}
             data-voice-active={liveVoice.active ? 'true' : 'false'}
             data-active-tasks={String(activeTaskCount)}
             data-testid="fusion-spirit-orb-btn"

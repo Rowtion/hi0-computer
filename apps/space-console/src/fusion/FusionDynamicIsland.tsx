@@ -1,5 +1,5 @@
 import type { TakeoverCredentialSaveOfferDto, WaitingOnYouDecisionCardDto } from '@hi0/protocol';
-import { ArrowUp, ChevronDown, ChevronUp, Eye, EyeOff, Keyboard, LayoutGrid } from 'lucide-react';
+import { ArrowUp, ChevronDown, ChevronUp, Eye, EyeOff, Keyboard, LayoutGrid, Upload } from 'lucide-react';
 import type { FormEvent, RefObject } from 'react';
 import { useI18n } from '../i18n';
 import { ChromeButton, IconButton, Input } from '../ui';
@@ -14,6 +14,8 @@ interface FusionDynamicIslandProps {
   rendered: boolean;
   exiting: boolean;
   alertTone: 'warning' | 'danger' | null;
+  dropTargetActive: boolean;
+  dropHoverActive: boolean;
   composerOpen: boolean;
   draftText: string;
   inputRef: RefObject<HTMLInputElement | null>;
@@ -49,6 +51,8 @@ export function FusionDynamicIsland({
   rendered,
   exiting,
   alertTone,
+  dropTargetActive,
+  dropHoverActive,
   composerOpen,
   draftText,
   inputRef,
@@ -81,10 +85,23 @@ export function FusionDynamicIsland({
     <div
       className="hi0-fusion-island"
       data-tone={alertTone ?? 'normal'}
+      data-drop-target={dropTargetActive ? 'true' : 'false'}
+      data-drop-hover={dropHoverActive ? 'true' : 'false'}
       data-exiting={exiting ? 'true' : 'false'}
       data-testid="fusion-dynamic-island"
     >
-      {composerOpen ? (
+      {dropTargetActive ? (
+        <div className="hi0-fusion-drop-banner" data-testid="fusion-drop-banner">
+          <span className="hi0-fusion-drop-banner__icon" aria-hidden="true">
+            <Upload size={14} />
+          </span>
+          <span className="hi0-fusion-island__text">
+            <span className="hi0-fusion-island__label">
+              {dropHoverActive ? t('fusion.orb.dropHint') : t('fusion.orb.systemDragHint')}
+            </span>
+          </span>
+        </div>
+      ) : composerOpen ? (
         <form className="hi0-fusion-composer-form" onSubmit={onSubmitQuickPrompt}>
           <Input
             ref={inputRef}

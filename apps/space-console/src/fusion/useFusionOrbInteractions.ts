@@ -58,6 +58,7 @@ export function useFusionOrbInteractions({
   formatTooLargeError,
 }: UseFusionOrbInteractionsOptions) {
   const [dropActive, setDropActive] = useState(false);
+  const [systemDragActive, setSystemDragActive] = useState(false);
   const dragDepthRef = useRef(0);
   const dropActiveRef = useRef(false);
   dropActiveRef.current = dropActive;
@@ -101,9 +102,20 @@ export function useFusionOrbInteractions({
       setDropActive(active);
     };
 
+    const onSystemDrag = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ active?: boolean }>).detail;
+      const active = Boolean(detail?.active);
+      setSystemDragActive(active);
+      if (!active) {
+        dragDepthRef.current = 0;
+        setDropActive(false);
+      }
+    };
+
     const onNativeDrop = (ev: Event) => {
       dragDepthRef.current = 0;
       setDropActive(false);
+      setSystemDragActive(false);
       const detail = (ev as CustomEvent<FusionNativeDropDetail>).detail;
       if (!detail) return;
       void (async () => {
@@ -147,11 +159,13 @@ export function useFusionOrbInteractions({
     const resetDragState = () => {
       dragDepthRef.current = 0;
       setDropActive(false);
+      setSystemDragActive(false);
     };
 
     window.addEventListener('hi0-fusion-command', onNativeCommand);
     window.addEventListener('hi0-fusion-hover', onNativeHover);
     window.addEventListener('hi0-fusion-native-drag', onNativeDrag);
+    window.addEventListener('hi0-fusion-system-drag', onSystemDrag);
     window.addEventListener('hi0-fusion-native-drop', onNativeDrop);
     window.addEventListener('dragend', resetDragState);
     window.addEventListener('blur', resetDragState);
@@ -159,6 +173,7 @@ export function useFusionOrbInteractions({
       window.removeEventListener('hi0-fusion-command', onNativeCommand);
       window.removeEventListener('hi0-fusion-hover', onNativeHover);
       window.removeEventListener('hi0-fusion-native-drag', onNativeDrag);
+      window.removeEventListener('hi0-fusion-system-drag', onSystemDrag);
       window.removeEventListener('hi0-fusion-native-drop', onNativeDrop);
       window.removeEventListener('dragend', resetDragState);
       window.removeEventListener('blur', resetDragState);
@@ -265,6 +280,7 @@ export function useFusionOrbInteractions({
 
   return {
     dropActive,
+    systemDragActive,
     dropActiveRef,
     handleDragEnter,
     handleDragOver,

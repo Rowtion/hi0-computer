@@ -292,4 +292,43 @@ final class NativeFusionCoreTests: XCTestCase {
         XCTAssertFalse(FusionPanelGracePolicy.shouldUnloadPanel(isVisible: false, hiddenDurationSeconds: 59.9))
         XCTAssertTrue(FusionPanelGracePolicy.shouldUnloadPanel(isVisible: false, hiddenDurationSeconds: 60.0))
     }
+
+    func testSystemDragDetectorExpandsOnFinderDragAndResetsOnRelease() {
+        var detector = FusionSystemDragDetector()
+        // Idle sample records baseline
+        XCTAssertNil(detector.sample(leftMouseDown: false, dragPasteboardChangeCount: 10, isOrbSelfDragging: false))
+        XCTAssertFalse(detector.isActive)
+
+        // Normal click without drag does not trigger
+        XCTAssertNil(detector.sample(leftMouseDown: true, dragPasteboardChangeCount: 10, isOrbSelfDragging: false))
+        XCTAssertFalse(detector.isActive)
+
+        // Starting a Finder file drag increments drag pasteboard changeCount -> auto-expand
+        XCTAssertEqual(
+            detector.sample(leftMouseDown: true, dragPasteboardChangeCount: 11, isOrbSelfDragging: false),
+            true
+        )
+        XCTAssertTrue(detector.isActive)
+        // Steady while still dragging
+        XCTAssertNil(detector.sample(leftMouseDown: true, dragPasteboardChangeCount: 11, isOrbSelfDragging: false))
+
+        // Mouse release collapses drop target and updates baseline
+        XCTAssertEqual(
+            detector.sample(leftMouseDown: false, dragPasteboardChangeCount: 11, isOrbSelfDragging: false),
+            false
+        )
+        XCTAssertFalse(detector.isActive)
+
+        // Fast drag (<33ms) between idle tick and pressed tick still triggers immediately
+        XCTAssertEqual(
+            detector.sample(leftMouseDown: true, dragPasteboardChangeCount: 12, isOrbSelfDragging: false),
+            true
+        )
+        // Orb self-drag suppresses drop target
+        XCTAssertEqual(
+            detector.sample(leftMouseDown: true, dragPasteboardChangeCount: 12, isOrbSelfDragging: true),
+            false
+        )
+        XCTAssertFalse(detector.isActive)
+    }
 }

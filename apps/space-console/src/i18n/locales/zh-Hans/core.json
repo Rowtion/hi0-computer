@@ -244,6 +244,7 @@
   "fusion.orb.needsHuman": "需要你接管确认",
   "fusion.orb.errorAlert": "任务需要处理",
   "fusion.orb.dropHint": "松手交给 Hi0 在隔离车间处理",
+  "fusion.orb.systemDragHint": "拖放到这里交给 Hi0",
   "fusion.orb.openPanel": "打开 Hi0 面板",
   "fusion.orb.toggleViewport": "展开或收起实时活跃窗",
   "fusion.orb.expandWindow": "展开为原生窗口",

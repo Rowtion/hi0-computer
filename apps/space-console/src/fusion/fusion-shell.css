@@ -412,6 +412,39 @@ html[data-hi0-fusion='orb'] #root {
   border-color: var(--hi0-danger);
 }
 
+.hi0-fusion-island[data-drop-target='true'] {
+  border-color: var(--md-sys-color-secondary);
+  box-shadow:
+    var(--hi0-os-pill-shadow),
+    0 0 0 2px var(--hi0-accent-soft);
+}
+
+.hi0-fusion-island[data-drop-hover='true'] {
+  border-color: var(--hi0-accent);
+  box-shadow:
+    var(--hi0-os-pill-shadow),
+    0 0 0 3px var(--hi0-accent-soft);
+}
+
+.hi0-fusion-drop-banner {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 216px;
+  padding: 2px 6px 2px 2px;
+}
+
+.hi0-fusion-drop-banner__icon {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-pill);
+  display: grid;
+  place-items: center;
+  background: var(--hi0-accent-soft);
+  color: var(--hi0-accent-text);
+  flex-shrink: 0;
+}
+
 .hi0-fusion-island__task-trigger {
   display: inline-flex;
   align-items: center;

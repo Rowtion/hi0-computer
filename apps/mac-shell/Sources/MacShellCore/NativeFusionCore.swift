@@ -428,3 +428,54 @@ public enum FusionPanelGracePolicy {
         return hiddenDurationSeconds >= defaultHiddenUnloadDelaySeconds
     }
 }
+
+/// Zero-permission macOS system drag detector.
+/// Tracks `NSPasteboard(name: .drag).changeCount` (integer counter only; never reads contents)
+/// while the primary mouse button is held down so dragging a file in Finder or a link in a browser
+/// immediately expands the corner Spirit Orb into an inviting drop target before the cursor arrives.
+public struct FusionSystemDragDetector: Equatable, Sendable {
+    private var baselineDragCount: Int?
+    public private(set) var isActive: Bool = false
+
+    public init() {}
+
+    /// Samples current mouse/pasteboard state and returns the new active state only on transitions.
+    public mutating func sample(
+        leftMouseDown: Bool,
+        dragPasteboardChangeCount: Int,
+        isOrbSelfDragging: Bool
+    ) -> Bool? {
+        if !leftMouseDown {
+            baselineDragCount = dragPasteboardChangeCount
+            if isActive {
+                isActive = false
+                return false
+            }
+            return nil
+        }
+
+        guard let baseline = baselineDragCount else {
+            baselineDragCount = dragPasteboardChangeCount
+            return nil
+        }
+
+        if isOrbSelfDragging {
+            if isActive {
+                isActive = false
+                return false
+            }
+            return nil
+        }
+
+        if !isActive && dragPasteboardChangeCount != baseline {
+            isActive = true
+            return true
+        }
+        return nil
+    }
+
+    public mutating func reset() {
+        baselineDragCount = nil
+        isActive = false
+    }
+}

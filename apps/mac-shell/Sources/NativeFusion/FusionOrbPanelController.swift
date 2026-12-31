@@ -168,6 +168,7 @@ final class FusionOrbPanelController: NSObject {
     private var loggedFirstGazeActive = false
 
     private var isNativeDragActive = false
+    private var systemDragDetector = FusionSystemDragDetector()
     private var isOrbCornerDragging = false
     private var dragStartMouseScreen: NSPoint = .zero
     private var dragStartPanelOrigin: NSPoint = .zero
@@ -621,20 +622,40 @@ final class FusionOrbPanelController: NSObject {
         cursorGazeTimer = nil
         gazeActiveInWeb = false
         lastPointerInsideOrb = false
+        if systemDragDetector.isActive {
+            dispatchCustomEvent(name: "hi0-fusion-system-drag", detail: ["active": false])
+        }
+        systemDragDetector.reset()
     }
 
-    /// Reads public AppKit `NSEvent.mouseLocation` (requires ZERO Accessibility, Input Monitoring,
-    /// or Screen Recording permissions) and maps full-screen cursor direction smoothly into
-    /// `ZeroSpiritOrb`'s peak 155pt gaze sweet spot so the corner orb's 3D eyes naturally follow
-    /// the user's cursor anywhere on their macOS desktop, then relax into idle glances after 3.5s still.
+    /// Reads public AppKit `NSEvent.mouseLocation` and `NSPasteboard(name: .drag).changeCount`
+    /// (requires ZERO Accessibility, Input Monitoring, or Screen Recording permissions):
+    /// 1) Auto-expands the corner orb drop target as soon as the user drags a file/link anywhere on macOS.
+    /// 2) Maps full-screen cursor direction smoothly into `ZeroSpiritOrb`'s peak 155pt gaze sweet spot
+    ///    so the corner orb's 3D eyes naturally follow the user's cursor, then relax after 3.5s still.
     private func sampleDesktopCursorGaze() {
         guard loadedHub,
-              !isOrbCornerDragging,
-              !isNativeDragActive,
               let panel,
               panel.isVisible,
               let webView,
               !webView.isLoading else {
+            return
+        }
+
+        let leftMouseDown = (NSEvent.pressedMouseButtons & 1) != 0
+        let dragChangeCount = NSPasteboard(name: .drag).changeCount
+        if let dragActive = systemDragDetector.sample(
+            leftMouseDown: leftMouseDown,
+            dragPasteboardChangeCount: dragChangeCount,
+            isOrbSelfDragging: isOrbCornerDragging
+        ) {
+            dispatchCustomEvent(name: "hi0-fusion-system-drag", detail: ["active": dragActive])
+            if dragActive {
+                panel.orderFrontRegardless()
+            }
+        }
+
+        guard !isOrbCornerDragging, !isNativeDragActive else {
             return
         }
         let now = ProcessInfo.processInfo.systemUptime
