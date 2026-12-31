@@ -1,6 +1,7 @@
 import { createHash, randomInt, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { basename, extname } from 'node:path';
+import { detectImageMime, type ImageMimeType } from '@hi0/protocol/image-mime';
 import { redactSecretText } from '../redaction.js';
 import { resolveSafeSpacePath } from '../space-config.js';
 import type { ConnectorToolDefinition } from './connector-broker.js';
@@ -161,14 +162,27 @@ export function chunkTelegramMessage(
   return chunks;
 }
 
+const TELEGRAM_IMAGE_MIMES: readonly ImageMimeType[] = [
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+];
+
+const TELEGRAM_EXT_BY_MIME: Readonly<Record<'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp', string>> = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/gif': '.gif',
+  'image/webp': '.webp',
+};
+
 function inferImageMimeType(filePath: string, buf: Buffer): { mimeType: string; fileName: string } {
   const ext = extname(filePath).toLowerCase();
   const base = basename(filePath) || 'hi0-photo.png';
-  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
-    return { mimeType: 'image/png', fileName: ext ? base : `${base}.png` };
-  }
-  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
-    return { mimeType: 'image/jpeg', fileName: ext ? base : `${base}.jpg` };
+  const detected = detectImageMime(buf, TELEGRAM_IMAGE_MIMES);
+  if (detected) {
+    const defaultExt = TELEGRAM_EXT_BY_MIME[detected as keyof typeof TELEGRAM_EXT_BY_MIME];
+    return { mimeType: detected, fileName: ext ? base : `${base}${defaultExt}` };
   }
   if (ext === '.jpg' || ext === '.jpeg') return { mimeType: 'image/jpeg', fileName: base };
   if (ext === '.webp') return { mimeType: 'image/webp', fileName: base };

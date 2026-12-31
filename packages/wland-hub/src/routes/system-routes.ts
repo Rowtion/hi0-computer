@@ -12,6 +12,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import type { LiveVoiceModel } from '@hi0/protocol';
+import { detectImageMime, type ImageMimeType } from '@hi0/protocol/image-mime';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
 import { extname, join } from 'node:path';
@@ -193,64 +194,21 @@ const WALLPAPER_EXT_BY_MIME: Record<string, string> = {
   'image/gif': '.gif',
 };
 
+const WALLPAPER_ALLOWED_MIMES: readonly ImageMimeType[] = [
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'image/avif',
+  'image/heic',
+];
+
 /**
  * Inspect leading magic bytes of an uploaded wallpaper payload so spoofed HTML/SVG/JS
  * payloads declared as `image/*` are rejected before touching disk.
  */
 export function detectWallpaperImageMime(buf: Buffer): string | null {
-  if (buf.length < 12) return null;
-  // PNG: 89 50 4E 47 0D 0A 1A 0A
-  if (
-    buf[0] === 0x89 &&
-    buf[1] === 0x50 &&
-    buf[2] === 0x4e &&
-    buf[3] === 0x47 &&
-    buf[4] === 0x0d &&
-    buf[5] === 0x0a &&
-    buf[6] === 0x1a &&
-    buf[7] === 0x0a
-  ) {
-    return 'image/png';
-  }
-  // JPEG: FF D8 FF
-  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
-    return 'image/jpeg';
-  }
-  // GIF: GIF87a / GIF89a
-  const gifSig = buf.subarray(0, 6).toString('ascii');
-  if (gifSig === 'GIF87a' || gifSig === 'GIF89a') {
-    return 'image/gif';
-  }
-  // WebP: RIFF....WEBP
-  if (
-    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
-    buf.subarray(8, 12).toString('ascii') === 'WEBP'
-  ) {
-    return 'image/webp';
-  }
-  // ISOBMFF (AVIF / HEIC): bytes 4..8 === 'ftyp', brand at bytes 8..12 (or compatible brands)
-  if (buf.subarray(4, 8).toString('ascii') === 'ftyp') {
-    const majorBrand = buf.subarray(8, 12).toString('ascii').toLowerCase();
-    const boxSize = Math.min(buf.length, Math.max(12, buf.readUInt32BE(0)));
-    const brands = new Set<string>([majorBrand]);
-    for (let off = 16; off + 4 <= boxSize && off < 64; off += 4) {
-      brands.add(buf.subarray(off, off + 4).toString('ascii').toLowerCase());
-    }
-    if (brands.has('avif') || brands.has('avis')) {
-      return 'image/avif';
-    }
-    if (
-      brands.has('heic') ||
-      brands.has('heix') ||
-      brands.has('hevc') ||
-      brands.has('hevx') ||
-      brands.has('mif1') ||
-      brands.has('msf1')
-    ) {
-      return 'image/heic';
-    }
-  }
-  return null;
+  return detectImageMime(buf, WALLPAPER_ALLOWED_MIMES);
 }
 
 function findCurrentWallpaper(wallpaperDir: string | null): {

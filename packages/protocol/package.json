@@ -32,6 +32,11 @@
       "hi0-source": "./src/artifact-http-policy.ts",
       "types": "./dist/artifact-http-policy.d.ts",
       "import": "./dist/artifact-http-policy.js"
+    },
+    "./image-mime": {
+      "hi0-source": "./src/image-mime.ts",
+      "types": "./dist/image-mime.d.ts",
+      "import": "./dist/image-mime.js"
     }
   },
   "scripts": {

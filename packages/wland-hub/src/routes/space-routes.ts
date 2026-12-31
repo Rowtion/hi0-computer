@@ -23,6 +23,7 @@ import { basename, extname, join, resolve } from 'node:path';
 import { pipeline } from 'node:stream';
 import { promisify } from 'node:util';
 import type { HubServerEvent } from '@hi0/protocol';
+import { lookupArtifactMime } from '@hi0/protocol/artifact-mime';
 import type { ActivityStreamEvent, PendingHostFolderLinkRequest } from '../activity.js';
 import type { InputArbiter } from '../arbiter.js';
 import type { HandbackWaitResolution } from '../control-coordinator.js';
@@ -199,43 +200,22 @@ export function pruneThumbCacheDir(
   return { removed, remainingFiles, remainingBytes: totalBytes };
 }
 
-const SPACE_MIME_BY_EXT: Record<string, string> = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif',
-  '.svg': 'image/svg+xml',
-  '.avif': 'image/avif',
-  '.txt': 'text/plain; charset=utf-8',
-  '.md': 'text/markdown; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.pdf': 'application/pdf',
-  '.csv': 'text/csv; charset=utf-8',
+const SPACE_EXTRA_MIME_BY_EXT: Readonly<Record<string, string>> = {
   '.tsv': 'text/tab-separated-values; charset=utf-8',
   '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  '.html': 'text/html; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-  '.mjs': 'application/javascript; charset=utf-8',
-  '.ts': 'text/typescript; charset=utf-8',
   '.log': 'text/plain; charset=utf-8',
-  '.xml': 'application/xml; charset=utf-8',
   '.yaml': 'text/yaml; charset=utf-8',
   '.yml': 'text/yaml; charset=utf-8',
   '.zip': 'application/zip',
-  '.mp4': 'video/mp4',
-  '.webm': 'video/webm',
   '.mov': 'video/quicktime',
-  '.mp3': 'audio/mpeg',
-  '.wav': 'audio/wav',
-  '.ogg': 'audio/ogg',
-  '.m4a': 'audio/mp4',
 };
 
 function lookupMimeType(filePath: string): string {
   const ext = extname(filePath).toLowerCase();
-  return SPACE_MIME_BY_EXT[ext] ?? 'application/octet-stream';
+  if (ext && Object.hasOwn(SPACE_EXTRA_MIME_BY_EXT, ext)) {
+    return SPACE_EXTRA_MIME_BY_EXT[ext]!;
+  }
+  return lookupArtifactMime(filePath);
 }
 
 function parseSingleByteRange(

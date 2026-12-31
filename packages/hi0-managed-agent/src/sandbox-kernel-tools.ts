@@ -8,6 +8,7 @@ import fsPromises from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { basename, dirname, extname, join, posix, relative, resolve, sep } from 'node:path';
 import type { ControlState, ErrorCode } from '@hi0/protocol';
+import { detectImageMime, type ImageMimeType } from '@hi0/protocol/image-mime';
 import type { FxAgentHostTool, FxToolContext, FxToolImage, FxToolResult } from 'libfx';
 import { lstatOrNull } from './runtime-utils.js';
 
@@ -888,41 +889,16 @@ async function resolveSandboxedContainerCwd(
   return cleanSegments.length === 0 ? prefix : `${prefix}/${cleanSegments.join('/')}`;
 }
 
+const SANDBOX_IMAGE_MIMES: readonly ImageMimeType[] = [
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+];
+
 function detectImageMimeType(filePath: string, headerBuf: Buffer): string | null {
-  if (
-    headerBuf.length >= 8 &&
-    headerBuf[0] === 0x89 &&
-    headerBuf[1] === 0x50 &&
-    headerBuf[2] === 0x4e &&
-    headerBuf[3] === 0x47 &&
-    headerBuf[4] === 0x0d &&
-    headerBuf[5] === 0x0a &&
-    headerBuf[6] === 0x1a &&
-    headerBuf[7] === 0x0a
-  ) {
-    return 'image/png';
-  }
-  if (headerBuf.length >= 3 && headerBuf[0] === 0xff && headerBuf[1] === 0xd8 && headerBuf[2] === 0xff) {
-    return 'image/jpeg';
-  }
-  if (
-    headerBuf.length >= 6 &&
-    headerBuf[0] === 0x47 &&
-    headerBuf[1] === 0x49 &&
-    headerBuf[2] === 0x46 &&
-    headerBuf[3] === 0x38 &&
-    (headerBuf[4] === 0x37 || headerBuf[4] === 0x39) &&
-    headerBuf[5] === 0x61
-  ) {
-    return 'image/gif';
-  }
-  if (
-    headerBuf.length >= 12 &&
-    headerBuf.subarray(0, 4).toString('ascii') === 'RIFF' &&
-    headerBuf.subarray(8, 12).toString('ascii') === 'WEBP'
-  ) {
-    return 'image/webp';
-  }
+  const detected = detectImageMime(headerBuf, SANDBOX_IMAGE_MIMES);
+  if (detected) return detected;
   const ext = extname(filePath).toLowerCase();
   return SUPPORTED_IMAGE_EXTENSIONS[ext] ?? null;
 }

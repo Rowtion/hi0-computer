@@ -17,6 +17,7 @@ import * as fsp from 'node:fs/promises';
 import { cpus as osCpus, totalmem as osTotalmem } from 'node:os';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { createAbortError } from '@hi0/managed-agent';
+import { isPngSignature } from '@hi0/protocol/image-mime';
 import {
   createZstdDecompressorStream,
   detectArchiveCompression,
@@ -35,14 +36,9 @@ import {
 } from './platform.js';
 export const MAX_GUEST_CLIPBOARD_TEXT_BYTES = 1024 * 1024;
 export const MAX_GUEST_CLIPBOARD_IMAGE_BYTES = 16 * 1024 * 1024;
-const PNG_SIGNATURE_BYTES = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
 
 export function isValidPngBuffer(data: Uint8Array): boolean {
-  if (data.byteLength < PNG_SIGNATURE_BYTES.length) return false;
-  for (let i = 0; i < PNG_SIGNATURE_BYTES.length; i += 1) {
-    if (data[i] !== PNG_SIGNATURE_BYTES[i]) return false;
-  }
-  return true;
+  return isPngSignature(data);
 }
 
 async function readResponseBytesBounded(
