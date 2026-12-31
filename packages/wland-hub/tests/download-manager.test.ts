@@ -1364,7 +1364,10 @@ test('downloadVerifiedFile retries transient lock errors on rename and preserves
 
     // 2a. Repeated EPERM lock on retry still preserves .part without hitting the network
     const lockedChunksMeta = `${lockedPart}.chunks.json`;
-    writeFileSync(lockedChunksMeta, JSON.stringify({ completed: true, totalBytes: payload.byteLength }));
+    writeFileSync(
+      lockedChunksMeta,
+      JSON.stringify({ completed: true, totalBytes: payload.byteLength, chunkSize: payload.byteLength, done: [0] }),
+    );
     const repeatedLockFetches: string[] = [];
     const repeatedLockMock = t.mock.method(fsPromises, 'rename', async () => {
       const err = new Error('repeated EPERM') as NodeJS.ErrnoException;

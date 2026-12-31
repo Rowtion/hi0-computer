@@ -466,6 +466,23 @@ export async function computeFileSha256(filePath: string): Promise<string> {
   return hash.digest('hex').toLowerCase();
 }
 
+async function computeFileSha256WithRetry(
+  filePath: string,
+  retryDelaysMs: readonly number[] = RENAME_RETRY_DELAYS_MS,
+): Promise<string> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await computeFileSha256(filePath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (!code || !RETRYABLE_FS_ERROR_CODES.has(code) || attempt >= retryDelaysMs.length) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]));
+    }
+  }
+}
+
 /**
  * Parse total byte length from an HTTP `Content-Range: bytes start-end/total` header.
  */
@@ -1206,24 +1223,9 @@ export async function downloadVerifiedFile(
   const partPath = `${options.destPath}.part`;
   const chunksMetaPath = `${partPath}.chunks.json`;
   const label = options.label ?? 'File';
-  const cleanupPart = async () => {
-    let firstErr: unknown = null;
-    for (const target of [partPath, chunksMetaPath]) {
-      try {
-        await removeFileWithRetry(target);
-      } catch (err) {
-        firstErr ??= err;
-      }
-    }
-    if (firstErr) {
-      throw firstErr;
-    }
-  };
   const cleanupPartBestEffort = async () => {
-    try {
-      await cleanupPart();
-    } catch {
-      // Best-effort cleanup so a lingering lock never aborts candidate failover
+    for (const target of [partPath, chunksMetaPath]) {
+      await removeFileWithRetry(target).catch(() => undefined);
     }
   };
 
@@ -1242,27 +1244,27 @@ export async function downloadVerifiedFile(
     await removeFileWithRetry(options.destPath);
   }
 
-  if (existsSync(partPath)) {
+  const partState = inspectDownloadPartState(partPath, expectedSizeBytes);
+  if (partState.status === 'invalid_metadata') {
+    await cleanupPartBestEffort();
+  } else if (partState.status === 'completed_parallel' || partState.status === 'completed_single') {
     try {
-      const size = statSync(partPath).size;
       options.onVerifying?.({
         source: 'cache',
         filePath: partPath,
-        downloadedBytes: size,
-        totalBytes: size || expectedSizeBytes,
+        downloadedBytes: partState.partSize,
+        totalBytes: partState.partSize || expectedSizeBytes,
       });
-      const actual = await computeFileSha256(partPath);
+      const actual = await computeFileSha256WithRetry(partPath);
       if (actual === expectedSha256) {
         await removeFileWithRetry(options.destPath);
         await renameFileWithRetry(partPath, options.destPath);
         await removeFileWithRetry(chunksMetaPath);
-        return { filePath: options.destPath, fromCache: true, sourceUrl: null, sizeBytes: size, sha256: actual };
+        return { filePath: options.destPath, fromCache: true, sourceUrl: null, sizeBytes: partState.partSize, sha256: actual };
       }
+      await cleanupPartBestEffort();
     } catch (err) {
       const errCode = (err as NodeJS.ErrnoException | null)?.code;
-      if (errCode && RETRYABLE_FS_ERROR_CODES.has(errCode)) {
-        throw err;
-      }
       if (errCode !== 'ENOENT') {
         throw err;
       }
@@ -1276,10 +1278,11 @@ export async function downloadVerifiedFile(
   };
 
   for (const url of candidates) {
-    await cleanupPartBestEffort();
     options.onSourceSelected?.({ url, totalBytes: expectedSizeBytes });
 
     let checksumVerified = false;
+    let checksumMismatch = false;
+    let usedSingleStream = false;
     try {
       const common = {
         url,
@@ -1295,13 +1298,14 @@ export async function downloadVerifiedFile(
       let inlineSha256: string | undefined;
       let inlineBytes = 0;
       const parallelRes = options.parallel
-        ? await downloadParallelRanges({ ...common, ...options.parallel })
+        ? await downloadParallelRanges({ matchUrlInMeta: false, ...common, ...options.parallel })
         : null;
       if (parallelRes?.completed) {
         inlineSha256 = parallelRes.sha256;
         inlineBytes = parallelRes.downloadedBytes;
       } else {
-        await cleanupPart();
+        usedSingleStream = true;
+        await cleanupPartBestEffort();
         const streamRes = await downloadSingleStream(common);
         inlineSha256 = streamRes.sha256;
         inlineBytes = streamRes.downloadedBytes;
@@ -1318,6 +1322,7 @@ export async function downloadVerifiedFile(
       const actualSha =
         inlineSha256 && finalSize === inlineBytes ? inlineSha256 : await computeFileSha256(partPath);
       if (actualSha !== expectedSha256) {
+        checksumMismatch = true;
         throw new Error(
           `${label} checksum mismatch (expected ${expectedSha256.slice(0, 12)}, got ${actualSha.slice(0, 12)})`,
         );
@@ -1332,7 +1337,12 @@ export async function downloadVerifiedFile(
       const errCode = (err as NodeJS.ErrnoException | null)?.code;
       const preserveVerifiedPart =
         checksumVerified && Boolean(errCode && RETRYABLE_FS_ERROR_CODES.has(errCode));
-      if (!preserveVerifiedPart) {
+      const preserveResumablePart =
+        Boolean(options.parallel) &&
+        !usedSingleStream &&
+        !checksumMismatch &&
+        inspectDownloadPartState(partPath, expectedSizeBytes).status === 'incomplete_parallel';
+      if (!preserveVerifiedPart && !preserveResumablePart) {
         await cleanupPartBestEffort();
       }
       lastError = err instanceof Error ? err : new Error(String(err));
