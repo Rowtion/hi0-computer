@@ -11,6 +11,13 @@ import { raceWithTimeout, withTimeoutOrNull } from './async-timeout.js';
 import { resolveCdpEditCommands } from './host-browser-manager.js';
 import { parseCdpKeyCombo } from './mcp-runtime.js';
 import { isNonPublicHostname, normalizeNetworkHostname } from './network-blocklist.js';
+import {
+  evalCachedPageSummary,
+  evalPageSummaryReadinessProbe,
+  READ_PAGE_SUMMARY_EXPR,
+  shouldDeferFullPageSummary,
+  type RawDomPageSummary,
+} from './page-summary-helper.js';
 import { redactSecretText } from './redaction.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
 import {
@@ -170,15 +177,7 @@ export interface LiveReflexActuators {
   getActiveKeyBurstIntervalMs(): number | null;
 }
 
-export interface RawDomPageSummary {
-  readyState?: string;
-  url?: string;
-  title?: string;
-  headings?: string[];
-  topItems?: string[];
-  organicLinks?: string[];
-  textPreview?: string;
-}
+export { READ_PAGE_SUMMARY_EXPR, type RawDomPageSummary };
 
 interface RawInteractiveProbe {
   __hi0InteractiveProbe?: true;
@@ -199,190 +198,6 @@ const FORBIDDEN_URL_SCHEME_RE =
 
 const NO_UI_CHANGE_WARNING =
   'NO_UI_CHANGE: The screen and page state did NOT change after this action (possibly blocked by a confirmation dialog, unfocused canvas, invalid move direction, or missed target). Do NOT claim the action succeeded — check activeDialog / visibleButtons / liveStateSummary and respond honestly.';
-
-export const READ_PAGE_SUMMARY_EXPR = `(() => {
-  const clean = (s, max = 180) => String(s || '').replace(/\\s+/g, ' ').trim().slice(0, max);
-  const isVisible = (el) => {
-    if (!el || typeof el.getBoundingClientRect !== 'function') return false;
-    const r = el.getBoundingClientRect();
-    if (r.width < 2 || r.height < 2) return false;
-    const st = window.getComputedStyle(el);
-    return st.visibility !== 'hidden' && st.display !== 'none' && Number(st.opacity || '1') > 0.04;
-  };
-  const isChromeNoise = (el) => {
-    if (!el || typeof el.closest !== 'function') return false;
-    return Boolean(
-      el.closest(
-        'header, nav, footer, aside, [role="navigation"], [role="banner"], [role="contentinfo"], [aria-hidden="true"]',
-      ),
-    );
-  };
-  const readyState = document.readyState || 'loading';
-  const url = location.href || '';
-  const title = clean(document.title, 180);
-  const seen = new Set();
-  const headings = [];
-  for (const el of document.querySelectorAll('h1, h2, h3, [role="heading"]')) {
-    if (headings.length >= 12) break;
-    if (!isVisible(el) || isChromeNoise(el)) continue;
-    const t = clean(el.innerText || el.textContent, 140);
-    if (t.length >= 2 && !seen.has(t)) {
-      seen.add(t);
-      headings.push(t);
-    }
-  }
-  const topItems = [];
-  const organicCandidates = [];
-  const seenHosts = new Set();
-  const skipHostRe = /(?:^|\\.)(?:duckduckgo\\.com|google\\.[a-z.]+|bing\\.com|yahoo\\.com|yandex\\.[a-z.]+|baidu\\.com|apps\\.apple\\.com|play\\.google\\.com)$/i;
-  const loginWallHostRe = /(?:^|\\.)(?:x\\.com|twitter\\.com|instagram\\.com|facebook\\.com|threads\\.net)$/i;
-  const lowValuePathRe = /^\\/(?:download|app|apps|login|signin|signup|register|privacy|terms|about|help|contact)(?:\\/|$)/i;
-  const pushOrganicHref = (rawHref, titleHint = '') => {
-    if (!rawHref || organicCandidates.length >= 12) return;
-    try {
-      let u = new URL(rawHref, location.href);
-      if (skipHostRe.test(u.hostname.toLowerCase())) {
-        const redir = u.searchParams.get('uddg') || u.searchParams.get('url') || u.searchParams.get('q');
-        if (redir && /^https:\\/\\//i.test(redir)) {
-          u = new URL(redir);
-        } else {
-          return;
-        }
-      }
-      if (u.protocol !== 'https:' || u.username || u.password) return;
-      const h = u.hostname.toLowerCase();
-      if (!h || skipHostRe.test(h) || h === (location.hostname || '').toLowerCase() || h.includes(':')) return;
-      if (
-        /^(?:localhost|127\\.|10\\.|192\\.168\\.|169\\.254\\.|0\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.)/.test(h) ||
-        h.endsWith('.local') ||
-        h.endsWith('.localhost')
-      ) {
-        return;
-      }
-      const rootKey = h.replace(/^www\\./, '');
-      if (seenHosts.has(rootKey)) return;
-      seenHosts.add(rootKey);
-      const pathClean = u.pathname.replace(/\\/+$/, '') || '/';
-      let score = 10;
-      if (pathClean !== '/') score += 6;
-      if (pathClean.split('/').filter(Boolean).length >= 2) score += 3;
-      if (lowValuePathRe.test(pathClean)) score -= 12;
-      if (loginWallHostRe.test(h)) score -= 9;
-      if (/下载|App\\s*Store|官方下载|客户端/i.test(titleHint)) score -= 8;
-      organicCandidates.push({ url: u.toString(), score, idx: organicCandidates.length });
-    } catch (_) {}
-  };
-  for (const resEl of document.querySelectorAll('article[data-testid="result"], li[data-layout="organic"], [data-nrn="result"], .result, .web-result, li.b_algo, #search .g')) {
-    if (!isVisible(resEl)) continue;
-    const h3El = resEl.querySelector('h3');
-    const linkEl =
-      resEl.querySelector('a[data-testid="result-title-a"][href], a.result__a[href], h2 a[href], h3 a[href], a[href^="http"]') ||
-      (h3El && typeof h3El.closest === 'function' ? h3El.closest('a[href]') : null);
-    if (linkEl) {
-      const titleTxt = clean(linkEl.innerText || linkEl.textContent, 110);
-      pushOrganicHref(linkEl.getAttribute('href') || linkEl.href, titleTxt);
-      if (topItems.length < 16) {
-        const snipEl = resEl.querySelector('[data-result="snippet"], .result__snippet, .b_caption p, [data-sncf]');
-        const snipTxt = snipEl ? clean(snipEl.innerText || snipEl.textContent, 140) : '';
-        const combined = snipTxt && titleTxt ? clean(titleTxt + ' — ' + snipTxt, 200) : titleTxt;
-        if (combined.length >= 8 && !seen.has(combined)) {
-          seen.add(combined);
-          if (titleTxt) seen.add(titleTxt);
-          topItems.push(combined);
-        }
-      }
-    }
-  }
-  const organicLinks = organicCandidates
-    .sort((a, b) => (b.score !== a.score ? b.score - a.score : a.idx - b.idx))
-    .slice(0, 6)
-    .map((c) => c.url);
-  const boilerplateRe = /^(?:登录|注册|下载|首页|更多|关注|收藏|分享|返回|展开|收起|Sign in|Log in|Sign up|Home|More|Menu|Download|Privacy|Terms)$/i;
-  const collectItems = (selector, minLen = 8) => {
-    for (const el of document.querySelectorAll(selector)) {
-      if (topItems.length >= 16) break;
-      if (!isVisible(el) || isChromeNoise(el)) continue;
-      const t = clean(el.innerText || el.textContent, 160);
-      if (t.length >= minLen && !boilerplateRe.test(t) && !seen.has(t)) {
-        seen.add(t);
-        topItems.push(t);
-      }
-    }
-  };
-  collectItems('.titleline > a, article h2, article h3, main h2, main h3, [data-testid*="headline"], .cc-cd-cb-l a, .cc-cd a', 6);
-  if (topItems.length < 5) {
-    collectItems('main li a, [role="main"] a, article a, [class*="hot"] a, [class*="rank"] a, [class*="news"] a, [class*="feed"] a, [class*="list"] a, [class*="card"] a, table a', 8);
-  }
-  if (topItems.length < 3) {
-    collectItems('a[href]', 12);
-  }
-  let textPreview = '';
-  if (headings.length === 0 && topItems.length < 3 && document.body) {
-    const excludedTags = new Set([
-      'SCRIPT',
-      'STYLE',
-      'NOSCRIPT',
-      'TEMPLATE',
-      'SVG',
-      'HEADER',
-      'NAV',
-      'FOOTER',
-      'ASIDE',
-    ]);
-    const excludedRoles = new Set(['navigation', 'banner', 'contentinfo']);
-    const isExcludedPreviewNode = (el) => {
-      if (!el) return false;
-      if (excludedTags.has(String(el.tagName || '').toUpperCase())) return true;
-      const role = typeof el.getAttribute === 'function' ? el.getAttribute('role') : null;
-      return Boolean(role && excludedRoles.has(role));
-    };
-    const collectBoundedBodyText = (root, maxChars) => {
-      const chunks = [];
-      let len = 0;
-      let node = root.firstChild;
-      while (node && len < maxChars) {
-        let descend = false;
-        if (node.nodeType === 3) {
-          const chunk = String(node.nodeValue || '').replace(/\\s+/g, ' ').trim();
-          if (chunk) {
-            const sep = chunks.length > 0 ? 1 : 0;
-            const remaining = maxChars - len - sep;
-            if (remaining <= 0) break;
-            const piece = chunk.length > remaining ? chunk.slice(0, remaining) : chunk;
-            chunks.push(piece);
-            len += sep + piece.length;
-          }
-        } else if (node.nodeType === 1 && !isExcludedPreviewNode(node)) {
-          descend = true;
-        }
-        if (len >= maxChars) break;
-        if (descend && node.firstChild) {
-          node = node.firstChild;
-          continue;
-        }
-        while (node && node !== root) {
-          if (node.nextSibling) {
-            node = node.nextSibling;
-            break;
-          }
-          node = node.parentNode;
-        }
-        if (!node || node === root) break;
-      }
-      return chunks.join(' ');
-    };
-    const stripped = clean(collectBoundedBodyText(document.body, 1100), 1100);
-    if (stripped && !/<meta\\b|function\\s+\\w+\\s*\\(/i.test(stripped)) {
-      textPreview = stripped;
-    } else {
-      const rendered = clean(document.body.innerText, 1100);
-      if (rendered && !/<meta\\b|function\\s+\\w+\\s*\\(/i.test(rendered)) {
-        textPreview = rendered;
-      }
-    }
-  }
-  return { readyState, url, title, headings, topItems, organicLinks, textPreview };
-})()`;
 
 /**
  * Fast (< 5ms) post-action ground-truth probe across DOM apps, confirmation modals,
@@ -1211,6 +1026,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
 
   const resolveCdpBackend = (): {
     kind: 'host-browser' | 'vm';
+    cacheScope: object;
     getActiveTabId: () => string | null;
     activateTab: (targetId: string) => Promise<void>;
     cdpTargets: (options?: CdpCallOptions) => Promise<CdpTarget[]>;
@@ -1236,6 +1052,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       ) => hb.cdpCommand<T>(method, params, targetId, options);
       return {
         kind: 'host-browser',
+        cacheScope: hb,
         getActiveTabId: () => hb.getActiveTabId?.() ?? null,
         activateTab: async (targetId: string) => {
           if (typeof hb.activateTab === 'function') {
@@ -1270,6 +1087,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       ) => vm.cdpCommand!<T>(method, params, targetId, undefined, options);
       return {
         kind: 'vm',
+        cacheScope: vm,
         getActiveTabId: () => null,
         activateTab: async (targetId: string) => {
           await Promise.allSettled([
@@ -1830,6 +1648,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
         }> => {
           let targetId = initialTargetId;
           let rawSummary: RawDomPageSummary | null = null;
+          let readinessPassed = false;
           const activeCdp = resolveCdpBackend();
           if (activeCdp) {
             do {
@@ -1846,21 +1665,62 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
                 )?.targetId;
               }
               if (targetId || activeCdp.kind === 'host-browser') {
-                const candidate = await evalCdpJson<RawDomPageSummary>(
-                  activeCdp.cdpCommand,
-                  READ_PAGE_SUMMARY_EXPR,
+                if (!readinessPassed) {
+                  const probe = await evalPageSummaryReadinessProbe(activeCdp.cdpCommand, {
+                    targetId,
+                    timeoutMs: cdpEvalTimeoutMs,
+                  });
+                  if (
+                    shouldDeferFullPageSummary(
+                      probe,
+                      normalizedUrl,
+                      previousUrl,
+                      isBlankOrNewTabPageUrl,
+                    )
+                  ) {
+                    if (Date.now() + 45 >= pollDeadline) break;
+                    await sleep(45);
+                    continue;
+                  }
+                  readinessPassed = true;
+                }
+                const summaryRes = await evalCachedPageSummary(activeCdp.cdpCommand, {
                   targetId,
-                );
+                  timeoutMs: cdpEvalTimeoutMs,
+                  cacheScope: activeCdp.cacheScope,
+                });
+                const candidate = summaryRes.value;
                 if (candidate) {
                   rawSummary = candidate;
                   if (isDomPageSummaryReady(candidate, normalizedUrl, previousUrl)) {
                     break;
+                  }
+                  if (
+                    shouldDeferFullPageSummary(
+                      candidate,
+                      normalizedUrl,
+                      previousUrl,
+                      isBlankOrNewTabPageUrl,
+                    )
+                  ) {
+                    readinessPassed = false;
                   }
                 }
               }
               if (Date.now() + 45 >= pollDeadline) break;
               await sleep(45);
             } while (Date.now() < pollDeadline);
+
+            if (!rawSummary && (targetId || activeCdp.kind === 'host-browser')) {
+              const fallbackRes = await evalCachedPageSummary(activeCdp.cdpCommand, {
+                targetId,
+                timeoutMs: cdpEvalTimeoutMs,
+                cacheScope: activeCdp.cacheScope,
+              });
+              if (fallbackRes.value) {
+                rawSummary = fallbackRes.value;
+              }
+            }
           }
 
           const clean = sanitizeCompactPageSummary(rawSummary);
@@ -2439,14 +2299,15 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       )?.targetId;
 
       if (input.action === 'read_page') {
-        const [raw, interactive] = await Promise.all([
-          evalCdpJson<RawDomPageSummary>(
-            cdpBackend.cdpCommand,
-            READ_PAGE_SUMMARY_EXPR,
+        const [summaryRes, interactive] = await Promise.all([
+          evalCachedPageSummary(cdpBackend.cdpCommand, {
             targetId,
-          ),
+            timeoutMs: cdpEvalTimeoutMs,
+            cacheScope: cdpBackend.cacheScope,
+          }),
           probeInteractivePage(cdpBackend.cdpCommand, targetId),
         ]);
+        const raw = summaryRes.value;
         if (!raw) {
           return {
             ok: false,

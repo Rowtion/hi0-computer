@@ -56,10 +56,9 @@ import {
   isDomPageSummaryReady,
   isSearchEnginePageUrl,
   normalizeComparableUrl,
-  READ_PAGE_SUMMARY_EXPR,
   sanitizeCompactPageSummary,
-  type RawDomPageSummary,
 } from './managed-live-reflex.js';
+import { pollCachedPageSummary } from './page-summary-helper.js';
 import type { McpAppHostProfile } from './mcp-app.js';
 import type { createMcpRuntime, HostFolderLinkApprovalResult } from './mcp-runtime.js';
 import type { NetworkEgressPolicy } from './network-egress.js';
@@ -1905,6 +1904,7 @@ export function createMcpActionRunner(deps: {
                         : browser?.cdpCommand
                           ? browser.cdpCommand.bind(browser)
                           : null;
+                      const cdpCacheScope = bridge ?? browser ?? cdpEval ?? undefined;
                       const pollSlotSummary = async (
                         slot: {
                           targetId: string | null;
@@ -1914,41 +1914,20 @@ export function createMcpActionRunner(deps: {
                         },
                         deadline: number,
                       ) => {
-                        let rawSummary: RawDomPageSummary | null = null;
-                        if (cdpEval && slot.targetId) {
-                          do {
-                            const evalRes = await cdpEval<{
-                              result?: { value?: RawDomPageSummary };
-                              exceptionDetails?: unknown;
-                            }>(
-                              'Runtime.evaluate',
-                              {
-                                expression: READ_PAGE_SUMMARY_EXPR,
-                                returnByValue: true,
-                                awaitPromise: true,
-                              },
-                              slot.targetId,
-                            ).catch(() => null);
-                            const candidate =
-                              evalRes?.ok && !evalRes.result?.exceptionDetails
-                                ? (evalRes.result?.result?.value ?? null)
-                                : null;
-                            if (candidate) {
-                              rawSummary = candidate;
-                              if (
-                                isDomPageSummaryReady(
-                                  candidate,
-                                  slot.url,
+                        const rawSummary =
+                          cdpEval && slot.targetId
+                            ? await pollCachedPageSummary(cdpEval, {
+                                targetId: slot.targetId,
+                                expectedUrl: slot.url,
+                                previousUrl:
                                   slot.mode !== 'reuse_tab' ? slot.previousUrl : undefined,
-                                )
-                              ) {
-                                break;
-                              }
-                            }
-                            if (Date.now() + 50 >= deadline) break;
-                            await new Promise((r) => setTimeout(r, 50));
-                          } while (Date.now() < deadline);
-                        }
+                                deadline,
+                                pollIntervalMs: 50,
+                                cacheScope: cdpCacheScope,
+                                isBlankUrl: isBlankOrNewTabPageUrl,
+                                isSummaryReady: isDomPageSummaryReady,
+                              })
+                            : null;
                         const clean = sanitizeCompactPageSummary(rawSummary);
                         const topHeadlinesOrTextPreview =
                           clean.topItems.length > 0

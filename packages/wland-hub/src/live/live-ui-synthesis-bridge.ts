@@ -21,11 +21,10 @@ import {
   isBlankOrNewTabPageUrl,
   isSearchEnginePageUrl,
   normalizeComparableUrl,
-  READ_PAGE_SUMMARY_EXPR,
   type LiveReflexHostBrowserLike,
   type LiveReflexVmLike,
-  type RawDomPageSummary,
 } from '../managed-live-reflex.js';
+import { evalCachedPageSummary } from '../page-summary-helper.js';
 import { redactSecretText, StreamingSecretRedactor } from '../redaction.js';
 import {
   resolveCleanSearchSourceDomain,
@@ -562,16 +561,15 @@ export class LiveUiSynthesisBridge {
                     this.deps.stageHydrationTargetsTimeoutMs + 50,
                   ).then((targets) => targets ?? []),
             evalTarget: (targetId: string) =>
-              withTimeoutOrNull(
-                this.deps
-                  .hostBrowser!.cdpCommand<{ result?: { value?: RawDomPageSummary } }>(
-                    'Runtime.evaluate',
-                    { expression: READ_PAGE_SUMMARY_EXPR, returnByValue: true },
-                    targetId,
-                    { timeoutMs: this.deps.stageHydrationEvalTimeoutMs },
-                  )
-                  .catch(() => null),
-                this.deps.stageHydrationEvalTimeoutMs + 50,
+              evalCachedPageSummary(
+                (method, params, tid, options) =>
+                  this.deps.hostBrowser!.cdpCommand(method, params, tid, options),
+                {
+                  targetId,
+                  timeoutMs: this.deps.stageHydrationEvalTimeoutMs,
+                  awaitPromise: false,
+                  cacheScope: this.deps.hostBrowser!,
+                },
               ),
           }
         : this.deps.vm?.cdpTargets &&
@@ -586,17 +584,15 @@ export class LiveUiSynthesisBridge {
                   this.deps.stageHydrationTargetsTimeoutMs + 50,
                 ).then((targets) => targets ?? []),
               evalTarget: (targetId: string) =>
-                withTimeoutOrNull(
-                  this.deps
-                    .vm!.cdpCommand!<{ result?: { value?: RawDomPageSummary } }>(
-                      'Runtime.evaluate',
-                      { expression: READ_PAGE_SUMMARY_EXPR, returnByValue: true },
-                      targetId,
-                      undefined,
-                      { timeoutMs: this.deps.stageHydrationEvalTimeoutMs },
-                    )
-                    .catch(() => null),
-                  this.deps.stageHydrationEvalTimeoutMs + 50,
+                evalCachedPageSummary(
+                  (method, params, tid, options) =>
+                    this.deps.vm!.cdpCommand!(method, params, tid, undefined, options),
+                  {
+                    targetId,
+                    timeoutMs: this.deps.stageHydrationEvalTimeoutMs,
+                    awaitPromise: false,
+                    cacheScope: this.deps.vm!,
+                  },
                 ),
             }
           : null;
@@ -645,15 +641,10 @@ export class LiveUiSynthesisBridge {
               return;
             }
             const evalRes = await cdpRunner.evalTarget(pt.targetId);
-            if (
-              !evalRes ||
-              (!evalRes.ok &&
-                typeof evalRes.error === 'string' &&
-                /timed?\s*out|aborted|timeout/i.test(evalRes.error))
-            ) {
+            if (evalRes.timedOut) {
               return;
             }
-            const val = evalRes.ok ? evalRes.result?.result?.value : null;
+            const val = evalRes.ok ? evalRes.value : null;
             if (
               this.recordStagePageSummary({
                 url: val?.url || pt.url,
