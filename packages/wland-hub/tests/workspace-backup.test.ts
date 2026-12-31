@@ -1,5 +1,14 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1082,6 +1091,195 @@ test('stalled upload to POST /api/system/backup/restore times out with HTTP 408 
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await harness.cleanup();
+  }
+});
+
+test('export and restore block guest-planted symlinks at .hi0, .hi0/artifacts, and .hi0/artifacts/<id>', async () => {
+  const src = createWorkspaceHarness('symlink-src', { language: 'en' });
+  const dest = createWorkspaceHarness('symlink-dest', { language: 'zh-Hans' });
+  const outsideRoot = mkdtempSync(join(tmpdir(), 'hi0-backup-outside-'));
+  const outsideReadDir = join(outsideRoot, 'outside-read');
+  const outsideWriteDir = join(outsideRoot, 'outside-write');
+  mkdirSync(outsideReadDir, { recursive: true });
+  mkdirSync(outsideWriteDir, { recursive: true });
+  writeFileSync(join(outsideReadDir, 'canary.txt'), 'HOST_SECRET_CANARY', 'utf8');
+  writeFileSync(join(outsideWriteDir, 'sentinel.txt'), 'KEEP_INTACT', 'utf8');
+
+  try {
+    const pub = await src.artifactService.publish({
+      title: 'Legit Artifact',
+      html: '<!doctype html><html><body>legit-v1</body></html>',
+    });
+    const artId = pub.artifact.id;
+
+    // Produce a clean backup archive before tampering with source workspace
+    const cleanExport = exportWorkspaceBackupArchive(src.deps);
+    assert.ok(
+      cleanExport.manifest.files.some((f) => f.path === `artifacts/${artId}/v1/index.html`),
+      'Clean export should include artifact version HTML',
+    );
+
+    // 1. Export check: replace <spaceDir>/.hi0/artifacts/<artId> with symlink to outsideReadDir
+    const srcArtifactsRoot = src.artifactService.store.getArtifactsRootDir()!;
+    const srcArtDir = join(srcArtifactsRoot, artId);
+    rmSync(srcArtDir, { recursive: true, force: true });
+    symlinkSync(outsideReadDir, srcArtDir, 'dir');
+
+    const exportedWithArtSymlink = exportWorkspaceBackupArchive(src.deps);
+    assert.equal(
+      exportedWithArtSymlink.manifest.files.some((f) => f.path.includes('canary.txt')),
+      false,
+      'Export must not follow symlinked artifact directory to read outside files',
+    );
+    assert.equal(
+      exportedWithArtSymlink.archive.includes(Buffer.from('HOST_SECRET_CANARY')),
+      false,
+      'Exported archive bytes must not contain outside-workspace canary content',
+    );
+
+    // 2. Export check: symlink at .hi0/artifacts itself must abort with WorkspaceBackupError
+    rmSync(srcArtifactsRoot, { recursive: true, force: true });
+    symlinkSync(outsideReadDir, srcArtifactsRoot, 'dir');
+    assert.throws(
+      () => exportWorkspaceBackupArchive(src.deps),
+      (err: unknown) =>
+        err instanceof WorkspaceBackupError && err.code === 'UNSAFE_ARTIFACT_PATH',
+      'Export must reject symlinked .hi0/artifacts directory',
+    );
+
+    // 3. Export check: symlink at .hi0 itself must abort with WorkspaceBackupError
+    const srcHi0Dir = join(src.spaceDir, '.hi0');
+    rmSync(srcHi0Dir, { recursive: true, force: true });
+    symlinkSync(outsideReadDir, srcHi0Dir, 'dir');
+    assert.throws(
+      () => exportWorkspaceBackupArchive(src.deps),
+      (err: unknown) =>
+        err instanceof WorkspaceBackupError && err.code === 'UNSAFE_ARTIFACT_PATH',
+      'Export must reject symlinked .hi0 directory',
+    );
+
+    // 4. Restore check: plant symlink at <destSpaceDir>/.hi0/artifacts/<artId> -> outsideWriteDir
+    //    and a dangling symlink at <destSpaceDir>/.hi0/artifacts/<danglingId>
+    const destArtifactsRoot = dest.artifactService.store.getArtifactsRootDir()!;
+    mkdirSync(destArtifactsRoot, { recursive: true });
+    const destArtLink = join(destArtifactsRoot, artId);
+    const danglingId = 'a'.repeat(26);
+    const destDanglingLink = join(destArtifactsRoot, danglingId);
+    symlinkSync(outsideWriteDir, destArtLink, 'dir');
+    symlinkSync(join(outsideRoot, 'does-not-exist'), destDanglingLink, 'dir');
+
+    await restoreWorkspaceBackupArchive(cleanExport.archive, dest.deps);
+
+    assert.equal(
+      existsSync(join(outsideWriteDir, 'v1', 'index.html')),
+      false,
+      'Restore must not write artifact files through a planted symlink into outsideWriteDir',
+    );
+    assert.equal(readFileSync(join(outsideWriteDir, 'sentinel.txt'), 'utf8'), 'KEEP_INTACT');
+    assert.equal(
+      lstatSync(destArtLink).isSymbolicLink(),
+      false,
+      'Planted artifact symlink must be replaced with a real directory',
+    );
+    assert.equal(lstatSync(destArtLink).isDirectory(), true);
+    assert.equal(existsSync(join(destArtLink, 'v1', 'index.html')), true);
+    assert.throws(
+      () => lstatSync(destDanglingLink),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ENOENT',
+      'Dangling artifact symlink must be removed during restore cleanup',
+    );
+
+    // 5. Restore check: symlink at .hi0/artifacts itself must abort before any mutation or rmSync
+    dest.deps.saveSystemPreferences({ ...dest.getPrefs(), language: 'zh-Hans' });
+    rmSync(destArtifactsRoot, { recursive: true, force: true });
+    symlinkSync(outsideWriteDir, destArtifactsRoot, 'dir');
+
+    await assert.rejects(
+      () => restoreWorkspaceBackupArchive(cleanExport.archive, dest.deps),
+      (err: unknown) =>
+        err instanceof WorkspaceBackupError && err.code === 'UNSAFE_ARTIFACT_PATH',
+      'Restore must reject symlinked .hi0/artifacts directory',
+    );
+    assert.equal(existsSync(join(outsideWriteDir, 'v1', 'index.html')), false);
+    assert.equal(readFileSync(join(outsideWriteDir, 'sentinel.txt'), 'utf8'), 'KEEP_INTACT');
+    assert.equal(
+      dest.getPrefs().language,
+      'zh-Hans',
+      'Preferences must remain untouched when restore aborts on unsafe artifact root',
+    );
+
+    // 6. Restore check: symlink at .hi0 itself must abort before any mutation
+    const destHi0Dir = join(dest.spaceDir, '.hi0');
+    rmSync(destHi0Dir, { recursive: true, force: true });
+    symlinkSync(outsideWriteDir, destHi0Dir, 'dir');
+    await assert.rejects(
+      () => restoreWorkspaceBackupArchive(cleanExport.archive, dest.deps),
+      (err: unknown) =>
+        err instanceof WorkspaceBackupError && err.code === 'UNSAFE_ARTIFACT_PATH',
+      'Restore must reject symlinked .hi0 directory',
+    );
+    assert.equal(readFileSync(join(outsideWriteDir, 'sentinel.txt'), 'utf8'), 'KEEP_INTACT');
+  } finally {
+    await src.cleanup();
+    await dest.cleanup();
+    rmSync(outsideRoot, { recursive: true, force: true });
+  }
+});
+
+test('restore rollback removes planted artifact symlink instead of writing outside workspace', async () => {
+  const src = createWorkspaceHarness('rb-sym-src', { language: 'zh-Hans' });
+  const dest = createWorkspaceHarness('rb-sym-dest', { language: 'en' });
+  const outsideWriteDir = mkdtempSync(join(tmpdir(), 'hi0-backup-rb-outside-'));
+
+  try {
+    await src.artifactService.publish({
+      title: 'Backup Artifact',
+      html: '<!doctype html><html><body>from-backup</body></html>',
+    });
+    const exported = exportWorkspaceBackupArchive(src.deps);
+
+    const existing = await dest.artifactService.publish({
+      title: 'Local Artifact',
+      html: '<!doctype html><html><body>local-v1</body></html>',
+    });
+    const existingId = existing.artifact.id;
+    const destArtifactsRoot = dest.artifactService.store.getArtifactsRootDir()!;
+
+    // Inject a failure right after restore writes, planting a symlink at existingId before rollback runs
+    const origInvalidate = dest.artifactService.store.invalidateCache.bind(dest.artifactService.store);
+    let failOnce = true;
+    dest.artifactService.store.invalidateCache = () => {
+      if (failOnce) {
+        failOnce = false;
+        const target = join(destArtifactsRoot, existingId);
+        rmSync(target, { recursive: true, force: true });
+        symlinkSync(outsideWriteDir, target, 'dir');
+        throw new Error('Simulated mid-restore failure with planted rollback symlink');
+      }
+      origInvalidate();
+    };
+
+    await assert.rejects(
+      () => restoreWorkspaceBackupArchive(exported.archive, dest.deps),
+      (err: unknown) =>
+        err instanceof WorkspaceBackupError &&
+        err.code === 'RESTORE_FAILED' &&
+        err.message.includes('rolled back'),
+    );
+
+    assert.equal(
+      existsSync(join(outsideWriteDir, 'v1', 'index.html')),
+      false,
+      'Rollback must not write restored files through a planted symlink into outsideWriteDir',
+    );
+    const recoveredPath = join(destArtifactsRoot, existingId);
+    assert.equal(lstatSync(recoveredPath).isSymbolicLink(), false);
+    assert.equal(lstatSync(recoveredPath).isDirectory(), true);
+    assert.equal(existsSync(join(recoveredPath, 'v1', 'index.html')), true);
+  } finally {
+    await src.cleanup();
+    await dest.cleanup();
+    rmSync(outsideWriteDir, { recursive: true, force: true });
   }
 });
 
