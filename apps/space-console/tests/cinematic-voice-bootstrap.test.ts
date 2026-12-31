@@ -192,7 +192,7 @@ test('Single-Orb / Single-Voice-Hook architecture invariants hold across App, Sp
   assert.equal(abyssSection.includes('backdrop-filter'), false);
   assert.ok(stageCss.includes('translate3d(0, calc(-44vh + 50%), 0) scale(2.5)'));
 
-  // Hi0Onboarding Act 0 never redirects to gemini-models pricing table or legacy 4-row download card, and exempts needsReboot
+  // Hi0Onboarding Act 0 never redirects to gemini-models pricing table or legacy 4-row download card, and exempts error/needsReboot
   assert.equal(onboardingSrc.includes("setSetupStep('gemini-models')"), false);
   assert.ok(onboardingSrc.includes('handleVerifyGeminiKeyAndWake'));
   assert.ok(onboardingSrc.includes('data-action="wake-with-voice"'));
@@ -200,7 +200,7 @@ test('Single-Orb / Single-Voice-Hook architecture invariants hold across App, Sp
   const act0GateIdx = onboardingSrc.indexOf('const showAct0KeyGate');
   assert.ok(act0GateIdx >= 0);
   const act0GateSlice = onboardingSrc.slice(act0GateIdx, act0GateIdx + 240);
-  assert.equal(act0GateSlice.includes('!isError'), false);
+  assert.ok(act0GateSlice.includes('!isError'));
   assert.ok(act0GateSlice.includes('!bootstrap?.needsReboot'));
 
   // Fix 2: Deterministic single-command mission launch (no dual text.input + mission_running race)

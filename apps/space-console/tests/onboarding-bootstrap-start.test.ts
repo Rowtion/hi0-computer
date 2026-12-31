@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import test from 'node:test';
 import {
   awaitAgentChangedRefresh,
@@ -1130,4 +1132,367 @@ test('ensureOnboardingSpaceInitialized deduplicates in-flight prewarm selectSpac
   assert.equal(selectCalls, 2);
   assert.equal(spaceInitialized, true);
   assert.deepEqual(selectedDirs, ['/Users/alice/Hi0']);
+});
+
+test('runOnboardingPrewarm retries transient HTTP 401 AUTH_REQUIRED with backoff and recovers', async () => {
+  let startAttempts = 0;
+  let prewarmStarted = false;
+  let resetCalls = 0;
+  const sleepDelays: number[] = [];
+  const startErrors: string[] = [];
+  let clearErrorCalls = 0;
+  let latestBootstrap: RuntimeBootstrapSnapshot | null = null;
+
+  await runOnboardingPrewarm({
+    fetchFn: async (input) => {
+      if (input === '/api/status') {
+        return { ok: true, status: 200, json: async () => ({ ok: true, vm: { waylandReady: false } }) };
+      }
+      if (input === '/api/system/bootstrap') {
+        return { ok: false, status: 401, json: async () => ({ ok: false, code: 'AUTH_REQUIRED', error: 'Authentication required' }) };
+      }
+      if (input === '/api/system/bootstrap/start') {
+        startAttempts += 1;
+        if (startAttempts === 1) {
+          return { ok: false, status: 401, json: async () => ({ ok: false, code: 'AUTH_REQUIRED', error: 'Authentication required' }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true, bootstrap: makeSnapshot({ phase: 'checking', ready: false }) }) };
+      }
+      throw new Error(`Unexpected fetch: ${input}`);
+    },
+    isCancelled: () => false,
+    hasStartedPrewarm: () => prewarmStarted,
+    markPrewarmStarted: () => {
+      prewarmStarted = true;
+    },
+    resetPrewarmStarted: () => {
+      resetCalls += 1;
+      prewarmStarted = false;
+    },
+    spaceInitialized: true,
+    targetDir: '/Users/alice/Hi0',
+    selectSpaceDir: async (dir) => ({ ok: true, spaceDir: dir }),
+    onSpaceSelected: () => {},
+    onBootstrap: (snap) => {
+      latestBootstrap = snap;
+    },
+    onClearWsError: () => {},
+    onClearBootstrapStartError: () => {
+      clearErrorCalls += 1;
+    },
+    onBootstrapStartError: (msg) => {
+      startErrors.push(msg);
+    },
+    fallbackError: FALLBACK_ERROR,
+    sleep: async (ms) => {
+      sleepDelays.push(ms);
+    },
+    onConfirmed: () => {},
+    onVmAlreadyLive: () => {},
+  });
+
+  assert.equal(startAttempts, 2);
+  assert.deepEqual(sleepDelays, [300]);
+  assert.equal(prewarmStarted, true);
+  assert.equal(resetCalls, 0);
+  assert.equal(startErrors.length, 0);
+  assert.equal(clearErrorCalls, 1);
+  assert.equal((latestBootstrap as RuntimeBootstrapSnapshot | null)?.phase, 'checking');
+});
+
+test('runOnboardingPrewarm treats HTTP 501 Bootstrap manager not configured as ready without retrying or erroring', async () => {
+  let startAttempts = 0;
+  let prewarmStarted = false;
+  let resetCalls = 0;
+  const sleepDelays: number[] = [];
+  const startErrors: string[] = [];
+  let latestBootstrap: RuntimeBootstrapSnapshot | null = null;
+
+  await runOnboardingPrewarm({
+    fetchFn: async (input) => {
+      if (input === '/api/status') {
+        return { ok: true, status: 200, json: async () => ({ ok: true, vm: { waylandReady: false } }) };
+      }
+      if (input === '/api/system/bootstrap') {
+        return { ok: true, status: 200, json: async () => ({ ok: true, bootstrap: makeSnapshot({ phase: 'idle', ready: false }) }) };
+      }
+      if (input === '/api/system/bootstrap/start') {
+        startAttempts += 1;
+        return { ok: false, status: 501, json: async () => ({ ok: false, error: 'Bootstrap manager not configured' }) };
+      }
+      throw new Error(`Unexpected fetch: ${input}`);
+    },
+    isCancelled: () => false,
+    hasStartedPrewarm: () => prewarmStarted,
+    markPrewarmStarted: () => {
+      prewarmStarted = true;
+    },
+    resetPrewarmStarted: () => {
+      resetCalls += 1;
+      prewarmStarted = false;
+    },
+    spaceInitialized: true,
+    targetDir: '/Users/alice/Hi0',
+    selectSpaceDir: async (dir) => ({ ok: true, spaceDir: dir }),
+    onSpaceSelected: () => {},
+    onBootstrap: (snap) => {
+      latestBootstrap = snap;
+    },
+    onClearWsError: () => {},
+    onClearBootstrapStartError: () => {},
+    onBootstrapStartError: (msg) => {
+      startErrors.push(msg);
+    },
+    fallbackError: FALLBACK_ERROR,
+    sleep: async (ms) => {
+      sleepDelays.push(ms);
+    },
+    onConfirmed: () => {},
+    onVmAlreadyLive: () => {},
+  });
+
+  assert.equal(startAttempts, 1);
+  assert.deepEqual(sleepDelays, []);
+  assert.equal(prewarmStarted, true);
+  assert.equal(resetCalls, 0);
+  assert.equal(startErrors.length, 0);
+  assert.equal((latestBootstrap as RuntimeBootstrapSnapshot | null)?.phase, 'ready');
+  assert.equal((latestBootstrap as RuntimeBootstrapSnapshot | null)?.ready, true);
+});
+
+test('runOnboardingPrewarm exhausts bounded retries on persistent HTTP 5xx and network failures, resets latch, and reports error', async () => {
+  // Case 1: Persistent HTTP 503 with server error payload
+  let attempts5xx = 0;
+  let prewarmStarted = false;
+  const delays5xx: number[] = [];
+  const errors5xx: string[] = [];
+
+  await runOnboardingPrewarm({
+    fetchFn: async (input) => {
+      if (input === '/api/status') {
+        return { ok: true, status: 200, json: async () => ({ ok: true, vm: { waylandReady: false } }) };
+      }
+      if (input === '/api/system/bootstrap') {
+        return { ok: true, status: 200, json: async () => ({ ok: true, bootstrap: makeSnapshot({ phase: 'idle' }) }) };
+      }
+      attempts5xx += 1;
+      return { ok: false, status: 503, json: async () => ({ ok: false, error: 'Hub starting up' }) };
+    },
+    isCancelled: () => false,
+    hasStartedPrewarm: () => prewarmStarted,
+    markPrewarmStarted: () => {
+      prewarmStarted = true;
+    },
+    resetPrewarmStarted: () => {
+      prewarmStarted = false;
+    },
+    spaceInitialized: true,
+    targetDir: '/Users/alice/Hi0',
+    selectSpaceDir: async (dir) => ({ ok: true, spaceDir: dir }),
+    onSpaceSelected: () => {},
+    onBootstrap: () => {},
+    onClearWsError: () => {},
+    onClearBootstrapStartError: () => {},
+    onBootstrapStartError: (msg) => errors5xx.push(msg),
+    fallbackError: FALLBACK_ERROR,
+    sleep: async (ms) => {
+      delays5xx.push(ms);
+    },
+    onConfirmed: () => {},
+    onVmAlreadyLive: () => {},
+  });
+
+  assert.equal(attempts5xx, 3);
+  assert.deepEqual(delays5xx, [300, 600]);
+  assert.equal(prewarmStarted, false);
+  assert.deepEqual(errors5xx, ['Hub starting up']);
+
+  // Case 2: Persistent network failure
+  let attemptsNet = 0;
+  const delaysNet: number[] = [];
+  const errorsNet: string[] = [];
+
+  await runOnboardingPrewarm({
+    fetchFn: async (input) => {
+      if (input === '/api/status') {
+        return { ok: true, status: 200, json: async () => ({ ok: true, vm: { waylandReady: false } }) };
+      }
+      if (input === '/api/system/bootstrap') {
+        return { ok: true, status: 200, json: async () => ({ ok: true, bootstrap: makeSnapshot({ phase: 'idle' }) }) };
+      }
+      attemptsNet += 1;
+      throw new TypeError('Failed to fetch');
+    },
+    isCancelled: () => false,
+    hasStartedPrewarm: () => prewarmStarted,
+    markPrewarmStarted: () => {
+      prewarmStarted = true;
+    },
+    resetPrewarmStarted: () => {
+      prewarmStarted = false;
+    },
+    spaceInitialized: true,
+    targetDir: '/Users/alice/Hi0',
+    selectSpaceDir: async (dir) => ({ ok: true, spaceDir: dir }),
+    onSpaceSelected: () => {},
+    onBootstrap: () => {},
+    onClearWsError: () => {},
+    onClearBootstrapStartError: () => {},
+    onBootstrapStartError: (msg) => errorsNet.push(msg),
+    fallbackError: FALLBACK_ERROR,
+    sleep: async (ms) => {
+      delaysNet.push(ms);
+    },
+    onConfirmed: () => {},
+    onVmAlreadyLive: () => {},
+  });
+
+  assert.equal(attemptsNet, 3);
+  assert.deepEqual(delaysNet, [300, 600]);
+  assert.equal(prewarmStarted, false);
+  assert.deepEqual(errorsNet, ['Failed to fetch']);
+
+  // Case 3: Non-retryable HTTP 400 fails immediately without backoff sleep
+  let attempts400 = 0;
+  const delays400: number[] = [];
+  const errors400: string[] = [];
+
+  await runOnboardingPrewarm({
+    fetchFn: async (input) => {
+      if (input === '/api/status') {
+        return { ok: true, status: 200, json: async () => ({ ok: true, vm: { waylandReady: false } }) };
+      }
+      if (input === '/api/system/bootstrap') {
+        return { ok: true, status: 200, json: async () => ({ ok: true, bootstrap: makeSnapshot({ phase: 'idle' }) }) };
+      }
+      attempts400 += 1;
+      return { ok: false, status: 400, json: async () => ({ ok: false, error: 'Invalid runtime configuration' }) };
+    },
+    isCancelled: () => false,
+    hasStartedPrewarm: () => prewarmStarted,
+    markPrewarmStarted: () => {
+      prewarmStarted = true;
+    },
+    resetPrewarmStarted: () => {
+      prewarmStarted = false;
+    },
+    spaceInitialized: true,
+    targetDir: '/Users/alice/Hi0',
+    selectSpaceDir: async (dir) => ({ ok: true, spaceDir: dir }),
+    onSpaceSelected: () => {},
+    onBootstrap: () => {},
+    onClearWsError: () => {},
+    onClearBootstrapStartError: () => {},
+    onBootstrapStartError: (msg) => errors400.push(msg),
+    fallbackError: FALLBACK_ERROR,
+    sleep: async (ms) => {
+      delays400.push(ms);
+    },
+    onConfirmed: () => {},
+    onVmAlreadyLive: () => {},
+  });
+
+  assert.equal(attempts400, 1);
+  assert.deepEqual(delays400, []);
+  assert.equal(prewarmStarted, false);
+  assert.deepEqual(errors400, ['Invalid runtime configuration']);
+});
+
+test('runOnboardingPrewarm keeps start single-flight during retry backoff and aborts cleanly on cancellation', async () => {
+  let resolveSleep!: () => void;
+  const sleepPromise = new Promise<void>((resolve) => {
+    resolveSleep = resolve;
+  });
+
+  let startAttempts = 0;
+  let prewarmStarted = false;
+  let cancelled = false;
+  const startErrors: string[] = [];
+
+  const makeOpts = (isCancelled: () => boolean) => ({
+    fetchFn: async (input: string) => {
+      if (input === '/api/status') {
+        return { ok: true, status: 200, json: async () => ({ ok: true, vm: { waylandReady: false } }) };
+      }
+      if (input === '/api/system/bootstrap') {
+        return { ok: true, status: 200, json: async () => ({ ok: true, bootstrap: makeSnapshot({ phase: 'idle' }) }) };
+      }
+      startAttempts += 1;
+      return { ok: false, status: 401, json: async () => ({ ok: false, code: 'AUTH_REQUIRED', error: 'Authentication required' }) };
+    },
+    isCancelled,
+    hasStartedPrewarm: () => prewarmStarted,
+    markPrewarmStarted: () => {
+      prewarmStarted = true;
+    },
+    resetPrewarmStarted: () => {
+      prewarmStarted = false;
+    },
+    spaceInitialized: true,
+    targetDir: '/Users/alice/Hi0',
+    selectSpaceDir: async (dir: string) => ({ ok: true, spaceDir: dir }),
+    onSpaceSelected: () => {},
+    onBootstrap: () => {},
+    onClearWsError: () => {},
+    onClearBootstrapStartError: () => {},
+    onBootstrapStartError: (msg: string) => startErrors.push(msg),
+    fallbackError: FALLBACK_ERROR,
+    sleep: () => sleepPromise,
+    onConfirmed: () => {},
+    onVmAlreadyLive: () => {},
+  });
+
+  const run1 = runOnboardingPrewarm(makeOpts(() => cancelled));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(startAttempts, 1);
+  assert.equal(prewarmStarted, true);
+
+  // Concurrent run while attempt 1 is sleeping must not issue duplicate POST /api/system/bootstrap/start
+  await runOnboardingPrewarm(makeOpts(() => false));
+  assert.equal(startAttempts, 1);
+
+  // Cancel during backoff sleep -> must reset latch and avoid mutating error state
+  cancelled = true;
+  resolveSleep();
+  await run1;
+  assert.equal(startAttempts, 1);
+  assert.equal(prewarmStarted, false);
+  assert.equal(startErrors.length, 0);
+});
+
+test('showAct0KeyGate exits to error card when prewarm sets bootstrapStartError over idle phase and returns after recovery', () => {
+  const onboardingSrc = readFileSync(
+    resolve(import.meta.dirname, '../src/onboarding/Hi0Onboarding.tsx'),
+    'utf8',
+  );
+  const gateIdx = onboardingSrc.indexOf('const showAct0KeyGate');
+  assert.ok(gateIdx >= 0);
+  const gateSlice = onboardingSrc.slice(gateIdx, gateIdx + 240);
+  assert.ok(gateSlice.includes('!isError'), 'showAct0KeyGate must require !isError');
+
+  const failedUi = computeOnboardingErrorVisibility({
+    reconfigureMode: false,
+    confirmed: true,
+    bootstrap: makeSnapshot({ phase: 'idle', ready: false }),
+    bootstrapStartError: 'Hub starting up',
+    wsError: null,
+    setupStep: 'login',
+  });
+  assert.equal(failedUi.isError, true);
+  assert.equal(failedUi.errorBarMessage, 'Hub starting up');
+  assert.equal(failedUi.hidePrimaryFooterCta, false);
+
+  // Once Retry or the 450ms poller observes progress past idle, error clears and key gate resumes
+  const checkingSnap = makeSnapshot({ phase: 'checking', ready: false });
+  assert.equal(shouldClearBootstrapStartError(checkingSnap), true);
+  const recoveredUi = computeOnboardingErrorVisibility({
+    reconfigureMode: false,
+    confirmed: true,
+    bootstrap: checkingSnap,
+    bootstrapStartError: null,
+    wsError: null,
+    setupStep: 'login',
+  });
+  assert.equal(recoveredUi.isError, false);
+  assert.equal(recoveredUi.errorBarMessage, null);
 });

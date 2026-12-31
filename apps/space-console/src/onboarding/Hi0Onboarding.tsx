@@ -71,7 +71,9 @@ import {
 import {
   awaitAgentChangedRefresh,
   computeOnboardingErrorVisibility,
+  createSyntheticReadyBootstrapSnapshot,
   ensureOnboardingSpaceInitialized,
+  isBootstrapManagerUnconfiguredError,
   requestBootstrapStart,
   runOnboardingPrewarm,
   shouldClearBootstrapStartError,
@@ -697,6 +699,8 @@ export function Hi0Onboarding({
   }, [spaceInitialized]);
 
   const prewarmTargetDir = chosenDir || defaultSpaceDir || '';
+  const prewarmFallbackErrorRef = useRef(t('onboarding.os.sError'));
+  prewarmFallbackErrorRef.current = t('onboarding.os.sError');
   const onSpaceInitializedRef = useRef(onSpaceInitialized);
   onSpaceInitializedRef.current = onSpaceInitialized;
 
@@ -783,6 +787,9 @@ export function Hi0Onboarding({
       markPrewarmStarted: () => {
         silentPrewarmStartedRef.current = true;
       },
+      resetPrewarmStarted: () => {
+        silentPrewarmStartedRef.current = false;
+      },
       hasStartedSpaceSelect: () => spaceSelectStartedRef.current,
       markSpaceSelectStarted: () => {
         spaceSelectStartedRef.current = true;
@@ -803,6 +810,10 @@ export function Hi0Onboarding({
       onClearBootstrapStartError: () => {
         setBootstrapStartError(null);
       },
+      onBootstrapStartError: (message) => {
+        setBootstrapStartError(message);
+      },
+      fallbackError: prewarmFallbackErrorRef.current,
       onConfirmed: () => {
         setConfirmed(true);
       },
@@ -1080,16 +1091,8 @@ export function Hi0Onboarding({
         }
         return result;
       }
-      if (/Bootstrap manager not configured/i.test(result.error)) {
-        const syntheticReady: RuntimeBootstrapSnapshot = {
-          phase: 'ready',
-          ready: true,
-          downloadedBytes: 0,
-          totalBytes: 0,
-          percent: 100,
-          speedBps: 0,
-          error: null,
-        };
+      if (isBootstrapManagerUnconfiguredError(result.error)) {
+        const syntheticReady = createSyntheticReadyBootstrapSnapshot();
         setBootstrap(syntheticReady);
         return { ok: true, bootstrap: syntheticReady };
       }
@@ -1252,6 +1255,7 @@ export function Hi0Onboarding({
 
   const showAct0KeyGate =
     !isNeedEngine &&
+    !isError &&
     !bootstrap?.needsReboot &&
     !wsl.needsReboot &&
     bootstrap?.phase !== 'need_container_cli' &&

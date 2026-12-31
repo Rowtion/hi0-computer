@@ -48,6 +48,7 @@ export type BootstrapStartResult =
 
 interface BootstrapStartResponseLike {
   ok: boolean;
+  status?: number;
   json: () => Promise<unknown>;
 }
 
@@ -276,6 +277,47 @@ export async function ensureOnboardingSpaceInitialized(options: {
   }
 }
 
+const DEFAULT_PREWARM_FALLBACK_ERROR = 'Failed to start runtime';
+const DEFAULT_PREWARM_MAX_START_ATTEMPTS = 3;
+const DEFAULT_PREWARM_RETRY_BASE_MS = 300;
+
+export function isBootstrapManagerUnconfiguredError(error: string): boolean {
+  return /Bootstrap manager not configured/i.test(error);
+}
+
+export function createSyntheticReadyBootstrapSnapshot(): RuntimeBootstrapSnapshot {
+  return {
+    phase: 'ready',
+    ready: true,
+    downloadedBytes: 0,
+    totalBytes: 0,
+    percent: 100,
+    speedBps: 0,
+    error: null,
+  };
+}
+
+function isRetryablePrewarmStartFailure(
+  status: number | undefined,
+  payload: unknown,
+  networkError: boolean,
+): boolean {
+  if (networkError) return true;
+  if (status === 401) return true;
+  if (typeof status === 'number' && status >= 500 && status !== 501 && status < 600) {
+    return true;
+  }
+  const code =
+    payload && typeof payload === 'object' ? (payload as { code?: unknown }).code : undefined;
+  return code === 'AUTH_REQUIRED';
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
 /**
  * Coordinates Act 0 onboarding startup so `selectSpaceDir` and
  * `POST /api/system/bootstrap/start` fire immediately after reading the fast
@@ -291,6 +333,7 @@ export async function runOnboardingPrewarm(options: {
   isCancelled: () => boolean;
   hasStartedPrewarm: () => boolean;
   markPrewarmStarted: () => void;
+  resetPrewarmStarted?: () => void;
   hasStartedSpaceSelect?: () => boolean;
   markSpaceSelectStarted?: () => void;
   resetSpaceSelectStarted?: () => void;
@@ -301,6 +344,11 @@ export async function runOnboardingPrewarm(options: {
   onBootstrap: (snapshot: RuntimeBootstrapSnapshot) => void;
   onClearWsError: () => void;
   onClearBootstrapStartError: () => void;
+  onBootstrapStartError?: (message: string) => void;
+  fallbackError?: string;
+  maxStartAttempts?: number;
+  retryDelayMs?: number | ((attempt: number) => number);
+  sleep?: (ms: number) => Promise<void>;
   onConfirmed: () => void;
   onVmAlreadyLive: (existingBootstrap: RuntimeBootstrapSnapshot | null) => void;
 }): Promise<void> {
@@ -309,6 +357,7 @@ export async function runOnboardingPrewarm(options: {
     isCancelled,
     hasStartedPrewarm,
     markPrewarmStarted,
+    resetPrewarmStarted,
     hasStartedSpaceSelect,
     markSpaceSelectStarted,
     resetSpaceSelectStarted,
@@ -319,6 +368,11 @@ export async function runOnboardingPrewarm(options: {
     onBootstrap,
     onClearWsError,
     onClearBootstrapStartError,
+    onBootstrapStartError,
+    fallbackError,
+    maxStartAttempts,
+    retryDelayMs,
+    sleep = defaultSleep,
     onConfirmed,
     onVmAlreadyLive,
   } = options;
@@ -428,24 +482,89 @@ export async function runOnboardingPrewarm(options: {
         !alreadyBlockedForRecovery &&
         (initialPhase === undefined || initialPhase === 'idle');
       if (shouldStartBootstrap) {
-        const startRes = await fetchFn('/api/system/bootstrap/start', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ forceRetry: false }),
-        }).catch(() => null);
-        const started = startRes
-          ? ((await startRes.json().catch(() => null)) as {
-              ok?: boolean;
-              bootstrap?: RuntimeBootstrapSnapshot;
-            } | null)
-          : null;
-        if (
-          !isCancelled() &&
-          started?.ok &&
-          started.bootstrap &&
-          (!vmAlreadyLive || started.bootstrap.ready)
-        ) {
-          onBootstrap(started.bootstrap);
+        const effectiveFallbackError = fallbackError?.trim() || DEFAULT_PREWARM_FALLBACK_ERROR;
+        const maxAttempts = Math.max(
+          1,
+          Math.floor(maxStartAttempts ?? DEFAULT_PREWARM_MAX_START_ATTEMPTS),
+        );
+        const resolveRetryDelay = (attempt: number): number => {
+          if (typeof retryDelayMs === 'function') return Math.max(0, retryDelayMs(attempt));
+          if (typeof retryDelayMs === 'number') return Math.max(0, retryDelayMs);
+          return attempt * DEFAULT_PREWARM_RETRY_BASE_MS;
+        };
+
+        for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+          if (isCancelled()) {
+            resetPrewarmStarted?.();
+            break;
+          }
+          if (vmAlreadyLive) {
+            break;
+          }
+
+          let parsed: BootstrapStartResult;
+          let status: number | undefined;
+          let payload: unknown = null;
+          let networkError = false;
+
+          try {
+            const startRes = await fetchFn('/api/system/bootstrap/start', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ forceRetry: false }),
+            });
+            status = startRes.status;
+            payload = await startRes.json().catch(() => null);
+            parsed = parseBootstrapStartResponse(startRes.ok, payload, effectiveFallbackError);
+          } catch (err) {
+            networkError = true;
+            const rawError = err instanceof Error ? err.message.trim() : '';
+            parsed = {
+              ok: false,
+              error: rawError || effectiveFallbackError,
+            };
+          }
+
+          if (parsed.ok) {
+            if (!isCancelled()) {
+              onClearBootstrapStartError();
+              if (parsed.bootstrap && (!vmAlreadyLive || parsed.bootstrap.ready)) {
+                onBootstrap(parsed.bootstrap);
+              }
+            }
+            break;
+          }
+
+          if (isBootstrapManagerUnconfiguredError(parsed.error)) {
+            if (!isCancelled() && !vmAlreadyLive) {
+              onClearBootstrapStartError();
+              onBootstrap(createSyntheticReadyBootstrapSnapshot());
+            }
+            break;
+          }
+
+          if (isCancelled()) {
+            resetPrewarmStarted?.();
+            break;
+          }
+
+          if (vmAlreadyLive) {
+            break;
+          }
+
+          const shouldRetry =
+            attempt < maxAttempts && isRetryablePrewarmStartFailure(status, payload, networkError);
+          if (shouldRetry) {
+            const delayMs = resolveRetryDelay(attempt);
+            if (delayMs > 0) {
+              await sleep(delayMs);
+            }
+            continue;
+          }
+
+          resetPrewarmStarted?.();
+          onBootstrapStartError?.(parsed.error);
+          break;
         }
       }
     }
