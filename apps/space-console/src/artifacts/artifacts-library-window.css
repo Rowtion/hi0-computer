@@ -175,7 +175,7 @@
   flex-shrink: 0;
 }
 
-@container hi0-syswin (max-width: 560px) {
+@container hi0-syswin (max-width: 680px) {
   .hi0-artlib-search {
     width: min(156px, 100%);
     flex: 1 1 120px;

@@ -190,11 +190,11 @@ test('SystemWindow declares hi0-syswin container, live width context, pinned con
   assert.match(syswinCss, /\.hi0-syswin__right\s*\{[^}]*min-width:\s*0;/);
   assert.match(syswinCss, /\.hi0-syswin__actions\s*\{[^}]*min-width:\s*0;/);
   assert.match(syswinCss, /\.hi0-syswin__controls\s*\{[^}]*flex-shrink:\s*0;/);
-  assert.match(syswinCss, /@container\s+hi0-syswin\s*\(max-width:\s*560px\)/);
+  assert.match(syswinCss, /@container\s+hi0-syswin\s*\(max-width:\s*680px\)/);
 
   assert.match(syswinTsx, /export\s+function\s+useSystemWindowWidth\b/);
   assert.match(syswinTsx, /SystemWindowWidthContext\.Provider\s+value=\{displayRect\.width\}/);
-  assert.match(syswinTsx, /const\s+COMPACT_HEADER_BREAKPOINT\s*=\s*560;/);
+  assert.match(syswinTsx, /export\s+const\s+COMPACT_HEADER_BREAKPOINT\s*=\s*680;/);
   assert.match(syswinTsx, /data-syswin-overflow="true"/);
 });
 
@@ -233,7 +233,7 @@ test('All five system apps adapt to container dimensions instead of viewport med
   assert.doesNotMatch(workbenchTsx, /compact=\{isCompactLayout\}/);
   assert.match(
     artifactShellCss,
-    /@container\s+hi0-syswin\s*\(max-width:\s*560px\)\s*\{[\s\S]*?\.hi0-art-workbench-bar__title-edit/,
+    /@container\s+hi0-syswin\s*\(max-width:\s*680px\)\s*\{[\s\S]*?\.hi0-art-workbench-bar__title-edit/,
   );
 
   // Artifacts Library shrinks search fluidly and scrolls subbar tabs horizontally

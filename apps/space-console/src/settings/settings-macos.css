@@ -1767,7 +1767,7 @@
   width: 100%;
 }
 
-@media (max-width: 520px) {
+@container hi0-syswin (max-width: 520px) {
   .hi0-macset__proxy-auth-grid {
     grid-template-columns: minmax(0, 1fr);
   }

@@ -50,7 +50,7 @@ export function useSystemWindowWidth(): number | null {
   return useContext(SystemWindowWidthContext);
 }
 
-const COMPACT_HEADER_BREAKPOINT = 560;
+export const COMPACT_HEADER_BREAKPOINT = 680;
 
 export interface SystemWindowHeaderAction {
   id: string;
@@ -88,7 +88,7 @@ export interface SystemWindowProps {
   headerLeading?: ReactNode;
   /** Optional app-specific toolbar actions placed to the left of window controls. */
   headerActions?: ReactNode;
-  /** Optional secondary toolbar actions that collapse into a compact overflow menu below 560px. */
+  /** Optional secondary toolbar actions that collapse into a compact overflow menu below 680px. */
   headerSecondaryActions?: readonly SystemWindowHeaderAction[];
   /** Optional center content inside the titlebar. */
   headerCenter?: ReactNode;

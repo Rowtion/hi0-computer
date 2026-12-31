@@ -149,7 +149,7 @@
 }
 
 .hi0-syswin__overflow-menu {
-  z-index: var(--z-popover, 4500);
+  z-index: var(--z-overlay-popover-portal, 6100);
   min-width: 176px;
   padding: 4px;
   border-radius: var(--radius-md);
@@ -196,7 +196,7 @@
   flex-shrink: 0;
 }
 
-@container hi0-syswin (max-width: 560px) {
+@container hi0-syswin (max-width: 680px) {
   .hi0-syswin__bar {
     padding: 0 8px 0 10px;
     gap: 6px;
@@ -211,7 +211,7 @@
   }
 }
 
-@container hi0-syswin (max-width: 480px) {
+@container hi0-syswin (max-width: 660px) {
   .hi0-syswin__center {
     display: none;
   }

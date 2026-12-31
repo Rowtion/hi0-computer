@@ -2,6 +2,7 @@ import { AlertCircle, FileX2, Layers, Loader2, MonitorPlay, RefreshCw } from 'lu
 import { useCallback, useEffect, useId, useRef, useState, type RefObject } from 'react';
 import {
   canSystemWindowHandleEscape,
+  COMPACT_HEADER_BREAKPOINT,
   SystemWindow,
   useSystemWindowWidth,
 } from '../components/SystemWindow';
@@ -68,7 +69,7 @@ export interface ArtifactWorkbenchOverlayProps {
  */
 function WorkbenchToolbarActions(props: Omit<ArtifactToolbarExtrasProps, 'compact'>) {
   const windowWidth = useSystemWindowWidth();
-  const compact = windowWidth !== null && windowWidth < 560;
+  const compact = windowWidth !== null && windowWidth < COMPACT_HEADER_BREAKPOINT;
   return <ArtifactToolbarExtras {...props} compact={compact} />;
 }
 
