@@ -5,6 +5,7 @@ import { ChromeButton } from '../ui/a11y-primitives';
 export interface ShellWindowChromeProps {
   showDragStrip?: boolean;
   windowsShell?: boolean;
+  darkSurface?: boolean;
 }
 
 /**
@@ -15,6 +16,7 @@ export interface ShellWindowChromeProps {
 export function ShellWindowChrome({
   showDragStrip = true,
   windowsShell = isWindowsDesktopShell(),
+  darkSurface = false,
 }: ShellWindowChromeProps) {
   const captionControls = [
     {
@@ -98,6 +100,7 @@ export function ShellWindowChrome({
       {windowsShell ? (
         <div
           className="hi0-shell-win-controls"
+          data-hi0-theme={darkSurface ? 'dark' : undefined}
           role="group"
           aria-label={t('desktop.window.controlsAria')}
         >

@@ -185,6 +185,29 @@ test('ShellWindowChrome exposes a keyboard-focusable host window zoom button whe
     ),
   );
   assert.match(winHtml, /class="hi0-shell-win-controls"/);
+  assert.doesNotMatch(winHtml, /data-hi0-theme=/);
+
+  const winAbyssHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(ShellWindowChrome, {
+        showDragStrip: true,
+        windowsShell: true,
+        darkSurface: true,
+      }),
+    ),
+  );
+  assert.match(
+    winAbyssHtml,
+    /<div[^>]*class="hi0-shell-win-controls"[^>]*data-hi0-theme="dark"/,
+  );
+
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  assert.match(
+    appSrc,
+    /<ShellWindowChrome[\s\S]*?darkSurface=\{voiceBootstrapPhase === 'abyss' \|\| voiceBootstrapPhase === 'revealing'\}/,
+  );
 });
 
 test('MacScrollArea applies tabIndex={0} and optional region aria-label to OverlayScrollbars viewport', () => {

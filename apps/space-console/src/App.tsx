@@ -5178,6 +5178,7 @@ export function App() {
       <ShellWindowChrome
         windowsShell={windowsShell}
         showDragStrip={!fullscreenWindow && !setupModalOpen}
+        darkSurface={voiceBootstrapPhase === 'abyss' || voiceBootstrapPhase === 'revealing'}
       />
 
       {floatingNeedsYouVisible ? (
