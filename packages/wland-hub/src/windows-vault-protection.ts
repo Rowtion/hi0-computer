@@ -66,6 +66,7 @@ let cachedDefaultUserSid: string | null = null;
 let cachedDefaultUserSidPromise: Promise<string> | null = null;
 const hardenedDefaultVaultDirs = new Set<string>();
 const hardenedRuntimeVaultDirs = new WeakMap<WindowsVaultProtectionRuntime, Set<string>>();
+const inFlightMasterKeyLoads = new Map<string, Promise<Buffer>>();
 
 function isDefaultCacheableRuntime(runtime?: WindowsVaultProtectionRuntime): boolean {
   return !runtime?.execFileSync && !runtime?.execFile && !runtime?.env;
@@ -257,12 +258,13 @@ export async function resolveCurrentWindowsUserSidAsync(
   );
 
   if (useCache) {
-    cachedDefaultUserSidPromise = lookup.finally(() => {
-      if (cachedDefaultUserSidPromise === lookup) {
+    const tracked = lookup.finally(() => {
+      if (cachedDefaultUserSidPromise === tracked) {
         cachedDefaultUserSidPromise = null;
       }
     });
-    return cachedDefaultUserSidPromise;
+    cachedDefaultUserSidPromise = tracked;
+    return tracked;
   }
 
   return lookup;
@@ -842,45 +844,56 @@ export function loadOrCreateProtectedMasterKey(
 export async function loadOrCreateProtectedMasterKeyAsync(
   options: LoadOrCreateProtectedMasterKeyOptions,
 ): Promise<Buffer> {
-  const { vaultDir, masterKeyPath, legacyEncoding, runtime } = options;
-  const platform = resolvePlatform(runtime);
+  const keyPathKey = resolve(options.masterKeyPath);
+  const existing = inFlightMasterKeyLoads.get(keyPathKey);
+  if (existing) return Buffer.from(await existing);
 
-  await mkdir(vaultDir, { recursive: true, mode: 0o700 });
-  await hardenVaultDirectoryAsync(vaultDir, runtime);
+  const load = async (): Promise<Buffer> => {
+    const { vaultDir, masterKeyPath, legacyEncoding, runtime } = options;
+    const platform = resolvePlatform(runtime);
+    await mkdir(vaultDir, { recursive: true, mode: 0o700 });
+    await hardenVaultDirectoryAsync(vaultDir, runtime);
 
-  if (existsSync(masterKeyPath)) {
+    const loadExisting = async (): Promise<Buffer> => {
+      await hardenVaultFileAsync(masterKeyPath, runtime);
+      const raw = (await readFile(masterKeyPath, 'utf8')).trim();
+      if (isDpapiSealedMasterKey(raw)) {
+        const ciphertext = parseDpapiCiphertextOrThrow(raw, platform);
+        return assertUnsealedMasterKeyLength(
+          await unprotectWithWindowsDpapiAsync(ciphertext, runtime),
+        );
+      }
+      const legacyKey = decodeLegacyMasterKey(raw, legacyEncoding);
+      if (!legacyKey) throw createInvalidMasterKeyError(masterKeyPath, legacyEncoding);
+      if (platform === 'win32') {
+        const sealedContent = await formatDpapiSealedMasterKeyAsync(legacyKey, runtime);
+        await writeAtomicSecureAsync(masterKeyPath, sealedContent, runtime);
+      }
+      return legacyKey;
+    };
+
+    if (existsSync(masterKeyPath)) return loadExisting();
+
+    const fresh = randomBytes(32);
+    const content =
+      platform === 'win32'
+        ? await formatDpapiSealedMasterKeyAsync(fresh, runtime)
+        : formatLegacyMasterKey(fresh, legacyEncoding);
+    try {
+      await writeFile(masterKeyPath, content, { flag: 'wx', mode: 0o600 });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | undefined)?.code === 'EEXIST') return loadExisting();
+      throw err;
+    }
     await hardenVaultFileAsync(masterKeyPath, runtime);
-    const raw = (await readFile(masterKeyPath, 'utf8')).trim();
-
-    if (isDpapiSealedMasterKey(raw)) {
-      const ciphertext = parseDpapiCiphertextOrThrow(raw, platform);
-      const unsealed = await unprotectWithWindowsDpapiAsync(ciphertext, runtime);
-      return assertUnsealedMasterKeyLength(unsealed);
-    }
-
-    const legacyKey = decodeLegacyMasterKey(raw, legacyEncoding);
-    if (!legacyKey) {
-      throw createInvalidMasterKeyError(masterKeyPath, legacyEncoding);
-    }
-    if (platform === 'win32') {
-      // Migrate legacy plaintext master key in place to DPAPI-sealed format atomically.
-      const sealedContent = await formatDpapiSealedMasterKeyAsync(legacyKey, runtime);
-      await writeAtomicSecureAsync(masterKeyPath, sealedContent, runtime);
-    }
-    return legacyKey;
-  }
-
-  const fresh = randomBytes(32);
-  if (platform === 'win32') {
-    const sealedContent = await formatDpapiSealedMasterKeyAsync(fresh, runtime);
-    await writeAtomicSecureAsync(masterKeyPath, sealedContent, runtime);
     return fresh;
-  }
+  };
 
-  await writeAtomicSecureAsync(
-    masterKeyPath,
-    formatLegacyMasterKey(fresh, legacyEncoding),
-    runtime,
-  );
-  return fresh;
+  const tracked = load().finally(() => {
+    if (inFlightMasterKeyLoads.get(keyPathKey) === tracked) {
+      inFlightMasterKeyLoads.delete(keyPathKey);
+    }
+  });
+  inFlightMasterKeyLoads.set(keyPathKey, tracked);
+  return Buffer.from(await tracked);
 }

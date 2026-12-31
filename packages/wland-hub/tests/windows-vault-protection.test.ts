@@ -1201,3 +1201,184 @@ test('HostConnectorVault defers directory hardening, key creation, and disk load
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('resolveCurrentWindowsUserSidAsync clears rejected default cache promise so subsequent lookups retry', async () => {
+  const prevSystemRoot = process.env.SystemRoot;
+  const prevWindir = process.env.WINDIR;
+  const root = mkdtempSync(join(tmpdir(), 'hi0-win-sid-retry-'));
+  const missingFirst = join(root, 'missing-first');
+  const missingSecond = join(root, 'missing-second');
+
+  try {
+    process.env.SystemRoot = missingFirst;
+    delete process.env.WINDIR;
+
+    let firstErr: unknown;
+    await assert.rejects(
+      () => resolveCurrentWindowsUserSidAsync(),
+      (err: unknown) => {
+        firstErr = err;
+        return err instanceof Error;
+      },
+    );
+
+    process.env.SystemRoot = missingSecond;
+    let secondErr: unknown;
+    await assert.rejects(
+      () => resolveCurrentWindowsUserSidAsync(),
+      (err: unknown) => {
+        secondErr = err;
+        return err instanceof Error;
+      },
+    );
+
+    assert.notEqual(
+      secondErr,
+      firstErr,
+      'rejected SID lookup must not remain poisoned in cachedDefaultUserSidPromise',
+    );
+    const secondPath = String(
+      (secondErr as { path?: unknown; message?: unknown })?.path ?? (secondErr as Error).message,
+    );
+    assert.ok(
+      secondPath.includes('missing-second'),
+      `expected retry lookup to target updated SystemRoot, got: ${secondPath}`,
+    );
+  } finally {
+    if (prevSystemRoot === undefined) {
+      delete process.env.SystemRoot;
+    } else {
+      process.env.SystemRoot = prevSystemRoot;
+    }
+    if (prevWindir === undefined) {
+      delete process.env.WINDIR;
+    } else {
+      process.env.WINDIR = prevWindir;
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('loadOrCreateProtectedMasterKeyAsync coalesces concurrent first-run callers onto one key and returns isolated Buffers', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-win-concurrent-key-'));
+  const vaultDir = join(root, 'vault');
+  const keyPath = join(vaultDir, 'provider-secrets.master.key');
+  const sim = createSimulatedWin32Runtime({
+    useSubprocessDpapi: true,
+    forbidSyncExec: true,
+  });
+
+  try {
+    const [keyA, keyB, keyC] = await Promise.all([
+      loadOrCreateProtectedMasterKeyAsync({
+        vaultDir,
+        masterKeyPath: keyPath,
+        legacyEncoding: 'base64',
+        runtime: sim.runtime,
+      }),
+      loadOrCreateProtectedMasterKeyAsync({
+        vaultDir,
+        masterKeyPath: keyPath,
+        legacyEncoding: 'base64',
+        runtime: sim.runtime,
+      }),
+      loadOrCreateProtectedMasterKeyAsync({
+        vaultDir,
+        masterKeyPath: join(vaultDir, '.', 'provider-secrets.master.key'),
+        legacyEncoding: 'base64',
+        runtime: sim.runtime,
+      }),
+    ]);
+
+    assert.equal(keyA.length, 32);
+    assert.deepEqual(keyA, keyB);
+    assert.deepEqual(keyA, keyC);
+    assert.notEqual(keyA, keyB, 'each caller must receive its own Buffer copy');
+    assert.notEqual(keyA, keyC, 'each caller must receive its own Buffer copy');
+    assert.equal(sim.powershellCalls.length, 1);
+
+    const dirAclIdx = sim.icaclsCalls.findIndex((c) => c.args[0] === vaultDir);
+    const fileAclIdx = sim.icaclsCalls.findIndex((c) => c.args[0] === keyPath);
+    assert.ok(dirAclIdx >= 0, 'expected directory ACL hardening');
+    assert.ok(fileAclIdx > dirAclIdx, 'expected file ACL hardening after directory ACL hardening');
+
+    const expectedSnapshot = Buffer.from(keyA);
+    keyA.fill(0);
+    assert.deepEqual(keyB, expectedSnapshot);
+    assert.deepEqual(keyC, expectedSnapshot);
+
+    const reloaded = await loadOrCreateProtectedMasterKeyAsync({
+      vaultDir,
+      masterKeyPath: keyPath,
+      legacyEncoding: 'base64',
+      runtime: sim.runtime,
+    });
+    assert.deepEqual(reloaded, expectedSnapshot);
+    assert.equal(sim.syncCalls.length, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('loadOrCreateProtectedMasterKeyAsync converges on EEXIST winning key and fails closed on invalid winning key', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-win-eexist-key-'));
+
+  try {
+    // 1. Another process creates a valid DPAPI-sealed key before exclusive write completes
+    const validDir = join(root, 'valid');
+    const validKeyPath = join(validDir, 'master.key');
+    const dpapi = makeFakeDpapiTransform('eexist-user');
+    const winningKey = randomBytes(32);
+    const winningContent = `${DPAPI_SEALED_KEY_PREFIX}${dpapi.protect(winningKey).toString('base64')}\n`;
+    const baseValidSim = createSimulatedWin32Runtime({ forbidSyncExec: true });
+    let injectedWinner = false;
+    const racingValidRuntime: WindowsVaultProtectionRuntime = {
+      ...baseValidSim.runtime,
+      dpapiProtect: (plaintext: Buffer) => {
+        if (!injectedWinner) {
+          injectedWinner = true;
+          writeFileSync(validKeyPath, winningContent, { mode: 0o600 });
+        }
+        return dpapi.protect(plaintext);
+      },
+      dpapiUnprotect: (ciphertext: Buffer) => dpapi.unprotect(ciphertext),
+    };
+
+    const resolvedKey = await loadOrCreateProtectedMasterKeyAsync({
+      vaultDir: validDir,
+      masterKeyPath: validKeyPath,
+      legacyEncoding: 'base64',
+      runtime: racingValidRuntime,
+    });
+    assert.deepEqual(resolvedKey, winningKey);
+    assert.equal(readFileSync(validKeyPath, 'utf8'), winningContent);
+
+    // 2. Another process writes an invalid key before exclusive write -> fail closed with invalid-master-key
+    const invalidDir = join(root, 'invalid');
+    const invalidKeyPath = join(invalidDir, 'master.key');
+    const baseInvalidSim = createSimulatedWin32Runtime({ forbidSyncExec: true });
+    const racingInvalidRuntime: WindowsVaultProtectionRuntime = {
+      ...baseInvalidSim.runtime,
+      dpapiProtect: (plaintext: Buffer) => {
+        writeFileSync(invalidKeyPath, 'corrupt-winning-key', { mode: 0o600 });
+        return dpapi.protect(plaintext);
+      },
+      dpapiUnprotect: (ciphertext: Buffer) => dpapi.unprotect(ciphertext),
+    };
+
+    await assert.rejects(
+      () =>
+        loadOrCreateProtectedMasterKeyAsync({
+          vaultDir: invalidDir,
+          masterKeyPath: invalidKeyPath,
+          legacyEncoding: 'base64',
+          runtime: racingInvalidRuntime,
+        }),
+      (err: unknown) =>
+        err instanceof WindowsVaultProtectionError && err.operation === 'invalid-master-key',
+    );
+    assert.equal(readFileSync(invalidKeyPath, 'utf8'), 'corrupt-winning-key');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
