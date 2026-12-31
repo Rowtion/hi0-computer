@@ -134,12 +134,12 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
     return result;
   }
 
-  buildContainerRunArgs(imageOverride?: string): string[] {
+  buildContainerRunArgs(imageOverride?: string, containerNameOverride?: string): string[] {
     const args = [
       'run',
       '-d',
       '--name',
-      this.vmName,
+      containerNameOverride ?? this.getActiveContainerName(),
       '--cap-add',
       'NET_ADMIN',
       '--cpus',

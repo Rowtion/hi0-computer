@@ -115,6 +115,12 @@ import {
 } from './host-mcp.js';
 import { shutdownJpegWorker } from './image-codec.js';
 import {
+  reconcileHubVmStatus,
+  type VmReconfigurationOptions,
+  type VmReconfigurationResult,
+  type VmReconfigurationTransaction,
+} from './vm-reconfig-tx.js';
+import {
   DEFAULT_INGRESS_TEARDOWN_WAVE_TIMEOUT_MS,
   DEFAULT_PERSISTENCE_TEARDOWN_WAVE_TIMEOUT_MS,
   DEFAULT_SUBSYSTEM_TEARDOWN_WAVE_TIMEOUT_MS,
@@ -401,10 +407,14 @@ interface DesktopWindowSummary {
 }
 
 export type VmController = McpVmController & {
-  setWorkspaceDir?: (dir: string) => Promise<{ changed: boolean; recreated: boolean } | void>;
+  setWorkspaceDir?: (
+    dir: string,
+    options?: VmReconfigurationOptions,
+  ) => Promise<VmReconfigurationResult | VmReconfigurationTransaction | void>;
   setLinkedFolders?: (
     folders: readonly LinkedHostFolder[],
-  ) => Promise<{ changed: boolean; recreated: boolean } | void>;
+    options?: VmReconfigurationOptions,
+  ) => Promise<VmReconfigurationResult | VmReconfigurationTransaction | void>;
   uninstallApp?: (
     id: string,
   ) => Promise<{ ok: boolean; uninstalled?: string; apps?: GuestAppInfo[]; error?: string }>;
@@ -2036,6 +2046,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         throw err;
       } finally {
         options.bootstrap?.setVmReconfiguring?.(false);
+        await reconcileHubVmStatus(options.vm, options.bootstrap);
       }
     }
     if (result.changed) {
@@ -2102,6 +2113,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         throw err;
       } finally {
         options.bootstrap?.setVmReconfiguring?.(false);
+        await reconcileHubVmStatus(options.vm, options.bootstrap);
       }
     }
     if (changed) {

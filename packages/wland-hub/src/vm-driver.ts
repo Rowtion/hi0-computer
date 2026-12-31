@@ -33,6 +33,17 @@ import {
   type GuestArch,
   type VmRuntimeKind,
 } from './platform.js';
+import {
+  runStagedReconfiguration,
+  stageFallbackReconfiguration,
+  stageMountReconfiguration,
+  stageOciSlotSwap,
+  type OciSlotSwapContext,
+  type StagedGuestReconfiguration,
+  type VmReconfigurationOptions,
+  type VmReconfigurationResult,
+  type VmReconfigurationTransaction,
+} from './vm-reconfig-tx.js';
 export const MAX_GUEST_CLIPBOARD_TEXT_BYTES = 1024 * 1024;
 export const MAX_GUEST_CLIPBOARD_IMAGE_BYTES = 16 * 1024 * 1024;
 const PNG_SIGNATURE_BYTES = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
@@ -1854,60 +1865,68 @@ export abstract class BaseHttpGuestVmDriver {
     return this.waitForPendingSystemStarted(pending, signal);
   }
 
+  setLinkedFolders(
+    folders: readonly LinkedHostFolder[],
+    options: { staged: true },
+  ): Promise<VmReconfigurationTransaction>;
+  setLinkedFolders(
+    folders: readonly LinkedHostFolder[],
+    options?: VmReconfigurationOptions,
+  ): Promise<VmReconfigurationResult>;
   async setLinkedFolders(
     folders: readonly LinkedHostFolder[],
-  ): Promise<{ changed: boolean; recreated: boolean }> {
-    return this.runSerializedLifecycle(async () => {
-      const normalizeSig = (list: readonly LinkedHostFolder[]) =>
-        list.map((f) => `${f.mountName}:${f.hostPath}:${f.readOnly ? 'ro' : 'rw'}`).join('|');
-      const prevLinkedFolders = this.linkedFolders.map((f) => ({ ...f }));
-      const changed = normalizeSig(prevLinkedFolders) !== normalizeSig(folders);
-      this.linkedFolders = folders.map((f) => ({ ...f }));
-      if (!changed) {
-        return { changed: false, recreated: false };
-      }
-      try {
-        this.invalidateProbeCache();
-        const running = await this.isVmRunning();
-        if (running) {
-          await this.recreateGuestUnlocked();
-          return { changed: true, recreated: true };
-        }
-        await this.removeStoppedGuestUnlocked();
-        return { changed: true, recreated: false };
-      } catch (err) {
-        this.linkedFolders = prevLinkedFolders;
-        this.invalidateProbeCache();
-        throw err;
-      }
-    });
+    options?: VmReconfigurationOptions,
+  ): Promise<VmReconfigurationResult | VmReconfigurationTransaction> {
+    const sig = (list: readonly LinkedHostFolder[]) =>
+      list.map((f) => `${f.mountName}:${f.hostPath}:${f.readOnly ? 'ro' : 'rw'}`).join('|');
+    return runStagedReconfiguration(
+      (task) => this.runSerializedLifecycle(task),
+      () => {
+        const prev = this.linkedFolders.map((f) => ({ ...f }));
+        const changed = sig(prev) !== sig(folders);
+        this.linkedFolders = folders.map((f) => ({ ...f }));
+        return stageMountReconfiguration({
+          changed,
+          restoreConfig: () => {
+            this.linkedFolders = prev;
+          },
+          invalidateProbeCache: () => this.invalidateProbeCache(),
+          isVmRunning: () => this.isVmRunning(),
+          stageRecreate: (restore) => this.stageRecreateGuestUnlocked(restore),
+          removeStoppedGuest: () => this.removeStoppedGuestUnlocked(),
+        });
+      },
+      Boolean(options?.staged),
+    );
   }
 
-  async setWorkspaceDir(dir: string): Promise<{ changed: boolean; recreated: boolean }> {
-    return this.runSerializedLifecycle(async () => {
-      const prevDir = this.workspaceDir;
-      const nextDir = resolve(dir);
-      const changed = nextDir !== prevDir;
-      this.workspaceDir = nextDir;
-      try {
-        this.ensureHostDirs();
-        if (!changed) {
-          return { changed: false, recreated: false };
-        }
-        this.invalidateProbeCache();
-        const running = await this.isVmRunning();
-        if (running) {
-          await this.recreateGuestUnlocked();
-          return { changed: true, recreated: true };
-        }
-        await this.removeStoppedGuestUnlocked();
-        return { changed: true, recreated: false };
-      } catch (err) {
-        this.workspaceDir = prevDir;
-        this.invalidateProbeCache();
-        throw err;
-      }
-    });
+  setWorkspaceDir(dir: string, options: { staged: true }): Promise<VmReconfigurationTransaction>;
+  setWorkspaceDir(dir: string, options?: VmReconfigurationOptions): Promise<VmReconfigurationResult>;
+  async setWorkspaceDir(
+    dir: string,
+    options?: VmReconfigurationOptions,
+  ): Promise<VmReconfigurationResult | VmReconfigurationTransaction> {
+    const nextDir = resolve(dir);
+    return runStagedReconfiguration(
+      (task) => this.runSerializedLifecycle(task),
+      () => {
+        const prevDir = this.workspaceDir;
+        const changed = nextDir !== prevDir;
+        this.workspaceDir = nextDir;
+        return stageMountReconfiguration({
+          changed,
+          prepareHost: () => this.ensureHostDirs(),
+          restoreConfig: () => {
+            this.workspaceDir = prevDir;
+          },
+          invalidateProbeCache: () => this.invalidateProbeCache(),
+          isVmRunning: () => this.isVmRunning(),
+          stageRecreate: (restore) => this.stageRecreateGuestUnlocked(restore),
+          removeStoppedGuest: () => this.removeStoppedGuestUnlocked(),
+        });
+      },
+      Boolean(options?.staged),
+    );
   }
 
   private static parseGuestMountIds(
@@ -2373,6 +2392,25 @@ export abstract class BaseHttpGuestVmDriver {
     return this.ensureRunningUnlocked();
   }
 
+  protected async rollbackReconfigurationUnlocked(): Promise<void> {
+    try {
+      await this.recreateGuestUnlocked();
+    } catch {
+      this.invalidateStatusCache();
+      this.invalidateProbeCache();
+    }
+  }
+
+  protected stageRecreateGuestUnlocked(
+    restoreConfig: () => void,
+  ): Promise<StagedGuestReconfiguration> {
+    return stageFallbackReconfiguration(
+      () => this.recreateGuestUnlocked(),
+      restoreConfig,
+      () => this.rollbackReconfigurationUnlocked(),
+    );
+  }
+
   onStatusChange(listener: (status: VmStatus) => void): () => void {
     this.statusListeners.add(listener);
     return () => {
@@ -2513,7 +2551,7 @@ export abstract class BaseHttpGuestVmDriver {
   }
 
   private libreOfficeDefaultsApplied = false;
-  private shellPromptApplied = false;
+  protected shellPromptApplied = false;
 
   private async ensureLibreOfficeNoAlienWarning(): Promise<void> {
     if (this.libreOfficeDefaultsApplied) return;
@@ -4224,7 +4262,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
   }>;
   protected abstract listManagedSnapshotImagesUnlocked(): Promise<string[]>;
   protected abstract removeSnapshotImageUnlocked(imageRef: string): Promise<void>;
-  abstract buildContainerRunArgs(imageOverride?: string): string[];
+  abstract buildContainerRunArgs(imageOverride?: string, containerNameOverride?: string): string[];
 
   protected getActiveContainerSlotPath(): string {
     return join(this.baseDataDir, ACTIVE_CONTAINER_SLOT_FILENAME);
@@ -4911,6 +4949,59 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     }
   }
 
+  protected buildOciSlotSwapContext(): OciSlotSwapContext {
+    return {
+      localMode: this.localMode,
+      vmName: this.vmName,
+      stopCommandArgs: this.stopCommandArgs,
+      removeCommandArgs: this.removeCommandArgs,
+      getAppliedQuota: () => ({ cpus: this.appliedCpus, memory: this.appliedMemory }),
+      setAppliedQuota: (cpus, memory) => {
+        this.appliedCpus = cpus;
+        this.appliedMemory = memory;
+      },
+      getDesiredQuota: () => ({ cpus: this.cpus, memory: this.memory }),
+      invalidateForLifecycleChange: () => {
+        this.invalidateVerifiedEgressPolicy();
+        this.invalidateStatusCache();
+        this.resetShellDispatcher();
+        this.invalidateProbeCache();
+      },
+      resetShellPromptApplied: () => {
+        this.shellPromptApplied = false;
+      },
+      ensureHostDirs: () => this.ensureHostDirs(),
+      ensureSystemStarted: () => this.ensureSystemStarted(),
+      inspectContainerStateUncached: () => this.inspectContainerState({ bypassCache: true }),
+      getActiveContainerName: () => this.getActiveContainerName(),
+      setActiveContainerName: (name, opts) => this.setActiveContainerName(name, opts),
+      readPersistedFingerprint: () => this.readPersistedContainerConfigFingerprint(),
+      writePersistedFingerprint: (fp) => this.writePersistedContainerConfigFingerprint(fp),
+      clearPersistedFingerprint: () => this.clearPersistedContainerConfigFingerprint(),
+      computeFingerprint: () => this.computeContainerConfigFingerprint(),
+      invalidateContainerStateCache: () => this.invalidateContainerStateCache(),
+      invalidateStatusAndProbeCache: () => {
+        this.invalidateStatusCache();
+        this.invalidateProbeCache();
+      },
+      rotateLauncherToken: () => this.rotateLauncherToken(),
+      writeLauncherSecretFile: () => this.writeLauncherSecretFile(),
+      cleanupLauncherSecretFile: () => this.cleanupLauncherSecretFile(),
+      refreshEgressProxyEndpoint: () => this.refreshEgressProxyEndpoint(),
+      buildContainerRunArgs: (imageOverride, name) =>
+        this.buildContainerRunArgs(imageOverride, name),
+      execContainerCli: (args, timeoutMs) => this.execContainerCli(args, timeoutMs),
+      waitForGuestReadyUnlocked: () => this.waitForGuestReadyUnlocked(),
+      pruneStartupOrphansUnlocked: () => this.pruneStartupOrphansUnlocked(),
+    };
+  }
+
+  protected override stageRecreateGuestUnlocked(
+    restoreConfig: () => void,
+  ): Promise<StagedGuestReconfiguration> {
+    return stageOciSlotSwap(this.buildOciSlotSwapContext(), { restoreConfig });
+  }
+
   protected async stopAndRemoveGuestUnlocked(): Promise<void> {
     this.invalidateVerifiedEgressPolicy();
     this.invalidateStatusCache();
@@ -5317,101 +5408,20 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
       }
     }
 
-    const currentState = await this.inspectContainerState({ bypassCache: true });
-    const wasRunning = currentState.running;
-    const hadPrevContainer = currentState.exists;
-    const prevSlotName = this.getActiveContainerName();
-    const prevOverride = this.activeImageOverride;
-    const prevFingerprint = this.readPersistedContainerConfigFingerprint();
-    const token = `${Date.now()}-${randomBytes(4).toString('hex')}`;
-    const nextSlotName = `${this.vmName}-slot-${token}`;
-
-    let finalized = false;
-    const performRollback = async (): Promise<void> => {
-      if (finalized) return;
-      finalized = true;
-      this.setActiveImageOverride(prevOverride);
-      this.cleanupLauncherSecretFile();
-      this.invalidateContainerStateCache();
-      try {
-        await this.execContainerCli([...this.removeCommandArgs, nextSlotName], 15_000);
-      } catch {
-        // Best-effort removal of failed new slot container
-      }
-      this.setActiveContainerName(prevSlotName, { persist: true });
-      if (prevFingerprint) {
-        this.writePersistedContainerConfigFingerprint(prevFingerprint);
-      } else {
-        this.clearPersistedContainerConfigFingerprint();
-      }
-      this.invalidateContainerStateCache();
-      if (hadPrevContainer && wasRunning) {
-        this.rotateLauncherToken();
-        this.writeLauncherSecretFile();
-        try {
-          await this.execContainerCli(['start', prevSlotName], 60_000);
-          this.invalidateContainerStateCache();
-        } catch {
-          this.cleanupLauncherSecretFile();
-          this.invalidateProbeCache();
-        }
-      }
-    };
-
-    let createdFingerprint = '';
-    try {
-      // Stop (without committing or deleting) the previous container slot so the new slot can bind ports cleanly.
-      if (hadPrevContainer && wasRunning) {
-        try {
-          await this.execContainerCli([...this.stopCommandArgs, prevSlotName], 20_000);
-        } catch {
-          // Proceed even if previous slot was already stopped
-        }
-      }
-      this.invalidateContainerStateCache();
-      this.rotateLauncherToken();
-      this.writeLauncherSecretFile();
-      await this.refreshEgressProxyEndpoint();
-      this.activeImageOverride = imageRef;
-      createdFingerprint = this.computeContainerConfigFingerprint();
-      this.setActiveContainerName(nextSlotName, { persist: false });
-      await this.execContainerCli(this.buildContainerRunArgs(imageRef, nextSlotName), 60_000);
-      this.invalidateContainerStateCache();
-    } catch (err) {
-      await performRollback();
-      throw err;
-    }
-
-    return {
-      commitSync: () => {
-        if (finalized) return;
-        this.setActiveContainerName(nextSlotName, { persist: true });
-        this.setActiveImageOverride(imageRef);
-        this.writePersistedContainerConfigFingerprint(createdFingerprint);
+    return stageOciSlotSwap(this.buildOciSlotSwapContext(), {
+      prepareLifecycle: false,
+      waitForReady: false,
+      imageOverride: {
+        nextImageRef: imageRef,
+        prevOverride: this.activeImageOverride,
+        setRawImageOverride: (ref) => {
+          this.activeImageOverride = ref;
+        },
+        persistImageOverride: (ref) => {
+          this.setActiveImageOverride(ref);
+        },
       },
-      commit: async () => {
-        if (finalized) return;
-        finalized = true;
-        // Ensure committed state is persisted even if commit() is called directly without commitSync().
-        this.setActiveContainerName(nextSlotName, { persist: true });
-        this.setActiveImageOverride(imageRef);
-        this.writePersistedContainerConfigFingerprint(createdFingerprint);
-        if (
-          hadPrevContainer &&
-          prevSlotName !== nextSlotName &&
-          prevSlotName !== this.getActiveContainerName()
-        ) {
-          try {
-            await this.execContainerCli([...this.removeCommandArgs, prevSlotName], 15_000);
-          } catch {
-            // Best-effort removal of retired container slot
-          }
-        }
-      },
-      rollback: async () => {
-        await performRollback();
-      },
-    };
+    });
   }
 
   private collectStoppedOrphanSlots(

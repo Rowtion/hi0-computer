@@ -2320,6 +2320,21 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     await this.ensureGuestStartedUnlocked();
   }
 
+  protected override async rollbackReconfigurationUnlocked(): Promise<void> {
+    if (this.localMode) return;
+    this.invalidateVerifiedEgressPolicy();
+    this.invalidateStatusCache();
+    this.resetShellDispatcher();
+    this.invalidateProbeCache({ keepEngine: true });
+    try {
+      await this.stopAndRemoveGuestUnlocked();
+      await this.ensureRunningUnlocked();
+    } catch {
+      this.invalidateStatusCache();
+      this.invalidateProbeCache({ keepEngine: true });
+    }
+  }
+
   protected override async resetUnlocked(): Promise<VmStatus> {
     if (this.localMode) {
       throw new Error('Container reset is disabled in cloud local mode');

@@ -1217,7 +1217,10 @@ export class RuntimeBootstrapManager {
         return;
       }
     }
-    if (this.state.phase === 'ready' && (!vmStatus.vmRunning || !vmStatus.waylandReady)) {
+    if (
+      (this.state.phase === 'ready' || this.state.phase === 'starting_vm') &&
+      (!vmStatus.vmRunning || !vmStatus.waylandReady)
+    ) {
       this.patch({
         phase: 'error',
         ready: false,

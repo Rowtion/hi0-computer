@@ -34,7 +34,6 @@ import {
   resolveSafeSpacePath,
   safeOpenRegularFileNoFollow,
   safeStreamWriteSpaceUpload,
-  validateAndPrepareSpaceDir,
   type LinkedHostFolder,
   type SpaceConfigManager,
   type SpaceState,
@@ -42,6 +41,12 @@ import {
 import { normalizeSpaceRelPath, readSafeSpaceText } from '../space-fs.js';
 import { readSafeSpaceSpreadsheet } from '../spreadsheet-preview.js';
 import type { VmStatus } from '../vm-driver.js';
+import {
+  executeCoordinatedSpaceSelect,
+  type VmReconfigurationOptions,
+  type VmReconfigurationResult,
+  type VmReconfigurationTransaction,
+} from '../vm-reconfig-tx.js';
 
 const execFileAsync = promisify(execFile);
 const readAsync = promisify(read);
@@ -348,7 +353,10 @@ export function createSpaceRouteHandler(deps: {
   arbiter: InputArbiter;
   bootstrap?: RuntimeBootstrapManager;
   vm?: {
-    setWorkspaceDir?: (dir: string) => Promise<{ changed: boolean; recreated: boolean } | void>;
+    setWorkspaceDir?: (
+      dir: string,
+      options?: VmReconfigurationOptions,
+    ) => Promise<VmReconfigurationResult | VmReconfigurationTransaction | void>;
     status: () => Promise<VmStatus>;
   };
   issueFilePreviewUrl: (spaceDir: string, relPath: string) => string | null;
@@ -648,48 +656,15 @@ export function createSpaceRouteHandler(deps: {
       try {
         const body = await deps.readJsonBody(req);
         const requestedDir = typeof body.spaceDir === 'string' ? body.spaceDir : '';
-        const prevSpaceDir = currentSpaceState.spaceDir;
-        const resolved = validateAndPrepareSpaceDir(requestedDir);
-
-        let vmUpdated = false;
-        if (deps.vm?.setWorkspaceDir && prevSpaceDir !== resolved) {
-          deps.bootstrap?.setVmReconfiguring?.(true);
-          try {
-            await deps.vm.setWorkspaceDir(resolved);
-          } finally {
-            deps.bootstrap?.setVmReconfiguring?.(false);
-          }
-          vmUpdated = true;
-        }
-
-        let nextState: SpaceState;
-        if (deps.spaceConfig) {
-          const selected = deps.spaceConfig.selectSpace(resolved);
-          nextState = {
-            initialized: selected.initialized,
-            spaceDir: selected.spaceDir,
-            defaultSpaceDir: selected.defaultSpaceDir,
-            linkedFolders: selected.linkedFolders ?? [],
-          };
-        } else {
-          nextState = {
-            initialized: true,
-            spaceDir: resolved,
-            defaultSpaceDir: currentSpaceState.defaultSpaceDir || resolved,
-            linkedFolders: currentSpaceState.linkedFolders ?? [],
-          };
-        }
-
-        deps.setCurrentSpaceState(nextState);
-        await Promise.resolve(deps.onSpaceSelected(nextState.spaceDir));
-
-        if (vmUpdated && deps.vm) {
-          const latestVm = await deps.vm.status().catch(() => null);
-          if (latestVm) {
-            deps.bootstrap?.reconcileVmStatus?.(latestVm);
-          }
-        }
-
+        const nextState = await executeCoordinatedSpaceSelect({
+          requestedDir,
+          currentSpaceState,
+          spaceConfig: deps.spaceConfig,
+          setCurrentSpaceState: deps.setCurrentSpaceState,
+          onSpaceSelected: deps.onSpaceSelected,
+          vm: deps.vm,
+          bootstrap: deps.bootstrap,
+        });
         deps.sendJson(res, 200, {
           ok: true,
           initialized: true,
