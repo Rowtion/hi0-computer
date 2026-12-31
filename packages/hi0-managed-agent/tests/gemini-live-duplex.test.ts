@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer, type IncomingMessage } from 'node:http';
 import type { AddressInfo, Socket } from 'node:net';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { after, describe, it } from 'node:test';
 import type { Duplex } from 'node:stream';
 import { SETTINGS_OPEN_TARGETS } from '@hi0/protocol';
@@ -2430,17 +2431,10 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     }
   });
 
-  it('smokeTestInteractiveHtmlApp pre-warms two default workers, prefers ready workers, scales burst refill up to 6 and resets when spaced, isolates single-use workers, falls back to cold spawn when empty, and leaves zero processes after disposeSmokeTestWorkerPool', async () => {
+  it('smokeTestInteractiveHtmlApp reuses bounded persistent workers with fresh VM contexts across bursts and concurrent batches', async () => {
     const listSmokeWorkerPids = async (): Promise<number[]> => {
       const psOutput = await new Promise<string>((resolve) => {
-        execFile(
-          'ps',
-          ['-ww', '-A', '-o', 'pid=,ppid=,args='],
-          { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 },
-          (_err, stdout) => {
-            resolve(stdout ?? '');
-          },
-        );
+        execFile('ps', ['-ww', '-A', '-o', 'pid=,ppid=,args='], { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 }, (_err, stdout) => resolve(stdout ?? ''));
       });
       return psOutput
         .split(/\r?\n/)
@@ -2448,19 +2442,100 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
         .filter((trimmed) => {
           if (!trimmed) return false;
           const parts = trimmed.split(/\s+/);
-          const ppid = Number(parts[1]);
-          return ppid === process.pid && trimmed.includes('hi0-smoke-bootstrap.js');
+          return Number(parts[1]) === process.pid && trimmed.includes('hi0-smoke-bootstrap.js');
         })
         .map((trimmed) => Number(trimmed.split(/\s+/)[0]));
     };
 
-    const waitForSmokeWorkerPids = async (
-      predicate: (pids: number[]) => boolean,
-      timeoutMs = 500,
-    ): Promise<number[]> => {
+    try {
+      disposeSmokeTestWorkerPool();
+      warmSmokeTestWorkerPool();
+      await new Promise((resolve) => setTimeout(resolve, 250));
+
+      const initialPids = process.platform !== 'win32' ? await listSmokeWorkerPids() : [];
+      if (process.platform !== 'win32') {
+        assert.equal(initialPids.length, 2, `Expected 2 persistent workers, found: ${initialPids.join(', ')}`);
+      }
+
+      // 1. Mutator followed by verifier executes on the same worker PID with zero leaked state
+      const mutatorHtml = [
+        '<!DOCTYPE html><html><head><title>Mutator</title></head><body><script>',
+        'globalThis.__hi0LeakProbe = "leaked";',
+        'Object.prototype.__hi0ProtoLeak = "leaked";',
+        'localStorage.setItem("hi0_isolation_key", "leaked");',
+        'document.title = "MutatedTitle";',
+        '</script></body></html>',
+      ].join('\n');
+      const verifierHtml = [
+        '<!DOCTYPE html><html><head><title>Fresh</title></head><body><script>',
+        'if (typeof globalThis.__hi0LeakProbe !== "undefined") throw new Error("global leak");',
+        'if (typeof ({}).__hi0ProtoLeak !== "undefined") throw new Error("prototype leak");',
+        'if (localStorage.getItem("hi0_isolation_key") !== null) throw new Error("storage leak");',
+        'if (document.title !== "Fresh") throw new Error("title leak: " + document.title);',
+        '</script></body></html>',
+      ].join('\n');
+      assert.equal((await smokeTestInteractiveHtmlApp(mutatorHtml)).ok, true);
+      const verifierCheck = await smokeTestInteractiveHtmlApp(verifierHtml);
+      assert.equal(verifierCheck.ok, true, verifierCheck.error);
+      if (process.platform !== 'win32') {
+        const afterIsoPids = await listSmokeWorkerPids();
+        assert.deepEqual([...afterIsoPids].sort((a, b) => a - b), [...initialPids].sort((a, b) => a - b));
+      }
+
+      // 2. 10 back-to-back 0 ms burst calls reuse the same 2 persistent PIDs without cold-start stalls
+      const okHtml =
+        '<!DOCTYPE html><html><body><canvas id="c"></canvas><script>document.getElementById("c").getContext("2d").fillRect(0, 0, 10, 10);</script></body></html>';
+      const burstTimesMs: number[] = [];
+      for (let i = 0; i < 10; i += 1) {
+        const t0 = performance.now();
+        const res = await smokeTestInteractiveHtmlApp(okHtml);
+        burstTimesMs.push(performance.now() - t0);
+        assert.equal(res.ok, true, res.error);
+      }
+      const sortedBurst = [...burstTimesMs].sort((a, b) => a - b);
+      const medianBurstMs = sortedBurst[Math.floor(sortedBurst.length / 2)]!;
+      const maxBurstMs = sortedBurst[sortedBurst.length - 1]!;
+      assert.ok(medianBurstMs < 25, `Expected warm burst median < 25 ms, got ${medianBurstMs.toFixed(2)} ms`);
+      assert.ok(maxBurstMs < 80, `Expected warm burst max < 80 ms without cold-start spike, got ${maxBurstMs.toFixed(2)} ms`);
+      if (process.platform !== 'win32') {
+        const afterBurstPids = await listSmokeWorkerPids();
+        assert.deepEqual([...afterBurstPids].sort((a, b) => a - b), [...initialPids].sort((a, b) => a - b));
+      }
+
+      // 3. 4 and 8 concurrent calls queue behind the bounded 2-worker pool without spawning extra PIDs
+      const res4 = await Promise.all(Array.from({ length: 4 }, () => smokeTestInteractiveHtmlApp(okHtml)));
+      assert.ok(res4.every((r) => r.ok));
+      const res8 = await Promise.all(Array.from({ length: 8 }, () => smokeTestInteractiveHtmlApp(okHtml)));
+      assert.ok(res8.every((r) => r.ok));
+      if (process.platform !== 'win32') {
+        const afterConcurrentPids = await listSmokeWorkerPids();
+        assert.equal(afterConcurrentPids.length, 2, `Expected at most 2 persistent worker PIDs, found: ${afterConcurrentPids.join(', ')}`);
+        assert.deepEqual([...afterConcurrentPids].sort((a, b) => a - b), [...initialPids].sort((a, b) => a - b));
+      }
+    } finally {
+      disposeSmokeTestWorkerPool();
+    }
+  });
+
+  it('smokeTestInteractiveHtmlApp recycles workers on script error, timeout, abort, and 32-run cap, and rejects queued bursts on disposal', async () => {
+    const listSmokeWorkerPids = async (): Promise<number[]> => {
+      const psOutput = await new Promise<string>((resolve) => {
+        execFile('ps', ['-ww', '-A', '-o', 'pid=,ppid=,args='], { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 }, (_err, stdout) => resolve(stdout ?? ''));
+      });
+      return psOutput
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((trimmed) => {
+          if (!trimmed) return false;
+          const parts = trimmed.split(/\s+/);
+          return Number(parts[1]) === process.pid && trimmed.includes('hi0-smoke-bootstrap.js');
+        })
+        .map((trimmed) => Number(trimmed.split(/\s+/)[0]));
+    };
+    const waitForPids = async (pred: (pids: number[]) => boolean, timeoutMs = 600): Promise<number[]> => {
       const deadline = Date.now() + timeoutMs;
       let latest = await listSmokeWorkerPids();
-      while (!predicate(latest) && Date.now() < deadline) {
+      while (!pred(latest) && Date.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, 15));
         latest = await listSmokeWorkerPids();
       }
@@ -2468,218 +2543,109 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     };
 
     try {
+      const okHtml = '<!DOCTYPE html><html><body><div id="a"></div><script>document.getElementById("a").textContent = "ok";</script></body></html>';
+      const errHtml = '<!DOCTYPE html><html><body><script>const x = null;\nx.boom();</script></body></html>';
+      const loopHtml = '<!DOCTYPE html><html><body><script>while (true) {}</script></body></html>';
+
       disposeSmokeTestWorkerPool();
-
-      // 1. Default warmSmokeTestWorkerPool() pre-warms two standby workers and
-      //    single checkout maintains 2 workers via deferred refill while keeping 1 pre-warmed worker ready
       warmSmokeTestWorkerPool();
-      await new Promise((resolve) => setTimeout(resolve, 200));
-
-      const initialStandbyPids = process.platform !== 'win32' ? await listSmokeWorkerPids() : [];
-      if (process.platform !== 'win32') {
-        assert.equal(
-          initialStandbyPids.length,
-          2,
-          `Expected default warmSmokeTestWorkerPool() to pre-warm 2 standby workers, found: ${initialStandbyPids.join(', ')}`,
-        );
-      }
-
-      const mutatorHtml = [
-        '<!DOCTYPE html><html><head><title>Mutator</title></head><body>',
-        '<script>',
-        'globalThis.__hi0LeakProbe = "leaked";',
-        'Object.prototype.__hi0ProtoLeak = "leaked";',
-        'localStorage.setItem("hi0_isolation_key", "leaked");',
-        'document.title = "MutatedTitle";',
-        '</script></body></html>',
-      ].join('\n');
-      const mutatorCheck = await smokeTestInteractiveHtmlApp(mutatorHtml);
-      assert.equal(mutatorCheck.ok, true);
-
-      let firstRefillPids: number[] = [];
-      if (process.platform !== 'win32') {
-        const afterFirstPids = await waitForSmokeWorkerPids(
-          (pids) =>
-            pids.length === 2 &&
-            pids.filter((pid) => initialStandbyPids.includes(pid)).length === 1,
-          120,
-        );
-        assert.equal(
-          afterFirstPids.length,
-          2,
-          `Expected deferred refill to maintain 2 standby workers after first checkout, found: ${afterFirstPids.join(', ')}`,
-        );
-        const remainingInitialAfterFirst = initialStandbyPids.filter((pid) =>
-          afterFirstPids.includes(pid),
-        );
-        assert.equal(
-          remainingInitialAfterFirst.length,
-          1,
-          `Expected first checkout to consume 1 pre-warmed worker and keep 1 warm standby ready (initial: ${initialStandbyPids.join(', ')}, after first: ${afterFirstPids.join(', ')})`,
-        );
-        firstRefillPids = afterFirstPids.filter((pid) => !initialStandbyPids.includes(pid));
-        assert.equal(
-          firstRefillPids.length,
-          1,
-          `Expected 1 newly spawned refill worker after first checkout, found: ${firstRefillPids.join(', ')}`,
-        );
-      }
-
-      // 2. Back-to-back checkout within the burst window stays isolated, prefers the remaining
-      //    ready pre-warmed worker over the newly spawned refill worker, and scales pool up to 6
-      //    via staggered deferred refills
-      const verifierHtml = [
-        '<!DOCTYPE html><html><head><title>Fresh</title></head><body>',
-        '<script>',
-        'if (typeof globalThis.__hi0LeakProbe !== "undefined") throw new Error("global leak");',
-        'if (typeof ({}).__hi0ProtoLeak !== "undefined") throw new Error("prototype leak");',
-        'if (localStorage.getItem("hi0_isolation_key") !== null) throw new Error("storage leak");',
-        'if (document.title !== "Fresh") throw new Error("title leak: " + document.title);',
-        '</script></body></html>',
-      ].join('\n');
-      const verifierCheck = await smokeTestInteractiveHtmlApp(verifierHtml);
-      assert.equal(verifierCheck.ok, true, verifierCheck.error);
-
-      if (process.platform !== 'win32') {
-        const afterSecondPids = await waitForSmokeWorkerPids(
-          (pids) =>
-            pids.length === 6 &&
-            initialStandbyPids.every((pid) => !pids.includes(pid)),
-          600,
-        );
-        assert.equal(
-          afterSecondPids.length,
-          6,
-          `Expected rapid burst checkout to scale standby pool to max size 6 via staggered refills, found: ${afterSecondPids.join(', ')}`,
-        );
-        const remainingInitialAfterSecond = initialStandbyPids.filter((pid) =>
-          afterSecondPids.includes(pid),
-        );
-        assert.equal(
-          remainingInitialAfterSecond.length,
-          0,
-          `Expected back-to-back checkouts to consume both ready pre-warmed workers (initial: ${initialStandbyPids.join(', ')}, after second: ${afterSecondPids.join(', ')})`,
-        );
-        assert.equal(
-          afterSecondPids.includes(firstRefillPids[0]!),
-          true,
-          `Expected ready-first checkout to keep the newly spawned refill worker (${firstRefillPids[0]}) in standby while consuming the ready pre-warmed worker`,
-        );
-      }
-
-      // 3. Once checkout spacing exceeds the burst window, refill target resets to 2 (does not
-      //    spawn a 6th replacement worker when 5 ready standby workers remain)
       await new Promise((resolve) => setTimeout(resolve, 220));
-      const spacedCheck = await smokeTestInteractiveHtmlApp(verifierHtml);
-      assert.equal(spacedCheck.ok, true, spacedCheck.error);
+      let prevPids = process.platform !== 'win32' ? await listSmokeWorkerPids() : [];
+
+      // 1. Script error recycles the affected worker with SIGKILL and replaces it
+      const errRes = await smokeTestInteractiveHtmlApp(errHtml);
+      assert.equal(errRes.ok, false);
+      assert.match(errRes.error ?? '', /TypeError/);
+      assert.match(errRes.error ?? '', /script line 2/);
       if (process.platform !== 'win32') {
-        const afterSpacedPids = await waitForSmokeWorkerPids((pids) => pids.length === 5, 300);
-        await new Promise((resolve) => setTimeout(resolve, 60));
-        const afterSpacedSettledPids = await listSmokeWorkerPids();
-        assert.equal(
-          afterSpacedPids.length,
-          5,
-          `Expected spaced checkout after burst window to reset refill target to 2 without refilling back to 6, found: ${afterSpacedPids.join(', ')}`,
-        );
-        assert.equal(
-          afterSpacedSettledPids.length,
-          5,
-          `Expected no delayed replacement spawn after spaced checkout, found: ${afterSpacedSettledPids.join(', ')}`,
-        );
+        const afterErrPids = await waitForPids((pids) => pids.length === 2 && pids.some((p) => !prevPids.includes(p)));
+        assert.equal(afterErrPids.length, 2);
+        assert.equal(afterErrPids.filter((p) => prevPids.includes(p)).length, 1, 'Expected 1 worker recycled on script error');
+        prevPids = afterErrPids;
       }
 
-      // 4. Cold-spawn fallback when pool is empty and under concurrent burst
-      disposeSmokeTestWorkerPool();
-      const burstOkHtml =
-        '<!DOCTYPE html><html><body><canvas id="c"></canvas><script>const ctx = document.getElementById("c").getContext("2d"); ctx.fillRect(0, 0, 10, 10);</script></body></html>';
-      const burstFailHtml =
-        '<!DOCTYPE html><html><body><script>const x = null;\nx.boom();</script></body></html>';
-
-      const [r1, r2, r3] = await Promise.all([
-        smokeTestInteractiveHtmlApp(burstOkHtml),
-        smokeTestInteractiveHtmlApp(burstFailHtml),
-        smokeTestInteractiveHtmlApp(burstOkHtml),
-      ]);
-      assert.equal(r1.ok, true);
-      assert.equal(r2.ok, false);
-      assert.match(r2.error ?? '', /TypeError/);
-      assert.match(r2.error ?? '', /script line 2/);
-      assert.equal(r3.ok, true);
-
-      // 5. Zero leftover standby or exiting worker processes after disposeSmokeTestWorkerPool(),
-      //    and queued staggered refill timers are cancelled cleanly
-      warmSmokeTestWorkerPool();
-      disposeSmokeTestWorkerPool();
-      await new Promise((resolve) => setTimeout(resolve, 100));
-
+      // 2. Infinite-loop timeout recycles the affected worker with SIGKILL and replaces it
+      const timeoutRes = await smokeTestInteractiveHtmlApp(loopHtml);
+      assert.equal(timeoutRes.ok, false);
+      assert.match(timeoutRes.error ?? '', /TimeoutError|Script execution timed out/i);
       if (process.platform !== 'win32') {
-        const leftoverWorkers = await listSmokeWorkerPids();
-        assert.equal(
-          leftoverWorkers.length,
-          0,
-          `Expected zero leftover smoke-test workers after disposeSmokeTestWorkerPool(), found: ${leftoverWorkers.join(', ')}`,
-        );
+        const afterTimeoutPids = await waitForPids((pids) => pids.length === 2 && pids.some((p) => !prevPids.includes(p)));
+        assert.equal(afterTimeoutPids.length, 2);
+        assert.equal(afterTimeoutPids.filter((p) => prevPids.includes(p)).length, 1, 'Expected 1 worker recycled on timeout');
+        prevPids = afterTimeoutPids;
+      }
+
+      // 3. AbortSignal cancellation recycles the affected worker
+      const ac = new AbortController();
+      const abortTimer = setTimeout(() => ac.abort(), 60);
+      try {
+        const abortRes = await smokeTestInteractiveHtmlApp(loopHtml, { signal: ac.signal });
+        assert.equal(abortRes.ok, false);
+        assert.match(abortRes.error ?? '', /AbortError/i);
+      } finally {
+        clearTimeout(abortTimer);
+      }
+      if (process.platform !== 'win32') {
+        const afterAbortPids = await waitForPids((pids) => pids.length === 2 && pids.some((p) => !prevPids.includes(p)));
+        assert.equal(afterAbortPids.length, 2);
+        assert.equal(afterAbortPids.filter((p) => prevPids.includes(p)).length, 1, 'Expected 1 worker recycled on abort');
+        prevPids = afterAbortPids;
+      }
+
+      // 3. 32 consecutive runs recycle the reused worker PID
+      for (let i = 0; i < 32; i += 1) {
+        const res = await smokeTestInteractiveHtmlApp(okHtml);
+        assert.equal(res.ok, true, res.error);
+      }
+      if (process.platform !== 'win32') {
+        const afterCapPids = await waitForPids((pids) => pids.length === 2 && pids.some((p) => !prevPids.includes(p)));
+        assert.equal(afterCapPids.length, 2);
+        assert.equal(afterCapPids.filter((p) => prevPids.includes(p)).length, 1, 'Expected worker recycled after 32 runs');
+      }
+
+      // 4. Disposing during an active burst rejects active & queued callers with AbortError and leaves 0 processes
+      const burstPromises = Array.from({ length: 4 }, () => smokeTestInteractiveHtmlApp(loopHtml));
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      disposeSmokeTestWorkerPool();
+      const burstResults = await Promise.all(burstPromises);
+      for (const r of burstResults) {
+        assert.equal(r.ok, false);
+        assert.match(r.error ?? '', /AbortError/i);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      if (process.platform !== 'win32') {
+        const leftover = await listSmokeWorkerPids();
+        assert.equal(leftover.length, 0, `Expected zero leftover smoke workers after disposal, found: ${leftover.join(', ')}`);
       }
     } finally {
       disposeSmokeTestWorkerPool();
     }
   });
 
-  it('smokeTestInteractiveHtmlApp defers burst refills without blocking checkout, resolves on stdout frame, and cancels pending refill timers and exiting workers on disposal', async () => {
-    const listSmokeWorkerPids = async (): Promise<number[]> => {
-      const psOutput = await new Promise<string>((resolve) => {
-        execFile(
-          'ps',
-          ['-ww', '-A', '-o', 'pid=,ppid=,args='],
-          { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 },
-          (_err, stdout) => {
-            resolve(stdout ?? '');
-          },
-        );
-      });
-      return psOutput
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter((trimmed) => {
-          if (!trimmed) return false;
-          const parts = trimmed.split(/\s+/);
-          const ppid = Number(parts[1]);
-          return ppid === process.pid && trimmed.includes('hi0-smoke-bootstrap.js');
-        })
-        .map((trimmed) => Number(trimmed.split(/\s+/)[0]));
-    };
-
+  it('keeps main-thread event-loop delay below 5 ms during warmSmokeTestWorkerPool and smokeTestInteractiveHtmlApp runs', async () => {
+    const okHtml = '<!DOCTYPE html><html><body><canvas id="c"></canvas><script>document.getElementById("c").getContext("2d").fillRect(0, 0, 10, 10);</script></body></html>';
+    const syncCallMs: number[] = [], p50DelaysMs: number[] = [];
     try {
       disposeSmokeTestWorkerPool();
       warmSmokeTestWorkerPool();
-      await new Promise((resolve) => setTimeout(resolve, 200));
-
-      const okHtml =
-        '<!DOCTYPE html><html><body><div id="app"></div><script>document.getElementById("app").textContent = "ready";</script></body></html>';
-      const errHtml =
-        '<!DOCTYPE html><html><body><script>throw new RangeError("frame-delimited error");</script></body></html>';
-
-      // Two back-to-back checkouts trigger burst refill (target 6) asynchronously.
-      // Calling disposeSmokeTestWorkerPool() immediately must cancel queued staggered refill
-      // timers and terminate any exiting workers so zero workers spawn or linger afterwards.
-      const res1 = await smokeTestInteractiveHtmlApp(okHtml);
-      assert.equal(res1.ok, true, res1.error);
-      const res2 = await smokeTestInteractiveHtmlApp(errHtml);
-      assert.equal(res2.ok, false);
-      assert.match(res2.error ?? '', /RangeError: frame-delimited error/);
-
-      // Immediately dispose right after burst checkout before staggered refills finish
-      disposeSmokeTestWorkerPool();
-
-      // Wait longer than the full staggered refill window (5 * 15ms = 75ms) to confirm no late spawns
-      await new Promise((resolve) => setTimeout(resolve, 160));
-      if (process.platform !== 'win32') {
-        const leftover = await listSmokeWorkerPids();
-        assert.equal(
-          leftover.length,
-          0,
-          `Expected disposeSmokeTestWorkerPool() right after burst checkout to cancel refill timers and kill exiting workers, found: ${leftover.join(', ')}`,
-        );
+      assert.equal((await smokeTestInteractiveHtmlApp(okHtml)).ok, true);
+      for (let i = 0; i < 3; i += 1) {
+        const monitor = process.platform !== 'win32' ? monitorEventLoopDelay({ resolution: 1 }) : null;
+        monitor?.enable();
+        const t0 = performance.now();
+        warmSmokeTestWorkerPool(4);
+        const runPromise = smokeTestInteractiveHtmlApp(okHtml);
+        syncCallMs.push(performance.now() - t0);
+        const res = await runPromise;
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        monitor?.disable();
+        assert.equal(res.ok, true, res.error);
+        if (monitor) p50DelaysMs.push(monitor.percentile(50) / 1e6);
+      }
+      const medianSyncMs = [...syncCallMs].sort((a, b) => a - b)[1]!;
+      assert.ok(medianSyncMs < 5, `Expected median sync call duration < 5 ms, got ${medianSyncMs.toFixed(2)} ms`);
+      if (p50DelaysMs.length > 0) {
+        assert.ok([...p50DelaysMs].sort((a, b) => a - b)[1]! < 5, `Expected median p50 event-loop delay < 5 ms`);
       }
     } finally {
       disposeSmokeTestWorkerPool();
