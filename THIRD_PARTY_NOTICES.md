@@ -26,7 +26,10 @@ Hi0 runs GUI and CLI applications inside an isolated Linux container built on of
 The container image contains unmodified upstream packages from Debian Trixie (`main`), including but not limited to:
 - **Chromium** — BSD-3-Clause and third-party open-source licenses
 - **Foot** — MIT License
-- **GNU/Linux & GNOME/Desktop components** (`nautilus`, `eog`, `gnome-text-editor`, `papers`, `file-roller`, `wl-clipboard`, `iptables`, `iproute2`, `procps`, `dbus`, `at-spi2-core`, `xdg-desktop-portal`, `xdg-desktop-portal-gtk`, `adwaita-icon-theme`, `xwayland-satellite`) — GPL-2.0 / GPL-3.0 / LGPL-2.1 / LGPL-3.0 / MPL-2.0 / CC-BY-SA-3.0
+- **GNU/Linux & GNOME/Desktop components** (`nautilus`, `thunar`, `eog`, `gnome-text-editor`, `papers`, `file-roller`, `wl-clipboard`, `iptables`, `iproute2`, `procps`, `dbus`, `at-spi2-core`, `xdg-desktop-portal`, `xdg-desktop-portal-gtk`, `adwaita-icon-theme`, `papirus-icon-theme`, `bibata-cursor-theme`, `xwayland-satellite`) — GPL-2.0 / GPL-3.0 / LGPL-2.1 / LGPL-3.0 / MPL-2.0 / CC-BY-SA-3.0
+- **Gruvbox Plus Icon Pack (`v6.7.0`, `Gruvbox-Plus-Dark`)** — GPL-3.0 (https://github.com/SylEleuth/gruvbox-plus-icon-pack)
+- **Colloid GTK Theme (`2026-08-08`, `Colloid-Dark-Compact` & `Colloid-Dark-Compact-Gruvbox`)** — GPL-3.0 (https://github.com/vinceliuice/Colloid-gtk-theme)
+- **Starship Shell Prompt** — ISC License (https://github.com/starship/starship)
 - **Python 3** — Python Software Foundation License v2 (PSF-2.0)
 - **Container Fonts** (`fonts-inter`, `fonts-jetbrains-mono`, `fonts-noto-cjk`, `fonts-noto-color-emoji`, `fonts-dejavu-core`) — SIL OFL 1.1 / Apache-2.0 / Bitstream Vera License
 

@@ -1,4 +1,4 @@
-"""Light (Cloud) / Dark (Abyss) theme synchronization for Foot PTY and user GTK3/GTK4 configs."""
+"""Light / Dark & custom desktop theme synchronization for Foot PTY and GTK3/GTK4 configs."""
 
 from __future__ import annotations
 
@@ -13,16 +13,72 @@ LOCAL_THEMES_DIR = os.path.join(
 )
 DEFAULT_CURSOR_THEME = "Bibata-Modern-Classic"
 DEFAULT_CURSOR_SIZE = "24"
+DEFAULT_DARK_GTK_THEME = "Colloid-Dark-Compact-Gruvbox"
+FALLBACK_DARK_GTK_THEME = "Colloid-Dark-Compact"
+DEFAULT_DARK_ICON_THEME = "Gruvbox-Plus-Dark"
+FALLBACK_DARK_ICON_THEME = "Papirus-Dark"
+DEFAULT_LIGHT_ICON_THEME = "Papirus"
+
+_SAFE_THEME_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_HEX6_RE = re.compile(r"^#?([0-9a-fA-F]{6})$")
+_ALLOWED_FOOT_KEYS = frozenset(
+    {
+        "foreground",
+        "background",
+        "cursor",
+        "selection-background",
+        "selection-foreground",
+        *(f"regular{i}" for i in range(8)),
+        *(f"bright{i}" for i in range(8)),
+    }
+)
 
 
-def _resolve_gtk_icon_theme(prefer_dark: bool) -> str:
-    preferred = "Papirus-Dark" if prefer_dark else "Papirus"
-    if os.path.isdir(os.path.join("/usr/share/icons", preferred)):
-        return preferred
+def _sanitize_theme_name(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    val = str(raw).strip()
+    if not val or ".." in val or not _SAFE_THEME_NAME_RE.match(val):
+        return None
+    return val
+
+
+def _resolve_gtk_icon_theme(prefer_dark: bool, requested: str | None = None) -> str:
+    clean = _sanitize_theme_name(requested)
+    if clean and os.path.isdir(os.path.join("/usr/share/icons", clean)):
+        return clean
+    candidates = (
+        (DEFAULT_DARK_ICON_THEME, FALLBACK_DARK_ICON_THEME)
+        if prefer_dark
+        else (DEFAULT_LIGHT_ICON_THEME,)
+    )
+    for cand in candidates:
+        if os.path.isdir(os.path.join("/usr/share/icons", cand)):
+            return cand
     return "hicolor"
 
 
-def _update_gtk_ini_dark(path: str, prefer_dark: bool) -> None:
+def _resolve_gtk_theme_name(
+    prefer_dark: bool, requested: str | None = None
+) -> str | None:
+    clean = _sanitize_theme_name(requested)
+    if clean and os.path.isdir(os.path.join("/usr/share/themes", clean)):
+        return clean
+    if prefer_dark:
+        for cand in (DEFAULT_DARK_GTK_THEME, FALLBACK_DARK_GTK_THEME):
+            if os.path.isdir(os.path.join("/usr/share/themes", cand)):
+                return cand
+    return None
+
+
+def _update_gtk_ini_dark(
+    path: str,
+    prefer_dark: bool,
+    *,
+    icon_theme: str | None = None,
+    gtk_theme: str | None = None,
+    include_gtk_theme: bool = False,
+) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     lines: list[str] = []
     if os.path.isfile(path):
@@ -34,9 +90,13 @@ def _update_gtk_ini_dark(path: str, prefer_dark: bool) -> None:
     if not any(line.strip().lower() == "[settings]" for line in lines):
         lines.insert(0, "[Settings]")
     val = "1" if prefer_dark else "0"
-    icon_theme = _resolve_gtk_icon_theme(prefer_dark)
+    resolved_icon_theme = _resolve_gtk_icon_theme(prefer_dark, icon_theme)
+    resolved_gtk_theme = (
+        _resolve_gtk_theme_name(prefer_dark, gtk_theme) if include_gtk_theme else None
+    )
     replaced_dark = False
     replaced_icon = False
+    replaced_gtk_theme = False
     replaced_cursor = False
     replaced_cursor_size = False
     replaced_animations = False
@@ -49,9 +109,13 @@ def _update_gtk_ini_dark(path: str, prefer_dark: bool) -> None:
             if not replaced_dark:
                 out_lines.append(f"gtk-application-prefer-dark-theme={val}")
                 replaced_dark = True
+        elif key == "gtk-theme-name" and include_gtk_theme and resolved_gtk_theme:
+            if not replaced_gtk_theme:
+                out_lines.append(f"gtk-theme-name={resolved_gtk_theme}")
+                replaced_gtk_theme = True
         elif key == "gtk-icon-theme-name":
             if not replaced_icon:
-                out_lines.append(f"gtk-icon-theme-name={icon_theme}")
+                out_lines.append(f"gtk-icon-theme-name={resolved_icon_theme}")
                 replaced_icon = True
         elif key == "gtk-cursor-theme-name":
             if not replaced_cursor:
@@ -75,8 +139,10 @@ def _update_gtk_ini_dark(path: str, prefer_dark: bool) -> None:
             out_lines.append(line)
     if not replaced_dark:
         out_lines.append(f"gtk-application-prefer-dark-theme={val}")
+    if include_gtk_theme and resolved_gtk_theme and not replaced_gtk_theme:
+        out_lines.append(f"gtk-theme-name={resolved_gtk_theme}")
     if not replaced_icon:
-        out_lines.append(f"gtk-icon-theme-name={icon_theme}")
+        out_lines.append(f"gtk-icon-theme-name={resolved_icon_theme}")
     if not replaced_cursor:
         out_lines.append(f"gtk-cursor-theme-name={DEFAULT_CURSOR_THEME}")
     if not replaced_cursor_size:
@@ -118,8 +184,109 @@ def _copy_theme_asset(src_name: str, targets: list[str], updated: list[str]) -> 
             pass
 
 
-def _parse_foot_osc_palette(mode: str, home_dir: str) -> bytes:
-    """Build XTerm OSC 4/10/11/12/17/19 escape sequences from SSOT foot-{mode}.ini for live PTY switching."""
+def _sanitize_foot_palette(
+    raw_palette: dict[str, str] | None,
+) -> dict[str, str]:
+    if not isinstance(raw_palette, dict):
+        return {}
+    clean: dict[str, str] = {}
+    for raw_key, raw_val in raw_palette.items():
+        key = str(raw_key).strip().lower()
+        if key not in _ALLOWED_FOOT_KEYS:
+            continue
+        m = _HEX6_RE.match(str(raw_val).strip())
+        if m:
+            clean[key] = m.group(1).lower()
+    return clean
+
+
+def _patch_foot_ini_palette(foot_ini_path: str, palette: dict[str, str]) -> bool:
+    if not palette or not os.path.isfile(foot_ini_path):
+        return False
+    try:
+        with open(foot_ini_path, encoding="utf-8", errors="ignore") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return False
+
+    section = ""
+    out: list[str] = []
+    seen_color_keys: set[str] = set()
+    color_items = {k: v for k, v in palette.items() if k != "cursor"}
+    cursor_hex = palette.get("cursor")
+    fg_hex = palette.get("foreground") or palette.get("background")
+    has_colors_section = False
+
+    def flush_missing_colors() -> None:
+        for k, v in color_items.items():
+            if k not in seen_color_keys:
+                out.append(f"{k}={v}")
+                seen_color_keys.add(k)
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if section == "colors":
+                flush_missing_colors()
+            section = stripped[1:-1].strip().lower()
+            if section == "colors":
+                has_colors_section = True
+            out.append(line)
+            continue
+        if "=" in stripped and not stripped.startswith("#"):
+            key = stripped.split("=", 1)[0].strip().lower()
+            if section == "colors" and key in color_items:
+                out.append(f"{key}={color_items[key]}")
+                seen_color_keys.add(key)
+                continue
+            if section == "cursor" and key == "color" and cursor_hex:
+                bg_part = palette.get("background") or fg_hex or "1d2021"
+                out.append(f"color={bg_part} {cursor_hex}")
+                continue
+        out.append(line)
+
+    if section == "colors":
+        flush_missing_colors()
+    if not has_colors_section and color_items:
+        out.append("[colors]")
+        flush_missing_colors()
+
+    try:
+        with open(foot_ini_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(out) + "\n")
+        return True
+    except OSError:
+        return False
+
+
+def _build_osc_from_palette(colors: dict[str, str], cursor_bg: str = "") -> bytes:
+    seqs: list[str] = []
+    if "foreground" in colors:
+        seqs.append(f"\x1b]10;#{colors['foreground']}\x1b\\")
+    if "background" in colors:
+        seqs.append(f"\x1b]11;#{colors['background']}\x1b\\")
+    effective_cursor = cursor_bg or colors.get("cursor", "")
+    if effective_cursor:
+        seqs.append(f"\x1b]12;#{effective_cursor}\x1b\\")
+    if "selection-background" in colors:
+        seqs.append(f"\x1b]17;#{colors['selection-background']}\x1b\\")
+    if "selection-foreground" in colors:
+        seqs.append(f"\x1b]19;#{colors['selection-foreground']}\x1b\\")
+    for i in range(8):
+        if f"regular{i}" in colors:
+            seqs.append(f"\x1b]4;{i};#{colors[f'regular{i}']}\x1b\\")
+        if f"bright{i}" in colors:
+            seqs.append(f"\x1b]4;{i + 8};#{colors[f'bright{i}']}\x1b\\")
+    return "".join(seqs).encode("ascii", errors="ignore")
+
+
+def _parse_foot_osc_palette(
+    mode: str, home_dir: str, override_palette: dict[str, str] | None = None
+) -> bytes:
+    """Build XTerm OSC 4/10/11/12/17/19 escape sequences from SSOT foot-{mode}.ini or custom palette."""
+    if override_palette:
+        return _build_osc_from_palette(override_palette)
+
     src = _resolve_theme_asset(f"foot-{mode}.ini")
     if not src:
         fallback = os.path.join(home_dir, ".config", "foot", "foot.ini")
@@ -155,23 +322,7 @@ def _parse_foot_osc_palette(mode: str, home_dir: str) -> bytes:
             if len(parts) >= 2 and hex6.match(parts[1]):
                 cursor_bg = parts[1].lower()
 
-    seqs: list[str] = []
-    if "foreground" in colors:
-        seqs.append(f"\x1b]10;#{colors['foreground']}\x1b\\")
-    if "background" in colors:
-        seqs.append(f"\x1b]11;#{colors['background']}\x1b\\")
-    if cursor_bg:
-        seqs.append(f"\x1b]12;#{cursor_bg}\x1b\\")
-    if "selection-background" in colors:
-        seqs.append(f"\x1b]17;#{colors['selection-background']}\x1b\\")
-    if "selection-foreground" in colors:
-        seqs.append(f"\x1b]19;#{colors['selection-foreground']}\x1b\\")
-    for i in range(8):
-        if f"regular{i}" in colors:
-            seqs.append(f"\x1b]4;{i};#{colors[f'regular{i}']}\x1b\\")
-        if f"bright{i}" in colors:
-            seqs.append(f"\x1b]4;{i + 8};#{colors[f'bright{i}']}\x1b\\")
-    return "".join(seqs).encode("ascii", errors="ignore")
+    return _build_osc_from_palette(colors, cursor_bg)
 
 
 def _discover_foot_ptys() -> list[str]:
@@ -230,9 +381,11 @@ def _discover_foot_ptys() -> list[str]:
     return sorted(ptys)
 
 
-def _sync_foot_ptys_osc(mode: str, home_dir: str) -> int:
+def _sync_foot_ptys_osc(
+    mode: str, home_dir: str, override_palette: dict[str, str] | None = None
+) -> int:
     """Live-switch running Foot PTY instances via standard XTerm OSC 4/10/11/12/17/19."""
-    payload = _parse_foot_osc_palette(mode, home_dir)
+    payload = _parse_foot_osc_palette(mode, home_dir, override_palette)
     if not payload:
         return 0
     synced = 0
@@ -253,20 +406,40 @@ def _sync_foot_ptys_osc(mode: str, home_dir: str) -> int:
     return synced
 
 
-def apply_theme(mode: str) -> dict:
-    """Sync host Light/Dark mode into user GTK3/GTK4 configs and live Foot PTY terminals."""
+def apply_theme(
+    mode: str,
+    *,
+    gtk_theme: str | None = None,
+    icon_theme: str | None = None,
+    foot_palette: dict[str, str] | None = None,
+) -> dict:
+    """Sync host Light/Dark mode and optional desktop theme overrides into GTK3/GTK4 & Foot PTYs."""
     normalized = "light" if str(mode).strip().lower() == "light" else "dark"
     prefer_dark = normalized == "dark"
+    resolved_icon_theme = _resolve_gtk_icon_theme(prefer_dark, icon_theme)
+    resolved_gtk_theme = _resolve_gtk_theme_name(prefer_dark, gtk_theme)
+    clean_foot_palette = _sanitize_foot_palette(foot_palette)
+
     set_launcher_attr("CURRENT_THEME", normalized)
+    set_launcher_attr("CURRENT_ICON_THEME", resolved_icon_theme)
     home_dir = (
         "/home/guiuser" if os.path.isdir("/home/guiuser") else os.path.expanduser("~")
     )
     updated_files: list[str] = []
 
-    for rel in ("gtk-3.0/settings.ini", "gtk-4.0/settings.ini"):
+    for rel, is_gtk3 in (
+        ("gtk-3.0/settings.ini", True),
+        ("gtk-4.0/settings.ini", False),
+    ):
         target = os.path.join(home_dir, ".config", rel)
         try:
-            _update_gtk_ini_dark(target, prefer_dark)
+            _update_gtk_ini_dark(
+                target,
+                prefer_dark,
+                icon_theme=resolved_icon_theme,
+                gtk_theme=resolved_gtk_theme,
+                include_gtk_theme=is_gtk3,
+            )
             updated_files.append(target)
         except OSError:
             pass
@@ -283,21 +456,31 @@ def apply_theme(mode: str) -> dict:
         updated_files,
     )
     _copy_theme_asset(f"foot-{normalized}.ini", [foot_ini_target], updated_files)
+    if clean_foot_palette:
+        _patch_foot_ini_palette(foot_ini_target, clean_foot_palette)
 
-    foot_ptys_synced = _sync_foot_ptys_osc(normalized, home_dir)
+    foot_ptys_synced = _sync_foot_ptys_osc(
+        normalized, home_dir, clean_foot_palette or None
+    )
 
-    marker_path = os.path.join(home_dir, ".config", "hi0", "theme")
-    try:
-        os.makedirs(os.path.dirname(marker_path), exist_ok=True)
-        with open(marker_path, "w", encoding="utf-8") as f:
-            f.write(normalized + "\n")
-        updated_files.append(marker_path)
-    except OSError:
-        pass
+    for marker_name, marker_val in (
+        ("theme", normalized),
+        ("icon-theme", resolved_icon_theme),
+    ):
+        marker_path = os.path.join(home_dir, ".config", "hi0", marker_name)
+        try:
+            os.makedirs(os.path.dirname(marker_path), exist_ok=True)
+            with open(marker_path, "w", encoding="utf-8") as f:
+                f.write(marker_val + "\n")
+            updated_files.append(marker_path)
+        except OSError:
+            pass
 
     return {
         "ok": True,
         "theme": normalized,
+        "gtkTheme": resolved_gtk_theme,
+        "iconTheme": resolved_icon_theme,
         "footSignaled": foot_ptys_synced > 0,
         "footPtysSynced": foot_ptys_synced,
         "updatedFiles": updated_files,

@@ -24,18 +24,22 @@
 @define-color insensitive_fg_color #77879A;
 @define-color borders rgba(196, 226, 248, 0.08);
 
-/* Strip redundant GTK3 CSD outer drop-shadow & rounded top corners (Hi0 frames the window) */
+/* Strip redundant GTK3 CSD outer drop-shadow, margin, and rounded top corners (Hi0 frames the window cleanly with zero 18px black border gap) */
 decoration,
 decoration:backdrop,
 window.csd,
+window.background.csd,
 window.csd decoration,
 window.csd decoration:backdrop,
 window.solid-csd {
   border-radius: 0;
   border-top-left-radius: 0;
   border-top-right-radius: 0;
+  border: 0;
+  outline: 0;
   box-shadow: none;
   margin: 0;
+  padding: 0;
 }
 
 .background .titlebar,

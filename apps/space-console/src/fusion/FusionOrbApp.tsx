@@ -42,7 +42,6 @@ import { FusionMultiTaskPopover } from './FusionMultiTaskPopover';
 import { FusionOrbPreviewViewport } from './FusionOrbPreviewViewport';
 import {
   FUSION_FOCUS_SESSION_STORAGE_KEY,
-  FusionTaskRingHalo,
   getFusionBridge,
   hasActiveDecisionCapsule,
   INITIAL_FUSION_VOICE_STATE,
@@ -164,9 +163,11 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
     () => managed.sessions.find((s) => s.status === 'waiting_question') ?? null,
     [managed.sessions],
   );
+  const isHumanTakeover = control.controlState === 'HUMAN_TAKEOVER';
   const needsHuman =
-    control.controlState === 'AWAITING_HUMAN' ||
-    managed.sessions.some((s) => s.status === 'waiting_human' || s.status === 'waiting_question');
+    !isHumanTakeover &&
+    (control.controlState === 'AWAITING_HUMAN' ||
+      managed.sessions.some((s) => s.status === 'waiting_human' || s.status === 'waiting_question'));
   const hasError =
     Boolean(liveVoice.error) ||
     Boolean(managed.lastError) ||
@@ -644,7 +645,6 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
               }
             }}
           >
-            <FusionTaskRingHalo count={activeTaskCount} alertTone={alertTone} />
             <span className="hi0-fusion-orb-shell">
               <OrbComponent
                 orbStyle={desktop.orbStyle}

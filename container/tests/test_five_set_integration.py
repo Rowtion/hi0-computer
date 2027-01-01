@@ -113,12 +113,24 @@ class TestContainerFiveSetIntegration(unittest.TestCase):
         self.assertIn("! -name 'Bibata-Modern-Classic' -exec rm -rf {} +", content)
         self.assertIn("/usr/share/icons/Bibata-Modern-Classic/cursors", content)
 
-        # Colloid Dark Rimless installed with pinned archive SHA-256 and sassc purged in same RUN
+        # Colloid Dark Rimless + Gruvbox installed with pinned archive SHA-256 and sassc purged in same RUN
         self.assertIn("vinceliuice/Colloid-gtk-theme", content)
         self.assertIn(
             "install.sh -d /usr/share/themes -c dark -s compact --tweaks black rimless",
             content,
         )
+        self.assertIn(
+            "install.sh -d /usr/share/themes -c dark -s compact --tweaks gruvbox rimless",
+            content,
+        )
+        self.assertIn(
+            "107ae9cadc473f81aaea88e06a24bcb8cacd41af3bb75d81d0d5e19f0babd7d9",
+            content,
+        )
+        self.assertIn(
+            "gtk-update-icon-cache -f /usr/share/icons/Gruvbox-Plus-Dark", content
+        )
+        self.assertIn("configs/thunar.xml", content)
         self.assertIn("apt-get purge -y --auto-remove sassc", content)
 
         # Existing GTK3/GTK4 CSS assets preserved intact with zero GTK4 @media parser errors
@@ -186,8 +198,8 @@ class TestContainerFiveSetIntegration(unittest.TestCase):
     def test_gtk_ini_starship_toml_and_profile_sh_configs(self) -> None:
         with open(GTK3_INI, encoding="utf-8") as f:
             gtk3 = f.read()
-        self.assertIn("gtk-theme-name=Colloid-Dark-Compact", gtk3)
-        self.assertIn("gtk-icon-theme-name=Papirus-Dark", gtk3)
+        self.assertIn("gtk-theme-name=Colloid-Dark-Compact-Gruvbox", gtk3)
+        self.assertIn("gtk-icon-theme-name=Gruvbox-Plus-Dark", gtk3)
         self.assertIn("gtk-cursor-theme-name=Bibata-Modern-Classic", gtk3)
         self.assertIn("gtk-cursor-theme-size=24", gtk3)
         self.assertIn("gtk-enable-animations=0", gtk3)
@@ -196,7 +208,7 @@ class TestContainerFiveSetIntegration(unittest.TestCase):
         with open(GTK4_INI, encoding="utf-8") as f:
             gtk4 = f.read()
         self.assertNotIn("gtk-theme-name=", gtk4)
-        self.assertIn("gtk-icon-theme-name=Papirus-Dark", gtk4)
+        self.assertIn("gtk-icon-theme-name=Gruvbox-Plus-Dark", gtk4)
         self.assertIn("gtk-cursor-theme-name=Bibata-Modern-Classic", gtk4)
         self.assertIn("gtk-cursor-theme-size=24", gtk4)
         self.assertIn("gtk-enable-animations=0", gtk4)
@@ -237,15 +249,16 @@ class TestContainerFiveSetIntegration(unittest.TestCase):
         self.assertEqual(
             guest_launcher.APP_ICON_SEARCH_DIRS[:6],
             (
+                "/usr/share/icons/Gruvbox-Plus-Dark/apps/scalable",
+                "/usr/share/icons/Gruvbox-Plus-Dark/places/scalable",
+                "/usr/share/icons/Gruvbox-Plus-Dark/mimetypes/scalable",
                 "/usr/share/icons/Papirus-Dark/scalable/apps",
                 "/usr/share/icons/Papirus-Dark/64x64/apps",
                 "/usr/share/icons/Papirus-Dark/48x48/apps",
-                "/usr/share/icons/Papirus/scalable/apps",
-                "/usr/share/icons/Papirus/64x64/apps",
-                "/usr/share/icons/Papirus/48x48/apps",
             ),
         )
         self.assertIn("thunar", guest_launcher.APP_ICON_ALIASES)
+        self.assertIn("folder", guest_launcher.APP_ICON_ALIASES)
 
         # Thunar .desktop resolves to utility category and resolves Papirus-Dark SVG icon
         with tempfile.TemporaryDirectory() as tmp:
@@ -285,7 +298,7 @@ class TestContainerFiveSetIntegration(unittest.TestCase):
                 self.assertEqual(resolved, (svg_bytes, "image/svg+xml"))
                 guest_launcher.invalidate_app_discovery_caches()
 
-        # Runtime theme switcher selects Papirus-Dark / Papirus when installed, keeping Bibata cursor
+        # Runtime theme switcher selects Gruvbox-Plus-Dark / Papirus when installed, keeping Bibata cursor
         with tempfile.TemporaryDirectory() as tmp:
             real_isdir = os.path.isdir
             with (
@@ -297,25 +310,47 @@ class TestContainerFiveSetIntegration(unittest.TestCase):
                         if p == "/home/guiuser"
                         else True
                         if p
-                        in ("/usr/share/icons/Papirus-Dark", "/usr/share/icons/Papirus")
+                        in (
+                            "/usr/share/icons/Gruvbox-Plus-Dark",
+                            "/usr/share/icons/Papirus-Dark",
+                            "/usr/share/icons/Papirus",
+                            "/usr/share/themes/Colloid-Dark-Compact-Gruvbox",
+                        )
                         else real_isdir(p)
                     ),
                 ),
             ):
-                theme_sync.apply_theme("dark")
+                res = theme_sync.apply_theme(
+                    "dark",
+                    gtk_theme="Colloid-Dark-Compact-Gruvbox",
+                    icon_theme="Gruvbox-Plus-Dark",
+                    foot_palette={
+                        "background": "#1d2021",
+                        "foreground": "#ebdbb2",
+                        "regular0": "#282828",
+                    },
+                )
+                self.assertEqual(res["iconTheme"], "Gruvbox-Plus-Dark")
+                self.assertEqual(res["gtkTheme"], "Colloid-Dark-Compact-Gruvbox")
                 for rel in ("gtk-3.0/settings.ini", "gtk-4.0/settings.ini"):
                     with open(os.path.join(tmp, ".config", rel), encoding="utf-8") as f:
                         text = f.read()
-                    self.assertIn("gtk-icon-theme-name=Papirus-Dark", text)
+                    self.assertIn("gtk-icon-theme-name=Gruvbox-Plus-Dark", text)
                     self.assertIn("gtk-cursor-theme-name=Bibata-Modern-Classic", text)
                     self.assertIn("gtk-cursor-theme-size=24", text)
+                with open(
+                    os.path.join(tmp, ".config", "foot", "foot.ini"), encoding="utf-8"
+                ) as f:
+                    foot_ini = f.read()
+                self.assertIn("background=1d2021", foot_ini)
+                self.assertIn("foreground=ebdbb2", foot_ini)
 
                 theme_sync.apply_theme("light")
                 for rel in ("gtk-3.0/settings.ini", "gtk-4.0/settings.ini"):
                     with open(os.path.join(tmp, ".config", rel), encoding="utf-8") as f:
                         text = f.read()
                     self.assertIn("gtk-icon-theme-name=Papirus", text)
-                    self.assertNotIn("gtk-icon-theme-name=Papirus-Dark", text)
+                    self.assertNotIn("gtk-icon-theme-name=Gruvbox-Plus-Dark", text)
                     self.assertIn("gtk-cursor-theme-name=Bibata-Modern-Classic", text)
 
 

@@ -43,17 +43,31 @@ test('Native Fusion views reuse real Space Console components with zero parallel
   assert.match(computerSrc, /WlandStage/);
   assert.match(computerSrc, /subscribedSurfaces=\{undefined\}/);
   assert.match(computerSrc, /passivePreview=\{false\}/);
+  assert.match(computerSrc, /stageInsets=\{stageInsets\}/);
+  assert.match(computerSrc, /data-hi0-theme=\{desktop\.colorScheme\}/);
   assert.match(computerSrc, /onWindowsChange=/);
   assert.match(computerSrc, /\/api\/control\/takeover/);
   assert.match(computerSrc, /\/api\/control\/handback/);
   assert.match(computerSrc, /\/api\/apps\/launch/);
-  assert.match(computerSrc, /appId:\s*'chromium'/);
-  assert.match(computerSrc, /appId:\s*'foot'/);
-  assert.match(computerSrc, /appId:\s*'thunar'/);
+  assert.match(computerSrc, /DesktopTopBar/);
+  assert.match(computerSrc, /DesktopFloatingDock/);
+  assert.match(computerSrc, /DesktopLauncherOverlay/);
+  assert.match(computerSrc, /DesktopWorkspaceFilesWindow/);
+  assert.match(computerSrc, /DesktopWidgetSandbox/);
   assert.doesNotMatch(
     computerSrc,
     /DesktopWidgetLayer|RightCompanionDrawer|SpiritOrbDock|onMouseEnter/,
     'FusionComputerApp must never mount fake desktop widgets, companion drawer, or a duplicate Spirit Orb',
+  );
+  assert.doesNotMatch(
+    orbSrc,
+    /FusionTaskRingHalo/,
+    'FusionOrbApp must not render the 2D dual-orange FusionTaskRingHalo ring',
+  );
+  assert.match(
+    orbSrc,
+    /control\.controlState === 'HUMAN_TAKEOVER'/,
+    'FusionOrbApp must suppress duplicate takeover capsule when already in HUMAN_TAKEOVER',
   );
 
   const classicAppSrc = readRepoFile('apps/space-console/src/App.tsx');
@@ -156,19 +170,20 @@ test('Modern C-End Home Window removes legacy workshop sidebar and renders float
   assert.match(css, /\.hi0-fusion-chat-column\s*\{[\s\S]*max-width:\s*860px;/);
   assert.match(css, /\.hi0-fusion-settings__sidebar\s*\{[\s\S]*width:\s*204px;/);
   assert.match(css, /\.hi0-fusion-settings__pane\s*\{[\s\S]*max-width:\s*640px;/);
-  assert.match(css, /\.hi0-fusion-computer-taskbar\s*\{[\s\S]*height:\s*36px;/);
   assert.match(css, /@starting-style/);
+
+  const desktopCss = readRepoFile('apps/space-console/src/fusion/desktop/desktop-shell.css');
+  assert.match(desktopCss, /\.hi0-desk-topbar\s*\{[\s\S]*height:\s*28px;/);
+  assert.match(desktopCss, /\.hi0-desk-dock__icon-img\s*\{[\s\S]*width:\s*34px;/);
+  assert.match(desktopCss, /var\(--hi0-os-surface-blur\)/);
+  assert.doesNotMatch(desktopCss, /#[0-9a-fA-F]{3,8}\b/);
+  assert.doesNotMatch(desktopCss, /backdrop-filter:\s*blur\(/i);
 });
 
 test('Native Fusion CSS enforces transparent orb canvas, calm MD3 tokens, and zero rainbow gradients', () => {
   const css = readRepoFile('apps/space-console/src/fusion/fusion-shell.css');
   assert.match(css, /html\[data-hi0-fusion='orb'\][\s\S]*background:\s*transparent\s*!important/);
   assert.match(css, /var\(--hi0-os-surface-blur\)/);
-  assert.match(css, /\.hi0-fusion-task-halo__seg\[data-seg='1'\]/);
-  assert.match(css, /\.hi0-fusion-task-halo__seg\[data-seg='2'\]/);
-  assert.match(css, /\.hi0-fusion-task-halo__seg\[data-seg='3'\]/);
-  assert.match(css, /\.hi0-fusion-task-halo__seg\[data-seg='warning'\]/);
-  assert.match(css, /\.hi0-fusion-task-halo__seg\[data-seg='danger'\]/);
   assert.match(css, /\.hi0-fusion-orb-btn\[data-long-pressing='true'\]/);
   assert.doesNotMatch(css, /conic-gradient/i);
   assert.doesNotMatch(css, /#[0-9a-fA-F]{3,8}\b/);
@@ -220,6 +235,8 @@ test('mac-shell NativeFusion modules are thin WKWebView orchestrators with zero 
   assert.match(mainSwift, /shouldEnableMacKeychainVaultHelper/);
   assert.match(mainSwift, /shouldLaunchNativeFusion/);
   assert.match(mainSwift, /"hi0Fusion"/);
+  assert.match(mainSwift, /let sourceWindow = message\.webView\?\.window/);
+  assert.match(mainSwift, /let targetWindow = sourceWindow \?\? self\.window/);
 });
 
 test('fusion.* i18n keys exist symmetrically in en and zh-Hans locales with zero engineer jargon', () => {

@@ -81,6 +81,7 @@ import {
 
 export { isAllowedDevPortUrl };
 import { DisplayMux } from './display-mux.js';
+import { createDesktopSubsystem } from './routes/desktop-routes.js';
 import { parseDisplayViewerQueryOptions } from './display/display-surface-filter.js';
 import {
   detectContainerHostGatewayIp,
@@ -297,9 +298,10 @@ export function isAllowedViewerApiRoute(
   if (m === 'POST' && pathname === '/api/space/upload') {
     return canControl;
   }
-  if (isRead && /^\/api\/apps\/[^/]+\/icon$/.test(pathname)) {
+  if (isRead && (/^\/api\/apps\/[^/]+\/icon$/.test(pathname) || pathname.startsWith('/api/desktop/'))) {
     return true;
   }
+  if (m === 'POST' && pathname === '/api/desktop/reload') return canControl;
   if (pathname === '/api/browser/clear-data') {
     return false;
   }
@@ -392,7 +394,10 @@ export type VmController = McpVmController & {
   }) => Promise<GuestClipboardReadResult>;
   setGuestClipboardPayload?: (payload: GuestClipboardPayload) => Promise<void>;
   getGuestSystemStatus?: () => Promise<Record<string, unknown>>;
-  setTheme?: (theme: 'light' | 'dark') => Promise<Record<string, unknown>>;
+  setTheme?: (
+    theme: 'light' | 'dark',
+    sync?: { gtkTheme?: string; iconTheme?: string; footPalette?: Record<string, string> },
+  ) => Promise<Record<string, unknown>>;
   getEnvironment?: () => Promise<Record<string, unknown>>;
   setResourceQuota?: (quota: { cpus?: number; memoryGb?: number }) => void;
   setEgressPolicy?: (policy: NetworkEgressPolicy) => void;
@@ -2507,19 +2512,17 @@ export async function createHubServer(options: HubServerOptions = {}) {
         mcpViewerGrants.revokeSession(sid);
       },
     },
-    osUsers,
-    sessionTracker,
-    arbiter,
-    vm: options.vm,
-    workspaceDir: options.workspaceDir,
-    getCurrentSpaceState: () => currentSpaceState,
-    activeMcpToolDefinitions,
-    readJsonBody,
-    sendJson,
-    extractBearerToken,
-    recordMcpClient,
-    touchExternalAgentIdleTimer,
-    runMcpTool,
+    osUsers, sessionTracker, arbiter, vm: options.vm, workspaceDir: options.workspaceDir,
+    getCurrentSpaceState: () => currentSpaceState, activeMcpToolDefinitions, readJsonBody, sendJson,
+    extractBearerToken, recordMcpClient, touchExternalAgentIdleTimer, runMcpTool,
+  });
+
+  const desktopSubsystem = createDesktopSubsystem({
+    getSpaceDir: () => (currentSpaceState?.initialized ? currentSpaceState.spaceDir : null),
+    getLinkedFolders: () => currentSpaceState?.linkedFolders ?? [],
+    broadcastControlEvent, nextSeq: () => { seq += 1; return seq; }, iconStore, sendJson,
+    readContainerIcon: options.vm?.readAppIcon ? (id) => options.vm!.readAppIcon!(id) : undefined,
+    syncContainerTheme: options.vm?.setTheme ? async (m, s) => Boolean((await options.vm!.setTheme!(m, s)).ok) : undefined,
   });
 
   const handleSpaceRoutes = createSpaceRouteHandler({
@@ -5521,22 +5524,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
-    if (await handleSystemRoutes(req, res, url)) {
-      return;
-    }
-
-    if (await handleSpaceRoutes(req, res, url)) {
-      return;
-    }
-
-    if (await handleArtifactRoutes(req, res, url, hubAuth?.canControl ?? false)) {
-      return;
-    }
-
+    if (await handleSystemRoutes(req, res, url)) return;
+    if (await desktopSubsystem.handleRequest(req, res, url)) return;
+    if (await handleSpaceRoutes(req, res, url)) return;
+    if (await handleArtifactRoutes(req, res, url, hubAuth?.canControl ?? false)) return;
     if (await geminiKeyRoutes.handleRequest(req, res, url)) return;
-
     if (await managedAgentRoutes.handleRequest(req, res, url)) return;
-
     if (await connectorRoutes.handleRequest(req, res, url)) return;
     if (await personalAgentRoutes.handleRequest(req, res, url)) return;
 
@@ -6573,6 +6566,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
                 name: 'artifactService.close',
                 run: () => artifactService.closeRuntime({ timeoutMs: innerSubsystemTimeoutMs }),
               },
+              { name: 'desktopSubsystem.stop', run: () => desktopSubsystem.stop() },
               { name: 'egressProxy.stop', run: () => egressProxy.stop() },
               { name: 'codeModeDispatcher.close', run: () => codeModeDispatcher?.close() },
               { name: 'vm.closeShellDispatcher', run: () => options.vm?.closeShellDispatcher?.() },

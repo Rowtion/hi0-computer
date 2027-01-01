@@ -1324,18 +1324,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if message.name == "hi0WindowDrag" {
             guard isTrustedBootOrHubFrame(message.frameInfo) else { return }
             let action = message.body as? String ?? "drag"
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+            let sourceWindow = message.webView?.window
+            DispatchQueue.main.async { [weak self, weak sourceWindow] in
+                guard let self, let targetWindow = sourceWindow ?? self.window else { return }
                 switch action {
                 case "zoom":
-                    self.window.performZoom(nil)
+                    targetWindow.performZoom(nil)
                 case "minimize":
-                    self.window.miniaturize(nil)
+                    targetWindow.miniaturize(nil)
                 case "close":
-                    self.hideMainWindow()
+                    if targetWindow === self.window {
+                        self.hideMainWindow()
+                    } else {
+                        targetWindow.performClose(nil)
+                    }
                 default:
                     if let event = NSApp.currentEvent {
-                        self.window.performDrag(with: event)
+                        targetWindow.performDrag(with: event)
                     }
                 }
             }

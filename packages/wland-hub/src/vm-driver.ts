@@ -3493,12 +3493,25 @@ export abstract class BaseHttpGuestVmDriver {
     }
   }
 
-  async setTheme(theme: 'light' | 'dark'): Promise<Record<string, unknown>> {
+  async setTheme(
+    theme: 'light' | 'dark',
+    sync?: {
+      gtkTheme?: string;
+      iconTheme?: string;
+      footPalette?: Record<string, string>;
+    },
+  ): Promise<Record<string, unknown>> {
     try {
+      const payload: Record<string, unknown> = { theme };
+      if (sync?.gtkTheme) payload.gtkTheme = sync.gtkTheme;
+      if (sync?.iconTheme) payload.iconTheme = sync.iconTheme;
+      if (sync?.footPalette && Object.keys(sync.footPalette).length > 0) {
+        payload.footPalette = sync.footPalette;
+      }
       const res = await fetch(`http://127.0.0.1:${this.launcherPort}/theme`, {
         method: 'POST',
         headers: this.launcherHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ theme }),
+        body: JSON.stringify(payload),
         signal: AbortSignal.timeout(4000),
       });
       const data = (await res.json()) as Record<string, unknown>;

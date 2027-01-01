@@ -41,7 +41,12 @@ from hi0_guest.http_lite import (
 from hi0_guest.http_lite import (
     read_token_file_no_symlink as _read_token_file_no_symlink,  # noqa: F401
 )
-from hi0_guest.icon_catalog import APP_ICON_ALIASES, APP_ICON_SEARCH_DIRS
+from hi0_guest.icon_catalog import (
+    APP_ICON_ALIASES,
+    APP_ICON_SEARCH_DIRS,
+    DEFAULT_ICON_THEME,
+    build_icon_search_dirs,
+)
 from hi0_guest.sys_utils import probe_unix_socket
 
 WAYLAND_PROBE_TIMEOUT_SEC = 0.25
@@ -916,7 +921,25 @@ def resolve_app_icon(app_id: str) -> tuple[bytes, str] | None:
             names.append(extra)
 
     allowed_roots = tuple(APP_ICON_ALLOWED_ROOTS)
-    search_dirs = tuple(APP_ICON_SEARCH_DIRS)
+    active_icon_theme = globals().get("CURRENT_ICON_THEME") or ""
+    if not active_icon_theme:
+        marker = os.path.join(
+            "/home/guiuser"
+            if os.path.isdir("/home/guiuser")
+            else os.path.expanduser("~"),
+            ".config",
+            "hi0",
+            "icon-theme",
+        )
+        try:
+            if os.path.isfile(marker):
+                with open(marker, encoding="utf-8", errors="ignore") as f:
+                    active_icon_theme = f.read().strip()
+        except OSError:
+            active_icon_theme = ""
+    search_dirs = build_icon_search_dirs(
+        active_icon_theme or DEFAULT_ICON_THEME, tuple(APP_ICON_SEARCH_DIRS)
+    )
 
     for name in names:
         if name.startswith("/"):
@@ -3775,8 +3798,16 @@ class Handler(LiteHTTPRequestHandler):
             return
         if path == "/theme":
             mode = str(body.get("theme") or "dark")
+            kwargs: dict[str, object] = {}
+            if isinstance(body.get("gtkTheme"), str) and body["gtkTheme"].strip():
+                kwargs["gtk_theme"] = body["gtkTheme"].strip()
+            if isinstance(body.get("iconTheme"), str) and body["iconTheme"].strip():
+                kwargs["icon_theme"] = body["iconTheme"].strip()
+            if isinstance(body.get("footPalette"), dict) and body["footPalette"]:
+                kwargs["foot_palette"] = body["footPalette"]
             try:
-                res = _load_hi0_guest_symbol("apply_theme")(mode)
+                apply_fn = _load_hi0_guest_symbol("apply_theme")
+                res = apply_fn(mode, **kwargs) if kwargs else apply_fn(mode)
                 self._send_json(200 if res.get("ok") else 500, res)
             except (OSError, ValueError, RuntimeError) as err:
                 self._send_json(500, {"ok": False, "error": str(err)})

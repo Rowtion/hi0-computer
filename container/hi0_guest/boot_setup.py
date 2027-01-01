@@ -196,6 +196,7 @@ _USER_DOTFILES = (
 
 _PERSIST_DIR_LINKS = (
     ("/workspace/downloads", "/home/guiuser/Downloads"),
+    ("/workspace/.desktop", "/home/guiuser/.config/hi0-desktop"),
     ("/opt/hi0-apps/user/applications", "/home/guiuser/.local/share/applications"),
     ("/opt/hi0-apps/user/icons", "/home/guiuser/.local/share/icons"),
     ("/opt/hi0-apps/user/agents/claude", "/home/guiuser/.claude"),

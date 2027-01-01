@@ -39,6 +39,7 @@ export interface FusionControlSnapshot {
   budgetCheckpoint: FusionBudgetCheckpoint | null;
   clearBudgetCheckpoint: () => void;
   budgetStatus: SpendBudgetStatusDto | null;
+  desktopRevision: number;
 }
 
 const VALID_ACTION_SET: ReadonlySet<string> = new Set(WAITING_ON_YOU_ACTION_KINDS);
@@ -125,6 +126,7 @@ export function useFusionControlEvents(options?: {
   const [vaultSaveOffer, setVaultSaveOffer] = useState<TakeoverCredentialSaveOfferDto | null>(null);
   const [budgetCheckpoint, setBudgetCheckpoint] = useState<FusionBudgetCheckpoint | null>(null);
   const [budgetStatus, setBudgetStatus] = useState<SpendBudgetStatusDto | null>(null);
+  const [desktopRevision, setDesktopRevision] = useState(0);
 
   const clientId = options?.clientId ?? 'fusion-client';
   const onArtifactPublishedRef = useRef(options?.onArtifactPublished);
@@ -169,6 +171,8 @@ export function useFusionControlEvents(options?: {
             setAgentActivity(null);
           } else if (msg.type === 'takeover.requested') {
             setTakeoverReason(asNonEmptyString(msg.reason));
+          } else if (msg.type === 'desktop.theme_updated') {
+            setDesktopRevision((prev) => prev + 1);
           } else if (msg.type === 'theme.changed') {
             const theme = msg.theme === 'light' || msg.theme === 'dark' ? msg.theme : null;
             if (theme) {
@@ -302,5 +306,6 @@ export function useFusionControlEvents(options?: {
     budgetCheckpoint,
     clearBudgetCheckpoint,
     budgetStatus,
+    desktopRevision,
   };
 }

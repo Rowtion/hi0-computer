@@ -125,6 +125,23 @@ export class AppIconStore {
     this.negativeCache.clear();
   }
 
+  async clearAll(): Promise<void> {
+    this.clear();
+    if (!this.iconsDir) return;
+    try {
+      const entries = await fsPromises.readdir(this.iconsDir);
+      await Promise.all(
+        entries.map((name) =>
+          fsPromises.unlink(join(this.iconsDir!, name)).catch(() => {
+            // Ignore unlink races
+          }),
+        ),
+      );
+    } catch {
+      // Ignore missing cache dir
+    }
+  }
+
   async resolveIcon(
     app: GuestAppInfo,
     readContainerIcon?: (appId: string) => Promise<ResolvedAppIcon | null>,

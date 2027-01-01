@@ -238,6 +238,8 @@ export interface WlandStageProps {
   subscribedSurfaces?: readonly string[];
   /** Mark this stage as a passive/mini preview (`?passivePreview=1`) that never claims resize leadership. */
   passivePreview?: boolean;
+  /** Optional custom top/bottom clearance insets (e.g. compact floating bar & dock in Zero's Computer). */
+  stageInsets?: { top?: number; bottom?: number };
 }
 
 interface AgentWindowGeometry {
@@ -249,8 +251,8 @@ interface AgentWindowGeometry {
 }
 
 const TITLEBAR_HEIGHT = 34;
-const DOCK_CLEARANCE = 76;
-const MAXIMIZE_TOP_OFFSET = 60;
+let DOCK_CLEARANCE = 76;
+let MAXIMIZE_TOP_OFFSET = 60;
 const MAXIMIZE_SIDE_INSET = 12;
 const HOST_BROWSER_WINDOW_KEY = '__hi0_browser__';
 
@@ -1114,7 +1116,10 @@ export const WlandStage = memo(function WlandStage({
   topStripVisible = false,
   subscribedSurfaces,
   passivePreview,
+  stageInsets,
 }: WlandStageProps) {
+  MAXIMIZE_TOP_OFFSET = stageInsets?.top ?? 60;
+  DOCK_CLEARANCE = stageInsets?.bottom ?? 76;
   const urlDisplayMode = parseDisplayViewerModeFromSearch(typeof window !== 'undefined' ? window.location.search : '');
   const effectiveSurfaces = subscribedSurfaces ?? urlDisplayMode.surfaces;
   const effectivePassivePreview = passivePreview ?? urlDisplayMode.passivePreview ?? false;

@@ -333,6 +333,13 @@ export type HubServerEvent =
       reason: string;
     }
   | {
+      type: 'desktop.theme_updated';
+      seq: number;
+      revision: number;
+      iconRevision: number;
+      themeId: string;
+    }
+  | {
       type: 'wallpaper.changed';
       seq: number;
       hasCustom: boolean;
@@ -562,6 +569,7 @@ export * from './settings-routes.js';
 export * from './subtitle-style.js';
 export * from './strict-json.js';
 export * from './live-transcript-sanitizer.js';
+export * from './desktop-theme.js';
 export * from './native-fusion.js';
 export * from './personal-memory-contracts.js';
 export * from './web-vault-contracts.js';
