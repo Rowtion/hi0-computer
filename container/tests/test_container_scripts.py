@@ -244,11 +244,12 @@ class TestContainerScriptsHardening(unittest.TestCase):
                 f"Removed file should be deleted: {deleted_rel}",
             )
 
-        # GTK settings must not reference removed Adwaita icon theme and must disable animations & cursor blink
+        # GTK settings must use Papirus-Dark + Bibata-Modern-Classic and disable animations & cursor blink
         for ini_path in (GTK3_INI, GTK4_INI):
             with open(ini_path, encoding="utf-8") as f:
                 ini_text = f.read()
-            self.assertIn("gtk-icon-theme-name=hicolor", ini_text)
+            self.assertIn("gtk-icon-theme-name=Papirus-Dark", ini_text)
+            self.assertIn("gtk-cursor-theme-name=Bibata-Modern-Classic", ini_text)
             self.assertNotIn("gtk-icon-theme-name=Adwaita", ini_text)
             self.assertIn("gtk-enable-animations=0", ini_text)
             self.assertIn("gtk-cursor-blink=0", ini_text)

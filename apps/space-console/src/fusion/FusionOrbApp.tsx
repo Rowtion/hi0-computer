@@ -20,7 +20,7 @@ import {
 import { useI18n } from '../i18n';
 import { hubMutate } from '../lib/hub-mutation';
 import { useDocumentTheme } from '../lib/use-document-theme';
-import { useHubStatusPollingLifecycle } from '../stores/hub-status-store';
+import { useHubStatusAppSlice, useHubStatusPollingLifecycle } from '../stores/hub-status-store';
 import { ChromeButton } from '../ui';
 import {
   disposePreUnlockedAudioContext,
@@ -39,6 +39,7 @@ import { FusionDynamicIsland } from './FusionDynamicIsland';
 import { FusionLiveSubtitle } from './FusionLiveSubtitle';
 import { FusionLiveViewportCard } from './FusionLiveViewportCard';
 import { FusionMultiTaskPopover } from './FusionMultiTaskPopover';
+import { FusionOrbPreviewViewport } from './FusionOrbPreviewViewport';
 import {
   FUSION_FOCUS_SESSION_STORAGE_KEY,
   FusionTaskRingHalo,
@@ -55,9 +56,6 @@ import { useFusionControlEvents, type FusionArtifactArrival } from './useFusionC
 import { useFusionOrbInteractions } from './useFusionOrbInteractions';
 import { useFusionOrbLifecycle } from './useFusionOrbLifecycle';
 
-const LazyHostBrowserViewport = lazy(() =>
-  import('../components/HostBrowserViewport').then((m) => ({ default: m.HostBrowserViewport })),
-);
 const LazyLiveVoiceRuntimeBridge = lazy(() =>
   import('../managed-agent/LiveVoiceRuntimeBridge').then((m) => ({
     default: m.LiveVoiceRuntimeBridge,
@@ -80,6 +78,7 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
   const { t } = useI18n();
   const docTheme = useDocumentTheme();
   useHubStatusPollingLifecycle(true);
+  const hubStatus = useHubStatusAppSlice();
   const desktop = useDesktopCustomization(true);
   const managed = useManagedAgentShell(true);
   const managedActions = useManagedAgentActions();
@@ -88,7 +87,6 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
     () => window.hi0Native?.fusion?.corner ?? initialCorner,
   );
   const [viewportOpen, setViewportOpen] = useState(false);
-  const [viewportDismissedByUser, setViewportDismissedByUser] = useState(false);
   const [composerOpen, setComposerOpen] = useState(false);
   const [tasksPopoverOpen, setTasksPopoverOpen] = useState(false);
   const [draftText, setDraftText] = useState('');
@@ -148,11 +146,7 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
   }, []);
 
   const toggleViewport = useCallback(() => {
-    setViewportOpen((prev) => {
-      const next = !prev;
-      setViewportDismissedByUser(!next);
-      return next;
-    });
+    setViewportOpen((prev) => !prev);
   }, []);
 
   const control = useFusionControlEvents({
@@ -185,14 +179,11 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
         ? 'danger'
         : null;
 
-  const handleAutoOpenViewport = useCallback(() => setViewportOpen(true), []);
-  const handleResetViewportDismissed = useCallback(() => setViewportDismissedByUser(false), []);
   const handleClearDropError = useCallback(() => setDropError(null), []);
   const handleTasksEmptied = useCallback(() => setTasksPopoverOpen(false), []);
 
   const lifecycle = useFusionOrbLifecycle({
     controlState: control.controlState,
-    agentActivity: control.agentActivity,
     latestArtifact: control.latestArtifact,
     clearLatestArtifact: control.clearLatestArtifact,
     vaultSaveOffer: control.vaultSaveOffer,
@@ -203,13 +194,9 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
     hasError,
     needsHuman,
     liveVoiceActive: liveVoice.active,
-    liveActivityPhase: liveVoice.liveActivityPhase,
     viewportOpen,
-    viewportDismissedByUser,
     dropError,
     fallbackWorkingLabel: t('fusion.orb.working'),
-    onAutoOpenViewport: handleAutoOpenViewport,
-    onResetViewportDismissed: handleResetViewportDismissed,
     onClearDropError: handleClearDropError,
     onTasksEmptied: handleTasksEmptied,
   });
@@ -331,16 +318,14 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
   );
   const hasDecisionCapsule = hasActiveDecisionCapsule(decisionCapsuleInput);
 
-  // Auto-expand the Dynamic Island when a macOS system file/link drag starts (before cursor reaches orb);
-  // bounds stay frozen once hovering over the expanded panel (`dropActiveRef`) so the drop target never jumps.
+  // Keep the corner orb frameless and bare during standby, live duplex voice (frameless subtitles),
+  // and quiet background task execution; only expand the Dynamic Island for explicit composer,
+  // drag-and-drop target, decision/artifact/done capsules, or actionable alerts.
   const showIsland =
-    liveVoice.active ||
-    activeTaskCount > 0 ||
-    Boolean(control.agentActivity) ||
-    Boolean(alertTone) ||
     composerOpen ||
     dropTargetActive ||
-    hasDecisionCapsule;
+    hasDecisionCapsule ||
+    Boolean(alertTone);
   const islandPresence = useAnimatedPresence(showIsland, 200);
 
   // Sync tight physical bounding box to native transparent NSPanel so desktop clicks pass through cleanly
@@ -401,17 +386,18 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
     [activeSessionId, closeComposer, draftText, liveVoice.active, managedActions],
   );
 
-  const handleExpandBrowserWindow = useCallback(() => {
+  const handleExpandComputerWindow = useCallback(() => {
+    setViewportOpen(false);
     openFusionNativeWindow({
-      kind: 'browser',
-      windowId: 'browser',
-      title: lifecycle.browserTabTitle || t('fusion.browser.title'),
-      urlPath: '/?fusion=browser',
-      width: 1220,
-      height: 820,
+      kind: 'computer',
+      windowId: 'computer',
+      title: t('fusion.computer.title'),
+      urlPath: '/?fusion=computer',
+      width: 1280,
+      height: 800,
       activeAiControl: control.controlState === 'AGENT_CONTROL',
     });
-  }, [control.controlState, lifecycle.browserTabTitle, t]);
+  }, [control.controlState, t]);
 
   const handleOpenSessionInChat = useCallback(
     (sessionId: string) => {
@@ -435,8 +421,8 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
       handleOpenSessionInChat(waitingQuestionSession.id);
       return;
     }
-    handleExpandBrowserWindow();
-  }, [control.controlState, handleExpandBrowserWindow, handleOpenSessionInChat, waitingQuestionSession]);
+    handleExpandComputerWindow();
+  }, [control.controlState, handleExpandComputerWindow, handleOpenSessionInChat, waitingQuestionSession]);
 
   const { clearPendingDecisionCard, clearVaultSaveOffer, clearBudgetCheckpoint } = control;
 
@@ -521,6 +507,20 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
       ? t('fusion.orb.stopVoice')
       : t('fusion.orb.clickToTalk');
 
+  const previewTitle =
+    control.agentActivity ||
+    runningSessions[0]?.title ||
+    lifecycle.browserTabTitle ||
+    t('fusion.computer.title');
+  const { setBrowserTabTitle, setBrowserHasActiveTab } = lifecycle;
+  const handlePreviewBrowserTabState = useCallback(
+    (title: string | null, hasActiveTab: boolean) => {
+      if (title) setBrowserTabTitle(title);
+      setBrowserHasActiveTab(hasActiveTab);
+    },
+    [setBrowserHasActiveTab, setBrowserTabTitle],
+  );
+
   return (
     <div
       className="hi0-fusion-orb-root"
@@ -542,27 +542,18 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
         <FusionLiveViewportCard
           open={viewportOpen}
           corner={corner}
-          title={lifecycle.browserTabTitle}
+          title={previewTitle}
           aiActive={control.controlState === 'AGENT_CONTROL' && Boolean(control.agentActivity)}
-          onExpandBrowser={handleExpandBrowserWindow}
-          onCollapse={() => {
-            setViewportOpen(false);
-            setViewportDismissedByUser(true);
-          }}
+          onExpandComputer={handleExpandComputerWindow}
+          onCollapse={() => setViewportOpen(false)}
         >
-          <Suspense fallback={null}>
-            <LazyHostBrowserViewport
-              interactive={false}
-              passivePreview
-              clientId="fusion-mini-preview"
-              reconnectWakeKey={control.controlState}
-              onStateChange={(st) => {
-                const active = st.tabs?.find((tb) => tb.id === st.activeTabId) ?? st.tabs?.[0];
-                if (active?.title) lifecycle.setBrowserTabTitle(active.title);
-                lifecycle.setBrowserHasActiveTab(Boolean(st.tabs && st.tabs.length > 0));
-              }}
-            />
-          </Suspense>
+          <FusionOrbPreviewViewport
+            waylandReady={hubStatus.waylandReady}
+            vmLifecycleState={hubStatus.vmLifecycleState}
+            controlState={control.controlState}
+            apps={hubStatus.apps}
+            onBrowserTabState={handlePreviewBrowserTabState}
+          />
         </FusionLiveViewportCard>
 
         <FusionMultiTaskPopover
@@ -633,6 +624,10 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
                 openFusionSettingsWindow();
                 return;
               }
+              if ((activeTaskCount > 0 || Boolean(control.agentActivity)) && !liveVoice.active) {
+                toggleViewport();
+                return;
+              }
               toggleLiveVoice();
             }}
             onContextMenu={(ev) => {
@@ -671,9 +666,6 @@ export function FusionOrbApp({ initialCorner, OrbComponent }: FusionOrbAppProps)
             sessionId={activeSessionId}
             configured={managed.configured}
             onOpenAgentSettings={() => openFusionSettingsWindow()}
-            onDesktopSpawned={() => {
-              if (!viewportDismissedByUser) setViewportOpen(true);
-            }}
             controllerRef={voiceControllerRef}
             preUnlockedAudioCtxRef={preUnlockedAudioCtxRef}
             onStateChange={setLiveVoice}

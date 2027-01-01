@@ -118,6 +118,7 @@ struct FusionWindowHostActions {
     let currentLocale: () -> String
     let currentAppearance: () -> NSAppearance?
     let scriptMessageHandlerNames: [String]
+    let onWindowVisibilityChanged: () -> Void
     let onLog: (String) -> Void
 }
 
@@ -166,6 +167,11 @@ final class FusionWindowManager: NSObject, NSWindowDelegate {
         return entriesById.values.contains { $0.window.isVisible && !$0.window.isMiniaturized }
     }
 
+    var hasAnyOpenNativeWindow: Bool {
+        if panelWindow?.isVisible == true || panelWindow?.isMiniaturized == true { return true }
+        return entriesById.values.contains { $0.window.isVisible || $0.window.isMiniaturized }
+    }
+
     init(actions: FusionWindowHostActions) {
         self.actions = actions
         super.init()
@@ -186,7 +192,7 @@ final class FusionWindowManager: NSObject, NSWindowDelegate {
             openPanel(tab: "works")
             return
         }
-        let resolvedId = (kind == .settings) ? "settings" : safeId
+        let resolvedId = (kind == .settings) ? "settings" : (kind == .computer ? "computer" : safeId)
 
         if let existing = entriesById[resolvedId] {
             existing.unloadWorkItem?.cancel()
@@ -206,19 +212,22 @@ final class FusionWindowManager: NSObject, NSWindowDelegate {
                 existing.urlPath = urlPath
                 existing.webView?.load(URLRequest(url: actions.buildAuthURL(urlPath)))
             }
+            if NSApp.activationPolicy() != .regular {
+                NSApp.setActivationPolicy(.regular)
+            }
             if existing.window.isMiniaturized {
                 existing.window.deminiaturize(nil)
             }
             existing.window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
+            actions.onWindowVisibilityChanged()
             actions.onLog("fusion focused native window id=\(resolvedId) kind=\(kind.rawValue)")
             return
         }
 
-        let defaultW: Double = (kind == .browser) ? 1220 : (kind == .settings ? 880 : (kind == .artifact ? 1120 : 980))
-        let defaultH: Double = (kind == .browser) ? 820 : (kind == .settings ? 640 : (kind == .artifact ? 760 : 660))
-        let w = max(540, min(width ?? defaultW, 1800))
-        let h = max(400, min(height ?? defaultH, 1200))
+        let defaultSize = kind.defaultSize
+        let w = max(540, min(width ?? defaultSize.width, 1800))
+        let h = max(400, min(height ?? defaultSize.height, 1200))
 
         let screen = NSScreen.main ?? NSScreen.screens.first
         let vf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
@@ -265,9 +274,13 @@ final class FusionWindowManager: NSObject, NSWindowDelegate {
 
         let authURL = actions.buildAuthURL(urlPath)
         actions.onLog("fusion opening native window id=\(resolvedId) kind=\(kind.rawValue) path=\(urlPath)")
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
         wv.load(URLRequest(url: authURL))
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        actions.onWindowVisibilityChanged()
     }
 
     func updateWindowState(windowId: String, title: String?) {
@@ -364,16 +377,21 @@ final class FusionWindowManager: NSObject, NSWindowDelegate {
             dispatchPanelTab(tab)
         }
 
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
         if panel.isMiniaturized {
             panel.deminiaturize(nil)
         }
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        actions.onWindowVisibilityChanged()
     }
 
     func hidePanel() {
         guard let panel = panelWindow else { return }
         panel.orderOut(nil)
+        actions.onWindowVisibilityChanged()
         panelUnloadWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, let p = self.panelWindow, !p.isVisible else { return }
@@ -458,11 +476,13 @@ final class FusionWindowManager: NSObject, NSWindowDelegate {
 
     private func parkOrScheduleUnload(_ entry: FusionNativeWindowEntry) {
         entry.window.orderOut(nil)
-        if entry.kind == .browser || entry.kind == .wayland {
-            // Park in background without killing isolated browser or container Linux apps
+        if entry.kind.parksOnClose {
+            // Park in background without killing Zero's Computer, isolated browser, or Linux apps
             actions.onLog("fusion parked native window id=\(entry.id) kind=\(entry.kind.rawValue)")
+            actions.onWindowVisibilityChanged()
             return
         }
+        actions.onWindowVisibilityChanged()
         // Artifacts release WebContent RAM shortly after closing
         entry.unloadWorkItem?.cancel()
         let entryId = entry.id

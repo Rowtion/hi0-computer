@@ -12,7 +12,6 @@ const DROP_ERROR_AUTO_CLEAR_MS = 8_000;
 
 interface UseFusionOrbLifecycleOptions {
   controlState: string;
-  agentActivity: string | null;
   latestArtifact: FusionArtifactArrival | null;
   clearLatestArtifact: () => void;
   vaultSaveOffer: TakeoverCredentialSaveOfferDto | null;
@@ -23,20 +22,15 @@ interface UseFusionOrbLifecycleOptions {
   hasError: boolean;
   needsHuman: boolean;
   liveVoiceActive: boolean;
-  liveActivityPhase: 'idle' | 'browsing' | 'synthesizing';
   viewportOpen: boolean;
-  viewportDismissedByUser: boolean;
   dropError: string | null;
   fallbackWorkingLabel: string;
-  onAutoOpenViewport: () => void;
-  onResetViewportDismissed: () => void;
   onClearDropError: () => void;
   onTasksEmptied: () => void;
 }
 
 export function useFusionOrbLifecycle({
   controlState,
-  agentActivity,
   latestArtifact,
   clearLatestArtifact,
   vaultSaveOffer,
@@ -47,13 +41,9 @@ export function useFusionOrbLifecycle({
   hasError,
   needsHuman,
   liveVoiceActive,
-  liveActivityPhase,
   viewportOpen,
-  viewportDismissedByUser,
   dropError,
   fallbackWorkingLabel,
-  onAutoOpenViewport,
-  onResetViewportDismissed,
   onClearDropError,
   onTasksEmptied,
 }: UseFusionOrbLifecycleOptions) {
@@ -157,28 +147,6 @@ export function useFusionOrbLifecycle({
     const timer = window.setTimeout(() => onClearDropError(), DROP_ERROR_AUTO_CLEAR_MS);
     return () => window.clearTimeout(timer);
   }, [dropError, onClearDropError]);
-
-  // Auto-show compact passive Live Viewport while AI actively operates the browser
-  useEffect(() => {
-    const aiWorkingInBrowser =
-      controlState === 'AGENT_CONTROL' &&
-      (liveActivityPhase === 'browsing' || Boolean(agentActivity) || activeTaskCount > 0);
-    if (aiWorkingInBrowser && browserHasActiveTab && !viewportDismissedByUser) {
-      onAutoOpenViewport();
-    }
-    if (!aiWorkingInBrowser && !browserHasActiveTab) {
-      onResetViewportDismissed();
-    }
-  }, [
-    activeTaskCount,
-    agentActivity,
-    browserHasActiveTab,
-    controlState,
-    liveActivityPhase,
-    onAutoOpenViewport,
-    onResetViewportDismissed,
-    viewportDismissedByUser,
-  ]);
 
   // Poll lightweight browser status only while tasks/voice/viewport are active
   useEffect(() => {

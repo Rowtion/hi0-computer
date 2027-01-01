@@ -3950,7 +3950,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     if (req.method === 'POST' && url.pathname === '/api/apps/launch') {
       try {
         const body = await readJsonBody(req);
-        const app = typeof body.app === 'string' ? body.app.trim() : '';
+        const app = typeof body.app === 'string' ? body.app.trim() : typeof body.appId === 'string' ? body.appId.trim() : '';
         if (!app) {
           sendJson(res, 400, { ok: false, error: 'app is required' });
           return;

@@ -484,15 +484,15 @@ export class PersonalAgentKernel {
   }
 
   getBudgetStatus(nowMs?: number): SpendBudgetStatusDto {
-    return toSpendBudgetStatusDto(this.spendBudgetLedger.getStatus(nowMs));
+    return toSpendBudgetStatusDto(this.spendBudgetLedger.getStatus(nowMs ?? this.nowFn()));
   }
 
   getDetailedBudgetStatus(nowMs?: number): SpendBudgetStatus {
-    return this.spendBudgetLedger.getStatus(nowMs);
+    return this.spendBudgetLedger.getStatus(nowMs ?? this.nowFn());
   }
 
   tightenBudgetByAgent(proposed: Partial<SpendBudgetLimits>, nowMs?: number): BudgetUpdateResult {
-    return this.spendBudgetLedger.tightenBudgetByAgent(proposed, nowMs);
+    return this.spendBudgetLedger.tightenBudgetByAgent(proposed, nowMs ?? this.nowFn());
   }
 
   updateBudgetByOwner(
@@ -500,7 +500,7 @@ export class PersonalAgentKernel {
     auth: { ownerVerified: boolean },
     nowMs?: number,
   ): BudgetUpdateResult {
-    return this.spendBudgetLedger.updateBudgetByOwner(proposed, auth, nowMs);
+    return this.spendBudgetLedger.updateBudgetByOwner(proposed, auth, nowMs ?? this.nowFn());
   }
 
   reserveProactiveBudget(taskId: string, maxUsd: number, nowMs?: number): ProactiveReservationResult {

@@ -19,6 +19,7 @@ public enum FusionWindowKind: String, Equatable, Sendable {
     case artifact
     case browser
     case wayland
+    case computer
     case panel
     case settings
     case classic
@@ -27,6 +28,38 @@ public enum FusionWindowKind: String, Equatable, Sendable {
         guard let raw else { return .artifact }
         return FusionWindowKind(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? .artifact
     }
+
+    public var parksOnClose: Bool {
+        switch self {
+        case .browser, .wayland, .computer:
+            return true
+        case .artifact, .panel, .settings, .classic:
+            return false
+        }
+    }
+
+    public var defaultSize: (width: Double, height: Double) {
+        switch self {
+        case .computer: return (1280, 800)
+        case .browser: return (1220, 820)
+        case .artifact: return (1120, 760)
+        case .panel: return (1040, 700)
+        case .wayland: return (980, 660)
+        case .settings: return (880, 640)
+        case .classic: return (1360, 880)
+        }
+    }
+}
+
+/// Resolves whether macOS should stay in `.regular` (Dock icon visible) or drop back to
+/// `.accessory` (menu bar + floating orb only, Dock icon hidden) for Native Fusion windows.
+public func shouldUseRegularActivationPolicyForFusion(
+    hasVisibleNativeWindows: Bool,
+    hasVisibleClassicWindow: Bool,
+    isAccessoryUIElement: Bool
+) -> Bool {
+    if !isAccessoryUIElement { return true }
+    return hasVisibleNativeWindows || hasVisibleClassicWindow
 }
 
 public struct FusionRect: Equatable, Sendable {
@@ -452,6 +485,8 @@ public func formatFusionWindowTitle(
         return "Hi0"
     case .settings:
         return isZh ? "Hi0 设置" : "Hi0 Settings"
+    case .computer:
+        return isZh ? "Zero 的电脑" : "Zero's Computer"
     case .browser:
         let fallback = isZh ? "Hi0 浏览器" : "Hi0 Browser"
         if stripped.isEmpty || stripped == "Hi0 浏览器" || stripped == "Hi0 Browser" {

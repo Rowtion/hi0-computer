@@ -75,7 +75,7 @@ export function formatAppTitle(
   app: Pick<GuestAppInfo, 'id' | 'title'>,
   localeOverride?: LocaleId,
 ): string {
-  if (app.id === 'files') return t('catalog.app.files', undefined, localeOverride);
+  if (app.id === 'files' || app.id === 'thunar') return t('catalog.app.files', undefined, localeOverride);
   if (app.id === 'foot' || app.id === 'terminal') return t('catalog.app.terminal', undefined, localeOverride);
   if (app.id === 'activity' || app.id === '__hi0_activity__') {
     return t('catalog.app.activity', undefined, localeOverride);
@@ -272,6 +272,8 @@ const KNOWN_WINDOW_APP_LABELS: Record<string, { id: string; label?: string; labe
   chromium: { id: 'chromium', labelKey: 'catalog.app.browser' },
   'chromium-browser': { id: 'chromium', labelKey: 'catalog.app.browser' },
   foot: { id: 'foot', labelKey: 'catalog.app.terminal' },
+  thunar: { id: 'thunar', labelKey: 'catalog.app.files' },
+  'org.xfce.thunar': { id: 'thunar', labelKey: 'catalog.app.files' },
   'libreoffice-startcenter': { id: 'libreoffice-startcenter', label: 'LibreOffice' },
   'libreoffice-writer': { id: 'libreoffice-writer', label: 'LibreOffice Writer' },
   'libreoffice-calc': { id: 'libreoffice-calc', label: 'LibreOffice Calc' },

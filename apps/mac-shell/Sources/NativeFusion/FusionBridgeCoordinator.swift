@@ -10,8 +10,10 @@ final class FusionBridgeCoordinator: NSObject {
     private var wakeWordController: FusionWakeWordController?
     private var hotkeys: FusionGlobalHotkeys?
     private let isHubReady: () -> Bool
+    private let isClassicWindowVisible: () -> Bool
     private let onOpenClassicDesktop: () -> Void
     private let onWakeWordStateChanged: (Bool) -> Void
+    private let onWindowVisibilityChanged: () -> Void
     private let onLog: (String) -> Void
 
     var currentCorner: FusionCorner {
@@ -24,6 +26,10 @@ final class FusionBridgeCoordinator: NSObject {
 
     var isWakeWordEnabled: Bool {
         wakeWordController?.isEnabled == true
+    }
+
+    var hasVisibleNativeWindows: Bool {
+        windowManager.hasAnyOpenNativeWindow
     }
 
     var hasAnyVisibleSurface: Bool {
@@ -39,16 +45,21 @@ final class FusionBridgeCoordinator: NSObject {
         currentAppearance: @escaping () -> NSAppearance?,
         scriptMessageHandlerNames: [String],
         isHubReady: @escaping () -> Bool,
+        isClassicWindowVisible: @escaping () -> Bool = { false },
         onOpenClassicDesktop: @escaping () -> Void,
         onWakeWordStateChanged: @escaping (Bool) -> Void = { _ in },
+        onWindowVisibilityChanged: @escaping () -> Void = {},
         onQuit: @escaping () -> Void,
         onLog: @escaping (String) -> Void
     ) {
         self.isHubReady = isHubReady
+        self.isClassicWindowVisible = isClassicWindowVisible
         self.onOpenClassicDesktop = onOpenClassicDesktop
         self.onWakeWordStateChanged = onWakeWordStateChanged
+        self.onWindowVisibilityChanged = onWindowVisibilityChanged
         self.onLog = onLog
 
+        var visibilityCallback: () -> Void = {}
         let wm = FusionWindowManager(
             actions: FusionWindowHostActions(
                 makeConfiguration: makeConfiguration,
@@ -58,6 +69,7 @@ final class FusionBridgeCoordinator: NSObject {
                 currentLocale: currentLocale,
                 currentAppearance: currentAppearance,
                 scriptMessageHandlerNames: scriptMessageHandlerNames,
+                onWindowVisibilityChanged: { visibilityCallback() },
                 onLog: onLog
             )
         )
@@ -77,6 +89,10 @@ final class FusionBridgeCoordinator: NSObject {
             )
         )
         super.init()
+        visibilityCallback = { [weak self] in
+            self?.syncActivationPolicy()
+            self?.onWindowVisibilityChanged()
+        }
 
         let wakeController = FusionWakeWordController(
             currentLocale: currentLocale,
@@ -115,12 +131,22 @@ final class FusionBridgeCoordinator: NSObject {
         )
     }
 
+    func syncActivationPolicy() {
+        let wantRegular = shouldUseRegularActivationPolicyForFusion(
+            hasVisibleNativeWindows: windowManager.hasAnyOpenNativeWindow,
+            hasVisibleClassicWindow: isClassicWindowVisible(),
+            isAccessoryUIElement: isLSUIElementBundle()
+        )
+        let target: NSApplication.ActivationPolicy = wantRegular ? .regular : .accessory
+        if NSApp.activationPolicy() != target {
+            NSApp.setActivationPolicy(target)
+        }
+    }
+
     func startOnHubReady() {
         installHotkeys()
-        if NSApp.activationPolicy() != .regular {
-            NSApp.setActivationPolicy(.regular)
-        }
         orbController.startAndShow(hubReady: true)
+        syncActivationPolicy()
         wakeWordController?.startIfPreviouslyEnabled()
     }
 

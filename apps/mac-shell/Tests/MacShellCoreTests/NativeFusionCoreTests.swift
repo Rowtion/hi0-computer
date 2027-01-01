@@ -277,8 +277,53 @@ final class NativeFusionCoreTests: XCTestCase {
         XCTAssertEqual(formatFusionWindowTitle(kind: .panel, rawTitle: "", locale: "en"), "Hi0")
         XCTAssertEqual(formatFusionWindowTitle(kind: .panel, rawTitle: "✦ Works", locale: "zh-Hans"), "Hi0")
 
-        XCTAssertEqual(formatFusionWindowTitle(kind: .settings, rawTitle: "", locale: "zh-Hans"), "Hi0 设置")
-        XCTAssertEqual(formatFusionWindowTitle(kind: .settings, rawTitle: "ignored", locale: "en"), "Hi0 Settings")
+        XCTAssertEqual(
+            formatFusionWindowTitle(kind: .settings, rawTitle: "", locale: "zh-Hans"),
+            "Hi0 设置"
+        )
+        XCTAssertEqual(
+            formatFusionWindowTitle(kind: .settings, rawTitle: "ignored", locale: "en"),
+            "Hi0 Settings"
+        )
+
+        XCTAssertEqual(FusionWindowKind.parse("computer"), .computer)
+        XCTAssertEqual(FusionWindowKind.computer.defaultSize.width, 1280)
+        XCTAssertEqual(FusionWindowKind.computer.defaultSize.height, 800)
+        XCTAssertTrue(FusionWindowKind.computer.parksOnClose)
+        XCTAssertTrue(FusionWindowKind.browser.parksOnClose)
+        XCTAssertTrue(FusionWindowKind.wayland.parksOnClose)
+        XCTAssertFalse(FusionWindowKind.artifact.parksOnClose)
+        XCTAssertEqual(
+            formatFusionWindowTitle(kind: .computer, rawTitle: "", locale: "zh-Hans"),
+            "Zero 的电脑"
+        )
+        XCTAssertEqual(
+            formatFusionWindowTitle(kind: .computer, rawTitle: "ignored", locale: "en"),
+            "Zero's Computer"
+        )
+
+        // Opening Zero's Computer switches accessory app to .regular; closing all windows returns to .accessory
+        XCTAssertFalse(
+            shouldUseRegularActivationPolicyForFusion(
+                hasVisibleNativeWindows: false,
+                hasVisibleClassicWindow: false,
+                isAccessoryUIElement: true
+            )
+        )
+        XCTAssertTrue(
+            shouldUseRegularActivationPolicyForFusion(
+                hasVisibleNativeWindows: true,
+                hasVisibleClassicWindow: false,
+                isAccessoryUIElement: true
+            )
+        )
+        XCTAssertTrue(
+            shouldUseRegularActivationPolicyForFusion(
+                hasVisibleNativeWindows: false,
+                hasVisibleClassicWindow: false,
+                isAccessoryUIElement: false
+            )
+        )
 
         XCTAssertEqual(
             formatFusionWindowTitle(kind: .browser, rawTitle: "", locale: "zh-Hans"),

@@ -1,4 +1,9 @@
-import type { FusionNativeBridge, FusionOrbBoundsPayload, FusionPanelTab } from '@hi0/protocol';
+import type {
+  FusionNativeBridge,
+  FusionOrbBoundsPayload,
+  FusionPanelTab,
+  FusionWindowKind,
+} from '@hi0/protocol';
 import { useEffect, useState } from 'react';
 import type { LiveVoiceRuntimeState } from '../managed-agent/LiveVoiceRuntimeBridge';
 import { createVoiceLevelChannel } from '../managed-agent/live-voice-preferences';
@@ -135,7 +140,7 @@ export function decodeBase64ToFile(
 }
 
 export function openFusionNativeWindow(opts: {
-  kind: 'artifact' | 'browser' | 'wayland' | 'panel' | 'settings' | 'classic';
+  kind: FusionWindowKind;
   windowId: string;
   title: string;
   urlPath: string;

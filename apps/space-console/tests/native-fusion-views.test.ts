@@ -22,13 +22,46 @@ test('Native Fusion views reuse real Space Console components with zero parallel
   const orbSrc = readRepoFile('apps/space-console/src/fusion/FusionOrbApp.tsx');
   assert.match(orbSrc, /ZeroSpiritOrb/);
   assert.match(orbSrc, /LiveVoiceRuntimeBridge/);
-  assert.match(orbSrc, /HostBrowserViewport/);
-  assert.match(orbSrc, /passivePreview/);
+  assert.match(orbSrc, /FusionOrbPreviewViewport/);
   assert.match(orbSrc, /ResizeObserver/);
   assert.match(orbSrc, /setOrbBounds/);
   assert.match(orbSrc, /showOrbContextMenu/);
   assert.match(orbSrc, /\/api\/space\/upload/);
   assert.doesNotMatch(orbSrc, /onMouseEnter/);
+
+  const previewSrc = readRepoFile('apps/space-console/src/fusion/FusionOrbPreviewViewport.tsx');
+  assert.match(previewSrc, /WlandStage/);
+  assert.match(previewSrc, /HostBrowserViewport/);
+  assert.match(previewSrc, /passivePreview=\{true\}/);
+  assert.match(previewSrc, /passivePreview\b/);
+
+  const computerSrc = readRepoFile('apps/space-console/src/fusion/FusionComputerApp.tsx');
+  assert.ok(
+    computerSrc.split(/\r?\n/).length <= 450,
+    'FusionComputerApp.tsx must stay <= 450 lines',
+  );
+  assert.match(computerSrc, /WlandStage/);
+  assert.match(computerSrc, /subscribedSurfaces=\{undefined\}/);
+  assert.match(computerSrc, /passivePreview=\{false\}/);
+  assert.match(computerSrc, /onWindowsChange=/);
+  assert.match(computerSrc, /\/api\/control\/takeover/);
+  assert.match(computerSrc, /\/api\/control\/handback/);
+  assert.match(computerSrc, /\/api\/apps\/launch/);
+  assert.match(computerSrc, /appId:\s*'chromium'/);
+  assert.match(computerSrc, /appId:\s*'foot'/);
+  assert.match(computerSrc, /appId:\s*'thunar'/);
+  assert.doesNotMatch(
+    computerSrc,
+    /DesktopWidgetLayer|RightCompanionDrawer|SpiritOrbDock|onMouseEnter/,
+    'FusionComputerApp must never mount fake desktop widgets, companion drawer, or a duplicate Spirit Orb',
+  );
+
+  const classicAppSrc = readRepoFile('apps/space-console/src/App.tsx');
+  assert.match(
+    classicAppSrc,
+    /desktopCustom\.widgets\.filter\(\(w\) => w\.kind === 'artifact-card' \|\| w\.kind === 'intelligent-ui'\)/,
+    'Classic App.tsx must silence default ambient fake desktop widget presets (clock-card / system-stats / quick-apps)',
+  );
 
   const browserSrc = readRepoFile('apps/space-console/src/fusion/FusionBrowserApp.tsx');
   assert.match(browserSrc, /HostBrowserViewport/);
@@ -123,6 +156,7 @@ test('Modern C-End Home Window removes legacy workshop sidebar and renders float
   assert.match(css, /\.hi0-fusion-chat-column\s*\{[\s\S]*max-width:\s*860px;/);
   assert.match(css, /\.hi0-fusion-settings__sidebar\s*\{[\s\S]*width:\s*204px;/);
   assert.match(css, /\.hi0-fusion-settings__pane\s*\{[\s\S]*max-width:\s*640px;/);
+  assert.match(css, /\.hi0-fusion-computer-taskbar\s*\{[\s\S]*height:\s*36px;/);
   assert.match(css, /@starting-style/);
 });
 
@@ -164,12 +198,18 @@ test('mac-shell NativeFusion modules are thin WKWebView orchestrators with zero 
   assert.match(winSwift, /RegisterEventHotKey/);
   assert.match(winSwift, /formatFusionWindowTitle/);
   assert.match(winSwift, /FusionPanelGracePolicy/);
+  assert.match(winSwift, /entry\.kind\.parksOnClose/);
+  assert.match(winSwift, /kind\.defaultSize/);
   assert.doesNotMatch(winSwift, /AXIsProcessTrusted|CGPreflightScreenCaptureAccess/);
   assert.doesNotMatch(
     winSwift,
     /if kind == \.settings\s*\{[^}]*openSettingsWindow\(\)/,
     'openWindow(kind: .settings) must not recurse into openSettingsWindow()',
   );
+
+  const coordSwift = readRepoFile('apps/mac-shell/Sources/NativeFusion/FusionBridgeCoordinator.swift');
+  assert.match(coordSwift, /shouldUseRegularActivationPolicyForFusion/);
+  assert.match(coordSwift, /syncActivationPolicy/);
 
   const keychainSwift = readRepoFile('apps/mac-shell/Sources/NativeFusion/MacKeychainVault.swift');
   assert.match(keychainSwift, /kSecUseDataProtectionKeychain/);
@@ -205,6 +245,10 @@ test('fusion.* i18n keys exist symmetrically in en and zh-Hans locales with zero
     '隔离车间',
     '隔离浏览器',
     '隔离应用',
+    '容器',
+    '沙箱',
+    'Wayland',
+    'VM',
     '实时活跃窗',
     '经典桌面',
     '五区',
@@ -219,6 +263,10 @@ test('fusion.* i18n keys exist symmetrically in en and zh-Hans locales with zero
     /isolated workshop/i,
     /isolated browser/i,
     /isolated app/i,
+    /\bcontainer\b/i,
+    /\bsandbox\b/i,
+    /\bwayland\b/i,
+    /\bvm\b/i,
     /live workshop/i,
     /five-area/i,
     /origin-bound/i,
@@ -226,6 +274,9 @@ test('fusion.* i18n keys exist symmetrically in en and zh-Hans locales with zero
     /spend guardrails/i,
     /zero-token/i,
   ];
+
+  assert.equal(en['fusion.computer.title'], "Zero's Computer");
+  assert.equal(zh['fusion.computer.title'], 'Zero 的电脑');
 
   for (const k of enKeys) {
     const enVal = en[k] ?? '';
@@ -247,10 +298,12 @@ test('main.tsx routes ?fusion=* into Native Fusion while preserving classic desk
   assert.match(mainTsx, /FusionOrbApp/);
   assert.match(mainTsx, /FusionBrowserApp/);
   assert.match(mainTsx, /FusionWaylandApp/);
+  assert.match(mainTsx, /FusionComputerApp/);
   assert.match(mainTsx, /FusionPanelApp/);
   assert.match(mainTsx, /FusionSettingsApp/);
   assert.equal(resolveFusionRoute(''), null);
   assert.equal(resolveFusionRoute('?fusion=orb')?.mode, 'orb');
+  assert.equal(resolveFusionRoute('?fusion=computer')?.mode, 'computer');
   assert.equal(resolveFusionRoute('?fusion=settings')?.mode, 'settings');
 });
 
@@ -307,8 +360,41 @@ test('Native Fusion Layer 1 polish: long-press composer, whisper-quiet island, s
   assert.ok(showIslandMatch, 'showIsland declaration must exist');
   assert.match(
     showIslandMatch[0],
+    /\bcomposerOpen\b/,
+    'showIsland must expand when inline composer opens',
+  );
+  assert.match(
+    showIslandMatch[0],
     /\bdropTargetActive\b/,
     'showIsland must auto-expand the drop target pill when a system drag begins',
+  );
+  assert.match(
+    showIslandMatch[0],
+    /\bhasDecisionCapsule\b/,
+    'showIsland must expand for active decision/artifact/done capsules',
+  );
+  assert.match(
+    showIslandMatch[0],
+    /Boolean\(alertTone\)/,
+    'showIsland must expand for warning/danger alerts',
+  );
+  assert.doesNotMatch(
+    showIslandMatch[0],
+    /liveVoice\.active|activeTaskCount|agentActivity/,
+    'Bare corner orb must NOT persistently expand Dynamic Island during normal live voice or quiet background tasks',
+  );
+
+  // Two-stage click-through: 1st orb click during background task toggles mini preview;
+  // 2nd click on preview card collapses it and launches 16:10 Zero\'s Computer (1280x800).
+  assert.match(
+    orbSrc,
+    /if \(\(activeTaskCount > 0 \|\| Boolean\(control\.agentActivity\)\) && !liveVoice\.active\)\s*\{\s*toggleViewport\(\);\s*return;\s*\}/,
+    'Single click on bare orb while background task runs (outside voice) must toggle mini live preview',
+  );
+  assert.match(
+    orbSrc,
+    /openFusionNativeWindow\(\{[\s\S]*?kind:\s*'computer'[\s\S]*?windowId:\s*'computer'[\s\S]*?urlPath:\s*'\/\?fusion=computer'[\s\S]*?width:\s*1280[\s\S]*?height:\s*800/,
+    'Expanding mini live preview must open 1280x800 16:10 Zero\'s Computer native window',
   );
   assert.match(
     orbSrc,
@@ -355,12 +441,13 @@ test('Native Fusion Layer 1 polish: long-press composer, whisper-quiet island, s
   assert.match(orbSrc, /\/api\/personal\/vault\/offers\//);
   assert.match(orbSrc, /\/api\/personal\/budget/);
 
-  // Extracted Live Viewport card with direct click-to-expand + hover affordance
+  // Extracted Live Viewport card with direct click-to-expand + hover affordance -> Zero's Computer
   const viewportSrc = readRepoFile('apps/space-console/src/fusion/FusionLiveViewportCard.tsx');
   assert.match(viewportSrc, /useAnimatedPresence/);
   assert.match(viewportSrc, /data-orientation/);
   assert.match(viewportSrc, /fusion-live-viewport-expand-canvas/);
-  assert.match(viewportSrc, /fusion\.orb\.clickToTakeOver/);
+  assert.match(viewportSrc, /fusion\.orb\.expandComputer/);
+  assert.match(viewportSrc, /onExpandComputer/);
   assert.doesNotMatch(viewportSrc, /onMouseEnter/);
 
   // Multi-Task concurrency popover

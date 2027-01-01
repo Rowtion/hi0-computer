@@ -55,6 +55,8 @@ export ELECTRON_OZONE_PLATFORM_HINT="${ELECTRON_OZONE_PLATFORM_HINT:-wayland}"
 export MOZ_ENABLE_WAYLAND="${MOZ_ENABLE_WAYLAND:-1}"
 export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-wayland}"
 export SAL_USE_VCLPLUGIN="${SAL_USE_VCLPLUGIN:-gtk3}"
+export XCURSOR_THEME="${XCURSOR_THEME:-Bibata-Modern-Classic}"
+export XCURSOR_SIZE="${XCURSOR_SIZE:-24}"
 export APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"
 export PIPEWIRE_RUNTIME_DIR="${PIPEWIRE_RUNTIME_DIR:-/run/hi0-gui}"
 export PULSE_RUNTIME_PATH="${PULSE_RUNTIME_PATH:-/run/hi0-gui/pulse}"
@@ -126,8 +128,10 @@ if [ -n "${PS1-}" ] && [ -n "${BASH_VERSION-}" ]; then
     unset __hi0_ec __hi0_dir __hi0_git __hi0_arr
   }
 
-  case ";${PROMPT_COMMAND-};" in
-    *";__hi0_update_ps1;"*) ;;
-    *) PROMPT_COMMAND="__hi0_update_ps1${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
-  esac
+  if ! command -v starship >/dev/null 2>&1; then
+    case ";${PROMPT_COMMAND-};" in
+      *";__hi0_update_ps1;"*) ;;
+      *) PROMPT_COMMAND="__hi0_update_ps1${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
+    esac
+  fi
 fi

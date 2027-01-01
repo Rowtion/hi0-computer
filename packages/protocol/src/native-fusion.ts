@@ -10,6 +10,7 @@ export type FusionWindowKind =
   | 'artifact'
   | 'browser'
   | 'wayland'
+  | 'computer'
   | 'panel'
   | 'settings'
   | 'classic';
@@ -20,6 +21,7 @@ export type FusionRoute =
   | { mode: 'orb'; corner: FusionCorner }
   | { mode: 'browser' }
   | { mode: 'wayland'; surfaceKey: string }
+  | { mode: 'computer' }
   | { mode: 'panel'; tab: FusionPanelTab }
   | { mode: 'settings' };
 
@@ -111,7 +113,7 @@ export function normalizeFusionPanelTab(raw: string | null | undefined): FusionP
 }
 
 /**
- * Parse `?fusion=<orb|browser|wayland|panel|settings>` query params into a discriminated union route.
+ * Parse `?fusion=<orb|browser|wayland|computer|panel|settings>` query params into a discriminated union route.
  * Returns `null` when classic full Space Console should mount.
  */
 export function resolveFusionRoute(search: string): FusionRoute | null {
@@ -128,6 +130,9 @@ export function resolveFusionRoute(search: string): FusionRoute | null {
     if (mode === 'wayland') {
       const surfaceKey = (params.get('surface') ?? '').trim();
       return { mode: 'wayland', surfaceKey };
+    }
+    if (mode === 'computer') {
+      return { mode: 'computer' };
     }
     if (mode === 'panel') {
       return { mode: 'panel', tab: normalizeFusionPanelTab(params.get('tab')) };

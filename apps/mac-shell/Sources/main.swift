@@ -730,8 +730,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 currentAppearance: { [weak self] in self?.window?.appearance },
                 scriptMessageHandlerNames: AppDelegate.scriptMessageHandlerNames,
                 isHubReady: { [weak self] in self?.hubReady == true },
+                isClassicWindowVisible: { [weak self] in self?.window?.isVisible == true && self?.userHidWindow == false },
                 onOpenClassicDesktop: { [weak self] in self?.showMainWindow() },
                 onWakeWordStateChanged: { [weak self] _ in self?.refreshStatusMenuTitles() },
+                onWindowVisibilityChanged: { [weak self] in self?.syncPowerAssertion() },
                 onQuit: { [weak self] in self?.quitApplication() },
                 onLog: { [weak self] msg in self?.logShell(msg) }
             )
@@ -2314,7 +2316,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             hideUnloadWorkItem = work
             DispatchQueue.main.asyncAfter(deadline: .now() + hideUnloadGraceSeconds, execute: work)
         }
-        if isAccessoryUIElement && NSApp.activationPolicy() != .accessory {
+        if isAccessoryUIElement && !(fusionCoordinator?.hasVisibleNativeWindows == true) && NSApp.activationPolicy() != .accessory {
             NSApp.setActivationPolicy(.accessory)
         }
         refreshStatusMenuTitles()

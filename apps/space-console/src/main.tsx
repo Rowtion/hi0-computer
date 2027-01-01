@@ -44,6 +44,12 @@ const FusionWaylandApp = lazy(() =>
   })),
 );
 
+const FusionComputerApp = lazy(() =>
+  import('./fusion/FusionComputerApp').then((m) => ({
+    default: m.FusionComputerApp,
+  })),
+);
+
 const FusionPanelApp = lazy(() =>
   import('./fusion/FusionPanelApp').then((m) => ({
     default: m.FusionPanelApp,
@@ -150,6 +156,10 @@ createRoot(document.getElementById('root')!).render(
                 ) : fusionRoute?.mode === 'wayland' ? (
                   <Suspense fallback={null}>
                     <FusionWaylandApp surfaceKey={fusionRoute.surfaceKey} />
+                  </Suspense>
+                ) : fusionRoute?.mode === 'computer' ? (
+                  <Suspense fallback={null}>
+                    <FusionComputerApp />
                   </Suspense>
                 ) : fusionRoute?.mode === 'panel' ? (
                   <Suspense fallback={null}>

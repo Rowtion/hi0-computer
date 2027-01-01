@@ -294,6 +294,8 @@ impl FusionWindowManager {
     ) {
         let key = if kind == FusionWindowKind::Settings {
             "settings"
+        } else if kind == FusionWindowKind::Computer {
+            "computer"
         } else {
             window_id.trim()
         }

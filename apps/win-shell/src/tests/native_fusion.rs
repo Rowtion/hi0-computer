@@ -34,6 +34,12 @@ fn parses_corners_window_kinds_and_launch_flags() {
             (980.0, 660.0),
         ),
         (
+            Some("computer"),
+            FusionWindowKind::Computer,
+            true,
+            (1280.0, 800.0),
+        ),
+        (
             Some("panel"),
             FusionWindowKind::Panel,
             false,
@@ -178,6 +184,13 @@ fn formats_localized_window_titles_and_sanitizes_paths() {
         (FusionWindowKind::Panel, "Works", "en", "Hi0"),
         (FusionWindowKind::Settings, "ignored", "zh-Hans", "Hi0 设置"),
         (FusionWindowKind::Settings, "ignored", "en", "Hi0 Settings"),
+        (FusionWindowKind::Computer, "", "zh-Hans", "Zero 的电脑"),
+        (
+            FusionWindowKind::Computer,
+            "ignored",
+            "en",
+            "Zero's Computer",
+        ),
         (FusionWindowKind::Classic, "", "en", "Hi0"),
         (FusionWindowKind::Classic, "✦ Custom", "en", "Custom"),
         // Strips leading star prefix and stays idempotent when already formatted
@@ -210,6 +223,7 @@ fn formats_localized_window_titles_and_sanitizes_paths() {
         "/?fusion=settings",
         "/?fusion=browser",
         "/?fusion=wayland&surface=foot",
+        "/?fusion=computer",
         "/?artifact=my%20doc&nativeWindow=1",
     ] {
         assert_eq!(sanitize_local_path(valid).as_deref(), Some(valid));

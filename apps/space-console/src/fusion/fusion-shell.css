@@ -221,6 +221,23 @@ html[data-hi0-fusion='orb'] #root {
   overflow: hidden;
 }
 
+.hi0-fusion-orb-preview-stage {
+  position: relative;
+  width: 344px;
+  height: 215px;
+  overflow: hidden;
+  pointer-events: none;
+  background: var(--hi0-preview-dark-surface);
+}
+
+.hi0-fusion-orb-preview-stage__inner {
+  width: 1280px;
+  height: 800px;
+  transform: scale(0.26875);
+  transform-origin: top left;
+  pointer-events: none;
+}
+
 .hi0-fusion-live-viewport__click-layer {
   position: absolute;
   inset: 0;
@@ -817,6 +834,170 @@ html[data-hi0-fusion='orb'] #root {
   min-height: 0;
   width: 100%;
   overflow: hidden;
+}
+
+/* Layer 2C: Pure 16:10 Zero's Computer Native Window + 36px Matte Taskbar */
+.hi0-fusion-computer {
+  background: var(--hi0-preview-dark-surface);
+}
+
+.hi0-fusion-computer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  height: 40px;
+  padding: 0 12px;
+  background: var(--hi0-chrome);
+  border-bottom: 1px solid var(--hi0-os-surface-hairline);
+  flex-shrink: 0;
+}
+
+.hi0-fusion-computer-bar__status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.hi0-fusion-computer-bar__activity {
+  font-size: 12px;
+  color: var(--hi0-ink-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hi0-fusion-computer-bar__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.hi0-fusion-computer-stage {
+  background: var(--hi0-preview-dark-surface);
+}
+
+.hi0-fusion-computer-taskbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 10px;
+  background: var(--hi0-preview-dark-surface);
+  color: var(--hi0-preview-dark-ink);
+  border-top: 1px solid var(--hi0-os-surface-hairline);
+  flex-shrink: 0;
+  user-select: none;
+  box-sizing: border-box;
+}
+
+.hi0-fusion-computer-taskbar__apps {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding-inline-end: 8px;
+  border-inline-end: 1px solid var(--hi0-os-surface-hairline);
+}
+
+.hi0-fusion-computer-taskbar__app {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--hi0-preview-dark-ink);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--duration-fast) var(--ease-standard);
+}
+
+.hi0-fusion-computer-taskbar__app:hover,
+.hi0-fusion-computer-taskbar__app[data-focused='true'] {
+  background: var(--hi0-preview-dark-window);
+}
+
+.hi0-fusion-computer-taskbar__app[data-open='true'] {
+  border-color: var(--hi0-os-surface-hairline);
+}
+
+.hi0-fusion-computer-taskbar__windows {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.hi0-fusion-computer-taskbar__windows::-webkit-scrollbar {
+  display: none;
+}
+
+.hi0-fusion-computer-taskbar__win {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  max-width: 196px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--hi0-preview-dark-ink);
+  font-size: 12px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background var(--duration-fast) var(--ease-standard),
+    opacity var(--duration-fast) var(--ease-standard);
+}
+
+.hi0-fusion-computer-taskbar__win:hover,
+.hi0-fusion-computer-taskbar__win[data-focused='true'] {
+  background: var(--hi0-preview-dark-window);
+  border-color: var(--hi0-os-surface-hairline);
+}
+
+.hi0-fusion-computer-taskbar__win[data-minimized='true'] {
+  opacity: 0.62;
+}
+
+.hi0-fusion-computer-taskbar__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--hi0-ink-tertiary);
+  flex-shrink: 0;
+}
+
+.hi0-fusion-computer-taskbar__win[data-focused='true'] .hi0-fusion-computer-taskbar__dot {
+  background: var(--md-sys-color-secondary);
+}
+
+.hi0-fusion-computer-taskbar__win-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hi0-fusion-computer-taskbar__clock {
+  flex-shrink: 0;
+  padding-inline-start: 8px;
+  border-inline-start: 1px solid var(--hi0-os-surface-hairline);
+  color: var(--hi0-preview-dark-ink);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
 }
 
 /* Layer 3: Modern C-End Main Window (Unified Floating Top Bar + Spotlight Hero + Gallery / Chat) */

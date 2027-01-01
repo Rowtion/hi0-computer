@@ -45,6 +45,9 @@ test('resolveFusionRoute parses orb, browser, wayland, panel, and dedicated sett
     mode: 'wayland',
     surfaceKey: 'foot-1',
   });
+  assert.deepEqual(resolveFusionRoute('?fusion=computer'), {
+    mode: 'computer',
+  });
   assert.deepEqual(resolveFusionRoute('?fusion=panel'), {
     mode: 'panel',
     tab: 'works',

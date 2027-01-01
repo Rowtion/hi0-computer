@@ -10,7 +10,7 @@ interface FusionLiveViewportCardProps {
   corner: FusionCorner;
   title: string;
   aiActive: boolean;
-  onExpandBrowser: () => void;
+  onExpandComputer: () => void;
   onCollapse: () => void;
   children: ReactNode;
 }
@@ -18,14 +18,15 @@ interface FusionLiveViewportCardProps {
 /**
  * Attached passive Live Viewport preview card above/below the corner Spirit Orb.
  * Animates open/closed smoothly with corner-aware transform origin, and clicking directly
- * on the preview canvas expands the interactive `✦ Hi0` Browser window for quick takeover.
+ * on the preview canvas or expand action collapses the preview and opens the 16:10
+ * "Zero's Computer" native window.
  */
 export function FusionLiveViewportCard({
   open,
   corner,
   title,
   aiActive,
-  onExpandBrowser,
+  onExpandComputer,
   onCollapse,
   children,
 }: FusionLiveViewportCardProps) {
@@ -34,7 +35,7 @@ export function FusionLiveViewportCard({
   if (!rendered) return null;
 
   const orientation = corner.startsWith('top-') ? 'top' : 'bottom';
-  const expandLabel = t('fusion.orb.clickToTakeOver');
+  const expandLabel = t('fusion.orb.expandComputer');
 
   return (
     <section
@@ -56,9 +57,9 @@ export function FusionLiveViewportCard({
           <IconButton
             size="sm"
             variant="ghost"
-            aria-label={t('fusion.orb.expandWindow')}
-            title={t('fusion.orb.expandWindow')}
-            onClick={onExpandBrowser}
+            aria-label={expandLabel}
+            title={expandLabel}
+            onClick={onExpandComputer}
           >
             <ExternalLink size={13} aria-hidden="true" />
           </IconButton>
@@ -79,7 +80,7 @@ export function FusionLiveViewportCard({
           className="hi0-fusion-live-viewport__click-layer"
           aria-label={expandLabel}
           title={expandLabel}
-          onClick={onExpandBrowser}
+          onClick={onExpandComputer}
           data-testid="fusion-live-viewport-expand-canvas"
         >
           <span className="hi0-fusion-live-viewport__affordance" aria-hidden="true">

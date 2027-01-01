@@ -60,6 +60,7 @@ pub enum FusionWindowKind {
     Artifact,
     Browser,
     Wayland,
+    Computer,
     Panel,
     Settings,
     Classic,
@@ -70,6 +71,7 @@ impl FusionWindowKind {
         match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
             Some("browser") => Self::Browser,
             Some("wayland") => Self::Wayland,
+            Some("computer") => Self::Computer,
             Some("panel") => Self::Panel,
             Some("settings") => Self::Settings,
             Some("classic") => Self::Classic,
@@ -82,6 +84,7 @@ impl FusionWindowKind {
             Self::Artifact => "artifact",
             Self::Browser => "browser",
             Self::Wayland => "wayland",
+            Self::Computer => "computer",
             Self::Panel => "panel",
             Self::Settings => "settings",
             Self::Classic => "classic",
@@ -89,11 +92,12 @@ impl FusionWindowKind {
     }
 
     pub const fn parks_on_close(self) -> bool {
-        matches!(self, Self::Browser | Self::Wayland)
+        matches!(self, Self::Browser | Self::Wayland | Self::Computer)
     }
 
     pub const fn default_size(self) -> (f64, f64) {
         match self {
+            Self::Computer => (1280.0, 800.0),
             Self::Browser => (1220.0, 820.0),
             Self::Settings => (880.0, 640.0),
             Self::Artifact => (1120.0, 760.0),
@@ -258,6 +262,12 @@ pub fn format_fusion_window_title(kind: FusionWindowKind, raw_title: &str, local
     match kind {
         FusionWindowKind::Panel => "Hi0".to_string(),
         FusionWindowKind::Settings => if is_zh { "Hi0 设置" } else { "Hi0 Settings" }.to_string(),
+        FusionWindowKind::Computer => if is_zh {
+            "Zero 的电脑"
+        } else {
+            "Zero's Computer"
+        }
+        .to_string(),
         FusionWindowKind::Browser => {
             let fallback = if is_zh {
                 "Hi0 浏览器"

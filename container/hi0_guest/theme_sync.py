@@ -11,6 +11,15 @@ DEFAULT_THEMES_DIR = "/usr/local/lib/hi0/themes"
 LOCAL_THEMES_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "configs"
 )
+DEFAULT_CURSOR_THEME = "Bibata-Modern-Classic"
+DEFAULT_CURSOR_SIZE = "24"
+
+
+def _resolve_gtk_icon_theme(prefer_dark: bool) -> str:
+    preferred = "Papirus-Dark" if prefer_dark else "Papirus"
+    if os.path.isdir(os.path.join("/usr/share/icons", preferred)):
+        return preferred
+    return "hicolor"
 
 
 def _update_gtk_ini_dark(path: str, prefer_dark: bool) -> None:
@@ -25,8 +34,11 @@ def _update_gtk_ini_dark(path: str, prefer_dark: bool) -> None:
     if not any(line.strip().lower() == "[settings]" for line in lines):
         lines.insert(0, "[Settings]")
     val = "1" if prefer_dark else "0"
-    adwaita_icons_present = os.path.isdir("/usr/share/icons/Adwaita")
+    icon_theme = _resolve_gtk_icon_theme(prefer_dark)
     replaced_dark = False
+    replaced_icon = False
+    replaced_cursor = False
+    replaced_cursor_size = False
     replaced_animations = False
     replaced_cursor_blink = False
     out_lines: list[str] = []
@@ -37,6 +49,18 @@ def _update_gtk_ini_dark(path: str, prefer_dark: bool) -> None:
             if not replaced_dark:
                 out_lines.append(f"gtk-application-prefer-dark-theme={val}")
                 replaced_dark = True
+        elif key == "gtk-icon-theme-name":
+            if not replaced_icon:
+                out_lines.append(f"gtk-icon-theme-name={icon_theme}")
+                replaced_icon = True
+        elif key == "gtk-cursor-theme-name":
+            if not replaced_cursor:
+                out_lines.append(f"gtk-cursor-theme-name={DEFAULT_CURSOR_THEME}")
+                replaced_cursor = True
+        elif key == "gtk-cursor-theme-size":
+            if not replaced_cursor_size:
+                out_lines.append(f"gtk-cursor-theme-size={DEFAULT_CURSOR_SIZE}")
+                replaced_cursor_size = True
         elif key == "gtk-enable-animations":
             if not replaced_animations:
                 out_lines.append("gtk-enable-animations=0")
@@ -47,15 +71,16 @@ def _update_gtk_ini_dark(path: str, prefer_dark: bool) -> None:
                 replaced_cursor_blink = True
         elif key == "gtk-cursor-blink-time":
             continue
-        elif (
-            not adwaita_icons_present
-            and stripped.lower() == "gtk-icon-theme-name=adwaita"
-        ):
-            out_lines.append("gtk-icon-theme-name=hicolor")
         else:
             out_lines.append(line)
     if not replaced_dark:
         out_lines.append(f"gtk-application-prefer-dark-theme={val}")
+    if not replaced_icon:
+        out_lines.append(f"gtk-icon-theme-name={icon_theme}")
+    if not replaced_cursor:
+        out_lines.append(f"gtk-cursor-theme-name={DEFAULT_CURSOR_THEME}")
+    if not replaced_cursor_size:
+        out_lines.append(f"gtk-cursor-theme-size={DEFAULT_CURSOR_SIZE}")
     if not replaced_animations:
         out_lines.append("gtk-enable-animations=0")
     if not replaced_cursor_blink:

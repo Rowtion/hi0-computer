@@ -4980,10 +4980,10 @@ export function App() {
               </Suspense>
             ) : null}
 
-            {desktopCustom.widgets.length > 0 ? (
+            {desktopCustom.widgets.some((w) => w.kind === 'artifact-card' || w.kind === 'intelligent-ui') ? (
               <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
                 <DesktopWidgetLayer
-                  widgets={desktopCustom.widgets}
+                  widgets={desktopCustom.widgets.filter((w) => w.kind === 'artifact-card' || w.kind === 'intelligent-ui')}
                   receded={
                     companionDrawerOpen ||
                     browserCanvasSummary.stageVisible ||

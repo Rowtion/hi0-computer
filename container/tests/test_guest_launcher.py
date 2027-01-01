@@ -922,6 +922,7 @@ Categories=TextEditor;
                 gtk3_text = f.read()
             self.assertIn("gtk-application-prefer-dark-theme=0", gtk3_text)
             self.assertIn("gtk-icon-theme-name=hicolor", gtk3_text)
+            self.assertIn("gtk-cursor-theme-name=Bibata-Modern-Classic", gtk3_text)
             self.assertNotIn("gtk-icon-theme-name=Adwaita", gtk3_text)
             self.assertIn("gtk-enable-animations=0", gtk3_text)
             self.assertIn("gtk-cursor-blink=0", gtk3_text)

@@ -38,6 +38,13 @@ RUN set -euo pipefail; \
     xdg-utils \
     desktop-file-utils \
     hicolor-icon-theme \
+    papirus-icon-theme \
+    librsvg2-common \
+    bibata-cursor-theme \
+    thunar \
+    starship \
+    gtk-update-icon-cache \
+    sassc \
     foot \
     at-spi2-core \
     dbus-x11 \
@@ -61,6 +68,27 @@ RUN set -euo pipefail; \
     fonts-jetbrains-mono \
     fonts-noto-color-emoji \
     "${gpu_pkgs[@]}" \
+ && rm -rf /usr/share/icons/Papirus-Light \
+ && gtk-update-icon-cache -f /usr/share/icons/Papirus \
+ && gtk-update-icon-cache -f /usr/share/icons/Papirus-Dark \
+ && find /usr/share/icons -mindepth 1 -maxdepth 1 -type d -name 'Bibata-*' ! -name 'Bibata-Modern-Classic' -exec rm -rf {} + \
+ && python3 -c 'import os, struct; cdir = "/usr/share/icons/Bibata-Modern-Classic/cursors"; keep = {24, 32, 48}; [None for name in (os.listdir(cdir) if os.path.isdir(cdir) else []) for p in [os.path.join(cdir, name)] if (not os.path.islink(p) and os.path.isfile(p)) and (lambda d: len(d) >= 16 and d[:4] == b"Xcur" and (lambda hsz, ver, ntoc: (lambda tocs: (lambda imgs: (lambda chosen: (lambda kept: (open(p, "wb").write(b"".join([struct.pack("<4sIII", b"Xcur", 16, ver, len(kept)), *[struct.pack("<III", t, s, o) for (t, s, _), o in zip(kept, [16 + len(kept) * 12 + sum(len(c) for _, _, c in kept[:i]) for i in range(len(kept))])], *[c for _, _, c in kept]])) if kept and len(kept) < len(tocs) else None))([(t, s, d[pos:pos + struct.unpack_from("<I", d, pos)[0] + (struct.unpack_from("<II", d, pos + 16)[0] * struct.unpack_from("<II", d, pos + 16)[1] * 4 if t == 0xfffd0002 else struct.unpack_from("<I", d, pos + 16)[0])]) for t, s, pos in tocs if (t != 0xfffd0002 or s in chosen) and t in (0xfffd0001, 0xfffd0002)]))(keep if any(s in keep for _, s, _ in imgs) else ({min((s for _, s, _ in imgs), key=lambda x: abs(x - 24))} if imgs else set())))([t for t in tocs if t[0] == 0xfffd0002]))([struct.unpack_from("<III", d, hsz + i * 12) for i in range(ntoc)]))(*struct.unpack_from("<III", d, 4)))(open(p, "rb").read())]' \
+ && mkdir -p /tmp/colloid-dl \
+ && curl -fsSL "https://github.com/vinceliuice/Colloid-gtk-theme/archive/refs/tags/2026-08-08.tar.gz" -o /tmp/colloid-dl/colloid.tar.gz \
+ && printf '%s  %s\n' "58ca27f47a2ba0d7de441ea3ed8a42c8f42b693d8935c4836f6bf5ba7fc84cc1" /tmp/colloid-dl/colloid.tar.gz | sha256sum -c - \
+ && tar -xzf /tmp/colloid-dl/colloid.tar.gz -C /tmp/colloid-dl \
+ && /tmp/colloid-dl/Colloid-gtk-theme-2026-08-08/install.sh -d /usr/share/themes -c dark -s compact --tweaks black rimless \
+ && rm -rf /usr/share/themes/Colloid-Dark-Compact-hdpi \
+           /usr/share/themes/Colloid-Dark-Compact-xhdpi \
+           /usr/share/themes/Colloid-Dark-Compact/cinnamon \
+           /usr/share/themes/Colloid-Dark-Compact/gnome-shell \
+           /usr/share/themes/Colloid-Dark-Compact/metacity-1 \
+           /usr/share/themes/Colloid-Dark-Compact/xfwm4 \
+           /usr/share/themes/Colloid-Dark-Compact/labwc \
+           /usr/share/themes/Colloid-Dark-Compact/plank \
+           /usr/share/themes/Colloid-Dark-Compact/gtk-2.0 \
+           /tmp/colloid-dl \
+ && DEBIAN_FRONTEND=noninteractive apt-get purge -y --auto-remove sassc \
  && apt-get clean \
  && rm -rf /var/lib/apt/lists/* /etc/dpkg/dpkg.cfg.d/hi0-wland
 
@@ -162,6 +190,8 @@ RUN chmod 0644 /etc/wsl.conf \
     'MOZ_ENABLE_WAYLAND=1' \
     'SDL_VIDEODRIVER=wayland' \
     'SAL_USE_VCLPLUGIN=gtk3' \
+    'XCURSOR_THEME=Bibata-Modern-Classic' \
+    'XCURSOR_SIZE=24' \
     >> /etc/environment \
  && chmod 0644 /etc/environment
 
@@ -176,6 +206,7 @@ COPY configs/fonts-local.conf \
      configs/gtk-light.css \
      configs/gtk-4.0-dark.css \
      configs/gtk-4.0-light.css \
+     configs/starship.toml \
      /tmp/hi0-configs/
 RUN install -D -m 0644 /tmp/hi0-configs/fonts-local.conf /etc/fonts/local.conf \
  && install -D -m 0644 /tmp/hi0-configs/hi0-profile.sh /etc/profile.d/hi0-tools.sh \
@@ -196,9 +227,11 @@ RUN install -D -m 0644 /tmp/hi0-configs/fonts-local.conf /etc/fonts/local.conf \
  && install -D -m 0644 /tmp/hi0-configs/gtk-dark.css /usr/local/lib/hi0/themes/gtk-dark.css \
  && install -D -m 0644 /tmp/hi0-configs/foot-light.ini /usr/local/lib/hi0/themes/foot-light.ini \
  && install -D -m 0644 /tmp/hi0-configs/foot-dark.ini /usr/local/lib/hi0/themes/foot-dark.ini \
- && printf '\n[ -f /etc/profile.d/hi0-tools.sh ] && . /etc/profile.d/hi0-tools.sh\n' >> /etc/bash.bashrc \
- && printf '\n[ -f /etc/profile.d/hi0-tools.sh ] && . /etc/profile.d/hi0-tools.sh\n' >> /etc/skel/.bashrc \
- && printf '\n[ -f /etc/profile.d/hi0-tools.sh ] && . /etc/profile.d/hi0-tools.sh\n' >> /home/guiuser/.bashrc \
+ && install -D -m 0644 /tmp/hi0-configs/starship.toml /etc/skel/.config/starship.toml \
+ && install -D -m 0644 /tmp/hi0-configs/starship.toml /home/guiuser/.config/starship.toml \
+ && printf '\n[ -f /etc/profile.d/hi0-tools.sh ] && . /etc/profile.d/hi0-tools.sh\ncommand -v starship >/dev/null 2>&1 && eval "$(starship init bash)"\n' >> /etc/bash.bashrc \
+ && printf '\n[ -f /etc/profile.d/hi0-tools.sh ] && . /etc/profile.d/hi0-tools.sh\ncommand -v starship >/dev/null 2>&1 && eval "$(starship init bash)"\n' >> /etc/skel/.bashrc \
+ && printf '\n[ -f /etc/profile.d/hi0-tools.sh ] && . /etc/profile.d/hi0-tools.sh\ncommand -v starship >/dev/null 2>&1 && eval "$(starship init bash)"\n' >> /home/guiuser/.bashrc \
  && chown guiuser:guiuser /home/guiuser/.bashrc \
  && chmod 0644 /home/guiuser/.bashrc \
  && printf '%s\n' \
