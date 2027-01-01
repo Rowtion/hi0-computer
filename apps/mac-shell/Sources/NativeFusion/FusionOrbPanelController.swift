@@ -131,6 +131,7 @@ struct FusionOrbHostActions {
     let uiDelegate: WKUIDelegate
     let currentLocale: () -> String
     let onOpenPanel: (String) -> Void
+    let onOpenComputer: () -> Void
     let onOpenSettings: () -> Void
     let onQuit: () -> Void
     let onLog: (String) -> Void

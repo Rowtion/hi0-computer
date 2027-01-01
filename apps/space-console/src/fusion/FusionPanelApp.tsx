@@ -6,6 +6,7 @@ import {
   FolderOpen,
   Layers,
   Mic,
+  Monitor,
   Plus,
   Search,
   Settings,
@@ -37,7 +38,7 @@ import {
 import { openInFinder } from '../settings/space-types';
 import { useHubStatusPollingLifecycle } from '../stores/hub-status-store';
 import { Button, ChromeButton, IconButton, Input } from '../ui';
-import { FUSION_FOCUS_SESSION_STORAGE_KEY } from './fusion-orb-helpers';
+import { FUSION_FOCUS_SESSION_STORAGE_KEY, openFusionNativeWindow } from './fusion-orb-helpers';
 
 const LazyHi0ImPanel = lazy(() =>
   import('../managed-agent/Hi0ImPanel').then((m) => ({ default: m.Hi0ImPanel })),
@@ -320,6 +321,26 @@ export function FusionPanelApp({ initialTab }: FusionPanelAppProps) {
               <span>{t('fusion.panel.newChat')}</span>
             </Button>
           ) : null}
+
+          <IconButton
+            size="sm"
+            variant="ghost"
+            aria-label={t('fusion.computer.openComputer')}
+            title={t('fusion.computer.openComputer')}
+            data-testid="fusion-panel-open-computer"
+            onClick={() =>
+              openFusionNativeWindow({
+                kind: 'computer',
+                windowId: 'computer',
+                title: t('fusion.computer.title'),
+                urlPath: '/?fusion=computer',
+                width: 1280,
+                height: 800,
+              })
+            }
+          >
+            <Monitor size={15} strokeWidth={1.8} aria-hidden="true" />
+          </IconButton>
 
           <IconButton
             size="sm"

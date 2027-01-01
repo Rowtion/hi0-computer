@@ -250,6 +250,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var statusToggleWindowItem: NSMenuItem?
     private var statusFusionVoiceItem: NSMenuItem?
     private var statusFusionPanelItem: NSMenuItem?
+    private var statusFusionComputerItem: NSMenuItem?
     private var statusFusionSettingsItem: NSMenuItem?
     private var statusRuntimeItem: NSMenuItem?
     private var statusBrowserItem: NSMenuItem?
@@ -1783,33 +1784,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let s = shellStrings
         if isNativeFusionEnabled {
             let panelItem = NSMenuItem(title: "", action: #selector(openFusionPanelFromMenu), keyEquivalent: "")
-            panelItem.target = self
-            statusFusionPanelItem = panelItem
-            menu.addItem(panelItem)
-
+            panelItem.target = self; statusFusionPanelItem = panelItem; menu.addItem(panelItem)
+            let computerItem = NSMenuItem(title: "", action: #selector(openFusionComputerFromMenu), keyEquivalent: "")
+            computerItem.target = self; statusFusionComputerItem = computerItem; menu.addItem(computerItem)
             let voiceItem = NSMenuItem(title: "", action: #selector(toggleFusionVoice), keyEquivalent: "")
-            voiceItem.target = self
-            statusFusionVoiceItem = voiceItem
-            menu.addItem(voiceItem)
-
+            voiceItem.target = self; statusFusionVoiceItem = voiceItem; menu.addItem(voiceItem)
             let orbItem = NSMenuItem(title: "", action: #selector(toggleFusionOrb), keyEquivalent: "")
-            orbItem.target = self
-            statusToggleWindowItem = orbItem
-            menu.addItem(orbItem)
-
+            orbItem.target = self; statusToggleWindowItem = orbItem; menu.addItem(orbItem)
             menu.addItem(.separator())
-
             let settingsItem = NSMenuItem(title: "", action: #selector(openFusionSettingsFromMenu), keyEquivalent: "")
-            settingsItem.target = self
-            statusFusionSettingsItem = settingsItem
-            menu.addItem(settingsItem)
-
+            settingsItem.target = self; statusFusionSettingsItem = settingsItem; menu.addItem(settingsItem)
             menu.addItem(.separator())
-
             let quitItem = NSMenuItem(title: "", action: #selector(quitApplication), keyEquivalent: "")
-            quitItem.target = self
-            statusQuitItem = quitItem
-            menu.addItem(quitItem)
+            quitItem.target = self; statusQuitItem = quitItem; menu.addItem(quitItem)
         } else {
             let toggleItem = NSMenuItem(title: s.openSpace, action: #selector(toggleMainWindow), keyEquivalent: "")
             toggleItem.target = self
@@ -1857,6 +1844,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let isZh = currentLocale.lowercased().hasPrefix("zh")
             let orbVisible = fusionCoordinator?.isOrbVisible == true
             statusFusionPanelItem?.title = isZh ? "打开 Hi0  ⌃⌥K" : "Open Hi0  ⌃⌥K"
+            statusFusionComputerItem?.title = isZh ? "打开 Zero 的电脑" : "Open Zero's Computer"
             statusFusionVoiceItem?.title = isZh ? "开始语音对话  ⌃⌥Space" : "Start Voice  ⌃⌥Space"
             statusToggleWindowItem?.title = orbVisible
                 ? (isZh ? "隐藏悬浮球" : "Hide Orb")
@@ -1886,6 +1874,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc private func openFusionPanelFromMenu() {
         fusionCoordinator?.openPanel(tab: "works")
+    }
+
+    @objc private func openFusionComputerFromMenu() {
+        fusionCoordinator?.openComputerWindow(isZh: currentLocale.lowercased().hasPrefix("zh"))
     }
 
     @objc private func openFusionSettingsFromMenu() {

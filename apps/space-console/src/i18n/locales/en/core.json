@@ -292,6 +292,7 @@
   "fusion.browser.urlPlaceholder": "Search or enter URL…",
   "fusion.wayland.title": "Hi0 App",
   "fusion.computer.title": "Zero's Computer",
+  "fusion.computer.openComputer": "Open Zero's Computer",
   "fusion.computer.aiControl": "Zero is in control · Click anywhere to take over",
   "fusion.computer.humanControl": "You're in control",
   "fusion.computer.takeOver": "Take over",

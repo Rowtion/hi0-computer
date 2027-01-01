@@ -33,6 +33,14 @@ extension FusionOrbPanelController {
         panelItem.target = self
         menu.addItem(panelItem)
 
+        let computerItem = NSMenuItem(
+            title: isZh ? "打开 Zero 的电脑" : "Open Zero's Computer",
+            action: #selector(handleMenuOpenComputer),
+            keyEquivalent: ""
+        )
+        computerItem.target = self
+        menu.addItem(computerItem)
+
         menu.addItem(.separator())
 
         let cornerTitle = isZh ? "停靠角落" : "Move to Corner"
@@ -94,6 +102,10 @@ extension FusionOrbPanelController {
 
     @objc private func handleMenuOpenPanel() {
         actions.onOpenPanel("works")
+    }
+
+    @objc private func handleMenuOpenComputer() {
+        actions.onOpenComputer()
     }
 
     @objc private func handleMenuSelectCorner(_ sender: NSMenuItem) {

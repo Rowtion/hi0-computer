@@ -292,6 +292,7 @@
   "fusion.browser.urlPlaceholder": "输入网址或搜索…",
   "fusion.wayland.title": "Hi0 应用",
   "fusion.computer.title": "Zero 的电脑",
+  "fusion.computer.openComputer": "打开 Zero 的电脑",
   "fusion.computer.aiControl": "Zero 操作中 · 点击任意处接管键鼠",
   "fusion.computer.humanControl": "你在接管中",
   "fusion.computer.takeOver": "接管键鼠",

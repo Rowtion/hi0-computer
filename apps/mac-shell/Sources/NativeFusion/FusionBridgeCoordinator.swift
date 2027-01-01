@@ -83,6 +83,17 @@ final class FusionBridgeCoordinator: NSObject {
                 uiDelegate: uiDelegate,
                 currentLocale: currentLocale,
                 onOpenPanel: { tab in wm.openPanel(tab: tab) },
+                onOpenComputer: {
+                    let isZh = currentLocale().lowercased().hasPrefix("zh")
+                    wm.openWindow(
+                        windowId: "computer",
+                        kind: .computer,
+                        title: isZh ? "Zero 的电脑" : "Zero's Computer",
+                        urlPath: "/?fusion=computer",
+                        width: 1280,
+                        height: 800
+                    )
+                },
                 onOpenSettings: { wm.openSettingsWindow() },
                 onQuit: onQuit,
                 onLog: onLog
@@ -183,6 +194,18 @@ final class FusionBridgeCoordinator: NSObject {
     func openSettingsWindow() {
         guard isHubReady() else { return }
         windowManager.openSettingsWindow()
+    }
+
+    func openComputerWindow(isZh: Bool) {
+        guard isHubReady() else { return }
+        windowManager.openWindow(
+            windowId: "computer",
+            kind: .computer,
+            title: isZh ? "Zero 的电脑" : "Zero's Computer",
+            urlPath: "/?fusion=computer",
+            width: 1280,
+            height: 800
+        )
     }
 
     func reloadOrb() {
