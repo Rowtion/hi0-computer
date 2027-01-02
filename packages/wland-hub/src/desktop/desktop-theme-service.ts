@@ -1,5 +1,4 @@
 import {
-  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -10,7 +9,7 @@ import {
   writeFileSync,
   type FSWatcher,
 } from 'node:fs';
-import { extname, join, relative, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import type {
   CompiledDesktopWidget,
   DesktopLayoutDefinition,
@@ -20,26 +19,39 @@ import type {
   DesktopWidgetEntry,
   HubServerEvent,
 } from '@hi0/protocol';
+import { isValidAppIconId, type ResolvedAppIcon } from '../app-icons.js';
 import { transformArtifactScript } from '../artifacts/artifact-jsx.js';
 import {
-  BUNDLED_WALLPAPER_FILENAME,
   DEFAULT_DESKTOP_STYLE_CSS,
   DEFAULT_DESKTOP_THEME_ID,
-  DEFAULT_GRUVBOX_FOREST_LAYOUT,
-  DEFAULT_GRUVBOX_FOREST_THEME,
+  DEFAULT_NORDIC_DARK_LAYOUT,
+  DEFAULT_NORDIC_DARK_THEME,
   DEFAULT_VANTAGE_CLOCK_TSX,
-  DEFAULT_WALLPAPER_FILENAME,
-  resolveBundledDesktopAssetsDir,
-} from './default-gruvbox-forest.js';
+} from './default-nordic-dark.js';
 
 const WATCH_DEBOUNCE_MS = 50;
 const SAFE_THEME_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const SAFE_TOKEN_NAME_RE = /^--hi0-desk-[a-z0-9-]{1,48}$/;
 const MAX_STYLE_CSS_BYTES = 128 * 1024;
 const MAX_WIDGET_SOURCE_BYTES = 128 * 1024;
+const MAX_CUSTOM_ICON_BYTES = 512 * 1024;
 const WIDGET_EXPORT_DEFAULT_RE = /^[ \t]*export[ \t]+default[ \t]+/m;
 const WIDGET_NAMED_EXPORT_RE =
   /^[ \t]*export[ \t]+((?:async[ \t]+)?(?:function|const|let|var|class)\b)/gm;
+
+const CUSTOM_ICON_EXTS: ReadonlyArray<{ ext: string; contentType: string }> = [
+  { ext: 'svg', contentType: 'image/svg+xml' },
+  { ext: 'png', contentType: 'image/png' },
+  { ext: 'webp', contentType: 'image/webp' },
+];
+
+const CUSTOM_ICON_ALIASES: Readonly<Record<string, readonly string[]>> = {
+  chromium: ['chromium', 'chromium-browser', 'web-browser'],
+  foot: ['foot', 'utilities-terminal', 'terminal'],
+  thunar: ['thunar', 'org.xfce.thunar', 'system-file-manager'],
+  files: ['files', 'system-file-manager', 'thunar', 'org.xfce.thunar'],
+  folder: ['folder', 'folder-nordic', 'inode-directory'],
+};
 
 export interface DesktopThemeServiceOptions {
   getSpaceDir: () => string | null;
@@ -79,14 +91,10 @@ function sanitizeThemeDefinition(
   const name =
     typeof rec.name === 'string' && rec.name.trim()
       ? rec.name.trim().slice(0, 64)
-      : DEFAULT_GRUVBOX_FOREST_THEME.name;
+      : DEFAULT_NORDIC_DARK_THEME.name;
   const colorScheme = rec.colorScheme === 'light' ? 'light' : 'dark';
-  const wallpaper =
-    typeof rec.wallpaper === 'string' && rec.wallpaper.trim() && !rec.wallpaper.includes('..')
-      ? rec.wallpaper.trim()
-      : DEFAULT_WALLPAPER_FILENAME;
 
-  const tokens: Record<string, string> = { ...DEFAULT_GRUVBOX_FOREST_THEME.tokens };
+  const tokens: Record<string, string> = { ...DEFAULT_NORDIC_DARK_THEME.tokens };
   if (rec.tokens && typeof rec.tokens === 'object') {
     for (const [k, v] of Object.entries(rec.tokens as Record<string, unknown>)) {
       if (SAFE_TOKEN_NAME_RE.test(k) && typeof v === 'string' && v.trim().length > 0 && v.length <= 160) {
@@ -95,7 +103,7 @@ function sanitizeThemeDefinition(
     }
   }
 
-  let containerSync: DesktopThemeContainerSync | undefined = DEFAULT_GRUVBOX_FOREST_THEME.containerSync;
+  let containerSync: DesktopThemeContainerSync | undefined = DEFAULT_NORDIC_DARK_THEME.containerSync;
   if (rec.containerSync && typeof rec.containerSync === 'object') {
     const cs = rec.containerSync as Record<string, unknown>;
     const footPalette: Record<string, string> = {};
@@ -116,7 +124,7 @@ function sanitizeThemeDefinition(
     };
   }
 
-  return { id, name, colorScheme, wallpaper, tokens, containerSync };
+  return { id, name, colorScheme, tokens, containerSync };
 }
 
 function sanitizeLayoutDefinition(raw: unknown): DesktopLayoutDefinition {
@@ -128,18 +136,18 @@ function sanitizeLayoutDefinition(raw: unknown): DesktopLayoutDefinition {
   const top =
     typeof rawInsets.top === 'number' && Number.isFinite(rawInsets.top)
       ? Math.max(0, Math.min(160, Math.round(rawInsets.top)))
-      : DEFAULT_GRUVBOX_FOREST_LAYOUT.stageInsets.top;
+      : DEFAULT_NORDIC_DARK_LAYOUT.stageInsets.top;
   const bottom =
     typeof rawInsets.bottom === 'number' && Number.isFinite(rawInsets.bottom)
       ? Math.max(0, Math.min(160, Math.round(rawInsets.bottom)))
-      : DEFAULT_GRUVBOX_FOREST_LAYOUT.stageInsets.bottom;
+      : DEFAULT_NORDIC_DARK_LAYOUT.stageInsets.bottom;
 
   const rawTopBar =
     rec.topBar && typeof rec.topBar === 'object' ? (rec.topBar as Record<string, unknown>) : {};
   const height =
     typeof rawTopBar.height === 'number' && Number.isFinite(rawTopBar.height)
       ? Math.max(24, Math.min(56, Math.round(rawTopBar.height)))
-      : DEFAULT_GRUVBOX_FOREST_LAYOUT.topBar.height;
+      : DEFAULT_NORDIC_DARK_LAYOUT.topBar.height;
   const floating = typeof rawTopBar.floating === 'boolean' ? rawTopBar.floating : true;
 
   const rawDock =
@@ -147,13 +155,13 @@ function sanitizeLayoutDefinition(raw: unknown): DesktopLayoutDefinition {
   const iconSize =
     typeof rawDock.iconSize === 'number' && Number.isFinite(rawDock.iconSize)
       ? Math.max(24, Math.min(56, Math.round(rawDock.iconSize)))
-      : DEFAULT_GRUVBOX_FOREST_LAYOUT.dock.iconSize;
+      : DEFAULT_NORDIC_DARK_LAYOUT.dock.iconSize;
   const pinnedApps = Array.isArray(rawDock.pinnedApps)
     ? rawDock.pinnedApps
         .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
         .map((item) => item.trim())
         .slice(0, 16)
-    : [...DEFAULT_GRUVBOX_FOREST_LAYOUT.dock.pinnedApps];
+    : [...DEFAULT_NORDIC_DARK_LAYOUT.dock.pinnedApps];
 
   const widgets: DesktopWidgetEntry[] = Array.isArray(rec.widgets)
     ? rec.widgets
@@ -165,7 +173,7 @@ function sanitizeLayoutDefinition(raw: unknown): DesktopLayoutDefinition {
           enabled: w.enabled !== false,
         }))
         .filter((w) => w.file.length > 0 && !w.file.includes('..'))
-    : DEFAULT_GRUVBOX_FOREST_LAYOUT.widgets.map((w) => ({ ...w }));
+    : DEFAULT_NORDIC_DARK_LAYOUT.widgets.map((w) => ({ ...w }));
 
   return {
     stageInsets: { top, bottom },
@@ -190,7 +198,6 @@ export class DesktopThemeService {
   private debounceTimer: NodeJS.Timeout | null = null;
   private lastContainerSyncFingerprint = '';
   private cachedState: DesktopShellStateDto | null = null;
-  private cachedWallpaperPath: string | null = null;
 
   constructor(options: DesktopThemeServiceOptions) {
     this.options = options;
@@ -208,10 +215,14 @@ export class DesktopThemeService {
 
     const themeDir = join(desktopRoot, 'themes', DEFAULT_DESKTOP_THEME_ID);
     const widgetsDir = join(desktopRoot, 'widgets');
+    const iconsDir = join(desktopRoot, 'icons');
+    const iconThemesDir = join(desktopRoot, 'icon-themes');
 
     try {
       mkdirSync(themeDir, { recursive: true });
       mkdirSync(widgetsDir, { recursive: true });
+      mkdirSync(iconsDir, { recursive: true });
+      mkdirSync(iconThemesDir, { recursive: true });
 
       const activePath = join(desktopRoot, 'active.json');
       if (!existsSync(activePath)) {
@@ -236,7 +247,7 @@ export class DesktopThemeService {
       if (!existsSync(themeJsonPath)) {
         writeFileSync(
           themeJsonPath,
-          `${JSON.stringify(DEFAULT_GRUVBOX_FOREST_THEME, null, 2)}\n`,
+          `${JSON.stringify(DEFAULT_NORDIC_DARK_THEME, null, 2)}\n`,
           'utf8',
         );
       }
@@ -245,17 +256,9 @@ export class DesktopThemeService {
       if (!existsSync(layoutJsonPath)) {
         writeFileSync(
           layoutJsonPath,
-          `${JSON.stringify(DEFAULT_GRUVBOX_FOREST_LAYOUT, null, 2)}\n`,
+          `${JSON.stringify(DEFAULT_NORDIC_DARK_LAYOUT, null, 2)}\n`,
           'utf8',
         );
-      }
-
-      const wallpaperTarget = join(themeDir, DEFAULT_WALLPAPER_FILENAME);
-      if (!existsSync(wallpaperTarget)) {
-        const bundled = join(resolveBundledDesktopAssetsDir(), BUNDLED_WALLPAPER_FILENAME);
-        if (existsSync(bundled)) {
-          copyFileSync(bundled, wallpaperTarget);
-        }
       }
     } catch {
       // Ignore initialization write errors on read-only workspaces
@@ -267,8 +270,6 @@ export class DesktopThemeService {
 
   private buildStateFromDisk(desktopRoot: string | null): DesktopShellStateDto {
     if (!desktopRoot || !existsSync(desktopRoot)) {
-      const bundled = join(resolveBundledDesktopAssetsDir(), BUNDLED_WALLPAPER_FILENAME);
-      this.cachedWallpaperPath = existsSync(bundled) ? bundled : null;
       const compiledDefault = transformArtifactScript(
         'vantage-clock.tsx',
         adaptWidgetSourceForSandbox(DEFAULT_VANTAGE_CLOCK_TSX),
@@ -278,12 +279,9 @@ export class DesktopThemeService {
         iconRevision: this.iconRevision,
         activeThemeId: DEFAULT_DESKTOP_THEME_ID,
         desktopDir: '.desktop',
-        theme: DEFAULT_GRUVBOX_FOREST_THEME,
-        layout: DEFAULT_GRUVBOX_FOREST_LAYOUT,
+        theme: DEFAULT_NORDIC_DARK_THEME,
+        layout: DEFAULT_NORDIC_DARK_LAYOUT,
         styleCss: DEFAULT_DESKTOP_STYLE_CSS,
-        wallpaperUrl: this.cachedWallpaperPath
-          ? `/api/desktop/wallpaper?v=${this.revision}`
-          : null,
         widgets: [
           {
             id: 'vantage-clock',
@@ -312,44 +310,26 @@ export class DesktopThemeService {
 
     const activeThemeDir = join(realRoot, 'themes', activeThemeId);
     const themeRaw = safeReadUtf8(join(activeThemeDir, 'theme.json'), 64 * 1024);
-    let theme = DEFAULT_GRUVBOX_FOREST_THEME;
+    let theme = DEFAULT_NORDIC_DARK_THEME;
     if (themeRaw) {
       try {
         theme = sanitizeThemeDefinition(JSON.parse(themeRaw), activeThemeId);
       } catch {
-        theme = { ...DEFAULT_GRUVBOX_FOREST_THEME, id: activeThemeId };
+        theme = { ...DEFAULT_NORDIC_DARK_THEME, id: activeThemeId };
       }
     }
 
     const layoutRaw = safeReadUtf8(join(activeThemeDir, 'layout.json'), 64 * 1024);
-    let layout = DEFAULT_GRUVBOX_FOREST_LAYOUT;
+    let layout = DEFAULT_NORDIC_DARK_LAYOUT;
     if (layoutRaw) {
       try {
         layout = sanitizeLayoutDefinition(JSON.parse(layoutRaw));
       } catch {
-        layout = DEFAULT_GRUVBOX_FOREST_LAYOUT;
+        layout = DEFAULT_NORDIC_DARK_LAYOUT;
       }
     }
 
     const styleCss = safeReadUtf8(join(realRoot, 'style.css'), MAX_STYLE_CSS_BYTES) ?? '';
-
-    let wallpaperPath: string | null = null;
-    const candidateWallpaper = resolve(activeThemeDir, theme.wallpaper);
-    if (isConfinedPath(realRoot, candidateWallpaper) && existsSync(candidateWallpaper)) {
-      try {
-        const st = lstatSync(candidateWallpaper);
-        if (!st.isSymbolicLink() && st.isFile()) {
-          wallpaperPath = candidateWallpaper;
-        }
-      } catch {
-        wallpaperPath = null;
-      }
-    }
-    if (!wallpaperPath) {
-      const bundled = join(resolveBundledDesktopAssetsDir(), BUNDLED_WALLPAPER_FILENAME);
-      if (existsSync(bundled)) wallpaperPath = bundled;
-    }
-    this.cachedWallpaperPath = wallpaperPath;
 
     const widgets: CompiledDesktopWidget[] = [];
     for (const w of layout.widgets) {
@@ -395,7 +375,6 @@ export class DesktopThemeService {
       theme,
       layout,
       styleCss,
-      wallpaperUrl: wallpaperPath ? `/api/desktop/wallpaper?v=${this.revision}` : null,
       widgets,
     };
   }
@@ -408,20 +387,53 @@ export class DesktopThemeService {
     return this.cachedState;
   }
 
-  getWallpaperFile(): { path: string; contentType: string } | null {
-    this.getState();
-    const filePath = this.cachedWallpaperPath;
-    if (!filePath || !existsSync(filePath)) return null;
-    const ext = extname(filePath).toLowerCase();
-    const contentType =
-      ext === '.png'
-        ? 'image/png'
-        : ext === '.webp'
-          ? 'image/webp'
-          : ext === '.svg'
-            ? 'image/svg+xml'
-            : 'image/jpeg';
-    return { path: filePath, contentType };
+  /**
+   * Resolves a user- or Agent-authored drop-in icon override directly from
+   * `/workspace/.desktop/themes/<activeTheme>/icons/<id>.{svg,png,webp}` or
+   * `/workspace/.desktop/icons/<id>.{svg,png,webp}` (zero container boot required).
+   */
+  resolveCustomIcon(iconId: string): ResolvedAppIcon | null {
+    if (!isValidAppIconId(iconId)) return null;
+    const desktopRoot = this.ensureInitialized();
+    if (!desktopRoot || !existsSync(desktopRoot)) return null;
+
+    let realRoot: string;
+    try {
+      realRoot = realpathSync(desktopRoot);
+    } catch {
+      return null;
+    }
+
+    const state = this.getState();
+    const searchDirs = [
+      join(realRoot, 'themes', state.activeThemeId, 'icons'),
+      join(realRoot, 'icons'),
+    ];
+    const stems = CUSTOM_ICON_ALIASES[iconId.toLowerCase()] ?? [iconId];
+
+    for (const dir of searchDirs) {
+      if (!isConfinedPath(realRoot, dir) || !existsSync(dir)) continue;
+      for (const stem of stems) {
+        if (!isValidAppIconId(stem)) continue;
+        for (const { ext, contentType } of CUSTOM_ICON_EXTS) {
+          const candidate = join(dir, `${stem}.${ext}`);
+          if (!isConfinedPath(realRoot, candidate) || !existsSync(candidate)) continue;
+          try {
+            const st = lstatSync(candidate);
+            if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > MAX_CUSTOM_ICON_BYTES) {
+              continue;
+            }
+            const data = readFileSync(candidate);
+            if (data.byteLength > 0) {
+              return { data, contentType, ext };
+            }
+          } catch {
+            // Ignore unreadable candidate
+          }
+        }
+      }
+    }
+    return null;
   }
 
   async syncContainerIfChanged(force = false): Promise<boolean> {
@@ -455,8 +467,21 @@ export class DesktopThemeService {
     const root = this.ensureInitialized();
     this.revision += 1;
     this.cachedState = this.buildStateFromDisk(root);
-    await this.syncContainerIfChanged(forceContainerSync);
-    const next = this.cachedState;
+    const syncedContainer = await this.syncContainerIfChanged(forceContainerSync);
+    if (!syncedContainer) {
+      if (this.options.clearAppIconCache) {
+        await this.options.clearAppIconCache().catch(() => undefined);
+      }
+      this.iconRevision += 1;
+      if (this.cachedState) {
+        this.cachedState = { ...this.cachedState, iconRevision: this.iconRevision };
+      }
+    }
+    if (root) {
+      this.watchedSpaceDir = null;
+      this.ensureWatchers(root);
+    }
+    const next = this.cachedState!;
     this.options.broadcastControlEvent({
       type: 'desktop.theme_updated',
       seq: this.options.nextSeq(),
@@ -481,15 +506,20 @@ export class DesktopThemeService {
     this.watchedSpaceDir = desktopRoot;
 
     const dirsToWatch = new Set<string>([desktopRoot]);
-    const widgetsDir = join(desktopRoot, 'widgets');
-    if (existsSync(widgetsDir)) dirsToWatch.add(widgetsDir);
+    for (const sub of ['widgets', 'icons', 'icon-themes']) {
+      const subDir = join(desktopRoot, sub);
+      if (existsSync(subDir)) dirsToWatch.add(subDir);
+    }
     const themesDir = join(desktopRoot, 'themes');
     if (existsSync(themesDir)) {
       dirsToWatch.add(themesDir);
       try {
         for (const entry of readdirSync(themesDir, { withFileTypes: true })) {
           if (entry.isDirectory()) {
-            dirsToWatch.add(join(themesDir, entry.name));
+            const entryDir = join(themesDir, entry.name);
+            dirsToWatch.add(entryDir);
+            const entryIconsDir = join(entryDir, 'icons');
+            if (existsSync(entryIconsDir)) dirsToWatch.add(entryIconsDir);
           }
         }
       } catch {

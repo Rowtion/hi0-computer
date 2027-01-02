@@ -49,6 +49,9 @@ test('Native Fusion views reuse real Space Console components with zero parallel
   assert.match(computerSrc, /\/api\/control\/takeover/);
   assert.match(computerSrc, /\/api\/control\/handback/);
   assert.match(computerSrc, /\/api\/apps\/launch/);
+  assert.match(computerSrc, /WallpaperLayer/);
+  assert.match(computerSrc, /WallpaperCredit/);
+  assert.match(computerSrc, /\/api\/wallpaper/);
   assert.match(computerSrc, /DesktopTopBar/);
   assert.match(computerSrc, /DesktopFloatingDock/);
   assert.match(computerSrc, /DesktopLauncherOverlay/);
@@ -56,8 +59,8 @@ test('Native Fusion views reuse real Space Console components with zero parallel
   assert.match(computerSrc, /DesktopWidgetSandbox/);
   assert.doesNotMatch(
     computerSrc,
-    /DesktopWidgetLayer|RightCompanionDrawer|SpiritOrbDock|onMouseEnter/,
-    'FusionComputerApp must never mount fake desktop widgets, companion drawer, or a duplicate Spirit Orb',
+    /DesktopWidgetLayer|RightCompanionDrawer|SpiritOrbDock|onMouseEnter|hi0-desk-wallpaper|\/api\/desktop\/wallpaper/,
+    'FusionComputerApp must never mount fake desktop widgets, companion drawer, duplicate Spirit Orb, or bundled desktop wallpaper',
   );
   assert.doesNotMatch(
     orbSrc,

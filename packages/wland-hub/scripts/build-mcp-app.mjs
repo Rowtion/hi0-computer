@@ -13,8 +13,6 @@ const firewallSrcFile = resolve(pkgRoot, '..', '..', 'container', 'firewall.py')
 const firewallOutFile = join(distDir, 'firewall.py');
 const artifactLibsSrcDir = join(pkgRoot, 'assets', 'artifact-libs');
 const artifactLibsOutDir = join(distDir, 'artifact-libs');
-const desktopAssetsSrcDir = join(pkgRoot, 'assets', 'desktop');
-const desktopAssetsOutDir = join(distDir, 'desktop');
 
 async function bundleEntry(entry) {
   const result = await build({
@@ -187,15 +185,4 @@ if (existsSync(artifactLibsSrcDir)) {
     copiedLibs += 1;
   }
   console.log(`[build-mcp-app] synced ${copiedLibs} offline artifact libs -> ${artifactLibsOutDir}`);
-}
-
-if (existsSync(desktopAssetsSrcDir)) {
-  mkdirSync(desktopAssetsOutDir, { recursive: true });
-  let copiedDesktop = 0;
-  for (const name of readdirSync(desktopAssetsSrcDir)) {
-    if (name.startsWith('.')) continue;
-    copyFileSync(join(desktopAssetsSrcDir, name), join(desktopAssetsOutDir, name));
-    copiedDesktop += 1;
-  }
-  console.log(`[build-mcp-app] synced ${copiedDesktop} desktop assets -> ${desktopAssetsOutDir}`);
 }

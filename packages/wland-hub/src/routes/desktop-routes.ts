@@ -1,4 +1,4 @@
-import { createReadStream, lstatSync, readdirSync, statSync } from 'node:fs';
+import { lstatSync, readdirSync, statSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { extname, join, relative, resolve } from 'node:path';
 import type { DesktopFileEntryDto, DesktopFilesListingDto, DesktopThemeContainerSync, HubServerEvent } from '@hi0/protocol';
@@ -147,29 +147,6 @@ function createDesktopRouteHandler(options: DesktopRoutesOptions) {
       return true;
     }
 
-    if (req.method === 'GET' && url.pathname === '/api/desktop/wallpaper') {
-      const wp = options.desktopTheme.getWallpaperFile();
-      if (!wp) {
-        res.writeHead(404);
-        res.end();
-        return true;
-      }
-      try {
-        const st = statSync(wp.path);
-        res.writeHead(200, {
-          'Content-Type': wp.contentType,
-          'Content-Length': String(st.size),
-          'Cache-Control': 'no-cache',
-          'X-Content-Type-Options': 'nosniff',
-        });
-        createReadStream(wp.path).pipe(res);
-      } catch {
-        res.writeHead(404);
-        res.end();
-      }
-      return true;
-    }
-
     const iconMatch =
       req.method === 'GET' ? url.pathname.match(/^\/api\/desktop\/icon\/([^/]+)$/) : null;
     if (iconMatch) {
@@ -180,6 +157,18 @@ function createDesktopRouteHandler(options: DesktopRoutesOptions) {
         return true;
       }
       try {
+        const customIcon = options.desktopTheme.resolveCustomIcon(iconId);
+        if (customIcon) {
+          res.writeHead(200, {
+            'Content-Type': customIcon.contentType,
+            'Content-Length': String(customIcon.data.byteLength),
+            'Cache-Control': 'no-cache',
+            'X-Content-Type-Options': 'nosniff',
+            'Content-Security-Policy': "default-src 'none'; sandbox",
+          });
+          res.end(customIcon.data);
+          return true;
+        }
         const resolved = await options.iconStore.resolveIcon(
           {
             id: iconId,

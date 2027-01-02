@@ -15,6 +15,7 @@ import { setLocale } from '../i18n';
 import { appendViewerTokenToUrl } from '../lib/hub-auth';
 import { ReconnectingWebSocket } from '../lib/reconnecting-ws';
 import { notifyArtifactsChanged } from '../artifacts/artifacts-list-store';
+import { syncCustomWallpaper, syncServerWallpaperState } from '../wallpapers';
 import type { FusionBudgetCheckpoint } from './FusionDecisionCapsule';
 
 export interface FusionArtifactArrival {
@@ -173,6 +174,10 @@ export function useFusionControlEvents(options?: {
             setTakeoverReason(asNonEmptyString(msg.reason));
           } else if (msg.type === 'desktop.theme_updated') {
             setDesktopRevision((prev) => prev + 1);
+          } else if (msg.type === 'wallpaper.changed') {
+            const resolvedUrl = msg.url ? appendViewerTokenToUrl(msg.url) : null;
+            syncCustomWallpaper(msg.hasCustom ? resolvedUrl : null);
+            syncServerWallpaperState(msg.state ?? null);
           } else if (msg.type === 'theme.changed') {
             const theme = msg.theme === 'light' || msg.theme === 'dark' ? msg.theme : null;
             if (theme) {

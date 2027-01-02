@@ -13,11 +13,54 @@ LOCAL_THEMES_DIR = os.path.join(
 )
 DEFAULT_CURSOR_THEME = "Bibata-Modern-Classic"
 DEFAULT_CURSOR_SIZE = "24"
-DEFAULT_DARK_GTK_THEME = "Colloid-Dark-Compact-Gruvbox"
-FALLBACK_DARK_GTK_THEME = "Colloid-Dark-Compact"
-DEFAULT_DARK_ICON_THEME = "Gruvbox-Plus-Dark"
-FALLBACK_DARK_ICON_THEME = "Papirus-Dark"
-DEFAULT_LIGHT_ICON_THEME = "Papirus"
+DEFAULT_DARK_GTK_THEME = "Colloid-Dark-Compact"
+FALLBACK_DARK_GTK_THEME = "Adwaita-dark"
+DEFAULT_DARK_ICON_THEME = "Papirus-Dark"
+FALLBACK_DARK_ICON_THEME = "Adwaita"
+DEFAULT_LIGHT_ICON_THEME = "Papirus-Dark"
+
+
+def _icon_theme_roots(home_dir: str | None = None) -> tuple[str, ...]:
+    resolved_home = home_dir or (
+        "/home/guiuser" if os.path.isdir("/home/guiuser") else os.path.expanduser("~")
+    )
+    return (
+        "/workspace/.desktop/icon-themes",
+        os.path.join(resolved_home, ".local", "share", "icons"),
+        "/opt/hi0-apps/user/icons",
+        "/usr/share/icons",
+    )
+
+
+def _gtk_theme_roots(home_dir: str | None = None) -> tuple[str, ...]:
+    resolved_home = home_dir or (
+        "/home/guiuser" if os.path.isdir("/home/guiuser") else os.path.expanduser("~")
+    )
+    return (
+        "/workspace/.desktop/gtk-themes",
+        os.path.join(resolved_home, ".local", "share", "themes"),
+        "/usr/share/themes",
+    )
+
+
+def _bridge_workspace_theme_into_xdg(
+    workspace_dir: str, xdg_parent: str, name: str
+) -> None:
+    src = os.path.join(workspace_dir, name)
+    if not os.path.isdir(src) or os.path.islink(src):
+        return
+    try:
+        os.makedirs(xdg_parent, exist_ok=True)
+        dst = os.path.join(xdg_parent, name)
+        if os.path.islink(dst):
+            if os.readlink(dst) != src:
+                os.unlink(dst)
+                os.symlink(src, dst)
+        elif not os.path.exists(dst):
+            os.symlink(src, dst)
+    except OSError:
+        pass
+
 
 _SAFE_THEME_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _HEX6_RE = re.compile(r"^#?([0-9a-fA-F]{6})$")
@@ -43,30 +86,44 @@ def _sanitize_theme_name(raw: str | None) -> str | None:
     return val
 
 
-def _resolve_gtk_icon_theme(prefer_dark: bool, requested: str | None = None) -> str:
+def _find_installed_icon_theme(name: str, home_dir: str | None = None) -> bool:
+    return any(
+        os.path.isdir(os.path.join(root, name)) for root in _icon_theme_roots(home_dir)
+    )
+
+
+def _find_installed_gtk_theme(name: str, home_dir: str | None = None) -> bool:
+    return any(
+        os.path.isdir(os.path.join(root, name)) for root in _gtk_theme_roots(home_dir)
+    )
+
+
+def _resolve_gtk_icon_theme(
+    prefer_dark: bool, requested: str | None = None, home_dir: str | None = None
+) -> str:
     clean = _sanitize_theme_name(requested)
-    if clean and os.path.isdir(os.path.join("/usr/share/icons", clean)):
+    if clean and _find_installed_icon_theme(clean, home_dir):
         return clean
     candidates = (
         (DEFAULT_DARK_ICON_THEME, FALLBACK_DARK_ICON_THEME)
         if prefer_dark
-        else (DEFAULT_LIGHT_ICON_THEME,)
+        else ("Papirus", DEFAULT_LIGHT_ICON_THEME, FALLBACK_DARK_ICON_THEME)
     )
     for cand in candidates:
-        if os.path.isdir(os.path.join("/usr/share/icons", cand)):
+        if _find_installed_icon_theme(cand, home_dir):
             return cand
     return "hicolor"
 
 
 def _resolve_gtk_theme_name(
-    prefer_dark: bool, requested: str | None = None
+    prefer_dark: bool, requested: str | None = None, home_dir: str | None = None
 ) -> str | None:
     clean = _sanitize_theme_name(requested)
-    if clean and os.path.isdir(os.path.join("/usr/share/themes", clean)):
+    if clean and _find_installed_gtk_theme(clean, home_dir):
         return clean
     if prefer_dark:
         for cand in (DEFAULT_DARK_GTK_THEME, FALLBACK_DARK_GTK_THEME):
-            if os.path.isdir(os.path.join("/usr/share/themes", cand)):
+            if _find_installed_gtk_theme(cand, home_dir):
                 return cand
     return None
 
@@ -78,6 +135,7 @@ def _update_gtk_ini_dark(
     icon_theme: str | None = None,
     gtk_theme: str | None = None,
     include_gtk_theme: bool = False,
+    home_dir: str | None = None,
 ) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     lines: list[str] = []
@@ -90,9 +148,13 @@ def _update_gtk_ini_dark(
     if not any(line.strip().lower() == "[settings]" for line in lines):
         lines.insert(0, "[Settings]")
     val = "1" if prefer_dark else "0"
-    resolved_icon_theme = _resolve_gtk_icon_theme(prefer_dark, icon_theme)
+    resolved_icon_theme = _resolve_gtk_icon_theme(
+        prefer_dark, icon_theme, home_dir=home_dir
+    )
     resolved_gtk_theme = (
-        _resolve_gtk_theme_name(prefer_dark, gtk_theme) if include_gtk_theme else None
+        _resolve_gtk_theme_name(prefer_dark, gtk_theme, home_dir=home_dir)
+        if include_gtk_theme
+        else None
     )
     replaced_dark = False
     replaced_icon = False
@@ -416,15 +478,31 @@ def apply_theme(
     """Sync host Light/Dark mode and optional desktop theme overrides into GTK3/GTK4 & Foot PTYs."""
     normalized = "light" if str(mode).strip().lower() == "light" else "dark"
     prefer_dark = normalized == "dark"
-    resolved_icon_theme = _resolve_gtk_icon_theme(prefer_dark, icon_theme)
-    resolved_gtk_theme = _resolve_gtk_theme_name(prefer_dark, gtk_theme)
-    clean_foot_palette = _sanitize_foot_palette(foot_palette)
-
-    set_launcher_attr("CURRENT_THEME", normalized)
-    set_launcher_attr("CURRENT_ICON_THEME", resolved_icon_theme)
     home_dir = (
         "/home/guiuser" if os.path.isdir("/home/guiuser") else os.path.expanduser("~")
     )
+    resolved_icon_theme = _resolve_gtk_icon_theme(
+        prefer_dark, icon_theme, home_dir=home_dir
+    )
+    resolved_gtk_theme = _resolve_gtk_theme_name(
+        prefer_dark, gtk_theme, home_dir=home_dir
+    )
+    clean_foot_palette = _sanitize_foot_palette(foot_palette)
+
+    _bridge_workspace_theme_into_xdg(
+        "/workspace/.desktop/icon-themes",
+        os.path.join(home_dir, ".local", "share", "icons"),
+        resolved_icon_theme,
+    )
+    if resolved_gtk_theme:
+        _bridge_workspace_theme_into_xdg(
+            "/workspace/.desktop/gtk-themes",
+            os.path.join(home_dir, ".local", "share", "themes"),
+            resolved_gtk_theme,
+        )
+
+    set_launcher_attr("CURRENT_THEME", normalized)
+    set_launcher_attr("CURRENT_ICON_THEME", resolved_icon_theme)
     updated_files: list[str] = []
 
     for rel, is_gtk3 in (
@@ -439,6 +517,7 @@ def apply_theme(
                 icon_theme=resolved_icon_theme,
                 gtk_theme=resolved_gtk_theme,
                 include_gtk_theme=is_gtk3,
+                home_dir=home_dir,
             )
             updated_files.append(target)
         except OSError:

@@ -127,6 +127,7 @@ APP_ICON_MIME_TYPES: dict[str, str] = {
     "jpg": "image/jpeg",
 }
 APP_ICON_ALLOWED_ROOTS: tuple[str, ...] = (
+    "/workspace/.desktop",
     "/opt/hi0-apps/user",
     "/home/guiuser/.local/share/icons",
     "/usr/share/icons",

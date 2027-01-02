@@ -3915,10 +3915,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
           res.end();
           return;
         }
-        const resolved = await iconStore.resolveIcon(
-          entry,
-          options.vm?.readAppIcon ? (id) => options.vm!.readAppIcon!(id) : undefined,
-        );
+        const customIcon = desktopSubsystem.desktopTheme.resolveCustomIcon(appId);
+        const resolved =
+          customIcon ??
+          (await iconStore.resolveIcon(entry, options.vm?.readAppIcon ? (id) => options.vm!.readAppIcon!(id) : undefined));
         if (!resolved) {
           res.writeHead(204, { 'Cache-Control': 'public, max-age=300' });
           res.end();
@@ -3927,7 +3927,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         res.writeHead(200, {
           'Content-Type': resolved.contentType,
           'Content-Length': String(resolved.data.byteLength),
-          'Cache-Control': 'public, max-age=86400',
+          'Cache-Control': customIcon ? 'no-cache' : 'public, max-age=86400',
           'X-Content-Type-Options': 'nosniff',
           'Content-Security-Policy': "default-src 'none'; sandbox",
         });

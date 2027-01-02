@@ -10,6 +10,7 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # Exclude Mesa/LLVM bloat on arm64 during base install, then remove rule; retain DRI on amd64 (WSL2).
 COPY configs/dpkg-hi0-wland /etc/dpkg/dpkg.cfg.d/hi0-wland
+COPY scripts/build_papirus_dark_nordic.py /tmp/hi0-boot/build_papirus_dark_nordic.py
 # hadolint ignore=DL3008
 RUN set -euo pipefail; \
  arch="${TARGETARCH:-$(dpkg --print-architecture)}"; gpu_pkgs=(); \
@@ -32,7 +33,6 @@ RUN set -euo pipefail; \
  desktop-file-utils \
  hicolor-icon-theme \
  gtk-update-icon-cache \
- papirus-icon-theme \
  librsvg2-common \
  bibata-cursor-theme \
  thunar \
@@ -57,16 +57,7 @@ RUN set -euo pipefail; \
  fonts-jetbrains-mono \
  fonts-noto-color-emoji \
  "${gpu_pkgs[@]}" \
- && rm -rf /usr/share/icons/Papirus-Light \
- && gtk-update-icon-cache -f /usr/share/icons/Papirus \
- && gtk-update-icon-cache -f /usr/share/icons/Papirus-Dark \
- && mkdir -p /tmp/gv \
- && curl -fsSL "https://github.com/SylEleuth/gruvbox-plus-icon-pack/releases/download/v6.7.0/gruvbox-plus-icon-pack-6.7.0.zip" -o /tmp/gv/g.zip \
- && printf '%s  %s\n' "107ae9cadc473f81aaea88e06a24bcb8cacd41af3bb75d81d0d5e19f0babd7d9" /tmp/gv/g.zip | sha256sum -c - \
- && unzip -q /tmp/gv/g.zip 'Gruvbox-Plus-Dark/*' -d /usr/share/icons \
- && rm -rf /usr/share/icons/Gruvbox-Plus-Dark/{animations,emblems,emotes,panel,icon-theme.cache} /tmp/gv \
- && rm -rf /usr/share/icons/Gruvbox-Plus-Dark/places/scalable/folder-{black,blue,caramel,citron,firebrick,gold,green,grey,highland,jade,lavender,lime,olive,orange,pistachio,pumpkin,purple,red,rust,sapphire,tomato,violet,white,yellow}* \
- && gtk-update-icon-cache -f /usr/share/icons/Gruvbox-Plus-Dark \
+ && python3 /tmp/hi0-boot/build_papirus_dark_nordic.py --output /usr/share/icons/Papirus-Dark \
  && find /usr/share/icons -mindepth 1 -maxdepth 1 -type d -name 'Bibata-*' ! -name 'Bibata-Modern-Classic' -exec rm -rf {} + \
  && python3 -c 'import os, struct; cdir = "/usr/share/icons/Bibata-Modern-Classic/cursors"; keep = {24, 32, 48}; [None for name in (os.listdir(cdir) if os.path.isdir(cdir) else []) for p in [os.path.join(cdir, name)] if (not os.path.islink(p) and os.path.isfile(p)) and (lambda d: len(d) >= 16 and d[:4] == b"Xcur" and (lambda hsz, ver, ntoc: (lambda tocs: (lambda imgs: (lambda chosen: (lambda kept: (open(p, "wb").write(b"".join([struct.pack("<4sIII", b"Xcur", 16, ver, len(kept)), *[struct.pack("<III", t, s, o) for (t, s, _), o in zip(kept, [16 + len(kept) * 12 + sum(len(c) for _, _, c in kept[:i]) for i in range(len(kept))])], *[c for _, _, c in kept]])) if kept and len(kept) < len(tocs) else None))([(t, s, d[pos:pos + struct.unpack_from("<I", d, pos)[0] + (struct.unpack_from("<II", d, pos + 16)[0] * struct.unpack_from("<II", d, pos + 16)[1] * 4 if t == 0xfffd0002 else struct.unpack_from("<I", d, pos + 16)[0])]) for t, s, pos in tocs if (t != 0xfffd0002 or s in chosen) and t in (0xfffd0001, 0xfffd0002)]))(keep if any(s in keep for _, s, _ in imgs) else ({min((s for _, s, _ in imgs), key=lambda x: abs(x - 24))} if imgs else set())))([t for t in tocs if t[0] == 0xfffd0002]))([struct.unpack_from("<III", d, hsz + i * 12) for i in range(ntoc)]))(*struct.unpack_from("<III", d, 4)))(open(p, "rb").read())]' \
  && mkdir -p /tmp/cl \
@@ -74,8 +65,7 @@ RUN set -euo pipefail; \
  && printf '%s  %s\n' "58ca27f47a2ba0d7de441ea3ed8a42c8f42b693d8935c4836f6bf5ba7fc84cc1" /tmp/cl/c.tgz | sha256sum -c - \
  && tar -xzf /tmp/cl/c.tgz -C /tmp/cl \
  && /tmp/cl/Colloid-gtk-theme-2026-08-08/install.sh -d /usr/share/themes -c dark -s compact --tweaks black rimless \
- && /tmp/cl/Colloid-gtk-theme-2026-08-08/install.sh -d /usr/share/themes -c dark -s compact --tweaks gruvbox rimless \
- && rm -rf /usr/share/themes/Colloid-Dark-Compact{,-Gruvbox}-{hdpi,xhdpi} /usr/share/themes/Colloid-Dark-Compact{,-Gruvbox}/{cinnamon,gnome-shell,metacity-1,xfwm4,labwc,plank,gtk-2.0} /tmp/cl \
+ && rm -rf /usr/share/themes/Colloid-Dark-Compact-{hdpi,xhdpi} /usr/share/themes/Colloid-Dark-Compact/{cinnamon,gnome-shell,metacity-1,xfwm4,labwc,plank,gtk-2.0} /tmp/cl /tmp/hi0-boot \
  && DEBIAN_FRONTEND=noninteractive apt-get purge -y --auto-remove sassc && apt-get clean \
  && rm -rf /var/lib/apt/lists/* /etc/dpkg/dpkg.cfg.d/hi0-wland
 
@@ -196,6 +186,7 @@ COPY configs/fonts-local.conf \
      configs/starship.toml \
      configs/thunar.xml \
      /tmp/hi0-configs/
+# hadolint ignore=SC2016
 RUN install -D -m 0644 /tmp/hi0-configs/fonts-local.conf /etc/fonts/local.conf \
  && install -D -m 0644 /tmp/hi0-configs/hi0-profile.sh /etc/profile.d/hi0-tools.sh \
  && install -D -m 0644 /tmp/hi0-configs/pipewire-virtual-sink.conf /etc/pipewire/pipewire.conf.d/99-hi0-virtual-sink.conf \

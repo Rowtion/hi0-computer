@@ -3,10 +3,12 @@ import './desktop/desktop-shell.css';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import type { WindowEntry } from 'wland/client';
 import { findMatchingWindows } from '../app-catalog';
+import { WallpaperCredit, WallpaperLayer } from '../components/WallpaperLayer';
 import { useI18n } from '../i18n';
-import { appendViewerTokenToUrl } from '../lib/hub-auth';
+import { appendViewerTokenToUrl, hubFetch } from '../lib/hub-auth';
 import { hubMutate } from '../lib/hub-mutation';
 import { useHubStatusAppSlice, useHubStatusPollingLifecycle } from '../stores/hub-status-store';
+import { syncCustomWallpaper, syncServerWallpaperState } from '../wallpapers';
 import { DesktopFloatingDock } from './desktop/DesktopFloatingDock';
 import { DesktopLauncherOverlay } from './desktop/DesktopLauncherOverlay';
 import { DesktopTopBar } from './desktop/DesktopTopBar';
@@ -21,6 +23,13 @@ const LazyWlandStage = lazy(() =>
 
 const COMPUTER_CLIENT_ID = 'fusion-computer-window';
 const DEFAULT_STAGE_INSETS = { top: 40, bottom: 62 } as const;
+
+interface HubWallpaperResponse {
+  ok?: boolean;
+  hasCustom?: boolean;
+  url?: string | null;
+  state?: unknown;
+}
 
 function shallowEqualWindows(a: readonly WindowEntry[], b: readonly WindowEntry[]): boolean {
   if (a === b) return true;
@@ -52,7 +61,7 @@ function formatLocalClock(): string {
 
 /**
  * Pure 16:10 "Zero's Computer" 5-layer Web Layer-Shell (`/?fusion=computer`):
- * - Layer 0 Background: `/workspace/.desktop` active theme wallpaper (`gruvbox-forest` default)
+ * - Layer 0 Background: Curated open-source Unsplash/Picsum wallpaper engine (`WallpaperLayer` + `WallpaperCredit`)
  * - Layer 1 Bottom: Sandboxed Sucrase-compiled TSX desktop widgets (`vantage-clock.tsx`)
  * - Layer 2 Windows: Unique real `WlandStage` (`wland.wasm`, compact `stageInsets`) + built-in `/workspace` Files window
  * - Layer 3 Top: 28px floating slim status bar (native drag strip) + centered 34px icon-only floating Dock
@@ -76,9 +85,26 @@ export function FusionComputerApp() {
   const desktopState = desktop.state;
   const iconRevision = desktopState?.iconRevision ?? 1;
   const stageInsets = desktopState?.layout.stageInsets ?? DEFAULT_STAGE_INSETS;
-  const wallpaperUrl = desktopState?.wallpaperUrl
-    ? appendViewerTokenToUrl(desktopState.wallpaperUrl)
-    : null;
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await hubFetch('/api/wallpaper');
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as HubWallpaperResponse;
+        if (!data?.ok || cancelled) return;
+        const resolvedUrl = data.url ? appendViewerTokenToUrl(data.url) : null;
+        syncCustomWallpaper(data.hasCustom ? resolvedUrl : null);
+        syncServerWallpaperState(data.state ?? null);
+      } catch {
+        // WallpaperLayer falls back cleanly to cached photos or solid dark/light preset
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     const title = t('fusion.computer.title');
@@ -175,7 +201,7 @@ export function FusionComputerApp() {
   const widgetSdk = useMemo<DesktopWidgetSdk>(
     () => ({
       locale,
-      themeId: desktopState?.activeThemeId ?? 'gruvbox-forest',
+      themeId: desktopState?.activeThemeId ?? 'nordic-dark',
       colorScheme: desktop.colorScheme,
       controlState: control.controlState,
       agentActivity: control.agentActivity,
@@ -205,13 +231,10 @@ export function FusionComputerApp() {
       data-testid="fusion-computer-window"
       style={desktop.rootTokenStyle}
     >
-      {/* Layer 0: Background wallpaper */}
-      <div
-        className="hi0-desk-wallpaper"
-        data-testid="desktop-wallpaper-layer"
-        style={wallpaperUrl ? { backgroundImage: `url("${wallpaperUrl}")` } : undefined}
-        aria-hidden="true"
-      />
+      {/* Layer 0: Open-source Unsplash/Picsum wallpaper engine + attribution */}
+      <WallpaperLayer theme={desktop.colorScheme} />
+      <div className="hi0-wallpaper-scrim" aria-hidden="true" />
+      <WallpaperCredit />
 
       {/* Layer 1: Sandboxed bottom desktop widgets */}
       <DesktopWidgetSandbox

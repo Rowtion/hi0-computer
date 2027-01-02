@@ -11,18 +11,6 @@
   color: var(--hi0-desk-fg, var(--hi0-ink));
 }
 
-/* Layer 0: Full-bleed wallpaper background */
-.hi0-desk-wallpaper {
-  position: absolute;
-  inset: 0;
-  z-index: 0;
-  background-color: var(--hi0-desk-bg, var(--hi0-canvas));
-  background-size: cover;
-  background-position: center;
-  background-repeat: no-repeat;
-  pointer-events: none;
-}
-
 /* Layer 1: Sandboxed desktop widgets (clock/weather watermark) */
 .hi0-desk-widget-layer {
   position: absolute;

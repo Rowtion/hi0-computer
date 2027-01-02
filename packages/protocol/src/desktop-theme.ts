@@ -16,7 +16,6 @@ export interface DesktopThemeDefinition {
   id: string;
   name: string;
   colorScheme: DesktopThemeColorScheme;
-  wallpaper: string;
   tokens: Record<string, string>;
   containerSync?: DesktopThemeContainerSync;
 }
@@ -62,7 +61,6 @@ export interface DesktopShellStateDto {
   theme: DesktopThemeDefinition;
   layout: DesktopLayoutDefinition;
   styleCss: string;
-  wallpaperUrl: string | null;
   widgets: CompiledDesktopWidget[];
 }
 

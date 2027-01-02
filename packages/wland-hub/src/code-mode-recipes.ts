@@ -275,6 +275,49 @@ hi0.desktop.pin_ui(
 )
 hi0.result(hi0.desktop.list())`,
   },
+  {
+    id: 'desktop_theme_and_icons',
+    title: 'Customize Desktop App Icons, Icon Packs & Shell Theme (/workspace/.desktop)',
+    keywords: [
+      'icon',
+      'icons',
+      'icon-theme',
+      'papirus',
+      'theme',
+      'gtk',
+      'dock',
+      'ricing',
+      'desktop',
+      '图标',
+      '图标包',
+      '换图标',
+      '主题',
+      '换肤',
+    ],
+    summary:
+      'Live-replace individual Dock/Launcher/folder icons by writing `<appId>.svg` (or `.png`/`.webp`) into `/workspace/.desktop/icons/` (50ms instant hot-reload), or install a full Freedesktop icon pack into `/workspace/.desktop/icon-themes/<PackName>/` (or `~/.local/share/icons/<PackName>/`) and set `containerSync.iconTheme` in `/workspace/.desktop/themes/<active>/theme.json` to switch both GTK/Thunar and the Dock live.',
+    language: 'python',
+    example: `import json, pathlib
+
+desktop = pathlib.Path("/workspace/.desktop")
+# 1) Single-icon live override (e.g. chromium, foot, files, thunar, folder, or any appId):
+(desktop / "icons").mkdir(parents=True, exist_ok=True)
+(desktop / "icons" / "foot.svg").write_text(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">'
+    '<rect x="4" y="4" width="40" height="40" rx="10" fill="#2e3440"/>'
+    '<path d="M14 17l7 7-7 7M24 31h10" stroke="#88c0d0" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>'
+    '</svg>',
+    encoding="utf-8",
+)
+
+# 2) Or switch full Linux icon pack unpacked under /workspace/.desktop/icon-themes/<PackName>:
+active = json.loads((desktop / "active.json").read_text(encoding="utf-8")).get("theme", "nordic-dark")
+theme_file = desktop / "themes" / active / "theme.json"
+theme_cfg = json.loads(theme_file.read_text(encoding="utf-8"))
+# theme_cfg.setdefault("containerSync", {})["iconTheme"] = "MyCustomPack"
+# theme_file.write_text(json.dumps(theme_cfg, indent=2) + "\\n", encoding="utf-8")
+hi0.result({"activeTheme": active, "customIcons": [p.name for p in (desktop / "icons").iterdir()]})`,
+  },
 ];
 
 export function searchCodeModeRecipes(

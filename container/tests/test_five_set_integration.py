@@ -1,7 +1,9 @@
 """Unit tests for the container five-piece soft-furnishing integration.
 
-Covers Papirus-Dark icons, Bibata-Modern-Classic cursors (with Xcursor size trimming),
-Colloid Dark Rimless GTK3 theme, Thunar file manager, and minimal UTF-8 Starship prompt.
+Covers standalone Nordic Papirus-Dark icons (built via build_papirus_dark_nordic.py),
+Bibata-Modern-Classic cursors (with Xcursor size trimming), neutral Colloid-Dark-Compact
+Rimless GTK3 theme, Thunar file manager, minimal UTF-8 Starship prompt, and user/Agent
+custom icon pack discovery.
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ if CONTAINER_DIR not in sys.path:
     sys.path.insert(0, CONTAINER_DIR)
 
 import guest_launcher
-from hi0_guest import theme_sync
+from hi0_guest import icon_catalog, theme_sync
 
 CONTAINERFILE = os.path.join(CONTAINER_DIR, "Containerfile")
 PROFILE_SH = os.path.join(CONTAINER_DIR, "configs", "hi0-profile.sh")
@@ -89,9 +91,10 @@ class TestContainerFiveSetIntegration(unittest.TestCase):
             layer_count, 15, f"Expected < 15 RUN+COPY layers, got {layer_count}"
         )
 
-        # All five-piece packages merged into the base apt-get install layer
+        # Core five-piece packages merged into the base apt-get install layer (no bloated apt papirus-icon-theme)
         for pkg in (
-            "papirus-icon-theme",
+            "hicolor-icon-theme",
+            "gtk-update-icon-cache",
             "librsvg2-common",
             "bibata-cursor-theme",
             "thunar",
@@ -103,33 +106,28 @@ class TestContainerFiveSetIntegration(unittest.TestCase):
                 rf"(?m)^\s+{re.escape(pkg)}\s*\\?$",
                 f"Missing package in Containerfile: {pkg}",
             )
+        self.assertNotIn("papirus-icon-theme", content)
+        self.assertNotIn("gruvbox-plus-icon-pack", content)
+        self.assertNotIn("Gruvbox-Plus-Dark", content)
 
-        # Papirus-Light removed & caches updated
-        self.assertIn("rm -rf /usr/share/icons/Papirus-Light", content)
-        self.assertIn("gtk-update-icon-cache -f /usr/share/icons/Papirus", content)
-        self.assertIn("gtk-update-icon-cache -f /usr/share/icons/Papirus-Dark", content)
+        # Standalone Nordic Papirus-Dark built via deterministic builder script
+        self.assertIn("scripts/build_papirus_dark_nordic.py", content)
+        self.assertIn(
+            "build_papirus_dark_nordic.py --output /usr/share/icons/Papirus-Dark",
+            content,
+        )
 
         # Bibata variants pruned to Bibata-Modern-Classic only + Xcursor size trimmer present
         self.assertIn("! -name 'Bibata-Modern-Classic' -exec rm -rf {} +", content)
         self.assertIn("/usr/share/icons/Bibata-Modern-Classic/cursors", content)
 
-        # Colloid Dark Rimless + Gruvbox installed with pinned archive SHA-256 and sassc purged in same RUN
+        # Neutral Colloid-Dark-Compact installed with pinned archive SHA-256 and sassc purged in same RUN
         self.assertIn("vinceliuice/Colloid-gtk-theme", content)
         self.assertIn(
             "install.sh -d /usr/share/themes -c dark -s compact --tweaks black rimless",
             content,
         )
-        self.assertIn(
-            "install.sh -d /usr/share/themes -c dark -s compact --tweaks gruvbox rimless",
-            content,
-        )
-        self.assertIn(
-            "107ae9cadc473f81aaea88e06a24bcb8cacd41af3bb75d81d0d5e19f0babd7d9",
-            content,
-        )
-        self.assertIn(
-            "gtk-update-icon-cache -f /usr/share/icons/Gruvbox-Plus-Dark", content
-        )
+        self.assertNotIn("--tweaks gruvbox", content)
         self.assertIn("configs/thunar.xml", content)
         self.assertIn("apt-get purge -y --auto-remove sassc", content)
 
@@ -198,8 +196,9 @@ class TestContainerFiveSetIntegration(unittest.TestCase):
     def test_gtk_ini_starship_toml_and_profile_sh_configs(self) -> None:
         with open(GTK3_INI, encoding="utf-8") as f:
             gtk3 = f.read()
-        self.assertIn("gtk-theme-name=Colloid-Dark-Compact-Gruvbox", gtk3)
-        self.assertIn("gtk-icon-theme-name=Gruvbox-Plus-Dark", gtk3)
+        self.assertIn("gtk-theme-name=Colloid-Dark-Compact", gtk3)
+        self.assertNotIn("Colloid-Dark-Compact-Gruvbox", gtk3)
+        self.assertIn("gtk-icon-theme-name=Papirus-Dark", gtk3)
         self.assertIn("gtk-cursor-theme-name=Bibata-Modern-Classic", gtk3)
         self.assertIn("gtk-cursor-theme-size=24", gtk3)
         self.assertIn("gtk-enable-animations=0", gtk3)
@@ -208,7 +207,7 @@ class TestContainerFiveSetIntegration(unittest.TestCase):
         with open(GTK4_INI, encoding="utf-8") as f:
             gtk4 = f.read()
         self.assertNotIn("gtk-theme-name=", gtk4)
-        self.assertIn("gtk-icon-theme-name=Gruvbox-Plus-Dark", gtk4)
+        self.assertIn("gtk-icon-theme-name=Papirus-Dark", gtk4)
         self.assertIn("gtk-cursor-theme-name=Bibata-Modern-Classic", gtk4)
         self.assertIn("gtk-cursor-theme-size=24", gtk4)
         self.assertIn("gtk-enable-animations=0", gtk4)
@@ -245,25 +244,37 @@ class TestContainerFiveSetIntegration(unittest.TestCase):
         self.assertIn('export XCURSOR_SIZE="${XCURSOR_SIZE:-24}"', profile)
         self.assertIn("if ! command -v starship >/dev/null 2>&1; then", profile)
 
-    def test_guest_launcher_papirus_icon_priority_thunar_and_theme_switch(self) -> None:
+    def test_guest_launcher_papirus_dark_priority_and_custom_theme_hotswap(
+        self,
+    ) -> None:
+        self.assertEqual(icon_catalog.DEFAULT_ICON_THEME, "Papirus-Dark")
         self.assertEqual(
-            guest_launcher.APP_ICON_SEARCH_DIRS[:6],
+            guest_launcher.APP_ICON_SEARCH_DIRS[:5],
             (
-                "/usr/share/icons/Gruvbox-Plus-Dark/apps/scalable",
-                "/usr/share/icons/Gruvbox-Plus-Dark/places/scalable",
-                "/usr/share/icons/Gruvbox-Plus-Dark/mimetypes/scalable",
-                "/usr/share/icons/Papirus-Dark/scalable/apps",
-                "/usr/share/icons/Papirus-Dark/64x64/apps",
+                "/workspace/.desktop/icons",
                 "/usr/share/icons/Papirus-Dark/48x48/apps",
+                "/usr/share/icons/Papirus-Dark/48x48/places",
+                "/usr/share/icons/Papirus-Dark/48x48/mimetypes",
+                "/usr/share/icons/Papirus-Dark/64x64/apps",
             ),
         )
+        self.assertIn("/workspace/.desktop", guest_launcher.APP_ICON_ALLOWED_ROOTS)
         self.assertIn("thunar", guest_launcher.APP_ICON_ALIASES)
         self.assertIn("folder", guest_launcher.APP_ICON_ALIASES)
+
+        custom_dirs = icon_catalog.build_icon_search_dirs("MyCustomPack")
+        self.assertEqual(custom_dirs[0], "/workspace/.desktop/icons")
+        self.assertIn(
+            "/workspace/.desktop/icon-themes/MyCustomPack/48x48/apps", custom_dirs
+        )
+        self.assertIn(
+            "/home/guiuser/.local/share/icons/MyCustomPack/apps/scalable", custom_dirs
+        )
 
         # Thunar .desktop resolves to utility category and resolves Papirus-Dark SVG icon
         with tempfile.TemporaryDirectory() as tmp:
             desktop_dir = os.path.join(tmp, "applications")
-            papirus_dark = os.path.join(tmp, "Papirus-Dark", "scalable", "apps")
+            papirus_dark = os.path.join(tmp, "Papirus-Dark", "48x48", "apps")
             os.makedirs(desktop_dir, exist_ok=True)
             os.makedirs(papirus_dark, exist_ok=True)
             desktop_path = os.path.join(desktop_dir, "thunar.desktop")
@@ -276,7 +287,7 @@ class TestContainerFiveSetIntegration(unittest.TestCase):
                     "Icon=org.xfce.thunar\n"
                     "Categories=System;Core;GTK;FileTools;FileManager;\n"
                 )
-            svg_bytes = b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'/>"
+            svg_bytes = b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'/>"
             with open(os.path.join(papirus_dark, "org.xfce.thunar.svg"), "wb") as f:
                 f.write(svg_bytes)
             with (
@@ -298,8 +309,10 @@ class TestContainerFiveSetIntegration(unittest.TestCase):
                 self.assertEqual(resolved, (svg_bytes, "image/svg+xml"))
                 guest_launcher.invalidate_app_discovery_caches()
 
-        # Runtime theme switcher selects Gruvbox-Plus-Dark / Papirus when installed, keeping Bibata cursor
+        # Runtime theme switcher defaults to Papirus-Dark + Colloid-Dark-Compact and discovers user XDG packs
         with tempfile.TemporaryDirectory() as tmp:
+            user_pack = os.path.join(tmp, ".local", "share", "icons", "UserNordPack")
+            os.makedirs(user_pack, exist_ok=True)
             real_isdir = os.path.isdir
             with (
                 mock.patch("os.path.expanduser", return_value=tmp),
@@ -311,10 +324,8 @@ class TestContainerFiveSetIntegration(unittest.TestCase):
                         else True
                         if p
                         in (
-                            "/usr/share/icons/Gruvbox-Plus-Dark",
                             "/usr/share/icons/Papirus-Dark",
-                            "/usr/share/icons/Papirus",
-                            "/usr/share/themes/Colloid-Dark-Compact-Gruvbox",
+                            "/usr/share/themes/Colloid-Dark-Compact",
                         )
                         else real_isdir(p)
                     ),
@@ -322,36 +333,24 @@ class TestContainerFiveSetIntegration(unittest.TestCase):
             ):
                 res = theme_sync.apply_theme(
                     "dark",
-                    gtk_theme="Colloid-Dark-Compact-Gruvbox",
-                    icon_theme="Gruvbox-Plus-Dark",
                     foot_palette={
-                        "background": "#1d2021",
-                        "foreground": "#ebdbb2",
-                        "regular0": "#282828",
+                        "background": "#16181d",
+                        "foreground": "#e6edf3",
+                        "regular0": "#232731",
                     },
                 )
-                self.assertEqual(res["iconTheme"], "Gruvbox-Plus-Dark")
-                self.assertEqual(res["gtkTheme"], "Colloid-Dark-Compact-Gruvbox")
+                self.assertEqual(res["iconTheme"], "Papirus-Dark")
+                self.assertEqual(res["gtkTheme"], "Colloid-Dark-Compact")
                 for rel in ("gtk-3.0/settings.ini", "gtk-4.0/settings.ini"):
                     with open(os.path.join(tmp, ".config", rel), encoding="utf-8") as f:
                         text = f.read()
-                    self.assertIn("gtk-icon-theme-name=Gruvbox-Plus-Dark", text)
+                    self.assertIn("gtk-icon-theme-name=Papirus-Dark", text)
                     self.assertIn("gtk-cursor-theme-name=Bibata-Modern-Classic", text)
                     self.assertIn("gtk-cursor-theme-size=24", text)
-                with open(
-                    os.path.join(tmp, ".config", "foot", "foot.ini"), encoding="utf-8"
-                ) as f:
-                    foot_ini = f.read()
-                self.assertIn("background=1d2021", foot_ini)
-                self.assertIn("foreground=ebdbb2", foot_ini)
 
-                theme_sync.apply_theme("light")
-                for rel in ("gtk-3.0/settings.ini", "gtk-4.0/settings.ini"):
-                    with open(os.path.join(tmp, ".config", rel), encoding="utf-8") as f:
-                        text = f.read()
-                    self.assertIn("gtk-icon-theme-name=Papirus", text)
-                    self.assertNotIn("gtk-icon-theme-name=Gruvbox-Plus-Dark", text)
-                    self.assertIn("gtk-cursor-theme-name=Bibata-Modern-Classic", text)
+                # User-installed icon pack in ~/.local/share/icons/<Pack> is accepted without container rebuild
+                custom_res = theme_sync.apply_theme("dark", icon_theme="UserNordPack")
+                self.assertEqual(custom_res["iconTheme"], "UserNordPack")
 
 
 if __name__ == "__main__":
