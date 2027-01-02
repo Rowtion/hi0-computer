@@ -204,7 +204,7 @@ class TestContainerScriptsHardening(unittest.TestCase):
         )
 
         # Required runtime files still copied, hi0-app linked, bookmarks seeded, and bytecode precompiled
-        self.assertIn("'file:///host Host Workspace'", content)
+        self.assertIn("'file:///workspace/.desktop Desktop Themes'", content)
         copy_scripts = (
             "COPY guest_launcher.py hi0_app.py firewall.py /usr/local/lib/hi0/"
         )

@@ -1,6 +1,6 @@
 // Hi0 Design System v2 — Official UI Primitives Entry
 // All product views MUST import UI primitives and motionTokens from `src/ui`.
-import type { ComponentProps } from "react";
+import type { ComponentProps, InputHTMLAttributes, Ref } from "react";
 import {
   Button as BaseButton,
   IconButton as BaseIconButton,
@@ -62,6 +62,14 @@ export {
   useRovingList,
   type DisclosureButtonProps,
 } from "./a11y-primitives";
+
+export function ChromeInput({
+  type = "text",
+  ref,
+  ...props
+}: InputHTMLAttributes<HTMLInputElement> & { ref?: Ref<HTMLInputElement> }) {
+  return <input type={type} ref={ref} {...props} />;
+}
 
 export function Button(props: ButtonProps) {
   return <BaseButton {...props} className={["arc-ui", props.className].filter(Boolean).join(" ")} />;

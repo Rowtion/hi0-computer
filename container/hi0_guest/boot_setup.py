@@ -1436,7 +1436,9 @@ def setup_filesystem() -> None:
             stat_cache=stat_cache,
         )
         ensure_gtk_bookmark(
-            "/home/guiuser/.config/gtk-3.0/bookmarks", stat_cache=stat_cache
+            "/home/guiuser/.config/gtk-3.0/bookmarks",
+            "file:///workspace/.desktop Desktop Themes",
+            stat_cache=stat_cache,
         )
         if cst.st_uid != GUI_UID or cst.st_gid != GUI_GID:
             _chown_recursive_nofollow(

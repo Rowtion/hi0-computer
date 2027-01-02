@@ -10,12 +10,9 @@ export interface DesktopFloatingDockProps {
   pinnedApps: readonly string[];
   windows: readonly WindowEntry[];
   apps: readonly GuestAppInfo[];
-  filesWindowOpen: boolean;
-  filesWindowFocused: boolean;
   iconRevision: number;
   waylandReady: boolean;
   onLaunchOrFocusApp: (appId: string) => void;
-  onToggleFilesWindow: () => void;
   onWindowClick: (win: WindowEntry) => void;
 }
 
@@ -83,33 +80,31 @@ function DockAppGlyph({
 }
 
 /**
- * Layer 3 Bottom: Centered compact icon-only floating Dock (34x34px Gruvbox-Plus-Dark SVG icons,
+ * Layer 3 Bottom: Centered compact icon-only floating Dock (34x34px Papirus-Dark SVG icons,
  * zero visible text labels, hover floating tooltips, themed active running indicator dots).
  */
 export function DesktopFloatingDock({
   pinnedApps,
   windows,
   apps,
-  filesWindowOpen,
-  filesWindowFocused,
   iconRevision,
   waylandReady,
   onLaunchOrFocusApp,
-  onToggleFilesWindow,
   onWindowClick,
 }: DesktopFloatingDockProps) {
   const { t, locale } = useI18n();
 
-  const normalizedPins =
-    pinnedApps.length > 0 ? pinnedApps : (['chromium', 'foot', 'files'] as const);
+  const normalizedPins = (
+    pinnedApps.length > 0 ? pinnedApps : (['chromium', 'foot', 'thunar'] as const)
+  ).map((id) => (id.toLowerCase() === 'files' ? 'thunar' : id));
   const pinnedSet = new Set(normalizedPins.map((id) => id.toLowerCase()));
 
   const extraWindows = windows.filter((win) => {
-    const id = (win.appId || '').toLowerCase();
-    for (const pin of pinnedSet) {
-      if (id === pin || id.includes(pin)) return false;
+    for (const pin of normalizedPins) {
+      if (findMatchingWindows([win], pin).length > 0) return false;
     }
-    return true;
+    const id = (win.appId || '').toLowerCase();
+    return !pinnedSet.has(id);
   });
 
   const getPinnedLabel = (appId: string): string => {
@@ -132,12 +127,9 @@ export function DesktopFloatingDock({
         aria-label={t('fusion.computer.quickAppsAria')}
       >
         {normalizedPins.map((appId) => {
-          const isFiles = appId === 'files';
-          const matched = isFiles ? [] : findMatchingWindows(windows, appId);
-          const isOpen = isFiles ? filesWindowOpen : matched.length > 0;
-          const isFocused = isFiles
-            ? filesWindowOpen && filesWindowFocused
-            : matched.some((w) => w.focused && !w.minimized);
+          const matched = findMatchingWindows(windows, appId);
+          const isOpen = matched.length > 0;
+          const isFocused = matched.some((w) => w.focused && !w.minimized);
           const label = getPinnedLabel(appId);
           return (
             <ChromeButton
@@ -148,7 +140,13 @@ export function DesktopFloatingDock({
               data-testid={`fusion-computer-launch-${appId}`}
               aria-label={label}
               title={label}
-              onClick={() => (isFiles ? onToggleFilesWindow() : onLaunchOrFocusApp(appId))}
+              onClick={() => {
+                if (matched.length === 1 && isFocused) {
+                  onWindowClick(matched[0]!);
+                  return;
+                }
+                onLaunchOrFocusApp(appId);
+              }}
             >
               <span className="hi0-desk-dock__tooltip" role="tooltip">
                 {label}

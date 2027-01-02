@@ -172,6 +172,14 @@ final class FusionWindowManager: NSObject, NSWindowDelegate {
         return entriesById.values.contains { $0.window.isVisible || $0.window.isMiniaturized }
     }
 
+    var isComputerWindowKey: Bool {
+        guard let entry = entriesById["computer"] else { return false }
+        return NSApp.isActive
+            && entry.window.isVisible
+            && !entry.window.isMiniaturized
+            && entry.window.isKeyWindow
+    }
+
     init(actions: FusionWindowHostActions) {
         self.actions = actions
         super.init()
@@ -237,7 +245,7 @@ final class FusionWindowManager: NSObject, NSWindowDelegate {
         let rect = NSRect(x: x, y: y, width: CGFloat(w), height: CGFloat(h))
 
         var styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
-        if kind == .settings {
+        if kind == .settings || kind == .computer {
             styleMask.insert(.fullSizeContentView)
         }
         let win = NSWindow(
@@ -251,12 +259,14 @@ final class FusionWindowManager: NSObject, NSWindowDelegate {
         win.collectionBehavior = [.managed, .fullScreenPrimary, .participatesInCycle]
         win.minSize = (kind == .settings) ? NSSize(width: 740, height: 520) : NSSize(width: 520, height: 380)
         win.title = formatFusionWindowTitle(kind: kind, rawTitle: title, locale: actions.currentLocale())
-        if kind == .settings {
+        if kind == .settings || kind == .computer {
             win.titleVisibility = .hidden
             win.titlebarAppearsTransparent = true
             win.titlebarSeparatorStyle = .none
         }
-        win.appearance = actions.currentAppearance()
+        win.appearance = (kind == .computer)
+            ? NSAppearance(named: .darkAqua)
+            : actions.currentAppearance()
 
         let wv = makeManagedWebView(frame: NSRect(origin: .zero, size: rect.size))
         win.contentView = wv
@@ -412,7 +422,9 @@ final class FusionWindowManager: NSObject, NSWindowDelegate {
     func applyAppearance(_ appearance: NSAppearance?) {
         panelWindow?.appearance = appearance
         for entry in entriesById.values {
-            entry.window.appearance = appearance
+            entry.window.appearance = (entry.kind == .computer)
+                ? NSAppearance(named: .darkAqua)
+                : appearance
         }
     }
 
@@ -460,6 +472,22 @@ final class FusionWindowManager: NSObject, NSWindowDelegate {
         }
         entriesById.removeAll()
         idByWindowNumber.removeAll()
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        actions.onWindowVisibilityChanged()
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        actions.onWindowVisibilityChanged()
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        actions.onWindowVisibilityChanged()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        actions.onWindowVisibilityChanged()
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {

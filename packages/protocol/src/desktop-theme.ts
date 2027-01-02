@@ -1,6 +1,6 @@
 /**
  * Cross-layer contract for `/workspace/.desktop` (`~/.config/hi0-desktop`)
- * 5-layer hot-reloading desktop theme, layout, sandboxed widgets, and workspace files.
+ * 5-layer hot-reloading desktop theme, layout, and sandboxed widgets.
  */
 
 export type DesktopThemeColorScheme = 'dark' | 'light';
@@ -62,26 +62,4 @@ export interface DesktopShellStateDto {
   layout: DesktopLayoutDefinition;
   styleCss: string;
   widgets: CompiledDesktopWidget[];
-}
-
-export interface DesktopFileEntryDto {
-  name: string;
-  relPath: string;
-  kind: 'dir' | 'file';
-  size: number;
-  mtimeMs: number;
-  ext: string;
-}
-
-export interface DesktopLinkedFolderSummaryDto {
-  id: string;
-  name: string;
-  relPath: string;
-  readOnly: boolean;
-}
-
-export interface DesktopFilesListingDto {
-  dir: string;
-  entries: DesktopFileEntryDto[];
-  linkedFolders: DesktopLinkedFolderSummaryDto[];
 }

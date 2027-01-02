@@ -325,6 +325,37 @@ final class NativeFusionCoreTests: XCTestCase {
             )
         )
 
+        // Corner Spirit Orb auto-yields when Zero's Computer is foreground Key Window outside live voice
+        XCTAssertTrue(
+            shouldAutoHideOrbForActiveComputerWindow(
+                isComputerWindowKey: true,
+                isVoiceActive: false,
+                isOrbInUserStandby: false
+            )
+        )
+        XCTAssertFalse(
+            shouldAutoHideOrbForActiveComputerWindow(
+                isComputerWindowKey: true,
+                isVoiceActive: true,
+                isOrbInUserStandby: false
+            ),
+            "Active live voice conversation must keep the Spirit Orb visible even when Zero's Computer is key"
+        )
+        XCTAssertFalse(
+            shouldAutoHideOrbForActiveComputerWindow(
+                isComputerWindowKey: false,
+                isVoiceActive: false,
+                isOrbInUserStandby: false
+            )
+        )
+        XCTAssertFalse(
+            shouldAutoHideOrbForActiveComputerWindow(
+                isComputerWindowKey: true,
+                isVoiceActive: false,
+                isOrbInUserStandby: true
+            )
+        )
+
         XCTAssertEqual(
             formatFusionWindowTitle(kind: .browser, rawTitle: "", locale: "zh-Hans"),
             "Hi0 浏览器"

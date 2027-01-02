@@ -40,13 +40,10 @@ export const DEFAULT_NORDIC_DARK_THEME: DesktopThemeDefinition = {
     '--hi0-desk-win-bar-fg': '#e6edf3',
     '--hi0-desk-win-bar-muted': '#909dab',
     '--hi0-desk-win-bar-border': 'rgba(230, 237, 243, 0.09)',
-    '--hi0-desk-files-bg': '#1c1f26',
-    '--hi0-desk-files-sidebar-bg': '#21252d',
-    '--hi0-desk-files-surface': '#272c36',
-    '--hi0-desk-files-surface-hover': '#303642',
-    '--hi0-desk-files-border': 'rgba(230, 237, 243, 0.10)',
-    '--hi0-desk-files-accent': '#81a1c1',
-    '--hi0-desk-files-folder': '#81a1c1',
+    '--hi0-desk-win-surface': '#181a1f',
+    '--hi0-desk-win-pill-bg': 'rgba(20, 23, 29, 0.88)',
+    '--hi0-desk-win-pill-hover': 'rgba(43, 49, 61, 0.92)',
+    '--hi0-desk-win-radius': '10px',
     '--hi0-desk-clock-fg': '#f4f7fb',
     '--hi0-desk-clock-sub-fg': 'rgba(230, 237, 243, 0.88)',
     '--hi0-desk-clock-shadow': '0 4px 24px rgba(10, 12, 16, 0.44)',
@@ -100,7 +97,7 @@ export const DEFAULT_NORDIC_DARK_LAYOUT: DesktopLayoutDefinition = {
   },
   dock: {
     iconSize: 34,
-    pinnedApps: ['chromium', 'foot', 'files'],
+    pinnedApps: ['chromium', 'foot', 'thunar'],
   },
   widgets: [
     {
@@ -129,10 +126,9 @@ export default function VantageClockWidget() {
     return () => clearInterval(id);
   }, []);
 
-  const hours = now.getHours();
-  const displayHour = hours % 12 || 12;
+  const hours = String(now.getHours()).padStart(2, '0');
   const minutes = String(now.getMinutes()).padStart(2, '0');
-  const timeText = \`\${displayHour}:\${minutes}\`;
+  const timeText = \`\${hours}:\${minutes}\`;
 
   const isZh = sdk.locale === 'zh-Hans';
   const weekday = now.toLocaleDateString(isZh ? 'zh-CN' : 'en-US', { weekday: 'short' });
@@ -140,9 +136,7 @@ export default function VantageClockWidget() {
     month: 'long',
     day: 'numeric',
   });
-  const dateText = isZh ? \`\${monthDay} \${weekday}\` : \`\${weekday} \${monthDay}\`;
-  const tempLabel = sdk.ambient?.temperatureLabel || '24.5°';
-  const humidityLabel = sdk.ambient?.humidityLabel || '3%';
+  const dateText = isZh ? \`\${monthDay} \${weekday}\` : \`\${weekday}, \${monthDay}\`;
 
   return (
     <div
@@ -175,33 +169,13 @@ export default function VantageClockWidget() {
       <div
         style={{
           marginTop: '8px',
-          display: 'inline-flex',
-          alignItems: 'center',
-          gap: '10px',
           fontSize: '15px',
           fontWeight: 400,
           letterSpacing: '0.01em',
           color: 'var(--hi0-desk-clock-sub-fg, rgba(230, 237, 243, 0.88))',
         }}
       >
-        <span>{dateText} •</span>
-        <span>{tempLabel}</span>
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-          <svg
-            width="12"
-            height="12"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            aria-hidden="true"
-          >
-            <path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z" />
-          </svg>
-          <span>{humidityLabel}</span>
-        </span>
+        {dateText}
       </div>
     </div>
   );

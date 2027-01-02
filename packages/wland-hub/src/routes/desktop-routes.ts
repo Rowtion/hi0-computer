@@ -1,16 +1,11 @@
-import { lstatSync, readdirSync, statSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { extname, join, relative, resolve } from 'node:path';
-import type { DesktopFileEntryDto, DesktopFilesListingDto, DesktopThemeContainerSync, HubServerEvent } from '@hi0/protocol';
+import type { DesktopThemeContainerSync, HubServerEvent } from '@hi0/protocol';
 import { isValidAppIconId, type AppIconStore, type ResolvedAppIcon } from '../app-icons.js';
 import { readArtifactLib } from '../artifacts/artifact-libs.js';
-import type { LinkedHostFolder } from '../space-config.js';
 import { DesktopThemeService } from '../desktop/desktop-theme-service.js';
 
 interface DesktopRoutesOptions {
   desktopTheme: DesktopThemeService;
-  getSpaceDir: () => string | null;
-  getLinkedFolders: () => LinkedHostFolder[];
   iconStore: AppIconStore;
   readContainerIcon?: (appId: string) => Promise<ResolvedAppIcon | null>;
   sendJson: (res: ServerResponse, status: number, body: unknown) => void;
@@ -18,7 +13,6 @@ interface DesktopRoutesOptions {
 
 export interface DesktopSubsystemOptions {
   getSpaceDir: () => string | null;
-  getLinkedFolders: () => LinkedHostFolder[];
   broadcastControlEvent: (event: HubServerEvent) => void;
   nextSeq: () => number;
   iconStore: AppIconStore;
@@ -43,8 +37,6 @@ export function createDesktopSubsystem(options: DesktopSubsystemOptions) {
   }
   const handleRequest = createDesktopRouteHandler({
     desktopTheme,
-    getSpaceDir: options.getSpaceDir,
-    getLinkedFolders: options.getLinkedFolders,
     iconStore: options.iconStore,
     readContainerIcon: options.readContainerIcon,
     sendJson: options.sendJson,
@@ -54,75 +46,6 @@ export function createDesktopSubsystem(options: DesktopSubsystemOptions) {
     handleRequest,
     syncContainer: (force = false) => desktopTheme.syncContainerIfChanged(force),
     stop: () => desktopTheme.stop(),
-  };
-}
-
-function normalizeRelDir(raw: string | null): string {
-  const cleaned = (raw ?? '')
-    .replace(/\\/g, '/')
-    .replace(/^\/+/, '')
-    .replace(/\/+$/, '');
-  if (!cleaned || cleaned === '.') return '';
-  const parts = cleaned.split('/').filter(Boolean);
-  if (parts.some((p) => p === '..' || p === '.')) {
-    throw new Error('Invalid directory path');
-  }
-  return parts.join('/');
-}
-
-function listWorkspaceDirectory(
-  spaceDir: string,
-  relDir: string,
-  linkedFolders: LinkedHostFolder[],
-): DesktopFilesListingDto {
-  const rootAbs = resolve(spaceDir);
-  const targetAbs = relDir ? resolve(rootAbs, relDir) : rootAbs;
-  const relCheck = relative(rootAbs, targetAbs);
-  if (relCheck.startsWith('..') || relCheck.startsWith('/')) {
-    throw new Error('Directory escapes workspace root');
-  }
-
-  const entries: DesktopFileEntryDto[] = [];
-  const dirents = readdirSync(targetAbs, { withFileTypes: true });
-  for (const dirent of dirents) {
-    const name = dirent.name;
-    if (name === '.DS_Store' || name === '.hi0-space.json') continue;
-    // Hide dotfiles at workspace root except `.desktop` (the live theme directory)
-    if (relDir === '' && name.startsWith('.') && name !== '.desktop') continue;
-    const fullPath = join(targetAbs, name);
-    try {
-      const lst = lstatSync(fullPath);
-      if (lst.isSymbolicLink()) continue;
-      const st = statSync(fullPath);
-      const kind = st.isDirectory() ? 'dir' : 'file';
-      const relPath = relDir ? `${relDir}/${name}` : name;
-      entries.push({
-        name,
-        relPath,
-        kind,
-        size: kind === 'file' ? st.size : 0,
-        mtimeMs: st.mtimeMs,
-        ext: kind === 'file' ? extname(name).toLowerCase() : '',
-      });
-    } catch {
-      // Skip unreadable entries
-    }
-  }
-
-  entries.sort((a, b) => {
-    if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1;
-    return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
-  });
-
-  return {
-    dir: relDir,
-    entries,
-    linkedFolders: linkedFolders.map((lf) => ({
-      id: lf.id,
-      name: lf.name,
-      relPath: lf.mountName,
-      readOnly: Boolean(lf.readOnly),
-    })),
   };
 }
 
@@ -224,6 +147,7 @@ function createDesktopRouteHandler(options: DesktopRoutesOptions) {
       const safeCompiled = found.compiledCode
         .replace(/<\/(script)/gi, '<\\/$1')
         .replace(/<!--/g, '\\x3c!--');
+      const widgetIdJson = JSON.stringify(widgetId);
       const html = `<!doctype html>
 <html lang="en">
 <head>
@@ -242,16 +166,40 @@ function createDesktopRouteHandler(options: DesktopRoutesOptions) {
 ;(function () {
   var __R = window.React;
   var __RD = window.ReactDOM;
+  var WIDGET_ID = ${widgetIdJson};
   var listeners = new Set();
-  var currentSdk = {
+  var explicitBounds = null;
+  function postToHost(payload) {
+    try { window.parent.postMessage(payload, '*'); } catch (_) {}
+  }
+  var sdkActions = {
+    launchApp: function (appId) {
+      if (typeof appId === 'string' && appId.trim()) {
+        postToHost({ type: 'hi0-desktop-widget-action', id: WIDGET_ID, action: 'launchApp', appId: appId.trim() });
+      }
+    },
+    openUrl: function (targetUrl) {
+      if (typeof targetUrl === 'string' && targetUrl.trim()) {
+        postToHost({ type: 'hi0-desktop-widget-action', id: WIDGET_ID, action: 'openUrl', url: targetUrl.trim() });
+      }
+    },
+    reloadDesktop: function () {
+      postToHost({ type: 'hi0-desktop-widget-action', id: WIDGET_ID, action: 'reloadDesktop' });
+    },
+    setInteractiveBounds: function (bounds) {
+      explicitBounds = bounds && typeof bounds === 'object' ? bounds : null;
+      reportInteractiveBounds();
+    }
+  };
+  var currentState = {
     locale: 'en',
     themeId: ${JSON.stringify(state.activeThemeId)},
     colorScheme: ${JSON.stringify(state.theme.colorScheme)},
     controlState: 'AGENT_CONTROL',
     agentActivity: null,
-    windowCount: 0,
-    ambient: { temperatureLabel: '24.5°', humidityLabel: '3%' }
+    windowCount: 0
   };
+  var currentSdk = Object.assign({}, currentState, sdkActions);
   var initialTokens = ${JSON.stringify(state.theme.tokens)};
   Object.keys(initialTokens).forEach(function (k) {
     if (k.indexOf('--hi0-desk-') === 0) document.documentElement.style.setProperty(k, initialTokens[k]);
@@ -260,7 +208,8 @@ function createDesktopRouteHandler(options: DesktopRoutesOptions) {
     var msg = ev && ev.data;
     if (!msg || msg.type !== 'hi0-desktop-sdk') return;
     if (msg.sdk && typeof msg.sdk === 'object') {
-      currentSdk = msg.sdk;
+      currentState = msg.sdk;
+      currentSdk = Object.assign({}, currentState, sdkActions);
       listeners.forEach(function (fn) { try { fn(); } catch (_) {} });
     }
     if (msg.tokens && typeof msg.tokens === 'object') {
@@ -287,6 +236,43 @@ ${safeCompiled}
   }
   var rootEl = document.getElementById('root');
   if (!rootEl || !__R || !__RD || typeof __Hi0DesktopWidget !== 'function') return;
+  var lastBoundsJson = '';
+  function reportInteractiveBounds() {
+    if (explicitBounds) {
+      var ebJson = JSON.stringify({ interactive: true, rect: explicitBounds });
+      if (ebJson !== lastBoundsJson) {
+        lastBoundsJson = ebJson;
+        postToHost({ type: 'hi0-desktop-widget-bounds', id: WIDGET_ID, interactive: true, rect: explicitBounds });
+      }
+      return;
+    }
+    var nodes = rootEl.querySelectorAll('button, a[href], input, select, textarea, [role="button"], [data-hi0-interactive]');
+    if (!nodes || nodes.length === 0) {
+      if (lastBoundsJson !== 'none') {
+        lastBoundsJson = 'none';
+        postToHost({ type: 'hi0-desktop-widget-bounds', id: WIDGET_ID, interactive: false, rect: null });
+      }
+      return;
+    }
+    var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (var i = 0; i < nodes.length; i++) {
+      var r = nodes[i].getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      if (r.left < minX) minX = r.left;
+      if (r.top < minY) minY = r.top;
+      if (r.right > maxX) maxX = r.right;
+      if (r.bottom > maxY) maxY = r.bottom;
+    }
+    var hasRect = isFinite(minX) && isFinite(minY) && maxX > minX && maxY > minY;
+    var payload = hasRect
+      ? { interactive: true, rect: { left: Math.max(0, Math.floor(minX - 4)), top: Math.max(0, Math.floor(minY - 4)), width: Math.ceil(maxX - minX + 8), height: Math.ceil(maxY - minY + 8) } }
+      : { interactive: false, rect: null };
+    var nextJson = JSON.stringify(payload);
+    if (nextJson !== lastBoundsJson) {
+      lastBoundsJson = nextJson;
+      postToHost({ type: 'hi0-desktop-widget-bounds', id: WIDGET_ID, interactive: payload.interactive, rect: payload.rect });
+    }
+  }
   class WidgetBoundary extends __R.Component {
     constructor(props) { super(props); this.state = { err: false }; }
     static getDerivedStateFromError() { return { err: true }; }
@@ -295,7 +281,12 @@ ${safeCompiled}
   var el = __R.createElement(WidgetBoundary, null, __R.createElement(__Hi0DesktopWidget, null));
   if (__RD.createRoot) __RD.createRoot(rootEl).render(el);
   else if (__RD.render) __RD.render(el, rootEl);
-  try { window.parent.postMessage({ type: 'hi0-desktop-widget-ready', id: ${JSON.stringify(widgetId)} }, '*'); } catch (_) {}
+  if (typeof MutationObserver === 'function') {
+    new MutationObserver(function () { requestAnimationFrame(reportInteractiveBounds); }).observe(rootEl, { childList: true, subtree: true, attributes: true });
+  }
+  window.addEventListener('resize', function () { requestAnimationFrame(reportInteractiveBounds); });
+  setTimeout(reportInteractiveBounds, 30);
+  postToHost({ type: 'hi0-desktop-widget-ready', id: WIDGET_ID });
 })();
   </script>
 </body>
@@ -309,26 +300,6 @@ ${safeCompiled}
           "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:",
       });
       res.end(html);
-      return true;
-    }
-
-    if (req.method === 'GET' && url.pathname === '/api/desktop/files') {
-      const spaceDir = options.getSpaceDir();
-      if (!spaceDir) {
-        options.sendJson(res, 200, {
-          dir: '',
-          entries: [],
-          linkedFolders: [],
-        } satisfies DesktopFilesListingDto);
-        return true;
-      }
-      try {
-        const relDir = normalizeRelDir(url.searchParams.get('dir'));
-        const listing = listWorkspaceDirectory(spaceDir, relDir, options.getLinkedFolders());
-        options.sendJson(res, 200, listing);
-      } catch (err) {
-        options.sendJson(res, 400, { ok: false, error: (err as Error).message });
-      }
       return true;
     }
 

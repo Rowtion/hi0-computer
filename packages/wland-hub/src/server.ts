@@ -2519,7 +2519,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
   const desktopSubsystem = createDesktopSubsystem({
     getSpaceDir: () => (currentSpaceState?.initialized ? currentSpaceState.spaceDir : null),
-    getLinkedFolders: () => currentSpaceState?.linkedFolders ?? [],
     broadcastControlEvent, nextSeq: () => { seq += 1; return seq; }, iconStore, sendJson,
     readContainerIcon: options.vm?.readAppIcon ? (id) => options.vm!.readAppIcon!(id) : undefined,
     syncContainerTheme: options.vm?.setTheme ? async (m, s) => Boolean((await options.vm!.setTheme!(m, s)).ok) : undefined,
@@ -3958,7 +3957,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
           sendJson(res, 400, { ok: false, error: 'app is required' });
           return;
         }
-        const args = Array.isArray(body.args) ? body.args.map(String) : undefined;
+        const rawArgs = Array.isArray(body.args) ? body.args.map(String) : undefined;
+        const args = app.toLowerCase() === 'thunar' && (!rawArgs || rawArgs.length === 0) ? ['/workspace'] : rawArgs;
         const hostLaunched = await hostBrowserRoutes.tryLaunchApp(app, args);
         if (hostLaunched) {
           sendJson(res, hostLaunched.ok ? 200 : 400, { ...hostLaunched, backend: 'host-cdp' });

@@ -62,6 +62,18 @@ public func shouldUseRegularActivationPolicyForFusion(
     return hasVisibleNativeWindows || hasVisibleClassicWindow
 }
 
+/// Decides whether the global corner Spirit Orb should auto-yield (temporarily hide)
+/// while "Zero's Computer" (`.computer`) is the active foreground Key Window so it never
+/// occludes the 16:10 desktop canvas or dock unless Live Duplex Voice is actively conversing.
+public func shouldAutoHideOrbForActiveComputerWindow(
+    isComputerWindowKey: Bool,
+    isVoiceActive: Bool,
+    isOrbInUserStandby: Bool
+) -> Bool {
+    guard !isOrbInUserStandby else { return false }
+    return isComputerWindowKey && !isVoiceActive
+}
+
 public struct FusionRect: Equatable, Sendable {
     public let x: Double
     public let y: Double

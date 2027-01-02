@@ -159,7 +159,10 @@ function sanitizeLayoutDefinition(raw: unknown): DesktopLayoutDefinition {
   const pinnedApps = Array.isArray(rawDock.pinnedApps)
     ? rawDock.pinnedApps
         .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-        .map((item) => item.trim())
+        .map((item) => {
+          const trimmed = item.trim();
+          return trimmed.toLowerCase() === 'files' ? 'thunar' : trimmed;
+        })
         .slice(0, 16)
     : [...DEFAULT_NORDIC_DARK_LAYOUT.dock.pinnedApps];
 

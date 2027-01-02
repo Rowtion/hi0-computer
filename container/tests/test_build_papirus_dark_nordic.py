@@ -234,6 +234,26 @@ class TestBuildPapirusDarkNordic(unittest.TestCase):
                     out_dir, max_ext4_mib=0.001, require_cache=False
                 )
 
+    def test_thunar_bookmarks_and_helper_desktop_exclusions(self) -> None:
+        import guest_launcher
+
+        containerfile = os.path.join(CONTAINER_DIR, "Containerfile")
+        with open(containerfile, encoding="utf-8") as f:
+            content = f.read()
+
+        for expected in (
+            "'file:///workspace Workspace'",
+            "'file:///workspace/downloads Downloads'",
+            "'file:///workspace/out Outputs'",
+            "'file:///workspace/.desktop Desktop Themes'",
+        ):
+            self.assertIn(expected, content)
+        self.assertNotIn("'file:///host Host Workspace'", content)
+        self.assertIn(
+            "thunar-bulk-rename", guest_launcher._DEFAULT_EXCLUDED_DESKTOP_IDS
+        )
+        self.assertIn("thunar-settings", guest_launcher._DEFAULT_EXCLUDED_DESKTOP_IDS)
+
 
 if __name__ == "__main__":
     unittest.main()

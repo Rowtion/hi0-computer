@@ -9,6 +9,8 @@ final class FusionBridgeCoordinator: NSObject {
     private let windowManager: FusionWindowManager
     private var wakeWordController: FusionWakeWordController?
     private var hotkeys: FusionGlobalHotkeys?
+    private var appActivityObservers: [NSObjectProtocol] = []
+    private var isVoiceActive: Bool = false
     private let isHubReady: () -> Bool
     private let isClassicWindowVisible: () -> Bool
     private let onOpenClassicDesktop: () -> Void
@@ -102,7 +104,16 @@ final class FusionBridgeCoordinator: NSObject {
         super.init()
         visibilityCallback = { [weak self] in
             self?.syncActivationPolicy()
+            self?.syncOrbAutoHideForComputerWindow()
             self?.onWindowVisibilityChanged()
+        }
+
+        let nc = NotificationCenter.default
+        for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
+            let token = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.syncOrbAutoHideForComputerWindow()
+            }
+            appActivityObservers.append(token)
         }
 
         let wakeController = FusionWakeWordController(
@@ -124,6 +135,27 @@ final class FusionBridgeCoordinator: NSObject {
             onLog: onLog
         )
         self.wakeWordController = wakeController
+    }
+
+    deinit {
+        removeAppActivityObservers()
+    }
+
+    private func removeAppActivityObservers() {
+        for token in appActivityObservers {
+            NotificationCenter.default.removeObserver(token)
+        }
+        appActivityObservers.removeAll()
+    }
+
+    private func syncOrbAutoHideForComputerWindow() {
+        guard isHubReady() else { return }
+        let shouldAutoHide = shouldAutoHideOrbForActiveComputerWindow(
+            isComputerWindowKey: windowManager.isComputerWindowKey,
+            isVoiceActive: isVoiceActive,
+            isOrbInUserStandby: orbController.isInStandby
+        )
+        orbController.setAutoHiddenForComputerWindow(shouldAutoHide, hubReady: true)
     }
 
     func installHotkeys() {
@@ -158,12 +190,13 @@ final class FusionBridgeCoordinator: NSObject {
         installHotkeys()
         orbController.startAndShow(hubReady: true)
         syncActivationPolicy()
+        syncOrbAutoHideForComputerWindow()
         wakeWordController?.startIfPreviouslyEnabled()
     }
 
     func handleAppReopen() {
         guard isHubReady() else { return }
-        if !orbController.isVisible {
+        if !orbController.isVisible && !orbController.isAutoHiddenForComputer {
             orbController.showFromStandby(hubReady: true, toggleVoiceAfterWake: false)
         }
         windowManager.openPanel(tab: "works")
@@ -183,7 +216,9 @@ final class FusionBridgeCoordinator: NSObject {
     }
 
     func setVoiceActive(_ active: Bool) {
+        isVoiceActive = active
         wakeWordController?.setVoiceActive(active)
+        syncOrbAutoHideForComputerWindow()
     }
 
     func openPanel(tab: String = "works") {
@@ -222,6 +257,7 @@ final class FusionBridgeCoordinator: NSObject {
     }
 
     func teardown(scriptMessageHandlerNames: [String]) {
+        removeAppActivityObservers()
         wakeWordController?.stop()
         wakeWordController = nil
         hotkeys?.unregister()

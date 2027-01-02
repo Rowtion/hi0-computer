@@ -33,6 +33,8 @@ const HIDDEN_DESKTOP_IDS = new Set([
   'org-codeberg-dnkl-footclient',
   'org.codeberg.dnkl.foot-server',
   'org-codeberg-dnkl-foot-server',
+  'thunar-bulk-rename',
+  'thunar-settings',
 ]);
 
 export const DEFAULT_GUEST_APPS: GuestAppInfo[] = [

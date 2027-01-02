@@ -240,6 +240,7 @@ export interface WlandStageProps {
   passivePreview?: boolean;
   /** Optional custom top/bottom clearance insets (e.g. compact floating bar & dock in Zero's Computer). */
   stageInsets?: { top?: number; bottom?: number };
+  onDesktopAudioChange?: (audio: { muted: boolean; toggleMute: () => void } | null) => void;
 }
 
 interface AgentWindowGeometry {
@@ -1117,6 +1118,7 @@ export const WlandStage = memo(function WlandStage({
   subscribedSurfaces,
   passivePreview,
   stageInsets,
+  onDesktopAudioChange,
 }: WlandStageProps) {
   MAXIMIZE_TOP_OFFSET = stageInsets?.top ?? 60;
   DOCK_CLEARANCE = stageInsets?.bottom ?? 76;
@@ -1132,6 +1134,8 @@ export const WlandStage = memo(function WlandStage({
   const [fileDropActive, setFileDropActive] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<SpaceUploadProgress | null>(null);
   const desktopAudioRef = useRef<DesktopAudioPlayer | null>(null);
+  const onDesktopAudioChangeRef = useRef(onDesktopAudioChange);
+  onDesktopAudioChangeRef.current = onDesktopAudioChange;
   const [desktopAudioState, setDesktopAudioState] = useState<DesktopAudioState>(() => ({
     volume: 0.85,
     muted: false,
@@ -1142,17 +1146,15 @@ export const WlandStage = memo(function WlandStage({
   }));
 
   useEffect(() => {
+    const toggleMute = () => { void player.unlock(); player.toggleMute(); };
     const player = new DesktopAudioPlayer({
-      onStateChange: (next) => {
-        setDesktopAudioState(next);
-      },
+      onStateChange: (next) => { setDesktopAudioState(next); onDesktopAudioChangeRef.current?.({ muted: next.muted, toggleMute }); },
     });
     desktopAudioRef.current = player;
-    setDesktopAudioState(player.getState());
-    return () => {
-      desktopAudioRef.current = null;
-      player.dispose();
-    };
+    const initial = player.getState();
+    setDesktopAudioState(initial);
+    onDesktopAudioChangeRef.current?.({ muted: initial.muted, toggleMute });
+    return () => { onDesktopAudioChangeRef.current?.(null); desktopAudioRef.current = null; player.dispose(); };
   }, []);
 
   useEffect(() => {

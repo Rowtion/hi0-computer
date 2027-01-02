@@ -1,43 +1,52 @@
-import { Cpu, FolderOpen, Power, Volume2, Wifi } from 'lucide-react';
-import { useI18n } from '../../i18n';
+import { Power, Volume2, VolumeX } from 'lucide-react';
 import { useWindowDrag } from '../../components/OverlayDragStrip';
+import { useI18n } from '../../i18n';
 import { ChromeButton } from '../../ui';
+
+export type DesktopControlMode = 'idle' | 'agent' | 'human';
 
 export interface DesktopTopBarProps {
   launcherOpen: boolean;
   onToggleLauncher: () => void;
-  isHumanControl: boolean;
+  controlMode: DesktopControlMode;
   agentActivity: string | null;
+  focusedWindowTitle: string | null;
   onTakeover: () => void;
   onHandback: () => void;
-  onToggleFiles: () => void;
+  audioMuted: boolean;
+  onToggleAudioMute: () => void;
   onCollapseWindow: () => void;
   clockText: string;
-  windowCount: number;
-  waylandReady: boolean;
+  isMacNativeWindow: boolean;
 }
 
 /**
- * Layer 3 Top: 28px floating slim status bar modeled after Gruvbox Forest reference.
+ * Layer 3 Top: 28px floating slim status bar.
  * Blank center region bridges directly to macOS/Windows native window drag & double-click zoom.
+ * Every control is 100% backed by real runtime state (zero dead stickers or non-interactive badges).
  */
 export function DesktopTopBar({
   launcherOpen,
   onToggleLauncher,
-  isHumanControl,
+  controlMode,
   agentActivity,
+  focusedWindowTitle,
   onTakeover,
   onHandback,
-  onToggleFiles,
+  audioMuted,
+  onToggleAudioMute,
   onCollapseWindow,
   clockText,
-  windowCount,
-  waylandReady,
+  isMacNativeWindow,
 }: DesktopTopBarProps) {
   const { t } = useI18n();
   const dragHandlers = useWindowDrag({
     excludeSelector: 'button, [role="button"], input, a',
   });
+  const isHumanControl = controlMode === 'human';
+  const audioLabel = audioMuted
+    ? t('fusion.computer.unmuteAudio')
+    : t('fusion.computer.muteAudio');
 
   return (
     <header
@@ -59,70 +68,69 @@ export function DesktopTopBar({
           <span className="hi0-desk-topbar__emblem" aria-hidden="true" />
         </ChromeButton>
 
-        <ChromeButton
-          className="hi0-desk-topbar__control-pill"
-          data-human={isHumanControl ? 'true' : 'false'}
-          data-testid={
-            isHumanControl ? 'fusion-computer-handback-btn' : 'fusion-computer-takeover-btn'
-          }
-          title={
-            isHumanControl ? t('fusion.computer.handback') : t('fusion.computer.takeOver')
-          }
-          onClick={isHumanControl ? onHandback : onTakeover}
-        >
-          <span
-            className="hi0-desk-topbar__control-dot"
-            data-human={isHumanControl ? 'true' : 'false'}
-            aria-hidden="true"
-          />
-          <span
-            className="hi0-desk-topbar__control-text"
-            data-testid="fusion-computer-control-pill"
-          >
-            {isHumanControl ? t('fusion.computer.humanControl') : t('fusion.computer.aiControl')}
-          </span>
-          <span className="hi0-desk-topbar__control-action">
-            {isHumanControl ? t('fusion.computer.handback') : t('fusion.computer.takeOver')}
-          </span>
-        </ChromeButton>
+        {controlMode !== 'idle' ? (
+          <>
+            <ChromeButton
+              className="hi0-desk-topbar__control-pill"
+              data-human={isHumanControl ? 'true' : 'false'}
+              data-testid={
+                isHumanControl ? 'fusion-computer-handback-btn' : 'fusion-computer-takeover-btn'
+              }
+              title={
+                isHumanControl ? t('fusion.computer.handback') : t('fusion.computer.takeOver')
+              }
+              onClick={isHumanControl ? onHandback : onTakeover}
+            >
+              <span
+                className="hi0-desk-topbar__control-dot"
+                data-human={isHumanControl ? 'true' : 'false'}
+                aria-hidden="true"
+              />
+              <span
+                className="hi0-desk-topbar__control-text"
+                data-testid="fusion-computer-control-pill"
+              >
+                {isHumanControl
+                  ? t('fusion.computer.humanControl')
+                  : t('fusion.computer.aiControl')}
+              </span>
+              <span className="hi0-desk-topbar__control-action">
+                {isHumanControl ? t('fusion.computer.handback') : t('fusion.computer.takeOver')}
+              </span>
+            </ChromeButton>
 
-        {!isHumanControl && agentActivity ? (
-          <span className="hi0-desk-topbar__activity">{agentActivity}</span>
+            {controlMode === 'agent' && agentActivity ? (
+              <span className="hi0-desk-topbar__activity">{agentActivity}</span>
+            ) : null}
+          </>
+        ) : focusedWindowTitle ? (
+          <span
+            className="hi0-desk-topbar__window-title"
+            data-testid="desktop-focused-window-title"
+          >
+            {focusedWindowTitle}
+          </span>
         ) : null}
       </div>
 
       <div className="hi0-desk-topbar__drag-spacer" aria-hidden="true" />
 
       <div className="hi0-desk-topbar__right">
-        <div
-          className="hi0-desk-topbar__telemetry"
-          aria-label={t('fusion.computer.statusSummaryAria')}
+        <ChromeButton
+          className="hi0-desk-topbar__tray-btn"
+          data-muted={audioMuted ? 'true' : 'false'}
+          data-testid="desktop-audio-mute-btn"
+          aria-label={audioLabel}
+          aria-pressed={audioMuted}
+          title={audioLabel}
+          onClick={onToggleAudioMute}
         >
-          <span className="hi0-desk-topbar__telemetry-row">
-            <Cpu size={10} aria-hidden="true" />
-            <span>{waylandReady ? 'ON' : '--'}</span>
-          </span>
-          <span className="hi0-desk-topbar__telemetry-row">
-            <span>{windowCount}W</span>
-          </span>
-        </div>
-
-        <div className="hi0-desk-topbar__tray" aria-hidden="true">
-          <ChromeButton
-            className="hi0-desk-topbar__tray-btn"
-            aria-label={t('fusion.computer.appFiles')}
-            title={t('fusion.computer.appFiles')}
-            onClick={onToggleFiles}
-          >
-            <FolderOpen size={13} aria-hidden="true" />
-          </ChromeButton>
-          <span className="hi0-desk-topbar__tray-glyph">
-            <Volume2 size={13} />
-          </span>
-          <span className="hi0-desk-topbar__tray-glyph">
-            <Wifi size={13} />
-          </span>
-        </div>
+          {audioMuted ? (
+            <VolumeX size={13} aria-hidden="true" />
+          ) : (
+            <Volume2 size={13} aria-hidden="true" />
+          )}
+        </ChromeButton>
 
         <time
           className="hi0-desk-topbar__clock"
@@ -132,15 +140,17 @@ export function DesktopTopBar({
           {clockText}
         </time>
 
-        <ChromeButton
-          className="hi0-desk-topbar__collapse-btn"
-          aria-label={t('fusion.computer.collapseWindow')}
-          title={t('fusion.computer.collapseWindow')}
-          data-testid="desktop-collapse-btn"
-          onClick={onCollapseWindow}
-        >
-          <Power size={13} aria-hidden="true" />
-        </ChromeButton>
+        {!isMacNativeWindow ? (
+          <ChromeButton
+            className="hi0-desk-topbar__collapse-btn"
+            aria-label={t('fusion.computer.collapseWindow')}
+            title={t('fusion.computer.collapseWindow')}
+            data-testid="desktop-collapse-btn"
+            onClick={onCollapseWindow}
+          >
+            <Power size={13} aria-hidden="true" />
+          </ChromeButton>
+        ) : null}
       </div>
     </header>
   );

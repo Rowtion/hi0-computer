@@ -720,6 +720,8 @@ _DEFAULT_EXCLUDED_DESKTOP_IDS: frozenset[str] = frozenset(
         "hi0-app-installer",
         "libreoffice-xsltfilter",
         "texdoctk",
+        "thunar-bulk-rename",
+        "thunar-settings",
         "xdvi",
         "xdvik",
         "xfig",

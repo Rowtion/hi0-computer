@@ -45,9 +45,12 @@ test('DesktopThemeService seeds default nordic-dark workspace, hot-swaps custom 
     assert.equal(initial.theme.containerSync?.iconTheme, 'Papirus-Dark');
     assert.equal(initial.layout.stageInsets.top, 40);
     assert.equal(initial.layout.stageInsets.bottom, 62);
+    assert.deepEqual(initial.layout.dock.pinnedApps, ['chromium', 'foot', 'thunar']);
     assert.equal(initial.widgets.length, 1);
     assert.equal(initial.widgets[0]?.id, 'vantage-clock');
     assert.ok(initial.widgets[0]?.compiledCode && initial.widgets[0].compiledCode.includes('VantageClockWidget'));
+    assert.equal(initial.widgets[0]?.compiledCode?.includes('24.5°'), false);
+    assert.equal(initial.widgets[0]?.compiledCode?.includes('3%'), false);
 
     assert.ok(existsSync(join(dir, '.desktop', 'active.json')));
     assert.ok(existsSync(join(dir, '.desktop', 'style.css')));
@@ -57,6 +60,16 @@ test('DesktopThemeService seeds default nordic-dark workspace, hot-swaps custom 
     assert.ok(existsSync(join(dir, '.desktop', 'themes', 'nordic-dark', 'theme.json')));
     assert.ok(existsSync(join(dir, '.desktop', 'themes', 'nordic-dark', 'layout.json')));
     assert.equal(existsSync(join(dir, '.desktop', 'themes', 'nordic-dark', 'wallpaper.jpg')), false);
+
+    // Legacy 'files' dock pin in an existing layout.json normalizes automatically to real 'thunar'
+    const layoutPath = join(dir, '.desktop', 'themes', 'nordic-dark', 'layout.json');
+    const layoutJson = JSON.parse(readFileSync(layoutPath, 'utf8')) as {
+      dock: { iconSize: number; pinnedApps: string[] };
+    };
+    layoutJson.dock.pinnedApps = ['chromium', 'foot', 'files'];
+    writeFileSync(layoutPath, JSON.stringify(layoutJson, null, 2), 'utf8');
+    const migratedLayout = await service.reload(false);
+    assert.deepEqual(migratedLayout.layout.dock.pinnedApps, ['chromium', 'foot', 'thunar']);
 
     // Drop-in single-icon override works immediately without booting the container
     assert.equal(service.resolveCustomIcon('foot'), null);
@@ -83,8 +96,7 @@ test('DesktopThemeService seeds default nordic-dark workspace, hot-swaps custom 
     );
     assert.equal(service.resolveCustomIcon('evil-link'), null);
 
-    // Initial container sync fires once, then deduplicates identical fingerprints
-    assert.equal(await service.syncContainerIfChanged(false), true);
+    // Initial container sync already fired during migratedLayout reload; subsequent call deduplicates
     assert.equal(await service.syncContainerIfChanged(false), false);
     assert.equal(syncedPayloads.length, 1);
     assert.equal(clearedIcons, 1);

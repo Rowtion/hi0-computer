@@ -55,13 +55,30 @@ test('Native Fusion views reuse real Space Console components with zero parallel
   assert.match(computerSrc, /DesktopTopBar/);
   assert.match(computerSrc, /DesktopFloatingDock/);
   assert.match(computerSrc, /DesktopLauncherOverlay/);
-  assert.match(computerSrc, /DesktopWorkspaceFilesWindow/);
   assert.match(computerSrc, /DesktopWidgetSandbox/);
+  assert.match(computerSrc, /onDesktopAudioChange=\{handleDesktopAudioChange\}/);
+  assert.match(computerSrc, /data-native-macos=/);
+  assert.match(computerSrc, /\['chromium', 'foot', 'thunar'\]/);
   assert.doesNotMatch(
     computerSrc,
-    /DesktopWidgetLayer|RightCompanionDrawer|SpiritOrbDock|onMouseEnter|hi0-desk-wallpaper|\/api\/desktop\/wallpaper/,
-    'FusionComputerApp must never mount fake desktop widgets, companion drawer, duplicate Spirit Orb, or bundled desktop wallpaper',
+    /DesktopWorkspaceFilesWindow|DesktopWidgetLayer|RightCompanionDrawer|SpiritOrbDock|onMouseEnter|hi0-desk-wallpaper|\/api\/desktop\/wallpaper|24\.5°|3%/,
+    'FusionComputerApp must never mount fake files window, fake weather strings, companion drawer, duplicate Spirit Orb, or bundled desktop wallpaper',
   );
+
+  const topBarSrc = readRepoFile('apps/space-console/src/fusion/desktop/DesktopTopBar.tsx');
+  assert.match(topBarSrc, /controlMode !== 'idle'/);
+  assert.match(topBarSrc, /desktop-audio-mute-btn/);
+  assert.match(topBarSrc, /VolumeX/);
+  assert.match(topBarSrc, /!isMacNativeWindow/);
+  assert.doesNotMatch(topBarSrc, /\b(Wifi|Cpu|FolderOpen)\b/, 'DesktopTopBar must contain zero dead stickers');
+
+  const launcherSrc = readRepoFile('apps/space-console/src/fusion/desktop/DesktopLauncherOverlay.tsx');
+  assert.match(launcherSrc, /<ChromeInput\b/);
+  assert.match(launcherSrc, /isComposing/);
+  assert.match(launcherSrc, /width=\{20\}/);
+  assert.match(launcherSrc, /id:\s*'thunar'/);
+  assert.doesNotMatch(launcherSrc, /\b(Input|ArrowRight)\b/, 'DesktopLauncherOverlay must use frameless ChromeInput without inner arc-ui focus ring or fake row arrows');
+
   assert.doesNotMatch(
     orbSrc,
     /FusionTaskRingHalo/,
@@ -177,8 +194,12 @@ test('Modern C-End Home Window removes legacy workshop sidebar and renders float
 
   const desktopCss = readRepoFile('apps/space-console/src/fusion/desktop/desktop-shell.css');
   assert.match(desktopCss, /\.hi0-desk-topbar\s*\{[\s\S]*height:\s*28px;/);
+  assert.match(desktopCss, /\.hi0-fusion-computer\[data-native-macos='true'\]\s+\.hi0-desk-topbar\s*\{\s*left:\s*78px;/);
+  assert.match(desktopCss, /\.hi0-fusion-computer\s+\.hi0-browser-win:not\(\[data-canvas-fullscreen='true'\]\)/);
+  assert.match(desktopCss, /\.hi0-desk-launcher\s*\{[\s\S]*left:\s*10px;/);
   assert.match(desktopCss, /\.hi0-desk-dock__icon-img\s*\{[\s\S]*width:\s*34px;/);
   assert.match(desktopCss, /var\(--hi0-os-surface-blur\)/);
+  assert.doesNotMatch(desktopCss, /\.hi0-desk-files-/);
   assert.doesNotMatch(desktopCss, /#[0-9a-fA-F]{3,8}\b/);
   assert.doesNotMatch(desktopCss, /backdrop-filter:\s*blur\(/i);
 });
@@ -211,6 +232,7 @@ test('mac-shell NativeFusion modules are thin WKWebView orchestrators with zero 
   assert.match(orbSwift, /computeOrbPanelFrame/);
   assert.match(orbSwift, /FusionSystemDragDetector/);
   assert.match(orbSwift, /hi0-fusion-system-drag/);
+  assert.match(orbSwift, /setAutoHiddenForComputerWindow/);
 
   const winSwift = readRepoFile('apps/mac-shell/Sources/NativeFusion/FusionWindowManager.swift');
   assert.match(winSwift, /RegisterEventHotKey/);
@@ -218,6 +240,9 @@ test('mac-shell NativeFusion modules are thin WKWebView orchestrators with zero 
   assert.match(winSwift, /FusionPanelGracePolicy/);
   assert.match(winSwift, /entry\.kind\.parksOnClose/);
   assert.match(winSwift, /kind\.defaultSize/);
+  assert.match(winSwift, /if kind == \.settings \|\| kind == \.computer/);
+  assert.match(winSwift, /NSAppearance\(named:\s*\.darkAqua\)/);
+  assert.match(winSwift, /var isComputerWindowKey:\s*Bool/);
   assert.doesNotMatch(winSwift, /AXIsProcessTrusted|CGPreflightScreenCaptureAccess/);
   assert.doesNotMatch(
     winSwift,
@@ -227,7 +252,9 @@ test('mac-shell NativeFusion modules are thin WKWebView orchestrators with zero 
 
   const coordSwift = readRepoFile('apps/mac-shell/Sources/NativeFusion/FusionBridgeCoordinator.swift');
   assert.match(coordSwift, /shouldUseRegularActivationPolicyForFusion/);
+  assert.match(coordSwift, /shouldAutoHideOrbForActiveComputerWindow/);
   assert.match(coordSwift, /syncActivationPolicy/);
+  assert.match(coordSwift, /syncOrbAutoHideForComputerWindow/);
 
   const keychainSwift = readRepoFile('apps/mac-shell/Sources/NativeFusion/MacKeychainVault.swift');
   assert.match(keychainSwift, /kSecUseDataProtectionKeychain/);

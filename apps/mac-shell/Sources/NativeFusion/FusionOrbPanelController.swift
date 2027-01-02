@@ -174,6 +174,7 @@ final class FusionOrbPanelController: NSObject {
 
     private(set) var corner: FusionCorner
     private(set) var isInStandby: Bool = false
+    private(set) var isAutoHiddenForComputer: Bool = false
 
     var isVisible: Bool {
         return panel?.isVisible == true
@@ -206,6 +207,7 @@ final class FusionOrbPanelController: NSObject {
     func startAndShow(hubReady: Bool) {
         ensurePanelCreated()
         isInStandby = false
+        isAutoHiddenForComputer = false
         if hubReady && !loadedHub {
             loadOrbView()
         }
@@ -227,6 +229,7 @@ final class FusionOrbPanelController: NSObject {
 
     func hideToStandby() {
         isInStandby = true
+        isAutoHiddenForComputer = false
         stopOrbCornerDragTimer()
         isOrbCornerDragging = false
         isNativeDragActive = false
@@ -234,6 +237,28 @@ final class FusionOrbPanelController: NSObject {
         stopCursorGazeTracking()
         panel?.orderOut(nil)
         actions.onLog("fusion orb entered standby (hidden)")
+    }
+
+    func setAutoHiddenForComputerWindow(_ shouldAutoHide: Bool, hubReady: Bool) {
+        if shouldAutoHide {
+            guard !isInStandby, !isAutoHiddenForComputer else { return }
+            isAutoHiddenForComputer = true
+            stopOrbCornerDragTimer()
+            isOrbCornerDragging = false
+            stopCursorGazeTracking()
+            panel?.orderOut(nil)
+            return
+        }
+        guard isAutoHiddenForComputer else { return }
+        isAutoHiddenForComputer = false
+        guard !isInStandby else { return }
+        ensurePanelCreated()
+        if hubReady && !loadedHub {
+            loadOrbView()
+        }
+        repositionPanel(animated: false)
+        panel?.orderFrontRegardless()
+        startCursorGazeTracking()
     }
 
     func toggleVisibility(hubReady: Bool) {
